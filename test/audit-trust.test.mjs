@@ -43,19 +43,35 @@ const log = (m, type, text, fields) => ({
 test('mines current cached owner labels and requires two distinct private excerpts', async (t) => {
   const { home, run, lines } = fixture(t);
   const start = 23 * 1440;
-  const entries = [
-    input(start - 1, 'what does this mean?', { seq: 1 }),
-    input(start, 'what do you mean, Quincy? /private/notes.note', { seq: 2 }),
-    input(start + 1, 'which card did you mean? q@example.org', { seq: 3 }),
-    input(start + 2, 'What do you mean?', { seq: 4 }),
-    input(start + 3, 'what other options are available?', { seq: 5 }),
-    input(start + 4, 'make it shorter please', { seq: 6 }),
-    input(start + 5, 'show the options please', { seq: 7 }),
-    input(start + 6, 'can you give me the options?', { seq: 8 }),
-    input(start + 7, 'plain words please', { seq: 9 }),
-    input(start + 8, 'make it shorter', { seq: 10, owner: false }),
-  ];
-  run('prefs-run', 'prefs-lane', entries);
+  run('prefs-run', 'prefs-lane', [
+    input(start - 1, 'what do you mean?', { seq: 1 }),
+    output(start, 'The card goes through q@example.org. ' + 'one more step '.repeat(15)),
+    input(start + 1, 'what do you mean?', { seq: 2 }),
+    output(start + 2, 'You can use the current card for that.'),
+    input(start + 3, "i don't get it", { seq: 3 }),
+    output(start + 4, 'You can use the current card for that.'),
+    input(start + 5, 'What do you mean?', { seq: 4 }),
+    output(start + 6, 'A. Keep it.\nB. Change it.'),
+    input(start + 7, 'what other options are available?', { seq: 5 }),
+    output(start + 8, 'This is the long answer.'),
+    input(start + 9, 'make it shorter please', { seq: 6 }),
+    output(start + 10, 'The current card is ready.'),
+    input(start + 11, 'show the options please', { seq: 7 }),
+    output(start + 12, 'Which do you want?'),
+    input(start + 13, 'options?', { seq: 8 }),
+    input(start + 14, 'plain words please', { seq: 9 }),
+    input(start + 15, 'make it shorter', { seq: 10, owner: false }),
+    output(start + 16, 'Saved in \`DropOff\`: [the file](file:///private/DropOff/file.zip).'),
+    input(start + 17, 'c:\\dropoff?', { seq: 11 }),
+    output(start + 18, 'Saved in C:\\DropOff.'),
+    input(start + 19, 'c:\\dropoff?', { seq: 12 }),
+    output(start + 20, 'This reply is old.'),
+    input(start + 51, 'what do you mean?', { seq: 13 }),
+    output(start + 52, 'Which do you want?'),
+    input(start + 53, 'options?', { seq: 14 }),
+    output(start + 54, 'Which do you want?\nA. Keep it.\nB. Change it.'),
+    input(start + 55, 'options?', { seq: 15 }),
+  ]);
   const label = (seq, sub, bucket = 'presentation', promptVersion = COMMS_PROMPT_VERSION) => ({
     agentId: 'prefs-run', seq, model: 'claude-haiku-5-5', promptVersion,
     label: { bucket, sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
@@ -63,17 +79,28 @@ test('mines current cached owner labels and requires two distinct private excerp
   lines('trust/labels.jsonl', [
     label(1, 'clarify'), label(2, 'clarify'), label(3, 'clarify'), label(4, 'clarify'),
     label(5, 'more-options', 'perspective'), label(6, 'reformat'), label(7, 'missing-options'),
-    label(8, 'missing-options', 'presentation', COMMS_PROMPT_VERSION - 1), label(10, 'reformat'),
+    label(8, 'missing-options', 'presentation', COMMS_PROMPT_VERSION - 1), label(9, 'reformat'),
+    label(10, 'reformat'), label(11, 'clarify'), label(12, 'clarify'), label(13, 'clarify'),
+    label(14, 'missing-options'), label(15, 'missing-options'),
   ]);
   const cache = path.join(home, 'trust/labels.jsonl');
   const before = fs.readFileSync(cache, 'utf8');
-  assert.deepEqual(await auditPreferences({ home, now: when(start + 10) }), {
-    cachedInputs: 6,
-    candidates: [{
-      signal: 'clarify', title: 'Lead with a direct explanation', evidenceCount: 3,
-      snippets: ['what do you mean, [redacted]? [redacted]', 'which card did you mean? [redacted]'],
-    }],
-  });
+  const report = await auditPreferences({ home, now: when(start + 56) });
+  assert.equal(report.cachedInputs, 12);
+  assert.equal(report.presentationInputs, 11);
+  assert.deepEqual(report.evidence.map(({ signal, snippet }) => [signal, snippet]), [
+    ['clarify', 'what do you mean?'], ['clarify', "i don't get it"], ['clarify', 'What do you mean?'],
+    ['reformat', 'make it shorter please'], ['location', '[drive path]?'], ['missing-options', 'options?'],
+  ]);
+  assert.equal(report.candidates.length, 1);
+  const [candidate] = report.candidates;
+  assert.equal(candidate.title, 'Lead with a direct explanation');
+  assert.equal(candidate.evidenceCount, 3);
+  assert.deepEqual(candidate.snippets, ['what do you mean?', "i don't get it"]);
+  assert.ok(candidate.rule && candidate.lean && candidate.alternatives.length);
+  assert.ok(report.evidence[0].previousOutput.endsWith('…'));
+  assert.ok(report.evidence.every(({ previousOutput, reason }) => previousOutput.length <= 150 && reason));
+  assert.doesNotMatch(JSON.stringify(report), /q@example\.org|file:\/\/|\bDropOff\b/i);
   assert.equal(fs.readFileSync(cache, 'utf8'), before);
   assert.deepEqual(parseTrustArgs(['--prefs', '--json'], when(start + 10)), {
     options: { since: when(start), now: when(start + 10) }, prefs: true, json: true,
@@ -81,6 +108,28 @@ test('mines current cached owner labels and requires two distinct private excerp
   assert.throws(() => parseTrustArgs(['--prefs', '--backfill']), /cache-only/);
   assert.throws(() => parseTrustArgs(['--prefs', '--eval-fixture']), /cache-only/);
 });
+test('cached troubleshooting, verification, and perspective labels do not count as preference evidence', async (t) => {
+  const { home, run, lines } = fixture(t);
+  const cases = [
+    ['Double-click the app and click Run now on the scanner.', 'am i using wrong or is something wwrong', 'clarify'],
+    ['I pushed the usage-panel work. The restart is still pending.', 'did this have teh card updates in usage?', 'clarify'],
+    ["I've set up an experiment for the new provider. Go ahead with that, or wait until you've subscribed?",
+      'what i want from you is to consider other providers. a competing provider was not considered.', 'missing-options'],
+    ['Make the paper account $25,000 or more, then put those keys into Setup.',
+      'can you adjust the account balance or do i have to make anotehr', 'missing-options'],
+  ];
+  run('prefs-run', 'prefs-lane', cases.flatMap(([reply, ask], i) => [
+    output(2 * i, reply), input(2 * i + 1, ask, { seq: i + 1 }),
+  ]));
+  lines('trust/labels.jsonl', cases.map(([, , sub], i) => ({
+    agentId: 'prefs-run', seq: i + 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
+    label: { bucket: 'presentation', sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
+  })));
+  assert.deepEqual(await auditPreferences({ home, since: when(0), now: when(8) }), {
+    cachedInputs: 4, presentationInputs: 4, evidence: [], candidates: [],
+  });
+});
+
 const stat = (n, medianMs, p90Ms = medianMs) => ({ n, medianMs, p90Ms });
 
 test('reads transcript context, classifies all buckets, and groups clarification and attention', async (t) => {

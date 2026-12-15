@@ -114,9 +114,9 @@ function redactSample(text) {
     .replace(/\s+/g, ' ').replace(/\[redacted\](?: \[redacted\])+/g, '[redacted]').trim();
 }
 
-function trimSample(cleaned) {
-  if (cleaned.length <= 60) return cleaned;
-  return cleaned.slice(0, 59).replace(/\[[a-z]*$/, '').trimEnd() + '…';
+function trimSample(cleaned, limit = 60) {
+  if (cleaned.length <= limit) return cleaned;
+  return cleaned.slice(0, limit - 1).replace(/\[[a-z]*$/, '').trimEnd() + '…';
 }
 
 export function scrubSample(text) {
@@ -124,7 +124,7 @@ export function scrubSample(text) {
 }
 
 // loadRuns supplies inputs and identities. Read additional events for reply context and evidence.
-export function readComms(dir, window, { includeOutputs = false } = {}) {
+export function readComms(dir, window, { includeOutputs = false, includePreferenceContext = false } = {}) {
   const inputs = [];
   const evidence = [];
   const versions = [];
@@ -178,6 +178,7 @@ export function readComms(dir, window, { includeOutputs = false } = {}) {
       }
       if (e.versionId && e.type !== 'input') versions.push({ ...identity, ts: e.ts, versionId: e.versionId });
       if (e.type !== 'input') continue;
+      const preferenceReply = includePreferenceContext && continuingReply ? prev : undefined;
       continuingReply = false;
       nextReply = undefined;
       if (!actualOwnerInput(e)) {
@@ -201,7 +202,8 @@ export function readComms(dir, window, { includeOutputs = false } = {}) {
         }
         if (includeOutputs) nextReply = { text: '', calls: [] };
         inputs.push({ ...identity, ts: e.ts, provider, model, agentId: run.id, seq: e.seq,
-          text: e.text, prevAgentText: prev ? excerptPreviousAgentText(prev.text) : undefined, regex: result, ...(nextReply && { nextReply }) });
+          text: e.text, prevAgentText: prev ? excerptPreviousAgentText(prev.text) : undefined, regex: result,
+          ...(preferenceReply && { preferenceReply }), ...(nextReply && { nextReply }) });
       }
       priorQuestion = question;
       lastInputTs = e.ts;
@@ -468,11 +470,69 @@ export async function auditTrust({ home = process.env.VIBESQUAD_HOME || path.joi
   };
 }
 
-const PREFERENCE_TITLES = new Map([
-  ['clarify', 'Lead with a direct explanation'],
-  ['missing-options', 'Show the available options'],
-  ['reformat', 'Make long replies easy to scan'],
-]);
+const PREFERENCE_RULES = {
+  clarify: {
+    title: 'Lead with a direct explanation',
+    rule: 'State the answer in plain words in the first sentence.',
+    lean: 'Use a plain-language opening by default.',
+    alternatives: ['Define unfamiliar terms inline.', 'Add a one-line summary when the reply is technical.'],
+  },
+  location: {
+    title: 'Give the destination when handing off a file',
+    rule: 'Name the destination device and the full folder path the recipient should open.',
+    lean: 'Put the device and folder in the handoff sentence.',
+    alternatives: ['Provide a destination link with the device named beside it.'],
+  },
+  'missing-options': {
+    title: 'Show the available options',
+    rule: 'Include viable choices before asking the reader to decide.',
+    lean: 'Show the recommendation and each viable alternative together.',
+    alternatives: ['Show the recommendation and offer alternatives on request.'],
+  },
+  reformat: {
+    title: 'Make long replies easy to scan',
+    rule: 'Lead with a short summary and put supporting details below it.',
+    lean: 'Default to a short summary followed by details.',
+    alternatives: ['Use bullets for findings.', 'Use a table for comparisons.'],
+  },
+};
+
+function preferenceEvidence({ text, ts, preferenceReply, regex }, sub) {
+  if (!preferenceReply || ts - preferenceReply.ts > 30 * MINUTE) return;
+  const reply = preferenceReply.text;
+  const ask = text.trim().replace(/[’‘]/g, "'").replace(/\s+/g, ' ');
+  if (sub === 'clarify') {
+    // A drive-qualified folder question can clarify a delivery location when
+    // the reply used only the folder name (possibly beside a source-side link).
+    const folder = /^(is (?:it|that) (?:in )?)?([a-z]:[\\/]([\w-]+))\?$/i.exec(ask);
+    const destination = /\b((?:dropped|saved|copied|placed|put) (?:it )?(?:in|into|to)) [`"']?([\w-]+)/i.exec(reply);
+    if (folder && destination?.[2].toLowerCase() === folder[3].toLowerCase()
+      && !reply.toLowerCase().replaceAll('/', '\\').includes(folder[2].toLowerCase().replaceAll('/', '\\'))) {
+      return {
+        signal: 'location',
+        snippet: (folder[1] ?? '') + '[drive path]?',
+        previousOutput: destination[1] + ' [folder]…',
+        reason: 'The delivery reply named the folder without specifying its full destination path.',
+      };
+    }
+    // General confusion, diagnosis and yes/no follow-ups do not identify a
+    // problem with the wording of the preceding reply.
+    if (regex.bucket === 'presentation' && regex.sub === sub
+      && /^(?:huh|(?:what|wut|wat) (?:do (?:you|u) mean|does (?:that|this|it) mean)|i (?:don'?t|do not) (?:get|understand|follow)(?: it| this| that)?|(?:(?:can|could) you|please) clarify(?: (?:this|that|it))?)[.!?]*$/i.test(ask)) {
+      return { signal: sub, reason: 'The follow-up explicitly asks what the preceding reply means.' };
+    }
+  }
+  if (sub === 'reformat' && regex.bucket === 'presentation' && regex.sub === sub) {
+    return { signal: sub, reason: 'The follow-up asks for the preceding reply in a different format or length.' };
+  }
+  if (sub === 'missing-options' && !detectPriorOptions(reply)) {
+    const objectsToOmission = /^(?:you (?:didn't|did not|haven't) (?:give|show|list|include) (?:me )?(?:any |the )?(?:options|alternatives)|(?:where|what) are the options you (?:mentioned|promised))[.!?]*$/i.test(ask);
+    const asksForChoice = /(?:^|[.!?\n]\s*)(?:please (?:choose|pick)|which (?:would you (?:prefer|choose)|do you (?:want|prefer)))\b/i.test(reply);
+    if (objectsToOmission || (asksForChoice && regex.bucket === 'presentation' && regex.sub === sub)) {
+      return { signal: sub, reason: 'The follow-up asks for choices missing from the preceding reply.' };
+    }
+  }
+}
 
 // Keep common feedback words. Names, identifiers, and unfamiliar terms stay masked
 // even when the shared scrubber cannot recognize them as sensitive.
@@ -488,54 +548,68 @@ const SAMPLE_WORDS = new Set(`a about account across actually adjust all already
   to too turn two up update updates usage use using very want was way we were what when where which why will
   with without words work would wrong wwrong yes you your another anotehr inital teh wont`.split(/\s+/));
 
-function preferenceSample(text, signal) {
-  const redacted = redactSample(text);
-  const source = signal === 'missing-options'
-    ? redacted.split(/(?<=[.?!])\s+/).find((sentence) => /\b(?:options?|alternatives?|consider other|or do i)\b/i.test(sentence)) ?? redacted
-    : redacted;
-  const masked = source.replace(/\[redacted\]|[\p{L}\p{N}\p{M}_]+(?:['’-][\p{L}\p{N}\p{M}_]+)*/gu,
+function preferenceSample(text, limit) {
+  const masked = redactSample(text).replace(/\[redacted\]|[\p{L}\p{N}\p{M}_]+(?:['’-][\p{L}\p{N}\p{M}_]+)*/gu,
     (word) => SAMPLE_WORDS.has(word.toLowerCase().replace(/’/g, "'")) ? word : '[redacted]');
-  return trimSample(masked.replace(/(?:\s*\[redacted\])+/g, ' [redacted]').trim());
+  return trimSample(masked.replace(/(?:\s*\[redacted\])+/g, ' [redacted]').trim(), limit);
 }
 
 export async function auditPreferences({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
   since = PREFS_START, until, now = Date.now() } = {}) {
   const window = { since, until: until ?? now + 1 };
-  const { inputs } = readComms(path.join(home, 'runner', 'agents'), window);
+  const { inputs } = readComms(path.join(home, 'runner', 'agents'), window, { includePreferenceContext: true });
   const labels = await labelComms(inputs, createCommsLabeler({ home, noLlm: true, useCacheWithoutModel: true }));
   const groups = new Map();
+  const evidence = [];
   const seen = new Set();
   let cachedInputs = 0;
-  for (const [i, { agentId, seq, text }] of inputs.entries()) {
+  let presentationInputs = 0;
+  for (const [i, input] of inputs.entries()) {
     const { labeler, cached, bucket, sub } = labels[i];
-    const key = JSON.stringify([agentId, seq]);
+    const key = JSON.stringify([input.agentId, input.seq]);
     if (labeler !== 'haiku' || !cached || seen.has(key)) continue;
     seen.add(key);
     cachedInputs++;
-    if (bucket !== 'presentation' || !PREFERENCE_TITLES.has(sub)) continue;
-    if (!groups.has(sub)) groups.set(sub, { title: PREFERENCE_TITLES.get(sub), evidenceCount: 0, snippets: new Map() });
-    const group = groups.get(sub);
+    if (bucket !== 'presentation') continue;
+    presentationInputs++;
+    const feedback = preferenceEvidence(input, sub);
+    if (!feedback) continue;
+    const { signal, reason, previousOutput = preferenceSample(input.preferenceReply.text, 150) } = feedback;
+    const snippet = feedback.snippet ?? preferenceSample(input.text);
+    const signature = snippet.replace(/\[redacted\]|…/g, '').toLowerCase().replace(/[^a-z]+/g, ' ').trim();
+    if (!signature) continue;
+    evidence.push({ signal, snippet, previousOutput, reason });
+    if (!groups.has(signal)) groups.set(signal, { evidenceCount: 0, snippets: new Map() });
+    const group = groups.get(signal);
     group.evidenceCount++;
-    const snippet = preferenceSample(text, sub);
-    const visible = snippet.replace(/\[redacted\]|…/g, '');
-    const signature = visible.toLowerCase().replace(/[^a-z]+/g, ' ').trim();
-    if (signature && !group.snippets.has(signature)) group.snippets.set(signature, snippet);
+    if (!group.snippets.has(signature)) group.snippets.set(signature, snippet);
   }
   return {
-    cachedInputs,
+    cachedInputs, presentationInputs, evidence,
     candidates: [...groups.entries()]
       .filter(([, group]) => group.snippets.size >= 2)
       .sort(([a, first], [b, second]) => second.evidenceCount - first.evidenceCount || a.localeCompare(b))
       .slice(0, 5)
-      .map(([signal, { title, evidenceCount, snippets }]) => ({ signal, title, evidenceCount, snippets: [...snippets.values()].slice(0, 2) })),
+      .map(([signal, { evidenceCount, snippets }]) => ({
+        signal, ...PREFERENCE_RULES[signal], evidenceCount, snippets: [...snippets.values()].slice(0, 2),
+      })),
   };
 }
 
-function formatPreferences({ cachedInputs, candidates }) {
+function formatPreferences({ cachedInputs, presentationInputs, evidence, candidates }) {
   return [
     `Preference candidates | ${cachedInputs} cached Haiku-labelled owner inputs`,
-    ...candidates.flatMap(({ title, evidenceCount, snippets }) => [
+    `Contextual evidence: ${evidence.length} of ${presentationInputs} presentation-labelled inputs`,
+    ...evidence.flatMap(({ snippet, previousOutput, reason }) => [
+      `  - Previous reply: ${previousOutput}`,
+      `    Follow-up: ${snippet}`,
+      `    Why it counts: ${reason}`,
+    ]),
+    ...candidates.flatMap(({ title, rule, lean, alternatives, evidenceCount, snippets }) => [
       `${title} (${evidenceCount} evidence)`,
+      `  Rule: ${rule}`,
+      `  Lean: ${lean}`,
+      ...alternatives.map((alt) => `  Alternative: ${alt}`),
       ...snippets.map((snippet) => `  - ${snippet}`),
     ]),
     ...(!candidates.length ? ['No candidates with two distinct excerpts.'] : []),
