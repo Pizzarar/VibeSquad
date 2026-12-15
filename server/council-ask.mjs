@@ -261,17 +261,20 @@ async function runGuestCli(entry, model, { prompt, spawnImpl, signal }) {
   const cmd = spec.cli ?? entry.cli;
   const input = String(prompt ?? "");
   const argvPrompt = spec.args.includes("{prompt}");
-  // Keep the proven one-shot argv for short prompts. Long prompts travel as one user event on stdin.
-  const argvSize = process.platform === "win32"
-    ? input.length + (input.match(/["\\]/g)?.length ?? 0)
-    : Buffer.byteLength(input);
-  const streamInput = spec.streamInputArgs && (input.includes("\0")
-    || argvSize > (process.platform === "win32" ? 28_000 : 96_000));
-  const printArg = streamInput ? "" : input;
-  const args = spec.args.map(arg => arg === "{model}" ? model : arg === "{prompt}" ? printArg : arg);
-  if (streamInput) args.unshift(...spec.streamInputArgs);
-  const stdin = streamInput ? JSON.stringify({ event: "user", message: { content: input } }) + "\n"
-    : argvPrompt ? "" : input;
+  // G1 only probed argv for agy. Refuse unsafe arguments before staging credentials.
+  if (argvPrompt) {
+    if (input.includes("\0")) throw new Error("This seat's CLI prompt cannot contain a NUL byte");
+    if (input.length > 96_000) throw new Error("Prompt exceeds this seat's 96,000-character CLI limit");
+    if (process.platform === "win32") {
+      if (input.length + (input.match(/["\\]/g)?.length ?? 0) > 28_000) {
+        throw new Error("Prompt exceeds this seat's 28,000-character Windows CLI limit after escaping");
+      }
+    } else if (Buffer.byteLength(input) > 96_000) {
+      throw new Error("Prompt exceeds this seat's 96,000-byte UTF-8 CLI limit");
+    }
+  }
+  const args = spec.args.map(arg => arg === "{model}" ? model : arg === "{prompt}" ? input : arg);
+  const stdin = argvPrompt ? "" : input;
   const root = mkdtempSync(join(tmpdir(), "vs-guest-"));
   const cwd = join(root, "cwd");
   const home = join(root, "home");

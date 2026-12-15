@@ -387,7 +387,6 @@ const providerEntries = {
           "read_file(*)", "read_file(/)", "write_file(*)", "write_file(/)", "edit_file(*)", "command(*)",
           "read_url(*)", "execute_url(*)", "mcp(*)", "search_web", "search_web(*)",
         ] } }), "-p", "{prompt}"],
-      streamInputArgs: ["--input-format", "stream-json"],
       authCopyFiles: [[".gemini", "antigravity-cli", "antigravity-oauth-token"]], requireAuthFiles: true,
     },
     quotaMatchers: ["third-party", "gemini-quota"],

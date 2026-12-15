@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { updateJsonFile } from "../server/file-lock.mjs";
 import { spawnFamily } from "../server/provider-failover.mjs";
 import { GUEST_PARSERS } from "../server/provider-registry.mjs";
-import { guestSeats } from "../server/council-ask.mjs";
+import { guestSeats, runGuestSeat } from "../server/council-ask.mjs";
 import { createConferenceRoom, handleConference, PREAMBLE } from "../server/conference-room.mjs";
 import { getLocalToken } from "../server/auth.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
@@ -156,6 +156,26 @@ test("a finalizer sees two complete 40,000-character replies and its Slate carri
   for (const reply of replies) assert.ok(prompts[2].includes(reply));
   await service.round(id, { message: "follow-up" });
   assert.ok(prompts[3].includes(slate));
+});
+
+test("a long pitch records the agy CLI refusal and still reaches the finalizer intact", async () => {
+  const agy = { provider: "antigravity-cli", model: "gemini-4-neon" };
+  const { id } = await service.create({ ...spec, lineup: [agy, guest] });
+  const message = "x".repeat(200_000);
+  let spawned = false;
+  let finalPrompt;
+  opts.runGuest = ({ seat, prompt }) => {
+    if (seat.provider === agy.provider) {
+      return runGuestSeat(seat, { prompt, capOpts: opts.capOpts, spawnImpl() { spawned = true; } });
+    }
+    finalPrompt = prompt;
+    return final();
+  };
+  const { round } = await service.round(id, { message });
+  assert.equal(spawned, false);
+  assert.deepEqual(round.replies.map(r => r.status), ["error", "ok"]);
+  assert.match(round.replies[0].error, /96,000-character CLI limit/);
+  assert.ok(finalPrompt.includes(message));
 });
 
 test("timeout and error become no answer, then the finalizer runs", async () => {

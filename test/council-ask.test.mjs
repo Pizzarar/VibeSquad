@@ -343,21 +343,31 @@ test("agy requires only the isolated token and runs the G1 argv in an empty cwd"
   const { cwd, env } = spawns[0].options;
   assert.equal(existsSync(cwd), false);
   assert.equal(existsSync(env.HOME), false);
-  const prompt = "界".repeat(200_000);
+
+  const prompt = "x".repeat(process.platform === "win32" ? 28_000 : 96_000);
   behave = (child, { args, stdin }) => {
-    assert.deepEqual(args.slice(0, 2), ["--input-format", "stream-json"]);
-    assert.deepEqual(args.slice(-2), ["-p", ""]);
-    assert.equal(args[2], "--sandbox");
-    assert.equal(args[3], "--disable-slash-commands");
-    assert.ok(args[args.indexOf("--settings") + 1].includes('"read_file(*)"'));
-    assert.ok(stdin.endsWith("\n"));
-    assert.deepEqual(JSON.parse(stdin), { event: "user", message: { content: prompt } });
+    assert.deepEqual(args, [...spawns[0].args.slice(0, -1), prompt]);
+    assert.equal(stdin, "");
     child.stdout.emit("data", streamResult);
     child.emit("exit", 0);
   };
-  const streamed = await council.runGuestSeat(guest, { capOpts, spawnImpl: fakeSpawn, prompt });
-  assert.equal(streamed.ok, true);
-  assert.equal(council.parseGuestOutput(streamed.text, streamed.parserKind).text, "Answer\n");
+  const atLimit = await council.runGuestSeat(guest, { capOpts, spawnImpl: fakeSpawn, prompt });
+  assert.equal(atLimit.ok, true);
+});
+
+test("agy refuses oversized and NUL prompts before auth or spawn", async () => {
+  const guest = { provider: "antigravity-cli", model: "gemini-4-neon" };
+  const windows = process.platform === "win32";
+  for (const [prompt, reason] of [
+    ["x".repeat(96_001), /96,000-character CLI limit/],
+    ["a\0b", /NUL byte/],
+    windows ? ['"'.repeat(14_001), /Windows CLI limit/] : ["界".repeat(32_001), /96,000-byte UTF-8 CLI limit/],
+  ]) {
+    const result = await council.runGuestSeat(guest, { capOpts, spawnImpl: fakeSpawn, prompt });
+    assert.equal(result.ok, false);
+    assert.match(result.error, reason);
+    assert.equal(spawns.length, 0);
+  }
 });
 
 const codexEvents = [
