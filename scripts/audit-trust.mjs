@@ -64,7 +64,7 @@ function* jsonLines(file, accept = () => true) {
   }
 }
 
-function readLogs(home) {
+export function readLogs(home) {
   const dir = path.join(home, 'teams');
   if (!fs.existsSync(dir)) return [];
   const entries = [];
@@ -104,7 +104,7 @@ export function scrubSample(text) {
 }
 
 // loadRuns supplies inputs and identities. Read additional events for reply context and evidence.
-function readComms(dir, window) {
+export function readComms(dir, window, { includeOutputs = false } = {}) {
   const inputs = [];
   const evidence = [];
   const versions = [];
@@ -118,7 +118,7 @@ function readComms(dir, window) {
     };
     roles.set(run.id, identity.role);
     const own = run.inputs.filter(actualOwnerInput);
-    if (!own.some((e) => inWindow(tsOf(e.ts), window)) && Number(run.endTs) < window.since) continue;
+    if (!own.some((e) => inWindow(tsOf(e.ts), window)) && Number(run.endTs) < window.since - (includeOutputs ? 120 * MINUTE : 0)) continue;
     const extra = [...jsonLines(path.join(dir, run.id + '.jsonl'),
       (line) => /"type"\s*:\s*"(?:created|output|session|model)"|"versionId"\s*:/.test(line))].filter((e) => e.type !== 'input');
     const events = [...run.inputs, ...extra].map((e) => ({ ...e, ts: tsOf(e.ts) }))
@@ -141,7 +141,9 @@ function readComms(dir, window) {
         prev = { ts: e.ts, text: prefix + e.text };
         continuingReply = true;
         const splitEvidence = tail && !reportText(tail) && reportText(tail + e.text.slice(0, 80));
-        if (inWindow(e.ts, window) && (reportText(e.text) || splitEvidence)) evidence.push({ ...identity, ts: e.ts });
+        const isEvidence = includeOutputs ? e.ts >= window.since - 120 * MINUTE
+          : inWindow(e.ts, window) && (reportText(e.text) || splitEvidence);
+        if (isEvidence) evidence.push({ ...identity, ts: e.ts });
       }
       if (e.versionId && e.type !== 'input') versions.push({ ...identity, ts: e.ts, versionId: e.versionId });
       if (e.type !== 'input') continue;
@@ -242,7 +244,7 @@ export function revisionTimings(inputs, evidence) {
   return summarizeTimings(samples);
 }
 
-function decisionCards(logs, until) {
+export function decisionCards(logs, until) {
   const cards = new Map();
   for (const e of logs) {
     if (!isNeedsYouType(e.type) || !e.lane || e.ts >= until) continue;

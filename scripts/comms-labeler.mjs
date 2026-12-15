@@ -103,9 +103,9 @@ function readCache(cachePath) {
 }
 
 export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
-  cachePath = path.join(home, 'trust', 'labels.jsonl'), noLlm = false, forceModel = false,
-  reviewRun = oneShotReviewRun, timeoutMs = 45_000 } = {}) {
-  const cache = readCache(noLlm ? null : cachePath);
+  cachePath = path.join(home, 'trust', 'labels.jsonl'), noLlm = false, forceModel = false, useCacheWithoutModel = false,
+  reviewRun = oneShotReviewRun, timeoutMs = 45_000, canRequest = () => true } = {}) {
+  const cache = readCache(noLlm && !useCacheWithoutModel ? null : cachePath);
   const pending = new Map();
   const run = noLlm ? null : reviewRun(PROVIDERS.claude.cli, ARGS);
   let unavailable = false;
@@ -114,7 +114,7 @@ export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.j
     const prompt = buildLabelPrompt(input.text, input.prevAgentText);
     const usage = { ...ZERO_USAGE };
     let label;
-    for (let attempt = 0; attempt < 2 && !label; attempt++) {
+    for (let attempt = 0; attempt < 2 && !label && canRequest(); attempt++) {
       let response;
       const inputPrompt = attempt === 0 ? prompt
         : 'Return exactly one valid JSON object. The absence of a subcategory must be encoded as unquoted JSON null.\n' + prompt;
@@ -150,7 +150,7 @@ export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.j
     const key = cacheKey(input);
     const cached = cache.get(key);
     if (cached) return { ...cached.label, regex, labeler: 'haiku', usage: cached.usage, cached: true };
-    if (!run || unavailable) return fallback;
+    if (!run || unavailable || !canRequest()) return fallback;
     if (!key || !cachePath) return request(input, null, fallback);
     if (pending.has(key)) {
       const { runUsage, ...result } = await pending.get(key);
