@@ -1,6 +1,6 @@
 # vs_playtest
 
-A Godot 4 addon for the owner's playtesting. It docks a side chat to the game, and a 🐞 button captures a bug report: screenshot, the node under the cursor, scene, state, seed, logs and build hash. The report goes to the VibeSquad Squad you pick. Replies show up in the dock.
+A Godot 4 addon for the owner's playtesting. It docks a side chat to the game, and the Report button captures a bug report: screenshot, the node under the cursor, scene, state, seed, logs and build hash. The report goes to the VibeSquad Squad you pick. Replies show up in the dock.
 
 It is owner-only and local-only. It talks to a VibeSquad server on the same machine, with the owner's local token (`~/.vibesquad/local-token`, or `$VIBESQUAD_HOME/local-token`).
 
@@ -16,7 +16,8 @@ The env var `VS_PLAYTEST_UI_SCALE` sets the dock scale. Without it the addon use
 
 ## Use
 - `F4` opens and closes the dock. While it is open, it polls for replies every 3 seconds.
-- `F3` starts a bug capture. Click the node you mean, write a note, and send.
+- `Tab` or `Shift+Tab` switches between Chat and Review. `Esc` closes the dock.
+- `F3` starts a bug capture. Click the node you mean, write a note, and send. During capture, `Tab` switches Note/Apply. The Chat tab also has a mode button.
 - Reports retry with one `clientReportId`, so a retry never makes a second card.
 
 ### Hotkey defaults (changed in v1.2)
@@ -28,7 +29,7 @@ For a VS server that is not on this machine, set `vs_playtest/server_url` to `ht
 1. In VibeSquad's Pair Device dialog, mint a **Playtest code** (6 digits). The dialog shows the CA SHA-256 fingerprint.
 2. In the dock, type the code and press "Pair with VS". The addon fetches the CA from `/ca.crt` over plain http (nothing secret rides on it) and shows its SHA-256 fingerprint.
 3. Confirm the fingerprint matches the one in the VS dialog.
-4. The code is redeemed over https pinned to that CA. You are paired with the least-privilege `owner-playtest` role (report/thread only).
+4. The code is redeemed over https pinned to that CA. You are paired with the least-privilege `owner-playtest` role (reports, replies and local judgment creation).
 
 Plain http is refused for remote hosts (only the `/ca.crt` bootstrap fetch uses it), and the device token is sent only over TLS pinned to the confirmed VS CA. "Unpair" deletes both files. If the dock shows "Full owner token: re-pair with a Playtest code", this device was paired with an old full-owner code: Unpair, then pair again with a Playtest code.
 
@@ -104,6 +105,15 @@ Register it with the guarded `load()` shown under Game adapter.
 Override `get_encounters() -> Array[Dictionary]` to describe repeatable review checkpoints. It defaults to `[]`. In Godot, each record includes a stable `id` matching `^[a-z0-9_-]+$`, a human-readable `label`, and `reach` with a scene path and optional `cheat` (`id` and optional `args` array) and `seed`. Add optional `fixtures` for initial state and `covers` for the list of object or library refs exercised. `VSPlaytest.encounters()` filters invalid headers and returns JSON-safe records.
 
 Non-game workflows use the same record shape through the bridge. Give `reach` a `route` and optional setup `command` and `seed`. Use `fixtures` for input file, database snapshot, or JSON payload refs. Optional `outputs` can hold `screenshot` and `json` artifact refs for comparison.
+
+### Review a running build
+
+Open **F4 → Review**. Use **↑/↓** or **K/J** to select an encounter. **Enter** or **Space** loads its `res://` scene afresh. Once the scene is ready, the addon calls `apply_review_seed(value: String) -> bool` for a supplied seed, then runs the optional cheat. The default seed hook checks `get_seed()`. Override it to set a mutable seed and return true on success. The pane shows library refs from `covers` as text only.
+
+- **1 Keep**, **2 Prefer** and **3 Protect** submit `POST /__vibesquad/judgments` with `{teamId, objectRef: "encounter:<id>", versionId, kind}`. The dock shows `Saved jdg_…` on success. Row marks show the latest action in this running session.
+- **4 Flag** sends a text report with encounter context through `POST /__vibesquad/tester/report` using the current Note/Apply mode. Use F3 for a screenshot.
+- The owner thread poll sends `buildHash` from `get_build_hash()`. Use a 7–40 digit lowercase hex commit prefix. The sample accepts `VS_PLAYTEST_BUILD_HASH`. The server matches the newest ready version for the Squad using the report lookup. Without a match, jumping and flagging remain available.
+- The dock saves `reviewPosition` with `versionId`, `objectRef` and `sessionRef` per team. A saved position restores selection. Only the current build lookup authorizes the dock to use a version. Evidence stays under `VIBESQUAD_HOME` on the server.
 
 ## For agents
 How an agent inspects and drives the running game (attach recipe, `run_script` snippets, rules): `docs/lanes/playtest-overlay/README.md` in the VibeSquad repo.

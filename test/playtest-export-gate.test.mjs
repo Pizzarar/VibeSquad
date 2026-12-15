@@ -80,7 +80,7 @@ const withTmp = (fn) => { const out = mkdtempSync(join(tmpdir(), 'vsx-')); try {
 test('Release (text) has no vs_playtest paths and boots; Playtest keeps the addon', { skip }, () => withTmp((out) => {
   const r = exportPack(out, 'Release');
   assert.equal(r.paths, 0, r.listing);
-  assert.doesNotMatch(r.listing, /vs_playtest_adapter/);
+  assert.doesNotMatch(r.listing, /vs_playtest_adapter|(?:^|\/)(?:playable-versions|evidence)(?:\/|\.json)/mi);
   boots(out, r.pck);
   assert.ok(exportPack(out, 'Playtest').paths > 0);
 }));
@@ -88,7 +88,7 @@ test('Release (text) has no vs_playtest paths and boots; Playtest keeps the addo
 test('Release in compiled script mode (exclude filter) has no vs_playtest/adapter paths and boots', { skip }, () => withTmp((out) => {
   const r = exportPack(out, 'ReleaseCompiled');
   assert.equal(r.paths, 0, r.listing);
-  assert.doesNotMatch(r.listing, /vs_playtest_adapter/);
+  assert.doesNotMatch(r.listing, /vs_playtest_adapter|(?:^|\/)(?:playable-versions|evidence)(?:\/|\.json)/mi);
   boots(out, r.pck);
 }));
 

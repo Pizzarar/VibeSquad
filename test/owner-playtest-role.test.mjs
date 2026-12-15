@@ -1,6 +1,6 @@
 // PTO v1.1 R1 (docs/lanes/playtest-overlay/PLAN_V1_1_ROLE.md, Tier A: auth role + route gate): the least-privilege
 // `owner-playtest` device role for the Godot playtest addon. With a HEADER token it may file playtest reports and read/write
-// the reply thread on any Squad (cards stay owner-source `[Owner playtest]`) and read its own auth status; everything else is
+// the reply thread on any Squad (cards stay owner-source `[Owner playtest]`), create judgments and read its own auth status; everything else is
 // 403 before routing (PLAYTEST_ROUTE_ALLOWLIST, deny by default). It is never owner proof and never mints a pairing code.
 // Cookie-only, relayed and agent-header callers are refused, same as B1b. Every request goes through the real middleware.
 // Attacker cases are marked "attacker:".
@@ -136,7 +136,10 @@ const cardById = (id) => cards().find((c) => c.id === id);
 
 const REPORT = "/__vibesquad/tester/report";
 const THREAD = "/__vibesquad/tester/thread";
+const JUDGMENTS = "/__vibesquad/judgments";
+const review = { teamId: "efi", objectRef: "encounter:coin-hud-ten", versionId: "pv_sample1", kind: "keep" };
 const ALLOWED = [
+  { url: JUDGMENTS, method: "POST", body: review },
   { url: REPORT, method: "POST", body: { teamId: "efi", text: "x" } },
   { url: `${THREAD}?teamId=efi`, method: "GET" },
   { url: THREAD, method: "POST", body: { teamId: "efi", text: "x" } },
@@ -257,8 +260,58 @@ describe("owner-playtest header token: report + thread on any Squad", () => {
   });
 });
 
+describe("F4 Review", () => {
+  const post = (body, headers = bearer(play), local = false) => call({ url: JUDGMENTS, method: "POST", headers, body, local });
+
+  test("owner thread resolves only the ready build and both dock principals can record local judgments", async () => {
+    const { registerVersion, getVersion } = await import("../server/playable-versions.mjs");
+    await registerVersion({ project: "efi", commit: "abcdef012", versionId: review.versionId, kind: "ref" });
+    const lookup = hash => call({ url: THREAD + "?teamId=efi&buildHash=" + hash, headers: bearer(play) });
+    assert.equal((await lookup("abcdef0")).json().versionId, review.versionId);
+    assert.equal((await lookup("1234567")).json().versionId, null);
+    for (const kind of ["keep", "prefer", "protect"]) {
+      const result = await post({ ...review, kind });
+      assert.equal(result.status, 200, result.body);
+      const { judgment } = result.json();
+      assert.match(judgment.judgmentId, /^jdg_/);
+      assert.equal(judgment.createdBy, "device:" + deviceId("Godot dock"));
+      assert.equal(judgment.project, "efi");
+      assert.equal(judgment.scope, "local");
+      assert.equal(judgment.kind, kind);
+      assert.equal(judgment.objectRef, review.objectRef);
+      if (kind === "protect") assert.deepEqual(getVersion("efi", review.versionId).protectedBy, ["judgment:" + judgment.judgmentId]);
+    }
+    assert.equal((await post({ ...review, project: "efi" }, ownerLocal(), true)).status, 200);
+  });
+
+  test("a local owner cookie alone cannot authorize a dock judgment", async () => {
+    const hash = createHash("sha256").update("vs_local-cookie:" + auth.getLocalToken()).digest("hex");
+    const headers = { cookie: auth.LOCAL_COOKIE + "=" + hash, origin: "http://127.0.0.1:4180", "sec-fetch-site": "same-origin" };
+    assert.equal(auth.isLocalOwner(mkReq({ url: JUDGMENTS, headers, local: true })), true);
+    assert.equal((await post(review, headers, true)).status, 403);
+    assert.equal((await post(review, { ...headers, "x-vibesquad-token": "bad" }, true)).status, 403);
+  });
+
+  test("no tester access, project override, forged attribution, unsupported kind or invalid version", async () => {
+    const tester = await pcPair("Review tester", { role: "bug-tester", allowedTeams: ["efi"] });
+    assert.equal((await post(review, bearer(tester.token))).status, 403);
+    assert.equal((await call({ url: THREAD + "?teamId=efi&buildHash=abcdef0", headers: bearer(tester.token) })).json().versionId, undefined);
+    for (const [fields, status] of [
+      [{ teamId: undefined, project: "efi" }, 403], [{ teamId: "missing" }, 404], [{ project: "oth" }, 400],
+      [{ kind: "reject" }, 400], [{ kind: "flag" }, 400], [{ createdBy: "owner" }, 400], [{ scope: "broad" }, 400],
+      [{ versionId: "pv_missing" }, 404], [{ objectRef: "invalid" }, 400],
+    ]) {
+      const result = await post({ ...review, ...fields });
+      assert.equal(result.status, status, result.body);
+    }
+  });
+});
+
 describe("attacker: owner-playtest is denied everything else, before routing", () => {
   const DENIED = [
+    ["GET", JUDGMENTS], ["GET", JUDGMENTS + "/summary"], ["POST", JUDGMENTS + "/jdg_sample1/revoke", review],
+    ["POST", JUDGMENTS + "/jdg_sample1/scope", review], ["POST", JUDGMENTS + "/", review], ["PUT", JUDGMENTS, review],
+    ["GET", "/__vibesquad/versions?project=efi"],
     ["GET", "/__vibesquad/teams"],
     ["GET", "/api/teams"],
     ["POST", "/api/teams", { teams: [] }],
@@ -342,7 +395,7 @@ describe("attacker: owner-playtest is denied everything else, before routing", (
     assert.equal(auth.listDevices().length, codesBefore);
   });
 
-  test("cookie-only owner-playtest is 403 on report/thread (remote and loopback, same-origin or not)", async () => {
+  test("cookie-only owner-playtest is 403 on report/thread/judgments (remote and loopback, same-origin or not)", async () => {
     prompts.length = 0;
     const before = cards().length;
     const cookie = { cookie: `${auth.DEVICE_COOKIE}=${play}` };
@@ -357,7 +410,7 @@ describe("attacker: owner-playtest is denied everything else, before routing", (
     assert.equal(prompts.length, 0);
   });
 
-  test("a relayed owner-playtest device is 403 on report/thread, even with a token header riding along", async () => {
+  test("a relayed owner-playtest device is 403 on report/thread/judgments, even with a token header riding along", async () => {
     prompts.length = 0;
     const before = cards().length;
     const relayed = async (method, path, headers = {}, body) => {
@@ -380,7 +433,7 @@ describe("attacker: owner-playtest is denied everything else, before routing", (
     assert.equal(prompts.length, 0);
   });
 
-  test("owner-playtest token plus agent headers is 403 on report/thread and elsewhere", async () => {
+  test("owner-playtest token plus agent headers is 403 on report/thread/judgments and elsewhere", async () => {
     prompts.length = 0;
     const before = cards().length;
     const agentH = { "x-vs-agent-id": "rn-efibuddy", "x-vs-agent-token": "t" };
