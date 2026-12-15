@@ -343,6 +343,21 @@ test("agy requires only the isolated token and runs the G1 argv in an empty cwd"
   const { cwd, env } = spawns[0].options;
   assert.equal(existsSync(cwd), false);
   assert.equal(existsSync(env.HOME), false);
+  const prompt = "界".repeat(200_000);
+  behave = (child, { args, stdin }) => {
+    assert.deepEqual(args.slice(0, 2), ["--input-format", "stream-json"]);
+    assert.deepEqual(args.slice(-2), ["-p", ""]);
+    assert.equal(args[2], "--sandbox");
+    assert.equal(args[3], "--disable-slash-commands");
+    assert.ok(args[args.indexOf("--settings") + 1].includes('"read_file(*)"'));
+    assert.ok(stdin.endsWith("\n"));
+    assert.deepEqual(JSON.parse(stdin), { event: "user", message: { content: prompt } });
+    child.stdout.emit("data", streamResult);
+    child.emit("exit", 0);
+  };
+  const streamed = await council.runGuestSeat(guest, { capOpts, spawnImpl: fakeSpawn, prompt });
+  assert.equal(streamed.ok, true);
+  assert.equal(council.parseGuestOutput(streamed.text, streamed.parserKind).text, "Answer\n");
 });
 
 const codexEvents = [

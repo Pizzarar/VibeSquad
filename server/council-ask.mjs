@@ -260,7 +260,18 @@ async function runGuestCli(entry, model, { prompt, spawnImpl, signal }) {
   const spec = entry.oneShotGuest;
   const cmd = spec.cli ?? entry.cli;
   const input = String(prompt ?? "");
-  const args = spec.args.map(arg => arg === "{model}" ? model : arg === "{prompt}" ? input : arg);
+  const argvPrompt = spec.args.includes("{prompt}");
+  // Keep the proven one-shot argv for short prompts. Long prompts travel as one user event on stdin.
+  const argvSize = process.platform === "win32"
+    ? input.length + (input.match(/["\\]/g)?.length ?? 0)
+    : Buffer.byteLength(input);
+  const streamInput = spec.streamInputArgs && (input.includes("\0")
+    || argvSize > (process.platform === "win32" ? 28_000 : 96_000));
+  const printArg = streamInput ? "" : input;
+  const args = spec.args.map(arg => arg === "{model}" ? model : arg === "{prompt}" ? printArg : arg);
+  if (streamInput) args.unshift(...spec.streamInputArgs);
+  const stdin = streamInput ? JSON.stringify({ event: "user", message: { content: input } }) + "\n"
+    : argvPrompt ? "" : input;
   const root = mkdtempSync(join(tmpdir(), "vs-guest-"));
   const cwd = join(root, "cwd");
   const home = join(root, "home");
@@ -289,7 +300,7 @@ async function runGuestCli(entry, model, { prompt, spawnImpl, signal }) {
         else reject(new Error(err || `exit ${code}`));
       });
       child.stdin.on?.("error", reject);
-      child.stdin.end(spec.args.includes("{prompt}") ? "" : input);
+      child.stdin.end(stdin);
     });
   } catch (e) {
     if (child && !signal.aborted && child.exitCode === null) killTree(child);

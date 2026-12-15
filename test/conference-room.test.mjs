@@ -9,7 +9,7 @@ import { updateJsonFile } from "../server/file-lock.mjs";
 import { spawnFamily } from "../server/provider-failover.mjs";
 import { GUEST_PARSERS } from "../server/provider-registry.mjs";
 import { guestSeats } from "../server/council-ask.mjs";
-import { buildRelayPrompt, createConferenceRoom, handleConference, PREAMBLE } from "../server/conference-room.mjs";
+import { createConferenceRoom, handleConference, PREAMBLE } from "../server/conference-room.mjs";
 import { getLocalToken } from "../server/auth.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
@@ -98,23 +98,23 @@ test("ten relays use only current replies and the slate, with flat packet cost",
   for (let i = 0; i < 3; i++) assert.ok(Math.abs(prompts[27 + i].prompt.length / prompts[3 + i].prompt.length - 1) <= 0.1);
 });
 
-test("maximal lineup keeps every seat represented, clamps message, output, packet and slate independently", async () => {
+test("maximal lineup keeps every seat represented, caps replies and prior-seat excerpts while preserving the pitch and Slate", async () => {
   const prompts = [];
   const { id } = await service.create({ ...spec, lineup: lineup(8), slate: "s".repeat(20_000) });
   opts.runGuest = ({ prompt }) => {
     prompts.push(prompt);
     const long = "x".repeat(prompts.length === 1 ? 40_000 : prompts.length === 8 ? 200_001 : 200_000);
-    return prompts.length === 8 ? final(long, "y".repeat(16_001)) : answer(long);
+    return prompts.length === 8 ? final(long, "y".repeat(200_001)) : answer(long);
   };
   const { round } = await service.round(id, { message: "m".repeat(5000) });
-  assert.equal(round.owner.length, 4000);
-  assert.equal(round.slateAfter, "y".repeat(16_000));
+  assert.equal(round.owner, "m".repeat(5000));
+  assert.equal(round.slateAfter, "y".repeat(200_000));
   assert.equal(round.replies[0].text, "x".repeat(40_000));
   for (const r of round.replies.slice(1)) assert.equal(r.text, "x".repeat(200_000));
   assert.deepEqual(stored()[0].rounds[0].replies, round.replies);
-  assert.ok(prompts[0].includes("s".repeat(16_000)));
+  assert.ok(prompts[0].includes("s".repeat(20_000)));
   assert.ok(prompts[1].includes(round.replies[0].text));
-  for (const p of prompts) assert.ok(p.length <= 96_000 && p.endsWith("</packet>"));
+  for (const p of prompts) assert.ok(p.length <= 122_000 && p.endsWith("</packet>"));
   for (let i = 1; i < 8; i++) assert.ok(prompts.at(-1).includes(`Seat ${i} (${guest.label}): x`));
 });
 
@@ -133,7 +133,7 @@ test("three long seat answers end at sentence boundaries and fit the relay packe
   assert.deepEqual(round.replies.map(r => r.text), [long, long, long]);
   assert.equal(round.slateAfter, "summary");
   assert.equal(prompts.length, 3);
-  for (const prompt of prompts) assert.ok(prompt.length <= 96_000 && prompt.endsWith("</packet>"));
+  for (const prompt of prompts) assert.ok(prompt.length <= 113_000 && prompt.endsWith("</packet>"));
   const excerpts = prompts[2].split("\n").filter(line => /^Seat [12] /.test(line));
   assert.equal(excerpts.length, 2);
   for (const [i, line] of excerpts.entries()) {
@@ -156,20 +156,6 @@ test("a finalizer sees two complete 40,000-character replies and its Slate carri
   for (const reply of replies) assert.ok(prompts[2].includes(reply));
   await service.round(id, { message: "follow-up" });
   assert.ok(prompts[3].includes(slate));
-});
-
-test("agy packets fit host argv even with multibyte or quoted earlier replies", () => {
-  const seat = { provider: "antigravity-cli", label: "Gemini" };
-  const build = (platform, text) => buildRelayPrompt({
-    slate: "s".repeat(16_000), owner: "pitch", replies: [{ seatIndex: 0, seat, status: "ok", text }],
-    isFinalizer: true, seat, platform,
-  });
-  const linux = build("linux", "界".repeat(40_000));
-  assert.ok(Buffer.byteLength(linux) <= 96_000);
-  assert.match(linux, /Seat 1 \(Gemini\): 界+ …\(cut\)/);
-  const windows = build("win32", '"'.repeat(40_000));
-  assert.ok(windows.length + (windows.match(/["\\]/g)?.length ?? 0) <= 28_000);
-  assert.match(windows, /Seat 1 \(Gemini\): "+ …\(cut\)/);
 });
 
 test("timeout and error become no answer, then the finalizer runs", async () => {
@@ -317,6 +303,50 @@ test("owner create, detail, patch, archive and squad filters", async () => {
   for (const body of [{ lineup: null }, { lineup: lineup(9) }, { finalizer: -1 }, { finalizer: 3 }]) {
     assert.equal((await call("PATCH", `rooms/${room.id}`, body)).status, 400);
   }
+});
+
+test("long owner pitches and Slates survive the HTTP route and reach every seat intact", async () => {
+  const slate = "界".repeat(199_990) + "Slate end!";
+  const { status, room } = await call("POST", "rooms", { ...spec, slate });
+  assert.equal(status, 200);
+  assert.equal(room.slate, slate);
+  const prompts = [];
+  opts.runGuest = ({ prompt }) => {
+    prompts.push(prompt);
+    return answer("seat reply");
+  };
+  for (const length of [20_000, 200_000]) {
+    const pitch = "  " + "é".repeat(length - 4) + "  ";
+    const result = await call("POST", "rooms/" + room.id + "/round", { message: pitch });
+    assert.equal(result.status, 200);
+    assert.equal(result.round.owner, pitch);
+    assert.equal(stored()[0].rounds.at(-1).owner, pitch);
+    assert.equal(prompts.length, 3);
+    for (const prompt of prompts.splice(0)) {
+      assert.ok(prompt.includes("\nOwner: " + pitch + "\n"));
+      assert.ok(prompt.includes("\nSlate: " + slate + "\n"));
+    }
+  }
+});
+
+test("oversized pitch and Slate return HTTP 400 without mutating the room", async () => {
+  const { room } = await call("POST", "rooms", { ...spec, slate: "original" });
+  const path = "rooms/" + room.id;
+  const tooLong = "界".repeat(200_001);
+  const slateError = { status: 400, ok: false, error: "slate exceeds the 200,000-character limit" };
+  assert.deepEqual(await call("PATCH", path, { slate: tooLong }), slateError);
+  assert.deepEqual(await call("POST", "rooms", { ...spec, slate: tooLong }), slateError);
+  for (const message of [tooLong, " ".repeat(200_001)]) {
+    assert.deepEqual(await call("POST", path + "/round", { message }), {
+      status: 400, ok: false, error: "message exceeds the 200,000-character limit",
+    });
+  }
+  assert.deepEqual(await call("PATCH", path, { title: "x".repeat(201) }), {
+    status: 400, ok: false, error: "title exceeds the 200-character limit",
+  });
+  const { room: storedRoom } = await call("GET", path);
+  assert.equal(storedRoom.slate, "original");
+  assert.deepEqual(storedRoom.rounds, []);
 });
 
 test("round and each reply are durable before next seat, conflicts are 409, stop aborts and skips remaining seats", { timeout: 5000 }, async () => {

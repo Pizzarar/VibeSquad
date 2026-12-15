@@ -1,4 +1,5 @@
 import { appendFileSync, copyFileSync, createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { isProfileDisabled } from "./provider-failover.mjs";
 import { PROVIDER_IDS, modeRow, providerModeKey, providerSwitchIds } from "./provider-registry.mjs";
@@ -292,21 +293,23 @@ const overSpawnBudget = (res) => {
 function readBody(req, limit = MAX_BODY_BYTES) {
   return new Promise((ok, fail) => {
     let body = "";
+    const decoder = new StringDecoder("utf8");
     let size = 0;
     let done = false;
     req.on("data", (c) => {
       if (done) return;
-      size += c.length;
+      size += Buffer.byteLength(c);
       if (size > limit) {
         done = true;
         fail(Object.assign(new Error("payload too large"), { status: 413 }));
         return;
       }
-      body += c;
+      body += typeof c === "string" ? c : decoder.write(c);
     });
     req.on("end", () => {
       if (done) return;
       try {
+        body += decoder.end();
         ok(parseJsonWithBom(body || "{}"));
       } catch (e) {
         fail(e);
@@ -2902,7 +2905,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path.startsWith("/__vibesquad/conference/")) {
       // Room titles are owner input. Preserve only that exception to the internal body key filter.
       const readRoomBody = async (r) => {
-        const body = await readBody(r, 128 * 1024);
+        // Leave room for JSON escaping so field validation can report the character limit.
+        const body = await readBody(r, 2 * 1024 * 1024);
         if (!body || typeof body !== "object" || Array.isArray(body)) return null;
         return { ...sanitizeBody(body), title: body.title };
       };
