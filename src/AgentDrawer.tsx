@@ -41,6 +41,7 @@ import { contextMessages, useCouncilAsks } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
 import { composeMessage, setAgentCwd, stageFiles, useAttachments } from "./attachments";
 import { BoringAgentHeader } from "./BoringAgentHeader";
+import { ChatPromiseStatus } from "./ChatPromiseStatus";
 import { useAgentConfig } from "./useAgentConfig";
 import { useVibe } from "./AngelBezel";
 import { DrawerHeader, normalizeProviderId, providerSwitchConfig, type ProviderSwitchTarget } from "./DrawerHeader";
@@ -696,6 +697,11 @@ ${draft}`);
         onToggleDock={() => !chatOnly && setDockOpen((v) => !v)}
         chatOnly={chatOnly}
       />
+      )}
+
+      {vibe === "boring" && (
+        <ChatPromiseStatus active={active} teamId={resolvedLaneId ? team.id : labels.team} laneId={resolvedLaneId}
+          thinkingSpace={isRiffBot || bustRoleForAgent(agent) === "overlord"} />
       )}
 
       {!boringChat && permCards}

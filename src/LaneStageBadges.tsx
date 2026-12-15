@@ -3,13 +3,21 @@ import { laneStageBadges, type LaneStageSummary, type StudioLaneStages } from ".
 import "./laneStage.css";
 
 let pendingStages: Promise<StudioLaneStages | null> | undefined;
+const STAGES_CHANGED = "vs:proposal-stages-changed";
+
+export function refreshLaneStages() {
+  pendingStages = undefined;
+  window.dispatchEvent(new Event(STAGES_CHANGED));
+}
 
 function fetchLaneStages() {
-  pendingStages ??= fetch("/__vibesquad/proposals/stages")
+  if (pendingStages) return pendingStages;
+  const request = fetch("/__vibesquad/proposals/stages")
     .then(async (response) => response.ok ? (await response.json()).stages ?? null : null)
     .catch(() => null)
-    .finally(() => { pendingStages = undefined; });
-  return pendingStages;
+    .finally(() => { if (pendingStages === request) pendingStages = undefined; });
+  pendingStages = request;
+  return request;
 }
 
 export function useLaneStages(active: boolean, refreshTick = 0) {
@@ -19,11 +27,22 @@ export function useLaneStages(active: boolean, refreshTick = 0) {
       setStages(null);
       return;
     }
-    let current = true;
-    void fetchLaneStages().then((result) => {
-      if (current) setStages(result);
-    });
-    return () => { current = false; };
+    let latest: ReturnType<typeof fetchLaneStages> | undefined;
+    const load = () => {
+      const request = fetchLaneStages();
+      latest = request;
+      void request.then((result) => {
+        if (request === latest) setStages(result);
+      });
+    };
+    load();
+    window.addEventListener(STAGES_CHANGED, load);
+    window.addEventListener("focus", load);
+    return () => {
+      latest = undefined;
+      window.removeEventListener(STAGES_CHANGED, load);
+      window.removeEventListener("focus", load);
+    };
   }, [active, refreshTick]);
   return stages;
 }

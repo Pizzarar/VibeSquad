@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { refreshLaneStages } from "./LaneStageBadges";
 import type { DocDiff, LaneProposals, LaneProposalStage, LessonEntry, ProposalRecord } from "./proposalsViewTypes";
-import { filterProposalsForView, getAuthBadgeInfo, parsePresentationDefaults, summarizeDocDiff,
+import { buildEligible, filterProposalsForView, getAuthBadgeInfo, parsePresentationDefaults, summarizeDocDiff,
   type ProposalViewMode, type ViewProposal } from "./proposalsViewLogic";
 
 type Target = { lane: string; team?: string };
@@ -96,6 +97,7 @@ const MODES: Record<ProposalViewMode, string> = {
   "open-assumptions": "Open Assumptions",
   "open-dissent": "Open Dissent",
   compact: "Compact",
+  authorized: "Authorized",
 };
 
 const STAGES: Record<LaneProposalStage, string> = {
@@ -132,19 +134,16 @@ function editPatch(edit: Edit) {
   return Object.fromEntries(Object.entries(edit.values).filter(([key, value]) => value.trim() !== edit.original[key]));
 }
 
-function buildEligible({ status }: ProposalRecord) {
-  return status !== "rejected" && status !== "superseded";
-}
-
 type ProposalResponse = { proposals: ViewProposal[]; stage: LaneProposalStage };
 type MutationResponse = { doc: LaneProposals; stage?: LaneProposalStage };
 
-export function ProposalsDocView({ lane, team, owner, onDirtyChange }: Target & {
+export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange }: Target & {
   owner: boolean;
+  initialMode?: ProposalViewMode;
   onDirtyChange: (dirty: boolean) => void;
 }) {
   const [data, setData] = useState<ProposalResponse>();
-  const [mode, setMode] = useState<ProposalViewMode>();
+  const [mode, setMode] = useState<ProposalViewMode | undefined>(initialMode);
   const [defaultMode, setDefaultMode] = useState<ProposalViewMode>("all");
   const [edit, setEdit] = useState<Edit>();
   const [busy, setBusy] = useState(false);
@@ -182,6 +181,7 @@ export function ProposalsDocView({ lane, team, owner, onDirtyChange }: Target & 
       setData({ proposals, stage: stage ?? (proposals.some((p) => buildEligible(p) && p.authorizationState === "authorized")
         ? "authorized" : "exploring") });
       setGeneration((value) => value + 1);
+      refreshLaneStages();
       return true;
     } catch (e) {
       setError((e as Error).message);

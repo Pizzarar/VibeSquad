@@ -1,0 +1,26 @@
+.thinking-space-pill {
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font: inherit;
+  font-size: var(--t-ui);
+}
+
+button.thinking-space-pill { cursor: pointer; }
+button.thinking-space-pill:hover { background: var(--surface-3); }
+button.thinking-space-pill:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+
+.chat-promise-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  flex: 0 0 auto;
+  padding: 4px 14px;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border);
+  font-size: var(--t-ui);
+}

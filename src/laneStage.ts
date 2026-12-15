@@ -8,6 +8,10 @@ export type LaneStageSummary = {
 
 export type StudioLaneStages = Record<string, Record<string, LaneStageSummary>>;
 
+export function projectHasAuthorizedWork(lanes: StudioLaneStages[string] | undefined): boolean | undefined {
+  return lanes && Object.values(lanes).some(({ stage }) => stage === "authorized");
+}
+
 const stageLabels = {
   captured: "Captured",
   exploring: "Exploring",

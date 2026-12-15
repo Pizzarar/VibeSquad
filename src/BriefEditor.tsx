@@ -24,7 +24,7 @@ export function extractBriefMermaidBlocks(markdown: string): string[] {
 
 type Props = BriefTarget & { onClose: () => void };
 
-export function BriefEditor({ laneId, laneName, squadId, onClose }: Props) {
+export function BriefEditor({ laneId, laneName, squadId, initialView, onClose }: Props) {
   const { agents } = usePaseo();
   const owner = useDeviceRole() === "owner";
   const live = useMemo(() => {
@@ -39,8 +39,8 @@ export function BriefEditor({ laneId, laneName, squadId, onClose }: Props) {
   const [error, setError] = useState("");
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [mode, setMode] = useState<"edit" | "preview">("edit");
-  const [tab, setTab] = useState<"brief" | "proposals">("brief");
-  const [proposalsOpened, setProposalsOpened] = useState(false);
+  const [tab, setTab] = useState<"brief" | "proposals">(initialView ? "proposals" : "brief");
+  const [proposalsOpened, setProposalsOpened] = useState(!!initialView);
   const [proposalDirty, setProposalDirty] = useState(false);
   const [notifyBrainstorm, setNotifyBrainstorm] = useState(false);
   const [briefGeneration, setBriefGeneration] = useState(0);
@@ -144,7 +144,7 @@ export function BriefEditor({ laneId, laneName, squadId, onClose }: Props) {
           onClick={() => { setProposalsOpened(true); setTab("proposals"); }}>Proposals</button>
       </div>
       {proposalsOpened && <div hidden={tab !== "proposals"}>
-        <ProposalsDocView lane={laneId} team={squadId} owner={owner}
+        <ProposalsDocView lane={laneId} team={squadId} owner={owner} initialMode={initialView}
           onDirtyChange={(value) => { setProposalDirty(value); setConfirmDiscard(false); }} />
       </div>}
       <div hidden={tab !== "brief"}>
@@ -235,5 +235,5 @@ export function BriefEditorHost() {
   const [target, setTarget] = useState<BriefTarget | null>(null);
   useEffect(() => onOpenBriefEditor(setTarget), []);
   if (!target) return null;
-  return <BriefEditor key={JSON.stringify([target.squadId, target.laneId])} {...target} onClose={() => setTarget(null)} />;
+  return <BriefEditor key={JSON.stringify([target.squadId, target.laneId, target.initialView])} {...target} onClose={() => setTarget(null)} />;
 }
