@@ -116,7 +116,7 @@ export function BriefEditor({ laneId, laneName, squadId, initialView, onClose }:
   const over = text.length >= MAX_BRIEF_CHARS;
   return (
     <Modal
-      title={`Brief · ${laneName || laneId}`}
+      title={`${tab === "proposals" ? "Proposals" : "Brief"} · ${laneName || laneId}`}
       onClose={close}
       wide
       footer={
@@ -129,7 +129,7 @@ export function BriefEditor({ laneId, laneName, squadId, initialView, onClose }:
                 : ""}
           </span>
           <button className="btn ghost" onClick={close}>
-            {confirmDiscard ? "Discard" : "Cancel"}
+            {confirmDiscard ? "Discard" : dirty || proposalDirty ? "Cancel" : "Close"}
           </button>
           {tab === "brief" && <button className="btn ok" disabled={!dirty || saving || loading || over} onClick={() => void save()} data-testid="brief-save">
             {saving ? "Saving…" : "Save"}

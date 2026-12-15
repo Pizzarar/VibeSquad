@@ -5,7 +5,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
-import { authorizeProposalBuild, readLaneProposals, revokeProposalBuild, upsertProposal } from "../server/proposals.mjs";
+import { applyToProposal, assertAuthorizedPromise, authorizeProposalBuild, readLaneProposals, revokeProposalBuild, setProposalPromise, upsertProposal } from "../server/proposals.mjs";
 import { laneStageBadges } from "../src/laneStage.ts";
 import { directionServer, team } from "./helpers/desk-direction.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
@@ -54,6 +54,30 @@ async function seedStudio(t) {
   return { home, base };
 }
 
+test("the stage API distinguishes authorized Apply captures from dispatchable promises", async (t) => {
+  const { home, base } = await directionServer(t);
+  const { proposal } = applyToProposal(team.id, "design", {
+    sourceRef: "message:rn-111/123", text: "Try a smaller menu", kind: "explore", title: "Menu",
+  }, owner, home);
+  const readStage = async () => {
+    const response = await fetch(base + stagePath, { headers: ownerHeaders() });
+    assert.equal(response.status, 200);
+    return (await response.json()).stages.studio.design;
+  };
+  const authorize = (revision) => authorizeProposalBuild(team.id, "design", { proposalId: proposal.id, revision }, owner, home);
+  authorize(proposal.revision);
+  assert.equal(assertAuthorizedPromise(team.id, "design", proposal.id, home).reason, "promise_missing");
+  assert.deepEqual(await readStage(), { stage: "authorized", authorizationStates: ["authorized"], hasAuthorizedPromise: false });
+
+  const { proposal: withTerms } = setProposalPromise(team.id, "design", proposal.id, {
+    kind: "explore", curiosity: "Is a smaller menu quicker?", experiment: "Profile it", spendingLimit: { maxUnits: 1 },
+  }, owner, home);
+  assert.equal((await readStage()).hasAuthorizedPromise, false);
+  authorize(withTerms.revision);
+  assert.equal(assertAuthorizedPromise(team.id, "design", proposal.id, home).authorized, true);
+  assert.deepEqual(await readStage(), { stage: "authorized", authorizationStates: ["authorized"], hasAuthorizedPromise: true });
+});
+
 test("studio summary agrees with the lane API and rejects writes", async (t) => {
   const { home, base } = await seedStudio(t);
   const request = (path, method = "GET", headers = ownerHeaders()) => fetch(base + path, { method, headers });
@@ -62,13 +86,13 @@ test("studio summary agrees with the lane API and rejects writes", async (t) => 
   assert.equal(response.status, 200);
   const { stages } = await response.json();
   assert.deepEqual(stages, { studio: {
-    captured: { stage: "captured", authorizationStates: [] },
-    exploring: { stage: "exploring", authorizationStates: ["none"] },
-    authorized: { stage: "authorized", authorizationStates: ["authorized"] },
-    stale: { stage: "exploring", authorizationStates: ["stale"] },
-    revoked: { stage: "exploring", authorizationStates: ["revoked"] },
-    spec: { stage: "exploring", authorizationStates: [] },
-    combined: { stage: "authorized", authorizationStates: ["authorized", "stale", "revoked"] },
+    captured: { stage: "captured", authorizationStates: [], hasAuthorizedPromise: false },
+    exploring: { stage: "exploring", authorizationStates: ["none"], hasAuthorizedPromise: false },
+    authorized: { stage: "authorized", authorizationStates: ["authorized"], hasAuthorizedPromise: false },
+    stale: { stage: "exploring", authorizationStates: ["stale"], hasAuthorizedPromise: false },
+    revoked: { stage: "exploring", authorizationStates: ["revoked"], hasAuthorizedPromise: false },
+    spec: { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
+    combined: { stage: "authorized", authorizationStates: ["authorized", "stale", "revoked"], hasAuthorizedPromise: false },
   } });
   for (const [lane, summary] of Object.entries(stages.studio)) {
     const reply = await request(`/__vibesquad/proposals?team=studio&lane=${lane}`);
@@ -98,10 +122,10 @@ test("studio summary reads legacy Inbox lanes through the proposal store", async
     return (await response.json()).stages.studio;
   };
   const stages = await readStages();
-  assert.deepEqual(stages["main-game"], { stage: "captured", authorizationStates: [] });
+  assert.deepEqual(stages["main-game"], { stage: "captured", authorizationStates: [], hasAuthorizedPromise: false });
   assert.equal(stages.corrupt, undefined);
   upsertProposal(team.id, "main-game", { id: "menu", title: "Menu" }, owner, home);
-  assert.deepEqual((await readStages())["main-game"], { stage: "exploring", authorizationStates: ["none"] });
+  assert.deepEqual((await readStages())["main-game"], { stage: "exploring", authorizationStates: ["none"], hasAuthorizedPromise: false });
 });
 
 test("stage summary preserves BOM-prefixed registry, inbox and proposal bytes", async (t) => {
@@ -118,14 +142,14 @@ test("stage summary preserves BOM-prefixed registry, inbox and proposal bytes", 
   const response = await fetch(base + stagePath, { headers: ownerHeaders() });
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).stages.studio, {
-    captured: { stage: "captured", authorizationStates: [] },
-    exploring: { stage: "exploring", authorizationStates: ["none"] },
-    authorized: { stage: "authorized", authorizationStates: ["authorized"] },
-    stale: { stage: "exploring", authorizationStates: ["stale"] },
-    revoked: { stage: "exploring", authorizationStates: ["revoked"] },
-    spec: { stage: "exploring", authorizationStates: [] },
-    combined: { stage: "authorized", authorizationStates: ["authorized", "stale", "revoked"] },
-    "main-game": { stage: "captured", authorizationStates: [] },
+    captured: { stage: "captured", authorizationStates: [], hasAuthorizedPromise: false },
+    exploring: { stage: "exploring", authorizationStates: ["none"], hasAuthorizedPromise: false },
+    authorized: { stage: "authorized", authorizationStates: ["authorized"], hasAuthorizedPromise: false },
+    stale: { stage: "exploring", authorizationStates: ["stale"], hasAuthorizedPromise: false },
+    revoked: { stage: "exploring", authorizationStates: ["revoked"], hasAuthorizedPromise: false },
+    spec: { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
+    combined: { stage: "authorized", authorizationStates: ["authorized", "stale", "revoked"], hasAuthorizedPromise: false },
+    "main-game": { stage: "captured", authorizationStates: [], hasAuthorizedPromise: false },
   });
   for (const [index, file] of files.entries()) {
     assert.ok(readFileSync(file).equals(before[index]), `${file} bytes changed`);
@@ -142,7 +166,7 @@ test("stage summary authenticates a paired owner without writing auth files", as
 
   const response = await fetch(base + stagePath, { headers: { "x-vs-device-token": token } });
   assert.equal(response.status, 200);
-  assert.deepEqual((await response.json()).stages.studio.design, { stage: "captured", authorizationStates: [] });
+  assert.deepEqual((await response.json()).stages.studio.design, { stage: "captured", authorizationStates: [], hasAuthorizedPromise: false });
   assert.ok(readFileSync(devices).equals(before), "devices.json bytes changed");
   assert.throws(() => readFileSync(join(home, "local-token")), { code: "ENOENT" });
 });

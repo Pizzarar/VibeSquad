@@ -23,7 +23,7 @@ export function getAuthBadgeInfo(proposal: Pick<ProposalRecord, "revision" | "bu
 
 export function filterProposalsForView(proposals: ViewProposal[], mode: ProposalViewMode) {
   return proposals.flatMap((proposal) => {
-    if (mode === "authorized" && (!buildEligible(proposal) || getAuthBadgeInfo(proposal).state !== "authorized")) return [];
+    if (mode === "authorized" && (!proposal.promise || !buildEligible(proposal) || getAuthBadgeInfo(proposal).state !== "authorized")) return [];
     const full = mode === "all" || mode === "authorized";
     const comparisons = full || mode === "today-vs-proposed" ? proposal.comparisons : [];
     const assumptions = full ? proposal.assumptions : mode === "open-assumptions"

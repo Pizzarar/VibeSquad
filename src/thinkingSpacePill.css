@@ -1,26 +1,40 @@
-.thinking-space-pill {
+.thinking-space-pill,
+html[data-vibe="boring"] .thinking-space-pill,
+html[data-vibe="boring"] .drawer-head .chat-promise-status .thinking-space-pill {
   max-width: 100%;
   padding: 2px 8px;
   border: 1px solid var(--border);
   border-radius: 999px;
   background: var(--surface-2);
-  color: var(--text-2);
+  color: var(--text-1);
   font: inherit;
   font-size: var(--t-ui);
+  text-align: start;
+  white-space: normal;
 }
 
 button.thinking-space-pill { cursor: pointer; }
-button.thinking-space-pill:hover { background: var(--surface-3); }
-button.thinking-space-pill:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+html button.thinking-space-pill:hover { background: var(--surface-3); }
+button.thinking-space-pill:focus-visible,
+button.chat-promise-empty:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
 
 .chat-promise-status {
-  display: flex;
+  display: inline-flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 4px 10px;
-  flex: 0 0 auto;
-  padding: 4px 14px;
-  background: var(--surface-1);
-  border-bottom: 1px solid var(--border);
+  gap: 4px 8px;
+  min-width: 0;
   font-size: var(--t-ui);
+}
+
+button.chat-promise-empty,
+html[data-vibe="boring"] .drawer-head .chat-promise-status .chat-promise-empty {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  cursor: pointer;
 }

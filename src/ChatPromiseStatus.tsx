@@ -3,23 +3,30 @@ import { projectHasAuthorizedWork } from "./laneStage";
 import { openBriefEditor } from "./pinActions";
 import { ThinkingSpacePill } from "./ThinkingSpacePill";
 
-export function ChatPromiseStatus({ active, teamId, laneId, thinkingSpace }: {
+export function ChatPromiseStatus({ active, teamId, projectName, laneId, laneName }: {
   active: boolean;
   teamId?: string;
+  projectName: string;
   laneId: string;
-  thinkingSpace: boolean;
+  laneName: string;
 }) {
   const stages = useLaneStages(active && !!teamId);
-  const noAuthorizedWork = !!teamId && projectHasAuthorizedWork(stages?.[teamId]) === false;
-  if (!thinkingSpace && !noAuthorizedWork) return null;
-
+  const lanes = teamId ? stages?.[teamId] : undefined;
+  const noAuthorizedWork = projectHasAuthorizedWork(lanes) === false;
   const openPromises = teamId && laneId
-    ? () => openBriefEditor({ squadId: teamId, laneId, initialView: "authorized" })
+    ? () => openBriefEditor({
+      squadId: teamId, laneId, laneName,
+      initialView: lanes?.[laneId]?.hasAuthorizedPromise ? "authorized" : "all",
+    })
     : undefined;
   return (
-    <div className="chat-promise-status">
-      {thinkingSpace && <ThinkingSpacePill onOpenPromises={openPromises} />}
-      {noAuthorizedWork && <span className="muted">No authorized work</span>}
-    </div>
+    <span className="chat-promise-status">
+      <ThinkingSpacePill onOpenPromises={openPromises} />
+      {noAuthorizedWork && (openPromises ? (
+        <button type="button" className="chat-promise-empty" onClick={openPromises} title="View this lane’s proposals">
+          No authorized work in {projectName}
+        </button>
+      ) : <span className="muted">No authorized work in {projectName}</span>)}
+    </span>
   );
 }

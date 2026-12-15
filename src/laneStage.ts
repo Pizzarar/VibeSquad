@@ -4,12 +4,17 @@ export type ProposalBuildAuthState = "authorized" | "stale" | "revoked" | "none"
 export type LaneStageSummary = {
   stage: LaneProposalStage;
   authorizationStates: ProposalBuildAuthState[];
+  hasAuthorizedPromise?: boolean;
 };
 
 export type StudioLaneStages = Record<string, Record<string, LaneStageSummary>>;
 
 export function projectHasAuthorizedWork(lanes: StudioLaneStages[string] | undefined): boolean | undefined {
-  return lanes && Object.values(lanes).some(({ stage }) => stage === "authorized");
+  if (!lanes) return undefined;
+  const summaries = Object.values(lanes);
+  if (summaries.some(({ hasAuthorizedPromise }) => hasAuthorizedPromise === true)) return true;
+  if (summaries.every(({ hasAuthorizedPromise }) => hasAuthorizedPromise === false)) return false;
+  return undefined;
 }
 
 const stageLabels = {

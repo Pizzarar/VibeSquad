@@ -69,7 +69,7 @@ import { readLessons } from "./lessons.mjs";
 import { readLaneSpec } from "./lane-spec.mjs";
 import {
   OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals,
-  applyToProposal, authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage,
+  applyToProposal, authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage, laneHasAuthorizedPromise,
   PROPOSAL_ID_RE, assertAuthorizedPromise, recordProposalChoice, setProposalPromise,
   upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
 } from "./proposals.mjs";
@@ -1301,7 +1301,9 @@ function handleProposalStages(req, res, rootDir) {
         const doc = readLaneProposals(teamId, laneId, rootDir, baseDir);
         if (doc.unreadable) continue;
         const authorizationStates = [...new Set(doc.proposals.map(proposalBuildAuthState))];
-        summaries.push([laneId, { stage: proposalStage(doc, teamId, rootDir, baseDir), authorizationStates }]);
+        summaries.push([laneId, {
+          stage: proposalStage(doc, teamId, rootDir, baseDir), authorizationStates, hasAuthorizedPromise: laneHasAuthorizedPromise(doc),
+        }]);
       }
       return [teamId, Object.fromEntries(summaries)];
     }));

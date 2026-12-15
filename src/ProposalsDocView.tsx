@@ -214,6 +214,7 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
     }
   };
 
+  const showAll = () => setMode("all");
   const currentMode = mode ?? defaultMode;
   const visible = filterProposalsForView(data?.proposals ?? [], currentMode);
   const editButton = (label: string, kind: RecordKind, proposalId?: string, record?: { id: string } & object) =>
@@ -252,8 +253,10 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
   );
   return (
     <section aria-label="Proposals">
-      {data && <p>Stage <strong>{STAGES[data.stage]}</strong></p>}
-      <div role="group" aria-label="Proposal view" style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
+      {data && <p>Stage <strong>{STAGES[data.stage]}</strong>
+        {data.stage === "exploring" && " · No promise is authorized for build yet."}
+      </p>}
+      <div className="proposal-view-filters" role="group" aria-label="Proposal view" style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
         {(Object.keys(MODES) as ProposalViewMode[]).map((view) => (
           <button key={view} type="button" className={`btn ghost${currentMode === view ? " active" : ""}`}
             aria-pressed={currentMode === view} onClick={() => setMode(view)}>{MODES[view]}</button>
@@ -264,11 +267,20 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
       {!data && !error && <p role="status">Loading proposals…</p>}
       {data && currentMode === "all" && editButton("Add proposal", "proposal")}
       {!visible.some(({ id }) => id === edit?.proposalId) && editor}
-      {data && !visible.length && <p className="muted">{currentMode === "all" ? "No proposals yet." : "No proposals match this view."}</p>}
+      {data && !visible.length && (currentMode === "authorized" ? (
+        <p>No complete promises are authorized for build.{" "}
+          <button type="button" className="btn ghost" onClick={showAll}>Show all proposals</button>
+        </p>
+      ) : (
+        <p className="muted">{currentMode === "all" ? "No proposals yet." : "No proposals match this view."}</p>
+      ))}
       {visible.map(({ id, title, status, revision, auth, comparisons, assumptions, dissents, details, counts }) => (
         <article key={id} style={{ borderTop: "1px solid var(--border)", paddingBlock: 8, overflowWrap: "anywhere" }}>
           <h3>{title}</h3>
           <p>{status} · rev {revision} · Authorization <strong className={auth.tone}>{auth.label}</strong></p>
+          {details && auth.state === "authorized" && !details.promise && (
+            <p className="muted">This proposal needs complete promise terms before it can build.</p>
+          )}
           {edit?.proposalId === id && editor}
           {currentMode === "compact" && <p>{counts.comparisons} comparisons · {counts.assumptions} assumptions · {counts.dissents} dissents</p>}
           {details && (
