@@ -132,6 +132,10 @@ export function BoringLeaveSheet({ project, onClose }: { project?: string; onClo
   return <dialog ref={dialog} className="leave-sheet" aria-labelledby="leave-sheet-title" onCancel={event => {
     event.preventDefault();
     close();
+  }} onClick={event => {
+    if (event.target !== event.currentTarget) return;
+    const { left, right, top, bottom } = event.currentTarget.getBoundingClientRect();
+    if (event.clientX < left || event.clientX >= right || event.clientY < top || event.clientY >= bottom) close();
   }}>
     <header className="leave-sheet-header">
       <h2 id="leave-sheet-title">Before you leave</h2>

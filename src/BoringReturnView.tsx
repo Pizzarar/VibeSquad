@@ -4,6 +4,7 @@ import "./boringReturnView.css";
 
 type Props = {
   owner: string;
+  titleId?: string;
   projectIds: string[];
   onOpenDecide: (projectId: string) => void;
   onOpenProject: (projectId: string) => void;
@@ -98,7 +99,7 @@ function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnP
   );
 }
 
-export function BoringReturnView({ owner, projectIds, onOpenDecide, onOpenProject }: Props) {
+export function BoringReturnView({ owner, titleId = "return-title", projectIds, onOpenDecide, onOpenProject }: Props) {
   const projectKey = JSON.stringify(projectIds);
   const [snapshots, setSnapshots] = useState<Snapshot[] | null>(null);
   const [error, setError] = useState("");
@@ -134,9 +135,9 @@ export function BoringReturnView({ owner, projectIds, onOpenDecide, onOpenProjec
   }
 
   return (
-    <section className="return-view" aria-labelledby="return-title">
+    <section className="return-view" aria-labelledby={titleId}>
       <header className="return-view-header">
-        <h1 id="return-title">While you were away</h1>
+        <h1 id={titleId}>While you were away</h1>
         {!!snapshots?.length && (
           <button className="return-mark" type="button" disabled={saved} onClick={markSeen}>
             {saved ? "Marked as seen" : "Mark as seen"}

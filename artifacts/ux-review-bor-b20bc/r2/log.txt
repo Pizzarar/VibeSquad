@@ -1,0 +1,44 @@
+dark-1280 overview H=48 off=false ovf=false overlap=false ["boring-global-search-btn[943-958 y10 h28]","boring-shortcuts-btn[961-985 y10 h28]","boring-topbar-leave-btn[988-1029 y10 h28]","boring-topbar-return-btn[1032-1157 y10 h28]","crunch-toggle[1160-1274 y10 h28]"] lead:[["boring-topbar-title boring-bre",139,false],["project-tabs",155,false],["boring-direction-summary",266,false]]
+dark-1280 sidebar {"w":290,"cls":"boring-sidebar","cut":[["boring-core-overlord","★ Overlordno agent",72,false,false],["boring-core-riffbot","RiffBotno agent",72,false,false],["boring-core-bugs","Bugsno agent",72,false,false]]}
+dark-1280 chat H=48 off=false ovf=false overlap=false ["boring-global-search-btn[900-915 y10 h28]","boring-shortcuts-btn[918-942 y10 h28]","boring-split-toggle[945-963 y10 h28]","boring-details-toggle[966-985 y10 h28]","boring-topbar-leave-btn[988-1029 y10 h28]","boring-topbar-return-btn[1032-1157 y10 h28]","crunch-toggle[1160-1274 y10 h28]"] lead:[["boring-topbar-title boring-bre",164,false],["project-tabs",155,false],["boring-direction-chip",75,false]]
+dark-1280 leave {"tag":"DIALOG","modal":null,"box":[80,186,1200,534],"panel":[81,187,1199,260],"vw":1280,"vh":720,"scrollers":[],"color":"rgb(243, 241, 247)","bg":"rgb(22, 22, 29)","pbg":"rgb(22, 22, 29)","pc":"rgb(243, 241, 247)","active":"Close"} panel-contrast 16.06
+dark-1280 leave inside-click stays open: true
+dark-1280 leave esc focus restored: true
+dark-1280 leave backdrop focus restored: true
+dark-1280 leave tab: in:Not setPushMai | in:Not setExplore | in:Release hold | OUT:VibeSquad⌕Sear | in:Close | in:Not setPushMai | in:Not setExplore | in:Release hold
+dark-1280 return {"tag":"DIALOG","modal":"true","box":[0,0,1280,720],"panel":[80,38,1200,682],"vw":1280,"vh":720,"scrollers":[],"color":"rgb(243, 241, 247)","bg":"rgba(0, 0, 0, 0)","pbg":"rgb(22, 22, 29)","pc":"rgb(243, 241, 247)","active":"Close"} panel-contrast 16.06
+dark-1280 return inside-click stays open: true
+dark-1280 return esc focus restored: true
+dark-1280 return backdrop focus restored: true
+dark-1280 return tab: in:Mark as seen | in:VibeSquad | in:Decide · 1 | in:Checkpoint pre | in:Garden | in:Decide · 0 | OUT:VibeSquad⌕Sear | in:Close
+dark-1280 return->Garden url http://127.0.0.1:42643/?demo=1&team=garden focus: BUTTON:While you were 
+dark-1280 garden-overview H=48 off=false ovf=false overlap=false ["boring-global-search-btn[943-958 y10 h28]","boring-shortcuts-btn[961-985 y10 h28]","boring-topbar-leave-btn[988-1029 y10 h28]","boring-topbar-return-btn[1032-1157 y10 h28]","crunch-toggle[1160-1274 y10 h28]"] lead:[["boring-topbar-title boring-bre",118,false],["project-tabs",155,false]]
+dark-1280 errors []
+dark-1280 default landing url http://127.0.0.1:42643/?view=decisions home present: 0
+dark-1280 home {"url":"http://127.0.0.1:42643/?view=home","box":[330,76,1240,266],"headings":["Home","Decide","Try","Watch"],"cut":[],"color":"rgb(243, 241, 247)","sc":false}
+dark-1280 home low-contrast [["Running",1.09,"1","12px"],["Held",1.02,"1","12px"],["Running",1.09,"1","12px"]]
+dark-1280 project+trinity after home 1 [1,1,1]
+dark-1280 home hidden after riffbot true
+dark-1280 home errors []
+light-1280 overview H=48 off=false ovf=false overlap=false ["boring-global-search-btn[943-958 y10 h28]","boring-shortcuts-btn[961-985 y10 h28]","boring-topbar-leave-btn[988-1029 y10 h28]","boring-topbar-return-btn[1032-1157 y10 h28]","crunch-toggle[1160-1274 y10 h28]"] lead:[["boring-topbar-title boring-bre",139,false],["project-tabs",155,false],["boring-direction-summary",266,false]]
+light-1280 sidebar {"w":290,"cls":"boring-sidebar","cut":[["boring-core-overlord","★ Overlordno agent",72,false,false],["boring-core-riffbot","RiffBotno agent",72,false,false],["boring-core-bugs","Bugsno agent",72,false,false]]}
+light-1280 chat H=48 off=false ovf=false overlap=false ["boring-global-search-btn[900-915 y10 h28]","boring-shortcuts-btn[918-942 y10 h28]","boring-split-toggle[945-963 y10 h28]","boring-details-toggle[966-985 y10 h28]","boring-topbar-leave-btn[988-1029 y10 h28]","boring-topbar-return-btn[1032-1157 y10 h28]","crunch-toggle[1160-1274 y10 h28]"] lead:[["boring-topbar-title boring-bre",164,false],["project-tabs",155,false],["boring-direction-chip",75,false]]
+light-1280 leave {"tag":"DIALOG","modal":null,"box":[80,186,1200,534],"panel":[81,187,1199,260],"vw":1280,"vh":720,"scrollers":[],"color":"rgb(29, 26, 36)","bg":"rgb(255, 255, 255)","pbg":"rgb(255, 255, 255)","pc":"rgb(29, 26, 36)","active":"Close"} panel-contrast 17.14
+light-1280 leave inside-click stays open: true
+light-1280 leave esc focus restored: true
+light-1280 leave backdrop focus restored: true
+light-1280 leave tab: in:Not setPushMai | in:Not setExplore | in:Release hold | OUT:VibeSquad⌕Sear | in:Close | in:Not setPushMai | in:Not setExplore | in:Release hold
+light-1280 return {"tag":"DIALOG","modal":"true","box":[0,0,1280,720],"panel":[80,38,1200,682],"vw":1280,"vh":720,"scrollers":[],"color":"rgb(29, 26, 36)","bg":"rgba(0, 0, 0, 0)","pbg":"rgb(255, 255, 255)","pc":"rgb(29, 26, 36)","active":"Close"} panel-contrast 17.14
+light-1280 return inside-click stays open: true
+light-1280 return esc focus restored: true
+light-1280 return backdrop focus restored: true
+light-1280 return tab: in:Mark as seen | in:VibeSquad | in:Decide · 1 | in:Checkpoint pre | in:Garden | in:Decide · 0 | OUT:VibeSquad⌕Sear | in:Close
+light-1280 return->Garden url http://127.0.0.1:42643/?demo=1&team=garden focus: BUTTON:While you were 
+light-1280 garden-overview H=48 off=false ovf=false overlap=false ["boring-global-search-btn[943-958 y10 h28]","boring-shortcuts-btn[961-985 y10 h28]","boring-topbar-leave-btn[988-1029 y10 h28]","boring-topbar-return-btn[1032-1157 y10 h28]","crunch-toggle[1160-1274 y10 h28]"] lead:[["boring-topbar-title boring-bre",118,false],["project-tabs",155,false]]
+light-1280 errors []
+light-1280 default landing url http://127.0.0.1:42643/?view=decisions home present: 0
+light-1280 home {"url":"http://127.0.0.1:42643/?view=home","box":[330,76,1240,266],"headings":["Home","Decide","Try","Watch"],"cut":[],"color":"rgb(29, 26, 36)","sc":false}
+light-1280 home low-contrast [["Running",1.15,"1","12px"],["Held",1.37,"1","12px"],["Running",1.15,"1","12px"]]
+light-1280 project+trinity after home 1 [1,1,1]
+light-1280 home hidden after riffbot true
+light-1280 home errors []
