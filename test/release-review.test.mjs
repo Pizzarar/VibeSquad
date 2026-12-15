@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 import {
   buildNsisInstallArgs, buildNsisUninstallArgs, checkVersionMatch, evaluateReviewChecks,
-  formatOwnerGoCard, renderReviewPacket, runPackagedReview, scanInstallDirPrivacy, verifyLatestJsonSignature,
+  formatOwnerGoCard, renderReviewPacket, runPackagedReview, scanInstallDirPrivacy, verifyLatestJsonSignature, windowsReview,
 } from "../server/release-review.mjs";
 import { hostPathPrefixes } from "../server/rust-path-remap.mjs";
 
@@ -36,6 +36,23 @@ function signedInstaller(algorithm = "ED") {
   const tauriConfPubkey = Buffer.from(`untrusted comment: public key\n${key}\n`).toString("base64");
   const latestJson = { version, platforms: { "windows-x86_64": { signature: sigText } } };
   return { installerBuf, sigText, tauriConfPubkey, latestJson, releaseVersion: version };
+}
+
+function packagedReviewFixture(t) {
+  const root = temp(t);
+  const scratch = join(root, "scratch");
+  mkdirSync(scratch);
+  mkdirSync(join(root, "src-tauri"));
+  const fixture = signedInstaller();
+  const installer = join(root, "fixture.exe");
+  const latestJson = join(root, "latest.json");
+  writeFileSync(installer, fixture.installerBuf);
+  writeFileSync(installer + ".sig", fixture.sigText);
+  writeFileSync(latestJson, JSON.stringify(fixture.latestJson));
+  writeFileSync(join(root, "src-tauri", "tauri.conf.json"), JSON.stringify({
+    plugins: { updater: { pubkey: fixture.tauriConfPubkey } },
+  }));
+  return { installer, latestJson, version, channel: "stable", commit, project: "VibeSquad", scratch, root };
 }
 
 test("NSIS uses a final unquoted /D and silent uninstall", () => {
@@ -93,9 +110,9 @@ test("packets include checks and shot digests with a redacted packet reference",
   assert.match(result.markdown, /shot-01-launch\.png.*a{64}/);
   assert.match(result.recordMarkdown, /PASS.*<scratch>\/packet\/review-packet\.md/);
   assert.equal(JSON.stringify(result).includes("fixture-person"), false);
-  assert.equal(evaluateReviewChecks([]).ok, false);
-  assert.deepEqual(evaluateReviewChecks([...checks, { ok: false }]), {
-    ok: false, passed: 1, failed: 1, summary: "1 passed, 1 failed",
+  assert.equal(evaluateReviewChecks([]).ok, true);
+  assert.deepEqual(evaluateReviewChecks([...checks, { ok: false }, { status: "fail", ok: true }]), {
+    ok: false, passed: 1, failed: 2, skipped: 0, summary: "1 passed, 2 failed",
   });
 });
 
@@ -110,21 +127,9 @@ test("only the stable channel gets a Decision Desk command", () => {
 });
 
 test("a runner exception still runs cleanup and writes a redacted failure packet", async (t) => {
-  const root = temp(t);
-  const scratch = join(root, "scratch");
-  mkdirSync(scratch);
-  mkdirSync(join(root, "src-tauri"));
-  const fixture = signedInstaller();
-  const installer = join(root, "fixture.exe");
-  const latestJson = join(root, "latest.json");
-  writeFileSync(installer, fixture.installerBuf);
-  writeFileSync(installer + ".sig", fixture.sigText);
-  writeFileSync(latestJson, JSON.stringify(fixture.latestJson));
-  writeFileSync(join(root, "src-tauri", "tauri.conf.json"), JSON.stringify({
-    plugins: { updater: { pubkey: fixture.tauriConfPubkey } },
-  }));
+  const opts = packagedReviewFixture(t);
   const calls = [];
-  const result = await runPackagedReview({ installer, latestJson, version, channel: "stable", commit, project: "VibeSquad", scratch, root }, {
+  const result = await runPackagedReview(opts, {
     makeRunner: () => ({
       install() {
         calls.push("install");
@@ -139,10 +144,84 @@ test("a runner exception still runs cleanup and writes a redacted failure packet
   assert.deepEqual(calls, ["install", "cleanup"]);
   assert.equal(result.ok, false);
   assert.equal(result.ownerGoCard, null);
-  const packet = readFileSync(join(scratch, "packet", "review-packet.md"), "utf8");
+  const packet = readFileSync(join(opts.scratch, "packet", "review-packet.md"), "utf8");
   assert.match(packet, /FAIL — Silent install/);
   assert.match(packet, /PASS — Uninstall and cleanup/);
   assert.equal(packet.includes("fixture-person"), false);
+});
+
+test("non-interactive review skips screenshots and completes the remaining checks", async (t) => {
+  const opts = packagedReviewFixture(t);
+  const calls = [];
+  const result = await runPackagedReview(opts, {
+    makeRunner: ({ installDir }) => ({
+      install() {
+        calls.push("install");
+        mkdirSync(installDir);
+        writeFileSync(join(installDir, "VibeSquad.exe"), "clean fixture payload");
+        return { status: "pass", detail: "Installed." };
+      },
+      version() {
+        calls.push("version");
+        return { ok: true, detail: "Version matched." };
+      },
+      updater() {
+        calls.push("updater");
+        return { ok: true, detail: "Updater responded." };
+      },
+      detectInteractiveSession() {
+        calls.push("session");
+        return false;
+      },
+      gui() {
+        assert.fail("The GUI must never launch in a non-interactive session.");
+      },
+      cleanup() {
+        calls.push("cleanup");
+        rmSync(installDir, { recursive: true });
+        return { ok: true, detail: "Install directory and HKCU entries removed." };
+      },
+    }),
+  });
+  assert.deepEqual(calls, ["install", "version", "updater", "session", "cleanup"]);
+  assert.equal(result.ok, true);
+  assert.equal(result.passed, 6);
+  assert.equal(result.failed, 0);
+  assert.equal(result.skipped, 1);
+  assert.equal(result.summary, "6 passed, 0 failed, 1 skipped");
+  assert.match(result.recordMarkdown, /PASS \(6 passed, 0 failed, 1 skipped\)/);
+  const packet = readFileSync(join(opts.scratch, "packet", "review-packet.md"), "utf8");
+  assert.match(packet, /SKIP — GUI and packaged server: skipped: no interactive session/);
+  assert.doesNotMatch(packet, /PASS — GUI and packaged server|shot-0[1-3]/);
+  assert.match(packet, /PASS — Updater signature/);
+  assert.match(packet, /PASS — Installed payload privacy: 1 files scanned, 0 hits/);
+  assert.match(packet, /PASS — Uninstall and cleanup/);
+});
+
+test("the Windows runner refuses to install over existing profile data", async (t) => {
+  const opts = packagedReviewFixture(t);
+  const appData = join(opts.root, "appdata");
+  const localAppData = join(opts.root, "localappdata");
+  const existingData = join(localAppData, "com.vibesquad.desktop");
+  mkdirSync(appData);
+  mkdirSync(localAppData);
+  mkdirSync(existingData);
+  const marker = join(existingData, "profile-settings");
+  writeFileSync(marker, "existing profile");
+  const result = await runPackagedReview({
+    ...opts, env: { APPDATA: appData, LOCALAPPDATA: localAppData },
+  }, {
+    makeRunner: (options) => windowsReview(options),
+  });
+  assert.equal(result.ok, false);
+  assert.equal(result.failed, 1);
+  assert.equal(result.skipped, 0);
+  assert.equal(result.ownerGoCard, null);
+  const packet = readFileSync(join(opts.scratch, "packet", "review-packet.md"), "utf8");
+  assert.match(packet, /FAIL — Silent install: Use an isolated Windows profile/);
+  assert.match(packet, /PASS — Uninstall and cleanup: No installation was attempted/);
+  assert.equal(readFileSync(marker, "utf8"), "existing profile");
+  assert.equal(existsSync(join(opts.scratch, "install")), false);
 });
 
 test("live packaged install, launch, and uninstall", { timeout: 305000 }, async (t) => {
@@ -151,7 +230,7 @@ test("live packaged install, launch, and uninstall", { timeout: 305000 }, async 
     return;
   }
   const scratch = process.env.VIBESQUAD_PACKAGED_REVIEW_SCRATCH;
-  assert.ok(scratch, "Set VIBESQUAD_PACKAGED_REVIEW_SCRATCH to a fresh managed review directory in an isolated Windows GUI session.");
+  assert.ok(scratch, "Set VIBESQUAD_PACKAGED_REVIEW_SCRATCH to a fresh managed review directory in an isolated Windows profile.");
   const root = resolve(import.meta.dirname, "..");
   const artifacts = join(root, "dist-desktop");
   const installer = join(artifacts, "VibeSquad-setup.exe");

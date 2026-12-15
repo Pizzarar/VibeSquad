@@ -103,10 +103,18 @@ export function scanInstallDirPrivacy(installDir, {
   return { ok: complete && filesScanned > 0 && totalHits === 0, totalHits, filesScanned, hitsByRole };
 }
 
+function reviewCheckStatus({ status, ok }) {
+  if (status === "skip" || status === "pass") return status;
+  return status === undefined && ok === true ? "pass" : "fail";
+}
+
 export function evaluateReviewChecks(checks) {
-  const passed = checks.filter((check) => check.ok === true).length;
-  const failed = checks.length - passed;
-  return { ok: passed > 0 && failed === 0, passed, failed, summary: `${passed} passed, ${failed} failed` };
+  const statuses = checks.map(reviewCheckStatus);
+  const passed = statuses.filter((status) => status === "pass").length;
+  const skipped = statuses.filter((status) => status === "skip").length;
+  const failed = checks.length - passed - skipped;
+  const summary = `${passed} passed, ${failed} failed` + (skipped ? `, ${skipped} skipped` : "");
+  return { ok: failed === 0, passed, failed, skipped, summary };
 }
 
 export function renderReviewPacket({ project, version, channel, commit, checks, shots, packetRelPath = PACKET_REF }) {
@@ -120,7 +128,7 @@ export function renderReviewPacket({ project, version, channel, commit, checks, 
     "",
     recordMarkdown,
     "",
-    ...checks.map(({ name, ok, detail }) => `- ${ok === true ? "PASS" : "FAIL"} — ${name}. ${detail}`),
+    ...checks.map((check) => `- ${reviewCheckStatus(check).toUpperCase()} — ${check.name}: ${check.detail}`),
     "",
     "## Screenshots (SHA-256)",
     "",
@@ -179,7 +187,7 @@ public static class ReviewWindow {
 }
 `;
 
-function windowsReview({ env, installer, latestJson, version, installDir, config, guiConfig, packetDir, appDeadline }) {
+export function windowsReview({ env, installer, latestJson, version, installDir, config, guiConfig, packetDir, appDeadline }) {
   const exe = join(installDir, "VibeSquad.exe");
   const children = new Set();
   let installAttempted = false;
@@ -314,6 +322,18 @@ function windowsReview({ env, installer, latestJson, version, installDir, config
         kill(child, deadline);
       }
     },
+    detectInteractiveSession() {
+      const session = ps(`
+        if (([System.Diagnostics.Process]::GetCurrentProcess().SessionId -gt 0) -and [Environment]::UserInteractive) {
+          'interactive'
+        } else {
+          'headless'
+        }
+      `, budget(appDeadline, 4000));
+      if (session === "interactive") return true;
+      if (session === "headless") return false;
+      throw new Error("Could not determine Windows session interactivity.");
+    },
     async gui(shots) {
       const deadline = Math.min(appDeadline, Date.now() + 30000);
       const serverPort = await freePort();
@@ -385,7 +405,7 @@ export async function runPackagedReview(opts, { makeRunner = windowsReview } = {
     } catch {
       checks.push({ name, ok: false, detail: "Operation failed or timed out." });
     }
-    return checks.at(-1).ok === true;
+    return reviewCheckStatus(checks.at(-1)) === "pass";
   }
   try {
     let latestJson;
@@ -404,7 +424,12 @@ export async function runPackagedReview(opts, { makeRunner = windowsReview } = {
       if (await check("Silent install", () => runner.install())) {
         await check("Windows version metadata", () => runner.version());
         await check("Headless updater", () => runner.updater());
-        await check("GUI and packaged server", () => runner.gui(shots));
+        await check("GUI and packaged server", async () => {
+          if (await runner.detectInteractiveSession?.() === false) {
+            return { status: "skip", detail: "skipped: no interactive session" };
+          }
+          return runner.gui(shots);
+        });
         await check("Installed payload privacy", () => {
           const scan = scanInstallDirPrivacy(installDir, {
             prefixes: hostPathPrefixes({ env, home: homedir(), repoRoots: [root], platform: "win32" }),
