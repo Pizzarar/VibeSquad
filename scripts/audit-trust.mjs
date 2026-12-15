@@ -156,6 +156,7 @@ export function readComms(dir, window, { includeOutputs = false, includePreferen
     let priorQuestion = '';
     let lastInputTs = -Infinity;
     let nextReply;
+    let preferenceReply;
     for (const e of events) {
       if (['created', 'session', 'model'].includes(e.type)) {
         provider = e.provider || e.meta?.provider || provider;
@@ -171,6 +172,7 @@ export function readComms(dir, window, { includeOutputs = false, includePreferen
         const tail = prefix.slice(-80);
         prev = { ts: e.ts, text: prefix + e.text };
         continuingReply = true;
+        if (includePreferenceContext) preferenceReply = prev;
         const splitEvidence = tail && !reportText(tail) && reportText(tail + e.text.slice(0, 80));
         const isEvidence = includeOutputs ? e.ts >= window.since - 120 * MINUTE
           : inWindow(e.ts, window) && (reportText(e.text) || splitEvidence);
@@ -178,7 +180,6 @@ export function readComms(dir, window, { includeOutputs = false, includePreferen
       }
       if (e.versionId && e.type !== 'input') versions.push({ ...identity, ts: e.ts, versionId: e.versionId });
       if (e.type !== 'input') continue;
-      const preferenceReply = includePreferenceContext && continuingReply ? prev : undefined;
       continuingReply = false;
       nextReply = undefined;
       if (!actualOwnerInput(e)) {
@@ -205,6 +206,7 @@ export function readComms(dir, window, { includeOutputs = false, includePreferen
           text: e.text, prevAgentText: prev ? excerptPreviousAgentText(prev.text) : undefined, regex: result,
           ...(preferenceReply && { preferenceReply }), ...(nextReply && { nextReply }) });
       }
+      preferenceReply = undefined;
       priorQuestion = question;
       lastInputTs = e.ts;
     }
@@ -473,15 +475,9 @@ export async function auditTrust({ home = process.env.VIBESQUAD_HOME || path.joi
 const PREFERENCE_RULES = {
   clarify: {
     title: 'Lead with a direct explanation',
-    rule: 'State the answer in plain words in the first sentence.',
-    lean: 'Use a plain-language opening by default.',
-    alternatives: ['Define unfamiliar terms inline.', 'Add a one-line summary when the reply is technical.'],
-  },
-  location: {
-    title: 'Give the destination when handing off a file',
-    rule: 'Name the destination device and the full folder path the recipient should open.',
-    lean: 'Put the device and folder in the handoff sentence.',
-    alternatives: ['Provide a destination link with the device named beside it.'],
+    rule: 'State what the answer covers and include the details the reader needs to act.',
+    lean: 'Give the direct answer and its scope in the opening.',
+    alternatives: ['Add a short scope note after the answer.', 'Spell out destinations or prerequisites beside the relevant step.'],
   },
   'missing-options': {
     title: 'Show the available options',
@@ -493,60 +489,66 @@ const PREFERENCE_RULES = {
     title: 'Make long replies easy to scan',
     rule: 'Lead with a short summary and put supporting details below it.',
     lean: 'Default to a short summary followed by details.',
-    alternatives: ['Use bullets for findings.', 'Use a table for comparisons.'],
+    alternatives: ['Use bullets for findings.', 'Collapse long sections behind short previews.'],
   },
 };
 
-function preferenceEvidence({ text, ts, preferenceReply, regex }, sub) {
-  if (!preferenceReply || ts - preferenceReply.ts > 30 * MINUTE) return;
-  const reply = preferenceReply.text;
+// Formatting feedback on an already displayed discussion can be cached as
+// revise when the layout is rendered by the app.
+function reportsScrollingOverload(text) {
+  return /\b(?:scroll(?:s|ed|ing)? forever|too much scroll(?:ing)?)\b/i.test(text)
+    && /\b(?:expand\w*|long|full (?:answers?|repl(?:y|ies)))\b/i.test(text);
+}
+
+function assessPreference({ text, preferenceReply }, label, scrollingOverload) {
+  if (!preferenceReply) return { reason: 'No preceding reply since the previous owner input.' };
+  if (label.bucket === 'perspective') return { reason: 'The cached Haiku label identifies a request for a different perspective.' };
+  if (scrollingOverload) return { signal: 'reformat', reason: 'The follow-up reports a layout problem: expanding output requires excessive scrolling.' };
+
   const ask = text.trim().replace(/[’‘]/g, "'").replace(/\s+/g, ' ');
-  if (sub === 'clarify') {
-    // A drive-qualified folder question can clarify a delivery location when
-    // the reply used only the folder name (possibly beside a source-side link).
-    const folder = /^(is (?:it|that) (?:in )?)?([a-z]:[\\/]([\w-]+))\?$/i.exec(ask);
-    const destination = /\b((?:dropped|saved|copied|placed|put) (?:it )?(?:in|into|to)) [`"']?([\w-]+)/i.exec(reply);
-    if (folder && destination?.[2].toLowerCase() === folder[3].toLowerCase()
-      && !reply.toLowerCase().replaceAll('/', '\\').includes(folder[2].toLowerCase().replaceAll('/', '\\'))) {
-      return {
-        signal: 'location',
-        snippet: (folder[1] ?? '') + '[drive path]?',
-        previousOutput: destination[1] + ' [folder]…',
-        reason: 'The delivery reply named the folder without specifying its full destination path.',
-      };
-    }
-    // General confusion, diagnosis and yes/no follow-ups do not identify a
-    // problem with the wording of the preceding reply.
-    if (regex.bucket === 'presentation' && regex.sub === sub
-      && /^(?:huh|(?:what|wut|wat) (?:do (?:you|u) mean|does (?:that|this|it) mean)|i (?:don'?t|do not) (?:get|understand|follow)(?: it| this| that)?|(?:(?:can|could) you|please) clarify(?: (?:this|that|it))?)[.!?]*$/i.test(ask)) {
-      return { signal: sub, reason: 'The follow-up explicitly asks what the preceding reply means.' };
-    }
-  }
-  if (sub === 'reformat' && regex.bucket === 'presentation' && regex.sub === sub) {
-    return { signal: sub, reason: 'The follow-up asks for the preceding reply in a different format or length.' };
-  }
-  if (sub === 'missing-options' && !detectPriorOptions(reply)) {
-    const objectsToOmission = /^(?:you (?:didn't|did not|haven't) (?:give|show|list|include) (?:me )?(?:any |the )?(?:options|alternatives)|(?:where|what) are the options you (?:mentioned|promised))[.!?]*$/i.test(ask);
-    const asksForChoice = /(?:^|[.!?\n]\s*)(?:please (?:choose|pick)|which (?:would you (?:prefer|choose)|do you (?:want|prefer)))\b/i.test(reply);
-    if (objectsToOmission || (asksForChoice && regex.bucket === 'presentation' && regex.sub === sub)) {
-      return { signal: sub, reason: 'The follow-up asks for choices missing from the preceding reply.' };
-    }
+  switch (label.sub) {
+    case 'clarify':
+      if (/\b(?:(?:just\s*)?clicked|tapped|opened|tried|using (?:it )?wrong|didn'?t see anything)\b/i.test(ask)) {
+        return { reason: 'The follow-up is a troubleshooting question or reports behavior the reader encountered.' };
+      }
+      if (/^(?:did|does|has) (?:it|this|that) (?:have|include|ship|land|cover)\b/i.test(ask)) {
+        return { reason: 'The follow-up asks what shipped or was included.' };
+      }
+      if (/\bconfused what is going on\b/i.test(ask)) {
+        return { reason: 'The follow-up asks about the state of the work and cites operating symptoms.' };
+      }
+      return { signal: 'clarify', reason: 'Haiku labelled the follow-up as a request to clarify the preceding reply.' };
+    case 'reformat':
+      return { signal: 'reformat', reason: 'Haiku labelled the follow-up as feedback on the format or length of the preceding reply.' };
+    case 'missing-options':
+      if (/\b(?:consider|explore|look at) (?:some )?(?:other|different)\b/i.test(ask)) {
+        return { reason: 'The follow-up asks the agent to explore a different direction.' };
+      }
+      if (/\bor do i have to\b/i.test(ask)) {
+        return { reason: 'The reader asks whether a new course of action is possible.' };
+      }
+      if (detectPriorOptions(preferenceReply.text)) {
+        return { reason: 'The preceding reply already offered choices.' };
+      }
+      return { signal: 'missing-options', reason: 'Haiku labelled the follow-up as asking for choices omitted from the preceding reply.' };
+    default:
+      return { reason: 'The label does not identify a supported presentation preference.' };
   }
 }
 
 // Keep common feedback words. Names, identifiers, and unfamiliar terms stay masked
 // even when the shared scrubber cannot recognize them as sensitive.
-const SAMPLE_WORDS = new Set(`a about account across actually adjust all already alternatives am and answer any anything
-  are as at available balance be because been before better both but can can't cap capped card cards change
-  choice choose clarify clear collapse confused consider considered could current did didn't different do does don't done each easy
-  enough even every expand expanding explanation explain fine first for forever format from get getting give
-  go going had has have here's how huh i i'm if in initial input is it it's just keep keeps last lean leans let
-  line lines list long longer make many may mean message missing more most much need next no normal not now
-  of ok okay on one only option options or other our out output overview part please point prompt question
-  ready reply report right same say scroll scrolling see should short shorter show simple so something still
-  summary sure table tell text than that the their them then there these they thing this those through time tldr
-  to too turn two up update updates usage use using very want was way we were what when where which why will
-  with without words work would wrong wwrong yes you your another anotehr inital teh wont`.split(/\s+/));
+const SAMPLE_WORDS = new Set(`a about account across actually adjust all already alternatives am and answer answers any anything
+  are as at available balance be because been before better both bug but can can't cap capped card cards change
+  choice choose clarify clear cleanup clicked collapse conference confrence confused consider considered could current cut-off did disk didn't different do does don't done dropped each easy
+  enough even every expand expanding explanation explain fine first fix folder for forever format from get getting give
+  go going had has have held here's how huh i i'm if in initial input is it it's jsut just keep keeps last lean leans let limit
+  line lines list live long longer made make many may mean message missing more most much need next no normal not now
+  of ok okay on one only option options or other our out output overview part please point prompt push pushed question
+  ready reply report restart right same say scroll scrolling seat see sent should short shorter show simple so something still
+  summary sure table tell text than that the their them then there these they thing things this those through time tldr
+  to too turn two up update updates urgent usage use using very want was way we were what when where which why will work working
+  with without words would wrong wwrong yes you your another anotehr inital teh wont`.split(/\s+/));
 
 function preferenceSample(text, limit) {
   const masked = redactSample(text).replace(/\[redacted\]|[\p{L}\p{N}\p{M}_]+(?:['’-][\p{L}\p{N}\p{M}_]+)*/gu,
@@ -558,30 +560,37 @@ export async function auditPreferences({ home = process.env.VIBESQUAD_HOME || pa
   since = PREFS_START, until, now = Date.now() } = {}) {
   const window = { since, until: until ?? now + 1 };
   const { inputs } = readComms(path.join(home, 'runner', 'agents'), window, { includePreferenceContext: true });
-  const labels = await labelComms(inputs, createCommsLabeler({ home, noLlm: true, useCacheWithoutModel: true }));
+  const labels = await labelComms(inputs, createCommsLabeler({
+    home, noLlm: true, useCacheWithoutModel: true, includeCachedLabel: true,
+  }));
   const groups = new Map();
   const evidence = [];
+  const reviewed = [];
   const seen = new Set();
   let cachedInputs = 0;
   let presentationInputs = 0;
   for (const [i, input] of inputs.entries()) {
-    const { labeler, cached, bucket, sub } = labels[i];
+    const { labeler, cached, bucket, cachedLabel } = labels[i];
     const key = JSON.stringify([input.agentId, input.seq]);
     if (labeler !== 'haiku' || !cached || seen.has(key)) continue;
     seen.add(key);
     cachedInputs++;
-    if (bucket !== 'presentation') continue;
-    presentationInputs++;
-    const feedback = preferenceEvidence(input, sub);
-    if (!feedback) continue;
-    const { signal, reason, previousOutput = preferenceSample(input.preferenceReply.text, 150) } = feedback;
-    const snippet = feedback.snippet ?? preferenceSample(input.text);
-    evidence.push({ signal, snippet, previousOutput, reason });
+    const presentation = bucket === 'presentation' || cachedLabel.bucket === 'presentation';
+    const scrollingOverload = ['revise', 'presentation'].includes(cachedLabel.bucket) && reportsScrollingOverload(input.text);
+    if (!presentation && !scrollingOverload) continue;
+    if (presentation) presentationInputs++;
+    const { signal, reason } = assessPreference(input, cachedLabel, scrollingOverload);
+    const snippet = preferenceSample(input.text);
+    const previousOutput = input.preferenceReply ? preferenceSample(input.preferenceReply.text, 150) : null;
+    const item = { snippet, previousOutput, reason };
+    reviewed.push({ ...item, label: `${cachedLabel.bucket}/${cachedLabel.sub ?? 'none'}`, kept: Boolean(signal) });
+    if (!signal) continue;
+    evidence.push({ signal, ...item });
     if (!groups.has(signal)) groups.set(signal, []);
     groups.get(signal).push(snippet);
   }
   return {
-    cachedInputs, presentationInputs, evidence,
+    cachedInputs, presentationInputs, evidence, reviewed,
     candidates: [...groups.entries()]
       .filter(([, group]) => group.length >= 2)
       .sort(([a, first], [b, second]) => second.length - first.length || a.localeCompare(b))
@@ -592,14 +601,14 @@ export async function auditPreferences({ home = process.env.VIBESQUAD_HOME || pa
   };
 }
 
-function formatPreferences({ cachedInputs, presentationInputs, evidence, candidates }) {
+function formatPreferences({ cachedInputs, presentationInputs, evidence, reviewed, candidates }) {
   return [
     `Preference candidates | ${cachedInputs} cached Haiku-labelled owner inputs`,
-    `Contextual evidence: ${evidence.length} of ${presentationInputs} presentation-labelled inputs`,
-    ...evidence.flatMap(({ snippet, previousOutput, reason }) => [
-      `  - Previous reply: ${previousOutput}`,
-      `    Follow-up: ${snippet}`,
-      `    Why it counts: ${reason}`,
+    `Contextual evidence: ${evidence.length} kept | ${reviewed.length} reviewed (${presentationInputs} presentation-labelled)`,
+    ...reviewed.flatMap(({ snippet, previousOutput, reason, label, kept }) => [
+      `  - ${kept ? 'Kept' : 'Rejected'} [${label}]: ${snippet}`,
+      `    Previous reply: ${previousOutput ?? '(none)'}`,
+      `    Reason: ${reason}`,
     ]),
     ...candidates.flatMap(({ title, rule, lean, alternatives, evidenceCount, snippets }) => [
       `${title} (${evidenceCount} evidence)`,

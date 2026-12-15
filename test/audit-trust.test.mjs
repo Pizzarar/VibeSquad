@@ -90,12 +90,14 @@ test('mines current cached owner labels and requires two evidence events', async
   assert.equal(report.presentationInputs, 11);
   assert.deepEqual(report.evidence.map(({ signal, snippet }) => [signal, snippet]), [
     ['clarify', 'what do you mean?'], ['clarify', "i don't get it"], ['clarify', 'What do you mean?'],
-    ['reformat', 'make it shorter please'], ['location', '[drive path]?'], ['missing-options', 'options?'],
+    ['reformat', 'make it shorter please'], ['missing-options', 'show the options please'],
+    ['clarify', '[redacted]'], ['clarify', '[redacted]'], ['clarify', 'what do you mean?'],
+    ['missing-options', 'options?'],
   ]);
-  assert.equal(report.candidates.length, 1);
+  assert.equal(report.candidates.length, 2);
   const [candidate] = report.candidates;
   assert.equal(candidate.title, 'Lead with a direct explanation');
-  assert.equal(candidate.evidenceCount, 3);
+  assert.equal(candidate.evidenceCount, 6);
   assert.deepEqual(candidate.snippets, ['what do you mean?', "i don't get it"]);
   assert.ok(candidate.rule && candidate.lean && candidate.alternatives.length);
   assert.ok(report.evidence[0].previousOutput.endsWith('…'));
@@ -133,13 +135,13 @@ test('counts terse feedback and distinct events with identical redacted excerpts
   assert.equal(report.cachedInputs, 4);
   assert.equal(report.presentationInputs, 4);
   assert.deepEqual(report.evidence.map(({ signal, snippet }) => [signal, snippet]), [
-    ['clarify', 'huh?'], ['reformat', 'tldr'], ['location', '[drive path]?'], ['location', '[drive path]?'],
+    ['clarify', 'huh?'], ['reformat', 'tldr'], ['clarify', '[redacted]'], ['clarify', '[redacted]'],
   ]);
   assert.equal(report.candidates.length, 1);
   const [candidate] = report.candidates;
-  assert.equal(candidate.signal, 'location');
-  assert.equal(candidate.evidenceCount, 2);
-  assert.deepEqual(candidate.snippets, ['[drive path]?', '[drive path]?']);
+  assert.equal(candidate.signal, 'clarify');
+  assert.equal(candidate.evidenceCount, 3);
+  assert.deepEqual(candidate.snippets, ['huh?', '[redacted]']);
   assert.doesNotMatch(JSON.stringify(report), /dropoff|exports/i);
 });
 
@@ -152,6 +154,7 @@ test('cached troubleshooting, verification, and perspective labels do not count 
       'what i want from you is to consider other providers. a competing provider was not considered.', 'missing-options'],
     ['Make the paper account $25,000 or more, then put those keys into Setup.',
       'can you adjust the account balance or do i have to make anotehr', 'missing-options'],
+    ['The restart finished cleanly.', 'their leans will be fine im sure i justclicked into the room and didnt see anything', 'clarify'],
   ];
   run('prefs-run', 'prefs-lane', cases.flatMap(([reply, ask], i) => [
     output(2 * i, reply), input(2 * i + 1, ask, { seq: i + 1 }),
@@ -160,9 +163,42 @@ test('cached troubleshooting, verification, and perspective labels do not count 
     agentId: 'prefs-run', seq: i + 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
     label: { bucket: 'presentation', sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
   })));
-  assert.deepEqual(await auditPreferences({ home, since: when(0), now: when(8) }), {
-    cachedInputs: 4, presentationInputs: 4, evidence: [], candidates: [],
-  });
+  const report = await auditPreferences({ home, since: when(0), now: when(10) });
+  assert.equal(report.presentationInputs, 5);
+  assert.deepEqual(report.evidence, []);
+  assert.deepEqual(report.candidates, []);
+  assert.deepEqual(report.reviewed.map(({ kept }) => kept), [false, false, false, false, false]);
+  assert.ok(report.reviewed.every(({ reason, previousOutput }) => reason && previousOutput.length <= 150));
+});
+
+test('reviews delayed scrolling feedback and consumes each reply at the next owner input', async (t) => {
+  const { home, run, lines } = fixture(t);
+  const id = 'conference-run';
+  run(id, 'conference', [
+    output(0, 'The conference shows every answer in full.'),
+    input(1000, 'Internal status update', { owner: false }),
+    input(1667, 'confrence jsut keeps expand lmao i scroll forever', { seq: 1 }),
+    input(1668, 'tldr', { seq: 2 }),
+    output(1669, 'I added the summary above the answers.'),
+    input(1670, 'table pls', { seq: 3 }),
+    output(1671, 'I am comparing the current two approaches.'),
+    input(1672, 'what i want from you is to consider other approaches. a different idea was not considered.', { seq: 4 }),
+  ]);
+  lines('trust/labels.jsonl', [
+    ['revise', 'tweak'], ['presentation', 'reformat'], ['presentation', 'reformat'], ['perspective', 'new-angle'],
+  ].map(([bucket, sub], i) => ({
+    agentId: id, seq: i + 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
+    label: { bucket, sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
+  })));
+
+  const report = await auditPreferences({ home, since: when(1000), now: when(1673) });
+  assert.deepEqual(report.reviewed.map(({ kept, label }) => [kept, label]), [
+    [true, 'revise/tweak'], [false, 'presentation/reformat'], [true, 'presentation/reformat'], [false, 'perspective/new-angle'],
+  ]);
+  assert.match(report.reviewed[0].previousOutput, /conference/);
+  assert.equal(report.reviewed[1].previousOutput, null);
+  assert.equal(report.candidates[0].signal, 'reformat');
+  assert.equal(report.candidates[0].evidenceCount, 2);
 });
 
 const stat = (n, medianMs, p90Ms = medianMs) => ({ n, medianMs, p90Ms });

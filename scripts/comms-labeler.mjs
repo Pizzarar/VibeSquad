@@ -115,7 +115,7 @@ function readCache(cachePath, keyOf = cacheKey, isValid = (entry) => validLabel(
 
 export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
   cachePath = path.join(home, 'trust', 'labels.jsonl'), noLlm = false, forceModel = false, useCacheWithoutModel = false, backfill = false,
-  reviewRun = oneShotReviewRun, timeoutMs = 45_000, canRequest = () => true } = {}) {
+  includeCachedLabel = false, reviewRun = oneShotReviewRun, timeoutMs = 45_000, canRequest = () => true } = {}) {
   const withinDeadline = () => backfill || canRequest();
   const cache = readCache(noLlm && !useCacheWithoutModel ? null : cachePath, cacheKey,
     (entry) => entry.promptVersion === COMMS_PROMPT_VERSION && validLabel(entry.label) && validUsage(entry.usage));
@@ -161,7 +161,10 @@ export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.j
     const fallback = { ...regex, ...override, regex, labeler: 'regex-fallback' };
     const key = cacheKey(input);
     const cached = cache.get(key);
-    if (cached) return { ...cached.label, ...override, regex, labeler: 'haiku', usage: cached.usage, cached: true };
+    if (cached) return {
+      ...cached.label, ...override, regex, labeler: 'haiku', usage: cached.usage, cached: true,
+      ...(includeCachedLabel && { cachedLabel: cached.label }),
+    };
     if (!forceModel && !backfill && regex.bucket === 'other' && ['approval', 'status'].includes(regex.sub)) {
       return { ...fallback, labeler: noLlm ? 'regex-fallback' : 'regex-fast-path' };
     }
