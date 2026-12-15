@@ -1,0 +1,114 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://vibesquad.dev/schemas/storybook/studio/v1/dialogue.schema.json",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "$ref": "common.schema.json#/definitions/version"
+    },
+    "id": {
+      "$ref": "common.schema.json#/definitions/dialogueId"
+    },
+    "speaker": {
+      "$ref": "common.schema.json#/definitions/id"
+    },
+    "start": {
+      "$ref": "common.schema.json#/definitions/slug"
+    },
+    "nodes": {
+      "type": "object",
+      "propertyNames": {
+        "$ref": "common.schema.json#/definitions/slug"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "properties": {
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "speaker": {
+            "$ref": "common.schema.json#/definitions/id"
+          },
+          "choices": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "text": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "to": {
+                  "$ref": "common.schema.json#/definitions/target"
+                },
+                "requires": {
+                  "$ref": "common.schema.json#/definitions/conditions"
+                },
+                "sets": {
+                  "$ref": "common.schema.json#/definitions/flagValues"
+                }
+              },
+              "required": [
+                "text",
+                "to"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "goto": {
+            "$ref": "common.schema.json#/definitions/target"
+          },
+          "startsQuest": {
+            "$ref": "common.schema.json#/definitions/questId"
+          },
+          "sets": {
+            "$ref": "common.schema.json#/definitions/flagValues"
+          },
+          "end": {
+            "type": "boolean"
+          }
+        },
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "text"
+            ]
+          },
+          {
+            "required": [
+              "goto"
+            ]
+          }
+        ]
+      }
+    },
+    "deleted": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "id"
+  ],
+  "additionalProperties": false,
+  "if": {
+    "required": [
+      "deleted"
+    ],
+    "properties": {
+      "deleted": {
+        "const": true
+      }
+    }
+  },
+  "else": {
+    "required": [
+      "schemaVersion",
+      "id",
+      "start",
+      "nodes"
+    ]
+  }
+}

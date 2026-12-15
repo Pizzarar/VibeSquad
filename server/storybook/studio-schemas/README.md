@@ -1,0 +1,44 @@
+# Storybook Studio format v1
+
+Commit the `studio/` folder with the project. The folder defaults to the repo
+root and can be set in Squad settings. YAML documents use `schemaVersion: 1`
+and validate against the JSON Schema Draft 7 contracts here.
+
+| Path inside `studio/` | Schema or convention |
+| --- | --- |
+| `.gdignore` | Required empty marker to keep the folder out of Godot imports and exports |
+| `studio.yaml` | `studio.schema.json`. Set `godotRoot` relative to this folder and list enabled `packs`, such as `narrative`. |
+| `schemas/entity-types/<type>.yaml` | `entity-type.schema.json`. The `schema` field holds a Draft 7 schema applied in addition to the base entity schema. |
+| `entities/<type>/<slug>.yaml` | `entity.schema.json` plus the project schema for the entity's type, if present |
+| `narrative/quests/<slug>.yaml` | `quest.schema.json` |
+| `narrative/dialogue/<slug>.yaml` | `dialogue.schema.json` |
+| `narrative/flags/<namespace>.yaml` | `flags.schema.json` |
+| `findings/dismissed/<findingId>.yaml` | `dismissal.schema.json`. Use the finding's SHA-1 ID as the filename. |
+
+Register `common.schema.json` alongside the file schemas to resolve their
+shared references locally. The `starters/` directory contains the `generic`,
+`rpg`, and `action` sets. Copy the YAML files from one set into the project's
+`schemas/entity-types/` to customize it. An empty starter has no type schemas.
+
+Use one file per record, except flags, which share a file by namespace.
+IDs use `<type>.<slug>`, such as `npc.ada`, `quest.light_beacon`, and
+`dlg.workshop`. Keep IDs unique and stable when renaming the display name.
+Keep deleted entities, quests, and dialogues as tombstones with `deleted: true`
+and their original identifiers. Derived caches and indexes live outside
+`studio/`.
+
+Dialogue edges use a local node key or a qualified target like
+`dlg.workshop#start`. A dialogue node needs text, a jump target, or both.
+Quest triggers require a qualified dialogue node ID. Quest and dialogue
+conditions use `requires`, quest steps use `completeWhen`, and quest outcomes
+can have their own `requires`. Flag maps accept bare keys when the flag name
+is unique and `namespace.key` for explicit references.
+Flag declarations support `bool`, `int`, and `string` defaults.
+
+The Godot sample and test fixture carry the same story. The sample uses
+`godotRoot: ../..` to reach `godot/project.godot`. The test fixture uses
+`godotRoot: ..` for its standalone fixture root. The
+[violation manifest](../../../test/fixtures/story/violations.yaml) identifies
+the planted findings. NAR010 deliberately uses an unsupported version.
+NAR012 uses a derived index, which has no Studio schema. The other planted
+findings concern relationships between schema-valid records or nodes.

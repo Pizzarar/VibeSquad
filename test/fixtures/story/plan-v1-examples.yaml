@@ -1,0 +1,78 @@
+# Source: docs/lanes/storybook/PLAN_V1.md, Studio YAML examples.
+# The flags example has a space added after hammer_returned: for valid YAML.
+---
+# entity
+schemaVersion: 1
+id: npc.bob
+type: npc
+name: Bob
+faction: fac.smiths
+home: loc.millbrook
+godot:
+  scene: uid://c8k2...        # optional: the Godot resource UID this entity maps to
+notes: Gruff blacksmith, lost his hammer in the mine.
+---
+# quest
+schemaVersion: 1
+id: quest.lost_hammer
+title: The Lost Hammer
+giver: npc.bob
+area: loc.millbrook
+faction: fac.smiths
+act: 1
+requires:
+  quests: [quest.arrival]       # must be completed
+  flags: { met_bob: true }
+steps:
+  - id: find
+    text: Find Bob's hammer in the old mine
+    location: loc.old_mine
+    dialogue: dlg.bob_hammer_start
+    completeWhen: { flags: { has_hammer: true } }
+  - id: return
+    text: Return the hammer
+    dialogue: dlg.bob_hammer_return
+outcomes:
+  - id: returned
+    sets: { hammer_returned: true }
+    unlocks: [quest.forge_trial]
+    ending: false
+  - id: kept
+    sets: { hammer_kept: true }
+---
+# dialogue
+schemaVersion: 1
+id: dlg.bob_hammer_start
+speaker: npc.bob                # default speaker for nodes
+start: greet
+nodes:
+  greet:
+    text: "You there. Seen a hammer? Big one. Mine."
+    choices:
+      - text: "I'll find it."
+        to: accept
+        sets: { met_bob: true }
+      - text: "Not my problem."
+        to: refuse
+      - text: "[Show hammer]"
+        requires: { flags: { has_hammer: true } }
+        to: early_return
+  accept:
+    text: "Old mine, east road. Don't die."
+    startsQuest: quest.lost_hammer
+    end: true
+  refuse:
+    text: "Hmph."
+    end: true
+  early_return:
+    speaker: npc.bob
+    goto: dlg.bob_hammer_return#start   # cross-tree jump
+---
+# flags
+schemaVersion: 1
+namespace: millbrook
+flags:
+  met_bob:        { type: bool, default: false, description: Player has spoken to Bob }
+  has_hammer:     { type: bool, default: false }
+  hammer_returned: { type: bool, default: false }
+  forge_rank:     { type: int,  default: 0 }

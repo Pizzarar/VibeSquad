@@ -1,0 +1,10 @@
+schemaVersion: 1
+id: quest.calibrate_lens
+title: Calibrate the Lens
+giver: npc.ada
+requires: { quests: [quest.repair_lens] }
+steps:
+  - id: align
+    text: Align the lens with the beacon.
+outcomes:
+  - id: calibrated
