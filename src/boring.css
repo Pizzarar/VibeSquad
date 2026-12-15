@@ -2299,6 +2299,48 @@ html[data-vibe="boring"] .boring-decision-send-btn:disabled {
 }
 /* === end @desk D4 === */
 
+/* @desk R1: Normal-mode command palette */
+html[data-vibe="boring"] .cmd-palette {
+  background: var(--surface-1);
+  background-image: none;
+  border: 1px solid var(--border);
+  border-image: none;
+  border-radius: 10px;
+  padding-top: 0;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+html[data-vibe="boring"] .boring-palette-input {
+  background: var(--surface-1);
+  border-bottom-color: var(--border);
+}
+html[data-vibe="boring"] .boring-palette-input:focus-within {
+  border-bottom-color: var(--focus);
+  box-shadow: inset 0 -1px var(--focus);
+}
+html[data-vibe="boring"] .boring-palette-input > input:focus-visible { outline: none; }
+html[data-vibe="boring"] .boring-palette-chip {
+  border-color: var(--border);
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--text-1);
+}
+html[data-vibe="boring"] .boring-palette-chip > button { color: var(--text-2); border-radius: 4px; }
+html[data-vibe="boring"] .boring-palette-footer > button {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text-2);
+}
+html[data-vibe="boring"] .boring-palette-chip > button:hover,
+html[data-vibe="boring"] .boring-palette-footer > button:hover { background: var(--surface-3); }
+html[data-vibe="boring"] .boring-palette-preview { color: var(--text-2); }
+html[data-vibe="boring"] .boring-palette-chip > .boring-palette-chip-kind,
+html[data-vibe="boring"] .boring-palette-footer kbd,
+html[data-vibe="boring"] .cmd-key-hint { color: var(--text-3); }
+html[data-vibe="boring"] .boring-palette-toast { color: var(--st-ok); }
+html[data-vibe="boring"] .boring-palette-toast[data-error] { color: var(--st-err); }
+html[data-vibe="boring"] .cmd-kind { min-width: 64px; color: var(--text-3); opacity: 1; }
+
 /* @desk D4 r2 (UX R37): lean opt-in, quiet-lane fold, wide right rail, slim header */
 html[data-vibe="boring"] .boring-decision-head { align-items: center; }
 html[data-vibe="boring"] .boring-decision-sub {
@@ -2552,48 +2594,6 @@ html[data-vibe="boring"] .boring-decision-note-input:disabled {
   color: var(--text-3);
   cursor: default;
 }
-
-/* @desk R1: Normal-mode command palette */
-html[data-vibe="boring"] .cmd-palette {
-  background: var(--surface-1);
-  background-image: none;
-  border: 1px solid var(--border);
-  border-image: none;
-  border-radius: 10px;
-  padding-top: 0;
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
-}
-html[data-vibe="boring"] .boring-palette-input {
-  background: var(--surface-1);
-  border-bottom-color: var(--border);
-}
-html[data-vibe="boring"] .boring-palette-input:focus-within {
-  border-bottom-color: var(--focus);
-  box-shadow: inset 0 -1px var(--focus);
-}
-html[data-vibe="boring"] .boring-palette-input > input:focus-visible { outline: none; }
-html[data-vibe="boring"] .boring-palette-chip {
-  border-color: var(--border);
-  border-radius: 6px;
-  background: var(--surface-2);
-  color: var(--text-1);
-}
-html[data-vibe="boring"] .boring-palette-chip > button { color: var(--text-2); border-radius: 4px; }
-html[data-vibe="boring"] .boring-palette-footer > button {
-  background: var(--surface-2);
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  color: var(--text-2);
-}
-html[data-vibe="boring"] .boring-palette-chip > button:hover,
-html[data-vibe="boring"] .boring-palette-footer > button:hover { background: var(--surface-3); }
-html[data-vibe="boring"] .boring-palette-preview { color: var(--text-2); }
-html[data-vibe="boring"] .boring-palette-chip > .boring-palette-chip-kind,
-html[data-vibe="boring"] .boring-palette-footer kbd,
-html[data-vibe="boring"] .cmd-key-hint { color: var(--text-3); }
-html[data-vibe="boring"] .boring-palette-toast { color: var(--st-ok); }
-html[data-vibe="boring"] .boring-palette-toast[data-error] { color: var(--st-err); }
-html[data-vibe="boring"] .cmd-kind { min-width: 64px; color: var(--text-3); opacity: 1; }
 
 /* @desk F1 (PLAN_DESK_DD_FILTER): Decision Desk project filter pills */
 html[data-vibe="boring"] .boring-decision-pills { flex: 1 0 100%; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding-top: 2px; }
