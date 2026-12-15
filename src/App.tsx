@@ -1,4 +1,5 @@
 import { focusInboxCard, refreshInboxCards, useInboxCards } from "./IdeaInbox";
+import { ApplyToPromiseSheet } from "./ApplyToPromiseSheet";
 import { FIRST_RUN_DONE_KEY, FirstRunModal, fetchFirstRunStatus, type FirstRunStatus } from "./FirstRunModal";
 import { clearSession, isAndroidUserAgent, isRemote } from "./remoteSession";
 import { statusDot } from "./daemonOverlay";
@@ -2115,6 +2116,7 @@ export function App() {
   const overlays = (
     <>
       <PinToast />
+      {deviceRole === "owner" && !localReadOnly && <ApplyToPromiseSheet />}
       {modal === "add-buddy" && view && (
         <AddBuddyModal
           view={view}

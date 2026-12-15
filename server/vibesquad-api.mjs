@@ -69,7 +69,7 @@ import { readLessons } from "./lessons.mjs";
 import { readLaneSpec } from "./lane-spec.mjs";
 import {
   OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals,
-  authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage,
+  applyToProposal, authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage,
   PROPOSAL_ID_RE, assertAuthorizedPromise, recordProposalChoice, setProposalPromise,
   upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
 } from "./proposals.mjs";
@@ -1351,11 +1351,12 @@ function withAuthorizationState(proposal) {
 
 export async function handleProposals(req, res, caller, rootDir, operation) {
   const dispatchCheck = operation === "dispatch-check";
-  const authAction = dispatchCheck ? undefined : operation;
+  const apply = operation === "apply";
+  const authAction = dispatchCheck || apply ? undefined : operation;
   if (dispatchCheck && req.method !== "GET") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   const owner = caller.kind === "owner";
-  if (authAction) {
-    if (!owner) return sendJson(res, 403, { ok: false, error: "Only the owner may change build authorization", code: "PROPOSAL_OWNER_ONLY" });
+  if (apply || authAction) {
+    if (!owner) return sendJson(res, 403, { ok: false, error: apply ? "Only the owner may apply a source" : "Only the owner may change build authorization", code: "PROPOSAL_OWNER_ONLY" });
     if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   }
   // GET also reaches this handler from read-only sessions. Only verified identities may read.
@@ -1370,6 +1371,10 @@ export async function handleProposals(req, res, caller, rootDir, operation) {
       return sendJson(res, 400, { ok: false, error: "Expected a JSON object" });
     }
     let teamId = body.teamId ?? body.team ?? "";
+    if (apply && (body.lane !== undefined || ![body.teamId, body.laneId].every(
+      (id) => typeof id === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id)))) {
+      return sendJson(res, 400, { ok: false, error: "Expected valid teamId and laneId" });
+    }
     if (dispatchCheck && (!body.lane || !/^@?[a-zA-Z0-9_-]+$/.test(body.lane) ||
         !body.proposalId || !PROPOSAL_ID_RE.test(body.proposalId))) {
       return sendJson(res, 400, { ok: false, error: "Expected a valid lane and proposalId" });
@@ -1414,6 +1419,10 @@ export async function handleProposals(req, res, caller, rootDir, operation) {
 
     const { action, proposalId, patch } = body;
     const actor = owner ? { kind: "owner", id: "owner" } : { kind: "agent", id: caller.id, role: caller.role };
+    if (apply) {
+      const { proposal } = applyToProposal(teamId, lane, body, actor, rootDir);
+      return sendJson(res, 200, { ok: true, proposalId: proposal.id, stage: "captured" });
+    }
     if (authAction) {
       const change = authAction === "authorize" ? authorizeProposalBuild : revokeProposalBuild;
       const { proposal, authorizationState, doc } = change(teamId, lane, body, actor, rootDir);
@@ -3469,6 +3478,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/proposals/stages") return handleProposalStages(req, res, rootDir);
     if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir);
     if (path === "/__vibesquad/proposals/dispatch-check") return handleProposals(req, res, caller, rootDir, "dispatch-check");
+    if (path === "/__vibesquad/proposals/apply") return handleProposals(req, res, caller, rootDir, "apply");
     if (path === "/__vibesquad/proposals/authorize") return handleProposals(req, res, caller, rootDir, "authorize");
     if (path === "/__vibesquad/proposals/revoke-authorization") return handleProposals(req, res, caller, rootDir, "revoke-authorization");
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;

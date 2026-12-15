@@ -274,6 +274,12 @@ export function ProposalsDocView({ lane, team, owner, onDirtyChange }: Target & 
           {details && (
             <>
               <p style={{ whiteSpace: "pre-wrap" }}>{details.summary}</p>
+              {!!details.sourceRefs?.length && <details>
+                <summary>Captured notes · {details.sourceRefs.length}</summary>
+                {details.sourceRefs.map(({ sourceRef, text }, index) => (
+                  <blockquote key={index} style={{ whiteSpace: "pre-wrap" }}>{text}<br /><small>{sourceRef}</small></blockquote>
+                ))}
+              </details>}
               {!!details.refs.length && <p>References {details.refs.join(", ")}</p>}
               {editButton("Edit proposal", "proposal", id, details)}
               {owner && <div>

@@ -2,7 +2,7 @@ extends Control
 ## Full-viewport click-to-point layer for the 🐞 capture, then a small note prompt.
 ## begin_pick() -> emits pick_done(ok, point); begin_note() -> emits note_done(ok, text).
 
-signal intent_toggle_pressed
+signal intent_selected(mode: String)
 signal pick_done(ok: bool, point: Vector2)
 signal note_done(ok: bool, text: String)
 signal draft_changed(text: String)
@@ -17,7 +17,8 @@ var _mouse := Vector2.ZERO
 var _hint: Label
 var _note_panel: PanelContainer
 var _note: LineEdit
-var _intent_toggle: Button
+const IntentToggle := preload("res://addons/vs_playtest/intent_toggle.gd")
+var _intent_toggle := IntentToggle.new()
 var _marker: Variant = null # Vector2 marked while the note prompt is up
 
 
@@ -37,13 +38,11 @@ func _init() -> void:
 	_note_panel.add_child(col)
 	var row := HBoxContainer.new()
 	col.add_child(row)
-	_intent_toggle = Button.new()
-	_intent_toggle.tooltip_text = "Switch report mode (Tab)"
-	_intent_toggle.pressed.connect(func() -> void: intent_toggle_pressed.emit())
+	_intent_toggle.selected.connect(intent_selected.emit)
 	row.add_child(_intent_toggle)
 	var instructions := Label.new()
 	instructions.text = "Enter: file   ·   Esc: cancel"
-	row.add_child(instructions)
+	col.add_child(instructions)
 	_note = LineEdit.new()
 	_note.placeholder_text = "Note…"
 	_note.max_length = DockState.DRAFT_MAX
@@ -74,10 +73,9 @@ func apply_scale(s: float) -> void:
 	_note_panel.custom_minimum_size = Vector2(620 * ui_scale, 0)
 
 
-func set_intent_display(label: String, color: Color) -> void:
+func set_intent_display(intent: String, label: String, color: Color) -> void:
 	_hint.text = "%s   |   Click what looks wrong   ·   Enter: no pointing   ·   Esc: cancel" % label
-	_intent_toggle.text = label
-	_intent_toggle.modulate = color
+	_intent_toggle.display(intent, color)
 
 
 func begin_pick() -> void:

@@ -85,6 +85,8 @@ export interface ChoiceRecord {
 }
 
 export interface ProposalRecord {
+  kind?: "explore" | "deliver";
+  sourceRefs?: Array<{ sourceRef: string; text: string }>;
   promise?: ProposalPromise;
   choices: ChoiceRecord[];
   buildAuthorization?: BuildAuthorization;
@@ -122,6 +124,12 @@ export interface ProposalMutation {
   proposal: ProposalRecord;
   doc: LaneProposals;
 }
+
+export function applyToProposal(
+  teamId: string, laneId: string,
+  input: { proposalId?: string; title?: string; kind: "explore" | "deliver"; sourceRef: string; text: string },
+  actor: ProposalActor, rootDir?: string, baseDir?: string,
+): ProposalMutation;
 
 /** Each successful mutation returns the saved document and the proposal at its new revision. */
 export function upsertProposal(

@@ -2,7 +2,7 @@ extends PanelContainer
 ## F4 chat and review. Plain and readable first (18 px base font x ui_scale); the only flourish is the header gradient + bug button.
 ## The owner of this node (vs_playtest.gd) drives polling; the dock only renders and emits.
 
-signal intent_changed(label: String, color: Color)
+signal intent_changed(mode: String, label: String, color: Color)
 signal bug_pressed
 signal reply_submitted(text: String)
 signal draft_changed(text: String)
@@ -41,7 +41,8 @@ var _title: Label
 var _bug: Button
 var _close: Button
 var _send: Button
-var _intent_toggle: Button
+const IntentToggle := preload("res://addons/vs_playtest/intent_toggle.gd")
+var _intent_toggle := IntentToggle.new()
 var intent := "apply"
 var _header: PanelContainer
 var _pair_row: HBoxContainer
@@ -145,9 +146,7 @@ func _init() -> void:
 	_log.focus_mode = Control.FOCUS_CLICK
 	chat.add_child(_log)
 
-	_intent_toggle = Button.new()
-	_intent_toggle.tooltip_text = "Switch report mode (Tab during capture)"
-	_intent_toggle.pressed.connect(toggle_intent)
+	_intent_toggle.selected.connect(set_intent)
 	chat.add_child(_intent_toggle)
 	_update_intent_toggle()
 
@@ -175,7 +174,7 @@ func toggle_intent() -> void:
 func set_intent(mode: String) -> void:
 	intent = mode
 	_update_intent_toggle()
-	intent_changed.emit(intent_label(), intent_color())
+	intent_changed.emit(intent, intent_label(), intent_color())
 
 
 func intent_label() -> String:
@@ -187,8 +186,7 @@ func intent_color() -> Color:
 
 
 func _update_intent_toggle() -> void:
-	_intent_toggle.text = intent_label()
-	_intent_toggle.modulate = intent_color()
+	_intent_toggle.display(intent, intent_color())
 	review.set_intent(intent_label(), intent_color())
 
 
