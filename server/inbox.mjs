@@ -57,10 +57,10 @@ export function loadTeamsForInbox(rootDir = REPO_ROOT) {
   return Array.isArray(res.data?.teams) ? res.data.teams : [];
 }
 
-export function readInboxCards(baseHome) {
+export function readInboxCards(baseHome, { rewriteBom = true } = {}) {
   const file = getInboxPath(baseHome);
   if (!existsSync(file)) return [];
-  const res = readJsonFileWithBom(file, { label: "~/.vibesquad/inbox.json", fallback: null, recordWarning: true });
+  const res = readJsonFileWithBom(file, { label: "~/.vibesquad/inbox.json", fallback: null, recordWarning: true, rewriteBom });
   const parsed = res.data;
   return Array.isArray(parsed) ? parsed : Array.isArray(parsed?.cards) ? parsed.cards : [];
 }

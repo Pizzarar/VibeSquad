@@ -9,6 +9,7 @@ import { clampCtxMenu, rootZoom } from "./pinMenuPlace";
 import { isStorybookMissing, openStorybook, useStorybookProbes } from "./StorybookView";
 import { paletteWindow } from "./paletteWindow";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { LaneStageBadges, useLaneStages } from "./LaneStageBadges";
 import { runnerFetchTimeline } from "./runnerBridge";
 import { DEMO } from "./demoFlag";
 import { clearCtxAnchor, ctxTabAction, markCtxAnchor, rememberCtxAnchor, restoreFocusReturn, scrollClosesCtxMenu } from "./ctxMenuLogic";
@@ -836,6 +837,7 @@ export function CommandPaletteHost(props: {
   actions: PaletteActions;
 }) {
   const [mode, setMode] = useState<"palette" | Overlay | null>(null);
+  const laneStages = useLaneStages(mode === "palette");
   const [navAgent, setNavAgent] = useState<NavAgent | null>(null);
   const { bindings } = useKeyBindings();
   const [q, setQ] = useState("");
@@ -1321,8 +1323,11 @@ export function CommandPaletteHost(props: {
               {shown.length === 0 && <div className="cmd-empty muted">No matches</div>}
               {shown.map((it, i) => (
                 <button key={it.id} className={`cmd-item ${i === sel ? "on" : ""}`} data-testid="command-palette-item" onMouseEnter={() => setSel(i)} onClick={() => pick(it)}>
-                  <span>
+                  <span className="cmd-item-label">
                     <span className="cmd-kind">{it.kind}</span> <b>{it.label}</b>
+                    {(it.kind === "lane" || it.kind === "card") && it.squadId && it.laneId && (
+                      <LaneStageBadges summary={laneStages?.[it.squadId]?.[it.laneId]} />
+                    )}
                     {it.hint && (
                       <span className="muted small">
                         {" "}

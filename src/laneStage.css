@@ -1,0 +1,35 @@
+.lane-stage-badge {
+  display: inline-block;
+  max-inline-size: 100%;
+  padding: 1px 6px;
+  border: 1px solid currentColor;
+  border-radius: 999px;
+  color: var(--text, inherit);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.4;
+  vertical-align: middle;
+  overflow-wrap: anywhere;
+}
+
+.lane-stage-badge[data-kind="exploring"] { color: var(--st-done, var(--text, inherit)); }
+.lane-stage-badge[data-kind="authorized"] { color: var(--st-ok, var(--text, inherit)); }
+.lane-stage-badge[data-kind="stale"] { color: var(--st-attn, var(--text, inherit)); }
+.lane-stage-badge:is([data-kind="revoked"], [data-kind="stale-revoked"]) { color: var(--st-err, var(--text, inherit)); }
+
+:root[data-theme="light"] .cmd-item:is(.on, :hover) .lane-stage-badge {
+  background: #fff;
+  color: #352744;
+}
+
+.cmd-item-label {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.cmd-item-label .lane-stage-badge { margin-inline-start: 6px; }
+
+.cmd-item:has(.lane-stage-badge) .cmd-key-hint {
+  flex-shrink: 1;
+  overflow-wrap: anywhere;
+}

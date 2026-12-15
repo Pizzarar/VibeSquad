@@ -25,8 +25,7 @@ const isDir = (p) => {
  * matched against agent cwds, so try each as an absolute path, then as a sibling of this repo's main checkout,
  * then under ~/projects. Lane paths win over team paths. Returns null when nothing exists on disk.
  */
-export function laneWorkingDir(teamId, laneId, rootDir) {
-  const teams = loadTeams(rootDir);
+export function laneWorkingDir(teamId, laneId, rootDir, teams = loadTeams(rootDir)) {
   // Lane ids, aliases and names all resolve; the named team's lanes win a tie.
   const hit = (teamId && findLaneInRegistry(laneId, teams.filter((t) => t.id === teamId))) || findLaneInRegistry(laneId, teams);
   const team = hit?.team || teams.find((t) => t.id === teamId);
@@ -94,6 +93,6 @@ function insideProjectRoots(full, bases) {
  * Folder holding `docs/brainstorm/<lane>.md`: the lane's project working dir, because the installed app's
  * rootDir is its own runtime folder. Falls back to rootDir only when no project dir resolves (dev).
  */
-export function briefRootFor(teamId, laneId, rootDir) {
-  return laneWorkingDir(teamId, laneId, rootDir) || rootDir;
+export function briefRootFor(teamId, laneId, rootDir, teams) {
+  return laneWorkingDir(teamId, laneId, rootDir, teams) || rootDir;
 }

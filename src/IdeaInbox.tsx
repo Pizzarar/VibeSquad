@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import { DEMO } from "./demoFlag";
+import { LaneStageBadges, useLaneStages } from "./LaneStageBadges";
 import { useDraft } from "./drafts";
 import { openAgentInTab } from "./panes";
 import { getTeams, useTeams } from "./teams";
@@ -342,6 +343,8 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
   const open = useInboxOpen();
   const cards = useInboxCards();
   const notice = useInboxNotice();
+  const [stageRefreshTick, setStageRefreshTick] = useState(0);
+  const laneStages = useLaneStages(open, stageRefreshTick);
   const [draft, setDraft, clearDraft] = useDraft("inbox:draft");
   const [laneFilter, setLaneFilter] = useState<string>("all");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -400,12 +403,16 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
   useEffect(() => {
     void refreshInboxCards();
     if (DEMO) return;
-    const t = setInterval(() => document.hidden || void refreshInboxCards(), 12_000);
-    const onVis = () => document.hidden || void refreshInboxCards();
-    document.addEventListener("visibilitychange", onVis);
+    const refreshWhenVisible = () => {
+      if (document.hidden) return;
+      void refreshInboxCards();
+      setStageRefreshTick(tick => tick + 1);
+    };
+    const t = setInterval(refreshWhenVisible, 12_000);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
     return () => {
       clearInterval(t);
-      document.removeEventListener("visibilitychange", onVis);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
   }, []);
 
@@ -565,6 +572,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
           >
             {laneName(card.laneId)}
           </span>
+          <LaneStageBadges summary={laneStages?.[card.teamId]?.[card.laneId]} prefixLane />
           <span className={`inbox-scope-badge scope-${card.scope.toLowerCase()}`}>
             {card.scope}
           </span>

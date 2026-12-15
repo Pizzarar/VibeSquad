@@ -583,7 +583,7 @@ describe("E4b MUST 7: X1 E4a R2 Lows", () => {
     assert.ok(load.indexOf("try {") >= 0 && load.indexOf("try {") < load.indexOf("devicesFileStamp()"), "the stat is inside the try");
     assert.ok(load.indexOf("dropDeviceSockets(id)") > load.indexOf("catch (e)"), "the catch drops every tracked socket");
     const watch = a.slice(a.indexOf("function ensureDeviceWatch("), a.indexOf("export function trackSocket("));
-    assert.match(watch, /try \{\s*loadDevices\(\);[\s\S]*catch[\s\S]*dropDeviceSockets/, "the watch fails closed on any throw");
+    assert.match(watch, /try \{\s*loadDevices\(false\);[\s\S]*catch[\s\S]*dropDeviceSockets/, "the read-only watch fails closed on any throw");
   });
 
   test("L4: writeDevicesFile asserts lock ownership right before the rename (shared file-lock primitive)", async () => {
