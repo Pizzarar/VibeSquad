@@ -1,4 +1,4 @@
-export type ReturnPlayable =
+export type ReturnPlayable = { noteCount?: number } & (
   | { kind: "storybook" | "playtest"; label: string; href: string }
   | {
       kind: "version";
@@ -12,7 +12,7 @@ export type ReturnPlayable =
       evidence: { evidenceId: string; kind: string; summary: string | null; uri: string | null }[];
       verdicts: ReturnVerdict[];
       rejectHistory: ReturnVerdict[];
-    };
+    });
 
 type ReturnVerdict = { judgmentId: string; kind: string; status: string; note: string | null };
 
@@ -27,6 +27,7 @@ export type ReturnProject = {
     asleep: boolean;
     held: boolean;
     blockedCount: number;
+    running?: boolean;
     budgetTracked: boolean;
     budget: string;
     stoppedAtBudget: boolean | null;
@@ -35,14 +36,16 @@ export type ReturnProject = {
 
 export type ReturnDigest = { since: string; generatedAt: string; projects: ReturnProject[] };
 
-export async function fetchReturnDigest({ since, project, signal }: {
+export async function fetchReturnDigest({ since, project, portfolio, signal }: {
   since?: string | null;
   project?: string;
   signal?: AbortSignal;
+  portfolio?: boolean;
 } = {}): Promise<ReturnDigest> {
   const params = new URLSearchParams();
   if (since) params.set("since", since);
   if (project) params.set("project", project);
+  if (portfolio) params.set("portfolio", "1");
   const response = await fetch(`/__vibesquad/return${params.size ? `?${params}` : ""}`, {
     signal, headers: { accept: "application/json" }, cache: "no-store",
   });
