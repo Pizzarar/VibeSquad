@@ -1,4 +1,6 @@
-import { Component, Fragment, type ReactNode, useCallback, useSyncExternalStore, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ConferenceLaunchCard, ConferenceLaunchContext } from "./ConferenceLaunchCard";
+import { parseConferenceLaunch } from "./conferenceLaunch";
+import { Component, Fragment, useContext, type ReactNode, useCallback, useSyncExternalStore, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PaseoAgentTimelineEvent } from "./agentTypes";
 import { messageCtxItems, openContextMenu, selectionWithin } from "./CommandPalette";
 import { retrySend } from "./paseo";
@@ -38,7 +40,7 @@ import { SpinOffCard, SendToCard, findPinForAgent, showPinToast, useSendTo } fro
 import { LooksDoneCard } from "./PinDone";
 import { DecisionCard } from "./DecisionCard";
 import { decisionCardId, parseDecision } from "./decisionLogic";
-import { hasLooksDone, isHubPin, parseSendTo, parseSpinOff, sendToCardId, sendToLegacyId, spinOffCardId } from "./pins";
+import { cardId, hasLooksDone, isHubPin, parseSendTo, parseSpinOff, sendToCardId, sendToLegacyId, spinOffCardId } from "./pins";
 import { etClock } from "./etTime";
 
 export class TimelineErrorBoundary extends Component<
@@ -412,6 +414,7 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
 
 export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, entries, citing, hasMore }: { text: string; agentId?: string; doc?: boolean; messageLegacyId?: string; entries?: Entry[]; citing?: Entry; hasMore?: boolean }) {
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+  const launch = useContext(ConferenceLaunchContext);
   const liveLooksDoneId = useLooksDoneId(agentId ?? null);
   const newestOffer = useSendTo(agentId ?? null); // only for its pre-D1 ids
   useSyncExternalStore(subscribeBareNames, bareNamesVersion); // re-render when a bare filename resolves
@@ -460,6 +463,15 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
           return <MermaidView key={i} code={tok.code} />;
         }
         const lang = tok.lang.trim().toLowerCase();
+        if (lang === "vs:conference" && launch && !doc && messageLegacyId && agentId && citing) {
+          const spec = parseConferenceLaunch(tok.code);
+          if (spec) {
+            const squad = findPinForAgent(agentId)?.squad.id ?? launch.squad;
+            const id = cardId("conference", agentId, `${squad}:${messageLegacyId}:${i}`, JSON.stringify(spec));
+            return <ConferenceLaunchCard key={id} id={id} spec={spec} squad={squad}
+              openConference={roomId => launch.openConference(roomId, squad)} />;
+          }
+        }
         if (lang === "vs:spin-off" || /^\s*vs:spin-off\s*(\n|$)/i.test(tok.code)) {
           const teams = parseSpinOff(`\`\`\`vs:spin-off\n${tok.code.replace(/^\s*vs:spin-off\s*\n?/i, "")}\n\`\`\``);
           const pin = findPinForAgent(agentId);

@@ -89,6 +89,11 @@ test("tile preview strips the vs:spin-off fence and its rows", () => {
   assert.deepEqual(out, ["Here is the plan.", "", "Ok?"]);
 });
 
+test("tile preview strips conference fields including multiline pitches", () => {
+  const lines = ["Discuss this.", "```vs:conference", "title: Sync", "pitch: |", "  Private draft", "```", "Ready?"];
+  assert.deepEqual(withoutSpinOffFence(lines), ["Discuss this.", "Ready?"]);
+});
+
 test("two concurrent calls create once", async () => {
   const f = fakeSquad();
   let calls = 0;

@@ -47,7 +47,7 @@ export type UrlView = "decisions" | "conference";
 export type UrlRole = "lead";
 /** `lane` (P3): a feature lane's empty card (`?lane=<laneId>`, + `&role=lead` for its Lead card). Lane ids are free-form, so they get
  * their own key instead of sharing the closed `slot` enum (a lane named "bugs" would collide). */
-export type UrlState = { team: string | null; agent: string | null; slot?: UrlSlot | null; lane?: string | null; role?: UrlRole | null; tab?: UrlTab | null; view?: UrlView | null };
+export type UrlState = { team: string | null; agent: string | null; slot?: UrlSlot | null; lane?: string | null; role?: UrlRole | null; tab?: UrlTab | null; view?: UrlView | null; room?: string | null };
 
 /** One screen, one URL: an agent wins over a slot, a slot over a lane card, a lane card over a tab, and ?view=decisions names the
  * Decision Desk. ?role=lead only qualifies ?slot=bugs or ?lane=. Unknown values fall back to null; lane/role appear only when set. */
@@ -62,7 +62,8 @@ export function parseUrlState(search: string): UrlState {
   const tab = !agent && !slot && !lane && (rawTab === "inbox" || rawTab === "standup") ? rawTab : null;
   const rawView = p.get("view");
   const view: UrlView | null = !agent && !slot && !lane && !tab && (rawView === "decisions" || rawView === "conference") ? rawView : null;
-  return { team: p.get("team") || null, agent, slot, ...(lane ? { lane } : {}), ...(role ? { role } : {}), tab, ...(view ? { view } : {}) };
+  const room = view === "conference" && p.get("room");
+  return { team: p.get("team") || null, agent, slot, ...(lane ? { lane } : {}), ...(role ? { role } : {}), tab, ...(view ? { view } : {}), ...(room ? { room } : {}) };
 }
 
 /** Merges team/agent (+ U1 slot/tab, P3 lane/role, D4 view=decisions) into an existing query string, keeping unrelated params (demo, dock, sb, ...). */
@@ -71,6 +72,7 @@ export function serializeUrlState(state: UrlState & { squadsHome?: boolean }, se
   p.delete("team");
   p.delete("agent");
   p.delete("view");
+  p.delete("room");
   p.delete("slot");
   p.delete("lane");
   p.delete("role");
@@ -78,8 +80,9 @@ export function serializeUrlState(state: UrlState & { squadsHome?: boolean }, se
   if (state.view === "decisions") {
     p.set("view", "decisions");
   } else if (state.view === "conference") {
-    p.set("view", "conference");
     if (state.team) p.set("team", state.team);
+    p.set("view", "conference");
+    if (state.room) p.set("room", state.room);
   } else {
     if (state.squadsHome) p.set("view", "squads"); // Squads Home survives a reload/reconnect
     if (state.team) p.set("team", state.team);

@@ -380,13 +380,13 @@ export function describeSpinOff(results: SpinOffResult[]): string {
   return failed.length ? `${head} · Failed: ${failed.map((r) => `${r.name} (${r.error})`).join(", ")}` : head;
 }
 
-/** The lines of a message without any ```vs:spin-off fence (its rows belong to the card, not the tile preview). */
+/** The lines of a message without spin-off or conference fences (its rows belong to the card, not the tile preview). */
 export function withoutSpinOffFence(lines: string[]): string[] {
   const out: string[] = [];
   let inside = false;
   for (const l of lines) {
     if (inside) inside = !/^\s*```/.test(l);
-    else if (/^\s*```\s*vs:spin-off\s*$/.test(l)) inside = true;
+    else if (/^\s*```\s*vs:(?:spin-off|conference)\s*$/i.test(l)) inside = true;
     else out.push(l);
   }
   return out;

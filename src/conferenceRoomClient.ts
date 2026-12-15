@@ -86,11 +86,44 @@ async function request<T>(url: string, method = "GET", body?: object, signal?: A
   return data;
 }
 
+// Keep launch state tab-local. Storage can be blocked or full, so always retain a memory copy.
+function sessionValues(prefix: string) {
+  const values = new Map<string, string>();
+  return {
+    get(id: string) {
+      if (values.has(id)) return values.get(id);
+      try { return sessionStorage.getItem(prefix + id) ?? undefined; } catch { return undefined; }
+    },
+    set(id: string, value: string) {
+      values.set(id, value);
+      try { sessionStorage.setItem(prefix + id, value); } catch { /* memory only */ }
+    },
+    remove(id: string) {
+      values.delete(id);
+      try { sessionStorage.removeItem(prefix + id); } catch { /* memory only */ }
+    },
+  };
+}
+
+export const conferenceLaunchRooms = sessionValues("vs.conference.room.");
+const pitches = sessionValues("vs.conference.pitch.");
+
+export function setPendingConferencePitch(roomId: string, pitch: string) {
+  pitches.set(roomId, pitch);
+}
+
+export function consumePendingConferencePitch(roomId: string) {
+  const pitch = pitches.get(roomId);
+  if (pitch !== undefined) pitches.remove(roomId);
+  return pitch;
+}
+
 export const conference = {
-  seats: (signal: AbortSignal) => request<{ seats: TraySeat[] }>("/__vibesquad/council/seats", "GET", undefined, signal),
+  seats: (signal?: AbortSignal) => request<{ seats: TraySeat[] }>("/__vibesquad/council/seats", "GET", undefined, signal),
   list: (squad: string, signal: AbortSignal) => request<{ rooms: RoomSummary[] }>(`${roomsPath}?squad=${encodeURIComponent(squad)}`, "GET", undefined, signal),
   get: (id: string, signal?: AbortSignal) => request<{ room: Room }>(roomPath(id), "GET", undefined, signal),
-  create: (squad: string, title: string) => request<{ room: Room }>(roomsPath, "POST", { squad, title, lineup: [] }),
+  create: (input: { squad: string; title: string; lineup: Seat[]; docPaths?: string[] }) =>
+    request<{ room: Room }>(roomsPath, "POST", input),
   edit: (id: string, edit: RoomEdit) => request<{ room: Room }>(roomPath(id), "PATCH", edit),
   addDoc: (id: string, doc: { name: string; text: string; enabled?: boolean; pinned?: boolean }) =>
     request<{ room: Room; doc: RoomDoc }>(docsPath(id), "POST", doc),

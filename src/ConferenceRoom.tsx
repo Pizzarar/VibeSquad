@@ -2,13 +2,14 @@ import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
-import { conference, MAX_LINEUP, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
+import { conference, consumePendingConferencePitch, MAX_LINEUP, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import "./ConferenceRoom.css";
 
 type Squad = { id: string; name: string };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
 
-export function ConferenceRoom({ squad, squads, onSquad, onExit }: {
+export function ConferenceRoom({ squad, squads, roomId, onSquad, onExit }: {
+  roomId?: string | null;
   squad: string; squads: Squad[]; onSquad: (id: string) => void; onExit: () => void;
 }) {
   return (
@@ -21,12 +22,12 @@ export function ConferenceRoom({ squad, squads, onSquad, onExit }: {
           {squads.map(team => <option key={team.id} value={team.id}>{team.name}</option>)}
         </select></label>
       </header>
-      <SquadRooms key={squad} squad={squad} />
+      <SquadRooms key={squad} squad={squad} roomId={roomId} />
     </main>
   );
 }
 
-function SquadRooms({ squad }: { squad: string }) {
+function SquadRooms({ squad, roomId }: { squad: string; roomId?: string | null }) {
   const [rooms, setRooms] = useState<{ id: string; title: string }[] | null>(null);
   const [selected, setSelected] = useState("");
   const [title, setTitle] = useState("");
@@ -36,17 +37,16 @@ function SquadRooms({ squad }: { squad: string }) {
     const abort = new AbortController();
     conference.list(squad, abort.signal).then(({ rooms }) => {
       setRooms(rooms);
-      const requested = new URLSearchParams(window.location.search).get("room");
-      setSelected(rooms.find(room => room.id === requested)?.id ?? rooms[0]?.id ?? "");
+      setSelected(rooms.find(room => room.id === roomId)?.id ?? rooms[0]?.id ?? "");
     }).catch(error => { if (!abort.signal.aborted) setError(errorText(error)); });
     return () => abort.abort();
-  }, [squad]);
+  }, [squad, roomId]);
 
   async function create() {
     setCreating(true);
     setError("");
     try {
-      const { room } = await conference.create(squad, title.trim() || "Conference");
+      const { room } = await conference.create({ squad, title: title.trim() || "Conference", lineup: [] });
       setRooms(old => [...(old ?? []), room]);
       setSelected(room.id);
       setTitle("");
@@ -376,7 +376,10 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     const abort = new AbortController();
     const gen = roomGen.current;
     conference.get(id, abort.signal).then(({ room }) => {
-      if (!abort.signal.aborted && gen === roomGen.current) setRoom(room);
+      if (abort.signal.aborted || gen !== roomGen.current) return;
+      setRoom(room);
+      const pending = consumePendingConferencePitch(room.id);
+      if (pending) setMessage(pending);
     }).catch(error => {
       if (!abort.signal.aborted && gen === roomGen.current) setError(errorText(error));
     });

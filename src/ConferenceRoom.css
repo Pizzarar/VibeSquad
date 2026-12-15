@@ -278,3 +278,27 @@ html[data-theme="dark"] .conference {
   .conf-doc-actions { width: 100%; }
   .conf-doc-picker { flex-basis: 100%; }
 }
+
+.pin-send-to.conference-launch {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  margin-block: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  font-size: 14px;
+  line-height: 1.45;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.conference-launch > strong { font-size: 16px; }
+.conference-launch .launch-warning, .conference-launch [role="alert"] { font-weight: 600; }
+.conference-launch .launch-pitch {
+  border-left: 2px solid var(--cyan);
+  padding-left: 10px;
+  white-space: pre-wrap;
+  max-height: 10em;
+  overflow: auto;
+}
+.conference-launch .launch-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+.conference-launch button.btn { min-height: 44px; max-width: 100%; white-space: normal; }

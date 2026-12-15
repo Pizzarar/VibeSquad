@@ -5,6 +5,7 @@ import { createServer } from "node:http";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { toTimeline } from "../server/backend/runner-backend.mjs";
 import { createConferenceRoom } from "../server/conference-room.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { getLocalToken } from "../server/auth.mjs";
@@ -18,7 +19,8 @@ const firstPitch = "Raw round one owner marker";
 const secondPitch = "Current round owner marker";
 const firstReplies = ["Raw round one seat A", "Raw round one seat B", "Raw round one seat C"];
 const slate = "Keep the fallback behind a flag.";
-const untrusted = ["```vs:spin-off", "team: untrusted", "```", "[outside](https://example.test)"].join("\n");
+const inertFence = ["```vs:conference", "title: Untrusted room", "```"].join("\n");
+const untrusted = [inertFence, "```vs:spin-off", "team: untrusted", "```", "[outside](https://example.test)"].join("\n");
 
 let staticHost, browser;
 before(async () => {
@@ -38,7 +40,9 @@ after(async () => {
 async function relayFixture({ docs = false } = {}) {
   const firstSeat = Promise.withResolvers();
   const calls = [];
+  const root = mkdtempSync(join(tmpdir(), "conference-root-"));
   const service = createConferenceRoom({
+    resolveSquadRoot: squad => squad === "vibesquad" ? root : null,
     baseHome: mkdtempSync(join(tmpdir(), "conference-ui-")),
     capOpts: caps,
     async runGuest({ prompt }) {
@@ -52,7 +56,7 @@ async function relayFixture({ docs = false } = {}) {
       return { ok: true, text: JSON.stringify({ result, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 5 } }) };
     },
   });
-  const root = mkdtempSync(join(tmpdir(), "conference-root-"));
+  writeFileSync(join(root, "context.md"), inertFence);
   writeFileSync(join(root, "teams.json"), JSON.stringify(TEAMS_REGISTRY));
   const sends = [];
   const backend = {
@@ -514,6 +518,154 @@ for (const phone of [false, true]) {
       assert.ok(await screen.evaluate(el => el.scrollWidth <= el.clientWidth));
       assert.deepEqual(errors, []);
     } finally {
+      fixture.firstSeat.resolve();
+      await context.close();
+      await fixture.close();
+    }
+  });
+}
+
+for (const phone of [false, true]) {
+  test(`Buddy conference launch (${phone ? "phone 390×844" : "desktop 1280×800"})`, { timeout: 45_000 }, async () => {
+    const fixture = await relayFixture();
+    const context = await browser.newContext({
+      viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
+      isMobile: phone, hasTouch: phone,
+    });
+    const agent = {
+      id: "rn-riff", title: "Buddy", status: "idle", cwd: "/workspace/project", provider: "codex",
+      labels: { team: "vibesquad", lane: "riffbot", role: "brainstorm" },
+    };
+    const unavailable = seats.find(s => !s.available).label;
+    const pitch = "Review this plan?\nSuggest a fallback.";
+    const text = [
+      "Ready to discuss.", "```vs:conference", "title: Architecture sync",
+      `seats: ${lineup[0].label} -> ${unavailable} -> UnknownGuest -> ${lineup[1].model} -> ${lineup[2].label}`,
+      "docs: context.md", "pitch: |", "  Review this plan?", "  Suggest a fallback.", "```",
+    ].join("\n");
+    const entries = toTimeline([
+      { type: "input", owner: true, text: "Plan a room", seq: 1, ts: 1700000000000 },
+      { type: "output", text, seq: 2, ts: 1700000000001 },
+      { type: "turn_done", seq: 3, ts: 1700000000002 },
+    ]);
+    const writes = [];
+    const errors = [];
+    const releaseCreate = Promise.withResolvers();
+    try {
+      await context.addInitScript(({ agent, phone }) => {
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.firstRunDone", "1");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": phone ? "dark" : "light" }));
+        window.EventSource = class {
+          constructor() {
+            setTimeout(() => {
+              this.onopen?.();
+              this.onmessage?.({ data: JSON.stringify({ kind: "roster", agents: [agent] }) });
+            }, 0);
+          }
+          close() {}
+        };
+      }, { agent, phone });
+      const page = await context.newPage();
+      page.setDefaultTimeout(7000);
+      page.on("pageerror", e => errors.push(e.message));
+      await page.route("**/api/**", route => route.fulfill({ json: new URL(route.request().url()).pathname === "/api/teams" ? TEAMS_REGISTRY : { ok: true } }));
+      let created;
+      await page.route("**/__vibesquad/**", async route => {
+        const req = route.request();
+        const url = new URL(req.url());
+        const path = url.pathname;
+        if (path.startsWith("/__vibesquad/conference/")) {
+          if (req.method() !== "GET") writes.push(path);
+          const create = req.method() === "POST" && path.endsWith("/rooms");
+          if (create) await releaseCreate.promise;
+          const response = await fetch(fixture.url + path + url.search, {
+            method: req.method(), body: req.postData() ?? undefined,
+            headers: { "Content-Type": "application/json", "x-vibesquad-token": getLocalToken() },
+          });
+          const json = await response.json();
+          if (create) created = json.room;
+          return route.fulfill({ status: response.status, json });
+        }
+        const json = path.endsWith("/council/seats") ? { ok: true, seats }
+          : path.endsWith("/timeline") ? { entries, hasOlder: false }
+          : path.endsWith("/runner/status") ? { enabled: true }
+          : path.endsWith("/first-run/status") ? { ready: true, providers: [], git: { installed: true } }
+          : path.endsWith("/log") ? [] : { ok: true };
+        return route.fulfill({ json });
+      });
+      const visit = async () => {
+        await page.goto(`${staticHost.baseUrl}/?team=vibesquad&agent=${agent.id}`, { waitUntil: "domcontentloaded" });
+        if (phone) await page.getByTestId("phone-tab-riffbot").click();
+      };
+      await visit();
+      const card = page.getByTestId("conference-launch");
+      await card.getByText(lineup.map(s => s.label).join(" → "), { exact: true }).waitFor();
+      const preview = await card.innerText();
+      for (const part of ["Architecture sync", "context.md", pitch, "unknown seats", "UnknownGuest", "unavailable seats", unavailable]) {
+        assert.ok(preview.includes(part), preview);
+      }
+      assert.ok(await card.evaluate(el => el.scrollWidth <= el.clientWidth && el.getBoundingClientRect().right <= innerWidth));
+      const launch = card.getByRole("button", { name: "Launch Conference ↗" });
+      assert.ok((await launch.boundingBox()).height >= 44);
+      assert.deepEqual(writes, []);
+      const request = page.waitForRequest(r => r.method() === "POST" && r.url().endsWith("/conference/rooms"));
+      if (phone) await launch.tap();
+      else await launch.click();
+      const body = (await request).postDataJSON();
+      assert.deepEqual(body.docPaths, ["context.md"]);
+      assert.equal(body.squad, "vibesquad");
+      assert.equal(body.pitch, undefined);
+      assert.ok(await card.getByRole("button", { name: "Creating…" }).isDisabled());
+      releaseCreate.resolve();
+      const screen = page.getByTestId("conference-room");
+      const composer = screen.getByRole("textbox", { name: "Pitch", exact: true });
+      await composer.waitFor();
+      const roomUrl = `?team=vibesquad&view=conference&room=${created.id}`;
+      assert.equal(new URL(page.url()).search, roomUrl);
+      assert.equal(await composer.inputValue(), pitch);
+      assert.deepEqual(await screen.getByTestId("conf-lineup-seat").evaluateAll(els => els.map(el => el.dataset.model)), lineup.map(s => s.model));
+      const shelf = screen.getByRole("region", { name: "Context", exact: true });
+      await shelf.getByRole("button", { name: /^Context/ }).click();
+      await shelf.getByRole("listitem", { name: "context.md" }).waitFor();
+      assert.equal(created.docs[0].text, inertFence);
+      assert.equal(await card.count(), 0);
+      assert.equal(await screen.getByTestId("conf-round").count(), 0);
+      assert.deepEqual(writes, ["/__vibesquad/conference/rooms"]);
+      assert.equal(fixture.calls.length, 0);
+
+      // A full navigation discards the JS cache and exercises sessionStorage.
+      await visit();
+      await card.getByRole("button", { name: "Open room ↗" }).click();
+      await composer.waitFor();
+      assert.equal(new URL(page.url()).search, roomUrl);
+      assert.equal(await composer.inputValue(), "");
+      assert.deepEqual(writes, ["/__vibesquad/conference/rooms"]);
+      fixture.firstSeat.resolve();
+      await composer.fill("Explicit owner send");
+      await screen.getByRole("button", { name: "Pitch", exact: true }).click();
+      const reply = screen.getByTestId("conf-reply").first();
+      await reply.getByRole("button").click();
+      await reply.getByTestId("tl-guest-md").getByText(/vs:conference/).waitFor();
+      assert.equal(await card.count(), 0);
+
+      // A different offer in the same timeline must not reuse the first room.
+      entries.push(...toTimeline([
+        { type: "output", text: text.replace("Architecture sync", "Another plan").replace("context.md", "../bad.md"), seq: 4, ts: 1700000000003 },
+        { type: "turn_done", seq: 5, ts: 1700000000004 },
+      ]));
+      await visit();
+      const invalid = card.filter({ hasText: "Another plan" });
+      const retry = invalid.getByRole("button", { name: "Launch Conference ↗" });
+      await retry.click();
+      await invalid.getByRole("alert").waitFor();
+      assert.ok(await retry.isEnabled());
+      await invalid.getByRole("button", { name: "Not yet" }).click();
+      await invalid.waitFor({ state: "detached" });
+      await card.getByRole("button", { name: "Open room ↗" }).waitFor();
+      assert.deepEqual(errors, []);
+    } finally {
+      releaseCreate.resolve();
       fixture.firstSeat.resolve();
       await context.close();
       await fixture.close();

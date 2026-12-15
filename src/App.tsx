@@ -49,6 +49,7 @@ import { filterAwakeViews } from "./boringFolders";
 import { agentDisplayName } from "./identity";
 import { AgentPanes } from "./AgentPanes";
 import { hubOpenAgent } from "./ctxMenuLogic";
+import { ConferenceLaunchContext } from "./ConferenceLaunchCard";
 import { ConferenceRoom } from "./ConferenceRoom";
 import { CommandPaletteHost, agentCtxItems, dateBucket, teamCtxItems, openContextMenu, openOverlay, parseUrlState, serializeUrlState, type DateBucket } from "./CommandPalette";
 import { RunnerUsageHeaderChip } from "./RunnerSettingsSection";
@@ -1703,21 +1704,22 @@ export function App() {
   const [navGen, setNavGen] = useState(0);
   const [conferenceTarget, setConferenceTarget] = useState(() => {
     const url = parseUrlState(location.search);
-    return url.view === "conference" ? { squad: url.team } : null;
+    return url.view === "conference" ? { squad: url.team, roomId: url.room ?? null } : null;
   });
-  const openConference = useCallback(() => {
+  const openConference = useCallback((roomId: string | null = null, squad = activeTeamId) => {
     if (parseUrlState(location.search).view === "conference") return;
     if (getStorybookTarget()) closeStorybook("replace");
-    setConferenceTarget({ squad: activeTeamId });
+    setConferenceTarget({ squad, roomId });
   }, [activeTeamId]);
-  const selectConferenceSquad = (squad: string) => setConferenceTarget({ squad });
+  const launchContext = useMemo(() => ({ squad: activeTeamId, openConference }), [activeTeamId, openConference]);
+  const selectConferenceSquad = (squad: string) => setConferenceTarget({ squad, roomId: null });
   // Conference owns its URL while open. Entering from the hub pushes; switching squads replaces.
   useEffect(() => {
     if (!conferenceTarget) return;
-    const { squad } = conferenceTarget;
+    const { squad, roomId } = conferenceTarget;
     const url = parseUrlState(location.search);
-    if (url.view === "conference" && url.team === squad) return;
-    const search = serializeUrlState({ team: squad, agent: null, view: "conference" }, location.search);
+    if (url.view === "conference" && url.team === squad && (url.room ?? null) === roomId) return;
+    const search = serializeUrlState({ team: squad, agent: null, view: "conference", room: roomId }, location.search);
     const next = `${location.pathname}${search}${location.hash}`;
     if (url.view === "conference") history.replaceState(history.state, "", next);
     else history.pushState({ conferenceFromHub: true }, "", next);
@@ -1739,7 +1741,7 @@ export function App() {
       deskLandingPending.current = false; // D4 r3: a pop is a new landing; the load's Desk hold must not swallow its canonicalization
       popGen.current += 1;
       const u = parseUrlState(location.search);
-      setConferenceTarget(u.view === "conference" ? { squad: u.team } : null);
+      setConferenceTarget(u.view === "conference" ? { squad: u.team, roomId: u.room ?? null } : null);
       if (u.view === "conference") return;
       if (u.team) setTeamId(u.team);
       const act = popAction(location.search);
@@ -2086,7 +2088,7 @@ export function App() {
     <AgentPanes
       onSuccessor={paneSuccessor}
       excludeIds={skyOwned}
-      header={pinFocusView && pinFocus ? <PinFocusHeader view={pinFocusView} focus={pinFocus} spinUpError={pinFocus.spinUpError} onStart={onSpinUpPin} onSelectSquad={onTeam} belowBar={drawerOpen ? undefined : <HubBar view={pinFocusView} onOpen={onQuickStart} onConference={openConference} />} /> : undefined}
+      header={pinFocusView && pinFocus ? <PinFocusHeader view={pinFocusView} focus={pinFocus} spinUpError={pinFocus.spinUpError} onStart={onSpinUpPin} onSelectSquad={onTeam} belowBar={drawerOpen ? undefined : <HubBar view={pinFocusView} onOpen={onQuickStart} onConference={() => openConference()} />} /> : undefined}
     />
   ) : null;
 
@@ -2163,12 +2165,18 @@ export function App() {
   }
 
   if (conferenceTarget) {
-    return <><ConferenceRoom squad={conferenceTarget.squad ?? activeTeamId} squads={views.map(v => v.team)} onSquad={selectConferenceSquad} onExit={closeConference} />{overlays}</>;
+    return <><ConferenceRoom roomId={conferenceTarget.roomId} squad={conferenceTarget.squad ?? activeTeamId} squads={views.map(v => v.team)} onSquad={selectConferenceSquad} onExit={closeConference} />{overlays}</>;
   }
+
+  const withConferenceLaunch = (children: React.ReactNode) => (
+    <ConferenceLaunchContext.Provider value={launchContext}>
+      {children}
+    </ConferenceLaunchContext.Provider>
+  );
 
   // E1: on a phone nothing else mounts. No desktop panels, no sidebar, no escape hatch (E3 passes bugSlot, E4b pairSlot).
   if (phoneShell) {
-    return (
+    return withConferenceLaunch(
       <>
       <QuotaAlertBanner canOpenUsage />
       <PhoneCockpit
@@ -2182,7 +2190,7 @@ export function App() {
         onSpinUpOverlord={onSpinUpOverlord}
         overlordBusy={overlordBusy}
         onSettings={openSettings}
-        onConference={openConference}
+        onConference={() => openConference()}
         bugSlot={view ? <PhoneBugPill view={view} /> : undefined}
         pairSlot={<PhonePairSheet />}
       />
@@ -2309,7 +2317,7 @@ export function App() {
   );
 
   if (vibe === "boring") {
-    return (
+    return withConferenceLaunch(
       <BoringApp
         views={sidebarViews}
         folders={getFolders()}
@@ -2323,7 +2331,7 @@ export function App() {
         onNewSquad={openNewSquad}
         onSettings={openSettings}
         onSuccessor={paneSuccessor}
-        onConference={openConference}
+        onConference={() => openConference()}
         banners={topBanners}
         navGen={navGen}
       >
@@ -2332,7 +2340,7 @@ export function App() {
     );
   }
 
-  return (
+  return withConferenceLaunch(
     <div
       className={`app ${focus ? "focus" : ""} ${withPanes ? "with-panes" : ""} ${split && withPanes ? "split" : ""} ${pinFocused ? `pin-focus ${drawerOpen ? "" : "pin-no-drawer"} ${hubFocused ? "hub-focus" : ""} ${hubHome ? "hub-home" : ""}` : ""} ${hidePanes ? "pins-home" : ""} ${sheet ? "sheet-open" : ""} ${mobileTeamView ? "mobile-team-view" : ""} ${sidebarCollapsed ? "sidebar-collapsed" : ""} ${pinFocused && pinRailCollapsed ? "pin-rail-collapsed" : ""}`}
       style={{ "--sidebar-w": `${sidebarWidth}px` } as React.CSSProperties}
@@ -2395,7 +2403,7 @@ export function App() {
             squadName={view?.team.name ?? ""}
             onSelectSquad={onTeam}
           />
-          {screen === "teams" && !(pinLayout && pinsHome && squadsHome) && <HubBar view={view} onOpen={onQuickStart} onConference={openConference} />}
+          {screen === "teams" && !(pinLayout && pinsHome && squadsHome) && <HubBar view={view} onOpen={onQuickStart} onConference={() => openConference()} />}
           {dateGrouped ? (
             <div className="team-body date-group-list" data-testid="roster-date-group-list">
               {dateGrouped.length === 0 && <div className="muted">No agents active {dateGroup === "older" ? "before yesterday" : dateGroup} in any squad.</div>}
