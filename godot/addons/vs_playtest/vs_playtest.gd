@@ -13,10 +13,12 @@ const Transport := preload("res://addons/vs_playtest/transport.gd")
 const ReportClient := preload("res://addons/vs_playtest/report_client.gd")
 const LogCapture := preload("res://addons/vs_playtest/log_capture.gd")
 const Picker := preload("res://addons/vs_playtest/picker.gd")
+const DockState := preload("res://addons/vs_playtest/state.gd")
 const Dock := preload("res://addons/vs_playtest/dock.gd")
 const Overlay := preload("res://addons/vs_playtest/overlay.gd")
 
 const POLL_SEC := 3.0
+const RECENT_ACTIONS_MAX := 10
 const SCREENSHOT_PNG_MAX := 6 * 1024 * 1024 # server cap is 8 MB decoded; fall back to JPEG above this
 
 var enabled: bool = false
@@ -25,6 +27,8 @@ var feature_probe: Callable = Callable()
 ## Test seam: Callable() -> Image (may be a coroutine); replaces the real viewport grab.
 var grab_fn: Callable = Callable()
 var ui_scale: float = 1.0
+## Replace before add_child() for hermetic tests.
+var dock_state_store := DockState.new()
 
 var _adapter: VSPlaytestAdapter = null
 var _transport: Node
@@ -36,6 +40,8 @@ var _layer: CanvasLayer
 var _layer_overlay: CanvasLayer
 var _timer: Timer
 var _team_id := ""
+var _team_generation := 0
+var _dock_state: Dictionary = DockState.sanitize({})
 var _role_pending := false
 var _hotkey_dock: Key = KEY_F4
 var _hotkey_bug: Key = KEY_F3
@@ -43,10 +49,13 @@ var _cursor := ""
 var _seen: Dictionary = {}
 var _first_poll_done := false
 var _polling := false
+var _pending_replies: Dictionary = {}
 var _capturing := false
 var _pairing := false
 var _pending_code := "" # typed pairing code, held while the owner compares the CA fingerprint
 var _pending_fp := ""
+var _recent_actions: Array[Dictionary] = []
+var _last_focused_node := ""
 
 
 static func gate(has_editor: bool, has_tag: bool) -> bool:
@@ -95,6 +104,13 @@ func _ready() -> void:
 	add_child(_layer_overlay)
 	_overlay = Overlay.new()
 	_layer_overlay.add_child(_overlay)
+	_dock.intent_changed.connect(_overlay.set_intent_display)
+	_overlay.intent_toggle_pressed.connect(_dock.toggle_intent)
+	_dock.intent_changed.connect(_on_intent_changed)
+	_dock.draft_changed.connect(_on_dock_draft_changed)
+	_overlay.draft_changed.connect(_on_overlay_draft_changed)
+	_load_dock_state()
+	get_viewport().gui_focus_changed.connect(_remember_node)
 	_timer = Timer.new()
 	_timer.wait_time = POLL_SEC
 	_timer.one_shot = false
@@ -153,14 +169,39 @@ func unpair() -> bool:
 	_pending_code = ""
 	_pending_fp = ""
 	_reset_thread()
+	_save_dock_state()
 	_refresh_pairing()
 	_dock.set_status("Unpaired: the device token and pinned CA files were deleted. Also revoke this device in VibeSquad." if gone else "Could not delete the device token or pinned CA file.")
 	return gone
 
 
+## The caller supplies the active project's team when changing projects at runtime.
+func set_team_id(team_id: String) -> void:
+	if _dock == null or team_id == _team_id:
+		return
+	_save_dock_state()
+	_team_id = team_id
+	_reset_thread()
+	_overlay.cancel_composer()
+	_load_dock_state()
+	_dock.set_status("")
+	_refresh_pairing()
+	if _dock.visible:
+		_ensure_role()
+		_poll()
+
+
+func set_review_position(position: Dictionary) -> void:
+	var clean: Dictionary = DockState.sanitize({"reviewPosition": position})["reviewPosition"]
+	if clean != _dock_state["reviewPosition"]:
+		_dock_state["reviewPosition"] = clean
+		_save_dock_state()
+
+
 func open_dock() -> void:
 	if not enabled or _dock == null:
 		return
+	_load_dock_state()
 	_ensure_role()
 	_dock.visible = true
 	_relayout()
@@ -172,6 +213,7 @@ func open_dock() -> void:
 func close_dock() -> void:
 	if not enabled or _dock == null:
 		return
+	_save_dock_state()
 	_dock.visible = false
 	_timer.stop()
 
@@ -204,46 +246,113 @@ func start_capture() -> void:
 
 
 func _capture_flow() -> void:
-	var dock_was_open := _dock.visible
+	var generation := _team_generation
+	_overlay.set_intent_display(_dock.intent_label(), _dock.intent_color())
 	_overlay.begin_pick()
 	var pick: Array = await _overlay.pick_done
-	if not bool(pick[0]):
+	if generation != _team_generation or not bool(pick[0]):
 		return
 	var point: Vector2 = pick[1]
 	var has_point := point.x >= 0.0
 	var where: Variant = point if has_point else null
 	# Snapshot everything at click time: the game keeps running while the owner types the note.
 	var node: Node = Picker.pick(get_tree(), point) if has_point else null
+	_remember_node(node)
 	var tel := Payload.clean_telemetry(_telemetry(_describe_node(node), where))
 	# clean screenshot: hide our UI for two frames
 	_overlay.visible = false
-	_dock.visible = false
+	_layer.hide()
 	var img: Image = null
 	if grab_fn.is_valid():
 		img = await grab_fn.call()
 	else:
 		img = await _grab()
-	var shot := _encode(img, where)
-	_dock.visible = dock_was_open
-	_overlay.begin_note(where)
-	var note: Array = await _overlay.note_done
-	if not bool(note[0]):
+	_layer.show()
+	if generation != _team_generation:
 		return
-	var body := Payload.build(_team_id, str(note[1]), Payload.new_uuid(), shot, tel)
+	var shot := _encode(img, where)
+	_overlay.begin_note(where, _dock_state["draft"])
+	var note: Array = await _overlay.note_done
+	if generation != _team_generation or not bool(note[0]):
+		return
+	var team_id := _team_id
+	var draft: String = _dock_state["draft"]
+	var body := Payload.build(team_id, str(note[1]), Payload.new_uuid(), shot, tel, _dock.intent)
+	var position: Dictionary = {}
+	for key: String in _dock_state["reviewPosition"]:
+		var ref: String = _dock_state["reviewPosition"][key]
+		if not ref.is_empty():
+			position[key] = ref
+	if not position.is_empty():
+		body["telemetry"]["reviewPosition"] = position
 	_dock.set_status("Sending report…")
 	var res: Dictionary = await _client.send_report(body)
 	if bool(res.get("ok", false)):
-		var card_id := str(res.get("data", {}).get("cardId", ""))
-		_dock.set_status("Report sent (%s)." % card_id)
-		_dock.append_message({"role": "user", "text": "[report %s] %s" % [card_id, body["text"]]})
+		var data: Dictionary = res.get("data", {})
+		var card_id: String = data.get("cardId") if data.get("cardId") is String else ""
+		_finish_send(team_id, draft, card_id)
+		if generation != _team_generation:
+			return
+		if data.get("reviewPosition") is Dictionary:
+			set_review_position(data["reviewPosition"])
+		if data.get("intent", body["intent"]) == "note":
+			_dock.set_status("Note parked (%s)." % card_id)
+		else:
+			_dock.set_status("Report sent (%s)." % card_id)
+			_dock.append_message({"role": "user", "text": "[report %s] %s" % [card_id, body["text"]]})
 		report_sent.emit(card_id)
 		if _dock.visible:
 			_poll()
-	else:
+	elif generation == _team_generation:
 		_dock.set_status("Report failed after %d tries: %s" % [int(res.get("attempts", 1)), str(res.get("error", "?"))])
 
 
 # ---------------------------------------------------------------- internals
+
+func _load_dock_state() -> void:
+	_dock_state = dock_state_store.load_state(_team_id)
+	_cursor = _dock_state["threadAfter"]
+	_dock.set_intent(_dock_state["mode"])
+	_dock.set_draft(_dock_state["draft"])
+
+
+func _save_dock_state() -> void:
+	if _dock != null and not _team_id.is_empty():
+		dock_state_store.save_state(_team_id, _dock_state)
+
+
+func _on_intent_changed(_label: String, _color: Color) -> void:
+	if _dock_state["mode"] != _dock.intent:
+		_dock_state["mode"] = _dock.intent
+		_save_dock_state()
+
+
+func _on_dock_draft_changed(text: String) -> void:
+	_dock_state["draft"] = text
+	_save_dock_state()
+
+
+func _on_overlay_draft_changed(text: String) -> void:
+	_dock.set_draft(text)
+	_on_dock_draft_changed(text)
+
+
+func _finish_send(team_id: String, draft: String, card_id: String = "") -> void:
+	var active := team_id == _team_id
+	var state := _dock_state if active else dock_state_store.load_state(team_id)
+	if not card_id.is_empty():
+		state["recentEvidenceCardIds"].erase(card_id)
+		state["recentEvidenceCardIds"].append(card_id)
+	if state["draft"] == draft:
+		state["draft"] = ""
+		if active:
+			_dock.set_draft("")
+	state = DockState.sanitize(state)
+	if active:
+		_dock_state = state
+	if not team_id.is_empty():
+		dock_state_store.save_state(team_id, state)
+
 
 func _exit_tree() -> void:
 	if _logs != null:
@@ -281,7 +390,10 @@ func _telemetry(cursor_node: String, point: Variant) -> Dictionary:
 		"engine": Engine.get_version_info().get("string", ""),
 		"platform": OS.get_name(),
 		"logLines": _logs.last_lines(Payload.LOG_LINES_MAX),
+		"recentActions": _recent_actions.duplicate(true),
 	}
+	if _last_focused_node != "":
+		t["lastFocusedNode"] = _last_focused_node
 	if point is Vector2:
 		t["clickedPoint"] = {"x": (point as Vector2).x, "y": (point as Vector2).y}
 	if cursor_node != "":
@@ -316,18 +428,49 @@ func _mark(img: Image, p: Vector2, r: int) -> void:
 					img.set_pixel(x, y, col)
 
 
+func _remember_node(node: Node) -> void:
+	if node != null and not is_ancestor_of(node):
+		_last_focused_node = str(node.get_path())
+
+
+func _record_context(event: InputEvent) -> void:
+	if _capturing:
+		return
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		if not _dock.visible or not _dock.get_global_rect().has_point(event.position):
+			_remember_node(Picker.pick(get_tree(), event.position))
+	var focus: Node = get_viewport().gui_get_focus_owner()
+	while focus != null:
+		if focus is LineEdit or focus is TextEdit:
+			return
+		focus = focus.get_parent()
+	if not event.is_pressed() or event.is_echo():
+		return
+	var timestamp := int(Time.get_unix_time_from_system() * 1000)
+	for action: StringName in InputMap.get_actions():
+		if event.is_action_pressed(action):
+			if _recent_actions.size() == RECENT_ACTIONS_MAX:
+				_recent_actions.pop_front()
+			_recent_actions.append({"action": str(action), "t": timestamp})
+
+
 func _input(event: InputEvent) -> void:
-	if not enabled or not (event is InputEventKey):
+	if not enabled:
 		return
-	var k := event as InputEventKey
-	if not k.pressed or k.echo or k.get_modifiers_mask() != 0:
-		return
-	if k.keycode == _hotkey_dock:
-		get_viewport().set_input_as_handled()
-		toggle_dock()
-	elif k.keycode == _hotkey_bug:
-		get_viewport().set_input_as_handled()
-		start_capture()
+	if event is InputEventKey and event.pressed and not event.echo and event.get_modifiers_mask() == 0:
+		if event.keycode == _hotkey_dock:
+			get_viewport().set_input_as_handled()
+			toggle_dock()
+			return
+		if event.keycode == _hotkey_bug:
+			get_viewport().set_input_as_handled()
+			start_capture()
+			return
+		if event.keycode == KEY_TAB and (_dock.visible or _overlay.visible):
+			get_viewport().set_input_as_handled()
+			_dock.toggle_intent()
+			return
+	_record_context(event)
 
 
 func _key(name_: String, fallback: Key) -> Key:
@@ -351,11 +494,22 @@ func _on_reply(text: String) -> void:
 	if _team_id == "":
 		_dock.set_status("Set vs_playtest/team_id first.")
 		return
-	_dock.append_message({"role": "user", "text": text})
-	var res: Dictionary = await _client.post_reply(_team_id, text)
+	var team_id := _team_id
+	var generation := _team_generation
+	var draft: String = _dock_state["draft"]
+	if _pending_replies.has(team_id):
+		return
+	_pending_replies[team_id] = true
+	var res: Dictionary = await _client.post_reply(team_id, text)
+	_pending_replies.erase(team_id)
+	if bool(res.get("ok", false)):
+		_finish_send(team_id, draft)
+	if generation != _team_generation:
+		return
 	if not bool(res.get("ok", false)):
 		_dock.set_status("Reply not delivered: %s" % str(res.get("error", "?")))
 	else:
+		_dock.append_message({"role": "user", "text": text})
 		_dock.set_status("")
 		_poll()
 
@@ -450,6 +604,7 @@ func _on_ca_confirmed(matches: bool) -> void:
 	_dock.set_pair_busy(false)
 	if bool(res.get("ok", false)):
 		_reset_thread()
+		_save_dock_state()
 		_refresh_pairing()
 		if _dock.visible:
 			_ensure_role()  # a new pairing made in the open dock gets its role check now
@@ -463,7 +618,9 @@ func _on_ca_confirmed(matches: bool) -> void:
 
 ## The thread is per principal (local owner vs this device), so a new pairing starts it over.
 func _reset_thread() -> void:
+	_team_generation += 1
 	_cursor = ""
+	_dock_state["threadAfter"] = ""
 	_seen = {}
 	_first_poll_done = false
 	if _dock != null:
@@ -476,8 +633,12 @@ func _poll() -> void:
 	if _transport.auth_mode() == Token.MODE_DEVICE and not _transport.is_paired():
 		return # the dock already says how to pair; don't overwrite it every 3 s
 	_polling = true
+	var generation := _team_generation
 	var res: Dictionary = await _client.fetch_thread(_team_id, _cursor)
 	_polling = false
+	if generation != _team_generation:
+		_poll()
+		return
 	if not bool(res.get("ok", false)):
 		_dock.set_status("Can't reach VibeSquad: %s" % str(res.get("error", "?")))
 		return
@@ -492,11 +653,15 @@ func _poll() -> void:
 			_seen[str((m as Dictionary).get("id", ""))] = true
 			fresh.append(m)
 	var cur: Variant = data.get("cursor")
-	if cur is String and cur != "":
+	if cur is String and not cur.is_empty() and cur != _cursor:
 		_cursor = cur
+		_dock_state["threadAfter"] = cur
+		_save_dock_state()
+	if data.get("reviewPosition") is Dictionary:
+		set_review_position(data["reviewPosition"])
 	for m: Dictionary in fresh:
 		# our own replies/reports were already echoed locally; show only the Squad's lines (and the owner's from elsewhere on first load)
-		if str(m.get("role", "")) == "assistant" or not _first_poll_done:
+		if str(m.get("role", "")) == "assistant" or m.get("kind") == "note" or not _first_poll_done:
 			var shown: Dictionary = m.duplicate()
 			shown["text"] = Payload.strip_owner_prefix(str(m.get("text", "")))
 			_dock.append_message(shown)

@@ -2,8 +2,12 @@ extends Control
 ## Full-viewport click-to-point layer for the 🐞 capture, then a small note prompt.
 ## begin_pick() -> emits pick_done(ok, point); begin_note() -> emits note_done(ok, text).
 
+signal intent_toggle_pressed
 signal pick_done(ok: bool, point: Vector2)
 signal note_done(ok: bool, text: String)
+signal draft_changed(text: String)
+
+const DockState := preload("res://addons/vs_playtest/state.gd")
 
 enum Mode { OFF, PICK, NOTE }
 
@@ -13,6 +17,7 @@ var _mouse := Vector2.ZERO
 var _hint: Label
 var _note_panel: PanelContainer
 var _note: LineEdit
+var _intent_toggle: Button
 var _marker: Variant = null # Vector2 marked while the note prompt is up
 
 
@@ -23,7 +28,6 @@ func _init() -> void:
 	mouse_default_cursor_shape = Control.CURSOR_CROSS
 	visible = false
 	_hint = Label.new()
-	_hint.text = "Click what looks wrong   ·   Enter: no pointing   ·   Esc: cancel"
 	_hint.position = Vector2(24, 24)
 	add_child(_hint)
 	_note_panel = PanelContainer.new()
@@ -31,11 +35,19 @@ func _init() -> void:
 	add_child(_note_panel)
 	var col := VBoxContainer.new()
 	_note_panel.add_child(col)
-	var l := Label.new()
-	l.text = "What went wrong? (optional)   Enter: send   Esc: cancel"
-	col.add_child(l)
+	var row := HBoxContainer.new()
+	col.add_child(row)
+	_intent_toggle = Button.new()
+	_intent_toggle.tooltip_text = "Switch report mode (Tab)"
+	_intent_toggle.pressed.connect(func() -> void: intent_toggle_pressed.emit())
+	row.add_child(_intent_toggle)
+	var instructions := Label.new()
+	instructions.text = "Enter: file   ·   Esc: cancel"
+	row.add_child(instructions)
 	_note = LineEdit.new()
 	_note.placeholder_text = "Note…"
+	_note.max_length = DockState.DRAFT_MAX
+	_note.text_changed.connect(draft_changed.emit)
 	_note.text_submitted.connect(func(t: String) -> void: _finish_note(true, t))
 	col.add_child(_note)
 	apply_scale(1.0)
@@ -62,6 +74,12 @@ func apply_scale(s: float) -> void:
 	_note_panel.custom_minimum_size = Vector2(620 * ui_scale, 0)
 
 
+func set_intent_display(label: String, color: Color) -> void:
+	_hint.text = "%s   |   Click what looks wrong   ·   Enter: no pointing   ·   Esc: cancel" % label
+	_intent_toggle.text = label
+	_intent_toggle.modulate = color
+
+
 func begin_pick() -> void:
 	mode = Mode.PICK
 	_marker = null
@@ -73,11 +91,12 @@ func begin_pick() -> void:
 
 
 ## Called once the screenshot is done; keeps a marker on the clicked point.
-func begin_note(point: Variant) -> void:
+func begin_note(point: Variant, draft: String = "") -> void:
 	mode = Mode.NOTE
 	_marker = point
 	_hint.visible = false
-	_note.clear()
+	_note.text = draft
+	_note.caret_column = draft.length()
 	_note_panel.visible = true
 	var vp := get_viewport_rect().size
 	_note_panel.reset_size()
@@ -85,6 +104,13 @@ func begin_note(point: Variant) -> void:
 	visible = true
 	_note.grab_focus()
 	queue_redraw()
+
+
+func cancel_composer() -> void:
+	if mode == Mode.PICK:
+		pick_done.emit(false, Vector2.ZERO)
+	elif mode == Mode.NOTE:
+		_finish_note(false, "")
 
 
 func hide_all() -> void:

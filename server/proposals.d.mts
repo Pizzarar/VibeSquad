@@ -48,7 +48,21 @@ export interface DissentRecord {
   updatedAt: string;
 }
 
+export type ProposalOwner = { kind: "owner"; id: string };
+export type ProposalBuildAuthState = "authorized" | "stale" | "revoked" | "none";
+export type LaneProposalStage = "captured" | "exploring" | "authorized";
+
+export interface BuildAuthorization {
+  revision: number;
+  authorizedAt: string;
+  authorizedBy: ProposalOwner;
+  note?: string;
+  revokedAt?: string;
+  revokedBy?: ProposalOwner;
+}
+
 export interface ProposalRecord {
+  buildAuthorization?: BuildAuthorization;
   id: string;
   title: string;
   summary: string;
@@ -103,3 +117,20 @@ export function upsertDissent(
   teamId: string, laneId: string, proposalId: string, patch: DissentPatch, actor: ProposalActor,
   rootDir?: string, baseDir?: string,
 ): ProposalMutation & { dissent: DissentRecord };
+
+export function proposalBuildAuthState(proposal?: ProposalRecord | null): ProposalBuildAuthState;
+export function summarizeLaneProposalStage(doc?: LaneProposals | null, opts?: { hasSpec?: boolean }): LaneProposalStage;
+
+export interface ProposalAuthorizationMutation extends ProposalMutation {
+  authorizationState: ProposalBuildAuthState;
+}
+
+export function authorizeProposalBuild(
+  teamId: string, laneId: string, input: { proposalId: string; revision: number; note?: string },
+  actor: ProposalOwner, rootDir?: string, baseDir?: string,
+): ProposalAuthorizationMutation;
+
+export function revokeProposalBuild(
+  teamId: string, laneId: string, input: { proposalId: string; note?: string },
+  actor: ProposalOwner, rootDir?: string, baseDir?: string,
+): ProposalAuthorizationMutation;

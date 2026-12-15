@@ -30,3 +30,11 @@
 ## Signature verification
 
 {{signature}}
+
+## Scope manifest
+
+{{scope}}
+
+## Packaged review
+
+{{review}}

@@ -84,8 +84,12 @@ func _export_begin(features: PackedStringArray, _is_debug: bool, _path: String, 
 		ProjectSettings.set_setting(AUTOLOAD_KEY, null)
 
 
+static func should_strip(path: String, stripping: bool, adapter_dir: String) -> bool:
+	return stripping and (path.begins_with(ADDON_DIR) or (not adapter_dir.is_empty() and path.begins_with(adapter_dir)))
+
+
 func _export_file(path: String, _type: String, _features: PackedStringArray) -> void:
-	if _stripping and (path.begins_with(ADDON_DIR) or (not _adapter_dir.is_empty() and path.begins_with(_adapter_dir))):
+	if should_strip(path, _stripping, _adapter_dir):
 		skip()
 
 
