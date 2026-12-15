@@ -1,7 +1,8 @@
 import type { StoreOptions } from "./playable-versions.mjs";
 export type { StoreOptions };
 
-export type JudgmentKind = "keep" | "prefer" | "protect";
+export const JUDGMENT_KINDS: readonly ["keep", "prefer", "protect", "reject"];
+export type JudgmentKind = typeof JUDGMENT_KINDS[number];
 export type JudgmentScope = "local" | "broad";
 export type JudgmentStatus = "active" | "superseded" | "revoked";
 
@@ -15,6 +16,8 @@ export interface JudgmentRecord {
   status: JudgmentStatus;
   note: string | null;
   preferredOver: string[];
+  evidenceRefs: string[];
+  contextRef: string | null;
   createdAt: string;
   createdBy: string | null;
   supersededBy: string | null;
@@ -23,14 +26,15 @@ export interface JudgmentRecord {
 }
 
 export type RecordJudgmentInput = Pick<JudgmentRecord, "project" | "objectRef" | "versionId" | "kind">
-  & Partial<Pick<JudgmentRecord, "note" | "preferredOver" | "createdBy" | "meta">>
+  & Partial<Pick<JudgmentRecord, "note" | "preferredOver" | "evidenceRefs" | "contextRef" | "createdBy" | "meta">>
   & { scope?: "local" };
 
 export type JudgmentFilters = Partial<Pick<JudgmentRecord, "objectRef" | "versionId" | "kind" | "status">>;
 
 export interface ObjectJudgmentSummary {
   objectRef: string;
-  active: Record<JudgmentKind, JudgmentRecord | null>;
+  active: Record<Exclude<JudgmentKind, "reject">, JudgmentRecord | null>;
+  rejections: JudgmentRecord[];
   /** All judgments for this object, newest first. */
   history: JudgmentRecord[];
 }
