@@ -6,7 +6,7 @@
 // Every request goes through the real middleware on a loopback or a Meshnet (non-loopback) socket. Attacker cases are
 // marked "attacker:".
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -530,6 +530,29 @@ describe("attacker: only the local owner or a header-token owner device gains th
 });
 
 describe("tester gating is unchanged", () => {
+  test("files a resolved playable version and drops an invalid client version ID", async () => {
+    const projectDir = join(HOME, "playable-versions", "efi");
+    const commit = "a".repeat(40);
+    const versionId = "pv_test_aaaaaa";
+    mkdirSync(projectDir, { recursive: true });
+    writeFileSync(join(projectDir, "versions.json"), JSON.stringify({
+      schemaVersion: 1,
+      versions: [{ versionId, commit, status: "ready", createdAt: "2026-12-15T00:00:00Z" }],
+    }));
+
+    const match = await testerReport({ text: "matching build", telemetry: { buildHash: commit } });
+    assert.equal(match.status, 200, match.body);
+    const matchedCard = cardById(match.json().cardId);
+    assert.equal(matchedCard.telemetry.versionId, versionId);
+    assert.ok(matchedCard.text.includes(`- Build: ${commit}\n- Version: ${versionId}`));
+
+    const miss = await testerReport({ text: "unknown build", telemetry: { buildHash: "bbbbbbb", versionId: "bad-id" } });
+    assert.equal(miss.status, 200, miss.body);
+    const unmatchedCard = cardById(miss.json().cardId);
+    assert.equal(Object.hasOwn(unmatchedCard.telemetry, "versionId"), false);
+    assert.doesNotMatch(unmatchedCard.text, /- Version:/);
+  });
+
   test("a tester still defaults to its first Squad, keeps the [Alpha Tester] stamp and the same answer shape", async () => {
     const r = await testerReport({ text: "no teamId" });
     assert.equal(r.status, 200, r.body);
