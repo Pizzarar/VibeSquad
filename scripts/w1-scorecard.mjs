@@ -12,6 +12,7 @@ import { isHubLane, loadTeamsRegistry, resolveLaneQuery } from '../server/identi
 import { readLaneCodes, readUsageLedger } from '../server/providers-catalog.mjs';
 import { DECISION_REF_PREFIX, DECISIONS_LOOKBACK_MS, isOwnerYouEntry, labelItemId, logItemId, openDecisions } from '../server/decisions.mjs';
 import { readInboxCards } from '../server/inbox.mjs';
+import { entryVerdict, parseVerdictLine } from '../server/verdict.mjs';
 import { isNeedsYouType } from '../server/needs-you-fields.mjs';
 import { ARCHIVE_LEDGER_FILE } from '../server/team-worktrees.mjs';
 import { resolveManagedWorktreeRoot } from '../server/scratch-paths.mjs';
@@ -81,9 +82,41 @@ function branchNames(entry) {
 const LEAD_TRANSFER = /^lead rn-[0-9a-f]+ -> rn-[0-9a-f]+/i;
 const PLAN_FIELD = /\bplan=(?:["`']([^"`']+)["`']|([^\s,;)`]+))/gi;
 const LIFECYCLE_TYPES = new Set(['done', 'blocker', 'needs-you', 'decision']);
-const isFailed = (entry) => entry.pass === false || /\bFAIL\b/i.test(entry.text ?? '');
-const isPass = (entry) => entry.type === 'done' && !isFailed(entry) &&
-  (entry.pass === true || /\bPASS\b/i.test(entry.text ?? ''));
+const ZERO_FAILURE_COUNT = /\b(?:(?:0+|zero)\s+(?:tests?\s+)?(?:fail(?:ed|ures?|ing tests?)?)|(?:fail(?:ed|ures?)?)\s*[:=]\s*0+(?!\s+(?:tests?\s+)?fail(?:ed|ures?)?\b))\b/gi;
+const COMPLETION_PREFIX = /^\s*(?:\(auto\)\s*)?[*_`]*(PASS|FAIL)\b[*_`]*\s*:?\s*/i;
+const LABELED_VERDICT = /^\s*[*_`]*(?:(?:UX|code|review)\s+)?verdict\s*[:=]?\s*[*_`]*(PASS|FAIL)\b/i;
+const NESTED_VERDICT = /^\s*(?:\*\*(PASS|FAIL)\*\*|(PASS|FAIL):)/i;
+
+function recordedReviewVerdict(entry, text) {
+  if (entry.type !== 'done') return null;
+  return entryVerdict(entry)?.verdict ?? parseVerdictLine(text)?.verdict ??
+    parseVerdictLine(text.replace(COMPLETION_PREFIX, '$1 '))?.verdict ??
+    parseVerdictLine(text.replace(COMPLETION_PREFIX, ''))?.verdict ?? null;
+}
+
+function effectiveVerdict(entry, text) {
+  const reviewVerdict = recordedReviewVerdict(entry, text);
+  if (reviewVerdict) return reviewVerdict;
+  const prefix = COMPLETION_PREFIX.exec(text);
+  const body = text.slice(prefix?.[0].length ?? 0);
+  // Historical digests can prepend their own status to the worker's verdict.
+  const labeled = LABELED_VERDICT.exec(body);
+  const nested = prefix && NESTED_VERDICT.exec(body);
+  return (labeled?.[1] ?? nested?.[1] ?? nested?.[2] ?? prefix?.[1])?.toUpperCase();
+}
+
+function completionVerdict(entry) {
+  const text = entry.text ?? '';
+  const verdict = effectiveVerdict(entry, text);
+  if (verdict) return verdict;
+  const summary = text.replace(ZERO_FAILURE_COUNT, ' ');
+  if (entry.pass === true) return 'PASS';
+  if (entry.pass === false || /\bFAIL\b/i.test(summary)) return 'FAIL';
+  return /\bPASS\b/i.test(text) ? 'PASS' : null;
+}
+
+const isFailed = (entry) => completionVerdict(entry) === 'FAIL';
+const isPass = (entry) => entry.type === 'done' && completionVerdict(entry) === 'PASS';
 const isComplete = (entry, record) => {
   if (isPass(entry)) return true;
   if (isFailed(entry) || !['decision', 'done'].includes(entry.type)) return false;
@@ -467,7 +500,6 @@ function ownerSessions(inputs, decisions, interactions, window) {
 
 const STALL_CAUSES = [
   ['quota', /\b(?:quota|capped|rate limit|capacity returns|no eligible pool|429)\b/i],
-  ['review-waits', /\b(?:review(?:er)?|cross.family|verdict)\b/i],
   ['restart/drain', /\b(?:restart|drain|maintenance)\w*\b/i],
   ['quiet-hours', /\bquiet[- ]hours\b/i],
   ['owner-wait', /\b(?:owner(?:[ -](?:wait|GO|approval|call|decision))?|needs.you|desk (?:answer|pick))\b/i],
@@ -475,21 +507,77 @@ const STALL_CAUSES = [
   ['missing-context', /\b(?:missing context|context loss|lost context|bad brief|missing (?:brief|handoff))\b/i],
 ];
 
+// Completion categories used to split the residual stall cohort.
+const FORMER_OTHER_CAUSES = [
+  ['unverified-report', /^UNVERIFIED \(digest logged nothing\)/i],
+  ['soft/context-limit', /\b(?:soft limit|context limit|context window|token limit|token budget)\b/i],
+  ['interrupted', /\b(?:stopped|interrupted|cancelled|canceled|aborted|standing down|stood down)\b/i],
+  ['partial-handoff', /\b(?:WIP|unfinished|incomplete|not (?:finished|done|completed)|part(?:ly|ially) (?:done|complete)|partial (?:handoff|implementation)|checkpoint before finishing)\b/i],
+];
+
+const TEST_BUILD_FAILURE = /\b(?:tests? failed|failed tests?|[1-9]\d* failing tests?|test failures?|build fail(?:ed|ure)|failed to build|compile error|CI (?:failed|red))\b/i;
+const REVIEW_WAIT = /\b(?:waiting (?:on|for)|awaiting|blocked (?:on|by)) (?:an? |the )?(?:cross[- ]family |UX )?(?:(?:re[- ]?)?review(?:er)?|(?:review )?verdict)\b|\b(?:re[- ]?)?review(?: verdict)? (?:is )?pending\b/i;
+const REVIEW_REPORT = /^\s*[*_`]*FAIL\b[^.;\n]{0,80}\b(?:UX (?:(?:re[- ]?)?review|verdict|R\d+)|(?:security|sec|code) review|review findings)\b/i;
+const REVIEW_FINDINGS = /\b(?:[1-9]\d* (?:critical|high|major|medium|minor|low|findings?)|[CHM]\d+\b|fails?)\b|\b(?:blockers?|findings?):/i;
+
+function classifyStall(entry, text) {
+  const reviewVerdict = recordedReviewVerdict(entry, text);
+  if (reviewVerdict === 'FAIL') return 'review-failed';
+  const originalCause = STALL_CAUSES.find(([, pattern]) => pattern.test(references(entry)))?.[0];
+  if (originalCause) return originalCause;
+  if (TEST_BUILD_FAILURE.test(text)) return 'test/build-failure';
+  if (entry.type === 'done') {
+    const reportBody = text.replace(COMPLETION_PREFIX, '');
+    if (LABELED_VERDICT.exec(reportBody)?.[1]?.toUpperCase() === 'FAIL' ||
+        (REVIEW_REPORT.test(text) && REVIEW_FINDINGS.test(reportBody))) return 'review-failed';
+  }
+  const completionCause = FORMER_OTHER_CAUSES.find(([, pattern]) => pattern.test(text))?.[0];
+  if (completionCause) return completionCause;
+  return REVIEW_WAIT.test(text) ? 'review-waits' : 'other';
+}
+
+function summarizeStalls(rows) {
+  const stallsByCause = Object.fromEntries([
+    ...STALL_CAUSES.map(([key]) => key), 'review-waits', 'review-failed',
+    ...FORMER_OTHER_CAUSES.map(([key]) => key), 'test/build-failure', 'other',
+  ].map((key) => [key, 0]));
+  const formerOtherTexts = new Map();
+  for (const entry of rows) {
+    // Count logged blockers and failed completions.
+    if (entry.type !== 'blocker' && !(entry.type === 'done' && isFailed(entry))) continue;
+    const text = entry.text?.trim() || '(empty)';
+    const cause = classifyStall(entry, text);
+    stallsByCause[cause]++;
+    if (STALL_CAUSES.some(([key]) => key === cause) || cause === 'review-waits' || cause === 'review-failed') continue;
+    formerOtherTexts.set(text, (formerOtherTexts.get(text) ?? 0) + 1);
+  }
+  const topFormerOtherStallTexts = [...formerOtherTexts].sort((a, b) => b[1] - a[1]).slice(0, 5)
+    .map(([text, count]) => ({ text: scrubSample(text), count }));
+  return { stallsByCause, topFormerOtherStallTexts };
+}
+
 function frictionMetrics({ window, logs, timeline, desk, plans, merges, isRoot, resolveLane, needsYouLabels, sources }) {
   const rows = logs.filter(({ ts }) => inWindow(ts, window));
   const { times, gaps, returns } = timeline;
   const duringAbsence = (ts) => inWindow(ts, window) && gaps.some(({ start, end }) => ts > start && ts < end);
   const first = returns.flatMap(({ ts, firstPick }) => firstPick === undefined ? [] : [firstPick - ts]);
+  const agentClosures = groupBy(rows.filter((entry) => entry.type === 'decision' && entry.closes?.length), ({ ts }) => ts);
   const closures = [...new Set([
-    ...rows.filter((entry) => entry.type === 'decision' && entry.closes?.length).map(({ ts }) => ts),
+    ...agentClosures.keys(),
     ...desk.interactions.map(({ ts }) => ts),
-    ...desk.history.map(({ ts }) => ts + DECISIONS_LOOKBACK_MS + 1),
+    ...desk.history.map(({ ts }) => ts + DECISIONS_LOOKBACK_MS),
     ...desk.labelChanges,
   ])].sort((a, b) => a - b);
   const clear = returns.flatMap(({ ts, end, answers }) => {
     if (!desk.snapshots(ts).length) return [];
     const candidates = closures.filter((time) => time >= ts && time < end);
-    const cleared = candidates.find((time) => !desk.snapshots(time + 1).length);
+    const cleared = candidates.find((time) => {
+      if (desk.snapshots(time + 1).length) return false;
+      // An already empty Desk or a final self-close does not measure clearance.
+      const closing = agentClosures.get(time) ?? [];
+      return desk.snapshots(time).some((card) => !closing.some((entry) =>
+        entry.squad === card.squad && entry.agent === card.askerId && entry.closes.includes(card.id)));
+    });
     const stop = cleared ?? answers.at(-1)?.ts;
     return stop === undefined ? [] : [(stop - ts) / MINUTE];
   });
@@ -503,14 +591,6 @@ function frictionMetrics({ window, logs, timeline, desk, plans, merges, isRoot, 
     if (!label) { blockers.unclassified++; continue; }
     blockers[label.label]++;
     blockers[label.labeler === 'haiku' ? 'haiku' : 'regexFallback']++;
-  }
-
-  const stalls = Object.fromEntries([...STALL_CAUSES.map(([key]) => [key, 0]), ['other', 0]]);
-  for (const entry of rows) {
-    // Match the usage autonomy stall cohort: blockers and failed completions.
-    if (entry.type !== 'blocker' && !(entry.type === 'done' && isFailed(entry))) continue;
-    const cause = STALL_CAUSES.find(([, pattern]) => pattern.test(references(entry)))?.[0] ?? 'other';
-    stalls[cause]++;
   }
 
   const planCost = new Map();
@@ -570,7 +650,7 @@ function frictionMetrics({ window, logs, timeline, desk, plans, merges, isRoot, 
       riffBotHubReroutes: rows.filter((entry) => (isRoot(entry.squad, entry.lane) || /riffbot/i.test(entry.agent ?? '')) &&
         /\b(?:re[- ]?rout(?:e|ed|ing)|routed owner)\b/i.test(entry.text)).length,
     },
-    stallsByCause: stalls,
+    ...summarizeStalls(rows),
     lostWorkDuplicateOpsRegressions: {
       archivedUnmergedCommits: archiveCount,
       duplicateDispatches: sources.fixers?.successorClasses['duplicate dispatch'] ?? noValue('no agent lifecycle source'),
@@ -708,19 +788,42 @@ export function computeW1Scorecard({
   };
 }
 
+export function formatW1Duration(ms) {
+  if (!Number.isFinite(ms)) return 'n/a';
+  const [scale, unit] = ms >= DAY ? [DAY, 'd'] : ms >= 60 * MINUTE ? [60 * MINUTE, 'h'] : [MINUTE, 'min'];
+  return `${Number((ms / scale).toPrecision(3))} ${unit}`;
+}
+
+export function formatW1Decide(clear, { includeP90 = false } = {}) {
+  if (clear.n < 5) return `too few (n=${clear.n})`;
+  const median = formatW1Duration(clear.medianMinutes * MINUTE);
+  const p90 = includeP90 ? `, p90 ${formatW1Duration(clear.p90Minutes * MINUTE)}` : '';
+  return `median ${median}${p90} (n=${clear.n})`;
+}
+
+export function formatW1Desk({ count, medianAgeMs, p90AgeMs }, { includeP90 = false } = {}) {
+  if (!count) return '0 open';
+  const p90 = includeP90 ? `, p90 age ${formatW1Duration(p90AgeMs)}` : '';
+  return `${count} open, median age ${formatW1Duration(medianAgeMs)}${p90}`;
+}
+
+export function formatW1StallTexts(samples) {
+  return samples.length ? ['Top former Other stall texts:', ...samples.map(({ count, text }) => `  ${count} × ${text}`)] : [];
+}
+
 function formatFriction(friction) {
   const format = (n) => Number(n.toFixed(4));
   const value = (entry) => typeof entry === 'number' ? format(entry) : `n/a (${entry.reason})`;
-  const latency = (median, p90, n, unit, missing) => n
-    ? `median ${format(median)} ${unit}, p90 ${format(p90)} ${unit} (n=${n})`
+  const latency = (median, p90, n, missing) => n
+    ? `median ${formatW1Duration(median)}, p90 ${formatW1Duration(p90)} (n=${n})`
     : `n/a (${missing}, n=0)`;
   const { timeToFirstMeaningfulDecision: first, minutesToClearDecide: clear,
     authorizedProgressDuringAbsence: progress, genuineVsAvoidableNeedsYou: blockers,
-    outstandingQuestions: outstanding, misroutedThoughts: routes, stallsByCause: stalls,
+    outstandingQuestions: outstanding, misroutedThoughts: routes, stallsByCause: stalls, topFormerOtherStallTexts,
     lostWorkDuplicateOpsRegressions: lost, deliveryTimeCostPerPlan: delivery,
     exploreSpendPerUsefulDiscovery: explore, actualCost } = friction;
   const stages = Object.entries(delivery.stages).map(([stage, { medianMs, n }]) =>
-    `${stage} ${n ? `median ${format(medianMs)} ms (n=${n})` : 'n/a (no stage samples, n=0)'}`).join(', ');
+    `${stage} ${n ? `median ${formatW1Duration(medianMs)} (n=${n})` : 'n/a (no stage samples, n=0)'}`).join(', ');
   const cost = delivery.cost.n
     ? `median ${format(delivery.cost.medianUsd)} USD, mean ${format(delivery.cost.meanUsd)} USD (n=${delivery.cost.n})`
     : 'n/a (no agent costs attributed to cohort plans, n=0)';
@@ -729,12 +832,13 @@ function formatFriction(friction) {
     : `${format(explore.usdPerGo)} USD/GO`;
   return [
     'Friction',
-    `Time to first meaningful decision: ${latency(first.medianMs, first.p90Ms, first.n, 'ms', 'no return with a decision')} | returns ${first.returns}`,
-    `Minutes to clear Decide: ${latency(clear.medianMinutes, clear.p90Minutes, clear.n, 'min', 'no return with open questions and a closure or answer')}`,
+    `Time to first meaningful decision: ${latency(first.medianMs, first.p90Ms, first.n, 'no return with a decision')} | returns ${first.returns}`,
+    `Minutes to clear Decide: ${formatW1Decide(clear, { includeP90: true })}`,
     `Authorized progress during absence: done PASS ${progress.donePass}, merges ${progress.merges}, Hub pushes ${progress.hubPushes} (gaps ${progress.gaps})`,
     `Genuine blockers vs avoidable permission requests: genuine ${blockers.genuine}, avoidable ${blockers.avoidable} (Haiku ${blockers.haiku}, regex fallback ${blockers.regexFallback}, unclassified ${blockers.unclassified}); STAMPS bucket-5 fix offers ${value(blockers.fixOffers)}`,
-    `Outstanding questions & age: ${outstanding.count} open; ${latency(outstanding.medianAgeMs, outstanding.p90AgeMs, outstanding.count, 'ms', 'no open questions')}`,
+    `Open Desk questions: ${formatW1Desk(outstanding, { includeP90: true })}`,
     `Misrouted thoughts / unintended dispatches: inbox bounces ${routes.inboxBounces}, unintended dispatches ${value(routes.unintendedDispatches)}, RiffBot/Hub re-routes ${routes.riffBotHubReroutes}`,
+    ...formatW1StallTexts(topFormerOtherStallTexts),
     `Stalls by cause: ${Object.entries(stalls).map(([key, count]) => `${key} ${count}`).join(', ')}`,
     `Lost work / duplicate ops / regressions: archived-unmerged commits ${value(lost.archivedUnmergedCommits)}, duplicate dispatches ${value(lost.duplicateDispatches)}, fix-after-merge ${value(lost.fixAfterMerge)}`,
     `Delivery time / cost per plan: ${stages} | agent cost ${cost}`,
@@ -760,7 +864,7 @@ export function formatW1Scorecard(report) {
     `Starting cohort: ${report.startingCohort} | Done PASS: ${report.donePassCount} (${percent(report.donePassShare)}) | Pushed: ${report.pushedCount} (${percent(report.pushedShare)})`,
     `Unfinished: ${report.unfinished.length}`,
     `Hub pushes naming a cohort plan: ${report.namedPushCoverage.decisions} decisions | named plans marked pushed: ${report.namedPushCoverage.pushed}/${report.namedPushCoverage.plans}`,
-    ...report.unfinished.map(({ plan, lane, ageMs, lastState }) => `  ${plan} [${lane}] ${number(ageMs / DAY)}d, ${lastState}`),
+    ...report.unfinished.map(({ plan, lane, ageMs, lastState }) => `  ${plan} [${lane}] ${formatW1Duration(ageMs)}, ${lastState}`),
     `Reopened judgments: ${reopened.total} (${reopened.reversals} reversals, ${reopened.deskReasks} Desk re-asks)`,
     `Repeated clarification clusters: ${report.repeatedClarifications}`,
     `8k brief guard: ${number(briefGuard.perDay)} worker boots > 8k/day (target: ${briefGuard.target})`,
