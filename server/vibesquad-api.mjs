@@ -65,6 +65,7 @@ import { readLaneSpec } from "./lane-spec.mjs";
 import {
   OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals,
   authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage,
+  PROPOSAL_ID_RE, assertAuthorizedPromise, recordProposalChoice, setProposalPromise,
   upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
 } from "./proposals.mjs";
 import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
@@ -1261,7 +1262,10 @@ function withAuthorizationState(proposal) {
   return { ...proposal, authorizationState: proposalBuildAuthState(proposal) };
 }
 
-export async function handleProposals(req, res, caller, rootDir, authAction) {
+export async function handleProposals(req, res, caller, rootDir, operation) {
+  const dispatchCheck = operation === "dispatch-check";
+  const authAction = dispatchCheck ? undefined : operation;
+  if (dispatchCheck && req.method !== "GET") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   const owner = caller.kind === "owner";
   if (authAction) {
     if (!owner) return sendJson(res, 403, { ok: false, error: "Only the owner may change build authorization", code: "PROPOSAL_OWNER_ONLY" });
@@ -1279,6 +1283,10 @@ export async function handleProposals(req, res, caller, rootDir, authAction) {
       return sendJson(res, 400, { ok: false, error: "Expected a JSON object" });
     }
     let teamId = body.teamId ?? body.team ?? "";
+    if (dispatchCheck && (!body.lane || !/^@?[a-zA-Z0-9_-]+$/.test(body.lane) ||
+        !body.proposalId || !PROPOSAL_ID_RE.test(body.proposalId))) {
+      return sendJson(res, 400, { ok: false, error: "Expected a valid lane and proposalId" });
+    }
     let lane = body.lane ?? body.laneId ?? (owner ? "vibesquad" : caller.lane);
     if (typeof teamId !== "string" || typeof lane !== "string" || !lane.trim()) {
       return sendJson(res, 400, { ok: false, error: "Invalid team or lane" });
@@ -1300,6 +1308,11 @@ export async function handleProposals(req, res, caller, rootDir, authAction) {
     }
 
     // Only the registry selects the checkout. No request-supplied baseDir.
+    if (dispatchCheck) {
+      if (lane.startsWith("@")) return sendJson(res, 400, { ok: false, error: "Unknown lane handle" });
+      const result = assertAuthorizedPromise(teamId, lane, body.proposalId, rootDir);
+      return sendFor(req, res, 200, { ok: true, ...result }, rootDir);
+    }
     if (read) {
       const doc = readLaneProposals(teamId, lane, rootDir);
       if (doc.unreadable) return sendJson(res, 409, { ok: false, error: doc.error, code: "PROPOSALS_UNREADABLE", unreadable: true });
@@ -1334,6 +1347,12 @@ export async function handleProposals(req, res, caller, rootDir, authAction) {
     switch (action) {
       case "upsert-proposal":
         result = upsertProposal(teamId, lane, patch, actor, rootDir);
+        break;
+      case "set-promise":
+        result = setProposalPromise(teamId, lane, proposalId, patch ?? body.promise, actor, rootDir);
+        break;
+      case "record-choice":
+        result = recordProposalChoice(teamId, lane, proposalId, patch ?? body.choice, actor, rootDir);
         break;
       case "upsert-comparison":
         result = upsertComparison(teamId, lane, proposalId, patch, actor, rootDir);
@@ -3277,6 +3296,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (write && owner) readOnlyCache.clear();
     // The proposal endpoint applies its own 128 KiB limit (400) before the general size check.
     if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir);
+    if (path === "/__vibesquad/proposals/dispatch-check") return handleProposals(req, res, caller, rootDir, "dispatch-check");
     if (path === "/__vibesquad/proposals/authorize") return handleProposals(req, res, caller, rootDir, "authorize");
     if (path === "/__vibesquad/proposals/revoke-authorization") return handleProposals(req, res, caller, rootDir, "revoke-authorization");
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;

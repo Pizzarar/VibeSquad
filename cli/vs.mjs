@@ -261,7 +261,12 @@ function teamByPath(cwd) {
 // Identity
 // ---------------------------------------------------------------------------
 
+const PROMISE_CAPS = ["maxUnits", "maxTokens", "maxUsd", "maxMinutes"];
 const PROPOSAL_WRITES = {
+  promise: { action: "set-promise", record: "proposal", fields: [
+    "kind", "curiosity", "experiment", "direction", "lead", "acceptance", "completion", "deadline", ...PROMISE_CAPS,
+  ] },
+  choice: { action: "record-choice", record: "choice", fields: ["summary", "rationale", "category", "reversible", "withinBudget"] },
   set: { record: "proposal", fields: ["title", "summary", "status", "ref"] },
   compare: { record: "comparison", fields: ["id", "label", "today", "proposed", "impact"] },
   assume: { record: "assumption", fields: ["id", "text", "status", "evidence"] },
@@ -660,6 +665,8 @@ Usage:
   vs proposal auth-status [<proposalId>] [--lane <lane>] [--team <team>] [--json]
   vs proposal show <proposalId> [--lane <lane>] [--team <team>] [--json]
   vs proposal set [<proposalId>] [--title <title>] [--summary <text>] [--status <draft|open|accepted|rejected|superseded>] [--ref <prefix:id>...] [--lane <lane>] [--team <team>] [--json]
+  vs proposal promise <proposalId> --kind <explore|deliver> [--curiosity <text>] [--experiment <text>] [--direction <text>] [--lead <id>] [--acceptance <text>] [--completion <text>] [--max-units <n>] [--max-tokens <n>] [--max-usd <n>] [--max-minutes <n>] [--deadline <ISO-UTC>] [--lane <lane>] [--team <team>] [--json]
+  vs proposal choice <proposalId> --summary <text> --rationale <text> [--category <text>] --reversible <true|false> --within-budget <true|false> [--lane <lane>] [--team <team>] [--json]
   vs proposal compare <proposalId> [--id <cmpId>] [--label <label>] [--today <text>] [--proposed <text>] [--impact <text>] [--lane <lane>] [--team <team>] [--json]
   vs proposal assume <proposalId> [--id <asmId>] [--text <text>] [--status <unverified|verified|invalidated>] [--evidence <text>] [--lane <lane>] [--team <team>] [--json]
   vs proposal dissent <proposalId> [--id <disId>] [--position <text>] [--rationale <text>] [--status <open|addressed|overruled>] [--resolution <text>] [--lane <lane>] [--team <team>] [--json]
@@ -3025,7 +3032,7 @@ async function commandProposal(flags) {
   const [sub, id, ...extra] = flags._;
   const write = Object.hasOwn(PROPOSAL_WRITES, sub) ? PROPOSAL_WRITES[sub] : null;
   if (!write && !["list", "show", "auth-status"].includes(sub)) {
-    throw new Error("usage: vs proposal list | show | auth-status | set | compare | assume | dissent (see vs --help)");
+    throw new Error("usage: vs proposal list | show | auth-status | set | promise | choice | compare | assume | dissent (see vs --help)");
   }
   if (extra.length || (sub === "list" && id !== undefined)) throw new Error(`vs proposal ${sub} got unexpected arguments`);
   if (!["list", "set", "auth-status"].includes(sub) && !id?.trim()) throw new Error(`vs proposal ${sub} needs a proposal id`);
@@ -3045,13 +3052,20 @@ async function commandProposal(flags) {
   const route = "/__vibesquad/proposals";
   let result;
   if (write) {
-    const patch = {};
+    const patch = sub === "promise" ? { spendingLimit: {} } : {};
+    const names = { lead: "accountableLead", acceptance: "acceptanceScene", completion: "completionCondition", deadline: "deadlineAt" };
     for (const field of fields) {
       if (field === "ref") {
         if (flags.ref.length) patch.refs = flags.ref;
-      } else if (flags[field] !== undefined) patch[field] = flags[field];
+      } else if (field === "reversible" || field === "withinBudget") {
+        if (!["true", "false"].includes(flags[field])) throw new Error(`--${field === "withinBudget" ? "within-budget" : field} requires true or false`);
+        patch[field] = flags[field] === "true";
+      } else if (flags[field] !== undefined) {
+        if (PROMISE_CAPS.includes(field)) patch.spendingLimit[field] = Number(flags[field]);
+        else patch[names[field] ?? field] = flags[field];
+      }
     }
-    const body = { ...scope, action: `upsert-${write.record}`, patch };
+    const body = { ...scope, action: write.action ?? `upsert-${write.record}`, patch };
     if (sub === "set") {
       if (id !== undefined) patch.id = id;
     } else body.proposalId = id;
