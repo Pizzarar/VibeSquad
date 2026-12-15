@@ -6,7 +6,7 @@ import { PassThrough } from 'node:stream';
 import { mkdtempSync, readFileSync, existsSync, rmSync, readdirSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
+import { createClaudeAdapter, playwrightSpec } from '../runner/adapters/claude.mjs';
 
 function fakeSpawn() {
   const impl = (file, args, opts) => {
@@ -95,12 +95,12 @@ test('compact_boundary without metadata still emits compacted (undefined counts)
 });
 
 // K4: lean tool load. Default = vibesquad MCP only + no user settings; extras are opt-in per profile / label.
-function startArgs(t, meta, { home, events } = {}) {
+function startArgs(t, meta, { home, events, env = {} } = {}) {
   const root = mkdtempSync(path.join(os.tmpdir(), 'vs-claude-k4-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const spawnImpl = fakeSpawn();
   const adapter = createClaudeAdapter({ spawnImpl, command: process.execPath, mcp: true, mcpPath: 'vs-mcp.mjs', promptsDir: path.join(root, 'prompts'), ...(home ? { home } : {}) });
-  adapter.start({ id: 'rn-k4', cwd: os.tmpdir(), meta, env: {}, emit(k, v) { events?.push([k, v]); }, onExit() {} });
+  adapter.start({ id: 'rn-k4', cwd: os.tmpdir(), meta, env, emit(k, v) { events?.push([k, v]); }, onExit() {} });
   const { args } = spawnImpl.calls[0];
   return { args, servers: JSON.parse(readFileSync(args[args.indexOf('--mcp-config') + 1], 'utf8')).mcpServers };
 }
@@ -131,6 +131,38 @@ function fakeHome(t, mcpServers) {
   if (mcpServers) writeFileSync(path.join(h, '.claude.json'), JSON.stringify({ mcpServers }));
   return h;
 }
+
+test('Playwright MCP uses the custom config without applying fallback settings', (t) => {
+  const custom = { type: 'stdio', command: 'custom-pw', args: ['--browser', 'firefox'], env: { TMPDIR: '/custom' } };
+  const home = fakeHome(t, { playwright: custom });
+  const { servers } = startArgs(t, { labels: { 'vs.mcp': 'playwright' } }, { home });
+  assert.deepEqual(servers.playwright, custom);
+});
+
+test('Playwright MCP uses the snap executable and redirects a hidden TMPDIR', { skip: process.platform !== 'linux' }, (t) => {
+  const home = fakeHome(t);
+  const exe = path.join(home, 'chromium-browser');
+  writeFileSync(exe, '#!/bin/sh\nexec /snap/bin/chromium "$@"\n', { mode: 0o755 });
+  const env = { PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH: exe, TMPDIR: path.join(home, '.cache', 'vibesquad-tmp') };
+  const { servers } = startArgs(t, { labels: { 'vs.mcp': 'playwright' } }, { home, env });
+  assert.deepEqual(servers.playwright, {
+    command: 'npx',
+    args: ['-y', '@playwright/mcp@latest', '--headless', '--isolated', '--executable-path', exe],
+    env: { TMPDIR: '/tmp' }, // The fixture home has no snap common directory.
+  });
+});
+
+test('Playwright MCP omits unnecessary executable and TMPDIR overrides', (t) => {
+  const home = fakeHome(t);
+  const args = ['-y', '@playwright/mcp@latest', '--headless', '--isolated'];
+  const env = { TMPDIR: path.join(home, 'visible-temp') };
+  const missing = playwrightSpec(home, { env, findExecutable: () => null });
+  assert.deepEqual(missing, { command: 'npx', args, env: {} });
+
+  const exe = '/snap/bin/chromium';
+  const visible = playwrightSpec(home, { env, findExecutable: () => exe });
+  assert.deepEqual(visible, { command: 'npx', args: [...args, '--executable-path', exe], env: {} });
+});
 
 test('godot-runtime extra: reuses the owner config entry, comma list with playwright, pre-allowed', (t) => {
   const home = fakeHome(t, { 'godot-runtime': { command: 'ssh', args: ['devpc', 'node', 'x.js'], env: { GODOT_PATH: 'C:/g.exe' } } });
