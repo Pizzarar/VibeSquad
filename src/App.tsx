@@ -1981,8 +1981,11 @@ export function App() {
     const agent = urlSyncAgent({ boring: vibe === "boring", liveShown: getBoringShownAgent(), activeAgentId, rendered: urlAgentId, team: activeTeamId || null, teamOf });
     // U1: the empty Desk slot / Overview sub-tab on screen, read live like the agent (one push with the team), only for the team being written.
     const screenKeys = urlSyncScreen({ boring: vibe === "boring", live: getBoringScreenKeys(), rendered: boringScreen, team: activeTeamId || null, kept: parseUrlState(location.search) });
-    const decisionView = vibe === "boring" ? (getBoringScreenKeys() === undefined ? parseUrlState(location.search).view : getBoringDecisionView() ? "decisions" : null) : null;
-    const next = serializeUrlState({ team: activeTeamId || null, agent, ...screenKeys, ...(decisionView ? { view: decisionView } : {}), squadsHome: pinLayout && pinsHome && squadsHome }, location.search);
+    const liveScreen = getBoringScreenKeys();
+    const currentUrl = parseUrlState(location.search);
+    const workspaceView = vibe === "boring" ? (liveScreen === undefined ? currentUrl.view : liveScreen.returnView ? "return" : getBoringDecisionView() ? "decisions" : null) : null;
+    const decisionProject = liveScreen === undefined ? currentUrl.decisionProject : liveScreen.decisionProject;
+    const next = serializeUrlState({ team: activeTeamId || null, agent, ...screenKeys, view: workspaceView, decisionProject, squadsHome: pinLayout && pinsHome && squadsHome }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeWorkspaceReplace });
     if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
   }, [activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded]);
@@ -1996,7 +1999,12 @@ export function App() {
     deskLandingPending.current = hold2.pending; // D4 r3: the Desk landed (or input / a pop ended the load's landing): the hold is over
     if (hold2.hold) return;
     const screenKeys = urlSyncScreen({ boring: true, live: getBoringScreenKeys(), rendered: boringScreen, team: activeTeamId || null, kept: parseUrlState(location.search) });
-    const next = serializeUrlState({ team: activeTeamId || null, agent: getBoringShownAgent() ?? null, ...screenKeys, ...(boringDecisionView ? { view: "decisions" } : {}) }, location.search);
+    const liveScreen = getBoringScreenKeys();
+    const next = serializeUrlState({
+      team: activeTeamId || null, agent: getBoringShownAgent() ?? null, ...screenKeys,
+      view: liveScreen?.returnView ? "return" : boringDecisionView ? "decisions" : null,
+      decisionProject: liveScreen?.decisionProject,
+    }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeWorkspaceReplace });
     if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
   }, [vibe, boringDecisionView]);

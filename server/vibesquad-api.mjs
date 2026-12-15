@@ -41,6 +41,7 @@ import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
 import * as scheduler from "./studio-scheduler.mjs";
+import { buildReturnDigest } from "./return-digest.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
@@ -608,6 +609,7 @@ function bindCallerId(caller, body, what) {
 }
 
 // GETs a read-only loopback caller still can't make: they hand out a credential, write a key, or launch provider CLIs.
+const RETURN_PATH = "/__vibesquad/return";
 const SCHEDULER_PATH = "/__vibesquad/scheduler";
 const isSchedulerPath = path => path === SCHEDULER_PATH || String(path).startsWith(SCHEDULER_PATH + "/");
 
@@ -620,7 +622,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
     typeof urlOrPath === "string" && urlOrPath.startsWith("/") && !String(pathOrMethod ?? "").startsWith("/")
       ? urlOrPath
       : urlOrPath;
-  if (isSchedulerPath(path)) return true;
+  if (path === RETURN_PATH || isSchedulerPath(path)) return true;
   if (path === "/__vibesquad/push/vapid-public-key") return true; // creates and writes vapid.json on first call
   if (path === "/__vibesquad/devices" || path === "/__vibesquad/pair/pending") return true; // X1 E4a M3: device inventory, pending pairings
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
@@ -3483,6 +3485,17 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         return handleRestartHost(req, res, { owner, rootDir });
       // @desk D2 (tierA-security): Decision Desk feed + batch answer. Owner-only twice: a gated read / a write that is not in
       // AGENT_WRITE_ALLOWLIST (so an agent caller is 403 above and can never answer a needs-you), then the in-handler check.
+      case RETURN_PATH: {
+        if (caller.kind !== "owner") return sendJson(res, 403, { error: "return digest requires owner" });
+        if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
+        const params = new URL(req.url, "http://x").searchParams;
+        res.setHeader("cache-control", "no-store");
+        return buildReturnDigest({
+          since: params.get("since"), project: params.get("project"), rootDir, homeDir: opts.homeDir,
+          backend: opts.backend ?? sharedRunnerBackend(),
+        }).then(data => sendFor(req, res, 200, { ok: true, ...data }, rootDir),
+          error => sendCaughtError(req, res, error, "return digest", { rootDir }));
+      }
       case "/__vibesquad/decisions":
       case "/__vibesquad/decisions/answer": {
         const dctx = { owner, sendJson, readBody: async (r) => sanitizeBody(await readBody(r, 128 * 1024)), backend: opts.backend ?? sharedRunnerBackend(), rootDir, appendLog: appendVsLogEntry, pickLiveAgent };

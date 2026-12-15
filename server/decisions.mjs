@@ -223,7 +223,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
 }
 
 /** Newest-first read of one Squad log, stopping at the lookback cutoff or the line cap. */
-async function readSquadLog(file, cutoff) {
+export async function readSquadLog(file, cutoff) {
   const out = [];
   if (!existsSync(file)) return out;
   let n = 0;
@@ -252,15 +252,16 @@ async function readSquadLog(file, cutoff) {
 const vsHome = () => process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
 
 /** Reads every registry Squad's log and returns the open items. */
-export async function collectOpenDecisions({ teams, agents, now = Date.now(), closedIds = new Set(), ownerNames = ownerNamesOf(loadUserSettings().userName) }) {
+export async function collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds, ownerNames = ownerNamesOf(loadUserSettings().userName) }) {
   const cutoff = now - DECISIONS_LOOKBACK_MS;
   const squads = [];
-  for (const t of teams ?? []) {
+  for (const t of selectedTeams ?? []) {
     const id = String(t?.id ?? "");
     if (!SQUAD_ID.test(id)) continue;
-    squads.push({ id, name: String(t.name ?? id), entries: await readSquadLog(join(vsHome(), "teams", id, "log.jsonl"), cutoff) });
+    squads.push({ id, name: String(t.name ?? id), entries: await readSquadLog(join(homeDir, "teams", id, "log.jsonl"), cutoff) });
   }
-  return openDecisions({ squads, agents, teams, now, closedIds, ownerNames });
+  pruneClosed(now);
+  return openDecisions({ squads, agents, teams, now, closedIds: closedIds ?? new Set(closedHere.keys()), ownerNames });
 }
 
 // ---- G2 (docs/PLAN_DESK_DD_FRICTION.md): the close verb ----
