@@ -4034,6 +4034,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        // Recheck the actual route with the runner identity, never the request labels.
+        const studioCaller = await reviewCaller?.();
+        const studioWork = assertStudioSpawn({
+          callerRole: studioCaller?.role, callerTeam: studioCaller?.team, callerLane: studioCaller?.lane,
+          callerIsHub: studioCaller?.overlord || undefined, callerTeams: currentTeams(),
+          profile: writerTarget, targetRole: key,
+          team: spawnTeamId || envOrReqLabels.team, lane: crunchLane || spawnLoc?.lane,
+          role, kind: kindRaw, workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID,
+          promiseRef: reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF,
+          homeDir: baseDir(), baseDir: baseDir(), rootDir: REPO_ROOT,
+        });
         // Check the canonical launch target again after every override and
         // stakes rewrite. Profile-derived fields and failover hops are automatic.
         const routingMode = effectiveModelMode(admission.provider, finalModel);
@@ -4059,11 +4070,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           });
           if (reason) refuseSpawnRoute(reviewerRefusal(finalFam, reason));
         }
-        const studioWork = assertStudioSpawn({
-          team: spawnTeamId || envOrReqLabels.team, lane: crunchLane || spawnLoc?.lane,
-          role, kind: kindRaw, workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID,
-          promiseRef: reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF, homeDir: baseDir(), rootDir: REPO_ROOT,
-        });
         if (studioWork) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.work-id": studioWork };
           next.labels = { ...(next.labels ?? config.labels), "vs.work-id": studioWork };

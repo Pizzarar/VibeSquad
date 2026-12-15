@@ -1,5 +1,7 @@
 import { studioSpendCapReached as overBudget, SPEND_DIMENSIONS as dimensions } from "./credit-guard.mjs";
 import { randomUUID } from "node:crypto";
+import { findLaneInRegistry, isHubLane } from "./identity.mjs";
+import { isWriterRole, lookupRole } from "./role-route.mjs";
 import { assertAuthorizedPromise } from "./proposals.mjs";
 import { checkpoint, emit, fail, findWork, mutate, projectInfo, readSchedulerState, same, teams } from "./studio-scheduler.mjs";
 
@@ -64,13 +66,14 @@ function authorization(w, opts, cfg) {
     const result = check(team?.id ?? w.project, lane, id, opts.rootDir, opts.baseDir);
     if (result?.authorized !== true) return result?.reason === "authorization_stale" ? stale : denied;
     const { revision, kind, spendingLimit, deadlineAt } = result;
-    if (kind !== w.kind || !Number.isSafeInteger(revision) || revision < 1) return denied;
+    if (!["deliver", "explore"].includes(kind) || (w.kind != null && kind !== w.kind) ||
+        !Number.isSafeInteger(revision) || revision < 1) return denied;
     // Drain the previous grant before picking up a newly authorized revision.
     const drained = w.state === "queued" && w.staleAuthRevision === w.authRevision;
     if (w.authRevision != null && w.authRevision !== revision && !drained) return stale;
     const promise = { spendingLimit, deadlineAt };
     validateWorkLimits(promise);
-    return { promise, revision };
+    return { promise, revision, kind };
   } catch (e) {
     return e.code === stale.code ? stale : denied;
   }
@@ -304,11 +307,38 @@ export const recordWorkSpend = (id, input, opts) => changeWork("spend", id, inpu
 const allow = Object.freeze({ ok: true, allowed: true });
 const refuse = code => ({ ok: false, allowed: false, code });
 
+// Use the caller's registry seat, even when the requested work is in another lane.
+export function studioHubCaller(opts) {
+  const { callerRole, callerTeam, callerLane, callerIsHub, team } = opts;
+  if (!["brainstorm", "lead"].includes(callerRole)) return false;
+  if (callerIsHub != null) return callerIsHub;
+  if (!callerLane) return false;
+  const registry = opts.callerTeams ?? teams(opts).teams ?? [];
+  const squad = callerTeam ?? team;
+  const hit = findLaneInRegistry(callerLane, squad ? registry.filter(t => same(t.id, squad)) : registry);
+  return !!hit && isHubLane(hit.team, hit.lane);
+}
+
+function needsHubPromise({ profile, targetRole, role }) {
+  // A raw provider/model or an unknown profile is not evidence of a read-only job.
+  // Check both names so a writer can't hide behind a conflicting role hint.
+  const names = [profile, targetRole, role];
+  if (names.some(name => isWriterRole(name))) return true;
+  return !names.some(name => {
+    const key = lookupRole(name)?.key ?? String(name ?? "").trim().toLowerCase();
+    return ["research", "pre-check", "review", "ux-review", "planner", "art-director",
+      "brainstorm", "buddy", "lead", "utility", "digest"].includes(key);
+  });
+}
+
 export function checkStudioSpawnGate(opts = {}) {
   const { team, lane, workId, kind, role, promiseRef } = opts;
-  if ((kind === "idea" && !workId && !promiseRef) ||
-      ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
   try {
+    const requiresPromise = studioHubCaller(opts) && needsHubPromise(opts);
+    if (requiresPromise && (typeof promiseRef !== "string" || !/^proposal:[\w.-]+$/.test(promiseRef)))
+      return refuse("INERT_THINKING_SPACE");
+    if (!requiresPromise && ((kind === "idea" && !workId && !promiseRef) ||
+        ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role))) return allow;
     const state = readSchedulerState(opts);
     if (!record(state.projects) || !record(state.work) || !record(state.pending) ||
         (state.slots !== undefined && !Array.isArray(state.slots))) return refuse("STUDIO_STATE_INVALID");
@@ -342,6 +372,16 @@ export function checkStudioSpawnGate(opts = {}) {
     if (!candidates.length) {
       // Unmanaged S1 lanes may still wake before the first allocation.
       const blocked = all.find(matches);
+      if (requiresPromise && !blocked) {
+        // Before the first allocation there may be no work record at all.
+        // Only the authorized artifact can supply the kind for capacity checks.
+        const auth = authorization({ project: team, lane, promiseRef, kind: requestedKind }, opts, cfg);
+        if (auth.code) return refuse(auth.code);
+        if (overBudget(state, config, team, undefined, auth.promise)) return refuse("SPEND_CAP");
+        if (state.slots || workId || !fits(active, { project: team, kind: auth.kind }, config))
+          return refuse("NO_STUDIO_SLOT");
+        return allow;
+      }
       if (blocked?.promiseRef && (state.slots || workId || promiseRef)) {
         const { code } = authorization(blocked, opts, cfg);
         if (code) return refuse(code);
