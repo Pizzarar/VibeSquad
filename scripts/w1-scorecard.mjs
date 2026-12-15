@@ -12,6 +12,7 @@ import { isHubLane, loadTeamsRegistry, resolveLaneQuery } from '../server/identi
 import { readLaneCodes, readUsageLedger } from '../server/providers-catalog.mjs';
 import { DECISION_REF_PREFIX, DECISIONS_LOOKBACK_MS, isOwnerYouEntry, labelItemId, logItemId, openDecisions } from '../server/decisions.mjs';
 import { readInboxCards } from '../server/inbox.mjs';
+import { entryVerdict, parseVerdictLine } from '../server/verdict.mjs';
 import { isNeedsYouType } from '../server/needs-you-fields.mjs';
 import { ARCHIVE_LEDGER_FILE } from '../server/team-worktrees.mjs';
 import { resolveManagedWorktreeRoot } from '../server/scratch-paths.mjs';
@@ -467,7 +468,6 @@ function ownerSessions(inputs, decisions, interactions, window) {
 
 const STALL_CAUSES = [
   ['quota', /\b(?:quota|capped|rate limit|capacity returns|no eligible pool|429)\b/i],
-  ['review-waits', /\b(?:review(?:er)?|cross.family|verdict)\b/i],
   ['restart/drain', /\b(?:restart|drain|maintenance)\w*\b/i],
   ['quiet-hours', /\bquiet[- ]hours\b/i],
   ['owner-wait', /\b(?:owner(?:[ -](?:wait|GO|approval|call|decision))?|needs.you|desk (?:answer|pick))\b/i],
@@ -475,31 +475,46 @@ const STALL_CAUSES = [
   ['missing-context', /\b(?:missing context|context loss|lost context|bad brief|missing (?:brief|handoff))\b/i],
 ];
 
-// Keep the original buckets first so the new causes split the former Other cohort.
+// Completion categories used to split the residual stall cohort.
 const FORMER_OTHER_CAUSES = [
   ['unverified-report', /^UNVERIFIED \(digest logged nothing\)/i],
   ['conflicting-result', /^PASS\b/i],
   ['soft/context-limit', /\b(?:soft limit|context limit|context window|token limit|token budget)\b/i],
   ['interrupted', /\b(?:stopped|interrupted|cancelled|canceled|aborted|standing down|stood down)\b/i],
-  ['test/build-failure', /\b(?:tests? failed|failed tests?|test failures?|build fail(?:ed|ure)|failed to build|compile error|CI (?:failed|red))\b/i],
   ['partial-handoff', /\b(?:WIP|unfinished|incomplete|partial handoff)\b/i],
 ];
 
+const TEST_BUILD_FAILURE = /\b(?:tests? failed|failed tests?|[1-9]\d* failing tests?|test failures?|build fail(?:ed|ure)|failed to build|compile error|CI (?:failed|red))\b/i;
+const REVIEW_WAIT = /\b(?:(?:waiting (?:on|for)|awaiting|blocked (?:on|by)) (?:an? |the )?(?:cross[- ]family |UX )?(?:review(?:er)?|(?:review )?verdict))\b|^(?:FAIL:\s*)?(?:review|review verdict) (?:is )?pending\b/i;
+const FAILED_REVIEW_VERDICT = /\b(?:review verdict|UX verdict|verdict)\s*[:=]?\s*\**FAIL\b/i;
+
+function classifyStall(entry, text) {
+  const attested = entryVerdict(entry);
+  if (entry.type === 'done' &&
+      (attested?.verdict ?? parseVerdictLine(text)?.verdict) === 'FAIL') return 'review-failed';
+  const originalCause = STALL_CAUSES.find(([, pattern]) => pattern.test(references(entry)))?.[0];
+  if (originalCause) return originalCause;
+  if (TEST_BUILD_FAILURE.test(text)) return 'test/build-failure';
+  if (entry.type === 'done' && !attested && FAILED_REVIEW_VERDICT.test(text)) return 'review-failed';
+  const completionCause = FORMER_OTHER_CAUSES.find(([key, pattern]) =>
+    (key !== 'conflicting-result' || entry.type === 'done') && pattern.test(text))?.[0];
+  if (completionCause) return completionCause;
+  return REVIEW_WAIT.test(text) ? 'review-waits' : 'other';
+}
+
 function summarizeStalls(rows) {
-  const stallsByCause = Object.fromEntries([...STALL_CAUSES, ...FORMER_OTHER_CAUSES, ['other']].map(([key]) => [key, 0]));
+  const stallsByCause = Object.fromEntries([
+    ...STALL_CAUSES.map(([key]) => key), 'review-waits', 'review-failed',
+    ...FORMER_OTHER_CAUSES.map(([key]) => key), 'test/build-failure', 'other',
+  ].map((key) => [key, 0]));
   const formerOtherTexts = new Map();
   for (const entry of rows) {
     // Match the usage autonomy stall cohort: blockers and failed completions.
     if (entry.type !== 'blocker' && !(entry.type === 'done' && isFailed(entry))) continue;
-    const originalCause = STALL_CAUSES.find(([, pattern]) => pattern.test(references(entry)))?.[0];
-    if (originalCause) {
-      stallsByCause[originalCause]++;
-      continue;
-    }
     const text = entry.text?.trim() || '(empty)';
-    const cause = FORMER_OTHER_CAUSES.find(([key, pattern]) =>
-      (key !== 'conflicting-result' || entry.type === 'done') && pattern.test(text))?.[0] ?? 'other';
+    const cause = classifyStall(entry, text);
     stallsByCause[cause]++;
+    if (STALL_CAUSES.some(([key]) => key === cause) || cause === 'review-waits' || cause === 'review-failed') continue;
     formerOtherTexts.set(text, (formerOtherTexts.get(text) ?? 0) + 1);
   }
   const topFormerOtherStallTexts = [...formerOtherTexts].sort((a, b) => b[1] - a[1]).slice(0, 5)

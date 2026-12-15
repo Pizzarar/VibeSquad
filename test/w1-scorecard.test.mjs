@@ -389,7 +389,7 @@ test('W2 calculates every friction row and counts Desk answers to avoidable asks
   assert.deepEqual(f.outstandingQuestions, { count: 1, medianAgeMs: 20 * minute, p90AgeMs: 20 * minute });
   assert.deepEqual(f.misroutedThoughts, { inboxBounces: 1, unintendedDispatches: 1, riffBotHubReroutes: 1 });
   assert.deepEqual(Object.entries(f.stallsByCause).filter(([, count]) => count > 0).map(([cause]) => cause), [
-    'quota', 'review-waits', 'restart/drain', 'quiet-hours', 'owner-wait', 'crash/no-report', 'missing-context', 'other',
+    'quota', 'restart/drain', 'quiet-hours', 'owner-wait', 'crash/no-report', 'missing-context', 'review-waits', 'other',
   ]);
   assert.deepEqual(f.lostWorkDuplicateOpsRegressions, { archivedUnmergedCommits: 1, duplicateDispatches: 2, fixAfterMerge: 1 });
   assert.equal(f.deliveryTimeCostPerPlan.stages.handoffToDone.medianMs, 2 * minute);
@@ -438,13 +438,36 @@ test('splits former Other stalls while preserving original cause precedence and 
   const { stallsByCause, topFormerOtherStallTexts } = report.friction;
   assert.equal(Object.values(stallsByCause).reduce((sum, count) => sum + count, 0), texts.length);
   assert.deepEqual(Object.fromEntries(Object.entries(stallsByCause).filter(([, count]) => count)), {
-    'review-waits': 1, 'unverified-report': 1, 'conflicting-result': 1, 'soft/context-limit': 2,
+    'unverified-report': 1, 'conflicting-result': 1, 'soft/context-limit': 3,
     interrupted: 1, 'test/build-failure': 1, 'partial-handoff': 1, other: 1,
   });
   assert.deepEqual(topFormerOtherStallTexts[0], { text: texts[0], count: 2 });
   const output = formatW1Scorecard(report);
   assert.match(output, /2 × FAIL: stopped at soft limit/);
   assert.ok(output.indexOf('Top former Other stall texts:') < output.indexOf('Stalls by cause:'));
+});
+
+test('classifies review stalls by the reported outcome and gives specific blockers priority', () => {
+  const cases = [
+    ['test/build-failure', { type: 'done', text: 'FAIL: tests failed; reviewer=Review' }],
+    ['owner-wait', { type: 'blocker', text: 'needs-you: review this before I delete it?' }],
+    ['owner-wait', { type: 'blocker', text: 'Waiting for review and owner approval' }],
+    ['review-waits', { type: 'blocker', text: 'Waiting on a cross-family reviewer' }],
+    ['review-waits', { type: 'done', text: 'FAIL: review pending; cannot land' }],
+    ['test/build-failure', { type: 'done', text: 'FAIL: 1 failing test; review pending' }],
+    ['other', { type: 'done', text: 'FAIL: screenshots missing; review pending' }],
+    ['review-failed', { type: 'done', text: 'FAIL 0/1/0 abc1234 reviewer=Review' }],
+    ['review-failed', { type: 'done', text: 'FAIL: finding recorded', verdict: {
+      reviewer: 'rn-000000000001', line: 'FAIL 0/1/0 abc1234',
+    } }],
+    ['review-failed', { type: 'done', text: 'PASS: **UX verdict: FAIL**' }],
+    ['other', { type: 'done', text: 'FAIL: reviewer=Review', refs: ['review-pending'] }],
+    ['other', { type: 'done', text: 'FAIL: review finished' }],
+  ];
+  for (const [cause, fields] of cases) {
+    const { friction } = computeW1Scorecard({ window, logs: [row(1, fields)] });
+    assert.deepEqual(Object.entries(friction.stallsByCause).filter(([, count]) => count), [[cause, 1]], fields.text);
+  }
 });
 
 test('W2 shows reasons for missing observations and prices', () => {

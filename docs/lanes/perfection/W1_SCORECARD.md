@@ -36,7 +36,7 @@ The run read Haiku labels from `<VIBESQUAD_HOME>/trust/labels.jsonl` and `<VIBES
 | Genuine blockers vs. avoidable permission requests | 96 genuine, 83 avoidable. 177 Haiku labels, 2 regex fallback, 0 unclassified. STAMPS bucket-5 fix offers: 95. |
 | Outstanding questions and age | 112 open. Median age 9.09 d, p90 10.4 d. |
 | Misrouted thoughts and unintended dispatches | 8 inbox bounces, 30 unintended dispatches, 6 RiffBot/Hub re-routes |
-| Stalls by cause | Other 483, review-waits 472, quota 25, owner-wait 11, restart/drain 9, crash/no-report 7, quiet-hours 0, missing-context 0 |
+| Stalls by cause | See the December 15 follow-up for the revised classification and live counts. |
 | Lost work, duplicate ops and regressions | Archived-unmerged commits unavailable (no retention log). 2 duplicate dispatches, 17 fix-after-merge. |
 | Delivery time and cost per plan | Median card→handoff 2.42 min (n=6), handoff→done 1.52 h (n=32), done→pushed 0.574 min (n=3), total 1.2 h (n=1). Agent cost median $15.133, mean $43.8084 (n=105). |
 | Explore spend per useful discovery | $11.1844/GO. $67.1063 across 95 Explore agents and 6 cards reaching GO. |
@@ -44,21 +44,23 @@ The run read Haiku labels from `<VIBESQUAD_HOME>/trust/labels.jsonl` and `<VIBES
 
 ### December 15 follow-up
 
-The live rerun for December 1 onward reported **111 open Desk questions**, with a median age of **9.54 d** and a p90 age of **10.8 d**. The open count and ages come from the Decision Desk snapshot at the end of the report window. @desk can use this snapshot to check which questions are stale and which still need an answer. Decide clearance reported **too few (n=1)**.
+The live rerun for December 1 onward reported **112 open Desk questions**, with a median age of **9.53 d** and a p90 age of **10.9 d**. The open count and ages come from the Decision Desk snapshot at the end of the report window. Decide clearance reported **too few (n=1)**.
 
-The old rules would put 484 stalls in Other in this rerun. The report shows the five most frequent raw texts from that cohort as redacted excerpts. For example, `FAIL` occurred three times, while one report said a handoff was unfinished and another began with `PASS` despite also matching the failed-completion criteria.
+The stall cohort contains logged blockers and failed completions. Review waits require wording that identifies review as pending work. Specific causes such as test or build failures and owner approval take precedence over review-wait wording. The review-failed bucket counts completed FAIL verdicts from recorded reviews, historical verdict lines, and explicit verdict text. The scorecard also shows up to five redacted excerpts from the residual classification cohort.
 
-| Stall cause added in the follow-up | Count |
-| --- | ---: |
-| Conflicting completion result | 114 |
-| Soft or context limit | 71 |
-| Unverified report | 41 |
-| Interrupted work | 33 |
-| Partial handoff | 28 |
-| Test or build failure | 2 |
-| Remaining Other | 195 |
+~~~text
+Stalls by cause: quota 22, restart/drain 13, quiet-hours 0, owner-wait 13, crash/no-report 11, missing-context 0, review-waits 0, review-failed 365, unverified-report 45, conflicting-result 190, soft/context-limit 84, interrupted 38, partial-handoff 28, test/build-failure 7, other 213
+~~~
 
-Existing cause rules take precedence. A completion that opens with `PASS` but enters the stall cohort through a failure flag or text is counted as a conflicting result. The stall cohort still consists of logged blockers and failed completions.
+Manual validation used 20 rows per bucket, selected by sorting stable row hashes in each of the three largest buckets.
+
+| Bucket | Correct | What the sample showed |
+| --- | ---: | --- |
+| review-failed | 20/20 | All sampled rows reported completed FAIL verdicts. |
+| other | 3/20 | Misses included free-form review findings, incomplete handoffs, test failures, and PASS reports admitted by the failure filter. |
+| conflicting-result | 1/20 | One PASS report recorded a nonzero test failure on the baseline. The other 19 used failure language for examples such as zero failures, expected negative checks, or earlier failures. |
+
+The inherited completion filter admits any done row with a standalone FAIL token. The sample counts judge the reported outcomes, including rows admitted by that filter.
 
 ### Top five plans by delivery cost
 
