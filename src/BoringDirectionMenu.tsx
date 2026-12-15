@@ -1,0 +1,155 @@
+import { useEffect, useRef, useState } from "react";
+import type { TeamDirection, TeamReleaseFreeze } from "./teams";
+import "./boringDirection.css";
+
+type Props = {
+  squadId: string;
+  direction?: TeamDirection | null;
+  ownerCanEdit: boolean;
+  onChange: (next: TeamDirection) => void | Promise<void>;
+};
+
+/** The palette supplies the freeze details after collecting the commit and optional refs. */
+export function directionPaletteActions(
+  squadId: string, direction: Props["direction"], ownerCanEdit: boolean, onChange: Props["onChange"],
+) {
+  const common = { kind: "action" as const, hint: `Direction · ${squadId}`, disabled: !ownerCanEdit };
+  const { releaseFreeze, ...unfrozen } = direction ?? {};
+  return [
+    {
+      ...common, id: `direction:${squadId}:polish`, label: direction?.polishStopped ? "Resume polish" : "Stop polish",
+      run: () => {
+        if (ownerCanEdit) return onChange({ ...direction, polishStopped: !direction?.polishStopped });
+      },
+    },
+    {
+      ...common, id: `direction:${squadId}:freeze`, label: releaseFreeze ? "Unfreeze release scope" : "Freeze release scope",
+      needsCommit: !releaseFreeze,
+      run: (freeze?: TeamReleaseFreeze) => {
+        if (!ownerCanEdit) return;
+        if (releaseFreeze) return onChange(unfrozen);
+        if (freeze) return onChange({ ...direction, releaseFreeze: freeze });
+      },
+    },
+  ] as const;
+}
+
+function DirectionOptions<T extends string>({ label, options, value, disabled, onSelect }: {
+  label: string;
+  options: readonly T[];
+  value?: T;
+  disabled: boolean;
+  onSelect: (next: T) => void;
+}) {
+  return (
+    <fieldset className="boring-direction-options" disabled={disabled}>
+      <legend>{label}</legend>
+      {options.map(option => (
+        <button key={option} type="button" aria-pressed={value === option}
+          onClick={() => { if (value !== option) onSelect(option); }}>
+          {option[0].toUpperCase() + option.slice(1)}
+        </button>
+      ))}
+    </fieldset>
+  );
+}
+
+export function BoringDirectionMenu({ squadId, direction, ownerCanEdit, onChange }: Props) {
+  const root = useRef<HTMLDivElement>(null);
+  const trigger = useRef<HTMLButtonElement>(null);
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const freeze = direction?.releaseFreeze;
+  const [polish, scope] = directionPaletteActions(squadId, direction, ownerCanEdit, onChange);
+
+  useEffect(() => {
+    if (!open) return;
+    const outside = (e: Event) => { if (!root.current?.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener("pointerdown", outside);
+    document.addEventListener("focusin", outside);
+    return () => {
+      document.removeEventListener("pointerdown", outside);
+      document.removeEventListener("focusin", outside);
+    };
+  }, [open]);
+
+  async function save(action: () => void | Promise<void>) {
+    if (!ownerCanEdit || busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      await action();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not save direction.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <div className="boring-direction-menu" ref={root} onKeyDown={e => {
+      if (open && e.key === "Escape") {
+        e.stopPropagation();
+        setOpen(false);
+        trigger.current?.focus();
+      }
+    }}>
+      {direction?.polishStopped && <span className="boring-direction-badge">Polish stopped</span>}
+      {freeze && <span className="boring-direction-badge" title={freeze.release}>Release frozen{freeze.release && ` · ${freeze.release}`}</span>}
+      {direction?.hold && <span className="boring-direction-badge">Held</span>}
+      <button type="button" ref={trigger} className="boring-direction-btn" data-testid="boring-direction-menu-btn"
+        aria-expanded={open} onClick={() => setOpen(!open)}>Direction <span aria-hidden>▾</span></button>
+      {open && (
+        <div className="boring-direction-popover" data-testid="boring-direction-popover">
+          {!ownerCanEdit && <span>Only the owner can change direction.</span>}
+          <DirectionOptions label="Priority" options={["push", "maintain", "park"] as const}
+            value={direction?.priority} disabled={!ownerCanEdit || busy}
+            onSelect={priority => void save(() => onChange({ ...direction, priority }))} />
+          <DirectionOptions label="Autonomy" options={["explore", "build", "health", "leave"] as const}
+            value={direction?.autonomy} disabled={!ownerCanEdit || busy}
+            onSelect={autonomy => void save(() => onChange({ ...direction, autonomy }))} />
+          <button className="boring-direction-hold" type="button" disabled={!ownerCanEdit || busy}
+            aria-pressed={!!direction?.hold} onClick={() => void save(() => onChange({
+              ...direction, hold: direction?.hold ? null : { at: new Date().toISOString(), by: "owner" },
+            }))}>
+            {direction?.hold ? "Release hold" : "Hold here"}
+          </button>
+          <label>
+            <input type="checkbox" disabled={!ownerCanEdit || busy} checked={!!direction?.polishStopped}
+              onChange={() => void save(polish.run)} /> Stop polish
+          </label>
+          {freeze ? (
+            <>
+              <strong>Release scope frozen{freeze.release && ` · ${freeze.release}`}</strong>
+              <span>Commit <code>{freeze.commit}</code></span>
+              <time dateTime={freeze.at}>{new Date(freeze.at).toLocaleString("en-US", {
+                timeZone: "America/New_York", timeZoneName: "short", month: "short", day: "numeric", year: "numeric",
+                hour: "numeric", minute: "2-digit",
+              })}</time>
+              {!!freeze.items?.length && <span>{freeze.items.join(", ")}</span>}
+              <button type="button" disabled={!ownerCanEdit || busy} onClick={() => void save(scope.run)}>Unfreeze</button>
+            </>
+          ) : (
+            <form onSubmit={e => {
+              e.preventDefault();
+              const data = new FormData(e.currentTarget);
+              const commit = String(data.get("commit") ?? "").trim();
+              const release = String(data.get("release") ?? "").trim();
+              const items = String(data.get("items") ?? "").split(/[,\n]/).map(s => s.trim()).filter(Boolean);
+              if (!commit) return setError("Enter a commit to freeze.");
+              void save(() => scope.run({ commit, at: new Date().toISOString(), ...(release && { release }), ...(items.length && { items }) }));
+            }}>
+              <strong>Freeze release scope</strong>
+              <label>Commit<input name="commit" required placeholder="Commit hash" disabled={!ownerCanEdit || busy} /></label>
+              <label>Release version (optional)<input name="release" placeholder="0.4.1" disabled={!ownerCanEdit || busy} /></label>
+              <label>Items (optional)<textarea name="items" rows={2} placeholder="idea-12, plan:docs/PLAN.md, decision:34" disabled={!ownerCanEdit || busy} /></label>
+              <button disabled={!ownerCanEdit || busy}>Freeze release scope</button>
+            </form>
+          )}
+          {error && <span role="alert">{error}</span>}
+        </div>
+      )}
+    </div>
+  );
+}

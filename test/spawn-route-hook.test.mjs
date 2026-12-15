@@ -1310,3 +1310,23 @@ test("W1: move a writer off the last Review family, refuse a pin and a stranded 
     h.stop?.();
   }
 }));
+
+test("beforeAgentCreate stamps the studio work id and refuses workers at the cap", withEnv(async () => {
+  const { setStudioCaps, recordWorkSpend } = await import("../server/studio-allocator.mjs");
+  const { createWork } = await import("../server/studio-scheduler.mjs");
+  const opts = { homeDir: process.env.VIBESQUAD_HOME, appendLog() {} };
+  const h = harness({ cappedProviders: {} });
+  try {
+    await setStudioCaps({ spendCapUsd: 2 }, opts);
+    const w = await createWork({ project: "vibesquad", lane: "vibesquad", kind: "deliver" }, opts);
+    const spawn = () => h.spawn({ provider: C }, { labels: LABELS("Implement") });
+    const out = await spawn();
+    assert.equal(out.labels["vs.work-id"], w.workId);
+    await recordWorkSpend(w.workId, { usd: 2 }, opts);
+    await assert.rejects(spawn(), { code: "SPEND_CAP", spawnRefused: true });
+    await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement", { kind: "idea" }) }),
+      { code: "SPEND_CAP", spawnRefused: true });
+  } finally {
+    await h.stop();
+  }
+}));

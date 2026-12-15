@@ -665,6 +665,10 @@ const subscribeStore = (f: () => void) => {
   return () => void storeSubs.delete(f);
 };
 
+export function useOpenDecisions(): DecisionItem[] {
+  return useSyncExternalStore(subscribeStore, () => storeState.items, () => storeState.items);
+}
+
 export function resetDecisionStoreForTest() {
   storeState = { items: [], loaded: false, loading: false, error: null, demoFallback: false };
   inFlightFetch = null;
@@ -816,7 +820,7 @@ export function sendingStatusText(progress: { sent: number; total: number } | nu
   return progress && progress.total > ANSWER_CHUNK_SIZE ? `Sending ${progress.sent} of ${progress.total} answers…` : "Sending answers…";
 }
 
-async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = ""): Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }> {
+export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = ""): Promise<{ ok: boolean; results: AnswerResultItem[]; error?: string }> {
   if (storeState.demoFallback) {
     const closed = new Set(batch.map((b) => b.id));
     setStore({ items: storeState.items.filter((i) => !closed.has(i.id)) });
@@ -859,6 +863,7 @@ export function BoringDecisionDesk({
   onOpenAgent,
   onOpenProject,
   undoMs = DECISION_UNDO_MS,
+  initialProject,
 }: {
   views: TeamView[];
   folders?: FolderDef[];
@@ -866,9 +871,18 @@ export function BoringDecisionDesk({
   onOpenAgent?: (view: TeamView, agentId: string) => void;
   onOpenProject?: (teamId: string) => void;
   undoMs?: number;
+  initialProject?: string | null;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
-  const overrides = useSyncExternalStore(subscribeFilterOverrides, getFilterOverrides, () => EMPTY_OVERRIDES);
+  const savedOverrides = useSyncExternalStore(subscribeFilterOverrides, getFilterOverrides, () => EMPTY_OVERRIDES);
+  const [sessionOverrides, setSessionOverrides] = useState<DecisionFilterOverrides | null>(null);
+  const overrides = useMemo(() => {
+    if (!initialProject) return savedOverrides;
+    if (sessionOverrides) return sessionOverrides;
+    const project = initialProject.toLowerCase();
+    const ids = [...views.map(view => view.team.id), ...store.items.map(item => item.squad)];
+    return Object.fromEntries(ids.map(id => [id.toLowerCase(), id.toLowerCase() === project]));
+  }, [initialProject, savedOverrides, sessionOverrides, views, store.items]);
   const [staged, setStaged] = useState<Record<string, StagedChoice>>({});
   const [note, setNote] = useState("");
   const trimmedNote = note.trim();
@@ -933,7 +947,8 @@ export function BoringDecisionDesk({
   }, []);
 
   const updateOverrides = (next: DecisionFilterOverrides) => {
-    setFilterOverrides(next);
+    if (initialProject) setSessionOverrides(next);
+    else setFilterOverrides(next);
   };
 
   const pills = useMemo(() => buildDecisionPills(views, folders, store.items, overrides), [views, folders, store.items, overrides]);

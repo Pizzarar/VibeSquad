@@ -146,13 +146,15 @@ test("B7 Implement, Pre-check and Review are picked from the chain without Claud
     assert.ok(cfg, role);
     assertNonClaude(cfg, role);
   }
-  // A spawn pinned to the custom provider routes there and runs a real turn over stdio (provider=<id> override path).
+  // W1 refuses the custom lineage at admission. Exercise the echo transport directly through the runner.
   const prof = roleSpawnProfile("Implement", { override: { provider: "echo-acp", model: "echo-1" } });
-  assert.equal(prof.profile.provider, "echo-acp");
+  assert.equal(prof.profile, null);
+  assert.equal(prof.refusal.code, "NO_ELIGIBLE_REVIEWER");
+  assert.equal(prof.refusal.reason, "writer-family-unknown");
   const runner = new Runner({ dir: join(e.dir, "agents"), adapters: defaultAdapters({ mcp: false }) });
   t.after(() => runner.shutdown());
   const unit = "b7-echo-unit";
-  const id = runner.create({ provider: prof.profile.provider, model: prof.profile.model, cwd: e.dir, prompt: "ping", meta: { title: "Implement", labels: { role: "worker", profile: "Implement", unit } } });
+  const id = runner.create({ provider: "echo-acp", model: "echo-1", cwd: e.dir, prompt: "ping", meta: { title: "Implement", labels: { role: "worker", profile: "Implement", unit } } });
   await until(() => runner.timeline(id).find((x) => x.type === "turn_done"));
   assert.match(JSON.stringify(runner.timeline(id)), /echo: /);
   const st = runner.status(id);

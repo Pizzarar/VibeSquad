@@ -61,7 +61,32 @@ export interface BuildAuthorization {
   revokedBy?: ProposalOwner;
 }
 
+export interface SpendingLimit {
+  maxUnits?: number;
+  maxTokens?: number;
+  maxUsd?: number;
+  maxMinutes?: number;
+}
+
+export type ProposalPromise = { spendingLimit: SpendingLimit; deadlineAt?: string } & (
+  | { kind: "explore"; curiosity: string; experiment: string; acceptanceScene?: string }
+  | { kind: "deliver"; direction: string; accountableLead: string; acceptanceScene: string; completionCondition: string }
+);
+
+export interface ChoiceRecord {
+  id: string;
+  summary: string;
+  rationale: string;
+  reversible: boolean;
+  category?: string;
+  withinBudget: boolean;
+  author: ProposalActor;
+  createdAt: string;
+}
+
 export interface ProposalRecord {
+  promise?: ProposalPromise;
+  choices: ChoiceRecord[];
   buildAuthorization?: BuildAuthorization;
   id: string;
   title: string;
@@ -84,7 +109,7 @@ export interface LaneProposals {
   proposals: ProposalRecord[];
 }
 
-export type ProposalPatch = Partial<Pick<ProposalRecord, "id" | "title" | "summary" | "status" | "refs">>;
+export type ProposalPatch = Partial<Pick<ProposalRecord, "id" | "title" | "summary" | "status" | "refs" | "promise">>;
 export type ComparisonPatch = Partial<ComparisonRecord>;
 export type AssumptionPatch = Partial<Omit<AssumptionRecord, "updatedAt">>;
 export type DissentPatch = Partial<Omit<DissentRecord, "author" | "createdAt" | "updatedAt">>;
@@ -124,6 +149,31 @@ export function summarizeLaneProposalStage(doc?: LaneProposals | null, opts?: { 
 export interface ProposalAuthorizationMutation extends ProposalMutation {
   authorizationState: ProposalBuildAuthState;
 }
+
+export function setProposalPromise(
+  teamId: string, laneId: string, proposalId: string, promiseInput: ProposalPromise,
+  actor: ProposalActor, rootDir?: string, baseDir?: string,
+): ProposalAuthorizationMutation;
+
+export function recordProposalChoice(
+  teamId: string, laneId: string, proposalId: string, input: Omit<ChoiceRecord, "id" | "author" | "createdAt">,
+  actor: ProposalActor, rootDir?: string, baseDir?: string,
+): ProposalAuthorizationMutation & { choice: ChoiceRecord };
+
+interface PromiseDetails {
+  revision: number;
+  kind: ProposalPromise["kind"];
+  spendingLimit: SpendingLimit;
+  proposal: ProposalRecord;
+  promise: ProposalPromise;
+}
+
+export function assertAuthorizedPromise(
+  teamId: string, laneId: string, proposalId: string, rootDir?: string, baseDir?: string,
+): { promiseId: string; deadlineAt: string | null } & (
+  | ({ authorized: true; reason?: never } & PromiseDetails)
+  | ({ authorized: false; reason: string } & { [K in keyof PromiseDetails]: PromiseDetails[K] | null })
+);
 
 export function authorizeProposalBuild(
   teamId: string, laneId: string, input: { proposalId: string; revision: number; note?: string },

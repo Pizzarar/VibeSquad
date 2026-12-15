@@ -1,3 +1,4 @@
+import { WRITER_ROLES } from "./review-rule.mjs";
 import { rankSpill, roleRungs } from "./headroom-spill.mjs";
 // Role-only routing (docs/PLAN_PROFILES_ROLE_ONLY.md P5a, idea-77): a profile names a ROLE; the model + effort come from
 // one ladder: role default tier x stakes -> tier -> provider rung (server/stakes-ladder.mjs DEFAULT_TIER_LADDER).
@@ -203,7 +204,7 @@ export function legacyReviewMidRung(provider, model, stakes) {
 }
 
 /** idea-1331: worker roles that commit code/assets and must run in a linked worktree, never a repo's shared main checkout. */
-export const WRITER_ROLES = Object.freeze(new Set(["implement", "work-order", "art-painter"]));
+export { WRITER_ROLES };
 export const ALLOW_MAIN_CHECKOUT_LABEL = "vs.allow-main-checkout";
 export const ALLOW_MAIN_CHECKOUT_ENV = "VS_ALLOW_MAIN_CHECKOUT";
 

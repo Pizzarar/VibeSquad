@@ -1,7 +1,8 @@
+import { focusInboxCard, refreshInboxCards, useInboxCards } from "./IdeaInbox";
 import { FIRST_RUN_DONE_KEY, FirstRunModal, fetchFirstRunStatus, type FirstRunStatus } from "./FirstRunModal";
 import { clearSession, isAndroidUserAgent, isRemote } from "./remoteSession";
 import { statusDot } from "./daemonOverlay";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type ComponentProps, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import type { ProviderQuotaView } from "./antigravity";
 import { dismissStaleBuild, dismissUpdateBanner, loadUpdaterStatus, setLanExposureState, setLocalAccess, setServerConfigWarnings, setStaleBuild, triggerUpdateInstall, useDeviceRole, useLocalReadOnly, useStaleBuild, useStaleBuildDismissed, useConfigWarnings, useExposedIpsStore, useUpdaterStatus } from "./userName";
@@ -31,6 +32,7 @@ import {
   assignAgentToLane,
   getTeams,
   saveTeams,
+  saveTeamDirection,
   leadLadderFor,
   matchesSearch,
   resolve,
@@ -54,8 +56,9 @@ import { ConferenceRoom } from "./ConferenceRoom";
 import { CommandPaletteHost, agentCtxItems, dateBucket, teamCtxItems, openContextMenu, openOverlay, parseUrlState, serializeUrlState, type DateBucket } from "./CommandPalette";
 import { RunnerUsageHeaderChip } from "./RunnerSettingsSection";
 import { MobileBar, useMobileTeamView } from "./MobileBar";
+import { BoringDirectionMenu } from "./BoringDirectionMenu";
 import { BoringApp, boringAgentLanding } from "./BoringAde";
-import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, useBoringDecisionView } from "./BoringDecisionDesk";
+import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, refreshDecisions, useBoringDecisionView, useOpenDecisions } from "./BoringDecisionDesk";
 import { deskLandingAtLoad, deskLandingGate, urlSyncAgent, urlSyncDecision, urlSyncScreen } from "./urlSync";
 import { DarkroomHost } from "./DarkroomView";
 import { closeDarkroom, darkroomBackInFlight, getDarkroomTarget, takeDarkroomReplace, useDarkroomTarget } from "./darkroomNavigation";
@@ -1488,6 +1491,17 @@ function AboutLicensesModal({ onClose, onChecklist }: { onClose: () => void; onC
   );
 }
 
+function refreshPaletteObjects() {
+  void refreshInboxCards();
+  void refreshDecisions();
+}
+
+function DeskPalette(props: Omit<ComponentProps<typeof CommandPaletteHost>, "cards" | "decisions" | "onOpen">) {
+  const cards = useInboxCards();
+  const decisions = useOpenDecisions();
+  return <CommandPaletteHost {...props} cards={cards} decisions={decisions} onOpen={refreshPaletteObjects} />;
+}
+
 export function App() {
   const { conn, runnerConn, archivedAgents, workspaces, providerUsage, agents, rosterLoaded } = usePaseo();
   const dot = statusDot({ runnerConn });
@@ -1957,7 +1971,7 @@ export function App() {
     // has landed (boringLanded below re-runs this). Two pops before one render coalesce: BoringApp lands the latest URL, then this writes.
     const landed = getBoringLandedGen();
     if (vibe === "boring" && landed !== undefined && landed < popGen.current) return;
-    const hold1 = deskLandingGate({ pending: deskLandingPending.current, decisionView: boringDecisionView, popActive: popActive.current, boring: vibe === "boring" });
+    const hold1 = deskLandingGate({ pending: deskLandingPending.current, decisionView: boringDecisionView || !!getBoringScreenKeys()?.homeView, popActive: popActive.current, boring: vibe === "boring" });
     deskLandingPending.current = hold1.pending;
     if (hold1.hold) return; // m3: the Desk lands next; don't write the first project's ?team= for a frame
     // B2: name the agent BoringApp published THIS commit (its effect ran first), not the render-time value: team + agent land as one push.
@@ -1967,8 +1981,11 @@ export function App() {
     const agent = urlSyncAgent({ boring: vibe === "boring", liveShown: getBoringShownAgent(), activeAgentId, rendered: urlAgentId, team: activeTeamId || null, teamOf });
     // U1: the empty Desk slot / Overview sub-tab on screen, read live like the agent (one push with the team), only for the team being written.
     const screenKeys = urlSyncScreen({ boring: vibe === "boring", live: getBoringScreenKeys(), rendered: boringScreen, team: activeTeamId || null, kept: parseUrlState(location.search) });
-    const decisionView = vibe === "boring" ? (getBoringScreenKeys() === undefined ? parseUrlState(location.search).view : getBoringDecisionView() ? "decisions" : null) : null;
-    const next = serializeUrlState({ team: activeTeamId || null, agent, ...screenKeys, ...(decisionView ? { view: decisionView } : {}), squadsHome: pinLayout && pinsHome && squadsHome }, location.search);
+    const liveScreen = getBoringScreenKeys();
+    const currentUrl = parseUrlState(location.search);
+    const workspaceView = vibe === "boring" ? (liveScreen === undefined ? currentUrl.view : liveScreen.homeView ? "home" : liveScreen.returnView ? "return" : getBoringDecisionView() ? "decisions" : null) : null;
+    const decisionProject = liveScreen === undefined ? currentUrl.decisionProject : liveScreen.decisionProject;
+    const next = serializeUrlState({ team: activeTeamId || null, agent, ...screenKeys, view: workspaceView, decisionProject, squadsHome: pinLayout && pinsHome && squadsHome }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeWorkspaceReplace });
     if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
   }, [activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded]);
@@ -1978,11 +1995,16 @@ export function App() {
     if (parseUrlState(location.search).view === "conference") return;
     const landed = getBoringLandedGen();
     if (landed !== undefined && landed < popGen.current) return;
-    const hold2 = deskLandingGate({ pending: deskLandingPending.current, decisionView: boringDecisionView, popActive: popActive.current, boring: true });
+    const hold2 = deskLandingGate({ pending: deskLandingPending.current, decisionView: boringDecisionView || !!getBoringScreenKeys()?.homeView, popActive: popActive.current, boring: true });
     deskLandingPending.current = hold2.pending; // D4 r3: the Desk landed (or input / a pop ended the load's landing): the hold is over
     if (hold2.hold) return;
     const screenKeys = urlSyncScreen({ boring: true, live: getBoringScreenKeys(), rendered: boringScreen, team: activeTeamId || null, kept: parseUrlState(location.search) });
-    const next = serializeUrlState({ team: activeTeamId || null, agent: getBoringShownAgent() ?? null, ...screenKeys, ...(boringDecisionView ? { view: "decisions" } : {}) }, location.search);
+    const liveScreen = getBoringScreenKeys();
+    const next = serializeUrlState({
+      team: activeTeamId || null, agent: getBoringShownAgent() ?? null, ...screenKeys,
+      view: liveScreen?.homeView ? "home" : liveScreen?.returnView ? "return" : boringDecisionView ? "decisions" : null,
+      decisionProject: liveScreen?.decisionProject,
+    }, location.search);
     const d = urlSyncDecision({ next, current: location.search || "", popActive: popActive.current, storybookReplace: takeWorkspaceReplace });
     if (d.write) history[d.replace ? "replaceState" : "pushState"](d.replace ? history.state ?? null : null, "", `${location.pathname}${next}${location.hash}`); // a replace keeps the entry's state (phone Usage depth tag)
   }, [vibe, boringDecisionView]);
@@ -2133,7 +2155,31 @@ export function App() {
           }
         />
       )}
-      <CommandPaletteHost members={members} archived={archivedMembers} views={views} onAgent={onPaletteAgent} onTeam={onTeam} actions={paletteActions} />
+      <DeskPalette
+        members={members}
+        archived={archivedMembers}
+        views={views}
+        onAgent={onPaletteAgent}
+        onTeam={onTeam}
+        onLane={(squadId, laneId) => {
+          const squad = views.find((v) => v.team.id === squadId);
+          if (!squad) return;
+          const { pinned, done } = pinsForSquad(squad, { includeHidden: true });
+          const pin = [...pinned, ...done].find((p) => p.lane.id === laneId);
+          if (pin) void onQuickStart(pin);
+        }}
+        onCard={(squadId, cardId) => {
+          onTeam(squadId);
+          focusInboxCard(cardId);
+        }}
+        onDecision={() => {
+          const search = serializeUrlState({ team: null, agent: null, view: "decisions" }, location.search);
+          if (search === location.search) return;
+          history.pushState(null, "", `${location.pathname}${search}${location.hash}`);
+          window.dispatchEvent(new PopStateEvent("popstate"));
+        }}
+        actions={paletteActions}
+      />
       <BriefEditorHost />
       {!modal && profilesNeedSetup && !profilesSetupDismissed && <ProfileImportModal onClose={() => {}} />}
       {successorLead && (
@@ -2321,6 +2367,12 @@ export function App() {
       <BoringApp
         views={sidebarViews}
         folders={getFolders()}
+        ownerCanLeave={deviceRole === "owner" && !localReadOnly}
+        directionMenu={view && view.team.id !== UNASSIGNED.id && (
+          <BoringDirectionMenu key={view.team.id} squadId={view.team.id} direction={view.team.direction}
+            ownerCanEdit={deviceRole === "owner" && !localReadOnly}
+            onChange={next => saveTeamDirection(view.team.id, next)} />
+        )}
         view={view}
         onSelectSquad={onTeam}
         onOpenPin={onQuickStart}

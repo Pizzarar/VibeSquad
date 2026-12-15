@@ -30,6 +30,12 @@ process.env.VIBESQUAD_HOME = VS_HOME;
 process.env.VIBESQUAD_ROOT = tmp("vs-1101-root-");
 const CAPS = path.join(VS_HOME, "capped-providers.json");
 process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = CAPS;
+// Keep Codex available to Review while the worker walks the quota-failover routes under test.
+process.env.VIBESQUAD_PROFILES_PATH = path.join(VS_HOME, "profiles.json");
+writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({
+  schemaVersion: 2,
+  roles: { implement: { providers: ["opencode-go", "claude", "antigravity-cli"] } },
+}));
 
 // Build a real temp git repo + a linked worktree in the temp sanctuary.
 const REPO_PARENT = tmp("vs-1101-repo-");
@@ -214,7 +220,7 @@ test("1101-1: agy third-party quota mid-run -> resumes on native claude in SAME 
     model: "claude-opus-5-5-high",
     timeline: MIDRUN_TIMELINE(AGY_NOTICE),
   });
-  await emitQuotaWall(f, "rn-mid-agy", AGY_NOTICE, { cappedProviders: ["antigravity-cli", "codex", AGY_CLAUDE_FAMILY] });
+  await emitQuotaWall(f, "rn-mid-agy", AGY_NOTICE, { cappedProviders: ["antigravity-cli", AGY_CLAUDE_FAMILY] });
   assert.equal(f.created.length, 1);
   const n = f.created[0];
   assert.equal(spawnFamily(n.provider, n.model), "claude", n.provider);
@@ -274,7 +280,7 @@ test("1101-2: Claude 5h/weekly limit -> classified, caps claude (auto), emits up
     model: "claude-opus-5-5",
     timeline: MIDRUN_TIMELINE(CLAUDE_LIMIT),
   });
-  await emitQuotaWall(f, "rn-mid-claude", CLAUDE_LIMIT, { cappedProviders: ["codex", "claude", AGY_CLAUDE_FAMILY] });
+  await emitQuotaWall(f, "rn-mid-claude", CLAUDE_LIMIT, { cappedProviders: ["claude", AGY_CLAUDE_FAMILY] });
   assert.equal(f.created.length, 1);
   assert.equal(spawnFamily(f.created[0].provider, f.created[0].model), "antigravity-cli");
   assert.equal(f.created[0].cwd, LINKED_WT);
@@ -382,7 +388,7 @@ test("1101-4: OpenCode / DeepSeek credit error -> caps opencode, emits single up
     labels: { profile: "Work Order" },
     timeline: MIDRUN_TIMELINE(DEEPSEEK_CREDIT),
   });
-  await emitQuotaWall(f, "rn-mid-oc", DEEPSEEK_CREDIT, { cappedProviders: ["codex", "antigravity-cli", "opencode", AGY_CLAUDE_FAMILY] });
+  await emitQuotaWall(f, "rn-mid-oc", DEEPSEEK_CREDIT, { cappedProviders: ["antigravity-cli", "opencode", AGY_CLAUDE_FAMILY] });
   assert.equal(f.created.length, 1);
   assert.equal(spawnFamily(f.created[0].provider, f.created[0].model), "claude");
   assert.equal(f.created[0].cwd, LINKED_WT);
@@ -499,7 +505,7 @@ test("1101-8: Invariant 2 — capped next provider skipped; indefinite No-DeepSe
     timeline: MIDRUN_TIMELINE(AGY_NOTICE),
   });
   await emitQuotaWall(f1, "rn-cap-skip", AGY_NOTICE, {
-    cappedProviders: { codex: { reason: "q" }, [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, ...noDs },
+    cappedProviders: { [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, ...noDs },
   });
   assert.equal(f1.created.length, 1);
   assert.equal(spawnFamily(f1.created[0].provider, f1.created[0].model), "antigravity-cli", "skips capped claude -> agy Gemini");
@@ -511,7 +517,7 @@ test("1101-8: Invariant 2 — capped next provider skipped; indefinite No-DeepSe
     timeline: MIDRUN_TIMELINE(AGY_NOTICE),
   });
   await emitQuotaWall(f2, "rn-cap-all", AGY_NOTICE, {
-    cappedProviders: { codex: { reason: "q" }, [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, "antigravity-cli": { reason: "q" }, ...noDs },
+    cappedProviders: { [AGY_CLAUDE_FAMILY]: { reason: "q" }, claude: { reason: "q" }, "antigravity-cli": { reason: "q" }, ...noDs },
   });
   assert.equal(f2.created.length, 0, "never lands on capped opencode");
   assert.match(metricsFor("rn-cap-all").at(-1).text, /reason=no-alternate/);

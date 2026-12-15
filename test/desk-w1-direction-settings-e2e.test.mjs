@@ -1,0 +1,87 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { readTeamsConfig } from "../server/teams-file.mjs";
+import { directionServer, endpoint, team } from "./helpers/desk-direction.mjs";
+import { ownerHeaders } from "./helpers/local-owner.mjs";
+
+for (const theme of ["dark", "light"]) {
+  test(`Normal Direction settings persist in ${theme} and navigation never writes teams`, { timeout: 120_000 }, async t => {
+    const { home, file, base } = await directionServer(t);
+    const other = { id: "garden", name: "Garden", paths: [], lanes: [], direction: { priority: "park" } };
+    writeFileSync(file, JSON.stringify({ teams: [team, other], folders: [] }));
+    const { chromium } = resolvePlaywright({ npx: false });
+    await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+      let readOnly = false;
+      const writes = [];
+      const api = async route => {
+        const req = route.request();
+        const { pathname } = new URL(req.url());
+        if (pathname === "/__vibesquad/health") {
+          return route.fulfill({ json: { localAccess: readOnly ? "read-only" : "owner" } });
+        }
+        if (/^\/(api|__vibesquad)\/teams(\/|$)/.test(pathname) && req.method() !== "GET") writes.push(pathname);
+        if (!["/api/teams", endpoint].includes(pathname)) return route.fulfill({ status: 404, json: {} });
+        const revision = req.headers()["if-match"];
+        const headers = { "content-type": "application/json", ...(revision && { "if-match": revision }) };
+        const res = await fetch(base + pathname, {
+          method: req.method(), headers: readOnly ? headers : ownerHeaders(headers), body: req.postData(),
+        });
+        await route.fulfill({ status: res.status, contentType: "application/json", body: await res.text() });
+      };
+      const { page } = await openPage({
+        url: baseUrl + "/?team=studio", routes: null, routeHandlers: [[/\/(api|__vibesquad)\//, api]],
+        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
+        initScript: `localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        defaultTimeout: 8_000,
+      });
+      const trigger = page.getByTestId("boring-direction-menu-btn");
+      const menu = page.getByTestId("boring-direction-popover");
+      const button = name => menu.getByRole("button", { name, exact: true });
+      const held = page.locator(".boring-direction-badge").filter({ hasText: /^Held$/ });
+      const current = () => readTeamsConfig(home).teams[0].direction;
+      await page.getByTestId("boring-project-header-garden").click();
+      await trigger.click();
+      assert.equal(await button("Park").getAttribute("aria-pressed"), "true");
+      await page.getByTestId("boring-project-header-studio").click();
+      await trigger.click();
+      await menu.waitFor();
+      assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
+      assert.equal(await menu.locator('[aria-pressed="true"]').count(), 0);
+      assert.deepEqual(writes, []);
+
+      await button("Hold here").click();
+      await held.waitFor();
+      const { hold } = current();
+      assert.equal(hold.by, "owner");
+      assert.equal(new Date(hold.at).toISOString(), hold.at);
+      await button("Push").click();
+      await button("Build").click();
+      await menu.getByRole("button", { name: "Build", pressed: true }).waitFor();
+      assert.deepEqual(current(), { hold, priority: "push", autonomy: "build" });
+      await page.reload();
+      await held.waitFor();
+      await trigger.click();
+      await button("Release hold").waitFor();
+      for (const name of ["Push", "Build", "Release hold"]) {
+        assert.equal(await button(name).getAttribute("aria-pressed"), "true");
+      }
+      assert.deepEqual(writes, [endpoint, endpoint, endpoint]);
+      if (process.env.DIRECTION_SHOTS) {
+        mkdirSync(process.env.DIRECTION_SHOTS, { recursive: true });
+        await page.screenshot({ path: join(process.env.DIRECTION_SHOTS, `w1-${theme}.png`), animations: "disabled" });
+      }
+      await button("Release hold").click();
+      await held.waitFor({ state: "hidden" });
+      assert.deepEqual(current(), { hold: null, priority: "push", autonomy: "build" });
+      readOnly = true;
+      await page.reload();
+      await trigger.click();
+      await menu.getByText("Only the owner can change direction.").waitFor();
+      for (const name of ["Park", "Explore", "Hold here"]) assert.ok(await button(name).isDisabled());
+      assert.deepEqual(writes, [endpoint, endpoint, endpoint, endpoint]);
+    });
+  });
+}

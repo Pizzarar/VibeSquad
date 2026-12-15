@@ -42,6 +42,10 @@ stub("demoFlag.mjs", "export const DEMO = false;");
 stub("attentionItemsBoring.mjs", `export const stalledCount = (members) => members.filter((m) => m.stalled).length; export const isInNeedsYou = (m) => Boolean(m.stalled) || Boolean(m.attention && m.attention.tone !== "finished"); export const glyphStatusOf = (a) => a.glyph ?? a.status;`);
 stub("IdeaInbox.mjs", `export function IdeaInbox() { return null; } export const refreshInboxCards = () => { globalThis.__refreshInbox?.(); return Promise.resolve([]); }; export const useInboxCards = () => globalThis.__inboxCards ?? []; export const useFocusedInboxCard = () => globalThis.__focusedInboxCard ?? null;`);
 for (const n of ["AgentDrawer", "BoringContextPanel", "UsageDashboard", "TeamFeed"]) stub(`${n}.mjs`, `export function ${n}() { return null; }` + (n === "TeamFeed" ? " export const fetchLog = () => Promise.resolve([]);" : ""));
+stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; }`);
+stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
+stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
+stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
 stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionCount = () => 0;`);
 stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; }`);
 stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => Object.assign(["lane", v.team.id, p.lane.id, Boolean(o && o.onRemove), o && o.displayName], { onRemove: o && o.onRemove }); export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; ` + realParseUrlState);
@@ -83,6 +87,7 @@ stub("BoringInbox.mjs", `export const BoringInbox = function BoringInbox() { ret
 // B17: the real picker (pure builders + presentational component), transformed like BoringAde itself.
 writeFileSync(join(dir, "BoringPanePicker.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("BoringPanePicker.tsx", readFileSync(resolve(import.meta.dirname, "..", "src", "BoringPanePicker.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`));
 stub("ui.mjs", `export const StatusDot = function StatusDot() { return null; }; export const cleanTitle = (t) => { let s = String(t ?? "untitled").trim(); const l = s.toLowerCase(); if (l.startsWith("★ lead · ")) s = s.slice(9).trim(); else if (l.startsWith("brainstorm · ")) s = s.slice(13).trim(); return s; };`);
+stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
 const adeCode = transformSync("BoringAde.tsx", src, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
@@ -406,7 +411,7 @@ test("U1: the sub-tab resets on project change (and stays reset); Open-in-Inbox 
 });
 
 test("U1 wiring: BoringApp publishes the slot/tab keys (team-tagged); App's sync reads them live and lists the render value as a dep", () => {
-  assert.match(src, /setBoringScreenKeys\(\{ team: screenTeam, slot: urlSlot, lane: urlLane, role: urlRole, tab: urlTab \}\), \[screenTeam, urlSlot, urlLane, urlRole, urlTab\]\)/, "P3: lane/role are published (and deps) too");
+  assert.match(src, /setBoringScreenKeys\(\{ team: screenTeam, slot: urlSlot, lane: urlLane, role: urlRole, tab: urlTab, returnView, homeView, decisionProject: shownDecisionProject \}\), \[screenTeam, urlSlot, urlLane, urlRole, urlTab, returnView, homeView, shownDecisionProject\]\)/, "screen keys include lane, role, Return and Home views, and the Decision Desk project filter");
   assert.match(src, /useEffect\(\(\) => \(\) => setBoringScreenKeys\(undefined\), \[\]\)/, "unmount clears the keys (App keeps the URL's own)");
   assert.match(src, /const urlSlot = mode === "chat" && !agent && selectedLaneId \? LANE_SLOT\[selectedLaneId\] \?\? null : null;/);
   const app = readFileSync(resolve(import.meta.dirname, "..", "src", "App.tsx"), "utf8");
@@ -453,13 +458,13 @@ test("P3: a reload at ?lane= mounts on that lane's empty card (its role) and pub
     assert.equal(byId(t, "boring-project-view"), null, `${q}: not the Overview`);
     assert.ok(byId(t, "boring-lane-no-agent"), `${q}: the lane's empty card`);
     assert.equal(headOf(t), head, `${q}: header`);
-    assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, tab: null, ...keys }, `${q}: published keys name the same card`);
+    assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, tab: null, returnView: false, homeView: false, decisionProject: null, ...keys }, `${q}: published keys name the same card`);
   }
   reset();
   globalThis.location = { search: "?team=vs&lane=gone" };
   const t = render(props(p3Squad()));
   assert.ok(byId(t, "boring-project-view"), "a lane the project no longer has: its Overview");
-  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: null, role: null, tab: null });
+  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: null, role: null, tab: null, returnView: false, homeView: false, decisionProject: null });
 });
 
 test("P3: a pop (navGen) re-lands the lane empty card and its role; ?team= alone is the Overview; ?slot=bugs&role=lead the Bugs Lead card", () => {
@@ -469,18 +474,18 @@ test("P3: a pop (navGen) re-lands the lane empty card and its role; ?team= alone
   const pop = (search, gen) => { globalThis.location = { search }; render(props(view, { navGen: gen })); return render(props(view, { navGen: gen })); };
   let t = pop("?team=vs&lane=per&role=lead", 1);
   assert.equal(headOf(t), "Lane per · Brainstorm ready · no Lead", "Back/Forward to the lane's Lead card");
-  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "per", role: "lead", tab: null });
+  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "per", role: "lead", tab: null, returnView: false, homeView: false, decisionProject: null });
   t = pop("?team=vs", 2);
   assert.ok(byId(t, "boring-project-view"), "the plain ?team= entry is the Overview");
-  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: null, role: null, tab: null });
+  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: null, role: null, tab: null, returnView: false, homeView: false, decisionProject: null });
   t = pop("?team=vs&lane=solo", 3);
   assert.equal(headOf(t), "Lane solo · no Lead or Brainstorm running");
-  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "solo", role: null, tab: null }, "brainstorm is the default role (omitted)");
+  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "solo", role: null, tab: null, returnView: false, homeView: false, decisionProject: null }, "brainstorm is the default role (omitted)");
   t = pop("?team=vs&slot=bugs&role=lead", 4);
   assert.equal(headOf(t), "Bugs · Brainstorm ready · no Lead", "the Bugs slot keeps its role too");
-  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: "bugs", lane: null, role: "lead", tab: null });
+  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: "bugs", lane: null, role: "lead", tab: null, returnView: false, homeView: false, decisionProject: null });
   t = pop("?team=vs&slot=bugs", 5);
-  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: "bugs", lane: null, role: null, tab: null }, "?slot=bugs alone is its Brainstorm (its live Buddy shows)");
+  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: "bugs", lane: null, role: null, tab: null, returnView: false, homeView: false, decisionProject: null }, "?slot=bugs alone is its Brainstorm (its live Buddy shows)");
   assert.equal(globalThis.__calls.filter((c) => c[0] === "onSelectSquad").length, 0, "same project: no squad switch");
 });
 
@@ -491,11 +496,11 @@ test("P3: a cold load whose team resolves after mount adopts its ?lane= card onc
   globalThis.location = { search: "?team=vs&lane=per&role=lead" };
   let t = render({ ...props(efi), views: [efi] }); // the URL's team is not loaded yet: the fallback view adopts nothing
   assert.ok(byId(t, "boring-project-view"), "fallback view: its Overview");
-  assert.deepEqual(globalThis.__screenKeys, { team: "efi", slot: null, lane: null, role: null, tab: null });
+  assert.deepEqual(globalThis.__screenKeys, { team: "efi", slot: null, lane: null, role: null, tab: null, returnView: false, homeView: false, decisionProject: null });
   render({ ...props(vs), views: [efi, vs] }); // its view resolves: the effect adopts the URL's lane card
   t = render({ ...props(vs), views: [efi, vs] });
   assert.equal(headOf(t), "Lane per · Brainstorm ready · no Lead");
-  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "per", role: "lead", tab: null });
+  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "per", role: "lead", tab: null, returnView: false, homeView: false, decisionProject: null });
 });
 
 test("P3 wiring: lane/role derive from the main selection only (never the split's pane-local rightCard); App's sync is unchanged", () => {
@@ -562,7 +567,7 @@ test("idea-1099: split, right pane active, B17 right card shown; popstate to ?la
     t = render(props(view, { navGen: 2 }));
     assert.equal(byId(t, "boring-chat-split"), null, "the split yields to the lane card the URL names");
     assert.equal(headOf(t), "Lane per · Brainstorm ready · no Lead");
-    assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "per", role: "lead", tab: null });
+    assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "per", role: "lead", tab: null, returnView: false, homeView: false, decisionProject: null });
     assert.doesNotMatch(splitCrumb(t), /Split · pick an agent/, "breadcrumb names the lane, not the empty split");
     assert.match(splitCrumb(t), /Lane per/);
     // ?lane=solo (no right card involved): the split, right pane empty, still yields
@@ -605,7 +610,7 @@ test("idea-1099: a cold load (reload, or pendingUrl0 when the team resolves afte
     t = render({ ...props(vs), views: [efi, vs] });
     assert.equal(byId(t, "boring-chat-split"), null, "pendingUrl0: no split panes over the lane card");
     assert.equal(headOf(t), "Lane per · Brainstorm ready · no Lead");
-    assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "per", role: "lead", tab: null });
+    assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "per", role: "lead", tab: null, returnView: false, homeView: false, decisionProject: null });
   } finally {
     globalThis.__panes = undefined;
   }
@@ -630,7 +635,7 @@ test("idea-1099: pickRole on a lane with no member (sidebar click on a dormant l
     t = render(props(view, { navGen: 1 }));
     assert.equal(byId(t, "boring-chat-split"), null, "the split yields to the lane card");
     assert.equal(headOf(t), "Lane solo · no Lead or Brainstorm running");
-    assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "solo", role: null, tab: null });
+    assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "solo", role: null, tab: null, returnView: false, homeView: false, decisionProject: null });
     // the cleared card does not come back when an agent brings the split back
     globalThis.location = { search: "?team=vs&agent=ade-ld" };
     render(props(view, { navGen: 2 }));
@@ -660,7 +665,7 @@ test("P3 R43 m2: ?slot=bugs&role=lead without a Bugs pin: landing, reload and po
   globalThis.location = { search: "?team=efi&slot=bugs&role=lead" };
   render(props(noBugs()));
   let t = render(props(noBugs()));
-  assert.deepEqual(globalThis.__screenKeys, { team: "efi", slot: "bugs", lane: null, role: null, tab: null });
+  assert.deepEqual(globalThis.__screenKeys, { team: "efi", slot: "bugs", lane: null, role: null, tab: null, returnView: false, homeView: false, decisionProject: null });
   assert.doesNotMatch(crumb(t), /Lead/, "breadcrumb is not Lead when the URL has no role");
   assert.match(crumb(t), /Brainstorm/);
   // pop (navGen)
@@ -692,7 +697,7 @@ test("idea-1096: Overview Lead cell on a lane with no Lead opens the Lead empty 
   assert.equal(globalThis.__calls.some((c) => c[0] === "onOpenPin"), false, "never calls onOpenPin (which opens Brainstorm)");
   assert.equal(globalThis.__calls.some((c) => c[0] === "openAgent" || c[0] === "openAgentInTab"), false, "never opens Brainstorm agent");
   assert.equal(headOf(t), "Lane per · Brainstorm ready · no Lead");
-  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "per", role: "lead", tab: null });
+  assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "per", role: "lead", tab: null, returnView: false, homeView: false, decisionProject: null });
 });
 
 test("idea-1104: topbar empty Lead pill with split open shows the Lead empty card, clears rightCard, and never folds the split", () => {
@@ -716,7 +721,7 @@ test("idea-1104: topbar empty Lead pill with split open shows the Lead empty car
     assert.equal(globalThis.__calls.some((c) => c[0] === "toggleSplit" || c[0] === "collapseSplit"), false, "never folds the split");
     assert.equal(globalThis.__panes.split, true, "split stays true");
     assert.equal(headOf(t), "Lane per · Brainstorm ready · no Lead");
-    assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "per", role: "lead", tab: null });
+    assert.deepEqual(globalThis.__screenKeys, { team: "vs", slot: null, lane: "per", role: "lead", tab: null, returnView: false, homeView: false, decisionProject: null });
     // returning to an agent brings the split back with rightCard cleared
     globalThis.location = { search: "?team=vs&agent=per-bs" };
     render(props(view, { navGen: 2 }));

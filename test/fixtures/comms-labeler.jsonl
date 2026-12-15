@@ -1,0 +1,46 @@
+{"text":"am i using wrong or is something wwrong","bucket":"presentation","sub":"clarify"}
+{"text":"try and think beyond just the ticket screen how can we make the most ease of use agentic screen and placer.","bucket":"perspective","sub":"new-angle"}
+{"text":"exactly this basically isn't being played till i finished botrh the main and dlc story","prevAgentText":"Got it. The mods can use anything in the DLC, quests and plot included. Anything you read stays spoiler-free: my replies, questions I send you, and playtest instructions.","bucket":"other","sub":"approval"}
+{"text":"what else can we do. the aarma camera mod makes the game feel a lot cooler, what other mechanics could be tweaked ot give the game a more immersive feel?","prevAgentText":"RiffBot will also come back with other world-focused ideas, spoiler-free.","bucket":"perspective","sub":"new-angle"}
+{"text":"ah the gemini cap was wrong anyway i didnt ealize how much usage we nuked so quickly.","prevAgentText":"The Gemini cap reading is still unchecked and I'll look at it next.","bucket":"other","sub":null}
+{"text":"no sounds in raid, the music is ok but here is no sound effects.","bucket":"other","sub":"bug-report"}
+{"text":"stop work in all lanes for me except efi and vibe squad, and flipper. nothing else needs running right now.","bucket":"other","sub":"directive"}
+{"text":"where we at now","bucket":"other","sub":"status"}
+{"text":"whers teh usage update at, it seems ot keep pausing but i want it implimented","prevAgentText":"Claude stays on until the live Codex test passes.","bucket":"other","sub":"status"}
+{"text":"explain ot it our current system and ask for ideas on changes or other systems we may use.","prevAgentText":"I'm holding it for the conference's recommendation unless you want it cleared now.","bucket":"other","sub":null}
+{"text":"Alt: Drop Stage for now and keep focus on Darkroom → Blueprint → Dial Room → Soundboard.","bucket":"other","sub":"approval"}
+{"text":"I want to do exactly what I asked. Have fable, carbon, and astra jump in a lil room, have a bunch of lesser agents do all the search reading sumamrizing yatta yatta to explain how vibe squad works","bucket":"misunderstood","sub":"correction"}
+{"text":"as it is currently i dont think my confrence tab cna actually do somethign like that which means its not where i want it.","prevAgentText":"I'll stitch them into one clean file for Conference Room's new Context shelf (plus a tight opening pitch) so you can drop it in with Fable → Carbon → Astra.","bucket":"revise","sub":"tweak"}
+{"text":"Darkroom is getting there but its not quite right. It's currently an overwhelming mess of files, with no coherent sorting or naming and a giant preview screen.","bucket":"revise","sub":"tweak"}
+{"text":"riff jsut spun up some lanes to get VS more [redacted] baby sit them and make sure we get this implimented asap plz id love tor stop jumping around so much","bucket":"other","sub":null}
+{"text":"Approved: run: Run the worktree sweep yourself in a shell. Go ahead.","bucket":"other","sub":"approval"}
+{"text":"How do we get vs to have remote access over Internet like paseo did.","bucket":"perspective","sub":"new-angle"}
+{"text":"Ok can it live in forge with you? If it's just a server that only I'm going to connect to we should be able to secure it pretty well no?","prevAgentText":"It would save hosting a relay, but it would depend on Paseo's service staying up and allowing it.","bucket":"perspective","sub":"new-angle"}
+{"text":"Can you do the funnel setup on your own","bucket":"other","sub":null}
+{"text":"is there a way to not wake [redacted] a message to every agent when doing the crunch mode. is that not just a massive token waste to already dead lanes","bucket":"perspective","sub":"new-angle"}
+{"text":"Approved: Approve all 4 in order; agents make the placeholder sound effects. Go ahead.","bucket":"other","sub":"approval"}
+{"text":"sweet al lleans lets try that first","prevAgentText":"I'd do A + B together with the duplicate-grouping fix. Want me to plan that along with the stale-card fix (option A from last time)?","bucket":"other","sub":"approval"}
+{"text":"how do we prevent things like this from happening again","prevAgentText":"The next DRAT build will start from a fresh copy, so expect it to take longer than usual.","bucket":"perspective","sub":"new-angle"}
+{"text":"ok where we at am i pulling main aand playing or are raids still fucked and what not","prevAgentText":"EFI is still frozen for quota.","bucket":"other","sub":"status"}
+{"text":"yes send all","prevAgentText":"Still waiting on you: should I send the aim-frame fix?","bucket":"other","sub":"approval"}
+{"text":"Approved: pace + slot: limit game suites to 2 at a time, and pause non-EFI Squads overnight so the week lasts until Wed. Go ahead.","bucket":"other","sub":"approval"}
+{"text":"how do we have so much wwaste?","prevAgentText":"The plan features and benchmarks are the report's claims, which I haven't checked. Which do you want: A, B, or B now with A as the pilot?","bucket":"presentation","sub":"clarify"}
+{"text":"Approved: codex-login: log in to Codex (ChatGPT) here, then turn Claude off after Gemini's limit resets. Go ahead.","bucket":"other","sub":"approval"}
+{"text":"throwing in an open go code too for deepseek since iots cheaper than direct api. so hows the usage screen coming","bucket":"other","sub":"status"}
+{"text":"this isn't quite right hte way providers a re mixed inthe big boxes, some providers are missing entirely. its jsut a bit of a miess rn","prevAgentText":"Show Go's limits on the DeepSeek row and cost Go runs as a flat plan instead of API prices, so the cheaper path doesn't look like API spend.","bucket":"revise","sub":"tweak"}
+{"text":"dont focus astra specifically we should be looking at all models even ones im not neceisicarrly subbed too.","prevAgentText":"It adds the first registry rows without changing any routing.","bucket":"misunderstood","sub":"correction"}
+{"text":"no luck even on reset","prevAgentText":"Test B: press Ctrl+0, then try the dropdown again.","bucket":"other","sub":"bug-report"}
+{"text":"stop waiting on these restarts man lets jsut drain and impliment during this time of transition. wew need this working","bucket":"reversal","sub":"change-plan"}
+{"text":"how do you think the claude lead has missed this for so long, what can we do to [redacted] prevent it in the future? are their any lessons to take away from this to impliment to better vibe squad?","bucket":"perspective","sub":"new-angle"}
+{"text":"whats needed if anytrhing from me for the open threads","bucket":"other","sub":"status"}
+{"text":"hows the cleanup and whatnot coming with darkroom. am i ready to look through stuff","prevAgentText":"Art Pipeline Buddy is running its visual read on the sheet now.","bucket":"other","sub":"status"}
+{"text":"its also capping their thoughts so it isnt really helpful yet","prevAgentText":"Only the current round stays open. Summary on top: the round summary stays pinned at the top of the page.","bucket":"revise","sub":"tweak"}
+{"text":"i need that mix and pushed ASAP","bucket":"other","sub":null}
+{"text":"ok so even my inital prompt wont be capped?","prevAgentText":"A finished seat shows as a one-line header with its first sentence. You open the full answer in a side panel, or expand one at a time.","bucket":"presentation","sub":"clarify"}
+{"text":"yes 3 is waht i was thinking add it","prevAgentText":"Later rounds get the Slate only, unless you pin a doc with send every round. I'd make 3 part of the attachments plan.","bucket":"other","sub":"approval"}
+{"text":"x5 of their x20","prevAgentText":"Which Gemini plan are you on right now? That tells me whether an upgrade is the obvious first move.","bucket":"other","sub":"approval"}
+{"text":"thinking forging for armor more so than ammo. MAke it for major things.","prevAgentText":"For equipment: (a) direct recipes with no forging skill, (b) add a small refining step, or (c) a full forging skill.","bucket":"other","sub":"approval"}
+{"text":"how do we have so much wwaste?","prevAgentText":"The numbers above come from our usage data. Which do you want: A, B, or B now with A as the pilot?","bucket":"perspective","sub":"new-angle"}
+{"text":"gonna need to take a look at all the placers that were jsut cluade/gemini centric now that we are more agnostic. full audit","prevAgentText":"The urgent restart is still waiting for leads to pause.","bucket":"other","sub":"directive"}
+{"text":"wwe still havent used any opencode go sub. i wanna make sure thats the case and not that we just arent routing anything to it still","prevAgentText":"The restart is queued. I pushed the model-routing changes and logged the decision.","bucket":"other","sub":null}
+{"text":"i thought i rememebred us genreating positions of htem aiming from all angels? are you sure?","prevAgentText":"A: Create an aim pose using the same code as the other poses. B: Use the existing idle frames for a pause. C: Park both. Should I send A?","bucket":"misunderstood","sub":"correction"}
