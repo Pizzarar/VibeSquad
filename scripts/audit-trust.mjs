@@ -508,7 +508,7 @@ async function assessPreference({ agentId, seq, text, preferenceReply }, label, 
         return { reason: 'The follow-up asks about system or project state.' };
       }
       const judgment = await clarifyJudge({
-        agentId, seq, text: redactSample(text), prevAgentText: excerptPreviousAgentText(redactSample(preferenceReply.text)),
+        agentId, seq, text, prevAgentText: excerptPreviousAgentText(preferenceReply.text),
       });
       if (judgment === 'a') {
         return { signal: 'clarify', reason: 'Haiku judged this a request to explain or reshape the preceding reply.' };

@@ -43,6 +43,9 @@ const log = (m, type, text, fields) => ({
 test('mines current cached owner labels and requires two evidence events', async (t) => {
   const { home, run, lines } = fixture(t);
   const start = 23 * 1440;
+  const locationAsk = 'c:\\dropoff?';
+  const locationReply = 'Saved in `DropOff`: [the file](file:///private/DropOff/file.zip).';
+  let judgedLocation = false;
   run('prefs-run', 'prefs-lane', [
     input(start - 1, 'what do you mean?', { seq: 1 }),
     output(start, 'The card goes through q@example.org. ' + 'one more step '.repeat(15)),
@@ -86,9 +89,14 @@ test('mines current cached owner labels and requires two evidence events', async
   const cache = path.join(home, 'trust/labels.jsonl');
   const before = fs.readFileSync(cache, 'utf8');
   const report = await auditPreferences({ home, now: when(start + 56), clarifyJudge: async (item) => {
-    assert.doesNotMatch(item.prevAgentText, /q@example\.org|file:\/\//);
+    if (item.seq === 11) {
+      assert.equal(item.text, locationAsk);
+      assert.equal(item.prevAgentText, locationReply);
+      judgedLocation = true;
+    }
     return 'a';
   } });
+  assert.equal(judgedLocation, true);
   assert.equal(report.cachedInputs, 12);
   assert.equal(report.presentationInputs, 11);
   assert.deepEqual(report.evidence.map(({ signal, snippet }) => [signal, snippet]), [
@@ -227,6 +235,10 @@ test('isolates clarification judgments from the T1b cache and reuses valid judgm
   const offline = createPreferenceClarifyJudge({ home, noLlm: true });
   assert.equal(await offline(item), 'a');
   assert.equal(await offline({ ...item, prevAgentText: 'The build is ready.' }), null);
+  const cachePath = path.join(home, 'trust/preference-clarify-labels.jsonl');
+  const entry = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+  write('trust/preference-clarify-labels.jsonl', JSON.stringify({ ...entry, promptVersion: 1 }));
+  assert.equal(await createPreferenceClarifyJudge({ home, noLlm: true })(item), null);
   assert.equal(requests, 1);
   assert.equal(fs.readFileSync(path.join(home, 'trust/labels.jsonl'), 'utf8'), original);
 });
