@@ -260,7 +260,9 @@ test("R7-1: a deep link waiting on the roster shows 'Opening agent…', not the 
   assert.equal(logic.boringDeepLinkPending({ rosterLoaded: false, activeAgentId: null }), false, "no ?agent=: Overview as before");
   const src = fs.readFileSync(resolve(SRC_DIR, "BoringAde.tsx"), "utf8");
   assert.match(src, /data-testid="boring-opening"/);
-  assert.match(src, /\{!opening && mode === "project"/, "Overview is not rendered while opening");
+  assert.match(src, /\{!opening && \(mode === "project" \|\|/, "Overview is not rendered while opening");
+  assert.match(src, /\{!opening && homeView &&/, "Home is not rendered while opening");
+  assert.match(src, /\{!opening && returnView &&/, "Return is not rendered while opening");
   assert.match(src, /\{!opening && mode === "chat"/);
   assert.match(src, /\{!opening && mode === "usage"/);
 });

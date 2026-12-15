@@ -1191,7 +1191,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * runner-log record of who wrote the branch (or the range from `base`, reviewRangeBaseOf). With it, a candidate run counts
  * only when writerRunsByEvidence says it wrote the scope, and the result carries `scope` per branch
  * ("range" | "branch" | "fallback"). A loader that throws or returns null = every candidate counts (pre-1782).
- * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, perFamily?: boolean}} [opts]
+ * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string} | null}} [opts]
  * idea-1798: also `writerModels` (Claude model lines: branch record UNION labels), `writerModelsKnown` (EVERY branch looked up
  * records Claude writer runs, and every one's model line is known) and `tips` (branch -> tip sha, from the evidence).
  * rn-e943b4657995 M1: known also needs the evidence to have explained every branch's scope. No loader, a loader that throws or
@@ -1207,10 +1207,18 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * `invalid` (r2 H2) = explicit writer label tokens naming no known family (invalidWriterTokens; the spawn refuses).
  * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>, lines: Record<string, {writerModels: string[], records: string[][], writerModelsKnown: boolean}>, unresolved?: boolean, invalid?: string[]}>}
  */
-export async function resolveWriterFamilies({ labels, cwd, agents, evidence, perFamily = false } = {}) {
+export async function resolveWriterFamilies({ labels, cwd, agents, evidence, perFamily = false, promise = null } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
   // r2 H2: explicit label tokens naming no family survive resolution (perFamily `invalid`); the hook refuses on them.
   const invalid = invalidWriterTokens(labels);
+  // Tier A already has one verified cumulative record. A caller's range or a
+  // model line can never narrow this set or authorize a same-family fallback.
+  if (promise) {
+    const { families, branch, tip } = promise;
+    return { families, branch, tipBranch: branch, source: fromLabel.length ? "label+branch" : "branch",
+      scope: "branch", tips: { [branch]: tip }, writerModels: [], records: [], writerModelsKnown: false,
+      lines: {}, invalid, unresolved: false };
+  }
   const branches = reviewBranchesOf(labels, cwd);
   const branch = branch0(branches);
   const base = reviewRangeBaseOf(labels);
@@ -1415,9 +1423,9 @@ export function splitDisabledWaits(families, opts = {}) {
  * The refusal text: "review waits: <family> capped until <reset ISO>" + the retry hint (no needs-you required).
  * idea-2217 `crossReason`: the claude-cross refusal of a pinned Claude reviewer (same-model:<line> free=<lines>) names the
  * free lines in the hint. B3 `family`: whose lines crossReason names (default claude: "Claude line"; gemini: "Gemini line").
- * @param {{writer?: string | string[], waitingOn?: string[], resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string, family?: string, disabledOn?: string[]}} [opts]
+ * @param {{writer?: string | string[], independent?: boolean, waitingOn?: string[], resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string, family?: string, disabledOn?: string[]}} [opts]
  */
-export function formatReviewWaits({ writer, waitingOn = [], disabledOn = [], resets = {}, pinned = "", details = {}, crossReason = "", family = DEFAULT_REVIEW_FAMILY } = {}) {
+export function formatReviewWaits({ writer, independent = false, waitingOn = [], disabledOn = [], resets = {}, pinned = "", details = {}, crossReason = "", family = DEFAULT_REVIEW_FAMILY } = {}) {
   const w = (Array.isArray(writer) ? writer : [writer]).filter(Boolean).join("+") || "?";
   // U4 (review-rule.mjs reviewRuleFor): a writer token naming no known family fails closed, pinned or not.
   const toks = (Array.isArray(writer) ? writer : [writer]).flatMap((x) => String(x ?? "").split("+")).map((x) => x.trim());
@@ -1428,11 +1436,11 @@ export function formatReviewWaits({ writer, waitingOn = [], disabledOn = [], res
   // B3: the family whose cross-line verdict gave crossReason ("claude" = the idea-2217 text, byte for byte).
   const fam = familyLabel(canonicalFamily(family) || DEFAULT_REVIEW_FAMILY);
   // idea-2217: same-family Claude review is allowed only once gemini and opencode are both capped (claude-cross / self).
-  const rule = `the same family reviews its own work only when every other review family is capped (writer=${w}; profiles.mjs Review rule)`;
+  const rule = independent ? `Tier A requires an independent reviewer across the full promise (writer=${w})` : `the same family reviews its own work only when every other review family is capped (writer=${w}; profiles.mjs Review rule)`;
   // rn-3a89ae2c810d M1: the looked-up writer records disagree (claudeCrossVerdict ambiguous-scope).
   const ambiguous = String(crossReason ?? "").startsWith("ambiguous-scope");
   if (pinned) {
-    const freeHint = /free=([a-z+]+)/.exec(String(crossReason ?? ""))?.[1];
+    const freeHint = !independent && /free=([a-z+]+)/.exec(String(crossReason ?? ""))?.[1];
     const tail = freeHint
       ? `pin a ${fam} line no writer used (${freeHint.split("+").join(" or ")}), or unpin`
       : ambiguous
@@ -1451,4 +1459,21 @@ export function formatReviewWaits({ writer, waitingOn = [], disabledOn = [], res
     : `${resetList.length ? `retry the Review spawn after ${resetList[0]}` : "retry the Review spawn once a family's cap clears (`vs cap list`)"}${disabledOn.length ? `; ${disabledFix}` : ""}`;
   const why = ambiguous ? ` ${fam} self-review refused: ${crossReason}.` : "";
   return `review waits: ${parts.join(", ")}; ${rule}.${why} No same-family substitute; ${hint}.`;
+}
+
+// Tier A has one cumulative record. No range filters, first-parent exclusions,
+// cross-line grants or label-only substitutes for missing commit evidence.
+export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor }) {
+  const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
+  const runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents)))];
+  const activity = await activityFor(runs);
+  const judged = writerRunsByEvidence(runs, { commits, activity });
+  if (judged.fallback || !judged.runs.length) throw new Error("Unexplained Tier A commit or missing writer history");
+  const families = new Set(explicitWriterFamilies(labels));
+  for (const run of judged.runs) {
+    const writer = writerFamiliesOfRun(run);
+    if (writer.unresolved || !writer.families.length) throw new Error("Unknown Tier A writer family");
+    for (const family of writer.families) families.add(family);
+  }
+  return [...families].sort();
 }

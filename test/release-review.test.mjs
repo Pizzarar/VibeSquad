@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import {
+  buildInteractiveTaskName, buildSchtasksCreateArgs, buildSchtasksRunArgs, buildSchtasksDeleteArgs, hasInteractiveLogonSession,
   buildNsisInstallArgs, buildNsisUninstallArgs, checkVersionMatch, evaluateReviewChecks,
   formatOwnerGoCard, renderReviewPacket, runPackagedReview, scanInstallDirPrivacy, verifyLatestJsonSignature, windowsReview,
 } from "../server/release-review.mjs";
@@ -198,6 +199,112 @@ test("non-interactive review skips screenshots and completes the remaining check
   assert.match(packet, /PASS — Installed payload privacy: 1 files scanned, 0 hits/);
   assert.match(packet, /PASS — Uninstall and cleanup/);
 });
+
+test("interactive task names and schtasks arguments are safe and passwordless", () => {
+  const taskName = buildInteractiveTaskName("0.4.1-beta.2", "id /é");
+  assert.equal(taskName, "VibeSquad-ReleaseReview-0.4.1-beta.2-id___");
+  const longName = buildInteractiveTaskName("v".repeat(300), "s".repeat(300));
+  assert.match(longName, /^[A-Za-z0-9._-]+$/);
+  assert.ok(longName.length <= 160);
+  const scriptPath = String.raw`C:\Review Fixture\gui-task.ps1`;
+  assert.deepEqual(buildSchtasksCreateArgs({ taskName, scriptPath }), [
+    "/Create", "/TN", taskName, "/TR", `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${scriptPath}"`,
+    "/SC", "ONCE", "/ST", "00:00", "/IT", "/F",
+  ]);
+  assert.deepEqual(buildSchtasksRunArgs(taskName), ["/Run", "/TN", taskName]);
+  assert.deepEqual(buildSchtasksDeleteArgs(taskName), ["/Delete", "/TN", taskName, "/F"]);
+});
+
+test("only active console or RDP logons with a nonzero session ID qualify", () => {
+  const queryUser = " USERNAME  SESSIONNAME  ID  STATE  IDLE TIME  LOGON TIME\r\n"
+    + ">fixture  console  1  Active  none  12/15/2026\r\n"
+    + " other             2  Disc    none  12/15/2026";
+  const qwinsta = " SESSIONNAME  USERNAME  ID  STATE  TYPE  DEVICE\r\n"
+    + " services               0  Disc\r\n"
+    + ">rdp-tcp#4    Test Account  7  Active\r\n"
+    + " rdp-tcp                65536  Listen";
+  assert.equal(hasInteractiveLogonSession(queryUser, "FIXTURE"), true);
+  assert.equal(hasInteractiveLogonSession(qwinsta, "test account"), true);
+  assert.equal(hasInteractiveLogonSession(qwinsta), true);
+  assert.equal(hasInteractiveLogonSession(queryUser, "other"), false);
+  assert.equal(hasInteractiveLogonSession("fixture  console  0  Active", "fixture"), false);
+  assert.equal(hasInteractiveLogonSession("console  fixture  4  Disc"), false);
+  assert.equal(hasInteractiveLogonSession("services  fixture  1  Active"), false);
+  assert.equal(hasInteractiveLogonSession(""), false);
+});
+
+for (const [scenario, expected, schedulerCalls] of [
+  ["active logon and successful capture", "PASS", ["/Create", "/Run", "/Delete"]],
+  ["no active logon", "SKIP", []],
+  ["scheduled script reports failure", "FAIL", ["/Create", "/Run", "/Delete"]],
+  ["scheduler cannot start capture", "FAIL", ["/Create", "/Run", "/End", "/Delete"]],
+]) {
+  test(`session-0 review with ${scenario}`, async (t) => {
+    const opts = packagedReviewFixture(t);
+    const calls = [];
+    const filenames = ["shot-01-launch.png", "shot-02-ready.png"];
+    const result = await runPackagedReview(opts, {
+      makeRunner(options) {
+        const { installDir, packetDir, scratch } = options;
+        const runner = windowsReview(options, {
+          execFile(file, args) {
+            if (file === "powershell.exe") return "fixture";
+            if (file === "qwinsta.exe") return `console  fixture  3  ${expected === "SKIP" ? "Disc" : "Active"}`;
+            assert.equal(file, "schtasks.exe");
+            calls.push(args[0]);
+            if (args[0] === "/Create") {
+              const script = readFileSync(join(scratch, "gui-task.ps1"), "utf8");
+              assert.ok(script.includes("server.pid") && script.includes("finally"));
+              assert.ok(args.includes("/IT"));
+            }
+            if (args[0] === "/Run") {
+              if (scenario === "scheduler cannot start capture") throw new Error("Scheduler start failed.");
+              if (expected === "PASS") {
+                for (const filename of filenames) writeFileSync(join(packetDir, filename), filename);
+              }
+              writeFileSync(join(scratch, "gui-task-result.json"), JSON.stringify({ ok: expected === "PASS" }));
+            }
+            return "";
+          },
+        });
+        const pass = () => ({ ok: true, detail: "Passed." });
+        return {
+          ...runner,
+          install() {
+            mkdirSync(installDir);
+            writeFileSync(join(installDir, "VibeSquad.exe"), "clean fixture payload");
+            return pass();
+          },
+          version: pass,
+          updater: pass,
+          detectInteractiveSession: () => false,
+          gui() { assert.fail("Session 0 must use the scheduled task."); },
+          cleanup() {
+            calls.push("cleanup");
+            rmSync(installDir, { recursive: true });
+            return pass();
+          },
+        };
+      },
+    });
+    assert.deepEqual(calls, [...schedulerCalls, "cleanup"]);
+    assert.equal(result.ok, expected !== "FAIL");
+    assert.equal(result.failed, Number(expected === "FAIL"));
+    assert.equal(result.skipped, Number(expected === "SKIP"));
+    const packet = readFileSync(join(opts.scratch, "packet", "review-packet.md"), "utf8");
+    assert.ok(packet.includes(`${expected} — GUI and packaged server`));
+    assert.equal(packet.includes("skipped: no interactive session"), expected === "SKIP");
+    if (expected === "PASS") {
+      for (const filename of filenames) {
+        const sha = createHash("sha256").update(filename).digest("hex");
+        assert.ok(packet.includes(`${filename}\x60 — \x60${sha}`));
+      }
+    } else {
+      assert.doesNotMatch(packet, /shot-0[12]/);
+    }
+    assert.ok(!packet.includes(opts.scratch));
+  });
+}
 
 test("the Windows runner refuses to install over existing profile data", async (t) => {
   const opts = packagedReviewFixture(t);

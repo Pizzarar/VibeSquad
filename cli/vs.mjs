@@ -37,7 +37,8 @@ export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, lastAssistantText, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
-import { evaluateVerdictGate } from "../server/verdict.mjs";
+import { verifyReview } from "../server/review-risk.mjs";
+import { evaluateVerdictGate, GATE_EXIT } from "../server/verdict.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
 import {
@@ -337,6 +338,9 @@ export function parseArgs(argv) {
     "provider",
     "model",
     "stakes",
+    "stakesReason",
+    "overrideReason",
+    "overrideAuthRef",
     "cwd",
     "prompt",
     "promptFile",
@@ -698,7 +702,8 @@ Usage:
   vs cap [list | add <provider> | clear <provider>]
   vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
-  vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
+  vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
+    Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision from the last 15 minutes. Issue it with vs log decision "review-override-auth caller=<agent-id> lane=<lane-id>"
   vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (--profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
   vs restart [--dry-run] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
   vs restart request <tip> [--deadline <min, default 30>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] | vs restart status [--json] | vs restart abort [--reason "<why>"] | vs restart extend <min>   request/abort/extend: OWNER/Overlord only. extend (idea-673) pushes an open request's drain deadline out, or a vs restart still waiting for runner idle (its wait deadline and drain); abort while vs restart waits stops it before anything is stopped. Requests drain immediately (--urgent is a compatibility alias, --reason optional). Later tips join the current drain or chain after a ready/firing restart succeeds. Abort or failure cancels the chain.
@@ -2470,6 +2475,9 @@ export async function runAgentVerb(verb, flags, ctx) {
       ...(flags.cwd ? { cwd: path.resolve(String(flags.cwd)) } : {}),
       ...(flags.provider !== undefined && String(flags.provider).trim() ? { provider: String(flags.provider).trim() } : {}),
       ...(flags.model !== undefined && String(flags.model).trim() ? { model: String(flags.model).trim() } : {}),
+      ...(flags.overrideReason !== undefined ? { overrideReason: flags.overrideReason } : {}),
+      ...(flags.overrideAuthRef !== undefined ? { overrideAuthRef: flags.overrideAuthRef } : {}),
+      ...(flags.stakesReason !== undefined ? { stakesReason: flags.stakesReason } : {}),
       ...(flags.stakes !== undefined ? { stakes: String(flags.stakes) } : {}),
       // C fu1 L5 (@per PLAN_PER_QUOTA_FIT_1126): labels.kind; docs/audit/spike/pre-check may run on a pool past its soft line.
       ...(flags.kind !== undefined && String(flags.kind).trim() ? { kind: String(flags.kind).trim() } : {}),
@@ -2589,7 +2597,7 @@ export async function commandAgentVerb(verb, flags, makeContext = createContext,
     flags.watchAction = sub;
   }
   if (verb === "spawn" && (!flags.profile || !(flags.prompt ?? flags._.length))) {
-    throw new Error('usage: vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--stakes <v>] [--kind <k>]');
+    throw new Error('usage: vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--stakes-reason <text>] [--stakes <v>] [--kind <k>]');
   }
   // A role=lead profile must never be silently spawned as a worker (that leaves the lane with no lead and `vs who lead`
   // returns NONE): refuse and point at `vs lead handoff --profile <name>` instead (idea-376).
@@ -2679,9 +2687,22 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     const tl = await (b.fetchAgentTimeline ?? b.getAgentTimeline).call(b, cur, { direction: "tail", projection: "projected" }); // no limit (as the digest path): a long tool tail must not hide the verdict message
     return { agent: rec?.agent ?? rec, lastMessage: lastAssistantText(tl, Infinity), readId: cur };
   });
-  const tip = revParse(branch, flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd());
+  const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
+  const tip = revParse(branch, cwd);
   const res = evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch });
   out(`${res.line || "(no final message)"}\n`);
+  if (res.ok) {
+    try {
+      await verifyReview(cwd, tip, agent, () =>
+        ctx.withBackend({ id }, async b => {
+          const roster = await (b.listAgents ?? b.fetchAgents).call(b, { filter: { includeArchived: true, includeBackground: true } });
+          return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map(e => e?.agent ?? e);
+        }));
+    } catch (error) {
+      err(`vs verdict: REFUSED: ${error.message}\n`);
+      return GATE_EXIT.notReviewer;
+    }
+  }
   if (res.ok) out(`vs verdict: ${res.reason}\n`);
   else err(`vs verdict: REFUSED: ${res.reason}\n`);
   return res.code;

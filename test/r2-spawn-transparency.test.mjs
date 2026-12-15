@@ -72,7 +72,7 @@ function rig({ hookCaps = {}, agents = [] } = {}) {
   const backend = {
     createAgent: async ({ config, labels, env }) => {
       const req = { config: { ...config, cwd: CWD }, labels: { ...labels }, env: { ...env } };
-      const out = (await before.get("agent.create")({ request: req })) ?? req;
+      const out = (await before.get("agent.create")({ request: req, reviewCaller: async () => ({ kind: "owner" }) })) ?? req;
       const agent = { id: `rn-r2-${++n}`, title: out.config.title, provider: out.config.provider, model: out.config.model, labels: out.labels, createdAt: new Date().toISOString() };
       creates.push({ pre: { config, labels }, out, agent });
       agents.push(agent);
@@ -195,7 +195,7 @@ test(
   withEnv(async () => {
     const { go, creates, stop } = rig();
     try {
-      const p = await go({ profile: "Review", provider: "antigravity-cli", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
+      const p = await go({ profile: "Review", provider: "antigravity-cli", overrideReason: "Check provider-only stamp", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
       const c = last(creates);
       assert.equal(c.out.config.provider, "antigravity-cli");
       assert.match(p.spawned, /^Review · gemini-\S+ · override$/);
@@ -380,7 +380,7 @@ test(
     });
     try {
       // Role-name raw spawn (UI / CLI / create_agent shape): the ladder picks the model; nothing named it beforehand.
-      const role = { config: { cwd: CWD, provider: "claude", title: "raw" }, labels: { team: "vibesquad", lane: "feat", role: "worker", profile: "Review" } };
+      const role = { config: { cwd: CWD, provider: "claude", title: "raw" }, labels: { team: "vibesquad", lane: "feat", role: "worker", profile: "Review", "vs.profile-derived": "provider" } };
       const ro = (await before.get("agent.create")({ request: role })) ?? role;
       assert.ok(ro.config.model, "the ladder named a model");
       assert.equal(ro.labels["vs.model"], ro.config.model, "role raw spawn: vs.model stamped by the hook");

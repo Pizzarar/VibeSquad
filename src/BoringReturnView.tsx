@@ -1,0 +1,158 @@
+import { useEffect, useState } from "react";
+import { fetchReturnDigest, readReturnLastSeenAt, writeReturnLastSeenAt, type ReturnProject } from "./returnDigest";
+import "./boringReturnView.css";
+
+type Props = {
+  owner: string;
+  projectIds: string[];
+  onOpenDecide: (projectId: string) => void;
+  onOpenProject: (projectId: string) => void;
+};
+
+type Snapshot = { project: ReturnProject; generatedAt: string };
+
+function planHeading(plan: string | null) {
+  if (!plan) return "Other changes";
+  const heading = plan.replace(/^docs\/PLAN_/i, "").replace(/\.md$/i, "").replaceAll("_", " ");
+  return heading === heading.toUpperCase()
+    ? heading.toLowerCase().replace(/(^|[ -])([a-z])/g, (_match, separator, letter) => separator + letter.toUpperCase())
+    : heading;
+}
+
+function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnProject } & Pick<Props, "onOpenDecide" | "onOpenProject">) {
+  const { status, decisions, playable, changes } = project;
+  return (
+    <article className="return-card" aria-label={project.name}>
+      <header className="return-card-header">
+        <div>
+          <h2>
+            <button type="button" className="return-project" onClick={() => onOpenProject(project.projectId)}>{project.name}</button>
+          </h2>
+          <div className="return-badges">
+            {status.held && <span className="return-badge-attention">Held</span>}
+            {status.blockedCount > 0 && <span className="return-badge-error">Blocked · {status.blockedCount}</span>}
+            {status.stoppedAtBudget && <span className="return-badge-error">Stopped at budget</span>}
+            {status.posture === "park" && <span>Parked</span>}
+            {status.asleep && <span>Asleep</span>}
+          </div>
+        </div>
+        <button type="button" className={decisions.openCount > 0 ? "return-decide return-decide-primary" : "return-decide"} onClick={() => onOpenDecide(project.projectId)}>
+          Decide · {decisions.openCount}
+        </button>
+      </header>
+      <div className="return-card-body">
+        <section>
+          <h3>Playable results</h3>
+          {playable.length ? (
+            <ul className="return-playable">
+              {playable.map(item => {
+                const external = item.href && /^https?:/i.test(item.href);
+                const versionId = item.kind === "version" ? item.versionId : undefined;
+                const label = item.label === versionId ? "Playable version" : item.label;
+                return (
+                  <li key={versionId ?? item.kind}>
+                    {item.href ? (
+                      <a href={item.href} title={versionId} target={external ? "_blank" : undefined}
+                        rel={external ? "noopener noreferrer" : undefined}>{label}</a>
+                    ) : <span title={versionId}>{label}</span>}
+                    {item.kind === "version" && (
+                      <small title={versionId}>{item.status === "ready" ? "Ready" : item.status}</small>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : <p>No playable results yet.</p>}
+        </section>
+        <section>
+          <h3>Meaningful changes</h3>
+          {changes.length ? changes.map(group => (
+            <div key={group.plan ?? ""} className="return-plan">
+              <h4 title={group.plan ?? undefined}>{planHeading(group.plan)}</h4>
+              <ul>
+                {group.entries.map((entry, index) => {
+                  const passed = entry.kind === "pass";
+                  return (
+                    <li key={`${entry.at}:${index}`}>
+                      <small className={passed ? "return-change-pass" : "return-change-merge"}>
+                        {passed ? "PASS" : "Merged"}
+                      </small>
+                      <span>{entry.text}</span>
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )) : <p>No changes since your last visit.</p>}
+        </section>
+      </div>
+      {(decisions.recentCount > 0 || status.budget) && (
+        <footer className="return-card-footer">
+          {decisions.recentCount > 0 && (
+            <span>{decisions.recentCount} new {decisions.recentCount === 1 ? "decision" : "decisions"} since last visit</span>
+          )}
+          {status.budget && <span>{status.budgetTracked ? status.budget : "Budget " + status.budget}</span>}
+        </footer>
+      )}
+    </article>
+  );
+}
+
+export function BoringReturnView({ owner, projectIds, onOpenDecide, onOpenProject }: Props) {
+  const projectKey = JSON.stringify(projectIds);
+  const [snapshots, setSnapshots] = useState<Snapshot[] | null>(null);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const projects: string[] = JSON.parse(projectKey);
+    const watermarks = projects.map(project => ({ project, since: readReturnLastSeenAt(owner, project) }));
+    const requests = watermarks.some(item => item.since)
+      ? watermarks.map(item => fetchReturnDigest({ ...item, signal: controller.signal }))
+      : [fetchReturnDigest({ signal: controller.signal })];
+    setSnapshots(null);
+    setError("");
+    setSaved(false);
+    void Promise.all(requests).then(digests => {
+      if (!controller.signal.aborted) {
+        setSnapshots(digests.flatMap(digest => digest.projects.map(project => ({ project, generatedAt: digest.generatedAt }))));
+      }
+    }).catch(() => {
+      if (!controller.signal.aborted) setError("Couldn’t load the return digest.");
+    });
+    return () => controller.abort();
+  }, [owner, projectKey, attempt]);
+
+  function markSeen() {
+    if (!snapshots) return;
+    const results = snapshots.map(({ project, generatedAt }) => writeReturnLastSeenAt(owner, project.projectId, generatedAt));
+    const success = results.every(Boolean);
+    setSaved(success);
+    setError(success ? "" : "Couldn’t save your last seen time.");
+  }
+
+  return (
+    <section className="return-view" aria-labelledby="return-title">
+      <header className="return-view-header">
+        <h1 id="return-title">While you were away</h1>
+        {!!snapshots?.length && (
+          <button className="return-mark" type="button" disabled={saved} onClick={markSeen}>
+            {saved ? "Marked as seen" : "Mark as seen"}
+          </button>
+        )}
+      </header>
+      {error && (
+        <p role="alert">
+          {error} {!snapshots && <button className="return-mark" type="button" onClick={() => setAttempt(value => value + 1)}>Retry</button>}
+        </p>
+      )}
+      {!snapshots && !error && <p role="status">Loading projects…</p>}
+      {snapshots?.length === 0 && <p>No projects to show.</p>}
+      <div className="return-grid">
+        {snapshots?.map(({ project }) => <ReturnCard key={project.projectId} project={project} onOpenDecide={onOpenDecide} onOpenProject={onOpenProject} />)}
+      </div>
+    </section>
+  );
+}

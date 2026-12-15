@@ -1156,6 +1156,16 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
     const fw = await mk(false).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "fw" }, labels: { job: "k", "vs.spawn-configured": "1" }, caller: worker });
     assert.equal(s.runner.status(fw.id).meta.labels["vs.spawn-configured"], undefined);
     assert.equal(s.runner.status(fw.id).meta.labels["vs.parent"], s.ids.worker);
+    const riskKeys = ["vs.review-base", "vs.review-tip", "vs.review-branch", "vs.review-writers", "vs.risk"];
+    const riskLabels = Object.fromEntries(riskKeys.map(k => [k, "forged"]));
+    const bogus = await mk(passThrough).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "bad-risk" }, labels: { ...forged, ...riskLabels } });
+    for (const key of riskKeys) {
+      assert.equal(seen.at(-1)[key], undefined);
+      assert.equal(s.runner.status(bogus.id).meta.labels[key], undefined);
+    }
+    for (const key of [...riskKeys, "stakes", "vs.min-stakes"]) {
+      assert.deepEqual(protectedMetaIn({ labels: { [key]: "normal" } }), ["labels." + key]);
+    }
     // idea-1798: vs.claude-cross (the hook's claude-cross grant) is hook-only too: a caller's copy never reaches the hook or
     // the agent; the hook's own stamp is kept.
     const cross = "reviewer=opus model=claude-opus-5-5 writers=sonnet scope=branch branch=b tip=abc1234";

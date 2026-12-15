@@ -354,6 +354,7 @@ export function buildRoleSpawn(opts: { roleKey: string; role: RoleLike; ladder?:
     const v = routeOverrideLabel({ provider: ov.provider, model: ov.model });
     if (v) labels["vs.route-override"] = v;
   }
+  if (!ov && isReviewRoleKey(opts.role, opts.roleKey)) labels["vs.profile-derived"] = "provider";
   const picked = ladderPick(opts.role, opts.ladder, stakes, opts.roleKey);
   const pool = ov?.provider || picked.provider;
   return { provider: ROUTE_POOLS[pool]?.runner ?? pool, ...(ov?.model ? { model: ov.model } : {}), profile: opts.roleKey, labels };
