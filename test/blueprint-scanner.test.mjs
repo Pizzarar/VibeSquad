@@ -145,6 +145,8 @@ test("Godot suppresses unwired findings when truncation skips a connecting scrip
     '[node name="Main" type="Control"]',
     'script = ExtResource("1")',
     '[node name="Buy" type="Button" parent="."]',
+    '[node name="Static" type="Button" parent="."]',
+    '[connection signal="pressed" from="Static" to="." method="_buy"]',
   ].join("\n"));
   put("z.gd", "extends Control\nfunc _ready():\n    $Buy.pressed.connect(_buy)\nfunc _buy():\n    pass");
   const truncated = scanBlueprint(root, { maxFiles: 1 });
@@ -152,7 +154,9 @@ test("Godot suppresses unwired findings when truncation skips a connecting scrip
   assert.ok(truncated.nodes.some(({ label }) => label === "Buy"));
   assert.ok(truncated.nodes.every(({ file }) => file !== "z.gd"));
   assert.deepEqual(truncated.issues, []);
-  assert.ok(scanBlueprint(root).edges.some(({ kind, label }) => kind === "signal" && label === "pressed → _buy"));
+  const signals = (graph) => graph.edges.filter(({ kind }) => kind === "signal").map(({ label }) => label);
+  assert.deepEqual(signals(truncated), ["pressed → _buy"]);
+  assert.deepEqual(signals(scanBlueprint(root)), ["pressed → _buy", "pressed → _buy"]);
 });
 
 test("Godot reports missing scene and script handlers without adding signal edges", (t) => {
@@ -176,6 +180,27 @@ test("Godot reports missing scene and script handlers without adding signal edge
     ["ViaScript", 'Missing handler "_missing"'],
   ]);
   assert.deepEqual(graph.edges.filter(({ kind }) => kind === "signal").map(({ label }) => label), ["pressed → hide"]);
+});
+
+test("Godot accepts only native handlers on scriptless scene targets", (t) => {
+  const { root, put } = fixture(t);
+  put("Main.tscn", [
+    '[gd_scene format=3]',
+    '[node name="Main" type="Control"]',
+    '[node name="Broken" type="Button" parent="."]',
+    '[node name="Close" type="Button" parent="."]',
+    '[connection signal="pressed" from="Broken" to="." method="_missing"]',
+    '[connection signal="pressed" from="Close" to="." method="queue_free"]',
+  ].join("\n"));
+
+  const graph = scanBlueprint(root);
+  const unwired = graph.issues.filter(({ kind }) => kind === "unwired-control");
+  assert.deepEqual(unwired.map(({ label, message }) => [label, message]), [
+    ["Broken", 'Missing handler "_missing"'],
+  ]);
+  assert.deepEqual(graph.edges.filter(({ kind }) => kind === "signal").map(({ label }) => label), [
+    "pressed → queue_free",
+  ]);
 });
 
 test("walk limits and cache options preserve bounded results and support refresh and expiration", (t) => {

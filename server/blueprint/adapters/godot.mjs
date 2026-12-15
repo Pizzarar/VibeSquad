@@ -8,7 +8,11 @@ const nameOf = (file) => posix.basename(file, posix.extname(file));
 const attributes = /([\w/]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s]+))/g;
 const buttonTypes = new Set(["Button", "BaseButton", "TextureButton", "LinkButton", "CheckButton", "CheckBox", "OptionButton", "MenuButton"]);
 const controlSignals = new Set(["pressed", "button_down", "button_up", "toggled", "item_selected"]);
-const builtInHandlers = new Set(["queue_free", "show", "hide", "grab_focus"]);
+const NATIVE_GODOT_METHODS = new Set([
+  "queue_free", "show", "hide", "grab_focus", "release_focus",
+  "play", "stop", "start", "pause", "popup", "popup_centered", "clear",
+  "set_visible", "set_disabled", "set_text", "set_process", "set_physics_process", "print_tree",
+]);
 const at = (map, key, value) => {
   if (!map.has(key)) map.set(key, []);
   map.get(key).push(value);
@@ -157,8 +161,8 @@ export function scanGodot(files, truncated) {
   const wired = new Set();
   const missingHandlers = new Map();
   const autoloads = [];
-  function wire(button, script, fallback, file, { method, signal, line, namedHandler = true }) {
-    if (namedHandler && script && !script.methods.has(method) && !builtInHandlers.has(method)) {
+  function wire(button, script, fallback, file, { method, signal, line, namedHandler = true, scriptUnavailable = false }) {
+    if (namedHandler && !scriptUnavailable && !script?.methods.has(method) && !NATIVE_GODOT_METHODS.has(method)) {
       missingHandlers.set(button.id, method);
       return;
     }
@@ -205,8 +209,10 @@ export function scanGodot(files, truncated) {
     for (const { from, to, method, signal, line } of connections) {
       const button = controls.get(from);
       if (!button || !controlSignals.has(signal) || !method) continue;
-      const script = scripts.get(resolvePath(file, resources.get(nodes.get(to)?.script)));
-      wire(button, script, scene.node, file, { method, signal, line });
+      const scriptPath = resolvePath(file, resources.get(nodes.get(to)?.script));
+      const script = scripts.get(scriptPath);
+      const scriptUnavailable = Boolean(truncated && scriptPath && !script);
+      wire(button, script, scene.node, file, { method, signal, line, scriptUnavailable });
     }
   }
   for (const [file, script] of scripts) {
