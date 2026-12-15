@@ -17,6 +17,7 @@ import { modelRows } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { getInboxPath, parkedByTriage } from "./inbox.mjs";
 import { appendVsLogEntry } from "./brainstorm.mjs";
+import { quietHoursRefusal } from "./quiet-hours.mjs";
 
 // C2 (PLAN_CRUNCH_MODE): re-exported for read-only reuse by crunch-toggle.mjs (liveness / role / busy predicates).
 export { effectiveAgentRole, isLiveAgent };
@@ -235,6 +236,7 @@ async function laneOpenWorkItems({ teamId, laneId, rootDir, baseHome, nowMs = Da
 export function createIdleLaneKick({
   rootDir,
   baseHome,
+  env = process.env,
   listAgents,
   freshAgent = async () => null, // id -> latest agent (mid-turn guard right before sending)
   send,
@@ -308,8 +310,11 @@ export function createIdleLaneKick({
       }
       if (t0 - idleSince.get(target.id) < idleMs) continue;
       const ep = episode.get(k) ?? { acted: false };
-      episode.set(k, ep);
       if (ep.acted) continue; // never twice per episode
+      // idea-2587: wait until the Squad can spawn before spending a kick or escalation.
+      if (quietHoursRefusal({ squad: lane.teamId, nowMs: t0, env, processEnv: env,
+        file: baseHome ? join(baseHome, "settings.json") : undefined })) continue;
+      episode.set(k, ep);
       // no running workers (lane workers, per findOpenWorkersForLead's rule)
       if (findOpenWorkersForLead(agents.filter((a) => a.id !== target.id), target, lane.teamId, lane.laneId).some((w) => BUSY.has(String(w.status ?? "").toLowerCase()))) continue;
       if (lane.agents.some(({ a }) => (a.pendingPermissions?.length ?? 0) > 0 || a.requiresAttention === true)) continue;
