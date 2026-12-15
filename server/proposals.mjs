@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { updateJsonFileSync } from "./file-lock.mjs";
 import { laneArtifactDir } from "./lane-spec.mjs";
 
@@ -15,6 +15,8 @@ export const MAX_PROPOSALS_PER_LANE = 100;
 export const MAX_ITEMS_PER_PROPOSAL = 50;
 const VERSION_ID_RE = /^pv_[a-z0-9_-]{6,32}$/;
 const MAX_REFS = 50;
+const MAX_REF_LENGTH = 200;
+const UNREADABLE_MESSAGE = "Cannot read PROPOSALS.json";
 
 function fail(message, code = "PROPOSAL_INVALID", statusCode = 400) {
   throw Object.assign(new Error(message), { code, statusCode });
@@ -62,6 +64,7 @@ function refs(values) {
   for (const value of values) {
     if (typeof value !== "string" || !/^[^\s:]+:\S.*$/.test(value.trim())) fail("Expected a prefix:value ref");
     const ref = value.trim();
+    if (ref.length > MAX_REF_LENGTH) fail(`Each ref must be at most ${MAX_REF_LENGTH} characters`);
     if (ref.startsWith("version:")) checkVersion(ref.slice("version:".length));
     unique.add(ref);
   }
@@ -128,40 +131,46 @@ function checkDocument(doc, laneId) {
   checkRecords(doc.proposals, MAX_PROPOSALS_PER_LANE, checkProposal);
 }
 
-function proposalPath(teamId, laneId, rootDir, baseDir) {
-  const dir = laneArtifactDir(teamId, laneId, rootDir, baseDir);
-  const file = join(dir, "PROPOSALS.json");
+function proposalLocation(teamId, lane, rootDir, baseDir) {
+  const dir = laneArtifactDir(teamId, lane, rootDir, baseDir);
+  return { laneId: basename(dir), file: join(dir, "PROPOSALS.json") };
+}
+
+function checkArtifactPath(file) {
+  const dir = dirname(file);
   // Keep the artifact and its adjacent lock under the selected checkout.
   for (const path of [dirname(dirname(dir)), dirname(dir), dir, file]) {
     const stat = lstatSync(path, { throwIfNoEntry: false });
-    if (stat && !(path === file ? stat.isFile() : stat.isDirectory())) fail("Invalid proposal artifact path");
+    // Let the filesystem report non-directory parents to the API as storage errors.
+    if (stat?.isSymbolicLink() || (path === file && stat && !stat.isFile())) fail("Invalid proposal artifact path");
   }
-  return file;
 }
 
 function empty(laneId) {
   return { schemaVersion: PROPOSAL_SCHEMA_VERSION, laneId, updatedAt: "", proposals: [] };
 }
 
-export function readLaneProposals(teamId, laneId, rootDir, baseDir) {
+export function readLaneProposals(teamId, lane, rootDir, baseDir) {
+  const { laneId, file } = proposalLocation(teamId, lane, rootDir, baseDir);
   try {
-    const file = proposalPath(teamId, laneId, rootDir, baseDir);
+    checkArtifactPath(file);
     const doc = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
     checkDocument(doc, laneId);
     return doc;
   } catch (error) {
     if (error.code === "ENOENT") return empty(laneId);
-    return { ...empty(laneId), unreadable: true, error: error.message };
+    return { ...empty(laneId), unreadable: true, error: UNREADABLE_MESSAGE };
   }
 }
 
 // The helper parses under the lock, checks lock ownership and calls writeFileAtomic.
 // Distinguish failures loading the existing document from invalid incoming patches.
-function mutate(teamId, laneId, rootDir, baseDir, edit) {
+function mutate(teamId, lane, rootDir, baseDir, edit) {
+  const { laneId, file } = proposalLocation(teamId, lane, rootDir, baseDir);
   let loaded = false;
   let result;
   try {
-    const file = proposalPath(teamId, laneId, rootDir, baseDir);
+    checkArtifactPath(file);
     const doc = updateJsonFileSync(file, (data) => {
       checkDocument(data, laneId);
       loaded = true;
@@ -173,8 +182,10 @@ function mutate(teamId, laneId, rootDir, baseDir, edit) {
     }, { fallback: { ...empty(laneId), updatedAt: new Date().toISOString() } });
     return { ...result, doc };
   } catch (error) {
-    if (!loaded && (error instanceof SyntaxError || error.code === "PROPOSAL_INVALID" || error.syscall)) {
-      fail(`Cannot read PROPOSALS.json: ${error.message}`, "PROPOSALS_UNREADABLE", 409);
+    // readFileSync may report EISDIR from read(2) without a path. Preserve lock and OS errors for the API.
+    const directoryRead = error.code === "EISDIR" && (error.path === file || (!error.path && error.syscall === "read"));
+    if (!loaded && (error instanceof SyntaxError || error.code === "PROPOSAL_INVALID" || directoryRead)) {
+      fail(UNREADABLE_MESSAGE, "PROPOSALS_UNREADABLE", 409);
     }
     throw error;
   }

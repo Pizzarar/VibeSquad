@@ -1,11 +1,13 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { isServerSideFsError } from "../server/file-lock.mjs";
 import { laneArtifactDir } from "../server/lane-spec.mjs";
 import {
   readLaneProposals, upsertProposal, upsertComparison, upsertAssumption, upsertDissent,
@@ -58,6 +60,32 @@ test("missing store, explicit and generated ids, server fields, refs and lane is
   assert.deepEqual(db.read(), result.doc);
   assert.deepEqual(JSON.parse(readFileSync(join(db.base, "docs/lanes/design/PROPOSALS.json"), "utf8")), result.doc);
   assert.deepEqual(readLaneProposals("team", "other", db.root, db.base), { ...empty, laneId: "other" });
+});
+
+test("lane aliases share the canonical id on missing, saved and unreadable documents", () => {
+  const { root, base } = fixture();
+  for (const [alias, canonical] of [["", "vibesquad"], [" a/b ", "a-b"]]) {
+    const read = (lane) => readLaneProposals("team", lane, root, base);
+    assert.deepEqual(read(alias), { ...empty, laneId: canonical });
+    const { doc } = upsertProposal("team", alias, { id: "p", title: "Plan" }, agent, root, base);
+    assert.equal(doc.laneId, canonical);
+    assert.deepEqual(read(canonical), doc);
+    const edit = upsertAssumption("team", canonical, "p", assumption, agent, root, base);
+    assert.deepEqual(read(alias), edit.doc);
+    const file = join(base, "docs", "lanes", canonical, "PROPOSALS.json");
+    writeFileSync(file, "{");
+    assert.equal(read(alias).laneId, canonical);
+    assert.equal(read(alias).unreadable, true);
+  }
+});
+
+test("individual refs accept 200 characters and reject 201 without a revision bump", () => {
+  const db = fixture();
+  const ref = "plan:" + "a".repeat(195);
+  const { doc } = db.set({ id: "p", title: "Plan", refs: [ref] });
+  assert.deepEqual(doc.proposals[0].refs, [ref]);
+  assert.throws(() => db.set({ id: "p", refs: ["plan:ok", ref + "b"] }), invalid);
+  assert.deepEqual(db.read(), doc);
 });
 
 test("each create and partial update advances the parent revision and preserves nested identity", () => {
@@ -201,6 +229,44 @@ test("a directory in place of the file is unreadable", () => {
   mkdirSync(db.file, { recursive: true });
   assert.equal(db.read().unreadable, true);
   assert.throws(() => db.set({ title: "Plan" }), { code: "PROPOSALS_UNREADABLE", statusCode: 409 });
+});
+
+test("a blocked lane directory is a storage failure, not a corrupt document", () => {
+  const db = fixture();
+  const dir = dirname(db.file);
+  mkdirSync(dirname(dir), { recursive: true });
+  writeFileSync(dir, "blocked");
+  assert.throws(() => db.set({ title: "Plan" }), isServerSideFsError);
+  assert.equal(readFileSync(dir, "utf8"), "blocked");
+});
+
+test("lock directory errors retain syscall metadata for the API's 503 handler", () => {
+  const db = fixture();
+  const original = fs.mkdirSync;
+  const error = Object.assign(new Error("No space at " + dirname(db.file)), { syscall: "mkdir", code: "ENOSPC" });
+  fs.mkdirSync = (path, ...args) => {
+    if (path === dirname(db.file)) throw error;
+    return original(path, ...args);
+  };
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => db.set({ title: "Plan" }), (caught) => caught === error && isServerSideFsError(caught));
+  } finally {
+    fs.mkdirSync = original;
+    syncBuiltinESMExports();
+  }
+});
+
+test("unreadable messages never echo a path from invalid JSON", () => {
+  const db = fixture();
+  db.set({ title: "Plan" });
+  writeFileSync(db.file, db.file);
+  const result = db.read();
+  assert.equal(result.unreadable, true);
+  assert.equal(result.error, "Cannot read PROPOSALS.json");
+  assert.throws(() => db.set({ title: "New" }), {
+    code: "PROPOSALS_UNREADABLE", statusCode: 409, message: result.error,
+  });
 });
 
 test("concurrent writers preserve every assumption and revision", async () => {
