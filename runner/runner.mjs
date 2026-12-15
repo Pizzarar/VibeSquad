@@ -1114,7 +1114,7 @@ export class Runner {
           // after idle, before the same-agent retry arrives. Preserve its
           // session (or the undelivered first prompt if setup failed).
           const limit = entry.limit === 'confirmed-quota-exhausted' ? entry.limit : providerLimitKind(info?.error) ?? entry.limit;
-          if (limit === 'transient-rate-limit' && !entry.cancelled && !archiving && !info?.regionBlocked &&
+          if (limit === 'transient-rate-limit' && !entry.cancelled && !archiving && !info?.regionBlocked && !info?.modelUnavailable &&
               this.adapters[provider].canPark && (entry.sessionId || entry.setupText)) {
             if (!entry.limit) this.store.append(id, 'error', { message: info.error });
             this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: systemPrompt ?? null,

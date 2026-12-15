@@ -10,6 +10,8 @@ import { maskCommandSecrets } from '../mask-cmd.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
+import { migrateProviderModelId } from "../../server/model-ids.mjs";
+import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { localRouteOf, localRouteOpencodeConfig, resolveModelRequest, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
 import { physical, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
@@ -275,6 +277,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     allowsUnlistedModel: def?.allowsUnlistedModel,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
     start({ cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history }) {
+      if (resume) model = migrateProviderModelId(id, model);
       env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env, { cwd });
       // acp-mid-turn-drain-gate: the $SHELL gate judges each command the agent hands its shell (drain veto for every role when the
       // runner has a drain file, R6 for workers). Only on a runner-built env (agentEnv copy); `env` undefined = the inherited env.
@@ -447,6 +450,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // idea-442: opencode answers a prompt with "Internal error: Internal service failure" (upstream model API) and exits 1 with
         // empty stderr. Say why on the exit so the status is loud and the server can cap the provider briefly.
         // modelUnavailable: our own killTree of a session that could not start ends with code null, so it counts without a non-zero code.
+        if (!sessionReady && !modelUnavailable) {
+          modelUnavailable = [lastError, ...stderrTail].find(message => MODEL_UNAVAILABLE_RE.test(message ?? ''));
+          if (modelUnavailable) lastError = modelUnavailable;
+        }
         const why = !stopped && !cancelling && lastError && ((code !== 0 && code !== null) || modelUnavailable);
         // A model-unavailable start is this spawn's problem, not the provider's: `modelUnavailable` (never `upstream`) makes the backend fail this one spawn over without a provider cap.
         const failureFlags = REGION_BLOCKED_RE.test(lastError ?? '')

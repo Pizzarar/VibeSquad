@@ -1,3 +1,4 @@
+import { GEMINI_CHEAP_MODEL } from "../server/model-ids.mjs";
 import "./helpers/clean-env.mjs";
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -1386,4 +1387,49 @@ test('pickModel: effort is ignored by unbracketed families (gemini -medium, open
   assert.equal(pickModel('gemini-4-neon', gem), 'gemini-4-neon-medium');
   assert.equal(pickModel('deepseek/flash', [{ modelId: 'deepseek/flash' }], 'high'), 'deepseek/flash');
   assert.equal(pickModel('m', [{ modelId: 'm[low]' }, { modelId: 'm[medium]' }, { modelId: 'm[max]' }], 'max'), 'm[max]');
+});
+
+test('Antigravity resumes a stored retired Flash model on Hydrogen Low', async () => {
+  const provider = 'antigravity-cli';
+  const spawnImpl = fakeSpawn((m, child) => {
+    const reply = result => child.push({ jsonrpc: '2.0', id: m.id, result });
+    if (m.method === 'initialize') reply({ protocolVersion: 1, agentCapabilities: { loadSession: true } });
+    if (m.method === 'session/load') reply({
+      models: { currentModelId: 'gemini-4-neon-medium', availableModels: [{ modelId: GEMINI_CHEAP_MODEL }] },
+    });
+    if (m.method === 'session/set_model') reply({});
+    if (m.method === 'session/prompt') reply({ stopReason: 'end_turn' });
+  });
+  const runner = new Runner({ dir: tmp(), adapters: { [provider]: fakeAdapter(spawnImpl, provider) } });
+  const id = 'rn-retired-flash';
+  runner.store.append(id, 'created', { provider, model: 'gemini-3.8-flash-medium', cwd: '.', meta: {} });
+  runner.store.append(id, 'parked', { sessionId: 'stored-session' });
+  runner.send(id, 'continue');
+  await tick();
+  const calls = spawnImpl.last.written;
+  assert.equal(calls.find(m => m.method === 'session/load')?.params.sessionId, 'stored-session');
+  assert.equal(calls.find(m => m.method === 'session/set_model')?.params.modelId, GEMINI_CHEAP_MODEL);
+  assert.equal(runner.timeline(id).find(e => e.type === 'session')?.model, GEMINI_CHEAP_MODEL);
+  assert.ok(calls.some(m => m.method === 'session/prompt'));
+});
+
+test('ACP model unavailable on a clean CLI exit remains a spawn failure without a provider fault', async () => {
+  const provider = 'antigravity-cli';
+  const message = modelUnavailableMessage(provider, 'not-offered', ['gemini-4-neon-medium']);
+  const spawnImpl = fakeSpawn((m, child) => {
+    if (m.method !== 'initialize') return;
+    queueMicrotask(() => {
+      child.stderr.write(`${message}\n`);
+      child.emit('exit', 0, null);
+    });
+  });
+  const adapter = fakeAdapter(spawnImpl, provider);
+  const exit = new Promise(resolve => {
+    adapter.start({ cwd: '.', model: 'not-offered', emit() {}, onExit: resolve });
+  });
+  const info = await exit;
+  assert.equal(info.code, 0);
+  assert.equal(info.modelUnavailable, true);
+  assert.match(info.error, /model unavailable/);
+  assert.equal(providerFaultOf({ type: 'exit', error: info.error, upstream: true }), null);
 });

@@ -1,4 +1,5 @@
 import "./setup/hermetic.mjs";
+import { GEMINI_CHEAP_MODEL } from "../server/model-ids.mjs";
 import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -403,4 +404,21 @@ test("region-blocked primary fails over to a healthy model on the same runner", 
   assert.equal(refused.profile, null);
   assert.equal(refused.refusal.reason, "region-blocked");
   assert.match(refused.refusal.message, /region-blocked/);
+});
+
+test("legacy spawn migrates retired models and skips models absent from a known advertisement", () => {
+  const retired = { name: "Lead - Gemini", role: "lead", provider: "antigravity-cli", model: "gemini-3.8-flash-medium" };
+  const alternate = DEFAULT_PACK_PROFILES.find(p => p.name === "Lead - Claude");
+  const profiles = [retired, alternate];
+  const route = models => resolveProfileWithFailover(retired, profiles, [], {
+    advertisedModels: models === undefined ? {} : { "antigravity-cli": { models } },
+  });
+  for (const models of [undefined, [], [{ id: GEMINI_CHEAP_MODEL }]]) {
+    assert.equal(route(models).profile?.model, GEMINI_CHEAP_MODEL);
+    assert.equal(route(models).failedOver, false);
+  }
+  const missing = route([{ id: "gemini-unrelated" }]);
+  assert.equal(missing.profile?.provider, alternate.provider);
+  assert.equal(missing.failedOver, true);
+  assert.match(missing.reason, /model-unavailable/);
 });
