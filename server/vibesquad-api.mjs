@@ -57,6 +57,8 @@ import {
   stripBom,
 } from "./user-settings.mjs";
 import { getHostId } from "./host-id.mjs";
+import { diffSinceRead, markDocRead, readDocWatermark, validateDocTarget } from "./doc-reads.mjs";
+import { readLessons } from "./lessons.mjs";
 import { readLaneSpec } from "./lane-spec.mjs";
 import {
   OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals,
@@ -609,6 +611,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
     return new URL(url, "http://x").searchParams.get("refresh") === "1"; // bypasses the probe TTL: spawns the provider CLIs
   }
+  if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
   if (path === "/__vibesquad/decisions" || String(path).startsWith("/__vibesquad/decisions/")) return true; // @desk D2: owner-only feed (agent asks + owner answers)
@@ -1342,6 +1345,57 @@ export async function handleProposals(req, res, caller, rootDir, authAction) {
     }
     if (e?.status === 413) return sendJson(res, 400, { ok: false, error: "Proposal payload exceeds 128 KiB" });
     return sendCaughtError(req, res, e, "proposals", { rootDir });
+  }
+}
+
+async function handleDocDiff(req, res, caller, rootDir, mark) {
+  if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "Owner only" });
+  if (req.method !== (mark ? "POST" : "GET")) return sendJson(res, 405, { ok: false, error: "Method not allowed" });
+  try {
+    const input = mark ? await readBody(req) : Object.fromEntries(new URL(req.url, "http://x").searchParams);
+    const { lane, team = "", doc } = input ?? {};
+    if (typeof lane !== "string" || !lane.trim() || typeof team !== "string") {
+      return sendJson(res, 400, { ok: false, error: "Invalid team, lane or document" });
+    }
+    const hit = findLaneInRegistry(lane, loadTeamsRegistry(rootDir), team);
+    if (hit && team && !sameId(team, hit.team.id) && !sameId(team, hit.team.name)) {
+      return sendJson(res, 400, { ok: false, error: "Lane belongs to another Squad" });
+    }
+    // As on /proposals, owners can open documents before the lane is registered.
+    const teamId = hit?.team.id ?? (team || "vibesquad");
+    const laneId = hit?.lane.id ?? lane;
+    validateDocTarget(teamId, laneId, doc);
+    const result = { ok: true, teamId, laneId, doc };
+    let content;
+    if (doc === "brief") content = readBrainstormSummary(laneId, rootDir, { teamId }).content;
+    else if (doc === "spec") content = readLaneSpec(teamId, laneId, rootDir).content;
+    else {
+      content = readLaneProposals(teamId, laneId, rootDir);
+      if (content.unreadable) return sendJson(res, 409, { ok: false, error: content.error, code: "PROPOSALS_UNREADABLE" });
+    }
+    if (mark) {
+      const { readAt, contentHash, truncated } = markDocRead(teamId, laneId, doc, content);
+      return sendJson(res, 200, { ...result, readAt, contentHash, truncated });
+    }
+    const watermark = readDocWatermark(teamId, laneId, doc);
+    return sendJson(res, 200, { ...result, ...diffSinceRead(doc, content, watermark) });
+  } catch (e) {
+    return sendCaughtError(req, res, e, "doc-diff", { rootDir });
+  }
+}
+
+function handleLessons(req, res, caller, rootDir) {
+  if (caller.kind !== "owner" && (caller.kind !== "agent" || testerDeviceOf(req))) {
+    return sendJson(res, 403, { ok: false, error: "Forbidden" });
+  }
+  if (req.method !== "GET") return sendJson(res, 405, { ok: false, error: "Method not allowed" });
+  try {
+    const q = new URL(req.url, "http://x").searchParams;
+    const limit = q.has("limit") ? Number(q.get("limit")) : undefined;
+    const lessons = readLessons({ category: q.get("category"), query: q.get("query"), limit });
+    return sendFor(req, res, 200, { ok: true, lessons }, rootDir);
+  } catch (e) {
+    return sendCaughtError(req, res, e, "lessons", { rootDir });
   }
 }
 
@@ -3044,6 +3098,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (isApi && !owner && (write || isGatedRead(path, req.url))) {
       if (caller.kind !== "agent" && originRefusal(req)) return sendCrossSiteRefused(req, res); // X1-E4b L4 (never for an agent caller)
       if (caller.kind !== "agent") return sendJson(res, 403, { error: READ_ONLY_ERROR, readOnly: true });
+      if (req.method === "GET" && path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);
@@ -3059,6 +3114,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === VERSIONS_PATH || path.startsWith(VERSIONS_PATH + "/")) {
       return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
+    if (path === "/__vibesquad/doc-diff") return handleDocDiff(req, res, caller, rootDir, false);
+    if (path === "/__vibesquad/doc-diff/mark-read") return handleDocDiff(req, res, caller, rootDir, true);
+    if (path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);
