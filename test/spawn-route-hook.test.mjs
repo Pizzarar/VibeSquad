@@ -1331,6 +1331,29 @@ test("beforeAgentCreate stamps the studio work id and refuses workers at the cap
   }
 }));
 
+test("Implement keeps the caller's advertised Carbon model when Antigravity omits its default rung", withEnv(async ({ profilesPath }) => {
+  const provider = "antigravity-cli";
+  const model = "gemini-4-carbon";
+  saveRoles({ implement: { ...ROLE_TABLE.implement, providers: [provider, "codex"] } }, profilesPath);
+  const h = harness({ cappedProviders: {} });
+  try {
+    await probeModelLists({
+      refresh: true,
+      resolveImpl: command => ({ file: command, args: [] }),
+      execImpl: (_file, _args, _options, callback) => callback(null, `${model}\tCarbon\n`),
+    });
+    const defaults = await h.spawn({ provider }, { labels: LABELS("Implement") });
+    assert.deepEqual([defaults.config.provider, defaults.config.model], ["codex", "gpt-6.2-sol"]);
+    const caller = await h.spawn({ provider, model }, { labels: LABELS("Implement") });
+    assert.deepEqual([caller.config.provider, caller.config.model], [provider, model]);
+    const qualified = await h.spawn({ provider: `${provider}/${model}` }, { labels: LABELS("Implement") });
+    assert.deepEqual([qualified.config.provider, qualified.config.model], [provider, model]);
+  } finally {
+    clearModelProbeCache();
+    await h.stop();
+  }
+}));
+
 test("role routing skips a provider when its cached CLI list omits the rung", async t => {
   const provider = "antigravity-cli";
   t.after(clearModelProbeCache);

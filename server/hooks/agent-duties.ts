@@ -2756,7 +2756,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const derivedFields = String(reqLabels["vs.profile-derived"] ?? "").split(",").map((f) => f.trim());
         const callerSelection = splitProviderModel(provider, config.model);
         const rawCallerModel = derivedFields.includes("model") ? "" :
-          migrateProviderModelId(callerSelection.provider, String(config.model ?? "").trim());
+          migrateProviderModelId(callerSelection.provider, callerSelection.model);
         /** The name the caller asked for, before any failover relabel (the `legacy-name` metric + shadow check key on it). */
         const requestedProfileName = String(profileHint ?? "").trim();
 
@@ -2945,6 +2945,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               slots, modality: config.modality ?? reqLabels.modality,
               roles,
               explicitModel: rawCallerModel,
+              callerModel: rawCallerModel && !unavailableCallerModel && !isForeignModel(callerSelection.provider, rawCallerModel)
+                ? { provider: callerSelection.provider, model: rawCallerModel, effort: callerEffortRaw }
+                : undefined,
               override: routeOverride ?? (unavailableCallerModel ? { provider: callerSelection.provider, model: rawCallerModel } : null),
               // R1: an R0 implementer arm pick (spawn_worker stamps vs.arm) routes the role onto that arm's provider first.
               ...armRouteFor(requestedProfileName, reqLabels["vs.arm"]),

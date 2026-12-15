@@ -12,7 +12,7 @@ import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinator
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality } from "./provider-registry.mjs";
+import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -244,6 +244,7 @@ const REASON_ORDER = ["provider-disabled", "model-disabled", "model-unavailable"
  * @param {string}  input.role      role name ("Lead", "review") or a legacy profile name/alias ("Implement - Sonnet")
  * @param {string} [input.stakes]   tierA-security | tierA-invariant | normal | mechanical; missing/unknown = normal
  * @param {object} [input.explicit] caller-passed {provider, model, effort | thinkingOptionId, modeId}; each given field wins
+ * @param {{provider: string, model: string, effort?: string}} [input.callerModel] caller model on an unpinned role walk
  * @param {Iterable<string>|Record<string, boolean>} [input.caps] capped/over-quota providers (any alias)
  * @param {Set<string>} [input.disabled] disabled route ids, excluded even from the all-capped fallback
  * @param {string} [input.kind]     labels.kind (docs | audit | spike | pre-check = interruptible: the soft line never applies)
@@ -265,7 +266,7 @@ const REASON_ORDER = ["provider-disabled", "model-disabled", "model-unavailable"
  *   or "explicit-capped" (an explicit provider, or a model naming its own family, on a capped provider: the resolver
  *   only reports it; P5c lets the cap win for profile spawns, as agent-duties.ts does today).
  */
-export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, kind, explicit, caps, disabled = new Set(), softCaps, unknown, quota, slots, modality, writers = [], now = Date.now(), lookup, ladder, stakesLadder, directClaude = false, skipHostedPool, advertisedModels = cachedModelLists() } = {}, opts = {}) {
+export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, kind, explicit, callerModel, caps, disabled = new Set(), softCaps, unknown, quota, slots, modality, writers = [], now = Date.now(), lookup, ladder, stakesLadder, directClaude = false, skipHostedPool, advertisedModels = cachedModelLists() } = {}, opts = {}) {
   routingModes ??= readRoutingModes({ ...opts, profilesPath: profilesPath ?? opts.profilesPath });
   const ex = explicit && typeof explicit === "object" ? explicit : {};
   const exProvider = nonEmpty(ex.provider);
@@ -310,12 +311,28 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     .map(h => ({ ...h, model: migrateProviderModelId(h.provider, h.model) }));
   const tierForPool = pool => !legacy && !forced && tier === "top" && coordinator
     && pool === AGY_POOL.direct && !isOpusCoordinatorLane(lane) ? "mid" : tier;
+  const callerPool = callerModel && spawnFamily(callerModel.provider, callerModel.model);
   const choices = new Map();
   function choice(pool) {
     if (!choices.has(pool)) {
       const t = tierForPool(pool);
       const rung = rungs[pool]?.[t];
-      const pick = roleRungs(pool, t, found?.key, rung, { routingModes, writers, modality, now, lookup, selectModel: (model, effort) => select(pool, model, effort) })[0];
+      const options = { routingModes, writers, modality, now, lookup };
+      let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => select(pool, model, effort) })[0];
+      if (!pick && callerModel && pool === callerPool && !exProvider && !exModel) {
+        // Keep the pool in the role walk when only its default launch model is missing.
+        const defaultPick = roleRungs(pool, t, found?.key, rung, {
+          ...options, selectModel: (model, effort) => availableSpawnModel(pool, model, effort, {}),
+        })[0];
+        const effort = callerModel.effort || defaultPick?.effort;
+        const model = defaultPick && select(pool, callerModel.model, effort);
+        if (model && routingMode(pool, model, routingModes) !== "off" &&
+            sharedPoolAllows(pool, t, found?.key, model, rungs) &&
+            !writers.includes(familyOfProviderModel(pool, model))) {
+          const { row } = resolveRegisteredModel(pool, model, effort);
+          if (supportsRequestModality(row, modality)) pick = { model, effort, row };
+        }
+      }
       choices.set(pool, pick);
     }
     return choices.get(pool);
