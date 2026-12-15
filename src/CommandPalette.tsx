@@ -1,7 +1,7 @@
 import { dispatchAnswerBatch, type DecisionItem } from "./BoringDecisionDesk";
 import type { InboxCard } from "./types";
 import { formatObjectRef } from "./objectRef";
-import { routePaletteAsk, type PaletteTarget } from "./paletteRouting";
+import { resolvePaletteDestination, routePaletteAsk, type PaletteTarget } from "./paletteRouting";
 import { hubPinForSquad, isLive, isRemovedLane } from "./pins";
 import { sendMessage } from "./paseo";
 import { openDarkroom } from "./darkroomNavigation";
@@ -967,7 +967,7 @@ export function CommandPaletteHost(props: {
     });
     const decisionItems = decisions.map<PaletteItem>((d) => {
       const objectRef = formatObjectRef("decision", d.id);
-      return { id: objectRef, kind: "decision", label: d.ask, hint: `${d.id} · ${d.lane} · ${d.squadName ?? d.squad}`, objectRef, squadId: d.squad, laneId: d.lane, decisionId: d.id, recipientName: d.asker?.title ? cleanTitle(d.asker.title) : undefined };
+      return { id: objectRef, kind: "decision", label: d.ask, hint: `${d.id} · ${d.lane} · ${d.squadName ?? d.squad}`, objectRef, squadId: d.squad, laneId: d.lane, decisionId: d.id };
     });
     const ops = all.flatMap<PaletteItem>((m) => {
       const t = cleanTitle(m.agent.title) || m.agent.id.slice(0, 8);
@@ -1127,12 +1127,26 @@ export function CommandPaletteHost(props: {
     input.current?.focus();
   };
 
+  const boundRouting = useMemo(() => {
+    if (!bound) return null;
+    const card = bound.cardId ? cards.find((item) => item.id === bound.cardId) : undefined;
+    if (bound.kind === "card" && !card) return null;
+    const decision = bound.decisionId ? decisions.find((item) => item.id === bound.decisionId) : undefined;
+    if (bound.kind === "decision" && !decision) return null;
+    const target = {
+      ...bound,
+      squadId: card?.teamId ?? bound.squadId,
+      laneId: card?.laneId ?? bound.laneId,
+      recipientName: decision?.asker?.live ? cleanTitle(decision.asker.title) : undefined,
+    };
+    const recipients = paletteRecipients(props.views, props.members);
+    return { target, recipients, destination: resolvePaletteDestination(target, recipients) };
+  }, [bound, cards, decisions, props.views, props.members]);
+  const recipientPreview = boundRouting?.destination?.recipientName;
+
   const submitAsk = async () => {
     if (!bound || pending.current || !q.trim()) return;
-    const recipients = paletteRecipients(props.views, props.members);
-    const card = bound.cardId ? cards.find((item) => item.id === bound.cardId) : undefined;
-    const target = card ? { ...bound, squadId: card.teamId, laneId: card.laneId } : bound;
-    const route = bound.kind === "card" && !card ? null : routePaletteAsk(target, q, recipients);
+    const route = boundRouting && routePaletteAsk(boundRouting.target, q, boundRouting.recipients);
     if (!route) {
       setFeedback({ error: true, text: "No live recipient for this object." });
       return;
@@ -1150,7 +1164,7 @@ export function CommandPaletteHost(props: {
         if (result?.status !== "delivered" || result.already) {
           throw new Error(result?.error ?? response.error ?? "This decision is no longer open.");
         }
-        if (result.target) recipient = recipients.agents.get(result.target)?.name ?? recipient;
+        if (result.target) recipient = boundRouting?.recipients.agents.get(result.target)?.name ?? recipient;
       }
       if (session.current === openSession) {
         setQ("");
@@ -1219,6 +1233,7 @@ export function CommandPaletteHost(props: {
             <div className="boring-palette-input">
               {bound && (
                 <span className="boring-palette-chip" title={bound.label}>
+                  <span className="boring-palette-chip-kind">{bound.kind === "team" ? "project" : bound.kind} ·</span>
                   <span>{bound.label}</span>
                   <button type="button" aria-label="Remove selected object" disabled={sending} onClick={unbind}>×</button>
                 </span>
@@ -1244,7 +1259,7 @@ export function CommandPaletteHost(props: {
                     if (e.key === "Enter") {
                       e.preventDefault();
                       if (q.trim()) void submitAsk();
-                      else if (!e.repeat) run(bound);
+                      else if (!feedback && !e.repeat) run(bound);
                     }
                     return;
                   }
@@ -1264,11 +1279,12 @@ export function CommandPaletteHost(props: {
             </div>
             {bound && (
               <div className="boring-palette-footer">
-                <span className="boring-palette-toast" role={feedback?.error ? "alert" : "status"} data-error={feedback?.error || undefined}>
-                  {feedback?.text ?? (sending ? "Sending…" : "")}
+                <span className={feedback ? "boring-palette-toast" : "boring-palette-preview"} role={feedback?.error ? "alert" : "status"} data-error={feedback?.error || undefined}>
+                  {feedback?.text ?? (sending ? "Sending…" : recipientPreview ? `→ ${recipientPreview}` : "No live recipient — jump only")}
                 </span>
                 <button type="button" disabled={sending} onClick={() => run(bound)}>
                   {bound.kind === "decision" ? "Open Decision Desk" : `Jump to ${bound.kind === "team" ? "project" : bound.kind}`}
+                  {!feedback && !sending && !q.trim() && <kbd aria-hidden="true">Enter</kbd>}
                 </button>
               </div>
             )}
@@ -1276,13 +1292,16 @@ export function CommandPaletteHost(props: {
               {shown.length === 0 && <div className="cmd-empty muted">No matches</div>}
               {shown.map((it, i) => (
                 <button key={it.id} className={`cmd-item ${i === sel ? "on" : ""}`} data-testid="command-palette-item" onMouseEnter={() => setSel(i)} onClick={() => pick(it)}>
-                  <span className="cmd-kind">{it.kind}</span> <b>{it.label}</b>
-                  {it.hint && (
-                    <span className="muted small">
-                      {" "}
-                      · {it.hint}{it.kind === "agent" && <> · <Ago iso={it.ts} /></>}
-                    </span>
-                  )}
+                  <span>
+                    <span className="cmd-kind">{it.kind}</span> <b>{it.label}</b>
+                    {it.hint && (
+                      <span className="muted small">
+                        {" "}
+                        · {it.hint}{it.kind === "agent" && <> · <Ago iso={it.ts} /></>}
+                      </span>
+                    )}
+                  </span>
+                  {i === sel && <span className="cmd-key-hint">{it.objectRef ? "Enter / Tab to ask" : "Enter to run"}</span>}
                 </button>
               ))}
               {win.hidden > 0 && (

@@ -3810,6 +3810,7 @@ html, body, #root { overflow-x: hidden; }
   background: var(--panel);
 }
 .boring-palette-chip > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.boring-palette-chip > .boring-palette-chip-kind { flex: none; color: var(--muted); font-size: 0.85em; }
 .boring-palette-chip > button, .boring-palette-footer > button {
   border: 0;
   border-radius: 4px;
@@ -3830,11 +3831,13 @@ html, body, #root { overflow-x: hidden; }
   padding: 8px 14px;
 }
 .boring-palette-footer > button { flex: none; }
-.boring-palette-toast { overflow-wrap: anywhere; }
+.boring-palette-footer kbd { margin-left: 8px; color: var(--muted); font-size: 0.8em; }
+.boring-palette-preview, .boring-palette-toast { overflow-wrap: anywhere; }
 .boring-palette-toast[data-error] { color: var(--amber); }
 
 .cmd-list { overflow-y: auto; display: flex; flex-direction: column; }
-.cmd-item { text-align: left; background: transparent; border: 0; color: inherit; padding: 7px 14px; font: inherit; cursor: pointer; }
+.cmd-item { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; text-align: left; background: transparent; border: 0; color: inherit; padding: 7px 14px; font: inherit; cursor: pointer; }
+.cmd-key-hint { flex: none; color: var(--muted); font-size: 11px; }
 .cmd-item.on, .cmd-item:hover { background: var(--cyan-dim, color-mix(in srgb, var(--cyan) 15%, transparent)); }
 .cmd-show-all { color: var(--muted, inherit); border-top: 1px solid var(--line, rgba(128, 128, 128, 0.25)); }
 .cmd-kind { display: inline-block; min-width: 46px; font-size: 10px; text-transform: uppercase; opacity: 0.6; }
@@ -5557,8 +5560,8 @@ button.sq-floor-char:focus-visible { outline: none !important; box-shadow: none 
 
 /* U2 review fixes: update-banner buttons keep a visible face; keyboard focus ring replaces the removed glows */
 .update-available-banner .btn:not(.ghost):not(:disabled) { background: var(--face-hi) !important; border-color: var(--shadow-hard) !important; color: var(--text) !important; }
-:is(button, a, input, select, textarea, summary, [tabindex]):focus-visible,
-.pin-tile:focus-visible, .boring-palette-input > input:focus-visible, .find-files-bar > input:focus-visible {
+:is(button, a, input, select, textarea, summary, [tabindex]):focus-visible:not(:where(html[data-vibe="boring"] .boring-palette-input > input)),
+.pin-tile:focus-visible, .find-files-bar > input:focus-visible {
   outline: 2px solid var(--violet) !important;
   outline-offset: 1px;
   box-shadow: var(--bevel-in);

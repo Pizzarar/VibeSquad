@@ -11,7 +11,7 @@ const artifacts = join(homedir(), ".cache", "vs-test-tmp", "desk-r1-palette");
 const squadId = "garden";
 const laneId = "catalog";
 const buddyId = "rn-catalog-buddy";
-const teams = { teams: [{ id: squadId, name: "Garden", color: "#2d7562", paths: ["Garden"], lanes: [{ id: laneId, name: "Seed Catalog" }] }] };
+const teams = { teams: [{ id: squadId, name: "Garden", color: "#2d7562", paths: ["Garden"], lanes: [{ id: laneId, name: "Seed Catalog" }, { id: "irrigation", name: "Irrigation" }] }] };
 const now = new Date().toISOString();
 const buddy = { id: buddyId, title: "Catalog Buddy", provider: "claude", status: "idle", labels: { team: squadId, lane: laneId, role: "brainstorm" }, cwd: "/projects/garden", createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false };
 
@@ -64,18 +64,32 @@ test("Normal Ctrl+K binds a lane and sends once in dark and light", { timeout: 1
       const input = palette.getByTestId("command-palette-input");
       const chip = palette.locator(".boring-palette-chip");
       const toast = palette.getByRole("status");
+      await palette.locator(".cmd-item.on").getByText("Enter to run", { exact: true }).waitFor();
+      await input.fill("Irrigation");
+      await palette.getByRole("button", { name: /^lane Irrigation/ }).click();
+      await toast.getByText("No live recipient — jump only", { exact: true }).waitFor();
+      await input.press("Backspace");
       // The fixture's live Buddy arriving in the roster is independent of the lane registry.
       await input.fill("Catalog Buddy");
       await palette.getByRole("button", { name: /^agent Catalog Buddy/ }).waitFor();
       await input.fill("Seed Catalog");
       await palette.getByRole("button", { name: /^lane Seed Catalog/ }).waitFor();
+      await palette.locator(".cmd-item.on").getByText("Enter / Tab to ask", { exact: true }).waitFor();
       await input.press("Enter");
       await chip.getByText("Seed Catalog", { exact: true }).waitFor();
+      await chip.getByText("lane ·", { exact: true }).waitFor();
+      await toast.getByText("→ Catalog Buddy", { exact: true }).waitFor();
+      await palette.getByRole("button", { name: "Jump to lane" }).getByText("Enter", { exact: true }).waitFor();
+      assert.equal(await input.evaluate((node) => getComputedStyle(node).outlineStyle), "none");
+      assert.equal(await palette.evaluate((node) => getComputedStyle(node).borderImageSource), "none");
+      await page.screenshot({ path: join(artifacts, `palette-${theme}.png`), animations: "disabled" });
       await input.fill("What needs review?");
       await input.press("Enter");
       await toast.getByText("Sent to Catalog Buddy", { exact: true }).waitFor();
+      await input.press("Enter");
+      assert.ok(await palette.isVisible());
+      assert.equal(await toast.innerText(), "Sent to Catalog Buddy");
       assert.deepEqual(sends, [{ text: "What needs review?" }]);
-      await page.screenshot({ path: join(artifacts, `palette-${theme}.png`), animations: "disabled" });
 
       if (theme === "dark") {
         await input.press("Backspace");
@@ -97,7 +111,10 @@ test("Normal Ctrl+K binds a lane and sends once in dark and light", { timeout: 1
         await input.press("Backspace");
 
         await input.fill("ny-1");
-        await palette.getByTestId("command-palette-item").filter({ hasText: "Sort the catalog?" }).click();
+        const decision = palette.getByTestId("command-palette-item").filter({ hasText: "Sort the catalog?" });
+        assert.equal(await decision.locator(".cmd-kind").evaluate((node) => getComputedStyle(node).minWidth), "64px");
+        await decision.click();
+        await toast.getByText("→ Catalog Buddy", { exact: true }).waitFor();
         await input.fill("Sort by season.");
         await input.press("Enter");
         await toast.getByText("Sent to Catalog Buddy", { exact: true }).waitFor();
