@@ -197,6 +197,7 @@ function RoundCard({ round, number, current, thinking, openSeat, onSeat }: {
 
 function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => void }) {
   const [room, setRoom] = useState<Room | null>(null);
+  const roomGen = useRef(0);
   const [seats, setSeats] = useState<TraySeat[]>([]);
   const [seatsError, setSeatsError] = useState("");
   const [error, setError] = useState("");
@@ -220,7 +221,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const lock = useRef(false);
   const latest = room?.rounds.at(-1);
   const running = latest?.status === "running";
-  const poll = running || pitching;
+  const poll = running;
 
   useEffect(() => {
     const abort = new AbortController();
@@ -231,32 +232,36 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
 
   useEffect(() => {
     const abort = new AbortController();
-    conference.get(id, abort.signal).then(({ room }) => setRoom(room))
-      .catch(error => { if (!abort.signal.aborted) setError(errorText(error)); });
+    const gen = roomGen.current;
+    conference.get(id, abort.signal).then(({ room }) => {
+      if (!abort.signal.aborted && gen === roomGen.current) setRoom(room);
+    }).catch(error => {
+      if (!abort.signal.aborted && gen === roomGen.current) setError(errorText(error));
+    });
     return () => abort.abort();
   }, [id]);
 
-  // Restart when pitching ends to discard GETs started before the pitch was accepted.
   useEffect(() => {
     if (!poll) return;
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     async function refresh() {
+      const gen = roomGen.current;
       try {
         const { room } = await conference.get(id, abort.signal);
-        if (!abort.signal.aborted) {
+        if (!abort.signal.aborted && gen === roomGen.current) {
           setRoom(room);
           setError("");
         }
       } catch (error) {
-        if (!abort.signal.aborted) setError(errorText(error));
+        if (!abort.signal.aborted && gen === roomGen.current) setError(errorText(error));
       } finally {
         if (!abort.signal.aborted) timer = setTimeout(refresh, 400);
       }
     }
     void refresh();
     return () => { abort.abort(); clearTimeout(timer); };
-  }, [id, poll, pitching]);
+  }, [id, poll]);
 
   function scrollToLatest() {
     const chat = relay.current;
@@ -336,6 +341,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     if (patch.slate !== undefined) setSlateError("");
     try {
       const { room } = await conference.edit(id, patch);
+      roomGen.current += 1;
       setRoom(room);
       if (patch.title !== undefined || patch.archived) onEdit(room);
       if (patch.slate !== undefined) setSlateDraft(null);
@@ -358,6 +364,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     setMessage("");
     try {
       const { room } = await conference.pitch(id, message.trim());
+      roomGen.current += 1;
       setRoom(room);
     } catch (error) {
       setMessage(message);
@@ -369,8 +376,11 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   async function stop() {
     setStopping(true);
     setError("");
-    try { await conference.stop(id); }
-    catch (error) { setError(errorText(error)); }
+    try {
+      const { room } = await conference.stop(id);
+      roomGen.current += 1;
+      setRoom(room);
+    } catch (error) { setError(errorText(error)); }
     finally { setStopping(false); }
   }
 

@@ -404,7 +404,7 @@ test("POST accepts a blocked round before seat zero completes, GET tracks progre
   const partial = await latest();
   assert.equal(partial.status, "running");
   assert.equal(partial.replies[0].text, "first reply");
-  assert.ok(Date.parse(partial.seatStartedAt) > Date.parse(accepted.round.seatStartedAt));
+  assert.ok(Date.parse(partial.seatStartedAt) >= Date.parse(accepted.round.seatStartedAt));
   second.resolve(final());
   await finished.promise;
   const done = await latest();

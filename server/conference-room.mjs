@@ -241,20 +241,26 @@ export function createConferenceRoom(opts = {}) {
   async function startRound(id, input) {
     const owner = required(input.message ?? input.owner, "message", MAX_MESSAGE_CHARS, { trim: false });
     const roundId = randomUUID();
-    const room = await write(rooms => {
-      const current = roomById(rooms, id);
-      if (running(current)) throw new RoomError(409, "round in progress");
-      current.lineup = validateLineup(current.lineup, opts.capOpts);
-      const ts = timestamp();
-      current.rounds.push({
-        roundId, ts, seatStartedAt: ts, owner, status: "running", replies: [],
-        slateAfter: current.slate, slateParseOk: false,
-      });
-      current.rounds = current.rounds.slice(-CONFERENCE_ROUNDS_KEEP);
-      return current;
-    });
     const controller = new AbortController();
     controllers.set(roundId, controller);
+    let room;
+    try {
+      room = await write(rooms => {
+        const current = roomById(rooms, id);
+        if (running(current)) throw new RoomError(409, "round in progress");
+        current.lineup = validateLineup(current.lineup, opts.capOpts);
+        const ts = timestamp();
+        current.rounds.push({
+          roundId, ts, seatStartedAt: ts, owner, status: "running", replies: [],
+          slateAfter: current.slate, slateParseOk: false,
+        });
+        current.rounds = current.rounds.slice(-CONFERENCE_ROUNDS_KEEP);
+        return current;
+      });
+    } catch (error) {
+      controllers.delete(roundId);
+      throw error;
+    }
     const done = relay(room, controller);
     // HTTP callers detach here. Observe even a failure to persist the stop.
     done.catch(error => console.warn("conference relay cleanup failed", error));
