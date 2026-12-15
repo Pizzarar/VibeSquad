@@ -1570,7 +1570,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
                 </button>
               ) : (
                 <button type="button" className={`boring-switch-pill ${panes.split ? "on" : ""}`} data-testid="boring-split-toggle" aria-label={panes.split ? "Unsplit" : "Split"} aria-pressed={panes.split} title="Split the chat into two panes (Shift+click an agent to open it on the right)" onClick={() => { if (!panes.split && !panes.leftActiveId && agent) openAgent(agent.id); if (panes.split) collapseSplit("active"); else toggleSplit(); }}>
-                  <span aria-hidden="true">◫</span><span className="boring-action-label">{panes.split ? "Unsplit" : "Split"}</span>
+                  <span className="boring-split-text"><span aria-hidden="true">◫</span><span className="boring-split-space">{" "}</span><span className="boring-action-label">{panes.split ? "Unsplit" : "Split"}</span></span>
                 </button>
               )
             )}
