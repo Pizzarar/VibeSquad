@@ -11,7 +11,7 @@ import { DECISION_REF_PREFIX, logItemId } from '../server/decisions.mjs';
 import { isNeedsYouType } from '../server/needs-you-fields.mjs';
 import { readInboxCards } from '../server/inbox.mjs';
 import { buildPlanScores, readUsageLedger, usageTestHooks } from '../server/providers-catalog.mjs';
-import { createCommsLabeler, evaluateFixture, labelComms, summarizeLabels } from './comms-labeler.mjs';
+import { createCommsLabeler, excerptPreviousAgentText, evaluateFixture, labelComms, summarizeLabels } from './comms-labeler.mjs';
 
 const MINUTE = 60_000;
 // The runner started marking authenticated owner inputs at this point.
@@ -193,7 +193,7 @@ export function readComms(dir, window, { includeOutputs = false } = {}) {
         }
         if (includeOutputs) nextReply = { text: '', calls: [] };
         inputs.push({ ...identity, ts: e.ts, provider, model, agentId: run.id, seq: e.seq,
-          text: e.text, prevAgentText: prev?.text.trim().slice(-1500), regex: result, ...(nextReply && { nextReply }) });
+          text: e.text, prevAgentText: prev ? excerptPreviousAgentText(prev.text) : undefined, regex: result, ...(nextReply && { nextReply }) });
       }
       priorQuestion = question;
       lastInputTs = e.ts;

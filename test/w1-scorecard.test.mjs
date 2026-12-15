@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { parseTrustArgs } from '../scripts/audit-trust.mjs';
+import { COMMS_PROMPT_VERSION } from '../scripts/comms-labeler.mjs';
 import { logItemId } from '../server/decisions.mjs';
 import { auditW1Scorecard, computeW1Scorecard, formatW1Scorecard } from '../scripts/w1-scorecard.mjs';
 
@@ -19,14 +20,14 @@ const handoff = (offset = 0, fields) => row(offset, { type: 'handoff', plan, ...
 const owner = (offset, bucket, sub, text = 'sample', fields) =>
   row(offset, { agent: 'rn-example', agentId: 'rn-example', bucket, sub, text, ...fields });
 
-test('deduplicates normalized plan paths per lane and matches lifecycle evidence inside the window', () => {
+test('deduplicates normalized plan paths and matches lifecycle evidence inside the window', () => {
   const report = computeW1Scorecard({
     window,
     logs: [
       handoff(-1, { plan: 'docs/PLAN_OLD.md' }),
       handoff(0, { plan: undefined, text: 'buddy -> lead docs/PLAN_SAMPLE.md', branch: 'sample-v1' }),
       handoff(1, { plan: undefined, text: 'plan=./docs\\drafts\\..\\PLAN_SAMPLE.md' }),
-      handoff(2, { lane: 'other' }),
+      handoff(2, { lane: 'other', plan: 'docs/PLAN_OTHER.md' }),
       handoff(3, { plan: 'roadmap/second.md' }),
       handoff(2880, { plan: 'docs/PLAN_LATE.md' }),
       row(4, { type: 'done', plan, text: 'FAIL; previous PASS was superseded' }),
@@ -44,7 +45,7 @@ test('deduplicates normalized plan paths per lane and matches lifecycle evidence
   assert.equal(report.donePassShare, 2 / 3);
   assert.equal(report.pushedCount, 1);
   assert.equal(report.pushedShare, 1 / 3);
-  assert.deepEqual(report.unfinished, [{ plan, lane: 'other', ageMs: window.until - at(2), lastState: 'handoff' }]);
+  assert.deepEqual(report.unfinished, [{ plan: 'docs/PLAN_OTHER.md', lane: 'other', ageMs: window.until - at(2), lastState: 'handoff' }]);
   assert.deepEqual(report.plans.map((p) => [p.status, p.handoffAt, p.doneAt, p.pushedAt]), [
     ['pushed', at(0), at(6), at(7)], ['unfinished', at(2), null, null], ['done', at(3), at(8), null],
   ]);
@@ -55,7 +56,7 @@ test('counts rescues and steering separately with time bounds and redacted evide
   const report = computeW1Scorecard({
     window,
     logs: [
-      handoff(20), handoff(20, { lane: 'elsewhere' }),
+      handoff(20), handoff(20, { lane: 'elsewhere', plan: 'docs/PLAN_OTHER.md' }),
       row(200, { type: 'blocker' }),
       row(245, { type: 'decision', text: 'Recovered' }),
       row(310, { type: 'done', plan, pass: true }),
@@ -195,7 +196,7 @@ test('a Hub push with a conflicting SHA and branch leaves a passed plan unpushed
     logs: [
       handoff(0, { branch: 'sample-v1' }),
       row(1, { type: 'done', plan, text: 'PASS aaaaaaa' }),
-      row(2, { type: 'decision', lane: 'hub', text: 'Pushed @test-lane branch=sample-v2 bbbbbbb' }),
+      row(2, { type: 'decision', lane: 'hub', text: 'Pushed @test-lane branch=sample-v1 bbbbbbb' }),
     ],
   });
   assert.equal(report.donePassCount, 1);
@@ -281,7 +282,7 @@ test('audits Hub routing, squad-level rescues, boot logs, and resumable Haiku ba
   const cachePath = path.join(home, 'trust', 'labels.jsonl');
   const clarify = { bucket: 'presentation', sub: 'clarify', confidence: 1 };
   lines('trust/labels.jsonl', [{
-    agentId: 'rn-f00000000001', seq: 3, model: 'claude-haiku-5-5', label: clarify, usage: { tokens: 1, usd: 0 },
+    agentId: 'rn-f00000000001', seq: 3, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION, label: clarify, usage: { tokens: 1, usd: 0 },
   }]);
   const options = parseTrustArgs(['--backfill', '--since', '2026-12-01', '--until', '2026-12-02', '--json']);
   assert.equal(options.json, true);
@@ -367,8 +368,8 @@ test('W2 calculates every friction row and counts Desk answers to avoidable asks
     merges: [{ squad, lane, sha: '12345abc', mergedAtMs: at(28) }],
     frictionSources: {
       agents: [
-        { squad, lane, ts: at(62), stoppedAt: at(64), plan, costUsd: 2 },
-        { squad, lane, ts: at(70), stoppedAt: at(80), plan, costUsd: 4 },
+        { squad, lane, ts: at(62), stoppedAt: at(64), completedTurns: 0, costUsd: 2 },
+        { squad, lane, ts: at(65), stoppedAt: at(68), completedTurns: 1, costUsd: 4 },
         { squad, lane: 'research', ts: at(70), explore: true, costUsd: 3 },
       ],
       fixOffers: 4,
@@ -440,4 +441,125 @@ test('W2 backfills a real Desk id and reuses its model label for the offline res
   assert.deepEqual(offline.friction.actualCost.subscriptions, { claude: 25 });
   assert.equal(offline.friction.genuineVsAvoidableNeedsYou.haiku, 1);
   assert.equal(offline.plans[0].rescues[0].kind, 'avoidable-needs-you');
+});
+
+test('a Hub push names multiple plans and overrides different worker SHAs', () => {
+  const backstage = 'docs/PLAN_DESK_BACKSTAGE.md';
+  const pitch = 'docs/PLAN_DESK_PITCH.md';
+  const report = computeW1Scorecard({ window, logs: [
+    handoff(0, { plan: backstage }),
+    handoff(1, { plan: pitch }),
+    row(2, { type: 'done', plan: backstage, text: 'PASS aaaaaaa' }),
+    row(3, { type: 'done', plan: pitch, text: 'PASS bbbbbbb' }),
+    row(4, { type: 'decision', lane: 'hub',
+      text: 'Pushed @desk desk-merge-1213 ccccccc (docs/PLAN_DESK_BACKSTAGE.md + PLAN_DESK_PITCH)' }),
+  ] });
+  assert.deepEqual(report.plans.map(({ pushedAt }) => pushedAt), [at(4), at(4)]);
+  assert.deepEqual(report.namedPushCoverage, { decisions: 1, plans: 2, pushed: 2 });
+});
+
+test('matches a Hub push by idea from handoffs or decisions before considering SHAs', () => {
+  const second = 'docs/PLAN_SECOND.md';
+  const report = computeW1Scorecard({ window, logs: [
+    handoff(0, { text: 'buddy -> lead idea-1234' }),
+    handoff(1, { plan: second }),
+    row(2, { type: 'decision', text: 'Start PLAN_SECOND (idea-5678)' }),
+    row(3, { type: 'done', plan, text: 'PASS aaaaaaa' }),
+    row(4, { type: 'done', plan: second, text: 'PASS bbbbbbb' }),
+    row(5, { type: 'decision', lane: 'hub', text: 'Pushed @test-lane PLAN_DIFFERENT idea-9999' }),
+    row(6, { type: 'decision', lane: 'hub', text: 'Pushed @test-lane idea-9999' }),
+    row(7, { type: 'decision', lane: 'hub', text: 'Pushed @test-lane idea-1234 bbbbbbb' }),
+    row(8, { type: 'decision', lane: 'hub', text: 'Pushed @test-lane idea-5678 ccccccc' }),
+  ] });
+  assert.deepEqual(report.plans.map(({ pushedAt }) => pushedAt), [at(7), at(8)]);
+});
+
+test('an unnamed Hub push requires unambiguous recent activity on its lane', () => {
+  const report = computeW1Scorecard({ window, logs: [
+    handoff(),
+    row(1, { type: 'done', plan, text: 'PASS aaaaaaa' }),
+    row(2, { type: 'decision', lane: 'hub', text: 'Pushed @test-lane bbbbbbb' }),
+    row(33, { type: 'decision', lane: 'hub', text: 'Pushed @test-lane' }),
+    row(40, { type: 'done', plan, text: 'PASS aaaaaaa' }),
+    row(41, { type: 'decision', lane: 'hub', text: 'Pushed @test-lane' }),
+  ] });
+  assert.equal(report.plans[0].pushedAt, at(41));
+  const handoffOnly = computeW1Scorecard({ window, logs: [
+    handoff(), row(1, { type: 'decision', lane: 'hub', text: 'Pushed @test-lane' }),
+  ] });
+  assert.equal(handoffOnly.plans[0].pushedAt, at(1));
+});
+
+test('merges Darkroom handoffs and lifecycle timestamps from multiple lanes', () => {
+  const darkroom = 'docs/PLAN_DARKROOM.md';
+  const report = computeW1Scorecard({ window, logs: [
+    handoff(0, { plan: darkroom, lane: 'lighttable' }),
+    handoff(1, { plan: './docs/plan_darkroom.md', lane: 'art-direction' }),
+    row(2, { type: 'done', plan: darkroom, lane: 'art-direction', text: 'PASS aaaaaaa' }),
+    row(3, { type: 'decision', lane: 'hub', text: 'Pushed @lighttable PLAN_DARKROOM bbbbbbb' }),
+  ] });
+  assert.equal(report.startingCohort, 1);
+  const [entry] = report.plans;
+  assert.deepEqual([entry.plan, entry.lane, entry.handoffAt, entry.doneAt, entry.pushedAt],
+    [darkroom, 'lighttable', at(0), at(2), at(3)]);
+});
+
+test('new work and solicited choices do not count as stall unblocks', () => {
+  const report = computeW1Scorecard({ window, logs: [
+    handoff(),
+    row(1, { type: 'blocker', text: 'Waiting on reviewer' }),
+    row(10, { type: 'decision', text: 'Review returned' }),
+  ], inputs: [
+    owner(2, 'other', 'directive', 'Full audit of Claude/Gemini-centric places'),
+    owner(3, 'other', 'new-idea', 'New idea: build a prototype'),
+    owner(4, 'perspective', 'new-angle', 'How do we have so much waste?'),
+    owner(5, 'other', 'approval', 'x5 of their x20'),
+    owner(6, 'other', null, 'I found the missing review report'),
+  ] });
+  assert.equal(report.plans[0].steeringCount, 4);
+  assert.deepEqual(report.plans[0].rescues.map(({ kind, ts }) => [kind, ts]), [['stall-unblock', at(6)]]);
+});
+
+test('charges an unlabeled agent to one active plan and respects delivery boundaries', () => {
+  const second = 'docs/PLAN_SECOND.md';
+  const report = computeW1Scorecard({ window, logs: [
+    handoff(1), handoff(3, { plan: second }),
+    row(4, { type: 'done', plan: second, pass: true }),
+    row(5, { type: 'done', plan, pass: true }),
+    row(6, { type: 'decision', lane: 'hub', text: 'Pushed @test-lane PLAN_SECOND' }),
+  ], frictionSources: { agents: [
+    row(0, { costUsd: 100 }),
+    row(1, { costUsd: 2 }),
+    row(4, { costUsd: 104, turnCosts: [{ ts: at(5), usd: 4 }, { ts: at(7), usd: 100 }] }),
+    row(6, { costUsd: 2 }),
+    row(7, { costUsd: 100 }),
+  ] } });
+  assert.deepEqual(report.friction.deliveryTimeCostPerPlan.cost, { medianUsd: 4, meanUsd: 4, n: 2 });
+});
+
+test('reads early interruptions from runner history and excludes short completed dispatches', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.homedir(), '.cache', 'vs-test-tmp', 'w2-dispatch-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const write = (name, events) => {
+    const file = path.join(home, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, events.map(JSON.stringify).join('\n'));
+  };
+  const transcript = (id, spawned, ...events) => write('runner/agents/' + id + '.jsonl', [
+    row(spawned, { type: 'created', meta: { team: squad, lane } }), ...events,
+  ]);
+  transcript('rn-000000000001', 0, row(1, { type: 'input', owner: true, seq: 1, text: 'Check this workflow' }));
+  transcript('rn-000000000002', 2, row(3, { type: 'turn_done', stopReason: 'end_turn' }), row(4, { type: 'archive' }));
+  transcript('rn-000000000003', 2, row(3, { type: 'turn_done', stopReason: 'cancelled' }));
+  transcript('rn-000000000004', 2, row(3, { type: 'error', message: 'Runner failed' }));
+  transcript('rn-000000000005', 2, row(3, { type: 'error', message: 'Runner failed' }));
+  transcript('rn-000000000006', 2, row(3, { type: 'status', status: 'idle' }));
+  transcript('rn-000000000007', 2, row(12, { type: 'cancel' }));
+  transcript('rn-000000000008', 11, row(12, { type: 'cancel' }));
+  transcript('rn-000000000009', 2, row(3, { type: 'status', status: 'cancelled' }));
+  write('teams/' + squad + '/log.jsonl', [
+    row(3, { type: 'done', agent: 'rn-000000000005', text: 'FAIL: reported the error' }),
+  ]);
+  const report = await auditW1Scorecard({ home, since: at(0), until: at(20), noLlm: true });
+  assert.equal(report.friction.misroutedThoughts.unintendedDispatches, 3);
 });

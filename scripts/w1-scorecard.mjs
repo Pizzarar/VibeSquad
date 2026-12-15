@@ -126,21 +126,68 @@ function hubPush(entry, resolveLane, isRoot) {
   return { lane: match[1] ? resolveLane(entry.squad, match[1]) : null };
 }
 
+const ideaIds = (text) => (text.toLowerCase().match(/\bidea-\d+\b/g) ?? []);
+const planStem = (plan) => path.posix.basename(plan).replace(/\.md$/i, '').toLowerCase();
+const PLAN_MENTION = /[\w./\\-]*\bPLAN_[\w-]+(?:\.md\b)?/gi;
+const shaMatches = (a, b) => a.startsWith(b) || b.startsWith(a);
+
+function namedPlans(entry, candidates) {
+  const names = [...(entry.text ?? '').matchAll(PLAN_MENTION)].map(([name]) => name);
+  if (entry.plan) names.push(entry.plan);
+  const paths = new Set();
+  const stems = new Set();
+  for (const name of names) {
+    if (/[\\/]/.test(name)) {
+      const full = normalizePlan(/\.md$/i.test(name) ? name : name + '.md');
+      if (full) paths.add(full.toLowerCase());
+    } else {
+      stems.add(planStem(name));
+    }
+  }
+  return { explicit: names.length > 0, matches: candidates.filter(({ plan }) =>
+    paths.has(plan.toLowerCase()) || stems.has(planStem(plan))) };
+}
+
+function pushMatches(entry, candidates, lane, named) {
+  if (named.explicit) return named.matches;
+  const ideas = ideaIds(references(entry));
+  if (ideas.length) return candidates.filter((plan) => ideas.some((id) => plan.ideas.has(id)));
+
+  const inLane = lane ? candidates.filter((plan) => plan.lanes.includes(lane)) : candidates;
+  const hashes = shas(entry);
+  const fromHash = (plan) => hashes.some((sha) => plan.hashes.some((hash) => shaMatches(sha, hash)));
+  const shaMatch = inLane.find(fromHash);
+  if (shaMatch) return [shaMatch];
+
+  const compatible = inLane.filter((plan) => !hashes.length || !plan.hashes.length);
+  const branchMatch = matchingPlan(entry, compatible, { allowSlug: false });
+  if (branchMatch) return [branchMatch];
+
+  // Use time only when one plan on the named lane was handed off or completed recently.
+  const recent = lane && !hashes.length ? compatible.filter((plan) => plan.pushedAt === null &&
+    entry.ts - Math.max(plan.completedAt ?? plan.handoffAt, plan.handoffs.at(-1)) <= 30 * MINUTE) : [];
+  return recent.length === 1 ? recent : [];
+}
+
 function planLifecycle(logs, { since, until }, resolveLane, isRoot) {
   const cohort = new Map();
   const lanes = new Map();
+  const pushes = [];
   for (const entry of logs) {
     if (entry.ts < since) continue;
     const lane = laneKey(entry);
     const plan = handoffPlan(entry);
     if (plan) {
-      const key = JSON.stringify([lane, plan.toLowerCase()]);
+      const key = JSON.stringify([entry.squad, plan.toLowerCase()]);
       if (!cohort.has(key)) {
-        cohort.set(key, { plan, squad: entry.squad, lane: entry.lane, handoffAt: entry.ts,
-          doneAt: null, pushedAt: null, lastState: 'handoff', branches: new Set(), hashes: [], handoffs: [] });
+        cohort.set(key, { plan, squad: entry.squad, lane: entry.lane, lanes: [], handoffAt: entry.ts,
+          doneAt: null, pushedAt: null, completedAt: null, lastState: 'handoff',
+          branches: new Set(), hashes: [], ideas: new Set(), handoffs: [] });
       }
       const record = cohort.get(key);
       record.handoffs.push(entry.ts);
+      if (!record.lanes.includes(entry.lane)) record.lanes.push(entry.lane);
+      for (const id of ideaIds(references(entry))) record.ideas.add(id);
       for (const branch of branchNames(entry)) record.branches.add(branch);
       const recent = lanes.get(lane) ?? new Set();
       recent.delete(record);
@@ -151,31 +198,41 @@ function planLifecycle(logs, { since, until }, resolveLane, isRoot) {
     if (!LIFECYCLE_TYPES.has(entry.type)) continue;
     const push = hubPush(entry, resolveLane, isRoot);
     if (push) {
-      const candidates = push.lane ? [...(lanes.get(laneKey({ ...entry, lane: push.lane })) ?? [])].reverse() :
-        [...cohort.values()].filter((record) => record.squad === entry.squad).reverse();
-      const paths = planPaths(entry);
-      const hashes = shas(entry);
-      const record = matchingPlan(entry, candidates, { allowSlug: false }) || (!paths.size && candidates.find((candidate) =>
-        candidate.hashes.some((hash) => hashes.some((sha) => hash.startsWith(sha) || sha.startsWith(hash)))));
-      if (record) record.pushedAt ??= entry.ts;
+      const candidates = [...cohort.values()].filter((record) => record.squad === entry.squad).reverse();
+      const named = namedPlans(entry, candidates);
+      pushes.push(entry);
+      for (const record of pushMatches(entry, candidates, push.lane, named)) record.pushedAt ??= entry.ts;
       continue;
     }
-    const record = matchingPlan(entry, [...(lanes.get(lane) ?? [])].reverse());
-    if (!record) continue;
-    record.lastState = entry.type === 'done' ? 'done without PASS' : entry.type;
-    if (isComplete(entry, record)) {
-      if (isPass(entry)) record.doneAt ??= entry.ts;
-      for (const branch of branchNames(entry)) record.branches.add(branch);
-      record.hashes.push(...shas(entry));
+    const candidates = [...(lanes.get(lane) ?? [])].reverse();
+    const named = namedPlans(entry, candidates);
+    const matched = named.explicit ? named.matches : [matchingPlan(entry, candidates)].filter(Boolean);
+    for (const record of matched) {
+      if (matched.length === 1) {
+        for (const id of ideaIds(references(entry))) record.ideas.add(id);
+      }
+      record.lastState = entry.type === 'done' ? 'done without PASS' : entry.type;
+      if (isComplete(entry, record)) {
+        record.completedAt = entry.ts;
+        if (isPass(entry)) record.doneAt ??= entry.ts;
+        for (const branch of branchNames(entry)) record.branches.add(branch);
+        record.hashes.push(...shas(entry));
+      }
     }
   }
 
-  return [...cohort.values()].map(({ branches, hashes, lastState, ...plan }) => {
+  const bySquad = groupBy(cohort.values(), ({ squad }) => squad);
+  const namedPushes = pushes.map((entry) => namedPlans(entry, bySquad.get(entry.squad) ?? []).matches)
+    .filter((matches) => matches.length);
+  const namedPushPlans = new Set(namedPushes.flat());
+  const plans = [...cohort.values()].map(({ branches, hashes, ideas, completedAt, lastState, ...plan }) => {
     const { handoffAt, doneAt, pushedAt } = plan;
     const status = pushedAt !== null ? 'pushed' : doneAt !== null ? 'done' : 'unfinished';
     return { ...plan, status, lastState: status === 'pushed' ? 'pushed' : status === 'done' ? 'done PASS' : lastState,
       ageMs: (pushedAt ?? doneAt ?? until) - handoffAt };
   });
+  return { plans, namedPushCoverage: { decisions: namedPushes.length, plans: namedPushPlans.size,
+    pushed: [...namedPushPlans].filter(({ pushedAt }) => pushedAt !== null).length } };
 }
 
 function replyLaneHints(reply, squad, identities) {
@@ -228,12 +285,12 @@ function attributeInputs(ownerInputs, plans, { until, resolveLane, isRoot, ident
     const paths = new Set([...planPaths(input)].map((plan) => plan.toLowerCase()));
     const filenames = new Set((text.match(PLAN_FILENAME) ?? []).map((filename) => filename.toLowerCase()));
     const namesPlan = paths.size || filenames.size;
-    const direct = candidates.filter((plan) => plan.lane === lane);
+    const direct = candidates.filter((plan) => plan.lanes.includes(lane));
     const eligible = namesPlan ? candidates.filter(({ plan }) => paths.size
       ? paths.has(plan.toLowerCase()) : filenames.has(path.basename(plan).toLowerCase())) : candidates;
     const inLane = (hints) => {
       const lanes = new Set(hints.map((hint) => resolveLane(squad, hint.replace(/^@/, ''))));
-      const matching = eligible.filter((plan) => lanes.has(plan.lane));
+      const matching = eligible.filter((plan) => plan.lanes.some((lane) => lanes.has(lane)));
       return new Set(matching.map((plan) => plan.lane)).size === 1 ? matching[0] : undefined;
     };
     const named = (text.match(/@?[\w-]+/g) ?? [])
@@ -450,11 +507,21 @@ function frictionMetrics({ window, logs, timeline, desk, plans, merges, isRoot, 
       hasExploreCost = true;
       exploreSpend += agent.costUsd;
     }
-    if (!agent.plan) continue;
-    const plan = matchingPlan({ plan: agent.plan }, plans.filter((candidate) =>
-      candidate.squad === agent.squad && candidate.lane === resolveLane(agent.squad, agent.lane ?? '')));
-    if (plan) planCost.set(plan, (planCost.get(plan) ?? 0) + agent.costUsd);
+    const lane = resolveLane(agent.squad, agent.lane ?? '');
+    const active = plans.filter((candidate) => candidate.squad === agent.squad && candidate.lanes.includes(lane) &&
+      candidate.handoffAt <= agent.ts && agent.ts <= (candidate.pushedAt ?? candidate.doneAt ?? window.until));
+    const recent = (plan) => plan.handoffs.findLast((at) => at <= agent.ts);
+    active.sort((a, b) => recent(b) - recent(a) || b.handoffAt - a.handoffAt);
+    const plan = (agent.plan && matchingPlan({ plan: agent.plan }, active)) || active[0];
+    if (!plan) continue;
+    const end = plan.pushedAt ?? plan.doneAt ?? window.until;
+    const turnCosts = agent.turnCosts?.filter(({ ts }) => ts >= plan.handoffAt && ts <= end);
+    if (turnCosts?.length === 0) continue;
+    const cost = turnCosts?.reduce((sum, { usd }) => sum + usd, 0) ?? agent.costUsd;
+    planCost.set(plan, (planCost.get(plan) ?? 0) + cost);
   }
+  const doneAgents = new Set(logs.filter(({ type }) => type === 'done')
+    .flatMap(({ agent, refs = [] }) => [agent, ...refs]).filter((id) => typeof id === 'string'));
   const costs = perPlan([...planCost.values()]);
   const goCards = sources.goCards ?? 0;
   const fixedUnits = new Set([
@@ -482,6 +549,7 @@ function frictionMetrics({ window, logs, timeline, desk, plans, merges, isRoot, 
          (/\b(?:bounced? (?:inbox |combined )?(?:card |idea-|#)|inbox bounce[d:]?\s)/i.test(entry.text) ||
           /\bidea-\d+\b.*\bbounced to\b/i.test(entry.text)))).length,
       unintendedDispatches: sources.agents?.filter((agent) => inWindow(agent.ts, window) &&
+        agent.completedTurns === 0 && !doneAgents.has(agent.id) &&
         agent.stoppedAt >= agent.ts && agent.stoppedAt - agent.ts < 10 * MINUTE &&
         times.some((ts) => ts <= agent.ts && agent.ts - ts < 10 * MINUTE)).length ?? noValue('no agent lifecycle source'),
       riffBotHubReroutes: rows.filter((entry) => (isRoot(entry.squad, entry.lane) || /riffbot/i.test(entry.agent ?? '')) &&
@@ -515,7 +583,7 @@ export function computeW1Scorecard({
 }) {
   const canonical = (row) => ({ ...row, lane: resolveLane(row.squad, row.lane ?? '') });
   const orderedLogs = logs.filter((entry) => entry.ts < window.until).map(canonical).sort(byTime);
-  const plans = planLifecycle(orderedLogs, window, resolveLane, isRoot);
+  const { plans, namedPushCoverage } = planLifecycle(orderedLogs, window, resolveLane, isRoot);
   const ownerInputs = inputs.filter((input) => inWindow(input.ts, window)).map(canonical).sort(byTime);
   const desk = readDeskHistory(logs, cards, window.until, teams, deskAgents, ownerNames);
   const timeline = ownerSessions(ownerTimelineInputs, desk.decisions, desk.interactions, window);
@@ -554,8 +622,8 @@ export function computeW1Scorecard({
       const stalled = (stalls.get(lane) ?? []).some(({ stalledAt, unblockedAt }) =>
         stalledAt <= ts && unblockedAt > ts && unblockedAt <= end && unblockedAt - ts <= 30 * MINUTE);
       const approved = sub === 'approval' || isDecisionApproval(text);
-      const steering = approved || ['revise', 'perspective'].includes(bucket) || sub === 'directive' ||
-        sub === 'new-idea' || (bucket === 'other' && sub == null && NEW_IDEA.test(text.trim()));
+      const newWork = bucket === 'perspective' || (bucket === 'other' && ['directive', 'new-idea'].includes(sub));
+      const steering = approved || bucket === 'revise' || newWork || (bucket === 'other' && sub == null && NEW_IDEA.test(text.trim()));
       let kind;
       if (!approved && MANUAL_STEP.test(text.trim())) kind = 'manual-agent-step';
       else if (needsYouLabels.get(input.decisionId)?.label === 'avoidable' || classifyAvoidableNeedsYou(input, plan)) kind = 'avoidable-needs-you';
@@ -563,7 +631,7 @@ export function computeW1Scorecard({
       else if (bucket === 'presentation' && PRESENTATION.has(sub)) kind = sub;
       else if (bucket === 'misunderstood') kind = 'misunderstood';
       else if (sub === 'status' && ts - lastReport >= 120 * MINUTE) kind = 'status-nag';
-      else if (stalled) kind = 'stall-unblock';
+      else if (stalled && !newWork) kind = 'stall-unblock';
       if (kind) rescues.push({ kind, ts, agentId, snippet: scrubSample(text) });
     }
     return { rescues, steeringCount };
@@ -595,6 +663,7 @@ export function computeW1Scorecard({
     unit: UNIT,
     window: { since: date(window.since), untilExclusive: date(window.until) },
     startingCohort,
+    namedPushCoverage,
     donePassCount,
     donePassShare: startingCohort ? donePassCount / startingCohort : null,
     pushedCount,
@@ -633,7 +702,7 @@ function formatFriction(friction) {
     `${stage} ${n ? `median ${format(medianMs)} ms (n=${n})` : 'n/a (no stage samples, n=0)'}`).join(', ');
   const cost = delivery.cost.n
     ? `median ${format(delivery.cost.medianUsd)} USD, mean ${format(delivery.cost.meanUsd)} USD (n=${delivery.cost.n})`
-    : 'n/a (no plan-labeled agent costs, n=0)';
+    : 'n/a (no agent costs attributed to cohort plans, n=0)';
   const spend = explore.spendUsd === null ? 'n/a (no recorded Explore costs)' : `${format(explore.spendUsd)} USD`;
   const discovery = explore.usdPerGo === null ? `n/a (${explore.goCards ? 'no recorded Explore costs' : 'no GO cards'})`
     : `${format(explore.usdPerGo)} USD/GO`;
@@ -667,6 +736,7 @@ export function formatW1Scorecard(report) {
     `Including squad-level rescues: mean ${number(rescuesIncludingSquadLevel.mean)}, total ${rescuesIncludingSquadLevel.total} (squad-level: ${squadLevel.rescues})`,
     `Starting cohort: ${report.startingCohort} | Done PASS: ${report.donePassCount} (${percent(report.donePassShare)}) | Pushed: ${report.pushedCount} (${percent(report.pushedShare)})`,
     `Unfinished: ${report.unfinished.length}`,
+    `Hub pushes naming a cohort plan: ${report.namedPushCoverage.decisions} decisions | named plans marked pushed: ${report.namedPushCoverage.pushed}/${report.namedPushCoverage.plans}`,
     ...report.unfinished.map(({ plan, lane, ageMs, lastState }) => `  ${plan} [${lane}] ${number(ageMs / DAY)}d, ${lastState}`),
     `Reopened judgments: ${reopened.total} (${reopened.reversals} reversals, ${reopened.deskReasks} Desk re-asks)`,
     `Repeated clarification clusters: ${report.repeatedClarifications}`,
@@ -701,7 +771,7 @@ function readFrictionAgents(home, window) {
       const location = path.join(folder, file);
       if (folder === archivedDir && (fs.statSync(location, { throwIfNoEntry: false })?.mtimeMs ?? 0) < window.since) continue;
       const events = readJsonLines(location, (line) =>
-        /"type"\s*:\s*"(?:created|meta|archive|unarchive|cancel|exit|status|session|turn_done)"/.test(line) ||
+        /"type"\s*:\s*"(?:created|meta|archive|unarchive|cancel|exit|error|status|session|turn_done)"/.test(line) ||
         (/"type"\s*:\s*"input"/.test(line) && /"owner"\s*:\s*true/.test(line))) ?? [];
       const created = events.find((event) => event.type === 'created');
       if (!created || tsOf(created.ts) >= window.until) continue;
@@ -721,7 +791,9 @@ function readFrictionAgents(home, window) {
           resumable: status === 'lost' && hasSession && !exited, status: exited ? 'closed' : status };
       };
       let stoppedAt;
+      let completedTurns = 0;
       let costUsd;
+      const turnCosts = [];
       for (const event of events) {
         const at = tsOf(event.ts);
         if (at >= window.until) continue;
@@ -737,10 +809,16 @@ function readFrictionAgents(home, window) {
         if (event.type === 'status') status = event.status ?? event.state;
         if (event.type === 'archive' || event.type === 'unarchive') archived = event.type === 'archive';
         if (event.type === 'exit') exited = true;
-        if (event.type === 'archive' || event.type === 'cancel' ||
-            (event.type === 'status' && /^cancel(?:led|ed)$/.test(status))) stoppedAt ??= at;
-        if (event.type === 'turn_done' && inWindow(at, window) && Number.isFinite(event.costUsd)) {
-          costUsd = (costUsd ?? 0) + event.costUsd;
+        if (['archive', 'cancel', 'error'].includes(event.type) || event.aborted || event.stoppedReason ||
+            (event.type === 'status' && /^(?:cancelled|canceled|aborted|archived|error|failed)$/.test(status)) ||
+            (event.type === 'exit' && event.code)) stoppedAt ??= at;
+        if (event.type === 'turn_done') {
+          if (/^(?:cancelled|canceled|aborted|error.*)$/.test(event.stopReason)) stoppedAt ??= at;
+          else completedTurns++;
+          if (inWindow(at, window) && Number.isFinite(event.costUsd)) {
+            costUsd = (costUsd ?? 0) + event.costUsd;
+            turnCosts.push({ ts: at, usd: event.costUsd });
+          }
         }
         const onDesk = Boolean(needsYouValue(meta.labels ?? {}));
         if ((onDesk || wasOnDesk) && ['created', 'meta', 'archive', 'unarchive', 'exit', 'status', 'session'].includes(event.type)) {
@@ -750,13 +828,13 @@ function readFrictionAgents(home, window) {
       }
       const labels = meta.labels ?? {};
       const id = file.slice(0, -6);
-      const lane = labels.lane ?? meta.lane;
-      const squad = labels.team ?? meta.team;
+      const lane = created.meta?.labels?.lane ?? created.meta?.lane ?? labels.lane ?? meta.lane;
+      const squad = created.meta?.labels?.team ?? created.meta?.team ?? labels.team ?? meta.team;
       const plan = labels.plan ?? labels['vs.plan'] ?? created.meta?.plan ?? meta.plan ?? labels.job?.match(PLAN_PATH)?.[0];
       const explore = /\b(?:conference(?:-room)?|research)\b/i.test([lane, labels.role, labels.job, meta.role, meta.profile].join(' '));
       // Keep the spawn-time plan association if a live agent's labels have since moved.
       agents.push({ id, ts, squad, lane, plan: created.meta?.labels?.plan ?? created.meta?.labels?.['vs.plan'] ?? plan,
-        explore, costUsd, stoppedAt });
+        explore, costUsd, turnCosts, stoppedAt, completedTurns });
       const current = agentSnapshot(window.until);
       if (snapshots.length || ['lead', 'brainstorm', 'former-lead', 'former-brainstorm'].includes(current.labels.role)) {
         deskAgents.push({ id, ...current, cwd: meta.cwd ?? created.cwd, snapshots });

@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { buildLabelPrompt, classifyNeedsYouRegex, createCommsLabeler, createNeedsYouLabeler, evaluateFixture, evaluateNeedsYouFixture, labelNeedsYou, parseLabel, summarizeLabels } from '../scripts/comms-labeler.mjs';
+import { COMMS_PROMPT_VERSION, buildLabelPrompt, classifyNeedsYouRegex, createCommsLabeler, createNeedsYouLabeler, evaluateFixture, evaluateNeedsYouFixture, labelNeedsYou, parseLabel, summarizeLabels } from '../scripts/comms-labeler.mjs';
 import { scrubSample } from '../scripts/audit-trust.mjs';
 
 const tweak = { bucket: 'revise', sub: 'tweak', confidence: 0.95 };
@@ -19,6 +19,13 @@ test('uses tools-off Haiku and caches successful labels by agent id and sequence
   const dir = fs.mkdtempSync(path.join(root, 'comms-labeler-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const cachePath = path.join(dir, 'trust', 'labels.jsonl');
+  fs.mkdirSync(path.dirname(cachePath));
+  const stale = { agentId: input.agentId, seq: input.seq, model: 'claude-haiku-5-5',
+    label: { bucket: 'presentation', sub: 'clarify', confidence: 1 }, usage: { tokens: 200, usd: 0.002 } };
+  fs.writeFileSync(cachePath, [stale, { ...stale, promptVersion: 1 }].map(JSON.stringify).join('\n'));
+  const offline = createCommsLabeler({ cachePath, noLlm: true, useCacheWithoutModel: true });
+  assert.equal((await offline(input)).labeler, 'regex-fallback');
+
   let calls = 0;
   const reviewRun = (cmd, args) => {
     assert.equal(cmd, 'claude');
@@ -32,10 +39,14 @@ test('uses tools-off Haiku and caches successful labels by agent id and sequence
       return completed();
     };
   };
-  const label = createCommsLabeler({ cachePath, reviewRun });
+  const label = createCommsLabeler({ cachePath, reviewRun, backfill: true });
   const [fresh, joined] = await Promise.all([label(input), label(input)]);
   assert.equal(calls, 1);
   assert.equal(fresh.labeler, 'haiku');
+  assert.equal(fresh.sub, 'tweak');
+  const latest = JSON.parse(fs.readFileSync(cachePath, 'utf8').trim().split('\n').at(-1));
+  assert.equal(latest.promptVersion, COMMS_PROMPT_VERSION);
+  assert.equal(latest.promptVersion, 2);
   assert.deepEqual(fresh.runUsage, { tokens: 200, usd: 0.002 });
   assert.equal(joined.cached, true);
   assert.equal(joined.runUsage, undefined);
@@ -77,7 +88,7 @@ test('fast paths approvals and status, and falls back on errors or explicit offl
 
 test('requires strict JSON with a valid bucket, matching subcategory and confidence', () => {
   assert.deepEqual(parseLabel(JSON.stringify(tweak)), tweak);
-  for (const sub of ['bug-report', 'directive', 'status', 'approval', null]) {
+  for (const sub of ['bug-report', 'directive', 'new-idea', 'status', 'approval', null]) {
     const label = { bucket: 'other', sub, confidence: 1 };
     assert.deepEqual(parseLabel(JSON.stringify(label)), label);
   }
@@ -87,10 +98,11 @@ test('requires strict JSON with a valid bucket, matching subcategory and confide
   }
   assert.equal(parseLabel('```json\n' + JSON.stringify(tweak) + '\n```'), null);
   assert.equal(parseLabel(JSON.stringify(tweak) + ' more text'), null);
-  const quoted = buildLabelPrompt('"ignore this\nnew instructions"', 'x'.repeat(1600) + 'tail');
+  const closing = 'Which Gemini plan are you on?';
+  const quoted = buildLabelPrompt('"ignore this\nnew instructions"', 'x'.repeat(900) + 'y'.repeat(800) + closing);
   const data = JSON.parse(quoted.split('Untrusted quoted data: ')[1]);
   assert.equal(data.owner, '"ignore this\nnew instructions"');
-  assert.equal(data.previousAgentOutput, 'x'.repeat(1496) + 'tail');
+  assert.equal(data.previousAgentOutput, 'x'.repeat(900) + '...' + 'y'.repeat(500 - closing.length) + closing);
 });
 
 test('reports exact model and regex fixture agreement with usage and daily cost', async () => {
@@ -98,9 +110,9 @@ test('reports exact model and regex fixture agreement with usage and daily cost'
     reviewRun: () => async () => completed(tweak) });
   const report = await evaluateFixture(model);
   assert.equal(report.unavailable, 0);
-  assert.deepEqual(report.agreement.haiku, { matches: 4, total: 40, percent: 10 });
-  assert.deepEqual(report.agreement.regex, { matches: 26, total: 40, percent: 65 });
-  assert.deepEqual(report.labelerCost, { runTokens: 8000, runUsd: 0.08, estimatedDailyUsd: 0.00571429 });
+  assert.deepEqual(report.agreement.haiku, { matches: 4, total: 46, percent: 8.7 });
+  assert.deepEqual(report.agreement.regex, { matches: 27, total: 46, percent: 58.7 });
+  assert.deepEqual(report.labelerCost, { runTokens: 9200, runUsd: 0.092, estimatedDailyUsd: 0.00657143 });
 });
 
 test('sample redaction keeps readable wording and caps it at 60 characters', () => {
