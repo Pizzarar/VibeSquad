@@ -4232,7 +4232,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "lead") {
                 void flushWake(paseo, agent.id);
               }
-              return await handleFailure(paseo, agent, String(outcome.error?.message ?? ""), { quota: outcome.error?.quota === true, regionBlocked: outcome.error?.regionBlocked === true });
+              const error = outcome.error;
+              const quota = error?.quotaExhausted;
+              if (quota) {
+                retries.delete(agent.id);
+                logProfileMetric(labels, agent.cwd, `fallback=quota result=deferred agent=${agent.id} provider=${quota.provider} pool=${quota.pool} family=${quota.family} resetAt=${quota.resetAt ?? "unknown"} checkpointPreserved=true taskBoundaryFallbackEligible=${quota.taskBoundaryFallbackEligible}`, [agent.id]);
+                return;
+              }
+              return await handleFailure(paseo, agent, error ?? {});
             }
             if (outcome.kind !== "completed") {
               // Cancelled / other non-completed outcomes produce no digest, but a lead's
@@ -4435,10 +4442,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     try {
       stops.push(
-        server.on("agent.upstream_exit" as any, async (payload: { agent: any; error?: string; ts?: number; quota?: boolean }, { paseo }: { paseo: any }) => {
+        server.on("agent.upstream_exit" as any, async (payload: { agent: any; error?: string; ts?: number; quota?: boolean; quotaExhausted?: unknown }, { paseo }: { paseo: any }) => {
           paseoApi = paseo;
           try {
             await slots.finish(payload?.agent?.id, true).catch(e => log(`dispatch release failed: ${e}`));
+            if (payload?.quotaExhausted) return;
             await respawnAfterUpstreamExit(paseo, payload?.agent, payload ?? {});
           } catch (err) {
             log(`upstream respawn failed for ${payload?.agent?.id}: ${err}`);
@@ -4582,38 +4590,52 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // not only at turn_ended). confirmTakeover above stays here.
 
     // A4: transient network error retry with exponential backoff.
-    async function handleFailure(paseo: Paseo, agent: any, message: string, { quota = false, regionBlocked = false }: { quota?: boolean; regionBlocked?: boolean } = {}) {
+    async function handleFailure(paseo: Paseo, agent: any, error: { message?: string; quota?: boolean; regionBlocked?: boolean; kind?: string; at?: number }) {
+      const { quota, regionBlocked, at } = error;
+      const message = String(error.message ?? "");
+      const rateLimited = error.kind === "transient-rate-limit";
       if (regionBlocked || REGION_BLOCKED_RE.test(message)) return;
-      if (!TRANSIENT_ERROR.test(message)) return;
-      // idea-1101 M1: a provider quota wall is never transient, even when it names its googleapis service: the upstream-respawn
-      // hook (upstream_exit quota) routes it past the now-capped provider; a resend would only hit the cap again.
-      if (quota) {
-        log(`quota wall on ${agent.id}: no A4 retry, the upstream-respawn hook routes it (idea-1101)`);
-        return;
-      }
+      if (quota || (!rateLimited && !TRANSIENT_ERROR.test(message))) return;
+      const metric = (detail: string) => {
+        if (rateLimited) logProfileMetric(agent.labels ?? {}, agent.cwd, `fallback=transient kind=transient-rate-limit agent=${agent.id} provider=${agent.provider} pool=${spawnFamily(agent.provider, agent.model)} ${detail}`, [agent.id]);
+      };
+      if (rateLimited && at && Date.now() - at > UPSTREAM_RESPAWN_MAX_AGE_MS) return metric("result=skipped reason=stale");
       if (upstreamRespawnClaimed.has(agent.id)) {
         log(`transient error on ${agent.id}: no A4 retry, it was re-spawned after an upstream failure (idea-504)`);
         return;
       }
       const n = retries.get(agent.id) ?? 0;
       if (n >= MAX_RETRIES) {
+        metric(`result=exhausted attempts=${n + 1}`);
         log(`transient error on ${agent.id} persisted after ${n} retries: ${message}`);
         return;
       }
       retries.set(agent.id, n + 1);
-      const delay = deps.retryBaseMs * 2 ** n;
+      const delay = Math.min(30_000, deps.retryBaseMs * 2 ** n);
+      metric(`result=retry attempt=${n + 2} delayMs=${delay}`);
       log(`transient error on ${agent.id}; retry ${n + 1}/${MAX_RETRIES} in ${delay}ms`);
       let done!: () => void;
-      digestRetryPending.set(agent.id, new Promise<void>((resolve) => (done = resolve)));
-      later(() => {
-        paseo.agents
-          .ref(agent.id)
-          .send("The previous turn failed on a transient network error. Please continue where you left off.")
-          .catch((e: unknown) => log(`retry send failed: ${e}`))
-          .finally(() => {
-            digestRetryPending.delete(agent.id);
-            done();
-          });
+      const pending = new Promise<void>((resolve) => (done = resolve));
+      digestRetryPending.set(agent.id, pending);
+      later(async () => {
+        try {
+          if (rateLimited) {
+            const current = await snap(paseo, agent.id);
+            if (!current || current.archivedAt || isWorkerBusy(current) || current.provider !== agent.provider ||
+                current.model !== agent.model || retries.get(agent.id) !== n + 1 || lifetime.signal.aborted) {
+              return metric("result=skipped reason=agent-changed");
+            }
+          }
+          await paseo.agents.ref(agent.id).send(rateLimited
+            ? "The provider temporarily rate-limited the previous turn. Please continue where you left off."
+            : "The previous turn failed on a transient network error. Please continue where you left off.");
+        } catch (e) {
+          metric("result=send-failed");
+          log(`retry send failed: ${e}`);
+        } finally {
+          if (digestRetryPending.get(agent.id) === pending) digestRetryPending.delete(agent.id);
+          done();
+        }
       }, delay);
     }
 
