@@ -14,7 +14,7 @@ export const TESTER_THREAD_KEEP = 500;
 /** Max chars of one stored line (a report card's markdown can be long; the thread shows it whole up to this). */
 export const TESTER_THREAD_LINE_MAX = 20000;
 const ROLES = new Set(["user", "assistant"]);
-const KINDS = new Set(["report", "chat", "reply"]);
+const KINDS = new Set(["report", "chat", "reply", "note"]);
 const CARD_ID_RE = /^idea-\d{1,12}$/;
 
 export function getTesterThreadPath(baseHome) {
@@ -68,7 +68,7 @@ const devicesOf = (data) => (data && typeof data === "object" && data.devices &&
 
 /**
  * Append one line to `deviceId`'s thread; resolves to the stored line (with its per-device `seq`).
- * line: { role: "user"|"assistant", kind: "report"|"chat"|"reply", teamId, cardId?, text, agentId? }.
+ * line: { role: "user"|"assistant", kind: "report"|"chat"|"reply"|"note", teamId, cardId?, text, agentId? }.
  */
 export async function appendTesterThreadLine(deviceId, line, baseHome) {
   if (!validDeviceId(deviceId)) throw new Error("tester thread: invalid device id");
@@ -86,6 +86,7 @@ export async function appendTesterThreadLine(deviceId, line, baseHome) {
       out.devices = devices;
       const own = Object.prototype.hasOwnProperty.call(devices, deviceId) && devices[deviceId] && typeof devices[deviceId] === "object" ? devices[deviceId] : { nextSeq: 1, lines: [] };
       const lines = Array.isArray(own.lines) ? own.lines : [];
+      if (line.kind === "note" && cardId && lines.some((l) => l?.kind === "note" && l.cardId === cardId)) return out;
       const seq = Number.isSafeInteger(own.nextSeq) && own.nextSeq > 0 ? own.nextSeq : lines.reduce((m, l) => Math.max(m, Number(l?.seq) || 0), 0) + 1;
       stored = { seq, role: line.role, kind: line.kind, teamId, cardId, text, ts: new Date().toISOString(), ...(line.agentId ? { agentId: String(line.agentId) } : {}) };
       lines.push(stored);

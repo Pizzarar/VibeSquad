@@ -2,6 +2,7 @@ extends Control
 ## Full-viewport click-to-point layer for the 🐞 capture, then a small note prompt.
 ## begin_pick() -> emits pick_done(ok, point); begin_note() -> emits note_done(ok, text).
 
+signal intent_toggle_pressed
 signal pick_done(ok: bool, point: Vector2)
 signal note_done(ok: bool, text: String)
 
@@ -13,6 +14,7 @@ var _mouse := Vector2.ZERO
 var _hint: Label
 var _note_panel: PanelContainer
 var _note: LineEdit
+var _intent_toggle: Button
 var _marker: Variant = null # Vector2 marked while the note prompt is up
 
 
@@ -23,7 +25,6 @@ func _init() -> void:
 	mouse_default_cursor_shape = Control.CURSOR_CROSS
 	visible = false
 	_hint = Label.new()
-	_hint.text = "Click what looks wrong   ·   Enter: no pointing   ·   Esc: cancel"
 	_hint.position = Vector2(24, 24)
 	add_child(_hint)
 	_note_panel = PanelContainer.new()
@@ -31,9 +32,15 @@ func _init() -> void:
 	add_child(_note_panel)
 	var col := VBoxContainer.new()
 	_note_panel.add_child(col)
-	var l := Label.new()
-	l.text = "What went wrong? (optional)   Enter: send   Esc: cancel"
-	col.add_child(l)
+	var row := HBoxContainer.new()
+	col.add_child(row)
+	_intent_toggle = Button.new()
+	_intent_toggle.tooltip_text = "Switch report mode (Tab)"
+	_intent_toggle.pressed.connect(func() -> void: intent_toggle_pressed.emit())
+	row.add_child(_intent_toggle)
+	var instructions := Label.new()
+	instructions.text = "Enter: file   ·   Esc: cancel"
+	row.add_child(instructions)
 	_note = LineEdit.new()
 	_note.placeholder_text = "Note…"
 	_note.text_submitted.connect(func(t: String) -> void: _finish_note(true, t))
@@ -60,6 +67,12 @@ func apply_scale(s: float) -> void:
 	_hint.position = Vector2(24, 24) * ui_scale
 	_hint.add_theme_stylebox_override("normal", box)
 	_note_panel.custom_minimum_size = Vector2(620 * ui_scale, 0)
+
+
+func set_intent_display(label: String, color: Color) -> void:
+	_hint.text = "%s   |   Click what looks wrong   ·   Enter: no pointing   ·   Esc: cancel" % label
+	_intent_toggle.text = label
+	_intent_toggle.modulate = color
 
 
 func begin_pick() -> void:

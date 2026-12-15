@@ -14,7 +14,7 @@ import {
 } from "../server/proposals.mjs";
 
 const agent = { kind: "agent", id: "rn-123", role: "lead" };
-const owner = { kind: "owner", id: "aub" };
+const owner = { kind: "owner", id: "owner-1" };
 const comparison = { label: " Layout ", today: " Tabs ", proposed: " Panels " };
 const assumption = { text: " A panel fits " };
 const dissent = { position: " Keep tabs ", rationale: " Less scrolling " };

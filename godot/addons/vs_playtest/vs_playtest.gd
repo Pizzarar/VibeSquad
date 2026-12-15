@@ -17,6 +17,7 @@ const Dock := preload("res://addons/vs_playtest/dock.gd")
 const Overlay := preload("res://addons/vs_playtest/overlay.gd")
 
 const POLL_SEC := 3.0
+const RECENT_ACTIONS_MAX := 10
 const SCREENSHOT_PNG_MAX := 6 * 1024 * 1024 # server cap is 8 MB decoded; fall back to JPEG above this
 
 var enabled: bool = false
@@ -47,6 +48,8 @@ var _capturing := false
 var _pairing := false
 var _pending_code := "" # typed pairing code, held while the owner compares the CA fingerprint
 var _pending_fp := ""
+var _recent_actions: Array[Dictionary] = []
+var _last_focused_node := ""
 
 
 static func gate(has_editor: bool, has_tag: bool) -> bool:
@@ -95,6 +98,9 @@ func _ready() -> void:
 	add_child(_layer_overlay)
 	_overlay = Overlay.new()
 	_layer_overlay.add_child(_overlay)
+	_dock.intent_changed.connect(_overlay.set_intent_display)
+	_overlay.intent_toggle_pressed.connect(_dock.toggle_intent)
+	get_viewport().gui_focus_changed.connect(_remember_node)
 	_timer = Timer.new()
 	_timer.wait_time = POLL_SEC
 	_timer.one_shot = false
@@ -205,6 +211,7 @@ func start_capture() -> void:
 
 func _capture_flow() -> void:
 	var dock_was_open := _dock.visible
+	_overlay.set_intent_display(_dock.intent_label(), _dock.intent_color())
 	_overlay.begin_pick()
 	var pick: Array = await _overlay.pick_done
 	if not bool(pick[0]):
@@ -214,6 +221,7 @@ func _capture_flow() -> void:
 	var where: Variant = point if has_point else null
 	# Snapshot everything at click time: the game keeps running while the owner types the note.
 	var node: Node = Picker.pick(get_tree(), point) if has_point else null
+	_remember_node(node)
 	var tel := Payload.clean_telemetry(_telemetry(_describe_node(node), where))
 	# clean screenshot: hide our UI for two frames
 	_overlay.visible = false
@@ -229,13 +237,17 @@ func _capture_flow() -> void:
 	var note: Array = await _overlay.note_done
 	if not bool(note[0]):
 		return
-	var body := Payload.build(_team_id, str(note[1]), Payload.new_uuid(), shot, tel)
+	var body := Payload.build(_team_id, str(note[1]), Payload.new_uuid(), shot, tel, _dock.intent)
 	_dock.set_status("Sending report…")
 	var res: Dictionary = await _client.send_report(body)
 	if bool(res.get("ok", false)):
-		var card_id := str(res.get("data", {}).get("cardId", ""))
-		_dock.set_status("Report sent (%s)." % card_id)
-		_dock.append_message({"role": "user", "text": "[report %s] %s" % [card_id, body["text"]]})
+		var data: Dictionary = res.get("data", {})
+		var card_id := str(data.get("cardId", ""))
+		if data.get("intent", body["intent"]) == "note":
+			_dock.set_status("Note parked (%s)." % card_id)
+		else:
+			_dock.set_status("Report sent (%s)." % card_id)
+			_dock.append_message({"role": "user", "text": "[report %s] %s" % [card_id, body["text"]]})
 		report_sent.emit(card_id)
 		if _dock.visible:
 			_poll()
@@ -281,7 +293,10 @@ func _telemetry(cursor_node: String, point: Variant) -> Dictionary:
 		"engine": Engine.get_version_info().get("string", ""),
 		"platform": OS.get_name(),
 		"logLines": _logs.last_lines(Payload.LOG_LINES_MAX),
+		"recentActions": _recent_actions.duplicate(true),
 	}
+	if _last_focused_node != "":
+		t["lastFocusedNode"] = _last_focused_node
 	if point is Vector2:
 		t["clickedPoint"] = {"x": (point as Vector2).x, "y": (point as Vector2).y}
 	if cursor_node != "":
@@ -316,18 +331,49 @@ func _mark(img: Image, p: Vector2, r: int) -> void:
 					img.set_pixel(x, y, col)
 
 
+func _remember_node(node: Node) -> void:
+	if node != null and not is_ancestor_of(node):
+		_last_focused_node = str(node.get_path())
+
+
+func _record_context(event: InputEvent) -> void:
+	if _capturing:
+		return
+	if event is InputEventMouseButton and event.pressed and event.button_index == MOUSE_BUTTON_LEFT:
+		if not _dock.visible or not _dock.get_global_rect().has_point(event.position):
+			_remember_node(Picker.pick(get_tree(), event.position))
+	var focus: Node = get_viewport().gui_get_focus_owner()
+	while focus != null:
+		if focus is LineEdit or focus is TextEdit:
+			return
+		focus = focus.get_parent()
+	if not event.is_pressed() or event.is_echo():
+		return
+	var timestamp := int(Time.get_unix_time_from_system() * 1000)
+	for action: StringName in InputMap.get_actions():
+		if event.is_action_pressed(action):
+			if _recent_actions.size() == RECENT_ACTIONS_MAX:
+				_recent_actions.pop_front()
+			_recent_actions.append({"action": str(action), "t": timestamp})
+
+
 func _input(event: InputEvent) -> void:
-	if not enabled or not (event is InputEventKey):
+	if not enabled:
 		return
-	var k := event as InputEventKey
-	if not k.pressed or k.echo or k.get_modifiers_mask() != 0:
-		return
-	if k.keycode == _hotkey_dock:
-		get_viewport().set_input_as_handled()
-		toggle_dock()
-	elif k.keycode == _hotkey_bug:
-		get_viewport().set_input_as_handled()
-		start_capture()
+	if event is InputEventKey and event.pressed and not event.echo and event.get_modifiers_mask() == 0:
+		if event.keycode == _hotkey_dock:
+			get_viewport().set_input_as_handled()
+			toggle_dock()
+			return
+		if event.keycode == _hotkey_bug:
+			get_viewport().set_input_as_handled()
+			start_capture()
+			return
+		if event.keycode == KEY_TAB and (_dock.visible or _overlay.visible):
+			get_viewport().set_input_as_handled()
+			_dock.toggle_intent()
+			return
+	_record_context(event)
 
 
 func _key(name_: String, fallback: Key) -> Key:
@@ -496,7 +542,7 @@ func _poll() -> void:
 		_cursor = cur
 	for m: Dictionary in fresh:
 		# our own replies/reports were already echoed locally; show only the Squad's lines (and the owner's from elsewhere on first load)
-		if str(m.get("role", "")) == "assistant" or not _first_poll_done:
+		if str(m.get("role", "")) == "assistant" or m.get("kind") == "note" or not _first_poll_done:
 			var shown: Dictionary = m.duplicate()
 			shown["text"] = Payload.strip_owner_prefix(str(m.get("text", "")))
 			_dock.append_message(shown)

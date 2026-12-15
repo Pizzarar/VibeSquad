@@ -127,3 +127,30 @@ Same top-level record (`id`, `label`, `reach`, `fixtures`, `covers[]`), driven t
 3. **Ver1 (`@versioned-judgments`) — Unit 2 judgment route:** Confirm `POST /__vibesquad/judgments` path/body and whether `Flag` (`4`) is a 4th judgment `kind` or a shortcut to `POST /__vibesquad/tester/report`.
 4. **Ver1 — Read-only commit lookup:** Confirm `server/playable-versions.mjs` will export a read-only `resolveVersionIdByCommit(project, buildHash)` helper for U1 (and whether `buildHash` prefix length minimum is 7 hex chars).
 5. **Library lanes — Deep-link URL:** Confirm `#/<lane>?project=<teamId>&ref=<entryId>` once `lighttable`/`soundboard`/`storybook`/`dial-room` SPECs are written.
+
+---
+
+## 6. Workflow #1 Slice (`PLAN_IMPROVEMENTS_W1_1215.md`, idea-2575)
+
+Priority gate: Workflow #1 (Unattended Building & Effortless Return) ships end-to-end before U3 (Review tab) resumes. U0 (`9c4672b9`), U1 (`b144126c`), and U2 (`d360187c`) are already on `origin/master`. No new route is added to `PLAYTEST_ROUTE_ALLOWLIST` in W1–W3.
+
+### 6.1 Note vs Apply (`intent` field, W1)
+- **Report field:** `intent: "note" | "apply"` (default `"apply"` for v1 backward compatibility) on `POST /__vibesquad/tester/report`.
+- **Server behavior:**
+  - `intent: "note"` parks the card in inbox with `intent: "note"` and **skips `deliverTesterCard`** (`deliveredAt` unset, zero agent turns spent). Appends a note line to the tester thread so the dock displays it.
+  - `intent: "apply"` keeps the existing delivery path (`deliverTesterCard` → bug-intake).
+  - Promoting a note to Apply later uses the existing `POST /__vibesquad/tester/thread` with `cardId` (no new route).
+- **Dock UI:** Two-state toggle next to the composer with distinct color + label (`"NOTE · inert"` / `"APPLY · sends to agent"`), switchable via `Tab`. The F3 click-to-point hint also reflects the active mode so the owner never files blind.
+- **Open sync (`@desk`):** Confirm whether the Desk "Try" surface shows inert `intent: "note"` cards or only `intent: "apply"` cards.
+
+### 6.2 Rich Feedback Context (`versionId` + `recentActions`, W2)
+- **Build + Version:** `buildHash` + server-resolved `versionId` (already landed in U1 `b144126c`).
+- **Scene:** existing `scene` telemetry field.
+- **Recent interaction:** addon ring buffer `recentActions` (last 10 `InputMap` **action names** + timestamps, plus last focused/clicked node path). Never captures raw keystrokes or `LineEdit`/`TextEdit` text.
+- **Server sanitization & markdown:** `intent` and `recentActions` added to `TESTER_TELEMETRY_KNOWN` with strict caps (max 10 actions) and rendered in `testerReportMarkdown`.
+
+### 6.3 Per-Team Dock State Persistence (Park/Resume + Project Switch, W3)
+- **Local store:** `user://vs_playtest/state_<teamId>.json` (per team id), storing mode (`note`/`apply`), unsent draft, thread `after` cursor, review position (`versionId` + `objectRef`), and recent evidence card ids.
+- **Privacy / export:** Never stores auth tokens or screenshot/image bytes. Lives in `user://`, never `res://` or exported `.pck`.
+- **Lifecycle:** Restored on dock open and swapped on `team_id` change (`A -> B -> A`).
+- **Server sync (`@versioned-judgments` Unit 2b):** Reads/forwards server-side review position & evidence refs (`session:park` / `evidence:<id>`) when present; degrades cleanly to local state otherwise.

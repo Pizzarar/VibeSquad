@@ -7,7 +7,7 @@ const LOG_LINES_MAX := 200
 const LOG_LINE_MAX_CHARS := 300 # server clips at 500; stay small so telemetry stays under its 64 KB cap
 const TRUNC_MARKER := " ...[vs_playtest: truncated]"
 const DEFAULT_TEXT := "(playtest capture, no note)"
-const TELEMETRY_KEYS: Array[String] = ["clickedPoint", "viewport", "cursorNode", "scene", "state", "seed", "adapter", "buildHash", "engine", "platform", "logLines"]
+const TELEMETRY_KEYS: Array[String] = ["clickedPoint", "viewport", "cursorNode", "scene", "state", "seed", "adapter", "buildHash", "engine", "platform", "logLines", "recentActions", "lastFocusedNode"]
 
 
 ## RFC 4122 v4 uuid.
@@ -122,6 +122,10 @@ static func clean_telemetry(t: Dictionary) -> Dictionary:
 				if a.is_empty():
 					continue
 				v = a
+			"recentActions":
+				if not (v is Array):
+					continue
+				v = json_safe(v)
 			"clickedPoint", "viewport":
 				if not (v is Dictionary):
 					continue
@@ -135,12 +139,13 @@ static func clean_telemetry(t: Dictionary) -> Dictionary:
 
 
 ## screenshot: {bytes: PackedByteArray, mime: String} or {} for none.
-static func build(team_id: String, text: String, client_report_id: String, screenshot: Dictionary, telemetry: Dictionary) -> Dictionary:
+static func build(team_id: String, text: String, client_report_id: String, screenshot: Dictionary, telemetry: Dictionary, intent: String = "apply") -> Dictionary:
 	var note := text.strip_edges()
 	var body := {
 		"teamId": team_id,
 		"text": note if note != "" else DEFAULT_TEXT,
 		"clientReportId": client_report_id,
+		"intent": intent,
 	}
 	var bytes: PackedByteArray = screenshot.get("bytes", PackedByteArray())
 	if not bytes.is_empty():
