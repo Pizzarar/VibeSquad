@@ -325,7 +325,7 @@ test("owner create, detail, patch, archive and squad filters", async () => {
   }
 });
 
-test("long owner pitches and Slates survive the HTTP route and reach every seat intact", async () => {
+test("long owner pitches and Slates survive the HTTP route and reach every seat intact", { timeout: 5000 }, async () => {
   const slate = "界".repeat(199_990) + "Slate end!";
   const { status, room } = await call("POST", "rooms", { ...spec, slate });
   assert.equal(status, 200);
@@ -337,8 +337,12 @@ test("long owner pitches and Slates survive the HTTP route and reach every seat 
   };
   for (const length of [20_000, 200_000]) {
     const pitch = "  " + "é".repeat(length - 4) + "  ";
+    const finished = Promise.withResolvers();
+    opts.onUpdate = ({ reply }) => { if (reply.seatIndex === 2) finished.resolve(); };
     const result = await call("POST", "rooms/" + room.id + "/round", { message: pitch });
-    assert.equal(result.status, 200);
+    assert.equal(result.status, 202);
+    assert.equal(result.roundId, result.round.roundId);
+    await finished.promise;
     assert.equal(result.round.owner, pitch);
     assert.equal(stored()[0].rounds.at(-1).owner, pitch);
     assert.equal(prompts.length, 3);
@@ -369,6 +373,74 @@ test("oversized pitch and Slate return HTTP 400 without mutating the room", asyn
   assert.deepEqual(storedRoom.rounds, []);
 });
 
+test("POST accepts a blocked round before seat zero completes, GET tracks progress and stop works immediately", { timeout: 5000 }, async () => {
+  const { id } = await service.create({ ...spec, lineup: lineup(2) });
+  const path = `rooms/${id}`;
+  const latest = async () => (await call("GET", path)).room.rounds.at(-1);
+  const first = Promise.withResolvers();
+  const second = Promise.withResolvers();
+  const nextSeat = Promise.withResolvers();
+  const finished = Promise.withResolvers();
+  opts.timeoutMs = 4000;
+  let calls = 0;
+  opts.runGuest = () => {
+    if (++calls === 1) return first.promise;
+    nextSeat.resolve();
+    return second.promise;
+  };
+  opts.onUpdate = ({ reply }) => { if (reply.seatIndex === 1) finished.resolve(); };
+
+  const accepted = await call("POST", path + "/round", { message: "go" });
+  assert.equal(accepted.status, 202);
+  assert.ok(accepted.ok && accepted.roundId);
+  assert.equal(accepted.roundId, accepted.round.roundId);
+  assert.deepEqual(accepted.room.rounds.at(-1), accepted.round);
+  assert.equal(accepted.round.status, "running");
+  assert.deepEqual(accepted.round.replies, []);
+  assert.ok(Number.isFinite(Date.parse(accepted.round.seatStartedAt)));
+  assert.deepEqual(await latest(), accepted.round);
+  first.resolve(answer("first reply"));
+  await nextSeat.promise;
+  const partial = await latest();
+  assert.equal(partial.status, "running");
+  assert.equal(partial.replies[0].text, "first reply");
+  assert.ok(Date.parse(partial.seatStartedAt) > Date.parse(accepted.round.seatStartedAt));
+  second.resolve(final());
+  await finished.promise;
+  const done = await latest();
+  assert.equal(done.roundId, accepted.roundId);
+  assert.equal(done.status, "done");
+  assert.equal(done.replies.length, 2);
+
+  let signal;
+  opts.runGuest = args => {
+    signal = args.signal;
+    return new Promise(() => {});
+  };
+  const again = await call("POST", path + "/round", { message: "stop me" });
+  assert.equal(again.status, 202);
+  const stopped = await call("POST", path + "/stop");
+  assert.equal(stopped.status, 200);
+  assert.ok(signal.aborted);
+  assert.equal((await latest()).status, "stopped");
+  assert.deepEqual(stopped.room.rounds.at(-1).replies, []);
+});
+
+test("an unexpected relay failure stops the detached round and unlocks the room", async t => {
+  const { id } = await service.create({ ...spec, lineup: lineup(1) });
+  const warning = t.mock.method(console, "warn", () => {});
+  const failure = new Error("unreadable guest result");
+  opts.runGuest = () => ({ ok: true, get text() { throw failure; } });
+  const { done, roundId } = await service.startRound(id, { message: "go" });
+  const { round } = await done;
+  assert.equal(round.roundId, roundId);
+  assert.equal(round.status, "stopped");
+  assert.deepEqual(service.get(id).rounds.at(-1), round);
+  assert.equal(warning.mock.calls[0].arguments[1], failure);
+  opts.runGuest = () => final();
+  assert.equal((await service.round(id, { message: "retry" })).round.status, "done");
+});
+
 test("round and each reply are durable before next seat, conflicts are 409, stop aborts and skips remaining seats", { timeout: 5000 }, async () => {
   const { id } = await service.create(spec);
   for (const prefix of ["rooms/", ""]) {
@@ -385,10 +457,12 @@ test("round and each reply are durable before next seat, conflicts are 409, stop
       return new Promise(() => {});
     };
     opts.onUpdate = event => events.push({ event, persisted: stored()[0].rounds.at(-1) });
-    const pending = call("POST", `${prefix}${id}/round`, { message: "hello" });
+    const accepted = await call("POST", `${prefix}${id}/round`, { message: "hello" });
+    assert.equal(accepted.status, 202);
+    assert.equal(accepted.roundId, accepted.round.roundId);
     const signal = await started.promise;
     const current = (await call("GET", `rooms/${id}`)).room.rounds.at(-1);
-    assert.deepEqual(atStart, { ...current, replies: [] });
+    assert.deepEqual(atStart, accepted.round);
     assert.equal(current.status, "running");
     assert.equal(current.replies.length, 1);
     assert.deepEqual(events, [{
@@ -402,7 +476,7 @@ test("round and each reply are durable before next seat, conflicts are 409, stop
     assert.deepEqual(sends, []);
     const stopped = await call("POST", `${prefix}${id}/stop`);
     assert.equal(stopped.room.rounds.at(-1).status, "stopped");
-    assert.equal((await pending).round.status, "stopped");
+    assert.equal(stopped.room.rounds.at(-1).roundId, accepted.roundId);
     assert.ok(signal.aborted);
     assert.equal(count, 2);
     assert.equal(stored()[0].rounds.at(-1).replies.length, 1);

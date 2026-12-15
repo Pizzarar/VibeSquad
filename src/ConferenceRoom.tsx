@@ -139,6 +139,18 @@ function ReplyCard({ reply, open, onToggle }: { reply: Reply; open: boolean; onT
   );
 }
 
+function Thinking({ startedAt }: { startedAt: string }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const timer = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
+  const seconds = Math.max(0, Math.floor((now - Date.parse(startedAt)) / 1000));
+  return <span className="conf-thinking">thinking
+    {Number.isFinite(seconds) && <span role="timer"> · {Math.floor(seconds / 60)}:{String(seconds % 60).padStart(2, "0")}</span>}
+  </span>;
+}
+
 function RoundCard({ round, number, current, thinking, openSeat, onSeat }: {
   round: Round; number: number; current: boolean; thinking?: Seat;
   openSeat?: number; onSeat: (seatIndex: number | undefined) => void;
@@ -176,7 +188,7 @@ function RoundCard({ round, number, current, thinking, openSeat, onSeat }: {
         {thinking && <article className="conf-reply-preview conf-active-seat" data-relay-card role="status">
           <GuestFace family={thinking.family} size={20} />
           <strong className="conf-preview">{thinking.label}</strong>
-          <span className="conf-thinking">thinking…</span>
+          <Thinking key={round.replies.length} startedAt={round.seatStartedAt || round.ts} />
         </article>}
       </div>
     </section>
@@ -224,6 +236,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     return () => abort.abort();
   }, [id]);
 
+  // Restart when pitching ends to discard GETs started before the pitch was accepted.
   useEffect(() => {
     if (!poll) return;
     const abort = new AbortController();
@@ -231,7 +244,10 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     async function refresh() {
       try {
         const { room } = await conference.get(id, abort.signal);
-        if (!abort.signal.aborted) setRoom(room);
+        if (!abort.signal.aborted) {
+          setRoom(room);
+          setError("");
+        }
       } catch (error) {
         if (!abort.signal.aborted) setError(errorText(error));
       } finally {
@@ -240,7 +256,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     }
     void refresh();
     return () => { abort.abort(); clearTimeout(timer); };
-  }, [id, poll]);
+  }, [id, poll, pitching]);
 
   function scrollToLatest() {
     const chat = relay.current;

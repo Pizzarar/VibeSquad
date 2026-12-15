@@ -222,13 +222,13 @@ export function createConferenceRoom(opts = {}) {
       return room;
     });
   }
-  async function stop(id) {
+  async function stop(id, expectedRoundId) {
     // Persist before signalling. This can also close an interrupted round
     // left on disk by a server restart.
     const room = await write(rooms => {
       const current = roomById(rooms, id);
-      if (running(current)) {
-        const round = current.rounds.at(-1);
+      const round = current.rounds.at(-1);
+      if (running(current) && (!expectedRoundId || round.roundId === expectedRoundId)) {
         round.status = "stopped";
         current.slateFlagged = !round.slateParseOk;
       }
@@ -238,23 +238,38 @@ export function createConferenceRoom(opts = {}) {
     return room;
   }
 
-  async function round(id, input) {
+  async function startRound(id, input) {
     const owner = required(input.message ?? input.owner, "message", MAX_MESSAGE_CHARS, { trim: false });
     const roundId = randomUUID();
+    const room = await write(rooms => {
+      const current = roomById(rooms, id);
+      if (running(current)) throw new RoomError(409, "round in progress");
+      current.lineup = validateLineup(current.lineup, opts.capOpts);
+      const ts = timestamp();
+      current.rounds.push({
+        roundId, ts, seatStartedAt: ts, owner, status: "running", replies: [],
+        slateAfter: current.slate, slateParseOk: false,
+      });
+      current.rounds = current.rounds.slice(-CONFERENCE_ROUNDS_KEEP);
+      return current;
+    });
     const controller = new AbortController();
     controllers.set(roundId, controller);
+    const done = relay(room, controller);
+    // HTTP callers detach here. Observe even a failure to persist the stop.
+    done.catch(error => console.warn("conference relay cleanup failed", error));
+    return { room, round: room.rounds.at(-1), roundId, done };
+  }
+
+  async function round(id, input) {
+    const { done } = await startRound(id, input);
+    return done;
+  }
+
+  async function relay(room, controller) {
+    const { id } = room;
+    const { roundId, owner } = room.rounds.at(-1);
     try {
-      let room = await write(rooms => {
-        const current = roomById(rooms, id);
-        if (running(current)) throw new RoomError(409, "round in progress");
-        current.lineup = validateLineup(current.lineup, opts.capOpts);
-        current.rounds.push({
-          roundId, ts: timestamp(), owner, status: "running", replies: [],
-          slateAfter: current.slate, slateParseOk: false,
-        });
-        current.rounds = current.rounds.slice(-CONFERENCE_ROUNDS_KEEP);
-        return current;
-      });
       const slate = room.slate; // fixed for this round even when the finalizer goes first
       for (let i = 0; i < room.lineup.length && !controller.signal.aborted; i++) {
         const seat = room.lineup[i];
@@ -275,6 +290,7 @@ export function createConferenceRoom(opts = {}) {
             active.slateAfter = current.slate;
           }
           if (i === current.lineup.length - 1) active.status = "done";
+          else active.seatStartedAt = timestamp();
           return current;
         });
         const latest = room.rounds.at(-1);
@@ -288,10 +304,13 @@ export function createConferenceRoom(opts = {}) {
         catch (e) { console.warn("conference update failed", e); }
       }
       if (controller.signal.aborted) room = roomById(read(), id);
-      return { room, round: room.rounds.find(r => r.roundId === roundId) };
+    } catch (error) {
+      console.warn("conference relay failed", error);
+      room = await stop(id, roundId);
     } finally {
       controllers.delete(roundId);
     }
+    return { room, round: room.rounds.find(r => r.roundId === roundId) };
   }
   function graduationRoom(id) {
     const room = roomById(read(), id);
@@ -319,7 +338,7 @@ export function createConferenceRoom(opts = {}) {
     return read().filter(r => (!squad || r.squad === squad) && (includeArchived || !r.archived))
       .map(({ rounds, ...room }) => ({ ...room, roundCount: rounds.length, status: rounds.at(-1)?.status }));
   }
-  return { create, graduate, get: id => roomById(read(), id), list, patch, round, stop };
+  return { create, graduate, get: id => roomById(read(), id), list, patch, round, startRound, stop };
 }
 
 export async function handleConference(req, res, ctx) {
@@ -345,7 +364,10 @@ export async function handleConference(req, res, ctx) {
     try { body = await ctx.readBody(req); }
     catch (e) { return e.status === 413 ? fail(413, "payload too large") : fail(400, "invalid JSON body"); }
     if (!body || typeof body !== "object" || Array.isArray(body)) return fail(400, "object required");
-    if (action) return ok(await service.round(action[1], body));
+    if (action) {
+      const { room, round, roundId } = await service.startRound(action[1], body);
+      return ctx.sendJson(res, 202, { ok: true, roundId, room, round });
+    }
     return ok({ room: detail ? await service.patch(detail[1], body) : await service.create(body) });
   } catch (e) {
     if (e instanceof RoomError) return fail(e.status, e.message);
