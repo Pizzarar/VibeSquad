@@ -145,7 +145,7 @@ test('counts terse feedback and distinct events with identical redacted excerpts
   assert.doesNotMatch(JSON.stringify(report), /dropoff|exports/i);
 });
 
-test('cached troubleshooting, verification, and perspective labels do not count as preference evidence', async (t) => {
+test('rejects troubleshooting, verification, state questions, perspective and next-step questions', async (t) => {
   const { home, run, lines } = fixture(t);
   const cases = [
     ['Double-click the app and click Run now on the scanner.', 'am i using wrong or is something wwrong', 'clarify'],
@@ -155,6 +155,10 @@ test('cached troubleshooting, verification, and perspective labels do not count 
     ['Make the paper account $25,000 or more, then put those keys into Setup.',
       'can you adjust the account balance or do i have to make anotehr', 'missing-options'],
     ['The restart finished cleanly.', 'their leans will be fine im sure i justclicked into the room and didnt see anything', 'clarify'],
+    ['The retry window starts after the next restart.', "I'm very confused what is going on, we still don't have usage on the card.", 'clarify'],
+    ['The change postpones the next restart.', "What's happening with the stalled workers?", 'clarify'],
+    ['The release is staged.', 'Does the build include the new export?', 'clarify'],
+    ['You can upload a replacement.', 'Could you rename this or will we need to upload it again?', 'missing-options'],
   ];
   run('prefs-run', 'prefs-lane', cases.flatMap(([reply, ask], i) => [
     output(2 * i, reply), input(2 * i + 1, ask, { seq: i + 1 }),
@@ -163,39 +167,49 @@ test('cached troubleshooting, verification, and perspective labels do not count 
     agentId: 'prefs-run', seq: i + 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
     label: { bucket: 'presentation', sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
   })));
-  const report = await auditPreferences({ home, since: when(0), now: when(10) });
-  assert.equal(report.presentationInputs, 5);
+  const report = await auditPreferences({ home, since: when(0), now: when(2 * cases.length) });
+  assert.equal(report.presentationInputs, cases.length);
   assert.deepEqual(report.evidence, []);
   assert.deepEqual(report.candidates, []);
-  assert.deepEqual(report.reviewed.map(({ kept }) => kept), [false, false, false, false, false]);
-  assert.ok(report.reviewed.every(({ reason, previousOutput }) => reason && previousOutput.length <= 150));
+  assert.ok(report.reviewed.every(({ kept, reason, previousOutput }) => !kept && reason && previousOutput.length <= 150));
+  const reasons = report.reviewed.map(({ reason }) => reason);
+  assert.equal(reasons[0], reasons[4]);
+  assert.equal(reasons[1], reasons[7]);
+  assert.equal(reasons[3], reasons[8]);
+  assert.equal(reasons[5], reasons[6]);
 });
 
-test('reviews delayed scrolling feedback and consumes each reply at the next owner input', async (t) => {
+test('reviews delayed reply feedback once and excludes product reports', async (t) => {
   const { home, run, lines } = fixture(t);
   const id = 'conference-run';
   run(id, 'conference', [
-    output(0, 'The conference shows every answer in full.'),
+    output(0, 'Each answer currently shows in full.'),
     input(1000, 'Internal status update', { owner: false }),
-    input(1667, 'confrence jsut keeps expand lmao i scroll forever', { seq: 1 }),
+    input(1667, 'Could you put your answer in a compact list?', { seq: 1 }),
     input(1668, 'tldr', { seq: 2 }),
     output(1669, 'I added the summary above the answers.'),
     input(1670, 'table pls', { seq: 3 }),
     output(1671, 'I am comparing the current two approaches.'),
     input(1672, 'what i want from you is to consider other approaches. a different idea was not considered.', { seq: 4 }),
+    output(1673, 'I need a decision on the disk cleanup.'),
+    input(1674, 'confrence jsut keeps expand lmao i scroll forever', { seq: 5 }),
+    output(1675, 'The next build is scheduled.'),
+    input(1676, 'the menu freezes on open', { seq: 6 }),
   ]);
   lines('trust/labels.jsonl', [
-    ['revise', 'tweak'], ['presentation', 'reformat'], ['presentation', 'reformat'], ['perspective', 'new-angle'],
+    ['presentation', 'reformat'], ['presentation', 'reformat'], ['presentation', 'reformat'], ['perspective', 'new-angle'],
+    ['revise', 'tweak'], ['other', 'bug-report'],
   ].map(([bucket, sub], i) => ({
     agentId: id, seq: i + 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
     label: { bucket, sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
   })));
 
-  const report = await auditPreferences({ home, since: when(1000), now: when(1673) });
+  const report = await auditPreferences({ home, since: when(1000), now: when(1677) });
   assert.deepEqual(report.reviewed.map(({ kept, label }) => [kept, label]), [
-    [true, 'revise/tweak'], [false, 'presentation/reformat'], [true, 'presentation/reformat'], [false, 'perspective/new-angle'],
+    [true, 'presentation/reformat'], [false, 'presentation/reformat'], [true, 'presentation/reformat'], [false, 'perspective/new-angle'],
   ]);
-  assert.match(report.reviewed[0].previousOutput, /conference/);
+  assert.equal(report.cachedInputs, 6);
+  assert.match(report.reviewed[0].previousOutput, /answer/);
   assert.equal(report.reviewed[1].previousOutput, null);
   assert.equal(report.candidates[0].signal, 'reformat');
   assert.equal(report.candidates[0].evidenceCount, 2);

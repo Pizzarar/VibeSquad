@@ -493,38 +493,36 @@ const PREFERENCE_RULES = {
   },
 };
 
-// Formatting feedback on an already displayed discussion can be cached as
-// revise when the layout is rendered by the app.
-function reportsScrollingOverload(text) {
-  return /\b(?:scroll(?:s|ed|ing)? forever|too much scroll(?:ing)?)\b/i.test(text)
-    && /\b(?:expand\w*|long|full (?:answers?|repl(?:y|ies)))\b/i.test(text);
-}
-
-function assessPreference({ text, preferenceReply }, label, scrollingOverload) {
+function assessPreference({ text, preferenceReply }, label) {
   if (!preferenceReply) return { reason: 'No preceding reply since the previous owner input.' };
   if (label.bucket === 'perspective') return { reason: 'The cached Haiku label identifies a request for a different perspective.' };
-  if (scrollingOverload) return { signal: 'reformat', reason: 'The follow-up reports a layout problem: expanding output requires excessive scrolling.' };
+  if (label.bucket !== 'presentation') return { reason: 'The cached Haiku label is outside the presentation bucket.' };
 
   const ask = text.trim().replace(/[’‘]/g, "'").replace(/\s+/g, ' ');
   switch (label.sub) {
-    case 'clarify':
+    case 'clarify': {
+      const refersToReply = /\b(?:(?:explain|clarify|rephrase|understand) your (?:reply|answer|explanation|wording)|what (?:do|did) you mean|what does (?:that|this|it) mean)\b/i.test(ask);
+      if (refersToReply) {
+        return { signal: 'clarify', reason: 'The follow-up explicitly asks about the wording or meaning of the preceding reply.' };
+      }
       if (/\b(?:(?:just\s*)?clicked|tapped|opened|tried|using (?:it )?wrong|didn'?t see anything)\b/i.test(ask)) {
-        return { reason: 'The follow-up is a troubleshooting question or reports behavior the reader encountered.' };
+        return { reason: 'The follow-up describes a troubleshooting step or product behavior.' };
       }
-      if (/^(?:did|does|has) (?:it|this|that) (?:have|include|ship|land|cover)\b/i.test(ask)) {
-        return { reason: 'The follow-up asks what shipped or was included.' };
+      if (/^(?:did|does|has) (?:it|this|that|the (?:change|build|release|update)) (?:have|include|ship|land|cover)\b/i.test(ask)) {
+        return { reason: 'The follow-up verifies the contents or delivery of a change.' };
       }
-      if (/\bconfused what is going on\b/i.test(ask)) {
-        return { reason: 'The follow-up asks about the state of the work and cites operating symptoms.' };
+      if (/\b(?:what(?:'s| is) (?:going on|happening)|why (?:is|are) .{1,80} happening|what(?:'s| is) the (?:current )?status)\b/i.test(ask)) {
+        return { reason: 'The follow-up asks about system or project state.' };
       }
       return { signal: 'clarify', reason: 'Haiku labelled the follow-up as a request to clarify the preceding reply.' };
+    }
     case 'reformat':
       return { signal: 'reformat', reason: 'Haiku labelled the follow-up as feedback on the format or length of the preceding reply.' };
     case 'missing-options':
       if (/\b(?:consider|explore|look at) (?:some )?(?:other|different)\b/i.test(ask)) {
         return { reason: 'The follow-up asks the agent to explore a different direction.' };
       }
-      if (/\bor do i have to\b/i.test(ask)) {
+      if (/^(?:can|could|would)\b.*\bor (?:do|would|will) (?:i|we) (?:need|have) to\b/i.test(ask)) {
         return { reason: 'The reader asks whether a new course of action is possible.' };
       }
       if (detectPriorOptions(preferenceReply.text)) {
@@ -540,9 +538,9 @@ function assessPreference({ text, preferenceReply }, label, scrollingOverload) {
 // even when the shared scrubber cannot recognize them as sensitive.
 const SAMPLE_WORDS = new Set(`a about account across actually adjust all already alternatives am and answer answers any anything
   are as at available balance be because been before better both bug but can can't cap capped card cards change
-  choice choose clarify clear cleanup clicked collapse conference confrence confused consider considered could current cut-off did disk didn't different do does don't done dropped each easy
+  choice choose clarify clear cleanup clicked collapse conference confused consider considered could current cut-off did disk didn't different do does don't done dropped each easy
   enough even every expand expanding explanation explain fine first fix folder for forever format from get getting give
-  go going had has have held here's how huh i i'm if in initial input is it it's jsut just keep keeps last lean leans let limit
+  go going had has have held here's how huh i i'm if in initial input is it it's just keep keeps last lean leans let limit
   line lines list live long longer made make many may mean message missing more most much need next no normal not now
   of ok okay on one only option options or other our out output overview part please point prompt push pushed question
   ready reply report restart right same say scroll scrolling seat see sent should short shorter show simple so something still
@@ -576,10 +574,9 @@ export async function auditPreferences({ home = process.env.VIBESQUAD_HOME || pa
     seen.add(key);
     cachedInputs++;
     const presentation = bucket === 'presentation' || cachedLabel.bucket === 'presentation';
-    const scrollingOverload = ['revise', 'presentation'].includes(cachedLabel.bucket) && reportsScrollingOverload(input.text);
-    if (!presentation && !scrollingOverload) continue;
-    if (presentation) presentationInputs++;
-    const { signal, reason } = assessPreference(input, cachedLabel, scrollingOverload);
+    if (!presentation) continue;
+    presentationInputs++;
+    const { signal, reason } = assessPreference(input, cachedLabel);
     const snippet = preferenceSample(input.text);
     const previousOutput = input.preferenceReply ? preferenceSample(input.preferenceReply.text, 150) : null;
     const item = { snippet, previousOutput, reason };
