@@ -1,0 +1,6 @@
+schemaVersion: 1
+type: fac
+schema:
+  type: object
+  properties:
+    alignment: { type: string }

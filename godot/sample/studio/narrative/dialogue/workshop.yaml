@@ -1,0 +1,14 @@
+schemaVersion: 1
+id: dlg.workshop
+speaker: npc.ada
+start: start
+nodes:
+  start:
+    text: The lens is on the bench.
+    startsQuest: quest.light_beacon
+    choices:
+      - text: Inspect the lens.
+        to: dlg.lens#start
+        sets: { inspected_bench: true }
+      - text: Check the log.
+        to: dlg.log#missing

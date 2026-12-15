@@ -1,0 +1,11 @@
+schemaVersion: 1
+id: quest.repair_lens
+title: Repair the Lens
+giver: npc.ada
+requires: { quests: [quest.calibrate_lens] }
+steps:
+  - id: clean
+    text: Clean the lens.
+    dialogue: dlg.lens
+outcomes:
+  - id: repaired

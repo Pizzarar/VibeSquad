@@ -62,6 +62,11 @@ Attribution format used across plans, commits, `CREDITS.md`, and release notes:
 
 - Implemented Codex ACP adapter (probe, pricing, plan-limit placeholder) — Thanks to **codex-acp** by `Zed Industries`
 
+## Storybook Studio dependencies
+
+- **yaml 2.9.1** by `eemeli` (ISC) — Storybook Studio YAML parsing for the server and CLI.
+- **Ajv 8.20.0** by `Evgeny Poberezkin` and contributors (MIT) — development-only JSON Schema validation for the Studio fixtures.
+
 ==============================================================================
 Paseo (the project VibeSquad's agent orchestration was originally built on) - Apache-2.0
 Copyright (c) 2025-present Mohamed Boudra
@@ -119,6 +124,7 @@ strip-ansi@6.0.1  MIT
 which-module@2.0.1  ISC
 wrap-ansi@6.2.0  MIT
 y18n@4.0.3  ISC
+yaml@2.9.1  ISC
 yargs@15.4.1  MIT
 yargs-parser@18.1.3  ISC
 
@@ -1804,6 +1810,21 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 
 --- y18n@4.0.3 (ISC) ---
 Copyright (c) 2015, Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any purpose
+with or without fee is hereby granted, provided that the above copyright notice
+and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM LOSS
+OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER
+TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
+THIS SOFTWARE.
+
+--- yaml@2.9.1 (ISC) ---
+Copyright Eemeli Aro
 
 Permission to use, copy, modify, and/or distribute this software for any purpose
 with or without fee is hereby granted, provided that the above copyright notice

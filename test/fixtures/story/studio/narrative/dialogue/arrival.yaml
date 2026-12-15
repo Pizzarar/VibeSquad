@@ -1,0 +1,17 @@
+schemaVersion: 1
+id: dlg.arrival
+speaker: npc.ada
+start: start
+nodes:
+  start:
+    text: The beacon has gone dark.
+    choices:
+      - text: Take me to the workshop.
+        to: dlg.workshop#start
+      - text: I'll look around first.
+        to: wander
+  wander:
+    text: Mind the tide.
+  aside:
+    text: The fog is coming in.
+    end: true
