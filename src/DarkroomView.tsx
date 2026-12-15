@@ -6,17 +6,22 @@ import {
   annotationLabel, buildDarkroomExportPayload, containsImagePoint, normalizeDragBox, renderAnnotationThumbnail, screenToNatural,
   type Annotation, type Bbox,
 } from "./darkroomAnnotate";
-import { assembleDarkroomSendPayload, resolveDarkroomTargets } from "./darkroomDispatch";
+import { assembleDarkroomSendPayload, assembleMissingSlotBrief, resolveDarkroomTargets } from "./darkroomDispatch";
 import { DEMO, sendMessage } from "./paseo";
 import type { TeamView } from "./teams";
 import { useSelectedId } from "./ui";
 import { closeDarkroom, useDarkroomTarget } from "./darkroomNavigation";
 import {
-  assetKey, centerImage, filterMedia, generatedMediaUrl, groupMedia, indexGeneratedMedia, indexMedia, initialMediaPages,
-  GROUP_PAGE_SIZE, panStage, resolvePromotedAsset, roundToken, sliceMediaPage, zoomStage,
-  type GeneratedAssetIndex, type MediaAsset, type MediaKind, type Point, type Size, type SourceFilter, type StageTransform,
+  assetKey, centerImage, generatedMediaUrl, indexGeneratedMedia, indexMedia,
+  panStage, resolvePromotedAsset, roundToken, zoomStage,
+  type GeneratedAssetIndex, type MediaAsset, type Point, type Size, type StageTransform,
 } from "./darkroomLogic";
-import { vsListProjectMedia, vsReadMedia } from "./vsFiles";
+import {
+  addMissingSlot, assetStatus, boardKind, boardTabs, buildSubjects, filterSubjects, isPrunable, loadMissingSlots,
+  mergeMissingSlots, parseMissingSlots, removeMissingSlot, unresolvedSlots,
+  type BoardAsset, type BoardSort, type BoardTab, type MissingSlot,
+} from "./darkroomBoard";
+import { vsListProjectMedia, vsReadMedia, vsReadFile, VsFilesError } from "./vsFiles";
 import "./darkroom.css";
 
 type MediaLoad = { url: string; size: number } | { error: string };
@@ -59,46 +64,29 @@ function useMedia(cwd: string, asset: MediaAsset, enabled = true) {
 
 const dimensions = (size: Size) => `${size.width} × ${size.height}`;
 
-function AssetRow({ asset, cwd, selected, onSelect }: { asset: MediaAsset; cwd: string; selected: boolean; onSelect: () => void }) {
-  const row = useRef<HTMLButtonElement>(null);
+function BoardThumbnail({ cwd, asset }: { cwd: string; asset: MediaAsset }) {
+  const ref = useRef<HTMLSpanElement>(null);
   const [visible, setVisible] = useState(false);
-  const [imageSize, setImageSize] = useState<Size>();
   const [failed, setFailed] = useState(false);
-  const image = asset.kind === "image";
+  const image = asset.kind === "image" && !asset.manifest?.pruned;
   const media = useMedia(cwd, asset, image && visible);
-  const manifest = asset.manifest;
-  const sourceDetails = manifest && [manifest.source, roundToken(manifest.round), manifest.verdict, manifest.pruned && "Pruned"].filter(Boolean).join(" · ");
   useEffect(() => {
-    if (selected) row.current?.scrollIntoView({ block: "nearest" });
-  }, [selected]);
-  useEffect(() => {
-    if (!image || !row.current) return;
+    if (!image || !ref.current) return;
     const observer = new IntersectionObserver(([entry]) => {
       if (entry.isIntersecting) {
         setVisible(true);
         observer.disconnect();
       }
     }, { rootMargin: "120px" });
-    observer.observe(row.current);
+    observer.observe(ref.current);
     return () => observer.disconnect();
   }, [image]);
-
-  return (
-    <button ref={row} type="button" className="dr-asset" aria-pressed={selected} aria-label={asset.path} title={failed || (media && "error" in media) ? "Thumbnail unavailable" : undefined} onClick={onSelect}>
-      <span className="dr-thumb" aria-hidden="true">
-        {manifest?.pruned ? "–" : media && "url" in media && !failed
-          ? <img src={media.url} alt="" onError={() => setFailed(true)}
-              onLoad={({ currentTarget: el }) => setImageSize({ width: el.naturalWidth, height: el.naturalHeight })} />
-          : image ? failed || (media && "error" in media) ? "×" : "…" : asset.kind}
-      </span>
-      <span className="dr-asset-text">
-        <strong>{asset.name}</strong>
-        <span title={asset.path}>{asset.path}</span>
-        {sourceDetails && <span title={sourceDetails}>{sourceDetails}</span>}
-        {media && "size" in media && <span>{imageSize && `${dimensions(imageSize)} · `}{formatFileSize(media.size)}</span>}
-      </span>
-    </button>
-  );
+  return <span ref={ref} className="dr-board-thumb">
+    {asset.manifest?.pruned ? "Pruned" : !image ? asset.kind
+      : failed || (media && "error" in media) ? "Preview unavailable"
+      : media && "url" in media ? <img src={media.url} alt="" onError={() => setFailed(true)} />
+      : null}
+  </span>;
 }
 
 export type DarkroomOverlay = (image: Size, transform: StageTransform) => ReactNode;
@@ -348,8 +336,255 @@ type AssetAnnotations = { annotations: Annotation[]; nextNumber: number; selecte
 const emptyAnnotations: AssetAnnotations = { annotations: [], nextNumber: 1 };
 type BuildExport = () => ReturnType<typeof buildDarkroomExportPayload>;
 
-export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYou, stageOverlay, inspector }: {
+async function fetchBoardAssets(cwd: string, signal: AbortSignal, includeNoise = false): Promise<GeneratedAssetIndex> {
+  const response = await fetch(generatedMediaUrl(cwd) + (includeNoise ? "&includeNoise=1" : ""), { signal });
+  if (!response.ok) throw new Error("Could not load generated media.");
+  const result = await response.json();
+  if (!Array.isArray(result?.items)) throw new Error("Could not load generated media.");
+  return result;
+}
+
+type BoardChange = { verdict?: string; pinned?: boolean; pruned?: boolean };
+type BoardAction = "status" | "pin" | "prune";
+
+function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen, planned, artAgent,
+  loading, truncated, error, retry, onChange }: {
   projectId: string;
+  cwd?: string;
+  assets: BoardAsset[];
+  verdicts: Record<string, string>;
+  tab: BoardTab;
+  onTab: (tab: BoardTab) => void;
+  hidden: boolean;
+  onOpen: (asset: BoardAsset) => void;
+  planned: MissingSlot[];
+  artAgent?: Agent;
+  loading: boolean;
+  truncated?: boolean;
+  error: string;
+  retry?: () => void;
+  onChange: (assets: BoardAsset[], change: BoardChange) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const [kind, setKind] = useState("");
+  const [sort, setSort] = useState<BoardSort>("Needs Review");
+  const [size, setSize] = useState("M");
+  const [local, setLocal] = useState(() => loadMissingSlots(projectId, localStorage));
+  const [checked, setChecked] = useState(new Set<string>());
+  const [pending, setPending] = useState(false);
+  const [sending, setSending] = useState<string>();
+  const [notice, setNotice] = useState("");
+  const [actionError, setActionError] = useState("");
+  const scroll = useRef<HTMLDivElement>(null);
+  const position = useRef(0);
+  const opener = useRef<HTMLButtonElement>(null);
+  const addSlot = useRef<HTMLDivElement>(null);
+  const subjects = useMemo(() => buildSubjects(assets, verdicts), [assets, verdicts]);
+  const slots = useMemo(() => mergeMissingSlots(planned, local), [planned, local]);
+  const missing = useMemo(() => unresolvedSlots(slots, subjects), [slots, subjects]);
+  const kinds = useMemo(() => [...new Set([...assets.map(boardKind), ...slots.flatMap((slot) => slot.kind || [])])].sort(), [assets, slots]);
+  const activeKind = kinds.includes(kind) ? kind : "";
+  const visible = useMemo(() => tab === "Missing" ? [] : filterSubjects(subjects, tab, {
+    search, kind: activeKind, sort, verdicts,
+  }), [subjects, tab, search, activeKind, sort, verdicts]);
+  const visibleSlots = missing.filter((slot) => (!activeKind || slot.kind === activeKind)
+    && [slot.title, slot.kind, slot.brief, slot.unit].some((value) => value?.toLowerCase().includes(search.trim().toLowerCase())));
+  if (sort === "Name") visibleSlots.sort((a, b) => a.title.localeCompare(b.title));
+  if (sort === "Newest") visibleSlots.reverse();
+  const selected = tab === "Old / Cleanup" ? subjects.flatMap((card) =>
+    (card.buckets["Old / Cleanup"] ?? []).filter((asset) => isPrunable(asset) && checked.has(assetKey(asset)))) : [];
+  const selectedBytes = selected.reduce((sum, asset) => sum + (asset.manifest?.size ?? 0), 0);
+
+  useLayoutEffect(() => {
+    if (!hidden && scroll.current) {
+      scroll.current.scrollTop = position.current;
+      opener.current?.focus({ preventScroll: true });
+    }
+  }, [hidden]);
+
+  const mutate = async (action: BoardAction, items: BoardAsset[]) => {
+    if (!cwd || pending || DEMO) return;
+    const target = ({ manifest, path }: BoardAsset) => ({ source: manifest?.source ?? "project", path });
+    const change = action === "status" ? { verdict: "PASS" }
+      : action === "pin" ? { pinned: !items[0].manifest?.pinned } : { pruned: true };
+    const project = new URLSearchParams(generatedMediaUrl(cwd).split("?")[1]).get("project");
+    const body = action === "prune" ? { project, cwd, items: items.map(target) }
+      : { project, cwd, ...target(items[0]), ...change };
+    setPending(true);
+    setNotice("");
+    setActionError("");
+    try {
+      const response = await fetch("/__vibesquad/darkroom/" + action, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.ok) throw new Error(result.error || "Could not update this asset.");
+      onChange(items, change);
+      if (action === "prune") {
+        setChecked((current) => {
+          const next = new Set(current);
+          for (const asset of items) next.delete(assetKey(asset));
+          return next;
+        });
+        setNotice("Reclaimed " + formatFileSize(result.reclaimedBytes) + ".");
+      } else setNotice(action === "status" ? "Marked Good." : change.pinned ? "Pinned." : "Unpinned.");
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not update this asset.");
+    } finally {
+      setPending(false);
+    }
+  };
+
+  const generate = async (slot: MissingSlot) => {
+    if (!artAgent || sending || DEMO) return;
+    setNotice("");
+    setActionError("");
+    setSending(slot.id);
+    try {
+      await sendMessage(artAgent.id, assembleMissingSlotBrief(slot));
+      setNotice("Sent to " + (artAgent.title || artAgent.id) + ".");
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not send the brief.");
+    } finally {
+      setSending(undefined);
+    }
+  };
+
+  return <section className="dr-board" aria-label="Art Board" hidden={hidden}>
+    <div className="dr-board-controls">
+      <div className="dr-toolbar" role="group" aria-label="Art status">
+        {boardTabs.map((name) => {
+          const count = name === "Missing" ? missing.length : subjects.filter((card) => card.buckets[name]?.length).length;
+          return <button type="button" key={name} aria-pressed={tab === name} onClick={() => {
+            if (scroll.current) scroll.current.scrollTop = 0;
+            setChecked(new Set());
+            onTab(name);
+          }}>{name} <span className="dr-board-count">{count}</span></button>;
+        })}
+      </div>
+      <div className="dr-toolbar">
+        <input type="search" aria-label="Search art" placeholder="Search art…" value={search} onChange={(e) => { setSearch(e.target.value); setChecked(new Set()); }} />
+        <select aria-label="Kind" value={activeKind} onChange={(e) => { setKind(e.target.value); setChecked(new Set()); }}>
+          <option value="">All kinds</option>
+          {kinds.map((value) => <option key={value} value={value}>{value}</option>)}
+        </select>
+        <select aria-label="Sort" value={sort} onChange={(e) => setSort(e.target.value as BoardSort)}>
+          {(["Needs Review", "Newest", "Name"] as const).map((value) => <option key={value}>{value}</option>)}
+        </select>
+        <div className="dr-toolbar" role="group" aria-label="Tile size">
+          {["S", "M", "L"].map((value) => <button type="button" key={value} aria-pressed={size === value}
+            onClick={() => setSize(value)}>{value}</button>)}
+        </div>
+        {tab === "Missing" && <>
+          <button type="button" popoverTarget="dr-add-slot">+ Add Slot</button>
+          <div id="dr-add-slot" className="dr-slot-popover" popover="auto" ref={addSlot}>
+            <form onSubmit={(e) => {
+              e.preventDefault();
+              const form = e.currentTarget;
+              const fields = Object.fromEntries(new FormData(form));
+              const [slot] = parseMissingSlots([fields]);
+              if (!slot) return;
+              try {
+                setLocal(addMissingSlot(projectId, localStorage, slot));
+                setActionError("");
+                form.reset();
+                addSlot.current?.hidePopover();
+              } catch {
+                setActionError("Could not save the art slot.");
+              }
+            }}>
+              <label>Title <input name="title" required maxLength={120} /></label>
+              <label>Kind <input name="kind" list="dr-slot-kinds" maxLength={64} /></label>
+              <datalist id="dr-slot-kinds">{kinds.map((value) => <option key={value} value={value} />)}</datalist>
+              <label>Brief / notes <textarea name="brief" rows={4} maxLength={4000} /></label>
+              <button type="submit">Save slot</button>
+            </form>
+          </div>
+        </>}
+        {tab === "Old / Cleanup" && <button type="button" disabled={!selected.length || pending || DEMO}
+          onClick={() => void mutate("prune", selected)}>Prune Selected ({formatFileSize(selectedBytes)})</button>}
+        {notice && <span role="status">{notice}</span>}
+      </div>
+      {error && <div className="dr-toolbar"><span role="alert">{error}</span>{retry && <button onClick={retry}>Retry</button>}</div>}
+      {actionError && <div role="alert">{actionError}</div>}
+      {truncated && <div role="status">Media index limit reached. Some files are omitted.</div>}
+    </div>
+    <div className="dr-board-scroll" ref={scroll}>
+      {loading && !error && <p role="status">Indexing media…</p>}
+      {!loading && !error && !visible.length && (tab !== "Missing" || !visibleSlots.length) &&
+        <p>{search || activeKind ? "No matching art." : tab === "Missing" ? "No missing slots." : "No art in this status."}</p>}
+      <div className="dr-board-grid" data-size={size}>
+        {tab === "Missing" && visibleSlots.map((slot) => <article key={slot.id} className="dr-board-card">
+          <div className="dr-slot-details">
+            <strong>{slot.title}</strong>
+            {slot.kind && <span>{slot.kind}</span>}
+            {slot.brief && <p>{slot.brief}</p>}
+          </div>
+          <div className="dr-toolbar dr-slot-actions">
+            <button type="button" disabled={!artAgent || !!sending || DEMO}
+              title={!artAgent ? "No live Art Agent in this project" : undefined}
+              onClick={() => void generate(slot)}>{sending === slot.id ? "Sending…" : "Generate"}</button>
+            {local.some((item) => item.id === slot.id) && <button type="button" onClick={() => {
+              try {
+                setLocal(removeMissingSlot(projectId, localStorage, slot.id));
+                setActionError("");
+              } catch {
+                setActionError("Could not remove the art slot.");
+              }
+            }}>Remove</button>}
+          </div>
+        </article>)}
+        {cwd && visible.map(({ card, asset, eligible }) => {
+          const manifest = asset.manifest;
+          const live = !manifest?.pruned;
+          const canApprove = live && manifest?.source !== "repo-scratch" && tab !== "Good";
+          const canPin = live && manifest?.source === "generated";
+          const canPrune = isPrunable(asset);
+          const details = [boardKind(asset), card.takes.length > 1 && card.takes.length + " takes",
+            manifest?.pinned && "Pinned", verdicts[assetKey(asset)] ?? manifest?.verdict].filter(Boolean).join(" · ");
+          return <article key={card.id} className="dr-board-card">
+            <div className="dr-board-art">
+              <button type="button" className="dr-board-open" aria-label={card.title} aria-description={details}
+                title={card.takes.map((take) => take.path).join("\n")} onClick={(e) => {
+                  opener.current = e.currentTarget;
+                  position.current = scroll.current?.scrollTop ?? 0;
+                  onOpen(asset);
+                }}>
+                <BoardThumbnail key={assetKey(asset)} cwd={cwd} asset={asset} />
+                <span className="dr-board-caption"><strong>{card.title}</strong><span>{details}</span></span>
+              </button>
+              {(canApprove || canPin || canPrune) && <div className="dr-board-triage">
+                {canApprove && <button type="button" disabled={DEMO} aria-disabled={pending || undefined} onClick={() => void mutate("status", [asset])}>✓ Good</button>}
+                {canPin && <button type="button" aria-pressed={!!manifest?.pinned} disabled={DEMO} aria-disabled={pending || undefined}
+                  onClick={() => void mutate("pin", [asset])}>★ Pin</button>}
+                {canPrune && <button type="button" disabled={DEMO} aria-disabled={pending || undefined} onClick={() => void mutate("prune", [asset])}>✕ Trash</button>}
+              </div>}
+            </div>
+            {tab === "Old / Cleanup" && eligible.filter(isPrunable).map((take) => {
+              const key = assetKey(take);
+              return <label key={key} className="dr-board-check" title={take.path}>
+                <input type="checkbox" checked={checked.has(key)} disabled={pending || DEMO} onChange={(e) => {
+                  const checked = e.target.checked;
+                  setChecked((current) => {
+                    const next = new Set(current);
+                    if (checked) next.add(key);
+                    else next.delete(key);
+                    return next;
+                  });
+                }} />
+                <span>{take.name}</span>
+              </label>;
+            })}
+          </article>;
+        })}
+      </div>
+    </div>
+  </section>;
+}
+
+export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYou, stageOverlay, inspector, artAgent }: {
+  projectId: string;
+  artAgent?: Agent;
   name: string;
   onClose: () => void;
   needsYou?: number;
@@ -362,15 +597,16 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [generatedIndex, setGeneratedIndex] = useState<GeneratedAssetIndex>();
   const [generatedError, setGeneratedError] = useState("");
   const [generatedLoadAttempt, setGeneratedLoadAttempt] = useState(0);
-  const [source, setSource] = useState<SourceFilter>("all");
-  const [manifestKind, setManifestKind] = useState("");
   const [error, setError] = useState("");
   const [loadAttempt, setLoadAttempt] = useState(0);
-  const [search, setSearch] = useState("");
-  const [kind, setKind] = useState<MediaKind | "all">("all");
-  const [folders, setFolders] = useState(true);
-  const [folderOverrides, setFolderOverrides] = useState(() => new Map<string, boolean>());
-  const [pageSizes, setPageSizes] = useState(() => new Map<string, number>());
+  const [chosenTab, setTab] = useState<BoardTab>();
+  const tab = chosenTab ?? "Needs Review";
+  const [noise, setNoise] = useState<{ project: NonNullable<typeof index>; generated: GeneratedAssetIndex }>();
+  const [noiseError, setNoiseError] = useState("");
+  const [noiseAttempt, setNoiseAttempt] = useState(0);
+  const [slotError, setSlotError] = useState("");
+  const [planned, setPlanned] = useState<MissingSlot[]>([]);
+  const [changes, setChanges] = useState(new Map<string, { verdict?: string; pinned?: boolean; pruned?: boolean }>());
   const [selected, setSelected] = useState("");
   const [image, setImage] = useState<HTMLImageElement>();
   const [annotationsByPath, setAnnotationsByPath] = useState(() => new Map<string, AssetAnnotations>());
@@ -385,48 +621,80 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   useEffect(() => {
     if (!cwd) return;
     const abort = new AbortController();
-    fetch(generatedMediaUrl(cwd), { signal: abort.signal }).then(async (response) => {
-      if (!response.ok) throw new Error("Could not load generated media.");
-      const result = await response.json();
-      if (!Array.isArray(result?.items)) throw new Error("Could not load generated media.");
+    fetchBoardAssets(cwd, abort.signal).then((result) => {
       if (!abort.signal.aborted) setGeneratedIndex(result);
     }).catch(() => {
       if (!abort.signal.aborted) setGeneratedError("Could not load generated media.");
     });
     return () => abort.abort();
   }, [cwd, generatedLoadAttempt]);
+  const cleanupOpen = tab === "Old / Cleanup";
+  useEffect(() => {
+    if (!cwd || !index || !generatedIndex || !cleanupOpen || noise) return;
+    const abort = new AbortController();
+    Promise.all([vsListProjectMedia(projectId, abort.signal, true), fetchBoardAssets(cwd, abort.signal, true)])
+      .then(([project, generated]) => {
+        if (!abort.signal.aborted) setNoise({ project, generated });
+      }).catch(() => {
+        if (!abort.signal.aborted) setNoiseError("Could not load cleanup media.");
+      });
+    return () => abort.abort();
+  }, [projectId, cwd, index, generatedIndex, cleanupOpen, noise, noiseAttempt]);
+  useEffect(() => {
+    if (!cwd) return;
+    const abort = new AbortController();
+    vsReadFile(cwd, "art/darkroom-board.json", 1024 * 1024, abort.signal)
+      .then(({ bytes }) => {
+        if (!abort.signal.aborted) setPlanned(parseMissingSlots(JSON.parse(new TextDecoder().decode(bytes))));
+      }).catch((error: unknown) => {
+        if (!abort.signal.aborted && !(error instanceof VsFilesError && error.notFound)) {
+          setSlotError("Could not load art/darkroom-board.json.");
+        }
+      });
+    return () => abort.abort();
+  }, [cwd]);
+
+  const verdicts = useMemo(() => {
+    const values = { ...generatedIndex?.verdicts, ...noise?.generated.verdicts };
+    for (const [key, change] of changes) if (change.verdict) values[key] = change.verdict;
+    return values;
+  }, [generatedIndex, noise, changes]);
+  const projectAssets = useMemo(() => {
+    const paths = new Set([...(index?.files ?? []), ...(noise?.project.files ?? [])]);
+    return indexMedia([...paths]).map((asset) => ({
+      ...asset, modifiedAt: noise?.project.modifiedAt?.[asset.path] ?? index?.modifiedAt?.[asset.path],
+    }));
+  }, [index, noise]);
+  const assets = useMemo(() => {
+    const items = new Map([...indexGeneratedMedia(generatedIndex?.items ?? []), ...indexGeneratedMedia(noise?.generated.items ?? [])]
+      .map((asset) => [assetKey(asset), asset]));
+    return [...projectAssets, ...[...items.values()].flatMap((asset) => {
+      const change = changes.get(assetKey(asset));
+      if (change?.pruned && asset.manifest?.source === "scratch") return [];
+      return change ? [{ ...asset, manifest: { ...asset.manifest!, ...change } }] : [asset];
+    })];
+  }, [projectAssets, generatedIndex, noise, changes]);
+  useEffect(() => {
+    if (chosenTab || !index || !generatedIndex) return;
+    const statuses = new Set(assets.map((asset) => assetStatus(asset, verdicts)));
+    setTab(statuses.has("Needs Review") || !statuses.has("Good") ? "Needs Review" : "Good");
+  }, [chosenTab, index, generatedIndex, assets, verdicts]);
+  const asset = assets.find((item) => assetKey(item) === selected);
+  const returnToBoard = () => { setSelected(""); setImage(undefined); };
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || document.querySelector(".modal-back, [role='dialog']")) return;
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || document.querySelector(".modal-back, [role='dialog'], :popover-open")) return;
       e.preventDefault();
-      onClose();
+      if (selected) returnToBoard();
+      else onClose();
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [onClose]);
-
-  const projectAssets = useMemo(() => indexMedia(index?.files ?? []), [index]);
-  const generatedAssets = useMemo(() => indexGeneratedMedia(generatedIndex?.items ?? []), [generatedIndex]);
-  const assets = useMemo(() => [...projectAssets, ...generatedAssets], [projectAssets, generatedAssets]);
-  const manifestKinds = useMemo(() => [...new Set(generatedAssets.flatMap(({ manifest }) => manifest?.kind || []))].sort(), [generatedAssets]);
-  const groups = useMemo(() => groupMedia(filterMedia(assets, search, kind, source, manifestKind), folders),
-    [assets, search, kind, source, manifestKind, folders]);
-  const query = search.trim().toLowerCase();
-  const initialPages = useMemo(() => initialMediaPages(groups, query, selected), [groups, query, selected]);
-  const asset = assets.find((item) => assetKey(item) === selected);
+  }, [onClose, selected]);
   const selectAsset = (item: MediaAsset) => {
-    const key = assetKey(item);
-    if (selected === key) return;
+    if (selected === assetKey(item)) return;
     setImage(undefined);
-    setSelected(key);
-  };
-  const jumpToPromoted = (item: MediaAsset) => {
-    setSource("project");
-    setSearch("");
-    setKind("all");
-    setManifestKind("");
-    setFolderOverrides((current) => new Map(current).set(JSON.stringify(["", item.folder]), true));
-    selectAsset(item);
+    setSelected(assetKey(item));
   };
   const { annotations, selectedId } = annotationsByPath.get(selected) ?? emptyAnnotations;
   const updateAnnotations = (update: (state: AssetAnnotations) => AssetAnnotations) => {
@@ -459,74 +727,29 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           </button>
         )}
       </header>
-      <div className="dr-layout">
-        <aside className="dr-bin" aria-label="Media bin">
-          <h2>Media bin</h2>
-          <input type="search" aria-label="Search media" placeholder="Search media…" value={search} onChange={(e) => setSearch(e.target.value)} />
-          <div className="dr-toolbar dr-filters" role="group" aria-label="Media source">
-            {([["all", "All"], ["project", "Project"], ["generated", "Generated"]] as const).map(([key, label]) =>
-              <button key={key} type="button" aria-pressed={source === key} onClick={() => setSource(key)}>{label}</button>)}
-          </div>
-          <div className="dr-toolbar dr-filters" role="group" aria-label="Media kind">
-            {([["all", "All types"], ["image", "Images"], ["audio", "Audio"], ["video", "Video"]] as const).map(([key, label]) =>
-              <button key={key} aria-pressed={kind === key} onClick={() => setKind(key)}>{label}</button>)}
-          </div>
-          <div className="dr-toolbar dr-bin-options">
-            <button type="button" className="dr-group-toggle" aria-pressed={folders} onClick={() => setFolders(!folders)}>Group by folder</button>
-            {source !== "project" && manifestKinds.length > 0 && (
-              <select aria-label="Manifest kind" value={manifestKind} onChange={(e) => setManifestKind(e.target.value)}>
-                <option value="">Any kind</option>
-                {manifestKinds.map((value) => <option key={value} value={value}>{value}</option>)}
-              </select>
-            )}
-          </div>
-          {((source !== "generated" && index?.truncated) || (source !== "project" && generatedIndex?.truncated)) && <p className="dr-bin-status" role="status">Media index limit reached. Some files are omitted.</p>}
-          <div className="dr-assets">
-            {source !== "project" && generatedError && <div className="dr-toolbar dr-bin-error">
-              <p className="dr-bin-status" role="alert">{generatedError}</p>
-              <button type="button" onClick={() => { setGeneratedError(""); setGeneratedLoadAttempt(attempt => attempt + 1); }}>Retry</button>
-            </div>}
-            {error ? <div>
-              <p className="dr-bin-status" role="alert">{error}</p>
-              <button type="button" onClick={() => { setError(""); setLoadAttempt(attempt => attempt + 1); }}>Retry</button>
-            </div> : !index ? <p className="dr-bin-status" role="status">Indexing media…</p>
-              : source === "generated" && generatedError ? null
-              : source === "generated" && generatedIndex === undefined ? <p className="dr-bin-status" role="status">Indexing generated media…</p>
-              : source === "generated" && !generatedAssets.length ? <p className="dr-bin-status" role="status">No generated media available.</p>
-              : groups.size === 0 ? <p className="dr-bin-status" role="status">{assets.length ? "No matching media." : "No media files found."}</p>
-              : [...groups].map(([folder, entries]) => {
-                const folderKey = JSON.stringify([query, folder]);
-                const pageKey = JSON.stringify([folders, source, kind, manifestKind, query, folder]);
-                const initialSize = initialPages.get(folder);
-                const isOpen = !folders || (folderOverrides.get(folderKey) ?? initialSize !== undefined);
-                const count = pageSizes.get(pageKey) ?? initialSize ?? GROUP_PAGE_SIZE;
-                const page = isOpen ? sliceMediaPage(entries, count, selected) : [];
-                const remaining = entries.length - page.length;
-                return <section key={folder}>
-                  {folders && <h3>
-                    <button type="button" className="dr-folder-toggle" aria-expanded={isOpen}
-                      onClick={() => setFolderOverrides((current) => new Map(current).set(folderKey, !isOpen))}>
-                      <span aria-hidden="true">{isOpen ? "▾" : "▸"}</span>
-                      <span title={folder}>{folder || "Project root"}</span>
-                      <span>({entries.length})</span>
-                    </button>
-                  </h3>}
-                  {page.map((item) => <AssetRow key={assetKey(item)} asset={item} cwd={index.cwd} selected={assetKey(item) === selected}
-                    onSelect={() => selectAsset(item)} />)}
-                  {isOpen && remaining > 0 && <button type="button" className="dr-show-more"
-                    onClick={() => setPageSizes((current) => new Map(current).set(pageKey, count + GROUP_PAGE_SIZE))}>
-                    Show more ({remaining} remaining)
-                  </button>}
-                </section>;
-              })}
-          </div>
-        </aside>
+      <ArtBoard projectId={projectId} cwd={cwd} assets={assets} verdicts={verdicts} tab={tab} onTab={setTab}
+        hidden={!!asset} onOpen={selectAsset} planned={planned} artAgent={artAgent}
+        loading={!index || !generatedIndex || (cleanupOpen && !noise)}
+        truncated={index?.truncated || generatedIndex?.truncated || (cleanupOpen && (noise?.project.truncated || noise?.generated.truncated))}
+        error={error || generatedError || (cleanupOpen && noiseError) || (tab === "Missing" && slotError) || ""}
+        retry={error ? () => { setError(""); setLoadAttempt(loadAttempt + 1); }
+          : generatedError ? () => { setGeneratedError(""); setGeneratedLoadAttempt(generatedLoadAttempt + 1); }
+          : cleanupOpen && noiseError ? () => { setNoiseError(""); setNoiseAttempt(noiseAttempt + 1); } : undefined}
+        onChange={(items, change) => setChanges((current) => {
+          const next = new Map(current);
+          for (const item of items) {
+            const key = assetKey(item);
+            next.set(key, { ...next.get(key), ...change });
+          }
+          return next;
+        })} />
+      {asset && index && <div className="dr-layout">
         <section className="dr-preview" aria-label="Media preview">
-          {asset && index ? <AssetPreview key={selected} cwd={index.cwd} asset={asset}
-            promotedAsset={resolvePromotedAsset(projectAssets, index.cwd, asset.manifest?.promotedTo)} onPromoted={jumpToPromoted}
+          <div className="dr-toolbar"><button type="button" onClick={returnToBoard}>← Board</button></div>
+          <AssetPreview key={selected} cwd={index.cwd} asset={asset}
+            promotedAsset={resolvePromotedAsset(projectAssets, index.cwd, asset.manifest?.promotedTo)} onPromoted={selectAsset}
             annotations={annotations} selectedId={selectedId} onSelect={selectAnnotation} onAdd={addAnnotation} onImageLoad={setImage}
             overlay={stageOverlay && ((image, transform) => stageOverlay(asset, image, transform))} />
-            : <div className="dr-stage dr-stage-message">Select media to preview.</div>}
         </section>
         {(asset?.kind === "image" || footer != null) && <aside className="dr-inspector" aria-label="Annotations">
           <h2>Annotations</h2>
@@ -556,7 +779,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           </div>
           <footer className="dr-inspector-footer">{footer}</footer>
         </aside>}
-      </div>
+      </div>}
     </main>
   );
 }
@@ -632,7 +855,7 @@ export function DarkroomHost({ project, needsYou, onNeedsYou, onJump }: {
     { projectId: target.projectId, selectedAgentId },
   );
   return <DarkroomView key={target.projectId} projectId={target.projectId} name={project?.team.name ?? target.name}
-    onClose={closeDarkroom} needsYou={needsYou} onNeedsYou={onNeedsYou}
+    onClose={closeDarkroom} needsYou={needsYou} onNeedsYou={onNeedsYou} artAgent={targets.artAgents[0]}
     inspector={(asset, annotationCount, buildExport) => buildExport &&
       <DispatchFooter key={asset && assetKey(asset)} targets={targets} annotationCount={annotationCount} buildExport={buildExport} onJump={onJump} />} />;
 }

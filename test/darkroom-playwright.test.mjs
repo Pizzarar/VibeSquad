@@ -26,16 +26,24 @@ test("Darkroom project and generated media support navigation, annotations, crop
   await writeFile(join(cwd, "art", "frame.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><rect x="12" y="12" width="100" height="56" fill="teal"/></svg>');
   await writeFile(join(cwd, "example.ogg"), "");
   await writeFile(join(cwd, "art", "other.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"/>');
+  await writeFile(join(cwd, "art", "darkroom-board.json"), JSON.stringify({ slots: [
+    { title: "Pack Mule", kind: "cast", brief: "A patient mule" },
+    { title: "Frame", kind: "ui" },
+  ] }));
   const now = new Date().toISOString();
   const generated = {
     source: "generated", path: "lighttable/D4b/ink + dusk.png", name: "ink + dusk.png", ext: "png",
     size: 0, modifiedAt: now, lane: "lighttable", unit: "D4b", round: 2, kind: "cast",
     verdict: "PASS", tags: ["edge detail"], prompt: "Ink against frosted glass", promotedTo: "art/frame.svg",
   };
-  const longKind = "long-manifest-kind-that-must-fit-within-the-media-bin";
-  const otherGenerated = { source: "generated", path: "other.ogg", kind: longKind };
+  const draft = { ...generated, path: "lighttable/D4b/AI_gemini_2026-12-14_Dockmaster_Boss_v2.png",
+    verdict: undefined, promotedTo: undefined };
+  const persisted = { source: "generated", path: "lighttable/D4b/lobby.ogg", kind: "office" };
+  const history = { ...generated, path: "lighttable/D4b/delisted.png", pruned: true, promotedTo: undefined };
+  const trash = { ...draft, path: "lighttable/D4b/Bunker_Hall.png", kind: "office" };
   const legacyItems = [
-    { source: "scratch", path: "scratch.ogg" },
+    { source: "scratch", path: "scratch.ogg", size: 1048576 },
+    { source: "scratch", path: "scratch-second.ogg", size: 1048576 },
     { source: "repo-scratch", path: "repo-scratch.ogg" },
   ];
   const png = new PNG({ width: 160, height: 100 });
@@ -53,6 +61,10 @@ test("Darkroom project and generated media support navigation, annotations, crop
   const requests = [];
   let mediaRequests = 0;
   let generatedRequests = 0;
+  let noiseRequests = 0;
+  let historyReads = 0;
+  const mutations = [];
+  const noise = { source: "repo-scratch", path: "shots/noisy.ogg" };
   const retry = Promise.withResolvers();
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null }, async ({ baseUrl, openPage }) => {
     const errors = [];
@@ -69,7 +81,12 @@ test("Darkroom project and generated media support navigation, annotations, crop
           return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n` });
         }
         if (url.pathname.endsWith("/input")) {
-          requests.push({ path: url.pathname, body: route.request().postDataJSON() });
+          const body = route.request().postDataJSON();
+          if (body.text.includes("Generate a take for this Darkroom art slot")) {
+            requests.push({ path: url.pathname, body });
+            return route.fulfill({ json: { ok: true } });
+          }
+          requests.push({ path: url.pathname, body });
           if (requests.length === 1) return route.fulfill({ status: 503, json: { error: "Runner unavailable" } });
           await retry.promise;
           return route.fulfill({ json: { ok: true } });
@@ -85,18 +102,30 @@ test("Darkroom project and generated media support navigation, annotations, crop
           if (mediaRequests === 2) return route.fulfill({ contentType: "application/json", body: "{" });
           return route.fulfill(await handleFileList(req, {}, [cwd], sendJson, (id) => id === project.id ? cwd : undefined));
         }
+        if (/^\/__vibesquad\/darkroom\/(status|pin|prune)$/.test(url.pathname)) {
+          const body = route.request().postDataJSON();
+          mutations.push({ path: url.pathname, body });
+          assert.equal(body.project, basename(cwd));
+          assert.equal(body.cwd, cwd);
+          return route.fulfill({ json: { ok: true, reclaimedBytes: body.items?.length === 2 ? 2097152 : 4096 } });
+        }
         if (url.pathname === "/__vibesquad/darkroom/generated" || url.pathname === "/__vibesquad/darkroom/asset") {
           assert.equal(url.searchParams.get("project"), basename(cwd));
           assert.equal(url.searchParams.get("cwd"), cwd);
           if (url.pathname.endsWith("/generated")) {
             generatedRequests += 1;
             if (generatedRequests === 1) return route.fulfill({ status: 503 });
+            const includeNoise = url.searchParams.get("includeNoise") === "1";
+            if (includeNoise) noiseRequests++;
             return route.fulfill({ json: {
-              items: [generated, otherGenerated, ...legacyItems], counts: { generated: 2, scratch: 1, repoScratch: 1 }, truncated: false,
+              items: [generated, draft, trash, persisted, history, ...legacyItems, ...(includeNoise ? [noise] : [])],
+              verdicts: { ["generated:" + persisted.path]: "PASS" }, truncated: false,
             } });
           }
           assert.equal(url.searchParams.get("source"), "generated");
-          assert.equal(url.searchParams.get("path"), generated.path);
+          const path = url.searchParams.get("path");
+          if (path === history.path) historyReads++;
+          assert.ok([generated.path, draft.path, trash.path].includes(path), path);
           return route.fulfill({ contentType: "image/png", body: pngBytes });
         }
         if (url.pathname === "/__vibesquad/fs/read") {
@@ -135,53 +164,63 @@ test("Darkroom project and generated media support navigation, annotations, crop
       document.documentElement.dataset.vibe = "boring";
       delete document.documentElement.dataset.theme;
     });
-    const bin = page.getByRole("complementary", { name: "Media bin" });
-    const mediaError = bin.getByRole("alert");
-    const retryMedia = bin.getByRole("button", { name: "Retry", exact: true });
+    const board = page.getByRole("region", { name: "Art Board" });
+    const status = (name) => board.getByRole("button", { name: new RegExp("^" + name + " \\d+$") });
+    const card = (name) => board.getByRole("button", { name, exact: true });
+    const mediaError = board.getByRole("alert");
+    const retryMedia = board.getByRole("button", { name: "Retry", exact: true });
+    const backToBoard = page.getByRole("button", { name: "← Board", exact: true });
     for (const attempt of [1, 2]) {
       await mediaError.waitFor();
       assert.equal(await mediaError.textContent(), "Could not load project media.");
       assert.equal(mediaRequests, attempt);
       await retryMedia.click();
     }
-    await bin.getByRole("button", { name: "example.ogg" }).waitFor();
     await mediaError.waitFor();
     assert.equal(await mediaError.textContent(), "Could not load generated media.");
-    await bin.getByRole("group", { name: "Media source" }).getByRole("button", { name: "Generated" }).click();
-    assert.equal(await bin.getByText("No generated media available.").count(), 0);
-    await bin.getByRole("group", { name: "Media source" }).getByRole("button", { name: "Project" }).click();
-    await bin.getByRole("button", { name: "example.ogg" }).waitFor();
-    assert.equal(await mediaError.count(), 0);
-    await bin.getByRole("group", { name: "Media source" }).getByRole("button", { name: "All", exact: true }).click();
     await retryMedia.click();
-    await bin.getByRole("button", { name: generated.path, exact: true }).getByText("generated · r2 · PASS").waitFor();
-    for (const { path, source } of legacyItems) {
-      await bin.getByRole("button", { name: path, exact: true }).getByText(source, { exact: true }).waitFor();
-    }
+    await card("Dockmaster Boss").waitFor();
     assert.equal(await retryMedia.count(), 0);
     assert.equal(mediaRequests, 3);
+    assert.equal(noiseRequests, 0);
+    assert.match(await status("Needs Review").textContent(), /2$/);
+    const grid = board.locator(".dr-board-grid");
+    assert.ok((await grid.boundingBox()).width > 1150);
+    const tile = await card("Dockmaster Boss").boundingBox();
+    assert.ok(tile.width >= 180 && tile.width <= 220);
+    assert.ok(tile.height > 145);
+    for (const theme of ["dark", "light"]) {
+      await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
+      assert.equal(await status("Needs Review").evaluate((button) => getComputedStyle(button).color),
+        theme === "light" ? "rgb(0, 106, 104)" : "rgb(79, 214, 207)");
+      assert.equal(await status("Needs Review").getAttribute("aria-pressed"), "true");
+    }
+    await status("Good").click();
+    await card("Lobby").waitFor();
+    assert.equal(await card("Dockmaster Boss").count(), 0);
     await page.getByRole("button", { name: "Back", exact: true }).click();
     await page.waitForURL((url) => !url.searchParams.has("dr"));
     await page.getByTestId("project-tab-code").waitFor();
     await page.goForward();
-    await bin.waitFor();
+    await board.waitFor();
     await page.keyboard.press("Escape");
     await page.waitForURL((url) => !url.searchParams.has("dr"));
     await page.keyboard.press("Control+k");
     const palette = page.getByRole("dialog", { name: "Command palette" });
     await palette.locator("input").fill("Open Darkroom");
     await palette.getByText("Open Darkroom: VibeSquad", { exact: true }).click();
-    await bin.waitFor();
+    await board.waitFor();
     await page.keyboard.press("Control+k");
     await palette.locator("input").fill("VibeSquad squad team");
     await page.keyboard.press("Enter");
     await page.waitForURL((url) => !url.searchParams.has("dr"));
     await page.locator(".boring-sidebar").waitFor();
     await tab.click();
-    await bin.getByRole("button", { name: "example.ogg" }).waitFor();
-    await bin.getByRole("button", { name: "Images", exact: true }).click();
-    assert.equal(await bin.getByRole("button", { name: "example.ogg" }).count(), 0);
-    await bin.getByRole("button", { name: "art/frame.svg" }).click();
+    await status("Good").click();
+    await card("Example").waitFor();
+    await board.getByRole("combobox", { name: "Kind" }).selectOption("image");
+    assert.equal(await card("Example").count(), 0);
+    await card("Frame").click();
     const stage = page.getByTestId("darkroom-stage");
     await page.getByRole("button", { name: "100%", exact: true }).click();
     await page.getByRole("button", { name: "Send image", exact: true }).waitFor();
@@ -264,9 +303,11 @@ test("Darkroom project and generated media support navigation, annotations, crop
     assert.ok(Math.abs(pannedBox.x - panned.x - 15) < 1);
     assert.ok(Math.abs(pannedBox.y - panned.y - 15) < 1);
 
-    await bin.getByRole("button", { name: "art/other.svg" }).click();
+    await backToBoard.click();
+    await card("Other").click();
     assert.equal(await tray.getByRole("textbox").count(), 0);
-    await bin.getByRole("button", { name: "art/frame.svg" }).click();
+    await page.keyboard.press("Escape");
+    await card("Frame").click();
     assert.equal(await boxNote.inputValue(), "Brighten the edge.");
     await stageBox.waitFor();
     await page.getByRole("button", { name: "Pin", exact: true }).click();
@@ -309,45 +350,20 @@ test("Darkroom project and generated media support navigation, annotations, crop
     await tray.getByRole("button", { name: "Jump to agent" }).click();
     await page.waitForURL(url => !url.searchParams.has("dr") && url.searchParams.get("agent") === agents[1].id);
     await page.locator('[data-testid="boring-agent-header"][data-agent-id="rn-test-1"]').waitFor();
-    assert.equal(await bin.count(), 0);
+    assert.equal(await board.count(), 0);
     await tab.click();
     await page.getByRole("button", { name: "1 needs you", exact: true }).click();
     await page.waitForURL(url => !url.searchParams.has("dr") && url.searchParams.get("agent") === agents[2].id);
     await tab.click();
-    const sources = bin.getByRole("group", { name: "Media source" });
-    const generatedSource = sources.getByRole("button", { name: "Generated" });
-    await generatedSource.click();
-    const generatedRow = bin.getByRole("button", { name: generated.path, exact: true });
-    await generatedRow.waitFor();
-    assert.equal(await bin.getByRole("button", { name: "art/frame.svg", exact: true }).count(), 0);
-    const manifestKind = bin.getByRole("combobox", { name: "Manifest kind" });
-    const groupToggle = bin.getByRole("button", { name: "Group by folder" });
-    assert.equal(await manifestKind.inputValue(), "");
-    await manifestKind.selectOption(longKind);
-    await bin.getByRole("button", { name: otherGenerated.path, exact: true }).waitFor();
-    assert.equal(await generatedRow.count(), 0);
-    await manifestKind.selectOption("cast");
-    for (const theme of ["dark", "light"]) {
-      await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
-      assert.equal(await generatedSource.evaluate((button) => getComputedStyle(button).color), "rgb(79, 214, 207)");
-      assert.equal(await generatedSource.getAttribute("aria-pressed"), "true");
-      const selectBox = await manifestKind.boundingBox();
-      const toggleBox = await groupToggle.boundingBox();
-      const binBox = await bin.boundingBox();
-      assert.ok(selectBox.x >= toggleBox.x + toggleBox.width && selectBox.x + selectBox.width <= binBox.x + binBox.width);
-      assert.ok(Math.abs(selectBox.y - toggleBox.y) < 2);
-      for (const control of [generatedSource, groupToggle, manifestKind]) {
-        assert.equal(await control.evaluate((element) => getComputedStyle(element).borderRadius), "6px");
-      }
-    }
-    const search = bin.getByRole("searchbox");
+    const search = board.getByRole("searchbox");
+    await status("Good").click();
     await search.fill("missing fixture");
-    await bin.getByText("No matching media.").waitFor();
+    await board.getByText("No matching art.").waitFor();
     for (const query of ["cast", "pass", "edge detail", "frosted glass", "r2"]) {
       await search.fill(query);
-      await generatedRow.waitFor();
+      await card("Ink + Dusk").waitFor();
     }
-    await generatedRow.click();
+    await card("Ink + Dusk").click();
     await page.locator(".dr-manifest").getByText("lighttable · D4b · r2 · PASS").waitFor();
     assert.equal(await page.locator(".dr-source-badge").evaluate((element) => getComputedStyle(element).borderRadius), "999px");
     await page.getByRole("button", { name: "100%", exact: true }).click();
@@ -368,11 +384,56 @@ test("Darkroom project and generated media support navigation, annotations, crop
     assert.match(requests.at(-1).body.text, /\*\*Source:\*\* generated/);
     assert.match(requests.at(-1).body.text, /Refine the shadow/);
     await page.getByRole("button", { name: "Promoted to art/frame.svg" }).click();
-    assert.equal(await sources.getByRole("button", { name: "Project" }).getAttribute("aria-pressed"), "true");
-    assert.equal(await bin.getByRole("button", { name: "art/frame.svg", exact: true }).getAttribute("aria-pressed"), "true");
-    assert.equal(await search.inputValue(), "");
+    await page.getByText("art/frame.svg", { exact: true }).waitFor();
+    await backToBoard.click();
+    assert.equal(await search.inputValue(), "r2");
+    await search.clear();
+    await status("Needs Review").click();
+    const boss = card("Dockmaster Boss");
+    const bossCard = board.getByRole("article").filter({ has: page.getByRole("button", { name: "Dockmaster Boss", exact: true }) });
+    await boss.hover();
+    await bossCard.getByRole("button", { name: "★ Pin" }).click();
+    await board.getByText("Pinned.", { exact: true }).waitFor();
+    assert.equal(await bossCard.getByRole("button", { name: "★ Pin" }).getAttribute("aria-pressed"), "true");
+    await bossCard.getByRole("button", { name: "✓ Good" }).click();
+    await board.getByText("Marked Good.").waitFor();
+    assert.equal(await boss.count(), 0);
+    assert.equal(mutations.at(-1).body.verdict, "PASS");
+    const hall = card("Bunker Hall");
+    await hall.focus();
+    await board.getByRole("article").filter({ has: page.getByRole("button", { name: "Bunker Hall", exact: true }) }).getByRole("button", { name: "✕ Trash" }).click();
+    await board.getByText("Reclaimed 4.0 KB.").waitFor();
+    assert.equal(await hall.count(), 0);
+    assert.equal(noiseRequests, 0);
+    await status("Old / Cleanup").click();
+    await card("Noisy").waitFor();
+    assert.equal(noiseRequests, 1);
+    assert.equal(await board.getByRole("article").filter({ has: page.getByRole("button", { name: "Delisted", exact: true }) }).locator("img").count(), 0);
+    assert.equal(await board.getByRole("article").filter({ has: page.getByRole("button", { name: "Bunker Hall", exact: true }) }).locator("img").count(), 0);
+    await board.getByRole("checkbox", { name: "scratch.ogg", exact: true }).check();
+    await board.getByRole("checkbox", { name: "scratch-second.ogg", exact: true }).check();
+    await board.getByRole("button", { name: "Prune Selected (2.00 MB)", exact: true }).click();
+    await board.getByText("Reclaimed 2.00 MB.").waitFor();
+    assert.equal(mutations.at(-1).body.items.length, 2);
+    assert.equal(historyReads, 0);
+    await status("Missing").click();
+    await board.getByText("Pack Mule", { exact: true }).waitFor();
+    assert.equal(await board.getByText("Frame", { exact: true }).count(), 0);
+    await board.getByRole("button", { name: "+ Add Slot", exact: true }).click();
+    await page.getByLabel("Title", { exact: true }).fill("Lantern");
+    await page.locator("#dr-add-slot").getByLabel("Kind", { exact: true }).fill("cast");
+    await page.getByLabel("Brief / notes").fill("A warm brass lantern");
+    await page.getByRole("button", { name: "Save slot", exact: true }).click();
+    await board.getByRole("article").filter({ hasText: "Lantern" }).getByRole("button", { name: "Generate", exact: true }).click();
+    await board.getByText("Sent to Test Art Painter.").waitFor();
+    assert.match(requests.at(-1).path, /rn-test-1/);
+    assert.match(requests.at(-1).body.text, /Lantern[\s\S]*A warm brass lantern/);
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await status("Missing").click();
+    await board.getByText("Lantern", { exact: true }).waitFor();
     await page.goto(`${baseUrl}/?demo=1&dr=${project.id}`, { waitUntil: "domcontentloaded" });
-    await bin.getByRole("button", { name: "art/frame.svg" }).click();
+    await status("Good").click();
+    await card("Frame").click();
     const demoSend = tray.getByRole("button", { name: "Send image", exact: true });
     await demoSend.waitFor();
     assert.ok(await demoSend.isDisabled());
@@ -383,7 +444,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
   });
 });
 
-test("Darkroom batches a large grouped and flat media bin", { timeout: 75000 }, async (t) => {
+test("Darkroom restores contact-sheet scroll and focus after Stage", { timeout: 75000 }, async (t) => {
   const pw = resolvePlaywright({ npx: false });
   const exe = findBrowser();
   assert.ok(pw?.chromium && exe, "Playwright and a Chromium browser are required for the Darkroom smoke test");
@@ -415,6 +476,7 @@ test("Darkroom batches a large grouped and flat media bin", { timeout: 75000 }, 
         if (pathname === "/__vibesquad/darkroom/generated") return route.fulfill({
           json: { items: [generated], counts: { generated: 1, scratch: 0, repoScratch: 0 }, truncated: false },
         });
+        if (pathname === "/__vibesquad/fs/read") return route.fulfill({ status: 404, json: { error: "not found" } });
         if (pathname === "/__vibesquad/log") return route.fulfill({ json: [] });
         if (pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
         return route.continue();
@@ -422,47 +484,29 @@ test("Darkroom batches a large grouped and flat media bin", { timeout: 75000 }, 
     });
     await page.goto(`${baseUrl}/?team=${project.id}`, { waitUntil: "domcontentloaded" });
     await page.getByTestId("project-tab-darkroom").click();
-    const bin = page.getByRole("complementary", { name: "Media bin" });
-    const rows = bin.locator(".dr-asset");
-    const alpha = bin.getByRole("button", { name: "alpha (125)", exact: true });
-    const beta = bin.getByRole("button", { name: "beta (90)", exact: true });
-    const draft = bin.getByRole("button", { name: "draft (1)", exact: true });
-    await draft.waitFor({ state: "attached" });
-    assert.equal(await rows.count(), 60);
-    assert.equal(await alpha.getAttribute("aria-expanded"), "true");
-    assert.equal(await beta.getAttribute("aria-expanded"), "false");
-
-    const moreAlpha = bin.getByRole("button", { name: "Show more (65 remaining)", exact: true });
-    for (const theme of ["dark", "light"]) {
-      await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
-      for (const control of [alpha, moreAlpha]) {
-        assert.equal(await control.evaluate((button) => getComputedStyle(button).backgroundColor), "rgb(51, 37, 92)");
-      }
-    }
-
-    await beta.click();
-    assert.equal(await beta.getAttribute("aria-expanded"), "true");
-    assert.equal(await rows.count(), 120);
-    await bin.getByRole("button", { name: "Show more (30 remaining)", exact: true }).click();
-    assert.equal(await rows.count(), 150);
-    await beta.click();
-    assert.equal(await beta.getAttribute("aria-expanded"), "false");
-
-    const search = bin.getByRole("searchbox");
+    const board = page.getByRole("region", { name: "Art Board" });
+    await board.getByRole("button", { name: /^Good / }).click();
+    const search = board.getByRole("searchbox");
+    const scroll = board.locator(".dr-board-scroll");
+    const rows = board.locator(".dr-board-card");
+    // Identically named legacy takes collapse even across folders.
+    await rows.nth(125).waitFor();
+    assert.equal(await rows.count(), 126);
     await search.fill("clip");
-    for (const folder of [alpha, beta, draft]) assert.equal(await folder.getAttribute("aria-expanded"), "true");
-    assert.equal(await rows.count(), 121);
-    await bin.getByRole("button", { name: generated.path, exact: true }).click();
-    await page.getByRole("button", { name: `Promoted to ${promotedTo}` }).click();
-    assert.equal(await beta.getAttribute("aria-expanded"), "true");
-    const selectedRow = bin.getByRole("button", { name: promotedTo, exact: true });
-    assert.equal(await selectedRow.getAttribute("aria-pressed"), "true");
-    assert.equal(await rows.count(), 60);
-
-    await bin.getByRole("button", { name: "Group by folder" }).click();
-    assert.equal(await rows.count(), 60);
-    assert.equal(await selectedRow.getAttribute("aria-pressed"), "true");
-    await bin.getByRole("button", { name: "Show more (155 remaining)", exact: true }).click();
-    assert.equal(await rows.count(), 120);
+    const last = board.getByRole("button", { name: "Clip 124", exact: true });
+    await last.scrollIntoViewIfNeeded();
+    const position = await scroll.evaluate((el) => el.scrollTop);
+    assert.ok(position > 100);
+    await last.click();
+    const back = page.getByRole("button", { name: "← Board", exact: true });
+    await back.waitFor();
+    await page.keyboard.press("Escape");
+    await last.waitFor();
+    assert.equal(await scroll.evaluate((el) => el.scrollTop), position);
+    assert.equal(await last.evaluate((el) => el === document.activeElement), true);
+    assert.equal(await search.inputValue(), "clip");
+    await last.click();
+    await back.click();
+    assert.equal(await scroll.evaluate((el) => el.scrollTop), position);
   });
 });

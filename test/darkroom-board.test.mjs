@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  addMissingSlot, assetStatus, buildSubjects, filterSubjects, loadMissingSlots, mergeMissingSlots, parseMissingSlots,
+  removeMissingSlot, saveMissingSlots, subjectTitle, unresolvedSlots,
+} from "../src/darkroomBoard.ts";
+import { assetKey, indexGeneratedMedia, indexMedia } from "../src/darkroomLogic.ts";
+
+const project = (path) => indexMedia([path])[0];
+const generated = (name, manifest = {}) => indexGeneratedMedia([{
+  source: "generated", unit: "D4", name, path: "art/D4/" + name, ...manifest,
+}])[0];
+
+test("normalizes legacy naming and collapses takes by stem within generated units", () => {
+  assert.equal(subjectTitle("AI_gemini_2026-12-15_Dockmaster_Boss_v04_r3_duet.PNG"), "Dockmaster Boss");
+  assert.equal(subjectTitle("bunker-hall_r2_codex.webp"), "Bunker Hall");
+  assert.equal(subjectTitle("buddyBust_claude.png"), "Buddy Bust");
+  const takes = [generated("boss_v1.png"), generated("Boss_r2_gemini.png"),
+    generated("boss.png", { unit: "D8", path: "art/D8/boss.png" }),
+    project("art/AI_codex_2026-04-05_Boss_v3.png"), project("assets/boss_claude.png")];
+  const cards = buildSubjects(takes);
+  assert.equal(cards.length, 3);
+  assert.deepEqual(cards.map((card) => card.takes.length).sort(), [1, 2, 2]);
+  assert.ok(cards.every((card) => card.title === "Boss"));
+  assert.ok(cards.some((card) => card.buckets.Good?.length && card.buckets["Needs Review"]?.length));
+});
+
+test("buckets live, persisted, promoted, scratch and pruned takes", () => {
+  const draft = generated("draft.png");
+  const frame = project("art/frame.png");
+  const scratch = generated("find.png", { source: "scratch" });
+  const cases = [
+    [draft, "Needs Review"], [frame, "Good"],
+    [generated("wip.png", { verdict: "WIP" }), "Needs Review"],
+    [generated("review.png", { verdict: "NEEDS_REVIEW" }), "Needs Review"],
+    [generated("pass.png", { verdict: "PASS" }), "Good"],
+    [generated("promoted.png", { promotedTo: frame.path }), "Good"],
+    [generated("rejected.png", { verdict: "REJECTED" }), "Old / Cleanup"],
+    [generated("failed.png", { verdict: "FAIL" }), "Old / Cleanup"],
+    [generated("pruned.png", { verdict: "PASS", pruned: true }), "Old / Cleanup"],
+    [{ ...draft, path: "docs/ux-review/shot.png" }, "Old / Cleanup"],
+    [scratch, "Old / Cleanup"],
+  ];
+  for (const [asset, tab] of cases) assert.equal(assetStatus(asset), tab, asset.path);
+  assert.equal(assetStatus(scratch, { [assetKey(scratch)]: "PASS" }), "Good");
+  assert.equal(assetStatus(frame, { [assetKey(frame)]: "REJECTED" }), "Old / Cleanup");
+});
+
+test("searches raw names, persisted verdicts and metadata, and sorts and filters subjects", () => {
+  const alpha = generated("alpha_r2.png", { kind: "cast", lane: "lighttable", provider: "Gemini", model: "model name", agent: "artist",
+    tags: ["rim light"], prompt: "Snowy pass", layer: "foreground", anchorRef: "anchor-id", takeLabel: "dusk",
+    round: 2, modifiedAt: "2025-12-01" });
+  const zeta = generated("zeta.png", { kind: "office", modifiedAt: "2026-12-01" });
+  const verdicts = { [assetKey(alpha)]: "NEEDS_REVIEW" };
+  const subjects = buildSubjects([alpha, zeta], verdicts);
+  for (const search of ["ALPHA", alpha.path, "lighttable", "cast", "gemini", "model name", "artist", "rim light", "snowy pass",
+    "foreground", "anchor-id", "dusk", "r2", "needs_review"]) {
+    assert.deepEqual(filterSubjects(subjects, "Needs Review", { search, verdicts }).map(({ asset }) => asset), [alpha]);
+  }
+  assert.equal(filterSubjects(subjects, "Needs Review", { kind: "office" })[0].asset, zeta);
+  assert.equal(filterSubjects(subjects, "Needs Review", { sort: "Newest" })[0].asset, zeta);
+  assert.equal(filterSubjects(subjects, "Needs Review", { sort: "Name" })[0].asset, alpha);
+  const approved = buildSubjects([zeta, alpha, generated("alpha_v3.png")], {
+    [assetKey(alpha)]: "PASS", [assetKey(zeta)]: "PASS",
+  });
+  assert.equal(filterSubjects(approved, "Good", { sort: "Needs Review" })[0].asset, alpha);
+});
+
+test("merges optional plans and project-local slots, and resolves only matching approved work", () => {
+  const data = new Map();
+  const storage = { getItem: (key) => data.get(key), setItem: (key, value) => data.set(key, value) };
+  const planned = parseMissingSlots({ slots: [{ title: "Boss", unit: "D4", kind: "cast", notes: "Wear a cap" },
+    { title: "Hall" }, { title: "  " }, null] });
+  const [boss, hall] = planned;
+  assert.equal(boss.brief, "Wear a cap");
+  assert.equal(planned.length, 2);
+  assert.deepEqual(parseMissingSlots({}), []);
+  assert.deepEqual(loadMissingSlots("a", storage), []);
+  saveMissingSlots("a", storage, [{ ...hall, brief: "Local note" }]);
+  const [extras] = parseMissingSlots([{ title: "New slot" }]);
+  assert.equal(addMissingSlot("a", storage, extras).length, 2);
+  const merged = mergeMissingSlots(planned, loadMissingSlots("a", storage));
+  assert.deepEqual(merged.map(({ title }) => title), ["Boss", "Hall", "New slot"]);
+  assert.equal(merged[1].brief, "Local note");
+  assert.deepEqual(loadMissingSlots("b", storage), []);
+  assert.equal(removeMissingSlot("a", storage, hall.id).length, 1);
+  const candidates = [generated("Boss_r1.png", { kind: "cast" }),
+    generated("Boss.png", { unit: "wrong", verdict: "PASS" }), project("canon/hall.png")];
+  assert.deepEqual(unresolvedSlots(merged, buildSubjects(candidates)).map(({ title }) => title), ["Boss", "New slot"]);
+  assert.deepEqual(unresolvedSlots(merged, buildSubjects(candidates, { [assetKey(candidates[0])]: "PASS" })), [extras]);
+  storage.setItem("vs.darkroom.slots:a", "{");
+  assert.deepEqual(loadMissingSlots("a", storage), []);
+});

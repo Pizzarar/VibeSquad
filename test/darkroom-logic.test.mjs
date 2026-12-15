@@ -163,6 +163,20 @@ test("media noise opt-in is isolated from the default index and quick open", asy
   assert.deepEqual(await list(""), expected);
 });
 
+test("the art board can request confined project media timestamps", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "vs-darkroom-times-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  await writeFile(join(cwd, "art.png"), "");
+  const list = (query) => handleFileList(
+    { method: "GET", url: "/__vibesquad/files?project=test&media=1" + query }, {}, [cwd],
+    (_res, _status, body) => body, () => cwd,
+  );
+  const result = await list("&timestamps=1");
+  assert.deepEqual(result.files, ["art.png"]);
+  assert.ok(Number.isFinite(Date.parse(result.modifiedAt["art.png"])));
+  assert.equal((await list("")).modifiedAt, undefined);
+});
+
 test("pruned takes retain searchable art metadata", () => {
   const assets = indexGeneratedMedia([{ ...generatedItem, pruned: true, pinned: false, takeLabel: "Moon", layer: "fog", anchorRef: "ref42" }]);
   assert.equal(assets[0].manifest.pruned, true);

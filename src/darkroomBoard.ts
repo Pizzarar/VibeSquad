@@ -1,0 +1,143 @@
+import { isMediaNoise } from "../server/media-noise.mjs";
+import { assetKey, roundToken, type MediaAsset } from "./darkroomLogic.ts";
+
+export const boardTabs = ["Needs Review", "Good", "Missing", "Old / Cleanup"] as const;
+export type BoardTab = typeof boardTabs[number];
+type AssetTab = Exclude<BoardTab, "Missing">;
+export type BoardSort = "Needs Review" | "Newest" | "Name";
+export type BoardAsset = MediaAsset & { modifiedAt?: string };
+export type MissingSlot = { id: string; title: string; kind?: string; brief?: string; unit?: string };
+export type SubjectCard = {
+  id: string;
+  title: string;
+  takes: BoardAsset[];
+  buckets: Partial<Record<AssetTab, BoardAsset[]>>;
+};
+
+export function subjectStem(name: string): string {
+  return name.replace(/\.[a-z0-9]+$/i, "")
+    .replace(/^AI_.+?_\d{4}-\d{2}-\d{2}_/i, "")
+    .replace(/(?:[_ -](?:v\d+|r\d+|gemini|codex|claude|duet))+$/i, "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/[_\s-]+/g, " ").trim().toLowerCase();
+}
+
+export const subjectTitle = (name: string) => subjectStem(name).replace(/\b[a-z]/g, (c) => c.toUpperCase()) || name;
+
+export function assetStatus(asset: BoardAsset, verdicts: Readonly<Record<string, string>> = {}): AssetTab {
+  const manifest = asset.manifest;
+  const verdict = (verdicts[assetKey(asset)] ?? manifest?.verdict)?.trim().toUpperCase();
+  if (manifest?.pruned || verdict === "REJECTED" || verdict === "FAIL") return "Old / Cleanup";
+  if (verdict === "PASS" || verdict === "APPROVED" || manifest?.promotedTo) return "Good";
+  if (verdict === "WIP" || verdict === "NEEDS_REVIEW") return "Needs Review";
+  if (isMediaNoise(asset.path) || (manifest && manifest.source !== "generated") || /^scratch\//i.test(asset.path)) return "Old / Cleanup";
+  if (!manifest && /(?:^|\/)(?:canon(?:ical)?|approved)\//i.test(asset.path)) return "Good";
+  if (manifest || /(?:^|\/)AI_GENERATED\/|(?:^|\/)WIP\/|^AI_|(?:^|[_ -])WIP(?:[_ .-]|$)/i.test(asset.path)
+    || /^AI_|(?:^|[_ -])WIP(?:[_ .-]|$)/i.test(asset.name)) return "Needs Review";
+  return "Good";
+}
+
+export const isPrunable = ({ manifest }: BoardAsset) =>
+  !manifest?.pruned && (manifest?.source === "generated" || manifest?.source === "scratch");
+
+function assetTime(asset: BoardAsset): string {
+  return asset.modifiedAt || asset.manifest?.modifiedAt || asset.manifest?.ts
+    || /^AI_.+?_(\d{4}-\d{2}-\d{2})_/i.exec(asset.name)?.[1] || "";
+}
+
+const newest = (a: BoardAsset, b: BoardAsset) =>
+  assetTime(b).localeCompare(assetTime(a)) || a.path.localeCompare(b.path);
+
+export function buildSubjects(assets: readonly BoardAsset[], verdicts: Readonly<Record<string, string>> = {}): SubjectCard[] {
+  const subjects = new Map<string, SubjectCard>();
+  for (const asset of [...assets].sort(newest)) {
+    const unit = asset.manifest?.source === "generated" ? asset.manifest.unit : undefined;
+    const id = JSON.stringify([unit ?? "", subjectStem(asset.name) || asset.name.toLowerCase()]);
+    let card = subjects.get(id);
+    if (!card) {
+      card = { id, title: subjectTitle(asset.name), takes: [], buckets: {} };
+      subjects.set(id, card);
+    }
+    card.takes.push(asset);
+    (card.buckets[assetStatus(asset, verdicts)] ??= []).push(asset);
+  }
+  return [...subjects.values()];
+}
+
+export const boardKind = (asset: BoardAsset) => asset.manifest?.kind || asset.kind;
+
+export function filterSubjects(subjects: readonly SubjectCard[], tab: AssetTab, {
+  search = "", kind = "", sort = "Needs Review", verdicts = {},
+}: { search?: string; kind?: string; sort?: BoardSort; verdicts?: Readonly<Record<string, string>> } = {}) {
+  const query = search.trim().toLowerCase();
+  return subjects.flatMap((card) => {
+    const eligible = (card.buckets[tab] ?? []).filter((asset) => !kind || boardKind(asset) === kind);
+    const matches = (asset: BoardAsset) => [
+      card.title, asset.path, asset.name, verdicts[assetKey(asset)], roundToken(asset.manifest?.round),
+      asset.manifest && JSON.stringify(Object.values(asset.manifest)),
+    ].some((value) => value?.toLowerCase().includes(query));
+    const matching = query ? eligible.filter(matches) : eligible;
+    // Search can find a subject through a sibling in another status.
+    const candidates = matching.length || !card.takes.some((asset) => (!kind || boardKind(asset) === kind) && matches(asset))
+      ? matching : eligible;
+    const asset = candidates.find((item) => !item.manifest?.pruned) ?? candidates[0];
+    return asset ? [{ card, asset, eligible }] : [];
+  }).sort((a, b) => {
+    const name = a.card.title.localeCompare(b.card.title);
+    if (sort === "Name") return name || newest(a.asset, b.asset);
+    if (sort === "Needs Review") {
+      const difference = Number(!!b.card.buckets["Needs Review"]) - Number(!!a.card.buckets["Needs Review"]);
+      if (difference) return difference;
+    }
+    return newest(a.asset, b.asset) || name;
+  });
+}
+
+// A plan may be an array or { slots: [...] }. Titles are required; IDs default to unit/title.
+export function parseMissingSlots(value: unknown): MissingSlot[] {
+  const slots = Array.isArray(value) ? value : (value as { slots?: unknown } | null)?.slots;
+  if (!Array.isArray(slots)) return [];
+  return slots.flatMap((entry) => {
+    if (!entry || typeof entry.title !== "string" || !entry.title.trim()) return [];
+    const str = (field: unknown) => typeof field === "string" ? field.trim() || undefined : undefined;
+    const title = entry.title.trim();
+    const unit = str(entry.unit);
+    return [{ id: str(entry.id) ?? JSON.stringify([unit ?? "", subjectStem(title)]), title,
+      kind: str(entry.kind), brief: str(entry.brief) ?? str(entry.notes), unit }];
+  });
+}
+
+export function mergeMissingSlots(planned: readonly MissingSlot[], local: readonly MissingSlot[]): MissingSlot[] {
+  return [...new Map([...planned, ...local].map((slot) => [slot.id, slot])).values()];
+}
+
+export function unresolvedSlots(slots: readonly MissingSlot[], subjects: readonly SubjectCard[]): MissingSlot[] {
+  return slots.filter((slot) => !subjects.some(({ buckets }) => buckets.Good?.some((asset) =>
+    subjectStem(asset.name) === subjectStem(slot.title)
+    && (!slot.unit || asset.manifest?.unit === slot.unit)
+    && (!slot.kind || !asset.manifest?.kind || asset.manifest.kind === slot.kind))));
+}
+
+const slotsKey = (project: string) => "vs.darkroom.slots:" + project;
+type SlotStorage = Pick<Storage, "getItem" | "setItem">;
+
+export function loadMissingSlots(project: string, storage: SlotStorage): MissingSlot[] {
+  try { return parseMissingSlots(JSON.parse(storage.getItem(slotsKey(project)) ?? "[]")); }
+  catch { return []; }
+}
+
+export function saveMissingSlots(project: string, storage: SlotStorage, slots: readonly MissingSlot[]) {
+  storage.setItem(slotsKey(project), JSON.stringify(slots));
+}
+
+export function addMissingSlot(project: string, storage: SlotStorage, slot: MissingSlot): MissingSlot[] {
+  const slots = mergeMissingSlots(loadMissingSlots(project, storage), [slot]);
+  saveMissingSlots(project, storage, slots);
+  return slots;
+}
+
+export function removeMissingSlot(project: string, storage: SlotStorage, id: string): MissingSlot[] {
+  const slots = loadMissingSlots(project, storage).filter((slot) => slot.id !== id);
+  saveMissingSlots(project, storage, slots);
+  return slots;
+}

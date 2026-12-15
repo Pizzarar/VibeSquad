@@ -64,3 +64,13 @@ export function assembleDarkroomSendPayload({ markdown, overview, crops }: Expor
   }
   throw new Error("The overview and notes exceed the send limit. Try a smaller image or shorter notes.");
 }
+
+export function assembleMissingSlotBrief(slot: { title: string; kind?: string; brief?: string; unit?: string }) {
+  return [
+    "Generate a take for this Darkroom art slot.",
+    "Title: " + slot.title,
+    slot.kind && "Kind: " + slot.kind,
+    slot.unit && "Unit: " + slot.unit,
+    slot.brief,
+  ].filter(Boolean).join("\n");
+}
