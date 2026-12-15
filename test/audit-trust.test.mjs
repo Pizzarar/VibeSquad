@@ -192,6 +192,11 @@ test('distinguishes change coverage checks from questions about the preceding re
     ['The retry window is relative to the cutover.', 'What does your wording mean here?', true],
     ['The worker will retry after backoff.', 'huh?', true],
     ['The worker will retry after backoff.', 'Can you also explain that?', true],
+    ['The add-on is covered under the new policy.', 'What does "covered" mean?', true],
+    ['Offline devices are in scope.', 'What does "in scope" mean?', true],
+    ['The worker will retry after backoff.', 'Can you also explain the backoff?', true],
+    ['The worker retries in stages.', 'What can you still tell me about the backoff?', true],
+    ['The report is available for admins.', 'Can you also verify whether auditors are included?', false],
     ['The new limit applies to old exports.', "I don't understand your explanation. Can you rephrase it?", true],
   ];
   run(id, 'scope', cases.flatMap(([reply, ask], i) => [
@@ -206,7 +211,7 @@ test('distinguishes change coverage checks from questions about the preceding re
   assert.deepEqual(report.reviewed.map(({ kept }) => kept), cases.map(([, , kept]) => kept));
   assert.ok(report.reviewed.filter(({ kept }) => !kept).every(({ reason }) => /verifies what a change includes/.test(reason)));
   assert.equal(report.candidates.length, 1);
-  assert.equal(report.candidates[0].evidenceCount, 5);
+  assert.equal(report.candidates[0].evidenceCount, 9);
 });
 
 test('reviews delayed reply feedback once and excludes product reports', async (t) => {

@@ -505,11 +505,21 @@ function verifiesChangeCoverage(ask) {
   if (coverage.test(question)) return true;
   if (/^(?:which|what)\b/i.test(question) && action.test(question)) return true;
 
-  // Scope can be implicit in a confirmation question about an additional case.
+  // An echo question checks a proposition in statement order. An elliptical
+  // scope check names another case followed by "too" or "as well".
   const scopeCue = /\b(?:also|even|still|too|as well)\b/i;
-  const predicate = /\b(?:is|are|can|could|would|will|won'?t|wouldn'?t|does|do|doesn'?t|don'?t|can'?t|should)\b/i;
-  return scopeCue.test(question)
-    && (predicate.test(question) || /\b(?:too|as well)\s*\?$/i.test(question));
+  const startsWithQuestionWord = /^(?:what|which|who|when|where|why|how|is|are|was|were|can|could|will|would|should|do|does|did|has|have)\b/i;
+  const echo = /^[^?]+?\s+(?:is|are|can|could|would|will|won'?t|wouldn'?t|does|do|doesn'?t|don'?t|can'?t|should)\s+\S/i;
+  const additionalCase = /^(?:[\p{L}\p{N}'-]+\s+){1,6}(?:too|as well)\s*\?$/iu;
+  return scopeCue.test(question) && !startsWithQuestionWord.test(question)
+    && (echo.test(question) || additionalCase.test(question));
+}
+
+function requestsReplyClarification(ask) {
+  const meaning = /\b(?:what (?:do|did) you mean|what does [^.!?]+? mean|what (?:this|that|it) means)\b/i;
+  const explanation = /\b(?:(?:can|could|would|will) you|please)\s+(?:(?:also|still|just|briefly)\s+)*(?:explain|clarify|rephrase|define)\b/i;
+  const refersToReply = /\b(?:explain|clarify|rephrase|understand) (?:this|that|it|your (?:reply|answer|explanation|wording))\b/i;
+  return meaning.test(ask) || explanation.test(ask) || refersToReply.test(ask);
 }
 
 function assessPreference({ text, preferenceReply }, label) {
@@ -520,8 +530,7 @@ function assessPreference({ text, preferenceReply }, label) {
   const ask = text.trim().replace(/[’‘]/g, "'").replace(/\s+/g, ' ');
   switch (label.sub) {
     case 'clarify': {
-      const refersToReply = /\b(?:(?:explain|clarify|rephrase|understand) (?:this|that|it|your (?:reply|answer|explanation|wording))|what (?:do|did) you mean|what does (?:that|this|it|your \w+) mean|what (?:this|that|it) means)\b/i.test(ask);
-      if (refersToReply) {
+      if (requestsReplyClarification(ask)) {
         return { signal: 'clarify', reason: 'The follow-up explicitly asks about the wording or meaning of the preceding reply.' };
       }
       if (/\b(?:(?:just\s*)?clicked|tapped|opened|tried|using (?:it )?wrong|didn'?t see anything)\b/i.test(ask)) {
