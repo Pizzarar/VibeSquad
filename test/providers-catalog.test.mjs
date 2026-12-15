@@ -1691,6 +1691,53 @@ test('usa-31: usage events carry the cache split into rows/totals and the ledger
   assert.equal(u.rows[0].cacheReadTokens, 800);
 });
 
+test('usa-107: ACP and Claude cache splits reach usage export, Opus savings, and the ledger', async () => {
+  const home = tmp();
+  clearUsageCache();
+  const ts = Date.UTC(2026, 10, 3, 12);
+  writeAgent(home, 'rn-acp', [
+    { ts, type: 'created', provider: 'codex', model: 'gpt-5.4', meta: { lane: 'usage', role: 'worker' } },
+    { ts, type: 'usage', inputTokens: 1000000, outputTokens: 20000, cachedReadTokens: 700000, cachedWriteTokens: 100000 },
+    { ts, type: 'turn_done', costUsd: 0.5 },
+  ]);
+  writeAgent(home, 'rn-claude', [
+    { ts, type: 'created', provider: 'claude', model: 'claude-sonnet-5-5', meta: { lane: 'usage', role: 'worker' } },
+    { ts, type: 'usage', inputTokens: 500000, outputTokens: 10000, freshInputTokens: 50000, cacheReadTokens: 400000, cacheWriteTokens: 50000 },
+    { ts, type: 'turn_done', costUsd: 0.5 },
+  ]);
+
+  const exportUsage = async () => {
+    let usage;
+    await handleProvidersApi({ method: 'GET', url: '/__vibesquad/providers/usage-export?format=json' }, {}, {
+      home, ...probeOpts, sendJson: (_res, code, data) => { assert.equal(code, 200); usage = data; },
+    });
+    return usage;
+  };
+  const split = (row) => [row.freshInputTokens, row.cacheReadTokens, row.cacheWriteTokens];
+  const expectedSplit = [250000, 1100000, 150000];
+  const assertSavings = (usage) => {
+    assert.equal(usage.savings.cacheReadTokens, 1100000);
+    assert.equal(usage.savings.cacheWriteTokens, 150000);
+    // 0.25M fresh at $5, 1.1M reads at $0.50, 0.15M writes at $6.25, 0.03M output at $25.
+    assert.ok(Math.abs(usage.savings.soloOpusBaselineUsd - 3.4875) < 1e-9);
+    assert.ok(Math.abs(usage.savings.routingSavingsUsd - 2.4875) < 1e-9);
+  };
+  const raw = await exportUsage();
+  assert.deepEqual(split(raw.rows.find((r) => r.provider === 'codex')), [200000, 700000, 100000]);
+  assert.deepEqual(split(raw.rows.find((r) => r.provider === 'claude')), [50000, 400000, 50000]);
+  assert.deepEqual(split(raw.totals), expectedSplit);
+  assertSavings(raw);
+
+  assert.deepEqual(split(readUsageLedger(home).find((r) => r.kind === 'day' && r.day === '2026-11-03')), expectedSplit);
+  fs.unlinkSync(path.join(v2Dir(home), 'rn-acp.jsonl'));
+  fs.unlinkSync(path.join(v2Dir(home), 'rn-claude.jsonl'));
+  clearUsageCache();
+  const folded = await exportUsage();
+  assert.deepEqual(folded.rows, []);
+  assert.deepEqual(split(folded.totals), expectedSplit);
+  assertSavings(folded);
+});
+
 test('usa-10: cohorts compare Last 10 vs Prior 10 (delta = recent - prior)', () => {
   const home = tmp();
   clearUsageCache();
