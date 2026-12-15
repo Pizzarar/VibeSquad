@@ -281,7 +281,7 @@ test("Buddy spawns lead: concurrent asks mint one lead; a timeout-created retry 
   try {
     buddy(w);
     const ctx = buddyCtx(w);
-    const results = await Promise.allSettled([askLead(ctx), askLead(ctx)]);
+    const results = await Promise.allSettled([askLead(ctx), callTool(ctx, "spawn_worker", { title: "L", profile: "Lead - Opus", prompt: "lead" })]);
     assert.equal(results.filter((r) => r.status === "fulfilled").length, 1, "second concurrent ask is refused");
     assert.equal(w.creates, 1);
     oneLive(w, "lead", "after concurrent asks");
@@ -423,7 +423,7 @@ test("spawn_worker strips handoff labels; confirmTakeover refuses a non-lead, so
     buddy(w);
     lead(w);
     const ctx = buddyCtx(w, { agentId: "rn-w", team: "mx", lane: "feat", role: "worker" });
-    await callTool(ctx, "spawn_worker", { title: "W", profile: "Lead - Opus", prompt: "x", labels: { "vs.handoff-from": "rn-lead1", "vs.handoff-trigger": "self", "handoff-successor": "rn-x", job: "j" } });
+    await callTool(ctx, "spawn_worker", { title: "W", profile: "Implement - Sonnet", prompt: "x", labels: { "vs.handoff-from": "rn-lead1", "vs.handoff-trigger": "self", "handoff-successor": "rn-x", job: "j" } });
     const spawned = [...w.agents.values()].at(-1);
     for (const k of ["vs.handoff-from", "vs.handoff-trigger", "handoff-successor"]) assert.equal(spawned.labels[k], undefined, k);
     // Even a forged worker record (label set by another route) cannot confirm.
@@ -456,17 +456,17 @@ test("R3 stakes param: sets labels.stakes, labels.stakes wins, unknown rejected,
     lead(w);
     const ctx = buddyCtx(w, { agentId: "rn-w", team: "mx", lane: "feat", role: "worker" });
     const last = () => [...w.agents.values()].at(-1);
-    await callTool(ctx, "spawn_worker", { title: "A", profile: "Lead - Opus", prompt: "x", stakes: "mechanical" });
+    await callTool(ctx, "spawn_worker", { title: "A", profile: "Implement - Sonnet", prompt: "x", stakes: "mechanical" });
     assert.equal(last().labels.stakes, "mechanical");
-    await callTool(ctx, "create_agent", { title: "B", profile: "Lead - Opus", prompt: "x", stakes: "mechanical", stakesReason: "auth relay token check", labels: { stakes: "tierA-security" } });
+    await callTool(ctx, "create_agent", { title: "B", profile: "Implement - Sonnet", prompt: "x", stakes: "mechanical", stakesReason: "auth relay token check", labels: { stakes: "tierA-security" } });
     assert.equal(last().labels.stakes, "tierA-security");
-    await callTool(ctx, "spawn_worker", { title: "C", profile: "Lead - Opus", prompt: "x", stakes: "tierA-invariant", stakesReason: "lead handoff lock invariant", labels: { "vs.handoff-from": "rn-lead1", "handoff-successor": "rn-x" } });
+    await callTool(ctx, "spawn_worker", { title: "C", profile: "Implement - Sonnet", prompt: "x", stakes: "tierA-invariant", stakesReason: "lead handoff lock invariant", labels: { "vs.handoff-from": "rn-lead1", "handoff-successor": "rn-x" } });
     assert.equal(last().labels.stakes, "tierA-invariant");
     assert.equal(last().labels["vs.handoff-from"], undefined);
     const before = w.creates;
-    await assert.rejects(callTool(ctx, "spawn_worker", { title: "D", profile: "Lead - Opus", prompt: "x", stakes: "bogus" }), /unknown stakes "bogus"/);
+    await assert.rejects(callTool(ctx, "spawn_worker", { title: "D", profile: "Implement - Sonnet", prompt: "x", stakes: "bogus" }), /unknown stakes "bogus"/);
     assert.equal(w.creates, before);
-    await callTool(ctx, "spawn_worker", { title: "E", profile: "Lead - Opus", prompt: "x" });
+    await callTool(ctx, "spawn_worker", { title: "E", profile: "Implement - Sonnet", prompt: "x" });
     assert.equal(last().labels.stakes, undefined);
     const out = [];
     await commandAgentVerb("spawn", { _: [], title: "F", profile: "Implement - Sonnet", prompt: "x", stakes: "mechanical" }, () => ctx, (s) => out.push(s));

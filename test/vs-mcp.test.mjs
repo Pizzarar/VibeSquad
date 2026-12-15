@@ -284,9 +284,9 @@ test('spawn_worker: cross-lane Lead alias uses the canonical target lane', async
     ctx.resolveProfile = real.resolveProfile;
     ctx.loadProfiles = async () => DEFAULT_PACK_PROFILES;
 
-    await askLead(ctx, { profile: 'Lead', labels: { role: 'lead', lane: target } });
+    await askLead(ctx, { profile: 'Lead', labels: { lane: target } });
     const req = runnerBackend.calls[0][1];
-    assert.deepEqual([req.labels.lane, req.labels.profile], [targetLane, profile]);
+    assert.deepEqual([req.labels.role, req.labels.lead, req.labels.lane, req.labels.profile], ['lead', targetLane, targetLane, profile]);
     assert.match(req.config.model, modelFamily);
     assert.deepEqual([req.env.VS_LANE, req.env.VS_PROFILE], [targetLane, profile]);
   }
@@ -336,11 +336,55 @@ test('spawn_worker: identity-affecting labels are stripped on the lead and worke
   assert.deepEqual([w.digestFor, w.lead, w.orphan, w.topic, w.ord, w.role], [undefined, undefined, undefined, undefined, undefined, 'worker']);
 });
 
-test('spawn_worker: a Buddy without a lead request still gets a worker; role smuggling is ignored', async () => {
+test('spawn_worker: the profile selects lead identity even without a role label', async () => {
   const { ctx, runnerBackend } = leadCtx();
   await callTool(ctx, 'spawn_worker', { title: 'W', profile: 'Implement - Sonnet', prompt: 'p', labels: { role: 'brainstorm' } });
-  await callTool(ctx, 'spawn_worker', { title: 'W2', profile: 'Lead - Opus', prompt: 'p' });
-  for (const [, req] of runnerBackend.calls) assert.deepEqual([req.labels.role, req.env.VS_ROLE], ['worker', 'worker']);
+  await callTool(ctx, 'spawn_worker', { title: 'L', profile: 'Lead - Opus', prompt: 'Run docs/PLAN_Q.md', labels: { lane: 'mine' } });
+  const [[, worker], [, lead]] = runnerBackend.calls;
+  assert.deepEqual([worker.labels.role, worker.env.VS_ROLE], ['worker', 'worker']);
+  assert.deepEqual([lead.labels.role, lead.env.VS_ROLE, lead.labels.lead, lead.labels.lane], ['lead', 'lead', 'own', 'own']);
+  assert.ok(ctx.logs.some(e => e.type === 'handoff' && e.plan === 'docs/PLAN_Q.md'));
+});
+
+test('spawn_worker: inferred leads must pass caller, lane, registry and live-lead checks', async () => {
+  for (const [caller, labels, error] of [
+    [{ role: 'worker' }, {}, /caller role is "worker"/],
+    [{ role: 'lead' }, {}, /non-hub lane/],
+    [{}, { lane: 'ui' }, /not the caller's lane/],
+    [{ lane: 'missing' }, {}, /not in the team registry/],
+    [{ team: 'missing' }, {}, /not in the team registry/],
+  ]) {
+    const { ctx, runnerBackend } = leadCtx(caller);
+    for (const profile of ['Lead', 'lead', 'lEaD - Custom', 'Builder - Gemini']) {
+      await assert.rejects(askLead(ctx, { profile, labels }), error, profile);
+    }
+    assert.equal(runnerBackend.calls.length, 0);
+  }
+  const live = leadCtx({ agents: [leadAgent('rn-live')] });
+  await assert.rejects(askLead(live.ctx, { labels: { role: 'worker' } }), /already has a live lead/);
+  assert.equal(live.runnerBackend.calls.length, 0);
+});
+
+test('spawn_worker: Brainstorm requests direct callers to Buddy restart', async () => {
+  const { ctx, runnerBackend } = leadCtx();
+  for (const profile of ['Brainstorm', 'brainstorm', 'Brainstorm - Claude', 'BRAINSTORM - Custom', 'Buddy']) {
+    await assert.rejects(askLead(ctx, { profile, labels: {} }), /restart_buddy.*vs buddy restart/, profile);
+  }
+  assert.equal(runnerBackend.calls.length, 0);
+});
+
+test('spawn_worker: unexpected coordinator profiles from the resolver never become workers', async () => {
+  const { ctx, runnerBackend } = leadCtx();
+  for (const [profile, error] of [
+    [{ name: 'Custom', roleKey: 'lead' }, /cannot spawn a lead/],
+    [{ name: 'Lead - Custom' }, /cannot spawn a lead/],
+    [{ name: 'Custom', roleKey: 'brainstorm' }, /restart_buddy/],
+    [{ name: 'Brainstorm - Custom' }, /restart_buddy/],
+  ]) {
+    ctx.resolveProfile = async () => ({ profile, spawn: { provider: 'claude' } });
+    await assert.rejects(askLead(ctx, { profile: 'Unrecognized alias', labels: {} }), error);
+  }
+  assert.equal(runnerBackend.calls.length, 0);
 });
 
 test('send / wait / status / cancel / list route by id and lane; status caps lastMessage by default, full returns it all', async () => {

@@ -487,6 +487,17 @@ export function normalizeSpawnStakes(args = {}, labels = { ...(args?.labels ?? {
   return { stakes: clean(labels.stakes), stakesReason, rework, labels };
 }
 
+// Match the route hook's aliases as well as custom coordinator profiles outside the shipped pack.
+// Check the request before authorization and the actual profile again after routing or arm selection.
+function isLeadSpawnProfile(name, profile) {
+  const lower = clean(name).toLowerCase();
+  const keys = [lookupRole(name)?.key, profile?.roleKey, profile?.role];
+  if (keys.includes("brainstorm") || lower.startsWith("brainstorm - ")) {
+    throw new Error("spawn_worker cannot start a Brainstorm Buddy. Use restart_buddy or vs buddy restart.");
+  }
+  return keys.includes(LEAD_ROLE) || lower.startsWith(LEAD_PROFILE_PREFIX.toLowerCase());
+}
+
 async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   await verifyCaller(ctx); // X1b: role/lane/team below are the runner's record, not the env claim (403 propagates)
   const prompt = need(args, "prompt", "initialPrompt");
@@ -506,7 +517,17 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   // Handoff bookkeeping is written only by the lead-handoff flow; a caller-supplied one could forge a takeover (demote the live lead).
   for (const k of Object.keys(labels)) if (/^(vs\.handoff|handoff-)/i.test(k)) delete labels[k];
   // A Buddy or hub lead may start a lane's lead. Any failed condition is an error, never a downgrade.
-  const asLead = requestedRole === LEAD_ROLE;
+  const profiles = profileName ? await ctx.loadProfiles() : [];
+  const stored = profiles.find(p => p.id === profileName || clean(p.name).toLowerCase() === profileName.toLowerCase());
+  let leadProfile = isLeadSpawnProfile(profileName, stored);
+  if (stored && stored.name !== profileName) leadProfile = isLeadSpawnProfile(stored.name, stored) || leadProfile;
+  if (profileName && !stored && !leadProfile && !lookupRole(profileName)) {
+    // A renamed v2 role can be absent from the shipped table used by lookupRole.
+    const { liveRoles, roleNameHit } = await import("../spawn-route.mjs");
+    const hit = roleNameHit(profileName, liveRoles(profiles));
+    leadProfile = isLeadSpawnProfile(hit?.key);
+  }
+  const asLead = requestedRole === LEAD_ROLE || leadProfile;
   if (asLead) {
     const callerRole = clean(ctx.identity.role).toLowerCase();
     if (callerRole !== "brainstorm" && callerRole !== LEAD_ROLE) throw new Error(`cannot spawn a lead: caller role is "${callerRole || "none"}", only a brainstorm (Buddy) or the Squad's hub lead may`);
@@ -580,7 +601,6 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     if (ab?.swapped && !ab.role) pickedProfile = ab.profile;
   }
   if (profileName) {
-    const profiles = await ctx.loadProfiles();
     const stk = {
       lane: clean(labels.lane),
       stakes: stakesNow,
@@ -603,6 +623,9 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   } else if (!given.provider) {
     throw new Error("profile is required (or provider + model)");
   }
+  const resolvedLead = isLeadSpawnProfile(profile?.name || profile?.id, profile);
+  if (!asLead && resolvedLead) throw new Error(`cannot spawn a lead: profile "${profileName}" resolved to a lead after authorization`);
+  if (asLead && !resolvedLead) throw new Error(`cannot spawn a lead: profile "${clean(profile?.name) || profileName || "none"}" is not a "${LEAD_PROFILE_PREFIX}" profile`);
   const isPainter = !asLead && lookupRole(profile?.roleKey || profile?.name || profileName)?.key === "art-painter";
   const startsPainter = !asLead && !args._duetPartner && ART_PAINTERS.has(ART_DUET[profile?.name]);
   if (isPainter || startsPainter) {
@@ -618,8 +641,6 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   const thinkingOptionId = givenThinking || (given.provider && given.provider !== spawn.provider ? "" : clean(spawn.thinkingOptionId));
   if (asLead) {
     const { team: canonTeam, lane: canonLane } = labels;
-    // A "Lead - …" profile, or the lead ROLE (P5c: profile "lead", routed by the spawn hook).
-    if (!clean(profile?.name).startsWith(LEAD_PROFILE_PREFIX) && profile?.roleKey !== LEAD_ROLE) throw new Error(`cannot spawn a lead: profile "${clean(profile?.name) || profileName || "none"}" is not a "${LEAD_PROFILE_PREFIX}" profile`);
     const leaseKey = `${canonTeam}:${canonLane}`;
     if (leadSpawnLeases.has(leaseKey)) throw new Error(`cannot spawn a lead: a lead spawn for lane "${canonLane}" is already in flight`);
     leadSpawnLeases.add(leaseKey);

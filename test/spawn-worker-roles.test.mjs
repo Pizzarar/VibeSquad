@@ -76,16 +76,20 @@ test("role name + stakes tierA-invariant pre-fills the top rung (the hook re-rou
 });
 
 test("legacy names and aliases use findProfile and label the resolved profile", async () => {
-  for (const [asked, label] of [
+  for (const [asked, label, role = "worker"] of [
     ["Implement - Sonnet", "Implement - Sonnet"],
     ["Review - Gemini", "Review - Gemini"],
-    ["Lead", "Lead - Gemini"],
-    ["Lead - Claude", "Lead - Claude"],
+    ["Lead", "Lead - Gemini", "lead"],
+    ["lead", "lead", "lead"],
+    ["Lead - Claude", "Lead - Claude", "lead"],
+    ["Builder - Gemini", "Lead - Gemini", "lead"],
     ["worker", "Implement - Sonnet"],
   ]) {
     const { ctx, creates } = ctxFor();
     await spawn(ctx, { profile: asked });
     assert.equal(creates[0].labels.profile, label, asked);
+    assert.equal(creates[0].labels.role, role, asked);
+    assert.equal(creates[0].labels.lead, role === "lead" ? "feat" : undefined, asked);
   }
   const { ctx } = ctxFor();
   await assert.rejects(spawn(ctx, { profile: "No Such Thing" }), /unknown profile "No Such Thing"/);
