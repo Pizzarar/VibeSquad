@@ -745,7 +745,7 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   if (role === "worker") {
     const { assertStudioSpawn } = await import("../spawn-route.mjs");
     const workId = assertStudioSpawn({ team: labels.team, lane: labels.lane, role, kind: labels.kind,
-      workId: labels["vs.work-id"], promiseRef: labels["vs.promise-ref"], homeDir: ctx.env.VIBESQUAD_HOME });
+      workId: labels["vs.work-id"], promiseRef: labels["vs.promise-ref"], homeDir: homeOf(ctx.env) });
     if (workId) labels["vs.work-id"] = workId;
   }
   const env = {
