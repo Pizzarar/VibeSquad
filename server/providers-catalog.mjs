@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
 import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun, usageWorkflowDirectProvider, usageWorkflowFamily } from "./provider-registry.mjs";
 import { OPENCODE_GO_POOL } from "./model-ids.mjs";
+import { cachedModelLists, modelProbeCache } from "./model-advertisements.mjs";
 import { capKin, disabledFamilies, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
 import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
 import { routeWhy } from "./spawn-reason.mjs";
@@ -134,7 +135,7 @@ export const MODEL_LIST_COMMANDS = Object.fromEntries(PROVIDER_IDS.filter((id) =
 const MODEL_PROBE_TTL_MS = 30 * 60_000;
 const MODEL_PROBE_FAIL_TTL_MS = 60_000; // negative cache: a failing CLI is not respawned on every request
 const MODEL_PROBE_TIMEOUT_MS = 15_000;
-const modelProbeCache = new Map(); // provider -> { at: last attempt, value: {models, source, at: last good, error?}, inflight }
+
 let modelProbeRuns = 0;
 export const modelProbeStats = () => ({ runs: modelProbeRuns });
 export const clearModelProbeCache = () => modelProbeCache.clear();
@@ -198,12 +199,7 @@ export async function probeModelLists({ refresh = false, now = Date.now(), execI
   }));
   return out;
 }
-/** Cache-only read (never spawns): last good list per provider, for buildCatalog/getModels. */
-export function cachedModelLists() {
-  const out = {};
-  for (const [p, h] of modelProbeCache) if (h.value?.models?.length) out[p] = h.value;
-  return out;
-}
+export { cachedModelLists };
 
 // ---------------------------------------------------------------- settings (~/.vibesquad/settings.json "runner" key)
 const settingsPath = (home) => join(home || vibesquadHome(), "settings.json");

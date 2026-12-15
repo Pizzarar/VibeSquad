@@ -12,7 +12,7 @@ import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runne
 import { HOOK_ONLY_SPAWN_LABELS, protectedMetaIn } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
-import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
+import { MODEL_UNAVAILABLE_RE, REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
 import { pidAlive } from "../../runner/lock.mjs";
 import { applyToolEvent, oldestOpenTool, clearsOpenTools } from "../../runner/open-tools.mjs";
 import { refreshWhosHere, whosHereKey } from "../whos-here.mjs";
@@ -769,6 +769,7 @@ export function providerFaultOf(e, { cwd, exists = fs.existsSync, family } = {})
     if (/^error_/i.test(String(e.subtype ?? ""))) return null;
     if (msg.length > PROVIDER_ERROR_MAX_CHARS) return null;
   }
+  if (e.modelUnavailable === true || MODEL_UNAVAILABLE_RE.test(msg)) return null;
   if (e.regionBlocked === true || REGION_BLOCKED_RE.test(msg)) return { kind: "region", msg };
   const quota = quotaFault(msg, { family });
   // Keep quota/balance as cap policies (different TTL and strike rules).
@@ -788,7 +789,6 @@ export function providerFaultOf(e, { cwd, exists = fs.existsSync, family } = {})
   }
   // A runner from before the spawnErrorMessage cwd check still names the binary when the agent's cwd is gone: not a binary fault.
   if (msg && BINARY_MISSING_RE.test(msg)) return cwd && !safeExists(exists, cwd) ? null : { kind: "binary-missing", ttlMs: BINARY_CAP_TTL_MS, msg };
-  if (e.type === "exit" && e.modelUnavailable === true) return null; // flash-gone r2: one spawn's model id, never a provider fault (no cap)
   if (e.type === "exit" && e.upstream === true) return { kind: "upstream", ttlMs: UPSTREAM_CAP_TTL_MS, msg };
   return null;
 }
@@ -2085,8 +2085,9 @@ export class RunnerBackend {
       // A generic upstream flag following a classified error cannot override it.
       if (!rateLimited && !quotaExhausted && !exitQuota) capProviderOnUpstreamExit(fam, e, { cwd: agent.cwd, agentId: id });
       // flash-gone r2: a model-unavailable start (acp guard) fails over THIS spawn only (upstream_exit respawn), logged once; no provider cap above.
-      if (e.modelUnavailable === true && !t?.cancelled) logRunnerMetric(`model-unavailable: ${id} (${fam}) respawn only, no provider cap: ${String(e.error ?? "").slice(0, 200)}`);
-      if (!regionBlocked && !quotaExhausted && !exitQuota && !rateLimited && (e.upstream === true || e.modelUnavailable === true || exitFault?.kind === "binary-missing") && !t?.cancelled) {
+      const modelUnavailable = e.modelUnavailable === true || MODEL_UNAVAILABLE_RE.test(e.error ?? "");
+      if (modelUnavailable && !t?.cancelled) logRunnerMetric(`model-unavailable: ${id} (${fam}) respawn only, no provider cap: ${String(e.error ?? "").slice(0, 200)}`);
+      if (!regionBlocked && !quotaExhausted && !exitQuota && !rateLimited && (e.upstream === true || modelUnavailable || exitFault?.kind === "binary-missing") && !t?.cancelled) {
         this.emitEvent({ kind: "upstream_exit", agentId: id, agent: shown, error: String(e.error ?? ""), ts: e.ts });
       } else if (!lifecycle) {
         this.emitEvent({ kind: "closed", agentId: id, agent: shown, failed: Boolean(e.error || e.signal || (e.code ?? 0) !== 0) });

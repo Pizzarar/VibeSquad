@@ -6,7 +6,7 @@
 // family id and pass the effort as thinkingOptionId, and runner/adapters/acp.mjs pickModel() picks the advertised variant.
 // R1 (docs/PLAN_MODEL_REGISTRY_1212.md): every model id below is READ from the model rows in provider-registry.mjs (a leaf with no
 // imports, so still cycle-free); change a model there. Exported names and values are unchanged.
-import { AGY_CLAUDE_FAMILY as _AGY_FAMILY, OPENCODE_GO_POOL as _GO_POOL, OPENCODE_GO_PREFIX as _GO_PREFIX, OPENCODE_LLAMA_POOL as _LLAMA_POOL, OPENCODE_QWEN_POOL as _QWEN_POOL, modelIdByKey, modelRowByKey, modelRowOf, modelRows } from "./provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY as _AGY_FAMILY, OPENCODE_GO_POOL as _GO_POOL, OPENCODE_GO_PREFIX as _GO_PREFIX, OPENCODE_LLAMA_POOL as _LLAMA_POOL, OPENCODE_QWEN_POOL as _QWEN_POOL, modelIdByKey, modelRowByKey, modelRowOf, modelRows, modeRow, normalizeProviderFamily, ROUTE_POOLS } from "./provider-registry.mjs";
 
 /** Top/mid-tier Gemini (leads, Buddies, reviewers, implementers, Tier A). Was gemini-4-argon until N1. */
 export const GEMINI_TOP_MODEL = modelIdByKey("GEMINI_TOP_MODEL");
@@ -62,6 +62,21 @@ export function migrateModelId(model) {
   }
   const next = RETIRED_MODEL_IDS[base.toLowerCase()];
   return next ? `${prefix}${next}${suffix}` : model;
+}
+
+/** Migrate a retired request only when its active replacement runs on the same provider. */
+export function migrateProviderModelId(provider, model) {
+  const family = normalizeProviderFamily(provider);
+  const runner = ROUTE_POOLS[family]?.runner ?? family;
+  const row = modeRow(model);
+  if (row?.status !== "off" || row.provider !== runner) return model;
+  const migrated = migrateModelId(model);
+  const replacement = modeRow(migrated);
+  if (replacement?.status !== "active" || replacement.provider !== runner) return model;
+  // A routing qualifier is not part of the advertised ID. Keep native namespaces (e.g. OpenCode).
+  const slash = migrated.indexOf("/");
+  return slash > 0 && normalizeProviderFamily(migrated.slice(0, slash)) === runner &&
+    !modelRowOf(migrated) ? migrated.slice(slash + 1) : migrated;
 }
 
 // R10 (@per, 2026-11-25): Claude served through the Antigravity CLI (agy) is its own quota family, "agy-claude". The

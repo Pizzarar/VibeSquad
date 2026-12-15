@@ -1,3 +1,4 @@
+import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -15,7 +16,7 @@ test.after(() => { for (const d of dirs) { try { fs.rmSync(d, { recursive: true,
 const ag = (id, role, lane, extra = {}) => ({ id, status: "idle", labels: { role, team: "vs", lane }, ...extra });
 
 function setup(over = {}) {
-  let t = 1_000_000;
+  let t = over.startAt ?? 1_000_000;
   const sent = [];
   const logs = [];
   const agents = over.agents ?? [ag("L", "lead", "bug"), ag("OV", "lead", "vs")];
@@ -31,6 +32,68 @@ function setup(over = {}) {
     ...over.deps,
   });
   return { kick, sent, logs, agents, advance: (ms) => (t += ms) };
+}
+
+function setupQuietHours(startAt, overrides = {}, inbox) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "ilk-")); dirs.push(home);
+  const quietHours = { enabled: true, start: "04:00", end: "04:10", exemptSquads: [], until: null, ...overrides };
+  fs.writeFileSync(path.join(home, "settings.json"), JSON.stringify({ runner: { quietHours } }));
+  if (inbox) fs.writeFileSync(path.join(home, "inbox.json"), JSON.stringify(inbox));
+  return setup({
+    startAt: Date.parse(startAt),
+    deps: { baseHome: home, rootDir: home, env: {}, ...(inbox ? { openWork: undefined } : {}) },
+  });
+}
+
+test("quiet hours suppress an inbox kick and leave it eligible when the window ends", async () => {
+  const card = { id: "idea-2587", title: "New", teamId: "vs", laneId: "bug", status: "parked" };
+  const s = setupQuietHours("2026-12-15T03:54:00Z", {}, [card]);
+  await s.kick.tick();
+  s.advance(10 * MIN);
+  assert.deepEqual(await s.kick.tick(), []);
+  assert.deepEqual(s.sent, []);
+  assert.deepEqual(s.logs, []);
+
+  s.advance(6 * MIN);
+  assert.deepEqual(await s.kick.tick(), [{ lane: "bug", action: "kick", item: "idea-2587 New" }]);
+  assert.equal(s.sent[0].id, "L");
+  assert.deepEqual(s.logs, ["idle-kick lane=bug item=idea-2587 New"]);
+});
+
+test("quiet hours suppress escalation without consuming it", async () => {
+  const s = setupQuietHours("2026-12-15T03:45:00Z");
+  await s.kick.tick();
+  s.advance(10 * MIN);
+  assert.equal((await s.kick.tick())[0].action, "kick");
+
+  s.agents[0].status = "running";
+  await s.kick.tick();
+  s.agents[0].status = "idle";
+  await s.kick.tick();
+  s.advance(10 * MIN);
+  assert.deepEqual(await s.kick.tick(), []);
+  assert.deepEqual(s.sent.map(({ id }) => id), ["L"]);
+  assert.deepEqual(s.logs, ["idle-kick lane=bug item=unit-x: do thing"]);
+
+  s.advance(5 * MIN);
+  assert.equal((await s.kick.tick())[0].action, "escalate");
+  assert.deepEqual(s.sent.map(({ id }) => id), ["L", "OV"]);
+  assert.equal(s.logs.at(-1), "idle-escalate lane=bug item=unit-x: do thing");
+});
+
+for (const [name, overrides] of [
+  ["Squad is exempt", { exemptSquads: ["VS"] }],
+  ["quiet hours are disabled", { enabled: false }],
+  ["quiet hours have expired", { until: "2026-12-15T04:03:00Z" }],
+]) {
+  test(`idle kick proceeds during the configured window when ${name}`, async () => {
+    const s = setupQuietHours("2026-12-15T03:54:00Z", overrides);
+    await s.kick.tick();
+    s.advance(10 * MIN);
+    assert.equal((await s.kick.tick())[0].action, "kick");
+    assert.deepEqual(s.sent, [{ id: "L", text: kickText("unit-x: do thing") }]);
+    assert.deepEqual(s.logs, ["idle-kick lane=bug item=unit-x: do thing"]);
+  });
 }
 
 test("idle < 10 min: no kick; at 10 min: one kick, never twice per episode", async () => {
