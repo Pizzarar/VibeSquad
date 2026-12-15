@@ -2,7 +2,7 @@ import { hasWebSearch, WEB_SEARCH_LABEL } from "./councilAsk";
 import { useEffect, useId, useLayoutEffect, useRef, useState, type DragEvent } from "react";
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
-import { conference, MAX_LINEUP, summarizeUsage, type Reply, type Room, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
+import { conference, MAX_LINEUP, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
 import "./ConferenceRoom.css";
 
 type Squad = { id: string; name: string };
@@ -195,6 +195,148 @@ function RoundCard({ round, number, current, thinking, openSeat, onSeat }: {
   );
 }
 
+const MAX_DOC_CHARS = 200_000;
+const MAX_ROOM_DOC_CHARS = 400_000;
+const DOC_WARNING_CHARS = 50_000;
+const formatTokens = new Intl.NumberFormat("en-US", { notation: "compact", maximumFractionDigits: 1 });
+const docTokens = (chars: number) => formatTokens.format(Math.round(chars / 4)).toLowerCase();
+
+async function readContextFile(file: File) {
+  const binary = () => new Error("Choose a UTF-8 text file (.md or .txt). Binary files are refused.");
+  if (file.type && !file.type.startsWith("text/")) throw binary();
+  // A UTF-8 file within the character limit uses at most three bytes per UTF-16 code unit.
+  if (file.size > MAX_DOC_CHARS * 3 + 3) throw new Error("Docs can hold up to 200,000 characters each.");
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  if (bytes.includes(0)) throw binary();
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    throw binary();
+  }
+}
+
+function ContextShelf({ room, locked, mutate }: {
+  room: Room; locked: boolean;
+  mutate: (action: () => Promise<{ room: Room }>) => Promise<boolean>;
+}) {
+  const { id, docs = [], lineup } = room;
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState("");
+  const [text, setText] = useState("");
+  const [rename, setRename] = useState<Pick<RoomDoc, "id" | "name"> | null>(null);
+  const [error, setError] = useState("");
+  const shelfId = useId();
+  const providers = [...new Set(lineup.map(seat => providerIcons(seat.provider).name))];
+  const enabled = docs.filter(doc => doc.enabled);
+  const totalChars = docs.reduce((total, doc) => total + doc.chars, 0);
+  const enabledChars = enabled.reduce((total, doc) => total + doc.chars, 0);
+  const nextChars = enabled.reduce((total, doc) => total + (doc.pinned || doc.sentInRound == null ? doc.chars : 0), 0);
+  const pinnedChars = enabled.reduce((total, doc) => total + (doc.pinned ? doc.chars : 0), 0);
+
+  async function change(action: () => Promise<{ room: Room }>) {
+    setError("");
+    try {
+      return await mutate(action);
+    } catch (error) {
+      setError(errorText(error));
+      return false;
+    }
+  }
+
+  function add(docName: string, docText: string) {
+    if (docText.length > MAX_DOC_CHARS) throw new Error("Docs can hold up to 200,000 characters each.");
+    if (totalChars + docText.length > MAX_ROOM_DOC_CHARS) throw new Error("Room docs can hold up to 400,000 characters total.");
+    return conference.addDoc(id, { name: docName, text: docText });
+  }
+
+  async function paste() {
+    if (await change(() => add(name, text))) {
+      setName("");
+      setText("");
+    }
+  }
+
+  function addFile(files: FileList) {
+    if (locked || !files.length) return;
+    const file = files[0];
+    if (files.length > 1) {
+      setError("Add one text file at a time.");
+      return;
+    }
+    void change(async () => add(file.name, await readContextFile(file)));
+  }
+
+  return (
+    <section className="conf-panel conf-context" aria-label="Context" onDragOver={e => {
+      if (e.dataTransfer.types.includes("Files")) {
+        e.preventDefault();
+        e.dataTransfer.dropEffect = locked ? "none" : "copy";
+      }
+    }} onDrop={e => {
+      if (!e.dataTransfer.types.includes("Files")) return;
+      e.preventDefault();
+      setOpen(true);
+      addFile(e.dataTransfer.files);
+    }}>
+      <button type="button" className="conf-slate-toggle" aria-expanded={open} aria-controls={shelfId} onClick={() => setOpen(!open)}>
+        <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+        Context <span className="conf-context-meta">({docs.length})</span>
+      </button>
+      <p className="conf-context-meta" data-testid="conf-doc-cost">
+        Next round: ≈ {docTokens(nextChars)} × {lineup.length} {lineup.length === 1 ? "seat" : "seats"} ≈ {docTokens(nextChars * lineup.length)} tokens
+        {" · later rounds: "}{pinnedChars ? <>≈ {docTokens(pinnedChars * lineup.length)} tokens/round (pinned)</> : "0 (folded into the Slate)"}
+      </p>
+      {enabledChars > DOC_WARNING_CHARS && <p className="conf-warning">Enabled docs exceed 50,000 characters.</p>}
+      <div id={shelfId} hidden={!open}>
+        <p className="conf-context-meta">Docs are sent to every seat's provider ({providers.join(", ") || "your lineup"}). Don't paste secrets.</p>
+        {docs.length > 0 && <ul className="conf-docs">
+          {docs.map(doc => (
+            <li key={doc.id} aria-label={doc.name}>
+              <div className="conf-doc-info">
+                <strong>{doc.name}</strong>
+                <span className="conf-context-meta">
+                  {(!doc.enabled ? "Off" : doc.pinned ? "Every round" : doc.sentInRound == null ? "Next round" : "In Slate")}
+                  {" · ≈ "}{docTokens(doc.chars)} tokens
+                </span>
+              </div>
+              {rename?.id === doc.id ? <form className="conf-doc-actions" onSubmit={async e => {
+                e.preventDefault();
+                if (await change(() => conference.updateDoc(id, doc.id, { name: rename.name }))) setRename(null);
+              }}>
+                <input aria-label="New document name" value={rename.name} maxLength={200} disabled={locked}
+                  onChange={e => setRename({ id: doc.id, name: e.target.value })} />
+                <button disabled={locked || !rename.name.trim()}>Save name</button>
+                <button type="button" disabled={locked} onClick={() => setRename(null)}>Cancel</button>
+              </form> : <div className="conf-doc-actions">
+                <button type="button" disabled={locked} onClick={() => setRename({ id: doc.id, name: doc.name })}>Rename</button>
+                <button type="button" disabled={locked} aria-pressed={doc.enabled}
+                  onClick={() => void change(() => conference.updateDoc(id, doc.id, { enabled: !doc.enabled }))}>Enabled</button>
+                <button type="button" disabled={locked} aria-pressed={doc.pinned}
+                  onClick={() => void change(() => conference.updateDoc(id, doc.id, { pinned: !doc.pinned }))}>Send every round</button>
+                <button type="button" disabled={locked} onClick={() => void change(() => conference.removeDoc(id, doc.id))}>Remove</button>
+              </div>}
+            </li>
+          ))}
+        </ul>}
+        <form className="conf-doc-form" onSubmit={e => { e.preventDefault(); void paste(); }}>
+          <label>Document name<input value={name} maxLength={200} disabled={locked} onChange={e => setName(e.target.value)} /></label>
+          <label>Document text<textarea rows={3} value={text} disabled={locked} onChange={e => setText(e.target.value)} /></label>
+          <div className="conf-doc-actions">
+            <button disabled={locked || !name.trim() || !text.trim()}>Add doc</button>
+            <label className="conf-doc-picker">Drop a text file or choose one
+              <input type="file" accept=".md,.txt,text/*" disabled={locked} onChange={e => {
+                if (e.currentTarget.files) addFile(e.currentTarget.files);
+                e.currentTarget.value = "";
+              }} />
+            </label>
+          </div>
+        </form>
+        {error && <p className="conf-warning" role="alert">{error}</p>}
+      </div>
+    </section>
+  );
+}
+
 function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => void }) {
   const [room, setRoom] = useState<Room | null>(null);
   const roomGen = useRef(0);
@@ -354,6 +496,22 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     finally { setBusy(false); lock.current = false; }
   }
 
+  async function mutateDocs(action: () => Promise<{ room: Room }>) {
+    if (locked || lock.current) return false;
+    lock.current = true;
+    setBusy(true);
+    try {
+      const { room } = await action();
+      roomGen.current += 1;
+      setRoom(room);
+      setGraduated(false);
+      return true;
+    } finally {
+      setBusy(false);
+      lock.current = false;
+    }
+  }
+
   async function pitch() {
     if (locked || lock.current || !lineup.length || !message.trim()) return;
     lock.current = true;
@@ -496,6 +654,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
               ))}
             </ol>
           </section>
+          <ContextShelf room={room} locked={locked} mutate={mutateDocs} />
           <section ref={relay} className="conf-panel conf-relay" aria-label="Relay chat">
             <h2>Relay Chat</h2>
             {room.rounds.map((round, index) => (

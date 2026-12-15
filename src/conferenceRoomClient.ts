@@ -25,7 +25,19 @@ export type Round = {
   status: "running" | "done" | "stopped";
   replies: Reply[];
 };
+export type RoomDoc = {
+  id: string;
+  name: string;
+  text?: string;
+  chars: number;
+  addedAt: string;
+  enabled: boolean;
+  pinned: boolean;
+  sentInRound: string | null;
+};
+
 type RoomFields = {
+  docs?: RoomDoc[];
   id: string;
   title: string;
   lineup: Seat[];
@@ -61,6 +73,8 @@ export function summarizeUsage(rounds: Round[]) {
 
 const roomsPath = "/__vibesquad/conference/rooms";
 const roomPath = (id: string) => `${roomsPath}/${encodeURIComponent(id)}`;
+const docsPath = (id: string) => `${roomPath(id)}/docs`;
+const docPath = (id: string, docId: string) => `${docsPath(id)}/${encodeURIComponent(docId)}`;
 
 async function request<T>(url: string, method = "GET", body?: object, signal?: AbortSignal): Promise<T> {
   const response = await fetch(url, {
@@ -78,6 +92,11 @@ export const conference = {
   get: (id: string, signal?: AbortSignal) => request<{ room: Room }>(roomPath(id), "GET", undefined, signal),
   create: (squad: string, title: string) => request<{ room: Room }>(roomsPath, "POST", { squad, title, lineup: [] }),
   edit: (id: string, edit: RoomEdit) => request<{ room: Room }>(roomPath(id), "PATCH", edit),
+  addDoc: (id: string, doc: { name: string; text: string; enabled?: boolean; pinned?: boolean }) =>
+    request<{ room: Room; doc: RoomDoc }>(docsPath(id), "POST", doc),
+  updateDoc: (id: string, docId: string, patch: Partial<Pick<RoomDoc, "name" | "text" | "enabled" | "pinned">>) =>
+    request<{ room: Room; doc: RoomDoc }>(docPath(id, docId), "PATCH", patch),
+  removeDoc: (id: string, docId: string) => request<{ room: Room }>(docPath(id, docId), "DELETE"),
   pitch: (id: string, message: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/round`, "POST", { message }),
   graduate: (id: string) => request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST"),
   stop: (id: string) => request<{ room: Room }>(`${roomPath(id)}/stop`, "POST"),

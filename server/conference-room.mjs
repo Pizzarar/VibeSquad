@@ -295,7 +295,7 @@ export function createConferenceRoom(opts = {}) {
     return remove ? { room } : { room, doc };
   }
 
-    async function stop(id, expectedRoundId) {
+  async function stop(id, expectedRoundId) {
     // Persist before signalling. This can also close an interrupted round
     // left on disk by a server restart.
     const room = await write(rooms => {

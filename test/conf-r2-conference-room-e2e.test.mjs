@@ -35,7 +35,7 @@ after(async () => {
   await staticHost?.close();
 });
 
-async function relayFixture() {
+async function relayFixture({ docs = false } = {}) {
   const firstSeat = Promise.withResolvers();
   const calls = [];
   const service = createConferenceRoom({
@@ -45,10 +45,10 @@ async function relayFixture() {
       const isFinalizer = prompt.includes("\`\`\`slate");
       const index = calls.push({ prompt, isFinalizer }) - 1;
       if (index === 0) await firstSeat.promise;
-      if (index >= 6) return new Promise(() => {});
+      if (!docs && index >= 6) return new Promise(() => {});
       let result = index < 3 ? firstReplies[index] : `Second round response ${index - 2}`;
       if (index === 0) result += `\n\n${untrusted}`;
-      if (isFinalizer && index < 3) result += `\n\n\`\`\`slate\n${slate}\n\`\`\``;
+      if (isFinalizer && (docs || index < 3)) result += `\n\n\`\`\`slate\n${slate}\n\`\`\``;
       return { ok: true, text: JSON.stringify({ result, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 5 } }) };
     },
   });
@@ -312,7 +312,7 @@ for (const [device, width, height] of [["desktop", 1280, 800], ["phone", 390, 84
           assert.equal(await badge.count(), index === 0 ? 1 : 0, `${surface}: ${seat.label}`);
           if (index !== 0) continue;
           badges.push(badge);
-          await badge.scrollIntoViewIfNeeded();
+          await badge.evaluate(el => el.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" }));
           assert.ok(await badge.isVisible(), surface);
           const fits = await badge.evaluate((el, surface) => {
             const bounds = el.getBoundingClientRect();
@@ -353,6 +353,170 @@ for (const [device, width, height] of [["desktop", 1280, 800], ["phone", 390, 84
       }
     } finally {
       await context.close();
+    }
+  });
+}
+
+for (const phone of [false, true]) {
+  test("conference Context shelf and Option 3 packets (" + (phone ? "phone 390×844" : "desktop 1280×800") + ")", { timeout: 45_000 }, async () => {
+    const fixture = await relayFixture({ docs: true });
+    const context = await browser.newContext({
+      viewport: phone ? { width: 390, height: 844 } : { width: 1280, height: 800 },
+      isMobile: phone, hasTouch: phone,
+    });
+    try {
+      await context.addInitScript(theme => {
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": theme }));
+      }, phone ? "dark" : "light");
+      const page = await context.newPage();
+      page.setDefaultTimeout(8000);
+      const errors = [];
+      page.on("pageerror", error => errors.push(String(error)));
+      await page.route("**/api/**", route => route.fulfill({ json: new URL(route.request().url()).pathname === "/api/teams" ? TEAMS_REGISTRY : { ok: true } }));
+      await page.route("**/__vibesquad/**", async route => {
+        const { pathname, search } = new URL(route.request().url());
+        if (!pathname.startsWith("/__vibesquad/conference/")) {
+          return route.fulfill({ json: pathname.endsWith("/council/seats") ? { ok: true, seats } : { ok: true } });
+        }
+        const request = route.request();
+        const response = await fetch(fixture.url + pathname + search, {
+          method: request.method(), body: request.postData() ?? undefined,
+          headers: { "Content-Type": "application/json", "x-vibesquad-token": getLocalToken() },
+        });
+        return route.fulfill({ status: response.status, json: await response.json() });
+      });
+
+      await page.goto(staticHost.baseUrl + "/?demo=&team=vibesquad&view=conference", { waitUntil: "domcontentloaded" });
+      const screen = page.getByTestId("conference-room");
+      await screen.getByLabel("New room name").fill("Context review");
+      await screen.getByRole("button", { name: "Create room" }).click();
+      const shelf = screen.getByRole("region", { name: "Context", exact: true });
+      const shelfToggle = shelf.getByRole("button", { name: /^Context/ });
+      await shelfToggle.click();
+      const providerNote = shelf.getByText("Docs are sent to every seat's provider", { exact: false });
+      assert.match(await providerNote.innerText(), /\(your lineup\)/);
+      const chosen = [...seats.filter(seat => seat.available && seat.provider === "claude").slice(0, 2),
+        seats.find(seat => seat.available && seat.provider === "codex")];
+      for (const [index, seat] of chosen.entries()) {
+        await screen.getByRole("button", { name: "Add " + seat.label, exact: true }).click();
+        await screen.getByTestId("conf-lineup-seat").nth(index).waitFor();
+      }
+      assert.equal(await providerNote.innerText(), "Docs are sent to every seat's provider (Claude Code, Codex). Don't paste secrets.");
+
+      const hint = shelf.getByTestId("conf-doc-cost");
+      const folded = "0 (folded into the Slate)";
+      const cost = (perSeat, total, later = folded) => hint.getByText(
+        "Next round: ≈ " + perSeat + " × 3 seats ≈ " + total + " tokens · later rounds: " + later, { exact: true },
+      ).waitFor();
+      const docName = shelf.getByLabel("Document name");
+      const docText = shelf.getByLabel("Document text");
+      const addDoc = shelf.getByRole("button", { name: "Add doc" });
+      const pasted = "Context ".repeat(5);
+      const markdown = "# File\n" + "x".repeat(13);
+      await cost(0, 0);
+      await docName.fill("Pasted");
+      await docText.fill(pasted);
+      await addDoc.click();
+      const pastedRow = shelf.getByRole("listitem", { name: "Pasted", exact: true });
+      await pastedRow.getByText("Next round · ≈ 10 tokens").waitFor();
+      await cost(10, 30);
+
+      const drop = (name, mime, bytes) => shelf.evaluate((target, { name, mime, bytes }) => {
+        const dataTransfer = new DataTransfer();
+        dataTransfer.items.add(new File([new Uint8Array(bytes)], name, { type: mime }));
+        target.dispatchEvent(new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer }));
+      }, { name, mime, bytes });
+      await drop("binary.md", "text/markdown", [65, 0, 66]);
+      await shelf.getByRole("alert").getByText(/Binary files are refused/).waitFor();
+      assert.equal(await shelf.getByRole("listitem").count(), 1);
+      if (phone) {
+        await shelf.locator("input[type=file]").setInputFiles({ name: "notes.md", mimeType: "text/markdown", buffer: Buffer.from(markdown) });
+      } else {
+        await drop("notes.md", "text/markdown", [...Buffer.from(markdown)]);
+      }
+      const fileRow = shelf.getByRole("listitem", { name: "notes.md", exact: true });
+      await fileRow.getByText("Next round · ≈ 5 tokens").waitFor();
+      await cost(15, 45);
+      assert.equal(await shelf.getByRole("alert").count(), 0);
+
+      const pin = fileRow.getByRole("button", { name: "Send every round" });
+      const toggle = fileRow.getByRole("button", { name: "Enabled" });
+      assert.equal(await pin.getAttribute("aria-pressed"), "false");
+      await pin.click();
+      await cost(15, 45, "≈ 15 tokens/round (pinned)");
+      await fileRow.getByText("Every round · ≈ 5 tokens").waitFor();
+      await toggle.click();
+      await cost(10, 30);
+      await fileRow.getByText("Off · ≈ 5 tokens").waitFor();
+      await toggle.click();
+      await cost(15, 45, "≈ 15 tokens/round (pinned)");
+      await pin.click();
+      await cost(15, 45);
+
+      await pastedRow.getByRole("button", { name: "Rename" }).click();
+      await pastedRow.getByLabel("New document name").fill("Renamed context");
+      await pastedRow.getByRole("button", { name: "Save name" }).click();
+      const renamed = shelf.getByRole("listitem", { name: "Renamed context", exact: true });
+      await renamed.waitFor();
+      assert.equal(await pastedRow.count(), 0);
+
+      await docName.fill("Large context");
+      await docText.fill("x".repeat(200_001));
+      await addDoc.click();
+      await shelf.getByRole("alert").getByText(/200,000 characters/).waitFor();
+      await docText.fill("x".repeat(200_000));
+      await addDoc.click();
+      await shelf.getByText("Enabled docs exceed 50,000 characters.").waitFor();
+      const large = shelf.getByRole("listitem", { name: "Large context", exact: true });
+      await docName.fill("Too much context");
+      await docText.fill("y".repeat(200_000));
+      await addDoc.click();
+      await shelf.getByRole("alert").getByText(/400,000 characters/).waitFor();
+      await large.getByRole("button", { name: "Remove" }).click();
+      await large.waitFor({ state: "hidden" });
+      await cost(15, 45);
+
+      const pitch = async message => {
+        await screen.getByRole("textbox", { name: "Pitch", exact: true }).fill(message);
+        await screen.getByRole("button", { name: "Pitch", exact: true }).click();
+      };
+      const rounds = screen.getByTestId("conf-round");
+      await pitch("First round with context");
+      await screen.getByRole("button", { name: "Stop", exact: true }).waitFor();
+      for (const control of [docName, docText, addDoc, shelf.locator("input[type=file]"), pin, toggle,
+        renamed.getByRole("button", { name: "Rename" }), renamed.getByRole("button", { name: "Remove" })]) {
+        assert.ok(await control.isDisabled());
+      }
+      fixture.firstSeat.resolve();
+      await rounds.nth(0).getByText("Complete").waitFor();
+      await renamed.getByText("In Slate · ≈ 10 tokens").waitFor();
+      await cost(0, 0);
+      const pastedBlock = '<doc name="Renamed context">\n' + pasted + '\n</doc>';
+      const fileBlock = '<doc name="notes.md">\n' + markdown + '\n</doc>';
+      for (const { prompt } of fixture.calls.slice(0, 3)) {
+        assert.ok(prompt.includes(pastedBlock));
+        assert.ok(prompt.includes(fileBlock));
+      }
+
+      await pin.click();
+      await cost(5, 15, "≈ 15 tokens/round (pinned)");
+      await pitch("Second round with pinned context");
+      await rounds.nth(1).getByText("Complete").waitFor();
+      for (const { prompt } of fixture.calls.slice(3, 6)) {
+        assert.ok(!prompt.includes('<doc name="Renamed context">'));
+        assert.ok(prompt.includes(fileBlock));
+      }
+      assert.equal(fixture.calls.length, 6);
+      await fileRow.getByRole("button", { name: "Remove" }).click();
+      await fileRow.waitFor({ state: "hidden" });
+      await cost(0, 0);
+      assert.ok(await screen.evaluate(el => el.scrollWidth <= el.clientWidth));
+      assert.deepEqual(errors, []);
+    } finally {
+      fixture.firstSeat.resolve();
+      await context.close();
+      await fixture.close();
     }
   });
 }

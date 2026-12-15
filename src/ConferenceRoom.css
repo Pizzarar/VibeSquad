@@ -247,3 +247,34 @@ html[data-theme="dark"] .conference {
   .conference :is(.conf-slate-toggle, .conf-round-head, .conf-reply-head) { min-height: 32px; }
   .conf-chip-actions button { min-width: 44px; }
 }
+
+.conf-context { padding: 5px 8px; }
+.conference .conf-context p { margin: 4px 6px; }
+.conf-context-meta { color: var(--conf-muted); font-size: 13px; }
+.conf-docs { display: grid; gap: 6px; margin: 8px 0; padding: 0; list-style: none; }
+.conf-docs li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  border: 1px solid var(--conf-divider);
+  border-radius: 6px;
+  padding: 6px;
+}
+.conf-doc-info { display: grid; min-width: 0; overflow-wrap: anywhere; }
+.conference .conf-doc-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; min-width: 0; }
+.conference .conf-doc-actions button[aria-pressed="true"]:not(:disabled) {
+  background: var(--conf-hover);
+  border-color: var(--conf-accent);
+}
+.conference .conf-doc-form { display: grid; gap: 6px; padding: 8px 6px; }
+.conf-doc-form label { display: grid; gap: 3px; min-width: 0; }
+.conf-doc-form input,
+.conf-doc-actions input { min-width: 0; max-width: 100%; }
+.conf-doc-picker { font-size: 13px; }
+
+@media (max-width: 680px) {
+  .conf-doc-actions { width: 100%; }
+  .conf-doc-picker { flex-basis: 100%; }
+}
