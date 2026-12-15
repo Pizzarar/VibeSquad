@@ -95,7 +95,7 @@ test("owner manages judgments while every same-Squad role has read-only access",
     const headers = agent(role);
     assert.deepEqual(await request(headers, "?project=GAME"), { ok: true, project, judgments: [judgment] });
     assert.deepEqual(await request(headers, summary), {
-      ok: true, project, objectRef, active: { keep: judgment, prefer: null, protect: null }, history: [judgment],
+      ok: true, project, objectRef, active: { keep: judgment, prefer: null, protect: null }, rejections: [], history: [judgment],
     });
     for (const [route, body] of [["", record], [path + "/revoke", { project }], [path + "/scope", { project, scope: "broad" }]]) {
       for (const caller of [headers, { ...owner, ...headers }]) {

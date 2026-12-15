@@ -14,12 +14,13 @@ export const PROPOSAL_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const MAX_PROPOSALS_PER_LANE = 100;
 export const MAX_ITEMS_PER_PROPOSAL = 50;
 const VERSION_ID_RE = /^pv_[a-z0-9_-]{6,32}$/;
+const MAX_CHOICES = 100;
 const MAX_REFS = 50;
 const MAX_REF_LENGTH = 200;
 const UNREADABLE_MESSAGE = "Cannot read PROPOSALS.json";
 
 function fail(message, code = "PROPOSAL_INVALID", statusCode = 400) {
-  throw Object.assign(new Error(message), { code, statusCode });
+  throw Object.assign(new Error(message), { code, statusCode, status: statusCode });
 }
 
 function checkObject(value, name) {
@@ -100,6 +101,58 @@ function checkDissent(item) {
   timestamp(item.updatedAt);
 }
 
+function checkPromise(promise) {
+  checkObject(promise, "promise");
+  const { kind, spendingLimit, deadlineAt } = promise;
+  checkObject(spendingLimit, "spendingLimit");
+  const caps = Object.entries(spendingLimit);
+  if (!caps.length) fail("At least one spending limit is required");
+  for (const [key, cap] of caps) {
+    if (!["maxUnits", "maxTokens", "maxUsd", "maxMinutes"].includes(key) || !Number.isFinite(cap) || cap <= 0) {
+      fail("Invalid spending limit");
+    }
+  }
+  if (deadlineAt !== undefined) timestamp(deadlineAt);
+  if (kind === "explore") {
+    text(promise.curiosity, "curiosity", 1000);
+    text(promise.experiment, "experiment", 2000);
+    if (promise.acceptanceScene !== undefined) text(promise.acceptanceScene, "acceptanceScene", 2000);
+  } else if (kind === "deliver") {
+    text(promise.direction, "direction", 2000);
+    text(promise.accountableLead, "accountableLead", 128);
+    text(promise.acceptanceScene, "acceptanceScene", 2000);
+    text(promise.completionCondition, "completionCondition", 2000);
+  } else fail("Invalid promise kind");
+}
+
+function promiseFrom(input) {
+  checkObject(input, "promise");
+  const fields = input.kind === "explore" ? ["curiosity", "experiment"] : ["direction", "accountableLead", "completionCondition"];
+  const promise = {};
+  applyFields(promise, input, [...fields, "acceptanceScene"], ["kind", "deadlineAt", "spendingLimit"]);
+  checkPromise(promise);
+  promise.spendingLimit = { ...promise.spendingLimit };
+  return promise;
+}
+
+function checkChoiceFlags(input) {
+  if (typeof input.reversible !== "boolean" || typeof input.withinBudget !== "boolean") {
+    fail("reversible and withinBudget must be booleans");
+  }
+  if (!input.reversible || !input.withinBudget) {
+    fail("Irreversible or over-budget choices require owner authorization", "CHOICE_REQUIRES_AUTH", 409);
+  }
+}
+
+function checkChoice(choice) {
+  checkChoiceFlags(choice);
+  text(choice.summary, "summary", 500);
+  text(choice.rationale, "rationale", 2000);
+  if (choice.category !== undefined) text(choice.category, "category", 64);
+  author(choice.author);
+  timestamp(choice.createdAt);
+}
+
 function checkRecords(records, max, check) {
   if (!Array.isArray(records) || records.length > max) fail("Invalid record list");
   const seen = new Set();
@@ -141,6 +194,9 @@ function checkProposal(record) {
   timestamp(record.createdAt);
   timestamp(record.updatedAt);
   if (refs(record.refs).length !== record.refs.length) fail("Duplicate refs");
+  if (record.promise !== undefined) checkPromise(record.promise);
+  if (record.choices === undefined) record.choices = []; // Pre-promise schema v1 documents.
+  checkRecords(record.choices, MAX_CHOICES, checkChoice);
   checkRecords(record.comparisons, MAX_ITEMS_PER_PROPOSAL, checkComparison);
   checkRecords(record.assumptions, MAX_ITEMS_PER_PROPOSAL, checkAssumption);
   checkRecords(record.dissents, MAX_ITEMS_PER_PROPOSAL, checkDissent);
@@ -188,7 +244,7 @@ export function readLaneProposals(teamId, lane, rootDir, baseDir) {
 
 // The helper parses under the lock, checks lock ownership and calls writeFileAtomic.
 // Distinguish failures loading the existing document from invalid incoming patches.
-function mutate(teamId, lane, rootDir, baseDir, edit, { authorizationOnly = false } = {}) {
+function mutate(teamId, lane, rootDir, baseDir, edit, { preserveRevision = false } = {}) {
   const { laneId, file } = proposalLocation(teamId, lane, rootDir, baseDir);
   let loaded = false;
   let result;
@@ -199,7 +255,7 @@ function mutate(teamId, lane, rootDir, baseDir, edit, { authorizationOnly = fals
       loaded = true;
       const now = new Date().toISOString();
       result = edit(data.proposals, now);
-      if (!authorizationOnly) result.proposal.revision++;
+      if (!preserveRevision) result.proposal.revision++;
       result.proposal.updatedAt = data.updatedAt = now;
       checkProposal(result.proposal);
     }, { fallback: { ...empty(laneId), updatedAt: new Date().toISOString() } });
@@ -260,10 +316,11 @@ export function upsertProposal(teamId, laneId, patch, actor, rootDir, baseDir) {
     const writer = author(actor);
     const proposal = upsert(records, patch, "prop", MAX_PROPOSALS_PER_LANE, {
       summary: "", status: "draft", revision: 0, author: writer, createdAt: now,
-      comparisons: [], assumptions: [], dissents: [], refs: [],
+      comparisons: [], assumptions: [], dissents: [], choices: [], refs: [],
     });
     applyFields(proposal, patch, ["title", "summary"]);
     applyStatus(proposal, patch.status, writer, OWNER_ONLY_PROPOSAL_STATUSES);
+    if (patch.promise !== undefined) proposal.promise = promiseFrom(patch.promise);
     if (patch.refs !== undefined) proposal.refs = refs(patch.refs);
     return { proposal };
   });
@@ -281,6 +338,26 @@ function mutateItem(teamId, laneId, proposalId, actor, rootDir, baseDir, edit) {
     const proposal = findProposal(records, proposalId);
     return { proposal, ...edit(proposal, now, author(actor)) };
   });
+}
+
+export function setProposalPromise(teamId, laneId, proposalId, promiseInput, actor, rootDir, baseDir) {
+  const result = mutateItem(teamId, laneId, proposalId, actor, rootDir, baseDir, (proposal) => {
+    proposal.promise = promiseFrom(promiseInput);
+  });
+  return { ...result, authorizationState: proposalBuildAuthState(result.proposal) };
+}
+
+export function recordProposalChoice(teamId, laneId, proposalId, input, actor, rootDir, baseDir) {
+  checkObject(input, "choice");
+  checkChoiceFlags(input);
+  return mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
+    const proposal = findProposal(records, proposalId);
+    const choice = upsert(proposal.choices, {}, "choice", MAX_CHOICES, {
+      reversible: true, withinBudget: true, author: author(actor), createdAt: now,
+    });
+    applyFields(choice, input, ["summary", "rationale", "category"]);
+    return { choice, proposal, authorizationState: proposalBuildAuthState(proposal) };
+  }, { preserveRevision: true });
 }
 
 export function upsertComparison(teamId, laneId, proposalId, patch, actor, rootDir, baseDir) {
@@ -323,6 +400,27 @@ function eligibleForBuild(proposal) {
   return proposal.status !== "rejected" && proposal.status !== "superseded";
 }
 
+export function assertAuthorizedPromise(teamId, laneId, proposalId, rootDir, baseDir) {
+  const doc = readLaneProposals(teamId, laneId, rootDir, baseDir);
+  const proposal = doc.proposals.find((record) => record.id === proposalId) ?? null;
+  const promise = proposal?.promise ?? null;
+  const details = {
+    promiseId: proposalId, revision: proposal?.revision ?? null, kind: promise?.kind ?? null,
+    spendingLimit: promise?.spendingLimit ?? null, deadlineAt: promise?.deadlineAt ?? null, proposal, promise,
+  };
+  let reason;
+  if (doc.unreadable) reason = "store_unreadable";
+  else if (!proposal) reason = "proposal_not_found";
+  else if (!eligibleForBuild(proposal)) reason = `proposal_${proposal.status}`;
+  else if (!promise) reason = "promise_missing";
+  else {
+    const state = proposalBuildAuthState(proposal);
+    if (state === "none") reason = "not_authorized";
+    else if (state !== "authorized") reason = `authorization_${state}`;
+  }
+  return reason ? { authorized: false, reason, ...details } : { authorized: true, ...details };
+}
+
 export function summarizeLaneProposalStage(doc, opts = {}) {
   const proposals = doc?.proposals ?? [];
   if (proposals.some((p) => eligibleForBuild(p) && proposalBuildAuthState(p) === "authorized")) return "authorized";
@@ -338,7 +436,7 @@ function changeAuthorization(teamId, laneId, input, actor, rootDir, baseDir, cha
     if (input.note !== undefined) text(input.note, "note", 1000, false);
     change(proposal, now, owner, input.note?.trim());
     return { proposal, authorizationState: proposalBuildAuthState(proposal) };
-  }, { authorizationOnly: true });
+  }, { preserveRevision: true });
 }
 
 export function authorizeProposalBuild(teamId, laneId, input, actor, rootDir, baseDir) {

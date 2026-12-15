@@ -48,13 +48,13 @@ test("local judgments persist with defaults, project isolation and both home opt
   const { opts, first, file, record, refs } = await setup(t);
   assert.equal(getJudgment(project, unknown, opts), null);
   assert.deepEqual(getObjectJudgmentSummary(project, objectRef, opts),
-    { objectRef, active: { keep: null, prefer: null, protect: null }, history: [] });
+    { objectRef, active: { keep: null, prefer: null, protect: null }, rejections: [], history: [] });
   assert.equal(existsSync(file), false);
   const keep = await record("keep");
   assert.match(keep.judgmentId, /^jdg_[a-z0-9]+_[0-9a-f]{6}$/);
   assert.deepEqual(keep, {
     judgmentId: keep.judgmentId, project, objectRef, versionId: first, kind: "keep",
-    scope: "local", status: "active", note: null, preferredOver: [],
+    scope: "local", status: "active", note: null, preferredOver: [], evidenceRefs: [], contextRef: null,
     createdAt: new Date(keep.createdAt).toISOString(), createdBy: null, supersededBy: null, revokedAt: null, meta: {},
   });
   assert.deepEqual(JSON.parse(readFileSync(file, "utf8")), { schemaVersion: 1, project, judgments: [keep] });
@@ -109,7 +109,7 @@ test("supersession is per object and kind, filters and summary retain newest-fir
   assert.deepEqual(list({ status: "superseded" }), [superseded]);
   assert.deepEqual(list({ objectRef, versionId: first, kind: "prefer", status: "active" }), []);
   assert.deepEqual(getObjectJudgmentSummary(project, objectRef, opts), {
-    objectRef, active: { keep, prefer, protect }, history: [protect, prefer, superseded, keep],
+    objectRef, active: { keep, prefer, protect }, rejections: [], history: [protect, prefer, superseded, keep],
   });
 });
 

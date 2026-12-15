@@ -1,3 +1,9 @@
+import { dispatchAnswerBatch, type DecisionItem } from "./BoringDecisionDesk";
+import type { InboxCard } from "./types";
+import { formatObjectRef } from "./objectRef";
+import { resolvePaletteDestination, routePaletteAsk, type PaletteTarget } from "./paletteRouting";
+import { hubPinForSquad, isLive, isRemovedLane } from "./pins";
+import { sendMessage } from "./paseo";
 import { openDarkroom } from "./darkroomNavigation";
 import { clampCtxMenu, rootZoom } from "./pinMenuPlace";
 import { isStorybookMissing, openStorybook, useStorybookProbes } from "./StorybookView";
@@ -19,7 +25,7 @@ import type { Pin } from "./pins";
 import { Ago, cleanTitle } from "./ui";
 import { settingsPaletteItems, useKeyBindings } from "./prefs";
 import { FIXED_SHORTCUTS, KEY_COMMANDS, bindingLabel, comboFromEvent, firesWhileTyping, resolveCommand, type Bindings, type KeyScope } from "./keymap";
-import { QuickOpen, type NavAgent } from "./QuickOpen";
+import { openInFiles, QuickOpen, type NavAgent } from "./QuickOpen";
 import { FindInFiles } from "./FindInFiles";
 import { bulkStopTargets, deleteGuard, getOpRequest, hardDeleteAgent, reloadAgent, requestAgentOp, runningCwds, stopAgents, subscribeOpRequest } from "./paseoAgentOps";
 
@@ -96,20 +102,26 @@ export function serializeUrlState(state: UrlState & { squadsHome?: boolean }, se
   return s ? `?${s}` : "";
 }
 
-export type PaletteItem = {
+export type PaletteItem = PaletteTarget & {
   id: string;
-  kind: "agent" | "team" | "action";
+  kind: "agent" | "team" | "lane" | "card" | "decision" | "plan" | "action";
   label: string;
   hint: string;
+  /** Lowercased structured alias for ranking exact jumps (e.g. a lead's lane name without its display star/ordinal). */
+  rankKey?: string;
   ts?: string | null;
 };
+
+function jumpsOnPick(item: PaletteItem): boolean {
+  return item.kind === "agent" || item.kind === "team";
+}
 
 export function filterPalette(items: PaletteItem[], q: string): PaletteItem[] {
   const needle = q.trim().toLowerCase();
   if (!needle) return items;
   const terms = needle.split(/\s+/);
   return items.filter((it) => {
-    const hay = `${it.label} ${it.hint}`.toLowerCase();
+    const hay = `${it.label} ${it.hint} ${it.objectRef ?? ""}`.toLowerCase();
     return terms.every((t) => hay.includes(t));
   });
 }
@@ -762,12 +774,60 @@ function activeNavAgent(all: Member[]): NavAgent | null {
   return { id: m.agent.id, cwd: m.agent.cwd, title: cleanTitle(m.agent.title) || m.agent.id.slice(0, 8) };
 }
 
+function memberRecipient(member: Member) {
+  return { id: member.agent.id, name: cleanTitle(member.agent.title) || member.agent.id };
+}
+
+function paletteRecipients(views: TeamView[], members: Member[]) {
+  const agents = new Map(members.filter(isLive).map((m) => [m.agent.id, memberRecipient(m)]));
+  const lanes = new Map<string, ReturnType<typeof memberRecipient>>();
+  const projects = new Map<string, ReturnType<typeof memberRecipient>>();
+  for (const view of views) {
+    const hub = hubPinForSquad(view);
+    const owner = isLive(hub?.brainstorm) ? hub.brainstorm : hub?.lead;
+    if (isLive(owner)) projects.set(view.team.id, memberRecipient(owner));
+    for (const { lane, brainstorm } of view.lanes) {
+      if (!isRemovedLane(lane) && isLive(brainstorm)) {
+        lanes.set(`${view.team.id}/${lane.id}`, memberRecipient(brainstorm));
+      }
+    }
+  }
+  return { agents, lanes, projects };
+}
+
+type PlanLogRow = { type: string; lane: string; plan?: string; text?: string };
+
+async function loadPalettePlans(squadId: string, signal: AbortSignal): Promise<PaletteItem[]> {
+  try {
+    const response = await fetch(`/__vibesquad/log?team=${encodeURIComponent(squadId)}`, { signal });
+    const rows: PlanLogRow[] = response.ok ? await response.json() : [];
+    const plans = new Map<string, PaletteItem>();
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (row?.type !== "handoff" && row?.type !== "done") continue;
+      const planPath = row.plan ?? row.text?.match(/\bplan=(docs\/PLAN_[\w.-]+\.md)/i)?.[1];
+      if (!row.lane || !planPath || !/^docs\/PLAN_[\w.-]+\.md$/i.test(planPath)) continue;
+      const objectRef = formatObjectRef("plan", planPath);
+      const id = `${squadId}/${row.lane}/${objectRef}`;
+      plans.set(id, { id, kind: "plan", label: planPath, hint: `${row.lane} ${squadId}`, objectRef, squadId, laneId: row.lane, planPath });
+    }
+    return [...plans.values()];
+  } catch {
+    return [];
+  }
+}
+
 export function CommandPaletteHost(props: {
   members: Member[];
   archived: Member[];
   views: TeamView[];
+  cards: InboxCard[];
+  decisions: DecisionItem[];
+  onOpen: () => void;
   onAgent: (m: Member) => void;
   onTeam: (id: string) => void;
+  onLane: (squadId: string, laneId: string) => void;
+  onCard: (squadId: string, cardId: string) => void;
+  onDecision: () => void;
   actions: PaletteActions;
 }) {
   const [mode, setMode] = useState<"palette" | Overlay | null>(null);
@@ -775,6 +835,12 @@ export function CommandPaletteHost(props: {
   const { bindings } = useKeyBindings();
   const [q, setQ] = useState("");
   const [sel, setSel] = useState(0);
+  const [bound, setBound] = useState<PaletteItem | null>(null);
+  const [feedback, setFeedback] = useState<{ text: string; error?: boolean } | null>(null);
+  const [sending, setSending] = useState(false);
+  const pending = useRef(false);
+  const input = useRef<HTMLInputElement>(null);
+  const session = useRef(0);
   const closed = useRef<string[]>([]);
   const opener = useRef<HTMLElement | null>(null);
   // Capture during render: autoFocus children focus at commit, before any effect would run.
@@ -799,6 +865,14 @@ export function CommandPaletteHost(props: {
 
   const openMode = (m: Overlay) => {
     if (m === "quickOpen" || m === "findInFiles") setNavAgent(activeNavAgent(allRef.current));
+    if (m === "palette" && modeRef.current !== "palette") {
+      session.current += 1;
+      props.onOpen();
+      setBound(null);
+      setFeedback(null);
+      setQ("");
+      setSel(0);
+    }
     setMode(m);
   };
   const openModeRef = useRef(openMode);
@@ -853,22 +927,67 @@ export function CommandPaletteHost(props: {
   const storybookProbeRev = useStorybookProbes(props.views.map((v) => v.team.id), mode === "palette");
 
   const paletteOpen = mode === "palette";
+  const { cards, decisions } = props;
+  const [plans, setPlans] = useState<PaletteItem[]>([]);
+  const squadKey = JSON.stringify(props.views.filter((v) => v.team.id !== UNASSIGNED.id).map((v) => v.team.id));
+  useEffect(() => {
+    if (!paletteOpen) return;
+    setPlans([]);
+    const controller = new AbortController();
+    const squadIds: string[] = JSON.parse(squadKey);
+    for (const squadId of squadIds) {
+      void loadPalettePlans(squadId, controller.signal).then((items) => {
+        if (!controller.signal.aborted) setPlans((current) => [...current, ...items]);
+      });
+    }
+    return () => controller.abort();
+  }, [paletteOpen, squadKey]);
   const items = useMemo<PaletteItem[]>(() => {
     // E2 (bug-1206e): only the open palette lists items; building them for ~1200 agents on every roster event while closed cost
     // 40-80 ms/s of main thread (docs/lanes/bug-chaser/perf-1206e.md).
     if (!paletteOpen) return [];
+    if (bound) return [];
     const act = (id: string, label: string): PaletteItem => {
       const keys = bindingLabel(bindings, id);
       return { id: `action:${id}`, kind: "action", label: keys ? `${label} (${keys})` : label, hint: "" };
     };
-    const agents = all.map<PaletteItem>((m) => ({
-      id: `agent:${m.agent.id}`,
-      kind: "agent",
-      label: cleanTitle(m.agent.title) || m.agent.id.slice(0, 8),
-      hint: `${m.team.name} ${AGENT_TYPE_LABEL[m.agentType]} ${m.agent.status}${m.agent.archivedAt ? " archived" : ""}`,
-      ts: m.agent.updatedAt,
+    const agents = all.map<PaletteItem>((m) => {
+      const label = cleanTitle(m.agent.title) || m.agent.id.slice(0, 8);
+      let rankKey = label;
+      if (rankKey.startsWith("★ ")) rankKey = rankKey.slice(2);
+      const ord = m.agent.labels?.ord;
+      const suffix = ord ? ` ord${ord}` : "";
+      if (suffix && rankKey.toLowerCase().endsWith(suffix.toLowerCase())) rankKey = rankKey.slice(0, -suffix.length);
+      return {
+        id: `agent:${m.agent.id}`,
+        kind: "agent",
+        agentId: m.agent.id,
+        objectRef: formatObjectRef("agent", m.agent.id),
+        label,
+        rankKey: rankKey.trim().toLowerCase(),
+        hint: `${m.team.name} ${AGENT_TYPE_LABEL[m.agentType]} ${m.agent.status}${m.agent.archivedAt ? " archived" : ""}`,
+        ts: m.agent.updatedAt,
+      };
+    });
+    const teams = props.views.map<PaletteItem>((v) => ({
+      id: `team:${v.team.id}`, kind: "team", label: v.team.name, hint: "squad team",
+      objectRef: formatObjectRef("project", v.team.id), squadId: v.team.id,
     }));
-    const teams = props.views.map<PaletteItem>((v) => ({ id: `team:${v.team.id}`, kind: "team", label: v.team.name, hint: "squad team" }));
+    const names = new Map(props.views.map((v) => [v.team.id, v.team.name]));
+    const laneItems = props.views.flatMap((v) => v.lanes
+      .filter(({ lane }) => lane.id !== "_other" && !isRemovedLane(lane))
+      .map<PaletteItem>(({ lane }) => {
+        const objectRef = formatObjectRef("lane", `${v.team.id}/${lane.id}`);
+        return { id: objectRef, kind: "lane", label: lane.name, hint: `${v.team.name} @${laneCode(v.team, lane.id)}`, objectRef, squadId: v.team.id, laneId: lane.id };
+      }));
+    const cardItems = cards.map<PaletteItem>((card) => {
+      const objectRef = formatObjectRef("card", card.id);
+      return { id: objectRef, kind: "card", label: card.title || card.id, hint: `${card.id} · ${card.laneId} · ${names.get(card.teamId) ?? card.teamId}`, objectRef, squadId: card.teamId, laneId: card.laneId, cardId: card.id };
+    });
+    const decisionItems = decisions.map<PaletteItem>((d) => {
+      const objectRef = formatObjectRef("decision", d.id);
+      return { id: objectRef, kind: "decision", label: d.ask, hint: `${d.id} · ${d.lane} · ${d.squadName ?? d.squad}`, objectRef, squadId: d.squad, laneId: d.lane, decisionId: d.id };
+    });
     const ops = all.flatMap<PaletteItem>((m) => {
       const t = cleanTitle(m.agent.title) || m.agent.id.slice(0, 8);
       const del: PaletteItem = { id: `action:delete:${m.agent.id}`, kind: "action", label: `Delete Agent: ${t}`, hint: "permanent" };
@@ -920,13 +1039,17 @@ export function CommandPaletteHost(props: {
       ...crunches,
       ...(hasQuery ? laneCrunches : []),
       ...teams,
+      ...laneItems,
+      ...cardItems,
+      ...decisionItems,
+      ...plans,
       ...agents,
       ...ops,
       ...(hasQuery ? [] : laneCrunches),
       // Last so an empty query still lists agents first; typing "settings" or a setting name finds them.
       ...settingsPaletteItems().map<PaletteItem>((s) => ({ id: `action:${s.id}`, kind: "action", label: s.label, hint: "settings" })),
     ];
-  }, [all, props.members, props.views, bindings, paletteOpen, q, storybookProbeRev]);
+  }, [all, props.members, props.views, bindings, paletteOpen, q, storybookProbeRev, bound, cards, decisions, plans]);
 
   const [showAll, setShowAll] = useState(false);
   useEffect(() => {
@@ -935,7 +1058,16 @@ export function CommandPaletteHost(props: {
   const canOpenConference = Boolean(props.actions.conference);
   const win = useMemo(() => {
     const available = canOpenConference ? items : items.filter(item => item.id !== "action:conference");
-    return paletteWindow(filterPalette(available, q), q, showAll);
+    const matches = filterPalette(available, q);
+    const term = q.trim().toLowerCase();
+    const rank = (item: PaletteItem) => {
+      if (item.objectRef?.toLowerCase() === term) return 3;
+      // A lead named for its lane still gets the jump via its structured alias (no title pattern matching).
+      if (item.rankKey && item.rankKey === term) return 2;
+      return item.label.toLowerCase() === term ? 1 : 0;
+    };
+    if (term) matches.sort((a, b) => rank(b) - rank(a));
+    return paletteWindow(matches, q, showAll);
   }, [items, q, showAll, canOpenConference]);
   const shown = win.rows;
   const expand = () => {
@@ -962,6 +1094,17 @@ export function CommandPaletteHost(props: {
         focusComposer(m.agent.id);
       }
     } else if (it.kind === "team") props.onTeam(id);
+    else if (it.kind === "lane" && it.squadId && it.laneId) props.onLane(it.squadId, it.laneId);
+    else if (it.kind === "card" && it.squadId && it.cardId) props.onCard(it.squadId, it.cardId);
+    else if (it.kind === "decision") props.onDecision();
+    else if (it.kind === "plan" && it.planPath && it.squadId && it.laneId) {
+      const lane = props.views.find((v) => v.team.id === it.squadId)?.lanes.find((l) => l.lane.id === it.laneId);
+      const member = isLive(lane?.brainstorm) ? lane.brainstorm : lane?.lead;
+      if (isLive(member)) {
+        props.onAgent(member);
+        openInFiles(member.agent.id, it.planPath);
+      } else props.onLane(it.squadId, it.laneId);
+    }
     else if (id.startsWith("delete:") || id.startsWith("reload:")) {
       const target = all.find((x) => x.agent.id === id.slice(id.indexOf(":") + 1));
       if (!target) return;
@@ -992,6 +1135,73 @@ export function CommandPaletteHost(props: {
     } else runAction(id);
   };
 
+  const pick = (item: PaletteItem, bindOnly = false) => {
+    if (!item.objectRef || (!bindOnly && jumpsOnPick(item))) return run(item);
+    setBound(item);
+    setQ("");
+    setFeedback(null);
+    input.current?.focus();
+  };
+
+  const unbind = () => {
+    setBound(null);
+    setQ("");
+    setSel(0);
+    setFeedback(null);
+    input.current?.focus();
+  };
+
+  const boundRouting = useMemo(() => {
+    if (!bound) return null;
+    const card = bound.cardId ? cards.find((item) => item.id === bound.cardId) : undefined;
+    if (bound.kind === "card" && !card) return null;
+    const decision = bound.decisionId ? decisions.find((item) => item.id === bound.decisionId) : undefined;
+    if (bound.kind === "decision" && !decision) return null;
+    const target = {
+      ...bound,
+      squadId: card?.teamId ?? bound.squadId,
+      laneId: card?.laneId ?? bound.laneId,
+      recipientName: decision?.asker?.live ? cleanTitle(decision.asker.title) : undefined,
+    };
+    const recipients = paletteRecipients(props.views, props.members);
+    return { target, recipients, destination: resolvePaletteDestination(target, recipients) };
+  }, [bound, cards, decisions, props.views, props.members]);
+  const recipientPreview = boundRouting?.destination?.recipientName;
+
+  const submitAsk = async () => {
+    if (!bound || pending.current || !q.trim()) return;
+    const route = boundRouting && routePaletteAsk(boundRouting.target, q, boundRouting.recipients);
+    if (!route) {
+      setFeedback({ error: true, text: "No live recipient for this object." });
+      return;
+    }
+    const openSession = session.current;
+    pending.current = true;
+    setSending(true);
+    setFeedback(null);
+    try {
+      let recipient = route.recipientName;
+      if (route.kind === "send") await sendMessage(route.agentId, route.text);
+      else {
+        const response = await dispatchAnswerBatch([route.answer]);
+        const result = response.results.find((item) => item.id === route.answer.id);
+        if (result?.status !== "delivered" || result.already) {
+          throw new Error(result?.error ?? response.error ?? "This decision is no longer open.");
+        }
+        if (result.target) recipient = boundRouting?.recipients.agents.get(result.target)?.name ?? recipient;
+      }
+      if (session.current === openSession) {
+        setQ("");
+        setFeedback({ text: `Sent to ${recipient}` });
+      }
+    } catch (error) {
+      if (session.current === openSession) setFeedback({ error: true, text: `Could not send: ${(error as Error).message}` });
+    } finally {
+      pending.current = false;
+      setSending(false);
+    }
+  };
+
   /** Palette actions by id; the keymap runs the same ones. */
   const runAction = (id: string) => {
     setMode(null);
@@ -1014,7 +1224,7 @@ export function CommandPaletteHost(props: {
       setQ("");
       setSel(0);
       if (modeRef.current === "palette") dismissRef.current();
-      else setMode("palette");
+      else openMode("palette");
     } else if (id === "quickOpen" || id === "findInFiles") {
       if (modeRef.current === id) dismissRef.current();
       else openMode(id);
@@ -1044,39 +1254,78 @@ export function CommandPaletteHost(props: {
       {mode === "palette" && (
         <div className="modal-back" onMouseDown={dismiss}>
           <div className="cmd-palette" data-testid="command-palette" role="dialog" aria-label="Command palette" onMouseDown={(e) => e.stopPropagation()}>
-            <input
-              autoFocus
-              data-testid="command-palette-input"
-              value={q}
-              placeholder="Jump to an agent, squad or action…"
-              onChange={(e) => {
-                setQ(e.target.value);
-                setSel(0);
-              }}
-              onKeyDown={(e) => {
-                if (e.key === "ArrowDown") {
-                  e.preventDefault();
-                  setSel((s) => Math.min(win.count - 1, s + 1));
-                } else if (e.key === "ArrowUp") {
-                  e.preventDefault();
-                  setSel((s) => Math.max(0, s - 1));
-                } else if (e.key === "Enter") {
-                  if (shown[sel]) run(shown[sel]);
-                  else if (win.hidden > 0 && sel === shown.length) expand();
-                }
-              }}
-            />
-            <div className="cmd-list">
+            <div className="boring-palette-input">
+              {bound && (
+                <span className="boring-palette-chip" title={bound.label}>
+                  <span className="boring-palette-chip-kind">{bound.kind === "team" ? "project" : bound.kind} ·</span>
+                  <span>{bound.label}</span>
+                  <button type="button" aria-label="Remove selected object" disabled={sending} onClick={unbind}>×</button>
+                </span>
+              )}
+              <input
+                autoFocus
+                ref={input}
+                data-testid="command-palette-input"
+                aria-label={bound ? "Ask" : "Search commands and objects"}
+                value={q}
+                readOnly={sending && Boolean(bound)}
+                placeholder={bound ? "Type an ask and press Enter…" : "Search commands or pick an object…"}
+                onChange={(e) => {
+                  setQ(e.target.value);
+                  setSel(0);
+                  setFeedback(null);
+                }}
+                onKeyDown={(e) => {
+                  if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                  if (bound) {
+                    if (sending) return;
+                    if (e.key === "Backspace" && !q) unbind();
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      if (q.trim()) void submitAsk();
+                      else if (!feedback && !e.repeat) run(bound);
+                    }
+                    return;
+                  }
+                  if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    if (win.count > 0) setSel((s) => Math.min(win.count - 1, s + 1));
+                  } else if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSel((s) => Math.max(0, s - 1));
+                  } else if (e.key === "Enter" || (e.key === "Tab" && !e.shiftKey && shown[sel]?.objectRef)) {
+                    e.preventDefault();
+                    if (shown[sel]) pick(shown[sel], e.key === "Tab");
+                    else if (win.hidden > 0 && sel === shown.length) expand();
+                  }
+                }}
+              />
+            </div>
+            {bound && (
+              <div className="boring-palette-footer">
+                <span className={feedback ? "boring-palette-toast" : "boring-palette-preview"} role={feedback?.error ? "alert" : "status"} data-error={feedback?.error || undefined}>
+                  {feedback?.text ?? (sending ? "Sending…" : recipientPreview ? `→ ${recipientPreview}` : "No live recipient — jump only")}
+                </span>
+                <button type="button" disabled={sending} onClick={() => run(bound)}>
+                  {bound.kind === "decision" ? "Open Decision Desk" : `Jump to ${bound.kind === "team" ? "project" : bound.kind}`}
+                  {!feedback && !sending && !q.trim() && <kbd aria-hidden="true">Enter</kbd>}
+                </button>
+              </div>
+            )}
+            {!bound && <div className="cmd-list">
               {shown.length === 0 && <div className="cmd-empty muted">No matches</div>}
               {shown.map((it, i) => (
-                <button key={it.id} className={`cmd-item ${i === sel ? "on" : ""}`} data-testid="command-palette-item" onMouseEnter={() => setSel(i)} onClick={() => run(it)}>
-                  <span className="cmd-kind">{it.kind}</span> <b>{it.label}</b>
-                  {it.kind === "agent" && (
-                    <span className="muted small">
-                      {" "}
-                      · {it.hint} · <Ago iso={it.ts} />
-                    </span>
-                  )}
+                <button key={it.id} className={`cmd-item ${i === sel ? "on" : ""}`} data-testid="command-palette-item" onMouseEnter={() => setSel(i)} onClick={() => pick(it)}>
+                  <span>
+                    <span className="cmd-kind">{it.kind}</span> <b>{it.label}</b>
+                    {it.hint && (
+                      <span className="muted small">
+                        {" "}
+                        · {it.hint}{it.kind === "agent" && <> · <Ago iso={it.ts} /></>}
+                      </span>
+                    )}
+                  </span>
+                  {i === sel && <span className="cmd-key-hint">{!it.objectRef ? "Enter to run" : jumpsOnPick(it) ? "Enter to jump · Tab to ask" : "Enter / Tab to ask"}</span>}
                 </button>
               ))}
               {win.hidden > 0 && (
@@ -1084,7 +1333,7 @@ export function CommandPaletteHost(props: {
                   <b>Show all ({shown.length + win.hidden})</b>
                 </button>
               )}
-            </div>
+            </div>}
           </div>
         </div>
       )}

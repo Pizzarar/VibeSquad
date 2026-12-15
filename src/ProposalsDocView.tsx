@@ -1,7 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import type { DocDiff } from "../server/doc-reads.mjs";
-import type { LessonEntry } from "../server/lessons.mjs";
-import type { LaneProposals, LaneProposalStage, ProposalRecord } from "../server/proposals.mjs";
+import type { DocDiff, LaneProposals, LaneProposalStage, LessonEntry, ProposalRecord } from "./proposalsViewTypes";
 import { filterProposalsForView, getAuthBadgeInfo, parsePresentationDefaults, summarizeDocDiff,
   type ProposalViewMode, type ViewProposal } from "./proposalsViewLogic";
 
