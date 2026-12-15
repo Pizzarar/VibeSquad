@@ -108,7 +108,7 @@ test("owner manages judgments while every same-Squad role has read-only access",
   assert.deepEqual(broad.judgment, { ...judgment, scope: "broad" });
   const revoked = (await request(owner, path + "/revoke", { project })).judgment;
   assert.equal(revoked.status, "revoked");
-  const input = { ...record, kind: "prefer", createdBy: "Aub", meta: { stage: 1 }, note: "first", preferredOver: ["pv_older1"] };
+  const input = { ...record, kind: "prefer", createdBy: "owner-1", meta: { stage: 1 }, note: "first", preferredOver: ["pv_older1"] };
   const preferred = (await request(owner, "", input)).judgment;
   assert.deepEqual(preferred, { ...preferred, ...input });
   const result = await request(owner, summary);
