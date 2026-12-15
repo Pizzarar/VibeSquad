@@ -1,0 +1,122 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://vibesquad.dev/schemas/storybook/studio/v1/quest.schema.json",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "$ref": "common.schema.json#/definitions/version"
+    },
+    "id": {
+      "$ref": "common.schema.json#/definitions/questId"
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1
+    },
+    "giver": {
+      "$ref": "common.schema.json#/definitions/id"
+    },
+    "trigger": {
+      "$ref": "common.schema.json#/definitions/target"
+    },
+    "area": {
+      "$ref": "common.schema.json#/definitions/id"
+    },
+    "faction": {
+      "$ref": "common.schema.json#/definitions/id"
+    },
+    "act": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "requires": {
+      "$ref": "common.schema.json#/definitions/conditions"
+    },
+    "steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/definitions/slug"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1
+          },
+          "location": {
+            "$ref": "common.schema.json#/definitions/id"
+          },
+          "dialogue": {
+            "$ref": "common.schema.json#/definitions/dialogueId"
+          },
+          "completeWhen": {
+            "$ref": "common.schema.json#/definitions/conditions"
+          }
+        },
+        "required": [
+          "id",
+          "text"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "outcomes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "$ref": "common.schema.json#/definitions/slug"
+          },
+          "requires": {
+            "$ref": "common.schema.json#/definitions/conditions"
+          },
+          "sets": {
+            "$ref": "common.schema.json#/definitions/flagValues"
+          },
+          "unlocks": {
+            "type": "array",
+            "items": {
+              "$ref": "common.schema.json#/definitions/questId"
+            }
+          },
+          "ending": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "deleted": {
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "id"
+  ],
+  "additionalProperties": false,
+  "if": {
+    "required": [
+      "deleted"
+    ],
+    "properties": {
+      "deleted": {
+        "const": true
+      }
+    }
+  },
+  "else": {
+    "required": [
+      "schemaVersion",
+      "id",
+      "title",
+      "steps",
+      "outcomes"
+    ]
+  }
+}

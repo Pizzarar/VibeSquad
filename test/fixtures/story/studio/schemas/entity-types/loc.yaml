@@ -1,0 +1,6 @@
+schemaVersion: 1
+type: loc
+schema:
+  type: object
+  properties:
+    region: { type: string }

@@ -1,0 +1,6 @@
+schemaVersion: 1
+namespace: beacon
+flags:
+  has_oil: { type: bool, default: false }
+  inspected_bench: { type: bool, default: false }
+  tide_level: { type: int, default: 0 }

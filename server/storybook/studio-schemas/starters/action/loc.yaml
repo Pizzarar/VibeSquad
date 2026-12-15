@@ -1,0 +1,6 @@
+schemaVersion: 1
+type: loc
+schema:
+  type: object
+  properties:
+    encounter: { type: string }

@@ -1,0 +1,26 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://vibesquad.dev/schemas/storybook/studio/v1/studio.schema.json",
+  "type": "object",
+  "properties": {
+    "schemaVersion": {
+      "$ref": "common.schema.json#/definitions/version"
+    },
+    "godotRoot": {
+      "type": "string",
+      "pattern": "^(?![\\\\/]|[A-Za-z]:)[^\\\\]+$"
+    },
+    "packs": {
+      "type": "array",
+      "items": {
+        "$ref": "common.schema.json#/definitions/slug"
+      }
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "godotRoot",
+    "packs"
+  ],
+  "additionalProperties": false
+}

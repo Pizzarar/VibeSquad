@@ -1,0 +1,6 @@
+schemaVersion: 1
+type: npc
+schema:
+  type: object
+  properties:
+    role: { type: string }

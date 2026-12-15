@@ -1,0 +1,14 @@
+schemaVersion: 1
+id: quest.light_beacon
+title: Light the Beacon
+giver: npc.ada
+area: loc.beacon
+steps:
+  - id: inspect
+    text: Inspect the beacon.
+    dialogue: dlg.workshop
+outcomes:
+  - id: lit
+    ending: true
+    requires: { flags: { has_oil: true } }
+  - id: unlit

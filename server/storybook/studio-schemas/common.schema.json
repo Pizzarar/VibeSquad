@@ -1,0 +1,64 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://vibesquad.dev/schemas/storybook/studio/v1/common.schema.json",
+  "definitions": {
+    "version": {
+      "const": 1
+    },
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*$"
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]*\\.[a-z][a-z0-9_-]*$"
+    },
+    "questId": {
+      "type": "string",
+      "pattern": "^quest\\.[a-z][a-z0-9_-]*$"
+    },
+    "dialogueId": {
+      "type": "string",
+      "pattern": "^dlg\\.[a-z][a-z0-9_-]*$"
+    },
+    "target": {
+      "type": "string",
+      "pattern": "^(?:dlg\\.[a-z][a-z0-9_-]*#)?[a-z][a-z0-9_-]*$"
+    },
+    "flagValues": {
+      "type": "object",
+      "propertyNames": {
+        "type": "string",
+        "pattern": "^(?:[a-z][a-z0-9_-]*\\.)?[a-z][a-z0-9_-]*$"
+      },
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "boolean"
+          },
+          {
+            "type": "integer"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      }
+    },
+    "conditions": {
+      "type": "object",
+      "properties": {
+        "quests": {
+          "type": "array",
+          "items": {
+            "$ref": "common.schema.json#/definitions/questId"
+          }
+        },
+        "flags": {
+          "$ref": "common.schema.json#/definitions/flagValues"
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}
