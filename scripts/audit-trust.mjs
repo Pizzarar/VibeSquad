@@ -11,13 +11,14 @@ import { DECISION_REF_PREFIX, logItemId } from '../server/decisions.mjs';
 import { isNeedsYouType } from '../server/needs-you-fields.mjs';
 import { readInboxCards } from '../server/inbox.mjs';
 import { buildPlanScores, readUsageLedger, usageTestHooks } from '../server/providers-catalog.mjs';
+import { createCommsLabeler, evaluateFixture, labelComms, summarizeLabels } from './comms-labeler.mjs';
 
 const MINUTE = 60_000;
 // The runner started marking authenticated owner inputs at this point.
 const OWNER_MARKER_START = Date.parse('2026-11-07T17:56:00Z');
 const DAY = 1440 * MINUTE;
 const BUCKETS = ['presentation', 'perspective', 'misunderstood', 'reversal', 'revise', 'other'];
-const SUBS = ['missing-options', 'clarify', 'reformat', 'repeat-answered', 'status', 'approval'];
+const SUBS = ['missing-options', 'clarify', 'reformat', 'repeat-answered', 'status', 'approval', 'bug-report', 'directive'];
 const DIMENSIONS = ['lane', 'role', 'model', 'provider'];
 const STAGES = ['cardToHandoff', 'handoffToDone', 'doneToPushed', 'total'];
 const UNKNOWN = '(unknown)';
@@ -83,26 +84,27 @@ const actualOwnerInput = (e) => typeof e.text === 'string' && e.text.trim()
   && (e.owner === true || (e.owner === undefined && !e.senderId && tsOf(e.ts) < OWNER_MARKER_START && isOwnerInput(e.text)))
   && !isSystemNotice(e.text);
 
-// Keep ordinary phrasing for inspection, masking everything outside a small
-// vocabulary. Whole-token matching masks handles, addresses, links and paths.
-const SAMPLE_WORDS = new Set((
-  "a about again all also am an and any are as at back be been but can could current do done don't else for from get give go going " +
-  "had has have here how i if in is it just know let like me more my need new next no not now of on one only or other our out " +
-  "please put ready really right same say see should so some still take tell than that the them then there these they think " +
-  "this time to too try up use want was way we well were what when where which who why with work would yes you your " +
-  "add asked better button change check clear compare confused could current explain feature fix layout list option options " +
-  "paragraph plan prompt question remove repeat report screen short status summary tab table test text update wrong"
-).split(' '));
+// Redact before taking the excerpt so a name or path cannot be split at 60 chars.
+const OWNER_NAMES = [['au', 'b'], ['ros', 'ser'], ['fu', 'gma']].map((parts) => parts.join(''));
+const OWNER_NAME = new RegExp(`\\b(?:${OWNER_NAMES.join('|')})(?:[ ._-]?(?:${OWNER_NAMES.join('|')}))?\\b`, 'gi');
 
-function scrubSample(text) {
-  return text.trim().split(/\s+/, 18).map((token) => {
-    const [, word, punctuation] = /^([a-z']+)([?,.!]?)$/.exec(token) ?? [];
-    return SAMPLE_WORDS.has(word) ? word + punctuation : '[redacted]';
-  }).join(' ').replace(/\[redacted\](?: \[redacted\])+/g, '[redacted]');
+export function scrubSample(text) {
+  const cleaned = text
+    .replace(/\b(?:https?|file):\/\/[^\s<>]+/gi, '[redacted]')
+    .replace(/(["`])(?:[A-Z]:[\\/]|[~.]?\/)[^\n]+?\1/gi, '[redacted]')
+    .replace(/(?<![\w/])(?:[A-Z]:[\\/]|\\\\|[~.]?\/|[\w.-]+[\\/](?=[\w.]))[^\s"'<>`]+/gi, '[redacted]')
+    .replace(/\b[\w.-]+\.(?:mjs|cjs|js|tsx?|jsx|jsonl?|md|txt|py|toml|ya?ml|html|css|png|jpe?g|webp|svg|mp[34]|wav|zip|pdf|exe)\b/gi, '[redacted]')
+    .replace(/[\w.+-]+@[\w.-]+\.[a-z]{2,}|(?<!\w)@[\w.-]+/gi, '[redacted]')
+    .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b|(?<!\w)(?:\+?\d[(). -]*){10,15}(?!\w)/g, '[redacted]')
+    .replace(OWNER_NAME, '[redacted]')
+    .replace(/\b(?:Mr|Ms|Mrs|Dr)\.?\s+[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+)?\b/g, '[redacted]')
+    .replace(/\s+/g, ' ').replace(/\[redacted\](?: \[redacted\])+/g, '[redacted]').trim();
+  if (cleaned.length <= 60) return cleaned;
+  return cleaned.slice(0, 59).replace(/\[[a-z]*$/, '').trimEnd() + '…';
 }
 
 // loadRuns supplies inputs and identities. Read additional events for reply context and evidence.
-function readComms(dir, window, includeSamples) {
+function readComms(dir, window) {
   const inputs = [];
   const evidence = [];
   const versions = [];
@@ -163,8 +165,8 @@ function readComms(dir, window, includeSamples) {
           && prev.ts >= lastInputTs && e.ts - prev.ts <= 30 * MINUTE && !/\?\s*$/.test(prev.text)) {
           result = classifyComms(e.text, { ...context, prevAgentAnsweredSame: true });
         }
-        const sample = includeSamples && result.bucket === 'other' && result.sub === null ? scrubSample(e.text) : undefined;
-        inputs.push({ ...identity, ts: e.ts, provider, model, ...result, sample });
+        inputs.push({ ...identity, ts: e.ts, provider, model, agentId: run.id, seq: e.seq,
+          text: e.text, prevAgentText: prev?.text.trim().slice(-1500), regex: result });
       }
       priorQuestion = question;
       lastInputTs = e.ts;
@@ -392,11 +394,18 @@ function uniqueVersions(events) {
   });
 }
 
-export function auditTrust({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
-  since, until, now = Date.now(), includeSamples = false, autonomy } = {}) {
+export async function auditTrust({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
+  since, until, now = Date.now(), includeSamples = false, autonomy, noLlm = false,
+  labelerFn = createCommsLabeler({ home, noLlm }) } = {}) {
   const window = { since: since ?? -Infinity, until: until ?? now + 1 };
   const logs = readLogs(home);
-  const { inputs, evidence, versions, roles } = readComms(path.join(home, 'runner', 'agents'), window, includeSamples);
+  const { inputs: rawInputs, evidence, versions, roles } = readComms(path.join(home, 'runner', 'agents'), window);
+  const labels = await labelComms(rawInputs, labelerFn);
+  const inputs = rawInputs.map(({ text, prevAgentText, regex, ...input }, i) => {
+    const { bucket, sub } = labels[i];
+    const sample = includeSamples && bucket === 'other' && sub === null ? scrubSample(text) : undefined;
+    return { ...input, bucket, sub, sample };
+  });
   if (since === undefined) window.since = Math.min(inputs[0]?.ts ?? now, logs[0]?.ts ?? now, window.until - 1);
   const cards = decisionCards(logs, window.until);
   const teamEvidence = logs.filter((e) => e.ts < window.until && e.lane &&
@@ -410,6 +419,7 @@ export function auditTrust({ home = process.env.VIBESQUAD_HOME || path.join(os.h
   return {
     schemaVersion: 1,
     window: { since: new Date(window.since).toISOString(), untilExclusive: new Date(window.until).toISOString() },
+    ...summarizeLabels(labels, dayOf(window.until - 1) - dayOf(window.since) + 1),
     comms: summarizeComms(inputs),
     ...(includeSamples && {
       unclassifiedSample: [...new Set(inputs.map((input) => input.sample)
@@ -433,6 +443,7 @@ export function formatTrustReport(report) {
   const j = report.reopenedJudgments;
   return [
     'Trust telemetry ' + report.window.since + ' to ' + report.window.untilExclusive + ' (exclusive)',
+    `Labeler ${report.labeler} | run $${report.labelerCost.runUsd.toFixed(6)} | estimated $${report.labelerCost.estimatedDailyUsd.toFixed(6)}/day`,
     comms('All', report.comms.overall),
     ...DIMENSIONS.flatMap((dimension) => Object.entries(report.comms[dimension])
       .map(([key, row]) => comms(dimension + ' ' + key, row))),
@@ -458,9 +469,12 @@ function parseDay(value) {
 export function parseTrustArgs(args, now = Date.now()) {
   const options = { now };
   let json = false;
+  let evalFixture = false;
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
     if (flag === '--json') json = true;
+    else if (flag === '--no-llm') options.noLlm = true;
+    else if (flag === '--eval-fixture') evalFixture = true;
     else if (flag === '--since') {
       const value = args[++i];
       const relative = /^([1-9]\d*)d$/.exec(value ?? '');
@@ -470,14 +484,21 @@ export function parseTrustArgs(args, now = Date.now()) {
     else throw new Error('Unknown argument');
   }
   if (options.since >= (options.until ?? now + 1)) throw new Error('--since must precede the end of the window');
-  return { options, json };
+  if (options.noLlm && evalFixture) throw new Error('--eval-fixture requires the model');
+  return { options, json, ...(evalFixture && { evalFixture }) };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const { options, json } = parseTrustArgs(process.argv.slice(2));
-    const report = auditTrust({ ...options, includeSamples: json });
-    console.log(json ? JSON.stringify(report, null, 2) : formatTrustReport(report));
+    const { options, json, evalFixture } = parseTrustArgs(process.argv.slice(2));
+    if (evalFixture) {
+      const report = await evaluateFixture();
+      console.log(JSON.stringify(report, null, 2));
+      if (report.agreement.haiku.percent < 80 || report.unavailable) process.exitCode = 1;
+    } else {
+      const report = await auditTrust({ ...options, includeSamples: json });
+      console.log(json ? JSON.stringify(report, null, 2) : formatTrustReport(report));
+    }
   } catch (err) {
     console.error('Trust audit failed: ' + err.message);
     process.exitCode = 1;

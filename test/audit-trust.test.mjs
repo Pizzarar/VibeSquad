@@ -40,7 +40,7 @@ const log = (m, type, text, fields) => ({
 });
 const stat = (n, medianMs, p90Ms = medianMs) => ({ n, medianMs, p90Ms });
 
-test('reads transcript context, classifies all buckets, and groups clarification and attention', (t) => {
+test('reads transcript context, classifies all buckets, and groups clarification and attention', async (t) => {
   const { home, run } = fixture(t);
   run('agent-a', 'lane-a', [
     output(-1, 'Here is the current plan.'),
@@ -70,11 +70,14 @@ test('reads transcript context, classifies all buckets, and groups clarification
     input(57, 'Where is the report?'),
   ]);
   run('agent-b', 'lane-b', [output(0, 'Ready'), input(1, 'huh?'), output(22, 'PASS')]);
-  const report = auditTrust({ home, since: T, until: T + 2 * day, includeSamples: true });
+  const report = await auditTrust({ home, since: T, until: T + 2 * day, includeSamples: true, noLlm: true });
   const { comms, ownerAttention: a } = report;
   assert.equal(comms.overall.ownerInputs, 14);
   assert.equal(comms.overall.subBuckets.approval.count, 1);
   assert.ok(report.unclassifiedSample.includes('can we [redacted]'));
+  assert.equal(report.labeler, 'regex-fallback');
+  assert.deepEqual(report.agreement, { matches: 0, total: 0, percent: null });
+  assert.deepEqual(report.labelerCost, { runTokens: 0, runUsd: 0, estimatedDailyUsd: 0 });
   assert.deepEqual(comms.lane['lane-a'].buckets.presentation, { count: 5, per100: 38.46 });
   assert.equal(comms.role.brainstorm.buckets.perspective.count, 1);
   assert.equal(comms.model['model-b'].buckets.revise.count, 1);
@@ -92,11 +95,31 @@ test('reads transcript context, classifies all buckets, and groups clarification
   assert.equal(a.activeMinutes, 17);
   assert.equal(a.averageActiveMinutesPerDay, 8.5);
   assert.equal(a.ownerTouchesPerUnit, null);
-  assert.equal(JSON.stringify(report).includes('Where is the report'), false);
+  assert.equal(report.unclassifiedSample.filter((sample) => sample === 'Where is the report?').length, 1);
   assert.match(formatTrustReport(report), /Repeat.* 1\nRevision latency/);
 });
 
-test('joins Decision Desk answers and re-asks, evidence versions, plan stages and usage ledger', (t) => {
+test('awaits the injected labeler and uses its labels in the report', async (t) => {
+  const { home, run } = fixture(t);
+  run('agent-a', 'lane-a', [output(1, 'Here is '), output(2, 'the draft.'),
+    input(3, 'This banner overwhelms me.', { seq: 42 })]);
+  const report = await auditTrust({ home, since: T, until: T + day, includeSamples: true,
+    labelerFn: async ({ agentId, seq, text, prevAgentText, regex }) => {
+      assert.deepEqual({ agentId, seq, text, prevAgentText }, {
+        agentId: 'agent-a', seq: 42, text: 'This banner overwhelms me.', prevAgentText: 'Here is the draft.',
+      });
+      const usage = { tokens: 200, usd: 0.002 };
+      return { bucket: 'revise', sub: 'tweak', regex, labeler: 'haiku', usage, runUsage: usage };
+    } });
+  assert.equal(report.comms.overall.buckets.revise.count, 1);
+  assert.deepEqual(report.unclassifiedSample, []);
+  assert.equal(report.labeler, 'haiku');
+  assert.deepEqual(report.agreement, { matches: 0, total: 1, percent: 0 });
+  assert.deepEqual(report.labelerCost, { runTokens: 200, runUsd: 0.002, estimatedDailyUsd: 0.002 });
+  assert.match(formatTrustReport(report), /estimated \$0\.002000\/day/);
+});
+
+test('joins Decision Desk answers and re-asks, evidence versions, plan stages and usage ledger', async (t) => {
   const { home, lines, run, write } = fixture(t);
   run('agent-a', 'lane-a', [
     input(1, 'revise it'),
@@ -135,7 +158,7 @@ test('joins Decision Desk answers and re-asks, evidence versions, plan stages an
   write('inbox.json', JSON.stringify([{ id: 'idea-7', createdAt: when(15), teamId: 'squad', laneId: 'lane-a' }]));
   lines('runner/usage-ledger.jsonl', [{ kind: 'unit', sha: 'abc123456', lane: 'lane-a', ts: new Date(when(25)).toISOString() }]);
 
-  const report = auditTrust({ home, since: T, until: T + day });
+  const report = await auditTrust({ home, since: T, until: T + day, noLlm: true });
   assert.deepEqual(report.revisionLatency, stat(4, 2 * minute, 4 * minute));
   assert.deepEqual(report.reopenedJudgments, { total: 1, reversals: 0, deskReasks: 1 });
   assert.deepEqual(report.ownerAttention.deskLatency, stat(2, 32 * minute, 60 * minute));
@@ -147,7 +170,7 @@ test('joins Decision Desk answers and re-asks, evidence versions, plan stages an
   });
 });
 
-test('honors timing boundaries and emits empty timing distributions', (t) => {
+test('honors timing boundaries and emits empty timing distributions', async (t) => {
   const { home } = fixture(t);
   const clarify = (ts, agent = 'agent-a') => ({ ts, agent, bucket: 'presentation', sub: 'clarify' });
   assert.equal(countClarificationClusters([
@@ -159,7 +182,7 @@ test('honors timing boundaries and emits empty timing distributions', (t) => {
     { ...base, ts: T + 14 * day + 1, answeredAt: null },
   ], { since: T, until: T + 15 * day }), 1);
   assert.deepEqual(summarizeTimings([10, 1, 2, 3, 4, 5, 6, 7, 8, 9]), stat(10, 5.5, 9));
-  assert.deepEqual(auditTrust({ home, since: T, until: T + day }).timeToShip.total, stat(0, null));
+  assert.deepEqual((await auditTrust({ home, since: T, until: T + day, noLlm: true })).timeToShip.total, stat(0, null));
   assert.deepEqual(parseTrustArgs(['--since', '2d', '--until', '2026-11-08', '--json'], T),
     { options: { now: T, since: T - 2 * day, until: T + day }, json: true });
   assert.throws(() => parseTrustArgs(['--since', '2026-11-31'], T), /YYYY-MM-DD/);

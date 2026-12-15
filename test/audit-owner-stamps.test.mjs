@@ -85,7 +85,7 @@ test('comms ignores incidental clarification language and fresh requests', () =>
     + 'Use the shorter label on compact screens and remember the selected filter when the app restarts. '
     + 'Add a keyboard shortcut to focus search so users can get to their saved views from any panel.';
   assert.ok(dump.length > 300);
-  for (const text of [dump, `Huh is an example label. ${dump}`, 'Add a search tab', 'Make it so users can save filters', 'send it', 'do it', 'go for b']) {
+  for (const text of [dump, `Huh is an example label. ${dump}`, 'Add a search tab', 'Make it so users can save filters']) {
     assert.deepEqual(classifyComms(text), { bucket: 'other', sub: null }, text);
   }
 });
@@ -108,12 +108,10 @@ const commsFixtures = {
   misunderstood: [
     ['Not the [detail] fix. Do this instead', 'correction'],
     ['I asked for [detail], but the [detail]', 'correction'],
-    ['the [detail] was wrong', 'correction'],
     ['I want to do exactly what I asked', 'correction'],
     ['as it is currently i dont think my conference tab can actually do [detail]', 'correction'],
   ],
   reversal: [
-    ['stop work in all [detail]', 'change-plan'],
     ['stop [detail] on these [detail]', 'change-plan'],
     ['Hold [detail] for [detail] to move', 'change-plan'],
     ['[detail] stage for now and keep [detail]', 'change-plan'],
@@ -127,9 +125,18 @@ const commsFixtures = {
     ["this isn't quite right", 'tweak'],
   ],
   other: [
-    ['yes send all', null],
-    ['Send it', null],
-    ['ok continue', null],
+    ['yes send all', 'approval'],
+    ['Send it', 'approval'],
+    ['do it', 'approval'],
+    ['go for b', 'approval'],
+    ['ok continue', 'approval'],
+    ['Alt: Drop Stage for now and keep the other work', 'approval'],
+    ["exactly this basically isn't being played yet", 'approval'],
+    ['stop work in all lanes except these', 'directive'],
+    ['explain it our current system and ask for ideas', null],
+    ['the gemini cap was wrong anyway', null],
+    ['send it?', null],
+    ['whers teh usage update at', 'status'],
     ['where we at now', 'status'],
     ['ok where we at', 'status'],
     ['is the new one good to go', 'status'],

@@ -41,15 +41,15 @@ export function classify(text) {
 
 // First match wins. Clarification cues are anchored to the start of the input.
 export const COMMS_PATTERNS = [
-  ['misunderstood', 'correction', /^(?:(?:no|actually)[,.! -]+)?(?:i (?:said|meant)|i asked for .+?,? but\b|that(?:'s| is) not what i|not the .+? fix[.!] do this instead|the .+? was wrong|wrong (?:one|file|branch|thing)|you (?:misunderstood|picked the wrong one))\b/],
+  ['misunderstood', 'correction', /^(?:(?:no|actually)[,.! -]+)?(?:i (?:said|meant)|i asked for .+?,? but\b|that(?:'s| is) not what i|not the .+? fix[.!] do this instead|wrong (?:one|file|branch|thing)|you (?:misunderstood|picked the wrong one))\b/],
   ['reversal', 'undo', /^(?:undo (?:it|that|this|the last change)|roll (?:it|that|this) back)\b/],
   ['reversal', 'change-plan', /^(?:(?:no[,.! -]+)?actually|change of plan|no[,.! -]+wait|scratch that|never ?mind|on second thought|stop (?:work|.+? on these)|hold .+? for .+? to)\b/],
   ['presentation', 'clarify', /^(?:huh|what (?:do you mean|does (?:that|this|it) mean)|what(?:'s| is) (?:this|that)$|i (?:don't|do not) (?:get|understand|follow)(?: it| this| that)?|i'm confused|(?:can|could) you clarify|please clarify|clarify (?:this|that|it))\b/],
   ['presentation', 'reformat', /^(?:(?:pls |please )?(?:too long|plain (?:words|english)|shorter|tldr|(?:a )?table (?:pls|please)|(?:in|use) plain (?:words|english))|(?:can|could) you (?:make (?:it|that) shorter|(?:put|show) (?:it|that|this) in a table)|make (?:it|that|this) shorter)\b/],
   ['misunderstood', 'correction', /\b(?:isn't (?:quite )?what i (?:wanted|asked|meant|was (?:asking|looking) for)|not what i was (?:asking|looking) for|i (?:specifically|already) (?:said|asked for)|that's what i was (?:asking|trying to say))\b/],
-  ['misunderstood', 'correction', /\bi want to do exactly what i asked\b|^(?:this was (?:supposed|meant) to be|as it is currently i don't think .+? actually|exactly this .+? isn't being)\b/],
+  ['misunderstood', 'correction', /\bi want to do exactly what i asked\b|^(?:this was (?:supposed|meant) to be|as it is currently i don't think .+? actually)\b/],
   ['reversal', 'change-plan', /^(?:stop work\b|stop (?:all |the )?work(?:ing)?\b|(?:pause|hold) .+? (?:for now|until)\b|(?:let's |we should )?(?:go|switch) back to\b|(?:stage|park) .+? for now\b)|\bstage for now and keep\b/],
-  ['presentation', 'clarify', /^(?:am i using (?:it )?wrong|(?:so )?what is going on|(?:can|could) you explain (?:that|this|it|why)|what(?:'s| is) that about|i(?:'m| am) (?:[a-z]+ ){0,2}confused|explain .+? (?:current|existing) (?:system|setup)|what does .+? (?:mean|need))\b/],
+  ['presentation', 'clarify', /^(?:am i using (?:it )?wrong|(?:so )?what is going on|(?:can|could) you explain (?:that|this|it|why)|what(?:'s| is) that about|i(?:'m| am) (?:[a-z]+ ){0,2}confused|what does .+? (?:mean|need))\b/],
   ['presentation', 'reformat', /^(?:give me|can (?:i get|you give me)|(?:put|show|write) (?:it|this|that) (?:as|in)) (?:a |one )?(?:short (?:summary|paragraph)|(?:single |brief )?paragraph|table|copyable (?:list|summary))\b|^give me (?:a |the ).{1,30} to copy\b/],
   ['other', 'status', /^(?:(?:ok(?:ay)?|so)[,.]? )?(?:where (?:are )?we at|where do we stand|what(?:'s| is) (?:the |our )?(?:current )?status|any updates?|is the new one good to go|any more work to be done|what(?:'s| is) (?:needed|left) (?:if anything )?from me)\b/],
   ['revise', 'tweak', /\b(?:still (?:doesn't|does not|won't) (?:show up|work|load|open)|still (?:getting cut|clipped|missing)|(?:did|does) not (?:pop|come|show) up|(?:it's|is) (?:off from where|not quite there)|can't .{1,45} at all|(?:make|get) it (?:look|feel) (?:more|less) like|(?:but|and) i want it .{1,55} not (?:on|in|as|into)\b)/],
@@ -78,7 +78,7 @@ export const COMMS_PATTERNS = [
   ['perspective', 'more-options', /^(?:(?:any |what (?:are|about) (?:the |my )?|show me (?:the )?)?(?:other|more|different|alternative) options|(?:any|what) alternatives)\b/],
   ['perspective', 'compare', /^(?:(?:(?:can|could) you |please )?compare (?:with|against|them|the two|.+? (?:with|vs\.?|and|to))|(?:how does|how would) .+? compare)\b/],
   ['revise', 'tweak', /^(?:(?:(?:can|could|would) you |pls |please )?(?:revise|adjust|tweak|redo|rework)(?:\s+\S|$)|instead of .+?[, ]+(?:use|try|make|keep|put)\b|change .+? to \S|make (?:it|that|this) (?!so\b|work\b|happen\b)\S)/],
-  ['misunderstood', 'correction', /\b(?:that(?:'s| is) what i mean|that's exactly why i (?:asked|wanted)|that's why i asked|(?:not|isn't) (?:quite )?what i (?:asked|want(?:ed)?|meant)|this was (?:supposed|meant) to|the .{1,45} was wrong)\b/],
+  ['misunderstood', 'correction', /\b(?:that(?:'s| is) what i mean|that's exactly why i (?:asked|wanted)|that's why i asked|(?:not|isn't) (?:quite )?what i (?:asked|want(?:ed)?|meant)|this was (?:supposed|meant) to)\b/],
   ['revise', 'tweak', /\b(?:i (?:still )?(?:want|need) it (?:to be|off |on |in |more|less|[a-z]+er\b)|i don't (?:want|need) (?:it|this|them) (?:to|in|on|now|at all)|(?:need|want) (?:it|this|that) (?:working|changed|moved|fixed|updated|to (?:look|show|feel))|(?:still|only) (?:shows?|showing|looks like)|still (?:can't|don't see)|(?:can|could) (?:you|we) (?:also )?(?:add|put|get|show) .{1,80} (?:on|in|into|next to) the\b|(?:a bit|a little|much|too) (?:more|less) .{1,50} (?:like|than|with|on)\b)\b/],
   ['revise', 'tweak', /\b(?:(?:does|do|did) not (?:show|work|appear|open|load|update|select)|(?:doesn't|don't|didn't) (?:show|work|appear|open|load|update)|can't (?:select|click|open|see|use|get) .{1,70}(?:\b(?:at all|to work|to open|to show)\b)|(?:still|even) (?:not|no longer) (?:showing|working|loading|opening|there)|(?:is|feels|looks) (?:way )?too (?:much|long|busy|small|large|slow|hard|overwhelming)|(?:i|we) (?:don't|do not) like (?:it|this|our|the way)|make (?:the|our|my) .{1,55} (?:more|less|easier|clearer|feel)\b)\b/],
   ['perspective', 'compare', /\b(?:is .{1,65} (?:like|as good as) (?:the|our)|(?:should|could|can) .{1,60} rather .{1,60} and|(?:how|what) .{1,65} (?:or|vs\.?) (?:do we|should we|would it|the other))\b/],
@@ -131,7 +131,16 @@ export function classifyComms(text, ctx = {}) {
   const normalized = normalizeCommsText(text).replace(/^(?:(?:ok(?:ay)?|yeah|so|well)[,.!]? )+/, '');
   if (ctx.prevAgentAnsweredSame === true) return { bucket: 'presentation', sub: 'repeat-answered' };
 
-  if (isDecisionApproval(text)) return { bucket: 'other', sub: 'approval' };
+  const stamp = classify(text);
+  const picking = stamp === 'real pick' && (!/^\(?[a-d1-9]\)?$/.test(normalized)
+    || (ctx.prevHadOptions ?? detectPriorOptions(ctx.prevAgentText)));
+  if (isDecisionApproval(text) || /^alt:\s*\S/.test(normalized) || (!/\?\s*$/.test(text)
+    && (stamp === 'rubber stamp' || picking || /^exactly this(?:$|[.,!]| basically\b)/.test(normalized)
+      || /^(?:go for it|continue|(?:yes )?send all)$/.test(normalized)))) {
+    return { bucket: 'other', sub: 'approval' };
+  }
+  if (/^stop work in all lanes\b/.test(normalized)) return { bucket: 'other', sub: 'directive' };
+  if (/^whe(?:re'?s|rs) (?:the|teh) usage update at\b/.test(normalized)) return { bucket: 'other', sub: 'status' };
   const gap = ctx.ts == null || ctx.prevAgentTs == null ? 0 : commsTimestamp(ctx.ts) - commsTimestamp(ctx.prevAgentTs);
   const recentPresentation = text.trim().length <= MAX_COMMS_PRESENTATION_CHARS && gap <= COMMS_PRESENTATION_WINDOW_MS;
 
