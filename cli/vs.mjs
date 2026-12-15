@@ -261,6 +261,14 @@ function teamByPath(cwd) {
 // Identity
 // ---------------------------------------------------------------------------
 
+const PROPOSAL_WRITES = {
+  set: { record: "proposal", fields: ["title", "summary", "status", "ref"] },
+  compare: { record: "comparison", fields: ["id", "label", "today", "proposed", "impact"] },
+  assume: { record: "assumption", fields: ["id", "text", "status", "evidence"] },
+  dissent: { record: "dissent", fields: ["id", "position", "rationale", "status", "resolution"] },
+};
+const PROPOSAL_FIELDS = new Set(Object.values(PROPOSAL_WRITES).flatMap(({ fields }) => fields));
+
 export function parseArgs(argv) {
   const flags = { _: [], ref: [], alt: [] };
   const valued = new Set([
@@ -394,15 +402,16 @@ export function parseArgs(argv) {
     const inline = eq >= 0 ? arg.slice(eq + 1) : undefined;
     const key = rawKey.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 
-    if (booleans.has(key)) {
+    const proposal = flags._[0] === "proposal";
+    if (booleans.has(key) && !(proposal && PROPOSAL_FIELDS.has(key))) {
       flags[key] = true;
       continue;
     }
-    if (!valued.has(key)) throw new Error(`unknown option "--${rawKey}"`);
+    if (!valued.has(key) && !(proposal && PROPOSAL_FIELDS.has(key))) throw new Error(`unknown option "--${rawKey}"`);
     let value = inline;
     if (value === undefined) {
       value = argv[++i];
-      if (value === undefined) throw new Error(`--${rawKey} needs a value`);
+      if (value === undefined || (proposal && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
     }
     if (key === "ref") flags.ref.push(value);
     else if (key === "alt") flags.alt.push(value);
@@ -618,6 +627,12 @@ Usage:
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [--lane <lane>] [--json]
   vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>]
+  vs proposal list [--lane <lane>] [--team <team>] [--json]
+  vs proposal show <proposalId> [--lane <lane>] [--team <team>] [--json]
+  vs proposal set [<proposalId>] [--title <title>] [--summary <text>] [--status <draft|open|accepted|rejected|superseded>] [--ref <prefix:id>...] [--lane <lane>] [--team <team>] [--json]
+  vs proposal compare <proposalId> [--id <cmpId>] [--label <label>] [--today <text>] [--proposed <text>] [--impact <text>] [--lane <lane>] [--team <team>] [--json]
+  vs proposal assume <proposalId> [--id <asmId>] [--text <text>] [--status <unverified|verified|invalidated>] [--evidence <text>] [--lane <lane>] [--team <team>] [--json]
+  vs proposal dissent <proposalId> [--id <disId>] [--position <text>] [--rationale <text>] [--status <open|addressed|overruled>] [--resolution <text>] [--lane <lane>] [--team <team>] [--json]
   vs provider list [<id>] | vs provider mode <id> <active|manual-only|off>   show or set routing modes for providers, pools and models
   vs provider disable <id> | vs provider enable <id>   provider or pool mode aliases for off and active (writes require owner or Overlord)
   vs cap [list | add <provider> | clear <provider>]
@@ -2937,6 +2952,79 @@ function commandTask(flags) {
   throw new Error(`unknown task subcommand "${sub}". Use: vs task list | set`);
 }
 
+function proposalLine(proposal) {
+  return `${proposal.id} [${proposal.status}, revision ${proposal.revision}] ${proposal.title}`;
+}
+
+function proposalDetails(proposal) {
+  const lines = [proposalLine(proposal)];
+  if (proposal.summary) lines.push(proposal.summary);
+  for (const item of proposal.comparisons) {
+    lines.push(`  Comparison ${item.id} — ${item.label}`, `    Today: ${item.today}`, `    Proposed: ${item.proposed}`);
+    if (item.impact) lines.push(`    Impact: ${item.impact}`);
+  }
+  for (const item of proposal.assumptions) {
+    lines.push(`  Assumption ${item.id} [${item.status}] ${item.text}`);
+    if (item.evidence) lines.push(`    Evidence: ${item.evidence}`);
+  }
+  for (const item of proposal.dissents) {
+    lines.push(`  Dissent ${item.id} [${item.status}] ${item.position}`, `    Rationale: ${item.rationale}`);
+    if (item.resolution) lines.push(`    Resolution: ${item.resolution}`);
+  }
+  if (proposal.refs.length) lines.push(`  References: ${proposal.refs.join(", ")}`);
+  return lines.join("\n");
+}
+
+async function commandProposal(flags) {
+  const [sub, id, ...extra] = flags._;
+  const write = Object.hasOwn(PROPOSAL_WRITES, sub) ? PROPOSAL_WRITES[sub] : null;
+  if (!write && sub !== "list" && sub !== "show") {
+    throw new Error("usage: vs proposal list | show | set | compare | assume | dissent (see vs --help)");
+  }
+  if (extra.length || (sub === "list" && id !== undefined)) throw new Error(`vs proposal ${sub} got unexpected arguments`);
+  if (sub !== "list" && sub !== "set" && !id?.trim()) throw new Error(`vs proposal ${sub} needs a proposal id`);
+
+  const fields = write?.fields ?? [];
+  const allowed = new Set(["_", "lane", "team", "teamList", "json", ...fields]);
+  for (const [key, value] of Object.entries(flags)) {
+    if (!allowed.has(key) && !(Array.isArray(value) && value.length === 0)) {
+      throw new Error(`--${key} is not supported by vs proposal ${sub}`);
+    }
+  }
+
+  const scope = {};
+  if (flags.lane !== undefined) scope.lane = flags.lane;
+  if (flags.team !== undefined) scope.team = flags.team;
+  const ctx = createContext();
+  const route = "/__vibesquad/proposals";
+  let result;
+  if (write) {
+    const patch = {};
+    for (const field of fields) {
+      if (field === "ref") {
+        if (flags.ref.length) patch.refs = flags.ref;
+      } else if (flags[field] !== undefined) patch[field] = flags[field];
+    }
+    const body = { ...scope, action: `upsert-${write.record}`, patch };
+    if (sub === "set") {
+      if (id !== undefined) patch.id = id;
+    } else body.proposalId = id;
+    result = await postToVsServer(ctx, route, body);
+  } else {
+    const query = new URLSearchParams(scope);
+    if (id !== undefined) query.set("id", id);
+    result = await getFromVsServer(ctx, query.size ? `${route}?${query}` : route);
+  }
+
+  let output;
+  if (flags.json) output = JSON.stringify(result, null, 2);
+  else if (sub === "list") output = result.proposals.map(proposalLine).join("\n") || "(no proposals)";
+  else if (sub === "show") output = proposalDetails(result.proposal);
+  else output = `Saved ${write.record} ${result[write.record].id}\n${proposalLine(result.proposal)}`;
+  process.stdout.write(output + "\n");
+  return 0;
+}
+
 function cappedProvidersFile() {
   return path.join(BASE_DIR, "capped-providers.json");
 }
@@ -3843,6 +3931,7 @@ export const KNOWN_VERBS = [
   "pin",
   "spec",
   "task",
+  "proposal",
   "cap",
   "worktree",
   "lesson",
@@ -4204,6 +4293,7 @@ export function main(argv) {
     }
     if (command === "spec") return commandSpec(flags);
     if (command === "task") return commandTask(flags);
+    if (command === "proposal") return commandProposal(flags);
     if (command === "provider") return commandProvider(flags);
     if (command === "cap") return commandCap(flags);
     if (command === "restart") return ["request", "status", "abort", "extend"].includes(String(flags._[0] ?? "")) ? commandRestartRequest(flags) : commandRestart(flags);
