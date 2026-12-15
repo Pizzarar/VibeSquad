@@ -56,7 +56,20 @@ export function isHiddenLane(team: Pick<TeamDef, "id" | "lanes">, lane: Pick<Lan
   return findBugLane(team)?.id === lane.id || findAuditLane(team)?.id === lane.id;
 }
 
+export type TeamReleaseFreeze = { commit: string; at: string; release?: string; items?: string[] };
+export type DirectionPriority = "push" | "maintain" | "park";
+export type DirectionAutonomy = "explore" | "build" | "health" | "leave";
+export type DirectionHold = { at: string; by: string };
+export type TeamDirection = {
+  polishStopped?: boolean;
+  releaseFreeze?: TeamReleaseFreeze;
+  priority?: DirectionPriority;
+  autonomy?: DirectionAutonomy;
+  hold?: DirectionHold | null;
+};
+
 export type TeamDef = {
+  direction?: TeamDirection;
   id: string;
   name: string;
   color: string;
@@ -250,6 +263,20 @@ export async function saveTeams(next: TeamDef[] | TeamsUpdater, opts: { base?: T
     } catch {}
   }
   return { disk: false };
+}
+
+export async function saveTeamDirection(teamId: string, direction: TeamDirection): Promise<void> {
+  const res = await fetch(`/__vibesquad/teams/${encodeURIComponent(teamId)}/direction`, {
+    method: "PUT",
+    headers: { "content-type": "application/json", "if-match": teamsRevision },
+    body: JSON.stringify(direction),
+  });
+  if (res.ok || res.status === 409) {
+    saveSeq++;
+    await refreshTeams();
+  }
+  if (res.status === 409) throw new Error("Project settings changed. Check the latest settings and try again.");
+  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Could not save direction.");
 }
 
 /** Pull the registry from the server; the file wins over the localStorage cache. Returns true if TEAMS changed. */

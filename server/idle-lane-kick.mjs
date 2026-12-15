@@ -5,6 +5,8 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { checkStudioSpawnGate } from "./studio-allocator.mjs";
+import { isWorkWakeBlocked } from "./studio-scheduler.mjs";
 import { asleepTeamIds, effectiveAgentRole, isLiveAgent, loadTeamsRegistry, readTeamsConfig, resolveAgentIdentity, isDigestAgent } from "./identity.mjs";
 import { isHubLane } from "./lane-pure.mjs";
 import { watchesPath } from "./watch-sets.mjs";
@@ -284,7 +286,8 @@ export function createIdleLaneKick({
     const asleep = asleepTeams() ?? new Set();
     for (const [k, lane] of byLane) {
       // B11a: an asleep Squad gets no kick and no Overlord escalation. The episode resets so a wake can kick on the next tick.
-      if (asleep.has(String(lane.teamId).toLowerCase())) {
+      if (asleep.has(String(lane.teamId).toLowerCase()) ||
+          isWorkWakeBlocked({ project: lane.teamId, lane: lane.laneId }, { rootDir, homeDir: baseHome })) {
         episode.delete(k);
         continue;
       }
@@ -329,6 +332,8 @@ export function createIdleLaneKick({
       }
       const fresh = await freshAgent(target.id);
       if (fresh && String(fresh.status ?? "").toLowerCase() !== "idle") continue; // never kick mid-turn
+      if (!checkStudioSpawnGate({ team: lane.teamId, lane: lane.laneId, role: "kick",
+        workId: top.workId, promiseRef: top.promiseRef, kind: top.kind, rootDir, homeDir: baseHome }).allowed) continue;
       const st = itemState.get(`${k}|${item}`);
       if (st) {
         if (st.escalated || t0 - st.at > escalateMs) continue; // 1 kick + 1 escalation per item; no re-kick

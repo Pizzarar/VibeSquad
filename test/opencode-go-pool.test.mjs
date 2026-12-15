@@ -211,7 +211,7 @@ const capsOf = (provider, model, e) => {
 const errEv = (message) => ({ type: "error", message });
 
 test("r2: Free-tier / Go limit strings on an opencode-go run cap opencode-go only, never claude / opencode / deepseek", () => {
-  for (const msg of [FREE, "Go usage limit reached", "subscription_sharing_usage_limit_exceeded", "meter status: rate-limited", "HTTP 429 Too Many Requests", "OpenCode Go usage is unavailable: timeout"]) {
+  for (const msg of [FREE, "Go usage limit reached", "subscription_sharing_usage_limit_exceeded", "OpenCode Go usage is unavailable: timeout"]) {
     for (const e of [errEv(msg), { type: "exit", error: msg, code: 1 }]) {
       const { out, wrote } = capsOf("opencode", FLASH, e);
       assert.equal(out?.kind, "quota", msg);
@@ -227,7 +227,10 @@ test("r2: the same text on a direct deepseek run, a claude-less claude detector 
     assert.deepEqual(wrote, [], `${prov}/${model}`);
     assert.equal(providerFaultOf(errEv(FREE), { family: spawnFamily(prov, model) })?.kind ?? null, null, `${prov}/${model} reads no quota fault`);
   }
-  // 429 / rate-limited are Go-pool words only: no cap on a direct opencode run.
+  for (const msg of ["meter status: rate-limited", "HTTP 429 Too Many Requests", "OpenCode Go usage is unavailable: HTTP 429"]) {
+    assert.equal(providerFaultOf(errEv(msg), { family: GO }).kind, "transient-rate-limit");
+    assert.deepEqual(capsOf("opencode", FLASH, { type: "exit", upstream: true, error: msg }).wrote, []);
+  }
   assert.deepEqual(capsOf("opencode", "deepseek/deepseek-v4-flash", errEv("HTTP 429")).wrote, []);
 });
 

@@ -35,12 +35,14 @@ import { fileURLToPath } from "node:url";
 import { redactHostPathTokens, redactHostPaths } from "./redact-host-paths.mjs";
 import { isRelayRequest } from "./relay-tunnel.mjs";
 import { inspectFirstRunStatus } from "./first-run.mjs";
-import { foldersOf, isTeamAsleep, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
+import { foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
 import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
+import * as scheduler from "./studio-scheduler.mjs";
+import * as allocator from "./studio-allocator.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
@@ -66,8 +68,12 @@ import { readLaneSpec } from "./lane-spec.mjs";
 import {
   OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals,
   authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage,
+  PROPOSAL_ID_RE, assertAuthorizedPromise, recordProposalChoice, setProposalPromise,
   upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
 } from "./proposals.mjs";
+import {
+  readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
+} from "./preferences.mjs";
 import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
@@ -604,6 +610,9 @@ function bindCallerId(caller, body, what) {
 }
 
 // GETs a read-only loopback caller still can't make: they hand out a credential, write a key, or launch provider CLIs.
+const SCHEDULER_PATH = "/__vibesquad/scheduler";
+const isSchedulerPath = path => path === SCHEDULER_PATH || String(path).startsWith(SCHEDULER_PATH + "/");
+
 export function isGatedRead(pathOrMethod, urlOrPath = "") {
   const path =
     typeof urlOrPath === "string" && urlOrPath.startsWith("/") && !String(pathOrMethod ?? "").startsWith("/")
@@ -613,11 +622,13 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
     typeof urlOrPath === "string" && urlOrPath.startsWith("/") && !String(pathOrMethod ?? "").startsWith("/")
       ? urlOrPath
       : urlOrPath;
+  if (isSchedulerPath(path)) return true;
   if (path === "/__vibesquad/push/vapid-public-key") return true; // creates and writes vapid.json on first call
   if (path === "/__vibesquad/devices" || path === "/__vibesquad/pair/pending") return true; // X1 E4a M3: device inventory, pending pairings
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
     return new URL(url, "http://x").searchParams.get("refresh") === "1"; // bypasses the probe TTL: spawns the provider CLIs
   }
+  if (path === "/__vibesquad/preferences") return true;
   if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
@@ -803,13 +814,18 @@ function handleTeams(req, res, rootDir, opts = {}) {
 
 // B11a: PATCH /api/teams — one folder op (createFolder | renameFolder | deleteFolder | setFolderAsleep | setTeamFolder),
 // applied to the current registry under the teams.json lock. Owner-only like PUT (not in AGENT_WRITE_ALLOWLIST; testers GET only).
-function handleTeamsPatch(req, res, rootDir) {
+function handleTeamsPatch(req, res, rootDir, directionTeamId) {
   readBody(req).then(async (op) => {
     let result;
     try {
-      result = await patchTeamsRegistryAsync(op, rootDir);
+      // Owner PUT replaces the full direction. Validate the unfiltered body under the
+      // registry lock so unknown fields are rejected and hold: null survives a clear.
+      const edit = directionTeamId
+        ? { op: "setDirection", teamId: directionTeamId, direction: op, revision: req.headers["if-match"] }
+        : op;
+      result = await patchTeamsRegistryAsync(edit, rootDir);
     } catch (e) {
-      console.warn(`[vibesquad] teams.json folder write failed: ${e?.message ?? e}`);
+      console.warn(`[vibesquad] teams.json patch failed: ${e?.message ?? e}`);
       return sendJson(res, 503, { error: "teams registry busy or unwritable; retry", retryable: true });
     }
     sendJson(res, result.status, result.body);
@@ -1254,11 +1270,48 @@ function proposalStage(doc, teamId, rootDir) {
   return summarizeLaneProposalStage(doc, { hasSpec });
 }
 
+async function handlePreferences(req, res, caller, rootDir, operation) {
+  const read = req.method === "GET" && !operation;
+  if (caller.kind !== "owner" && (!read || caller.kind !== "agent" || caller.role === "tester" || testerDeviceOf(req))) {
+    return sendJson(res, 403, { ok: false, error: "forbidden" });
+  }
+  if (!read && req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  try {
+    const body = read ? Object.fromEntries(new URL(req.url, "http://x").searchParams) : await readBody(req, 128 * 1024);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return sendJson(res, 400, { ok: false, error: "Expected a JSON object" });
+    }
+    let team = body.team ?? body.teamId;
+    if (caller.kind === "agent") team = bindAgentTeam(caller, team, "preferences");
+    if (read) {
+      const scope = body.scope ?? "effective";
+      const doc = scope === "effective" ? resolveEffectivePreferences(team) : readPreferences(scope, team);
+      if (doc.unreadable) return sendJson(res, 409, { ok: false, error: doc.error, code: "PREFERENCES_UNREADABLE" });
+      return sendFor(req, res, 200, { ok: true, ...doc }, rootDir);
+    }
+    const actor = { kind: "owner", id: "owner" };
+    let result;
+    if (operation === "promote") result = promotePreferenceToStudio(team, body.key, { force: body.force }, actor);
+    else if (operation === "feedback") result = recordPreferenceFeedback(team, body, actor);
+    else result = setPreference(body.scope ?? "project", body, actor, team);
+    return sendFor(req, res, 200, result, rootDir);
+  } catch (e) {
+    if (sendServerFsError(res, e, "preferences", { status: 503, retryable: true })) return;
+    if ([400, 403, 404, 409].includes(e?.statusCode)) {
+      return sendFor(req, res, e.statusCode, { ok: false, error: e.message, code: e.code, conflicts: e.conflicts }, rootDir);
+    }
+    return sendCaughtError(req, res, e, "preferences", { rootDir });
+  }
+}
+
 function withAuthorizationState(proposal) {
   return { ...proposal, authorizationState: proposalBuildAuthState(proposal) };
 }
 
-export async function handleProposals(req, res, caller, rootDir, authAction) {
+export async function handleProposals(req, res, caller, rootDir, operation) {
+  const dispatchCheck = operation === "dispatch-check";
+  const authAction = dispatchCheck ? undefined : operation;
+  if (dispatchCheck && req.method !== "GET") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   const owner = caller.kind === "owner";
   if (authAction) {
     if (!owner) return sendJson(res, 403, { ok: false, error: "Only the owner may change build authorization", code: "PROPOSAL_OWNER_ONLY" });
@@ -1276,6 +1329,10 @@ export async function handleProposals(req, res, caller, rootDir, authAction) {
       return sendJson(res, 400, { ok: false, error: "Expected a JSON object" });
     }
     let teamId = body.teamId ?? body.team ?? "";
+    if (dispatchCheck && (!body.lane || !/^@?[a-zA-Z0-9_-]+$/.test(body.lane) ||
+        !body.proposalId || !PROPOSAL_ID_RE.test(body.proposalId))) {
+      return sendJson(res, 400, { ok: false, error: "Expected a valid lane and proposalId" });
+    }
     let lane = body.lane ?? body.laneId ?? (owner ? "vibesquad" : caller.lane);
     if (typeof teamId !== "string" || typeof lane !== "string" || !lane.trim()) {
       return sendJson(res, 400, { ok: false, error: "Invalid team or lane" });
@@ -1297,6 +1354,11 @@ export async function handleProposals(req, res, caller, rootDir, authAction) {
     }
 
     // Only the registry selects the checkout. No request-supplied baseDir.
+    if (dispatchCheck) {
+      if (lane.startsWith("@")) return sendJson(res, 400, { ok: false, error: "Unknown lane handle" });
+      const result = assertAuthorizedPromise(teamId, lane, body.proposalId, rootDir);
+      return sendFor(req, res, 200, { ok: true, ...result }, rootDir);
+    }
     if (read) {
       const doc = readLaneProposals(teamId, lane, rootDir);
       if (doc.unreadable) return sendJson(res, 409, { ok: false, error: doc.error, code: "PROPOSALS_UNREADABLE", unreadable: true });
@@ -1331,6 +1393,12 @@ export async function handleProposals(req, res, caller, rootDir, authAction) {
     switch (action) {
       case "upsert-proposal":
         result = upsertProposal(teamId, lane, patch, actor, rootDir);
+        break;
+      case "set-promise":
+        result = setProposalPromise(teamId, lane, proposalId, patch ?? body.promise, actor, rootDir);
+        break;
+      case "record-choice":
+        result = recordProposalChoice(teamId, lane, proposalId, patch ?? body.choice, actor, rootDir);
         break;
       case "upsert-comparison":
         result = upsertComparison(teamId, lane, proposalId, patch, actor, rootDir);
@@ -1595,8 +1663,54 @@ function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROO
   const ours = e?.constructor === Error && e.code === undefined;
   const status = st >= 400 && st < 500 ? st : e instanceof SyntaxError ? 400 : ours && fallback < 500 ? fallback : 0;
   if (!status) return sendServerError(res, e, what, st >= 500 && st < 600 ? { status: st } : undefined);
-  if (!res.headersSent) sendFor(req, res, status, { ok: false, error: String(e?.message ?? e) }, rootDir);
+  const body = { ok: false, error: String(e?.message ?? e) };
+  if (status === 409 && ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE"].includes(e?.code)) body.code = e.code;
+  if (!res.headersSent) sendFor(req, res, status, body, rootDir);
   return true;
+}
+
+async function handleScheduler(req, res, path, caller, rootDir, opts) {
+  if (caller.kind !== "owner") return sendJson(res, 403, { error: "scheduler requires owner" });
+  const route = path.slice(SCHEDULER_PATH.length);
+  const ok = data => sendFor(req, res, 200, { ok: true, ...data }, rootDir);
+  const storage = { rootDir, homeDir: opts.homeDir };
+  try {
+    if (req.method === "GET") {
+      const params = new URL(req.url, "http://x").searchParams;
+      const filter = { ...storage, project: params.get("project"), lane: params.get("lane") };
+      if (route === "/slots") return ok(allocator.studioSlots(storage));
+      if (route === "/status") return ok(scheduler.schedulerStatus(filter));
+      if (route === "/work") return ok({ work: scheduler.listWork(filter) });
+      const match = route.match(/^\/work\/([^/]+)$/);
+      if (match) return ok({ work: scheduler.getWork(match[1], storage) });
+    } else if (req.method === "POST") {
+      const body = await readCleanBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "expected object" });
+      const deps = { ...storage, manageSlots: true, authorizePromiseFn: opts.authorizePromiseFn, backend: opts.backend ?? sharedRunnerBackend(), releaseWorkersFn: opts.releaseWorkersFn,
+        appendLog: opts.appendLog ?? appendVsLogEntry };
+      if (route === "/allocate") return ok(await allocator.allocateSlots(body, deps));
+      if (route === "/caps") return ok(await allocator.setStudioCaps(body, deps));
+      if (route === "/work") return ok({ work: await scheduler.createWork(body, deps) });
+      const workAction = route.match(/^\/work\/([^/]+)\/(block|unblock|evidence-ready|reaction|spend)$/);
+      if (workAction) {
+        const handlers = { block: allocator.markWorkBlocked, unblock: allocator.unblockWork,
+          "evidence-ready": allocator.markExploreEvidenceReady, reaction: allocator.recordOwnerReaction,
+          spend: allocator.recordWorkSpend };
+        return ok({ work: await handlers[workAction[2]](workAction[1], body, deps) });
+      }
+      const match = route.match(/^\/work\/([^/]+)\/checkpoint$/);
+      if (match) return ok({ work: await scheduler.checkpointWork(match[1], body, deps) });
+      const actions = { "/posture": scheduler.setProjectPosture, "/hold": scheduler.holdHere,
+        "/unhold": scheduler.unhold, "/resume": scheduler.resumeProject };
+      if (Object.hasOwn(actions, route)) {
+        const result = await actions[route](body, deps);
+        return ok(result.workId ? { work: result } : { project: result });
+      }
+    } else return sendJson(res, 405, { error: "method not allowed" });
+    return sendJson(res, 404, { error: "unknown scheduler route" });
+  } catch (e) {
+    return sendCaughtError(req, res, e, "scheduler", { rootDir });
+  }
 }
 
 function sendReviewError(req, res, e, what, rootDir) {
@@ -2961,7 +3075,7 @@ function ownerPlaytestCard(cardId, team) {
 async function deliverTesterCard(cardId, rootDir, agentClient = null, { teamId = null, ownerPlaytest = false } = {}) {
   // B11a: a tester card for an asleep Squad stays parked (undelivered) until the owner wakes the folder or sends it by hand.
   // The owner's own playtest report is owner-typed and always goes through.
-  if (!ownerPlaytest && teamId && isTeamAsleep(String(teamId), readTeamsConfig(rootDir))) {
+  if (!ownerPlaytest && teamId && scheduler.isWorkWakeBlocked({ project: String(teamId) }, { rootDir })) {
     return { delivered: false, reason: "Squad asleep", agentId: null };
   }
   try {
@@ -3276,19 +3390,25 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         return sendJson(res, 403, { ok: false, error: "owner-only" });
       }
       if (caller.kind !== "agent") return sendJson(res, 403, { error: READ_ONLY_ERROR, readOnly: true });
+      if (req.method === "GET" && path === "/__vibesquad/preferences") return handlePreferences(req, res, caller, rootDir);
       if (req.method === "GET" && path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);
     // An owner write (install, toggle) can change what those reads return.
     if (write && owner) readOnlyCache.clear();
+    if (path === "/__vibesquad/preferences") return handlePreferences(req, res, caller, rootDir);
+    if (path === "/__vibesquad/preferences/promote") return handlePreferences(req, res, caller, rootDir, "promote");
+    if (path === "/__vibesquad/preferences/feedback") return handlePreferences(req, res, caller, rootDir, "feedback");
     // The proposal endpoint applies its own 128 KiB limit (400) before the general size check.
     if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir);
+    if (path === "/__vibesquad/proposals/dispatch-check") return handleProposals(req, res, caller, rootDir, "dispatch-check");
     if (path === "/__vibesquad/proposals/authorize") return handleProposals(req, res, caller, rootDir, "authorize");
     if (path === "/__vibesquad/proposals/revoke-authorization") return handleProposals(req, res, caller, rootDir, "revoke-authorization");
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
+    if (isSchedulerPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
     if (path === EVIDENCE_PATH || path.startsWith(EVIDENCE_PATH + "/")) {
       return handleEvidence(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
@@ -3301,6 +3421,11 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/doc-diff") return handleDocDiff(req, res, caller, rootDir, false);
     if (path === "/__vibesquad/doc-diff/mark-read") return handleDocDiff(req, res, caller, rootDir, true);
     if (path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
+    const directionRoute = /^\/__vibesquad\/teams\/([A-Za-z0-9_-]+)\/direction$/.exec(path);
+    if (directionRoute) {
+      if (req.method !== "PUT") return sendJson(res, 405, { error: "use PUT" });
+      return handleTeamsPatch(req, res, rootDir, directionRoute[1]);
+    }
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res, owner);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);

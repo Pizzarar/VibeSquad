@@ -42,9 +42,8 @@ import {
   resolveAgentIdentity,
   resolveLeadWinner,
   topicOf,
-  isTeamAsleep,
-  readTeamsConfig,
 } from "../identity.mjs";
+import { isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { tailLinesSync } from "../log-tail.mjs";
@@ -70,6 +69,7 @@ import {
   ROUTE_OVERRIDE_ENV,
   ROUTE_OVERRIDE_LABEL,
   ROUTE_STAMP_LABELS,
+  assertStudioSpawn,
   cappedFamilies,
   disabledReviewRoutes,
   formatMainCheckoutWriterRefusal,
@@ -657,6 +657,10 @@ export const ROLE_PACKS = {
 
 interface TeamDef {
   id: string;
+  direction?: {
+    polishStopped?: boolean;
+    releaseFreeze?: { commit: string; release?: string; items?: string[] };
+  };
   name?: string;
   vibeMode?: boolean;
   lanes?: { id: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
@@ -1447,6 +1451,20 @@ export function laneBriefBlock(root: string, lane: string): string {
     defangPromptFences(clipForPrompt(text, MAX_INJECT_BRIEF_CHARS, `docs/brainstorm/${lane}.md`)),
     `--- END docs/brainstorm/${lane}.md ---`,
   ].join("\n");
+}
+
+function directionLine(direction: TeamDef["direction"]): string {
+  const rules = [];
+  if (direction?.polishStopped === true) {
+    rules.push('polishStopped=true — discretionary polish is stopped. Non-bug inbox accepts require --owner-go "<ref>".');
+  }
+  const freeze = direction?.releaseFreeze;
+  if (freeze?.commit) {
+    rules.push(`releaseFreeze=${freeze.commit}`);
+    if (freeze.release) rules.push(`release=${freeze.release}`);
+    if (Array.isArray(freeze.items)) rules.push(`items=${freeze.items.length}`);
+  }
+  return rules.length ? `Direction: ${rules.join(" ").replace(/\s+/g, " ")}` : "";
 }
 
 /** The safe-slug used for `docs/lanes/<lane>/` artifact folders (SPEC.md + TASKS.json). */
@@ -3818,6 +3836,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        // Squad direction applies even on lanes without artifacts. Refresh it on reused prompts.
+        if (role === "lead" || role === "brainstorm") {
+          const currentSys = String(next.systemPrompt ?? rawSysPrompt ?? "");
+          const line = directionLine(spawnTeam?.direction);
+          const clean = currentSys.replace(/^<!-- vibesquad:direction -->\r?\nDirection: .*$/gm, "");
+          if (line || clean !== currentSys) {
+            const block = line ? `<!-- vibesquad:direction -->\n${line}` : "";
+            next.systemPrompt = [clean.trim(), block].filter(Boolean).join("\n\n");
+            bootArtifactChars += block.length;
+            changed = true;
+          }
+        }
         st.mark("lane-artifacts");
         // Lessons digest (server/lessons.mjs): `vs lesson add` entries reach every spawn, lane-scoped
         // and capped. A read failure must never break the spawn: log it and append nothing.
@@ -3975,6 +4005,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ...writerRoles, stakes: admission.stakes, caps: cappedFamilies(usageList, [provider]),
           });
           if (reason) refuseSpawnRoute(reviewerRefusal(finalFam, reason));
+        }
+        const studioWork = assertStudioSpawn({
+          team: spawnTeamId || envOrReqLabels.team, lane: crunchLane || spawnLoc?.lane,
+          role, kind: kindRaw, workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID,
+          promiseRef: reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF, homeDir: baseDir(), rootDir: REPO_ROOT,
+        });
+        if (studioWork) {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.work-id": studioWork };
+          next.labels = { ...(next.labels ?? config.labels), "vs.work-id": studioWork };
+          nextEnv.VS_WORK_ID = studioWork;
+          envChanged = changed = true;
         }
         if (pool && admission.reserve) {
           const q = poolQuota(pool, usageList, { ignoreDiskCaps: true });
@@ -4334,7 +4375,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               if (!isDigestAgent(labels) && effectiveAgentRole({ labels }) === "lead") {
                 void flushWake(paseo, agent.id);
               }
-              return await handleFailure(paseo, agent, String(outcome.error?.message ?? ""), { quota: outcome.error?.quota === true, regionBlocked: outcome.error?.regionBlocked === true });
+              const error = outcome.error;
+              const quota = error?.quotaExhausted;
+              if (quota) {
+                retries.delete(agent.id);
+                logProfileMetric(labels, agent.cwd, `fallback=quota result=deferred agent=${agent.id} provider=${quota.provider} pool=${quota.pool} family=${quota.family} resetAt=${quota.resetAt ?? "unknown"} checkpointPreserved=true taskBoundaryFallbackEligible=${quota.taskBoundaryFallbackEligible}`, [agent.id]);
+                return;
+              }
+              return await handleFailure(paseo, agent, error ?? {});
             }
             if (outcome.kind !== "completed") {
               // Cancelled / other non-completed outcomes produce no digest, but a lead's
@@ -4538,10 +4586,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     try {
       stops.push(
-        server.on("agent.upstream_exit" as any, async (payload: { agent: any; error?: string; ts?: number; quota?: boolean }, { paseo }: { paseo: any }) => {
+        server.on("agent.upstream_exit" as any, async (payload: { agent: any; error?: string; ts?: number; quota?: boolean; quotaExhausted?: unknown }, { paseo }: { paseo: any }) => {
           paseoApi = paseo;
           try {
             await slots.finish(payload?.agent?.id, true).catch(e => log(`dispatch release failed: ${e}`));
+            if (payload?.quotaExhausted) return;
             await respawnAfterUpstreamExit(paseo, payload?.agent, payload ?? {});
           } catch (err) {
             log(`upstream respawn failed for ${payload?.agent?.id}: ${err}`);
@@ -4685,47 +4734,61 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // not only at turn_ended). confirmTakeover above stays here.
 
     // A4: transient network error retry with exponential backoff.
-    async function handleFailure(paseo: Paseo, agent: any, message: string, { quota = false, regionBlocked = false }: { quota?: boolean; regionBlocked?: boolean } = {}) {
+    async function handleFailure(paseo: Paseo, agent: any, error: { message?: string; quota?: boolean; regionBlocked?: boolean; kind?: string; at?: number }) {
+      const { quota, regionBlocked, at } = error;
+      const message = String(error.message ?? "");
+      const rateLimited = error.kind === "transient-rate-limit";
       if (regionBlocked || REGION_BLOCKED_RE.test(message)) return;
-      if (!TRANSIENT_ERROR.test(message)) return;
-      // idea-1101 M1: a provider quota wall is never transient, even when it names its googleapis service: the upstream-respawn
-      // hook (upstream_exit quota) routes it past the now-capped provider; a resend would only hit the cap again.
-      if (quota) {
-        log(`quota wall on ${agent.id}: no A4 retry, the upstream-respawn hook routes it (idea-1101)`);
-        return;
-      }
+      if (quota || (!rateLimited && !TRANSIENT_ERROR.test(message))) return;
+      const metric = (detail: string) => {
+        if (rateLimited) logProfileMetric(agent.labels ?? {}, agent.cwd, `fallback=transient kind=transient-rate-limit agent=${agent.id} provider=${agent.provider} pool=${spawnFamily(agent.provider, agent.model)} ${detail}`, [agent.id]);
+      };
+      if (rateLimited && at && Date.now() - at > UPSTREAM_RESPAWN_MAX_AGE_MS) return metric("result=skipped reason=stale");
       if (upstreamRespawnClaimed.has(agent.id)) {
         log(`transient error on ${agent.id}: no A4 retry, it was re-spawned after an upstream failure (idea-504)`);
         return;
       }
       const n = retries.get(agent.id) ?? 0;
       if (n >= MAX_RETRIES) {
+        metric(`result=exhausted attempts=${n + 1}`);
         log(`transient error on ${agent.id} persisted after ${n} retries: ${message}`);
         return;
       }
       retries.set(agent.id, n + 1);
-      const delay = deps.retryBaseMs * 2 ** n;
+      const delay = Math.min(30_000, deps.retryBaseMs * 2 ** n);
+      metric(`result=retry attempt=${n + 2} delayMs=${delay}`);
       log(`transient error on ${agent.id}; retry ${n + 1}/${MAX_RETRIES} in ${delay}ms`);
       let done!: () => void;
-      digestRetryPending.set(agent.id, new Promise<void>((resolve) => (done = resolve)));
-      later(() => {
-        paseo.agents
-          .ref(agent.id)
-          .send("The previous turn failed on a transient network error. Please continue where you left off.")
-          .catch((e: unknown) => log(`retry send failed: ${e}`))
-          .finally(() => {
-            digestRetryPending.delete(agent.id);
-            done();
-          });
+      const pending = new Promise<void>((resolve) => (done = resolve));
+      digestRetryPending.set(agent.id, pending);
+      later(async () => {
+        try {
+          if (rateLimited) {
+            const current = await snap(paseo, agent.id);
+            if (!current || current.archivedAt || isWorkerBusy(current) || current.provider !== agent.provider ||
+                current.model !== agent.model || retries.get(agent.id) !== n + 1 || lifetime.signal.aborted) {
+              return metric("result=skipped reason=agent-changed");
+            }
+          }
+          await paseo.agents.ref(agent.id).send(rateLimited
+            ? "The provider temporarily rate-limited the previous turn. Please continue where you left off."
+            : "The previous turn failed on a transient network error. Please continue where you left off.");
+        } catch (e) {
+          metric("result=send-failed");
+          log(`retry send failed: ${e}`);
+        } finally {
+          if (digestRetryPending.get(agent.id) === pending) digestRetryPending.delete(agent.id);
+          done();
+        }
       }, delay);
     }
 
     // ---- Hook 3: event-driven lead wakeups ---------------------------------
 
     /** B11a: never throws; an unreadable registry counts as awake so a config fault never silences a Squad. */
-    const teamAsleep = (team: string): boolean => {
+    const teamAsleep = (team: string, lane?: string): boolean => {
       try {
-        return deps.teamAsleep ? deps.teamAsleep(team) : isTeamAsleep(String(team ?? ""), readTeamsConfig(REPO_ROOT));
+        return deps.teamAsleep ? deps.teamAsleep(team) : isWorkWakeBlocked({ project: team, lane }, { rootDir: REPO_ROOT, homeDir: baseDir() });
       } catch {
         return false;
       }
@@ -4924,7 +4987,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       // idea-450: a duplicate [done] line (a digest re-running `vs log done`) must not wake the lead a second time.
       if (entry.type === "done" && duplicateDoneRelay(entry)) return;
       // B11a: an asleep Squad's lead is not woken by agent log lines; the owner's own `you` lines still wake it.
-      if (!isOwnerWake(entry) && teamAsleep(team)) return;
+      if (!isOwnerWake(entry) && teamAsleep(team, entry.lane)) return;
       queueWake(team, entry);
     }
 
@@ -5195,7 +5258,7 @@ ${detail}` : text, refs: [d.setId] };
         refs: agent.id ? [String(agent.id)] : [],
       });
       // B11a: an asleep Squad's lead is not woken by a former lead's children finishing.
-      if (teamAsleep(where.team)) return;
+      if (teamAsleep(where.team, where.lane)) return;
       queueWake(where.team, {
         ts: new Date().toISOString(),
         agent: String(agent.id ?? "former-lead"),
@@ -5535,7 +5598,7 @@ ${detail}` : text, refs: [d.setId] };
       for (const { team, lane, entries: queued } of byKey.values()) {
         try {
           // B11a: events buffered before the Squad went to sleep no longer wake its lead; owner lines still do.
-          const entries = teamAsleep(team) ? queued.filter(isOwnerWake) : queued;
+          const entries = teamAsleep(team, lane) ? queued.filter(isOwnerWake) : queued;
           if (!entries.length) continue;
           const lead = await findLead(paseo, team, lane);
           if (!lead) continue;
@@ -5695,7 +5758,7 @@ ${detail}` : text, refs: [d.setId] };
         // B11a: the Squad went to sleep while these waited. Non-owner events are dropped; a watch ping is dropped WITHOUT
         // markAttempted, so the watch engine (which holds asleep Squads) re-offers it after the wake.
         const sleepTeam = teamOf(liveLead.labels, liveLead.cwd)?.team;
-        if (sleepTeam && teamAsleep(sleepTeam)) {
+        if (sleepTeam && teamAsleep(sleepTeam, liveLead.labels?.lane)) {
           const held = pendingWake.get(leadId) ?? [];
           const owner = held.filter(isOwnerWake);
           if (owner.length !== held.length) {

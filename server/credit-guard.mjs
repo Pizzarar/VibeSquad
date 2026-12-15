@@ -5,12 +5,25 @@
 // server restarts never re-fire an already-raised alert.
 import fs from "node:fs";
 import path from "node:path";
-import { appendVsLogEntry } from "./brainstorm.mjs";
 import { capKin, normalizeProviderFamily, readLiveCapDoc, resolveCappedProvidersPath } from "./provider-failover.mjs";
 import { PROVIDERS, customProviders, familyLabel } from "./provider-registry.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 import { CREDIT_POLL_INTERVAL_MS, CreditStore, createCreditPoller } from "../runner/limits.mjs";
+
+// Scheduler counters are cumulative. A prepaid provider balance is separate
+// from the owner's per-work, project and studio budgets.
+export const SPEND_DIMENSIONS = Object.freeze({ units: "maxUnits", tokens: "maxTokens", usd: "maxUsd", minutes: "maxMinutes" });
+function reached(spend, limit) {
+  return Object.entries(SPEND_DIMENSIONS).some(([k, max]) => limit?.[max] != null && (spend?.[k] ?? 0) >= limit[max]);
+}
+
+export function studioSpendCapReached(state, config, project, w, promise) {
+  const p = state.projects[project?.toLowerCase()];
+  return reached(state.spend, config.spendingLimit) || reached(state.spend, { maxUsd: config.spendCapUsd }) ||
+    reached(p?.spend, config.projectSpendingLimit) || reached(p?.spend, { maxUsd: config.projectSpendCapUsd }) ||
+    reached(p?.spend, p?.spendingLimit) || reached(w?.spend, w?.spendingLimit) || reached(w?.spend, promise?.spendingLimit);
+}
 
 export const DEFAULT_CREDIT_THRESHOLD_USD = 10;
 export const CREDIT_GUARD_TEAM = "vibesquad";
@@ -151,8 +164,8 @@ export async function evaluateCreditAlerts({
   readCaps,
   thresholdUsd = DEFAULT_CREDIT_THRESHOLD_USD,
   now = Date.now,
-  log = ({ text, summary, decides, do: leanDo, alt, kind }) =>
-    appendVsLogEntry({
+  log = async ({ text, summary, decides, do: leanDo, alt, kind }) =>
+    (await import("./brainstorm.mjs")).appendVsLogEntry({
       teamId: CREDIT_GUARD_TEAM,
       laneId: CREDIT_GUARD_LANE,
       agent: "vibesquad-server",

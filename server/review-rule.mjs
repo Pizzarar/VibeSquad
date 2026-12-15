@@ -16,6 +16,10 @@
 import { roleRungs } from "./headroom-spill.mjs";
 import { DEFAULT_TIER_LADDER, TIER_PROVIDER_CHAINS, familyOfProviderModel, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, modelLineOf, routesOfFamily } from "./provider-registry.mjs";
 
+// Writer roles require a linked checkout. Planner also produces reviewable work.
+export const WRITER_ROLES = Object.freeze(new Set(["implement", "work-order", "art-painter"]));
+export const REVIEWABLE_ROLES = new Set([...WRITER_ROLES, "planner"]);
+
 /** The Review chain: route families in hop order (registry ROLE_PROVIDER_CHAINS.review). */
 export const REVIEW_CHAIN = ROLE_PROVIDER_CHAINS.review;
 

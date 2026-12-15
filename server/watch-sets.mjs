@@ -969,9 +969,9 @@ export function createWatchEngine({
   asleep = () => false,
 } = {}) {
   const file = watchesPath({ home });
-  const isAsleep = (team) => {
+  const isAsleep = (team, lane) => {
     try {
-      return Boolean(team) && Boolean(asleep(team));
+      return Boolean(team) && Boolean(asleep(team, lane));
     } catch {
       return false;
     }
@@ -1368,7 +1368,7 @@ export function createWatchEngine({
     if (!nudge) return;
     const due = openSets().flatMap((s) => s.items.filter((i) => i.nudgeDueAt && !i.nudgeSentAt).map((i) => ({ set: s, item: i })));
     for (const { set, item } of due) {
-      if (isAsleep(set.team)) continue; // B11a: unclaimed, so the nudge still goes after a wake
+      if (isAsleep(set.team, set.lane)) continue; // B11a: unclaimed, so the nudge still goes after a wake
       let claimed = false;
       try {
         await mutate((doc) => {
@@ -1401,7 +1401,7 @@ export function createWatchEngine({
       // idea-572: nothing unsent = nothing to offer. Checked BEFORE isAsleep: that reads the teams registry (stat + path
       // resolution) and ran for every open set every tick (567 sets on 11-22: 31 stalls / 0.5-1.9s of CPU each).
       if (!(set.pings ?? []).some((p) => !p.attemptedAt)) continue;
-      if (isAsleep(set.team)) continue; // B11a: held, not attempted; delivered on the first tick after a wake
+      if (isAsleep(set.team, set.lane)) continue; // B11a: held, not attempted; delivered on the first tick after a wake
       for (const ping of set.pings ?? []) {
         if (ping.attemptedAt) continue;
         const key = pingKeyOf(set, ping);

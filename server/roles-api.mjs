@@ -14,6 +14,7 @@ import { ROUTE_POOLS } from "./provider-registry.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { readCappedProviders } from "./provider-failover.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
+import { reviewableWriterFamilies } from "./review-eligibility.mjs";
 import { quotaSnapshot, disabledRoutes } from "./spawn-route.mjs";
 import { getProfilesPath, loadProfiles, normalizeProfile, profilesFileBody } from "./profiles.mjs";
 import { buildRolesFromProfiles, loadRoles, migrateProfilesFile, normalizeRole, normalizeRoles, roleKeyOf } from "./profiles-v2.mjs";
@@ -97,6 +98,7 @@ export function getRolesState({ profilesPath, ladderPath, usage } = {}) {
   const loaded = loadRoles(profilesPath);
   const quota = quotaRouteState(usage, profilesPath);
   const disabled = disabledRoutes(profilesPath);
+  const ladder = loadTierLadder(ladderPath);
   const roles = Object.fromEntries(Object.entries(loaded.roles).map(([key, role]) =>
     [key, { ...role, providers: role.providers.filter(p => !disabled.has(p)) }]));
   return {
@@ -105,7 +107,8 @@ export function getRolesState({ profilesPath, ladderPath, usage } = {}) {
     schemaVersion: loaded.schemaVersion,
     roles,
     hiddenRoles: Object.keys(loaded.roles).filter((k) => isHiddenRole(k, loaded.roles)),
-    ladder: loadTierLadder(ladderPath),
+    ladder,
+    reviewableWriters: reviewableWriterFamilies({ profilesPath, roles: loaded.roles, ladder, caps: quota.capped }),
     ladderDefaults: JSON.parse(JSON.stringify(DEFAULT_TIER_LADDER)),
     tiers: [...TIERS],
     efforts: [...EFFORT_VALUES],

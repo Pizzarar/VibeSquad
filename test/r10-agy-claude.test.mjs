@@ -23,8 +23,7 @@ import {
   setProviderCapped,
 } from "../server/provider-failover.mjs";
 import { clearUsageCache, getUsage } from "../server/providers-catalog.mjs";
-import { saveRoles } from "../server/roles-api.mjs";
-import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
+import { resolveRoute } from "../server/role-route.mjs";
 import { isForeignModel } from "../server/route-override.mjs";
 import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { deriveWfArm } from "../server/wf-label.mjs";
@@ -55,7 +54,7 @@ const limitRow = (provider, usedPct, { window = "5h", ageMs = 2 * MIN, resetInMs
   checkedAt: iso(NOW - (checkedAgeMs ?? ageMs)),
 });
 
-function withEnv(fn, profiles = USER_PROFILES) {
+function withEnv(fn, profiles = USER_PROFILES, roles) {
   return async () => {
     const dir = mkdtempSync(join(tmpdir(), "vs-r10-"));
     const vsHome = join(dir, ".vibesquad");
@@ -67,7 +66,7 @@ function withEnv(fn, profiles = USER_PROFILES) {
       "utf8",
     );
     const profilesPath = join(vsHome, "profiles.json");
-    writeFileSync(profilesPath, JSON.stringify({ profiles }), "utf8");
+    writeFileSync(profilesPath, JSON.stringify(roles ? { schemaVersion: 2, profiles, roles } : { profiles }), "utf8");
     const cappedProvidersPath = join(vsHome, "capped-providers.json");
     const prev = Object.fromEntries(ENV_KEYS.map((k) => [k, process.env[k]]));
     process.env.VIBESQUAD_HOME = vsHome;
@@ -117,12 +116,6 @@ const landed = (out) => ({
   modeId: out.config.modeId,
 });
 
-// Keep an independent Review route available under W1. Restrict just
-// Implement to the direct + hosted ladder instead of capping every other family.
-function isolateWriterLadder() {
-  saveRoles({ implement: { ...ROLE_TABLE.implement, providers: [C] } }, process.env.VIBESQUAD_PROFILES_PATH);
-}
-
 // Case 1: below soft (<70%), the Sonnet arm and the Tier A fallback with the regular top rungs capped use agy-claude.
 // At 84% (<85% hard, >=70% soft), hard overQuota is still false (85% hard line unchanged), while non-interruptible spawns prefer claude under soft.
 test(
@@ -132,8 +125,7 @@ test(
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u84).overQuota, false, "hard line stays at 85%");
     const u = usageFromLimits([limitRow("antigravity-cli/claude-gpt", 69)], { now: NOW });
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u).overQuota, false);
-    isolateWriterLadder();
-    const h = harness({ usageProviders: u });
+    const h = harness({ usageProviders: u, cappedProviders: { [A]: { capped: true } } });
     try {
       const normal = await h.spawn({ provider: C }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
       assert.deepEqual(landed(normal), { provider: A, model: AGY_CLAUDE_MID_MODEL, effort: "medium", modeId: "accept-edits" });
@@ -145,7 +137,7 @@ test(
     } finally {
       h.stop?.();
     }
-  }),
+  }, USER_PROFILES, { implement: { providers: ["opencode-go", C, A] } }),
 );
 
 // Case 2: pool >=85% (including exact boundary 85) -> direct claude with why=failover and family=claude.
@@ -417,8 +409,7 @@ test(
     assert.equal(pickModel("claude-opus-5-5", advertised), "claude-opus-5-5-medium");
     assert.equal(pickModel(AGY_CLAUDE_TOP_MODEL, advertised), "claude-opus-5-5-high");
 
-    isolateWriterLadder();
-    const h = harness();
+    const h = harness({ cappedProviders: { [A]: { capped: true } } });
     let routed;
     try {
       routed = await h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) });
@@ -457,7 +448,7 @@ test(
     assert.ok(setModel, "session/set_model must be sent");
     assert.equal(setModel.params.modelId, "claude-opus-5-5-high");
     runner.kill(id);
-  }),
+  }, USER_PROFILES, { implement: { providers: ["opencode-go", C, A] } }),
 );
 
 // Case 11: cheap/mechanical stays direct Haiku (never agy-claude, which has no cheap rung).
@@ -474,16 +465,14 @@ test(
     assert.equal(r.model, "claude-haiku-5-5");
     assert.ok(!r.walk.includes(AGY_CLAUDE_FAMILY));
 
-    isolateWriterLadder();
+    // The same caps leave Haiku without an independent mechanical reviewer.
     const h = harness({
+      cappedProviders: { [A]: { capped: true }, "opencode-go": { capped: true } },
       usageProviders: usageFromLimits([limitRow("antigravity-cli/claude-gpt", 0)], { now: NOW }),
     });
     try {
-      const out = await h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes: "mechanical" }) });
-      assert.equal(out.config.provider, C);
-      assert.equal(out.config.model, "claude-haiku-5-5");
-      assert.equal(out.config.thinkingOptionId, "low");
-      assert.doesNotMatch(out.labels[ROUTE_LABEL], /family=agy-claude/);
+      await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes: "mechanical" }) }),
+        { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "claude" });
     } finally {
       h.stop?.();
     }

@@ -6,7 +6,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { findAuditLane, isTeamAsleep, readTeamsConfig } from "./identity.mjs";
+import { isWorkWakeBlocked } from "./studio-scheduler.mjs";
+import { findAuditLane, readTeamsConfig } from "./identity.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL, ROLE_TABLE } from "./role-route.mjs";
 import crypto from "node:crypto";
@@ -287,7 +288,7 @@ export function createSchedulesStore({ home = vsHome(), backend = null, now = ()
       // run-on-create are the owner's own action and still go through.
       if (trigger === "schedule") {
         const team = await targetTeam(s);
-        if (team && isTeamAsleep(team, teamsConfig())) {
+        if (team && isWorkWakeBlocked({ project: team, lane: s.lane }, { homeDir: home, teamsConfig: teamsConfig() })) {
           const fresh = load();
           const cur = fresh.find((x) => x.id === id);
           if (cur) {

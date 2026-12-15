@@ -31,6 +31,7 @@ export interface InboxCard {
   relatedReason?: string | null;
   mergedFromIds?: string[];      // if lead merged multiple cards into one feature card
   status: InboxStatus;
+  parkedAt?: string;
   topicAgentId?: string | null;  // for P3 topic brainstorms
   topicTitle?: string | null;
   topicOpenedAt?: string | null;
