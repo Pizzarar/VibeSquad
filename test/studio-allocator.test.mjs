@@ -122,7 +122,7 @@ test("Explore evidence releases before reaction, keeps evidence immutable and fr
 
 test("real proposal artifact authorization, stale revision on spawn and allocation", async () => {
   const opts = setup();
-  const owner = { kind: "owner", id: "aub" };
+  const owner = { kind: "owner", id: "owner-1" };
   const promise = { kind: "deliver", direction: "ship", accountableLead: "art",
     acceptanceScene: "preview", completionCondition: "approved", spendingLimit: { maxUsd: 2 } };
   const edit = title => upsertProposal("a", "art", { title, id: "p", promise }, owner, opts.rootDir, opts.baseDir);
@@ -144,7 +144,7 @@ test("real proposal artifact authorization, stale revision on spawn and allocati
 
 test("live Explore promise enforces kind, deadline priority and token limit", async () => {
   const opts = setup();
-  const owner = { kind: "owner", id: "aub" };
+  const owner = { kind: "owner", id: "owner-1" };
   const promise = { kind: "explore", curiosity: "palette", experiment: "compare two swatches",
     deadlineAt: "2026-12-14T01:00:00Z", spendingLimit: { maxTokens: 10 } };
   await upsertProposal("a", "art", { title: "color", id: "p", promise }, owner, opts.rootDir, opts.baseDir);
