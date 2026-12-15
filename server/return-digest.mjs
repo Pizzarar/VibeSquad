@@ -1,0 +1,130 @@
+import { join } from "node:path";
+import { collectOpenDecisions, readSquadLog } from "./decisions.mjs";
+import { listEvidence } from "./evidence.mjs";
+import { listJudgments } from "./judgments.mjs";
+import { PLAN_PATH_RE, planPathInText } from "./plan-log.mjs";
+import { getJudgingSession, isValidProjectSlug, listVersions } from "./playable-versions.mjs";
+import { probeProject } from "./storybook/api.mjs";
+import { readSchedulerState } from "./studio-scheduler.mjs";
+import { directionOf, isTeamAsleep, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
+
+const DAY_MS = 24 * 60 * 60_000;
+const ISO_TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/i;
+const timeOf = value => typeof value === "number" ? value : Date.parse(value);
+
+function webUrl(value) {
+  if (typeof value !== "string") return null;
+  try {
+    const url = new URL(value);
+    return ["https:", "http:"].includes(url.protocol) && !url.username && !url.password ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
+async function playableResults(team, since, options, teams) {
+  const project = team.id;
+  const versions = listVersions(project, options).filter(version => timeOf(version.createdAt) > since);
+  if (versions.length) {
+    const session = getJudgingSession(project, options);
+    const reviewVersion = session.pinnedVersionId ?? session.lastPlayedVersionId;
+    const evidence = listEvidence(project, {}, options);
+    const judgments = listJudgments(project, {}, options);
+    return versions.map(version => {
+      const records = evidence.filter(record => record.versionId === version.versionId);
+      const verdicts = judgments.filter(judgment => judgment.versionId === version.versionId);
+      return {
+        kind: "version", versionId: version.versionId, label: version.label || version.versionId,
+        status: version.status, createdAt: version.createdAt,
+        href: version.status === "ready" ? webUrl(version.meta?.playtestUrl) ??
+          records.filter(record => record.kind === "playable" && record.status === "active")
+            .map(record => webUrl(record.uri)).find(Boolean) ?? null : null,
+        reviewPosition: version.versionId === reviewVersion ? session.reviewPosition : null,
+        contextRefs: version.versionId === reviewVersion ? session.contextRefs : [],
+        evidence: records,
+        verdicts,
+        rejectHistory: verdicts.filter(judgment => judgment.kind === "reject"),
+      };
+    });
+  }
+
+  const links = [];
+  const playtest = webUrl(team.playtestUrl);
+  if (playtest) links.push({ kind: "playtest", label: "Playtest", href: playtest });
+  try {
+    if (await probeProject(project, { rootDir: options.rootDir, teams })) {
+      links.push({ kind: "storybook", label: "Storybook", href: `/?sb=${encodeURIComponent(project)}` });
+    }
+  } catch (error) {
+    if (error.status !== 404) throw error;
+  }
+  return links;
+}
+
+function meaningfulChanges(entries, since) {
+  const groups = new Map();
+  for (const entry of entries) {
+    if (!(timeOf(entry.ts) > since) || typeof entry.text !== "string") continue;
+    const text = entry.text.trim();
+    if (!text) continue;
+    const merge = entry.type === "merge" || (["done", "decision", "metric"].includes(entry.type) &&
+      /^(?:(?:PASS|\[merge\])[:\s]+)?(?:merge[ds]?\b|merged\b)/i.test(text));
+    const pass = entry.type === "done" && (entry.pass === true || /\bPASS\b/.test(text));
+    if (!merge && !pass) continue;
+    const plan = PLAN_PATH_RE.test(entry.plan ?? "") ? entry.plan :
+      planPathInText(text) || (Array.isArray(entry.refs) && entry.refs.map(planPathInText).find(Boolean)) || null;
+    const key = plan?.toLowerCase() ?? null;
+    if (!groups.has(key)) groups.set(key, { plan, entries: [] });
+    groups.get(key).entries.push({
+      kind: merge ? "merge" : "pass", at: new Date(timeOf(entry.ts)).toISOString(), text,
+    });
+  }
+  return [...groups.values()];
+}
+
+export async function buildReturnDigest({ since, project, rootDir, homeDir, backend, now = Date.now() }) {
+  const cutoff = since == null ? now - DAY_MS : ISO_TIMESTAMP.test(since) ? Date.parse(since) : NaN;
+  if (!Number.isFinite(cutoff)) throw Object.assign(new Error("Invalid since timestamp"), { status: 400 });
+  if (project != null && !isValidProjectSlug(project)) {
+    throw Object.assign(new Error("Invalid project slug"), { status: 400 });
+  }
+
+  const config = readTeamsConfig(rootDir);
+  const teams = config.teams.filter(team => isValidProjectSlug(team.id));
+  const selected = project == null ? teams : teams.filter(team => team.id.toLowerCase() === project.toLowerCase());
+  if (project != null && selected.length === 0) throw Object.assign(new Error("Unknown project"), { status: 404 });
+  const options = { rootDir, homeDir };
+  const scheduler = readSchedulerState(options);
+  let agents = [];
+  try {
+    agents = await backend.listAgents();
+  } catch (error) {
+    console.warn(`[vibesquad] return digest: agent list failed: ${error?.message ?? error}`);
+  }
+  const decisions = await collectOpenDecisions({ teams, selectedTeams: selected, agents, now, homeDir });
+  const cards = await Promise.all(selected.map(async team => {
+    const id = team.id;
+    const key = id.toLowerCase();
+    const [entries, playable] = await Promise.all([
+      readSquadLog(join(homeDir || vibesquadHome(), "teams", id, "log.jsonl"), cutoff),
+      playableResults(team, cutoff, options, teams),
+    ]);
+    const direction = directionOf(team);
+    const projectState = Object.hasOwn(scheduler.projects, key) ? scheduler.projects[key] : null;
+    const blocked = Object.values(scheduler.work).filter(work =>
+      work.project.toLowerCase() === key && work.state === "blocked").length;
+    const open = decisions.filter(item => item.squad.toLowerCase() === key);
+    return {
+      projectId: id, name: team.name ?? id, playable, changes: meaningfulChanges(entries, cutoff),
+      decisions: { openCount: open.length, recentCount: open.filter(item => item.ts > cutoff).length },
+      status: {
+        posture: direction.priority ?? projectState?.posture ?? team.posture ?? null,
+        asleep: isTeamAsleep(team, config),
+        held: Boolean(direction.hold || projectState?.held),
+        blockedCount: blocked,
+        budgetTracked: false, budget: "not tracked yet", stoppedAtBudget: null,
+      },
+    };
+  }));
+  return { since: new Date(cutoff).toISOString(), generatedAt: new Date(now).toISOString(), projects: cards };
+}

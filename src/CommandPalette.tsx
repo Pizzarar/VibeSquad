@@ -48,12 +48,12 @@ export type UrlSlot = "overlord" | "riffbot" | "bugs";
 /** U1 (idea-895): the Overview sub-tab; the default Overview tab is omitted from the URL. */
 export type UrlTab = "inbox" | "standup";
 /** D4 (PLAN_DESK_DECISION_DESK): cross-Squad Decision Desk URL key (`?view=decisions`). */
-export type UrlView = "decisions" | "conference";
+export type UrlView = "decisions" | "conference" | "return";
 /** P3 (idea-1000): which role's empty card a lane (or the Bugs slot) shows; only `lead` is written (Brainstorm is the default, omitted). */
 export type UrlRole = "lead";
 /** `lane` (P3): a feature lane's empty card (`?lane=<laneId>`, + `&role=lead` for its Lead card). Lane ids are free-form, so they get
  * their own key instead of sharing the closed `slot` enum (a lane named "bugs" would collide). */
-export type UrlState = { team: string | null; agent: string | null; slot?: UrlSlot | null; lane?: string | null; role?: UrlRole | null; tab?: UrlTab | null; view?: UrlView | null; room?: string | null };
+export type UrlState = { team: string | null; agent: string | null; slot?: UrlSlot | null; lane?: string | null; role?: UrlRole | null; tab?: UrlTab | null; view?: UrlView | null; room?: string | null; decisionProject?: string | null };
 
 /** One screen, one URL: an agent wins over a slot, a slot over a lane card, a lane card over a tab, and ?view=decisions names the
  * Decision Desk. ?role=lead only qualifies ?slot=bugs or ?lane=. Unknown values fall back to null; lane/role appear only when set. */
@@ -67,9 +67,10 @@ export function parseUrlState(search: string): UrlState {
   const rawTab = p.get("tab");
   const tab = !agent && !slot && !lane && (rawTab === "inbox" || rawTab === "standup") ? rawTab : null;
   const rawView = p.get("view");
-  const view: UrlView | null = !agent && !slot && !lane && !tab && (rawView === "decisions" || rawView === "conference") ? rawView : null;
+  const view: UrlView | null = !agent && !slot && !lane && !tab && (rawView === "decisions" || rawView === "conference" || rawView === "return") ? rawView : null;
   const room = view === "conference" && p.get("room");
-  return { team: p.get("team") || null, agent, slot, ...(lane ? { lane } : {}), ...(role ? { role } : {}), tab, ...(view ? { view } : {}), ...(room ? { room } : {}) };
+  const decisionProject = view === "decisions" && p.get("decisionProject");
+  return { team: p.get("team") || null, agent, slot, ...(lane ? { lane } : {}), ...(role ? { role } : {}), tab, ...(view ? { view } : {}), ...(room ? { room } : {}), ...(decisionProject ? { decisionProject } : {}) };
 }
 
 /** Merges team/agent (+ U1 slot/tab, P3 lane/role, D4 view=decisions) into an existing query string, keeping unrelated params (demo, dock, sb, ...). */
@@ -79,12 +80,16 @@ export function serializeUrlState(state: UrlState & { squadsHome?: boolean }, se
   p.delete("agent");
   p.delete("view");
   p.delete("room");
+  p.delete("decisionProject");
   p.delete("slot");
   p.delete("lane");
   p.delete("role");
   p.delete("tab");
   if (state.view === "decisions") {
     p.set("view", "decisions");
+    if (state.decisionProject) p.set("decisionProject", state.decisionProject);
+  } else if (state.view === "return") {
+    p.set("view", "return");
   } else if (state.view === "conference") {
     if (state.team) p.set("team", state.team);
     p.set("view", "conference");
