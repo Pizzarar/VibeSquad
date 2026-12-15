@@ -1629,12 +1629,11 @@ html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill.boring-crunc
 /* B20a: keep the compact chat direction chip next to the project tabs on narrow workspaces. */
 html[data-vibe="boring"] .boring-main { container: boring-main / inline-size; }
 @container boring-main (max-width: 1100px) {
-  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) { gap: 6px; padding-inline: 12px; }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-topbar-lead { gap: 6px; }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-topbar-actions { gap: 4px; }
-  html[data-vibe="boring"] .boring-topbar .boring-direction-chip { flex-shrink: 0; }
-  html[data-vibe="boring"] .boring-topbar .boring-direction-chip-text { display: none; }
-  html[data-vibe="boring"] .boring-topbar .boring-direction-chip-short { display: inline; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) { gap: 4px; padding-inline: 8px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-topbar-lead { gap: 4px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-topbar-actions { gap: 3px; }
+  html[data-vibe="boring"] .boring-topbar .boring-direction-chip { max-width: 98px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .project-tabs { gap: 3px; }
   html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .project-tabs .boring-switch-pill { padding-inline: 4px; }
   html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-topbar-actions .boring-switch-pill { padding-inline: 5px; }
 }
@@ -2634,14 +2633,14 @@ html[data-vibe="boring"] .boring-overview-actions { position: relative; display:
 html[data-vibe="boring"] .boring-overview-actions .boring-direction-menu { position: static; }
 html[data-vibe="boring"] .boring-direction-chip,
 html[data-vibe="boring"] .boring-direction-summary {
-  min-width: 0;
+  min-width: min-content;
   color: var(--text-1);
   font: 600 12px/16px var(--font-sans, inherit);
   white-space: nowrap;
 }
 html[data-vibe="boring"] .boring-direction-chip {
   flex: 0 1000 auto;
-  max-width: 260px;
+  max-width: 290px;
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -2653,19 +2652,43 @@ html[data-vibe="boring"] .boring-direction-chip {
 }
 html[data-vibe="boring"] .boring-direction-chip:hover { background: var(--surface-3); }
 html[data-vibe="boring"] .boring-direction-chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-html[data-vibe="boring"] .boring-direction-chip-text,
-html[data-vibe="boring"] .boring-direction-chip-short,
-html[data-vibe="boring"] .boring-direction-summary { overflow: hidden; text-overflow: ellipsis; }
-html[data-vibe="boring"] .boring-direction-chip-short { display: none; }
+/* Size from the longest candidate, with the compact candidate as the minimum.
+   Measure unwrapped text even when hidden to choose a whole-label fit. */
+html[data-vibe="boring"] .boring-direction-chip-text {
+  display: grid;
+  position: relative;
+  grid-template: 16px / minmax(min-content, 1fr);
+  overflow: clip;
+  flex: 1 1 auto;
+}
+html[data-vibe="boring"] .boring-direction-chip-text::after {
+  grid-area: 1 / 1;
+  content: attr(data-full-text);
+  visibility: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[data-vibe="boring"] .boring-direction-chip-text > span {
+  position: absolute;
+  inset: 0 auto auto 0;
+  display: block;
+}
+html[data-vibe="boring"] .boring-direction-chip-text > span[hidden] { visibility: hidden; }
+html[data-vibe="boring"] .boring-direction-chip-text > span:first-child {
+  position: static;
+  grid-area: 1 / 1;
+}
+html[data-vibe="boring"] .boring-direction-chip-text > span > span { display: inline-block; }
 html[data-vibe="boring"] .boring-direction-summary {
-  max-width: 350px;
+  flex: 0 1000 auto;
+  max-width: 480px;
   margin-inline-start: 4px;
   padding-inline-start: 12px;
   border-inline-start: 1px solid var(--border-strong);
 }
 
 html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-crumb-seg:first-child:not(:last-child) {
-  min-width: min(4ch, var(--crumb-w, 0px));
+  min-width: min(12ch, var(--crumb-w, 0px));
 }
 html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-crumb-seg:not(:first-child, :last-child) {
   flex-shrink: 0;

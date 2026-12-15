@@ -60,6 +60,28 @@ async function checkContrast(locator) {
   assert.ok(ratios.every(ratio => ratio >= 4.5), `Text contrast: ${ratios.join(", ")}`);
 }
 
+async function checkChip(chip, signalCount) {
+  const result = await chip.locator(".boring-direction-chip-text").evaluate(root => {
+    const width = root.getBoundingClientRect().width;
+    const candidates = [...root.children];
+    const visible = candidates.filter(el => !el.hidden);
+    return {
+      labels: visible.map(el => el.textContent),
+      fits: visible.every(el => el.firstElementChild.getBoundingClientRect().width <= width),
+      longestFit: candidates.filter(el => el.firstElementChild.getBoundingClientRect().width <= width).at(-1)?.textContent,
+    };
+  });
+  assert.equal(result.labels.length, 1);
+  const [text] = result.labels;
+  assert.equal(result.fits, true, `Clipped chip: ${text}`);
+  assert.equal(text, result.longestFit);
+  const [labels, hidden] = text.split(" +");
+  const parts = labels.split(" · ");
+  assert.equal(parts[0], "Held");
+  assert.equal(Number(hidden ?? 0), signalCount - parts.length);
+  return text;
+}
+
 const shotDir = process.env.BOR_B20A_SHOTS;
 async function shot(page, name) {
   if (shotDir) {
@@ -75,7 +97,7 @@ const direction = {
   priority: "push",
   autonomy: "health",
 };
-const expectedSummary = "VibeSquad direction: Held · Priority push · Polish stopped · Frozen 0.4.1 · Autonomy: Health";
+const expectedSummary = "VibeSquad direction: Held · Frozen 0.4.1 · Polish stopped · Priority push · Autonomy: Health";
 const expectedTitle = expectedSummary + " (Held by owner since Dec 14, 2026, 9:00 PM ET)";
 const maintainDirection = { priority: "maintain", autonomy: "explore" };
 const [project] = TEAMS_REGISTRY.teams;
@@ -122,28 +144,38 @@ for (const theme of ["dark", "light"]) {
               await page.getByTestId("boring-chat-column").waitFor();
             };
             const shotLabel = access === "owner" && width === 1920 ? theme : `${theme}-${access}-${width}`;
+            const crumbs = header.getByTestId("boring-breadcrumb");
+            const projectCrumb = crumbs.getByTestId("boring-crumb-project");
+            const laneCrumb = crumbs.getByTestId("boring-crumb-lane");
+            const checkCrumb = async crumb => assert.ok(await crumb.evaluate(el => el.scrollWidth <= el.clientWidth + 1), `Clipped crumb: ${await crumb.textContent()}`);
 
             await openProject("vibesquad");
             await chip.waitFor();
             assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
-            assert.equal(await chip.textContent(), expectedSummary);
+            assert.equal(await chip.getAttribute("aria-label"), expectedTitle);
             assert.equal(await chip.getAttribute("title"), expectedTitle);
             assert.equal(await chip.evaluate(el => el.tagName), "SPAN");
-            await checkHeader(header, topItems, ".boring-direction-summary, .boring-breadcrumb");
+            await checkHeader(header, topItems, ".boring-breadcrumb");
+            await checkCrumb(projectCrumb);
+            const overviewText = await checkChip(chip, 5);
             await checkHeader(overview.locator(".boring-overview-bar"), ".boring-overview-tabs > button, .boring-overview-actions button");
-            if (width === 1920 && access === "owner") await shot(page, `${shotLabel}-overview-closed`);
+            await shot(page, `${shotLabel}-overview-closed`);
 
             await trigger.press("Enter");
             const menu = overview.getByRole("dialog", { name: "Project direction" });
-            await menu.getByText("Release scope frozen · 0.4.1", { exact: true }).waitFor();
             assert.equal(await trigger.getAttribute("aria-haspopup"), "dialog");
             assert.equal(await trigger.getAttribute("aria-controls"), await menu.getAttribute("id"));
-            assert.equal(await menu.getByLabel("Stop polish").isChecked(), true);
             if (access === "owner") {
+              await menu.getByText("Release scope frozen · 0.4.1", { exact: true }).waitFor();
+              assert.equal(await menu.getByLabel("Stop polish").isChecked(), true);
               for (const name of ["Push", "Health", "Release hold"]) {
                 await menu.getByRole("button", { name, exact: true, pressed: true }).waitFor();
               }
             } else {
+              for (const label of ["Held by owner since Dec 14, 2026, 9:00 PM ET", "Polish stopped", "Frozen 0.4.1"]) {
+                await menu.getByText(label, { exact: true }).waitFor();
+              }
+              assert.equal(await menu.locator("button, input, textarea").count(), 0);
               assert.match(await trigger.textContent(), /Owner only/);
               assert.equal(await menu.getByRole("status").textContent(), "Only the owner can change direction.");
               const current = menu.locator(".boring-direction-current");
@@ -155,7 +187,7 @@ for (const theme of ["dark", "light"]) {
             const box = await menu.boundingBox();
             assert.ok(box.x >= 0 && box.x + box.width <= width && box.y + box.height <= height);
             assert.equal(await menu.evaluate(el => document.elementFromPoint(el.getBoundingClientRect().x + 4, el.getBoundingClientRect().y + 4) === el), true);
-            if (width === 1920 || access === "read-only") await shot(page, `${shotLabel}-overview-open`);
+            await shot(page, `${shotLabel}-overview-open`);
             await page.keyboard.press("Escape");
             await menu.waitFor({ state: "detached" });
             assert.equal(await trigger.evaluate(el => document.activeElement === el), true);
@@ -170,21 +202,30 @@ for (const theme of ["dark", "light"]) {
             const chatHeight = (await header.boundingBox()).height;
             await checkContrast(button);
             await checkHeader(header, topItems, ".boring-topbar-switcher, .boring-breadcrumb");
-            const crumbs = header.getByTestId("boring-breadcrumb");
-            const laneCrumb = crumbs.getByTestId("boring-crumb-lane");
             assert.equal(await laneCrumb.textContent(), await lane.locator(".boring-row-label").textContent());
-            assert.ok(await laneCrumb.evaluate(el => el.scrollWidth <= el.clientWidth + 1), "UI Bois crumb must be fully visible");
+            await checkCrumb(projectCrumb);
+            await checkCrumb(laneCrumb);
+            const chatText = await checkChip(chip, 5);
             await checkHeader(crumbs, ".boring-crumb-sep, .boring-crumb-btn, .boring-crumb-cur", ".boring-crumb-btn");
-            t.diagnostic(`${width}×${height}: ${chatHeight}px header, lane crumb "${await laneCrumb.textContent()}"`);
+            t.diagnostic(`${width}×${height}: chat "${chatText}", Overview "${overviewText}"`);
             await shot(page, `${shotLabel}-chat`);
 
             await button.click();
             await trigger.waitFor();
-            assert.equal(await chip.textContent(), expectedSummary);
+            assert.equal(await chip.getAttribute("aria-label"), expectedTitle);
             assert.deepEqual(writes, []);
             const directions = await page.evaluate(() => JSON.parse(localStorage.getItem("vibesquad.teams"))
               .teams.map(({ id, direction }) => [id, direction]));
             assert.deepEqual(directions, [["vibesquad", direction], ["efi", maintainDirection]]);
+
+            activeRegistry = { ...registry, teams: [{ ...project, direction: { hold: direction.hold } }, registry.teams[1]] };
+            await page.reload();
+            await openProject("vibesquad");
+            await chip.waitFor();
+            assert.equal(await checkChip(chip, 1), "Held");
+            await openChat();
+            assert.equal(await checkChip(chip, 1), "Held");
+            t.diagnostic(`${width}×${height} hold-only: chat "Held", Overview "Held"`);
 
             activeRegistry = { ...registry, teams: [{ ...project, direction: maintainDirection }, registry.teams[1]] };
             await page.reload();

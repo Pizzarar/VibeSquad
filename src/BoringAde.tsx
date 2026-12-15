@@ -23,7 +23,7 @@ import { formatTimestamp, setPref } from "./prefs";
 import { runCheckin } from "./railCheckin";
 import { skyZonesFor } from "./skyZonesLogic";
 import { saveTeamDirection, UNASSIGNED, type FolderDef, type Member, type TeamDirection, type TeamView } from "./teams";
-import { BoringDirectionMenu } from "./BoringDirectionMenu";
+import { BoringDirectionMenu, directionHoldLabel } from "./BoringDirectionMenu";
 import { filterAwakeViews, folderSlug, isViewAsleep, partitionViews, migrateLastFolder, patchTeamsFolder, setLastFolder, type FolderOp } from "./boringFolders";
 import { TeamFeed } from "./TeamFeed";
 import type { PinHandler } from "./PinGrid";
@@ -51,10 +51,39 @@ type Role = "brainstorm" | "lead";
 type Mode = "chat" | "project" | "usage" | "decisions";
 type OverviewTab = "overview" | "inbox" | "feed";
 
-const directionHoldTime = new Intl.DateTimeFormat("en-US", {
-  timeZone: "America/New_York", month: "short", day: "numeric", year: "numeric",
-  hour: "numeric", minute: "2-digit",
-});
+function DirectionChipText({ items, first }: { items: string[]; first: string }) {
+  const textRef = useRef<HTMLSpanElement>(null);
+  const [shown, setShown] = useState(0);
+  const variants = items.map((_, i) => {
+    const remaining = items.length - i - 1;
+    return items.slice(0, i + 1).join(" · ") + (remaining ? ` +${remaining}` : "");
+  });
+  if (first !== items[0]) variants.unshift(first + (items.length > 1 ? ` +${items.length - 1}` : ""));
+  const variantKey = JSON.stringify(variants);
+
+  useLayoutEffect(() => {
+    const text = textRef.current;
+    if (!text) return;
+    const candidates = [...text.querySelectorAll(":scope > span > span")];
+    const fit = () => {
+      const width = text.getBoundingClientRect().width;
+      setShown(Math.max(0, candidates.map(candidate => candidate.getBoundingClientRect().width <= width).lastIndexOf(true)));
+    };
+    fit();
+    const observer = new ResizeObserver(fit);
+    observer.observe(text);
+    candidates.forEach(candidate => observer.observe(candidate));
+    return () => observer.disconnect();
+  }, [variantKey]);
+
+  return (
+    <span className="boring-direction-chip-text" ref={textRef} aria-hidden="true" data-full-text={variants.at(-1)}>
+      {variants.map((variant, index) => (
+        <span key={variant} hidden={index !== shown}><span>{variant}</span></span>
+      ))}
+    </span>
+  );
+}
 
 function DirectionChip({ project, direction, onOpenOverview }: {
   project: string;
@@ -64,31 +93,28 @@ function DirectionChip({ project, direction, onOpenOverview }: {
   const { hold, priority, polishStopped, releaseFreeze, autonomy } = direction ?? {};
   const items = [
     hold && "Held",
+    releaseFreeze && (releaseFreeze.release ? `Frozen ${releaseFreeze.release}` : "Frozen"),
+    polishStopped && "Polish stopped",
     priority === "push" && "Priority push",
     priority === "park" && "Priority park",
-    polishStopped && "Polish stopped",
-    releaseFreeze && (releaseFreeze.release ? `Frozen ${releaseFreeze.release}` : "Frozen"),
     autonomy === "health" && "Autonomy: Health",
     autonomy === "leave" && "Autonomy: Leave",
-  ].filter(Boolean);
+  ].filter((item): item is string => typeof item === "string");
   if (!items.length) return null;
 
   const label = `${project} direction: ${items.join(" · ")}`;
-  const holdTime = hold?.at ? Date.parse(hold.at) : NaN;
-  const holdDetails = hold
-    ? [hold.by && `by ${hold.by}`, Number.isFinite(holdTime) && `since ${directionHoldTime.format(holdTime)} ET`].filter(Boolean)
-    : [];
-  const title = holdDetails.length ? `${label} (Held ${holdDetails.join(" ")})` : label;
+  const title = hold ? `${label} (${directionHoldLabel(hold)})` : label;
+  const first = !hold && releaseFreeze ? "Frozen" : items[0];
+  const text = <DirectionChipText items={items} first={first} />;
 
   return onOpenOverview ? (
     <button type="button" className="boring-direction-chip" data-testid="boring-direction-chip"
       onClick={onOpenOverview} title={title} aria-label={`${title}. Open project Overview`}>
-      <span className="boring-direction-chip-text" aria-hidden="true">{label}</span>
-      <span className="boring-direction-chip-short" aria-hidden="true">Direction · {items.length}</span>
+      {text}
       <span aria-hidden="true">›</span>
     </button>
   ) : (
-    <span className="boring-direction-summary" data-testid="boring-direction-chip" title={title}>{label}</span>
+    <span className="boring-direction-summary" data-testid="boring-direction-chip" role="group" aria-label={title} title={title}>{text}</span>
   );
 }
 

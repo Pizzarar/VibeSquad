@@ -85,8 +85,9 @@ for (const theme of ["dark", "light"]) {
       await page.reload();
       await trigger.click();
       await menu.getByText("Only the owner can change direction.").waitFor();
-      assert.ok(await menu.getByLabel("Stop polish").isDisabled());
-      assert.ok(await menu.getByRole("button", { name: "Freeze release scope" }).isDisabled());
+      await menu.getByText("Polish stopped", { exact: true }).waitFor();
+      await menu.getByText("Release scope open", { exact: true }).waitFor();
+      assert.equal(await menu.locator("button, input, textarea").count(), 0);
     });
   });
 }

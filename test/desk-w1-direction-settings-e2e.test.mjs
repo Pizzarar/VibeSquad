@@ -85,7 +85,8 @@ for (const theme of ["dark", "light"]) {
       await menu.getByText("Only the owner can change direction.").waitFor();
       assert.deepEqual(await menu.locator(".boring-direction-current").allTextContents(), ["Push", "Build"]);
       assert.equal(await button("Park").count(), 0);
-      assert.ok(await button("Hold here").isDisabled());
+      await menu.getByText("No hold", { exact: true }).waitFor();
+      assert.equal(await button("Hold here").count(), 0);
       assert.deepEqual(writes, [endpoint, endpoint, endpoint, endpoint]);
     });
   });
