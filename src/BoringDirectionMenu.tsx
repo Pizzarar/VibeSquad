@@ -34,6 +34,26 @@ export function directionPaletteActions(
   ] as const;
 }
 
+function DirectionOptions<T extends string>({ label, options, value, disabled, onSelect }: {
+  label: string;
+  options: readonly T[];
+  value?: T;
+  disabled: boolean;
+  onSelect: (next: T) => void;
+}) {
+  return (
+    <fieldset className="boring-direction-options" disabled={disabled}>
+      <legend>{label}</legend>
+      {options.map(option => (
+        <button key={option} type="button" aria-pressed={value === option}
+          onClick={() => { if (value !== option) onSelect(option); }}>
+          {option[0].toUpperCase() + option.slice(1)}
+        </button>
+      ))}
+    </fieldset>
+  );
+}
+
 export function BoringDirectionMenu({ squadId, direction, ownerCanEdit, onChange }: Props) {
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -55,6 +75,7 @@ export function BoringDirectionMenu({ squadId, direction, ownerCanEdit, onChange
   }, [open]);
 
   async function save(action: () => void | Promise<void>) {
+    if (!ownerCanEdit || busy) return;
     setBusy(true);
     setError("");
     try {
@@ -76,11 +97,24 @@ export function BoringDirectionMenu({ squadId, direction, ownerCanEdit, onChange
     }}>
       {direction?.polishStopped && <span className="boring-direction-badge">Polish stopped</span>}
       {freeze && <span className="boring-direction-badge" title={freeze.release}>Release frozen{freeze.release && ` · ${freeze.release}`}</span>}
+      {direction?.hold && <span className="boring-direction-badge">Held</span>}
       <button type="button" ref={trigger} className="boring-direction-btn" data-testid="boring-direction-menu-btn"
         aria-expanded={open} onClick={() => setOpen(!open)}>Direction <span aria-hidden>▾</span></button>
       {open && (
         <div className="boring-direction-popover" data-testid="boring-direction-popover">
           {!ownerCanEdit && <span>Only the owner can change direction.</span>}
+          <DirectionOptions label="Priority" options={["push", "maintain", "park"] as const}
+            value={direction?.priority} disabled={!ownerCanEdit || busy}
+            onSelect={priority => void save(() => onChange({ ...direction, priority }))} />
+          <DirectionOptions label="Autonomy" options={["explore", "build", "health", "leave"] as const}
+            value={direction?.autonomy} disabled={!ownerCanEdit || busy}
+            onSelect={autonomy => void save(() => onChange({ ...direction, autonomy }))} />
+          <button className="boring-direction-hold" type="button" disabled={!ownerCanEdit || busy}
+            aria-pressed={!!direction?.hold} onClick={() => void save(() => onChange({
+              ...direction, hold: direction?.hold ? null : { at: new Date().toISOString(), by: "owner" },
+            }))}>
+            {direction?.hold ? "Release hold" : "Hold here"}
+          </button>
           <label>
             <input type="checkbox" disabled={!ownerCanEdit || busy} checked={!!direction?.polishStopped}
               onChange={() => void save(polish.run)} /> Stop polish
