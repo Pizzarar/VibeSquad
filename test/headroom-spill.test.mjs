@@ -13,6 +13,7 @@ import { loadTierLadder } from "../server/stakes-ladder.mjs";
 import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
 import { quotaSnapshot, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { OVERRIDE_REASON } from "../server/route-override.mjs";
 import { priceFor } from "../runner/adapters/pricing.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "headroom-"));
@@ -392,11 +393,17 @@ test("final admission rechecks shared-pool role fit after expanding a caller's a
     });
   }
   for (const profile of ["Review", "UX Review", "Implement"]) {
+    const reviewOverride = profile !== "Implement";
     const request = {
       config: { cwd: dir, provider: row.provider, model, title: "Caller model" },
-      labels: { role: "worker", profile, "profile-override": "1", stakes: profile === "Implement" ? "tierA-invariant" : "normal" },
+      labels: {
+        role: "worker", profile, "profile-override": "1",
+        stakes: reviewOverride ? "normal" : "tierA-invariant",
+        ...(reviewOverride && { [OVERRIDE_REASON]: "Exercise pool admission for a Review model pin" }),
+      },
     };
-    await assert.rejects(create({ request }), {
+    const reviewCaller = reviewOverride ? async () => ({ kind: "owner" }) : undefined;
+    await assert.rejects(create({ request, reviewCaller }), {
       code: "NO_ELIGIBLE_POOL", spawnRefused: true, exclusions: { [row.pool]: "inactive-or-role-tier" },
     });
   }
