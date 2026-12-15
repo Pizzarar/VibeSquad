@@ -181,7 +181,7 @@ function trackedRepo() {
   const dir = repo();
   for (const [rel, text] of Object.entries({
     ".gitignore": "dist/\n", "server/a.mjs": "a1", "cli/vs.mjs": "c1", "runner/r.mjs": "r1", "public/p.txt": "p1",
-    "scripts/restart-runtime.mjs": "rr1", "scripts/other.mjs": "o1", "src/App.tsx": "ui",
+    "scripts/restart-runtime.mjs": "rr1", "scripts/w1-scorecard.mjs": "w1", "scripts/other.mjs": "o1", "src/App.tsx": "ui",
   })) put(dir, rel, text);
   commitAll(dir, "runtime entries");
   put(dir, "dist/index.html", "built"); // gitignored build output
@@ -204,14 +204,14 @@ test("idea-404: untracked files in server/, cli/, runner/, public/ never reach t
   const lines = [];
   const res = runSync({ repoRoot: dir, env, build: okBuild, log: (l) => lines.push(l) });
   assert.equal(res.synced, true, lines.join("\n"));
-  for (const [rel, text] of [["server/a.mjs", "a1"], ["cli/vs.mjs", "c1"], ["runner/r.mjs", "r1"], ["public/p.txt", "p1"], ["scripts/restart-runtime.mjs", "rr1"], ["dist/index.html", "built"]]) {
+  for (const [rel, text] of [["server/a.mjs", "a1"], ["cli/vs.mjs", "c1"], ["runner/r.mjs", "r1"], ["public/p.txt", "p1"], ["scripts/restart-runtime.mjs", "rr1"], ["scripts/w1-scorecard.mjs", "w1"], ["dist/index.html", "built"]]) {
     assert.equal(read(runtime, rel), text, rel);
   }
   for (const rel of ["server/scratch.mjs", "server/new", "cli/tmp.mjs", "runner/x.log", "public/leak.txt", "scripts/untracked.mjs", "scripts/other.mjs", "src", ".gitignore"]) {
     assert.ok(!existsSync(join(runtime, rel)), `${rel} must not be synced`);
   }
   assert.match(lines.join("\n"), /synced .*git-tracked files only\)/);
-  assert.deepEqual(trackedRuntimeFiles(dir, "HEAD"), ["cli/vs.mjs", "public/p.txt", "runner/r.mjs", "scripts/restart-runtime.mjs", "server/a.mjs"]);
+  assert.deepEqual(trackedRuntimeFiles(dir, "HEAD"), ["cli/vs.mjs", "public/p.txt", "runner/r.mjs", "scripts/restart-runtime.mjs", "scripts/w1-scorecard.mjs", "server/a.mjs"]);
 });
 
 test("idea-496: package.json is synced so server-start reads the current version, not a stale one", () => {

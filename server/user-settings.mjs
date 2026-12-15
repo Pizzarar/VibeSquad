@@ -5,6 +5,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 
+import { PROVIDER_IDS, ROUTE_POOLS } from "./provider-registry.mjs";
+
 export const LEGACY_USER_TYPE = "au" + "b";
 export const LEGACY_NEEDS_LABEL = "needs-" + LEGACY_USER_TYPE;
 export const LEGACY_NEEDS_REASON = LEGACY_NEEDS_LABEL + "-reason";
@@ -173,6 +175,23 @@ export function writeSettingsAtomic(file, data, { renameImpl = renameSync, sleep
 }
 
 /** The normalised, UI-facing view of a settings.json object. Unknown keys are not exposed. */
+export const SUBSCRIPTION_POOL_IDS = Object.freeze([...PROVIDER_IDS, ...Object.keys(ROUTE_POOLS)]);
+
+export function normalizeUsageSubscriptions(value) {
+  const subscriptions = new Map();
+  for (const entry of Array.isArray(value) ? value : []) {
+    if (!entry || !SUBSCRIPTION_POOL_IDS.includes(entry.pool) ||
+        !Number.isFinite(entry.usdPerMonth) || entry.usdPerMonth < 0 ||
+        typeof entry.since !== "string" || !Number.isFinite(Date.parse(entry.since))) continue;
+    const { pool, usdPerMonth, since } = entry;
+    const current = subscriptions.get(pool);
+    if (!current || Date.parse(since) >= Date.parse(current.since)) {
+      subscriptions.set(pool, { pool, usdPerMonth, since });
+    }
+  }
+  return [...subscriptions.values()];
+}
+
 function viewOf(data) {
   const out = {
     userName: normalizeUserName(data?.userName),
@@ -197,6 +216,9 @@ function viewOf(data) {
   // `remote`: saveUserSettings carries it over but never takes it from a patch, so no HTTP caller can point the host at a relay.
   const relay = normalizeRelaySettings(data.relay);
   if (relay) out.relay = relay;
+  if (Array.isArray(data.usage?.subscriptions)) {
+    out.usage = { subscriptions: normalizeUsageSubscriptions(data.usage.subscriptions) };
+  }
   return out;
 }
 
@@ -267,6 +289,9 @@ export function saveUserSettings(patch, baseHome) {
   // overwrite each other (and a patch for other keys never touches it).
   if (patch && Array.isArray(patch.dismissedCards)) {
     next.dismissedCards = normalizeDismissedCards([...normalizeDismissedCards(raw.dismissedCards), ...patch.dismissedCards]);
+  }
+  if (patch?.usage && Object.hasOwn(patch.usage, "subscriptions")) {
+    next.usage = { ...raw.usage, subscriptions: normalizeUsageSubscriptions(patch.usage.subscriptions) };
   }
   writeSettingsAtomic(file, next);
   clearConfigWarning(file);
