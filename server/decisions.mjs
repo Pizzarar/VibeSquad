@@ -263,6 +263,25 @@ export async function readSquadLog(file, cutoff) {
 
 const vsHome = () => process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
 
+// Validate both on read and inside the write lock. Malformed state must never
+// hide the underlying log or be silently replaced by a later transfer.
+function checkedOwners(owners) {
+  const invalid = () => { throw new Error("Invalid decision-owners.json"); };
+  if (!owners || typeof owners !== "object" || Array.isArray(owners)) invalid();
+  for (const [id, owner] of Object.entries(owners)) {
+    if (!DECISION_ID_RE.test(id) || typeof owner?.askerId !== "string" || !owner.askerId ||
+        typeof owner.lane !== "string" || !owner.lane || !Number.isFinite(owner.transferredAt)) invalid();
+    const label = owner.label;
+    if (id.startsWith("nl-")) {
+      if (typeof label?.ask !== "string" || typeof label.rawText !== "string" ||
+          !Number.isFinite(label.ts) || !Number.isFinite(new Date(label.ts).getTime()) ||
+          (label.labelAgentId !== undefined && typeof label.labelAgentId !== "string") ||
+          !Array.isArray(label.alts)) invalid();
+    } else if (label !== undefined) invalid();
+  }
+  return owners;
+}
+
 /** Reads every registry Squad's log and returns the open items. */
 export async function collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds, maxItems = DECISIONS_MAX_ITEMS, ownerNames = ownerNamesOf(loadUserSettings(homeDir).userName) }) {
   const cutoff = now - DECISIONS_LOOKBACK_MS;
@@ -274,9 +293,9 @@ export async function collectOpenDecisions({ teams, selectedTeams = teams, agent
     const entries = await readSquadLog(join(dir, "log.jsonl"), cutoff);
     let owners;
     try {
-      owners = JSON.parse(await readFile(join(dir, "decision-owners.json"), "utf8"));
+      owners = checkedOwners(JSON.parse(await readFile(join(dir, "decision-owners.json"), "utf8")));
     } catch (e) {
-      if (e.code !== "ENOENT") throw e;
+      if (e.code !== "ENOENT") console.warn(`[vibesquad] decisions: ignoring unreadable decision-owners.json for ${id}: ${e.message}`);
     }
     squads.push({ id, name: String(t.name ?? id), entries, owners });
   }
@@ -293,10 +312,14 @@ export async function laneDecisions({ teamId, laneId, teams, agents, homeDir, no
   return items.filter((item) => sameText(item.lane, laneId));
 }
 
-export async function transferDecisions({ teamId, laneId, homeDir = vsHome(), items, to }) {
+export async function transferDecisions({ teamId, laneId, homeDir = vsHome(), items, to, now = Date.now() }) {
   if (!items.length) return;
   if (!SQUAD_ID.test(teamId) || !laneId || !to) throw new Error("Missing decision transfer target");
   await updateJsonFile(join(homeDir, "teams", teamId, "decision-owners.json"), (owners) => {
+    checkedOwners(owners);
+    for (const [id, owner] of Object.entries(owners)) {
+      if (owner.transferredAt < now - DECISIONS_LOOKBACK_MS) delete owners[id];
+    }
     for (const item of items) {
       if (!sameText(item.squad, teamId) || !sameText(item.lane, laneId) || !DECISION_ID_RE.test(item.id)) {
         throw new Error("Decision outside transfer scope");
@@ -305,10 +328,11 @@ export async function transferDecisions({ teamId, laneId, homeDir = vsHome(), it
       if (prior && prior.askerId !== item.askerId) continue; // concurrent transfer already won
       // Live labels can predate the log window. Start their snapshot window
       // at transfer so an old open label cannot vanish on retirement.
-      const record = { lane: laneId, askerId: to, transferredAt: Date.now() };
+      const record = { lane: laneId, askerId: to, transferredAt: now };
       if (item.source === "label") {
         const { ask, rawText, ts, decides, lean, alts, kind, structured } = item;
-        record.label = { ask, rawText, ts, decides, lean, alts, kind, structured };
+        const labelAgentId = prior ? prior.label.labelAgentId : item.askerId;
+        record.label = { ask, rawText, ts, decides, lean, alts, kind, structured, labelAgentId };
       }
       owners[item.id] = record;
     }
@@ -323,7 +347,7 @@ export async function sweepRetiredDecisions({ teams, agents, teamId, laneId, hom
   const open = await laneDecisions({ teamId, laneId, teams, agents, homeDir, now });
   // Missing roster records are not evidence of retirement.
   const items = open.filter((i) => retired.has(i.askerId) && i.askerId !== to);
-  if (apply) await transferDecisions({ teamId, laneId, homeDir, items, to });
+  if (apply) await transferDecisions({ teamId, laneId, homeDir, items, to, now });
   return { to, items };
 }
 
@@ -973,13 +997,24 @@ async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appe
     logged = false;
     console.warn(`[vibesquad] decisions: could not log the answer to ${item.id}: ${e?.message ?? e}`);
   }
-  // An inherited label is a snapshot. Never clear the successor's own unrelated label.
-  const current = item.source === "label" && labelNeedsYou(agents.find((a) => a?.id === item.askerId), Date.now());
-  if (current && labelItemId(item.askerId, current.at, current.reason) === item.id && typeof backend.updateAgent === "function") {
-    const legacy = item.askerId && agents.find((a) => a?.id === item.askerId)?.labels?.[LEGACY_NEEDS_LABEL] ? { [LEGACY_NEEDS_LABEL]: "cleared" } : {};
-    await backend.updateAgent(item.askerId, { labels: { "needs-you": "cleared", "needs-you-until": "", "needs-you-at": "", ...legacy } }).catch((e) =>
-      console.warn(`[vibesquad] decisions: could not clear the needs-you label on ${item.askerId}: ${e?.message ?? e}`),
-    );
+  // The label stays on its original agent across handoffs. Match the stable
+  // id before clearing so a later raise (or the successor's label) survives.
+  if (item.source === "label" && typeof backend.updateAgent === "function") {
+    const matches = (a) => {
+      const current = a?.id && labelNeedsYou(a, Date.now());
+      return current && labelItemId(a.id, current.at, current.reason) === item.id;
+    };
+    // Older snapshots did not store labelAgentId. The hash identifies their source.
+    let source = item.labelAgentId ? agents.find((a) => a?.id === item.labelAgentId) : agents.find(matches);
+    if (!source && item.labelAgentId && backend.fetchAgent) {
+      source = (await backend.fetchAgent(item.labelAgentId).catch(() => null))?.agent;
+    }
+    if (matches(source)) {
+      const legacy = source.labels?.[LEGACY_NEEDS_LABEL] ? { [LEGACY_NEEDS_LABEL]: "cleared" } : {};
+      await backend.updateAgent(source.id, { labels: { "needs-you": "cleared", "needs-you-until": "", "needs-you-at": "", ...legacy } }).catch((e) =>
+        console.warn(`[vibesquad] decisions: could not clear the needs-you label on ${source.id}: ${e?.message ?? e}`),
+      );
+    }
   }
   return {
     status: outcome.status,

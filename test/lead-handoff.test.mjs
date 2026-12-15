@@ -1250,11 +1250,118 @@ test("F4b: self handoff lists and transfers only open predecessor cards, preserv
   assert.equal((await close(agents.get("rn-worker"))).closed, false);
   assert.equal((await close(oldLead)).closed, false);
   successor.labels["needs-you"] = "Separate question?";
-  let writes = 0;
-  backend.updateAgent = async () => { writes++; };
+  const writes = [];
+  backend.updateAgent = async (id, patch) => { writes.push([id, patch.labels["needs-you"]]); };
   await answerDecisions([{ id: after.find((i) => i.source === "label").id, choice: "dismiss" }],
     { teams, backend, appendLog() {} });
-  assert.equal(writes, 0);
+  assert.deepEqual(writes, [[oldLead.id, "cleared"]]);
   assert.ok((await collect()).some((i) => i.ask === "Separate question?"));
   assert.ok(!(await collect()).some((i) => i.ask === "Label question?"));
+});
+
+async function decisionTakeoverFixture(t, overrides = {}) {
+  const { collectOpenDecisions, logItemId } = await import("../server/decisions.mjs");
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  });
+  const { teams } = JSON.parse(readFileSync(join(env.dir, "teams.json"), "utf8"));
+  const old = {
+    id: "rn-start", title: "★ SITE POLISH ord3", cwd: env.dir, status: "idle",
+    provider: "claude", model: "claude-opus-5-5",
+    labels: { team: "site", lane: "site-polish", role: "lead", ord: "3", profile: "Lead" },
+  };
+  const agents = new Map([[old.id, old]]);
+  const dir = join(env.vsHome, "teams", "site");
+  mkdirSync(dir, { recursive: true });
+  const owners = join(dir, "decision-owners.json");
+  const ask = { ts: new Date().toISOString(), lane: old.labels.lane, agent: old.id, type: "needs-you", text: "Carry me?" };
+  writeFileSync(join(dir, "log.jsonl"), JSON.stringify(ask) + "\n");
+  const listAgents = async () => [...agents.values()];
+  const collect = async () => collectOpenDecisions({ teams, agents: await listAgents(), homeDir: env.vsHome });
+  const coordinator = createLeadHandoffCoordinator({
+    rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath, listAgents,
+    getAgent: async (id) => agents.get(id),
+    setLabels: async (id, labels) => Object.assign(agents.get(id).labels, labels),
+    createAgent: async ({ labels, prompt }) => {
+      const agent = { id: "rn-next-" + agents.size, status: "idle", labels, prompt };
+      agents.set(agent.id, agent);
+      return agent;
+    },
+    ...overrides,
+  });
+  return { coordinator, agents, old, owners, collect, teams, listAgents, id: logItemId("site", ask) };
+}
+
+test("F4b: a pending successor dies, the next successor inherits only on takeover", async (t) => {
+  const { coordinator, agents, old, owners, collect, id } = await decisionTakeoverFixture(t);
+  const first = await coordinator.triggerSelfHandoff(old);
+  assert.ok(first.pendingConfirmation);
+  assert.ok(agents.get(first.successorId).prompt.includes(id));
+  assert.equal((await collect())[0].askerId, old.id);
+  agents.get(first.successorId).status = "closed";
+  assert.equal((await coordinator.confirmTakeover(first.successorId)).confirmed, false);
+  const retry = await coordinator.triggerSelfHandoff(old);
+  assert.notEqual(retry.successorId, first.successorId);
+  assert.equal(agents.get(first.successorId).labels.role, "former-lead");
+  assert.ok(agents.get(retry.successorId).prompt.includes(id));
+  assert.equal(existsSync(owners), false);
+  assert.equal((await coordinator.confirmTakeover(retry.successorId)).confirmed, true);
+  assert.equal((await collect())[0].askerId, retry.successorId);
+});
+
+test("F4b: an adopted successor keeps the checklist when messaging fails, immediate retirement prunes old transfers", async (t) => {
+  let attempts = 0;
+  const { coordinator, old, agents, owners, collect, id } = await decisionTakeoverFixture(t, {
+    async sendMessage() { attempts++; throw new Error("offline"); },
+  });
+  agents.set("rn-adopt", { id: "rn-adopt", status: "idle", labels: { ...old.labels, ord: "4", "vs.handoff-from": old.id } });
+  const expired = "ny-12345678901234567890";
+  writeFileSync(owners, JSON.stringify({ [expired]: { lane: old.labels.lane, askerId: old.id, transferredAt: 1 } }));
+  const result = await coordinator.triggerSelfHandoff(old, { retireImmediately: true });
+  assert.equal(attempts, 1);
+  assert.ok(result.retiredImmediately);
+  assert.ok(readFileSync(result.packetPath, "utf8").includes(id));
+  assert.equal((await collect())[0].askerId, "rn-adopt");
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(owners, "utf8"))), [id]);
+});
+
+test("F4b: corrupt owner state leaves feed, --closes and retirement usable without overwriting it", async (t) => {
+  const { resolveLogClose } = await import("../server/decisions.mjs");
+  const { coordinator, old, owners, collect, id, teams, listAgents } = await decisionTakeoverFixture(t);
+  const warnings = t.mock.method(console, "warn", () => {});
+  for (const damaged of ["{bad", '{"ny-12345678901234567890":null}']) {
+    writeFileSync(owners, damaged);
+    assert.equal((await collect())[0].askerId, old.id);
+    const close = await resolveLogClose({ caller: old, type: "decision", closes: id, teamId: "site", backend: { listAgents }, teams });
+    assert.equal(close.as, "asker");
+    assert.equal(readFileSync(owners, "utf8"), damaged);
+  }
+  const bytes = readFileSync(owners, "utf8");
+  const first = await coordinator.triggerSelfHandoff(old);
+  assert.ok(first.prompt.includes(id));
+  assert.equal((await coordinator.confirmTakeover(first.successorId)).confirmed, true);
+  assert.equal(readFileSync(owners, "utf8"), bytes);
+  assert.ok(warnings.mock.calls.some((c) => c.arguments[0].includes("decision-owners.json")));
+});
+
+test("F4b: a failed retirement leaves the predecessor responsible until a successful retry", async (t) => {
+  let fail = true;
+  const { coordinator, old, owners, collect } = await decisionTakeoverFixture(t, {
+    async setLabels(id, labels) {
+      if (fail) throw new Error("retirement failed");
+      Object.assign(old.labels, labels);
+    },
+  });
+  const { successorId } = await coordinator.triggerSelfHandoff(old);
+  assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, false);
+  assert.equal(existsSync(owners), false);
+  assert.equal((await collect())[0].askerId, old.id);
+  fail = false;
+  assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, true);
+  assert.equal((await collect())[0].askerId, successorId);
 });
