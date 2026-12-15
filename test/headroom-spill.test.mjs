@@ -81,7 +81,7 @@ test("monthly allowance and weekday peak cost change a same-pool model pick usin
   assert.equal(pick(now - 86400000), "a");
   const rows = modelRows();
   const peak = rows.filter(r => r.peakBands);
-  assert.deepEqual(peak.map(r => r.goMonthlyCap).sort((a, b) => a - b), [15, 100]);
+  assert.deepEqual(peak.map(r => r.goMonthlyCap).sort((a, b) => a - b), [15, 20, 100]);
   assert.equal(validateModelRegistry({ rows, priceFor }).length, 0);
   for (const bad of [{ goMonthlyCap: 0 }, { goMonthlyCap: Infinity }, ...[
     { days: [7] }, { days: [] }, { startUtcHour: -1 }, { endUtcHour: 25 }, { endUtcHour: 1 }, { multiplier: 0 },

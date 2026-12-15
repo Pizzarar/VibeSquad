@@ -86,6 +86,14 @@ test("watch rows and separate Go-pool rows never widen what a provider serves (B
   assert.ok(modelRows().some((r) => r.id === "opencode-go/gpt-5.6-luna" && r.status === "watch"), "the watch row stays in modelRows()");
 });
 
+test("Go DeepSeek Flash Fast stays on watch and out of cheap Pre-check routing", () => {
+  const row = modelRows().find(r => r.id === "opencode-go/deepseek-v4.1-flash-fast");
+  assert.equal(row.status, "watch");
+  assert.deepEqual(row.bestRoles, []);
+  assert.equal(modelRowOf(row.id), null);
+  assert.equal(automaticRung(row.pool, "cheap", "pre-check", row.id), false);
+});
+
 test("real automatic tables are checked independently of bestRoles on inactive rows", async () => {
   const { DEFAULT_TIER_LADDER } = await import("../server/stakes-ladder.mjs");
   const { ROLE_PROVIDER_CHAINS } = await import("../server/provider-failover.mjs");
