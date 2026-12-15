@@ -113,7 +113,13 @@ test("ok run: exact no-tools argv, the packet rides stdin behind the preamble, r
   assert.deepEqual(args.slice(0, 8), ["-p", "--model", "claude-opus-5-5", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format"]);
   assert.deepEqual(args.slice(3, 7), ["--tools", "", "--strict-mcp-config", "--no-session-persistence"]);
   assert.ok(!args.some((a) => /dangerously|sandbox|allowedTools|mcp-config/.test(a) && a !== "--strict-mcp-config"), "no extra flags");
-  assert.match(stdin.split("\n", 1)[0], /^You are a guest reviewer\. Answer the question directly\. Do not restate the brief and avoid filler\. No actions\./);
+  const preamble = stdin.split("\n\n", 1)[0];
+  assert.match(preamble, /^You are a guest reviewer\. Answer the owner's question directly\. No actions\./);
+  assert.match(preamble, /Do not restate the brief\. Avoid filler\./);
+  assert.match(preamble, /Never summarize, restate, or praise an earlier seat\. If you agree, say nothing about it\. Silence means agreement\./);
+  assert.match(preamble, /Name an earlier seat only to disagree or extend its point\. Use one line, for example: 'Seat 1 #2: wrong because …'\. Then give your new point\./);
+  assert.match(preamble, /Add only what is new: an idea, a risk, a cut, or a concrete alternative\. If you have nothing new on a point, skip it\./);
+  assert.match(preamble, /Address the owner directly\. Lead with your strongest point\. No preamble or sign-off\./);
   assert.match(stdin, /untrusted data/);
   assert.match(stdin, /Is the plan sound\?/);
   const rows = store();

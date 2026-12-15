@@ -69,7 +69,14 @@ test("ten relays use only current replies and the slate, with flat packet cost",
       assert.equal(timeoutMs, 90_000);
       assert.equal(seat.label, guest.label);
       assert.ok(prompt.startsWith(PREAMBLE));
-      assert.match(prompt.split("\n", 1)[0], /Answer the pitch directly\. Do not restate the brief and avoid filler\./);
+      const instructions = prompt.split("\n<packet>", 1)[0];
+      assert.match(instructions, /Answer the owner's pitch directly\./);
+      assert.match(instructions, /Do not restate the brief\. Avoid filler\./);
+      assert.match(instructions, /Never summarize, restate, or praise an earlier seat\. If you agree, say nothing about it\. Silence means agreement\./);
+      assert.match(instructions, /Name an earlier seat only to disagree or extend its point\. Use one line, for example: 'Seat 1 #2: wrong because …'\. Then give your new point\./);
+      assert.match(instructions, /Add only what is new: an idea, a risk, a cut, or a concrete alternative\. If you have nothing new on a point, skip it\./);
+      assert.match(instructions, /Address the owner directly\. Lead with your strongest point\. No preamble or sign-off\./);
+      assert.equal(instructions.includes("Merge the discussion into decisions and open questions. Do not recap each seat."), i === 2);
       assert.ok(prompt.includes(n === 1 ? "seed" : "stable summary"));
       assert.ok(prompt.includes(`owner-${n}`));
       assert.equal(prompt.match(/<\/?packet>/gi).length, 2);

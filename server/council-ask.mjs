@@ -32,7 +32,14 @@ const RAW_OUTPUT_LIMIT_ERROR = `guest output exceeded ${MAX_RAW_OUTPUT_BYTES} by
 export const MAX_QUESTION_CHARS = 2_000;
 export const GUEST_TIMEOUT_MS = 90_000;
 export const COUNCIL_ASKS_KEEP = 200;
-export const GUEST_PREAMBLE = "You are a guest reviewer. Answer the question directly. Do not restate the brief and avoid filler. No actions.";
+export const GUEST_REPLY_RULES = [
+  "Do not restate the brief. Avoid filler.",
+  "Never summarize, restate, or praise an earlier seat. If you agree, say nothing about it. Silence means agreement.",
+  "Name an earlier seat only to disagree or extend its point. Use one line, for example: 'Seat 1 #2: wrong because …'. Then give your new point.",
+  "Add only what is new: an idea, a risk, a cut, or a concrete alternative. If you have nothing new on a point, skip it.",
+  "Address the owner directly. Lead with your strongest point. No preamble or sign-off.",
+].join("\n");
+export const GUEST_PREAMBLE = `You are a guest reviewer. Answer the owner's question directly. No actions.\n${GUEST_REPLY_RULES}`;
 export const NO_TOOLS_REASON = "unavailable: no tools-off mode";
 
 // A local model's own transport and proof take precedence over its hosting provider.
