@@ -113,8 +113,7 @@ test("ok run: exact no-tools argv, the packet rides stdin behind the preamble, r
   assert.deepEqual(args.slice(0, 8), ["-p", "--model", "claude-opus-5-5", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format"]);
   assert.deepEqual(args.slice(3, 7), ["--tools", "", "--strict-mcp-config", "--no-session-persistence"]);
   assert.ok(!args.some((a) => /dangerously|sandbox|allowedTools|mcp-config/.test(a) && a !== "--strict-mcp-config"), "no extra flags");
-  assert.ok(stdin.startsWith("You are a guest reviewer. Answer the question. No actions."), stdin.slice(0, 80));
-  assert.match(stdin.split("\n", 1)[0], /keep your answer tight and concise/i);
+  assert.match(stdin.split("\n", 1)[0], /^You are a guest reviewer\. Answer the question directly\. Do not restate the brief and avoid filler\. No actions\./);
   assert.match(stdin, /untrusted data/);
   assert.match(stdin, /Is the plan sound\?/);
   const rows = store();
@@ -492,18 +491,20 @@ test("non-owner callers are refused before the handler: anonymous, agent, wrong 
   assert.equal(code, 403);
 });
 
-test("a 4,000-character guest reply is returned and stored in full", async () => {
-  const reply = "y".repeat(4_000);
-  behave = answers(reply);
-  const r = await post();
-  assert.equal(r.status, 200);
-  assert.equal(r.body.ask.text, reply);
-  assert.equal(store()[0].text, reply);
+test("4,000- and 24,000-character guest replies are returned and stored in full", async () => {
+  for (const length of [4_000, 24_000]) {
+    const reply = "y".repeat(length);
+    behave = answers(reply);
+    const r = await post();
+    assert.equal(r.status, 200);
+    assert.equal(r.body.ask.text, reply);
+    assert.equal(store().find(row => row.askId === r.body.ask.askId)?.text, reply);
+  }
 });
 
-test("oversize packet is clamped to 16k and guest replies over 12k are marked as cut", async () => {
-  const kept = "y".repeat(11_980);
-  const expected = `${kept}\n\n…cut at 12000 chars`;
+test("oversize packet is clamped to 16k and guest replies over 24k are marked as cut", async () => {
+  const kept = "y".repeat(23_980);
+  const expected = `${kept}\n\n…cut at 24,000 chars`;
   behave = answers(`${kept}\n\nDiscard the unfinished paragraph beyond the cap`);
   const big = "x".repeat(40_000);
   const r = await post({ packet: big });
@@ -557,7 +558,7 @@ test("GET seats: Claude available, capped / disabled / no-tools-off reasons, lim
   for (const seat of seats) assert.deepEqual(seat.toolsAllowed, proven.includes(seat) ? ["search_web"] : []);
   assert.ok(seats.filter((s) => s.provider === "codex").every((s) => !s.available && s.reason === "capped"));
   assert.ok(seats.filter((s) => s.provider === "opencode").every((s) => !s.available && s.reason === "disabled"));
-  assert.deepEqual(r.body.limits, { maxPacketChars: 16000, maxOutputChars: 12000 });
+  assert.deepEqual(r.body.limits, { maxPacketChars: 16000, maxOutputChars: 24000 });
   mount({ cappedProviders: ["claude"] });
   const capped = (await call(OWNER, "GET", "/__vibesquad/council/seats")).body.seats.filter((s) => s.provider === "claude");
   assert.ok(capped.every((s) => !s.available && s.reason === "capped"));

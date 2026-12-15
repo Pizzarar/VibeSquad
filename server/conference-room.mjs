@@ -16,7 +16,7 @@ export { MAX_OUTPUT_CHARS } from "./council-ask.mjs";
 export const MAX_MESSAGE_CHARS = 4_000;
 export const MAX_LINEUP_SEATS = 8;
 export const SEAT_TIMEOUT_MS = 90_000;
-export const PREAMBLE = "You are a guest in a conference room relay. Don't repeat earlier seats; challenge, add, or cut. No actions. Keep your answer tight and concise.";
+export const PREAMBLE = "You are a guest in a conference room relay. Answer the pitch directly. Do not restate the brief and avoid filler. Challenge, add to, or cut earlier seats' points without repeating them. No actions.";
 const finalize = "End your reply with a fenced ```slate block (at most 3,200 characters) summarizing Pitch · Agreed so far · Open tradeoffs · Dissent. Close it with ``` on its own line.";
 const clean = (value, limit) => council.stripFrameTags(value).slice(0, limit);
 const timestamp = () => new Date().toISOString();

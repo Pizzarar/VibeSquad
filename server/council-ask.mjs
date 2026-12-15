@@ -26,13 +26,13 @@ import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, localRouteOf } from "./
 import { isModelHardDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 
 export const MAX_PACKET_CHARS = 16_000; // ~4k tokens
-export const MAX_OUTPUT_CHARS = 12_000;
+export const MAX_OUTPUT_CHARS = 24_000;
 const MAX_RAW_OUTPUT_BYTES = 262_144;
 const RAW_OUTPUT_LIMIT_ERROR = `guest output exceeded ${MAX_RAW_OUTPUT_BYTES} bytes`;
 export const MAX_QUESTION_CHARS = 2_000;
 export const GUEST_TIMEOUT_MS = 90_000;
 export const COUNCIL_ASKS_KEEP = 200;
-export const GUEST_PREAMBLE = "You are a guest reviewer. Answer the question. No actions. Keep your answer tight and concise.";
+export const GUEST_PREAMBLE = "You are a guest reviewer. Answer the question directly. Do not restate the brief and avoid filler. No actions.";
 export const NO_TOOLS_REASON = "unavailable: no tools-off mode";
 
 // A local model's own transport and proof take precedence over its hosting provider.
@@ -122,7 +122,7 @@ export function clipGuestText(text, limit) {
 
 export function truncateGuestReply(text) {
   if (text.length <= MAX_OUTPUT_CHARS) return text;
-  return `${clipGuestText(text, MAX_OUTPUT_CHARS)}\n\n…cut at ${MAX_OUTPUT_CHARS} chars`;
+  return `${clipGuestText(text, MAX_OUTPUT_CHARS)}\n\n…cut at ${MAX_OUTPUT_CHARS.toLocaleString("en-US")} chars`;
 }
 
 /** Normalize transport output. The one-argument form also accepts raw relay results. */
