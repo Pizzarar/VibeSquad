@@ -6,26 +6,37 @@ type Props = {
   owner: string;
   projectIds: string[];
   onOpenDecide: (projectId: string) => void;
+  onOpenProject: (projectId: string) => void;
 };
 
 type Snapshot = { project: ReturnProject; generatedAt: string };
 
-function ReturnCard({ project, onOpenDecide }: { project: ReturnProject; onOpenDecide: Props["onOpenDecide"] }) {
+function planHeading(plan: string | null) {
+  if (!plan) return "Other changes";
+  const heading = plan.replace(/^docs\/PLAN_/i, "").replace(/\.md$/i, "").replaceAll("_", " ");
+  return heading === heading.toUpperCase()
+    ? heading.toLowerCase().replace(/(^|[ -])([a-z])/g, (_match, separator, letter) => separator + letter.toUpperCase())
+    : heading;
+}
+
+function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnProject } & Pick<Props, "onOpenDecide" | "onOpenProject">) {
   const { status, decisions, playable, changes } = project;
   return (
     <article className="return-card" aria-label={project.name}>
       <header className="return-card-header">
         <div>
-          <h2>{project.name}</h2>
+          <h2>
+            <button type="button" className="return-project" onClick={() => onOpenProject(project.projectId)}>{project.name}</button>
+          </h2>
           <div className="return-badges">
-            {status.held && <span>Held</span>}
-            {status.blockedCount > 0 && <span>Blocked · {status.blockedCount}</span>}
-            {status.stoppedAtBudget && <span>Stopped at budget</span>}
+            {status.held && <span className="return-badge-attention">Held</span>}
+            {status.blockedCount > 0 && <span className="return-badge-error">Blocked · {status.blockedCount}</span>}
+            {status.stoppedAtBudget && <span className="return-badge-error">Stopped at budget</span>}
             {status.posture === "park" && <span>Parked</span>}
             {status.asleep && <span>Asleep</span>}
           </div>
         </div>
-        <button type="button" className="return-decide" onClick={() => onOpenDecide(project.projectId)}>
+        <button type="button" className={decisions.openCount > 0 ? "return-decide return-decide-primary" : "return-decide"} onClick={() => onOpenDecide(project.projectId)}>
           Decide · {decisions.openCount}
         </button>
       </header>
@@ -34,15 +45,22 @@ function ReturnCard({ project, onOpenDecide }: { project: ReturnProject; onOpenD
           <h3>Playable results</h3>
           {playable.length ? (
             <ul className="return-playable">
-              {playable.map(item => (
-                <li key={item.kind === "version" ? item.versionId : item.kind}>
-                  {item.href ? <a href={item.href}>{item.label}</a> : <span>{item.label}</span>}
-                  {item.kind === "version" && (
-                    <small>{item.status === "ready" && item.label !== item.versionId ? item.versionId :
-                      item.status === "ready" ? "Ready" : item.status}</small>
-                  )}
-                </li>
-              ))}
+              {playable.map(item => {
+                const external = item.href && /^https?:/i.test(item.href);
+                const versionId = item.kind === "version" ? item.versionId : undefined;
+                const label = item.label === versionId ? "Playable version" : item.label;
+                return (
+                  <li key={versionId ?? item.kind}>
+                    {item.href ? (
+                      <a href={item.href} title={versionId} target={external ? "_blank" : undefined}
+                        rel={external ? "noopener noreferrer" : undefined}>{label}</a>
+                    ) : <span title={versionId}>{label}</span>}
+                    {item.kind === "version" && (
+                      <small title={versionId}>{item.status === "ready" ? "Ready" : item.status}</small>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           ) : <p>No playable results yet.</p>}
         </section>
@@ -50,25 +68,37 @@ function ReturnCard({ project, onOpenDecide }: { project: ReturnProject; onOpenD
           <h3>Meaningful changes</h3>
           {changes.length ? changes.map(group => (
             <div key={group.plan ?? ""} className="return-plan">
-              <h4 title={group.plan ?? undefined}>{group.plan?.replace(/^docs\/PLAN_/i, "").replace(/\.md$/i, "").replaceAll("_", " ") ?? "Other changes"}</h4>
+              <h4 title={group.plan ?? undefined}>{planHeading(group.plan)}</h4>
               <ul>
-                {group.entries.map((entry, index) => (
-                  <li key={`${entry.at}:${index}`}><small>{entry.kind === "pass" ? "PASS" : "Merged"}</small> {entry.text}</li>
-                ))}
+                {group.entries.map((entry, index) => {
+                  const passed = entry.kind === "pass";
+                  return (
+                    <li key={`${entry.at}:${index}`}>
+                      <small className={passed ? "return-change-pass" : "return-change-merge"}>
+                        {passed ? "PASS" : "Merged"}
+                      </small>
+                      <span>{entry.text}</span>
+                    </li>
+                  );
+                })}
               </ul>
             </div>
           )) : <p>No changes since your last visit.</p>}
         </section>
       </div>
-      <footer className="return-card-footer">
-        {decisions.recentCount > 0 && <span>{decisions.recentCount} new since last visit</span>}
-        {!status.budgetTracked && <span>Budget {status.budget}</span>}
-      </footer>
+      {(decisions.recentCount > 0 || !status.budgetTracked) && (
+        <footer className="return-card-footer">
+          {decisions.recentCount > 0 && (
+            <span>{decisions.recentCount} new {decisions.recentCount === 1 ? "decision" : "decisions"} since last visit</span>
+          )}
+          {!status.budgetTracked && <span>Budget {status.budget}</span>}
+        </footer>
+      )}
     </article>
   );
 }
 
-export function BoringReturnView({ owner, projectIds, onOpenDecide }: Props) {
+export function BoringReturnView({ owner, projectIds, onOpenDecide, onOpenProject }: Props) {
   const projectKey = JSON.stringify(projectIds);
   const [snapshots, setSnapshots] = useState<Snapshot[] | null>(null);
   const [error, setError] = useState("");
@@ -121,7 +151,7 @@ export function BoringReturnView({ owner, projectIds, onOpenDecide }: Props) {
       {!snapshots && !error && <p role="status">Loading projects…</p>}
       {snapshots?.length === 0 && <p>No projects to show.</p>}
       <div className="return-grid">
-        {snapshots?.map(({ project }) => <ReturnCard key={project.projectId} project={project} onOpenDecide={onOpenDecide} />)}
+        {snapshots?.map(({ project }) => <ReturnCard key={project.projectId} project={project} onOpenDecide={onOpenDecide} onOpenProject={onOpenProject} />)}
       </div>
     </section>
   );
