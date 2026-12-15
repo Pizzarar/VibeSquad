@@ -113,8 +113,11 @@ test("L3: /__vibesquad/providers/disabled: restricted writes, non-array 400, all
   assert.deepEqual(JSON.parse(readFileSync(PROFILES, "utf8")).providers, { other: 1 });
   assert.equal((await as("owner", "PUT", { disabled: [] })).status, 200);
   const log = readFileSync(join(HOME, "logs", "sq--sq.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(ok.json.reviewCoverageWarnings, [{ writerFamily: "gemini", stakes: "mechanical", reason: "no-independent-reviewer" }]);
+  assert.deepEqual(hub.json.reviewCoverageWarnings, []);
   assert.deepEqual(log.map(e => [e.agent, e.text]), [
     ["owner", 'providers.disabled {"who":"owner","before":[],"after":["claude"]}'],
+    ["owner", 'reviewCoverageWarnings reviewer-ineligible=gemini ' + JSON.stringify({ who: "owner", before: [], after: ok.json.reviewCoverageWarnings })],
     ["hub", 'providers.disabled {"who":"hub","before":["claude"],"after":[]}'],
   ]);
 });
@@ -232,10 +235,18 @@ test("provider modes shares disabled-read and owner/Overlord-write permissions, 
   assert.equal(modelView(hub.json, top).configuredMode, "off");
   assert.equal(modelView(hub.json, top).effectiveMode, "off");
   assert.equal(modelView(hub.json, top).guestCapable, true);
-  assert.deepEqual((await modesAs("worker")).json, hub.json);
+  const { reviewCoverageWarnings, ...view } = hub.json;
+  assert.deepEqual((await modesAs("worker")).json, view);
   assert.equal((await modesAs("hub", "POST", modelTarget(top.id, "off"))).status, 200);
 
-  const log = readFileSync(logPath, "utf8").slice(oldLog.length).trim().split("\n").map(JSON.parse);
+  const entries = readFileSync(logPath, "utf8").slice(oldLog.length).trim().split("\n").map(JSON.parse);
+  assert.ok(reviewCoverageWarnings.some(w => w.stakes === "mechanical" && w.reason === "no-independent-reviewer"));
+  const warnings = entries.filter(e => e.text.startsWith("reviewCoverageWarnings "));
+  const uncovered = [...new Set(reviewCoverageWarnings.map(w => w.writerFamily))];
+  const tokens = uncovered.map(family => `reviewer-ineligible=${family}`);
+  assert.ok(warnings.some(e => e.type === "metric" && e.agent === "hub" &&
+    e.text === ["reviewCoverageWarnings", ...tokens, JSON.stringify({ who: "hub", before: [], after: reviewCoverageWarnings })].join(" ")));
+  const log = entries.filter(e => !warnings.includes(e));
   assert.deepEqual(log.map(entry => [entry.type, entry.agent]), [["metric", "owner"], ["metric", "hub"]]);
   assert.ok(log.every(entry => entry.text.startsWith("providers.modes ")));
   const [ownerAudit, hubAudit] = log.map(entry => JSON.parse(entry.text.slice("providers.modes ".length)));
@@ -341,4 +352,16 @@ test("vs provider mode, list and binary aliases show configured and effective ro
   assert.deepEqual((await as("worker", "GET")).json.disabled, [direct]);
   await assert.rejects(run("mode", direct, "trial"), /active, manual-only or off/);
   await assert.rejects(run("mode", "missing", "active"), /Unknown provider/);
+});
+
+test("a worker cannot seed or overwrite profiles through either API spelling", async () => {
+  const original = JSON.stringify({ profiles: [], providers: { disabled: [direct] } });
+  writeFileSync(PROFILES, original);
+  const headers = { [AGENT_ID_HEADER]: "worker", [AGENT_TOKEN_HEADER]: "t0k" };
+  for (const path of ["/api/profiles", "/__vibesquad/profiles", "/__vibesquad/profiles/diff"]) {
+    const url = `http://127.0.0.1:${port}${path}`;
+    assert.equal((await fetch(url, { headers })).status, 200);
+    assert.equal((await fetch(url, { headers, method: "POST", body: "{}" })).status, 403);
+    assert.equal(readFileSync(PROFILES, "utf8"), original);
+  }
 });

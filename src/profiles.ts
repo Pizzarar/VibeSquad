@@ -119,6 +119,7 @@ export type ProfilesState = {
   softCapped?: Record<string, string>;
   margins?: Record<string, number>;
   quotaUnknown?: string[];
+  reviewableWriters?: Record<string, string[]>;
   /** "v2" = stored roles, "v1" = built live from the legacy profiles (nothing saved yet), "default" = shipped table. */
   rolesSource?: string;
 };
@@ -686,6 +687,7 @@ function applyRolesBody(body: Record<string, unknown>): void {
     capped: Array.isArray(body.capped) ? (body.capped as string[]) : state.capped,
     softCapped: body.softCapped && typeof body.softCapped === "object" && !Array.isArray(body.softCapped) ? (body.softCapped as Record<string, string>) : state.softCapped,
     margins: (body.margins as Record<string, number>) ?? {},
+    reviewableWriters: body.reviewableWriters as ProfilesState["reviewableWriters"],
     quotaUnknown: Array.isArray(body.quotaUnknown) ? (body.quotaUnknown as string[]) : state.quotaUnknown,
     rolesSource: String(body.source ?? state.rolesSource ?? ""),
   };

@@ -52,7 +52,7 @@ function runHook(command, env, tool) {
   return { status: r.status, out: r.stdout.trim() ? JSON.parse(r.stdout) : null, stderr: r.stderr };
 }
 function runHookRaw(command, env) {
-  const group = JSON.parse(env.CODEX_CONFIG).hooks.PreToolUse.find((g) => g.matcher === CODEX_SHELL_TOOL);
+  const group = JSON.parse(env.CODEX_CONFIG).hooks.PreToolUse.find((g) => g.matcher === CODEX_SHELL_TOOL || g.matcher === "*");
   return spawnSync("/bin/sh", ["-c", group.hooks[0].command], { input: JSON.stringify(payload(command)), env, encoding: "utf8", cwd: root });
 }
 const denyReason = (r) => r.out?.hookSpecificOutput?.permissionDecision === "deny" ? r.out.hookSpecificOutput.permissionDecisionReason : null;
@@ -115,8 +115,8 @@ test("CODEX_CONFIG: merged into an existing config, trust scoped to our hook (no
   assert.deepEqual(cfg.features, { fast_mode: true, hooks: true, unified_exec_tty: false });
   assert.deepEqual(JSON.parse(env[CODEX_GATE_MARK_ENV]).hooksPin, {});
   assert.deepEqual(cfg.hooks.PreToolUse[0], own);
-  assert.deepEqual(cfg.hooks.PreToolUse[1], codexHookGroup());
-  assert.deepEqual(cfg.hooks.state, { ...ownState, [codexHookKey(1)]: { trusted_hash: codexHookHash(codexHookGroup()) } }, "our entry is keyed by its index, the owner's kept");
+  assert.deepEqual(cfg.hooks.PreToolUse[1], { ...codexHookGroup(), matcher: "*" });
+  assert.deepEqual(cfg.hooks.state, { ...ownState, [codexHookKey(1)]: { trusted_hash: codexHookHash({ ...codexHookGroup(), matcher: "*" }) } }, "our entry is keyed by its index, the owner's kept");
   codexGateEnv(env, { gate: true, worker: true, platform: "linux" });
   assert.deepEqual(JSON.parse(env.CODEX_CONFIG), cfg, "a second install (an inherited gated env) does not stack");
   codexGateEnv(env, { gate: true, worker: false, platform: "linux" });
@@ -250,7 +250,7 @@ test("codex itself: our session-flag hook is trusted by its scoped entry; a plan
   const ours = by("sessionFlags").find((h) => h.command === codexHookCommand());
   assert.ok(ours, JSON.stringify(hooks));
   assert.equal(ours.key, codexHookKey(1));
-  assert.equal(ours.currentHash, codexHookHash(codexHookGroup()), "codex's hash shape changed: update codexHookHash");
+  assert.equal(ours.currentHash, codexHookHash({ ...codexHookGroup(), matcher: "*" }), "codex's hash shape changed: update codexHookHash");
   assert.equal(ours.trustStatus, "trusted");
   assert.equal(by("sessionFlags").find((h) => h.command === "/bin/true")?.trustStatus, "untrusted", "the owner's untrusted hook is not trusted by ours");
   assert.equal(by("project").length, 1, JSON.stringify(hooks));

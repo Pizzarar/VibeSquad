@@ -14,7 +14,7 @@
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
 import { dirGuardRefusal, dirsCreatedBy, isManagedDir, isToolStateDir } from './dir-guard.mjs';
 import { isLeadAgent } from './git-guard.mjs';
-import { sourceArgvRefusal, sourceCommandRefusal } from './source-guard.mjs';
+import { workerToolRefusal, sourceArgvRefusal, sourceCommandRefusal } from './source-guard.mjs';
 import { activeDrain, drainHookDecision } from './drain-hook.mjs';
 
 /** R6: a foreground `sleep` this long (seconds) is a wait, not a pause. Waiting is `vs wait <id> --timeout` / `vs watch add`. */
@@ -89,8 +89,10 @@ export function scratchCommandRefusal(command, { cwd = process.cwd(), env = proc
   return bad ? dirGuardRefusal(bad) : null;
 }
 
-/** The PreToolUse hook's worker-only decision for a Bash/PowerShell call: R19 then R6. */
+/** The PreToolUse hook's worker-only checks for protected writes, R19 and R6. */
 export function hookRuleRefusal(input, { env = process.env } = {}) {
+  const protectedWrite = workerToolRefusal(input, input?.cwd, env);
+  if (protectedWrite) return protectedWrite;
   const tool = input?.tool_name;
   if (tool !== 'Bash' && tool !== 'PowerShell') return null;
   const command = input?.tool_input?.command;
@@ -103,9 +105,9 @@ export function hookRuleRefusal(input, { env = process.env } = {}) {
  * depth 0: during an open restart `drain` (activeDrain), a command that backgrounds itself is refused for every role (the Claude
  * hook's drainHookDecision on the same text); a worker's long sleep / poll loop is refused (R6, pollCommandRefusal).
  */
-export function shellCommandRefusal(command, { drain = null, worker = false, now = Date.now() } = {}) {
+export function shellCommandRefusal(command, { drain = null, worker = false, now = Date.now(), cwd, env } = {}) {
   const tool = { tool_name: 'Bash', tool_input: { command: String(command ?? '') } };
-  return drainHookDecision(tool, drain, now) ?? (worker ? pollCommandRefusal(command) : null);
+  return drainHookDecision(tool, drain, now) ?? (worker ? pollCommandRefusal(command) ?? workerToolRefusal(tool, cwd, env) : null);
 }
 
 /**
@@ -117,7 +119,7 @@ export function shellCommandRefusal(command, { drain = null, worker = false, now
 export function acpGateRefusal(command, { env = process.env, cwd = process.cwd(), now = Date.now() } = {}) {
   const drainFile = env.VS_SHELL_GATE_DRAIN;
   const worker = String(env.VS_ROLE ?? '').trim().toLowerCase() === 'worker';
-  return shellCommandRefusal(command, { drain: drainFile ? activeDrain(drainFile, now) : null, worker, now })
+  return shellCommandRefusal(command, { drain: drainFile ? activeDrain(drainFile, now) : null, worker, now, cwd, env })
     ?? (isLeadAgent({}, env) ? sourceCommandRefusal(command, { cwd, env }) : null);
 }
 

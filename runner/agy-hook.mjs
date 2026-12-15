@@ -23,7 +23,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { activeDrain } from './drain-hook.mjs';
 import { isLeadAgent, isWorkerAgent } from './git-guard.mjs';
-import { sourceToolRefusal } from './source-guard.mjs';
+import { sourceToolRefusal, workerToolRefusal } from './source-guard.mjs';
 import { acpGateRefusal } from './rule-gates.mjs';
 
 /** The dir passed to `agy acp --add-dir`: its `.agents/hooks.json` names this file (relative: agy runs a hook in the hooks.json dir). */
@@ -70,8 +70,9 @@ export function agyHookDecision(input, { env = process.env, now = Date.now() } =
     }
     return null;
   }
-  if (AGY_EDIT_TOOLS.has(call?.name) && isLeadAgent({}, env)) {
-    const reason = sourceToolRefusal(call, input.cwd, env);
+  if (AGY_EDIT_TOOLS.has(call?.name) && (isLeadAgent({}, env) || isWorkerAgent({}, env))) {
+    const check = isWorkerAgent({}, env) ? workerToolRefusal : sourceToolRefusal;
+    const reason = check(call, input.cwd, env);
     return reason ? { decision: 'deny', reason } : null;
   }
   if (!AGY_COMMAND_TOOLS.has(call?.name)) return null;

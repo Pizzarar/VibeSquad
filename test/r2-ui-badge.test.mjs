@@ -11,6 +11,7 @@ import { ROLE_TABLE } from "../server/role-route.mjs";
 import { getRolesState } from "../server/roles-api.mjs";
 import { routeWhy } from "../server/spawn-reason.mjs";
 import { SPAWN_REASONS } from "../server/spawn-reason.mjs";
+import { reviewableWriterFamilies } from "../server/review-eligibility.mjs";
 import { SPAWN_REASON_GLOSS, STAKES_CHOICES, allCappedNote, buildRoleSpawn, effectiveWalkOrder, ladderPick, landingPick, overrideGroups, overrideValue, spawnChipTitle, spawnReasonLabel } from "../src/roleSpawn.ts";
 
 const ladder = {
@@ -160,6 +161,7 @@ test("serialized custom ladder validates a judge and keeps role restrictions aft
 test("seam: landingPick lands on the same provider (and model) as the hook's roleSpawnProfile, capped overrides included", () => {
   const fams = ["claude", "agy-claude", "antigravity-cli", "opencode"];
   const capSets = [[], ["agy-claude"], ["claude"], ["antigravity-cli"], ["agy-claude", "claude"], ["claude", "antigravity-cli"], fams];
+  const coverage = new Map(capSets.map(caps => [caps, reviewableWriterFamilies({ caps, roles: ROLE_TABLE, ladder: DEFAULT_TIER_LADDER })]));
   let n = 0;
   for (const [key, def] of Object.entries(ROLE_TABLE)) {
     const roleRow = { name: def.name ?? key, tier: def.tier, providers: [...(def.providers ?? [])] };
@@ -168,7 +170,7 @@ test("seam: landingPick lands on the same provider (and model) as the hook's rol
         for (const override of [null, ...roleRow.providers.map((provider) => ({ provider }))]) {
           const srv = roleSpawnProfile(roleRow.name, { stakes, caps: capped, ladder: DEFAULT_TIER_LADDER, ...(override ? { override } : {}) });
           if (!srv) continue;
-          const ui = landingPick(roleRow, DEFAULT_TIER_LADDER, stakes, { capped, override, roleKey: key });
+          const ui = landingPick(roleRow, DEFAULT_TIER_LADDER, stakes, { capped, override, roleKey: key, reviewableWriters: coverage.get(capped) });
           const at = `${roleRow.name} ${stakes} caps=[${capped}] ov=${override?.provider ?? "-"}`;
           if (!srv.profile) {
             assert.ok(srv.refusal || srv.override?.refused || srv.reviewWaits, at);

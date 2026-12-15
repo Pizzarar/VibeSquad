@@ -160,7 +160,9 @@ test("Acme shared meter ranks eligible models by peak-adjusted cost and excludes
   const lookup = () => ({ input: 1, output: 1 });
   const now = Date.parse("2026-12-14T08:00:00Z");
   const hit = (role, opts = {}) => roleSpawnProfile(role, { roles, ladder, now, lookup, ...opts });
-  assert.equal(hit("implement").profile.model, "builder");
+  const implement = opts => resolveRoute({ role: "implement", ladder, now, lookup, ...opts }, { roles });
+  assert.equal(implement().model, "builder");
+  assert.equal(hit("implement").refusal.reason, "writer-family-unknown");
   assert.equal(hit("review", { now: now - 1 }).profile.model, "judge");
   assert.equal(hit("review").profile.model, "general");
   assert.equal(hit("review", { writerFamilies: ["atlas"] }).profile.model, "judge");
@@ -174,12 +176,12 @@ test("Acme shared meter ranks eligible models by peak-adjusted cost and excludes
   assert.deepEqual(roleRungs(pool, "mid", "implement", ladder.acme.mid, { lookup: tied })
     .map(c => c.model), ["builder", "general"]);
   writeFileSync(file, JSON.stringify({ acme: { mid: { effort: "high" } } }));
-  assert.equal(hit("implement", { ladder: loadTierLadder(file) }).profile.thinkingOptionId, "high");
+  assert.equal(implement({ ladder: loadTierLadder(file) }).effort, "high");
   writeFileSync(file, JSON.stringify({ acme: { mid: { model: "general" } } }));
-  assert.equal(hit("implement", { ladder: loadTierLadder(file) }).profile.model, "general");
+  assert.equal(implement({ ladder: loadTierLadder(file) }).model, "general");
 });
 
-test("registered acme spawns, reviews independently, spills, canaries and obeys config disable", async () => {
+test("registered acme ranks for writers, reviews independently, spills and obeys config disable", async () => {
   assert.ok(registerCustomProvider({ id: "acme", family: "forge", models: ["forge-one"] }));
   after(clearCustomProviders);
   const ladder = { ...DEFAULT_TIER_LADDER, acme: { mid: { model: "forge-one" } } };
@@ -189,13 +191,18 @@ test("registered acme spawns, reviews independently, spills, canaries and obeys 
     profilesPath, roles, ladder, slots, ...quotaSnapshot(usage, [], { role: key, profilesPath }), ...opts,
   });
   const live = [sample(primary, 99), sample("acme", 5), sample(alternate, 40)];
-  assert.equal(hit(live).profile.provider, "acme");
+  const routeWriter = (usage, providers = roles[role].providers) => resolveRoute({
+    role, ladder, slots, ...quotaSnapshot(usage, [], { role, profilesPath }),
+  }, { roles: { ...roles, [role]: { ...roles[role], providers } } });
+  const preferAcme = ["acme", primary, alternate];
+  assert.equal(routeWriter(live).provider, "acme");
+  assert.equal(hit(live, { override: { provider: "acme" } }).refusal.reason, "writer-family-unknown");
   assert.equal(hit(live, {}, "review").profile.provider, "acme");
   assert.notEqual(hit(live, { writerFamilies: ["forge"] }, "review").profile?.provider, "acme");
-  assert.equal(hit([sample("acme", 99)], { prefer: "acme" }).route.provider, primary);
-  assert.equal(hit([], { prefer: "acme" }).route.provider, "acme");
+  assert.equal(routeWriter([sample("acme", 99)], preferAcme).provider, primary);
+  assert.equal(routeWriter([], preferAcme).provider, "acme");
   await slots.reserve("acme", role, {}, "one");
-  assert.notEqual(hit([], { prefer: "acme" }).route.provider, "acme");
+  assert.notEqual(routeWriter([], preferAcme).provider, "acme");
   await slots.finish("one");
   const profiles = [{ name: "source", role, provider: primary, model: route.model }, { name: "target", role, provider: "acme", model: "forge-one" }];
   assert.equal(resolveProfileWithFailover("source", profiles, live).profile.provider, "acme");

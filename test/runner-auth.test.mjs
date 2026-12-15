@@ -268,7 +268,7 @@ test("X1a: POST /agents from an agent (via the VS server, idea-1214): lead spawn
   } finally { await s.stop(); }
 });
 
-test("X1a: archive/unarchive/resume/meta/config scope: a lead on a lane worker spawned by another lead → 202; a worker on its lead → 403; config on self → 202", async () => {
+test("X1a: archive/unarchive/resume/meta/config scope: a lead on a lane worker spawned by another lead → 202; a worker on its lead → 403; worker effort on self → 202, model → 403", async () => {
   const s = await squad();
   try {
     const { ids, runner } = s;
@@ -283,7 +283,8 @@ test("X1a: archive/unarchive/resume/meta/config scope: a lead on a lane worker s
     assert.equal((await s.call(s.as(ids.overlord), "POST", `/agents/${ids.lead}/archive`, {})).status, 403, "but not on a lead");
     assert.equal((await s.call(s.as(ids.worker), "POST", `/agents/${ids.lead}/resume`, {})).status, 403);
     assert.equal((await s.call(s.as(ids.worker), "POST", `/agents/${ids.lead}/config`, { model: "m" })).status, 403);
-    assert.equal((await s.call(s.as(ids.worker), "POST", `/agents/${ids.worker}/config`, { model: "m" })).status, 202, "config on self");
+    assert.equal((await s.call(s.as(ids.worker), "POST", `/agents/${ids.worker}/config`, { model: "m" })).status, 403, "model is writer provenance");
+    assert.equal((await s.call(s.as(ids.worker), "POST", `/agents/${ids.worker}/config`, { thinkingOptionId: "medium" })).status, 202, "effort on self");
     assert.equal((await s.call(s.as(ids.lead), "POST", `/agents/${ids.worker2}/meta`, { title: "renamed", labels: { job: "x" } })).status, 202, "unprotected meta on a lane worker");
     assert.equal(runner.status(ids.worker2).meta.title, "renamed");
     assert.equal((await s.call(s.as(ids.worker), "POST", `/agents/${ids.worker2}/meta`, { title: "nope" })).status, 403, "a worker may not relabel a peer");
@@ -296,10 +297,13 @@ test("X1a: meta {role:lead} / {labels:{digestFor}} / handoff / vs.parent with an
   try {
     const { ids, runner } = s;
     const child = runner.create({ provider: "claude", cwd: process.cwd(), meta: { team: "sq", lane: "sq", role: "worker", labels: { "vs.parent": ids.overlord } } });
-    const patches = [{ role: "lead" }, { labels: { role: "lead" } }, { lane: "sq" }, { team: "x" }, { ord: "1" }, { profile: "Lead" }, { labels: { digestFor: "rn-x" } }, { labels: { "vs.parent": ids.worker } },
+    const patches = [{ labels: null }, { model: "forged" }, { role: "lead" }, { labels: { role: "lead" } }, { lane: "sq" }, { team: "x" }, { ord: "1" }, { profile: "Lead" }, { labels: { digestFor: "rn-x" } }, { labels: { "vs.parent": ids.worker } },
       { labels: { "vs.handoff-from": "rn-x" } }, { labels: { "handoff-flagged": "1" } }, { labels: { orphan: "" } }, { labels: { "vs.auto-archived": "" } }, { labels: { lead: ids.worker } }, { labels: { topic: "t" } }, { labels: { "paseo.parent-agent-id": "p" } },
       { labels: { "vs.route": "stakes=normal role=implement why=default" } }, { labels: { "vs.spawn-configured": "1" } }, // idea-1205, idea-1381
       { labels: { "vs.claude-cross": "reviewer=opus model=claude-opus-5-5 writers=sonnet scope=branch branch=b tip=abc1234" } }]; // idea-1798
+    for (const key of ["branch", "unit", "vs.model", "vs.writer-family", "vs.writer-source"]) {
+      patches.push({ labels: { [key]: "forged" } });
+    }
     for (const patch of patches) {
       const r = await s.call(s.as(ids.overlord), "POST", `/agents/${child}/meta`, patch);
       assert.equal(r.status, 403, `${JSON.stringify(patch)} → ${r.status}`);
