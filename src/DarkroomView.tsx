@@ -1,4 +1,4 @@
-import { type PointerEvent as ReactPointerEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type PointerEvent as ReactPointerEvent, type ReactNode, type Ref, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { bytesToDataUrl, formatFileSize } from "./FilePreview";
 import { ProjectTabs } from "./ProjectTabs";
 import { useStorybookPresent } from "./StorybookView";
@@ -17,8 +17,8 @@ import {
   type GeneratedAssetIndex, type MediaAsset, type Point, type Size, type StageTransform,
 } from "./darkroomLogic";
 import {
-  addMissingSlot, assetStatus, boardKind, boardTabs, buildSubjects, filterAudioTracks, filterSubjects, isPrunable, loadMissingSlots,
-  mergeMissingSlots, otherPrunableTakes, parseMissingSlots, removeMissingSlot, subjectTitle, switchTake, takeLabel, takeVerdict, unresolvedSlots,
+  addMissingSlot, assetStatus, boardKind, boardTabs, buildSubjects, cleanupTakeLabel, filterAudioTracks, filterSubjects, isPrunable, loadMissingSlots,
+  mergeMissingSlots, otherPrunableTakes, parseMissingSlots, removeMissingSlot, subjectTitle, switchTake, takeLabels, takeVerdict, unresolvedSlots,
   type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
 } from "./darkroomBoard";
 import { vsListProjectMedia, vsReadMedia, vsReadFile, VsFilesError } from "./vsFiles";
@@ -140,13 +140,14 @@ type StageCamera = {
   onViewport: (viewport?: StageTransform) => void;
 };
 
-function ImageStage({ src, overlay, initialViewport, onViewport, ...annotationState }: StageAnnotations & StageCamera & {
+type StageToolControl = { tool: StageTool; setTool: (tool: StageTool) => void };
+
+function ImageStage({ src, overlay, initialViewport, onViewport, tool, setTool, ...annotationState }: StageAnnotations & StageCamera & StageToolControl & {
   src: string; overlay?: DarkroomOverlay;
 }) {
   const stage = useRef<HTMLDivElement>(null);
   const space = useRef(false);
   const drag = useRef<StageGesture | null>(null);
-  const [tool, setTool] = useState<StageTool>("Pan");
   const [draft, setDraft] = useState<Bbox>();
   const [dragging, setDragging] = useState(false);
   const [viewport, setViewport] = useState<Size>();
@@ -297,7 +298,7 @@ function ImageStage({ src, overlay, initialViewport, onViewport, ...annotationSt
   </>;
 }
 
-function AssetPreview({ cwd, asset, overlay, promotedAsset, onPromoted, ...annotationState }: StageAnnotations & StageCamera & {
+function AssetPreview({ cwd, asset, overlay, promotedAsset, onPromoted, ...annotationState }: StageAnnotations & StageCamera & StageToolControl & {
   cwd: string; asset: MediaAsset; overlay?: DarkroomOverlay; promotedAsset?: MediaAsset; onPromoted: (asset: MediaAsset) => void;
 }) {
   const media = useMedia(cwd, asset);
@@ -344,6 +345,7 @@ function CropThumbnail({ image, annotation }: { image?: HTMLImageElement; annota
 
 type AssetAnnotations = { annotations: Annotation[]; nextNumber: number; selectedId?: string };
 const emptyAnnotations: AssetAnnotations = { annotations: [], nextNumber: 1 };
+type DispatchControls = { sendFixes: () => boolean };
 type BuildExport = () => ReturnType<typeof buildDarkroomExportPayload>;
 
 async function fetchBoardAssets(cwd: string, signal: AbortSignal, includeNoise = false): Promise<GeneratedAssetIndex> {
@@ -372,6 +374,49 @@ async function mutateBoardAssets(cwd: string, action: BoardAction, items: BoardA
   return { change, result };
 }
 
+function DeleteButton({ label, disabled, onDelete }: {
+  label: string;
+  disabled: boolean;
+  onDelete: () => void;
+}) {
+  const [deadline, setDeadline] = useState(0);
+  useEffect(() => {
+    if (!deadline || disabled) return;
+    const timer = window.setTimeout(() => setDeadline(0), Math.max(0, deadline - Date.now()));
+    return () => window.clearTimeout(timer);
+  }, [deadline, disabled]);
+
+  return <button type="button" disabled={disabled} data-confirm-delete={deadline && !disabled ? "" : undefined}
+    onBlur={() => setDeadline(0)}
+    onKeyDown={(e) => {
+      if (e.key !== "Escape" || !deadline) return;
+      e.preventDefault();
+      setDeadline(0);
+    }}
+    onClick={(e) => {
+      if (deadline > Date.now()) {
+        setDeadline(0);
+        onDelete();
+      } else {
+        e.currentTarget.focus();
+        setDeadline(Date.now() + 5000);
+      }
+    }}>{deadline && !disabled ? "Confirm Delete?" : label}</button>;
+}
+
+const tileSizeKey = "vs.darkroom.tileSize";
+const tileSizes = ["S", "M", "L"] as const;
+type TileSize = typeof tileSizes[number];
+
+function readTileSize(): TileSize {
+  try {
+    const saved = localStorage.getItem(tileSizeKey);
+    return tileSizes.find((size) => size === saved) ?? "M";
+  } catch {
+    return "M";
+  }
+}
+
 function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen, planned, artAgent,
   loading, truncated, error, retry, onChange }: {
   projectId: string;
@@ -393,7 +438,7 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
   const [search, setSearch] = useState("");
   const [kind, setKind] = useState("");
   const [sort, setSort] = useState<BoardSort>("Needs Review");
-  const [size, setSize] = useState("M");
+  const [size, setSize] = useState(readTileSize);
   const [local, setLocal] = useState(() => loadMissingSlots(projectId, localStorage));
   const [checked, setChecked] = useState(new Set<string>());
   const [pending, setPending] = useState(false);
@@ -418,6 +463,7 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
   if (sort === "Newest") visibleSlots.reverse();
   const selected = tab === "Old / Cleanup" ? subjects.flatMap((card) =>
     (card.buckets["Old / Cleanup"] ?? []).filter((asset) => isPrunable(asset) && checked.has(assetKey(asset)))) : [];
+  const deleteScope = JSON.stringify([tab, search, activeKind, ...selected.map(assetKey)]);
   const selectedBytes = selected.reduce((sum, asset) => sum + (asset.manifest?.size ?? 0), 0);
 
   useLayoutEffect(() => {
@@ -484,15 +530,19 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
           {kinds.map((value) => <option key={value} value={value}>{value}</option>)}
         </select>
         <select aria-label="Sort" value={sort} onChange={(e) => setSort(e.target.value as BoardSort)}>
-          {(["Needs Review", "Newest", "Name"] as const).map((value) => <option key={value}>{value}</option>)}
+          {(["Needs Review", "Newest", "Name"] as const).map((value) => <option key={value} value={value}>{value === "Needs Review" ? "Review First" : value}</option>)}
         </select>
         <div className="dr-toolbar" role="group" aria-label="Tile size">
-          {["S", "M", "L"].map((value) => <button type="button" key={value} aria-pressed={size === value}
-            onClick={() => setSize(value)}>{value}</button>)}
+          {tileSizes.map((value) => <button type="button" key={value} aria-pressed={size === value}
+            onClick={() => {
+              setSize(value);
+              try { localStorage.setItem(tileSizeKey, value); } catch { /* Keep the current view usable. */ }
+            }}>{value}</button>)}
         </div>
         {tab === "Missing" && <>
           <button type="button" popoverTarget="dr-add-slot">+ Add Slot</button>
-          <div id="dr-add-slot" className="dr-slot-popover" popover="auto" ref={addSlot}>
+          <div id="dr-add-slot" className="dr-slot-popover" popover="auto" ref={addSlot} aria-labelledby="dr-add-slot-title">
+            <h2 id="dr-add-slot-title">Add Missing Art Slot</h2>
             <form onSubmit={(e) => {
               e.preventDefault();
               const form = e.currentTarget;
@@ -516,8 +566,8 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
             </form>
           </div>
         </>}
-        {tab === "Old / Cleanup" && <button type="button" disabled={!selected.length || pending || DEMO}
-          onClick={() => void mutate("prune", selected)}>Prune Selected ({formatFileSize(selectedBytes)})</button>}
+        {tab === "Old / Cleanup" && <DeleteButton key={deleteScope} disabled={!selected.length || pending || DEMO}
+          label={`Delete Selected (${formatFileSize(selectedBytes)})`} onDelete={() => void mutate("prune", selected)} />}
         {notice && <span role="status">{notice}</span>}
       </div>
       {error && <div className="dr-toolbar"><span role="alert">{error}</span>{retry && <button onClick={retry}>Retry</button>}</div>}
@@ -555,6 +605,7 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
           const canApprove = live && manifest?.source !== "repo-scratch" && tab !== "Good";
           const canPin = live && manifest?.source === "generated";
           const canPrune = isPrunable(asset);
+          const labels = tab === "Old / Cleanup" ? takeLabels(card.takes) : [];
           const details = [boardKind(asset), card.takes.length > 1 && card.takes.length + " takes",
             manifest?.pinned && "Pinned", verdicts[assetKey(asset)] ?? manifest?.verdict].filter(Boolean).join(" · ");
           return <article key={card.id} className="dr-board-card">
@@ -572,7 +623,8 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
                 {canApprove && <button type="button" disabled={DEMO} aria-disabled={pending || undefined} onClick={() => void mutate("status", [asset])}>✓ Good</button>}
                 {canPin && <button type="button" aria-pressed={!!manifest?.pinned} disabled={DEMO} aria-disabled={pending || undefined}
                   onClick={() => void mutate("pin", [asset])}>★ Pin</button>}
-                {canPrune && <button type="button" disabled={DEMO} aria-disabled={pending || undefined} onClick={() => void mutate("prune", [asset])}>✕ Trash</button>}
+                {canPrune && <DeleteButton key={JSON.stringify([deleteScope, assetKey(asset), hidden])} disabled={pending || DEMO}
+                  label="✕ Delete" onDelete={() => void mutate("prune", [asset])} />}
               </div>}
             </div>
             {tab === "Old / Cleanup" && eligible.filter(isPrunable).map((take) => {
@@ -587,7 +639,7 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
                     return next;
                   });
                 }} />
-                <span>{take.name}</span>
+                <span>{cleanupTakeLabel(take, labels[card.takes.indexOf(take)])}</span>
               </label>;
             })}
           </article>;
@@ -714,7 +766,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   needsYou?: number;
   onNeedsYou?: () => void;
   stageOverlay?: (asset: MediaAsset, image: Size, transform: StageTransform) => ReactNode;
-  inspector?: (asset: MediaAsset | undefined, annotationCount: number, buildExport?: BuildExport) => ReactNode;
+  inspector?: (asset: MediaAsset | undefined, annotationCount: number, controls: Ref<DispatchControls>, buildExport?: BuildExport) => ReactNode;
 }) {
   const storybookPresent = useStorybookPresent(projectId);
   const [index, setIndex] = useState<Awaited<ReturnType<typeof vsListProjectMedia>>>();
@@ -737,7 +789,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const liveViewport = useRef<StageTransform | undefined>(undefined);
   const captureViewport = useCallback((viewport?: StageTransform) => { liveViewport.current = viewport; }, []);
   const stageHeading = useRef<HTMLButtonElement>(null);
-  const dispatchFooter = useRef<HTMLElement>(null);
+  const dispatchControls = useRef<DispatchControls>(null);
+  const [tool, setTool] = useState<StageTool>("Pan");
   const [pending, setPending] = useState<{ action: BoardAction; key: string }>();
   const [sendingTake, setSendingTake] = useState(false);
   const [tweak, setTweak] = useState("");
@@ -821,9 +874,10 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     const item = assetsByKey.get(key);
     return item ? [item] : [];
   }), [subject, assetsByKey]);
+  const labels = useMemo(() => takeLabels(takes), [takes]);
   const pruneOthers = otherPrunableTakes(takes, selected);
   const pruneBytes = pruneOthers.reduce((sum, item) => sum + (item.manifest?.size ?? 0), 0);
-  const clearTakeControls = () => { setTweak(""); setFeedback(undefined); setImage(undefined); };
+  const clearTakeControls = () => { setTweak(""); setFeedback(undefined); setImage(undefined); setTool("Pan"); };
   const returnToBoard = () => { setSelection(undefined); setSubject(undefined); clearTakeControls(); };
   const selectTake = (index: number) => {
     if (pending?.action === "prune") return;
@@ -849,6 +903,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         || document.querySelector(".modal-back, [role='dialog'], :popover-open")) return;
       if (e.target instanceof Element && e.target.closest("input, textarea, select, [contenteditable]")) return;
       if (e.key === "Escape") {
+        if (e.target instanceof Element && e.target.matches("[data-confirm-delete]")) return;
         e.preventDefault();
         if (selected) {
           if (pending?.action !== "prune") returnToBoard();
@@ -909,18 +964,36 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     setAnnotationsByPath((current) => new Map(current).set(selected, update(current.get(selected) ?? emptyAnnotations)));
   };
   const selectAnnotation = (id: string) => updateAnnotations((state) => ({ ...state, selectedId: id }));
-  const addAnnotation = (geometry: AnnotationGeometry) => updateAnnotations((state) => {
-    const id = String(state.nextNumber);
-    return {
-      annotations: [...state.annotations, { ...geometry, id, number: state.nextNumber, note: "" }],
-      selectedId: id,
-      nextNumber: state.nextNumber + 1,
-    };
-  });
+  const addAnnotation = (geometry: AnnotationGeometry) => {
+    setFeedback(undefined);
+    updateAnnotations((state) => {
+      const id = String(state.nextNumber);
+      return {
+        annotations: [...state.annotations, { ...geometry, id, number: state.nextNumber, note: "" }],
+        selectedId: id,
+        nextNumber: state.nextNumber + 1,
+      };
+    });
+  };
   const buildExport = image && asset?.kind === "image"
     ? () => buildDarkroomExportPayload(image, asset.path, annotations, asset.manifest)
     : undefined;
-  const footer = inspector?.(asset, annotations.length, buildExport);
+  const footer = inspector?.(asset, annotations.length, dispatchControls, buildExport);
+  const sendFixes = () => {
+    if (!annotations.length) {
+      setTool("Box");
+      setFeedback({ message: "Drag a box on the image to mark a fix." });
+      return;
+    }
+    if (dispatchControls.current?.sendFixes()) setFeedback(undefined);
+    else setFeedback({ message: "Choose an Art Agent under Send to." });
+  };
+  const needsButton = needsYou > 0 && onNeedsYou && (
+    <button type="button" className="dr-needs" onClick={onNeedsYou}
+      title="Leave Darkroom and open the top Needs-you item (Ctrl+J)">
+      {needsYou} need{needsYou === 1 ? "s" : ""} you
+    </button>
+  );
   const visualProjectAssets = useMemo(() => partitionDarkroomAudio(projectAssets).visual, [projectAssets]);
 
   return (
@@ -929,12 +1002,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
         <button type="button" aria-label="Back" onClick={() => onClose()}>← Back</button>
         <h1>{name}</h1>
         <ProjectTabs projectId={projectId} name={name} active="darkroom" storybookPresent={storybookPresent} />
-        {needsYou > 0 && onNeedsYou && (
-          <button type="button" className="dr-needs" onClick={onNeedsYou}
-            title="Leave Darkroom and open the top Needs-you item (Ctrl+J)">
-            {needsYou} need{needsYou === 1 ? "s" : ""} you
-          </button>
-        )}
+        {needsButton}
       </header>}
       <ArtBoard projectId={projectId} cwd={cwd} assets={boardAssets} verdicts={verdicts} tab={tab} onTab={setTab}
         hidden={stageOpen} onOpen={openSubject} planned={planned} artAgent={artAgent}
@@ -958,11 +1026,12 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                   disabled={pending?.action === "prune"} aria-keyshortcuts={i < 9 ? String(i + 1) : undefined}
                   title={take.path + " · " + verdict} onClick={() => selectTake(i)}>
                   {i < 9 && <kbd>{i + 1}</kbd>}
-                  {takeLabel(take, i)}
+                  {labels[i]}
                   <span className="dr-take-dot" aria-hidden="true" data-verdict={verdict} />
                 </button>;
               })}
             </div>
+            {needsButton}
           </div>
           <div className="dr-toolbar dr-stage-triage" role="group" aria-label="Take triage">
             {!asset.manifest?.pruned && asset.manifest?.source !== "repo-scratch" &&
@@ -971,25 +1040,23 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             {!asset.manifest?.pruned && asset.manifest?.source === "generated" &&
               <button type="button" disabled={!!pending || DEMO} aria-pressed={!!asset.manifest.pinned}
                 onClick={() => void mutateStage("pin", [asset])}>★ Pin</button>}
-            <button type="button" disabled={!footer} onClick={() =>
-              dispatchFooter.current?.querySelector<HTMLElement>("select, button")?.focus()}>✎ Send Fixes</button>
+            <button type="button" disabled={!footer || DEMO} onClick={sendFixes}>✎ Send Fixes</button>
             <form className="dr-take-reroll" onSubmit={(e) => { e.preventDefault(); void sendNewTake(); }}>
               <button type="submit" disabled={!artAgent || sendingTake || DEMO}
                 title={!artAgent ? "No live Art Agent in this project" : undefined}>↻ New Take</button>
               <input aria-label="Optional take tweak" placeholder="Optional tweak…" value={tweak} maxLength={500}
                 disabled={!artAgent || sendingTake || DEMO} onChange={(e) => setTweak(e.target.value)} />
             </form>
-            {!!pruneOthers.length && <button type="button" disabled={!!pending || DEMO}
-              onClick={() => void mutateStage("prune", pruneOthers)}>
-              Prune Other {pruneOthers.length} {pruneOthers.length === 1 ? "Take" : "Takes"} ({formatFileSize(pruneBytes)})
-            </button>}
+            {!!pruneOthers.length && <DeleteButton key={JSON.stringify([selected, ...pruneOthers.map(assetKey)])}
+              disabled={!!pending || DEMO} onDelete={() => void mutateStage("prune", pruneOthers)}
+              label={`Delete Other ${pruneOthers.length} ${pruneOthers.length === 1 ? "Take" : "Takes"} (${formatFileSize(pruneBytes)})`} />}
             {feedback && <span role={feedback.error ? "alert" : "status"}>{feedback.message}</span>}
           </div>
         </header>
         <div className="dr-layout">
           <section className="dr-preview" aria-label="Media preview">
             <AssetPreview key={selected} cwd={index.cwd} asset={asset} initialViewport={selection?.viewport}
-              onViewport={captureViewport}
+              onViewport={captureViewport} tool={tool} setTool={setTool}
               promotedAsset={resolvePromotedAsset(visualProjectAssets, index.cwd, asset.manifest?.promotedTo)}
               onPromoted={(item) => openSubject(buildSubjects(visualProjectAssets, verdicts)
                 .find((card) => card.takes.some((take) => assetKey(take) === assetKey(item))) ?? { title: item.name, takes: [item] }, item)}
@@ -1022,7 +1089,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
                 </article>;
               })}
             </div>
-            <footer ref={dispatchFooter} className="dr-inspector-footer">{footer}</footer>
+            <footer className="dr-inspector-footer">{footer}</footer>
           </aside>}
         </div>
       </>}
@@ -1035,10 +1102,11 @@ type Targets = ReturnType<typeof resolveDarkroomTargets>;
 type Agent = Targets["artAgents"][number];
 const targetLabel = ({ title, labels, id }: Agent) => [labels.profile || labels.role, title || id, labels.lane].filter(Boolean).join(" · ");
 
-function DispatchFooter({ targets, annotationCount, buildExport, onJump }: {
+function DispatchFooter({ targets, annotationCount, buildExport, onJump, controls }: {
   targets: Targets;
   annotationCount: number;
   buildExport: BuildExport;
+  controls: Ref<DispatchControls>;
   onJump: (id: string) => void;
 }) {
   const { artAgents, otherAgents, defaultTarget, hasArtAgent } = targets;
@@ -1064,10 +1132,21 @@ function DispatchFooter({ targets, annotationCount, buildExport, onJump }: {
       setSending(false);
     }
   };
+  const recipient = useRef<HTMLSelectElement>(null);
+  useImperativeHandle(controls, () => ({
+    sendFixes() {
+      if (target && artAgents.includes(target)) {
+        void send();
+        return true;
+      }
+      recipient.current?.focus();
+      return false;
+    },
+  }));
   const options = (agents: Agent[]) => agents.map(a => <option key={a.id} value={a.id}>{targetLabel(a)}</option>);
   return <>
     <label htmlFor="dr-recipient">Send to</label>
-    <select id="dr-recipient" value={target?.id ?? ""} disabled={sending || !defaultTarget}
+    <select ref={recipient} id="dr-recipient" value={target?.id ?? ""} disabled={sending || !defaultTarget}
       onChange={e => { setChoice(e.target.value); setError(""); setSent(undefined); }}>
       {!target && <option value="" disabled>{defaultTarget ? "Choose another agent" : "No live agents"}</option>}
       {hasArtAgent && <optgroup label="Art Agents">{options(artAgents)}</optgroup>}
@@ -1103,6 +1182,6 @@ export function DarkroomHost({ project, needsYou, onNeedsYou, onJump }: {
   );
   return <DarkroomView key={target.projectId} projectId={target.projectId} name={project?.team.name ?? target.name}
     onClose={closeDarkroom} needsYou={needsYou} onNeedsYou={onNeedsYou} artAgent={targets.artAgents[0]}
-    inspector={(asset, annotationCount, buildExport) => buildExport &&
-      <DispatchFooter key={asset && assetKey(asset)} targets={targets} annotationCount={annotationCount} buildExport={buildExport} onJump={onJump} />} />;
+    inspector={(asset, annotationCount, controls, buildExport) => buildExport &&
+      <DispatchFooter key={asset && assetKey(asset)} targets={targets} controls={controls} annotationCount={annotationCount} buildExport={buildExport} onJump={onJump} />} />;
 }

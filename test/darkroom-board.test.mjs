@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  addMissingSlot, assetStatus, buildSubjects, filterAudioTracks, filterSubjects, loadMissingSlots, mergeMissingSlots, parseMissingSlots,
-  otherPrunableTakes, removeMissingSlot, saveMissingSlots, subjectTitle, switchTake, takeLabel, unresolvedSlots,
+  addMissingSlot, assetStatus, buildSubjects, cleanupTakeLabel, filterAudioTracks, filterSubjects, loadMissingSlots, mergeMissingSlots, parseMissingSlots,
+  otherPrunableTakes, removeMissingSlot, saveMissingSlots, subjectTitle, switchTake, takeLabel, takeLabels, unresolvedSlots,
 } from "../src/darkroomBoard.ts";
 import { assetKey, formatAudioTime, indexGeneratedMedia, indexMedia, partitionDarkroomAudio } from "../src/darkroomLogic.ts";
 
@@ -23,6 +23,25 @@ test("normalizes legacy naming and collapses takes by stem within generated unit
   assert.deepEqual(cards.map((card) => card.takes.length).sort(), [1, 2, 2]);
   assert.ok(cards.every((card) => card.title === "Boss"));
   assert.ok(cards.some((card) => card.buckets.Good?.length && card.buckets["Needs Review"]?.length));
+});
+
+test("disambiguates duplicate take labels without changing unique labels", () => {
+  const takes = [
+    generated("boss_r1_gemini.png"),
+    generated("boss_r2_gemini.png"),
+    generated("boss_r3_codex.png"),
+    generated("boss_r4.png", { takeLabel: "Gemini #1" }),
+  ];
+  assert.deepEqual(takeLabels(takes.slice(0, 3)), ["Gemini #1", "Gemini #2", "Codex"]);
+  assert.deepEqual(takeLabels(takes), ["Gemini #2", "Gemini #3", "Codex", "Gemini #1"]);
+});
+
+test("labels Cleanup choices with a short take name, version and size", () => {
+  const gemini = generated("AI_gemini_2026-12-01_Boss_r2.png", { size: 184 * 1024 });
+  assert.equal(cleanupTakeLabel(gemini), "Gemini · r2 · 184 KB");
+  assert.equal(cleanupTakeLabel(gemini, "Gemini #2"), "Gemini #2 · r2 · 184 KB");
+  assert.equal(cleanupTakeLabel(generated("boss_v3.png", { size: 210 * 1024 })), "r3 · 210 KB");
+  assert.equal(cleanupTakeLabel(generated("scratch-second.webm", { size: 210 * 1024 })), "scratch-second.webm · 210 KB");
 });
 
 test("buckets live, persisted, promoted, scratch and pruned takes", () => {

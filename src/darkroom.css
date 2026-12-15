@@ -63,7 +63,7 @@ html:root .dr-root .dr-header .project-tabs button.boring-switch-pill.on {
   border-color: var(--dr-active);
   box-shadow: none;
 }
-.dr-root .dr-header .dr-needs {
+html:root .dr-root :is(.dr-header, .dr-stage-header) button.dr-needs {
   margin-inline-start: auto;
   color: #ffdf99;
   border-color: currentColor;
@@ -291,12 +291,21 @@ html:root .dr-root .dr-board-triage button { font-size: 12px; padding: 3px 5px; 
 .dr-slot-details p { margin: 0; white-space: pre-wrap; }
 .dr-slot-actions { padding: 0 10px 10px; }
 .dr-slot-popover {
+  position: fixed;
+  position-area: block-end span-inline-start;
+  position-try-fallbacks: flip-inline, flip-block, flip-inline flip-block;
+  inset: auto;
+  margin: 6px 0 0;
   width: min(320px, calc(100vw - 36px));
+  padding: 12px;
+  box-sizing: border-box;
+  box-shadow: 0 8px 24px #0005;
   border: 1px solid var(--dr-line);
   border-radius: 8px;
   background: var(--dr-panel);
   color: var(--dr-ink);
 }
+.dr-slot-popover h2 { margin: 0 0 10px; font-size: 15px; }
 .dr-slot-popover form, .dr-slot-popover label { display: grid; gap: 5px; }
 .dr-slot-popover form { gap: 10px; }
 html:root .dr-root .dr-slot-popover textarea {
@@ -382,7 +391,20 @@ html:root .dr-root .dr-take-strip button {
 .dr-take-dot[data-verdict="PASS"] { background: var(--dr-active); }
 .dr-take-dot[data-verdict="NEEDS_REVIEW"] { background: var(--dr-review, #ffce73); }
 .dr-take-dot[data-verdict="REJECTED"] { background: var(--dr-reject, #ff9b9b); }
-.dr-take-reroll input { width: 132px; }
+html:root .dr-root .dr-take-reroll input { min-width: 160px; width: 160px; }
+html:root .dr-root :is(.dr-board-controls, .dr-board-triage, .dr-stage-triage) button[data-confirm-delete] {
+  background: var(--dr-panel);
+  color: #ff9b9b;
+  border-color: currentColor;
+}
+html:root[data-vibe="boring"][data-theme="light"] .dr-root
+  :is(.dr-board-controls, .dr-board-triage, .dr-stage-triage) button[data-confirm-delete] {
+  color: #a52034;
+}
+html:root[data-vibe="boring"][data-theme="light"] .dr-root .dr-stage-header button.dr-needs {
+  color: #864e01;
+  border-color: currentColor;
+}
 .dr-preview > .dr-manifest { flex: 0 0 22px; flex-wrap: nowrap; }
 html:root[data-vibe="boring"][data-theme="light"] .dr-root :is(.dr-stage-header, .dr-layout) {
   --dr-bg: #eeeaf6;
@@ -402,6 +424,8 @@ html:root[data-vibe="boring"][data-theme="light"] .dr-root .dr-layout .dr-inspec
 }
 
 .dr-audio-dock {
+  position: relative;
+  z-index: 5;
   flex: none;
   background: var(--dr-panel);
   color: var(--dr-ink);
@@ -459,7 +483,12 @@ html:root .dr-root .dr-audio-strip input[type="range"] {
   color-scheme: dark;
 }
 html:root[data-vibe="boring"][data-theme="light"] .dr-root .dr-audio-strip input[type="range"] { color-scheme: light; }
-.dr-audio-drawer {
+html:root .dr-root .dr-audio-drawer {
+  position: absolute;
+  inset: auto 0 100%;
+  background: var(--dr-panel);
+  box-shadow: 0 -6px 20px #0004;
+  border-top: 1px solid var(--dr-line);
   display: flex;
   flex-direction: column;
   gap: 6px;

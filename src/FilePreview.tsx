@@ -1,3 +1,4 @@
+import { formatFileSize } from "./formatFileSize";
 import { type ReactNode, useEffect, useState } from "react";
 
 export type PreviewKind =
@@ -306,16 +307,7 @@ export function isSourceToggleable(filePath: string, mime?: string): boolean {
   return false;
 }
 
-export function formatFileSize(bytes?: number): string {
-  if (bytes === undefined || bytes === null || Number.isNaN(bytes) || bytes < 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) {
-    const kb = bytes / 1024;
-    return `${kb >= 10 ? Math.round(kb) : kb.toFixed(1)} KB`;
-  }
-  const mb = bytes / (1024 * 1024);
-  return `${mb.toFixed(2)} MB`;
-}
+export { formatFileSize };
 
 function decodeBytesToText(bytes?: Uint8Array | number[] | string | null): string {
   if (!bytes) return "";

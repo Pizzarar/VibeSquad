@@ -1,3 +1,4 @@
+import { formatFileSize } from "./formatFileSize.ts";
 import { isMediaNoise } from "../server/media-noise.mjs";
 import { assetKey, roundToken, type MediaAsset, type StageTransform } from "./darkroomLogic.ts";
 
@@ -50,16 +51,53 @@ const takeNames = ["Gemini", "Codex", "Claude", "Duet", "Canon"];
 const namedTake = (value: string) => takeNames.find((name) =>
   new RegExp("(?:^|[^a-z0-9])" + name + "(?:$|[^a-z0-9])", "i").test(value));
 
+const takeFilenameRound = (name: string) => {
+  const match = /(?:^|[_ -])[rv](\d+)(?=[_ .-]|$)/i.exec(name);
+  return match ? "r" + match[1] : undefined;
+};
+
 export function takeLabel({ name, path, manifest }: BoardAsset, index: number): string {
   const explicit = manifest?.takeLabel?.trim();
   if (explicit) return takeNames.find((label) => label.toLowerCase() === explicit.toLowerCase()) ?? explicit;
   if (manifest?.promotedTo || /(?:^|\/)(?:canon(?:ical)?|approved)\//i.test(path)) return "Canon";
-  const filenameRound = /(?:^|[_ -])[rv](\d+)(?=[_ .-]|$)/i.exec(name);
+  const filenameRound = takeFilenameRound(name);
   return namedTake([manifest?.provider, manifest?.model].join(" "))
     ?? namedTake(name)
     ?? roundToken(manifest?.round)
-    ?? (filenameRound ? "r" + filenameRound[1] : undefined)
+    ?? filenameRound
     ?? `Take ${index + 1}`;
+}
+
+export function takeLabels(takes: readonly BoardAsset[]): string[] {
+  const labels = takes.map(takeLabel);
+  const counts = new Map<string, number>();
+  for (const label of labels) {
+    const key = label.toLowerCase();
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const used = new Set(counts.keys());
+  const nextNumber = new Map<string, number>();
+  return labels.map((label) => {
+    const key = label.toLowerCase();
+    if (counts.get(key) === 1) return label;
+    let number = nextNumber.get(key) ?? 1;
+    while (used.has((label + " #" + number).toLowerCase())) number++;
+    const unique = label + " #" + number;
+    used.add(unique.toLowerCase());
+    nextNumber.set(key, number + 1);
+    return unique;
+  });
+}
+
+export function cleanupTakeLabel(take: BoardAsset, label?: string): string {
+  const { name, manifest } = take;
+  const round = takeFilenameRound(name) ?? roundToken(manifest?.round);
+  const shortName = name.replace(/^AI_.+?_\d{4}-\d{2}-\d{2}_/i, "");
+  const basename = shortName.length > 32 ? shortName.slice(0, 31) + "…" : shortName;
+  const derived = label ?? takeLabel(take, 0);
+  const title = /^Take \d+$/.test(derived) ? basename : derived;
+  const version = round && !title.toLowerCase().split(/\s+/).includes(round.toLowerCase()) ? round : undefined;
+  return [title, version, formatFileSize(manifest?.size)].filter(Boolean).join(" · ");
 }
 
 export function takeVerdict(asset: BoardAsset, verdicts: Readonly<Record<string, string>>) {
