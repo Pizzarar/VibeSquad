@@ -103,7 +103,7 @@ test("?sb= round-trips: open pushes ?sb=, and a reload restores the target from 
 test("BoringAde topbar: project tabs render next to the breadcrumb in project-scoped modes", () => {
   const a = src("BoringAde.tsx");
   assert.ok(a.includes("const storybookPresent = useStorybookPresent(view?.team.id ?? null);"), "gate reads useStorybookPresent");
-  assert.ok(a.includes("{view && mode !== \"decisions\" && mode !== \"usage\" && <ProjectTabs projectId={view.team.id} name={view.team.name} active=\"code\" storybookPresent={storybookPresent} />}"), "Decision Desk and Usage hide the project tab strip even when a project is selected");
+  assert.ok(a.includes("{view && mode !== \"decisions\" && mode !== \"usage\" && mode !== \"return\" && mode !== \"home\" && <ProjectTabs projectId={view.team.id} name={view.team.name} active=\"code\" storybookPresent={storybookPresent} />}"), "Decision Desk, Usage, Return, and Home hide the project tab strip even when a project is selected");
   assert.match(a, /className="boring-topbar-lead"/, "breadcrumb + pill grouped so the breadcrumb ellipsizes first");
 });
 
