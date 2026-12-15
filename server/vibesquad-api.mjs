@@ -68,6 +68,9 @@ import {
   PROPOSAL_ID_RE, assertAuthorizedPromise, recordProposalChoice, setProposalPromise,
   upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
 } from "./proposals.mjs";
+import {
+  readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
+} from "./preferences.mjs";
 import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
@@ -618,6 +621,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
     return new URL(url, "http://x").searchParams.get("refresh") === "1"; // bypasses the probe TTL: spawns the provider CLIs
   }
+  if (path === "/__vibesquad/preferences") return true;
   if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
@@ -1256,6 +1260,40 @@ async function handleHandoff(req, res, rootDir) {
 function proposalStage(doc, teamId, rootDir) {
   const hasSpec = !doc.proposals.length && !!readLaneSpec(teamId, doc.laneId, rootDir).content.trim();
   return summarizeLaneProposalStage(doc, { hasSpec });
+}
+
+async function handlePreferences(req, res, caller, rootDir, operation) {
+  const read = req.method === "GET" && !operation;
+  if (caller.kind !== "owner" && (!read || caller.kind !== "agent" || caller.role === "tester" || testerDeviceOf(req))) {
+    return sendJson(res, 403, { ok: false, error: "forbidden" });
+  }
+  if (!read && req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  try {
+    const body = read ? Object.fromEntries(new URL(req.url, "http://x").searchParams) : await readBody(req, 128 * 1024);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return sendJson(res, 400, { ok: false, error: "Expected a JSON object" });
+    }
+    let team = body.team ?? body.teamId;
+    if (caller.kind === "agent") team = bindAgentTeam(caller, team, "preferences");
+    if (read) {
+      const scope = body.scope ?? "effective";
+      const doc = scope === "effective" ? resolveEffectivePreferences(team) : readPreferences(scope, team);
+      if (doc.unreadable) return sendJson(res, 409, { ok: false, error: doc.error, code: "PREFERENCES_UNREADABLE" });
+      return sendFor(req, res, 200, { ok: true, ...doc }, rootDir);
+    }
+    const actor = { kind: "owner", id: "owner" };
+    let result;
+    if (operation === "promote") result = promotePreferenceToStudio(team, body.key, { force: body.force }, actor);
+    else if (operation === "feedback") result = recordPreferenceFeedback(team, body, actor);
+    else result = setPreference(body.scope ?? "project", body, actor, team);
+    return sendFor(req, res, 200, result, rootDir);
+  } catch (e) {
+    if (sendServerFsError(res, e, "preferences", { status: 503, retryable: true })) return;
+    if ([400, 403, 404, 409].includes(e?.statusCode)) {
+      return sendFor(req, res, e.statusCode, { ok: false, error: e.message, code: e.code, conflicts: e.conflicts }, rootDir);
+    }
+    return sendCaughtError(req, res, e, "preferences", { rootDir });
+  }
 }
 
 function withAuthorizationState(proposal) {
@@ -3288,12 +3326,16 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         return sendJson(res, 403, { ok: false, error: "owner-only" });
       }
       if (caller.kind !== "agent") return sendJson(res, 403, { error: READ_ONLY_ERROR, readOnly: true });
+      if (req.method === "GET" && path === "/__vibesquad/preferences") return handlePreferences(req, res, caller, rootDir);
       if (req.method === "GET" && path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
       if (!write || !agentWriteAllowed(path)) return sendJson(res, 403, { error: `agent ${caller.id} may not ${req.method} ${path} (owner-only route)` });
     }
     const cachedRead = (run) => readOnlyCache(path, owner, run);
     // An owner write (install, toggle) can change what those reads return.
     if (write && owner) readOnlyCache.clear();
+    if (path === "/__vibesquad/preferences") return handlePreferences(req, res, caller, rootDir);
+    if (path === "/__vibesquad/preferences/promote") return handlePreferences(req, res, caller, rootDir, "promote");
+    if (path === "/__vibesquad/preferences/feedback") return handlePreferences(req, res, caller, rootDir, "feedback");
     // The proposal endpoint applies its own 128 KiB limit (400) before the general size check.
     if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir);
     if (path === "/__vibesquad/proposals/dispatch-check") return handleProposals(req, res, caller, rootDir, "dispatch-check");
