@@ -31,9 +31,9 @@ static func json_safe(v: Variant, depth: int = 0) -> Variant:
 		TYPE_STRING_NAME, TYPE_NODE_PATH:
 			return str(v)
 		TYPE_VECTOR2, TYPE_VECTOR2I:
-			return {"x": v.x, "y": v.y}
+			return {"x": json_safe(v.x, depth), "y": json_safe(v.y, depth)}
 		TYPE_VECTOR3, TYPE_VECTOR3I:
-			return {"x": v.x, "y": v.y, "z": v.z}
+			return {"x": json_safe(v.x, depth), "y": json_safe(v.y, depth), "z": json_safe(v.z, depth)}
 		TYPE_COLOR:
 			return v.to_html()
 		TYPE_DICTIONARY:
@@ -67,6 +67,29 @@ static func cap_state(state: Variant) -> Variant:
 	while keep > 0 and (bytes[keep] & 0xC0) == 0x80: # don't cut inside a multibyte char
 		keep -= 1
 	return bytes.slice(0, keep).get_string_from_utf8() + TRUNC_MARKER
+
+
+## Drops malformed encounter headers and normalizes values for JSON consumers.
+static func clean_encounters(records: Variant) -> Array[Dictionary]:
+	var out: Array[Dictionary] = []
+	if not records is Array:
+		return out
+	var slug := RegEx.create_from_string("\\A[a-z0-9_-]+\\z")
+	for record: Variant in records:
+		if not record is Dictionary:
+			continue
+		var id: Variant = record.get("id")
+		var label: Variant = record.get("label")
+		var reach: Variant = record.get("reach")
+		if not id is String or slug.search(id) == null:
+			continue
+		if not label is String or label.strip_edges().is_empty() or not reach is Dictionary:
+			continue
+		var scene: Variant = reach.get("scene")
+		if not scene is String or scene.strip_edges().is_empty():
+			continue
+		out.append(json_safe(record))
+	return out
 
 
 static func clip_log_lines(lines: Array) -> Array:
