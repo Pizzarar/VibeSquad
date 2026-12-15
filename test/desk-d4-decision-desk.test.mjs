@@ -312,16 +312,24 @@ test("D4 URL state: ?view=decisions parses and serializes cleanly", () => {
   assert.deepEqual(parseUrlState("?team=vs&agent=a&view=decisions"), { team: "vs", agent: "a", slot: null, tab: null });
 });
 
-test("D4 BoringAde wiring: default landing is Decision Desk, sidebar entry switches to it, and ?view=decisions routes cleanly", () => {
+test("D4 BoringAde wiring: Home is the default and Decision Desk opens from the sidebar or URL", () => {
   hs.slots = [];
   globalThis.__calls = [];
   globalThis.location = { search: "" };
   const v = squad();
   const baseProps = { views: [v], view: v, onSelectSquad: () => {}, onOpenPin: () => {}, onSpinUpPin: () => {}, onSpinUpOverlord: () => {}, onAddBuddy: () => {}, onNewSquad: () => {}, onSettings: () => {}, onSuccessor: () => {} };
-  BoringApp(baseProps); // mount effect switches default landing to Decision Desk
   hs.i = 0;
   const t = BoringApp(baseProps);
-  assert.ok(byId(t, "boring-decisions-view"), "bare URL lands on Decision Desk by default");
+  assert.equal(byId(t, "boring-decisions-view"), null, "bare URL leaves Decision Desk closed");
+  byId(t, "boring-decisions-nav").props.onClick();
+  hs.i = 0;
+  assert.ok(byId(BoringApp(baseProps), "boring-decisions-view"));
+  globalThis.location = { search: "?view=decisions" };
+  hs.slots = [];
+  hs.i = 0;
+  BoringApp(baseProps);
+  hs.i = 0;
+  assert.ok(byId(BoringApp(baseProps), "boring-decisions-view"));
   assert.ok(byId(t, "boring-decisions-nav"), "sidebar Decisions · N entry is present");
   assert.equal(byId(t, "boring-project-view"), null);
   assert.deepEqual(boringLandingFromUrl([v], "?view=decisions"), { mode: "decisions", teamId: null });

@@ -43,7 +43,6 @@ import { BoringReturnView } from "./BoringReturnView";
 import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringHome } from "./BoringHome";
-import { isHomeLandingEnabled } from "./homePortfolio";
 import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionCount } from "./BoringDecisionDesk";
 
 export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirstLaunchVibePicker } from "./FirstRunModal";
@@ -542,7 +541,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   const [decisionProject, setDecisionProject] = useState<string | null>(url0?.decisionProject ?? null);
   const [mode, setMode] = useState<Mode>(() => {
     if (takeColdUsageFocus()) return "usage";
-    if (owner && (url0?.view === "home" || (!url0?.view && !url0?.team && !url0?.agent && isHomeLandingEnabled()))) return "home";
+    if (owner && (url0?.view === "home" || (url0 && !url0.view && !url0.team && !url0.agent))) return "home";
     if (owner && url0?.view === "return") return "return";
     return urlKeys0?.slot || urlLane0 ? "chat" : "project";
   });
@@ -919,7 +918,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   const laneLabel =
     sel.laneId === "_overlord" || sel.laneId === "_riffbot" || sel.laneId === "_desk" ? "Desk" : sel.laneId === "_bugs" ? "Bugs" : selModel.conversations.find((c) => c.laneId === sel.laneId)?.name ?? null;
   // R7-1: a deep link waiting on the roster shows a bare breadcrumb + "Opening agent…", never the default project's Overview.
-  const opening = boringDeepLinkPending({ rosterLoaded: !!rosterLoaded, activeAgentId });
+  const opening = !homeView && boringDeepLinkPending({ rosterLoaded: !!rosterLoaded, activeAgentId });
   const crumbs = opening ? [{ key: "project" as const, label: "Opening…" }] : boringBreadcrumb({ project: selView?.team.name ?? "", mode, laneLabel: splitEmptyActive ? (rightCard && panes.activePane === "right" ? rightCardName(rightCard) : "Split · pick an agent") : sel.laneId ? laneLabel : null, agentLabel: sel.agentLabel, tab: overviewTab });
   const firstCrumbLabel = crumbs.length > 1 ? crumbs[0].label : null;
   const firstCrumbRef = useRef<HTMLButtonElement | null>(null);
@@ -1598,7 +1597,9 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         )}
         {!opening && homeView && (
           <div className="boring-dashboard-wrap">
-            <BoringHome key={ownerName} owner={ownerName} views={allViews} now={now}
+            <BoringHome key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
+              onNewProject={onNewSquad} projectModel={boringSidebarModel}
+              renderDirection={team => <DirectionChip project={team.name} direction={team.direction} />}
               onOpenDecide={id => { setDecisionProject(id); setMode("decisions"); }}
               onOpenProject={id => { setOverviewTab("overview", id); openProject(id); }} />
           </div>

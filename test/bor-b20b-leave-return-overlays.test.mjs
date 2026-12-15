@@ -69,7 +69,7 @@ async function checkContrast(button) {
 }
 
 for (const theme of ["dark", "light"]) {
-  test(`B20b/B20c: ${theme} shell overlays and optional Home at 1280×720 and 1920×1080`, { timeout: 180_000 }, async t => {
+  test(`B20b/B20c: ${theme} shell overlays and Home landing at 1280×720 and 1920×1080`, { timeout: 180_000 }, async t => {
     const chromium = resolvePlaywright({ npx: false })?.chromium;
     const exe = findBrowser();
     assert.ok(chromium && exe, "B20b requires Playwright and Chromium");
@@ -171,16 +171,16 @@ for (const theme of ["dark", "light"]) {
             ],
           });
           page = landing.page;
-          await page.getByTestId("boring-decisions-view").waitFor();
           const home = page.getByTestId("boring-home-view");
-          assert.equal(await home.count(), 0);
+          await home.waitFor();
+          await page.waitForURL("**/?view=home");
           const openHome = async () => {
             await page.getByRole("button", { name: "Home", exact: true }).click();
             await page.waitForURL("**/?view=home");
             await home.getByRole("heading", { name: "Watch", exact: true }).waitFor();
           };
           await openHome();
-          await home.getByRole("button", { name: /Garden/ }).waitFor();
+          await home.getByRole("region", { name: "Watch" }).getByRole("button", { name: /Garden/ }).waitFor();
           await shot("home");
           await project("vibesquad").click();
           await page.getByTestId("boring-project-view").waitFor();
@@ -190,7 +190,6 @@ for (const theme of ["dark", "light"]) {
           await trinity.getByTestId("boring-core-riffbot").click();
           await home.waitFor({ state: "hidden" });
           await openHome();
-          await home.getByRole("checkbox", { name: "Open Home on launch" }).check();
           await page.goto(baseUrl + "/");
           await home.waitFor();
           await page.waitForURL("**/?view=home");
