@@ -750,7 +750,12 @@ const subscribeFilterOverrides = (f: () => void) => {
   return () => void filterSubs.delete(f);
 };
 
-/** Sidebar hook: subscribes to the filtered open decision count and keeps it fresh in the background. */
+/** Station badge retains the last count when the shared feed refresh fails. */
+export function useDecisionRefreshError(): boolean {
+  return useSyncExternalStore(subscribeStore, () => Boolean(storeState.error), () => false);
+}
+
+/** Station hook: subscribes to the filtered open decision count and keeps it fresh in the background. */
 export function useDecisionCount(views: readonly TeamView[] = [], folders: readonly FolderDef[] = []): number {
   const s = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const overrides = useSyncExternalStore(subscribeFilterOverrides, getFilterOverrides, () => EMPTY_OVERRIDES);

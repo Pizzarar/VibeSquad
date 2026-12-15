@@ -135,7 +135,7 @@ for (const theme of ["dark", "light"]) {
             const overview = page.getByTestId("boring-project-view");
             const trigger = overview.getByTestId("boring-direction-menu-btn");
             const chip = header.getByTestId("boring-direction-chip");
-            const topItems = ".boring-breadcrumb, .project-tabs, .boring-direction-chip, .boring-direction-summary, .boring-topbar-switcher, .boring-topbar-actions";
+            const topItems = ".project-tabs, .boring-direction-chip, .boring-direction-summary, .boring-topbar-switcher, .boring-topbar-actions";
             const openProject = id => page.getByTestId(`boring-project-header-${id}`).click();
             const lane = page.getByTestId("boring-conv-ui-bois").locator(".boring-conv-title");
             const openChat = async () => {
@@ -144,7 +144,7 @@ for (const theme of ["dark", "light"]) {
               await page.getByTestId("boring-chat-column").waitFor();
             };
             const shotLabel = access === "owner" && width === 1920 ? theme : `${theme}-${access}-${width}`;
-            const crumbs = header.getByTestId("boring-breadcrumb");
+            const crumbs = page.getByTestId("boring-breadcrumb");
             const projectCrumb = crumbs.getByTestId("boring-crumb-project");
             const laneCrumb = crumbs.getByTestId("boring-crumb-lane");
             const checkCrumb = async crumb => assert.ok(await crumb.evaluate(el => el.scrollWidth <= el.clientWidth + 1), `Clipped crumb: ${await crumb.textContent()}`);
@@ -155,7 +155,7 @@ for (const theme of ["dark", "light"]) {
             assert.equal(await chip.getAttribute("aria-label"), expectedTitle);
             assert.equal(await chip.getAttribute("title"), expectedTitle);
             assert.equal(await chip.evaluate(el => el.tagName), "SPAN");
-            await checkHeader(header, topItems, ".boring-breadcrumb");
+            await checkHeader(header, topItems);
             await checkCrumb(projectCrumb);
             const overviewText = await checkChip(chip, 5);
             await checkHeader(overview.locator(".boring-overview-bar"), ".boring-overview-tabs > button, .boring-overview-actions button");
@@ -201,7 +201,7 @@ for (const theme of ["dark", "light"]) {
             await button.waitFor();
             const chatHeight = (await header.boundingBox()).height;
             await checkContrast(button);
-            await checkHeader(header, topItems, ".boring-topbar-switcher, .boring-breadcrumb");
+            await checkHeader(header, topItems, ".boring-topbar-switcher");
             assert.equal(await laneCrumb.textContent(), await lane.locator(".boring-row-label").textContent());
             await checkCrumb(projectCrumb);
             await checkCrumb(laneCrumb);
