@@ -259,7 +259,9 @@ test("2c. Expanded-vs-collapsed project badge sum also holds after the clock pas
 test("3. Exactly one selected sidebar row in every state", { timeout: TEST_MS }, guard("inv3", async () => {
   const bad = [];
   for (const s of STATES) {
-    await s.go();
+    // Global stations select their station button. Exercise the initial sidebar selection on a project deep link.
+    if (s.id === "initial") await load("&team=vibesquad");
+    else await s.go();
     const rows = (await selectedRows()).filter((r) => r.visible);
     if (rows.length !== 1) { bad.push(`${s.id}: ${rows.length} selected ${JSON.stringify(rows.map((r) => r.tid ?? r.cls))}`); await shot(`inv3-${s.id}`); }
   }

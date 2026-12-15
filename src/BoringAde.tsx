@@ -1576,7 +1576,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
           </div>
         )}
         {!opening && mode === "usage" && (
-          <div className="boring-dashboard-wrap" data-testid="boring-usage-view">
+          <div className="boring-dashboard-wrap boring-usage-wrap" data-testid="boring-usage-view">
             <UsageDashboard perfection={{ pin: perfectionPin(views), onOpen: (p) => { setMode("chat"); setSelectedLaneId(p.lane.id); return onOpenPin(p); } }} />
           </div>
         )}
