@@ -540,11 +540,11 @@ const SAMPLE_WORDS = new Set(`a about account across actually adjust all already
   are as at available balance be because been before better both but can can't cap capped card cards change
   choice choose clarify clear collapse confused consider considered could current did didn't different do does don't done each easy
   enough even every expand expanding explanation explain fine first for forever format from get getting give
-  go going had has have here's how i i'm if in initial input is it it's just keep keeps last lean leans let
+  go going had has have here's how huh i i'm if in initial input is it it's just keep keeps last lean leans let
   line lines list long longer make many may mean message missing more most much need next no normal not now
   of ok okay on one only option options or other our out output overview part please point prompt question
   ready reply report right same say scroll scrolling see should short shorter show simple so something still
-  summary sure table tell text than that the their them then there these they thing this those through time
+  summary sure table tell text than that the their them then there these they thing this those through time tldr
   to too turn two up update updates usage use using very want was way we were what when where which why will
   with without words work would wrong wwrong yes you your another anotehr inital teh wont`.split(/\s+/));
 
@@ -576,22 +576,18 @@ export async function auditPreferences({ home = process.env.VIBESQUAD_HOME || pa
     if (!feedback) continue;
     const { signal, reason, previousOutput = preferenceSample(input.preferenceReply.text, 150) } = feedback;
     const snippet = feedback.snippet ?? preferenceSample(input.text);
-    const signature = snippet.replace(/\[redacted\]|…/g, '').toLowerCase().replace(/[^a-z]+/g, ' ').trim();
-    if (!signature) continue;
     evidence.push({ signal, snippet, previousOutput, reason });
-    if (!groups.has(signal)) groups.set(signal, { evidenceCount: 0, snippets: new Map() });
-    const group = groups.get(signal);
-    group.evidenceCount++;
-    if (!group.snippets.has(signature)) group.snippets.set(signature, snippet);
+    if (!groups.has(signal)) groups.set(signal, []);
+    groups.get(signal).push(snippet);
   }
   return {
     cachedInputs, presentationInputs, evidence,
     candidates: [...groups.entries()]
-      .filter(([, group]) => group.snippets.size >= 2)
-      .sort(([a, first], [b, second]) => second.evidenceCount - first.evidenceCount || a.localeCompare(b))
+      .filter(([, group]) => group.length >= 2)
+      .sort(([a, first], [b, second]) => second.length - first.length || a.localeCompare(b))
       .slice(0, 5)
-      .map(([signal, { evidenceCount, snippets }]) => ({
-        signal, ...PREFERENCE_RULES[signal], evidenceCount, snippets: [...snippets.values()].slice(0, 2),
+      .map(([signal, snippets]) => ({
+        signal, ...PREFERENCE_RULES[signal], evidenceCount: snippets.length, snippets: snippets.slice(0, 2),
       })),
   };
 }
@@ -612,7 +608,7 @@ function formatPreferences({ cachedInputs, presentationInputs, evidence, candida
       ...alternatives.map((alt) => `  Alternative: ${alt}`),
       ...snippets.map((snippet) => `  - ${snippet}`),
     ]),
-    ...(!candidates.length ? ['No candidates with two distinct excerpts.'] : []),
+    ...(!candidates.length ? ['No candidates with two distinct evidence events.'] : []),
   ].join('\n');
 }
 

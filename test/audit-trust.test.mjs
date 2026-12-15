@@ -40,7 +40,7 @@ const log = (m, type, text, fields) => ({
   ts: new Date(when(m)).toISOString(), agent: 'agent-a', lane: 'lane-a', type, text, ...fields,
 });
 
-test('mines current cached owner labels and requires two distinct private excerpts', async (t) => {
+test('mines current cached owner labels and requires two evidence events', async (t) => {
   const { home, run, lines } = fixture(t);
   const start = 23 * 1440;
   run('prefs-run', 'prefs-lane', [
@@ -108,6 +108,41 @@ test('mines current cached owner labels and requires two distinct private excerp
   assert.throws(() => parseTrustArgs(['--prefs', '--backfill']), /cache-only/);
   assert.throws(() => parseTrustArgs(['--prefs', '--eval-fixture']), /cache-only/);
 });
+
+test('counts terse feedback and distinct events with identical redacted excerpts', async (t) => {
+  const { home, run, lines } = fixture(t);
+  const location = input(7, 'd:\\exports?', { seq: 4 });
+  run('prefs-run', 'prefs-lane', [
+    output(0, 'The change uses the old path for the current run.'),
+    input(1, 'huh?', { seq: 1 }),
+    output(2, 'This is the long answer.'),
+    input(3, 'tldr', { seq: 2 }),
+    output(4, 'Saved in DropOff.'),
+    input(5, 'c:\\dropoff?', { seq: 3 }),
+    output(6, 'Copied to Exports.'),
+    location,
+    output(8, 'Copied to Exports.'),
+    { ...location, ts: when(9) },
+  ]);
+  lines('trust/labels.jsonl', ['clarify', 'reformat', 'clarify', 'clarify'].map((sub, i) => ({
+    agentId: 'prefs-run', seq: i + 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
+    label: { bucket: 'presentation', sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
+  })));
+
+  const report = await auditPreferences({ home, since: when(0), now: when(10) });
+  assert.equal(report.cachedInputs, 4);
+  assert.equal(report.presentationInputs, 4);
+  assert.deepEqual(report.evidence.map(({ signal, snippet }) => [signal, snippet]), [
+    ['clarify', 'huh?'], ['reformat', 'tldr'], ['location', '[drive path]?'], ['location', '[drive path]?'],
+  ]);
+  assert.equal(report.candidates.length, 1);
+  const [candidate] = report.candidates;
+  assert.equal(candidate.signal, 'location');
+  assert.equal(candidate.evidenceCount, 2);
+  assert.deepEqual(candidate.snippets, ['[drive path]?', '[drive path]?']);
+  assert.doesNotMatch(JSON.stringify(report), /dropoff|exports/i);
+});
+
 test('cached troubleshooting, verification, and perspective labels do not count as preference evidence', async (t) => {
   const { home, run, lines } = fixture(t);
   const cases = [
