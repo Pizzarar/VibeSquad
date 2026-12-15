@@ -17,6 +17,8 @@ export const SEARCH_MAX_MATCHES = 500;
 export const SEARCH_MAX_LINE = 200;
 export const SEARCH_TIMEOUT_MS = 10_000;
 export const FILES_MAX = 20_000;
+// Match project-relative directories, before either listing backend spends its file budget.
+export const isMediaNoise = (path) => /^(?:docs\/(?:ux-review|shots|lanes\/[^/]+\/ux-)|playtest\/screenshots|tools\/visual_goldens|src-tauri\/icons|scratch\/shots)[^/]*\//i.test(path);
 export const isMediaPath = (path) => /\.(png|jpe?g|gif|webp|svg|bmp|ico|mp3|wav|ogg|m4a|mp4|webm|mov)$/i.test(path);
 const FILES_TTL_MS = 30_000;
 const SKIP_DIRS = new Set([".git", "node_modules", ".worktrees", "dist", "build", "target", ".next", ".venv", "__pycache__"]);
@@ -261,10 +263,10 @@ const fileInflight = new Map(); // real cwd -> in-flight listFilesAsync (single-
 
 /** listFiles() for the request handlers (idea-518): same cache and result, but `git ls-files` runs async (it was a
  * spawnSync on the server loop, up to SEARCH_TIMEOUT_MS per cold call). Concurrent cold calls for one dir share a spawn. */
-export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), media = false } = {}) {
+export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), media = false, includeNoise = false } = {}) {
   const cwd = realOr(rawCwd);
-  const key = media ? `media:${cwd}` : cwd;
-  const accepts = media ? isMediaPath : undefined;
+  const key = media ? `media:${includeNoise}:${cwd}` : cwd;
+  const accepts = media ? (path) => isMediaPath(path) && (includeNoise || !isMediaNoise(slash(path))) : undefined;
   const hit = fileCache.get(key);
   if (hit && !refresh && now - hit.at < FILES_TTL_MS) return Promise.resolve(hit.value);
   const inflight = fileInflight.get(key);
@@ -315,7 +317,7 @@ export function handleFileList(req, res, roots, sendJson, projectCwd) {
   if (project && !cwd) return sendJson(res, 404, { ok: false, error: "No project folder is configured." });
   return confined(cwd ?? "", roots, (c) => {
     if (c.error) return sendJson(res, c.status ?? 400, { ok: false, error: c.error });
-    return listFilesAsync(c.cwd, { refresh: params.get("refresh") === "1", media }).then(
+    return listFilesAsync(c.cwd, { refresh: params.get("refresh") === "1", media, includeNoise: params.get("includeNoise") === "1" }).then(
       (v) => sendJson(res, 200, { ok: true, ...v, ...(media ? { cwd: c.cwd } : {}) }),
       (e) => sendJson(res, 500, { ok: false, error: String(e?.message ?? e) }),
     );

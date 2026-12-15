@@ -49,7 +49,7 @@ import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { briefRootFor, primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
 import { ADE_GATED_READ_PATHS, isUnsafeRoot, handleFileList, handleFsList, handleFsMutation, handleFsWatch, handleFsRead, handleFsResolve, handleSearch } from "./file-search.mjs";
-import { handleDarkroomAssets } from "./darkroom-assets.mjs";
+import { handleDarkroomAssets, handleDarkroomMutation } from "./darkroom-assets.mjs";
 import { handleSecretInputRequest } from "./secret-input.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -3654,6 +3654,11 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         return handleWorkspacePackageScripts(req, res, rootDir, opts);
       case "/__vibesquad/files":
         return handleFileList(req, res, navRoots(rootDir, opts), sendJson, resolveSquadRoot);
+      case "/__vibesquad/darkroom/pin":
+      case "/__vibesquad/darkroom/status":
+      case "/__vibesquad/darkroom/prune":
+        // cwd is a request field here, confined like the media reads before any filesystem mutation.
+        return handleDarkroomMutation(req, res, navRoots(rootDir, opts), sendJson, readBody, owner);
       case "/__vibesquad/darkroom/generated":
       case "/__vibesquad/darkroom/asset":
         return handleDarkroomAssets(req, res, navRoots(rootDir, opts), sendJson);

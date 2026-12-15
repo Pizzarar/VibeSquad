@@ -23,10 +23,11 @@ type MediaLoad = { url: string; size: number } | { error: string };
 
 function useMedia(cwd: string, asset: MediaAsset, enabled = true) {
   const { path, manifest } = asset;
-  const generatedUrl = manifest && generatedMediaUrl(cwd, manifest);
+  const pruned = manifest?.pruned;
+  const generatedUrl = manifest && !pruned && generatedMediaUrl(cwd, manifest);
   const [media, setMedia] = useState<MediaLoad>();
   useEffect(() => {
-    if (!enabled) return;
+    if (!enabled || pruned) return;
     const abort = new AbortController();
     let url: string | undefined;
     const read = generatedUrl
@@ -52,8 +53,8 @@ function useMedia(cwd: string, asset: MediaAsset, enabled = true) {
       abort.abort();
       if (url) URL.revokeObjectURL(url);
     };
-  }, [cwd, path, generatedUrl, enabled]);
-  return media;
+  }, [cwd, path, generatedUrl, enabled, pruned]);
+  return pruned ? undefined : media;
 }
 
 const dimensions = (size: Size) => `${size.width} × ${size.height}`;
@@ -66,7 +67,7 @@ function AssetRow({ asset, cwd, selected, onSelect }: { asset: MediaAsset; cwd: 
   const image = asset.kind === "image";
   const media = useMedia(cwd, asset, image && visible);
   const manifest = asset.manifest;
-  const sourceDetails = manifest && [manifest.source, roundToken(manifest.round), manifest.verdict].filter(Boolean).join(" · ");
+  const sourceDetails = manifest && [manifest.source, roundToken(manifest.round), manifest.verdict, manifest.pruned && "Pruned"].filter(Boolean).join(" · ");
   useEffect(() => {
     if (selected) row.current?.scrollIntoView({ block: "nearest" });
   }, [selected]);
@@ -85,7 +86,7 @@ function AssetRow({ asset, cwd, selected, onSelect }: { asset: MediaAsset; cwd: 
   return (
     <button ref={row} type="button" className="dr-asset" aria-pressed={selected} aria-label={asset.path} title={failed || (media && "error" in media) ? "Thumbnail unavailable" : undefined} onClick={onSelect}>
       <span className="dr-thumb" aria-hidden="true">
-        {media && "url" in media && !failed
+        {manifest?.pruned ? "–" : media && "url" in media && !failed
           ? <img src={media.url} alt="" onError={() => setFailed(true)}
               onLoad={({ currentTarget: el }) => setImageSize({ width: el.naturalWidth, height: el.naturalHeight })} />
           : image ? failed || (media && "error" in media) ? "×" : "…" : asset.kind}
@@ -316,7 +317,8 @@ function AssetPreview({ cwd, asset, overlay, promotedAsset, onPromoted, ...annot
         onClick={() => onPromoted(promotedAsset)}>Promoted to {promotedAsset.path}</button>
         : manifest.promotedTo && <span title={manifest.promotedTo}>Promoted to {manifest.promotedTo} (unavailable)</span>}
     </div>}
-    {!media ? <div className="dr-stage dr-stage-message" role="status">Loading preview…</div>
+    {manifest?.pruned ? <div className="dr-stage dr-stage-message">Pruned · Metadata only</div>
+      : !media ? <div className="dr-stage dr-stage-message" role="status">Loading preview…</div>
       : "error" in media || failed ? <div className="dr-stage dr-stage-message" role="status">{"error" in media ? media.error : "This format could not be played by the browser."}</div>
       : asset.kind === "image" ? <ImageStage src={media.url} overlay={overlay} {...annotationState} />
       : <div className="dr-stage dr-player">

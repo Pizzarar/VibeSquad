@@ -19,12 +19,18 @@ export type GeneratedAssetItem = {
   provider?: string;
   model?: string;
   verdict?: string;
+  pinned?: boolean;
+  pruned?: boolean;
+  takeLabel?: string;
+  layer?: string;
+  anchorRef?: string;
   palette?: string;
   promotedTo?: string;
   ts?: string;
 };
 export type GeneratedAssetIndex = {
   items: GeneratedAssetItem[];
+  verdicts?: Record<string, string>; // keyed by assetKey for project and scratch media
   counts: { generated: number; scratch: number; repoScratch: number };
   truncated: boolean;
 };
@@ -87,7 +93,8 @@ export function filterMedia(
     if (!manifest) return false;
     if (roundToken(manifest.round) === query) return true;
     const { unit, lane, kind: tagKind, tags, prompt, verdict, palette, provider, model, agent, promotedTo } = manifest;
-    return [manifest.name, unit, lane, tagKind, ...(tags ?? []), prompt, verdict, palette, provider, model, agent, promotedTo]
+    return [manifest.name, unit, lane, tagKind, ...(tags ?? []), prompt, verdict, palette, provider, model, agent, promotedTo,
+      manifest.takeLabel, manifest.layer, manifest.anchorRef]
       .some((field) => field?.toLowerCase().includes(query));
   });
 }

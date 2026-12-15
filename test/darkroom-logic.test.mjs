@@ -142,3 +142,29 @@ test("encodes generated routes and resolves promotions only to indexed canon ass
     assert.equal(resolvePromotedAsset(assets, cwd, target), undefined);
   }
 });
+
+test("media noise opt-in is isolated from the default index and quick open", async (t) => {
+  const cwd = await mkdtemp(join(tmpdir(), "vs-darkroom-noise-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  const art = ["art", "assets", "public", "AI_GENERATED", "docs/art", "assets/docs/shots"];
+  const noise = ["docs/ux-review-r2", "docs/shots", "docs/lanes/game/ux-abc", "playtest/screenshots2",
+    "tools/visual_goldens-test", "src-tauri/icons", "scratch/shots-old"];
+  for (const dir of [...art, ...noise]) {
+    await mkdir(join(cwd, dir), { recursive: true });
+    await writeFile(join(cwd, dir, "a.png"), "");
+  }
+  const list = (query) => handleFileList(
+    { method: "GET", url: "/__vibesquad/files?media=1&project=test" + query }, {}, [cwd],
+    (_res, _status, body) => body.files, () => cwd,
+  );
+  const expected = art.map((dir) => dir + "/a.png").sort();
+  assert.deepEqual(await list(""), expected);
+  assert.deepEqual(await list("&includeNoise=1"), (await listFilesAsync(cwd)).files);
+  assert.deepEqual(await list(""), expected);
+});
+
+test("pruned takes retain searchable art metadata", () => {
+  const assets = indexGeneratedMedia([{ ...generatedItem, pruned: true, pinned: false, takeLabel: "Moon", layer: "fog", anchorRef: "ref42" }]);
+  assert.equal(assets[0].manifest.pruned, true);
+  for (const query of ["moon", "fog", "ref42"]) assert.deepEqual(filterMedia(assets, query, "all"), assets);
+});
