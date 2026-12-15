@@ -3,6 +3,7 @@
 // named lead has logged `vs log restart-feedback "drained restart"`; a restart that then succeeds logs
 // `restart-feedback: restart-done` and tells each asked lead, so they lift the hold. No new verb or log type: the
 // handshake rides the existing restart-feedback metric subtype (stored as type "metric", text "restart-feedback: ...").
+import { checkStampAgainstTip } from "./stale-runtime.mjs";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -476,4 +477,44 @@ export function checkDrainGuard(action, { vsHome, env = process.env, override = 
     ? `${action}: ${DRAIN_OVERRIDE_FLAG}: going ahead during the coordinated drain (owner's per-run OK; logged restart-feedback in ${lead ? `${lead.team}/${lead.lane}` : "the log"}).`
     : `${action}: ${DRAIN_OVERRIDE_FLAG}: going ahead during the coordinated drain (owner's per-run OK), but the restart-feedback log failed (${logged.error}); tell the asked leads.`;
   return { ok: true, overridden: true, pending, logged, text, note };
+}
+
+export const WARM_SESSION_TRIAL_MS = 600_000;
+
+function matchesSha(a, b) {
+  return typeof a === "string" && typeof b === "string" &&
+    /^[a-f\d]{7,64}$/i.test(a) && /^[a-f\d]{7,64}$/i.test(b) &&
+    (a.toLowerCase().startsWith(b.toLowerCase()) || b.toLowerCase().startsWith(a.toLowerCase()));
+}
+
+// A restart is machine-wide, but its tip belongs to the requesting project/lane.
+// A named work item pins the request even if it was parked during the drain.
+export function reconcileRestartWithWork(req, workRecords = [], { stamp } = {}) {
+  const expectedTip = req.expectedTip || (req.sync?.ok && typeof req.sync.commit === "string" && req.sync.commit.trim()) || req.tip;
+  const check = checkStampAgainstTip(stamp, expectedTip);
+  const verifiedTip = check.checked && check.match ? check.stampCommit : null;
+  const relevant = workRecords.filter(w => req.workId ? w.workId === req.workId :
+    (!w.state || w.state === "active") && (!req.team || req.team === w.project) && (!req.lane || req.lane === w.lane));
+  const mismatches = relevant.filter(w => !matchesSha(w.verificationSha, verifiedTip) ||
+    !matchesSha(w.verificationSha, check.tipCommit)).map(({ workId, verificationSha }) => ({ workId, verificationSha }));
+  if (req.workId && !relevant.length) mismatches.push({ workId: req.workId, verificationSha: null });
+  const stampMismatch = check.checked && !check.match;
+  return { ok: !stampMismatch && !mismatches.length, stampMismatch, expectedTip: check.tipCommit ?? expectedTip, stampCommit: check.stampCommit, mismatches };
+}
+
+export function planUnattendedLeadReconstruction(work, {
+  now = Date.now(), warmSessionTrialMs = Number(process.env.VS_WARM_SESSION_TRIAL_MS ?? WARM_SESSION_TRIAL_MS),
+  liveSession, verifiedTip,
+} = {}) {
+  const last = liveSession?.lastActiveAt ?? liveSession?.lastActivityAt;
+  const age = Number(now) - (typeof last === "number" ? last : Date.parse(last));
+  const warm = liveSession?.live === true && liveSession.warm !== false && age >= 0 &&
+    Number.isFinite(warmSessionTrialMs) && age < warmSessionTrialMs &&
+    matchesSha(work.verificationSha, verifiedTip) &&
+    (!liveSession.workId || liveSession.workId === work.workId) &&
+    matchesSha(liveSession.verificationSha, verifiedTip) && matchesSha(liveSession.verificationSha, work.verificationSha);
+  return {
+    mode: warm ? "warm" : "checkpoint", labels: { "vs.warm": warm ? "10" : "0" },
+    workId: work.workId, checkpoint: work.checkpoints?.at(-1) ?? null,
+  };
 }

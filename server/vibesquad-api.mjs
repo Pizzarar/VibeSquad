@@ -34,10 +34,11 @@ import { fileURLToPath } from "node:url";
 import { redactHostPathTokens, redactHostPaths } from "./redact-host-paths.mjs";
 import { isRelayRequest } from "./relay-tunnel.mjs";
 import { inspectFirstRunStatus } from "./first-run.mjs";
-import { foldersOf, isTeamAsleep, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
+import { foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
 import * as playable from "./playable-versions.mjs";
+import * as scheduler from "./studio-scheduler.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
@@ -593,6 +594,9 @@ function bindCallerId(caller, body, what) {
 }
 
 // GETs a read-only loopback caller still can't make: they hand out a credential, write a key, or launch provider CLIs.
+const SCHEDULER_PATH = "/__vibesquad/scheduler";
+const isSchedulerPath = path => path === SCHEDULER_PATH || String(path).startsWith(SCHEDULER_PATH + "/");
+
 export function isGatedRead(pathOrMethod, urlOrPath = "") {
   const path =
     typeof urlOrPath === "string" && urlOrPath.startsWith("/") && !String(pathOrMethod ?? "").startsWith("/")
@@ -602,6 +606,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
     typeof urlOrPath === "string" && urlOrPath.startsWith("/") && !String(pathOrMethod ?? "").startsWith("/")
       ? urlOrPath
       : urlOrPath;
+  if (isSchedulerPath(path)) return true;
   if (path === "/__vibesquad/push/vapid-public-key") return true; // creates and writes vapid.json on first call
   if (path === "/__vibesquad/devices" || path === "/__vibesquad/pair/pending") return true; // X1 E4a M3: device inventory, pending pairings
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
@@ -1506,6 +1511,40 @@ function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROO
   if (!status) return sendServerError(res, e, what, st >= 500 && st < 600 ? { status: st } : undefined);
   if (!res.headersSent) sendFor(req, res, status, { ok: false, error: String(e?.message ?? e) }, rootDir);
   return true;
+}
+
+async function handleScheduler(req, res, path, caller, rootDir, opts) {
+  if (caller.kind !== "owner") return sendJson(res, 403, { error: "scheduler requires owner" });
+  const route = path.slice(SCHEDULER_PATH.length);
+  const ok = data => sendFor(req, res, 200, { ok: true, ...data }, rootDir);
+  const storage = { rootDir, homeDir: opts.homeDir };
+  try {
+    if (req.method === "GET") {
+      const params = new URL(req.url, "http://x").searchParams;
+      const filter = { ...storage, project: params.get("project"), lane: params.get("lane") };
+      if (route === "/status") return ok(scheduler.schedulerStatus(filter));
+      if (route === "/work") return ok({ work: scheduler.listWork(filter) });
+      const match = route.match(/^\/work\/([^/]+)$/);
+      if (match) return ok({ work: scheduler.getWork(match[1], storage) });
+    } else if (req.method === "POST") {
+      const body = await readCleanBody(req);
+      if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "expected object" });
+      const deps = { ...storage, backend: opts.backend ?? sharedRunnerBackend(), releaseWorkersFn: opts.releaseWorkersFn,
+        appendLog: opts.appendLog ?? appendVsLogEntry };
+      if (route === "/work") return ok({ work: await scheduler.createWork(body, deps) });
+      const match = route.match(/^\/work\/([^/]+)\/checkpoint$/);
+      if (match) return ok({ work: await scheduler.checkpointWork(match[1], body, deps) });
+      const actions = { "/posture": scheduler.setProjectPosture, "/hold": scheduler.holdHere,
+        "/unhold": scheduler.unhold, "/resume": scheduler.resumeProject };
+      if (Object.hasOwn(actions, route)) {
+        const result = await actions[route](body, deps);
+        return ok(result.workId ? { work: result } : { project: result });
+      }
+    } else return sendJson(res, 405, { error: "method not allowed" });
+    return sendJson(res, 404, { error: "unknown scheduler route" });
+  } catch (e) {
+    return sendCaughtError(req, res, e, "scheduler", { rootDir });
+  }
 }
 
 async function handleVersions(req, res, path, caller, rootDir, opts) {
@@ -2737,7 +2776,7 @@ function ownerPlaytestCard(cardId, team) {
 async function deliverTesterCard(cardId, rootDir, agentClient = null, { teamId = null, ownerPlaytest = false } = {}) {
   // B11a: a tester card for an asleep Squad stays parked (undelivered) until the owner wakes the folder or sends it by hand.
   // The owner's own playtest report is owner-typed and always goes through.
-  if (!ownerPlaytest && teamId && isTeamAsleep(String(teamId), readTeamsConfig(rootDir))) {
+  if (!ownerPlaytest && teamId && scheduler.isWorkWakeBlocked({ project: String(teamId) }, { rootDir })) {
     return { delivered: false, reason: "Squad asleep", agentId: null };
   }
   try {
@@ -3028,6 +3067,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
+    if (isSchedulerPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
     if (path === VERSIONS_PATH || path.startsWith(VERSIONS_PATH + "/")) {
       return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }

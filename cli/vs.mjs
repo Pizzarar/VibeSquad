@@ -349,6 +349,7 @@ export function parseArgs(argv) {
     "closes",
     "stepTimeout",
   ]);
+  const schedulerFields = new Set(["workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "summary"]);
   const booleans = new Set([
     "sinceMe",
     "quiet",
@@ -403,15 +404,16 @@ export function parseArgs(argv) {
     const key = rawKey.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 
     const proposal = flags._[0] === "proposal";
-    if (booleans.has(key) && !(proposal && PROPOSAL_FIELDS.has(key))) {
+    const commandValue = (proposal && PROPOSAL_FIELDS.has(key)) || (flags._[0] === "scheduler" && schedulerFields.has(key));
+    if (booleans.has(key) && !commandValue) {
       flags[key] = true;
       continue;
     }
-    if (!valued.has(key) && !(proposal && PROPOSAL_FIELDS.has(key))) throw new Error(`unknown option "--${rawKey}"`);
+    if (!valued.has(key) && !commandValue) throw new Error(`unknown option "--${rawKey}"`);
     let value = inline;
     if (value === undefined) {
       value = argv[++i];
-      if (value === undefined || (proposal && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
+      if (value === undefined || ((proposal || flags._[0] === "scheduler") && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
     }
     if (key === "ref") flags.ref.push(value);
     else if (key === "alt") flags.alt.push(value);
@@ -622,6 +624,10 @@ Usage:
   vs pin new "<name>" --brief "<idea>" [--team <squad>] [--force]
   vs pin merge <from-lane> <into-lane> [--note "<shared contract>"] [--team <squad>]   owner, the same-Squad Overlord or hub Buddy only
   vs pin hide|unhide|remove <lane> [--team <squad>] [--force] [--json]   owner or the same-Squad Overlord only (idea-632): hide sets hidden (unhide reverses), remove sets state removed (vs pin new "<name>" reopens it); refuses the hub lane, and a lane with live agents unless --force (agents are never archived)
+  vs scheduler status [<project>] | posture <project> push|maintain|park | resume <project> [push|maintain] [--json]
+  vs scheduler hold|unhold <project> [--work-id <id>] [--reason <text>] [--json]
+  vs scheduler work list [--project <p>] [--lane <l>] | work show <id> | work checkpoint <id> [--summary <text>] [--next-action <text>] [--last-playable-ref <ref>] [--direction-ref <ref>] [--verification-sha <sha>] [--json]
+  All scheduler writes accept --idempotency-key <key>.
   vs version <register|list|session|pin|unpin|played|protect|unprotect|prune> [--project <p>] [--json]   playable builds and judging session (prune previews unless --apply)
   vs spec [show] [--lane <lane>] [--team <team>]
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
@@ -3920,7 +3926,45 @@ function commandLesson(flags) {
 // Main
 // ---------------------------------------------------------------------------
 
+export async function commandScheduler(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
+  assertOwnerShell("vs scheduler", ctx.env);
+  const [action = "status", target, value, extra] = flags._;
+  const base = "/__vibesquad/scheduler";
+  const { reason, workId, idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha } = flags;
+  const usage = () => { throw new Error("usage: vs scheduler status|posture|hold|unhold|resume|work list|show|checkpoint (vs --help)"); };
+  if (extra || (workId && !["hold", "unhold"].includes(action))) usage();
+  let result;
+  if ((action === "status" || (action === "work" && target === "list")) && !value) {
+    const query = new URLSearchParams();
+    const project = action === "status" ? target ?? flags.project : flags.project;
+    if (project) query.set("project", project);
+    if (flags.lane) query.set("lane", flags.lane);
+    result = await getFromVsServer(ctx, base + "/" + action + (query.size ? "?" + query : ""));
+  } else if (action === "work" && /^wrk_[a-z0-9]+_[a-f0-9]{6}$/.test(value)) {
+    const path = base + "/work/" + value;
+    if (target === "show") result = await getFromVsServer(ctx, path);
+    else if (target === "checkpoint") result = await postToVsServer(ctx, path + "/checkpoint",
+      { idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha });
+    else usage();
+  } else if (["posture", "hold", "unhold", "resume"].includes(action) && (target || workId)) {
+    if ((action === "posture" && !value) || (["hold", "unhold"].includes(action) && value)) usage();
+    result = await postToVsServer(ctx, base + "/" + action, { project: target, posture: value, reason, workId, idempotencyKey });
+  } else usage();
+  if (flags.json) out(JSON.stringify(result) + "\n");
+  else {
+    const projects = result.project ? [result.project] : Object.values(result.projects ?? {});
+    const work = Array.isArray(result.work) ? result.work : result.work ? [result.work] : [];
+    const lines = [
+      ...projects.map(p => [p.project, p.posture, p.held && "held", p.asleep && "asleep"].filter(Boolean).join(" ")),
+      ...work.map(w => [w.workId, w.project + "/" + w.lane, w.kind, w.state, w.nextAction].filter(Boolean).join(" ")),
+    ];
+    out((lines.join("\n") || "No scheduler work") + "\n");
+  }
+  return 0;
+}
+
 export const KNOWN_VERBS = [
+  "scheduler",
   "art",
   "whoami",
   "who",
@@ -4287,6 +4331,7 @@ export function main(argv) {
     if (command === "handoff") return commandHandoff(flags);
     if (command === "inbox") return commandInbox(flags);
     if (command === "pin") return commandPin(flags);
+    if (command === "scheduler") return commandScheduler(flags);
     if (command === "version") {
       if (flags.apply && argv.some(arg => arg.startsWith("--apply="))) throw new Error("use --apply without a value, or omit it for a dry run");
       return commandVersion(flags);

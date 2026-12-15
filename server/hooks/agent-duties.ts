@@ -39,9 +39,8 @@ import {
   resolveAgentIdentity,
   resolveLeadWinner,
   topicOf,
-  isTeamAsleep,
-  readTeamsConfig,
 } from "../identity.mjs";
+import { isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { tailLinesSync } from "../log-tail.mjs";
@@ -4620,9 +4619,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // ---- Hook 3: event-driven lead wakeups ---------------------------------
 
     /** B11a: never throws; an unreadable registry counts as awake so a config fault never silences a Squad. */
-    const teamAsleep = (team: string): boolean => {
+    const teamAsleep = (team: string, lane?: string): boolean => {
       try {
-        return deps.teamAsleep ? deps.teamAsleep(team) : isTeamAsleep(String(team ?? ""), readTeamsConfig(REPO_ROOT));
+        return deps.teamAsleep ? deps.teamAsleep(team) : isWorkWakeBlocked({ project: team, lane }, { rootDir: REPO_ROOT, homeDir: baseDir() });
       } catch {
         return false;
       }
@@ -4821,7 +4820,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       // idea-450: a duplicate [done] line (a digest re-running `vs log done`) must not wake the lead a second time.
       if (entry.type === "done" && duplicateDoneRelay(entry)) return;
       // B11a: an asleep Squad's lead is not woken by agent log lines; the owner's own `you` lines still wake it.
-      if (!isOwnerWake(entry) && teamAsleep(team)) return;
+      if (!isOwnerWake(entry) && teamAsleep(team, entry.lane)) return;
       queueWake(team, entry);
     }
 
@@ -5092,7 +5091,7 @@ ${detail}` : text, refs: [d.setId] };
         refs: agent.id ? [String(agent.id)] : [],
       });
       // B11a: an asleep Squad's lead is not woken by a former lead's children finishing.
-      if (teamAsleep(where.team)) return;
+      if (teamAsleep(where.team, where.lane)) return;
       queueWake(where.team, {
         ts: new Date().toISOString(),
         agent: String(agent.id ?? "former-lead"),
@@ -5432,7 +5431,7 @@ ${detail}` : text, refs: [d.setId] };
       for (const { team, lane, entries: queued } of byKey.values()) {
         try {
           // B11a: events buffered before the Squad went to sleep no longer wake its lead; owner lines still do.
-          const entries = teamAsleep(team) ? queued.filter(isOwnerWake) : queued;
+          const entries = teamAsleep(team, lane) ? queued.filter(isOwnerWake) : queued;
           if (!entries.length) continue;
           const lead = await findLead(paseo, team, lane);
           if (!lead) continue;
@@ -5592,7 +5591,7 @@ ${detail}` : text, refs: [d.setId] };
         // B11a: the Squad went to sleep while these waited. Non-owner events are dropped; a watch ping is dropped WITHOUT
         // markAttempted, so the watch engine (which holds asleep Squads) re-offers it after the wake.
         const sleepTeam = teamOf(liveLead.labels, liveLead.cwd)?.team;
-        if (sleepTeam && teamAsleep(sleepTeam)) {
+        if (sleepTeam && teamAsleep(sleepTeam, liveLead.labels?.lane)) {
           const held = pendingWake.get(leadId) ?? [];
           const owner = held.filter(isOwnerWake);
           if (owner.length !== held.length) {

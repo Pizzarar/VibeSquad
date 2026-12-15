@@ -43,7 +43,9 @@ import { checkStampAgainstTip, readBuildStamp } from "./stale-runtime.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { execOffLoop } from "./git-spawn.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
-import { DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
+import { isWorkWakeBlocked, wakeState } from "./studio-scheduler.mjs";
+export { reconcileRestartWithWork, planUnattendedLeadReconstruction, WARM_SESSION_TRIAL_MS } from "./restart-coord.mjs";
+import { planUnattendedLeadReconstruction, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { asleepTeamIds, isLiveAgent, loadTeamsRegistry, readTeamsConfig, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { toAgent } from "./backend/runner-backend.mjs";
@@ -607,6 +609,26 @@ export function progressLine(p, now = Date.now()) {
 function event(req, at, text) {
   req.events = [...(req.events ?? []), { at, text }].slice(-EVENTS_MAX);
 }
+// Only a single, already associated live session can skip checkpoint reconstruction.
+function planLeadWake(active, agent, verifiedTip, now) {
+  const single = active.length === 1 ? active[0] : null;
+  const liveSession = single && agent?.labels?.["vs.work-id"] === single.workId ? {
+    live: !agent.lost && ["idle", "running"].includes(agent.status),
+    verificationSha: agent.labels["vs.verification-sha"],
+    lastActiveAt: agent.lastProgressAt ?? agent.lastActivityAt,
+  } : null;
+  const plans = active.map(w => planUnattendedLeadReconstruction(w, { now, liveSession, verifiedTip }));
+  const labels = { ...plans[0].labels, "vs.work-id": single?.workId ?? "" };
+  let context = "";
+  for (const [index, plan] of plans.entries()) {
+    if (plan.mode !== "checkpoint") continue;
+    const { nextAction, lastPlayableRef, directionRef } = active[index];
+    const position = plan.checkpoint ?? { nextAction, lastPlayableRef, directionRef };
+    context += "\nResume " + plan.workId + " from " + JSON.stringify(position);
+  }
+  return { labels, context };
+}
+
 function abort(req, at, reason) {
   if (req.next) {
     abort(req.next, at, `cancelled because ${req.id} aborted`);
@@ -650,7 +672,7 @@ export function pendingLeads(req) {
  * read while firing BEFORE the results; idea-653: a dead script pid with no result aborts). Returns the side effects for the driver, which persists `req` BEFORE running any of them:
  * { kind: "ask", leadId, text } | { kind: "log", text } | { kind: "fire" } | { kind: "send", leadId, text }.
  */
-export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, results = [], asleep = null, verdicts = null, progress = null, stamp = null, requesterWatched = false } = {}) {
+export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false } = {}) {
   const actions = [];
   const at = iso(now);
   req.asked ??= {};
@@ -801,22 +823,23 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
         // idea-1406 / L3: compare the runtime build-stamp commit against the sha resolved at sync time
         // (`req.sync.commit`) when sync ran, so branch-name tips (`master`, `origin/master`) are pinned
         // to the synced sha instead of re-resolving local refs at done time.
-        const expectedTip = (req.sync?.ok && typeof req.sync.commit === "string" && req.sync.commit.trim())
-          ? req.sync.commit.trim()
-          : req.tip;
-        const stampCheck = checkStampAgainstTip(stamp, expectedTip);
-        if (stampCheck.checked && !stampCheck.match) {
-          const got = stampCheck.stampCommit.slice(0, 7);
-          const want = (stampCheck.tipCommit ?? expectedTip).slice(0, 7);
+        const workCheck = reconcileRestartWithWork(req, workRecords, { stamp });
+        if (workCheck.stampMismatch) {
+          const got = workCheck.stampCommit.slice(0, 7);
+          const want = workCheck.expectedTip.slice(0, 7);
           req.result = {
             file: r.file ?? null,
             ok: false,
             degraded: true,
-            stampCommit: stampCheck.stampCommit,
-            expectedTip: stampCheck.tipCommit ?? expectedTip,
+            stampCommit: workCheck.stampCommit,
+            expectedTip: workCheck.expectedTip,
             finishedAt: r.finishedAt ?? null,
           };
           abort(req, at, `${DONE_TEXT} FAILED (build-stamp mismatch; runtime ${got} != tip ${want})`);
+        } else if (!workCheck.ok) {
+          req.result = { ...workCheck, file: r.file ?? null, degraded: true, finishedAt: r.finishedAt ?? null };
+          const details = cleanHead(workCheck.mismatches.map(w => w.workId + "=" + (w.verificationSha || "missing")).join(", "), 600);
+          abort(req, at, `${DONE_TEXT} FAILED (work verificationSha mismatch: ${details}; tip ${workCheck.expectedTip}, stamp ${workCheck.stampCommit ?? "missing"})`);
         } else {
           req.state = "done";
           req.doneAt = at;
@@ -1264,6 +1287,7 @@ export function createRestartRequestLoop({
   env = process.env,
   listAgents,
   listAgentsWithArchived = null,
+  updateLeadLabels = null,
   heldList = async () => null,
   runVs = (args) => runVsAsync(args),
   // idea-695: the fire names the request's requester, so its own held work does not hold or defer the restart it asked for.
@@ -1340,7 +1364,10 @@ export function createRestartRequestLoop({
     let results = [];
     let asleep = null;
     let verdicts = null;
-    try { asleep = asleepTeams(); } catch { asleep = null; }
+    try { asleep = new Set(asleepTeams()); } catch { asleep = new Set(); }
+    for (const [id, p] of Object.entries(wakeState({ homeDir: vsHomeOf(home) }).projects)) {
+      if (p.held || p.posture === "park") asleep.add(id);
+    }
     const scanAt = now();
     if (open && due) {
       let agents = null;
@@ -1366,6 +1393,7 @@ export function createRestartRequestLoop({
     }
     let progress = null;
     let stamp = null;
+    let liveAgents = [];
     // H1b: read at close, on the request as stepRequest closes it (state, result), not on this pre-step snapshot.
     const requesterWatched = (final) => requesterWatch(final);
     if (!open) {
@@ -1385,6 +1413,7 @@ export function createRestartRequestLoop({
         let agents = null;
         try { agents = await listAgents(); } catch (e) { log(`restart-request: post-restart agent list failed: ${e?.message ?? e}`); }
         if (Array.isArray(agents)) {
+          liveAgents = agents;
           const reg = teams();
           if (agents.length > 0 || (Array.isArray(reg) && reg.length > 0)) {
             leads = liveLeads(agents, reg);
@@ -1392,11 +1421,13 @@ export function createRestartRequestLoop({
         }
       }
     }
+    const schedulerOpts = { homeDir: vsHomeOf(home) };
+    const workRecords = cur.state === "firing" ? Object.values(wakeState(schedulerOpts).work) : [];
     const { req, actions, successor } = await mutateAsync(home, (doc) => {
       if (!doc.current || doc.current.id !== cur.id) return { req: doc.current, actions: [] };
       const req = doc.current;
       const ms = now();
-      const actions = stepRequest(req, { now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched });
+      const actions = stepRequest(req, { workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched });
       // Commit both sides of the handoff under the same lock. A crash leaves either the firing
       // parent with its successor or the new drain, never a done parent with stranded work.
       if (req.state === "done" && req.next) {
@@ -1520,6 +1551,18 @@ export function createRestartRequestLoop({
         }
         if (sentTo.has(a.leadId)) continue;
         sentTo.add(a.leadId);
+        const lead = leads?.find(l => l.leadId === a.leadId);
+        if (lead && isWorkWakeBlocked({ project: lead.team, lane: lead.lane }, schedulerOpts)) continue;
+        if (lead && req.state === "done") {
+          const active = workRecords.filter(w => w.project === lead.team && w.lane === lead.lane && w.state === "active");
+          if (active.length) {
+            const agent = liveAgents.find(x => x.id === lead.leadId);
+            const plan = planLeadWake(active, agent, stamp?.commit, now());
+            try { await updateLeadLabels?.(lead.leadId, plan.labels); }
+            catch (e) { log(`restart-request: could not label ${lead.leadId}: ${e.message}`); }
+            a.text += plan.context;
+          }
+        }
       }
       const r = await runVs(a.kind === "log" ? logArgs(req, a.text) : ["send", a.leadId, a.text]).catch((e) => ({ ok: false, error: String(e?.message ?? e) }));
       if (a.kind === "ask") outcomes[a.leadId] = r;
@@ -1572,6 +1615,7 @@ export async function startRestartRequestLoop({ home, log = (l) => console.warn(
     home,
     log,
     listAgents: () => backend.listAgents(),
+    updateLeadLabels: (id, labels) => backend.updateAgent(id, { labels }),
     listAgentsWithArchived: () => backend.listAgents({ filter: { includeArchived: true } }),
     heldList: async () => heldListFromHealth(await backend.rc.request("GET", "/health", undefined, { restartWait: false })),
     drain: {

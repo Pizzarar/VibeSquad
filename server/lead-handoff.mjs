@@ -1,3 +1,4 @@
+import { listWork } from "./studio-scheduler.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -380,6 +381,19 @@ export function findOpenWorkersForLead(agents, oldLead, teamId, laneId) {
   });
 }
 
+function activeWork(teamId, laneId, baseHome) {
+  return listWork({ project: teamId, lane: laneId, homeDir: getBaseHome(baseHome) })
+    .filter(w => w.state === "active")
+    .map(({ workId, promiseRef, authRevision, verificationSha, checkpoints, nextAction, lastPlayableRef, directionRef }) => ({
+      workId, promiseRef, authRevision, verificationSha, checkpointId: checkpoints.at(-1)?.id ?? null,
+      nextAction, lastPlayableRef, directionRef,
+    }));
+}
+
+function workLines(work) {
+  return work.length ? ["## Active scheduler work", ...work.map(w => defangPromptFences(JSON.stringify(w))), ""] : [];
+}
+
 export function synthesizeHandoffPacket({
   lead,
   teamId,
@@ -390,6 +404,7 @@ export function synthesizeHandoffPacket({
   rootDir = REPO_ROOT,
   baseHome,
   reason = "auto",
+  work = activeWork(teamId, laneId, baseHome),
 }) {
   const ord = parseLeadOrd(lead);
   const packetPath = getHandoffPacketPath(teamId, laneId, baseHome);
@@ -411,6 +426,7 @@ export function synthesizeHandoffPacket({
     `- **Predecessor Lead:** ${lead?.title || lead?.id} (${lead?.id || "unknown"})`,
     `- **Generated:** ${now} (auto-generated handoff packet: ${reason})`,
     "",
+    ...workLines(work),
     "## Open Workers in Flight",
     "",
   ];
@@ -459,6 +475,7 @@ export function synthesizeHandoffPacket({
 
   return {
     path: packetPath,
+    work,
     snapshotPath,
     content,
     logEntries,
@@ -494,6 +511,7 @@ export function buildSuccessorPrompt({
   latestPlan,
   openWorkers = [],
   steer = "",
+  work = [],
   alreadyRetired = false,
   provider = "",
 }) {
@@ -516,6 +534,7 @@ export function buildSuccessorPrompt({
     `- **Brainstorm summary:** \`${summaryPath}\``,
     `- **Latest plan:** \`${latestPlan}\``,
     "",
+    ...workLines(work),
     "### Open Workers Re-pointed to You",
     ...workerLines,
     "",
@@ -873,6 +892,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     // Never overwrite a predecessor-written packet: synthesize only when none exists, when the existing one is older
     // than this predecessor's own creation, or when the caller forced it (e.g. the 300k hard cap).
+    const work = activeWork(teamId, laneId, getBase());
     const synthesizeNow = !packetExists || packetStale || forceSynthesize;
     if (synthesizeNow) {
       const synthReason = !packetExists ? "no packet" : packetStale ? "stale packet" : "forced synthesis";
@@ -886,6 +906,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         rootDir,
         baseHome: getBase(),
         reason: synthReason,
+        work,
       });
       packetContent = syn.content;
       synthesized = true;
@@ -934,6 +955,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       latestPlan,
       openWorkers,
       steer,
+      work: synthesized ? [] : work,
       alreadyRetired: retireNow,
       provider: spawnCfg?.provider,
     });
@@ -945,6 +967,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
       role: "lead",
       ord: String(nextOrd),
       profile: profileName,
+      ...(work.length ? { "vs.warm": "0" } : {}),
+      ...(work.length === 1 ? { "vs.work-id": work[0].workId, "vs.verification-sha": work[0].verificationSha ?? "" } : {}),
       "vs.handoff-from": oldLead.id,
       "vs.handoff-trigger": trigger,
       ...(failoverText ? { "vs.failover": failoverText } : {}),
