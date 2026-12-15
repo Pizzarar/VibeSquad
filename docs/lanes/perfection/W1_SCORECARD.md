@@ -46,21 +46,21 @@ The run read Haiku labels from `<VIBESQUAD_HOME>/trust/labels.jsonl` and `<VIBES
 
 The live rerun for December 1 onward reported **112 open Desk questions**, with a median age of **9.53 d** and a p90 age of **10.9 d**. The open count and ages come from the Decision Desk snapshot at the end of the report window. Decide clearance reported **too few (n=1)**.
 
-The stall cohort contains logged blockers and failed completions. Review waits require wording that identifies review as pending work. Specific causes such as test or build failures and owner approval take precedence over review-wait wording. The review-failed bucket counts completed FAIL verdicts from recorded reviews, historical verdict lines, and explicit verdict text. The scorecard also shows up to five redacted excerpts from the residual classification cohort.
+The stall cohort contains logged blockers and failed completions. Earlier stall counts were inflated by PASS reports containing failure language such as “0 fail.” The completion filter now uses the effective verdict when present and ignores zero-failure counts. An explicit review verdict takes precedence over a digest status prefix.
+
+Review waits require wording that identifies review as pending work. Specific causes such as test or build failure and owner approval take precedence over review-wait wording. The review-failed bucket covers completed FAIL verdicts and historical review summaries that report findings. The partial-handoff bucket includes explicit reports of unfinished or partly completed work. The scorecard also shows up to five redacted excerpts from the residual classification cohort.
 
 ~~~text
-Stalls by cause: quota 22, restart/drain 13, quiet-hours 0, owner-wait 13, crash/no-report 11, missing-context 0, review-waits 0, review-failed 365, unverified-report 45, conflicting-result 190, soft/context-limit 84, interrupted 38, partial-handoff 28, test/build-failure 7, other 213
+Stalls by cause: quota 20, restart/drain 5, quiet-hours 0, owner-wait 12, crash/no-report 11, missing-context 0, review-waits 0, review-failed 395, unverified-report 50, soft/context-limit 84, interrupted 38, partial-handoff 46, test/build-failure 7, other 143
 ~~~
 
-Manual validation used 20 rows per bucket, selected by sorting stable row hashes in each of the three largest buckets.
+Manual validation used 20 rows per bucket, selected by sorting stable row hashes in each of the three largest buckets. Rows had to belong to the stall cohort and match the cause to count as correct.
 
 | Bucket | Correct | What the sample showed |
 | --- | ---: | --- |
-| review-failed | 20/20 | All sampled rows reported completed FAIL verdicts. |
-| other | 3/20 | Misses included free-form review findings, incomplete handoffs, test failures, and PASS reports admitted by the failure filter. |
-| conflicting-result | 1/20 | One PASS report recorded a nonzero test failure on the baseline. The other 19 used failure language for examples such as zero failures, expected negative checks, or earlier failures. |
-
-The inherited completion filter admits any done row with a standalone FAIL token. The sample counts judge the reported outcomes, including rows admitted by that filter.
+| review-failed | 20/20 | All sampled rows reported a completed review with findings that blocked PASS. |
+| other | 6/20 | Remaining misses included free-form test and timeout reports, incomplete work, mixed review summaries, and a review pass embedded in a NO-VERDICT report. |
+| soft/context-limit | 20/20 | All sampled rows identified the soft or context limit as the reason work stopped. |
 
 ### Top five plans by delivery cost
 

@@ -430,7 +430,7 @@ test('clearing the Desk omits asker self-closes and displays timings from five m
 test('splits former Other stalls while preserving original cause precedence and reporting raw excerpts', () => {
   const texts = [
     'FAIL: stopped at soft limit', 'FAIL: stopped at soft limit', 'UNVERIFIED (digest logged nothing): FAIL',
-    'PASS: artifacts checked', 'FAIL: stopped at step 1', 'FAIL: build failed', 'FAIL: WIP checkpoint',
+    'FAIL: stopped at step 1', 'FAIL: build failed', 'FAIL: WIP checkpoint',
     'FAIL: stopped at soft limit waiting for reviewer', 'FAIL: unclear outcome',
   ];
   const report = computeW1Scorecard({ window, logs: texts.map((text, i) =>
@@ -438,13 +438,37 @@ test('splits former Other stalls while preserving original cause precedence and 
   const { stallsByCause, topFormerOtherStallTexts } = report.friction;
   assert.equal(Object.values(stallsByCause).reduce((sum, count) => sum + count, 0), texts.length);
   assert.deepEqual(Object.fromEntries(Object.entries(stallsByCause).filter(([, count]) => count)), {
-    'unverified-report': 1, 'conflicting-result': 1, 'soft/context-limit': 3,
+    'unverified-report': 1, 'soft/context-limit': 3,
     interrupted: 1, 'test/build-failure': 1, 'partial-handoff': 1, other: 1,
   });
   assert.deepEqual(topFormerOtherStallTexts[0], { text: texts[0], count: 2 });
   const output = formatW1Scorecard(report);
   assert.match(output, /2 × FAIL: stopped at soft limit/);
   assert.ok(output.indexOf('Top former Other stall texts:') < output.indexOf('Stalls by cause:'));
+});
+
+test('sets the stall cohort from the completion verdict and ignores zero failure counts', () => {
+  const cases = [
+    { text: 'PASS: targeted tests pass (0 fail)' },
+    { text: '**PASS**: old fixtures fail as expected; regression suite green' },
+    { text: 'PASS 0/0/1 abc1234 reviewer=Review — 0 fail' },
+    { text: 'PASS: artifacts checked', pass: false },
+    { text: 'Regression fixtures fail only on the old build', pass: true },
+    { text: 'FAIL: **PASS** · shipped; 0 fail' },
+    { text: 'Targeted tests 42 pass, 0 fail' },
+    { text: 'Checks finished with zero tests failing; fail=0' },
+    { text: 'FAIL: 0' },
+    { text: 'FAIL: 0 test failures; acceptance criteria missing', stalls: true },
+    { text: '1 fail and 0 test failures recorded in different suites', stalls: true },
+    { text: 'FAIL: tests failed; previous run was PASS', stalls: true },
+    { text: 'PASS: **UX verdict: FAIL**', stalls: true },
+    { text: 'FAIL: previous verdict PASS was superseded', stalls: true },
+  ];
+  for (const { stalls, ...fields } of cases) {
+    const { friction } = computeW1Scorecard({ window, logs: [row(1, { type: 'done', ...fields })] });
+    assert.equal(Object.values(friction.stallsByCause).reduce((total, count) => total + count, 0),
+      Number(Boolean(stalls)), fields.text);
+  }
 });
 
 test('classifies review stalls by the reported outcome and gives specific blockers priority', () => {
@@ -461,6 +485,13 @@ test('classifies review stalls by the reported outcome and gives specific blocke
       reviewer: 'rn-000000000001', line: 'FAIL 0/1/0 abc1234',
     } }],
     ['review-failed', { type: 'done', text: 'PASS: **UX verdict: FAIL**' }],
+    ['review-failed', { type: 'done', text: 'FAIL: UX re-review at abc1234; 0 critical, 1 major, 3 minor' }],
+    ['review-failed', { type: 'done', text: 'FAIL: sec review of the port: 1 major finding' }],
+    ['review-failed', { type: 'done', text: 'FAIL: UX R1 on abc1234. M1 confirm dialog closes early.' }],
+    ['review-failed', { type: 'done', text: 'FAIL: FAIL 0/1/0 abc1234. Tests passed.' }],
+    ['partial-handoff', { type: 'done', text: 'FAIL: handoff not finished; screenshots still to take' }],
+    ['partial-handoff', { type: 'done', text: 'FAIL: context checkpoint before finishing' }],
+    ['partial-handoff', { type: 'done', text: 'FAIL: partly done; docs and fixtures remain' }],
     ['other', { type: 'done', text: 'FAIL: reviewer=Review', refs: ['review-pending'] }],
     ['other', { type: 'done', text: 'FAIL: review finished' }],
   ];

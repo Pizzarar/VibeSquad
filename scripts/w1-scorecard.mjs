@@ -82,9 +82,39 @@ function branchNames(entry) {
 const LEAD_TRANSFER = /^lead rn-[0-9a-f]+ -> rn-[0-9a-f]+/i;
 const PLAN_FIELD = /\bplan=(?:["`']([^"`']+)["`']|([^\s,;)`]+))/gi;
 const LIFECYCLE_TYPES = new Set(['done', 'blocker', 'needs-you', 'decision']);
-const isFailed = (entry) => entry.pass === false || /\bFAIL\b/i.test(entry.text ?? '');
-const isPass = (entry) => entry.type === 'done' && !isFailed(entry) &&
-  (entry.pass === true || /\bPASS\b/i.test(entry.text ?? ''));
+const ZERO_FAILURE_COUNT = /\b(?:(?:0+|zero)\s+(?:tests?\s+)?(?:fail(?:ed|ures?|ing tests?)?)|(?:fail(?:ed|ures?)?)\s*[:=]\s*0+(?!\s+(?:tests?\s+)?fail(?:ed|ures?)?\b))\b/gi;
+const COMPLETION_PREFIX = /^\s*(?:\(auto\)\s*)?[*_`]*(PASS|FAIL)\b[*_`]*\s*:?\s*/i;
+const LABELED_VERDICT = /^\s*[*_`]*(?:(?:UX|code|review)\s+)?verdict\s*[:=]?\s*[*_`]*(PASS|FAIL)\b/i;
+const NESTED_VERDICT = /^\s*(?:\*\*(PASS|FAIL)\*\*|(PASS|FAIL):)/i;
+
+function recordedReviewVerdict(entry, text) {
+  if (entry.type !== 'done') return null;
+  return entryVerdict(entry)?.verdict ?? parseVerdictLine(text)?.verdict ??
+    parseVerdictLine(text.replace(COMPLETION_PREFIX, ''))?.verdict ?? null;
+}
+
+function effectiveVerdict(entry, text) {
+  const reviewVerdict = recordedReviewVerdict(entry, text);
+  if (reviewVerdict) return reviewVerdict;
+  const prefix = COMPLETION_PREFIX.exec(text);
+  const body = text.slice(prefix?.[0].length ?? 0);
+  // Historical digests can prepend their own status to the worker's verdict.
+  const labeled = LABELED_VERDICT.exec(body);
+  const nested = prefix && NESTED_VERDICT.exec(body);
+  return (labeled?.[1] ?? nested?.[1] ?? nested?.[2] ?? prefix?.[1])?.toUpperCase();
+}
+
+function completionVerdict(entry) {
+  const text = (entry.text ?? '').replace(ZERO_FAILURE_COUNT, ' ');
+  const verdict = effectiveVerdict(entry, text);
+  if (verdict) return verdict;
+  if (entry.pass === true) return 'PASS';
+  if (entry.pass === false || /\bFAIL\b/i.test(text)) return 'FAIL';
+  return /\bPASS\b/i.test(text) ? 'PASS' : null;
+}
+
+const isFailed = (entry) => completionVerdict(entry) === 'FAIL';
+const isPass = (entry) => entry.type === 'done' && completionVerdict(entry) === 'PASS';
 const isComplete = (entry, record) => {
   if (isPass(entry)) return true;
   if (isFailed(entry) || !['decision', 'done'].includes(entry.type)) return false;
@@ -478,26 +508,28 @@ const STALL_CAUSES = [
 // Completion categories used to split the residual stall cohort.
 const FORMER_OTHER_CAUSES = [
   ['unverified-report', /^UNVERIFIED \(digest logged nothing\)/i],
-  ['conflicting-result', /^PASS\b/i],
   ['soft/context-limit', /\b(?:soft limit|context limit|context window|token limit|token budget)\b/i],
   ['interrupted', /\b(?:stopped|interrupted|cancelled|canceled|aborted|standing down|stood down)\b/i],
-  ['partial-handoff', /\b(?:WIP|unfinished|incomplete|partial handoff)\b/i],
+  ['partial-handoff', /\b(?:WIP|unfinished|incomplete|not (?:finished|done|completed)|part(?:ly|ially) (?:done|complete)|partial (?:handoff|implementation)|checkpoint before finishing)\b/i],
 ];
 
 const TEST_BUILD_FAILURE = /\b(?:tests? failed|failed tests?|[1-9]\d* failing tests?|test failures?|build fail(?:ed|ure)|failed to build|compile error|CI (?:failed|red))\b/i;
 const REVIEW_WAIT = /\b(?:(?:waiting (?:on|for)|awaiting|blocked (?:on|by)) (?:an? |the )?(?:cross[- ]family |UX )?(?:review(?:er)?|(?:review )?verdict))\b|^(?:FAIL:\s*)?(?:review|review verdict) (?:is )?pending\b/i;
-const FAILED_REVIEW_VERDICT = /\b(?:review verdict|UX verdict|verdict)\s*[:=]?\s*\**FAIL\b/i;
+const REVIEW_REPORT = /^\s*[*_`]*FAIL\b[^.;\n]{0,80}\b(?:UX (?:(?:re[- ]?)?review|verdict|R\d+)|(?:security|sec|code) review|review findings)\b/i;
+const REVIEW_FINDINGS = /\b(?:[1-9]\d* (?:critical|high|major|medium|minor|low|findings?)|[CHM]\d+\b|fails?)\b|\b(?:blockers?|findings?):/i;
 
 function classifyStall(entry, text) {
-  const attested = entryVerdict(entry);
-  if (entry.type === 'done' &&
-      (attested?.verdict ?? parseVerdictLine(text)?.verdict) === 'FAIL') return 'review-failed';
+  const reviewVerdict = recordedReviewVerdict(entry, text);
+  if (reviewVerdict === 'FAIL') return 'review-failed';
   const originalCause = STALL_CAUSES.find(([, pattern]) => pattern.test(references(entry)))?.[0];
   if (originalCause) return originalCause;
   if (TEST_BUILD_FAILURE.test(text)) return 'test/build-failure';
-  if (entry.type === 'done' && !attested && FAILED_REVIEW_VERDICT.test(text)) return 'review-failed';
-  const completionCause = FORMER_OTHER_CAUSES.find(([key, pattern]) =>
-    (key !== 'conflicting-result' || entry.type === 'done') && pattern.test(text))?.[0];
+  if (entry.type === 'done') {
+    const reportBody = text.replace(COMPLETION_PREFIX, '');
+    if (LABELED_VERDICT.exec(reportBody)?.[1]?.toUpperCase() === 'FAIL' ||
+        (REVIEW_REPORT.test(text) && REVIEW_FINDINGS.test(reportBody))) return 'review-failed';
+  }
+  const completionCause = FORMER_OTHER_CAUSES.find(([, pattern]) => pattern.test(text))?.[0];
   if (completionCause) return completionCause;
   return REVIEW_WAIT.test(text) ? 'review-waits' : 'other';
 }
@@ -509,7 +541,7 @@ function summarizeStalls(rows) {
   ].map((key) => [key, 0]));
   const formerOtherTexts = new Map();
   for (const entry of rows) {
-    // Match the usage autonomy stall cohort: blockers and failed completions.
+    // Count logged blockers and failed completions.
     if (entry.type !== 'blocker' && !(entry.type === 'done' && isFailed(entry))) continue;
     const text = entry.text?.trim() || '(empty)';
     const cause = classifyStall(entry, text);
