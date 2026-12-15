@@ -135,7 +135,7 @@ import {
   writePushSubscriptions,
 } from "./push.mjs";
 import { removeTeamWorktrees, resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
-import { extractManagedWorktreeRepoName, findLaneInRegistry, hubLeadSeat, loadTeamsRegistry } from "./identity.mjs";
+import { extractManagedWorktreeRepoName, findLaneInRegistry, hubLeadSeat, isRemovedLane, loadTeamsRegistry } from "./identity.mjs";
 import {
   DEFAULT_PACK_PROFILES,
   DEFAULT_PROFILES,
@@ -631,7 +631,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
     return new URL(url, "http://x").searchParams.get("refresh") === "1"; // bypasses the probe TTL: spawns the provider CLIs
   }
-  if (path === "/__vibesquad/preferences") return true;
+  if (path === "/__vibesquad/preferences" || path === "/__vibesquad/proposals/stages") return true;
   if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
@@ -1271,6 +1271,26 @@ async function handleHandoff(req, res, rootDir) {
 function proposalStage(doc, teamId, rootDir) {
   const hasSpec = !doc.proposals.length && !!readLaneSpec(teamId, doc.laneId, rootDir).content.trim();
   return summarizeLaneProposalStage(doc, { hasSpec });
+}
+
+function handleProposalStages(req, res, rootDir) {
+  if (req.method !== "GET") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  try {
+    const stages = Object.fromEntries(loadTeamsRegistry(rootDir).map((team) => {
+      const lanes = [];
+      for (const lane of team.lanes ?? []) {
+        if (!lane.id || isRemovedLane(lane)) continue;
+        const doc = readLaneProposals(team.id, lane.id, rootDir);
+        if (doc.unreadable) continue;
+        const authorizationStates = [...new Set(doc.proposals.map(proposalBuildAuthState))];
+        lanes.push([lane.id, { stage: proposalStage(doc, team.id, rootDir), authorizationStates }]);
+      }
+      return [team.id, Object.fromEntries(lanes)];
+    }));
+    return sendJson(res, 200, { stages });
+  } catch (e) {
+    return sendCaughtError(req, res, e, "proposal stages", { rootDir });
+  }
 }
 
 async function handlePreferences(req, res, caller, rootDir, operation) {
@@ -3401,6 +3421,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/preferences/promote") return handlePreferences(req, res, caller, rootDir, "promote");
     if (path === "/__vibesquad/preferences/feedback") return handlePreferences(req, res, caller, rootDir, "feedback");
     // The proposal endpoint applies its own 128 KiB limit (400) before the general size check.
+    if (path === "/__vibesquad/proposals/stages") return handleProposalStages(req, res, rootDir);
     if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir);
     if (path === "/__vibesquad/proposals/dispatch-check") return handleProposals(req, res, caller, rootDir, "dispatch-check");
     if (path === "/__vibesquad/proposals/authorize") return handleProposals(req, res, caller, rootDir, "authorize");

@@ -1,6 +1,7 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import { DEMO } from "./demoFlag";
+import { LaneStageBadges, useLaneStages } from "./LaneStageBadges";
 import { useDraft } from "./drafts";
 import { openAgentInTab } from "./panes";
 import { getTeams, useTeams } from "./teams";
@@ -342,6 +343,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
   const open = useInboxOpen();
   const cards = useInboxCards();
   const notice = useInboxNotice();
+  const laneStages = useLaneStages(open);
   const [draft, setDraft, clearDraft] = useDraft("inbox:draft");
   const [laneFilter, setLaneFilter] = useState<string>("all");
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -568,6 +570,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
           <span className={`inbox-scope-badge scope-${card.scope.toLowerCase()}`}>
             {card.scope}
           </span>
+          <LaneStageBadges summary={laneStages?.[card.teamId]?.[card.laneId]} />
           <strong className="inbox-card-title">{card.title}</strong>
           {(card as { source?: string }).source === "alpha-tester" && (
             <span className="inbox-tester-badge" data-testid="inbox-tester-badge" title="Submitted by an alpha tester device">
