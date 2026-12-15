@@ -13,6 +13,8 @@ export type LeaveProject = {
   };
   spendCap: SpendingLimit | PromiseCap[] | null;
   spendLabel: string;
+  spend: Partial<Record<"usd" | "units" | "tokens" | "minutes", number>> | null;
+  recordedSpendLabel: string;
   lanes: {
     id: string;
     name: string;
