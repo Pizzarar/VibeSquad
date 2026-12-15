@@ -39,9 +39,8 @@ import {
   resolveAgentIdentity,
   resolveLeadWinner,
   topicOf,
-  isTeamAsleep,
-  readTeamsConfig,
 } from "../identity.mjs";
+import { isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { tailLinesSync } from "../log-tail.mjs";
@@ -652,6 +651,10 @@ export const ROLE_PACKS = {
 
 interface TeamDef {
   id: string;
+  direction?: {
+    polishStopped?: boolean;
+    releaseFreeze?: { commit: string; release?: string; items?: string[] };
+  };
   name?: string;
   vibeMode?: boolean;
   lanes?: { id: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
@@ -1399,6 +1402,20 @@ export function laneBriefBlock(root: string, lane: string): string {
     defangPromptFences(clipForPrompt(text, MAX_INJECT_BRIEF_CHARS, `docs/brainstorm/${lane}.md`)),
     `--- END docs/brainstorm/${lane}.md ---`,
   ].join("\n");
+}
+
+function directionLine(direction: TeamDef["direction"]): string {
+  const rules = [];
+  if (direction?.polishStopped === true) {
+    rules.push('polishStopped=true — discretionary polish is stopped. Non-bug inbox accepts require --owner-go "<ref>".');
+  }
+  const freeze = direction?.releaseFreeze;
+  if (freeze?.commit) {
+    rules.push(`releaseFreeze=${freeze.commit}`);
+    if (freeze.release) rules.push(`release=${freeze.release}`);
+    if (Array.isArray(freeze.items)) rules.push(`items=${freeze.items.length}`);
+  }
+  return rules.length ? `Direction: ${rules.join(" ").replace(/\s+/g, " ")}` : "";
 }
 
 /** The safe-slug used for `docs/lanes/<lane>/` artifact folders (SPEC.md + TASKS.json). */
@@ -3738,6 +3755,18 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        // Squad direction applies even on lanes without artifacts. Refresh it on reused prompts.
+        if (role === "lead" || role === "brainstorm") {
+          const currentSys = String(next.systemPrompt ?? rawSysPrompt ?? "");
+          const line = directionLine(spawnTeam?.direction);
+          const clean = currentSys.replace(/^<!-- vibesquad:direction -->\r?\nDirection: .*$/gm, "");
+          if (line || clean !== currentSys) {
+            const block = line ? `<!-- vibesquad:direction -->\n${line}` : "";
+            next.systemPrompt = [clean.trim(), block].filter(Boolean).join("\n\n");
+            bootArtifactChars += block.length;
+            changed = true;
+          }
+        }
         st.mark("lane-artifacts");
         // Lessons digest (server/lessons.mjs): `vs lesson add` entries reach every spawn, lane-scoped
         // and capped. A read failure must never break the spawn: log it and append nothing.
@@ -4642,9 +4671,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // ---- Hook 3: event-driven lead wakeups ---------------------------------
 
     /** B11a: never throws; an unreadable registry counts as awake so a config fault never silences a Squad. */
-    const teamAsleep = (team: string): boolean => {
+    const teamAsleep = (team: string, lane?: string): boolean => {
       try {
-        return deps.teamAsleep ? deps.teamAsleep(team) : isTeamAsleep(String(team ?? ""), readTeamsConfig(REPO_ROOT));
+        return deps.teamAsleep ? deps.teamAsleep(team) : isWorkWakeBlocked({ project: team, lane }, { rootDir: REPO_ROOT, homeDir: baseDir() });
       } catch {
         return false;
       }
@@ -4843,7 +4872,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       // idea-450: a duplicate [done] line (a digest re-running `vs log done`) must not wake the lead a second time.
       if (entry.type === "done" && duplicateDoneRelay(entry)) return;
       // B11a: an asleep Squad's lead is not woken by agent log lines; the owner's own `you` lines still wake it.
-      if (!isOwnerWake(entry) && teamAsleep(team)) return;
+      if (!isOwnerWake(entry) && teamAsleep(team, entry.lane)) return;
       queueWake(team, entry);
     }
 
@@ -5114,7 +5143,7 @@ ${detail}` : text, refs: [d.setId] };
         refs: agent.id ? [String(agent.id)] : [],
       });
       // B11a: an asleep Squad's lead is not woken by a former lead's children finishing.
-      if (teamAsleep(where.team)) return;
+      if (teamAsleep(where.team, where.lane)) return;
       queueWake(where.team, {
         ts: new Date().toISOString(),
         agent: String(agent.id ?? "former-lead"),
@@ -5454,7 +5483,7 @@ ${detail}` : text, refs: [d.setId] };
       for (const { team, lane, entries: queued } of byKey.values()) {
         try {
           // B11a: events buffered before the Squad went to sleep no longer wake its lead; owner lines still do.
-          const entries = teamAsleep(team) ? queued.filter(isOwnerWake) : queued;
+          const entries = teamAsleep(team, lane) ? queued.filter(isOwnerWake) : queued;
           if (!entries.length) continue;
           const lead = await findLead(paseo, team, lane);
           if (!lead) continue;
@@ -5614,7 +5643,7 @@ ${detail}` : text, refs: [d.setId] };
         // B11a: the Squad went to sleep while these waited. Non-owner events are dropped; a watch ping is dropped WITHOUT
         // markAttempted, so the watch engine (which holds asleep Squads) re-offers it after the wake.
         const sleepTeam = teamOf(liveLead.labels, liveLead.cwd)?.team;
-        if (sleepTeam && teamAsleep(sleepTeam)) {
+        if (sleepTeam && teamAsleep(sleepTeam, liveLead.labels?.lane)) {
           const held = pendingWake.get(leadId) ?? [];
           const owner = held.filter(isOwnerWake);
           if (owner.length !== held.length) {

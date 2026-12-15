@@ -46,7 +46,7 @@ test("missing store, explicit and generated ids, server fields, refs and lane is
   assert.equal(new Date(proposal.createdAt).toISOString(), proposal.createdAt);
   assert.deepEqual(proposal, {
     id: proposal.id, title: "Design", summary: "", status: "draft", revision: 1, author: agent,
-    createdAt: doc.updatedAt, updatedAt: doc.updatedAt, comparisons: [], assumptions: [], dissents: [], refs: [],
+    createdAt: doc.updatedAt, updatedAt: doc.updatedAt, comparisons: [], assumptions: [], dissents: [], choices: [], refs: [],
   });
   assert.deepEqual(db.read(), doc);
   const refs = ["decision:ny-123", "judgment:j1", "plan:docs/plan.md", "version:pv_123abc"];
