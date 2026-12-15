@@ -9,6 +9,7 @@ export function assertStudioSpawn(opts) {
   return gate.workId;
 }
 
+import { availableSpawnModel } from "./provider-failover.mjs";
 import { poolIds, roleRungs, spillRefusal } from "./headroom-spill.mjs";
 // Spawn routing glue (docs/PLAN_PROFILES_ROLE_ONLY.md P5c, idea-77): how the spawn hook (server/hooks/agent-duties.ts),
 // server/brainstorm.mjs and server/lead-handoff.mjs use the role/tier resolver (server/role-route.mjs resolveRoute).
@@ -204,9 +205,9 @@ export function reviewTierARefusal(name, model) {
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
  * @param {string} hint
- * @param {{team?: string, workId?: string, promiseRef?: string, homeDir?: string, rootDir?: string, authorizePromiseFn?: Function, now?: number, lookup?: Function, lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
+ * @param {{advertisedModels?: any, team?: string, workId?: string, promiseRef?: string, homeDir?: string, rootDir?: string, authorizePromiseFn?: Function, now?: number, lookup?: Function, lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
  */
-export function roleSpawnProfile(hint, { team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, caps = [], softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath, now, lookup } = {}) {
+export function roleSpawnProfile(hint, { team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, caps = [], softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, prefer, tier, armModel, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath, now, lookup, advertisedModels } = {}) {
   if (team || workId || promiseRef || homeDir) {
     const role = roleNameHit(hint, roles ?? ROLE_TABLE)?.key ?? String(hint).toLowerCase();
     assertStudioSpawn({ team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, kind, role });
@@ -272,7 +273,7 @@ export function roleSpawnProfile(hint, { team, workId, promiseRef, homeDir, root
     };
   }
   const found = roleNameHit(hint, table);
-  const base = { routingModes: readRoutingModes({ profilesPath }), reviewDisabled, writers, now, lookup, role: found.key, lane, stakes, kind, caps, disabled, softCaps, unknown, quota, slots, modality, ladder: rungs, directClaude: Boolean(directClaude), skipHostedPool };
+  const base = { routingModes: readRoutingModes({ profilesPath }), reviewDisabled, writers, now, lookup, advertisedModels, role: found.key, lane, stakes, kind, caps, disabled, softCaps, unknown, quota, slots, modality, ladder: rungs, directClaude: Boolean(directClaude), skipHostedPool };
   const ovModelRaw = String(override?.model ?? "").trim();
   const tierAPin = isReviewRole(found.key) && [ovModelRaw, explicitModel].find((model) => reviewModelRequiresTierA(model, stakes));
   const tierAWait = (model) => ({
@@ -292,6 +293,16 @@ export function roleSpawnProfile(hint, { team, workId, promiseRef, homeDir, root
   if (ovProvider) explicit = { provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) };
   else if (ovModel && (modeRow(ovModel) || (ovModelFam && rungs[ovModelFam]))) explicit = { model: ovModel };
   let route = resolveRoute(explicit ? { ...base, explicit } : base, { roles: table });
+  const unavailableOverride = route.reason === "model-unavailable";
+  if (unavailableOverride) {
+    if (isReviewRole(found.key)) {
+      return { profile: null, route, explicitCapped: false, override: null,
+        refusal: spillRefusal(found.key, route.spill.exclusions, route.reason) };
+    }
+    const retry = resolveRoute(base, { roles: table });
+    route = { ...retry, reasons: [...retry.reasons, "failover"] };
+    explicit = null;
+  }
   if (route.reason === "inactive-or-role-tier" || route.reason === "region-blocked") {
     return { profile: null, route, explicitCapped: false, override: null,
       refusal: spillRefusal(found.key, route.spill.exclusions, route.reason === "region-blocked" ? route.reason : undefined) };
@@ -319,7 +330,7 @@ export function roleSpawnProfile(hint, { team, workId, promiseRef, homeDir, root
     return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, route?.spill?.exclusions ?? {}) };
   }
   let explicitCapped = false;
-  let applied = null;
+  let applied = unavailableOverride ? { provider: ovProvider, model: ovModel, hopped: true, modelDropped, refused: false } : null;
   if (explicit) {
     applied = { provider: ovProvider, model: ovModel, hopped: false, modelDropped, refused: false };
     if (route.disabledOverride) {
@@ -399,7 +410,7 @@ export function roleSpawnProfile(hint, { team, workId, promiseRef, homeDir, root
   }
   // X2: an arm model (Carbon) only on its own family, at stakes=normal, with no caller override and no cap.
   const armModelId = String(armModel ?? "").trim();
-  if (found.key === "implement" && armModelId && !isModelAutoDisabled(fam, armModelId, base) && registryRow(armModelId)?.status === "active" && !applied && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
+  if (found.key === "implement" && armModelId && !isModelAutoDisabled(fam, armModelId, base) && availableSpawnModel(fam, armModelId, route.effort, advertisedModels) !== null && registryRow(armModelId)?.status === "active" && !applied && fam && route.provider === fam && !route.capped && normalizeStakes(stakes) === "normal" && routeProviderFamily(armModelId) === fam) {
     route = { ...route, model: armModelId };
   }
   if (isReviewRole(found.key) && reviewModelRequiresTierA(route.model, stakes)) return tierAWait(route.model);
@@ -481,7 +492,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
     const first = stakesTier(stakes) ?? (TIERS.includes(roleTier) ? roleTier : "mid");
     for (const t of [first, "top", "mid", "cheap"]) {
       if (family === LEGACY_CROSS_FAMILY && t === "top" && stakesTier(stakes) !== "top") continue;
-      for (const { model } of roleRungs(provider, t, found.key, rungs?.[provider]?.[t], { requestedTier: first, routingModes: base.routingModes, explicit: !!explicit })) {
+      for (const { model } of roleRungs(provider, t, found.key, rungs?.[provider]?.[t], { requestedTier: first, routingModes: base.routingModes, explicit: !!explicit, selectModel: (model, effort) => availableSpawnModel(provider, model, effort, base.advertisedModels) })) {
         if (model && !picks.includes(model)) picks.push(model);
       }
     }

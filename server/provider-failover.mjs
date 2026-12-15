@@ -8,10 +8,26 @@ import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { LEGACY_PROFILE_ROLES } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
-import { AGY_CLAUDE_FAMILY, isAgyClaudeModel } from "./model-ids.mjs";
-import { familyOfProviderModel, providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY, isAgyClaudeModel, migrateProviderModelId } from "./model-ids.mjs";
+import { familyOfProviderModel, providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
+import { cachedModelLists } from "./model-advertisements.mjs";
+
+/** Return the launch model, or null if this runner is known not to offer it. */
+export function availableSpawnModel(provider, model, effort, advertisedModels = cachedModelLists()) {
+  if (!model) return model;
+  const family = normalizeProviderFamily(provider);
+  const runner = ROUTE_POOLS[family]?.runner ?? family;
+  const migrated = migrateProviderModelId(runner, model);
+  const row = modeRow(migrated);
+  if (row?.status === "off") return null;
+  const models = advertisedModels[runner]?.models;
+  if (!models?.length || resolveModelRequest(migrated, models, effort)) return migrated;
+  // Honor the same registered fallback as a fresh ACP session.
+  const fallback = row?.provider === runner && row.routeId === migrated && row.fallbackId;
+  return fallback && models.some(m => (m.id ?? m.modelId) === fallback) ? migrated : null;
+}
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
 /**
@@ -961,10 +977,10 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
       ? profiles
       : defaultPool;
 
-  const profile =
+  const stored =
     lookupProfileInList(requestedNameOrProfile, effectiveProfiles, opts.lane) ||
     lookupProfileInList(requestedNameOrProfile, defaultPool, opts.lane);
-  if (!profile) {
+  if (!stored) {
     return {
       profile: null,
       failedOver: false,
@@ -974,21 +990,34 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     };
   }
 
+  const advertisements = opts.advertisedModels ?? cachedModelLists();
+  const migrate = p => {
+    const model = migrateProviderModelId(p.provider, p.model);
+    return model === p.model ? p : { ...p, model };
+  };
+  const profile = migrate(stored);
   const { skipCandidate, ...restOpts } = opts ?? {};
   const checkOpts = { ...restOpts, routingModes: readRoutingModes(restOpts), role: opts?.role ?? profile.name };
   const stakesLadder = stakesTier(opts.stakes) ? loadStakesLadder() : null;
-  const targetModel = p => (stakesLadder && resolveStakesRoute(p.provider, p, opts.stakes, false, { ladder: stakesLadder }).model) || p.model;
+  const targetModel = p => migrateProviderModelId(p.provider,
+    (stakesLadder && resolveStakesRoute(p.provider, p, opts.stakes, false, { ladder: stakesLadder }).model) || p.model);
   const blocked = p => {
     const model = targetModel(p);
     return isProfileDisabled(p, checkOpts) || (model !== p.model && isModelAutoDisabled(p.provider, model, checkOpts));
   };
-  const primary = spawnFamily(profile.provider, targetModel(profile));
+  const available = (p, model = p.model) => availableSpawnModel(p.provider, model, p.thinkingOptionId, advertisements) !== null;
+  const primaryModel = opts.requestedModel || targetModel(profile);
+  const unavailable = !available(profile, primaryModel);
+  const primary = spawnFamily(profile.provider, primaryModel);
   const legacyProfileRoleKey = LEGACY_PROFILE_ROLES[profile.name] ?? profile.role;
   const regionBlockedModel = [profile.model, targetModel(profile)].find(isRegionGated);
   const regionBlocked = Boolean(regionBlockedModel);
   let check = regionBlocked
     ? { overQuota: true, reason: `region-blocked: ${regionBlockedModel}` }
     : poolQuota(primary, usageProviders, checkOpts);
+  if (unavailable && !regionBlocked) {
+    check = { ...check, overQuota: true, reason: `model-unavailable: ${primaryModel}`, disabled: true };
+  }
   if (!check.overQuota && blocked(profile)) {
     check = { ...check, overQuota: true, reason: `${profile.name} is disabled for automatic routing`, disabled: true };
   }
@@ -1046,11 +1075,12 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
     || (!forcedTier && !coordinator && sourceFits?.length && sourceFits.every(cheapFit));
   const choices = [{ pool: primary, model: regionBlockedModel ?? profile.model, quota: check, profile }];
   const exclusions = {};
-  for (const cand of candidates) {
+  for (const storedCandidate of candidates) {
+    const cand = migrate(storedCandidate);
     if (!cand.provider || manualOnly.has(cand.name)) continue;
     const row = registryRow(cand.model);
     const routed = mechanicalLadder && resolveStakesRoute(cand.provider, cand, opts.stakes, false, { ladder: mechanicalLadder });
-    const model = routed?.model ?? cand.model;
+    const model = migrateProviderModelId(cand.provider, routed?.model ?? cand.model);
     const modelRow = registryRow(model);
     if (isRegionGated(row) || isRegionGated(modelRow)) {
       exclusions[cand.name] = "region-blocked";
@@ -1064,6 +1094,10 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
       continue;
     }
     const target = model === cand.model ? cand : { ...cand, model, thinkingOptionId: routed?.effort ?? cand.thinkingOptionId };
+    if (!available(target, targetModel(target))) {
+      exclusions[cand.name] = "model-unavailable";
+      continue;
+    }
     if (skipCandidate?.(target) || blocked(target)) {
       exclusions[cand.name] = "excluded-or-disabled";
       continue;
@@ -1074,8 +1108,9 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   const { pick, ...spill } = rankSpill(choices, { ...opts, role: legacyProfileRoleKey, exclusions });
   if (!pick) {
     // Keep quota-blocked profiles for the review wait path.
-    const refusal = spillRefusal(legacyProfileRoleKey, exclusions, regionBlocked ? "region-blocked" : undefined);
-    return { profile: regionBlocked ? null : profile, failedOver: false, fromProfile: profile.name, toProfile: null,
+    if (unavailable) exclusions[profile.name] = "model-unavailable";
+    const refusal = spillRefusal(legacyProfileRoleKey, exclusions, regionBlocked ? "region-blocked" : unavailable ? "model-unavailable" : undefined);
+    return { profile: regionBlocked || unavailable ? null : profile, failedOver: false, fromProfile: profile.name, toProfile: null,
       reason: check.reason, refusal, spill };
   }
   if (pick.profile === profile) return { profile, failedOver: false, fromProfile: null, toProfile: null, reason: null, spill };

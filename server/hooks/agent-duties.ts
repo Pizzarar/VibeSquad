@@ -51,12 +51,12 @@ import { briefRootFor } from "../brief-path.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, deriveRole, legacyProfileRole } from "../profiles.mjs";
 import { isDuetDirector, liveDuetPainterOf } from "../art-duet.mjs";
 import { REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
-import { effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
+import { availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_FAILOVER_THRESHOLD, dropExpiredCaps, poolQuota, isProviderOverQuota, normalizeProviderFamily, pickRoleProfile, resolveProfileWithFailover, spawnFamily } from "../provider-failover.mjs";
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
 import { loadTierLadder, normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
-import { GEMINI_CHEAP_MODEL, migrateModelId } from "../model-ids.mjs";
+import { GEMINI_CHEAP_MODEL, migrateModelId, migrateProviderModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
   ALLOW_MAIN_CHECKOUT_ENV,
@@ -2754,7 +2754,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let softFailoverReason = "";
         // spawn_worker pre-fills model/thinking from the profile and names them in `vs.profile-derived`; those are not caller-explicit.
         const derivedFields = String(reqLabels["vs.profile-derived"] ?? "").split(",").map((f) => f.trim());
-        const rawCallerModel = derivedFields.includes("model") ? "" : String(config.model ?? "").trim();
+        const callerSelection = splitProviderModel(provider, config.model);
+        const rawCallerModel = derivedFields.includes("model") ? "" :
+          migrateProviderModelId(callerSelection.provider, String(config.model ?? "").trim());
         /** The name the caller asked for, before any failover relabel (the `legacy-name` metric + shadow check key on it). */
         const requestedProfileName = String(profileHint ?? "").trim();
 
@@ -2768,6 +2770,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // provider's rung unless a model is given, a cap still hops (roleSpawnProfile). Old names/aliases ignore it.
         // Paseo never hands labels to this hook, so the env twin (VS_ROUTE_OVERRIDE, set next to VS_PROFILE) carries it too.
         const routeOverride = parseRouteOverride(reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV]);
+        const unavailableCallerModel = rawCallerModel &&
+          availableSpawnModel(callerSelection.provider, rawCallerModel, config.thinkingOptionId) === null;
         const blockedPin = [routeOverride?.model, rawCallerModel].find(isRegionGated);
         if (blockedPin) throw spillRefusal(requestedProfileName || "spawn", { [blockedPin]: "region-blocked" }, "region-blocked");
         let legacySpill: any;
@@ -2941,7 +2945,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               slots, modality: config.modality ?? reqLabels.modality,
               roles,
               explicitModel: rawCallerModel,
-              override: routeOverride,
+              override: routeOverride ?? (unavailableCallerModel ? { provider: callerSelection.provider, model: rawCallerModel } : null),
               // R1: an R0 implementer arm pick (spawn_worker stamps vs.arm) routes the role onto that arm's provider first.
               ...armRouteFor(requestedProfileName, reqLabels["vs.arm"]),
             };
@@ -3084,6 +3088,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               stakes: stakesRaw,
               kind: kindRaw,
               role: matchedProfile.name, slots, modality: config.modality ?? reqLabels.modality,
+              ...(fuzzyOnCallerProvider && unavailableCallerModel &&
+                (!wasExplicit || normalizeStakes(stakesRaw) !== "normal" || reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE)
+                ? { requestedModel: rawCallerModel } : {}),
               ...(writerFams.length
                 ? {
                     // rn-db2035b45de2 L5: never a writer-family candidate. A Claude-written scope with gemini + opencode
@@ -3095,7 +3102,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 : {}),
             });
             legacySpill = fo.spill;
-            if (fo.refusal && (!writerFams.length || fo.refusal.reason === "region-blocked")) throw fo.refusal;
+            if (fo.refusal && (!writerFams.length || ["region-blocked", "model-unavailable"].includes(fo.refusal.reason))) throw fo.refusal;
             if (writerFams.length && !fo.failedOver && fo.reason) legacyReviewHardCapped = String(fo.reason);
             if (fo.failedOver && fo.profile) {
               if ("softFailover" in fo && fo.softFailover && fo.reason) softFailoverReason = fo.reason;
@@ -3117,6 +3124,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               }
               reqLabels.profile = fo.profile.name;
               log(`profile-failover: ${fo.fromProfile}->${fo.toProfile} reason=${fo.reason}`);
+            } else if (fo.profile) {
+              matchedProfile = fo.profile;
             }
           }
         }
@@ -3439,7 +3448,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // labels never reach this hook) changes nothing, so it is not counted as explicit. Old names: unchanged (stakes only).
           const ladderActive = Boolean(roleRoute) || stakesOn;
           const keepModel =
-            ladderActive && sameProvider && Boolean(callerModel) && !(roleRoute && callerModel === String(roleRoute.profile.model ?? ""));
+            ladderActive && sameProvider && Boolean(callerModel) &&
+            availableSpawnModel(finalFamily, callerModel, callerEffort) !== null && !(roleRoute && callerModel === String(roleRoute.profile.model ?? ""));
           const keepEffort =
             ladderActive &&
             sameProvider &&
@@ -3592,6 +3602,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        const launch = splitProviderModel(next.provider ?? provider, next.model);
+        const launchModel = availableSpawnModel(launch.provider, launch.model, next.thinkingOptionId);
+        if (launchModel === null) {
+          throw spillRefusal(requestedProfileName || "spawn", { [launch.provider]: "model-unavailable" }, "model-unavailable");
+        }
+        if (launchModel !== launch.model) {
+          next.provider = launch.provider;
+          next.model = launchModel;
+          changed = true;
+        }
         const admission = resolveAdmission({
           provider: next.provider ?? provider, model: next.model, effort: next.thinkingOptionId,
           identity: explicitRole || titleRole || role,
@@ -3600,6 +3620,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           modality: config.modality ?? reqLabels.modality,
           reserveProfile: Boolean(matchedProfile && (wasExplicit || legacySpill)),
         });
+        if (admission.replaceModel && availableSpawnModel(launch.provider, admission.model, next.thinkingOptionId) === null) {
+          throw spillRefusal(requestedProfileName || "spawn", { [launch.provider]: "model-unavailable" }, "model-unavailable");
+        }
 
         // P1 (idea-223): stamp the workflow arm at dispatch from the final provider/model (after failover + stakes route); the
         // caller's `wf` label / VS_WF wins. It rides the spawn labels into the runner's `created` meta; label-less spawns get

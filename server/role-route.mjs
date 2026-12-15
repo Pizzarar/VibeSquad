@@ -1,3 +1,4 @@
+import { cachedModelLists } from "./model-advertisements.mjs";
 import { WRITER_ROLES } from "./review-rule.mjs";
 import { rankSpill, roleRungs } from "./headroom-spill.mjs";
 // Role-only routing (docs/PLAN_PROFILES_ROLE_ONLY.md P5a, idea-77): a profile names a ROLE; the model + effort come from
@@ -9,8 +10,8 @@ import { rankSpill, roleRungs } from "./headroom-spill.mjs";
 // (failover hop profiles + the old per-stakes ladder), with the Review ceiling applied to legacy model defaults.
 import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinatorLane } from "./coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
-import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
-import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
+import { AGY_CLAUDE_FAMILY, migrateProviderModelId } from "./model-ids.mjs";
+import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
 import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
@@ -236,7 +237,7 @@ export function formatMainCheckoutWriterRefusal(roleLabel, repoRoot) {
   );
 }
 
-const REASON_ORDER = ["provider-disabled", "model-disabled", "inactive-or-role-tier", "modality", "explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
+const REASON_ORDER = ["provider-disabled", "model-disabled", "model-unavailable", "inactive-or-role-tier", "modality", "explicit-capped", "explicit", "legacy-name", "all-capped", "failover", "stakes"];
 
 /**
  * @param {object}  input
@@ -264,11 +265,13 @@ const REASON_ORDER = ["provider-disabled", "model-disabled", "inactive-or-role-t
  *   or "explicit-capped" (an explicit provider, or a model naming its own family, on a capped provider: the resolver
  *   only reports it; P5c lets the cap win for profile spawns, as agent-duties.ts does today).
  */
-export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, kind, explicit, caps, disabled = new Set(), softCaps, unknown, quota, slots, modality, writers = [], now = Date.now(), lookup, ladder, stakesLadder, directClaude = false, skipHostedPool } = {}, opts = {}) {
+export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, kind, explicit, caps, disabled = new Set(), softCaps, unknown, quota, slots, modality, writers = [], now = Date.now(), lookup, ladder, stakesLadder, directClaude = false, skipHostedPool, advertisedModels = cachedModelLists() } = {}, opts = {}) {
   routingModes ??= readRoutingModes({ ...opts, profilesPath: profilesPath ?? opts.profilesPath });
   const ex = explicit && typeof explicit === "object" ? explicit : {};
   const exProvider = nonEmpty(ex.provider);
-  const exModel = nonEmpty(ex.model);
+  const requestedModel = nonEmpty(ex.model);
+  const exModel = migrateProviderModelId(exProvider || modeRow(requestedModel)?.provider, requestedModel);
+  const select = (pool, model, effort) => availableSpawnModel(pool, model, effort, advertisedModels);
   const exEffort = nonEmpty(ex.effort) ?? nonEmpty(ex.thinkingOptionId);
   const exMode = nonEmpty(ex.modeId);
   const s = normalizeStakes(stakes);
@@ -303,7 +306,8 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
       : name,
   ) ?? [];
   const hops = hopNames.map((name) => hopProfiles[name] && { ...hopProfiles[name], name })
-    .filter((h) => h?.provider && !isRegionGated(h.model));
+    .filter((h) => h?.provider && !isRegionGated(h.model))
+    .map(h => ({ ...h, model: migrateProviderModelId(h.provider, h.model) }));
   const tierForPool = pool => !legacy && !forced && tier === "top" && coordinator
     && pool === AGY_POOL.direct && !isOpusCoordinatorLane(lane) ? "mid" : tier;
   const choices = new Map();
@@ -311,7 +315,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     if (!choices.has(pool)) {
       const t = tierForPool(pool);
       const rung = rungs[pool]?.[t];
-      const pick = roleRungs(pool, t, found?.key, rung, { routingModes, writers, modality, now, lookup })[0];
+      const pick = roleRungs(pool, t, found?.key, rung, { routingModes, writers, modality, now, lookup, selectModel: (model, effort) => select(pool, model, effort) })[0];
       choices.set(pool, pick);
     }
     return choices.get(pool);
@@ -325,7 +329,8 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
       const hop = hops.find(h => routeProviderFamily(h.provider) === p);
       const sr = resolveStakesRoute(p, hop, s, false, { ladder: stakesLadder ?? DEFAULT_STAKES_LADDER });
       const mid = REVIEW_ROLES.has(found?.key) && legacyReviewMidRung(p, hop.model, s);
-      const target = mid?.model || (sr.apply && sr.model) || hop.model;
+      const target = migrateProviderModelId(p, mid?.model || (sr.apply && sr.model) || hop.model);
+      if (select(p, target, mid?.effort || sr.effort || hop.effort) === null) { exclusions[p] = "model-unavailable"; continue; }
       if (routingMode(p, hop.model, routingModes) !== "active" || routingMode(p, target, routingModes) !== "active") { exclusions[p] = "disabled"; continue; }
     } else if (!choice(p)) {
       exclusions[p] = "inactive-or-role-tier";
@@ -425,14 +430,14 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
       ladder: stakesLadder && typeof stakesLadder === "object" ? stakesLadder : DEFAULT_STAKES_LADDER,
     });
     const reviewMid = REVIEW_ROLES.has(found?.key) && legacyReviewMidRung(hop.provider, hop.model, s);
-    model = reviewMid ? reviewMid.model : (sr.apply && sr.model) || hop.model;
+    model = migrateProviderModelId(provider, reviewMid ? reviewMid.model : (sr.apply && sr.model) || hop.model);
     effort = reviewMid ? reviewMid.effort : (sr.apply && sr.effort) || hop.effort;
     if (reviewMid) tier = "mid";
     modeId = hop.modeId;
   } else {
     const fallback = (exProvider || exModel) && !disabledOverride ? rungs[provider]?.[tier] : undefined;
     const pinned = fallback && roleRungs(provider, tier, found?.key, fallback,
-      { routingModes, explicit: true, writers, modality, now, lookup })[0];
+      { routingModes, explicit: true, writers, modality, now, lookup, selectModel: (model, effort) => select(provider, model, effort) })[0];
     const rung = roleDef ? pinned ?? choice(provider) ?? fallback ?? {} : {};
     // agy-claude runs on the antigravity-cli runner: same mode set as Gemini unless a stored role names its own.
     // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
@@ -455,8 +460,17 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
 
   if (isRegionGated(model)) return regionRefusal(model);
 
-  if (provider && !disabledOverride && (exProvider || exModel) && routingMode(provider, model, routingModes) === "off") {
-    reasons.unshift(routingMode(provider, "", routingModes) === "off" ? "provider-disabled" : "model-disabled");
+  const mode = provider && routingMode(provider, model, routingModes);
+  const providerOff = provider && routingMode(provider, "", routingModes) === "off";
+  if (provider && !providerOff && select(provider, model, effort) === null &&
+      (modeRow(model)?.status === "off" || mode !== "off")) {
+    exclusions[provider] = "model-unavailable";
+    reasons.unshift("model-unavailable");
+    spill = { source: provider, exclusions };
+    provider = model = undefined;
+  }
+  if (provider && !disabledOverride && (exProvider || exModel) && mode === "off") {
+    reasons.unshift(providerOff ? "provider-disabled" : "model-disabled");
     provider = model = undefined;
   }
   if (provider && found && !sharedPoolAllows(provider, tier, found.key, model, rungs)) {
