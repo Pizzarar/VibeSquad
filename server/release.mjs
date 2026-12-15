@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseRefusal } from "./release-gate.mjs";
 import {
@@ -559,6 +559,7 @@ export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync,
       const recordCommit = commit || canonicalizeCommit(resolveHeadCommit(exec, root), exec, root);
       const manifest = buildScopeManifest({ project: opts.project, version: target, channel, frozenCommit: recordCommit, exec, cwd: root });
       const sidecarRelPath = `docs/releases/${scopeManifestName(opts.project, target)}`;
+      mkdirSync(dirname(join(root, sidecarRelPath)), { recursive: true });
       writeFileSync(join(root, sidecarRelPath), manifest.json);
       const record = writeReleaseRecord({
         dir: root, project: opts.project, repo, version: target, channel, commit: recordCommit,

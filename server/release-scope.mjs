@@ -77,6 +77,27 @@ function outsideFreeze(sha) {
   throw new Error(`${sha} outside releaseFreeze; needs owner go`);
 }
 
+function releaseFreezeMetadataPaths(project, version) {
+  return new Set([
+    "package.json",
+    "package-lock.json",
+    "src-tauri/tauri.conf.json",
+    "src-tauri/tauri.android.conf.json",
+    "src-tauri/Cargo.toml",
+    "src-tauri/Cargo.lock",
+    "public/THIRD-PARTY-LICENSES.txt",
+    "CREDITS.md",
+    `docs/releases/${String(project).toLowerCase()}-${version}.md`,
+    `docs/releases/${scopeManifestName(project, version)}`,
+  ]);
+}
+
+function isReleaseMetadataCommit(sha, paths, exec, cwd) {
+  // NUL delimiters preserve exact paths. Disabling renames checks both sides of a move.
+  const changed = git(exec, cwd, ["diff-tree", "--no-commit-id", "--name-only", "--no-renames", "--ignore-submodules=none", "-r", "-z", sha]);
+  return changed.split("\0").filter(Boolean).every((path) => paths.has(path));
+}
+
 export function assertWithinReleaseFreeze({ releaseFreeze, head, mergesAfterFreeze = [] }) {
   if (!releaseFreeze || releaseFreeze.commit === head) return;
   if (!mergesAfterFreeze.length) outsideFreeze(head);
@@ -102,15 +123,22 @@ export function enforceReleaseFreeze({ project, version, head, releaseFreeze, ex
   }
   if (base === head) return freeze;
   const history = git(exec, cwd, ["log", "--first-parent", "--format=%H%x1f%P%x1f%s", `${base}..${head}`]);
+  const metadataPaths = releaseFreezeMetadataPaths(project, version);
   let expected = head;
-  const mergesAfterFreeze = history.split(/\r?\n/).filter(Boolean).map((line) => {
+  const mergesAfterFreeze = [];
+  for (const line of history.split(/\r?\n/).filter(Boolean)) {
     const [sha, parents, ...subject] = line.split("\x1f");
-    if (sha !== expected || !parents?.includes(" ")) outsideFreeze(sha);
-    expected = parents.split(" ")[0];
-    return { sha, subject: subject.join("\x1f") };
-  });
+    if (sha !== expected || !parents) outsideFreeze(sha);
+    const parentList = parents.split(" ");
+    expected = parentList[0];
+    if (parentList.length === 1) {
+      if (!isReleaseMetadataCommit(sha, metadataPaths, exec, cwd)) outsideFreeze(sha);
+    } else {
+      mergesAfterFreeze.push({ sha, subject: subject.join("\x1f") });
+    }
+  }
   if (expected !== base) outsideFreeze(head);
-  assertWithinReleaseFreeze({ releaseFreeze: freeze, head, mergesAfterFreeze });
+  if (mergesAfterFreeze.length) assertWithinReleaseFreeze({ releaseFreeze: freeze, head, mergesAfterFreeze });
   return freeze;
 }
 
@@ -119,26 +147,46 @@ function publicSubject(subject) {
   return subject.replace(/(?:\b[a-z]:[\\/]|\\\\|\/(?:home|Users|root|tmp|private|var|mnt)\/)[^\s,;)]+/gi, "<host-path>");
 }
 
-// The owner's 'at' timestamp is metadata, not part of the scope.
-export function canonicalManifestJson({ project, version, channel, frozenCommit, baseTag, merges, lanes, releaseFreeze }) {
+export function canonicalManifestJson({ project, version, channel, frozenCommit, baseTag, merges, lanes }) {
   return JSON.stringify({
     schemaVersion: 1, project, version, channel, frozenCommit, baseTag,
     merges: merges.map(({ sha, subject }) => ({ sha, subject: publicSubject(subject) })),
     lanes,
-    releaseFreeze: releaseFreeze ? {
-      commit: releaseFreeze.commit, items: [...(releaseFreeze.items || [])].sort(), release: releaseFreeze.release || "",
-    } : null,
   }, null, 2) + "\n";
 }
 
 const digest = (json) => createHash("sha256").update(json).digest("hex");
 
-export function buildScopeManifest({ project, version, channel, frozenCommit, releaseFreeze = null, exec, cwd, baseTag = findLastReleaseTag({ exec, cwd }) }) {
-  const freeze = enforceReleaseFreeze({ project, version, head: frozenCommit, releaseFreeze, exec, cwd });
+function computeScopeManifest({ project, version, channel, frozenCommit, baseTag, exec, cwd }) {
   const merges = listFirstParentMerges({ baseTag, ref: frozenCommit, exec, cwd });
   const lanes = extractLanesFromSubjects(merges.map(({ subject }) => subject));
-  const json = canonicalManifestJson({ project, version, channel, frozenCommit, baseTag, merges, lanes, releaseFreeze: freeze });
+  const json = canonicalManifestJson({ project, version, channel, frozenCommit, baseTag, merges, lanes });
   return { payload: JSON.parse(json), json, sha256: digest(json) };
+}
+
+export function buildScopeManifest({ project, version, channel, frozenCommit, releaseFreeze = null, exec, cwd, baseTag = findLastReleaseTag({ exec, cwd }) }) {
+  const freeze = enforceReleaseFreeze({ project, version, head: frozenCommit, releaseFreeze, exec, cwd });
+  return { ...computeScopeManifest({ project, version, channel, frozenCommit, baseTag, exec, cwd }), releaseFreeze: freeze };
+}
+
+function verifyMetadataHistory({ project, version, frozenCommit, head, exec, cwd }) {
+  if (frozenCommit === head) return;
+  const paths = releaseFreezeMetadataPaths(project, version);
+  const drift = `Scope drift: frozenCommit ${frozenCommit}, HEAD ${head}`;
+  try {
+    const history = git(exec, cwd, ["rev-list", "--parents", `${frozenCommit}..${head}`]);
+    let expected = head;
+    for (const line of history.split(/\r?\n/).filter(Boolean)) {
+      const [sha, parent, ...otherParents] = line.split(" ");
+      if (sha !== expected || !parent || otherParents.length || !isReleaseMetadataCommit(sha, paths, exec, cwd)) {
+        throw new Error(`Commit ${sha} is outside the release metadata chain`);
+      }
+      expected = parent;
+    }
+    if (expected !== frozenCommit) throw new Error("Frozen commit is outside the release metadata chain");
+  } catch (cause) {
+    throw new Error(`${drift}: ${cause.message}`, { cause });
+  }
 }
 
 // A digest in the record also binds fields that cannot be derived from Git, such as the base tag.
@@ -153,7 +201,7 @@ export function recordedScopeHash(manifestPath) {
   return hash;
 }
 
-export function verifyScopeManifest({ manifestPath, head, releaseFreeze = null, exec, cwd }) {
+export function verifyScopeManifest({ manifestPath, head, releaseFreeze = null, exec = execFileSync, cwd }) {
   if (!existsSync(manifestPath)) throw new Error(`Missing scope manifest: ${manifestPath}`);
   const bytes = readFileSync(manifestPath);
   let stored;
@@ -167,9 +215,13 @@ export function verifyScopeManifest({ manifestPath, head, releaseFreeze = null, 
       typeof baseTag !== "string" || (baseTag && !/^v[0-9]/.test(baseTag)) || !Array.isArray(stored.merges)) {
     throw new Error("Invalid scope manifest");
   }
-  const current = buildScopeManifest({ project, version, channel, baseTag, frozenCommit: head, releaseFreeze, exec, cwd });
+  if (typeof frozenCommit !== "string" || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(frozenCommit)) {
+    throw new Error("Scope drift: invalid frozenCommit in scope manifest");
+  }
+  verifyMetadataHistory({ project, version, frozenCommit, head, exec, cwd });
+  const current = computeScopeManifest({ project, version, channel, baseTag, frozenCommit, exec, cwd });
   const storedSha256 = digest(bytes);
-  if (frozenCommit !== head || storedSha256 !== current.sha256) {
+  if (storedSha256 !== current.sha256) {
     const before = new Set(stored.merges.map((m) => m.sha));
     const after = new Set(current.payload.merges.map((m) => m.sha));
     const added = [...after].filter((sha) => !before.has(sha));
@@ -180,11 +232,12 @@ export function verifyScopeManifest({ manifestPath, head, releaseFreeze = null, 
   if (recorded && recorded !== storedSha256) {
     throw new Error(`Scope manifestSha256 differs from release record: ${recorded} -> ${storedSha256}`);
   }
-  return current;
+  const freeze = enforceReleaseFreeze({ project, version, head, releaseFreeze, exec, cwd });
+  return { ...current, releaseFreeze: freeze };
 }
 
-export function renderScopeSection({ payload, sha256 }, sidecarName) {
-  const { frozenCommit, baseTag, merges, lanes, releaseFreeze } = payload;
+export function renderScopeSection({ payload, sha256, releaseFreeze }, sidecarName) {
+  const { frozenCommit, baseTag, merges, lanes } = payload;
   return [
     `- Frozen commit: \`${frozenCommit}\``,
     `- Base tag: ${baseTag || "none"}`,

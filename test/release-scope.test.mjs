@@ -1,5 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +9,7 @@ import { test } from "node:test";
 import { assertFrozenCommit, runRelease, writeReleaseRecord } from "../server/release.mjs";
 import {
   assertWithinReleaseFreeze, buildScopeManifest, canonicalManifestJson, extractLanesFromSubjects,
-  findLastReleaseTag, readReleaseFreeze, runProtectedMomentsGate, scopeManifestName, verifyScopeManifest,
+  findLastReleaseTag, readReleaseFreeze, renderScopeSection, runProtectedMomentsGate, scopeManifestName, verifyScopeManifest,
 } from "../server/release-scope.mjs";
 
 const head = "a".repeat(40);
@@ -41,6 +42,8 @@ function fixture(t) {
     if (args[0] === "rev-parse") return args[1] === "HEAD" ? head : base;
     if (args[0] === "describe") return state.tag;
     if (args[0] === "log") return args.includes("--merges") ? state.merges.map(row).join("\n") : state.history;
+    if (args[0] === "diff-tree") return state.changedPaths;
+    if (args[0] === "rev-list") return state.revisions;
     if (["status", "tag", "push"].includes(args[0])) return "";
     assert.fail(args);
   };
@@ -63,10 +66,11 @@ test("scope bytes and hash are stable across runs and independent of timestamp a
   const { build, cwd, state } = fixture(t);
   const a = build({ releaseFreeze: freeze });
   const b = build({ releaseFreeze: { ...freeze, at: "later", items: [...freeze.items].reverse() } });
-  assert.deepEqual(a, b);
+  assert.equal(a.sha256, b.sha256);
   assert.equal(a.json, canonicalManifestJson({ ...a.payload, merges: [{ subject: merge.subject, sha: head }] }));
   assert.equal(a.sha256, createHash("sha256").update(a.json).digest("hex"));
-  assert.deepEqual(Object.keys(a.payload), ["schemaVersion", "project", "version", "channel", "frozenCommit", "baseTag", "merges", "lanes", "releaseFreeze"]);
+  assert.deepEqual(Object.keys(a.payload), ["schemaVersion", "project", "version", "channel", "frozenCommit", "baseTag", "merges", "lanes"]);
+  assert.match(renderScopeSection(a, "fixture"), new RegExp("releaseFreeze: enforced at " + base));
   assert.ok(a.json.endsWith("\n") && !a.json.includes("\r") && !a.json.includes(cwd) && !a.json.includes(freeze.at));
   assert.deepEqual(a.payload.lanes, ["@rel"]);
   assert.deepEqual(state.calls[0], ["git", "describe", "--tags", "--abbrev=0", "--match", "v[0-9]*"]);
@@ -106,10 +110,22 @@ test("only exact approved refs can extend an active freeze", () => {
 
 test("direct commits and divergent first-parent histories cannot hide behind approved merges", (t) => {
   const { build, state } = fixture(t);
+  state.changedPaths = "package.json\0server/foo.mjs\0";
   for (const parents of [base, other + " " + base]) {
     state.history = [head, parents, merge.subject].join("\x1f");
     assert.throws(() => build({ releaseFreeze: freeze }), /outside releaseFreeze; needs owner go/);
-    assert.equal(build({ releaseFreeze: { ...freeze, release: "another" } }).payload.releaseFreeze, null);
+    assert.equal(build({ releaseFreeze: { ...freeze, release: "another" } }).releaseFreeze, null);
+  }
+});
+
+test("a single-parent commit inside the live freeze may only change release metadata", (t) => {
+  const { build, state } = fixture(t);
+  state.history = [head, base, "Bump release version"].join("\x1f");
+  state.changedPaths = "package.json\0src-tauri/tauri.android.conf.json\0docs/releases/demo-1.2.3.md\0";
+  assert.deepEqual(build({ releaseFreeze: freeze }).releaseFreeze, { ...freeze, release: "" });
+  for (const path of ["server/foo.mjs", "docs/releases/another-1.2.3.md", "package.json\n"]) {
+    state.changedPaths = `package.json\0${path}\0`;
+    assert.throws(() => build({ releaseFreeze: freeze }), /outside releaseFreeze/);
   }
 });
 
@@ -128,6 +144,8 @@ test("verify pins the staged base tag and refuses HEAD, merge and JSON drift", (
   state.tag = "v1.2.3";
   assert.deepEqual(verify(), manifest);
   assert.throws(() => verify({ head: other }), /frozenCommit.*HEAD/);
+  state.revisions = `${other} ${head} ${base}`;
+  assert.throws(() => verify({ head: other }), /Scope drift/);
   state.merges.unshift({ sha: other, subject: "Extra" });
   assert.throws(() => verify(), new RegExp("added .*" + other));
   state.merges = [];
@@ -154,23 +172,99 @@ test("protected moments pending message and U5 module verdicts", () => {
   }
 });
 
-function staged(t) {
-  const fx = fixture(t);
-  const { cwd, releases, exec } = fx;
+function writeStageFiles({ cwd, releases }) {
   copyFileSync(join(import.meta.dirname, "../docs/releases/TEMPLATE.md"), join(releases, "TEMPLATE.md"));
   mkdirSync(join(cwd, "src-tauri"));
   mkdirSync(join(cwd, "dist-desktop"));
   for (const [path, contents] of Object.entries({
     "package.json": "{}", "src-tauri/tauri.conf.json": "{}", "src-tauri/Cargo.toml": 'version = "1.0.0"',
+    "src-tauri/tauri.android.conf.json": "{}",
     "CREDITS.md": "- Implemented test feature — Thanks to **Fixture** by `fixture-author`\n",
     "dist-desktop/VibeSquad-setup.exe": "exe", "dist-desktop/VibeSquad-setup.exe.sig": "sig", "dist-desktop/latest.json": "{}",
   })) writeFileSync(join(cwd, path), contents);
-  const logs = [];
-  const run = (stage) => runRelease([stage, "--channel", target.channel, "--version", target.version, "--project", target.project, "--commit", head],
+}
+
+function runStage(stage, commit, cwd, exec, logs) {
+  return runRelease([stage, "--channel", target.channel, "--version", target.version, "--project", target.project, "--commit", commit],
     { rootDir: cwd, exec, env: {}, log: (s) => logs.push(s) });
+}
+
+function staged(t) {
+  const fx = fixture(t);
+  writeStageFiles(fx);
+  const logs = [];
+  const run = (stage) => runStage(stage, head, fx.cwd, fx.exec, logs);
   run("stage");
   return { ...fx, logs, publish: () => run("publish") };
 }
+
+function setLiveFreeze(teamsJsonPath, releaseFreeze) {
+  writeFileSync(teamsJsonPath, JSON.stringify({ teams: [{ id: "demo", direction: { releaseFreeze } }] }));
+}
+
+test("enabling a live freeze after stage preserves the recorded digest and gates publish", (t) => {
+  const { verify, publish, teamsJsonPath, build } = staged(t);
+  const { sha256 } = build();
+  setLiveFreeze(teamsJsonPath, { commit: head });
+  assert.equal(verify().sha256, sha256);
+  assert.equal(publish().commit, head);
+  setLiveFreeze(teamsJsonPath, { commit: base, items: [] });
+  assert.throws(verify, /outside releaseFreeze/);
+});
+
+test("real Git stage, metadata commit and publish, then refuse post-stage code", (t) => {
+  const fx = fixture(t);
+  const { cwd, teamsJsonPath, record, manifestPath, state } = fx;
+  writeStageFiles(fx);
+  const git = (...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git("init");
+  git("config", "user.name", "Release Fixture");
+  git("config", "user.email", "fixture@example.invalid");
+  git("config", "commit.gpgsign", "false");
+  git("config", "core.hooksPath", "disabled-hooks");
+  writeFileSync(join(cwd, ".gitignore"), "/dist-desktop/\n/teams.json\n");
+  mkdirSync(join(cwd, "server"));
+  const codePath = join(cwd, "server", "foo.mjs");
+  writeFileSync(codePath, "export const foo = 1;\n");
+  git("add", ".");
+  git("commit", "-m", "Initial release source");
+  const source = git("rev-parse", "HEAD");
+  setLiveFreeze(teamsJsonPath, { commit: source });
+
+  // Use real Git for the publish checks, with the forge fully stubbed.
+  const exec = (cmd, args, options) => {
+    if (cmd === "gh") return fx.exec(cmd, args);
+    assert.equal(cmd, "git");
+    assert.ok(!["push", "tag"].includes(args[0]));
+    return execFileSync(cmd, args, options);
+  };
+  const run = (stage, commit) => runStage(stage, commit, cwd, exec, []);
+  run("stage", source);
+  assert.equal(JSON.parse(readFileSync(manifestPath, "utf8")).frozenCommit, source);
+  git("add", ".");
+  git("commit", "-m", "Freeze release metadata");
+  const releaseCommit = git("rev-parse", "HEAD");
+  assert.notEqual(releaseCommit, source);
+  setLiveFreeze(teamsJsonPath, { commit: releaseCommit });
+  const verified = verifyScopeManifest({ manifestPath, head: releaseCommit, cwd, exec });
+  assert.equal(verified.payload.frozenCommit, source);
+  assert.equal(verified.releaseFreeze.commit, releaseCommit);
+  setLiveFreeze(teamsJsonPath, { commit: source });
+  const stagedRecord = readFileSync(record);
+  assert.equal(run("publish", releaseCommit).commit, releaseCommit);
+  assert.ok(state.calls.some(([cmd, command, action, ...args]) =>
+    cmd === "gh" && command === "release" && action === "create" && args.includes(releaseCommit)));
+  writeFileSync(record, stagedRecord);
+
+  state.calls.length = 0;
+  writeFileSync(codePath, "export const foo = 2;\n");
+  git("add", "server/foo.mjs");
+  git("commit", "-m", "Change code after staging");
+  assert.throws(() => run("publish", git("rev-parse", "HEAD")), /Scope drift/);
+  git("revert", "--no-edit", "HEAD");
+  assert.throws(() => run("publish", git("rev-parse", "HEAD")), /Scope drift/);
+  assert.equal(state.calls.length, 0);
+});
 
 test("stage writes matching sidecar and record, publish retains scope and runs the pending gate", (t) => {
   const { manifestPath, record, build, logs, publish, state } = staged(t);
