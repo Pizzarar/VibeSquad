@@ -54,6 +54,8 @@ type OverviewTab = "overview" | "inbox" | "feed";
 const directionBadgeLabels: Partial<{ [K in keyof TeamDirection]: (direction: TeamDirection) => string | undefined }> = {
   polishStopped: ({ polishStopped }) => polishStopped ? "Polish stopped" : undefined,
   releaseFreeze: ({ releaseFreeze }) => releaseFreeze && (releaseFreeze.release ? `Frozen ${releaseFreeze.release}` : "Frozen"),
+  hold: ({ hold }) => hold ? "Held" : undefined,
+  priority: ({ priority }) => ({ push: "Push", park: "Park", maintain: undefined })[priority ?? "maintain"],
 };
 
 function DirectionBadges({ direction, onOpenOverview }: {

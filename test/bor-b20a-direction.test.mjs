@@ -67,11 +67,19 @@ async function shot(page, width, name) {
   }
 }
 
-const direction = { polishStopped: true, releaseFreeze: { commit: "2122d48f", at: "2026-12-15T02:00:00Z", release: "0.4.1" } };
+const direction = {
+  polishStopped: true,
+  releaseFreeze: { commit: "2122d48f", at: "2026-12-15T02:00:00Z", release: "0.4.1" },
+  hold: { at: "2026-12-15T02:00:00Z", by: "owner" },
+  priority: "push",
+  autonomy: "build",
+};
+const expectedBadges = ["Polish stopped", "Frozen 0.4.1", "Held", "Push"];
+const maintainDirection = { priority: "maintain", autonomy: "explore" };
 const [project] = TEAMS_REGISTRY.teams;
 const registry = { ...TEAMS_REGISTRY, teams: [
   { ...project, direction },
-  { ...project, id: "efi", name: "Main Game", direction: null, paths: ["Main Game"], lanes: [] },
+  { ...project, id: "efi", name: "Main Game", direction: maintainDirection, paths: ["Main Game"], lanes: [] },
 ] };
 
 for (const theme of ["dark", "light"]) {
@@ -108,15 +116,20 @@ for (const theme of ["dark", "light"]) {
           await openProject("vibesquad");
           await badges.getByText("Frozen 0.4.1", { exact: true }).waitFor();
           assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
-          assert.deepEqual(await badges.locator(".boring-direction-badge").allTextContents(), ["Polish stopped", "Frozen 0.4.1"]);
+          assert.deepEqual(await badges.locator(".boring-direction-badge").allTextContents(), expectedBadges);
           await checkBadgeContrast(badges);
           await checkHeader(header, topItems);
           await checkHeader(overview.locator(".boring-overview-bar"), ".boring-overview-tabs > button, .boring-overview-actions button");
           await shot(page, width, `${theme}-overview-closed`);
+          assert.equal(await overview.locator(".boring-direction-menu .boring-direction-badge").count(), 0);
           await trigger.click();
           const menu = overview.getByTestId("boring-direction-popover");
           await menu.getByText("Release scope frozen · 0.4.1", { exact: true }).waitFor();
           assert.equal(await menu.getByLabel("Stop polish").isChecked(), true);
+          for (const name of ["Push", "Build", "Release hold"]) {
+            await menu.getByRole("button", { name, exact: true, pressed: true }).waitFor();
+          }
+          assert.equal(await menu.locator(".boring-direction-badge").count(), 0);
           const box = await menu.boundingBox();
           assert.ok(box.x >= 0 && box.x + box.width <= width && box.y + box.height <= height);
           assert.equal(await menu.evaluate(el => document.elementFromPoint(el.getBoundingClientRect().x + 4, el.getBoundingClientRect().y + 4) === el), true);
@@ -131,17 +144,17 @@ for (const theme of ["dark", "light"]) {
           await page.getByTestId("boring-conv-ui-bois").locator(".boring-conv-title").click();
           await page.getByTestId("boring-top-lead").waitFor();
           await page.getByTestId("boring-chat-column").waitFor();
-          const frozen = badges.getByRole("button", { name: "Frozen 0.4.1" });
-          await frozen.waitFor();
+          const held = badges.getByRole("button", { name: "Held", exact: true });
+          await held.waitFor();
           await checkHeader(header, topItems);
           await shot(page, width, `${theme}-chat`);
-          await frozen.click();
+          await held.click();
           await trigger.waitFor();
-          assert.deepEqual(await badges.locator(".boring-direction-badge").allTextContents(), ["Polish stopped", "Frozen 0.4.1"]);
+          assert.deepEqual(await badges.locator(".boring-direction-badge").allTextContents(), expectedBadges);
           assert.deepEqual(writes, []);
           const directions = await page.evaluate(() => JSON.parse(localStorage.getItem("vibesquad.teams"))
             .teams.map(({ id, direction }) => [id, direction]));
-          assert.deepEqual(directions, [["vibesquad", direction], ["efi", null]]);
+          assert.deepEqual(directions, [["vibesquad", direction], ["efi", maintainDirection]]);
         } finally {
           await context.close();
         }

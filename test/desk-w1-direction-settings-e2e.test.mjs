@@ -40,12 +40,15 @@ for (const theme of ["dark", "light"]) {
       const trigger = page.getByTestId("boring-direction-menu-btn");
       const menu = page.getByTestId("boring-direction-popover");
       const button = name => menu.getByRole("button", { name, exact: true });
-      const held = page.locator(".boring-direction-badge").filter({ hasText: /^Held$/ });
+      const badges = page.getByTestId("boring-direction-badges");
+      const held = badges.getByText("Held", { exact: true });
       const current = () => readTeamsConfig(home).teams[0].direction;
       await page.getByTestId("boring-project-header-garden").click();
+      await badges.getByText("Park", { exact: true }).waitFor();
       await trigger.click();
       assert.equal(await button("Park").getAttribute("aria-pressed"), "true");
       await page.getByTestId("boring-project-header-studio").click();
+      await badges.waitFor({ state: "detached" });
       await trigger.click();
       await menu.waitFor();
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
