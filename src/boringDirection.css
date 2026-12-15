@@ -7,7 +7,7 @@
   margin-left: auto;
   font-size: 13px;
 }
-.boring-direction-menu button, .boring-direction-btn, .boring-direction-popover :is(input:not([type=checkbox]), textarea) {
+.boring-direction-menu .boring-direction-btn, .boring-direction-popover button, .boring-direction-popover :is(input:not([type=checkbox]), textarea) {
   background: var(--surface-2);
   border: 1px solid var(--border-strong);
   color: var(--text-1);
@@ -15,9 +15,15 @@
   border-radius: 7px;
   padding: 7px 10px;
 }
-.boring-direction-menu button:hover:not(:disabled), .boring-direction-btn:hover:not(:disabled) { background: var(--surface-3); }
-.boring-direction-menu :disabled { opacity: .6; cursor: default; }
-.boring-direction-badge {
+html[data-vibe="boring"] .boring-direction-menu button {
+  text-align: center;
+  justify-content: center;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.boring-direction-menu button:hover:not(:disabled, [aria-pressed=true]) { background: var(--surface-3); }
+html[data-vibe="boring"] .boring-direction-menu :disabled:not(fieldset) { opacity: .6; cursor: default; }
+.boring-direction-menu .boring-direction-badge {
   background: color-mix(in srgb, var(--st-attn) 12%, var(--surface-1));
   color: var(--st-attn);
   font-weight: 600;
@@ -29,7 +35,7 @@
   text-overflow: ellipsis;
 }
 .boring-direction-popover, .boring-direction-popover form { display: grid; gap: 12px; }
-.boring-direction-popover {
+.boring-direction-menu .boring-direction-popover {
   position: absolute;
   z-index: 10;
   top: calc(100% + 6px);
@@ -48,3 +54,24 @@
 .boring-direction-popover form { padding-top: 12px; border-top: 1px solid var(--border); }
 .boring-direction-popover form label { display: grid; gap: 4px; }
 .boring-direction-popover form :is(input, textarea) { min-width: 0; width: 100%; }
+.boring-direction-options {
+  display: flex;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  min-width: 0;
+}
+.boring-direction-options legend { padding: 0 0 6px; font-weight: 600; }
+html[data-vibe="boring"] .boring-direction-options button { flex: 1; padding-inline: 4px; border-radius: 18px; }
+.boring-direction-options button[aria-pressed=true] {
+  background: var(--accent);
+  color: var(--on-accent);
+  border-color: var(--accent);
+  font-weight: 600;
+}
+.boring-direction-menu .boring-direction-hold[aria-pressed=true] {
+  color: var(--st-attn);
+  border-color: var(--st-attn);
+  background: var(--st-attn-bg);
+}
