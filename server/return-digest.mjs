@@ -98,7 +98,7 @@ function meaningfulChanges(entries, since) {
   return [...groups.values()];
 }
 
-export async function buildReturnDigest({ since, project, portfolio = false, rootDir, homeDir, backend, now = Date.now() }) {
+export async function buildReturnDigest({ since, project, portfolio = false, rootDir, homeDir, backend, env, now = Date.now() }) {
   const cutoff = since == null ? now - DAY_MS : ISO_TIMESTAMP.test(since) ? Date.parse(since) : NaN;
   if (!Number.isFinite(cutoff)) throw Object.assign(new Error("Invalid since timestamp"), { status: 400 });
   if (project != null && !isValidProjectSlug(project)) {
@@ -129,9 +129,10 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
     const direction = directionOf(team);
     const projectState = Object.hasOwn(scheduler.projects ?? {}, key) ? scheduler.projects[key] : null;
     const work = Object.values(scheduler.work ?? {}).filter(item => item.project.toLowerCase() === key);
-    const budget = projectBudget(scheduler, id);
+    const budget = projectBudget(scheduler, id, { env });
     const budgetTracked = Boolean(budget.cap || budget.spend);
-    const stoppedAtBudget = work.some(item => item.stopReason === "spend-cap");
+    const stoppedAtBudget = work.some(item =>
+      ["held", "evidence-ready"].includes(item.state) && item.stopReason === "spend-cap");
     const blocked = work.filter(item => item.state === "blocked").length;
     const open = decisions.filter(item => item.squad.toLowerCase() === key);
     return {

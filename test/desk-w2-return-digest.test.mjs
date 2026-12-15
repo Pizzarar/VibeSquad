@@ -6,6 +6,7 @@ import { registerEvidence } from "../server/evidence.mjs";
 import { recordJudgment } from "../server/judgments.mjs";
 import { registerVersion, markVersionPlayed, updateReviewPosition } from "../server/playable-versions.mjs";
 import { storePath } from "../server/playable-store.mjs";
+import { buildReturnDigest } from "../server/return-digest.mjs";
 import { recordWorkSpend, setStudioCaps } from "../server/studio-allocator.mjs";
 import { createWork } from "../server/studio-scheduler.mjs";
 import { directionServer, team } from "./helpers/desk-direction.mjs";
@@ -125,4 +126,35 @@ test("return digest tracks project spend and allocator budget stops", async t =>
   assert.equal(stopped.budget, "Cap $50.00 · Spent $50.00");
   assert.equal(stopped.stoppedAtBudget, true);
   assert.equal(unaffected.stoppedAtBudget, null);
+});
+
+test("return digest shows a spend-cap stop only while work is held or evidence-ready", async t => {
+  const { home } = await directionServer(t);
+  const dir = join(home, "studio-scheduler");
+  mkdirSync(dir);
+  const options = { homeDir: home, backend: { listAgents: async () => [] }, env: {} };
+  for (const [state, expected] of [
+    ["held", true], ["evidence-ready", true], ["queued", false], ["active", false], ["done", false],
+  ]) {
+    writeFileSync(join(dir, "state.json"), JSON.stringify({
+      config: { spendCapUsd: 50 },
+      work: { item: { project: "studio", state, stopReason: "spend-cap" } },
+    }));
+    const { projects: [{ status }] } = await buildReturnDigest(options);
+    assert.equal(status.stoppedAtBudget, expected, state);
+  }
+});
+
+test("return digest tracks environment caps without a saved cap", async t => {
+  const { home } = await directionServer(t);
+  const options = { homeDir: home, backend: { listAgents: async () => [] } };
+  for (const [env, label] of [
+    [{ VS_STUDIO_SPEND_CAP_USD: " 100 " }, "Studio cap $100.00"],
+    [{ VS_STUDIO_SPEND_CAP_USD: "100", VS_STUDIO_PROJECT_SPEND_CAP_USD: "75" }, "Cap $75.00"],
+  ]) {
+    const { projects: [{ status }] } = await buildReturnDigest({ ...options, env });
+    assert.equal(status.budgetTracked, true);
+    assert.equal(status.budget, label);
+    assert.equal(status.stoppedAtBudget, false);
+  }
 });
