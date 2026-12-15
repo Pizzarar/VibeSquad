@@ -5,12 +5,11 @@ import { roleRungs } from "./headroom-spill.mjs";
 import { loadRoles } from "./profiles-v2.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { poolQuota, readCappedProviders, readRoutingModes } from "./provider-failover.mjs";
-import { reviewRuleFor } from "./review-rule.mjs";
+import { REVIEWABLE_ROLES, reviewRuleFor } from "./review-rule.mjs";
 import { loadTierLadder, normalizeStakes, routeProviderFamily, stakesTier, STAKES_VALUES } from "./stakes-ladder.mjs";
-import { WRITER_ROLES, ROLE_TABLE } from "./role-route.mjs";
+import { ROLE_TABLE } from "./role-route.mjs";
 
-// Planner produces a reviewable plan even though it does not require a linked checkout.
-export const REVIEWABLE_ROLES = new Set([...WRITER_ROLES, "planner"]);
+export { REVIEWABLE_ROLES };
 
 function snapshot(opts) {
   const roles = opts.roles ?? loadRoles(opts.profilesPath).roles;
@@ -60,6 +59,14 @@ function independent(family, stakes, state) {
 
 export function eligibleReviewersForWriter(writerFamily, opts = {}) {
   return independent(canonicalFamily(writerFamily), normalizeStakes(opts.stakes), snapshot(opts));
+}
+
+/** Writer families with independent Review capacity, including families selected by a model pin. */
+export function reviewableWriterFamilies(opts = {}) {
+  const state = snapshot(opts);
+  return Object.fromEntries(STAKES_VALUES.map(stakes => [
+    stakes, REVIEW_FAMILY_IDS.filter(family => !independent(family, stakes, state).reason),
+  ]));
 }
 
 export function reviewCoverageWarnings(opts = {}) {

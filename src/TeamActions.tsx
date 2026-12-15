@@ -135,9 +135,9 @@ function ModelOverrideSelect({ groups, value, onChange }: { groups: ReturnType<t
 
 export function NewAgentModal({ view, onClose, onCreated }: { view: TeamView; onClose: () => void; onCreated: (id: string) => void }) {
   const { agents, workspaces } = usePaseo();
-  const { profiles, installedProviders, roles: rolesState, ladder: ladderState, capped: cappedState, disabled: disabledRoutes, softCapped, quotaUnknown, margins } = useProfiles();
+  const { profiles, installedProviders, roles: rolesState, ladder: ladderState, capped: cappedState, disabled: disabledRoutes, softCapped, quotaUnknown, margins, reviewableWriters } = useProfiles();
   const capped = cappedState ?? [];
-  const quota: QuotaCaps = { capped, disabled: disabledRoutes, softCapped, quotaUnknown, margins };
+  const quota: QuotaCaps = { capped, disabled: disabledRoutes, softCapped, quotaUnknown, margins, reviewableWriters };
   useEffect(() => void fetchRoles(), []); // R2: fresh caps each time the modal opens
   const roles = rolesState ?? DEMO_ROLES;
   const ladder = ladderState ?? DEMO_LADDER;
@@ -699,9 +699,9 @@ export function AddBuddyModal({
   onOpenExisting?: (id: string) => void;
 }) {
   const { agents, workspaces } = usePaseo();
-  const { profiles, providers, installedProviders, roles: rolesState, ladder: ladderState, capped: cappedState, disabled: disabledRoutes, softCapped, quotaUnknown, margins } = useProfiles();
+  const { profiles, providers, installedProviders, roles: rolesState, ladder: ladderState, capped: cappedState, disabled: disabledRoutes, softCapped, quotaUnknown, margins, reviewableWriters } = useProfiles();
   const capped = cappedState ?? [];
-  const quota: QuotaCaps = { capped, disabled: disabledRoutes, softCapped, quotaUnknown, margins };
+  const quota: QuotaCaps = { capped, disabled: disabledRoutes, softCapped, quotaUnknown, margins, reviewableWriters };
   useEffect(() => void fetchRoles(), []);
   const roles = rolesState ?? DEMO_ROLES;
   const ladder = ladderState ?? DEMO_LADDER;

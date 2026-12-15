@@ -440,8 +440,18 @@ test("fu1 L2: the New Agent badge (roles GET capped + softCapped + quotaUnknown)
       for (const stakes of ["normal", "tierA-invariant", "mechanical"]) {
         for (const roleKey of ["implement", "review", "planner", "pre-check"]) {
           const badge = roleLandingPick(roleKey, body.roles[roleKey], body.ladder, stakes, null, body);
-          const srv = roleSpawnConfig(roleKey, { stakes, usageList: usage });
-          assert.equal(badge.provider, srv.route.provider, `${roleKey} ${stakes} ${JSON.stringify(usage)}`);
+          const at = `${roleKey} ${stakes} ${JSON.stringify(usage)}`;
+          let srv;
+          try {
+            srv = roleSpawnConfig(roleKey, { stakes, usageList: usage });
+          } catch (error) {
+            assert.equal(error.code, "NO_ELIGIBLE_REVIEWER", at);
+            assert.equal(badge.refused, true, at);
+            assert.match(badge.via, /no eligible reviewer/, at);
+            continue;
+          }
+          assert.equal(badge.provider, srv.route.provider, at);
+          assert.equal(Boolean(badge.refused), false, at);
         }
       }
     }
@@ -484,7 +494,7 @@ test("fu1 L2: the New Agent badge (roles GET capped + softCapped + quotaUnknown)
     // The dialog feeds the badge from that same GET (useProfiles), not the bare capped list.
     const tsx = readFileSync(new URL("../src/TeamActions.tsx", import.meta.url), "utf8");
     assert.match(tsx, /roleLandingPick\(roleKey, roleDef, ladder, stakes, override, quota, undefined, lane\)/);
-    assert.equal((tsx.match(/const quota: QuotaCaps = \{ capped, disabled: disabledRoutes, softCapped, quotaUnknown, margins \};/g) ?? []).length, 2, "New Agent + Add Buddy");
+    assert.equal((tsx.match(/const quota: QuotaCaps = \{ capped, disabled: disabledRoutes, softCapped, quotaUnknown, margins, reviewableWriters \};/g) ?? []).length, 2, "New Agent + Add Buddy");
   } finally {
     if (prev === undefined) delete process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH;
     else process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = prev;
@@ -774,7 +784,10 @@ test("fu3: spawn_worker result.ab.provider reports the landed provider (soft hop
   mkdirSync(vsHome, { recursive: true });
   const TEAMS = [{ id: "vibesquad", name: "VibeSquad", paths: ["VibeSquad"], lanes: [{ id: "vibesquad", name: "Hub", hub: true, paths: ["VibeSquad"] }, { id: "feat", name: "Feat" }] }];
   writeFileSync(join(vsHome, "teams.json"), JSON.stringify({ teams: TEAMS }));
-  writeFileSync(join(vsHome, "profiles.json"), JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }));
+  writeFileSync(join(vsHome, "profiles.json"), JSON.stringify({
+    schemaVersion: 2, profiles: DEFAULT_PACK_PROFILES,
+    roles: { implement: { providers: [OPENCODE_GO_POOL, "claude", "antigravity-cli"] } },
+  }));
   const keys = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH", "VS_DEFAULT_BACKEND", "VIBESQUAD_IGNORE_HOME_TEAMS", "VS_BACKEND"];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   Object.assign(process.env, { VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: join(vsHome, "teams.json"), VIBESQUAD_PROFILES_PATH: join(vsHome, "profiles.json"), VIBESQUAD_CAPPED_PROVIDERS_PATH: join(vsHome, "capped-providers.json"), VS_DEFAULT_BACKEND: "paseo", VIBESQUAD_IGNORE_HOME_TEAMS: "1" });
@@ -831,7 +844,7 @@ test("fu3: spawn_worker result.ab.provider reports the landed provider (soft hop
 
     // 2. Hard-cap failover in hook: the Gemini arm (carbon since E1) lands on claude direct -> ab.provider === "claude" and route shows -> claude.
     const hard = await runScenario({
-      cappedProviders: { codex: { capped: true }, "antigravity-cli": { capped: true }, [AGY_CLAUDE_FAMILY]: { capped: true }, [OPENCODE_GO_POOL]: { capped: true } },
+      cappedProviders: { "antigravity-cli": { capped: true }, [AGY_CLAUDE_FAMILY]: { capped: true }, [OPENCODE_GO_POOL]: { capped: true } },
       seedAgents: [{ createdAt: "2026-11-27T00:00:00Z", labels: { team: "vibesquad", lane: "feat", role: "worker", "vs.arm": "sonnet" } }],
     });
     assert.equal(hard.agent.provider, "claude");

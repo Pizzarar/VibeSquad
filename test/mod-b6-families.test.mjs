@@ -214,7 +214,8 @@ test("B6 fake run on each row: opencode ACP turn -> agent record -> writerFamili
   for (const [model, fam] of ROWS) {
     const spawnImpl = fakeSpawn(model);
     const adapter = createAcpAdapter({ spawnImpl, provider: "opencode", mcp: false, resolved: { file: "/bin/fake-opencode", args: [] } });
-    const runner = new Runner({ dir: join(tmp(), "agents"), adapters: { opencode: { start: (o) => adapter.start(o) } } });
+    const agentDir = join(tmp(), "agents");
+    const runner = new Runner({ dir: agentDir, adapters: { opencode: { start: (o) => adapter.start(o) } } });
     const unit = `b6-${fam}-unit`;
     const id = runner.create({ provider: "opencode", model, cwd: ".", prompt: "hi", meta: { title: "Implement", labels: { role: "worker", profile: "Implement", unit } } });
     for (let i = 0; i < 6; i++) await tick();
@@ -228,7 +229,9 @@ test("B6 fake run on each row: opencode ACP turn -> agent record -> writerFamili
       assert.ok(cfg.provider.ollama.models[model.slice("ollama/".length)], model);
     } else {
       assert.ok(done.costUsd > 0, model);
-      assert.equal(spawnImpl.calls[0].opts.env?.OPENCODE_CONFIG_CONTENT, undefined, model);
+      const cfg = JSON.parse(spawnImpl.calls[0].opts.env.OPENCODE_CONFIG_CONTENT);
+      assert.equal(cfg.provider?.ollama, undefined, model);
+      assert.equal(cfg.permission.edit[join(agentDir, '*').replaceAll('\\', '/')], "deny", model);
     }
     const st = runner.status(id);
     const agent = { id, provider: st.provider, model: st.model, cwd: st.cwd, title: "Implement", labels: { role: "worker", profile: "Implement", unit } };
