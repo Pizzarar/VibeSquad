@@ -1178,7 +1178,7 @@ export class RunnerBackend {
             if (!caller) return { kind: "owner" };
             const rec = await this.verifyAgent(caller);
             if (rec?.id !== caller.id) return null;
-            return { kind: "agent", id: rec.id, team: rec.team, role: rec.role, overlord: rec.overlord };
+            return { kind: "agent", id: rec.id, team: rec.team, lane: rec.lane, role: rec.role, overlord: rec.overlord };
           };
           out = await host.before("agent.create", { request, reviewCaller, onDispatch: (settle, token) => { settleDispatch = settle; dispatchToken = token; } });
         } finally { mark("hk"); }

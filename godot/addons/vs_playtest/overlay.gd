@@ -38,7 +38,7 @@ func _init() -> void:
 	_note_panel.add_child(col)
 	var row := HBoxContainer.new()
 	col.add_child(row)
-	_intent_toggle.selected.connect(intent_selected.emit)
+	_intent_toggle.selected.connect(_on_intent_selected)
 	row.add_child(_intent_toggle)
 	var instructions := Label.new()
 	instructions.text = "Enter: file   ·   Esc: cancel"
@@ -50,6 +50,13 @@ func _init() -> void:
 	_note.text_submitted.connect(func(t: String) -> void: _finish_note(true, t))
 	col.add_child(_note)
 	apply_scale(1.0)
+
+
+func _on_intent_selected(intent: String) -> void:
+	# Enter submits a LineEdit only while it is editing.
+	_note.grab_focus()
+	_note.edit()
+	intent_selected.emit(intent)
 
 
 func apply_scale(s: float) -> void:

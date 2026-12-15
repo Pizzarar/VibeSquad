@@ -761,9 +761,15 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   await refuseOnQuietHours(ctx, { team: labels.team, asLead }); // idea-2153: before createAgent (and before a lane-hold notice is claimed)
   if (!asLead && labels.lane) await refuseOnLaneHold(ctx, { team: labels.team, lane: labels.lane }); // idea-820: before createAgent
   if (role === "worker") {
-    const { assertStudioSpawn } = await import("../spawn-route.mjs");
+    const { assertStudioSpawn, studioHubCaller } = await import("../spawn-route.mjs");
+    const caller = { callerRole: clean(ctx.identity.role).toLowerCase(), callerTeam: team, callerLane: lane };
+    const homeDir = homeOf(ctx.env);
+    const rootDir = ctx.rootDir ?? ctx.env?.VIBESQUAD_ROOT ?? path.resolve(import.meta.dirname, "../..");
+    const callerIsHub = ctx.identity.overlord === true ||
+      studioHubCaller({ ...caller, callerTeams: ctx.teams, homeDir, rootDir });
     const workId = assertStudioSpawn({ team: labels.team, lane: labels.lane, role, kind: labels.kind,
-      workId: labels["vs.work-id"], promiseRef: labels["vs.promise-ref"], homeDir: homeOf(ctx.env) });
+      ...caller, callerIsHub, profile: labels.profile, targetRole: profile?.roleKey || profile?.role,
+      workId: labels["vs.work-id"], promiseRef: labels["vs.promise-ref"], homeDir, rootDir, baseDir: ctx.baseDir });
     if (workId) labels["vs.work-id"] = workId;
   }
   const env = {
