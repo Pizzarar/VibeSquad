@@ -38,7 +38,11 @@ import { CrunchToggle } from "./CrunchToggle";
 import { effectiveCrunch, laneCrunchDiffers } from "./crunchMode";
 import { mainView } from "./projectOrder";
 import { knownFolderNames, projectOrder } from "./projectOrderActions";
+import { BoringReturnView } from "./BoringReturnView";
+import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
+import { BoringHome } from "./BoringHome";
+import { isHomeLandingEnabled } from "./homePortfolio";
 import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionCount } from "./BoringDecisionDesk";
 
 export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirstLaunchVibePicker } from "./FirstRunModal";
@@ -48,7 +52,7 @@ export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirs
 // Thanks to Antigravity by Google DeepMind for the layout inspiration.
 
 type Role = "brainstorm" | "lead";
-type Mode = "chat" | "project" | "usage" | "decisions";
+type Mode = "chat" | "project" | "usage" | "decisions" | "return" | "home";
 type OverviewTab = "overview" | "inbox" | "feed";
 // U1 (idea-997/895): URL keys for the screens that have no agent. ?slot= names an empty Desk/Trinity card; ?tab= the Overview sub-tab.
 const SLOT_LANE: Record<UrlSlot, "_overlord" | "_riffbot" | "_bugs"> = { overlord: "_overlord", riffbot: "_riffbot", bugs: "_bugs" };
@@ -125,9 +129,10 @@ export function boringLandingFromUrl(
   views: TeamView[],
   search: string,
   known: (id: string) => boolean = () => true,
-): { mode: "chat"; teamId: string | null; view: TeamView | null; sel: ReturnType<typeof boringSelectionForAgent>; agentId: string } | { mode: "slot"; teamId: string; slot: UrlSlot; role?: "lead" } | { mode: "lane"; teamId: string; laneId: string; role: Role } | { mode: "project"; teamId: string | null; tab: UrlTab | null } | { mode: "decisions"; teamId: null } | null {
-  const { team, agent, slot, lane, role, tab, view } = parseUrlState(search);
-  if (view === "decisions") return { mode: "decisions", teamId: null };
+): { mode: "chat"; teamId: string | null; view: TeamView | null; sel: ReturnType<typeof boringSelectionForAgent>; agentId: string } | { mode: "slot"; teamId: string; slot: UrlSlot; role?: "lead" } | { mode: "lane"; teamId: string; laneId: string; role: Role } | { mode: "project"; teamId: string | null; tab: UrlTab | null } | { mode: "decisions"; teamId: null; decisionProject?: string } | { mode: "return"; teamId: null } | { mode: "home"; teamId: null } | null {
+  const { team, agent, slot, lane, role, tab, view, decisionProject } = parseUrlState(search);
+  if (view === "return" || view === "home") return { mode: view, teamId: null };
+  if (view === "decisions") return { mode: "decisions", teamId: null, ...(decisionProject ? { decisionProject } : {}) };
   if (agent) {
     const land = boringAgentLanding(views, agent, known);
     if (!land) return null;
@@ -189,6 +194,8 @@ export type Crumb = { key: "project" | "lane" | "agent"; label: string };
 /** U1 r2 (UX R33 m1): the Overview page names the sub-tab on screen (its pill label, without the count). */
 const TAB_CRUMB: Record<OverviewTab, string> = { overview: "Overview", inbox: "Idea Inbox", feed: "Standup Feed" };
 export function boringBreadcrumb(o: { project: string; mode: Mode; laneLabel: string | null; agentLabel: string | null; tab?: OverviewTab }): Crumb[] {
+  if (o.mode === "home") return [{ key: "project", label: "Home" }];
+  if (o.mode === "return") return [{ key: "project", label: "Return" }];
   if (o.mode === "decisions") return [{ key: "project", label: "Decision Desk" }];
   const out: Crumb[] = [{ key: "project", label: o.project || "No project" }];
   if (o.mode === "usage") out.push({ key: "lane", label: "Usage & workflows" });
@@ -212,7 +219,7 @@ export type ActiveSelection = { teamId: string | null; mode: Mode; laneId: strin
  */
 export function boringActiveSelection(o: { mode: Mode; views: TeamView[]; teamId: string | null; agentId: string | null; laneId: string | null; role: Role; workerId: string | null }): ActiveSelection {
   const base = { teamId: o.teamId, mode: o.mode, laneId: null, role: null, workerId: null, agentLabel: null, rowKey: null } as ActiveSelection;
-  if (o.mode === "usage" || o.mode === "decisions") return base;
+  if (o.mode === "usage" || o.mode === "decisions" || o.mode === "return" || o.mode === "home") return base;
   if (o.mode === "project") return { ...base, rowKey: o.teamId ? `${o.teamId}|project` : null };
   let teamId = o.teamId;
   let laneId = o.laneId;
@@ -461,7 +468,15 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
   const urlKeys0 = url0 && url0.team && url0.team === (view?.team.id ?? null) ? url0 : null;
   // P3 (idea-1000): ?lane= names a feature lane's empty card (+ ?role=lead: its Lead card); a lane the view doesn't have is its Overview.
   const [urlLane0] = useState(() => (urlKeys0?.lane && view && boringLaneKnown(view, urlKeys0.lane) ? urlKeys0.lane : null));
-  const [mode, setMode] = useState<Mode>(() => (takeColdUsageFocus() ? "usage" : urlKeys0?.slot || urlLane0 ? "chat" : "project"));
+  const owner = useDeviceRole() === "owner";
+  const ownerName = useUserName();
+  const [decisionProject, setDecisionProject] = useState<string | null>(url0?.decisionProject ?? null);
+  const [mode, setMode] = useState<Mode>(() => {
+    if (takeColdUsageFocus()) return "usage";
+    if (owner && (url0?.view === "home" || (!url0?.view && !url0?.team && !url0?.agent && isHomeLandingEnabled()))) return "home";
+    if (owner && url0?.view === "return") return "return";
+    return urlKeys0?.slot || urlLane0 ? "chat" : "project";
+  });
   const coldUsage = useRef(mode === "usage"); // cold ?focus=usage: the first agent-landing must not override it
   const theme = useTheme(); // B13e: light theme shows the -light busts
   useEffect(() => {
@@ -549,6 +564,7 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
   };
   // S8: the active agent owns the sidebar selection + breadcrumb. Keyed on the agent only, so switching project never snaps back.
   // R5-1: also when it becomes landable: a deep-linked agent can reach the roster after the first render.
+  const coldHome = useRef(mode === "home" ? activeAgentId : null);
   const activeLandable = !!boringAgentLanding(allViews, activeAgentId, (id) => agents.has(id));
   // The tab this effect last landed: until it runs for the current one the mode lags, so the URL keeps that tab (R5-4).
   const [landedFor, setLandedFor] = useState<string | null>(null);
@@ -556,6 +572,11 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
     const land = boringAgentLanding(allViews, activeAgentId, (id) => agents.has(id));
     if (!land || !activeAgentId) return;
     setLandedFor(activeAgentId);
+    if (coldHome.current === activeAgentId) {
+      coldHome.current = null;
+      return;
+    }
+    coldHome.current = null;
     if (land.sel && land.view) {
       if (land.view.team.id !== view?.team.id) onSelectSquad(land.view.team.id);
       setSelectedLaneId(land.sel.laneId);
@@ -669,7 +690,10 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
         setSelectedWorkerId(null);
       }
       setMode("chat");
+    } else if (land.mode === "return" || land.mode === "home") {
+      setMode(owner ? land.mode : "project");
     } else if (land.mode === "decisions") {
+      setDecisionProject(land.decisionProject ?? null);
       setMode("decisions");
     } else if (land.mode === "slot" || land.mode === "lane") {
       enterSlotLane(land.mode === "slot" ? SLOT_LANE[land.slot] : land.laneId); // P3: a lane's empty card enters like a Desk slot (idea-1075)
@@ -750,6 +774,9 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
   const urlLane = mode === "chat" && !agent && currentConv ? currentConv.laneId : null;
   const urlRole = (urlLane || urlSlot === "bugs") && currentPin && selectedRole === "lead" ? "lead" : null;
   const urlTab = mode === "project" ? TAB_TO_URL[overviewTab] : null;
+  const returnView = mode === "return" && owner;
+  const homeView = mode === "home" && owner;
+  const shownDecisionProject = mode === "decisions" ? decisionProject : null;
   const screenTeam = view?.team.id ?? null;
   // U1: a project switch resets the sub-tab for good (returning by its row shows the Overview tab); `overviewTab` already reads
   // "overview" for the new project in the switching commit, so this only drops the stale state. A pop sets the new project's tab first.
@@ -769,7 +796,7 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
     }
     setTabFor((cur) => (cur.team === screenTeam ? cur : { team: screenTeam, tab: "overview" }));
   }, [screenTeam]);
-  useEffect(() => setBoringScreenKeys({ team: screenTeam, slot: urlSlot, lane: urlLane, role: urlRole, tab: urlTab }), [screenTeam, urlSlot, urlLane, urlRole, urlTab]);
+  useEffect(() => setBoringScreenKeys({ team: screenTeam, slot: urlSlot, lane: urlLane, role: urlRole, tab: urlTab, returnView, homeView, decisionProject: shownDecisionProject }), [screenTeam, urlSlot, urlLane, urlRole, urlTab, returnView, homeView, shownDecisionProject]);
   useEffect(() => () => setBoringScreenKeys(undefined), []);
   // U2: declared after the shown-agent / screen-key publishers, so App's URL sync reads that landing's values when this one flips.
   useEffect(() => setBoringLandedGen(landedGen), [landedGen]);
@@ -1317,10 +1344,14 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
             <span aria-hidden="true">⌕</span><span>Search</span><kbd className="boring-kbd">Ctrl+K</kbd>
           </button>
         </div>
-        <button type="button" className={`boring-decision-nav${mode === "decisions" ? " on" : ""}`} data-testid="boring-decisions-nav" onClick={() => setMode("decisions")}>
+        <button type="button" className={`boring-decision-nav${mode === "decisions" ? " on" : ""}`} data-testid="boring-decisions-nav" onClick={() => { setDecisionProject(null); setMode("decisions"); }}>
           <span className="boring-decision-nav-label">Decisions</span>
           <span className="boring-decision-nav-count" data-testid="boring-decisions-nav-count">{`· ${decisionCount}`}</span>
         </button>
+        {owner && <button type="button" className={`boring-decision-nav${homeView ? " on" : ""}`}
+          aria-current={homeView ? "page" : undefined} onClick={() => setMode("home")}>Home</button>}
+        {owner && <button type="button" className={`boring-decision-nav${returnView ? " on" : ""}`}
+          aria-current={returnView ? "page" : undefined} onClick={() => setMode("return")}>Return</button>}
         {onConference && <button type="button" className="boring-decision-nav" onClick={onConference}>Conference</button>}
         <BoringInbox views={awakeViews} onOpen={openNeedsYou} now={now} />
         <div className="boring-section-head" data-testid="boring-projects-head">
@@ -1396,7 +1427,7 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
                 </span>
               ))}
             </nav>
-            {view && mode !== "decisions" && mode !== "usage" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
+            {view && mode !== "decisions" && mode !== "usage" && mode !== "return" && mode !== "home" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
           </div>
           {mode === "chat" && inLane && (
             <div className="boring-topbar-switcher">
@@ -1440,7 +1471,7 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
             {view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="boring" showSquad={mode === "decisions" || mode === "usage"} />}
           </div>
         </header>
-        {view && activeAsleep && (
+        {view && activeAsleep && !homeView && (
           <div className="boring-asleep-bar" data-testid="boring-asleep-bar" role="status">
             <span>Asleep · Automated wake-ups paused</span>
             <button type="button" className="boring-asleep-wake" data-testid="boring-asleep-wake-btn" title={`Move ${view.team.name} out of ${view.team.folder ?? "its folder"} to Active (other projects in ${view.team.folder ?? "it"} stay asleep)`} onClick={() => { const prev = view.team.folder; void folderOp({ op: "setTeamFolder", teamId: view.team.id, folder: null }).then((ok) => { if (ok) setLastFolder(view.team.id, prev ?? null); }); }}>Wake project</button>
@@ -1449,9 +1480,22 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
         {opening && (
           <div className="boring-opening" data-testid="boring-opening" role="status">Opening agent…</div>
         )}
+        {!opening && homeView && (
+          <div className="boring-dashboard-wrap">
+            <BoringHome key={ownerName} owner={ownerName} views={allViews} now={now}
+              onOpenDecide={id => { setDecisionProject(id); setMode("decisions"); }}
+              onOpenProject={id => { setOverviewTab("overview", id); openProject(id); }} />
+          </div>
+        )}
+        {!opening && returnView && (
+          <div className="boring-dashboard-wrap">
+            <BoringReturnView key={ownerName} owner={ownerName} projectIds={allViews.map(item => item.team.id)}
+              onOpenDecide={(id) => { setDecisionProject(id); setMode("decisions"); }} onOpenProject={openProject} />
+          </div>
+        )}
         {!opening && mode === "decisions" && (
           <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
-            <BoringDecisionDesk views={allViews} folders={folders} now={now} onOpenAgent={openAgentIn} onOpenProject={(id) => { onSelectSquad(id); setMode("project"); }} />
+            <BoringDecisionDesk views={allViews} folders={folders} key={decisionProject ?? ""} initialProject={decisionProject} now={now} onOpenAgent={openAgentIn} onOpenProject={(id) => { onSelectSquad(id); setMode("project"); }} />
           </div>
         )}
         {!opening && mode === "usage" && (
@@ -1459,7 +1503,7 @@ export function BoringApp({ views, folders = [], directionMenu, ownerCanLeave = 
             <UsageDashboard perfection={{ pin: perfectionPin(views), onOpen: (p) => { setMode("chat"); setSelectedLaneId(p.lane.id); return onOpenPin(p); } }} />
           </div>
         )}
-        {!opening && mode === "project" && (
+        {!opening && (mode === "project" || ((mode === "return" || mode === "home") && !owner)) && (
           <div className="boring-dashboard-wrap" data-testid="boring-project-view">
             <div className="boring-overview-bar">
             <div className="boring-overview-tabs" data-testid="boring-overview-tabs">

@@ -110,6 +110,10 @@ export function readTesterThread(deviceId, { teamId = null, baseHome } = {}) {
   return want ? lines.filter((l) => String(l.teamId ?? "").toLowerCase() === want) : lines;
 }
 
+export const OWNER_PLAYTEST_SOURCE = "owner-playtest";
+/** True for an owner-playtest report card (server meta only: a body can never set ownerPlaytest, see addInboxCardsAsync). */
+export const isOwnerPlaytestCard = (c) => c?.ownerPlaytest === true && c.source === OWNER_PLAYTEST_SOURCE && !c.testerDeviceId;
+
 /** True for a card an alpha tester filed (server meta only; never an owner-playtest card). */
 export const isTesterCard = (c) => Boolean(c && typeof c.testerDeviceId === "string" && c.testerDeviceId && c.source === "alpha-tester" && c.ownerPlaytest !== true);
 
