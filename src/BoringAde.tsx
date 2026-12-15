@@ -744,6 +744,24 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
     openHere(agentId);
   };
   const openNeedsYou = (row: NeedsYouRow) => openAgentIn(row.view, row.item.id);
+  const openHomeLane = (v: TeamView, laneId: string, m: ReturnType<typeof boringSidebarModel>) => {
+    if (laneId === "_desk") {
+      const first = needsYouRows([v], now).find(row => row.lane === "Desk" && row.item.kind !== "finished");
+      if (first) return openNeedsYou(first);
+      const runningWorker = m.core.deskWorkers.find(worker => worker.agent.status === "running");
+      if (runningWorker) return openAgentIn(v, runningWorker.agent.id);
+      const { overlord, riffbot } = m.core;
+      if (overlord.err || (overlord.agentId && !riffbot.err && riffbot.status !== "running"))
+        return pickCore("_overlord", overlord.agentId, v.team.id);
+      return pickCore("_riffbot", riffbot.agentId, v.team.id);
+    }
+    if (laneId === "_bugs") {
+      if (v.team.id !== activeTeamId) onSelectSquad(v.team.id);
+      return pickBugs(m.core.bugs, v.team.id);
+    }
+    const lane = m.conversations.find(c => c.laneId === laneId);
+    if (lane) openLane(v, lane);
+  };
   // idea-1075 r3: the ONE way a slot lane becomes the screen (sidebar pick, Back/Forward landing, cold-load ?slot=). It clears B17's
   // pane-local right card, so ?slot= (urlSlot) and the rendered card can never name different screens.
   const enterSlotLane = (laneId: string) => {
@@ -1510,7 +1528,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
           <i className="boring-sky-grain" />
         </div>
         {banners}
-        <header className="boring-topbar" data-testid="boring-topbar">
+        <header className="boring-topbar" data-testid="boring-topbar" data-home={homeView || undefined}>
           <div className="boring-topbar-lead">
             <nav className="boring-topbar-title boring-breadcrumb" data-testid="boring-breadcrumb" aria-label="Breadcrumb">
               {crumbs.map((c, i) => (
@@ -1598,7 +1616,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         {!opening && homeView && (
           <div className="boring-dashboard-wrap">
             <BoringHome key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
-              onNewProject={onNewSquad} projectModel={boringSidebarModel}
+              onNewProject={onNewSquad} projectModel={boringSidebarModel} onOpenLane={openHomeLane}
+              onOpenAttention={v => {
+                const first = needsYouRows([v], now).find(({ item }) => item.kind !== "finished");
+                if (first) openNeedsYou(first);
+              }}
               renderDirection={team => <DirectionChip project={team.name} direction={team.direction} />}
               onOpenDecide={id => { setDecisionProject(id); setMode("decisions"); }}
               onOpenProject={id => { setOverviewTab("overview", id); openProject(id); }} />

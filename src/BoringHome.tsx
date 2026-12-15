@@ -24,9 +24,11 @@ type Props = {
   now: number;
   onOpenDecide: (projectId: string) => void;
   onOpenProject: (projectId: string) => void;
+  onOpenLane: (view: TeamView, laneId: string, model: ReturnType<typeof boringSidebarModel>) => void;
+  onOpenAttention: (view: TeamView) => void;
 };
 
-export function BoringHome({ owner, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject }: Props) {
+export function BoringHome({ owner, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention }: Props) {
   const decisions = useOpenDecisions();
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
   const [history, setHistory] = useState(() => readTryHistory(owner));
@@ -57,8 +59,7 @@ export function BoringHome({ owner, views, folders, projectModel, renderDirectio
   return (
     <div className="home-portfolio" data-testid="boring-home-view">
       <header className="home-header"><h1>Home</h1></header>
-      <HomeProjects {...{ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject }} />
-      {error && <p className="home-message" role="alert">Could not load playable results or project status.{" "}
+      {error && <p className="home-message home-load-error" role="alert">Could not load playable results or project status.{" "}
         <button type="button" className="home-action" onClick={() => setRequest(value => value + 1)}>Retry</button>
       </p>}
       <div className="home-columns">
@@ -121,13 +122,17 @@ export function BoringHome({ owner, views, folders, projectModel, renderDirectio
           ))}</ul> : !error && <p className="home-message">{digest ? "No running or held projects" : "Loading project status…"}</p>}
         </section>
       </div>
+      <HomeProjects {...{ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention }}
+        watch={watch} />
     </div>
   );
 }
 
-type ProjectsProps = Omit<Props, "owner" | "onOpenDecide">;
+type ProjectsProps = Omit<Props, "owner" | "onOpenDecide"> & {
+  watch: ReturnType<typeof buildHomePortfolio>["watch"];
+};
 
-function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject }: ProjectsProps) {
+function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, watch }: ProjectsProps) {
   const { activeViews, folderGroups } = partitionViews(views.filter(view => view.team.id !== UNASSIGNED.id), folders);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
@@ -182,16 +187,26 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
 
   const card = (view: TeamView, folder?: FolderDef) => {
     const { team } = view;
-    const { conversations, totalNeedsYou, projectErr, core } = projectModel(view, now);
+    const model = projectModel(view, now);
+    const { conversations, totalNeedsYou, projectErr, core, hubNeedsYou, deskErr } = model;
+    const status = watch.find(project => project.projectId === team.id);
+    const heldByDirection = Boolean(team.direction?.hold);
     const lanes = core.bugs.pin ? [...conversations, {
-      laneId: core.bugs.pin.lane.id, name: core.bugs.label, err: core.bugs.err,
+      laneId: "_bugs", name: core.bugs.label, err: core.bugs.err,
       needsYou: core.bugs.needsYou, running: core.bugs.pin.running,
       brainstormStatus: core.bugs.pin.brainstorm?.agent.status ?? "none",
       leadStatus: core.bugs.pin.lead?.agent.status ?? "none",
     }] : conversations;
+    const deskRunning = [core.overlord.status, core.riffbot.status].filter(state => state === "running").length
+      + core.deskWorkers.filter(worker => worker.agent.status === "running").length;
+    const visibleLanes = hubNeedsYou || deskErr || deskRunning || !lanes.length ? [{
+      laneId: "_desk", name: "Desk", err: deskErr, needsYou: hubNeedsYou, running: deskRunning,
+      brainstormStatus: core.riffbot.status, leadStatus: core.overlord.status,
+    }, ...lanes] : lanes;
+    const sleepAction = folder?.asleep ? "Wake" : "Sleep";
     return (
-      <article className="home-column" key={team.id} data-testid={`home-project-${team.id}`}>
-        <div className="home-row-main home-row">
+      <article className="home-column home-project-card" key={team.id} data-testid={`home-project-${team.id}`}>
+        <div className="home-row-main">
           <button type="button" className="home-row-link" onClick={() => onOpenProject(team.id)}>{team.name}</button>
           <button type="button" className="home-action" aria-label={`${team.name} actions`} aria-haspopup="menu"
             disabled={pending} onClick={event => {
@@ -202,26 +217,34 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
               }]);
             }}>⋯</button>
         </div>
-        {renderDirection(team)}
-        {totalNeedsYou > 0 && <span className={`badge boring-badge${projectErr ? " err" : ""}`}>{totalNeedsYou} need you</span>}
+        <div className="home-project-status">
+          {renderDirection(team)}
+          {(view.running > 0 || status?.running) && <span className="home-badge" data-status="running">Running</span>}
+          {status?.held && !heldByDirection && <span className="home-badge" data-status="held">Held</span>}
+          {totalNeedsYou > 0 && <button type="button" className="home-badge home-attention"
+            data-status={projectErr ? "error" : "needs you"} aria-label={`${totalNeedsYou} need you in ${team.name}`}
+            onClick={() => onOpenAttention(view)}>{totalNeedsYou} need you</button>}
+        </div>
         <ul className="home-list" aria-label={`${team.name} lanes`}>
-          {lanes.map(lane => {
+          {visibleLanes.map(lane => {
             const status = lane.err ? "Error" : lane.needsYou ? "Needs you" : lane.running ? "Running"
               : lane.brainstormStatus === "none" && lane.leadStatus === "none" ? "Ready to start" : "Idle";
-            return <li className="home-row home-row-main" key={lane.laneId}>
-              <span>{lane.name}</span>
-              <span className="home-badge" data-status={status.toLowerCase()}>{status}</span>
+            return <li className="home-row" key={lane.laneId}>
+              <button type="button" className="home-row-main home-lane-link" onClick={() => onOpenLane(view, lane.laneId, model)}>
+                <span>{lane.name}</span>
+                <span className="home-badge" data-status={status.toLowerCase()}>{status}</span>
+              </button>
             </li>;
           })}
         </ul>
-        <button type="button" className="home-action" disabled={pending} aria-pressed={!!folder?.asleep}
-          aria-label={`Sleep ${team.name}`} onClick={() => void toggleProjectSleep(team, folder)}>{folder?.asleep ? "Asleep" : "Active"}</button>
+        <button type="button" className="home-action home-sleep-action" disabled={pending}
+          aria-label={`${sleepAction} ${team.name}`} onClick={() => void toggleProjectSleep(team, folder)}>{sleepAction}</button>
       </article>
     );
   };
 
   return (
-    <section aria-labelledby="home-projects" style={{ marginBlockEnd: 24 }}>
+    <section aria-labelledby="home-projects" className="home-projects">
       <div className="home-header">
         <h2 id="home-projects">Projects</h2>
         <button type="button" id="home-new-project" className="home-action" onClick={onNewProject}>+ New project</button>
@@ -229,15 +252,17 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
       {error && !removing && <p className="home-message" role="alert">{error}</p>}
       {activeViews.length > 0 && <div className="home-columns">{activeViews.map(view => card(view))}</div>}
       {folderGroups.map(({ folder, views: projects }) => (
-        <section key={folder.name} aria-label={folder.name} style={{ marginBlockStart: 16 }}>
-          <div className="home-header">
-            <h3>{folder.name}</h3>
-            <button type="button" className="home-action" disabled={pending} aria-pressed={folder.asleep}
-              aria-label={`Sleep folder ${folder.name}`} onClick={() => void update(() =>
-                changeFolder({ op: "setFolderAsleep", name: folder.name, asleep: !folder.asleep }))}>{folder.asleep ? "Asleep" : "Active"}</button>
-          </div>
-          {projects.length > 0 ? <div className="home-columns">{projects.map(view => card(view, folder))}</div>
-            : <p className="home-message">No projects</p>}
+        <section key={folder.name} aria-label={folder.name} className="home-folder">
+          <details open={!folder.asleep}>
+            <summary>{folder.name} <span className="home-badge">{projects.length}</span>
+              {folder.asleep && <span className="home-badge">Asleep</span>}
+            </summary>
+            <button type="button" className="home-action home-folder-action" disabled={pending}
+              aria-label={`${folder.asleep ? "Wake" : "Sleep"} folder ${folder.name}`} onClick={() => void update(() =>
+                changeFolder({ op: "setFolderAsleep", name: folder.name, asleep: !folder.asleep }))}>{folder.asleep ? "Wake folder" : "Sleep folder"}</button>
+            {projects.length > 0 ? <div className="home-columns">{projects.map(view => card(view, folder))}</div>
+              : <p className="home-message">No projects</p>}
+          </details>
         </section>
       ))}
       {activeViews.length === 0 && folderGroups.length === 0 && <p className="home-message">No projects</p>}

@@ -7,7 +7,7 @@ import { findBrowser, resolvePlaywright, serveDist, withBrowserSession } from ".
 
 const teams = [
   { id: "studio", name: "Studio", direction: { priority: "push" }, color: "#58a6ff", paths: [], lanes: [{ id: "design", name: "Design" }] },
-  { id: "garden", name: "Garden", folder: "Backlog", color: "#3fb950", paths: [], lanes: [{ id: "plants", name: "Plants" }] },
+  { id: "garden", name: "Garden", folder: "Backlog", color: "#3fb950", paths: [], lanes: [] },
 ];
 const now = Date.now();
 const version = (versionId, label, days, noteCount = 0) => ({
@@ -32,6 +32,7 @@ for (const theme of ["dark", "light"]) {
     mkdirSync(screenshotDir, { recursive: true });
     let registry = structuredClone(teams);
     const folders = [{ name: "Backlog", asleep: true }];
+    let digestError = true;
     const api = async route => {
       const url = new URL(route.request().url());
       switch (url.pathname) {
@@ -48,7 +49,10 @@ for (const theme of ["dark", "light"]) {
         case "/__vibesquad/health": return route.fulfill({ json: { localAccess: "owner" } });
         case "/__vibesquad/log": return route.fulfill({ json: [] });
         case "/__vibesquad/decisions": return route.fulfill({ json: { ok: true, items: decisions, agentsOk: true } });
-        case "/__vibesquad/return": return route.fulfill({ json: { projects: url.searchParams.get("portfolio") === "1" ? projects : [] } });
+        case "/__vibesquad/return":
+          if (url.searchParams.get("portfolio") !== "1") return route.fulfill({ json: { projects: [] } });
+          if (digestError) return route.fulfill({ status: 503, json: {} });
+          return route.fulfill({ json: { projects } });
         default: return route.fulfill({ status: 404, json: {} });
       }
     };
@@ -58,7 +62,7 @@ for (const theme of ["dark", "light"]) {
         url: baseUrl + "/",
         routes: null,
         routeHandlers: [[/\/(api|__vibesquad)\//, api]],
-        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
+        contextOptions: { viewport: { width: 1280, height: 720 }, colorScheme: theme },
         initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 10_000,
       });
@@ -67,7 +71,13 @@ for (const theme of ["dark", "light"]) {
       await home.waitFor();
       await page.getByTestId("boring-sidebar").waitFor();
       await page.waitForURL("**/?view=home");
-      for (const name of ["Projects", "Decide", "Try", "Watch"]) await home.getByRole("heading", { name, exact: true }).waitFor();
+      assert.deepEqual(await home.getByRole("heading", { level: 2 }).allTextContents(), ["Decide", "Try", "Watch", "Projects"]);
+      const loadError = home.getByRole("alert");
+      await loadError.waitFor();
+      assert.ok((await loadError.boundingBox()).y < (await home.getByRole("heading", { name: "Decide" }).boundingBox()).y);
+      digestError = false;
+      await loadError.getByRole("button", { name: "Retry" }).click();
+      await loadError.waitFor({ state: "detached" });
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
 
       const tryColumn = home.getByRole("region", { name: "Try" });
@@ -110,11 +120,18 @@ for (const theme of ["dark", "light"]) {
       const backlog = index.getByRole("region", { name: "Backlog" });
       await studio.getByRole("group", { name: /Priority push/ }).waitFor();
       assert.match(await studio.getByRole("list", { name: "Studio lanes" }).innerText(), /Design\s+Ready to start/);
-      await backlog.getByTestId("home-project-garden").waitFor();
+      await studio.getByText("Running", { exact: true }).waitFor();
+      await studio.getByRole("button", { name: "Design Ready to start" }).click();
+      await page.waitForURL("**/?team=studio&lane=design");
+      await page.goBack();
+      const garden = backlog.getByTestId("home-project-garden");
+      await garden.waitFor({ state: "hidden" });
+      await backlog.locator("summary").click();
+      await garden.getByText("Held", { exact: true }).waitFor();
+      await garden.getByRole("button", { name: "Desk Ready to start" }).waitFor();
       await studio.getByRole("button", { name: "Sleep Studio" }).click();
       await backlog.getByTestId("home-project-studio").waitFor();
-      assert.equal(await studio.getByRole("button", { name: "Sleep Studio" }).getAttribute("aria-pressed"), "true");
-      await studio.getByRole("button", { name: "Sleep Studio" }).click();
+      await studio.getByRole("button", { name: "Wake Studio" }).click();
       await backlog.getByTestId("home-project-studio").waitFor({ state: "detached" });
       await studio.getByRole("button", { name: "Studio", exact: true }).click();
       await page.waitForURL("**/?team=studio");
@@ -141,6 +158,35 @@ for (const theme of ["dark", "light"]) {
       await remove.waitFor({ state: "hidden" });
       await studio.waitFor({ state: "detached" });
       assert.deepEqual(registry.map(team => team.id), ["garden"]);
+
+      registry = [
+        { id: "vibesquad", name: "VibeSquad", color: "#58a6ff", paths: [], lanes: [{ id: "riffbot", name: "RiffBot", hub: true }, { id: "vibesquad", name: "VibeSquad" }] },
+        { id: "efi", name: "EFI", color: "#3fb950", paths: [], lanes: [{ id: "main-game", name: "Main Game" }] },
+      ];
+      await page.goto(baseUrl + "/?demo=1");
+      const vibe = home.getByTestId("home-project-vibesquad");
+      const deskLane = vibe.getByRole("button", { name: /^Desk (Error|Needs you)$/ });
+      await vibe.waitFor();
+      assert.match(await vibe.innerText(), /Desk\s+(Error|Needs you)/);
+      const mainLane = home.getByTestId("home-project-efi").getByRole("button", { name: "Main Game Needs you" });
+      await mainLane.waitFor();
+      const attention = vibe.getByRole("button", { name: /need you in VibeSquad/ });
+      await attention.click();
+      await page.waitForURL(url => url.searchParams.get("agent")?.startsWith("demo-"));
+      await page.goBack();
+      await deskLane.click();
+      await page.waitForURL(url => url.searchParams.get("agent")?.startsWith("demo-"));
+      await page.goBack();
+
+      await page.setViewportSize({ width: 620, height: 900 });
+      await home.waitFor();
+      const crumb = page.getByRole("navigation", { name: "Breadcrumb" });
+      assert.equal(await crumb.innerText(), "Home");
+      const widths = await crumb.evaluate(el => ({ actual: el.clientWidth, content: el.scrollWidth }));
+      assert.ok(widths.actual >= widths.content && widths.actual > 20, JSON.stringify(widths));
+      await page.setViewportSize({ width: 600, height: 900 });
+      await page.getByTestId("phone-cockpit").waitFor();
+      await home.waitFor({ state: "detached" });
     });
   });
 }
