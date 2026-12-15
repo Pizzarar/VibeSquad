@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { projectBudget } from "./desk-budget.mjs";
+import { projectBudget, studioBudgetLabel } from "./desk-budget.mjs";
 import { collectOpenDecisions, readSquadLog } from "./decisions.mjs";
 import { listEvidence } from "./evidence.mjs";
 import { readInboxCards } from "./inbox.mjs";
@@ -136,7 +136,7 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
     const blocked = work.filter(item => item.state === "blocked").length;
     const open = decisions.filter(item => item.squad.toLowerCase() === key);
     return {
-      projectId: id, name: team.name ?? id, playable, changes: meaningfulChanges(entries, cutoff),
+      projectId: id, name: team.name || id, playable, changes: meaningfulChanges(entries, cutoff),
       decisions: { openCount: open.length, recentCount: open.filter(item => item.ts > cutoff).length },
       status: {
         posture: direction.priority ?? projectState?.posture ?? team.posture ?? null,
@@ -149,5 +149,5 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
       },
     };
   }));
-  return { since: new Date(cutoff).toISOString(), generatedAt: new Date(now).toISOString(), projects: cards };
+  return { since: new Date(cutoff).toISOString(), generatedAt: new Date(now).toISOString(), studioBudget: studioBudgetLabel(scheduler, { env }), projects: cards };
 }

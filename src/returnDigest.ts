@@ -35,7 +35,7 @@ export type ReturnProject = {
   };
 };
 
-export type ReturnDigest = { since: string; generatedAt: string; projects: ReturnProject[] };
+export type ReturnDigest = { since: string; generatedAt: string; studioBudget: string | null; projects: ReturnProject[] };
 
 export async function fetchReturnDigest({ since, project, portfolio, signal }: {
   since?: string | null;

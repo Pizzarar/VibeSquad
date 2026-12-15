@@ -39,6 +39,16 @@ function spentLabel(spend, cap) {
   return (shown.length ? shown : recorded.slice(0, 1)).map(key => formatAmount(key, spend[key])).join(" · ");
 }
 
+export function studioBudgetLabel(state, { env = process.env } = {}) {
+  const config = studioConfigWithEnv(state.config, env);
+  const cap = trackedCap(config.spendingLimit) ?? trackedCap(config.spendCapUsd);
+  const spend = trackedAmounts(state.spend, spendKeys);
+  return [
+    spend && "Studio spent " + spentLabel(spend, cap),
+    cap && "Studio cap " + liveCapLabel(cap),
+  ].filter(Boolean).join(" · ") || null;
+}
+
 export function projectBudget(state, project, opts = {}) {
   const key = project.toLowerCase();
   const saved = Object.hasOwn(state.projects ?? {}, key) ? state.projects[key] : null;
@@ -50,14 +60,9 @@ export function projectBudget(state, project, opts = {}) {
   const cap = projectCap ?? studioCap ?? legacyCap;
   const shared = cap !== null && cap === studioCap;
   const spend = trackedAmounts(saved?.spend, spendKeys);
-  const studioSpend = shared ? trackedAmounts(state.spend, spendKeys) : null;
   const capText = cap && (shared ? "Studio cap " : "Cap ") + liveCapLabel(cap);
   const spendText = spend && spentLabel(spend, shared ? null : cap);
-  const studioSpendText = studioSpend && spentLabel(studioSpend, cap);
-  const spendLabel = [
-    spendText && (shared ? "Project spent " : "Spent ") + spendText,
-    studioSpendText && "Studio spent " + studioSpendText,
-  ].filter(Boolean).join(" · ");
+  const spendLabel = spendText ? (shared ? "Project spent " : "Spent ") + spendText : "";
   return {
     cap, spend, spendLabel,
     capLabel: cap === legacyCap && cap !== null ? capLabel(cap) : capText,

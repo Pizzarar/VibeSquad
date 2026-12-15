@@ -24,6 +24,8 @@ export type LeaveProject = {
       id: string;
       title: string;
       authorizationState: "authorized";
+      running: boolean;
+      held: boolean;
       promise: {
         kind: "explore" | "deliver";
         spendingLimit?: SpendingLimit;
@@ -34,7 +36,9 @@ export type LeaveProject = {
   }[];
 };
 
-export async function fetchLeaveDigest({ project, signal }: { project?: string; signal?: AbortSignal } = {}): Promise<{ projects: LeaveProject[] }> {
+export type LeaveDigest = { projects: LeaveProject[]; studioBudget: string | null };
+
+export async function fetchLeaveDigest({ project, signal }: { project?: string; signal?: AbortSignal } = {}): Promise<LeaveDigest> {
   const qs = project ? "?" + new URLSearchParams({ project }) : "";
   const response = await fetch("/__vibesquad/leave" + qs, { signal, cache: "no-store" });
   if (!response.ok) throw new Error("Could not load authorized work.");

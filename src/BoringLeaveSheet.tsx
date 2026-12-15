@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchLeaveDigest, type LeaveProject } from "./leaveDigest";
+import { fetchLeaveDigest, type LeaveDigest, type LeaveProject } from "./leaveDigest";
 import { getTeams, saveTeamDirection, useTeams, type TeamDirection } from "./teams";
 import "./boringLeaveSheet.css";
 
@@ -81,6 +81,9 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
           </div>)}
           {lane.proposals.map(proposal => <div key={proposal.id} className="leave-proposal">
             <p><strong>{proposal.title}</strong> · Authorized{proposal.promise && " to " + proposal.promise.kind}</p>
+            {proposal.promise && <p>{[
+              proposal.running && "Running", proposal.held && "Held",
+            ].filter(Boolean).join(" · ") || "Not running"}</p>}
             {proposal.promise?.acceptanceScene && <p>Acceptance · {proposal.promise.acceptanceScene}</p>}
             {proposal.promise?.completionCondition && <p>Completion · {proposal.promise.completionCondition}</p>}
           </div>)}
@@ -105,7 +108,8 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
 
 export function BoringLeaveSheet({ project, onClose }: { project?: string; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [projects, setProjects] = useState<LeaveProject[]>();
+  const [digest, setDigest] = useState<LeaveDigest>();
+  const projects = digest?.projects;
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -116,10 +120,10 @@ export function BoringLeaveSheet({ project, onClose }: { project?: string; onClo
 
   useEffect(() => {
     const controller = new AbortController();
-    setProjects(undefined);
+    setDigest(undefined);
     setError("");
     void fetchLeaveDigest({ project, signal: controller.signal })
-      .then(data => { if (!controller.signal.aborted) setProjects(data.projects); })
+      .then(data => { if (!controller.signal.aborted) setDigest(data); })
       .catch(error => { if (!controller.signal.aborted) setError(error.message); });
     return () => controller.abort();
   }, [project]);
@@ -145,6 +149,7 @@ export function BoringLeaveSheet({ project, onClose }: { project?: string; onClo
       {error && <p role="alert">{error}</p>}
       {!error && !projects && <p role="status">Loading authorized work…</p>}
       {projects?.length === 0 && <p>No projects found.</p>}
+      {digest?.studioBudget && <p>{digest.studioBudget}</p>}
       {projects?.map(item => <LeaveProjectCard key={item.id} project={item} />)}
     </div>
   </dialog>;

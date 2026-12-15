@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 import { recordWorkSpend, setStudioCaps } from "../server/studio-allocator.mjs";
-import { createWork } from "../server/studio-scheduler.mjs";
+import { createWork, holdHere } from "../server/studio-scheduler.mjs";
 import { readTeamsConfig } from "../server/teams-file.mjs";
 import { directionServer, endpoint } from "./helpers/desk-direction.mjs";
 import { lead, seedLeave, seedLeavePromise } from "./helpers/desk-leave.mjs";
@@ -58,7 +58,9 @@ for (const theme of ["dark", "light"]) {
       await sheet.getByRole("button", { name: "Close" }).click();
       const opts = { homeDir: home };
       await setStudioCaps({ project: "studio", spendingLimit: { maxUsd: 50 } }, opts);
-      const item = await createWork({ project: "studio", lane: "design", kind: "deliver" }, opts);
+      await setStudioCaps({ spendCapUsd: 100 }, opts);
+      const item = await createWork({ project: "studio", lane: "design", kind: "deliver", promiseRef: "proposal:lighting" }, opts);
+      await holdHere({ workId: item.workId }, opts);
       await recordWorkSpend(item.workId, { usd: 12.5 }, opts);
       await page.reload();
       await trigger.click();
@@ -67,6 +69,8 @@ for (const theme of ["dark", "light"]) {
       assert.equal(writes.length, 1);
       await sheet.getByText("Cap $50.00", { exact: true }).waitFor();
       await sheet.getByText("Spent $12.50", { exact: true }).waitFor();
+      await sheet.getByText("Studio spent $12.50 · Studio cap $100.00", { exact: true }).waitFor();
+      await sheet.locator(".leave-proposal").getByText("Held", { exact: true }).waitFor();
       const folder = join(homedir(), ".cache", "vs-test-tmp", "desk-w3b-spend");
       mkdirSync(folder, { recursive: true });
       await page.screenshot({ path: join(folder, "w3b-" + theme + ".png"), animations: "disabled" });

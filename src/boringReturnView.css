@@ -18,6 +18,20 @@ html[data-vibe="boring"] .return-view-header {
   margin-bottom: 24px;
 }
 
+html[data-vibe="boring"] .boring-return-overlay .return-view-header {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding-block: 8px;
+  background: var(--bg-elev);
+}
+
+html[data-vibe="boring"] .return-view-actions {
+  display: flex;
+  gap: 8px;
+  margin-inline-start: auto;
+}
+
 html[data-vibe="boring"] .return-view h1 { margin: 0; font-size: clamp(24px, 3vw, 32px); }
 html[data-vibe="boring"] .return-grid { display: grid; gap: 16px; }
 html[data-vibe="boring"] .return-card {

@@ -54,7 +54,7 @@ for (const theme of ["dark", "light"]) {
         requests.push(Object.fromEntries(searchParams));
         const project = searchParams.get("project");
         return route.fulfill({
-          json: { ok: true, since, generatedAt, projects: project ? projects.filter(item => item.projectId === project) : projects },
+          json: { ok: true, since, generatedAt, studioBudget: "Studio spent $50.00 · Studio cap $100.00", projects: project ? projects.filter(item => item.projectId === project) : projects },
         });
       }
       return route.fulfill({ status: 404, json: {} });
@@ -89,6 +89,7 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await storybook.getAttribute("target"), null);
       await garden.getByText("Budget not tracked yet", { exact: true }).waitFor();
       await studio.getByText("Cap $50.00 · Spent $50.00", { exact: true }).waitFor();
+      await page.getByText("Studio spent $50.00 · Studio cap $100.00", { exact: true }).waitFor();
       await studio.getByText("Stopped at budget", { exact: true }).waitFor();
       await studio.getByText("Blocked · 1").waitFor();
       await studio.getByText("Held", { exact: true }).waitFor();
