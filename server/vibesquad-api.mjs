@@ -57,6 +57,10 @@ import {
   stripBom,
 } from "./user-settings.mjs";
 import { getHostId } from "./host-id.mjs";
+import {
+  OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals,
+  upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
+} from "./proposals.mjs";
 import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
@@ -399,6 +403,7 @@ export const AGENT_WRITE_ALLOWLIST = Object.freeze([
   "/__vibesquad/lead-handoff/confirm",
   "/__vibesquad/brainstorm-restart",
   "/__vibesquad/brainstorm-summary",
+  "/__vibesquad/proposals",
   "/__vibesquad/runner/spawn",
   /^\/__vibesquad\/runner\/agents\/[^/]+\/(input|cancel|meta|archive|unarchive|resume)$/,
   /^\/api\/storybook\/[A-Za-z0-9._-]{1,64}\/suggestions\/?$/,
@@ -1229,6 +1234,84 @@ async function handleHandoff(req, res, rootDir) {
     sendFor(req, res, 200, { exists: existsSync(packet), path: packet, ran: true });
   } catch (e) {
     sendCaughtError(req, res, e, "handoff"); // idea-249 L2: a 403 or a bad/oversized body keeps its status; the rest is generic
+  }
+}
+
+async function handleProposals(req, res, caller, rootDir) {
+  const owner = caller.kind === "owner";
+  // GET also reaches this handler from read-only sessions. Only verified identities may read.
+  if (!owner && (caller.kind !== "agent" || !caller.lane || testerDeviceOf(req))) {
+    return sendJson(res, 403, { ok: false, error: "forbidden" });
+  }
+  if (req.method !== "GET" && req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  try {
+    const read = req.method === "GET";
+    const body = read ? Object.fromEntries(new URL(req.url, "http://x").searchParams) : await readBody(req, 128 * 1024);
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return sendJson(res, 400, { ok: false, error: "Expected a JSON object" });
+    }
+    let teamId = body.teamId ?? body.team ?? "";
+    let lane = body.lane ?? body.laneId ?? (owner ? "vibesquad" : caller.lane);
+    if (typeof teamId !== "string" || typeof lane !== "string" || !lane.trim()) {
+      return sendJson(res, 400, { ok: false, error: "Invalid team or lane" });
+    }
+    if (!owner) {
+      // Registry lookup treats team as a preference. Bind it first, and require even a hub lead to be on-lane.
+      teamId = bindAgentTeam(caller, teamId, "proposals");
+      assertAgentOnLane({ ...caller, overlord: false }, { teamId, lane }, rootDir, ["brainstorm", "lead"], "proposals");
+      lane = caller.lane; // Never use an alias or the request's spelling as an artifact directory.
+    } else {
+      const hit = findLaneInRegistry(lane, loadTeamsRegistry(rootDir), teamId);
+      if (hit && teamId && !sameId(teamId, hit.team.id) && !sameId(teamId, hit.team.name)) {
+        return sendJson(res, 400, { ok: false, error: "Lane belongs to another Squad" });
+      }
+      if (hit) {
+        teamId = hit.team.id;
+        lane = hit.lane.id;
+      }
+    }
+
+    // Only the registry selects the checkout. No request-supplied baseDir.
+    if (read) {
+      const doc = readLaneProposals(teamId, lane, rootDir);
+      if (doc.unreadable) return sendJson(res, 409, { ok: false, error: doc.error, code: "PROPOSALS_UNREADABLE", unreadable: true });
+      if (body.id === undefined) return sendFor(req, res, 200, { ok: true, ...doc }, rootDir);
+      const proposal = doc.proposals.find((record) => record.id === body.id);
+      if (!proposal) return sendJson(res, 404, { ok: false, error: "Unknown proposal id", code: "PROPOSAL_NOT_FOUND" });
+      return sendFor(req, res, 200, { ok: true, laneId: doc.laneId, proposal }, rootDir);
+    }
+
+    const { action, proposalId, patch } = body;
+    const actor = owner ? { kind: "owner", id: "owner" } : { kind: "agent", id: caller.id, role: caller.role };
+    if (!owner && ((action === "upsert-proposal" && OWNER_ONLY_PROPOSAL_STATUSES.includes(patch?.status)) ||
+                   (action === "upsert-dissent" && OWNER_ONLY_DISSENT_STATUSES.includes(patch?.status)))) {
+      return sendJson(res, 403, { ok: false, error: "Only the owner may set this status", code: "PROPOSAL_OWNER_ONLY" });
+    }
+    let result;
+    switch (action) {
+      case "upsert-proposal":
+        result = upsertProposal(teamId, lane, patch, actor, rootDir);
+        break;
+      case "upsert-comparison":
+        result = upsertComparison(teamId, lane, proposalId, patch, actor, rootDir);
+        break;
+      case "upsert-assumption":
+        result = upsertAssumption(teamId, lane, proposalId, patch, actor, rootDir);
+        break;
+      case "upsert-dissent":
+        result = upsertDissent(teamId, lane, proposalId, patch, actor, rootDir);
+        break;
+      default:
+        return sendJson(res, 400, { ok: false, error: "Unknown proposal action" });
+    }
+    return sendFor(req, res, 200, { ok: true, ...result }, rootDir);
+  } catch (e) {
+    if (sendServerFsError(res, e, "proposals", { status: 503, retryable: true })) return;
+    if ([400, 403, 404, 409].includes(e?.statusCode)) {
+      return sendJson(res, e.statusCode, { ok: false, error: e.message, code: e.code });
+    }
+    if (e?.status === 413) return sendJson(res, 400, { ok: false, error: "Proposal payload exceeds 128 KiB" });
+    return sendCaughtError(req, res, e, "proposals", { rootDir });
   }
 }
 
@@ -2936,6 +3019,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     const cachedRead = (run) => readOnlyCache(path, owner, run);
     // An owner write (install, toggle) can change what those reads return.
     if (write && owner) readOnlyCache.clear();
+    // The proposal endpoint applies its own 128 KiB limit (400) before the general size check.
+    if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir);
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
