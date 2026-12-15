@@ -141,6 +141,8 @@ export function openAndScrollToInbox() {
 /** Open ideas: parked, or accepted from triage (still actionable). Rejected/archived/handed-off leave the list. */
 const isOpenIdea = (c: InboxCard) => c.status === "parked" || c.status === "accepted";
 
+const isDeferred = (card: InboxCard) => card.status === "parked" && Boolean(card.parkedAt);
+
 export function useInboxCards(): InboxCard[] {
   return useSyncExternalStore(subscribeInbox, getInboxCardsSnapshot);
 }
@@ -346,6 +348,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
   const [busy, setBusy] = useState(false);
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [error, setError] = useState("");
+  const [deferredOpen, setDeferredOpen] = useState(true);
   const [highlightId, setHighlightId] = useState<string | null>(null);
 
   // R13-1: a ref popover's "Open in Inbox" (Normal mode) asks to reveal + flash one card.
@@ -356,6 +359,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
   useEffect(() => {
     if (!focusedCard) return;
     setInboxOpen(true);
+    setDeferredOpen(true);
     setHighlightId(focusedCard);
     const id = focusedCard;
     if (highlightTimer.current != null) clearTimeout(highlightTimer.current);
@@ -474,6 +478,21 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
     }
   };
 
+  const handleDefer = async (card: InboxCard) => {
+    setError("");
+    setBusy(true);
+    try {
+      await triageInbox({ action: "update", cardId: card.id, patch: { status: "parked" } });
+      setDeferredOpen(true);
+      setSelectedIds(ids => ids.filter(id => id !== card.id));
+      flashInboxNotice(`Deferred #${card.id}`);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleArchive = async (cardId: string) => {
     setError("");
     try {
@@ -500,6 +519,175 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
     const [targetId, ...sourceIds] = selectedIds;
     await handleMerge(targetId, sourceIds);
   };
+
+  const deferred = filteredCards.filter(isDeferred);
+  const renderCards = (group: InboxCard[]) => group.map((card) => {
+    const relatedCard = card.relatedCardId
+      ? parkedCards.find((c) => c.id === card.relatedCardId)
+      : undefined;
+    const otherCards = parkedCards.filter((c) => c.id !== card.id);
+    const isSelected = selectedIds.includes(card.id);
+    const isHighlighted = highlightId === card.id;
+    const lColor = laneColor(card.laneId);
+
+    const auditPin = view && onOpenLane ? auditCardPin(view, card) : null;
+    return (
+      <div
+        key={card.id}
+        id={`inbox-card-${card.id}`}
+        className={`inbox-card ${isSelected ? "selected" : ""} ${isHighlighted ? "highlighted" : ""}`}
+        data-testid={`inbox-card-${card.id}`}
+        {...(auditPin && {
+          role: "link",
+          tabIndex: 0,
+          title: `Open ${auditPin.lane.name} chat`,
+          "data-audit-finding": "true",
+          onClick: (e: React.MouseEvent) => {
+            if (!isInboxControlClick(e.target)) openAuditChat(auditPin);
+          },
+          onKeyDown: (e: React.KeyboardEvent) => {
+            if (e.key === "Enter" && e.target === e.currentTarget) openAuditChat(auditPin);
+          },
+        })}
+      >
+        <div className="inbox-card-top">
+          <label className="inbox-card-check" title="Select to merge multiple cards">
+            <input
+              type="checkbox"
+              checked={isSelected}
+              onChange={() => toggleSelect(card.id)}
+            />
+            <span className="inbox-id-badge">#{card.id}</span>
+          </label>
+          <span
+            className="inbox-lane-pill"
+            style={{ color: lColor, borderColor: lColor }}
+          >
+            {laneName(card.laneId)}
+          </span>
+          <span className={`inbox-scope-badge scope-${card.scope.toLowerCase()}`}>
+            {card.scope}
+          </span>
+          <strong className="inbox-card-title">{card.title}</strong>
+          {(card as { source?: string }).source === "alpha-tester" && (
+            <span className="inbox-tester-badge" data-testid="inbox-tester-badge" title="Submitted by an alpha tester device">
+              ALPHA TESTER
+              {testerDeviceNameOf(card) ? ` · ${testerDeviceNameOf(card)}` : ""}
+            </span>
+          )}
+          {card.status === "accepted" && <span className="inbox-merged-badge">accepted</span>}
+          {card.mergedFromIds && card.mergedFromIds.length > 0 && (
+            <span className="inbox-merged-badge" title={`Merged from: ${card.mergedFromIds.join(", ")}`}>
+              merged ({card.mergedFromIds.map((id) => `#${id}`).join(", ")})
+            </span>
+          )}
+          <div className="inbox-card-triage">
+            {!isDeferred(card) && (
+              <button type="button" className="btn small" disabled={busy}
+                onClick={() => void handleDefer(card)} data-testid={`inbox-defer-${card.id}`}>Defer</button>
+            )}
+            {card.deliveredAt && card.deliveredTo ? (
+              <button
+                className="inbox-merged-badge inbox-delivered-tag"
+                onClick={() => openAgentInTab(card.deliveredTo!)}
+                title={`Delivered to ${card.deliveredToTitle || card.deliveredTo}: open the chat`}
+                data-testid={`inbox-delivered-${card.id}`}
+              >
+                → @{card.deliveredLane || card.laneId} · delivered
+              </button>
+            ) : (
+              <button
+                className="btn small ok inbox-send-btn"
+                disabled={sendingId === card.id}
+                onClick={() => void handleSend(card.id)}
+                title={
+                  !card.laneId || card.laneId === "_unassigned"
+                    ? "Send to the Overlord to route (no lane yet)"
+                    : `Send this card (and anything merged into it) to @${card.laneId}'s Buddy`
+                }
+                data-testid={`inbox-send-${card.id}`}
+              >
+                {sendingId === card.id ? "Sending…" : "➤ Send"}
+              </button>
+            )}
+            <select
+              className="inbox-select"
+              value=""
+              aria-label={`Move ${card.id} to another team`}
+              onChange={(e) => {
+                if (e.target.value) void handleBounce(card.id, e.target.value);
+              }}
+            >
+              <option value="">Move to team ▾</option>
+              {INBOX_LANES.filter((l) => l !== card.laneId).map((l) => (
+                <option key={l} value={l}>
+                  → {laneName(l)}
+                </option>
+              ))}
+            </select>
+            {otherCards.length > 0 && (
+              <select
+                className="inbox-select"
+                value=""
+                aria-label={`Merge ${card.id} into another card`}
+                onChange={(e) => {
+                  if (e.target.value) void handleMerge(e.target.value, [card.id]);
+                }}
+              >
+                <option value="">Merge into ▾</option>
+                {otherCards.map((other) => (
+                  <option key={other.id} value={other.id}>
+                    #{other.id} · {other.title}
+                  </option>
+                ))}
+              </select>
+            )}
+            <button
+              className="btn ghost small inbox-archive-btn"
+              title="Archive idea card"
+              onClick={() => void handleArchive(card.id)}
+            >
+              × Archive
+            </button>
+          </div>
+        </div>
+
+        <div className="inbox-card-text">{card.text}</div>
+
+        {card.summaryNote && (
+          <div className="inbox-card-summary-note" data-testid={`inbox-card-note-${card.id}`}>
+            📝 Saved summary: {card.summaryNote}
+          </div>
+        )}
+
+        {card.relatedCardId && (
+          <div className="inbox-related-row">
+            <button
+              className="inbox-related-chip"
+              onClick={() => {
+                setDeferredOpen(true);
+                setHighlightId(card.relatedCardId ?? null);
+                setTimeout(() => setHighlightId(null), 2000);
+              }}
+              title={card.relatedReason || `Goes with #${card.relatedCardId}`}
+            >
+              ↳ goes with #{card.relatedCardId}
+              {relatedCard ? ` (${relatedCard.title})` : ""}
+            </button>
+            {relatedCard && (
+              <button
+                className="btn small ok inbox-oneclick-merge"
+                onClick={() => void handleMerge(card.relatedCardId!, [card.id])}
+                title={`Merge #${card.id} into #${card.relatedCardId}`}
+              >
+                Merge
+              </button>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  });
 
   return (
     <section className="idea-inbox" data-testid="idea-inbox">
@@ -581,168 +769,16 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
             </div>
           ) : (
             <div className="inbox-card-list">
-              {filteredCards.map((card) => {
-                const relatedCard = card.relatedCardId
-                  ? parkedCards.find((c) => c.id === card.relatedCardId)
-                  : undefined;
-                const otherCards = parkedCards.filter((c) => c.id !== card.id);
-                const isSelected = selectedIds.includes(card.id);
-                const isHighlighted = highlightId === card.id;
-                const lColor = laneColor(card.laneId);
-
-                const auditPin = view && onOpenLane ? auditCardPin(view, card) : null;
-                return (
-                  <div
-                    key={card.id}
-                    id={`inbox-card-${card.id}`}
-                    className={`inbox-card ${isSelected ? "selected" : ""} ${isHighlighted ? "highlighted" : ""}`}
-                    data-testid={`inbox-card-${card.id}`}
-                    {...(auditPin && {
-                      role: "link",
-                      tabIndex: 0,
-                      title: `Open ${auditPin.lane.name} chat`,
-                      "data-audit-finding": "true",
-                      onClick: (e: React.MouseEvent) => {
-                        if (!isInboxControlClick(e.target)) openAuditChat(auditPin);
-                      },
-                      onKeyDown: (e: React.KeyboardEvent) => {
-                        if (e.key === "Enter" && e.target === e.currentTarget) openAuditChat(auditPin);
-                      },
-                    })}
-                  >
-                    <div className="inbox-card-top">
-                      <label className="inbox-card-check" title="Select to merge multiple cards">
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => toggleSelect(card.id)}
-                        />
-                        <span className="inbox-id-badge">#{card.id}</span>
-                      </label>
-                      <span
-                        className="inbox-lane-pill"
-                        style={{ color: lColor, borderColor: lColor }}
-                      >
-                        {laneName(card.laneId)}
-                      </span>
-                      <span className={`inbox-scope-badge scope-${card.scope.toLowerCase()}`}>
-                        {card.scope}
-                      </span>
-                      <strong className="inbox-card-title">{card.title}</strong>
-                      {(card as { source?: string }).source === "alpha-tester" && (
-                        <span className="inbox-tester-badge" data-testid="inbox-tester-badge" title="Submitted by an alpha tester device">
-                          ALPHA TESTER
-                          {testerDeviceNameOf(card) ? ` · ${testerDeviceNameOf(card)}` : ""}
-                        </span>
-                      )}
-                      {card.status === "accepted" && <span className="inbox-merged-badge">accepted</span>}
-                      {card.mergedFromIds && card.mergedFromIds.length > 0 && (
-                        <span className="inbox-merged-badge" title={`Merged from: ${card.mergedFromIds.join(", ")}`}>
-                          merged ({card.mergedFromIds.map((id) => `#${id}`).join(", ")})
-                        </span>
-                      )}
-                      <div className="inbox-card-triage">
-                        {card.deliveredAt && card.deliveredTo ? (
-                          <button
-                            className="inbox-merged-badge inbox-delivered-tag"
-                            onClick={() => openAgentInTab(card.deliveredTo!)}
-                            title={`Delivered to ${card.deliveredToTitle || card.deliveredTo}: open the chat`}
-                            data-testid={`inbox-delivered-${card.id}`}
-                          >
-                            → @{card.deliveredLane || card.laneId} · delivered
-                          </button>
-                        ) : (
-                          <button
-                            className="btn small ok inbox-send-btn"
-                            disabled={sendingId === card.id}
-                            onClick={() => void handleSend(card.id)}
-                            title={
-                              !card.laneId || card.laneId === "_unassigned"
-                                ? "Send to the Overlord to route (no lane yet)"
-                                : `Send this card (and anything merged into it) to @${card.laneId}'s Buddy`
-                            }
-                            data-testid={`inbox-send-${card.id}`}
-                          >
-                            {sendingId === card.id ? "Sending…" : "➤ Send"}
-                          </button>
-                        )}
-                        <select
-                          className="inbox-select"
-                          value=""
-                          aria-label={`Move ${card.id} to another team`}
-                          onChange={(e) => {
-                            if (e.target.value) void handleBounce(card.id, e.target.value);
-                          }}
-                        >
-                          <option value="">Move to team ▾</option>
-                          {INBOX_LANES.filter((l) => l !== card.laneId).map((l) => (
-                            <option key={l} value={l}>
-                              → {laneName(l)}
-                            </option>
-                          ))}
-                        </select>
-                        {otherCards.length > 0 && (
-                          <select
-                            className="inbox-select"
-                            value=""
-                            aria-label={`Merge ${card.id} into another card`}
-                            onChange={(e) => {
-                              if (e.target.value) void handleMerge(e.target.value, [card.id]);
-                            }}
-                          >
-                            <option value="">Merge into ▾</option>
-                            {otherCards.map((other) => (
-                              <option key={other.id} value={other.id}>
-                                #{other.id} · {other.title}
-                              </option>
-                            ))}
-                          </select>
-                        )}
-                        <button
-                          className="btn ghost small inbox-archive-btn"
-                          title="Archive idea card"
-                          onClick={() => void handleArchive(card.id)}
-                        >
-                          × Archive
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="inbox-card-text">{card.text}</div>
-
-                    {card.summaryNote && (
-                      <div className="inbox-card-summary-note" data-testid={`inbox-card-note-${card.id}`}>
-                        📝 Saved summary: {card.summaryNote}
-                      </div>
-                    )}
-
-                    {card.relatedCardId && (
-                      <div className="inbox-related-row">
-                        <button
-                          className="inbox-related-chip"
-                          onClick={() => {
-                            setHighlightId(card.relatedCardId ?? null);
-                            setTimeout(() => setHighlightId(null), 2000);
-                          }}
-                          title={card.relatedReason || `Goes with #${card.relatedCardId}`}
-                        >
-                          ↳ goes with #{card.relatedCardId}
-                          {relatedCard ? ` (${relatedCard.title})` : ""}
-                        </button>
-                        {relatedCard && (
-                          <button
-                            className="btn small ok inbox-oneclick-merge"
-                            onClick={() => void handleMerge(card.relatedCardId!, [card.id])}
-                            title={`Merge #${card.id} into #${card.relatedCardId}`}
-                          >
-                            Merge
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+              {renderCards(filteredCards.filter(card => !isDeferred(card)))}
+              {deferred.length > 0 && (
+                <section data-testid="inbox-deferred" aria-label="Deferred">
+                  <button type="button" className="btn small" aria-expanded={deferredOpen}
+                    onClick={() => setDeferredOpen(!deferredOpen)}>
+                    {deferredOpen ? "▾" : "▸"} Deferred ({deferred.length})
+                  </button>
+                  {deferredOpen && renderCards(deferred)}
+                </section>
+              )}
             </div>
           )}
         </div>

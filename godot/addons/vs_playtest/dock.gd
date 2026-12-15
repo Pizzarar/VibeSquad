@@ -5,6 +5,9 @@ extends PanelContainer
 signal intent_changed(label: String, color: Color)
 signal bug_pressed
 signal reply_submitted(text: String)
+signal draft_changed(text: String)
+
+const DockState := preload("res://addons/vs_playtest/state.gd")
 signal close_pressed
 ## B2b: owner typed a pairing code / pressed Unpair (vs_playtest.gd does the I/O).
 signal pair_submitted(code: String)
@@ -143,6 +146,8 @@ func _init() -> void:
 	_input = LineEdit.new()
 	_input.placeholder_text = "Reply to the Squad…"
 	_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_input.max_length = DockState.DRAFT_MAX
+	_input.text_changed.connect(draft_changed.emit)
 	_input.text_submitted.connect(_on_submit)
 	row.add_child(_input)
 	_send = Button.new()
@@ -154,7 +159,11 @@ func _init() -> void:
 
 
 func toggle_intent() -> void:
-	intent = "note" if intent == "apply" else "apply"
+	set_intent("note" if intent == "apply" else "apply")
+
+
+func set_intent(mode: String) -> void:
+	intent = mode
 	_update_intent_toggle()
 	intent_changed.emit(intent_label(), intent_color())
 
@@ -244,6 +253,11 @@ func set_status(text: String) -> void:
 	_status.visible = text != ""
 
 
+func set_draft(text: String) -> void:
+	_input.text = text
+	_input.caret_column = text.length()
+
+
 func focus_input() -> void:
 	_input.grab_focus()
 
@@ -273,7 +287,6 @@ func _on_submit(text: String) -> void:
 	var t := text.strip_edges()
 	if t == "":
 		return
-	_input.clear()
 	reply_submitted.emit(t)
 
 

@@ -239,9 +239,7 @@ export function createContext({ env = process.env, identity, ...overrides } = {}
       // as the role (labels.profile = the role, which the spawn hook routes through resolveRoute). Checked before
       // findProfile, whose alias lookup can pick a named Claude coordinator profile (same order as lead-handoff resolveLeadProfile).
       // Old names + aliases ("Lead", "Implement - Sonnet") are never role hits: they keep today's findProfile path.
-      const key = clean(name).toLowerCase();
-      const stored = (Array.isArray(profiles) ? profiles : []).some((p) => clean(p?.name).toLowerCase() === key || (p?.id && p.id === clean(name)));
-      if (!stored) {
+      if (!storedSpawnProfile(name, profiles)) {
         const { roleSpawnConfig } = await import("../spawn-route.mjs");
         // prefer: R1 arm provider for a role spawn; tier: R8 opt-in arm tier; armModel: X2 arm model (carbon).
         // override: the caller's own provider/model (H1), which win.
@@ -487,6 +485,34 @@ export function normalizeSpawnStakes(args = {}, labels = { ...(args?.labels ?? {
   return { stakes: clean(labels.stakes), stakesReason, rework, labels };
 }
 
+function storedSpawnProfile(name, profiles) {
+  const key = clean(name).toLowerCase();
+  return Array.isArray(profiles) && profiles.find(p => clean(p?.name).toLowerCase() === key || (p?.id && p.id === clean(name)));
+}
+
+// Check both the requested route and the resolved profile. A profile ID or arm swap can hide a coordinator name.
+function checkedSpawnRole(name, profile, routeKey = lookupRole(name)?.key) {
+  const lower = clean(name).toLowerCase();
+  const keys = [routeKey, profile?.roleKey, profile?.role];
+  if (keys.includes("brainstorm") || lower.startsWith("brainstorm - ")) {
+    throw new Error("spawn_worker cannot start a Brainstorm Buddy. Use restart_buddy or vs buddy restart.");
+  }
+  return keys.includes(LEAD_ROLE) || lower.startsWith(LEAD_PROFILE_PREFIX.toLowerCase()) ? LEAD_ROLE : WORKER_ROLE;
+}
+
+async function requestedSpawnRole(name, profiles) {
+  if (!name) return WORKER_ROLE;
+  const route = lookupRole(name);
+  const role = checkedSpawnRole(name, null, route?.key ?? null);
+  if (role === LEAD_ROLE) return role;
+  const stored = storedSpawnProfile(name, profiles);
+  if (stored) return checkedSpawnRole(stored.name, stored);
+  if (route) return role;
+  // A renamed v2 role can be absent from the shipped table. Use the same lookup as roleSpawnConfig.
+  const { liveRoles, roleNameHit } = await import("../spawn-route.mjs");
+  return checkedSpawnRole(roleNameHit(name, liveRoles(profiles))?.key);
+}
+
 async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   await verifyCaller(ctx); // X1b: role/lane/team below are the runner's record, not the env claim (403 propagates)
   const prompt = need(args, "prompt", "initialPrompt");
@@ -506,7 +532,9 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   // Handoff bookkeeping is written only by the lead-handoff flow; a caller-supplied one could forge a takeover (demote the live lead).
   for (const k of Object.keys(labels)) if (/^(vs\.handoff|handoff-)/i.test(k)) delete labels[k];
   // A Buddy or hub lead may start a lane's lead. Any failed condition is an error, never a downgrade.
-  const asLead = requestedRole === LEAD_ROLE;
+  const profiles = profileName ? await ctx.loadProfiles() : [];
+  const profileRole = await requestedSpawnRole(profileName, profiles);
+  const asLead = requestedRole === LEAD_ROLE || profileRole === LEAD_ROLE;
   if (asLead) {
     const callerRole = clean(ctx.identity.role).toLowerCase();
     if (callerRole !== "brainstorm" && callerRole !== LEAD_ROLE) throw new Error(`cannot spawn a lead: caller role is "${callerRole || "none"}", only a brainstorm (Buddy) or the Squad's hub lead may`);
@@ -580,7 +608,6 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
     if (ab?.swapped && !ab.role) pickedProfile = ab.profile;
   }
   if (profileName) {
-    const profiles = await ctx.loadProfiles();
     const stk = {
       lane: clean(labels.lane),
       stakes: stakesNow,
@@ -603,6 +630,9 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   } else if (!given.provider) {
     throw new Error("profile is required (or provider + model)");
   }
+  const resolvedLead = checkedSpawnRole(profile?.name || profile?.id, profile) === LEAD_ROLE;
+  if (!asLead && resolvedLead) throw new Error(`cannot spawn a lead: profile "${profileName}" resolved to a lead after authorization`);
+  if (asLead && !resolvedLead) throw new Error(`cannot spawn a lead: profile "${clean(profile?.name) || profileName || "none"}" is not a "${LEAD_PROFILE_PREFIX}" profile`);
   const isPainter = !asLead && lookupRole(profile?.roleKey || profile?.name || profileName)?.key === "art-painter";
   const startsPainter = !asLead && !args._duetPartner && ART_PAINTERS.has(ART_DUET[profile?.name]);
   if (isPainter || startsPainter) {
@@ -618,8 +648,6 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   const thinkingOptionId = givenThinking || (given.provider && given.provider !== spawn.provider ? "" : clean(spawn.thinkingOptionId));
   if (asLead) {
     const { team: canonTeam, lane: canonLane } = labels;
-    // A "Lead - …" profile, or the lead ROLE (P5c: profile "lead", routed by the spawn hook).
-    if (!clean(profile?.name).startsWith(LEAD_PROFILE_PREFIX) && profile?.roleKey !== LEAD_ROLE) throw new Error(`cannot spawn a lead: profile "${clean(profile?.name) || profileName || "none"}" is not a "${LEAD_PROFILE_PREFIX}" profile`);
     const leaseKey = `${canonTeam}:${canonLane}`;
     if (leadSpawnLeases.has(leaseKey)) throw new Error(`cannot spawn a lead: a lead spawn for lane "${canonLane}" is already in flight`);
     leadSpawnLeases.add(leaseKey);

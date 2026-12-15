@@ -1,3 +1,4 @@
+import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -229,8 +230,8 @@ test("live packaged install, launch, and uninstall", { timeout: 305000 }, async 
     t.skip("Windows-only packaged install check");
     return;
   }
-  const scratch = process.env.VIBESQUAD_PACKAGED_REVIEW_SCRATCH;
-  assert.ok(scratch, "Set VIBESQUAD_PACKAGED_REVIEW_SCRATCH to a fresh managed review directory in an isolated Windows profile.");
+  const scratch = process.env.VS_TEST_PACKAGED_REVIEW_SCRATCH;
+  assert.ok(scratch, "Set VS_TEST_PACKAGED_REVIEW_SCRATCH to a fresh managed review directory in an isolated Windows profile.");
   const root = resolve(import.meta.dirname, "..");
   const artifacts = join(root, "dist-desktop");
   const installer = join(artifacts, "VibeSquad-setup.exe");

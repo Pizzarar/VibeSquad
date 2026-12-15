@@ -1,103 +1,33 @@
 import { randomBytes } from "node:crypto";
-import { lstatSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { homedir } from "node:os";
-import path from "node:path";
-import { withFileLock } from "./file-lock.mjs";
-import {
-  getVersion, isValidProjectSlug, isValidVersionId, protectVersion, unprotectVersion,
-} from "./playable-versions.mjs";
+import { fail, isPlainObject, isValidEvidenceId, isValidObjectRef, recordStore } from "./playable-store.mjs";
+import { getVersion, isValidVersionId, protectVersion, unprotectVersion } from "./playable-versions.mjs";
 
-const kinds = ["keep", "prefer", "protect"];
+export { isValidObjectRef, parseObjectRef } from "./playable-store.mjs";
+
+export const JUDGMENT_KINDS = Object.freeze(["keep", "prefer", "protect", "reject"]);
 const statuses = ["active", "superseded", "revoked"];
-
-function fail(code, message) {
-  throw Object.assign(new Error(message), { code });
-}
 
 export function isValidJudgmentId(id) {
   return typeof id === "string" && /^jdg_[a-z0-9_-]{6,32}$/.test(id);
 }
 
-export function parseObjectRef(ref) {
-  if (typeof ref !== "string") return null;
-  const split = ref.indexOf(":");
-  if (split < 1) return null;
-  const kind = ref.slice(0, split);
-  const id = ref.slice(split + 1);
-  if (!/^[a-z][a-z0-9-]*$/.test(kind) || !id.trim() || /[\r\n]/.test(id)) return null;
-  return { kind, id };
+function isEvidenceRef(ref) {
+  return typeof ref === "string" && ref.startsWith("evidence:") && isValidEvidenceId(ref.slice(9));
 }
 
-export function isValidObjectRef(ref) {
-  return parseObjectRef(ref) !== null;
-}
-
-function storeOptions({ homeDir, baseDir } = {}) {
-  const home = homeDir || baseDir || process.env.VIBESQUAD_HOME || path.join(homedir(), ".vibesquad");
-  return { homeDir: path.resolve(home) };
-}
-
-function storePath(project, { homeDir }) {
-  if (!isValidProjectSlug(project)) fail("INVALID_PROJECT", "Invalid project slug");
-  const base = path.resolve(homeDir, "playable-versions");
-  const dir = path.resolve(base, project);
-  const file = path.join(dir, "judgments.json");
-  if (path.dirname(dir) !== base) fail("INVALID_PROJECT", "Project escapes playable-versions");
-  for (const entry of [base, dir, file]) {
-    if (lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      fail("INVALID_STORE_PATH", "Unexpected symlink in playable-versions");
-    }
-  }
-  return file;
-}
-
-function readStore(project, opts) {
-  const file = storePath(project, opts);
-  let raw;
-  try {
-    raw = readFileSync(file, "utf8");
-  } catch (error) {
-    if (error.code === "ENOENT") return { schemaVersion: 1, project, judgments: [] };
-    throw error;
-  }
-  const store = JSON.parse(raw.replace(/^\uFEFF/, ""));
-  if (store?.schemaVersion !== 1 || store.project !== project || !Array.isArray(store.judgments)
-    || !store.judgments.every(j => j?.project === project && isValidJudgmentId(j.judgmentId)
-      && isValidObjectRef(j.objectRef) && isValidVersionId(j.versionId) && kinds.includes(j.kind)
-      && statuses.includes(j.status) && ["local", "broad"].includes(j.scope))) {
-    fail("INVALID_STORE", "Invalid judgments store");
-  }
-  return store;
-}
-
-// All version operations run inside this outer lock. Keep it through post-commit
-// reference cleanup so another judgment writer cannot interleave the two stores.
-function changeStore(project, options, mutate) {
-  // A caller can change its options while a lock is contended. Pin both stores to one root.
-  const opts = storeOptions(options);
-  const file = storePath(project, opts);
-  return withFileLock(file, lock => {
-    const store = readStore(project, opts);
-    function commit() {
-      const data = JSON.stringify(store, null, 2) + "\n";
-      const tmp = `${file}.${randomBytes(8).toString("hex")}.tmp`;
-      try {
-        writeFileSync(tmp, data, { flag: "wx" });
-        lock.assertOwned();
-        renameSync(tmp, file);
-      } catch (error) {
-        if (error.code !== "EEXIST") rmSync(tmp, { force: true });
-        throw error;
-      }
-    }
-    return mutate(store.judgments, commit, opts);
-  });
-}
+const { readStore, changeStore } = recordStore("judgments", j => {
+  if (j.evidenceRefs === undefined) j.evidenceRefs = [];
+  j.contextRef ??= null;
+  return isValidJudgmentId(j.judgmentId) && isValidObjectRef(j.objectRef) && isValidVersionId(j.versionId)
+    && JUDGMENT_KINDS.includes(j.kind) && statuses.includes(j.status) && ["local", "broad"].includes(j.scope)
+    && Array.isArray(j.evidenceRefs) && j.evidenceRefs.every(isEvidenceRef)
+    && (j.contextRef === null || isValidObjectRef(j.contextRef));
+});
 
 function checkTarget(objectRef, versionId, kind) {
   if (!isValidObjectRef(objectRef)) fail("INVALID_OBJECT_REF", "Invalid objectRef");
   if (!isValidVersionId(versionId)) fail("INVALID_VERSION_ID", "Invalid versionId");
-  if (!kinds.includes(kind)) fail("INVALID_KIND", "Invalid judgment kind");
+  if (!JUDGMENT_KINDS.includes(kind)) fail("INVALID_KIND", "Invalid judgment kind");
 }
 
 function findJudgment(judgments, id) {
@@ -122,17 +52,20 @@ async function releaseProtection(project, judgment, opts) {
 
 export async function recordJudgment(input, options) {
   const { project, objectRef, versionId, kind, scope = "local", note = null,
-    preferredOver = [], createdBy = null, meta = {} } = input ?? {};
+    preferredOver = [], evidenceRefs = [], contextRef = null, createdBy = null, meta = {} } = input ?? {};
   checkTarget(objectRef, versionId, kind);
   if (scope !== "local") fail("INVALID_SCOPE", "New judgments must be local");
   const preferences = Array.isArray(preferredOver) ? [...preferredOver] : null;
   if (!preferences?.every(isValidVersionId)) {
     fail("INVALID_PREFERRED_OVER", "Expected an array of versionIds");
   }
+  const links = Array.isArray(evidenceRefs) ? [...evidenceRefs] : null;
+  if (!links?.every(isEvidenceRef)) fail("INVALID_EVIDENCE_REFS", "Expected an array of evidence refs");
+  if (contextRef !== null && !isValidObjectRef(contextRef)) fail("INVALID_CONTEXT_REF", "Invalid contextRef");
   for (const field of [note, createdBy]) {
     if (field !== null && typeof field !== "string") fail("INVALID_FIELD", "Expected string or null");
   }
-  if (!meta || typeof meta !== "object" || ![Object.prototype, null].includes(Object.getPrototypeOf(meta))) {
+  if (!isPlainObject(meta)) {
     fail("INVALID_META", "Expected a plain metadata object");
   }
 
@@ -148,9 +81,10 @@ export async function recordJudgment(input, options) {
     } while (findJudgment(judgments, judgmentId));
     const judgment = {
       judgmentId, project, objectRef, versionId, kind, scope, status: "active", note, preferredOver: preferences,
+      evidenceRefs: links, contextRef,
       createdAt: new Date(now).toISOString(), createdBy, supersededBy: null, revokedAt: null, meta,
     };
-    const prior = judgments.filter(j => j.objectRef === objectRef && j.kind === kind && j.status === "active");
+    const prior = kind === "reject" ? [] : judgments.filter(j => j.objectRef === objectRef && j.kind === kind && j.status === "active");
     for (const old of prior) {
       old.status = "superseded";
       old.supersededBy = judgmentId;
@@ -201,9 +135,9 @@ export function listJudgments(project, filters = {}, opts) {
   const { objectRef, versionId, kind, status } = filters;
   if (objectRef !== undefined && !isValidObjectRef(objectRef)) fail("INVALID_OBJECT_REF", "Invalid objectRef");
   if (versionId !== undefined && !isValidVersionId(versionId)) fail("INVALID_VERSION_ID", "Invalid versionId");
-  if (kind !== undefined && !kinds.includes(kind)) fail("INVALID_KIND", "Invalid judgment kind");
+  if (kind !== undefined && !JUDGMENT_KINDS.includes(kind)) fail("INVALID_KIND", "Invalid judgment kind");
   if (status !== undefined && !statuses.includes(status)) fail("INVALID_STATUS", "Invalid judgment status");
-  return readStore(project, storeOptions(opts)).judgments.filter(j =>
+  return readStore(project, opts).filter(j =>
     (objectRef === undefined || j.objectRef === objectRef) &&
     (versionId === undefined || j.versionId === versionId) &&
     (kind === undefined || j.kind === kind) &&
@@ -212,15 +146,18 @@ export function listJudgments(project, filters = {}, opts) {
 }
 
 export function getJudgment(project, judgmentId, opts) {
-  return findJudgment(readStore(project, storeOptions(opts)).judgments, judgmentId);
+  return findJudgment(readStore(project, opts), judgmentId);
 }
 
 export function getObjectJudgmentSummary(project, objectRef, opts) {
   if (!isValidObjectRef(objectRef)) fail("INVALID_OBJECT_REF", "Invalid objectRef");
   const history = listJudgments(project, { objectRef }, opts);
   const active = { keep: null, prefer: null, protect: null };
+  const rejections = [];
   for (const judgment of history) {
-    if (judgment.status === "active") active[judgment.kind] ??= judgment;
+    if (judgment.status !== "active") continue;
+    if (judgment.kind === "reject") rejections.push(judgment);
+    else active[judgment.kind] ??= judgment;
   }
-  return { objectRef, active, history };
+  return { objectRef, active, rejections, history };
 }
