@@ -74,8 +74,6 @@ export function BoringDirectionMenu({ squadId, direction, ownerCanEdit, onChange
         trigger.current?.focus();
       }
     }}>
-      {direction?.polishStopped && <span className="boring-direction-badge">Polish stopped</span>}
-      {freeze && <span className="boring-direction-badge" title={freeze.release}>Release frozen{freeze.release && ` · ${freeze.release}`}</span>}
       <button type="button" ref={trigger} className="boring-direction-btn" data-testid="boring-direction-menu-btn"
         aria-expanded={open} onClick={() => setOpen(!open)}>Direction <span aria-hidden>▾</span></button>
       {open && (
