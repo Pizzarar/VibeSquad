@@ -24,6 +24,12 @@ export function subjectStem(name: string): string {
 
 export const subjectTitle = (name: string) => subjectStem(name).replace(/\b[a-z]/g, (c) => c.toUpperCase()) || name;
 
+export function filterAudioTracks<T extends MediaAsset>(tracks: readonly T[], search: string): T[] {
+  const query = search.trim().toLowerCase();
+  return tracks.filter((track) => [subjectTitle(track.name), track.path, track.manifest?.source ?? "project"]
+    .some((field) => field.toLowerCase().includes(query)));
+}
+
 export function assetStatus(asset: BoardAsset, verdicts: Readonly<Record<string, string>> = {}): AssetTab {
   const manifest = asset.manifest;
   const verdict = (verdicts[assetKey(asset)] ?? manifest?.verdict)?.trim().toUpperCase();

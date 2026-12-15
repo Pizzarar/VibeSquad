@@ -206,7 +206,7 @@ test("media streams preserve bytes, MIME, size, timestamp and SVG sandbox header
   const types = {
     PNG: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
     svg: "image/svg+xml", ico: "image/x-icon", bmp: "image/bmp", mp3: "audio/mpeg", wav: "audio/wav",
-    ogg: "audio/ogg", m4a: "audio/mp4", mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime",
+    ogg: "audio/ogg", m4a: "audio/mp4", flac: "audio/flac", aac: "audio/aac", mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime",
   };
   for (const [ext, mime] of Object.entries(types)) {
     const file = "preview." + ext;

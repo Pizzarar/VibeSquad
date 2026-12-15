@@ -114,7 +114,7 @@ function metadata(path, manifest) {
     pruned: typeof entry.pruned === "boolean" ? entry.pruned : undefined,
     takeLabel: string(entry.takeLabel), layer: string(entry.layer), anchorRef: string(entry.anchorRef),
     round: Number.isInteger(entry.round) ? entry.round : undefined,
-    kind: string(entry.kind) ?? manifest.kind,
+    kind: string(entry.kind) ?? manifest.kind, mediaKind: string(entry.mediaKind),
     tags: Array.isArray(entry.tags) ? entry.tags.filter((tag) => typeof tag === "string") : undefined,
     prompt: string(entry.prompt), agent: string(entry.agent), provider: string(entry.provider),
     model: string(entry.model), verdict: string(entry.verdict), palette: string(entry.palette),

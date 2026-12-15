@@ -16,6 +16,24 @@ const sendJson = (_res, status, json) => ({ status, json });
 const zoomText = (page) => page.getByLabel("Zoom level").textContent();
 const imageBounds = (page) => page.locator(".dr-stage-image").boundingBox();
 
+function silentWav(seconds) {
+  const rate = 8000;
+  const bytes = Buffer.alloc(44 + seconds * rate, 128);
+  bytes.write("RIFF", 0);
+  bytes.writeUInt32LE(bytes.length - 8, 4);
+  bytes.write("WAVEfmt ", 8);
+  bytes.writeUInt32LE(16, 16);
+  bytes.writeUInt16LE(1, 20);
+  bytes.writeUInt16LE(1, 22);
+  bytes.writeUInt32LE(rate, 24);
+  bytes.writeUInt32LE(rate, 28);
+  bytes.writeUInt16LE(1, 32);
+  bytes.writeUInt16LE(8, 34);
+  bytes.write("data", 36);
+  bytes.writeUInt32LE(bytes.length - 44, 40);
+  return bytes;
+}
+
 test("Darkroom project and generated media support navigation, annotations, crops, and dispatch", { timeout: 75000 }, async (t) => {
   const pw = resolvePlaywright({ npx: false });
   const exe = findBrowser();
@@ -24,7 +42,8 @@ test("Darkroom project and generated media support navigation, annotations, crop
   t.after(() => rm(cwd, { recursive: true, force: true }));
   await mkdir(join(cwd, "art"));
   await writeFile(join(cwd, "art", "frame.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="160" height="100"><rect x="12" y="12" width="100" height="56" fill="teal"/></svg>');
-  await writeFile(join(cwd, "example.ogg"), "");
+  const audioBytes = silentWav(20);
+  await writeFile(join(cwd, "example.wav"), audioBytes);
   await writeFile(join(cwd, "art", "other.svg"), '<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32"/>');
   await writeFile(join(cwd, "art", "darkroom-board.json"), JSON.stringify({ slots: [
     { title: "Pack Mule", kind: "cast", brief: "A patient mule" },
@@ -42,13 +61,14 @@ test("Darkroom project and generated media support navigation, annotations, crop
     modifiedAt: "2026-12-14T00:00:00Z", size: 1048576 };
   const pinned = { ...alternate, path: "lighttable/D4b/Dockmaster_Boss_duet.png", pinned: true, verdict: "REJECTED" };
   const pruned = { ...alternate, path: "lighttable/D4b/Dockmaster_Boss_r4.png", takeLabel: "r4", pruned: true };
-  const persisted = { source: "generated", path: "lighttable/D4b/lobby.ogg", kind: "office" };
+  const persisted = { source: "generated", path: "lighttable/D4b/lobby.wav", kind: "office" };
+  const prunedAudio = { ...persisted, path: "lighttable/D4b/deleted.wav", pruned: true };
   const history = { ...generated, path: "lighttable/D4b/delisted.png", pruned: true, promotedTo: undefined };
   const trash = { ...draft, path: "lighttable/D4b/Bunker_Hall.png", kind: "office" };
   const legacyItems = [
-    { source: "scratch", path: "scratch.ogg", size: 1048576 },
-    { source: "scratch", path: "scratch-second.ogg", size: 1048576 },
-    { source: "repo-scratch", path: "repo-scratch.ogg" },
+    { source: "scratch", path: "scratch.webm", size: 1048576 },
+    { source: "scratch", path: "scratch-second.webm", size: 1048576 },
+    { source: "repo-scratch", path: "repo-scratch.webm" },
   ];
   const png = new PNG({ width: 160, height: 100 });
   png.data.fill(255);
@@ -69,7 +89,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
   let historyReads = 0;
   let alternateReads = 0;
   const mutations = [];
-  const noise = { source: "repo-scratch", path: "shots/noisy.ogg" };
+  const noise = { source: "repo-scratch", path: "shots/noisy.webm" };
   const retry = Promise.withResolvers();
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null }, async ({ baseUrl, openPage }) => {
     const errors = [];
@@ -123,12 +143,13 @@ test("Darkroom project and generated media support navigation, annotations, crop
             const includeNoise = url.searchParams.get("includeNoise") === "1";
             if (includeNoise) noiseRequests++;
             return route.fulfill({ json: {
-              items: [generated, draft, alternate, pinned, pruned, trash, persisted, history, ...legacyItems, ...(includeNoise ? [noise] : [])],
+              items: [generated, draft, alternate, pinned, pruned, trash, persisted, prunedAudio, history, ...legacyItems, ...(includeNoise ? [noise] : [])],
               verdicts: { ["generated:" + persisted.path]: "PASS" }, truncated: false,
             } });
           }
           assert.equal(url.searchParams.get("source"), "generated");
           const path = url.searchParams.get("path");
+          if (path === persisted.path) return route.fulfill({ contentType: "audio/wav", body: audioBytes });
           if (path === history.path || path === pruned.path) historyReads++;
           if (path === alternate.path) alternateReads++;
           assert.ok([generated.path, draft.path, alternate.path, pinned.path, trash.path].includes(path), path);
@@ -201,8 +222,87 @@ test("Darkroom project and generated media support navigation, annotations, crop
         theme === "light" ? "rgb(0, 106, 104)" : "rgb(79, 214, 207)");
       assert.equal(await status("Needs Review").getAttribute("aria-pressed"), "true");
     }
+    const dock = page.getByRole("region", { name: "Audio Dock" });
+    const player = dock.locator("audio");
+    const list = dock.getByRole("button", { name: "▲ List" });
+    const audioSearch = dock.getByRole("searchbox", { name: "Search audio tracks" });
+    await dock.getByText("♫ Audio (2)", { exact: true }).waitFor();
+    assert.equal(await list.getAttribute("aria-expanded"), "false");
+    assert.equal(await audioSearch.count(), 0);
+    await dock.getByText("0:00 / 0:00", { exact: true }).waitFor();
+
+    for (const [width, height, zoom] of [[1280, 800, 1], [1920, 1080, 1], [3840, 2160, 1.2]]) {
+      await page.setViewportSize({ width, height });
+      for (const theme of ["dark", "light"]) {
+        await page.evaluate(({ theme, zoom }) => {
+          document.documentElement.dataset.theme = theme;
+          document.documentElement.style.zoom = zoom;
+        }, { theme, zoom });
+        const layout = await dock.evaluate((el) => {
+          const box = el.getBoundingClientRect();
+          const grid = document.querySelector(".dr-board-scroll").getBoundingClientRect();
+          return { height: box.height, bottom: box.bottom, top: box.top, gridBottom: grid.bottom,
+            width: box.width, color: getComputedStyle(el).color, fits: el.scrollWidth === el.clientWidth };
+        });
+        assert.ok(Math.abs(layout.height - 40 * zoom) < 2, JSON.stringify(layout));
+        assert.ok(Math.abs(layout.bottom - height) < 2 && Math.abs(layout.width - width) < 2);
+        assert.ok(layout.gridBottom <= layout.top && layout.fits);
+        assert.equal(layout.color, theme === "light" ? "rgb(36, 25, 52)" : "rgb(247, 240, 255)");
+      }
+    }
+    await page.evaluate(() => { document.documentElement.style.zoom = ""; });
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await dock.getByRole("button", { name: "Play audio" }).click();
+    await dock.getByRole("button", { name: "Pause audio" }).waitFor();
+    await page.waitForFunction(() => document.querySelector(".dr-audio-dock audio").duration === 20);
+    const originalPlayer = await player.elementHandle();
+    const firstSrc = await player.getAttribute("src");
+    await list.click();
+    await audioSearch.fill("deleted");
+    await dock.getByText("No matching tracks.").waitFor();
+    await audioSearch.fill("lobby");
+    assert.equal(await dock.getByRole("button", { name: "Play Example", exact: true }).count(), 0);
+    const lobby = dock.getByRole("button", { name: "Play Lobby", exact: true });
+    assert.equal(await lobby.getAttribute("title"), persisted.path);
+    await lobby.click();
+    await page.waitForFunction((src) => {
+      const audio = document.querySelector(".dr-audio-dock audio");
+      return audio.src !== src && !audio.paused && audio.duration === 20;
+    }, firstSrc);
+    assert.equal(await lobby.getAttribute("aria-pressed"), "true");
+    await dock.getByRole("slider", { name: "Audio progress" }).fill("8");
+    assert.ok(await player.evaluate((el) => el.currentTime >= 8));
+    const lobbySrc = await player.getAttribute("src");
+    const assertPlayingThroughNavigation = async () => {
+      assert.equal(await player.evaluate((el, original) => el === original && !el.paused, originalPlayer), true);
+      assert.equal(await player.getAttribute("src"), lobbySrc);
+    };
+    await dock.getByRole("button", { name: "▼ Hide" }).click();
+    await card("Dockmaster Boss").click();
+    await assertPlayingThroughNavigation();
+    await page.keyboard.press("2");
+    await assertPlayingThroughNavigation();
+    await list.click();
+    const expandedTop = (await dock.boundingBox()).y;
+    const stagePane = await page.locator(".dr-layout").boundingBox();
+    const stageTriage = await page.getByRole("group", { name: "Take triage" }).boundingBox();
+    assert.ok(stageTriage.y + stageTriage.height <= stagePane.y);
+    assert.ok(stagePane.y + stagePane.height <= expandedTop);
+    await page.getByRole("button", { name: "Pin", exact: true }).click();
+    await page.locator(".dr-stage-image").waitFor({ state: "visible" });
+    await page.getByTestId("darkroom-stage").click();
+    const deletePin = page.getByRole("button", { name: "Delete #1 Pin", exact: true });
+    await deletePin.waitFor();
+    await assertPlayingThroughNavigation();
+    await deletePin.click();
+    await dock.getByRole("button", { name: "▼ Hide" }).click();
+    await page.getByRole("button", { name: "← Board", exact: true }).click();
     await status("Good").click();
-    await card("Lobby").waitFor();
+    await assertPlayingThroughNavigation();
+    await dock.getByRole("button", { name: "Pause audio" }).click();
+    await status("Good").click();
+    await card("Frame").waitFor();
+    assert.equal(await card("Lobby").count(), 0);
     assert.equal(await card("Dockmaster Boss").count(), 0);
     await page.getByRole("button", { name: "Back", exact: true }).click();
     await page.waitForURL((url) => !url.searchParams.has("dr"));
@@ -223,9 +323,9 @@ test("Darkroom project and generated media support navigation, annotations, crop
     await page.locator(".boring-sidebar").waitFor();
     await tab.click();
     await status("Good").click();
-    await card("Example").waitFor();
-    await board.getByRole("combobox", { name: "Kind" }).selectOption("image");
+    await card("Frame").waitFor();
     assert.equal(await card("Example").count(), 0);
+    await board.getByRole("combobox", { name: "Kind" }).selectOption("image");
     await card("Frame").click();
     const stage = page.getByTestId("darkroom-stage");
     await page.getByRole("button", { name: "100%", exact: true }).click();
@@ -492,8 +592,8 @@ test("Darkroom project and generated media support navigation, annotations, crop
     assert.equal(noiseRequests, 1);
     assert.equal(await board.getByRole("article").filter({ has: page.getByRole("button", { name: "Delisted", exact: true }) }).locator("img").count(), 0);
     assert.equal(await board.getByRole("article").filter({ has: page.getByRole("button", { name: "Bunker Hall", exact: true }) }).locator("img").count(), 0);
-    await board.getByRole("checkbox", { name: "scratch.ogg", exact: true }).check();
-    await board.getByRole("checkbox", { name: "scratch-second.ogg", exact: true }).check();
+    await board.getByRole("checkbox", { name: "scratch.webm", exact: true }).check();
+    await board.getByRole("checkbox", { name: "scratch-second.webm", exact: true }).check();
     await board.getByRole("button", { name: "Prune Selected (2.00 MB)", exact: true }).click();
     await board.getByText("Reclaimed 2.00 MB.").waitFor();
     assert.equal(mutations.at(-1).body.items.length, 2);
@@ -531,11 +631,11 @@ test("Darkroom restores contact-sheet scroll and focus after Stage", { timeout: 
   const exe = findBrowser();
   assert.ok(pw?.chromium && exe, "Playwright and a Chromium browser are required for the Darkroom smoke test");
   const filesIn = (folder, count) =>
-    Array.from({ length: count }, (_, i) => `${folder}/clip-${String(i).padStart(3, "0")}.ogg`);
+    Array.from({ length: count }, (_, i) => `${folder}/clip-${String(i).padStart(3, "0")}.webm`);
   const first = filesIn("alpha", 125);
   const second = filesIn("beta", 90);
   const promotedTo = second.at(-1);
-  const generated = { source: "generated", path: "draft/clip.ogg", promotedTo };
+  const generated = { source: "generated", path: "draft/clip.webm", promotedTo };
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensure: null }, async ({ baseUrl, openPage }) => {
     const { page } = await openPage({
       label: "darkroom-batches",
@@ -573,6 +673,7 @@ test("Darkroom restores contact-sheet scroll and focus after Stage", { timeout: 
     const rows = board.locator(".dr-board-card");
     // Identically named legacy takes collapse even across folders.
     await rows.nth(125).waitFor();
+    assert.equal(await page.getByRole("region", { name: "Audio Dock" }).count(), 0);
     assert.equal(await rows.count(), 126);
     await search.fill("clip");
     const last = board.getByRole("button", { name: "Clip 124", exact: true });

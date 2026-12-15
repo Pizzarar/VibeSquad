@@ -12,13 +12,13 @@ import type { TeamView } from "./teams";
 import { useSelectedId } from "./ui";
 import { closeDarkroom, useDarkroomTarget } from "./darkroomNavigation";
 import {
-  assetKey, centerImage, generatedMediaUrl, indexGeneratedMedia, indexMedia,
+  assetKey, centerImage, formatAudioTime, generatedMediaUrl, indexGeneratedMedia, indexMedia, partitionDarkroomAudio,
   panStage, resolvePromotedAsset, roundToken, zoomStage,
   type GeneratedAssetIndex, type MediaAsset, type Point, type Size, type StageTransform,
 } from "./darkroomLogic";
 import {
-  addMissingSlot, assetStatus, boardKind, boardTabs, buildSubjects, filterSubjects, isPrunable, loadMissingSlots,
-  mergeMissingSlots, otherPrunableTakes, parseMissingSlots, removeMissingSlot, switchTake, takeLabel, takeVerdict, unresolvedSlots,
+  addMissingSlot, assetStatus, boardKind, boardTabs, buildSubjects, filterAudioTracks, filterSubjects, isPrunable, loadMissingSlots,
+  mergeMissingSlots, otherPrunableTakes, parseMissingSlots, removeMissingSlot, subjectTitle, switchTake, takeLabel, takeVerdict, unresolvedSlots,
   type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
 } from "./darkroomBoard";
 import { vsListProjectMedia, vsReadMedia, vsReadFile, VsFilesError } from "./vsFiles";
@@ -321,8 +321,7 @@ function AssetPreview({ cwd, asset, overlay, promotedAsset, onPromoted, ...annot
       : "error" in media || failed ? <div className="dr-stage dr-stage-message" role="status">{"error" in media ? media.error : "This format could not be played by the browser."}</div>
       : asset.kind === "image" ? <ImageStage src={media.url} overlay={overlay} {...annotationState} />
       : <div className="dr-stage dr-player">
-        {asset.kind === "audio" ? <audio src={media.url} controls onError={() => setFailed(true)} />
-          : <video src={media.url} controls playsInline onError={() => setFailed(true)} />}
+        <video src={media.url} controls playsInline onError={() => setFailed(true)} />
       </div>}
   </>;
 }
@@ -598,6 +597,115 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
   </section>;
 }
 
+function AudioDock({ cwd, tracks }: { cwd: string; tracks: readonly MediaAsset[] }) {
+  const player = useRef<HTMLAudioElement>(null);
+  const request = useRef<AbortController | null>(null);
+  const objectUrl = useRef<string | null>(null);
+  const [selected, setSelected] = useState("");
+  const [expanded, setExpanded] = useState(false);
+  const [search, setSearch] = useState("");
+  const [playing, setPlaying] = useState(false);
+  const [elapsed, setElapsed] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [error, setError] = useState(false);
+  const active = tracks.find((track) => assetKey(track) === selected) ?? tracks[0];
+  const activeKey = assetKey(active);
+
+  useEffect(() => {
+    const audio = player.current;
+    return () => {
+      request.current?.abort();
+      audio?.pause();
+      audio?.removeAttribute("src");
+      audio?.load();
+      if (objectUrl.current) URL.revokeObjectURL(objectUrl.current);
+    };
+  }, []);
+
+  const playTrack = async (track: MediaAsset) => {
+    const audio = player.current;
+    if (!audio) return;
+    const key = assetKey(track);
+    setError(false);
+    let pending = request.current;
+    try {
+      if (selected !== key || !objectUrl.current || audio.error) {
+        request.current?.abort();
+        audio.pause();
+        audio.removeAttribute("src");
+        audio.load();
+        if (objectUrl.current) URL.revokeObjectURL(objectUrl.current);
+        objectUrl.current = null;
+        setSelected(key);
+        setElapsed(0);
+        setDuration(0);
+        pending = new AbortController();
+        request.current = pending;
+        const blob = track.manifest
+          ? await fetch(generatedMediaUrl(cwd, track.manifest), { signal: pending.signal }).then((response) => {
+            if (!response.ok) throw new Error("Could not load audio.");
+            return response.blob();
+          })
+          : await vsReadMedia(cwd, track.path, pending.signal);
+        if (pending.signal.aborted) return;
+        objectUrl.current = URL.createObjectURL(blob);
+        audio.src = objectUrl.current;
+      }
+    } catch {
+      if (pending && !pending.signal.aborted) setError(true);
+      return;
+    }
+    try {
+      await audio.play();
+    } catch {
+      if (pending && !pending.signal.aborted) setError(true);
+    }
+  };
+
+  const matchingTracks = expanded ? filterAudioTracks(tracks, search) : [];
+  return <section className="dr-audio-dock" aria-label="Audio Dock">
+    <audio ref={player} hidden onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
+      onEnded={() => setPlaying(false)} onError={() => setError(true)}
+      onTimeUpdate={(e) => setElapsed(e.currentTarget.currentTime)}
+      onDurationChange={(e) => setDuration(Number.isFinite(e.currentTarget.duration) ? e.currentTarget.duration : 0)} />
+    {expanded && <div className="dr-audio-drawer" id="dr-audio-tracks">
+      <input type="search" aria-label="Search audio tracks" placeholder="Search tracks…" value={search}
+        onChange={(e) => setSearch(e.target.value)} />
+      <ul>
+        {matchingTracks.map((track) => {
+          const key = assetKey(track);
+          const title = subjectTitle(track.name);
+          return <li key={key}>
+            <button type="button" title={track.path} aria-label={"Play " + title} aria-pressed={activeKey === key}
+              onClick={() => void playTrack(track)}>
+              <span aria-hidden="true">{activeKey === key && playing ? "♫" : "▶"}</span>
+              <span className="dr-audio-title">{title}</span>
+              <span className="dr-source-badge" data-legacy={track.manifest?.source !== "generated"}>{track.manifest?.source ?? "project"}</span>
+            </button>
+          </li>;
+        })}
+      </ul>
+      {!matchingTracks.length && <p>No matching tracks.</p>}
+    </div>}
+    <div className="dr-audio-strip">
+      <strong>♫ Audio ({tracks.length})</strong>
+      <button type="button" aria-label={playing ? "Pause audio" : "Play audio"}
+        onClick={() => playing ? player.current?.pause() : void playTrack(active)}>{playing ? "⏸" : "▶"}</button>
+      <span className="dr-audio-title" title={active.path}>{subjectTitle(active.name)}</span>
+      <input type="range" aria-label="Audio progress" disabled={!duration} min={0} max={duration} step="any"
+        value={elapsed} onChange={(e) => {
+          const position = Number(e.target.value);
+          if (player.current) player.current.currentTime = position;
+          setElapsed(position);
+        }} />
+      <span className="dr-audio-time">{formatAudioTime(elapsed)} / {formatAudioTime(duration)}</span>
+      {error && <span role="status">Playback failed</span>}
+      <button type="button" aria-expanded={expanded} aria-controls={expanded ? "dr-audio-tracks" : undefined}
+        onClick={() => setExpanded(!expanded)}>{expanded ? "▼ Hide" : "▲ List"}</button>
+    </div>
+  </section>;
+}
+
 export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYou, stageOverlay, inspector, artAgent }: {
   projectId: string;
   artAgent?: Agent;
@@ -699,15 +807,16 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
       return change ? { ...asset, manifest: { ...asset.manifest!, ...change } } : asset;
     })];
   }, [projectAssets, generatedIndex, noise, changes]);
+  const { visual, audio } = useMemo(() => partitionDarkroomAudio(assets), [assets]);
   useEffect(() => {
     if (chosenTab || !index || !generatedIndex) return;
-    const statuses = new Set(assets.map((asset) => assetStatus(asset, verdicts)));
+    const statuses = new Set(visual.map((asset) => assetStatus(asset, verdicts)));
     setTab(statuses.has("Needs Review") || !statuses.has("Good") ? "Needs Review" : "Good");
-  }, [chosenTab, index, generatedIndex, assets, verdicts]);
-  const assetsByKey = useMemo(() => new Map(assets.map((item) => [assetKey(item), item])), [assets]);
+  }, [chosenTab, index, generatedIndex, visual, verdicts]);
+  const assetsByKey = useMemo(() => new Map(visual.map((item) => [assetKey(item), item])), [visual]);
   const asset = assetsByKey.get(selected);
-  const boardAssets = useMemo(() => assets.filter((item) =>
-    item.manifest?.source !== "scratch" || !item.manifest.pruned), [assets]);
+  const boardAssets = useMemo(() => visual.filter((item) =>
+    item.manifest?.source !== "scratch" || !item.manifest.pruned), [visual]);
   const takes = useMemo(() => (subject?.keys ?? []).flatMap((key) => {
     const item = assetsByKey.get(key);
     return item ? [item] : [];
@@ -812,6 +921,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     ? () => buildDarkroomExportPayload(image, asset.path, annotations, asset.manifest)
     : undefined;
   const footer = inspector?.(asset, annotations.length, buildExport);
+  const visualProjectAssets = useMemo(() => partitionDarkroomAudio(projectAssets).visual, [projectAssets]);
 
   return (
     <main className="dr-root">
@@ -880,8 +990,8 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           <section className="dr-preview" aria-label="Media preview">
             <AssetPreview key={selected} cwd={index.cwd} asset={asset} initialViewport={selection?.viewport}
               onViewport={captureViewport}
-              promotedAsset={resolvePromotedAsset(projectAssets, index.cwd, asset.manifest?.promotedTo)}
-              onPromoted={(item) => openSubject(buildSubjects(projectAssets, verdicts)
+              promotedAsset={resolvePromotedAsset(visualProjectAssets, index.cwd, asset.manifest?.promotedTo)}
+              onPromoted={(item) => openSubject(buildSubjects(visualProjectAssets, verdicts)
                 .find((card) => card.takes.some((take) => assetKey(take) === assetKey(item))) ?? { title: item.name, takes: [item] }, item)}
               annotations={annotations} selectedId={selectedId} onSelect={selectAnnotation} onAdd={addAnnotation} onImageLoad={setImage}
               overlay={stageOverlay && ((image, transform) => stageOverlay(asset, image, transform))} />
@@ -916,6 +1026,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
           </aside>}
         </div>
       </>}
+      {cwd && audio.length > 0 && <AudioDock key={cwd} cwd={cwd} tracks={audio} />}
     </main>
   );
 }

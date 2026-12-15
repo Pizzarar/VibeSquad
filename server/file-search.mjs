@@ -21,7 +21,7 @@ export const SEARCH_MAX_MATCHES = 500;
 export const SEARCH_MAX_LINE = 200;
 export const SEARCH_TIMEOUT_MS = 10_000;
 export const FILES_MAX = 20_000;
-export const isMediaPath = (path) => /\.(png|jpe?g|gif|webp|svg|bmp|ico|mp3|wav|ogg|m4a|mp4|webm|mov)$/i.test(path);
+export const isMediaPath = (path) => /\.(png|jpe?g|gif|webp|svg|bmp|ico|mp3|wav|ogg|m4a|flac|aac|mp4|webm|mov)$/i.test(path);
 const FILES_TTL_MS = 30_000;
 const SKIP_DIRS = new Set([".git", "node_modules", ".worktrees", "dist", "build", "target", ".next", ".venv", "__pycache__"]);
 
@@ -371,7 +371,7 @@ export const FS_READ_MAX = 25 * 1024 * 1024;
 const FS_MIME = {
   png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml",
   ico: "image/x-icon", bmp: "image/bmp", pdf: "application/pdf", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg",
-  m4a: "audio/mp4", mov: "video/quicktime", mp4: "video/mp4", webm: "video/webm", json: "application/json", html: "text/html", md: "text/markdown",
+  m4a: "audio/mp4", flac: "audio/flac", aac: "audio/aac", mov: "video/quicktime", mp4: "video/mp4", webm: "video/webm", json: "application/json", html: "text/html", md: "text/markdown",
 };
 export const fsMime = (p) => FS_MIME[(p.split(".").pop() ?? "").toLowerCase()] ?? "application/octet-stream";
 

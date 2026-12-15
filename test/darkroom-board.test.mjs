@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  addMissingSlot, assetStatus, buildSubjects, filterSubjects, loadMissingSlots, mergeMissingSlots, parseMissingSlots,
+  addMissingSlot, assetStatus, buildSubjects, filterAudioTracks, filterSubjects, loadMissingSlots, mergeMissingSlots, parseMissingSlots,
   otherPrunableTakes, removeMissingSlot, saveMissingSlots, subjectTitle, switchTake, takeLabel, unresolvedSlots,
 } from "../src/darkroomBoard.ts";
-import { assetKey, indexGeneratedMedia, indexMedia } from "../src/darkroomLogic.ts";
+import { assetKey, formatAudioTime, indexGeneratedMedia, indexMedia, partitionDarkroomAudio } from "../src/darkroomLogic.ts";
 
 const project = (path) => indexMedia([path])[0];
 const generated = (name, manifest = {}) => indexGeneratedMedia([{
@@ -124,4 +124,26 @@ test("prune candidates exclude the selected, project, pinned and pruned takes", 
     generated("boss_r5.png", { pruned: true }), generated("boss_r6.png", { pinned: true }),
     generated("boss_r7.png", { source: "repo-scratch" })];
   assert.deepEqual(otherPrunableTakes(takes, assetKey(selected)), [losing, scratch]);
+});
+
+test("separates playable audio from visual subjects and ignores pruned audio", () => {
+  const items = indexMedia(["art/Frame.png", "art/Frame.mp3", "art/Short.wav", "art/Loop.OGG",
+    "art/Switch.m4a", "art/Fade.flac", "art/Intro.aac", "art/Scene.webm"]);
+  const metadataAudio = generated("unexpected.png", { mediaKind: "audio" });
+  const prunedAudio = generated("deleted.mp3", { pruned: true });
+  const { visual, audio } = partitionDarkroomAudio([...items, metadataAudio, prunedAudio]);
+  assert.deepEqual(buildSubjects(visual).map(({ title }) => title), ["Frame", "Scene"]);
+  assert.deepEqual(audio.map(({ name }) => name),
+    ["Fade.flac", "Frame.mp3", "Intro.aac", "Loop.OGG", "Short.wav", "Switch.m4a", "unexpected.png"]);
+  assert.equal(partitionDarkroomAudio([{ ...visual[0], mediaKind: "audio" }]).audio.length, 1);
+});
+
+test("searches audio by display title, path, and source, and formats playback time", () => {
+  const tracks = [project("art/quiet_night.wav"), generated("dock-music.ogg")];
+  assert.deepEqual(filterAudioTracks(tracks, " Quiet Night "), [tracks[0]]);
+  assert.deepEqual(filterAudioTracks(tracks, "D4/dock-music"), [tracks[1]]);
+  assert.deepEqual(filterAudioTracks(tracks, "generated"), [tracks[1]]);
+  assert.deepEqual(filterAudioTracks(tracks, "missing"), []);
+  assert.deepEqual([NaN, Infinity, -2, 0, 9.9, 60, 100].map(formatAudioTime),
+    ["0:00", "0:00", "0:00", "0:00", "0:09", "1:00", "1:40"]);
 });
