@@ -1640,6 +1640,59 @@ html[data-vibe="boring"] .boring-main { container: boring-main / inline-size; }
   html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .project-tabs .boring-switch-pill { padding-inline: 4px; }
   html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-topbar-actions .boring-switch-pill { padding-inline: 5px; }
 }
+/* B20b: compact the topbar when the main pane narrows. */
+html[data-vibe="boring"] .boring-topbar .boring-action-icon { display: none; }
+html[data-vibe="boring"] .boring-topbar-actions .boring-shell-trigger { white-space: nowrap; }
+html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-switcher { min-width: max-content; }
+html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-title { font-size: var(--t-body); }
+@container boring-main (max-width: 1140px) {
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) { gap: 4px; padding-inline: 6px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-actions { gap: 3px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-actions .boring-switch-pill { padding-inline: 4px; font-size: var(--t-caption); }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-lead { gap: 4px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-title { font-size: var(--t-caption); }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-crumb-btn,
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-crumb-cur { padding-inline: 2px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-crumb-sep { padding-inline: 1px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-switcher {
+    align-self: center;
+    padding: 0;
+    gap: 2px;
+  }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-switcher > button {
+    padding-inline: 4px;
+    font-size: var(--t-caption);
+    gap: 3px;
+  }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .project-tabs { gap: 2px; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .project-tabs .boring-switch-pill {
+    padding-inline: 2px;
+    font-size: var(--t-caption);
+  }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-lead-status,
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-action-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-split-text .boring-action-label {
+    position: static;
+    display: inline-block;
+    width: 0;
+    height: 0;
+  }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-split-space { padding-inline-start: 0; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-action-icon { display: inline; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-kbd { margin: 0; }
+  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-direction-chip {
+    max-width: 72px;
+    padding-inline: 6px;
+    gap: 3px;
+  }
+}
+
 /* B18a/c visual (@bor) */
 html[data-vibe="boring"] .boring-project-tree { padding-bottom: 24px; -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%); mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%); }
 html[data-vibe="boring"] .boring-sidebar-footer { border-top: 1px solid var(--border); background: var(--surface-0); }
@@ -1818,10 +1871,6 @@ html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-crum
 }
 
 /* B20b: shell overlays. */
-html[data-vibe="boring"] .boring-topbar .boring-action-icon { display: none; }
-html[data-vibe="boring"] .boring-topbar-actions .boring-shell-trigger { white-space: nowrap; }
-html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-switcher { min-width: max-content; }
-html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-title { font-size: var(--t-body); }
 html[data-vibe="boring"] .boring-return-overlay {
   position: fixed;
   inset: 0;
@@ -1861,50 +1910,6 @@ html[data-vibe="boring"] .boring-return-toolbar .boring-switch-pill {
   background: var(--surface-2);
 }
 html[data-vibe="boring"] .boring-return-toolbar .boring-switch-pill:hover { background: var(--surface-3); }
-html[data-vibe="boring"] .boring-app { container: boring-shell / inline-size; }
-@container boring-shell (max-width: 1360px) {
-  html[data-vibe="boring"] .boring-sidebar:has(~ .boring-main .boring-shell-trigger) {
-    flex-basis: 220px;
-    width: 220px;
-  }
-}
-@container boring-main (max-width: 1140px) {
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) { gap: 4px; padding-inline: 8px; }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-actions { gap: 3px; }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-actions .boring-switch-pill { padding-inline: 4px; font-size: var(--t-caption); }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-lead { gap: 4px; }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-title { font-size: var(--t-caption); }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-switcher {
-    align-self: center;
-    padding: 0;
-    gap: 2px;
-  }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-switcher > button,
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .project-tabs .boring-switch-pill {
-    padding-inline: 4px;
-    font-size: var(--t-caption);
-    gap: 3px;
-  }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-lead-status,
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-action-label {
-    position: absolute;
-    width: 1px;
-    height: 1px;
-    overflow: hidden;
-    clip-path: inset(50%);
-  }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-split-text .boring-action-label {
-    position: static;
-    display: inline-block;
-    width: 0;
-    height: 0;
-  }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-split-space { padding-inline-start: 0; }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-action-icon { display: inline; }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-kbd { margin: 0; }
-  html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-direction-chip { max-width: 72px; }
-}
-
 /* === @desk D4: Decision Desk (docs/PLAN_DESK_DECISION_DESK.md) === */
 html[data-vibe="boring"] .boring-decision-nav {
   display: flex;
