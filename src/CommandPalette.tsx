@@ -936,7 +936,8 @@ export function CommandPaletteHost(props: {
   const items = useMemo<PaletteItem[]>(() => {
     // E2 (bug-1206e): only the open palette lists items; building them for ~1200 agents on every roster event while closed cost
     // 40-80 ms/s of main thread (docs/lanes/bug-chaser/perf-1206e.md).
-    if (!paletteOpen || bound) return [];
+    if (!paletteOpen) return [];
+    if (bound) return [];
     const act = (id: string, label: string): PaletteItem => {
       const keys = bindingLabel(bindings, id);
       return { id: `action:${id}`, kind: "action", label: keys ? `${label} (${keys})` : label, hint: "" };
@@ -1265,7 +1266,7 @@ export function CommandPaletteHost(props: {
                   }
                   if (e.key === "ArrowDown") {
                     e.preventDefault();
-                    setSel((s) => Math.max(0, Math.min(win.count - 1, s + 1)));
+                    if (win.count > 0) setSel((s) => Math.min(win.count - 1, s + 1));
                   } else if (e.key === "ArrowUp") {
                     e.preventDefault();
                     setSel((s) => Math.max(0, s - 1));
