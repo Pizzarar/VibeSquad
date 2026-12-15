@@ -1418,7 +1418,7 @@ export function BoringApp({ views, folders = [], directionMenu, view, onSelectSq
                 </span>
               ))}
             </nav>
-            {view && (mode === "project" || mode === "chat") && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
+            {view && mode !== "decisions" && mode !== "usage" && mode !== "return" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
           </div>
           {mode === "chat" && inLane && (
             <div className="boring-topbar-switcher">
@@ -1481,12 +1481,12 @@ export function BoringApp({ views, folders = [], directionMenu, view, onSelectSq
         {!opening && returnView && (
           <div className="boring-dashboard-wrap">
             <BoringReturnView key={ownerName} owner={ownerName} projectIds={allViews.map(item => item.team.id)}
-              onOpenDecide={(id) => { setDecisionProject(id); setMode("decisions"); }} />
+              onOpenDecide={(id) => { setDecisionProject(id); setMode("decisions"); }} onOpenProject={openProject} />
           </div>
         )}
         {!opening && mode === "decisions" && (
           <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
-            <BoringDecisionDesk key={decisionProject ?? ""} initialProject={decisionProject} views={allViews} folders={folders} now={now} onOpenAgent={openAgentIn} onOpenProject={(id) => { onSelectSquad(id); setMode("project"); }} />
+            <BoringDecisionDesk views={allViews} folders={folders} key={decisionProject ?? ""} initialProject={decisionProject} now={now} onOpenAgent={openAgentIn} onOpenProject={(id) => { onSelectSquad(id); setMode("project"); }} />
           </div>
         )}
         {!opening && mode === "usage" && (

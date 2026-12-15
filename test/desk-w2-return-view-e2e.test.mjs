@@ -25,9 +25,9 @@ const projects = [
     ] }],
   },
   {
-    projectId: "garden", name: "Garden", status,
+    projectId: "garden", name: "Garden", status: { ...status, budgetTracked: true },
     playable: [{ kind: "storybook", label: "Storybook", href: "/?sb=garden" }],
-    decisions: { openCount: 1, recentCount: 0 },
+    decisions: { openCount: 0, recentCount: 0 },
     changes: [],
   },
 ];
@@ -74,9 +74,20 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
       await page.waitForURL("**/?view=return");
       const studio = page.getByRole("article", { name: "Studio" });
-      await studio.getByRole("link", { name: "Level preview" }).waitFor();
-      assert.equal(await studio.getByRole("link", { name: "Level preview" }).getAttribute("href"), "https://example.org/level");
-      assert.equal(await page.getByRole("link", { name: "Storybook" }).getAttribute("href"), "/?sb=garden");
+      const preview = studio.getByRole("link", { name: "Level preview" });
+      await preview.waitFor();
+      assert.equal(await preview.getAttribute("href"), "https://example.org/level");
+      assert.equal(await preview.getAttribute("target"), "_blank");
+      assert.equal(await preview.getAttribute("rel"), "noopener noreferrer");
+      assert.equal(await preview.getAttribute("title"), "pv_preview1");
+      await studio.getByText("Ready", { exact: true }).waitFor();
+      await studio.getByText("1 new decision since last visit").waitFor();
+      await studio.getByRole("heading", { name: "Level Preview", exact: true }).waitFor();
+      const garden = page.getByRole("article", { name: "Garden" });
+      const storybook = garden.getByRole("link", { name: "Storybook" });
+      assert.equal(await storybook.getAttribute("href"), "/?sb=garden");
+      assert.equal(await storybook.getAttribute("target"), null);
+      assert.equal(await garden.locator("footer").count(), 0);
       await studio.getByText("Blocked · 1").waitFor();
       await studio.getByText("Held", { exact: true }).waitFor();
       await page.screenshot({ path: join(screenshotDir, `w2-${theme}.png`), animations: "disabled" });
@@ -96,6 +107,10 @@ for (const theme of ["dark", "light"]) {
       assert.deepEqual(requests.slice(1).sort((a, b) => a.project.localeCompare(b.project)), [
         { project: "garden", since: generatedAt }, { project: "studio", since: generatedAt },
       ]);
+
+      await garden.getByRole("button", { name: "Garden", exact: true }).click();
+      await page.getByTestId("boring-project-view").waitFor();
+      await page.waitForURL(url => url.searchParams.get("team") === "garden");
     });
   });
 }
