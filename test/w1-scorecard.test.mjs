@@ -19,13 +19,13 @@ test('deduplicates normalized plan paths per lane and matches lifecycle evidence
     window,
     logs: [
       handoff(-1, { plan: 'docs/PLAN_OLD.md' }),
-      handoff(0, { plan: undefined, text: 'Approved docs/PLAN_SAMPLE.md', branch: 'sample-v1' }),
+      handoff(0, { plan: undefined, text: 'buddy -> lead docs/PLAN_SAMPLE.md', branch: 'sample-v1' }),
       handoff(1, { plan: undefined, text: 'plan=./docs\\drafts\\..\\PLAN_SAMPLE.md' }),
       handoff(2, { lane: 'other' }),
       handoff(3, { plan: 'roadmap/second.md' }),
       handoff(2880, { plan: 'docs/PLAN_LATE.md' }),
       row(4, { type: 'done', plan, text: 'FAIL; previous PASS was superseded' }),
-      row(5, { type: 'decision', lane: 'hub', text: 'Pushed @other sample-v1' }),
+      row(5, { type: 'decision', lane: 'hub', text: 'Pushed @untracked sample-v1' }),
       row(6, { type: 'done', branch: 'sample-v1', text: 'PASS abcdef12' }),
       row(7, { type: 'decision', lane: 'hub', text: 'Pushed @tk refs/heads/sample-v1' }),
       row(8, { type: 'done', plan: 'roadmap/second.md', pass: true }),
@@ -134,4 +134,52 @@ test('allows W2 to identify an avoidable approval without counting the same inpu
   });
   assert.equal(report.plans[0].rescues[0].kind, 'avoidable-needs-you');
   assert.equal(report.plans[0].steeringCount, 0);
+});
+
+test('attributes each overlapping owner input once and honors explicit plan mentions', () => {
+  const second = 'docs/PLAN_SECOND.md';
+  const report = computeW1Scorecard({
+    window,
+    logs: [handoff(0), handoff(1, { plan: second }), handoff(4)],
+    inputs: [
+      owner(2, 'misunderstood', 'correction', 'confrence jsut keeps expand lmao i scroll forever'),
+      owner(3, 'presentation', 'clarify', 'Clarify docs/PLAN_SAMPLE.md'),
+      owner(5, 'presentation', 'clarify', 'Where is the second option?'),
+    ],
+  });
+  assert.deepEqual(report.plans.map(({ rescues }) => rescues.map(({ ts }) => ts)), [[at(3), at(5)], [at(2)]]);
+  assert.equal(report.rescuesPerAcceptedPlan.total, 3);
+});
+
+test('ignores lead transfers and resolves Hub pushes within the latest lane handoff', () => {
+  const second = 'docs/PLAN_SECOND.md';
+  const report = computeW1Scorecard({
+    window,
+    logs: [
+      handoff(0, { branch: 'sample-v1' }),
+      handoff(1, { plan: 'docs/PLAN_V03_STABILIZE.md', text: 'lead rn-abcdef -> rn-fedcba (ord1 -> ord2)' }),
+      row(2, { type: 'decision', lane: 'hub', text: 'Pushed @tk unit-a aabbccd to origin/master' }),
+      handoff(3, { plan: second }),
+      row(4, { type: 'done', text: 'PASS: unrelated worker task' }),
+      row(5, { type: 'decision', text: 'Merged sample-v1 as aabbccd' }),
+      row(6, { type: 'decision', text: 'Lead4 PASS PLAN_SECOND (suite green).' }),
+      row(7, { type: 'decision', lane: 'hub', text: 'Pushed @tk unit-b bbccddee to origin/master' }),
+      row(8, { type: 'decision', lane: 'hub', text: 'Pushed @tk sample-v1 to origin/master' }),
+    ],
+    resolveLane: (_, value) => value === 'tk' ? lane : value,
+  });
+  assert.deepEqual(report.plans.map((p) => [p.plan, p.doneAt, p.pushedAt]), [
+    [plan, at(5), at(2)], [second, at(6), at(7)],
+  ]);
+});
+
+test('counts deduplicated boot-size log records directly', () => {
+  const metric = (offset, text) => row(offset, { type: 'metric', text: 'boot-size ' + text });
+  const worker = metric(0, 'role=worker chars=32001');
+  const report = computeW1Scorecard({
+    window,
+    logs: [worker, { ...worker, squad: 'mirror' }, metric(1, 'role=worker chars=30000 total=36000 estTok=8001'),
+      metric(2, 'role=lead chars=45000'), metric(2880, 'role=worker chars=40000')],
+  });
+  assert.deepEqual(report.briefGuard, { over8k: 2, perDay: 1, target: 0 });
 });

@@ -213,7 +213,7 @@ export function audit({ dir, since, until }) {
 // owner:true), so they are told apart by prefix. Keep this list in one place.
 export const SYSTEM_PREFIXES = [
   /^You are idle with open work:/, /^restart-done:/i, /^Report to Overlord \(rn-/, /^Restart request rr-/,
-  /^\[Decision Desk\]/, /^Watch w-[0-9a-f]+ (?:complete|finished|stall)\b/,
+  /^\[Decision Desk\]/, /^\[Owner playtest\b/i, /^Watch w-[0-9a-f]+ (?:complete|finished|stall)\b/,
   /^Verdicts \(read in code from each agent's own /, /^Lane \S+ went idle again on /,
   /^New team log event/, /^Idea sent over/, /^Report to ★/, /^Context check:/, /^Your Art Director/,
   /^Wrap up:/, /^Your reply (was|got) (cut|truncated)/, /^Reply truncated/, /^\(Resend/, /^restart complete/i,

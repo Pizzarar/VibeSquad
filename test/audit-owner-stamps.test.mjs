@@ -176,6 +176,16 @@ test('relayBucket separates owner-marked from unmarked and drops system notices'
   assert.deepEqual([r.strict, r.unmarkedUpperBound, r.systemOrForwardedExcluded], [1, 1, 1]);
 });
 
+test('filters synthetic owner playtest replies even when marked as owner input', () => {
+  const text = '[Owner playtest · card:idea-1440] pto-reply-28763';
+  assert.equal(isSystemNotice(text), true);
+  assert.equal(isSystemNotice(text.toUpperCase()), true);
+  assert.equal(isSystemNotice('[Owner playtesting] real text'), false);
+  const report = relayBucket([run({ id: 'b', role: 'brainstorm', inputs: [{ ts: 1, text, owner: true }] })]);
+  assert.equal(report.systemOrForwardedExcluded, 1);
+  assert.equal(report.strict, 0);
+});
+
 test('relayBucket excludes decision-card approvals but keeps real pasted reports strict (@per idea-1174)', () => {
   const approval = 'Approved: Push 65b41bb6 and fold into the main branch. Go ahead.';
   const report = 'Bug2: PLAN_PIN_BRIEF_HOME PASS. B1+B2 116d2dc, merged';

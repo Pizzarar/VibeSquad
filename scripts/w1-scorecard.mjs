@@ -7,7 +7,7 @@ import {
 } from './audit-trust.mjs';
 import { isDecisionApproval, isSystemNotice, REPORT_EVIDENCE } from './audit-owner-stamps.mjs';
 import { createCommsLabeler, labelComms, summarizeLabels } from './comms-labeler.mjs';
-import { readBootSizeEvents, readLaneCodes, readUsageLedger, stallResolutions } from '../server/providers-catalog.mjs';
+import { readLaneCodes, readUsageLedger } from '../server/providers-catalog.mjs';
 
 const MINUTE = 60_000;
 const DAY = 1440 * MINUTE;
@@ -42,7 +42,7 @@ function planPaths(entry) {
   const text = [entry.text, ...(entry.refs ?? [])].filter(Boolean).join(' ');
   const paths = [
     entry.plan,
-    ...[...text.matchAll(/\bplan=(?:["`']([^"`']+)["`']|([^\s,;)`]+))/gi)].map((match) => match[1] ?? match[2]),
+    ...[...text.matchAll(PLAN_FIELD)].map((match) => match[1] ?? match[2]),
     ...(text.match(PLAN_PATH) ?? []),
   ];
   return new Set(paths.filter((value) => typeof value === 'string').map(normalizePlan).filter(Boolean));
@@ -59,56 +59,147 @@ function branchNames(entry) {
     .filter(Boolean).map(normalizeBranch);
 }
 
-function matchesPlan(entry, plan, branches) {
-  const paths = planPaths(entry);
-  if (paths.size) return paths.has(plan);
-  const words = new Set((references(entry).match(/[\w./-]+/g) ?? []).map(normalizeBranch));
-  return branchNames(entry).some((branch) => branches.has(branch)) || [...branches].some((branch) => words.has(branch));
-}
-
-const LIFECYCLE_TYPES = new Set(['handoff', 'done', 'blocker', 'needs-you', 'decision']);
-const isPass = (entry) => entry.type === 'done' && entry.pass !== false &&
-  (entry.pass === true || (/\bPASS\b/i.test(entry.text ?? '') && !/\bFAIL\b/i.test(entry.text ?? '')));
-const isPush = (entry) => entry.type === 'decision' && /^Pushed\b/i.test(entry.text ?? '') &&
-  ['hub', entry.squad].includes(entry.lane);
+const LEAD_TRANSFER = /^lead rn-[0-9a-f]+ -> rn-[0-9a-f]+/i;
+const PLAN_FIELD = /\bplan=(?:["`']([^"`']+)["`']|([^\s,;)`]+))/gi;
+const LIFECYCLE_TYPES = new Set(['done', 'blocker', 'needs-you', 'decision']);
+const isFailed = (entry) => entry.pass === false || /\bFAIL\b/i.test(entry.text ?? '');
+const isPass = (entry) => entry.type === 'done' && !isFailed(entry) &&
+  (entry.pass === true || /\bPASS\b/i.test(entry.text ?? ''));
+const isComplete = (entry, record) => {
+  if (isPass(entry)) return true;
+  if (isFailed(entry) || !['decision', 'done'].includes(entry.type)) return false;
+  const text = (entry.text ?? '').replace(/^\(auto\)\s*/i, '');
+  // Leads log both verdict-first ("Bug15 PASS PLAN_…") and subject-first verdicts.
+  const verdictSubject = /^(?:\S+\s+)?PASS\s+([\w./-]+)/i.exec(text)?.[1] ??
+    /^([\w./-]+)\s+(?:PASS|merged|completed?)\b/i.exec(text)?.[1];
+  return Boolean(verdictSubject && matchingPlan({ text: verdictSubject }, [record])) ||
+    /^(?:PASS|Merged)\b/i.test(text) ||
+    (entry.type === 'done' && /\b(?:merged|completed?)\b/i.test(text)) ||
+    /\b(?:plan|phase \d+|P\d+)(?: [\w-]+)? (?:complete|completed|PASS)\b/i.test(text);
+};
 const shas = (entry) => (references(entry).match(/\b[0-9a-f]{7,40}\b/gi) ?? []).map((sha) => sha.toLowerCase());
 
+function matchingPlan(entry, plans) {
+  const paths = new Set([...planPaths(entry)].map((plan) => plan.toLowerCase()));
+  if (paths.size) return plans.find(({ plan }) => paths.has(plan.toLowerCase()));
+  const words = new Set((references(entry).match(/[\w./-]+/g) ?? [])
+    .map((word) => normalizeBranch(word.replace(/\.+$/, ''))));
+  for (const branch of branchNames(entry)) words.add(branch);
+  const slugs = new Set([...words].map((word) => word.toLowerCase().replaceAll('-', '_')));
+  return plans.find(({ plan, branches }) => slugs.has(path.basename(plan).replace(/\.md$/i, '').toLowerCase().replaceAll('-', '_')) ||
+    [...(branches ?? [])].some((branch) => words.has(branch)));
+}
+
+function handoffPlan(entry) {
+  if (entry.type !== 'handoff' || !entry.lane || LEAD_TRANSFER.test(entry.text ?? '')) return null;
+  if (entry.plan) return normalizePlan(entry.plan);
+  const field = [...references(entry).matchAll(PLAN_FIELD)][0];
+  if (field) return normalizePlan(field[1] ?? field[2]);
+  if (/^buddy -> lead\b/i.test(entry.text ?? '')) return planPaths(entry).values().next().value;
+  return null;
+}
+
+function hubPush(entry, resolveLane) {
+  if (entry.type !== 'decision' || !['hub', entry.squad].includes(entry.lane)) return null;
+  const text = (entry.text ?? '').replace(/^\(auto\)\s*/i, '');
+  const match = /^(?:Pushed|Merged and pushed)\b(?:\s+@([\w-]+))?/i.exec(text) ??
+    (/ to origin\/(?:master|main)\b/i.test(text) ? /^Merged\s+@([\w-]+)/i.exec(text) : null);
+  if (!match) return null;
+  return { lane: match[1] ? resolveLane(entry.squad, match[1]) : null };
+}
+
 function planLifecycle(logs, { since, until }, resolveLane) {
-  const laneLogs = groupBy(logs, laneKey);
-  const pushes = groupBy(logs.filter(isPush), (entry) => entry.squad);
   const cohort = new Map();
+  const lanes = new Map();
   for (const entry of logs) {
-    if (entry.type !== 'handoff' || !entry.lane || entry.ts < since) continue;
-    // The structured plan field identifies the handoff even when the note cites others.
-    const plan = (entry.plan && normalizePlan(entry.plan)) || planPaths(entry).values().next().value;
-    if (!plan) continue;
-    const key = JSON.stringify([laneKey(entry), plan]);
-    if (!cohort.has(key)) cohort.set(key, { plan, start: entry, branches: new Set() });
-    for (const branch of branchNames(entry)) cohort.get(key).branches.add(branch);
+    if (entry.ts < since) continue;
+    const lane = laneKey(entry);
+    const plan = handoffPlan(entry);
+    if (plan) {
+      const key = JSON.stringify([lane, plan.toLowerCase()]);
+      if (!cohort.has(key)) {
+        cohort.set(key, { plan, squad: entry.squad, lane: entry.lane, handoffAt: entry.ts,
+          doneAt: null, pushedAt: null, lastState: 'handoff', branches: new Set(), hashes: [], handoffs: [] });
+      }
+      const record = cohort.get(key);
+      record.handoffs.push(entry.ts);
+      for (const branch of branchNames(entry)) record.branches.add(branch);
+      const recent = lanes.get(lane) ?? new Set();
+      recent.delete(record);
+      recent.add(record);
+      lanes.set(lane, recent);
+      continue;
+    }
+    if (!LIFECYCLE_TYPES.has(entry.type)) continue;
+    const push = hubPush(entry, resolveLane);
+    if (push) {
+      const candidates = push.lane ? [...(lanes.get(laneKey({ ...entry, lane: push.lane })) ?? [])].reverse() :
+        [...cohort.values()].filter((record) => record.squad === entry.squad).reverse();
+      const paths = planPaths(entry);
+      const hashes = shas(entry);
+      const record = matchingPlan(entry, candidates) || (!paths.size && candidates.find((candidate) =>
+        candidate.hashes.some((hash) => hashes.some((sha) => hash.startsWith(sha) || sha.startsWith(hash))))) ||
+        (push.lane && !paths.size ? candidates[0] : null);
+      if (record) record.pushedAt ??= entry.ts;
+      continue;
+    }
+    const record = matchingPlan(entry, [...(lanes.get(lane) ?? [])].reverse());
+    if (!record) continue;
+    record.lastState = entry.type === 'done' ? 'done without PASS' : entry.type;
+    if (isComplete(entry, record)) {
+      record.doneAt ??= entry.ts;
+      for (const branch of branchNames(entry)) record.branches.add(branch);
+      record.hashes.push(...shas(entry));
+    }
   }
-  return [...cohort.values()].map(({ plan, start, branches }) => {
-    const { squad, lane, ts: handoffAt } = start;
-    const events = (laneLogs.get(laneKey(start)) ?? []).filter((entry) =>
-      entry.ts >= handoffAt && LIFECYCLE_TYPES.has(entry.type) && matchesPlan(entry, plan, branches));
-    const done = events.find(isPass);
-    for (const branch of done ? branchNames(done) : []) branches.add(branch);
-    const hashes = done ? shas(done) : [];
-    const push = pushes.get(squad)?.find((entry) => {
-      if (entry.ts < handoffAt) return false;
-      const lanes = [...entry.text.matchAll(/@([\w-]+)/g)].map(([, code]) => resolveLane(squad, code));
-      if (lanes.length && !lanes.includes(lane)) return false;
-      if (matchesPlan(entry, plan, branches)) return true;
-      return !planPaths(entry).size && shas(entry).some((sha) =>
-        hashes.some((hash) => hash.startsWith(sha) || sha.startsWith(hash)));
-    });
-    const doneAt = done?.ts ?? null;
-    const pushedAt = push?.ts ?? null;
-    const status = push ? 'pushed' : done ? 'done' : 'unfinished';
-    const latest = events.at(-1);
-    const lastState = push ? 'pushed' : done ? 'done PASS' :
-      latest?.type === 'done' ? 'done without PASS' : latest?.type ?? 'handoff';
-    return { plan, squad, lane, handoffAt, doneAt, pushedAt, status, lastState,
+
+  return [...cohort.values()].map(({ branches, hashes, lastState, ...plan }) => {
+    const { handoffAt, doneAt, pushedAt } = plan;
+    const status = pushedAt !== null ? 'pushed' : doneAt !== null ? 'done' : 'unfinished';
+    return { ...plan, status, lastState: status === 'pushed' ? 'pushed' : status === 'done' ? 'done PASS' : lastState,
       ageMs: (pushedAt ?? doneAt ?? until) - handoffAt };
+  });
+}
+
+function attributeInputs(ownerInputs, plans, until) {
+  const lanes = groupBy(plans, laneKey);
+  const assigned = new Map();
+  for (const input of ownerInputs) {
+    const candidates = (lanes.get(laneKey(input)) ?? []).filter((plan) => plan.handoffAt <= input.ts);
+    const active = (plan) => input.ts < (plan.pushedAt ?? plan.doneAt ?? until);
+    candidates.sort((a, b) => b.handoffs.findLast((ts) => ts <= input.ts) - a.handoffs.findLast((ts) => ts <= input.ts) ||
+      b.handoffAt - a.handoffAt);
+    const plan = matchingPlan(input, candidates) ?? (!planPaths(input).size ? candidates.find(active) : null);
+    if (!plan || !active(plan)) continue;
+    if (!assigned.has(plan)) assigned.set(plan, []);
+    assigned.get(plan).push(input);
+  }
+  return assigned;
+}
+
+function stallResolutions(entries, merges = []) {
+  const resolved = groupBy([
+    ...entries.filter((entry) => entry.type === 'decision' || isPass(entry)),
+    ...merges.map((merge) => ({ ...merge, ts: merge.mergedAtMs })),
+  ].sort(byTime), ({ lane }) => lane);
+  const stalls = [];
+  for (const entry of entries) {
+    if (entry.type !== 'blocker' && entry.type !== 'needs-you' && !(entry.type === 'done' && isFailed(entry))) continue;
+    const next = resolved.get(entry.lane)?.find(({ ts }) => ts > entry.ts);
+    if (next) stalls.push({ lane: entry.lane, stalledAt: entry.ts, unblockedAt: next.ts });
+  }
+  return stalls;
+}
+
+function readBootEvents(logs) {
+  const seen = new Set();
+  return logs.flatMap(({ type, text, ts, lane }) => {
+    if (type !== 'metric' || !text?.startsWith('boot-size ')) return [];
+    const key = JSON.stringify([lane, ts, text.slice(0, 60)]);
+    if (seen.has(key)) return [];
+    seen.add(key);
+    const kv = Object.fromEntries([...text.matchAll(/(\w+)=(\S+)/g)].map(([, key, value]) => [key, value]));
+    return [{ ts, kv }];
   });
 }
 
@@ -134,14 +225,14 @@ function countBoots(events, window) {
 
 /** Pure scorecard over normalized trust events, epoch-ms timestamps, and boot metric events. */
 export function computeW1Scorecard({
-  window, logs = [], inputs = [], evidence = [], cards = [], merges = [], bootEvents = [],
+  window, logs = [], inputs = [], evidence = [], cards = [], merges = [], bootEvents = readBootEvents(logs),
   resolveLane = (_squad, lane) => lane.toLowerCase(), classifyAvoidableNeedsYou = () => false,
 }) {
   const canonical = (row) => ({ ...row, lane: resolveLane(row.squad, row.lane ?? '') });
   const orderedLogs = logs.filter((entry) => entry.ts < window.until).map(canonical).sort(byTime);
   const plans = planLifecycle(orderedLogs, window, resolveLane);
   const ownerInputs = inputs.filter((input) => inWindow(input.ts, window)).map(canonical).sort(byTime);
-  const byLane = groupBy(ownerInputs, laneKey);
+  const attributed = attributeInputs(ownerInputs, plans, window.until);
   const reports = groupBy([...evidence, ...orderedLogs.filter((entry) =>
     !isSystemNotice(entry.text ?? '') && (['commit', 'report', 'output', 'done'].includes(entry.type) ||
       (entry.type === 'decision' && REPORT_EVIDENCE.test(entry.text ?? ''))))].map(canonical).sort(byTime), laneKey);
@@ -158,9 +249,7 @@ export function computeW1Scorecard({
     let lastReport = plan.handoffAt;
     plan.rescues = [];
     plan.steeringCount = 0;
-    for (const input of byLane.get(lane) ?? []) {
-      if (input.ts < plan.handoffAt) continue;
-      if (input.ts >= end) break;
+    for (const input of attributed.get(plan) ?? []) {
       while (laneReports[reportIndex]?.ts <= input.ts) {
         lastReport = Math.max(lastReport, laneReports[reportIndex++].ts);
       }
@@ -202,7 +291,7 @@ export function computeW1Scorecard({
     reopenedJudgments: { total: reversals + deskReasks, reversals, deskReasks },
     repeatedClarifications: countClarificationClusters(ownerInputs),
     briefGuard: countBoots(bootEvents, window),
-    plans,
+    plans: plans.map(({ handoffs, ...plan }) => plan),
   };
 }
 
@@ -245,7 +334,6 @@ export async function auditW1Scorecard({
   const scorecard = computeW1Scorecard({
     window, logs, inputs: inputs.map((input, i) => ({ ...input, bucket: labels[i].bucket, sub: labels[i].sub })),
     evidence, cards: decisionCards(logs, until), merges, resolveLane,
-    bootEvents: readBootSizeEvents(home, { since: date(window.since).slice(0, 10), until: date(until - 1).slice(0, 10) }),
   });
   return { ...scorecard, ownerInputs: inputs.length, ...summarizeLabels(labels, Math.ceil((until - window.since) / DAY)) };
 }

@@ -2468,23 +2468,6 @@ function firstAfter(arr, x) {
   return lo;
 }
 
-/** Resolve stalls from chronological log and merge records for one Squad. */
-export function stallResolutions(entries, merges = [], mergeTsByLane = new Map()) {
-  const resolveTsByLane = new Map(); // lane -> ts of `decision` / `done` PASS entries, ascending
-  for (const e of entries) if (e.type === "decision" || (e.type === "done" && /\bPASS\b/i.test(e.text) && !/\bFAIL\b/i.test(e.text))) getOrSet(resolveTsByLane, e.lane, () => []).push(e.ts);
-  for (const m of merges) getOrSet(mergeTsByLane, m.lane, () => []).push(m.mergedAtMs);
-  const resolutions = [];
-  for (const s of entries.filter((e) => e.type === "blocker" || e.type === "needs-you" || isFailDone(e))) {
-    let best = null;
-    const rts = resolveTsByLane.get(s.lane);
-    if (rts) { const i = firstAfter(rts, s.ts); if (i < rts.length) best = rts[i]; }
-    const mts = mergeTsByLane.get(s.lane);
-    if (mts) { const i = firstAfter(mts, s.ts); if (i < mts.length && (best === null || mts[i] < best)) best = mts[i]; }
-    if (best !== null) resolutions.push({ lane: s.lane, stalledAt: s.ts, unblockedAt: best });
-  }
-  return resolutions;
-}
-
 /** Autonomy KPIs for one scope: entries (sorted by ts) and merged units ({ lane, mergedAtMs }) already filtered to the Squad. */
 function* autonomySteps(entries, mergedUnits) {
   const touches = entries.filter((e) => e.type === "needs-you" || e.type === "you" || (e.type === "decision" && XSQUAD_INPUT_RE.test(e.text)));
@@ -2511,8 +2494,20 @@ function* autonomySteps(entries, mergedUnits) {
   yield;
   // stalls + time-to-unblock
   const stalls = entries.filter((e) => e.type === "blocker" || isFailDone(e));
-  const mergeTsByLane = new Map();
-  const unblock = stallResolutions(entries, merges, mergeTsByLane).map((event) => event.unblockedAt - event.stalledAt);
+  const resolveTsByLane = new Map(); // lane -> ts of `decision` / `done` PASS entries, ascending
+  const mergeTsByLane = new Map(); // lane -> mergedAtMs, ascending
+  for (const e of entries) if (e.type === "decision" || (e.type === "done" && /\bPASS\b/i.test(e.text) && !/\bFAIL\b/i.test(e.text))) getOrSet(resolveTsByLane, e.lane, () => []).push(e.ts);
+  for (const m of merges) getOrSet(mergeTsByLane, m.lane, () => []).push(m.mergedAtMs);
+  yield;
+  const unblock = [];
+  for (const s of entries.filter((e) => e.type === "blocker" || e.type === "needs-you" || isFailDone(e))) {
+    let best = null;
+    const rts = resolveTsByLane.get(s.lane);
+    if (rts) { const i = firstAfter(rts, s.ts); if (i < rts.length) best = rts[i]; }
+    const mts = mergeTsByLane.get(s.lane);
+    if (mts) { const i = firstAfter(mts, s.ts); if (i < mts.length && (best === null || mts[i] < best)) best = mts[i]; }
+    if (best !== null) unblock.push(best - s.ts);
+  }
   unblock.sort((a, b) => a - b);
   const handoffsByLane = new Map();
   for (const h of handoffEntries) getOrSet(handoffsByLane, h.lane, () => []).push(h.ts);
@@ -4037,11 +4032,7 @@ export function foldBootSizes(entries) {
 }
 
 export function readBootSizes(home, range = {}) { return drainSync(bootSizesSteps(home, range)); }
-export function readBootSizeEvents(home, range = {}) { return drainSync(bootSizeEventSteps(home, range)); }
-function* bootSizesSteps(home, range) {
-  return foldBootSizes(yield* bootSizeEventSteps(home, range));
-}
-function* bootSizeEventSteps(home, { since, until } = {}) {
+function* bootSizesSteps(home, { since, until } = {}) {
   const dir = home || vibesquadHome();
   if (isForbiddenRealHome(dir)) return [];
   const files = [];
@@ -4061,10 +4052,10 @@ function* bootSizeEventSteps(home, { since, until } = {}) {
       const key = `${e.lane ?? ""}|${t}|${e.text.slice(0, 60)}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      hits.push({ ts: t, lane: typeof e.lane === "string" ? e.lane : "", text: e.text, kv: (e.kv ??= bootKv(e.text)) });
+      hits.push({ lane: typeof e.lane === "string" ? e.lane : "", text: e.text, kv: (e.kv ??= bootKv(e.text)) });
     }
   }
-  return hits;
+  return foldBootSizes(hits);
 }
 
 // heap-stall-1114: GET /usage ran getUsage() synchronously on the server's event loop: ~3 s per request warm, ~19 s for the first
