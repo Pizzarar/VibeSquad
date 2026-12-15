@@ -154,7 +154,7 @@ test("r1: the Main menu has no Move items; the drag cancels on Escape; the chevr
   assert.match(ade, /e\.key === "Escape"[\s\S]{0,60}dragCancel\(\)/);
   assert.match(ade, /releasePointerCapture/);
   assert.match(ade, /const setDragNow = \(d: typeof drag\) => \{ dragRef\.current = d;/, "ref set synchronously so pointerup after Escape commits nothing");
-  assert.match(ade, /\[v\.team\.id\]: !open \}\)\), v\.team\.name/, "Main chevron negates the shown state, not projectIsOpen");
+  assert.match(ade, /\[v\.team\.id\]: !open \}\)\), projectName/, "Main chevron negates the shown state, not projectIsOpen");
   assert.ok(!/className="boring-drag-grip" role=/.test(ade), "pointer-only grip is not a fake button");
   const css = src("boring.css"), block = css.slice(css.indexOf("PLAN_PROJECT_ORDER O2"), css.indexOf("end PLAN_PROJECT_ORDER O2"));
   assert.match(block, /\.boring-main-pin \{ flex: 0 1 auto; min-height: 60px; overflow-y: auto; border: 1px solid var\(--accent\)/, "shrinks + scrolls inside to keep the footer, never below its header");
