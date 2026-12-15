@@ -90,6 +90,7 @@ const NESTED_VERDICT = /^\s*(?:\*\*(PASS|FAIL)\*\*|(PASS|FAIL):)/i;
 function recordedReviewVerdict(entry, text) {
   if (entry.type !== 'done') return null;
   return entryVerdict(entry)?.verdict ?? parseVerdictLine(text)?.verdict ??
+    parseVerdictLine(text.replace(COMPLETION_PREFIX, '$1 '))?.verdict ??
     parseVerdictLine(text.replace(COMPLETION_PREFIX, ''))?.verdict ?? null;
 }
 
@@ -105,11 +106,12 @@ function effectiveVerdict(entry, text) {
 }
 
 function completionVerdict(entry) {
-  const text = (entry.text ?? '').replace(ZERO_FAILURE_COUNT, ' ');
+  const text = entry.text ?? '';
   const verdict = effectiveVerdict(entry, text);
   if (verdict) return verdict;
+  const summary = text.replace(ZERO_FAILURE_COUNT, ' ');
   if (entry.pass === true) return 'PASS';
-  if (entry.pass === false || /\bFAIL\b/i.test(text)) return 'FAIL';
+  if (entry.pass === false || /\bFAIL\b/i.test(summary)) return 'FAIL';
   return /\bPASS\b/i.test(text) ? 'PASS' : null;
 }
 
@@ -514,7 +516,7 @@ const FORMER_OTHER_CAUSES = [
 ];
 
 const TEST_BUILD_FAILURE = /\b(?:tests? failed|failed tests?|[1-9]\d* failing tests?|test failures?|build fail(?:ed|ure)|failed to build|compile error|CI (?:failed|red))\b/i;
-const REVIEW_WAIT = /\b(?:(?:waiting (?:on|for)|awaiting|blocked (?:on|by)) (?:an? |the )?(?:cross[- ]family |UX )?(?:review(?:er)?|(?:review )?verdict))\b|^(?:FAIL:\s*)?(?:review|review verdict) (?:is )?pending\b/i;
+const REVIEW_WAIT = /\b(?:waiting (?:on|for)|awaiting|blocked (?:on|by)) (?:an? |the )?(?:cross[- ]family |UX )?(?:(?:re[- ]?)?review(?:er)?|(?:review )?verdict)\b|\b(?:re[- ]?)?review(?: verdict)? (?:is )?pending\b/i;
 const REVIEW_REPORT = /^\s*[*_`]*FAIL\b[^.;\n]{0,80}\b(?:UX (?:(?:re[- ]?)?review|verdict|R\d+)|(?:security|sec|code) review|review findings)\b/i;
 const REVIEW_FINDINGS = /\b(?:[1-9]\d* (?:critical|high|major|medium|minor|low|findings?)|[CHM]\d+\b|fails?)\b|\b(?:blockers?|findings?):/i;
 

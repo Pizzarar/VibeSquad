@@ -44,17 +44,17 @@ The run read Haiku labels from `<VIBESQUAD_HOME>/trust/labels.jsonl` and `<VIBES
 
 ### December 15 follow-up
 
-The live rerun for December 1 onward reported **112 open Desk questions**, with a median age of **9.53 d** and a p90 age of **10.9 d**. The open count and ages come from the Decision Desk snapshot at the end of the report window. Decide clearance reported **too few (n=1)**.
+The live rerun for December 1 onward reported **112 open Desk questions**, with a median age of **9.54 d** and a p90 age of **10.9 d**. The open count and ages come from the Decision Desk snapshot at the end of the report window. Decide clearance reported **too few (n=1)**.
 
-The stall cohort contains logged blockers and failed completions. Earlier stall counts were inflated by PASS reports containing failure language such as “0 fail.” The completion filter now uses the effective verdict when present and ignores zero-failure counts. An explicit review verdict takes precedence over a digest status prefix.
+The stall cohort contains logged blockers and failed completions. Earlier stall counts were inflated by PASS reports containing failure language such as “0 fail.” The completion filter reads the effective verdict before discarding zero-failure counts from the fallback text check. A FAIL verdict counts even when its first severity count is zero. An explicit review verdict takes precedence over a digest status prefix.
 
-Review waits require wording that identifies review as pending work. Specific causes such as test or build failure and owner approval take precedence over review-wait wording. The review-failed bucket covers completed FAIL verdicts and historical review summaries that report findings. The partial-handoff bucket includes explicit reports of unfinished or partly completed work. The scorecard also shows up to five redacted excerpts from the residual classification cohort.
+A blocker or failed completion that reports “review pending” or “awaiting re-review” counts as a review wait when no more specific cause applies. A PASS completion that notes pending review is a normal handoff and stays outside the stall cohort. Specific causes such as test or build failure and owner approval take precedence over review-wait wording. The review-failed bucket covers completed FAIL verdicts and historical review summaries that report findings. The partial-handoff bucket includes explicit reports of unfinished or partly completed work. The scorecard also shows up to five redacted excerpts from the residual classification cohort.
 
 ~~~text
-Stalls by cause: quota 20, restart/drain 5, quiet-hours 0, owner-wait 12, crash/no-report 11, missing-context 0, review-waits 0, review-failed 395, unverified-report 50, soft/context-limit 84, interrupted 38, partial-handoff 46, test/build-failure 7, other 143
+Stalls by cause: quota 20, restart/drain 5, quiet-hours 0, owner-wait 12, crash/no-report 11, missing-context 0, review-waits 3, review-failed 398, unverified-report 50, soft/context-limit 84, interrupted 38, partial-handoff 46, test/build-failure 7, other 142
 ~~~
 
-Manual validation used 20 rows per bucket, selected by sorting stable row hashes in each of the three largest buckets. Rows had to belong to the stall cohort and match the cause to count as correct.
+Manual validation on the prior rerun used 20 rows per bucket, selected by sorting stable row hashes in each of the three largest buckets. Rows had to belong to the stall cohort and match the cause to count as correct.
 
 | Bucket | Correct | What the sample showed |
 | --- | ---: | --- |
