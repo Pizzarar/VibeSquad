@@ -4,8 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { logItemId } from '../server/decisions.mjs';
+import { COMMS_PROMPT_VERSION } from '../scripts/comms-labeler.mjs';
 import {
-  auditTrust, countClarificationClusters, countDeskReasks, formatTrustReport, parseTrustArgs,
+  auditPreferences, auditTrust, countClarificationClusters, countDeskReasks, formatTrustReport, parseTrustArgs,
   summarizeTimings,
 } from '../scripts/audit-trust.mjs';
 
@@ -16,7 +17,7 @@ const plan = 'docs/PLAN_TEST.md';
 const when = (m) => T + m * minute;
 
 function fixture(t) {
-  const root = path.join(os.homedir(), '.cache', 'vs-test-tmp');
+  const root = path.join(os.homedir(), '.cache', 'vs-test-tmp', 'per-trust-t4');
   fs.mkdirSync(root, { recursive: true });
   const home = fs.mkdtempSync(path.join(root, 'audit-trust-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -37,6 +38,48 @@ const input = (m, text, fields) => ({ ts: when(m), type: 'input', text, owner: t
 const output = (m, text, fields) => ({ ts: when(m), type: 'output', text, ...fields });
 const log = (m, type, text, fields) => ({
   ts: new Date(when(m)).toISOString(), agent: 'agent-a', lane: 'lane-a', type, text, ...fields,
+});
+
+test('mines current cached owner labels and requires two distinct private excerpts', async (t) => {
+  const { home, run, lines } = fixture(t);
+  const start = 23 * 1440;
+  const entries = [
+    input(start - 1, 'what does this mean?', { seq: 1 }),
+    input(start, 'what do you mean, Quincy? /private/notes.note', { seq: 2 }),
+    input(start + 1, 'which card did you mean? q@example.org', { seq: 3 }),
+    input(start + 2, 'What do you mean?', { seq: 4 }),
+    input(start + 3, 'what other options are available?', { seq: 5 }),
+    input(start + 4, 'make it shorter please', { seq: 6 }),
+    input(start + 5, 'show the options please', { seq: 7 }),
+    input(start + 6, 'can you give me the options?', { seq: 8 }),
+    input(start + 7, 'plain words please', { seq: 9 }),
+    input(start + 8, 'make it shorter', { seq: 10, owner: false }),
+  ];
+  run('prefs-run', 'prefs-lane', entries);
+  const label = (seq, sub, bucket = 'presentation', promptVersion = COMMS_PROMPT_VERSION) => ({
+    agentId: 'prefs-run', seq, model: 'claude-haiku-5-5', promptVersion,
+    label: { bucket, sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
+  });
+  lines('trust/labels.jsonl', [
+    label(1, 'clarify'), label(2, 'clarify'), label(3, 'clarify'), label(4, 'clarify'),
+    label(5, 'more-options', 'perspective'), label(6, 'reformat'), label(7, 'missing-options'),
+    label(8, 'missing-options', 'presentation', COMMS_PROMPT_VERSION - 1), label(10, 'reformat'),
+  ]);
+  const cache = path.join(home, 'trust/labels.jsonl');
+  const before = fs.readFileSync(cache, 'utf8');
+  assert.deepEqual(await auditPreferences({ home, now: when(start + 10) }), {
+    cachedInputs: 6,
+    candidates: [{
+      signal: 'clarify', title: 'Lead with a direct explanation', evidenceCount: 3,
+      snippets: ['what do you mean, [redacted]? [redacted]', 'which card did you mean? [redacted]'],
+    }],
+  });
+  assert.equal(fs.readFileSync(cache, 'utf8'), before);
+  assert.deepEqual(parseTrustArgs(['--prefs', '--json'], when(start + 10)), {
+    options: { since: when(start), now: when(start + 10) }, prefs: true, json: true,
+  });
+  assert.throws(() => parseTrustArgs(['--prefs', '--backfill']), /cache-only/);
+  assert.throws(() => parseTrustArgs(['--prefs', '--eval-fixture']), /cache-only/);
 });
 const stat = (n, medianMs, p90Ms = medianMs) => ({ n, medianMs, p90Ms });
 

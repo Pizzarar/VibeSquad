@@ -17,6 +17,7 @@ const MINUTE = 60_000;
 // The runner started marking authenticated owner inputs at this point.
 const OWNER_MARKER_START = Date.parse('2026-11-07T17:56:00Z');
 const DAY = 1440 * MINUTE;
+const PREFS_START = Date.parse('2026-12-01');
 const BUCKETS = ['presentation', 'perspective', 'misunderstood', 'reversal', 'revise', 'other'];
 const SUBS = ['missing-options', 'clarify', 'reformat', 'repeat-answered', 'status', 'approval', 'bug-report', 'directive', 'new-idea'];
 const DIMENSIONS = ['lane', 'role', 'model', 'provider'];
@@ -100,8 +101,8 @@ const actualOwnerInput = (e) => typeof e.text === 'string' && e.text.trim()
 const OWNER_NAMES = [['au', 'b'], ['ros', 'ser'], ['fu', 'gma']].map((parts) => parts.join(''));
 const OWNER_NAME = new RegExp(`\\b(?:${OWNER_NAMES.join('|')})(?:[ ._-]?(?:${OWNER_NAMES.join('|')}))?\\b`, 'gi');
 
-export function scrubSample(text) {
-  const cleaned = text
+function redactSample(text) {
+  return text
     .replace(/\b(?:https?|file):\/\/[^\s<>]+/gi, '[redacted]')
     .replace(/(["`])(?:[A-Z]:[\\/]|[~.]?\/)[^\n]+?\1/gi, '[redacted]')
     .replace(/(?<![\w/])(?:[A-Z]:[\\/]|\\\\|[~.]?\/|[\w.-]+[\\/](?=[\w.]))[^\s"'<>`]+/gi, '[redacted]')
@@ -111,8 +112,15 @@ export function scrubSample(text) {
     .replace(OWNER_NAME, '[redacted]')
     .replace(/\b(?:Mr|Ms|Mrs|Dr)\.?\s+[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+)?\b/g, '[redacted]')
     .replace(/\s+/g, ' ').replace(/\[redacted\](?: \[redacted\])+/g, '[redacted]').trim();
+}
+
+function trimSample(cleaned) {
   if (cleaned.length <= 60) return cleaned;
   return cleaned.slice(0, 59).replace(/\[[a-z]*$/, '').trimEnd() + '…';
+}
+
+export function scrubSample(text) {
+  return trimSample(redactSample(text));
 }
 
 // loadRuns supplies inputs and identities. Read additional events for reply context and evidence.
@@ -460,6 +468,80 @@ export async function auditTrust({ home = process.env.VIBESQUAD_HOME || path.joi
   };
 }
 
+const PREFERENCE_TITLES = new Map([
+  ['clarify', 'Lead with a direct explanation'],
+  ['missing-options', 'Show the available options'],
+  ['reformat', 'Make long replies easy to scan'],
+]);
+
+// Keep common feedback words. Names, identifiers, and unfamiliar terms stay masked
+// even when the shared scrubber cannot recognize them as sensitive.
+const SAMPLE_WORDS = new Set(`a about account across actually adjust all already alternatives am and answer any anything
+  are as at available balance be because been before better both but can can't cap capped card cards change
+  choice choose clarify clear collapse confused consider considered could current did didn't different do does don't done each easy
+  enough even every expand expanding explanation explain fine first for forever format from get getting give
+  go going had has have here's how i i'm if in initial input is it it's just keep keeps last lean leans let
+  line lines list long longer make many may mean message missing more most much need next no normal not now
+  of ok okay on one only option options or other our out output overview part please point prompt question
+  ready reply report right same say scroll scrolling see should short shorter show simple so something still
+  summary sure table tell text than that the their them then there these they thing this those through time
+  to too turn two up update updates usage use using very want was way we were what when where which why will
+  with without words work would wrong wwrong yes you your another anotehr inital teh wont`.split(/\s+/));
+
+function preferenceSample(text, signal) {
+  const redacted = redactSample(text);
+  const source = signal === 'missing-options'
+    ? redacted.split(/(?<=[.?!])\s+/).find((sentence) => /\b(?:options?|alternatives?|consider other|or do i)\b/i.test(sentence)) ?? redacted
+    : redacted;
+  const masked = source.replace(/\[redacted\]|[\p{L}\p{N}\p{M}_]+(?:['’-][\p{L}\p{N}\p{M}_]+)*/gu,
+    (word) => SAMPLE_WORDS.has(word.toLowerCase().replace(/’/g, "'")) ? word : '[redacted]');
+  return trimSample(masked.replace(/(?:\s*\[redacted\])+/g, ' [redacted]').trim());
+}
+
+export async function auditPreferences({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
+  since = PREFS_START, until, now = Date.now() } = {}) {
+  const window = { since, until: until ?? now + 1 };
+  const { inputs } = readComms(path.join(home, 'runner', 'agents'), window);
+  const labels = await labelComms(inputs, createCommsLabeler({ home, noLlm: true, useCacheWithoutModel: true }));
+  const groups = new Map();
+  const seen = new Set();
+  let cachedInputs = 0;
+  for (const [i, { agentId, seq, text }] of inputs.entries()) {
+    const { labeler, cached, bucket, sub } = labels[i];
+    const key = JSON.stringify([agentId, seq]);
+    if (labeler !== 'haiku' || !cached || seen.has(key)) continue;
+    seen.add(key);
+    cachedInputs++;
+    if (bucket !== 'presentation' || !PREFERENCE_TITLES.has(sub)) continue;
+    if (!groups.has(sub)) groups.set(sub, { title: PREFERENCE_TITLES.get(sub), evidenceCount: 0, snippets: new Map() });
+    const group = groups.get(sub);
+    group.evidenceCount++;
+    const snippet = preferenceSample(text, sub);
+    const visible = snippet.replace(/\[redacted\]|…/g, '');
+    const signature = visible.toLowerCase().replace(/[^a-z]+/g, ' ').trim();
+    if (signature && !group.snippets.has(signature)) group.snippets.set(signature, snippet);
+  }
+  return {
+    cachedInputs,
+    candidates: [...groups.entries()]
+      .filter(([, group]) => group.snippets.size >= 2)
+      .sort(([a, first], [b, second]) => second.evidenceCount - first.evidenceCount || a.localeCompare(b))
+      .slice(0, 5)
+      .map(([signal, { title, evidenceCount, snippets }]) => ({ signal, title, evidenceCount, snippets: [...snippets.values()].slice(0, 2) })),
+  };
+}
+
+function formatPreferences({ cachedInputs, candidates }) {
+  return [
+    `Preference candidates | ${cachedInputs} cached Haiku-labelled owner inputs`,
+    ...candidates.flatMap(({ title, evidenceCount, snippets }) => [
+      `${title} (${evidenceCount} evidence)`,
+      ...snippets.map((snippet) => `  - ${snippet}`),
+    ]),
+    ...(!candidates.length ? ['No candidates with two distinct excerpts.'] : []),
+  ].join('\n');
+}
+
 export function formatTrustReport(report) {
   const timing = ({ medianMs, p90Ms, n }) => n ? 'median ' + medianMs + ' ms, p90 ' + p90Ms + ' ms (n=' + n + ')' : 'no samples (n=0)';
   const fmt = (value) => value ?? 'n/a';
@@ -497,12 +579,14 @@ export function parseTrustArgs(args, now = Date.now()) {
   const options = { now };
   let json = false;
   let evalFixture = false;
+  let prefs = false;
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
     if (flag === '--json') json = true;
     else if (flag === '--no-llm') options.noLlm = true;
     else if (flag === '--backfill') options.backfill = true;
     else if (flag === '--eval-fixture') evalFixture = true;
+    else if (flag === '--prefs') prefs = true;
     else if (flag === '--since') {
       const value = args[++i];
       const relative = /^([1-9]\d*)d$/.exec(value ?? '');
@@ -511,15 +595,20 @@ export function parseTrustArgs(args, now = Date.now()) {
     } else if (flag === '--until') options.until = parseDay(args[++i]) + DAY;
     else throw new Error('Unknown argument');
   }
+  if (prefs && (evalFixture || options.backfill)) throw new Error('--prefs is cache-only and cannot evaluate fixtures or backfill');
+  if (prefs) options.since ??= PREFS_START;
   if (options.since >= (options.until ?? now + 1)) throw new Error('--since must precede the end of the window');
   if (options.noLlm && evalFixture) throw new Error('--eval-fixture requires the model');
-  return { options, json, ...(evalFixture && { evalFixture }) };
+  return { options, json, ...(evalFixture && { evalFixture }), ...(prefs && { prefs }) };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const { options, json, evalFixture } = parseTrustArgs(process.argv.slice(2));
-    if (evalFixture) {
+    const { options, json, evalFixture, prefs } = parseTrustArgs(process.argv.slice(2));
+    if (prefs) {
+      const report = await auditPreferences(options);
+      console.log(json ? JSON.stringify(report, null, 2) : formatPreferences(report));
+    } else if (evalFixture) {
       const report = await evaluateFixture();
       console.log(JSON.stringify(report, null, 2));
       if (report.agreement.haiku.percent < 80 || report.unavailable) process.exitCode = 1;
