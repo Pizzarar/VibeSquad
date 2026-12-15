@@ -27,10 +27,12 @@
 // and `you` log entries stay one per item. A failed bundle leaves all of its items open.
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { updateJsonFile } from "./file-lock.mjs";
 import { linesFromEnd } from "./log-tail.mjs";
-import { isLiveAgent, loadTeamsRegistry, normalizeRoleLabel, resolveAgentIdentity, whoCandidate } from "./identity.mjs";
+import { isLiveAgent, isRetiredAgent, loadTeamsRegistry, normalizeRoleLabel, resolveAgentIdentity, whoCandidate } from "./identity.mjs";
 import { findLeanAltIndex, isNeedsYouType } from "./needs-you-fields.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL, LEGACY_USER_TYPE, loadUserSettings } from "./user-settings.mjs";
 import { createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
@@ -129,7 +131,7 @@ function closedByAgent(item, closers, ctx) {
  * squads: [{ id, name, entries }] (entries in any order); agents: runner agent records; teams: the registry.
  * closedIds: ids closed in this server process (answered or dismissed; covers a log append that failed after a send).
  */
-export function openDecisions({ squads = [], agents = [], teams = [], now = Date.now(), closedIds = new Set(), lookbackMs = DECISIONS_LOOKBACK_MS, ownerNames = ["you"] } = {}) {
+export function openDecisions({ squads = [], agents = [], teams = [], now = Date.now(), closedIds = new Set(), lookbackMs = DECISIONS_LOOKBACK_MS, ownerNames = ["you"], maxItems = DECISIONS_MAX_ITEMS } = {}) {
   const byId = new Map((agents ?? []).map((a) => [a?.id, a]).filter(([id]) => id));
   const ownerCtx = { ownerNames, agentIds: new Set(byId.keys()) };
   const closeCtx = { byId, teams };
@@ -178,9 +180,19 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         ts: tsOf(e.ts),
       });
     }
-    squadInfo.set(squad.toLowerCase(), { closed, laneYou, closers, name: sq.name || squad });
+    squadInfo.set(squad.toLowerCase(), { closed, laneYou, closers, name: sq.name || squad, owners: sq.owners });
     for (const c of candidates) logAskText.add(`${c.askerId}\u0000${c.rawText.toLowerCase()}`);
+    // A retired lead drops out of the live label roster. Replay its transferred label
+    // with the original id so owner answers and explicit closes still apply.
+    const owners = sq.owners ?? {};
+    for (const [id, transfer] of Object.entries(owners)) {
+      if (transfer.label && transfer.transferredAt >= cutoff) {
+        candidates.push({ ...transfer.label, id, squad, lane: transfer.lane, source: "label" });
+      }
+    }
     for (const c of candidates) {
+      const owner = owners[c.id];
+      if (owner?.askerId && sameText(owner.lane, c.lane)) c.askerId = owner.askerId;
       if (closed.has(c.id) || closedIds.has(c.id)) continue;
       if (closedByAgent(c, closers, closeCtx)) continue;
       if ((laneYou.get(c.lane.toLowerCase()) ?? 0) > c.ts) continue;
@@ -198,7 +210,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
     const info = squadInfo.get(String(who.teamId).toLowerCase());
     if (!info) continue; // a Squad whose log was not read (not in the registry)
     const id = labelItemId(a.id, ny.at, ny.reason);
-    if (info.closed.has(id) || closedIds.has(id)) continue;
+    if (info.owners?.[id] || info.closed.has(id) || closedIds.has(id)) continue;
     const raised = tsOf(ny.at);
     const ts = Number.isFinite(raised) ? raised : tsOf(a.updatedAt) || now;
     if (closedByAgent({ id, squad: who.teamId, lane: who.laneId, askerId: a.id, ts }, info.closers, closeCtx)) continue;
@@ -210,7 +222,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
   // Oldest first. Ties keep insertion order (Array.prototype.sort is stable): log position within a Squad, Squads in registry
   // order, then labels. A hash-id tiebreak would reorder same-second asks unpredictably.
   items.sort((x, y) => x.ts - y.ts);
-  return items.slice(0, DECISIONS_MAX_ITEMS).map((i) => {
+  return items.slice(0, maxItems).map((i) => {
     const asker = byId.get(i.askerId);
     return {
       ...i,
@@ -252,16 +264,67 @@ export async function readSquadLog(file, cutoff) {
 const vsHome = () => process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
 
 /** Reads every registry Squad's log and returns the open items. */
-export async function collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds, ownerNames = ownerNamesOf(loadUserSettings().userName) }) {
+export async function collectOpenDecisions({ teams, selectedTeams = teams, agents, now = Date.now(), homeDir = vsHome(), closedIds, maxItems = DECISIONS_MAX_ITEMS, ownerNames = ownerNamesOf(loadUserSettings(homeDir).userName) }) {
   const cutoff = now - DECISIONS_LOOKBACK_MS;
   const squads = [];
   for (const t of selectedTeams ?? []) {
     const id = String(t?.id ?? "");
     if (!SQUAD_ID.test(id)) continue;
-    squads.push({ id, name: String(t.name ?? id), entries: await readSquadLog(join(homeDir, "teams", id, "log.jsonl"), cutoff) });
+    const dir = join(homeDir, "teams", id);
+    const entries = await readSquadLog(join(dir, "log.jsonl"), cutoff);
+    let owners;
+    try {
+      owners = JSON.parse(await readFile(join(dir, "decision-owners.json"), "utf8"));
+    } catch (e) {
+      if (e.code !== "ENOENT") throw e;
+    }
+    squads.push({ id, name: String(t.name ?? id), entries, owners });
   }
   pruneClosed(now);
-  return openDecisions({ squads, agents, teams, now, closedIds: closedIds ?? new Set(closedHere.keys()), ownerNames });
+  return openDecisions({ squads, agents, teams, now, maxItems, closedIds: closedIds ?? new Set(closedHere.keys()), ownerNames });
+}
+
+// F4b. Ownership is server state, never a field accepted from the public log.
+// Rewriting the original ask would change its hash and invalidate existing refs.
+export async function laneDecisions({ teamId, laneId, teams, agents, homeDir, now }) {
+  const items = await collectOpenDecisions({
+    teams, selectedTeams: [{ id: teamId }], agents, homeDir, now, maxItems: Infinity,
+  });
+  return items.filter((item) => sameText(item.lane, laneId));
+}
+
+export async function transferDecisions({ teamId, laneId, homeDir = vsHome(), items, to }) {
+  if (!items.length) return;
+  if (!SQUAD_ID.test(teamId) || !laneId || !to) throw new Error("Missing decision transfer target");
+  await updateJsonFile(join(homeDir, "teams", teamId, "decision-owners.json"), (owners) => {
+    for (const item of items) {
+      if (!sameText(item.squad, teamId) || !sameText(item.lane, laneId) || !DECISION_ID_RE.test(item.id)) {
+        throw new Error("Decision outside transfer scope");
+      }
+      const prior = owners[item.id];
+      if (prior && prior.askerId !== item.askerId) continue; // concurrent transfer already won
+      // Live labels can predate the log window. Start their snapshot window
+      // at transfer so an old open label cannot vanish on retirement.
+      const record = { lane: laneId, askerId: to, transferredAt: Date.now() };
+      if (item.source === "label") {
+        const { ask, rawText, ts, decides, lean, alts, kind, structured } = item;
+        record.label = { ask, rawText, ts, decides, lean, alts, kind, structured };
+      }
+      owners[item.id] = record;
+    }
+  });
+}
+
+export async function sweepRetiredDecisions({ teams, agents, teamId, laneId, homeDir, now, apply = false }) {
+  const leads = agents.filter((a) => whoCandidate(a, { teams, wantTeamId: teamId, wantLane: laneId })?.role === "lead");
+  if (leads.length !== 1) throw new Error(`Expected one live lead for ${teamId}/${laneId}, found ${leads.length}`);
+  const to = leads[0].id;
+  const retired = new Set(agents.filter((a) => a?.id && isRetiredAgent(a)).map((a) => a.id));
+  const open = await laneDecisions({ teamId, laneId, teams, agents, homeDir, now });
+  // Missing roster records are not evidence of retirement.
+  const items = open.filter((i) => retired.has(i.askerId) && i.askerId !== to);
+  if (apply) await transferDecisions({ teamId, laneId, homeDir, items, to });
+  return { to, items };
 }
 
 // ---- G2 (docs/PLAN_DESK_DD_FRICTION.md): the close verb ----
@@ -294,7 +357,7 @@ export async function resolveLogClose({ caller, type, closes, teamId, backend, t
   let items;
   try {
     agents = await backend.listAgents();
-    items = await collect({ teams, agents, now, closedIds: new Set(closedHere.keys()) });
+    items = await collect({ teams, agents, now, maxItems: Infinity, closedIds: new Set(closedHere.keys()) });
   } catch (e) {
     console.warn(`[vibesquad] decisions: close check failed: ${e?.message ?? e}`);
     throw closeError("could not read the agent list or the logs to check the close; nothing was logged", 503);
@@ -910,7 +973,9 @@ async function finalizeSourceOutcome(item, ans, outcome, { agents, backend, appe
     logged = false;
     console.warn(`[vibesquad] decisions: could not log the answer to ${item.id}: ${e?.message ?? e}`);
   }
-  if (item.source === "label" && typeof backend.updateAgent === "function") {
+  // An inherited label is a snapshot. Never clear the successor's own unrelated label.
+  const current = item.source === "label" && labelNeedsYou(agents.find((a) => a?.id === item.askerId), Date.now());
+  if (current && labelItemId(item.askerId, current.at, current.reason) === item.id && typeof backend.updateAgent === "function") {
     const legacy = item.askerId && agents.find((a) => a?.id === item.askerId)?.labels?.[LEGACY_NEEDS_LABEL] ? { [LEGACY_NEEDS_LABEL]: "cleared" } : {};
     await backend.updateAgent(item.askerId, { labels: { "needs-you": "cleared", "needs-you-until": "", "needs-you-at": "", ...legacy } }).catch((e) =>
       console.warn(`[vibesquad] decisions: could not clear the needs-you label on ${item.askerId}: ${e?.message ?? e}`),

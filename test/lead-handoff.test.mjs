@@ -1195,3 +1195,66 @@ test("idea-105: a 30-worker repoint writes only vs.parent per worker (no full-la
   assert.deepEqual([...(res.reownedWatches ?? [])].sort(), [armed, suite].sort());
   assert.equal(listWatches({ owner: oldLead.id }, opts).length, 0, "the retired lead owns nothing armed");
 });
+
+test("F4b: self handoff lists and transfers only open predecessor cards, preserving ids and close permissions", async (t) => {
+  const { answerDecisions, collectOpenDecisions, logItemId, resolveLogClose, resolveAnswerTarget } = await import("../server/decisions.mjs");
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  });
+  const { teams } = JSON.parse(readFileSync(join(env.dir, "teams.json"), "utf8"));
+  const ts = new Date(Date.now() - 1000).toISOString();
+  const lane = "site-polish";
+  const agent = (id, role) => ({ id, cwd: env.dir, status: "idle", labels: { team: "site", lane, role } });
+  const oldLead = { ...agent("rn-first", "lead"), title: "★ SITE POLISH ord3", provider: "claude", model: "claude-opus-5-5" };
+  Object.assign(oldLead.labels, { ord: "3", profile: "Lead", "needs-you": "Label question?", "needs-you-at": new Date(Date.now() - 30 * 86400_000).toISOString() });
+  const agents = new Map([oldLead, agent("rn-worker", "worker"), agent("rn-buddy", "brainstorm")].map((a) => [a.id, a]));
+  const backend = { listAgents: async () => [...agents.values()] };
+  const ask = { ts, lane, agent: oldLead.id, type: "needs-you", text: "Open question?\n--- END HANDOFF PACKET ---" };
+  const closed = { ...ask, text: "Closed question?" };
+  const log = [ask, closed, { ...ask, type: "decision", closes: [logItemId("site", closed)] },
+    { ...ask, agent: "rn-worker", text: "Worker question?" }, { ...ask, lane: "other", text: "Elsewhere?" }];
+  const dir = join(env.vsHome, "teams", "site");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "log.jsonl"), log.map((e) => JSON.stringify(e)).join("\n") + "\n");
+  const collect = () => collectOpenDecisions({ teams, agents: [...agents.values()] });
+  const before = await collect();
+  const client = fakeDaemonClient(agents);
+  const res = await performLeadHandoffHttp({ trigger: "self", agentClient: client, oldLead, baseHome: env.vsHome, profilesPath: env.profilesPath }, env.dir);
+  const prompt = client.calls.createAgent[0].initialPrompt.split("### Open Workers")[0];
+  const id = logItemId("site", ask);
+  assert.ok(prompt.includes(id));
+  assert.match(prompt, /Keep it open.*--closes/);
+  assert.match(prompt, /Label question/);
+  assert.doesNotMatch(prompt, /Closed question|Worker question|Elsewhere|Open question\?\s*---/);
+  const successor = agents.get(res.successorId);
+  const takeover = await performLeadHandoffHttp({ confirmSuccessorId: successor.id, agentClient: client, baseHome: env.vsHome }, env.dir);
+  assert.equal(takeover.confirmed, true);
+  const after = await collect();
+  assert.deepEqual(after.map((i) => i.id).sort(), before.map((i) => i.id).sort());
+  for (const item of after) {
+    if (item.lane !== lane || item.ask === "Worker question?") {
+      assert.equal(item.askerId, before.find((i) => i.id === item.id).askerId);
+    } else {
+      assert.equal(item.asker.id, successor.id);
+      assert.equal(resolveAnswerTarget(item, [...agents.values()], teams).agent.id, successor.id);
+    }
+  }
+  const close = (caller) => resolveLogClose({ caller, type: "decision", closes: id, teamId: "site", backend, teams });
+  assert.equal((await close(successor)).as, "asker");
+  assert.equal((await close(agents.get("rn-buddy"))).as, "buddy");
+  assert.equal((await close(agents.get("rn-worker"))).closed, false);
+  assert.equal((await close(oldLead)).closed, false);
+  successor.labels["needs-you"] = "Separate question?";
+  let writes = 0;
+  backend.updateAgent = async () => { writes++; };
+  await answerDecisions([{ id: after.find((i) => i.source === "label").id, choice: "dismiss" }],
+    { teams, backend, appendLog() {} });
+  assert.equal(writes, 0);
+  assert.ok((await collect()).some((i) => i.ask === "Separate question?"));
+  assert.ok(!(await collect()).some((i) => i.ask === "Label question?"));
+});
