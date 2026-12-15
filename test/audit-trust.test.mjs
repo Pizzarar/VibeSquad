@@ -179,6 +179,36 @@ test('rejects troubleshooting, verification, state questions, perspective and ne
   assert.equal(reasons[5], reasons[6]);
 });
 
+test('distinguishes change coverage checks from questions about the preceding reply', async (t) => {
+  const { home, run, lines } = fixture(t);
+  const id = 'scope-run';
+  const cases = [
+    ['The new rule applies to uploaded files.', 'Does that apply to archived records?', false],
+    ['The cleanup skips active workspaces.', 'Are manually saved drafts in scope?', false],
+    ['The new rate starts tomorrow.', 'Which plans are covered?', false],
+    ['Private projects get the new limit.', 'Then even existing projects will get the limit?', false],
+    ['The report is available for admins.', 'And auditors too?', false],
+    ['We reset the clock on resume.', 'What do you mean by resume? Is that also when the clock starts?', true],
+    ['The retry window is relative to the cutover.', 'What does your wording mean here?', true],
+    ['The worker will retry after backoff.', 'huh?', true],
+    ['The worker will retry after backoff.', 'Can you also explain that?', true],
+    ['The new limit applies to old exports.', "I don't understand your explanation. Can you rephrase it?", true],
+  ];
+  run(id, 'scope', cases.flatMap(([reply, ask], i) => [
+    output(2 * i, reply), input(2 * i + 1, ask, { seq: i + 1 }),
+  ]));
+  lines('trust/labels.jsonl', cases.map((_, i) => ({
+    agentId: id, seq: i + 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
+    label: { bucket: 'presentation', sub: 'clarify', confidence: 1 }, usage: { tokens: 10, usd: 0 },
+  })));
+
+  const report = await auditPreferences({ home, since: when(0), now: when(2 * cases.length) });
+  assert.deepEqual(report.reviewed.map(({ kept }) => kept), cases.map(([, , kept]) => kept));
+  assert.ok(report.reviewed.filter(({ kept }) => !kept).every(({ reason }) => /verifies what a change includes/.test(reason)));
+  assert.equal(report.candidates.length, 1);
+  assert.equal(report.candidates[0].evidenceCount, 5);
+});
+
 test('reviews delayed reply feedback once and excludes product reports', async (t) => {
   const { home, run, lines } = fixture(t);
   const id = 'conference-run';

@@ -493,6 +493,25 @@ const PREFERENCE_RULES = {
   },
 };
 
+function verifiesChangeCoverage(ask) {
+  // Strip conversational lead-ins to handle both direct and echo questions.
+  const question = ask.replace(/^(?:(?:ok(?:ay)?|so|and|then|just to confirm)\b[,.:]?\s+)+/i, '');
+  const change = /^(?:did|does|has|will|would) (?:it|this|that|the (?:change|build|release|update|fix|rule|limit|policy))\b/i;
+  const action = /\b(?:appl(?:y|ies|ied) to|extend(?:s|ed)? to|includ(?:e|es|ed)|cover(?:s|ed)?|ship|land|affect(?:s|ed)?|have)\b/i;
+  if (change.test(question) && action.test(question)) return true;
+
+  if (!question.endsWith('?')) return false;
+  const coverage = /\b(?:in scope|(?:is|are|be|was|were) (?:also |still )?(?:included|covered|affected|exempt|excluded))\b/i;
+  if (coverage.test(question)) return true;
+  if (/^(?:which|what)\b/i.test(question) && action.test(question)) return true;
+
+  // Scope can be implicit in a confirmation question about an additional case.
+  const scopeCue = /\b(?:also|even|still|too|as well)\b/i;
+  const predicate = /\b(?:is|are|can|could|would|will|won'?t|wouldn'?t|does|do|doesn'?t|don'?t|can'?t|should)\b/i;
+  return scopeCue.test(question)
+    && (predicate.test(question) || /\b(?:too|as well)\s*\?$/i.test(question));
+}
+
 function assessPreference({ text, preferenceReply }, label) {
   if (!preferenceReply) return { reason: 'No preceding reply since the previous owner input.' };
   if (label.bucket === 'perspective') return { reason: 'The cached Haiku label identifies a request for a different perspective.' };
@@ -501,15 +520,15 @@ function assessPreference({ text, preferenceReply }, label) {
   const ask = text.trim().replace(/[’‘]/g, "'").replace(/\s+/g, ' ');
   switch (label.sub) {
     case 'clarify': {
-      const refersToReply = /\b(?:(?:explain|clarify|rephrase|understand) your (?:reply|answer|explanation|wording)|what (?:do|did) you mean|what does (?:that|this|it) mean)\b/i.test(ask);
+      const refersToReply = /\b(?:(?:explain|clarify|rephrase|understand) (?:this|that|it|your (?:reply|answer|explanation|wording))|what (?:do|did) you mean|what does (?:that|this|it|your \w+) mean|what (?:this|that|it) means)\b/i.test(ask);
       if (refersToReply) {
         return { signal: 'clarify', reason: 'The follow-up explicitly asks about the wording or meaning of the preceding reply.' };
       }
       if (/\b(?:(?:just\s*)?clicked|tapped|opened|tried|using (?:it )?wrong|didn'?t see anything)\b/i.test(ask)) {
         return { reason: 'The follow-up describes a troubleshooting step or product behavior.' };
       }
-      if (/^(?:did|does|has) (?:it|this|that|the (?:change|build|release|update)) (?:have|include|ship|land|cover)\b/i.test(ask)) {
-        return { reason: 'The follow-up verifies the contents or delivery of a change.' };
+      if (verifiesChangeCoverage(ask)) {
+        return { reason: 'The follow-up verifies what a change includes, affects, or delivers.' };
       }
       if (/\b(?:what(?:'s| is) (?:going on|happening)|why (?:is|are) .{1,80} happening|what(?:'s| is) the (?:current )?status)\b/i.test(ask)) {
         return { reason: 'The follow-up asks about system or project state.' };
