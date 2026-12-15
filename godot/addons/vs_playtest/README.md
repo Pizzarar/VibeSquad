@@ -99,5 +99,11 @@ func run_cheat(id: String, args: Array) -> Variant:
 
 Register it with the guarded `load()` shown under Game adapter.
 
+## Encounters API
+
+Override `get_encounters() -> Array[Dictionary]` to describe repeatable review checkpoints. It defaults to `[]`. In Godot, each record includes a stable `id` matching `^[a-z0-9_-]+$`, a human-readable `label`, and `reach` with a scene path and optional `cheat` (`id` and optional `args` array) and `seed`. Add optional `fixtures` for initial state and `covers` for the list of object or library refs exercised. `VSPlaytest.encounters()` filters invalid headers and returns JSON-safe records.
+
+Non-game workflows use the same record shape through the bridge. Give `reach` a `route` and optional setup `command` and `seed`. Use `fixtures` for input file, database snapshot, or JSON payload refs. Optional `outputs` can hold `screenshot` and `json` artifact refs for comparison.
+
 ## For agents
 How an agent inspects and drives the running game (attach recipe, `run_script` snippets, rules): `docs/lanes/playtest-overlay/README.md` in the VibeSquad repo.

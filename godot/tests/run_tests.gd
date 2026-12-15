@@ -12,6 +12,7 @@ const Transport := preload("res://addons/vs_playtest/transport.gd")
 const LogCapture := preload("res://addons/vs_playtest/log_capture.gd")
 const Dock := preload("res://addons/vs_playtest/dock.gd")
 const Settings := preload("res://addons/vs_playtest/settings.gd")
+const SampleAdapter := preload("res://vs_playtest_adapter/sample_adapter.gd")
 
 ## B2b fixtures: never real tokens.
 const DEV_TOKEN := "Tk3n_B2b-test0123456789abcdefGHIJKLmnopqrstu" # gitleaks:allow fake device-token fixture (never a real token)
@@ -90,6 +91,7 @@ class FullAdapter extends VSPlaytestAdapter:
 
 func _initialize() -> void:
 	await _test_adapter_defaults()
+	_test_encounter_validation()
 	_test_json_safe_and_cap()
 	_test_payload_shape()
 	_test_token()
@@ -137,6 +139,7 @@ func _test_adapter_defaults() -> void:
 	check(a.get_seed() == "", "adapter: default get_seed")
 	check(a.get_build_hash() == String(ProjectSettings.get_setting("application/config/version", "")) and a.get_build_hash() == "sample-0.1.0", "adapter: build hash defaults to config/version")
 	check(a.get_cheats().is_empty(), "adapter: default cheats empty")
+	check(a.get_encounters() == [], "adapter: default encounters empty")
 	check(a.run_cheat("x", []) == null, "adapter: default run_cheat null")
 	var n := Node.new()
 	n.name = "Lonely"
@@ -145,6 +148,30 @@ func _test_adapter_defaults() -> void:
 	await process_frame
 	check(a.describe_node(n) == str(n.get_path()), "adapter: describe_node default = get_path()")
 	n.queue_free()
+
+
+func _test_encounter_validation() -> void:
+	var reach := {"scene": "res://sample/main.tscn", "cheat": {"id": "setup", "args": [NodePath("A/B")]}}
+	var valid := {"id": "test_1-ok", "label": "Test", "reach": reach, "fixtures": {"pos": Vector2(INF, 2)}}
+	var records: Array[Dictionary] = [
+		{"label": "Missing id", "reach": reach},
+		{"id": "missing-label", "reach": reach},
+		{"id": "missing-reach", "label": "Missing reach"},
+		{"id": "bad/id", "label": "Invalid id", "reach": reach},
+		{"id": "UPPER", "label": "Uppercase id", "reach": reach},
+		{"id": "newline\n", "label": "Trailing newline in id", "reach": reach},
+		{"id": 12, "label": "Numeric id", "reach": reach},
+		{"id": "", "label": "Empty id", "reach": reach},
+		{"id": "blank-label", "label": " ", "reach": reach},
+		{"id": "bad-reach", "label": "Invalid reach", "reach": []},
+		{"id": "no-scene", "label": "Missing scene", "reach": {}},
+		valid,
+	]
+	var clean := Payload.clean_encounters(records)
+	check(clean.size() == 1 and clean[0]["id"] == "test_1-ok", "encounters: invalid records dropped")
+	if clean.size() == 1:
+		check(clean[0]["reach"]["cheat"]["args"] == ["A/B"] and clean[0]["fixtures"]["pos"] == {"x": "inf", "y": 2.0}, "encounters: nested values are JSON-safe")
+	check(valid["fixtures"]["pos"] is Vector2, "encounters: sanitizer preserves adapter's input")
 
 
 func _test_json_safe_and_cap() -> void:
@@ -260,14 +287,36 @@ func _test_autoload_disabled_and_forwarding() -> void:
 	await process_frame
 	check(off.enabled == false and off.get_child_count() == 0, "autoload: disabled -> enabled=false, zero child nodes")
 	check(off.state() == {} and off.cheats() == [] and off.cheat("x") == null and off.seed() == "", "autoload: disabled helpers are inert")
+	off.register_adapter(SampleAdapter.new())
+	check(off.encounters() == [], "autoload: disabled encounters are inert")
 	off.queue_free()
 	var on: Node = AutoloadScript.new()
 	on.feature_probe = func(f: String) -> bool: return f == "vs_playtest"
 	root.add_child(on)
 	await process_frame
 	check(on.enabled == true and on.get_child_count() > 0, "autoload: vs_playtest tag -> enabled with nodes")
+	check(on.encounters() == [], "autoload: encounters empty without adapter")
 	on.register_adapter(FullAdapter.new())
 	check(on.state() == {"hp": 3} and on.seed() == "s1" and on.cheats().size() == 1 and on.cheat("god", [1]) == ["god", [1]], "autoload: state/seed/cheats/cheat forward to adapter")
+	check(on.encounters() == [], "autoload: existing adapters inherit empty encounters")
+	on.register_adapter(SampleAdapter.new())
+	var encounters: Array[Dictionary] = on.encounters()
+	check(encounters.size() == 2, "sample encounters: two review checkpoints")
+	if encounters.size() == 2:
+		check(encounters[0] == {
+			"id": "coin-hud-zero",
+			"label": "Coin counter · initial state",
+			"reach": {"scene": "res://sample/main.tscn", "seed": "sample-seed-42"},
+			"fixtures": {"coins": 0},
+			"covers": ["node:/root/Main/Coins", "lighttable:hud-coin-label"],
+		}, "sample encounters: initial-state record")
+		check(encounters[1] == {
+			"id": "coin-hud-ten",
+			"label": "Coin counter · +10 coins",
+			"reach": {"scene": "res://sample/main.tscn", "cheat": {"id": "add_coins", "args": [10]}, "seed": "sample-seed-42"},
+			"fixtures": {"coins": 10},
+			"covers": ["node:/root/Main/Coins", "dial-room:coin-reward-step"],
+		}, "sample encounters: ten-coin record")
 	var got: Array = []
 	on.report_sent.connect(func(id: String) -> void: got.append(id))
 	on.report_sent.emit("idea-1")

@@ -36,6 +36,13 @@ func get_cheats() -> Array[Dictionary]:
 	return []
 
 
+## Review encounters. Each has an id (stable slug matching ^[a-z0-9_-]+$), a label,
+## and reach {scene: String, cheat?: {id: String, args?: Array}, seed?: String}.
+## Optional fields are fixtures (JSON-safe Dictionary) and covers (Array of String refs).
+func get_encounters() -> Array[Dictionary]:
+	return []
+
+
 ## Runs the cheat `id`; the return value is handed to the caller (a bridge agent).
 func run_cheat(_id: String, _args: Array) -> Variant:
 	return null

@@ -130,6 +130,10 @@ func cheats() -> Array:
 	return _adapter.get_cheats() if enabled and _adapter != null else []
 
 
+func encounters() -> Array[Dictionary]:
+	return Payload.clean_encounters(_adapter.get_encounters()) if enabled and _adapter != null else []
+
+
 func cheat(id: String, args: Array = []) -> Variant:
 	return _adapter.run_cheat(id, args) if enabled and _adapter != null else null
 

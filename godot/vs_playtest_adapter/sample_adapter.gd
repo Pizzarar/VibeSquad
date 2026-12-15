@@ -31,6 +31,25 @@ func get_cheats() -> Array[Dictionary]:
 	return [{"id": "add_coins", "label": "Add coins", "args": [10]}]
 
 
+func get_encounters() -> Array[Dictionary]:
+	return [
+		{
+			"id": "coin-hud-zero",
+			"label": "Coin counter · initial state",
+			"reach": {"scene": "res://sample/main.tscn", "seed": "sample-seed-42"},
+			"fixtures": {"coins": 0},
+			"covers": ["node:/root/Main/Coins", "lighttable:hud-coin-label"],
+		},
+		{
+			"id": "coin-hud-ten",
+			"label": "Coin counter · +10 coins",
+			"reach": {"scene": "res://sample/main.tscn", "cheat": {"id": "add_coins", "args": [10]}, "seed": "sample-seed-42"},
+			"fixtures": {"coins": 10},
+			"covers": ["node:/root/Main/Coins", "dial-room:coin-reward-step"],
+		},
+	]
+
+
 func run_cheat(id: String, args: Array) -> Variant:
 	if id == "add_coins":
 		coins += int(args[0]) if args.size() > 0 else 10
