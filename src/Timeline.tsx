@@ -36,6 +36,9 @@ import { noteTimelineOffers, useLooksDoneId } from "./PinGrid";
 import { refreshDismissedCards } from "./pinActions";
 import { CouncilGuestCard } from "./CouncilGuestCard";
 import { placeGuests, type CouncilAsk } from "./councilAsk";
+import { openApplyToPromise } from "./ApplyToPromiseSheet";
+import { formatObjectRef } from "./objectRef";
+import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { SpinOffCard, SendToCard, findPinForAgent, showPinToast, useSendTo } from "./PinIdeas";
 import { LooksDoneCard } from "./PinDone";
 import { DecisionCard } from "./DecisionCard";
@@ -71,7 +74,7 @@ export class TimelineErrorBoundary extends Component<
   }
 }
 
-export type Entry = { item: any; timestamp?: string; seqStart?: number; turnOwner?: string; turnEnd?: boolean };
+export type Entry = { item: any; sourceAgentId?: string; timestamp?: string; seqStart?: number; turnOwner?: string; turnEnd?: boolean };
 
 const MD_IMAGE = /!\[([^\]]*)\]\(((?:file:\/\/|[A-Za-z]:[\\/])[^)\s]+)\)/g;
 const FILE_LINK_RE = /(?<![`"'\w@.\/\x5c:#~-])([a-zA-Z0-9_.\-\/\x5c]+\.[a-zA-Z]{1,6})(?::(\d+)(?:-\d+)?|#L(\d+)(?:-L?\d+)?)(?![a-zA-Z0-9_])/g;
@@ -767,6 +770,7 @@ function onMessageClick(ev: React.MouseEvent<HTMLElement>, onSelect?: () => void
 
 export function TimelineItem({
   e,
+  applyTarget,
   agentId,
   entries,
   hasMore,
@@ -778,6 +782,7 @@ export function TimelineItem({
   blip = null,
 }: {
   e: Entry;
+  applyTarget?: { teamId: string; laneId: string };
   agentId: string;
   entries?: Entry[];
   hasMore?: boolean;
@@ -849,14 +854,21 @@ export function TimelineItem({
       );
     }
 
-    case "assistant_message":
+    case "assistant_message": {
+      const timestamp = e.timestamp;
+      const canApply = !!applyTarget && !!timestamp && typeof it.text === "string" && !!it.text.trim();
       return (
         <div className={`tl tl-assistant${selected ? " tl-selected" : ""}`} data-selected={selected ? "true" : undefined} onClick={(ev) => onMessageClick(ev, onSelect)} onContextMenu={(ev) => openContextMenu(ev, messageCtxItems(it.text ?? "", agentId, onParkText, selectionWithin(ev.currentTarget)))}>
           {typeof it.text === "string" ? <MarkdownRenderer text={it.text} agentId={agentId} messageLegacyId={sendToLegacyId(agentId, e)} entries={entries} citing={e} hasMore={hasMore} /> : it.text}
           <Stamp iso={e.timestamp} />
-          {selected && <div className="tl-actions">
-            <CopyMsgButton text={it.text ?? ""} />
-            {onParkText && typeof it.text === "string" && it.text.trim() && (
+          {(selected || canApply) && <div className={canApply ? "tl-actions promise-actions" : "tl-actions"}>
+            {canApply && <button type="button" className="promise-action" onClick={() => openApplyToPromise({
+              ...applyTarget,
+              sourceRef: formatObjectRef("message", `${e.sourceAgentId ?? agentId}/${timestamp}`),
+              text: it.text,
+            })}>Apply to Promise</button>}
+            {selected && <CopyMsgButton text={it.text ?? ""} />}
+            {selected && onParkText && typeof it.text === "string" && it.text.trim() && (
               <button className="tl-park-btn" title="Park message lines in Idea Inbox (0 tokens)" onClick={() => onParkText(it.text)}>
                 📥 Park in Inbox
               </button>
@@ -864,6 +876,7 @@ export function TimelineItem({
           </div>}
         </div>
       );
+    }
 
     case "reasoning": {
       const txt = reasoningText(it);
@@ -1023,7 +1036,7 @@ export function useTimeline(agentId: string, status: string, active = true, pred
       .then((t) => {
         if (!alive) return;
         const predEntries = coalesceReplies((t.entries ?? []) as Entry[]);
-        setPredecessor({ entries: predEntries, label: switchLabel || "new provider" });
+        setPredecessor({ entries: predEntries.map(e => ({ ...e, sourceAgentId: predecessorId })), label: switchLabel || "new provider" });
       })
       .catch(() => {});
     return () => {
@@ -1645,6 +1658,12 @@ export function Timeline({
     });
   };
 
+  const role = useDeviceRole();
+  const readOnly = useLocalReadOnly();
+  const pin = role === "owner" && !readOnly ? findPinForAgent(agentId) : null;
+  const applyTarget = pin && (pin.lead?.agent.id === agentId || (isHubPin(pin) && pin.brainstorm?.agent.id === agentId))
+    ? { teamId: pin.squad.id, laneId: pin.lane.id } : undefined;
+
   const renderShownRow = (e: (typeof shown)[number], i: number) => {
     const run = backstage?.get(e.kind === "run" ? e.entries[0] : e.entry);
     const expanded = run ? expandedBackstage.has(run.key) : true;
@@ -1676,6 +1695,7 @@ export function Timeline({
         <TimelineErrorBoundary fallbackLabel={`item #${e.index}`}>
           <TimelineItem
             e={e.entry}
+            applyTarget={applyTarget}
             agentId={agentId}
             entries={base}
             hasMore={hasMore}

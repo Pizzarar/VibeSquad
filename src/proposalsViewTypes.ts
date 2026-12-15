@@ -74,6 +74,9 @@ export interface BuildAuthorization {
 }
 
 export interface ProposalRecord {
+  kind?: "explore" | "deliver";
+  promise?: { kind: "explore" | "deliver" };
+  sourceRefs?: Array<{ sourceRef: string; text: string }>;
   buildAuthorization?: BuildAuthorization;
   id: string;
   title: string;

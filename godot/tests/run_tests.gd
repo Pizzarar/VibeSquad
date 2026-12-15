@@ -480,8 +480,8 @@ func _test_capture_flow() -> void:
 	on._client = ReportClient.new(mock)
 	on.set_team_id("sample")
 	on.grab_fn = func() -> Image: return null # headless dummy renderer has no viewport image
-	check(on._dock.intent == "apply" and on._dock._intent_toggle.text == "APPLY · sends to agent", "intent: Apply is the dock default")
-	var apply_color: Color = on._dock._intent_toggle.modulate
+	check(on._dock.intent == "apply" and on._dock._intent_toggle.apply.button_pressed, "intent: Apply is the dock default")
+	var apply_color: Color = on._dock._intent_toggle.apply.modulate
 	# cancel path resets the guard
 	on.start_capture()
 	await process_frame
@@ -492,9 +492,9 @@ func _test_capture_flow() -> void:
 	check(on._capturing == false, "capture: cancel resets _capturing")
 	on.start_capture()
 	on._input(_key_event(KEY_TAB))
-	check(on._dock.intent == "note" and on._dock._intent_toggle.text == "NOTE · inert", "intent: Tab switches to Note")
-	check(on._dock._intent_toggle.modulate != apply_color, "intent: Note and Apply have distinct colors")
-	on._dock._intent_toggle.pressed.emit()
+	check(on._dock.intent == "note" and on._dock._intent_toggle.note.button_pressed, "intent: Tab switches to Note")
+	check(on._dock._intent_toggle.note.modulate != apply_color and not on._dock._intent_toggle.apply.button_pressed, "intent: Note and Apply have distinct colors")
+	on._dock._intent_toggle.apply.pressed.emit()
 	check(on._dock.intent == "apply", "intent: pressing the toggle switches back to Apply")
 	on._input(_key_event(KEY_TAB))
 	on._overlay.pick_done.emit(false, Vector2.ZERO)
@@ -507,10 +507,10 @@ func _test_capture_flow() -> void:
 	on._overlay.pick_done.emit(true, Vector2(50, 50))
 	for i in 4:
 		await process_frame
-	check(on._overlay._intent_toggle.text == "NOTE · inert", "intent: F3 composer shows Note")
-	on._overlay._intent_toggle.pressed.emit()
-	check(on._dock.intent == "apply" and on._overlay._intent_toggle.text == "APPLY · sends to agent", "intent: F3 composer and dock share a mode")
-	on._overlay._intent_toggle.pressed.emit()
+	check(on._overlay._intent_toggle.note.button_pressed, "intent: F3 composer shows Note")
+	on._overlay._intent_toggle.apply.pressed.emit()
+	check(on._dock.intent == "apply" and on._overlay._intent_toggle.apply.button_pressed, "intent: F3 composer and dock share a mode")
+	on._overlay._intent_toggle.note.pressed.emit()
 	on._overlay._note.text = "boom"
 	on._overlay._note.text_changed.emit("boom")
 	check(on.dock_state_store.load_state("sample")["draft"] == "boom", "capture: unsent note is persisted while typing")

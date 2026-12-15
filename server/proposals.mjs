@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { updateJsonFileSync } from "./file-lock.mjs";
+import { isValidObjectRef } from "./playable-store.mjs";
 import { laneArtifactDir } from "./lane-spec.mjs";
 
 export const PROPOSAL_SCHEMA_VERSION = 1;
@@ -184,7 +185,19 @@ function checkAuthorization(auth, revision) {
   }
 }
 
+function checkSource(entry) {
+  checkObject(entry, "source");
+  text(entry.sourceRef, "sourceRef", MAX_REF_LENGTH);
+  if (!isValidObjectRef(entry.sourceRef)) fail("Invalid sourceRef");
+  text(entry.text, "text", 4000);
+}
+
 function checkProposal(record) {
+  if (record.kind !== undefined && !["explore", "deliver"].includes(record.kind)) fail("Invalid capture kind");
+  if (record.sourceRefs !== undefined) {
+    if (!Array.isArray(record.sourceRefs) || record.sourceRefs.length > MAX_REFS) fail(`Expected at most ${MAX_REFS} sources`);
+    record.sourceRefs.forEach(checkSource);
+  }
   text(record.title, "title", 200);
   text(record.summary, "summary", 4000, false);
   if (!PROPOSAL_STATUSES.includes(record.status)) fail("Invalid proposal status");
@@ -308,16 +321,20 @@ function applyStatus(record, status, actor, ownerOnly) {
   record.status = status;
 }
 
+function upsertDraft(records, patch, writer, now) {
+  return upsert(records, patch, "prop", MAX_PROPOSALS_PER_LANE, {
+    summary: "", status: "draft", revision: 0, author: writer, createdAt: now,
+    comparisons: [], assumptions: [], dissents: [], choices: [], refs: [],
+  });
+}
+
 export function upsertProposal(teamId, laneId, patch, actor, rootDir, baseDir) {
   return mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
     if (patch?.buildAuthorization !== undefined) {
       fail("Build authorization requires a separate owner action", "PROPOSAL_AUTH_PROTECTED");
     }
     const writer = author(actor);
-    const proposal = upsert(records, patch, "prop", MAX_PROPOSALS_PER_LANE, {
-      summary: "", status: "draft", revision: 0, author: writer, createdAt: now,
-      comparisons: [], assumptions: [], dissents: [], choices: [], refs: [],
-    });
+    const proposal = upsertDraft(records, patch, writer, now);
     applyFields(proposal, patch, ["title", "summary"]);
     applyStatus(proposal, patch.status, writer, OWNER_ONLY_PROPOSAL_STATUSES);
     if (patch.promise !== undefined) proposal.promise = promiseFrom(patch.promise);
@@ -331,6 +348,29 @@ function findProposal(records, proposalId) {
   const proposal = records.find((record) => record.id === proposalId);
   if (!proposal) fail("Unknown proposal id", "PROPOSAL_NOT_FOUND", 404);
   return proposal;
+}
+
+// Sources are notes outside the revision authorized for execution. Never merge
+// them into existing terms, summary, or status, even when the caller is the owner.
+export function applyToProposal(teamId, laneId, input, actor, rootDir, baseDir) {
+  if (actor?.kind !== "owner") fail("Only the owner may apply a source", "PROPOSAL_OWNER_ONLY", 403);
+  checkObject(input, "capture");
+  const { proposalId, kind, title, sourceRef } = input;
+  if (!["explore", "deliver"].includes(kind)) fail("Invalid capture kind");
+  if (title !== undefined) text(title, "title", 200);
+  checkSource(input);
+  const source = { sourceRef, text: input.text.trim() };
+  const append = proposalId !== undefined;
+  return mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
+    const proposal = append ? findProposal(records, proposalId) : upsertDraft(records, {}, ownerIdentity(actor), now);
+    if (!append) {
+      // Capture intent only. A complete promise requires separately supplied limits and terms.
+      proposal.kind = kind;
+      proposal.title = title?.trim() ?? source.text.split(/\r?\n/, 1)[0].slice(0, 200);
+    }
+    (proposal.sourceRefs ??= []).push(source);
+    return { proposal };
+  }, { preserveRevision: append });
 }
 
 function mutateItem(teamId, laneId, proposalId, actor, rootDir, baseDir, edit) {

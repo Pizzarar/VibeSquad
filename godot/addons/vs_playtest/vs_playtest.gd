@@ -111,7 +111,7 @@ func _ready() -> void:
 	_overlay = Overlay.new()
 	_layer_overlay.add_child(_overlay)
 	_dock.intent_changed.connect(_overlay.set_intent_display)
-	_overlay.intent_toggle_pressed.connect(_dock.toggle_intent)
+	_overlay.intent_selected.connect(_dock.set_intent)
 	_dock.intent_changed.connect(_on_intent_changed)
 	_dock.draft_changed.connect(_on_dock_draft_changed)
 	_overlay.draft_changed.connect(_on_overlay_draft_changed)
@@ -347,7 +347,7 @@ func start_capture() -> void:
 
 func _capture_flow() -> void:
 	var generation := _team_generation
-	_overlay.set_intent_display(_dock.intent_label(), _dock.intent_color())
+	_overlay.set_intent_display(_dock.intent, _dock.intent_label(), _dock.intent_color())
 	_overlay.begin_pick()
 	var pick: Array = await _overlay.pick_done
 	if generation != _team_generation or not bool(pick[0]):
@@ -421,7 +421,7 @@ func _save_dock_state() -> void:
 		dock_state_store.save_state(_team_id, _dock_state)
 
 
-func _on_intent_changed(_label: String, _color: Color) -> void:
+func _on_intent_changed(_mode: String, _label: String, _color: Color) -> void:
 	if _dock_state["mode"] != _dock.intent:
 		_dock_state["mode"] = _dock.intent
 		_save_dock_state()

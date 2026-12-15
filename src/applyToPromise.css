@@ -1,0 +1,55 @@
+.promise-sheet {
+  width: min(440px, 92vw);
+  max-height: 90dvh;
+  padding: 20px;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  overflow-wrap: anywhere;
+  font-size: 14px;
+}
+.promise-sheet::backdrop { background: rgb(0 0 0 / 48%); }
+.promise-sheet form, .promise-sheet form > label { display: grid; gap: 12px; grid-template-columns: minmax(0, 1fr); }
+.promise-sheet form > label { gap: 5px; }
+.promise-sheet h2 { margin: 0; font-size: 19px; }
+.promise-sheet blockquote {
+  margin: 0;
+  padding: 10px;
+  white-space: pre-wrap;
+  max-height: 22dvh;
+  overflow: auto;
+  background: var(--bg);
+  border-left: 3px solid var(--accent, var(--cyan));
+}
+.promise-sheet form > span { color: var(--muted); }
+.promise-sheet fieldset, .promise-sheet footer { display: flex; flex-wrap: wrap; gap: 12px; margin: 0; padding: 0; border: 0; }
+.promise-sheet fieldset label { display: flex; align-items: center; gap: 5px; min-height: 32px; cursor: pointer; }
+.promise-sheet input[type=radio] { accent-color: var(--accent, var(--cyan)); }
+.promise-sheet footer { justify-content: flex-end; }
+.promise-sheet :is(button, select, input:not([type=radio])), .tl-assistant .promise-action {
+  font: inherit;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--muted);
+  border-radius: 7px;
+  min-width: 0;
+  padding: 8px;
+}
+.promise-sheet button, .tl-assistant .promise-action { cursor: pointer; }
+.promise-sheet button[type=submit], .tl-assistant .promise-action:hover {
+  background: var(--accent, var(--cyan));
+  color: var(--on-accent, var(--bg));
+  border-color: transparent;
+}
+.promise-sheet :disabled { opacity: .65; cursor: default; }
+.promise-sheet :focus-visible, .tl-assistant .promise-action:focus-visible {
+  outline: 2px solid var(--focus, var(--cyan));
+  outline-offset: 2px;
+}
+.tl-assistant .promise-action { font-size: 13px; padding: 4px 8px; }
+.tl-assistant > .promise-actions { flex-wrap: wrap; max-width: calc(100% - 16px); }
+.tl-assistant:not(:hover, .tl-selected) > .promise-actions:not(:focus-within) {
+  opacity: 0;
+  pointer-events: none;
+}
