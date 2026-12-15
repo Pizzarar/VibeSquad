@@ -57,8 +57,10 @@ import {
   stripBom,
 } from "./user-settings.mjs";
 import { getHostId } from "./host-id.mjs";
+import { readLaneSpec } from "./lane-spec.mjs";
 import {
   OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals,
+  authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage,
   upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
 } from "./proposals.mjs";
 import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
@@ -1237,8 +1239,21 @@ async function handleHandoff(req, res, rootDir) {
   }
 }
 
-async function handleProposals(req, res, caller, rootDir) {
+function proposalStage(doc, teamId, rootDir) {
+  const hasSpec = !doc.proposals.length && !!readLaneSpec(teamId, doc.laneId, rootDir).content.trim();
+  return summarizeLaneProposalStage(doc, { hasSpec });
+}
+
+function withAuthorizationState(proposal) {
+  return { ...proposal, authorizationState: proposalBuildAuthState(proposal) };
+}
+
+export async function handleProposals(req, res, caller, rootDir, authAction) {
   const owner = caller.kind === "owner";
+  if (authAction) {
+    if (!owner) return sendJson(res, 403, { ok: false, error: "Only the owner may change build authorization", code: "PROPOSAL_OWNER_ONLY" });
+    if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  }
   // GET also reaches this handler from read-only sessions. Only verified identities may read.
   if (!owner && (caller.kind !== "agent" || !caller.lane || testerDeviceOf(req))) {
     return sendJson(res, 403, { ok: false, error: "forbidden" });
@@ -1275,14 +1290,29 @@ async function handleProposals(req, res, caller, rootDir) {
     if (read) {
       const doc = readLaneProposals(teamId, lane, rootDir);
       if (doc.unreadable) return sendJson(res, 409, { ok: false, error: doc.error, code: "PROPOSALS_UNREADABLE", unreadable: true });
-      if (body.id === undefined) return sendFor(req, res, 200, { ok: true, ...doc }, rootDir);
+      const stage = proposalStage(doc, teamId, rootDir);
+      if (body.id === undefined) {
+        return sendFor(req, res, 200, { ok: true, ...doc, stage, proposals: doc.proposals.map(withAuthorizationState) }, rootDir);
+      }
       const proposal = doc.proposals.find((record) => record.id === body.id);
       if (!proposal) return sendJson(res, 404, { ok: false, error: "Unknown proposal id", code: "PROPOSAL_NOT_FOUND" });
-      return sendFor(req, res, 200, { ok: true, laneId: doc.laneId, proposal }, rootDir);
+      return sendFor(req, res, 200, { ok: true, laneId: doc.laneId, stage, proposal: withAuthorizationState(proposal) }, rootDir);
     }
 
     const { action, proposalId, patch } = body;
     const actor = owner ? { kind: "owner", id: "owner" } : { kind: "agent", id: caller.id, role: caller.role };
+    if (authAction) {
+      const change = authAction === "authorize" ? authorizeProposalBuild : revokeProposalBuild;
+      const { proposal, authorizationState, doc } = change(teamId, lane, body, actor, rootDir);
+      appendVsLogEntry({
+        teamId, laneId: doc.laneId, agent: "you", type: "you",
+        text: `Proposal ${proposal.id} ${authAction} revision ${proposal.buildAuthorization.revision} in ${doc.laneId}`,
+        refs: [`proposal:${proposal.id}`],
+      });
+      return sendFor(req, res, 200, {
+        ok: true, proposal: { ...proposal, authorizationState }, authorizationState, stage: proposalStage(doc, teamId, rootDir), doc,
+      }, rootDir);
+    }
     if (!owner && ((action === "upsert-proposal" && OWNER_ONLY_PROPOSAL_STATUSES.includes(patch?.status)) ||
                    (action === "upsert-dissent" && OWNER_ONLY_DISSENT_STATUSES.includes(patch?.status)))) {
       return sendJson(res, 403, { ok: false, error: "Only the owner may set this status", code: "PROPOSAL_OWNER_ONLY" });
@@ -3025,6 +3055,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (write && owner) readOnlyCache.clear();
     // The proposal endpoint applies its own 128 KiB limit (400) before the general size check.
     if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir);
+    if (path === "/__vibesquad/proposals/authorize") return handleProposals(req, res, caller, rootDir, "authorize");
+    if (path === "/__vibesquad/proposals/revoke-authorization") return handleProposals(req, res, caller, rootDir, "revoke-authorization");
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
