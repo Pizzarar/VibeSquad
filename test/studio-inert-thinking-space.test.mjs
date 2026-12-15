@@ -133,6 +133,7 @@ test("both MCP names and the final hook use verified seats and resolved profiles
   await edit(dir, "first");
   for (const [name, role] of [["spawn_worker", "brainstorm"], ["create_agent", "lead"]]) {
     record.role = role;
+    record.overlord = role === "lead";
     const ctx = createContext({
       env: { ...process.env, VS_AGENT_ID: caller.id, VS_AGENT_TOKEN: caller.token, VS_LANE: team, VS_ROLE: "worker" },
       cwd: dir, exp14: false, loadProfiles: async () => DEFAULT_PACK_PROFILES,
@@ -144,8 +145,14 @@ test("both MCP names and the final hook use verified seats and resolved profiles
       await assert.rejects(spawn({ profile, labels: forged }), { code: "INERT_THINKING_SPACE" });
     }
     await assert.rejects(spawn({ profile: null, provider: "codex", model: "gpt-6.2-sol" }), { code: "INERT_THINKING_SPACE" });
-    await assert.rejects(createAgent({ config: { provider: "codex", cwd: dir },
-      labels: { team, lane: team, role: "worker", profile: "Implement" } }), { code: "INERT_THINKING_SPACE" });
+    const postsBeforeDirectSpawns = posts.length;
+    for (const roleHint of ["worker", "lead", "brainstorm", undefined]) {
+      await assert.rejects(createAgent({
+        config: { provider: "codex", cwd: dir, ...(roleHint ? {} : { title: "★ fake" }) },
+        labels: { team, lane: team, profile: "Implement", ...(roleHint ? { role: roleHint } : {}) },
+      }), { code: "INERT_THINKING_SPACE", spawnRefused: true }, `caller=${role}, target=${roleHint ?? "Lead title"}`);
+    }
+    assert.equal(posts.length, postsBeforeDirectSpawns);
     const labels = { "vs.promise-ref": promiseRef };
     if (role === "brainstorm") {
       await assert.rejects(spawn({ labels }), { code: "PROMISE_NOT_AUTHORIZED" });
@@ -165,4 +172,14 @@ test("both MCP names and the final hook use verified seats and resolved profiles
     }
   }
   assert.equal(posts.length, 4);
+  for (const role of ["brainstorm", "lead"]) {
+    record.role = role;
+    record.overlord = role === "lead";
+    for (const [targetRole, profile] of [["lead", "Lead"], ["brainstorm", "Buddy"]]) {
+      const postsBeforeSpawn = posts.length;
+      await createAgent({ config: { provider: "codex", cwd: dir },
+        labels: { team, lane, role: targetRole, profile } });
+      assert.equal(posts.length, postsBeforeSpawn + 1);
+    }
+  }
 });
