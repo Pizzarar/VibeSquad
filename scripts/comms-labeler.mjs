@@ -103,8 +103,9 @@ function readCache(cachePath) {
 }
 
 export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
-  cachePath = path.join(home, 'trust', 'labels.jsonl'), noLlm = false, forceModel = false, useCacheWithoutModel = false,
+  cachePath = path.join(home, 'trust', 'labels.jsonl'), noLlm = false, forceModel = false, useCacheWithoutModel = false, backfill = false,
   reviewRun = oneShotReviewRun, timeoutMs = 45_000, canRequest = () => true } = {}) {
+  const withinDeadline = () => backfill || canRequest();
   const cache = readCache(noLlm && !useCacheWithoutModel ? null : cachePath);
   const pending = new Map();
   const run = noLlm ? null : reviewRun(PROVIDERS.claude.cli, ARGS);
@@ -114,7 +115,7 @@ export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.j
     const prompt = buildLabelPrompt(input.text, input.prevAgentText);
     const usage = { ...ZERO_USAGE };
     let label;
-    for (let attempt = 0; attempt < 2 && !label && canRequest(); attempt++) {
+    for (let attempt = 0; attempt < 2 && !label && withinDeadline(); attempt++) {
       let response;
       const inputPrompt = attempt === 0 ? prompt
         : 'Return exactly one valid JSON object. The absence of a subcategory must be encoded as unquoted JSON null.\n' + prompt;
@@ -122,7 +123,7 @@ export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.j
         // A transport failure uses the same fallback as a nonzero CLI exit.
       }
       if (!response?.ok) {
-        unavailable = true;
+        if (!backfill) unavailable = true;
         break;
       }
       const result = modelResult(response.text);
@@ -144,13 +145,13 @@ export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.j
   return async (input) => {
     const regex = input.regex ?? classifyComms(input.text, input);
     const fallback = { ...regex, regex, labeler: 'regex-fallback' };
-    if (!forceModel && regex.bucket === 'other' && ['approval', 'status'].includes(regex.sub)) {
-      return { ...fallback, labeler: noLlm ? 'regex-fallback' : 'regex-fast-path' };
-    }
     const key = cacheKey(input);
     const cached = cache.get(key);
     if (cached) return { ...cached.label, regex, labeler: 'haiku', usage: cached.usage, cached: true };
-    if (!run || unavailable || !canRequest()) return fallback;
+    if (!forceModel && !backfill && regex.bucket === 'other' && ['approval', 'status'].includes(regex.sub)) {
+      return { ...fallback, labeler: noLlm ? 'regex-fallback' : 'regex-fast-path' };
+    }
+    if (!run || unavailable || !withinDeadline()) return fallback;
     if (!key || !cachePath) return request(input, null, fallback);
     if (pending.has(key)) {
       const { runUsage, ...result } = await pending.get(key);
@@ -214,8 +215,18 @@ export async function evaluateFixture(labeler = createCommsLabeler({ cachePath: 
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  if (process.argv.length !== 3 || process.argv[2] !== '--eval-fixture') {
-    console.error('Usage: node scripts/comms-labeler.mjs --eval-fixture');
+  if (process.argv.includes('--backfill', 2)) {
+    import('./audit-trust.mjs').then(async ({ auditTrust, formatTrustReport, parseTrustArgs }) => {
+      const { options, json, evalFixture } = parseTrustArgs(process.argv.slice(2));
+      if (evalFixture) throw new Error('--backfill and --eval-fixture require separate runs');
+      const report = await auditTrust(options);
+      console.log(json ? JSON.stringify(report, null, 2) : formatTrustReport(report));
+    }).catch((err) => {
+      console.error('Comms backfill failed: ' + err.message);
+      process.exitCode = 1;
+    });
+  } else if (process.argv.length !== 3 || process.argv[2] !== '--eval-fixture') {
+    console.error('Usage: node scripts/comms-labeler.mjs --eval-fixture | --backfill [--since DATE] [--until DATE] [--json]');
     process.exitCode = 1;
   } else {
     const result = await evaluateFixture();

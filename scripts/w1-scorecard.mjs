@@ -3,15 +3,18 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  countClarificationClusters, countDeskReasks, decisionCards, parseTrustArgs, readComms, readLogs, scrubSample,
+  countClarificationClusters, countDeskReasks, decisionCards, parseTrustArgs, readComms, readGlobalBootLogs, readLogs, scrubSample,
 } from './audit-trust.mjs';
 import { isDecisionApproval, isSystemNotice, REPORT_EVIDENCE } from './audit-owner-stamps.mjs';
 import { createCommsLabeler, labelComms, summarizeLabels } from './comms-labeler.mjs';
+import { isHubLane, loadTeamsRegistry, resolveLaneQuery } from '../server/identity.mjs';
 import { readLaneCodes, readUsageLedger } from '../server/providers-catalog.mjs';
+import { readJsonFileWithBom } from '../server/user-settings.mjs';
 
 const MINUTE = 60_000;
 const DAY = 1440 * MINUTE;
 const UNIT = 'plan (proxy)';
+const PLAN_FILENAME = /\bPLAN_[\w-]+\.md\b/gi;
 const PLAN_PATH = /\bdocs[\\/]PLAN_[\w./\\-]+\.md\b/gi;
 const PRESENTATION = new Set(['clarify', 'reformat', 'missing-options', 'repeat-answered']);
 const MANUAL_STEP = /^(?:(?:i (?:just |manually )?|i (?:had to|went ahead and|will|['’]ll) )(?:(?:manually |just )?(?:git |vs ))?(?:restart(?:ed)?|push(?:ed)?|merg(?:e|ed))|(?:\/restart|(?:git (?:push|merge)|vs (?:restart|push|merge))))\b/i;
@@ -20,6 +23,12 @@ const byTime = (a, b) => a.ts - b.ts;
 const laneKey = ({ squad, lane }) => JSON.stringify([squad, lane]);
 const inWindow = (ts, { since, until }) => ts >= since && ts < until;
 const date = (ts) => new Date(ts).toISOString();
+const isRootLane = (squad, lane) => lane === 'hub' || lane === squad;
+const HISTORICAL_CODES = {
+  bug: 'bug-chaser', per: 'perfection', rel: 'release-desk', pto: 'playtest-overlay',
+  vj: 'versioned-judgments', sp: 'structured-proposals', des: 'desk', bor: 'boring-mode',
+  conf: 'conference', usa: 'usage', stu: 'studio-scheduler', mao: 'model-agnostic-ops',
+};
 
 function groupBy(rows, keyOf) {
   const groups = new Map();
@@ -79,14 +88,14 @@ const isComplete = (entry, record) => {
 };
 const shas = (entry) => (references(entry).match(/\b[0-9a-f]{7,40}\b/gi) ?? []).map((sha) => sha.toLowerCase());
 
-function matchingPlan(entry, plans) {
+function matchingPlan(entry, plans, { allowSlug = true } = {}) {
   const paths = new Set([...planPaths(entry)].map((plan) => plan.toLowerCase()));
   if (paths.size) return plans.find(({ plan }) => paths.has(plan.toLowerCase()));
   const words = new Set((references(entry).match(/[\w./-]+/g) ?? [])
     .map((word) => normalizeBranch(word.replace(/\.+$/, ''))));
   for (const branch of branchNames(entry)) words.add(branch);
   const slugs = new Set([...words].map((word) => word.toLowerCase().replaceAll('-', '_')));
-  return plans.find(({ plan, branches }) => slugs.has(path.basename(plan).replace(/\.md$/i, '').toLowerCase().replaceAll('-', '_')) ||
+  return plans.find(({ plan, branches }) => (allowSlug && slugs.has(path.basename(plan).replace(/\.md$/i, '').toLowerCase().replaceAll('-', '_'))) ||
     [...(branches ?? [])].some((branch) => words.has(branch)));
 }
 
@@ -99,8 +108,8 @@ function handoffPlan(entry) {
   return null;
 }
 
-function hubPush(entry, resolveLane) {
-  if (entry.type !== 'decision' || !['hub', entry.squad].includes(entry.lane)) return null;
+function hubPush(entry, resolveLane, isRoot) {
+  if (entry.type !== 'decision' || !isRoot(entry.squad, entry.lane)) return null;
   const text = (entry.text ?? '').replace(/^\(auto\)\s*/i, '');
   const match = /^(?:Pushed|Merged and pushed)\b(?:\s+@([\w-]+))?/i.exec(text) ??
     (/ to origin\/(?:master|main)\b/i.test(text) ? /^Merged\s+@([\w-]+)/i.exec(text) : null);
@@ -108,7 +117,7 @@ function hubPush(entry, resolveLane) {
   return { lane: match[1] ? resolveLane(entry.squad, match[1]) : null };
 }
 
-function planLifecycle(logs, { since, until }, resolveLane) {
+function planLifecycle(logs, { since, until }, resolveLane, isRoot) {
   const cohort = new Map();
   const lanes = new Map();
   for (const entry of logs) {
@@ -131,15 +140,14 @@ function planLifecycle(logs, { since, until }, resolveLane) {
       continue;
     }
     if (!LIFECYCLE_TYPES.has(entry.type)) continue;
-    const push = hubPush(entry, resolveLane);
+    const push = hubPush(entry, resolveLane, isRoot);
     if (push) {
       const candidates = push.lane ? [...(lanes.get(laneKey({ ...entry, lane: push.lane })) ?? [])].reverse() :
         [...cohort.values()].filter((record) => record.squad === entry.squad).reverse();
       const paths = planPaths(entry);
       const hashes = shas(entry);
-      const record = matchingPlan(entry, candidates) || (!paths.size && candidates.find((candidate) =>
-        candidate.hashes.some((hash) => hashes.some((sha) => hash.startsWith(sha) || sha.startsWith(hash))))) ||
-        (push.lane && !paths.size ? candidates[0] : null);
+      const record = matchingPlan(entry, candidates, { allowSlug: false }) || (!paths.size && candidates.find((candidate) =>
+        candidate.hashes.some((hash) => hashes.some((sha) => hash.startsWith(sha) || sha.startsWith(hash)))));
       if (record) record.pushedAt ??= entry.ts;
       continue;
     }
@@ -147,7 +155,7 @@ function planLifecycle(logs, { since, until }, resolveLane) {
     if (!record) continue;
     record.lastState = entry.type === 'done' ? 'done without PASS' : entry.type;
     if (isComplete(entry, record)) {
-      record.doneAt ??= entry.ts;
+      if (isPass(entry)) record.doneAt ??= entry.ts;
       for (const branch of branchNames(entry)) record.branches.add(branch);
       record.hashes.push(...shas(entry));
     }
@@ -161,16 +169,69 @@ function planLifecycle(logs, { since, until }, resolveLane) {
   });
 }
 
-function attributeInputs(ownerInputs, plans, until) {
-  const lanes = groupBy(plans, laneKey);
+function replyLaneHints(reply, squad, identities) {
+  if (!reply) return [];
+  const hints = [];
+  function addRecipient(id) {
+    const identity = identities.get(id);
+    if (identity?.squad === squad) hints.push(identity.lane);
+  }
+  const shellDispatch = /\bvs\s+(?:send|spawn(?:_worker)?)[^\n;]*/gi;
+  const destinations = /(?:--lane(?:=|\s+)|\bto\s+)[`"']?(@?[\w-]+)/gi;
+  function scanDestinations(text) {
+    for (const [, lane] of text.matchAll(destinations)) hints.push(lane);
+  }
+  // Text dispatches need routing language. A general mention in a reply is not a handoff.
+  for (const match of reply.text.matchAll(/\b(?:send(?:ing|s)?|sent|spawn(?:ed|ing|s)?|rout(?:e|ed|ing)|dispatch(?:ed|ing)?)\b[^\n.!?]*|--lane(?:=|\s+)[`"']?@?[\w-]+|\bto\s+[`"']?@[\w-]+/gi)) {
+    scanDestinations(match[0]);
+    for (const [handle] of match[0].matchAll(/@[\w-]+/g)) hints.push(handle);
+    for (const [id] of match[0].matchAll(/\brn-[\da-f]+\b/g)) addRecipient(id);
+  }
+  for (const call of reply.calls) {
+    const name = call.name ?? '';
+    const args = call.input ?? call.arguments ?? {};
+    if (/(?:^|\s|__|\.)(?:send|spawn_worker)$/i.test(name)) {
+      const lane = args.lane ?? args.laneId ?? args.labels?.lane;
+      if (typeof lane === 'string') hints.push(lane);
+      addRecipient(args.id ?? args.to ?? args.agentId ?? args.targetId);
+    }
+    const command = call.command ?? args.cmd ?? args.command ?? name;
+    if (typeof command !== 'string') continue;
+    for (const [dispatch] of command.matchAll(shellDispatch)) {
+      scanDestinations(dispatch);
+      const recipient = /^vs\s+send\s+[`"']?([\w-]+)/i.exec(dispatch)?.[1];
+      if (recipient) addRecipient(recipient);
+    }
+  }
+  return hints;
+}
+
+function attributeInputs(ownerInputs, plans, { until, resolveLane, isRoot, identities }) {
+  const squads = groupBy(plans, ({ squad }) => squad);
   const assigned = new Map();
   for (const input of ownerInputs) {
-    const candidates = (lanes.get(laneKey(input)) ?? []).filter((plan) => plan.handoffAt <= input.ts);
-    const active = (plan) => input.ts < (plan.pushedAt ?? plan.doneAt ?? until);
-    candidates.sort((a, b) => b.handoffs.findLast((ts) => ts <= input.ts) - a.handoffs.findLast((ts) => ts <= input.ts) ||
-      b.handoffAt - a.handoffAt);
-    const plan = matchingPlan(input, candidates) ?? (!planPaths(input).size ? candidates.find(active) : null);
-    if (!plan || !active(plan)) continue;
+    const { squad, lane, ts, text = '', nextReply } = input;
+    const candidates = (squads.get(squad) ?? []).filter((plan) =>
+      plan.handoffAt <= ts && ts < (plan.pushedAt ?? plan.doneAt ?? until));
+    const recent = (plan) => plan.handoffs.findLast((at) => at <= ts);
+    candidates.sort((a, b) => recent(b) - recent(a) || b.handoffAt - a.handoffAt);
+
+    const paths = new Set([...planPaths(input)].map((plan) => plan.toLowerCase()));
+    const filenames = new Set((text.match(PLAN_FILENAME) ?? []).map((filename) => filename.toLowerCase()));
+    const namesPlan = paths.size || filenames.size;
+    const direct = candidates.filter((plan) => plan.lane === lane);
+    const eligible = namesPlan ? candidates.filter(({ plan }) => paths.size
+      ? paths.has(plan.toLowerCase()) : filenames.has(path.basename(plan).toLowerCase())) : candidates;
+    const inLane = (hints) => {
+      const lanes = new Set(hints.map((hint) => resolveLane(squad, hint.replace(/^@/, ''))));
+      const matching = eligible.filter((plan) => lanes.has(plan.lane));
+      return new Set(matching.map((plan) => plan.lane)).size === 1 ? matching[0] : undefined;
+    };
+    const named = (text.match(/@?[\w-]+/g) ?? [])
+      .filter((word) => word.startsWith('@') || eligible.some((plan) => plan.lane === word.toLowerCase()));
+    const plan = (namesPlan && eligible.length === 1 ? eligible[0] : undefined) ??
+      (!isRoot(squad, lane) ? (namesPlan ? inLane([lane]) : matchingPlan(input, direct) ?? direct[0]) : undefined) ??
+      inLane(named) ?? inLane(replyLaneHints(nextReply, squad, identities)) ?? null;
     if (!assigned.has(plan)) assigned.set(plan, []);
     assigned.get(plan).push(input);
   }
@@ -194,7 +255,7 @@ function stallResolutions(entries, merges = []) {
 function readBootEvents(logs) {
   const seen = new Set();
   return logs.flatMap(({ type, text, ts, lane }) => {
-    if (type !== 'metric' || !text?.startsWith('boot-size ')) return [];
+    if (type !== 'metric' || typeof text !== 'string' || !text.startsWith('boot-size ')) return [];
     const key = JSON.stringify([lane, ts, text.slice(0, 60)]);
     if (seen.has(key)) return [];
     seen.add(key);
@@ -226,13 +287,14 @@ function countBoots(events, window) {
 /** Pure scorecard over normalized trust events, epoch-ms timestamps, and boot metric events. */
 export function computeW1Scorecard({
   window, logs = [], inputs = [], evidence = [], cards = [], merges = [], bootEvents = readBootEvents(logs),
-  resolveLane = (_squad, lane) => lane.toLowerCase(), classifyAvoidableNeedsYou = () => false,
+  resolveLane = (_squad, lane) => lane.toLowerCase(), isRoot = isRootLane, identities = new Map(),
+  classifyAvoidableNeedsYou = () => false,
 }) {
   const canonical = (row) => ({ ...row, lane: resolveLane(row.squad, row.lane ?? '') });
   const orderedLogs = logs.filter((entry) => entry.ts < window.until).map(canonical).sort(byTime);
-  const plans = planLifecycle(orderedLogs, window, resolveLane);
+  const plans = planLifecycle(orderedLogs, window, resolveLane, isRoot);
   const ownerInputs = inputs.filter((input) => inWindow(input.ts, window)).map(canonical).sort(byTime);
-  const attributed = attributeInputs(ownerInputs, plans, window.until);
+  const attributed = attributeInputs(ownerInputs, plans, { until: window.until, resolveLane, isRoot, identities });
   const reports = groupBy([...evidence, ...orderedLogs.filter((entry) =>
     !isSystemNotice(entry.text ?? '') && (['commit', 'report', 'output', 'done'].includes(entry.type) ||
       (entry.type === 'decision' && REPORT_EVIDENCE.test(entry.text ?? ''))))].map(canonical).sort(byTime), laneKey);
@@ -241,15 +303,13 @@ export function computeW1Scorecard({
   const stalls = groupBy([...groupBy(orderedLogs, (row) => row.squad)].flatMap(([squad, rows]) =>
     stallResolutions(rows, mergeGroups.get(squad)).map((stall) => ({ ...stall, squad }))), laneKey);
 
-  for (const plan of plans) {
-    const end = plan.pushedAt ?? plan.doneAt ?? window.until;
-    const lane = laneKey(plan);
+  function classifyInputs(rows, { start, end, lane, plan }) {
     const laneReports = reports.get(lane) ?? [];
     let reportIndex = 0;
-    let lastReport = plan.handoffAt;
-    plan.rescues = [];
-    plan.steeringCount = 0;
-    for (const input of attributed.get(plan) ?? []) {
+    let lastReport = start;
+    const rescues = [];
+    let steeringCount = 0;
+    for (const input of rows) {
       while (laneReports[reportIndex]?.ts <= input.ts) {
         lastReport = Math.max(lastReport, laneReports[reportIndex++].ts);
       }
@@ -262,20 +322,38 @@ export function computeW1Scorecard({
       let kind;
       if (!approved && MANUAL_STEP.test(text.trim())) kind = 'manual-agent-step';
       else if (classifyAvoidableNeedsYou(input, plan)) kind = 'avoidable-needs-you';
-      else if (steering) plan.steeringCount++;
+      else if (steering) steeringCount++;
       else if (bucket === 'presentation' && PRESENTATION.has(sub)) kind = sub;
       else if (bucket === 'misunderstood') kind = 'misunderstood';
       else if (sub === 'status' && ts - lastReport >= 120 * MINUTE) kind = 'status-nag';
       else if (stalled) kind = 'stall-unblock';
-      if (kind) plan.rescues.push({ kind, ts, agentId, snippet: scrubSample(text) });
+      if (kind) rescues.push({ kind, ts, agentId, snippet: scrubSample(text) });
     }
+    return { rescues, steeringCount };
   }
+
+  for (const plan of plans) {
+    Object.assign(plan, classifyInputs(attributed.get(plan) ?? [], {
+      start: plan.handoffAt, end: plan.pushedAt ?? plan.doneAt ?? window.until, lane: laneKey(plan), plan,
+    }));
+  }
+  const unmatched = attributed.get(null) ?? [];
+  const squadLevel = { rescues: 0, steering: 0, rescueItems: [] };
+  for (const [lane, rows] of groupBy(unmatched, laneKey)) {
+    const result = classifyInputs(rows, { start: window.since, end: window.until, lane, plan: null });
+    squadLevel.rescues += result.rescues.length;
+    squadLevel.steering += result.steeringCount;
+    squadLevel.rescueItems.push(...result.rescues);
+  }
+  squadLevel.rescueItems.sort(byTime);
 
   const startingCohort = plans.length;
   const donePassCount = plans.filter((plan) => plan.doneAt !== null).length;
   const pushedCount = plans.filter((plan) => plan.pushedAt !== null).length;
   const reversals = ownerInputs.filter((input) => input.bucket === 'reversal').length;
   const deskReasks = countDeskReasks(cards.map(canonical), window);
+  const rescuesPerAcceptedPlan = perPlan(plans.map((plan) => plan.rescues.length));
+  const totalRescues = rescuesPerAcceptedPlan.total + squadLevel.rescues;
   return {
     unit: UNIT,
     window: { since: date(window.since), untilExclusive: date(window.until) },
@@ -286,7 +364,13 @@ export function computeW1Scorecard({
     pushedShare: startingCohort ? pushedCount / startingCohort : null,
     unfinished: plans.filter(({ status }) => status === 'unfinished')
       .map(({ plan, lane, ageMs, lastState }) => ({ plan, lane, ageMs, lastState })),
-    rescuesPerAcceptedPlan: perPlan(plans.map((plan) => plan.rescues.length)),
+    attribution: {
+      attributed: ownerInputs.length - unmatched.length, total: ownerInputs.length, unattributed: unmatched.length,
+      unattributedShare: ownerInputs.length ? unmatched.length / ownerInputs.length : null,
+    },
+    squadLevel,
+    rescuesPerAcceptedPlan,
+    rescuesIncludingSquadLevel: { mean: startingCohort ? totalRescues / startingCohort : null, total: totalRescues },
     steeringPerAcceptedPlan: perPlan(plans.map((plan) => plan.steeringCount)),
     reopenedJudgments: { total: reversals + deskReasks, reversals, deskReasks },
     repeatedClarifications: countClarificationClusters(ownerInputs),
@@ -299,41 +383,63 @@ export function formatW1Scorecard(report) {
   const number = (value) => value === null ? 'n/a' : Number(value.toFixed(2)).toString();
   const percent = (value) => value === null ? 'n/a' : number(value * 100) + '%';
   const rate = ({ mean, median, total }) => `mean ${number(mean)}, median ${number(median)}, total ${total}`;
-  const { reopenedJudgments: reopened, briefGuard, labeler, agreement } = report;
+  const { reopenedJudgments: reopened, briefGuard, agreement, attribution, squadLevel, rescuesIncludingSquadLevel } = report;
+  const haiku = agreement?.total ?? 0;
   return [
     `unit: ${report.unit}`,
+    `Attributed ${attribution.attributed}/${attribution.total} inputs (${percent(attribution.unattributedShare)} unattributed -> squad-level)`,
+    `Haiku-labeled ${haiku}/${attribution.total} (${percent(attribution.total ? haiku / attribution.total : null)})`,
     `Rescues per accepted plan: ${rate(report.rescuesPerAcceptedPlan)} | Steering per accepted plan: ${rate(report.steeringPerAcceptedPlan)}`,
+    `Including squad-level rescues: mean ${number(rescuesIncludingSquadLevel.mean)}, total ${rescuesIncludingSquadLevel.total} (squad-level: ${squadLevel.rescues})`,
     `Starting cohort: ${report.startingCohort} | Done PASS: ${report.donePassCount} (${percent(report.donePassShare)}) | Pushed: ${report.pushedCount} (${percent(report.pushedShare)})`,
     `Unfinished: ${report.unfinished.length}`,
     ...report.unfinished.map(({ plan, lane, ageMs, lastState }) => `  ${plan} [${lane}] ${number(ageMs / DAY)}d, ${lastState}`),
     `Reopened judgments: ${reopened.total} (${reopened.reversals} reversals, ${reopened.deskReasks} Desk re-asks)`,
     `Repeated clarification clusters: ${report.repeatedClarifications}`,
     `8k brief guard: ${number(briefGuard.perDay)} worker boots > 8k/day (target: ${briefGuard.target})`,
-    ...(labeler ? [`Labels: ${agreement.total} Haiku of ${report.ownerInputs} owner inputs`] : []),
   ].join('\n');
 }
 
 export async function auditW1Scorecard({
   home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
-  since, until = Date.now() + 1, now = Date.now(), noLlm = false,
+  since, until = Date.now() + 1, now = Date.now(), noLlm = false, backfill = false, reviewRun,
 } = {}) {
   const logs = readLogs(home);
+  const bootEvents = readBootEvents([...logs, ...readGlobalBootLogs(home)]);
   const window = { since: since ?? -Infinity, until };
-  const { inputs, evidence } = readComms(path.join(home, 'runner', 'agents'), window, { includeOutputs: true });
-  window.since = since ?? Math.min(inputs[0]?.ts ?? now, logs[0]?.ts ?? now, until - 1);
+  const { inputs, evidence, identities } = readComms(path.join(home, 'runner', 'agents'), window, { includeOutputs: true });
+  window.since = since ?? Math.min(inputs[0]?.ts ?? now, logs[0]?.ts ?? now, bootEvents.reduce((min, event) => Math.min(min, event.ts), now), until - 1);
   // Use cached labels throughout. Limit new requests so a cold cache still yields a report.
-  const labelDeadline = Date.now() + 10_000;
+  const deadlineMs = backfill ? Infinity : Date.now() + 10_000;
   const labeler = createCommsLabeler({
-    home, noLlm, useCacheWithoutModel: true, timeoutMs: 3000, canRequest: () => Date.now() < labelDeadline,
+    home, noLlm, backfill, reviewRun, useCacheWithoutModel: true,
+    timeoutMs: backfill ? undefined : 3000, canRequest: () => Date.now() < deadlineMs,
   });
   const labels = await labelComms(inputs, labeler);
   const laneCodes = readLaneCodes(home);
-  const resolveLane = (squad, lane) => laneCodes.byTeam.get(squad)?.get(lane.toLowerCase()) ?? lane.toLowerCase();
+  const localTeams = readJsonFileWithBom(path.join(home, 'teams.json'), { rewriteBom: false, recordWarning: false }).data;
+  const teams = loadTeamsRegistry(Array.isArray(localTeams?.teams) ? localTeams : undefined);
+  const registry = new Map(teams.map((team) => [team.id, team]));
+  const resolvedLanes = new Map();
+  const hubLanes = new Map(teams.map((team) => [team.id, team.lanes?.find((lane) => isHubLane(team, lane))?.id]));
+  const resolveLane = (squad, lane) => {
+    const key = lane.toLowerCase();
+    const cacheKey = JSON.stringify([squad, key]);
+    if (!resolvedLanes.has(cacheKey)) {
+      const team = registry.get(squad);
+      const match = team && resolveLaneQuery(key, [team], squad);
+      const resolved = match?.ambiguous ? key :
+        match?.lane?.id ?? laneCodes.byTeam.get(squad)?.get(key) ?? HISTORICAL_CODES[key] ?? key;
+      resolvedLanes.set(cacheKey, resolved.toLowerCase());
+    }
+    return resolvedLanes.get(cacheKey);
+  };
+  const isRoot = (squad, lane) => isRootLane(squad, lane) || hubLanes.get(squad)?.toLowerCase() === lane;
   const merges = readUsageLedger(home).filter((row) => row.kind === 'unit' && row.sha && !row.excluded)
     .map((row) => ({ ...row, mergedAtMs: typeof row.ts === 'number' ? row.ts : Date.parse(row.ts) }));
   const scorecard = computeW1Scorecard({
-    window, logs, inputs: inputs.map((input, i) => ({ ...input, bucket: labels[i].bucket, sub: labels[i].sub })),
-    evidence, cards: decisionCards(logs, until), merges, resolveLane,
+    window, logs, bootEvents, identities, inputs: inputs.map((input, i) => ({ ...input, bucket: labels[i].bucket, sub: labels[i].sub })),
+    evidence, cards: decisionCards(logs, until), merges, resolveLane, isRoot,
   });
   return { ...scorecard, ownerInputs: inputs.length, ...summarizeLabels(labels, Math.ceil((until - window.since) / DAY)) };
 }

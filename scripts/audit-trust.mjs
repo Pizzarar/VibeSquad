@@ -79,6 +79,18 @@ export function readLogs(home) {
   return entries.sort(byTime);
 }
 
+export function readGlobalBootLogs(home) {
+  const dir = path.join(home, 'logs');
+  if (!fs.existsSync(dir)) return [];
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((file) => {
+    if (!file.isFile() || !file.name.endsWith('.jsonl')) return [];
+    return [...jsonLines(path.join(dir, file.name), (line) => line.includes('boot-size '))]
+      .filter((entry) => entry.type === 'metric' && typeof entry.text === 'string' && entry.text.startsWith('boot-size '))
+      .map((entry) => ({ ...entry, lane: entry.lane || '', ts: tsOf(entry.ts) }))
+      .filter((entry) => Number.isFinite(entry.ts));
+  });
+}
+
 const reportText = (text) => typeof text === 'string' && !isSystemNotice(text) && REPORT_EVIDENCE.test(text);
 const actualOwnerInput = (e) => typeof e.text === 'string' && e.text.trim()
   && (e.owner === true || (e.owner === undefined && !e.senderId && tsOf(e.ts) < OWNER_MARKER_START && isOwnerInput(e.text)))
@@ -109,6 +121,7 @@ export function readComms(dir, window, { includeOutputs = false } = {}) {
   const evidence = [];
   const versions = [];
   const roles = new Map();
+  const identities = new Map();
   for (const run of fs.existsSync(dir) ? loadRuns(dir) : []) {
     const identity = {
       squad: run.labels.team || run.team || UNKNOWN,
@@ -117,10 +130,14 @@ export function readComms(dir, window, { includeOutputs = false } = {}) {
       agent: run.id,
     };
     roles.set(run.id, identity.role);
+    if (includeOutputs) identities.set(run.id, identity);
     const own = run.inputs.filter(actualOwnerInput);
     if (!own.some((e) => inWindow(tsOf(e.ts), window)) && Number(run.endTs) < window.since - (includeOutputs ? 120 * MINUTE : 0)) continue;
+    const eventPattern = includeOutputs
+      ? /"type"\s*:\s*"(?:created|output|session|model|tool|tool_call|turn_done)"|"versionId"\s*:/
+      : /"type"\s*:\s*"(?:created|output|session|model)"|"versionId"\s*:/;
     const extra = [...jsonLines(path.join(dir, run.id + '.jsonl'),
-      (line) => /"type"\s*:\s*"(?:created|output|session|model)"|"versionId"\s*:/.test(line))].filter((e) => e.type !== 'input');
+      (line) => eventPattern.test(line))].filter((e) => e.type !== 'input');
     const events = [...run.inputs, ...extra].map((e) => ({ ...e, ts: tsOf(e.ts) }))
       .filter((e) => Number.isFinite(e.ts) && e.ts < window.until)
       .sort((a, b) => byTime(a, b) || (a.seq ?? 0) - (b.seq ?? 0));
@@ -130,12 +147,18 @@ export function readComms(dir, window, { includeOutputs = false } = {}) {
     let continuingReply = false;
     let priorQuestion = '';
     let lastInputTs = -Infinity;
+    let nextReply;
     for (const e of events) {
       if (['created', 'session', 'model'].includes(e.type)) {
         provider = e.provider || e.meta?.provider || provider;
         model = e.model || e.meta?.model || model;
       }
+      if (e.type === 'turn_done') nextReply = undefined;
+      if (nextReply && ((e.type === 'tool' && e.phase === 'call') || e.type === 'tool_call')) {
+        nextReply.calls.push(e);
+      }
       if (e.type === 'output' && typeof e.text === 'string' && e.text && !isSystemNotice(e.text)) {
+        if (nextReply) nextReply.text += e.text;
         const prefix = continuingReply ? prev.text : '';
         const tail = prefix.slice(-80);
         prev = { ts: e.ts, text: prefix + e.text };
@@ -148,6 +171,7 @@ export function readComms(dir, window, { includeOutputs = false } = {}) {
       if (e.versionId && e.type !== 'input') versions.push({ ...identity, ts: e.ts, versionId: e.versionId });
       if (e.type !== 'input') continue;
       continuingReply = false;
+      nextReply = undefined;
       if (!actualOwnerInput(e)) {
         priorQuestion = '';
         continue;
@@ -167,14 +191,15 @@ export function readComms(dir, window, { includeOutputs = false } = {}) {
           && prev.ts >= lastInputTs && e.ts - prev.ts <= 30 * MINUTE && !/\?\s*$/.test(prev.text)) {
           result = classifyComms(e.text, { ...context, prevAgentAnsweredSame: true });
         }
+        if (includeOutputs) nextReply = { text: '', calls: [] };
         inputs.push({ ...identity, ts: e.ts, provider, model, agentId: run.id, seq: e.seq,
-          text: e.text, prevAgentText: prev?.text.trim().slice(-1500), regex: result });
+          text: e.text, prevAgentText: prev?.text.trim().slice(-1500), regex: result, ...(nextReply && { nextReply }) });
       }
       priorQuestion = question;
       lastInputTs = e.ts;
     }
   }
-  return { inputs: inputs.sort(byTime), evidence, versions, roles };
+  return { inputs: inputs.sort(byTime), evidence, versions, roles, identities };
 }
 
 export function summarizeTimings(samples) {
@@ -397,8 +422,8 @@ function uniqueVersions(events) {
 }
 
 export async function auditTrust({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
-  since, until, now = Date.now(), includeSamples = false, autonomy, noLlm = false,
-  labelerFn = createCommsLabeler({ home, noLlm }) } = {}) {
+  since, until, now = Date.now(), includeSamples = false, autonomy, noLlm = false, backfill = false,
+  labelerFn = createCommsLabeler({ home, noLlm, backfill }) } = {}) {
   const window = { since: since ?? -Infinity, until: until ?? now + 1 };
   const logs = readLogs(home);
   const { inputs: rawInputs, evidence, versions, roles } = readComms(path.join(home, 'runner', 'agents'), window);
@@ -476,6 +501,7 @@ export function parseTrustArgs(args, now = Date.now()) {
     const flag = args[i];
     if (flag === '--json') json = true;
     else if (flag === '--no-llm') options.noLlm = true;
+    else if (flag === '--backfill') options.backfill = true;
     else if (flag === '--eval-fixture') evalFixture = true;
     else if (flag === '--since') {
       const value = args[++i];
