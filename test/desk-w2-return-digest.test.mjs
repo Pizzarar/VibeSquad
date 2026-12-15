@@ -128,6 +128,22 @@ test("return digest tracks project spend and allocator budget stops", async t =>
   assert.equal(unaffected.stoppedAtBudget, null);
 });
 
+test("return digest reports a project held when its scheduler work is held", async t => {
+  const { home } = await directionServer(t);
+  const dir = join(home, "studio-scheduler");
+  mkdirSync(dir);
+  const options = { homeDir: home, backend: { listAgents: async () => [] }, env: {} };
+  for (const [state, expected] of [
+    ["held", true], ["active", false], ["done", false], ["queued", false],
+  ]) {
+    writeFileSync(join(dir, "state.json"), JSON.stringify({
+      work: { item: { project: "studio", state } },
+    }));
+    const { projects: [{ status }] } = await buildReturnDigest(options);
+    assert.equal(status.held, expected, state);
+  }
+});
+
 test("return digest shows a spend-cap stop only while work is held or evidence-ready", async t => {
   const { home } = await directionServer(t);
   const dir = join(home, "studio-scheduler");
