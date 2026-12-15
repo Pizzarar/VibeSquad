@@ -4,8 +4,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { logItemId } from '../server/decisions.mjs';
+import { COMMS_PROMPT_VERSION, createPreferenceClarifyJudge } from '../scripts/comms-labeler.mjs';
 import {
-  auditTrust, countClarificationClusters, countDeskReasks, formatTrustReport, parseTrustArgs,
+  auditPreferences, auditTrust, countClarificationClusters, countDeskReasks, formatTrustReport, parseTrustArgs,
   summarizeTimings,
 } from '../scripts/audit-trust.mjs';
 
@@ -16,7 +17,7 @@ const plan = 'docs/PLAN_TEST.md';
 const when = (m) => T + m * minute;
 
 function fixture(t) {
-  const root = path.join(os.homedir(), '.cache', 'vs-test-tmp');
+  const root = path.join(os.homedir(), '.cache', 'vs-test-tmp', 'per-trust-t4');
   fs.mkdirSync(root, { recursive: true });
   const home = fs.mkdtempSync(path.join(root, 'audit-trust-'));
   t.after(() => fs.rmSync(home, { recursive: true, force: true }));
@@ -38,6 +39,248 @@ const output = (m, text, fields) => ({ ts: when(m), type: 'output', text, ...fie
 const log = (m, type, text, fields) => ({
   ts: new Date(when(m)).toISOString(), agent: 'agent-a', lane: 'lane-a', type, text, ...fields,
 });
+
+test('mines current cached owner labels and requires two evidence events', async (t) => {
+  const { home, run, lines } = fixture(t);
+  const start = 23 * 1440;
+  const locationAsk = 'c:\\dropoff?';
+  const locationReply = 'Saved in `DropOff`: [the file](file:///private/DropOff/file.zip).';
+  let judgedLocation = false;
+  run('prefs-run', 'prefs-lane', [
+    input(start - 1, 'what do you mean?', { seq: 1 }),
+    output(start, 'The card goes through q@example.org. ' + 'one more step '.repeat(15)),
+    input(start + 1, 'what do you mean?', { seq: 2 }),
+    output(start + 2, 'You can use the current card for that.'),
+    input(start + 3, "i don't get it", { seq: 3 }),
+    output(start + 4, 'You can use the current card for that.'),
+    input(start + 5, 'What do you mean?', { seq: 4 }),
+    output(start + 6, 'A. Keep it.\nB. Change it.'),
+    input(start + 7, 'what other options are available?', { seq: 5 }),
+    output(start + 8, 'This is the long answer.'),
+    input(start + 9, 'make it shorter please', { seq: 6 }),
+    output(start + 10, 'The current card is ready.'),
+    input(start + 11, 'show the options please', { seq: 7 }),
+    output(start + 12, 'Which do you want?'),
+    input(start + 13, 'options?', { seq: 8 }),
+    input(start + 14, 'plain words please', { seq: 9 }),
+    input(start + 15, 'make it shorter', { seq: 10, owner: false }),
+    output(start + 16, 'Saved in \`DropOff\`: [the file](file:///private/DropOff/file.zip).'),
+    input(start + 17, 'c:\\dropoff?', { seq: 11 }),
+    output(start + 18, 'Saved in C:\\DropOff.'),
+    input(start + 19, 'c:\\dropoff?', { seq: 12 }),
+    output(start + 20, 'This reply is old.'),
+    input(start + 51, 'what do you mean?', { seq: 13 }),
+    output(start + 52, 'Which do you want?'),
+    input(start + 53, 'options?', { seq: 14 }),
+    output(start + 54, 'Which do you want?\nA. Keep it.\nB. Change it.'),
+    input(start + 55, 'options?', { seq: 15 }),
+  ]);
+  const label = (seq, sub, bucket = 'presentation', promptVersion = COMMS_PROMPT_VERSION) => ({
+    agentId: 'prefs-run', seq, model: 'claude-haiku-5-5', promptVersion,
+    label: { bucket, sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
+  });
+  lines('trust/labels.jsonl', [
+    label(1, 'clarify'), label(2, 'clarify'), label(3, 'clarify'), label(4, 'clarify'),
+    label(5, 'more-options', 'perspective'), label(6, 'reformat'), label(7, 'missing-options'),
+    label(8, 'missing-options', 'presentation', COMMS_PROMPT_VERSION - 1), label(9, 'reformat'),
+    label(10, 'reformat'), label(11, 'clarify'), label(12, 'clarify'), label(13, 'clarify'),
+    label(14, 'missing-options'), label(15, 'missing-options'),
+  ]);
+  const cache = path.join(home, 'trust/labels.jsonl');
+  const before = fs.readFileSync(cache, 'utf8');
+  const report = await auditPreferences({ home, now: when(start + 56), clarifyJudge: async (item) => {
+    if (item.seq === 11) {
+      assert.equal(item.text, locationAsk);
+      assert.equal(item.prevAgentText, locationReply);
+      judgedLocation = true;
+    }
+    return 'a';
+  } });
+  assert.equal(judgedLocation, true);
+  assert.equal(report.cachedInputs, 12);
+  assert.equal(report.presentationInputs, 11);
+  assert.deepEqual(report.evidence.map(({ signal, snippet }) => [signal, snippet]), [
+    ['clarify', 'what do you mean?'], ['clarify', "i don't get it"], ['clarify', 'What do you mean?'],
+    ['reformat', 'make it shorter please'], ['missing-options', 'show the options please'],
+    ['clarify', '[redacted]'], ['clarify', '[redacted]'], ['clarify', 'what do you mean?'],
+    ['missing-options', 'options?'],
+  ]);
+  assert.equal(report.candidates.length, 2);
+  const [candidate] = report.candidates;
+  assert.equal(candidate.title, 'Lead with a direct explanation');
+  assert.equal(candidate.evidenceCount, 6);
+  assert.deepEqual(candidate.snippets, ['what do you mean?', "i don't get it"]);
+  assert.ok(candidate.rule && candidate.lean && candidate.alternatives.length);
+  assert.ok(report.evidence[0].previousOutput.endsWith('…'));
+  assert.ok(report.evidence.every(({ previousOutput, reason }) => previousOutput.length <= 150 && reason));
+  assert.doesNotMatch(JSON.stringify(report), /q@example\.org|file:\/\/|\bDropOff\b/i);
+  assert.equal(fs.readFileSync(cache, 'utf8'), before);
+  assert.deepEqual(parseTrustArgs(['--prefs', '--json'], when(start + 10)), {
+    options: { since: when(start), now: when(start + 10) }, prefs: true, json: true,
+  });
+  assert.throws(() => parseTrustArgs(['--prefs', '--backfill']), /cannot evaluate fixtures or backfill/);
+  assert.throws(() => parseTrustArgs(['--prefs', '--eval-fixture']), /cannot evaluate fixtures or backfill/);
+});
+
+test('counts terse feedback and distinct events with identical redacted excerpts', async (t) => {
+  const { home, run, lines } = fixture(t);
+  const location = input(7, 'd:\\exports?', { seq: 4 });
+  run('prefs-run', 'prefs-lane', [
+    output(0, 'The change uses the old path for the current run.'),
+    input(1, 'huh?', { seq: 1 }),
+    output(2, 'This is the long answer.'),
+    input(3, 'tldr', { seq: 2 }),
+    output(4, 'Saved in DropOff.'),
+    input(5, 'c:\\dropoff?', { seq: 3 }),
+    output(6, 'Copied to Exports.'),
+    location,
+    output(8, 'Copied to Exports.'),
+    { ...location, ts: when(9) },
+  ]);
+  lines('trust/labels.jsonl', ['clarify', 'reformat', 'clarify', 'clarify'].map((sub, i) => ({
+    agentId: 'prefs-run', seq: i + 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
+    label: { bucket: 'presentation', sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
+  })));
+
+  const report = await auditPreferences({ home, since: when(0), now: when(10), clarifyJudge: async () => 'a' });
+  assert.equal(report.cachedInputs, 4);
+  assert.equal(report.presentationInputs, 4);
+  assert.deepEqual(report.evidence.map(({ signal, snippet }) => [signal, snippet]), [
+    ['clarify', 'huh?'], ['reformat', 'tldr'], ['clarify', '[redacted]'], ['clarify', '[redacted]'],
+  ]);
+  assert.equal(report.candidates.length, 1);
+  const [candidate] = report.candidates;
+  assert.equal(candidate.signal, 'clarify');
+  assert.equal(candidate.evidenceCount, 3);
+  assert.deepEqual(candidate.snippets, ['huh?', '[redacted]']);
+  assert.doesNotMatch(JSON.stringify(report), /dropoff|exports/i);
+});
+
+test('rejects troubleshooting, verification, state questions, perspective and next-step questions', async (t) => {
+  const { home, run, lines } = fixture(t);
+  const cases = [
+    ['Double-click the app and click Run now on the scanner.', 'am i using wrong or is something wwrong', 'clarify'],
+    ['I pushed the usage-panel work. The restart is still pending.', 'did this have teh card updates in usage?', 'clarify'],
+    ["I've set up an experiment for the new provider. Go ahead with that, or wait until you've subscribed?",
+      'what i want from you is to consider other providers. a competing provider was not considered.', 'missing-options'],
+    ['Make the paper account $25,000 or more, then put those keys into Setup.',
+      'can you adjust the account balance or do i have to make anotehr', 'missing-options'],
+    ['The restart finished cleanly.', 'their leans will be fine im sure i justclicked into the room and didnt see anything', 'clarify'],
+    ['The retry window starts after the next restart.', "I'm very confused what is going on, we still don't have usage on the card.", 'clarify'],
+    ['The change postpones the next restart.', "What's happening with the stalled workers?", 'clarify'],
+    ['The release is staged.', 'Does the build include the new export?', 'clarify'],
+    ['You can upload a replacement.', 'Could you rename this or will we need to upload it again?', 'missing-options'],
+  ];
+  run('prefs-run', 'prefs-lane', cases.flatMap(([reply, ask], i) => [
+    output(2 * i, reply), input(2 * i + 1, ask, { seq: i + 1 }),
+  ]));
+  lines('trust/labels.jsonl', cases.map(([, , sub], i) => ({
+    agentId: 'prefs-run', seq: i + 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
+    label: { bucket: 'presentation', sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
+  })));
+  const report = await auditPreferences({ home, since: when(0), now: when(2 * cases.length), clarifyJudge: async () => 'b' });
+  assert.equal(report.presentationInputs, cases.length);
+  assert.deepEqual(report.evidence, []);
+  assert.deepEqual(report.candidates, []);
+  assert.ok(report.reviewed.every(({ kept, reason, previousOutput }) => !kept && reason && previousOutput.length <= 150));
+  const reasons = report.reviewed.map(({ reason }) => reason);
+  assert.equal(reasons[0], reasons[4]);
+  assert.equal(reasons[1], reasons[7]);
+  assert.equal(reasons[3], reasons[8]);
+  assert.equal(reasons[5], reasons[6]);
+});
+
+test('counts only clarification judgments and reports an unavailable judge', async (t) => {
+  const { home, run, lines } = fixture(t);
+  const id = 'scope-run';
+  const cases = [
+    ['Auditors have a separate report.', 'Does that apply to archived records?', 'b'],
+    ['The worker will retry after backoff.', 'Can you also explain the backoff?', 'a'],
+    ['The add-on is covered under the new policy.', 'What does "covered" mean?', null],
+  ];
+  run(id, 'scope', cases.flatMap(([reply, ask], i) => [
+    output(2 * i, reply), input(2 * i + 1, ask, { seq: i + 1 }),
+  ]));
+  lines('trust/labels.jsonl', cases.map((_, i) => ({
+    agentId: id, seq: i + 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
+    label: { bucket: 'presentation', sub: 'clarify', confidence: 1 }, usage: { tokens: 10, usd: 0 },
+  })));
+
+  const clarifyJudge = async ({ seq, text, prevAgentText }) => {
+    const [reply, ask, judgment] = cases[seq - 1];
+    assert.equal(text, ask);
+    assert.equal(prevAgentText, reply);
+    return judgment;
+  };
+  const report = await auditPreferences({ home, since: when(0), now: when(6), clarifyJudge });
+  assert.deepEqual(report.reviewed.map(({ kept }) => kept), [false, true, false]);
+  assert.match(report.reviewed[0].reason, /coverage check/);
+  assert.match(report.reviewed[2].reason, /Haiku clarification judgment unavailable/);
+  assert.equal(report.evidence.length, 1);
+  assert.deepEqual(report.candidates, []);
+});
+
+test('isolates clarification judgments from the T1b cache and reuses valid judgments offline', async (t) => {
+  const { home, write } = fixture(t);
+  const original = '{"t1b":"existing record"}\n';
+  write('trust/labels.jsonl', original);
+  let requests = 0;
+  const reviewRun = () => async ({ timeoutMs }) => {
+    requests++;
+    assert.equal(timeoutMs, 45_000);
+    return { ok: true, text: JSON.stringify({ subtype: 'success', result: '{"label":"a"}' }) };
+  };
+  const item = { agentId: 'run', seq: 1, text: 'What does that mean?', prevAgentText: 'The card is staged.' };
+  assert.equal(await createPreferenceClarifyJudge({ home, reviewRun })(item), 'a');
+  const offline = createPreferenceClarifyJudge({ home, noLlm: true });
+  assert.equal(await offline(item), 'a');
+  assert.equal(await offline({ ...item, prevAgentText: 'The build is ready.' }), null);
+  const cachePath = path.join(home, 'trust/preference-clarify-labels.jsonl');
+  const entry = JSON.parse(fs.readFileSync(cachePath, 'utf8'));
+  write('trust/preference-clarify-labels.jsonl', JSON.stringify({ ...entry, promptVersion: 1 }));
+  assert.equal(await createPreferenceClarifyJudge({ home, noLlm: true })(item), null);
+  assert.equal(requests, 1);
+  assert.equal(fs.readFileSync(path.join(home, 'trust/labels.jsonl'), 'utf8'), original);
+});
+
+test('reviews delayed reply feedback once and excludes product reports', async (t) => {
+  const { home, run, lines } = fixture(t);
+  const id = 'conference-run';
+  run(id, 'conference', [
+    output(0, 'Each answer currently shows in full.'),
+    input(1000, 'Internal status update', { owner: false }),
+    input(1667, 'Could you put your answer in a compact list?', { seq: 1 }),
+    input(1668, 'tldr', { seq: 2 }),
+    output(1669, 'I added the summary above the answers.'),
+    input(1670, 'table pls', { seq: 3 }),
+    output(1671, 'I am comparing the current two approaches.'),
+    input(1672, 'what i want from you is to consider other approaches. a different idea was not considered.', { seq: 4 }),
+    output(1673, 'I need a decision on the disk cleanup.'),
+    input(1674, 'confrence jsut keeps expand lmao i scroll forever', { seq: 5 }),
+    output(1675, 'The next build is scheduled.'),
+    input(1676, 'the menu freezes on open', { seq: 6 }),
+  ]);
+  lines('trust/labels.jsonl', [
+    ['presentation', 'reformat'], ['presentation', 'reformat'], ['presentation', 'reformat'], ['perspective', 'new-angle'],
+    ['revise', 'tweak'], ['other', 'bug-report'],
+  ].map(([bucket, sub], i) => ({
+    agentId: id, seq: i + 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
+    label: { bucket, sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
+  })));
+
+  const report = await auditPreferences({ home, since: when(1000), now: when(1677), clarifyJudge: async () => {
+    assert.fail('Only presentation/clarify inputs should reach the judge');
+  } });
+  assert.deepEqual(report.reviewed.map(({ kept, label }) => [kept, label]), [
+    [true, 'presentation/reformat'], [false, 'presentation/reformat'], [true, 'presentation/reformat'], [false, 'perspective/new-angle'],
+  ]);
+  assert.equal(report.cachedInputs, 6);
+  assert.match(report.reviewed[0].previousOutput, /answer/);
+  assert.equal(report.reviewed[1].previousOutput, null);
+  assert.equal(report.candidates[0].signal, 'reformat');
+  assert.equal(report.candidates[0].evidenceCount, 2);
+});
+
 const stat = (n, medianMs, p90Ms = medianMs) => ({ n, medianMs, p90Ms });
 
 test('reads transcript context, classifies all buckets, and groups clarification and attention', async (t) => {
