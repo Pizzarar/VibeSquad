@@ -1,7 +1,8 @@
+import { focusInboxCard, refreshInboxCards, useInboxCards } from "./IdeaInbox";
 import { FIRST_RUN_DONE_KEY, FirstRunModal, fetchFirstRunStatus, type FirstRunStatus } from "./FirstRunModal";
 import { clearSession, isAndroidUserAgent, isRemote } from "./remoteSession";
 import { statusDot } from "./daemonOverlay";
-import { memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { type ComponentProps, memo, useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { PaseoAgent } from "./agentTypes";
 import type { ProviderQuotaView } from "./antigravity";
 import { dismissStaleBuild, dismissUpdateBanner, loadUpdaterStatus, setLanExposureState, setLocalAccess, setServerConfigWarnings, setStaleBuild, triggerUpdateInstall, useDeviceRole, useLocalReadOnly, useStaleBuild, useStaleBuildDismissed, useConfigWarnings, useExposedIpsStore, useUpdaterStatus } from "./userName";
@@ -57,7 +58,7 @@ import { RunnerUsageHeaderChip } from "./RunnerSettingsSection";
 import { MobileBar, useMobileTeamView } from "./MobileBar";
 import { BoringDirectionMenu } from "./BoringDirectionMenu";
 import { BoringApp, boringAgentLanding } from "./BoringAde";
-import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, useBoringDecisionView } from "./BoringDecisionDesk";
+import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, refreshDecisions, useBoringDecisionView, useOpenDecisions } from "./BoringDecisionDesk";
 import { deskLandingAtLoad, deskLandingGate, urlSyncAgent, urlSyncDecision, urlSyncScreen } from "./urlSync";
 import { DarkroomHost } from "./DarkroomView";
 import { closeDarkroom, darkroomBackInFlight, getDarkroomTarget, takeDarkroomReplace, useDarkroomTarget } from "./darkroomNavigation";
@@ -1490,6 +1491,17 @@ function AboutLicensesModal({ onClose, onChecklist }: { onClose: () => void; onC
   );
 }
 
+function refreshPaletteObjects() {
+  void refreshInboxCards();
+  void refreshDecisions();
+}
+
+function DeskPalette(props: Omit<ComponentProps<typeof CommandPaletteHost>, "cards" | "decisions" | "onOpen">) {
+  const cards = useInboxCards();
+  const decisions = useOpenDecisions();
+  return <CommandPaletteHost {...props} cards={cards} decisions={decisions} onOpen={refreshPaletteObjects} />;
+}
+
 export function App() {
   const { conn, runnerConn, archivedAgents, workspaces, providerUsage, agents, rosterLoaded } = usePaseo();
   const dot = statusDot({ runnerConn });
@@ -2135,7 +2147,31 @@ export function App() {
           }
         />
       )}
-      <CommandPaletteHost members={members} archived={archivedMembers} views={views} onAgent={onPaletteAgent} onTeam={onTeam} actions={paletteActions} />
+      <DeskPalette
+        members={members}
+        archived={archivedMembers}
+        views={views}
+        onAgent={onPaletteAgent}
+        onTeam={onTeam}
+        onLane={(squadId, laneId) => {
+          const squad = views.find((v) => v.team.id === squadId);
+          if (!squad) return;
+          const { pinned, done } = pinsForSquad(squad, { includeHidden: true });
+          const pin = [...pinned, ...done].find((p) => p.lane.id === laneId);
+          if (pin) void onQuickStart(pin);
+        }}
+        onCard={(squadId, cardId) => {
+          onTeam(squadId);
+          focusInboxCard(cardId);
+        }}
+        onDecision={() => {
+          const search = serializeUrlState({ team: null, agent: null, view: "decisions" }, location.search);
+          if (search === location.search) return;
+          history.pushState(null, "", `${location.pathname}${search}${location.hash}`);
+          window.dispatchEvent(new PopStateEvent("popstate"));
+        }}
+        actions={paletteActions}
+      />
       <BriefEditorHost />
       {!modal && profilesNeedSetup && !profilesSetupDismissed && <ProfileImportModal onClose={() => {}} />}
       {successorLead && (
