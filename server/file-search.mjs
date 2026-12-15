@@ -10,6 +10,7 @@ import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } f
 // These GETs expose file names / contents: owner-gated reads. Wire into isGatedRead (security S3) in one line.
 export const ADE_GATED_READ_PATHS = [
   "/__vibesquad/files", "/__vibesquad/search", "/__vibesquad/fs/list", "/__vibesquad/fs/read",
+  "/__vibesquad/blueprint/graph",
   "/__vibesquad/fs/resolve", "/__vibesquad/fs/watch", "/__vibesquad/darkroom/generated", "/__vibesquad/darkroom/asset",
 ];
 

@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { MAX_DEPTH, MAX_FILES, scanBlueprint } from "../server/blueprint/scanner.mjs";
+import { validateGraph } from "../server/blueprint/schema.mjs";
+
+function fixture(t) {
+  const root = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "blueprint-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return {
+    root,
+    put(file, content) {
+      const path = join(root, file);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, content);
+    },
+  };
+}
+
+test("React finds screens, static navigation, systems, unwired controls and duplicates", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", [
+    'import Detail from "./DetailView";',
+    'import { useStore } from "./store";',
+    'import { Routed as Settings } from "./Settings";',
+    'export default function App() {',
+    '  const noop = () => undefined;',
+    '  return <><Route path="/" element={<Detail />} />',
+    '    <Route path="/settings" element={<Settings />} />',
+    '    <Route path="/settings/" element={<Settings />} />',
+    '    <Link to="/settings">Settings</Link>',
+    '    <button onClick={() => setTab("detail")}>Detail</button>',
+    '    <button onClick={() => { /* TODO */ }}>Empty</button>',
+    '    <button onClick={noop}>No-op</button>',
+    '    <button>Unwired</button>',
+    '    <button onClick={() => navigate("/settings")}>Go</button>',
+    '    <form><button type="submit">Submit</button></form></>;',
+    '}',
+  ].join("\n"));
+  put("src/DetailView.tsx", 'export default function DetailView() { return <main />; }');
+  put("src/Settings.tsx", 'export function Routed() { return <main />; }');
+  put("src/LostPage.tsx", 'export const LostPage = () => <main />;');
+  put("src/other/LostPage.tsx", 'export const LostPage = () => <main />;');
+  put("src/store.ts", 'export const useStore = () => ({});');
+  put("src/routes.tsx", 'import Detail from "./DetailView";\nexport const routes = [{ path: "/other", element: <Detail /> }];');
+  const graph = scanBlueprint(root, { now: 100 });
+  assert.equal(validateGraph(graph), graph);
+  assert.deepEqual(graph.adapters, ["react"]);
+  const byLabel = (label) => graph.nodes.find((node) => node.label === label && !node.meta?.routeDeclaration);
+  assert.equal(byLabel("DetailView").status, "ok");
+  assert.equal(byLabel("store").kind, "system");
+  assert.equal(byLabel("Unwired").line, 13);
+  assert.deepEqual(graph.issues.filter(({ kind }) => kind === "unwired-control").map(({ label }) => label).sort(),
+    ["Empty", "No-op", "Unwired"]);
+  assert.equal(graph.summary.deadScreens, 3, JSON.stringify(graph.issues.filter(({ kind }) => kind === "dead-screen").map(({ label }) => label)));
+  assert.equal(graph.summary.duplicates, 4);
+  const detailButton = graph.nodes.find(({ kind, label }) => kind === "control" && label === "Detail");
+  assert.ok(graph.edges.some(({ from, to, kind }) => from === detailButton.id && to === byLabel("DetailView").id && kind === "state"));
+  assert.ok(graph.edges.some(({ from, kind }) => from === byLabel("Go").id && kind === "nav"));
+  assert.ok(graph.nodes.some(({ route }) => route === "/other"));
+  assert.deepEqual(scanBlueprint(root, { refresh: true, now: 100 }), graph);
+  assert.throws(() => validateGraph({ ...graph, summary: {} }), /summary/);
+});
+
+test("React resolves nested JSX and object route paths and entry renders", (t) => {
+  const { root, put } = fixture(t);
+  put("src/main.tsx", 'import { Shell } from "./Shell"; render(<Shell />);');
+  put("src/Shell.tsx", [
+    'import { Home } from "./Home";',
+    'export const Shell = () => <Routes><Route path="/account" element={<Home />}>',
+    '  <Route index element={<Home />} /><Route path="prefs" element={<Home />} />',
+    '</Route><Link to="/account/prefs">Preferences</Link></Routes>;',
+  ].join("\n"));
+  put("src/Home.tsx", 'export const Home = () => <main />;');
+  put("src/router.tsx", [
+    'import { Home } from "./Home";',
+    'export const routes = [{ path: "/shop", children: [{ path: "cart", Component: Home }] }];',
+  ].join("\n"));
+  const graph = scanBlueprint(root);
+  const node = graph.nodes.find(({ route }) => route === "/account/prefs");
+  const button = graph.nodes.find(({ label }) => label === "Preferences");
+  assert.ok(graph.edges.some(({ from, to }) => from === button.id && to === node.id));
+  assert.ok(graph.nodes.some(({ route }) => route === "/shop/cart"));
+  assert.equal(graph.nodes.find(({ label }) => label === "Shell").status, "ok");
+  assert.equal(graph.summary.duplicates, 0);
+});
+
+test("Godot reads scenes, attached scripts, connections, instantiation, UID entry and autoloads", (t) => {
+  const { root, put } = fixture(t);
+  put("project.godot", '[application]\nrun/main_scene="uid://main"\n[autoload]\nShared="*res://main.gd"\nCopy="*res://main.gd"');
+  put("main.tscn", [
+    '[gd_scene load_steps=3 format=3 uid="uid://main"]',
+    '[ext_resource type="Script" path="res://main.gd" id="1"]',
+    '[ext_resource type="PackedScene" path="res://Child.tscn" id="2"]',
+    '[node name="Main" type="Control"]',
+    'script = ExtResource("1")',
+    '[node name="Static" type="Button" parent="."]',
+    '[node name="ViaScript" type="TextureButton" parent="."]',
+    '[node name="Legacy" type="CheckButton" parent="."]',
+    '[node name="Idle" type="LinkButton" parent="."]',
+    '[node name="Child" parent="." instance=ExtResource("2")]',
+    '[connection signal="pressed" from="Static" to="." method="_open"]',
+  ].join("\n"));
+  put("main.gd", [
+    'extends Control',
+    'const PACKED = preload("res://Packed.tscn")',
+    '@onready var legacy = $Legacy',
+    'func _ready():',
+    '    $ViaScript.pressed.connect(_open)',
+    '    legacy.connect("pressed", Callable(self, "_open"))',
+    '    add_child(PACKED.instantiate())',
+    'func _open():',
+    '    get_tree().change_scene_to_file("res://Next.tscn")',
+    '    get_tree().change_scene_to_packed(load("res://Other.tscn"))',
+    '    # get_tree().change_scene_to_file("res://Lost.tscn")',
+  ].join("\n"));
+  for (const file of ["Child", "Packed", "Next", "Other", "Lost", "a/Repeated", "b/Repeated"]) {
+    put(file + ".tscn", "[gd_scene format=3]");
+  }
+  const graph = scanBlueprint(root, { now: 100 });
+  assert.deepEqual(graph.adapters, ["godot"]);
+  assert.equal(graph.summary.deadScreens, 3, JSON.stringify(graph.issues.filter(({ kind }) => kind === "dead-screen").map(({ label }) => label)));
+  assert.equal(graph.summary.duplicates, 4);
+  assert.deepEqual(graph.issues.filter(({ kind }) => kind === "unwired-control").map(({ label }) => label), ["Idle"]);
+  assert.deepEqual(graph.edges.filter(({ kind }) => kind === "signal").map(({ line }) => line).sort((a, b) => a - b), [5, 6, 11]);
+  assert.ok(graph.edges.some(({ line, label }) => line === 7 && label === "instantiate"));
+  assert.deepEqual(scanBlueprint(root, { refresh: true, now: 100 }), graph);
+});
+
+test("walk limits and cache options preserve bounded results and support refresh and expiration", (t) => {
+  const { root, put } = fixture(t);
+  put("App.tsx", "export function App() { return <main />; }");
+  put("a/OtherView.tsx", "export const OtherView = () => <main />;");
+  put("node_modules/HiddenView.tsx", "export const HiddenView = () => <main />;");
+  for (const options of [{ maxFiles: 1 }, { maxDepth: 0 }, { maxVisits: 1 }, { maxFileBytes: 1 }]) {
+    const graph = scanBlueprint(root, { ...options, now: 100 });
+    assert.equal(graph.truncated, true);
+    assert.equal(graph.cached, false);
+  }
+  const first = scanBlueprint(root, { now: 100 });
+  assert.equal(first.limits.maxFiles, MAX_FILES);
+  assert.equal(first.limits.maxDepth, MAX_DEPTH);
+  assert.equal(first.summary.screens, 2);
+  put("NewScreen.tsx", "export const NewScreen = () => <main />;");
+  assert.deepEqual(scanBlueprint(root, { now: 101 }), { ...first, cached: true });
+  assert.equal(scanBlueprint(root, { now: 102, refresh: true }).summary.screens, 3);
+  assert.equal(scanBlueprint(root, { now: 30_102 }).cached, false);
+});
+
+test("scanner skips external and internal file and directory links", (t) => {
+  const { root, put } = fixture(t);
+  const outside = fixture(t);
+  outside.put("ExternalPage.tsx", "export const ExternalPage = () => <main />;");
+  put("App.tsx", "export function App() { return <main />; }");
+  symlinkSync(outside.root, join(root, "directory"), "junction");
+  symlinkSync(join(outside.root, "ExternalPage.tsx"), join(root, "ExternalPage.tsx"), "file");
+  symlinkSync(join(root, "App.tsx"), join(root, "InternalPage.tsx"), "file");
+  assert.deepEqual(scanBlueprint(root).nodes.map(({ file }) => file), ["App.tsx"]);
+  assert.throws(() => scanBlueprint(join(root, "directory")), /Invalid Blueprint root/);
+});
