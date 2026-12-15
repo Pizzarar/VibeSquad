@@ -43,14 +43,16 @@ export function ContextChip({ teamId, laneId }: { teamId: string; laneId?: strin
   const project = team?.name ?? teamId;
   const location = lane ? `${project} › ${lane}` : project;
   const direction = contextDirectionParts(team?.direction);
+  const settings = contextDirectionParts({ priority: team?.direction?.priority, autonomy: team?.direction?.autonomy });
   const version = build?.teamId === teamId ? build.version : undefined;
   const summary = version && formatContextBuild(version);
   const details = summary && version ? `${summary.label} (${version.versionId})` : undefined;
   const title = [direction, location, details].filter(Boolean).join(" · ");
   return <span className="vs-context-chip vs-project-context" data-testid="context-chip" title={title} aria-label={title}>
-    {direction && <span className="vs-context-direction">{direction} · </span>}
-    <span>{location}{summary && " · "}</span>
-    {summary && <span>{summary.label} <span className="vs-context-build-id">{summary.shortId}</span></span>}
+    {team?.direction?.hold && <span className="vs-context-direction">Hold · </span>}
+    {settings && <span className="vs-context-direction vs-context-extra">{settings} · </span>}
+    <span>{location}</span>
+    {summary && <span className="vs-context-extra"> · {summary.label} <span className="vs-context-build-id">{summary.shortId}</span></span>}
   </span>;
 }
 

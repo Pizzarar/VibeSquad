@@ -46,7 +46,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
     </div>;
   }
   if (hidden) return null;
-  const compactPin = isAnswer && variant === "pin" && pinnedAnswerId === offer.id;
+  const compactPin = isAnswer && variant === "pin";
 
   const act = async (text: string) => {
     if (!tryAcquire(lock.current)) return;
@@ -80,7 +80,7 @@ export function DecisionCard({ agentId, offer, variant = "pin", answered = false
   return (
     <section className={`decision-card ${variant}${isAnswer ? " dc-answer" : ""}${compactPin ? " dc-compact-pin" : ""}`} data-testid={`decision-card-${variant}`} aria-label="Overlord decision">
       {agent && !hasHeader && <AgentContextChip agent={agent} />}
-      {!compactPin && <p className="dc-summary" data-testid="decision-summary">{offer.summary}</p>}
+      <p className="dc-summary" data-testid="decision-summary" title={compactPin ? offer.summary : undefined}>{offer.summary}</p>
       {!compactPin && offer.decides && <p className="dc-decides" data-testid="decision-decides">{offer.decides}</p>}
       <div className="dc-actions">
         {isAnswer ? (

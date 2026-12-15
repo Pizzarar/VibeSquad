@@ -19,7 +19,17 @@
 }
 
 .boring-agent-header > .vs-project-context {
-  min-inline-size: min-content;
+  min-inline-size: 0;
+  flex: 0 3 auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@container (max-width: 850px) {
+  .boring-agent-header > .vs-project-context .vs-context-extra {
+    display: none;
+  }
 }
 
 .decision-card > .vs-context-chip {
@@ -28,6 +38,14 @@
 
 .decision-card.dc-compact-pin {
   align-self: flex-start;
+  max-inline-size: calc(100% - 16px);
+  box-sizing: border-box;
+}
+
+.dc-compact-pin .dc-summary {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .decision-card.dc-answer .dc-actions {
@@ -64,4 +82,10 @@
   display: block;
   box-sizing: border-box;
   width: 100%;
+  min-height: 56px;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: var(--chat-font-size, 14px);
+  line-height: 1.45;
+  resize: vertical;
 }

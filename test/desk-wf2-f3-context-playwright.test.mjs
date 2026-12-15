@@ -10,8 +10,9 @@ const original = "Dispatching Art Painter and Art Director.";
 const absent = "Which retention window should we use?";
 const versionId = "pv_9f2c4e1ab7d04c89a3259f2c4e1ab7d0";
 
-test("Answer in context jumps in demo and keeps a Decision Desk reply undoable", { skip, timeout: 120_000 }, async (t) => {
+test("Answer in context jumps in demo and keeps Undo and delivers queued replies when leaving the chat", { skip, timeout: 120_000 }, async (t) => {
   const answers = [];
+  let failAnswer = false;
   const asker = { id: agentId, title: "UI Bois Lead", live: true };
   const question = (id, ask) => ({ id, ask, squad: "vibesquad", lane: "ui-bois", kind: "answer", ts: Date.now(), asker });
   let items = [question("ny-demo-original", original), question("ny-demo-missing", absent)];
@@ -30,7 +31,8 @@ test("Answer in context jumps in demo and keeps a Decision Desk reply undoable",
           if (path.endsWith("/decisions/answer")) {
             const body = route.request().postDataJSON();
             answers.push(...body.answers);
-            items = items.filter(item => !answers.some(answer => answer.id === item.id));
+            if (failAnswer) return route.fulfill({ status: 409, json: { error: "Asker session is gone" } });
+            items = items.filter(item => !body.answers.some(answer => answer.id === item.id));
             return route.fulfill({ json: { ok: true, results: body.answers.map(answer => ({ ...answer, status: "delivered" })) } });
           }
           return route.fulfill({ status: 404, json: {} });
@@ -55,8 +57,14 @@ test("Answer in context jumps in demo and keeps a Decision Desk reply undoable",
       assert.match(await chip.innerText(), /VibeSquad › UI Bois/i);
       assert.match(await chip.getAttribute("title"), new RegExp(versionId));
 
+      const composer = header.locator("..").locator(".composer textarea");
+      const font = locator => locator.evaluate(node => getComputedStyle(node).font);
+      assert.equal(await font(input), await font(composer));
+      assert.equal(await input.getAttribute("rows"), "2");
+      assert.equal((await input.boundingBox()).height, (await composer.boundingBox()).height);
       await input.fill("Keep 14 days.");
       await input.press("Control+Enter");
+      await form.getByRole("status").filter({ hasText: /Sending in [1-5]s/ }).waitFor();
       await form.getByRole("button", { name: "Undo" }).click();
       assert.deepEqual(answers, []);
       assert.equal(await input.inputValue(), "Keep 14 days.");
@@ -72,6 +80,27 @@ test("Answer in context jumps in demo and keeps a Decision Desk reply undoable",
       await input.press("Escape");
       await form.waitFor({ state: "hidden" });
       assert.equal(answers.length, 1);
+
+      const sendWhileLeaving = async (reply, status) => {
+        await input.fill(reply);
+        await input.press("Enter");
+        await form.getByRole("button", { name: "Undo" }).waitFor();
+        const response = page.waitForResponse(res => res.url().endsWith("/decisions/answer") && res.status() === status);
+        await desk();
+        await response;
+        await form.waitFor({ state: "hidden" });
+      };
+      failAnswer = true;
+      await desk();
+      await openQuestion("ny-demo-missing");
+      await sendWhileLeaving("Keep 30 days.", 409);
+      await page.getByRole("status").filter({ hasText: "Could not send answer: Asker session is gone" }).waitFor();
+
+      failAnswer = false;
+      await openQuestion("ny-demo-missing");
+      await sendWhileLeaving("Keep 30 days.", 200);
+      await page.getByTestId("boring-decision-card-ny-demo-missing").waitFor({ state: "hidden" });
+      assert.deepEqual(answers.slice(1), Array(2).fill({ id: "ny-demo-missing", choice: "reply", text: "Keep 30 days." }));
     } finally {
       await context.close();
     }
@@ -127,7 +156,12 @@ test("a chat question has one action and its pin clears after a composer reply",
       assert.match(await chip.innerText(), /Hold · push · build · Studio › Retention/);
       assert.equal(await chip.evaluate(node => node.scrollWidth > node.clientWidth), false);
       assert.equal(await pane.getByTestId("context-chip").count(), 1);
-      assert.equal(await page.getByTestId("decision-card-pin").getByRole("button", { name: "Dismiss" }).count(), 1);
+      const pin = page.getByTestId("decision-card-pin");
+      const summary = pin.getByTestId("decision-summary");
+      assert.equal(await summary.innerText(), absent);
+      assert.equal(await summary.getAttribute("title"), absent);
+      assert.equal(await summary.evaluate(node => getComputedStyle(node).whiteSpace), "nowrap");
+      assert.equal(await pin.getByRole("button", { name: "Dismiss" }).count(), 1);
       assert.equal(await questionAction.count(), 1);
 
       await questionAction.click();
@@ -143,6 +177,17 @@ test("a chat question has one action and its pin clears after a composer reply",
       await page.getByTestId("drawer-reload-agent-btn").click();
       await page.getByTestId("decision-card-pin").waitFor({ state: "hidden" });
       assert.equal(await questionAction.count(), 0);
+
+      await page.setViewportSize({ width: 1920, height: 1080 });
+      await page.getByTestId("boring-split-toggle").click();
+      await page.locator(".boring-chat-split").waitFor();
+      const splitChip = page.locator(".boring-chat-split").getByTestId("context-chip");
+      await splitChip.getByText("Studio › Retention").waitFor();
+      assert.equal(await splitChip.getByText("Nightly preview", { exact: false }).isVisible(), false);
+      assert.match(await splitChip.innerText(), /Hold · Studio › Retention/);
+      assert.match(await splitChip.getAttribute("title"), new RegExp(versionId));
+      assert.equal(await splitChip.evaluate(node => getComputedStyle(node).whiteSpace), "nowrap");
+      assert.equal(await header.getByTestId("boring-agent-name").evaluate(node => node.scrollWidth > node.clientWidth), false);
     } finally {
       await context.close();
     }
