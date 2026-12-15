@@ -1,39 +1,20 @@
 import { randomBytes } from "node:crypto";
-import { lstatSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
-import path from "node:path";
+import { readFileSync } from "node:fs";
 import { updateJsonFile } from "./file-lock.mjs";
+import { fail, isPlainObject, isValidEvidenceId, isValidObjectRef, storePath } from "./playable-store.mjs";
+
+export { isValidProjectSlug } from "./playable-store.mjs";
 
 export function isValidVersionId(id) {
   return typeof id === "string" && /^pv_[a-z0-9_-]{6,32}$/.test(id);
-}
-
-export function isValidProjectSlug(project) {
-  return typeof project === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/.test(project)
-    && !project.includes("..") && !project.endsWith(".");
 }
 
 export function isValidCommit(commit) {
   return typeof commit === "string" && /^[0-9a-fA-F]{7,40}$/.test(commit);
 }
 
-function fail(code, message) {
-  throw Object.assign(new Error(message), { code });
-}
-
-function storePath(project, { homeDir, baseDir } = {}) {
-  if (!isValidProjectSlug(project)) fail("INVALID_PROJECT", "Invalid project slug");
-  const home = homeDir || baseDir || process.env.VIBESQUAD_HOME || path.join(homedir(), ".vibesquad");
-  const base = path.resolve(home, "playable-versions");
-  const dir = path.resolve(base, project);
-  const file = path.join(dir, "versions.json");
-  if (path.dirname(dir) !== base) fail("INVALID_PROJECT", "Project escapes playable-versions");
-  for (const entry of [base, dir, file]) {
-    if (lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) {
-      fail("INVALID_STORE_PATH", "Unexpected symlink in playable-versions");
-    }
-  }
-  return file;
+function emptyPark() {
+  return { active: false, parkedAt: null, resumedAt: null, protectedVersionIds: [] };
 }
 
 function emptyStore(project) {
@@ -41,7 +22,7 @@ function emptyStore(project) {
     schemaVersion: 1, project, versions: [],
     session: {
       pinnedVersionId: null, pinnedAt: null, lastPlayedVersionId: null, lastPlayedAt: null,
-      incomingVersionIds: [],
+      incomingVersionIds: [], reviewPosition: null, contextRefs: [], parked: emptyPark(),
     },
   };
 }
@@ -51,12 +32,15 @@ function checkStore(store, project) {
     || !Array.isArray(store.session?.incomingVersionIds)) {
     fail("INVALID_STORE", "Invalid playable versions store");
   }
+  store.session.reviewPosition ??= null;
+  store.session.contextRefs ??= [];
+  store.session.parked ??= emptyPark();
   return store;
 }
 
 // Atomic replacement lets readers take a snapshot without creating a lock or file.
 function readStore(project, opts) {
-  const file = storePath(project, opts);
+  const file = storePath(project, "versions", opts);
   try {
     return checkStore(JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, "")), project);
   } catch (error) {
@@ -67,7 +51,7 @@ function readStore(project, opts) {
 
 async function changeStore(project, opts, mutate) {
   let result;
-  await updateJsonFile(storePath(project, opts), (store) => {
+  await updateJsonFile(storePath(project, "versions", opts), (store) => {
     result = mutate(checkStore(store, project));
   }, { fallback: emptyStore(project) });
   return result;
@@ -179,20 +163,23 @@ export function isProtectedVersion(version, session) {
     || version.versionId === session.lastPlayedVersionId;
 }
 
-async function changeProtection(project, versionId, ref, protect, opts) {
+async function changeProtection(project, versionId, ref, protect, opts, onAdded) {
   if (typeof ref !== "string" || !ref.trim()) fail("INVALID_REF", "Expected a non-empty protection ref");
   return changeStore(project, opts, store => {
     const version = protect ? readyVersion(store, versionId) : requireVersion(store, versionId);
     const refs = new Set(version.protectedBy);
-    if (protect) refs.add(ref);
-    else refs.delete(ref);
+    if (protect) {
+      // Detect new ownership under this lock so evidence rollback preserves existing refs.
+      if (!refs.has(ref)) onAdded?.();
+      refs.add(ref);
+    } else refs.delete(ref);
     version.protectedBy = [...refs];
     return version;
   });
 }
 
-export function protectVersion(project, versionId, ref, opts) {
-  return changeProtection(project, versionId, ref, true, opts);
+export function protectVersion(project, versionId, ref, opts, onAdded) {
+  return changeProtection(project, versionId, ref, true, opts, onAdded);
 }
 
 export function unprotectVersion(project, versionId, ref, opts) {
@@ -227,4 +214,83 @@ export async function pruneVersions(project, { keepUnprotected = 10, apply = fal
   }
 
   return apply ? changeStore(project, opts, prune) : prune(readStore(project, opts));
+}
+
+function reviewChanges({ reviewPosition, contextRefs }) {
+  const changes = {};
+  if (reviewPosition === null) changes.reviewPosition = null;
+  else if (reviewPosition !== undefined) {
+    if (!isPlainObject(reviewPosition)) fail("INVALID_REVIEW_POSITION", "Expected a review position object");
+    const position = {};
+    for (const [key, value] of Object.entries(reviewPosition)) {
+      if (key === "updatedAt" || value === undefined) continue;
+      if (!["objectRef", "promiseRef", "evidenceId", "cursor", "note"].includes(key)
+        || (value !== null && (typeof value !== "string"
+          || (key === "evidenceId" && !isValidEvidenceId(value))
+          || (key.endsWith("Ref") && !isValidObjectRef(value))))) {
+        fail("INVALID_REVIEW_POSITION", "Invalid review position field " + key);
+      }
+      position[key] = value;
+    }
+    changes.reviewPosition = position;
+  }
+  if (contextRefs !== undefined) {
+    const refs = Array.isArray(contextRefs) ? [...new Set(contextRefs)] : null;
+    if (!refs?.every(isValidObjectRef)) fail("INVALID_CONTEXT_REFS", "Expected an array of object refs");
+    changes.contextRefs = refs;
+  }
+  return changes;
+}
+
+function applyReview(session, changes, now) {
+  if (changes.reviewPosition) changes.reviewPosition.updatedAt = now;
+  return Object.assign(session, changes);
+}
+
+export async function updateReviewPosition(project, input = {}, opts) {
+  const changes = reviewChanges(input);
+  return changeStore(project, opts, ({ session }) => applyReview(session, changes, new Date().toISOString()));
+}
+
+// The park reference and the session move together in a single versions.json replacement.
+function setParkProtection({ versions, session }, targets) {
+  const previous = new Set(session.parked.protectedVersionIds);
+  for (const version of versions) {
+    if (targets.has(version.versionId)) {
+      if (!version.protectedBy.includes("session:park")) version.protectedBy.push("session:park");
+    } else if (previous.has(version.versionId)) {
+      version.protectedBy = version.protectedBy.filter(ref => ref !== "session:park");
+    }
+  }
+}
+
+export async function parkJudgingSession(project, { extraVersionIds = [], ...input } = {}, opts) {
+  const changes = reviewChanges(input);
+  const extras = Array.isArray(extraVersionIds) ? [...new Set(extraVersionIds)] : null;
+  if (!extras?.every(isValidVersionId)) fail("INVALID_VERSION_ID", "Expected an array of versionIds");
+  return changeStore(project, opts, store => {
+    const { session } = store;
+    const targets = new Set([session.pinnedVersionId, session.lastPlayedVersionId].filter(Boolean));
+    for (const id of targets) requireVersion(store, id);
+    for (const id of extras) {
+      readyVersion(store, id);
+      targets.add(id);
+    }
+    const now = new Date().toISOString();
+    applyReview(session, changes, now);
+    setParkProtection(store, targets);
+    session.parked = { active: true, parkedAt: now, resumedAt: null, protectedVersionIds: [...targets] };
+    return session;
+  });
+}
+
+export function resumeJudgingSession(project, opts) {
+  return changeStore(project, opts, store => {
+    setParkProtection(store, new Set());
+    const { pinnedVersionId, lastPlayedVersionId, reviewPosition, contextRefs, incomingVersionIds, parked } = store.session;
+    parked.active = false;
+    parked.resumedAt = new Date().toISOString();
+    parked.protectedVersionIds = [];
+    return { pinnedVersionId, lastPlayedVersionId, reviewPosition, contextRefs, incomingVersionIds, parked };
+  });
 }

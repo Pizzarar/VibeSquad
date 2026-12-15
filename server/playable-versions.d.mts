@@ -30,6 +30,28 @@ export interface JudgingSession {
   lastPlayedVersionId: string | null;
   lastPlayedAt: string | null;
   incomingVersionIds: string[];
+  reviewPosition: ReviewPosition | null;
+  contextRefs: string[];
+  parked: {
+    active: boolean;
+    parkedAt: string | null;
+    resumedAt: string | null;
+    protectedVersionIds: string[];
+  };
+}
+
+export interface ReviewPosition {
+  objectRef?: string | null;
+  evidenceId?: string | null;
+  promiseRef?: string | null;
+  cursor?: string | null;
+  note?: string | null;
+  updatedAt: string;
+}
+
+export interface ReviewUpdate {
+  reviewPosition?: Partial<ReviewPosition> | null;
+  contextRefs?: string[];
 }
 
 export interface PruneOptions {
@@ -68,3 +90,6 @@ export function markVersionPlayed(project: string, versionId: string, opts?: Sto
 export function protectVersion(project: string, versionId: string, ref: string, opts?: StoreOptions): Promise<PlayableVersion>;
 export function unprotectVersion(project: string, versionId: string, ref: string, opts?: StoreOptions): Promise<PlayableVersion>;
 export function pruneVersions(project: string, options?: PruneOptions, opts?: StoreOptions): Promise<PruneSummary>;
+export function updateReviewPosition(project: string, input?: ReviewUpdate, opts?: StoreOptions): Promise<JudgingSession>;
+export function parkJudgingSession(project: string, input?: ReviewUpdate & { extraVersionIds?: string[] }, opts?: StoreOptions): Promise<JudgingSession>;
+export function resumeJudgingSession(project: string, opts?: StoreOptions): Promise<Omit<JudgingSession, "pinnedAt" | "lastPlayedAt">>;
