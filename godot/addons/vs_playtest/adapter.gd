@@ -39,7 +39,8 @@ func get_cheats() -> Array[Dictionary]:
 ## Review encounters. Each has an id (stable slug matching ^[a-z0-9_-]+$), a label,
 ## and reach {scene: String, cheat?: {id: String, args?: Array}, seed?: String}.
 ## Optional fields are fixtures (JSON-safe Dictionary) and covers (Array of String refs).
-func get_encounters() -> Array[Dictionary]:
+## Return an Array of Dictionaries. The addon validates the result at runtime.
+func get_encounters() -> Variant:
 	return []
 
 

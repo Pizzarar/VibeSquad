@@ -70,10 +70,14 @@ static func cap_state(state: Variant) -> Variant:
 
 
 ## Drops malformed encounter headers and normalizes values for JSON consumers.
-static func clean_encounters(records: Array[Dictionary]) -> Array[Dictionary]:
+static func clean_encounters(records: Variant) -> Array[Dictionary]:
 	var out: Array[Dictionary] = []
+	if not records is Array:
+		return out
 	var slug := RegEx.create_from_string("\\A[a-z0-9_-]+\\z")
-	for record in records:
+	for record: Variant in records:
+		if not record is Dictionary:
+			continue
 		var id: Variant = record.get("id")
 		var label: Variant = record.get("label")
 		var reach: Variant = record.get("reach")

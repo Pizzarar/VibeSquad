@@ -89,6 +89,11 @@ class FullAdapter extends VSPlaytestAdapter:
 	func run_cheat(id: String, args: Array) -> Variant: return [id, args]
 
 
+class MalformedEncounterAdapter extends VSPlaytestAdapter:
+	var records: Variant
+	func get_encounters() -> Variant: return records
+
+
 func _initialize() -> void:
 	await _test_adapter_defaults()
 	_test_encounter_validation()
@@ -165,6 +170,8 @@ func _test_encounter_validation() -> void:
 		{"id": "blank-label", "label": " ", "reach": reach},
 		{"id": "bad-reach", "label": "Invalid reach", "reach": []},
 		{"id": "no-scene", "label": "Missing scene", "reach": {}},
+		{"id": "blank-scene", "label": "Blank scene", "reach": {"scene": "   "}},
+		{"id": "numeric-scene", "label": "Numeric scene", "reach": {"scene": 123}},
 		valid,
 	]
 	var clean := Payload.clean_encounters(records)
@@ -172,6 +179,10 @@ func _test_encounter_validation() -> void:
 	if clean.size() == 1:
 		check(clean[0]["reach"]["cheat"]["args"] == ["A/B"] and clean[0]["fixtures"]["pos"] == {"x": "inf", "y": 2.0}, "encounters: nested values are JSON-safe")
 	check(valid["fixtures"]["pos"] is Vector2, "encounters: sanitizer preserves adapter's input")
+	for records_value: Variant in [null, {}, "bad", 123]:
+		check(Payload.clean_encounters(records_value) == [], "encounters: rejects %s collection" % type_string(typeof(records_value)))
+	var mixed: Array = [null, 123, "bad", valid]
+	check(Payload.clean_encounters(mixed) == [Payload.json_safe(valid)], "encounters: mixed array keeps only valid record")
 
 
 func _test_json_safe_and_cap() -> void:
@@ -299,6 +310,11 @@ func _test_autoload_disabled_and_forwarding() -> void:
 	on.register_adapter(FullAdapter.new())
 	check(on.state() == {"hp": 3} and on.seed() == "s1" and on.cheats().size() == 1 and on.cheat("god", [1]) == ["god", [1]], "autoload: state/seed/cheats/cheat forward to adapter")
 	check(on.encounters() == [], "autoload: existing adapters inherit empty encounters")
+	var malformed := MalformedEncounterAdapter.new()
+	on.register_adapter(malformed)
+	for records_value: Variant in [null, {}, "bad", 123]:
+		malformed.records = records_value
+		check(on.encounters() == [], "autoload: ignores adapter returning %s encounters" % type_string(typeof(records_value)))
 	on.register_adapter(SampleAdapter.new())
 	var encounters: Array[Dictionary] = on.encounters()
 	check(encounters.size() == 2, "sample encounters: two review checkpoints")
