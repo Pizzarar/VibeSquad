@@ -1,0 +1,152 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import { diffSinceRead } from "../server/doc-reads.mjs";
+import {
+  filterProposalsForView, formatDiffHunks, getAuthBadgeInfo, parsePresentationDefaults, summarizeDocDiff,
+} from "../src/proposalsViewLogic.ts";
+
+const proposal = {
+  id: "prop-1", title: "Lane overview", summary: "Show the lane documents together.", status: "open", revision: 4,
+  authorizationState: "none", refs: ["decision:123"],
+  comparisons: [{ id: "cmp-1", label: "Documents", today: "Brief", proposed: "Brief and proposals" }],
+  assumptions: [
+    { id: "a1", text: "The owner will use both tabs", status: "unverified" },
+    { id: "a2", text: "The brief already exists", status: "verified" },
+  ],
+  dissents: [
+    { id: "d1", position: "Use one tab", status: "open" },
+    { id: "d2", position: "Remove the brief", status: "addressed" },
+  ],
+};
+const empty = { ...proposal, id: "prop-2", comparisons: [], assumptions: [], dissents: [] };
+
+test("all and compact preserve order and expose the appropriate level of detail", () => {
+  const all = filterProposalsForView([proposal, empty], "all");
+  assert.deepEqual(all.map((item) => item.details), [proposal, empty]);
+  const compact = filterProposalsForView([proposal, empty], "compact");
+  assert.deepEqual(compact.map((item) => item.id), [proposal.id, empty.id]);
+  assert.deepEqual(compact[0].counts, { comparisons: 1, assumptions: 2, dissents: 2 });
+  assert.equal(compact[0].title, proposal.title);
+  assert.equal(compact[0].status, proposal.status);
+  assert.equal(compact[0].auth.state, "none");
+  assert.equal(compact[0].details, undefined);
+  assert.deepEqual(compact[0].comparisons, []);
+  assert.deepEqual(compact[0].assumptions, []);
+  assert.deepEqual(compact[0].dissents, []);
+});
+
+test("focused views project comparison, unverified assumption, and open dissent rows", () => {
+  const proposals = [proposal, empty];
+  for (const [mode, field, ids] of [
+    ["today-vs-proposed", "comparisons", ["cmp-1"]],
+    ["open-assumptions", "assumptions", ["a1"]],
+    ["open-dissent", "dissents", ["d1"]],
+  ]) {
+    const visible = filterProposalsForView(proposals, mode);
+    assert.deepEqual(visible.map(({ id }) => id), [proposal.id]);
+    assert.deepEqual(visible[0][field].map(({ id }) => id), ids);
+    for (const other of ["comparisons", "assumptions", "dissents"].filter((key) => key !== field)) {
+      assert.deepEqual(visible[0][other], []);
+    }
+  }
+  assert.equal(proposal.assumptions.length, 2);
+  assert.equal(proposal.dissents.length, 2);
+});
+
+test("presentation defaults use the first matching lesson in API order", () => {
+  const ignored = { category: "process", title: "Compact", rule: "Use compact" };
+  const presentation = (rule) => ({ category: "presentation", title: "Proposal view", rule });
+  assert.equal(parsePresentationDefaults([ignored]), "all");
+  for (const [rule, mode] of [
+    ["Use compact", "compact"],
+    ["Use Today-vs-Proposed", "today-vs-proposed"],
+    ["Start with comparisons", "today-vs-proposed"],
+    ["Show open dissent", "open-dissent"],
+    ["Highlight assumptions", "open-assumptions"],
+  ]) {
+    assert.equal(parsePresentationDefaults([ignored, presentation(rule), presentation("Use compact")]), mode);
+  }
+});
+
+test("diff summaries format server line hunks, first reads, and proposal changes", () => {
+  const brief = diffSinceRead("brief", "same\nnew", { snapshot: "same\nold" });
+  assert.deepEqual(formatDiffHunks(brief.diff), ["  same", "- old", "+ new"]);
+  assert.deepEqual(summarizeDocDiff(brief), {
+    summary: "+1 / −1 lines", entries: [], lines: ["  same", "- old", "+ new"], truncated: false,
+  });
+  assert.equal(summarizeDocDiff(diffSinceRead("brief", "one", null)).summary, "No read saved yet.");
+  assert.equal(summarizeDocDiff({ ...brief, changed: false }).summary, "No changes since last read.");
+  const previous = { proposals: [proposal, { ...empty, title: "Previous" }] };
+  const current = { proposals: [
+    { ...proposal, title: "Updated", revision: 5 }, { ...empty, id: "prop-3", title: "Next" },
+  ] };
+  const diff = diffSinceRead("proposals", current, { snapshot: JSON.stringify(previous) });
+  assert.deepEqual(summarizeDocDiff(diff).entries, [
+    "Added Next (rev 4)", "Removed Previous (rev 4)", "Updated Updated (rev 4 → 5, title)",
+  ]);
+  assert.equal(summarizeDocDiff({ ...diff, truncated: true }).truncated, true);
+});
+
+test("authorization badges reflect server state and both revision numbers", () => {
+  assert.equal(getAuthBadgeInfo(proposal).label, "Draft / Not authorized");
+  assert.deepEqual(getAuthBadgeInfo({ ...proposal, authorizationState: "authorized" }), {
+    state: "authorized", label: "Authorized (rev 4)", tone: "ok",
+  });
+  const stale = { ...proposal, authorizationState: "stale", buildAuthorization: { revision: 3 } };
+  assert.equal(getAuthBadgeInfo(stale).label, "Stale (auth rev 3 / current rev 4)");
+  assert.equal(getAuthBadgeInfo({ ...stale, authorizationState: "revoked" }).label, "Revoked");
+  assert.equal(getAuthBadgeInfo({ revision: 4, buildAuthorization: { revision: 4 } }).state, "authorized");
+  assert.equal(getAuthBadgeInfo({ revision: 4, buildAuthorization: { revision: 3 } }).state, "stale");
+});
+
+const source = (name) => readFileSync(new URL(`../src/${name}.tsx`, import.meta.url), "utf8");
+const brief = source("BriefEditor");
+const view = source("ProposalsDocView");
+
+test("proposal filters only set React state and never drive fetching or agent messages", () => {
+  assert.match(view, /aria-pressed=\{currentMode === view\} onClick=\{\(\) => setMode\(view\)\}/);
+  assert.equal([...view.matchAll(/setMode\(/g)].length, 1);
+  assert.doesNotMatch(view, /\bsendMessage\b/);
+  assert.match(view, /\}, \[lane, team\]\);/);
+  assert.match(view, /filterProposalsForView\(data\?\.proposals \?\? \[\], currentMode\)/);
+  assert.match(view, /"lessons\?category=presentation"/);
+});
+
+test("brief saves preserve the write guard and notify only when the owner opts in", () => {
+  const save = brief.slice(brief.indexOf("const save ="), brief.indexOf("const over ="));
+  assert.match(brief, /\[notifyBrainstorm, setNotifyBrainstorm\] = useState\(false\)/);
+  assert.match(save, /briefShrinkWarning\(original, text\)[\s\S]*fetch\("\/__vibesquad\/brainstorm-summary"/);
+  assert.match(save, /if \(owner && notifyBrainstorm && live\) \{[^{}]*?try \{\s*await sendMessage\(/);
+  assert.equal([...brief.matchAll(/\bsendMessage\(/g)].length, 1);
+  assert.doesNotMatch(brief, /proposals\/authorize/);
+  assert.match(brief, /checked=\{notifyBrainstorm\}[\s\S]*Notify Brainstorm/);
+});
+
+test("brief entry point retains existing test IDs and both documents share the read controls", () => {
+  assert.deepEqual([...brief.matchAll(/data-testid="([^"]+)"/g)].map((match) => match[1]).sort(), [
+    "brief-edit-tab", "brief-editor-text", "brief-mermaid-preview", "brief-preview", "brief-preview-tab", "brief-save",
+  ]);
+  assert.match(brief, /useState<"brief" \| "proposals">\("brief"\)/);
+  assert.match(brief, /setTab\("brief"\)\}>Brief<\/button>/);
+  assert.match(brief, /setTab\("proposals"\); \}\}>Proposals<\/button>/);
+  assert.match(brief, /<ProposalsDocView lane=\{laneId\} team=\{squadId\} owner=\{owner\}/);
+  assert.match(brief, /<SinceLastRead[^>]*doc="brief"/);
+  assert.match(view, /<SinceLastRead[^>]*doc="proposals"/);
+  assert.match(view, /query.set\("doc", doc\)[\s\S]*doc-diff\?/);
+  assert.match(view, /post\("doc-diff\/mark-read", \{ lane, team, doc \}\)/);
+  assert.match(view, />Since last read<\/button>/);
+  assert.match(view, /"Mark read"/);
+});
+
+test("proposal editing and explicit owner authorization have separate write paths", () => {
+  const save = view.slice(view.indexOf("const saveEdit ="), view.indexOf("const changeAuthorization ="));
+  assert.match(save, /mutate\("proposals", \{\s*action: `upsert-\$\{edit.kind\}`, proposalId: edit.proposalId, patch:/);
+  assert.doesNotMatch(save, /authorize|sendMessage|changeAuthorization/);
+  assert.match(view, /post<MutationResponse>\(path, \{ lane, team, \.\.\.payload \}\)/);
+  assert.match(view, /if \(!owner \|\| busy \|\| edit \|\| !buildEligible\(proposal\)\) return/);
+  assert.match(view, /mutate\("proposals\/authorize", \{ proposalId: proposal.id, revision: proposal.revision \}\)/);
+  assert.match(view, /mutate\("proposals\/revoke-authorization", \{ proposalId: proposal.id \}\)/);
+  assert.match(view, /changeAuthorization\(details, false\)\}>Authorize build \(rev \{revision\}\)/);
+  assert.match(view, /changeAuthorization\(details, true\)\}>Revoke<\/button>/);
+});

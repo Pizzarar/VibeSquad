@@ -1,0 +1,72 @@
+import type { DocDiff, LineDiff } from "../server/doc-reads.mjs";
+import type { LessonEntry } from "../server/lessons.mjs";
+import type { ProposalBuildAuthState, ProposalRecord } from "../server/proposals.mjs";
+
+export type ProposalViewMode = "all" | "today-vs-proposed" | "open-assumptions" | "open-dissent" | "compact";
+export type ViewProposal = ProposalRecord & { authorizationState: ProposalBuildAuthState };
+
+export function getAuthBadgeInfo(proposal: Pick<ProposalRecord, "revision" | "buildAuthorization"> & {
+  authorizationState?: ProposalBuildAuthState;
+}) {
+  const auth = proposal.buildAuthorization;
+  const state = proposal.authorizationState ?? (auth?.revokedAt ? "revoked" :
+    !auth ? "none" : auth.revision === proposal.revision ? "authorized" : "stale");
+  switch (state) {
+    case "authorized": return { state, label: `Authorized (rev ${proposal.revision})`, tone: "ok" };
+    case "stale": return { state, label: `Stale (auth rev ${auth?.revision ?? "?"} / current rev ${proposal.revision})`, tone: "stat-alert" };
+    case "revoked": return { state, label: "Revoked", tone: "muted" };
+    case "none": return { state, label: "Draft / Not authorized", tone: "muted" };
+  }
+}
+
+export function filterProposalsForView(proposals: ViewProposal[], mode: ProposalViewMode) {
+  return proposals.flatMap((proposal) => {
+    const comparisons = mode === "all" || mode === "today-vs-proposed" ? proposal.comparisons : [];
+    const assumptions = mode === "all" ? proposal.assumptions : mode === "open-assumptions"
+      ? proposal.assumptions.filter((item) => item.status === "unverified") : [];
+    const dissents = mode === "all" ? proposal.dissents : mode === "open-dissent"
+      ? proposal.dissents.filter((item) => item.status === "open") : [];
+    if (mode !== "all" && mode !== "compact" && !comparisons.length && !assumptions.length && !dissents.length) return [];
+    const { id, title, status, revision } = proposal;
+    return [{
+      id, title, status, revision, auth: getAuthBadgeInfo(proposal), comparisons, assumptions, dissents,
+      details: mode === "all" ? proposal : undefined,
+      counts: { comparisons: proposal.comparisons.length, assumptions: proposal.assumptions.length, dissents: proposal.dissents.length },
+    }];
+  });
+}
+
+export function parsePresentationDefaults(lessons: Pick<LessonEntry, "category" | "title" | "rule">[]): ProposalViewMode {
+  // The API returns the shared presentation lessons newest first.
+  for (const { category, title, rule } of lessons) {
+    if (category !== "presentation") continue;
+    const words = `${title} ${rule}`.toLowerCase().replace(/[-–—]/g, " ");
+    if (/\bcompact\b/.test(words)) return "compact";
+    if (/\btoday\s+vs\.?\s+proposed\b|\bcomparisons?\b/.test(words)) return "today-vs-proposed";
+    if (/\bdissents?\b/.test(words)) return "open-dissent";
+    if (/\bassumptions?\b/.test(words)) return "open-assumptions";
+  }
+  return "all";
+}
+
+export function formatDiffHunks(diff: LineDiff) {
+  const prefix = { context: " ", add: "+", remove: "-" };
+  return diff.hunks.map(({ type, line }) => `${prefix[type]} ${line}`);
+}
+
+export function summarizeDocDiff({ firstRead, changed, truncated, diff }: DocDiff) {
+  if (firstRead) return { summary: "No read saved yet.", entries: [], lines: [], truncated };
+  if (!changed) return { summary: "No changes since last read.", entries: [], lines: [], truncated };
+  if ("lineDiff" in diff) {
+    const entries = [
+      ...diff.added.map(({ title, revision }) => `Added ${title} (rev ${revision})`),
+      ...diff.removed.map(({ title, revision }) => `Removed ${title} (rev ${revision})`),
+      ...diff.updated.map(({ title, beforeRevision, afterRevision, changes }) => {
+        const revision = beforeRevision === afterRevision ? `rev ${afterRevision}` : `rev ${beforeRevision} → ${afterRevision}`;
+        return `Updated ${title} (${[revision, ...changes].join(", ")})`;
+      }),
+    ];
+    return { summary: "Proposals changed since last read.", entries, lines: formatDiffHunks(diff.lineDiff), truncated };
+  }
+  return { summary: `+${diff.addedLines} / −${diff.removedLines} lines`, entries: [], lines: formatDiffHunks(diff), truncated };
+}
