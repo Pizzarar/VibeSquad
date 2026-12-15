@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { parseTrustArgs } from '../scripts/audit-trust.mjs';
+import { logItemId } from '../server/decisions.mjs';
 import { auditW1Scorecard, computeW1Scorecard, formatW1Scorecard } from '../scripts/w1-scorecard.mjs';
 
 const minute = 60_000;
@@ -334,4 +335,109 @@ test('audits Hub routing, squad-level rescues, boot logs, and resumable Haiku ba
   assert.equal(daily.agreement.total, 10);
   assert.equal(daily.labelerCost.runUsd, 0);
   assert.equal(cache().length, 10);
+});
+
+test('W2 calculates every friction row and counts Desk answers to avoidable asks as rescues', () => {
+  const ask = row(10, { type: 'needs-you', agent: 'rn-000000000001', text: 'Proceed with the approved plan?' });
+  const id = logItemId(squad, { ...ask, ts: new Date(ask.ts).toISOString() });
+  const answer = row(64, { type: 'you', refs: ['decision:' + id], text: 'Decision Desk: option 1 “Proceed” re “Proceed with the approved plan?”' });
+  const open = row(80, { type: 'needs-you', agent: 'rn-000000000002', text: 'Publish the beta?' });
+  const logs = [
+    handoff(), ask, open, answer,
+    row(25, { type: 'done', text: 'PASS', lane: 'background' }),
+    row(30, { type: 'decision', lane: 'hub', text: 'Pushed cleanup' }),
+    row(67, { type: 'decision', text: 'Bounced inbox card idea-12' }),
+    row(69, { type: 'decision', lane: 'hub', text: 'RiffBot re-routed idea-12' }),
+    ...['quota capped', 'waiting on reviewer', 'drain in progress', 'quiet-hours',
+      'owner approval', 'worker crash', 'missing context', 'unclassified failure'].map((text, i) =>
+      row(90 + i, { type: i === 7 ? 'done' : 'blocker', pass: i === 7 ? false : undefined, text })),
+  ];
+  const cards = [
+    { ...ask, id, ask: ask.text, answeredAt: answer.ts },
+    { ...open, id: logItemId(squad, { ...open, ts: new Date(open.ts).toISOString() }), ask: open.text, answeredAt: null },
+  ];
+  const needsYouLabels = new Map([
+    [id, { label: 'avoidable', labeler: 'haiku' }],
+    [cards[1].id, { label: 'genuine', labeler: 'regex-fallback' }],
+  ]);
+  const testWindow = { since: at(0), until: at(100) };
+  const report = computeW1Scorecard({
+    window: testWindow, logs, cards, needsYouLabels,
+    inputs: [owner(1, 'other', null), owner(61, 'other', null), owner(64, 'other', 'approval', answer.text)],
+    merges: [{ squad, lane, sha: '12345abc', mergedAtMs: at(28) }],
+    frictionSources: {
+      agents: [
+        { squad, lane, ts: at(62), stoppedAt: at(64), plan, costUsd: 2 },
+        { squad, lane, ts: at(70), stoppedAt: at(80), plan, costUsd: 4 },
+        { squad, lane: 'research', ts: at(70), explore: true, costUsd: 3 },
+      ],
+      fixOffers: 4,
+      fixers: { successorClasses: { 'duplicate dispatch': 2 }, fixAfterMerge: [['unit-fix', 'unit-base']] },
+      archives: [{ op: 'archive', commit: 'abc', at: new Date(at(75)).toISOString() }],
+      ship: { cardToHandoff: { n: 1, medianMs: minute }, handoffToDone: { n: 1, medianMs: 2 * minute },
+        doneToPushed: { n: 0, medianMs: null }, total: { n: 0, medianMs: null } },
+      goCards: 2,
+      subscriptions: { claude: 25 },
+    },
+  });
+  const f = report.friction;
+  assert.deepEqual(f.timeToFirstMeaningfulDecision, { medianMs: 3 * minute, p90Ms: 3 * minute, n: 1, returns: 1 });
+  assert.deepEqual(f.minutesToClearDecide, { medianMinutes: 3, p90Minutes: 3, n: 1 });
+  assert.deepEqual(f.authorizedProgressDuringAbsence, { donePass: 1, merges: 1, hubPushes: 1, gaps: 1 });
+  assert.deepEqual(f.genuineVsAvoidableNeedsYou, { genuine: 1, avoidable: 1, haiku: 1, regexFallback: 1, unclassified: 0, fixOffers: 4 });
+  assert.deepEqual(f.outstandingQuestions, { count: 1, medianAgeMs: 20 * minute, p90AgeMs: 20 * minute });
+  assert.deepEqual(f.misroutedThoughts, { inboxBounces: 1, unintendedDispatches: 1, riffBotHubReroutes: 1 });
+  assert.deepEqual(Object.values(f.stallsByCause), Array(8).fill(1));
+  assert.deepEqual(f.lostWorkDuplicateOpsRegressions, { archivedUnmergedCommits: 1, duplicateDispatches: 2, fixAfterMerge: 1 });
+  assert.equal(f.deliveryTimeCostPerPlan.stages.handoffToDone.medianMs, 2 * minute);
+  assert.deepEqual(f.deliveryTimeCostPerPlan.cost, { medianUsd: 6, meanUsd: 6, n: 1 });
+  assert.deepEqual(f.exploreSpendPerUsefulDiscovery, { spendUsd: 3, goCards: 2, agents: 1, usdPerGo: 1.5 });
+  assert.deepEqual(f.actualCost.subscriptions, { claude: 25 });
+  assert.deepEqual(report.plans[0].rescues.map(({ kind }) => kind), ['avoidable-needs-you']);
+  assert.equal(report.plans[0].steeringCount, 0);
+  assert.match(formatW1Scorecard(report), /Actual \$: subscriptions {"claude":25}/);
+});
+
+test('W2 shows reasons for missing observations and prices', () => {
+  const report = computeW1Scorecard({ window });
+  const output = formatW1Scorecard(report);
+  assert.match(output, /n\/a \(no retention log\)/);
+  assert.match(output, /n\/a \(no GO cards\).*GO cards 0/);
+  assert.match(output, /Actual \$: unset \(owner enters plan prices\)/);
+});
+
+test('W2 backfills a real Desk id and reuses its model label for the offline rescue tally', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.homedir(), '.cache', 'vs-test-tmp', 'w2-backfill-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const write = (name, content) => {
+    const file = path.join(home, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, content);
+  };
+  const iso = (offset) => new Date(at(offset)).toISOString();
+  const ask = { type: 'needs-you', lane, ts: iso(4), agent: 'rn-000000000001',
+    text: 'Proceed with the internal follow-up?', summary: 'Proceed with the internal follow-up?', do: 'continue' };
+  const id = logItemId(squad, ask);
+  write('teams/' + squad + '/log.jsonl', [
+    { type: 'handoff', ts: iso(0), lane, plan },
+    ask,
+    { type: 'you', ts: iso(5), lane, refs: ['decision:' + id], text: 'Decision Desk: lean "continue" re "Proceed with the internal follow-up?"' },
+  ].map(JSON.stringify).join('\n'));
+  write('settings.json', JSON.stringify({ usage: { subscriptions: { claude: 25 } } }));
+  let requests = 0;
+  const reviewRun = () => async ({ prompt }) => {
+    requests++;
+    assert.match(prompt, /Proceed with the internal follow-up/);
+    return { ok: true, text: JSON.stringify({ subtype: 'success', result: JSON.stringify({ label: 'avoidable' }) }) };
+  };
+  const options = { home, since: at(0), until: at(10) };
+  const warmed = await auditW1Scorecard({ ...options, backfill: true, reviewRun });
+  assert.equal(requests, 1);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(home, 'trust', 'needs-you-labels.jsonl'), 'utf8').trim()),
+    { id, model: 'claude-haiku-5-5', label: 'avoidable' });
+  const offline = await auditW1Scorecard({ ...options, noLlm: true });
+  assert.deepEqual(offline.friction, warmed.friction);
+  assert.deepEqual(offline.friction.actualCost.subscriptions, { claude: 25 });
+  assert.equal(offline.friction.genuineVsAvoidableNeedsYou.haiku, 1);
+  assert.equal(offline.plans[0].rescues[0].kind, 'avoidable-needs-you');
 });

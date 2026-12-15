@@ -1,15 +1,21 @@
 #!/usr/bin/env node
+import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  countClarificationClusters, countDeskReasks, decisionCards, parseTrustArgs, readComms, readGlobalBootLogs, readLogs, scrubSample,
+  countClarificationClusters, countDeskReasks, decisionCards, parseTrustArgs, readComms, readGlobalBootLogs, readLogs, scrubSample, shipTimings, summarizeTimings,
 } from './audit-trust.mjs';
-import { isDecisionApproval, isSystemNotice, REPORT_EVIDENCE } from './audit-owner-stamps.mjs';
-import { createCommsLabeler, labelComms, summarizeLabels } from './comms-labeler.mjs';
+import { fixerBucket, fixOfferBucket, isDecisionApproval, isSystemNotice, loadRuns, REPORT_EVIDENCE } from './audit-owner-stamps.mjs';
+import { createCommsLabeler, createNeedsYouLabeler, labelComms, summarizeLabels } from './comms-labeler.mjs';
 import { isHubLane, loadTeamsRegistry, resolveLaneQuery } from '../server/identity.mjs';
 import { readLaneCodes, readUsageLedger } from '../server/providers-catalog.mjs';
-import { readJsonFileWithBom } from '../server/user-settings.mjs';
+import { DECISION_REF_PREFIX, DECISIONS_LOOKBACK_MS, isOwnerYouEntry, labelItemId, logItemId, openDecisions } from '../server/decisions.mjs';
+import { readInboxCards } from '../server/inbox.mjs';
+import { isNeedsYouType } from '../server/needs-you-fields.mjs';
+import { ARCHIVE_LEDGER_FILE } from '../server/team-worktrees.mjs';
+import { resolveManagedWorktreeRoot } from '../server/scratch-paths.mjs';
+import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, readJsonFileWithBom } from '../server/user-settings.mjs';
 
 const MINUTE = 60_000;
 const DAY = 1440 * MINUTE;
@@ -19,10 +25,13 @@ const PLAN_PATH = /\bdocs[\\/]PLAN_[\w./\\-]+\.md\b/gi;
 const PRESENTATION = new Set(['clarify', 'reformat', 'missing-options', 'repeat-answered']);
 const MANUAL_STEP = /^(?:(?:i (?:just |manually )?|i (?:had to|went ahead and|will|['’]ll) )(?:(?:manually |just )?(?:git |vs ))?(?:restart(?:ed)?|push(?:ed)?|merg(?:e|ed))|(?:\/restart|(?:git (?:push|merge)|vs (?:restart|push|merge))))\b/i;
 const NEW_IDEA = /^(?:new idea\b|idea:\s|what if\b|i have an idea\b)/i;
+const tsOf = (value) => typeof value === 'number' ? value : Date.parse(value);
+const noValue = (reason) => ({ value: null, reason });
 const byTime = (a, b) => a.ts - b.ts;
 const laneKey = ({ squad, lane }) => JSON.stringify([squad, lane]);
 const inWindow = (ts, { since, until }) => ts >= since && ts < until;
 const date = (ts) => new Date(ts).toISOString();
+const needsYouValue = (labels) => labels['needs-you'] || labels[LEGACY_NEEDS_LABEL];
 const isRootLane = (squad, lane) => lane === 'hub' || lane === squad;
 const HISTORICAL_CODES = {
   bug: 'bug-chaser', per: 'perfection', rel: 'release-desk', pto: 'playtest-overlay',
@@ -284,16 +293,244 @@ function countBoots(events, window) {
   return { over8k, perDay: over8k / ((window.until - window.since) / DAY), target: 0 };
 }
 
+function deskTimestamp(entry) {
+  return typeof entry.rawTs === 'string' ? entry.rawTs : date(entry.ts);
+}
+
+function deskRefs(entry) {
+  return (entry.refs ?? []).filter((ref) => ref.startsWith(DECISION_REF_PREFIX))
+    .map((ref) => ref.slice(DECISION_REF_PREFIX.length));
+}
+
+function readDeskHistory(logs, cards, until, teams, agents, ownerNames) {
+  const agentIds = new Set(agents.map(({ id }) => id));
+  const isOwner = (entry) => isOwnerYouEntry(entry, { ownerNames, agentIds });
+  const grouped = groupBy(logs.filter((entry) => entry.ts < until &&
+    (isNeedsYouType(entry.type) || isOwner(entry) || entry.closes?.length)).sort(byTime), (entry) => entry.squad);
+  function lowerBound(entries, time) {
+    let start = 0;
+    let end = entries.length;
+    while (start < end) {
+      const mid = Math.floor((start + end) / 2);
+      if (entries[mid].ts < time) start = mid + 1;
+      else end = mid;
+    }
+    return start;
+  }
+  const snapshots = (now) => openDecisions({
+    squads: [...grouped].map(([id, entries]) => ({
+      id, entries: entries.slice(lowerBound(entries, now - DECISIONS_LOOKBACK_MS), lowerBound(entries, now))
+        .map((entry) => ({ ...entry, ts: deskTimestamp(entry) })),
+    })),
+    agents: agents.flatMap(({ snapshots: states, ...current }) => {
+      if (now === until) return [current];
+      const state = states?.findLast(({ ts }) => ts < now);
+      return state ? [{ ...current, ...state }] : [{ ...current, labels: { ...current.labels, 'needs-you': '', [LEGACY_NEEDS_LABEL]: '' } }];
+    }), teams, now, ownerNames,
+  });
+  const logged = cards.map((card) => ({
+    ...card, id: card.id ?? logItemId(card.squad, { ...card, ts: deskTimestamp(card) }),
+  }));
+  const labelHistory = agents.flatMap((agent) => (agent.snapshots ?? []).flatMap((state) => {
+    const value = needsYouValue(state.labels);
+    if (!value || value === 'cleared' || state.archived || state.status === 'closed') return [];
+    const ask = String(state.labels['needs-you-reason'] || state.labels[LEGACY_NEEDS_REASON] || value).replace(/\s+/g, ' ').trim();
+    const squad = state.labels.team;
+    const lane = state.labels.lane;
+    if (!ask || !squad || !lane) return [];
+    const at = String(state.labels['needs-you-at'] ?? '').trim();
+    const id = labelItemId(agent.id, at, ask);
+    return [{ id, squad, lane, ts: Number.isFinite(tsOf(at)) ? tsOf(at) : state.updatedAt, ask, askerId: agent.id, source: 'label' }];
+  }));
+  const loggedAsks = new Set(logged.map((log) => JSON.stringify([log.squad, log.agent,
+    String(log.text ?? '').replace(/\s+/g, ' ').trim().toLowerCase()])));
+  const historical = new Map(logged.map((card) => [card.id, card]));
+  for (const card of labelHistory) {
+    if (!historical.has(card.id) && !loggedAsks.has(JSON.stringify([card.squad, card.askerId, card.ask.toLowerCase()]))) {
+      historical.set(card.id, card);
+    }
+  }
+  const history = [...historical.values()];
+  const cardById = new Map(history.map((card) => [card.id, card]));
+  const interactions = logs.filter((entry) => entry.ts < until && isOwner(entry) &&
+    (!isSystemNotice(entry.text ?? '') || deskRefs(entry).length));
+  const answered = new Set();
+  const decisions = interactions.slice().sort(byTime).flatMap((entry) => {
+    const [id] = deskRefs(entry);
+    if (!id || answered.has(id) || /^Decision Desk: dismissed\b/i.test(entry.text)) return [];
+    const card = cardById.get(id);
+    if (card && (card.squad !== entry.squad || card.ts > entry.ts)) return [];
+    answered.add(id);
+    return [{ ...entry, decisionId: id, lane: card?.lane ?? entry.lane }];
+  });
+  const open = snapshots(until);
+  const labelChanges = agents.flatMap((agent) => (agent.snapshots ?? []).map(({ ts }) => ts));
+  return { history, interactions, decisions, open, snapshots, labelChanges };
+}
+
+function ownerSessions(inputs, decisions, interactions, window) {
+  const times = [...new Set([...inputs, ...interactions].map(({ ts }) => ts))].sort((a, b) => a - b);
+  const picks = [...decisions.map(({ ts }) => ts), ...inputs.filter(({ sub, text }) =>
+    sub === 'approval' || isDecisionApproval(text) || /^Alt:\s/i.test(text ?? '')).map(({ ts }) => ts)].sort((a, b) => a - b);
+  const gaps = [];
+  const returns = [];
+  for (let i = 1; i < times.length; i++) {
+    const ts = times[i];
+    if (ts - times[i - 1] < 60 * MINUTE) continue;
+    gaps.push({ start: times[i - 1], end: ts });
+    if (inWindow(ts, window)) returns.push({ ts });
+  }
+  // A long ongoing gap is observable even while the owner has yet to return.
+  if (times.length && window.until - times.at(-1) >= 60 * MINUTE) gaps.push({ start: times.at(-1), end: window.until });
+  return {
+    times, gaps,
+    returns: returns.map(({ ts }, i) => {
+      const end = returns[i + 1]?.ts ?? window.until;
+      return { ts, end, firstPick: picks.find((pick) => pick >= ts && pick < end),
+        answers: decisions.filter((answer) => answer.ts >= ts && answer.ts < end).sort(byTime) };
+    }),
+  };
+}
+
+const STALL_CAUSES = [
+  ['quota', /\b(?:quota|capped|rate limit|capacity returns|no eligible pool|429)\b/i],
+  ['review-waits', /\b(?:review(?:er)?|cross.family|verdict)\b/i],
+  ['restart/drain', /\b(?:restart|drain|maintenance)\w*\b/i],
+  ['quiet-hours', /\bquiet[- ]hours\b/i],
+  ['owner-wait', /\b(?:owner(?:[ -](?:wait|GO|approval|call|decision))?|needs.you|desk (?:answer|pick))\b/i],
+  ['crash/no-report', /\b(?:crash\w*|no[- ]report|no (?:done|verdict)|timeout|died|exited)\b/i],
+  ['missing-context', /\b(?:missing context|context loss|lost context|bad brief|missing (?:brief|handoff))\b/i],
+];
+
+function frictionMetrics({ window, logs, timeline, desk, plans, merges, isRoot, resolveLane, needsYouLabels, sources }) {
+  const rows = logs.filter(({ ts }) => inWindow(ts, window));
+  const { times, gaps, returns } = timeline;
+  const duringAbsence = (ts) => inWindow(ts, window) && gaps.some(({ start, end }) => ts > start && ts < end);
+  const first = returns.flatMap(({ ts, firstPick }) => firstPick === undefined ? [] : [firstPick - ts]);
+  const closures = [...new Set([
+    ...rows.filter((entry) => entry.type === 'decision' && entry.closes?.length).map(({ ts }) => ts),
+    ...desk.interactions.map(({ ts }) => ts),
+    ...desk.history.map(({ ts }) => ts + DECISIONS_LOOKBACK_MS + 1),
+    ...desk.labelChanges,
+  ])].sort((a, b) => a - b);
+  const clear = returns.flatMap(({ ts, end, answers }) => {
+    if (!desk.snapshots(ts).length) return [];
+    const candidates = closures.filter((time) => time >= ts && time < end);
+    const cleared = candidates.find((time) => !desk.snapshots(time + 1).length);
+    const stop = cleared ?? answers.at(-1)?.ts;
+    return stop === undefined ? [] : [(stop - ts) / MINUTE];
+  });
+  const clearTiming = summarizeTimings(clear);
+  const { medianMs, p90Ms, n } = summarizeTimings(desk.open.map(({ ts }) => Math.max(0, window.until - ts)));
+  const blockers = { genuine: 0, avoidable: 0, haiku: 0, regexFallback: 0, unclassified: 0,
+    fixOffers: sources.fixOffers ?? noValue('no agent output source') };
+  for (const card of new Map([...desk.history.filter(({ ts }) => inWindow(ts, window)), ...desk.open]
+    .map((card) => [card.id, card])).values()) {
+    const label = needsYouLabels.get(card.id);
+    if (!label) { blockers.unclassified++; continue; }
+    blockers[label.label]++;
+    blockers[label.labeler === 'haiku' ? 'haiku' : 'regexFallback']++;
+  }
+
+  const stalls = Object.fromEntries([...STALL_CAUSES.map(([key]) => [key, 0]), ['other', 0]]);
+  for (const entry of rows) {
+    // Match the usage autonomy stall cohort: blockers and failed completions.
+    if (entry.type !== 'blocker' && !(entry.type === 'done' && isFailed(entry))) continue;
+    const cause = STALL_CAUSES.find(([, pattern]) => pattern.test(references(entry)))?.[0] ?? 'other';
+    stalls[cause]++;
+  }
+
+  const planCost = new Map();
+  const explore = sources.agents?.filter((agent) => agent.explore) ?? [];
+  let exploreSpend = 0;
+  let hasExploreCost = false;
+  for (const agent of sources.agents ?? []) {
+    if (!Number.isFinite(agent.costUsd)) continue;
+    if (agent.explore) {
+      hasExploreCost = true;
+      exploreSpend += agent.costUsd;
+    }
+    if (!agent.plan) continue;
+    const plan = matchingPlan({ plan: agent.plan }, plans.filter((candidate) =>
+      candidate.squad === agent.squad && candidate.lane === resolveLane(agent.squad, agent.lane ?? '')));
+    if (plan) planCost.set(plan, (planCost.get(plan) ?? 0) + agent.costUsd);
+  }
+  const costs = perPlan([...planCost.values()]);
+  const goCards = sources.goCards ?? 0;
+  const fixedUnits = new Set([
+    ...merges.filter((merge) => merge.fixedAfterMerge && inWindow(merge.mergedAtMs, window))
+      .map((merge) => merge.unit ?? merge.sha ?? merge),
+    ...(sources.fixers?.fixAfterMerge.map(([unit]) => unit) ?? []),
+  ]);
+  const archiveCount = sources.archives == null ? noValue('no retention log') :
+    new Set(sources.archives.filter((entry) => entry.op === 'archive' && entry.commit && inWindow(tsOf(entry.at), window))
+      .map(({ commit }) => commit)).size;
+  return {
+    timeToFirstMeaningfulDecision: { ...summarizeTimings(first), returns: returns.length },
+    minutesToClearDecide: { medianMinutes: clearTiming.medianMs, p90Minutes: clearTiming.p90Ms, n: clearTiming.n },
+    authorizedProgressDuringAbsence: {
+      donePass: rows.filter((entry) => isPass(entry) && duringAbsence(entry.ts)).length,
+      merges: new Set(merges.filter(({ mergedAtMs }) => duringAbsence(mergedAtMs)).map((merge) => merge.sha ?? merge)).size,
+      hubPushes: rows.filter((entry) => hubPush(entry, resolveLane, isRoot) && duringAbsence(entry.ts)).length,
+      gaps: gaps.filter(({ end }) => end > window.since).length,
+    },
+    genuineVsAvoidableNeedsYou: blockers,
+    outstandingQuestions: { count: n, medianAgeMs: medianMs, p90AgeMs: p90Ms },
+    misroutedThoughts: {
+      inboxBounces: rows.filter((entry) => entry.action === 'bounce' ||
+        (['decision', 'handoff', 'metric'].includes(entry.type) &&
+         (/\b(?:bounced? (?:inbox |combined )?(?:card |idea-|#)|inbox bounce[d:]?\s)/i.test(entry.text) ||
+          /\bidea-\d+\b.*\bbounced to\b/i.test(entry.text)))).length,
+      unintendedDispatches: sources.agents?.filter((agent) => inWindow(agent.ts, window) &&
+        agent.stoppedAt >= agent.ts && agent.stoppedAt - agent.ts < 10 * MINUTE &&
+        times.some((ts) => ts <= agent.ts && agent.ts - ts < 10 * MINUTE)).length ?? noValue('no agent lifecycle source'),
+      riffBotHubReroutes: rows.filter((entry) => (isRoot(entry.squad, entry.lane) || /riffbot/i.test(entry.agent ?? '')) &&
+        /\b(?:re[- ]?rout(?:e|ed|ing)|routed owner)\b/i.test(entry.text)).length,
+    },
+    stallsByCause: stalls,
+    lostWorkDuplicateOpsRegressions: {
+      archivedUnmergedCommits: archiveCount,
+      duplicateDispatches: sources.fixers?.successorClasses['duplicate dispatch'] ?? noValue('no agent lifecycle source'),
+      fixAfterMerge: fixedUnits.size,
+    },
+    deliveryTimeCostPerPlan: {
+      stages: sources.ship ?? Object.fromEntries(['cardToHandoff', 'handoffToDone', 'doneToPushed', 'total']
+        .map((stage) => [stage, summarizeTimings([])])),
+      cost: { medianUsd: costs.median, meanUsd: costs.mean, n: planCost.size },
+    },
+    exploreSpendPerUsefulDiscovery: {
+      spendUsd: hasExploreCost ? exploreSpend : null, goCards, agents: explore.length,
+      usdPerGo: goCards && hasExploreCost ? exploreSpend / goCards : null,
+    },
+    actualCost: { subscriptions: sources.subscriptions ?? null },
+  };
+}
+
 /** Pure scorecard over normalized trust events, epoch-ms timestamps, and boot metric events. */
 export function computeW1Scorecard({
   window, logs = [], inputs = [], evidence = [], cards = [], merges = [], bootEvents = readBootEvents(logs),
   resolveLane = (_squad, lane) => lane.toLowerCase(), isRoot = isRootLane, identities = new Map(),
-  classifyAvoidableNeedsYou = () => false,
+  classifyAvoidableNeedsYou = () => false, needsYouLabels = new Map(), frictionSources = {},
+  teams = [], deskAgents = [], ownerNames = ['you'], ownerTimelineInputs = inputs,
 }) {
   const canonical = (row) => ({ ...row, lane: resolveLane(row.squad, row.lane ?? '') });
   const orderedLogs = logs.filter((entry) => entry.ts < window.until).map(canonical).sort(byTime);
   const plans = planLifecycle(orderedLogs, window, resolveLane, isRoot);
   const ownerInputs = inputs.filter((input) => inWindow(input.ts, window)).map(canonical).sort(byTime);
+  const desk = readDeskHistory(logs, cards, window.until, teams, deskAgents, ownerNames);
+  const timeline = ownerSessions(ownerTimelineInputs, desk.decisions, desk.interactions, window);
+  const avoidableAnswers = desk.decisions.filter((entry) => inWindow(entry.ts, window) &&
+    needsYouLabels.get(entry.decisionId)?.label === 'avoidable');
+  // Desk answers are recorded in the team log even when delivery produces no owner transcript input.
+  // Collapse a transcript copy of the same delivered answer so it contributes one rescue.
+  for (const entry of avoidableAnswers) {
+    const delivered = ownerInputs.find((input) => !input.decisionId && input.squad === entry.squad &&
+      input.lane === resolveLane(entry.squad, entry.lane) && Math.abs(input.ts - entry.ts) <= MINUTE &&
+      input.text?.trim() === entry.text?.trim());
+    if (delivered) delivered.decisionId = entry.decisionId;
+    else ownerInputs.push(canonical(entry));
+  }
+  ownerInputs.sort(byTime);
   const attributed = attributeInputs(ownerInputs, plans, { until: window.until, resolveLane, isRoot, identities });
   const reports = groupBy([...evidence, ...orderedLogs.filter((entry) =>
     !isSystemNotice(entry.text ?? '') && (['commit', 'report', 'output', 'done'].includes(entry.type) ||
@@ -321,7 +558,7 @@ export function computeW1Scorecard({
         sub === 'new-idea' || (bucket === 'other' && sub == null && NEW_IDEA.test(text.trim()));
       let kind;
       if (!approved && MANUAL_STEP.test(text.trim())) kind = 'manual-agent-step';
-      else if (classifyAvoidableNeedsYou(input, plan)) kind = 'avoidable-needs-you';
+      else if (needsYouLabels.get(input.decisionId)?.label === 'avoidable' || classifyAvoidableNeedsYou(input, plan)) kind = 'avoidable-needs-you';
       else if (steering) steeringCount++;
       else if (bucket === 'presentation' && PRESENTATION.has(sub)) kind = sub;
       else if (bucket === 'misunderstood') kind = 'misunderstood';
@@ -375,8 +612,45 @@ export function computeW1Scorecard({
     reopenedJudgments: { total: reversals + deskReasks, reversals, deskReasks },
     repeatedClarifications: countClarificationClusters(ownerInputs),
     briefGuard: countBoots(bootEvents, window),
+    friction: frictionMetrics({ window, logs: orderedLogs, timeline, desk, plans, merges, isRoot, resolveLane,
+      needsYouLabels, sources: frictionSources }),
     plans: plans.map(({ handoffs, ...plan }) => plan),
   };
+}
+
+function formatFriction(friction) {
+  const format = (n) => Number(n.toFixed(4));
+  const value = (entry) => typeof entry === 'number' ? format(entry) : `n/a (${entry.reason})`;
+  const latency = (median, p90, n, unit, missing) => n
+    ? `median ${format(median)} ${unit}, p90 ${format(p90)} ${unit} (n=${n})`
+    : `n/a (${missing}, n=0)`;
+  const { timeToFirstMeaningfulDecision: first, minutesToClearDecide: clear,
+    authorizedProgressDuringAbsence: progress, genuineVsAvoidableNeedsYou: blockers,
+    outstandingQuestions: outstanding, misroutedThoughts: routes, stallsByCause: stalls,
+    lostWorkDuplicateOpsRegressions: lost, deliveryTimeCostPerPlan: delivery,
+    exploreSpendPerUsefulDiscovery: explore, actualCost } = friction;
+  const stages = Object.entries(delivery.stages).map(([stage, { medianMs, n }]) =>
+    `${stage} ${n ? `median ${format(medianMs)} ms (n=${n})` : 'n/a (no stage samples, n=0)'}`).join(', ');
+  const cost = delivery.cost.n
+    ? `median ${format(delivery.cost.medianUsd)} USD, mean ${format(delivery.cost.meanUsd)} USD (n=${delivery.cost.n})`
+    : 'n/a (no plan-labeled agent costs, n=0)';
+  const spend = explore.spendUsd === null ? 'n/a (no recorded Explore costs)' : `${format(explore.spendUsd)} USD`;
+  const discovery = explore.usdPerGo === null ? `n/a (${explore.goCards ? 'no recorded Explore costs' : 'no GO cards'})`
+    : `${format(explore.usdPerGo)} USD/GO`;
+  return [
+    'Friction',
+    `Time to first meaningful decision: ${latency(first.medianMs, first.p90Ms, first.n, 'ms', 'no return with a decision')} | returns ${first.returns}`,
+    `Minutes to clear Decide: ${latency(clear.medianMinutes, clear.p90Minutes, clear.n, 'min', 'no return with open questions and a closure or answer')}`,
+    `Authorized progress during absence: done PASS ${progress.donePass}, merges ${progress.merges}, Hub pushes ${progress.hubPushes} (gaps ${progress.gaps})`,
+    `Genuine blockers vs avoidable permission requests: genuine ${blockers.genuine}, avoidable ${blockers.avoidable} (Haiku ${blockers.haiku}, regex fallback ${blockers.regexFallback}, unclassified ${blockers.unclassified}); STAMPS bucket-5 fix offers ${value(blockers.fixOffers)}`,
+    `Outstanding questions & age: ${outstanding.count} open; ${latency(outstanding.medianAgeMs, outstanding.p90AgeMs, outstanding.count, 'ms', 'no open questions')}`,
+    `Misrouted thoughts / unintended dispatches: inbox bounces ${routes.inboxBounces}, unintended dispatches ${value(routes.unintendedDispatches)}, RiffBot/Hub re-routes ${routes.riffBotHubReroutes}`,
+    `Stalls by cause: ${Object.entries(stalls).map(([key, count]) => `${key} ${count}`).join(', ')}`,
+    `Lost work / duplicate ops / regressions: archived-unmerged commits ${value(lost.archivedUnmergedCommits)}, duplicate dispatches ${value(lost.duplicateDispatches)}, fix-after-merge ${value(lost.fixAfterMerge)}`,
+    `Delivery time / cost per plan: ${stages} | agent cost ${cost}`,
+    `Explore spend per useful discovery: ${discovery} (spend ${spend}, GO cards ${explore.goCards}, agents ${explore.agents})`,
+    `Actual $: ${actualCost.subscriptions === null ? 'unset (owner enters plan prices)' : `subscriptions ${JSON.stringify(actualCost.subscriptions)}`}`,
+  ];
 }
 
 export function formatW1Scorecard(report) {
@@ -397,7 +671,117 @@ export function formatW1Scorecard(report) {
     `Reopened judgments: ${reopened.total} (${reopened.reversals} reversals, ${reopened.deskReasks} Desk re-asks)`,
     `Repeated clarification clusters: ${report.repeatedClarifications}`,
     `8k brief guard: ${number(briefGuard.perDay)} worker boots > 8k/day (target: ${briefGuard.target})`,
+    ...formatFriction(report.friction),
   ].join('\n');
+}
+
+function readJsonLines(file, filter = () => true) {
+  let content;
+  try { content = fs.readFileSync(file, 'utf8'); } catch (err) {
+    if (err.code === 'ENOENT') return null;
+    throw err;
+  }
+  return content.split('\n').filter(filter).flatMap((line) => {
+    try { return [JSON.parse(line)]; } catch { return []; }
+  });
+}
+
+function readFrictionAgents(home, window) {
+  const agents = [];
+  const deskAgents = [];
+  let lastOwnerBeforeWindow = -Infinity;
+  const dir = path.join(home, 'runner', 'agents');
+  const archivedDir = path.join(home, 'runner', 'agents-archive');
+  const seen = new Set();
+  for (const folder of [dir, archivedDir]) {
+    if (!fs.existsSync(folder)) continue;
+    for (const file of fs.readdirSync(folder)) {
+      if (!file.endsWith('.jsonl') || seen.has(file)) continue;
+      seen.add(file);
+      const location = path.join(folder, file);
+      if (folder === archivedDir && (fs.statSync(location, { throwIfNoEntry: false })?.mtimeMs ?? 0) < window.since) continue;
+      const events = readJsonLines(location, (line) =>
+        /"type"\s*:\s*"(?:created|meta|archive|unarchive|cancel|exit|status|session|turn_done)"/.test(line) ||
+        (/"type"\s*:\s*"input"/.test(line) && /"owner"\s*:\s*true/.test(line))) ?? [];
+      const created = events.find((event) => event.type === 'created');
+      if (!created || tsOf(created.ts) >= window.until) continue;
+      const ts = tsOf(created.ts);
+      let meta = created.meta ?? {};
+      let archived = folder === archivedDir;
+      let exited = false;
+      let status;
+      let hasSession = false;
+      let wasOnDesk = false;
+      let changedAt = ts;
+      const snapshots = [];
+      const agentSnapshot = (at) => {
+        const labels = { ...meta.labels };
+        for (const key of ['team', 'lane', 'role']) if (meta[key]) labels[key] = meta[key];
+        return { ts: at, labels, archived, updatedAt: changedAt,
+          resumable: status === 'lost' && hasSession && !exited, status: exited ? 'closed' : status };
+      };
+      let stoppedAt;
+      let costUsd;
+      for (const event of events) {
+        const at = tsOf(event.ts);
+        if (at >= window.until) continue;
+        if (event.type === 'input' && event.owner === true && at < window.since &&
+            typeof event.text === 'string' && event.text.trim() && !isSystemNotice(event.text)) {
+          lastOwnerBeforeWindow = Math.max(lastOwnerBeforeWindow, at);
+        }
+        if (event.type === 'meta') {
+          meta = { ...meta, ...event.patch, labels: { ...meta.labels, ...event.patch?.labels } };
+          if (event.patch?.labels && ('needs-you' in event.patch.labels || LEGACY_NEEDS_LABEL in event.patch.labels)) changedAt = at;
+        }
+        if (event.type === 'session' && event.sessionId) hasSession = true;
+        if (event.type === 'status') status = event.status ?? event.state;
+        if (event.type === 'archive' || event.type === 'unarchive') archived = event.type === 'archive';
+        if (event.type === 'exit') exited = true;
+        if (event.type === 'archive' || event.type === 'cancel' ||
+            (event.type === 'status' && /^cancel(?:led|ed)$/.test(status))) stoppedAt ??= at;
+        if (event.type === 'turn_done' && inWindow(at, window) && Number.isFinite(event.costUsd)) {
+          costUsd = (costUsd ?? 0) + event.costUsd;
+        }
+        const onDesk = Boolean(needsYouValue(meta.labels ?? {}));
+        if ((onDesk || wasOnDesk) && ['created', 'meta', 'archive', 'unarchive', 'exit', 'status', 'session'].includes(event.type)) {
+          snapshots.push(agentSnapshot(at));
+        }
+        wasOnDesk = onDesk;
+      }
+      const labels = meta.labels ?? {};
+      const id = file.slice(0, -6);
+      const lane = labels.lane ?? meta.lane;
+      const squad = labels.team ?? meta.team;
+      const plan = labels.plan ?? labels['vs.plan'] ?? created.meta?.plan ?? meta.plan ?? labels.job?.match(PLAN_PATH)?.[0];
+      const explore = /\b(?:conference(?:-room)?|research)\b/i.test([lane, labels.role, labels.job, meta.role, meta.profile].join(' '));
+      // Keep the spawn-time plan association if a live agent's labels have since moved.
+      agents.push({ id, ts, squad, lane, plan: created.meta?.labels?.plan ?? created.meta?.labels?.['vs.plan'] ?? plan,
+        explore, costUsd, stoppedAt });
+      const current = agentSnapshot(window.until);
+      if (snapshots.length || ['lead', 'brainstorm', 'former-lead', 'former-brainstorm'].includes(current.labels.role)) {
+        deskAgents.push({ id, ...current, cwd: meta.cwd ?? created.cwd, snapshots });
+      }
+    }
+  }
+  return { agents: fs.existsSync(dir) || fs.existsSync(archivedDir) ? agents : undefined, deskAgents, lastOwnerBeforeWindow };
+}
+
+function countExploreGo(logs, inbox, rooms, window) {
+  const exploreCards = new Set(inbox.filter((card) =>
+    /\b(?:conference(?:-room)?|research)\b/i.test([card.laneId, card.source, card.tags].join(' '))).map(({ id }) => id));
+  const go = new Set();
+  for (const entry of logs) {
+    if (!inWindow(entry.ts, window) || !['you', 'decision', 'handoff'].includes(entry.type)) continue;
+    const text = references(entry);
+    if (!/\bowner[- ]GO\b/i.test(text)) continue;
+    const room = rooms.find(({ id }) => id && text.includes(id.slice(0, 8)));
+    const ids = text.match(/\bidea-\d+\b/gi) ?? [];
+    if (room) go.add(room.id);
+    else for (const id of ids) {
+      if (exploreCards.has(id) || /\b(?:conference room|research card|slate)\b/i.test(text)) go.add(id);
+    }
+  }
+  return go.size;
 }
 
 export async function auditW1Scorecard({
@@ -407,15 +791,18 @@ export async function auditW1Scorecard({
   const logs = readLogs(home);
   const bootEvents = readBootEvents([...logs, ...readGlobalBootLogs(home)]);
   const window = { since: since ?? -Infinity, until };
-  const { inputs, evidence, identities } = readComms(path.join(home, 'runner', 'agents'), window, { includeOutputs: true });
+  const agentDir = path.join(home, 'runner', 'agents');
+  const { inputs: observedInputs, evidence, identities, roles } = readComms(agentDir,
+    { ...window, since: since === undefined ? -Infinity : since - 60 * MINUTE }, { includeOutputs: true });
+  const inputs = observedInputs.filter(({ ts }) => inWindow(ts, window));
   window.since = since ?? Math.min(inputs[0]?.ts ?? now, logs[0]?.ts ?? now, bootEvents.reduce((min, event) => Math.min(min, event.ts), now), until - 1);
   // Use cached labels throughout. Limit new requests so a cold cache still yields a report.
-  const deadlineMs = backfill ? Infinity : Date.now() + 10_000;
+  let deadlineMs;
   const labeler = createCommsLabeler({
     home, noLlm, backfill, reviewRun, useCacheWithoutModel: true,
     timeoutMs: backfill ? undefined : 3000, canRequest: () => Date.now() < deadlineMs,
   });
-  const labels = await labelComms(inputs, labeler);
+
   const laneCodes = readLaneCodes(home);
   const localTeams = readJsonFileWithBom(path.join(home, 'teams.json'), { rewriteBom: false, recordWarning: false }).data;
   const teams = loadTeamsRegistry(Array.isArray(localTeams?.teams) ? localTeams : undefined);
@@ -437,9 +824,48 @@ export async function auditW1Scorecard({
   const isRoot = (squad, lane) => isRootLane(squad, lane) || hubLanes.get(squad)?.toLowerCase() === lane;
   const merges = readUsageLedger(home).filter((row) => row.kind === 'unit' && row.sha && !row.excluded)
     .map((row) => ({ ...row, mergedAtMs: typeof row.ts === 'number' ? row.ts : Date.parse(row.ts) }));
+  const settings = readJsonFileWithBom(path.join(home, 'settings.json'), { rewriteBom: false, recordWarning: false }).data;
+  const ownerNames = ['you', settings?.userName].filter(Boolean);
+  const inbox = readInboxCards(home);
+  const { agents, deskAgents, lastOwnerBeforeWindow } = readFrictionAgents(home, window);
+  const cards = decisionCards(logs, until);
+  const desk = readDeskHistory(logs, cards, until, teams, deskAgents, ownerNames);
+  const answeredIds = new Set(desk.decisions.filter(({ ts }) => inWindow(ts, window)).map(({ decisionId }) => decisionId));
+  const needsYouItems = [...new Map([
+    ...desk.history.filter((card) => inWindow(card.ts, window) || answeredIds.has(card.id)),
+    ...desk.open,
+  ].map((item) => [item.id, item])).values()];
+  const needsYouLabeler = createNeedsYouLabeler({ home, noLlm, backfill, reviewRun,
+    timeoutMs: backfill ? undefined : 3000, canRequest: () => Date.now() < deadlineMs });
+  deadlineMs = backfill ? Infinity : Date.now() + 10_000;
+  // Start with Desk asks and share the same four model slots with the W1 inputs.
+  const work = [...needsYouItems.map((item) => ({ item, classify: needsYouLabeler })),
+    ...inputs.map((item) => ({ item, classify: labeler }))];
+  const results = await labelComms(work, ({ item, classify }) => classify(item));
+  const needsLabels = results.slice(0, needsYouItems.length);
+  const labels = results.slice(needsYouItems.length);
+  const needsYouLabels = new Map(needsYouItems.map(({ id }, index) => [id, needsLabels[index]]));
+  const roots = resolveManagedWorktreeRoot(process.env, os.homedir());
+  const archiveFile = path.join(process.env.VIBESQUAD_WORKTREES_DIR || home === path.join(os.homedir(), '.vibesquad')
+    ? roots : path.join(home, 'worktrees'), ARCHIVE_LEDGER_FILE);
+  const mergeBranches = merges.flatMap((merge) => (merge.branch ?? merge.unit) ? [{ branch: merge.branch ?? merge.unit, ts: merge.mergedAtMs }] : []);
+  const rooms = readJsonFileWithBom(path.join(home, 'conference-rooms.json'), { rewriteBom: false, recordWarning: false }).data?.rooms ?? [];
+  const frictionSources = {
+    agents,
+    archives: readJsonLines(archiveFile),
+    fixers: fs.existsSync(agentDir) ? fixerBucket(loadRuns(agentDir).filter((run) => inWindow(tsOf(run.ts), window)), mergeBranches) : undefined,
+    fixOffers: fs.existsSync(agentDir) ? fixOfferBucket(agentDir, { ...window, until: until - 1 }).total : undefined,
+    goCards: countExploreGo(logs, inbox, rooms, window),
+    ship: shipTimings(logs, inbox, roles, window, new Map([...laneCodes.byTeam].flatMap(([squad, lanes]) =>
+      [...lanes].map(([code, lane]) => [JSON.stringify([squad, code]), lane])))),
+    subscriptions: settings?.usage?.subscriptions,
+  };
   const scorecard = computeW1Scorecard({
     window, logs, bootEvents, identities, inputs: inputs.map((input, i) => ({ ...input, bucket: labels[i].bucket, sub: labels[i].sub })),
-    evidence, cards: decisionCards(logs, until), merges, resolveLane, isRoot,
+    evidence, cards, merges, resolveLane, isRoot, needsYouLabels, frictionSources, teams, deskAgents, ownerNames,
+    ownerTimelineInputs: [
+      ...(Number.isFinite(lastOwnerBeforeWindow) ? [{ ts: lastOwnerBeforeWindow }] : []),
+      ...inputs.map((input, i) => ({ ...input, sub: labels[i].sub }))],
   });
   return { ...scorecard, ownerInputs: inputs.length, ...summarizeLabels(labels, Math.ceil((until - window.since) / DAY)) };
 }

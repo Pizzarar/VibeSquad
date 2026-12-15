@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { buildLabelPrompt, createCommsLabeler, evaluateFixture, parseLabel, summarizeLabels } from '../scripts/comms-labeler.mjs';
+import { buildLabelPrompt, classifyNeedsYouRegex, createCommsLabeler, createNeedsYouLabeler, evaluateFixture, evaluateNeedsYouFixture, labelNeedsYou, parseLabel, summarizeLabels } from '../scripts/comms-labeler.mjs';
 import { scrubSample } from '../scripts/audit-trust.mjs';
 
 const tweak = { bucket: 'revise', sub: 'tweak', confidence: 0.95 };
@@ -110,4 +110,46 @@ test('sample redaction keeps readable wording and caps it at 60 characters', () 
   assert.ok(trimmed.length <= 60);
   assert.match(trimmed, /^Readable typos like whers teh usage updates are preserved.*…$/);
   assert.equal(scrubSample('Open "C:\\Users\\example\\My Files\\sample.md" to see the results.'), 'Open [redacted] to see the results.');
+});
+
+test('needs-you Haiku labels share an in-flight request and persist only model results', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.homedir(), '.cache', 'vs-test-tmp', 'needs-you-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  let calls = 0;
+  const item = { id: 'decision-a', ask: 'Change the label in the approved plan?', lean: 'use concise wording' };
+  const reviewRun = (cli, args) => {
+    assert.equal(cli, 'claude');
+    assert.equal(args[args.indexOf('--model') + 1], 'claude-haiku-5-5');
+    assert.equal(args[args.indexOf('--tools') + 1], '');
+    return async ({ prompt }) => {
+      calls++;
+      assert.match(prompt, /approved plan/);
+      return completed({ label: 'genuine' });
+    };
+  };
+  const classify = createNeedsYouLabeler({ home, backfill: true, canRequest: () => false, reviewRun });
+  const labels = await labelNeedsYou([item, item], classify);
+  assert.equal(calls, 1);
+  assert.deepEqual(labels.map(({ label }) => label), ['genuine', 'genuine']);
+  const offline = createNeedsYouLabeler({ home, noLlm: true });
+  assert.deepEqual(await offline(item), { label: 'genuine', regex: 'avoidable', labeler: 'haiku', cached: true });
+  const failing = createNeedsYouLabeler({ home, reviewRun: () => async () => completed({ label: 'unknown' }) });
+  assert.deepEqual(await failing({ ...item, id: 'decision-b' }),
+    { label: 'avoidable', regex: 'avoidable', labeler: 'regex-fallback' });
+  assert.equal(fs.readFileSync(path.join(home, 'trust', 'needs-you-labels.jsonl'), 'utf8').trim().split('\n').length, 1);
+});
+
+test('needs-you fixture reports model agreement independently of regex and counts unavailable calls', async () => {
+  const expected = fs.readFileSync(new URL('./fixtures/needs-you-labeler.jsonl', import.meta.url), 'utf8')
+    .trim().split('\n').map(JSON.parse);
+  const byAsk = new Map(expected.map(({ ask, label }) => [ask, label]));
+  const actual = await evaluateNeedsYouFixture(async (item) => ({
+    label: byAsk.get(item.ask), regex: classifyNeedsYouRegex(item), labeler: item.ask === expected[0].ask ? 'regex-fallback' : 'haiku',
+  }));
+  assert.equal(expected.length, 30);
+  assert.equal(byAsk.size, 30);
+  assert.deepEqual(actual.agreement.haiku, { total: 30, matches: 29, percent: 96.67 });
+  assert.equal(actual.agreement.regex.total, 30);
+  assert.equal(actual.unavailable, 1);
+  assert.deepEqual(actual.mismatches, [{ line: 1, expected: 'genuine', actual: null }]);
 });
