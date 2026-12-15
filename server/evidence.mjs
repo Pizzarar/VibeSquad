@@ -123,26 +123,28 @@ export function listEvidence(project, filters = {}, opts) {
   ).reverse();
 }
 
-async function releaseVersion(record, opts) {
+async function releaseVersion(record, opts, lock) {
   try {
-    await unprotectVersion(record.project, record.versionId, "evidence:" + record.evidenceId, opts);
+    // Recheck under the version lock too, since contention may outlive the evidence lock.
+    lock.assertOwned();
+    await unprotectVersion(record.project, record.versionId, "evidence:" + record.evidenceId, opts, lock.assertOwned);
   } catch (error) {
     if (error.code !== "VERSION_NOT_FOUND") throw error;
   }
 }
 
-async function rollbackProtection(record, opts, error) {
-  if (error.code !== "ELOCKLOST") return releaseVersion(record, opts);
+async function rollbackProtection(record, opts, error, lock) {
+  if (error.code !== "ELOCKLOST") return releaseVersion(record, opts, lock);
   // A successor may have adopted the same version ref since we lost the outer lock.
-  return changeStore(record.project, opts, records => {
+  return changeStore(record.project, opts, (records, _commit, _opts, currentLock) => {
     const current = findEvidence(records, record.evidenceId);
-    if (current && !isProtectedEvidence(current)) return releaseVersion(record, opts);
+    if (current && !isProtectedEvidence(current)) return releaseVersion(record, opts, currentLock);
   });
 }
 
 async function changeProtection(project, evidenceId, ref, protect, options) {
   if (typeof ref !== "string" || !ref.trim()) fail("INVALID_REF", "Expected a non-empty protection ref");
-  return changeStore(project, options, async (records, commit, opts) => {
+  return changeStore(project, options, async (records, commit, opts, lock) => {
     const record = findEvidence(records, evidenceId);
     if (!record) fail("EVIDENCE_NOT_FOUND", "Unknown evidenceId");
     if (record.status !== "active") fail("EVIDENCE_NOT_ACTIVE", "Evidence is " + record.status);
@@ -159,10 +161,10 @@ async function changeProtection(project, evidenceId, ref, protect, options) {
     try {
       commit();
     } catch (error) {
-      if (added) await rollbackProtection(record, opts, error).catch(() => {});
+      if (added) await rollbackProtection(record, opts, error, lock).catch(() => {});
       throw error;
     }
-    if (!protect && record.versionId && !refs.size) await releaseVersion(record, opts);
+    if (!protect && record.versionId && !refs.size) await releaseVersion(record, opts, lock);
     return record;
   });
 }

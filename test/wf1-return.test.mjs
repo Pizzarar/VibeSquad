@@ -11,7 +11,7 @@ import { updateJsonFile, withFileLock } from "../server/file-lock.mjs";
 import { getJudgment, getObjectJudgmentSummary, recordJudgment, revokeJudgment } from "../server/judgments.mjs";
 import {
   getJudgingSession, getVersion, isProtectedVersion, markVersionPlayed, parkJudgingSession, pinJudgingSession,
-  protectVersion, pruneVersions, registerVersion, resumeJudgingSession, updateReviewPosition,
+  protectVersion, pruneVersions, registerVersion, resumeJudgingSession, unpinJudgingSession, updateReviewPosition,
 } from "../server/playable-versions.mjs";
 
 const project = "return-demo";
@@ -242,6 +242,23 @@ test("a reaped evidence writer cannot undo its successor's version protection", 
   assert.deepEqual(version(versionId).protectedBy, ["evidence:" + evidenceId]);
 });
 
+test("a reaped unprotect waiting on the version lock cannot release its successor's ref", async t => {
+  const { opts, build, register, file, versions, evidence, version } = setup(t);
+  const versionId = await build();
+  const { evidenceId } = await register({ versionId });
+  await protectEvidence(project, evidenceId, "first", opts);
+  let pending;
+  await withFileLock(versions, () => {
+    pending = unprotectEvidence(project, evidenceId, "first", opts);
+    assert.deepEqual(evidence(evidenceId).protectedBy, []);
+    rmSync(file + ".lock");
+  });
+  await protectEvidence(project, evidenceId, "next", opts);
+  await assert.rejects(pending, { code: "ELOCKLOST" });
+  assert.deepEqual(evidence(evidenceId).protectedBy, ["next"]);
+  assert.deepEqual(version(versionId).protectedBy, ["evidence:" + evidenceId]);
+});
+
 test("a competing prune cannot leave protected evidence pointing to a pruned build", async t => {
   const { opts, register, build, versions, evidence } = setup(t);
   const versionId = await build();
@@ -319,6 +336,35 @@ test("re-parking swaps only stale park refs, resume restores exact review state 
   assert.deepEqual(version(extra).protectedBy, ["evidence:" + evidenceId]);
   await unprotectEvidence(project, evidenceId, "accepted", opts);
   assert.deepEqual((await pruneVersions(project, purge, opts)).pruned, [extra]);
+});
+
+test("unpinning while parked retains the park ref until resume", async t => {
+  const { opts, build, version } = setup(t);
+  const id = await build();
+  await pinJudgingSession(project, id, opts);
+  await parkJudgingSession(project, {}, opts);
+  await unpinJudgingSession(project, opts);
+  await markVersionPlayed(project, await build(), opts);
+  assert.deepEqual(version(id).protectedBy, ["session:park"]);
+  assert.deepEqual((await pruneVersions(project, purge, opts)).pruned, []);
+  await resumeJudgingSession(project, opts);
+  assert.deepEqual((await pruneVersions(project, purge, opts)).pruned, [id]);
+});
+
+test("park preserves missing pinned and last-played builds without marking them ready", async t => {
+  const { opts, build, versions, version } = setup(t);
+  const pinned = await build(), played = await build();
+  await pinJudgingSession(project, pinned, opts);
+  await markVersionPlayed(project, played, opts);
+  await updateJsonFile(versions, store => {
+    for (const item of store.versions) item.status = "missing";
+  });
+  const { parked } = await parkJudgingSession(project, {}, opts);
+  assert.deepEqual(parked.protectedVersionIds, [pinned, played]);
+  for (const id of [pinned, played]) {
+    assert.equal(version(id).status, "missing");
+    assert.deepEqual(version(id).protectedBy, ["session:park"]);
+  }
 });
 
 test("park checks extra builds under lock and never partially updates on a failed check", async t => {

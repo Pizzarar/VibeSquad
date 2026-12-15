@@ -98,7 +98,7 @@ export function recordStore(name, validRecord) {
           throw error;
         }
       }
-      return mutate(store[name], commit, opts);
+      return mutate(store[name], commit, opts, lock);
     });
   }
 

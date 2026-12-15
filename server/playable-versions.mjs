@@ -163,16 +163,19 @@ export function isProtectedVersion(version, session) {
     || version.versionId === session.lastPlayedVersionId;
 }
 
-async function changeProtection(project, versionId, ref, protect, opts, onAdded) {
+async function changeProtection(project, versionId, ref, protect, opts, onChange) {
   if (typeof ref !== "string" || !ref.trim()) fail("INVALID_REF", "Expected a non-empty protection ref");
   return changeStore(project, opts, store => {
     const version = protect ? readyVersion(store, versionId) : requireVersion(store, versionId);
     const refs = new Set(version.protectedBy);
     if (protect) {
       // Detect new ownership under this lock so evidence rollback preserves existing refs.
-      if (!refs.has(ref)) onAdded?.();
+      if (!refs.has(ref)) onChange?.();
       refs.add(ref);
-    } else refs.delete(ref);
+    } else {
+      onChange?.();
+      refs.delete(ref);
+    }
     version.protectedBy = [...refs];
     return version;
   });
@@ -182,8 +185,8 @@ export function protectVersion(project, versionId, ref, opts, onAdded) {
   return changeProtection(project, versionId, ref, true, opts, onAdded);
 }
 
-export function unprotectVersion(project, versionId, ref, opts) {
-  return changeProtection(project, versionId, ref, false, opts);
+export function unprotectVersion(project, versionId, ref, opts, beforeRelease) {
+  return changeProtection(project, versionId, ref, false, opts, beforeRelease);
 }
 
 export async function pruneVersions(project, { keepUnprotected = 10, apply = false } = {}, opts) {
