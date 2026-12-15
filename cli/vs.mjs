@@ -261,7 +261,12 @@ function teamByPath(cwd) {
 // Identity
 // ---------------------------------------------------------------------------
 
+const PROMISE_CAPS = ["maxUnits", "maxTokens", "maxUsd", "maxMinutes"];
 const PROPOSAL_WRITES = {
+  promise: { action: "set-promise", record: "proposal", fields: [
+    "kind", "curiosity", "experiment", "direction", "lead", "acceptance", "completion", "deadline", ...PROMISE_CAPS,
+  ] },
+  choice: { action: "record-choice", record: "choice", fields: ["summary", "rationale", "category", "reversible", "withinBudget"] },
   set: { record: "proposal", fields: ["title", "summary", "status", "ref"] },
   compare: { record: "comparison", fields: ["id", "label", "today", "proposed", "impact"] },
   assume: { record: "assumption", fields: ["id", "text", "status", "evidence"] },
@@ -411,8 +416,12 @@ export function parseArgs(argv) {
     const key = rawKey.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 
     const proposal = flags._[0] === "proposal";
+    const pref = flags._[0] === "pref";
     const review = ["evidence", "version", "judgment"].includes(flags._[0]);
-    const commandValue = (proposal && PROPOSAL_FIELDS.has(key)) || (flags._[0] === "evidence" && key === "summary");
+    if (pref && key === "force" && inline !== undefined) throw new Error("--force takes no value");
+    const commandValue = (proposal && PROPOSAL_FIELDS.has(key))
+      || (flags._[0] === "evidence" && key === "summary")
+      || (pref && (key === "value" || key === "mode"));
     if (booleans.has(key) && !commandValue) {
       flags[key] = true;
       continue;
@@ -421,7 +430,7 @@ export function parseArgs(argv) {
     let value = inline;
     if (value === undefined) {
       value = argv[++i];
-      if (value === undefined || ((proposal || review) && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
+      if (value === undefined || ((proposal || pref || review) && value.startsWith("--"))) throw new Error(`--${rawKey} needs a value`);
     }
     if (key === "ownerGo" && (!value.trim() || (inline === undefined && value.startsWith("--")))) {
       throw new Error("--owner-go needs a non-empty approval reference");
@@ -656,10 +665,16 @@ Usage:
   vs spec write "<markdown>" | --stdin | --file <path> [--lane <lane>] [--team <team>]
   vs task list [--lane <lane>] [--json]
   vs task set <unit-id> [--goal <g>] [--files <f1,f2>] [--done-check <cmd>] [--status <todo|running|done|blocked>] [--branch <b>] [--commit <sha>]
+  vs pref list [--team <team>] [--scope effective|studio|project] [--json]
+  vs pref show <key> [--team <team>] [--json]
+  vs pref set <key> --category <cat> --value <val> [--mode auto|ask-first|require-owner] [--scope project|studio] [--team <team>] [--json]
+  vs pref promote <key> [--team <team>] [--force] [--json]
   vs proposal list [--lane <lane>] [--team <team>] [--json]
   vs proposal auth-status [<proposalId>] [--lane <lane>] [--team <team>] [--json]
   vs proposal show <proposalId> [--lane <lane>] [--team <team>] [--json]
   vs proposal set [<proposalId>] [--title <title>] [--summary <text>] [--status <draft|open|accepted|rejected|superseded>] [--ref <prefix:id>...] [--lane <lane>] [--team <team>] [--json]
+  vs proposal promise <proposalId> --kind <explore|deliver> [--curiosity <text>] [--experiment <text>] [--direction <text>] [--lead <id>] [--acceptance <text>] [--completion <text>] [--max-units <n>] [--max-tokens <n>] [--max-usd <n>] [--max-minutes <n>] [--deadline <ISO-UTC>] [--lane <lane>] [--team <team>] [--json]
+  vs proposal choice <proposalId> --summary <text> --rationale <text> [--category <text>] --reversible <true|false> --within-budget <true|false> [--lane <lane>] [--team <team>] [--json]
   vs proposal compare <proposalId> [--id <cmpId>] [--label <label>] [--today <text>] [--proposed <text>] [--impact <text>] [--lane <lane>] [--team <team>] [--json]
   vs proposal assume <proposalId> [--id <asmId>] [--text <text>] [--status <unverified|verified|invalidated>] [--evidence <text>] [--lane <lane>] [--team <team>] [--json]
   vs proposal dissent <proposalId> [--id <disId>] [--position <text>] [--rationale <text>] [--status <open|addressed|overruled>] [--resolution <text>] [--lane <lane>] [--team <team>] [--json]
@@ -2983,6 +2998,50 @@ function commandTask(flags) {
   throw new Error(`unknown task subcommand "${sub}". Use: vs task list | set`);
 }
 
+async function commandPref(flags) {
+  const [sub, key, ...extra] = flags._;
+  const fields = { list: ["scope"], show: [], set: ["category", "value", "mode", "scope"], promote: ["force"] };
+  if (!Object.hasOwn(fields, sub) || extra.length || (sub === "list" ? key !== undefined : !key)) {
+    throw new Error("usage: vs pref list | show <key> | set <key> | promote <key> (see vs --help)");
+  }
+  const allowed = new Set(["_", "team", "teamList", "json", ...fields[sub]]);
+  for (const [name, value] of Object.entries(flags)) {
+    if (!allowed.has(name) && !(Array.isArray(value) && !value.length)) throw new Error(`--${name} is not supported by vs pref ${sub}`);
+  }
+  const ctx = createContext();
+  const target = flags.team ?? ctx.identity.team;
+  const team = target ? findTeamDef(target)?.id ?? target : teamByPath(ctx.cwd)?.id ?? "vibesquad";
+  const route = "/__vibesquad/preferences";
+  let result;
+  if (sub === "set") {
+    if (!flags.category || flags.value === undefined) throw new Error("vs pref set requires --category and --value");
+    let value = flags.value;
+    try { value = JSON.parse(value); } catch { /* Unquoted text is a string. */ }
+    result = await postToVsServer(ctx, route, { team, key, category: flags.category, value, mode: flags.mode, scope: flags.scope });
+  } else if (sub === "promote") {
+    try {
+      result = await postToVsServer(ctx, route + "/promote", { team, key, force: flags.force });
+    } catch (error) {
+      if (!error.body?.conflicts) throw error;
+      if (flags.json) process.stdout.write(JSON.stringify(error.body, null, 2) + "\n");
+      else process.stderr.write(`Conflicting projects: ${error.body.conflicts.map(c => c.teamId).join(", ")}\n`);
+      return 1;
+    }
+  } else {
+    const query = new URLSearchParams({ team, scope: flags.scope ?? "effective" });
+    result = await getFromVsServer(ctx, route + "?" + query);
+    if (sub === "show") {
+      const preference = result.preferences.find(item => item.key === key);
+      if (!preference) throw new Error(`Unknown preference ${key}`);
+      result = { ok: true, preference };
+    }
+  }
+  const lines = (result.preferences ?? [result.preference]).map(item =>
+    `${item.key} [${item.category}, ${item.mode}, ${item.source}${item.protected ? ", protected" : ""}] ${JSON.stringify(item.value)}`);
+  process.stdout.write((flags.json ? JSON.stringify(result, null, 2) : lines.join("\n") || "(no preferences)") + "\n");
+  return 0;
+}
+
 function proposalLine(proposal) {
   return `${proposal.id} [${proposal.status}, revision ${proposal.revision}] ${proposal.title}`;
 }
@@ -3025,7 +3084,7 @@ async function commandProposal(flags) {
   const [sub, id, ...extra] = flags._;
   const write = Object.hasOwn(PROPOSAL_WRITES, sub) ? PROPOSAL_WRITES[sub] : null;
   if (!write && !["list", "show", "auth-status"].includes(sub)) {
-    throw new Error("usage: vs proposal list | show | auth-status | set | compare | assume | dissent (see vs --help)");
+    throw new Error("usage: vs proposal list | show | auth-status | set | promise | choice | compare | assume | dissent (see vs --help)");
   }
   if (extra.length || (sub === "list" && id !== undefined)) throw new Error(`vs proposal ${sub} got unexpected arguments`);
   if (!["list", "set", "auth-status"].includes(sub) && !id?.trim()) throw new Error(`vs proposal ${sub} needs a proposal id`);
@@ -3045,13 +3104,20 @@ async function commandProposal(flags) {
   const route = "/__vibesquad/proposals";
   let result;
   if (write) {
-    const patch = {};
+    const patch = sub === "promise" ? { spendingLimit: {} } : {};
+    const names = { lead: "accountableLead", acceptance: "acceptanceScene", completion: "completionCondition", deadline: "deadlineAt" };
     for (const field of fields) {
       if (field === "ref") {
         if (flags.ref.length) patch.refs = flags.ref;
-      } else if (flags[field] !== undefined) patch[field] = flags[field];
+      } else if (field === "reversible" || field === "withinBudget") {
+        if (!["true", "false"].includes(flags[field])) throw new Error(`--${field === "withinBudget" ? "within-budget" : field} requires true or false`);
+        patch[field] = flags[field] === "true";
+      } else if (flags[field] !== undefined) {
+        if (PROMISE_CAPS.includes(field)) patch.spendingLimit[field] = Number(flags[field]);
+        else patch[names[field] ?? field] = flags[field];
+      }
     }
-    const body = { ...scope, action: `upsert-${write.record}`, patch };
+    const body = { ...scope, action: write.action ?? `upsert-${write.record}`, patch };
     if (sub === "set") {
       if (id !== undefined) patch.id = id;
     } else body.proposalId = id;
@@ -4117,6 +4183,7 @@ export const KNOWN_VERBS = [
   "pin",
   "spec",
   "task",
+  "pref",
   "proposal",
   "cap",
   "worktree",
@@ -4481,6 +4548,7 @@ export function main(argv) {
     }
     if (command === "spec") return commandSpec(flags);
     if (command === "task") return commandTask(flags);
+    if (command === "pref") return commandPref(flags);
     if (command === "proposal") return commandProposal(flags);
     if (command === "provider") return commandProvider(flags);
     if (command === "cap") return commandCap(flags);
