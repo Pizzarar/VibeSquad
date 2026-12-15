@@ -72,6 +72,19 @@ test("Normal Ctrl+K binds a lane and sends once in dark and light", { timeout: 1
       // The fixture's live Buddy arriving in the roster is independent of the lane registry.
       await input.fill("Catalog Buddy");
       await palette.getByRole("button", { name: /^agent Catalog Buddy/ }).waitFor();
+      if (theme === "dark") {
+        await palette.locator(".cmd-item.on").getByText("Enter to jump · Tab to ask", { exact: true }).waitFor();
+        await input.press("Tab");
+        await chip.getByText("Catalog Buddy", { exact: true }).waitFor();
+        await input.press("Backspace");
+
+        await input.fill("project:garden");
+        await palette.getByRole("button", { name: /^team Garden/ }).waitFor();
+        await palette.locator(".cmd-item.on").getByText("Enter to jump · Tab to ask", { exact: true }).waitFor();
+        await input.press("Tab");
+        await chip.getByText("Garden", { exact: true }).waitFor();
+        await input.press("Backspace");
+      }
       await input.fill("Seed Catalog");
       await palette.getByRole("button", { name: /^lane Seed Catalog/ }).waitFor();
       await palette.locator(".cmd-item.on").getByText("Enter / Tab to ask", { exact: true }).waitFor();

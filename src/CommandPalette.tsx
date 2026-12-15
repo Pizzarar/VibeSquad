@@ -107,6 +107,10 @@ export type PaletteItem = PaletteTarget & {
   ts?: string | null;
 };
 
+function jumpsOnPick(item: PaletteItem): boolean {
+  return item.kind === "agent" || item.kind === "team";
+}
+
 export function filterPalette(items: PaletteItem[], q: string): PaletteItem[] {
   const needle = q.trim().toLowerCase();
   if (!needle) return items;
@@ -952,7 +956,7 @@ export function CommandPaletteHost(props: {
       ts: m.agent.updatedAt,
     }));
     const teams = props.views.map<PaletteItem>((v) => ({
-      id: `team:${v.team.id}`, kind: "team", label: v.team.name, hint: "project squad",
+      id: `team:${v.team.id}`, kind: "team", label: v.team.name, hint: "squad team",
       objectRef: formatObjectRef("project", v.team.id), squadId: v.team.id,
     }));
     const names = new Map(props.views.map((v) => [v.team.id, v.team.name]));
@@ -1042,8 +1046,14 @@ export function CommandPaletteHost(props: {
     const available = canOpenConference ? items : items.filter(item => item.id !== "action:conference");
     const matches = filterPalette(available, q);
     const term = q.trim().toLowerCase();
-    const exact = (item: PaletteItem) => item.label.toLowerCase() === term || item.objectRef?.toLowerCase() === term;
-    if (term) matches.sort((a, b) => Number(exact(b)) - Number(exact(a)));
+    const rank = (item: PaletteItem) => {
+      if (item.objectRef?.toLowerCase() === term) return 3;
+      const label = item.label.toLowerCase();
+      // A lead named for its lane still gets the jump when its title carries an ordinal.
+      if (item.kind === "agent" && label.replace(/^★\s*/, "").replace(/\s+ord\d+$/, "") === term) return 2;
+      return label === term ? 1 : 0;
+    };
+    if (term) matches.sort((a, b) => rank(b) - rank(a));
     return paletteWindow(matches, q, showAll);
   }, [items, q, showAll, canOpenConference]);
   const shown = win.rows;
@@ -1112,8 +1122,8 @@ export function CommandPaletteHost(props: {
     } else runAction(id);
   };
 
-  const pick = (item: PaletteItem) => {
-    if (!item.objectRef) return run(item);
+  const pick = (item: PaletteItem, bindOnly = false) => {
+    if (!item.objectRef || (!bindOnly && jumpsOnPick(item))) return run(item);
     setBound(item);
     setQ("");
     setFeedback(null);
@@ -1272,7 +1282,7 @@ export function CommandPaletteHost(props: {
                     setSel((s) => Math.max(0, s - 1));
                   } else if (e.key === "Enter" || (e.key === "Tab" && !e.shiftKey && shown[sel]?.objectRef)) {
                     e.preventDefault();
-                    if (shown[sel]) pick(shown[sel]);
+                    if (shown[sel]) pick(shown[sel], e.key === "Tab");
                     else if (win.hidden > 0 && sel === shown.length) expand();
                   }
                 }}
@@ -1302,7 +1312,7 @@ export function CommandPaletteHost(props: {
                       </span>
                     )}
                   </span>
-                  {i === sel && <span className="cmd-key-hint">{it.objectRef ? "Enter / Tab to ask" : "Enter to run"}</span>}
+                  {i === sel && <span className="cmd-key-hint">{!it.objectRef ? "Enter to run" : jumpsOnPick(it) ? "Enter to jump · Tab to ask" : "Enter / Tab to ask"}</span>}
                 </button>
               ))}
               {win.hidden > 0 && (
