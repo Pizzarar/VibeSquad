@@ -37,6 +37,7 @@ import { inspectFirstRunStatus } from "./first-run.mjs";
 import { foldersOf, isTeamAsleep, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
+import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
@@ -387,6 +388,7 @@ const testerAllowedTeams = (dev) => (Array.isArray(dev?.allowedTeams) ? dev.allo
 // Every non-GET/HEAD and every gated read needs the owner, except these routes for a verified agent; each handler then
 // re-checks the agent's role for what it asks (attribution on the logs, lane roles on the brief/handoff/triage routes, the
 // runner's own scope rules on the forwarded runner calls). Everything else is owner-only by construction: no list to maintain.
+const JUDGMENTS_PATH = "/__vibesquad/judgments";
 const VERSIONS_PATH = "/__vibesquad/versions";
 const VERSION_REF_PATH = /^\/__vibesquad\/versions\/([^/]+)\/(protect|unprotect)$/;
 export const AGENT_WRITE_ALLOWLIST = Object.freeze([
@@ -1538,6 +1540,51 @@ function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROO
   return true;
 }
 
+async function handleJudgments(req, res, path, caller, rootDir, opts) {
+  const read = req.method === "GET";
+  const agent = caller.kind === "agent" ? caller : null;
+  if (caller.kind !== "owner" && (!read || !agent || testerDeviceOf(req))) {
+    return sendJson(res, 403, { ok: false, error: read ? "judgments require the owner or a Squad agent" : "owner-only" });
+  }
+  const route = path.slice(JUDGMENTS_PATH.length);
+  const change = /^\/([^/]+)\/(revoke|scope)$/.exec(route);
+  if (route && route !== "/summary" && !change) return sendJson(res, 404, { ok: false, error: "unknown judgments route" });
+  if (read ? change : req.method !== "POST" || route === "/summary") {
+    return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  }
+  const invalid = (code, error) => sendJson(res, 400, { ok: false, code, error });
+  const ok = data => sendFor(req, res, 200, { ok: true, ...data }, rootDir);
+  try {
+    const params = new URL(req.url, "http://x").searchParams;
+    const body = read ? Object.fromEntries(params) : await readCleanBody(req);
+    if (!playable.isValidProjectSlug(body.project)) return invalid("INVALID_PROJECT", "Invalid project slug");
+    const project = bindAgentTeam(agent, body.project, "judgments");
+    if (read) {
+      const allowed = route ? ["project", "objectRef"] : ["project", "objectRef", "versionId", "kind", "status"];
+      if (params.size !== Object.keys(body).length || Object.keys(body).some(key => !allowed.includes(key))) {
+        return invalid("INVALID_QUERY", "Unknown or repeated judgment parameter");
+      }
+      if (route) return ok({ project, ...judgments.getObjectJudgmentSummary(project, body.objectRef, opts) });
+      return ok({ project, judgments: judgments.listJudgments(project, body, opts) });
+    }
+    if (!change) return ok({ judgment: await judgments.recordJudgment({ createdBy: "owner", ...body, project }, opts) });
+    let id;
+    try { id = decodeURIComponent(change[1]); } catch { return invalid("INVALID_JUDGMENT_ID", "Invalid judgmentId"); }
+    if (!judgments.isValidJudgmentId(id)) return invalid("INVALID_JUDGMENT_ID", "Invalid judgmentId");
+    const judgment = change[2] === "revoke"
+      ? await judgments.revokeJudgment(project, id, opts)
+      : await judgments.setJudgmentScope(project, id, body.scope, opts);
+    return ok({ judgment });
+  } catch (e) {
+    const code = e?.code;
+    if (code?.startsWith("INVALID_")) return invalid(code, e.message);
+    const status = ["JUDGMENT_NOT_FOUND", "VERSION_NOT_FOUND"].includes(code) ? 404
+      : ["JUDGMENT_NOT_ACTIVE", "VERSION_NOT_READY"].includes(code) ? 409 : 0;
+    if (status) return sendJson(res, status, { ok: false, code, error: e.message });
+    return sendCaughtError(req, res, e, "judgments", { rootDir });
+  }
+}
+
 async function handleVersions(req, res, path, caller, rootDir, opts) {
   const agent = caller.kind === "agent" ? caller : null;
   // Ordinary loopback reads are open elsewhere. Version history requires a verified principal.
@@ -1565,6 +1612,9 @@ async function handleVersions(req, res, path, caller, rootDir, opts) {
       }
       const ref = VERSION_REF_PATH.exec(path);
       if (ref) {
+        if (agent && typeof body.ref === "string" && body.ref.trim().startsWith("judgment:")) {
+          throw forbidden("only the owner can manage judgment protection refs");
+        }
         const change = ref[2] === "protect" ? playable.protectVersion : playable.unprotectVersion;
         return ok({ version: await change(project, ref[1], body.ref, opts) });
       }
@@ -3060,6 +3110,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
+    if (path === JUDGMENTS_PATH || path.startsWith(JUDGMENTS_PATH + "/")) {
+      return handleJudgments(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
+    }
     if (path === VERSIONS_PATH || path.startsWith(VERSIONS_PATH + "/")) {
       return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
