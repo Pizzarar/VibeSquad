@@ -197,6 +197,9 @@ test('distinguishes change coverage checks from questions about the preceding re
     ['The worker will retry after backoff.', 'Can you also explain the backoff?', true],
     ['The worker retries in stages.', 'What can you still tell me about the backoff?', true],
     ['The report is available for admins.', 'Can you also verify whether auditors are included?', false],
+    ['The report is available for admins.', 'Can you also explain whether auditors are included?', false],
+    ['The new rule applies to uploaded files.', 'Could you clarify if archived records are covered?', false],
+    ['The fix changes the workspace settings.', 'Please explain whether the fix affects existing projects?', false],
     ['The new limit applies to old exports.', "I don't understand your explanation. Can you rephrase it?", true],
   ];
   run(id, 'scope', cases.flatMap(([reply, ask], i) => [

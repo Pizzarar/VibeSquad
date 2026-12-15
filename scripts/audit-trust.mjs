@@ -493,15 +493,16 @@ const PREFERENCE_RULES = {
   },
 };
 
-function verifiesChangeCoverage(ask) {
+function verifiesChangeCoverage(ask, { embedded = false } = {}) {
   // Strip conversational lead-ins to handle both direct and echo questions.
   const question = ask.replace(/^(?:(?:ok(?:ay)?|so|and|then|just to confirm)\b[,.:]?\s+)+/i, '');
   const change = /^(?:did|does|has|will|would) (?:it|this|that|the (?:change|build|release|update|fix|rule|limit|policy))\b/i;
   const action = /\b(?:appl(?:y|ies|ied) to|extend(?:s|ed)? to|includ(?:e|es|ed)|cover(?:s|ed)?|ship|land|affect(?:s|ed)?|have)\b/i;
+  const coverage = /\b(?:in scope|(?:is|are|be|was|were) (?:also |still )?(?:included|covered|affected|exempt|excluded))\b/i;
+  if (embedded) return action.test(question) || coverage.test(question);
   if (change.test(question) && action.test(question)) return true;
 
   if (!question.endsWith('?')) return false;
-  const coverage = /\b(?:in scope|(?:is|are|be|was|were) (?:also |still )?(?:included|covered|affected|exempt|excluded))\b/i;
   if (coverage.test(question)) return true;
   if (/^(?:which|what)\b/i.test(question) && action.test(question)) return true;
 
@@ -530,14 +531,20 @@ function assessPreference({ text, preferenceReply }, label) {
   const ask = text.trim().replace(/[’‘]/g, "'").replace(/\s+/g, ' ');
   switch (label.sub) {
     case 'clarify': {
-      if (requestsReplyClarification(ask)) {
+      const clarification = requestsReplyClarification(ask);
+      // The embedded yes/no question determines whether the request checks coverage.
+      const embeddedQuestion = /\b(?:explain|clarify)\s+(?:whether|if)\s+([^.!?]+)/i.exec(ask)?.[1];
+      const verifiesCoverage = embeddedQuestion
+        ? verifiesChangeCoverage(embeddedQuestion, { embedded: true })
+        : !clarification && verifiesChangeCoverage(ask);
+      if (verifiesCoverage) {
+        return { reason: 'The follow-up verifies what a change includes, affects, or delivers.' };
+      }
+      if (clarification) {
         return { signal: 'clarify', reason: 'The follow-up explicitly asks about the wording or meaning of the preceding reply.' };
       }
       if (/\b(?:(?:just\s*)?clicked|tapped|opened|tried|using (?:it )?wrong|didn'?t see anything)\b/i.test(ask)) {
         return { reason: 'The follow-up describes a troubleshooting step or product behavior.' };
-      }
-      if (verifiesChangeCoverage(ask)) {
-        return { reason: 'The follow-up verifies what a change includes, affects, or delivers.' };
       }
       if (/\b(?:what(?:'s| is) (?:going on|happening)|why (?:is|are) .{1,80} happening|what(?:'s| is) the (?:current )?status)\b/i.test(ask)) {
         return { reason: 'The follow-up asks about system or project state.' };
