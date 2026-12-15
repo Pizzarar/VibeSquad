@@ -459,12 +459,12 @@ test("F4 shows one oldest answer per project and six deferred answers with ages"
   });
   const views = ["one", "two", "three"].map((id) => squad(id, id));
   const questions = views.flatMap(({ team }) => [
-    ask(team.id, "new", "answer", 10),
+    ask(team.id, "new", "", 10),
     ask(team.id, "old", "answer", 30),
-    ask(team.id, "middle", "answer", 20),
+    { ...ask(team.id, "middle", "", 20), lean: "  " },
   ]);
   const permission = ask("one", "permission", "permission", 40);
-  const chore = ask("one", "chore", "yesno", 35);
+  const chore = { ...ask("one", "chore", "", 35), lean: "Run the build" };
   t.mock.method(globalThis, "fetch", async (url) => ({
     ok: true,
     json: async () => url === "/__vibesquad/decisions" ? { items: [...questions, permission, chore] } : [],
@@ -477,10 +477,22 @@ test("F4 shows one oldest answer per project and six deferred answers with ages"
   hs.i = 0;
   hs.slots = [];
   await refreshDecisions();
-  const feed = byId(BoringDecisionDesk({ views, now }), "boring-decision-feed");
+  const renderFeed = () => {
+    hs.i = 0;
+    return byId(BoringDecisionDesk({ views, now }), "boring-decision-feed");
+  };
+  const feed = renderFeed();
   const deferred = byId(feed, "boring-decision-deferred");
+  const clickSummary = (fold) => fold.props.children[0].props.onClick({ preventDefault() {} });
+  const title = walk(deferred, (n) => n.props?.id === "boring-decision-deferred-title")[0];
+  const note = walk(deferred, (n) => n.props?.id === "boring-decision-deferred-note")[0];
+  const meta = walk(feed, (n) => n.props?.className === "boring-decision-section-meta")[0];
   assert.equal(deferred.type, "details");
-  assert.equal(deferred.props.children[0].props.children.join(""), "Deferred · 6");
+  assert.equal(deferred.props.open, false);
+  assert.equal(title.props.children.join(""), "Deferred · 6");
+  assert.equal(note.props.children.trim(), "Held back: one creative question per project, 3 projects at a time. They move up as you answer.");
+  assert.equal(meta.props.children.join(""), "Oldest first · 5 shown · 6 deferred");
+  assert.equal(deferred.props.children[1].props.className, "boring-decision-deferred-cards");
   for (const { team } of views) {
     const prominent = byId(feed, `boring-decision-squad-${team.id}`);
     assert.ok(byId(prominent, `boring-decision-card-${team.id}-old`));
@@ -496,19 +508,59 @@ test("F4 shows one oldest answer per project and six deferred answers with ages"
     assert.ok(byId(feed, `boring-decision-card-${item.id}`));
     assert.equal(byId(deferred, `boring-decision-card-${item.id}`), null);
   }
+
+  const foldFrom = () => byId(renderFeed(), "boring-decision-deferred");
+  clickSummary(deferred);
+  const openFold = foldFrom();
+  assert.equal(openFold.props.open, true);
+  const inputFrom = (fold) => byId(fold, "boring-decision-input-one-new");
+  inputFrom(openFold).props.onChange({ target: { value: "Use blue" } });
+  clickSummary(foldFrom());
+  assert.equal(foldFrom().props.open, true);
+  inputFrom(foldFrom()).props.onChange({ target: { value: "" } });
+  clickSummary(foldFrom());
+  assert.equal(foldFrom().props.open, false);
+
+  const anchor = "boring-decision-card-one-new";
+  assert.equal(byId(deferred, anchor).props.id, anchor);
+  const detailElement = { open: false };
+  const cardElement = {
+    closest: () => detailElement,
+    scrollIntoView: t.mock.fn(() => assert.equal(detailElement.open, true)),
+    focus: t.mock.fn(),
+  };
+  const originalDocument = globalThis.document;
+  const originalLocation = window.location;
+  globalThis.document = { getElementById: (id) => id === anchor ? cardElement : null };
+  window.location = { hash: `#${anchor}` };
+  try {
+    foldFrom();
+    assert.equal(foldFrom().props.open, true);
+    assert.equal(cardElement.scrollIntoView.mock.callCount(), 1);
+    assert.equal(cardElement.focus.mock.callCount(), 1);
+  } finally {
+    globalThis.document = originalDocument;
+    window.location = originalLocation;
+  }
 });
 
-test("F4 defers a fourth project's first question and promotes it when a slot clears", async () => {
+test("F4 caps legacy answers across four projects and keeps permissions and chores prominent", async () => {
   const { splitCreativeQuestions } = await import("../src/decisionLogic.ts");
   const items = [
-    { squad: "four", kind: "answer", ts: 5 },
+    { squad: "four", kind: "", ts: 5 },
     { squad: "one", kind: "answer", ts: 1 },
-    { squad: "two", kind: "answer", ts: 2 },
-    { squad: "three", kind: "answer", ts: 3 },
-    { squad: "ONE", kind: "answer", ts: 4 },
+    { squad: "two", ts: 2 },
+    { squad: "three", kind: "", lean: "   ", ts: 3 },
+    { squad: "ONE", kind: "", ts: 4 },
   ];
-  assert.deepEqual(splitCreativeQuestions(items), {
-    prominent: [items[1], items[2], items[3]],
+  const uncapped = [
+    { squad: "one", kind: "permission", ts: 6 },
+    { squad: "one", kind: "chore", ts: 7 },
+    { squad: "one", kind: "", lean: "Run the build", ts: 8 },
+    { squad: "one", kind: "offscreen", ts: 9 },
+  ];
+  assert.deepEqual(splitCreativeQuestions([...items, ...uncapped]), {
+    prominent: [items[1], items[2], items[3], ...uncapped],
     deferred: [items[4], items[0]],
   });
   assert.deepEqual(splitCreativeQuestions(items.filter((item) => item.squad !== "two")).prominent, [

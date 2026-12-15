@@ -840,6 +840,20 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
   return { ok: Boolean(body?.ok), results };
 }
 
+const DECISION_CARD_ID_PREFIX = "boring-decision-card-";
+
+function revealDecisionCard(id: string, openDeferred: () => void): HTMLElement | null {
+  const card = document.getElementById(id);
+  const fold = card?.closest<HTMLDetailsElement>("details.boring-decision-deferred");
+  if (fold) {
+    openDeferred();
+    fold.open = true; // Give the card a layout box before scrolling or focusing it.
+  }
+  card?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  card?.focus?.({ preventScroll: true });
+  return card;
+}
+
 /** Pick the next unresolved bare-letter lean card id to jump to, cycling through the list (idea-1164). */
 export function nextNeedLookId(ids: readonly string[], lastId: string | null): string | null {
   if (ids.length === 0) return null;
@@ -884,6 +898,7 @@ export function BoringDecisionDesk({
     const ids = [...views.map(view => view.team.id), ...store.items.map(item => item.squad)];
     return Object.fromEntries(ids.map(id => [id.toLowerCase(), id.toLowerCase() === project]));
   }, [initialProject, savedOverrides, sessionOverrides, views, store.items]);
+  const [deferredOpen, setDeferredOpen] = useState(false);
   const [staged, setStaged] = useState<Record<string, StagedChoice>>({});
   const [note, setNote] = useState("");
   const trimmedNote = note.trim();
@@ -905,6 +920,7 @@ export function BoringDecisionDesk({
   const sendingRef = useRef(false);
   const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastRevealedHashRef = useRef("");
   const lastNeedLookRef = useRef<string | null>(null);
 
   const teamKey = views.map((v) => v.team.id).join("|");
@@ -964,6 +980,21 @@ export function BoringDecisionDesk({
   const { prominent, deferred } = useMemo(() => splitCreativeQuestions(feedItems), [feedItems]);
   const squadFeed = useMemo(() => groupFeedBySquad(prominent), [prominent]);
   const deferredFeed = useMemo(() => groupFeedBySquad(deferred), [deferred]);
+  const stagedDeferred = deferred.some((item) => Boolean(staged[item.id]));
+  useEffect(() => {
+    const revealHash = () => {
+      const hash = window.location?.hash ?? "";
+      if (!hash.startsWith(`#${DECISION_CARD_ID_PREFIX}`)) {
+        lastRevealedHashRef.current = "";
+        return;
+      }
+      if (lastRevealedHashRef.current === hash) return;
+      if (revealDecisionCard(hash.slice(1), () => setDeferredOpen(true))) lastRevealedHashRef.current = hash;
+    };
+    revealHash();
+    window.addEventListener("hashchange", revealHash);
+    return () => window.removeEventListener("hashchange", revealHash);
+  }, [feedItems]);
   const stripGroups = useMemo(() => orderStripLikeFeed(statusGroups, squadFeed), [statusGroups, squadFeed]);
   const batch = useMemo(() => buildAnswerBatch(visibleItems, staged), [visibleItems, staged]);
   const hiddenStaged = useMemo(() => summarizeHiddenStaged(store.items, visibleIds, staged, pills.all), [store.items, visibleIds, staged, pills.all]);
@@ -1123,9 +1154,7 @@ export function BoringDecisionDesk({
     const targetId = nextNeedLookId(needLookIds, lastNeedLookRef.current);
     if (!targetId) return;
     lastNeedLookRef.current = targetId;
-    const el = document.querySelector<HTMLElement>(`[data-testid="boring-decision-card-${targetId}"]`);
-    el?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-    el?.focus?.({ preventScroll: true });
+    revealDecisionCard(`${DECISION_CARD_ID_PREFIX}${targetId}`, () => setDeferredOpen(true));
     if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
     setFlashCardId(null);
     const trigger = () => {
@@ -1201,7 +1230,8 @@ export function BoringDecisionDesk({
               key={item.id}
               tabIndex={-1}
               className={`boring-decision-card${isStaged ? " staged" : ""}${flashCardId === item.id ? " is-flash" : ""}`}
-              data-testid={`boring-decision-card-${item.id}`}
+              id={`${DECISION_CARD_ID_PREFIX}${item.id}`}
+              data-testid={`${DECISION_CARD_ID_PREFIX}${item.id}`}
               data-row-type={rowType}
             >
               <div className="boring-decision-card-meta">
@@ -1436,7 +1466,7 @@ export function BoringDecisionDesk({
       <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
         <div className="boring-decision-section-head">
           <h2 className="boring-decision-section-title">Decisions</h2>
-          <span className="boring-decision-section-meta">Oldest first · {prominent.length}</span>
+          <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
         </div>
         {feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && (
           <div className="boring-decision-empty" data-testid="boring-decision-empty">
@@ -1461,9 +1491,24 @@ export function BoringDecisionDesk({
         )}
         {renderSquadFeed(squadFeed)}
         {deferred.length > 0 && (
-          <details data-testid="boring-decision-deferred">
-            <summary>Deferred · {deferred.length}</summary>
-            <div className="boring-decision-feed">{renderSquadFeed(deferredFeed, "boring-decision-deferred-squad")}</div>
+          <details className="boring-decision-deferred" data-testid="boring-decision-deferred" open={deferredOpen || stagedDeferred}>
+            <summary
+              className="boring-decision-section-head boring-decision-deferred-summary"
+              aria-labelledby="boring-decision-deferred-title"
+              aria-describedby="boring-decision-deferred-note"
+              onClick={(event) => {
+                event.preventDefault();
+                if (!stagedDeferred) setDeferredOpen((open) => !open);
+              }}
+            >
+              <span>
+                <span id="boring-decision-deferred-title" className="boring-decision-section-title">Deferred · {deferred.length}</span>
+                <span id="boring-decision-deferred-note" className="boring-decision-deferred-note">
+                  Held back: one creative question per project, 3 projects at a time. They move up as you answer.
+                </span>
+              </span>
+            </summary>
+            <div className="boring-decision-deferred-cards">{renderSquadFeed(deferredFeed, "boring-decision-deferred-squad")}</div>
           </details>
         )}
       </section>

@@ -128,15 +128,16 @@ export function hasActiveNeedsYou(labels: Record<string, string> | undefined, le
   return live("needs-you") || live(legacyKey);
 }
 
-/** Cap explicit answer questions among the open cards in the current feed. */
-export function splitCreativeQuestions<T extends { squad: string; kind?: string; ts: number }>(
+/** Cap explicit and legacy answer questions among the open cards in the current feed. */
+export function splitCreativeQuestions<T extends { squad: string; kind?: string; lean?: string; ts: number }>(
   items: readonly T[],
 ): { prominent: T[]; deferred: T[] } {
   const prominent: T[] = [];
   const deferred: T[] = [];
   const projects = new Set<string>();
   for (const item of [...items].sort((a, b) => a.ts - b.ts)) {
-    if (item.kind !== "answer") {
+    const creative = item.kind === "answer" || (!item.kind && !item.lean?.trim());
+    if (!creative) {
       prominent.push(item);
       continue;
     }

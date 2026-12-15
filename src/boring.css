@@ -2162,7 +2162,31 @@ html[data-vibe="boring"] .boring-decision-age {
 }
 
 /* Feed */
-html[data-vibe="boring"] .boring-decision-feed {
+html[data-vibe="boring"] .boring-decision-deferred-summary {
+  cursor: pointer;
+  justify-content: flex-start;
+}
+html[data-vibe="boring"] .boring-decision-deferred-summary::-webkit-details-marker { display: none; }
+html[data-vibe="boring"] .boring-decision-deferred-summary::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  flex: none;
+  border: solid var(--text-3);
+  border-width: 0 1px 1px 0;
+  transform: rotate(-45deg);
+}
+html[data-vibe="boring"] .boring-decision-deferred[open] > .boring-decision-deferred-summary::before {
+  transform: rotate(45deg);
+}
+html[data-vibe="boring"] .boring-decision-deferred-note {
+  display: block;
+  margin-top: 4px;
+  color: var(--text-3);
+  font-size: 12px;
+}
+html[data-vibe="boring"] .boring-decision-feed,
+html[data-vibe="boring"] .boring-decision-deferred-cards {
   display: flex;
   flex-direction: column;
   gap: 14px;
