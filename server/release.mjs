@@ -6,6 +6,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseRefusal } from "./release-gate.mjs";
+import { REVIEW_SUMMARY } from "./release-review.mjs";
 import {
   buildScopeManifest, enforceReleaseFreeze, recordedScopeHash, renderScopeSection, runProtectedMomentsGate,
   scopeManifestName, scopeManifestPathFor, verifyScopeManifest,
@@ -345,11 +346,11 @@ export function publishRelease({
 }
 
 
-export const RELEASE_STAGES = ["stage", "build", "sign", "publish"];
+export const RELEASE_STAGES = ["stage", "build", "sign", "review", "publish"];
 
 export const USAGE = `Usage:
-  node server/release.mjs <stage|build|sign|publish> [--channel beta|stable] [--commit <sha>] [--version <v>] [--project <name>] [--repo <owner/repo>]
-                          [--requester <who>] [--approval <ref>] [--changelog <text>] [--unsigned | --no-authenticode] [--with-android]
+  node server/release.mjs <stage|build|sign|review|publish> [--channel beta|stable] [--commit <sha>] [--version <v>] [--project <name>] [--repo <owner/repo>]
+                          [--requester <who>] [--approval <ref>] [--changelog <text>] [--unsigned | --no-authenticode] [--with-android] [--scratch <dir>]
   node server/release.mjs --channel <beta|stable> [--stage-only] [--skip-build] [--commit <sha>] [--version <v>] [--with-android] ...
   node server/release.mjs --help | -h
 
@@ -370,13 +371,14 @@ export function parseArgs(argv) {
     requester: "",
     approval: "",
     changelog: "",
+    scratch: "",
     stageOnly: false,
     unsigned: false,
     noAuthenticode: false,
     skipBuild: false,
     withAndroid: false,
   };
-  const valued = { "--channel": "channel", "--version": "version", "--commit": "commit", "--project": "project", "--repo": "repo", "--requester": "requester", "--approval": "approval", "--changelog": "changelog" };
+  const valued = { "--channel": "channel", "--version": "version", "--commit": "commit", "--project": "project", "--repo": "repo", "--requester": "requester", "--approval": "approval", "--changelog": "changelog", "--scratch": "scratch" };
   if (argv.some((a) => a === "--help" || a === "-h")) {
     out.help = true;
     return out;
@@ -400,7 +402,7 @@ export function parseArgs(argv) {
     else throw new UsageError(`Unknown argument: ${a}`);
   }
   if (out.channelExplicit && out.channel !== "beta" && out.channel !== "stable") throw new UsageError(`--channel must be beta or stable, got "${out.channel}".`);
-  if (!out.stage && !out.channelExplicit) throw new UsageError("Pass a subcommand (stage|build|sign|publish) or an explicit --channel; a bare run no longer defaults to beta.");
+  if (!out.stage && !out.channelExplicit) throw new UsageError("Pass a subcommand (stage|build|sign|review|publish) or an explicit --channel; a bare run no longer defaults to beta.");
   if (out.unsigned && out.noAuthenticode) throw new UsageError("--unsigned and --no-authenticode cannot be combined: --unsigned is a test build, --no-authenticode an owner-approved release.");
   out.version = out.version.replace(/^v/, "");
   return out;
@@ -459,6 +461,7 @@ export const SECTIONS = {
   audit: "## Audit",
   artifacts: "## Artifacts (SHA-256)",
   signature: "## Signature verification",
+  review: "## Packaged review",
   scope: "## Scope manifest",
 };
 
@@ -483,7 +486,7 @@ export function releaseRecordName(project, version) {
  * it already exists, update only the fields the caller passed. Requester/Approval/Changelog and the Audit table
  * survive later stages.
  */
-export function writeReleaseRecord({ dir = rootDir, project, repo, version, channel, commit, requester, approval, changelog, releaseUrl, artifacts, signature, templatePath, outDir, scope }) {
+export function writeReleaseRecord({ dir = rootDir, project, repo, version, channel, commit, requester, approval, changelog, releaseUrl, artifacts, signature, review, scope, templatePath, outDir }) {
   const target = join(outDir || join(dir, "docs", "releases"), releaseRecordName(project, version));
   const artifactLines = artifacts?.length ? artifacts.map((a) => `- \`${a.name}\`: \`${a.sha256}\``).join("\n") : "";
   mkdirSync(resolve(target, ".."), { recursive: true });
@@ -501,6 +504,12 @@ export function writeReleaseRecord({ dir = rootDir, project, repo, version, chan
     if (scope) {
       if (!/^## Scope manifest\r?$/m.test(text)) text = text.trimEnd() + "\n\n" + SECTIONS.scope;
       text = setSection(text.trimEnd() + "\n", SECTIONS.scope, scope);
+    }
+    if (review) {
+      const updated = setSection(text, SECTIONS.review, review);
+      text = updated === text && !text.replace(/\r\n/g, "\n").split("\n").includes(SECTIONS.review)
+        ? `${text}\n${SECTIONS.review}\n\n${review}\n`
+        : updated;
     }
     writeFileSync(target, text);
     return target;
@@ -521,6 +530,7 @@ export function writeReleaseRecord({ dir = rootDir, project, repo, version, chan
       releaseUrl: releaseUrl || "_pending_",
       artifacts: artifactLines || "_pending (filled at publish)_",
       signature: signature || "_pending_",
+      review: review || "_pending_",
       scope: scope || "_pending_",
     }),
   );
@@ -537,7 +547,7 @@ export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync,
   const channel = opts.channel === "stable" ? "stable" : "beta";
   const repo = opts.repo || DEFAULT_RELEASE_REPO;
   const subcommand = Boolean(opts.stage);
-  const stages = subcommand ? [opts.stage] : opts.stageOnly ? ["stage", "build", "sign"] : [...RELEASE_STAGES];
+  const stages = subcommand ? [opts.stage] : opts.stageOnly ? ["stage", "build", "sign"] : ["stage", "build", "sign", "publish"];
   const readConf = () => JSON.parse(readFileSync(join(root, "src-tauri", "tauri.conf.json"), "utf8"));
   const distDir = join(root, "dist-desktop");
   const installerPath = join(distDir, "VibeSquad-setup.exe");
@@ -637,6 +647,31 @@ export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync,
     const manifest = buildLatestJson({ version: targetVersion, channel, signature: readFileSync(sigPath, "utf8").trim(), android: Boolean(selectApk({ distDir, version: targetVersion, commit })), root });
     writeFileSync(latestJsonPath, JSON.stringify(manifest, null, 2) + "\n");
     log(`[release:${channel}] Wrote signed ${latestJsonPath} for v${targetVersion}`);
+  }
+
+  if (stages.includes("review")) {
+    assertSigned(distDir, "review");
+    if (!existsSync(installerPath) || !existsSync(latestJsonPath)) {
+      throw new Error("Nothing to review: build and sign the packaged installer first.");
+    }
+    try {
+      exec(process.execPath, [join(root, "server", "release-review.mjs"), "--installer", installerPath, "--latest-json", latestJsonPath, "--version", targetVersion, "--channel", channel, "--commit", commit, "--project", opts.project, ...(opts.scratch ? ["--scratch", opts.scratch] : [])], { cwd: root, env: withoutUpdaterKeyPassword(env), stdio: "inherit" });
+    } catch {
+      throw new Error("Packaged review failed. See the review output and <scratch>/packet/review-packet.md.");
+    }
+    if (subcommand) {
+      let summary;
+      try {
+        summary = JSON.parse(readFileSync(resolve(root, opts.scratch, "packet", REVIEW_SUMMARY), "utf8"));
+      } catch {
+        throw new Error("Packaged review did not produce a readable summary.");
+      }
+      if (summary.ok !== true || typeof summary.recordMarkdown !== "string" || !summary.recordMarkdown) {
+        throw new Error("Packaged review summary does not record a passing result.");
+      }
+      writeReleaseRecord({ dir: root, project: opts.project, repo, version: targetVersion, channel, commit, review: summary.recordMarkdown });
+      if (channel === "stable" && summary.ownerGoCard?.command) log(summary.ownerGoCard.command);
+    }
   }
 
   if (stages.includes("publish")) {

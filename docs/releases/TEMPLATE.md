@@ -34,3 +34,7 @@
 ## Scope manifest
 
 {{scope}}
+
+## Packaged review
+
+{{review}}
