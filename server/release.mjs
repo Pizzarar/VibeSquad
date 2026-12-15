@@ -537,7 +537,42 @@ export function writeReleaseRecord({ dir = rootDir, project, repo, version, chan
   return target;
 }
 
-export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync, env = process.env, log = console.log, resolveTauriCli = () => require.resolve("@tauri-apps/cli/tauri.js"), readSecret = readCredentialOrThrow } = {}) {
+function trackReleaseVersion({ action, project, version, commit, root, exec, env, warn }) {
+  project = project.toLowerCase();
+  const label = action === "published" ? `v${version}` : `${version} candidate`;
+  const value = action === "published" ? label : version;
+  // A fixed ID makes retries safe and gives the Desk an exact repair command even if registration fails.
+  const hash = createHash("sha256").update(JSON.stringify([project, commit, label])).digest("hex");
+  const versionId = `pv_${hash.slice(0, 32)}`;
+  try {
+    exec(process.execPath, [join(root, "server", "release-versions.mjs"), action, project, commit, value, versionId], {
+      cwd: root, env: withoutUpdaterKeyPassword(env), encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
+    });
+    return { note: `Registered \`${label}\` as \`${versionId}\`.${action === "published" ? ` Protected by \`release:${label}\`.` : ""}` };
+  } catch (error) {
+    let detail = (error.stderr?.trim() || error.message).replace(/\s+/g, " ");
+    for (const path of [homedir(), homedir().replaceAll("\\", "/")]) {
+      if (path) detail = detail.replaceAll(path, "<home>");
+    }
+    const published = action === "published";
+    const warning = `WARNING: failed to ${published ? "register/protect release" : "register candidate"} in playable-versions: ${detail}`;
+    warn(warning);
+    if (!published) return { note: warning, failed: true };
+    const quote = (arg) => /^[a-zA-Z0-9._:-]+$/.test(arg) ? arg : `'${arg.replaceAll("'", "'\\''")}'`;
+    const register = `vs version register --project ${quote(project)} --commit ${commit} --kind artifact --label ${quote(label)} --id ${versionId}`;
+    const protect = `vs version protect ${versionId} --project ${quote(project)} --ref ${quote(`release:${label}`)}`;
+    warn(`If the version is missing, register it first: ${register}\n${protect}`);
+    return { note: `${warning}\n\nIf the version is missing, register it with \`${register}\`.\n\nProtect it with \`${protect}\`.`, failed: true };
+  }
+}
+
+function writeVersionNote(record, heading, note) {
+  let text = readFileSync(record, "utf8").replace(/\r\n/g, "\n").trimEnd();
+  if (!text.split("\n").includes(heading)) text += `\n\n${heading}`;
+  writeFileSync(record, setSection(`${text}\n`, heading, note));
+}
+
+export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync, env = process.env, log = console.log, warn = console.warn, resolveTauriCli = () => require.resolve("@tauri-apps/cli/tauri.js"), readSecret = readCredentialOrThrow } = {}) {
   const opts = parseArgs(argv);
   if (opts.help) {
     log(USAGE);
@@ -576,6 +611,8 @@ export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync,
         requester: opts.requester, approval: opts.approval, changelog: opts.changelog,
         scope: renderScopeSection(manifest, sidecarRelPath),
       });
+      const { note } = trackReleaseVersion({ action: "candidate", project: opts.project, version: target, commit: recordCommit, root, exec, env, warn });
+      writeVersionNote(record, "## Playable release candidate", note);
       log(`[release:${channel}] Wrote release record ${record}`);
     }
   }
@@ -697,23 +734,28 @@ export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync,
     const gate = runProtectedMomentsGate({ project: opts.project, candidatePath: root, versionId: targetVersion, log });
     if (!gate.ok) throw new Error("Refusing to publish: protected assertions failed.");
     publishRelease({ channel, targetVersion, assets, latestJsonPath, latestManifest, signature, android: Boolean(apk), cwd: root, exec, targetCommit: commit, repo });
+    const tracked = trackReleaseVersion({ action: "published", project: opts.project, version: targetVersion, commit, root, exec, env, warn });
     const tag = channel === "beta" ? "beta" : `v${targetVersion}`;
+    const recordFields = { dir: root, project: opts.project, repo, version: targetVersion, channel, commit,
+      releaseUrl: `https://github.com/${repo}/releases/tag/${tag}` };
+    let record;
     if (subcommand) {
-    const record = writeReleaseRecord({
-      dir: root,
-      project: opts.project,
-      repo,
-      version: targetVersion,
-      channel,
-      commit,
-      requester: opts.requester,
-      approval: opts.approval,
-      changelog: opts.changelog,
-      releaseUrl: `https://github.com/${repo}/releases/tag/${tag}`,
-      artifacts: assets.filter((p) => !p.endsWith("latest.json")).map((p) => ({ name: p.split(/[\\/]/).pop(), sha256: sha256(p) })),
-      signature: `Signature file \`VibeSquad-setup.exe.sig\` present and embedded in latest.json (not cryptographically re-verified by this script).${existsSync(join(distDir, NO_AUTHENTICODE_MARKER)) ? "\nWindows: updater-signed (minisign) only, no Authenticode (owner waiver)" : ""}`,
-    });
-    log(`[release:${channel}] Updated release record ${record}`);
+      record = writeReleaseRecord({
+        ...recordFields,
+        requester: opts.requester,
+        approval: opts.approval,
+        changelog: opts.changelog,
+        artifacts: assets.filter((p) => !p.endsWith("latest.json")).map((p) => ({ name: p.split(/[\\/]/).pop(), sha256: sha256(p) })),
+        signature: `Signature file \`VibeSquad-setup.exe.sig\` present and embedded in latest.json (not cryptographically re-verified by this script).${existsSync(join(distDir, NO_AUTHENTICODE_MARKER)) ? "\nWindows: updater-signed (minisign) only, no Authenticode (owner waiver)" : ""}`,
+      });
+      log(`[release:${channel}] Updated release record ${record}`);
+    }
+    try {
+      if (record || tracked.failed) {
+        writeVersionNote(record ?? writeReleaseRecord(recordFields), "## Playable published release", tracked.note);
+      }
+    } catch (error) {
+      warn(`WARNING: failed to write playable-versions status to the release record: ${error.message}`);
     }
   }
   return { version: targetVersion, channel, commit };
