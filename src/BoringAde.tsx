@@ -1391,6 +1391,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   };
   const DROP_CLS = { before: "drop-before", after: "drop-after" } as const;
   const renderProject = (v: TeamView, isMain = false) => {
+    const projectName = v.team.name || v.team.id;
     const active = v.team.id === activeTeamId;
     const open = isMain ? (projectOpen[v.team.id] ?? false) : projectIsOpen(v.team.id); // the pinned Main row starts compact
     const m = active ? model : boringSidebarModel(v, now);
@@ -1402,16 +1403,16 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
           {!isMain && (
             <span className="boring-drag-grip" aria-hidden="true" title="Drag to reorder (or ⋯ → Move up / Move down)" data-testid={`boring-project-grip-${v.team.id}`} onPointerDown={(e) => { if (e.button !== 0) return; e.currentTarget.setPointerCapture(e.pointerId); gripRef.current = { el: e.currentTarget, pid: e.pointerId }; setDragNow({ id: v.team.id, over: null, where: "before" }); }} onPointerMove={(e) => dragMove(e, v)} onPointerUp={() => dragEnd(true)} onPointerCancel={() => dragEnd(false)} onLostPointerCapture={() => { if (dragRef.current) dragEnd(false); }}>⠿</span>
           )}
-          {chevronCol(open, () => setProjectOpen((o) => ({ ...o, [v.team.id]: !open })), v.team.name, `boring-project-toggle-${v.team.id}`)}
+          {chevronCol(open, () => setProjectOpen((o) => ({ ...o, [v.team.id]: !open })), projectName, `boring-project-toggle-${v.team.id}`)}
           <button type="button" className={projectRowCls} data-testid={`boring-project-header-${v.team.id}`} aria-expanded={open} onClick={() => openProject(v.team.id)}>
             <span className={`boring-dot ${(v.running ?? 0) > 0 ? "running" : "idle"} ${glyphCls((v.running ?? 0) > 0 ? "running" : "idle", m.projectErr ? "error" : m.totalNeedsYou > 0 ? "needs-you" : null)}`} />
             {isMain && <img className="boring-bust-img boring-main-bust" src={bustUrl("riffbot", theme)} alt="" width={24} height={24} aria-hidden="true" />}
-            <span className="boring-project-name" title={v.team.name}>{v.team.name}</span>
+            <span className="boring-project-name" title={projectName}>{projectName}</span>
             {!open && badge(m.totalNeedsYou, m.projectErr)}
           </button>
-          {isMain && <button type="button" className="boring-main-open" data-testid="boring-main-open" title={`Open ${v.team.name}'s Buddy chat`} aria-label={`Open ${v.team.name} Buddy chat`} onClick={() => pickCore("_riffbot", m.core.riffbot.agentId, v.team.id)}>Open</button>}
+          {isMain && <button type="button" className="boring-main-open" data-testid="boring-main-open" title={`Open ${projectName}'s Buddy chat`} aria-label={`Open ${projectName} Buddy chat`} onClick={() => pickCore("_riffbot", m.core.riffbot.agentId, v.team.id)}>Open</button>}
           {isMain && <MainMarker />}
-          <button type="button" className="boring-row-menu-btn" data-testid={`boring-project-menu-${v.team.id}`} aria-haspopup="menu" aria-label={`${v.team.name} actions`} title="Project actions" onClick={(e) => openContextMenu(e, teamCtxItems(v, { folders }))}>⋯</button>
+          <button type="button" className="boring-row-menu-btn" data-testid={`boring-project-menu-${v.team.id}`} aria-haspopup="menu" aria-label={`${projectName} actions`} title="Project actions" onClick={(e) => openContextMenu(e, teamCtxItems(v, { folders }))}>⋯</button>
           {active && (
             <button type="button" className="boring-lane-add" data-testid="boring-new-conv-btn" title="New lane" aria-label="New lane" onClick={onAddBuddy}>+ lane</button>
           )}
@@ -1495,10 +1496,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
           onCancel={event => { event.preventDefault(); closeShellDialog(); }}
           onClick={event => { if (event.target === event.currentTarget) closeShellDialog(); }}>
           <div className="boring-return-panel">
-            <div className="boring-return-toolbar">
-              <button type="button" className="boring-switch-pill" onClick={closeShellDialog} autoFocus>Close</button>
-            </div>
-            <BoringReturnView key={ownerName} owner={ownerName} projectIds={allViews.map(item => item.team.id)}
+            <BoringReturnView key={ownerName} owner={ownerName} onClose={closeShellDialog}
+              projectIds={allViews.map(item => item.team.id)}
               onOpenDecide={id => { closeShellDialog(); setDecisionProject(id); setMode("decisions"); }}
               onOpenProject={id => { closeShellDialog(); openProject(id); }} />
           </div>

@@ -9,7 +9,7 @@ const generatedAt = new Date().toISOString();
 const direction = { priority: "push", autonomy: "health", hold: { at: generatedAt, by: "owner" } };
 const teams = [
   { ...main, direction, lanes: [...main.lanes, { id: "ui-bois", name: "UI Bois", paths: main.paths }] },
-  { id: "garden", name: "Garden", color: "#3fb950", paths: [], lanes: [] },
+  { id: "garden", color: "#3fb950", paths: [], lanes: [] },
 ];
 const projects = [{
   projectId: main.id, name: main.name, status: { running: true, held: true }, decisions: { openCount: 1, recentCount: 1 },
@@ -101,6 +101,9 @@ for (const theme of ["dark", "light"]) {
           const leave = header.getByTestId("boring-topbar-leave-btn");
           const away = header.getByTestId("boring-topbar-return-btn");
           const project = id => page.getByTestId(`boring-project-header-${id}`);
+          const gardenName = project("garden").locator(".boring-project-name");
+          assert.equal(await gardenName.textContent(), "garden");
+          assert.equal(await gardenName.getAttribute("title"), "garden");
           await project("vibesquad").click();
           await page.getByTestId("boring-conv-ui-bois").locator(".boring-conv-title").click();
           for (const id of ["boring-direction-chip", "boring-global-search-btn", "boring-shortcuts-btn", "boring-split-toggle", "boring-details-toggle", "crunch-toggle"]) {
@@ -144,7 +147,10 @@ for (const theme of ["dark", "light"]) {
           await assertClosed(leaveSheet, sidebarLeave);
 
           await away.click();
-          await returnOverlay.getByRole("button", { name: "Close" }).click();
+          const returnHeader = returnOverlay.locator(".return-view-header");
+          await returnHeader.getByRole("heading", { name: "While you were away" }).waitFor();
+          await returnHeader.getByRole("button", { name: "Mark as seen" }).waitFor();
+          await returnHeader.getByRole("button", { name: "Close" }).click();
           await assertClosed(returnOverlay, away);
           await away.click();
           assert.equal(await returnOverlay.getAttribute("data-testid"), "boring-return-overlay");

@@ -1,5 +1,5 @@
 import { join } from "node:path";
-import { projectBudget } from "./desk-budget.mjs";
+import { projectBudget, studioBudgetLabel } from "./desk-budget.mjs";
 import { collectOpenDecisions, readSquadLog } from "./decisions.mjs";
 import { listEvidence } from "./evidence.mjs";
 import { readInboxCards } from "./inbox.mjs";
@@ -8,6 +8,7 @@ import { listJudgments } from "./judgments.mjs";
 import { PLAN_PATH_RE, planPathInText } from "./plan-log.mjs";
 import { getJudgingSession, isValidProjectSlug, listVersions } from "./playable-versions.mjs";
 import { probeProject } from "./storybook/api.mjs";
+import { inQuietWindow, readQuietHoursConfig } from "./quiet-hours.mjs";
 import { readSchedulerState } from "./studio-scheduler.mjs";
 import { directionOf, isTeamAsleep, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
 
@@ -98,6 +99,31 @@ function meaningfulChanges(entries, since) {
   return [...groups.values()];
 }
 
+// Walk the Squad log newest-first so turning the exemption off in the morning
+// doesn't erase last night's setting. This reports permission, not completed work.
+export function keptBuildingOvernight(config, key, entries, since, now) {
+  if (!config?.enabled || config.startMin === config.endMin) return false;
+  function overlaps(from, to) {
+    to = Math.min(to, config.untilMs ?? Infinity);
+    if (from >= to) return false;
+    if (inQuietWindow(from, config.startMin, config.endMin)) return true;
+    const start = Math.floor(from / DAY_MS) * DAY_MS + config.startMin * 60_000;
+    return (start < from ? start + DAY_MS : start) < to;
+  }
+  let enabled = config.exemptSquads.includes(key);
+  let end = now;
+  for (const entry of entries) {
+    if (entry.type !== "metric" || entry.agent !== "desk" ||
+        (entry.text !== "keep-building:on" && entry.text !== "keep-building:off")) continue;
+    const at = timeOf(entry.ts);
+    if (!(at >= since && at <= end)) continue;
+    if (enabled && overlaps(at, end)) return true;
+    enabled = entry.text === "keep-building:off";
+    end = at;
+  }
+  return enabled && overlaps(since, end);
+}
+
 export async function buildReturnDigest({ since, project, portfolio = false, rootDir, homeDir, backend, env, now = Date.now() }) {
   const cutoff = since == null ? now - DAY_MS : ISO_TIMESTAMP.test(since) ? Date.parse(since) : NaN;
   if (!Number.isFinite(cutoff)) throw Object.assign(new Error("Invalid since timestamp"), { status: 400 });
@@ -119,6 +145,7 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
     console.warn(`[vibesquad] return digest: agent list failed: ${error?.message ?? error}`);
   }
   const decisions = await collectOpenDecisions({ teams, selectedTeams: selected, agents, now, homeDir });
+  const { config: quiet } = readQuietHoursConfig({ file: join(homeDir || vibesquadHome(), "settings.json") });
   const cards = await Promise.all(selected.map(async team => {
     const id = team.id;
     const key = id.toLowerCase();
@@ -136,9 +163,10 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
     const blocked = work.filter(item => item.state === "blocked").length;
     const open = decisions.filter(item => item.squad.toLowerCase() === key);
     return {
-      projectId: id, name: team.name ?? id, playable, changes: meaningfulChanges(entries, cutoff),
+      projectId: id, name: team.name || id, playable, changes: meaningfulChanges(entries, cutoff),
       decisions: { openCount: open.length, recentCount: open.filter(item => item.ts > cutoff).length },
       status: {
+        keptBuildingOvernight: keptBuildingOvernight(quiet, key, entries, cutoff, now),
         posture: direction.priority ?? projectState?.posture ?? team.posture ?? null,
         asleep: isTeamAsleep(team, config),
         held: Boolean(direction.hold || projectState?.held || work.some(item => item.state === "held")),
@@ -149,5 +177,5 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
       },
     };
   }));
-  return { since: new Date(cutoff).toISOString(), generatedAt: new Date(now).toISOString(), projects: cards };
+  return { since: new Date(cutoff).toISOString(), generatedAt: new Date(now).toISOString(), studioBudget: studioBudgetLabel(scheduler, { env }), projects: cards };
 }
