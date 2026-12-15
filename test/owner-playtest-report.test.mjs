@@ -529,30 +529,52 @@ describe("attacker: only the local owner or a header-token owner device gains th
   });
 });
 
+describe("tester report playable versions", () => {
+  for (const [caller, report] of [["owner-playtest", ownerReport], ["bug-tester", testerReport]]) {
+    test(`checks the playable version registry for ${caller} reports`, async () => {
+      const projectDir = join(HOME, "playable-versions", "efi");
+      const registry = join(projectDir, "versions.json");
+      const commit = "a".repeat(40);
+      const versionId = "pv_test_aaaaaa";
+      const registeredId = "pv_test_bbbbbb";
+      const prunedId = "pv_test_cccccc";
+      const createdAt = "2026-12-15T00:00:00Z";
+      mkdirSync(projectDir, { recursive: true });
+      writeFileSync(registry, JSON.stringify({
+        schemaVersion: 1,
+        versions: [
+          { versionId, commit, status: "ready", createdAt },
+          { versionId: registeredId, commit: "b".repeat(40), status: "ready", createdAt },
+          { versionId: prunedId, commit: "c".repeat(40), status: "pruned", createdAt },
+        ],
+      }));
+
+      const fileReport = async (telemetry) => {
+        const response = await report({ teamId: "EFI", text: "check playable version", telemetry });
+        assert.equal(response.status, 200, response.body);
+        return cardById(response.json().cardId);
+      };
+
+      const matchedCard = await fileReport({ buildHash: commit, versionId: registeredId });
+      assert.equal(matchedCard.telemetry.versionId, versionId);
+      assert.ok(matchedCard.text.includes(`- Build: ${commit}\n- Version: ${versionId}`));
+      assert.equal((await fileReport({ buildHash: commit })).telemetry.versionId, versionId);
+      assert.equal((await fileReport({ versionId: registeredId })).telemetry.versionId, registeredId);
+
+      for (const clientId of ["pv_unregistered_abcdef", prunedId, "bad-id"]) {
+        const card = await fileReport({ buildHash: "ddddddd", versionId: clientId });
+        assert.equal(Object.hasOwn(card.telemetry, "versionId"), false, clientId);
+        assert.doesNotMatch(card.text, /- Version:/);
+      }
+
+      rmSync(registry);
+      const noRegistry = await fileReport({ buildHash: commit, versionId: registeredId });
+      assert.equal(Object.hasOwn(noRegistry.telemetry, "versionId"), false);
+    });
+  }
+});
+
 describe("tester gating is unchanged", () => {
-  test("files a resolved playable version and drops an invalid client version ID", async () => {
-    const projectDir = join(HOME, "playable-versions", "efi");
-    const commit = "a".repeat(40);
-    const versionId = "pv_test_aaaaaa";
-    mkdirSync(projectDir, { recursive: true });
-    writeFileSync(join(projectDir, "versions.json"), JSON.stringify({
-      schemaVersion: 1,
-      versions: [{ versionId, commit, status: "ready", createdAt: "2026-12-15T00:00:00Z" }],
-    }));
-
-    const match = await testerReport({ text: "matching build", telemetry: { buildHash: commit } });
-    assert.equal(match.status, 200, match.body);
-    const matchedCard = cardById(match.json().cardId);
-    assert.equal(matchedCard.telemetry.versionId, versionId);
-    assert.ok(matchedCard.text.includes(`- Build: ${commit}\n- Version: ${versionId}`));
-
-    const miss = await testerReport({ text: "unknown build", telemetry: { buildHash: "bbbbbbb", versionId: "bad-id" } });
-    assert.equal(miss.status, 200, miss.body);
-    const unmatchedCard = cardById(miss.json().cardId);
-    assert.equal(Object.hasOwn(unmatchedCard.telemetry, "versionId"), false);
-    assert.doesNotMatch(unmatchedCard.text, /- Version:/);
-  });
-
   test("a tester still defaults to its first Squad, keeps the [Alpha Tester] stamp and the same answer shape", async () => {
     const r = await testerReport({ text: "no teamId" });
     assert.equal(r.status, 200, r.body);

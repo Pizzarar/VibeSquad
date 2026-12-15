@@ -24,15 +24,15 @@ function fixture(t) {
   };
 }
 
-test("matches a full commit or a lowercase commit prefix", (t) => {
+test("matches a full commit or a lowercase commit prefix", async (t) => {
   const { writeVersions, resolve } = fixture(t);
   writeVersions([ready]);
-  assert.equal(resolve(), ready.versionId);
-  assert.equal(resolve(commit.slice(0, 7)), ready.versionId);
-  assert.equal(resolve("1111111"), null);
+  assert.equal(await resolve(), ready.versionId);
+  assert.equal(await resolve(commit.slice(0, 7)), ready.versionId);
+  assert.equal(await resolve("1111111"), null);
 });
 
-test("picks the newest ready match with a valid version ID", (t) => {
+test("picks the newest ready match with a valid version ID", async (t) => {
   const { writeVersions, resolve } = fixture(t);
   const newest = { ...ready, versionId: "pv_newest_abcdef", createdAt: "2026-12-14T01:00:00Z" };
   writeVersions([
@@ -41,28 +41,28 @@ test("picks the newest ready match with a valid version ID", (t) => {
     ready,
     { ...newest, versionId: "bad-id", createdAt: "2026-12-16T00:00:00Z" },
   ]);
-  assert.equal(resolve(), newest.versionId);
+  assert.equal(await resolve(), newest.versionId);
 });
 
-test("rejects unsafe project slugs and invalid hashes", (t) => {
+test("rejects unsafe project slugs and invalid hashes", async (t) => {
   const { home, writeVersions, resolve } = fixture(t);
   writeVersions([ready]);
   for (const project of ["", ".", "..", "../test-project", "./test-project", "test-project/.", "a\\b"]) {
-    assert.equal(resolveVersionIdByCommit(home, project, commit), null, project);
+    assert.equal(await resolveVersionIdByCommit(home, project, commit), null, project);
   }
   for (const hash of [null, 1234567, "abcdef", commit + "0", "ABCDEF0", "abcdefg"]) {
-    assert.equal(resolve(hash), null, String(hash));
+    assert.equal(await resolve(hash), null, String(hash));
   }
 });
 
-test("returns null for missing, malformed, or unreadable version data", (t) => {
+test("returns null for missing, malformed, or unreadable version data", async (t) => {
   const { file, resolve } = fixture(t);
-  assert.equal(resolve(), null);
+  assert.equal(await resolve(), null);
   writeFileSync(file, "{broken");
-  assert.equal(resolve(), null);
+  assert.equal(await resolve(), null);
   writeFileSync(file, JSON.stringify({ schemaVersion: 2, versions: [ready] }));
-  assert.equal(resolve(), null);
+  assert.equal(await resolve(), null);
   rmSync(file);
   mkdirSync(file);
-  assert.equal(resolve(), null);
+  assert.equal(await resolve(), null);
 });

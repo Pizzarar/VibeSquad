@@ -7,7 +7,7 @@ import { handleStorybookMarksRoute, handleStorybookRoute } from "./storybook/api
 import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
 import { appendTesterThreadLine, isTesterCard, testerThreadLines } from "./tester-thread.mjs";
-import { PLAYTEST_VERSION_ID, resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
+import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { tailLines } from "./log-tail.mjs";
 import { handleSchedulesApi } from "./schedules.mjs";
@@ -2439,7 +2439,6 @@ export function sanitizeTesterTelemetry(src, { keepUnknown = false } = {}) {
   for (const [k, max] of [["cursorNode", 300], ["scene", 300], ["buildHash", 120], ["seed", 200], ["engine", 120], ["platform", 120]]) {
     if (str(t[k])) out[k] = clipTelemetry(t[k], max);
   }
-  if (typeof t.versionId === "string" && PLAYTEST_VERSION_ID.test(t.versionId)) out.versionId = t.versionId;
   if (isPlainObj(t.adapter) && (str(t.adapter.name) || str(t.adapter.version))) {
     out.adapter = {
       ...(str(t.adapter.name) ? { name: clipTelemetry(t.adapter.name, 120) } : {}),
@@ -2642,13 +2641,12 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     const clientReportId = testerClientReportId(body.clientReportId);
     const text = testerText(body.text);
     const fromTelemetry = isPlainObj(body.telemetry);
-    const telemetry = sanitizeTesterTelemetry(fromTelemetry ? body.telemetry : body, { keepUnknown: fromTelemetry });
+    const submittedTelemetry = fromTelemetry ? body.telemetry : body;
+    const telemetry = sanitizeTesterTelemetry(submittedTelemetry, { keepUnknown: fromTelemetry });
     const shot = decodeTesterScreenshot(body); // validated before the card exists: a bad screenshot parks nothing
-    if (!telemetry.versionId && telemetry.buildHash) {
-      const home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
-      const versionId = resolveVersionIdByCommit(home, String(team.id).toLowerCase(), telemetry.buildHash);
-      if (versionId) telemetry.versionId = versionId;
-    }
+    const home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+    const versionId = await resolveVersionIdByCommit(home, String(team.id).toLowerCase(), telemetry.buildHash, submittedTelemetry.versionId);
+    if (versionId) telemetry.versionId = versionId;
     if (!clientReportId) return sendJson(res, 200, await fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient }));
     // Idempotent resend: scoped to (caller.id, teamId, clientReportId), so one tester can never probe another's ids.
     // PTO-B1: the owner's key has another shape (4 items), so it can never collide with a tester device's key; PTO-B1b: it

@@ -1,29 +1,34 @@
 // swap to playable-versions.mjs resolver when @versioned-judgments V1 lands
-import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-export const PLAYTEST_VERSION_ID = /^pv_[a-z0-9_-]{6,32}$/;
+const PLAYTEST_VERSION_ID = /^pv_[a-z0-9_-]{6,32}$/;
 const PROJECT_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 const COMMIT_HASH = /^[a-f0-9]{7,40}$/;
 
-export function resolveVersionIdByCommit(home, project, hash) {
+export async function resolveVersionIdByCommit(home, project, hash, requestedVersionId) {
   if (typeof project !== "string" || !PROJECT_SLUG.test(project)) return null;
-  if (typeof hash !== "string" || !COMMIT_HASH.test(hash)) return null;
+  const hasHash = typeof hash === "string" && COMMIT_HASH.test(hash);
+  const hasRequestedId = typeof requestedVersionId === "string" && PLAYTEST_VERSION_ID.test(requestedVersionId);
+  if (!hasHash && !hasRequestedId) return null;
   try {
-    const data = JSON.parse(readFileSync(join(home, "playable-versions", project, "versions.json"), "utf8"));
+    const data = JSON.parse(await readFile(join(home, "playable-versions", project, "versions.json"), "utf8"));
     if (data?.schemaVersion !== 1 || !Array.isArray(data.versions)) return null;
     let versionId = null;
+    let registeredVersionId = null;
     let newest = -Infinity;
     for (const version of data.versions) {
-      if (version?.status !== "ready" || typeof version.commit !== "string" || !version.commit.startsWith(hash)) continue;
+      if (version?.status !== "ready") continue;
       if (typeof version.versionId !== "string" || !PLAYTEST_VERSION_ID.test(version.versionId)) continue;
+      if (hasRequestedId && version.versionId === requestedVersionId) registeredVersionId = version.versionId;
+      if (!hasHash || typeof version.commit !== "string" || !version.commit.startsWith(hash)) continue;
       const createdAt = typeof version.createdAt === "string" ? Date.parse(version.createdAt) : NaN;
       if (createdAt > newest) {
         versionId = version.versionId;
         newest = createdAt;
       }
     }
-    return versionId;
+    return versionId ?? registeredVersionId;
   } catch {
     return null;
   }
