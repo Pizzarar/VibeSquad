@@ -24,6 +24,7 @@ const PLAN_FILENAME = /\bPLAN_[\w-]+\.md\b/gi;
 const PLAN_PATH = /\bdocs[\\/]PLAN_[\w./\\-]+\.md\b/gi;
 const PRESENTATION = new Set(['clarify', 'reformat', 'missing-options', 'repeat-answered']);
 const MANUAL_STEP = /^(?:(?:i (?:just |manually )?|i (?:had to|went ahead and|will|['’]ll) )(?:(?:manually |just )?(?:git |vs ))?(?:restart(?:ed)?|push(?:ed)?|merg(?:e|ed))|(?:\/restart|(?:git (?:push|merge)|vs (?:restart|push|merge))))\b/i;
+const OWNER_SELF_NOTICE = /^(?:(?:i(?:[’']m| am) )?(?:swapping|switching)|i (?:just )?(?:set|restarted|updated))\b/i;
 const NEW_IDEA = /^(?:new idea\b|idea:\s|what if\b|i have an idea\b)/i;
 const tsOf = (value) => typeof value === 'number' ? value : Date.parse(value);
 const noValue = (reason) => ({ value: null, reason });
@@ -411,14 +412,29 @@ function readDeskHistory(logs, cards, until, teams, agents, ownerNames) {
   const cardById = new Map(history.map((card) => [card.id, card]));
   const interactions = logs.filter((entry) => entry.ts < until && isOwner(entry) &&
     (!isSystemNotice(entry.text ?? '') || deskRefs(entry).length));
+  const lastOrdinaryReply = new Map();
+  const historyByLane = groupBy(history, (card) => laneKey({ ...card, lane: String(card.lane ?? '').toLowerCase() }));
   const answered = new Set();
   const decisions = interactions.slice().sort(byTime).flatMap((entry) => {
     const [id] = deskRefs(entry);
-    if (!id || answered.has(id) || /^Decision Desk: dismissed\b/i.test(entry.text)) return [];
-    const card = cardById.get(id);
-    if (card && (card.squad !== entry.squad || card.ts > entry.ts)) return [];
-    answered.add(id);
-    return [{ ...entry, decisionId: id, lane: card?.lane ?? entry.lane }];
+    if (id) {
+      // Further refs close superseded asks. Only the first ref was answered.
+      if (answered.has(id) || /^Decision Desk: dismissed\b/i.test(entry.text)) return [];
+      const card = cardById.get(id);
+      if (card && (card.squad !== entry.squad || card.ts > entry.ts)) return [];
+      answered.add(id);
+      return [{ ...entry, decisionIds: [id], lane: card?.lane ?? entry.lane }];
+    }
+    const lane = String(entry.lane ?? '').toLowerCase();
+    const key = laneKey({ ...entry, lane });
+    const earliest = Math.max(lastOrdinaryReply.get(key) ?? -Infinity, entry.ts - DECISIONS_LOOKBACK_MS);
+    lastOrdinaryReply.set(key, entry.ts);
+    // The Desk closes every older open ask in this Squad/lane, including agent labels.
+    if (!(historyByLane.get(key) ?? []).some((card) => card.ts >= earliest && card.ts < entry.ts && !answered.has(card.id))) return [];
+    const decisionIds = snapshots(entry.ts).filter((card) =>
+      card.squad === entry.squad && card.lane.toLowerCase() === lane && !answered.has(card.id)).map((card) => card.id);
+    for (const decisionId of decisionIds) answered.add(decisionId);
+    return decisionIds.length ? [{ ...entry, decisionIds }] : [];
   });
   const open = snapshots(until);
   const labelChanges = agents.flatMap((agent) => (agent.snapshots ?? []).map(({ ts }) => ts));
@@ -502,23 +518,22 @@ function frictionMetrics({ window, logs, timeline, desk, plans, merges, isRoot, 
   let exploreSpend = 0;
   let hasExploreCost = false;
   for (const agent of sources.agents ?? []) {
-    if (!Number.isFinite(agent.costUsd)) continue;
-    if (agent.explore) {
-      hasExploreCost = true;
-      exploreSpend += agent.costUsd;
-    }
+    const turns = agent.turnCosts ?? (Number.isFinite(agent.costUsd) ? [{ ts: agent.ts, costUsd: agent.costUsd }] : []);
     const lane = resolveLane(agent.squad, agent.lane ?? '');
-    const active = plans.filter((candidate) => candidate.squad === agent.squad && candidate.lanes.includes(lane) &&
-      candidate.handoffAt <= agent.ts && agent.ts <= (candidate.pushedAt ?? candidate.doneAt ?? window.until));
-    const recent = (plan) => plan.handoffs.findLast((at) => at <= agent.ts);
-    active.sort((a, b) => recent(b) - recent(a) || b.handoffAt - a.handoffAt);
-    const plan = (agent.plan && matchingPlan({ plan: agent.plan }, active)) || active[0];
-    if (!plan) continue;
-    const end = plan.pushedAt ?? plan.doneAt ?? window.until;
-    const turnCosts = agent.turnCosts?.filter(({ ts }) => ts >= plan.handoffAt && ts <= end);
-    if (turnCosts?.length === 0) continue;
-    const cost = turnCosts?.reduce((sum, { usd }) => sum + usd, 0) ?? agent.costUsd;
-    planCost.set(plan, (planCost.get(plan) ?? 0) + cost);
+    const lanePlans = plans.filter((plan) => plan.squad === agent.squad && plan.lanes.includes(lane) &&
+      (!isRoot(agent.squad, lane) || plan.lanes.every((planLane) => isRoot(plan.squad, planLane))));
+    for (const { ts, costUsd } of turns) {
+      if (!inWindow(ts, window) || !Number.isFinite(costUsd)) continue;
+      if (agent.explore) {
+        hasExploreCost = true;
+        exploreSpend += costUsd;
+      }
+      const active = lanePlans.filter((plan) => plan.handoffAt <= ts && ts <= (plan.pushedAt ?? plan.doneAt ?? window.until));
+      const recent = (plan) => plan.handoffs.findLast((at) => at <= ts);
+      active.sort((a, b) => recent(b) - recent(a) || b.handoffAt - a.handoffAt);
+      const plan = (agent.plan && matchingPlan({ plan: agent.plan }, active)) || active[0];
+      if (plan) planCost.set(plan, (planCost.get(plan) ?? 0) + costUsd);
+    }
   }
   const doneAgents = new Set(logs.filter(({ type }) => type === 'done')
     .flatMap(({ agent, refs = [] }) => [agent, ...refs]).filter((id) => typeof id === 'string'));
@@ -565,6 +580,8 @@ function frictionMetrics({ window, logs, timeline, desk, plans, merges, isRoot, 
       stages: sources.ship ?? Object.fromEntries(['cardToHandoff', 'handoffToDone', 'doneToPushed', 'total']
         .map((stage) => [stage, summarizeTimings([])])),
       cost: { medianUsd: costs.median, meanUsd: costs.mean, n: planCost.size },
+      topPlansByCost: [...planCost].sort((a, b) => b[1] - a[1]).slice(0, 5)
+        .map(([{ plan, squad, lane }, costUsd]) => ({ plan, squad, lane, costUsd })),
     },
     exploreSpendPerUsefulDiscovery: {
       spendUsd: hasExploreCost ? exploreSpend : null, goCards, agents: explore.length,
@@ -587,8 +604,10 @@ export function computeW1Scorecard({
   const ownerInputs = inputs.filter((input) => inWindow(input.ts, window)).map(canonical).sort(byTime);
   const desk = readDeskHistory(logs, cards, window.until, teams, deskAgents, ownerNames);
   const timeline = ownerSessions(ownerTimelineInputs, desk.decisions, desk.interactions, window);
-  const avoidableAnswers = desk.decisions.filter((entry) => inWindow(entry.ts, window) &&
-    needsYouLabels.get(entry.decisionId)?.label === 'avoidable');
+  const avoidableAnswers = desk.decisions.filter((entry) => inWindow(entry.ts, window)).flatMap((entry) => {
+    const decisionId = entry.decisionIds.find((id) => needsYouLabels.get(id)?.label === 'avoidable');
+    return decisionId ? [{ ...entry, decisionId }] : [];
+  });
   // Desk answers are recorded in the team log even when delivery produces no owner transcript input.
   // Collapse a transcript copy of the same delivered answer so it contributes one rescue.
   for (const entry of avoidableAnswers) {
@@ -625,14 +644,16 @@ export function computeW1Scorecard({
       const newWork = bucket === 'perspective' || (bucket === 'other' && ['directive', 'new-idea'].includes(sub));
       const steering = approved || bucket === 'revise' || newWork || (bucket === 'other' && sub == null && NEW_IDEA.test(text.trim()));
       let kind;
-      if (!approved && MANUAL_STEP.test(text.trim())) kind = 'manual-agent-step';
-      else if (needsYouLabels.get(input.decisionId)?.label === 'avoidable' || classifyAvoidableNeedsYou(input, plan)) kind = 'avoidable-needs-you';
+      if (needsYouLabels.get(input.decisionId)?.label === 'avoidable' || classifyAvoidableNeedsYou(input, plan)) kind = 'avoidable-needs-you';
+      else if (OWNER_SELF_NOTICE.test(text.trim())) steeringCount++;
+      else if (!approved && MANUAL_STEP.test(text.trim())) kind = 'manual-agent-step';
       else if (steering) steeringCount++;
       else if (bucket === 'presentation' && PRESENTATION.has(sub)) kind = sub;
       else if (bucket === 'misunderstood') kind = 'misunderstood';
+      else if (bucket === 'other' && sub === 'bug-report') kind = 'bug-report';
       else if (sub === 'status' && ts - lastReport >= 120 * MINUTE) kind = 'status-nag';
       else if (stalled && !newWork) kind = 'stall-unblock';
-      if (kind) rescues.push({ kind, ts, agentId, snippet: scrubSample(text) });
+      if (kind) rescues.push({ kind, ts, agentId, bucket, sub, snippet: scrubSample(text) });
     }
     return { rescues, steeringCount };
   }
@@ -717,6 +738,8 @@ function formatFriction(friction) {
     `Stalls by cause: ${Object.entries(stalls).map(([key, count]) => `${key} ${count}`).join(', ')}`,
     `Lost work / duplicate ops / regressions: archived-unmerged commits ${value(lost.archivedUnmergedCommits)}, duplicate dispatches ${value(lost.duplicateDispatches)}, fix-after-merge ${value(lost.fixAfterMerge)}`,
     `Delivery time / cost per plan: ${stages} | agent cost ${cost}`,
+    ...delivery.topPlansByCost.map(({ plan, squad, lane, costUsd }) =>
+      `  ${format(costUsd)} USD | ${squad}/${lane} | ${plan}`),
     `Explore spend per useful discovery: ${discovery} (spend ${spend}, GO cards ${explore.goCards}, agents ${explore.agents})`,
     `Actual $: ${actualCost.subscriptions === null ? 'unset (owner enters plan prices)' : `subscriptions ${JSON.stringify(actualCost.subscriptions)}`}`,
   ];
@@ -792,9 +815,9 @@ function readFrictionAgents(home, window) {
       };
       let stoppedAt;
       let completedTurns = 0;
-      let costUsd;
+      let prevCost = 0;
       const turnCosts = [];
-      for (const event of events) {
+      for (const event of events.sort((a, b) => tsOf(a.ts) - tsOf(b.ts))) {
         const at = tsOf(event.ts);
         if (at >= window.until) continue;
         if (event.type === 'input' && event.owner === true && at < window.since &&
@@ -815,9 +838,11 @@ function readFrictionAgents(home, window) {
         if (event.type === 'turn_done') {
           if (/^(?:cancelled|canceled|aborted|error.*)$/.test(event.stopReason)) stoppedAt ??= at;
           else completedTurns++;
-          if (inWindow(at, window) && Number.isFinite(event.costUsd)) {
-            costUsd = (costUsd ?? 0) + event.costUsd;
-            turnCosts.push({ ts: at, usd: event.costUsd });
+          const cost = event.costUsd;
+          if (Number.isFinite(cost) && cost >= 0) {
+            const delta = cost >= prevCost ? cost - prevCost : cost;
+            prevCost = cost;
+            if (inWindow(at, window)) turnCosts.push({ ts: at, costUsd: delta });
           }
         }
         const onDesk = Boolean(needsYouValue(meta.labels ?? {}));
@@ -834,7 +859,7 @@ function readFrictionAgents(home, window) {
       const explore = /\b(?:conference(?:-room)?|research)\b/i.test([lane, labels.role, labels.job, meta.role, meta.profile].join(' '));
       // Keep the spawn-time plan association if a live agent's labels have since moved.
       agents.push({ id, ts, squad, lane, plan: created.meta?.labels?.plan ?? created.meta?.labels?.['vs.plan'] ?? plan,
-        explore, costUsd, turnCosts, stoppedAt, completedTurns });
+        explore, turnCosts, stoppedAt, completedTurns });
       const current = agentSnapshot(window.until);
       if (snapshots.length || ['lead', 'brainstorm', 'former-lead', 'former-brainstorm'].includes(current.labels.role)) {
         deskAgents.push({ id, ...current, cwd: meta.cwd ?? created.cwd, snapshots });
@@ -908,7 +933,7 @@ export async function auditW1Scorecard({
   const { agents, deskAgents, lastOwnerBeforeWindow } = readFrictionAgents(home, window);
   const cards = decisionCards(logs, until);
   const desk = readDeskHistory(logs, cards, until, teams, deskAgents, ownerNames);
-  const answeredIds = new Set(desk.decisions.filter(({ ts }) => inWindow(ts, window)).map(({ decisionId }) => decisionId));
+  const answeredIds = new Set(desk.decisions.filter(({ ts }) => inWindow(ts, window)).flatMap(({ decisionIds }) => decisionIds));
   const needsYouItems = [...new Map([
     ...desk.history.filter((card) => inWindow(card.ts, window) || answeredIds.has(card.id)),
     ...desk.open,

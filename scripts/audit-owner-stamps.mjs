@@ -125,10 +125,25 @@ function commsTimestamp(value) {
   return new Date(value).getTime();
 }
 
+export function classifyExplicitCommsFeedback(text) {
+  if (typeof text !== 'string') return null;
+  const normalized = normalizeCommsText(text).replace(/^(?:(?:ok(?:ay)?|yeah|so|well)[,.!]? )+/, '');
+  if (/^i (?:clicked|tapped|opened|went into|tried) .+\b(?:didn't|couldn't) see anything\b/.test(normalized) ||
+      /\bkeeps? expand(?:ing)?\b.*\bscroll(?:ing)? forever\b/.test(normalized)) {
+    return { bucket: 'other', sub: 'bug-report' };
+  }
+  if (/\bconsider other\b.*\b(?:was|were) (?:not|never) (?:considered|coniusdered|included|evaluated)\b/.test(normalized)) {
+    return { bucket: 'presentation', sub: 'missing-options' };
+  }
+  return null;
+}
+
 export function classifyComms(text, ctx = {}) {
   const other = { bucket: 'other', sub: null };
   if (typeof text !== 'string' || !text.trim()) return other;
   const normalized = normalizeCommsText(text).replace(/^(?:(?:ok(?:ay)?|yeah|so|well)[,.!]? )+/, '');
+  const feedback = classifyExplicitCommsFeedback(text);
+  if (feedback) return feedback;
   if (ctx.prevAgentAnsweredSame === true) return { bucket: 'presentation', sub: 'repeat-answered' };
 
   const stamp = classify(text);

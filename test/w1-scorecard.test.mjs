@@ -97,7 +97,7 @@ test('counts rescues and steering separately with time bounds and redacted evide
     'manual-agent-step', 'manual-agent-step', 'manual-agent-step', 'status-nag', 'stall-unblock', 'clarify',
   ]);
   assert.deepEqual(first.rescues[0], {
-    kind: 'clarify', ts: at(20), agentId: 'rn-example',
+    kind: 'clarify', ts: at(20), agentId: 'rn-example', bucket: 'presentation', sub: 'clarify',
     snippet: first.rescues[0].snippet,
   });
   assert.match(first.rescues[0].snippet, /\[redacted\]/);
@@ -515,8 +515,11 @@ test('new work and solicited choices do not count as stall unblocks', () => {
     owner(4, 'perspective', 'new-angle', 'How do we have so much waste?'),
     owner(5, 'other', 'approval', 'x5 of their x20'),
     owner(6, 'other', null, 'I found the missing review report'),
+    owner(7, 'other', null, 'Swapping you back to Neon'),
+    owner(8, 'other', null, 'I restarted the service'),
+    owner(9, 'other', null, 'I updated your settings'),
   ] });
-  assert.equal(report.plans[0].steeringCount, 4);
+  assert.equal(report.plans[0].steeringCount, 7);
   assert.deepEqual(report.plans[0].rescues.map(({ kind, ts }) => [kind, ts]), [['stall-unblock', at(6)]]);
 });
 
@@ -530,7 +533,7 @@ test('charges an unlabeled agent to one active plan and respects delivery bounda
   ], frictionSources: { agents: [
     row(0, { costUsd: 100 }),
     row(1, { costUsd: 2 }),
-    row(4, { costUsd: 104, turnCosts: [{ ts: at(5), usd: 4 }, { ts: at(7), usd: 100 }] }),
+    row(4, { costUsd: 104, turnCosts: [{ ts: at(5), costUsd: 4 }, { ts: at(7), costUsd: 100 }] }),
     row(6, { costUsd: 2 }),
     row(7, { costUsd: 100 }),
   ] } });
@@ -562,4 +565,61 @@ test('reads early interruptions from runner history and excludes short completed
   ]);
   const report = await auditW1Scorecard({ home, since: at(0), until: at(20), noLlm: true });
   assert.equal(report.friction.misroutedThoughts.unintendedDispatches, 3);
+});
+
+test('one ordinary owner reply closes older avoidable asks in its lane and counts as one rescue', () => {
+  const asks = [
+    row(1, { type: 'needs-you', agent: 'rn-000000000001', text: 'Continue the approved work?' }),
+    row(2, { type: 'needs-you', agent: 'rn-000000000002', text: 'Continue the already approved follow-up?' }),
+    row(2, { type: 'needs-you', lane: 'another-lane', agent: 'rn-000000000003', text: 'Continue there?' }),
+  ].map((ask) => ({ ...ask, ask: ask.text, answeredAt: null, id: logItemId(squad, { ...ask, ts: new Date(ask.ts).toISOString() }) }));
+  const answer = row(3, { type: 'you', agent: 'you', text: 'Go for it' });
+  const run = (cards) => computeW1Scorecard({
+    window, logs: [handoff(), ...cards, answer], cards,
+    needsYouLabels: new Map(cards.map(({ id }) => [id, { label: 'avoidable' }])),
+    inputs: [owner(3, 'other', 'approval', 'Go for it')],
+  });
+  const single = run(asks.slice(0, 1));
+  assert.equal(single.friction.genuineVsAvoidableNeedsYou.avoidable, 1);
+  assert.deepEqual(single.plans[0].rescues.map(({ kind }) => kind), ['avoidable-needs-you']);
+  assert.equal(single.plans[0].steeringCount, 0);
+
+  const multiple = run(asks);
+  assert.deepEqual(multiple.plans[0].rescues.map(({ kind }) => kind), ['avoidable-needs-you']);
+  assert.equal(multiple.friction.outstandingQuestions.count, 1);
+});
+
+test('live costs use cumulative deltas and include pre-handoff agents in both metrics', async (t) => {
+  const home = fs.mkdtempSync(path.join(os.homedir(), '.cache', 'vs-test-tmp', 'w2-costs-'));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const iso = (offset) => new Date(at(offset)).toISOString();
+  const write = (name, events) => {
+    const file = path.join(home, name);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, events.map(JSON.stringify).join('\n'));
+  };
+  const transcript = (id, agentLane, ...turns) => write('runner/agents/' + id + '.jsonl', [
+    { type: 'created', ts: iso(-5), meta: { team: squad, lane: agentLane } },
+    ...turns.map(([offset, costUsd]) => ({ type: 'turn_done', ts: iso(offset), costUsd })),
+  ]);
+  write('teams/' + squad + '/log.jsonl', [
+    { type: 'handoff', ts: iso(1), lane, plan },
+    { type: 'handoff', ts: iso(2), lane: 'hub', plan },
+  ]);
+  transcript('rn-000000000001', lane, [3, 3]);
+  transcript('rn-000000000002', 'research', [3, 5], [4, 7]);
+  transcript('rn-000000000003', 'hub', [3, 100]);
+  const options = { home, since: at(0), until: at(10), noLlm: true };
+  let report = await auditW1Scorecard(options);
+  assert.deepEqual(report.friction.deliveryTimeCostPerPlan.cost, { medianUsd: 3, meanUsd: 3, n: 1 });
+  assert.deepEqual(report.friction.deliveryTimeCostPerPlan.topPlansByCost, [{ plan, squad, lane, costUsd: 3 }]);
+  assert.equal(report.friction.exploreSpendPerUsefulDiscovery.spendUsd, 7);
+
+  transcript('rn-000000000001', lane, [3, 5], [4, 7]);
+  report = await auditW1Scorecard(options);
+  assert.deepEqual(report.friction.deliveryTimeCostPerPlan.cost, { medianUsd: 7, meanUsd: 7, n: 1 });
+
+  transcript('rn-000000000001', lane, [5, 7], [-2, 4], [3, 5], [6, 1]);
+  report = await auditW1Scorecard(options);
+  assert.deepEqual(report.friction.deliveryTimeCostPerPlan.cost, { medianUsd: 4, meanUsd: 4, n: 1 });
 });

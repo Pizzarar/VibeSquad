@@ -165,3 +165,27 @@ test('needs-you fixture reports model agreement independently of regex and count
   assert.equal(actual.unavailable, 1);
   assert.deepEqual(actual.mismatches, [{ line: 1, expected: 'genuine', actual: null }]);
 });
+
+test('corrects bug observations and omitted options while reusing cached labels', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.homedir(), '.cache', 'vs-test-tmp', 'comms-feedback-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const cachePath = path.join(dir, 'labels.jsonl');
+  const cases = [
+    ["I clicked into efi's darkroom and didn't see anything", 'other', 'bug-report'],
+    ['confrence jsut keeps expand lmao i scroll forever', 'other', 'bug-report'],
+    ['Please consider other providers. Cursor/Grok was not considered.', 'presentation', 'missing-options'],
+  ];
+  fs.writeFileSync(cachePath, cases.map((_, seq) => JSON.stringify({
+    agentId: 'agent-a', seq, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION, label: tweak, usage: { tokens: 1, usd: 0 },
+  })).join('\n'));
+  const cachedLabeler = createCommsLabeler({ cachePath, noLlm: true, useCacheWithoutModel: true });
+  const fallbackLabeler = createCommsLabeler({ noLlm: true });
+  for (const [seq, [text, expectedBucket, expectedSub]] of cases.entries()) {
+    const input = { agentId: 'agent-a', seq, text };
+    const cached = await cachedLabeler(input);
+    assert.equal(cached.cached, true);
+    assert.deepEqual([cached.bucket, cached.sub], [expectedBucket, expectedSub]);
+    const fallback = await fallbackLabeler(input);
+    assert.deepEqual([fallback.bucket, fallback.sub], [expectedBucket, expectedSub]);
+  }
+});
