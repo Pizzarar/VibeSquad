@@ -1498,6 +1498,9 @@ async function handleVersions(req, res, path, caller, rootDir, opts) {
       }
       const ref = VERSION_REF_PATH.exec(path);
       if (ref) {
+        if (agent && typeof body.ref === "string" && body.ref.trim().startsWith("judgment:")) {
+          throw forbidden("only the owner can manage judgment protection refs");
+        }
         const change = ref[2] === "protect" ? playable.protectVersion : playable.unprotectVersion;
         return ok({ version: await change(project, ref[1], body.ref, opts) });
       }

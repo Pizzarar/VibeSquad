@@ -45,7 +45,11 @@ async function device(scope) {
 }
 
 async function request(headers, route, body, status = 200, method = body === undefined ? "GET" : "POST") {
-  const url = "http://127.0.0.1:" + port + "/__vibesquad/judgments" + route;
+  return apiRequest(headers, "/judgments" + route, body, status, method);
+}
+
+async function apiRequest(headers, route, body, status, method) {
+  const url = "http://127.0.0.1:" + port + "/__vibesquad" + route;
   const response = await fetch(url, {
     method,
     headers: { ...headers, "content-type": "application/json" },
@@ -119,6 +123,28 @@ test("owner manages judgments while every same-Squad role has read-only access",
     assert.equal((await request(owner, path + "/" + action, body, 409)).code, "JUDGMENT_NOT_ACTIVE");
     assert.equal((await request(owner, "/jdg_absent/" + action, body, 404)).code, "JUDGMENT_NOT_FOUND");
   }
+});
+
+test("same-Squad agents can manage plan refs but cannot add or remove judgment refs on versions", async () => {
+  const { versionId } = await registerVersion({ project, commit, kind: "ref" });
+  const { judgment } = await request(owner, "", { ...record, objectRef: "scene:protected", versionId, kind: "protect" });
+  const reserved = "judgment:" + judgment.judgmentId;
+  const change = (headers, action, ref, status = 200) =>
+    apiRequest(headers, "/versions/" + versionId + "/" + action, { project, ref }, status, "POST");
+
+  for (const role of ["lead", "brainstorm"]) {
+    const headers = agent(role);
+    for (const action of ["protect", "unprotect"]) {
+      for (const ref of [reserved, "  judgment:another "]) {
+        const denied = await change(headers, action, ref, 403);
+        assert.match(denied.error, /only the owner can manage judgment protection refs/);
+      }
+    }
+    assert.deepEqual((await change(headers, "protect", "plan:one")).version.protectedBy, [reserved, "plan:one"]);
+    assert.deepEqual((await change(headers, "unprotect", "plan:one")).version.protectedBy, [reserved]);
+  }
+  await change(owner, "protect", "judgment:another");
+  assert.deepEqual((await change(owner, "unprotect", "judgment:another")).version.protectedBy, [reserved]);
 });
 
 test("invalid inputs, unknown routes, unsupported methods and unavailable versions", async () => {
