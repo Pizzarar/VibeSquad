@@ -1,0 +1,105 @@
+export const PROPOSAL_SCHEMA_VERSION: 1;
+export const PROPOSAL_STATUSES: readonly ["draft", "open", "accepted", "rejected", "superseded"];
+export const ASSUMPTION_STATUSES: readonly ["unverified", "verified", "invalidated"];
+export const DISSENT_STATUSES: readonly ["open", "addressed", "overruled"];
+export const OWNER_ONLY_PROPOSAL_STATUSES: readonly ["accepted", "rejected"];
+export const OWNER_ONLY_DISSENT_STATUSES: readonly ["overruled"];
+export const PROPOSAL_ID_RE: RegExp;
+export const MAX_PROPOSALS_PER_LANE: 100;
+export const MAX_ITEMS_PER_PROPOSAL: 50;
+
+export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
+export type AssumptionStatus = (typeof ASSUMPTION_STATUSES)[number];
+export type DissentStatus = (typeof DISSENT_STATUSES)[number];
+
+export interface ProposalActor {
+  kind: "owner" | "agent";
+  id: string;
+  role?: string;
+}
+
+export interface ComparisonRecord {
+  id: string;
+  label: string;
+  today: string;
+  proposed: string;
+  impact?: string;
+  todayVersionId?: string;
+  proposedVersionId?: string;
+}
+
+export interface AssumptionRecord {
+  id: string;
+  text: string;
+  status: AssumptionStatus;
+  evidence?: string;
+  versionId?: string;
+  updatedAt: string;
+}
+
+export interface DissentRecord {
+  id: string;
+  author: ProposalActor;
+  position: string;
+  rationale: string;
+  status: DissentStatus;
+  resolution?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProposalRecord {
+  id: string;
+  title: string;
+  summary: string;
+  status: ProposalStatus;
+  revision: number;
+  author: ProposalActor;
+  createdAt: string;
+  updatedAt: string;
+  comparisons: ComparisonRecord[];
+  assumptions: AssumptionRecord[];
+  dissents: DissentRecord[];
+  refs: string[];
+}
+
+export interface LaneProposals {
+  schemaVersion: 1;
+  laneId: string;
+  updatedAt: string;
+  proposals: ProposalRecord[];
+}
+
+export type ProposalPatch = Partial<Pick<ProposalRecord, "id" | "title" | "summary" | "status" | "refs">>;
+export type ComparisonPatch = Partial<ComparisonRecord>;
+export type AssumptionPatch = Partial<Omit<AssumptionRecord, "updatedAt">>;
+export type DissentPatch = Partial<Omit<DissentRecord, "author" | "createdAt" | "updatedAt">>;
+
+export function readLaneProposals(
+  teamId: string, laneId: string, rootDir?: string, baseDir?: string,
+): LaneProposals & ({ unreadable?: false; error?: never } | { unreadable: true; error: string });
+
+export interface ProposalMutation {
+  proposal: ProposalRecord;
+  doc: LaneProposals;
+}
+
+/** Each successful mutation returns the saved document and the proposal at its new revision. */
+export function upsertProposal(
+  teamId: string, laneId: string, patch: ProposalPatch, actor: ProposalActor, rootDir?: string, baseDir?: string,
+): ProposalMutation;
+
+export function upsertComparison(
+  teamId: string, laneId: string, proposalId: string, patch: ComparisonPatch, actor: ProposalActor,
+  rootDir?: string, baseDir?: string,
+): ProposalMutation & { comparison: ComparisonRecord };
+
+export function upsertAssumption(
+  teamId: string, laneId: string, proposalId: string, patch: AssumptionPatch, actor: ProposalActor,
+  rootDir?: string, baseDir?: string,
+): ProposalMutation & { assumption: AssumptionRecord };
+
+export function upsertDissent(
+  teamId: string, laneId: string, proposalId: string, patch: DissentPatch, actor: ProposalActor,
+  rootDir?: string, baseDir?: string,
+): ProposalMutation & { dissent: DissentRecord };

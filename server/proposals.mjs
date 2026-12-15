@@ -1,0 +1,271 @@
+import { randomBytes } from "node:crypto";
+import { lstatSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { updateJsonFileSync } from "./file-lock.mjs";
+import { laneArtifactDir } from "./lane-spec.mjs";
+
+export const PROPOSAL_SCHEMA_VERSION = 1;
+export const PROPOSAL_STATUSES = Object.freeze(["draft", "open", "accepted", "rejected", "superseded"]);
+export const ASSUMPTION_STATUSES = Object.freeze(["unverified", "verified", "invalidated"]);
+export const DISSENT_STATUSES = Object.freeze(["open", "addressed", "overruled"]);
+export const OWNER_ONLY_PROPOSAL_STATUSES = Object.freeze(["accepted", "rejected"]);
+export const OWNER_ONLY_DISSENT_STATUSES = Object.freeze(["overruled"]);
+export const PROPOSAL_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const MAX_PROPOSALS_PER_LANE = 100;
+export const MAX_ITEMS_PER_PROPOSAL = 50;
+const VERSION_ID_RE = /^pv_[a-z0-9_-]{6,32}$/;
+const MAX_REFS = 50;
+
+function fail(message, code = "PROPOSAL_INVALID", statusCode = 400) {
+  throw Object.assign(new Error(message), { code, statusCode });
+}
+
+function checkObject(value, name) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) fail(`Invalid ${name}`);
+}
+
+function checkId(value) {
+  if (typeof value !== "string" || !PROPOSAL_ID_RE.test(value)) fail("Invalid record id");
+  return value;
+}
+
+function text(value, name, max, required = true) {
+  if (typeof value !== "string" || value.length > max || (required && !value.trim())) {
+    fail(`${name} must be a ${required ? "non-empty " : ""}string of at most ${max} characters`);
+  }
+}
+
+function timestamp(value) {
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value) ||
+      !Number.isFinite(Date.parse(value))) fail("Invalid UTC timestamp");
+}
+
+function author(actor) {
+  checkObject(actor, "actor");
+  if (!["owner", "agent"].includes(actor.kind)) fail("Invalid actor kind");
+  if (typeof actor.id !== "string" || !actor.id.trim()) fail("Invalid actor id");
+  const result = { kind: actor.kind, id: actor.id.trim() };
+  if (actor.role !== undefined) {
+    if (typeof actor.role !== "string" || !actor.role.trim()) fail("Invalid actor role");
+    result.role = actor.role.trim();
+  }
+  return result;
+}
+
+function checkVersion(value) {
+  if (value !== undefined && (typeof value !== "string" || !VERSION_ID_RE.test(value))) fail("Invalid version id");
+}
+
+function refs(values) {
+  if (!Array.isArray(values) || values.length > MAX_REFS) fail(`Expected at most ${MAX_REFS} refs`);
+  const unique = new Set();
+  for (const value of values) {
+    if (typeof value !== "string" || !/^[^\s:]+:\S.*$/.test(value.trim())) fail("Expected a prefix:value ref");
+    const ref = value.trim();
+    if (ref.startsWith("version:")) checkVersion(ref.slice("version:".length));
+    unique.add(ref);
+  }
+  return [...unique];
+}
+
+function checkComparison(item) {
+  text(item.label, "label", 200);
+  text(item.today, "today", 4000);
+  text(item.proposed, "proposed", 4000);
+  if (item.impact !== undefined) text(item.impact, "impact", 1000, false);
+  checkVersion(item.todayVersionId);
+  checkVersion(item.proposedVersionId);
+}
+
+function checkAssumption(item) {
+  text(item.text, "text", 2000);
+  if (!ASSUMPTION_STATUSES.includes(item.status)) fail("Invalid assumption status");
+  if (item.evidence !== undefined) text(item.evidence, "evidence", 4000, false);
+  checkVersion(item.versionId);
+  timestamp(item.updatedAt);
+}
+
+function checkDissent(item) {
+  author(item.author);
+  text(item.position, "position", 1000);
+  text(item.rationale, "rationale", 4000);
+  if (!DISSENT_STATUSES.includes(item.status)) fail("Invalid dissent status");
+  if (item.resolution !== undefined) text(item.resolution, "resolution", 4000, false);
+  timestamp(item.createdAt);
+  timestamp(item.updatedAt);
+}
+
+function checkRecords(records, max, check) {
+  if (!Array.isArray(records) || records.length > max) fail("Invalid record list");
+  const seen = new Set();
+  for (const record of records) {
+    checkObject(record, "record");
+    if (seen.has(checkId(record.id))) fail("Duplicate record id");
+    seen.add(record.id);
+    check(record);
+  }
+}
+
+function checkProposal(record) {
+  text(record.title, "title", 200);
+  text(record.summary, "summary", 4000, false);
+  if (!PROPOSAL_STATUSES.includes(record.status)) fail("Invalid proposal status");
+  if (!Number.isSafeInteger(record.revision) || record.revision < 1) fail("Invalid revision");
+  author(record.author);
+  timestamp(record.createdAt);
+  timestamp(record.updatedAt);
+  if (refs(record.refs).length !== record.refs.length) fail("Duplicate refs");
+  checkRecords(record.comparisons, MAX_ITEMS_PER_PROPOSAL, checkComparison);
+  checkRecords(record.assumptions, MAX_ITEMS_PER_PROPOSAL, checkAssumption);
+  checkRecords(record.dissents, MAX_ITEMS_PER_PROPOSAL, checkDissent);
+}
+
+function checkDocument(doc, laneId) {
+  if (doc?.schemaVersion !== PROPOSAL_SCHEMA_VERSION || doc.laneId !== laneId || typeof laneId !== "string") {
+    fail("Invalid schema version or lane");
+  }
+  timestamp(doc.updatedAt);
+  checkRecords(doc.proposals, MAX_PROPOSALS_PER_LANE, checkProposal);
+}
+
+function proposalPath(teamId, laneId, rootDir, baseDir) {
+  const dir = laneArtifactDir(teamId, laneId, rootDir, baseDir);
+  const file = join(dir, "PROPOSALS.json");
+  // Keep the artifact and its adjacent lock under the selected checkout.
+  for (const path of [dirname(dirname(dir)), dirname(dir), dir, file]) {
+    const stat = lstatSync(path, { throwIfNoEntry: false });
+    if (stat && !(path === file ? stat.isFile() : stat.isDirectory())) fail("Invalid proposal artifact path");
+  }
+  return file;
+}
+
+function empty(laneId) {
+  return { schemaVersion: PROPOSAL_SCHEMA_VERSION, laneId, updatedAt: "", proposals: [] };
+}
+
+export function readLaneProposals(teamId, laneId, rootDir, baseDir) {
+  try {
+    const file = proposalPath(teamId, laneId, rootDir, baseDir);
+    const doc = JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, ""));
+    checkDocument(doc, laneId);
+    return doc;
+  } catch (error) {
+    if (error.code === "ENOENT") return empty(laneId);
+    return { ...empty(laneId), unreadable: true, error: error.message };
+  }
+}
+
+// The helper parses under the lock, checks lock ownership and calls writeFileAtomic.
+// Distinguish failures loading the existing document from invalid incoming patches.
+function mutate(teamId, laneId, rootDir, baseDir, edit) {
+  let loaded = false;
+  let result;
+  try {
+    const file = proposalPath(teamId, laneId, rootDir, baseDir);
+    const doc = updateJsonFileSync(file, (data) => {
+      checkDocument(data, laneId);
+      loaded = true;
+      const now = new Date().toISOString();
+      result = edit(data.proposals, now);
+      result.proposal.revision++;
+      result.proposal.updatedAt = data.updatedAt = now;
+      checkProposal(result.proposal);
+    }, { fallback: { ...empty(laneId), updatedAt: new Date().toISOString() } });
+    return { ...result, doc };
+  } catch (error) {
+    if (!loaded && (error instanceof SyntaxError || error.code === "PROPOSAL_INVALID" || error.syscall)) {
+      fail(`Cannot read PROPOSALS.json: ${error.message}`, "PROPOSALS_UNREADABLE", 409);
+    }
+    throw error;
+  }
+}
+
+function upsert(records, patch, prefix, max, defaults) {
+  checkObject(patch, "patch");
+  if (patch.id !== undefined) {
+    const key = checkId(patch.id);
+    const existing = records.find((record) => record.id === key);
+    if (existing) return existing;
+  }
+  if (records.length >= max) fail(`Limit of ${max} records reached`, "PROPOSAL_LIMIT");
+  let key = patch.id;
+  if (key === undefined) {
+    do {
+      key = `${prefix}-${randomBytes(4).toString("hex")}`;
+    } while (records.some((record) => record.id === key));
+  }
+  const record = { id: key, ...defaults };
+  records.push(record);
+  return record;
+}
+
+// Only the listed fields are writable. Nested records have their own mutation paths.
+function applyFields(record, patch, textFields, exactFields = []) {
+  for (const field of textFields) {
+    const value = patch[field];
+    if (value !== undefined) record[field] = typeof value === "string" ? value.trim() : value;
+  }
+  for (const field of exactFields) {
+    if (patch[field] !== undefined) record[field] = patch[field];
+  }
+}
+
+function applyStatus(record, status, actor, ownerOnly) {
+  if (status === undefined) return;
+  if (actor.kind !== "owner" && ownerOnly.includes(status)) {
+    fail("Only the owner may set this status", "PROPOSAL_OWNER_ONLY", 403);
+  }
+  record.status = status;
+}
+
+export function upsertProposal(teamId, laneId, patch, actor, rootDir, baseDir) {
+  return mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
+    const writer = author(actor);
+    const proposal = upsert(records, patch, "prop", MAX_PROPOSALS_PER_LANE, {
+      summary: "", status: "draft", revision: 0, author: writer, createdAt: now,
+      comparisons: [], assumptions: [], dissents: [], refs: [],
+    });
+    applyFields(proposal, patch, ["title", "summary"]);
+    applyStatus(proposal, patch.status, writer, OWNER_ONLY_PROPOSAL_STATUSES);
+    if (patch.refs !== undefined) proposal.refs = refs(patch.refs);
+    return { proposal };
+  });
+}
+
+function mutateItem(teamId, laneId, proposalId, actor, rootDir, baseDir, edit) {
+  return mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
+    checkId(proposalId);
+    const proposal = records.find((record) => record.id === proposalId);
+    if (!proposal) fail("Unknown proposal id", "PROPOSAL_NOT_FOUND", 404);
+    return { proposal, ...edit(proposal, now, author(actor)) };
+  });
+}
+
+export function upsertComparison(teamId, laneId, proposalId, patch, actor, rootDir, baseDir) {
+  return mutateItem(teamId, laneId, proposalId, actor, rootDir, baseDir, (proposal) => {
+    const comparison = upsert(proposal.comparisons, patch, "cmp", MAX_ITEMS_PER_PROPOSAL, {});
+    applyFields(comparison, patch, ["label", "today", "proposed", "impact"], ["todayVersionId", "proposedVersionId"]);
+    return { comparison };
+  });
+}
+
+export function upsertAssumption(teamId, laneId, proposalId, patch, actor, rootDir, baseDir) {
+  return mutateItem(teamId, laneId, proposalId, actor, rootDir, baseDir, (proposal, now) => {
+    const assumption = upsert(proposal.assumptions, patch, "asm", MAX_ITEMS_PER_PROPOSAL, { status: "unverified" });
+    applyFields(assumption, patch, ["text", "evidence"], ["status", "versionId"]);
+    assumption.updatedAt = now;
+    return { assumption };
+  });
+}
+
+export function upsertDissent(teamId, laneId, proposalId, patch, actor, rootDir, baseDir) {
+  return mutateItem(teamId, laneId, proposalId, actor, rootDir, baseDir, (proposal, now, writer) => {
+    const dissent = upsert(proposal.dissents, patch, "dis", MAX_ITEMS_PER_PROPOSAL, {
+      author: writer, createdAt: now, status: "open",
+    });
+    applyFields(dissent, patch, ["position", "rationale", "resolution"]);
+    applyStatus(dissent, patch.status, writer, OWNER_ONLY_DISSENT_STATUSES);
+    dissent.updatedAt = now;
+    return { dissent };
+  });
+}
