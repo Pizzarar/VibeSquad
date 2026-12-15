@@ -185,8 +185,8 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
         "Check - Haiku": PRE_CHECK_ROUTING_TEXT,
         "Senior Reasoning - DSP": CHEAP_REASONING_TEXT,
       }[paseoProf.name];
-      if (paseoProf.name === "Art Director - Gemini" || paseoProf.name === "Art Painter - Opus") {
-        // Art guidance has evolved since the Paseo snapshot. Still check the complete shipped spawn notes.
+      if (["Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
+        // These briefs have evolved since the Paseo snapshot. Check the complete shipped spawn notes.
         assert.equal(vsSpawn.notes, DEFAULT_PACK_PROFILES.find((p) => p.name === paseoProf.name).notes);
       } else if (generatedBrief) assert.ok(vsSpawn.notes.includes(generatedBrief), paseoProf.name);
       else assert.equal(stripRuleLines(vsSpawn.notes), stripRuleLines(paseoProf.notes));
@@ -616,6 +616,10 @@ test("UX Reviewer - Opus: profile wired (vision+code+playwright, no edit-source)
   const role = buildRolesFromProfiles([]).roles["ux-review"];
   assert.deepEqual([role.name, role.tier, role.providers], ["UX Review", "mid", ["claude", "antigravity-cli"]]);
   assert.equal(role.prompt, ux.notes);
+  for (const instruction of ["scripts/ui-overlap/env.mjs", "withBrowserSession"]) {
+    assert.ok(role.prompt.includes(instruction), `UX Review role includes ${instruction}`);
+    assert.ok(uiSrc.includes(instruction), `frontend profile default includes ${instruction}`);
+  }
   assert.deepEqual(role.mcpExtras, ["playwright"]);
   assert.equal(role.modes["antigravity-cli"].prompt, undefined, "Gemini hop keeps the UX brief");
   assert.ok(ART_DIRECTOR_NOTE_BODY.startsWith("Art Director in the standard Painter + Director artwork loop"));
