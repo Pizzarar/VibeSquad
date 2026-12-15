@@ -1,5 +1,6 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
@@ -101,6 +102,49 @@ test("studio summary reads legacy Inbox lanes through the proposal store", async
   assert.equal(stages.corrupt, undefined);
   upsertProposal(team.id, "main-game", { id: "menu", title: "Menu" }, owner, home);
   assert.deepEqual((await readStages())["main-game"], { stage: "exploring", authorizationStates: ["none"] });
+});
+
+test("stage summary preserves BOM-prefixed registry, inbox and proposal bytes", async (t) => {
+  const { home, base } = await seedStudio(t);
+  const inbox = join(home, "inbox.json");
+  writeFileSync(inbox, JSON.stringify([{ id: "idea-1", teamId: team.id, laneId: "main-game", status: "parked" }]));
+  const files = [join(home, "teams.json"), inbox, join(home, "docs", "lanes", "authorized", "PROPOSALS.json")];
+  const before = files.map(file => {
+    const bytes = Buffer.concat([Buffer.from("\uFEFF"), readFileSync(file)]);
+    writeFileSync(file, bytes);
+    return bytes;
+  });
+
+  const response = await fetch(base + stagePath, { headers: ownerHeaders() });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).stages.studio, {
+    captured: { stage: "captured", authorizationStates: [] },
+    exploring: { stage: "exploring", authorizationStates: ["none"] },
+    authorized: { stage: "authorized", authorizationStates: ["authorized"] },
+    stale: { stage: "exploring", authorizationStates: ["stale"] },
+    revoked: { stage: "exploring", authorizationStates: ["revoked"] },
+    spec: { stage: "exploring", authorizationStates: [] },
+    combined: { stage: "authorized", authorizationStates: ["authorized", "stale", "revoked"] },
+    "main-game": { stage: "captured", authorizationStates: [] },
+  });
+  for (const [index, file] of files.entries()) {
+    assert.ok(readFileSync(file).equals(before[index]), `${file} bytes changed`);
+  }
+});
+
+test("stage summary authenticates a paired owner without writing auth files", async (t) => {
+  const { home, base } = await directionServer(t);
+  const token = "paired-owner-token";
+  const tokenHash = createHash("sha256").update(token).digest("hex");
+  const devices = join(home, "devices.json");
+  const before = Buffer.from(`\uFEFF${JSON.stringify({ devices: [{ id: "device-1", role: "owner", tokenHash }] })}`);
+  writeFileSync(devices, before);
+
+  const response = await fetch(base + stagePath, { headers: { "x-vs-device-token": token } });
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).stages.studio.design, { stage: "captured", authorizationStates: [] });
+  assert.ok(readFileSync(devices).equals(before), "devices.json bytes changed");
+  assert.throws(() => readFileSync(join(home, "local-token")), { code: "ENOENT" });
 });
 
 test("Inbox and Palette render real lane stages via GET in dark and light", { timeout: 120_000 }, async (t) => {

@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { withFileLock, withFileLockSync } from "./file-lock.mjs";
 import { getHostId } from "./host-id.mjs";
-import { ensureLocalToken, LOCAL_TOKEN_FILE, LOCAL_TOKEN_HEADER, localTokenPath } from "./local-token.mjs";
+import { ensureLocalToken, LOCAL_TOKEN_FILE, LOCAL_TOKEN_HEADER, localTokenPath, readLocalToken } from "./local-token.mjs";
 import { qrSvg } from "./qr.mjs";
 import { readRestartRequest, TERMINAL as RESTART_TERMINAL } from "./restart-request.mjs";
 import { buildBrowserRelayPairingLink, buildRelayPairingLink, publicRelayEndpoint } from "./relay-link.mjs";
@@ -554,6 +554,7 @@ const REQUEST_LOCK_MS = 200;
 //     stamp reloads before any read, and the sockets of devices that vanished are destroyed. A file that exists but
 //     can't be read or parsed is never treated as "no devices": reads fail closed and nothing is written over it.
 let devicesStamp = null;
+let devicesReadWithoutRewrite = false;
 let devicesReadError = null; // Error from the last failed read, or null
 
 function devicesFileStamp() {
@@ -563,8 +564,8 @@ function devicesFileStamp() {
 }
 
 /** The list on disk; throws when the file exists but is unreadable or malformed (a missing file is an empty list). */
-function readDevicesFromDisk() {
-  const r = readJsonFileWithBom(devicesFile(), { fallback: { devices: [] }, label: "devices.json" });
+function readDevicesFromDisk(rewriteBom = true) {
+  const r = readJsonFileWithBom(devicesFile(), { fallback: { devices: [] }, label: "devices.json", rewriteBom });
   if (!r.ok && r.exists) throw new Error(`devices.json unreadable: ${r.error}`);
   return Array.isArray(r.value?.devices) ? r.value.devices : [];
 }
@@ -606,7 +607,7 @@ function ensureDeviceWatch() {
       return;
     }
     try {
-      loadDevices(); // reloads on an external change and drops the sockets of devices that are gone
+      loadDevices(false); // reloads on an external change and drops the sockets of devices that are gone
     } catch {
       // idea-232 L2: loadDevices fails closed by itself; anything else that throws here still cuts every stream.
       for (const id of [...wsByDevice.keys()]) dropDeviceSockets(id);
@@ -633,7 +634,7 @@ export function hasDeviceSockets(id) {
   return (wsByDevice.get(id)?.size ?? 0) > 0;
 }
 
-function adoptDevices(fresh, stamp) {
+function adoptDevices(fresh, stamp, readWithoutRewrite = false) {
   if (devices) {
     // The file changed under us (another process): anything it dropped is revoked here too, live sockets included.
     const keep = new Set(fresh.map((d) => d.id));
@@ -645,19 +646,20 @@ function adoptDevices(fresh, stamp) {
   }
   devices = fresh;
   devicesStamp = stamp;
+  devicesReadWithoutRewrite = readWithoutRewrite;
   devicesReadError = null;
 }
 
 /** The current list, re-read when another process changed the file. Null when the file can't be read (callers fail closed). */
-function loadDevices() {
+function loadDevices(rewriteBom = true) {
   let stamp;
   let fresh;
   try {
     // idea-232 L2: the stat is inside the try too. A stat that throws (EACCES, ELOOP...) is "unreadable", not an escape
     // past the fail-closed path (from the 1 s watch timer that throw would also have been an uncaught exception).
     stamp = devicesFileStamp();
-    if (devices && stamp === devicesStamp) return devices;
-    fresh = readDevicesFromDisk();
+    if (devices && stamp === devicesStamp && !(rewriteBom && devicesReadWithoutRewrite)) return devices;
+    fresh = readDevicesFromDisk(rewriteBom);
   } catch (e) {
     devicesReadError = e;
     // X1 E4a R2 L2: fail closed for live streams too. New requests are already refused; an open SSE/keep-alive socket of
@@ -665,7 +667,7 @@ function loadDevices() {
     for (const id of [...wsByDevice.keys()]) dropDeviceSockets(id);
     return null; // stamp not advanced: the next call tries the disk again
   }
-  adoptDevices(fresh, stamp);
+  adoptDevices(fresh, stamp, !rewriteBom);
   return devices;
 }
 
@@ -732,6 +734,7 @@ function persistLastSeen() {
 export function resetDevicesForTest() {
   devices = undefined;
   devicesStamp = null;
+  devicesReadWithoutRewrite = false;
   devicesReadError = null;
   lastPersist = 0;
   for (const id of [...wsByDevice.keys()]) dropDeviceSockets(id);
@@ -850,6 +853,13 @@ export function extractDeviceToken(req) {
   return { token: c || null, fromHeader: false };
 }
 
+const readOnlyAuthRequests = new WeakSet();
+
+/** Keep credential lookup and device activity tracking on these requests in memory. */
+export function useReadOnlyAuth(req) {
+  readOnlyAuthRequests.add(req);
+}
+
 /**
  * The paired, non-revoked device behind this request, or null. Two kinds of request:
  *  - LAN / loopback: the device token (x-vs-device-token / Bearer header, else the vs_device cookie), hashed and matched
@@ -860,7 +870,8 @@ export function extractDeviceToken(req) {
  *    cookie or token header such a request carries is ignored: the channel identity is the only credential.
  */
 export function authenticate(req) {
-  if (isRelayRequest(req)) return authenticateRelayDevice(req);
+  const readOnly = readOnlyAuthRequests.has(req);
+  if (isRelayRequest(req)) return authenticateRelayDevice(req, readOnly);
   const { token, fromHeader } = extractDeviceToken(req);
   if (!token) return null;
   // X1-E4b L4: a cookie-authenticated write must also prove it came from this site (Origin / Sec-Fetch-Site), not rest on
@@ -870,11 +881,11 @@ export function authenticate(req) {
   if (!fromHeader) {
     if (cookieWriteRefusal(req)) return null;
   }
-  const dev = deviceByTokenHash(sha256Hex(token));
+  const dev = deviceByTokenHash(sha256Hex(token), loadDevices(!readOnly));
   if (!dev) return null;
   const now = Date.now();
   dev.lastSeenAt = new Date(now).toISOString();
-  if (now - lastPersist > 60_000) {
+  if (!readOnly && now - lastPersist > 60_000) {
     try {
       persistLastSeen();
     } catch {
@@ -886,14 +897,14 @@ export function authenticate(req) {
   return dev;
 }
 
-function authenticateRelayDevice(req) {
+function authenticateRelayDevice(req, readOnly) {
   const id = String(req.relayDevice.id);
-  const list = loadDevices();
+  const list = loadDevices(!readOnly);
   const dev = list?.find((d) => d.id === id) ?? null; // unreadable list: fail closed, like the cookie path
   if (!dev) return null;
   const now = Date.now();
   dev.lastSeenAt = new Date(now).toISOString();
-  if (now - lastPersist > 60_000) {
+  if (!readOnly && now - lastPersist > 60_000) {
     try {
       persistLastSeen();
     } catch {
@@ -1039,7 +1050,10 @@ const sameSecret = (got, want) => {
 /** True when the request carries the local token header or the vs_local cookie. Says nothing about the listener. Never for a relayed request. */
 export function hasLocalToken(req) {
   if (isRelayRequest(req)) return false; // E5 L2: the channel identity is the only credential a relayed request has
-  const token = getLocalToken();
+  const token = readOnlyAuthRequests.has(req)
+    ? localTokenCache.get(localTokenPath()) ?? readLocalToken()
+    : getLocalToken();
+  if (!token) return false;
   const header = req.headers[LOCAL_TOKEN_HEADER] ?? req.headers["x-vs-token"];
   if (typeof header === "string" && sameSecret(header.trim(), token)) return true;
   const cookie = parseCookies(req.headers.cookie)[LOCAL_COOKIE];

@@ -46,7 +46,7 @@ import * as scheduler from "./studio-scheduler.mjs";
 import * as allocator from "./studio-allocator.mjs";
 import { buildReturnDigest } from "./return-digest.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
-import { primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
+import { briefRootFor, primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
 import { ADE_GATED_READ_PATHS, isUnsafeRoot, handleFileList, handleFsList, handleFsMutation, handleFsWatch, handleFsRead, handleFsResolve, handleSearch } from "./file-search.mjs";
 import { handleDarkroomAssets } from "./darkroom-assets.mjs";
@@ -80,7 +80,7 @@ import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose 
 import { handleConference } from "./conference-room.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
-import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider } from "./auth.mjs";
+import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
 import {
   appendVsLogEntry,
   authorizeBuddyRestartRequest,
@@ -1268,21 +1268,22 @@ async function handleHandoff(req, res, rootDir) {
   }
 }
 
-function proposalStage(doc, teamId, rootDir) {
-  const hasSpec = !doc.proposals.length && !!readLaneSpec(teamId, doc.laneId, rootDir).content.trim();
+function proposalStage(doc, teamId, rootDir, baseDir) {
+  const hasSpec = !doc.proposals.length && !!readLaneSpec(teamId, doc.laneId, rootDir, baseDir).content.trim();
   return summarizeLaneProposalStage(doc, { hasSpec });
 }
 
 function handleProposalStages(req, res, rootDir) {
   if (req.method !== "GET") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   try {
-    const lanesByTeam = new Map(loadTeamsRegistry(rootDir).map(team => [
+    const teams = loadTeamsRegistry(rootDir, { rewriteBom: false });
+    const lanesByTeam = new Map(teams.map(team => [
       team.id,
       new Map((team.lanes ?? []).filter(lane => lane.id).map(lane => [lane.id, !isRemovedLane(lane)])),
     ]));
     // Legacy inbox lanes can exist without a registry entry. Retain registry removals.
     const laneIdPattern = /^[A-Za-z0-9_-]+$/;
-    for (const card of readInboxCards()) {
+    for (const card of readInboxCards(undefined, { rewriteBom: false })) {
       const { teamId, laneId } = card ?? {};
       if (typeof teamId !== "string" || !teamId.trim() ||
           typeof laneId !== "string" || !laneIdPattern.test(laneId)) continue;
@@ -1295,10 +1296,11 @@ function handleProposalStages(req, res, rootDir) {
       const summaries = [];
       for (const [laneId, include] of lanes) {
         if (!include) continue;
-        const doc = readLaneProposals(teamId, laneId, rootDir);
+        const baseDir = briefRootFor(teamId, laneId, rootDir, teams);
+        const doc = readLaneProposals(teamId, laneId, rootDir, baseDir);
         if (doc.unreadable) continue;
         const authorizationStates = [...new Set(doc.proposals.map(proposalBuildAuthState))];
-        summaries.push([laneId, { stage: proposalStage(doc, teamId, rootDir), authorizationStates }]);
+        summaries.push([laneId, { stage: proposalStage(doc, teamId, rootDir, baseDir), authorizationStates }]);
       }
       return [teamId, Object.fromEntries(summaries)];
     }));
@@ -3378,6 +3380,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
   refreshRunnerRoster(); // background scan so the first file request already knows the runner worktrees
   return (req, res, next) => {
     const path = (req.url ?? "").split("?")[0];
+    if (path === "/__vibesquad/proposals/stages" && req.method === "GET") useReadOnlyAuth(req);
     if (path === "/api/health" || path === "/__vibesquad/health") return handleHealth(req, res, rootDir);
     if (path === "/ca.crt") return handleCaCrt(req, res);
     if (path === "/pair") return handlePairRedeem(req, res);

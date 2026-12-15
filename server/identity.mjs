@@ -23,7 +23,7 @@ export const DIGEST_PROFILE = "Pre-check - Flash";
  * Load the Squad & Lane registry from teams.json.
  * Accepts either a parsed teams array, a parsed teams.json object, or a repo root path.
  */
-export function loadTeamsRegistry(rootDirOrTeams = DEFAULT_ROOT) {
+export function loadTeamsRegistry(rootDirOrTeams = DEFAULT_ROOT, { rewriteBom = true } = {}) {
   if (Array.isArray(rootDirOrTeams)) return rootDirOrTeams;
   if (rootDirOrTeams && typeof rootDirOrTeams === "object" && Array.isArray(rootDirOrTeams.teams)) {
     return rootDirOrTeams.teams;
@@ -34,6 +34,7 @@ export function loadTeamsRegistry(rootDirOrTeams = DEFAULT_ROOT) {
     label: "teams.json",
     fallback: null,
     recordWarning: true,
+    rewriteBom,
   });
   return Array.isArray(res.data?.teams) ? res.data.teams : [];
 }
