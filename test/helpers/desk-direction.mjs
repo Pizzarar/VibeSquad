@@ -10,7 +10,7 @@ export const team = {
 };
 export const endpoint = "/__vibesquad/teams/studio/direction";
 
-export async function directionServer(t) {
+export async function directionServer(t, opts = {}) {
   const home = mkdtempSync(join(tmpdir(), "vs-direction-"));
   const file = join(home, "teams.json");
   const env = { VIBESQUAD_HOME: home, VIBESQUAD_TEAMS_FILE: file };
@@ -26,6 +26,7 @@ export async function directionServer(t) {
   writeFileSync(file, JSON.stringify({ teams: [team], folders: [], marker: "preserved" }));
   const server = createServer(createVibesquadMiddleware(home, {
     verifyAgent: async ({ id }) => ({ id, team: team.id, role: "lead" }),
+    ...opts,
   }));
   await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise(resolve => server.close(resolve)));
