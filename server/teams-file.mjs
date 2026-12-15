@@ -137,18 +137,44 @@ export function teamsRevision(file) {
   }
 }
 
+export function releaseFreezeOf(team) {
+  return team?.direction?.releaseFreeze ?? null;
+}
+
+/** Leave unset scheduling choices explicit. Reading a project never assigns policy. */
+export function directionOf(team) {
+  const direction = team?.direction;
+  return {
+    polishStopped: direction?.polishStopped === true,
+    releaseFreeze: releaseFreezeOf(team),
+    priority: direction?.priority ?? null,
+    autonomy: direction?.autonomy ?? null,
+    hold: direction?.hold ?? null,
+  };
+}
+
 function validateDirection(direction) {
   function exactObject(value, keys, name) {
     if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(k => !keys.includes(k))) {
       throw new Error(`${name} must be an object containing only ${keys.join(", ")}`);
     }
   }
-  exactObject(direction, ["polishStopped", "releaseFreeze"], "direction");
-  const { polishStopped, releaseFreeze: freeze } = direction;
+  const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
+  exactObject(direction, ["polishStopped", "releaseFreeze", "priority", "autonomy", "hold"], "direction");
+  const { polishStopped, releaseFreeze: freeze, priority, autonomy, hold } = direction;
+  if (priority !== undefined && !["push", "maintain", "park"].includes(priority)) {
+    throw new Error("priority must be push, maintain or park");
+  }
+  if (autonomy !== undefined && !["explore", "build", "health", "leave"].includes(autonomy)) {
+    throw new Error("autonomy must be explore, build, health or leave");
+  }
+  if (hold != null) {
+    exactObject(hold, ["at", "by"], "hold");
+    if (!nonEmpty(hold.at) || !nonEmpty(hold.by)) throw new Error("hold.at and hold.by must be non-empty strings");
+  }
   if (polishStopped !== undefined && typeof polishStopped !== "boolean") throw new Error("polishStopped must be boolean");
   if (freeze === undefined) return;
   exactObject(freeze, ["commit", "at", "release", "items"], "releaseFreeze");
-  const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
   if (!nonEmpty(freeze.commit)) throw new Error("commit must be a non-empty string");
   if (freeze.release !== undefined && !nonEmpty(freeze.release)) throw new Error("release must be a non-empty string");
   if (freeze.items !== undefined && (!Array.isArray(freeze.items) || freeze.items.some(item => typeof item !== "string"))) {
@@ -219,14 +245,14 @@ export async function writeTeamsRegistryAsync(parsed, rootDir = REPO_ROOT) {
 /**
  * B11a: one direction or folder edit applied to the CURRENT registry inside the lock, so it never clobbers a concurrent write.
  * `op`: createFolder {name, asleep?} | renameFolder {name, newName} | deleteFolder {name} | setFolderAsleep {name, asleep}
- * | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}; optional `revision` is checked like a PUT. Returns `{ status, file, prevTeams, body }`
+ * | setTeamPosture {teamId, posture} | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}; optional `revision` is checked like a PUT. Returns `{ status, file, prevTeams, body }`
  * (400 bad op, 404 unknown folder/team, 409 duplicate name or stale revision).
  */
-export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT) {
+export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverride) {
   if (!op || typeof op !== "object" || Array.isArray(op)) return { status: 400, body: { error: "body must be an object" } };
-  const file = resolveTeamsWritePath(rootDir);
+  const file = fileOverride ?? resolveTeamsWritePath(rootDir);
   return withFileLock(file, (lock) => {
-    const { cur, readPath, currentRevision } = readCurrentRegistry(rootDir);
+    const { cur, readPath, currentRevision } = readCurrentRegistry(rootDir, fileOverride);
     if (typeof op.revision === "string" && op.revision !== currentRevision) {
       return { status: 409, file: readPath, prevTeams: cur.teams, body: { error: "teams.json changed", ...cur, folders: foldersOf(cur), revision: currentRevision } };
     }
@@ -286,6 +312,15 @@ export function applyFolderOp(op, teams, folders) {
       if (!has(name)) return bad(404, `no folder ${name}`);
       return { teams, folders: folders.map((f) => (f.name === name ? { ...f, asleep: op.asleep } : f)) };
     }
+    case "setTeamPosture": {
+      if (typeof op.teamId !== "string" || !op.teamId) return bad(400, "teamId is required");
+      if (!["push", "maintain", "park"].includes(op.posture)) return bad(400, "invalid posture");
+      const idx = teams.findIndex(t => lc(t?.id) === lc(op.teamId));
+      if (idx < 0) return bad(404, "unknown team");
+      const next = teams.slice();
+      next[idx] = { ...teams[idx], posture: op.posture };
+      return { teams: next, folders };
+    }
     case "setTeamFolder": {
       const teamId = typeof op.teamId === "string" ? op.teamId : "";
       if (!teamId) return bad(400, "teamId is required");
@@ -308,8 +343,7 @@ function withoutFolder(t) {
   return rest;
 }
 
-function readCurrentRegistry(rootDir) {
-  const readPath = resolveTeamsFilePath(rootDir);
+function readCurrentRegistry(rootDir, readPath = resolveTeamsFilePath(rootDir)) {
   const curRes = readJsonFileWithBom(readPath, {
     label: "teams.json",
     fallback: {},

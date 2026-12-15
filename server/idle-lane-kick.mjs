@@ -5,6 +5,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { isWorkWakeBlocked } from "./studio-scheduler.mjs";
 import { asleepTeamIds, effectiveAgentRole, isLiveAgent, loadTeamsRegistry, readTeamsConfig, resolveAgentIdentity, isDigestAgent } from "./identity.mjs";
 import { isHubLane } from "./lane-pure.mjs";
 import { watchesPath } from "./watch-sets.mjs";
@@ -284,7 +285,8 @@ export function createIdleLaneKick({
     const asleep = asleepTeams() ?? new Set();
     for (const [k, lane] of byLane) {
       // B11a: an asleep Squad gets no kick and no Overlord escalation. The episode resets so a wake can kick on the next tick.
-      if (asleep.has(String(lane.teamId).toLowerCase())) {
+      if (asleep.has(String(lane.teamId).toLowerCase()) ||
+          isWorkWakeBlocked({ project: lane.teamId, lane: lane.laneId }, { rootDir, homeDir: baseHome })) {
         episode.delete(k);
         continue;
       }

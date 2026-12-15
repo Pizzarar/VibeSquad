@@ -9,7 +9,7 @@ import { LEGACY_PROFILE_ROLES } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel } from "./model-ids.mjs";
-import { providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
+import { familyOfProviderModel, providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 
@@ -171,6 +171,18 @@ export function spawnFamily(provider, model) {
   // qwen-llama-pool-caps: opencode running a Qwen / Llama id draws on its own pool (opencode-qwen / opencode-llama), so an
   // upstream failure caps that pool, never the DeepSeek key (`opencode`), and a DeepSeek cap never stops a Qwen run.
   return poolOfRun(fam, m) || fam;
+}
+
+/** A scheduler may select a new provider only at a later task boundary. Keep the
+ * charged pool separate from the model lineage used for writer provenance. */
+export function quotaBoundaryState(agent, resetAt = null) {
+  const { provider, model, id, cwd } = agent;
+  const pool = spawnFamily(provider, model);
+  const family = familyOfProviderModel(pool, model);
+  return {
+    kind: "confirmed-quota-exhausted", agentId: id, provider, model, pool, family, resetAt,
+    cwd, checkpointPreserved: true, taskBoundaryFallbackEligible: Boolean(pool && family),
+  };
 }
 
 /**

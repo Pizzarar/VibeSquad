@@ -1,6 +1,4 @@
-import type { DocDiff, LineDiff } from "../server/doc-reads.mjs";
-import type { LessonEntry } from "../server/lessons.mjs";
-import type { ProposalBuildAuthState, ProposalRecord } from "../server/proposals.mjs";
+import type { DocDiff, LessonEntry, LineDiff, ProposalBuildAuthState, ProposalRecord } from "./proposalsViewTypes";
 
 export type ProposalViewMode = "all" | "today-vs-proposed" | "open-assumptions" | "open-dissent" | "compact";
 export type ViewProposal = ProposalRecord & { authorizationState: ProposalBuildAuthState };

@@ -19,7 +19,7 @@ export function appendVsLogEntry(opts: {
   alt?: string[];
   kind?: string;
   closes?: string[];
-}): { entry: any; path: string; teamLogPath: string; deduped?: boolean };
+}, storage?: { homeDir?: string }): { entry: any; path: string; teamLogPath: string; deduped?: boolean };
 export function buildBrainstormInitialPrompt(opts: { laneId: string; laneUpper: string; summaryContent: string; latestPlan: string; pendingPrompt?: string }): string;
 export function authorizeBuddyRestartRequest(body: any, rootDir?: string): Promise<void>;
 export function performBrainstormRestart(body: any, rootDir?: string): Promise<any>;

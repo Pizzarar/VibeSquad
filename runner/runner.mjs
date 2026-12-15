@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, renameSync, rmSync, statSync, watch as fsWatch, 
 import { stat as fspStat } from 'node:fs/promises';
 import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS } from './adapters/claude.mjs';
 import { createAcpAdapter, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
+import { providerLimitKind } from './provider-limit.mjs';
 import { LogStore } from './log.mjs';
 import { LimitStore, createAgyUsagePoller, agyPollConfigFromEnv, usageTableProviders, createCodexUsagePoller, CODEX_LIMITS_PROVIDER } from './limits.mjs';
 import { createBackgroundProbe, shellCmdTail } from './background.mjs';
@@ -1033,6 +1034,9 @@ export class Runner {
         entry.progress++;
         if (entry.quiet) entry.quiet = false; // a real event ends a quiet turn's quiet period: it counts again
       }
+      if (type === 'error' && !/^error_/i.test(data.subtype ?? '') && entry.limit !== 'confirmed-quota-exhausted') {
+        entry.limit = providerLimitKind(data.message) ?? entry.limit;
+      }
       let turnEnded = false;
       let permResolved = false;
       if (type === 'status') {
@@ -1068,7 +1072,7 @@ export class Runner {
           }
         }
       } else if (type === 'permission') { if (data.phase === 'request') entry.perms.add(data.id); else { entry.perms.delete(data.id); permResolved = entry.perms.size === 0; } }
-      else if (type === 'session' && data.sessionId) entry.sessionId = data.sessionId;
+      else if (type === 'session' && data.sessionId) { entry.sessionId = data.sessionId; entry.setupText = undefined; }
       else if (type === 'limit') { try { this.limits.record({ ...data, agentId: id }); } catch { /* limits are best-effort */ } }
       else if (type === 'turn_done') {
         const canonical = adapterProvider(provider);
@@ -1096,8 +1100,19 @@ export class Runner {
           entry.criticalTools.clear();
           this._releaseOverCap(entry, Infinity); // any owner/digest over-cap turns end with the process
           clearTimeout(entry.parkTimer);
+          const archiving = entry.archiveWhenIdle;
           this._clearArchive(entry);
-          this.store.append(id, 'exit', info);
+          // An exit is terminal in the fold. A throttled CLI may exit just
+          // after idle, before the same-agent retry arrives. Preserve its
+          // session (or the undelivered first prompt if setup failed).
+          const limit = entry.limit === 'confirmed-quota-exhausted' ? entry.limit : providerLimitKind(info?.error) ?? entry.limit;
+          if (limit === 'transient-rate-limit' && !entry.cancelled && !archiving && !info?.regionBlocked &&
+              this.adapters[provider].canPark && (entry.sessionId || entry.setupText)) {
+            if (!entry.limit) this.store.append(id, 'error', { message: info.error });
+            this.store.append(id, 'parked', { sessionId: entry.sessionId, systemPrompt: systemPrompt ?? null,
+              ...(!entry.sessionId ? { retryText: entry.setupText } : {}) });
+            this.store.append(id, 'status', { status: 'parked' });
+          } else this.store.append(id, 'exit', info);
           if (this.live.get(id) === entry) this.live.delete(id);
           this._reapAfterEnd(id, entry, 'exit');
           this._pump();
@@ -1680,6 +1695,13 @@ export class Runner {
     const f = this._specFold(id);
     if (!f || f.exit || f.archived) return null;
     const parked = f.park;
+    if (parked?.sessionId === null && Number.isSafeInteger(parked.seq)) {
+      const event = this.store.read(id, parked.seq, 1)[0];
+      if (event?.type === 'parked' && event.seq === parked.seq && event.ts === parked.ts && typeof event.retryText === 'string') {
+        const meta = Runner._metaCopy(f);
+        return { provider: f.created.provider, model: effModel(f.created, meta), cwd: f.created.cwd, meta, systemPrompt: event.systemPrompt, retryText: event.retryText };
+      }
+    }
     if (!parked || typeof parked.sessionId !== 'string' || !parked.sessionId || parked.sessionId.startsWith('-')) return null;
     const c = f.created;
     const meta = Runner._metaCopy(f);
@@ -2135,6 +2157,9 @@ export class Runner {
     const fresh = entry.inflight === 0;
     if (fresh) {
       entry.inflight = 1;
+      entry.limit = null;
+      entry.cancelled = false;
+      if (!entry.sessionId) entry.setupText = text;
       entry.slashTurn = isSlashText(text); // idea-869: a slash-command turn takes no steer; later sends queue behind it (send)
       entry.lastEvent = Date.now();
       entry.quiet = false;
@@ -2205,7 +2230,7 @@ export class Runner {
     const bgStopNotice = spec?.bgStopNotice ?? live?.bgStopNotice ?? null; // idea-230: a live idle agent carries it on its entry, a parked one folds it from the log
     if (live) live.bgStopNotice = null;
     if (bgStopNotice) this.store.append(id, 'bg-stop-notice', { text: bgStopNotice });
-    const lead = [spec?.drainNotice, bgStopNotice, ...(pending ? this._pendingTexts(id, pending) : owed ? owed.items : [])].filter(Boolean); // a drain refusal notice, then inputs that never ran, then this text
+    const lead = [spec?.retryText, spec?.drainNotice, bgStopNotice, ...(pending ? this._pendingTexts(id, pending) : owed ? owed.items : [])].filter(Boolean); // a drain refusal notice, then inputs that never ran, then this text
     // idea-869: one job per turn: plain texts join as always, a slash command is a job of its own (images ride with this text).
     // A job behind another job of this agent, or sent while its agent's turn is open and either side is a slash command (a
     // running /compact takes no other text; a /compact is never steered into a running plain turn), must be a turn of its own.
@@ -2306,6 +2331,7 @@ export class Runner {
   cancel(id) {
     const entry = this.live.get(id);
     if (!entry?.handle) throw new Error(`agent ${id} is not running`);
+    entry.cancelled = true;
     this.store.append(id, 'cancel', {});
     entry.handle.cancel();
   }

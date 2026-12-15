@@ -3,6 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createWork } from "../server/studio-scheduler.mjs";
 import { addWatch, cancelWatch } from "../server/watch-sets.mjs";
 import { startTokenWatcher, BRAINSTORM_WARN_NUDGE, WARN_LABEL } from "../server/token-watch.mjs";
 import { SOFT_FLAG_NUDGE, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt } from "../server/lead-handoff.mjs";
@@ -593,4 +594,26 @@ test("G2 review M: the preamble subtraction never delays the 300k hard cap (raw 
   assert.equal(r.created.length, 1);
   assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
   w.stop();
+});
+
+test("stale work labels and unreadable scheduler data do not suppress context safeguards", async () => {
+  for (const state of ["done", "blocked", "evidence-ready", "corrupt"]) {
+    const rootDir = makeRoot(), baseHome = join(rootDir, "home");
+    const { workId } = await createWork({ project: "t", lane: "l", kind: "deliver", state: state === "corrupt" ? "active" : state },
+      { homeDir: baseHome, rootDir, appendLog: () => {} });
+    if (state === "corrupt") writeFileSync(join(baseHome, "studio-scheduler", "state.json"), "{");
+    const runner = makeRunner(), agent = lead("rn-stale");
+    agent.labels["vs.work-id"] = workId;
+    runner.agents.set(agent.id, agent);
+    const watcher = startTokenWatcher({ runner, rootDir, baseHome });
+    try {
+      runner.usage(agent.id, LEAD_FLAG_DEFAULT);
+      await tick();
+      assert.equal(runner.sent[0]?.text, SOFT_FLAG_NUDGE, state);
+      runner.usage(agent.id, LEAD_HARD_CAP_DEFAULT + 1);
+      await tick();
+      await tick();
+      assert.equal(runner.created[0]?.labels["vs.handoff-trigger"], "hard-300", state);
+    } finally { watcher.stop(); }
+  }
 });
