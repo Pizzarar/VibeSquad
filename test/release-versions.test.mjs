@@ -49,7 +49,6 @@ function releaseFixture(t, { blockedStore = false } = {}) {
   for (const [path, content] of Object.entries({
     "teams.json": '{"teams":[]}',
     "package.json": "{}",
-    "src-tauri/tauri.conf.json": JSON.stringify({ version }),
     "src-tauri/Cargo.toml": 'version = "0.4.0"',
     "CREDITS.md": "- Implemented test feature — Thanks to **Fixture** by `fixture-author`\n",
     "dist-desktop/VibeSquad-setup.exe": "exe",
@@ -58,11 +57,18 @@ function releaseFixture(t, { blockedStore = false } = {}) {
   })) writeFileSync(join(rootDir, path), content);
 
   const calls = [];
+  const createdTags = new Set();
+  const betaRepoints = [];
   function exec(command, args, options) {
-    if (command === "git") return args[0] === "rev-parse" ? commit : "";
     if (command === "gh") {
-      if (args[1] === "view") throw new Error("Release does not exist yet");
-      calls.push(args[1]);
+      if (args[0] === "api") throw new Error("404: tag does not exist yet");
+      const [, action, releaseTag] = args;
+      if (action === "view") {
+        if (!createdTags.has(releaseTag)) throw new Error("Release does not exist yet");
+        return "";
+      }
+      if (action === "create") createdTags.add(releaseTag);
+      calls.push(action);
       return "";
     }
     assert.equal(command, process.execPath);
@@ -72,11 +78,23 @@ function releaseFixture(t, { blockedStore = false } = {}) {
     return execFileSync(command, [join(repo, "server/release-versions.mjs"), ...args.slice(1)], options);
   }
   const warnings = [];
-  const run = (stage) => runRelease([stage, "--channel", "beta", "--version", version, "--commit", commit, "--project", project], {
-    rootDir, exec, env, log: () => {}, warn: (message) => warnings.push(message),
-  });
-  const record = () => readFileSync(join(rootDir, `docs/releases/${slug}-${version}.md`), "utf8");
-  return { home, calls, warnings, run, record };
+  function run(stage, { channel = "beta", releaseVersion = version, releaseCommit = commit } = {}) {
+    writeFileSync(join(rootDir, "src-tauri/tauri.conf.json"), JSON.stringify({ version: releaseVersion }));
+    return runRelease([stage, "--channel", channel, "--version", releaseVersion, "--commit", releaseCommit, "--project", project], {
+      rootDir, env, log: () => {}, warn: (message) => warnings.push(message),
+      exec(command, args, options) {
+        if (command !== "git") return exec(command, args, options);
+        if (args[0] === "rev-parse") return releaseCommit;
+        if (args[0] === "tag") {
+          assert.deepEqual(args, ["tag", "-f", "beta", releaseCommit]);
+          betaRepoints.push(releaseCommit);
+        }
+        return "";
+      },
+    });
+  }
+  const record = (releaseVersion = version) => readFileSync(join(rootDir, `docs/releases/${slug}-${releaseVersion}.md`), "utf8");
+  return { home, calls, warnings, run, record, createdTags, betaRepoints };
 }
 
 test("stage registers the frozen candidate artifact and records its ID", (t) => {
@@ -95,6 +113,45 @@ test("stage registers the frozen candidate artifact and records its ID", (t) => 
   assert.deepEqual(fx.warnings, []);
   assert.ok(fx.record().includes(candidate.versionId));
   assert.deepEqual(listVersions(slug, { homeDir: fx.home })[0].protectedBy, [ref]);
+});
+
+test("consecutive beta publishes keep both artifacts protected after the GitHub tag moves", (t) => {
+  const fx = releaseFixture(t);
+  const secondVersion = "0.4.1-beta.2";
+  const secondCommit = "b".repeat(40);
+  const secondTag = `v${secondVersion}`;
+  const secondRef = `release:${secondTag}`;
+  fx.run("publish");
+  fx.run("publish", { releaseVersion: secondVersion, releaseCommit: secondCommit });
+
+  assert.deepEqual(fx.warnings, []);
+  assert.deepEqual([...fx.createdTags], ["beta"]);
+  assert.deepEqual(fx.betaRepoints, [secondCommit]);
+  const versions = listVersions(slug, { homeDir: fx.home });
+  assert.equal(versions.length, 2);
+  const byLabel = new Map(versions.map(({ label, kind, commit, protectedBy }) => [label, { kind, commit, protectedBy }]));
+  assert.deepEqual(byLabel.get(tag), { kind: "artifact", commit, protectedBy: [ref] });
+  assert.deepEqual(byLabel.get(secondTag), { kind: "artifact", commit: secondCommit, protectedBy: [secondRef] });
+  assert.ok(fx.record().includes(`Protected by \`${ref}\``));
+  assert.ok(fx.record(secondVersion).includes(`Protected by \`${secondRef}\``));
+});
+
+test("stable publish protects its artifact with the versioned release ref", (t) => {
+  const fx = releaseFixture(t);
+  const stableVersion = "0.4.1";
+  const stableTag = `v${stableVersion}`;
+  const stableRef = `release:${stableTag}`;
+  fx.run("publish", { channel: "stable", releaseVersion: stableVersion });
+
+  assert.deepEqual(fx.warnings, []);
+  assert.ok(fx.createdTags.has(stableTag));
+  const [published, ...others] = listVersions(slug, { homeDir: fx.home });
+  assert.deepEqual(others, []);
+  assert.equal(published.kind, "artifact");
+  assert.equal(published.commit, commit);
+  assert.equal(published.label, stableTag);
+  assert.deepEqual(published.protectedBy, [stableRef]);
+  assert.ok(fx.record(stableVersion).includes(`Protected by \`${stableRef}\``));
 });
 
 test("the protected published artifact survives retention and appears in CLI JSON and text", async (t) => {

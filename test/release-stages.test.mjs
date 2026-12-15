@@ -652,7 +652,7 @@ describe("updater key password never leaks to other children (source scan)", () 
     const src = readFileSync(join(serverDir, "release.mjs"), "utf8");
     assert.match(src, /if \(isMain\) \{[\s\S]*?const env = detachUpdaterKeyPassword\(\);[\s\S]*?runRelease\(process\.argv\.slice\(2\), \{ env \}\);/);
     const nodeChildren = childCalls(src, "exec").filter((c) => c.text.startsWith("exec(process.execPath"));
-    assert.equal(nodeChildren.length, 5, nodeChildren.map((c) => c.text.slice(0, 60)).join("\n"));
+    assert.equal(nodeChildren.length, 6, nodeChildren.map((c) => c.text.slice(0, 60)).join("\n"));
     for (const { text } of nodeChildren) {
       assert.doesNotMatch(text, /[{,]\s*env\s*[,}]/, `raw env passed to: ${text.slice(0, 80)}`);
       assert.match(text, /env:\s*(withoutUpdaterKeyPassword\((env|buildEnv)\)|buildEnv|updaterSigningEnv\()/, text.slice(0, 80));

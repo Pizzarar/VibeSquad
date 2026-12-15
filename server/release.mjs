@@ -539,6 +539,7 @@ export function writeReleaseRecord({ dir = rootDir, project, repo, version, chan
 
 function trackReleaseVersion({ action, project, version, commit, root, exec, env, warn }) {
   project = project.toLowerCase();
+  // Keep protection refs immutable per build because GitHub's rolling beta tag moves with each publish.
   const label = action === "published" ? `v${version}` : `${version} candidate`;
   const value = action === "published" ? label : version;
   // A fixed ID makes retries safe and gives the Desk an exact repair command even if registration fails.
