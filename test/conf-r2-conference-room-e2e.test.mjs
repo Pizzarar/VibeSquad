@@ -101,7 +101,7 @@ for (const phone of [false, true]) {
           if (rejectNextPitch && req.method() === "POST" && url.pathname.endsWith("/round")) {
             rejectNextPitch = false;
             await rejectedPitch.promise;
-            return route.fulfill({ status: 503, json: { error: "Test pitch rejected" } });
+            return route.fulfill({ status: 400, json: { error: "Pitch exceeds the server limit" } });
           }
           const response = await fetch(fixture.url + url.pathname + url.search, {
             method: req.method(),
@@ -171,14 +171,16 @@ for (const phone of [false, true]) {
       };
       const rounds = screen.getByTestId("conf-round");
       const compose = screen.getByRole("textbox", { name: "Pitch", exact: true });
-      const draft = `  ${firstPitch}  `;
+      assert.equal(await compose.getAttribute("maxlength"), null);
+      const draft = `  ${firstPitch.repeat(10_000)}  `;
       await pitch(draft);
       try {
         assert.equal(await compose.inputValue(), "");
       } finally {
         rejectedPitch.resolve();
       }
-      await screen.getByText("Test pitch rejected", { exact: true }).waitFor();
+      await screen.getByRole("region", { name: "Relay chat" }).getByRole("alert")
+        .filter({ hasText: "Pitch exceeds the server limit" }).waitFor();
       assert.equal(await compose.inputValue(), draft);
       await pitch(firstPitch);
       await screen.getByText("thinking…").waitFor();
@@ -189,6 +191,7 @@ for (const phone of [false, true]) {
       const replies = rounds.first().getByTestId("conf-reply");
       await replies.nth(2).waitFor();
       assert.deepEqual(await models(replies), expected);
+      await replies.first().getByRole("button").click();
       const guest = replies.first().getByTestId("tl-guest-md");
       assert.match(await guest.innerText(), /vs:spin-off/);
       assert.match(await guest.innerText(), /\[outside\]\(https:\/\/example\.test\)/);

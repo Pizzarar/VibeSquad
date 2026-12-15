@@ -96,49 +96,69 @@ function UsageLine({ label, rounds }: { label: string; rounds: Round[] }) {
   return <span><strong>{label}</strong> {tokens.toLocaleString()} tokens · {costLabel}</span>;
 }
 
-function SeatAnswer({ text }: { text: string }) {
-  const id = useId();
-  const content = useRef<HTMLDivElement>(null);
-  const [expanded, setExpanded] = useState(false);
-  const [overflow, setOverflow] = useState(false);
+const sentenceSegmenter = new Intl.Segmenter(undefined, { granularity: "sentence" });
 
-  useLayoutEffect(() => {
-    const viewport = content.current!;
-    const answer = viewport.firstElementChild!;
-    const measure = () => {
-      const limit = expanded ? 8 * parseFloat(getComputedStyle(viewport).lineHeight) : viewport.clientHeight;
-      setOverflow(viewport.scrollHeight > limit + 1);
-    };
-    measure();
-    const observer = new ResizeObserver(measure);
-    observer.observe(viewport);
-    observer.observe(answer);
-    return () => observer.disconnect();
-  }, [expanded, text]);
-
+function ReplySummary({ reply }: { reply: Reply }) {
+  const answer = (reply.status === "ok" ? reply.text : reply.error)?.trim();
+  const preview = answer && sentenceSegmenter.segment(answer).containing(0)?.segment.trim();
   return (
     <>
-      <div id={id} ref={content} className="conf-answer" data-expanded={expanded} data-overflow={overflow}>
-        <GuestMarkdown text={text} />
-      </div>
-      {overflow && <button type="button" className="conf-answer-toggle" aria-controls={id}
-        aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? "Show less" : "Show all"}</button>}
+      <GuestFace family={reply.seat.family} size={20} />
+      <strong className="conf-preview">{reply.seat.label}</strong>
+      <SearchBadge toolsAllowed={reply.toolsAllowed ?? reply.seat.toolsAllowed} />
+      <span className="conf-preview conf-seat-excerpt">{preview || replyLabels[reply.status]}</span>
     </>
   );
 }
 
-function RoundCard({ round, number, current, thinking }: { round: Round; number: number; current: boolean; thinking?: Seat }) {
+function ReplyCard({ reply, open, onToggle }: { reply: Reply; open: boolean; onToggle: () => void }) {
+  const id = useId();
+  const header = useRef<HTMLButtonElement>(null);
+
+  useLayoutEffect(() => {
+    if (!open || !header.current) return;
+    const screen = header.current.closest<HTMLElement>(".conference");
+    const slate = screen?.querySelector(".conf-slate");
+    if (!screen || !slate) return;
+    // Closing a preceding answer can move this header under the pinned Slate.
+    const top = slate.getBoundingClientRect().bottom + 4;
+    const headerTop = header.current.getBoundingClientRect().top;
+    if (headerTop < top) screen.scrollTop += headerTop - top;
+  }, [open]);
+
+  return (
+    <article className="conf-reply" data-testid="conf-reply" data-model={reply.seat.model}>
+      <button type="button" className="conf-reply-head" ref={header} aria-expanded={open} aria-controls={id} onClick={onToggle} data-relay-card>
+        <span aria-hidden="true">{open ? "▾" : "▸"}</span>
+        <ReplySummary reply={reply} />
+      </button>
+      <div id={id} className="conf-answer" hidden={!open}>
+        {open && (reply.status === "ok" ? <GuestMarkdown text={reply.text} /> : <p>{reply.error || replyLabels[reply.status]}</p>)}
+      </div>
+    </article>
+  );
+}
+
+function RoundCard({ round, number, current, thinking, openSeat, onSeat }: {
+  round: Round; number: number; current: boolean; thinking?: Seat;
+  openSeat?: number; onSeat: (seatIndex: number | undefined) => void;
+}) {
   const id = useId();
   const [override, setOverride] = useState<{ current: boolean; open: boolean }>();
   const relaying = round.status === "running";
   const open = relaying || (override?.current === current ? override.open : current);
-  const firstLine = (reply: Reply) => (reply.status === "ok" ? reply.text : reply.error)?.trim().split(/\r?\n/, 1)[0];
+
+  function toggleRound() {
+    if (relaying) return;
+    if (open && openSeat !== undefined) onSeat(undefined);
+    setOverride({ current, open: !open });
+  }
 
   return (
     <section aria-label={`Round ${number}`} data-testid="conf-round">
       <h3>
         <button type="button" className="conf-round-head" aria-expanded={open} aria-controls={id}
-          aria-disabled={relaying || undefined} onClick={() => { if (!relaying) setOverride({ current, open: !open }); }}>
+          aria-disabled={relaying || undefined} onClick={toggleRound}>
           <span aria-hidden="true">{open ? "▾" : "▸"}</span>
           <strong>Round {number}</strong>
           {!open && <span className="conf-preview">· Owner: {round.owner}</span>}
@@ -147,24 +167,16 @@ function RoundCard({ round, number, current, thinking }: { round: Round; number:
       </h3>
       <div id={id}>
         {open && <article className="conf-pitch"><strong>Owner</strong><p>{round.owner}</p></article>}
-        {open ? round.replies.map(reply => (
-          <article className="conf-reply" data-testid="conf-reply" data-model={reply.seat.model} data-relay-card key={reply.seatIndex}>
-            <header>
-              <GuestFace family={reply.seat.family} size={32} />
-              <div className="conf-seat-label"><strong>{reply.seat.label}</strong><SearchBadge toolsAllowed={reply.toolsAllowed ?? reply.seat.toolsAllowed} /></div>
-              <span>{replyLabels[reply.status]}</span>
-            </header>
-            {reply.status === "ok" ? <SeatAnswer text={reply.text} /> : reply.error && <p>{reply.error}</p>}
-          </article>
-        )) : round.replies.map(reply => (
-          <div className="conf-reply-preview" key={reply.seatIndex}>
-            <GuestFace family={reply.seat.family} size={20} />
-            <strong className="conf-preview">{reply.seat.label}</strong>
-            <span className="conf-preview">{firstLine(reply) || replyLabels[reply.status]}</span>
-          </div>
+        {round.replies.map(reply => open ? (
+          <ReplyCard key={reply.seatIndex} reply={reply} open={openSeat === reply.seatIndex}
+            onToggle={() => onSeat(openSeat === reply.seatIndex ? undefined : reply.seatIndex)} />
+        ) : (
+          <div className="conf-reply-preview" key={reply.seatIndex}><ReplySummary reply={reply} /></div>
         ))}
-        {thinking && <article className="conf-reply" data-relay-card role="status">
-          <header><GuestFace family={thinking.family} size={32} /><strong>{thinking.label}</strong><span className="conf-thinking">thinking…</span></header>
+        {thinking && <article className="conf-reply-preview conf-active-seat" data-relay-card role="status">
+          <GuestFace family={thinking.family} size={20} />
+          <strong className="conf-preview">{thinking.label}</strong>
+          <span className="conf-thinking">thinking…</span>
         </article>}
       </div>
     </section>
@@ -181,12 +193,16 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const [pitching, setPitching] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [message, setMessage] = useState("");
+  const [pitchError, setPitchError] = useState("");
+  const [slateError, setSlateError] = useState("");
+  const pitchErrorId = useId();
   const [slateDraft, setSlateDraft] = useState<string | null>(null);
   const [slateOpen, setSlateOpen] = useState(() => !window.matchMedia("(max-width: 680px)").matches);
   const slateId = useId();
   const slatePanel = useRef<HTMLElement>(null);
   const relay = useRef<HTMLElement>(null);
   const follow = useRef({ round: undefined as string | undefined, scrollTop: 0, paused: false });
+  const [openReply, setOpenReply] = useState<{ latestId?: string; roundId: string; seatIndex: number }>();
   const [showJump, setShowJump] = useState(false);
   const [rename, setRename] = useState<string | null>(null);
   const lock = useRef(false);
@@ -229,9 +245,11 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   function scrollToLatest() {
     const chat = relay.current;
     const screen = chat?.closest<HTMLElement>(".conference");
-    const card = chat?.querySelector<HTMLElement>("[data-testid=conf-round]:last-of-type [data-relay-card]:last-child");
-    if (!screen || !card) return;
-    const bounds = card.getBoundingClientRect();
+    const cards = chat?.querySelector("[data-testid=conf-round]:last-of-type")
+      ?.querySelectorAll<HTMLElement>("[data-relay-card]");
+    const newest = cards?.[cards.length - 1];
+    if (!screen || !newest) return;
+    const bounds = newest.getBoundingClientRect();
     const top = Math.max(screen.getBoundingClientRect().top, slatePanel.current?.getBoundingClientRect().bottom ?? 0) + 8;
     const bottom = screen.getBoundingClientRect().bottom - 8;
     if (bounds.top < top) screen.scrollTop += bounds.top - top;
@@ -249,7 +267,6 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
       setShowJump(false);
     }
     const shouldFollow = running || (roundId && state.round === roundId);
-    // The answer's overflow check can add its toggle before the next paint.
     const frame = shouldFollow ? requestAnimationFrame(() => {
       if (!state.paused) scrollToLatest();
     }) : undefined;
@@ -300,6 +317,7 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     lock.current = true;
     setBusy(true);
     setError("");
+    if (patch.slate !== undefined) setSlateError("");
     try {
       const { room } = await conference.edit(id, patch);
       setRoom(room);
@@ -307,7 +325,10 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
       if (patch.slate !== undefined) setSlateDraft(null);
       if (patch.title !== undefined || patch.slate !== undefined) setGraduated(false);
       if (patch.title !== undefined) setRename(null);
-    } catch (error) { setError(errorText(error)); }
+    } catch (error) {
+      if (patch.slate !== undefined) setSlateError(errorText(error));
+      else setError(errorText(error));
+    }
     finally { setBusy(false); lock.current = false; }
   }
 
@@ -317,13 +338,14 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
     setGraduated(false);
     setPitching(true);
     setError("");
+    setPitchError("");
     setMessage("");
     try {
       const { room } = await conference.pitch(id, message.trim());
       setRoom(room);
     } catch (error) {
       setMessage(message);
-      setError(errorText(error));
+      setPitchError(errorText(error));
     }
     finally { setPitching(false); lock.current = false; }
   }
@@ -420,7 +442,8 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
             <div id={slateId} hidden={!slateOpen}>
               {room.slateFlagged && <p className="conf-warning">Finalizer did not return a valid slate block; previous slate kept</p>}
               <form onSubmit={e => { e.preventDefault(); if (slateDraft !== null) void edit({ slate: slateDraft }); }}>
-                <textarea aria-label="Room Slate" rows={4} maxLength={3200} value={slateDraft ?? room.slate} disabled={locked} onChange={e => setSlateDraft(e.target.value)} />
+                <textarea aria-label="Room Slate" rows={4} aria-describedby={slateError ? `${slateId}-error` : undefined} value={slateDraft ?? room.slate} disabled={locked} onChange={e => setSlateDraft(e.target.value)} />
+                {slateError && <p id={`${slateId}-error`} className="conf-warning" role="alert">{slateError}</p>}
                 <button disabled={locked || slateDraft === null || slateDraft === room.slate}>Save slate</button>
               </form>
             </div>
@@ -451,7 +474,9 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
             <h2>Relay Chat</h2>
             {room.rounds.map((round, index) => (
               <RoundCard key={round.roundId} round={round} number={index + 1} current={round === latest}
-                thinking={round === latest ? thinking : undefined} />
+                thinking={round === latest ? thinking : undefined}
+                openSeat={openReply && openReply.latestId === latest?.roundId && openReply.roundId === round.roundId ? openReply.seatIndex : undefined}
+                onSeat={seatIndex => setOpenReply(seatIndex === undefined ? undefined : { latestId: latest?.roundId, roundId: round.roundId, seatIndex })} />
             ))}
             {running && showJump && <button type="button" className="conf-jump" onClick={() => {
               follow.current.paused = false;
@@ -459,7 +484,8 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
               scrollToLatest();
             }}>Jump to latest ↓</button>}
             <form onSubmit={e => { e.preventDefault(); void pitch(); }}>
-              <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} maxLength={4000} value={message} disabled={locked || !lineup.length} onChange={e => setMessage(e.target.value)} />
+              <textarea aria-label="Pitch" placeholder="Pitch to the room…" rows={3} aria-describedby={pitchError ? pitchErrorId : undefined} value={message} disabled={locked || !lineup.length} onChange={e => setMessage(e.target.value)} />
+              {pitchError && <p id={pitchErrorId} className="conf-warning" role="alert">{pitchError}</p>}
               <button className="conf-primary" disabled={locked || !lineup.length || !message.trim()}>Pitch</button>
               {running && <button type="button" disabled={stopping} onClick={() => void stop()}>Stop</button>}
             </form>
