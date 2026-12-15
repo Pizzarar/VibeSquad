@@ -798,13 +798,17 @@ function handleTeams(req, res, rootDir, opts = {}) {
 
 // B11a: PATCH /api/teams — one folder op (createFolder | renameFolder | deleteFolder | setFolderAsleep | setTeamFolder),
 // applied to the current registry under the teams.json lock. Owner-only like PUT (not in AGENT_WRITE_ALLOWLIST; testers GET only).
-function handleTeamsPatch(req, res, rootDir) {
+function handleTeamsPatch(req, res, rootDir, directionTeamId) {
   readBody(req).then(async (op) => {
     let result;
     try {
-      result = await patchTeamsRegistryAsync(op, rootDir);
+      // PUT replaces just this team's direction. Omitting releaseFreeze unfreezes it.
+      const edit = directionTeamId
+        ? { op: "setDirection", teamId: directionTeamId, direction: op, revision: req.headers["if-match"] }
+        : op;
+      result = await patchTeamsRegistryAsync(edit, rootDir);
     } catch (e) {
-      console.warn(`[vibesquad] teams.json folder write failed: ${e?.message ?? e}`);
+      console.warn(`[vibesquad] teams.json patch failed: ${e?.message ?? e}`);
       return sendJson(res, 503, { error: "teams registry busy or unwritable; retry", retryable: true });
     }
     sendJson(res, result.status, result.body);
@@ -3222,6 +3226,11 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/doc-diff") return handleDocDiff(req, res, caller, rootDir, false);
     if (path === "/__vibesquad/doc-diff/mark-read") return handleDocDiff(req, res, caller, rootDir, true);
     if (path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
+    const directionRoute = /^\/__vibesquad\/teams\/([A-Za-z0-9_-]+)\/direction$/.exec(path);
+    if (directionRoute) {
+      if (req.method !== "PUT") return sendJson(res, 405, { error: "use PUT" });
+      return handleTeamsPatch(req, res, rootDir, directionRoute[1]);
+    }
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);

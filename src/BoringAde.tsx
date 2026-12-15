@@ -428,6 +428,7 @@ type Props = {
   views: TeamView[];
   /** B11b: project folders from GET /api/teams. */
   folders?: FolderDef[];
+  directionMenu?: ReactNode;
   view: TeamView | undefined;
   onSelectSquad: (id: string) => void;
   onOpenPin: PinHandler;
@@ -449,7 +450,7 @@ type Props = {
 };
 
 
-export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
+export function BoringApp({ views, folders = [], directionMenu, view, onSelectSquad, onOpenPin, onSpinUpPin, onSpinUpOverlord, overlordBusy = false, onAddBuddy, onNewSquad, onSettings, onSuccessor, children, onConference, banners, navGen = 0 }: Props) {
   // U1: a reload / shared link restores the screen its URL names: an empty Desk slot card (?slot=) or an Overview sub-tab (?tab=).
   const [url0] = useState(() => (typeof location === "undefined" ? null : parseUrlState(location.search)));
   // U1 r2 (Review-Gemini Major 1/2): the URL's ?slot= / ?tab= name a screen of the URL's team only. Mounting on another view (a cold
@@ -1460,6 +1461,7 @@ export function BoringApp({ views, folders = [], view, onSelectSquad, onOpenPin,
               <button type="button" className={`boring-switch-pill ${overviewTab === "inbox" ? "on" : ""}`} data-testid="boring-tab-inbox" onClick={() => setOverviewTab("inbox")}>{`Idea Inbox (${inboxCount})`}</button>
               <button type="button" className={`boring-switch-pill ${overviewTab === "feed" ? "on" : ""}`} data-testid="boring-tab-feed" onClick={() => setOverviewTab("feed")}>{`Standup Feed (${feedCount})`}</button>
             </div>
+            {directionMenu}
             <button type="button" className="boring-lane-add boring-overview-add" data-testid="boring-overview-new-lane-btn" onClick={onAddBuddy}>+ New lane</button>
             </div>
             {overviewTab === "overview" && (

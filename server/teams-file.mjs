@@ -137,6 +137,31 @@ export function teamsRevision(file) {
   }
 }
 
+function validateDirection(direction) {
+  function exactObject(value, keys, name) {
+    if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(k => !keys.includes(k))) {
+      throw new Error(`${name} must be an object containing only ${keys.join(", ")}`);
+    }
+  }
+  exactObject(direction, ["polishStopped", "releaseFreeze"], "direction");
+  const { polishStopped, releaseFreeze: freeze } = direction;
+  if (polishStopped !== undefined && typeof polishStopped !== "boolean") throw new Error("polishStopped must be boolean");
+  if (freeze === undefined) return;
+  exactObject(freeze, ["commit", "at", "release", "items"], "releaseFreeze");
+  const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
+  if (!nonEmpty(freeze.commit)) throw new Error("commit must be a non-empty string");
+  if (freeze.release !== undefined && !nonEmpty(freeze.release)) throw new Error("release must be a non-empty string");
+  if (freeze.items !== undefined && (!Array.isArray(freeze.items) || freeze.items.some(item => typeof item !== "string"))) {
+    throw new Error("items must be an array of strings");
+  }
+  const { at } = freeze;
+  // Date.parse alone accepts non-ISO input and rolls impossible dates into the next month.
+  if (typeof at !== "string" || !/^\d{4}-\d{2}-\d{2}T(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/.test(at)
+      || !Number.isFinite(Date.parse(at)) || new Date(at.slice(0, 10)).toISOString().slice(0, 10) !== at.slice(0, 10)) {
+    throw new Error("releaseFreeze.at must be an ISO timestamp");
+  }
+}
+
 /** Throws on a teams array the registry can't safely hold (ids are slug-safe, paths are strings). */
 export function validateTeamsBody(teams) {
   if (!Array.isArray(teams)) throw new Error("teams must be an array");
@@ -151,6 +176,7 @@ export function validateTeamsBody(teams) {
   for (const t of teams) {
     if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error("each team must be an object");
     if (typeof t.id !== "string" || !TEAM_ID.test(t.id)) throw new Error("bad team id");
+    if (t.direction !== undefined) validateDirection(t.direction);
     checkPaths(t, `team ${t.id}`);
     if (t.folder !== undefined && (typeof t.folder !== "string" || !t.folder.trim() || t.folder !== t.folder.trim() || t.folder.length > MAX_FOLDER_NAME)) {
       throw new Error(`team ${t.id}: bad folder`);
@@ -191,9 +217,9 @@ export async function writeTeamsRegistryAsync(parsed, rootDir = REPO_ROOT) {
 }
 
 /**
- * B11a: one folder/team-folder edit applied to the CURRENT registry inside the lock, so it never clobbers a concurrent write.
+ * B11a: one direction or folder edit applied to the CURRENT registry inside the lock, so it never clobbers a concurrent write.
  * `op`: createFolder {name, asleep?} | renameFolder {name, newName} | deleteFolder {name} | setFolderAsleep {name, asleep}
- * | setTeamFolder {teamId, folder|null}; optional `revision` is checked like a PUT. Returns `{ status, file, prevTeams, body }`
+ * | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}; optional `revision` is checked like a PUT. Returns `{ status, file, prevTeams, body }`
  * (400 bad op, 404 unknown folder/team, 409 duplicate name or stale revision).
  */
 export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT) {
@@ -204,7 +230,15 @@ export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT) {
     if (typeof op.revision === "string" && op.revision !== currentRevision) {
       return { status: 409, file: readPath, prevTeams: cur.teams, body: { error: "teams.json changed", ...cur, folders: foldersOf(cur), revision: currentRevision } };
     }
-    const r = applyFolderOp(op, Array.isArray(cur.teams) ? cur.teams : [], foldersOf(cur));
+    const teams = Array.isArray(cur.teams) ? cur.teams : [];
+    let r;
+    if (op.op === "setDirection") {
+      if (op.direction === undefined) return { status: 400, body: { error: "direction is required" } };
+      if (!teams.some(t => t.id === op.teamId)) return { status: 404, body: { error: "unknown team" } };
+      r = { teams: teams.map(t => t.id === op.teamId ? { ...t, direction: op.direction } : t), folders: foldersOf(cur) };
+    } else {
+      r = applyFolderOp(op, teams, foldersOf(cur));
+    }
     if (r.error) return { status: r.status, file: readPath, prevTeams: cur.teams, body: { error: r.error } };
     try {
       validateTeamsBody(r.teams);
@@ -345,7 +379,11 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders }) {
     leadHardCapTokens,
     ...(typeof parsed.brainstormWarnTokens === "number" ? { brainstormWarnTokens: parsed.brainstormWarnTokens } : {}),
     ...(typeof parsed.brainstormRestartTokens === "number" ? { brainstormRestartTokens: parsed.brainstormRestartTokens } : {}),
-    teams,
+    teams: teams.map(team => {
+      const freeze = team.direction?.releaseFreeze;
+      if (freeze?.release === undefined) return team;
+      return { ...team, direction: { ...team.direction, releaseFreeze: { ...freeze, release: freeze.release.trim() } } };
+    }),
     ...(folders !== undefined ? { folders } : {}),
   };
   fs.mkdirSync(path.dirname(file), { recursive: true });
