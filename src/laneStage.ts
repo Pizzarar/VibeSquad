@@ -1,4 +1,5 @@
-import type { LaneProposalStage, ProposalBuildAuthState } from "../server/proposals.mjs";
+export type LaneProposalStage = "captured" | "exploring" | "authorized";
+export type ProposalBuildAuthState = "authorized" | "stale" | "revoked" | "none";
 
 export type LaneStageSummary = {
   stage: LaneProposalStage;
