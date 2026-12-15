@@ -6,7 +6,7 @@ import { PROVIDER_IDS, modeRow, providerModeKey, providerSwitchIds } from "./pro
 import { handleStorybookMarksRoute, handleStorybookRoute } from "./storybook/api.mjs";
 import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
-import { appendTesterThreadLine, isTesterCard, testerThreadLines } from "./tester-thread.mjs";
+import { appendTesterThreadLine, isTesterCard, readTesterThread, testerThreadLines } from "./tester-thread.mjs";
 import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { tailLines } from "./log-tail.mjs";
@@ -2620,7 +2620,7 @@ export const TESTER_TELEMETRY_MAX_BYTES = 65536;
 export const TESTER_LOG_LINES_MAX = 200;
 const TESTER_TELEMETRY_MAX_DEPTH = 16;
 const TESTER_RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const TESTER_TELEMETRY_KNOWN = new Set(["clickedPoint", "cursorNode", "scene", "state", "buildHash", "versionId", "logLines", "seed", "adapter", "viewport", "engine", "platform"]);
+const TESTER_TELEMETRY_KNOWN = new Set(["clickedPoint", "cursorNode", "scene", "state", "buildHash", "versionId", "logLines", "seed", "adapter", "viewport", "engine", "platform", "intent", "recentActions", "lastFocusedNode"]);
 
 /** A forward-compat telemetry value as clean JSON: prototype keys dropped at every depth, control chars out, no non-finite numbers. */
 function cleanTelemetryJson(v, depth = 0) {
@@ -2643,7 +2643,8 @@ function cleanTelemetryJson(v, depth = 0) {
 
 /**
  * The telemetry a report may carry, sanitized and capped: clickedPoint {x,y}, cursorNode, scene, state, buildHash, logLines,
- * seed, adapter {name,version}, viewport {w,h}, engine, platform; plus (`keepUnknown`, i.e. a `telemetry` object) unknown keys.
+ * seed, adapter {name,version}, viewport {w,h}, engine, platform, intent, recentActions {action,t}[], lastFocusedNode;
+ * plus unknown keys when `keepUnknown` is enabled.
  * Throws 413 when the result serializes past TESTER_TELEMETRY_MAX_BYTES.
  */
 export function sanitizeTesterTelemetry(src, { keepUnknown = false } = {}) {
@@ -2679,6 +2680,21 @@ export function sanitizeTesterTelemetry(src, { keepUnknown = false } = {}) {
     const lines = t.logLines.filter((l) => typeof l === "string").slice(-TESTER_LOG_LINES_MAX).map((l) => clipTelemetry(l, 500));
     if (lines.length) out.logLines = lines;
   }
+  if (t.intent === "note" || t.intent === "apply") out.intent = t.intent;
+  if (str(t.lastFocusedNode)) {
+    const path = clipTelemetry(t.lastFocusedNode, 300).slice(0, 300);
+    if (path) out.lastFocusedNode = path;
+  }
+  if (Array.isArray(t.recentActions)) {
+    const actions = [];
+    for (let i = t.recentActions.length - 1; i >= 0 && actions.length < 10; i--) {
+      const item = t.recentActions[i];
+      if (!isPlainObj(item) || !str(item.action) || item.action.length > 64 || !Number.isFinite(item.t)) continue;
+      const action = clipTelemetry(item.action, 64);
+      if (action && action.length <= 64) actions.push({ action, t: item.t });
+    }
+    if (actions.length) out.recentActions = actions.reverse();
+  }
   if (keepUnknown) {
     for (const k of Object.keys(t)) {
       if (TESTER_TELEMETRY_KNOWN.has(k) || TESTER_RESERVED_KEYS.has(k) || !k.trim() || k.length > 128) continue;
@@ -2694,7 +2710,7 @@ export function sanitizeTesterTelemetry(src, { keepUnknown = false } = {}) {
 
 /** The card text of a tester report: the server stamp, the tester's words, then the telemetry as a fixed markdown block. */
 function testerReportMarkdown(caller, text, tel) {
-  const facts = [];
+  const facts = [tel.intent === "note" ? "- Intent: note (inert)" : "- Intent: apply"];
   if (tel.scene) facts.push(`- Scene: ${tel.scene}`);
   if (tel.state) facts.push(`- State: ${tel.state}`);
   if (tel.buildHash) facts.push(`- Build: ${tel.buildHash}`);
@@ -2706,8 +2722,10 @@ function testerReportMarkdown(caller, text, tel) {
   if (tel.viewport) facts.push(`- Viewport: ${tel.viewport.w}x${tel.viewport.h}`);
   if (tel.clickedPoint) facts.push(`- Clicked point: x=${tel.clickedPoint.x}, y=${tel.clickedPoint.y}`);
   if (tel.cursorNode) facts.push(`- Cursor node: ${tel.cursorNode}`);
+  if (tel.lastFocusedNode) facts.push(`- Last focused: ${tel.lastFocusedNode}`);
+  if (tel.recentActions?.length) facts.push(`- Recent actions: ${tel.recentActions.map(({ action, t }) => `${action} (${t})`).join(", ")}`);
   if (tel.logLines?.length) facts.push(`- Log (last ${tel.logLines.length} lines):`, "```text", ...tel.logLines, "```");
-  return [isOwnerPlaytest(caller) ? OWNER_PLAYTEST_STAMP : testerStamp(caller), text, ...(facts.length ? ["", "**Telemetry**", ...facts] : [])].join("\n");
+  return [isOwnerPlaytest(caller) ? OWNER_PLAYTEST_STAMP : testerStamp(caller), text, "", "**Telemetry**", ...facts].join("\n");
 }
 
 /** Same magic-byte check as server/inbox.mjs sniffImage (which attachInboxMedia enforces): full 8-byte PNG signature. */
@@ -2746,7 +2764,7 @@ function decodeTesterScreenshot(body) {
 async function parkTesterCard(caller, team, laneId, text, rootDir, telemetry = null, clientReportId = null) {
   const owner = isOwnerPlaytest(caller);
   const who = owner ? { ownerPlaytest: true, ownerPlaytestBy: caller.principal } : { testerDeviceId: String(caller.id), testerDeviceName: testerName(caller) };
-  const meta = { ...who, ...(telemetry ? { telemetry } : {}), ...(clientReportId ? { clientReportId } : {}) };
+  const meta = { ...who, ...(telemetry ? { telemetry, intent: telemetry.intent } : {}), ...(clientReportId ? { clientReportId } : {}) };
   // `ideas: [text]`: one card whatever the line count (a plain multi-line `text` would be split into one card per line).
   const r = await addInboxCardsAsync({ ideas: [text], teamId: team.id }, rootDir, { teamId: team.id, laneId, source: owner ? OWNER_PLAYTEST_SOURCE : TESTER_SOURCE, meta });
   const card = r?.added?.[0];
@@ -2848,10 +2866,30 @@ function handleTesterTeams(req, res, { rootDir, caller }) {
   }
 }
 
+// Owner principals have their own note thread, disjoint from alpha tester device ids.
+const testerNoteThreadId = (caller) => isOwnerPlaytest(caller) ? `owner-playtest:${caller.principal}` : String(caller.id);
+const testerStoredLineView = (l) => ({
+  id: `tt:${l.seq}`,
+  role: l.role,
+  text: redactTester(l.text),
+  ts: l.ts ?? null,
+  ...(l.cardId ? { cardId: l.cardId } : {}),
+  ...(l.kind === "note" ? { kind: "note" } : {}),
+});
+function appendTesterNote(caller, card) {
+  // Recover the original report prose from the parked card, including on retries.
+  const end = card.text.lastIndexOf("\n\n**Telemetry**\n");
+  const text = card.text.slice(card.text.indexOf("\n") + 1, end < 0 ? undefined : end);
+  return appendTesterThreadLine(testerNoteThreadId(caller), {
+    role: "user", kind: "note", teamId: card.teamId, cardId: card.id, text: `[NOTE · inert · ${card.id}] ${text}`,
+  });
+}
+
 /**
  * POST /__vibesquad/tester/report: { teamId?, text, telemetry? | clickedPoint/cursorNode/scene/state/buildHash/logLines,
  * screenshotBase64?, screenshotMime? } -> one card on the Squad's bug lane (source alpha-tester, tester meta), its screenshot
- * attached, delivered to the bug-intake agent. Answers { ok, cardId, delivered, deliveryError?, laneId, threadAgentId }.
+ * attached, delivered to the bug-intake agent for apply, or stored in the thread for note.
+ * Answers { ok, cardId, intent, delivered, deliveryError?, laneId, threadAgentId }.
  */
 async function handleTesterReport(req, res, { rootDir, caller, backend, deliveryClient = null }) {
   if (req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
@@ -2862,7 +2900,10 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     const text = testerText(body.text);
     const fromTelemetry = isPlainObj(body.telemetry);
     const submittedTelemetry = fromTelemetry ? body.telemetry : body;
-    const telemetry = sanitizeTesterTelemetry(submittedTelemetry, { keepUnknown: fromTelemetry });
+    const requestedIntent = Object.hasOwn(body, "intent") ? body.intent : submittedTelemetry.intent;
+    const intent = requestedIntent == null || requestedIntent === "" ? "apply" : requestedIntent;
+    if (intent !== "note" && intent !== "apply") throw testerStatus("intent must be note or apply", 400);
+    const telemetry = sanitizeTesterTelemetry({ ...submittedTelemetry, intent }, { keepUnknown: fromTelemetry });
     const shot = decodeTesterScreenshot(body); // validated before the card exists: a bad screenshot parks nothing
     const home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
     const versionId = await resolveVersionIdByCommit(home, String(team.id).toLowerCase(), telemetry.buildHash, submittedTelemetry.versionId);
@@ -2875,8 +2916,13 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     for (let pending = testerReportsInFlight.get(key); pending; pending = testerReportsInFlight.get(key)) await pending.catch(() => {});
     const prior = findTesterReport(caller, team.id, clientReportId);
     if (prior) {
+      if (prior.intent === "note") {
+        // Reconcile a retry if the card was persisted before its thread append completed.
+        await appendTesterNote(caller, prior);
+        return sendJson(res, 200, { ok: true, cardId: prior.id, delivered: false, intent: "note", laneId: prior.laneId ?? laneId, threadAgentId: null, deduplicated: true });
+      }
       const threadAgentId = prior.deliveredTo ?? (await testerIntakeAgentFor(backend, team))?.id ?? null;
-      return sendJson(res, 200, { ok: true, cardId: prior.id, delivered: Boolean(prior.deliveredAt), laneId: prior.laneId ?? laneId, threadAgentId, deduplicated: true });
+      return sendJson(res, 200, { ok: true, cardId: prior.id, delivered: Boolean(prior.deliveredAt), intent: "apply", laneId: prior.laneId ?? laneId, threadAgentId, deduplicated: true });
     }
     const run = fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient, clientReportId });
     testerReportsInFlight.set(key, run);
@@ -2893,7 +2939,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
 /** Park, attach and deliver one validated tester report; resolves to the POST /tester/report answer body. */
 async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient = null, clientReportId = null }) {
   const card = await parkTesterCard(caller, team, laneId, testerReportMarkdown(caller, text, telemetry), rootDir, telemetry, clientReportId);
-  const out = { ok: true, cardId: card.id, laneId };
+  const out = { ok: true, cardId: card.id, laneId, intent: card.intent };
   if (shot) {
     try {
       await attachInboxMedia({ cardId: card.id, mime: shot.mime, bytes: shot.bytes });
@@ -2902,6 +2948,10 @@ async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, r
       out.screenshotAttached = false;
       out.screenshotError = redactTester(e?.message ?? e);
     }
+  }
+  if (card.intent === "note") {
+    await appendTesterNote(caller, card);
+    return { ...out, delivered: false, threadAgentId: null };
   }
   const d = await deliverTesterCard(card.id, rootDir, deliveryClient, { teamId: team.id, ownerPlaytest: isOwnerPlaytest(caller) });
   out.delivered = d.delivered;
@@ -2916,8 +2966,8 @@ async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, r
  * cursor }; `after` (a message id) returns only the messages strictly after it when it is still in the window; `cursor` is the
  * last returned id (or `after` when nothing is newer, or null). messages[] carry `cardId` when the line was card-tagged.
  * PTO v1.2 T: a bug-tester gets its own per-device thread (ids `tt:<seq>`): the lines it posted (delivered report cards,
- * thread / runner input lines) and the agent replies addressed to its own cards (`vs inbox reply`), never the agent's raw
- * timeline. The owner-playtest caller (local owner / owner device) keeps the intake agent's timeline (its own Buddy).
+ * notes, thread / runner input lines) and agent replies addressed to its cards (`vs inbox reply`). The owner-playtest caller
+ * (local owner / owner device) sees its own notes alongside the intake agent's timeline.
  * POST { teamId?, text, cardId? } -> the line goes to the bug-intake agent, prefixed (with `card:<cardId>` for one of the
  * caller's own cards on that Squad) and non-owner -> { ok, agentId }.
  */
@@ -2933,25 +2983,23 @@ async function handleTesterThread(req, res, { rootDir, caller, backend }) {
       if (!isOwnerPlaytest(caller)) {
         // PTO v1.2 T: a bug-tester never gets the intake agent's raw timeline (owner chat, lane work, other testers). Only its
         // own stored lines and the replies addressed to its own cards (server/tester-thread.mjs), paged the same way.
-        const all = testerThreadLines(String(caller.id), team.id, readInboxCards(), undefined).map((l) => ({
-          id: `tt:${l.seq}`,
-          role: l.role,
-          text: redactTester(l.text),
-          ts: l.ts ?? null,
-          ...(l.cardId ? { cardId: l.cardId } : {}),
-        }));
+        const all = testerThreadLines(String(caller.id), team.id, readInboxCards()).map(testerStoredLineView);
         const at = after ? all.findIndex((m) => m.id === after) : -1;
         const messages = at >= 0 ? all.slice(at + 1, at + 1 + limit) : all.slice(-limit);
         const cursor = messages.length ? messages[messages.length - 1].id : at >= 0 ? after : null;
         return sendJson(res, 200, { ok: true, teamId: String(team.id), laneId, agent: agentView, messages, cursor });
       }
-      if (!a) return sendJson(res, 200, { ok: true, teamId: String(team.id), laneId, agent: null, messages: [], cursor: null });
-      const t = await fetchTesterTimeline(backend, a.id, { limit: after ? TESTER_THREAD_MAX : limit });
+      const notes = readTesterThread(testerNoteThreadId(caller), { teamId: team.id }).map(testerStoredLineView);
+      const t = a ? await fetchTesterTimeline(backend, a.id, { limit: after ? TESTER_THREAD_MAX : limit }) : { entries: [] };
       const all = t.entries.map((e) => {
         const role = e.item.type === "user_message" ? "user" : "assistant";
         const cardId = role === "user" ? ownerPlaytestChatCardId(e.item.text) : null;
         return { id: `${a.id}:${e.seqStart ?? ""}`, role, text: e.item.text, ts: e.timestamp ?? null, ...(cardId ? { cardId } : {}) };
       });
+      if (notes.length) {
+        all.push(...notes);
+        all.sort((left, right) => String(left.ts ?? "").localeCompare(String(right.ts ?? "")));
+      }
       const at = after ? all.findIndex((m) => m.id === after) : -1;
       const messages = at >= 0 ? all.slice(at + 1, at + 1 + limit) : all.slice(-limit);
       const cursor = messages.length ? messages[messages.length - 1].id : at >= 0 ? after : null;
