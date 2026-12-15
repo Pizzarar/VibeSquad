@@ -1,5 +1,5 @@
 extends PanelContainer
-## F4 side chat. Plain and readable first (18 px base font x ui_scale); the only flourish is the header gradient + bug button.
+## F4 chat and review. Plain and readable first (18 px base font x ui_scale); the only flourish is the header gradient + bug button.
 ## The owner of this node (vs_playtest.gd) drives polling; the dock only renders and emits.
 
 signal intent_changed(label: String, color: Color)
@@ -32,6 +32,8 @@ const NOTE_LABEL := "NOTE · inert"
 const APPLY_LABEL := "APPLY · sends to agent"
 
 var ui_scale: float = 1.0
+var tabs := TabContainer.new()
+var review := preload("res://addons/vs_playtest/review.gd").new()
 var _log: RichTextLabel
 var _input: LineEdit
 var _status: Label
@@ -70,7 +72,7 @@ func _init() -> void:
 	_title.add_theme_color_override("font_color", Color.WHITE)
 	hrow.add_child(_title)
 	_bug = Button.new()
-	_bug.text = "🐞 Report"
+	_bug.text = "Report"
 	_bug.tooltip_text = "Click-to-point bug report"
 	_bug.pressed.connect(func() -> void: bug_pressed.emit())
 	hrow.add_child(_bug)
@@ -128,21 +130,29 @@ func _init() -> void:
 	_ca_no.pressed.connect(func() -> void: ca_confirmed.emit(false))
 	ca_row.add_child(_ca_no)
 
+	tabs.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	root.add_child(tabs)
+	var chat := VBoxContainer.new()
+	chat.name = "Chat"
+	tabs.add_child(chat)
+	tabs.add_child(review)
+	tabs.tab_changed.connect(func(_index: int) -> void: focus_input())
+
 	_log = RichTextLabel.new()
 	_log.size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_log.scroll_following = true
 	_log.selection_enabled = true
 	_log.focus_mode = Control.FOCUS_CLICK
-	root.add_child(_log)
+	chat.add_child(_log)
 
 	_intent_toggle = Button.new()
-	_intent_toggle.tooltip_text = "Switch report mode (Tab)"
+	_intent_toggle.tooltip_text = "Switch report mode (Tab during capture)"
 	_intent_toggle.pressed.connect(toggle_intent)
-	root.add_child(_intent_toggle)
+	chat.add_child(_intent_toggle)
 	_update_intent_toggle()
 
 	var row := HBoxContainer.new()
-	root.add_child(row)
+	chat.add_child(row)
 	_input = LineEdit.new()
 	_input.placeholder_text = "Reply to the Squad…"
 	_input.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -179,6 +189,7 @@ func intent_color() -> Color:
 func _update_intent_toggle() -> void:
 	_intent_toggle.text = intent_label()
 	_intent_toggle.modulate = intent_color()
+	review.set_intent(intent_label(), intent_color())
 
 
 func apply_scale(s: float) -> void:
@@ -199,6 +210,12 @@ func apply_scale(s: float) -> void:
 	theme.set_stylebox("normal", "LineEdit", _box(Color("0d0b14"), Color("5b5480"), 1))
 	theme.set_stylebox("focus", "LineEdit", _box(Color("0d0b14"), Color("8fd3c7"), 2))
 	theme.set_stylebox("normal", "RichTextLabel", _box(Color("0d0b14"), Color("2c2840"), 1))
+	theme.set_stylebox("panel", "TabContainer", _box(BG, BG, 0))
+	theme.set_stylebox("tab_selected", "TabContainer", _box(Color("2c2840"), ME, 1))
+	theme.set_stylebox("tab_unselected", "TabContainer", _box(BG, Color("5b5480"), 1))
+	theme.set_stylebox("panel", "ItemList", _box(Color("0d0b14"), Color("2c2840"), 1))
+	theme.set_stylebox("selected", "ItemList", _box(Color("373054"), ME, 1))
+	theme.set_stylebox("selected_focus", "ItemList", _box(Color("373054"), ME, 1))
 	theme.set_stylebox("panel", "PanelContainer", _box(BG, Color("5b5480"), 2))
 	self.theme = theme
 	# header: dreamy teal->violet wash, plus a candy bug button (the two sanctioned Hypnospace touches)
@@ -259,7 +276,25 @@ func set_draft(text: String) -> void:
 
 
 func focus_input() -> void:
-	_input.grab_focus()
+	if tabs.current_tab == 1:
+		review.focus_list()
+	else:
+		_input.grab_focus()
+
+
+func handle_key(event: InputEventKey) -> bool:
+	if event.keycode == KEY_TAB and event.get_modifiers_mask() in [0, KEY_MASK_SHIFT]:
+		tabs.current_tab = 1 - tabs.current_tab
+		return true
+	if event.get_modifiers_mask() != 0:
+		return false
+	if event.keycode == KEY_ESCAPE:
+		close_pressed.emit()
+		return true
+	var focus := get_viewport().gui_get_focus_owner()
+	if tabs.current_tab != 1 or focus is LineEdit or (focus != null and not is_ancestor_of(focus)):
+		return false
+	return review.handle_key(event.keycode)
 
 
 func clear_messages() -> void:

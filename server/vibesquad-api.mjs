@@ -80,7 +80,7 @@ import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose 
 import { handleConference } from "./conference-room.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
-import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider } from "./auth.mjs";
+import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider } from "./auth.mjs";
 import {
   appendVsLogEntry,
   authorizeBuddyRestartRequest,
@@ -454,13 +454,14 @@ export const TESTER_ROUTE_ALLOWLIST = Object.freeze([
 ]);
 // ---- PTO v1.1: what an owner-playtest device (the Godot playtest addon) may reach (deny-by-default) ----
 // docs/lanes/playtest-overlay/PLAN_V1_1_ROLE.md. Never the owner, never the read-only all-GET view, never a static file:
-// only these method + path pairs, on a canonical path, reach a handler. Report/thread then still need a header token
+// only these method + path pairs, on a canonical path, reach a handler. Report/thread and judgment creation then still need a header token
 // (ownerPlaytestPrincipal: no cookie, no relay, no agent headers). Anything else is 403 before routing.
 export const PLAYTEST_ROUTE_ALLOWLIST = Object.freeze([
   Object.freeze({ methods: Object.freeze(["GET", "HEAD"]), path: "/api/auth/status" }),
   Object.freeze({ methods: Object.freeze(["GET", "HEAD"]), path: "/__vibesquad/auth/status" }),
   Object.freeze({ methods: Object.freeze(["POST"]), path: "/__vibesquad/tester/report" }),
   Object.freeze({ methods: Object.freeze(["GET", "POST"]), path: "/__vibesquad/tester/thread" }),
+  Object.freeze({ methods: Object.freeze(["POST"]), path: "/__vibesquad/judgments" }),
 ]);
 export const playtestRouteAllowed = (method, path) =>
   PLAYTEST_ROUTE_ALLOWLIST.some((r) => r.methods.includes(String(method ?? "").toUpperCase()) && r.path === path);
@@ -480,7 +481,7 @@ const isSuspectPath = (path) => typeof path === "string" && (path.includes("//")
 export const agentWriteAllowed = (path) => AGENT_WRITE_ALLOWLIST.some((r) => (r instanceof RegExp ? r.test(path) : r === path));
 
 const forbidden = (why) => Object.assign(new Error(why), { status: 403 });
-const PLAYTEST_FORBIDDEN = "forbidden: owner-playtest device can only file playtest reports and use the reply thread";
+const PLAYTEST_FORBIDDEN = "forbidden: owner-playtest device can only file playtest reports, use the reply thread and submit judgments";
 const sameId = (a, b) => String(a ?? "").trim().toLowerCase() === String(b ?? "").trim().toLowerCase();
 /** The verified agent caller of a request, or null for the owner (handlers treat null as today's owner path). */
 const agentCaller = (req) => { const c = callerOf(req); return c?.kind === "agent" ? c : null; };
@@ -1777,10 +1778,12 @@ async function handleEvidence(req, res, path, caller, rootDir, opts) {
   }
 }
 
-async function handleJudgments(req, res, path, caller, rootDir, opts) {
+async function handleJudgments(req, res, path, caller, rootDir, opts, principal = null) {
+  const create = req.method === "POST" && path === JUDGMENTS_PATH;
+  const playtest = create && caller.kind === "playtest" && Boolean(principal);
   const read = req.method === "GET";
   const agent = caller.kind === "agent" ? caller : null;
-  if (caller.kind !== "owner" && (!read || !agent || testerDeviceOf(req))) {
+  if (!playtest && caller.kind !== "owner" && (!read || !agent || testerDeviceOf(req))) {
     return sendJson(res, 403, { ok: false, error: read ? "judgments require the owner or a Squad agent" : "owner-only" });
   }
   const route = path.slice(JUDGMENTS_PATH.length);
@@ -1794,6 +1797,24 @@ async function handleJudgments(req, res, path, caller, rootDir, opts) {
   try {
     const params = new URL(req.url, "http://x").searchParams;
     const body = read ? Object.fromEntries(params) : await readCleanBody(req);
+    // Dock writes use the resolved Squad and principal. Never spread device-supplied
+    // metadata into the ledger or admit a device to the owner's project-only API.
+    if (playtest || (create && Object.hasOwn(body, "teamId"))) {
+      // isLocalOwner also accepts vs_local. The game must prove possession of the header token.
+      if (!principal || !body.teamId || (principal === OWNER_PLAYTEST_LOCAL && !hasLocalTokenHeader(req))) {
+        return sendJson(res, 403, { ok: false, error: "A playtest token header and teamId are required" });
+      }
+      const { team } = ownerPlaytestTeamFor(body.teamId, rootDir);
+      const project = String(team.id).toLowerCase();
+      if (body.project !== undefined && body.project !== project) return invalid("INVALID_PROJECT", "Project must match teamId");
+      const { objectRef, versionId, kind } = body;
+      if (!["keep", "prefer", "protect"].includes(kind)) return invalid("INVALID_KIND", "Invalid playtest judgment");
+      if (Object.keys(body).some(k => !["teamId", "project", "objectRef", "versionId", "kind"].includes(k))) {
+        return invalid("INVALID_FIELD", "Unknown playtest judgment field");
+      }
+      const judgment = await judgments.recordJudgment({ project, objectRef, versionId, kind, createdBy: principal }, opts);
+      return ok({ judgment });
+    }
     if (!playable.isValidProjectSlug(body.project)) return invalid("INVALID_PROJECT", "Invalid project slug");
     const project = bindAgentTeam(agent, body.project, "judgments");
     if (read) {
@@ -3211,7 +3232,7 @@ async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, r
  * POST { teamId?, text, cardId? } -> the line goes to the bug-intake agent, prefixed (with `card:<cardId>` for one of the
  * caller's own cards on that Squad) and non-owner -> { ok, agentId }.
  */
-async function handleTesterThread(req, res, { rootDir, caller, backend }) {
+async function handleTesterThread(req, res, { rootDir, caller, backend, homeDir }) {
   try {
     if (req.method === "GET") {
       const q = new URL(req.url, "http://x").searchParams;
@@ -3243,7 +3264,13 @@ async function handleTesterThread(req, res, { rootDir, caller, backend }) {
       const at = after ? all.findIndex((m) => m.id === after) : -1;
       const messages = at >= 0 ? all.slice(at + 1, at + 1 + limit) : all.slice(-limit);
       const cursor = messages.length ? messages[messages.length - 1].id : at >= 0 ? after : null;
-      return sendJson(res, 200, { ok: true, teamId: String(team.id), laneId, agent: agentView, messages, cursor });
+      // Resolve the running build before the first report. Never expose version history to the dock.
+      const build = {};
+      if (q.has("buildHash")) {
+        const home = homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+        build.versionId = await resolveVersionIdByCommit(home, String(team.id).toLowerCase(), q.get("buildHash"));
+      }
+      return sendJson(res, 200, { ok: true, teamId: String(team.id), laneId, agent: agentView, messages, cursor, ...build });
     }
     if (req.method === "POST") {
       const body = await readTesterBody(req);
@@ -3358,7 +3385,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (isSuspectPath(path) && testerDeviceOf(req)) return sendJson(res, 403, { error: "forbidden: bug-tester device cannot access this route" });
     // PTO R1 M1: an owner-playtest device credential is gated on EVERY path (API, static/SPA, suspect spellings), before the
     // trust check, the agent-header branch and caller resolution, so nothing (an x-vs-agent-id, a non-API path) can route it
-    // around PLAYTEST_ROUTE_ALLOWLIST. Report/thread still refuse agent headers, cookies and relay in ownerPlaytestPrincipal.
+    // around PLAYTEST_ROUTE_ALLOWLIST. Report/thread and judgment creation still refuse agent headers, cookies and relay in ownerPlaytestPrincipal.
     const playtestDev = playtestDeviceOf(req);
     if (playtestDev) return playtestGated(req, res, path, playtestCaller(playtestDev));
     if (isApi && !isTrusted(req)) {
@@ -3423,7 +3450,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleEvidence(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
     if (path === JUDGMENTS_PATH || path.startsWith(JUDGMENTS_PATH + "/")) {
-      return handleJudgments(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
+      const principal = path === JUDGMENTS_PATH && req.method === "POST" ? ownerPlaytestPrincipal(req, caller) : null;
+      return handleJudgments(req, res, path, caller, rootDir, { homeDir: opts.homeDir }, principal);
     }
     if (path === VERSIONS_PATH || path.startsWith(VERSIONS_PATH + "/")) {
       return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
@@ -3662,17 +3690,22 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     const limit = path === "/__vibesquad/tester/report" ? TESTER_REPORT_MAX_BYTES : MAX_BODY_BYTES;
     if (Number(req.headers["content-length"] ?? 0) > limit) return sendJson(res, 413, { error: "payload too large" });
     const backend = opts.backend ?? sharedRunnerBackend();
-    const ctx = { rootDir, caller: ownerPlaytestCaller(principal), backend, deliveryClient: opts.backend ?? null };
+    const ctx = { rootDir, homeDir: opts.homeDir, caller: ownerPlaytestCaller(principal), backend, deliveryClient: opts.backend ?? null };
     return path === "/__vibesquad/tester/report" ? handleTesterReport(req, res, ctx) : handleTesterThread(req, res, ctx);
   }
 
   /**
    * PTO v1.1: the whole route table for an owner-playtest device (deny-by-default: PLAYTEST_ROUTE_ALLOWLIST on a canonical
-   * path, API or not). Report/thread then go through ownerPlaytestGated, which still demands a header token.
+   * path, API or not). Both write handlers require a header token via ownerPlaytestPrincipal.
    */
   function playtestGated(req, res, path, caller) {
     if (!isCanonicalTesterPath(path) || !playtestRouteAllowed(req.method, path)) return sendJson(res, 403, { error: PLAYTEST_FORBIDDEN });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
+    if (path === JUDGMENTS_PATH) {
+      const principal = ownerPlaytestPrincipal(req, caller);
+      if (!principal) return sendJson(res, 403, { error: PLAYTEST_FORBIDDEN });
+      return handleJudgments(req, res, path, caller, rootDir, { homeDir: opts.homeDir }, principal);
+    }
     if (path === "/__vibesquad/tester/report" || path === "/__vibesquad/tester/thread") return ownerPlaytestGated(req, res, path, caller);
     return sendJson(res, 403, { error: PLAYTEST_FORBIDDEN }); // unreachable: allowlist above
   }

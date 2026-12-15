@@ -13,7 +13,7 @@ const PAIR_STATUS_PATH := "/pair/status"
 const PAIR_CLIENT_NAME := "Godot playtest"
 const AUTH_STATUS_PATH := "/__vibesquad/auth/status" # server/auth.mjs: {role, allowedTeams, deviceName}
 const ROLE_OWNER := "owner" # full-owner device (re-pair with a Playtest code)
-const ROLE_PLAYTEST := "owner-playtest" # least-privilege: report/thread only
+const ROLE_PLAYTEST := "owner-playtest" # least-privilege: report, thread and judgment submission
 const CA_MAX_BYTES := 65536 # the /ca.crt bootstrap answer is a few KB
 
 var server_url: String = ""

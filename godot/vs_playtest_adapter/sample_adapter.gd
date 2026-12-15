@@ -19,6 +19,11 @@ func get_state() -> Dictionary:
 	return {"coins": coins, "player": {"pos": Vector2(12, 34)}}
 
 
+func get_build_hash() -> String:
+	var commit := OS.get_environment("VS_PLAYTEST_BUILD_HASH")
+	return commit if commit != "" else super.get_build_hash()
+
+
 func get_seed() -> String:
 	return "sample-seed-42"
 
