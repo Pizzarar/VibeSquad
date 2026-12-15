@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import { logItemId } from '../server/decisions.mjs';
-import { COMMS_PROMPT_VERSION } from '../scripts/comms-labeler.mjs';
+import { COMMS_PROMPT_VERSION, createPreferenceClarifyJudge } from '../scripts/comms-labeler.mjs';
 import {
   auditPreferences, auditTrust, countClarificationClusters, countDeskReasks, formatTrustReport, parseTrustArgs,
   summarizeTimings,
@@ -85,7 +85,10 @@ test('mines current cached owner labels and requires two evidence events', async
   ]);
   const cache = path.join(home, 'trust/labels.jsonl');
   const before = fs.readFileSync(cache, 'utf8');
-  const report = await auditPreferences({ home, now: when(start + 56) });
+  const report = await auditPreferences({ home, now: when(start + 56), clarifyJudge: async (item) => {
+    assert.doesNotMatch(item.prevAgentText, /q@example\.org|file:\/\//);
+    return 'a';
+  } });
   assert.equal(report.cachedInputs, 12);
   assert.equal(report.presentationInputs, 11);
   assert.deepEqual(report.evidence.map(({ signal, snippet }) => [signal, snippet]), [
@@ -107,8 +110,8 @@ test('mines current cached owner labels and requires two evidence events', async
   assert.deepEqual(parseTrustArgs(['--prefs', '--json'], when(start + 10)), {
     options: { since: when(start), now: when(start + 10) }, prefs: true, json: true,
   });
-  assert.throws(() => parseTrustArgs(['--prefs', '--backfill']), /cache-only/);
-  assert.throws(() => parseTrustArgs(['--prefs', '--eval-fixture']), /cache-only/);
+  assert.throws(() => parseTrustArgs(['--prefs', '--backfill']), /cannot evaluate fixtures or backfill/);
+  assert.throws(() => parseTrustArgs(['--prefs', '--eval-fixture']), /cannot evaluate fixtures or backfill/);
 });
 
 test('counts terse feedback and distinct events with identical redacted excerpts', async (t) => {
@@ -131,7 +134,7 @@ test('counts terse feedback and distinct events with identical redacted excerpts
     label: { bucket: 'presentation', sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
   })));
 
-  const report = await auditPreferences({ home, since: when(0), now: when(10) });
+  const report = await auditPreferences({ home, since: when(0), now: when(10), clarifyJudge: async () => 'a' });
   assert.equal(report.cachedInputs, 4);
   assert.equal(report.presentationInputs, 4);
   assert.deepEqual(report.evidence.map(({ signal, snippet }) => [signal, snippet]), [
@@ -167,7 +170,7 @@ test('rejects troubleshooting, verification, state questions, perspective and ne
     agentId: 'prefs-run', seq: i + 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
     label: { bucket: 'presentation', sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
   })));
-  const report = await auditPreferences({ home, since: when(0), now: when(2 * cases.length) });
+  const report = await auditPreferences({ home, since: when(0), now: when(2 * cases.length), clarifyJudge: async () => 'b' });
   assert.equal(report.presentationInputs, cases.length);
   assert.deepEqual(report.evidence, []);
   assert.deepEqual(report.candidates, []);
@@ -179,28 +182,13 @@ test('rejects troubleshooting, verification, state questions, perspective and ne
   assert.equal(reasons[5], reasons[6]);
 });
 
-test('distinguishes change coverage checks from questions about the preceding reply', async (t) => {
+test('counts only clarification judgments and reports an unavailable judge', async (t) => {
   const { home, run, lines } = fixture(t);
   const id = 'scope-run';
   const cases = [
-    ['The new rule applies to uploaded files.', 'Does that apply to archived records?', false],
-    ['The cleanup skips active workspaces.', 'Are manually saved drafts in scope?', false],
-    ['The new rate starts tomorrow.', 'Which plans are covered?', false],
-    ['Private projects get the new limit.', 'Then even existing projects will get the limit?', false],
-    ['The report is available for admins.', 'And auditors too?', false],
-    ['We reset the clock on resume.', 'What do you mean by resume? Is that also when the clock starts?', true],
-    ['The retry window is relative to the cutover.', 'What does your wording mean here?', true],
-    ['The worker will retry after backoff.', 'huh?', true],
-    ['The worker will retry after backoff.', 'Can you also explain that?', true],
-    ['The add-on is covered under the new policy.', 'What does "covered" mean?', true],
-    ['Offline devices are in scope.', 'What does "in scope" mean?', true],
-    ['The worker will retry after backoff.', 'Can you also explain the backoff?', true],
-    ['The worker retries in stages.', 'What can you still tell me about the backoff?', true],
-    ['The report is available for admins.', 'Can you also verify whether auditors are included?', false],
-    ['The report is available for admins.', 'Can you also explain whether auditors are included?', false],
-    ['The new rule applies to uploaded files.', 'Could you clarify if archived records are covered?', false],
-    ['The fix changes the workspace settings.', 'Please explain whether the fix affects existing projects?', false],
-    ['The new limit applies to old exports.', "I don't understand your explanation. Can you rephrase it?", true],
+    ['Auditors have a separate report.', 'Does that apply to archived records?', 'b'],
+    ['The worker will retry after backoff.', 'Can you also explain the backoff?', 'a'],
+    ['The add-on is covered under the new policy.', 'What does "covered" mean?', null],
   ];
   run(id, 'scope', cases.flatMap(([reply, ask], i) => [
     output(2 * i, reply), input(2 * i + 1, ask, { seq: i + 1 }),
@@ -210,11 +198,37 @@ test('distinguishes change coverage checks from questions about the preceding re
     label: { bucket: 'presentation', sub: 'clarify', confidence: 1 }, usage: { tokens: 10, usd: 0 },
   })));
 
-  const report = await auditPreferences({ home, since: when(0), now: when(2 * cases.length) });
-  assert.deepEqual(report.reviewed.map(({ kept }) => kept), cases.map(([, , kept]) => kept));
-  assert.ok(report.reviewed.filter(({ kept }) => !kept).every(({ reason }) => /verifies what a change includes/.test(reason)));
-  assert.equal(report.candidates.length, 1);
-  assert.equal(report.candidates[0].evidenceCount, 9);
+  const clarifyJudge = async ({ seq, text, prevAgentText }) => {
+    const [reply, ask, judgment] = cases[seq - 1];
+    assert.equal(text, ask);
+    assert.equal(prevAgentText, reply);
+    return judgment;
+  };
+  const report = await auditPreferences({ home, since: when(0), now: when(6), clarifyJudge });
+  assert.deepEqual(report.reviewed.map(({ kept }) => kept), [false, true, false]);
+  assert.match(report.reviewed[0].reason, /coverage check/);
+  assert.match(report.reviewed[2].reason, /Haiku clarification judgment unavailable/);
+  assert.equal(report.evidence.length, 1);
+  assert.deepEqual(report.candidates, []);
+});
+
+test('isolates clarification judgments from the T1b cache and reuses valid judgments offline', async (t) => {
+  const { home, write } = fixture(t);
+  const original = '{"t1b":"existing record"}\n';
+  write('trust/labels.jsonl', original);
+  let requests = 0;
+  const reviewRun = () => async ({ timeoutMs }) => {
+    requests++;
+    assert.equal(timeoutMs, 45_000);
+    return { ok: true, text: JSON.stringify({ subtype: 'success', result: '{"label":"a"}' }) };
+  };
+  const item = { agentId: 'run', seq: 1, text: 'What does that mean?', prevAgentText: 'The card is staged.' };
+  assert.equal(await createPreferenceClarifyJudge({ home, reviewRun })(item), 'a');
+  const offline = createPreferenceClarifyJudge({ home, noLlm: true });
+  assert.equal(await offline(item), 'a');
+  assert.equal(await offline({ ...item, prevAgentText: 'The build is ready.' }), null);
+  assert.equal(requests, 1);
+  assert.equal(fs.readFileSync(path.join(home, 'trust/labels.jsonl'), 'utf8'), original);
 });
 
 test('reviews delayed reply feedback once and excludes product reports', async (t) => {
@@ -242,7 +256,9 @@ test('reviews delayed reply feedback once and excludes product reports', async (
     label: { bucket, sub, confidence: 1 }, usage: { tokens: 10, usd: 0 },
   })));
 
-  const report = await auditPreferences({ home, since: when(1000), now: when(1677) });
+  const report = await auditPreferences({ home, since: when(1000), now: when(1677), clarifyJudge: async () => {
+    assert.fail('Only presentation/clarify inputs should reach the judge');
+  } });
   assert.deepEqual(report.reviewed.map(({ kept, label }) => [kept, label]), [
     [true, 'presentation/reformat'], [false, 'presentation/reformat'], [true, 'presentation/reformat'], [false, 'perspective/new-angle'],
   ]);
