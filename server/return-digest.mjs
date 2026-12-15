@@ -1,6 +1,8 @@
 import { join } from "node:path";
 import { collectOpenDecisions, readSquadLog } from "./decisions.mjs";
 import { listEvidence } from "./evidence.mjs";
+import { readInboxCards } from "./inbox.mjs";
+import { isOwnerPlaytestCard, isTesterCard } from "./tester-thread.mjs";
 import { listJudgments } from "./judgments.mjs";
 import { PLAN_PATH_RE, planPathInText } from "./plan-log.mjs";
 import { getJudgingSession, isValidProjectSlug, listVersions } from "./playable-versions.mjs";
@@ -22,7 +24,18 @@ function webUrl(value) {
   }
 }
 
-async function playableResults(team, since, options, teams) {
+function playtestNoteCounts(homeDir) {
+  const counts = new Map();
+  for (const card of readInboxCards(homeDir)) {
+    const versionId = card.telemetry?.versionId;
+    if (card.intent !== "note" || !versionId || !card.teamId || !(isTesterCard(card) || isOwnerPlaytestCard(card))) continue;
+    const key = JSON.stringify([card.teamId.toLowerCase(), versionId]);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return counts;
+}
+
+async function playableResults(team, since, options, teams, noteCounts) {
   const project = team.id;
   const versions = listVersions(project, options).filter(version => timeOf(version.createdAt) > since);
   if (versions.length) {
@@ -30,12 +43,13 @@ async function playableResults(team, since, options, teams) {
     const reviewVersion = session.pinnedVersionId ?? session.lastPlayedVersionId;
     const evidence = listEvidence(project, {}, options);
     const judgments = listJudgments(project, {}, options);
-    return versions.map(version => {
+    const results = versions.map(version => {
       const records = evidence.filter(record => record.versionId === version.versionId);
       const verdicts = judgments.filter(judgment => judgment.versionId === version.versionId);
       return {
         kind: "version", versionId: version.versionId, label: version.label || version.versionId,
         status: version.status, createdAt: version.createdAt,
+        ...(noteCounts && { noteCount: noteCounts.get(JSON.stringify([project.toLowerCase(), version.versionId])) ?? 0 }),
         href: version.status === "ready" ? webUrl(version.meta?.playtestUrl) ??
           records.filter(record => record.kind === "playable" && record.status === "active")
             .map(record => webUrl(record.uri)).find(Boolean) ?? null : null,
@@ -46,6 +60,7 @@ async function playableResults(team, since, options, teams) {
         rejectHistory: verdicts.filter(judgment => judgment.kind === "reject"),
       };
     });
+    if (!noteCounts || results.some(item => item.href)) return results;
   }
 
   const links = [];
@@ -82,7 +97,7 @@ function meaningfulChanges(entries, since) {
   return [...groups.values()];
 }
 
-export async function buildReturnDigest({ since, project, rootDir, homeDir, backend, now = Date.now() }) {
+export async function buildReturnDigest({ since, project, portfolio = false, rootDir, homeDir, backend, now = Date.now() }) {
   const cutoff = since == null ? now - DAY_MS : ISO_TIMESTAMP.test(since) ? Date.parse(since) : NaN;
   if (!Number.isFinite(cutoff)) throw Object.assign(new Error("Invalid since timestamp"), { status: 400 });
   if (project != null && !isValidProjectSlug(project)) {
@@ -95,6 +110,7 @@ export async function buildReturnDigest({ since, project, rootDir, homeDir, back
   if (project != null && selected.length === 0) throw Object.assign(new Error("Unknown project"), { status: 404 });
   const options = { rootDir, homeDir };
   const scheduler = readSchedulerState(options);
+  const noteCounts = portfolio ? playtestNoteCounts(homeDir) : null;
   let agents = [];
   try {
     agents = await backend.listAgents();
@@ -107,12 +123,12 @@ export async function buildReturnDigest({ since, project, rootDir, homeDir, back
     const key = id.toLowerCase();
     const [entries, playable] = await Promise.all([
       readSquadLog(join(homeDir || vibesquadHome(), "teams", id, "log.jsonl"), cutoff),
-      playableResults(team, cutoff, options, teams),
+      playableResults(team, portfolio ? -Infinity : cutoff, options, teams, noteCounts),
     ]);
     const direction = directionOf(team);
     const projectState = Object.hasOwn(scheduler.projects, key) ? scheduler.projects[key] : null;
-    const blocked = Object.values(scheduler.work).filter(work =>
-      work.project.toLowerCase() === key && work.state === "blocked").length;
+    const work = Object.values(scheduler.work).filter(item => item.project.toLowerCase() === key);
+    const blocked = work.filter(item => item.state === "blocked").length;
     const open = decisions.filter(item => item.squad.toLowerCase() === key);
     return {
       projectId: id, name: team.name ?? id, playable, changes: meaningfulChanges(entries, cutoff),
@@ -120,7 +136,8 @@ export async function buildReturnDigest({ since, project, rootDir, homeDir, back
       status: {
         posture: direction.priority ?? projectState?.posture ?? team.posture ?? null,
         asleep: isTeamAsleep(team, config),
-        held: Boolean(direction.hold || projectState?.held),
+        held: Boolean(direction.hold || projectState?.held || (portfolio && work.some(item => item.state === "held"))),
+        ...(portfolio && { running: work.some(item => item.state === "active") }),
         blockedCount: blocked,
         budgetTracked: false, budget: "not tracked yet", stoppedAtBudget: null,
       },

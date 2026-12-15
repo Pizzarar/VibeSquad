@@ -48,7 +48,7 @@ export type UrlSlot = "overlord" | "riffbot" | "bugs";
 /** U1 (idea-895): the Overview sub-tab; the default Overview tab is omitted from the URL. */
 export type UrlTab = "inbox" | "standup";
 /** D4 (PLAN_DESK_DECISION_DESK): cross-Squad Decision Desk URL key (`?view=decisions`). */
-export type UrlView = "decisions" | "conference" | "return";
+export type UrlView = "decisions" | "conference" | "return" | "home";
 /** P3 (idea-1000): which role's empty card a lane (or the Bugs slot) shows; only `lead` is written (Brainstorm is the default, omitted). */
 export type UrlRole = "lead";
 /** `lane` (P3): a feature lane's empty card (`?lane=<laneId>`, + `&role=lead` for its Lead card). Lane ids are free-form, so they get
@@ -67,7 +67,7 @@ export function parseUrlState(search: string): UrlState {
   const rawTab = p.get("tab");
   const tab = !agent && !slot && !lane && (rawTab === "inbox" || rawTab === "standup") ? rawTab : null;
   const rawView = p.get("view");
-  const view: UrlView | null = !agent && !slot && !lane && !tab && (rawView === "decisions" || rawView === "conference" || rawView === "return") ? rawView : null;
+  const view: UrlView | null = !agent && !slot && !lane && !tab && (rawView === "decisions" || rawView === "conference" || rawView === "return" || rawView === "home") ? rawView : null;
   const room = view === "conference" && p.get("room");
   const decisionProject = view === "decisions" && p.get("decisionProject");
   return { team: p.get("team") || null, agent, slot, ...(lane ? { lane } : {}), ...(role ? { role } : {}), tab, ...(view ? { view } : {}), ...(room ? { room } : {}), ...(decisionProject ? { decisionProject } : {}) };
@@ -88,8 +88,8 @@ export function serializeUrlState(state: UrlState & { squadsHome?: boolean }, se
   if (state.view === "decisions") {
     p.set("view", "decisions");
     if (state.decisionProject) p.set("decisionProject", state.decisionProject);
-  } else if (state.view === "return") {
-    p.set("view", "return");
+  } else if (state.view === "return" || state.view === "home") {
+    p.set("view", state.view);
   } else if (state.view === "conference") {
     if (state.team) p.set("team", state.team);
     p.set("view", "conference");

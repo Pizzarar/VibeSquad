@@ -7,7 +7,7 @@ import { PROVIDER_IDS, modeRow, providerModeKey, providerSwitchIds } from "./pro
 import { handleStorybookMarksRoute, handleStorybookRoute } from "./storybook/api.mjs";
 import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
-import { appendTesterThreadLine, isTesterCard, readTesterThread, testerThreadLines } from "./tester-thread.mjs";
+import { appendTesterThreadLine, isOwnerPlaytestCard, isTesterCard, OWNER_PLAYTEST_SOURCE, readTesterThread, testerThreadLines } from "./tester-thread.mjs";
 import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { tailLines } from "./log-tail.mjs";
@@ -2764,7 +2764,6 @@ const testerStamp = (caller) => `[Alpha Tester: ${testerName(caller)}]`;
 // server-only meta `ownerPlaytest: true` + `ownerPlaytestBy: <principal>` (never testerDeviceId), clientReportId dedupes per
 // (owner principal, Squad), a thread POST
 // may tag only an owner-playtest card of that Squad and is sent as an owner line `[Owner playtest(· card:<id>)] `.
-const OWNER_PLAYTEST_SOURCE = "owner-playtest";
 const OWNER_PLAYTEST_STAMP = "[Owner playtest]";
 const OWNER_PLAYTEST_LOCAL = "local-owner";
 /** The synthetic handler caller for one owner principal: OWNER_PLAYTEST_LOCAL or `device:<device id>`. */
@@ -2772,8 +2771,6 @@ const ownerPlaytestCaller = (principal) => Object.freeze({ kind: "owner-playtest
 /** The principal that filed an owner-playtest card. A B1 card (before ownerPlaytestBy existed) was the local owner's. */
 const ownerPlaytestByOf = (c) => (typeof c?.ownerPlaytestBy === "string" ? c.ownerPlaytestBy : OWNER_PLAYTEST_LOCAL);
 const isOwnerPlaytest = (caller) => caller?.kind === "owner-playtest";
-/** True for an owner-playtest report card (server meta only: a body can never set ownerPlaytest, see addInboxCardsAsync). */
-const isOwnerPlaytestCard = (c) => c?.ownerPlaytest === true && c.source === OWNER_PLAYTEST_SOURCE && !c.testerDeviceId;
 const ownerPlaytestChatPrefix = (cardId = null) => (cardId ? `[Owner playtest · card:${cardId}] ` : "[Owner playtest] ");
 /** The card id an owner-playtest chat line carries (`[Owner playtest · card:<id>] ...`), or null. */
 const ownerPlaytestChatCardId = (text) => /^\[Owner playtest · card:(idea-\d{1,12})\] /.exec(String(text ?? ""))?.[1] ?? null;
@@ -3524,7 +3521,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         const params = new URL(req.url, "http://x").searchParams;
         res.setHeader("cache-control", "no-store");
         return buildReturnDigest({
-          since: params.get("since"), project: params.get("project"), rootDir, homeDir: opts.homeDir,
+          since: params.get("since"), project: params.get("project"), portfolio: params.get("portfolio") === "1", rootDir, homeDir: opts.homeDir,
           backend: opts.backend ?? sharedRunnerBackend(),
         }).then(data => sendFor(req, res, 200, { ok: true, ...data }, rootDir),
           error => sendCaughtError(req, res, error, "return digest", { rootDir }));
