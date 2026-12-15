@@ -1,3 +1,4 @@
+import { routingFixture } from "./fixtures/inspect-spawn.mjs";
 // B3 (PLAN_MODEL_AGNOSTIC_1211, owner 12-11): Review never dead-ends. Table test over writer family x capped set for all six
 // review families: a reviewer of another family is found whenever one is up; the writer's own family reviews (cross-line /
 // idea-2217 self) only when every other review-chain family is capped; a same-model self-review only under the 2217 rules;
@@ -330,7 +331,7 @@ async function withHook(writer, fn) {
     const create = async (config, labels) => {
       const req = { config: { title: "Rev", cwd: repo, ...config }, prompt: "review this diff", labels: { team: "vibesquad", lane: "vibesquad", role: "worker", ...labels } };
       try {
-        return (await before.get("agent.create")({ request: req })) ?? req;
+        return (await routingFixture(before.get("agent.create"))({ request: req })) ?? req;
       } catch (e) {
         return { refused: e };
       }

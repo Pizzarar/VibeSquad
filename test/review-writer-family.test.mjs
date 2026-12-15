@@ -3,7 +3,7 @@
 // -> today's chain + review-writer=unknown; pins to the writer's family -> refused; caller labels cannot hide the writer.
 // Temp homes only: never reads or writes the host's ~/.vibesquad.
 import "./setup/hermetic.mjs";
-import { inspectSpawn } from "./fixtures/inspect-spawn.mjs";
+import { inspectSpawn, routingFixture } from "./fixtures/inspect-spawn.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -395,7 +395,7 @@ function harness({ usage = [], cappedProviders = {}, queueInboxCard, capGo = tru
   let paseoClient = null;
   const spawn = async (config, extra = {}) => {
     const req = { config: { title: "Rev", cwd: CWD, ...config }, prompt: "review this diff", ...extra };
-    return inspectSpawn(before.get("agent.create"), req);
+    return inspectSpawn(routingFixture(before.get("agent.create")), req);
   };
   /** Hand the hook a Paseo client (as agent.created does live) whose agent list is `agents`. */
   const attachPaseo = async (agents) => {
@@ -416,7 +416,7 @@ function harness({ usage = [], cappedProviders = {}, queueInboxCard, capGo = tru
   };
   /** idea-1798: fire agent.created for a spawned agent (the reviewer now has an id). */
   const created = (agent) => on.get("agent.created")?.({ agent }, { paseo: paseoClient });
-  return { spawn, stop, attachPaseo, created, hook: (req) => before.get("agent.create")({ request: req }) };
+  return { spawn, stop, attachPaseo, created, hook: (req) => routingFixture(before.get("agent.create"))({ request: req }) };
 }
 
 const LABELS = (profile, extra = {}) => ({ team: "vibesquad", lane: "vibesquad", role: "worker", profile, ...extra });

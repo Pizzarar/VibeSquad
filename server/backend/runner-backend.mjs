@@ -118,7 +118,11 @@ export async function spawnViaVsServer(body, caller, { env = process.env, fetchI
     throw down(e?.cause?.code || e?.message || "connection failed");
   }
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) throw new RunnerHttpError(res.status, `${res.status}: VS server spawn refused: ${data?.error ?? `server answered ${res.status}`}`);
+  if (!res.ok) {
+    const error = new RunnerHttpError(res.status, `${res.status}: VS server spawn refused: ${data?.error ?? `server answered ${res.status}`}`);
+    if (data?.code) error.code = data.code;
+    throw error;
+  }
   const agent = data?.agent;
   if (!agent || typeof agent !== "object" || !agent.id) throw new RunnerHttpError(502, `VS server spawn answered without an agent (${url})`);
   return agent;
@@ -1142,7 +1146,15 @@ export class RunnerBackend {
         };
         let out;
         try {
-          out = await host.before("agent.create", { request, onDispatch: (settle, token) => { settleDispatch = settle; dispatchToken = token; } });
+          // Only the server/admin path reaches here. Resolve agent authority lazily,
+          // outside the untrusted request, and never expose the bearer to hooks.
+          const reviewCaller = async () => {
+            if (!caller) return { kind: "owner" };
+            const rec = await this.verifyAgent(caller);
+            if (rec?.id !== caller.id) return null;
+            return { kind: "agent", id: rec.id, team: rec.team, role: rec.role, overlord: rec.overlord };
+          };
+          out = await host.before("agent.create", { request, reviewCaller, onDispatch: (settle, token) => { settleDispatch = settle; dispatchToken = token; } });
         } finally { mark("hk"); }
         const next = out ?? request;
         config = next.config ?? config;

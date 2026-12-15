@@ -1,3 +1,4 @@
+import { routingFixture } from "./fixtures/inspect-spawn.mjs";
 import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 // P5c (docs/PLAN_PROFILES_ROLE_ONLY.md, idea-77): the spawn hook routes role names through resolveRoute and keeps
@@ -95,7 +96,7 @@ function harness(overrides = {}) {
   const spawn = async (config = {}, extra = {}) => {
     now++;
     const req = { config: { cwd: CWD, ...config }, ...extra };
-    return (await before.get("agent.create")({ request: req })) ?? req;
+    return (await routingFixture(before.get("agent.create"))({ request: req })) ?? req;
   };
   return { stop, spawn, onCreated: on.get("agent.created"), calls };
 }
@@ -552,11 +553,11 @@ test(
 );
 
 test(
-  "H1 override: an override-labelled role spawn is not refused after spawn (agent.created re-route honours it)",
+  "W2: agent.created refuses a label-only Review override without a verified before hook",
   withEnv(async () => {
     const h = harness({ cappedProviders: {} });
     try {
-      // Label-only arrival (no tier stamp, not before()-configured): the role re-route must use the override too.
+      // Label-only arrival (no tier stamp, not before()-configured): the override has no authenticated grant.
       const agent = {
         id: "rev-ov",
         title: "REV",
@@ -569,12 +570,12 @@ test(
       };
       const paseo = { getAgent: async () => agent, agents: { ref: () => ({ refresh: async () => ({ agent }), archive: async () => {} }), list: async () => ({ entries: [{ agent }] }) } };
       await h.onCreated({ agent }, { paseo });
-      assert.deepEqual(h.calls.refused, []);
+      assert.deepEqual(h.calls.refused, ["rev-ov"]);
       // Same spawn without the override is refused (Review routes to Gemini), as before.
       const plain = { ...agent, id: "rev-plain", title: "REV2", labels: LABELS("Review", { stakes: "tierA-invariant" }) };
       const paseo2 = { getAgent: async () => plain, agents: { ref: () => ({ refresh: async () => ({ agent: plain }), archive: async () => {} }), list: async () => ({ entries: [{ agent: plain }] }) } };
       await h.onCreated({ agent: plain }, { paseo: paseo2 });
-      assert.deepEqual(h.calls.refused, ["rev-plain"]);
+      assert.deepEqual(h.calls.refused, ["rev-ov", "rev-plain"]);
     } finally {
       h.stop?.();
     }

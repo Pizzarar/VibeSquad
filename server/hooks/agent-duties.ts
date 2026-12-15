@@ -14,6 +14,8 @@ import { coordinatorProfileAlias, defaultClaudeCoordinatorProfile } from "../coo
 // team from cwd. Labels and parentage are handled in agent.created.
 
 import fs from "node:fs";
+import { createInterface } from "node:readline";
+import { OVERRIDE_AUTH_REF, OVERRIDE_REASON, reviewOverrideGrant, reviewOverrideMetric, reviewOverrideRefusal } from "../route-override.mjs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -288,6 +290,8 @@ const RESPAWN_DROPPED_LABELS = new Set([
   // The respawn moves to the alternate provider on purpose: an inherited caller override would pin it back on the dead one.
   ROUTE_OVERRIDE_LABEL,
   PROVIDER_PIN_LABEL,
+  OVERRIDE_REASON,
+  OVERRIDE_AUTH_REF,
 ]);
 
 /**
@@ -660,6 +664,7 @@ interface TeamDef {
 
 export interface StoredProfile {
   id?: string;
+  roleKey?: string;
   name: string;
   role?: string;
   provider: string;
@@ -1219,6 +1224,7 @@ export interface LogEntry {
   type: string;
   text: string;
   refs: string[];
+  reviewOverride?: Record<string, string>;
   verdict?: { reviewer: string; profile: string | null; line: string };
 }
 
@@ -1281,6 +1287,24 @@ function doneLoggedSince(team: string, ref: string, sinceMs: number, slackMs = 1
   } catch {
     return false;
   }
+}
+
+// Log rows have no general-purpose id. Match the exact ISO timestamp printed by
+// vs log, never a substring or a user-supplied refs array. Stream off the event loop.
+async function independentDecision(team: string, ref: string, caller: string): Promise<boolean> {
+  if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(ref)) return false;
+  const input = fs.createReadStream(logPath(team), { encoding: "utf8" });
+  try {
+    for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+      if (!line.includes(ref)) continue;
+      let row;
+      try { row = JSON.parse(line); } catch { continue; }
+      if (row?.ts === ref && row.type === "decision" && typeof row.agent === "string" &&
+          row.agent.trim() && row.agent.trim() !== caller) return true;
+    }
+  } catch { /* missing or unreadable log grants nothing */ }
+  finally { input.destroy(); }
+  return false;
 }
 
 export function appendLog(team: string, entry: Omit<LogEntry, "ts" | "refs"> & { refs?: string[] }): void {
@@ -2283,12 +2307,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
      */
     const routedTiers = new Map<string, { tier: string; at: number }>();
 
-    const logProfileMetric = (labels: Labels, cwd: string, text: string, refs: string[] = []) => {
+    const logProfileMetric = (labels: Labels, cwd: string, text: string, refs: string[] = [], reviewOverride?: Record<string, string>) => {
       const where = teamOf(labels, cwd);
       if (!where) return log(text);
       try {
-        appendLog(where.team, { agent: "plugin", lane: where.lane, type: "metric", text, refs });
+        appendLog(where.team, { agent: "plugin", lane: where.lane, type: "metric", text, refs, reviewOverride });
       } catch (err) {
+        if (reviewOverride && !reviewOverride.cause) throw err; // never dispatch an unaudited exception
         log(`profile metric write failed: ${err}`);
       }
     };
@@ -2394,10 +2419,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       };
       if (!routedByBefore && labels["vs.spawn-configured"] !== "1" && (isReviewRole(hint) || isReviewRole(match?.profile.name ?? ""))) {
         const model = splitProviderModel(actual.provider, actual.model).model;
-        const pinned = parseRouteOverride(labels[ROUTE_OVERRIDE_LABEL])?.model;
-        const blocked = [pinned, model].find((m) => reviewModelRequiresTierA(m, labels.stakes));
-        if (blocked) {
-          log(reviewTierARefusal(hint, blocked).message);
+        // A label-only arrival has no verified caller or authorization grant.
+        if (labels[ROUTE_OVERRIDE_LABEL] || labels[PROVIDER_PIN_LABEL] || labels["profile-override"]) {
+          const grant = { caller: "unknown", cause: "missing-auth", provider: actual.provider || "", model };
+          logProfileMetric(labels, agent.cwd, reviewOverrideMetric(grant, actual.provider, model), [agent.id], grant);
+          log(reviewOverrideRefusal(grant.cause).message);
+          await (deps.refuseAgent ?? deps.archiveAgent)(agent.id).catch((e) => log(`refuse failed for ${agent.id}: ${e}`));
+          return "refused";
+        }
+        if (reviewModelRequiresTierA(model, labels.stakes)) {
+          log(reviewTierARefusal(hint, model).message);
           await (deps.refuseAgent ?? deps.archiveAgent)(agent.id).catch((e) => log(`refuse failed for ${agent.id}: ${e}`));
           return "refused";
         }
@@ -2672,7 +2703,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
       }),
     );
-    const beforeAgentCreate = async ({ request }: { request: any }, st: StepTimer & { team?: string; lane?: string }, onReserve: (lease: any) => void) => {
+    const beforeAgentCreate = async ({ request, reviewCaller }: { request: any; reviewCaller?: () => Promise<any> }, st: StepTimer & { team?: string; lane?: string }, onReserve: (lease: any) => void) => {
         const config: any = request.config ?? {};
         const env = (request as any).env as Record<string, string> | undefined;
         const rawReqLabels = ((request as any).labels ?? config?.labels) as Labels | undefined;
@@ -2735,7 +2766,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const kindRaw = reqLabels.kind || env?.VS_KIND;
         let softFailoverReason = "";
         // spawn_worker pre-fills model/thinking from the profile and names them in `vs.profile-derived`; those are not caller-explicit.
-        const derivedFields = String(reqLabels["vs.profile-derived"] ?? "").split(",").map((f) => f.trim());
+        const derivedFields = String(reqLabels["vs.profile-derived"] ?? env?.VS_PROFILE_DERIVED ?? "").split(",").map((f) => f.trim());
         const rawCallerModel = derivedFields.includes("model") ? "" : String(config.model ?? "").trim();
         /** The name the caller asked for, before any failover relabel (the `legacy-name` metric + shadow check key on it). */
         const requestedProfileName = String(profileHint ?? "").trim();
@@ -2750,6 +2781,32 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // provider's rung unless a model is given, a cap still hops (roleSpawnProfile). Old names/aliases ignore it.
         // Paseo never hands labels to this hook, so the env twin (VS_ROUTE_OVERRIDE, set next to VS_PROFILE) carries it too.
         const routeOverride = parseRouteOverride(reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV]);
+        const spawnRoles = requestedProfileName && !profileMatch?.explicit ? liveRoles(loadStoredProfiles()) : undefined;
+        // A config hint cannot hide the Review profile persisted from labels or env.
+        const reviewHint = (n?: string) => Boolean(n && (isReviewRole(n) || (spawnRoles && isReviewRole(n, { roles: spawnRoles }))));
+        const matchedReview = [requestedProfileName, matchedProfile?.name, matchedProfile?.roleKey].some(reviewHint);
+        const reviewSpawn = matchedReview || reviewHint(reqLabels.profile) || reviewHint(env?.VS_PROFILE);
+        const keepCaller = Boolean(String(reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE || "").trim());
+        // A derived field is only a placeholder when a named profile will replace it.
+        // Fuzzy matches and profile-override can retain raw config, even with forged derived labels.
+        const automatic = matchedReview && !keepCaller && (profileMatch?.explicit || roleNameHit(requestedProfileName, spawnRoles));
+        const rawPin = (provider && (!automatic || !derivedFields.includes("provider"))) ||
+          rawCallerModel || (!automatic && config.model);
+        if (reviewSpawn && (rawPin || keepCaller || reqLabels[ROUTE_OVERRIDE_LABEL] || env?.[ROUTE_OVERRIDE_ENV] ||
+            reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV])) {
+          const caller = await reviewCaller?.().catch(() => null);
+          const auditLabels = { ...reqLabels, team: reqLabels.team || env?.VS_TEAM || caller?.team || "", lane: routeLane };
+          const team = teamOf(auditLabels, cwd)?.team || UNASSIGNED_TEAM_ID;
+          const grant = await reviewOverrideGrant({
+            caller, team,
+            reason: reqLabels[OVERRIDE_REASON] ?? env?.VS_OVERRIDE_REASON,
+            ref: reqLabels[OVERRIDE_AUTH_REF] ?? env?.VS_OVERRIDE_AUTH_REF,
+            decisionByOther: (ref: string, id: string) => independentDecision(team, ref, id),
+          });
+          const target = splitProviderModel(routeOverride?.provider || provider, routeOverride?.model || config.model);
+          logProfileMetric({ ...auditLabels, team }, cwd, reviewOverrideMetric(grant, target.provider, target.model), [grant.caller], { ...grant, ...target });
+          if (grant.cause) throw reviewOverrideRefusal(grant.cause);
+        }
         const blockedPin = [routeOverride?.model, rawCallerModel].find(isRegionGated);
         if (blockedPin) throw spillRefusal(requestedProfileName || "spawn", { [blockedPin]: "region-blocked" }, "region-blocked");
         let legacySpill: any;
@@ -2770,7 +2827,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // Explicit caller models and effort on a direct route retain their pre-hosted-pool behavior.
         const callerEffortRaw = derivedFields.includes("thinking") ? "" : String(config.thinkingOptionId ?? "").trim();
         const pinDirectRoute = <T extends { profile: any; route: any; override: any } | null>(hit: T, name: string, args: Record<string, any>): T => {
-          if (!hit || hit.override || !hit.profile) return hit;
+          if (!hit || hit.override || !hit.profile || (reviewSpawn && !rawPin)) return hit;
           const callerRoute = spawnFamily(provider, rawCallerModel);
           const hosted = HOSTED_POOLS.find(([id, pool]) =>
             pool.direct === callerRoute && (hit.route?.provider === id || hit.route?.role === "implement"));
@@ -2803,7 +2860,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           lines?: Record<string, { writerModels: string[]; records: string[][]; writerModelsKnown: boolean }>;
           unresolved?: boolean;
         } | null = null;
-        const reviewSpawn = [requestedProfileName, matchedProfile?.name].some((n) => Boolean(n) && isReviewRole(String(n)));
         const refuseTierAReviewModel = (model: string) => {
           throw reviewTierARefusal(requestedProfileName || matchedProfile?.name || "Review", model);
         };
@@ -2909,8 +2965,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           Boolean(family) && reviewWriter?.families.includes(family) && reviewFamilyOf(crossLineProviderOf(family), model) === family
             ? crossJudge(family, model).reason
             : "";
-        if (requestedProfileName && !profileMatch?.explicit) {
-          const roles = liveRoles(loadStoredProfiles());
+        if (spawnRoles) {
+          const roles = spawnRoles;
           if (roleNameHit(requestedProfileName, roles)) {
             const args = {
               lane: routeLane,
@@ -3186,7 +3242,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         const role = explicitRole || matchedProfile?.role || titleRole || "worker";
 
-        const keepCaller = Boolean(String(reqLabels["profile-override"] || env?.VS_PROFILE_OVERRIDE || "").trim());
         // idea-1331: refuse writer worker spawns whose cwd resolves to a git main checkout (gitDir == commonDir),
         // before the worker spends a full turn only to have runner/git-guard.mjs block its commit.
         const writerTarget = requestedProfileName || (matchedProfile as any)?.roleKey || matchedProfile?.name || "";
@@ -4401,6 +4456,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       // it was meant to run), like a failed-over lead successor (lead-handoff.mjs).
       const newLabels: Labels = {
         ...respawnLabels(labels, alt.name, deadId),
+        ...(isReviewRole(alt.name) ? { "vs.profile-derived": "provider,model" } : {}),
         "vs.failover": `${fromProfile} -> ${alt.name} (${quota ? "quota" : "upstream"} ${fromFam})`.slice(0, 200),
         [FAILOVER_FROM_LABEL]: fromProfile,
         ...(mode === "resume" ? { [RESUME_MODE_LABEL]: "midrun" } : {}),

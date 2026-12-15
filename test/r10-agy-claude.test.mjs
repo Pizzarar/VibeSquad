@@ -23,7 +23,8 @@ import {
   setProviderCapped,
 } from "../server/provider-failover.mjs";
 import { clearUsageCache, getUsage } from "../server/providers-catalog.mjs";
-import { resolveRoute } from "../server/role-route.mjs";
+import { saveRoles } from "../server/roles-api.mjs";
+import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
 import { isForeignModel } from "../server/route-override.mjs";
 import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { deriveWfArm } from "../server/wf-label.mjs";
@@ -116,6 +117,12 @@ const landed = (out) => ({
   modeId: out.config.modeId,
 });
 
+// Keep an independent Review route available under W1. Restrict just
+// Implement to the direct + hosted ladder instead of capping every other family.
+function isolateWriterLadder() {
+  saveRoles({ implement: { ...ROLE_TABLE.implement, providers: [C] } }, process.env.VIBESQUAD_PROFILES_PATH);
+}
+
 // Case 1: below soft (<70%), the Sonnet arm and the Tier A fallback with the regular top rungs capped use agy-claude.
 // At 84% (<85% hard, >=70% soft), hard overQuota is still false (85% hard line unchanged), while non-interruptible spawns prefer claude under soft.
 test(
@@ -125,7 +132,8 @@ test(
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u84).overQuota, false, "hard line stays at 85%");
     const u = usageFromLimits([limitRow("antigravity-cli/claude-gpt", 69)], { now: NOW });
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, u).overQuota, false);
-    const h = harness({ usageProviders: u, cappedProviders: { codex: { capped: true }, [A]: { capped: true } } });
+    isolateWriterLadder();
+    const h = harness({ usageProviders: u });
     try {
       const normal = await h.spawn({ provider: C }, { labels: LABELS("Implement", { "vs.arm": "sonnet" }) });
       assert.deepEqual(landed(normal), { provider: A, model: AGY_CLAUDE_MID_MODEL, effort: "medium", modeId: "accept-edits" });
@@ -171,7 +179,7 @@ test(
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, poolHot).overQuota, true);
     const hPoolHot = harness({ usageProviders: poolHot });
     try {
-      const rev = await hPoolHot.spawn({ provider: C }, { labels: LABELS("Review") });
+      const rev = await hPoolHot.spawn({ provider: C }, { labels: LABELS("Review", { "vs.profile-derived": "provider" }) });
       assert.equal(rev.config.provider, A);
       assert.equal(rev.config.model, "gemini-4-neon");
     } finally {
@@ -304,7 +312,7 @@ test(
   withEnv(async ({ vsHome }) => {
     const h = harness({ usageProviders: usageFromLimits([limitRow("antigravity-cli/claude-gpt", 10)], { now: NOW }) });
     try {
-      const rev = await h.spawn({ provider: C }, { labels: LABELS("Review") });
+      const rev = await h.spawn({ provider: C }, { labels: LABELS("Review", { "vs.profile-derived": "provider" }) });
       assert.equal(rev.config.provider, A);
       assert.equal(rev.config.model, "gemini-4-neon");
       assert.doesNotMatch(rev.labels[ROUTE_LABEL], /family=agy-claude/);
@@ -409,7 +417,8 @@ test(
     assert.equal(pickModel("claude-opus-5-5", advertised), "claude-opus-5-5-medium");
     assert.equal(pickModel(AGY_CLAUDE_TOP_MODEL, advertised), "claude-opus-5-5-high");
 
-    const h = harness({ cappedProviders: { codex: { capped: true }, [A]: { capped: true } } });
+    isolateWriterLadder();
+    const h = harness();
     let routed;
     try {
       routed = await h.spawn({ provider: C }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) });
@@ -465,8 +474,8 @@ test(
     assert.equal(r.model, "claude-haiku-5-5");
     assert.ok(!r.walk.includes(AGY_CLAUDE_FAMILY));
 
+    isolateWriterLadder();
     const h = harness({
-      cappedProviders: { [A]: { capped: true }, "opencode-go": { capped: true } },
       usageProviders: usageFromLimits([limitRow("antigravity-cli/claude-gpt", 0)], { now: NOW }),
     });
     try {
