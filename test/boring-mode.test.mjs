@@ -1096,7 +1096,7 @@ test("D3a boringHeaderStrip: stalled / handoff due / context >=72% are the only 
 test("D3a: AgentDrawer mounts BoringAgentHeader in boring INSTEAD of DrawerHeader; fun keeps DrawerHeader; testids kept", () => {
   const drawer = d3src("AgentDrawer.tsx");
   assert.match(drawer, /vibe === "boring" && !chatOnly \? \(\s*<BoringAgentHeader/);
-  assert.match(drawer, /\) : \(\s*<DrawerHeader\s+agent=\{agent\}/);
+  assert.match(drawer, /\) : \(\s*<DrawerHeader\s+promiseStatus=\{promiseStatus\}\s+agent=\{agent\}/);
   const hdr = d3src("BoringAgentHeader.tsx");
   for (const id of ["boring-agent-header", "boring-status-strip", "mark-read", "mark-unread", "drawer-search-btn", "drawer-reload-agent-btn", "drawer-copy-id-btn", "drawer-copy-cwd-btn", "brainstorm-park-inbox-btn", "boring-interrupt-btn", "boring-agent-menu-btn"])
     assert.ok(hdr.includes(`data-testid="${id}"`), id);

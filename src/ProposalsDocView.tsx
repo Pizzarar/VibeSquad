@@ -178,7 +178,7 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
     try {
       const { doc, stage } = await post<MutationResponse>(path, { lane, team, ...payload });
       const proposals = doc.proposals.map((proposal) => ({ ...proposal, authorizationState: getAuthBadgeInfo(proposal).state }));
-      setData({ proposals, stage: stage ?? (proposals.some((p) => buildEligible(p) && p.authorizationState === "authorized")
+      setData({ proposals, stage: stage ?? (proposals.some((p) => p.promise && buildEligible(p) && p.authorizationState === "authorized")
         ? "authorized" : "exploring") });
       setGeneration((value) => value + 1);
       refreshLaneStages();
@@ -209,7 +209,7 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
     if (!owner || busy || edit || !buildEligible(proposal)) return;
     if (revoke) {
       await mutate("proposals/revoke-authorization", { proposalId: proposal.id });
-    } else {
+    } else if (proposal.promise && proposal.authorizationState !== "authorized") {
       await mutate("proposals/authorize", { proposalId: proposal.id, revision: proposal.revision });
     }
   };
@@ -278,8 +278,9 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
         <article key={id} style={{ borderTop: "1px solid var(--border)", paddingBlock: 8, overflowWrap: "anywhere" }}>
           <h3>{title}</h3>
           <p>{status} · rev {revision} · Authorization <strong className={auth.tone}>{auth.label}</strong></p>
-          {details && auth.state === "authorized" && !details.promise && (
-            <p className="muted">This proposal needs complete promise terms before it can build.</p>
+          {details && !details.promise && buildEligible(details) && (owner || auth.state === "authorized") && (
+            <p className="muted">{owner ? "Ask this lane’s Brainstorm to fill in the promise terms." :
+              "This proposal needs complete promise terms before it can build."}</p>
           )}
           {edit?.proposalId === id && editor}
           {currentMode === "compact" && <p>{counts.comparisons} comparisons · {counts.assumptions} assumptions · {counts.dissents} dissents</p>}
@@ -295,7 +296,7 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
               {!!details.refs.length && <p>References {details.refs.join(", ")}</p>}
               {editButton("Edit proposal", "proposal", id, details)}
               {owner && <div>
-                <button type="button" className="btn ok" disabled={busy || !!edit || !buildEligible(details) || auth.state === "authorized"}
+                <button type="button" className="btn ok proposal-authorize" disabled={busy || !!edit || !details.promise || !buildEligible(details) || auth.state === "authorized"}
                   onClick={() => void changeAuthorization(details, false)}>Authorize build (rev {revision})</button>
                 <button type="button" className="btn ghost" disabled={busy || !!edit || !buildEligible(details) || (auth.state !== "authorized" && auth.state !== "stale")}
                   onClick={() => void changeAuthorization(details, true)}>Revoke</button>

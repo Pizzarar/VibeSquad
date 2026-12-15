@@ -23,8 +23,8 @@ export function ChatPromiseStatus({ active, teamId, projectName, laneId, laneNam
     <span className="chat-promise-status">
       <ThinkingSpacePill onOpenPromises={openPromises} />
       {noAuthorizedWork && (openPromises ? (
-        <button type="button" className="chat-promise-empty" onClick={openPromises} title="View this lane’s proposals">
-          No authorized work in {projectName}
+        <button type="button" className="chat-promise-empty" onClick={openPromises} title={`View proposals for ${laneName}`}>
+          No authorized work in {projectName} · View {laneName} proposals
         </button>
       ) : <span className="muted">No authorized work in {projectName}</span>)}
     </span>

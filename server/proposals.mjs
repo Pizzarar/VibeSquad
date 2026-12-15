@@ -440,9 +440,15 @@ function eligibleForBuild(proposal) {
   return proposal.status !== "rejected" && proposal.status !== "superseded";
 }
 
-function promiseAuthorizationReason(proposal) {
+function promisePrerequisiteReason(proposal) {
   if (!eligibleForBuild(proposal)) return `proposal_${proposal.status}`;
+  // Stored terms have already passed checkPromise.
   if (!proposal.promise) return "promise_missing";
+}
+
+function promiseAuthorizationReason(proposal) {
+  const reason = promisePrerequisiteReason(proposal);
+  if (reason) return reason;
   const state = proposalBuildAuthState(proposal);
   if (state === "none") return "not_authorized";
   if (state !== "authorized") return `authorization_${state}`;
@@ -466,7 +472,7 @@ export function assertAuthorizedPromise(teamId, laneId, proposalId, rootDir, bas
 
 export function summarizeLaneProposalStage(doc, opts = {}) {
   const proposals = doc?.proposals ?? [];
-  if (proposals.some((p) => eligibleForBuild(p) && proposalBuildAuthState(p) === "authorized")) return "authorized";
+  if (doc && laneHasAuthorizedPromise(doc)) return "authorized";
   return proposals.length || opts.hasSpec === true ? "exploring" : "captured";
 }
 
@@ -484,7 +490,11 @@ function changeAuthorization(teamId, laneId, input, actor, rootDir, baseDir, cha
 
 export function authorizeProposalBuild(teamId, laneId, input, actor, rootDir, baseDir) {
   return changeAuthorization(teamId, laneId, input, actor, rootDir, baseDir, (proposal, now, owner, note) => {
-    if (!eligibleForBuild(proposal)) {
+    const reason = promisePrerequisiteReason(proposal);
+    if (reason === "promise_missing") {
+      fail("Ask this lane’s Brainstorm to fill in the promise terms.", "PROPOSAL_PROMISE_MISSING", 409);
+    }
+    if (reason) {
       fail("Cannot authorize a rejected or superseded proposal", "PROPOSAL_AUTH_FORBIDDEN_STATUS", 409);
     }
     const { revision } = input;
