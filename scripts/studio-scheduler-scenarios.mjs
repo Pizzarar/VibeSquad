@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { performance } from "node:perf_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 import {
@@ -534,17 +534,27 @@ const scenarios = {
 export const scenarioNames = Object.keys(scenarios);
 
 // Run scenarios sequentially. Registry consumers without a home override use this process-wide path.
-export async function runStudioScenario(name, { liveMs } = {}) {
+export async function runStudioScenario(name, { liveMs, keepDir } = {}) {
   const { duration, run } = scenarios[name];
-  const homeDir = await mkdtemp(join(tmpdir(), "studio-scenario-"));
+  let homeDir;
+  if (keepDir) {
+    homeDir = resolve(keepDir);
+    await mkdir(homeDir, { recursive: true });
+    if ((await readdir(homeDir)).length !== 0) {
+      throw new Error(`--keep-dir must be an empty directory: ${homeDir}`);
+    }
+  } else {
+    homeDir = await mkdtemp(join(tmpdir(), "studio-scenario-"));
+  }
   const previousTeamsFile = process.env.VIBESQUAD_TEAMS_FILE;
   process.env.VIBESQUAD_TEAMS_FILE = join(homeDir, "teams.json");
   try {
     const f = await fixture(homeDir, name, duration, liveMs);
-    return await run(f);
+    const result = await run(f);
+    return keepDir ? { ...result, homeDir } : result;
   } finally {
     if (previousTeamsFile === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;
     else process.env.VIBESQUAD_TEAMS_FILE = previousTeamsFile;
-    await rm(homeDir, { recursive: true, force: true });
+    if (!keepDir) await rm(homeDir, { recursive: true, force: true });
   }
 }
