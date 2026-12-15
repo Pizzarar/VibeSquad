@@ -40,6 +40,7 @@ import { createCrunchToggle } from "./crunch-toggle.mjs";
 import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
+import { readLeaveDigest } from "./leave-digest.mjs";
 import * as scheduler from "./studio-scheduler.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
@@ -620,7 +621,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
     typeof urlOrPath === "string" && urlOrPath.startsWith("/") && !String(pathOrMethod ?? "").startsWith("/")
       ? urlOrPath
       : urlOrPath;
-  if (isSchedulerPath(path)) return true;
+  if (isSchedulerPath(path) || path === "/__vibesquad/leave") return true;
   if (path === "/__vibesquad/push/vapid-public-key") return true; // creates and writes vapid.json on first call
   if (path === "/__vibesquad/devices" || path === "/__vibesquad/pair/pending") return true; // X1 E4a M3: device inventory, pending pairings
   if (path === "/__vibesquad/providers" || String(path).startsWith("/__vibesquad/providers/")) {
@@ -3387,6 +3388,16 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
     if (isSchedulerPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
+    if (path === "/__vibesquad/leave") {
+      if (caller.kind !== "owner") return sendJson(res, 403, { error: "leave digest requires owner" });
+      if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
+      const project = new URL(req.url, "http://x").searchParams.get("project");
+      if (project !== null && !/^[a-z0-9][a-z0-9_-]{0,63}$/i.test(project)) {
+        return sendJson(res, 400, { error: "invalid project" });
+      }
+      return readLeaveDigest({ project, rootDir, homeDir: opts.homeDir, backend: opts.backend ?? sharedRunnerBackend() })
+        .then(data => sendJson(res, 200, data), error => sendServerError(res, error, "leave digest"));
+    }
     if (path === EVIDENCE_PATH || path.startsWith(EVIDENCE_PATH + "/")) {
       return handleEvidence(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }

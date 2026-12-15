@@ -2359,6 +2359,7 @@ export function App() {
       <BoringApp
         views={sidebarViews}
         folders={getFolders()}
+        ownerCanLeave={deviceRole === "owner" && !localReadOnly}
         directionMenu={view && view.team.id !== UNASSIGNED.id && (
           <BoringDirectionMenu key={view.team.id} squadId={view.team.id} direction={view.team.direction}
             ownerCanEdit={deviceRole === "owner" && !localReadOnly}
