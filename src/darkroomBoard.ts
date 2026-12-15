@@ -1,5 +1,5 @@
 import { isMediaNoise } from "../server/media-noise.mjs";
-import { assetKey, roundToken, type MediaAsset } from "./darkroomLogic.ts";
+import { assetKey, roundToken, type MediaAsset, type StageTransform } from "./darkroomLogic.ts";
 
 export const boardTabs = ["Needs Review", "Good", "Missing", "Old / Cleanup"] as const;
 export type BoardTab = typeof boardTabs[number];
@@ -17,7 +17,7 @@ export type SubjectCard = {
 export function subjectStem(name: string): string {
   return name.replace(/\.[a-z0-9]+$/i, "")
     .replace(/^AI_.+?_\d{4}-\d{2}-\d{2}_/i, "")
-    .replace(/(?:[_ -](?:v\d+|r\d+|gemini|codex|claude|duet))+$/i, "")
+    .replace(/(?:[_ -](?:v\d+|r\d+|gemini|codex|claude|duet|canon))+$/i, "")
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .replace(/[_\s-]+/g, " ").trim().toLowerCase();
 }
@@ -38,7 +38,39 @@ export function assetStatus(asset: BoardAsset, verdicts: Readonly<Record<string,
 }
 
 export const isPrunable = ({ manifest }: BoardAsset) =>
-  !manifest?.pruned && (manifest?.source === "generated" || manifest?.source === "scratch");
+  !manifest?.pruned && !manifest?.pinned && (manifest?.source === "generated" || manifest?.source === "scratch");
+
+const takeNames = ["Gemini", "Codex", "Claude", "Duet", "Canon"];
+const namedTake = (value: string) => takeNames.find((name) =>
+  new RegExp("(?:^|[^a-z0-9])" + name + "(?:$|[^a-z0-9])", "i").test(value));
+
+export function takeLabel({ name, path, manifest }: BoardAsset, index: number): string {
+  const explicit = manifest?.takeLabel?.trim();
+  if (explicit) return takeNames.find((label) => label.toLowerCase() === explicit.toLowerCase()) ?? explicit;
+  if (manifest?.promotedTo || /(?:^|\/)(?:canon(?:ical)?|approved)\//i.test(path)) return "Canon";
+  const filenameRound = /(?:^|[_ -])[rv](\d+)(?=[_ .-]|$)/i.exec(name);
+  return namedTake([manifest?.provider, manifest?.model].join(" "))
+    ?? namedTake(name)
+    ?? roundToken(manifest?.round)
+    ?? (filenameRound ? "r" + filenameRound[1] : undefined)
+    ?? `Take ${index + 1}`;
+}
+
+export function takeVerdict(asset: BoardAsset, verdicts: Readonly<Record<string, string>>) {
+  if (asset.manifest?.pruned) return "pruned";
+  const verdict = (verdicts[assetKey(asset)] ?? asset.manifest?.verdict)?.trim().toUpperCase();
+  if (verdict === "REJECTED" || verdict === "FAIL") return "REJECTED";
+  return assetStatus(asset, verdicts) === "Good" ? "PASS" : "NEEDS_REVIEW";
+}
+
+export function switchTake(takes: readonly BoardAsset[], index: number, viewport?: StageTransform) {
+  const take = takes[index];
+  return take && { key: assetKey(take), viewport };
+}
+
+export function otherPrunableTakes(takes: readonly BoardAsset[], selected: string) {
+  return takes.filter((take) => assetKey(take) !== selected && isPrunable(take));
+}
 
 function assetTime(asset: BoardAsset): string {
   return asset.modifiedAt || asset.manifest?.modifiedAt || asset.manifest?.ts

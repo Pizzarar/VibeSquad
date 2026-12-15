@@ -38,6 +38,10 @@ test("Darkroom project and generated media support navigation, annotations, crop
   };
   const draft = { ...generated, path: "lighttable/D4b/AI_gemini_2026-12-14_Dockmaster_Boss_v2.png",
     verdict: undefined, promotedTo: undefined };
+  const alternate = { ...draft, path: "lighttable/D4b/AI_codex_2026-12-14_Dockmaster_Boss_v3.png",
+    modifiedAt: "2026-12-14T00:00:00Z", size: 1048576 };
+  const pinned = { ...alternate, path: "lighttable/D4b/Dockmaster_Boss_duet.png", pinned: true, verdict: "REJECTED" };
+  const pruned = { ...alternate, path: "lighttable/D4b/Dockmaster_Boss_r4.png", takeLabel: "r4", pruned: true };
   const persisted = { source: "generated", path: "lighttable/D4b/lobby.ogg", kind: "office" };
   const history = { ...generated, path: "lighttable/D4b/delisted.png", pruned: true, promotedTo: undefined };
   const trash = { ...draft, path: "lighttable/D4b/Bunker_Hall.png", kind: "office" };
@@ -63,6 +67,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
   let generatedRequests = 0;
   let noiseRequests = 0;
   let historyReads = 0;
+  let alternateReads = 0;
   const mutations = [];
   const noise = { source: "repo-scratch", path: "shots/noisy.ogg" };
   const retry = Promise.withResolvers();
@@ -118,14 +123,15 @@ test("Darkroom project and generated media support navigation, annotations, crop
             const includeNoise = url.searchParams.get("includeNoise") === "1";
             if (includeNoise) noiseRequests++;
             return route.fulfill({ json: {
-              items: [generated, draft, trash, persisted, history, ...legacyItems, ...(includeNoise ? [noise] : [])],
+              items: [generated, draft, alternate, pinned, pruned, trash, persisted, history, ...legacyItems, ...(includeNoise ? [noise] : [])],
               verdicts: { ["generated:" + persisted.path]: "PASS" }, truncated: false,
             } });
           }
           assert.equal(url.searchParams.get("source"), "generated");
           const path = url.searchParams.get("path");
-          if (path === history.path) historyReads++;
-          assert.ok([generated.path, draft.path, trash.path].includes(path), path);
+          if (path === history.path || path === pruned.path) historyReads++;
+          if (path === alternate.path) alternateReads++;
+          assert.ok([generated.path, draft.path, alternate.path, pinned.path, trash.path].includes(path), path);
           return route.fulfill({ contentType: "image/png", body: pngBytes });
         }
         if (url.pathname === "/__vibesquad/fs/read") {
@@ -391,12 +397,88 @@ test("Darkroom project and generated media support navigation, annotations, crop
     await status("Needs Review").click();
     const boss = card("Dockmaster Boss");
     const bossCard = board.getByRole("article").filter({ has: page.getByRole("button", { name: "Dockmaster Boss", exact: true }) });
+    await boss.click();
+    const strip = page.getByRole("group", { name: "Takes", exact: true });
+    const triage = page.getByRole("group", { name: "Take triage" });
+    const gemini = strip.getByRole("button", { name: /1\s*Gemini/ });
+    const codex = strip.getByRole("button", { name: /2\s*Codex/ });
+    await gemini.waitFor();
+    for (const theme of ["dark", "light"]) {
+      await page.evaluate((theme) => { document.documentElement.dataset.theme = theme; }, theme);
+      assert.equal(await gemini.evaluate((button) => getComputedStyle(button).color),
+        theme === "light" ? "rgb(0, 106, 104)" : "rgb(79, 214, 207)");
+    }
+    await page.getByRole("button", { name: "200%", exact: true }).click();
+    const transform = () => page.locator(".dr-stage-image").evaluate((el) => {
+      const { a, e, f } = new DOMMatrix(el.style.transform);
+      return { scale: a, x: e, y: f };
+    });
+    assert.equal(await zoomText(page), "200%");
+    const initialTakeBounds = await imageBounds(page);
+    const initialTransform = await transform();
+    await page.mouse.move(initialTakeBounds.x + 60, initialTakeBounds.y + 60);
+    await page.mouse.down();
+    await page.mouse.move(initialTakeBounds.x + 91, initialTakeBounds.y + 81);
+    await page.mouse.up();
+    const locked = await imageBounds(page);
+    const lockedTransform = await transform();
+    assert.equal(lockedTransform.x - initialTransform.x, 31);
+    assert.equal(lockedTransform.y - initialTransform.y, 21);
+    await page.getByRole("button", { name: "Pin", exact: true }).click();
+    await page.mouse.click(locked.x + 50, locked.y + 50);
+    await tray.getByRole("textbox", { name: "Fix note for #1 Pin" }).fill("Preserve the profile.");
+    await page.keyboard.press("Escape");
+    assert.equal(await strip.isVisible(), true);
+    await triage.getByRole("button", { name: "✎ Send Fixes" }).click();
+    assert.equal(await picker.evaluate((el) => el === document.activeElement), true);
+    await stage.focus();
+    const assertTake = async (button, path) => {
+      await page.getByText(path, { exact: true }).waitFor();
+      await page.locator(".dr-stage-image").filter({ visible: true }).waitFor();
+      assert.equal(await button.getAttribute("aria-pressed"), "true");
+      assert.equal(await zoomText(page), "200%");
+      assert.deepEqual(await transform(), lockedTransform);
+    };
+    await page.keyboard.press("2");
+    await assertTake(codex, alternate.path);
+    assert.equal(await tray.getByRole("textbox").count(), 0);
+    await page.keyboard.press("1");
+    await assertTake(gemini, draft.path);
+    assert.equal(await tray.getByRole("textbox", { name: "Fix note for #1 Pin" }).inputValue(), "Preserve the profile.");
+    await page.keyboard.press("ArrowRight");
+    await assertTake(codex, alternate.path);
+    await gemini.click();
+    await assertTake(gemini, draft.path);
+
+    await triage.getByRole("textbox", { name: "Optional take tweak" }).fill("Cooler lighting");
+    await triage.getByRole("button", { name: "↻ New Take" }).click();
+    await triage.getByRole("status").filter({ hasText: "New take requested" }).waitFor();
+    assert.match(requests.at(-1).path, /rn-test-1/);
+    assert.match(requests.at(-1).body.text, /Dockmaster Boss[\s\S]*AI_gemini[\s\S]*Cooler lighting/);
+    await triage.getByRole("button", { name: "Prune Other 1 Take (1.00 MB)", exact: true }).click();
+    await triage.getByText("Reclaimed 4.0 KB.").waitFor();
+    assert.deepEqual(mutations.at(-1).body.items, [{ source: "generated", path: alternate.path }]);
+    const readsBeforePrunedTake = alternateReads;
+    await codex.click();
+    await page.getByText("Pruned · Metadata only").waitFor();
+    assert.equal(alternateReads, readsBeforePrunedTake);
+    assert.equal(await page.locator(".dr-stage-image").count(), 0);
+    await gemini.click();
+    await assertTake(gemini, draft.path);
+    await triage.getByRole("button", { name: "★ Pin" }).click();
+    await triage.getByText("Pinned.", { exact: true }).waitFor();
+    await triage.getByRole("button", { name: "★ Pin" }).click();
+    await triage.getByText("Unpinned.", { exact: true }).waitFor();
+    await backToBoard.click();
     await boss.hover();
     await bossCard.getByRole("button", { name: "★ Pin" }).click();
     await board.getByText("Pinned.", { exact: true }).waitFor();
     assert.equal(await bossCard.getByRole("button", { name: "★ Pin" }).getAttribute("aria-pressed"), "true");
-    await bossCard.getByRole("button", { name: "✓ Good" }).click();
-    await board.getByText("Marked Good.").waitFor();
+    await boss.click();
+    await triage.getByRole("button", { name: "✓ Good" }).click();
+    await triage.getByText("Marked Good.").waitFor();
+    assert.equal(await gemini.getAttribute("aria-description"), "PASS");
+    await backToBoard.click();
     assert.equal(await boss.count(), 0);
     assert.equal(mutations.at(-1).body.verdict, "PASS");
     const hall = card("Bunker Hall");

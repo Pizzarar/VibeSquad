@@ -1,4 +1,4 @@
-import { type PointerEvent as ReactPointerEvent, type ReactNode, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { type PointerEvent as ReactPointerEvent, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { bytesToDataUrl, formatFileSize } from "./FilePreview";
 import { ProjectTabs } from "./ProjectTabs";
 import { useStorybookPresent } from "./StorybookView";
@@ -6,7 +6,7 @@ import {
   annotationLabel, buildDarkroomExportPayload, containsImagePoint, normalizeDragBox, renderAnnotationThumbnail, screenToNatural,
   type Annotation, type Bbox,
 } from "./darkroomAnnotate";
-import { assembleDarkroomSendPayload, assembleMissingSlotBrief, resolveDarkroomTargets } from "./darkroomDispatch";
+import { assembleDarkroomSendPayload, assembleMissingSlotBrief, assembleNewTakeBrief, resolveDarkroomTargets } from "./darkroomDispatch";
 import { DEMO, sendMessage } from "./paseo";
 import type { TeamView } from "./teams";
 import { useSelectedId } from "./ui";
@@ -18,8 +18,8 @@ import {
 } from "./darkroomLogic";
 import {
   addMissingSlot, assetStatus, boardKind, boardTabs, buildSubjects, filterSubjects, isPrunable, loadMissingSlots,
-  mergeMissingSlots, parseMissingSlots, removeMissingSlot, unresolvedSlots,
-  type BoardAsset, type BoardSort, type BoardTab, type MissingSlot,
+  mergeMissingSlots, otherPrunableTakes, parseMissingSlots, removeMissingSlot, switchTake, takeLabel, takeVerdict, unresolvedSlots,
+  type BoardAsset, type BoardSort, type BoardTab, type MissingSlot, type SubjectCard,
 } from "./darkroomBoard";
 import { vsListProjectMedia, vsReadMedia, vsReadFile, VsFilesError } from "./vsFiles";
 import "./darkroom.css";
@@ -135,7 +135,14 @@ function AnnotationOverlay({ image, transform, annotations, selectedId, onSelect
   </svg>;
 }
 
-function ImageStage({ src, overlay, ...annotationState }: StageAnnotations & { src: string; overlay?: DarkroomOverlay }) {
+type StageCamera = {
+  initialViewport?: StageTransform;
+  onViewport: (viewport?: StageTransform) => void;
+};
+
+function ImageStage({ src, overlay, initialViewport, onViewport, ...annotationState }: StageAnnotations & StageCamera & {
+  src: string; overlay?: DarkroomOverlay;
+}) {
   const stage = useRef<HTMLDivElement>(null);
   const space = useRef(false);
   const drag = useRef<StageGesture | null>(null);
@@ -145,10 +152,14 @@ function ImageStage({ src, overlay, ...annotationState }: StageAnnotations & { s
   const [viewport, setViewport] = useState<Size>();
   const [image, setImage] = useState<Size>();
   const [failed, setFailed] = useState(false);
-  const [manual, setManual] = useState<StageTransform>();
+  const [manual, setManual] = useState(initialViewport);
   const [checker, setChecker] = useState(true);
   const [pixelated, setPixelated] = useState(false);
   const transform = manual ?? (viewport && image ? centerImage(viewport, image) : undefined);
+
+  useLayoutEffect(() => {
+    if (image && transform) onViewport(transform);
+  }, [image, transform, onViewport]);
 
   useLayoutEffect(() => {
     const el = stage.current!;
@@ -286,7 +297,7 @@ function ImageStage({ src, overlay, ...annotationState }: StageAnnotations & { s
   </>;
 }
 
-function AssetPreview({ cwd, asset, overlay, promotedAsset, onPromoted, ...annotationState }: StageAnnotations & {
+function AssetPreview({ cwd, asset, overlay, promotedAsset, onPromoted, ...annotationState }: StageAnnotations & StageCamera & {
   cwd: string; asset: MediaAsset; overlay?: DarkroomOverlay; promotedAsset?: MediaAsset; onPromoted: (asset: MediaAsset) => void;
 }) {
   const media = useMedia(cwd, asset);
@@ -298,13 +309,13 @@ function AssetPreview({ cwd, asset, overlay, promotedAsset, onPromoted, ...annot
       <strong title={asset.path}>{asset.path}</strong>
       {media && "size" in media && <span>{formatFileSize(media.size)}</span>}
     </div>
-    {manifest && <div className="dr-manifest">
-      <span className="dr-source-badge" data-legacy={manifest.source !== "generated"}>{manifest.source}</span>
+    <div className="dr-manifest">
+      {manifest && <span className="dr-source-badge" data-legacy={manifest.source !== "generated"}>{manifest.source}</span>}
       {details && <span title={details}>{details}</span>}
       {promotedAsset ? <button type="button" className="dr-promotion" title={promotedAsset.path}
         onClick={() => onPromoted(promotedAsset)}>Promoted to {promotedAsset.path}</button>
-        : manifest.promotedTo && <span title={manifest.promotedTo}>Promoted to {manifest.promotedTo} (unavailable)</span>}
-    </div>}
+        : manifest?.promotedTo && <span title={manifest.promotedTo}>Promoted to {manifest.promotedTo} (unavailable)</span>}
+    </div>
     {manifest?.pruned ? <div className="dr-stage dr-stage-message">Pruned · Metadata only</div>
       : !media ? <div className="dr-stage dr-stage-message" role="status">Loading preview…</div>
       : "error" in media || failed ? <div className="dr-stage dr-stage-message" role="status">{"error" in media ? media.error : "This format could not be played by the browser."}</div>
@@ -347,6 +358,21 @@ async function fetchBoardAssets(cwd: string, signal: AbortSignal, includeNoise =
 type BoardChange = { verdict?: string; pinned?: boolean; pruned?: boolean };
 type BoardAction = "status" | "pin" | "prune";
 
+async function mutateBoardAssets(cwd: string, action: BoardAction, items: BoardAsset[]) {
+  const target = ({ manifest, path }: BoardAsset) => ({ source: manifest?.source ?? "project", path });
+  const change = action === "status" ? { verdict: "PASS" }
+    : action === "pin" ? { pinned: !items[0].manifest?.pinned } : { pruned: true };
+  const project = new URLSearchParams(generatedMediaUrl(cwd).split("?")[1]).get("project");
+  const body = action === "prune" ? { project, cwd, items: items.map(target) }
+    : { project, cwd, ...target(items[0]), ...change };
+  const response = await fetch("/__vibesquad/darkroom/" + action, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  });
+  const result = await response.json();
+  if (!response.ok || !result.ok) throw new Error(result.error || "Could not update this asset.");
+  return { change, result };
+}
+
 function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen, planned, artAgent,
   loading, truncated, error, retry, onChange }: {
   projectId: string;
@@ -356,7 +382,7 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
   tab: BoardTab;
   onTab: (tab: BoardTab) => void;
   hidden: boolean;
-  onOpen: (asset: BoardAsset) => void;
+  onOpen: (card: SubjectCard, asset: BoardAsset) => void;
   planned: MissingSlot[];
   artAgent?: Agent;
   loading: boolean;
@@ -404,21 +430,11 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
 
   const mutate = async (action: BoardAction, items: BoardAsset[]) => {
     if (!cwd || pending || DEMO) return;
-    const target = ({ manifest, path }: BoardAsset) => ({ source: manifest?.source ?? "project", path });
-    const change = action === "status" ? { verdict: "PASS" }
-      : action === "pin" ? { pinned: !items[0].manifest?.pinned } : { pruned: true };
-    const project = new URLSearchParams(generatedMediaUrl(cwd).split("?")[1]).get("project");
-    const body = action === "prune" ? { project, cwd, items: items.map(target) }
-      : { project, cwd, ...target(items[0]), ...change };
     setPending(true);
     setNotice("");
     setActionError("");
     try {
-      const response = await fetch("/__vibesquad/darkroom/" + action, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-      });
-      const result = await response.json();
-      if (!response.ok || !result.ok) throw new Error(result.error || "Could not update this asset.");
+      const { change, result } = await mutateBoardAssets(cwd, action, items);
       onChange(items, change);
       if (action === "prune") {
         setChecked((current) => {
@@ -548,7 +564,7 @@ function ArtBoard({ projectId, cwd, assets, verdicts, tab, onTab, hidden, onOpen
                 title={card.takes.map((take) => take.path).join("\n")} onClick={(e) => {
                   opener.current = e.currentTarget;
                   position.current = scroll.current?.scrollTop ?? 0;
-                  onOpen(asset);
+                  onOpen(card, asset);
                 }}>
                 <BoardThumbnail key={assetKey(asset)} cwd={cwd} asset={asset} />
                 <span className="dr-board-caption"><strong>{card.title}</strong><span>{details}</span></span>
@@ -606,8 +622,18 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const [noiseAttempt, setNoiseAttempt] = useState(0);
   const [slotError, setSlotError] = useState("");
   const [planned, setPlanned] = useState<MissingSlot[]>([]);
-  const [changes, setChanges] = useState(new Map<string, { verdict?: string; pinned?: boolean; pruned?: boolean }>());
-  const [selected, setSelected] = useState("");
+  const [changes, setChanges] = useState(new Map<string, BoardChange>());
+  const [subject, setSubject] = useState<{ title: string; keys: string[] }>();
+  const [selection, setSelection] = useState<{ key: string; viewport?: StageTransform }>();
+  const selected = selection?.key ?? "";
+  const liveViewport = useRef<StageTransform | undefined>(undefined);
+  const captureViewport = useCallback((viewport?: StageTransform) => { liveViewport.current = viewport; }, []);
+  const stageHeading = useRef<HTMLButtonElement>(null);
+  const dispatchFooter = useRef<HTMLElement>(null);
+  const [pending, setPending] = useState<{ action: BoardAction; key: string }>();
+  const [sendingTake, setSendingTake] = useState(false);
+  const [tweak, setTweak] = useState("");
+  const [feedback, setFeedback] = useState<{ message: string; error?: boolean }>();
   const [image, setImage] = useState<HTMLImageElement>();
   const [annotationsByPath, setAnnotationsByPath] = useState(() => new Map<string, AssetAnnotations>());
   useEffect(() => {
@@ -668,10 +694,9 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
   const assets = useMemo(() => {
     const items = new Map([...indexGeneratedMedia(generatedIndex?.items ?? []), ...indexGeneratedMedia(noise?.generated.items ?? [])]
       .map((asset) => [assetKey(asset), asset]));
-    return [...projectAssets, ...[...items.values()].flatMap((asset) => {
+    return [...projectAssets, ...[...items.values()].map((asset) => {
       const change = changes.get(assetKey(asset));
-      if (change?.pruned && asset.manifest?.source === "scratch") return [];
-      return change ? [{ ...asset, manifest: { ...asset.manifest!, ...change } }] : [asset];
+      return change ? { ...asset, manifest: { ...asset.manifest!, ...change } } : asset;
     })];
   }, [projectAssets, generatedIndex, noise, changes]);
   useEffect(() => {
@@ -679,22 +704,96 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
     const statuses = new Set(assets.map((asset) => assetStatus(asset, verdicts)));
     setTab(statuses.has("Needs Review") || !statuses.has("Good") ? "Needs Review" : "Good");
   }, [chosenTab, index, generatedIndex, assets, verdicts]);
-  const asset = assets.find((item) => assetKey(item) === selected);
-  const returnToBoard = () => { setSelected(""); setImage(undefined); };
+  const assetsByKey = useMemo(() => new Map(assets.map((item) => [assetKey(item), item])), [assets]);
+  const asset = assetsByKey.get(selected);
+  const boardAssets = useMemo(() => assets.filter((item) =>
+    item.manifest?.source !== "scratch" || !item.manifest.pruned), [assets]);
+  const takes = useMemo(() => (subject?.keys ?? []).flatMap((key) => {
+    const item = assetsByKey.get(key);
+    return item ? [item] : [];
+  }), [subject, assetsByKey]);
+  const pruneOthers = otherPrunableTakes(takes, selected);
+  const pruneBytes = pruneOthers.reduce((sum, item) => sum + (item.manifest?.size ?? 0), 0);
+  const clearTakeControls = () => { setTweak(""); setFeedback(undefined); setImage(undefined); };
+  const returnToBoard = () => { setSelection(undefined); setSubject(undefined); clearTakeControls(); };
+  const selectTake = (index: number) => {
+    if (pending?.action === "prune") return;
+    const next = switchTake(takes, index, liveViewport.current);
+    if (!next || next.key === selected) return;
+    clearTakeControls();
+    setSelection(next);
+  };
+  const openSubject = (card: Pick<SubjectCard, "title" | "takes">, item: MediaAsset) => {
+    if (pending?.action === "prune") return;
+    captureViewport(undefined);
+    clearTakeControls();
+    setSubject({ title: card.title, keys: card.takes.map(assetKey) });
+    setSelection({ key: assetKey(item) });
+  };
+  const stageOpen = Boolean(asset);
+  useLayoutEffect(() => {
+    if (stageOpen) stageHeading.current?.focus();
+  }, [stageOpen, subject]);
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing || document.querySelector(".modal-back, [role='dialog'], :popover-open")) return;
+      if (e.defaultPrevented || e.isComposing || e.altKey || e.metaKey || e.ctrlKey
+        || document.querySelector(".modal-back, [role='dialog'], :popover-open")) return;
+      if (e.target instanceof Element && e.target.closest("input, textarea, select, [contenteditable]")) return;
+      if (e.key === "Escape") {
+        e.preventDefault();
+        if (selected) {
+          if (pending?.action !== "prune") returnToBoard();
+        } else onClose();
+        return;
+      }
+      if (!selected) return;
+      const index = takes.findIndex((item) => assetKey(item) === selected);
+      const step = e.key === "ArrowLeft" ? -1 : e.key === "ArrowRight" ? 1 : 0;
+      const next = /^[1-9]$/.test(e.key) ? Number(e.key) - 1 : step ? index + step : -1;
+      if (next < 0 || next >= takes.length) return;
       e.preventDefault();
-      if (selected) returnToBoard();
-      else onClose();
+      selectTake(next);
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [onClose, selected]);
-  const selectAsset = (item: MediaAsset) => {
-    if (selected === assetKey(item)) return;
-    setImage(undefined);
-    setSelected(assetKey(item));
+  });
+  const applyChange = (items: BoardAsset[], change: BoardChange) => setChanges((current) => {
+    const next = new Map(current);
+    for (const item of items) {
+      const key = assetKey(item);
+      next.set(key, { ...next.get(key), ...change });
+    }
+    return next;
+  });
+  const mutateStage = async (action: BoardAction, items: BoardAsset[]) => {
+    if (!cwd || pending || DEMO) return;
+    setPending({ action, key: assetKey(items[0]) });
+    setFeedback(undefined);
+    try {
+      const { change, result } = await mutateBoardAssets(cwd, action, items);
+      applyChange(items, change);
+      const message = action === "prune" ? "Reclaimed " + formatFileSize(result.reclaimedBytes) + "."
+        : action === "status" ? "Marked Good." : change.pinned ? "Pinned." : "Unpinned.";
+      setFeedback({ message });
+    } catch (error) {
+      setFeedback({ message: error instanceof Error ? error.message : "Could not update this asset.", error: true });
+    } finally {
+      setPending(undefined);
+    }
+  };
+  const sendNewTake = async () => {
+    if (!asset || !subject || !artAgent || sendingTake || DEMO) return;
+    setSendingTake(true);
+    setFeedback(undefined);
+    try {
+      await sendMessage(artAgent.id, assembleNewTakeBrief(subject.title, asset, tweak));
+      setTweak("");
+      setFeedback({ message: "New take requested from " + (artAgent.title || artAgent.id) + "." });
+    } catch (error) {
+      setFeedback({ message: error instanceof Error ? error.message : "Could not send the brief.", error: true });
+    } finally {
+      setSendingTake(false);
+    }
   };
   const { annotations, selectedId } = annotationsByPath.get(selected) ?? emptyAnnotations;
   const updateAnnotations = (update: (state: AssetAnnotations) => AssetAnnotations) => {
@@ -716,7 +815,7 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
 
   return (
     <main className="dr-root">
-      <header className="dr-header">
+      {!stageOpen && <header className="dr-header">
         <button type="button" aria-label="Back" onClick={() => onClose()}>← Back</button>
         <h1>{name}</h1>
         <ProjectTabs projectId={projectId} name={name} active="darkroom" storybookPresent={storybookPresent} />
@@ -726,60 +825,97 @@ export function DarkroomView({ projectId, name, onClose, needsYou = 0, onNeedsYo
             {needsYou} need{needsYou === 1 ? "s" : ""} you
           </button>
         )}
-      </header>
-      <ArtBoard projectId={projectId} cwd={cwd} assets={assets} verdicts={verdicts} tab={tab} onTab={setTab}
-        hidden={!!asset} onOpen={selectAsset} planned={planned} artAgent={artAgent}
+      </header>}
+      <ArtBoard projectId={projectId} cwd={cwd} assets={boardAssets} verdicts={verdicts} tab={tab} onTab={setTab}
+        hidden={stageOpen} onOpen={openSubject} planned={planned} artAgent={artAgent}
         loading={!index || !generatedIndex || (cleanupOpen && !noise)}
         truncated={index?.truncated || generatedIndex?.truncated || (cleanupOpen && (noise?.project.truncated || noise?.generated.truncated))}
         error={error || generatedError || (cleanupOpen && noiseError) || (tab === "Missing" && slotError) || ""}
         retry={error ? () => { setError(""); setLoadAttempt(loadAttempt + 1); }
           : generatedError ? () => { setGeneratedError(""); setGeneratedLoadAttempt(generatedLoadAttempt + 1); }
           : cleanupOpen && noiseError ? () => { setNoiseError(""); setNoiseAttempt(noiseAttempt + 1); } : undefined}
-        onChange={(items, change) => setChanges((current) => {
-          const next = new Map(current);
-          for (const item of items) {
-            const key = assetKey(item);
-            next.set(key, { ...next.get(key), ...change });
-          }
-          return next;
-        })} />
-      {asset && index && <div className="dr-layout">
-        <section className="dr-preview" aria-label="Media preview">
-          <div className="dr-toolbar"><button type="button" onClick={returnToBoard}>← Board</button></div>
-          <AssetPreview key={selected} cwd={index.cwd} asset={asset}
-            promotedAsset={resolvePromotedAsset(projectAssets, index.cwd, asset.manifest?.promotedTo)} onPromoted={selectAsset}
-            annotations={annotations} selectedId={selectedId} onSelect={selectAnnotation} onAdd={addAnnotation} onImageLoad={setImage}
-            overlay={stageOverlay && ((image, transform) => stageOverlay(asset, image, transform))} />
-        </section>
-        {(asset?.kind === "image" || footer != null) && <aside className="dr-inspector" aria-label="Annotations">
-          <h2>Annotations</h2>
-          <div className="dr-annotation-list" key={selected}>
-            {!annotations.length && <p>Use Box or Pin on the image to add an annotation.</p>}
-            {annotations.map((annotation) => {
-              const label = annotationLabel(annotation);
-              return <article className="dr-annotation-card" key={annotation.id} data-selected={annotation.id === selectedId}>
-                <div className="dr-annotation-heading">
-                  <button aria-pressed={annotation.id === selectedId} onClick={() => selectAnnotation(annotation.id)}>{label}</button>
-                  <button aria-label={`Delete ${label}`} onClick={() => updateAnnotations((state) => ({
-                    ...state, annotations: state.annotations.filter(({ id }) => id !== annotation.id),
-                    selectedId: state.selectedId === annotation.id ? undefined : state.selectedId,
-                  }))}>Delete</button>
-                </div>
-                <CropThumbnail image={image} annotation={annotation} />
-                <textarea aria-label={`Fix note for ${label}`} placeholder="Fix note…" value={annotation.note}
-                  onFocus={() => selectAnnotation(annotation.id)}
-                  onChange={(e) => {
-                    const note = e.target.value;
-                    updateAnnotations((state) => ({
-                      ...state, annotations: state.annotations.map((item) => item.id === annotation.id ? { ...item, note } : item),
-                    }));
-                  }} />
-              </article>;
-            })}
+        onChange={applyChange} />
+      {asset && index && subject && <>
+        <header className="dr-stage-header">
+          <div className="dr-stage-navigation">
+            <button ref={stageHeading} type="button" disabled={pending?.action === "prune"} onClick={returnToBoard}>← Board</button>
+            <h1>{subject.title}</h1>
+            <div className="dr-take-strip" role="group" aria-label="Takes">
+              {takes.map((take, i) => {
+                const key = assetKey(take);
+                const verdict = pending?.action === "status" && pending.key === key ? "PASS" : takeVerdict(take, verdicts);
+                return <button key={key} type="button" aria-pressed={selected === key} aria-description={verdict}
+                  disabled={pending?.action === "prune"} aria-keyshortcuts={i < 9 ? String(i + 1) : undefined}
+                  title={take.path + " · " + verdict} onClick={() => selectTake(i)}>
+                  {i < 9 && <kbd>{i + 1}</kbd>}
+                  {takeLabel(take, i)}
+                  <span className="dr-take-dot" aria-hidden="true" data-verdict={verdict} />
+                </button>;
+              })}
+            </div>
           </div>
-          <footer className="dr-inspector-footer">{footer}</footer>
-        </aside>}
-      </div>}
+          <div className="dr-toolbar dr-stage-triage" role="group" aria-label="Take triage">
+            {!asset.manifest?.pruned && asset.manifest?.source !== "repo-scratch" &&
+              <button type="button" disabled={!!pending || DEMO}
+                onClick={() => void mutateStage("status", [asset])}>✓ Good</button>}
+            {!asset.manifest?.pruned && asset.manifest?.source === "generated" &&
+              <button type="button" disabled={!!pending || DEMO} aria-pressed={!!asset.manifest.pinned}
+                onClick={() => void mutateStage("pin", [asset])}>★ Pin</button>}
+            <button type="button" disabled={!footer} onClick={() =>
+              dispatchFooter.current?.querySelector<HTMLElement>("select, button")?.focus()}>✎ Send Fixes</button>
+            <form className="dr-take-reroll" onSubmit={(e) => { e.preventDefault(); void sendNewTake(); }}>
+              <button type="submit" disabled={!artAgent || sendingTake || DEMO}
+                title={!artAgent ? "No live Art Agent in this project" : undefined}>↻ New Take</button>
+              <input aria-label="Optional take tweak" placeholder="Optional tweak…" value={tweak} maxLength={500}
+                disabled={!artAgent || sendingTake || DEMO} onChange={(e) => setTweak(e.target.value)} />
+            </form>
+            {!!pruneOthers.length && <button type="button" disabled={!!pending || DEMO}
+              onClick={() => void mutateStage("prune", pruneOthers)}>
+              Prune Other {pruneOthers.length} {pruneOthers.length === 1 ? "Take" : "Takes"} ({formatFileSize(pruneBytes)})
+            </button>}
+            {feedback && <span role={feedback.error ? "alert" : "status"}>{feedback.message}</span>}
+          </div>
+        </header>
+        <div className="dr-layout">
+          <section className="dr-preview" aria-label="Media preview">
+            <AssetPreview key={selected} cwd={index.cwd} asset={asset} initialViewport={selection?.viewport}
+              onViewport={captureViewport}
+              promotedAsset={resolvePromotedAsset(projectAssets, index.cwd, asset.manifest?.promotedTo)}
+              onPromoted={(item) => openSubject(buildSubjects(projectAssets, verdicts)
+                .find((card) => card.takes.some((take) => assetKey(take) === assetKey(item))) ?? { title: item.name, takes: [item] }, item)}
+              annotations={annotations} selectedId={selectedId} onSelect={selectAnnotation} onAdd={addAnnotation} onImageLoad={setImage}
+              overlay={stageOverlay && ((image, transform) => stageOverlay(asset, image, transform))} />
+          </section>
+          {(asset?.kind === "image" || footer != null) && <aside className="dr-inspector" aria-label="Annotations">
+            <h2>Annotations</h2>
+            <div className="dr-annotation-list" key={selected}>
+              {!annotations.length && <p>Use Box or Pin on the image to add an annotation.</p>}
+              {annotations.map((annotation) => {
+                const label = annotationLabel(annotation);
+                return <article className="dr-annotation-card" key={annotation.id} data-selected={annotation.id === selectedId}>
+                  <div className="dr-annotation-heading">
+                    <button aria-pressed={annotation.id === selectedId} onClick={() => selectAnnotation(annotation.id)}>{label}</button>
+                    <button aria-label={`Delete ${label}`} onClick={() => updateAnnotations((state) => ({
+                      ...state, annotations: state.annotations.filter(({ id }) => id !== annotation.id),
+                      selectedId: state.selectedId === annotation.id ? undefined : state.selectedId,
+                    }))}>Delete</button>
+                  </div>
+                  <CropThumbnail image={image} annotation={annotation} />
+                  <textarea aria-label={`Fix note for ${label}`} placeholder="Fix note…" value={annotation.note}
+                    onFocus={() => selectAnnotation(annotation.id)}
+                    onChange={(e) => {
+                      const note = e.target.value;
+                      updateAnnotations((state) => ({
+                        ...state, annotations: state.annotations.map((item) => item.id === annotation.id ? { ...item, note } : item),
+                      }));
+                    }} />
+                </article>;
+              })}
+            </div>
+            <footer ref={dispatchFooter} className="dr-inspector-footer">{footer}</footer>
+          </aside>}
+        </div>
+      </>}
     </main>
   );
 }

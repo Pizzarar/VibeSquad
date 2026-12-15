@@ -325,3 +325,79 @@ html:root .dr-root .dr-board-triage button[aria-pressed="true"] {
   border-color: var(--dr-active);
   background: var(--dr-control);
 }
+
+.dr-stage-header {
+  flex: none;
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--dr-line);
+  background: var(--dr-panel);
+}
+.dr-stage-navigation, .dr-take-strip, .dr-take-reroll {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.dr-stage-navigation > button { flex: none; }
+.dr-stage-navigation h1 {
+  margin: 0 4px;
+  font-size: 15px;
+  max-width: 24vw;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dr-take-strip, .dr-stage-triage { overflow-x: auto; }
+.dr-stage-triage { flex-wrap: nowrap; white-space: nowrap; }
+.dr-stage-triage > * { flex: none; }
+.dr-stage-triage [role="status"] { color: var(--dr-active); }
+html:root .dr-root .dr-stage-header :is(button, input) {
+  background: var(--dr-panel);
+  color: var(--dr-ink);
+  border: 1px solid var(--dr-line);
+}
+html:root .dr-root .dr-stage-header button:is(:hover, :focus-visible, [aria-pressed="true"]) {
+  border-color: var(--dr-active);
+}
+html:root .dr-root .dr-stage-header button[aria-pressed="true"] {
+  color: var(--dr-active);
+  background: var(--dr-control);
+}
+html:root .dr-root .dr-take-strip button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+.dr-take-strip kbd { color: var(--dr-muted); font-size: 11px; }
+.dr-take-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--dr-muted);
+}
+.dr-take-dot[data-verdict="PASS"] { background: var(--dr-active); }
+.dr-take-dot[data-verdict="NEEDS_REVIEW"] { background: var(--dr-review, #ffce73); }
+.dr-take-dot[data-verdict="REJECTED"] { background: var(--dr-reject, #ff9b9b); }
+.dr-take-reroll input { width: 132px; }
+.dr-preview > .dr-manifest { flex: 0 0 22px; flex-wrap: nowrap; }
+html:root[data-vibe="boring"][data-theme="light"] .dr-root :is(.dr-stage-header, .dr-layout) {
+  --dr-bg: #eeeaf6;
+  --dr-panel: #faf8ff;
+  --dr-control: #e8ddf8;
+  --dr-line: #a99bbd;
+  --dr-ink: #241934;
+  --dr-muted: #5b4b71;
+  --dr-active: #006a68;
+  --dr-review: #986100;
+  --dr-reject: #b32337;
+  background: var(--dr-bg);
+  color: var(--dr-ink);
+}
+html:root[data-vibe="boring"][data-theme="light"] .dr-root .dr-layout .dr-inspector-footer [role="alert"] {
+  color: var(--dr-reject);
+}

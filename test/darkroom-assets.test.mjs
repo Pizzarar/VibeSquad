@@ -294,6 +294,11 @@ test("atomic generated edits preserve unknown fields, prune counts unique bytes 
     assert.notEqual(statSync(file).ino, ino);
     Object.assign(entry, fields);
     assert.deepEqual(json(file), data);
+    if (fields.pinned === true) {
+      assert.equal((await post("prune", { items: [other, take] })).status, 400);
+      assert.ok(existsSync(target) && existsSync(draft));
+      assert.deepEqual(json(file), data);
+    }
     const item = (await index()).items.find((item) => item.path === take.path);
     for (const [key, value] of Object.entries(fields)) assert.equal(item[key], value);
   }

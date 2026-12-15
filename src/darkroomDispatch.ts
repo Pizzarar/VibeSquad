@@ -1,4 +1,5 @@
 import { ART_DUET, ART_PAINTERS, isLiveDuetMember } from "../server/art-duet.mjs";
+import type { MediaAsset } from "./darkroomLogic";
 import type { PaseoAgent } from "./agentTypes";
 import type { buildDarkroomExportPayload } from "./darkroomAnnotate";
 
@@ -72,5 +73,16 @@ export function assembleMissingSlotBrief(slot: { title: string; kind?: string; b
     slot.kind && "Kind: " + slot.kind,
     slot.unit && "Unit: " + slot.unit,
     slot.brief,
+  ].filter(Boolean).join("\n");
+}
+
+export function assembleNewTakeBrief(title: string, asset: MediaAsset, tweak: string) {
+  return [
+    "Generate a new take for this Darkroom subject. Keep the reference take intact.",
+    "Subject: " + title,
+    "Reference take: " + asset.path,
+    "Source: " + (asset.manifest?.source ?? "project"),
+    asset.manifest && "Take metadata: " + JSON.stringify(asset.manifest),
+    tweak.trim() && "Tweak: " + tweak.trim(),
   ].filter(Boolean).join("\n");
 }

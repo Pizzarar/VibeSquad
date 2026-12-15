@@ -367,6 +367,7 @@ function pruneAssets(home, { project, items }) {
     if (!units.has(dir)) units.set(dir, { root, manifest: manifestFor(root, dir, budget) });
     const record = units.get(dir);
     const entry = record.manifest?.entries.get(file.join("/"));
+    requireValid(entry?.pinned !== true);
     if (entry && entry.pruned !== true) {
       entry.pruned = true;
       record.changed = true;

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   addMissingSlot, assetStatus, buildSubjects, filterSubjects, loadMissingSlots, mergeMissingSlots, parseMissingSlots,
-  removeMissingSlot, saveMissingSlots, subjectTitle, unresolvedSlots,
+  otherPrunableTakes, removeMissingSlot, saveMissingSlots, subjectTitle, switchTake, takeLabel, unresolvedSlots,
 } from "../src/darkroomBoard.ts";
 import { assetKey, indexGeneratedMedia, indexMedia } from "../src/darkroomLogic.ts";
 
@@ -90,4 +90,38 @@ test("merges optional plans and project-local slots, and resolves only matching 
   assert.deepEqual(unresolvedSlots(merged, buildSubjects(candidates, { [assetKey(candidates[0])]: "PASS" })), [extras]);
   storage.setItem("vs.darkroom.slots:a", "{");
   assert.deepEqual(loadMissingSlots("a", storage), []);
+});
+
+test("take labels derive from explicit labels, providers, models, rounds and paths", () => {
+  const cases = [
+    [generated("boss.png", { provider: "google-gemini" }), "Gemini"],
+    [generated("boss.png", { provider: "openai", model: "gpt-5-codex" }), "Codex"],
+    [generated("boss.png", { takeLabel: " duet ", provider: "gemini" }), "Duet"],
+    [generated("boss.png", { promotedTo: "art/boss.png" }), "Canon"],
+    [generated("boss.png", { round: 4 }), "r4"],
+    [project("art/canon/boss.png"), "Canon"],
+    [project("art/AI_claude_2026-12-14_Boss_v2.png"), "Claude"],
+    [project("art/boss_r7.png"), "r7"],
+  ];
+  for (const [asset, label] of cases) assert.equal(takeLabel(asset, 0), label);
+});
+
+test("cutting between takes keeps the exact displayed viewport", () => {
+  const takes = [generated("boss_r1.png"), generated("boss_r2.png")];
+  const camera = { scale: 1.637, x: -217.44, y: 19.2 };
+  const next = switchTake(takes, 1, camera);
+  assert.equal(next.key, assetKey(takes[1]));
+  assert.equal(next.viewport, camera);
+  assert.equal(switchTake(takes, 0, next.viewport).viewport, camera);
+  assert.equal(switchTake(takes, 2, camera), undefined);
+});
+
+test("prune candidates exclude the selected, project, pinned and pruned takes", () => {
+  const selected = generated("boss_r1.png");
+  const losing = generated("boss_r2.png");
+  const scratch = generated("boss_r3.png", { source: "scratch" });
+  const takes = [selected, losing, scratch, project("art/boss_r4.png"),
+    generated("boss_r5.png", { pruned: true }), generated("boss_r6.png", { pinned: true }),
+    generated("boss_r7.png", { source: "repo-scratch" })];
+  assert.deepEqual(otherPrunableTakes(takes, assetKey(selected)), [losing, scratch]);
 });
