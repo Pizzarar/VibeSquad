@@ -17,7 +17,7 @@
       "$ref": "common.schema.json#/definitions/id"
     },
     "trigger": {
-      "$ref": "common.schema.json#/definitions/target"
+      "$ref": "common.schema.json#/definitions/dialogueNodeId"
     },
     "area": {
       "$ref": "common.schema.json#/definitions/id"

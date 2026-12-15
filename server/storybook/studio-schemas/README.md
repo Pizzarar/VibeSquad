@@ -28,13 +28,16 @@ and their original identifiers. Derived caches and indexes live outside
 `studio/`.
 
 Dialogue edges use a local node key or a qualified target like
-`dlg.workshop#start`. Quest triggers refer to dialogue nodes. Quest and
-dialogue conditions use `requires`, quest steps use `completeWhen`, and
-quest outcomes can have their own `requires`. Flag maps accept bare keys
-when the flag name is unique and `namespace.key` for explicit references.
+`dlg.workshop#start`. A dialogue node needs text, a jump target, or both.
+Quest triggers require a qualified dialogue node ID. Quest and dialogue
+conditions use `requires`, quest steps use `completeWhen`, and quest outcomes
+can have their own `requires`. Flag maps accept bare keys when the flag name
+is unique and `namespace.key` for explicit references.
 Flag declarations support `bool`, `int`, and `string` defaults.
 
-The Godot sample and test fixture carry the same story. The
+The Godot sample and test fixture carry the same story. The sample uses
+`godotRoot: ../..` to reach `godot/project.godot`. The test fixture uses
+`godotRoot: ..` for its standalone fixture root. The
 [violation manifest](../../../test/fixtures/story/violations.yaml) identifies
 the planted findings. NAR010 deliberately uses an unsupported version.
 NAR012 uses a derived index, which has no Studio schema. The other planted

@@ -69,10 +69,19 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "text"
-        ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "anyOf": [
+          {
+            "required": [
+              "text"
+            ]
+          },
+          {
+            "required": [
+              "goto"
+            ]
+          }
+        ]
       }
     },
     "deleted": {

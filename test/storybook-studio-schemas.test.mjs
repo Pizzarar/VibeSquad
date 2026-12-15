@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict';
-import { readFileSync, readdirSync } from 'node:fs';
-import { join, relative, sep } from 'node:path';
+import { readFileSync, readdirSync, statSync } from 'node:fs';
+import { join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import Ajv from 'ajv';
-import { parse } from 'yaml';
+import { parse, parseAllDocuments } from 'yaml';
 
 const schemaDir = fileURLToPath(new URL('../server/storybook/studio-schemas/', import.meta.url));
 const fixtureDir = fileURLToPath(new URL('./fixtures/story/', import.meta.url));
@@ -60,8 +60,19 @@ test('Studio fixture copies match and their records validate except for the plan
 
   for (const file of fixtureFiles) {
     const source = readFileSync(join(fixtureDir, file), 'utf8');
-    assert.equal(readFileSync(join(sampleDir, file), 'utf8'), source, file);
+    const sampleSource = readFileSync(join(sampleDir, file), 'utf8');
     const record = parse(source);
+    if (file === 'studio/studio.yaml') {
+      const sample = parse(sampleSource);
+      assert.equal(validateWith('studio', sample), null);
+      assert.equal(resolve(fixtureDir, 'studio', record.godotRoot), resolve(fixtureDir));
+      const godotRoot = resolve(sampleDir, 'studio', sample.godotRoot);
+      assert.equal(godotRoot, resolve(sampleDir, '..'));
+      assert.ok(statSync(join(godotRoot, 'project.godot')).isFile());
+      assert.deepEqual({ ...sample, godotRoot: record.godotRoot }, record);
+    } else {
+      assert.equal(sampleSource, source, file);
+    }
     if (file === 'studio/.gdignore') {
       assert.equal(source, '');
       continue;
@@ -100,5 +111,32 @@ test('each starter is a valid entity-type declaration with a compilable schema',
       assert.equal(file, record.type + '.yaml');
       ajv.compile(record.schema);
     }
+  }
+});
+
+test('the four PLAN_V1 source examples validate against their schemas', () => {
+  const documents = parseAllDocuments(readFileSync(join(fixtureDir, 'plan-v1-examples.yaml'), 'utf8'));
+  const schemaNames = ['entity', 'quest', 'dialogue', 'flags'];
+  assert.equal(documents.length, schemaNames.length);
+  for (const [index, schemaName] of schemaNames.entries()) {
+    assert.deepEqual(documents[index].errors, [], schemaName);
+    assert.equal(validateWith(schemaName, documents[index].toJS()), null, schemaName);
+  }
+});
+
+test('dialogue nodes require text or a valid goto target', () => {
+  const dialogue = { schemaVersion: 1, id: 'dlg.test', start: 'entry' };
+  for (const entry of [{}, { speaker: 'npc.bob' }, { goto: 'dlg.missing_node_key' }]) {
+    const errors = validateWith('dialogue', { ...dialogue, nodes: { entry } });
+    assert.ok(errors?.some(({ instancePath }) => instancePath.startsWith('/nodes/entry')), JSON.stringify(entry));
+  }
+});
+
+test('quest triggers require a qualified dialogue node ID', () => {
+  const quest = { schemaVersion: 1, id: 'quest.test', title: 'Test', steps: [], outcomes: [] };
+  assert.equal(validateWith('quest', { ...quest, trigger: 'dlg.arrival#greet' }), null);
+  for (const trigger of ['greet', 'dlg.arrival']) {
+    const errors = validateWith('quest', { ...quest, trigger });
+    assert.ok(errors?.some(({ instancePath }) => instancePath === '/trigger'), trigger);
   }
 });
