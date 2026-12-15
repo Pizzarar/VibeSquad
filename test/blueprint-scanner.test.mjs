@@ -64,6 +64,14 @@ test("React finds screens, static navigation, systems, unwired controls and dupl
   assert.throws(() => validateGraph({ ...graph, summary: {} }), /summary/);
 });
 
+test("React treats named fragments as destinations and an empty fragment as a placeholder", (t) => {
+  const { root, put } = fixture(t);
+  put("App.tsx", 'export const App = () => <><a href="#details">Details</a><a href="#">Placeholder</a><section id="details" /></>;');
+  const graph = scanBlueprint(root);
+  assert.equal(graph.nodes.find(({ label }) => label === "Details")?.status, "ok");
+  assert.deepEqual(graph.issues.filter(({ kind }) => kind === "unwired-control").map(({ label }) => label), ["Placeholder"]);
+});
+
 test("React resolves nested JSX and object route paths and entry renders", (t) => {
   const { root, put } = fixture(t);
   put("src/main.tsx", 'import { Shell } from "./Shell"; render(<Shell />);');
@@ -127,6 +135,47 @@ test("Godot reads scenes, attached scripts, connections, instantiation, UID entr
   assert.deepEqual(graph.edges.filter(({ kind }) => kind === "signal").map(({ line }) => line).sort((a, b) => a - b), [5, 6, 11]);
   assert.ok(graph.edges.some(({ line, label }) => line === 7 && label === "instantiate"));
   assert.deepEqual(scanBlueprint(root, { refresh: true, now: 100 }), graph);
+});
+
+test("Godot suppresses unwired findings when truncation skips a connecting script", (t) => {
+  const { root, put } = fixture(t);
+  put("a.tscn", [
+    '[gd_scene format=3]',
+    '[ext_resource type="Script" path="res://z.gd" id="1"]',
+    '[node name="Main" type="Control"]',
+    'script = ExtResource("1")',
+    '[node name="Buy" type="Button" parent="."]',
+  ].join("\n"));
+  put("z.gd", "extends Control\nfunc _ready():\n    $Buy.pressed.connect(_buy)\nfunc _buy():\n    pass");
+  const truncated = scanBlueprint(root, { maxFiles: 1 });
+  assert.equal(truncated.truncated, true);
+  assert.ok(truncated.nodes.some(({ label }) => label === "Buy"));
+  assert.ok(truncated.nodes.every(({ file }) => file !== "z.gd"));
+  assert.deepEqual(truncated.issues, []);
+  assert.ok(scanBlueprint(root).edges.some(({ kind, label }) => kind === "signal" && label === "pressed → _buy"));
+});
+
+test("Godot reports missing scene and script handlers without adding signal edges", (t) => {
+  const { root, put } = fixture(t);
+  put("Main.tscn", [
+    '[gd_scene format=3]',
+    '[ext_resource type="Script" path="res://Main.gd" id="1"]',
+    '[node name="Main" type="Control"]',
+    'script = ExtResource("1")',
+    '[node name="Static" type="Button" parent="."]',
+    '[node name="ViaScript" type="Button" parent="."]',
+    '[node name="Close" type="Button" parent="."]',
+    '[connection signal="pressed" from="Static" to="." method="_missing"]',
+    '[connection signal="pressed" from="Close" to="." method="hide"]',
+  ].join("\n"));
+  put("Main.gd", 'extends Control\nfunc _ready():\n    $ViaScript.pressed.connect(Callable(self, "_missing"))');
+  const graph = scanBlueprint(root);
+  const unwired = graph.issues.filter(({ kind }) => kind === "unwired-control");
+  assert.deepEqual(unwired.map(({ label, message }) => [label, message]), [
+    ["Static", 'Missing handler "_missing"'],
+    ["ViaScript", 'Missing handler "_missing"'],
+  ]);
+  assert.deepEqual(graph.edges.filter(({ kind }) => kind === "signal").map(({ label }) => label), ["pressed → hide"]);
 });
 
 test("walk limits and cache options preserve bounded results and support refresh and expiration", (t) => {

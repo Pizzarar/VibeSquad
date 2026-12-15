@@ -100,14 +100,14 @@ export function adapterGraph(adapter, truncated) {
     edges.set(id, { id, from: from.id, to: to.id, kind, file, line, ...(label && { label }) });
     incoming.add(to.id);
   }
-  function issue(item, kind, related = []) {
+  function issue(item, kind, related = [], messageOverride) {
     if (truncated && kind === "dead-screen") return;
     const [status, severity, message, suggestedAction] = diagnostics[kind];
     if (item.status !== "duplicate") item.status = status;
     const id = JSON.stringify([kind, item.id]);
     const relatedNodeIds = [...new Set([...(issues.get(id)?.relatedNodeIds ?? []), ...related.map(({ id }) => id)])].sort();
     issues.set(id, {
-      id, kind, severity, nodeId: item.id, label: item.label, message,
+      id, kind, severity, nodeId: item.id, label: item.label, message: messageOverride ?? message,
       file: item.file, line: item.line, suggestedAction,
       ...(relatedNodeIds.length && { relatedNodeIds }),
     });

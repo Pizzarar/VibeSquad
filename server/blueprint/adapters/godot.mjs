@@ -8,6 +8,7 @@ const nameOf = (file) => posix.basename(file, posix.extname(file));
 const attributes = /([\w/]+)\s*=\s*(?:"((?:[^"\\]|\\.)*)"|([^\s]+))/g;
 const buttonTypes = new Set(["Button", "BaseButton", "TextureButton", "LinkButton", "CheckButton", "CheckBox", "OptionButton", "MenuButton"]);
 const controlSignals = new Set(["pressed", "button_down", "button_up", "toggled", "item_selected"]);
+const builtInHandlers = new Set(["queue_free", "show", "hide", "grab_focus"]);
 const at = (map, key, value) => {
   if (!map.has(key)) map.set(key, []);
   map.get(key).push(value);
@@ -114,9 +115,15 @@ function scriptData(source) {
   for (const match of body.matchAll(connect)) {
     if (!code[match.index]?.trim()) continue;
     const [, target, direct, legacy, callable, method] = match;
-    connections.push({ target: nodeVars.get(target) ?? target, signal: direct ?? legacy, method: callable ?? method, line: lineAt(match.index) });
+    const afterMethod = body.slice(match.index + match[0].length);
+    const namedHandler = Boolean(callable) || /^\s*(?:[,)]|\.bindv?\s*\()/.test(afterMethod);
+    connections.push({
+      target: nodeVars.get(target) ?? target, signal: direct ?? legacy, method: callable ?? method,
+      line: lineAt(match.index), namedHandler,
+    });
   }
-  return { transitions, connections };
+  const methods = new Set(Array.from(code.matchAll(/^(?:static[ \t]+)?func[ \t]+(\w+)[ \t]*\(/gm), ([, name]) => name));
+  return { transitions, connections, methods };
 }
 
 function receiverPath(receiver, attached, nodes) {
@@ -148,7 +155,16 @@ export function scanGodot(files, truncated) {
   };
   const allControls = [];
   const wired = new Set();
+  const missingHandlers = new Map();
   const autoloads = [];
+  function wire(button, script, fallback, file, { method, signal, line, namedHandler = true }) {
+    if (namedHandler && script && !script.methods.has(method) && !builtInHandlers.has(method)) {
+      missingHandlers.set(button.id, method);
+      return;
+    }
+    wired.add(button.id);
+    graph.edge(button, script?.node ?? fallback, "signal", file, line, signal + " → " + method);
+  }
   for (const [file, source] of files) {
     if (file.endsWith(".tscn")) {
       const scene = sceneData(source);
@@ -189,28 +205,32 @@ export function scanGodot(files, truncated) {
     for (const { from, to, method, signal, line } of connections) {
       const button = controls.get(from);
       if (!button || !controlSignals.has(signal) || !method) continue;
-      wired.add(button.id);
       const script = scripts.get(resolvePath(file, resources.get(nodes.get(to)?.script)));
-      graph.edge(button, script?.node ?? scene.node, "signal", file, line, signal + " → " + method);
+      wire(button, script, scene.node, file, { method, signal, line });
     }
   }
-  for (const [file, { node, transitions, connections }] of scripts) {
+  for (const [file, script] of scripts) {
+    const { node, transitions, connections } = script;
     for (const { path, line, label } of transitions) {
       const target = scenes.get(resolvePath(file, path));
       graph.edge(node, target?.node, "scene", file, line, label);
     }
     for (const { scene, path } of attachments.get(file) ?? []) {
-      for (const { target, signal, method, line } of connections) {
+      for (const connection of connections) {
+        const { target, method } = connection;
         if (method === "null" || method === "undefined") continue;
         const button = scene.controls.get(receiverPath(target, path, scene.nodes));
         if (!button) continue;
-        wired.add(button.id);
-        graph.edge(button, node, "signal", file, line, signal + " → " + method);
+        wire(button, script, scene.node, file, connection);
       }
     }
   }
-  for (const button of allControls) {
-    if (!wired.has(button.id)) graph.issue(button, "unwired-control");
+  if (!truncated) {
+    for (const button of allControls) {
+      if (wired.has(button.id)) continue;
+      const missing = missingHandlers.get(button.id);
+      graph.issue(button, "unwired-control", [], missing && `Missing handler "${missing}"`);
+    }
   }
   graph.duplicates([...scenes.values()].map(({ node }) => node), ({ label }) => label.toLowerCase());
   graph.duplicates(autoloads, ({ file, label }) => JSON.stringify([projectRoot(file), label]));

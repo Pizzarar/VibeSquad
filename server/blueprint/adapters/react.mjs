@@ -214,7 +214,7 @@ function routePath({ attrs, parent }) {
 }
 const jsxControl = (tag, attrs) => ["button", "a", "Link", "NavLink", "Tab", "MenuItem"].includes(tag) ||
   ["button", "tab", "menuitem"].includes(attr(attrs, "role")) || /(?:Button|MenuItem|TabTrigger)$/.test(tag);
-const placeholder = (value) => !value || /^(?:#|javascript:\s*void)/i.test(value);
+const placeholder = (value) => !value || value === "#" || /^javascript:\s*void/i.test(value);
 
 function activeHandler(value, module) {
   if (!value?.length) return false;
