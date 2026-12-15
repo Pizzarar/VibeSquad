@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { fileFindings, staleUsageReviewFindings, transcriptFindings, newModelFindings, AUDIT_SOURCE } from '../scripts/audit-perfection.mjs';
 import { readInboxCards, addInboxCards } from '../server/inbox.mjs';
 
@@ -12,6 +13,32 @@ const tmpDirs = [];
 const tmp = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), 'vs-audit-')); tmpDirs.push(d); return d; };
 after(() => { for (const d of tmpDirs) { try { fs.rmSync(d, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 }); } catch {} } });
 const f = (key, extra = {}) => ({ key, text: `Panel ${key} opens expanded.`, evidence: `src/X.tsx:10 ${key}`, ...extra });
+
+const auditCli = fileURLToPath(new URL('../scripts/audit-perfection.mjs', import.meta.url));
+
+test('W1 daily section stays compact and renders an empty home without transcripts or labels', () => {
+  const home = tmp();
+  const run = (...flags) => execFileSync(process.execPath, [auditCli, '--since', '2026-12-01', ...flags], {
+    env: { ...process.env, VIBESQUAD_HOME: home }, encoding: 'utf8',
+  });
+  const lines = run().trimEnd().split('\n');
+  assert.ok(lines.length <= 8);
+  assert.equal(lines[0], 'W1 Scorecard (unit: plan (proxy), since 2026-12-01)');
+  assert.equal(lines[1], 'Cohort 0 | Done PASS 0 (n/a) | Pushed 0 (n/a) | Unfinished 0');
+  assert.match(lines.join('\n'), /Attributed 0\/0 .* Haiku-labeled 0\/0 \(n\/a\)/);
+  assert.match(lines.at(-1), /Actual \$: unset$/);
+  assert.deepEqual(JSON.parse(run('--json')).w1, lines);
+});
+
+test('W1 daily section reports unavailable data when transcript storage is unreadable as a directory', () => {
+  const home = tmp();
+  fs.mkdirSync(path.join(home, 'runner'));
+  fs.writeFileSync(path.join(home, 'runner', 'agents'), '');
+  const output = execFileSync(process.execPath, [auditCli, '--since', '2026-12-01'], {
+    env: { ...process.env, VIBESQUAD_HOME: home }, encoding: 'utf8',
+  });
+  assert.equal(output.trimEnd(), 'W1 Scorecard (unit: plan (proxy), since 2026-12-01)\nW1 data unavailable');
+});
 
 test('files with source audit:perfection, lane perfection, and a second run files nothing', () => {
   const baseHome = tmp();

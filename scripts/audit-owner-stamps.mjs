@@ -38,8 +38,146 @@ export function classify(text) {
   for (const [bucket, pats] of BUCKET_PATTERNS) if (pats.some((p) => p.test(n))) return bucket;
   return 'other';
 }
+
+// First match wins. Clarification cues are anchored to the start of the input.
+export const COMMS_PATTERNS = [
+  ['misunderstood', 'correction', /^(?:(?:no|actually)[,.! -]+)?(?:i (?:said|meant)|i asked for .+?,? but\b|that(?:'s| is) not what i|not the .+? fix[.!] do this instead|wrong (?:one|file|branch|thing)|you (?:misunderstood|picked the wrong one))\b/],
+  ['reversal', 'undo', /^(?:undo (?:it|that|this|the last change)|roll (?:it|that|this) back)\b/],
+  ['reversal', 'change-plan', /^(?:(?:no[,.! -]+)?actually|change of plan|no[,.! -]+wait|scratch that|never ?mind|on second thought|stop (?:work|.+? on these)|hold .+? for .+? to)\b/],
+  ['presentation', 'clarify', /^(?:huh|what (?:do you mean|does (?:that|this|it) mean)|what(?:'s| is) (?:this|that)$|i (?:don't|do not) (?:get|understand|follow)(?: it| this| that)?|i'm confused|(?:can|could) you clarify|please clarify|clarify (?:this|that|it))\b/],
+  ['presentation', 'reformat', /^(?:(?:pls |please )?(?:too long|plain (?:words|english)|shorter|tldr|(?:a )?table (?:pls|please)|(?:in|use) plain (?:words|english))|(?:can|could) you (?:make (?:it|that) shorter|(?:put|show) (?:it|that|this) in a table)|make (?:it|that|this) shorter)\b/],
+  ['misunderstood', 'correction', /\b(?:isn't (?:quite )?what i (?:wanted|asked|meant|was (?:asking|looking) for)|not what i was (?:asking|looking) for|i (?:specifically|already) (?:said|asked for)|that's what i was (?:asking|trying to say))\b/],
+  ['misunderstood', 'correction', /\bi want to do exactly what i asked\b|^(?:this was (?:supposed|meant) to be|as it is currently i don't think .+? actually)\b/],
+  ['reversal', 'change-plan', /^(?:stop work\b|stop (?:all |the )?work(?:ing)?\b|(?:pause|hold) .+? (?:for now|until)\b|(?:let's |we should )?(?:go|switch) back to\b|(?:stage|park) .+? for now\b)|\bstage for now and keep\b/],
+  ['presentation', 'clarify', /^(?:am i using (?:it )?wrong|(?:so )?what is going on|(?:can|could) you explain (?:that|this|it|why)|what(?:'s| is) that about|i(?:'m| am) (?:[a-z]+ ){0,2}confused|what does .+? (?:mean|need))\b/],
+  ['presentation', 'reformat', /^(?:give me|can (?:i get|you give me)|(?:put|show|write) (?:it|this|that) (?:as|in)) (?:a |one )?(?:short (?:summary|paragraph)|(?:single |brief )?paragraph|table|copyable (?:list|summary))\b|^give me (?:a |the ).{1,30} to copy\b/],
+  ['other', 'status', /^(?:(?:ok(?:ay)?|so)[,.]? )?(?:where (?:are )?we at|where do we stand|what(?:'s| is) (?:the |our )?(?:current )?status|any updates?|is the new one good to go|any more work to be done|what(?:'s| is) (?:needed|left) (?:if anything )?from me)\b/],
+  ['revise', 'tweak', /\b(?:still (?:doesn't|does not|won't) (?:show up|work|load|open)|still (?:getting cut|clipped|missing)|(?:did|does) not (?:pop|come|show) up|(?:it's|is) (?:off from where|not quite there)|can't .{1,45} at all|(?:make|get) it (?:look|feel) (?:more|less) like|(?:but|and) i want it .{1,55} not (?:on|in|as|into)\b)/],
+  ['revise', 'tweak', /\b(?:instead of .{1,55} (?:could|can|should) we|want .{1,35} (?:removed|off|hidden|moved) (?:from|in|on|because)|get the .{1,60} to (?:show|appear) (?:in|on)|(?:with|since) the new .{1,55} we (?:need|should) .{1,55} so we can|keep .{1,40} but i want it)\b/],
+  ['perspective', 'new-angle', /\b(?:(?:a )?better way to (?:do|make|handle|get|use)|could it (?:live|work|go) (?:in|on|with)|can it live (?:in|on|with)|(?:should|could) .{1,50} (?:rather|instead of)|(?:how|why) .{1,55} like this .{1,35} how can we|look at .{1,45} (?:look|check) for .{1,30} we (?:might|can|could))\b/],
+  ['perspective', 'more-options', /\b(?:do we have .{1,70} for me to .{1,45} or|do we have .{1,55} or (?:a|an|another|something)|(?:what|any) other .{1,35} (?:could|might|can) (?:we|i)|(?:what|how) .{1,55} (?:if not|if we don't already))\b/],
+  ['revise', 'tweak', /\b(?:it(?:'s| is) (?:way )?to{1,2} (?:hard|slow|easy|busy|small|big|much|long|short|difficult)|(?:it's|is) just (?:showing|doing|displaying) the .{1,40} (?:but|instead|now)|(?:should|could) .{1,35} feel more like|i want it .{1,45} (?:not on|not in|not as)|(?:off|away) from where i'm (?:trying|clicking)|(?:need|want) a way to .{1,60} not (?:on|in|with) the)\b/],
+  ['revise', 'tweak', /\b(?:it (?:did not|didn't) .{1,35} (?:as expected|when i)|which it did not\b|no .{1,30} even on .{1,45} (?:when|after)|(?:still|just) (?:looks?|look) like .{1,45}(?:instead|doesn't feel|doesn't look)|does(?:n't| not) feel like .{1,40} (?:should|want)|(?:cut|get rid of|stop) .{1,30} so much)\b/],
+  ['perspective', 'new-angle', /\b(?:how (?:were|did) .{1,50} (?:like this|do it|handle it)|(?:can|could) .{1,45} or do i have to|(?:can|could) we get .{1,35} or a .{1,35} that|(?:or rather|what if) we (?:use|try|keep|do|start)|take a pass on .{1,55} (?:like|to see|for ideas)|(?:think|look) .{1,45} from (?:a|another) .{1,25} (?:point of view|angle|perspective)|think of the .{1,45} so .{1,35} can do it)\b/],
+  ['revise', 'tweak', /\b(?:it (?:takes|took) .{1,50} before the .{1,35} (?:comes|loads|shows)|(?:im|i'm) .{1,55} and .{1,20} (?:can't|cannot|don't see) .{1,35} at all|(?:only|just) .{1,35} and i want it|i don't want (?:anything|everything) .{1,40} to be|it (?:keeps?|still) .{1,40} but i want|more so than .{1,30} make it|not (?:working|showing|opening|loading) .{1,45} (?:still|at all|anymore)|(?:isn't|not) (?:exactly|quite) (?:right|there|what i want))\b/],
+  ['perspective', 'new-angle', /\b(?:need a way to|have a way to|can we do .{1,40} or|(?:how|what) would .{1,45} work if|(?:look|take a look) .{1,45} (?:help me find|see if we have)|what .{1,45} could (?:we|it) do (?:with|instead))\b/],
+  ['revise', 'tweak', /\b(?:is still .{1,25} not (?:up|there|working|showing|in)|(?:isn't|is not|not) (?:showing|popping|coming|loading) up|doesn't .{1,25} like it should|it's just .{1,25} (?:when|before) it should|i (?:can't|cannot) (?:even |really )?(?:get|see|use) .{1,45} (?:anywhere|at all|to work)|are still getting (?:cut|lost)|(?:need|want) .{1,45} dashboard so we can see)\b/],
+  ['perspective', 'new-angle', /\b(?:what's a (?:good|better|simpler) way|what's possible (?:with|if)|(?:want|need) to see if we (?:can|could)|think .{1,35} (?:could|would) (?:be better|work better)|(?:can|could) you .{1,30} or do i have to|(?:any|some) .{1,20} ideas .{1,20} (?:for|about|on))\b/],
+  ['revise', 'tweak', /\b(?:(?:it's|this is) .{1,40} too much|i just don't want to .{1,40} now|i don't want .{1,45} (?:using|showing|displaying) .{1,25} so long as|feels? .{1,20} too .{1,40} and .{1,20} too|before the screen (?:loads|comes up|boots up)|after .{1,25} it still doesn't .{1,25})\b/],
+  ['misunderstood', 'correction', /\b(?:isn't .{1,25} what i had in mind|isn't .{1,25} what i (?:wanted|meant|asked for)|no[,.]? that's not the .{1,35} i meant)\b/],
+  ['perspective', 'compare', /\b(?:better at .{1,75} but .{1,50} better at|is .{1,35} better than (?:it|the |our |what)|(?:might|may|it'd|it'll) be better .{1,30} (?:have|keep|put) .{1,35} in one)\b/],
+  ['revise', 'tweak', /\b(?:(?:has to be|must be) going wrong|still .{1,16} not .{1,15} up|(?:a lot|much) better .{1,40} (?:but|way too))\b/],
+  ['perspective', 'new-angle', /\b(?:any way (?:we|you) can|is there (?:some|a) way we (?:can|could)|any other .{1,45} to think about|(?:try|take) .{1,30} and see (?:how|what)|(?:what|how) else (?:if|could|should|can|would)|(?:work|talk) with .{1,45} to think (?:on|about|through))\b/],
+  ['perspective', 'more-options', /\b(?:can we get it or (?:a|another)|(?:other|alternative) .{1,30} (?:could we|we could|could be used)|(?:do|did) we have .{1,60} (?:if not|or could we)|is there a .{1,35} (?:we )?could make)\b/],
+  ['perspective', 'new-angle', /\btry and think beyond\b|^(?:think (?:beyond|outside|of a (?:better|different) way)|how (?:else|could we)|is there (?:a|another) (?:better|different|simpler|easier) way|(?:so )?would it be better|why not)\b/],
+  ['perspective', 'new-angle', /\b(?:how (?:can|could|do) we (?:make|improve|simplify|avoid|prevent|reduce|think)|is there (?:not )?(?:some|a) way to|what can we do (?:to|about)|think (?:about|on) how (?:we|this)|(?:ideas|thoughts) on how|should we .+? or (?:do we|keep|try)|(?:would|could) .+? be (?:a |any )?(?:better|simpler|easier)|do we .+? or (?:do we|should we))\b/],
+  ['perspective', 'new-angle', /^(?:(?:ok|okay|so|well)[,.]? )?(?:how do we (?:get|handle|keep|work|approach)|how (?:can|could|would|should) (?:i|we|you) (?:get|do|work|keep|use|set)|(?:do|can) we have .+? or (?:do|can|could|should)|is there a way|how do you think|what do you think|what other (?:ways|options|ideas)|can (?:i get you to|you) (?:take a look|look at) .+? (?:and|or)|(?:have|get) .+? (?:take a (?:look|pass)|look at it) .+? (?:see|with|or))\b/],
+  ['perspective', 'new-angle', /\b(?:help me (?:find|think|figure out) .+? (?:or|if)|(?:give|get) .+? (?:another|a different|a second) (?:look|take|opinion)|(?:take|do) a (?:fresh |second )?(?:look|pass) .+? (?:what|see if|ideas)|need to think (?:of|on|about) (?:a|how)|(?:think|thinking) about how (?:we|to)|(?:what|how) .{1,45} (?:instead|alternatives)\b)/],
+  ['perspective', 'compare', /\b(?:take|look at) this .{0,60} and compare it to\b/],
+  ['perspective', 'new-angle', /^(?:(?:and )?what about \S|what else\b|(?:try |give me )?another angle\b|(?:play )?devil's advocate\b|what would .+? say\b|(?:(?:open|start|use|try) (?:the |a )?)?conference room\b)/],
+  ['perspective', 'more-options', /^(?:(?:any |what (?:are|about) (?:the |my )?|show me (?:the )?)?(?:other|more|different|alternative) options|(?:any|what) alternatives)\b/],
+  ['perspective', 'compare', /^(?:(?:(?:can|could) you |please )?compare (?:with|against|them|the two|.+? (?:with|vs\.?|and|to))|(?:how does|how would) .+? compare)\b/],
+  ['revise', 'tweak', /^(?:(?:(?:can|could|would) you |pls |please )?(?:revise|adjust|tweak|redo|rework)(?:\s+\S|$)|instead of .+?[, ]+(?:use|try|make|keep|put)\b|change .+? to \S|make (?:it|that|this) (?!so\b|work\b|happen\b)\S)/],
+  ['misunderstood', 'correction', /\b(?:that(?:'s| is) what i mean|that's exactly why i (?:asked|wanted)|that's why i asked|(?:not|isn't) (?:quite )?what i (?:asked|want(?:ed)?|meant)|this was (?:supposed|meant) to)\b/],
+  ['revise', 'tweak', /\b(?:i (?:still )?(?:want|need) it (?:to be|off |on |in |more|less|[a-z]+er\b)|i don't (?:want|need) (?:it|this|them) (?:to|in|on|now|at all)|(?:need|want) (?:it|this|that) (?:working|changed|moved|fixed|updated|to (?:look|show|feel))|(?:still|only) (?:shows?|showing|looks like)|still (?:can't|don't see)|(?:can|could) (?:you|we) (?:also )?(?:add|put|get|show) .{1,80} (?:on|in|into|next to) the\b|(?:a bit|a little|much|too) (?:more|less) .{1,50} (?:like|than|with|on)\b)\b/],
+  ['revise', 'tweak', /\b(?:(?:does|do|did) not (?:show|work|appear|open|load|update|select)|(?:doesn't|don't|didn't) (?:show|work|appear|open|load|update)|can't (?:select|click|open|see|use|get) .{1,70}(?:\b(?:at all|to work|to open|to show)\b)|(?:still|even) (?:not|no longer) (?:showing|working|loading|opening|there)|(?:is|feels|looks) (?:way )?too (?:much|long|busy|small|large|slow|hard|overwhelming)|(?:i|we) (?:don't|do not) like (?:it|this|our|the way)|make (?:the|our|my) .{1,55} (?:more|less|easier|clearer|feel)\b)\b/],
+  ['perspective', 'compare', /\b(?:is .{1,65} (?:like|as good as) (?:the|our)|(?:should|could|can) .{1,60} rather .{1,60} and|(?:how|what) .{1,65} (?:or|vs\.?) (?:do we|should we|would it|the other))\b/],
+  ['perspective', 'new-angle', /\b(?:is there (?:a |another )?(?:way|tool|option|approach) (?:to|for|we could)|(?:how|where) do (?:i|you|we) .{1,55} (?:again|from here)|(?:think|brainstorm) (?:with .{1,36} )?(?:on|about) (?:this|how|what)|(?:can|could) .{1,48} (?:take a (?:look|pass)|we use instead)|(?:try|need) to (?:think|figure out) (?:of|how|what)|(?:is|would) it (?:better|easier|simpler) (?:to|if)|(?:ideas|suggestions|thoughts) (?:about|on|for))\b/],
+  ['revise', 'tweak', /\b(?:(?:it's|is) overwhelming|still need to (?:fix|change|add|remove|move|update)|(?:i|we) (?:still )?(?:need|want) (?:to )?(?:change|fix|remove|simplify|adjust|tweak|replace|trim)|(?:still|even) (?:doesn't|can't|won't|don't)\b|(?:can't|cannot) (?:select|click)\b|(?:it|this) (?:didn't|doesn't|won't) (?:show|work|open|load|update|do)\b)/],
+  ['revise', 'tweak', /\b(?:it|this)(?:'s| is) not quite right\b|^(?:this isn't quite right|this feels wrong|(?:it|this) (?:should|needs? to) (?:look|feel|be more|be less)|(?:more|less) .+? like\b|(?:can|could) (?:we|you) (?:make|get) .+? (?:more|less|closer to)\b|(?:can|could) (?:we|you) (?:also )?(?:move|remove|replace)\b)/],
+];
+
+const COMMS_SHORTHAND = {
+  plz: 'pls', wut: 'what', wat: 'what', u: 'you', dont: "don't", thats: "that's", whats: "what's",
+  ahvent: "haven't", tabel: 'table', didnt: "didn't", isnt: "isn't", im: "i'm", its: "it's", cant: "can't", doesnt: "doesn't",
+};
+const COMMS_SHORTHAND_PATTERN = new RegExp(`\\b(?:${Object.keys(COMMS_SHORTHAND).join('|')})\\b`, 'g');
+const COMMS_OPTIONS_QUESTION = /^(?:options|(?:what are|show me) (?:(?:the|my) )?options)(?: (?:pls|please))?$/;
+const COMMS_PRESENTATION_WINDOW_MS = 30 * 60_000;
+const MAX_COMMS_PRESENTATION_CHARS = 300;
+
+function normalizeCommsText(text) {
+  return text.trim().toLowerCase().replace(/[‘’]/g, "'")
+    .replace(/\btl\s*;\s*dr\b/g, 'tldr')
+    .replace(COMMS_SHORTHAND_PATTERN, (word) => COMMS_SHORTHAND[word])
+    .replace(/\s+/g, ' ')
+    .replace(/[\s.?!,;:]+$/g, '');
+}
+
+export function detectPriorOptions(prevAgentText) {
+  if (typeof prevAgentText !== 'string') return false;
+
+  // Strip Markdown wrappers while preserving list markers.
+  const text = prevAgentText.replace(/\*\*|__|`/g, '');
+  if (/(?:^|\s)--alt(?==|\s)/.test(text)) return true;
+  const inline = [...text.matchAll(/\boption\s+([a-z]|\d+)\b/gi)];
+  if (new Set(inline.map((match) => match[1].toLowerCase())).size >= 2) return true;
+
+  const labeled = [...text.matchAll(/^[ \t]*(?:>[ \t]*)?(?:[-+*•][ \t]+)?\(?([a-z]|\d+)[).:][ \t]*:?[ \t]+\S/gim)];
+  if (new Set(labeled.map((match) => match[1].toLowerCase())).size >= 2) return true;
+
+  // Unlabeled bullets need a choice heading to distinguish them from ordinary lists.
+  return /^.*\b(?:options|alternatives|choices)(?: (?:are|include|to consider))?[ \t]*:[ \t]*\n(?:[ \t]*\n)*[ \t]*[-+*•][ \t]+[^\n]+\n[ \t]*[-+*•][ \t]+\S/im.test(text);
+}
+
+function commsTimestamp(value) {
+  if (typeof value === 'string' && /^\d{11,}$/.test(value.trim())) return Number(value);
+  return new Date(value).getTime();
+}
+
+export function classifyExplicitCommsFeedback(text) {
+  if (typeof text !== 'string') return null;
+  const normalized = normalizeCommsText(text).replace(/^(?:(?:ok(?:ay)?|yeah|so|well)[,.!]? )+/, '');
+  if (/^i (?:clicked|tapped|opened|went into|tried) .+\b(?:didn't|couldn't) see anything\b/.test(normalized) ||
+      /\bkeeps? expand(?:ing)?\b.*\bscroll(?:ing)? forever\b/.test(normalized)) {
+    return { bucket: 'other', sub: 'bug-report' };
+  }
+  if (/\bconsider other\b.*\b(?:was|were) (?:not|never) (?:considered|coniusdered|included|evaluated)\b/.test(normalized)) {
+    return { bucket: 'presentation', sub: 'missing-options' };
+  }
+  return null;
+}
+
+export function classifyComms(text, ctx = {}) {
+  const other = { bucket: 'other', sub: null };
+  if (typeof text !== 'string' || !text.trim()) return other;
+  const normalized = normalizeCommsText(text).replace(/^(?:(?:ok(?:ay)?|yeah|so|well)[,.!]? )+/, '');
+  const feedback = classifyExplicitCommsFeedback(text);
+  if (feedback) return feedback;
+  if (ctx.prevAgentAnsweredSame === true) return { bucket: 'presentation', sub: 'repeat-answered' };
+
+  const stamp = classify(text);
+  const picking = stamp === 'real pick' && (!/^\(?[a-d1-9]\)?$/.test(normalized)
+    || (ctx.prevHadOptions ?? detectPriorOptions(ctx.prevAgentText)));
+  if (isDecisionApproval(text) || /^alt:\s*\S/.test(normalized) || (!/\?\s*$/.test(text)
+    && (stamp === 'rubber stamp' || picking || /^exactly this(?:$|[.,!]| basically\b)/.test(normalized)
+      || /^(?:go for it|continue|(?:yes )?send all)$/.test(normalized)))) {
+    return { bucket: 'other', sub: 'approval' };
+  }
+  if (/^stop work in all lanes\b/.test(normalized)) return { bucket: 'other', sub: 'directive' };
+  if (/^whe(?:re'?s|rs) (?:the|teh) usage update at\b/.test(normalized)) return { bucket: 'other', sub: 'status' };
+  const gap = ctx.ts == null || ctx.prevAgentTs == null ? 0 : commsTimestamp(ctx.ts) - commsTimestamp(ctx.prevAgentTs);
+  const recentPresentation = text.trim().length <= MAX_COMMS_PRESENTATION_CHARS && gap <= COMMS_PRESENTATION_WINDOW_MS;
+
+  if (COMMS_OPTIONS_QUESTION.test(normalized)) {
+    const hadOptions = ctx.prevHadOptions ?? (typeof ctx.prevAgentText === 'string'
+      ? detectPriorOptions(ctx.prevAgentText) : undefined);
+    if (hadOptions === true) return { bucket: 'perspective', sub: 'more-options' };
+    if (hadOptions === false && recentPresentation) return { bucket: 'presentation', sub: 'missing-options' };
+    return other;
+  }
+
+  for (const [bucket, sub, pattern] of COMMS_PATTERNS) {
+    if (!pattern.test(normalized)) continue;
+    if (bucket === 'presentation' && !recentPresentation) return other;
+    return { bucket, sub };
+  }
+  return other;
+}
+
 export const isOwnerInput = (text) =>
-  typeof text === 'string' && !text.startsWith('From ') && !text.startsWith('You are ') && text.length <= MAX_OWNER_CHARS;
+  typeof text === 'string' && !text.startsWith('From ') && !text.startsWith('You are ')
+  && !isSystemNotice(text) && text.length <= MAX_OWNER_CHARS;
 export const wordCount = (text) => text.trim().split(/\s+/).filter(Boolean).length;
 
 function parseArgs(argv) {
@@ -89,6 +227,9 @@ export function audit({ dir, since, until }) {
 // VS system notices and VS-forwarded reports arrive as plain `input` events (many even carry
 // owner:true), so they are told apart by prefix. Keep this list in one place.
 export const SYSTEM_PREFIXES = [
+  /^You are idle with open work:/, /^restart-done:/i, /^Report to Overlord \(rn-/, /^Restart request rr-/,
+  /^\[Decision Desk\]/, /^\[Owner playtest\b/i, /^Watch w-[0-9a-f]+ (?:complete|finished|stall)\b/,
+  /^Verdicts \(read in code from each agent's own /, /^Lane \S+ went idle again on /,
   /^New team log event/, /^Idea sent over/, /^Report to ★/, /^Context check:/, /^Your Art Director/,
   /^Wrap up:/, /^Your reply (was|got) (cut|truncated)/, /^Reply truncated/, /^\(Resend/, /^restart complete/i,
 ];

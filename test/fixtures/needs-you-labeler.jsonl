@@ -1,0 +1,30 @@
+{"label": "genuine", "ask": "Authorize one full-access probe to finish a sandbox-blocked proof", "decides": "Permit the access escalation", "lean": "Run one bounded probe"}
+{"label": "avoidable", "ask": "Keep the remote default branch as-is now that the worktree fix covers it?", "decides": "Whether the fix needs any remote branch cleanup", "lean": "Leave the remote as-is"}
+{"label": "genuine", "ask": "Send the off-target-click diagnostics from your desktop", "decides": "Confirm whether clicks only fail on the owner desktop", "lean": "Run the diagnostics"}
+{"label": "avoidable", "ask": "Move the provider boxes above the chart in Usage Overview?", "decides": "Ordering for the current layout fix", "lean": "Put boxes first"}
+{"label": "avoidable", "ask": "Should single-row snapshot mode refuse golden writes?", "decides": "Guard for the existing snapshot fix", "lean": "Reject the conflicting flag combination"}
+{"label": "avoidable", "ask": "Should row-selector approval use a complete render?", "decides": "Mechanical parity guard for golden approval", "lean": "Keep row rendering separate from approval"}
+{"label": "genuine", "ask": "Cut a desktop beta for the idle-terminal fix?", "decides": "Whether to hand a beta build to Release Desk", "lean": "Cut beta once the Hub pushes"}
+{"label": "genuine", "ask": "Which way should the credit bar fill?", "decides": "Choose the direction of the visible credit indicator", "lean": "Full shows all credit left"}
+{"label": "genuine", "ask": "Try the terminal-freeze repro on your desktop", "decides": "Determine whether the freeze happens on the owner device", "lean": "Run it on the desktop"}
+{"label": "genuine", "ask": "Verify the idle-terminal fix in the live beta on your machine", "decides": "Whether the defect can close after a real-device check", "lean": "Check the next time you are on that machine"}
+{"label": "avoidable", "ask": "Which model should replace the retired model in the current rows?", "decides": "Routine model catalog replacement before retirement", "lean": "Swap to a current model"}
+{"label": "genuine", "ask": "Stop spawning Claude today or after the routing registry change?", "decides": "Change the provider policy across Squads", "lean": "Wait for the registry change"}
+{"label": "avoidable", "ask": "Hand the parked cards to the release planner now?", "decides": "Continue already approved release preparation with one plan", "lean": "Bundle the cards in a small plan"}
+{"label": "genuine", "ask": "Turn off two providers across all routing now?", "decides": "Change live routing policy across all projects", "lean": "Turn both off"}
+{"label": "avoidable", "ask": "No eligible worker pool. Retry after capacity returns?", "decides": "Resume the already assigned work when capacity returns", "lean": "Retry after reset"}
+{"label": "genuine", "ask": "Choose a default scratch lifetime and whether to sweep existing scratch", "decides": "Authorize the default TTL and deletion policy", "lean": "Use 48 hours with guards"}
+{"label": "genuine", "ask": "Disk budget exceeded. Approve deleting stale scratch?", "decides": "Whether existing scratch directories can be deleted", "lean": "Delete only reviewed stale entries"}
+{"label": "genuine", "ask": "Add a mandatory cooldown after restart?", "decides": "Modify the existing owner-approved immediate restart policy", "lean": "Keep the first restart immediate"}
+{"label": "genuine", "ask": "Remove the throwaway probe lane and its pin?", "decides": "Stop its Buddy and remove the lane", "lean": "Remove the pin"}
+{"label": "genuine", "ask": "Try the two builds on the owner-only test machine", "decides": "Unblock the sync milestone with physical desktop evidence", "lean": "Run both and report"}
+{"label": "genuine", "ask": "Let a security-tier change merge with a same-family review?", "decides": "Grant an exception to the cross-family review gate", "lean": "Wait for a different family"}
+{"label": "avoidable", "ask": "Should the timestamp fix wait for an eligible reviewer?", "decides": "Follow the standing merge gate for the small CLI fix", "lean": "Hold and retry review after quota resets"}
+{"label": "genuine", "ask": "Start the new savings-goal editing milestone?", "decides": "Expand lane scope to goal creation and editing", "lean": "Draft a new plan for approval"}
+{"label": "genuine", "ask": "Clear the capped provider if your subscription is active?", "decides": "Spend provider capacity currently blocked by the owner", "lean": "Clear only if the plan is active"}
+{"label": "genuine", "ask": "Delete old backup files on the build machine?", "decides": "Free disk and discard the rollback copies", "lean": "Keep the backups another month"}
+{"label": "avoidable", "ask": "Fit the existing scroll fix by paging the Sell list?", "decides": "Implementation for the already approved scroll fix", "lean": "Use tabs and a paged list"}
+{"label": "genuine", "ask": "Choose the Upgrades screen layout", "decides": "Decide which visible grouping and folding behavior ships", "lean": "Fold the locked and maxed rooms"}
+{"label": "avoidable", "ask": "Close the redundant snapshot review as superseded?", "decides": "Routine review cleanup after the zero-diff check", "lean": "Link the parity result"}
+{"label": "genuine", "ask": "How should Sit work in the lobby?", "decides": "Choose whether to teleport to the floor or build lobby seat routing", "lean": "Teleport and seat immediately"}
+{"label": "genuine", "ask": "Sign in with your account so the provider can be verified live", "decides": "Owner supplies the account session", "lean": "Sign in when convenient"}
