@@ -5,6 +5,9 @@ extends Control
 signal intent_toggle_pressed
 signal pick_done(ok: bool, point: Vector2)
 signal note_done(ok: bool, text: String)
+signal draft_changed(text: String)
+
+const DockState := preload("res://addons/vs_playtest/state.gd")
 
 enum Mode { OFF, PICK, NOTE }
 
@@ -43,6 +46,8 @@ func _init() -> void:
 	row.add_child(instructions)
 	_note = LineEdit.new()
 	_note.placeholder_text = "Note…"
+	_note.max_length = DockState.DRAFT_MAX
+	_note.text_changed.connect(draft_changed.emit)
 	_note.text_submitted.connect(func(t: String) -> void: _finish_note(true, t))
 	col.add_child(_note)
 	apply_scale(1.0)
@@ -86,11 +91,12 @@ func begin_pick() -> void:
 
 
 ## Called once the screenshot is done; keeps a marker on the clicked point.
-func begin_note(point: Variant) -> void:
+func begin_note(point: Variant, draft: String = "") -> void:
 	mode = Mode.NOTE
 	_marker = point
 	_hint.visible = false
-	_note.clear()
+	_note.text = draft
+	_note.caret_column = draft.length()
 	_note_panel.visible = true
 	var vp := get_viewport_rect().size
 	_note_panel.reset_size()
@@ -98,6 +104,13 @@ func begin_note(point: Variant) -> void:
 	visible = true
 	_note.grab_focus()
 	queue_redraw()
+
+
+func cancel_composer() -> void:
+	if mode == Mode.PICK:
+		pick_done.emit(false, Vector2.ZERO)
+	elif mode == Mode.NOTE:
+		_finish_note(false, "")
 
 
 func hide_all() -> void:

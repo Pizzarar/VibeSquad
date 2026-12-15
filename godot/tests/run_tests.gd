@@ -10,6 +10,7 @@ const Picker := preload("res://addons/vs_playtest/picker.gd")
 const Export := preload("res://addons/vs_playtest/export_plugin.gd")
 const Transport := preload("res://addons/vs_playtest/transport.gd")
 const LogCapture := preload("res://addons/vs_playtest/log_capture.gd")
+const DockState := preload("res://addons/vs_playtest/state.gd")
 const Dock := preload("res://addons/vs_playtest/dock.gd")
 const Settings := preload("res://addons/vs_playtest/settings.gd")
 const SampleAdapter := preload("res://vs_playtest_adapter/sample_adapter.gd")
@@ -107,6 +108,7 @@ func _initialize() -> void:
 	_test_ring_math()
 	await _test_picker()
 	await _test_capture_flow()
+	await _test_dock_persistence()
 	await _test_recent_actions()
 	_test_export_helpers()
 	_test_device_egress_table()
@@ -466,6 +468,8 @@ func _test_picker() -> void:
 
 func _test_capture_flow() -> void:
 	var on: Node = AutoloadScript.new()
+	var dir := _tmp_dir("capture_state")
+	on.dock_state_store = DockState.new(dir)
 	on.feature_probe = func(f: String) -> bool: return f == "vs_playtest"
 	root.add_child(on)
 	await process_frame
@@ -473,7 +477,7 @@ func _test_capture_flow() -> void:
 	var mock := MockTransport.new()
 	mock.queue = [{"ok": true, "status": 200, "data": {"ok": true, "cardId": "idea-77"}, "error": ""}]
 	on._client = ReportClient.new(mock)
-	on._team_id = "sample"
+	on.set_team_id("sample")
 	on.grab_fn = func() -> Image: return null # headless dummy renderer has no viewport image
 	check(on._dock.intent == "apply" and on._dock._intent_toggle.text == "APPLY · sends to agent", "intent: Apply is the dock default")
 	var apply_color: Color = on._dock._intent_toggle.modulate
@@ -506,6 +510,10 @@ func _test_capture_flow() -> void:
 	on._overlay._intent_toggle.pressed.emit()
 	check(on._dock.intent == "apply" and on._overlay._intent_toggle.text == "APPLY · sends to agent", "intent: F3 composer and dock share a mode")
 	on._overlay._intent_toggle.pressed.emit()
+	on._overlay._note.text = "boom"
+	on._overlay._note.text_changed.emit("boom")
+	check(on.dock_state_store.load_state("sample")["draft"] == "boom", "capture: unsent note is persisted while typing")
+	on.set_review_position({"sessionRef": "session:park", "objectRef": "evidence:idea-23"})
 	victim.free() # freed mid-note
 	on._overlay.note_done.emit(true, "boom")
 	await process_frame
@@ -517,9 +525,96 @@ func _test_capture_flow() -> void:
 	check(mock.calls.size() == 1 and mock.calls[0]["body"].get("intent") == "note", "intent: capture sends the selected mode")
 	check(tel.get("state") == {"hp": 3} and tel.get("seed") == "s1", "capture: telemetry snapshot includes state/seed")
 	check(on._capturing == false, "capture: success resets _capturing")
+	check(tel.get("reviewPosition") == {"sessionRef": "session:park", "objectRef": "evidence:idea-23"}, "capture: report forwards review refs")
+	var saved: Dictionary = on.dock_state_store.load_state("sample")
+	check(saved["draft"] == "" and saved["recentEvidenceCardIds"] == ["idea-77"], "capture: successful note clears its draft and records its card")
 	check(_describe_freed(on), "capture: _describe_node(null / non-Node) is safe and empty")
 	on.queue_free()
 	await process_frame
+	DirAccess.remove_absolute(dir.path_join("state_sample.json"))
+	DirAccess.remove_absolute(dir)
+
+
+func _test_dock_persistence() -> void:
+	var dir := _tmp_dir("dock_state")
+	var store := DockState.new(dir)
+	var review := {"versionId": "version-12", "objectRef": "evidence:idea-101", "sessionRef": "session:park"}
+	var expected := DockState.sanitize({
+		"mode": "note", "draft": "Unsent report", "threadAfter": "agent:42",
+		"reviewPosition": review, "recentEvidenceCardIds": ["evidence:idea-101"],
+	})
+	var fixtures := expected.merged({
+		"token": DEV_TOKEN, "device_token": DEV_TOKEN, "local_token": DEV_TOKEN_2,
+		"x-vibesquad-token": DEV_TOKEN, "ca_cert": CA_PEM, "screenshot": PackedByteArray([137, 80, 78, 71]),
+		"png": "iVBORw0KGgo=", "jpg": "/9j/4AAQSkZJRg==", "base64": "image-bytes",
+	})
+	fixtures["reviewPosition"] = review.merged({"token": DEV_TOKEN})
+	check(store.save_state("team_A", fixtures) == OK, "dock state: save succeeds")
+	var path := dir.path_join("state_team_A.json")
+	var raw := FileAccess.get_file_as_string(path)
+	var parsed: Dictionary = JSON.parse_string(raw)
+	check(parsed.get("schemaVersion") == DockState.SCHEMA_VERSION and parsed.size() == expected.size()
+		and parsed.get("mode") == expected["mode"] and parsed.get("draft") == expected["draft"]
+		and parsed.get("threadAfter") == expected["threadAfter"] and parsed.get("reviewPosition") == review
+		and parsed.get("recentEvidenceCardIds") == expected["recentEvidenceCardIds"]
+		and not DEV_TOKEN in raw and not DEV_TOKEN_2 in raw, "dock state: JSON contains exactly the allowed fields and values")
+	var injected := FileAccess.open(path, FileAccess.WRITE)
+	injected.store_string(JSON.stringify(expected.merged({"token": DEV_TOKEN, "screenshot": "image-bytes"})))
+	injected.close()
+	check(store.load_state("team_A") == expected, "dock state: load also strips unknown fields")
+	check(store.save_state("../evil", fixtures) == ERR_FILE_BAD_PATH and store.load_state("../evil") == DockState.sanitize({}), "dock state: traversal team id rejected")
+	check(store.save_state("team/A", fixtures) == ERR_FILE_BAD_PATH, "dock state: slash in team id rejected")
+	check(DockState.new("res://tests").save_state("team_A", fixtures) == ERR_FILE_BAD_PATH, "dock state: resource directory refused")
+	var bad := FileAccess.open(dir.path_join("state_bad.json"), FileAccess.WRITE)
+	bad.store_string("{")
+	bad.close()
+	check(store.load_state("bad") == DockState.sanitize({}), "dock state: corrupt JSON falls back to defaults")
+	var many_ids: Array[String] = []
+	for i in 25:
+		many_ids.append("idea-%d" % i)
+	many_ids.append("idea-5")
+	var bounded := DockState.sanitize({"draft": "x".repeat(4100), "recentEvidenceCardIds": many_ids})
+	check(bounded["draft"].length() == 4000 and bounded["recentEvidenceCardIds"] == many_ids.slice(6), "dock state: draft and deduped newest-last ids are bounded")
+
+	var old_team: Variant = ProjectSettings.get_setting(Settings.TEAM_ID)
+	ProjectSettings.set_setting(Settings.TEAM_ID, "team_A")
+	var first: Node = AutoloadScript.new()
+	first.feature_probe = func(f: String) -> bool: return f == "vs_playtest"
+	first.dock_state_store = store
+	root.add_child(first)
+	first._dock._input.text = "Edited before relaunch"
+	first._dock._input.text_changed.emit("Edited before relaunch")
+	first.close_dock()
+	first.free()
+	expected["draft"] = "Edited before relaunch"
+
+	var relaunched: Node = AutoloadScript.new()
+	relaunched.feature_probe = func(f: String) -> bool: return f == "vs_playtest"
+	relaunched.dock_state_store = DockState.new(dir)
+	root.add_child(relaunched)
+	check(relaunched._dock.intent == "note" and relaunched._dock._input.text == expected["draft"] and relaunched._cursor == "agent:42" and relaunched._dock_state == expected, "dock state: fresh dock restores mode, draft, cursor, review position and evidence")
+	var mock := MockTransport.new()
+	mock.queue = [{"ok": true, "data": {"cursor": "agent:43", "agent": {}}}]
+	relaunched._client = ReportClient.new(mock)
+	relaunched.open_dock()
+	check(mock.calls.size() == 1 and mock.calls[0]["path"].ends_with("&after=agent%3A42"), "dock state: opening polls from the saved cursor")
+	check(store.load_state("team_A")["threadAfter"] == "agent:43", "dock state: an advanced cursor is persisted")
+	expected["threadAfter"] = "agent:43"
+	relaunched.close_dock()
+	relaunched.set_team_id("team_B")
+	check(relaunched._dock_state == DockState.sanitize({}) and relaunched._dock.intent == "apply" and relaunched._dock._input.text == "" and relaunched._cursor == "", "dock state: team B starts clean")
+	relaunched._dock._input.text = "B draft"
+	relaunched._dock._input.text_changed.emit("B draft")
+	relaunched.set_review_position({"versionId": "version-B"})
+	relaunched.set_team_id("team_A")
+	check(relaunched._dock_state == expected and relaunched._dock._input.text == expected["draft"] and relaunched._cursor == "agent:43", "dock state: A to B to A restores A exactly")
+	var team_b := store.load_state("team_B")
+	check(team_b["draft"] == "B draft" and team_b["reviewPosition"]["versionId"] == "version-B", "dock state: B edits were saved separately")
+	relaunched.free()
+	ProjectSettings.set_setting(Settings.TEAM_ID, old_team)
+	for name_: String in ["state_team_A.json", "state_team_B.json", "state_bad.json"]:
+		DirAccess.remove_absolute(dir.path_join(name_))
+	DirAccess.remove_absolute(dir)
 
 
 func _test_recent_actions() -> void:
@@ -564,6 +659,9 @@ func _describe_freed(on: Node) -> bool:
 
 
 func _test_export_helpers() -> void:
+	var state_path := "res://addons/vs_playtest/state.gd"
+	check(Export.should_strip(state_path, true, "") and Export.should_strip(state_path + ".uid", true, ""), "export: release strips state.gd and its UID")
+	check(not Export.should_strip(state_path, false, ""), "export: playtest keeps state.gd")
 	var BS := String.chr(92)
 	var n := Export.normalize_adapter_dir
 	check(n.call("") == "", "adapter_dir: empty disables")
