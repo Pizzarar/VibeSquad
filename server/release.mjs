@@ -3,9 +3,13 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { releaseRefusal } from "./release-gate.mjs";
+import {
+  buildScopeManifest, enforceReleaseFreeze, recordedScopeHash, renderScopeSection, runProtectedMomentsGate,
+  scopeManifestName, scopeManifestPathFor, verifyScopeManifest,
+} from "./release-scope.mjs";
 import { detachUpdaterKeyPassword, readCredentialOrThrow, resolveUpdaterKeyPassword, withoutUpdaterKeyPassword } from "./secrets.mjs";
 
 const rootDir = resolve(import.meta.dirname, "..");
@@ -405,7 +409,7 @@ export function parseArgs(argv) {
 const sha256 = (path) => createHash("sha256").update(readFileSync(path)).digest("hex");
 
 /** Refuse unless HEAD is the frozen commit and (optionally) no tracked file is modified. */
-export function assertFrozenCommit({ commit, requireClean, exec = execFileSync, cwd = rootDir }) {
+export function assertFrozenCommit({ commit, requireClean, exec = execFileSync, cwd = rootDir, scopeManifestPath = "", requireScope = false }) {
   if (!commit) throw new Error("--commit <sha> is required for this stage.");
   const want = canonicalizeCommit(commit, exec, cwd);
   const head = resolveHeadCommit(exec, cwd).toLowerCase();
@@ -416,6 +420,9 @@ export function assertFrozenCommit({ commit, requireClean, exec = execFileSync, 
     // Untracked files count too (the desk builds from clean worktrees); .gitignore'd outputs such as dist-desktop do not show up.
     const dirty = String(exec("git", ["status", "--porcelain"], { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }) || "").trim();
     if (dirty) throw new Error(`Refusing to release from a dirty tree:\n${dirty}`);
+  }
+  if (scopeManifestPath && (requireScope || existsSync(scopeManifestPath))) {
+    verifyScopeManifest({ manifestPath: scopeManifestPath, head, exec, cwd });
   }
   return head;
 }
@@ -447,7 +454,13 @@ export function renderReleaseRecord(template, fields) {
 }
 
 const TABLE_ROWS = { version: "Version", channel: "Channel", commit: "Commit", requester: "Requester", approval: "Approval", releaseUrl: "Release URL" };
-export const SECTIONS = { changelog: "## Changelog", audit: "## Audit", artifacts: "## Artifacts (SHA-256)", signature: "## Signature verification" };
+export const SECTIONS = {
+  changelog: "## Changelog",
+  audit: "## Audit",
+  artifacts: "## Artifacts (SHA-256)",
+  signature: "## Signature verification",
+  scope: "## Scope manifest",
+};
 
 export function setSection(source, heading, body) {
   const text = source.replace(/\r\n/g, "\n");
@@ -470,7 +483,7 @@ export function releaseRecordName(project, version) {
  * it already exists, update only the fields the caller passed. Requester/Approval/Changelog and the Audit table
  * survive later stages.
  */
-export function writeReleaseRecord({ dir = rootDir, project, repo, version, channel, commit, requester, approval, changelog, releaseUrl, artifacts, signature, templatePath, outDir }) {
+export function writeReleaseRecord({ dir = rootDir, project, repo, version, channel, commit, requester, approval, changelog, releaseUrl, artifacts, signature, templatePath, outDir, scope }) {
   const target = join(outDir || join(dir, "docs", "releases"), releaseRecordName(project, version));
   const artifactLines = artifacts?.length ? artifacts.map((a) => `- \`${a.name}\`: \`${a.sha256}\``).join("\n") : "";
   mkdirSync(resolve(target, ".."), { recursive: true });
@@ -485,6 +498,10 @@ export function writeReleaseRecord({ dir = rootDir, project, repo, version, chan
     if (changelog) text = setSection(text, SECTIONS.changelog, changelog);
     if (artifactLines) text = setSection(text, SECTIONS.artifacts, artifactLines);
     if (signature) text = setSection(text, SECTIONS.signature, signature);
+    if (scope) {
+      if (!/^## Scope manifest\r?$/m.test(text)) text = text.trimEnd() + "\n\n" + SECTIONS.scope;
+      text = setSection(text.trimEnd() + "\n", SECTIONS.scope, scope);
+    }
     writeFileSync(target, text);
     return target;
   }
@@ -504,6 +521,7 @@ export function writeReleaseRecord({ dir = rootDir, project, repo, version, chan
       releaseUrl: releaseUrl || "_pending_",
       artifacts: artifactLines || "_pending (filled at publish)_",
       signature: signature || "_pending_",
+      scope: scope || "_pending_",
     }),
   );
   return target;
@@ -539,7 +557,15 @@ export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync,
     opts.version = target;
     if (subcommand) {
       const recordCommit = commit || canonicalizeCommit(resolveHeadCommit(exec, root), exec, root);
-      const record = writeReleaseRecord({ dir: root, project: opts.project, repo, version: target, channel, commit: recordCommit, requester: opts.requester, approval: opts.approval, changelog: opts.changelog });
+      const manifest = buildScopeManifest({ project: opts.project, version: target, channel, frozenCommit: recordCommit, exec, cwd: root });
+      const sidecarRelPath = `docs/releases/${scopeManifestName(opts.project, target)}`;
+      mkdirSync(dirname(join(root, sidecarRelPath)), { recursive: true });
+      writeFileSync(join(root, sidecarRelPath), manifest.json);
+      const record = writeReleaseRecord({
+        dir: root, project: opts.project, repo, version: target, channel, commit: recordCommit,
+        requester: opts.requester, approval: opts.approval, changelog: opts.changelog,
+        scope: renderScopeSection(manifest, sidecarRelPath),
+      });
       log(`[release:${channel}] Wrote release record ${record}`);
     }
   }
@@ -622,6 +648,19 @@ export function runRelease(argv, { rootDir: root = rootDir, exec = execFileSync,
     if (!apk && existsSync(join(distDir, "VibeSquad.apk"))) log(`[release:${channel}] Skipping VibeSquad.apk: not built for ${targetVersion}@${commit.slice(0, 7)}.`);
     const licenses = join(distDir, "THIRD-PARTY-LICENSES.txt");
     const assets = [installerPath, sigPath, latestJsonPath, apk, licenses].filter((p) => p && existsSync(p));
+    const scopeManifestPath = scopeManifestPathFor(root, opts.project, targetVersion);
+    if (existsSync(scopeManifestPath) || recordedScopeHash(scopeManifestPath)) {
+      assertFrozenCommit({ commit, requireClean: subcommand, exec, cwd: root, scopeManifestPath, requireScope: true });
+      const scope = JSON.parse(readFileSync(scopeManifestPath, "utf8"));
+      if (scope.project !== opts.project || scope.version !== targetVersion || scope.channel !== channel) {
+        throw new Error("Scope manifest project, version or channel does not match publish target.");
+      }
+    } else {
+      // Legacy releases have no sidecar, but the owner's live freeze still applies.
+      enforceReleaseFreeze({ project: opts.project, version: targetVersion, head: commit, exec, cwd: root });
+    }
+    const gate = runProtectedMomentsGate({ project: opts.project, candidatePath: root, versionId: targetVersion, log });
+    if (!gate.ok) throw new Error("Refusing to publish: protected assertions failed.");
     publishRelease({ channel, targetVersion, assets, latestJsonPath, latestManifest, signature, android: Boolean(apk), cwd: root, exec, targetCommit: commit, repo });
     const tag = channel === "beta" ? "beta" : `v${targetVersion}`;
     if (subcommand) {

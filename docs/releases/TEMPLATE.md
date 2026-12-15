@@ -30,3 +30,7 @@
 ## Signature verification
 
 {{signature}}
+
+## Scope manifest
+
+{{scope}}
