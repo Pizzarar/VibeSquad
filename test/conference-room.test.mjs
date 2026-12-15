@@ -69,6 +69,7 @@ test("ten relays use only current replies and the slate, with flat packet cost",
       assert.equal(timeoutMs, 90_000);
       assert.equal(seat.label, guest.label);
       assert.ok(prompt.startsWith(PREAMBLE));
+      assert.match(prompt.split("\n", 1)[0], /keep your answer tight and concise/i);
       assert.ok(prompt.includes(n === 1 ? "seed" : "stable summary"));
       assert.ok(prompt.includes(`owner-${n}`));
       assert.equal(prompt.match(/<\/?packet>/gi).length, 2);
@@ -95,13 +96,15 @@ test("maximal lineup keeps every seat represented, clamps message, output, packe
   const { id } = await service.create({ ...spec, lineup: lineup(8), slate: "s".repeat(4000) });
   opts.runGuest = ({ prompt }) => {
     prompts.push(prompt);
-    const long = "x".repeat(5000);
+    const long = "x".repeat(prompts.length === 1 ? 4_000 : 13_000);
     return prompts.length === 8 ? final(long, "y".repeat(4000)) : answer(long);
   };
   const { round } = await service.round(id, { message: "m".repeat(5000) });
   assert.equal(round.owner.length, 4000);
   assert.equal(round.slateAfter, "y".repeat(3200));
-  for (const r of round.replies) assert.equal(r.text, "x".repeat(2500));
+  assert.equal(round.replies[0].text, "x".repeat(4_000));
+  for (const r of round.replies.slice(1)) assert.equal(r.text, `${"x".repeat(12_000)}\n\n…cut at 12000 chars`);
+  assert.ok(prompts[1].includes(round.replies[0].text));
   for (const p of prompts) assert.ok(p.length <= 16000 && p.endsWith("</packet>"));
   for (let i = 1; i < 8; i++) assert.ok(prompts.at(-1).includes(`Seat ${i} (${guest.label}): x`));
 });

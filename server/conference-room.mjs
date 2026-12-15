@@ -12,11 +12,11 @@ export const CONFERENCE_ROOMS_KEEP = 100;
 export const CONFERENCE_ROUNDS_KEEP = 50;
 export const MAX_SLATE_CHARS = 3_200;
 export const MAX_PACKET_CHARS = 16_000;
-export const MAX_OUTPUT_CHARS = 2_500;
+export { MAX_OUTPUT_CHARS } from "./council-ask.mjs";
 export const MAX_MESSAGE_CHARS = 4_000;
 export const MAX_LINEUP_SEATS = 8;
 export const SEAT_TIMEOUT_MS = 90_000;
-export const PREAMBLE = "You are a guest in a conference room relay. Don't repeat earlier seats; challenge, add, or cut. No actions.";
+export const PREAMBLE = "You are a guest in a conference room relay. Don't repeat earlier seats; challenge, add, or cut. No actions. Keep your answer tight and concise.";
 const finalize = "End your reply with a fenced ```slate block (at most 3,200 characters) summarizing Pitch · Agreed so far · Open tradeoffs · Dissent. Close it with ``` on its own line.";
 const clean = (value, limit) => council.stripFrameTags(value).slice(0, limit);
 const timestamp = () => new Date().toISOString();
@@ -50,8 +50,8 @@ export function buildRelayPrompt({ slate, owner, replies, isFinalizer }) {
   const headers = replies.map(({ seatIndex, seat, status }) =>
     `\nSeat ${seatIndex + 1} (${clean(seat.label, 120)}): ${status === "ok" ? "" : "no answer"}`);
   const available = MAX_PACKET_CHARS - start.length - end.length - headers.join("").length;
-  const bodies = replies.map(r => r.status === "ok" ? clean(r.text, MAX_OUTPUT_CHARS) : "");
-  const share = bodies.join("").length <= available ? MAX_OUTPUT_CHARS
+  const bodies = replies.map(r => r.status === "ok" ? council.stripFrameTags(r.text) : "");
+  const share = bodies.join("").length <= available ? available
     : Math.floor(available / bodies.filter(Boolean).length);
   return start + bodies.map((body, i) => headers[i] + body.slice(0, share)).join("") + end;
 }
@@ -136,7 +136,7 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer) {
   const visible = status === "ok" ? text : "";
   const block = isFinalizer ? extractSlateBlock(visible) : { text: visible, slate: "" };
   const reply = {
-    seatIndex, seat, toolsAllowed: seat.toolsAllowed, status, text: block.text.slice(0, MAX_OUTPUT_CHARS),
+    seatIndex, seat, toolsAllowed: seat.toolsAllowed, status, text: council.truncateGuestReply(block.text),
     ms: Number.isFinite(result?.ms) ? result.ms : Date.now() - started, usage,
   };
   if (status === "error") reply.error = String(result?.error ?? "guest run failed or returned no text").slice(0, 500);

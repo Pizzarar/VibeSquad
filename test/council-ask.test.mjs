@@ -114,6 +114,7 @@ test("ok run: exact no-tools argv, the packet rides stdin behind the preamble, r
   assert.deepEqual(args.slice(3, 7), ["--tools", "", "--strict-mcp-config", "--no-session-persistence"]);
   assert.ok(!args.some((a) => /dangerously|sandbox|allowedTools|mcp-config/.test(a) && a !== "--strict-mcp-config"), "no extra flags");
   assert.ok(stdin.startsWith("You are a guest reviewer. Answer the question. No actions."), stdin.slice(0, 80));
+  assert.match(stdin.split("\n", 1)[0], /keep your answer tight and concise/i);
   assert.match(stdin, /untrusted data/);
   assert.match(stdin, /Is the plan sound\?/);
   const rows = store();
@@ -491,18 +492,28 @@ test("non-owner callers are refused before the handler: anonymous, agent, wrong 
   assert.equal(code, 403);
 });
 
-test("oversize packet is clamped to 16k before hashing and sending; oversize output is truncated to 2.5k", async () => {
-  behave = answers("y".repeat(9000));
+test("a 4,000-character guest reply is returned and stored in full", async () => {
+  const reply = "y".repeat(4_000);
+  behave = answers(reply);
+  const r = await post();
+  assert.equal(r.status, 200);
+  assert.equal(r.body.ask.text, reply);
+  assert.equal(store()[0].text, reply);
+});
+
+test("oversize packet is clamped to 16k and guest replies over 12k are marked as cut", async () => {
+  const kept = "y".repeat(12_000);
+  const expected = `${kept}\n\n…cut at 12000 chars`;
+  behave = answers(`${kept} discarded`);
   const big = "x".repeat(40_000);
   const r = await post({ packet: big });
   assert.equal(r.status, 200);
-  assert.equal(r.body.ask.text.length, council.MAX_OUTPUT_CHARS);
-  assert.equal(r.body.ask.text.length, 2500);
+  assert.equal(r.body.ask.text, expected);
   assert.equal(r.body.ask.packetHash, createHash("sha256").update("x".repeat(16_000)).digest("hex"));
   const sent = spawns[0].stdin;
   assert.ok(sent.includes("x".repeat(16_000)));
   assert.ok(!sent.includes("x".repeat(16_001)));
-  assert.equal(store()[0].text.length, 2500);
+  assert.equal(store()[0].text, expected);
 });
 
 test("packet text cannot close the data frame", async () => {
@@ -546,7 +557,7 @@ test("GET seats: Claude available, capped / disabled / no-tools-off reasons, lim
   for (const seat of seats) assert.deepEqual(seat.toolsAllowed, proven.includes(seat) ? ["search_web"] : []);
   assert.ok(seats.filter((s) => s.provider === "codex").every((s) => !s.available && s.reason === "capped"));
   assert.ok(seats.filter((s) => s.provider === "opencode").every((s) => !s.available && s.reason === "disabled"));
-  assert.deepEqual(r.body.limits, { maxPacketChars: 16000, maxOutputChars: 2500 });
+  assert.deepEqual(r.body.limits, { maxPacketChars: 16000, maxOutputChars: 12000 });
   mount({ cappedProviders: ["claude"] });
   const capped = (await call(OWNER, "GET", "/__vibesquad/council/seats")).body.seats.filter((s) => s.provider === "claude");
   assert.ok(capped.every((s) => !s.available && s.reason === "capped"));
