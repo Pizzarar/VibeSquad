@@ -165,6 +165,7 @@ describe("owner POST /__vibesquad/tester/report", () => {
     assert.equal(out.laneId, "efi-bugs");
     assert.equal(out.screenshotAttached, true);
     assert.equal(out.delivered, true);
+    assert.equal(out.intent, "apply");
     assert.equal(out.threadAgentId, "rn-efibuddy");
     assert.equal("deduplicated" in out, false);
     const card = cardById(out.cardId);
@@ -180,6 +181,71 @@ describe("owner POST /__vibesquad/tester/report", () => {
     assert.deepEqual(card.telemetry.extraKey, { ok: true }, "same forward-compat telemetry rules as a tester");
     assert.ok(card.text.includes("- Cursor node: /root/Main/Door"));
     assert.ok(prompts.some((p) => p.id === "rn-efibuddy" && p.text.includes(`#${out.cardId}`)), "delivered to the bug-intake Buddy");
+  });
+
+  test("a note is parked and appears once in the owner's dock thread without an agent prompt", async () => {
+    const body = { teamId: "oth", text: "observe the timing", intent: "note", clientReportId: "note-1", telemetry: { intent: "apply" } };
+    const promptsBefore = prompts.length;
+    timelines.set("rn-othbuddy", [
+      { seqStart: 1, timestamp: "2026-01-01T00:00:00.000Z", item: { type: "assistant_message", text: "Previous intake reply" } },
+    ]);
+    const before = (await ownerThread("teamId=oth")).json().cursor;
+    const r = await ownerReport(body);
+    assert.equal(r.status, 200, r.body);
+    const { cardId, delivered, intent } = r.json();
+    assert.equal(delivered, false);
+    assert.equal(intent, "note");
+    const card = cardById(cardId);
+    assert.equal(card.intent, "note");
+    assert.equal(card.telemetry.intent, "note");
+    assert.equal(card.deliveredAt, undefined);
+    assert.match(card.text, /- Intent: note \(inert\)/);
+    const retry = await ownerReport({ ...body, text: "changed retry", intent: "apply" });
+    assert.equal(retry.json().deduplicated, true);
+    assert.equal(retry.json().intent, "note");
+    assert.equal(retry.json().cardId, cardId);
+    const { messages, cursor } = (await ownerThread(`teamId=oth&after=${before}`)).json();
+    assert.equal(messages.length, 1);
+    assert.equal(messages[0].kind, "note");
+    assert.equal(messages[0].cardId, cardId);
+    assert.equal(messages[0].text, `[NOTE · inert · ${cardId}] observe the timing`);
+    assert.deepEqual((await ownerThread(`teamId=oth&after=${cursor}`)).json().messages, []);
+    assert.equal(prompts.length, promptsBefore);
+    timelines.delete("rn-othbuddy");
+  });
+
+  test("a tester can file a telemetry-only note in their own thread", async () => {
+    const promptsBefore = prompts.length;
+    const r = await testerReport({ text: "tester observation", telemetry: { intent: "note" } });
+    assert.equal(r.status, 200, r.body);
+    const { cardId, intent, delivered } = r.json();
+    assert.equal(intent, "note");
+    assert.equal(delivered, false);
+    const rThread = await call({ url: `${THREAD}?teamId=efi`, headers: bearer(alice) });
+    assert.ok(rThread.json().messages.some((m) => m.cardId === cardId && m.kind === "note"));
+    assert.equal(prompts.length, promptsBefore);
+  });
+
+  test("apply delivers, including when a top-level null overrides a telemetry note", async () => {
+    for (const intent of ["apply", null, ""]) {
+      const r = await ownerReport({ teamId: "oth", text: "file for action", intent, telemetry: { intent: "note" } });
+      assert.equal(r.status, 200, r.body);
+      assert.equal(r.json().intent, "apply");
+      assert.equal(r.json().delivered, true);
+      const card = cardById(r.json().cardId);
+      assert.equal(card.intent, "apply");
+      assert.ok(card.deliveredAt);
+      assert.match(card.text, /- Intent: apply/);
+    }
+  });
+
+  test("invalid intent returns 400 before filing", async () => {
+    const before = cards().length;
+    for (const fields of [{ intent: "later" }, { intent: false }, { telemetry: { intent: "NOTE" } }]) {
+      const r = await ownerReport({ teamId: "efi", text: "invalid intent", ...fields });
+      assert.equal(r.status, 400, r.body);
+    }
+    assert.equal(cards().length, before);
   });
 
   test("teamId is required: missing / blank / non-string is 400, unknown is 404, no bug lane is 409; nothing is parked", async () => {
@@ -404,7 +470,7 @@ describe("PTO-B1b: a remote owner device with a header token", () => {
     for (const headers of [bearer(alice), { "x-vs-device-token": alice }]) {
       const r = await call({ url: REPORT, method: "POST", headers, body: { text: "tester path" } });
       assert.equal(r.status, 200, r.body);
-      assert.deepEqual(Object.keys(r.json()).sort(), ["cardId", "delivered", "laneId", "ok", "threadAgentId"]);
+      assert.deepEqual(Object.keys(r.json()).sort(), ["cardId", "delivered", "intent", "laneId", "ok", "threadAgentId"]);
       const card = cardById(r.json().cardId);
       assert.ok(card.text.startsWith("[Alpha Tester: Alice]\n"));
       assert.equal(card.source, "alpha-tester");
@@ -555,8 +621,17 @@ describe("tester report playable versions", () => {
         return cardById(response.json().cardId);
       };
 
-      const matchedCard = await fileReport({ buildHash: commit, versionId: registeredId });
+      const matchedCard = await fileReport({
+        buildHash: commit,
+        versionId: registeredId,
+        scene: "res://door.tscn",
+        recentActions: [{ action: "interact", t: 100 }],
+        lastFocusedNode: "/root/Main/Door",
+      });
       assert.equal(matchedCard.telemetry.versionId, versionId);
+      assert.match(matchedCard.text, /- Scene: res:\/\/door.tscn/);
+      assert.match(matchedCard.text, /- Recent actions: interact \(100\)/);
+      assert.match(matchedCard.text, /- Last focused: \/root\/Main\/Door/);
       assert.ok(matchedCard.text.includes(`- Build: ${commit}\n- Version: ${versionId}`));
       assert.equal((await fileReport({ buildHash: commit })).telemetry.versionId, versionId);
       assert.equal((await fileReport({ versionId: registeredId })).telemetry.versionId, registeredId);
@@ -578,7 +653,7 @@ describe("tester gating is unchanged", () => {
   test("a tester still defaults to its first Squad, keeps the [Alpha Tester] stamp and the same answer shape", async () => {
     const r = await testerReport({ text: "no teamId" });
     assert.equal(r.status, 200, r.body);
-    assert.deepEqual(Object.keys(r.json()).sort(), ["cardId", "delivered", "laneId", "ok", "threadAgentId"]);
+    assert.deepEqual(Object.keys(r.json()).sort(), ["cardId", "delivered", "intent", "laneId", "ok", "threadAgentId"]);
     const card = cardById(r.json().cardId);
     assert.equal(card.teamId, "efi");
     assert.ok(card.text.startsWith("[Alpha Tester: Alice]\n"));
@@ -618,4 +693,24 @@ describe("tester gating is unchanged", () => {
     assert.equal((await call({ url: "/__vibesquad/settings", headers: bearer(alice) })).status, 403);
     assert.equal((await call({ url: "/__vibesquad/runner/spawn", method: "POST", headers: bearer(alice), body: {} })).status, 403);
   });
+});
+
+
+test("recent action telemetry keeps the newest ten valid records and strips everything else", () => {
+  const valid = Array.from({ length: 13 }, (_, t) => ({ action: `action_${t}`, t }));
+  const tel = api.sanitizeTesterTelemetry({
+    recentActions: [
+      ...valid,
+      { ...valid.at(-1), rawKey: "sensitive" },
+      { action: "x".repeat(65), t: 1 },
+      { action: " ", t: 1 },
+      { action: "infinite", t: Infinity },
+      { action: "string timestamp", t: "1" },
+      null,
+    ],
+    lastFocusedNode: "/root/" + "x".repeat(400),
+  }, { keepUnknown: true });
+  assert.deepEqual(tel.recentActions, [...valid.slice(-9), valid.at(-1)]);
+  assert.equal(tel.lastFocusedNode.length, 300);
+  assert.deepEqual(api.sanitizeTesterTelemetry({ recentActions: "raw", lastFocusedNode: {} }, { keepUnknown: true }), {});
 });
