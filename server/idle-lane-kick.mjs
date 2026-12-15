@@ -5,6 +5,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
+import { checkStudioSpawnGate } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked } from "./studio-scheduler.mjs";
 import { asleepTeamIds, effectiveAgentRole, isLiveAgent, loadTeamsRegistry, readTeamsConfig, resolveAgentIdentity, isDigestAgent } from "./identity.mjs";
 import { isHubLane } from "./lane-pure.mjs";
@@ -331,6 +332,8 @@ export function createIdleLaneKick({
       }
       const fresh = await freshAgent(target.id);
       if (fresh && String(fresh.status ?? "").toLowerCase() !== "idle") continue; // never kick mid-turn
+      if (!checkStudioSpawnGate({ team: lane.teamId, lane: lane.laneId, role: "kick",
+        workId: top.workId, promiseRef: top.promiseRef, kind: top.kind, rootDir, homeDir: baseHome }).allowed) continue;
       const st = itemState.get(`${k}|${item}`);
       if (st) {
         if (st.escalated || t0 - st.at > escalateMs) continue; // 1 kick + 1 escalation per item; no re-kick

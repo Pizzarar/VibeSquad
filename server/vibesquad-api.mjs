@@ -41,6 +41,7 @@ import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
 import * as scheduler from "./studio-scheduler.mjs";
+import * as allocator from "./studio-allocator.mjs";
 import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
@@ -1662,7 +1663,7 @@ function sendCaughtError(req, res, e, what, { fallback = 500, rootDir = REPO_ROO
   const status = st >= 400 && st < 500 ? st : e instanceof SyntaxError ? 400 : ours && fallback < 500 ? fallback : 0;
   if (!status) return sendServerError(res, e, what, st >= 500 && st < 600 ? { status: st } : undefined);
   const body = { ok: false, error: String(e?.message ?? e) };
-  if (status === 409 && e?.code === "IDEMPOTENCY_CONFLICT") body.code = e.code;
+  if (status === 409 && ["IDEMPOTENCY_CONFLICT", "PROMISE_NOT_AUTHORIZED", "PROMISE_STALE"].includes(e?.code)) body.code = e.code;
   if (!res.headersSent) sendFor(req, res, status, body, rootDir);
   return true;
 }
@@ -1676,6 +1677,7 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
     if (req.method === "GET") {
       const params = new URL(req.url, "http://x").searchParams;
       const filter = { ...storage, project: params.get("project"), lane: params.get("lane") };
+      if (route === "/slots") return ok(allocator.studioSlots(storage));
       if (route === "/status") return ok(scheduler.schedulerStatus(filter));
       if (route === "/work") return ok({ work: scheduler.listWork(filter) });
       const match = route.match(/^\/work\/([^/]+)$/);
@@ -1683,9 +1685,18 @@ async function handleScheduler(req, res, path, caller, rootDir, opts) {
     } else if (req.method === "POST") {
       const body = await readCleanBody(req);
       if (!body || typeof body !== "object" || Array.isArray(body)) return sendJson(res, 400, { error: "expected object" });
-      const deps = { ...storage, backend: opts.backend ?? sharedRunnerBackend(), releaseWorkersFn: opts.releaseWorkersFn,
+      const deps = { ...storage, manageSlots: true, authorizePromiseFn: opts.authorizePromiseFn, backend: opts.backend ?? sharedRunnerBackend(), releaseWorkersFn: opts.releaseWorkersFn,
         appendLog: opts.appendLog ?? appendVsLogEntry };
+      if (route === "/allocate") return ok(await allocator.allocateSlots(body, deps));
+      if (route === "/caps") return ok(await allocator.setStudioCaps(body, deps));
       if (route === "/work") return ok({ work: await scheduler.createWork(body, deps) });
+      const workAction = route.match(/^\/work\/([^/]+)\/(block|unblock|evidence-ready|reaction|spend)$/);
+      if (workAction) {
+        const handlers = { block: allocator.markWorkBlocked, unblock: allocator.unblockWork,
+          "evidence-ready": allocator.markExploreEvidenceReady, reaction: allocator.recordOwnerReaction,
+          spend: allocator.recordWorkSpend };
+        return ok({ work: await handlers[workAction[2]](workAction[1], body, deps) });
+      }
       const match = route.match(/^\/work\/([^/]+)\/checkpoint$/);
       if (match) return ok({ work: await scheduler.checkpointWork(match[1], body, deps) });
       const actions = { "/posture": scheduler.setProjectPosture, "/hold": scheduler.holdHere,
