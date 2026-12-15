@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  blueprintUrl, clampViewport, filterBlueprint, fitViewport, indexBlueprint, layoutBlueprint,
+  blueprintMap, blueprintUrl, clampViewport, filterBlueprint, fitViewport, indexBlueprint, layoutBlueprint,
   readBlueprintProject, summarizeHealth, zoomViewport,
 } from "../src/blueprintLogic.ts";
 import { darkroomCloseAction, darkroomUrl } from "../src/darkroomLogic.ts";
@@ -27,7 +27,7 @@ const graph = {
 test("Blueprint places layers deterministically with disjoint nodes and positive padding", () => {
   const layout = layoutBlueprint(nodes);
   assert.deepEqual(layout, layoutBlueprint([...nodes].reverse()));
-  assert.deepEqual(layout.groups.map(({ kind }) => kind), ["control", "screen", "system"]);
+  assert.deepEqual(layout.groups.map(({ kind }) => kind), ["screen", "system", "control"]);
   const boxes = [...layout.placements.values()];
   for (const [i, a] of boxes.entries()) {
     assert.ok(a.x > 0 && a.y > 0 && a.x + a.width < layout.width && a.y + a.height < layout.height);
@@ -60,7 +60,7 @@ test("Blueprint camera clamps zoom and pan, fits the graph, and preserves the zo
   const view = { x: -100, y: -120, scale: 1 };
   assert.deepEqual(zoomViewport(view, 2, anchor, stage, graph), { x: -520, y: -480, scale: 2 });
   assert.equal(zoomViewport(view, 100, anchor, stage, graph).scale, 2.5);
-  assert.equal(zoomViewport(view, 0.01, anchor, stage, graph).scale, 0.25);
+  assert.equal(zoomViewport(view, 0.01, anchor, stage, graph).scale, 0.15);
 });
 
 test("Blueprint URLs keep workspace parameters and hashes while replacing other stations", () => {
@@ -75,4 +75,30 @@ test("Blueprint URLs keep workspace parameters and hashes while replacing other 
   assert.equal(darkroomCloseAction("alpha", "alpha", false), "back");
   assert.equal(darkroomCloseAction("alpha", undefined, false), "replace");
   assert.equal(darkroomCloseAction("alpha", "alpha", true), "replace");
+});
+
+test("Blueprint rolls controls into parent cards and keeps unwired matches actionable", () => {
+  const nested = nodes.map((node) => node.kind === "control" ? { ...node, parentId: "home" } : node);
+  const index = indexBlueprint({ ...graph, nodes: nested });
+  assert.deepEqual(index.controls.get("home"), nested.slice(0, 2));
+  const map = (health, search = "", expanded = false) => blueprintMap(nested, index, health, search, expanded);
+  assert.deepEqual(map("all").nodes, nested.slice(2));
+  assert.equal(map("all").endpoints.get("play"), "home");
+  assert.deepEqual(map("unwired").nodes, [nested[2]]);
+  assert.deepEqual(map("all", "pause").nodes, [nested[2]]);
+  assert.deepEqual(map("unwired", "", true).nodes, [nested[0]]);
+  assert.equal(map("all", "", true).endpoints.get("play"), "play");
+});
+
+test("Blueprint wraps 1,000 nodes into a bounded grid at readable initial zoom", () => {
+  const many = Array.from({ length: 1000 }, (_, i) => ({
+    ...nodes[2], id: String(i), label: "Screen " + String(i).padStart(4, "0"),
+  }));
+  const layout = layoutBlueprint(many);
+  const stage = { width: 1280, height: 800 };
+  const columns = new Set([...layout.placements.values()].map(({ x }) => x));
+  assert.equal(layout.placements.size, 1000);
+  assert.ok(columns.size > 10);
+  assert.ok(layout.width / layout.height > 0.5 && layout.width / layout.height < 2);
+  assert.deepEqual(fitViewport(stage, layout, 1), { x: 0, y: 0, scale: 1 });
 });

@@ -35,6 +35,8 @@ export function validateGraph(graph) {
   requireValid(graph?.version === GRAPH_VERSION && string(graph.root) &&
     string(graph.scannedAt) && Number.isFinite(Date.parse(graph.scannedAt)) &&
     typeof graph.cached === "boolean" && typeof graph.truncated === "boolean", "metadata");
+  requireValid(optional(graph.truncationReasons, (reasons) =>
+    graph.truncated && Array.isArray(reasons) && reasons.every(string)), "truncation reasons");
   requireValid(graph.limits && Object.values(graph.limits).every((limit) =>
     Number.isSafeInteger(limit) && limit >= 0), "limits");
   requireValid(Array.isArray(graph.adapters) && unique(graph.adapters) &&
@@ -66,9 +68,10 @@ export function validateGraph(graph) {
   return graph;
 }
 
-export function buildGraph({ root, scannedAt, limits, truncated, results }) {
+export function buildGraph({ root, scannedAt, limits, truncated, truncationReasons, results }) {
   const graph = {
     version: GRAPH_VERSION, root, scannedAt, limits, truncated, cached: false,
+    ...(truncationReasons?.length ? { truncationReasons } : {}),
     adapters: results.map(({ adapter }) => adapter).sort(),
     nodes: results.flatMap(({ nodes }) => nodes).sort(byId),
     edges: results.flatMap(({ edges }) => edges).sort(byId),

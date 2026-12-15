@@ -151,6 +151,7 @@ test("Godot suppresses unwired findings when truncation skips a connecting scrip
   put("z.gd", "extends Control\nfunc _ready():\n    $Buy.pressed.connect(_buy)\nfunc _buy():\n    pass");
   const truncated = scanBlueprint(root, { maxFiles: 1 });
   assert.equal(truncated.truncated, true);
+  assert.deepEqual(truncated.truncationReasons, ["File cap hit (limit: 1)."]);
   assert.ok(truncated.nodes.some(({ label }) => label === "Buy"));
   assert.ok(truncated.nodes.every(({ file }) => file !== "z.gd"));
   assert.deepEqual(truncated.issues, []);

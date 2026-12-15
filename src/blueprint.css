@@ -8,7 +8,6 @@
   --bp-active: #4fd6cf;
   --bp-issue: #ffdf99;
   --bp-grid: #a999de29;
-  --bp-wash: #48386e;
   position: fixed;
   inset: 0;
   display: flex;
@@ -29,7 +28,6 @@ html[data-theme="light"] .bp-root {
   --bp-active: #005957;
   --bp-issue: #713b12;
   --bp-grid: #4e386025;
-  --bp-wash: #e0c4f2;
 }
 
 html:root .bp-root :is(button, input) {
@@ -90,6 +88,7 @@ html:root .bp-root .bp-header .project-tabs button.boring-switch-pill.on {
 }
 
 .bp-tools button span { margin-left: 4px; font-variant-numeric: tabular-nums; }
+html:root .bp-root button.bp-controls { border-radius: 999px; }
 .bp-toolbar input { width: min(100%, 210px); }
 .bp-toolbar input::placeholder { color: var(--bp-muted); opacity: 1; }
 .bp-zoom output { min-width: 37px; text-align: center; font-variant-numeric: tabular-nums; }
@@ -105,16 +104,19 @@ html:root .bp-root .bp-header .project-tabs button.boring-switch-pill.on {
   cursor: grab;
   touch-action: none;
   background:
-    radial-gradient(ellipse 36px 7px at calc(100% - 32px) 16px, var(--bp-grid) 92%, transparent 100%),
     repeating-linear-gradient(0deg, var(--bp-grid) 0 1px, transparent 1px 24px),
     repeating-linear-gradient(90deg, var(--bp-grid) 0 1px, transparent 1px 24px),
-    radial-gradient(ellipse at 95% 0%, var(--bp-wash), var(--bp-bg) 68%);
+    var(--bp-bg);
 }
 .bp-stage:active { cursor: grabbing; }
 .bp-map { position: absolute; inset: 0 auto auto 0; transform-origin: top left; user-select: none; }
-.bp-edges { position: absolute; inset: 0; pointer-events: none; fill: var(--bp-active); }
-.bp-edge { fill: none; stroke: var(--bp-muted); stroke-width: 1.5; }
-.bp-edge[data-active="true"] { stroke: var(--bp-active); stroke-width: 2.5; }
+.bp-edges { position: absolute; inset: 0; pointer-events: none; }
+.bp-edge-target { cursor: pointer; color: var(--bp-muted); opacity: 0.28; }
+.bp-edge-target[data-state="dim"] { opacity: 0.08; }
+.bp-edge-target:is([data-state="active"], :focus-visible) { color: var(--bp-active); opacity: 1; }
+.bp-edge { fill: none; stroke: currentColor; stroke-width: 1.5; }
+.bp-edge-target:is([data-state="active"], :focus-visible) .bp-edge { stroke-width: 2.5; }
+.bp-edges marker path { fill: context-stroke; }
 .bp-layer {
   position: absolute;
   top: 24px;
@@ -141,7 +143,14 @@ html:root .bp-root .bp-node[aria-pressed="true"] {
   background: var(--bp-control);
   box-shadow: inset 0 0 0 1px var(--bp-active);
 }
-.bp-node strong { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bp-node strong {
+  display: -webkit-box;
+  max-width: 100%;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
 .bp-badges {
   display: flex;
   flex-wrap: wrap;
@@ -164,6 +173,8 @@ html:root .bp-root .bp-node[aria-pressed="true"] {
   border-left: 1px solid var(--bp-line);
   background: var(--bp-panel);
 }
+.bp-inspector header { display: flex; align-items: start; justify-content: space-between; gap: 8px; }
+.bp-inspector li .bp-badge { margin-left: 6px; }
 .bp-inspector h2 { margin: 0 0 4px; font-size: 16px; }
 .bp-inspector h3 { margin: 14px 0 4px; font-size: 14px; }
 .bp-inspector p { margin: 0; color: var(--bp-muted); }

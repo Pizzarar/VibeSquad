@@ -14,8 +14,8 @@ const now = new Date().toISOString();
 const source = { file: "src/Home.tsx", line: 14 };
 const makeNode = (id, kind, label, status = "ok") => ({ id, kind, label, status, adapter: "react", ...source });
 const nodes = [
-  makeNode("play", "control", "Play"),
-  makeNode("settings", "control", "Settings", "unwired"),
+  { ...makeNode("play", "control", "Play"), parentId: "home" },
+  { ...makeNode("settings", "control", "Settings", "unwired"), parentId: "home" },
   makeNode("home", "screen", "Home"),
   makeNode("hidden", "screen", "Hidden", "dead"),
   makeNode("duplicate", "screen", "Home Copy", "duplicate"),
@@ -76,6 +76,10 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, and
   const cwd = await mkdtemp(join(process.env.VS_TEST_TMPDIR || join(homedir(), ".cache", "vs-test-tmp"), "blueprint-"));
   t.after(() => rm(cwd, { recursive: true, force: true }));
   const graph = buildGraph({ root: cwd, scannedAt: now, limits: {}, truncated: false, results: [{ adapter: "react", nodes, edges, issues }] });
+  const largeNodes = Array.from({ length: 96 }, (_, i) =>
+    makeNode("screen-" + i, "screen", "Screen " + String(i).padStart(2, "0")));
+  const farEdge = { id: "far", from: "screen-0", to: "screen-95", kind: "nav", ...source };
+  const largeGraph = { ...graph, nodes: largeNodes, issues: [], edges: [farEdge] };
   const agents = [{
     id: "rn-blueprint-test", title: "Blueprint Test Lead", provider: "fixture", model: null, status: "idle",
     labels: { team: project.id, lane: project.id, role: "lead", profile: "Lead" },
@@ -109,7 +113,9 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, and
           requests.push(refresh);
           if (graphResponse === "error") return route.fulfill({ status: 503, json: { error: "Scanner unavailable." } });
           if (graphResponse === "empty") return route.fulfill({ json: { ...graph, nodes: [], edges: [], issues: [] } });
-          return route.fulfill({ json: { ...graph, truncated: refresh === "1" } });
+          if (graphResponse === "large") return route.fulfill({ json: largeGraph });
+          return route.fulfill({ json: { ...graph, truncated: refresh === "1",
+            truncationReasons: refresh === "1" ? ["File cap hit (limit: 400)."] : undefined } });
         }
         if (url.pathname.startsWith("/__vibesquad/")) return route.fulfill({ json: { ok: true } });
         return route.continue();
@@ -132,45 +138,94 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, and
     await station("bp");
     const node = (name) => root.locator(".bp-node").filter({ has: page.getByText(name, { exact: true }) });
     await node("Home").waitFor();
-    assert.equal(await root.locator(".bp-node").count(), 6);
-    assert.equal(await root.locator(".bp-edge[marker-end]").count(), 2);
-    assert.deepEqual((await root.locator(".bp-badge").allTextContents()).sort(), ["dead-screen", "duplicate", "unwired-control"]);
+    assert.equal(await root.locator(".bp-node").count(), 4);
+    assert.equal(await root.locator(".bp-edge[marker-end]").count(), 1);
+    assert.deepEqual((await root.locator(".bp-badge").allTextContents()).sort(), ["1 Unwired", "Dead", "Duplicate"]);
+    assert.match(await node("Home").textContent(), /2 controls/);
     const inspector = root.getByRole("complementary", { name: "Inspector" });
     const toggle = root.getByRole("button", { name: "Inspector", exact: true });
+    const closeInspector = inspector.getByRole("button", { name: "Close inspector" });
+    const stage = root.getByRole("region", { name: "Blueprint canvas" });
+    const search = root.getByRole("searchbox");
+    const zoom = root.getByLabel("Zoom level");
+    const map = root.locator(".bp-map");
     assert.equal(await toggle.getAttribute("aria-expanded"), "false");
-    assert.equal(await inspector.count(), 0);
-    await node("Home").click();
-    await inspector.getByText("src/Home.tsx:14", { exact: true }).first().waitFor();
+
+    const connection = root.getByRole("button", { name: "state: Home to Game State" });
+    const point = await connection.locator("path").first().evaluate((path) => {
+      const midpoint = path.getPointAtLength(path.getTotalLength() / 2);
+      const result = midpoint.matrixTransform(path.getScreenCTM());
+      return { x: result.x, y: result.y };
+    });
+    await page.mouse.click(point.x, point.y);
+    await inspector.getByRole("heading", { name: "Connection" }).waitFor();
+    for (const detail of ["Kind", "state", "Source", "Target", "src/Home.tsx:14"]) {
+      await inspector.getByText(detail, { exact: true }).waitFor();
+    }
+    await inspector.getByRole("button", { name: "Home", exact: true }).click();
+    await inspector.getByRole("heading", { name: "Controls (2)" }).waitFor();
+    await inspector.getByRole("button", { name: "Settings" }).waitFor();
     await inspector.getByRole("button", { name: "Game State", exact: true }).click();
     await inspector.getByRole("heading", { name: "Game State" }).waitFor();
-    await toggle.click();
-    assert.equal(await inspector.count(), 0);
+    const assertCentered = async (target) => {
+      await page.waitForFunction((label) => {
+        const stage = document.querySelector(".bp-stage").getBoundingClientRect();
+        const node = [...document.querySelectorAll(".bp-node")]
+          .find((element) => element.querySelector("strong").textContent === label).getBoundingClientRect();
+        return Math.abs(stage.left + stage.width / 2 - node.left - node.width / 2) < 2 &&
+          Math.abs(stage.top + stage.height / 2 - node.top - node.height / 2) < 2;
+      }, target);
+    };
+    await assertCentered("Game State");
 
-    for (const [filter, label] of [["Dead", "Hidden"], ["Unwired", "Settings"], ["Duplicate", "Home Copy"]]) {
-      await root.getByRole("button", { name: `${filter} 1`, exact: true }).click();
+    const filterBy = (name) => root.getByRole("button", { name, exact: true }).click();
+    await filterBy("Unwired 1");
+    await inspector.waitFor({ state: "hidden" });
+    assert.equal(await root.locator(".bp-node").count(), 1);
+    assert.match(await node("Home").textContent(), /1 Unwired/);
+    await root.getByRole("button", { name: "Show controls" }).click();
+    assert.equal(await node("Settings").count(), 1);
+    await filterBy("All 6");
+    assert.equal(await root.locator(".bp-node").count(), 6);
+    assert.equal(await root.locator(".bp-edge[marker-end]").count(), 2);
+    await root.getByRole("button", { name: "Fit", exact: true }).click();
+    await node("Play").hover();
+    assert.equal(await root.getByRole("button", { name: "nav: Play to Home" }).evaluate((edge) =>
+      getComputedStyle(edge).opacity), "1");
+    assert.equal(await connection.evaluate((edge) => getComputedStyle(edge).opacity), "0.08");
+    await root.getByRole("button", { name: "Controls (2)", exact: true }).click();
+    assert.equal(await root.locator(".bp-node").count(), 4);
+    for (const [filter, label] of [["Dead 1", "Hidden"], ["Duplicate 1", "Home Copy"]]) {
+      await filterBy(filter);
       assert.equal(await root.locator(".bp-node").count(), 1);
       assert.equal(await node(label).count(), 1);
     }
-    await root.getByRole("button", { name: "All 6", exact: true }).click();
-    await root.getByRole("searchbox").fill("settings");
-    assert.equal(await node("Settings").count(), 1);
-    assert.equal(await root.locator(".bp-node").count(), 1);
-    await root.getByRole("searchbox").clear();
-    const zoom = root.getByLabel("Zoom level");
-    const original = await zoom.textContent();
-    await root.getByRole("button", { name: "Zoom in" }).click();
-    assert.notEqual(await zoom.textContent(), original);
-    await root.getByRole("button", { name: "Zoom in" }).click();
-    const map = root.locator(".bp-map");
-    const beforePan = await map.evaluate((element) => element.style.transform);
-    const stage = await root.getByRole("region", { name: "Blueprint canvas" }).boundingBox();
-    await page.mouse.move(stage.x + stage.width - 30, stage.y + stage.height - 40);
-    await page.mouse.down();
-    await page.mouse.move(stage.x + stage.width - 180, stage.y + stage.height - 40);
-    await page.mouse.up();
-    assert.notEqual(await map.evaluate((element) => element.style.transform), beforePan);
+    await filterBy("All 6");
+    await connection.focus();
+    await page.keyboard.press("Enter");
+    await inspector.getByRole("heading", { name: "Connection" }).waitFor();
+    await search.fill("settings");
+    await inspector.waitFor({ state: "hidden" });
+    assert.equal(await node("Home").count(), 1);
+    await search.clear();
+    await connection.focus();
+    await page.keyboard.press("Space");
+    await inspector.getByRole("heading", { name: "Connection" }).waitFor();
+    await closeInspector.click();
+    await inspector.waitFor({ state: "hidden" });
+    await node("Home").click();
+    await search.fill("home");
+    await page.keyboard.press("Escape");
+    assert.equal(await search.inputValue(), "");
+    assert.equal(await search.evaluate((el) => el === document.activeElement), false);
+    await inspector.getByRole("heading", { name: "Home", exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await inspector.waitFor({ state: "hidden" });
+    assert.equal(await node("Home").getAttribute("aria-pressed"), "false");
+    await station("bp");
     await root.getByRole("button", { name: "Refresh" }).click();
     await root.getByText("Scan limit reached.", { exact: false }).waitFor();
+    await root.getByText("File cap hit (limit: 400).", { exact: false }).waitFor();
     assert.deepEqual(requests, [null, "1"]);
 
     await root.getByRole("button", { name: "Fit", exact: true }).click();
@@ -221,6 +276,38 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, and
     graphResponse = "empty";
     await root.getByRole("button", { name: "Refresh" }).click();
     await root.getByText("No screens, controls, or systems found.").waitFor();
+    graphResponse = "large";
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(workspace + "&bp=" + project.id);
+    await node("Screen 00").waitFor();
+    assert.equal(await zoom.textContent(), "100%");
+    assert.equal(await root.locator(".bp-node").count(), 96);
+    const dimensions = await map.evaluate((element) => ({
+      width: element.offsetWidth, height: element.offsetHeight,
+      labelSize: parseFloat(getComputedStyle(element.querySelector("strong")).fontSize),
+    }));
+    assert.ok(dimensions.width / dimensions.height > 0.5 && dimensions.width / dimensions.height < 2);
+    assert.ok(dimensions.labelSize >= 12);
+    const box = await stage.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.wheel(240, 300);
+    await page.waitForFunction(() => {
+      const { e, f } = new DOMMatrix(getComputedStyle(document.querySelector(".bp-map")).transform);
+      return e < 0 && f < 0;
+    });
+    assert.equal(await zoom.textContent(), "100%");
+    await page.keyboard.down("Control");
+    await page.mouse.wheel(0, -120);
+    await page.keyboard.up("Control");
+    await page.waitForFunction(() => document.querySelector(".bp-zoom output").textContent === "115%");
+    await root.getByRole("button", { name: "Zoom out" }).click();
+    assert.equal(await zoom.textContent(), "92%");
+    await root.getByRole("button", { name: "Fit", exact: true }).click();
+    assert.ok(parseInt(await zoom.textContent(), 10) >= 15);
+    await page.goto(workspace + "&bp=" + project.id);
+    await node("Screen 00").click();
+    await inspector.getByRole("button", { name: "Screen 95" }).click();
+    await assertCentered("Screen 95");
     assert.deepEqual(pageErrors, []);
   });
 });

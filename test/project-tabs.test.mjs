@@ -24,11 +24,17 @@ writeFileSync(
   `export const openDarkroom = (...args) => globalThis.__sbCalls.push(["openDarkroom", ...args]);
 export const closeDarkroom = (...args) => globalThis.__sbCalls.push(["closeDarkroom", ...args]);`,
 );
+writeFileSync(
+  join(dir, "blueprintNavigation.mjs"),
+  `export const openBlueprint = (...args) => globalThis.__sbCalls.push(["openBlueprint", ...args]);
+export const closeBlueprint = (...args) => globalThis.__sbCalls.push(["closeBlueprint", ...args]);`,
+);
 const tabsCode = transformSync("ProjectTabs.tsx", src("ProjectTabs.tsx"), { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`)
   .replace(/from "\.\/StorybookView"/, `from "./StorybookView.mjs"`)
-  .replace(/from "\.\/darkroomNavigation"/, `from "./darkroomNavigation.mjs"`);
+  .replace(/from "\.\/darkroomNavigation"/, `from "./darkroomNavigation.mjs"`)
+  .replace(/from "\.\/blueprintNavigation"/, `from "./blueprintNavigation.mjs"`);
 writeFileSync(join(dir, "ProjectTabs.mjs"), tabsCode);
 const { ProjectTabs } = await import(pathToFileURL(join(dir, "ProjectTabs.mjs")).href);
 
@@ -78,6 +84,13 @@ test("ProjectTabs: Darkroom is available even when Storybook is absent", () => {
   assert.deepEqual(globalThis.__sbCalls, [["openDarkroom", "p1", "Proj"], ["closeDarkroom"]]);
 });
 
+test("ProjectTabs: Blueprint is available from Code and closes with Back semantics", () => {
+  globalThis.__sbCalls = [];
+  find(ProjectTabs({ projectId: "p1", name: "Proj", active: "code" }), "project-tab-blueprint").props.onClick();
+  find(ProjectTabs({ projectId: "p1", active: "blueprint" }), "project-tab-code").props.onClick();
+  assert.deepEqual(globalThis.__sbCalls, [["openBlueprint", "p1", "Proj"], ["closeBlueprint"]]);
+});
+
 // ── StorybookView present probe + ?sb= round-trip (structural: StorybookView.tsx imports a CSS file, so it is
 //    verified as source text, the same technique the probe-notify test in storybook-view-logic.test.mjs uses) ──
 test("useStorybookPresent: known 2xx -> present; 404/error/unknown stay hidden; one HEAD per project", () => {
@@ -97,7 +110,7 @@ test("?sb= round-trips: open pushes ?sb=, and a reload restores the target from 
   assert.ok(s.includes('history.pushState({ sb: projectId }, "", withSb(projectId))'), "openStorybook writes ?sb=");
   assert.ok(s.includes("const id0 = urlProject();"), "reload reads ?sb=");
   assert.ok(s.includes("target = id0 ? { projectId: id0, name: id0 } : null;"), "reload restores the Storybook target");
-  assert.ok(s.includes('new URLSearchParams(location.search).get("sb")'), "?sb= parsed from the query string");
+  assert.ok(s.includes('return params.get("sb") || params.get("storybook") || null;'), "?sb= parsed from the query string");
 });
 
 test("BoringAde topbar: project tabs render next to the breadcrumb in project-scoped modes", () => {

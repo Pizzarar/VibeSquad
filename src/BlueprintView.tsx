@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { closeBlueprint, useBlueprintTarget } from "./blueprintNavigation";
 import {
-  clampViewport, edgePath, filterBlueprint, fitViewport, healthLabels, indexBlueprint,
+  blueprintMap, centerViewport, clampViewport, edgePath, fitViewport, healthLabels, indexBlueprint, issueLabel, nodeBadges,
   layoutBlueprint, summarizeHealth, zoomViewport,
   type BlueprintEdge, type BlueprintGraph, type BlueprintNode, type HealthFilter, type Viewport,
 } from "./blueprintLogic";
@@ -19,11 +19,16 @@ function locationLabel(source: { file: string; line: number }) {
   return `${source.file}:${source.line}`;
 }
 
-function BlueprintInspector({ node, index, select }: {
+type Selection = { kind: "node" | "edge"; id: string };
+
+function BlueprintInspector({ node, edge, index, select, close }: {
   node?: BlueprintNode;
+  edge?: BlueprintEdge;
   index: ReturnType<typeof indexBlueprint>;
   select: (id: string) => void;
+  close: () => void;
 }) {
+  const controls = node ? index.controls.get(node.id) ?? [] : [];
   const connections = (edges: BlueprintEdge[], end: "from" | "to") => edges.length
     ? <ul>{edges.map((edge) => (
         <li key={edge.id}>
@@ -37,23 +42,44 @@ function BlueprintInspector({ node, index, select }: {
 
   return (
     <aside className="bp-inspector" id="bp-inspector" aria-label="Inspector">
-      <h2>{node?.label ?? "Inspector"}</h2>
-      {node ? <>
+      <header>
+        <h2>{node?.label ?? (edge ? "Connection" : "Inspector")}</h2>
+        <button type="button" aria-label="Close inspector" onClick={close}>×</button>
+      </header>
+      {edge ? <>
+        <code>{locationLabel(edge)}</code>
+        <dl>
+          <dt>Kind</dt><dd>{edge.kind}{edge.label && ` · ${edge.label}`}</dd>
+          <dt>Source</dt><dd><button type="button" onClick={() => select(edge.from)}>{index.nodes.get(edge.from)?.label}</button></dd>
+          <dt>Target</dt><dd><button type="button" onClick={() => select(edge.to)}>{index.nodes.get(edge.to)?.label}</button></dd>
+        </dl>
+      </> : node ? <>
         <code>{locationLabel(node)}</code>
         <dl>
           <dt>Adapter</dt><dd>{node.adapter}</dd>
           <dt>Kind</dt><dd>{node.kind}</dd>
-          <dt>Status</dt><dd>{node.status}</dd>
+          <dt>Status</dt><dd>{node.status === "ok" ? "OK" : healthLabels[node.status]}</dd>
         </dl>
         <h3>Issues</h3>
         {issues.length ? <ul>{issues.map((issue) => (
-          <li key={issue.id}><strong>{issue.kind}</strong><div>{issue.message}</div><code>{locationLabel(issue)}</code></li>
+          <li key={issue.id}><strong>{issueLabel(issue.kind)}</strong><div>{issue.message}</div><code>{locationLabel(issue)}</code></li>
         ))}</ul> : <p>None</p>}
+        {!!controls.length && <>
+          <h3>Controls ({controls.length})</h3>
+          <ul>{controls.map((control) => (
+            <li key={control.id}>
+              <button type="button" onClick={() => select(control.id)}>{control.label}</button>
+              {nodeBadges(control, index.issues.get(control.id) ?? []).map((label) => (
+                <span className="bp-badge" key={label}>{label}</span>
+              ))}
+            </li>
+          ))}</ul>
+        </>}
         <h3>Incoming</h3>
         {connections(index.incoming.get(node.id) ?? [], "from")}
         <h3>Outgoing</h3>
         {connections(index.outgoing.get(node.id) ?? [], "to")}
-      </> : <p>Select a node to inspect its source and connections.</p>}
+      </> : <p>Select a node or connection to inspect it.</p>}
     </aside>
   );
 }
@@ -67,7 +93,11 @@ function BlueprintView({ projectId, name, onClose }: { projectId: string; name: 
   const cwd = useRef<string | undefined>(undefined);
   const [health, setHealth] = useState<HealthFilter>("all");
   const [search, setSearch] = useState("");
-  const [selected, setSelected] = useState("");
+  const [showControls, setShowControls] = useState(false);
+  const [selected, setSelected] = useState<Selection>();
+  const [hovered, setHovered] = useState<Selection>();
+  const [center, setCenter] = useState<string>();
+  const searchRef = useRef<HTMLInputElement>(null);
   const [inspector, setInspector] = useState(false);
   const [camera, setCamera] = useState<Viewport>();
   const [stage, setStage] = useState({ width: 1, height: 1 });
@@ -105,11 +135,21 @@ function BlueprintView({ projectId, name, onClose }: { projectId: string; name: 
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
           document.querySelector(".modal-back, [role='dialog']")) return;
       event.preventDefault();
-      onClose();
+      if (search || document.activeElement === searchRef.current) {
+        if (search) {
+          setSearch("");
+          setCenter(undefined);
+          setCamera(undefined);
+        }
+        searchRef.current?.blur();
+      } else if (inspector || selected) {
+        setSelected(undefined);
+        setInspector(false);
+      } else onClose();
     }
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [onClose]);
+  }, [inspector, onClose, search, selected]);
 
   useLayoutEffect(() => {
     const element = stageRef.current;
@@ -124,23 +164,30 @@ function BlueprintView({ projectId, name, onClose }: { projectId: string; name: 
   const data = graph ?? emptyGraph;
   const index = useMemo(() => indexBlueprint(data), [data]);
   const counts = useMemo(() => summarizeHealth(data.nodes, index.issues), [data, index]);
-  const layout = useMemo(
-    () => layoutBlueprint(filterBlueprint(data.nodes, index.issues, health, search)),
-    [data, index, health, search],
+  const controlCount = useMemo(() => data.nodes.filter((node) => node.kind === "control").length, [data]);
+  const map = useMemo(
+    () => blueprintMap(data.nodes, index, health, search, showControls),
+    [data, index, health, search, showControls],
   );
-  const edges = useMemo(() => {
-    const parallel = new Map<string, number>();
-    return data.edges.flatMap((edge) => {
-      const from = layout.placements.get(edge.from);
-      const to = layout.placements.get(edge.to);
-      if (!from || !to) return [];
-      const key = JSON.stringify([edge.from, edge.to]);
-      const ordinal = parallel.get(key) ?? 0;
-      parallel.set(key, ordinal + 1);
-      return [{ edge, path: edgePath(from, to, ordinal) }];
-    });
-  }, [data, layout]);
-  const view = camera ? clampViewport(camera, stage, layout) : fitViewport(stage, layout, 0.7);
+  const layout = useMemo(() => layoutBlueprint(map.nodes), [map]);
+  const edges = useMemo(() => data.edges.flatMap((edge, ordinal) => {
+    const from = layout.placements.get(map.endpoints.get(edge.from) ?? "");
+    const to = layout.placements.get(map.endpoints.get(edge.to) ?? "");
+    if (!from || !to || (from === to && (edge.from !== from.node.id || edge.to !== to.node.id))) return [];
+    return [{ edge, from: from.node.id, to: to.node.id, path: edgePath(from, to, ordinal) }];
+  }), [data, layout, map]);
+  const selectionVisible = !selected || (selected.kind === "node"
+    ? layout.placements.has(selected.id)
+    : edges.some(({ edge }) => edge.id === selected.id));
+  useLayoutEffect(() => {
+    if (!selectionVisible) {
+      setSelected(undefined);
+      setInspector(false);
+    }
+  }, [selectionVisible]);
+  const centered = center ? layout.placements.get(center) : undefined;
+  const baseView = camera ?? fitViewport(stage, layout, 1);
+  const view = centered ? centerViewport(baseView, centered, stage) : clampViewport(baseView, stage, layout);
   const viewRef = useRef(view);
   viewRef.current = view;
 
@@ -148,29 +195,64 @@ function BlueprintView({ projectId, name, onClose }: { projectId: string; name: 
     const element = stageRef.current;
     if (!element) return;
     const wheel = (event: WheelEvent) => {
-      const bounds = element.getBoundingClientRect();
       event.preventDefault();
-      const anchor = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
-      setCamera((previous) => zoomViewport(previous ?? viewRef.current, event.deltaY < 0 ? 1.15 : 1 / 1.15, anchor, stage, layout));
+      const current = viewRef.current;
+      let next: Viewport;
+      if (event.ctrlKey || event.metaKey) {
+        if (!event.deltaY) return;
+        const bounds = element.getBoundingClientRect();
+        const anchor = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+        next = zoomViewport(current, event.deltaY < 0 ? 1.15 : 1 / 1.15, anchor, stage, layout);
+      } else {
+        const units = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? stage.height : 1;
+        next = clampViewport({ ...current, x: current.x - units * event.deltaX, y: current.y - units * event.deltaY }, stage, layout);
+      }
+      setCenter(undefined);
+      setCamera(next);
     };
     element.addEventListener("wheel", wheel, { passive: false });
     return () => element.removeEventListener("wheel", wheel);
   }, [stage, layout]);
 
-  const zoom = (factor: number) => setCamera(zoomViewport(view, factor, { x: stage.width / 2, y: stage.height / 2 }, stage, layout));
-  const select = (id: string) => {
-    setSelected(id);
+  const moveCamera = (next?: Viewport) => {
+    setCenter(undefined);
+    setCamera(next);
+  };
+  const zoom = (factor: number) => moveCamera(zoomViewport(view, factor, { x: stage.width / 2, y: stage.height / 2 }, stage, layout));
+  const closeInspector = () => {
+    setSelected(undefined);
+    setInspector(false);
+  };
+  const select = (selection: Selection) => {
+    setSelected(selection);
     setInspector(true);
   };
+  function jumpToNode(id: string) {
+    if (!layout.placements.has(id)) {
+      setHealth("all");
+      setSearch("");
+      if (index.nodes.get(id)?.kind === "control") setShowControls(true);
+    }
+    setCamera(view);
+    setCenter(id);
+    select({ kind: "node", id });
+  }
+  const active = hovered ?? (selectionVisible ? selected : undefined);
+  const edgeState = (edge: BlueprintEdge, from: string, to: string) => {
+    if (!active) return "idle";
+    const matches = active.kind === "edge" ? active.id === edge.id
+      : [from, to, edge.from, edge.to].includes(active.id);
+    return matches ? "active" : "dim";
+  };
   function startPan(event: PointerEvent<HTMLDivElement>) {
-    if (event.button !== 0 || drag.current || (event.target as Element).closest("button")) return;
+    if (event.button !== 0 || drag.current || (event.target as Element).closest("button, [role=button]")) return;
     event.currentTarget.setPointerCapture(event.pointerId);
     drag.current = { id: event.pointerId, x: event.clientX, y: event.clientY, view };
   }
   function pan(event: PointerEvent<HTMLDivElement>) {
     const start = drag.current;
     if (start?.id !== event.pointerId) return;
-    setCamera(clampViewport({
+    moveCamera(clampViewport({
       x: start.view.x + event.clientX - start.x,
       y: start.view.y + event.clientY - start.y,
       scale: start.view.scale,
@@ -189,17 +271,22 @@ function BlueprintView({ projectId, name, onClose }: { projectId: string; name: 
           {filters.map((filter) => (
             <button key={filter} type="button" aria-pressed={health === filter} onClick={() => {
               setHealth(filter);
-              setCamera(undefined);
+              setHovered(undefined);
+              moveCamera();
             }}>{healthLabels[filter]} <span>{counts[filter]}</span></button>
           ))}
         </div>
-        <input type="search" aria-label="Search Blueprint" placeholder="Search nodes" value={search}
-          onChange={(event) => { setSearch(event.target.value); setCamera(undefined); }} />
+        <input ref={searchRef} type="search" aria-label="Search Blueprint" placeholder="Search nodes" value={search}
+          onChange={(event) => { setSearch(event.target.value); setHovered(undefined); moveCamera(); }} />
+        <button className="bp-controls" type="button" aria-pressed={showControls} disabled={!controlCount}
+          onClick={() => { setShowControls(!showControls); setHovered(undefined); moveCamera(); }}>
+          {showControls ? `Controls (${controlCount})` : "Show controls"}
+        </button>
         <div className="bp-tools bp-zoom" role="group" aria-label="Canvas zoom">
           <button type="button" aria-label="Zoom out" onClick={() => zoom(1 / 1.25)}>−</button>
           <output aria-label="Zoom level">{Math.round(view.scale * 100)}%</output>
           <button type="button" aria-label="Zoom in" onClick={() => zoom(1.25)}>+</button>
-          <button type="button" onClick={() => setCamera(fitViewport(stage, layout))}>Fit</button>
+          <button type="button" onClick={() => moveCamera(fitViewport(stage, layout, 0.15))}>Fit</button>
         </div>
         <button type="button" aria-busy={busy} disabled={busy} onClick={() => {
           setError("");
@@ -207,10 +294,12 @@ function BlueprintView({ projectId, name, onClose }: { projectId: string; name: 
           setAttempt((previous) => previous + 1);
         }}>Refresh</button>
         <button type="button" aria-expanded={inspector} aria-controls={inspector ? "bp-inspector" : undefined}
-          onClick={() => setInspector(!inspector)}>Inspector</button>
+          onClick={() => inspector ? closeInspector() : setInspector(true)}>Inspector</button>
       </div>
       {error && <p className="bp-notice" role="alert">Couldn’t load Blueprint. {error}</p>}
-      {graph?.truncated && <p className="bp-notice" role="status">Scan limit reached. This map shows partial results.</p>}
+      {graph?.truncated && <p className="bp-notice" role="status">Scan limit reached. This map shows partial results.
+        {!!graph.truncationReasons?.length && ` ${graph.truncationReasons.join(" · ")}`}
+      </p>}
       {busy && <p className="bp-notice" role="status">{graph ? "Refreshing Blueprint…" : "Loading Blueprint…"}</p>}
       <div className="bp-layout">
         <div className="bp-stage" ref={stageRef} role="region" aria-label="Blueprint canvas" tabIndex={0}
@@ -220,45 +309,81 @@ function BlueprintView({ projectId, name, onClose }: { projectId: string; name: 
             const delta = { ArrowLeft: [64, 0], ArrowRight: [-64, 0], ArrowUp: [0, 64], ArrowDown: [0, -64] }[event.key];
             if (!delta) return;
             event.preventDefault();
-            setCamera(clampViewport({ ...view, x: view.x + delta[0], y: view.y + delta[1] }, stage, layout));
+            moveCamera(clampViewport({ ...view, x: view.x + delta[0], y: view.y + delta[1] }, stage, layout));
           }}>
           {graph && !layout.placements.size && <p className="bp-empty">
-            {data.nodes.length ? "No nodes match these filters." : "No screens, controls, or systems found."}
+            {!data.nodes.length ? "No screens, controls, or systems found."
+              : health === "all" && !search && !showControls ? "Show controls to see the nodes in this scan."
+              : "No nodes match these filters."}
           </p>}
           <div className="bp-map" style={{
             width: layout.width, height: layout.height,
             transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
           }}>
-            <svg className="bp-edges" width={layout.width} height={layout.height} aria-hidden="true">
+            <svg className="bp-edges" width={layout.width} height={layout.height}>
               <defs><marker id="bp-arrow" viewBox="0 0 8 8" refX="8" refY="4" markerWidth="6" markerHeight="6" orient="auto">
                 <path d="M0 0 L8 4 L0 8 Z" />
               </marker></defs>
-              {edges.map(({ edge, path }) => (
-                <path key={edge.id} className="bp-edge" data-active={edge.from === selected || edge.to === selected}
-                  d={path} markerEnd="url(#bp-arrow)" />
+              {edges.map(({ edge, from, to, path }) => (
+                <g key={edge.id} className="bp-edge-target" role="button" tabIndex={0}
+                  aria-label={`${edge.kind}: ${index.nodes.get(edge.from)?.label} to ${index.nodes.get(edge.to)?.label}`}
+                  aria-pressed={selected?.kind === "edge" && selected.id === edge.id}
+                  data-state={edgeState(edge, from, to)}
+                  onPointerEnter={() => setHovered({ kind: "edge", id: edge.id })}
+                  onPointerLeave={() => setHovered(undefined)}
+                  onFocus={(event) => {
+                    const hit = event.currentTarget.querySelector("path")!;
+                    const point = hit.getPointAtLength(hit.getTotalLength() / 2);
+                    const x = view.x + point.x * view.scale;
+                    const y = view.y + point.y * view.scale;
+                    if (x < 0 || x > stage.width || y < 0 || y > stage.height) {
+                      moveCamera(centerViewport(view, { x: point.x, y: point.y, width: 0, height: 0 }, stage));
+                    }
+                  }}
+                  onClick={() => select({ kind: "edge", id: edge.id })}
+                  onKeyDown={(event) => {
+                    if (event.key !== "Enter" && event.key !== " ") return;
+                    event.preventDefault();
+                    select({ kind: "edge", id: edge.id });
+                  }}>
+                  <path d={path} fill="none" stroke="transparent" strokeWidth={14} pointerEvents="stroke" />
+                  <path className="bp-edge" d={path} markerEnd="url(#bp-arrow)" />
+                </g>
               ))}
             </svg>
             {layout.groups.map(({ kind, x }) => <span key={kind} className="bp-layer" style={{ left: x }}>{layers[kind]}</span>)}
-            {[...layout.placements.values()].map(({ node, x, y, width, height }) => (
-              <button key={node.id} type="button" className="bp-node" aria-pressed={selected === node.id}
-                style={{ left: x, top: y, width, height }} onClick={() => select(node.id)}
-                onFocus={() => {
-                  const left = view.x + x * view.scale;
-                  const top = view.y + y * view.scale;
-                  const dx = Math.max(0, -left) - Math.max(0, left + width * view.scale - stage.width);
-                  const dy = Math.max(0, -top) - Math.max(0, top + height * view.scale - stage.height);
-                  if (dx || dy) setCamera(clampViewport({ ...view, x: view.x + dx, y: view.y + dy }, stage, layout));
-                }}>
-                <strong title={node.label}>{node.label}</strong>
-                <span className="bp-badges">
-                  <span>{node.adapter}</span>
-                  {index.issues.get(node.id)?.map(({ id, kind }) => <span className="bp-badge" key={id}>{kind}</span>)}
-                </span>
-              </button>
-            ))}
+            {[...layout.placements.values()].map(({ node, x, y, width, height }) => {
+              const controls = index.controls.get(node.id) ?? [];
+              const unwired = controls.filter((control) => nodeBadges(control, index.issues.get(control.id) ?? []).includes(healthLabels.unwired)).length;
+              return (
+                <button key={node.id} type="button" className="bp-node" aria-pressed={selected?.kind === "node" && selected.id === node.id}
+                  style={{ left: x, top: y, width, height }} onClick={() => { select({ kind: "node", id: node.id }); setCamera(view); setCenter(node.id); }}
+                  onPointerEnter={() => setHovered({ kind: "node", id: node.id })}
+                  onPointerLeave={() => setHovered(undefined)}
+                  onFocus={() => {
+                    const left = view.x + x * view.scale;
+                    const top = view.y + y * view.scale;
+                    if (left < 0 || top < 0 || left + width * view.scale > stage.width || top + height * view.scale > stage.height) {
+                      setCamera(view);
+                      setCenter(node.id);
+                    }
+                  }}>
+                  <strong title={node.label}>{node.label}</strong>
+                  <span className="bp-badges">
+                    <span>{node.adapter}</span>
+                    {nodeBadges(node, index.issues.get(node.id) ?? []).map((label) => <span className="bp-badge" key={label}>{label}</span>)}
+                    {!!controls.length && <span>{controls.length} {controls.length === 1 ? "control" : "controls"}</span>}
+                    {!!unwired && <span className="bp-badge">{unwired} Unwired</span>}
+                  </span>
+                </button>
+              );
+            })}
           </div>
         </div>
-        {inspector && <BlueprintInspector node={index.nodes.get(selected)} index={index} select={select} />}
+        {inspector && selectionVisible && <BlueprintInspector
+          node={selected?.kind === "node" ? index.nodes.get(selected.id) : undefined}
+          edge={selected?.kind === "edge" ? edges.find(({ edge }) => edge.id === selected.id)?.edge : undefined}
+          index={index} select={jumpToNode} close={closeInspector} />}
       </div>
     </main>
   );
