@@ -53,7 +53,9 @@ export function buildRelayPrompt({ slate, owner, replies, isFinalizer }) {
   const bodies = replies.map(r => r.status === "ok" ? council.stripFrameTags(r.text) : "");
   const share = bodies.join("").length <= available ? available
     : Math.floor(available / bodies.filter(Boolean).length);
-  return start + bodies.map((body, i) => headers[i] + body.slice(0, share)).join("") + end;
+  const cut = " …(cut)";
+  const excerpts = bodies.map(body => body.length <= share ? body : council.clipGuestText(body, share - cut.length) + cut);
+  return start + excerpts.map((body, i) => headers[i] + body).join("") + end;
 }
 
 class RoomError extends Error {

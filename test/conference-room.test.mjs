@@ -109,6 +109,31 @@ test("maximal lineup keeps every seat represented, clamps message, output, packe
   for (let i = 1; i < 8; i++) assert.ok(prompts.at(-1).includes(`Seat ${i} (${guest.label}): x`));
 });
 
+test("three long seat answers end at sentence boundaries and fit the relay packet budget", async () => {
+  const prompts = [];
+  const sentence = "A concrete recommendation for the roadmap.";
+  const unit = `${sentence} `;
+  const long = unit.repeat(320);
+  const expected = unit.repeat(Math.floor(12_001 / unit.length)).trimEnd() + "\n\n…cut at 12000 chars";
+  const { id } = await service.create({ ...spec, slate: "s".repeat(3_200) });
+  opts.runGuest = ({ prompt }) => {
+    prompts.push(prompt);
+    return prompts.length === 3 ? final(long) : answer(long);
+  };
+
+  const { round } = await service.round(id, { message: "m".repeat(4_000) });
+  assert.deepEqual(round.replies.map(r => r.text), [expected, expected, expected]);
+  assert.equal(round.slateAfter, "summary");
+  assert.equal(prompts.length, 3);
+  for (const prompt of prompts) assert.ok(prompt.length <= 16_000 && prompt.endsWith("</packet>"));
+  const excerpts = prompts[2].split("\n").filter(line => /^Seat [12] /.test(line));
+  assert.equal(excerpts.length, 2);
+  for (const [i, line] of excerpts.entries()) {
+    assert.ok(line.startsWith(`Seat ${i + 1} (${guest.label}): ${sentence}`));
+    assert.ok(line.endsWith(`${sentence} …(cut)`));
+  }
+});
+
 test("timeout and error become no answer, then the finalizer runs", async () => {
   opts.timeoutMs = 20;
   const prompts = [];

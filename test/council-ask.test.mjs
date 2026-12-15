@@ -502,9 +502,9 @@ test("a 4,000-character guest reply is returned and stored in full", async () =>
 });
 
 test("oversize packet is clamped to 16k and guest replies over 12k are marked as cut", async () => {
-  const kept = "y".repeat(12_000);
+  const kept = "y".repeat(11_980);
   const expected = `${kept}\n\n…cut at 12000 chars`;
-  behave = answers(`${kept} discarded`);
+  behave = answers(`${kept}\n\nDiscard the unfinished paragraph beyond the cap`);
   const big = "x".repeat(40_000);
   const r = await post({ packet: big });
   assert.equal(r.status, 200);
