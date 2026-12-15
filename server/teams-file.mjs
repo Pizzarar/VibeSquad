@@ -137,18 +137,44 @@ export function teamsRevision(file) {
   }
 }
 
+export function releaseFreezeOf(team) {
+  return team?.direction?.releaseFreeze ?? null;
+}
+
+/** Leave unset scheduling choices explicit. Reading a project never assigns policy. */
+export function directionOf(team) {
+  const direction = team?.direction;
+  return {
+    polishStopped: direction?.polishStopped === true,
+    releaseFreeze: releaseFreezeOf(team),
+    priority: direction?.priority ?? null,
+    autonomy: direction?.autonomy ?? null,
+    hold: direction?.hold ?? null,
+  };
+}
+
 function validateDirection(direction) {
   function exactObject(value, keys, name) {
     if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(k => !keys.includes(k))) {
       throw new Error(`${name} must be an object containing only ${keys.join(", ")}`);
     }
   }
-  exactObject(direction, ["polishStopped", "releaseFreeze"], "direction");
-  const { polishStopped, releaseFreeze: freeze } = direction;
+  const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
+  exactObject(direction, ["polishStopped", "releaseFreeze", "priority", "autonomy", "hold"], "direction");
+  const { polishStopped, releaseFreeze: freeze, priority, autonomy, hold } = direction;
+  if (priority !== undefined && !["push", "maintain", "park"].includes(priority)) {
+    throw new Error("priority must be push, maintain or park");
+  }
+  if (autonomy !== undefined && !["explore", "build", "health", "leave"].includes(autonomy)) {
+    throw new Error("autonomy must be explore, build, health or leave");
+  }
+  if (hold != null) {
+    exactObject(hold, ["at", "by"], "hold");
+    if (!nonEmpty(hold.at) || !nonEmpty(hold.by)) throw new Error("hold.at and hold.by must be non-empty strings");
+  }
   if (polishStopped !== undefined && typeof polishStopped !== "boolean") throw new Error("polishStopped must be boolean");
   if (freeze === undefined) return;
   exactObject(freeze, ["commit", "at", "release", "items"], "releaseFreeze");
-  const nonEmpty = value => typeof value === "string" && value.trim().length > 0;
   if (!nonEmpty(freeze.commit)) throw new Error("commit must be a non-empty string");
   if (freeze.release !== undefined && !nonEmpty(freeze.release)) throw new Error("release must be a non-empty string");
   if (freeze.items !== undefined && (!Array.isArray(freeze.items) || freeze.items.some(item => typeof item !== "string"))) {
