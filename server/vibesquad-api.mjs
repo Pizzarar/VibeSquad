@@ -2,6 +2,7 @@ import { appendFileSync, copyFileSync, createReadStream, existsSync, mkdirSync, 
 import { StringDecoder } from "node:string_decoder";
 import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { isProfileDisabled } from "./provider-failover.mjs";
+import { reviewCoverageWarnings } from "./review-eligibility.mjs";
 import { PROVIDER_IDS, modeRow, providerModeKey, providerSwitchIds } from "./provider-registry.mjs";
 import { handleStorybookMarksRoute, handleStorybookRoute } from "./storybook/api.mjs";
 import { loopLagStats } from "../runner/loop-lag.mjs";
@@ -1869,6 +1870,12 @@ function auditProviderSwitch(actor, rootDir, metric, before, after) {
   }
 }
 
+function checkReviewCoverage(actor, rootDir) {
+  const warnings = reviewCoverageWarnings({ profilesPath: getProfilesPath() });
+  if (warnings.length) auditProviderSwitch(actor, rootDir, "reviewCoverageWarnings", [], warnings);
+  return warnings;
+}
+
 async function handleProviderModes(req, res, caller, rootDir) {
   try {
     if (req.method === "GET") return sendFor(req, res, 200, providerModesView());
@@ -1896,9 +1903,9 @@ async function handleProviderModes(req, res, caller, rootDir) {
       const patch = single ? { [key]: { ...before[key], [id]: body.mode } } : body;
       const updated = writeProviderModes(patch, profilesPath);
       auditProviderSwitch(actor, rootDir, "providers.modes", before, updated);
-      return updated;
+      return { ...providerModesView(updated), reviewCoverageWarnings: checkReviewCoverage(actor, rootDir) };
     });
-    return sendFor(req, res, 200, providerModesView(after));
+    return sendFor(req, res, 200, after);
   } catch (e) {
     return sendCaughtError(req, res, e, "providers.modes", { rootDir });
   }
@@ -1925,19 +1932,19 @@ async function handleProvidersDisabled(req, res, caller, rootDir) {
       if (PROVIDER_IDS.length && PROVIDER_IDS.every((id) => wanted.has(id))) return null;
       const after = writeDisabledProviders([...wanted]);
       auditProviderSwitch(actor, rootDir, "providers.disabled", before, after);
-      return after;
+      return { ok: true, disabled: after, reviewCoverageWarnings: checkReviewCoverage(actor, rootDir) };
     });
     if (!result) return sendJson(res, 400, { error: "cannot disable every provider: nothing would be left to route to; leave at least one enabled" });
-    return sendFor(req, res, 200, { ok: true, disabled: result });
+    return sendFor(req, res, 200, result);
   } catch (e) {
     return sendCaughtError(req, res, e, "providers.disabled", { rootDir });
   }
 }
 
-async function handleProfiles(req, res) {
+async function handleProfiles(req, res, owner) {
   try {
     if (req.method === "GET") {
-      const state = loadProfiles(undefined, { autoImportPaseo: true, listBuiltins: true }); // idea-274
+      const state = loadProfiles(undefined, { autoImportPaseo: owner, autoSeed: owner, readOnly: !owner, listBuiltins: true }); // idea-274
       const disabledProviders = readDisabledProviders();
       const diff = diffProfiles(state.profiles, state.paseoProfiles);
       const warningsByProfile = { ...(state.warningsByProfile ?? {}) };
@@ -2051,7 +2058,7 @@ function handleProfilesDiff(req, res) {
     return res.end();
   }
   try {
-    const state = loadProfiles(undefined, { autoSeed: false });
+    const state = loadProfiles(undefined, { autoSeed: false, readOnly: true });
     const diff = diffProfiles(state.profiles, state.paseoProfiles);
     const warningsByProfile = {};
     for (const d of diff) {
@@ -3032,7 +3039,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
-    if (path === "/api/profiles") return handleProfiles(req, res);
+    if (path === "/api/profiles") return handleProfiles(req, res, owner);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);
     if (path === "/__vibesquad/providers/disabled") return handleProvidersDisabled(req, res, caller, rootDir);
     if (path.startsWith("/api/storybook/") && handleStorybookMarksRoute(req, res, { rootDir, ...opts.storybook })) return; // V6 owner marks (POST = owner write, same guard)
@@ -3156,7 +3163,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/push/test":
         return handlePushTest(req, res);
       case "/__vibesquad/profiles":
-        return handleProfiles(req, res);
+        return handleProfiles(req, res, owner);
       case "/__vibesquad/roles":
         return handleRolesApi(req, res, {
           sendJson: (r, status, data) => sendFor(req, r, status, data, rootDir),

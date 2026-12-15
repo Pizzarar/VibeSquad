@@ -693,7 +693,7 @@ export function loadProfiles(profilesPath, options = {}) {
             }
           }
         }
-        if (dirty) {
+        if (dirty && !options.readOnly) {
           writeProfilesFile(targetPath, profiles);
         }
         // Built-ins shipped after this file was written (e.g. UX Reviewer - Opus) show up in lists and pickers.

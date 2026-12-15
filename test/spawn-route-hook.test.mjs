@@ -101,6 +101,13 @@ function harness(overrides = {}) {
 }
 
 const LABELS = (profile, extra = {}) => ({ profile, team: "vibesquad", lane: "vibesquad", role: "worker", ...extra });
+// Only two cheap automatic Review families. With the other capped, an
+// old-name writer pin cannot start, even though its own quota is open.
+function strandedPin(name, caps, stakes) {
+  return stakes === "mechanical" && !a2Rerouted(name, caps)
+    && ["implement", "planner", "work-order", "art-painter"].includes(legacyProfileRole(name)?.role)
+    && (caps.includes(C) || caps.includes(A));
+}
 const capMap = (caps) => Object.fromEntries(caps.map((f) => [f, { capped: true }]));
 const landed = (out) => ({
   provider: out.config.provider,
@@ -128,6 +135,11 @@ test(
               && expected.provider === C && normalizeStakes(s) === "normal";
             if (topOnlyFallback || (caps.includes(expected.provider) && !a2Rerouted(name, caps))) {
               await assert.rejects(pending, { code: "NO_ELIGIBLE_POOL" }, at);
+              n++;
+              continue;
+            }
+            if (strandedPin(name, caps, s) || (a2Rerouted(name, caps) && caps.includes(A) && caps.includes(C) && !normalizeStakes(s).startsWith("tierA-"))) {
+              await assert.rejects(pending, { code: "NO_ELIGIBLE_REVIEWER" }, at);
               n++;
               continue;
             }
@@ -196,7 +208,7 @@ test(
 );
 
 test(
-  "R2: mechanical text routes through Go Flash, Hydrogen Low, then Haiku",
+  "R2: mechanical text routes through Go Flash, Hydrogen Low, then refuses a stranded Haiku",
   withEnv(async () => {
     const cases = [
       [[], row(O, "opencode-go/deepseek-v4.1-flash", "low", "build"), "reason=ladder tier=cheap role=implement why=ladder"],
@@ -206,7 +218,12 @@ test(
     for (const [caps, want, metric] of cases) {
       const h = harness({ cappedProviders: capMap(caps) });
       try {
-        const out = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "mechanical" }) });
+        const pending = h.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "mechanical" }) });
+        if (caps.includes(A)) {
+          await assert.rejects(pending, { code: "NO_ELIGIBLE_REVIEWER" });
+          continue;
+        }
+        const out = await pending;
         assert.deepEqual(landed(out), want, `caps=[${caps}]`);
         assert.deepEqual([out.labels.profile, out.labels.tier, out.labels.stakes], ["Implement", "cheap", "mechanical"], `caps=[${caps}]`);
         assert.match(out.labels[ROUTE_LABEL], new RegExp(`^stakes=mechanical model=${want.model} effort=${want.effort} ${metric}$`), `caps=[${caps}]`);
@@ -517,7 +534,12 @@ test(
       try {
         for (const name of names) {
           for (const s of STAKES_VALUES) {
-            const out = await h.spawn({ provider: "claude" }, { labels: LABELS(name, { stakes: s, ...OV(A, "gemini-4-neon") }) });
+            const pending = h.spawn({ provider: "claude" }, { labels: LABELS(name, { stakes: s, ...OV(A, "gemini-4-neon") }) });
+            if (strandedPin(name, caps, s)) {
+              await assert.rejects(pending, { code: "NO_ELIGIBLE_REVIEWER" }, name);
+              continue;
+            }
+            const out = await pending;
             assert.deepEqual(landed(out), today(name, caps, s), `${name} caps=[${caps}] stakes=${s}`);
             assert.doesNotMatch(String(out.labels[ROUTE_LABEL]), /reason=override/, name);
           }
@@ -1058,7 +1080,7 @@ test("R1 spawn-route units: roleSpawnProfile/roleSpawnConfig prefer = the arm's 
   const capped = roleSpawnProfile("Implement", { prefer: A, caps: [A] });
   assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.reason], ["codex", "gpt-6.2-sol", "codex", "failover"]);
   const capped2 = roleSpawnProfile("Implement", { prefer: A, caps: [A, AGY, "codex", OPENCODE_GO_POOL] });
-  assert.deepEqual([capped2.profile.provider, capped2.route.reason], [C, "failover"]);
+  assert.equal(capped2.refusal.code, "NO_ELIGIBLE_REVIEWER");
   // Stakes still pick the tier on the preferred family; the shared ROLE_TABLE is never mutated.
   assert.equal(roleSpawnProfile("Implement", { prefer: A, stakes: "tierA-invariant" }).profile.thinkingOptionId, "high");
   assert.deepEqual(ROLE_TABLE.implement.providers, ["codex", "opencode-go", C, A]);
@@ -1253,4 +1275,20 @@ test("fuzzy failover applies the same provider and model that admission reserves
     assert.equal(slots.state(C, "lead", true).count, 1);
     assert.equal(slots.state(A, "lead", true).count, 0);
   } finally { stop(); }
+}));
+
+test("W1: move a writer off the last Review family, refuse a pin and a stranded chain", withEnv(async ({ profilesPath }) => {
+  const h = harness({ cappedProviders: {} });
+  try {
+    const review = { ...ROLE_TABLE.review, providers: ["codex"] };
+    saveRoles({ review }, profilesPath);
+    const out = await h.spawn({ provider: C }, { labels: LABELS("Implement") });
+    assert.notEqual(out.config.provider, "codex");
+    assert.match(out.labels[ROUTE_LABEL], /reason=review-coverage/);
+    await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement", OV("codex")) }), { code: "NO_ELIGIBLE_REVIEWER" });
+    saveRoles({ review, implement: { ...ROLE_TABLE.implement, providers: ["codex"] } }, profilesPath);
+    await assert.rejects(h.spawn({ provider: C }, { labels: LABELS("Implement") }), { code: "NO_ELIGIBLE_REVIEWER" });
+  } finally {
+    h.stop?.();
+  }
 }));

@@ -13,6 +13,7 @@
 // Security (tierA): a caller label can only ADD writer families, never remove the branch record's. A label claiming
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
+export { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal } from "./review-eligibility.mjs";
 import path from "node:path";
 import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";

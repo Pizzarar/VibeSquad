@@ -35,7 +35,7 @@ import {
 } from "./role-route.mjs";
 import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, reviewModelRequiresTierA, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
-import { crossLineBlocker, crossLineVerdict, reviewFamilyOf, splitDisabledWaits } from "./review-writer.mjs";
+import { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal, crossLineBlocker, crossLineVerdict, reviewFamilyOf, splitDisabledWaits } from "./review-writer.mjs";
 import { reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 
 import { isForeignModel } from "./route-override.mjs";
@@ -388,6 +388,24 @@ export function roleSpawnProfile(hint, { lane, stakes, kind, caps = [], softCaps
     route = { ...route, model: armModelId };
   }
   if (isReviewRole(found.key) && reviewModelRequiresTierA(route.model, stakes)) return tierAWait(route.model);
+  if (REVIEWABLE_ROLES.has(found.key)) {
+    const excluded = [];
+    for (;;) {
+      const family = reviewFamilyOf(route.provider, route.model);
+      const { reason } = eligibleReviewersForWriter(family, { roles, stakes, profilesPath, ladder: rungs, caps, routingModes: base.routingModes });
+      if (!reason) break;
+      const refusal = reviewerRefusal(family, reason);
+      if (explicit || explicitModel || excluded.includes(family)) {
+        return { profile: null, route, explicitCapped, override: applied, refusal };
+      }
+      // Exclude lineages, not whole pools. Another model sharing the
+      // writer's quota can still leave an independent Review available.
+      excluded.push(family);
+      const retry = resolveRoute({ ...base, writers: excluded }, { roles: table });
+      if (!retry?.provider || retry.capped) return { profile: null, route, explicitCapped, override: applied, refusal };
+      route = { ...retry, reason: "review-coverage", reasons: [...retry.reasons, "review-coverage"] };
+    }
+  }
   const def = found.role;
   // agy-claude runs on the antigravity-cli runner with that provider's mode set (unless a stored role names its own).
   // B6: opencode-qwen / opencode-llama likewise take the opencode modes.

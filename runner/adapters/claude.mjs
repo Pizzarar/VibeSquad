@@ -52,7 +52,7 @@ export const DRAIN_HOOK_SCRIPT = path.join(path.dirname(fileURLToPath(import.met
 export function drainHookSettings(drainFile, script = DRAIN_HOOK_SCRIPT, { gitGuard = false, sourceGuard = false } = {}) {
   const arg = (p) => { const s = path.resolve(p).replace(/\\/g, '/'); return /\s/.test(s) ? `"${s}"` : s; };
   const command = `node ${arg(script)} ${drainFile ? arg(drainFile) : '-'}${gitGuard ? ' --git-guard' : ''}${sourceGuard ? ' --source-guard' : ''}`;
-  return { PreToolUse: [{ matcher: sourceGuard ? 'Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit' : 'Bash|PowerShell', hooks: [{ type: 'command', command, timeout: 10 }] }] };
+  return { PreToolUse: [{ matcher: sourceGuard || gitGuard ? 'Bash|PowerShell|Write|Edit|MultiEdit|NotebookEdit' : 'Bash|PowerShell', hooks: [{ type: 'command', command, timeout: 10 }] }] };
 }
 // One definition (runner/git-guard.mjs), shared with runner.mjs agentEnv's PATH gate (idea-888); the hook stays as defense in depth.
 export { isWorkerAgent } from '../git-guard.mjs';

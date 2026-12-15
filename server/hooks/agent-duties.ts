@@ -108,6 +108,9 @@ import {
   splitDisabledWaits,
   parseWriterFamilies,
   resolveWriterFamilies,
+  REVIEWABLE_ROLES,
+  eligibleReviewersForWriter,
+  reviewerRefusal,
   reviewFamilyOf,
   routeFamiliesOf,
   writerFamiliesOfRun,
@@ -3461,7 +3464,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           // too (`explicit+failover`, like `override+failover`), matching the `why=failover` label.
           const walkedPast = Boolean(roleRoute && !roleRoute.override && roleRoute.route.reasons.includes("failover"));
           const baseReason = route.reason === "default" && failoverProfileName ? "failover" : route.reason;
-          const reason = walkedPast && /^explicit/.test(baseReason) ? `${baseReason}+failover` : baseReason;
+          const reason = roleRoute?.route?.reasons.includes("review-coverage") ? "review-coverage" : walkedPast && /^explicit/.test(baseReason) ? `${baseReason}+failover` : baseReason;
           // P5c stamps: tier + role from resolveRoute. Old names/aliases: today's walk above decided the route; resolveRoute
           // replays it as a shadow (tier/role stamp, `legacy-name`, `shadow=` on any disagreement). Never the authority.
           let routeTier = "";
@@ -3873,6 +3876,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         if (!supportsRequestModality(admission.row, admission.modality)) {
           throw spillRefusal(key, { [pool]: "modality" });
+        }
+        // Legacy names and caller overrides can change the writer after the
+        // role walk. Check the actual launch before reserving a slot.
+        if (REVIEWABLE_ROLES.has(key) || isWriterRole(writerTarget)) {
+          const { reason } = eligibleReviewersForWriter(finalFam, {
+            roles: liveRoles(loadStoredProfiles()), stakes: admission.stakes, caps: cappedFamilies(usageList, [provider]),
+          });
+          if (reason) throw reviewerRefusal(finalFam, reason);
         }
         if (pool && admission.reserve) {
           const q = poolQuota(pool, usageList, { ignoreDiskCaps: true });

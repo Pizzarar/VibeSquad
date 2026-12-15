@@ -11,7 +11,7 @@ import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
 import { localRouteOf, localRouteOpencodeConfig, resolveModelRequest, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
-import { physical, SOURCE_DIRS, sourceToolRefusal } from '../source-guard.mjs';
+import { physical, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
@@ -234,14 +234,14 @@ export function ownerConfigsLocalRoute(route, env = {}, cwd = '', readText = rea
   return files.some((f) => key.test(readText(f)));
 }
 
-// Native edits need not invoke a shell or ask the ACP client. Append only
-// main-checkout deny patterns to the provider's existing inline permission rules.
-function guardEditPermissions(env, key, cwd) {
+// Native edits can run without a shell or ACP permission request. Add
+// role-specific deny patterns to the provider's existing inline rules.
+function guardEditPermissions(env, key, cwd, worker) {
   // A symlink to a subdirectory can hide the .git ancestor from a lexical walk.
   const dirPath = path.resolve(msysToWin(cwd));
   const roots = new Set([dirPath, physical(dirPath)].map(dir => repoKind(dir))
     .filter(repo => repo.kind === 'main').map(repo => repo.root));
-  if (!roots.size) return;
+  if (!roots.size && !worker) return;
   roots.add(''); // edit requests can also carry repo-relative paths
   let config;
   try { config = JSON.parse(env[key] || '{}'); } catch { return; }
@@ -249,8 +249,11 @@ function guardEditPermissions(env, key, cwd) {
   const rules = value => typeof value === 'string' ? { '*': value } : { ...value };
   const permission = rules(config.permission);
   const edit = rules(permission.edit);
-  for (const root of roots) for (const dir of SOURCE_DIRS) {
-    const pattern = path.join(root, dir, '*').replaceAll('\\', '/');
+  const { files, dirs } = worker ? workerRecords(env) : { files: [], dirs: [] };
+  const targets = worker ? [...files, ...dirs.map(d => path.join(d, '*'))]
+    : [...roots].flatMap(root => SOURCE_DIRS.map(dir => path.join(root, dir, '*')));
+  for (const target of targets) {
+    const pattern = target.replaceAll('\\', '/');
     delete edit[pattern]; // last matching rule wins
     edit[pattern] = 'deny';
   }
@@ -276,14 +279,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       // acp-mid-turn-drain-gate: the $SHELL gate judges each command the agent hands its shell (drain veto for every role when the
       // runner has a drain file, R6 for workers). Only on a runner-built env (agentEnv copy); `env` undefined = the inherited env.
       const sourceGuard = isLeadAgent(meta, env);
-      if (sourceGuard && !env?.VS_ROLE) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
-      const gate = Boolean(env) && (Boolean(drainFile) || isWorkerAgent(meta, env) || sourceGuard);
+      const worker = isWorkerAgent(meta, env);
+      if ((worker || sourceGuard) && !env?.VS_ROLE) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
+      const gate = Boolean(env) && (Boolean(drainFile) || worker || sourceGuard);
       if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate, drainFile });
-      if (env && editPermissionConfig && sourceGuard) guardEditPermissions(env, editPermissionConfig, cwd);
+      if (env && editPermissionConfig && (sourceGuard || worker)) guardEditPermissions(env, editPermissionConfig, cwd, worker);
       // acp-shell-gate-codex: codex runs a literal `/bin/bash -lc` and ignores $SHELL, so the same checks reach it through its native
       // PreToolUse hook instead, injected via codex-acp's CODEX_CONFIG (runner/codex-hook.mjs; guarded roles also lose TTY exec sessions).
       if (env && commandHook === 'config') {
-        env = codexGateEnv(env, { gate, worker: isWorkerAgent(meta, env), warn: (message) => emit('warning', { message }) });
+        env = codexGateEnv(env, { gate, worker, warn: (message) => emit('warning', { message }) });
       }
       // Codex ACP forwards CODEX_CONFIG to thread/resume for both ACP restore methods.
       // Setting the model after the RPC returns is too late for the thread's resume-time model selection.
@@ -418,7 +422,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const rawTitle = m.params?.toolCall?.title;
             const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
             emit('permission', { phase: 'request', id: permId, toolName });
-            const why = sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
+            const why = worker ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode);
             emit('permission', { phase: 'resolved', id: permId, outcome: result.outcome?.outcome });

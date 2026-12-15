@@ -29,7 +29,7 @@ writeFileSync(join(linked, '.git'), 'gitdir: ../main repo/.git/worktrees/unit\n'
 if (posix) symlinkSync(join(main, 'src'), join(main, 'docs', 'alias'));
 const temp = join(root, 'tmp');
 mkdirSync(temp);
-const base = { ...process.env, HOME: root, TMPDIR: temp, TMP: temp, TEMP: temp, SHELL: '/bin/bash' };
+const base = { ...process.env, HOME: root, VIBESQUAD_PROFILES_PATH: join(root, "profiles.json"), TMPDIR: temp, TMP: temp, TEMP: temp, SHELL: '/bin/bash' };
 delete base.CODEX_CONFIG;
 
 // Capture the actual adapter launch, then run its installed hook without a provider login.
@@ -85,7 +85,15 @@ for (const [id, { commandHook, editPermissionConfig }] of [...Object.entries(PRO
         assert.equal(rules[join(main, 'docs', '*')], undefined);
       }
       const check = (file, cwd = main) => run(call, commandHook, cwd, 'echo data >' + file);
-      if (role === 'worker') assert.equal(check('src/worker'), null);
+      if (role === 'worker') {
+        assert.equal(check('src/worker'), null);
+        assert.match(check('"$VIBESQUAD_PROFILES_PATH"', linked), /workers cannot write/);
+        assert.equal(existsSync(base.VIBESQUAD_PROFILES_PATH), false);
+        if (editPermissionConfig) {
+          const rules = JSON.parse(call.env[editPermissionConfig]).permission.edit;
+          assert.equal(rules[base.VIBESQUAD_PROFILES_PATH], 'deny');
+        }
+      }
       else {
         assert.match(check('src/blocked'), /source-guard R17/);
         assert.equal(existsSync(join(main, 'src/blocked')), false);
