@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { TeamDirection, TeamReleaseFreeze } from "./teams";
 import "./boringDirection.css";
 
@@ -34,17 +34,20 @@ export function directionPaletteActions(
   ] as const;
 }
 
-function DirectionOptions<T extends string>({ label, options, value, disabled, onSelect }: {
+function DirectionOptions<T extends string>({ label, options, value, disabled, readOnly, onSelect }: {
   label: string;
   options: readonly T[];
   value?: T;
   disabled: boolean;
+  readOnly: boolean;
   onSelect: (next: T) => void;
 }) {
   return (
     <fieldset className="boring-direction-options" disabled={disabled}>
       <legend>{label}</legend>
-      {options.map(option => (
+      {readOnly ? (
+        <span className="boring-direction-current">{value ? value[0].toUpperCase() + value.slice(1) : "Not set"}</span>
+      ) : options.map(option => (
         <button key={option} type="button" aria-pressed={value === option}
           onClick={() => { if (value !== option) onSelect(option); }}>
           {option[0].toUpperCase() + option.slice(1)}
@@ -55,6 +58,7 @@ function DirectionOptions<T extends string>({ label, options, value, disabled, o
 }
 
 export function BoringDirectionMenu({ squadId, direction, ownerCanEdit, onChange }: Props) {
+  const popoverId = useId();
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
@@ -96,15 +100,19 @@ export function BoringDirectionMenu({ squadId, direction, ownerCanEdit, onChange
       }
     }}>
       <button type="button" ref={trigger} className="boring-direction-btn" data-testid="boring-direction-menu-btn"
-        aria-expanded={open} onClick={() => setOpen(!open)}>Direction <span aria-hidden>▾</span></button>
+        aria-haspopup="dialog" aria-controls={open ? popoverId : undefined} aria-expanded={open}
+        onClick={() => setOpen(!open)}>
+        Direction{!ownerCanEdit && " · Owner only"} <span aria-hidden="true">▾</span>
+      </button>
       {open && (
-        <div className="boring-direction-popover" data-testid="boring-direction-popover">
-          {!ownerCanEdit && <span>Only the owner can change direction.</span>}
+        <div id={popoverId} className="boring-direction-popover" data-testid="boring-direction-popover"
+          role="dialog" aria-label="Project direction" tabIndex={ownerCanEdit ? undefined : 0}>
+          {!ownerCanEdit && <span role="status">Only the owner can change direction.</span>}
           <DirectionOptions label="Priority" options={["push", "maintain", "park"] as const}
-            value={direction?.priority} disabled={!ownerCanEdit || busy}
+            value={direction?.priority} disabled={busy} readOnly={!ownerCanEdit}
             onSelect={priority => void save(() => onChange({ ...direction, priority }))} />
           <DirectionOptions label="Autonomy" options={["explore", "build", "health", "leave"] as const}
-            value={direction?.autonomy} disabled={!ownerCanEdit || busy}
+            value={direction?.autonomy} disabled={busy} readOnly={!ownerCanEdit}
             onSelect={autonomy => void save(() => onChange({ ...direction, autonomy }))} />
           <button className="boring-direction-hold" type="button" disabled={!ownerCanEdit || busy}
             aria-pressed={!!direction?.hold} onClick={() => void save(() => onChange({

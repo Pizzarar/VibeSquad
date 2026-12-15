@@ -51,32 +51,44 @@ type Role = "brainstorm" | "lead";
 type Mode = "chat" | "project" | "usage" | "decisions";
 type OverviewTab = "overview" | "inbox" | "feed";
 
-const directionBadgeLabels: Partial<{ [K in keyof TeamDirection]: (direction: TeamDirection) => string | undefined }> = {
-  polishStopped: ({ polishStopped }) => polishStopped ? "Polish stopped" : undefined,
-  releaseFreeze: ({ releaseFreeze }) => releaseFreeze && (releaseFreeze.release ? `Frozen ${releaseFreeze.release}` : "Frozen"),
-  hold: ({ hold }) => hold ? "Held" : undefined,
-  priority: ({ priority }) => ({ push: "Push", park: "Park", maintain: undefined })[priority ?? "maintain"],
-};
+const directionHoldTime = new Intl.DateTimeFormat("en-US", {
+  timeZone: "America/New_York", month: "short", day: "numeric", year: "numeric",
+  hour: "numeric", minute: "2-digit",
+});
 
-function DirectionBadges({ direction, onOpenOverview }: {
+function DirectionChip({ project, direction, onOpenOverview }: {
+  project: string;
   direction?: TeamDirection | null;
   onOpenOverview?: () => void;
 }) {
-  if (!direction) return null;
-  const badges = Object.entries(directionBadgeLabels).flatMap(([field, getLabel]) => {
-    const label = getLabel(direction);
-    return label ? [{ field, label }] : [];
-  });
-  if (!badges.length) return null;
-  return (
-    <div className="boring-direction-badges" data-testid="boring-direction-badges">
-      {badges.map(({ field, label }) => onOpenOverview ? (
-        <button key={field} type="button" className="boring-direction-badge" onClick={onOpenOverview}
-          title="Open project Overview">{label}</button>
-      ) : (
-        <span key={field} className="boring-direction-badge">{label}</span>
-      ))}
-    </div>
+  const { hold, priority, polishStopped, releaseFreeze, autonomy } = direction ?? {};
+  const items = [
+    hold && "Held",
+    priority === "push" && "Priority push",
+    priority === "park" && "Priority park",
+    polishStopped && "Polish stopped",
+    releaseFreeze && (releaseFreeze.release ? `Frozen ${releaseFreeze.release}` : "Frozen"),
+    autonomy === "health" && "Autonomy: Health",
+    autonomy === "leave" && "Autonomy: Leave",
+  ].filter(Boolean);
+  if (!items.length) return null;
+
+  const label = `${project} direction: ${items.join(" · ")}`;
+  const holdTime = hold?.at ? Date.parse(hold.at) : NaN;
+  const holdDetails = hold
+    ? [hold.by && `by ${hold.by}`, Number.isFinite(holdTime) && `since ${directionHoldTime.format(holdTime)} ET`].filter(Boolean)
+    : [];
+  const title = holdDetails.length ? `${label} (Held ${holdDetails.join(" ")})` : label;
+
+  return onOpenOverview ? (
+    <button type="button" className="boring-direction-chip" data-testid="boring-direction-chip"
+      onClick={onOpenOverview} title={title} aria-label={`${title}. Open project Overview`}>
+      <span className="boring-direction-chip-text" aria-hidden="true">{label}</span>
+      <span className="boring-direction-chip-short" aria-hidden="true">Direction · {items.length}</span>
+      <span aria-hidden="true">›</span>
+    </button>
+  ) : (
+    <span className="boring-direction-summary" data-testid="boring-direction-chip" title={title}>{label}</span>
   );
 }
 
@@ -1423,7 +1435,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, view, onS
             </nav>
             {view && mode !== "decisions" && mode !== "usage" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
             {view && (mode === "project" || mode === "chat") && (
-              <DirectionBadges direction={view.team.direction} onOpenOverview={mode === "chat" ? () => {
+              <DirectionChip project={view.team.name} direction={view.team.direction} onOpenOverview={mode === "chat" ? () => {
                 setOverviewTab("overview");
                 openProject(view.team.id);
               } : undefined} />
