@@ -1,0 +1,78 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import {
+  blueprintUrl, clampViewport, filterBlueprint, fitViewport, indexBlueprint, layoutBlueprint,
+  readBlueprintProject, summarizeHealth, zoomViewport,
+} from "../src/blueprintLogic.ts";
+import { darkroomCloseAction, darkroomUrl } from "../src/darkroomLogic.ts";
+
+const source = { file: "src/Main.tsx", line: 12 };
+const nodes = [
+  { id: "play", kind: "control", label: "Play", adapter: "react", status: "duplicate", ...source },
+  { id: "pause", kind: "control", label: "Pause", adapter: "react", status: "ok", ...source },
+  { id: "home", kind: "screen", label: "Home", adapter: "react", status: "dead", route: "/", ...source },
+  { id: "state", kind: "system", label: "Store", adapter: "react", status: "ok", ...source },
+];
+const edge = { id: "go", from: "play", to: "home", kind: "nav", ...source };
+const graph = {
+  nodes,
+  edges: [edge],
+  issues: [
+    { id: "w", nodeId: "play", kind: "unwired-control", ...source },
+    { id: "d", nodeId: "play", kind: "duplicate", ...source },
+    { id: "d2", nodeId: "play", kind: "duplicate", ...source },
+  ],
+};
+
+test("Blueprint places layers deterministically with disjoint nodes and positive padding", () => {
+  const layout = layoutBlueprint(nodes);
+  assert.deepEqual(layout, layoutBlueprint([...nodes].reverse()));
+  assert.deepEqual(layout.groups.map(({ kind }) => kind), ["control", "screen", "system"]);
+  const boxes = [...layout.placements.values()];
+  for (const [i, a] of boxes.entries()) {
+    assert.ok(a.x > 0 && a.y > 0 && a.x + a.width < layout.width && a.y + a.height < layout.height);
+    for (const b of boxes.slice(i + 1)) {
+      assert.ok(a.x + a.width < b.x || b.x + b.width < a.x || a.y + a.height < b.y || b.y + b.height < a.y);
+    }
+  }
+});
+
+test("Blueprint indexes issues and connections, counts nodes per diagnosis, and intersects search and health", () => {
+  const index = indexBlueprint(graph);
+  assert.equal(index.nodes.get("play"), nodes[0]);
+  assert.deepEqual(index.incoming.get("home"), [edge]);
+  assert.deepEqual(index.outgoing.get("play"), [edge]);
+  assert.deepEqual(summarizeHealth(nodes, index.issues), { all: 4, dead: 1, unwired: 1, duplicate: 1 });
+  assert.deepEqual(filterBlueprint(nodes, index.issues, "unwired", " MAIN  play "), [nodes[0]]);
+  assert.deepEqual(filterBlueprint(nodes, index.issues, "duplicate", "home"), []);
+  assert.deepEqual(filterBlueprint(nodes, index.issues, "dead", "screen"), [nodes[2]]);
+  assert.deepEqual(filterBlueprint(nodes, index.issues, "all", ""), nodes);
+});
+
+test("Blueprint camera clamps zoom and pan, fits the graph, and preserves the zoom anchor", () => {
+  const stage = { width: 640, height: 480 };
+  const graph = { width: 1280, height: 960 };
+  assert.deepEqual(clampViewport({ x: 50, y: -9999, scale: 1 }, stage, graph), { x: 0, y: -480, scale: 1 });
+  const fit = fitViewport(stage, graph);
+  assert.equal(fit.scale, 0.48);
+  assert.ok(Math.abs(fit.x - 12.8) < 1e-6 && Math.abs(fit.y - 9.6) < 1e-6);
+  const anchor = { x: 320, y: 240 };
+  const view = { x: -100, y: -120, scale: 1 };
+  assert.deepEqual(zoomViewport(view, 2, anchor, stage, graph), { x: -520, y: -480, scale: 2 });
+  assert.equal(zoomViewport(view, 100, anchor, stage, graph).scale, 2.5);
+  assert.equal(zoomViewport(view, 0.01, anchor, stage, graph).scale, 0.25);
+});
+
+test("Blueprint URLs keep workspace parameters and hashes while replacing other stations", () => {
+  const page = new URL("https://test/desk?team=alpha&dr=art&sb=quest&storybook=legacy#selection");
+  const open = blueprintUrl(page, "alpha & beta");
+  assert.equal(open, "/desk?team=alpha&bp=alpha+%26+beta#selection");
+  const entry = new URL(open, page);
+  assert.equal(readBlueprintProject(entry.search), "alpha & beta");
+  assert.equal(blueprintUrl(entry, null), "/desk?team=alpha#selection");
+  assert.equal(darkroomUrl(entry, "art"), "/desk?team=alpha&dr=art#selection");
+  assert.equal(readBlueprintProject("?bp="), null);
+  assert.equal(darkroomCloseAction("alpha", "alpha", false), "back");
+  assert.equal(darkroomCloseAction("alpha", undefined, false), "replace");
+  assert.equal(darkroomCloseAction("alpha", "alpha", true), "replace");
+});

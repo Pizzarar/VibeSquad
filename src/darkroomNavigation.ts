@@ -1,4 +1,5 @@
 import { useSyncExternalStore } from "react";
+import { closeBlueprint, getBlueprintTarget, takeBlueprintReplace } from "./blueprintNavigation";
 import { closeStorybook, getStorybookTarget, takeStorybookReplace } from "./StorybookView";
 import { darkroomCloseAction, darkroomUrl, readDarkroomProject } from "./darkroomLogic";
 
@@ -42,8 +43,10 @@ export function useDarkroomTarget() {
 
 export function openDarkroom(projectId: string, name = projectId) {
   if (target?.projectId === projectId) return;
-  const switching = Boolean(target || getStorybookTarget());
-  const owned = Boolean(history.state?.dr || history.state?.sb);
+  const switching = Boolean(target || getStorybookTarget() || getBlueprintTarget());
+  const owned = Boolean(history.state?.dr || history.state?.sb || history.state?.bp);
+  closeBlueprint("replace");
+  takeBlueprintReplace();
   closeStorybook("replace");
   takeStorybookReplace();
   const state = !switching || owned ? { dr: projectId } : null;

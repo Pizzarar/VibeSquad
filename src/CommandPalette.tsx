@@ -4,6 +4,7 @@ import { formatObjectRef } from "./objectRef";
 import { resolvePaletteDestination, routePaletteAsk, type PaletteTarget } from "./paletteRouting";
 import { hubPinForSquad, isLive, isRemovedLane } from "./pins";
 import { sendMessage } from "./paseo";
+import { openBlueprint } from "./blueprintNavigation";
 import { openDarkroom } from "./darkroomNavigation";
 import { clampCtxMenu, rootZoom } from "./pinMenuPlace";
 import { isStorybookMissing, openStorybook, useStorybookProbes } from "./StorybookView";
@@ -1042,6 +1043,7 @@ export function CommandPaletteHost(props: {
       act("reopen", "Reopen Closed Tab"),
       ...stops,
       ...props.views.map<PaletteItem>((v) => ({ id: `action:darkroom:${v.team.id}`, kind: "action", label: `Open Darkroom: ${v.team.name}`, hint: "darkroom" })),
+      ...props.views.map<PaletteItem>((v) => ({ id: `action:blueprint:${v.team.id}`, kind: "action", label: `Open Blueprint: ${v.team.name}`, hint: "blueprint" })),
       ...storybooks,
       ...crunches,
       ...(hasQuery ? laneCrunches : []),
@@ -1129,6 +1131,9 @@ export function CommandPaletteHost(props: {
     } else if (id.startsWith("crunch:")) {
       const tid = id.slice("crunch:".length);
       void setCrunchMode(tid, !(getTeams().find((t) => t.id === tid)?.vibeMode === true));
+    } else if (id.startsWith("blueprint:")) {
+      const v = props.views.find((x) => x.team.id === id.slice("blueprint:".length));
+      if (v) openBlueprint(v.team.id, v.team.name);
     } else if (id.startsWith("darkroom:")) {
       const v = props.views.find((x) => x.team.id === id.slice("darkroom:".length));
       if (v) openDarkroom(v.team.id, v.team.name);

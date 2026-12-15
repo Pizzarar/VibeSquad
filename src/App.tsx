@@ -57,10 +57,12 @@ import { MobileBar, useMobileTeamView } from "./MobileBar";
 import { BoringApp, boringAgentLanding } from "./BoringAde";
 import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, refreshDecisions, useBoringDecisionView, useOpenDecisions } from "./BoringDecisionDesk";
 import { deskLandingAtLoad, deskLandingGate, urlSyncAgent, urlSyncDecision, urlSyncScreen } from "./urlSync";
+import { BlueprintHost } from "./BlueprintView";
+import { blueprintBackInFlight, closeBlueprint, getBlueprintTarget, readBlueprintProject, takeBlueprintReplace, useBlueprintTarget } from "./blueprintNavigation";
 import { DarkroomHost } from "./DarkroomView";
 import { closeDarkroom, darkroomBackInFlight, getDarkroomTarget, takeDarkroomReplace, useDarkroomTarget } from "./darkroomNavigation";
 import { readDarkroomProject } from "./darkroomLogic";
-import { StorybookHost, closeStorybook, getStorybookTarget, probeStorybook, storybookBackInFlight, takeStorybookReplace, useStorybookTarget } from "./StorybookView";
+import { StorybookHost, closeStorybook, getStorybookTarget, probeStorybook, readStorybookProject, storybookBackInFlight, takeStorybookReplace, useStorybookTarget } from "./StorybookView";
 import { PhoneCockpit, usePhoneShell } from "./PhoneCockpit";
 import { isPhoneShell } from "./phoneCockpitLogic";
 import { openPhoneUsage } from "./phoneUsageStore";
@@ -145,7 +147,8 @@ import { etDateTime } from "./etTime";
 
 function takeWorkspaceReplace() {
   const darkroom = takeDarkroomReplace();
-  return takeStorybookReplace() || darkroom;
+  const blueprint = takeBlueprintReplace();
+  return takeStorybookReplace() || darkroom || blueprint;
 }
 
 const COLLAPSED_TEAMS_KEY = "vibesquad.collapsedTeams";
@@ -1398,6 +1401,7 @@ function openTopNeedsYou() {
   // Row 0 of the SAME list that renders boring-needs-you-count (R6-2), in Normal and in the Psycho sidebar spine; empty = no-op.
   const id = topNeedsYouId(filterAwakeViews(derived().views, getFolders()), nowTickValue()); // R11-1: asleep projects are not in the visible Needs-you list
   if (!id) return;
+  closeBlueprint("replace");
   closeDarkroom("replace");
   closeStorybook("replace"); // a Storybook takeover must not swallow the jump
   // Normal mode opens it like a Needs-you click (keeps ?agent= in step); otherwise the plain open.
@@ -1565,6 +1569,7 @@ export function App() {
   const sbTarget = useStorybookTarget();
   const storybookOpen = sbTarget != null;
   const darkroomTarget = useDarkroomTarget();
+  const blueprintTarget = useBlueprintTarget();
   const [query, setQuery] = useState("");
   const [showOld, setShowOld] = useState(true);
   const [showArchived, setShowArchived] = useState(false);
@@ -1706,7 +1711,7 @@ export function App() {
   }, []);
 
   const view = sidebarViews.find((v) => v.team.id === teamId) ?? sidebarViews[0] ?? views[0];
-  setCurrentSquadId(resolveCurrentSquad(view?.team.id, sbTarget?.projectId, deviceRole));
+  setCurrentSquadId(resolveCurrentSquad(view?.team.id, blueprintTarget?.projectId ?? sbTarget?.projectId, deviceRole));
   const activeTeamId = view?.team.id ?? teamId;
 
   // URL routing: ?team=&agent= mirrors the selection; Back/Forward restore it.
@@ -1719,6 +1724,7 @@ export function App() {
   });
   const openConference = useCallback((roomId: string | null = null, squad = activeTeamId) => {
     if (parseUrlState(location.search).view === "conference") return;
+    closeBlueprint("replace");
     if (getStorybookTarget()) closeStorybook("replace");
     setConferenceTarget({ squad, roomId });
   }, [activeTeamId]);
@@ -1774,6 +1780,7 @@ export function App() {
     setTeamId(id);
     setScreen("teams");
     perfStart("switch-team", id);
+    closeBlueprint("replace");
     closeDarkroom("replace");
     closeStorybook("replace"); // a palette/sidebar pick must leave a Storybook takeover (sync, order-independent; no-op otherwise)
   }, []);
@@ -1841,6 +1848,7 @@ export function App() {
   );
 
   const onAgent = useCallback((tid: string, aid: string) => {
+    closeBlueprint("replace");
     closeDarkroom("replace");
     closeStorybook("replace");
     setTeamId(tid);
@@ -1951,7 +1959,8 @@ export function App() {
     const k = `${activeTeamId}|${sbNavAgent}`;
     if (sbNav.current === k) return;
     sbNav.current = k;
-    if (popActive.current && (new URLSearchParams(location.search).get("sb") || readDarkroomProject(location.search))) return;
+    if (popActive.current && (readStorybookProject(location.search) || readDarkroomProject(location.search) || readBlueprintProject(location.search))) return;
+    closeBlueprint("replace");
     closeDarkroom("replace");
     closeStorybook("replace");
   }, [activeTeamId, sbNavAgent]);
@@ -1961,7 +1970,7 @@ export function App() {
     // on). Nothing App derives can name a new screen then: BoringApp unmounting clears its published agent / screen keys, which is not a
     // navigation. Any real navigation closes Storybook first (sbNav above, or the palette/sidebar handler), so the live target is null here.
     // Esc / Close (history.back()) likewise: until its pop lands the URL is still the Storybook entry (storybookBackInFlight).
-    if (getStorybookTarget() || storybookBackInFlight() || getDarkroomTarget() || darkroomBackInFlight()) return;
+    if (getStorybookTarget() || storybookBackInFlight() || getDarkroomTarget() || darkroomBackInFlight() || getBlueprintTarget() || blueprintBackInFlight()) return;
     if (parseUrlState(location.search).view === "conference") return;
     // U2 (idea-983): a pop BoringApp has not landed yet. Its render still shows the screen before the pop, so writing now would put that
     // screen's URL into the popped entry; and if a second Back lands before the heal, the heal goes into the wrong entry. Write once it
@@ -1988,7 +1997,7 @@ export function App() {
   }, [activeTeamId, urlAgentId, pinLayout, pinsHome, squadsHome, boringScreen, boringLanded]);
   // D4: sync ?view=decisions when Decision Desk mounts/unmounts without altering U1/U2's dep list above.
   useEffect(() => {
-    if (vibe !== "boring" || getStorybookTarget() || storybookBackInFlight() || getDarkroomTarget() || darkroomBackInFlight()) return;
+    if (vibe !== "boring" || getStorybookTarget() || storybookBackInFlight() || getDarkroomTarget() || darkroomBackInFlight() || getBlueprintTarget() || blueprintBackInFlight()) return;
     if (parseUrlState(location.search).view === "conference") return;
     const landed = getBoringLandedGen();
     if (landed !== undefined && landed < popGen.current) return;
@@ -2192,6 +2201,10 @@ export function App() {
   );
 
   // Storybook (SB5): read-only per-project view, opened from the project ⋯ menu; replaces the cockpit until Back.
+  if (blueprintTarget && deviceRole !== "bug-tester") {
+    const project = views.find(v => v.team.id === blueprintTarget.projectId);
+    return (<><BlueprintHost project={project} />{overlays}</>);
+  }
   if (darkroomTarget && deviceRole !== "bug-tester") {
     const project = views.find(v => v.team.id === darkroomTarget.projectId);
     return (<><DarkroomHost project={project} needsYou={needsYouTotal(filterAwakeViews(views, getFolders()), nowTickValue())} onNeedsYou={openTopNeedsYou} onJump={(id) => {
