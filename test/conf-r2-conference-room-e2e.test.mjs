@@ -69,7 +69,7 @@ async function relayFixture() {
 
 for (const phone of [false, true]) {
   const device = phone ? "phone 390×844" : "desktop 1280×800";
-  test(`conference room relay, lineup and navigation (${device})`, { timeout: 60_000 }, async () => {
+  test(`conference room slow seat (>130s), relay, lineup and navigation (${device})`, { timeout: 60_000 }, async () => {
     assert.equal(lineup.length, 3);
     const fixture = await relayFixture();
     const context = await browser.newContext({
@@ -83,6 +83,7 @@ for (const phone of [false, true]) {
         localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring", "app.theme": theme }));
       }, theme);
       const page = await context.newPage();
+      await page.clock.install({ time: Date.now() });
       page.setDefaultTimeout(8000);
       const errors = [];
       const graduatePosts = [];
@@ -182,14 +183,33 @@ for (const phone of [false, true]) {
       await screen.getByRole("region", { name: "Relay chat" }).getByRole("alert")
         .filter({ hasText: "Pitch exceeds the server limit" }).waitFor();
       assert.equal(await compose.inputValue(), draft);
+      const accepted = page.waitForResponse(response => response.url().endsWith("/round"));
       await pitch(firstPitch);
-      await screen.getByText("thinking…").waitFor();
+      const response = await accepted;
+      assert.equal(response.status(), 202);
+      const { roundId, room } = await response.json();
+      assert.equal(roundId, room.rounds.at(-1).roundId);
+      const thinking = screen.locator(".conf-thinking");
+      await thinking.waitFor();
+      const polled = page.waitForResponse(res => res.request().method() === "GET" && res.url().endsWith("/rooms/" + room.id));
+      await page.clock.fastForward(132_000);
+      const active = (await (await polled).json()).room.rounds.at(-1);
+      assert.equal(active.roundId, roundId);
+      assert.equal(active.status, "running");
+      await thinking.filter({ hasText: /thinking · 2:[1-5]\d/ }).waitFor();
+      const elapsed = await thinking.innerText();
+      await page.clock.fastForward(1000);
+      await thinking.filter({ hasText: elapsed }).waitFor({ state: "hidden" });
+      assert.ok(await thinking.isVisible());
+      assert.equal(await screen.locator(".conf-warning, [role=alert]").count(), 0);
+      assert.doesNotMatch(await screen.innerText(), /VibeSquad unreachable/i);
       assert.equal(await compose.inputValue(), "");
       assert.ok(await screen.getByRole("button", { name: "Remove seat 1" }).isDisabled());
       assert.ok(await screen.getByRole("button", { name: "Stop", exact: true }).isVisible());
       fixture.firstSeat.resolve();
       const replies = rounds.first().getByTestId("conf-reply");
       await replies.nth(2).waitFor();
+      assert.equal(await thinking.count(), 0);
       assert.deepEqual(await models(replies), expected);
       await replies.first().getByRole("button").click();
       const guest = replies.first().getByTestId("tl-guest-md");
@@ -212,7 +232,7 @@ for (const phone of [false, true]) {
       assert.match(await screen.locator("footer").innerText(), /Latest round 45 tokens · \$0.03[\s\S]*Room total 90 tokens · \$0.06/);
 
       await pitch("Stop this round");
-      await screen.getByText("thinking…").waitFor();
+      await thinking.waitFor();
       assert.ok(await graduate.isDisabled());
       await screen.getByRole("button", { name: "Stop", exact: true }).click();
       await rounds.nth(2).getByText("Stopped").waitFor();

@@ -19,6 +19,8 @@ export type Reply = {
 };
 export type Round = {
   roundId: string;
+  ts: string;
+  seatStartedAt?: string;
   owner: string;
   status: "running" | "done" | "stopped";
   replies: Reply[];
@@ -76,7 +78,7 @@ export const conference = {
   get: (id: string, signal?: AbortSignal) => request<{ room: Room }>(roomPath(id), "GET", undefined, signal),
   create: (squad: string, title: string) => request<{ room: Room }>(roomsPath, "POST", { squad, title, lineup: [] }),
   edit: (id: string, edit: RoomEdit) => request<{ room: Room }>(roomPath(id), "PATCH", edit),
-  pitch: (id: string, message: string) => request<{ room: Room }>(`${roomPath(id)}/round`, "POST", { message }),
+  pitch: (id: string, message: string) => request<{ room: Room; round?: Round; roundId?: string }>(`${roomPath(id)}/round`, "POST", { message }),
   graduate: (id: string) => request<{ agentId: string; roomId: string; message: string }>(`${roomPath(id)}/graduate`, "POST"),
   stop: (id: string) => request<{ room: Room }>(`${roomPath(id)}/stop`, "POST"),
 };

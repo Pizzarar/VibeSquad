@@ -187,7 +187,7 @@ html[data-theme="dark"] .conference {
 :is(.conf-reply-preview, .conf-reply-head) :is(.tl-guest-face, .conf-search-badge) { flex: none; }
 :is(.conf-reply-preview, .conf-reply-head) strong { flex: 0 0 auto; max-width: 36%; }
 .conf-seat-excerpt { color: var(--conf-muted); font-weight: 400; }
-.conf-thinking { margin-left: auto; color: var(--conf-muted); }
+.conf-thinking { margin-left: auto; color: var(--conf-muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .conf-answer {
   padding: 8px 10px;
   overflow-wrap: anywhere;
