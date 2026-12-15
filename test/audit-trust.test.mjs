@@ -51,7 +51,7 @@ test('reads transcript context, classifies all buckets, and groups clarification
     output(5, 'A. First\n'),
     output(5.5, 'B. Second'),
     input(6, 'options?'),
-    input(8, 'ordinary input'),
+    input(8, 'can we @private-name private@example.invalid https://example.invalid /local/path 1234567890'),
     input(18, 'actually, stop'),
     { ts: when(19), type: 'session', model: 'model-b' },
     input(20, 'revise the header'),
@@ -70,14 +70,16 @@ test('reads transcript context, classifies all buckets, and groups clarification
     input(57, 'Where is the report?'),
   ]);
   run('agent-b', 'lane-b', [output(0, 'Ready'), input(1, 'huh?'), output(22, 'PASS')]);
-  const report = auditTrust({ home, since: T, until: T + 2 * day });
+  const report = auditTrust({ home, since: T, until: T + 2 * day, includeSamples: true });
   const { comms, ownerAttention: a } = report;
-  assert.equal(comms.overall.ownerInputs, 13);
-  assert.deepEqual(comms.lane['lane-a'].buckets.presentation, { count: 5, per100: 41.67 });
+  assert.equal(comms.overall.ownerInputs, 14);
+  assert.equal(comms.overall.subBuckets.approval.count, 1);
+  assert.ok(report.unclassifiedSample.includes('can we [redacted]'));
+  assert.deepEqual(comms.lane['lane-a'].buckets.presentation, { count: 5, per100: 38.46 });
   assert.equal(comms.role.brainstorm.buckets.perspective.count, 1);
   assert.equal(comms.model['model-b'].buckets.revise.count, 1);
   assert.equal(comms.provider['provider-a'].buckets.misunderstood.count, 1);
-  assert.equal(comms.overall.buckets.other.count, 3);
+  assert.equal(comms.overall.buckets.other.count, 4);
   assert.equal(comms.overall.subBuckets['missing-options'].count, 1);
   assert.equal(comms.overall.subBuckets.clarify.count, 3);
   assert.equal(comms.overall.subBuckets.reformat.count, 1);
@@ -85,10 +87,10 @@ test('reads transcript context, classifies all buckets, and groups clarification
   assert.equal(report.repeatedClarifications, 1);
   assert.deepEqual(report.revisionLatency, stat(2, 2 * minute, 3 * minute));
   assert.deepEqual(report.reopenedJudgments, { total: 1, reversals: 1, deskReasks: 0 });
-  assert.deepEqual(a.inputsPerDay, { '2026-11-08': 13, '2026-11-09': 0 });
-  assert.equal(a.averageInputsPerDay, 6.5);
-  assert.equal(a.activeMinutes, 15);
-  assert.equal(a.averageActiveMinutesPerDay, 7.5);
+  assert.deepEqual(a.inputsPerDay, { '2026-11-08': 14, '2026-11-09': 0 });
+  assert.equal(a.averageInputsPerDay, 7);
+  assert.equal(a.activeMinutes, 17);
+  assert.equal(a.averageActiveMinutesPerDay, 8.5);
   assert.equal(a.ownerTouchesPerUnit, null);
   assert.equal(JSON.stringify(report).includes('Where is the report'), false);
   assert.match(formatTrustReport(report), /Repeat.* 1\nRevision latency/);

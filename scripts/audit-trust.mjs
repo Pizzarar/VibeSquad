@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
-  classifyComms, detectPriorOptions, isDecisionApproval, isOwnerInput, isSystemNotice,
+  classifyComms, detectPriorOptions, isOwnerInput, isSystemNotice,
   loadRuns, normalize, REPORT_EVIDENCE,
 } from './audit-owner-stamps.mjs';
 import { DECISION_REF_PREFIX, logItemId } from '../server/decisions.mjs';
@@ -17,7 +17,7 @@ const MINUTE = 60_000;
 const OWNER_MARKER_START = Date.parse('2026-11-07T17:56:00Z');
 const DAY = 1440 * MINUTE;
 const BUCKETS = ['presentation', 'perspective', 'misunderstood', 'reversal', 'revise', 'other'];
-const SUBS = ['missing-options', 'clarify', 'reformat', 'repeat-answered'];
+const SUBS = ['missing-options', 'clarify', 'reformat', 'repeat-answered', 'status', 'approval'];
 const DIMENSIONS = ['lane', 'role', 'model', 'provider'];
 const STAGES = ['cardToHandoff', 'handoffToDone', 'doneToPushed', 'total'];
 const UNKNOWN = '(unknown)';
@@ -81,11 +81,28 @@ function readLogs(home) {
 const reportText = (text) => typeof text === 'string' && !isSystemNotice(text) && REPORT_EVIDENCE.test(text);
 const actualOwnerInput = (e) => typeof e.text === 'string' && e.text.trim()
   && (e.owner === true || (e.owner === undefined && !e.senderId && tsOf(e.ts) < OWNER_MARKER_START && isOwnerInput(e.text)))
-  && !isSystemNotice(e.text) && !isDecisionApproval(e.text) && !e.text.startsWith('[Decision Desk]');
+  && !isSystemNotice(e.text);
 
-// loadRuns supplies the inputs and run identities. Read only additional event types for
-// prior reply context, provider/model changes and evidence. Keep raw text out of the report.
-function readComms(dir, window) {
+// Keep ordinary phrasing for inspection, masking everything outside a small
+// vocabulary. Whole-token matching masks handles, addresses, links and paths.
+const SAMPLE_WORDS = new Set((
+  "a about again all also am an and any are as at back be been but can could current do done don't else for from get give go going " +
+  "had has have here how i if in is it just know let like me more my need new next no not now of on one only or other our out " +
+  "please put ready really right same say see should so some still take tell than that the them then there these they think " +
+  "this time to too try up use want was way we well were what when where which who why with work would yes you your " +
+  "add asked better button change check clear compare confused could current explain feature fix layout list option options " +
+  "paragraph plan prompt question remove repeat report screen short status summary tab table test text update wrong"
+).split(' '));
+
+function scrubSample(text) {
+  return text.trim().split(/\s+/, 18).map((token) => {
+    const [, word, punctuation] = /^([a-z']+)([?,.!]?)$/.exec(token) ?? [];
+    return SAMPLE_WORDS.has(word) ? word + punctuation : '[redacted]';
+  }).join(' ').replace(/\[redacted\](?: \[redacted\])+/g, '[redacted]');
+}
+
+// loadRuns supplies inputs and identities. Read additional events for reply context and evidence.
+function readComms(dir, window, includeSamples) {
   const inputs = [];
   const evidence = [];
   const versions = [];
@@ -142,11 +159,12 @@ function readComms(dir, window) {
         let result = classifyComms(e.text, context);
         // A verbatim question after an intervening declarative reply is the
         // available proxy for a repeated question that received an answer.
-        if (result.bucket === 'other' && question && question === priorQuestion && prev
-          && prev.ts >= lastInputTs && !/\?\s*$/.test(prev.text)) {
+        if (result.bucket === 'other' && result.sub === null && question && question === priorQuestion && prev
+          && prev.ts >= lastInputTs && e.ts - prev.ts <= 30 * MINUTE && !/\?\s*$/.test(prev.text)) {
           result = classifyComms(e.text, { ...context, prevAgentAnsweredSame: true });
         }
-        inputs.push({ ...identity, ts: e.ts, provider, model, ...result });
+        const sample = includeSamples && result.bucket === 'other' && result.sub === null ? scrubSample(e.text) : undefined;
+        inputs.push({ ...identity, ts: e.ts, provider, model, ...result, sample });
       }
       priorQuestion = question;
       lastInputTs = e.ts;
@@ -375,10 +393,10 @@ function uniqueVersions(events) {
 }
 
 export function auditTrust({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
-  since, until, now = Date.now(), autonomy } = {}) {
+  since, until, now = Date.now(), includeSamples = false, autonomy } = {}) {
   const window = { since: since ?? -Infinity, until: until ?? now + 1 };
   const logs = readLogs(home);
-  const { inputs, evidence, versions, roles } = readComms(path.join(home, 'runner', 'agents'), window);
+  const { inputs, evidence, versions, roles } = readComms(path.join(home, 'runner', 'agents'), window, includeSamples);
   if (since === undefined) window.since = Math.min(inputs[0]?.ts ?? now, logs[0]?.ts ?? now, window.until - 1);
   const cards = decisionCards(logs, window.until);
   const teamEvidence = logs.filter((e) => e.ts < window.until && e.lane &&
@@ -393,6 +411,10 @@ export function auditTrust({ home = process.env.VIBESQUAD_HOME || path.join(os.h
     schemaVersion: 1,
     window: { since: new Date(window.since).toISOString(), untilExclusive: new Date(window.until).toISOString() },
     comms: summarizeComms(inputs),
+    ...(includeSamples && {
+      unclassifiedSample: [...new Set(inputs.map((input) => input.sample)
+        .filter((sample) => sample && sample !== '[redacted]'))].slice(0, 15),
+    }),
     repeatedClarifications: countClarificationClusters(inputs),
     revisionLatency: revisionTimings(inputs, [...evidence, ...teamEvidence, ...uniqueVersions(versions)]),
     reopenedJudgments: { total: reversals + deskReasks, reversals, deskReasks },
@@ -454,7 +476,7 @@ export function parseTrustArgs(args, now = Date.now()) {
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
     const { options, json } = parseTrustArgs(process.argv.slice(2));
-    const report = auditTrust(options);
+    const report = auditTrust({ ...options, includeSamples: json });
     console.log(json ? JSON.stringify(report, null, 2) : formatTrustReport(report));
   } catch (err) {
     console.error('Trust audit failed: ' + err.message);

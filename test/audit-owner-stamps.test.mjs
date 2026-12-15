@@ -17,6 +17,12 @@ test('owner input filter and word count', () => {
   assert.equal(isOwnerInput('From x: hi'), false);
   assert.equal(isOwnerInput('You are Foo'), false);
   assert.equal(isOwnerInput('x'.repeat(401)), false);
+  for (const text of [
+    'restart-done: the restart finished',
+    'Report to Overlord (rn-0123456789ab).',
+    'Restart request rr-test (tip deadbee)',
+    '[Decision Desk] The owner answered a needs-you.',
+  ]) assert.equal(isOwnerInput(text), false, text);
   assert.equal(isOwnerInput('send it'), true);
   assert.equal(wordCount(' a  b c '), 3);
 });
@@ -56,6 +62,7 @@ test('comms normalizes shorthand and limits presentation to recent or repeated q
   assert.deepEqual(classifyComms('i dont get it', { prevAgentTs }), clarify);
   assert.deepEqual(classifyComms('tabel plz'), reformat);
   assert.deepEqual(classifyComms('tl;dr'), reformat);
+  assert.deepEqual(classifyComms('options?', { prevHadOptions: false, prevAgentTs, ts: outside }), other);
   assert.deepEqual(classifyComms('shorter', { prevAgentTs, ts: outside }), other);
   assert.deepEqual(classifyComms('what does this mean?', { prevAgentTs, ts: String(outside) }), other);
   assert.deepEqual(classifyComms('what does this mean?', { prevAgentTs, ts: outside, prevAgentAnsweredSame: true }),
@@ -89,31 +96,43 @@ const commsFixtures = {
     ['huh', 'clarify'],
     ['whats this?', 'clarify'],
     ['too long', 'reformat'],
+    ['am i using wrong or is something wrong', 'clarify'],
+    ['give me a [detail] to copy', 'reformat'],
   ],
   perspective: [
     ['what about the [detail]', 'new-angle'],
     ['compare it to our [detail]', 'compare'],
-    ['What else', 'new-angle'],
+    ['what else can we do', 'new-angle'],
+    ['try and think beyond just the ticket screen', 'new-angle'],
   ],
   misunderstood: [
     ['Not the [detail] fix. Do this instead', 'correction'],
     ['I asked for [detail], but the [detail]', 'correction'],
     ['the [detail] was wrong', 'correction'],
+    ['I want to do exactly what I asked', 'correction'],
+    ['as it is currently i dont think my conference tab can actually do [detail]', 'correction'],
   ],
   reversal: [
     ['stop work in all [detail]', 'change-plan'],
     ['stop [detail] on these [detail]', 'change-plan'],
     ['Hold [detail] for [detail] to move', 'change-plan'],
+    ['[detail] stage for now and keep [detail]', 'change-plan'],
   ],
   revise: [
     ['can you adjust the [detail]', 'tweak'],
     ['Make it a [detail] than one that has [detail]', 'tweak'],
     ['make it [detail] more like [detail] there', 'tweak'],
+    ["its not quite right. it's currently an overwhelming mess", 'tweak'],
+    ['this feels wrong', 'tweak'],
+    ["this isn't quite right", 'tweak'],
   ],
   other: [
     ['yes send all', null],
     ['Send it', null],
     ['ok continue', null],
+    ['where we at now', 'status'],
+    ['ok where we at', 'status'],
+    ['is the new one good to go', 'status'],
   ],
 };
 
