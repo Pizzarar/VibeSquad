@@ -1,3 +1,4 @@
+import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
@@ -58,7 +59,7 @@ test("a new Push waits for the active item's own checkpoint and preserves positi
 test("authorized Maintain deadlines displace Push only at risk, with bounded tagged audit", async () => {
   for (const [deadlineAt, pushDeadline] of [["2026-12-14T02:00:00Z"], ["2026-12-14T07:00:00Z", "2026-12-14T09:00:00Z"]]) {
     const opts = setup();
-    opts.authorizePromiseFn = () => ({ revision: 2, promise: { deadlineAt, kind: "deliver" } });
+    opts.authorizePromiseFn = () => ({ authorized: true, revision: 2, deadlineAt, kind: "deliver" });
     await setStudioCaps({ deliverSlots: 1 }, opts);
     await setProjectPosture({ project: "a", posture: "push" }, opts);
     const a = await create(opts, "a", { deadlineAt: pushDeadline });
@@ -122,7 +123,9 @@ test("Explore evidence releases before reaction, keeps evidence immutable and fr
 test("real proposal artifact authorization, stale revision on spawn and allocation", async () => {
   const opts = setup();
   const owner = { kind: "owner", id: "aub" };
-  const edit = title => upsertProposal("a", "art", { title, id: "p" }, owner, opts.rootDir, opts.baseDir);
+  const promise = { kind: "deliver", direction: "ship", accountableLead: "art",
+    acceptanceScene: "preview", completionCondition: "approved", spendingLimit: { maxUsd: 2 } };
+  const edit = title => upsertProposal("a", "art", { title, id: "p", promise }, owner, opts.rootDir, opts.baseDir);
   await edit("first");
   const a = await create(opts, "a", { promiseRef: "proposal:p" });
   assert.equal((await allocateSlots(opts)).denied[0].code, "PROMISE_NOT_AUTHORIZED");
@@ -136,11 +139,35 @@ test("real proposal artifact authorization, stale revision on spawn and allocati
   assert.equal((await allocateSlots(opts)).denied[0].code, "PROMISE_STALE");
   await authorizeProposalBuild("a", "art", { proposalId: "p", revision: 2 }, owner, opts.rootDir, opts.baseDir);
   assert.equal((await allocateSlots(opts)).slots[0].authRevision, 2);
+  assert.equal((await recordWorkSpend(a.workId, { usd: 2 }, opts)).state, "held");
+});
+
+test("live Explore promise enforces kind, deadline priority and token limit", async () => {
+  const opts = setup();
+  const owner = { kind: "owner", id: "aub" };
+  const promise = { kind: "explore", curiosity: "palette", experiment: "compare two swatches",
+    deadlineAt: "2026-12-14T01:00:00Z", spendingLimit: { maxTokens: 10 } };
+  await upsertProposal("a", "art", { title: "color", id: "p", promise }, owner, opts.rootDir, opts.baseDir);
+  await authorizeProposalBuild("a", "art", { proposalId: "p", revision: 1 }, owner, opts.rootDir, opts.baseDir);
+  await setStudioCaps({ exploreSlots: 1 }, opts);
+  await setProjectPosture({ project: "b", posture: "push" }, opts);
+  const push = await create(opts, "b", { kind: "explore" });
+  const trial = await create(opts, "a", { kind: "explore", promiseRef: "proposal:p" });
+  const wrong = await create(opts, "a", { promiseRef: "proposal:p" });
+  assert.deepEqual((await allocateSlots(opts)).denied, [{ workId: wrong.workId, code: "PROMISE_NOT_AUTHORIZED" }]);
+  assert.deepEqual(ids(opts), [push.workId]);
+  await checkpointWork(push.workId, {}, opts);
+  assert.deepEqual(ids(opts), [trial.workId]);
+  assert.equal(gate(opts, "a", { workId: trial.workId }).allowed, true);
+  const stopped = await recordWorkSpend(trial.workId, { tokens: 10 }, opts);
+  assert.equal(stopped.state, "evidence-ready");
+  assert.equal(stopped.stopReason, "spend-cap");
+  assert.deepEqual(ids(opts), [push.workId]);
 });
 
 test("work and promise limits apply independently, with canonical spend replay", async () => {
   const opts = setup();
-  opts.authorizePromiseFn = () => ({ promise: { kind: "explore", spendingLimit: { maxTokens: 10 } } });
+  opts.authorizePromiseFn = () => ({ authorized: true, revision: 1, kind: "explore", spendingLimit: { maxTokens: 10 } });
   const a = await create(opts, "a", { promiseRef: "proposal:p", kind: "explore", spendingLimit: { maxUsd: 5 } });
   await create(opts, "b", { promiseRef: "proposal:p" });
   assert.equal((await allocateSlots(opts)).denied[0].code, "PROMISE_NOT_AUTHORIZED");
@@ -228,7 +255,7 @@ test("multi-work release retries only unfinished effects, while another project 
 
 test("a hold and a revoked sibling grant drain both sets of runner RPCs outside the state lock", async () => {
   const opts = setup();
-  opts.authorizePromiseFn = () => ({ authorized: true, revision: 1 });
+  opts.authorizePromiseFn = () => ({ authorized: true, revision: 1, kind: "explore" });
   const a = await create(opts, "a", { kind: "explore" });
   const b = await create(opts, "a", { kind: "explore", promiseRef: "proposal:trial" });
   await allocateSlots(opts);

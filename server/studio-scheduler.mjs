@@ -4,6 +4,8 @@ import { readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { updateJsonFile, withFileLock } from "./file-lock.mjs";
+import { storePath } from "./playable-store.mjs";
+import { getJudgingSession, isValidProjectSlug, parkJudgingSession, resumeJudgingSession } from "./playable-versions.mjs";
 import { effectiveAgentRole, isLiveAgent } from "./identity.mjs";
 import { isTeamAsleep, patchTeamsRegistryAsync, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
 
@@ -168,6 +170,14 @@ async function releaseWorkers({ project, workId, event }, backend, work) {
   }
 }
 
+async function syncJudging({ project, event, judging }, opts) {
+  // Scheduling a project without a playable build must not create a versions store.
+  if (!isValidProjectSlug(project) || !statSync(storePath(project, "versions", opts), { throwIfNoEntry: false })) return;
+  if (event === "resume") return resumeJudgingSession(project, opts);
+  const { contextRefs } = getJudgingSession(project, opts);
+  return parkJudgingSession(project, { ...judging, contextRefs: [...contextRefs, ...judging.contextRefs] }, opts);
+}
+
 // Serialize retries per project, never across projects. A concurrent caller may
 // have already drained this job and committed another before we take the lock.
 async function finishPending(file, projectKey, jobId, opts) {
@@ -175,12 +185,16 @@ async function finishPending(file, projectKey, jobId, opts) {
     const state = readSchedulerState(opts);
     const job = state.pending[projectKey];
     if (!job || job.id !== jobId) return;
-    const markCompleted = effect => updateJsonFile(file, current => {
+    const markCompleted = (effect, error = null) => updateJsonFile(file, current => {
       lock.assertOwned();
       const pending = current.pending[projectKey];
       if (!pending || pending.id !== jobId) return;
+      if (error) {
+        const entry = Object.values(current.opLog).find(op => op.jobs?.includes(jobId));
+        if (entry) entry.error = { code: error.code, message: error.message, status: error.status };
+      }
       delete pending[effect];
-      if (!pending.mirror && !pending.release) delete current.pending[projectKey];
+      if (!pending.mirror && !pending.release && !pending.judging) delete current.pending[projectKey];
     });
     if (job.mirror) {
       const result = await patchTeamsRegistryAsync({ op: "setTeamPosture", teamId: job.project, posture: job.posture },
@@ -201,6 +215,20 @@ async function finishPending(file, projectKey, jobId, opts) {
         });
       }
       await markCompleted("release");
+    }
+    if (job.judging) {
+      try {
+        await syncJudging(job, opts);
+      } catch (err) {
+        // A bad cursor or version cannot be fixed by replaying the same input.
+        // Leave transient store failures pending, but allow a corrected park.
+        if (["INVALID_REVIEW_POSITION", "INVALID_VERSION_ID", "VERSION_NOT_FOUND", "VERSION_NOT_READY"].includes(err.code)) {
+          err.status = 400;
+          await markCompleted("judging", err);
+        }
+        throw err;
+      }
+      await markCompleted("judging");
     }
   }, { staleMs: Infinity }); // Runner calls can exceed the stale timeout. Dead owners are still reaped.
 }
@@ -233,6 +261,7 @@ export async function mutate(op, input, opts, change, studio = false) {
     const pending = Object.entries(state.pending).filter(([k, job]) =>
       prior ? (prior.jobs?.includes(job.id) ?? k === projectKey) : k === projectKey || (studio && job.effects));
     if (pending.length) return { jobs: pending, retry: true };
+    if (prior?.error) throw Object.assign(new Error(prior.error.message), prior.error);
     if (prior) return { result: prior.result };
     const start = state.events.length;
     const cfg = teams(opts);
@@ -382,7 +411,13 @@ function transition(action, input, opts) {
     delete p.asleep;
     state.projects[project.toLowerCase()] = p;
     if (mirror || (release && (opts.backend || opts.releaseWorkersFn))) {
-      state.pending[project.toLowerCase()] = { fresh: true, id: randomUUID(), event, project, posture: p.posture, workId: target?.workId ?? null,
+      const judging = event === "park" ? {
+        contextRefs: Object.values(state.work)
+          .filter(w => same(w.project, project) && w.state === "parked")
+          .flatMap(w => [`work:${w.workId}`, w.promiseRef].filter(Boolean)),
+        reviewPosition: input.reviewPosition, extraVersionIds: input.extraVersionIds,
+      } : event === "resume" ? {} : undefined;
+      state.pending[project.toLowerCase()] = { judging, fresh: true, id: randomUUID(), event, project, posture: p.posture, workId: target?.workId ?? null,
         mirror, release: release && Boolean(opts.backend || opts.releaseWorkersFn) };
     }
     return target ?? p;

@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { withFileLock } from "../server/file-lock.mjs";
 import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
+import { getJudgingSession, getVersion, pinJudgingSession, registerVersion, updateReviewPosition } from "../server/playable-versions.mjs";
 import * as scheduler from "../server/studio-scheduler.mjs";
 import { createLeadHandoffCoordinator, seedDefaultPack } from "../server/vibesquad-api.mjs";
 import { applyFolderOp } from "../server/teams-file.mjs";
@@ -91,6 +92,55 @@ test("hold, unhold, park and resume preserve position and emit O1/O3 once per op
   writeFileSync(join(opts.homeDir, "teams.json"), JSON.stringify(cfg));
   assert.equal(scheduler.isWorkWakeBlocked(w, opts), true);
   await assert.rejects(scheduler.createWork(input, opts), /cannot wake/);
+});
+
+test("park and resume preserve the live judging cursor, work context and incoming builds", async () => {
+  const opts = setup();
+  const project = "site";
+  const work = await scheduler.createWork(input, opts);
+  const register = commit => registerVersion({ project, commit, kind: "ref" }, opts);
+  const pinned = await register("1234567");
+  await pinJudgingSession(project, pinned.versionId, opts);
+  const extra = await register("2345678");
+  await updateReviewPosition(project, { contextRefs: ["scene:opening"] }, opts);
+  const reviewPosition = { objectRef: "scene:opening", cursor: "frame 12" };
+  const park = { project, reviewPosition, extraVersionIds: [extra.versionId], idempotencyKey: "park" };
+  await scheduler.parkProject(park, opts);
+  const saved = getJudgingSession(project, opts);
+  assert.equal(saved.parked.active, true);
+  assert.deepEqual(saved.parked.protectedVersionIds, [pinned.versionId, extra.versionId]);
+  assert.deepEqual(getVersion(project, extra.versionId, opts).protectedBy, ["session:park"]);
+  assert.deepEqual(saved.contextRefs, ["scene:opening", "work:" + work.workId, input.promiseRef]);
+  assert.equal(saved.reviewPosition.cursor, reviewPosition.cursor);
+
+  const incoming = await register("3456789");
+  await scheduler.resumeProject({ project }, opts);
+  await scheduler.parkProject(park, opts); // Replaying the original request must not re-park.
+  const resumed = getJudgingSession(project, opts);
+  assert.equal(resumed.parked.active, false);
+  assert.ok(resumed.parked.resumedAt);
+  assert.deepEqual(resumed.parked.protectedVersionIds, []);
+  assert.deepEqual(getVersion(project, extra.versionId, opts).protectedBy, []);
+  assert.equal(resumed.pinnedVersionId, pinned.versionId);
+  assert.deepEqual(resumed.reviewPosition, saved.reviewPosition);
+  assert.deepEqual(resumed.contextRefs, saved.contextRefs);
+  assert.deepEqual(resumed.incomingVersionIds, [extra.versionId, incoming.versionId]);
+});
+
+test("invalid judging input replays its error without blocking a corrected park", async () => {
+  const opts = setup();
+  const project = "site";
+  const work = await scheduler.createWork(input, opts);
+  const version = await registerVersion({ project, commit: "abcdef0", kind: "ref" }, opts);
+  const bad = { project, extraVersionIds: ["pv_missing"], idempotencyKey: "bad" };
+  for (let i = 0; i < 2; i++) {
+    await assert.rejects(scheduler.parkProject(bad, opts), { code: "VERSION_NOT_FOUND", status: 400 });
+  }
+  assert.deepEqual(scheduler.readSchedulerState(opts).pending, {});
+  await scheduler.parkProject({ project, extraVersionIds: [version.versionId] }, opts);
+  const saved = getJudgingSession(project, opts);
+  assert.deepEqual(saved.contextRefs, ["work:" + work.workId, input.promiseRef]);
+  assert.deepEqual(saved.parked.protectedVersionIds, [version.versionId]);
 });
 
 test("work hold releases only its own worker, stays held across project resume, retries failed release", async () => {

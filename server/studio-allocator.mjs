@@ -1,6 +1,6 @@
 import { studioSpendCapReached as overBudget, SPEND_DIMENSIONS as dimensions } from "./credit-guard.mjs";
 import { randomUUID } from "node:crypto";
-import * as proposals from "./proposals.mjs";
+import { assertAuthorizedPromise } from "./proposals.mjs";
 import { checkpoint, emit, fail, findWork, mutate, projectInfo, readSchedulerState, same, teams } from "./studio-scheduler.mjs";
 
 export const DEFAULT_DELIVER_SLOTS = 3;
@@ -55,30 +55,15 @@ function authorization(w, opts, cfg) {
     const id = w.promiseRef.slice("proposal:".length);
     const team = cfg.teams?.find(t => same(t.id, w.project));
     const lane = team?.lanes?.find(l => same(l.id, w.lane))?.id ?? w.lane;
-    const check = opts.authorizePromiseFn ?? Reflect.get(proposals, "assertAuthorizedPromise");
-    let result;
-    if (check) {
-      result = check(team?.id ?? w.project, lane, id, opts.rootDir, opts.baseDir);
-      if (!result || result.then || result.ok === false || result.authorized === false)
-        return result?.code === stale.code || /stale/i.test(result?.reason ?? "") ? stale : denied;
-    } else {
-      result = proposals.readLaneProposals(team?.id ?? w.project, lane, opts.rootDir, opts.baseDir).proposals.find(p => p.id === id);
-      const status = proposals.proposalBuildAuthState(result);
-      if (status !== "authorized") return status === "stale" ? stale : denied;
-    }
-    const proposal = result.proposal ?? result;
-    const auth = proposal.buildAuthorization ?? result.auth;
-    const revision = proposal.revision ?? result.revision ?? result.authRevision;
-    const status = result.authorizationState ?? result.state ?? auth?.state;
-    if (status === "stale" || (auth && auth.revision !== revision)) return stale;
-    // Never silently carry a running grant across a revision change. A
-    // newly authorized revision may be picked up after the old grant drains.
-    const reauthorized = w.state === "queued" && w.staleAuthRevision === w.authRevision &&
-      (auth?.revision === revision || result.authorized === true || status === "authorized");
-    if (w.authRevision != null && revision != null && w.authRevision !== revision && !reauthorized) return stale;
-    if ((status && status !== "authorized") || auth?.revokedAt || ["rejected", "superseded"].includes(proposal.status)) return denied;
-    const promise = result.promise ?? proposal.promise ?? result;
-    if (promise.kind && promise.kind !== w.kind) return denied;
+    const check = opts.authorizePromiseFn ?? assertAuthorizedPromise;
+    const result = check(team?.id ?? w.project, lane, id, opts.rootDir, opts.baseDir);
+    if (result?.authorized !== true) return result?.reason === "authorization_stale" ? stale : denied;
+    const { revision, kind, spendingLimit, deadlineAt } = result;
+    if (kind !== w.kind || !Number.isSafeInteger(revision) || revision < 1) return denied;
+    // Drain the previous grant before picking up a newly authorized revision.
+    const drained = w.state === "queued" && w.staleAuthRevision === w.authRevision;
+    if (w.authRevision != null && w.authRevision !== revision && !drained) return stale;
+    const promise = { spendingLimit, deadlineAt };
     validateWorkLimits(promise);
     return { promise, revision };
   } catch (e) {
