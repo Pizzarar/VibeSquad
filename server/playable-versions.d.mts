@@ -52,6 +52,12 @@ export function isValidVersionId(id: unknown): id is string;
 export function isProtectedVersion(version: PlayableVersion, session: JudgingSession): boolean;
 
 export function registerVersion(input: RegisterVersionInput, opts?: StoreOptions): Promise<PlayableVersion>;
+export interface VersionHistory {
+  versions: PlayableVersion[];
+  session: JudgingSession;
+}
+/** Newest registration first, including pruned records, with the judging session. */
+export function getVersionHistory(project: string, opts?: StoreOptions): VersionHistory;
 /** Newest registration first, including pruned records. */
 export function listVersions(project: string, opts?: StoreOptions): PlayableVersion[];
 export function getVersion(project: string, versionId: string, opts?: StoreOptions): PlayableVersion | null;
