@@ -90,10 +90,47 @@ export function parseCreditLines(markdown) {
     .map((line) => line.replace(/\*\*/g, "").replace(/`/g, "").trim());
 }
 
+/**
+ * Lines that mention "Thanks to" but miss the strict bullet form (hyphen/en dash, `*` bullet, bold "Implemented"...).
+ * parseCreditLines would drop them silently, which loses a credit. Lines starting with a backtick are the format example.
+ */
+export function malformedCreditLines(markdown) {
+  const bad = [];
+  String(markdown ?? "").split(/\r?\n/).forEach((line, i) => {
+    if (/Thanks to/i.test(line) && !/^`/.test(line.trim()) && !/^- Implemented .+ — Thanks to .+$/.test(line)) {
+      bad.push({ line: i + 1, text: line.trim() });
+    }
+  });
+  return bad;
+}
+
+/**
+ * CREDITS.md keeps internal tags for maintainers; public notes must not. Pattern-based, deterministic:
+ * parentheticals carrying an internal ref (idea-N) or a "credit retained" marker, and a trailing "; ..." clause
+ * that points at a repo path (e.g. font file locations).
+ */
+export function publicCreditLine(line) {
+  return String(line)
+    .replace(/\s*\([^()]*\bidea-\d+[^()]*\)/gi, "")
+    .replace(/\s*\([^()]*\bcredits?\s+retained\b[^()]*\)/gi, "")
+    .replace(/\s*;[^;]*\b(?:public|server|src|docs|test|scripts)\/[\w./-]*\s*$/i, "")
+    .replace(/\bidea-\d+\b/gi, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+}
+
 export function loadCreditLines(root = rootDir) {
   const path = join(root, "CREDITS.md");
   if (!existsSync(path)) throw new Error("release notes: CREDITS.md not found (credits are derived from it)");
-  const lines = parseCreditLines(readFileSync(path, "utf8"));
+  const raw = readFileSync(path, "utf8");
+  // Fail closed (like missing/empty): a warning scrolls past in a publish, a dropped credit ships.
+  const bad = malformedCreditLines(raw);
+  if (bad.length) {
+    throw new Error(
+      `release notes: CREDITS.md has credit line(s) not in the form "- Implemented <feature> — Thanks to <Project> by <Author>" (em dash): ${bad.map((b) => `line ${b.line}`).join(", ")}`,
+    );
+  }
+  const lines = parseCreditLines(raw).map(publicCreditLine);
   if (lines.length === 0) throw new Error("release notes: CREDITS.md has no 'Implemented ... Thanks to ...' lines");
   return lines;
 }
@@ -227,7 +264,9 @@ export function publishRelease({
   writeManifest = (filePath, manifest) => writeFileSync(filePath, JSON.stringify(manifest, null, 2) + "\n"),
 }) {
   const cleanVer = String(targetVersion).trim().replace(/^v/, "");
-  const effectiveManifest = latestManifest || buildLatestJson({ version: cleanVer, channel, signature, android });
+  // Notes read CREDITS.md from the repo being published (cwd) and can throw: compute every manifest before any side effect.
+  const effectiveManifest = latestManifest || buildLatestJson({ version: cleanVer, channel, signature, android, root: cwd });
+  const betaManifest = channel === "stable" ? buildLatestJson({ version: cleanVer, channel: "beta", signature, android, root: cwd }) : null;
   const tag = channel === "beta" ? "beta" : `v${cleanVer}`;
   const releaseTitle = channel === "beta" ? `VibeSquad Beta (${cleanVer})` : `VibeSquad v${cleanVer}`;
 
@@ -272,7 +311,6 @@ export function publishRelease({
   console.log(`[release:${channel}] Published ${tag} with ${assets.length} asset(s).`);
 
   if (channel === "stable") {
-    const betaManifest = buildLatestJson({ version: cleanVer, channel: "beta", signature, android });
     if (latestJsonPath) {
       writeManifest(latestJsonPath, betaManifest);
     }

@@ -19,6 +19,9 @@ import {
   defaultReleaseNotes,
   loadCreditLines,
   parseCreditLines,
+  malformedCreditLines,
+  publicCreditLine,
+  publishRelease,
 } from "../server/release.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
@@ -165,6 +168,50 @@ test("4b) release notes credits derive from CREDITS.md: codex-acp + a v0.3 line 
     assert.throws(() => loadCreditLines(dir), /CREDITS\.md not found/);
     writeFileSync(join(dir, "CREDITS.md"), "# Credits\n\nnothing here\n");
     assert.throws(() => defaultReleaseNotes("1.0.0", "stable", dir), /no 'Implemented/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("4c) public notes carry no internal tags; CREDITS.md keeps them", () => {
+  const notes = defaultReleaseNotes("0.4.1", "stable", REPO_ROOT);
+  assert.equal(/idea-\d+/i.test(notes), false);
+  assert.equal(/credit retained/i.test(notes), false);
+  assert.equal(/public\/fonts/.test(notes), false);
+  assert.ok(notes.includes("Thanks to Plus Jakarta Sans by Tokotype (SIL OFL 1.1) and IBM Plex Mono by IBM (SIL OFL 1.1)"));
+  assert.ok(notes.includes("- Implemented Codex ACP adapter (probe, pricing, plan-limit placeholder) — Thanks to codex-acp by Zed Industries"));
+  assert.equal(publicCreditLine("Implemented X (idea-1, idea-22) — Thanks to **A** by b"), "Implemented X — Thanks to **A** by b");
+  assert.equal(publicCreditLine("Implemented X — Thanks to A by b (credit retained)"), "Implemented X — Thanks to A by b");
+});
+
+test("4d) malformed credit lines fail closed with the line number", () => {
+  const md = "# c\n`\"Implemented <f> — Thanks to <P> by <A>\"`\n- Implemented ok — Thanks to A by b\n- Implemented x - Thanks to A by b\n* Implemented y — Thanks to A by b\n- **Implemented z** — Thanks to A by b\n";
+  assert.deepEqual(malformedCreditLines(md).map((b) => b.line), [4, 5, 6]);
+  const dir = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "credits-"));
+  try {
+    writeFileSync(join(dir, "CREDITS.md"), md);
+    assert.throws(() => loadCreditLines(dir), /line 4, line 5, line 6/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("4e) publishRelease reads CREDITS from cwd and throws before any gh/git side effect", () => {
+  const dir = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "credits-"));
+  const calls = [];
+  const exec = (cmd, args) => { calls.push([cmd, ...args]); return ""; };
+  try {
+    writeFileSync(join(dir, "CREDITS.md"), "# c\n- Implemented q - Thanks to A by b\n");
+    assert.throws(
+      () => publishRelease({ channel: "stable", targetVersion: "9.9.9", cwd: dir, exec, signature: "S" }),
+      /line 2/,
+    );
+    assert.equal(calls.length, 0);
+    writeFileSync(join(dir, "CREDITS.md"), "# c\n- Implemented q — Thanks to Rootproj by b\n");
+    try { publishRelease({ channel: "beta", targetVersion: "9.9.9", cwd: dir, exec, signature: "S" }); } catch {}
+    const create = calls.find((c) => c[0] === "gh" && c.includes("--notes"));
+    assert.ok(create, "gh create/edit reached");
+    assert.ok(create[create.indexOf("--notes") + 1].includes("Rootproj"));
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
