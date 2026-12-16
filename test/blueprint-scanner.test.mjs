@@ -336,3 +336,25 @@ test("React rolls private helpers into their primary screen without duplicate is
     assert.equal(graph.nodes.find((node) => node.label === label)?.parentId, screens.find((node) => node.label === owner).id);
   }
 });
+
+test("React recognizes components exported by identifier and keeps private helpers off the screen list", (t) => {
+  const { root, put } = fixture(t);
+  for (const [name, exports, file = name] of [
+    ["Timeline", "export default Timeline;"],
+    ["History", "export { History };"],
+    ["Changes", "export { DiffView as RemoteDiff } from './remote';\nexport { type DiffView, Changes as ChangesScreen };"],
+    ["Activity", "export default React.memo(Activity);", "Feed"],
+    ["Updates", "export default memo(Updates);"],
+    ["Events", "export default forwardRef(Events)\nexport type Props = {};"],
+  ]) {
+    put(`src/${file}.tsx`, [
+      'function DiffView() { return <button>Diff control</button>; }',
+      `function ${name}() { return <DiffView />; }`,
+      exports,
+    ].join("\n"));
+  }
+  const graph = scanBlueprint(root);
+  const screens = graph.nodes.filter(({ kind }) => kind === "screen");
+  assert.deepEqual(screens.map(({ label }) => label).sort(), ["Activity", "Changes", "Events", "History", "Timeline", "Updates"]);
+  assert.equal(graph.summary.duplicates, 0);
+});

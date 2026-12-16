@@ -78,6 +78,33 @@ function importBindings(tokens, index) {
   return specifier && bindings.length ? { specifier, bindings, line: tokens[index].line } : null;
 }
 
+function defaultExportBinding(tokens, index) {
+  const callee = rawAt(tokens, index) === "React" && rawAt(tokens, index + 1) === "." ? index + 2 : index;
+  let nameIndex = index;
+  let end = index;
+  if (["memo", "forwardRef"].includes(rawAt(tokens, callee)) && rawAt(tokens, callee + 1) === "(") {
+    nameIndex = callee + 2;
+    end = nameIndex + (rawAt(tokens, nameIndex + 1) === "," ? 2 : 1);
+    if (tokens[callee + 1].close !== end) return;
+  }
+  const name = rawAt(tokens, nameIndex);
+  if (!capitalized.test(name ?? "")) return;
+  const following = tokens[end + 1];
+  if (!following || following.raw === ";" ||
+      (following.line > tokens[end].line && !/^[.(\[\x60?+*/%<>=!&|^,-]/.test(following.raw) &&
+        !["as", "satisfies", "in", "instanceof"].includes(following.raw))) return name;
+}
+
+function collectNamedExports(tokens, index, names) {
+  const close = tokens[index].close;
+  if (close == null || rawAt(tokens, close + 1) === "from") return;
+  for (let i = index + 1; i < close; i++) {
+    const name = tokens[i].raw;
+    if (capitalized.test(name) && ["{", ","].includes(rawAt(tokens, i - 1)) &&
+        [",", "}", "as"].includes(rawAt(tokens, i + 1))) names.add(name);
+  }
+}
+
 function openTag(tokens, index) {
   const tag = rawAt(tokens, index + 1);
   if (!/^[\w$][\w$-]*$/.test(tag ?? "")) return;
@@ -139,6 +166,8 @@ function sourceModule(file, source) {
   const tokens = tokenize(source);
   const imports = [];
   const declarations = [];
+  const namedExports = new Set();
+  let defaultBinding;
   const tags = [];
   const routes = [];
   const calls = [];
@@ -151,6 +180,10 @@ function sourceModule(file, source) {
     if (raw === "import") {
       const binding = importBindings(tokens, i);
       if (binding) imports.push(binding);
+    }
+    if (raw === "export" && parent == null) {
+      if (next === "default") defaultBinding = defaultExportBinding(tokens, i + 2);
+      if (next === "{") collectNamedExports(tokens, i + 1, namedExports);
     }
     if (["function", "class", "const", "let"].includes(raw) && /^[\w$]+$/.test(next ?? "")) {
       const defaultExport = rawAt(tokens, i - 1) === "default";
@@ -216,6 +249,11 @@ function sourceModule(file, source) {
       const target = literal(rawAt(tokens, i + 2));
       if (target) calls.push({ name: raw, target, line, index: i });
     }
+  }
+  for (const declaration of declarations) {
+    if (!declaration.topLevel) continue;
+    if (declaration.name === defaultBinding) declaration.defaultExport = true;
+    if (declaration.defaultExport || namedExports.has(declaration.name)) declaration.exported = true;
   }
   return { file, source, tokens, imports, declarations, tags, routes, calls, screens: new Map(), bindings: new Map() };
 }
