@@ -139,7 +139,7 @@ for (const theme of ["dark", "light"]) {
       }
       for (const note of [
         "These modes apply whether you’re here or away.",
-        "Hold and Park pause work only when an autonomy mode is set. Spend caps and quiet hours apply separately.",
+        "Direction Hold and Park pause work only when an autonomy mode is set. Scheduler holds, sleep, parked posture, spend caps, and quiet hours apply separately.",
         "Health allows work on bug, health, or maintenance lanes, or work the owner marks as maintenance. A deadline alone does not qualify.",
         "Release controls are separate from autonomy.",
       ]) await menu.getByText(note, { exact: true }).waitFor();
