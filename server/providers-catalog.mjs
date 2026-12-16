@@ -2322,13 +2322,16 @@ function planCycles(handoffTs, mergeMs) {
   return cycles;
 }
 
+function usageTeamsFile(home) {
+  const own = home ? join(home, "teams.json") : null;
+  return own && !isForbiddenRealHome(home) && existsSync(own) ? own : resolveTeamsFilePath(gitRepoRoot());
+}
+
 /** lane id -> first Squad (team) id that owns it, from <home>/teams.json. */
 function readLaneTeams(home) {
   const map = new Map();
   try {
-    const own = home ? join(home, "teams.json") : null;
-    const file = own && !isForbiddenRealHome(home) && existsSync(own) ? own : resolveTeamsFilePath(gitRepoRoot());
-    const t = JSON.parse(readFileSync(file, "utf8").replace(/^﻿/, ""));
+    const t = JSON.parse(readFileSync(usageTeamsFile(home), "utf8").replace(/^﻿/, ""));
     for (const team of t.teams ?? []) for (const l of team.lanes ?? []) if (l?.id && team?.id && !map.has(String(l.id))) map.set(String(l.id), String(team.id));
   } catch { /* no teams.json */ }
   return map;
@@ -5266,9 +5269,19 @@ function exportRange(from, to) {
   return `${from ? `since ${from}` : `through ${to}`} (UTC, inclusive)`;
 }
 
-function exportScope(squad, window) {
-  const label = squad ? `Squad ${squad}` : "all Squads";
+function exportScope(label, window) {
   return window ? `${label} · ${exportRange(window.since, window.until)}` : label;
+}
+
+function exportSquadLabel(home, squad) {
+  if (!squad) return "all Squads";
+  const { data } = readJsonFileWithBom(usageTeamsFile(home), { rewriteBom: false, recordWarning: false });
+  const name = Array.isArray(data?.teams) ? data.teams.find((team) => team?.id === squad)?.name : null;
+  return (typeof name === "string" && name.trim().replace(/\s+/g, " ")) || `Squad ${squad}`;
+}
+
+function markdownHeadingText(text) {
+  return text.replace(/\s+/g, " ").replace(/[\\`*_[\]<>&~:#|.@]/g, "\\$&");
 }
 
 /** Build the benchmark payload. Date filters use inclusive UTC days. */
@@ -5299,6 +5312,7 @@ export async function getUsageExport({ home, since, until, now = Date.now, usage
   const { data } = readJsonFileWithBom(settingsPath(home), { rewriteBom: false, recordWarning: false });
   const subscriptions = new Map(normalizeUsageSubscriptions(data?.usage?.subscriptions).map((entry) => [entry.pool, entry]));
   const { weekStartDay, weekEndDay, weekEnd } = usage[EXPORT_SCOPE];
+  const scope = { ...usage[EXPORT_SCOPE], label: exportSquadLabel(home, usage.squad) };
   const actualCostByPool = SUBSCRIPTION_POOL_IDS.map((pool) => {
     const subscription = subscriptions.get(pool);
     const meteredSpendUsd = meteredSpend.get(pool) ?? 0;
@@ -5309,7 +5323,8 @@ export async function getUsageExport({ home, since, until, now = Date.now, usage
   });
   return {
     ...usage, ...scorecards, actualCostByPool, paidWeek: { weekStartDay, weekEndDay },
-    note: usage.note + ` Totals and Savings cover ${exportScope(usage.squad, usage[EXPORT_SCOPE])}. ${TOTALS_NOTE}`
+    [EXPORT_SCOPE]: scope,
+    note: usage.note + ` Totals and Savings cover ${exportScope(scope.label, scope)}. ${TOTALS_NOTE}`
       + (since || until ? ` ${DATED_SAVINGS_NOTE}` : "")
       + " savings.actualCostUsd is API-equivalent. Weekly paidUsd includes the amortized subscription and metered API spend."
       + " paidWeek and actualCostByPool cover all Squads even with a Squad filter."
@@ -5326,7 +5341,8 @@ export function usageToMarkdown(u) {
   lines.push(`Exported ${new Date().toISOString()}`);
   lines.push("");
   const { since, until, weekStartDay, weekEndDay } = u[EXPORT_SCOPE] ?? {};
-  const scope = exportScope(u.squad, u[EXPORT_SCOPE]);
+  const label = u[EXPORT_SCOPE]?.label ?? (u.squad ? `Squad ${u.squad}` : "all Squads");
+  const scope = exportScope(markdownHeadingText(label), u[EXPORT_SCOPE]);
   const globalScope = u.squad ? " (all Squads)" : "";
   lines.push(`## Totals — ${scope}`);
   lines.push(`- turns: ${t.turns ?? 0}`);
@@ -5399,7 +5415,7 @@ export function usageToMarkdown(u) {
   const au = u.autonomy;
   if (au) {
     lines.push("");
-    lines.push(`## Autonomy scorecard${u.squad ? ` (${u.squad})` : ""}`);
+    lines.push(`## Autonomy scorecard${u.squad ? ` (${markdownHeadingText(u.squad)})` : ""}`);
     const o = au.ownerTouches, st = au.stalls, pa = au.planAutonomy;
     lines.push(`- owner touches: ${o.total} (needs-you ${o.needsYou}, you ${o.you}, xsquad input ${o.xsquadInput}) | per unit ${o.perMergedUnit ?? "-"} | units/touch ${o.unitsPerOwnerTouch ?? "-"} | per handoff ${o.perHandoff ?? "-"}`);
     lines.push(`- unassisted merge streak: current ${au.unassistedStreak.current}, longest ${au.unassistedStreak.longest}`);

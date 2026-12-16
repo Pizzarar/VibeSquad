@@ -3074,7 +3074,7 @@ function setupAutonomyHome() {
   clearUsageCache();
   const T0 = Date.UTC(2026, 10, 10, 12);
   fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [
-    { id: 'efi', lanes: [{ id: 'game', code: 'gam' }] },
+    { id: 'efi', name: 'Squad EFI [QA]\n## <review>', lanes: [{ id: 'game', code: 'gam' }] },
     { id: 'vibesquad', lanes: [{ id: 'usage', code: 'usa' }] },
   ] }));
   // efi agent resolves its Squad from the team label, vibesquad agent via the lane -> teams.json fallback
@@ -3194,17 +3194,31 @@ test('usa-24: /usage and /usage-export honour ?squad=, markdown has the Autonomy
   assert.equal(j.code, 200);
   assert.equal(j.data.squad, 'efi');
   assert.equal(j.data.autonomy.ownerTouches.total, 3);
+  assert.ok(j.data.note.includes('Totals and Savings cover Squad EFI [QA] ## <review> · all history.'));
   const live = await call('/__vibesquad/providers/usage?squad=vibesquad');
   assert.equal(live.data.squad, 'vibesquad');
   assert.equal(live.data.totals.turns, 2);
   const md = await call('/__vibesquad/providers/usage-export?format=md&squad=efi');
+  const escapedLabel = String.raw`Squad EFI \[QA\] \#\# \<review\>`;
+  for (const heading of ['Totals', 'Savings vs solo workflow']) {
+    assert.ok(md.data.markdown.includes(`## ${heading} — ${escapedLabel} · all history\n`));
+  }
   assert.match(md.data.markdown, /## Autonomy scorecard \(efi\)/);
   assert.match(md.data.markdown, /Note: units\/touch = in-coverage merges ÷ owner touches/);
   assert.match(md.data.markdown, /owner touches: 3 \(needs-you 1, you 1, xsquad input 1\)/);
   assert.match(md.data.markdown, /unassisted merge streak: current 0, longest 1/);
   assert.match(md.data.markdown, /\| efi \| 2 \| 1 \|/);
   assert.doesNotMatch(md.data.markdown, /\(in-cov\b/);
-  assert.match((await call('/__vibesquad/providers/usage-export?format=md')).data.markdown, /## Autonomy scorecard\n/);
+  for (const [squad, label] of [['vibesquad', 'Squad vibesquad'], ['unknown', 'Squad unknown'], [null, 'all Squads']]) {
+    const filter = squad ? `&squad=${squad}` : '';
+    const json = await call(`/__vibesquad/providers/usage-export?format=json${filter}`);
+    assert.equal(json.code, 200);
+    assert.equal(json.data.squad, squad);
+    assert.ok(json.data.note.includes(`Totals and Savings cover ${label} · all history.`));
+    const markdown = await call(`/__vibesquad/providers/usage-export?format=md${filter}`);
+    assert.ok(markdown.data.markdown.includes(`## Totals — ${label} · all history\n`));
+    if (!squad) assert.match(markdown.data.markdown, /## Autonomy scorecard\n/);
+  }
 });
 
 // ---- usa-26: ready-time gauge + compaction cost (idea-153, idea-132) ----
