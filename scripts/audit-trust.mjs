@@ -124,13 +124,15 @@ export function scrubSample(text) {
 }
 
 // loadRuns supplies inputs and identities. Read additional events for reply context and evidence.
-export function readComms(dir, window, { includeOutputs = false, includePreferenceContext = false } = {}) {
+export function readComms(dir, window, {
+  includeOutputs = false, includePreferenceContext = false, runs = fs.existsSync(dir) ? loadRuns(dir) : [],
+} = {}) {
   const inputs = [];
   const evidence = [];
   const versions = [];
   const roles = new Map();
   const identities = new Map();
-  for (const run of fs.existsSync(dir) ? loadRuns(dir) : []) {
+  for (const run of runs) {
     const identity = {
       squad: run.labels.team || run.team || UNKNOWN,
       lane: run.labels.lane || run.lane || UNKNOWN,
@@ -142,10 +144,10 @@ export function readComms(dir, window, { includeOutputs = false, includePreferen
     const own = run.inputs.filter(actualOwnerInput);
     if (!own.some((e) => inWindow(tsOf(e.ts), window)) && Number(run.endTs) < window.since - (includeOutputs ? 120 * MINUTE : 0)) continue;
     const eventPattern = includeOutputs
-      ? /"type"\s*:\s*"(?:created|output|session|model|tool|tool_call|turn_done)"|"versionId"\s*:/
+      ? /"type"\s*:\s*"(?:created|output|session|model|tool_call|turn_done)"|"versionId"\s*:/
       : /"type"\s*:\s*"(?:created|output|session|model)"|"versionId"\s*:/;
     const extra = [...jsonLines(path.join(dir, run.id + '.jsonl'),
-      (line) => eventPattern.test(line))].filter((e) => e.type !== 'input');
+      (line) => eventPattern.test(line) || (includeOutputs && /"type"\s*:\s*"tool"/.test(line) && /"phase"\s*:\s*"call"/.test(line)))].filter((e) => e.type !== 'input');
     const events = [...run.inputs, ...extra].map((e) => ({ ...e, ts: tsOf(e.ts) }))
       .filter((e) => Number.isFinite(e.ts) && e.ts < window.until)
       .sort((a, b) => byTime(a, b) || (a.seq ?? 0) - (b.seq ?? 0));
@@ -434,11 +436,11 @@ function uniqueVersions(events) {
 }
 
 export async function auditTrust({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
-  since, until, now = Date.now(), includeSamples = false, autonomy, noLlm = false, backfill = false,
-  labelerFn = createCommsLabeler({ home, noLlm, backfill }) } = {}) {
+  since, until, now = Date.now(), includeSamples = false, autonomy, noLlm = false, cachedOnly = false, backfill = false, runs,
+  labelerFn = createCommsLabeler({ home, noLlm: noLlm || cachedOnly, useCacheWithoutModel: cachedOnly, backfill }) } = {}) {
   const window = { since: since ?? -Infinity, until: until ?? now + 1 };
   const logs = readLogs(home);
-  const { inputs: rawInputs, evidence, versions, roles } = readComms(path.join(home, 'runner', 'agents'), window);
+  const { inputs: rawInputs, evidence, versions, roles } = readComms(path.join(home, 'runner', 'agents'), window, { runs });
   const labels = await labelComms(rawInputs, labelerFn);
   const inputs = rawInputs.map(({ text, prevAgentText, regex, ...input }, i) => {
     const { bucket, sub } = labels[i];
@@ -467,7 +469,7 @@ export async function auditTrust({ home = process.env.VIBESQUAD_HOME || path.joi
     repeatedClarifications: countClarificationClusters(inputs),
     revisionLatency: revisionTimings(inputs, [...evidence, ...teamEvidence, ...uniqueVersions(versions)]),
     reopenedJudgments: { total: reversals + deskReasks, reversals, deskReasks },
-    timeToShip: shipTimings(logs, readInboxCards(home), roles, window, laneCodes),
+    timeToShip: shipTimings(logs, readInboxCards(home, { rewriteBom: false }), roles, window, laneCodes),
     ownerAttention: ownerAttention(inputs, cards, window, autonomy ?? readAutonomy(home, logs, window)),
   };
 }
@@ -663,6 +665,7 @@ export function parseTrustArgs(args, now = Date.now()) {
     const flag = args[i];
     if (flag === '--json') json = true;
     else if (flag === '--no-llm') options.noLlm = true;
+    else if (flag === '--cached-only') options.cachedOnly = true;
     else if (flag === '--backfill') options.backfill = true;
     else if (flag === '--eval-fixture') evalFixture = true;
     else if (flag === '--prefs') prefs = true;
@@ -677,7 +680,7 @@ export function parseTrustArgs(args, now = Date.now()) {
   if (prefs && (evalFixture || options.backfill)) throw new Error('--prefs cannot evaluate fixtures or backfill');
   if (prefs) options.since ??= PREFS_START;
   if (options.since >= (options.until ?? now + 1)) throw new Error('--since must precede the end of the window');
-  if (options.noLlm && evalFixture) throw new Error('--eval-fixture requires the model');
+  if ((options.noLlm || options.cachedOnly) && evalFixture) throw new Error('--eval-fixture requires the model');
   return { options, json, ...(evalFixture && { evalFixture }), ...(prefs && { prefs }) };
 }
 
