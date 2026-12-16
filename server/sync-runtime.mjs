@@ -282,7 +282,8 @@ export function syncRuntimeDir(repoRoot = rootDir, { env = process.env, ops = {}
     };
     writeFileSync(join(runtimeDir, "build-stamp.json"), JSON.stringify(stamp), "utf8");
     const tauriRuntime = join(repoRoot, "src-tauri", "runtime");
-    if (existsSync(tauriRuntime)) {
+    // A detached tip build must not stamp the shared checkout's desktop bundle.
+    if (!builtFrom && existsSync(tauriRuntime)) {
       writeFileSync(join(tauriRuntime, "build-stamp.json"), JSON.stringify(stamp), "utf8");
     }
   } catch {}

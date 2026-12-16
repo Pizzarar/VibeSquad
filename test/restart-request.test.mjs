@@ -7,6 +7,7 @@ import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync
 import { execFileSync } from "node:child_process";
 const rtEnv = (lad) => ({ LOCALAPPDATA: lad, VIBESQUAD_RUNTIME_DIR: path.join(lad, "VibeSquad", "runtime") }); // pins the runtime dir on every OS
 import os from "node:os";
+import { pathToFileURL } from "node:url";
 import path from "node:path";
 import {
   abortRestartRequest,
@@ -1070,7 +1071,9 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
   git("config", "user.name", "t");
   git("config", "commit.gpgsign", "false");
   const srcRoot = path.resolve(import.meta.dirname, "..");
-  for (const d of ["server", "runner"]) cpSync(path.join(srcRoot, d), path.join(repo, d), { recursive: true, filter: (p) => !p.includes("node_modules") });
+  for (const d of ["server", "runner", "cli"]) cpSync(path.join(srcRoot, d), path.join(repo, d), { recursive: true, filter: (p) => !p.includes("node_modules") });
+  const bootstrap = path.join(repo, "server", "restart-sync.mjs");
+  rmSync(bootstrap);
   writeFileSync(path.join(repo, "server", "marker.txt"), "old");
   git("add", ".");
   git("commit", "-qm", "base");
@@ -1079,6 +1082,7 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
   // Create a newer commit on branch `ahead` and a diverged commit on `diverged`, while `master` stays behind AND dirty.
   git("checkout", "-qb", "ahead");
   writeFileSync(path.join(repo, "server", "marker.txt"), "new-at-tip");
+  cpSync(path.join(srcRoot, "server", "restart-sync.mjs"), bootstrap);
   // idea-2615: neither the stale checkout nor the running server knows this entry or dependency hook.
   const script = path.join(repo, "server", "sync-runtime.mjs");
   writeFileSync(script, readFileSync(script, "utf8").replace("TRACKED_ENTRIES = Object.freeze([",
@@ -1105,6 +1109,9 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
 
   // Dirty the shared main checkout (simulating other lanes' dirty docs/files).
   writeFileSync(path.join(repo, "server", "marker.txt"), "dirty-main-checkout");
+  const desktop = path.join(repo, "src-tauri", "runtime");
+  mkdirSync(desktop, { recursive: true });
+  writeFileSync(path.join(desktop, "build-stamp.json"), "other-lane-build");
 
   const lad = tmp();
   const env = { ...process.env, ...rtEnv(lad), VIBESQUAD_HOME: tmp(), XDG_CACHE_HOME: tmp() };
@@ -1158,6 +1165,20 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
   assert.equal(okRev.commit, tipSha, "reverse-order fold still builds the descendant tip");
   assert.equal(readFileSync(extra, "utf8"), "tip-only");
   assert.equal(JSON.parse(readFileSync(depMarker)).commit, tipSha);
+  // The pre-upgrade server still invokes its checkout CLI. Its old list copies server/ (including
+  // the bootstrap), but misses the new script. A build request after that restart repairs the same SHA.
+  const fresh = { ...env, ...rtEnv(tmp()), VIBESQUAD_HOME: tmp(), VIBESQUAD_SYNC_FORCE: "", VIBESQUAD_IGNORE_DRAIN: "" };
+  execFileSync(process.execPath, [script, "--tip", tipSha], { cwd: repo, env: fresh });
+  const installed = fresh.VIBESQUAD_RUNTIME_DIR;
+  const missing = path.join(installed, "scripts", "tip-only.mjs");
+  assert.equal(existsSync(missing), false);
+  assert.equal(existsSync(path.join(fresh.VIBESQUAD_HOME, "deps-ran")), false);
+  const restarted = await import(pathToFileURL(path.join(installed, "server", "restart-request.mjs")).href);
+  const repair = await restarted.runSyncAsync({ env: fresh, tip: tipSha });
+  assert.equal(repair.ok, true, repair.reason);
+  assert.equal(readFileSync(missing, "utf8"), "tip-only");
+  assert.equal(JSON.parse(readFileSync(path.join(fresh.VIBESQUAD_HOME, "deps-ran"))).commit, tipSha);
+  assert.equal(readFileSync(path.join(desktop, "build-stamp.json"), "utf8"), "other-lane-build");
   assert.deepEqual(readdirSync(path.join(env.XDG_CACHE_HOME, "vibesquad-sync-worktrees")), []);
 });
 
