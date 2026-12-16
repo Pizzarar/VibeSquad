@@ -6,8 +6,8 @@ import test from "node:test";
 import { findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
 
 const teams = [
-  { id: "studio", name: "Studio", color: "#58a6ff", paths: [], lanes: [{ id: "design", name: "Design" }] },
-  { id: "garden", name: "Garden", color: "#3fb950", paths: [], lanes: [{ id: "plants", name: "Plants" }] },
+  { id: "studio", name: "Studio", direction: { priority: "push" }, color: "#58a6ff", paths: [], lanes: [{ id: "design", name: "Design" }] },
+  { id: "garden", name: "Garden", folder: "Backlog", color: "#3fb950", paths: [], lanes: [] },
 ];
 const now = Date.now();
 const version = (versionId, label, days, noteCount = 0) => ({
@@ -26,18 +26,33 @@ const decisions = [{ id: "ask-studio", squad: "studio", squadName: "Studio", lan
   ask: "Approve the checkpoint layout?", structured: true, kind: "answer", ts: now, source: "log" }];
 
 for (const theme of ["dark", "light"]) {
-  test(`Home is optional and connects Decide, Try, Discovery and Watch in ${theme}`, { timeout: 120_000 }, async t => {
+  test(`Home opens by default and connects Projects, Decide, Try, Discovery and Watch in ${theme}`, { timeout: 120_000 }, async t => {
     const { chromium } = resolvePlaywright({ npx: false });
     const screenshotDir = join(homedir(), ".cache", "vs-test-tmp", "desk-w4-home");
     mkdirSync(screenshotDir, { recursive: true });
+    let registry = structuredClone(teams);
+    const folders = [{ name: "Backlog", asleep: true }];
+    let digestError = true;
     const api = async route => {
       const url = new URL(route.request().url());
       switch (url.pathname) {
-        case "/api/teams": return route.fulfill({ json: { teams, folders: [] } });
+        case "/api/teams": {
+          const method = route.request().method();
+          if (method === "PATCH") {
+            const op = route.request().postDataJSON();
+            assert.equal(op.op, "setTeamFolder");
+            registry = registry.map(team => team.id === op.teamId ? { ...team, folder: op.folder } : team);
+          }
+          if (method === "PUT") registry = route.request().postDataJSON().teams;
+          return route.fulfill({ json: { ok: true, teams: registry, folders, revision: "test" } });
+        }
         case "/__vibesquad/health": return route.fulfill({ json: { localAccess: "owner" } });
         case "/__vibesquad/log": return route.fulfill({ json: [] });
         case "/__vibesquad/decisions": return route.fulfill({ json: { ok: true, items: decisions, agentsOk: true } });
-        case "/__vibesquad/return": return route.fulfill({ json: { projects: url.searchParams.get("portfolio") === "1" ? projects : [] } });
+        case "/__vibesquad/return":
+          if (url.searchParams.get("portfolio") !== "1") return route.fulfill({ json: { projects: [] } });
+          if (digestError) return route.fulfill({ status: 503, json: {} });
+          return route.fulfill({ json: { projects } });
         default: return route.fulfill({ status: 404, json: {} });
       }
     };
@@ -47,17 +62,22 @@ for (const theme of ["dark", "light"]) {
         url: baseUrl + "/",
         routes: null,
         routeHandlers: [[/\/(api|__vibesquad)\//, api]],
-        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
+        contextOptions: { viewport: { width: 1280, height: 720 }, colorScheme: theme },
         initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 10_000,
       });
       const home = page.getByTestId("boring-home-view");
       const desk = page.getByTestId("boring-decisions-view");
-      await desk.waitFor();
-      assert.equal(await home.count(), 0);
-      await page.getByRole("button", { name: "Home", exact: true }).click();
+      await home.waitFor();
+      await page.getByTestId("boring-sidebar").waitFor();
       await page.waitForURL("**/?view=home");
-      for (const name of ["Decide", "Try", "Watch"]) await home.getByRole("heading", { name, exact: true }).waitFor();
+      assert.deepEqual(await home.getByRole("heading", { level: 2 }).allTextContents(), ["Decide", "Try", "Watch", "Projects"]);
+      const loadError = home.getByRole("alert");
+      await loadError.waitFor();
+      assert.ok((await loadError.boundingBox()).y < (await home.getByRole("heading", { name: "Decide" }).boundingBox()).y);
+      digestError = false;
+      await loadError.getByRole("button", { name: "Retry" }).click();
+      await loadError.waitFor({ state: "detached" });
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
 
       const tryColumn = home.getByRole("region", { name: "Try" });
@@ -82,7 +102,6 @@ for (const theme of ["dark", "light"]) {
       await page.getByTestId("boring-project-view").waitFor();
 
       await page.getByRole("button", { name: "Home", exact: true }).click();
-      await home.getByRole("checkbox", { name: "Open Home on launch" }).check();
       await page.goto(baseUrl + "/");
       await home.waitFor();
       await page.waitForURL("**/?view=home");
@@ -94,6 +113,80 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await build.count(), 0);
       await page.goto(baseUrl + "/?team=garden");
       await page.getByTestId("boring-project-view").waitFor();
+      await page.getByRole("button", { name: "Home", exact: true }).click();
+
+      const index = home.getByRole("region", { name: "Projects" });
+      const studio = index.getByTestId("home-project-studio");
+      const backlog = index.getByRole("region", { name: "Backlog" });
+      await studio.getByRole("group", { name: /Priority push/ }).waitFor();
+      assert.match(await studio.getByRole("list", { name: "Studio lanes" }).innerText(), /Design\s+Ready to start/);
+      await studio.getByText("Running", { exact: true }).waitFor();
+      await studio.getByRole("button", { name: "Design Ready to start" }).click();
+      await page.waitForURL("**/?team=studio&lane=design");
+      await page.goBack();
+      const garden = backlog.getByTestId("home-project-garden");
+      await garden.waitFor({ state: "hidden" });
+      await backlog.locator("summary").click();
+      await garden.getByText("Held", { exact: true }).waitFor();
+      await garden.getByRole("button", { name: "Desk Ready to start" }).waitFor();
+      await studio.getByRole("button", { name: "Sleep Studio" }).click();
+      await backlog.getByTestId("home-project-studio").waitFor();
+      await studio.getByRole("button", { name: "Wake Studio" }).click();
+      await backlog.getByTestId("home-project-studio").waitFor({ state: "detached" });
+      await studio.getByRole("button", { name: "Studio", exact: true }).click();
+      await page.waitForURL("**/?team=studio");
+      await page.goBack();
+      await studio.waitFor();
+
+      await index.getByRole("button", { name: "+ New project" }).click();
+      const create = page.getByRole("dialog", { name: "NEW SQUAD" });
+      await create.waitFor();
+      await page.keyboard.press("Escape");
+      await create.waitFor({ state: "hidden" });
+
+      const actions = studio.getByRole("button", { name: "Studio actions" });
+      await actions.click();
+      const menu = page.getByRole("menu");
+      assert.equal(await menu.getByRole("menuitem", { name: /Stop All Running/ }).isDisabled(), true);
+      await menu.getByRole("menuitem", { name: "Remove project…" }).click();
+      const remove = page.getByRole("dialog", { name: "Remove Studio?" });
+      await remove.getByRole("button", { name: "Cancel" }).click();
+      assert.equal(await actions.evaluate(el => el === document.activeElement), true);
+      await actions.click();
+      await menu.getByRole("menuitem", { name: "Remove project…" }).click();
+      await remove.getByRole("button", { name: "Remove project", exact: true }).click();
+      await remove.waitFor({ state: "hidden" });
+      await studio.waitFor({ state: "detached" });
+      assert.deepEqual(registry.map(team => team.id), ["garden"]);
+
+      registry = [
+        { id: "vibesquad", name: "VibeSquad", color: "#58a6ff", paths: [], lanes: [{ id: "riffbot", name: "RiffBot", hub: true }, { id: "vibesquad", name: "VibeSquad" }] },
+        { id: "efi", name: "EFI", color: "#3fb950", paths: [], lanes: [{ id: "main-game", name: "Main Game" }] },
+      ];
+      await page.goto(baseUrl + "/?demo=1");
+      const vibe = home.getByTestId("home-project-vibesquad");
+      const deskLane = vibe.getByRole("button", { name: /^Desk (Error|Needs you)$/ });
+      await vibe.waitFor();
+      assert.match(await vibe.innerText(), /Desk\s+(Error|Needs you)/);
+      const mainLane = home.getByTestId("home-project-efi").getByRole("button", { name: "Main Game Needs you" });
+      await mainLane.waitFor();
+      const attention = vibe.getByRole("button", { name: /need you in VibeSquad/ });
+      await attention.click();
+      await page.waitForURL(url => url.searchParams.get("agent")?.startsWith("demo-"));
+      await page.goBack();
+      await deskLane.click();
+      await page.waitForURL(url => url.searchParams.get("agent")?.startsWith("demo-"));
+      await page.goBack();
+
+      await page.setViewportSize({ width: 620, height: 900 });
+      await home.waitFor();
+      const crumb = page.getByRole("navigation", { name: "Breadcrumb" });
+      assert.equal(await crumb.innerText(), "Home");
+      const widths = await crumb.evaluate(el => ({ actual: el.clientWidth, content: el.scrollWidth }));
+      assert.ok(widths.actual >= widths.content && widths.actual > 20, JSON.stringify(widths));
+      await page.setViewportSize({ width: 600, height: 900 });
+      await page.getByTestId("phone-cockpit").waitFor();
+      await home.waitFor({ state: "detached" });
     });
   });
 }
