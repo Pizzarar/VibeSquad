@@ -1047,11 +1047,10 @@ html[data-vibe="boring"] .boring-lane-code { font-family: var(--mono); font-size
 html[data-vibe="boring"] .boring-lane-row:hover { background: var(--panel-hi); }
 html[data-vibe="boring"] .boring-lane-row.attn { box-shadow: inset 3px 0 0 var(--amber); }
 html[data-vibe="boring"] .boring-lane-row.desk { opacity: 0.9; }
-/* D2: header worker tabs stay on one scrollable row; actions never wrap under them. */
-html[data-vibe="boring"] .boring-topbar { flex-wrap: nowrap; }
-html[data-vibe="boring"] .boring-topbar-switcher { flex: 1 1 0; min-width: 0; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; border-radius: 8px; }
+/* Keep role tabs on one scrollable row. Control groups can wrap on narrow panes. */
+html[data-vibe="boring"] .boring-topbar-switcher { flex: 1 0 auto; min-width: 0; max-width: 100%; flex-wrap: nowrap; overflow-x: auto; scrollbar-width: thin; border-radius: 8px; }
 html[data-vibe="boring"] .boring-topbar-switcher > * { flex: 0 0 auto; }
-html[data-vibe="boring"] .boring-topbar-actions { flex: 0 0 auto; flex-wrap: nowrap; }
+html[data-vibe="boring"] .boring-topbar-actions { flex: 0 1 auto; flex-wrap: wrap; margin-inline-start: auto; }
 html[data-vibe="boring"] .boring-topbar-title { flex: 0 0 auto; }
 
 /* ===== D3a (@desk, UX_REVIEW 2.6): BoringAgentHeader ===== */
@@ -1642,7 +1641,6 @@ html[data-vibe="boring"] .boring-main { container: boring-main / inline-size; }
 }
 /* B20b: compact the topbar when the main pane narrows. */
 html[data-vibe="boring"] .boring-topbar .boring-action-icon { display: none; }
-html[data-vibe="boring"] .boring-main .boring-topbar .boring-topbar-switcher { min-width: max-content; }
 @container boring-main (max-width: 1200px) {
   html[data-vibe="boring"] .boring-main .boring-topbar { gap: 4px; padding-inline: 6px; }
   html[data-vibe="boring"] .boring-main .boring-topbar .boring-topbar-actions { gap: 3px; }
@@ -1777,8 +1775,12 @@ html[data-vibe="boring"] .station-breadcrumb > .station-segment {
   min-width: 0;
   gap: 4px;
 }
-html[data-vibe="boring"] .station-breadcrumb > .station-segment:last-child { flex-shrink: 0; max-width: 50%; }
-html[data-vibe="boring"] .station-breadcrumb > .station-segment:only-of-type { flex-shrink: 1; max-width: none; }
+html[data-vibe="boring"] .station-breadcrumb > .station-segment {
+  flex: 0 1 auto;
+  min-width: calc(8ch + 16px);
+}
+html[data-vibe="boring"] .station-breadcrumb > .station-segment:last-child { max-width: 50%; }
+html[data-vibe="boring"] .station-breadcrumb > .station-segment:only-of-type { max-width: none; }
 html[data-vibe="boring"] .station-breadcrumb > .station-project-crumb { flex-shrink: 12; }
 html[data-vibe="boring"] .station-breadcrumb > .station-home-crumb,
 html[data-vibe="boring"] .station-breadcrumb .station-separator { flex: none; }
@@ -1820,13 +1822,20 @@ html[data-vibe="boring"] .station-popover > button {
   overflow-wrap: anywhere;
 }
 html[data-vibe="boring"] .station-empty { padding: 4px 8px; color: var(--text-2); }
-@container boring-shell (max-width: 980px) {
-  html[data-vibe="boring"] .boring-station-bar { padding-inline: 6px; }
-  html[data-vibe="boring"] .station-actions { gap: 2px; }
-  html[data-vibe="boring"] .station-icon,
+/* Give the breadcrumb room for Home and three segments even when the
+   secondary buttons are all inline. Longer action labels can ellipsize. */
+@container boring-shell (width > 76rem) {
+  html[data-vibe="boring"] .station-actions { max-width: calc(100% - 21rem); }
+  html[data-vibe="boring"] .station-more { min-width: 0; }
+  html[data-vibe="boring"] .station-secondary > button {
+    display: block;
+    min-width: 3ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+@container boring-shell (max-width: 76rem) {
   html[data-vibe="boring"] .station-more > .station-more-trigger { display: inline-flex; font-size: 1.25rem; }
-  html[data-vibe="boring"] .station-label { display: none; }
-  html[data-vibe="boring"] .station-button { min-width: 32px; padding-inline: 4px; }
   html[data-vibe="boring"] .station-projects,
   html[data-vibe="boring"] .station-more { position: static; }
   html[data-vibe="boring"] .station-projects > .station-popover { inset-inline: auto 6px; inset-block-start: 100%; }
@@ -1845,6 +1854,17 @@ html[data-vibe="boring"] .station-empty { padding: 4px 8px; color: var(--text-2)
   html[data-vibe="boring"] .station-secondary[data-open="false"] { display: none; }
   html[data-vibe="boring"] .station-secondary > button { justify-content: flex-start; padding-inline: 8px; }
 }
+/* The primary labels, count and More need about 35rem on their own. */
+@container boring-shell (max-width: 52rem) {
+  html[data-vibe="boring"] .boring-station-bar { padding-inline: 6px; }
+  html[data-vibe="boring"] .station-actions { gap: 2px; }
+  html[data-vibe="boring"] .station-icon { display: inline-flex; font-size: 1.25rem; }
+  html[data-vibe="boring"] .station-label { display: none; }
+  html[data-vibe="boring"] .station-breadcrumb > .station-segment { min-width: 22px; }
+  html[data-vibe="boring"] .station-button { min-width: 32px; padding-inline: 4px; }
+  html[data-vibe="boring"] .station-project-crumb { position: static; }
+  html[data-vibe="boring"] .station-project-crumb > .station-popover { inset-inline-end: 6px; }
+}
 @container boring-shell (max-width: 600px) {
   html[data-vibe="boring"] .station-button { min-height: 44px; min-width: 44px; }
   html[data-vibe="boring"] .station-popover > button { min-height: 44px; }
@@ -1854,8 +1874,7 @@ html[data-vibe="boring"] .station-empty { padding: 4px 8px; color: var(--text-2)
 }
 @container boring-shell (max-width: 420px) {
   html[data-vibe="boring"] .station-button { min-width: 36px; }
-  html[data-vibe="boring"] .station-project-crumb { position: static; }
-  html[data-vibe="boring"] .station-project-crumb > .station-popover { inset-inline-end: 6px; }
+  html[data-vibe="boring"] .station-breadcrumb > .station-segment { min-width: 0; }
 }
 
 /* --- D4 polish: composer/panel seam, 36px context tabs, idle disclosure, rail badge, Plan dedup --- */
@@ -1882,7 +1901,7 @@ html[data-vibe="boring"] .boring-ctx-rail-badge.st-err { background: var(--st-er
 html[data-vibe="boring"] .drawer:has(.boring-context-panel[data-open="true"][data-tab="Plan"]) [data-testid="tl-pinned-todo"] { display: none; }
 
 /* Code | Storybook tabs (PLAN_CODE_STORYBOOK_TABS T1): segmented pill right of the breadcrumb, same look as the switcher pills. */
-html[data-vibe="boring"] .boring-topbar-lead { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 0 1 auto; }
+html[data-vibe="boring"] .boring-topbar-lead { display: flex; align-items: center; gap: 12px; min-width: min-content; flex: 0 1 auto; }
 html[data-vibe="boring"] .boring-topbar-lead .boring-topbar-title { flex: 0 1 auto; }
 html[data-vibe="boring"] .project-tabs { display: inline-flex; align-items: center; gap: 6px; flex: 0 0 auto; }
 html[data-vibe="boring"] .project-tabs .boring-switch-pill { min-height: 28px; padding: 4px 10px; border-radius: 999px; white-space: nowrap; }

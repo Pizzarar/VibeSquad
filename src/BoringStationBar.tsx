@@ -110,7 +110,7 @@ export function BoringStationBar({
         </button>}
         <button type="button" className="station-button" data-testid="boring-sidebar-search-btn" title="Command palette (Ctrl+K)"
           aria-label="Search (Ctrl+K)" aria-keyshortcuts="Control+K" onClick={onSearch}>
-          <span className="station-icon" aria-hidden="true">⌕</span><span className="station-label">Search</span>
+          <span className="station-icon" aria-hidden="true">▸_</span><span className="station-label">Search</span>
           <kbd className="boring-kbd station-label" aria-hidden="true">Ctrl+K</kbd>
         </button>
         <div className="station-projects" ref={open === "projects" ? disclosure : undefined}>

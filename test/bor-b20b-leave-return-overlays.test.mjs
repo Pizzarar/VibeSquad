@@ -52,6 +52,54 @@ async function checkTopbar(header) {
   assert.deepEqual(problems, []);
 }
 
+async function sweepShellWidths(page, height, t) {
+  const project = page.getByTestId("boring-project-toggle-vibesquad");
+  for (const expanded of [false, true]) {
+    if (await project.getAttribute("aria-expanded") !== String(expanded)) await project.click();
+    assert.equal(await project.getAttribute("aria-expanded"), String(expanded));
+    for (let width = 900; width <= 1500; width += 10) {
+      await page.setViewportSize({ width, height });
+      const issues = await page.evaluate(() => {
+        const errors = [];
+        const station = document.querySelector(".boring-station-bar");
+        const topbar = document.querySelector(".boring-topbar");
+        const selectors = [
+          [station, ".station-actions button, .station-breadcrumb [data-testid], .station-home-crumb"],
+          [topbar, ".project-tabs button, .boring-direction-chip, .boring-topbar-switcher button, .boring-topbar-actions button"],
+        ];
+        for (const [bar, selector] of selectors) {
+          const bounds = bar.getBoundingClientRect();
+          const middle = (bounds.top + bounds.bottom) / 2;
+          if (bar.scrollWidth > bar.clientWidth) errors.push(`${bar.className} overflows by ${bar.scrollWidth - bar.clientWidth}px`);
+          const controls = [...bar.querySelectorAll(selector)]
+            .filter(el => el.getClientRects().length)
+            .map(el => ({ el, rect: el.getBoundingClientRect(), name: el.dataset.testid ?? el.textContent.trim() }));
+          for (const [i, { el, rect, name }] of controls.entries()) {
+            if (rect.width <= 0 || rect.left < bounds.left - 1 || rect.right > bounds.right + 1) errors.push(`${name} is clipped`);
+            if (bar === station && (rect.top > middle || rect.bottom < middle)) errors.push(`${name} is off the station row`);
+            for (const other of controls.slice(i + 1)) {
+              if (Math.min(rect.right, other.rect.right) - Math.max(rect.left, other.rect.left) > 1 &&
+                  Math.min(rect.bottom, other.rect.bottom) - Math.max(rect.top, other.rect.top) > 1) {
+                errors.push(`${name} overlaps ${other.name}`);
+              }
+            }
+            if (el.matches("button") && !el.contains(document.elementFromPoint(
+              (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))) errors.push(`${name} cannot be clicked`);
+          }
+          if (bar === station) {
+            for (const crumb of bar.querySelectorAll(".station-segment")) {
+              if (crumb.getBoundingClientRect().width <= 0) errors.push(`Zero-width breadcrumb: ${crumb.textContent}`);
+            }
+          }
+        }
+        return errors;
+      });
+      assert.deepEqual(issues, [], `${width}px, sidebar project expanded=${expanded}`);
+    }
+  }
+  t.diagnostic("900–1500px in 10px steps, sidebar project collapsed and expanded (122 layouts)");
+}
+
 async function checkContrast(button) {
   const ratio = await button.evaluate(element => {
     const luminance = rgb => {
@@ -82,6 +130,7 @@ for (const theme of ["dark", "light"]) {
           initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.vibe":"boring","app.theme":"${theme}"}))`,
           routeHandlers: [
             [/\/(api\/teams|__vibesquad\/teams)(\/|$)/, route => route.fulfill({ json: { teams, folders: [] } })],
+            ["**/api/storybook/vibesquad", route => route.fulfill({ status: 200 })],
             ["**/__vibesquad/health", route => route.fulfill({ json: { localAccess: "owner" } })],
             ["**/__vibesquad/leave", route => route.fulfill({ json: { projects: [leaveProject] } })],
             [/\/__vibesquad\/return(\?|$)/, route => route.fulfill({ json: { generatedAt, projects } })],
@@ -179,6 +228,11 @@ for (const theme of ["dark", "light"]) {
           const breadcrumb = station.getByRole("navigation", { name: "Breadcrumb" });
           assert.match(await breadcrumb.innerText(), /Home.*VibeSquad.*UI Bois/is);
           const projectCrumb = breadcrumb.getByTestId("boring-crumb-project");
+          if (width === 1280) {
+            await header.getByTestId("project-tab-storybook").waitFor();
+            await sweepShellWidths(page, height, t);
+            await page.setViewportSize({ width: 1000, height });
+          }
           await projectCrumb.click();
           await projectsList.getByRole("button", { name: "Garden", exact: true }).waitFor();
           await page.keyboard.press("Escape");
