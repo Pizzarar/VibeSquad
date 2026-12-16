@@ -87,14 +87,8 @@ test("2. Fresh install with empty Paseo seeds the default pack with 0 EFI/ord38/
     assert.equal(loaded.needsSetup, false);
     assert.equal(loaded.profiles.length, DEFAULT_PACK_PROFILES.length);
 
-    const forbidden = /[A-Za-z]:\\/i;
     for (const p of loaded.profiles) {
-      assert.equal(
-        forbidden.test(p.notes),
-        false,
-        `Default note for "${p.name}" matched forbidden project-specific pattern: ${p.notes}`,
-      );
-      assert.deepEqual(detectNoteWarnings(p.notes), []);
+      assert.deepEqual(detectNoteWarnings(p.notes), [], `Default note for "${p.name}"`);
     }
 
     // Verify that importing a profile with EFI / absolute path triggers the warning
@@ -113,6 +107,20 @@ test("2. Fresh install with empty Paseo seeds the default pack with 0 EFI/ord38/
     assert.match(warns[0], /project-specific\? move it to the repo's AGENTS\.md/);
   } finally {
     env.cleanup();
+  }
+});
+
+test("Profile notes exempt the standalone R20 delivery folder from Windows path warnings", () => {
+  const destination = "mediapp `C:\\DropOff`";
+  assert.deepEqual(detectNoteWarnings(`Copy to ${destination} (see R20).`), []);
+  for (const notes of [
+    "C:\\DropOff",
+    "mediapp `C:\\DropOff\\project.md`",
+    `${destination}\\project.md`,
+    `${destination}/project.md`,
+    `${destination} and D:\\project.md`,
+  ]) {
+    assert.match(detectNoteWarnings(notes)[0], /Windows path/, notes);
   }
 });
 
@@ -875,6 +883,35 @@ test("R19 managed-scratch rule: same text in all sources, after R18 (idea-2040, 
     const src = readFileSync(join(root, rel), "utf8").replace(/\\(['"])/g, "$1");
     assert.ok(src.includes(RULE), `${rel}: missing R19`);
   }
+});
+
+test("R20 and R21 follow R19 in every shared rules prefix (idea-2586)", () => {
+  const rules = [
+    "- R20 (Owner files): For files the owner needs to drag/drop, open or upload (packs, exports, reports), copy to mediapp `C:\\DropOff` (`scp <file> mediapp:C:/DropOff/<name>`) and give the DropOff path every time.",
+    "- R21 (Visual, low-chat): Keep owner-facing status, needs-you and plans visual and shorthand-first. Use short, scannable lines and direct controls or annotations. Skip raw file dumps and chat-heavy walls.",
+  ];
+  const [ownerFiles, lowChat] = rules;
+  const checkOrder = (lines, r20, r21, source) => {
+    const scratch = lines.findIndex((line) => line.includes("- R19 (Scratch):"));
+    assert.ok(scratch >= 0, `${source}: missing R19`);
+    assert.deepEqual(lines.slice(scratch + 1, scratch + 3), [r20, r21], source);
+  };
+
+  checkOrder(SHARED_NOTE_PREFIX.split("\n"), ownerFiles, lowChat, "server prefix");
+  for (const profile of PACK) {
+    checkOrder(profile.notes.split("\n"), ownerFiles, lowChat, profile.name);
+  }
+
+  const root = resolve(import.meta.dirname, "..");
+  for (const rel of ["src/profiles.ts", "server/hooks/agent-duties.ts"]) {
+    const lines = readFileSync(join(root, rel), "utf8").split("\n");
+    checkOrder(lines, ...rules.map((rule) => `  ${JSON.stringify(rule)},`), rel);
+  }
+
+  const docs = readFileSync(join(root, "docs/profiles/DEFAULT_PACK.md"), "utf8");
+  const sharedDocs = docs.split("## Shared Note Prefix & Guardrails\n")[1].split("\n## ")[0];
+  const markdownRules = rules.map((rule) => rule.replace(/^- (R\d+ .*?:) /, "- **$1** "));
+  assert.ok(sharedDocs.includes(markdownRules.join("\n")));
 });
 
 test("coordinator profiles use a new provider's registry defaults", async () => {

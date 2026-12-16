@@ -427,6 +427,18 @@ Aub (the owner) talks fast, tersely, with typos, and often while an agent is alr
 - **Evidence:** `owner-turns-extracted.json` 17:04:23Z, 16:52:52Z, 01:53:28.729Z, 19:09:09.200Z,
   03:48:42Z; `docs/audits/owner-turn-audit.md` §4(d), §5.
 
+### 8.5 Deliver owner files through mediapp DropOff
+- **Symptom:** The owner receives a forge path for a file they need to drag/drop, open or upload.
+- **Root Cause (How We Got Here):** The agent shares the path where it made the file, which is on a different machine.
+- **Rule / Fix:** R20. Copy the file with `scp <file> mediapp:C:/DropOff/<name>` and give the owner the path under `C:\DropOff`.
+- **Evidence:** Owner, 12-14 8:56 PM ET (idea-2586).
+
+### 8.6 Keep owner-facing management visual and low-chat
+- **Symptom:** Status, needs-you and plans require the owner to read long chat replies or raw file dumps.
+- **Root Cause (How We Got Here):** The agent presents its working material in chat, burying the action the owner needs to take.
+- **Rule / Fix:** R21. Lead with short, scannable lines and use direct controls or annotations where available.
+- **Evidence:** Owner, 12-14 6:07 PM ET (idea-2586).
+
 ---
 
 ## Standing rules (quick reference)

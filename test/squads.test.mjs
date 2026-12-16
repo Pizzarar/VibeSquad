@@ -51,14 +51,8 @@ test("1. Prompt layers and default profiles include Buddy mascot and spin-up-a-b
   assert.equal(DEFAULT_PROFILES.length, 16 + COORDINATOR_PROFILES.length);
   assert.equal(DEFAULT_PROFILES, DEFAULT_PACK_PROFILES);
 
-  const forbidden = /[A-Za-z]:\\/i;
   for (const profile of DEFAULT_PROFILES) {
-    assert.equal(
-      forbidden.test(profile.notes),
-      false,
-      `Profile "${profile.name}" leaked forbidden project/path token`,
-    );
-    assert.deepEqual(detectNoteWarnings(profile.notes), []);
+    assert.deepEqual(detectNoteWarnings(profile.notes), [], `Default note for "${profile.name}"`);
   }
 
   // Every coordinator profile (by role, not a pinned provider name) carries the Buddy rules.

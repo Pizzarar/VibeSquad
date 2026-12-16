@@ -24,6 +24,8 @@ const RULE_MARKERS = [
   "- R12 (Owner principles)",
   "- R16 (Cite, don't rehash)",
   "- R17 (Main checkout is shared)",
+  "- R20 (Owner files)",
+  "- R21 (Visual, low-chat)",
   "- Attribution (Community Accolades)",
   "Project rules first:",
   "To find your current lead:",
