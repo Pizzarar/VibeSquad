@@ -225,6 +225,7 @@ async function openDesk({ theme, width, height, dpr = 1 }, t) {
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" }), t);
+  await bstep("openDesk: Decide", () => page.getByTestId("boring-decisions-nav").click(), t);
   await page.waitForSelector('[data-testid="boring-decision-card-ny-00000000000000000001"]', { timeout: 20000 });
   await page.waitForTimeout(400);
   return { context, page, errs };

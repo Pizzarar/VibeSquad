@@ -175,15 +175,16 @@ test("m9: mouse-opening the Crunch submenu keeps hover == focus (stationary and 
         }),
       );
 
-    // 1. Stationary pointer repro (m9): click "Crunch: Off ▸" near its bottom edge so the cursor lands over "On" (2nd enabled row, not 1st "Inherit"),
-    // then press Enter WITHOUT moving the mouse. Focus + highlight must be on "On" and Enter must write crunch: true (not Inherit).
+    // 1. Click the part of "Crunch: Off ▸" that overlaps "On" after the submenu opens.
+    // With the station bar, the parent menu opens lower and the trigger's bottom edge overlaps disabled "Off".
+    // Press Enter without moving the pointer. Focus and highlight must match "On" and Enter must write crunch: true.
     await step("m9 stationary pointer submenu open + Enter", async () => {
       await menuBtn.scrollIntoViewIfNeeded();
       await menuBtn.click();
       const parent = menu.getByRole("menuitem", { name: /^Crunch: Off/ });
       await parent.waitFor({ timeout: 5000 });
       const pb = await parent.boundingBox();
-      await page.mouse.click(pb.x + pb.width / 2, pb.y + pb.height - 2);
+      await page.mouse.click(pb.x + pb.width / 2, pb.y + pb.height / 3);
       await menu.getByRole("menuitem", { name: /^Crunch for / }).waitFor({ timeout: 5000 });
       await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
