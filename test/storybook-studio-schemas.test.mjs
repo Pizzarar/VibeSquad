@@ -5,12 +5,14 @@ import { fileURLToPath } from 'node:url';
 import test from 'node:test';
 import Ajv from 'ajv';
 import { parse, parseAllDocuments } from 'yaml';
+import { isDismissalTimestamp } from '../server/registry/audit.mjs';
 
 const schemaDir = fileURLToPath(new URL('../server/storybook/studio-schemas/', import.meta.url));
 const fixtureDir = fileURLToPath(new URL('./fixtures/story/', import.meta.url));
 const sampleDir = fileURLToPath(new URL('../godot/sample/', import.meta.url));
 
 const ajv = new Ajv({ allErrors: true, strict: true, strictRequired: false });
+ajv.addFormat('date-time', isDismissalTimestamp);
 const schemaIds = new Map();
 for (const file of readdirSync(schemaDir).filter((name) => name.endsWith('.schema.json'))) {
   const schema = JSON.parse(readFileSync(join(schemaDir, file), 'utf8'));

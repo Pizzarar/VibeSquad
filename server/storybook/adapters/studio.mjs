@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import Ajv from "ajv";
 import { parseDocument } from "yaml";
+import { isDismissalTimestamp } from "../../registry/audit.mjs";
 import { listRepoWorktrees } from "../../team-worktrees.mjs";
 
 const MAX_FILE_BYTES = 256 * 1024;
@@ -40,6 +41,7 @@ function loadError(rule, subject, location, message) {
 let schemaValidators;
 async function validators() {
   const ajv = new Ajv({ allErrors: true, strict: true, strictRequired: false, ownProperties: true });
+  ajv.addFormat("date-time", isDismissalTimestamp);
   const schemas = await Promise.all(["common", ...layouts.map(([, kind]) => kind)].map(async (kind) => {
     const schema = JSON.parse(await fs.readFile(new URL(kind + ".schema.json", schemaDir), "utf8"));
     ajv.addSchema(schema);

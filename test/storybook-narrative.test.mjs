@@ -60,9 +60,9 @@ test("a valid dismissal attaches by ID and an invalid dismissal yields a schema 
   await fs.writeFile(path.join(options.repo, "studio/findings/dismissed", finding.id + ".yaml"),
     "schemaVersion: 1\n" + Object.entries(dismissal).map(([key, value]) => key + ": " + JSON.stringify(value)).join("\n"));
   assert.deepEqual(await lint(options), initial.map((f) => f.id === finding.id ? { ...f, dismissed: dismissal } : f));
-  await edit(options, "findings/dismissed/" + finding.id + ".yaml", (yaml) => yaml.replace("Intentional pause", ""));
+  await edit(options, "findings/dismissed/" + finding.id + ".yaml", (yaml) => yaml.replace(dismissal.at, "2026-13-45T99:99:99Z"));
   const invalid = await lint(options);
-  assert.ok(invalid.some((f) => f.rule === "NAR010" && f.location.file.endsWith(finding.id + ".yaml")));
+  assert.ok(invalid.some((f) => f.rule === "NAR010" && f.location.file.endsWith(finding.id + ".yaml") && f.location.pointer === "/at"));
   assert.equal(invalid.find((f) => f.id === finding.id).dismissed, null);
 });
 
@@ -89,6 +89,40 @@ test("outcomes use a fixed point over reachable node, choice, and outcome writes
     ["quest.light_beacon#impossible"]);
 });
 
+test("step-only flag gates leave quest outcomes reachable", async (t) => {
+  const options = await fixture(t);
+  await edit(options, "narrative/flags/beacon.yaml", (yaml) => yaml
+    + "  a: { type: bool, default: false }\n  n: { type: int, default: 0 }\n");
+  await edit(options, "narrative/dialogue/arrival.yaml", (yaml) =>
+    yaml.replace("    text: The beacon has gone dark.", "    text: The beacon has gone dark.\n    sets: { a: true, n: 1 }"));
+  await edit(options, "narrative/quests/light_beacon.yaml", (yaml) => yaml.slice(0, yaml.indexOf("steps:")) + [
+    "steps:",
+    "  - id: start",
+    "    text: Start the quest.",
+    "    completeWhen: { flags: { a: true } }",
+    "  - id: count",
+    "    text: Count to five.",
+    "    completeWhen: { flags: { n: 5 } }",
+    "outcomes:",
+    "  - id: done",
+    "  - id: abandon",
+  ].join("\n") + "\n");
+  const findings = (await lint(options)).filter(({ rule }) => rule === "NAR009");
+  assert.deepEqual(findings.map(({ subject, location }) => [subject.kind, subject.id, location.pointer]),
+    [["quest-step", "quest.light_beacon#count", "/steps/1"]]);
+});
+
+test("cross-tree goto reaches the target and its successors", async (t) => {
+  const options = await fixture(t);
+  await edit(options, "narrative/dialogue/lens.yaml", (yaml) => yaml.replace("dlg.log#start", "dlg.arrival#aside"));
+  await edit(options, "narrative/dialogue/arrival.yaml", (yaml) => yaml.replace(
+    "    text: The fog is coming in.\n    end: true",
+    "    text: The fog is coming in.\n    goto: outro\n  outro: { end: true }",
+  ));
+  const findings = await lint(options);
+  assert.deepEqual(findings.filter(({ rule }) => rule === "NAR002"), []);
+});
+
 test("an empty authored ID still produces a valid audit subject", async (t) => {
   const options = await fixture(t);
   await edit(options, "narrative/dialogue/old_signal.yaml", (yaml) => yaml.replace("id: dlg.old_signal", 'id: ""'));
@@ -105,6 +139,9 @@ test("studio hygiene requires .gdignore and reports nested cache files", async (
   const options = await fixture(t);
   const studio = path.join(options.repo, "studio");
   await fs.unlink(path.join(studio, ".gdignore"));
+  await fs.mkdir(path.join(studio, "entities", "cache"));
+  await fs.writeFile(path.join(studio, "entities", "cache", "beacon.yaml"),
+    "schemaVersion: 1\nid: cache.beacon\ntype: cache\nname: Beacon\n");
   await fs.mkdir(path.join(studio, ".cache"));
   await fs.writeFile(path.join(studio, ".cache", "snapshot.json"), "{}\n");
   assert.deepEqual((await lint(options)).filter(({ rule }) => rule === "NAR012").map(({ subject }) => subject.id),

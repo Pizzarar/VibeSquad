@@ -32,6 +32,10 @@ test("validateAuditFinding: good + each bad field", () => {
   assert.equal(audit.validateAuditFinding({ ...ok, entityId: "not-a-studio-id" }).ok, false);
   assert.equal(audit.validateAuditFinding({ ...ok, lane: "" }).ok, false);
   assert.equal(audit.validateAuditFinding({ ...ok, msg: "" }).ok, false);
+  assert.equal(audit.validateAuditFinding({ ...ok, confidence: "llm" }).ok, true);
+  assert.equal(audit.validateAuditFinding({ ...ok, location: { file: src.path, pointer: "3" } }).ok, false);
+  assert.equal(audit.validateAuditFinding({ ...ok, location: { file: src.path, pointer: "/token~2" } }).ok, false);
+  assert.equal(audit.validateAuditFinding({ ...ok, dismissed: { by: "tester", at: "2026-13-45T99:99:99Z", reason: "Probe" } }).ok, false);
   assert.equal(audit.validateAuditFinding({ ...ok, source: { path: "", line: 1 } }).ok, false);
   assert.equal(audit.validateAuditFinding(null).ok, false);
   assert.throws(() => audit.makeAuditFinding({ signal: "nope", severity: "error", msg: "x" }), /signal/);
@@ -47,7 +51,13 @@ test("auditFromFinding maps a storybook finding onto the shape (entityId + emitt
   assert.equal(f.confidence, "deterministic");
   assert.equal(f.message, f.msg);
   assert.match(f.id, /^[a-f0-9]{40}$/);
-  assert.deepEqual(f.location, { file: src.path, pointer: `/lines/${src.line}` });
+  assert.deepEqual(f.location, { file: src.path, pointer: "" });
+  const otherLine = audit.auditFromFinding({
+    check: "#1", severity: "error", entityRef: { kind: "quest_step", id: "popper_1" },
+    msg: "dangling", source: { ...src, line: src.line + 1 },
+  }, { project: "efi", lane: "storybook" });
+  assert.deepEqual(otherLine.location, f.location);
+  assert.notEqual(otherLine.id, f.id);
   assert.equal(f.dismissed, null);
   const none = audit.auditFromFinding({ check: "#8", severity: "info", entityRef: null, msg: "comment", source: src }, { project: "efi", lane: "storybook" });
   assert.equal(none.entityId, null);
@@ -100,7 +110,11 @@ test("runAudit over the fake repo: additive to runChecks, every finding validate
   try {
     const snap = await loadSnapshot(efiAdapter, makeReader(fake.clone, fake.sha), { ref: "origin/main", generatedAt: "2026-01-01T00:00:00.000Z" });
     const auditA = await runAudit(snap, efiAdapter, { reader: null });
-    for (const f of auditA) assert.equal(audit.validateAuditFinding(f).ok, true, JSON.stringify(f));
+    for (const f of auditA) {
+      assert.equal(audit.validateAuditFinding(f).ok, true, JSON.stringify(f));
+      assert.equal(f.domain, "narrative");
+      assert.deepEqual(f.location, f.source ? { file: f.source.path, pointer: "" } : null);
+    }
     assert.equal(auditA.some((f) => f.signal === "signoff"), true, "signoff findings present on the fixture");
     assert.equal(auditA.some((f) => f.signal === "integrity"), true, "integrity findings mapped from the checks");
     // the mapped part of the audit is a pure function of the check findings: passing precomputed findings gives the same result
