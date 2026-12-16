@@ -186,6 +186,40 @@ test("burn: 12-16 Claude replay ignores same-reset jitter and measures the real 
   assert.ok(!hit.text.includes("~0m"));
 });
 
+test("r3 M1: recent provider-tenths arithmetic preserves the strict 5%/hr boundary at millisecond precision", () => {
+  for (const [firstSampleOffsetMs, expectedHits] of [[0, 0], [1, 1], [-1, 0]]) {
+    const r = rig();
+    const resetsAt = inDays(3);
+    const dir = path.join(r.home, "runner");
+    fs.mkdirSync(dir, { recursive: true });
+    const samples = [[-792_000 + firstSampleOffsetMs, 40], [-786_000, 41.1], [-780_000, 40.1], [0, 41.1]];
+    fs.writeFileSync(path.join(dir, "limits.jsonl"), samples.map(([offsetMs, usedPct]) =>
+      JSON.stringify({ provider: "claude", window: "weekly", at: new Date(T + offsetMs).toISOString(), usedPct, resetsAt })).join("\n"));
+    fs.writeFileSync(path.join(dir, "limits-checked.json"), JSON.stringify({ "claude|weekly": new Date(T).toISOString() }));
+
+    const [limit] = readLimits(r.home, { now: T });
+    assert.equal(limit.usedPct, 41.1, "raw reported usage stays unchanged");
+    assert.equal(limit.recentBurnSpanMinutes, 13);
+    if (firstSampleOffsetMs === 0) assert.equal(limit.recentBurnPctPerHour, 5, "1.1% over 792 seconds is exactly 5%/hr");
+    const hits = burnCrossings([limit], { now: T });
+    assert.equal(hits.length, expectedHits, `first-sample offset ${firstSampleOffsetMs}ms`);
+    if (expectedHits) assert.ok(hits[0].recentBurnPctPerHour > 5, "a one-millisecond-shorter span remains a legitimate alert");
+  }
+});
+
+test("r3 M1: weekly fallback provider-tenths arithmetic preserves the strict 5%/hr boundary at millisecond precision", () => {
+  for (const [observedSpanMs, expectedHits] of [[3_384_000, 0], [3_383_999, 1], [3_384_001, 0]]) {
+    const resetsAt = new Date(T - observedSpanMs + 7 * DAY).toISOString();
+    const limit = { ...wk(4.7, 0, resetsAt), at: new Date(T).toISOString(), recentBurnPctPerHour: null };
+    const hits = burnCrossings([limit], { now: T });
+    assert.equal(hits.length, expectedHits, `4.7% over ${observedSpanMs}ms`);
+    if (expectedHits) {
+      assert.equal(hits[0].reason, "rate");
+      assert.ok(hits[0].weeklyAverage > 5, "a one-millisecond-shorter span remains a legitimate alert");
+    }
+  }
+});
+
 test("burn: positive spans under 10 minutes use the insufficient-sample fallback, not seconds extrapolation", () => {
   const r = rig();
   useLimitSamples(r, { resetsAt: inDays(3), samples: [[1 / 6, 40], [0, 90]] });

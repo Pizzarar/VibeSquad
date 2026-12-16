@@ -33,9 +33,12 @@ const resetToMs = (v) => {
   return n !== null && n > 0 ? n : null;
 };
 const getOrSet = (m, k, mk) => m.get(k) ?? m.set(k, mk()).get(k);
+// Providers report usage to 0.1%. Quantize only the subtraction error at that precision, then
+// divide the scaled numerator by milliseconds so exact rate thresholds stay exact without rounding the rate itself.
+export const providerBurnRate = (usedDelta, spanMs) => Math.round(usedDelta * 10) * 360_000 / spanMs;
 const burnForSpan = (usedDelta, spanMs) => {
   if (usedDelta <= 0) return 0;
-  return spanMs >= MIN_BURN_SPAN_MS ? usedDelta / (spanMs / 3600_000) : null;
+  return spanMs >= MIN_BURN_SPAN_MS ? providerBurnRate(usedDelta, spanMs) : null;
 };
 
 /** Latest sample per provider/window + burn rate (%/h over the last 2h of the current window) + ETA-to-cap. Missing file -> []. */

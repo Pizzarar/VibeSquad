@@ -6,7 +6,7 @@ import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 import { PROVIDERS, ROUTE_POOLS, poolOfKey } from "./provider-registry.mjs";
 import { registryLabel } from "./coordinator-profiles.mjs";
-import { MIN_BURN_SPAN_MS, QUOTA_WINDOW_MS, RECENT_BURN_MINUTES } from "./limits-read.mjs";
+import { MIN_BURN_SPAN_MS, providerBurnRate, QUOTA_WINDOW_MS, RECENT_BURN_MINUTES } from "./limits-read.mjs";
 
 export const QUOTA_ALERT_LEFT_PCT = 2;
 /** provider -> window names ("*" = all windows). */
@@ -162,7 +162,7 @@ export function burnCrossings(limits, { now = Date.now(), windowMs = QUOTA_WINDO
       // Match the recent-rate guard: positive cumulative extrapolation needs ten measured minutes.
       // Missing timestamps never manufacture an average; the existing overall-burn fallback remains.
       const averageMeasured = used <= 0 || observedSpanMs >= MIN_BURN_SPAN_MS;
-      weeklyAverage = averageMeasured ? used / (observedSpanMs / 3600_000) : NaN;
+      weeklyAverage = averageMeasured ? providerBurnRate(used, observedSpanMs) : NaN;
     }
     const rate = (l.recentBurnPctPerHour ?? weeklyAverage) > perHour;
     const early = sinceRoll >= 0 && sinceRoll <= earlyHours * 3600_000 && used > earlyPct;
