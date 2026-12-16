@@ -359,14 +359,14 @@ const shortCommit = (sha) => (sha ? String(sha).trim().slice(0, 8) : "none");
  */
 export function resolveWorktreeBase(
   repoRoot,
-  { git = defaultGit, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS } = {},
+  { git = defaultGit, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, fetch = true } = {},
 ) {
   const commitOf = (ref) => tryGit(git, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`], repoRoot)?.trim() || null;
   const hasOrigin = tryGit(git, ["remote", "get-url", "origin"], repoRoot) !== null;
 
   let fetchErr = null;
   let fetched = false;
-  if (hasOrigin) {
+  if (hasOrigin && fetch) {
     try {
       git(["fetch", "--quiet", "--no-tags", "origin"], repoRoot, {
         timeoutMs: fetchTimeoutMs,
@@ -525,9 +525,24 @@ export function createManagedWorktree(
 function syncAndLinkNodeModules(repoRoot, dest, { git, env, ensureDeps, warn }) {
   const file = join(dest, "package-lock.json");
   try {
-    if (existsSync(file) && !installedLockMatches({ repoRoot, lockfileText: readFileSync(file, "utf8") })) {
-      const result = ensureDeps({ repoRoot, sourceDir: dest, env, logger: warn });
-      if (result?.error) throw new Error(result.error);
+    if (existsSync(file)) {
+      const lockfileText = readFileSync(file, "utf8");
+      if (!installedLockMatches({ repoRoot, lockfileText })) {
+        // Worktree creation already fetches when it needs a base. Use the local refs here,
+        // including the cached origin tip if that fetch failed.
+        const allowSync = (text) => {
+          const { originSha, defaultBranch } = resolveWorktreeBase(repoRoot, { git, fetch: false });
+          const ref = originSha ? `origin/${defaultBranch}` : "HEAD";
+          const baseLock = tryGit(git, ["show", `${ref}:package-lock.json`], repoRoot, { buffer: true });
+          if (baseLock?.toString().replace(/\r\n/g, "\n") === text.replace(/\r\n/g, "\n")) return true;
+          warn?.(`worktree ${basename(dest)}: package-lock.json differs from the default branch (${ref}) and shared node_modules; linking the shared dependencies without syncing`);
+          return false;
+        };
+        if (allowSync(lockfileText)) {
+          const result = ensureDeps({ repoRoot, sourceDir: dest, env, logger: warn, allowSync });
+          if (result?.error) throw new Error(result.error);
+        }
+      }
     }
   } catch (err) {
     warn?.(`worktree ${basename(dest)}: shared dependency sync failed, node_modules may be stale (${err.message ?? err})`);

@@ -277,6 +277,64 @@ test("idea-2608: npm create and archive restore warn on sync failure and still l
   assert.equal(calls.length, 2, "matching installed lock skips ensureDeps");
 });
 
+test("idea-2608: an old branch and its archive cannot downgrade shared dependencies", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "vs-npm-base-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const upstream = join(root, "upstream");
+  const repo = join(root, "repo");
+  const sanctuary = join(root, "sanctuary");
+  const lock = (version) => JSON.stringify({ packages: { "node_modules/foo": { version } } }) + "\n";
+  const commitLock = (version) => {
+    writeFileSync(join(upstream, "package-lock.json"), lock(version));
+    runGit(["add", "package-lock.json"], upstream);
+    runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", `npm ${version}`], upstream);
+  };
+  initRepo(upstream);
+  commitLock("1");
+  runGit(["clone", "-q", upstream, repo], root);
+  runGit(["branch", "unit-old"], repo);
+  commitLock("2");
+
+  const modules = join(repo, "node_modules");
+  mkdirSync(join(modules, "foo"), { recursive: true });
+  const writeInstalled = (version) => {
+    writeFileSync(join(modules, ".package-lock.json"), lock(version));
+    writeFileSync(join(modules, "foo/package.json"), JSON.stringify({ version }));
+  };
+  writeInstalled("1");
+  const warnings = [];
+  const calls = [];
+  const opts = {
+    env: { VIBESQUAD_WORKTREES_DIR: sanctuary },
+    warn: (line) => warnings.push(line),
+    ensureDeps({ sourceDir }) {
+      calls.push(sourceDir);
+      const text = readFileSync(join(sourceDir, "package-lock.json"), "utf8");
+      writeInstalled(JSON.parse(text).packages["node_modules/foo"].version);
+    },
+  };
+  const fresh = createManagedWorktree(repo, "unit-fresh", opts);
+  assert.equal(fresh.nodeModules, "linked");
+  assert.deepEqual(calls, [fresh.path]);
+  assert.equal(readFileSync(join(repo, "package-lock.json"), "utf8"), lock("1"));
+
+  const old = createManagedWorktree(repo, "unit-old", opts);
+  assert.equal(old.nodeModules, "linked");
+  assert.deepEqual(calls, [fresh.path]);
+  assert.match(warnings[0], /unit-old.*differs from the default branch \(origin\/master\) and shared node_modules/);
+  assert.equal(readFileSync(join(old.path, "node_modules/.package-lock.json"), "utf8"), lock("2"));
+  writeFileSync(join(old.path, "notes.txt"), "wip");
+  const archive = archiveWorktree(repo, old.path, { branch: old.branch, ledgerRoot: sanctuary });
+  assert.ok(archive.removed, JSON.stringify(archive));
+  const restored = restoreArchivedWorktree(old.branch, { ...opts, root: sanctuary, repoRoot: repo });
+  assert.ok(restored.ok, JSON.stringify(restored));
+  assert.deepEqual(calls, [fresh.path]);
+  assert.equal(readFileSync(join(old.path, "package-lock.json"), "utf8"), lock("1"));
+  assert.equal(readFileSync(join(old.path, "node_modules/.package-lock.json"), "utf8"), lock("2"));
+  assert.equal(warnings.length, 2);
+  assert.equal(warnings[1], warnings[0]);
+});
+
 test("createManagedWorktree junctions node_modules, keeps it untracked, and sweep removes only the link", async () => {
   const { lstatSync, readFileSync, readdirSync } = await import("node:fs");
   const root = mkdtempSync(join(tmpdir(), "vs-nm-"));

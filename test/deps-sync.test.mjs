@@ -99,6 +99,32 @@ test("adopts an unstamped install only when versions and directories match", () 
   assert.ok(existsSync(f.stamp));
 });
 
+test("adopts without installing when a platform-only optional package is absent", () => {
+  const f = fixture();
+  const installed = JSON.parse(f.text);
+  const optional = "node_modules/@scope/platform-only";
+  const lockfileText = JSON.stringify({ packages: {
+    ...installed.packages, [optional]: { version: "1", optional: true, os: ["aix"] },
+  } });
+  put(join(f.sourceDir, "package-lock.json"), lockfileText);
+  put(join(f.dir, ".package-lock.json"), installed);
+  mkdirSync(join(f.dir, "foo"));
+  mkdirSync(join(f.dir, "@scope/pkg"));
+  const matches = () => installedLockMatches({ repoRoot: f.repoRoot, lockfileText });
+  assert.equal(matches(), true);
+
+  installed.packages[optional] = { version: "1" };
+  put(join(f.dir, ".package-lock.json"), installed);
+  put(join(f.repoRoot, optional, "package.json"), { version: "2" });
+  assert.equal(matches(), false);
+  put(join(f.repoRoot, optional, "package.json"), { version: "1" });
+  assert.equal(matches(), true);
+  fs.rmSync(join(f.repoRoot, optional), { recursive: true });
+  delete installed.packages[optional];
+  put(join(f.dir, ".package-lock.json"), installed);
+  assert.equal(ensureMainNodeModules({ ...f, install: assert.fail }).status, "up-to-date");
+});
+
 test("failed install leaves shared files intact and releases the lock and stage", () => {
   const f = fixture();
   assert.throws(() => ensureMainNodeModules({ ...f, install() { throw new Error("offline"); } }), /offline/);
@@ -111,6 +137,7 @@ test("replaces changed versions in place and preserves identical package directo
   const f = fixture();
   put(join(f.dir, "foo/package.json"), { version: "1" });
   put(join(f.dir, "@scope/pkg/package.json"), { version: "1" });
+  put(join(f.dir, ".package-lock.json"), { packages: { "node_modules/@scope/pkg": { version: "1" } } });
   put(join(f.dir, "@scope/pkg/live"), "yes");
   put(join(f.dir, ".bin/other"), "keep");
   put(join(f.dir, ".vs-old-crash/live"), "stale");
@@ -121,6 +148,74 @@ test("replaces changed versions in place and preserves identical package directo
   assert.equal(read(join(f.dir, "@scope/pkg/live")), "yes");
   assert.equal(read(join(f.dir, ".bin/other")), "keep");
   assert.ok(!readdirSync(f.dir).some((name) => /^\.vs-(new|old)-/.test(name)));
+});
+
+test("adds and removes nested dependencies under an unchanged parent version", () => {
+  const f = fixture();
+  const foo = "node_modules/foo";
+  const bar = "node_modules/bar";
+  const nested = `${foo}/node_modules/bar`;
+  const hoisted = { [foo]: { version: "1" }, [bar]: { version: "1" } };
+  const split = { ...hoisted, [bar]: { version: "2" }, [nested]: { version: "1" } };
+  function writeInstall(root, packages) {
+    put(join(root, "node_modules/.package-lock.json"), { packages });
+    for (const [path, entry] of Object.entries(packages)) {
+      put(join(root, path, "package.json"), { name: path.split("/").at(-1), version: entry.version });
+    }
+  }
+  function sync(packages) {
+    put(join(f.sourceDir, "package-lock.json"), { packages });
+    assert.equal(ensureMainNodeModules({ ...f, install: (stage) => writeInstall(stage, packages) }).status, "synced");
+  }
+  const version = (path) => JSON.parse(read(join(f.repoRoot, path, "package.json"))).version;
+  writeInstall(f.repoRoot, hoisted);
+  sync(split);
+  assert.equal(version(nested), "1");
+  assert.equal(version(bar), "2");
+  sync({ ...split, [nested]: { version: "3" } });
+  assert.equal(version(nested), "3");
+  assert.equal(version(bar), "2");
+  sync(hoisted);
+  assert.equal(existsSync(join(f.repoRoot, nested)), false);
+  assert.equal(version(bar), "1");
+});
+
+test("replaces same-version content when resolved or integrity changes, or the installed lock is missing", () => {
+  const f = fixture();
+  const foo = { name: "foo", version: "1" };
+  const path = "node_modules/foo";
+  const first = { version: "1", resolved: "https://example.org/first.tgz", integrity: "sha512-first" };
+  const changedUrl = { ...first, resolved: "https://example.org/second.tgz" };
+  const changedIntegrity = { ...changedUrl, integrity: "sha512-second" };
+  put(join(f.repoRoot, path, "package.json"), foo);
+  put(join(f.dir, ".package-lock.json"), { packages: { [path]: first } });
+
+  for (const [entry, content] of [[changedUrl, "new URL"], [changedIntegrity, "new integrity"], [changedIntegrity, "unknown prior content"]]) {
+    if (content === "unknown prior content") fs.rmSync(join(f.dir, ".package-lock.json"));
+    const lockfile = { packages: { [path]: entry } };
+    put(join(f.sourceDir, "package-lock.json"), lockfile);
+    // Each case starts unstamped, including the install with no hidden lock.
+    fs.rmSync(f.stamp, { force: true });
+    assert.equal(ensureMainNodeModules({ ...f, install(stage) {
+      put(join(stage, "node_modules/.package-lock.json"), lockfile);
+      put(join(stage, path, "package.json"), foo);
+      put(join(stage, path, "content"), content);
+    } }).status, "synced");
+    assert.equal(read(join(f.repoRoot, path, "content")), content);
+  }
+});
+
+test("a worktree lock that stops matching the default during staging cannot publish", () => {
+  const f = fixture();
+  put(join(f.dir, "foo/package.json"), { version: "1" });
+  let allowed = true;
+  assert.equal(ensureMainNodeModules({ ...f, allowSync: () => allowed, install(stage) {
+    f.install(stage);
+    allowed = false;
+  } }).status, "skipped");
+  assert.equal(read(join(f.dir, "foo/package.json")), '{"version":"1"}');
+  assert.equal(existsSync(f.stamp), false);
+  assert.deepEqual(readdirSync(f.lockDir), []);
 });
 
 test("a blocked scope merge warns and never leaves a usable stamp", () => {
