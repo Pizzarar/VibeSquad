@@ -1730,6 +1730,8 @@ test('usa-107: ACP and Claude cache splits reach usage export, Opus savings, and
   assert.deepEqual(split(raw.totals), expectedSplit);
   assertSavings(raw);
 
+  assert.deepEqual(readUsageLedger(home), [], 'benchmark exports leave the ledger untouched');
+  getUsage({ home, git: noGit }); // dashboard rollup persists the day before the raw logs are pruned
   assert.deepEqual(split(readUsageLedger(home).find((r) => r.kind === 'day' && r.day === '2026-11-03')), expectedSplit);
   fs.unlinkSync(path.join(v2Dir(home), 'rn-acp.jsonl'));
   fs.unlinkSync(path.join(v2Dir(home), 'rn-claude.jsonl'));
@@ -1915,6 +1917,87 @@ test('usa-10: GET /usage-export returns json or markdown, 400 on bad format', as
   assert.equal(post.code, 405);
 });
 
+test('usage export keeps the W1 baseline, exclusive cutoff and cached windows separate from totals', async () => {
+  const home = tmp();
+  const start = Date.parse('2026-12-01');
+  const end = Date.parse('2026-12-02');
+  let now = end - 1;
+  const dir = path.join(home, 'runner', 'agents');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'bounds.jsonl'), [
+    { ts: start - 3, type: 'created', provider: 'codex', meta: { role: 'brainstorm' } },
+    { ts: start - 2, type: 'turn_done', costUsd: 3 },
+    ...[start - 1, start, end - 1, end].map((ts, i) => ({ ts, seq: i + 1, type: 'input', text: 'Please check', owner: true })),
+  ].map(JSON.stringify).join('\n') + '\n');
+  const opts = { home, git: noGit, now: () => now };
+  const check = (u, since, until, count) => {
+    const window = { since: new Date(since).toISOString(), untilExclusive: new Date(until).toISOString() };
+    assert.deepEqual(u.w1.window, window);
+    assert.deepEqual(u.trust.window, window);
+    assert.equal(u.w1.ownerInputs, count);
+    assert.equal(u.trust.comms.overall.ownerInputs, count);
+    const lines = usageToMarkdown(u).split('\n').filter((line) => line.startsWith('- window:'));
+    assert.equal(lines.length, 2);
+    for (const line of lines) assert.ok(line.includes(window.since) && line.includes(window.untilExclusive));
+  };
+  const first = await getUsageExport(opts);
+  check(first, start, end, 2);
+  const checkScope = (u, scope, week) => {
+    const md = usageToMarkdown(u);
+    assert.ok(md.includes(`## Totals — ${scope}\n`));
+    assert.ok(md.includes(`## Savings vs solo workflow — ${scope}\n`));
+    assert.ok(md.includes(`- week: ${week} (UTC, inclusive)\n`));
+    assert.doesNotMatch(JSON.stringify(u), /"weekStartDay"|"weekEndDay"|"meteredSpend"/);
+    return md;
+  };
+  const firstMd = checkScope(first, 'all Squads · all history', '2026-11-25 through 2026-12-01');
+  assert.doesNotMatch(firstMd, /Dates apply|Trust audit \(all Squads\)|Workflow #1 scorecard \(all Squads\)/);
+  assert.equal(first.totals.costUsd, 3);
+  assert.equal(fs.existsSync(path.join(home, 'runner', 'usage-ledger.jsonl')), false);
+  now += 10;
+  check(await getUsageExport(opts), start, end, 2);
+  check(await getUsageExport({ ...opts, since: '2026-11-30' }), start - 86400_000, now + 1, 4);
+  const through = await getUsageExport({ ...opts, until: '2026-12-01' });
+  check(through, start, end, 2);
+  checkScope(through, 'all Squads · through 2026-12-01 (UTC, inclusive)', '2026-11-25 through 2026-12-01');
+  const from = await getUsageExport({ ...opts, since: '2026-12-02' });
+  check(from, end, now + 1, 1);
+  checkScope(from, 'all Squads · since 2026-12-02 (UTC, inclusive)', '2026-11-26 through 2026-12-02');
+  const scoped = await getUsageExport({ ...opts, squad: 'other', since: '2026-11-30', until: '2026-11-30' });
+  check(scoped, start - 86400_000, start, 1); // owner input outside the selected Squad
+  assert.equal(scoped.totals.costUsd, 0);
+  const md = checkScope(scoped, 'Squad other · 2026-11-30 (UTC)', '2026-11-24 through 2026-11-30');
+  assert.match(md, /## Trust audit \(all Squads\)/);
+  assert.match(md, /## Workflow #1 scorecard \(all Squads\)/);
+  assert.match(md, /Speedup, merged unit counts and LOC use all history/);
+  now += 600_000;
+  check(await getUsageExport(opts), start, now + 1, 3);
+});
+
+test('usage export returns 400 for bad windows and 503 for worker timeout', async (t) => {
+  const home = tmp();
+  const request = async (query) => {
+    let response;
+    await handleProvidersApi({ method: 'GET', url: '/__vibesquad/providers/usage-export?' + query }, {}, {
+      home, ...probeOpts, sendJson: (_res, status, body) => { response = { status, body }; },
+    });
+    return response;
+  };
+  for (const query of ['since=2026-02-30', 'since=2026-12-12&until=2026-12-11']) {
+    assert.equal((await request(query)).status, 400);
+  }
+  const early = await request('until=2026-11-30');
+  assert.equal(early.status, 400);
+  assert.match(early.body.error, /2026-12-01.*explicit since/);
+  const original = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => original(fn, ms === 120_000 ? 0 : ms, ...args));
+  const timeout = await request('');
+  assert.equal(timeout.status, 503);
+  assert.match(timeout.body.error, /timed out/);
+  t.mock.restoreAll();
+  assert.equal((await request('')).status, 200, 'failed scorecard is evicted');
+});
+
 test('usage export matches both JSON CLIs and refreshes the scorecards at ten minutes', async () => {
   const home = tmp();
   const ts = Date.parse('2026-12-11T12:00:00Z');
@@ -1966,14 +2049,14 @@ test('usage export prices configured pools and only adds metered API spend', asy
   fs.mkdirSync(runDir, { recursive: true });
   for (const [model, costUsd] of [['deepseek/deepseek-v4-pro', 2], ['opencode-go/kimi-k3.1-pro', 30]]) {
     fs.writeFileSync(path.join(runDir, model.replace('/', '-') + '.jsonl'), [
-      { ts, type: 'created', provider: 'opencode', model },
-      { ts: ts + 1, type: 'turn_done', costUsd },
+      { ts: ts - 8 * 86400_000, type: 'created', provider: 'opencode', model },
       { ts: ts - 7 * 86400_000, type: 'turn_done', costUsd: 100 },
+      { ts: ts + 1, type: 'turn_done', costUsd: 100 + costUsd },
     ].map(JSON.stringify).join('\n') + '\n');
   }
   const opts = { home, now: () => ts + 10, git: noGit };
   const unset = await getUsageExport(opts);
-  assert.ok(unset.actualCostByPool.every((row) => row.actualCostUsd === null));
+  assert.ok(unset.actualCostByPool.every((row) => row.paidUsd === null));
   assert.match(usageToMarkdown(unset), /actual \$: unset \(owner enters plan prices\)/);
   saveUserSettings({ usage: { subscriptions: [
     { pool: 'opencode', usdPerMonth: 0, since: '2026-12-01' },
@@ -1985,10 +2068,23 @@ test('usage export prices configured pools and only adds metered API spend', asy
   assert.equal(loadUserSettings(home).usage.subscriptions.length, 3);
   const priced = await getUsageExport(opts);
   const byPool = Object.fromEntries(priced.actualCostByPool.map((row) => [row.pool, row]));
-  assert.deepEqual(byPool.opencode, { pool: 'opencode', meteredSpendUsd: 2, actualCostUsd: 2, note: null });
-  assert.equal(byPool['opencode-go'].actualCostUsd, 12);
+  assert.deepEqual(byPool.opencode, { pool: 'opencode', meteredSpendUsd: 2, paidUsd: 2, note: null });
+  assert.equal(byPool['opencode-go'].paidUsd, 12);
   assert.equal(byPool['opencode-go'].meteredSpendUsd, 0);
-  assert.equal(byPool.codex.actualCostUsd, null);
+  assert.equal(byPool.codex.paidUsd, null);
+  assert.equal(priced.savings.actualCostUsd, 232); // all dates, including the plan account
+  assert.ok(priced.actualCostByPool.every((row) => !('actualCostUsd' in row)));
+  assert.match(priced.note, /savings.actualCostUsd is API-equivalent/);
+  const md = usageToMarkdown(priced);
+  assert.match(md, /Actual paid by pool/);
+  assert.match(md, /opencode-go — \$12 \(metered API: \$0\)/);
+  assert.match(md, /Savings vs solo workflow — all Squads · all history\n- routed usage \(API-equivalent\): \$232/);
+  const scoped = await getUsageExport({ ...opts, squad: 'other', since: '2026-12-05', until: '2026-12-06' });
+  assert.equal(scoped.savings.actualCostUsd, 0);
+  const scopedMd = usageToMarkdown(scoped);
+  assert.match(scopedMd, /## Savings vs solo workflow — Squad other · 2026-12-05 through 2026-12-06 \(UTC, inclusive\)/);
+  assert.match(scopedMd, /## Actual paid by pool \(all Squads\).*\n- week: 2026-11-30 through 2026-12-06 \(UTC, inclusive\)/);
+  assert.match(scopedMd, /opencode — \$100 \(metered API: \$100\)/);
 });
 
 // ---------------------------------------------------------------- usa-15 / usa-19: auto-route review bullets to perfection inbox

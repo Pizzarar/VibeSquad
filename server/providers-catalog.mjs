@@ -4181,7 +4181,7 @@ let usageQueue = Promise.resolve(); // one computation at a time: the sliced ste
 
 /** getUsage() for request paths: warm caches off the loop, then the aggregate in slices. Same result as getUsage(opts). */
 export function getUsageAsync(opts = {}) {
-  const key = JSON.stringify([opts.home ?? null, opts.since ?? null, opts.until ?? null, opts.squad ?? null, clampLeadLongThreshold(opts.leadLongThreshold), !!opts.usageReview?.suppressSchedule, !!opts.forExport, !!opts.readOnly]);
+  const key = JSON.stringify([opts.home ?? null, opts.since ?? null, opts.until ?? null, opts.squad ?? null, clampLeadLongThreshold(opts.leadLongThreshold), !!opts.usageReview?.suppressSchedule, !!opts.forExport]);
   const ttl = opts.git ? 0 : (opts.cacheMs ?? USAGE_RESULT_TTL_MS);
   const cached = usageResults.get(key);
   const clock = opts.now ?? Date.now;
@@ -4578,7 +4578,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
 export const providerOverviewTestHooks = { buildProviderOverview, buildRoutingHealth };
 
 /** The /usage rollup as steps: `yield` marks a point where the async path may hand the loop back (no other effect). */
-function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now = Date.now, warmed, noSyncGit = false, forExport = false, readOnly = false } = {}) {
+function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: squadOpt, leadLongThreshold, now = Date.now, warmed, noSyncGit = false, forExport = false } = {}) {
   const homeDir = home || vibesquadHome();
   const meteredSpend = forExport ? new Map() : null;
   const weekEnd = forExport ? Math.min(now(), until ? Date.parse(until) + 86400_000 - 1 : Infinity) : 0;
@@ -5009,7 +5009,8 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
 
   yield;
   // ---- usa-10: durable ledger sync + fold archived entries (units/days absent from raw), then benchmark rollups.
-  if (!squad && !readOnly) syncUsageLedger(homeDir, buildLedgerSnapshot(merged, rows, aggAgents), now, { excluded: mergedExcluded }); // a filtered view would archive partial data
+  // Exports only read the ledger. A squad view would archive partial data.
+  if (!squad && !forExport) syncUsageLedger(homeDir, buildLedgerSnapshot(merged, rows, aggAgents), now, { excluded: mergedExcluded });
   yield;
   const ledger = readUsageLedger(homeDir);
   const rawShas = new Set(merged.map((u) => u.sha));
@@ -5120,7 +5121,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const providers = buildProviderOverview({ agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, limits: limitRows, credits: creditRows, home: homeDir, now: now(), probed: probeSeen, since, until, goUsage: readGoUsageState(home), codexPlanType: readCodexPlanType(home) });
   const result = {
     squad, squads, autonomy,
-    ...(meteredSpend && { meteredSpend }),
+    ...(meteredSpend && { meteredSpend, [EXPORT_SCOPE]: { since, until, weekStartDay, weekEndDay } }),
     providers,
     planScores: buildPlanScores(entries, { now: now(), squad, roleByAgent: new Map(allAgentSquads.map((a) => [a.agentId, a.st.role])) }),
     note: "Cost is summed from turn_done.costUsd; token counts come from adapter usage events and are 0 for logs that have none.",
@@ -5171,6 +5172,11 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   return { ...result, usageReview: usageReviewState(home, result, usageReview ?? {}) };
 }
 
+// Carry the actual bucket bounds through cached rollups and object spreads without adding JSON fields.
+const EXPORT_SCOPE = Symbol("usage export scope");
+
+// Match @per's W1_SCORECARD.md baseline. Both audit libraries default to all history.
+const SCORECARD_BASELINE = "2026-12-01";
 const SCORECARD_TTL_MS = 10 * 60_000;
 const scorecardCache = new Map();
 const providerIdSet = new Set(PROVIDER_IDS);
@@ -5234,28 +5240,34 @@ export async function getUsageExport({ home, since, until, now = Date.now, usage
     }
     return parsed;
   };
-  const start = day(since);
+  const scorecardStart = day(since || SCORECARD_BASELINE);
   const endDay = day(until);
   const end = endDay === undefined ? undefined : endDay + 86400_000;
-  if (start >= (end ?? snapshot + 1)) {
-    throw Object.assign(new Error("Usage export since must precede the end of the window"), { status: 400 });
+  if (scorecardStart >= (end ?? snapshot + 1)) {
+    const message = !since && end !== undefined
+      ? `For until dates before the scorecard baseline (${SCORECARD_BASELINE}), supply an explicit since date on or before until.`
+      : `Usage export since (default ${SCORECARD_BASELINE} for scorecards) must precede the end of the window`;
+    throw Object.assign(new Error(message), { status: 400 });
   }
   const { meteredSpend, ...usage } = await getUsageAsync({
     ...opts, home, since, until, now: () => snapshot, forExport: true, usageReview: { ...usageReview, suppressSchedule: true },
   });
-  const scorecards = await exportScorecards({ home, since: start, until: end, now: snapshot }, now);
+  const scorecards = await exportScorecards({ home, since: scorecardStart, until: end, now: snapshot }, now);
   const { data } = readJsonFileWithBom(settingsPath(home), { rewriteBom: false, recordWarning: false });
   const subscriptions = new Map(normalizeUsageSubscriptions(data?.usage?.subscriptions).map((entry) => [entry.pool, entry]));
   const weekEnd = Math.min(snapshot, (end ?? Infinity) - 1);
   const actualCostByPool = SUBSCRIPTION_POOL_IDS.map((pool) => {
     const subscription = subscriptions.get(pool);
     const meteredSpendUsd = meteredSpend.get(pool) ?? 0;
-    const actualCostUsd = subscription && Date.parse(subscription.since) <= weekEnd
+    const paidUsd = subscription && Date.parse(subscription.since) <= weekEnd
       ? subscription.usdPerMonth * (12 / 52) + meteredSpendUsd
       : null;
-    return { pool, meteredSpendUsd, actualCostUsd, note: actualCostUsd === null ? ACTUAL_COST_UNSET : null };
+    return { pool, meteredSpendUsd, paidUsd, note: paidUsd === null ? ACTUAL_COST_UNSET : null };
   });
-  return { ...usage, ...scorecards, actualCostByPool };
+  return {
+    ...usage, ...scorecards, actualCostByPool,
+    note: usage.note + " savings.actualCostUsd is API-equivalent. Weekly paidUsd includes the amortized subscription and metered API spend.",
+  };
 }
 
 /** One-click benchmark export as Markdown (GET /__vibesquad/providers/usage-export?format=md). */
@@ -5265,26 +5277,41 @@ export function usageToMarkdown(u) {
   lines.push("# VibeSquad usage benchmark");
   lines.push(`Exported ${new Date().toISOString()}`);
   lines.push("");
-  lines.push("## Totals");
+  const { since, until, weekStartDay, weekEndDay } = u[EXPORT_SCOPE] ?? {};
+  const range = (from, to) => {
+    if (!from && !to) return "all history";
+    if (from === to) return `${from} (UTC)`;
+    if (from && to) return `${from} through ${to} (UTC, inclusive)`;
+    return `${from ? `since ${from}` : `through ${to}`} (UTC, inclusive)`;
+  };
+  const squad = u.squad ? `Squad ${u.squad}` : "all Squads";
+  const scope = u[EXPORT_SCOPE] ? `${squad} · ${range(since, until)}` : squad;
+  const globalScope = u.squad ? " (all Squads)" : "";
+  lines.push(`## Totals — ${scope}`);
   lines.push(`- turns: ${t.turns ?? 0}`);
-  lines.push(`- cost: $${round2(t.costUsd ?? 0)}`);
+  lines.push(`- API-equivalent cost: $${round2(t.costUsd ?? 0)}`);
   lines.push(`- tokens: ${t.inputTokens ?? 0} in / ${t.outputTokens ?? 0} out`);
   if (u.actualCostByPool) {
-    lines.push("", "## Actual weekly cost by pool");
+    lines.push("", `## Actual paid by pool${globalScope} — weekly subscription share + metered API`);
+    if (weekStartDay && weekEndDay) lines.push(`- week: ${range(weekStartDay, weekEndDay)}`);
     for (const row of u.actualCostByPool) {
-      lines.push(`- ${row.pool} — ${row.note ?? `$${round2(row.actualCostUsd)}`} (metered: $${round4(row.meteredSpendUsd)})`);
+      lines.push(`- ${row.pool} — ${row.note ?? `$${round2(row.paidUsd)}`} (metered API: $${round4(row.meteredSpendUsd)})`);
     }
   }
+  // Keep the bounds from the cached audit, even when exported again minutes later.
+  const windowLine = ({ since, untilExclusive }) => `- window: since \`${since}\`, untilExclusive \`${untilExclusive}\``;
   if (u.trust) {
-    lines.push("", "## Trust audit", `- reopened judgments: ${u.trust.reopenedJudgments.total}`, `- repeated clarifications: ${u.trust.repeatedClarifications}`);
+    lines.push("", `## Trust audit${globalScope}`, windowLine(u.trust.window), `- reopened judgments: ${u.trust.reopenedJudgments.total}`, `- repeated clarifications: ${u.trust.repeatedClarifications}`);
   }
   if (u.w1) {
-    lines.push("", "## Workflow #1 scorecard", `- starting cohort: ${u.w1.startingCohort}`, `- Done PASS: ${u.w1.donePassCount}`, `- pushed: ${u.w1.pushedCount}`);
+    lines.push("", `## Workflow #1 scorecard${globalScope}`, windowLine(u.w1.window), `- starting cohort: ${u.w1.startingCohort}`, `- Done PASS: ${u.w1.donePassCount}`, `- pushed: ${u.w1.pushedCount}`);
   }
   const s = u.savings;
   if (s) {
     lines.push("");
-    lines.push("## Savings vs solo workflow");
+    lines.push(`## Savings vs solo workflow — ${scope}`);
+    if (since || until) lines.push("Dates apply to costs and tokens. Speedup, merged unit counts and LOC use all history.");
+    lines.push(`- routed usage (API-equivalent): $${round2(s.actualCostUsd)}`);
     lines.push(`- routing saved: $${s.routingSavingsUsd} vs all-Opus $${s.soloOpusBaselineUsd}${s.routingSavingsPct === null ? "" : ` (${Math.round(s.routingSavingsPct * 100)}%)`}`);
     lines.push(`- context tokens saved: ${s.contextSavingsTokens} (monolithic baseline ${s.monolithicBaselineTokens})`);
     lines.push(`- parallel speedup: ${s.parallelSpeedup === null ? "-" : `${s.parallelSpeedup}x`}`);
@@ -5474,7 +5501,8 @@ export async function handleProvidersApi(req, res, { sendJson, readBody, home, u
     // idea-242 L1: an fs fault (settings write/rename, usage scan) names the host path; it goes to the server log only.
     // Our own path-free refusals (SETTINGS_UNREADABLE) and body errors (413 / bad JSON) keep their message.
     if (err?.code === "SETTINGS_UNREADABLE") return sendJson(res, 409, { error: String(err.message) });
-    if (err?.status === 400 || err?.status === 413 || err?.status === 503 || err instanceof SyntaxError) return sendJson(res, err?.status === 413 ? 413 : 400, { error: String(err?.message ?? err) });
+    if (err?.status === 400 || err?.status === 413 || err?.status === 503) return sendJson(res, err.status, { error: String(err.message ?? err) });
+    if (err instanceof SyntaxError) return sendJson(res, 400, { error: err.message });
     console.warn(`[vibesquad] providers ${req.method} ${String(req.url ?? "").split("?")[0]} failed: ${err?.message ?? err}`);
     return sendJson(res, 500, { error: "providers request failed; see the server log" });
   }

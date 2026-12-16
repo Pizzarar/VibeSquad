@@ -35,7 +35,8 @@ import { fileURLToPath } from "node:url";
 import { redactHostPathTokens, redactHostPaths } from "./redact-host-paths.mjs";
 import { isRelayRequest } from "./relay-tunnel.mjs";
 import { inspectFirstRunStatus } from "./first-run.mjs";
-import { foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
+import { prepareQuietHoursExemption } from "./quiet-hours.mjs";
+import { withKeepBuildingTeam, foldersOf, patchTeamsRegistryAsync, readTeamsConfig, resolveTeamsFilePath, resolveTeamsWritePath, teamsRevision, validateFoldersBody, validateTeamsBody, writeTeamsRegistry, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { seedHubBriefs } from "./hub-seed.mjs";
 import { createCrunchToggle } from "./crunch-toggle.mjs";
 import * as evidence from "./evidence.mjs";
@@ -50,7 +51,7 @@ import { briefRootFor, primaryProjectsDir, resolveProjectPath } from "./brief-pa
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
 import { ADE_GATED_READ_PATHS, isUnsafeRoot, handleFileList, handleFsList, handleFsMutation, handleFsWatch, handleFsRead, handleFsResolve, handleSearch } from "./file-search.mjs";
 import { handleBlueprintApi } from "./blueprint/api.mjs";
-import { handleDarkroomAssets } from "./darkroom-assets.mjs";
+import { handleDarkroomAssets, handleDarkroomMutation } from "./darkroom-assets.mjs";
 import { handleSecretInputRequest } from "./secret-input.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -3509,6 +3510,28 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/doc-diff") return handleDocDiff(req, res, caller, rootDir, false);
     if (path === "/__vibesquad/doc-diff/mark-read") return handleDocDiff(req, res, caller, rootDir, true);
     if (path === "/__vibesquad/lessons") return handleLessons(req, res, caller, rootDir);
+    const keepBuilding = /^\/__vibesquad\/teams\/([A-Za-z0-9_-]+)\/keep-building$/.exec(path);
+    if (keepBuilding) {
+      if (caller.kind !== "owner") return sendJson(res, 403, { error: "Owner only" });
+      if (req.method !== "PUT") return sendJson(res, 405, { error: "Use PUT" });
+      const teamId = keepBuilding[1];
+      return readBody(req, 1024).then(async body => {
+        if (typeof body?.enabled !== "boolean" || Object.keys(body).length !== 1) {
+          return sendJson(res, 400, { error: "Expected only a boolean enabled" });
+        }
+        const settings = opts.homeDir ? { file: join(opts.homeDir, "settings.json") } : {};
+        const result = await withKeepBuildingTeam(rootDir, teamId, body.enabled,
+          () => prepareQuietHoursExemption(teamId, body.enabled, settings));
+        if (result.changed) {
+          try {
+            appendVsLogEntry({ teamId, type: "metric", agent: "desk", text: body.enabled ? "keep-building:on" : "keep-building:off" },
+              { homeDir: opts.homeDir });
+          } catch { console.warn("[desk] Could not record overnight setting for Return"); }
+        }
+        sendJson(res, result.status, result.body);
+      }, e => sendJson(res, e?.status === 413 ? 413 : 400, { error: "Invalid request" }))
+        .catch(() => sendJson(res, 503, { error: "Could not save the overnight setting. Check project and quiet hours settings." }));
+    }
     const directionRoute = /^\/__vibesquad\/teams\/([A-Za-z0-9_-]+)\/direction$/.exec(path);
     if (directionRoute) {
       if (req.method !== "PUT") return sendJson(res, 405, { error: "use PUT" });
@@ -3665,6 +3688,11 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
         return handleWorkspacePackageScripts(req, res, rootDir, opts);
       case "/__vibesquad/files":
         return handleFileList(req, res, navRoots(rootDir, opts), sendJson, resolveSquadRoot);
+      case "/__vibesquad/darkroom/pin":
+      case "/__vibesquad/darkroom/status":
+      case "/__vibesquad/darkroom/prune":
+        // cwd is a request field here, confined like the media reads before any filesystem mutation.
+        return handleDarkroomMutation(req, res, navRoots(rootDir, opts), sendJson, readBody, owner);
       case "/__vibesquad/darkroom/generated":
       case "/__vibesquad/darkroom/asset":
         return handleDarkroomAssets(req, res, navRoots(rootDir, opts), sendJson);

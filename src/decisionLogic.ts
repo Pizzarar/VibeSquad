@@ -9,8 +9,6 @@
 //   ```
 //
 // `summary` and `do` are required; `alt` repeats; the riff route is optional and must be a lane slug (anything else is dropped, the card stays).
-import { cardId } from "../server/pin-ideas.mjs";
-
 export const DECISION_MARKER = "vs:decision";
 export const DECISION_MAX_ALTS = 6;
 const FIELD_MAX = 240;
@@ -74,8 +72,16 @@ export function parseDecision(body: string): Decision | null {
 }
 
 /** Stable, agent-free id (same scheme as send-to / spin-off): the dismissal follows the card text across resumes and devices. */
-export const decisionCardId = (agentId: string, d: Decision): string =>
-  cardId("decision", agentId, d.riffLane ?? "-", [d.summary, ...(d.decides ? [d.decides] : []), d.action, ...d.alternatives].join("\n"));
+export function decisionCardId(_agentId: string, d: Decision): string {
+  const fields = [d.summary, ...(d.decides ? [d.decides] : []), d.action, ...d.alternatives];
+  const text = fields.join("\n").replace(/\s+/g, " ").trim().toLowerCase();
+  // Keep the persisted pin-card ID format and hash used by server/pin-ideas.mjs.
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193) >>> 0;
+  }
+  return `decision:*:${d.riffLane ?? "-"}:${hash.toString(36)}`;
+}
 
 /** The last REAL vs:decision fence in a message. A fence nested in another fence (````, ~~~, ```md) is an example, not an offer. */
 export function decisionFromText(agentId: string, text: string): DecisionOffer | null {
@@ -120,4 +126,28 @@ export const alternativeText = (alt: string): string => `Not the recommended fix
 export function hasActiveNeedsYou(labels: Record<string, string> | undefined, legacyKey: string): boolean {
   const live = (k: string) => !!labels?.[k] && labels[k] !== "cleared";
   return live("needs-you") || live(legacyKey);
+}
+
+/** Cap explicit and legacy answer questions among the open cards in the current feed. */
+export function splitCreativeQuestions<T extends { squad: string; kind?: string; lean?: string; ts: number }>(
+  items: readonly T[],
+): { prominent: T[]; deferred: T[] } {
+  const prominent: T[] = [];
+  const deferred: T[] = [];
+  const projects = new Set<string>();
+  for (const item of [...items].sort((a, b) => a.ts - b.ts)) {
+    const creative = item.kind === "answer" || (!item.kind && !item.lean?.trim());
+    if (!creative) {
+      prominent.push(item);
+      continue;
+    }
+    const project = item.squad.toLowerCase();
+    if (projects.has(project) || projects.size >= 3) {
+      deferred.push(item);
+      continue;
+    }
+    projects.add(project);
+    prominent.push(item);
+  }
+  return { prominent, deferred };
 }

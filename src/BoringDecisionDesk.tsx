@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
 import { formatAge } from "./attentionItems";
+import { splitCreativeQuestions } from "./decisionLogic";
 import { laneCode, laneDisplayName } from "./boringLocation";
 import { isHubPin, isLive, liveBuddyId, pinsForSquad, quickBugsChipState } from "./pins";
 import { skyZonesFor } from "./skyZonesLogic";
@@ -839,6 +840,20 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
   return { ok: Boolean(body?.ok), results };
 }
 
+const DECISION_CARD_ID_PREFIX = "boring-decision-card-";
+
+function revealDecisionCard(id: string, openDeferred: () => void): HTMLElement | null {
+  const card = document.getElementById(id);
+  const fold = card?.closest<HTMLDetailsElement>("details.boring-decision-deferred");
+  if (fold) {
+    openDeferred();
+    fold.open = true; // Give the card a layout box before scrolling or focusing it.
+  }
+  card?.scrollIntoView?.({ block: "center", behavior: "smooth" });
+  card?.focus?.({ preventScroll: true });
+  return card;
+}
+
 /** Pick the next unresolved bare-letter lean card id to jump to, cycling through the list (idea-1164). */
 export function nextNeedLookId(ids: readonly string[], lastId: string | null): string | null {
   if (ids.length === 0) return null;
@@ -883,6 +898,7 @@ export function BoringDecisionDesk({
     const ids = [...views.map(view => view.team.id), ...store.items.map(item => item.squad)];
     return Object.fromEntries(ids.map(id => [id.toLowerCase(), id.toLowerCase() === project]));
   }, [initialProject, savedOverrides, sessionOverrides, views, store.items]);
+  const [deferredOpen, setDeferredOpen] = useState(false);
   const [staged, setStaged] = useState<Record<string, StagedChoice>>({});
   const [note, setNote] = useState("");
   const trimmedNote = note.trim();
@@ -904,6 +920,7 @@ export function BoringDecisionDesk({
   const sendingRef = useRef(false);
   const tickRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const flashTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastRevealedHashRef = useRef("");
   const lastNeedLookRef = useRef<string | null>(null);
 
   const teamKey = views.map((v) => v.team.id).join("|");
@@ -960,7 +977,24 @@ export function BoringDecisionDesk({
   const statusGroups = useMemo(() => buildStatusStrip(visibleViews, logsByTeam, now, visibleItems), [visibleViews, logsByTeam, now, visibleItems]);
   const offscreenItems = useMemo(() => visibleItems.filter((i) => classifyDecisionRow(i) === "offscreen"), [visibleItems]);
   const feedItems = useMemo(() => visibleItems.filter((i) => classifyDecisionRow(i) !== "offscreen"), [visibleItems]);
-  const squadFeed = useMemo(() => groupFeedBySquad(feedItems), [feedItems]);
+  const { prominent, deferred } = useMemo(() => splitCreativeQuestions(feedItems), [feedItems]);
+  const squadFeed = useMemo(() => groupFeedBySquad(prominent), [prominent]);
+  const deferredFeed = useMemo(() => groupFeedBySquad(deferred), [deferred]);
+  const stagedDeferred = deferred.some((item) => Boolean(staged[item.id]));
+  useEffect(() => {
+    const revealHash = () => {
+      const hash = window.location?.hash ?? "";
+      if (!hash.startsWith(`#${DECISION_CARD_ID_PREFIX}`)) {
+        lastRevealedHashRef.current = "";
+        return;
+      }
+      if (lastRevealedHashRef.current === hash) return;
+      if (revealDecisionCard(hash.slice(1), () => setDeferredOpen(true))) lastRevealedHashRef.current = hash;
+    };
+    revealHash();
+    window.addEventListener("hashchange", revealHash);
+    return () => window.removeEventListener("hashchange", revealHash);
+  }, [feedItems]);
   const stripGroups = useMemo(() => orderStripLikeFeed(statusGroups, squadFeed), [statusGroups, squadFeed]);
   const batch = useMemo(() => buildAnswerBatch(visibleItems, staged), [visibleItems, staged]);
   const hiddenStaged = useMemo(() => summarizeHiddenStaged(store.items, visibleIds, staged, pills.all), [store.items, visibleIds, staged, pills.all]);
@@ -1120,9 +1154,7 @@ export function BoringDecisionDesk({
     const targetId = nextNeedLookId(needLookIds, lastNeedLookRef.current);
     if (!targetId) return;
     lastNeedLookRef.current = targetId;
-    const el = document.querySelector<HTMLElement>(`[data-testid="boring-decision-card-${targetId}"]`);
-    el?.scrollIntoView?.({ block: "center", behavior: "smooth" });
-    el?.focus?.({ preventScroll: true });
+    revealDecisionCard(`${DECISION_CARD_ID_PREFIX}${targetId}`, () => setDeferredOpen(true));
     if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
     setFlashCardId(null);
     const trigger = () => {
@@ -1173,6 +1205,158 @@ export function BoringDecisionDesk({
   };
   const leadStateLabelRaw = (s: StatusLaneLine["leadState"]) =>
     s === "running" ? "running" : s === "needs-you" ? "needs you" : s === "error" ? "error" : s === "idle" ? "idle" : "no lead";
+
+  const renderSquadFeed = (groups: ReturnType<typeof groupFeedBySquad>, testId = "boring-decision-squad") => groups.map((grp) => (
+    <div key={grp.squad} className="boring-decision-squad-group" data-testid={`${testId}-${grp.squad}`}>
+      <div className="boring-decision-squad-label">
+        <span>{grp.squadName}</span>
+        <span className="boring-decision-squad-count">{grp.items.length}</span>
+      </div>
+      <div className="boring-decision-cards">
+        {grp.items.map((item) => {
+          const rowType = classifyDecisionRow(item);
+          const hasOptions = hasDecisionOptions(item);
+          const sel = staged[item.id];
+          const isStaged = Boolean(sel);
+          const age = formatAge(item.ts, now);
+          const askerLabel = item.asker?.title ? cleanTitle(item.asker.title) : item.askerId || "";
+          const groupCount = item.groupSize && item.groupSize > 1 ? item.groupSize : Array.isArray(item.sourceIds) && item.sourceIds.length > 1 ? item.sourceIds.length : 0;
+          const askedByChip = formatAskedByChip(item);
+          const leanAlt = resolveLeanAlt(item);
+          const leanStaged = sel?.choice === "lean" || (leanAlt >= 0 && sel?.choice === `alt:${leanAlt}`);
+          const replyValue = sel && sel.choice !== "dismiss" ? (sel.text ?? "") : "";
+          return (
+            <article
+              key={item.id}
+              tabIndex={-1}
+              className={`boring-decision-card${isStaged ? " staged" : ""}${flashCardId === item.id ? " is-flash" : ""}`}
+              id={`${DECISION_CARD_ID_PREFIX}${item.id}`}
+              data-testid={`${DECISION_CARD_ID_PREFIX}${item.id}`}
+              data-row-type={rowType}
+            >
+              <div className="boring-decision-card-meta">
+                <span className="boring-decision-lane-pill">{item.lane ? `@${item.lane.replace(/^@/, "")}` : "Desk"}</span>
+                {askerLabel && (
+                  <button type="button" className="boring-decision-asker" onClick={() => openAsker(item)}>
+                    {askerLabel}
+                  </button>
+                )}
+                {item.inferred && (
+                  <span className="boring-decision-inferred" data-testid={`boring-decision-inferred-${item.id}`} title="Structured fields inferred from free-text needs-you">
+                    inferred
+                  </span>
+                )}
+                {askedByChip && (
+                  <span className="boring-decision-asked-by" data-testid={`boring-decision-asked-by-${item.id}`} title={askedByChip.title}>
+                    {askedByChip.label}
+                  </span>
+                )}
+                {groupCount > 0 && (
+                  <span className="boring-decision-grouped" data-testid={`boring-decision-grouped-${item.id}`} title={`Covers ${groupCount} grouped asks`}>
+                    {`×${groupCount} grouped`}
+                  </span>
+                )}
+                {age && <span className="boring-decision-age">{age}</span>}
+              </div>
+
+              <div className="boring-decision-ask">{item.ask}</div>
+              {item.decides && (
+                <div className="boring-decision-decides">
+                  <span className="boring-decision-decides-label">Decides:</span> {item.decides}
+                </div>
+              )}
+
+              <SourceDisclosure
+                item={item}
+                open={Boolean(sourceOpen[item.id])}
+                onToggle={() => setSourceOpen((cur) => ({ ...cur, [item.id]: !cur[item.id] }))}
+              />
+
+              {hasOptions && (
+                <div className="boring-decision-choices" role="group" aria-label={`Options for ${item.ask}`}>
+                  {item.lean && leanAlt < 0 && (
+                    <button
+                      type="button"
+                      className={`boring-decision-choice is-lean${leanStaged ? " selected staged" : " suggested"}`}
+                      data-testid={`boring-decision-lean-${item.id}`}
+                      aria-pressed={leanStaged}
+                      disabled={Boolean(pending) || sending}
+                      onClick={() => toggleChoice(item.id, { choice: "lean" })}
+                    >
+                      <span className="boring-decision-choice-tag">{sel?.choice === "lean" ? "✓ Lean" : "Lean"}</span>
+                      <span>{item.lean}</span>
+                      {isUnresolvedBareLean(item) && <span className="boring-decision-lean-hint">{hasSourceDisclosure(item) ? "(letter only; see Show source)" : "(letter only; option not defined)"}</span>}
+                    </button>
+                  )}
+                  {(item.alts ?? []).map((alt, idx) => {
+                    const key = `alt:${idx}` as const;
+                    const isLean = idx === leanAlt;
+                    const on = sel?.choice === key || (isLean && sel?.choice === "lean"); // a stale {lean} on a resolved lean is this option
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        className={`boring-decision-choice${isLean ? " is-lean" : ""}${on ? " selected staged" : isLean ? " suggested" : ""}`}
+                        data-testid={`boring-decision-alt-${item.id}-${idx}`}
+                        aria-pressed={on}
+                        disabled={Boolean(pending) || sending}
+                        onClick={() => toggleChoice(item.id, isLean && sel?.choice === "lean" ? { choice: "lean" } : { choice: key })}
+                      >
+                        {isLean && <span className="boring-decision-choice-tag">{on ? "✓ Lean" : "Lean"}</span>}
+                        <span>{alt}</span>
+                      </button>
+                    );
+                  })}
+                  {rowType === "yesno" && (
+                    <button
+                      type="button"
+                      className={`boring-decision-choice is-not${sel?.choice === "not" ? " selected staged" : ""}`}
+                      data-testid={`boring-decision-not-${item.id}`}
+                      aria-pressed={sel?.choice === "not"}
+                      disabled={Boolean(pending) || sending}
+                      onClick={() => toggleChoice(item.id, { choice: "not" })}
+                    >
+                      {notChoiceLabel(item)}
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="boring-decision-answer-row">
+                <input
+                  type="text"
+                  className="boring-decision-input"
+                  data-testid={`boring-decision-input-${item.id}`}
+                  aria-label={`Answer for ${item.ask}`}
+                  placeholder={hasOptions ? "Add a note or reply…" : "One-line answer…"}
+                  disabled={Boolean(pending) || sending}
+                  value={replyValue}
+                  onChange={(e) => setReplyText(item.id, e.target.value)}
+                />
+                {rowType !== "yesno" && (
+                  <button
+                    type="button"
+                    className={`boring-decision-dismiss${sel?.choice === "dismiss" ? " staged" : ""}`}
+                    data-testid={`boring-decision-dismiss-${item.id}`}
+                    disabled={Boolean(pending) || sending}
+                    onClick={() => toggleChoice(item.id, { choice: "dismiss" })}
+                  >
+                    {sel?.choice === "dismiss" ? "✓ Dismiss" : "Dismiss"}
+                  </button>
+                )}
+              </div>
+
+              {rowErrors[item.id] && (
+                <div className="boring-decision-row-err" role="alert">
+                  {rowErrors[item.id]}
+                </div>
+              )}
+            </article>
+          );
+        })}
+      </div>
+    </div>
+  ));
 
   return (
     <div className={`boring-decision-desk${wide ? " is-wide" : ""}`} data-testid="boring-decision-desk">
@@ -1282,7 +1466,7 @@ export function BoringDecisionDesk({
       <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
         <div className="boring-decision-section-head">
           <h2 className="boring-decision-section-title">Decisions</h2>
-          <span className="boring-decision-section-meta">Oldest first · {feedItems.length}</span>
+          <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
         </div>
         {feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && (
           <div className="boring-decision-empty" data-testid="boring-decision-empty">
@@ -1305,156 +1489,28 @@ export function BoringDecisionDesk({
             )}
           </div>
         )}
-        {squadFeed.map((grp) => (
-          <div key={grp.squad} className="boring-decision-squad-group" data-testid={`boring-decision-squad-${grp.squad}`}>
-            <div className="boring-decision-squad-label">
-              <span>{grp.squadName}</span>
-              <span className="boring-decision-squad-count">{grp.items.length}</span>
-            </div>
-            <div className="boring-decision-cards">
-              {grp.items.map((item) => {
-                const rowType = classifyDecisionRow(item);
-                const hasOptions = hasDecisionOptions(item);
-                const sel = staged[item.id];
-                const isStaged = Boolean(sel);
-                const age = formatAge(item.ts, now);
-                const askerLabel = item.asker?.title ? cleanTitle(item.asker.title) : item.askerId || "";
-                const groupCount = item.groupSize && item.groupSize > 1 ? item.groupSize : Array.isArray(item.sourceIds) && item.sourceIds.length > 1 ? item.sourceIds.length : 0;
-                const askedByChip = formatAskedByChip(item);
-                const leanAlt = resolveLeanAlt(item);
-                const leanStaged = sel?.choice === "lean" || (leanAlt >= 0 && sel?.choice === `alt:${leanAlt}`);
-                const replyValue = sel && sel.choice !== "dismiss" ? (sel.text ?? "") : "";
-                return (
-                  <article
-                    key={item.id}
-                    tabIndex={-1}
-                    className={`boring-decision-card${isStaged ? " staged" : ""}${flashCardId === item.id ? " is-flash" : ""}`}
-                    data-testid={`boring-decision-card-${item.id}`}
-                    data-row-type={rowType}
-                  >
-                    <div className="boring-decision-card-meta">
-                      <span className="boring-decision-lane-pill">{item.lane ? `@${item.lane.replace(/^@/, "")}` : "Desk"}</span>
-                      {askerLabel && (
-                        <button type="button" className="boring-decision-asker" onClick={() => openAsker(item)}>
-                          {askerLabel}
-                        </button>
-                      )}
-                      {item.inferred && (
-                        <span className="boring-decision-inferred" data-testid={`boring-decision-inferred-${item.id}`} title="Structured fields inferred from free-text needs-you">
-                          inferred
-                        </span>
-                      )}
-                      {askedByChip && (
-                        <span className="boring-decision-asked-by" data-testid={`boring-decision-asked-by-${item.id}`} title={askedByChip.title}>
-                          {askedByChip.label}
-                        </span>
-                      )}
-                      {groupCount > 0 && (
-                        <span className="boring-decision-grouped" data-testid={`boring-decision-grouped-${item.id}`} title={`Covers ${groupCount} grouped asks`}>
-                          {`×${groupCount} grouped`}
-                        </span>
-                      )}
-                      {age && <span className="boring-decision-age">{age}</span>}
-                    </div>
-
-                    <div className="boring-decision-ask">{item.ask}</div>
-                    {item.decides && (
-                      <div className="boring-decision-decides">
-                        <span className="boring-decision-decides-label">Decides:</span> {item.decides}
-                      </div>
-                    )}
-
-                    <SourceDisclosure
-                      item={item}
-                      open={Boolean(sourceOpen[item.id])}
-                      onToggle={() => setSourceOpen((cur) => ({ ...cur, [item.id]: !cur[item.id] }))}
-                    />
-
-                    {hasOptions && (
-                      <div className="boring-decision-choices" role="group" aria-label={`Options for ${item.ask}`}>
-                        {item.lean && leanAlt < 0 && (
-                          <button
-                            type="button"
-                            className={`boring-decision-choice is-lean${leanStaged ? " selected staged" : " suggested"}`}
-                            data-testid={`boring-decision-lean-${item.id}`}
-                            aria-pressed={leanStaged}
-                            disabled={Boolean(pending) || sending}
-                            onClick={() => toggleChoice(item.id, { choice: "lean" })}
-                          >
-                            <span className="boring-decision-choice-tag">{sel?.choice === "lean" ? "✓ Lean" : "Lean"}</span>
-                            <span>{item.lean}</span>
-                            {isUnresolvedBareLean(item) && <span className="boring-decision-lean-hint">{hasSourceDisclosure(item) ? "(letter only; see Show source)" : "(letter only; option not defined)"}</span>}
-                          </button>
-                        )}
-                        {(item.alts ?? []).map((alt, idx) => {
-                          const key = `alt:${idx}` as const;
-                          const isLean = idx === leanAlt;
-                          const on = sel?.choice === key || (isLean && sel?.choice === "lean"); // a stale {lean} on a resolved lean is this option
-                          return (
-                            <button
-                              key={key}
-                              type="button"
-                              className={`boring-decision-choice${isLean ? " is-lean" : ""}${on ? " selected staged" : isLean ? " suggested" : ""}`}
-                              data-testid={`boring-decision-alt-${item.id}-${idx}`}
-                              aria-pressed={on}
-                              disabled={Boolean(pending) || sending}
-                              onClick={() => toggleChoice(item.id, isLean && sel?.choice === "lean" ? { choice: "lean" } : { choice: key })}
-                            >
-                              {isLean && <span className="boring-decision-choice-tag">{on ? "✓ Lean" : "Lean"}</span>}
-                              <span>{alt}</span>
-                            </button>
-                          );
-                        })}
-                        {rowType === "yesno" && (
-                          <button
-                            type="button"
-                            className={`boring-decision-choice is-not${sel?.choice === "not" ? " selected staged" : ""}`}
-                            data-testid={`boring-decision-not-${item.id}`}
-                            aria-pressed={sel?.choice === "not"}
-                            disabled={Boolean(pending) || sending}
-                            onClick={() => toggleChoice(item.id, { choice: "not" })}
-                          >
-                            {notChoiceLabel(item)}
-                          </button>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="boring-decision-answer-row">
-                      <input
-                        type="text"
-                        className="boring-decision-input"
-                        data-testid={`boring-decision-input-${item.id}`}
-                        aria-label={`Answer for ${item.ask}`}
-                        placeholder={hasOptions ? "Add a note or reply…" : "One-line answer…"}
-                        disabled={Boolean(pending) || sending}
-                        value={replyValue}
-                        onChange={(e) => setReplyText(item.id, e.target.value)}
-                      />
-                      {rowType !== "yesno" && (
-                        <button
-                          type="button"
-                          className={`boring-decision-dismiss${sel?.choice === "dismiss" ? " staged" : ""}`}
-                          data-testid={`boring-decision-dismiss-${item.id}`}
-                          disabled={Boolean(pending) || sending}
-                          onClick={() => toggleChoice(item.id, { choice: "dismiss" })}
-                        >
-                          {sel?.choice === "dismiss" ? "✓ Dismiss" : "Dismiss"}
-                        </button>
-                      )}
-                    </div>
-
-                    {rowErrors[item.id] && (
-                      <div className="boring-decision-row-err" role="alert">
-                        {rowErrors[item.id]}
-                      </div>
-                    )}
-                  </article>
-                );
-              })}
-            </div>
-          </div>
-        ))}
+        {renderSquadFeed(squadFeed)}
+        {deferred.length > 0 && (
+          <details className="boring-decision-deferred" data-testid="boring-decision-deferred" open={deferredOpen || stagedDeferred}>
+            <summary
+              className="boring-decision-section-head boring-decision-deferred-summary"
+              aria-labelledby="boring-decision-deferred-title"
+              aria-describedby="boring-decision-deferred-note"
+              onClick={(event) => {
+                event.preventDefault();
+                if (!stagedDeferred) setDeferredOpen((open) => !open);
+              }}
+            >
+              <span>
+                <span id="boring-decision-deferred-title" className="boring-decision-section-title">Deferred · {deferred.length}</span>
+                <span id="boring-decision-deferred-note" className="boring-decision-deferred-note">
+                  Held back: one creative question per project, 3 projects at a time. They move up as you answer.
+                </span>
+              </span>
+            </summary>
+            <div className="boring-decision-deferred-cards">{renderSquadFeed(deferredFeed, "boring-decision-deferred-squad")}</div>
+          </details>
+        )}
       </section>
 
       {/* 2. Off-screen strip: hands-on test, money/keys, release (follows feed in both stacked & tab order) */}

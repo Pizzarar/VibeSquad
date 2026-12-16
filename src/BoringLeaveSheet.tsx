@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { fetchLeaveDigest, type LeaveProject } from "./leaveDigest";
-import { getTeams, saveTeamDirection, useTeams, type TeamDirection } from "./teams";
+import { fetchLeaveDigest, localQuietHours, type LeaveDigest, type LeaveProject } from "./leaveDigest";
+import { getTeams, saveKeepBuilding, saveTeamDirection, useTeams, type TeamDirection } from "./teams";
 import "./boringLeaveSheet.css";
 
 function Options<T extends string>({ name, choices, value, onChange }: {
@@ -26,17 +26,23 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
   const registered = getTeams().find(team => team.id === project.id);
   const direction = registered ? registered.direction : project.direction;
   const saving = useRef(false);
+  const [keepBuilding, setKeepBuilding] = useState(project.keepBuilding);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const blocks = project.lanes.flatMap(lane => lane.plans.flatMap(plan =>
     plan.blocks.map(block => ({ ...block, key: [lane.id, plan.path, block.id].join("/") }))));
 
-  async function save(patch: TeamDirection) {
+  async function save(patch: TeamDirection | boolean) {
     if (saving.current) return;
     saving.current = true;
     setBusy(true);
     setError("");
     try {
+      if (typeof patch === "boolean") {
+        await saveKeepBuilding(project.id, patch);
+        setKeepBuilding(patch);
+        return;
+      }
       const current = getTeams().find(team => team.id === project.id);
       const latest = current ? current.direction : project.direction;
       const { priority, autonomy, hold, releaseFreeze, polishStopped } = latest ?? {};
@@ -65,6 +71,14 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
         })}>{direction?.hold ? "Release hold" : "Hold here"}</button>
       </fieldset>
     </header>
+    <div className="leave-overnight">
+      <label>
+        <input type="checkbox" checked={!!keepBuilding} disabled={busy || keepBuilding == null}
+          onChange={event => void save(event.currentTarget.checked)} />
+        Keep building while I'm away
+      </label>
+      {keepBuilding != null && !direction?.autonomy && <span>Turning on sets autonomy to Build.</span>}
+    </div>
     {error && <p role="alert">{error}</p>}
     <div className="leave-columns">
       <section>
@@ -81,6 +95,9 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
           </div>)}
           {lane.proposals.map(proposal => <div key={proposal.id} className="leave-proposal">
             <p><strong>{proposal.title}</strong> · Authorized{proposal.promise && " to " + proposal.promise.kind}</p>
+            {proposal.promise && <p>{[
+              proposal.running && "Running", proposal.held && "Held",
+            ].filter(Boolean).join(" · ") || "Not running"}</p>}
             {proposal.promise?.acceptanceScene && <p>Acceptance · {proposal.promise.acceptanceScene}</p>}
             {proposal.promise?.completionCondition && <p>Completion · {proposal.promise.completionCondition}</p>}
           </div>)}
@@ -105,7 +122,8 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
 
 export function BoringLeaveSheet({ project, onClose }: { project?: string; onClose: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
-  const [projects, setProjects] = useState<LeaveProject[]>();
+  const [digest, setDigest] = useState<LeaveDigest>();
+  const projects = digest?.projects;
   const [error, setError] = useState("");
 
   useEffect(() => {
@@ -116,10 +134,10 @@ export function BoringLeaveSheet({ project, onClose }: { project?: string; onClo
 
   useEffect(() => {
     const controller = new AbortController();
-    setProjects(undefined);
+    setDigest(undefined);
     setError("");
     void fetchLeaveDigest({ project, signal: controller.signal })
-      .then(data => { if (!controller.signal.aborted) setProjects(data.projects); })
+      .then(data => { if (!controller.signal.aborted) setDigest(data); })
       .catch(error => { if (!controller.signal.aborted) setError(error.message); });
     return () => controller.abort();
   }, [project]);
@@ -145,6 +163,11 @@ export function BoringLeaveSheet({ project, onClose }: { project?: string; onClo
       {error && <p role="alert">{error}</p>}
       {!error && !projects && <p role="status">Loading authorized work…</p>}
       {projects?.length === 0 && <p>No projects found.</p>}
+      {digest && !!projects?.length && <div className="leave-window">
+        <span>{localQuietHours(digest.quietHours)}</span>
+        <span>{digest.autonomyLive ? "Autonomy live" : "Autonomy not live yet · Quiet hours apply separately"}</span>
+      </div>}
+      {digest?.studioBudget && <p>{digest.studioBudget}</p>}
       {projects?.map(item => <LeaveProjectCard key={item.id} project={item} />)}
     </div>
   </dialog>;

@@ -5,6 +5,7 @@ import "./boringReturnView.css";
 type Props = {
   owner: string;
   titleId?: string;
+  onClose?: () => void;
   projectIds: string[];
   onOpenDecide: (projectId: string) => void;
   onOpenProject: (projectId: string) => void;
@@ -30,6 +31,7 @@ function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnP
             <button type="button" className="return-project" onClick={() => onOpenProject(project.projectId)}>{project.name}</button>
           </h2>
           <div className="return-badges">
+            {status.keptBuildingOvernight && <span title="Quiet hours exemption was on during this period">Kept building overnight</span>}
             {status.held && <span className="return-badge-attention">Held</span>}
             {status.blockedCount > 0 && <span className="return-badge-error">Blocked · {status.blockedCount}</span>}
             {status.stoppedAtBudget && <span className="return-badge-error">Stopped at budget</span>}
@@ -99,9 +101,10 @@ function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnP
   );
 }
 
-export function BoringReturnView({ owner, titleId = "return-title", projectIds, onOpenDecide, onOpenProject }: Props) {
+export function BoringReturnView({ owner, titleId = "return-title", projectIds, onOpenDecide, onOpenProject, onClose }: Props) {
   const projectKey = JSON.stringify(projectIds);
-  const [snapshots, setSnapshots] = useState<Snapshot[] | null>(null);
+  const [result, setResult] = useState<{ snapshots: Snapshot[]; studioBudget: string | null } | null>(null);
+  const snapshots = result?.snapshots;
   const [error, setError] = useState("");
   const [saved, setSaved] = useState(false);
   const [attempt, setAttempt] = useState(0);
@@ -113,12 +116,16 @@ export function BoringReturnView({ owner, titleId = "return-title", projectIds, 
     const requests = watermarks.some(item => item.since)
       ? watermarks.map(item => fetchReturnDigest({ ...item, signal: controller.signal }))
       : [fetchReturnDigest({ signal: controller.signal })];
-    setSnapshots(null);
+    setResult(null);
     setError("");
     setSaved(false);
     void Promise.all(requests).then(digests => {
       if (!controller.signal.aborted) {
-        setSnapshots(digests.flatMap(digest => digest.projects.map(project => ({ project, generatedAt: digest.generatedAt }))));
+        setResult({
+          snapshots: digests.flatMap(digest => digest.projects.map(project => ({ project, generatedAt: digest.generatedAt }))),
+          studioBudget: digests.reduce<typeof digests[number] | undefined>((latest, digest) =>
+            !latest || digest.generatedAt > latest.generatedAt ? digest : latest, undefined)?.studioBudget ?? null,
+        });
       }
     }).catch(() => {
       if (!controller.signal.aborted) setError("Couldn’t load the return digest.");
@@ -138,12 +145,14 @@ export function BoringReturnView({ owner, titleId = "return-title", projectIds, 
     <section className="return-view" aria-labelledby={titleId}>
       <header className="return-view-header">
         <h1 id={titleId}>While you were away</h1>
-        {!!snapshots?.length && (
-          <button className="return-mark" type="button" disabled={saved} onClick={markSeen}>
+        <div className="return-view-actions">
+          {!!snapshots?.length && <button className="return-mark" type="button" disabled={saved} onClick={markSeen}>
             {saved ? "Marked as seen" : "Mark as seen"}
-          </button>
-        )}
+          </button>}
+          {onClose && <button className="return-mark" type="button" onClick={onClose} autoFocus>Close</button>}
+        </div>
       </header>
+      {result?.studioBudget && <p>{result.studioBudget}</p>}
       {error && (
         <p role="alert">
           {error} {!snapshots && <button className="return-mark" type="button" onClick={() => setAttempt(value => value + 1)}>Retry</button>}

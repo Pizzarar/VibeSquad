@@ -1,12 +1,14 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import { isAbsolute, join, relative, sep } from "node:path";
-import { capLabel, projectBudget, trackedCap } from "./desk-budget.mjs";
+import { capLabel, projectBudget, studioBudgetLabel, trackedCap } from "./desk-budget.mjs";
 import { briefRootFor } from "./brief-path.mjs";
 import { isLiveAgent, normalizeRoleLabel, resolveAgentIdentity } from "./identity.mjs";
 import { linesFromEnd } from "./log-tail.mjs";
 import { PLAN_PATH_RE, planPathInText } from "./plan-log.mjs";
 import { proposalBuildAuthState, readLaneProposals } from "./proposals.mjs";
-import { readSchedulerState } from "./studio-scheduler.mjs";
+import * as allocator from "./studio-allocator.mjs";
+import { quietHoursActive, quietHoursSwitchedOff, readQuietHoursConfig } from "./quiet-hours.mjs";
+import { readSchedulerState, same } from "./studio-scheduler.mjs";
 import { directionOf, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
 
 const slug = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
@@ -132,7 +134,7 @@ async function activePlans(root, leadRoots, lane, entries) {
 export async function readLeaveDigest({ project, rootDir, homeDir, backend, env }) {
   const teams = readTeamsConfig(rootDir).teams;
   const selected = teams.filter(team => !project || lower(team.id) === lower(project));
-  if (!selected.length) return { projects: [] };
+  if (!selected.length) return { projects: [], studioBudget: null };
   const agents = await backend.listAgents();
   const leads = agents.flatMap(agent => {
     if (!isLiveAgent(agent) || normalizeRoleLabel(agent) !== "lead") return [];
@@ -141,15 +143,32 @@ export async function readLeaveDigest({ project, rootDir, homeDir, backend, env 
   });
   const state = readSchedulerState({ rootDir, homeDir });
   const home = homeDir || vibesquadHome();
-  return { projects: await Promise.all(selected.map(async team => {
+  const work = Object.values(state.work ?? {});
+  const { config } = readQuietHoursConfig({ file: join(home, "settings.json") });
+  const quietHours = config && {
+    start: config.start, end: config.end,
+    reason: quietHoursSwitchedOff() || config.start === config.end ? "disabled" : quietHoursActive(config).reason,
+  };
+  const projects = await Promise.all(selected.map(async team => {
+    const direction = directionOf(team);
+    const key = team.id.toLowerCase();
+    const projectHeld = direction.hold || (Object.hasOwn(state.projects ?? {}, key) && state.projects[key].held);
+    const projectWork = work.filter(item => same(item.project, team.id));
     const entries = slug.test(team.id) ? await planLog(join(home, "teams", team.id, "log.jsonl")) : new Map();
     const lanes = await Promise.all((team.lanes ?? []).filter(lane => lane.state !== "removed" && slug.test(lane.id)).map(async lane => {
       const live = leads.filter(lead => lead.teamId === team.id && lead.laneId === lane.id);
+      const laneWork = projectWork.filter(item => same(item.lane, lane.id));
       const proposals = readLaneProposals(team.id, lane.id, rootDir).proposals.flatMap(proposal => {
         const authorizationState = proposalBuildAuthState(proposal);
         if (authorizationState !== "authorized" || ["rejected", "superseded"].includes(proposal.status)) return [];
         const { id, title, promise } = proposal;
-        return [{ id, title, authorizationState, promise: promise ?? null }];
+        const promiseWork = laneWork.filter(item => item.promiseRef === "proposal:" + id);
+        const active = promiseWork.some(item => item.state === "active");
+        return [{
+          id, title, authorizationState, promise: promise ?? null,
+          running: active && !projectHeld,
+          held: promiseWork.some(item => item.state === "held") || Boolean(active && projectHeld),
+        }];
       });
       const plans = live.length ? await activePlans(briefRootFor(team.id, lane.id, rootDir),
         live.map(({ agent }) => agent.cwd).filter(dir => dir && isAbsolute(dir)), lane.id, entries.get(lower(lane.id)) ?? []) : [];
@@ -165,9 +184,11 @@ export async function readLeaveDigest({ project, rootDir, homeDir, backend, env 
     const spendCap = budget.cap ?? (promiseCaps.length ? promiseCaps : null);
     const spendLabel = Array.isArray(spendCap) ? spendCap.map(cap => cap.title + " · " + cap.label).join("; ")
       : budget.capLabel ?? "no cap tracked yet";
-    return { id: team.id, name: team.name || team.id, direction: directionOf(team), spendCap, spendLabel,
+    return { id: team.id, name: team.name || team.id, direction,
+      keepBuilding: config?.exemptSquads.includes(key) ?? null, spendCap, spendLabel,
       budgetTracked: Boolean(spendCap || budget.spend),
       spend: budget.spend, recordedSpendLabel: budget.spendLabel,
       lanes: lanes.filter(lane => lane.leads.length || lane.proposals.length) };
-  })) };
+  }));
+  return { projects, quietHours, autonomyLive: allocator.AUTONOMY_LIVE === true, studioBudget: studioBudgetLabel(state, { env }) };
 }

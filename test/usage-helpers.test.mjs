@@ -330,7 +330,7 @@ test("bug inbox helpers: lane filter, buckets, counts, source badges", () => {
 test("collapsed-section rollup summaries", () => {
   assert.equal(laneSummary([{ costUsd: 1.5, merged: 2, looped: 1 }, { costUsd: 2, merged: 1 }]), "Lane breakdown · 2 lanes · $3.50 · 3 merged · 1 loop");
   assert.equal(profileSummary([{}]), "Implementer / Profile comparison · 1 profile");
-  assert.equal(workflowSummary({ routingSavingsUsd: 120, parallelSpeedup: 2.5 }, 3), "Savings & Workflow Era · saved $120 vs Opus · 2.5x speedup · 3 modes");
+  assert.equal(workflowSummary({ routingSavingsUsd: 120, parallelSpeedup: 2.5 }, 3), "Savings & Workflow Era · saved $120 vs Opus (API-equivalent) · 2.5x speedup · 3 modes");
   assert.equal(workflowSummary(null, 1), "Savings & Workflow Era · 1 mode");
   assert.equal(rolesSummary(0.25, 2, 0), "Roles, Loops & Storms · coord 25% / exec 75% · 2 loops · 0 storms");
   assert.equal(rolesSummary(null, 0, 1), "Roles, Loops & Storms · coord — / exec — · 0 loops · 1 storm");

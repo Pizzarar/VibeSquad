@@ -16,7 +16,7 @@ const status = { budgetTracked: false, budget: "not tracked yet", stoppedAtBudge
 const projects = [
   {
     projectId: "studio", name: "Studio",
-    status: { ...status, held: true, blockedCount: 1, budgetTracked: true, budget: "Cap $50.00 · Spent $50.00", stoppedAtBudget: true },
+    status: { ...status, keptBuildingOvernight: true, held: true, blockedCount: 1, budgetTracked: true, budget: "Cap $50.00 · Spent $50.00", stoppedAtBudget: true },
     playable: [{ kind: "version", versionId: "pv_preview1", label: "Level preview", href: "https://example.org/level", status: "ready" }],
     decisions: { openCount: 1, recentCount: 1 },
     changes: [{ plan: "docs/PLAN_LEVEL_PREVIEW.md", entries: [
@@ -54,7 +54,7 @@ for (const theme of ["dark", "light"]) {
         requests.push(Object.fromEntries(searchParams));
         const project = searchParams.get("project");
         return route.fulfill({
-          json: { ok: true, since, generatedAt, projects: project ? projects.filter(item => item.projectId === project) : projects },
+          json: { ok: true, since, generatedAt, studioBudget: "Studio spent $50.00 · Studio cap $100.00", projects: project ? projects.filter(item => item.projectId === project) : projects },
         });
       }
       return route.fulfill({ status: 404, json: {} });
@@ -89,8 +89,10 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await storybook.getAttribute("target"), null);
       await garden.getByText("Budget not tracked yet", { exact: true }).waitFor();
       await studio.getByText("Cap $50.00 · Spent $50.00", { exact: true }).waitFor();
+      await page.getByText("Studio spent $50.00 · Studio cap $100.00", { exact: true }).waitFor();
       await studio.getByText("Stopped at budget", { exact: true }).waitFor();
       await studio.getByText("Blocked · 1").waitFor();
+      await studio.getByText("Kept building overnight", { exact: true }).waitFor();
       await studio.getByText("Held", { exact: true }).waitFor();
       await page.screenshot({ path: join(screenshotDir, `w2-${theme}.png`), animations: "disabled" });
 

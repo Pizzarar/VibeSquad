@@ -265,6 +265,15 @@ export async function saveTeams(next: TeamDef[] | TeamsUpdater, opts: { base?: T
   return { disk: false };
 }
 
+export async function saveKeepBuilding(teamId: string, enabled: boolean): Promise<void> {
+  const res = await fetch(`/__vibesquad/teams/${encodeURIComponent(teamId)}/keep-building`, {
+    method: "PUT", headers: { "content-type": "application/json" }, body: JSON.stringify({ enabled }),
+  });
+  if (!res.ok) throw new Error((await res.json().catch(() => null))?.error || "Could not save the overnight setting.");
+  saveSeq++;
+  await refreshTeams();
+}
+
 export async function saveTeamDirection(teamId: string, direction: TeamDirection): Promise<void> {
   const res = await fetch(`/__vibesquad/teams/${encodeURIComponent(teamId)}/direction`, {
     method: "PUT",

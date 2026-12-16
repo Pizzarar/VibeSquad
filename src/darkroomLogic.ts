@@ -13,18 +13,25 @@ export type GeneratedAssetItem = {
   file?: string;
   round?: number;
   kind?: string;
+  mediaKind?: MediaKind;
   tags?: string[];
   prompt?: string;
   agent?: string;
   provider?: string;
   model?: string;
   verdict?: string;
+  pinned?: boolean;
+  pruned?: boolean;
+  takeLabel?: string;
+  layer?: string;
+  anchorRef?: string;
   palette?: string;
   promotedTo?: string;
   ts?: string;
 };
 export type GeneratedAssetIndex = {
   items: GeneratedAssetItem[];
+  verdicts?: Record<string, string>; // keyed by assetKey for project and scratch media
   counts: { generated: number; scratch: number; repoScratch: number };
   truncated: boolean;
 };
@@ -32,24 +39,45 @@ export type MediaAsset = { path: string; name: string; folder: string; kind: Med
 
 const MEDIA_EXTENSION: Readonly<Record<string, MediaKind>> = {
   png: "image", jpg: "image", jpeg: "image", gif: "image", webp: "image", svg: "image", bmp: "image", ico: "image",
-  mp3: "audio", wav: "audio", ogg: "audio", m4a: "audio",
+  mp3: "audio", wav: "audio", ogg: "audio", m4a: "audio", flac: "audio", aac: "audio",
   mp4: "video", webm: "video", mov: "video",
 };
 
-function mediaAsset(path: string): MediaAsset[] {
-  const kind = MEDIA_EXTENSION[/\.([a-z0-9]+)$/i.exec(path)?.[1].toLowerCase() ?? ""];
+const extensionKind = (path: string) => MEDIA_EXTENSION[/\.([a-z0-9]+)$/i.exec(path)?.[1].toLowerCase() ?? ""];
+
+function mediaAsset(path: string, mediaKind?: MediaKind): MediaAsset[] {
+  const kind = mediaKind === "audio" ? mediaKind : extensionKind(path);
   if (kind !== "image" && kind !== "audio" && kind !== "video") return [];
   const split = path.lastIndexOf("/");
   return [{ path, kind, name: path.slice(split + 1), folder: path.slice(0, Math.max(0, split)) }];
 }
 
 export function indexMedia(paths: readonly string[]): MediaAsset[] {
-  return paths.flatMap(mediaAsset).sort((a, b) => a.path.localeCompare(b.path));
+  return paths.flatMap((path) => mediaAsset(path)).sort((a, b) => a.path.localeCompare(b.path));
 }
 
 export function indexGeneratedMedia(items: readonly GeneratedAssetItem[]): MediaAsset[] {
-  return items.flatMap((manifest) => mediaAsset(manifest.path).map((asset) => ({ ...asset, manifest })))
+  return items.flatMap((manifest) => mediaAsset(manifest.path, manifest.mediaKind).map((asset) => ({ ...asset, manifest })))
     .sort((a, b) => a.path.localeCompare(b.path));
+}
+
+export function partitionDarkroomAudio<T extends Pick<MediaAsset, "path" | "kind" | "manifest"> & { mediaKind?: MediaKind }>(
+  items: readonly T[],
+): { visual: T[]; audio: T[] } {
+  const visual: T[] = [];
+  const audio: T[] = [];
+  for (const item of items) {
+    if (item.kind === "audio" || item.mediaKind === "audio" || item.manifest?.mediaKind === "audio"
+      || extensionKind(item.path) === "audio") {
+      if (!item.manifest?.pruned) audio.push(item);
+    } else visual.push(item);
+  }
+  return { visual, audio };
+}
+
+export function formatAudioTime(seconds: number): string {
+  const whole = Number.isFinite(seconds) && seconds > 0 ? Math.floor(seconds) : 0;
+  return Math.floor(whole / 60) + ":" + String(whole % 60).padStart(2, "0");
 }
 
 export const assetKey = (asset: MediaAsset) => `${asset.manifest?.source ?? "project"}:${asset.path}`;
@@ -87,7 +115,8 @@ export function filterMedia(
     if (!manifest) return false;
     if (roundToken(manifest.round) === query) return true;
     const { unit, lane, kind: tagKind, tags, prompt, verdict, palette, provider, model, agent, promotedTo } = manifest;
-    return [manifest.name, unit, lane, tagKind, ...(tags ?? []), prompt, verdict, palette, provider, model, agent, promotedTo]
+    return [manifest.name, unit, lane, tagKind, ...(tags ?? []), prompt, verdict, palette, provider, model, agent, promotedTo,
+      manifest.takeLabel, manifest.layer, manifest.anchorRef]
       .some((field) => field?.toLowerCase().includes(query));
   });
 }

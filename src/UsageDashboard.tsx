@@ -1263,7 +1263,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
                 <div className="small muted">agent work / wall clock</div>
               </div>
               <div className="usage-saving-card" data-testid="usage-saving-loc">
-                <div className="usage-cohort-label small">Cost / 100 LOC</div>
+                <div className="usage-cohort-label small">API-equivalent cost / 100 LOC</div>
                 <div className="usage-cohort-value">{usdText(data.savings.costPer100Loc)}</div>
                 <div className="small muted">{usdText(data.savings.costPerMergedUnit)}/unit · {data.savings.totalLocChanged.toLocaleString()} LOC</div>
               </div>

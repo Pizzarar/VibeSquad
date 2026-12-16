@@ -36,13 +36,25 @@ test("owner leave digest reads remaining work, spend caps and direction", async 
   const [proposal] = withPromise.lanes[0].proposals;
   assert.equal(proposal.authorizationState, "authorized");
   assert.deepEqual(proposal.promise, promise);
+  assert.equal(proposal.running, false);
+  assert.equal(proposal.held, false);
   assert.deepEqual(withPromise.spendCap[0].limit, promise.spendingLimit);
 
   mkdirSync(join(home, "studio-scheduler"));
-  writeFileSync(join(home, "studio-scheduler", "state.json"), JSON.stringify({ projects: { studio: { spendCap: { maxUsd: 9 } } } }));
+  writeFileSync(join(home, "studio-scheduler", "state.json"), JSON.stringify({
+    projects: { studio: { spendCap: { maxUsd: 9 } } },
+    work: {
+      running: { project: "Studio", lane: "Design", promiseRef: "proposal:lighting", state: "active" },
+      otherLane: { project: "studio", lane: "sound", promiseRef: "proposal:lighting", state: "held" },
+      otherProject: { project: "garden", lane: "design", promiseRef: "proposal:lighting", state: "held" },
+      otherPromise: { project: "studio", lane: "design", promiseRef: "proposal:preview", state: "held" },
+    },
+  }));
   const [withScheduler] = await get("?project=studio");
   assert.deepEqual(withScheduler.spendCap, { maxUsd: 9 });
   assert.equal(withScheduler.spendLabel, "9 USD");
+  assert.equal(withScheduler.lanes[0].proposals[0].running, true);
+  assert.equal(withScheduler.lanes[0].proposals[0].held, false);
 });
 
 test("leave digest shows project spend with live caps, promises or no cap", async t => {
@@ -68,7 +80,7 @@ test("leave digest shows project spend with live caps, promises or no cap", asyn
   const shared = await get();
   assert.deepEqual(shared.spendCap, { maxUsd: 100 });
   assert.equal(shared.spendLabel, "Studio cap $100.00");
-  assert.equal(shared.recordedSpendLabel, "Project spent $12.50 · 1,350 tokens · Studio spent $20.00 · 1,350 tokens");
+  assert.equal(shared.recordedSpendLabel, "Project spent $12.50 · 1,350 tokens");
 
   await setStudioCaps({ projectSpendCapUsd: 75 }, opts);
   assert.deepEqual((await get()).spendCap, { maxUsd: 75 });
@@ -78,6 +90,8 @@ test("leave digest shows project spend with live caps, promises or no cap", asyn
   assert.deepEqual(project.spendCap, { maxUsd: 50, maxTokens: 2000 });
   assert.deepEqual(project.spend, { usd: 12.5, tokens: 1350, minutes: 0, units: 0 });
   assert.equal(project.spendLabel, "Cap $50.00 · 2,000 tokens");
+  const filtered = await fetch(base + "/__vibesquad/leave?project=studio", { headers: ownerHeaders() });
+  assert.equal((await filtered.json()).studioBudget, "Studio spent $20.00 · 1,350 tokens · Studio cap $100.00");
 });
 
 test("leave digest rejects non-owner reads before calling the runner", async t => {

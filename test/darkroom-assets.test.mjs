@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, statSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -117,9 +117,12 @@ test("scratch sources backfill by unit, sorted across roots, with scoped cache a
   utimesSync(put(join(scratch, "draft", "r1", "b.JPG")), 2, 2);
   utimesSync(put(join(repo, "shots", "c.mp4")), 3, 3);
   assert.deepEqual((await index()).items, []);
-  assert.equal((await index({ project: "other" })).counts.repoScratch, 1);
+  assert.equal((await index({ project: "other" })).counts.repoScratch, 0);
+  assert.equal((await index({ includeNoise: "1" })).counts.repoScratch, 1);
+  assert.deepEqual((await index()).items, []);
   resetDarkroomCache();
-  const { items, counts } = await index();
+  assert.equal((await index()).counts.repoScratch, 0);
+  const { items, counts } = await index({ includeNoise: "1" });
   assert.deepEqual(counts, { generated: 1, scratch: 1, repoScratch: 1 });
   assert.deepEqual(items.map(({ source, unit, ext }) => [source, unit, ext]), [
     ["repo-scratch", "shots", "mp4"], ["scratch", "draft", "jpg"], ["generated", undefined, "png"],
@@ -203,7 +206,7 @@ test("media streams preserve bytes, MIME, size, timestamp and SVG sandbox header
   const types = {
     PNG: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp",
     svg: "image/svg+xml", ico: "image/x-icon", bmp: "image/bmp", mp3: "audio/mpeg", wav: "audio/wav",
-    ogg: "audio/ogg", m4a: "audio/mp4", mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime",
+    ogg: "audio/ogg", m4a: "audio/mp4", flac: "audio/flac", aac: "audio/aac", mp4: "video/mp4", webm: "video/webm", mov: "video/quicktime",
   };
   for (const [ext, mime] of Object.entries(types)) {
     const file = "preview." + ext;
@@ -239,4 +242,147 @@ test("walk caps the combined index and reports truncation", async (t) => {
   assert.equal(result.truncated, true);
   assert.equal(result.items.length, 2000);
   assert.equal(result.counts.generated, 2000);
+});
+
+async function mutationFixture(t) {
+  const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+  const { ownerHeaders } = await import("./helpers/local-owner.mjs");
+  const cwd = mkdtempSync(join(temp, "project-"));
+  const project = cwd.split(/[/\\]/).at(-1);
+  const generated = join(temp, "generated", project);
+  const scratch = join(temp, "scratch", project);
+  const get = await serve(t, createVibesquadMiddleware(cwd));
+  const headers = ownerHeaders({ "content-type": "application/json" });
+  const post = (route, body, owner = true) => get(route, {
+    method: "POST", headers: owner ? headers : {}, body: JSON.stringify({ cwd, project, ...body }),
+  });
+  const index = async (extra) => {
+    const response = await get("generated?" + new URLSearchParams({ cwd, project, ...extra }), { headers });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  return { cwd, generated, scratch, post, index, get, headers };
+}
+
+const json = (file) => JSON.parse(readFileSync(file, "utf8"));
+const take = { source: "generated", path: "lane/unit/r1/a.png" };
+
+test("Darkroom writes require POST and owner proof", async (t) => {
+  const { post, get, headers } = await mutationFixture(t);
+  for (const route of ["pin", "status", "prune"]) {
+    assert.equal((await post(route, {}, false)).status, 403);
+    assert.equal((await get(route, { headers })).status, 405);
+    assert.equal((await get(route, { headers, method: "PUT" })).status, 405);
+  }
+});
+
+test("atomic generated edits preserve unknown fields, prune counts unique bytes and retains metadata", async (t) => {
+  const { generated, scratch, post, index } = await mutationFixture(t);
+  const target = put(join(generated, take.path));
+  const other = { source: "scratch", path: "shots-v2/b.mp4" };
+  const draft = put(join(scratch, other.path), "123");
+  const entry = { file: "./r1\\a.png", takeLabel: "Rain", layer: "sky", anchorRef: "a1", unknown: { x: 1 } };
+  const data = { future: true, entries: [{ file: "r1/a.png", old: true }, entry, { file: "gone.png", pruned: true }] };
+  const file = put(join(generated, "lane/unit/manifest.json"), JSON.stringify(data));
+  const initial = await index();
+  assert.equal(initial.counts.scratch, 0);
+  assert.equal(initial.items.find((item) => item.path === take.path).size, bytes.length);
+  assert.equal((await index({ includeNoise: "1" })).counts.scratch, 1);
+  for (const [action, fields] of [["pin", { pinned: true }], ["status", { verdict: "PASS" }], ["pin", { pinned: false }]]) {
+    const ino = statSync(file).ino;
+    assert.equal((await post(action, { ...take, ...fields })).status, 200);
+    assert.notEqual(statSync(file).ino, ino);
+    Object.assign(entry, fields);
+    assert.deepEqual(json(file), data);
+    if (fields.pinned === true) {
+      assert.equal((await post("prune", { items: [other, take] })).status, 400);
+      assert.ok(existsSync(target) && existsSync(draft));
+      assert.deepEqual(json(file), data);
+    }
+    const item = (await index()).items.find((item) => item.path === take.path);
+    for (const [key, value] of Object.entries(fields)) assert.equal(item[key], value);
+  }
+  const response = await post("prune", { items: [take, other, take] });
+  assert.deepEqual(await response.json(), { ok: true, prunedCount: 2, reclaimedBytes: bytes.length + 3 });
+  assert.equal(existsSync(target) || existsSync(draft), false);
+  entry.pruned = true;
+  assert.deepEqual(json(file), data);
+  const { items, counts } = await index({ includeNoise: "1" });
+  assert.deepEqual(counts, { generated: 2, scratch: 0, repoScratch: 0 });
+  assert.ok(items.every((item) => item.pruned && item.size === 0));
+  const item = items.find((item) => item.path === take.path);
+  assert.deepEqual([item.takeLabel, item.layer, item.anchorRef, item.verdict, item.pinned], ["Rain", "sky", "a1", "PASS", false]);
+  assert.deepEqual(await (await post("prune", { items: [take] })).json(), { ok: true, prunedCount: 0, reclaimedBytes: 0 });
+});
+
+test("project and scratch verdicts survive cache reset without editing the project", async (t) => {
+  const { generated, scratch, cwd, post, index } = await mutationFixture(t);
+  const path = "art/a.png";
+  const file = put(join(cwd, path));
+  put(join(scratch, path));
+  await index();
+  const state = join(generated, ".darkroom-state.json");
+  assert.equal((await post("status", { source: "project", path, verdict: "NEEDS_REVIEW" })).status, 200);
+  const ino = statSync(state).ino;
+  assert.equal((await post("status", { source: "scratch", path, verdict: "REJECTED" })).status, 200);
+  assert.notEqual(statSync(state).ino, ino);
+  resetDarkroomCache();
+  const { items, verdicts } = await index();
+  assert.deepEqual(verdicts, { "project:art/a.png": "NEEDS_REVIEW", "scratch:art/a.png": "REJECTED" });
+  assert.deepEqual(json(state), verdicts);
+  assert.equal(items[0].verdict, "REJECTED");
+  assert.deepEqual(readFileSync(file), bytes);
+  assert.equal(existsSync(join(cwd, ".darkroom-state.json")), false);
+});
+
+test("prune rejects the whole batch for unsafe paths, repositories, redirected roots and metadata", async (t) => {
+  const { generated, scratch, cwd, post } = await mutationFixture(t);
+  const outside = put(join(cwd, "git.png"));
+  put(join(scratch, "valid.png"));
+  const link = { source: "scratch", path: "valid.png" };
+  const image = put(join(generated, take.path));
+  put(join(scratch, "clone/.git"), "gitdir: elsewhere");
+  put(join(scratch, "clone/a.png"));
+  symlinkSync(outside, join(scratch, "link.png"));
+  symlinkSync(cwd, join(scratch, "alias"), "dir");
+  const metadata = put(join(cwd, "other.json"), '{"entries":[{"file":"r1/a.png"}]}');
+  symlinkSync(metadata, join(generated, "lane/unit/manifest.json"));
+  symlinkSync(metadata, join(generated, ".darkroom-state.json"));
+  for (const path of ["../git.png", "a/../git.png", "/abs.png", "d\\a.png", "alias/git.png", "link.png",
+    ".registry/a.png", "dir/.trash/a.png", ".git/x.png", "clone/a.png", "data.txt", "manifest.json",
+    ".darkroom-state.json", "manifest.json/a.png", ".darkroom-state.json/a.png", null, 1]) {
+    const response = await post("prune", { items: [link, { source: "scratch", path }] });
+    assert.ok([400, 403].includes(response.status), String(path));
+  }
+  for (const source of ["project", "repo-scratch", "__proto__"]) {
+    assert.equal((await post("prune", { items: [link, { source, path: "git.png" }] })).status, 400);
+  }
+  for (const [route, body] of [
+    ["pin", { ...link, pinned: true }], ["pin", { ...take, pinned: "yes" }], ["pin", { ...take, pinned: true }],
+    ["status", { ...take, verdict: "PASS" }], ["status", { ...link, verdict: "FAILED" }],
+    ["status", { source: "project", path: "git.png", verdict: "PASS" }],
+    ["prune", { items: [link, take] }], ["prune", { project: "../other", items: [link] }],
+    ["prune", { cwd: temp, items: [link] }],
+  ]) assert.ok([400, 403].includes((await post(route, body)).status), route);
+  renameSync(scratch, scratch + "-before");
+  symlinkSync(cwd, scratch, "dir");
+  assert.equal((await post("prune", { items: [{ source: "scratch", path: "git.png" }] })).status, 400);
+  assert.deepEqual(readFileSync(join(scratch + "-before", "valid.png")), bytes);
+  assert.deepEqual(readFileSync(outside), bytes);
+  assert.deepEqual(readFileSync(image), bytes);
+  assert.deepEqual(json(metadata), { entries: [{ file: "r1/a.png" }] });
+});
+
+test("a manifest too large to save after pruning leaves the entire batch intact", async (t) => {
+  const { generated, scratch, post } = await mutationFixture(t);
+  const target = put(join(generated, take.path));
+  const draft = put(join(scratch, "draft.png"));
+  const data = { entries: [{ file: "r1/a.png" }], padding: "" };
+  data.padding = "x".repeat(4 * 1024 * 1024 - JSON.stringify(data).length);
+  const manifest = put(join(generated, "lane/unit/manifest.json"), JSON.stringify(data));
+  const response = await post("prune", { items: [{ source: "scratch", path: "draft.png" }, take] });
+  assert.equal(response.status, 400);
+  assert.deepEqual(readFileSync(target), bytes);
+  assert.deepEqual(readFileSync(draft), bytes);
+  assert.equal(json(manifest).entries[0].pruned, undefined);
 });

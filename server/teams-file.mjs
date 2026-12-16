@@ -420,22 +420,7 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders }) {
     }),
     ...(folders !== undefined ? { folders } : {}),
   };
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  // Unique per write, so two PUTs in this process never share a temp file.
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${++teamsTmpSeq}`;
-  try {
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", "utf8");
-    // idea-234 (L4 parity with file-lock updateJsonFile): a holder reaped as stale must not rename its stale view over
-    // the newer writer's teams.json. Checked last, right before the rename; the catch below drops the temp file.
-    lock.assertOwned();
-    fs.renameSync(tmp, file);
-    // Drop the read cache now: an in-process write must never depend on the stat key (NTFS may reuse an ino) changing.
-    teamsConfigCache.delete(file);
-  } catch (e) {
-    fs.rmSync(tmp, { force: true });
-    throw e;
-  }
-  clearConfigWarning(file);
+  writeRegistryAtomic(lock, file, next);
   return {
     status: 200,
     file,
@@ -452,3 +437,55 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders }) {
   };
 }
 
+function writeRegistryAtomic(lock, file, next) {
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  // Unique per write, so two PUTs in this process never share a temp file.
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${++teamsTmpSeq}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", "utf8");
+    // idea-234 (L4 parity with file-lock updateJsonFile): a holder reaped as stale must not rename its stale view over
+    // the newer writer's teams.json. Checked last, right before the rename; the catch below drops the temp file.
+    lock.assertOwned();
+    fs.renameSync(tmp, file);
+    // Drop the read cache now: an in-process write must never depend on the stat key (NTFS may reuse an ino) changing.
+    teamsConfigCache.delete(file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+  clearConfigWarning(file);
+}
+
+// Keep the registry lock through the synchronous settings edit. Only seed a missing
+// autonomy, without normalizing any other registry field or replacing a newer hold.
+export function withKeepBuildingTeam(rootDir, teamId, enabled, prepareExemption) {
+  const file = resolveTeamsWritePath(rootDir);
+  return withFileLock(file, lock => {
+    const result = readJsonFileWithBom(resolveTeamsFilePath(rootDir), { rewriteBom: false });
+    if (!result.ok || !Array.isArray(result.data?.teams)) throw new Error("Unreadable teams registry");
+    const registry = result.data;
+    const matches = registry.teams.filter(t => lc(t?.id) === lc(teamId));
+    if (!matches.length) return { status: 404, body: { error: "Unknown Squad" } };
+    if (matches.length !== 1 || matches[0].id !== teamId) return { status: 409, body: { error: "Check the Squad id" } };
+    const team = matches[0];
+    const saveExemption = prepareExemption();
+    const seed = enabled && team.direction?.autonomy == null;
+    if (seed) {
+      if (team.direction != null && (typeof team.direction !== "object" || Array.isArray(team.direction))) {
+        throw new Error("Invalid direction");
+      }
+      const direction = { ...team.direction, autonomy: "build" };
+      validateDirection(direction);
+      const teams = registry.teams.map(t => t === team ? { ...team, direction } : t);
+      writeRegistryAtomic(lock, file, { ...registry, teams });
+    }
+    try {
+      lock.assertOwned();
+      saveExemption?.();
+      return { status: 200, body: { enabled }, changed: !!saveExemption };
+    } catch (error) {
+      if (seed) writeRegistryAtomic(lock, file, registry);
+      throw error;
+    }
+  });
+}

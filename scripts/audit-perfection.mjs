@@ -2,9 +2,9 @@
 // Perfection audit run (PLAN_PERFECTION_AUDIT A2). The run follows docs/lanes/perfection/AUDIT_BRIEF.md, which reads
 // docs/lanes/perfection/AUDIT_CHECKLIST.md.
 //   node scripts/audit-perfection.mjs [--since <ISO>] [--json]
-//       -> compact W1 scorecard (default window: last 24 hours).
+//       -> compact W1 scorecard (default window: last 24 hours) and preference candidates.
 //   node scripts/audit-perfection.mjs collect [--dir <runner/agents>] [--since <ISO>] [--repo <git dir>]
-//       -> JSON { findings: [...], w1: [...] } and a readable W1 section on stderr.
+//       -> JSON { findings: [...], w1: [...], prefs: [...] } and readable summaries on stderr.
 //   node scripts/audit-perfection.mjs file <findings.json|-> [--dry-run]
 //       -> files each finding as one inbox item (lane perfection, source "audit:perfection"), deduped against OPEN items and keys archived/rejected in the last 14 days.
 // A finding is { key, text, evidence, risky? }. `key` is the stable dedupe id; risky/owner-only ones also go to `vs log needs-you`.
@@ -12,14 +12,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { killTree } from '../runner/spawn.mjs';
 import { addInboxCards, readInboxCards, triageInboxCards, buildConciseTitle } from '../server/inbox.mjs';
 import { canonicalFamily, crossLineProviderOf, lineageOfModel, poolOfRun } from '../server/provider-registry.mjs';
 import { buildCatalog, probeModelLists } from '../server/providers-catalog.mjs';
 import { loadTierLadder, routeProviderFamily, stakesLadderPath } from '../server/stakes-ladder.mjs';
 import { migrateModelId } from '../server/model-ids.mjs';
 import { audit, loadRuns, relayBucket, handoffBucket, fixerBucket, fixOfferBucket, scriptableTurnsBucket, gitMerges } from './audit-owner-stamps.mjs';
-import { auditW1Scorecard } from './w1-scorecard.mjs';
+import { auditW1Scorecard, formatW1Decide, formatW1Desk, formatW1Duration, formatW1StallTexts } from './w1-scorecard.mjs';
 import { createHash } from 'node:crypto';
 
 const shortHash = (s) => createHash('sha1').update(String(s)).digest('hex').slice(0, 8);
@@ -249,15 +250,14 @@ async function w1Summary({ since }) {
     const { friction, attribution, agreement, squadLevel } = report;
     const { timeToFirstMeaningfulDecision: first, minutesToClearDecide: clear,
       authorizedProgressDuringAbsence: progress, genuineVsAvoidableNeedsYou: blockers,
-      outstandingQuestions, stallsByCause, deliveryTimeCostPerPlan: delivery,
+      outstandingQuestions, stallsByCause, topFormerOtherStallTexts, deliveryTimeCostPerPlan: delivery,
       exploreSpendPerUsefulDiscovery: explore, lostWorkDuplicateOpsRegressions: lost } = friction;
     const number = (value) => Number.isFinite(value) ? value.toFixed(2) : 'n/a';
     const percent = (share) => share == null ? 'n/a' : `${number(share * 100)}%`;
-    const minutes = (value) => value == null ? 'n/a' : `${value.toFixed(value > 0 && value < 0.01 ? 4 : 2)} min`;
     const dollars = (value) => value == null ? 'n/a' : `$${number(value)}`;
     const count = (value) => Number.isFinite(value) ? value : 'n/a';
     const stalls = Object.entries(stallsByCause).filter(([, n]) => n > 0)
-      .sort((a, b) => b[1] - a[1]).slice(0, 3).map(([cause, n]) => `${cause} ${n}`);
+      .sort((a, b) => b[1] - a[1]).map(([cause, n]) => `${cause} ${n}`);
     const rescues = report.rescuesIncludingSquadLevel;
     const steering = report.steeringPerAcceptedPlan;
     const haiku = agreement.total;
@@ -266,12 +266,52 @@ async function w1Summary({ since }) {
       `Cohort ${report.startingCohort} | Done PASS ${report.donePassCount} (${percent(report.donePassShare)}) | Pushed ${report.pushedCount} (${percent(report.pushedShare)}) | Unfinished ${report.unfinished.length}`,
       `Rescues/plan ${number(rescues.mean)} (total ${rescues.total}, incl. squad ${squadLevel.rescues}) | Steering/plan ${number(steering.mean)} (${steering.total})`,
       `Attributed ${attribution.attributed}/${attribution.total} | Haiku-labeled ${haiku}/${attribution.total} (${percent(attribution.total ? haiku / attribution.total : null)}) | Reopened ${report.reopenedJudgments.total} | 8k guard ${number(report.briefGuard.perDay)}/day`,
-      `Return->decision ${minutes(first.medianMs == null ? null : first.medianMs / 60_000)} | Clear Decide ${minutes(clear.medianMinutes)} | Absence progress: ${progress.donePass} done, ${progress.hubPushes} pushes`,
-      `Needs-you: ${blockers.genuine} genuine / ${blockers.avoidable} avoidable (open ${outstandingQuestions.count}) | Stalls top: ${stalls.join(', ') || 'none'}`,
+      `Return->decision ${formatW1Duration(first.medianMs)} | Clear Decide ${formatW1Decide(clear)} | Absence progress: ${progress.donePass} done, ${progress.hubPushes} pushes`,
+      `Needs-you: ${blockers.genuine} genuine / ${blockers.avoidable} avoidable | Open Desk questions: ${formatW1Desk(outstandingQuestions)}`,
+      ...formatW1StallTexts(topFormerOtherStallTexts),
+      `Stalls by cause: ${stalls.join(', ') || 'none'}`,
       `Delivery med ${dollars(delivery.cost.medianUsd)} (mean ${dollars(delivery.cost.meanUsd)}) | Explore ${dollars(explore.usdPerGo)}/GO | Dup ${count(lost.duplicateDispatches)} / Fix-after-merge ${count(lost.fixAfterMerge)} | Actual $: unset`,
     ];
   } catch {
     return [header, 'W1 data unavailable'];
+  }
+}
+
+const trustAudit = fileURLToPath(new URL('./audit-trust.mjs', import.meta.url));
+const PREFS_TIMEOUT_MS = 90_000;
+
+export async function preferenceSummary({ script = trustAudit, timeoutMs = PREFS_TIMEOUT_MS } = {}) {
+  let timer;
+  let timedOut = false;
+  try {
+    const report = await new Promise((resolve, reject) => {
+      // Leave the root in our process group so POSIX killTree walks descendants,
+      // including Haiku, which the runner starts in its own group.
+      const child = spawn(process.execPath, [script, '--prefs', '--json'], {
+        stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+      });
+      let output = '';
+      child.stdout.setEncoding('utf8').on('data', (chunk) => { output += chunk; });
+      child.once('error', reject);
+      child.once('close', (code) => resolve(code === 0 ? output : null));
+      timer = setTimeout(() => {
+        timedOut = true;
+        killTree(child, { posix: { signal: 'SIGKILL' } });
+      }, timeoutMs);
+    });
+    if (timedOut) return [`Prefs: unavailable (timed out after ${timeoutMs / 1000}s)`];
+    const { evidence, reviewed, candidates } = JSON.parse(report);
+    const events = evidence.length;
+    const count = candidates.length;
+    const unavailable = reviewed.some(({ reason }) => reason === 'Haiku clarification judgment unavailable.');
+    return [
+      `Prefs: ${count} ${count === 1 ? 'candidate' : 'candidates'} (${events} ${events === 1 ? 'event' : 'events'})${unavailable ? ' — Haiku unavailable' : ''}`,
+      ...candidates.map(({ title, rule, evidenceCount }) => `  ${title} (${evidenceCount} events) — ${rule}`),
+    ];
+  } catch {
+    return ['Prefs: unavailable (preference audit failed)'];
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -305,11 +345,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       ...(await newModelFindings({})),
     ];
     const w1 = await w1Summary({ since });
-    if (!args.json) console.error(w1.join('\n'));
-    console.log(JSON.stringify({ findings, w1 }, null, 2));
+    const prefs = await preferenceSummary();
+    if (!args.json) console.error([...w1, ...prefs].join('\n'));
+    console.log(JSON.stringify({ findings, w1, prefs }, null, 2));
   } else if (verb === undefined) {
     const w1 = await w1Summary({ since });
-    console.log(args.json ? JSON.stringify({ w1 }, null, 2) : w1.join('\n'));
+    const prefs = await preferenceSummary();
+    console.log(args.json ? JSON.stringify({ w1, prefs }, null, 2) : [...w1, ...prefs].join('\n'));
   } else if (verb === 'file') {
     const src = args._[1];
     if (!src) { console.error('usage: audit-perfection.mjs file <findings.json|-> [--dry-run]'); process.exit(2); }

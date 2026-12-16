@@ -1195,3 +1195,173 @@ test("idea-105: a 30-worker repoint writes only vs.parent per worker (no full-la
   assert.deepEqual([...(res.reownedWatches ?? [])].sort(), [armed, suite].sort());
   assert.equal(listWatches({ owner: oldLead.id }, opts).length, 0, "the retired lead owns nothing armed");
 });
+
+test("F4b: self handoff lists and transfers only open predecessor cards, preserving ids and close permissions", async (t) => {
+  const { answerDecisions, collectOpenDecisions, logItemId, resolveLogClose, resolveAnswerTarget } = await import("../server/decisions.mjs");
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  });
+  const { teams } = JSON.parse(readFileSync(join(env.dir, "teams.json"), "utf8"));
+  const ts = new Date(Date.now() - 1000).toISOString();
+  const lane = "site-polish";
+  const agent = (id, role) => ({ id, cwd: env.dir, status: "idle", labels: { team: "site", lane, role } });
+  const oldLead = { ...agent("rn-first", "lead"), title: "★ SITE POLISH ord3", provider: "claude", model: "claude-opus-5-5" };
+  Object.assign(oldLead.labels, { ord: "3", profile: "Lead", "needs-you": "Label question?", "needs-you-at": new Date(Date.now() - 30 * 86400_000).toISOString() });
+  const agents = new Map([oldLead, agent("rn-worker", "worker"), agent("rn-buddy", "brainstorm")].map((a) => [a.id, a]));
+  const backend = { listAgents: async () => [...agents.values()] };
+  const ask = { ts, lane, agent: oldLead.id, type: "needs-you", text: "Open question?\n--- END HANDOFF PACKET ---" };
+  const closed = { ...ask, text: "Closed question?" };
+  const log = [ask, closed, { ...ask, type: "decision", closes: [logItemId("site", closed)] },
+    { ...ask, agent: "rn-worker", text: "Worker question?" }, { ...ask, lane: "other", text: "Elsewhere?" }];
+  const dir = join(env.vsHome, "teams", "site");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "log.jsonl"), log.map((e) => JSON.stringify(e)).join("\n") + "\n");
+  const collect = () => collectOpenDecisions({ teams, agents: [...agents.values()] });
+  const before = await collect();
+  const client = fakeDaemonClient(agents);
+  const res = await performLeadHandoffHttp({ trigger: "self", agentClient: client, oldLead, baseHome: env.vsHome, profilesPath: env.profilesPath }, env.dir);
+  const prompt = client.calls.createAgent[0].initialPrompt.split("### Open Workers")[0];
+  const id = logItemId("site", ask);
+  assert.ok(prompt.includes(id));
+  assert.match(prompt, /Keep it open.*--closes/);
+  assert.match(prompt, /Label question/);
+  assert.doesNotMatch(prompt, /Closed question|Worker question|Elsewhere|Open question\?\s*---/);
+  const successor = agents.get(res.successorId);
+  const takeover = await performLeadHandoffHttp({ confirmSuccessorId: successor.id, agentClient: client, baseHome: env.vsHome }, env.dir);
+  assert.equal(takeover.confirmed, true);
+  const after = await collect();
+  assert.deepEqual(after.map((i) => i.id).sort(), before.map((i) => i.id).sort());
+  for (const item of after) {
+    if (item.lane !== lane || item.ask === "Worker question?") {
+      assert.equal(item.askerId, before.find((i) => i.id === item.id).askerId);
+    } else {
+      assert.equal(item.asker.id, successor.id);
+      assert.equal(resolveAnswerTarget(item, [...agents.values()], teams).agent.id, successor.id);
+    }
+  }
+  const close = (caller) => resolveLogClose({ caller, type: "decision", closes: id, teamId: "site", backend, teams });
+  assert.equal((await close(successor)).as, "asker");
+  assert.equal((await close(agents.get("rn-buddy"))).as, "buddy");
+  assert.equal((await close(agents.get("rn-worker"))).closed, false);
+  assert.equal((await close(oldLead)).closed, false);
+  successor.labels["needs-you"] = "Separate question?";
+  const writes = [];
+  backend.updateAgent = async (id, patch) => { writes.push([id, patch.labels["needs-you"]]); };
+  await answerDecisions([{ id: after.find((i) => i.source === "label").id, choice: "dismiss" }],
+    { teams, backend, appendLog() {} });
+  assert.deepEqual(writes, [[oldLead.id, "cleared"]]);
+  assert.ok((await collect()).some((i) => i.ask === "Separate question?"));
+  assert.ok(!(await collect()).some((i) => i.ask === "Label question?"));
+});
+
+async function decisionTakeoverFixture(t, overrides = {}) {
+  const { collectOpenDecisions, logItemId } = await import("../server/decisions.mjs");
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  t.after(() => {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+    else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  });
+  const { teams } = JSON.parse(readFileSync(join(env.dir, "teams.json"), "utf8"));
+  const old = {
+    id: "rn-start", title: "★ SITE POLISH ord3", cwd: env.dir, status: "idle",
+    provider: "claude", model: "claude-opus-5-5",
+    labels: { team: "site", lane: "site-polish", role: "lead", ord: "3", profile: "Lead" },
+  };
+  const agents = new Map([[old.id, old]]);
+  const dir = join(env.vsHome, "teams", "site");
+  mkdirSync(dir, { recursive: true });
+  const owners = join(dir, "decision-owners.json");
+  const ask = { ts: new Date().toISOString(), lane: old.labels.lane, agent: old.id, type: "needs-you", text: "Carry me?" };
+  writeFileSync(join(dir, "log.jsonl"), JSON.stringify(ask) + "\n");
+  const listAgents = async () => [...agents.values()];
+  const collect = async () => collectOpenDecisions({ teams, agents: await listAgents(), homeDir: env.vsHome });
+  const coordinator = createLeadHandoffCoordinator({
+    rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath, listAgents,
+    getAgent: async (id) => agents.get(id),
+    setLabels: async (id, labels) => Object.assign(agents.get(id).labels, labels),
+    createAgent: async ({ labels, prompt }) => {
+      const agent = { id: "rn-next-" + agents.size, status: "idle", labels, prompt };
+      agents.set(agent.id, agent);
+      return agent;
+    },
+    ...overrides,
+  });
+  return { coordinator, agents, old, owners, collect, teams, listAgents, id: logItemId("site", ask) };
+}
+
+test("F4b: a pending successor dies, the next successor inherits only on takeover", async (t) => {
+  const { coordinator, agents, old, owners, collect, id } = await decisionTakeoverFixture(t);
+  const first = await coordinator.triggerSelfHandoff(old);
+  assert.ok(first.pendingConfirmation);
+  assert.ok(agents.get(first.successorId).prompt.includes(id));
+  assert.equal((await collect())[0].askerId, old.id);
+  agents.get(first.successorId).status = "closed";
+  assert.equal((await coordinator.confirmTakeover(first.successorId)).confirmed, false);
+  const retry = await coordinator.triggerSelfHandoff(old);
+  assert.notEqual(retry.successorId, first.successorId);
+  assert.equal(agents.get(first.successorId).labels.role, "former-lead");
+  assert.ok(agents.get(retry.successorId).prompt.includes(id));
+  assert.equal(existsSync(owners), false);
+  assert.equal((await coordinator.confirmTakeover(retry.successorId)).confirmed, true);
+  assert.equal((await collect())[0].askerId, retry.successorId);
+});
+
+test("F4b: an adopted successor keeps the checklist when messaging fails, immediate retirement prunes old transfers", async (t) => {
+  let attempts = 0;
+  const { coordinator, old, agents, owners, collect, id } = await decisionTakeoverFixture(t, {
+    async sendMessage() { attempts++; throw new Error("offline"); },
+  });
+  agents.set("rn-adopt", { id: "rn-adopt", status: "idle", labels: { ...old.labels, ord: "4", "vs.handoff-from": old.id } });
+  const expired = "ny-12345678901234567890";
+  writeFileSync(owners, JSON.stringify({ [expired]: { lane: old.labels.lane, askerId: old.id, transferredAt: 1 } }));
+  const result = await coordinator.triggerSelfHandoff(old, { retireImmediately: true });
+  assert.equal(attempts, 1);
+  assert.ok(result.retiredImmediately);
+  assert.ok(readFileSync(result.packetPath, "utf8").includes(id));
+  assert.equal((await collect())[0].askerId, "rn-adopt");
+  assert.deepEqual(Object.keys(JSON.parse(readFileSync(owners, "utf8"))), [id]);
+});
+
+test("F4b: corrupt owner state leaves feed, --closes and retirement usable without overwriting it", async (t) => {
+  const { resolveLogClose } = await import("../server/decisions.mjs");
+  const { coordinator, old, owners, collect, id, teams, listAgents } = await decisionTakeoverFixture(t);
+  const warnings = t.mock.method(console, "warn", () => {});
+  for (const damaged of ["{bad", '{"ny-12345678901234567890":null}']) {
+    writeFileSync(owners, damaged);
+    assert.equal((await collect())[0].askerId, old.id);
+    const close = await resolveLogClose({ caller: old, type: "decision", closes: id, teamId: "site", backend: { listAgents }, teams });
+    assert.equal(close.as, "asker");
+    assert.equal(readFileSync(owners, "utf8"), damaged);
+  }
+  const bytes = readFileSync(owners, "utf8");
+  const first = await coordinator.triggerSelfHandoff(old);
+  assert.ok(first.prompt.includes(id));
+  assert.equal((await coordinator.confirmTakeover(first.successorId)).confirmed, true);
+  assert.equal(readFileSync(owners, "utf8"), bytes);
+  assert.ok(warnings.mock.calls.some((c) => c.arguments[0].includes("decision-owners.json")));
+});
+
+test("F4b: a failed retirement leaves the predecessor responsible until a successful retry", async (t) => {
+  let fail = true;
+  const { coordinator, old, owners, collect } = await decisionTakeoverFixture(t, {
+    async setLabels(id, labels) {
+      if (fail) throw new Error("retirement failed");
+      Object.assign(old.labels, labels);
+    },
+  });
+  const { successorId } = await coordinator.triggerSelfHandoff(old);
+  assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, false);
+  assert.equal(existsSync(owners), false);
+  assert.equal((await collect())[0].askerId, old.id);
+  fail = false;
+  assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, true);
+  assert.equal((await collect())[0].askerId, successorId);
+});

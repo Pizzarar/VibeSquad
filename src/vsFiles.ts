@@ -37,8 +37,8 @@ export async function vsListDirectory(cwd: string, path: string): Promise<{ entr
   return { entries: j.entries ?? [] };
 }
 
-export async function vsReadFile(cwd: string, path: string, maxBytes?: number): Promise<VsRead> {
-  const r = await call("read", cwd, path, maxBytes ? `&max=${maxBytes}` : "");
+export async function vsReadFile(cwd: string, path: string, maxBytes?: number, signal?: AbortSignal): Promise<VsRead> {
+  const r = await call("read", cwd, path, maxBytes ? `&max=${maxBytes}` : "", signal);
   const bytes = new Uint8Array(await r.arrayBuffer());
   return {
     bytes,
@@ -113,8 +113,9 @@ export function vsWatchFile(cwd: string, path: string, onChange: () => void): ()
   return () => ac.abort();
 }
 
-export async function vsListProjectMedia(project: string, signal: AbortSignal): Promise<{ cwd: string; files: string[]; truncated: boolean }> {
-  const query = new URLSearchParams({ project, media: "1" });
+export async function vsListProjectMedia(project: string, signal: AbortSignal, includeNoise = false): Promise<{ cwd: string; files: string[]; truncated: boolean; modifiedAt?: Record<string, string> }> {
+  const query = new URLSearchParams({ project, media: "1", timestamps: "1" });
+  if (includeNoise) query.set("includeNoise", "1");
   const response = await fetch(`/__vibesquad/files?${query}`, { signal });
   const message = "Could not load project media.";
   const contentType = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();

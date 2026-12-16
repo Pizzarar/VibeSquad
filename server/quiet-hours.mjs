@@ -15,7 +15,7 @@
 // off with a logged warning instead of refusing every spawn.
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { readJsonFileWithBom } from "./user-settings.mjs";
+import { readJsonFileWithBom, writeSettingsAtomic } from "./user-settings.mjs";
 
 export const QUIET_HOURS_DEFAULTS = Object.freeze({
   enabled: true,
@@ -156,4 +156,22 @@ export function quietHoursRefusal({ squad = "", exempt = false, nowMs = Date.now
 /** Tests: forget which warnings were already logged. */
 export function resetQuietHoursWarnings() {
   warned.clear();
+}
+
+// Synchronous read-modify-rename under the toggle's registry lock. Preserve even
+// the spelling and ordering of unrelated entries in the owner's raw settings.
+export function prepareQuietHoursExemption(teamId, enabled, { file = settingsFile() } = {}) {
+  if (typeof teamId !== "string" || !/^[a-z0-9_-]+$/i.test(teamId) || typeof enabled !== "boolean") {
+    throw new Error("Invalid exemption");
+  }
+  const { ok, data } = readJsonFileWithBom(file, { fallback: {}, rewriteBom: false });
+  if (!ok || !isObj(data) || (data.runner !== undefined && !isObj(data.runner))) throw new Error("Invalid settings");
+  const raw = data.runner?.quietHours;
+  const { config, error } = normalizeQuietHours(raw);
+  if (error) throw new Error(error);
+  const id = teamId.toLowerCase();
+  if (config.exemptSquads.includes(id) === enabled) return null;
+  const existing = raw?.exemptSquads ?? QUIET_HOURS_DEFAULTS.exemptSquads;
+  const exemptSquads = enabled ? [...existing, id] : existing.filter(s => s.trim().toLowerCase() !== id);
+  return () => writeSettingsAtomic(file, { ...data, runner: { ...data.runner, quietHours: { ...raw, exemptSquads } } });
 }

@@ -3,6 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { withFileLockSync } from "./file-lock.mjs";
 import { linkNodeModules, runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "./restart-coord.mjs";
@@ -620,7 +621,7 @@ export function pruneStaleTipWorktrees(repoRoot, cacheBase, git = defaultGit, { 
 export function runSync({
   repoRoot = rootDir, env = process.env, force = false, noBuild = false, dryRun = false, lockTimeoutMs = 5000,
   git = defaultGit, build = viteBuild, log = (line) => console.log(line), now = Date.now, ignoreDrain = false, logVs = null,
-  tip = null, ancestors = [],
+  tip = null, ancestors = [], ensureDeps = ensureMainNodeModules,
 } = {}) {
   let head = null;
   try { head = git(repoRoot, "rev-parse", "HEAD"); } catch {}
@@ -729,6 +730,15 @@ export function runSync({
       return { synced: false, dryRun: true, live, dist, pending };
     }
 
+    if (target) {
+      try {
+        const result = ensureDeps({ repoRoot, commit: target, env, logger: log });
+        if (result?.error) throw new Error(result.error);
+      } catch (err) {
+        return refuse(`dependency sync failed for ${short(target)}: ${firstLine(err)}`);
+      }
+    }
+
     if (tipSha) {
       const cacheBase = cacheWorktreesDir(env);
       mkdirSync(cacheBase, { recursive: true });
@@ -744,14 +754,10 @@ export function runSync({
       try {
         linkNodeModules(repoRoot, wtDir);
         const warnings = [];
-        // L2: warn loudly if the tip's package-lock.json differs from the main checkout whose node_modules we linked.
-        const hashLock = (dir) => {
-          try { return createHash("sha256").update(readFileSync(join(dir, "package-lock.json"))).digest("hex"); } catch { return null; }
-        };
-        const tipLock = hashLock(wtDir);
-        const mainLock = hashLock(repoRoot);
-        if (tipLock !== mainLock) {
-          const warnMsg = `package-lock.json at tip ${short(tipSha)} (${tipLock ? tipLock.slice(0, 12) : "missing"}) differs from main checkout (${mainLock ? mainLock.slice(0, 12) : "missing"}); temp worktree uses main checkout node_modules`;
+        // L2: another worktree can sync a different lock after we release the dependency lock.
+        const tipLock = join(wtDir, "package-lock.json");
+        if (existsSync(tipLock) && !installedLockMatches({ repoRoot, lockfileText: readFileSync(tipLock, "utf8") })) {
+          const warnMsg = `package-lock.json at tip ${short(tipSha)} differs from installed shared node_modules`;
           warnings.push(warnMsg);
           log(`[sync-runtime] WARNING: ${warnMsg}`);
         }
@@ -821,8 +827,8 @@ export function runSync({
   }
   let entered = false;
   try {
-    // staleMs outlasts a vite build; a dead holder is still taken over at once (pid liveness).
-    return withFileLockSync(join(runtimeDir, "sync"), () => { entered = true; return body(); }, { timeoutMs: lockTimeoutMs, staleMs: 20 * 60_000 });
+    // Never reap a live holder during a dependency lock wait, npm ci or vite build.
+    return withFileLockSync(join(runtimeDir, "sync"), () => { entered = true; return body(); }, { timeoutMs: lockTimeoutMs, staleMs: Infinity });
   } catch (err) {
     if (entered) throw err;
     return refuse(`another sync holds the runtime lock (${firstLine(err)})`);
