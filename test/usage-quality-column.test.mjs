@@ -95,6 +95,8 @@ test("usa-64: UI places usage-saving-quality next to usage-saving-routing and re
   const contextIdx = wf.indexOf('data-testid="usage-saving-context"');
   assert.ok(routingIdx >= 0 && qualityIdx > routingIdx && qualityIdx < contextIdx, "quality card sits right next to routing savings card");
 
+  assert.match(wf.slice(routingIdx, qualityIdx), /API-equivalent vs all-Opus \{usdText\(data\.savings\.soloOpusBaselineUsd\)\}/);
+
   const tblIdx = wf.indexOf('data-testid="usage-quality-by-model"');
   assert.ok(tblIdx > qualityIdx, "per-model quality table renders in workflows section");
   const tbl = wf.slice(tblIdx, wf.indexOf("</table>", tblIdx));
