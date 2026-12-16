@@ -55,6 +55,7 @@ for (const theme of ["dark", "light"]) {
       await page.reload();
       await chip.waitFor();
       await page.getByTestId("boring-tab-inbox").click();
+      await chip.waitFor();
       await page.getByRole("button", { name: "Defer", exact: true }).click();
       await card.waitFor();
       assert.ok(readInboxCards(home)[0].parkedAt);
@@ -65,6 +66,7 @@ for (const theme of ["dark", "light"]) {
       await page.reload();
       await card.waitFor();
       await chip.waitFor();
+      await page.getByTestId("boring-tab-overview").click();
       await trigger.click();
       await menu.waitFor();
       if (process.env.DIRECTION_SHOTS) {
@@ -76,6 +78,7 @@ for (const theme of ["dark", "light"]) {
       await menu.getByLabel("Items").fill("idea-12, decision:34\nplan:docs/PLAN.md");
       await menu.getByRole("button", { name: "Freeze release scope" }).click();
       await menu.getByText(/Release scope frozen · 0.4.1/).waitFor();
+      await chip.getByText("Frozen 0.4.1 · Polish stopped", { exact: true }).waitFor();
       assert.deepEqual(readTeamsConfig(home).teams[0].direction.releaseFreeze.items, ["idea-12", "decision:34", "plan:docs/PLAN.md"]);
       await menu.getByRole("button", { name: "Unfreeze" }).click();
       await menu.getByLabel("Commit").waitFor();

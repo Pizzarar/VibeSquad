@@ -1546,6 +1546,117 @@ html[data-vibe="boring"] .boring-composer-send .boring-composer-send-btn { backg
 html[data-vibe="boring"][data-theme="light"] .boring-composer-bar .boring-composer-send .btn.composer-interrupt-btn:not(:disabled) { color: #ffffff; }
 html[data-vibe="boring"] .boring-composer-send .boring-composer-send-btn:disabled { background: #475569; border-color: #475569; color: #ffffff; opacity: 0.85; }
 
+/* H1: station navigation spans the retained project tree and workspace. */
+html[data-vibe="boring"] .boring-app {
+  display: grid;
+  container: boring-shell / inline-size;
+  grid-template: auto minmax(0, 1fr) / auto minmax(0, 1fr);
+}
+html[data-vibe="boring"] .boring-app > .boring-sidebar { grid-area: 2 / 1; }
+html[data-vibe="boring"] .boring-app > .boring-main { grid-area: 2 / 2; }
+
+/* Project stations and feature lanes. */
+html[data-vibe="boring"] .boring-project-desk,
+html[data-vibe="boring"] .boring-project-lane-strip { display: grid; gap: 12px; }
+html[data-vibe="boring"] .boring-project-desk {
+  padding: 12px;
+  gap: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  background: radial-gradient(ellipse at 70% 0%, color-mix(in srgb, var(--living-warm) 12%, transparent), transparent 72%), var(--surface-1);
+}
+html[data-vibe="boring"] .boring-project-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+html[data-vibe="boring"] .boring-project-heading h2,
+html[data-vibe="boring"] .boring-project-lane-strip h2 { margin: 0; color: var(--text-1); font-size: 1.15rem; }
+html[data-vibe="boring"] .boring-project-trinity-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+html[data-vibe="boring"] .boring-project-station {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  gap: 4px;
+  padding: 4px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-0);
+}
+html[data-vibe="boring"] .boring-project-station .boring-mate {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  flex: 1;
+  align-self: stretch;
+  column-gap: 8px;
+  padding: 4px 6px;
+  background: transparent;
+  text-align: start;
+}
+html[data-vibe="boring"] .boring-project-station .boring-mate:hover { background: var(--surface-3); }
+html[data-vibe="boring"] .boring-project-station .boring-mate-av {
+  grid-area: 1 / 1 / span 2;
+  width: 32px;
+  height: 32px;
+  border-radius: 50%;
+  outline: 1px solid var(--border-strong);
+}
+html[data-vibe="boring"] .boring-project-station .boring-bust-img { width: 100%; height: auto; }
+html[data-vibe="boring"] .boring-project-station .boring-mate.idle .boring-mate-av { filter: none; }
+html[data-vibe="boring"] .boring-project-station .boring-mate.run .boring-mate-av { outline: 2px solid var(--st-run); }
+html[data-vibe="boring"] .boring-project-station .boring-mate-name { grid-area: 1 / 2; margin: 0; font-size: var(--t-body); }
+html[data-vibe="boring"] .boring-project-station .boring-mate-cap { grid-area: 2 / 2; color: var(--text-1); }
+html[data-vibe="boring"] .boring-project-station .boring-mate > .boring-badge { position: static; grid-area: 1 / 3 / span 2; }
+html[data-vibe="boring"] .boring-project-thinking { display: flex; }
+html[data-vibe="boring"] .boring-project-desk-attention { display: flex; align-items: center; gap: 6px; margin-bottom: 4px; color: var(--text-1); }
+html[data-vibe="boring"] .boring-project-desk .boring-worker-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2px 8px; }
+html[data-vibe="boring"] .boring-project-desk .boring-worker-fold { grid-column: 1 / -1; justify-self: start; }
+html[data-vibe="boring"] .boring-dashboard-wrap:has(.boring-project-desk) { padding-block: 20px; gap: 16px; }
+html[data-vibe="boring"] .boring-dashboard-wrap:has(.boring-project-desk) .boring-overview-bar { margin-bottom: 0; }
+html[data-vibe="boring"] .promise-sheet textarea {
+  min-height: 84px;
+  resize: vertical;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface-0);
+  color: var(--text-1);
+  font: inherit;
+}
+html[data-vibe="boring"] .boring-project-apply {
+  min-height: 32px;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-1);
+  color: var(--text-1);
+  font: inherit;
+  cursor: pointer;
+}
+html[data-vibe="boring"] .boring-project-apply:hover { background: var(--surface-3); }
+html[data-vibe="boring"] .boring-project-lane {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-1);
+}
+html[data-vibe="boring"] .boring-project-lane.attn { border-inline-start: 3px solid var(--st-attn); }
+html[data-vibe="boring"] .boring-project-lane-head,
+html[data-vibe="boring"] .boring-project-lane-roles { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+html[data-vibe="boring"] .boring-project-lane-head > .boring-lane-cell { flex: 1 1 220px; flex-wrap: wrap; }
+html[data-vibe="boring"] .boring-project-lane .boring-lane-cell { height: auto; min-height: 34px; }
+html[data-vibe="boring"] .boring-project-lane-roles .boring-lane-cell { width: auto; }
+html[data-vibe="boring"] .boring-project-lane .boring-lane-event { margin: 0 8px; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .boring-project-lane .boring-worker-list,
+html[data-vibe="boring"] .boring-project-desk .boring-worker-list { margin: 0; }
+html[data-vibe="boring"] .boring-project-lane .boring-worker-fold { color: var(--text-2); }
+
+/* Project Desk layout on narrow screens. */
+@media (max-width: 720px) { html[data-vibe="boring"] .boring-app:has(.boring-project-desk) { grid-template: auto minmax(0, 1fr) minmax(0, 22vh) / minmax(0, 1fr); } html[data-vibe="boring"] .boring-app:has(.boring-project-desk) > .boring-main { grid-area: 2 / 1; } html[data-vibe="boring"] .boring-app:has(.boring-project-desk) > .boring-sidebar { grid-area: 3 / 1; width: 100%; border: 0; border-top: 1px solid var(--border); } html[data-vibe="boring"] .boring-dashboard-wrap:has(.boring-project-desk) { padding: 12px; gap: 12px; } html[data-vibe="boring"] .boring-project-trinity-grid { gap: 5px; } html[data-vibe="boring"] .boring-project-station { padding: 3px; } }
+
 /* ---- B17 deadspace: fluid chat column (vars above) + inline split picker + enriched empty-lane card. ---- */
 html[data-vibe="boring"] .boring-split-empty { margin: 0; max-width: none; width: 100%; height: 100%; min-height: 0; padding: 20px 24px; box-sizing: border-box; text-align: left; align-items: stretch; justify-content: flex-start; gap: 14px; overflow: auto; background: var(--surface-0); color: var(--text-1); }
 html[data-vibe="boring"] .boring-pp-head { flex: 0 0 auto; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
@@ -1768,13 +1879,6 @@ html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topba
 }
 
 /* H1: station navigation spans the retained project tree and workspace. */
-html[data-vibe="boring"] .boring-app {
-  display: grid;
-  container: boring-shell / inline-size;
-  grid-template: auto minmax(0, 1fr) / auto minmax(0, 1fr);
-}
-html[data-vibe="boring"] .boring-app > .boring-sidebar { grid-area: 2 / 1; }
-html[data-vibe="boring"] .boring-app > .boring-main { grid-area: 2 / 2; }
 /* Reclaim the old outer inset while keeping Usage's rows and typography intact. */
 html[data-vibe="boring"] .boring-usage-wrap { --wrap-pt: 6px; padding-block: var(--wrap-pt); }
 html[data-vibe="boring"] .boring-station-bar {

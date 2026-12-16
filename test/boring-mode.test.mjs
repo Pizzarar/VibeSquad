@@ -170,6 +170,9 @@ writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.strin
   + transformSync("BoringStationBar.tsx", stationSource, { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
+stub("ContextChip.mjs", "export function ContextChip() { return null; }");
+stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");
+stub("ApplyToPromiseSheet.mjs", "export function applyFromConversation() {}");
 const adeCode = transformSync("BoringAde.tsx", ade, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
@@ -411,9 +414,9 @@ test("Usage & Workflows and Project Overview swap the main pane", () => {
   byId(t, "boring-project-header-vs").props.onClick();
   t = render(props(view));
   assert.ok(byId(t, "boring-project-view"));
-  assert.ok(byId(t, "boring-lane-table"));
-  for (const id of ["_desk", "_bugs", "ade", "per"]) assert.ok(byId(t, `boring-lane-row-${id}`), id);
-  for (const gone of ["_overlord", "_riffbot"]) assert.equal(byId(t, `boring-lane-row-${gone}`), null, `${gone} merged into the single Desk row`);
+  assert.ok(byId(t, "boring-lane-strip"));
+  for (const id of ["ade", "per"]) assert.ok(byId(t, `boring-lane-row-${id}`), id);
+  for (const id of ["overlord", "riffbot", "bugs"]) assert.ok(byId(t, `boring-project-core-${id}`), id);
   assert.equal(byId(t, "boring-card-grid"), null);
   assert.equal(byId(t, "boring-lane-map"), null);
   // Default tab renders neither IdeaInbox nor TeamFeed.
@@ -435,7 +438,7 @@ test("D2 S9: lane table rows are urgency-sorted (needs you first) and cells open
   const view = squad();
   const t = gotoOverview(view);
   const rows = walk(t, (n) => /^boring-lane-row-/.test(String(n.props?.["data-testid"] ?? ""))).map((n) => n.props["data-testid"]);
-  assert.deepEqual(rows.slice(0, 3), ["boring-lane-row-_desk", "boring-lane-row-_bugs", "boring-lane-row-ade"]); // R2 fix2 N2: tree order
+  assert.deepEqual(rows, ["boring-lane-row-ade", "boring-lane-row-per"]);
   const row = byId(t, "boring-lane-row-ade");
   assert.match(JSON.stringify(row.props.className), /attn/);
   assert.match(JSON.stringify(row.props.children), /Needs you/);
@@ -589,7 +592,7 @@ test("B4: Normal/Psycho labels, first-launch picker wiring and B2r2 CSS", () => 
   assert.match(css, /--t-body: 15px; --lh-body: 24px/);
   assert.match(css, /\.drawer-head select,[\s\S]*min-height: 36px/);
   assert.match(css, /--accent: var\(--cyan\)/);
-  assert.doesNotMatch(css.replace("@media (pointer: coarse)", "").replaceAll("@media (prefers-reduced-motion: reduce)", ""), /@media/);
+  assert.doesNotMatch(css.replace("@media (pointer: coarse)", "").replaceAll("@media (prefers-reduced-motion: reduce)", "").replace("@media (max-width: 720px)", ""), /@media/);
   assert.match(fr, /var\(--bg-card, var\(--panel-hi, #181e2b\)\)/);
   assert.match(css, /\.role-tag[\s\S]*\.btn\.warn \{ border-image: none/);
   assert.match(css, /\.drawer-head \.drawer-title \{ font-size: var\(--t-title\) !important/);
@@ -675,7 +678,7 @@ test("B6: dock parity, project tree, trinity card, Cards|Map, sunset tokens", ()
   assert.doesNotMatch(ade, /<select/);
   // B6c
   assert.doesNotMatch(ade, /BORING_OVERVIEW_LAYOUT_KEY|boring-lane-map|boring-layout-/);
-  assert.match(ade, /data-testid="boring-lane-table"/);
+  assert.match(ade, /data-testid="boring-lane-strip"/);
   // B6d
   assert.doesNotMatch(css, /--boring-sunset|--boring-wash/);
   assert.match(css, /\.boring-main \{ background: var\(--surface-0\)/);
@@ -684,8 +687,8 @@ test("B6: dock parity, project tree, trinity card, Cards|Map, sunset tokens", ()
 
 test("D2: Overview lane table CSS is scoped to Normal mode; map CSS is gone", () => {
   const css = readFileSync(new URL("../src/boring.css", import.meta.url), "utf8");
-  assert.match(css, /html\[data-vibe="boring"\] \.boring-lane-table \{/);
-  assert.match(css, /\.boring-lane-row\.attn \{/);
+  assert.match(css, /html\[data-vibe="boring"\] \.boring-project-lanes \{/);
+  assert.match(css, /\.boring-project-lane\.attn \{/);
   assert.doesNotMatch(css, /boring-map-|boring-lane-map/);
   assert.doesNotMatch(ade, /★ \{core\.overlord\.label\}/);
 });
@@ -806,7 +809,11 @@ test("R3.2 parity: stalled agents add to hub, lane and bugs badges, and the coll
 
 test("D2 2.1 / R2.5 BoringApp: badges sit on collapsed containers only, tinted by worst state", () => {
   reset();
-  const v = squad({ zones: { hub: { lane: { id: "hub" }, needsYou: 2 }, riffbot: zone(mem("rb")), overlord: zone(mem("ov")) }, needsYou: 5 });
+  const workers = [
+    wk("pick-one", "idle", "pick"),
+    wk("pick-two", "idle", "pick"),
+  ];
+  const v = squad({ zones: { hub: { lane: { id: "hub" }, needsYou: 2, workers }, riffbot: zone(mem("rb")), overlord: zone(mem("ov")) }, needsYou: 5 });
   let t = render(props(v));
   // B8a: the Trinity card is always open, so hub rows are visible and carry no collapsed badge; the project row carries none either.
   assert.ok(byId(t, "boring-core-overlord") && byId(t, "boring-core-riffbot") && byId(t, "boring-core-bugs"));
