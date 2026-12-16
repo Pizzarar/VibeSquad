@@ -204,7 +204,8 @@ test("boringLandingFromUrl: no team and no agent -> null (squads-home / usage ar
 test("B1: navGen bump with ?agent= lands in chat even though the active agent is unchanged", () => {
   reset();
   const view = squad();
-  // Start on the Overview (mode = "project", the default when nothing is focused).
+  // Start on the explicitly linked Overview.
+  globalThis.location = { search: "?team=vs" };
   let t = render(props(view));
   assert.ok(byId(t, "boring-project-view"));
   assert.equal(byType(t, "AgentDrawer"), null);

@@ -118,12 +118,12 @@ async function checkContrast(button) {
 }
 
 for (const theme of ["dark", "light"]) {
-  test(`B20b/B20c: ${theme} shell overlays and optional Home with H1 station navigation`, { timeout: 180_000 }, async t => {
+  test(`B20b/B20c: ${theme} station navigation, shell overlays and default Home landing`, { timeout: 180_000 }, async t => {
     const chromium = resolvePlaywright({ npx: false })?.chromium;
     const exe = findBrowser();
     assert.ok(chromium && exe, "B20b requires Playwright and Chromium");
     await withBrowserSession({ signal: t.signal, chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
-      for (const [width, height] of [[1280, 720], [1440, 900]]) {
+      for (const [width, height] of [[1280, 720], [1440, 900], [1920, 1080]]) {
         const options = {
           defaultTimeout: 8_000,
           contextOptions: { viewport: { width, height }, colorScheme: theme },
@@ -240,7 +240,7 @@ for (const theme of ["dark", "light"]) {
             await page.setViewportSize({ width: 1000, height });
           }
           await projectCrumb.click();
-          await projectsList.getByRole("button", { name: "Garden", exact: true }).waitFor();
+          await projectsList.getByRole("button", { name: "garden", exact: true }).waitFor();
           await page.keyboard.press("Escape");
           assert.equal(await projectCrumb.evaluate(el => el === document.activeElement), true);
           for (const [stationWidth, scale] of [[width, 1], [900, 1], [720, 1], [601, 1], [640, 1.2], [1280, 1.5], [1280, 2]]) {
@@ -272,7 +272,7 @@ for (const theme of ["dark", "light"]) {
           await page.setViewportSize({ width, height });
 
           await projectCrumb.click();
-          await projectsList.getByRole("button", { name: "Garden", exact: true }).click();
+          await projectsList.getByRole("button", { name: "garden", exact: true }).click();
           await page.waitForURL("**/*team=garden*");
 
           // Exercise the desktop component at the breakpoint independently of phone-cockpit routing.
@@ -306,16 +306,16 @@ for (const theme of ["dark", "light"]) {
             ],
           });
           page = landing.page;
-          await page.getByTestId("boring-decisions-view").waitFor();
           const home = page.getByTestId("boring-home-view");
-          assert.equal(await home.count(), 0);
+          await home.waitFor();
+          await page.waitForURL("**/?view=home");
           const openHome = async () => {
             await page.getByRole("button", { name: "Home", exact: true }).click();
             await page.waitForURL("**/?view=home");
             await home.getByRole("heading", { name: "Watch", exact: true }).waitFor();
           };
           await openHome();
-          await home.getByRole("button", { name: /Garden/ }).waitFor();
+          await home.getByRole("region", { name: "Watch" }).getByRole("button", { name: /Garden/ }).waitFor();
           await shot("home");
           await project("vibesquad").click();
           await page.getByTestId("boring-project-view").waitFor();
@@ -325,7 +325,6 @@ for (const theme of ["dark", "light"]) {
           await trinity.getByTestId("boring-core-riffbot").click();
           await home.waitFor({ state: "hidden" });
           await openHome();
-          await home.getByRole("checkbox", { name: "Open Home on launch" }).check();
           await page.goto(baseUrl + "/");
           await home.waitFor();
           await page.waitForURL("**/?view=home");

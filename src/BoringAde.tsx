@@ -44,7 +44,6 @@ import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
 import { BoringHome } from "./BoringHome";
-import { isHomeLandingEnabled } from "./homePortfolio";
 import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionCount, useDecisionRefreshError } from "./BoringDecisionDesk";
 
 export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirstLaunchVibePicker } from "./FirstRunModal";
@@ -543,7 +542,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   const [decisionProject, setDecisionProject] = useState<string | null>(url0?.decisionProject ?? null);
   const [mode, setMode] = useState<Mode>(() => {
     if (takeColdUsageFocus()) return "usage";
-    if (owner && (url0?.view === "home" || (!url0?.view && !url0?.team && !url0?.agent && isHomeLandingEnabled()))) return "home";
+    if (owner && (url0?.view === "home" || (url0 && !url0.view && !url0.team && !url0.agent))) return "home";
     if (owner && url0?.view === "return") return "return";
     return urlKeys0?.slot || urlLane0 ? "chat" : "project";
   });
@@ -747,6 +746,24 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
     openHere(agentId);
   };
   const openNeedsYou = (row: NeedsYouRow) => openAgentIn(row.view, row.item.id);
+  const openHomeLane = (v: TeamView, laneId: string, m: ReturnType<typeof boringSidebarModel>) => {
+    if (laneId === "_desk") {
+      const first = needsYouRows([v], now).find(row => row.lane === "Desk" && row.item.kind !== "finished");
+      if (first) return openNeedsYou(first);
+      const runningWorker = m.core.deskWorkers.find(worker => worker.agent.status === "running");
+      if (runningWorker) return openAgentIn(v, runningWorker.agent.id);
+      const { overlord, riffbot } = m.core;
+      if (overlord.err || (overlord.agentId && !riffbot.err && riffbot.status !== "running"))
+        return pickCore("_overlord", overlord.agentId, v.team.id);
+      return pickCore("_riffbot", riffbot.agentId, v.team.id);
+    }
+    if (laneId === "_bugs") {
+      if (v.team.id !== activeTeamId) onSelectSquad(v.team.id);
+      return pickBugs(m.core.bugs, v.team.id);
+    }
+    const lane = m.conversations.find(c => c.laneId === laneId);
+    if (lane) openLane(v, lane);
+  };
   // idea-1075 r3: the ONE way a slot lane becomes the screen (sidebar pick, Back/Forward landing, cold-load ?slot=). It clears B17's
   // pane-local right card, so ?slot= (urlSlot) and the rendered card can never name different screens.
   const enterSlotLane = (laneId: string) => {
@@ -921,7 +938,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   const laneLabel =
     sel.laneId === "_overlord" || sel.laneId === "_riffbot" || sel.laneId === "_desk" ? "Desk" : sel.laneId === "_bugs" ? "Bugs" : selModel.conversations.find((c) => c.laneId === sel.laneId)?.name ?? null;
   // R7-1: a deep link waiting on the roster shows a bare breadcrumb + "Opening agent…", never the default project's Overview.
-  const opening = boringDeepLinkPending({ rosterLoaded: !!rosterLoaded, activeAgentId });
+  const opening = !homeView && boringDeepLinkPending({ rosterLoaded: !!rosterLoaded, activeAgentId });
   const crumbs = opening ? [{ key: "project" as const, label: "Opening…" }] : boringBreadcrumb({ project: selView?.team.name ?? "", mode, laneLabel: splitEmptyActive ? (rightCard && panes.activePane === "right" ? rightCardName(rightCard) : "Split · pick an agent") : sel.laneId ? laneLabel : null, agentLabel: sel.agentLabel, tab: overviewTab });
   const [tryRequest, setTryRequest] = useState(false);
   useLayoutEffect(() => {
@@ -1412,7 +1429,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
       {removingPin && <RemoveTeamDialog pin={removingPin.pin} displayName={removingPin.name} noun="lane" returnTo={removingPin.returnTo} onClose={() => setRemovingPin(null)} />}
       <BoringStationBar selection={sel} crumbs={crumbs}
         projectCrumb={!opening && !!selView && (mode === "project" || mode === "chat" || mode === "usage")}
-        projects={allViews.map(({ team }) => team)}
+        projects={allViews.map(({ team }) => ({ id: team.id, name: team.name || team.id }))}
         decisionCount={decisionCount} decisionError={decisionError}
         onHome={owner ? () => setMode("home") : undefined}
         onTry={owner ? () => { setMode("home"); setTryRequest(true); } : undefined}
@@ -1491,7 +1508,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
           <i className="boring-sky-grain" />
         </div>
         {banners}
-        <header className="boring-topbar" data-testid="boring-topbar">
+        <header className="boring-topbar" data-testid="boring-topbar" data-home={homeView || undefined}>
           <div className="boring-topbar-lead">
             {view && mode !== "decisions" && mode !== "usage" && mode !== "return" && mode !== "home" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
             {view && (mode === "project" || mode === "chat") && (
@@ -1558,7 +1575,13 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         )}
         {!opening && homeView && (
           <div className="boring-dashboard-wrap">
-            <BoringHome key={ownerName} owner={ownerName} views={allViews} now={now}
+            <BoringHome key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
+              onNewProject={onNewSquad} projectModel={boringSidebarModel} onOpenLane={openHomeLane}
+              onOpenAttention={v => {
+                const first = needsYouRows([v], now).find(({ item }) => item.kind !== "finished");
+                if (first) openNeedsYou(first);
+              }}
+              renderDirection={team => <DirectionChip project={team.name} direction={team.direction} />}
               onOpenDecide={id => { setDecisionProject(id); setMode("decisions"); }}
               onOpenProject={id => { setOverviewTab("overview", id); openProject(id); }} />
           </div>

@@ -101,3 +101,64 @@
 @container (max-width: 680px) {
   .home-columns { grid-template-columns: 1fr; }
 }
+
+.home-load-error {
+  color: var(--st-err);
+  margin-block-end: 16px;
+}
+.home-projects { margin-block: 24px; }
+.home-folder { margin-block-start: 16px; }
+.home-folder summary {
+  cursor: pointer;
+  width: fit-content;
+  overflow-wrap: anywhere;
+}
+.home-folder summary .home-badge { margin-inline-start: 4px; }
+.home-folder-action { margin-block: 8px; }
+.home-project-card {
+  display: grid;
+  gap: 12px;
+}
+.home-project-card .home-row-link { overflow-wrap: anywhere; }
+.home-project-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.home-project-status:empty { display: none; }
+html[data-vibe="boring"] .home-project-status .boring-direction-summary {
+  flex: 0 1 auto;
+  max-width: 100%;
+  margin: 0;
+  padding: 2px 8px;
+  border: 0;
+  border-radius: 999px;
+  background: var(--surface-2);
+}
+.home-attention, .home-lane-link { cursor: pointer; }
+.home-attention { border: 0; }
+.home-lane-link {
+  width: 100%;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+}
+.home-attention:hover, .home-lane-link:hover > :first-child { text-decoration: underline; }
+.home-sleep-action { justify-self: start; }
+.home-badge[data-status="needs you"] { color: var(--st-attn); background: var(--st-attn-bg); }
+.home-badge[data-status="error"] { color: var(--st-err); background: var(--st-err-bg); }
+
+@container boring-main (max-width: 420px) {
+  html[data-vibe="boring"] .boring-topbar[data-home] {
+    flex-wrap: wrap;
+  }
+  html[data-vibe="boring"] .boring-topbar[data-home] .boring-topbar-actions {
+    flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
+  }
+}

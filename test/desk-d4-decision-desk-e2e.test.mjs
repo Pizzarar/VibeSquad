@@ -153,15 +153,15 @@ async function newDeskPage(t, context) {
   return page;
 }
 
-async function openDesk({ theme, width, height, dpr = 1 }, t) {
+async function openDesk({ theme, width, height, dpr = 1, fresh = false }, t) {
   const context = await newDeskContext(t, { viewport: { width, height }, deviceScaleFactor: dpr, colorScheme: theme });
   await bstep("openDesk: context.addInitScript", () => context.addInitScript(HISTORY_WRAP), t);
   await bstep("openDesk: context.addInitScript", () => context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`), t);
   const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
-  await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" }), t);
-  await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
+  await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=${fresh ? "" : "&view=decisions"}`, { waitUntil: "domcontentloaded" }), t);
+  await page.getByTestId(fresh ? "boring-home-view" : "boring-decision-desk").waitFor({ timeout: 20000 });
   await page.waitForTimeout(600);
   return { context, page, errs };
 }
@@ -177,8 +177,8 @@ for (const cfg of [
     resetBackend();
     const { context, page, errs } = await openDesk(cfg, t);
     try {
-      // 1. Default landing + sidebar badge + URL agreement
-      assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions", "default landing sets ?view=decisions");
+      // 1. Explicit Decision Desk route + sidebar badge + URL agreement
+      assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions", "explicit Decision Desk route keeps ?view=decisions");
       assert.deepEqual(await page.evaluate(() => window.__urls.filter((u) => new URLSearchParams(u).get("team"))), [], "m3: landing never writes ?team= before the Desk");
       assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 12");
       assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "12 open · 9 here · 3 off-screen");
@@ -294,7 +294,7 @@ test("D4 UX R37 M2: with 20+ lanes the strip folds quiet lanes and a decision ca
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   try {
-    await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=&lanes=24`, { waitUntil: "domcontentloaded" }), t);
+    await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=&lanes=24&view=decisions`, { waitUntil: "domcontentloaded" }), t);
     await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
     await page.waitForTimeout(800);
     const quietBtn = page.locator('[data-testid^="boring-decision-strip-quiet-"]').first();
@@ -365,9 +365,9 @@ test("D4 r3 (R38 m1): a fresh ?view=decisions load never writes ?team= (no flash
 test("D4 r3 (Review-Gemini MEDIUM): bare load, then Back to a non-canonical ?team= entry before any input is still canonicalized (replace)", { timeout: 240_000 }, async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
-  const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080 }, t);
+  const { context, page, errs } = await openDesk({ theme: "dark", width: 1920, height: 1080, fresh: true }, t);
   try {
-    assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions", "bare load landed on the Desk");
+    assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "home", "bare load landed on Home");
     // No pointerdown/keydown anywhere: the load's landing (popActive) is still on. Build [?team=…&tab=bogus, ?view=decisions] and Back.
     await page.evaluate(() => {
       history.pushState(null, "", "?demo=&team=vibesquad&tab=bogus");
@@ -429,7 +429,7 @@ for (const cfg of [
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));
     try {
-      await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=&lanes=24`, { waitUntil: "domcontentloaded" }), t);
+      await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=&lanes=24&view=decisions`, { waitUntil: "domcontentloaded" }), t);
       await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
       await page.waitForTimeout(700);
 
