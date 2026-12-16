@@ -1,9 +1,12 @@
 import { useEffect, useId, useRef, useState } from "react";
-import type { TeamDirection, TeamReleaseFreeze } from "./teams";
+import { AUTONOMY_DESCRIPTIONS, AUTONOMY_MODES } from "../server/studio-autonomy-policy.mjs";
+import { BoringDirectionChoices } from "./BoringDirectionChoices";
+import type { TeamDef, TeamDirection, TeamReleaseFreeze } from "./teams";
 import "./boringDirection.css";
 
 type Props = {
   squadId: string;
+  team: TeamDef;
   direction?: TeamDirection | null;
   ownerCanEdit: boolean;
   onChange: (next: TeamDirection) => void | Promise<void>;
@@ -45,30 +48,49 @@ export function directionHoldLabel(hold: NonNullable<TeamDirection["hold"]>) {
     .filter(Boolean).join(" ");
 }
 
-function DirectionOptions<T extends string>({ label, options, value, disabled, readOnly, onSelect }: {
+function DirectionOptions<T extends string>({ label, options, descriptions, value, disabled, readOnly, onSelect }: {
   label: string;
   options: readonly T[];
+  descriptions?: Readonly<Record<T, string>>;
   value?: T;
   disabled: boolean;
   readOnly: boolean;
   onSelect: (next: T) => void;
 }) {
+  const id = useId();
+  const name = (option: T) => option[0].toUpperCase() + option.slice(1);
   return (
     <fieldset className="boring-direction-options" disabled={disabled}>
-      <legend>{label}</legend>
-      {readOnly ? (
-        <span className="boring-direction-current">{value ? value[0].toUpperCase() + value.slice(1) : "Not set"}</span>
-      ) : options.map(option => (
+      <legend>
+        {label}
+        {descriptions && !readOnly && !value && <span className="boring-direction-unset"> · Not set</span>}
+      </legend>
+      {readOnly && <span className="boring-direction-current">{value ? name(value) : "Not set"}</span>}
+      {descriptions ? (
+        <ul className="boring-direction-explanations">
+          {options.map(option => (
+            <li key={option}>
+              {readOnly ? <strong>{name(option)}</strong> : (
+                <button type="button" aria-pressed={value === option} aria-describedby={id + option}
+                  onClick={() => { if (value !== option) onSelect(option); }}>
+                  {name(option)}
+                </button>
+              )}
+              <span id={id + option}>{descriptions[option]}</span>
+            </li>
+          ))}
+        </ul>
+      ) : !readOnly && options.map(option => (
         <button key={option} type="button" aria-pressed={value === option}
           onClick={() => { if (value !== option) onSelect(option); }}>
-          {option[0].toUpperCase() + option.slice(1)}
+          {name(option)}
         </button>
       ))}
     </fieldset>
   );
 }
 
-export function BoringDirectionMenu({ squadId, direction, ownerCanEdit, onChange }: Props) {
+export function BoringDirectionMenu({ squadId, team, direction, ownerCanEdit, onChange }: Props) {
   const popoverId = useId();
   const root = useRef<HTMLDivElement>(null);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -122,9 +144,16 @@ export function BoringDirectionMenu({ squadId, direction, ownerCanEdit, onChange
           <DirectionOptions label="Priority" options={["push", "maintain", "park"] as const}
             value={direction?.priority} disabled={busy} readOnly={!ownerCanEdit}
             onSelect={priority => void save(() => onChange({ ...direction, priority }))} />
-          <DirectionOptions label="Autonomy" options={["explore", "build", "health", "leave"] as const}
+          <DirectionOptions label="Autonomy" options={AUTONOMY_MODES} descriptions={AUTONOMY_DESCRIPTIONS}
             value={direction?.autonomy} disabled={busy} readOnly={!ownerCanEdit}
             onSelect={autonomy => void save(() => onChange({ ...direction, autonomy }))} />
+          {ownerCanEdit && <BoringDirectionChoices team={team} />}
+          <div className="boring-direction-policy-notes">
+            <p>These modes apply whether you’re here or away.</p>
+            <p>Direction Hold and Park pause work only when an autonomy mode is set. Scheduler holds, sleep, parked posture, spend caps, and quiet hours apply separately.</p>
+            <p>Health allows work on bug, health, or maintenance lanes, or work the owner marks as maintenance. A deadline alone does not qualify.</p>
+            <p>Release controls are separate from autonomy.</p>
+          </div>
           {ownerCanEdit ? (
             <>
               <button className="boring-direction-hold" type="button" disabled={busy}
