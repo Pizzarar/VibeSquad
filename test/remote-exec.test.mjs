@@ -1032,6 +1032,48 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     assert.deepEqual(attemptStarts, [0, 30]);
   });
 
+  test("a retry receives only the remaining --timeout budget", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
+    let retryChild;
+    const attemptStarts = [];
+    const run = runRemote(parseRemoteArgs(["winbox", "--sh", "--timeout", "0.05", "--", "echo hi"]), {
+      spawnFn: () => {
+        attemptStarts.push(Date.now());
+        if (attemptStarts.length === 2) {
+          retryChild = makeFakeChild({ delayMs: 21 });
+          return retryChild;
+        }
+        return makeFakeChild({
+          code: 255,
+          stderr: "ssh: connect to host winbox-ssh port 22: Connection refused\r\n",
+          delayMs: 15,
+        });
+      },
+      env: {},
+      stdout: makeWriter(),
+      stderr: makeWriter(),
+      configPath: HOSTS_CFG,
+      lockDir: path.join(tmpRoot, "locks-retry-attempt-timeout"),
+      retryDelaysMs: [15],
+    });
+
+    t.mock.timers.tick(15); // First attempt fails.
+    await Promise.resolve();
+    t.mock.timers.tick(15); // Retry starts with 20 ms left.
+    await Promise.resolve();
+    t.mock.timers.tick(19);
+    const signalBeforeDeadline = retryChild?.killSignal;
+    t.mock.timers.tick(1);
+    const signalAtDeadline = retryChild?.killSignal;
+    t.mock.timers.tick(1); // The fake child closes at 51 ms, even if the timeout regresses.
+    const code = await run;
+
+    assert.deepEqual(attemptStarts, [0, 30]);
+    assert.equal(signalBeforeDeadline, undefined);
+    assert.equal(signalAtDeadline, "SIGTERM");
+    assert.equal(code, EXIT_TIMEOUT);
+  });
+
   test("--sh --scratch groups if-not-exist so cd and cmd run whether dir exists or not", () => {
     const sh = buildShCommand("echo run1 & cd", { scratch: true, agentId: "rn-abc123" });
     // Parse top-level cmd.exe chain: must start with parenthesized `(if not exist ... mkdir ...)` followed by `& cd /d ... && <cmd>`
