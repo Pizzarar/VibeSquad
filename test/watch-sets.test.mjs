@@ -664,6 +664,31 @@ test("suite item: a last-run record in a group/other-open or symlinked lock dir 
   }
 });
 
+test("suite watches ignore foreign and unidentified full runs unless explicitly watching any", async () => {
+  const sb = sandbox();
+  try {
+    const watch = (ref) => addWatch({ owner: "rn-lead", items: [{ kind: "suite", ref }] }, { home: sb.home, now: T0 }).id;
+    const bound = watch("rn-lead");
+    const any = watch("");
+    const { engine, delivered, clock } = engineFor(sb);
+    const finish = async (pid, agentId) => {
+      const startedAt = ++clock.t;
+      const rec = { agentId, pid, startedAt, finishedAt: ++clock.t, full: true, tests: 5, pass: 5, fail: 0 };
+      writeFileSync(join(sb.tmp, SUITE_RESULT_FILE), JSON.stringify(rec));
+      await engine.tick();
+    };
+    await finish(111, "rn-other");
+    assert.deepEqual(delivered.map((d) => d.setId), [any]);
+    await finish(222);
+    assert.equal(engine.get(bound).items[0].state, "waiting");
+    assert.equal(delivered.length, 1);
+    await finish(333, "rn-lead");
+    assert.deepEqual(delivered.map((d) => d.setId), [any, bound]);
+  } finally {
+    sb.cleanup();
+  }
+});
+
 test("suite item: PASS record = done, FAIL record = done-with-FAIL (pinged), dead holder with no result = stall, died record = stall", async () => {
   const sb = sandbox();
   try {

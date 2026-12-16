@@ -430,6 +430,13 @@ export function parseArgs(argv) {
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
       || (flags._[0] === "evidence" && key === "summary")
       || (pref && (key === "value" || key === "mode"));
+    // Only consume the literal opt-out. A following runner id is still a positional watch target.
+    if (key === "suite" && (inline !== undefined || argv[i + 1] === "any")) {
+      if (inline !== undefined && inline !== "any") throw new Error("--suite accepts only the optional value any");
+      if (inline === undefined) i++;
+      flags.suite = "any";
+      continue;
+    }
     if (booleans.has(key) && !commandValue) {
       flags[key] = true;
       continue;
@@ -727,7 +734,7 @@ Usage:
   vs temp-ttl --catch-up [--apply] [--days N] [--sample N | --checkpoint <file> [--timeout <sec>]] [--limit N] [--json]   one-time sweep of expired VS scratch dirs (vs-<name>-XXXXXX) in the temp dir: dry run by default (count + bytes by prefix and age); --sample N estimates bytes cheaply, --checkpoint resumes a long exact scan; --apply deletes (owner shell only)
   vs archive --sweep [--apply]   long-done worker sweep across all Squads (same predicate as the 5-min sweep): dry run by default, --apply archives; needs the running server
   vs wait <agent> [--timeout <seconds>]   block until idle (exit 0), error or blocked (1), timeout (2); no limit by default
-  vs watch add <agent...> [--suite] [--restart] [--stall <min>] [--owner <agent>]   register a watch set (agents + your suite run + a restart) and end your turn; one ping when it completes or stalls (--stall default 15 min)
+  vs watch add [agent...] [--suite [any]] [--restart] [--stall <min>] [--owner <agent>]   register a watch set (agents + your full suite run + a restart, --suite any accepts any caller) and end your turn; one ping when it completes or stalls (--stall default 15 min)
   vs watch list [--all] | vs watch cancel <id>   list (armed only; --all adds fired/cancelled) or cancel your watch sets (only the same-Squad Overlord may name another owner via --owner)
   vs mcp alias-report [--since <30m|12h|7d>] [--json]   Paseo-name alias hits per alias + caller
   vs install-shim [--bin-dir <dir>] [--force]
@@ -2497,6 +2504,7 @@ export async function runAgentVerb(verb, flags, ctx) {
     if (flags.watchAction === "add") {
       args.agents = [...new Set(flags._.map((s) => String(s).trim()).filter(Boolean))];
       if (flags.suite) args.suite = true;
+      if (flags.suite === "any") args.suiteAny = true;
       if (flags.restart) args.restart = true;
       if (flags.stall !== undefined) args.stallMin = flags.stall;
       if (flags.owner !== undefined) args.owner = String(flags.owner);
@@ -2592,7 +2600,7 @@ export async function commandAgentVerb(verb, flags, makeContext = createContext,
     let sub = String(flags._.shift() ?? "").toLowerCase();
     if (sub === "ls") sub = "list";
     if (sub !== "add" && sub !== "list" && sub !== "cancel") {
-      throw new Error("usage: vs watch add <agent...> [--suite] [--restart] [--stall <min>] | vs watch list | vs watch cancel <id>");
+      throw new Error("usage: vs watch add [agent...] [--suite [any]] [--restart] [--stall <min>] | vs watch list | vs watch cancel <id>");
     }
     flags.watchAction = sub;
   }

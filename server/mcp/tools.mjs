@@ -1346,7 +1346,7 @@ async function getWatchSets(ctx) {
 }
 
 /**
- * Register / list / cancel a watch set (W2). `vs watch add <agent...> [--suite] [--restart] [--stall <min>]` lets a lead
+ * Register / list / cancel a watch set (W2). `vs watch add [agent...] [--suite [any]] [--restart] [--stall <min>]` lets a lead
  * register the agents + its suite run + a restart it is waiting on, then end its turn; a server-side watcher pings once when
  * the set completes or stalls. Auth mirrors handoff_lead / restart_buddy: the owner defaults to the resolved caller identity,
  * workers are refused, and only the same-Squad Overlord (role=lead on the hub lane) may name a different owner (and only an
@@ -1443,7 +1443,8 @@ async function watchTool(ctx, args = {}) {
     if (!rec) throw new Error(`cannot watch unknown agent "${ref}" (no runner record; check the id with \`vs list\`)`);
     items.push({ kind: "agent", ref });
   }
-  if (args.suite) items.push({ kind: "suite", ref: "" });
+  // Bind to the verified caller even when a hub lead names a different notification owner.
+  if (args.suite) items.push({ kind: "suite", ref: args.suiteAny === true ? "" : callerId });
   if (args.restart) items.push({ kind: "restart", ref: "" });
   if (!items.length) throw new Error("a watch set needs at least one item (agents, --suite or --restart)");
   const stallMin = args.stallMin === undefined ? 15 : Number(args.stallMin);
@@ -1539,7 +1540,7 @@ export const VS_TOOLS = {
   },
   watch: {
     description: "Register, list or cancel a watch set: a lead registers the agents + its suite run + a restart it is waiting on and ends its turn; a server-side watcher pings once when the whole set completes or stalls (stallMin, default 15). Default owner is the caller; workers are refused; only the same-Squad Overlord may set a different owner (within its own Squad). Returns {id} for add, the watch list for list, and a cancel confirmation for cancel.",
-    inputSchema: obj({ action: { type: "string", enum: ["add", "list", "cancel"] }, agents: { type: "array", items: S }, suite: { type: "boolean" }, restart: { type: "boolean" }, stallMin: { type: "number" }, id: S, owner: S, all: { type: "boolean" } }, ["action"]),
+    inputSchema: obj({ action: { type: "string", enum: ["add", "list", "cancel"] }, agents: { type: "array", items: S }, suite: { type: "boolean" }, suiteAny: { type: "boolean", description: "With suite enabled, accept a full run from any caller. Otherwise only the caller’s own run counts." }, restart: { type: "boolean" }, stallMin: { type: "number" }, id: S, owner: S, all: { type: "boolean" } }, ["action"]),
     run: watchTool,
   },
   list: { description: "Agents in your lane.", inputSchema: obj({}), run: listTool },
