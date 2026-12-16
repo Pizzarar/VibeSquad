@@ -36,6 +36,9 @@ import { noteTimelineOffers, useLooksDoneId } from "./PinGrid";
 import { refreshDismissedCards } from "./pinActions";
 import { CouncilGuestCard } from "./CouncilGuestCard";
 import { placeGuests, type CouncilAsk } from "./councilAsk";
+import { decodeChatTransfer, findContextEntry, logDecisionCommand, messageSourceRef } from "./contextChipLogic";
+import { useContextAnswer } from "./chatContext";
+import { SourceChatChip } from "./ContextChip";
 import { openApplyToPromise } from "./ApplyToPromiseSheet";
 import { formatObjectRef } from "./objectRef";
 import { useDeviceRole, useLocalReadOnly } from "./userName";
@@ -489,7 +492,14 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
         }
         if (lang === "vs:decision" && agentId) {
           const d = parseDecision(tok.code);
-          if (d) return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id: decisionCardId(agentId, d) }} variant="inline" />;
+          if (d) {
+            const sourceRef = messageSourceRef(agentId, citing);
+            const after = entries && citing ? entries.indexOf(citing) : -1;
+            const answered = d.kind === "answer" && after >= 0 &&
+              entries?.some((entry, index) => index > after && entry.item?.type === "user_message" &&
+                (entry.sourceAgentId ?? agentId) === (citing?.sourceAgentId ?? agentId));
+            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id: decisionCardId(agentId, d, sourceRef), sourceRef }} variant="inline" answered={answered} />;
+          }
         }
         if (lang.startsWith("vs:send-to") || /^\s*vs:send-to\s+[A-Za-z0-9_-]+/m.test(tok.code)) {
           const parsedSendTo = parseSendTo(lang.startsWith("vs:send-to") ? `${tok.lang}\n${tok.code}` : tok.code);
@@ -500,7 +510,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
                 <CodeBlock lang={tok.lang || "vs:send-to"} code={tok.code} />
                 <SendToCard pin={pin} offer={(() => {
                     const id = sendToCardId(agentId ?? "inline", parsedSendTo);
-                    return { ...parsedSendTo, id, legacyIds: [`${agentId ?? "inline"}:inline:${i}`, ...(messageLegacyId ? [messageLegacyId] : []), ...(newestOffer?.id === id ? (newestOffer.legacyIds ?? []) : [])] };
+                    return { ...parsedSendTo, id, legacyIds: [`${agentId ?? "inline"}:inline:${i}`, ...(messageLegacyId ? [messageLegacyId] : []), ...(newestOffer?.id === id ? (newestOffer.legacyIds ?? []) : [])], sourceRef: agentId ? messageSourceRef(agentId, citing) : undefined };
                   })()} variant="bar" />
               </div>
             );
@@ -817,7 +827,8 @@ export function TimelineItem({
       const urls: string[] = it.images?.length
         ? it.images.map((im: any) => (im.data ? `data:${im.mimeType ?? "image/png"};base64,${im.data}` : im.url)).filter(Boolean)
         : sentImagesFor(agentId, it.text);
-      const sent = parseSentAttachments(clean);
+      const transfer = decodeChatTransfer(clean);
+      const sent = parseSentAttachments(transfer?.body ?? clean);
       return (
         <div className={`tl tl-user${selected ? " tl-selected" : ""}`} data-selected={selected ? "true" : undefined} onClick={(ev) => onMessageClick(ev, onSelect)} onContextMenu={(ev) => openContextMenu(ev, messageCtxItems(clean, agentId, onParkText, selectionWithin(ev.currentTarget)))}>
           {urls.length > 0 && (
@@ -827,7 +838,8 @@ export function TimelineItem({
               ))}
             </div>
           )}
-          {sent.chips.length ? sent.body : clean}
+          {transfer && <span className="vs-context-transfer"><SourceChatChip {...transfer} /></span>}
+          {sent.body}
           <Stamp iso={e.timestamp} />
           {sent.chips.length > 0 && (
             <div className="tl-file-chips">
@@ -1065,6 +1077,7 @@ export function useTimeline(agentId: string, status: string, active = true, pred
     if (DEMO) {
       setEntries(demoTimeline(agentId) as Entry[]);
       setHasMore(false);
+      setLoaded(true);
       return;
     }
     let alive = true;
@@ -1359,11 +1372,7 @@ type BackstageRun = { key: string; count: number };
 
 function hasOwnerCallout({ item }: Entry): boolean {
   if (["needs-you", "needs_you", "decision"].includes(item?.type)) return true;
-  if (item?.type === "tool_call") {
-    const { input, command } = item.detail ?? {};
-    const commands = [command, typeof input === "string" ? input : input?.command, input?.cmd, input?.CommandLine];
-    if (commands.some((value) => typeof value === "string" && /\bvs\s+log\s+(?:needs-you|decision)\b/.test(value))) return true;
-  }
+  if (item?.type === "tool_call" && logDecisionCommand(item.detail)) return true;
   const text = item?.text;
   return typeof text === "string" && /vs:/i.test(text) && tokenizeMarkdown(text).some(
     (token) => token.type === "code_block" && (
@@ -1417,6 +1426,14 @@ type TimelineProps = {
   guestAsks?: CouncilAsk[];
 };
 
+function TransferredChatText({ text }: { text: string }) {
+  const transfer = decodeChatTransfer(text);
+  return <div>
+    {transfer && <span className="vs-context-transfer"><SourceChatChip {...transfer} /></span>}
+    {transfer?.body ?? text}
+  </div>;
+}
+
 export function Timeline({
   agentId,
   entries,
@@ -1459,7 +1476,7 @@ export function Timeline({
   const [promptsOpen, setPromptsOpen] = useState(false);
   const curSeq = useRef<number | null>(null);
   const reqId = useRef(0);
-  const [pendingJump, setPendingJump] = useState<{ seq: number; n: number } | null>(null);
+  const [pendingJump, setPendingJump] = useState<{ seq: number } | null>(null);
   const [collapseTools] = usePref("chat.collapseToolCalls");
   const base = cut ? truncateAfter(entries, cut) : entries;
   const filtered = filterEntries(base, filter);
@@ -1559,18 +1576,38 @@ export function Timeline({
     return () => window.removeEventListener("keydown", onFind);
   }, []);
 
-  const jumpToSeq = (seq: number) => {
+  const jumpToSeq = (seq: number, index = entryIndexForSeq(base, seq)) => {
     curSeq.current = seq; // advance even when the target isn't loaded, so prompt stepping can't stall
-    const idx = entryIndexForSeq(base, seq);
+    const idx = index;
     if (idx < 0) { setBarMsg("Older than the loaded history - load older messages first"); return; }
     setBarMsg("");
     const run = backstage?.get(base[idx]);
     if (run) setExpandedBackstage((prev) => new Set(prev).add(run.key));
     if (!matchesFilter(base[idx].item, filter)) setFilter("all");
-    setPendingJump((j) => ({ seq: base[idx].seqStart ?? seq, n: (j?.n ?? 0) + 1 }));
+    setPendingJump({ seq: base[idx].seqStart ?? seq });
   };
+  const contextAnswer = useContextAnswer(agentId);
+  const jumpedContext = useRef<typeof contextAnswer>(null);
+  const attemptedPage = useRef<{ answer: NonNullable<typeof contextAnswer>; entries: Entry[] } | null>(null);
+  useEffect(() => {
+    if (!contextAnswer || !loaded || contextAnswer === jumpedContext.current || !timelineRef.current?.offsetParent) return;
+    const target = findContextEntry(entries, agentId, contextAnswer);
+    if (target) {
+      if (cut) { setCut(null); return; }
+      jumpedContext.current = contextAnswer;
+      pinned.current = false;
+      setIsPinned(false);
+      const index = entries.indexOf(target);
+      jumpToSeq(target.seqStart ?? index, index);
+    } else if (hasMore && !loadingMore &&
+      (attemptedPage.current?.answer !== contextAnswer || attemptedPage.current?.entries !== entries)) {
+      attemptedPage.current = { answer: contextAnswer, entries };
+      loadMore();
+    }
+  });
+
   // Scroll + flash after React has committed the (possibly re-filtered) list.
-  const handledJump = useRef(0);
+  const handledJump = useRef<typeof pendingJump>(null);
   const flashTimer = useRef<{ el: HTMLElement; t: ReturnType<typeof setTimeout> } | null>(null);
   const clearFlash = () => {
     if (!flashTimer.current) return;
@@ -1580,16 +1617,16 @@ export function Timeline({
   };
   useEffect(() => clearFlash, []);
   useEffect(() => {
-    if (!pendingJump || handledJump.current === pendingJump.n) return;
-    handledJump.current = pendingJump.n;
+    if (!pendingJump || handledJump.current === pendingJump) return;
     const marker = timelineRef.current?.querySelector(`[data-tl-seq="${pendingJump.seq}"]`) as HTMLElement | null;
     const el = marker?.nextElementSibling as HTMLElement | null;
-    if (!el?.classList.contains("tl")) return; // item rendered nothing
+    if (!el?.classList.contains("tl") || el.getAttribute("aria-expanded") === "false" && el.dataset.testid === "tl-tool-run") return;
+    handledJump.current = pendingJump;
     clearFlash();
     el.scrollIntoView({ block: "center", behavior: "smooth" });
     el.classList.add("tl-flash");
     flashTimer.current = { el, t: setTimeout(clearFlash, 1800) };
-  }, [pendingJump, shown.length]);
+  }, [pendingJump, shown.length, expandedRunKeys]);
   const runSearch = async () => {
     const q = query.trim();
     if (!q) { setHits([]); setHitIdx(-1); setBarMsg(""); return; }
@@ -1738,6 +1775,9 @@ export function Timeline({
 
   return (
     <div className="timeline-col">
+      {contextAnswer && loaded && !loadingMore && (!hasMore || error) && !findContextEntry(entries, agentId, contextAnswer) && (
+        <div className="tl-head" role="status">Original message unavailable in this chat.</div>
+      )}
       {(barOpen || pinnedTodo) && <div className="tl-head">
       {barOpen && (
         <div className="tl-bar" data-testid="tl-bar">
@@ -1839,7 +1879,7 @@ export function Timeline({
             className={p.state === "failed" ? "tl tl-user tl-user-failed" : "tl tl-user tl-user-pending"}
             data-testid={`tl-pending-${p.state}`}
           >
-            <div>{stripBootPreamble(p.text)}</div>
+            <TransferredChatText text={stripBootPreamble(p.text)} />
             {p.state === "failed" ? (
               <div className="muted" role="alert">
                 Not sent{p.error ? `: ${p.error}` : ""}{" "}

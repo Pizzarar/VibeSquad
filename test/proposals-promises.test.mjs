@@ -57,7 +57,7 @@ test("set and upsert validate both promise kinds, caps and strict UTC calendar d
 
 test("each promise change requires fresh authorization, including via upsert", () => {
   const lane = "revision";
-  seed(lane);
+  seed(lane, { promise: explore });
   let revision = 1;
   let promise = explore;
   for (const patch of [{}, { spendingLimit: { maxUnits: 2 } }, { deadlineAt: deliver.deadlineAt },

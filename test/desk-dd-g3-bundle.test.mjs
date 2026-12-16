@@ -41,6 +41,9 @@ const dec = await import("../server/decisions.mjs");
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
 const reactUrl = import.meta.resolve("react");
 const stub = (name, body) => writeFileSync(path.join(COMP_DIR, name), `import React from ${JSON.stringify(reactUrl)};\n${body}\n`);
+stub("ContextChip.mjs", "export const ContextChip = () => null;");
+stub("chatContext.mjs", "export const openContextAnswer = () => {};");
+stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined;");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
 stub("attentionItems.mjs", "export const formatAge = () => '';");
@@ -54,7 +57,7 @@ writeFileSync(
   path.join(COMP_DIR, "decisionFilter.mjs"),
   transformSync("decisionFilter.ts", readFileSync(path.join(REPO_ROOT, "src", "decisionFilter.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`),
 );
-writeFileSync(path.join(COMP_DIR, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(path.join(REPO_ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code);
+writeFileSync(path.join(COMP_DIR, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(path.join(REPO_ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code.replace("./contextChipLogic.ts", "./contextChipLogic.mjs"));
 const ddCode = transformSync("BoringDecisionDesk.tsx", readFileSync(path.join(REPO_ROOT, "src", "BoringDecisionDesk.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`)

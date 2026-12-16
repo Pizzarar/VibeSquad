@@ -1116,7 +1116,7 @@ test("D3a boringHeaderStrip: stalled / handoff due / context >=72% are the only 
 test("D3a: AgentDrawer mounts BoringAgentHeader in boring INSTEAD of DrawerHeader; fun keeps DrawerHeader; testids kept", () => {
   const drawer = d3src("AgentDrawer.tsx");
   assert.match(drawer, /vibe === "boring" && !chatOnly \? \(\s*<BoringAgentHeader/);
-  assert.match(drawer, /\) : \(\s*<DrawerHeader\s+agent=\{agent\}/);
+  assert.match(drawer, /\) : \(\s*<DrawerHeader\s+promiseStatus=\{promiseStatus\}\s+agent=\{agent\}/);
   const hdr = d3src("BoringAgentHeader.tsx");
   for (const id of ["boring-agent-header", "boring-status-strip", "mark-read", "mark-unread", "drawer-search-btn", "drawer-reload-agent-btn", "drawer-copy-id-btn", "drawer-copy-cwd-btn", "brainstorm-park-inbox-btn", "boring-interrupt-btn", "boring-agent-menu-btn"])
     assert.ok(hdr.includes(`data-testid="${id}"`), id);
@@ -1194,6 +1194,7 @@ stubHdr("identity.mjs", "export const findLaneInRegistry = () => null;\nexport c
 stubHdr("boringLocation.mjs", "export const laneCode = (_t, l) => `@${l}`;\nexport const laneDisplayName = (_t, l) => l;");
 stubHdr("pixel.mjs", "export const providerSpec = () => ({ name: 'Test' });");
 stubHdr("BoringAde.mjs", "export const boringStateGlyph = (status) => (status === 'running' ? 'run' : 'idle');");
+stubHdr("ContextChip.mjs", "export const AgentContextChip = () => null;");
 stubHdr("DrawerHeader.mjs", "export const AttachFiles = () => null;\nexport const HardeningBar = () => null;\nexport const NeedsYouControls = () => null;\nexport const SessionActions = () => null;\nexport const formatCostUsd = (n) => `$${n}`;");
 stubHdr("useAgentConfig.mjs", "export const useAgentConfig = () => ({ providerSelect: null, modelControl: null, modeSelect: null, thinkingSelect: null, providerSwitchBtn: null, staged: null, modelError: '', reloadError: '', setReloadError() {}, effectiveProv: { name: 'Test' } });");
 stubHdr("FeaturesMenu.mjs", "export const FeaturesMenu = () => null;");

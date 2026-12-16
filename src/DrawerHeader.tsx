@@ -1,3 +1,4 @@
+import { AgentContextChip } from "./ContextChip";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
 import { coordinatorProviderId, coordinatorSwitchChoices, nextProviderChoice } from "./coordinatorChoices";
@@ -482,6 +483,7 @@ export function resolveProviderSwitchTarget(options: ProviderOption[], currentPr
 }
 
 export type DrawerHeaderProps = {
+  promiseStatus?: React.ReactNode;
   agent: PaseoAgent;
   agentType: AgentType;
   prov: ReturnType<typeof providerSpec>;
@@ -682,6 +684,7 @@ export function DrawerHeader({
   dockOpen,
   onToggleDock,
   chatOnly = false,
+  promiseStatus,
 }: DrawerHeaderProps) {
   const cfg = useAgentConfig({ agent, active, isBs, onSuccessor, doRestart, stagedSwitch, onStageSwitch });
   const { staged, effectiveProv, effectiveProvider, providerSelect, providerSwitchBtn, modeSelect, thinkingSelect, modelControl, activeModeLabel, stagedThinking, modelError, reloadError, setReloadError } = cfg;
@@ -1127,6 +1130,7 @@ export function DrawerHeader({
           <div className="drawer-role-line" style={{ flexWrap: "wrap", gap: 4 }}>
             <span className="role-tag">{AGENT_TYPE_LABEL[agentType]}</span>
             {roleModelChip}
+            <AgentContextChip agent={agent} />
             <span className="prov-pill" style={{ color: effectiveProv.color, borderColor: effectiveProv.color }}>
               {effectiveProv.symbol} {effectiveProv.name}
             </span>
@@ -1142,6 +1146,7 @@ export function DrawerHeader({
             {providerSelect}
             {modelControl}
             {metaRest}
+            {promiseStatus}
             {modelError && <span className="small drawer-reload-error" role="alert" style={{ color: "var(--bad, #e5484d)" }}>{modelError}</span>}
             {reloadError && <span className="small muted drawer-reload-error">{reloadError}</span>}
           </div>
@@ -1174,6 +1179,7 @@ export function DrawerHeader({
           <>
       <div className="drawer-head-compact" data-testid="drawer-head-compact" data-sky-owner={agent.id}>
         {compactIdentity}
+        {promiseStatus}
         {providerSelect}
         {modelControl}
         <details ref={configMenuRef} className="drawer-config-menu" data-testid="drawer-config-menu">

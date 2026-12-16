@@ -5,13 +5,16 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
-import { authorizeProposalBuild, readLaneProposals, revokeProposalBuild, upsertProposal } from "../server/proposals.mjs";
+import { applyToProposal, assertAuthorizedPromise, authorizeProposalBuild, readLaneProposals, revokeProposalBuild, setProposalPromise, upsertProposal } from "../server/proposals.mjs";
 import { laneStageBadges } from "../src/laneStage.ts";
 import { directionServer, team } from "./helpers/desk-direction.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
 
 const stagePath = "/__vibesquad/proposals/stages";
 const owner = { kind: "owner", id: "owner" };
+const promise = {
+  kind: "explore", curiosity: "Is a smaller menu quicker?", experiment: "Profile it", spendingLimit: { maxUnits: 1 },
+};
 const cases = [
   ["captured", [], ["Captured"]],
   ["exploring", ["none"], ["Exploring"]],
@@ -34,7 +37,7 @@ async function seedStudio(t) {
     { ...team, lanes: laneIds.map(id => ({ id, name: `Stage ${id}` })) },
   ] }));
   for (const lane of ["exploring", "authorized", "stale", "revoked", "corrupt"]) {
-    upsertProposal(team.id, lane, { id: "menu", title: "Menu" }, owner, home);
+    upsertProposal(team.id, lane, { id: "menu", title: "Menu", ...(lane === "exploring" ? {} : { promise }) }, owner, home);
   }
   const input = { proposalId: "menu", revision: 1 };
   for (const lane of ["authorized", "stale", "revoked"]) {
@@ -43,7 +46,7 @@ async function seedStudio(t) {
   upsertProposal(team.id, "stale", { id: "menu", title: "Revised menu" }, owner, home);
   revokeProposalBuild(team.id, "revoked", input, owner, home);
   for (const id of ["current", "outdated", "withdrawn"]) {
-    upsertProposal(team.id, "combined", { id, title: id }, owner, home);
+    upsertProposal(team.id, "combined", { id, title: id, promise }, owner, home);
     authorizeProposalBuild(team.id, "combined", { proposalId: id, revision: 1 }, owner, home);
   }
   upsertProposal(team.id, "combined", { id: "outdated", title: "Revised" }, owner, home);
@@ -54,6 +57,49 @@ async function seedStudio(t) {
   return { home, base };
 }
 
+test("owner authorization requires terms, while legacy authorized captures remain readable", async (t) => {
+  const { home, base } = await directionServer(t);
+  const { proposal } = applyToProposal(team.id, "design", {
+    sourceRef: "message:rn-111/123", text: "Try a smaller menu", kind: "explore", title: "Menu",
+  }, owner, home);
+  const readStage = async () => {
+    const response = await fetch(base + stagePath, { headers: ownerHeaders() });
+    assert.equal(response.status, 200);
+    return (await response.json()).stages.studio.design;
+  };
+  const authorize = (revision) => authorizeProposalBuild(team.id, "design", { proposalId: proposal.id, revision }, owner, home);
+  const file = join(home, "docs", "lanes", "design", "PROPOSALS.json");
+  const before = readFileSync(file, "utf8");
+  const response = await fetch(base + "/__vibesquad/proposals/authorize", {
+    method: "POST",
+    headers: { ...ownerHeaders(), "content-type": "application/json" },
+    body: JSON.stringify({ team: team.id, lane: "design", proposalId: proposal.id, revision: proposal.revision }),
+  });
+  assert.equal(response.status, 409);
+  assert.equal((await response.json()).code, "PROPOSAL_PROMISE_MISSING");
+  assert.equal(readFileSync(file, "utf8"), before);
+  assert.deepEqual(await readStage(), { stage: "exploring", authorizationStates: ["none"], hasAuthorizedPromise: false });
+
+  const legacy = JSON.parse(before);
+  legacy.proposals[0].buildAuthorization = {
+    revision: proposal.revision, authorizedBy: owner, authorizedAt: legacy.updatedAt,
+  };
+  writeFileSync(file, JSON.stringify(legacy));
+  assert.equal(assertAuthorizedPromise(team.id, "design", proposal.id, home).reason, "promise_missing");
+  assert.deepEqual(await readStage(), { stage: "exploring", authorizationStates: ["authorized"], hasAuthorizedPromise: false });
+  const listed = await fetch(base + "/__vibesquad/proposals?team=studio&lane=design", { headers: ownerHeaders() });
+  assert.equal(listed.status, 200);
+  const { proposals } = await listed.json();
+  assert.equal(proposals[0].id, proposal.id);
+  assert.equal(proposals[0].authorizationState, "authorized");
+
+  const { proposal: withTerms } = setProposalPromise(team.id, "design", proposal.id, promise, owner, home);
+  assert.equal((await readStage()).hasAuthorizedPromise, false);
+  authorize(withTerms.revision);
+  assert.equal(assertAuthorizedPromise(team.id, "design", proposal.id, home).authorized, true);
+  assert.deepEqual(await readStage(), { stage: "authorized", authorizationStates: ["authorized"], hasAuthorizedPromise: true });
+});
+
 test("studio summary agrees with the lane API and rejects writes", async (t) => {
   const { home, base } = await seedStudio(t);
   const request = (path, method = "GET", headers = ownerHeaders()) => fetch(base + path, { method, headers });
@@ -62,13 +108,13 @@ test("studio summary agrees with the lane API and rejects writes", async (t) => 
   assert.equal(response.status, 200);
   const { stages } = await response.json();
   assert.deepEqual(stages, { studio: {
-    captured: { stage: "captured", authorizationStates: [] },
-    exploring: { stage: "exploring", authorizationStates: ["none"] },
-    authorized: { stage: "authorized", authorizationStates: ["authorized"] },
-    stale: { stage: "exploring", authorizationStates: ["stale"] },
-    revoked: { stage: "exploring", authorizationStates: ["revoked"] },
-    spec: { stage: "exploring", authorizationStates: [] },
-    combined: { stage: "authorized", authorizationStates: ["authorized", "stale", "revoked"] },
+    captured: { stage: "captured", authorizationStates: [], hasAuthorizedPromise: false },
+    exploring: { stage: "exploring", authorizationStates: ["none"], hasAuthorizedPromise: false },
+    authorized: { stage: "authorized", authorizationStates: ["authorized"], hasAuthorizedPromise: true },
+    stale: { stage: "exploring", authorizationStates: ["stale"], hasAuthorizedPromise: false },
+    revoked: { stage: "exploring", authorizationStates: ["revoked"], hasAuthorizedPromise: false },
+    spec: { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
+    combined: { stage: "authorized", authorizationStates: ["authorized", "stale", "revoked"], hasAuthorizedPromise: true },
   } });
   for (const [lane, summary] of Object.entries(stages.studio)) {
     const reply = await request(`/__vibesquad/proposals?team=studio&lane=${lane}`);
@@ -98,10 +144,10 @@ test("studio summary reads legacy Inbox lanes through the proposal store", async
     return (await response.json()).stages.studio;
   };
   const stages = await readStages();
-  assert.deepEqual(stages["main-game"], { stage: "captured", authorizationStates: [] });
+  assert.deepEqual(stages["main-game"], { stage: "captured", authorizationStates: [], hasAuthorizedPromise: false });
   assert.equal(stages.corrupt, undefined);
   upsertProposal(team.id, "main-game", { id: "menu", title: "Menu" }, owner, home);
-  assert.deepEqual((await readStages())["main-game"], { stage: "exploring", authorizationStates: ["none"] });
+  assert.deepEqual((await readStages())["main-game"], { stage: "exploring", authorizationStates: ["none"], hasAuthorizedPromise: false });
 });
 
 test("stage summary preserves BOM-prefixed registry, inbox and proposal bytes", async (t) => {
@@ -118,14 +164,14 @@ test("stage summary preserves BOM-prefixed registry, inbox and proposal bytes", 
   const response = await fetch(base + stagePath, { headers: ownerHeaders() });
   assert.equal(response.status, 200);
   assert.deepEqual((await response.json()).stages.studio, {
-    captured: { stage: "captured", authorizationStates: [] },
-    exploring: { stage: "exploring", authorizationStates: ["none"] },
-    authorized: { stage: "authorized", authorizationStates: ["authorized"] },
-    stale: { stage: "exploring", authorizationStates: ["stale"] },
-    revoked: { stage: "exploring", authorizationStates: ["revoked"] },
-    spec: { stage: "exploring", authorizationStates: [] },
-    combined: { stage: "authorized", authorizationStates: ["authorized", "stale", "revoked"] },
-    "main-game": { stage: "captured", authorizationStates: [] },
+    captured: { stage: "captured", authorizationStates: [], hasAuthorizedPromise: false },
+    exploring: { stage: "exploring", authorizationStates: ["none"], hasAuthorizedPromise: false },
+    authorized: { stage: "authorized", authorizationStates: ["authorized"], hasAuthorizedPromise: true },
+    stale: { stage: "exploring", authorizationStates: ["stale"], hasAuthorizedPromise: false },
+    revoked: { stage: "exploring", authorizationStates: ["revoked"], hasAuthorizedPromise: false },
+    spec: { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false },
+    combined: { stage: "authorized", authorizationStates: ["authorized", "stale", "revoked"], hasAuthorizedPromise: true },
+    "main-game": { stage: "captured", authorizationStates: [], hasAuthorizedPromise: false },
   });
   for (const [index, file] of files.entries()) {
     assert.ok(readFileSync(file).equals(before[index]), `${file} bytes changed`);
@@ -142,7 +188,7 @@ test("stage summary authenticates a paired owner without writing auth files", as
 
   const response = await fetch(base + stagePath, { headers: { "x-vs-device-token": token } });
   assert.equal(response.status, 200);
-  assert.deepEqual((await response.json()).stages.studio.design, { stage: "captured", authorizationStates: [] });
+  assert.deepEqual((await response.json()).stages.studio.design, { stage: "captured", authorizationStates: [], hasAuthorizedPromise: false });
   assert.ok(readFileSync(devices).equals(before), "devices.json bytes changed");
   assert.throws(() => readFileSync(join(home, "local-token")), { code: "ENOENT" });
 });

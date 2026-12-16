@@ -21,7 +21,9 @@ const {
 } = await import("../server/proposals.mjs");
 const owner = { kind: "owner", id: "owner" };
 const agent = { kind: "agent", id: "buddy", role: "brainstorm" };
-const patch = { id: "menu", title: "Menu" };
+const patch = { id: "menu", title: "Menu", promise: {
+  kind: "explore", curiosity: "Can the menu be simpler?", experiment: "Compare two layouts", spendingLimit: { maxUnits: 1 },
+} };
 const input = { proposalId: patch.id, revision: 1 };
 const seed = (lane, status = "open") => upsertProposal("alpha", lane, { ...patch, status }, owner, root);
 const grant = (lane, data = input) => authorizeProposalBuild("alpha", lane, data, owner, root);

@@ -1,0 +1,91 @@
+.vs-context-chip {
+  display: inline-block;
+  max-inline-size: 100%;
+  padding: 2px 7px;
+  border: 1px solid color-mix(in srgb, currentColor 22%, transparent);
+  border-radius: 999px;
+  color: var(--muted, inherit);
+  font-size: 0.8em;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.vs-context-direction {
+  font-weight: 600;
+}
+
+.vs-context-build-id {
+  white-space: nowrap;
+}
+
+.boring-agent-header > .vs-project-context {
+  min-inline-size: 0;
+  flex: 0 3 auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@container (max-width: 850px) {
+  .boring-agent-header > .vs-project-context .vs-context-extra {
+    display: none;
+  }
+}
+
+.decision-card > .vs-context-chip {
+  align-self: flex-start;
+}
+
+.decision-card.dc-compact-pin {
+  align-self: flex-start;
+  max-inline-size: calc(100% - 16px);
+  box-sizing: border-box;
+}
+
+.dc-compact-pin .dc-summary {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.decision-card.dc-answer .dc-actions {
+  flex-flow: row wrap;
+}
+
+.dc-question-source .dc-summary,
+.dc-question-source .dc-decides {
+  margin: 0;
+}
+
+.vs-context-transfer {
+  display: block;
+}
+
+.vs-context-answer {
+  display: flex;
+  flex: none;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 6px;
+  box-sizing: border-box;
+  inline-size: min(100%, var(--measure-col, 48rem));
+  align-self: center;
+  padding: 8px;
+}
+
+.vs-context-answer label {
+  flex: 1 1 14rem;
+  overflow-wrap: anywhere;
+}
+
+.vs-context-answer textarea {
+  display: block;
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 56px;
+  padding: 6px 8px;
+  font: inherit;
+  font-size: var(--chat-font-size, 14px);
+  line-height: 1.45;
+  resize: vertical;
+}
