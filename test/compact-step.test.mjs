@@ -216,16 +216,18 @@ test("K2b agy lead past the soft flag: bare /compact, compacted -> no nudge, no 
   w.stop();
 });
 
-test("K2b agy lead past the hard cap: forced handoff at once, no compaction first", async () => {
+test("K2b agy lead past the hard cap: forced handoff at once, no compaction first", async (t) => {
   const { r, watch } = setup("ok");
-  r.agents.set("rn-al", lead("rn-al", "antigravity-cli"));
+  const agent = lead("rn-al", "antigravity-cli");
+  const tokens = LEAD_HARD_CAP_DEFAULT + 1;
+  agent.lastUsage = { contextWindowUsedTokens: tokens, inputTokens: tokens };
+  r.agents.set(agent.id, agent);
   const w = watch();
-  r.usage("rn-al", LEAD_HARD_CAP_DEFAULT + 1);
-  await tick(300);
+  t.after(() => w.stop());
+  await w.evaluate(agent);
   assert.equal(compacts(r).length, 0);
   assert.equal(r.created.length, 1);
   assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
-  w.stop();
 });
 
 test("second crossing without a drop under the re-arm line: no second compaction, the handoff runs", async () => {
