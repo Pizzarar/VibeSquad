@@ -11,6 +11,8 @@ import { basename, join, resolve } from "node:path";
 import test from "node:test";
 import {
   WORKTREE_CREATE_FETCH_TIMEOUT_MS,
+  archiveWorktree,
+  restoreArchivedWorktree,
   cleanupProjectsFolder,
   createManagedWorktree,
   defaultGit,
@@ -236,6 +238,44 @@ test("matchPathInRegistry resolves a managed sanctuary path to its team", () => 
 });
 
 // ── idea-79: node_modules junction ──────────────────────────────────────────────
+
+test("idea-2608: npm create and archive restore warn on sync failure and still link shared dependencies", () => {
+  const root = mkdtempSync(join(tmpdir(), "vs-npm-"));
+  const repo = join(root, "repo");
+  const sanctuary = join(root, "sanctuary");
+  const env = { VIBESQUAD_WORKTREES_DIR: sanctuary };
+  initRepo(repo);
+  const lock = JSON.stringify({ packages: { "node_modules/foo": { version: "1" } } });
+  writeFileSync(join(repo, "package-lock.json"), lock);
+  runGit(["add", "package-lock.json"], repo);
+  runGit(["-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "npm"], repo);
+  mkdirSync(join(repo, "node_modules/foo"), { recursive: true });
+  writeFileSync(join(repo, "node_modules/foo/live"), "ok");
+  const warnings = [];
+  const calls = [];
+  const opts = {
+    env, warn: (line) => warnings.push(line),
+    ensureDeps({ repoRoot, sourceDir }) {
+      calls.push([repoRoot, sourceDir]);
+      throw new Error("offline");
+    },
+  };
+  const wt = createManagedWorktree(repo, "unit-npm", opts);
+  assert.equal(wt.nodeModules, "linked");
+  writeFileSync(join(wt.path, "notes.txt"), "wip");
+  const archive = archiveWorktree(repo, wt.path, { branch: wt.branch, ledgerRoot: sanctuary });
+  assert.ok(archive.removed, JSON.stringify(archive));
+  const back = restoreArchivedWorktree(wt.branch, { ...opts, root: sanctuary, repoRoot: repo });
+  assert.ok(back.ok, JSON.stringify(back));
+  assert.equal(readFileSync(join(wt.path, "node_modules/foo/live"), "utf8"), "ok");
+  assert.deepEqual(calls, [[repo, wt.path], [repo, wt.path]]);
+  assert.equal(warnings.filter((line) => /dependency sync failed.*offline/.test(line)).length, 2);
+
+  writeFileSync(join(repo, "node_modules/.package-lock.json"), lock);
+  const next = createManagedWorktree(repo, "unit-npm-current", opts);
+  assert.equal(next.nodeModules, "linked");
+  assert.equal(calls.length, 2, "matching installed lock skips ensureDeps");
+});
 
 test("createManagedWorktree junctions node_modules, keeps it untracked, and sweep removes only the link", async () => {
   const { lstatSync, readFileSync, readdirSync } = await import("node:fs");

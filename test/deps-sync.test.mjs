@@ -2,7 +2,8 @@ import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -131,6 +132,42 @@ test("a blocked scope merge warns and never leaves a usable stamp", () => {
   assert.equal(warnings.length, 1);
   assert.equal(existsSync(f.stamp), false);
   assert.equal(installedLockMatches({ repoRoot: f.repoRoot, lockfileText: f.text }), false);
+});
+
+test("EPERM publishing a replacement restores the previous package, warns, and retries cleanly", (t) => {
+  const f = fixture();
+  const foo = join(f.dir, "foo");
+  put(join(foo, "package.json"), { version: "1" });
+  const warnings = [];
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, "renameSync", (from, to) => {
+    if (from.startsWith(join(f.dir, ".vs-new-")) && to === foo) {
+      assert.equal(existsSync(foo), false);
+      throw Object.assign(new Error("EPERM sharing violation"), { code: "EPERM" });
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.throws(() => ensureMainNodeModules({ ...f, logger: (msg) => warnings.push(msg) }), { code: "EPERM" });
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.match(warnings[0], /sharing violation/);
+  assert.equal(read(join(foo, "package.json")), '{"version":"1"}');
+  assert.equal(existsSync(f.stamp), false);
+  assert.equal(ensureMainNodeModules(f).status, "synced");
+  assert.equal(read(join(foo, "package.json")), '{"version":"2"}');
+  assert.ok(existsSync(f.stamp));
+});
+
+test("workspace manifest paths cannot escape staging", () => {
+  const f = fixture();
+  put(join(f.sourceDir, "package-lock.json"), { packages: { "node_modules/link": { link: true, resolved: "../outside" } } });
+  assert.throws(() => ensureMainNodeModules({ ...f, install: assert.fail }), /Invalid dependency path/);
+  assert.deepEqual(readdirSync(f.lockDir), []);
+  assert.equal(existsSync(f.stamp), false);
 });
 
 test("two concurrent callers serialize and install once without replacing the shared root", async () => {

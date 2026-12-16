@@ -8,6 +8,7 @@ import { appendFileSync, closeSync, openSync, chmodSync, existsSync, lstatSync, 
 import { homedir, tmpdir } from "node:os";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
+import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { buildCacheEnv, resolveManagedCacheRoot } from "./build-caches.mjs";
 import { killTrees } from "./proc-tree.mjs";
@@ -471,7 +472,7 @@ const URL_USERINFO = /([a-z][a-z0-9+.-]*:\/\/)[^/\s'@]+@/gi;
 export function createManagedWorktree(
   repoRoot,
   branch,
-  { baseRef, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall } = {},
+  { baseRef, git = defaultGit, env = process.env, warn = defaultStderrWarn, fetchTimeoutMs = WORKTREE_CREATE_FETCH_TIMEOUT_MS, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules } = {},
 ) {
   const cleanBranch = String(branch ?? "").trim();
   if (!cleanBranch || cleanBranch.startsWith("-")) {
@@ -505,7 +506,7 @@ export function createManagedWorktree(
     if (nodeModulesNote) warn(`worktree ${cleanBranch}: ${nodeModulesNote}`);
   } else {
     try {
-      nodeModules = linkNodeModules(repoRoot, dest, git);
+      nodeModules = syncAndLinkNodeModules(repoRoot, dest, { git, env, ensureDeps, warn });
     } catch {
       // best-effort: a worker can still npm ci
     }
@@ -517,6 +518,21 @@ export function createManagedWorktree(
     // best-effort: a worker can still build its own venv
   }
   return { path: dest, branch: cleanBranch, repoRoot: resolve(repoRoot), nodeModules, ...(nodeModulesNote ? { nodeModulesNote } : {}), venv };
+}
+
+// Sync before linking so a successful first install also fixes a missing source directory.
+// An offline install must still leave an existing shared tree available to the worker.
+function syncAndLinkNodeModules(repoRoot, dest, { git, env, ensureDeps, warn }) {
+  const file = join(dest, "package-lock.json");
+  try {
+    if (existsSync(file) && !installedLockMatches({ repoRoot, lockfileText: readFileSync(file, "utf8") })) {
+      const result = ensureDeps({ repoRoot, sourceDir: dest, env, logger: warn });
+      if (result?.error) throw new Error(result.error);
+    }
+  } catch (err) {
+    warn?.(`worktree ${basename(dest)}: shared dependency sync failed, node_modules may be stale (${err.message ?? err})`);
+  }
+  return linkNodeModules(repoRoot, dest, git);
 }
 
 /** idea-1801: a pnpm project (workspace file or pnpm lockfile at the root) must not get a node_modules junction. */
@@ -2539,7 +2555,7 @@ function readBlobs(repo, shas, git) {
  * links whose target exists, then re-capture and compare with the archive. Only a verified restore retires the ref (moved to
  * refs/vs-archive-restored/<unit>/<ms>, never deleted outright). Holds the sweep lock. Returns { ok, reason?, ... }.
  */
-export function restoreArchivedWorktree(unit, { root = resolveManagedWorktreeRoot(), repoRoot = null, git = defaultGit, now = Date.now(), lock = true, env = process.env, pnpmInstall = defaultPnpmInstall } = {}) {
+export function restoreArchivedWorktree(unit, { root = resolveManagedWorktreeRoot(), repoRoot = null, git = defaultGit, now = Date.now(), lock = true, env = process.env, pnpmInstall = defaultPnpmInstall, ensureDeps = ensureMainNodeModules, warn = defaultStderrWarn } = {}) {
   const name = String(unit ?? "").trim();
   const ref = archiveRef(name);
   const fail = (reason, extra = {}) => ({ ok: false, unit: name, reason, ...extra });
@@ -2561,13 +2577,13 @@ export function restoreArchivedWorktree(unit, { root = resolveManagedWorktreeRoo
   const release = lock ? acquireSweepLock(root) : () => {};
   if (!release) return fail("sweep-lock-busy");
   try {
-    return restoreUnlocked(name, ref, repo, { root, git, now, fail, env, pnpmInstall });
+    return restoreUnlocked(name, ref, repo, { root, git, now, fail, env, pnpmInstall, ensureDeps, warn });
   } finally {
     release();
   }
 }
 
-function restoreUnlocked(unit, ref, repo, { root, git, now, fail, env, pnpmInstall }) {
+function restoreUnlocked(unit, ref, repo, { root, git, now, fail, env, pnpmInstall, ensureDeps, warn }) {
   let commit, meta, parents;
   try {
     commit = String(git(["rev-parse", "--verify", `${ref}^{commit}`], repo)).trim();
@@ -2654,7 +2670,7 @@ function restoreUnlocked(unit, ref, repo, { root, git, now, fail, env, pnpmInsta
     }
   } else {
     try {
-      linkNodeModules(repo, dest, git);
+      syncAndLinkNodeModules(repo, dest, { git, env, ensureDeps, warn });
     } catch {}
   }
   try {
