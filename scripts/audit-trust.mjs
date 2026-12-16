@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parentPort, workerData } from 'node:worker_threads';
 import {
   classifyComms, detectPriorOptions, isOwnerInput, isSystemNotice,
   loadRuns, normalize, REPORT_EVIDENCE,
@@ -684,7 +685,11 @@ export function parseTrustArgs(args, now = Date.now()) {
   return { options, json, ...(evalFixture && { evalFixture }), ...(prefs && { prefs }) };
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+const isEntryPoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isEntryPoint && parentPort) {
+  // Match usage export's cached-only mode and leave the deadline to the caller.
+  parentPort.postMessage(await auditTrust({ since: workerData.since, cachedOnly: true }));
+} else if (isEntryPoint) {
   try {
     const { options, json, evalFixture, prefs } = parseTrustArgs(process.argv.slice(2));
     if (prefs) {

@@ -1,5 +1,37 @@
 # Trust telemetry
 
+## Baseline since November 8, 2026 UTC
+
+Live snapshot through December 15, 2026 at 9:08:50 PM ET (exclusive), starting at midnight UTC on November 8. The scan took 17.03 seconds. Reproduce the method on current data with `node scripts/audit-trust.mjs --since 2026-11-08 --cached-only`.
+
+The scan joined owner inputs and preceding replies from runner transcripts with team logs, Decision Desk references, inbox card timestamps, and merge records from the usage ledger. It applied current Haiku cache labels to 240 of 587 inputs (40.89%). The other 347 used the regex classifier, including deterministic approval and status matches. The run made zero model calls and did no backfill ($0). Haiku and regex agreed on 117 of 240 jointly classified inputs (48.75%). Agreement measures consistency between the two classifiers, with no human accuracy check in this run.
+
+| Communication signal | Count | Per 100 inputs |
+|---|---:|---:|
+| Presentation failures | 8 | 1.36 |
+| Perspective requests | 59 | 10.05 |
+| Misunderstood decisions | 13 | 2.21 |
+| Reversals | 12 | 2.04 |
+| Revision requests | 26 | 4.43 |
+| Other inputs | 469 | 79.90 |
+
+Presentation failures included six clarifications and two requests for missing options. The scan found zero repeated clarification clusters. The 12 reopened judgments came from reversal labels, with zero same-lane Desk re-asks meeting the 14-day and 0.6 token-overlap criteria.
+
+| Timing | Samples | Median | p90 |
+|---|---:|---:|---:|
+| Revision input to next lane evidence | 39 | 52.2 s | 96.6 min |
+| Card to plan handoff | 13 | 19.5 min | 3.14 days |
+| Handoff to done PASS | 77 | 2.66 hr | 18.8 hr |
+| Done PASS to matched Hub push | 6 | 30.8 s | 7.11 min |
+| Card to matched Hub push | 1 | 72.3 min | 72.3 min |
+| Desk ask to answer | 65 | 58.0 hr | 118 hr |
+
+Owner attention averaged 15.05 inputs per UTC day and 30.18 active minutes per day (1,177.02 total). The scan grouped inputs with gaps under ten minutes and counted at least one minute per group. The usage ledger yielded 0.64 owner touches per merged unit and a median stall unblock time of 4.10 minutes.
+
+The live transcript and log history available at scan time constrains coverage. The day averages include the partial final UTC day. Communication rates blend classifiers, and Haiku cache coverage can vary by time and cohort. Revision latency uses the next evidence on the same lane as a proxy for a completed revision. Ship timings require matching references and include stages whose ending event falls inside the window. The matched stages have different sample sizes, with one complete card-to-push chain.
+
+The daily Trust section uses the same cached-only calculation as usage export. It defaults to a rolling 24-hour window and follows the daily audit's `--since` override. A 60-second deadline covers the Trust pass, and a failed or timed-out pass emits one status line.
+
 ## Presentation preference contract
 
 Run `node scripts/audit-trust.mjs --prefs` for preference candidates. The default window starts December 1, 2026 UTC. `--since` and `--until` select another window, and `--json` returns the same candidates as structured data.

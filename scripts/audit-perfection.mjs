@@ -2,9 +2,9 @@
 // Perfection audit run (PLAN_PERFECTION_AUDIT A2). The run follows docs/lanes/perfection/AUDIT_BRIEF.md, which reads
 // docs/lanes/perfection/AUDIT_CHECKLIST.md.
 //   node scripts/audit-perfection.mjs [--since <ISO>] [--json]
-//       -> compact W1 scorecard (default window: last 24 hours) and preference candidates.
+//       -> compact W1 and Trust scorecards (default window: last 24 hours) and preference candidates.
 //   node scripts/audit-perfection.mjs collect [--dir <runner/agents>] [--since <ISO>] [--repo <git dir>]
-//       -> JSON { findings: [...], w1: [...], prefs: [...] } and readable summaries on stderr.
+//       -> JSON { findings: [...], w1: [...], trust: [...], prefs: [...] } and readable summaries on stderr.
 //   node scripts/audit-perfection.mjs file <findings.json|-> [--dry-run]
 //       -> files each finding as one inbox item (lane perfection, source "audit:perfection"), deduped against OPEN items and keys archived/rejected in the last 14 days.
 // A finding is { key, text, evidence, risky? }. `key` is the stable dedupe id; risky/owner-only ones also go to `vs log needs-you`.
@@ -13,6 +13,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { execFileSync, spawn } from 'node:child_process';
+import { Worker } from 'node:worker_threads';
 import { killTree } from '../runner/spawn.mjs';
 import { addInboxCards, readInboxCards, triageInboxCards, buildConciseTitle } from '../server/inbox.mjs';
 import { canonicalFamily, crossLineProviderOf, lineageOfModel, poolOfRun } from '../server/provider-registry.mjs';
@@ -278,7 +279,47 @@ async function w1Summary({ since }) {
 }
 
 const trustAudit = fileURLToPath(new URL('./audit-trust.mjs', import.meta.url));
+const TRUST_TIMEOUT_MS = 60_000;
 const PREFS_TIMEOUT_MS = 90_000;
+
+function formatTrustSummary(report) {
+  const { ownerInputs, buckets } = report.comms.overall;
+  const haiku = report.agreement.total;
+  const rate = ({ count, per100 }) => `${count} (${per100 ?? 'n/a'}/100)`;
+  const median = ({ medianMs, n }) => `${formatW1Duration(medianMs)} (n=${n})`;
+  const timing = (stats) => `${median(stats)}, p90 ${formatW1Duration(stats.p90Ms)}`;
+  const { revisionLatency, reopenedJudgments, timeToShip, ownerAttention } = report;
+  const { cardToHandoff, handoffToDone, doneToPushed, total } = timeToShip;
+  return [
+    `Trust (since ${today(Date.parse(report.window.since))}) | ${ownerInputs} inputs | Haiku-labelled ${haiku}, without Haiku ${ownerInputs - haiku}`,
+    `Presentation failures ${rate(buckets.presentation)} | Perspective requests ${rate(buckets.perspective)} | Repeated clarifications ${report.repeatedClarifications}`,
+    `Revision latency median ${timing(revisionLatency)} | Reopened ${reopenedJudgments.total} (${reopenedJudgments.reversals} reversals, ${reopenedJudgments.deskReasks} Desk re-asks)`,
+    `Ship medians | Card→handoff ${median(cardToHandoff)} | Handoff→done ${median(handoffToDone)} | Done→push ${median(doneToPushed)} | Total ${median(total)}`,
+    `Owner attention | ${ownerAttention.averageInputsPerDay ?? 'n/a'} inputs/day | ${ownerAttention.activeMinutes} active min | ${ownerAttention.ownerTouchesPerUnit ?? 'n/a'} touches/merged unit`,
+    `Desk answer latency median ${timing(ownerAttention.deskLatency)}`,
+  ];
+}
+
+export async function trustSummary({ since, script = trustAudit, timeoutMs = TRUST_TIMEOUT_MS } = {}) {
+  let worker;
+  let timer;
+  try {
+    const report = await new Promise((resolve, reject) => {
+      worker = new Worker(script, { workerData: { since }, execArgv: [] });
+      worker.once('message', resolve);
+      worker.once('error', reject);
+      worker.once('exit', (code) => reject(new Error(`Trust audit worker exited (${code})`)));
+      timer = setTimeout(() => resolve(null), timeoutMs);
+    });
+    if (report === null) return [`Trust: unavailable (timed out after ${timeoutMs / 1000}s)`];
+    return formatTrustSummary(report);
+  } catch {
+    return ['Trust: unavailable (trust audit failed)'];
+  } finally {
+    clearTimeout(timer);
+    if (worker) void worker.terminate();
+  }
+}
 
 export async function preferenceSummary({ script = trustAudit, timeoutMs = PREFS_TIMEOUT_MS } = {}) {
   let timer;
@@ -345,13 +386,15 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       ...(await newModelFindings({})),
     ];
     const w1 = await w1Summary({ since });
+    const trust = await trustSummary({ since });
     const prefs = await preferenceSummary();
-    if (!args.json) console.error([...w1, ...prefs].join('\n'));
-    console.log(JSON.stringify({ findings, w1, prefs }, null, 2));
+    if (!args.json) console.error([...w1, ...trust, ...prefs].join('\n'));
+    console.log(JSON.stringify({ findings, w1, trust, prefs }, null, 2));
   } else if (verb === undefined) {
     const w1 = await w1Summary({ since });
+    const trust = await trustSummary({ since });
     const prefs = await preferenceSummary();
-    console.log(args.json ? JSON.stringify({ w1, prefs }, null, 2) : [...w1, ...prefs].join('\n'));
+    console.log(args.json ? JSON.stringify({ w1, trust, prefs }, null, 2) : [...w1, ...trust, ...prefs].join('\n'));
   } else if (verb === 'file') {
     const src = args._[1];
     if (!src) { console.error('usage: audit-perfection.mjs file <findings.json|-> [--dry-run]'); process.exit(2); }
