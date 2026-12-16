@@ -1,5 +1,6 @@
 // idea-1707: engine callers spawn by ROLE, not by legacy profile name. (1) the converted role spawn prefers Go Flash and preserves
 // the old fallback routes; (2) a ratchet: legacy names do not appear in engine source outside the allow-list.
+import "./setup/hermetic.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
