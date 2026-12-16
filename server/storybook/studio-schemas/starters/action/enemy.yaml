@@ -1,0 +1,6 @@
+schemaVersion: 1
+type: enemy
+schema:
+  type: object
+  properties:
+    threat: { type: integer, minimum: 0 }

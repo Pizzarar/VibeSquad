@@ -1,0 +1,50 @@
+schemaVersion: 1
+violations:
+  - rule: NAR001
+    file: studio/narrative/dialogue/arrival.yaml
+    subject: dlg.arrival#wander
+    reason: The reachable node has no exit.
+  - rule: NAR002
+    file: studio/narrative/dialogue/arrival.yaml
+    subject: dlg.arrival#aside
+    reason: No edge reaches this node from start.
+  - rule: NAR003
+    file: studio/narrative/quests/collect_shells.yaml
+    subject: quest.collect_shells
+    reason: No giver, trigger, incoming unlock or prerequisite edge.
+  - rule: NAR004
+    file: studio/narrative/dialogue/workshop.yaml
+    subject: dlg.workshop#start
+    reason: A choice points to dlg.log#missing.
+  - rule: NAR005
+    file: studio/narrative/dialogue/log.yaml
+    subject: dlg.log#start
+    reason: The speaker npc.keeper is tombstoned.
+  - rule: NAR006
+    file: studio/narrative/quests/repair_lens.yaml
+    subject: quest.repair_lens
+    reason: repair_lens and calibrate_lens require each other.
+  - rule: NAR007
+    file: studio/narrative/flags/beacon.yaml
+    subject: beacon.inspected_bench
+    reason: The workshop choice sets the flag and no condition reads it.
+  - rule: NAR008
+    file: studio/narrative/flags/beacon.yaml
+    subject: beacon.has_oil
+    reason: The lit outcome requires true, the default is false, and nothing sets it.
+  - rule: NAR009
+    file: studio/narrative/quests/light_beacon.yaml
+    subject: quest.light_beacon#lit
+    reason: The ending needs has_oil, which has no obtainable true value.
+  - rule: NAR010
+    file: studio/narrative/dialogue/old_signal.yaml
+    subject: dlg.old_signal
+    reason: schemaVersion 99 is unsupported.
+  - rule: NAR011
+    file: studio/entities/npc/ada_copy.yaml
+    subject: npc.ada
+    reason: ada.yaml declares the same ID.
+  - rule: NAR012
+    file: studio/index.json
+    subject: studio/index.json
+    reason: A derived index sits inside studio.

@@ -52,3 +52,8 @@ Attribution format used across plans, commits, `CREDITS.md`, and release notes:
 - **godot-mcp-runtime** by `Erodenn` (Owen Sterling) (MIT, commit `3b8a4f31`, v4.0.1) — external dev tool: MCP server + `McpBridge` autoload used for Godot playtest debugging. Not vendored or copied into this repo. Copyright (c) 2025-2026 Owen Sterling.
 
 - Implemented Codex ACP adapter (probe, pricing, plan-limit placeholder) — Thanks to **codex-acp** by `Zed Industries`
+
+## Storybook Studio dependencies
+
+- **yaml 2.9.1** by `eemeli` (ISC) — Storybook Studio YAML parsing for the server and CLI.
+- **Ajv 8.20.0** by `Evgeny Poberezkin` and contributors (MIT) — development-only JSON Schema validation for the Studio fixtures.

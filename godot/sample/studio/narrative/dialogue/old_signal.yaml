@@ -1,0 +1,7 @@
+schemaVersion: 99
+id: dlg.old_signal
+start: start
+nodes:
+  start:
+    text: Two flashes mean safe harbor.
+    end: true

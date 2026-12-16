@@ -1,0 +1,9 @@
+schemaVersion: 1
+id: dlg.log
+speaker: npc.ada
+start: start
+nodes:
+  start:
+    text: The last keeper logged the tides here.
+    speaker: npc.keeper
+    end: true

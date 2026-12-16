@@ -1,0 +1,5 @@
+schemaVersion: 1
+id: npc.ada
+type: npc
+name: Ada
+home: loc.beacon

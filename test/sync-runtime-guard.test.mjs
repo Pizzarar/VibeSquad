@@ -214,6 +214,21 @@ test("idea-404: untracked files in server/, cli/, runner/, public/ never reach t
   assert.deepEqual(trackedRuntimeFiles(dir, "HEAD"), ["cli/vs.mjs", "public/p.txt", "runner/r.mjs", "scripts/restart-runtime.mjs", "server/a.mjs"]);
 });
 
+test("the Claude adapter imports from a freshly synced runtime", () => {
+  const dir = repo();
+  for (const entry of ["server", "runner"]) {
+    cpSync(join(import.meta.dirname, "..", entry), join(dir, entry), { recursive: true });
+  }
+  commitAll(dir, "runtime source");
+  const { runtime, env } = fakeInstall();
+  const res = syncRuntimeDir(dir, { env });
+  assert.equal(res.synced, true, res.error);
+  execFileSync(process.execPath, ["--input-type=module", "-e", 'await import("./runner/adapters/claude.mjs")'], {
+    cwd: runtime,
+    stdio: "pipe",
+  });
+});
+
 test("idea-496: package.json is synced so server-start reads the current version, not a stale one", () => {
   const dir = trackedRepo();
   put(dir, "package.json", JSON.stringify({ name: "vibesquad", version: "0.3.0" }));

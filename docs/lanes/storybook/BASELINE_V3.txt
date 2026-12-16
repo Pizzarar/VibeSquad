@@ -1,0 +1,7 @@
+Command: vs storybook check efi
+Date: 2026-12-15 5:28:18 PM ET (2026-12-15T22:28:18Z)
+VibeSquad origin/master SHA: 7ff23fc7cdd4f7e52439a57035513b5dfd498081
+
+vs: running an older build: 1 commit behind (7ff23fc vs 3552972). Rebuild.
+[STORYBOOK] sha=7d9517e6 #3=19 #5=2 #7=4 #8=120 #11=5 #14=6 #15=232 #16=14 #17=27 #18=2 #19=5 total=436
+[STORYBOOK] signals coverage=232 integrity=12 cohesion=72 signoff=5077

@@ -5,6 +5,7 @@ import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { findBrowser, snapSafeTmpdir } from '../browser-env.mjs';
 import { killTree, spawnNoShell, spawnErrorMessage } from '../spawn.mjs';
 import { lineReader } from './lines.mjs';
 import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
@@ -72,12 +73,21 @@ export function godotRuntimeSpec(home = os.homedir()) {
   return null;
 }
 // Reuse the owner's own playwright server config (browser/headless flags) when present, else a headless default.
-export function playwrightSpec(home = os.homedir()) {
+export function playwrightSpec(home = os.homedir(), { env = process.env, findExecutable = findBrowser } = {}) {
   try {
     const s = JSON.parse(readFileSync(path.join(home, '.claude.json'), 'utf8'))?.mcpServers?.playwright;
-    if (s?.command) return { command: s.command, args: s.args ?? [], env: s.env ?? {} };
+    if (s?.command || s?.url) return s;
   } catch { /* fall through to the default */ }
-  return { command: 'npx', args: ['-y', '@playwright/mcp@latest', '--headless', '--isolated'], env: {} };
+
+  const args = ['-y', '@playwright/mcp@latest', '--headless', '--isolated'];
+  const exe = findExecutable({ env });
+  if (exe) args.push('--executable-path', exe);
+  // Use snap's shared common directory when it exists and fits Chromium's socket path. A hidden TMPDIR
+  // falls back to /tmp only if common is unavailable or too long. Snap's private /tmp can leave profiles
+  // behind. Keep spec generation side-effect free and let the isolated MCP session manage its own dirs.
+  const tmpdir = env.TMPDIR || env.TMP || env.TEMP || '/tmp';
+  const safeTmp = snapSafeTmpdir({ exe, tmpdir, home });
+  return { command: 'npx', args, env: safeTmp && safeTmp !== tmpdir ? { TMPDIR: safeTmp } : {} };
 }
 
 // promptsDir: <runner home>/prompts (the Runner passes it); the tmpdir fallback only serves adapters built standalone.
@@ -117,7 +127,7 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
         // expands from its own process env (set by the runner's spawn env) when it starts the sidecar.
         const serverEnv = { ...spec.env, ...(env?.VS_AGENT_TOKEN ? { VS_AGENT_TOKEN: '${VS_AGENT_TOKEN}' } : {}) };
         const servers = { [spec.name]: { command: spec.command, args: spec.args, env: serverEnv } };
-        if (extra) servers.playwright = playwrightSpec(home);
+        if (extra) servers.playwright = playwrightSpec(home, { env });
         let godot = false;
         if (wantsGodotRuntime(meta)) {
           const g = godotRuntimeSpec(home);
