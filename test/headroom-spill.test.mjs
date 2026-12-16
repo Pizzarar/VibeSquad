@@ -12,6 +12,7 @@ import { poolQuota, resolveProfileWithFailover } from "../server/provider-failov
 import { loadTierLadder } from "../server/stakes-ladder.mjs";
 import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
 import { quotaSnapshot, roleSpawnProfile } from "../server/spawn-route.mjs";
+import { formatReviewWaits } from "../server/review-writer.mjs";
 import { resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { OVERRIDE_REASON } from "../server/route-override.mjs";
 import { priceFor } from "../runner/adapters/pricing.mjs";
@@ -256,6 +257,76 @@ test("spawn admission serializes unknown canaries and rolls back a failed runner
     await results.find(r => r.status === "fulfilled").value();
     await (await dispatch())();
   } finally { stop(); }
+});
+
+test("Review spills past soft Claude while UX Review can still use its last four points", async () => {
+  const slots = createDispatchSlots();
+  const usage = [sample("claude", 91), sample("antigravity-cli", 95), sample("opencode-go", 10)];
+  const hit = (role, writer = "codex") => roleSpawnProfile(role, {
+    ...quotaSnapshot(usage, [], { role }), slots, directClaude: true, writerFamilies: [writer],
+  });
+  const ux = hit("ux-review");
+  assert.equal(ux.route.provider, "claude");
+  assert.equal(ux.route.capped, false);
+  assert.equal(ux.reviewWaits, undefined);
+  const review = hit("review");
+  assert.equal(review.route.provider, "opencode-go");
+  assert.equal(review.reviewWaits, undefined);
+
+  const quota = poolQuota("claude", usage);
+  for (let i = 0; i < 4; i++) await slots.reserve("claude", "ux-review", quota, `ux-${i}`);
+  await assert.rejects(slots.reserve("claude", "ux-review", quota), /reserved/);
+  const mixed = hit("ux-review");
+  assert.equal(mixed.route.capped, true);
+  assert.equal(mixed.reviewWaits.kind, "capped");
+  assert.deepEqual(mixed.reviewWaits.reservedOn, ["claude"]);
+  assert.deepEqual(mixed.reviewWaits.waitingOn, ["antigravity-cli"]);
+  const resets = { claude: "2099-12-31", "antigravity-cli": "2099-12-25" };
+  const text = formatReviewWaits({ ...mixed.reviewWaits, resets });
+  assert.match(text, /claude temporarily reserved .*headroom/);
+  assert.match(text, /antigravity-cli capped until 2099-12-25/);
+  assert.doesNotMatch(text, /claude capped|2099-12-31/);
+
+  const only = hit("ux-review", "gemini").reviewWaits;
+  assert.equal(only.kind, "reserved");
+  assert.deepEqual(only.waitingOn, []);
+  assert.deepEqual(only.reservedOn, ["claude"]);
+  const retry = formatReviewWaits({ ...only, resets });
+  assert.match(retry, /claude temporarily reserved .*retry .*when leases finish/);
+  assert.doesNotMatch(retry, /capped until|cap clears|no other review family/);
+  await slots.finish("ux-0");
+  assert.equal(hit("ux-review").reviewWaits, undefined);
+});
+
+test("a disabled alternative does not hide a temporary UX Review wait or override a hard cap", async () => {
+  const profilesPath = join(dir, "ux-disabled.json");
+  writeFileSync(profilesPath, JSON.stringify({ providers: { disabled: ["antigravity-cli"] } }));
+  const slots = createDispatchSlots();
+  await slots.reserve("claude", "ux-review", { usedPct: 94, hard: 95 }, "last-point");
+  const hit = caps => roleSpawnProfile("ux-review", {
+    ...quotaSnapshot([sample("claude", 94)], [], { profilesPath, role: "ux-review" }),
+    profilesPath, slots, caps, writerFamilies: ["codex"],
+  }).reviewWaits;
+  const waits = hit([]);
+  assert.deepEqual(waits.disabledOn, ["antigravity-cli"]);
+  assert.deepEqual(waits.reservedOn, ["claude"]);
+  assert.deepEqual(waits.waitingOn, []);
+  const text = formatReviewWaits(waits);
+  assert.match(text, /retry .*when leases finish.*re-enable antigravity-cli/);
+  assert.doesNotMatch(text, /waiting will not help|capped until/);
+  const manual = hit(["claude"]);
+  assert.deepEqual(manual.waitingOn, ["claude"]);
+  assert.equal(manual.reservedOn, undefined);
+  assert.deepEqual(manual.disabledOn, ["antigravity-cli"]);
+});
+
+test("UX Review waits for a running quota canary without a reset hint", async () => {
+  const slots = createDispatchSlots();
+  await slots.reserve("claude", "ux-review", {}, "probe");
+  const { reviewWaits } = roleSpawnProfile("ux-review", { slots, directClaude: true, writerFamilies: ["gemini"] });
+  assert.deepEqual(reviewWaits.waitingOn, []);
+  assert.deepEqual(reviewWaits.reservedReasons, { claude: "canary-in-flight" });
+  assert.match(formatReviewWaits(reviewWaits), /claude temporarily reserved .*canary in flight.*retry .*canary finishes/);
 });
 
 test("one reserved point crosses soft, then release restores the healthy first choice", async () => {
