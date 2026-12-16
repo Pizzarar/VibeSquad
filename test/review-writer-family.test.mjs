@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { verifiedIdentity } from "./helpers/agent-token.mjs";
@@ -372,7 +373,7 @@ function withEnv(fn) {
   };
 }
 
-function harness({ usage = [], cappedProviders = {}, queueInboxCard, capGo = true } = {}) {
+function harness({ usage = [], cappedProviders = {}, queueInboxCard, dispatchSlots, capGo = true } = {}) {
   const before = new Map();
   const on = new Map();
   const server = {
@@ -387,6 +388,7 @@ function harness({ usage = [], cappedProviders = {}, queueInboxCard, capGo = tru
   };
   // These hook cases exercise the original writer families and their cross-line fallback.
   const stop = createPlugin({
+    dispatchSlots,
     usageProviders: () => capGo ? [...usage, { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 }] : usage,
     cappedProviders: capGo ? { [OPENCODE_GO_POOL]: { capped: true }, ...cappedProviders } : cappedProviders,
     log: () => {},
@@ -714,6 +716,33 @@ test(
 );
 
 const row = (id, usedPct) => ({ id, status: "ok", usedPct, remainingPct: 100 - usedPct });
+
+test("idea-2601: role and legacy review refusals only show the binding quota reset", withEnv(async () => {
+  const dispatchSlots = createDispatchSlots();
+  for (let i = 0; i < 4; i++) await dispatchSlots.reserve("claude", "ux-review", { usedPct: 91, hard: 95 }, `ux-${i}`);
+  const weekly = "2099-12-31T00:00:00.000Z";
+  const reset = "2099-12-25T00:00:00.000Z";
+  const usage = [
+    { ...row("claude", 91), windows: [{ window: "weekly", usedPct: 91, resetsAt: weekly }] },
+    { ...row("antigravity-cli", 95), windows: [{ window: "5h", usedPct: 95, resetsAt: reset }] },
+    row("agy-claude", 100), row("opencode", 100),
+  ];
+  const h = harness({ usage, dispatchSlots });
+  try {
+    for (const profile of ["UX Review", "Review", "Review - Gemini", "Review - Sonnet"]) {
+      const provider = profile === "Review - Gemini" ? "antigravity-cli" : "claude";
+      await assert.rejects(h.spawn({ provider }, { labels: LABELS(profile, { [WRITER_FAMILY_LABEL]: "codex" }) }), e => {
+        assert.equal(e.code, "REVIEW_WAITS_WRITER_FAMILY", e.message);
+        assert.match(e.message, /claude temporarily reserved .*headroom/);
+        assert.ok(e.message.includes(`antigravity-cli capped until ${reset}`), e.message);
+        assert.ok(!e.message.includes(weekly), e.message);
+        return true;
+      }, profile);
+    }
+  } finally {
+    h.stop?.();
+  }
+}));
 
 test(
   "M3: legacy Review - Gemini on a Claude-written branch, agy past soft only -> stays on agy (no failover to Review - Sonnet, no wait)",
