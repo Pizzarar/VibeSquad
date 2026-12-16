@@ -6326,6 +6326,13 @@ body, :root[data-theme="light"] body { background-color: var(--bg); background-i
 .usage-efficiency, .usage-workflows { margin-top: var(--sp-4, 16px); padding: var(--sp-4, 16px); background: var(--navy); border: 1px solid var(--line); border-radius: 10px; display: flex; flex-direction: column; gap: var(--sp-3, 12px); }
 .usage-cohort-tiles, .usage-saving-cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--sp-3, 12px); }
 .usage-cohort-tile, .usage-saving-card { display: flex; flex-direction: column; gap: var(--sp-1, 4px); padding: var(--sp-3, 12px); background: var(--panel-alt); border: 1px solid var(--line); border-radius: 8px; min-width: 0; }
+/* Share label, value, and detail rows so wrapped labels keep values aligned. */
+.usage-saving-card {
+  display: grid;
+  grid-row: span 3;
+  grid-template-rows: subgrid;
+  overflow-wrap: anywhere;
+}
 .usage-cohort-label { color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 .usage-cohort-value { font-size: 22px; line-height: 1.1; }
 .usage-cohort-value small { font-size: 11px; color: var(--muted); }
