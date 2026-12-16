@@ -420,6 +420,7 @@ export function restartDrainPending(vsHome, { now = Date.now() } = {}) {
 
 /** The refusal line for `action` ("npm test", "sync-runtime") while restartDrainPending() is non-null. */
 export function drainPendingMessage(action, pending, hint = "") {
+  if (pending.active) return `${action} refused: ${pending.active} is in progress. Hold full suites until it ends (vs restart status). ${hint} Owner override: ${DRAIN_OVERRIDE_FLAG} or ${DRAIN_OVERRIDE_ENV}=1.`;
   const who = (pending.leads ?? []).map((l) => `${l.lane} lead ${l.leadId}${l.leadTitle ? ` (${l.leadTitle})` : ""}`).join("; ");
   return `${action} refused: a VS restart is waiting on a coordinated drain (it deferred ${pending.ageMin} min ago, ` +
     `${pending.deferral?.file ?? "~/.vibesquad/restart-<ts>.json"}${who ? `; leads asked to drain: ${who}` : ""}). ` +
@@ -461,9 +462,10 @@ function runVsLog(args, env = process.env) {
  * line in the first asked lead's lane (so the leads holding their suites see who went ahead). A failed log does not undo
  * the owner's OK; the note says so and asks to tell the leads.
  */
-export function checkDrainGuard(action, { vsHome, env = process.env, override = false, now = Date.now(), hint = "", logVs = runVsLog } = {}) {
+export function checkDrainGuard(action, { vsHome, env = process.env, override = false, now = Date.now(), hint = "", active = null, logVs = runVsLog } = {}) {
   let pending = null;
   try { pending = restartDrainPending(vsHome, { now }); } catch { pending = null; } // an unreadable home leaves the entry as it was
+  if (!pending && active) pending = { active };
   if (!pending) return { ok: true };
   if (!override) return { ok: false, pending, message: drainPendingMessage(action, pending, hint) };
   if (!drainOverrideOwner(env)) {
@@ -471,7 +473,8 @@ export function checkDrainGuard(action, { vsHome, env = process.env, override = 
   }
   const lead = pending.leads?.[0];
   const file = pending.deferral?.file ? path.basename(pending.deferral.file) : "restart-<ts>.json";
-  const text = `drain-override ${action}: the owner went ahead during the coordinated drain (restart deferred ${pending.ageMin} min ago, ${file})`;
+  const reason = pending.active ?? `restart deferred ${pending.ageMin} min ago, ${file}`;
+  const text = `drain-override ${action}: the owner went ahead during the coordinated drain (${reason})`;
   const logged = logVs(["log", "restart-feedback", text, ...(lead ? ["--team", lead.team, "--lane", lead.lane] : [])], env);
   const note = logged.ok
     ? `${action}: ${DRAIN_OVERRIDE_FLAG}: going ahead during the coordinated drain (owner's per-run OK; logged restart-feedback in ${lead ? `${lead.team}/${lead.lane}` : "the log"}).`

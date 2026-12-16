@@ -17,9 +17,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { checkDrainGuard, DRAIN_OVERRIDE_FLAG, drainOverrideRequested } from "../server/restart-coord.mjs";
+import { suiteStartBlocker } from "../server/restart-request.mjs";
 import { checkTestTmp, childEnv, sweepTestScratch, testTmpdirEnv, testTmpdirOverride } from "./test-child-env.mjs";
 import { startWatchdog, DEFAULT_FILE_IDLE_MS } from "./test-watchdog.mjs";
-import { finishSlot, slotHolder, suitePaths, tryAcquireSlot, waitForSlot } from "./suite-lock.mjs";
+import { cancelSlot, finishSlot, slotHolder, suitePaths, tryAcquireSlot, waitForSlot } from "./suite-lock.mjs";
 import { DEFAULT_SUITE_GLOBS } from "./suite-globs.mjs";
 import { ensureTestLockDir } from "../cli/fifo-queue.mjs";
 import { readLock } from "../runner/lock.mjs";
@@ -66,7 +67,7 @@ const vsHome = process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad
 let drainOverridden = false;
 function drainRefusal(action) {
   if (!run.full || drainOverridden) return null;
-  const g = checkDrainGuard(action, { vsHome, override: ignoreDrain, hint: "Targeted runs (npm test -- <files>) still go." });
+  const g = checkDrainGuard(action, { vsHome, active: suiteStartBlocker(vsHome), override: ignoreDrain, hint: "Targeted runs (npm test -- <files>) still go." });
   if (!g.ok) return g.message;
   if (g.overridden) { drainOverridden = true; console.error(g.note); } // logged once per run
   return null;
@@ -125,6 +126,15 @@ if (queue) {
     console.error(`npm test refused: another suite is running (${who(holder)}, lock ${lockFile}). Only one suite at a time; ask the lead for the slot, or wait for it with npm test -- --queue.`);
     process.exit(1);
   }
+}
+
+// Publish our claim before the last guard read. Either the runtime sees
+// this holder before stopping or we see its restart lock before spawning.
+const lateRefusal = drainRefusal(queue ? "npm test -- --queue" : "npm test");
+if (lateRefusal) {
+  cancelSlot(paths, slot);
+  console.error(lateRefusal);
+  process.exit(1);
 }
 
 // Pin the human reporter to spec: Node's default is spec on a TTY (and on every stream from Node 23) but tap on a non-TTY

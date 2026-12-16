@@ -38,7 +38,7 @@ import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { withFileLock, withFileLockSync } from "./file-lock.mjs";
 import { liveFullSuite, suiteDescription } from "../cli/suite-slot.mjs";
-import { pidAlive } from "../runner/lock.mjs";
+import { pidAlive, readLock } from "../runner/lock.mjs";
 import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { checkStampAgainstTip, readBuildStamp } from "./stale-runtime.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
@@ -209,6 +209,19 @@ function mutateAsync(home, fn) {
 /** The current (open or last finished) request, or null. */
 export function readRestartRequest(home) {
   return readDoc(requestPath(home)).current;
+}
+
+// Suite-only gate. Sync must still run during a request. The runtime takes
+// its lock before detection and holds it through stop, even without /health.
+// Bound stale files by the existing firing timeout, including extended waits.
+export function suiteStartBlocker(home, now = Date.now()) {
+  const lock = readLock(path.join(vsHomeOf(home), "restart-runtime.lock"));
+  if (lock && now - lock.at < FIRING_TIMEOUT_MS && pidAlive(lock.pid)) return `restart pid ${lock.pid}`;
+  let req;
+  try { req = readRestartRequest(home); } catch { return null; }
+  if (!requestHoldsDrain(req, now)) return null;
+  if (req.state !== "firing" && !(now < Date.parse(req.deadline))) return null;
+  return `restart request ${req.id}`;
 }
 
 /**

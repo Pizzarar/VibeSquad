@@ -93,6 +93,12 @@ export function tryAcquireSlot(paths, { pid = process.pid, agentId = callerAgent
   return slot;
 }
 
+/** A drain won the race to start. Drop only this claim, without publishing a result. */
+export function cancelSlot(paths, slot) {
+  releaseMirror(paths.lock, slot);
+  releaseMirror(slot.legacyLock, slot);
+}
+
 /**
  * End of the run: write the result record (before the release, so a stealer that finds the lock still there sees the
  * result and writes no died record), then drop the lock. Skips the record if another run has already taken the lock over.
