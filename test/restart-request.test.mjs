@@ -1063,7 +1063,7 @@ test("idea-1406: restart completion compares build-stamp.commit to requested tip
   assert.equal(readRestartRequest(homeOk).result.ok, true);
 });
 
-test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache worktree without touching dirty main checkout, and refuses non-ancestor folded tips", async () => {
+test("ideas 1406/2615: runSyncAsync guards folded tips, runs the selected sync and bootstraps from a stale checkout", async () => {
   const repo = tmp();
   const git = (...a) => execFileSync("git", ["-C", repo, ...a], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim();
   git("init", "-q", "-b", "master");
@@ -1090,10 +1090,15 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
   mkdirSync(path.join(repo, "scripts"));
   writeFileSync(path.join(repo, "scripts", "tip-only.mjs"), "tip-only");
   const deps = path.join(repo, "server", "deps-sync.mjs");
-  writeFileSync(deps, readFileSync(deps, "utf8").replace('  const manifest = (path) =>', `
-  if (!info(join(env.VIBESQUAD_RUNTIME_DIR, "sync.lock"))) throw new Error("missing runtime lock");
-  writeFileSync(join(env.VIBESQUAD_HOME, "deps-ran"), JSON.stringify({ repoRoot, commit }));
-  const manifest = (path) =>`));
+  writeFileSync(deps, `
+    import { existsSync, writeFileSync } from "node:fs";
+    import { join } from "node:path";
+    export function installedLockMatches() { return true; }
+    export function ensureMainNodeModules({ repoRoot, commit, env }) {
+      if (!existsSync(join(env.VIBESQUAD_RUNTIME_DIR, "sync.lock"))) throw new Error("missing runtime lock");
+      writeFileSync(join(env.VIBESQUAD_HOME, "deps-ran"), JSON.stringify({ repoRoot, commit }));
+    }
+  `);
   git("add", ".");
   git("commit", "-qm", "tip");
   const tipSha = git("rev-parse", "HEAD");
@@ -1179,6 +1184,11 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
   assert.equal(readFileSync(missing, "utf8"), "tip-only");
   assert.equal(JSON.parse(readFileSync(path.join(fresh.VIBESQUAD_HOME, "deps-ran"))).commit, tipSha);
   assert.equal(readFileSync(path.join(desktop, "build-stamp.json"), "utf8"), "other-lane-build");
+  // A trusted commit whose module fails to load must never fall back to the working tree's sync.
+  git("update-ref", "refs/remotes/origin/master", divergedSha);
+  const broken = await runSyncAsync({ env, tip: divergedSha });
+  assert.match(broken.reason, /unmerged sync code executed/);
+  assert.equal(JSON.parse(readFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"))).commit, tipSha);
   assert.deepEqual(readdirSync(path.join(env.XDG_CACHE_HOME, "vibesquad-sync-worktrees")), []);
 });
 
