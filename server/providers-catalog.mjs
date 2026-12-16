@@ -1322,8 +1322,10 @@ function* mergedUnitsSteps(head, raw, numstatRaw) {
     const rounds = maxR > 0 ? maxR : fixCount;
     const branch = mergeSubjectBranch(c.subject);
     const branchShas = [c.sha, ...side.map((k) => k.sha)]; // usa-60: commits a reviewer verdict hash can name (merge + merged side)
-    const loc = numstat.get(c.sha) ?? { locAdded: 0, locDeleted: 0, filesChanged: 0 };
-    units.push({ sha: c.sha, unit: branch, code, reviewRounds: rounds, mergedAt: Number.isFinite(Number(c.ct)) ? new Date(Number(c.ct) * 1000).toISOString() : null, firstBranchCtMs: firstCt === null ? null : firstCt * 1000, subject: c.subject, locAdded: loc.locAdded, locDeleted: loc.locDeleted, filesChanged: loc.filesChanged, branchShas });
+    // A missing numstat entry (including a failed log) is distinct from a known zero-line merge.
+    const loc = numstat.get(c.sha) ?? { locAdded: 0, locDeleted: 0, filesChanged: 0, locIncomplete: true };
+    const mergedAtMs = c.ct?.trim() ? tsMs(Number(c.ct) * 1000) : null;
+    units.push({ sha: c.sha, unit: branch, code, reviewRounds: rounds, mergedAt: mergedAtMs === null ? null : new Date(mergedAtMs).toISOString(), firstBranchCtMs: firstCt === null ? null : firstCt * 1000, subject: c.subject, ...loc, branchShas });
   }
   // A unit's sha is never excluded (mainline and side are disjoint), so the two sets never overlap.
   units.excluded = excluded;
@@ -2974,8 +2976,13 @@ function buildByWorkflow(merged, agentById) {
   }).sort((a, b) => b.units - a.units || a.workflowMode.localeCompare(b.workflowMode));
 }
 
-/** Counterfactual savings vs a solo monolithic Opus workflow. Baselines are commented inline; divide-by-zero -> null. */
-function buildSavings(merged, totals, lanes, agents, rows = []) {
+function hasCompleteLoc(unit) {
+  return !unit.locIncomplete && Number.isSafeInteger(unit.locAdded) && unit.locAdded >= 0
+    && Number.isSafeInteger(unit.locDeleted) && unit.locDeleted >= 0;
+}
+
+/** Counterfactual savings vs a solo monolithic Opus workflow. Baselines are commented inline. */
+function buildSavings(merged, totals, lanes, agents, rows, { dated, unknownMergeDate }) {
   const inputTokens = totals.inputTokens ?? 0;
   const outputTokens = totals.outputTokens ?? 0;
   // (a) Role-tier routing savings (usa-31): price non-Opus tokens at Opus 5.5 tier rates and compare against actual spend.
@@ -3033,6 +3040,14 @@ function buildSavings(merged, totals, lanes, agents, rows = []) {
 
   const totalLocChanged = merged.reduce((s, u) => s + (u.locAdded ?? 0) + (u.locDeleted ?? 0), 0);
   const mergedUnits = merged.length;
+  // Keep the historical best-effort calculation for undated requests. A partial LOC sum
+  // is still useful for display, but cannot support a dated cost per 100 LOC.
+  const incompleteLoc = dated && !merged.every(hasCompleteLoc);
+  let ratioNote;
+  if (unknownMergeDate) ratioNote = "Both ratios are unavailable because some merge dates are unknown. LOC counts only known merges in the window.";
+  else if (dated && !mergedUnits) ratioNote = "Both ratios are unavailable because no units merged in the window.";
+  else if (incompleteLoc) ratioNote = "Cost per 100 LOC is unavailable because LOC data is incomplete. The LOC total includes only recorded changes.";
+  else if (dated && !totalLocChanged) ratioNote = "Cost per 100 LOC is unavailable because the merged units changed zero lines.";
   return {
     routingSavingsUsd,
     soloOpusBaselineUsd,
@@ -3047,8 +3062,9 @@ function buildSavings(merged, totals, lanes, agents, rows = []) {
     activeAgentWorkMs: Math.round(activeAgentWorkMs),
     wallClockActiveSpanMs: Math.round(wallClockActiveSpanMs),
     totalLocChanged,
-    costPer100Loc: totalLocChanged > 0 ? (actualCostUsd / totalLocChanged) * 100 : null,
-    costPerMergedUnit: mergedUnits > 0 ? actualCostUsd / mergedUnits : null,
+    costPer100Loc: !unknownMergeDate && !incompleteLoc && totalLocChanged > 0 ? (actualCostUsd / totalLocChanged) * 100 : null,
+    costPerMergedUnit: !unknownMergeDate && mergedUnits > 0 ? actualCostUsd / mergedUnits : null,
+    ...(ratioNote && { ratioNote }),
   };
 }
 
@@ -3341,6 +3357,7 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
     dispatchBurstAll: u.dispatchBurstAll ?? null,
     locAdded: u.locAdded ?? 0,
     locDeleted: u.locDeleted ?? 0,
+    ...(!hasCompleteLoc(u) && { locIncomplete: true }),
     filesChanged: u.filesChanged ?? 0,
     fixedAfterMerge: !!u.fixAfterMerge,
   }));
@@ -5027,6 +5044,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       sha: r.sha, unit: r.unit ?? null, code: null, reviewRounds: r.reviewRounds ?? 0,
       mergedAt: r.ts ?? null, mergedAtMs: toMs(r.ts), firstBranchCtMs: null, subject: "",
       locAdded: r.locAdded ?? 0, locDeleted: r.locDeleted ?? 0, filesChanged: r.filesChanged ?? 0,
+      ...(!hasCompleteLoc(r) && { locIncomplete: true }),
       lane: r.lane ?? null, laneSource: r.lane ? (r.laneSource && r.laneSource !== "none" ? r.laneSource : "ledger") : "none", squad: r.squad ?? null, repo: r.repo ?? null,
       implementerProfile: r.implementerProfile ?? null, implementerProvider: r.implementerProvider ?? null, implementerAgentId: null, ...(Array.isArray(r.implementerShares) ? { implementerShares: r.implementerShares } : {}),
       // usa-58: ledger rows keep the profile, not the run id, so they can never count as attributed: say why (every miss carries a reason)
@@ -5048,13 +5066,20 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const byDayFinal = by("day");
   if (foldedDayRows.length) for (const d of foldedDayRows) byDayFinal.push({ day: d.day, ...addStats(zeroStats(), d) });
   const byWorkflow = buildByWorkflow(merged, agentById);
-  // usa-65: fold merged unit counts + first-try PASS into providerFamily in the same [since, until] window as byProvider.
-  for (const u of merged) {
-    if (!u.implementerProvider) continue;
-    if (since || until) {
-      const uDay = typeof u.mergedAt === "string" && u.mergedAt.length >= 10 ? u.mergedAt.slice(0, 10) : null;
-      if (!uDay || (since && uDay < since) || (until && uDay > until)) continue;
+  // Raw and ledger units are already Squad-filtered. Share the inclusive UTC window
+  // between provider families and Savings, leaving the historical merge list intact.
+  const dated = !!(since || until);
+  let unknownMergeDate = false;
+  const windowUnits = dated ? merged.filter((u) => {
+    const day = u.mergedAtMs === null ? null : dayOf(u.mergedAtMs);
+    if (!day) {
+      unknownMergeDate = true;
+      return false;
     }
+    return !(since && day < since) && !(until && day > until);
+  }) : merged;
+  for (const u of windowUnits) {
+    if (!u.implementerProvider) continue;
     const ft = unitFirstTry(u);
     for (const p of unitParts(u, null)) { // usa-68: a split unit credits each share's own provider/family and spend
       const fam = familyKeyOf(p.family);
@@ -5089,7 +5114,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   for (const list of providerFamiliesByProvider.values()) {
     list.sort((a, b) => b.units - a.units || b.costUsd - a.costUsd || b.runs - a.runs || a.family.localeCompare(b.family));
   }
-  const savings = buildSavings(merged, totalsFinal, lanes, agents, rows);
+  const savings = buildSavings(windowUnits, totalsFinal, lanes, agents, rows, { dated, unknownMergeDate });
   const cohorts = buildCohorts(merged);
   const burstCohorts = buildBurstCohorts(merged);
   const floor = buildFloor(merged, agents, totalsFinal);
@@ -5230,6 +5255,22 @@ function exportScorecards({ home, since, until, now }, clock) {
   return entry.promise;
 }
 
+const HISTORICAL_EXPORT_NOTE = `For until dates before the scorecard baseline (${SCORECARD_BASELINE}), supply an explicit since date on or before until.`;
+const TOTALS_NOTE = "Totals count usage by activity date, including work on units that have not merged.";
+const DATED_SAVINGS_NOTE = "Savings uses spend in this window and units merged in it, including their added and deleted lines. Parallel speedup uses all history.";
+
+function exportRange(from, to) {
+  if (!from && !to) return "all history";
+  if (from === to) return `${from} (UTC)`;
+  if (from && to) return `${from} through ${to} (UTC, inclusive)`;
+  return `${from ? `since ${from}` : `through ${to}`} (UTC, inclusive)`;
+}
+
+function exportScope(squad, window) {
+  const label = squad ? `Squad ${squad}` : "all Squads";
+  return window ? `${label} · ${exportRange(window.since, window.until)}` : label;
+}
+
 /** Build the benchmark payload. Date filters use inclusive UTC days. */
 export async function getUsageExport({ home, since, until, now = Date.now, usageReview, ...opts } = {}) {
   home = resolve(home || vibesquadHome());
@@ -5247,7 +5288,7 @@ export async function getUsageExport({ home, since, until, now = Date.now, usage
   const end = endDay === undefined ? undefined : endDay + 86400_000;
   if (scorecardStart >= (end ?? snapshot + 1)) {
     const message = !since && end !== undefined
-      ? `For until dates before the scorecard baseline (${SCORECARD_BASELINE}), supply an explicit since date on or before until.`
+      ? HISTORICAL_EXPORT_NOTE
       : `Usage export since (default ${SCORECARD_BASELINE} for scorecards) must precede the end of the window`;
     throw Object.assign(new Error(message), { status: 400 });
   }
@@ -5268,8 +5309,12 @@ export async function getUsageExport({ home, since, until, now = Date.now, usage
   });
   return {
     ...usage, ...scorecards, actualCostByPool, paidWeek: { weekStartDay, weekEndDay },
-    note: usage.note + " savings.actualCostUsd is API-equivalent. Weekly paidUsd includes the amortized subscription and metered API spend."
-      + " paidWeek covers seven inclusive UTC dates (YYYY-MM-DD) ending on the rollup day or until, whichever is earlier.",
+    note: usage.note + ` Totals and Savings cover ${exportScope(usage.squad, usage[EXPORT_SCOPE])}. ${TOTALS_NOTE}`
+      + (since || until ? ` ${DATED_SAVINGS_NOTE}` : "")
+      + " savings.actualCostUsd is API-equivalent. Weekly paidUsd includes the amortized subscription and metered API spend."
+      + " paidWeek and actualCostByPool cover all Squads even with a Squad filter."
+      + " paidWeek covers seven inclusive UTC dates (YYYY-MM-DD) ending on the rollup day or until, whichever is earlier."
+      + ` ${HISTORICAL_EXPORT_NOTE}`,
   };
 }
 
@@ -5281,22 +5326,16 @@ export function usageToMarkdown(u) {
   lines.push(`Exported ${new Date().toISOString()}`);
   lines.push("");
   const { since, until, weekStartDay, weekEndDay } = u[EXPORT_SCOPE] ?? {};
-  const range = (from, to) => {
-    if (!from && !to) return "all history";
-    if (from === to) return `${from} (UTC)`;
-    if (from && to) return `${from} through ${to} (UTC, inclusive)`;
-    return `${from ? `since ${from}` : `through ${to}`} (UTC, inclusive)`;
-  };
-  const squad = u.squad ? `Squad ${u.squad}` : "all Squads";
-  const scope = u[EXPORT_SCOPE] ? `${squad} · ${range(since, until)}` : squad;
+  const scope = exportScope(u.squad, u[EXPORT_SCOPE]);
   const globalScope = u.squad ? " (all Squads)" : "";
   lines.push(`## Totals — ${scope}`);
   lines.push(`- turns: ${t.turns ?? 0}`);
   lines.push(`- API-equivalent cost: $${round2(t.costUsd ?? 0)}`);
   lines.push(`- tokens: ${t.inputTokens ?? 0} in / ${t.outputTokens ?? 0} out`);
+  if (u[EXPORT_SCOPE]) lines.push("", TOTALS_NOTE, HISTORICAL_EXPORT_NOTE);
   if (u.actualCostByPool) {
     lines.push("", `## Actual paid by pool${globalScope} — weekly subscription share + metered API`);
-    if (weekStartDay && weekEndDay) lines.push(`- week: ${range(weekStartDay, weekEndDay)}`);
+    if (weekStartDay && weekEndDay) lines.push(`- week: ${exportRange(weekStartDay, weekEndDay)}`);
     for (const row of u.actualCostByPool) {
       lines.push(`- ${row.pool} — ${row.note ?? `$${round2(row.paidUsd)}`} (metered API: $${round4(row.meteredSpendUsd)})`);
     }
@@ -5313,12 +5352,13 @@ export function usageToMarkdown(u) {
   if (s) {
     lines.push("");
     lines.push(`## Savings vs solo workflow — ${scope}`);
-    if (since || until) lines.push("Dates apply to costs and tokens. Speedup, merged unit counts and LOC use all history.");
+    if (since || until) lines.push(DATED_SAVINGS_NOTE);
     lines.push(`- routed usage (API-equivalent): $${round2(s.actualCostUsd)}`);
     lines.push(`- routing saved: $${s.routingSavingsUsd} vs all-Opus $${s.soloOpusBaselineUsd}${s.routingSavingsPct === null ? "" : ` (${Math.round(s.routingSavingsPct * 100)}%)`}`);
     lines.push(`- context tokens saved: ${s.contextSavingsTokens} (monolithic baseline ${s.monolithicBaselineTokens})`);
     lines.push(`- parallel speedup: ${s.parallelSpeedup === null ? "-" : `${s.parallelSpeedup}x`}`);
     lines.push(`- $/unit: ${s.costPerMergedUnit === null ? "-" : `$${s.costPerMergedUnit}`} | $/100 LOC: ${s.costPer100Loc === null ? "-" : `$${s.costPer100Loc}`}`);
+    if (s.ratioNote) lines.push("", s.ratioNote);
   }
   const f = u.floor;
   if (f) {
