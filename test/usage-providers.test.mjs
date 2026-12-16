@@ -226,8 +226,11 @@ test("U5 e2e: Codex setup and registry provider choices", T, async (t) => {
 
 async function openDesktopUsage(page, url = `${baseUrl}/?demo=&team=vibesquad`) {
   await page.goto(url, { waitUntil: "domcontentloaded" });
-  await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
-  await page.getByRole("button", { name: "Usage & workflows" }).first().click();
+  const stations = page.getByRole("navigation", { name: "Stations", exact: true });
+  await stations.waitFor({ timeout: 20000 });
+  const more = stations.getByRole("button", { name: "More stations" });
+  if (await more.isVisible()) await more.click();
+  await stations.getByRole("button", { name: "Usage & workflows" }).click();
   await page.waitForSelector('[data-testid="usage-tabs"]', { timeout: 10000 });
 }
 const rowStatus = (page, tid = "usage-provider-box") => page.locator(`[data-testid="${tid}"]`).evaluateAll((els) => Object.fromEntries(els.map((e) => [e.getAttribute("data-provider"), e.getAttribute("data-status")])));
@@ -706,7 +709,7 @@ test("usa-89 f1 e2e: the sub-account rule, label spacing and toned value contras
   }
 });
 
-test("usa-92 e2e: Boring with its sidebar keeps bars visible and readings intact at 1920×1080 and 1024×768", T, async (t) => {
+test("usa-92 e2e: Boring with its station bar keeps bars visible and readings intact at 1920×1080 and 1024×768", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const now = NOW87();
   const { context, page, errs } = await newPage({ scheme: "light", mutate: (data) => {
@@ -720,7 +723,7 @@ test("usa-92 e2e: Boring with its sidebar keeps bars visible and readings intact
     for (const viewport of [{ width: 1920, height: 1080 }, { width: 1024, height: 768 }]) {
       await page.setViewportSize(viewport);
       await openDesktopUsage(page);
-      await page.locator(".boring-sidebar").waitFor({ state: "visible" });
+      await page.getByTestId("boring-station-bar").waitFor({ state: "visible" });
       const section = page.getByTestId("usage-limits");
       await section.getByTestId("usage-provider-box").last().waitFor();
       await page.evaluate(() => document.fonts.ready);

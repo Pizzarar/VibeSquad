@@ -108,6 +108,7 @@ async function openDesk({ openPage, step, baseUrl }, { theme, width, height, dpr
   });
   page.on("pageerror", (e) => errs.push(String(e)));
   await step("openDesk: goto", () => page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" }));
+  await step("openDesk: Decide", () => page.getByTestId("boring-decisions-nav").click());
   await step("openDesk: ready", () => waitDeskReady(page));
   return { context, page, errs };
 }
@@ -160,7 +161,7 @@ for (const cfg of [
       assert.equal(await page.locator('[data-testid="boring-decision-strip-squad-forework"]').count(), 0, "forework absent from status rail");
       assert.equal(await page.locator('[data-testid="boring-decision-strip-squad-sbb"]').count(), 0, "sbb absent from status rail");
       assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "4 open · 3 here · 1 off-screen");
-      assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "sidebar badge matches filtered open count");
+      assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "Decide badge matches filtered open count");
 
       // Capture viewport screenshot at the needed size only
       await page.screenshot({ path: path.join(SHOTS_DIR, `${cfg.name}.png`), fullPage: false });
@@ -174,7 +175,7 @@ for (const cfg of [
         assert.equal(await page.locator('[data-testid="boring-decision-squad-forework"]').count(), 1);
         assert.equal(await page.locator('[data-testid="boring-decision-offscreen-ny-f1-06"]').count(), 1);
         assert.equal(await page.locator('[data-testid="boring-decision-strip-squad-sbb"]').count(), 1);
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 6", "sidebar badge updates live on pill toggles");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 6", "Decide badge updates live on pill toggles");
         assert.equal(await page.evaluate(() => location.search), "?demo=&view=decisions", "filter is not in the URL");
 
         await page.reload({ waitUntil: "domcontentloaded" });
@@ -186,18 +187,18 @@ for (const cfg of [
         assert.equal(await page.locator('[data-testid="boring-decision-squad-forework"]').count(), 1);
         assert.equal(await page.locator('[data-testid="boring-decision-offscreen-ny-f1-06"]').count(), 1);
         assert.equal(await page.locator('[data-testid="boring-decision-strip-squad-sbb"]').count(), 1);
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 6", "sidebar badge stays synced after reload");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 6", "Decide badge stays synced after reload");
 
         // 3. All & Active presets
         await page.locator('[data-testid="boring-decision-preset-all"]').click();
         assert.equal(await page.locator('[data-testid="boring-decision-pill-site"]').getAttribute("aria-pressed"), "true");
         assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "7 open · 5 here · 2 off-screen");
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 7", "sidebar badge matches All preset");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 7", "Decide badge matches All preset");
         await page.locator('[data-testid="boring-decision-preset-active"]').click();
         assert.equal(await page.locator('[data-testid="boring-decision-pill-forework"]').getAttribute("aria-pressed"), "false");
         assert.equal(await page.locator('[data-testid="boring-decision-pill-sbb"]').getAttribute("aria-pressed"), "false");
         assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "4 open · 3 here · 1 off-screen");
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "sidebar badge matches Active preset");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "Decide badge matches Active preset");
 
         // 4. Stage an answer, hide its project -> "+1 hidden (Project)" + pill dot; unhide -> answer intact
         await page.locator('[data-testid="boring-decision-lean-ny-f1-01"]').click();
@@ -209,7 +210,7 @@ for (const cfg of [
         assert.equal(await sendBtn.isDisabled(), true, "0 visible answers keeps Send disabled");
         assert.equal(await page.locator('[data-testid="boring-decision-pill-staged-dot-vibesquad"]').count(), 1, "hidden staged pill shows dot");
         assert.equal(await page.locator('[data-testid="boring-decision-pill-vibesquad"]').getAttribute("title"), "1 staged answer hidden");
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 2", "sidebar badge drops when vibesquad hidden");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 2", "Decide badge drops when vibesquad hidden");
 
         // Stage a visible answer too -> "Send 1 answer · +1 hidden (VibeSquad)"
         await page.locator('[data-testid="boring-decision-lean-ny-f1-03"]').click();
@@ -230,7 +231,7 @@ for (const cfg of [
         assert.equal(await sendBtn.getAttribute("title"), null);
         assert.equal(await page.locator('[data-testid="boring-decision-pill-staged-dot-vibesquad"]').count(), 0);
         assert.equal(await page.locator('[data-testid="boring-decision-pill-staged-dot-efi"]').count(), 0);
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "sidebar badge restores when vibesquad unhidden");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 4", "Decide badge restores when vibesquad unhidden");
       }
 
       assert.deepEqual(errs, [], `no pageerrors: ${errs.join("; ")}`);
@@ -238,12 +239,12 @@ for (const cfg of [
   });
 }
 
-test("F1 Done-check (on-hold only): sidebar badge is 0 and empty state offers Show all", { timeout: 360_000 }, async (t) => {
+test("F1 Done-check (on-hold only): Decide badge is 0 and empty state offers Show all", { timeout: 360_000 }, async (t) => {
   if (unavailable) { t.skip(unavailable); return; }
   resetBackend();
   state.items = state.items.filter((i) => i.squad === "forework" || i.squad === "sbb");
   await withDesk(t, { name: "on-hold-only", theme: "dark", width: 1920, height: 1080, dpr: 1 }, async (page, errs) => {
-    assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 0", "sidebar badge is 0 when only asleep projects have items");
+    assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 0", "Decide badge is 0 when only asleep projects have items");
     assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "0 open in selected projects");
     const emptyText = await page.locator('[data-testid="boring-decision-empty"]').textContent();
     assert.match(emptyText ?? "", /3 items hidden by the filter/, "empty state reports hidden count");
@@ -251,7 +252,7 @@ test("F1 Done-check (on-hold only): sidebar badge is 0 and empty state offers Sh
     assert.equal(await showAll.textContent(), "Show all");
 
     await showAll.click();
-    assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 3", "Show all updates sidebar badge live");
+    assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 3", "Show all updates Decide badge live");
     assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "3 open · 2 here · 1 off-screen");
     assert.equal(await page.locator('[data-testid="boring-decision-empty"]').count(), 0);
     assert.deepEqual(errs, [], `no pageerrors: ${errs.join("; ")}`);
