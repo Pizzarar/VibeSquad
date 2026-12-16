@@ -201,7 +201,7 @@ export async function renamePin(pin: Pin, name: string): Promise<void> {
 // The pin ⋯ menu and the drawer's "Fresh session · from brief ⋯" divider both open the same
 // editor. They call openBriefEditor(); <BriefEditorHost/> (mounted once) renders the modal.
 
-export type BriefTarget = { squadId?: string; laneId: string; laneName?: string };
+export type BriefTarget = { squadId?: string; laneId: string; laneName?: string; initialView?: "all" | "authorized" };
 const BRIEF_EVENT = "vs:open-brief";
 
 export function openBriefEditor(target: BriefTarget): void {

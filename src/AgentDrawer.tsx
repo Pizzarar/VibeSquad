@@ -41,6 +41,8 @@ import { contextMessages, useCouncilAsks } from "./councilAsk";
 import { bustRoleForAgent } from "./boringBusts";
 import { composeMessage, setAgentCwd, stageFiles, useAttachments } from "./attachments";
 import { BoringAgentHeader } from "./BoringAgentHeader";
+import { ChatPromiseStatus } from "./ChatPromiseStatus";
+import { laneDisplayName } from "./boringLocation";
 import { useAgentConfig } from "./useAgentConfig";
 import { useVibe } from "./AngelBezel";
 import { DrawerHeader, normalizeProviderId, providerSwitchConfig, type ProviderSwitchTarget } from "./DrawerHeader";
@@ -573,6 +575,11 @@ ${draft}`);
     />
   ));
 
+  const promiseStatus = vibe === "boring" && (isRiffBot || bustRoleForAgent(agent) === "overlord") ? (
+    <ChatPromiseStatus active={active} teamId={resolvedLaneId ? team.id : labels.team} projectName={team.name}
+      laneId={resolvedLaneId} laneName={laneDisplayName(team, resolvedLaneId)} />
+  ) : null;
+
   return (
     <aside
       className={boringChat ? "drawer boring-drawer" : "drawer"}
@@ -600,6 +607,7 @@ ${draft}`);
       )}
       {vibe === "boring" && !chatOnly ? (
         <BoringAgentHeader
+          promiseStatus={promiseStatus}
           agent={agent}
           agentType={agentType}
           used={used}
@@ -643,6 +651,7 @@ ${draft}`);
         />
       ) : (
       <DrawerHeader
+        promiseStatus={promiseStatus}
         agent={agent}
         agentType={agentType}
         prov={prov}

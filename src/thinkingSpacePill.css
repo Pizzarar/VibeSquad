@@ -1,0 +1,73 @@
+.thinking-space-pill,
+html[data-vibe="boring"] .thinking-space-pill,
+html[data-vibe="boring"] .drawer-head .chat-promise-status .thinking-space-pill {
+  max-width: 100%;
+  padding: 2px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  font: inherit;
+  font-size: var(--t-ui);
+  text-align: start;
+  white-space: normal;
+}
+
+button.thinking-space-pill { cursor: pointer; }
+html button.thinking-space-pill:hover { background: var(--surface-3); }
+button.thinking-space-pill:focus-visible,
+button.chat-promise-empty:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+
+.chat-promise-status {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+  font-size: var(--t-ui);
+}
+
+button.chat-promise-empty,
+html[data-vibe="boring"] .drawer-head .chat-promise-status .chat-promise-empty {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  text-align: start;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+@container (max-width: 960px) {
+  html[data-vibe="boring"] .boring-agent-header:has(> .chat-promise-status) {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  html[data-vibe="boring"] .boring-agent-header > .chat-promise-status {
+    order: 1;
+    flex: 0 0 100%;
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+}
+
+@container (max-width: 480px) {
+  html[data-vibe="boring"] .boring-agent-header:has(> .chat-promise-status) {
+    column-gap: 6px;
+  }
+
+  html[data-vibe="boring"] .boring-agent-header:has(> .chat-promise-status) > .boring-agent-name {
+    flex: 2 1 60px;
+    max-width: max-content;
+  }
+
+  html[data-vibe="boring"] .boring-agent-header:has(> .chat-promise-status) > :is(.boring-agent-role, .role-model-chip) {
+    flex: 1 1 36px;
+    min-width: 0;
+    max-width: max-content;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}

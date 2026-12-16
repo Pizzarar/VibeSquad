@@ -28,6 +28,7 @@ import { openToolOf } from "./attentionItems";
 import { roleNameFor, shortModel, useProfiles } from "./profiles";
 
 export type BoringAgentHeaderProps = {
+  promiseStatus?: React.ReactNode;
   agent: PaseoAgent;
   agentType: AgentType;
   used: number;
@@ -218,6 +219,7 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
             <span className="boring-ctx-meter-pct">{Math.round(ctxPct!)}%</span>
           </span>
         )}
+        {p.promiseStatus}
         <span className="boring-agent-spacer" />
         {running && (
           <button

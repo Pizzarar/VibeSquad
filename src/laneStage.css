@@ -33,3 +33,17 @@
   flex-shrink: 1;
   overflow-wrap: anywhere;
 }
+
+html .proposal-view-filters .btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--surface-3);
+  color: var(--text-1);
+  box-shadow: inset 0 -2px var(--accent);
+}
+
+html [aria-label="Proposals"] .btn.ok.proposal-authorize:disabled {
+  background: var(--surface-2);
+  color: var(--text-2);
+  border: 1px solid var(--border);
+  cursor: not-allowed;
+}

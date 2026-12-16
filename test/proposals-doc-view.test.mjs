@@ -36,6 +36,22 @@ test("all and compact preserve order and expose the appropriate level of detail"
   assert.deepEqual(compact[0].dissents, []);
 });
 
+test("Authorized view keeps only current, build-eligible promises and their details", () => {
+  const authorized = { ...empty, authorizationState: "authorized", promise: {
+    kind: "explore", curiosity: "Can the menu be smaller?", experiment: "Try two variants", spendingLimit: { maxUnits: 1 },
+  } };
+  const visible = filterProposalsForView([
+    proposal,
+    { ...proposal, authorizationState: "authorized" },
+    { ...authorized, authorizationState: "stale" },
+    { ...authorized, authorizationState: "revoked" },
+    { ...authorized, id: "rejected", status: "rejected" },
+    { ...authorized, id: "superseded", status: "superseded" },
+    authorized,
+  ], "authorized");
+  assert.deepEqual(visible.map(({ details }) => details), [authorized]);
+});
+
 test("focused views project comparison, unverified assumption, and open dissent rows", () => {
   const proposals = [proposal, empty];
   for (const [mode, field, ids] of [
@@ -106,7 +122,7 @@ const view = source("ProposalsDocView");
 
 test("proposal filters only set React state and never drive fetching or agent messages", () => {
   assert.match(view, /aria-pressed=\{currentMode === view\} onClick=\{\(\) => setMode\(view\)\}/);
-  assert.equal([...view.matchAll(/setMode\(/g)].length, 1);
+  assert.equal([...view.matchAll(/setMode\(/g)].length, 2);
   assert.doesNotMatch(view, /\bsendMessage\b/);
   assert.match(view, /\}, \[lane, team\]\);/);
   assert.match(view, /filterProposalsForView\(data\?\.proposals \?\? \[\], currentMode\)/);
@@ -127,7 +143,7 @@ test("brief entry point retains existing test IDs and both documents share the r
   assert.deepEqual([...brief.matchAll(/data-testid="([^"]+)"/g)].map((match) => match[1]).sort(), [
     "brief-edit-tab", "brief-editor-text", "brief-mermaid-preview", "brief-preview", "brief-preview-tab", "brief-save",
   ]);
-  assert.match(brief, /useState<"brief" \| "proposals">\("brief"\)/);
+  assert.match(brief, /useState<"brief" \| "proposals">\(initialView \? "proposals" : "brief"\)/);
   assert.match(brief, /setTab\("brief"\)\}>Brief<\/button>/);
   assert.match(brief, /setTab\("proposals"\); \}\}>Proposals<\/button>/);
   assert.match(brief, /<ProposalsDocView lane=\{laneId\} team=\{squadId\} owner=\{owner\}/);
