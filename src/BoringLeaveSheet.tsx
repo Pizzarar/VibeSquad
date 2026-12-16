@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import { fetchLeaveDigest, localQuietHours, type LeaveDigest, type LeaveProject } from "./leaveDigest";
 import { getTeams, saveKeepBuilding, saveTeamDirection, useTeams, type TeamDirection } from "./teams";
 import "./boringLeaveSheet.css";
@@ -21,7 +21,12 @@ function Options<T extends string>({ name, choices, value, onChange }: {
   </label>;
 }
 
+function countLabel(count: number, singular: string) {
+  return count + " " + singular + (count === 1 ? "" : "s");
+}
+
 function LeaveProjectCard({ project }: { project: LeaveProject }) {
+  const headingId = useId();
   useTeams();
   const registered = getTeams().find(team => team.id === project.id);
   const direction = registered ? registered.direction : project.direction;
@@ -31,6 +36,16 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
   const [error, setError] = useState("");
   const blocks = project.lanes.flatMap(lane => lane.plans.flatMap(plan =>
     plan.blocks.map(block => ({ ...block, key: [lane.id, plan.path, block.id].join("/") }))));
+
+  const proposalCount = project.lanes.reduce((count, lane) => count + lane.proposals.length, 0);
+  const workSummary = project.lanes.length ? [
+    countLabel(project.lanes.length, "lane"),
+    proposalCount > 0 && countLabel(proposalCount, "authorized proposal"),
+    countLabel(blocks.length, "remaining block"),
+  ].filter(Boolean).join(" · ") : "No live leads or authorized proposals.";
+  const capSummary = Array.isArray(project.spendCap)
+    ? countLabel(project.spendCap.length, "proposal cap") : project.spendLabel;
+  const spendSummary = [capSummary && "Max spend: " + capSummary, project.recordedSpendLabel].filter(Boolean).join(" · ");
 
   async function save(patch: TeamDirection | boolean) {
     if (saving.current) return;
@@ -58,9 +73,9 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
     }
   }
 
-  return <article className="leave-project">
+  return <article className="leave-project" aria-labelledby={headingId}>
     <header>
-      <h3>{project.name}</h3>
+      <h3 id={headingId}>{project.name}</h3>
       <fieldset className="leave-settings" aria-label={project.name + " direction"} disabled={busy}>
         <Options name="Priority" choices={["push", "maintain", "park"]} value={direction?.priority}
           onChange={priority => void save({ priority })} />
@@ -80,43 +95,49 @@ function LeaveProjectCard({ project }: { project: LeaveProject }) {
       {keepBuilding != null && !direction?.autonomy && <span>Turning on sets autonomy to Build.</span>}
     </div>
     {error && <p role="alert">{error}</p>}
-    <div className="leave-columns">
-      <section>
-        <h4>Authorized work</h4>
-        {!project.lanes.length && <p>No live leads or authorized proposals.</p>}
-        {project.lanes.map(lane => <div className="leave-lane" key={lane.id}>
-          <strong>{lane.name}</strong>
-          {!!lane.leads.length && <p>Lead · {lane.leads.map(lead => lead.name).join(", ")}</p>}
-          {!!lane.leads.length && !lane.plans.length && <p>No active plan found.</p>}
-          {lane.plans.map(plan => <div key={plan.path}>
-            <p title={plan.path}>{plan.title}</p>
-            {plan.blocks.length ? <ul>{plan.blocks.map(block => <li key={block.id}>{block.title}</li>)}</ul>
-              : <p>No remaining blocks recorded.</p>}
+    <details className="leave-details">
+      <summary>
+        <strong>Details</strong> <span>{workSummary}</span>
+        {spendSummary && <span className="leave-spend-summary"> · {spendSummary}</span>}
+      </summary>
+      <div className="leave-columns">
+        <section>
+          <h4>Authorized work</h4>
+          {!project.lanes.length && <p>No live leads or authorized proposals.</p>}
+          {project.lanes.map(lane => <div className="leave-lane" key={lane.id}>
+            <strong>{lane.name}</strong>
+            {!!lane.leads.length && <p>Lead · {lane.leads.map(lead => lead.name).join(", ")}</p>}
+            {!!lane.leads.length && !lane.plans.length && <p>No active plan found.</p>}
+            {lane.plans.map(plan => <div key={plan.path}>
+              <p title={plan.path}>{plan.title}</p>
+              {plan.blocks.length ? <ul>{plan.blocks.map(block => <li key={block.id}>{block.title}</li>)}</ul>
+                : <p>No remaining blocks recorded.</p>}
+            </div>)}
+            {lane.proposals.map(proposal => <div key={proposal.id} className="leave-proposal">
+              <p><strong>{proposal.title}</strong> · Authorized{proposal.promise && " to " + proposal.promise.kind}</p>
+              {proposal.promise && <p>{[
+                proposal.running && "Running", proposal.held && "Held",
+              ].filter(Boolean).join(" · ") || "Not running"}</p>}
+              {proposal.promise?.acceptanceScene && <p>Acceptance · {proposal.promise.acceptanceScene}</p>}
+              {proposal.promise?.completionCondition && <p>Completion · {proposal.promise.completionCondition}</p>}
+            </div>)}
           </div>)}
-          {lane.proposals.map(proposal => <div key={proposal.id} className="leave-proposal">
-            <p><strong>{proposal.title}</strong> · Authorized{proposal.promise && " to " + proposal.promise.kind}</p>
-            {proposal.promise && <p>{[
-              proposal.running && "Running", proposal.held && "Held",
-            ].filter(Boolean).join(" · ") || "Not running"}</p>}
-            {proposal.promise?.acceptanceScene && <p>Acceptance · {proposal.promise.acceptanceScene}</p>}
-            {proposal.promise?.completionCondition && <p>Completion · {proposal.promise.completionCondition}</p>}
-          </div>)}
-        </div>)}
-      </section>
-      <section>
-        <h4>Likely stopping points</h4>
-        {blocks.length ? <dl>{blocks.map(block => <div key={block.key}>
-          <dt>{block.title}</dt><dd>{block.nextGate ?? "No gate recorded"}</dd>
-        </div>)}</dl> : <p>No block gates recorded.</p>}
-      </section>
-      <section>
-        <h4>Max spend</h4>
-        {Array.isArray(project.spendCap) ? <dl>{project.spendCap.map(cap => <div key={cap.laneId + "/" + cap.proposalId}>
-          <dt>{cap.title}</dt><dd>{cap.label}</dd>
-        </div>)}</dl> : <p>{project.spendLabel}</p>}
-        {project.recordedSpendLabel && <p>{project.recordedSpendLabel}</p>}
-      </section>
-    </div>
+        </section>
+        <section>
+          <h4>Likely stopping points</h4>
+          {blocks.length ? <dl>{blocks.map(block => <div key={block.key}>
+            <dt>{block.title}</dt><dd>{block.nextGate ?? "No gate recorded"}</dd>
+          </div>)}</dl> : <p>No block gates recorded.</p>}
+        </section>
+        <section>
+          <h4>Max spend</h4>
+          {Array.isArray(project.spendCap) ? <dl>{project.spendCap.map(cap => <div key={cap.laneId + "/" + cap.proposalId}>
+            <dt>{cap.title}</dt><dd>{cap.label}</dd>
+          </div>)}</dl> : <p>{project.spendLabel}</p>}
+          {project.recordedSpendLabel && <p>{project.recordedSpendLabel}</p>}
+        </section>
+      </div>
+    </details>
   </article>;
 }
 
