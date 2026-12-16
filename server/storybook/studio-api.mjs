@@ -3,13 +3,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { gitWatch } from "../git-watch.mjs";
 import { listRepoWorktrees } from "../team-worktrees.mjs";
-import { studioAdapter } from "./adapters/studio.mjs";
+import { MAX_ENTRIES, studioAdapter } from "./adapters/studio.mjs";
 import { runChecks } from "./checks/index.mjs";
 
 export const STUDIO_ROUTE = /^\/api\/storybook\/([a-zA-Z0-9_-]{1,64})\/(index|node|findings|path|dismiss)\/?$/;
 const snapshots = new Map();
 const MAX_SNAPSHOTS = 8;
-const MAX_WATCH_ENTRIES = 8192;
+// Allow both loader inventories (story and dismissals) plus the root.
+const MAX_WATCH_ENTRIES = 2 * MAX_ENTRIES + 1;
 export const clearStudioCache = () => snapshots.clear();
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
@@ -21,11 +22,17 @@ async function signature(root) {
   let remaining = MAX_WATCH_ENTRIES;
   async function visit(file, depth) {
     if (--remaining < 0 || depth > 32) fail(413, "studio watch limit exceeded");
-    const stat = await fs.promises.lstat(file, { bigint: true });
-    hash.update(JSON.stringify([file, String(stat.ino), String(stat.ctimeNs), String(stat.mtimeNs), String(stat.size)]));
-    if (!stat.isDirectory()) return;
-    const dir = await fs.promises.opendir(file);
-    for await (const entry of dir) await visit(path.join(file, entry.name), depth + 1);
+    try {
+      const stat = await fs.promises.lstat(file, { bigint: true });
+      hash.update(JSON.stringify([file, String(stat.ino), String(stat.ctimeNs), String(stat.mtimeNs), String(stat.size)]));
+      if (!stat.isDirectory()) return;
+      const dir = await fs.promises.opendir(file);
+      for await (const entry of dir) await visit(path.join(file, entry.name), depth + 1);
+    } catch (error) {
+      // Let the loader report unreadable subtrees and keep watching siblings.
+      if (!["EACCES", "EPERM"].includes(error.code)) throw error;
+      hash.update(JSON.stringify([file, error.code]));
+    }
   }
   try {
     await visit(root, 0);
@@ -151,8 +158,12 @@ export async function studioRequest({ key, action, query, resolve, read, signal 
   if (fs.lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) fail(409, "unsafe studio directory");
   if (since && !changed) return { seq, changed };
   const { index, findings } = await snapshot(repo, key, seq);
-  if (action === "index") return { seq, changed, index, findings };
-  if (action === "findings") return { seq, findings };
+  const { truncated } = index;
+  if (action === "index") return { seq, changed, truncated, index, findings };
+  if (action === "findings") return { seq, truncated, findings };
+  // A partial load retains diagnostics and records but has no reference graph.
+  // Neither lookups nor dismissals can rely on the resulting finding set.
+  if (truncated) fail(409, index.errors[0].message);
   if (action === "node") {
     const related = findings.filter(f => f.subject.id === id);
     const node = index.symbols[id] ?? index.flags[id] ?? questFindingNode(index, related[0]);

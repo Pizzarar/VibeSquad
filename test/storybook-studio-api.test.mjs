@@ -74,6 +74,9 @@ test("all five Studio routes require owner proof, including on loopback", async 
 test("node, findings, path and index share a cursor and cache", async () => {
   const { call } = fixture("cards");
   const [graph, card, lint] = await Promise.all([call("index"), call("node?id=dlg.arrival%23aside"), call("findings")]);
+  assert.equal(graph.index.schemaVersion, 2);
+  assert.equal(graph.truncated, false);
+  assert.equal(lint.truncated, false);
   assert.equal(graph.seq, card.seq);
   assert.equal(graph.seq, lint.seq);
   assert.deepEqual(graph.index.symbols["dlg.arrival#aside"], card.node);
@@ -93,6 +96,44 @@ test("node, findings, path and index share a cursor and cache", async () => {
   const before = fs.statSync(cache).ino;
   await call("index");
   assert.equal(fs.statSync(cache).ino, before);
+});
+
+test("a truncated story reports partial results, blocks graph actions and recovers on edit", async () => {
+  const { call, studio } = fixture("partial");
+  const file = path.join(studio, "narrative/quests/collect_shells.yaml");
+  const source = fs.readFileSync(file);
+  fs.writeFileSync(file, "#".repeat(256 * 1024 + 1));
+  const graph = await call("index");
+  assert.equal(graph.truncated, true);
+  assert.equal(graph.index.truncated, true);
+  assert.ok(graph.index.records.length > 0);
+  assert.deepEqual(graph.index.symbols, {});
+  const notice = graph.index.errors[0].message;
+  assert.match(notice, /Studio index truncated: YAML file exceeds/);
+  const lint = await call("findings");
+  assert.equal(lint.truncated, true);
+  assert.deepEqual(lint.findings, graph.findings);
+  const diagnostic = lint.findings.find(f => f.rule === "NAR010" && f.message.includes(notice));
+  assert.ok(diagnostic);
+  assert.equal((await call("node?id=dlg.arrival%23aside", 409)).error, notice);
+  assert.equal((await call("dismiss", 409, owner, { id: diagnostic.id, reason: "test" })).error, notice);
+  assert.ok(!fs.existsSync(path.join(studio, "findings/dismissed", diagnostic.id + ".yaml")));
+
+  fs.writeFileSync(file, source);
+  const update = await call("index?since=" + graph.seq);
+  assert.equal(update.changed, true);
+  assert.equal(update.truncated, false);
+  assert.ok(update.index.symbols["dlg.arrival#aside"]);
+  await call("node?id=dlg.arrival%23aside");
+});
+
+test("a dismissal limit reports a diagnostic without blocking the story graph", async () => {
+  const { call, studio } = fixture("history");
+  fs.writeFileSync(path.join(studio, "findings/dismissed", "a".repeat(40) + ".yaml"), "#".repeat(256 * 1024 + 1));
+  const lint = await call("findings");
+  assert.equal(lint.truncated, false);
+  assert.ok(lint.findings.some(f => f.message.includes("Studio dismissals incomplete")));
+  await call("node?id=dlg.arrival%23aside");
 });
 
 test("quest step and outcome deep links resolve their JSON pointers and only their own edges", async () => {
@@ -214,6 +255,32 @@ test("two viewers share the next cursor for a same-size edit", async () => {
   assert.equal(a.seq, b.seq);
   assert.notEqual(a.seq, seq);
   assert.equal(a.index.symbols["quest.collect_shells"].data.title, "Collect SEA GLASS");
+});
+
+test("the watch lets the loader report an unreadable subtree", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async () => {
+  const { call, studio } = fixture("permissions");
+  const quests = path.join(studio, "narrative/quests");
+  try {
+    fs.chmodSync(quests, 0);
+    const { truncated, index } = await call("index");
+    assert.equal(truncated, true);
+    assert.ok(index.errors.some(e => e.location.file === "studio/narrative/quests" && e.message.includes("EACCES")));
+    assert.ok(index.records.some(record => record.id === "dlg.arrival"));
+  } finally {
+    fs.chmodSync(quests, 0o700);
+  }
+});
+
+test("the watch accepts Studio inventories beyond 8192 entries", async () => {
+  const { call, studio } = fixture("inventory");
+  const assets = path.join(studio, "assets");
+  fs.mkdirSync(assets);
+  for (let i = 0; i < 8192; i++) fs.writeFileSync(path.join(assets, i + ".txt"), "");
+  const { index } = await call("index");
+  assert.equal(index.truncated, false);
+  assert.ok(index.files.includes("studio/assets/8191.txt"));
 });
 
 test("watch refuses excessive nesting before invoking the loader", async () => {
