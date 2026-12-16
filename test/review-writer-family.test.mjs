@@ -53,7 +53,7 @@ import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile, routeMetricText
 
 const UNIT = "unit-rw-test";
 const CWD = `/home/u/.vibesquad/worktrees/VibeSquad/${UNIT}`;
-const CLAUDE_REVIEW_CAPS = ["antigravity-cli", "codex", OPENCODE_GO_POOL];
+const CLAUDE_REVIEW_CAPS = ["antigravity-cli", OPENCODE_GO_POOL, "codex"];
 const CLAUDE_FAMS = new Set(["claude", "agy-claude"]);
 const isClaudeRoute = (r) => CLAUDE_FAMS.has(r?.route?.provider) || /^claude/.test(String(r?.profile?.model ?? ""));
 
@@ -305,9 +305,9 @@ test("Claude-written + agy and Codex capped -> reviewWaits; no claude / agy-clau
   assert.equal(today.reviewWaits, undefined);
 });
 
-test("Claude-written + agy capped routes to Codex ahead of inactive DeepSeek", () => {
+test("Claude-written + agy capped routes to Go ahead of inactive DeepSeek", () => {
   const hit = roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: ["antigravity-cli"] });
-  assert.equal(hit.route.provider, "codex");
+  assert.equal(hit.route.provider, OPENCODE_GO_POOL);
   assert.notEqual(hit.route.provider, "opencode");
 });
 
@@ -331,10 +331,10 @@ test("Claude-written + agy free -> antigravity-cli (Gemini model)", () => {
   assert.equal(hit.route.provider, "antigravity-cli");
   assert.equal(hit.profile.provider, "antigravity-cli");
   assert.match(String(hit.profile.model), /^gemini/);
-  // Past the agy soft line only (not capped): Codex takes it, never claude.
+  // Past the agy soft line only (not capped): Go takes it, never claude.
   const soft = roleSpawnProfile("Review", { writerFamilies: ["claude"], softCaps: ["antigravity-cli"], caps: ["opencode"] });
   assert.equal(soft.reviewWaits, undefined);
-  assert.equal(soft.route.provider, "codex");
+  assert.equal(soft.route.provider, OPENCODE_GO_POOL);
   // A prefer naming the writer's family cannot pull it back in.
   const pref = roleSpawnProfile("Review", { writerFamilies: ["claude"], prefer: "claude" });
   assert.equal(pref.route.provider, "antigravity-cli");
@@ -1097,7 +1097,7 @@ test("1798 claudeCrossVerdict: Haiku on Sonnet-written ok when both capped; refu
   // Either family uncapped -> refused.
   assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["codex", OPENCODE_GO_POOL] }).reason, "uncapped:antigravity-cli");
   assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["antigravity-cli", OPENCODE_GO_POOL] }).reason, "uncapped:codex");
-  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: [] }).reason, `uncapped:antigravity-cli+codex+${OPENCODE_GO_POOL}`);
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: [] }).reason, `uncapped:antigravity-cli+${OPENCODE_GO_POOL}+codex`);
   // Same model line while another review line is free (idea-2217: the free lines are named).
   assert.equal(crossV(["sonnet"], "claude-sonnet-5-5").reason, "same-model:sonnet free=haiku");
   assert.equal(crossV(["sonnet"], "sonnet-5-5-medium").reason, "same-model:sonnet free=haiku");
@@ -1338,7 +1338,7 @@ test("2217 caps unreadable (no usage rows, no cap map, null caps) -> unchanged: 
   for (const usage of [[], null, undefined, {}]) assert.deepEqual(cappedFamilies(usage, [], { ignoreDiskCaps: true }), [], String(usage));
   for (const caps of [[], null, undefined, {}, new Set()]) {
     const v = claudeCrossVerdict({ writers: ["claude"], writerModels: ["opus", "sonnet", "haiku"], records: [["opus", "sonnet", "haiku"]], writerModelsKnown: true, caps, reviewerModel: "claude-opus-5-5" });
-    assert.deepEqual([v.ok, v.mode, v.reason], [false, "", `uncapped:antigravity-cli+codex+${OPENCODE_GO_POOL}`], String(caps));
+    assert.deepEqual([v.ok, v.mode, v.reason], [false, "", `uncapped:antigravity-cli+${OPENCODE_GO_POOL}+codex`], String(caps));
   }
   const r = roleSpawnProfile("Review", { writerFamilies: ["claude"], claudeCross: { models: [], modelsKnown: false }, caps: [], stakes: "tierA-security" });
   assert.equal(r.route.claudeCross, undefined);

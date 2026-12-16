@@ -12,7 +12,7 @@ import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProf
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel } from "./provider-registry.mjs";
+import { PRE_1216_ROLE_CHAINS, ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -66,7 +66,7 @@ export const LEGACY_HOP_PROFILES = deepFreeze({
   "Implement - Gemini (trial)": pin(packPins.find(p => p.name === "Lead - Gemini")),
 });
 
-// Only shipped pins can replay an old profile hop. Walk the registry in role
+// Only shipped pins can replay an old profile hop. Walk the registry in historical role
 // order, selecting a same-role profile where available. These historical names
 // borrowed another role's profile (or a specific variant of it).
 function legacyVia(name, role) {
@@ -74,7 +74,7 @@ function legacyVia(name, role) {
   const mechanical = name === "Mechanical - DSF";
   const source = mechanical ? "pre-check" : role === "ux-review" ? "review" : role;
   // Senior Reasoning historically used the coordinator preference for its fallback.
-  const chain = roleChain(name === "Senior Reasoning - DSP" ? "lead" : source);
+  const chain = PRE_1216_ROLE_CHAINS[name === "Senior Reasoning - DSP" ? "lead" : source];
   const via = [name];
   for (const provider of chain) {
     if (provider === first.provider) continue;
@@ -338,7 +338,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
             sharedPoolAllows(pool, t, found?.key, model, rungs) &&
             !writers.includes(familyOfProviderModel(pool, model))) {
           const { row } = resolveRegisteredModel(pool, model, effort);
-          if (supportsRequestModality(row, modality)) pick = { model, effort, row };
+          if (supportsRequestModality(row, modality)) pick = { model, effort, row, stakes: s, tier: t };
         }
       }
       choices.set(pool, pick);

@@ -184,19 +184,19 @@ test(
     const h = harness({ cappedProviders: {} });
     try {
       const impl = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement") });
-      assert.deepEqual(landed(impl), { provider: "codex", model: "gpt-6.2-sol", effort: "medium", modeId: "default" });
+      assert.deepEqual(landed(impl), { provider: A, model: "gemini-4-neon", effort: "medium", modeId: "accept-edits" });
       assert.equal(impl.labels.profile, "Implement");
       assert.deepEqual(
         [impl.labels.provider, impl.labels.model, impl.labels.tier, impl.labels.stakes],
-        ["codex", "gpt-6.2-sol", "mid", "normal"],
+        [A, "gemini-4-neon", "mid", "normal"],
       );
       assert.match(impl.labels[ROUTE_LABEL], /reason=default tier=mid role=implement why=ladder$/);
       assert.doesNotMatch(impl.labels[ROUTE_LABEL], /legacy-name/);
 
       const top = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "tierA-invariant" }) });
-      assert.deepEqual(landed(top), row("codex", "gpt-6.3-astra", "high", "default"));
+      assert.deepEqual(landed(top), row(A, "gemini-4-neon", "high", "accept-edits"));
       assert.deepEqual([top.labels.tier, top.labels.stakes], ["top", "tierA-invariant"]);
-      assert.equal(top.labels[ROUTE_LABEL], "stakes=tierA-invariant model=gpt-6.3-astra effort=high reason=ladder tier=top role=implement why=ladder");
+      assert.equal(top.labels[ROUTE_LABEL], "stakes=tierA-invariant model=gemini-4-neon effort=high reason=ladder tier=top role=implement why=ladder");
 
       // config.provider alone is a filled-in default (every spawn carries one), not the caller's choice: the role routes.
       // A caller-given provider comes with spawn_worker's ROUTE_OVERRIDE_LABEL (H1): see the "H1 override" tests below.
@@ -218,18 +218,18 @@ test(
 );
 
 test(
-  "R2: mechanical text routes through Go Flash, Hydrogen Low, then refuses a stranded Haiku",
+  "R2: mechanical text routes through Hydrogen Low, Go Flash, then refuses a stranded Haiku",
   withEnv(async () => {
     const cases = [
-      [[], row(O, "opencode-go/deepseek-v4.1-flash", "low", "build"), "reason=ladder tier=cheap role=implement why=ladder"],
-      [["opencode-go"], row(A, "gemini-4-hydrogen-low", "medium", "accept-edits"), "reason=ladder tier=cheap role=implement why=failover"],
+      [[], row(A, "gemini-4-hydrogen-low", "medium", "accept-edits"), "reason=ladder tier=cheap role=implement why=ladder"],
+      [[A], row(O, "opencode-go/deepseek-v4.1-flash", "low", "build"), "reason=ladder tier=cheap role=implement why=failover"],
       [["opencode-go", A], row(C, "claude-haiku-5-5", "low", "auto"), "reason=ladder tier=cheap role=implement why=failover"],
     ];
     for (const [caps, want, metric] of cases) {
       const h = harness({ cappedProviders: capMap(caps) });
       try {
         const pending = h.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "mechanical" }) });
-        if (caps.includes(A)) {
+        if (caps.length === 2) {
           await assert.rejects(pending, { code: "NO_ELIGIBLE_REVIEWER" });
           continue;
         }
@@ -245,17 +245,17 @@ test(
 );
 
 test(
-  "A2: Work Order - DSP / Coder / Mechanical - DSF with opencode capped land on Go Flash as Implement, reason=legacy-name; uncapped = today",
+  "A2: Work Order - DSP / Coder / Mechanical - DSF with opencode capped land on Hydrogen as Implement, reason=legacy-name; uncapped = today",
   withEnv(async () => {
     const h = harness({ cappedProviders: capMap([O]) });
     try {
       for (const name of ["Work Order - DSP", "Coder", "Mechanical - DSF"]) {
         const out = await h.spawn({ provider: "claude", title: `A2-${name}` }, { labels: LABELS(name) });
-        assert.deepEqual(landed(out), row(O, "opencode-go/deepseek-v4.1-flash", "low", "build"), name);
+        assert.deepEqual(landed(out), row(A, "gemini-4-hydrogen-low", "medium", "accept-edits"), name);
         assert.equal(out.labels.profile, "Implement", name);
         // The stakes label keeps the caller's stakes; tier=cheap shows the reroute (lead ruling 11-25).
         assert.deepEqual([out.labels.stakes, out.labels.tier], ["normal", "cheap"], name);
-        assert.match(out.labels[ROUTE_LABEL], /^stakes=normal model=opencode-go\/deepseek-v4.1-flash effort=low reason=\S*legacy-name tier=cheap role=implement why=legacy-name$/, name);
+        assert.match(out.labels[ROUTE_LABEL], /^stakes=normal model=gemini-4-hydrogen-low effort=medium reason=\S*legacy-name tier=cheap role=implement why=legacy-name$/, name);
         // A label that still reads the old name at agent.created is relabelled, not refused.
         const agent = { id: `a2-${name}`, title: `A2-${name}`, cwd: CWD, provider: out.config.provider, model: out.config.model, labels: LABELS(name) };
         const paseo = { getAgent: async () => agent, agents: { ref: () => ({ refresh: async () => ({ agent }), archive: async () => {} }), list: async () => ({ entries: [{ agent }] }) } };
@@ -264,7 +264,7 @@ test(
       }
       // A Tier A request through a DeepSeek name keeps tierA and takes the top Implement rung.
       const top = await h.spawn({ provider: "claude" }, { labels: LABELS("Work Order - DSP", { stakes: "tierA-invariant" }) });
-      assert.deepEqual(landed(top), row("codex", "gpt-6.3-astra", "high", "default"));
+      assert.deepEqual(landed(top), row(A, "gemini-4-neon", "high", "accept-edits"));
       assert.deepEqual([top.labels.profile, top.labels.stakes, top.labels.tier], ["Implement", "tierA-invariant", "top"]);
       assert.match(top.labels[ROUTE_LABEL], /legacy-name/);
     } finally {
@@ -520,7 +520,7 @@ test(
         { provider: "claude", model: "claude-sonnet-5-5" },
         { labels: LABELS("Implement", { stakes: "tierA-invariant", ...OV("claude", "claude-sonnet-5-5") }) },
       );
-      assert.deepEqual([out.config.provider, out.config.model, out.config.thinkingOptionId], ["codex", "gpt-6.3-astra", "high"]);
+      assert.deepEqual([out.config.provider, out.config.model, out.config.thinkingOptionId], [A, "gemini-4-neon", "high"]);
       assert.match(out.labels[ROUTE_LABEL], /reason=override\+failover tier=top role=implement explicit-capped=dropped why=failover$/);
     } finally {
       h.stop?.();
@@ -693,9 +693,9 @@ test("spawn-route units: roleSpawnConfig (role names only; caps walk the provide
   assert.equal(lead.profile.role, "lead");
   const capped = roleSpawnConfig("lead", { profiles: USER_PROFILES, usageList: [{ id: "claude", status: "exhausted", usedPct: 100 }] });
   assert.deepEqual([capped.spawnCfg.provider, capped.spawnCfg.model, capped.spawnCfg.thinkingOptionId], [A, "gemini-4-neon", "high"]);
-  // A2 (idea-986): mechanical work orders use Go Flash.
+  // A2 (idea-986): mechanical work orders use Hydrogen.
   const wo = roleSpawnConfig("Work Order", { profiles: USER_PROFILES, stakes: "mechanical" });
-  assert.deepEqual([wo.spawnCfg.provider, wo.spawnCfg.model], [O, "opencode-go/deepseek-v4.1-flash"]);
+  assert.deepEqual([wo.spawnCfg.provider, wo.spawnCfg.model], [A, "gemini-4-hydrogen-low"]);
   assert.equal(wo.route.tier, "cheap");
   assert.equal(wo.profile.role, "worker");
 });
@@ -778,7 +778,7 @@ test(
     try {
       // UI spawnEnvFor / MCP create_agent: the profile comes by env only, no labels, no stakes -> routed at normal.
       const out = await h.spawn({ provider: "claude", title: "impl env" }, { env: { VS_PROFILE: "implement" } });
-      assert.deepEqual(landed(out), { provider: "codex", model: "gpt-6.2-sol", effort: "medium", modeId: "default" });
+      assert.deepEqual(landed(out), { provider: A, model: "gemini-4-neon", effort: "medium", modeId: "accept-edits" });
       assert.equal(out.env.VS_PROFILE, "Implement", "env carrier names the role label, as labels do");
 
       // The stakes label lands later (tierA-invariant would be tier=top); the agent really runs the mid rung.
@@ -795,7 +795,7 @@ test(
       const last = stamped.filter((s) => s.id === "impl-env-1").at(-1);
       assert.ok(last, "agent.created stamped labels");
       assert.equal(last.labels.tier, "mid", "tier = the rung before() routed (normal), not top from the stakes label");
-      assert.equal(last.labels.model, "gpt-6.2-sol");
+      assert.equal(last.labels.model, "gemini-4-neon");
     } finally {
       h.stop?.();
     }
@@ -812,8 +812,8 @@ test(
         id: "impl-lbl-1",
         title: "impl label only",
         cwd: CWD,
-        provider: "codex",
-        model: "gpt-6.3-astra",
+        provider: A,
+        model: "gemini-4-neon",
         labels: { team: "vibesquad", lane: "vibesquad", role: "worker", profile: "Implement", stakes: "tierA-invariant" },
       };
       await h.onCreated({ agent }, { paseo: paseoFor(agent) });
@@ -976,11 +976,11 @@ test(
       await h.onCreated({ agent: a1 }, { paseo: paseoFor(a1) });
       assert.deepEqual(h.calls.settings.filter((c) => c.agentId === "dup-impl-1"), [], "before()-configured explicit model is kept");
       // Same title::cwd, label-only, off-route model: neither the configured nor the ladder key may exempt it.
-      const a2 = { ...a1, id: "dup-impl-2" };
+      const a2 = { ...a1, provider: A, model: "gemini-4-hydrogen-low", id: "dup-impl-2" };
       await h.onCreated({ agent: a2 }, { paseo: paseoFor(a2) });
       const fix = h.calls.settings.filter((c) => c.agentId === "dup-impl-2");
       assert.equal(fix.length, 1, "second spawn is enforced");
-      assert.equal(fix[0].patch.model, "claude-sonnet-5-5");
+      assert.equal(fix[0].patch.model, "gemini-4-neon");
     } finally {
       h.stop?.();
     }
@@ -1016,11 +1016,11 @@ test(
     const h = harness({ cappedProviders: {} });
     try {
       const same = await h.spawn(
-        { provider: "codex", title: "same pick", model: "gpt-6.2-sol", thinkingOptionId: "medium" },
+        { provider: A, title: "same pick", model: "gemini-4-neon", thinkingOptionId: "medium" },
         { labels: LABELS("Implement") },
       );
-      // R10: the caller's pick equals the rung's model (agy suffix aside), so the spawn runs the agy-claude rung's exact id.
-      assert.deepEqual(landed(same), { provider: "codex", model: "gpt-6.2-sol", effort: "medium", modeId: "default" });
+      // The caller already matches the normal Implement rung.
+      assert.deepEqual(landed(same), { provider: A, model: "gemini-4-neon", effort: "medium", modeId: "accept-edits" });
       assert.match(String(same.labels[ROUTE_LABEL]), /reason=default tier=mid role=implement why=ladder$/);
       assert.doesNotMatch(String(same.labels[ROUTE_LABEL]), /explicit/);
     } finally {
@@ -1035,7 +1035,7 @@ test(
     const h = harness({ cappedProviders: {} });
     try {
       const before = await h.spawn({ provider: "claude" }, { labels: LABELS("Implement") });
-      assert.deepEqual(landed(before), { provider: "codex", model: "gpt-6.2-sol", effort: "medium", modeId: "default" });
+      assert.deepEqual(landed(before), { provider: A, model: "gemini-4-neon", effort: "medium", modeId: "accept-edits" });
       // Owner saves Implement as a top-tier role that prefers Gemini first, with a cleared Gemini effort.
       const impl = structuredClone(ROLE_TABLE.implement);
       saveRoles(
@@ -1079,36 +1079,36 @@ test(
 test("R1 spawn-route units: roleSpawnProfile/roleSpawnConfig prefer = the arm's provider first, model from the ladder rung", () => {
   const neon = roleSpawnConfig("Implement", { profiles: USER_PROFILES, prefer: "antigravity-cli" });
   assert.deepEqual([neon.profileName, neon.spawnCfg.provider, neon.spawnCfg.model, neon.spawnCfg.modeId, neon.route.reason], ["Implement", A, "gemini-4-neon", "accept-edits", "default"]);
-  // R10: the Sonnet arm runs on agy. Plain Implement uses Sol.
+  // R10: the Sonnet arm runs on agy. Plain Implement uses Neon.
   const sonnet = roleSpawnConfig("Implement", { profiles: USER_PROFILES, prefer: "claude" });
   assert.deepEqual([sonnet.spawnCfg.provider, sonnet.spawnCfg.model], [A, "claude-sonnet-5-5-medium"]);
   for (const prefer of [undefined, "", "codex", "bogus"]) {
     const r = roleSpawnConfig("Implement", { profiles: USER_PROFILES, prefer });
-    assert.deepEqual([r.spawnCfg.provider, r.spawnCfg.model], ["codex", "gpt-6.2-sol"], String(prefer));
+    assert.deepEqual([r.spawnCfg.provider, r.spawnCfg.model], prefer === "codex" ? ["codex", "gpt-6.2-sol"] : [A, "gemini-4-neon"], String(prefer));
   }
-  // A capped preferred family fails over along the role's own list (agy-claude, then claude), reason says so.
+  // A capped preferred family fails over along the role's own list (agy-claude first), reason says so.
   const capped = roleSpawnProfile("Implement", { prefer: A, caps: [A] });
-  assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.reason], ["codex", "gpt-6.2-sol", "codex", "failover"]);
+  assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.reason], [A, "claude-sonnet-5-5-medium", AGY, "failover"]);
   const capped2 = roleSpawnProfile("Implement", { prefer: A, caps: [A, AGY, "codex", OPENCODE_GO_POOL] });
   assert.equal(capped2.refusal.code, "NO_ELIGIBLE_REVIEWER");
   // Stakes still pick the tier on the preferred family; the shared ROLE_TABLE is never mutated.
   assert.equal(roleSpawnProfile("Implement", { prefer: A, stakes: "tierA-invariant" }).profile.thinkingOptionId, "high");
-  assert.deepEqual(ROLE_TABLE.implement.providers, ["codex", "opencode-go", C, A]);
+  assert.deepEqual(ROLE_TABLE.implement.providers, [A, C, "opencode-go", "codex"]);
   assert.equal(roleSpawnProfile("Implement - Sonnet", { prefer: A }), null, "old names never take a prefer");
 });
 
 test(
-  "R1 hook: a role-name Implement spawn carrying vs.arm=neon runs on Gemini (ladder model), vs.arm=sonnet on Claude, plain on Sol",
+  "R1 hook: a role-name Implement spawn carrying vs.arm=neon runs on Gemini (ladder model), vs.arm=sonnet on Claude, plain on Neon",
   withEnv(async () => {
     const h = harness({ cappedProviders: {} });
     try {
       const run = (extra) => h.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Implement", { stakes: "normal", "vs.profile-derived": "model,thinking", ...extra }) });
       const n = await run({ "vs.arm": "neon", "vs.model": "gemini-4-neon" });
       assert.deepEqual([n.config.provider, n.config.model, n.labels.profile], [A, "gemini-4-neon", "Implement"]);
-      // R10: the Sonnet arm uses the suffixed agy id. Plain Implement uses Sol.
+      // R10: the Sonnet arm uses the suffixed agy id. Plain Implement uses Neon.
       for (const extra of [{ "vs.arm": "sonnet" }, {}]) {
         const s = await run(extra);
-        assert.deepEqual([s.config.provider, s.config.model, s.labels.profile], extra["vs.arm"] ? [A, "claude-sonnet-5-5-medium", "Implement"] : ["codex", "gpt-6.2-sol", "Implement"], JSON.stringify(extra));
+        assert.deepEqual([s.config.provider, s.config.model, s.labels.profile], extra["vs.arm"] ? [A, "claude-sonnet-5-5-medium", "Implement"] : [A, "gemini-4-neon", "Implement"], JSON.stringify(extra));
       }
       // tierA stakes on the neon arm: top rung of the preferred family (arms only exist at normal, but the hook is pure routing).
       const t = await run({ "vs.arm": "neon", stakes: "tierA-invariant" });
@@ -1135,13 +1135,13 @@ test(
     }
     const hc = harness({ cappedProviders: capMap([A]) });
     try {
-      // R10: the next eligible provider is Codex.
+      // R10: the next eligible provider is hosted Sonnet.
       const c = await hc.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "normal", "vs.arm": "neon" }) });
-      assert.deepEqual([c.config.provider, c.config.model], ["codex", "gpt-6.2-sol"], "a capped arm provider fails over along the role list");
+      assert.deepEqual([c.config.provider, c.config.model], [A, "claude-sonnet-5-5-medium"], "a capped arm provider fails over along the role list");
       const cf = await hc.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "normal", "vs.arm": "flash" }) });
-      assert.deepEqual([cf.config.provider, cf.config.model], ["codex", "gpt-6.2-sol"], "a capped flash arm fails over to Sol");
+      assert.deepEqual([cf.config.provider, cf.config.model], [A, "claude-sonnet-5-5-medium"], "a capped flash arm fails over to hosted Sonnet");
       const cc = await hc.spawn({ provider: "claude" }, { labels: LABELS("Implement", { stakes: "normal", "vs.arm": "carbon" }) });
-      assert.deepEqual([cc.config.provider, cc.config.model], ["codex", "gpt-6.2-sol"], "a capped carbon arm fails over like neon");
+      assert.deepEqual([cc.config.provider, cc.config.model], [A, "claude-sonnet-5-5-medium"], "a capped carbon arm fails over like neon");
     } finally {
       hc.stop?.();
     }
@@ -1149,7 +1149,7 @@ test(
 );
 
 test("Claude coordinator spawns use the lane tier and honor named Opus profiles", withEnv(async () => {
-  const h = harness({ cappedProviders: { [A]: { capped: true } } });
+  const h = harness({ cappedProviders: capMap([A, "codex"]) });
   try {
     for (const role of ["lead", "brainstorm"]) {
       for (const [lane, model, tier] of [
@@ -1291,7 +1291,7 @@ test("W1: move a writer off the last Review family, refuse a pin and a stranded 
   const h = harness({ cappedProviders: {} });
   try {
     const review = { ...ROLE_TABLE.review, providers: ["codex"] };
-    saveRoles({ review }, profilesPath);
+    saveRoles({ review, implement: { ...ROLE_TABLE.implement, providers: ["codex", A] } }, profilesPath);
     const out = await h.spawn({ provider: C }, { labels: LABELS("Implement") });
     assert.notEqual(out.config.provider, "codex");
     assert.match(out.labels[ROUTE_LABEL], /reason=review-coverage/);

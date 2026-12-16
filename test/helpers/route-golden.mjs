@@ -102,10 +102,10 @@ export function todayHook(name, caps, stakes) {
   const tierA = typeof stakes === "string" && stakes.startsWith("tierA-");
   if (CODEX_COORDINATOR_NAMES.has(name) && caps.includes(C) && caps.includes(A)
       && !caps.includes("codex") && stakes !== "mechanical") {
-    return tierA ? { ...A2_TOP.codex } : row("codex", "gpt-6.2-sol", "high", "default");
+    return { ...A2_TOP.codex };
   }
   if (!a2Rerouted(name, caps)) return today(name, caps, stakes);
-  if (!tierA && !caps.includes("opencode-go")) return row(O, "opencode-go/deepseek-v4.1-flash", "low", "build");
-  const [rungs, order] = tierA ? [A2_TOP, ["codex", AGY, C, A]] : [A2_CHEAP, [A, C]];
+  if (!tierA && (caps.includes(A) || caps.includes(C)) && !caps.includes("opencode-go")) return row(O, "opencode-go/deepseek-v4.1-flash", "low", "build");
+  const [rungs, order] = tierA ? [A2_TOP, [A, "codex", AGY, C]] : [A2_CHEAP, [A, C]];
   return { ...rungs[order.find((f) => !caps.includes(f)) ?? order[0]] };
 }

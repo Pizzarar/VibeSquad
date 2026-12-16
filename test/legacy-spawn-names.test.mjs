@@ -16,7 +16,7 @@ const CAP_SETS = [[], ["antigravity-cli"], ["claude"], ["antigravity-cli", "clau
 const CODEX_FALLBACK = { provider: "codex", model: "gpt-6.2-sol", effort: "low", modeId: "default" };
 
 // Go leads the role walk. Stored names keep their original provider preference.
-test("pre-check prefers Go Flash, then the legacy providers, then Codex", () => {
+test("pre-check prefers Go Flash, then Hydrogen, Codex and Haiku", () => {
   for (const stakes of ["normal", "mechanical"]) {
     for (const caps of CAP_SETS) {
       const route = (extra) => resolveRoute({ role: "pre-check", stakes, caps: [...caps, ...extra] });
@@ -26,11 +26,13 @@ test("pre-check prefers Go Flash, then the legacy providers, then Codex", () => 
       const old = resolveRoute({ role: "Pre-check - Flash", stakes, caps });
       const fallback = route(["opencode-go"]);
       assert.equal(fallback.capped, false, `${stakes} ${caps}`);
-      if (!old.capped) {
+      if (old.provider === "antigravity-cli" && !old.capped) {
         assert.deepEqual(pick(fallback), pick(old), `${stakes} ${caps}`);
       } else {
         assert.deepEqual(pick(fallback), { ...CODEX_FALLBACK, role: "pre-check" });
-        assert.equal(route(["opencode-go", "codex"]).capped, true);
+        const last = route(["opencode-go", "codex"]);
+        assert.equal(last.capped, old.capped);
+        if (!old.capped) assert.deepEqual(pick(last), pick(old));
       }
     }
   }

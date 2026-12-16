@@ -320,7 +320,7 @@ test("Buddy restart migrates inherited Claude profiles by lane and keeps explici
 });
 
 
-test("Buddy restart and first spawn use Codex Sol high when Gemini and Claude are capped", async (t) => {
+test("Buddy restart and first spawn use Codex Astra high when Gemini and Claude are capped", async (t) => {
   const lane = "codex-fallback";
   const env = makeTestEnv(lane, "Brainstorm - Gemini");
   t.after(() => env.cleanup());
@@ -350,7 +350,7 @@ test("Buddy restart and first spawn use Codex Sol high when Gemini and Claude ar
     }, env.dir);
   }
   assert.deepEqual(created.map(({ provider, model, thinkingOptionId }) => [provider, model, thinkingOptionId]), [
-    ["codex", "gpt-6.2-sol", "high"],
-    ["codex", "gpt-6.2-sol", "high"],
+    ["codex", "gpt-6.3-astra", "high"],
+    ["codex", "gpt-6.3-astra", "high"],
   ]);
 });

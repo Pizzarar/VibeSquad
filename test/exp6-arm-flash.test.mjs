@@ -119,11 +119,11 @@ test("R8 spawn-route: roleSpawnProfile / roleSpawnConfig land on cheap rung (gem
     ["Implement", "antigravity-cli", "gemini-4-hydrogen-low", "accept-edits", "cheap"],
   );
   // Capped antigravity fails over to Claude at the role's default mid tier (not cheap): R10 agy-claude first (own quota,
-  // a Gemini cap never touches it), direct claude once agy-claude is capped too.
+  // a Gemini cap never touches it), Kimi once agy-claude is capped too.
   const capped = roleSpawnProfile("Implement", { prefer: "antigravity-cli", tier: "cheap", caps: ["antigravity-cli"] });
-  assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.tier, capped.route.reason], ["codex", "gpt-6.2-sol", "codex", "mid", "failover"]);
+  assert.deepEqual([capped.profile.provider, capped.profile.model, capped.route.provider, capped.route.tier, capped.route.reason], ["antigravity-cli", "claude-sonnet-5-5-medium", "agy-claude", "mid", "failover"]);
   const both = roleSpawnProfile("Implement", { prefer: "antigravity-cli", tier: "cheap", caps: ["antigravity-cli", "agy-claude"] });
-  assert.deepEqual([both.profile.provider, both.profile.model, both.route.tier, both.route.reason], ["codex", "gpt-6.2-sol", "mid", "failover"]);
+  assert.deepEqual([both.profile.provider, both.profile.model, both.route.tier, both.route.reason], ["opencode", "opencode-go/kimi-k3.1-pro", "mid", "failover"]);
   // tierA stakes still force top tier even if tier=cheap is passed.
   const tierA = roleSpawnProfile("Implement", { prefer: "antigravity-cli", tier: "cheap", stakes: "tierA-invariant" });
   assert.deepEqual([tierA.profile.provider, tierA.profile.model, tierA.route.tier], ["antigravity-cli", "gemini-4-neon", "top"]);
@@ -144,7 +144,7 @@ test("R8 spawn_worker: opt-in flash stamps vs.arm=flash and routes to gemini-4-h
 
   const plain = await go(ctx, { profile: "Implement", stakes: "normal" });
   assert.ok(!plain.ab);
-  assert.equal(creates[1].config.model, "gpt-6.2-sol");
+  assert.equal(creates[1].config.model, "gemini-4-neon");
 
   // Capped antigravity falls back to Claude Sonnet with reason capped:antigravity-cli (R10: Sonnet on agy, whose
   // agy-claude quota the Gemini cap does not touch).

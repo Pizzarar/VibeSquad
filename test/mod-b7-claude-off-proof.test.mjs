@@ -220,8 +220,8 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
     const cell = matrix.find((m) => m.startsWith(`${family} / gemini+codex+go capped -> `));
     assert.match(cell, /WAIT\(/, cell);
   }
-  // Codex can review DeepSeek work when Gemini is capped. Codex work falls back to the Go review pool.
-  assert.match(matrix.find((m) => m.startsWith("deepseek / gemini capped")), /-> codex\/codex/);
+  // Go can review both DeepSeek and Codex work when Gemini is capped.
+  assert.ok(matrix.includes(`deepseek / gemini capped -> ${OPENCODE_GO_POOL}/kimi`));
   assert.ok(matrix.some((m) => m.startsWith(`codex / gemini capped -> ${OPENCODE_GO_POOL}/`)));
   // Echo work is never reviewed by the echo provider, and echo is no reviewer in any chain.
   assert.equal(matrix.some((m) => m.includes("-> echo-acp")), false);

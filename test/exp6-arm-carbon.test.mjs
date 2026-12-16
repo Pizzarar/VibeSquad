@@ -168,14 +168,14 @@ test("X2 tierA: tierA-invariant / tierA-security Implement never gets the carbon
   assert.equal(ov.profile.model, "gemini-4-neon");
 });
 
-test("idea-1191 regression: tierA-security Implement with no override lands on Astra", async () => {
+test("idea-1191 regression: tierA-security Implement with no override lands on Neon", async () => {
   const hit = roleSpawnProfile("Implement", { stakes: "tierA-security" });
-  assert.equal(hit.profile.model, "gpt-6.3-astra");
+  assert.equal(hit.profile.model, "gemini-4-neon");
   assert.equal(hit.route.tier, "top");
   assert.equal(hit.override, null);
   const { ctx, creates } = ctxWith([]);
   await go(ctx, { profile: "Implement", stakes: "tierA-security", stakesReason: "auth relay token check" });
-  assert.equal(creates[0].config.model, "gpt-6.3-astra");
+  assert.equal(creates[0].config.model, "gemini-4-neon");
   assert.doesNotMatch(String(creates[0].config.model), /fable/);
 });
 

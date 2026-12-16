@@ -360,7 +360,7 @@ test("B3 hook: Gemini Flash-written + independent reviewers capped -> Gemini neo
     const stamp = String(out.labels[CLAUDE_CROSS_LABEL] ?? "");
     assert.equal(stamp, `reviewer=neon mode=cross model=gemini-4-neon writers=flash scope=branch branch=${UNIT} tip=${tip} family=gemini`);
     const m = metrics();
-    assert.ok(m.includes(`review-writer: cross-line family=gemini mode=cross reviewer=neon(gemini-4-neon) writers=flash scope=branch caps=claude,codex,${OPENCODE_GO_POOL} branch=${UNIT} tip=${tip}`), m.join("\n"));
+    assert.ok(m.includes(`review-writer: cross-line family=gemini mode=cross reviewer=neon(gemini-4-neon) writers=flash scope=branch caps=claude,${OPENCODE_GO_POOL},codex branch=${UNIT} tip=${tip}`), m.join("\n"));
     const reviewer = { id: "rn-b3-rev", provider: "antigravity-cli", model: "gemini-4-neon", cwd: repo, title: "Rev", labels: out.labels };
     await created(reviewer);
     await created(reviewer);
@@ -461,7 +461,7 @@ test("Claude-written work uses only eligible review lines after cross-family quo
   }
 });
 
-test("Review crosses Gemini and Codex at normal and Tier A stakes with Claude disabled", t => {
+test("Review crosses Gemini and Codex at normal and Tier A stakes with Claude disabled and Go capped", t => {
   const dir = mkdtempSync(join(tmpdir(), "review-cutover-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const profilesPath = join(dir, "profiles.json");
@@ -481,7 +481,7 @@ test("Review crosses Gemini and Codex at normal and Tier A stakes with Claude di
       ["gemini", "codex", codexModel],
       ["codex", "antigravity-cli", "gemini-4-neon"],
     ]) {
-      const { route, spawnCfg } = roleSpawnConfig("Review", { profilesPath, stakes, writerFamilies: [writer] });
+      const { route, spawnCfg } = roleSpawnConfig("Review", { profilesPath, usageList: [{ id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 }], stakes, writerFamilies: [writer] });
       assert.deepEqual([spawnCfg.provider, spawnCfg.model, spawnCfg.modeId, spawnCfg.thinkingOptionId, route.tier],
         [provider, model, "default", effort, tier], `${stakes}: ${writer}`);
     }

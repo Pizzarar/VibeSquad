@@ -58,6 +58,7 @@ function deepFreeze(o) {
  *   goMonthlyCap  standard monthly dollar allowance for a paid subscription row.
  *   peakBands  UTC weekday numbers (Sunday = 0), half-open hour ranges and rate multipliers.
  *   roleScores  optional role -> { score (0..100), basis, n (priced runs), asOf }.
+ *   implementNormalMid  optional measured Implement evidence, paired with webScoreSource for the priors.
  *   scoreSource  tracked research table row (repo-relative Markdown path + #L<number>).
  *   lateFor    fallback order for roles without a score.
  *   spillLast  use this model only after other qualified models when spilling.
@@ -86,22 +87,27 @@ const GO_CONTRIBUTOR = { training: true, zdr: false };
 const DRIFT_SEED = "drift-seed 12-12"; // live `agy models` / `opencode models` ids with no row, seeded as watch rows (pool/priceRef unknown, left unset)
 const CODEX_COORDINATORS = ["lead", "brainstorm"];
 const CODEX_ADDED_ROLES = [...CODEX_COORDINATORS, "planner", "work-order", "ux-review", "pre-check", "art-director", "art-painter"];
-// Ordinal priors, not PASS rates. The fit map's defaults outrank fallbacks
-// and trials. Equal first-try / audit verdicts in the small Go bake-off tie.
-// Leave unsupported role/model pairs absent, including Sol coordination and art.
-// None of these sources supplies a measured role score with priced n.
-function prior(scoreSource, scores, asOf = "2026-12-13") {
-  return { scoreSource, roleScores: Object.fromEntries(Object.entries(scores)
-    .map(([role, score]) => [role, { score, basis: "web", n: 0, asOf }])) };
+// MODEL_RESEARCH_1216. Keep web evidence as the context-free score, including
+// for static chains. Direct and hosted variants have distinct evidence rows.
+const research = line => "docs/lanes/usage/MODEL_RESEARCH_1216.md#L" + line;
+function prior(line, asOf, scores, calibration) {
+  const roleScores = Object.fromEntries(Object.entries(scores)
+    .map(([role, score]) => [role, { score, basis: "web", n: 0, asOf }]));
+  if (!calibration) return { scoreSource: research(line), roleScores };
+  const { anchor, score, n } = calibration;
+  return {
+    scoreSource: research(anchor), webScoreSource: research(line), roleScores,
+    implementNormalMid: { score, basis: "measured", n, asOf: "2026-12-16" },
+  };
 }
-const fitSource = line => "docs/lanes/model-agnostic-ops/ROLE_FIT_MAP.md#L" + line;
-const bakeoffSource = line => "docs/lanes/model-agnostic-ops/GO_BAKEOFF_1213.md#L" + line;
-const opusPrior = prior(fitSource(16), {
-  lead: 75, brainstorm: 75, implement: 80, review: 80, "ux-review": 80, "art-painter": 85,
-});
-const sonnetPrior = prior(fitSource(17), {
-  lead: 75, brainstorm: 75, planner: 80, implement: 70, review: 75, "art-director": 65,
-});
+const opusScores = {
+  lead: 78, brainstorm: 76, planner: 79, implement: 86, "work-order": 79,
+  review: 73, "ux-review": 66, "pre-check": 69, "art-director": 62, "art-painter": 55,
+};
+const sonnetScores = {
+  lead: 68, brainstorm: 66, planner: 71, implement: 85, "work-order": 75,
+  review: 70, "ux-review": 63, "pre-check": 73, "art-director": 59, "art-painter": 55,
+};
 const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stakes, thinking }));
 
 /** A tools-off claim alone is insufficient. Each guest transport needs a recorded canary. */
@@ -334,13 +340,16 @@ const providerEntries = {
     routePrefixes: ["claude-"],
     models: [
       { id: "claude-opus-5-5", spillLast: true, key: "CLAUDE_OPUS_MODEL", label: "Opus 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
-        ...opusPrior,
+        ...prior(82, "2026-09-22", opusScores),
         bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
       { id: "claude-sonnet-5-5", key: "CLAUDE_SONNET_MODEL", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
-        ...sonnetPrior,
+        ...prior(83, "2026-09-28", sonnetScores, { anchor: 22, score: 82, n: 277 }),
         bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
       { id: "claude-haiku-5-5", key: "CLAUDE_HAIKU_MODEL", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
-        ...prior(fitSource(18), { implement: 60, review: 55 }),
+        ...prior(84, "2026-10-07", {
+          lead: 53, brainstorm: 52, planner: 53, implement: 54, "work-order": 53,
+          review: 51, "ux-review": 51, "pre-check": 65, "art-director": 51, "art-painter": 51,
+        }),
         bestRoles: roles(["*", "cheap", "low"], ["*", "mechanical", "low"]), source: "stakes-ladder cheap/mechanical rung (A2 idea-986)" },
       { id: "claude-fable-5-1", family: "claude", pool: "claude", priceRef: "claude-fable-5-1", status: "off", retireDate: null, storedReplacement: "claude-fable-5-2", bestRoles: [], source: "MODEL_RESEARCH_1213: superseded by Fable 5.2" },
       { id: "claude-fable-5-2", label: "Fable 5.2", family: "claude", pool: "claude", priceRef: "claude-fable-5-2", status: "trial", retireDate: null, bestRoles: [], source: "astra-a0 12-12: role-fit trial (PLAN_ASTRA_TRIAL_1212 A5); explicit pick only, no ladder slot" },
@@ -396,7 +405,10 @@ const providerEntries = {
       { id: "gpt-5.4", listed: false, family: "codex", pool: "codex", priceRef: "gpt-5.4", status: "active", retireDate: null, bestRoles: [], source: "legacy catalog id, manual only" },
       // Catalog rows: the ChatGPT-catalog GPT-6 ids (MODEL_CENSUS_1212 listed rows; server/codex-models.mjs CODEX_LISTED_FALLBACK reads these in order). priceRef: a priced id, else the ChatGPT plan.
       { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "active", retireDate: null, lateFor: [...CODEX_ADDED_ROLES, "cheap"],
-        ...prior(fitSource(20), { implement: 85, review: 60 }),
+        ...prior(86, "2026-12-14", {
+          lead: 65, brainstorm: 63, planner: 66, implement: 70, "work-order": 66,
+          review: 62, "ux-review": 55, "pre-check": 67, "art-director": 54, "art-painter": 51,
+        }),
         bestRoles: roles(
         ["implement", "mid", "medium"], ["review", "normal", "medium"],
         ...CODEX_ADDED_ROLES.map(role => [role, "mid", "medium"]),
@@ -404,7 +416,7 @@ const providerEntries = {
         ["pre-check", "cheap", "low"],
       ), source: "Routing conference 12-13 and owner approval ny-3828fe3dd0452e678f16: coordinator and worker fallback" },
       { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "gpt-6.3-astra", status: "active", retireDate: null, lateFor: CODEX_COORDINATORS,
-        ...prior(fitSource(21), { implement: 85, review: 60 }),
+        ...prior(87, "2026-12-11", { lead: 78, brainstorm: 76, implement: 86, review: 73 }),
         bestRoles: roles(
         ...["implement", "review", ...CODEX_COORDINATORS].flatMap(role =>
           ["top", "tierA-security", "tierA-invariant"].map(stakes => [role, stakes, "high"])),
@@ -498,19 +510,25 @@ const providerEntries = {
     lineages: ["codex"],
     models: [
       { id: "gemini-4-neon", key: "GEMINI_TOP_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-neon", status: "active", retireDate: null,
-        ...prior(fitSource(28), { lead: 80, brainstorm: 80, planner: 70, implement: 65, review: 85, "art-director": 80 }),
+        ...prior(88, "2026-11-18", {
+          lead: 79, brainstorm: 79, planner: 79, implement: 86, "work-order": 79,
+          review: 73, "ux-review": 73, "pre-check": 69, "art-director": 67, "art-painter": 59,
+        }, { anchor: 21, score: 87, n: 64 }),
         bestRoles: roles(["*", "top", "high"], ["*", "mid", null], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "N1 2026-11-21 top/mid Gemini" },
       { id: "gemini-4-carbon", key: "GEMINI_CARBON_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-carbon", status: "active", retireDate: null,
-        ...prior("docs/lanes/usage/MODEL_RESEARCH_1213.md#L29", { implement: 50 }),
+        ...prior(89, "2026-11-10", { implement: 68 }, { anchor: 23, score: 69, n: 40 }),
         bestRoles: roles(["implement", "normal", null]), source: "X2 exp6 carbon arm; not a ladder rung (stakes=normal Implement pick only)" },
       { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null,
-        ...prior("docs/lanes/usage/MODEL_RESEARCH_1213.md#L27", { implement: 65, "pre-check": 65, review: 60 }),
+        ...prior(90, "2026-11-12", {
+          lead: 66, brainstorm: 65, planner: 66, implement: 70, "work-order": 66,
+          review: 62, "ux-review": 62, "pre-check": 67, "art-director": 59, "art-painter": 55,
+        }),
         bestRoles: roles(["*", "cheap", null], ["*", "mechanical", null]), source: "Routing conference 12-13, cheap Gemini" },
       { id: "claude-opus-5-5-high", spillLast: true, key: "AGY_CLAUDE_TOP_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null,
-        ...opusPrior,
+        ...prior(91, "2026-09-22", opusScores),
         bestRoles: roles(["*", "top", "high"]), source: "R10 agy-claude top rung (advertised id, effort suffix)" },
       { id: "claude-sonnet-5-5-medium", key: "AGY_CLAUDE_MID_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null,
-        ...sonnetPrior,
+        ...prior(92, "2026-09-28", sonnetScores),
         bestRoles: roles(["*", "mid", "medium"]), source: "R10 agy-claude mid rung (advertised id, effort suffix)" },
       { id: "gemini-4-argon", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-argon", status: "off", retireDate: "2026-12-15", replacedBy: "gemini-4-carbon", storedReplacement: "GEMINI_TOP_MODEL", bestRoles: [], source: "MODEL_RESEARCH_1213: Gemini API routes Argon to Carbon from 2026-12-15" },
       { id: "gemini-3.8-flash", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-3.8-flash", status: "off", retireDate: null, replacedBy: "GEMINI_CHEAP_MODEL", alsoIds: ["gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"], bestRoles: [], source: "agy dropped it (MODEL_CENSUS_1212); stored ids migrate to the cheap-tier model" },
@@ -567,7 +585,7 @@ const providerEntries = {
       // OpenCode Go subscription: DeepSeek Flash for cheap text; DeepSeek Pro is region-blocked.
       { id: "opencode-go/deepseek-v4-pro", regionGated: "china", goMonthlyCap: 15, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "off", ...GO_PRIVATE, retireDate: null, bestRoles: [], source: "China-hosted; account region gate off (owner call)" },
       { id: "opencode-go/deepseek-v4.1-flash", goMonthlyCap: 100, peakBands: weekdayPeak, modalities: ["text"], family: "deepseek", pool: OPENCODE_GO_POOL, priceRef: "plan", status: "active", ...GO_PRIVATE, retireDate: null,
-        ...prior("docs/lanes/usage/MODEL_RESEARCH_1215.md#L21", { implement: 75, "pre-check": 75, "work-order": 75 }, "2026-12-15"),
+        ...prior(93, "2026-12-14", { implement: 69, "work-order": 62, "pre-check": 71 }),
         bestRoles: roles(["pre-check", "cheap", "low"], ["implement", "cheap", "low"], ["work-order", "cheap", "low"]), source: "Routing conference 12-13: Go plan, cheap text only" },
       goRow("deepseek-v4.1-flash-fast", "deepseek", "watch", { goMonthlyCap: 20, peakBands: weekdayPeak, modalities: ["text"], ...GO_PRIVATE, source: "MODEL_RESEARCH_1215: Go v1/models; speed tier, no VS evidence" }),
       // B6: hosted (mid) Qwen and Llama, unverified live, no spend until the plan's Open item is answered: off. Local Ollama: Qwen trial, Llama off.
@@ -579,18 +597,18 @@ const providerEntries = {
       goRow("kimi-k3.1-pro", "kimi", "active", {
         goMonthlyCap: 60, ...GO_PRIVATE,
         // The normal Review fit reuses the mid rung and follows the existing Review providers.
-        ...prior(bakeoffSource(13), { implement: 75, "pre-check": 70, review: 55 }),
+        ...prior(94, "2026-10-23", { implement: 83, review: 69, "pre-check": 65 }),
         bestRoles: roles(["implement", "mid", "medium"], ["pre-check", "mid", "medium"], ["review", "normal", "medium"]),
         source: "GO_BAKEOFF_1213: shared mid rung for Implement, Pre-check and cross-family Review",
       }),
       goRow("glm-5.3", "glm", "active", { goMonthlyCap: 200, ...GO_PRIVATE,
-        ...prior(bakeoffSource(16), { implement: 60, "pre-check": 70 }),
+        ...prior(95, "2026-08-14", { implement: 68, "pre-check": 59 }),
         bestRoles: roles(["implement", "mid", "medium"], ["pre-check", "mid", "medium"]) }),
       goRow("glm-5.3-flash", "glm", "active", { goMonthlyCap: 60, ...GO_PRIVATE,
-        ...prior(bakeoffSource(15), { implement: 55, "pre-check": 55 }),
+        ...prior(96, "2026-08-26", { implement: 69, "pre-check": 71 }),
         bestRoles: roles(["implement", "cheap", "low"], ["pre-check", "cheap", "low"]) }),
       goRow("minimax-m3", "minimax", "active", { goMonthlyCap: 60, ...GO_PRIVATE, lateFor: ["review"],
-        ...prior(bakeoffSource(14), { implement: 75, review: 50 }),
+        ...prior(97, "2026-06-01", { implement: 70, review: 62 }),
         bestRoles: roles(["implement", "mid", "medium"], ["review", "normal", "medium"]) }),
       goRow("kimi-k3", "kimi", "off", { goMonthlyCap: 15, replacedBy: OPENCODE_GO_PREFIX + "kimi-k3.1-pro" }),
       goRow("qwen3.8-max", "qwen", "off", { goMonthlyCap: 15 }),
@@ -701,12 +719,23 @@ export function spillCost(row, now = Date.now(), lookup = listPriceFor) {
   return list / (row?.goMonthlyCap ?? 1) * (band?.multiplier ?? 1);
 }
 
+// The logged tier and the requested tier must agree. A fallback onto a mid
+// rung, a static chain or an unscoped diagnostic cannot borrow this cohort.
+export function effectiveRoleScore(row, role, { stakes, tier, requestedTier = tier } = {}) {
+  const base = row?.roleScores?.[role];
+  if (!base) return undefined;
+  const measured = role === "implement" && stakes === "normal" && tier === "mid"
+    && requestedTier === tier && row.implementNormalMid;
+  return measured ? { ...measured, scoreSource: row.scoreSource }
+    : { ...base, scoreSource: row.webScoreSource ?? row.scoreSource };
+}
+
 // A score never creates a fit. Unscored legacy rungs stay reachable after
 // scored ones (including zero), retaining their old hints. Stable sort keeps
 // registry / stored order for exact ties. Margin is available only on spill.
 export function compareRoleRank(a, b, role, legacyCost = true) {
   const score = c => {
-    const value = c.row?.roleScores?.[role]?.score;
+    const value = effectiveRoleScore(c.row, role, c)?.score;
     return Number.isFinite(value) && value >= 0 && value <= 100 ? value : -1;
   };
   const delta = score(b) - score(a);
@@ -1419,6 +1448,14 @@ export const PRE_CODEX_ROLE_CHAINS = deepFreeze({
   "art-painter": ["claude", ANTIGRAVITY_PROVIDER_ID],
 });
 
+// Exact shipped orders before MODEL_RESEARCH_1216. Keep historical profile
+// hops independent of changing scores and recognize persisted v2 defaults.
+export const PRE_1216_ROLE_CHAINS = deepFreeze({
+  ...Object.fromEntries(Object.entries(PRE_CODEX_ROLE_CHAINS).map(([key, order]) => [key, [...order, "codex"]])),
+  implement: ["codex", OPENCODE_GO_POOL, "claude", ANTIGRAVITY_PROVIDER_ID],
+  review: [ANTIGRAVITY_PROVIDER_ID, "claude", "codex", OPENCODE_GO_POOL],
+});
+
 // v1 mode source groups, in historical provider order. A group can include a saved-only alias
 // before its shipped counterpart. Cross-role groups (such as UX and Art Director) copy the mode.
 export const LEGACY_ROLE_MODE_NAMES = deepFreeze({
@@ -1675,9 +1712,9 @@ function configuredDisabledProviders() {
 // Only validation reads research. Restrict paths to the tracked research
 // series, and check an exact model token in the first cell of a table row.
 // A line number alone could silently drift to another model after an edit.
-function scoreAnchorMatches(row, files) {
-  const match = typeof row.scoreSource === "string" &&
-    /^(docs\/lanes\/(?:usage\/MODEL_RESEARCH_\d{4}[A-Z]?|model-agnostic-ops\/(?:GO_BAKEOFF_\d{4}|ROLE_FIT_MAP))\.md)#L([1-9]\d*)$/.exec(row.scoreSource);
+function scoreAnchorMatches(row, files, source = row.scoreSource) {
+  const match = typeof source === "string" &&
+    /^(docs\/lanes\/(?:usage\/MODEL_RESEARCH_\d{4}[A-Z]?|model-agnostic-ops\/(?:GO_BAKEOFF_\d{4}|ROLE_FIT_MAP))\.md)#L([1-9]\d*)$/.exec(source);
   if (!match) return false;
   const [, path, line] = match;
   if (!files.has(path)) {
@@ -1702,12 +1739,24 @@ function validScore(entry) {
 }
 
 function validateScores(row, bad, files, now, warn) {
-  if (!Object.hasOwn(row, "roleScores") && !Object.hasOwn(row, "scoreSource")) return;
+  const scoped = Object.hasOwn(row, "implementNormalMid") || Object.hasOwn(row, "webScoreSource");
+  if (!scoped && !Object.hasOwn(row, "roleScores") && !Object.hasOwn(row, "scoreSource")) return;
   const scores = row.roleScores;
   if (!scoreAnchorMatches(row, files)) bad.push(row.id + ": scoreSource must point to its research table row");
   if (!scores || typeof scores !== "object" || Array.isArray(scores) || !Object.keys(scores).length) {
     bad.push(row.id + ": roleScores must be a non-empty role map");
     return;
+  }
+  if (scoped) {
+    const entry = row.implementNormalMid;
+    if (!row.webScoreSource || row.webScoreSource === row.scoreSource || !scoreAnchorMatches(row, files, row.webScoreSource)) {
+      bad.push(row.id + ": webScoreSource must point to its distinct web evidence row");
+    }
+    if (scores.implement?.basis !== "web" || !validScore(entry) || entry.basis !== "measured") {
+      bad.push(row.id + ": implementNormalMid requires a web Implement prior and valid measured evidence with n>=20");
+    } else if (Math.floor((now - Date.parse(entry.asOf)) / 86400000) > 30) {
+      warn(row.id + " implementNormalMid: stale research asOf " + entry.asOf);
+    }
   }
   for (const [role, entry] of Object.entries(scores)) {
     const at = row.id + " roleScores." + role;

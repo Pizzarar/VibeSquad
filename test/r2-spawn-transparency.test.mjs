@@ -136,12 +136,12 @@ test("spawn-reason helpers: precedence soft > failover > override > all-capped >
 });
 
 test(
-  "normal Implement follows the Sol ladder without an arm experiment",
+  "normal Implement follows the Neon ladder without an arm experiment",
   withEnv(async () => {
     const { go, creates, logs, stop } = rig();
     try {
       const res = await go({ profile: "Implement", stakes: "normal" });
-      assert.equal(res.spawned, "Implement · gpt-6.2-sol · ladder");
+      assert.equal(res.spawned, "Implement · gemini-4-neon · ladder");
       assertNoLabelDrift(res, last(creates), "normal");
       assert.equal(res.ab, undefined);
       assert.equal(logs.length, 0);
@@ -177,7 +177,7 @@ test(
     const { go, creates, logs, stop } = rig();
     try {
       const res = await go({ profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
-      assert.equal(res.spawned, "Implement · gpt-6.3-astra · ladder");
+      assert.equal(res.spawned, "Implement · gemini-4-neon · ladder");
       assertNoLabelDrift(res, last(creates), "ladder");
       assert.equal(res.ab, undefined);
       assert.equal(logs.length, 0, "no arm, no arm metric");
@@ -211,7 +211,7 @@ test(
 );
 
 test(
-  "failover: the arm picked Carbon but the hook found Gemini capped -> the result names the Sol model that runs, reason failover",
+  "failover: the arm picked Carbon but the hook found Gemini capped -> the result names the hosted Sonnet model that runs, reason failover",
   withEnv(async () => {
     // One Sonnet already in the lane: the alternation picks Carbon (E1; arm caps read {}), the hook then hops off capped Gemini.
     const agents = [{ createdAt: "2026-11-25T00:00:00Z", labels: { team: "vibesquad", lane: "feat", role: "worker", "vs.arm": "sonnet" } }];
@@ -221,8 +221,8 @@ test(
       const c = last(creates);
       assert.equal(res.ab.arm, "carbon", "the pick did not know about the cap");
       assert.equal(c.pre.labels["vs.model"], "gemini-4-carbon", "spawn_worker's pre-hook pick");
-      assert.equal(c.out.config.provider, "codex");
-      assert.equal(c.out.config.model, "gpt-6.2-sol");
+      assert.equal(c.out.config.provider, "antigravity-cli");
+      assert.equal(c.out.config.model, "claude-sonnet-5-5-medium");
       assert.equal(res.spawned, `Implement · ${c.out.config.model} · failover`);
       assertNoLabelDrift(res, c, "failover");
       assert.equal(res.ab.model, c.out.config.model, "result.ab.model = the actual model");
@@ -251,8 +251,8 @@ test(
   "idea-962: pin / wf / override opt-outs log an implementer-arm metric with refs; they still carry no vs.arm",
   withEnv(async () => {
     for (const [args, reason, prov, model] of [
-      [{ labels: { ab: "pin" } }, "pin", "codex", "gpt-6.2-sol"],
-      [{ labels: { wf: "sonnet" } }, "wf", "codex", "gpt-6.2-sol"],
+      [{ labels: { ab: "pin" } }, "pin", "antigravity-cli", "gemini-4-neon"],
+      [{ labels: { wf: "sonnet" } }, "wf", "antigravity-cli", "gemini-4-neon"],
       [{ provider: "claude", model: "claude-sonnet-5-5" }, "override", "claude", "claude-sonnet-5-5"],
     ]) {
       const { go, creates, logs, stop } = rig();
@@ -426,16 +426,16 @@ test(
     const a = await ran({ profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
     assert.equal(a.spawned, "Implement · failover", "no stale pre-hook model after the hook ran");
     // Hook did not run (no why=): the pre-hook pick stands in, and a provider change still reads as a failover.
-    const none = fixedRig(({ labels }) => ({ provider: "antigravity-cli", labels: { ...labels } }));
+    const none = fixedRig(({ labels }) => ({ provider: "codex", labels: { ...labels } }));
     const b = await none({ profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
-    assert.equal(b.spawned, "Implement · gpt-6.3-astra · failover");
+    assert.equal(b.spawned, "Implement · gemini-4-neon · failover");
     // A pre-R2 hook ran (reason= but no why=), same provider: its reason=failover still shows as failover (tools.mjs hookReason).
     const preR2 = fixedRig(({ config, labels }) => ({ provider: config.provider, labels: { ...labels, [ROUTE_LABEL]: "stakes=tierA-invariant model=m reason=failover tier=top role=implement" } }));
     const d = await preR2({ profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
-    assert.equal(d.spawned, "Implement · gpt-6.3-astra · failover");
+    assert.equal(d.spawned, "Implement · gemini-4-neon · failover");
     // Hook did not run, same provider: the local ladder reason (not failover).
     const same = fixedRig(({ config, labels }) => ({ provider: config.provider, labels: { ...labels } }));
     const c = await same({ profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
-    assert.equal(c.spawned, "Implement · gpt-6.3-astra · ladder");
+    assert.equal(c.spawned, "Implement · gemini-4-neon · ladder");
   }),
 );

@@ -29,7 +29,7 @@ import {
   profilesFileBody,
 } from "./profiles.mjs";
 import { ROLE_TABLE, routeProviderFamily } from "./role-route.mjs";
-import { LEGACY_COORDINATOR_DEFAULTS, LEGACY_ROLE_MODE_NAMES, PRE_CODEX_ROLE_CHAINS, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
+import { LEGACY_COORDINATOR_DEFAULTS, LEGACY_ROLE_MODE_NAMES, PRE_CODEX_ROLE_CHAINS, PRE_1216_ROLE_CHAINS, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
 import { TIERS } from "./stakes-ladder.mjs";
 import { writeSettingsAtomic } from "./user-settings.mjs";
 
@@ -124,7 +124,7 @@ export function buildRolesFromProfiles(profilesInput) {
     // Carry explicit-only modes too, without adding trial providers to automatic routing.
     // Keep the original base prompt and per-provider overrides across changes to routing order.
     const sourcesInOrder = key === "lead" || key === "brainstorm" ? LEGACY_COORDINATOR_DEFAULTS[0] : [];
-    for (const fam of new Set([...sourcesInOrder, ...def.providers, ...Object.keys(ROLE_MODE_SOURCES[key] ?? {})])) {
+    for (const fam of new Set([...sourcesInOrder, ...Object.keys(ROLE_MODE_SOURCES[key] ?? {}), ...def.providers])) {
       const src = pick(ROLE_MODE_SOURCES[key]?.[fam] ?? []);
       const fallback = def.modes[fam] ?? {};
       if (!src && !fallback.modeId) continue; // route pools inherit the runner mode
@@ -301,6 +301,7 @@ export function normalizeRoles(rawRoles, { profiles } = {}) {
     const prior = key === "lead" || key === "brainstorm"
       ? [...LEGACY_COORDINATOR_DEFAULTS] : [Object.keys(ROLE_MODE_SOURCES[key] ?? {})];
     if (PRE_CODEX_ROLE_CHAINS[key]) prior.push(PRE_CODEX_ROLE_CHAINS[key]);
+    if (PRE_1216_ROLE_CHAINS[key]) prior.push(PRE_1216_ROLE_CHAINS[key]);
     const stored = fill?.providers;
     if (Array.isArray(stored) && prior.some(order => order.length === stored.length && order.every((p, i) => p === stored[i]))) {
       fill = { ...fill, providers: def.providers };

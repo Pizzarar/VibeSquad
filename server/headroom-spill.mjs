@@ -1,4 +1,4 @@
-import { ROLE_PROVIDER_CHAINS, compareRoleRank, spillCost, routingMode, automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, isRegionGated, registryRow } from "./provider-registry.mjs";
+import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, TIERS, compareRoleRank, spillCost, routingMode, automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, isRegionGated, registryRow } from "./provider-registry.mjs";
 
 // All switchable quota pools for hard caps, ladder pools for automatic routing,
 // and only runners for catalog rows. Read custom registrations on each call.
@@ -27,7 +27,7 @@ export function roleRungs(pool, tier, role, rung, {
     if (writers.length && writers.includes(familyOfProviderModel(pool, model))) continue;
     const fit = row && rungFit(row, tier, role, requestedTier);
     eligible.push({
-      model, effort: candidate.effort, row,
+      model, effort: candidate.effort, row, stakes, tier, requestedTier,
       stakesFit: tier === "top" && !!(stakes && row && rungFit(row, stakes, role)),
       unsupported: !!(modality && row?.modalities && !row.modalities.includes(modality)),
       late: !!row?.lateFor?.includes(role),
@@ -58,6 +58,20 @@ export function rankRoleWalk(order, role, choice, now = Date.now(), lookup) {
   });
   if (ranked.some(c => !c.row)) return order; // user-supplied ladder model
   return ranked.sort((a, b) => compareRoleRank(a, b, role, false)).map(c => c.pool);
+}
+
+// Registry-only previews for generated notes and usage reports. No live
+// modes, quota or custom ladders. A tier alone never implies normal stakes.
+export function defaultRankedRungs(role, tier, stakes) {
+  const providers = ROLE_PROVIDER_CHAINS[role];
+  if (!Array.isArray(providers) || !TIERS.includes(tier)) return [];
+  const picks = new Map();
+  for (const pool of TIER_PROVIDER_CHAINS[tier] ?? providers) {
+    if (!providers.includes(pool)) continue;
+    const [pick] = roleRungs(pool, tier, role, DEFAULT_TIER_LADDER[pool]?.[tier], { stakes });
+    if (pick) picks.set(pool, pick);
+  }
+  return rankRoleWalk([...picks.keys()], role, pool => picks.get(pool)).map(pool => ({ pool, ...picks.get(pool) }));
 }
 
 export function isTemporaryExclusion(reason) {
@@ -101,7 +115,7 @@ export function rankSpill(candidates, { role, useScores = true, slots, modality,
       continue;
     }
     if (soft) pressure = true;
-    eligible.push({ candidate: c, margin, soft: !!soft, known, unread: !!unknownSet?.has(pool), last: !!row?.spillLast, late: !!c.late, row });
+    eligible.push({ candidate: c, stakes: c.stakes, tier: c.tier, requestedTier: c.requestedTier, margin, soft: !!soft, known, unread: !!unknownSet?.has(pool), last: !!row?.spillLast, late: !!c.late, row });
   }
   // A healthy source stays first even if an unrelated tail pool is capped.
   if (pressure && (force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || !eligible[0]?.known)) {

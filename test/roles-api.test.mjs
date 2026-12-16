@@ -359,8 +359,8 @@ test("C1: a saved role and ladder change the live spawn config; a v1 home routes
       }
     }
     const before = roleSpawnConfig("implement", { profiles: list, profilesPath: t.profiles });
-    assert.equal(before.spawnCfg.provider, "codex");
-    assert.equal(before.route.provider, "codex");
+    assert.equal(before.spawnCfg.provider, "antigravity-cli");
+    assert.equal(before.route.provider, "antigravity-cli");
     // Save: implement prefers opencode in plan mode with its own prompt + tools; opencode mid rung -> flash model.
     const role = loadRoles(t.profiles).roles.implement;
     saveRoles(
