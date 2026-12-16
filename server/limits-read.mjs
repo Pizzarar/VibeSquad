@@ -33,12 +33,68 @@ const resetToMs = (v) => {
   return n !== null && n > 0 ? n : null;
 };
 const getOrSet = (m, k, mk) => m.get(k) ?? m.set(k, mk()).get(k);
-// Providers report usage to 0.1%. Quantize only the subtraction error at that precision, then
-// divide the scaled numerator by milliseconds so exact rate thresholds stay exact without rounding the rate itself.
-export const providerBurnRate = (usedDelta, spanMs) => Math.round(usedDelta * 10) * 360_000 / spanMs;
-const burnForSpan = (usedDelta, spanMs) => {
-  if (usedDelta <= 0) return 0;
-  return spanMs >= MIN_BURN_SPAN_MS ? providerBurnRate(usedDelta, spanMs) : null;
+// Use the decimal spelling that survives the provider Number -> JSONL round trip.
+const decimal = (value) => {
+  const [mantissa, exponent = "0"] = String(value).split("e");
+  const [whole, fraction = ""] = mantissa.split(".");
+  return [BigInt(whole + fraction), Number(exponent) - fraction.length];
+};
+const powerOfTen = (exponent) => 10n ** BigInt(exponent);
+const decimalRatio = (coefficient, exponent, denominator = 1n) => exponent >= 0
+  ? [coefficient * powerOfTen(exponent), denominator]
+  : [coefficient, denominator * powerOfTen(-exponent)];
+
+function decimalDifference(end, start) {
+  const [last, lastExponent] = decimal(end);
+  const [first, firstExponent] = decimal(start);
+  const exponent = Math.min(lastExponent, firstExponent);
+  return decimalRatio(
+    last * powerOfTen(lastExponent - exponent) - first * powerOfTen(firstExponent - exponent),
+    exponent,
+  );
+}
+
+const HOUR_MS = 3_600_000n;
+const ZERO_RATE = [0n, 1n];
+const limitBurnRates = new WeakMap();
+
+export function providerBurnRate(end, start, spanMs) {
+  const [delta, scale] = decimalDifference(end, start);
+  const [ms, msExponent] = decimal(spanMs);
+  return decimalRatio(delta * HOUR_MS, -msExponent, scale * ms);
+}
+
+// Convert only at the Number boundary. Round the exact quotient to the nearest
+// representable binary value, including subnormal rates, without overflowing either operand.
+export function ratioToNumber([numerator, denominator]) {
+  if (numerator === 0n) return 0;
+  const magnitude = numerator < 0n ? -numerator : numerator;
+  let exponent = magnitude.toString(2).length - denominator.toString(2).length;
+  const belowPowerOfTwo = exponent >= 0
+    ? magnitude < (denominator << BigInt(exponent))
+    : (magnitude << BigInt(-exponent)) < denominator;
+  if (belowPowerOfTwo) exponent--;
+  const shift = Math.max(-1074, exponent - 52);
+  const dividend = magnitude << BigInt(Math.max(0, -shift));
+  const divisor = denominator << BigInt(Math.max(0, shift));
+  const quotient = dividend / divisor;
+  const twiceRemainder = 2n * (dividend % divisor);
+  const roundUp = twiceRemainder > divisor || (twiceRemainder === divisor && quotient % 2n !== 0n);
+  return (numerator < 0n ? -1 : 1) * Number(quotient + (roundUp ? 1n : 0n)) * 2 ** shift;
+}
+
+// Keep the exact ratios available to local alert checks while preserving the public row shape.
+export const limitBurnRate = (row, kind) => limitBurnRates.get(row)?.[kind];
+export function burnRateExceeds(rate, numericRate, threshold) {
+  const bound = Number(threshold);
+  if (!rate || !Number.isFinite(bound)) return numericRate > bound;
+  const [limit, scale] = decimalRatio(...decimal(bound));
+  return rate[0] * scale > limit * rate[1];
+}
+
+const burnForSpan = (end, start, spanMs) => {
+  if (end <= start) return ZERO_RATE;
+  return spanMs >= MIN_BURN_SPAN_MS ? providerBurnRate(end, start, spanMs) : null;
 };
 
 /** Latest sample per provider/window + burn rate (%/h over the last 2h of the current window) + ETA-to-cap. Missing file -> []. */
@@ -91,11 +147,15 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
       i = end;
     }
     const cur = ratePts.slice(start).filter((p) => p.atMs >= last.atMs - BURN_LOOKBACK_MS);
-    const burn = burnForSpan(last.used - cur[0].rateUsed, last.atMs - cur[0].atMs) ?? 0;
+    const overall = burnForSpan(last.used, cur[0].rateUsed, last.atMs - cur[0].atMs) ?? ZERO_RATE;
+    const burn = ratioToNumber(overall);
     let etaToCap = null;
-    if (burn > 0) {
-      const eta = last.used >= 100 ? last.atMs : last.atMs + ((100 - last.used) / burn) * 3600_000;
-      if (last.resetMs === null || eta < last.resetMs) etaToCap = new Date(eta).toISOString();
+    if (overall[0] > 0n) {
+      const [left, scale] = decimalDifference(100, last.used);
+      const eta = last.used >= 100 ? last.atMs : last.atMs + ratioToNumber([
+        left * HOUR_MS * overall[1], scale * overall[0],
+      ]);
+      if (tsMs(eta) !== null && (last.resetMs === null || eta < last.resetMs)) etaToCap = new Date(eta).toISOString();
     }
     const sidecarMs = tsMs(checked[`${last.provider}|${last.window}`]);
     const checkedMs = sidecarMs === null ? last.atMs : Math.max(sidecarMs, last.atMs);
@@ -109,24 +169,27 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
     const cutoff = now - RECENT_BURN_MINUTES * 60_000;
     const firstRecent = ratePts.find((p, i) => i >= start && p.atMs >= cutoff);
     // The sidecar confirms unchanged usage on polls deduped out of limits.jsonl.
-    let recentBurnPctPerHour = null;
+    let recent = null;
     let recentBurnSpanMinutes = null;
     if (checkedMs >= cutoff && checkedMs <= now) {
       if (firstRecent && checkedMs > firstRecent.atMs) {
         const spanMs = checkedMs - firstRecent.atMs;
-        recentBurnPctPerHour = burnForSpan(last.used - firstRecent.rateUsed, spanMs);
-        if (recentBurnPctPerHour !== null) recentBurnSpanMinutes = Math.round(spanMs / 60_000);
+        recent = burnForSpan(last.used, firstRecent.rateUsed, spanMs);
+        if (recent !== null) recentBurnSpanMinutes = Math.round(spanMs / 60_000);
       } else if (!firstRecent && checkedMs > last.atMs) {
-        recentBurnPctPerHour = 0;
+        recent = ZERO_RATE;
       }
     }
-    out.push({
+    const row = {
       provider: last.provider, window: last.window, usedPct: last.used,
       resetsAt: last.resetMs === null ? null : new Date(last.resetMs).toISOString(),
       source: last.source ?? "provider", agentId: last.agentId ?? null, at: new Date(last.atMs).toISOString(),
       checkedAt: new Date(checkedMs).toISOString(),
-      burnPctPerHour: Math.round(burn * 100) / 100, recentBurnPctPerHour, recentBurnSpanMinutes, etaToCap,
-    });
+      burnPctPerHour: Math.round(burn * 100) / 100,
+      recentBurnPctPerHour: recent === null ? null : ratioToNumber(recent), recentBurnSpanMinutes, etaToCap,
+    };
+    limitBurnRates.set(row, { overall, recent });
+    out.push(row);
   }
   return out.sort((x, y) => x.provider.localeCompare(y.provider) || x.window.localeCompare(y.window));
 }

@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { readLimits } from "../server/limits-read.mjs";
-import { LimitStore } from "../runner/limits.mjs";
+import { createCodexUsagePoller, LimitStore } from "../runner/limits.mjs";
 import { ANTIGRAVITY_PROVIDER_ID } from "../server/provider-registry.mjs";
 import {
   checkBurnAlerts, checkWowAlerts, burnCrossings, wowCrossings, activeTripwireAlerts, isoWeek, startQuotaAlertWatcher,
@@ -219,6 +219,67 @@ test("r3 M1: weekly fallback provider-tenths arithmetic preserves the strict 5%/
     }
   }
 });
+
+const fractionalRecentCases = [
+  { first: 40, last: 42.56, span: 1_843_200, rate: 5, fires: false },
+  { first: 40, last: 42.51, span: 1_800_000, rate: 5.02, fires: true, nearBoundary: false },
+  { first: 40.000005, last: 40.99998, span: 719_982, rate: 5, fires: false },
+  { first: 0, last: 1.0000000000000002, span: 720_000, rate: 5.000000000000001, fires: true },
+  { first: 2e-17, last: 1, span: 720_000, rate: 5, fires: false },
+  { first: 4.999999999999999e-7, last: 1.0000005, span: 720_000, rate: 5, fires: true },
+  { first: 0, last: Number.MIN_VALUE, span: 720_000, rate: 2.5e-323, fires: false, nearBoundary: false },
+];
+for (const { first, last, span, rate, fires, nearBoundary = true } of fractionalRecentCases) {
+  test(`r4: Codex rollout ${first} → ${last} over ${span}ms preserves fractional burn`, async (t) => {
+    const fixture = JSON.parse(fs.readFileSync(new URL("./fixtures/limits/codex-rollout.jsonl", import.meta.url), "utf8"));
+    const resetsAt = T + 3 * DAY;
+    for (const shift of [0, -1, 1]) {
+      const r = rig();
+      t.after(() => fs.rmSync(r.home, { recursive: true, force: true }));
+      const codexHome = path.join(r.home, "codex");
+      const sessions = path.join(codexHome, "sessions", "2026", "12", "13");
+      fs.mkdirSync(sessions, { recursive: true });
+      let now = T - span + shift;
+      const limitStore = new LimitStore(path.join(r.home, "runner", "limits.jsonl"));
+      const poll = createCodexUsagePoller({ limitStore, env: { CODEX_HOME: codexHome }, now: () => now });
+      t.after(() => poll.shutdown());
+      for (const used of [first, last]) {
+        fixture.timestamp = new Date(now).toISOString();
+        Object.assign(fixture.payload.rate_limits.primary, { used_percent: used, resets_at: resetsAt / 1000 });
+        const file = path.join(sessions, "rollout-fractional.jsonl");
+        fs.appendFileSync(file, JSON.stringify(fixture) + "\n");
+        fs.utimesSync(file, now / 1000, now / 1000);
+        await poll.onTurnEnd();
+        now = T;
+      }
+
+      const [limit] = readLimits(r.home, { now: T });
+      assert.equal(limit.provider, "codex");
+      assert.equal(limit.usedPct, last);
+      if (shift === 0) {
+        assert.equal(limit.recentBurnPctPerHour, rate);
+        assert.equal(limit.burnPctPerHour, Math.round(rate * 100) / 100);
+        if (last === 42.56) assert.equal(limit.etaToCap, new Date(T + 41_356_800).toISOString());
+        if (last === Number.MIN_VALUE) assert.equal(limit.etaToCap, null);
+      }
+      const expectedHits = nearBoundary && shift !== 0 ? Number(shift > 0) : Number(fires);
+      assert.equal(burnCrossings([limit], { now: T }).length, expectedHits, `baseline shift ${shift}ms`);
+    }
+  });
+}
+
+for (const [used, exactSpan] of [[4.76, 3_427_200], [4.765025, 3_430_818]]) {
+  test(`r4: weekly fallback ${used}% over ${exactSpan}ms preserves the strict boundary`, () => {
+    for (const shift of [0, -1, 1]) {
+      const span = exactSpan + shift;
+      const limit = { ...wk(used, 0, new Date(T - span + 7 * DAY).toISOString(), "codex"), at: new Date(T).toISOString() };
+      const hits = burnCrossings([limit], { now: T });
+      assert.equal(hits.length, Number(shift < 0), `observed span ${span}ms`);
+      if (shift < 0) assert.ok(hits[0].weeklyAverage > 5);
+      if (shift === 0) assert.equal(burnCrossings([limit], { now: T, perHour: 4 })[0]?.weeklyAverage, 5);
+    }
+  });
+}
 
 test("burn: positive spans under 10 minutes use the insufficient-sample fallback, not seconds extrapolation", () => {
   const r = rig();

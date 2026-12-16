@@ -6,7 +6,9 @@ import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 import { PROVIDERS, ROUTE_POOLS, poolOfKey } from "./provider-registry.mjs";
 import { registryLabel } from "./coordinator-profiles.mjs";
-import { MIN_BURN_SPAN_MS, providerBurnRate, QUOTA_WINDOW_MS, RECENT_BURN_MINUTES } from "./limits-read.mjs";
+import {
+  burnRateExceeds, limitBurnRate, MIN_BURN_SPAN_MS, providerBurnRate, QUOTA_WINDOW_MS, ratioToNumber, RECENT_BURN_MINUTES,
+} from "./limits-read.mjs";
 
 export const QUOTA_ALERT_LEFT_PCT = 2;
 /** provider -> window names ("*" = all windows). */
@@ -139,7 +141,8 @@ export function isoWeek(ms) {
   return `${thu.getUTCFullYear()}-W${String(wk).padStart(2, "0")}`;
 }
 
-const isCooling = (l) => Number.isFinite(l?.recentBurnPctPerHour) && l.recentBurnPctPerHour <= BURN_COOLING_PCT_PER_HOUR;
+const isCooling = (l) => Number.isFinite(l?.recentBurnPctPerHour)
+  && !burnRateExceeds(limitBurnRate(l, "recent"), l.recentBurnPctPerHour, BURN_COOLING_PCT_PER_HOUR);
 
 /** Weekly-window rows (every pool) that burn too fast or used too much right after a rollover. */
 export function burnCrossings(limits, { now = Date.now(), windowMs = QUOTA_WINDOW_MS, perHour = BURN_ALERT_PCT_PER_HOUR, earlyPct = BURN_ALERT_EARLY_PCT, earlyHours = BURN_ALERT_EARLY_HOURS } = {}) {
@@ -158,13 +161,17 @@ export function burnCrossings(limits, { now = Date.now(), windowMs = QUOTA_WINDO
     const observedAt = Date.parse(l.checkedAt ?? l.at ?? "");
     const observedSpanMs = Number.isFinite(observedAt) ? Math.min(now, observedAt) - (reset - winMs) : null;
     let weeklyAverage = Number(l.burnPctPerHour);
+    let averageRate = limitBurnRate(l, "overall");
     if (observedSpanMs !== null && observedSpanMs > 0) {
       // Match the recent-rate guard: positive cumulative extrapolation needs ten measured minutes.
       // Missing timestamps never manufacture an average; the existing overall-burn fallback remains.
       const averageMeasured = used <= 0 || observedSpanMs >= MIN_BURN_SPAN_MS;
-      weeklyAverage = averageMeasured ? providerBurnRate(used, observedSpanMs) : NaN;
+      averageRate = averageMeasured ? providerBurnRate(used, 0, observedSpanMs) : null;
+      weeklyAverage = averageRate ? ratioToNumber(averageRate) : NaN;
     }
-    const rate = (l.recentBurnPctPerHour ?? weeklyAverage) > perHour;
+    const rate = l.recentBurnPctPerHour == null
+      ? burnRateExceeds(averageRate, weeklyAverage, perHour)
+      : burnRateExceeds(limitBurnRate(l, "recent"), l.recentBurnPctPerHour, perHour);
     const early = sinceRoll >= 0 && sinceRoll <= earlyHours * 3600_000 && used > earlyPct;
     if (rate || early) out.push({ ...l, weeklyAverage, reason: rate ? "rate" : "early", sinceRollHours: Math.round(Math.max(0, sinceRoll) / 360_000) / 10 });
   }
