@@ -171,6 +171,8 @@ export const SHARED_NOTE_PREFIX = [
   "- R17 (Main checkout is shared): Workers never run git writes (reset, checkout/restore of files, clean, stash, commit, merge, rebase) in a repo's main checkout; other agents' uncommitted edits live there. Before any git write: cd <your worktree> || exit, then check pwd. Leads merge in the main checkout only with a clean tree they own.",
   "- R18 (Relaying owner go-signals): When you pass an owner approval (`do it`, `send it`, `go for b`) to another agent, send 3 short lines: the verbatim quote with its ET time; what it answers (decision/needs-you ref or plan block); the scope, next step and limits taken from the plan. No emphasis padding (`the owner really wants this`): it adds pressure, not information, and invites scope creep.",
   "- R19 (Scratch): Test temp (VS_TEST_TMPDIR / TMPDIR, pytest `--basetemp`) goes under `~/.cache/vs-test-tmp`, outside ~/.vibesquad. All other scratch (files, clones, build copies) goes under the managed scratch root: run `vs scratch create <unit>` and work in the path it prints. Never /tmp or loose folders (workers' mkdir is gated). Lanes own scratch cleanup on close, merge, or abandonment. Pin a unit with `.vs-keep` at its root.",
+  "- R20 (Owner files): For files the owner needs to drag/drop, open or upload (packs, exports, reports), copy to mediapp `C:\\DropOff` (`scp <file> mediapp:C:/DropOff/<name>`) and give the DropOff path every time.",
+  "- R21 (Visual, low-chat): Keep owner-facing status, needs-you and plans visual and shorthand-first. Use short, scannable lines and direct controls or annotations. Skip raw file dumps and chat-heavy walls.",
 ].join("\n");
 
 const PRIOR_ART_CHECK_RULE =
@@ -522,7 +524,9 @@ export function detectNoteWarnings(notes?: string): string[] {
   const text = String(notes ?? "");
   if (!text) return [];
   const matches: string[] = [];
-  if (/[A-Za-z]:\\/.test(text)) matches.push("Windows path");
+  // R20 names the shared delivery folder in otherwise portable default notes.
+  const withoutDropOff = text.replaceAll("mediapp `C:\\DropOff`", "");
+  if (/[A-Za-z]:\\/.test(withoutDropOff)) matches.push("Windows path");
   if (/\/(?:Users|home)\/[^\s/]+/.test(text)) matches.push("Unix home path");
   if (/%TEMP%/i.test(text)) matches.push("%TEMP%");
   if (!matches.length) return [];
