@@ -1,7 +1,10 @@
 // Studio-wide 4-signal audit contract (F2). Every lane emits findings in the one shape the Studio Hub will read:
 //
-//   AuditFinding = { signal:'coverage'|'integrity'|'cohesion'|'signoff', severity:'error'|'warn'|'info',
-//                    entityId:<project>:<kind>:<id>|null, lane:<lane handle>|null, msg, source:{path,line}|null }
+// AuditFinding keeps {signal, severity, entityId, lane, msg, source} and adds
+// {id, domain, rule, confidence, subject:{kind,id}, location:{file,pointer}, message,
+// deepLink, firstSeen, dismissed}. A missing location, link, or first observation
+// is null. dismissed is null or {by, at, reason}; message mirrors msg.
+// The id hashes the rule, subject, and location, independent of dismissal and time.
 //
 // Signals (docs/research/storybook-studio-pitch-2026-11-24.md §3):
 //   coverage   registry entities missing content in this lane
@@ -17,6 +20,7 @@
 //
 // `entityId` is the stable studio id (ids.mjs) of the entity, null when a finding has no single entity (e.g. a #8 .gd
 // comment). `lane` is the emitting lane handle (Storybook's wiring passes "storybook"), NOT the entity kind's `lane`.
+import { createHash } from "node:crypto";
 import { SEVERITIES, PRODUCTION_STATES } from "./schema.mjs";
 import { studioId, isStudioId, entityStudioId } from "./ids.mjs";
 import { KIND_TABLE } from "./index.mjs";
@@ -42,10 +46,21 @@ const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
 const isSource = (s) => isObj(s) && isStr(s.path) && s.path !== "" && (s.line === null || (Number.isInteger(s.line) && s.line >= 1));
 
 /** One audit finding. Throws on a bad signal/severity (a programming error, not a data finding). */
-export function makeAuditFinding({ signal, severity, entityId = null, lane = null, msg, source = null }) {
+export function makeAuditFinding({
+  signal, severity, entityId = null, lane = null, msg, source = null,
+  domain = lane ?? "registry", rule = signal, confidence = "deterministic",
+  subject = { kind: entityId ? "entity" : "source", id: entityId ?? source?.path ?? rule },
+  location = source ? { file: source.path, pointer: source.line === null ? "" : String(source.line) } : null,
+  deepLink = null, firstSeen = null, dismissed = null,
+}) {
   if (!SIGNALS.includes(signal)) throw new TypeError(`audit signal ${JSON.stringify(signal)} must be one of ${SIGNALS.join("|")}`);
   if (!SEVERITIES.includes(severity)) throw new TypeError(`audit severity ${JSON.stringify(severity)} must be ${SEVERITIES.join("|")}`);
-  return { signal, severity, entityId, lane, msg, source };
+  const key = [rule, [subject.kind, subject.id], location && [location.file, location.pointer]];
+  const id = createHash("sha1").update(JSON.stringify(key)).digest("hex");
+  return {
+    signal, severity, entityId, lane, msg, source, id, domain, rule, confidence,
+    subject, location, message: msg, deepLink, firstSeen, dismissed,
+  };
 }
 
 /** Validate one audit finding. Returns {ok, errors[]}. */
@@ -58,8 +73,23 @@ export function validateAuditFinding(f) {
   if (f.lane !== null && (!isStr(f.lane) || !f.lane)) errors.push("lane must be a non-empty string or null");
   if (!isStr(f.msg) || !f.msg) errors.push("msg must be a non-empty string");
   if (f.source !== null && !isSource(f.source)) errors.push("source must be {path,line} or null");
+  if (!isStr(f.id) || !/^[a-f0-9]{40}$/.test(f.id)) errors.push("id must be a SHA-1 hex digest");
+  for (const field of ["domain", "rule"]) {
+    if (!isStr(f[field]) || !f[field]) errors.push(`${field} must be a non-empty string`);
+  }
+  if (!["deterministic", "heuristic"].includes(f.confidence)) errors.push("invalid confidence");
+  if (!isObj(f.subject) || !isStr(f.subject.kind) || !f.subject.kind || !isStr(f.subject.id) || !f.subject.id) errors.push("subject must be {kind,id}");
+  if (f.location !== null && (!isObj(f.location) || !isStr(f.location.file) || !f.location.file || !isStr(f.location.pointer))) errors.push("location must be {file,pointer} or null");
+  if (f.message !== f.msg) errors.push("message must match msg");
+  if (f.deepLink !== null && (!isStr(f.deepLink) || !f.deepLink)) errors.push("deepLink must be a non-empty string or null");
+  if (f.firstSeen !== null && (!isStr(f.firstSeen) || !Number.isFinite(Date.parse(f.firstSeen)))) errors.push("firstSeen must be a timestamp or null");
+  if (f.dismissed !== null && (!isObj(f.dismissed) || !isStr(f.dismissed.by) || !f.dismissed.by
+    || !isStr(f.dismissed.at) || !Number.isFinite(Date.parse(f.dismissed.at))
+    || !isStr(f.dismissed.reason) || !f.dismissed.reason.trim())) errors.push("dismissed must be {by,at,reason} or null");
   return { ok: errors.length === 0, errors };
 }
+
+const HEURISTIC_CHECKS = new Set(["#3", "#4", "#6", "#9", "#11", "#12", "#16", "#17", "#19"]);
 
 /** Map one storybook check finding to an audit finding. Throws when the check id has no signal mapping. */
 export function auditFromFinding(finding, { project, lane = null } = {}) {
@@ -67,7 +97,15 @@ export function auditFromFinding(finding, { project, lane = null } = {}) {
   if (!signal) throw new Error(`audit: no signal mapped for check ${JSON.stringify(finding.check)}`);
   const ref = finding.entityRef ?? null;
   const entityId = ref ? studioId(project, ref.kind, ref.id) : null;
-  return makeAuditFinding({ signal, severity: finding.severity, entityId, lane, msg: finding.msg, source: finding.source ?? null });
+  const source = finding.source ?? null;
+  const location = source ? { file: source.path, pointer: source.line === null ? "" : `/lines/${source.line}` } : null;
+  // Legacy checks supply prose as the only discriminator for multiple hits at one site.
+  const subject = { kind: ref?.kind ?? "source", id: JSON.stringify([entityId ?? project ?? null, finding.msg]) };
+  return makeAuditFinding({
+    signal, severity: finding.severity, entityId, lane, msg: finding.msg, source,
+    domain: "narrative", rule: finding.check, confidence: HEURISTIC_CHECKS.has(finding.check) ? "heuristic" : "deterministic",
+    subject, location,
+  });
 }
 
 /** productionOf (schema.mjs) for one entity against its kind def's slots. */
@@ -90,7 +128,7 @@ export function coverageFindings(snapshot, { lane = null, table = KIND_TABLE } =
     const slots = def.slots.filter((s) => CONTENT_SLOTS.has(s));
     for (const slot of slots) {
       if (productionOf(e, slot, def) === "missing") {
-        out.push(makeAuditFinding({ signal: "coverage", severity: "warn", entityId: entityStudioId(snapshot.project, e), lane, msg: `${e.kind} ${e.id} is missing its ${slot} slot`, source: e.source ?? null }));
+        out.push(makeAuditFinding({ signal: "coverage", rule: `missing-${slot}`, severity: "warn", entityId: entityStudioId(snapshot.project, e), lane, msg: `${e.kind} ${e.id} is missing its ${slot} slot`, source: e.source ?? null }));
       }
     }
   }
@@ -117,7 +155,7 @@ export function artCoverageFindings(snapshot, { lane = null, table = KIND_TABLE 
   const out = [];
   for (const e of ents) {
     if (!ART_CHARACTER_KINDS.has(e.kind) || present.has(`${e.kind}\u0000${e.id}`)) continue;
-    out.push(makeAuditFinding({ signal: "coverage", severity: "info", entityId: entityStudioId(snapshot.project, e), lane, msg: `${e.kind} ${e.id} has no art (portrait or sprite)`, source: e.source ?? null }));
+    out.push(makeAuditFinding({ signal: "coverage", rule: "missing-art", severity: "info", entityId: entityStudioId(snapshot.project, e), lane, msg: `${e.kind} ${e.id} has no art (portrait or sprite)`, source: e.source ?? null }));
   }
   return out;
 }
@@ -134,7 +172,7 @@ export function signoffFindings(snapshot, { lane = null, table = KIND_TABLE } = 
     const primary = def.slots[0];
     const state = productionOf(e, primary, def);
     if (state && NOT_FINAL.has(state)) {
-      out.push(makeAuditFinding({ signal: "signoff", severity: state === "placeholder" ? "info" : "warn", entityId: entityStudioId(snapshot.project, e), lane, msg: `${e.kind} ${e.id} ${primary} slot is ${state}`, source: e.source ?? null }));
+      out.push(makeAuditFinding({ signal: "signoff", rule: "production-status", severity: state === "placeholder" ? "info" : "warn", entityId: entityStudioId(snapshot.project, e), lane, msg: `${e.kind} ${e.id} ${primary} slot is ${state}`, source: e.source ?? null }));
     }
   }
   return out;

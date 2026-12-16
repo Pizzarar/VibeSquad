@@ -23,7 +23,8 @@ test("SIGNALS + CHECK_SIGNALS: every check id maps, integrity/cohesion/signoff s
 
 test("validateAuditFinding: good + each bad field", () => {
   const ok = audit.makeAuditFinding({ signal: "integrity", severity: "error", entityId: "efi:trader:doc", lane: "storybook", msg: "dangling", source: src });
-  assert.deepEqual(ok, { signal: "integrity", severity: "error", entityId: "efi:trader:doc", lane: "storybook", msg: "dangling", source: src });
+  const { signal, severity, entityId, lane, msg, source } = ok;
+  assert.deepEqual({ signal, severity, entityId, lane, msg, source }, { signal: "integrity", severity: "error", entityId: "efi:trader:doc", lane: "storybook", msg: "dangling", source: src });
   assert.deepEqual(audit.validateAuditFinding(ok), { ok: true, errors: [] });
   assert.equal(audit.validateAuditFinding({ ...ok, entityId: null, lane: null, source: null }).ok, true);
   assert.equal(audit.validateAuditFinding({ ...ok, signal: "nope" }).ok, false);
@@ -39,7 +40,15 @@ test("validateAuditFinding: good + each bad field", () => {
 
 test("auditFromFinding maps a storybook finding onto the shape (entityId + emitting lane)", () => {
   const f = audit.auditFromFinding({ check: "#1", severity: "error", entityRef: { kind: "quest_step", id: "popper_1" }, msg: "dangling", source: src }, { project: "efi", lane: "storybook" });
-  assert.deepEqual(f, { signal: "integrity", severity: "error", entityId: "efi:quest_step:popper_1", lane: "storybook", msg: "dangling", source: src });
+  const { signal, severity, entityId, lane, msg, source } = f;
+  assert.deepEqual({ signal, severity, entityId, lane, msg, source }, { signal: "integrity", severity: "error", entityId: "efi:quest_step:popper_1", lane: "storybook", msg: "dangling", source: src });
+  assert.equal(f.domain, "narrative");
+  assert.equal(f.rule, "#1");
+  assert.equal(f.confidence, "deterministic");
+  assert.equal(f.message, f.msg);
+  assert.match(f.id, /^[a-f0-9]{40}$/);
+  assert.deepEqual(f.location, { file: src.path, pointer: `/lines/${src.line}` });
+  assert.equal(f.dismissed, null);
   const none = audit.auditFromFinding({ check: "#8", severity: "info", entityRef: null, msg: "comment", source: src }, { project: "efi", lane: "storybook" });
   assert.equal(none.entityId, null);
   assert.equal(none.signal, "signoff");
