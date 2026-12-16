@@ -146,6 +146,74 @@ test("burn: a stale check leaves recent burn unknown after all samples leave the
   assert.match(hit.text, /fallback: insufficient recent samples/);
 });
 
+test("burn: 12-16 Claude replay ignores same-reset jitter and measures the real 11-minute span", async () => {
+  const r = rig();
+  const now = Date.parse("2026-12-16T22:30:13.658Z");
+  const resetsAt = "2026-12-17T07:00:00.000Z";
+  const dir = path.join(r.home, "runner");
+  fs.mkdirSync(dir, { recursive: true });
+  const samples = [
+    ["2026-12-16T22:19:02.800Z", 98],
+    ["2026-12-16T22:30:06.800Z", 99],
+    ["2026-12-16T22:30:08.300Z", 98],
+    ["2026-12-16T22:30:10.300Z", 99],
+  ];
+  fs.writeFileSync(path.join(dir, "limits.jsonl"), samples.map(([at, usedPct]) =>
+    JSON.stringify({ provider: "claude", window: "weekly", at, usedPct, resetsAt })).join("\n"));
+  fs.writeFileSync(path.join(dir, "limits-checked.json"), JSON.stringify({ "claude|weekly": "2026-12-16T22:30:13.658Z" }));
+
+  const [limit] = readLimits(r.home, { now });
+  assert.equal(limit.recentBurnSpanMinutes, 11);
+  assert.ok(Math.abs(limit.recentBurnPctPerHour - 3600_000 / 670_858) < 1e-9);
+  assert.equal(limit.burnPctPerHour, 5.39);
+  assert.equal(limit.etaToCap, "2026-12-16T22:41:17.800Z");
+
+  const [hit] = await checkBurnAlerts({ ...r.deps(), readLimits: () => [limit], now: () => now });
+  assert.equal(hit?.reason, "rate", "a measured 5.37%/hr still crosses the unchanged >5 threshold");
+  assert.equal(hit.text, "Claude weekly burning fast: 5.37%/hr (last 11 min) vs 0.6%/hr avg · 99% used · cap in ~11m");
+  assert.ok(!hit.text.includes("671.89"));
+  assert.ok(!hit.text.includes("~0m"));
+});
+
+test("burn: positive spans under 10 minutes use the insufficient-sample fallback, not seconds extrapolation", () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: inDays(3), samples: [[1 / 6, 40], [0, 90]] });
+  assert.equal(r.limits[0].recentBurnPctPerHour, null);
+  assert.equal(r.limits[0].recentBurnSpanMinutes, null);
+  assert.equal(r.limits[0].burnPctPerHour, 0, "dashboard does not project a 10-second burst");
+  assert.equal(r.limits[0].etaToCap, null);
+  assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+});
+
+test("burn: a short flat sample still cools the early-alert path", () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: resetAfterRollover(3), samples: [[1 / 6, 20], [0, 20]] });
+  assert.equal(r.limits[0].recentBurnPctPerHour, 0);
+  assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+});
+
+test("burn: same-reset downward jitter never produces a negative recent rate", () => {
+  const r = rig();
+  useLimitSamples(r, { resetsAt: inDays(3), samples: [[30, 40], [1 / 6, 41], [0, 40]] });
+  assert.equal(r.limits[0].recentBurnPctPerHour, 0);
+  assert.equal(r.limits[0].burnPctPerHour, 0);
+  assert.equal(r.limits[0].etaToCap, null);
+});
+
+test("burn: reset changes and unknown resets still identify a new window after a one-point dip", () => {
+  const r = rig();
+  const oldReset = inDays(4), newReset = inDays(3);
+  useLimitSamples(r, { resetsAt: newReset, samples: [[60, 99, oldReset], [30, 98, newReset], [0, 99, newReset]] });
+  assert.equal(r.limits[0].burnPctPerHour, 2);
+  assert.equal(r.limits[0].recentBurnPctPerHour, 2);
+  assert.equal(r.limits[0].recentBurnSpanMinutes, 30);
+
+  useLimitSamples(r, { resetsAt: null, samples: [[60, 50, null], [30, 49, null], [0, 50, null]] });
+  assert.equal(r.limits[0].burnPctPerHour, 2);
+  assert.equal(r.limits[0].recentBurnPctPerHour, 2);
+  assert.equal(r.limits[0].recentBurnSpanMinutes, 30);
+});
+
 test("burn: persisted samples with unknown usage do not replace a valid reading", () => {
   const r = rig();
   useLimitSamples(r, { resetsAt: inDays(3), samples: [[30, 40], [0, null]] });

@@ -203,10 +203,13 @@ const fmtNum = (n) => (n >= 1e6 ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n 
 const formatBurnRate = (rate) => Number.isFinite(rate) ? `${Math.round(rate * 100) / 100}%/hr` : "unavailable";
 const burnText = (l, now) => {
   const recent = l.recentBurnPctPerHour;
+  const recentMinutes = Number.isFinite(l.recentBurnSpanMinutes) && l.recentBurnSpanMinutes > 0
+    ? Math.round(l.recentBurnSpanMinutes)
+    : RECENT_BURN_MINUTES;
   const average = Number.isFinite(l.weeklyAverage) ? `${l.weeklyAverage.toFixed(1)}%/hr avg` : "avg unavailable";
   const rates = !Number.isFinite(recent)
     ? `${average} (fallback: insufficient recent samples)`
-    : `${formatBurnRate(recent)} (last ${RECENT_BURN_MINUTES} min) vs ${average}`;
+    : `${formatBurnRate(recent)} (last ${recentMinutes} min) vs ${average}`;
   const early = l.reason === "early" ? ` (${l.sinceRollHours}h after reset)` : "";
   const capAt = now + (recent > 0 ? (100 - l.usedPct) / recent : Infinity) * 3600_000;
   const eta = capAt > now && capAt < Date.parse(l.resetsAt)

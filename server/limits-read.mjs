@@ -13,6 +13,9 @@ import { GROK_SUB_POOL, poolOfKey } from "./provider-registry.mjs";
 
 const BURN_LOOKBACK_MS = 2 * 3600_000;
 export const RECENT_BURN_MINUTES = 90;
+// A few seconds of provider jitter must not become a %/hr projection. Flat/read-down samples
+// still confirm cooling immediately; only positive extrapolation needs a measured 10-minute span.
+export const MIN_BURN_SPAN_MS = 10 * 60_000;
 
 const toMs = (v) => {
   if (v === null || v === undefined || v === "") return null;
@@ -30,6 +33,10 @@ const resetToMs = (v) => {
   return n !== null && n > 0 ? n : null;
 };
 const getOrSet = (m, k, mk) => m.get(k) ?? m.set(k, mk()).get(k);
+const burnForSpan = (usedDelta, spanMs) => {
+  if (usedDelta <= 0) return 0;
+  return spanMs >= MIN_BURN_SPAN_MS ? usedDelta / (spanMs / 3600_000) : null;
+};
 
 /** Latest sample per provider/window + burn rate (%/h over the last 2h of the current window) + ETA-to-cap. Missing file -> []. */
 export function readLimits(home, { now = Date.now(), includeExpired = false } = {}) {
@@ -56,15 +63,19 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
     pts.sort((x, y) => x.atMs - y.atMs);
     const last = pts[pts.length - 1];
     if (!includeExpired && last.resetMs !== null && last.resetMs <= now) continue;
-    // Current window starts after the last usedPct drop or the last change of a known resetsAt (both mean the window rolled over).
+    // Current window starts after the last usedPct drop or the last change of a known resetsAt.
+    // A one-point dip with the same known reset is sampling jitter, not a rollover.
     let start = 0;
     for (let i = 1; i < pts.length; i++) {
-      const rolled = pts[i].used < pts[i - 1].used || (pts[i].resetMs !== null && pts[i - 1].resetMs !== null && pts[i].resetMs !== pts[i - 1].resetMs);
+      const sameKnownReset = pts[i].resetMs !== null && pts[i].resetMs === pts[i - 1].resetMs;
+      const resetChanged = pts[i].resetMs !== null && pts[i - 1].resetMs !== null && pts[i].resetMs !== pts[i - 1].resetMs;
+      const usedDrop = pts[i - 1].used - pts[i].used;
+      const onePointJitter = sameKnownReset && Math.abs(usedDrop - 1) < 1e-9;
+      const rolled = resetChanged || (usedDrop > 0 && !onePointJitter);
       if (rolled) start = i;
     }
     const cur = pts.slice(start).filter((p) => p.atMs >= last.atMs - BURN_LOOKBACK_MS);
-    const hours = (last.atMs - cur[0].atMs) / 3600_000;
-    const burn = Math.max(0, hours > 0 ? (last.used - cur[0].used) / hours : 0);
+    const burn = burnForSpan(last.used - cur[0].used, last.atMs - cur[0].atMs) ?? 0;
     let etaToCap = null;
     if (burn > 0) {
       const eta = last.used >= 100 ? last.atMs : last.atMs + ((100 - last.used) / burn) * 3600_000;
@@ -83,10 +94,12 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
     const firstRecent = pts.find((p, i) => i >= start && p.atMs >= cutoff);
     // The sidecar confirms unchanged usage on polls deduped out of limits.jsonl.
     let recentBurnPctPerHour = null;
+    let recentBurnSpanMinutes = null;
     if (checkedMs >= cutoff && checkedMs <= now) {
       if (firstRecent && checkedMs > firstRecent.atMs) {
-        const recentHours = (checkedMs - firstRecent.atMs) / 3600_000;
-        recentBurnPctPerHour = (last.used - firstRecent.used) / recentHours;
+        const spanMs = checkedMs - firstRecent.atMs;
+        recentBurnPctPerHour = burnForSpan(last.used - firstRecent.used, spanMs);
+        if (recentBurnPctPerHour !== null) recentBurnSpanMinutes = Math.round(spanMs / 60_000);
       } else if (!firstRecent && checkedMs > last.atMs) {
         recentBurnPctPerHour = 0;
       }
@@ -96,7 +109,7 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
       resetsAt: last.resetMs === null ? null : new Date(last.resetMs).toISOString(),
       source: last.source ?? "provider", agentId: last.agentId ?? null, at: new Date(last.atMs).toISOString(),
       checkedAt: new Date(checkedMs).toISOString(),
-      burnPctPerHour: Math.round(burn * 100) / 100, recentBurnPctPerHour, etaToCap,
+      burnPctPerHour: Math.round(burn * 100) / 100, recentBurnPctPerHour, recentBurnSpanMinutes, etaToCap,
     });
   }
   return out.sort((x, y) => x.provider.localeCompare(y.provider) || x.window.localeCompare(y.window));
