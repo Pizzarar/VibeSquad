@@ -80,18 +80,29 @@ export async function sameRepoAsRuns(cwd, runs, git, { allowSwept = false } = {}
   return true;
 }
 
-/** Accept a historical base only for a tip already integrated into the upstream mainline. */
-export async function postMergeReviewBase(cwd, tip, baseRef, git = defaultGit) {
-  if (!REF_SAFE_RE.test(baseRef) || baseRef.includes("..")) return "";
+/** Return the fork proved by the upstream merge, "" if unverifiable, or null if the tip is unmerged. */
+export async function postMergeReviewBase(cwd, tip, baseRef = "", git = defaultGit) {
   for (const ref of UPSTREAM_MAINLINES) {
     const upstream = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))?.trim();
     if (!upstream) continue;
-    if (await git(cwd, ["merge-base", "--is-ancestor", tip, upstream]) === null) return "";
-    const base = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]))?.trim();
-    if (!base || base === tip) return "";
-    return await git(cwd, ["merge-base", "--is-ancestor", base, tip]) === null ? "" : base;
+    const common = (await git(cwd, ["merge-base", tip, upstream]))?.trim();
+    if (!common) return "";
+    if (common !== tip) return null;
+    const history = await git(cwd, ["rev-list", "--ancestry-path", "--first-parent", "--reverse", `${tip}..${upstream}`]);
+    const integration = history?.split("\n", 1)[0];
+    if (!integration) return "";
+    // The first upstream commit containing tip must have acquired it from a side parent.
+    // If its first parent already contains tip, upstream history has no separate landing boundary.
+    const fork = (await git(cwd, ["merge-base", "--all", `${integration}^1`, tip]))?.trim();
+    if (!/^[0-9a-f]{40,64}$/.test(fork ?? "") || fork === tip) return "";
+    if (baseRef) {
+      if (!REF_SAFE_RE.test(baseRef) || baseRef.includes("..")) return "";
+      const base = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]))?.trim();
+      if (!base || await git(cwd, ["merge-base", "--is-ancestor", base, fork]) === null) return "";
+    }
+    return fork;
   }
-  return "";
+  return null;
 }
 
 /**

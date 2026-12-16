@@ -2043,12 +2043,16 @@ test("W3: swept sanctuary writers still count, and a live foreign repo refuses r
   })();
 });
 
-test("W3: an already-merged branch reviews the requested base through the branch tip", withEnv(async env => {
-  const { repo, agents } = evFixture(env, { geminiCommits: true });
+test("W3: a post-merge review uses the full fork and rejects a narrowed range", withEnv(async env => {
+  const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
   const base = evGit(repo, ["rev-parse", "master"]);
-  const tip = evCommit(repo, "auth.mjs", EV_T0 + 30 * EV_MIN);
-  evGit(repo, ["update-ref", "refs/remotes/origin/master", tip]);
-  evGit(repo, ["update-ref", "refs/heads/master", tip]);
+  const tip = evCommit(repo, "ordinary.txt", EV_T0 + 30 * EV_MIN);
+  evGit(repo, ["checkout", "-q", "master"]);
+  evGit(repo, ["merge", "-q", "--no-ff", "--no-edit", EV_UNIT]);
+  const upstream = evCommit(repo, "mainline.txt", EV_T0 + 40 * EV_MIN);
+  evGit(repo, ["update-ref", "refs/remotes/origin/master", upstream]);
+  evGit(repo, ["update-ref", "refs/remotes/origin/main", geminiSha]);
+  evGit(repo, ["checkout", "-q", EV_UNIT]);
   assert.equal(evGit(repo, ["log", "--oneline", "origin/master..HEAD"]), "");
   const h = harness();
   try {
@@ -2056,13 +2060,18 @@ test("W3: an already-merged branch reviews the requested base through the branch
     const spawn = reviewRange => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
       labels: LABELS("Review", { stakes: "tierA-security", reviewRange }),
     });
+    await assert.rejects(() => spawn(`${geminiSha}..${tip}`), /verifiable full branch base/);
     const out = await spawn(`${base}..${tip}`);
     assert.equal(out.labels["vs.review-base"], base);
     assert.equal(out.labels["vs.review-tip"], tip);
     assert.equal(out.labels["vs.review-writers"], "claude+gemini");
     assert.equal(out.labels.reviewRange, undefined);
     await verifyReview(repo, tip, { ...out.config, labels: out.labels }, async () => agents);
+    const narrowed = { ...out.config, labels: { ...out.labels, "vs.review-base": geminiSha } };
+    await assert.rejects(() => verifyReview(repo, tip, narrowed, async () => agents), /verifiable full branch base/);
     await assert.rejects(() => spawn(`${tip}..${tip}`), /verifiable full branch base/);
+    evGit(repo, ["update-ref", "refs/remotes/origin/master", tip]);
+    await assert.rejects(() => spawn(`${base}..${tip}`), /verifiable full branch base/);
   } finally { h.stop?.(); }
 }));
 
