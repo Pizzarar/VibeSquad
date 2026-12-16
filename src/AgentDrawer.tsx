@@ -4,7 +4,8 @@ import { expandFolderMentions } from "./projectContext";
 import { appendContext, useCtxSources } from "./contextSources";
 import type { PaseoAgent } from "./agentTypes";
 import type { ActiveTurnBehavior } from "./agentTypes";
-import { DecisionPin } from "./DecisionCard";
+import { ContextAnswerForm } from "./ContextAnswerForm";
+import { ChatDecisionContext, DecisionCard, usePinnedDecision } from "./DecisionCard";
 import { removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./paseo";
 import { runnerSpawn } from "./runnerBridge";
 import { vsListDirectory } from "./vsFiles";
@@ -162,6 +163,7 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
   const predecessorId = restartedFrom && restartedFrom !== "start-brainstorm" ? restartedFrom : undefined;
   const switchLabel = `${prov.symbol} ${prov.name}${agent.model ? ` (${agent.model})` : ""}`;
   const { entries, error, hasMore, loadingMore, loadMore, loaded } = useTimeline(agent.id, agent.status, active, predecessorId, switchLabel);
+  const pinnedDecision = usePinnedDecision(agent.id, entries, pinDecisions);
   // Staged switches survive a drawer remount (Boring tab changes, re-keying) for the same agent: kept per agent id outside React state.
   const { providers } = useProfiles();
   const [pendingSwitch, setStagedSwitchState] = useState<ProviderSwitchTarget | null>(() => stagedSwitchByAgent.get(agent.id) ?? null);
@@ -579,8 +581,10 @@ ${draft}`);
     <ChatPromiseStatus active={active} teamId={resolvedLaneId ? team.id : labels.team} projectName={team.name}
       laneId={resolvedLaneId} laneName={laneDisplayName(team, resolvedLaneId)} />
   ) : null;
+  const contextAnswerForm = active && <ContextAnswerForm key={agent.id} agentId={agent.id} />;
 
   return (
+    <ChatDecisionContext.Provider value={{ hasHeader: !chatOnly, pinnedAnswerId: pinnedDecision?.kind === "answer" ? pinnedDecision.id : undefined }}>
     <aside
       className={boringChat ? "drawer boring-drawer" : "drawer"}
       style={boringChat ? (boringChatVars(agent) as CSSProperties) : undefined}
@@ -709,13 +713,14 @@ ${draft}`);
 
       {!boringChat && permCards}
 
-      {pinDecisions && <DecisionPin agentId={agent.id} entries={entries} />}
+      {pinnedDecision && <DecisionCard agentId={agent.id} offer={pinnedDecision} variant="pin" />}
       {boringChat && <BoringWorkingNow agent={agent} members={working} subs={extraSubs} attention={att} />}
       <div className="drawer-shell">
         {boringChat ? (
           <div className="boring-convo-col">
             {permCards?.length ? <div className="boring-perm-stack">{permCards}</div> : null}
             {timelineEl}
+            {contextAnswerForm}
           </div>
         ) : (
           timelineEl
@@ -747,6 +752,7 @@ ${draft}`);
         </div>
       )}
 
+      {!boringChat && contextAnswerForm}
       <Composer
         agent={agent}
         draft={draft}
@@ -769,5 +775,6 @@ ${draft}`);
       />
       {isRiffBot && councilOpen && <CouncilAskModal agentId={agent.id} laneLabel="RiffBot" messages={contextMessages(entries, stripBootPreamble)} onClose={() => setCouncilOpen(false)} />}
     </aside>
+    </ChatDecisionContext.Provider>
   );
 });

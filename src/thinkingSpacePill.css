@@ -46,7 +46,7 @@ html[data-vibe="boring"] .drawer-head .chat-promise-status .chat-promise-empty {
   }
 
   html[data-vibe="boring"] .boring-agent-header > .chat-promise-status {
-    order: 1;
+    order: 2;
     flex: 0 0 100%;
     line-height: 1.35;
     overflow-wrap: anywhere;
@@ -56,6 +56,10 @@ html[data-vibe="boring"] .drawer-head .chat-promise-status .chat-promise-empty {
 @container (max-width: 480px) {
   html[data-vibe="boring"] .boring-agent-header:has(> .chat-promise-status) {
     column-gap: 6px;
+  }
+
+  html[data-vibe="boring"] .boring-agent-header:has(> .chat-promise-status) > .vs-project-context {
+    order: 1;
   }
 
   html[data-vibe="boring"] .boring-agent-header:has(> .chat-promise-status) > .boring-agent-name {

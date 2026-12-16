@@ -1,3 +1,4 @@
+import { AgentContextChip } from "./ContextChip";
 import { defaultSpawnConfigFor } from "./antigravity";
 import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
 import { coordinatorProviderId, coordinatorSwitchChoices, nextProviderChoice } from "./coordinatorChoices";
@@ -1129,6 +1130,7 @@ export function DrawerHeader({
           <div className="drawer-role-line" style={{ flexWrap: "wrap", gap: 4 }}>
             <span className="role-tag">{AGENT_TYPE_LABEL[agentType]}</span>
             {roleModelChip}
+            <AgentContextChip agent={agent} />
             <span className="prov-pill" style={{ color: effectiveProv.color, borderColor: effectiveProv.color }}>
               {effectiveProv.symbol} {effectiveProv.name}
             </span>
