@@ -15,6 +15,7 @@ import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { verifiedIdentity } from "./helpers/agent-token.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
+import { saveRoles } from "../server/roles-api.mjs";
 import {
   CLAUDE_CROSS_LABEL,
   WRITER_FAMILY_ENV,
@@ -2110,23 +2111,37 @@ test("W3: a lock on a merged side branch raises stakes and counts the side paren
   } finally { h.stop?.(); }
 }));
 
-test("beforeAgentCreate admits Review and UX Review for a Codex writer at 96% and 97%", t => withEnv(async () => {
-  let now = Date.parse("2026-12-17T06:59:59.999Z");
+test("beforeAgentCreate admits Review and UX Review for a Codex writer at 96% and 97% until each 99% threshold expires", t => withEnv(async () => {
+  const claudeReset = Date.parse("2026-12-17T07:00:00.000Z");
+  const geminiReset = Date.parse("2026-12-19T22:32:05.000Z");
+  let now = claudeReset - 1;
   t.mock.method(Date, "now", () => now);
+  // Put the healthy writer first, then prefer Claude over Gemini independently of research scores.
+  const providers = ["codex", "claude", "antigravity-cli"];
+  saveRoles({ review: { providers }, "ux-review": { providers } });
   const h = harness({ usage: [
-    row("claude", 96), row("antigravity-cli", 97), row("agy-claude", 100), row("opencode", 100),
+    row("codex", 0), row("claude", 96), row("antigravity-cli", 97), row("agy-claude", 100), row("opencode", 100),
   ] });
   try {
     const spawn = profile => h.spawn({ provider: "claude" }, { labels: LABELS(profile, { [WRITER_FAMILY_LABEL]: "codex" }) });
-    for (const profile of ["Review", "UX Review"]) {
-      assert.equal((await spawn(profile)).config.provider, "claude", profile);
+    const profiles = ["Review", "UX Review"];
+    const expectReviewer = async (provider, family) => {
+      for (const profile of profiles) {
+        const out = await spawn(profile);
+        assert.equal(out.config.provider, provider, profile);
+        assert.equal(reviewFamilyOf(out.config.provider, out.config.model), family, profile);
+        assert.match(out.labels[ROUTE_LABEL], /skip-writer-family:codex\b/, profile);
+      }
+    };
+    await expectReviewer("claude", "claude");
+    now = claudeReset;
+    await expectReviewer("antigravity-cli", "gemini");
+    now = geminiReset - 1;
+    await expectReviewer("antigravity-cli", "gemini");
+    now = geminiReset;
+    for (const profile of profiles) {
+      await assert.rejects(spawn(profile), { code: "REVIEW_WAITS_WRITER_FAMILY" }, profile);
     }
-    now = Date.parse("2026-12-17T07:00:00.000Z");
-    for (const profile of ["Review", "UX Review"]) {
-      assert.equal((await spawn(profile)).config.provider, "antigravity-cli", profile);
-    }
-    now = Date.parse("2026-12-19T22:32:05.000Z");
-    await assert.rejects(spawn("Review"), { code: "REVIEW_WAITS_WRITER_FAMILY" });
   } finally {
     h.stop?.();
   }

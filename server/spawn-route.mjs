@@ -294,14 +294,17 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
   let explicit = null;
   if (ovProvider) explicit = { provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) };
   else if (ovModel && (modeRow(ovModel) || (ovModelFam && rungs[ovModelFam]))) explicit = { model: ovModel };
-  let route = resolveRoute(explicit ? { ...base, explicit } : base, { roles: table });
+  // A writer-filtered default chain is still automatic. An arm preference
+  // or a user order is authoritative even if filtering makes it look default.
+  const routeOptions = { roles: table, originalProviders: preferHit ? undefined : order0 };
+  let route = resolveRoute(explicit ? { ...base, explicit } : base, routeOptions);
   const unavailableOverride = route.reason === "model-unavailable";
   if (unavailableOverride) {
     if (isReviewRole(found.key)) {
       return { profile: null, route, explicitCapped: false, override: null,
         refusal: spillRefusal(found.key, route.spill.exclusions, route.reason) };
     }
-    const retry = resolveRoute(base, { roles: table });
+    const retry = resolveRoute(base, routeOptions);
     route = { ...retry, reasons: [...retry.reasons, "failover"] };
     explicit = null;
   }
@@ -346,7 +349,7 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
         applied.refused = true;
       } else {
         // The caller's provider is capped: hop along the role's own list, as failover does for any spawn.
-        const walk = resolveRoute(base, { roles: table });
+        const walk = resolveRoute(base, routeOptions);
         if (walk?.provider && !walk.capped && walk.provider !== route.provider) {
           route = ovModel && ovModelFam === walk.provider ? resolveRoute({ ...base, explicit: { model: ovModel } }, { roles: table }) : walk;
           applied.hopped = true;
@@ -433,7 +436,7 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
       // Exclude lineages, not whole pools. Another model sharing the
       // writer's quota can still leave an independent Review available.
       excluded.push(family);
-      const retry = resolveRoute({ ...base, writers: excluded }, { roles: table });
+      const retry = resolveRoute({ ...base, writers: excluded }, routeOptions);
       if (!retry?.provider || retry.capped) return { profile: null, route, explicitCapped, override: applied, refusal };
       route = {
         ...retry,

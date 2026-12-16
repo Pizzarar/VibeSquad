@@ -135,3 +135,63 @@ test("the observed Go China gate excludes the model independently of status", ()
     assert.match(errors.join("\n"), /region-gated row cannot be active, trial, or have a ladder slot/);
   }
 });
+
+test("default role priors have offline row anchors and do not claim a priced cohort", () => {
+  const rows = modelRows();
+  for (const row of rows.filter(r => r.status === "active" && r.bestRoles.length)) {
+    assert.ok(Object.keys(row.roleScores).length, row.id);
+    for (const entry of Object.values(row.roleScores)) {
+      assert.deepEqual([entry.basis, entry.n], ["web", 0], row.id);
+    }
+  }
+  const warnings = [];
+  assert.deepEqual(validateModelRegistry({ priceFor, now: Date.parse("2026-12-16"), warn: w => warnings.push(w) }), []);
+  assert.deepEqual(warnings, []);
+});
+
+test("score shape, calendar days, measured threshold, exact model anchor and legacy row compatibility", () => {
+  const row = modelRowOf("gpt-6.2-sol");
+  const entry = row.roleScores.implement;
+  const warnings = [];
+  const run = (patch, now = "2027-01-12T23:59:59Z") => validateModelRegistry({
+    rows: [{ ...row, ...patch }], priceFor, ladder: {}, tiers: {}, chains: {}, disabledProviders: [],
+    modelIdsSource: "", now: Date.parse(now), warn: message => warnings.push(message),
+  });
+  const withEntry = (patch, role = "implement") => ({ roleScores: { [role]: { ...entry, ...patch } } });
+  for (const score of [0, 0.5, 100]) assert.deepEqual(run(withEntry({ score })), []);
+  assert.deepEqual(run(withEntry({ basis: "measured", n: 20 })), []);
+  assert.deepEqual(warnings, []);
+  assert.deepEqual(run(withEntry({}), "2027-01-13"), []);
+  assert.match(warnings.join(), /stale.*2026-12-13/);
+  for (const patch of [
+    { score: -1 }, { score: 101 }, { score: Infinity }, { score: NaN }, { score: "1" },
+    { n: 1 }, { basis: "measured", n: 19 }, { basis: "measured", n: 20.1 },
+    { asOf: "2026-02-29" }, { asOf: "12-13" }, { basis: "guess" }, { n: undefined },
+  ]) assert.match(run(withEntry(patch)).join(), /roleScores/, JSON.stringify(patch));
+  for (const roleScores of [[], null, {}, { review: null }, { unknown: entry }]) {
+    assert.match(run({ roleScores }).join(), /roleScores/);
+  }
+  for (const scoreSource of [undefined, "ROLE_FIT_MAP.md", row.scoreSource.split("#")[0],
+    modelRowOf("gpt-6.3-astra").scoreSource, row.scoreSource + "0000", "../" + row.scoreSource]) {
+    assert.match(run({ scoreSource }).join(), /scoreSource/, scoreSource);
+  }
+  const { roleScores, scoreSource, ...legacy } = row;
+  assert.deepEqual(validateModelRegistry({ rows: [legacy], priceFor, ladder: {}, tiers: {}, chains: {} }), []);
+});
+
+test("default-tier coverage counts distinct enabled lineages and requires reasons for missing generalists", async () => {
+  const { ROLE_PROVIDER_CHAINS } = await import("../server/provider-registry.mjs");
+  const check = (patch = {}) => validateModelRegistry({ priceFor, disabledProviders: [], ...patch });
+  const lead = ROLE_PROVIDER_CHAINS.lead.filter(p => p !== "codex");
+  const chains = { ...ROLE_PROVIDER_CHAINS, lead };
+  assert.match(check({ chains }).join(), /lead: missing enabled family codex/);
+  assert.match(check({ chains, familyExclusions: { lead: { codex: " " } } }).join(), /missing enabled/);
+  const familyExclusions = { lead: { codex: "test an explicit role exception" } };
+  assert.deepEqual(check({ chains, familyExclusions }), []);
+  assert.doesNotMatch(check({ chains, disabledProviders: ["codex"] }).join(), /missing enabled family codex/);
+  assert.match(check({ chains, familyExclusions, disabledProviders: ["claude"] }).join(), /lead: fewer than two/);
+  const { lead: omitted, ...missing } = chains;
+  assert.match(check({ chains: missing }).join(), /lead: fewer than two/);
+  assert.match(check({ routingModes: { modes: { claude: "manual-only", codex: "off" } } }).join(), /planner: fewer than two/);
+  assert.match(check({ chains: { ...chains, planner: ["claude", "agy-claude"] } }).join(), /planner: fewer than two/);
+});

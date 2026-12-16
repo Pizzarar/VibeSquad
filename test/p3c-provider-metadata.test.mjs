@@ -23,7 +23,10 @@ const { settingsProviderFor, newWorkerProfileDefaults } = await import(
 
 const dataModule = (js) => `data:text/javascript;charset=utf-8,${encodeURIComponent(js)}`;
 const registryPath = "../server/provider-registry.mjs";
-const registrySource = readFileSync(new URL(registryPath, import.meta.url), "utf8");
+const registryUrl = new URL(registryPath, import.meta.url);
+// Relative imports need a file base before embedding the registry in a data URL.
+const registrySource = readFileSync(registryUrl, "utf8").replace(/from "(\.[^"]+)"/g,
+  (_, specifier) => `from ${JSON.stringify(new URL(specifier, registryUrl).href)}`);
 const drawerSource = readFileSync(new URL("../src/DrawerHeader.tsx", import.meta.url), "utf8");
 
 async function loadCapabilityFixture(metadata) {

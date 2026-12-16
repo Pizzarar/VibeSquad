@@ -1118,7 +1118,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
       late: coordinator && modelRow?.lateFor?.includes(profile.role),
     });
   }
-  const { pick, ...spill } = rankSpill(choices, { ...opts, role: legacyProfileRoleKey, exclusions });
+  const { pick, ...spill } = rankSpill(choices, { ...opts, role: legacyProfileRoleKey, useScores: false, exclusions });
   if (!pick) {
     // Keep quota-blocked profiles for the review wait path.
     if (unavailable) exclusions[profile.name] = "model-unavailable";
