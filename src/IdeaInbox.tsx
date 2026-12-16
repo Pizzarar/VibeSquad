@@ -353,7 +353,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
   const [busy, setBusy] = useState(false);
   const [sendingId, setSendingId] = useState<string | null>(null);
   const [error, setError] = useState("");
-  const [deferredOpen, setDeferredOpen] = useState(true);
+  const [deferredOpen, setDeferredOpen] = useState(false);
   const [highlightId, setHighlightId] = useState<string | null>(null);
 
   // R13-1: a ref popover's "Open in Inbox" (Normal mode) asks to reveal + flash one card.

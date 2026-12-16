@@ -1,6 +1,7 @@
 import type { DocDiff, LessonEntry, LineDiff, ProposalBuildAuthState, ProposalRecord } from "./proposalsViewTypes";
 
 export type ProposalViewMode = "all" | "today-vs-proposed" | "open-assumptions" | "open-dissent" | "compact" | "authorized";
+export const DEFAULT_PROPOSAL_VIEW_MODE = "compact";
 export type ViewProposal = ProposalRecord & { authorizationState: ProposalBuildAuthState };
 
 export function buildEligible({ status }: Pick<ProposalRecord, "status">) {
@@ -45,12 +46,16 @@ export function parsePresentationDefaults(lessons: Pick<LessonEntry, "category" 
   for (const { category, title, rule } of lessons) {
     if (category !== "presentation") continue;
     const words = `${title} ${rule}`.toLowerCase().replace(/[-–—]/g, " ");
-    if (/\bcompact\b/.test(words)) return "compact";
-    if (/\btoday\s+vs\.?\s+proposed\b|\bcomparisons?\b/.test(words)) return "today-vs-proposed";
-    if (/\bdissents?\b/.test(words)) return "open-dissent";
-    if (/\bassumptions?\b/.test(words)) return "open-assumptions";
+    const affirmative = words.split(/[.!?;\n]+/).filter((clause) =>
+      !/\b(?:do\s+not|don't|never|avoid)\b/.test(clause)).join(". ");
+    if (/\bcompact\b/.test(affirmative)) return "compact";
+    if (/\btoday\s+vs\.?\s+proposed\b|\bcomparisons?\b/.test(affirmative)) return "today-vs-proposed";
+    if (/\bdissents?\b/.test(affirmative)) return "open-dissent";
+    if (/\bassumptions?\b/.test(affirmative)) return "open-assumptions";
+    if (/\bshow\s+all\s+proposals\b/.test(affirmative)) return "all";
+    if (/\buse\s+(?:the\s+)?authorized\s+view\b/.test(affirmative)) return "authorized";
   }
-  return "all";
+  return DEFAULT_PROPOSAL_VIEW_MODE;
 }
 
 export function formatDiffHunks(diff: LineDiff) {

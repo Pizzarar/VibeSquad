@@ -45,6 +45,7 @@ for (const theme of ["dark", "light"]) {
       const menu = page.getByTestId("boring-direction-popover");
       const chip = page.getByTestId("boring-direction-chip").filter({ hasText: "Polish stopped" });
       const group = page.getByTestId("inbox-deferred");
+      const deferredToggle = group.getByRole("button", { name: /Deferred \(1\)$/ });
       const card = group.getByTestId("inbox-card-idea-12");
       await page.getByRole("button", { name: "Projects", exact: true }).click();
       await page.locator("#station-projects-list").getByRole("button", { name: "Studio", exact: true }).click();
@@ -60,11 +61,14 @@ for (const theme of ["dark", "light"]) {
       await page.getByRole("button", { name: "Defer", exact: true }).click();
       await card.waitFor();
       assert.ok(readInboxCards(home)[0].parkedAt);
-      await group.getByRole("button", { name: /Deferred/ }).click();
+      await deferredToggle.click();
       assert.equal(await card.count(), 0);
-      await group.getByRole("button", { name: /Deferred/ }).click();
+      await deferredToggle.click();
       await card.waitFor();
       await page.reload();
+      assert.equal(await deferredToggle.getAttribute("aria-expanded"), "false");
+      assert.equal(await card.count(), 0);
+      await deferredToggle.click();
       await card.waitFor();
       await chip.waitFor();
       await page.getByTestId("boring-tab-overview").click();
