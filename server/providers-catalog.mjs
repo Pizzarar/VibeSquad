@@ -1,4 +1,4 @@
-import { poolIds } from "./headroom-spill.mjs";
+import { defaultRankedRungs, poolIds } from "./headroom-spill.mjs";
 // Provider/model/mode catalog + runner usage rollups + runner settings for the UI (runner pilot B9).
 // /__vibesquad/providers[/models|/modes|/usage|/settings]. Shapes match what src/paseoProviders.ts got from the
 // Paseo daemon ({providers:[{provider,available,error}]}, {models:[{id,label,...}]}, {modes:[...]}).
@@ -4298,9 +4298,12 @@ function reviewerFamilyProvider(reviewerFamily, ids) {
 const roleDefaultProvider = (role) => ROLE_PROVIDER_CHAINS[role]?.[0] ?? null;
 
 /** The provider a failover/soft spawn skipped: a Claude run with family=claude walked past agy-claude (runs on the agy runner);
- * a tier-forced run follows that tier's chain; else the role's default chain head. */
+ * otherwise approximate the skipped pool from the current role and logged tier.
+ * Older labels can lack one or both, so retain the generic chain fallback. */
 const failoverFromProvider = (a) => {
-  const head = MODEL_FAMILIES[a.family]?.workflow?.failoverHead ?? TIER_PROVIDER_CHAINS[a.routeTier]?.[0] ?? roleDefaultProvider(a.routeRole);
+  const head = MODEL_FAMILIES[a.family]?.workflow?.failoverHead
+    ?? (a.routeTier ? defaultRankedRungs(a.routeRole, a.routeTier, a.stakes)[0]?.pool : undefined)
+    ?? TIER_PROVIDER_CHAINS[a.routeTier]?.[0] ?? roleDefaultProvider(a.routeRole);
   // Usage rows and self-hop checks use runner ids, even when the chain starts on a quota pool.
   return ROUTE_POOLS[head]?.runner ?? head;
 };
@@ -4522,8 +4525,6 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
       if (a.routeWhy === "all-capped") r.allCapped += 1;
       else {
         r.fin += 1;
-        // which provider was skipped: a Claude run with family=claude walked past agy-claude (runs on the agy runner); a tier-forced run
-        // follows that tier's chain; else the role's default chain head.
         const from = failoverFromProvider(a);
         const out = from && from !== r.id ? by.get(from) : null;
         if (out) out.fout += 1;

@@ -290,9 +290,9 @@ test("R2 M2: a P5c role-name worker (profile=Implement) is respawned off the fai
   await withHost(f, (host) => emitExit(host, f, "rn-m2"));
   assert.equal(f.created.length, 1, metrics("rn-m2").at(-1)?.text);
   const n = f.created[0];
-  // Go shares the runner with direct DeepSeek, but has a separate quota pool.
-  assert.equal(n.provider, "opencode");
-  assert.equal(n.model, "opencode-go/deepseek-v4.1-flash");
+  // Mechanical Implement uses the cheap Gemini rung after the direct API fails.
+  assert.equal(n.provider, "antigravity-cli");
+  assert.equal(n.model, "gemini-4-hydrogen-low");
   assert.equal(n.labels.profile, "Implement", "still the role name: the spawn hook routes it");
   assert.equal(n.labels[RESPAWN_OF_LABEL], "rn-m2");
 });

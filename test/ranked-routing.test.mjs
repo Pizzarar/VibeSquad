@@ -88,9 +88,9 @@ test("same-pool score beats cost, and a spill ranks eligible scores before margi
   assert.equal(resolveRoute({ role, caps: ["codex"], quota, slots: { state: p => ({ count: p === pool ? 36 : 0 }) } }).provider, "claude");
   for (const mode of ["manual-only", "off"]) {
     const routingModes = { modelModes: { [sol]: mode, [kimi]: mode } };
-    assert.equal(resolveRoute({ role, routingModes }).model, "opencode-go/minimax-m3");
+    assert.equal(resolveRoute({ role, routingModes, caps: ["antigravity-cli", "agy-claude", "claude"] }).model, "opencode-go/minimax-m3");
   }
-  assert.equal(resolveRoute({ role: "pre-check", caps: ["codex"], modality: "image" }).model, "gemini-4-hydrogen-low");
+  assert.equal(resolveRoute({ role: "pre-check", caps: ["codex"], modality: "image" }).model, "opencode-go/glm-5.3-flash");
   assert.equal(resolveRoute({ role: "pre-check", stakes: "mechanical" }).model, sol);
   assert.equal(resolveRoute({ role, explicit: { provider: "claude" } }).provider, "claude");
   const roles = { [role]: { ...ROLE_TABLE[role], providers: ["antigravity-cli", "codex"] } };

@@ -607,7 +607,7 @@ test("R2 upgrades saved worker defaults without reordering custom provider lists
   });
   assert.deepEqual(implement.providers, ROLE_TABLE.implement.providers);
   assert.equal(implement.prompt, "custom");
-  assert.equal(resolveRoute({ role: "implement", stakes: "mechanical" }, { roles: { implement } }).modeId, "build");
+  assert.equal(resolveRoute({ role: "implement", stakes: "mechanical" }, { roles: { implement } }).modeId, "accept-edits");
   assert.deepEqual(review.providers, ["claude", "antigravity-cli"]);
 });
 
@@ -616,7 +616,7 @@ test("v2 coordinator defaults upgrade to Gemini first without reordering custom 
     const load = providers => normalizeRoles({ [key]: { providers, prompt: "my prompt" } })[key];
     for (const prior of [[C, A, O], [C, A, "codex", O], [C, A], [A, C]]) {
       const upgraded = load(prior);
-      assert.deepEqual(upgraded.providers, [A, C, "codex"]);
+      assert.deepEqual(upgraded.providers, [A, "codex", C]);
       assert.equal(upgraded.prompt, "my prompt");
       assert.deepEqual(load(upgraded.providers), upgraded);
     }
@@ -629,7 +629,7 @@ test("v2 coordinator defaults upgrade to Gemini first without reordering custom 
 test("stored worker defaults pick up the Codex rung and preserve custom lists", () => {
   const old = { planner: { providers: [C, A] }, "pre-check": { providers: ["opencode-go", A, C] } };
   const roles = normalizeRoles(old);
-  assert.deepEqual(roles.planner.providers, [C, A, "codex"]);
-  assert.deepEqual(roles["pre-check"].providers, ["opencode-go", A, C, "codex"]);
+  assert.deepEqual(roles.planner.providers, [A, C, "codex"]);
+  assert.deepEqual(roles["pre-check"].providers, ["opencode-go", A, "codex", C]);
   assert.deepEqual(normalizeRoles({ planner: { providers: [A, C] } }).planner.providers, [A, C]);
 });

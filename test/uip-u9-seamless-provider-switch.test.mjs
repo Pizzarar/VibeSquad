@@ -71,7 +71,7 @@ test("an active Acme registry provider appears as a drawer, handoff and phone de
     assert.equal(nextProviderSwitchTarget(options, beforeAcme).provider, "acme");
     const codexTarget = resolveProviderSwitchTarget(options, "claude", "codex");
     assert.deepEqual(providerSwitchConfig(codexTarget), {
-      provider: "codex", model: "gpt-6.2-sol", modeId: "default", thinkingOptionId: "high",
+      provider: "codex", model: "gpt-6.3-astra", modeId: "default", thinkingOptionId: "high",
     });
     const target = resolveProviderSwitchTarget(options, beforeAcme, "acme");
     assert.equal(target.profile, choices.find(choice => choice.label === "Acme").name);

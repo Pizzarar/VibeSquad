@@ -554,7 +554,7 @@ test("every caller model form uses the canonical model for final admission and m
 
 test("Review spills to each pool until its own reset for a Codex writer", () => {
   const usage = [sample("claude", 96), sample("antigravity-cli", 97), sample("agy-claude", 100), sample("opencode-go", 100)];
-  const roles = { ...ROLE_TABLE, review: { ...ROLE_TABLE.review, providers: ["claude", "antigravity-cli"] } };
+  const roles = { ...ROLE_TABLE, ...Object.fromEntries(["review", "ux-review"].map(key => [key, { ...ROLE_TABLE[key], providers: ["claude", "antigravity-cli"] }])) };
   const claudeReset = Date.parse("2026-12-17T07:00:00.000Z");
   for (const role of ["Review", "UX Review"]) {
     const pick = now => roleSpawnProfile(role, {

@@ -103,17 +103,17 @@ test("role: every role row routes by ladder through the hook (no legacy-name, pr
   }
 }));
 
-test("role+stakes: Implement tierA-invariant lands on Astra, mechanical on the cheap rung", withEnv(async () => {
+test("role+stakes: Implement tierA-invariant lands on Neon, mechanical on the cheap rung", withEnv(async () => {
   const h = harness();
   try {
     const top = await h.spawn(send("implement", { stakes: "tierA-invariant" }));
-    assert.deepEqual([top.config.provider, top.config.model], ["codex", "gpt-6.3-astra"]);
+    assert.deepEqual([top.config.provider, top.config.model], ["antigravity-cli", "gemini-4-neon"]);
     assert.match(metric(top), /reason=ladder tier=top role=implement/);
-    // A2 (idea-986): Go Flash runs on the OpenCode runner.
+    // Hydrogen leads the cheap Implement walk.
     const cheapReq = send("implement", { stakes: "mechanical" });
-    assert.equal(cheapReq.provider, "opencode");
+    assert.equal(cheapReq.provider, "antigravity-cli");
     const cheap = await h.spawn(cheapReq);
-    assert.deepEqual([cheap.config.provider, cheap.config.model], ["opencode", DEFAULT_TIER_LADDER["opencode-go"].cheap.model]);
+    assert.deepEqual([cheap.config.provider, cheap.config.model], ["antigravity-cli", DEFAULT_TIER_LADDER["antigravity-cli"].cheap.model]);
   } finally {
     h.stop?.();
   }
@@ -205,12 +205,12 @@ test("Paseo shape (config + env only, no labels): role, role+stakes, role+overri
   const h = harness();
   try {
     const role = await h.spawnEnvOnly(send("implement"));
-    assert.deepEqual([role.config.provider, role.config.model], ["codex", "gpt-6.2-sol"]);
+    assert.deepEqual([role.config.provider, role.config.model], ["antigravity-cli", "gemini-4-neon"]);
 
     const top = await h.spawnEnvOnly(send("implement", { stakes: "tierA-invariant" }));
-    assert.deepEqual([top.config.provider, top.config.model], ["codex", "gpt-6.3-astra"]);
+    assert.deepEqual([top.config.provider, top.config.model], ["antigravity-cli", "gemini-4-neon"]);
     const cheap = await h.spawnEnvOnly(send("implement", { stakes: "mechanical" }));
-    assert.deepEqual([cheap.config.provider, cheap.config.model], ["opencode", DEFAULT_TIER_LADDER["opencode-go"].cheap.model]); // A2
+    assert.deepEqual([cheap.config.provider, cheap.config.model], ["antigravity-cli", DEFAULT_TIER_LADDER["antigravity-cli"].cheap.model]); // A2
 
     // Override survives (model, then provider ladder model under stakes, then non-Claude providers).
     const opus = await h.spawnEnvOnly(send("implement", { override: { provider: "claude", model: "claude-opus-5-5" } }));

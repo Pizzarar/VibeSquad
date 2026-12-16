@@ -13,13 +13,13 @@ import { modelRowOf } from "../server/provider-registry.mjs";
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const CLI = join(REPO_ROOT, "cli", "vs.mjs");
 
-function setup(t, ladder) {
+function setup(t, ladder, roles) {
   const dir = mkdtempSync(join(tmpdir(), "vs-profiles-r1-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const profilesPath = join(dir, "profiles.json");
   const legacy = ["Lead - Claude", "Lead - Gemini", "Implement - Sonnet", "Planner - Sonnet"].map((n) => DEFAULT_PACK_PROFILES.find((p) => p.name === n));
   const custom = { id: "c1", name: "My Custom", role: "worker", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", notes: "mine" };
-  writeFileSync(profilesPath, JSON.stringify({ version: 1, profiles: [...legacy, custom] }), "utf8");
+  writeFileSync(profilesPath, JSON.stringify({ version: 1, ...(roles && { schemaVersion: 2, roles }), profiles: [...legacy, custom] }), "utf8");
   if (ladder) writeFileSync(join(dir, "stakes-ladder.json"), JSON.stringify({ ladder }));
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(PASEO_(AGENT_|CLI)|VS_|VIBESQUAD_)/.test(k)));
   const run = (args) =>
@@ -36,7 +36,7 @@ test("vs profiles (no flags): roles + ladder, custom profiles, old names hidden 
   const r = run([]);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^Roles \(spawn with profile=<label>; stakes picks the model/m);
-  assert.match(r.stdout, /^Planner · label=Planner · tier=mid · claude=claude-sonnet-5-5\/medium > antigravity-cli=gemini-4-neon > codex=gpt-6\.2-sol\/medium$/m);
+  assert.match(r.stdout, /^Planner · label=Planner · tier=mid · antigravity-cli=gemini-4-neon > claude=claude-sonnet-5-5\/medium > codex=gpt-6\.2-sol\/medium$/m);
   assert.match(r.stdout, /^codex: gpt-6\.2-sol\/high \[active\], gpt-6\.3-astra\/high \[active\] \| gpt-6\.2-sol\/medium \[active\] \| gpt-6\.2-sol\/low \[active\]$/m);
   assert.match(r.stdout, /opencode-go\/deepseek-v4\.1-flash\/low \[active\]/);
   assert.match(r.stdout, /^Implement · label=Implement · tier=mid/m);
@@ -93,7 +93,7 @@ test("vs profiles: built-ins missing from a stored profiles.json still resolve; 
   assert.equal(r.status, 0, r.stderr);
   // R1 fu: UX Reviewer - Opus is now a hidden alias of the UX Review role, listed as a role instead.
   assert.doesNotMatch(r.stdout, /^UX Reviewer - Opus · /m);
-  assert.match(r.stdout, /^UX Review · label=UX Review · tier=mid · claude=claude-sonnet-5-5\/medium > antigravity-cli=gemini-4-neon > codex=gpt-6\.2-sol\/medium$/m);
+  assert.match(r.stdout, /^UX Review · label=UX Review · tier=mid · antigravity-cli=gemini-4-neon > claude=claude-sonnet-5-5\/medium > codex=gpt-6\.2-sol\/medium$/m);
   assert.doesNotMatch(r.stdout, /^My Custom .*\[built-in\]/m, "custom profiles are not marked");
   assert.match(r.stdout, /^Implement · label=Implement/m, "role names still listed as routing labels");
   const j = JSON.parse(run(["--name", "UX Reviewer", "--json"]).stdout);
@@ -124,22 +124,25 @@ test("vs profiles --roles displays the role and tier capability order with exact
   const preCheck = roles.find(r => r.key === "pre-check");
   assert.equal(implement.tier, "mid");
   assert.equal(implement.rungs.codex, "gpt-6.2-sol/medium");
-  assert.deepEqual(implement.capabilities.codex, { rank: 1, scoreSource: modelRowOf("gpt-6.2-sol").scoreSource });
-  assert.equal(review.capabilities.codex.rank, 3);
+  assert.deepEqual(implement.capabilities.codex, { rank: 4, scoreSource: modelRowOf("gpt-6.2-sol").scoreSource });
+  assert.deepEqual(implement.capabilities.claude, { rank: 3, scoreSource: modelRowOf("claude-sonnet-5-5").scoreSource });
+  assert.equal(implement.capabilities["opencode-go"].rank, 2);
+  assert.equal(review.capabilities["antigravity-cli"].scoreSource, modelRowOf("gemini-4-neon").webScoreSource);
+  assert.equal(review.capabilities.codex.rank, 4);
   assert.equal(review.capabilities["antigravity-cli"].rank, 1);
-  assert.equal(implement.rungs["opencode-go"], "opencode-go/minimax-m3/medium");
+  assert.equal(implement.rungs["opencode-go"], "opencode-go/kimi-k3.1-pro/medium");
   assert.equal(review.rungs["opencode-go"], "opencode-go/kimi-k3.1-pro/medium");
   assert.equal(preCheck.tier, "cheap");
   assert.equal(preCheck.rungs["antigravity-cli"], "gemini-4-hydrogen-low");
   assert.deepEqual(preCheck.capabilities["antigravity-cli"], {
     rank: 2, scoreSource: modelRowOf("gemini-4-hydrogen").scoreSource,
   });
-  assert.deepEqual(preCheck.capabilities.codex, { rank: null, scoreSource: null });
+  assert.deepEqual(preCheck.capabilities.codex, { rank: 3, scoreSource: modelRowOf("gpt-6.2-sol").scoreSource });
 
   const text = run(["--roles"]);
   assert.equal(text.status, 0, text.stderr);
   assert.match(text.stdout, /^Capability ranks preview the listed tier.*Review writer lineage\./m);
-  assert.match(text.stdout, /^Pre-check .*gemini-4-hydrogen-low \[rank=2 · scoreSource=docs\/lanes\/usage\/MODEL_RESEARCH_1213\.md#L27\].*codex=gpt-6\.2-sol\/low \[rank=-\]$/m);
+  assert.match(text.stdout, /^Pre-check .*gemini-4-hydrogen-low \[rank=2 · scoreSource=docs\/lanes\/usage\/MODEL_RESEARCH_1216\.md#L90\].*codex=gpt-6\.2-sol\/low \[rank=3 · scoreSource=.*#L86\] > claude=.*\[rank=4 · scoreSource=.*#L84\]$/m);
 });
 
 test("vs profiles capability sources handle ladder aliases and unknown models", (t) => {
@@ -157,4 +160,12 @@ test("vs profiles capability sources handle ladder aliases and unknown models", 
   assert.match(implement.rungs.codex, /^custom-codex-model(?:\/|$)/);
   assert.deepEqual(implement.capabilities.codex, { rank: null, scoreSource: null });
   assert.deepEqual(implement.capabilities.claude, { rank: null, scoreSource: modelRowOf("claude-sonnet-5-5").scoreSource });
+});
+
+test("vs profiles cites the Neon web evidence for top Implement", t => {
+  const { run } = setup(t, undefined, { implement: { tier: "top" } });
+  const { roles } = JSON.parse(run(["--roles", "--json"]).stdout);
+  const top = roles.find(r => r.key === "implement");
+  assert.equal(top.tier, "top");
+  assert.deepEqual(top.capabilities["antigravity-cli"], { rank: 1, scoreSource: modelRowOf("gemini-4-neon").webScoreSource });
 });

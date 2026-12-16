@@ -224,7 +224,7 @@ test(
     const u = usageFromLimits([limitRow("antigravity-cli/claude-gpt", 0)], { now: NOW });
     const caps = cappedFamilies(u);
     for (const roleKey of ["lead", "brainstorm"]) {
-      assert.equal(roleSpawnProfile(roleKey, { caps: [...caps, A] }).route.provider, C);
+      assert.equal(roleSpawnProfile(roleKey, { caps: [...caps, A] }).route.provider, "codex");
       const rp = roleSpawnProfile(roleKey, { caps });
       assert.equal(rp.profile.provider, A, roleKey);
       assert.equal(rp.route.provider, A, roleKey);
@@ -512,7 +512,7 @@ test(
 // Case 13 (R10 review gap 2): upstream-respawn (agent-duties.ts ~3266) derives fromFam via spawnFamily(provider, model),
 // so a dead agy-claude worker hops off agy-claude onto direct claude instead of respawning back onto agy-claude.
 test(
-  "R10-13: upstream-respawn on an agy-claude worker hops off agy-claude to Sol",
+  "R10-13: upstream-respawn on an agy-claude worker hops off agy-claude to Neon",
   withEnv(async () => {
     const dead = {
       id: "rn-agy-dead",
@@ -560,8 +560,8 @@ test(
     try {
       await host.emit("agent.upstream_exit", { agent: await backend.getAgent(dead.id), error: "HTTP 503 service unavailable", ts: Date.now() });
       assert.equal(created.length, 1, "one respawn created");
-      assert.equal(created[0].provider, "codex", "hops off agy-claude to the first active provider");
-      assert.equal(created[0].model, "gpt-6.2-sol");
+      assert.equal(created[0].provider, A, "hops off agy-claude to the first active provider");
+      assert.equal(created[0].model, "gemini-4-neon");
     } finally {
       host.dispose();
     }

@@ -67,7 +67,7 @@ import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles, pr
 import { liveRoles, roleProfileLabel } from "../server/spawn-route.mjs";
 import { isHiddenRole } from "../server/role-route.mjs";
 import { isRegistryOrder, rankRoleWalk, roleRungs as rankedRungs } from "../server/headroom-spill.mjs";
-import { registryRow, modelRows, rungModels, modeRow, providerModeKey } from "../server/provider-registry.mjs";
+import { effectiveRoleScore, registryRow, modelRows, rungModels, modeRow, providerModeKey } from "../server/provider-registry.mjs";
 import { loadTierLadder } from "../server/stakes-ladder.mjs";
 import { activeCoordinatorProviderIds, capKin, normalizeProviderFamily, quotaWindowCaps, readLiveCapDoc, setProviderCapped } from "../server/provider-failover.mjs";
 import { liveQuotaUsage } from "../server/limits-read.mjs";
@@ -1770,7 +1770,7 @@ function writeProfileRow(p, suffix, includeNotes) {
 function roleRungView(key, r, ladder, includeCapabilities) {
   const picks = new Map();
   for (const prov of r.providers ?? []) {
-    const [x] = rankedRungs(prov, r.tier, key, ladder[prov]?.[r.tier]);
+    const [x] = rankedRungs(prov, r.tier, key, ladder[prov]?.[r.tier], { stakes: "normal" });
     if (x?.model) picks.set(prov, x);
   }
   const rungs = Object.fromEntries([...picks].map(([pool, x]) => [pool, `${x.model}${x.effort ? `/${x.effort}` : ""}`]));
@@ -1781,8 +1781,8 @@ function roleRungView(key, r, ladder, includeCapabilities) {
     ? rankRoleWalk([...picks.keys()], key, pool => picks.get(pool))
     : [];
   const positions = new Map(ranked.map((pool, index) => [pool, index + 1]));
-  const capabilities = Object.fromEntries([...picks].map(([pool, { row }]) => {
-    const scoreSource = row?.roleScores?.[key] ? row.scoreSource : null;
+  const capabilities = Object.fromEntries([...picks].map(([pool, pick]) => {
+    const scoreSource = effectiveRoleScore(pick.row, key, pick)?.scoreSource ?? null;
     return [pool, { rank: scoreSource ? positions.get(pool) ?? null : null, scoreSource }];
   }));
   return { rungs, capabilities };
@@ -1792,7 +1792,7 @@ function roleRungView(key, r, ladder, includeCapabilities) {
 function writeRoleRows(roleRows, ladder, showCapabilities = false) {
   process.stdout.write("Roles (spawn with profile=<label>; stakes picks the model: tierA-* -> top, mechanical -> cheap; provider/model to override):\n");
   if (showCapabilities) {
-    process.stdout.write("Capability ranks preview the listed tier. Live routing also considers modes, quotas, and Review writer lineage.\n");
+    process.stdout.write("Capability ranks preview the listed tier at normal stakes. Live routing also considers modes, quotas, and Review writer lineage.\n");
   }
   for (const r of roleRows) {
     const rungs = Object.entries(r.rungs).map(([pool, model]) => {

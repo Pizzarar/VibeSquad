@@ -45,10 +45,10 @@ const spawn = (ctx, args) => callTool(ctx, "spawn_worker", { title: "t", prompt:
 
 test("role names spawn as the role: labels.profile = role, config pre-filled from the role route", async () => {
   const rows = [
-    ["Implement", "Implement", "codex", "gpt-6.2-sol", "medium"],
-    ["implement", "Implement", "codex", "gpt-6.2-sol", "medium"],
+    ["Implement", "Implement", "antigravity-cli", "gemini-4-neon", "medium"],
+    ["implement", "Implement", "antigravity-cli", "gemini-4-neon", "medium"],
     ["Review", "Review", "antigravity-cli", "gemini-4-neon", undefined],
-    ["Work Order", "Work Order", "antigravity-cli", "claude-sonnet-5-5-medium", "medium"],
+    ["Work Order", "Work Order", "antigravity-cli", "gemini-4-neon", "medium"],
     ["Pre-check", "Pre-check", "opencode", "opencode-go/deepseek-v4.1-flash", "low"],
   ];
   for (const [asked, label, provider, model, effort] of rows) {
@@ -68,8 +68,8 @@ test("role names spawn as the role: labels.profile = role, config pre-filled fro
 test("role name + stakes tierA-invariant pre-fills the top rung (the hook re-routes it the same way)", async () => {
   const { ctx, creates } = ctxFor();
   await spawn(ctx, { profile: "Implement", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
-  assert.equal(creates[0].config.provider, "codex");
-  assert.equal(creates[0].config.model, "gpt-6.3-astra");
+  assert.equal(creates[0].config.provider, "antigravity-cli");
+  assert.equal(creates[0].config.model, "gemini-4-neon");
   assert.equal(creates[0].config.thinkingOptionId, "high");
   assert.equal(creates[0].labels.stakes, "tierA-invariant");
   assert.equal(creates[0].labels["vs.profile-derived"], "model,thinking");

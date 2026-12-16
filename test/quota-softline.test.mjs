@@ -96,21 +96,21 @@ test("3. normal & tierA-* Implement at 75% claude pool route to next family and 
   assert.equal(softCaps.claude, "claude pool 75% >= soft 70: interruptible only");
   assert.equal(softCaps[AGY_CLAUDE_FAMILY], "agy-claude pool 75% >= soft 70: interruptible only");
 
-  const hit = roleSpawnProfile("Implement", { stakes: "normal", caps: ["codex", OPENCODE_GO_POOL, ...caps], softCaps });
+  const hit = roleSpawnProfile("Implement", { prefer: "claude", stakes: "normal", caps: ["codex", OPENCODE_GO_POOL, ...caps], softCaps });
   assert.equal(hit.route.provider, "antigravity-cli");
   assert.equal(hit.route.softFailover, true);
   assert.equal(hit.route.softReason, "agy-claude pool 75% >= soft 70: interruptible only -> antigravity-cli");
   assert.ok(hit.route.reasons.includes("failover"));
 
   // tierA-invariant also skips soft-capped pools.
-  const tierA = roleSpawnProfile("Implement", { stakes: "tierA-invariant", caps: ["codex", ...caps], softCaps });
+  const tierA = roleSpawnProfile("Implement", { prefer: "claude", stakes: "tierA-invariant", caps: ["codex", ...caps], softCaps });
   assert.equal(tierA.route.provider, "antigravity-cli");
   assert.equal(tierA.route.softFailover, true);
   assert.equal(tierA.route.softReason, "agy-claude pool 75% >= soft 70: interruptible only -> antigravity-cli");
 
   // Only agy-claude at 78%, direct claude at 20% -> routes to direct claude (next family in chain).
   const agyOnly = roleSpawnConfig("Implement", {
-    stakes: "normal",
+    prefer: "claude", stakes: "normal",
     usageList: [row(AGY_CLAUDE_FAMILY, 78), row("claude", 20), row("antigravity-cli", 20)],
   });
   assert.equal(agyOnly.route.provider, "claude");
@@ -141,12 +141,12 @@ test("4. mechanical, Pre-check, docs, audit, spike at 75% still route to that fa
     assert.equal(isInterruptibleWork(no), false, JSON.stringify(no));
   }
 
-  // Mechanical Implement stays on Go at 75%.
+  // Mechanical Implement stays on Gemini at 75%.
   const mech = roleSpawnConfig("Implement", {
     stakes: "mechanical",
-    usageList: [row("opencode-go", 75), row("claude", 10)],
+    usageList: [row("antigravity-cli", 75), row("claude", 10)],
   });
-  assert.equal(mech.route.provider, "opencode-go");
+  assert.equal(mech.route.provider, "antigravity-cli");
   assert.equal(mech.route.softFailover, false);
   assert.equal(mech.route.softReason, null);
 
@@ -163,32 +163,32 @@ test("4. mechanical, Pre-check, docs, audit, spike at 75% still route to that fa
   assert.equal(legacyPc.failedOver, false);
   assert.equal(legacyPc.profile.name, "Pre-check - Flash");
 
-  // Implement with kind=docs / audit / spike at 75% Codex stays on Codex.
+  // Implement with kind=docs / audit / spike at 75% Gemini stays on Gemini.
   for (const kind of ["docs", "audit", "spike"]) {
     const r = roleSpawnConfig("Implement", {
       stakes: "normal",
       kind,
-      usageList: [row("codex", 75), row("claude", 75), row("antigravity-cli", 10)],
+      usageList: [row("codex", 10), row("claude", 75), row("antigravity-cli", 75)],
     });
-    assert.equal(r.route.provider, "codex", `kind=${kind}`);
+    assert.equal(r.route.provider, "antigravity-cli", `kind=${kind}`);
     assert.equal(r.route.softFailover, false, `kind=${kind}`);
   }
 });
 
 test("5. all families >= soft -> use first family under hard (never strands)", () => {
-  // All eligible pools past soft (70%), all under hard (85/95): stays on first (Codex), no failover.
+  // All eligible pools past soft (70%), all under hard (85/95): stays on first (Gemini), no failover.
   const allSoft = roleSpawnConfig("Implement", {
     stakes: "normal",
     usageList: [row(AGY_CLAUDE_FAMILY, 75), row("claude", 78), row("antigravity-cli", 80), row("codex", 72), row(OPENCODE_GO_POOL, 80)],
   });
-  assert.equal(allSoft.route.provider, "codex");
+  assert.equal(allSoft.route.provider, "antigravity-cli");
   assert.equal(allSoft.route.softFailover, false);
   assert.equal(allSoft.route.capped, false);
 
-  // agy-claude is over HARD (90% >= 85%), all others are past soft (under hard): lands on direct claude (first under hard).
+  // Gemini and agy-claude are over HARD (90% >= 85%), all others are past soft (under hard): lands on direct claude (first under hard).
   const agyHardRestSoft = roleSpawnConfig("Implement", {
     stakes: "normal",
-    usageList: [row(AGY_CLAUDE_FAMILY, 90), row("claude", 78), row("antigravity-cli", 80), row("codex", 99), row(OPENCODE_GO_POOL, 100)],
+    usageList: [row(AGY_CLAUDE_FAMILY, 90), row("claude", 78), row("antigravity-cli", 99), row("codex", 75), row(OPENCODE_GO_POOL, 100)],
   });
   assert.equal(agyHardRestSoft.route.provider, "claude");
   assert.equal(agyHardRestSoft.route.softFailover, false);
@@ -299,7 +299,7 @@ test("7. lead-handoff prefers a family under its soft line and preserves G2 disk
     const roleAllSoft = resolveLeadProfile(oldRoleLead, profilesPath, {
       ...noDisk,
       cappedProviders: [],
-      usageProviders: [row("antigravity-cli", 78), row("claude", 80), row("opencode", 80)],
+      usageProviders: [row("antigravity-cli", 78), row("claude", 80), row("codex", 80)],
     });
     assert.equal(roleAllSoft.spawnCfg.provider, "antigravity-cli");
     assert.equal(roleAllSoft.failover, null);
@@ -325,7 +325,7 @@ test("8. spawn hook stamps soft line reason into vs.route label and shows why=so
   const teamsFile = join(vsHome, "teams.json");
   writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "vibesquad", paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }));
   const profilesPath = join(vsHome, "profiles.json");
-  writeFileSync(profilesPath, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }));
+  writeFileSync(profilesPath, JSON.stringify({ schemaVersion: 2, profiles: DEFAULT_PACK_PROFILES, roles: { implement: { providers: ["claude", "antigravity-cli", "codex"] } } }));
   const prev = { VIBESQUAD_HOME: process.env.VIBESQUAD_HOME, VIBESQUAD_TEAMS_FILE: process.env.VIBESQUAD_TEAMS_FILE, VIBESQUAD_PROFILES_PATH: process.env.VIBESQUAD_PROFILES_PATH };
   process.env.VIBESQUAD_HOME = vsHome;
   process.env.VIBESQUAD_TEAMS_FILE = teamsFile;
@@ -352,10 +352,10 @@ test("8. spawn hook stamps soft line reason into vs.route label and shows why=so
       assert.match(normal.labels[ROUTE_LABEL], /agy-claude pool 78% >= soft 70: interruptible only -> antigravity-cli/);
       assert.match(normal.labels[ROUTE_LABEL], /why=soft$/);
 
-      // Interruptible kind=docs -> stays on Codex (no soft failover).
+      // Interruptible kind=docs -> stays on hosted Claude (no soft failover).
       const docs = await spawn({ profile: "Implement", stakes: "normal", kind: "docs" });
-      assert.equal(docs.config.provider, "codex");
-      assert.match(docs.config.model, /^gpt-6\.2-sol/);
+      assert.equal(docs.config.provider, "antigravity-cli");
+      assert.match(docs.config.model, /^claude-sonnet/);
       assert.doesNotMatch(docs.labels[ROUTE_LABEL], /why=(failover|soft)$/);
     } finally {
       stop?.();
@@ -459,7 +459,7 @@ test("fu1 L2: the New Agent badge (roles GET capped + softCapped + quotaUnknown)
     assert.equal(soft.softCapped.claude, "claude pool 78% >= soft 70: interruptible only");
     assert.deepEqual(soft.quotaUnknown, ["codex", "opencode-go"]);
     assert.ok(getRolesState({ ...paths, usage: cases[2] }).capped.includes("claude"), "a family past its hard line is capped on the badge too");
-    const badge = roleLandingPick("planner", soft.roles.planner, soft.ladder, "normal", null, soft);
+    const badge = roleLandingPick("planner", { ...soft.roles.planner, providers: ["claude", "antigravity-cli", "codex"] }, soft.ladder, "normal", null, soft);
     assert.equal(badge.via, "soft"); // C fu2 m2: short badge label, no repeated route text
     assert.equal(badge.detail, "Claude (AGY) pool at 78%, soft line 70%; Claude pool at 78%, soft line 70%. Runs on Gemini.");
     // Coordinator badges take the lane's default Claude rung and follow the same quota walk.
@@ -523,7 +523,7 @@ test("fu1 L3: the soft reason is its own reason (result, drawer, tooltip) and a 
   mkdirSync(vsHome, { recursive: true });
   const TEAMS = [{ id: "vibesquad", name: "VibeSquad", paths: ["VibeSquad"], lanes: [{ id: "vibesquad", name: "Hub", hub: true, paths: ["VibeSquad"] }, { id: "feat", name: "Feat" }] }];
   writeFileSync(join(vsHome, "teams.json"), JSON.stringify({ teams: TEAMS }));
-  writeFileSync(join(vsHome, "profiles.json"), JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }));
+  writeFileSync(join(vsHome, "profiles.json"), JSON.stringify({ schemaVersion: 2, profiles: DEFAULT_PACK_PROFILES, roles: { implement: { providers: ["claude", "antigravity-cli", "codex"] } } }));
   const keys = ["VIBESQUAD_HOME", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_PROFILES_PATH", "VIBESQUAD_CAPPED_PROVIDERS_PATH", "VS_DEFAULT_BACKEND", "VIBESQUAD_IGNORE_HOME_TEAMS", "VS_BACKEND"];
   const prev = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
   Object.assign(process.env, { VIBESQUAD_HOME: vsHome, VIBESQUAD_TEAMS_FILE: join(vsHome, "teams.json"), VIBESQUAD_PROFILES_PATH: join(vsHome, "profiles.json"), VIBESQUAD_CAPPED_PROVIDERS_PATH: join(vsHome, "capped-providers.json"), VS_DEFAULT_BACKEND: "paseo", VIBESQUAD_IGNORE_HOME_TEAMS: "1" });
@@ -591,21 +591,21 @@ test("fu1 L4: no-row (or stale) families rank after known-under-soft; capped sta
   const known = roleSpawnConfig("Implement", { stakes: "normal", usageList: [row("codex", 75), row("antigravity-cli", 75), row("claude", 30)] });
   assert.equal(known.route.provider, "claude");
   assert.equal(known.route.softFailover, true);
-  assert.equal(known.route.softReason, "codex pool 75% >= soft 70: interruptible only -> claude");
+  assert.equal(known.route.softReason, "antigravity-cli pool 75% >= soft 70: interruptible only -> claude");
   // With no known family under soft, take the first unread one in walk order (Codex for Tier A).
   const unread = roleSpawnConfig("Implement", { stakes: "tierA-invariant", usageList: [row("claude", 75), row("antigravity-cli", 75)] });
   assert.equal(unread.route.provider, "codex");
   // A capped family stays skipped (exhausted row = vs cap / disk cap), even when it is the only "known" one.
   const capped = roleSpawnConfig("Implement", { stakes: "normal", usageList: [{ id: "codex", status: "exhausted", usedPct: 100 }, row("claude", 75), row("antigravity-cli", 75)] });
-  assert.equal(capped.route.provider, OPENCODE_GO_POOL);
+  assert.equal(capped.route.provider, AGY_CLAUDE_FAMILY);
   // With no family past soft, use the normal walk order.
   const calm = roleSpawnConfig("Implement", { stakes: "normal", usageList: [row("claude", 20), row("antigravity-cli", 20)] });
-  assert.equal(calm.route.provider, "codex");
+  assert.equal(calm.route.provider, "antigravity-cli");
   assert.equal(calm.route.softFailover, false);
   // A no-row family ahead of a known one in the walk is ranked after it (reason names the unread family).
-  const ahead = resolveRoute({ role: "planner", stakes: "normal", caps: [], softCaps: { "antigravity-cli": "pool 80% >= soft 70: interruptible only" }, unknown: [AGY_CLAUDE_FAMILY] });
+  const ahead = resolveRoute({ role: "planner", stakes: "normal", caps: [AGY_CLAUDE_FAMILY], softCaps: { codex: "pool 80% >= soft 70: interruptible only" }, unknown: ["antigravity-cli"] });
   assert.equal(ahead.provider, "claude");
-  assert.equal(ahead.softReason, `no quota row for ${AGY_CLAUDE_FAMILY}: ranked after known under soft -> claude`);
+  assert.equal(ahead.softReason, `no quota row for antigravity-cli: ranked after known under soft -> claude`);
   // Interruptible work never ranks: walk order.
   assert.equal(resolveRoute({ role: "implement", stakes: "mechanical", softCaps: { claude: true }, unknown: [AGY_CLAUDE_FAMILY] }).provider, ladderFirst("implement", "mechanical"));
   // The stale cutoff is the usage reader's own (limits-read QUOTA_READING_MAX_AGE_MS): a stale row never reaches routing.
@@ -669,8 +669,8 @@ test("fu1 L5: a kind=docs worker respawned after a quota death stays interruptib
     };
     const labels = { team: "vibesquad", lane: "bug-chaser", role: "worker", profile: "Implement", job: "fu1", ord: "1", stakes: "normal", "vs.parent": "rn-lead1", provider: "antigravity-cli", model: "claude-sonnet-5-5", ...extra };
     agents.set(id, { id, title: "fu1 · docs", cwd, provider: "antigravity-cli", model: "claude-sonnet-5-5", status: "idle", labels, archivedAt: null });
-    // agy-claude died on its quota (capped); direct claude is past its soft line, Gemini has room.
-    const host = await createRunnerHookHost(backend, { startWatcher: false, deps: { cappedProviders: [AGY_CLAUDE_FAMILY, "codex"], usageProviders: [row("claude", 78), row("antigravity-cli", 20)], retryBaseMs: 30 }, pollMs: 20 });
+    // agy-claude died on its quota (capped); Gemini is past its soft line, direct Claude has room.
+    const host = await createRunnerHookHost(backend, { startWatcher: false, deps: { cappedProviders: [AGY_CLAUDE_FAMILY, "codex"], usageProviders: [row("claude", 20), row("antigravity-cli", 78)], retryBaseMs: 30 }, pollMs: 20 });
     try {
       const agent = await backend.getAgent(id);
       await host.emit("agent.turn_ended", { agent, turnId: "2", outcome: { kind: "failed", error: { message: NOTICE } } });
@@ -683,10 +683,10 @@ test("fu1 L5: a kind=docs worker respawned after a quota death stays interruptib
   try {
     const docs = await respawn("rn-fu1-docs", { kind: "docs" });
     assert.equal(docs.length, 1);
-    assert.equal(spawnFamily(docs[0].provider, docs[0].model), "claude", "interruptible docs retain the higher-scored soft pool despite less margin");
+    assert.equal(spawnFamily(docs[0].provider, docs[0].model), "antigravity-cli", "interruptible docs retain the higher-scored soft pool despite less margin");
     const normal = await respawn("rn-fu1-normal", {});
     assert.equal(normal.length, 1);
-    assert.equal(spawnFamily(normal[0].provider, normal[0].model), "antigravity-cli", "normal work skips the soft Claude pool");
+    assert.equal(spawnFamily(normal[0].provider, normal[0].model), "claude", "normal work skips the soft Gemini pool");
   } finally {
     for (const [k, v] of Object.entries(prev)) v === undefined ? delete process.env[k] : (process.env[k] = v);
     rmSync(dir, { recursive: true, force: true });
@@ -740,7 +740,7 @@ test("C fu2 m1/m3/L1: shared soft formatter, short soft gloss, arm soft-skip lab
   assert.equal(formatSoftReason(reviewSoft.route.softReason), "Gemini pool at 82%, soft line 70%");
 
   // agy-claude -> Gemini soft hop names Claude (AGY).
-  const agyToGem = roleSpawnConfig("Implement", { stakes: "normal", usageList: [row(AGY_CLAUDE_FAMILY, 78), row("claude", 78), row("antigravity-cli", 20)] });
+  const agyToGem = roleSpawnConfig("Implement", { prefer: "claude", stakes: "normal", usageList: [row(AGY_CLAUDE_FAMILY, 78), row("claude", 78), row("antigravity-cli", 20)] });
   assert.equal(agyToGem.route.provider, "antigravity-cli");
   assert.equal(formatSoftReason(agyToGem.route.softReason), "Claude (AGY) pool at 78%, soft line 70%");
 
@@ -761,9 +761,9 @@ test("C fu2 m1/m3/L1: shared soft formatter, short soft gloss, arm soft-skip lab
   // landingPick with boolean/array softCapped (empty message) does not produce malformed ". Runs on ..." detail.
   const emptySoftArr = landingPick(ROLE_TABLE.lead, DEFAULT_TIER_LADDER, "normal", { softCapped: ["antigravity-cli"], roleKey: "lead" });
   assert.equal(emptySoftArr.via, "soft");
-  assert.equal(emptySoftArr.detail, "Gemini pool past its soft line. Runs on Claude.");
+  assert.equal(emptySoftArr.detail, "Gemini pool past its soft line. Runs on Codex.");
   const emptySoftBool = landingPick(ROLE_TABLE.lead, DEFAULT_TIER_LADDER, "normal", { softCapped: { "antigravity-cli": true }, roleKey: "lead" });
-  assert.equal(emptySoftBool.detail, "Gemini pool past its soft line. Runs on Claude.");
+  assert.equal(emptySoftBool.detail, "Gemini pool past its soft line. Runs on Codex.");
 
   // Tooltip order: cause before result, "soft line" at most once per tooltip.
   const countSoftLine = (s) => (s.match(/soft line/gi) ?? []).length;

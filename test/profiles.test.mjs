@@ -193,7 +193,7 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
         "Check - Haiku": PRE_CHECK_ROUTING_TEXT,
         "Senior Reasoning - DSP": CHEAP_REASONING_TEXT,
       }[paseoProf.name];
-      if (["Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
+      if (["Brainstorm - Claude", "Art Director - Gemini", "Art Painter - Opus", "UX Reviewer - Opus"].includes(paseoProf.name)) {
         // These briefs have evolved since the Paseo snapshot. Check the complete shipped spawn notes.
         assert.equal(vsSpawn.notes, DEFAULT_PACK_PROFILES.find((p) => p.name === paseoProf.name).notes);
       } else if (generatedBrief) assert.ok(vsSpawn.notes.includes(generatedBrief), paseoProf.name);
@@ -622,7 +622,7 @@ test("UX Reviewer - Opus: profile wired (vision+code+playwright, no edit-source)
   // The UX Review role carries the UX brief and Playwright, so a role spawn behaves like the old profile did.
   const { buildRolesFromProfiles } = await import("../server/profiles-v2.mjs");
   const role = buildRolesFromProfiles([]).roles["ux-review"];
-  assert.deepEqual([role.name, role.tier, role.providers], ["UX Review", "mid", ["claude", "antigravity-cli", "codex"]]);
+  assert.deepEqual([role.name, role.tier, role.providers], ["UX Review", "mid", ["antigravity-cli", "claude", "codex"]]);
   assert.equal(role.prompt, ux.notes);
   for (const instruction of ["scripts/ui-overlap/env.mjs", "withBrowserSession"]) {
     assert.ok(role.prompt.includes(instruction), `UX Review role includes ${instruction}`);

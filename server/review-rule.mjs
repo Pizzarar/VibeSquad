@@ -13,8 +13,8 @@
 //      "", "  " or null is such a token (r2, rn-919b2d98d937 H1), as is an empty piece of a list ("claude+").
 //   4. No writer at all (omitted / undefined or []: nothing recorded, no label) = the whole chain and no self grant
 //      (nobody is "the same family"). Nothing else means "absent".
-import { roleRungs } from "./headroom-spill.mjs";
-import { DEFAULT_TIER_LADDER, TIER_PROVIDER_CHAINS, familyOfProviderModel, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, modelLineOf, routesOfFamily } from "./provider-registry.mjs";
+import { defaultRankedRungs, roleRungs } from "./headroom-spill.mjs";
+import { DEFAULT_TIER_LADDER, familyOfProviderModel, ROLE_PROVIDER_CHAINS, REVIEW_FAMILY_IDS, canonicalFamily, crossLineProviderOf, familyLabel, familyLines, modelLineOf, routesOfFamily } from "./provider-registry.mjs";
 
 // Writer roles require a linked checkout. Planner also produces reviewable work.
 export const WRITER_ROLES = Object.freeze(new Set(["implement", "work-order", "art-painter"]));
@@ -172,14 +172,11 @@ export function planningDocsReviewText(family) {
   return fam ? `Your planning docs are ${familyLabel(fam)}-written. Spawn Review by role name for those docs.` : "";
 }
 
-function cheapModelOrder(role, chain) {
-  return chain.flatMap(pool => {
-    const [{ model, row } = {}] = roleRungs(pool, "cheap", role, DEFAULT_TIER_LADDER[pool]?.cheap);
-    if (!model) return [];
-    return [row?.label ? `${familyLabel(row.family)} ${row.label}` : model];
-  }).join(", then ");
+function cheapModelOrder(role) {
+  return defaultRankedRungs(role, "cheap").map(({ model, row }) =>
+    row?.label ? `${familyLabel(row.family)} ${row.label}` : model).join(", then ");
 }
 
-export const MECHANICAL_MODEL_ORDER = cheapModelOrder("implement", TIER_PROVIDER_CHAINS.cheap);
-export const PRE_CHECK_ROUTING_TEXT = `Cheap cross-family checker. The Pre-check model order is ${cheapModelOrder("pre-check", ROLE_PROVIDER_CHAINS["pre-check"])}. Use a checker from a different model family than the writer.`;
+export const MECHANICAL_MODEL_ORDER = cheapModelOrder("implement");
+export const PRE_CHECK_ROUTING_TEXT = `Cheap cross-family checker. The Pre-check model order is ${cheapModelOrder("pre-check")}. Use a checker from a different model family than the writer.`;
 export const CHEAP_REASONING_TEXT = `Escalation only. Use when cheap-tier output (${MECHANICAL_MODEL_ORDER}) passes procedural checks but fails on reasoning, trade-off judgment or long-horizon synthesis. Also for architectural "which variant ships and why" calls, genuine plan → act → verify loops, and second opinions on an audit the lead doubts. Use after a cheap-tier pass. Route routine inventory, summaries, and high-frequency steps to the cheap tier. Never a merge gate.`;

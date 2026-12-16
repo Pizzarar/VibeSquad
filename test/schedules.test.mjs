@@ -378,16 +378,16 @@ test("audits seed with Claude disabled and re-resolve the mid-tier route on each
   const store = createSchedulesStore({ home, backend, providerOptions: { disabledProviders } });
   const [id] = store.seedAuditSchedules(auditTeams, rootDir);
   const seeded = store.get(id).target.config;
-  assert.equal(seeded.provider, "codex");
-  assert.equal(seeded.model, DEFAULT_TIER_LADDER.codex.mid.model);
+  assert.equal(seeded.provider, "antigravity-cli");
+  assert.equal(seeded.model, DEFAULT_TIER_LADDER["antigravity-cli"].mid.model);
 
   await store.runOnce(id);
-  assert.equal(backend.calls[0][1].config.provider, "codex");
-  disabledProviders.push("codex");
+  assert.equal(backend.calls[0][1].config.provider, "antigravity-cli");
+  disabledProviders.push("antigravity-cli");
   await store.runOnce(id);
   const fallback = backend.calls[1][1].config;
   assert.equal(fallback.provider, ROUTE_POOLS[OPENCODE_GO_POOL].runner);
-  assert.equal(fallback.model, "opencode-go/minimax-m3");
+  assert.equal(fallback.model, "opencode-go/kimi-k3.1-pro");
   assert.equal(path.resolve(fallback.cwd), path.resolve(repoDir));
 });
 

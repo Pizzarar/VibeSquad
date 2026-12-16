@@ -254,7 +254,7 @@ test(
     const usageProviders = freshClaude(99);
     const codex = resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders: ["antigravity-cli"], usageProviders });
     assert.equal(codex.profileName, "Lead - Codex");
-    assert.equal(codex.spawnCfg.model, "gpt-6.2-sol");
+    assert.equal(codex.spawnCfg.model, "gpt-6.3-astra");
     assert.equal(codex.spawnCfg.thinkingOptionId, "high");
     assert.throws(() => resolveLeadProfile(oldClaudeLead(), profilesPath, {
       ...noDisk, cappedProviders: ["antigravity-cli", "codex"], usageProviders,
@@ -262,7 +262,7 @@ test(
 
     // Role-name lead: a `vs cap` on Gemini wins over a fresh Gemini quota row that says 10% (caps are read first).
     const role = resolveLeadProfile(oldClaudeLead("lead"), profilesPath, { ...noDisk, cappedProviders: ["antigravity-cli"], usageProviders: [{ id: "antigravity-cli", usedPct: 10 }] });
-    assert.equal(role.spawnCfg.provider, "claude");
+    assert.equal(role.spawnCfg.provider, "codex");
     assert.equal(role.failover?.to, "lead");
     assert.match(role.failover.reason, /^antigravity-cli status is exhausted$/);
   }),

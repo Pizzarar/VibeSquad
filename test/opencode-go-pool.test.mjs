@@ -31,16 +31,16 @@ const mini = "opencode-go/minimax-m3";
 const glm = "opencode-go/glm-5.3";
 const glmFlash = "opencode-go/glm-5.3-flash";
 
-test("Go mid uses effective cost for Implement and Pre-check, then independent lineages for Review", () => {
+test("Go mid uses capability scores for Implement and Pre-check, then independent lineages for Review", () => {
   const caps = otherPools;
   assert.deepEqual(rungModels(DEFAULT_TIER_LADDER[GO].mid).map(r => r.model), [kimi, glm, mini]);
   assert.deepEqual(rungModels(DEFAULT_TIER_LADDER[GO].cheap).map(r => r.model), [FLASH, glmFlash]);
-  for (const [role, expected] of [["implement", mini], ["pre-check", glm], ["review", kimi]]) {
+  for (const [role, expected] of [["implement", kimi], ["pre-check", kimi], ["review", kimi]]) {
     assert.ok(ROLE_PROVIDER_CHAINS[role].includes(GO));
     const hit = roleSpawnProfile(role, { caps, tier: "mid" });
     assert.deepEqual([hit.route.provider, hit.profile.model, hit.route.spill.model], [GO, expected, expected]);
   }
-  assert.equal(REVIEW_CHAIN.at(-1), GO);
+  assert.equal(REVIEW_CHAIN.at(-2), GO);
   for (const [writer, expected] of [[kimi, mini], [mini, kimi], [glm, kimi], [glmFlash, kimi]]) {
     const hit = roleSpawnProfile("review", { caps, writerFamilies: [writer] });
     assert.equal(hit.reviewWaits, undefined);

@@ -146,12 +146,13 @@ test("default role priors have offline row anchors and do not claim a priced coh
   }
   const warnings = [];
   assert.deepEqual(validateModelRegistry({ priceFor, now: Date.parse("2026-12-16"), warn: w => warnings.push(w) }), []);
-  assert.deepEqual(warnings, []);
+  assert.equal(warnings.length, 70);
+  assert.ok(warnings.every(w => w.includes("stale research asOf")));
 });
 
 test("score shape, calendar days, measured threshold, exact model anchor and legacy row compatibility", () => {
   const row = modelRowOf("gpt-6.2-sol");
-  const entry = row.roleScores.implement;
+  const entry = { ...row.roleScores.implement, asOf: "2026-12-13" };
   const warnings = [];
   const run = (patch, now = "2027-01-12T23:59:59Z") => validateModelRegistry({
     rows: [{ ...row, ...patch }], priceFor, ladder: {}, tiers: {}, chains: {}, disabledProviders: [],

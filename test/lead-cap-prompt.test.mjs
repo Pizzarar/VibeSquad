@@ -126,7 +126,7 @@ test(
     vsCap(capFile, "antigravity-cli");
     const codex = resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile });
     const { provider, model, thinkingOptionId } = codex.spawnCfg;
-    assert.deepEqual([codex.profileName, provider, model, thinkingOptionId], ["Lead - Codex", "codex", "gpt-6.2-sol", "high"]);
+    assert.deepEqual([codex.profileName, provider, model, thinkingOptionId], ["Lead - Codex", "codex", "gpt-6.3-astra", "high"]);
     assert.deepEqual(codex.failover, { from: "Lead - Sonnet", to: "Lead - Codex", reason: "claude status is exhausted" });
 
     vsCap(capFile, "codex");
