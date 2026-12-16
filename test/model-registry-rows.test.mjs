@@ -45,7 +45,11 @@ test("trial and off rows retain their catalog policies", () => {
   assert.equal(modelRowOf("opencode-go/kimi-k3").replacedBy, "opencode-go/kimi-k3.1-pro");
   assert.equal(modelRowOf("opencode-go/qwen3.8-max").status, "off");
   assert.equal(modelRows().find(({ id }) => id === "opencode-go/qwen4-max").status, "watch");
-  assert.equal(modelRowOf("gpt-5.6-luna").retireDate, "2026-12-23");
+  const luna = modelRowOf("gpt-5.6-luna");
+  assert.equal(luna.status, "off");
+  assert.equal(luna.retireDate, "2026-12-23");
+  assert.deepEqual(luna.bestRoles, []);
+  assert.equal(CODEX_LISTED_FALLBACK.includes(luna.id), false);
   assert.equal(modelRowOf("gpt-6.2-astra").status, "off");
   assert.equal(CODEX_LISTED_FALLBACK.includes("gpt-6.2-astra"), false);
   for (const id of ["gemini-4-argon", "opencode-go/gemini-4-argon"]) {
@@ -71,7 +75,7 @@ test("model-ids.mjs constants read the registry with promoted values", () => {
       QWEN_MID_MODEL: "qwen/qwen3-coder-plus", QWEN_LOCAL_MODEL: "ollama/qwen3-coder:30b", LLAMA_MID_MODEL: "meta-llama/llama-4-maverick", LLAMA_LOCAL_MODEL: "ollama/llama3.3:70b",
     },
   );
-  assert.deepEqual({ ...ids.RETIRED_MODEL_IDS }, { "claude-fable-5-1": "claude-fable-5-2", "gemini-4-argon": "gemini-4-neon", "opencode-go/kimi-k3": "opencode-go/kimi-k3.1-pro" });
+  assert.deepEqual({ ...ids.RETIRED_MODEL_IDS }, { "claude-fable-5-1": "claude-fable-5-2", "gpt-5.6-luna": "gpt-6.2-sol", "gemini-4-argon": "gemini-4-neon", "opencode-go/kimi-k3": "opencode-go/kimi-k3.1-pro" });
   assert.deepEqual([...ids.RETIRED_FLASH_MODEL_IDS], ["gemini-3.8-flash", "gemini-3.8-flash-low", "gemini-3.8-flash-medium", "gemini-3.8-flash-high"]);
   assert.deepEqual([ids.AGY_CLAUDE_FAMILY, ids.OPENCODE_QWEN_POOL, ids.OPENCODE_LLAMA_POOL, ids.OPENCODE_GO_POOL, ids.OPENCODE_GO_PREFIX], ["agy-claude", "opencode-qwen", "opencode-llama", "opencode-go", "opencode-go/"]);
 });

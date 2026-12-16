@@ -372,7 +372,7 @@ const providerEntries = {
       { id: "gpt-6-astra", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
       { id: "gpt-6-sol", family: "codex", pool: "codex", priceRef: "plan", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed; no price found" },
       { id: "gpt-6-luna", family: "codex", pool: "codex", priceRef: "gpt-6-luna", status: "off", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213B: low Terminal-Bench scores" },
-      { id: "gpt-5.6-luna", family: "codex", pool: "codex", priceRef: "gpt-5.6-luna", status: "trial", retireDate: "2026-12-23", bestRoles: [], source: "MODEL_RESEARCH_1213: single secondary source reports GPT-5.6 Sol and Terra retire in ChatGPT Work and Codex on 2026-12-23; Luna is excluded, re-check before 2026-12-23" },
+      { id: "gpt-5.6-luna", family: "codex", pool: "codex", priceRef: "gpt-5.6-luna", status: "off", retireDate: "2026-12-23", replacedBy: "gpt-6.2-sol", bestRoles: [], source: "Owner Decision Desk ny-d4613eb09400016af5e0: swap to GPT-6.2 Sol. MODEL_RESEARCH_1213 used 2026-12-23 as a re-check date for Luna." },
     ],
     modes: [["default", "Default", ""]],
   },
