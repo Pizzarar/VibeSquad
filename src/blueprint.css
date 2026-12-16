@@ -110,8 +110,8 @@ html:root .bp-root button.bp-controls { border-radius: 999px; }
 }
 .bp-stage:active { cursor: grabbing; }
 .bp-map { position: absolute; inset: 0 auto auto 0; transform-origin: top left; user-select: none; }
-.bp-edges { position: absolute; inset: 0; pointer-events: none; }
-.bp-edge-target { cursor: pointer; color: var(--bp-muted); opacity: 0.28; }
+.bp-edges { position: absolute; inset: 0; pointer-events: none; z-index: 0; }
+.bp-edge-target { cursor: pointer; color: var(--bp-muted); opacity: 0.16; }
 .bp-edge-target[data-state="dim"] { opacity: 0.08; }
 .bp-edge-target:is([data-state="active"], :focus-visible) { color: var(--bp-active); opacity: 1; }
 .bp-edge { fill: none; stroke: currentColor; stroke-width: 1.5; }
@@ -119,6 +119,7 @@ html:root .bp-root button.bp-controls { border-radius: 999px; }
 .bp-edges marker path { fill: context-stroke; }
 .bp-layer {
   position: absolute;
+  z-index: 1;
   top: 24px;
   font-weight: 600;
   padding: 3px 8px;
@@ -130,6 +131,7 @@ html:root .bp-root button.bp-controls { border-radius: 999px; }
 
 html:root .bp-root .bp-node {
   position: absolute;
+  z-index: 1;
   display: flex;
   flex-direction: column;
   justify-content: center;

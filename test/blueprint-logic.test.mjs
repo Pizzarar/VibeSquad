@@ -60,7 +60,7 @@ test("Blueprint camera clamps zoom and pan, fits the graph, and preserves the zo
   const view = { x: -100, y: -120, scale: 1 };
   assert.deepEqual(zoomViewport(view, 2, anchor, stage, graph), { x: -520, y: -480, scale: 2 });
   assert.equal(zoomViewport(view, 100, anchor, stage, graph).scale, 2.5);
-  assert.equal(zoomViewport(view, 0.01, anchor, stage, graph).scale, 0.15);
+  assert.equal(zoomViewport(view, 0.01, anchor, stage, graph).scale, 0.05);
 });
 
 test("Blueprint URLs keep workspace parameters and hashes while replacing other stations", () => {
@@ -101,4 +101,9 @@ test("Blueprint wraps 1,000 nodes into a bounded grid at readable initial zoom",
   assert.ok(columns.size > 10);
   assert.ok(layout.width / layout.height > 0.5 && layout.width / layout.height < 2);
   assert.deepEqual(fitViewport(stage, layout, 1), { x: 0, y: 0, scale: 1 });
+  const fitted = fitViewport(stage, layout);
+  assert.ok(fitted.scale < 0.15);
+  assert.ok(fitted.x >= 0 && fitted.y >= 0);
+  assert.ok(fitted.x + layout.width * fitted.scale <= stage.width);
+  assert.ok(fitted.y + layout.height * fitted.scale <= stage.height);
 });

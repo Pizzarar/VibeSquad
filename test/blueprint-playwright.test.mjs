@@ -164,7 +164,16 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, and
     }
     await inspector.getByRole("button", { name: "Home", exact: true }).click();
     await inspector.getByRole("heading", { name: "Controls (2)" }).waitFor();
-    await inspector.getByRole("button", { name: "Settings" }).waitFor();
+    const rolledUpIssues = inspector.getByRole("region", { name: "Issues" });
+    const controls = inspector.getByRole("region", { name: "Controls (2)" });
+    await rolledUpIssues.getByRole("button", { name: "Settings" }).waitFor();
+    for (const detail of ["Unwired", "No working handler", "src/Home.tsx:14"]) {
+      await rolledUpIssues.getByText(detail, { exact: true }).waitFor();
+    }
+    await inspector.getByText("1 control with issues", { exact: true }).waitFor();
+    const firstControl = controls.getByRole("listitem").first();
+    await firstControl.getByRole("button", { name: "Settings" }).waitFor();
+    await firstControl.getByText("src/Home.tsx:14", { exact: true }).waitFor();
     await inspector.getByRole("button", { name: "Game State", exact: true }).click();
     await inspector.getByRole("heading", { name: "Game State" }).waitFor();
     const assertCentered = async (target) => {
@@ -183,8 +192,12 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, and
     await inspector.waitFor({ state: "hidden" });
     assert.equal(await root.locator(".bp-node").count(), 1);
     assert.match(await node("Home").textContent(), /1 Unwired/);
-    await root.getByRole("button", { name: "Show controls" }).click();
+    await node("Home").click();
+    await rolledUpIssues.getByRole("button", { name: "Settings" }).click();
+    await inspector.getByRole("heading", { name: "Settings" }).waitFor();
+    assert.equal(await root.getByRole("button", { name: "Unwired 1" }).getAttribute("aria-pressed"), "true");
     assert.equal(await node("Settings").count(), 1);
+    assert.equal(await root.locator(".bp-node").count(), 1);
     await filterBy("All 6");
     assert.equal(await root.locator(".bp-node").count(), 6);
     assert.equal(await root.locator(".bp-edge[marker-end]").count(), 2);
@@ -288,6 +301,45 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, and
     }));
     assert.ok(dimensions.width / dimensions.height > 0.5 && dimensions.width / dimensions.height < 2);
     assert.ok(dimensions.labelSize >= 12);
+    await stage.focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await node("Screen 00").evaluate((el) => el === document.activeElement), true);
+
+    const longEdge = root.getByRole("button", { name: "nav: Screen 00 to Screen 95" });
+    const edgeClick = await longEdge.locator("path").first().evaluate((path) => {
+      const stage = path.closest(".bp-stage").getBoundingClientRect();
+      const length = path.getTotalLength();
+      const pointAt = (fraction) => path.getPointAtLength(length * fraction).matrixTransform(path.getScreenCTM());
+      const contains = ({ x, y }) => x > stage.left && x < stage.right && y > stage.top && y < stage.bottom;
+      if (contains(pointAt(0.5))) throw new Error("Expected the long edge midpoint outside the canvas");
+      for (let step = 1; step < 100; step++) {
+        const { x, y } = pointAt(step / 100);
+        if (contains({ x, y }) && document.elementFromPoint(x, y)?.closest(".bp-edge-target") === path.parentElement) {
+          return { x, y };
+        }
+      }
+      throw new Error("Expected a clickable portion of the long edge inside the canvas");
+    });
+    await page.mouse.click(edgeClick.x, edgeClick.y);
+    await inspector.getByRole("heading", { name: "Connection" }).waitFor();
+    assert.equal(await longEdge.getAttribute("aria-pressed"), "true");
+    await closeInspector.click();
+
+    const stageBox = await stage.boundingBox();
+    await page.mouse.move(stageBox.x + stageBox.width / 2, stageBox.y + stageBox.height / 2);
+    await page.mouse.wheel(240, 0);
+    await page.waitForFunction(() => {
+      const stage = document.querySelector(".bp-stage").getBoundingClientRect();
+      const card = document.querySelector(".bp-node").getBoundingClientRect();
+      return card.left < stage.left && card.right > stage.left + 10;
+    });
+    const clippedCard = await node("Screen 00").boundingBox();
+    await page.mouse.click(stageBox.x + 10, clippedCard.y + clippedCard.height / 2);
+    await inspector.getByRole("heading", { name: "Screen 00" }).waitFor();
+    assert.equal(await node("Screen 00").getAttribute("aria-pressed"), "true");
+    await page.goto(workspace + "&bp=" + project.id);
+    await node("Screen 00").waitFor();
+
     const box = await stage.boundingBox();
     await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
     await page.mouse.wheel(240, 300);
@@ -303,7 +355,11 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, and
     await root.getByRole("button", { name: "Zoom out" }).click();
     assert.equal(await zoom.textContent(), "92%");
     await root.getByRole("button", { name: "Fit", exact: true }).click();
-    assert.ok(parseInt(await zoom.textContent(), 10) >= 15);
+    const fitted = await map.boundingBox();
+    const viewport = await stage.boundingBox();
+    assert.ok(fitted.x >= viewport.x && fitted.y >= viewport.y);
+    assert.ok(fitted.x + fitted.width <= viewport.x + viewport.width);
+    assert.ok(fitted.y + fitted.height <= viewport.y + viewport.height);
     await page.goto(workspace + "&bp=" + project.id);
     await node("Screen 00").click();
     await inspector.getByRole("button", { name: "Screen 95" }).click();

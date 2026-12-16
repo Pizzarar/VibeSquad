@@ -140,6 +140,7 @@ const COLUMN_GAP = 86;
 const ROW_GAP = 30;
 const PADDING = 36;
 const GROUP_TOP = 94;
+const MIN_ZOOM = 0.05;
 const compare = (a: string, b: string) => a < b ? -1 : Number(a > b);
 
 export function layoutBlueprint(nodes: readonly BlueprintNode[]) {
@@ -173,7 +174,7 @@ export function layoutBlueprint(nodes: readonly BlueprintNode[]) {
 export function edgePath(from: Placement, to: Placement, ordinal = 0) {
   const offset = (ordinal % 13) - 6;
   const sy = from.y + from.height / 2 + offset * 3;
-  const ty = to.y + to.height / 2 - offset * 3;
+  const ty = to.y + to.height / 2 + offset * 3;
   const direction = to.x < from.x ? -1 : 1;
   const sx = direction === 1 ? from.x + from.width : from.x;
   const tx = to.x === from.x || direction === -1 ? to.x + to.width + 3 : to.x - 3;
@@ -187,7 +188,7 @@ export function edgePath(from: Placement, to: Placement, ordinal = 0) {
   }
   if (Math.abs(from.x - to.x) > CARD.width + COLUMN_GAP) {
     // Cross intermediate columns in the row gap, below the group headers.
-    const corridor = Math.min(from.y, to.y) - 15 + offset;
+    const corridor = Math.min(from.y, to.y) - 15 + offset * 2;
     return `M ${sx} ${sy} Q ${bend} ${sy}, ${bend} ${sy - 8} V ${corridor + 8} Q ${bend} ${corridor}, ${bend + direction * 8} ${corridor} H ${approach - direction * 8} Q ${approach} ${corridor}, ${approach} ${corridor + 8} V ${ty - 8} Q ${approach} ${ty}, ${tx} ${ty}`;
   }
   return `M ${sx} ${sy} C ${bend} ${sy}, ${approach} ${ty}, ${tx} ${ty}`;
@@ -217,7 +218,7 @@ export function clampViewport(view: Viewport, stage: Size, graph: Size): Viewpor
 }
 
 export function zoomViewport(view: Viewport, factor: number, anchor: Point, stage: Size, graph: Size) {
-  const minimum = 0.15;
+  const minimum = Math.min(MIN_ZOOM, fitViewport(stage, graph).scale);
   const scale = clamp(view.scale * factor, minimum, 2.5);
   const ratio = scale / view.scale;
   return clampViewport({
