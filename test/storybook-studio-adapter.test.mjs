@@ -1,3 +1,4 @@
+import { Lexer } from "yaml";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs/promises";
@@ -198,7 +199,9 @@ test("Studio retains readable siblings of an unreadable directory", {
     const index = await ADAPTERS.studio.load(options);
     assert.ok(index.errors.some(({ rule, location, message }) =>
       rule === "NAR010" && location.file === "studio/narrative/quests" && /EACCES/.test(message)));
-    assert.ok(index.symbols["dlg.arrival"]);
+    assert.ok(index.records.some(({ id }) => id === "dlg.arrival"));
+    assert.equal(index.truncated, true);
+    assert.equal(index.edges.length, 0);
   } finally {
     await fs.chmod(unreadable, 0o700);
   }
@@ -255,7 +258,7 @@ async function measureLoad(t, options) {
     longestTick = Math.max(longestTick, performance.now() - last);
     const cache = await fs.stat(path.join(options.home, "cache", options.squad, "story-index.json"));
     t.diagnostic(`load ${Math.round(performance.now() - start)} ms, max 1 ms timer gap ${Math.round(longestTick)} ms, cache ${cache.size} bytes`);
-    assert.ok(cache.size <= 16 * 1024 * 1024);
+    assert.ok(cache.size <= 64 * 1024 * 1024);
     return index;
   } finally {
     clearInterval(timer);
@@ -272,11 +275,14 @@ test("Studio checks a maximum-width mapping and rejects duplicate keys before co
   await write("wider", "extra: {" + mapping(2049) + "}");
   await write("duplicate", "extra: {" + mapping(2047) + ',"key0": 1}');
   await write("deep", "extra: " + "[".repeat(40) + "0" + "]".repeat(40));
-  await write("tokens", "extra: [" + Array(9000).fill("0").join(", ") + "]");
+  await write("tokens", "extra: [" + Array(70_000).fill("0").join(", ") + "]");
   await write("anchor", "extra: &sample { key: 1 }\ncopy: *sample");
   const index = await measureLoad(t, options);
-  assert.ok(index.symbols["npc.wide"], JSON.stringify(index.errors));
-  assert.equal(Object.keys(index.symbols["npc.wide"].data.extra).length, 2048);
+  const wide = index.records.find(({ id }) => id === "npc.wide");
+  assert.ok(wide?.valid, JSON.stringify(index.errors));
+  assert.equal(Object.keys(wide.data.extra).length, 2048);
+  assert.equal(index.truncated, true);
+  assert.equal(index.edges.length, 0);
   for (const [id, message] of [
     ["wider", "mapping key limit"], ["duplicate", 'Duplicate YAML key "key0"'],
     ["deep", "nesting limit"], ["tokens", "file token limit"], ["anchor", "aliases are not supported"],
@@ -290,14 +296,19 @@ test("Studio checks a maximum-width mapping and rejects duplicate keys before co
 test("Studio limits aggregate token work across individually valid files", async (t) => {
   const options = await checkout(t);
   const folder = path.join(options.repo, "studio", "entities", "npc");
-  const sequence = Array(4000).fill("0").join(", ");
-  for (let i = 0; i < 20; i++) {
+  const sequence = Array(30_000).fill("0").join(", ");
+  for (let i = 0; i < 50; i++) {
     await fs.writeFile(path.join(folder, "batch" + i + ".yaml"),
       "schemaVersion: 1\nid: npc.batch" + i + "\ntype: npc\nname: Probe\nvalues: [" + sequence + "]\n");
   }
   const index = await measureLoad(t, options);
   assert.ok(index.errors.some(({ message }) => /token budget exceeded/.test(message)));
-  assert.ok(index.symbols["npc.batch0"]);
+  assert.ok(index.records.some(({ id }) => id === "npc.batch0"));
+  assert.ok(index.records.some(({ kind }) => kind === "studio"));
+  assert.ok(index.records.some(({ kind }) => kind === "entity-type"));
+  assert.ok(index.records.some(({ kind }) => kind === "flags"));
+  assert.equal(index.truncated, true);
+  assert.ok(!index.errors.some(({ rule }) => rule === "NAR004"));
 });
 
 test("Studio caps the graph and the number of reported errors", async (t) => {
@@ -309,8 +320,8 @@ test("Studio caps the graph and the number of reported errors", async (t) => {
       Array(750).fill("quest.light_beacon").join(", ") + "] }\n");
   }
   const full = await measureLoad(t, options);
-  assert.ok(full.errors.some(({ message }) => /graph limit exceeded/.test(message)));
-  assert.equal(full.edges.length, 0);
+  assert.ok(full.edges.length > 12_000);
+  assert.equal(full.truncated, false);
   assert.ok(full.records.some(({ id }) => id === "quest.links16"));
 
   const diagnostics = { ...options, studioDir: "diagnostics" };
@@ -321,7 +332,7 @@ test("Studio caps the graph and the number of reported errors", async (t) => {
     Array(600).fill("quest.missing").join(", ") + "] }\n");
   const limited = await measureLoad(t, diagnostics);
   assert.equal(limited.edges.length, 600);
-  assert.equal(limited.errors.length, 256);
+  assert.equal(limited.errors.length, 255);
   assert.match(limited.errors.at(-1).message, /diagnostic limit reached/);
 
   await fs.writeFile(path.join(folder, "links.yaml"),
@@ -337,12 +348,13 @@ test("Studio caps the graph and the number of reported errors", async (t) => {
   await fs.writeFile(path.join(folder, "target.yaml"),
     "schemaVersion: 1\nid: quest.target\ntitle: Target\nsteps: []\noutcomes: []\n");
   await fs.writeFile(path.join(folder, "links.yaml"),
-    "schemaVersion: 1\nid: quest." + "s".repeat(3000) +
-    "\ntitle: Probe\nsteps: []\noutcomes: []\nrequires: { quests: [" +
-    Array(1500).fill("quest.target").join(", ") + "] }\n");
+    "schemaVersion: 1\nid: quest." + "s".repeat(35_000) +
+    "\ntitle: Probe\nsteps: []\noutcomes: []\nrequires: { quests: [quest.missing, " +
+    Array(1600).fill("quest.target").join(", ") + "] }\n");
   const largeMetadata = await measureLoad(t, diagnostics);
   assert.ok(largeMetadata.errors.some(({ message }) => /graph limit exceeded/.test(message)));
   assert.equal(largeMetadata.edges.length, 0);
+  assert.ok(!largeMetadata.errors.some(({ rule }) => rule === "NAR004"));
 });
 
 test("Studio keeps cache size bounded near the source and parsed byte budgets", async (t) => {
@@ -365,4 +377,62 @@ test("Studio keeps cache size bounded near the source and parsed byte budgets", 
   }
   const expanded = await measureLoad(t, options);
   assert.ok(expanded.errors.some(({ message }) => /Parsed Studio YAML total exceeds/.test(message)));
+});
+
+test("Studio loads 250 linked dialogues of 20 nodes with no errors", async (t) => {
+  const options = { ...await checkout(t), studioDir: "scale" };
+  const folder = path.join(options.repo, options.studioDir);
+  const dialogues = path.join(folder, "narrative/dialogue");
+  const flags = path.join(folder, "narrative/flags");
+  await fs.mkdir(dialogues, { recursive: true });
+  await fs.mkdir(flags, { recursive: true });
+  await fs.writeFile(path.join(folder, "studio.yaml"), "schemaVersion: 1\ngodotRoot: ..\npacks: [narrative]\n");
+  await fs.writeFile(path.join(flags, "world.yaml"), "schemaVersion: 1\nnamespace: world\nflags:\n  heard: { type: bool, default: false }\n");
+  let sourceBytes = 0;
+  let tokens = 0;
+  for (let i = 0; i < 250; i++) {
+    const lines = ["schemaVersion: 1", "id: dlg.tree" + i, "start: n0", "nodes:"];
+    for (let j = 0; j < 20; j++) {
+      lines.push("  n" + j + ":", "    text: The scout describes the path through the old forest.",
+        "    choices:", "      - text: Follow the path", "        to: n" + ((j + 1) % 20),
+        "        requires: { flags: { world.heard: false } }",
+        "      - text: Talk to the next scout", "        to: dlg.tree" + ((i + 1) % 250) + "#n0",
+        "        sets: { world.heard: true }");
+    }
+    const source = lines.join("\n") + "\n";
+    sourceBytes += Buffer.byteLength(source);
+    for (const _token of new Lexer().lex(source)) tokens++;
+    await fs.writeFile(path.join(dialogues, "tree" + i + ".yaml"), source);
+  }
+  const index = await measureLoad(t, options);
+  t.diagnostic(`scale ${sourceBytes} dialogue bytes, ${tokens} tokens, ${index.declarations.length} declarations, ${index.edges.length} edges`);
+  assert.deepEqual(index.errors, []);
+  assert.equal(index.truncated, false);
+  assert.equal(index.declarations.length, 5251);
+  assert.equal(index.edges.length, 20_250);
+  assert.ok(index.edges.every(({ status }) => status === "resolved"));
+});
+
+test("Studio reports oversized paths and a missing config alongside a reserved truncation notice", async (t) => {
+  const options = { ...await checkout(t), studioDir: "partial" };
+  const folder = path.join(options.repo, options.studioDir);
+  const longPath = ["x".repeat(200), "y".repeat(200), "z".repeat(110)].join("/");
+  await fs.mkdir(path.join(folder, longPath), { recursive: true });
+  await fs.mkdir(path.join(folder, "entities/npc"), { recursive: true });
+  await fs.mkdir(path.join(folder, "schemas/entity-types"), { recursive: true });
+  await fs.writeFile(path.join(folder, "schemas/entity-types/npc.yaml"),
+    "schemaVersion: 1\ntype: npc\nschema: { properties: { age: { type: integer } } }\n");
+  await fs.writeFile(path.join(folder, "entities/npc/invalid.yaml"),
+    "schemaVersion: 1\nid: npc.invalid\ntype: npc\nname: Invalid\nage: wrong\n");
+  for (let i = 0; i < 260; i++) {
+    await fs.writeFile(path.join(folder, "entities/npc", "bad" + i + ".yaml"), "schemaVersion: 99\n");
+  }
+  const index = await ADAPTERS.studio.load(options);
+  assert.ok(index.truncated);
+  assert.match(index.errors[0].message, /Studio index truncated/);
+  assert.ok(index.errors.some(({ location }) => location.file === "partial/" + longPath));
+  assert.ok(index.errors.some(({ message }) => /Missing studio.yaml/.test(message)));
+  assert.ok(index.errors.some(({ message }) => /diagnostic limit reached/.test(message)));
+  assert.ok(index.records.some(({ id, valid }) => id === "npc.invalid" && !valid));
+  assert.equal(index.edges.length, 0);
 });

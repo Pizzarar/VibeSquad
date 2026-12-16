@@ -3,6 +3,7 @@ import fs from "node:fs/promises";
 import { constants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { setImmediate as yieldToIO } from "node:timers/promises";
 import Ajv from "ajv";
 import { Composer, Lexer, Parser, isAlias, isMap, visit } from "yaml";
 import { listRepoWorktrees } from "../../team-worktrees.mjs";
@@ -11,16 +12,19 @@ const MAX_FILE_BYTES = 256 * 1024;
 const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
 const MAX_ENTRIES = 2048;
 const MAX_PATH_BYTES = 512;
-const MAX_FILE_TOKENS = 16_384;
-const MAX_TOTAL_TOKENS = 160_000;
+// Sample-style Studio files use about 0.32 lexer tokens per source byte.
+const MAX_FILE_TOKENS = MAX_FILE_BYTES / 2;
+const MAX_TOTAL_TOKENS = MAX_TOTAL_BYTES / 2;
+const PARSE_BATCH = 4096;
 const MAX_YAML_DEPTH = 32;
 const MAX_MAP_KEYS = 2048;
 const MAX_KEY_BYTES = 256;
 const MAX_ERRORS = 256;
 const MAX_ERROR_BYTES = 256 * 1024;
-const MAX_GRAPH_ITEMS = 12_000;
-const MAX_GRAPH_BYTES = 4 * 1024 * 1024;
-const MAX_CACHE_BYTES = 16 * 1024 * 1024;
+const MAX_GRAPH_ITEMS = 160_000;
+const MAX_GRAPH_BYTES = 48 * 1024 * 1024;
+const MAX_CACHE_BYTES = 64 * 1024 * 1024;
+const CACHE_BATCH_BYTES = 64 * 1024;
 const MAX_SCHEMA_NODES = 128;
 const MAX_SCHEMA_LIST = 32;
 const PROJECT_SCHEMA_KEYWORDS = new Set([
@@ -36,10 +40,10 @@ const schemaDir = new URL("../studio-schemas/", import.meta.url);
 const layouts = [
   [/^studio\.ya?ml$/, "studio"],
   [/^schemas\/entity-types\/[^/]+\.ya?ml$/, "entity-type"],
+  [/^narrative\/flags\/[^/]+\.ya?ml$/, "flags"],
   [/^entities\/[^/]+\/[^/]+\.ya?ml$/, "entity"],
   [/^narrative\/quests\/[^/]+\.ya?ml$/, "quest"],
   [/^narrative\/dialogue\/[^/]+\.ya?ml$/, "dialogue"],
-  [/^narrative\/flags\/[^/]+\.ya?ml$/, "flags"],
   [/^findings\/dismissed\/[a-f0-9]{40}\.ya?ml$/, "dismissal"],
 ];
 
@@ -55,16 +59,25 @@ function jsonBytes(value) {
   return Buffer.byteLength(JSON.stringify(value));
 }
 
+class LoadLimit extends Error {}
+
 function errorBuffer(folder) {
   const items = [];
   let bytes = 0;
   let limited = false;
+  let reason;
   return {
     items,
+    get truncated() { return reason !== undefined; },
+    markTruncated(message) { reason ??= message; },
+    truncation() {
+      return loadError("NAR010", { kind: "studio", id: folder }, { file: folder, pointer: "" },
+        "Studio index truncated: " + reason + ". Reference checks skipped; project schema validation may be incomplete.");
+    },
     push(error) {
       if (limited) return;
       const next = jsonBytes(error);
-      if (items.length === MAX_ERRORS - 1 || bytes + next > MAX_ERROR_BYTES - 4096) {
+      if (items.length === MAX_ERRORS - 2 || bytes + next > MAX_ERROR_BYTES - 4096) {
         limited = true;
         items.push(loadError("NAR010", { kind: "studio", id: folder }, { file: folder, pointer: "" },
           "Studio diagnostic limit reached; additional errors omitted"));
@@ -121,13 +134,15 @@ async function inventory(root, folder, errors) {
       const directory = await fs.opendir(path.join(root, prefix));
       for await (const child of directory) {
         if (++count > MAX_ENTRIES) {
-          if (!limited) fileError(errors, folder, "Studio entry count exceeds " + MAX_ENTRIES);
+          errors.markTruncated("Studio entry count exceeds " + MAX_ENTRIES);
           limited = true;
           break;
         }
         const name = prefix + child.name;
         if (Buffer.byteLength(folder + "/" + name) > MAX_PATH_BYTES) {
-          fileError(errors, folder, "Studio path exceeds " + MAX_PATH_BYTES + " bytes");
+          const file = folder + "/" + name;
+          errors.markTruncated("Studio path exceeds " + MAX_PATH_BYTES + " bytes");
+          fileError(errors, file, "Studio path exceeds " + MAX_PATH_BYTES + " bytes");
         } else if (child.isSymbolicLink()) {
           fileError(errors, folder + "/" + name, "Symbolic links are not supported in Studio");
         } else if (child.isDirectory()) {
@@ -139,12 +154,25 @@ async function inventory(root, folder, errors) {
       }
     } catch (error) {
       if (!prefix && error.code === "ENOENT") return;
+      errors.markTruncated("a Studio directory could not be read");
       fileError(errors, folder + (prefix ? "/" + prefix.slice(0, -1) : ""),
         "Could not read Studio directory (" + (error.code ?? error.message) + ")");
     }
   }
   await scan("");
   return files.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+}
+
+async function studioConfigMissing(root) {
+  for (const name of ["studio.yaml", "studio.yml"]) {
+    try {
+      await fs.lstat(path.join(root, name));
+      return false;
+    } catch (error) {
+      if (error.code !== "ENOENT") return false;
+    }
+  }
+  return true;
 }
 
 async function readYaml(file, budget) {
@@ -154,9 +182,9 @@ async function readYaml(file, budget) {
   try {
     const stat = await handle.stat();
     if (!stat.isFile()) throw new Error("expected a regular YAML file");
-    if (stat.size > MAX_FILE_BYTES) throw new Error("YAML file exceeds " + MAX_FILE_BYTES + " bytes");
+    if (stat.size > MAX_FILE_BYTES) throw new LoadLimit("YAML file exceeds " + MAX_FILE_BYTES + " bytes");
     if (budget.input + stat.size > MAX_TOTAL_BYTES) {
-      throw new Error("Studio YAML total exceeds " + MAX_TOTAL_BYTES + " bytes");
+      throw new LoadLimit("Studio YAML total exceeds " + MAX_TOTAL_BYTES + " bytes");
     }
     const bytes = Buffer.alloc(stat.size + 1);
     let offset = 0;
@@ -166,43 +194,47 @@ async function readYaml(file, budget) {
       offset += bytesRead;
     }
     budget.input += stat.size;
-    if (offset > stat.size) throw new Error("YAML file grew during read");
+    if (offset > stat.size) throw new LoadLimit("YAML file grew during read");
     return bytes.toString("utf8", 0, offset);
   } finally {
     await handle.close();
   }
 }
 
-function* yamlTokens(source, budget) {
+async function parseYaml(source, budget) {
   const parser = new Parser();
-  let count = 0;
-  for (const token of new Lexer().lex(source)) {
-    if (budget.tokens >= MAX_TOTAL_TOKENS) throw new Error("Studio YAML token budget exceeded");
-    budget.tokens++;
-    if (++count > MAX_FILE_TOKENS) throw new Error("YAML file token limit exceeded");
-    yield* parser.next(token);
-    if (parser.stack.length > MAX_YAML_DEPTH) throw new Error("YAML nesting limit exceeded");
-  }
-  yield* parser.end();
-}
-
-function parseYaml(source, budget) {
   const composer = new Composer({ stringKeys: true, uniqueKeys: false, merge: false });
   let doc;
-  for (const next of composer.compose(yamlTokens(source, budget), true, source.length)) {
+  function accept(next) {
     if (doc) throw new Error("Expected one YAML document");
     doc = next;
   }
+
+  let count = 0;
+  for (const token of new Lexer().lex(source)) {
+    if (budget.tokens >= MAX_TOTAL_TOKENS) throw new LoadLimit("Studio YAML token budget exceeded");
+    budget.tokens++;
+    if (++count > MAX_FILE_TOKENS) throw new LoadLimit("YAML file token limit exceeded");
+    for (const cst of parser.next(token)) {
+      for (const next of composer.next(cst)) accept(next);
+    }
+    if (parser.stack.length > MAX_YAML_DEPTH) throw new LoadLimit("YAML nesting limit exceeded");
+    if (count % PARSE_BATCH === 0) await yieldToIO();
+  }
+  for (const cst of parser.end()) {
+    for (const next of composer.next(cst)) accept(next);
+  }
+  for (const next of composer.end(true, source.length)) accept(next);
   if (doc.errors.length) throw new Error(doc.errors[0].message);
   visit(doc, {
     Node(_key, node) {
       if (isAlias(node)) throw new Error("YAML aliases are not supported in Studio");
       if (!isMap(node)) return;
-      if (node.items.length > MAX_MAP_KEYS) throw new Error("YAML mapping key limit exceeded");
+      if (node.items.length > MAX_MAP_KEYS) throw new LoadLimit("YAML mapping key limit exceeded");
       const keys = new Set();
       for (const { key } of node.items) {
         const name = key?.value ?? "";
-        if (Buffer.byteLength(name) > MAX_KEY_BYTES) throw new Error("YAML key byte limit exceeded");
+        if (Buffer.byteLength(name) > MAX_KEY_BYTES) throw new LoadLimit("YAML key byte limit exceeded");
         if (keys.has(name)) throw new Error("Duplicate YAML key " + JSON.stringify(name));
         keys.add(name);
       }
@@ -218,7 +250,7 @@ function projectSchemaIssue(schema) {
   while (stack.length) {
     const [value, pointer] = stack.pop();
     if (++checked > MAX_SCHEMA_NODES) {
-      return { pointer: "/schema", message: "Project schema exceeds " + MAX_SCHEMA_NODES + " schema nodes" };
+      return { limited: true, pointer: "/schema", message: "Project schema exceeds " + MAX_SCHEMA_NODES + " schema nodes" };
     }
     if (Array.isArray(value)) return { pointer, message: "Project schemas require a single schema at this position" };
     if (!value || typeof value !== "object") continue;
@@ -234,7 +266,7 @@ function projectSchemaIssue(schema) {
         stack.push([child, next]);
       } else if (key === "type" || key === "enum" || key === "required") {
         if (Array.isArray(child) && (child.length > MAX_SCHEMA_LIST || child.some(isComposite))) {
-          return { pointer: next, message: "Project schema " + key + " must use at most " + MAX_SCHEMA_LIST + " scalar values" };
+          return { limited: child.length > MAX_SCHEMA_LIST, pointer: next, message: "Project schema " + key + " must use at most " + MAX_SCHEMA_LIST + " scalar values" };
         }
       } else if (key === "const" && isComposite(child)) {
         return { pointer: next, message: "Project schema const must be a scalar value" };
@@ -254,30 +286,37 @@ async function readRecords(root, folder, files, errors) {
   const types = new Map();
   const records = [];
   const budget = { input: 0, parsed: 0, tokens: 0 };
-  for (const { name, regular } of files) {
-    const layout = layouts.find(([pattern]) => pattern.test(name));
-    if (!layout) continue;
-    const kind = layout[1];
+  // Config, types and flag declarations get the budget before bulk narrative records.
+  const scheduled = files.map((file) => ({ ...file, priority: layouts.findIndex(([pattern]) => pattern.test(file.name)) }))
+    .filter(({ priority }) => priority !== -1).sort((a, b) => a.priority - b.priority);
+  for (const { name, regular, priority } of scheduled) {
+    const kind = layouts[priority][1];
     const file = folder + "/" + name;
     const location = { file, pointer: "" };
     let data;
     try {
       if (!regular) throw new Error("expected a regular YAML file");
-      const parsed = parseYaml(await readYaml(path.join(root, name), budget), budget);
+      const parsed = await parseYaml(await readYaml(path.join(root, name), budget), budget);
       const bytes = jsonBytes(parsed);
       if (budget.parsed + bytes > MAX_TOTAL_BYTES) {
-        throw new Error("Parsed Studio YAML total exceeds " + MAX_TOTAL_BYTES + " bytes");
+        throw new LoadLimit("Parsed Studio YAML total exceeds " + MAX_TOTAL_BYTES + " bytes");
       }
       budget.parsed += bytes;
       data = parsed;
     } catch (error) {
+      if (error instanceof LoadLimit || error.code) {
+        errors.markTruncated(error.code ? "could not read " + file + " (" + error.code + ")" : error.message);
+      }
       errors.push(loadError("NAR010", subjectFor(kind, null, file), location,
         error.code ? "could not read YAML (" + error.code + ")" : error.message));
       continue;
     }
     const subject = subjectFor(kind, data, file);
     const issue = kind === "entity-type" ? projectSchemaIssue(data?.schema) : null;
-    if (issue) errors.push(loadError("NAR010", subject, { file, pointer: issue.pointer }, issue.message));
+    if (issue) {
+      if (issue.limited) errors.markTruncated(issue.message);
+      errors.push(loadError("NAR010", subject, { file, pointer: issue.pointer }, issue.message));
+    }
     let valid = !issue && schemaErrors(kinds.get(kind), data, subject, location, errors);
     if (valid && kind === "entity-type") {
       try {
@@ -306,9 +345,7 @@ async function readRecords(root, folder, files, errors) {
   return records;
 }
 
-class GraphLimitError extends Error {}
-
-function makeGraph(records, errors) {
+async function makeGraph(records, errors) {
   const symbols = new Map();
   const flags = new Map();
   const bareFlags = new Map();
@@ -319,7 +356,7 @@ function makeGraph(records, errors) {
   function account(entry, lookupKey = "") {
     bytes += jsonBytes(entry) + jsonBytes(lookupKey) + 16;
     if (edges.length + declarations.length >= MAX_GRAPH_ITEMS || bytes > MAX_GRAPH_BYTES) {
-      throw new GraphLimitError("Studio graph limit exceeded");
+      throw new LoadLimit("Studio graph limit exceeded");
     }
   }
 
@@ -331,11 +368,14 @@ function makeGraph(records, errors) {
     return declaration;
   }
 
+  let batch = 0;
   for (const record of records) {
+    if (++batch % 128 === 0) await yieldToIO();
     if (!record.valid) continue;
     const { kind, id, data } = record;
     if (kind === "flags") {
       for (const [key, flag] of entries(data.flags)) {
+        if (++batch % 128 === 0) await yieldToIO();
         const flagId = data.namespace + "." + key;
         const declaration = declare(record, "flag", flagId, flag, "/flags/" + segment(key));
         if (flags.has(flagId)) continue;
@@ -351,6 +391,7 @@ function makeGraph(records, errors) {
     if (first) symbols.set(id, declaration);
     if (kind !== "dialogue") continue;
     for (const [key, node] of entries(data.nodes)) {
+      if (++batch % 128 === 0) await yieldToIO();
       const nodeId = id + "#" + key;
       const child = declare(record, "dialogue-node", nodeId, node,
         "/nodes/" + segment(key), id, declaration.deleted);
@@ -358,18 +399,18 @@ function makeGraph(records, errors) {
     }
   }
 
-  function add(source, relation, target, ref, pointer, value, message) {
+  function edgeFor(source, relation, target, ref, pointer, value, message) {
     const subject = { kind: source.kind, id: source.id };
     const location = located(source, source.location.pointer + pointer);
     const status = target?.deleted ? "deleted" : target ? "resolved" : "unresolved";
     const edge = { source: subject, relation, ref, target: target ? { kind: target.kind, id: target.id } : null,
       status, location, ...(value === undefined ? {} : { value }) };
-    account(edge);
-    edges.push(edge);
-    if (status === "unresolved") errors.push(loadError("NAR004", subject, location,
-      message ?? (relation.startsWith("flag-") && (bareFlags.get(ref)?.length ?? 0) > 1
+    if (status === "unresolved") {
+      edge.message = message ?? (relation.startsWith("flag-") && (bareFlags.get(ref)?.length ?? 0) > 1
         ? "Ambiguous flag reference " + JSON.stringify(ref)
-        : "Unknown reference " + JSON.stringify(ref))));
+        : "Unknown reference " + JSON.stringify(ref));
+    }
+    return edge;
   }
 
   function link(source, relation, ref, pointer, expected, tree) {
@@ -384,62 +425,82 @@ function makeGraph(records, errors) {
     if (expected && expected !== "entity" && (target?.kind !== expected || target?.recordKind === "entity")) target = null;
     const entityKind = expected === "entity" ? ENTITY_LINK_KINDS.get(relation) : null;
     if (entityKind && target && target.kind !== entityKind) {
-      add(source, relation, null, ref, pointer, undefined,
+      return edgeFor(source, relation, null, ref, pointer, undefined,
         "Expected a " + entityKind + " reference, found " + JSON.stringify(target.kind));
-      return;
     }
-    add(source, relation, target, ref, pointer);
+    return edgeFor(source, relation, target, ref, pointer);
   }
 
-  function flagLinks(source, relation, values, pointer) {
+  function* flagLinks(source, relation, values, pointer) {
     for (const [ref, value] of entries(values)) {
       const matches = bareFlags.get(ref) ?? [];
       const id = ref.includes(".") ? ref : matches.length === 1 ? matches[0] : null;
-      add(source, relation, flags.get(id), ref, pointer + "/" + segment(ref), value);
+      yield edgeFor(source, relation, flags.get(id), ref, pointer + "/" + segment(ref), value);
     }
   }
 
-  function conditions(source, requires, pointer) {
-    requires?.quests?.forEach((ref, i) => link(source, "requires-quest", ref, pointer + "/quests/" + i, "quest"));
-    flagLinks(source, "flag-read", requires?.flags, pointer + "/flags");
+  function* conditions(source, requires, pointer) {
+    for (const [i, ref] of (requires?.quests ?? []).entries()) {
+      yield link(source, "requires-quest", ref, pointer + "/quests/" + i, "quest");
+    }
+    yield* flagLinks(source, "flag-read", requires?.flags, pointer + "/flags");
+  }
+
+  function* linksFor(source) {
+    const { recordKind, id, data, parent, deleted } = source;
+    if (deleted) return;
+    if (recordKind === "quest") {
+      for (const key of ["giver", "area", "faction"]) yield link(source, key, data[key], "/" + key, "entity");
+      yield link(source, "trigger", data.trigger, "/trigger", "dialogue-node");
+      yield* conditions(source, data.requires, "/requires");
+      for (const [i, step] of data.steps.entries()) {
+        const pointer = "/steps/" + i;
+        yield link(source, "location", step.location, pointer + "/location", "entity");
+        yield link(source, "dialogue", step.dialogue, pointer + "/dialogue", "dialogue");
+        yield* conditions(source, step.completeWhen, pointer + "/completeWhen");
+      }
+      for (const [i, outcome] of data.outcomes.entries()) {
+        const pointer = "/outcomes/" + i;
+        yield* conditions(source, outcome.requires, pointer + "/requires");
+        yield* flagLinks(source, "flag-set", outcome.sets, pointer + "/sets");
+        for (const [j, ref] of (outcome.unlocks ?? []).entries()) {
+          yield link(source, "unlocks", ref, pointer + "/unlocks/" + j, "quest");
+        }
+      }
+    } else if (recordKind === "dialogue" && parent === null) {
+      yield link(source, "speaker", data.speaker, "/speaker", "entity");
+      yield link(source, "start", data.start, "/start", "dialogue-node", id);
+    } else if (recordKind === "dialogue") {
+      yield link(source, "speaker", data.speaker, "/speaker", "entity");
+      yield link(source, "goto", data.goto, "/goto", "dialogue-node", parent);
+      yield link(source, "starts-quest", data.startsQuest, "/startsQuest", "quest");
+      yield* flagLinks(source, "flag-set", data.sets, "/sets");
+      for (const [i, choice] of (data.choices ?? []).entries()) {
+        const pointer = "/choices/" + i;
+        yield link(source, "choice", choice.to, pointer + "/to", "dialogue-node", parent);
+        yield* conditions(source, choice.requires, pointer + "/requires");
+        yield* flagLinks(source, "flag-set", choice.sets, pointer + "/sets");
+      }
+    } else {
+      for (const key of ["faction", "home"]) yield link(source, key, data[key], "/" + key, "entity");
+    }
   }
 
   for (const source of symbols.values()) {
-    const { recordKind, id, data, parent, deleted } = source;
-    if (deleted) continue;
-    if (recordKind === "quest") {
-      for (const key of ["giver", "area", "faction"]) link(source, key, data[key], "/" + key, "entity");
-      link(source, "trigger", data.trigger, "/trigger", "dialogue-node");
-      conditions(source, data.requires, "/requires");
-      data.steps.forEach((step, i) => {
-        const pointer = "/steps/" + i;
-        link(source, "location", step.location, pointer + "/location", "entity");
-        link(source, "dialogue", step.dialogue, pointer + "/dialogue", "dialogue");
-        conditions(source, step.completeWhen, pointer + "/completeWhen");
-      });
-      data.outcomes.forEach((outcome, i) => {
-        const pointer = "/outcomes/" + i;
-        conditions(source, outcome.requires, pointer + "/requires");
-        flagLinks(source, "flag-set", outcome.sets, pointer + "/sets");
-        outcome.unlocks?.forEach((ref, j) => link(source, "unlocks", ref, pointer + "/unlocks/" + j, "quest"));
-      });
-    } else if (recordKind === "dialogue" && parent === null) {
-      link(source, "speaker", data.speaker, "/speaker", "entity");
-      link(source, "start", data.start, "/start", "dialogue-node", id);
-    } else if (recordKind === "dialogue") {
-      link(source, "speaker", data.speaker, "/speaker", "entity");
-      link(source, "goto", data.goto, "/goto", "dialogue-node", parent);
-      link(source, "starts-quest", data.startsQuest, "/startsQuest", "quest");
-      flagLinks(source, "flag-set", data.sets, "/sets");
-      data.choices?.forEach((choice, i) => {
-        const pointer = "/choices/" + i;
-        link(source, "choice", choice.to, pointer + "/to", "dialogue-node", parent);
-        conditions(source, choice.requires, pointer + "/requires");
-        flagLinks(source, "flag-set", choice.sets, pointer + "/sets");
-      });
-    } else {
-      for (const key of ["faction", "home"]) link(source, key, data[key], "/" + key, "entity");
+    if (++batch % 128 === 0) await yieldToIO();
+    for (const edge of linksFor(source)) {
+      if (!edge) continue;
+      account(edge);
+      edges.push(edge);
+      if (++batch % 128 === 0) await yieldToIO();
     }
+  }
+
+  for (const edge of edges) {
+    if (edge.status !== "unresolved") continue;
+    if (++batch % 128 === 0) await yieldToIO();
+    errors.push(loadError("NAR004", edge.source, edge.location, edge.message));
+    delete edge.message;
   }
   return { declarations, symbols: Object.fromEntries(symbols), flags: Object.fromEntries(flags), edges };
 }
@@ -468,22 +529,78 @@ function cacheData(index) {
   };
 }
 
+function* cacheChunks(data) {
+  yield "{";
+  let fieldSeparator = "";
+  for (const [key, value] of entries(data)) {
+    yield fieldSeparator + JSON.stringify(key) + ":";
+    fieldSeparator = ",";
+    if (Array.isArray(value)) {
+      yield "[";
+      for (let i = 0; i < value.length; i++) yield (i ? "," : "") + JSON.stringify(value[i]);
+      yield "]";
+    } else if (value && typeof value === "object") {
+      yield "{";
+      let separator = "";
+      for (const [name, item] of entries(value)) {
+        yield separator + JSON.stringify(name) + ":" + JSON.stringify(item);
+        separator = ",";
+      }
+      yield "}";
+    } else {
+      yield JSON.stringify(value);
+    }
+  }
+  yield "}\n";
+}
+
 async function writeCache(index, home, studioRoot) {
   const directory = path.resolve(home, "cache", index.squad);
   if (inside(studioRoot, directory) || inside(studioRoot, await canonical(directory))) {
     throw new Error("Storybook cache must be outside studio");
   }
-  const payload = JSON.stringify(cacheData(index)) + "\n";
-  if (Buffer.byteLength(payload) > MAX_CACHE_BYTES) return false;
   await fs.mkdir(directory, { recursive: true });
   const temporary = path.join(directory, ".story-index-" + randomUUID() + ".tmp");
+  let oversized = false;
   try {
-    await fs.writeFile(temporary, payload, { flag: "wx" });
+    const handle = await fs.open(temporary, "wx");
+    try {
+      let total = 0;
+      let bytes = 0;
+      let batch = "";
+      for (const chunk of cacheChunks(cacheData(index))) {
+        const size = Buffer.byteLength(chunk);
+        total += size;
+        if (total > MAX_CACHE_BYTES) {
+          oversized = true;
+          break;
+        }
+        batch += chunk;
+        bytes += size;
+        if (bytes >= CACHE_BATCH_BYTES) {
+          await handle.writeFile(batch);
+          batch = "";
+          bytes = 0;
+        }
+      }
+      if (!oversized && batch) await handle.writeFile(batch);
+    } finally {
+      await handle.close();
+    }
+    if (oversized) {
+      const { schemaVersion, squad, folder } = index;
+      const error = loadError("NAR010", { kind: "studio", id: folder }, { file: folder, pointer: "" },
+        "Studio cache byte limit exceeded; the index was not cached");
+      index.errors = [...index.errors.slice(0, MAX_ERRORS - 1), error];
+      await fs.writeFile(temporary, JSON.stringify({
+        schemaVersion, squad, folder, truncated: true, files: [], records: [],
+        declarations: [], symbols: {}, flags: {}, edges: [], errors: [error],
+      }) + "\n");
+    }
     await fs.rename(temporary, path.join(directory, "story-index.json"));
   } finally {
     await fs.rm(temporary, { force: true });
   }
-  return true;
 }
 
 /**
@@ -525,25 +642,26 @@ export async function loadStudioIndex({ repo, squad, studioDir = "studio",
       break;
     }
   }
-  const files = errors.items.length ? [] : await inventory(root, folder, errors);
-  if (!errors.items.some((error) => error.location.file === folder) &&
-      !files.some(({ name }) => /^studio\.ya?ml$/.test(name))) {
+  const rootBlocked = errors.items.length > 0;
+  const files = rootBlocked ? [] : await inventory(root, folder, errors);
+  if (!rootBlocked && !files.some(({ name }) => /^studio\.ya?ml$/.test(name)) && await studioConfigMissing(root)) {
     const file = folder + "/studio.yaml";
     errors.push(loadError("NAR010", { kind: "studio", id: file }, { file, pointer: "" }, "Missing studio.yaml"));
   }
   const records = await readRecords(root, folder, files, errors);
-  let graph;
-  try {
-    graph = makeGraph(records, errors);
-  } catch (error) {
-    if (!(error instanceof GraphLimitError)) throw error;
-    fileError(errors, folder, error.message);
-    // Partial declarations would turn valid references into false broken refs.
-    graph = { declarations: [], symbols: {}, flags: {}, edges: [] };
+  let graph = { declarations: [], symbols: {}, flags: {}, edges: [] };
+  if (!errors.truncated) {
+    try {
+      graph = await makeGraph(records, errors);
+    } catch (error) {
+      if (!(error instanceof LoadLimit)) throw error;
+      errors.markTruncated(error.message);
+    }
   }
-  const index = { schemaVersion: 2, squad, folder, files: files.filter(({ regular }) => regular)
-    .map(({ name }) => folder + "/" + name), records, ...graph, errors: errors.items };
-  if (!await writeCache(index, home, root)) fileError(errors, folder, "Studio cache byte limit exceeded");
+  const diagnostics = errors.truncated ? [errors.truncation(), ...errors.items] : errors.items;
+  const index = { schemaVersion: 2, squad, folder, truncated: errors.truncated, files: files.filter(({ regular }) => regular)
+    .map(({ name }) => folder + "/" + name), records, ...graph, errors: diagnostics };
+  await writeCache(index, home, root);
   return index;
 }
 

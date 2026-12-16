@@ -33,18 +33,22 @@ Keep deleted entities, quests, and dialogues as tombstones with `deleted: true`
 and their original identifiers. An entity ID prefix must match its declared
 `type`. The `faction` and `home` references must resolve to a faction and a
 location respectively. Studio reads up to 2,048 directory entries and accepts
-relative paths up to 512 bytes. YAML input is limited to 256 KiB and 16,384
+relative paths up to 512 bytes. YAML input is limited to 256 KiB and 131,072
 lexer tokens per file, with project totals of 8 MiB each for source and
-parsed data and 160,000 lexer tokens. The parser allows up to 32 levels on
+parsed data and 4,194,304 lexer tokens. The parser allows up to 32 levels on
 its syntax stack and 2,048 keys per mapping, at most 256 bytes each. It reports
 duplicate keys and does not expand YAML aliases. Bundled and project schema
 validators stop at the first failure for each record.
 
 The loader keeps up to 256 diagnostics within 256 KiB, including a notice
-when it omits further diagnostics. A graph over 12,000 declarations and
-edges combined or 4 MiB of graph metadata is omitted and reported as a
-schema error. The parsed records remain available. Cache writes are capped at
-16 MiB.
+when it omits further diagnostics. The loader reads config, entity-type
+schemas, and flag declarations first. If a source limit is reached or the
+graph exceeds 160,000 declarations and edges combined or 48 MiB of graph
+metadata, the index sets `truncated: true` and starts with a truncation
+diagnostic. Parsed records remain available, and the loader omits the graph
+and reference findings. Project schema validation may be incomplete. If
+the disk cache would exceed 64 MiB, the loader replaces it with a stub
+containing the cache limit diagnostic.
 
 Derived caches and indexes live outside `studio/`. The in-memory index and
 disk cache both report `schemaVersion: 2`. The disk cache stores document data
