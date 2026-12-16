@@ -43,6 +43,14 @@ function sameLockEntry(installed, target) {
     installed.integrity === target.integrity;
 }
 
+function platformExcludesPackage(entry, platform = process.platform, arch = process.arch) {
+  function excludes(values, current) {
+    return Array.isArray(values) && (values.includes(`!${current}`) ||
+      (!values.includes(current) && values.some((value) => !value.startsWith("!"))));
+  }
+  return excludes(entry.os, platform) || excludes(entry.cpu, arch);
+}
+
 function nestedPackages(packages) {
   const groups = new Map();
   for (const [path, entry] of Object.entries(packages ?? {})) {
@@ -65,7 +73,9 @@ function matchesPackages(repoRoot, packages) {
   return Object.entries(packages).every(([path, pkg]) => {
     if (!path || pkg.link) return true;
     const dir = join(repoRoot, safePath(path));
-    if (pkg.optional === true && !installed[path] && !info(dir)) return true;
+    if (pkg.optional === true && platformExcludesPackage(pkg) && !info(dir)) {
+      return !installed[path] || sameLockEntry(installed[path], pkg);
+    }
     return sameLockEntry(installed[path], pkg) && statSync(dir, { throwIfNoEntry: false })?.isDirectory() &&
       (pkg.optional !== true || json(join(dir, "package.json"))?.version === pkg.version);
   });

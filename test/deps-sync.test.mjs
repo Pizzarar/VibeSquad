@@ -103,8 +103,12 @@ test("adopts without installing when a platform-only optional package is absent"
   const f = fixture();
   const installed = JSON.parse(f.text);
   const optional = "node_modules/@scope/platform-only";
+  const entry = {
+    version: "1", optional: true,
+    os: [process.platform === "darwin" && process.arch === "arm64" ? "linux" : "darwin"], cpu: ["arm64"],
+  };
   const lockfileText = JSON.stringify({ packages: {
-    ...installed.packages, [optional]: { version: "1", optional: true, os: ["aix"] },
+    ...installed.packages, [optional]: entry,
   } });
   put(join(f.sourceDir, "package-lock.json"), lockfileText);
   put(join(f.dir, ".package-lock.json"), installed);
@@ -113,16 +117,40 @@ test("adopts without installing when a platform-only optional package is absent"
   const matches = () => installedLockMatches({ repoRoot: f.repoRoot, lockfileText });
   assert.equal(matches(), true);
 
-  installed.packages[optional] = { version: "1" };
+  installed.packages[optional] = { ...entry, version: "2" };
   put(join(f.dir, ".package-lock.json"), installed);
+  assert.equal(matches(), false);
+
+  installed.packages[optional] = entry;
+  put(join(f.dir, ".package-lock.json"), installed);
+  assert.equal(matches(), true);
   put(join(f.repoRoot, optional, "package.json"), { version: "2" });
   assert.equal(matches(), false);
   put(join(f.repoRoot, optional, "package.json"), { version: "1" });
   assert.equal(matches(), true);
   fs.rmSync(join(f.repoRoot, optional), { recursive: true });
-  delete installed.packages[optional];
-  put(join(f.dir, ".package-lock.json"), installed);
   assert.equal(ensureMainNodeModules({ ...f, install: assert.fail }).status, "up-to-date");
+});
+
+test("requires absent optional packages unless their platform constraints exclude this host", () => {
+  const f = fixture();
+  const installed = JSON.parse(f.text);
+  const optional = "node_modules/@scope/platform-binding";
+  put(join(f.dir, ".package-lock.json"), installed);
+  mkdirSync(join(f.dir, "foo"));
+  mkdirSync(join(f.dir, "@scope/pkg"));
+  const matches = (constraints) => installedLockMatches({
+    repoRoot: f.repoRoot,
+    lockfileText: JSON.stringify({ packages: {
+      ...installed.packages, [optional]: { version: "1", optional: true, ...constraints },
+    } }),
+  });
+  assert.equal(matches({ os: [process.platform], cpu: [process.arch] }), false);
+  assert.equal(matches({}), false);
+  assert.equal(matches({ os: [`!${process.platform}`] }), true);
+  assert.equal(matches({ os: [process.platform], cpu: [process.arch, `!${process.arch}`] }), true);
+  const otherPlatform = process.platform === "win32" ? "linux" : "win32";
+  assert.equal(matches({ os: [`!${otherPlatform}`] }), false);
 });
 
 test("failed install leaves shared files intact and releases the lock and stage", () => {
