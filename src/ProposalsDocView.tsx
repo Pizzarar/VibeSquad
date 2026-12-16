@@ -285,7 +285,7 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
           <button type="button" className="btn ghost" onClick={showAll}>Show all proposals</button>
         </p>
       ) : (
-        <p className="muted">{currentMode === "all" ? "No proposals yet." : "No proposals match this view."}</p>
+        <p className="muted">{currentMode === "all" || currentMode === "compact" ? "No proposals yet." : "No proposals match this view."}</p>
       ))}
       {visible.map(({ id, title, status, revision, auth, comparisons, assumptions, dissents, details, counts }) => (
         <article key={id} style={{ borderTop: "1px solid var(--border)", paddingBlock: 8, overflowWrap: "anywhere" }}>

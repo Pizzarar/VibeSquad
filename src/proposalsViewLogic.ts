@@ -46,13 +46,14 @@ export function parsePresentationDefaults(lessons: Pick<LessonEntry, "category" 
   for (const { category, title, rule } of lessons) {
     if (category !== "presentation") continue;
     const words = `${title} ${rule}`.toLowerCase().replace(/[-–—]/g, " ");
-    if (/\bcompact\b/.test(words)) return "compact";
-    if (/\btoday\s+vs\.?\s+proposed\b|\bcomparisons?\b/.test(words)) return "today-vs-proposed";
-    if (/\bdissents?\b/.test(words)) return "open-dissent";
-    if (/\bassumptions?\b/.test(words)) return "open-assumptions";
-    const negated = /\b(?:do\s+not|don't|never|avoid)\b/.test(words);
-    if (!negated && /\bshow\s+all\s+proposals\b/.test(words)) return "all";
-    if (!negated && /\buse\s+(?:the\s+)?authorized\s+view\b/.test(words)) return "authorized";
+    const affirmative = words.split(/[.!?;\n]+/).filter((clause) =>
+      !/\b(?:do\s+not|don't|never|avoid)\b/.test(clause)).join(". ");
+    if (/\bcompact\b/.test(affirmative)) return "compact";
+    if (/\btoday\s+vs\.?\s+proposed\b|\bcomparisons?\b/.test(affirmative)) return "today-vs-proposed";
+    if (/\bdissents?\b/.test(affirmative)) return "open-dissent";
+    if (/\bassumptions?\b/.test(affirmative)) return "open-assumptions";
+    if (/\bshow\s+all\s+proposals\b/.test(affirmative)) return "all";
+    if (/\buse\s+(?:the\s+)?authorized\s+view\b/.test(affirmative)) return "authorized";
   }
   return DEFAULT_PROPOSAL_VIEW_MODE;
 }

@@ -103,6 +103,12 @@ test("presentation defaults only accept affirmative, unambiguous All and Authori
   }
   assert.equal(parsePresentationDefaults([presentation("Show all proposals with comparisons")]), "today-vs-proposed");
   assert.equal(parsePresentationDefaults([presentation("Use the Authorized view and show open dissent")]), "open-dissent");
+  for (const rule of ["Do not use compact; show all proposals", "Show all proposals. Do not use compact."]) {
+    assert.equal(parsePresentationDefaults([presentation(rule)]), "all", rule);
+  }
+  assert.equal(parsePresentationDefaults([
+    presentation("Do not use compact"), presentation("Show all proposals"),
+  ]), "all");
 });
 
 test("diff summaries format server line hunks, first reads, and proposal changes", () => {

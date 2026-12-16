@@ -161,6 +161,7 @@ for (const theme of ["dark", "light"]) {
       const { page: emptyPage, context: emptyContext } = await openStatePage(emptyState);
       const emptyView = await openProposals(emptyPage);
       assert.equal(await emptyView.locator("article").count(), 0);
+      assert.equal(await emptyView.locator("p.muted").textContent(), "No proposals yet.");
       const emptyAdd = emptyView.getByRole("button", { name: "Add proposal", exact: true });
       assert.equal(await emptyAdd.isEnabled(), true);
       await emptyAdd.click();
