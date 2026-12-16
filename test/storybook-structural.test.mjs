@@ -214,7 +214,7 @@ test("#7 SB6b-minors: a non-character entity sharing the word does not silence a
 });
 
 test("#7 SB6b-minors: CHARACTER_KINDS derives from the registry character flag", () => {
-  assert.deepEqual([...CHARACTER_KINDS].sort(), ["enemy", "squad", "trader"]);
+  assert.deepEqual([...CHARACTER_KINDS].sort(), ["enemy", "npc", "squad", "trader"]);
   assert.deepEqual([...CHARACTER_KINDS].sort(), KIND_TABLE.defs.filter((d) => d.character === true).map((d) => d.kind).sort());
   assert.ok(KIND_TABLE.defs.filter((d) => !CHARACTER_KINDS.includes(d.kind)).every((d) => d.character === false));
 });

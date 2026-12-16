@@ -5,10 +5,10 @@ import { KINDS, RESERVED_KINDS, ALL_KINDS, validateEntity, validateFinding, vali
 const src = { path: "data/x.json", line: 3 };
 const mk = (o) => entity({ source: src, ...o });
 
-test("v1 + reserved kinds", () => {
-  assert.deepEqual(Object.keys(KINDS), ["trader", "squad", "enemy", "location", "room", "item", "skill", "contract", "recipe", "quest_step", "line", "voice_card", "lore", "art_slot"]);
-  assert.deepEqual([...RESERVED_KINDS], ["faction", "dialogue_node", "dialogue_choice", "cutscene", "ability", "audio_cue", "map_graph"]);
-  assert.equal(ALL_KINDS.length, 21);
+test("EFI, Studio and reserved kinds", () => {
+  assert.deepEqual(Object.keys(KINDS), ["trader", "squad", "enemy", "location", "room", "item", "skill", "contract", "recipe", "quest_step", "line", "voice_card", "lore", "faction", "art_slot", "npc", "flag", "dialogue", "dialogue-node"]);
+  assert.deepEqual([...RESERVED_KINDS], ["dialogue_node", "dialogue_choice", "cutscene", "ability", "audio_cue", "map_graph"]);
+  assert.equal(ALL_KINDS.length, 25);
 });
 
 test("validateEntity: good, bad, reserved must be empty", () => {
@@ -17,8 +17,9 @@ test("validateEntity: good, bad, reserved must be empty", () => {
   assert.equal(bad.ok, false);
   assert.ok(bad.errors.length >= 7);
   assert.match(validateEntity(mk({ id: "scav", kind: "enemy", display: "Scav" })).errors.join(), /missing "boss"/);
-  assert.equal(validateEntity(mk({ id: "f1", kind: "faction", display: "F" })).ok, true);
-  assert.equal(validateEntity(mk({ id: "f1", kind: "faction", display: "F", data: { x: 1 } })).ok, false);
+  assert.equal(validateEntity(mk({ id: "d1", kind: "dialogue_node", display: "D" })).ok, true);
+  assert.equal(validateEntity(mk({ id: "d1", kind: "dialogue_node", display: "D", data: { x: 1 } })).ok, false);
+  assert.equal(validateEntity(mk({ id: "f1", kind: "faction", display: "F", data: { name: "F" } })).ok, true);
   assert.equal(validateEntity(mk({ id: "a", kind: "item", display: "A", production: "final" })).ok, true);
   assert.equal(validateEntity({ ...mk({ id: "a", kind: "item", display: "A" }), source: { path: "p", line: null } }).ok, true);
 });

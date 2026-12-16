@@ -6,8 +6,7 @@
 // ADAPTERS maps team id -> adapter; a project with no adapter (or no resolvable repo) is "unknown" (404).
 import fs from "node:fs";
 import path from "node:path";
-import { efiAdapter } from "./adapters/efi.mjs";
-import { assertAdapter } from "./adapter.mjs";
+import { ADAPTERS as engineAdapters, assertAdapter } from "./adapter.mjs";
 import { defaultBranch, fetchRepo, makeReader, resolveRef } from "./git-read.mjs";
 import { makeSnapshot } from "./schema.mjs";
 import { SIGNALS } from "../registry/audit.mjs";
@@ -19,7 +18,7 @@ import { buildProgress } from "./progress.mjs";
 import { readDismissed, readSuggestions, updateDismissed, writeSuggestions } from "./suggestions.mjs";
 
 /** team id -> adapter. Add a project here; never a repo path (those come from teams.json). */
-export const ADAPTERS = Object.freeze({ efi: efiAdapter });
+export const ADAPTERS = Object.freeze({ efi: engineAdapters.efi });
 
 export class StorybookError extends Error {
   constructor(status, message) { super(message); this.name = "StorybookError"; this.status = status; }
