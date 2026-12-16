@@ -1,0 +1,375 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import test from "node:test";
+import { MAX_DEPTH, MAX_FILES, scanBlueprint } from "../server/blueprint/scanner.mjs";
+import { validateGraph } from "../server/blueprint/schema.mjs";
+
+function fixture(t) {
+  const root = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "blueprint-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  return {
+    root,
+    put(file, content) {
+      const path = join(root, file);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, content);
+    },
+  };
+}
+
+test("React finds screens, static navigation, systems, unwired controls and duplicates", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", [
+    'import Detail from "./DetailView";',
+    'import { useStore } from "./store";',
+    'import { Routed as Settings } from "./Settings";',
+    'export default function App() {',
+    '  const noop = () => undefined;',
+    '  return <><Route path="/" element={<Detail />} />',
+    '    <Route path="/settings" element={<Settings />} />',
+    '    <Route path="/settings/" element={<Settings />} />',
+    '    <Link to="/settings">Settings</Link>',
+    '    <button onClick={() => setTab("detail")}>Detail</button>',
+    '    <button onClick={() => { /* TODO */ }}>Empty</button>',
+    '    <button onClick={noop}>No-op</button>',
+    '    <button>Unwired</button>',
+    '    <button onClick={() => navigate("/settings")}>Go</button>',
+    '    <form action="/save"><button type="submit">Submit</button></form></>;',
+    '}',
+  ].join("\n"));
+  put("src/DetailView.tsx", 'export default function DetailView() { return <main />; }');
+  put("src/Settings.tsx", 'export function Routed() { return <main />; }');
+  put("src/LostPage.tsx", 'export const LostPage = () => <main />;');
+  put("src/other/LostPage.tsx", 'export const LostPage = () => <main />;');
+  put("src/store.ts", 'export const useStore = () => ({});');
+  put("src/routes.tsx", 'import Detail from "./DetailView";\nexport const routes = [{ path: "/other", element: <Detail /> }];');
+  const graph = scanBlueprint(root, { now: 100 });
+  assert.equal(validateGraph(graph), graph);
+  assert.deepEqual(graph.adapters, ["react"]);
+  const byLabel = (label) => graph.nodes.find((node) => node.label === label && !node.meta?.routeDeclaration);
+  assert.equal(byLabel("DetailView").status, "ok");
+  assert.equal(byLabel("store").kind, "system");
+  assert.equal(byLabel("Unwired").line, 13);
+  assert.deepEqual(graph.issues.filter(({ kind }) => kind === "unwired-control").map(({ label }) => label).sort(),
+    ["Empty", "No-op", "Unwired"]);
+  assert.equal(graph.summary.deadScreens, 3, JSON.stringify(graph.issues.filter(({ kind }) => kind === "dead-screen").map(({ label }) => label)));
+  assert.equal(graph.summary.duplicates, 4);
+  const detailButton = graph.nodes.find(({ kind, label }) => kind === "control" && label === "Detail");
+  assert.ok(graph.edges.some(({ from, to, kind }) => from === detailButton.id && to === byLabel("DetailView").id && kind === "state"));
+  assert.ok(graph.edges.some(({ from, kind }) => from === byLabel("Go").id && kind === "nav"));
+  assert.ok(graph.nodes.some(({ route }) => route === "/other"));
+  assert.deepEqual(scanBlueprint(root, { refresh: true, now: 100 }), graph);
+  assert.throws(() => validateGraph({ ...graph, summary: {} }), /summary/);
+});
+
+test("React treats named fragments as destinations and an empty fragment as a placeholder", (t) => {
+  const { root, put } = fixture(t);
+  put("App.tsx", 'export const App = () => <><a href="#details">Details</a><a href="#">Placeholder</a><section id="details" /></>;');
+  const graph = scanBlueprint(root);
+  assert.equal(graph.nodes.find(({ label }) => label === "Details")?.status, "ok");
+  assert.deepEqual(graph.issues.filter(({ kind }) => kind === "unwired-control").map(({ label }) => label), ["Placeholder"]);
+});
+
+test("React resolves nested JSX and object route paths and entry renders", (t) => {
+  const { root, put } = fixture(t);
+  put("src/main.tsx", 'import { Shell } from "./Shell"; render(<Shell />);');
+  put("src/Shell.tsx", [
+    'import { Home } from "./Home";',
+    'export const Shell = () => <Routes><Route path="/account" element={<Home />}>',
+    '  <Route index element={<Home />} /><Route path="prefs" element={<Home />} />',
+    '</Route><Link to="/account/prefs">Preferences</Link></Routes>;',
+  ].join("\n"));
+  put("src/Home.tsx", 'export const Home = () => <main />;');
+  put("src/router.tsx", [
+    'import { Home } from "./Home";',
+    'export const routes = [{ path: "/shop", children: [{ path: "cart", Component: Home }] }];',
+  ].join("\n"));
+  const graph = scanBlueprint(root);
+  const node = graph.nodes.find(({ route }) => route === "/account/prefs");
+  const button = graph.nodes.find(({ label }) => label === "Preferences");
+  assert.ok(graph.edges.some(({ from, to }) => from === button.id && to === node.id));
+  assert.ok(graph.nodes.some(({ route }) => route === "/shop/cart"));
+  assert.equal(graph.nodes.find(({ label }) => label === "Shell").status, "ok");
+  assert.equal(graph.summary.duplicates, 0);
+});
+
+for (const comparator of ["areEqual", "() => true"]) {
+  test(`React recognizes a memo default export with comparator ${comparator}`, (t) => {
+    const { root, put } = fixture(t);
+    put("src/Timeline.tsx", [
+      'function DiffView() { return <button>Diff control</button>; }',
+      'function Timeline() { return <DiffView />; }',
+      'const areEqual = () => true;',
+      `export default memo(Timeline, ${comparator});`,
+    ].join("\n"));
+
+    const screens = scanBlueprint(root).nodes.filter(({ kind }) => kind === "screen");
+    assert.deepEqual(screens.map(({ label }) => label), ["Timeline"]);
+  });
+}
+
+test("Godot reads scenes, attached scripts, connections, instantiation, UID entry and autoloads", (t) => {
+  const { root, put } = fixture(t);
+  put("project.godot", '[application]\nrun/main_scene="uid://main"\n[autoload]\nShared="*res://main.gd"\nCopy="*res://main.gd"');
+  put("main.tscn", [
+    '[gd_scene load_steps=3 format=3 uid="uid://main"]',
+    '[ext_resource type="Script" path="res://main.gd" id="1"]',
+    '[ext_resource type="PackedScene" path="res://Child.tscn" id="2"]',
+    '[node name="Main" type="Control"]',
+    'script = ExtResource("1")',
+    '[node name="Static" type="Button" parent="."]',
+    '[node name="ViaScript" type="TextureButton" parent="."]',
+    '[node name="Legacy" type="CheckButton" parent="."]',
+    '[node name="Idle" type="LinkButton" parent="."]',
+    '[node name="Child" parent="." instance=ExtResource("2")]',
+    '[connection signal="pressed" from="Static" to="." method="_open"]',
+  ].join("\n"));
+  put("main.gd", [
+    'extends Control',
+    'const PACKED = preload("res://Packed.tscn")',
+    '@onready var legacy = $Legacy',
+    'func _ready():',
+    '    $ViaScript.pressed.connect(_open)',
+    '    legacy.connect("pressed", Callable(self, "_open"))',
+    '    add_child(PACKED.instantiate())',
+    'func _open():',
+    '    get_tree().change_scene_to_file("res://Next.tscn")',
+    '    get_tree().change_scene_to_packed(load("res://Other.tscn"))',
+    '    # get_tree().change_scene_to_file("res://Lost.tscn")',
+  ].join("\n"));
+  for (const file of ["Child", "Packed", "Next", "Other", "Lost", "a/Repeated", "b/Repeated"]) {
+    put(file + ".tscn", "[gd_scene format=3]");
+  }
+  const graph = scanBlueprint(root, { now: 100 });
+  assert.deepEqual(graph.adapters, ["godot"]);
+  assert.equal(graph.summary.deadScreens, 3, JSON.stringify(graph.issues.filter(({ kind }) => kind === "dead-screen").map(({ label }) => label)));
+  assert.equal(graph.summary.duplicates, 4);
+  assert.deepEqual(graph.issues.filter(({ kind }) => kind === "unwired-control").map(({ label }) => label), ["Idle"]);
+  assert.deepEqual(graph.edges.filter(({ kind }) => kind === "signal").map(({ line }) => line).sort((a, b) => a - b), [5, 6, 11]);
+  assert.ok(graph.edges.some(({ line, label }) => line === 7 && label === "instantiate"));
+  assert.deepEqual(scanBlueprint(root, { refresh: true, now: 100 }), graph);
+});
+
+test("Godot suppresses unwired findings when truncation skips a connecting script", (t) => {
+  const { root, put } = fixture(t);
+  put("a.tscn", [
+    '[gd_scene format=3]',
+    '[ext_resource type="Script" path="res://z.gd" id="1"]',
+    '[node name="Main" type="Control"]',
+    'script = ExtResource("1")',
+    '[node name="Buy" type="Button" parent="."]',
+    '[node name="Static" type="Button" parent="."]',
+    '[connection signal="pressed" from="Static" to="." method="_buy"]',
+  ].join("\n"));
+  put("z.gd", "extends Control\nfunc _ready():\n    $Buy.pressed.connect(_buy)\nfunc _buy():\n    pass");
+  const truncated = scanBlueprint(root, { maxFiles: 1 });
+  assert.equal(truncated.truncated, true);
+  assert.deepEqual(truncated.truncationReasons, ["File cap hit (limit: 1)."]);
+  assert.ok(truncated.nodes.some(({ label }) => label === "Buy"));
+  assert.ok(truncated.nodes.every(({ file }) => file !== "z.gd"));
+  assert.deepEqual(truncated.issues, []);
+  const signals = (graph) => graph.edges.filter(({ kind }) => kind === "signal").map(({ label }) => label);
+  assert.deepEqual(signals(truncated), ["pressed → _buy"]);
+  assert.deepEqual(signals(scanBlueprint(root)), ["pressed → _buy", "pressed → _buy"]);
+});
+
+test("Godot reports missing scene and script handlers without adding signal edges", (t) => {
+  const { root, put } = fixture(t);
+  put("Main.tscn", [
+    '[gd_scene format=3]',
+    '[ext_resource type="Script" path="res://Main.gd" id="1"]',
+    '[node name="Main" type="Control"]',
+    'script = ExtResource("1")',
+    '[node name="Static" type="Button" parent="."]',
+    '[node name="ViaScript" type="Button" parent="."]',
+    '[node name="Close" type="Button" parent="."]',
+    '[connection signal="pressed" from="Static" to="." method="_missing"]',
+    '[connection signal="pressed" from="Close" to="." method="hide"]',
+  ].join("\n"));
+  put("Main.gd", 'extends Control\nfunc _ready():\n    $ViaScript.pressed.connect(Callable(self, "_missing"))');
+  const graph = scanBlueprint(root);
+  const unwired = graph.issues.filter(({ kind }) => kind === "unwired-control");
+  assert.deepEqual(unwired.map(({ label, message }) => [label, message]), [
+    ["Static", 'Missing handler "_missing"'],
+    ["ViaScript", 'Missing handler "_missing"'],
+  ]);
+  assert.deepEqual(graph.edges.filter(({ kind }) => kind === "signal").map(({ label }) => label), ["pressed → hide"]);
+});
+
+test("Godot accepts only native handlers on scriptless scene targets", (t) => {
+  const { root, put } = fixture(t);
+  put("Main.tscn", [
+    '[gd_scene format=3]',
+    '[node name="Main" type="Control"]',
+    '[node name="Broken" type="Button" parent="."]',
+    '[node name="Close" type="Button" parent="."]',
+    '[connection signal="pressed" from="Broken" to="." method="_missing"]',
+    '[connection signal="pressed" from="Close" to="." method="queue_free"]',
+  ].join("\n"));
+
+  const graph = scanBlueprint(root);
+  const unwired = graph.issues.filter(({ kind }) => kind === "unwired-control");
+  assert.deepEqual(unwired.map(({ label, message }) => [label, message]), [
+    ["Broken", 'Missing handler "_missing"'],
+  ]);
+  assert.deepEqual(graph.edges.filter(({ kind }) => kind === "signal").map(({ label }) => label), [
+    "pressed → queue_free",
+  ]);
+});
+
+test("walk limits and cache options preserve bounded results and support refresh and expiration", (t) => {
+  const { root, put } = fixture(t);
+  put("App.tsx", "export function App() { return <main />; }");
+  put("a/OtherView.tsx", "export const OtherView = () => <main />;");
+  put("node_modules/HiddenView.tsx", "export const HiddenView = () => <main />;");
+  for (const options of [{ maxFiles: 1 }, { maxDepth: 0 }, { maxVisits: 1 }, { maxFileBytes: 1 }]) {
+    const graph = scanBlueprint(root, { ...options, now: 100 });
+    assert.equal(graph.truncated, true);
+    assert.equal(graph.cached, false);
+  }
+  const first = scanBlueprint(root, { now: 100 });
+  assert.equal(first.limits.maxFiles, MAX_FILES);
+  assert.equal(first.limits.maxDepth, MAX_DEPTH);
+  assert.equal(first.summary.screens, 2);
+  put("NewScreen.tsx", "export const NewScreen = () => <main />;");
+  assert.deepEqual(scanBlueprint(root, { now: 101 }), { ...first, cached: true });
+  assert.equal(scanBlueprint(root, { now: 102, refresh: true }).summary.screens, 3);
+  assert.equal(scanBlueprint(root, { now: 30_102 }).cached, false);
+});
+
+test("scanner skips external and internal file and directory links", (t) => {
+  const { root, put } = fixture(t);
+  const outside = fixture(t);
+  outside.put("ExternalPage.tsx", "export const ExternalPage = () => <main />;");
+  put("App.tsx", "export function App() { return <main />; }");
+  symlinkSync(outside.root, join(root, "directory"), "junction");
+  symlinkSync(join(outside.root, "ExternalPage.tsx"), join(root, "ExternalPage.tsx"), "file");
+  symlinkSync(join(root, "App.tsx"), join(root, "InternalPage.tsx"), "file");
+  assert.deepEqual(scanBlueprint(root).nodes.map(({ file }) => file), ["App.tsx"]);
+  assert.throws(() => scanBlueprint(join(root, "directory")), /Invalid Blueprint root/);
+});
+
+test("React diagnoses only real unwired JSX controls and uses their enclosing component", (t) => {
+  const { root, put } = fixture(t);
+  put("src/Timeline.tsx", [
+    'function DiffView() { return <button>Diff control</button>; }',
+    'export function Timeline() {',
+    '  const [tab] = useState<Tab>("home");',
+    '  const ref = useRef<Link>(null);',
+    '  const index = new Map<string, Button>();',
+    '  const nested = new Map<string, Map<Link, Button>>();',
+    '  const generic = <Link,>(value: Link) => value;',
+    '  return <><DiffView /><CopyMsgButton title="Custom" /><div role="button">Custom role</div>',
+    '    <form onSubmit={save}><section>',
+    '      <button>Default submit</button>',
+    '      <input type="submit" aria-label="Explicit submit" />',
+    '      <button type="button">Explicit button</button>',
+    '    </section></form>',
+    '    <button>Outside form</button>',
+    '    <form onSubmit={() => {}}><button>No-op form</button></form>',
+    '    <button title="Forwarded" {...props} />',
+    '    <NavLink title="Forwarded router link" {...rest} />',
+    '    <Link to="/settings">Working router link</Link>',
+    '    <NavLink>Missing router target</NavLink>',
+    '    <input type="button" aria-label="Unwired input" />',
+    '    <input type="text" aria-label="Text input" />',
+    '    <a href="#">Placeholder</a></>;',
+    '}',
+    'export const Toolbar = () => <button>Toolbar control</button>;',
+  ].join("\n"));
+  const graph = scanBlueprint(root);
+  const controls = graph.nodes.filter(({ kind }) => kind === "control");
+  assert.deepEqual(controls.map(({ label }) => label).sort(), [
+    "Default submit", "Diff control", "Explicit button", "Explicit submit", "Forwarded", "Forwarded router link",
+    "Missing router target", "No-op form", "Outside form", "Placeholder", "Toolbar control",
+    "Unwired input", "Working router link",
+  ]);
+  assert.deepEqual(graph.issues.filter(({ kind }) => kind === "unwired-control").map(({ label }) => label).sort(), [
+    "Diff control", "Explicit button", "Missing router target", "No-op form", "Outside form", "Placeholder", "Toolbar control", "Unwired input",
+  ]);
+  for (const control of controls) {
+    const owner = graph.nodes.find(({ id }) => id === control.parentId);
+    assert.equal(owner?.label, "Timeline", control.label);
+  }
+});
+
+test("React validates explicit submit controls and recognizes form actions", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", [
+    'export const App = () => <>',
+    '  <form action="/save"><button>Default action</button></form>',
+    '  <button type="submit">Outside submit</button>',
+    '  <form onSubmit={() => {}}><input type="submit" aria-label="No-op submit" /></form>',
+    '  <form action=" "><button type="submit">Empty action</button></form>',
+    '  <button type="submit" formAction="/save">Control action</button>',
+    '  <input type="submit" onClick={save} aria-label="Clicked submit" />',
+    '  <button type="button" aria-haspopup="menu">More actions</button>',
+    '</>;',
+  ].join("\n"));
+  const graph = scanBlueprint(root);
+  assert.deepEqual(graph.issues.filter(({ kind }) => kind === "unwired-control").map(({ label }) => label).sort(),
+    ["Empty action", "No-op submit", "Outside submit"]);
+});
+
+test("React links with href navigate to the route when to is absent", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", [
+    'export const App = () => <>',
+    '  <Route path="/settings" element={<Settings />} />',
+    '  <Link href="/settings">Settings link</Link>',
+    '  <NavLink to={null} href="/settings">Settings nav link</NavLink>',
+    '</>;',
+    'function Settings() { return <main />; }',
+  ].join("\n"));
+  const graph = scanBlueprint(root);
+  const route = graph.nodes.find(({ route }) => route === "/settings");
+  for (const label of ["Settings link", "Settings nav link"]) {
+    const link = graph.nodes.find((node) => node.label === label);
+    assert.equal(link.status, "ok");
+    assert.ok(graph.edges.some(({ from, to, kind }) => from === link.id && to === route.id && kind === "nav"));
+  }
+});
+
+test("React rolls private helpers into their primary screen without duplicate issues", (t) => {
+  const { root, put } = fixture(t);
+  put("src/Timeline.tsx", [
+    'function DiffView() { return <Row />; }',
+    'function Row() { return <button>Timeline row</button>; }',
+    'export function Timeline() { return <><DiffView /><button>Timeline control</button></>; }',
+  ].join("\n"));
+  put("src/HistoryView.tsx", [
+    'function Row() { return <button>History row</button>; }',
+    'export function HistoryView() { return <Row />; }',
+  ].join("\n"));
+  const graph = scanBlueprint(root);
+  const screens = graph.nodes.filter(({ kind }) => kind === "screen");
+  assert.deepEqual(screens.map(({ label }) => label).sort(), ["HistoryView", "Timeline"]);
+  assert.equal(graph.summary.duplicates, 0);
+  for (const [label, owner] of [["Timeline row", "Timeline"], ["History row", "HistoryView"]]) {
+    assert.equal(graph.nodes.find((node) => node.label === label)?.parentId, screens.find((node) => node.label === owner).id);
+  }
+});
+
+test("React recognizes components exported by identifier and keeps private helpers off the screen list", (t) => {
+  const { root, put } = fixture(t);
+  for (const [name, exports, file = name] of [
+    ["Timeline", "export default Timeline;"],
+    ["History", "export { History };"],
+    ["Changes", "export { DiffView as RemoteDiff } from './remote';\nexport { type DiffView, Changes as ChangesScreen };"],
+    ["Activity", "export default React.memo(Activity);", "Feed"],
+    ["Updates", "export default memo(Updates);"],
+    ["Events", "export default forwardRef(Events)\nexport type Props = {};"],
+  ]) {
+    put(`src/${file}.tsx`, [
+      'function DiffView() { return <button>Diff control</button>; }',
+      `function ${name}() { return <DiffView />; }`,
+      exports,
+    ].join("\n"));
+  }
+  const graph = scanBlueprint(root);
+  const screens = graph.nodes.filter(({ kind }) => kind === "screen");
+  assert.deepEqual(screens.map(({ label }) => label).sort(), ["Activity", "Changes", "Events", "History", "Timeline", "Updates"]);
+  assert.equal(graph.summary.duplicates, 0);
+});
