@@ -3304,7 +3304,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               kind: kindRaw,
               role: matchedProfile.name,
             }).overQuota;
-            const blocked = Boolean(legacyReviewHardCapped) || ownOver || legacyReviewReserved;
+            // Releasing a lease cannot make a pin on the writer's own family independent.
+            const blocked = Boolean(legacyReviewHardCapped) || ownOver || (legacyReviewReserved && !onWriter);
             const waits = splitReviewWaits(blocked ? [
               ...(onWriter ? [] : [spawnFamily(matchedProfile.provider, matchedProfile.model)].filter(Boolean)),
               ...[...crossCaps, ...crossDisabled].filter((f) => !ROUTE_POOLS[f] && !writerRoute.has(f)),

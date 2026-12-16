@@ -1478,13 +1478,18 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
   const parts = [...cappedParts, ...reservedParts, ...disabledParts];
   if (!parts.length) parts.push("no other review family in the Review chain");
   const resetList = waitingOn.map((f) => resets[f]).filter(Boolean).sort();
-  const onlyDisabled = !waitingOn.length && disabledOn.length > 0;
   const disabledFix = `re-enable ${disabledOn.join(" / ")} in Settings or add a provider`;
-  const hint = reservedOn.length
-    ? `retry the Review spawn when ${reservedOn.every(f => reservedReasons[f] === "canary-in-flight") ? "a canary finishes" : "leases finish"}`
-    : onlyDisabled
-    ? `waiting will not help (a disabled provider never resets): ${disabledFix}`
-    : `${resetList.length ? `retry the Review spawn after ${resetList[0]}` : "retry the Review spawn once a family's cap clears (`vs cap list`)"}${disabledOn.length ? `; ${disabledFix}` : ""}`;
+  let hint;
+  if (reservedOn.length) {
+    const canaries = reservedOn.filter(f => reservedReasons[f] === "canary-in-flight").length;
+    const retry = canaries === 0 ? "leases finish" : canaries === reservedOn.length ? "a canary finishes" : "leases finish or a canary completes";
+    hint = `retry the Review spawn when ${retry}`;
+  } else if (!waitingOn.length && disabledOn.length) {
+    hint = `waiting will not help (a disabled provider never resets): ${disabledFix}`;
+  } else {
+    hint = resetList.length ? `retry the Review spawn after ${resetList[0]}` : "retry the Review spawn once a family's cap clears (`vs cap list`)";
+  }
+  if (disabledOn.length && (reservedOn.length || waitingOn.length)) hint += `; ${disabledFix}`;
   const why = ambiguous ? ` ${fam} self-review refused: ${crossReason}.` : "";
   return `review waits: ${parts.join(", ")}; ${rule}.${why} No same-family substitute; ${hint}.`;
 }

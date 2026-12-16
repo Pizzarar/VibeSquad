@@ -298,6 +298,28 @@ test("Review spills past soft Claude while UX Review can still use its last four
   assert.equal(hit("ux-review").reviewWaits, undefined);
 });
 
+test("a disabled alternative does not hide a temporary UX Review wait or override a hard cap", async () => {
+  const profilesPath = join(dir, "ux-disabled.json");
+  writeFileSync(profilesPath, JSON.stringify({ providers: { disabled: ["antigravity-cli"] } }));
+  const slots = createDispatchSlots();
+  await slots.reserve("claude", "ux-review", { usedPct: 94, hard: 95 }, "last-point");
+  const hit = caps => roleSpawnProfile("ux-review", {
+    ...quotaSnapshot([sample("claude", 94)], [], { profilesPath, role: "ux-review" }),
+    profilesPath, slots, caps, writerFamilies: ["codex"],
+  }).reviewWaits;
+  const waits = hit([]);
+  assert.deepEqual(waits.disabledOn, ["antigravity-cli"]);
+  assert.deepEqual(waits.reservedOn, ["claude"]);
+  assert.deepEqual(waits.waitingOn, []);
+  const text = formatReviewWaits(waits);
+  assert.match(text, /retry .*when leases finish.*re-enable antigravity-cli/);
+  assert.doesNotMatch(text, /waiting will not help|capped until/);
+  const manual = hit(["claude"]);
+  assert.deepEqual(manual.waitingOn, ["claude"]);
+  assert.equal(manual.reservedOn, undefined);
+  assert.deepEqual(manual.disabledOn, ["antigravity-cli"]);
+});
+
 test("UX Review waits for a running quota canary without a reset hint", async () => {
   const slots = createDispatchSlots();
   await slots.reserve("claude", "ux-review", {}, "probe");
