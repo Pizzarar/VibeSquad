@@ -15,6 +15,7 @@
 // Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
 export { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal } from "./review-eligibility.mjs";
 import path from "node:path";
+import { isTemporaryExclusion } from "./headroom-spill.mjs";
 import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
@@ -1419,13 +1420,34 @@ export function splitDisabledWaits(families, opts = {}) {
   return { waitingOn, disabledOn };
 }
 
+// Spill also sees pools outside the configured chain (hosted routes and legacy
+// alternatives). Include their temporary waits without treating them as caps.
+export function splitReviewWaits(families, exclusions = {}, opts = {}) {
+  const pools = new Set(families);
+  for (const [pool, reason] of Object.entries(exclusions)) {
+    if (isTemporaryExclusion(reason)) pools.add(pool);
+  }
+  const { waitingOn: enabled, disabledOn } = splitDisabledWaits([...pools], opts);
+  const waitingOn = [], reservedOn = [];
+  for (const f of enabled) {
+    if (exclusions[f] === "disabled") disabledOn.push(f);
+    else if (isTemporaryExclusion(exclusions[f])) reservedOn.push(f);
+    else waitingOn.push(f);
+  }
+  return {
+    waitingOn,
+    ...(disabledOn.length ? { disabledOn } : {}),
+    ...(reservedOn.length ? { reservedOn, reservedReasons: Object.fromEntries(reservedOn.map(f => [f, exclusions[f]])) } : {}),
+  };
+}
+
 /**
  * The refusal text: "review waits: <family> capped until <reset ISO>" + the retry hint (no needs-you required).
  * idea-2217 `crossReason`: the claude-cross refusal of a pinned Claude reviewer (same-model:<line> free=<lines>) names the
  * free lines in the hint. B3 `family`: whose lines crossReason names (default claude: "Claude line"; gemini: "Gemini line").
- * @param {{writer?: string | string[], independent?: boolean, waitingOn?: string[], resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string, family?: string, disabledOn?: string[]}} [opts]
+ * @param {{writer?: string | string[], independent?: boolean, waitingOn?: string[], reservedOn?: string[], reservedReasons?: Record<string, string>, resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string, family?: string, disabledOn?: string[]}} [opts]
  */
-export function formatReviewWaits({ writer, independent = false, waitingOn = [], disabledOn = [], resets = {}, pinned = "", details = {}, crossReason = "", family = DEFAULT_REVIEW_FAMILY } = {}) {
+export function formatReviewWaits({ writer, independent = false, waitingOn = [], reservedOn = [], reservedReasons = {}, disabledOn = [], resets = {}, pinned = "", details = {}, crossReason = "", family = DEFAULT_REVIEW_FAMILY } = {}) {
   const w = (Array.isArray(writer) ? writer : [writer]).filter(Boolean).join("+") || "?";
   // U4 (review-rule.mjs reviewRuleFor): a writer token naming no known family fails closed, pinned or not.
   const toks = (Array.isArray(writer) ? writer : [writer]).flatMap((x) => String(x ?? "").split("+")).map((x) => x.trim());
@@ -1449,12 +1471,18 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
     return `review waits: pinned provider "${pinned}" is the writer's own family; ${rule}. ${tail}.`;
   }
   const cappedParts = waitingOn.map((f) => `${f} capped${resets[f] ? ` until ${resets[f]}` : " (no reset time known)"}${details[f] ? ` (${details[f]})` : ""}`);
+  const reservedParts = reservedOn.map((f) => reservedReasons[f] === "canary-in-flight"
+    ? `${f} temporarily reserved (quota canary in flight)`
+    : `${f} temporarily reserved (in-flight dispatch leases at headroom limit)`);
   const disabledParts = disabledOn.map((f) => `${f} disabled (providers.disabled, not a quota cap)`);
-  const parts = cappedParts.length || disabledParts.length ? [...cappedParts, ...disabledParts] : ["no other review family in the Review chain"];
+  const parts = [...cappedParts, ...reservedParts, ...disabledParts];
+  if (!parts.length) parts.push("no other review family in the Review chain");
   const resetList = waitingOn.map((f) => resets[f]).filter(Boolean).sort();
   const onlyDisabled = !waitingOn.length && disabledOn.length > 0;
   const disabledFix = `re-enable ${disabledOn.join(" / ")} in Settings or add a provider`;
-  const hint = onlyDisabled
+  const hint = reservedOn.length
+    ? `retry the Review spawn when ${reservedOn.every(f => reservedReasons[f] === "canary-in-flight") ? "a canary finishes" : "leases finish"}`
+    : onlyDisabled
     ? `waiting will not help (a disabled provider never resets): ${disabledFix}`
     : `${resetList.length ? `retry the Review spawn after ${resetList[0]}` : "retry the Review spawn once a family's cap clears (`vs cap list`)"}${disabledOn.length ? `; ${disabledFix}` : ""}`;
   const why = ambiguous ? ` ${fam} self-review refused: ${crossReason}.` : "";
