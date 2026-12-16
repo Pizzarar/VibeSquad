@@ -74,14 +74,18 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
       const rolled = resetChanged || (usedDrop > 0 && !onePointJitter);
       if (rolled) start = i;
     }
-    // Normalize only a confirmed one-point dip (x -> x-1 -> x) inside one known reset for rate
-    // baselines. Keep raw samples and reported usage untouched; genuine rises still set the span.
+    // Normalize a confirmed one-point dip run (x -> x-1... -> x) inside one known reset for rate
+    // baselines. Keep raw samples/times and reported usage untouched; a recovery above x is a real rise.
     const ratePts = pts.map((p) => ({ ...p, rateUsed: p.used }));
-    for (let i = 1; i < pts.length - 1; i++) {
-      const prev = pts[i - 1], p = pts[i], next = pts[i + 1];
-      const sameKnownReset = p.resetMs !== null && p.resetMs === prev.resetMs && p.resetMs === next.resetMs;
-      const confirmedDip = sameKnownReset && Math.abs(prev.used - p.used - 1) < 1e-9 && Math.abs(next.used - prev.used) < 1e-9;
-      if (confirmedDip) ratePts[i].rateUsed = prev.used;
+    for (let i = 1; i < pts.length - 1;) {
+      const prev = pts[i - 1], first = pts[i];
+      let end = i + 1;
+      while (end < pts.length - 1 && pts[end].resetMs === first.resetMs && Math.abs(pts[end].used - first.used) < 1e-9) end++;
+      const next = pts[end];
+      const sameKnownReset = first.resetMs !== null && first.resetMs === prev.resetMs && first.resetMs === next.resetMs;
+      const confirmedDip = sameKnownReset && Math.abs(prev.used - first.used - 1) < 1e-9 && Math.abs(next.used - prev.used) < 1e-9;
+      if (confirmedDip) for (let j = i; j < end; j++) ratePts[j].rateUsed = prev.used;
+      i = end;
     }
     const cur = ratePts.slice(start).filter((p) => p.atMs >= last.atMs - BURN_LOOKBACK_MS);
     const burn = burnForSpan(last.used - cur[0].rateUsed, last.atMs - cur[0].atMs) ?? 0;

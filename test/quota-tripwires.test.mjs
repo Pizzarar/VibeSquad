@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { readLimits } from "../server/limits-read.mjs";
+import { LimitStore } from "../runner/limits.mjs";
 import { ANTIGRAVITY_PROVIDER_ID } from "../server/provider-registry.mjs";
 import {
   checkBurnAlerts, checkWowAlerts, burnCrossings, wowCrossings, activeTripwireAlerts, isoWeek, startQuotaAlertWatcher,
@@ -70,6 +71,16 @@ function useLimitSamples(r, { resetsAt, samples, checkedMinutesAgo, provider = w
     fs.writeFileSync(path.join(dir, "limits-checked.json"), JSON.stringify({ [`${provider}|weekly`]: at(checkedMinutesAgo) }));
   }
   r.limits = readLimits(r.home, { now: T });
+}
+
+function useLimitStoreSamples(r, { resetsAt, samples, provider = wk(0, 0, resetsAt).provider }) {
+  const file = path.join(r.home, "runner", "limits.jsonl");
+  for (const [minutesAgo, usedPct, reset = resetsAt] of samples) {
+    // A fresh store models a runner restart: its in-memory dedupe cannot collapse repeated dip samples.
+    new LimitStore(file).record({ provider, window: "weekly", usedPct, resetsAt: reset }, T - minutesAgo * 60_000);
+  }
+  r.limits = readLimits(r.home, { now: T });
+  return file;
 }
 
 const resetAfterRollover = (hours) => new Date(T - hours * 3600_000 + 7 * DAY).toISOString();
@@ -203,14 +214,19 @@ test("burn: same-reset downward jitter never produces a negative recent rate", (
 test("burn: reset changes and unknown resets still identify a new window after a one-point dip", () => {
   const r = rig();
   const oldReset = inDays(4), newReset = inDays(3);
-  useLimitSamples(r, { resetsAt: newReset, samples: [[60, 99, oldReset], [30, 98, newReset], [0, 99, newReset]] });
+  useLimitSamples(r, { resetsAt: newReset, samples: [[60, 99, oldReset], [30, 98, newReset], [20, 98, newReset], [0, 99, newReset]] });
   assert.equal(r.limits[0].burnPctPerHour, 2);
   assert.equal(r.limits[0].recentBurnPctPerHour, 2);
   assert.equal(r.limits[0].recentBurnSpanMinutes, 30);
 
-  useLimitSamples(r, { resetsAt: null, samples: [[60, 50, null], [30, 49, null], [0, 50, null]] });
+  useLimitSamples(r, { resetsAt: null, samples: [[60, 50, null], [30, 49, null], [20, 49, null], [0, 50, null]] });
   assert.equal(r.limits[0].burnPctPerHour, 2);
   assert.equal(r.limits[0].recentBurnPctPerHour, 2);
+  assert.equal(r.limits[0].recentBurnSpanMinutes, 30);
+
+  useLimitSamples(r, { resetsAt: newReset, samples: [[60, 80], [30, 70], [20, 70], [0, 90]] });
+  assert.equal(r.limits[0].burnPctPerHour, 40, "a true usage reset still starts a new baseline");
+  assert.equal(r.limits[0].recentBurnPctPerHour, 40);
   assert.equal(r.limits[0].recentBurnSpanMinutes, 30);
 });
 
@@ -273,19 +289,54 @@ test("12-12 replay: Gemini weekly 21% in <4h after reset fires burn exactly once
   assert.match(r.pushes[0].title, /^Gemini weekly burning fast: .* · 21% used$/);
 });
 
-test("r2 M1: confirmed same-reset jitter is normalized at both lookback boundaries", () => {
+test("r2 M1: fresh LimitStore restarts normalize dip plateaus at both lookback boundaries", async () => {
   for (const firstMinutesAgo of [91, 121]) {
-    const r = rig();
-    const resetsAt = inDays(3);
-    useLimitSamples(r, { resetsAt, samples: [[firstMinutesAgo, 99], [11, 98], [0, 99]] });
-    const [limit] = r.limits;
-    assert.equal(limit.usedPct, 99, "normalization must not change reported usage");
-    assert.equal(limit.recentBurnPctPerHour, 0, `${firstMinutesAgo}m lookback has zero net consumption`);
-    assert.equal(limit.recentBurnSpanMinutes, 11);
-    assert.equal(limit.burnPctPerHour, 0);
-    assert.equal(limit.etaToCap, null);
-    assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+    for (const dipSamples of [1, 2, 5]) {
+      const r = rig();
+      const resetsAt = inDays(3);
+      const samples = [
+        [firstMinutesAgo, 99],
+        ...Array.from({ length: dipSamples }, (_, i) => [11 - i, 98]),
+        [0, 99],
+      ];
+      const file = useLimitStoreSamples(r, { resetsAt, samples });
+      const [limit] = r.limits;
+      assert.equal(limit.usedPct, 99, "normalization must not change reported usage");
+      assert.equal(limit.recentBurnPctPerHour, 0, `${firstMinutesAgo}m lookback has zero net consumption`);
+      assert.equal(limit.recentBurnSpanMinutes, 11);
+      assert.equal(limit.burnPctPerHour, 0);
+      assert.equal(limit.etaToCap, null);
+      assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+      assert.deepEqual(await r.burn(), []);
+      assert.deepEqual(r.pushes, []);
+
+      const raw = fs.readFileSync(file, "utf8").trim().split("\n").map(JSON.parse);
+      assert.deepEqual(raw.map((p) => p.usedPct), samples.map((p) => p[1]), "raw history keeps every duplicate dip sample");
+      assert.deepEqual(raw.map((p) => p.at), samples.map(([minutesAgo]) => new Date(T - minutesAgo * 60_000).toISOString()), "normalization preserves observation times");
+    }
   }
+});
+
+test("r2 M1: longer dip runs and repeated peaks normalize before both time cutoffs", () => {
+  const r = rig();
+  const samples = [[121, 99], [80, 98], [79, 98], [78, 98], [77, 98], [60, 99], [50, 99], [40, 98], [39, 98], [38, 98], [0, 99]];
+  useLimitStoreSamples(r, { resetsAt: inDays(3), samples });
+  const [limit] = r.limits;
+  assert.equal(limit.recentBurnPctPerHour, 0);
+  assert.equal(limit.recentBurnSpanMinutes, 80);
+  assert.equal(limit.burnPctPerHour, 0);
+  assert.equal(limit.etaToCap, null);
+  assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+});
+
+test("r2 M1: a recovery above the old level remains a real rise", () => {
+  const r = rig();
+  useLimitStoreSamples(r, { resetsAt: inDays(3), samples: [[121, 99], [30, 98], [20, 98], [0, 100]] });
+  const [limit] = r.limits;
+  assert.equal(limit.usedPct, 100);
+  assert.equal(limit.recentBurnPctPerHour, 4);
+  assert.equal(limit.recentBurnSpanMinutes, 30);
+  assert.equal(limit.burnPctPerHour, 4);
 });
 
 test("r2 M2: a sidecar-only poll matures the measured span without duplicate delivery", async () => {

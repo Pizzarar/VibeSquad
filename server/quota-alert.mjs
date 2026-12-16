@@ -302,7 +302,7 @@ export function activeTripwireAlerts(home, { now = Date.now(), limits = [] } = {
 }
 
 /**
- * Cheap interval watcher: only reads limits.jsonl when its mtime/size changed (quota + burn checks); one check in flight at a time.
+ * Cheap interval watcher: reads limits.jsonl only when the JSONL or checked-sidecar mtime/size changes (quota + burn checks); one check in flight at a time.
  * usa-98: the wow check (deps.readLedger) runs at most once per wowIntervalMs, independent of the limits file.
  */
 export function startQuotaAlertWatcher({ home, intervalMs = 30_000, wowIntervalMs = WOW_CHECK_INTERVAL_MS, stat = (f) => fs.statSync(f), setIntervalFn = setInterval, clearIntervalFn = clearInterval, ...deps } = {}) {
