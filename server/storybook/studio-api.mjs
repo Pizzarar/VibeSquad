@@ -4,9 +4,10 @@ import path from "node:path";
 import { gitWatch } from "../git-watch.mjs";
 import { listRepoWorktrees } from "../team-worktrees.mjs";
 import { MAX_ENTRIES, studioAdapter } from "./adapters/studio.mjs";
+import { initStudio } from "../../cli/story.mjs";
 import { runChecks } from "./checks/index.mjs";
 
-export const STUDIO_ROUTE = /^\/api\/storybook\/([a-zA-Z0-9_-]{1,64})\/(index|node|findings|path|dismiss)\/?$/;
+export const STUDIO_ROUTE = /^\/api\/storybook\/([a-zA-Z0-9_-]{1,64})\/(index|node|findings|path|dismiss|status|init)\/?$/;
 const snapshots = new Map();
 const MAX_SNAPSHOTS = 8;
 // Allow both loader inventories (story and dismissals) plus the root.
@@ -136,6 +137,19 @@ function questFindingNode(index, finding) {
   return { ...subject, recordKind: "quest", parent, data, location, deleted: quest.deleted };
 }
 
+function questStepNode(index, id) {
+  const [parent, slug] = id.split("#");
+  if (!slug) return;
+  const quest = index.symbols[parent];
+  if (quest?.kind !== "quest") return;
+  const step = quest.data.steps.findIndex(item => item.id === slug);
+  if (step < 0) return;
+  return {
+    id, kind: "quest-step", recordKind: "quest", parent, data: quest.data.steps[step],
+    location: { ...quest.location, pointer: "/steps/" + step }, deleted: quest.deleted,
+  };
+}
+
 export async function studioRequest({ key, action, query, resolve, read, signal }) {
   const since = query.get("since");
   if (since !== null && (action !== "index" || !/^[a-z0-9]{1,48}:\d{1,16}$/.test(since))) fail(400, "invalid cursor");
@@ -151,22 +165,45 @@ export async function studioRequest({ key, action, query, resolve, read, signal 
   if (!main) fail(404, "missing main checkout");
   const repo = await fs.promises.realpath(main);
   const root = path.join(repo, "studio");
+  const directoryStatus = () => {
+    const directory = fs.lstatSync(root, { throwIfNoEntry: false });
+    if (directory && !directory.isDirectory()) fail(409, "unsafe studio directory");
+    const present = Boolean(directory);
+    return {
+      present,
+      initialized: present && ["studio.yaml", "studio.yml"].some(name =>
+        fs.lstatSync(path.join(root, name), { throwIfNoEntry: false })),
+    };
+  };
+  if (action === "status") return { present: directoryStatus().present };
+  if (action === "init") {
+    if (directoryStatus().initialized) fail(409, "Studio is already initialized.");
+    if (signal.aborted) return;
+    try {
+      return await initStudio(repo);
+    } catch (error) {
+      if (error.code === "EEXIST" || error.message === "Studio is already initialized.") {
+        fail(409, "Studio is already initialized.");
+      }
+      throw error;
+    }
+  }
   if (action === "path") return { project: key, supported: false, steps: [] };
 
   const { seq, changed } = await gitWatch(root, since, { signature, signal });
   if (signal.aborted) return;
-  if (fs.lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) fail(409, "unsafe studio directory");
+  const { initialized } = directoryStatus();
   if (since && !changed) return { seq, changed };
   const { index, findings } = await snapshot(repo, key, seq);
   const { truncated } = index;
-  if (action === "index") return { seq, changed, truncated, index, findings };
+  if (action === "index") return { seq, changed, truncated, initialized, index, findings };
   if (action === "findings") return { seq, truncated, findings };
   // A partial load retains diagnostics and records but has no reference graph.
   // Neither lookups nor dismissals can rely on the resulting finding set.
   if (truncated) fail(409, index.errors[0].message);
   if (action === "node") {
     const related = findings.filter(f => f.subject.id === id);
-    const node = index.symbols[id] ?? index.flags[id] ?? questFindingNode(index, related[0]);
+    const node = index.symbols[id] ?? index.flags[id] ?? questFindingNode(index, related[0]) ?? questStepNode(index, id);
     if (!node) fail(404, "unknown node");
     const outbound = node.recordKind === "quest" && node.parent
       ? index.edges.filter(e => e.source.id === node.parent && e.location.pointer.startsWith(node.location.pointer + "/"))

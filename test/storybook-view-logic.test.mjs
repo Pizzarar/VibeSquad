@@ -288,11 +288,16 @@ export const getDarkroomTarget = () => null;
 export const takeDarkroomReplace = () => false;`,
   );
 
+  writeFileSync(join(dir, "studio.mjs"), `export const TEAMS = [{ id: "studio", studioEnabled: true }];
+export const useTeams = () => 0;
+export const StudioWorkspace = () => null;`);
+
   const sbCode = transformSync("StorybookView.tsx", readFileSync(new URL("../src/StorybookView.tsx", import.meta.url), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/^/, `import React from "./react.mjs";\n`)
     .replace(/import "\.\/storybook\.css";\n?/, "")
     .replace(/from "\.\/darkroomNavigation"/g, `from "./darkroomNavigation.mjs"`)
     .replace(/from "react"/g, `from "./react.mjs"`)
+    .replace(/from "\.\/(teams|storybook\/StudioWorkspace)"/g, `from "./studio.mjs"`)
     .replace(/from "(react-dom|\.\/MermaidView|\.\/pinMenuPlace|\.\/storybookLogic|\.\/ProjectTabs|\.\/StorybookHome|\.\/StorybookText|\.\/storybookReview|\.\/StorybookItems|\.\/StorybookGlossary|\.\/StorybookArc|\.\/StorybookSheet|\.\/StorybookMarks|\.\/storybookMarksLogic|\.\/storybookProgressLogic|\.\/storybookSuggestionsLogic|\.\/StorybookGuide|\.\/storybookGuideLogic)"/g, `from "./stub.mjs"`);
   writeFileSync(join(dir, "StorybookView.mjs"), sbCode);
 
@@ -315,6 +320,18 @@ export const takeDarkroomReplace = () => false;`,
     render(projectId);
     return { inst, render, unmount };
   }
+
+  test("an opted-in Squad can open Studio without a legacy adapter probe", async () => {
+    const { useStorybookMissing, useStorybookPresent } = await loadMod();
+    const before = fetchCalls.length;
+    const missing = mountHook(useStorybookMissing, "studio");
+    const present = mountHook(useStorybookPresent, "studio");
+    assert.equal(missing.inst.value, false);
+    assert.equal(present.inst.value, true);
+    assert.equal(fetchCalls.length, before);
+    missing.unmount();
+    present.unmount();
+  });
 
   test("5xx / network error → window focus → re-probe → 200 flips useStorybookPresent to true", async () => {
     const { useStorybookPresent } = await loadMod();

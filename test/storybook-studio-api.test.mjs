@@ -56,10 +56,10 @@ function fixture(project) {
   return { call, studio, repo };
 }
 
-test("all five Studio routes require owner proof, including on loopback", async () => {
+test("Studio routes require owner proof, including on loopback", async () => {
   const { call, studio } = fixture("game");
   const { findings } = await call("findings");
-  for (const route of ["index", "node?id=dlg.arrival%23aside", "findings", "path", "dismiss"]) {
+  for (const route of ["index", "node?id=dlg.arrival%23aside", "findings", "path", "status", "dismiss"]) {
     const body = route === "dismiss" ? { id: findings[0].id, reason: "test" } : undefined;
     for (const headers of [{}, tester, agent]) await call(route, 403, headers, body);
     await call(route, 200, owner, body);
@@ -69,6 +69,27 @@ test("all five Studio routes require owner proof, including on loopback", async 
   assert.equal(fs.readdirSync(path.join(studio, "findings/dismissed")).length, 3);
   await call("dismiss", 405);
   await call("index", 405, owner, {});
+});
+
+test("Init is owner-only, shares the CLI starter, and keeps existing files", async () => {
+  const { call, studio } = fixture("initgame");
+  fs.rmSync(studio, { recursive: true });
+  assert.deepEqual(await call("status"), { present: false });
+  assert.equal((await call("index")).initialized, false);
+  for (const headers of [{}, tester, agent]) await call("init", 403, headers, {});
+  assert.equal(fs.existsSync(studio), false);
+  await call("init", 405);
+  const result = await call("init", 200, paired, {});
+  assert.equal(result.starter, "generic");
+  assert.ok(result.files.includes("studio/.gdignore"));
+  assert.ok(result.files.some(file => file.startsWith("studio/schemas/entity-types/")));
+  const config = path.join(studio, "studio.yaml");
+  const original = fs.readFileSync(config, "utf8");
+  assert.equal(parse(original).schemaVersion, 1);
+  assert.deepEqual(await call("status"), { present: true });
+  assert.equal((await call("index")).initialized, true);
+  await call("init", 409, owner, {});
+  assert.equal(fs.readFileSync(config, "utf8"), original);
 });
 
 test("node, findings, path and index share a cursor and cache", async () => {
@@ -82,6 +103,9 @@ test("node, findings, path and index share a cursor and cache", async () => {
   assert.deepEqual(graph.index.symbols["dlg.arrival#aside"], card.node);
   assert.deepEqual(graph.findings, lint.findings);
   assert.equal(card.findings[0].rule, "NAR002");
+  const step = await call("node?id=quest.collect_shells%23search");
+  assert.equal(step.node.data.text, "Search the beach.");
+  assert.equal(step.node.location.pointer, "/steps/0");
   assert.deepEqual(await call("path"), { project: "cards", supported: false, steps: [] });
   const cache = path.join(process.env.VIBESQUAD_HOME, "cache/cards/story-index.json");
   for (const finding of lint.findings) {

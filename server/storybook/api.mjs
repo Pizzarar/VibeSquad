@@ -291,7 +291,7 @@ export function handleStorybookRoute(req, res, deps = {}) {
   const studio = STUDIO_ROUTE.exec(p);
   if (studio) {
     const [, project, action] = studio;
-    const method = action === "dismiss" ? "POST" : "GET";
+    const method = ["dismiss", "init"].includes(action) ? "POST" : "GET";
     if (req.method !== method) {
       res.setHeader("allow", method);
       sendJson(res, 405, { error: "method not allowed" });

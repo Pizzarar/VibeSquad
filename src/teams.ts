@@ -82,6 +82,7 @@ export type TeamDef = {
   leadHardCapTokens?: number;
   /** Per-Squad "Crunch mode" (field kept as vibeMode): Buddies and Leads act on their leans. Off when absent. */
   vibeMode?: boolean;
+  studioEnabled?: boolean;
   /** Per-Squad standing lane pointers for header quick-chips (docs/PLAN_PROJECT_CHIPS_WORKFLOWS.md). */
   quickLanes?: { bugs?: string; workflows?: string };
   /** B11a: the project folder this Squad sits in (a `FolderDef.name`); none = unfoldered (always awake). */

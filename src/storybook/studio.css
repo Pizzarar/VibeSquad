@@ -1,0 +1,117 @@
+.studio-workspace {
+  width: min(100%, 1200px);
+  margin-inline: auto;
+  padding: 20px 24px 40px;
+  display: grid;
+  gap: 14px;
+  overflow-wrap: anywhere;
+}
+.studio-columns {
+  display: grid;
+  grid-template-columns: minmax(230px, 300px) minmax(0, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+.studio-panel {
+  min-width: 0;
+  padding: 16px;
+  border: 1px solid var(--sb-line);
+  border-radius: 10px;
+  background: var(--sb-panel);
+}
+.studio-panel h3 { margin: 0 0 12px; font-size: 16px; }
+.studio-panel p { margin: 8px 0; }
+.studio-alert {
+  margin: 0;
+  padding: 12px 16px;
+  border: 1px solid var(--sb-warn);
+  border-radius: 8px;
+  background: var(--sb-panel);
+}
+.studio-workspace :is(input[type="search"], select, textarea) {
+  min-height: 44px;
+  padding: 8px 10px;
+  border: 1px solid var(--sb-line);
+  border-radius: 6px;
+  background: var(--sb-bg);
+  color: var(--sb-text);
+  font: inherit;
+}
+.studio-outline input[type="search"], .studio-findings textarea { width: 100%; }
+.studio-check { display: flex; align-items: center; gap: 8px; min-height: 44px; }
+.studio-outline-list {
+  max-height: min(40dvh, 540px);
+  overflow-y: auto;
+  scrollbar-gutter: stable;
+  padding: 2px 4px;
+}
+.studio-outline h4 { margin: 12px 0 4px; color: var(--sb-text2); font-size: 13px; }
+.studio-outline-list section:first-child h4 { margin-top: 0; }
+.studio-outline ul, .studio-findings > ul, .studio-refs ul { margin: 0; padding: 0; list-style: none; }
+.studio-outline li ul { padding-left: 12px; }
+.studio-outline-button {
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--sb-text);
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+.studio-outline-button:hover, .studio-outline-button[aria-current="true"] {
+  border-color: var(--sb-accent);
+  background: var(--sb-panel2);
+}
+.studio-outline-button[aria-current="true"] { font-weight: 700; }
+.studio-card-title { margin: 0; font-size: clamp(20px, 3vw, 26px); line-height: 1.2; }
+.studio-card > .sb-quote { margin: 14px 0; }
+.studio-card h3:focus { outline: none; }
+.studio-fields { display: grid; gap: 8px; margin: 14px 0; }
+.studio-fields dt { font-weight: 600; color: var(--sb-text2); }
+.studio-fields dd { margin: 0; }
+.studio-fields dd dl { padding-inline-start: 12px; margin: 4px 0; }
+.studio-fields dd ul { margin: 4px 0; padding-inline-start: 20px; }
+.studio-refs h4 { margin: 12px 0 6px; }
+.studio-refs li, .studio-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
+.studio-refs button { max-width: 100%; overflow-wrap: anywhere; }
+.studio-empty .sb-btn { margin-top: 8px; }
+.studio-primary { background: var(--sb-accent); color: var(--sb-on-accent); }
+.studio-drawer { padding: 0; }
+.studio-drawer-toggle {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  min-height: 48px;
+  width: 100%;
+  padding: 8px 16px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: var(--sb-text);
+  font: inherit;
+  font-weight: 700;
+  text-align: left;
+  cursor: pointer;
+}
+.studio-findings { padding: 12px 16px 16px; border-top: 1px solid var(--sb-line); }
+.studio-findings > ul { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr)); gap: 8px; margin-top: 10px; }
+.studio-finding { border: 1px solid var(--sb-line); border-inline-start-width: 4px; border-radius: 6px; padding: 10px; }
+.studio-finding.sb-sev-error { border-inline-start-color: var(--sb-bad); }
+.studio-finding.sb-sev-warn { border-inline-start-color: var(--sb-warn); }
+.studio-findings textarea { display: block; min-height: 80px; }
+
+@media (max-width: 600px) {
+  .studio-workspace { padding: 12px 12px 28px; }
+  .studio-columns { grid-template-columns: minmax(0, 1fr); }
+  .studio-outline-list { max-height: 170px; }
+  .studio-head.sb-head { flex-wrap: wrap; }
+  .studio-head .sb-title { flex: 1 1 90px; }
+  .studio-panel { padding: 12px; }
+  .studio-drawer { padding: 0; }
+  .studio-findings { padding: 10px 12px 12px; }
+  .studio-workspace :is(input[type="search"], select, textarea) { font-size: 16px; }
+}

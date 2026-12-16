@@ -77,7 +77,7 @@ async function writeAtomic(file, content, replace = false) {
   }
 }
 
-async function initStudio(repo, starter) {
+export async function initStudio(repo, starter = "generic") {
   await directoryAt(repo, "studio", true);
   const config = path.join(repo, "studio", "studio.yaml");
   if (await fileInfo(config) || await fileInfo(path.join(repo, "studio", "studio.yml"))) {
@@ -308,7 +308,7 @@ export async function commandStory(argv, {
       return 0;
     }
     if (name === "init") {
-      const result = await initStudio(repo, values.starter ?? "generic");
+      const result = await initStudio(repo, values.starter);
       print(result, result.files.map(file => `Created ${file}`));
       return 0;
     }

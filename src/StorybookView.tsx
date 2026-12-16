@@ -29,6 +29,8 @@ import { StorybookGuide } from "./StorybookGuide";
 import { setGuideDismissed, shouldAutoOpenGuide, type GuideStep } from "./storybookGuideLogic";
 import { hasSessionError } from "./storybookMarksLogic";
 import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
+import { TEAMS, useTeams } from "./teams";
+import { StudioWorkspace } from "./storybook/StudioWorkspace";
 import "./storybook.css";
 
 // ── open/close store (module-level, like openOverlay) ───────────────────────────
@@ -123,6 +125,9 @@ export function useStorybookTarget(): Target {
   return useSyncExternalStore((cb) => { subs.add(cb); return () => { subs.delete(cb); }; }, () => target, () => null);
 }
 
+const studioEnabledFor = (projectId: string | null) =>
+  projectId != null && TEAMS.some(team => team.id.toLowerCase() === projectId.toLowerCase() && team.studioEnabled === true);
+
 /** One shared probe status per project behind the ⋯ menu, the topbar tabs and the phone drawer:
  *  unknown = not fetched yet; present = HEAD 2xx; missing = HEAD 404. Non-2xx / network errors clear the entry so the next read retries. */
 const probe = new Map<string, "unknown" | "present" | "missing">();
@@ -136,6 +141,7 @@ const subscribeProbe = (cb: () => void) => { probeSubs.add(cb); return () => { p
 const probeEmit = () => probeSubs.forEach((f) => f());
 /** Known-missing probe (UX R18 m6): true once a project is known to have no Storybook (404), so the ⋯ menu can hide. */
 export function probeStorybook(projectId: string): boolean {
+  if (studioEnabledFor(projectId)) return false;
   if (!probe.has(projectId)) {
     probe.set(projectId, "unknown");
     // Only a definite 404 means "no Storybook"; a 2xx means present; network errors / 5xx are forgotten so the next read retries.
@@ -151,7 +157,7 @@ export function probeStorybook(projectId: string): boolean {
 
 /** Pure cache read (no fetch): true once a project is known to have no Storybook (404). */
 export function isStorybookMissing(projectId: string): boolean {
-  return probe.get(projectId) === "missing";
+  return !studioEnabledFor(projectId) && probe.get(projectId) === "missing";
 }
 
 function reprobeStorybook(projectId: string): void {
@@ -198,25 +204,29 @@ function useStorybookProbe(projectId: string | null): void {
 
 /** Subscribe to the known-missing probe and re-render when it resolves (useStorybookTarget pattern). */
 export function useStorybookMissing(projectId: string | null): boolean {
+  useTeams();
+  const studio = studioEnabledFor(projectId);
   const isMissing = useSyncExternalStore(
     subscribeProbe,
     () => (projectId ? probe.get(projectId) === "missing" : false),
     () => false,
   );
-  useStorybookProbe(projectId);
-  return isMissing;
+  useStorybookProbe(studio ? null : projectId);
+  return !studio && isMissing;
 }
 
 /** True only once a project is KNOWN to have a Storybook (HEAD 2xx) — never optimistic, so the topbar tabs
  *  don't flicker for projects that have none. Built on the same probe store/emitter as useStorybookMissing. */
 export function useStorybookPresent(projectId: string | null): boolean {
+  useTeams();
+  const studio = studioEnabledFor(projectId);
   const isPresent = useSyncExternalStore(
     subscribeProbe,
     () => (projectId ? probe.get(projectId) === "present" : false),
     () => false,
   );
-  useStorybookProbe(projectId);
-  return isPresent;
+  useStorybookProbe(studio ? null : projectId);
+  return studio || isPresent;
 }
 
 // ── data ─────────────────────────────────────────────────────────────────────────
@@ -574,7 +584,19 @@ function Findings({ items: allItems, idx, card, active, setActive, scope: scopeI
 }
 
 // ── the view ─────────────────────────────────────────────────────────────────────
-export function StorybookView({ projectId, name, onClose, initial, needsYou = 0, onNeedsYou }: { projectId: string; name: string; onClose: () => void; initial?: SbSnapshot; needsYou?: number; onNeedsYou?: () => void }) {
+type StorybookViewProps = {
+  projectId: string; name: string; onClose: () => void; initial?: SbSnapshot;
+  needsYou?: number; onNeedsYou?: () => void;
+};
+
+export function StorybookView(props: StorybookViewProps) {
+  useTeams();
+  return studioEnabledFor(props.projectId)
+    ? <StudioWorkspace key={props.projectId} {...props} />
+    : <EfiStorybookView {...props} />;
+}
+
+function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onNeedsYou }: StorybookViewProps) {
   const [state, setState] = useState<LoadState>(initial ? { kind: "ok", snap: initial } : { kind: "loading" });
   const [notice, setNotice] = useState<string | null>(null);
   const [checked, setChecked] = useState<string | null>(null);
