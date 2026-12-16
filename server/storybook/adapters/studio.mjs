@@ -4,13 +4,23 @@ import { constants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Ajv from "ajv";
-import { parseDocument } from "yaml";
+import { Composer, Lexer, Parser, isAlias, isMap, visit } from "yaml";
 import { listRepoWorktrees } from "../../team-worktrees.mjs";
 
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
 const MAX_ENTRIES = 2048;
-const MAX_ALIAS_COUNT = 16;
+const MAX_PATH_BYTES = 512;
+const MAX_FILE_TOKENS = 16_384;
+const MAX_TOTAL_TOKENS = 160_000;
+const MAX_YAML_DEPTH = 32;
+const MAX_MAP_KEYS = 2048;
+const MAX_KEY_BYTES = 256;
+const MAX_ERRORS = 256;
+const MAX_ERROR_BYTES = 256 * 1024;
+const MAX_GRAPH_ITEMS = 12_000;
+const MAX_GRAPH_BYTES = 4 * 1024 * 1024;
+const MAX_CACHE_BYTES = 16 * 1024 * 1024;
 const MAX_SCHEMA_NODES = 128;
 const MAX_SCHEMA_LIST = 32;
 const PROJECT_SCHEMA_KEYWORDS = new Set([
@@ -41,13 +51,38 @@ const inside = (dir, candidate) => {
   return relative === "" || (relative !== ".." && !relative.startsWith(".." + path.sep) && !path.isAbsolute(relative));
 };
 
+function jsonBytes(value) {
+  return Buffer.byteLength(JSON.stringify(value));
+}
+
+function errorBuffer(folder) {
+  const items = [];
+  let bytes = 0;
+  let limited = false;
+  return {
+    items,
+    push(error) {
+      if (limited) return;
+      const next = jsonBytes(error);
+      if (items.length === MAX_ERRORS - 1 || bytes + next > MAX_ERROR_BYTES - 4096) {
+        limited = true;
+        items.push(loadError("NAR010", { kind: "studio", id: folder }, { file: folder, pointer: "" },
+          "Studio diagnostic limit reached; additional errors omitted"));
+        return;
+      }
+      bytes += next;
+      items.push(error);
+    },
+  };
+}
+
 function loadError(rule, subject, location, message) {
-  return { rule, subject, location, message };
+  return { rule, subject, location, message: message.slice(0, 512) };
 }
 
 let schemaValidators;
 async function validators() {
-  const ajv = new Ajv({ allErrors: true, strict: true, strictRequired: false, ownProperties: true });
+  const ajv = new Ajv({ strict: true, strictRequired: false, ownProperties: true });
   const schemas = await Promise.all(["common", ...layouts.map(([, kind]) => kind)].map(async (kind) => {
     const schema = JSON.parse(await fs.readFile(new URL(kind + ".schema.json", schemaDir), "utf8"));
     ajv.addSchema(schema);
@@ -91,7 +126,9 @@ async function inventory(root, folder, errors) {
           break;
         }
         const name = prefix + child.name;
-        if (child.isSymbolicLink()) {
+        if (Buffer.byteLength(folder + "/" + name) > MAX_PATH_BYTES) {
+          fileError(errors, folder, "Studio path exceeds " + MAX_PATH_BYTES + " bytes");
+        } else if (child.isSymbolicLink()) {
           fileError(errors, folder + "/" + name, "Symbolic links are not supported in Studio");
         } else if (child.isDirectory()) {
           await scan(name + "/");
@@ -136,6 +173,44 @@ async function readYaml(file, budget) {
   }
 }
 
+function* yamlTokens(source, budget) {
+  const parser = new Parser();
+  let count = 0;
+  for (const token of new Lexer().lex(source)) {
+    if (budget.tokens >= MAX_TOTAL_TOKENS) throw new Error("Studio YAML token budget exceeded");
+    budget.tokens++;
+    if (++count > MAX_FILE_TOKENS) throw new Error("YAML file token limit exceeded");
+    yield* parser.next(token);
+    if (parser.stack.length > MAX_YAML_DEPTH) throw new Error("YAML nesting limit exceeded");
+  }
+  yield* parser.end();
+}
+
+function parseYaml(source, budget) {
+  const composer = new Composer({ stringKeys: true, uniqueKeys: false, merge: false });
+  let doc;
+  for (const next of composer.compose(yamlTokens(source, budget), true, source.length)) {
+    if (doc) throw new Error("Expected one YAML document");
+    doc = next;
+  }
+  if (doc.errors.length) throw new Error(doc.errors[0].message);
+  visit(doc, {
+    Node(_key, node) {
+      if (isAlias(node)) throw new Error("YAML aliases are not supported in Studio");
+      if (!isMap(node)) return;
+      if (node.items.length > MAX_MAP_KEYS) throw new Error("YAML mapping key limit exceeded");
+      const keys = new Set();
+      for (const { key } of node.items) {
+        const name = key?.value ?? "";
+        if (Buffer.byteLength(name) > MAX_KEY_BYTES) throw new Error("YAML key byte limit exceeded");
+        if (keys.has(name)) throw new Error("Duplicate YAML key " + JSON.stringify(name));
+        keys.add(name);
+      }
+    },
+  });
+  return doc.toJS({ maxAliasCount: 0 });
+}
+
 // Inspect schema positions before passing any project input to Ajv's meta-validator or compiler.
 function projectSchemaIssue(schema) {
   const stack = [[schema, "/schema"]];
@@ -178,7 +253,7 @@ async function readRecords(root, folder, files, errors) {
   const typeAjv = new Ajv({ strict: false, ownProperties: true, addUsedSchema: false });
   const types = new Map();
   const records = [];
-  const budget = { input: 0, parsed: 0 };
+  const budget = { input: 0, parsed: 0, tokens: 0 };
   for (const { name, regular } of files) {
     const layout = layouts.find(([pattern]) => pattern.test(name));
     if (!layout) continue;
@@ -188,11 +263,8 @@ async function readRecords(root, folder, files, errors) {
     let data;
     try {
       if (!regular) throw new Error("expected a regular YAML file");
-      const doc = parseDocument(await readYaml(path.join(root, name), budget), { stringKeys: true });
-      if (doc.errors.length) throw new Error(doc.errors.map((error) => error.message).join("\n"));
-      const parsed = doc.toJS({ maxAliasCount: MAX_ALIAS_COUNT });
-      // Serializing here also rejects recursive aliases before validation.
-      const bytes = Buffer.byteLength(JSON.stringify(parsed));
+      const parsed = parseYaml(await readYaml(path.join(root, name), budget), budget);
+      const bytes = jsonBytes(parsed);
       if (budget.parsed + bytes > MAX_TOTAL_BYTES) {
         throw new Error("Parsed Studio YAML total exceeds " + MAX_TOTAL_BYTES + " bytes");
       }
@@ -234,15 +306,27 @@ async function readRecords(root, folder, files, errors) {
   return records;
 }
 
+class GraphLimitError extends Error {}
+
 function makeGraph(records, errors) {
   const symbols = new Map();
   const flags = new Map();
   const bareFlags = new Map();
   const edges = [];
   const declarations = [];
+  let bytes = 0;
+
+  function account(entry, lookupKey = "") {
+    bytes += jsonBytes(entry) + jsonBytes(lookupKey) + 16;
+    if (edges.length + declarations.length >= MAX_GRAPH_ITEMS || bytes > MAX_GRAPH_BYTES) {
+      throw new GraphLimitError("Studio graph limit exceeded");
+    }
+  }
 
   function declare(record, kind, id, data, pointer = "", parent = null, deleted = data.deleted === true) {
-    const declaration = { kind, recordKind: record.kind, id, data, location: located(record, pointer), parent, deleted };
+    const metadata = { kind, recordKind: record.kind, id, location: located(record, pointer), parent, deleted };
+    account(metadata, id);
+    const declaration = { ...metadata, data };
     declarations.push(declaration);
     return declaration;
   }
@@ -278,8 +362,10 @@ function makeGraph(records, errors) {
     const subject = { kind: source.kind, id: source.id };
     const location = located(source, source.location.pointer + pointer);
     const status = target?.deleted ? "deleted" : target ? "resolved" : "unresolved";
-    edges.push({ source: subject, relation, ref, target: target ? { kind: target.kind, id: target.id } : null,
-      status, location, ...(value === undefined ? {} : { value }) });
+    const edge = { source: subject, relation, ref, target: target ? { kind: target.kind, id: target.id } : null,
+      status, location, ...(value === undefined ? {} : { value }) };
+    account(edge);
+    edges.push(edge);
     if (status === "unresolved") errors.push(loadError("NAR004", subject, location,
       message ?? (relation.startsWith("flag-") && (bareFlags.get(ref)?.length ?? 0) > 1
         ? "Ambiguous flag reference " + JSON.stringify(ref)
@@ -387,14 +473,17 @@ async function writeCache(index, home, studioRoot) {
   if (inside(studioRoot, directory) || inside(studioRoot, await canonical(directory))) {
     throw new Error("Storybook cache must be outside studio");
   }
+  const payload = JSON.stringify(cacheData(index)) + "\n";
+  if (Buffer.byteLength(payload) > MAX_CACHE_BYTES) return false;
   await fs.mkdir(directory, { recursive: true });
   const temporary = path.join(directory, ".story-index-" + randomUUID() + ".tmp");
   try {
-    await fs.writeFile(temporary, JSON.stringify(cacheData(index)) + "\n", { flag: "wx" });
+    await fs.writeFile(temporary, payload, { flag: "wx" });
     await fs.rename(temporary, path.join(directory, "story-index.json"));
   } finally {
     await fs.rm(temporary, { force: true });
   }
+  return true;
 }
 
 /**
@@ -405,7 +494,7 @@ async function writeCache(index, home, studioRoot) {
  */
 export async function loadStudioIndex({ repo, squad, studioDir = "studio",
   home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad") }) {
-  if (typeof squad !== "string" || !/^[a-z0-9_-]+$/i.test(squad)) throw new Error("Invalid Storybook Squad ID");
+  if (typeof squad !== "string" || !/^[a-z0-9_-]{1,128}$/i.test(squad)) throw new Error("Invalid Storybook Squad ID");
   const [main] = listRepoWorktrees(repo);
   if (!main || main.bare) throw new Error("Storybook Studio requires a main checkout");
   const checkout = await fs.realpath(main.path);
@@ -416,7 +505,8 @@ export async function loadStudioIndex({ repo, squad, studioDir = "studio",
   const root = path.resolve(checkout, studioDir);
   if (root === checkout || !inside(checkout, root)) throw new Error("Studio folder must be inside the main checkout");
   const folder = path.relative(checkout, root).split(path.sep).join("/");
-  const errors = [];
+  if (Buffer.byteLength(folder) > MAX_PATH_BYTES) throw new Error("Studio folder path exceeds " + MAX_PATH_BYTES + " bytes");
+  const errors = errorBuffer(folder);
   let directory = checkout;
   for (const part of folder.split("/")) {
     directory = path.join(directory, part);
@@ -435,16 +525,25 @@ export async function loadStudioIndex({ repo, squad, studioDir = "studio",
       break;
     }
   }
-  const files = errors.length ? [] : await inventory(root, folder, errors);
-  if (!errors.some((error) => error.location.file === folder) &&
+  const files = errors.items.length ? [] : await inventory(root, folder, errors);
+  if (!errors.items.some((error) => error.location.file === folder) &&
       !files.some(({ name }) => /^studio\.ya?ml$/.test(name))) {
     const file = folder + "/studio.yaml";
     errors.push(loadError("NAR010", { kind: "studio", id: file }, { file, pointer: "" }, "Missing studio.yaml"));
   }
   const records = await readRecords(root, folder, files, errors);
+  let graph;
+  try {
+    graph = makeGraph(records, errors);
+  } catch (error) {
+    if (!(error instanceof GraphLimitError)) throw error;
+    fileError(errors, folder, error.message);
+    // Partial declarations would turn valid references into false broken refs.
+    graph = { declarations: [], symbols: {}, flags: {}, edges: [] };
+  }
   const index = { schemaVersion: 2, squad, folder, files: files.filter(({ regular }) => regular)
-    .map(({ name }) => folder + "/" + name), records, ...makeGraph(records, errors), errors };
-  await writeCache(index, home, root);
+    .map(({ name }) => folder + "/" + name), records, ...graph, errors: errors.items };
+  if (!await writeCache(index, home, root)) fileError(errors, folder, "Studio cache byte limit exceeded");
   return index;
 }
 

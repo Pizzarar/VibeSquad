@@ -32,9 +32,19 @@ IDs use `<type>.<slug>`, such as `npc.ada`, `quest.light_beacon`, and
 Keep deleted entities, quests, and dialogues as tombstones with `deleted: true`
 and their original identifiers. An entity ID prefix must match its declared
 `type`. The `faction` and `home` references must resolve to a faction and a
-location respectively. Studio reads up to 2,048 directory entries, 256 KiB per YAML file, and
-8 MiB each of source and parsed YAML. The loader reports unreadable content,
-symbolic links, and files that exceed those limits as schema errors.
+location respectively. Studio reads up to 2,048 directory entries and accepts
+relative paths up to 512 bytes. YAML input is limited to 256 KiB and 16,384
+lexer tokens per file, with project totals of 8 MiB each for source and
+parsed data and 160,000 lexer tokens. The parser allows up to 32 levels on
+its syntax stack and 2,048 keys per mapping, at most 256 bytes each. It reports
+duplicate keys and does not expand YAML aliases. Bundled and project schema
+validators stop at the first failure for each record.
+
+The loader keeps up to 256 diagnostics within 256 KiB, including a notice
+when it omits further diagnostics. A graph over 12,000 declarations and
+edges combined or 4 MiB of graph metadata is omitted and reported as a
+schema error. The parsed records remain available. Cache writes are capped at
+16 MiB.
 
 Derived caches and indexes live outside `studio/`. The in-memory index and
 disk cache both report `schemaVersion: 2`. The disk cache stores document data
