@@ -66,7 +66,7 @@ import { drainGuard as restartDrainGuard, drainGuardMessage, drainSkippedNote } 
 import { DEFAULT_PACK_PROFILES, findProfile, legacyProfileRole, loadProfiles, providerModesView } from "../server/profiles.mjs";
 import { liveRoles, roleProfileLabel } from "../server/spawn-route.mjs";
 import { isHiddenRole } from "../server/role-route.mjs";
-import { roleRungs as rankedRungs } from "../server/headroom-spill.mjs";
+import { isRegistryOrder, rankRoleWalk, roleRungs as rankedRungs } from "../server/headroom-spill.mjs";
 import { registryRow, modelRows, rungModels, modeRow, providerModeKey } from "../server/provider-registry.mjs";
 import { loadTierLadder } from "../server/stakes-ladder.mjs";
 import { activeCoordinatorProviderIds, capKin, normalizeProviderFamily, quotaWindowCaps, readLiveCapDoc, setProviderCapped } from "../server/provider-failover.mjs";
@@ -1681,22 +1681,23 @@ function commandProfiles(flags) {
   // Hidden roles (work-order) still route but are left out of the text listing; --json keeps them with hidden=true.
   // Filtered (--role/--name) and --json output keep today's profile shape.
   const roles = liveRoles(profiles);
+  const ladder = loadTierLadder();
   const roleRows = Object.entries(roles).map(([key, r]) => ({
     key,
     name: r.name,
     label: roleProfileLabel(key, roles),
     tier: r.tier,
     providers: [...(r.providers ?? [])],
-    rungs: roleRungs(key, r),
+    ...roleRungView(key, r, ladder, flags.roles),
     ...(isHiddenRole(key, roles) ? { hidden: true } : {}),
   }));
   const listedRows = roleRows.filter((r) => !r.hidden);
   if (flags.roles) {
     if (flags.json) {
-      process.stdout.write(JSON.stringify({ roles: roleRows, ladder: loadTierLadder(), models: modelRows().map(({ id, pool, status }) => ({ id, pool, status })) }, null, 2) + "\n");
+      process.stdout.write(JSON.stringify({ roles: roleRows, ladder, models: modelRows().map(({ id, pool, status }) => ({ id, pool, status })) }, null, 2) + "\n");
       return 0;
     }
-    writeRoleRows(listedRows);
+    writeRoleRows(listedRows, ladder, true);
     return 0;
   }
 
@@ -1729,7 +1730,7 @@ function commandProfiles(flags) {
   const unfiltered = !wantRole && !wantName;
   let shown = matched;
   if (unfiltered) {
-    writeRoleRows(listedRows);
+    writeRoleRows(listedRows, ladder);
     if (!flags.aliases) {
       // Roles only: custom (non-legacy) profiles are still spawnable by name, so they stay listed; old names are counted.
       // R1 fu: UX Reviewer - Opus is now a hidden alias of the UX Review role (was listed by name, idea-732).
@@ -1766,28 +1767,47 @@ function writeProfileRow(p, suffix, includeNotes) {
 }
 
 /** idea-732: a role's model per provider, from the same tier ladder spawn routing reads (role tier -> ladder rung). */
-function roleRungs(key, r) {
-  const ladder = loadTierLadder();
-  const out = {};
+function roleRungView(key, r, ladder, includeCapabilities) {
+  const picks = new Map();
   for (const prov of r.providers ?? []) {
     const [x] = rankedRungs(prov, r.tier, key, ladder[prov]?.[r.tier]);
-    if (x?.model) out[prov] = `${x.model}${x.effort ? `/${x.effort}` : ""}`;
+    if (x?.model) picks.set(prov, x);
   }
-  return out;
+  const rungs = Object.fromEntries([...picks].map(([pool, x]) => [pool, `${x.model}${x.effort ? `/${x.effort}` : ""}`]));
+  if (!includeCapabilities) return { rungs };
+
+  // Apply the same reordering condition as the role walk to the displayed tier and rungs.
+  const ranked = isRegistryOrder(key, r.providers) && [...picks.values()].every(x => x.row)
+    ? rankRoleWalk([...picks.keys()], key, pool => picks.get(pool))
+    : [];
+  const positions = new Map(ranked.map((pool, index) => [pool, index + 1]));
+  const capabilities = Object.fromEntries([...picks].map(([pool, { row }]) => {
+    const scoreSource = row?.roleScores?.[key] ? row.scoreSource : null;
+    return [pool, { rank: scoreSource ? positions.get(pool) ?? null : null, scoreSource }];
+  }));
+  return { rungs, capabilities };
 }
 
 /** `vs profiles` roles block: one line per role (label, default tier, provider order), then the tier ladder. */
-function writeRoleRows(roleRows) {
+function writeRoleRows(roleRows, ladder, showCapabilities = false) {
   process.stdout.write("Roles (spawn with profile=<label>; stakes picks the model: tierA-* -> top, mechanical -> cheap; provider/model to override):\n");
+  if (showCapabilities) {
+    process.stdout.write("Capability ranks preview the listed tier. Live routing also considers modes, quotas, and Review writer lineage.\n");
+  }
   for (const r of roleRows) {
-    process.stdout.write(`${r.name} · label=${r.label} · tier=${r.tier} · ${Object.entries(r.rungs ?? {}).map(([k, v]) => `${k}=${v}`).join(" > ")}\n`);
+    const rungs = Object.entries(r.rungs).map(([pool, model]) => {
+      const capability = r.capabilities?.[pool];
+      const source = capability?.scoreSource ? ` · scoreSource=${capability.scoreSource}` : "";
+      return `${pool}=${model}${capability ? ` [rank=${capability.rank ?? "-"}${source}]` : ""}`;
+    });
+    process.stdout.write(`${r.name} · label=${r.label} · tier=${r.tier} · ${rungs.join(" > ")}\n`);
   }
   const trials = modelRows().filter(row => row.status === "trial").map(row => row.id);
   if (trials.length) process.stdout.write("\nTrial (explicit picks only) · " + trials.join(", ") + "\n");
   process.stdout.write("\nTier ladder (provider: top | mid | cheap):\n");
   const formatModel = (x) => (x?.model ? `${x.model}${x.effort ? `/${x.effort}` : ""} [${registryRow(x.model)?.status ?? "custom"}]` : "-");
   const rung = x => rungModels(x).map(formatModel).join(", ") || "-";
-  for (const [fam, rungs] of Object.entries(loadTierLadder())) {
+  for (const [fam, rungs] of Object.entries(ladder)) {
     process.stdout.write(`${fam}: ${rung(rungs.top)} | ${rung(rungs.mid)} | ${rung(rungs.cheap)}\n`);
   }
 }

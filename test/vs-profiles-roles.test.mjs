@@ -8,17 +8,19 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
+import { modelRowOf } from "../server/provider-registry.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 const CLI = join(REPO_ROOT, "cli", "vs.mjs");
 
-function setup(t) {
+function setup(t, ladder) {
   const dir = mkdtempSync(join(tmpdir(), "vs-profiles-r1-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const profilesPath = join(dir, "profiles.json");
   const legacy = ["Lead - Claude", "Lead - Gemini", "Implement - Sonnet", "Planner - Sonnet"].map((n) => DEFAULT_PACK_PROFILES.find((p) => p.name === n));
   const custom = { id: "c1", name: "My Custom", role: "worker", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto", notes: "mine" };
   writeFileSync(profilesPath, JSON.stringify({ version: 1, profiles: [...legacy, custom] }), "utf8");
+  if (ladder) writeFileSync(join(dir, "stakes-ladder.json"), JSON.stringify({ ladder }));
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(PASEO_(AGENT_|CLI)|VS_|VIBESQUAD_)/.test(k)));
   const run = (args) =>
     spawnSync(process.execPath, [CLI, "profiles", ...args], {
@@ -80,6 +82,9 @@ test("vs profiles --role / --name / --json keep today's profile rows (lead hando
   assert.deepEqual(js.map((p) => p.name).slice(0, 5), stored, "stored profiles first, then the server built-ins (idea-732)");
   assert.ok(js.length > stored.length);
   assert.equal(js.find((p) => p.name === "Planner - Sonnet").aliasOf, "planner");
+  assert.deepEqual(js.find((p) => p.id === "c1"), {
+    id: "c1", name: "My Custom", role: "worker", provider: "claude", model: "claude-sonnet-5-5", modeId: "auto",
+  });
 });
 
 test("vs profiles: built-ins missing from a stored profiles.json still resolve; UX Review is a role, its old name a hidden alias (idea-732, R1 fu)", (t) => {
@@ -105,4 +110,51 @@ test("vs profiles roles carry their ladder rung per provider; --roles --json has
   assert.equal(painter.rungs.claude, "claude-sonnet-5-5/medium");
   const out = run([]).stdout;
   assert.doesNotMatch(out, /^(Implement|Lead|Planner|Review) - \w+ · /m);
+});
+
+test("vs profiles --roles displays the role and tier capability order with exact registry sources", (t) => {
+  const { run } = setup(t);
+  const json = run(["--roles", "--json"]);
+  assert.equal(json.status, 0, json.stderr);
+  const { roles, ladder, models } = JSON.parse(json.stdout);
+  assert.ok(ladder.codex.top.alternatives.length);
+  assert.deepEqual(Object.keys(models[0]), ["id", "pool", "status"]);
+  const implement = roles.find(r => r.key === "implement");
+  const review = roles.find(r => r.key === "review");
+  const preCheck = roles.find(r => r.key === "pre-check");
+  assert.equal(implement.tier, "mid");
+  assert.equal(implement.rungs.codex, "gpt-6.2-sol/medium");
+  assert.deepEqual(implement.capabilities.codex, { rank: 1, scoreSource: modelRowOf("gpt-6.2-sol").scoreSource });
+  assert.equal(review.capabilities.codex.rank, 3);
+  assert.equal(review.capabilities["antigravity-cli"].rank, 1);
+  assert.equal(implement.rungs["opencode-go"], "opencode-go/minimax-m3/medium");
+  assert.equal(review.rungs["opencode-go"], "opencode-go/kimi-k3.1-pro/medium");
+  assert.equal(preCheck.tier, "cheap");
+  assert.equal(preCheck.rungs["antigravity-cli"], "gemini-4-hydrogen-low");
+  assert.deepEqual(preCheck.capabilities["antigravity-cli"], {
+    rank: 2, scoreSource: modelRowOf("gemini-4-hydrogen").scoreSource,
+  });
+  assert.deepEqual(preCheck.capabilities.codex, { rank: null, scoreSource: null });
+
+  const text = run(["--roles"]);
+  assert.equal(text.status, 0, text.stderr);
+  assert.match(text.stdout, /^Capability ranks preview the listed tier.*Review writer lineage\./m);
+  assert.match(text.stdout, /^Pre-check .*gemini-4-hydrogen-low \[rank=2 · scoreSource=docs\/lanes\/usage\/MODEL_RESEARCH_1213\.md#L27\].*codex=gpt-6\.2-sol\/low \[rank=-\]$/m);
+});
+
+test("vs profiles capability sources handle ladder aliases and unknown models", (t) => {
+  const { run } = setup(t, {
+    agy: { cheap: { model: "gemini-4-hydrogen-low" } },
+    codex: { mid: { model: "custom-codex-model" } },
+  });
+  const json = run(["--roles", "--json"]);
+  assert.equal(json.status, 0, json.stderr);
+  const { roles } = JSON.parse(json.stdout);
+  const preCheck = roles.find(r => r.key === "pre-check");
+  assert.equal(preCheck.capabilities["antigravity-cli"].scoreSource, modelRowOf("gemini-4-hydrogen").scoreSource);
+  assert.equal(preCheck.capabilities.agy, undefined);
+  const implement = roles.find(r => r.key === "implement");
+  assert.match(implement.rungs.codex, /^custom-codex-model(?:\/|$)/);
+  assert.deepEqual(implement.capabilities.codex, { rank: null, scoreSource: null });
+  assert.deepEqual(implement.capabilities.claude, { rank: null, scoreSource: modelRowOf("claude-sonnet-5-5").scoreSource });
 });
