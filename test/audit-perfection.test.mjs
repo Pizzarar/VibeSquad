@@ -52,12 +52,30 @@ test('daily sections report unavailable data when transcript storage is unreadab
   ]);
 });
 
-test('trust deadline stops a worker stuck in a synchronous scan', { timeout: 5000 }, async () => {
-  const script = path.join(tmp(), 'stuck-trust.mjs');
-  fs.writeFileSync(script, 'for (;;) {}');
-  assert.deepEqual(await trustSummary({ script, timeoutMs: 250 }), [
-    'Trust: unavailable (timed out after 0.25s)',
+test('trust deadline stops the audit process and its detached model subprocess', { timeout: 5000 }, async () => {
+  const dir = tmp();
+  const script = path.join(dir, 'stuck-trust.mjs');
+  const pidFile = path.join(dir, 'trust.pid');
+  fs.writeFileSync(script, `
+    import { spawn } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    const model = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 8000)'], {
+      detached: process.platform !== 'win32', stdio: 'ignore',
+    });
+    writeFileSync(${JSON.stringify(pidFile)}, String(model.pid));
+    for (;;) {}
+  `);
+  const started = Date.now();
+  assert.deepEqual(await trustSummary({ script, timeoutMs: 1000 }), [
+    'Trust: unavailable (timed out after 1s)',
   ]);
+  assert.ok(Date.now() - started < 5000);
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  if (process.platform === 'linux' && fs.existsSync(`/proc/${pid}/stat`)) {
+    assert.match(fs.readFileSync(`/proc/${pid}/stat`, 'utf8'), /^\d+ \(.+\) Z /);
+  } else {
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  }
 });
 
 test('preference deadline stops a never-resolving pass and its detached subprocess', { timeout: 5000 }, async () => {

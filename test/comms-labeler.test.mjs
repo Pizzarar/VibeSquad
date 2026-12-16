@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { COMMS_PROMPT_VERSION, buildLabelPrompt, classifyNeedsYouRegex, createCommsLabeler, createNeedsYouLabeler, evaluateFixture, evaluateNeedsYouFixture, labelNeedsYou, parseLabel, summarizeLabels } from '../scripts/comms-labeler.mjs';
+import { COMMS_PROMPT_VERSION, buildLabelPrompt, classifyNeedsYouRegex, createCommsLabeler, createNeedsYouLabeler, evaluateFixture, evaluateNeedsYouFixture, labelComms, labelNeedsYou, parseLabel, summarizeLabels } from '../scripts/comms-labeler.mjs';
 import { scrubSample } from '../scripts/audit-trust.mjs';
 
 const tweak = { bucket: 'revise', sub: 'tweak', confidence: 0.95 };
@@ -12,6 +12,38 @@ const completed = (label = tweak) => ({ ok: true, text: JSON.stringify({
   subtype: 'success', result: JSON.stringify(label), total_cost_usd: 0.002,
   usage: { input_tokens: 22, output_tokens: 8, cache_read_input_tokens: 70, cache_creation_input_tokens: 100 },
 }) });
+
+test('backfill reserves the cost of concurrent requests before starting them', async () => {
+  let calls = 0;
+  const label = createCommsLabeler({ cachePath: null, backfill: true, maxBudgetUsd: 0.021,
+    reviewRun: (_, args) => {
+      assert.deepEqual(args.slice(-2), ['--max-budget-usd', '0.02']);
+      return async ({ captureFailureOutput }) => {
+        assert.equal(captureFailureOutput, true);
+        calls++;
+        return completed();
+      };
+    },
+  });
+  const labels = await labelComms([input, { ...input, seq: 3 }, { ...input, seq: 4 }], label);
+  assert.equal(calls, 1);
+  assert.equal(summarizeLabels(labels, 1).labelerCost.runUsd, 0.002);
+  assert.deepEqual(label.budgetStatus(), { budgetStopped: true, unmetered: false });
+});
+
+test('backfill stops admitting requests when usage cannot be measured', async () => {
+  let calls = 0;
+  const label = createCommsLabeler({ cachePath: null, backfill: true, maxBudgetUsd: 1,
+    reviewRun: () => async () => {
+      calls++;
+      return { ok: false, text: '{"usage":{"input_tokens":100}}' };
+    },
+  });
+  await label(input);
+  await label({ ...input, seq: 3 });
+  assert.equal(calls, 1);
+  assert.deepEqual(label.budgetStatus(), { budgetStopped: true, unmetered: true });
+});
 
 test('uses tools-off Haiku and caches successful labels by agent id and sequence', async (t) => {
   const root = path.join(os.homedir(), '.cache', 'vs-test-tmp');

@@ -40,6 +40,37 @@ const log = (m, type, text, fields) => ({
   ts: new Date(when(m)).toISOString(), agent: 'agent-a', lane: 'lane-a', type, text, ...fields,
 });
 
+test('the daily pass labels eligible cache misses within its deadline and reuses the labels', async (t) => {
+  const { home, run } = fixture(t);
+  run('daily-run', 'daily', [
+    input(0, 'yes', { seq: 1 }),
+    input(1, 'Compare the alternative approaches', { seq: 2 }),
+  ]);
+  let requests = 0;
+  const options = {
+    home, since: T, now: when(2), deadline: Date.now() + 10_000,
+    reviewRun: () => async ({ timeoutMs }) => {
+      assert.ok(timeoutMs > 0 && timeoutMs <= 10_000);
+      requests++;
+      return { ok: true, text: JSON.stringify({
+        subtype: 'success', result: JSON.stringify({ bucket: 'perspective', sub: 'compare', confidence: 1 }),
+        total_cost_usd: 0.001, usage: { input_tokens: 100, output_tokens: 20 },
+      }) };
+    },
+  };
+  const expired = await auditTrust({ ...options, deadline: 0 });
+  assert.equal(expired.agreement.total, 0);
+  assert.equal(requests, 0);
+  const fresh = await auditTrust(options);
+  assert.equal(fresh.agreement.total, 1);
+  assert.equal(fresh.comms.overall.ownerInputs, 2);
+  assert.equal(fresh.labelerCost.runUsd, 0.001);
+  const cached = await auditTrust({ ...options, deadline: 0, cachedOnly: true });
+  assert.equal(cached.agreement.total, 1);
+  assert.equal(cached.labelerCost.runUsd, 0);
+  assert.equal(requests, 1);
+});
+
 test('mines current cached owner labels and requires two evidence events', async (t) => {
   const { home, run, lines } = fixture(t);
   const start = 23 * 1440;
@@ -429,4 +460,7 @@ test('honors timing boundaries and emits empty timing distributions', async (t) 
   assert.deepEqual(parseTrustArgs(['--since', '2d', '--until', '2026-11-08', '--json'], T),
     { options: { now: T, since: T - 2 * day, until: T + day }, json: true });
   assert.throws(() => parseTrustArgs(['--since', '2026-11-31'], T), /YYYY-MM-DD/);
+  assert.equal(parseTrustArgs(['--backfill', '--max-budget-usd', '1'], T).options.maxBudgetUsd, 1);
+  assert.throws(() => parseTrustArgs(['--max-budget-usd', '1'], T), /requires --backfill/);
+  assert.throws(() => parseTrustArgs(['--backfill', '--max-budget-usd', 'NaN'], T), /positive dollar budget/);
 });

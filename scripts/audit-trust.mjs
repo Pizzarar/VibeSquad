@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parentPort, workerData } from 'node:worker_threads';
 import {
   classifyComms, detectPriorOptions, isOwnerInput, isSystemNotice,
   loadRuns, normalize, REPORT_EVIDENCE,
@@ -437,8 +436,10 @@ function uniqueVersions(events) {
 }
 
 export async function auditTrust({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
-  since, until, now = Date.now(), includeSamples = false, autonomy, noLlm = false, cachedOnly = false, backfill = false, runs,
-  labelerFn = createCommsLabeler({ home, noLlm: noLlm || cachedOnly, useCacheWithoutModel: cachedOnly, backfill }) } = {}) {
+  since, until, now = Date.now(), includeSamples = false, autonomy, noLlm = false, cachedOnly = false, backfill = false,
+  deadline, maxBudgetUsd, reviewRun, runs,
+  labelerFn = createCommsLabeler({ home, noLlm: noLlm || cachedOnly, useCacheWithoutModel: cachedOnly,
+    backfill, deadline, maxBudgetUsd, reviewRun }) } = {}) {
   const window = { since: since ?? -Infinity, until: until ?? now + 1 };
   const logs = readLogs(home);
   const { inputs: rawInputs, evidence, versions, roles } = readComms(path.join(home, 'runner', 'agents'), window, { runs });
@@ -462,6 +463,7 @@ export async function auditTrust({ home = process.env.VIBESQUAD_HOME || path.joi
     schemaVersion: 1,
     window: { since: new Date(window.since).toISOString(), untilExclusive: new Date(window.until).toISOString() },
     ...summarizeLabels(labels, dayOf(window.until - 1) - dayOf(window.since) + 1),
+    ...(maxBudgetUsd !== undefined && { budget: labelerFn.budgetStatus() }),
     comms: summarizeComms(inputs),
     ...(includeSamples && {
       unclassifiedSample: [...new Set(inputs.map((input) => input.sample)
@@ -635,6 +637,8 @@ export function formatTrustReport(report) {
   return [
     'Trust telemetry ' + report.window.since + ' to ' + report.window.untilExclusive + ' (exclusive)',
     `Labeler ${report.labeler} | run $${report.labelerCost.runUsd.toFixed(6)} | estimated $${report.labelerCost.estimatedDailyUsd.toFixed(6)}/day`,
+    ...(report.budget?.unmetered ? ['Backfill stopped after a request returned without usage. Reported spend is a lower bound.']
+      : report.budget?.budgetStopped ? ['Backfill stopped at the configured budget.'] : []),
     comms('All', report.comms.overall),
     ...DIMENSIONS.flatMap((dimension) => Object.entries(report.comms[dimension])
       .map(([key, row]) => comms(dimension + ' ' + key, row))),
@@ -668,6 +672,10 @@ export function parseTrustArgs(args, now = Date.now()) {
     else if (flag === '--no-llm') options.noLlm = true;
     else if (flag === '--cached-only') options.cachedOnly = true;
     else if (flag === '--backfill') options.backfill = true;
+    else if (flag === '--max-budget-usd') {
+      options.maxBudgetUsd = Number(args[++i]);
+      if (!Number.isFinite(options.maxBudgetUsd) || options.maxBudgetUsd <= 0) throw new Error('Expected a positive dollar budget');
+    }
     else if (flag === '--eval-fixture') evalFixture = true;
     else if (flag === '--prefs') prefs = true;
     else if (flag === '--since') {
@@ -679,6 +687,7 @@ export function parseTrustArgs(args, now = Date.now()) {
     else throw new Error('Unknown argument');
   }
   if (prefs && (evalFixture || options.backfill)) throw new Error('--prefs cannot evaluate fixtures or backfill');
+  if (options.maxBudgetUsd !== undefined && !options.backfill) throw new Error('--max-budget-usd requires --backfill');
   if (prefs) options.since ??= PREFS_START;
   if (options.since >= (options.until ?? now + 1)) throw new Error('--since must precede the end of the window');
   if ((options.noLlm || options.cachedOnly) && evalFixture) throw new Error('--eval-fixture requires the model');
@@ -686,9 +695,10 @@ export function parseTrustArgs(args, now = Date.now()) {
 }
 
 const isEntryPoint = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
-if (isEntryPoint && parentPort) {
-  // Match usage export's cached-only mode and leave the deadline to the caller.
-  parentPort.postMessage(await auditTrust({ since: workerData.since, cachedOnly: true }));
+if (isEntryPoint && process.send) {
+  process.once('message', async ({ since, deadline }) => {
+    process.send(await auditTrust({ since, deadline }), () => process.disconnect());
+  });
 } else if (isEntryPoint) {
   try {
     const { options, json, evalFixture, prefs } = parseTrustArgs(process.argv.slice(2));

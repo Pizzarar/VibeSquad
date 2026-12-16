@@ -12,8 +12,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync, spawn } from 'node:child_process';
-import { Worker } from 'node:worker_threads';
+import { execFileSync, fork, spawn } from 'node:child_process';
 import { killTree } from '../runner/spawn.mjs';
 import { addInboxCards, readInboxCards, triageInboxCards, buildConciseTitle } from '../server/inbox.mjs';
 import { canonicalFamily, crossLineProviderOf, lineageOfModel, poolOfRun } from '../server/provider-registry.mjs';
@@ -301,23 +300,32 @@ function formatTrustSummary(report) {
 }
 
 export async function trustSummary({ since, script = trustAudit, timeoutMs = TRUST_TIMEOUT_MS } = {}) {
-  let worker;
+  let child;
   let timer;
+  let timedOut = false;
   try {
     const report = await new Promise((resolve, reject) => {
-      worker = new Worker(script, { workerData: { since }, execArgv: [] });
-      worker.once('message', resolve);
-      worker.once('error', reject);
-      worker.once('exit', (code) => reject(new Error(`Trust audit worker exited (${code})`)));
-      timer = setTimeout(() => resolve(null), timeoutMs);
+      const deadline = Date.now() + timeoutMs;
+      child = fork(script, [], { execArgv: [], stdio: ['ignore', 'ignore', 'ignore', 'ipc'] });
+      child.once('message', resolve);
+      child.once('error', reject);
+      child.once('close', (code) => {
+        if (timedOut) resolve(null);
+        else reject(new Error(`Trust audit exited (${code})`));
+      });
+      timer = setTimeout(() => {
+        timedOut = true;
+        killTree(child, { posix: { signal: 'SIGKILL' } });
+      }, timeoutMs);
+      // Leave time to finish the aggregate when model requests reach their cutoff.
+      child.send({ since, deadline: deadline - 5000 });
     });
-    if (report === null) return [`Trust: unavailable (timed out after ${timeoutMs / 1000}s)`];
+    if (timedOut) return [`Trust: unavailable (timed out after ${timeoutMs / 1000}s)`];
     return formatTrustSummary(report);
   } catch {
     return ['Trust: unavailable (trust audit failed)'];
   } finally {
     clearTimeout(timer);
-    if (worker) void worker.terminate();
   }
 }
 
