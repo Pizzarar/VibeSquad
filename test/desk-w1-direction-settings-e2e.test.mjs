@@ -9,7 +9,7 @@ import { ownerHeaders } from "./helpers/local-owner.mjs";
 
 const autonomyCopy = {
   Explore: "Authorized Explore only.",
-  Build: "No extra restrictions (same as unset).",
+  Build: "Allows authorized Explore and Deliver work.",
   Health: "Maintenance only. Explore is blocked.",
   Leave: "No new workers (including Review) or idle kicks.",
 };
@@ -112,8 +112,8 @@ for (const theme of ["dark", "light"]) {
         ? ["Newest studio choice", "Old studio choice", "Oldest studio choice"]
         : ["Newest studio choice", "Design choice", "Old studio choice"]);
       assert.deepEqual(await recent.locator("li > small").allTextContents(), theme === "light"
-        ? ["Hub · Dec 16", "Hub · Dec 11", "Hub · Dec 10"]
-        : ["Hub · Dec 16", "Design · Dec 15", "Hub · Dec 11"]);
+        ? ["Desk · Dec 16", "Desk · Dec 11", "Desk · Dec 10"]
+        : ["Desk · Dec 16", "Design · Dec 15", "Desk · Dec 11"]);
       assert.equal(await recent.locator("time").first().getAttribute("datetime"), "2026-12-16T10:00:00Z");
       assert.equal(await recent.getByText("Some lanes couldn't be read.", { exact: true }).count(), theme === "light" ? 1 : 0);
       assert.ok(await menu.evaluate(dialog => {
@@ -124,6 +124,8 @@ for (const theme of ["dark", "light"]) {
       }), "Recent choices heading should be visible on open and precede the release form");
       await menu.getByRole("group", { name: "Autonomy · Not set", exact: true }).waitFor();
       assert.equal(await button("Not set").count(), 0);
+      await button("Hold here").waitFor();
+      assert.equal(current(), undefined);
       assert.deepEqual(proposalReads.slice(2).sort(), [["studio", "design", "GET"], ["studio", "studio", "GET"]]);
       for (const [mode, expected] of Object.entries(autonomyCopy)) {
         const descriptionId = await button(mode).getAttribute("aria-describedby");
@@ -136,7 +138,8 @@ for (const theme of ["dark", "light"]) {
         }), 1, mode + " explanation wraps");
       }
       for (const note of [
-        "These modes apply whether you’re here or away. Hold, Park, spend caps, and quiet hours apply separately.",
+        "These modes apply whether you’re here or away.",
+        "Hold and Park pause work only when an autonomy mode is set. Spend caps and quiet hours apply separately.",
         "Health allows work on bug, health, or maintenance lanes, or work the owner marks as maintenance. A deadline alone does not qualify.",
         "Release controls are separate from autonomy.",
       ]) await menu.getByText(note, { exact: true }).waitFor();

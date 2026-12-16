@@ -147,12 +147,13 @@ export function BoringDirectionMenu({ squadId, team, direction, ownerCanEdit, on
           <DirectionOptions label="Autonomy" options={AUTONOMY_MODES} descriptions={AUTONOMY_DESCRIPTIONS}
             value={direction?.autonomy} disabled={busy} readOnly={!ownerCanEdit}
             onSelect={autonomy => void save(() => onChange({ ...direction, autonomy }))} />
+          {ownerCanEdit && <BoringDirectionChoices team={team} />}
           <div className="boring-direction-policy-notes">
-            <p>These modes apply whether you’re here or away. Hold, Park, spend caps, and quiet hours apply separately.</p>
+            <p>These modes apply whether you’re here or away.</p>
+            <p>Hold and Park pause work only when an autonomy mode is set. Spend caps and quiet hours apply separately.</p>
             <p>Health allows work on bug, health, or maintenance lanes, or work the owner marks as maintenance. A deadline alone does not qualify.</p>
             <p>Release controls are separate from autonomy.</p>
           </div>
-          {ownerCanEdit && <BoringDirectionChoices team={team} />}
           {ownerCanEdit ? (
             <>
               <button className="boring-direction-hold" type="button" disabled={busy}

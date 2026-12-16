@@ -1,5 +1,6 @@
 import { useEffect, useId, useState } from "react";
 import type { LaneProposals, ProposalChoiceSummary } from "./proposalsViewTypes";
+import { boringLocationLane } from "./boringLocation";
 import { resolveLaneQuery } from "./identity";
 import { getTeams, type TeamDef } from "./teams";
 
@@ -30,9 +31,9 @@ async function readChoices(teamId: string, { laneId, laneName }: Scope, signal: 
 
 export function BoringDirectionChoices({ team }: { team: TeamDef }) {
   const registry = getTeams();
-  const scopes: Scope[] = [...new Map(team.lanes.map(lane => [lane.id, lane.name])).entries()].map(([laneId, laneName]) => {
+  const scopes: Scope[] = [...new Set(team.lanes.map(lane => lane.id))].map(laneId => {
     const hit = resolveLaneQuery(laneId, registry, team.id);
-    return { laneId, laneName, matches: !!hit && "lane" in hit && hit.team.id === team.id && hit.lane.id === laneId };
+    return { laneId, laneName: boringLocationLane(team, laneId), matches: !!hit && "lane" in hit && hit.team.id === team.id && hit.lane.id === laneId };
   });
   // Registry changes invalidate in-flight reads and hide the previous list immediately.
   const scopeKey = JSON.stringify(scopes);
