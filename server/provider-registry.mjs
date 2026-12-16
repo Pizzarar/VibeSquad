@@ -80,6 +80,8 @@ const goRow = (model, family, status, details) => ({
 const GO_PRIVATE = { training: false, zdr: true };
 const GO_CONTRIBUTOR = { training: true, zdr: false };
 const DRIFT_SEED = "drift-seed 12-12"; // live `agy models` / `opencode models` ids with no row, seeded as watch rows (pool/priceRef unknown, left unset)
+const CODEX_COORDINATORS = ["lead", "brainstorm"];
+const CODEX_ADDED_ROLES = [...CODEX_COORDINATORS, "planner", "work-order", "ux-review", "pre-check", "art-director", "art-painter"];
 const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stakes, thinking }));
 
 /** A tools-off claim alone is insufficient. Each guest transport needs a recorded canary. */
@@ -336,7 +338,7 @@ const providerEntries = {
     commandHook: "config",
     acpResumeConfigEnv: "CODEX_CONFIG",
     catalog: { probe: "acp-package", models: "account-cache" },
-    coordinator: { negotiateModel: true },
+    coordinator: { effort: "high", upgradeNegotiatedModel: true },
     modelDrift: { cache: { path: "~/.codex/models_cache.json", source: "codex cache" } },
     setup: {
       installUrl: "https://github.com/agentclientprotocol/codex-acp",
@@ -364,8 +366,16 @@ const providerEntries = {
     models: [
       { id: "gpt-5.4", listed: false, family: "codex", pool: "codex", priceRef: "gpt-5.4", status: "active", retireDate: null, bestRoles: [], source: "legacy catalog id, manual only" },
       // Catalog rows: the ChatGPT-catalog GPT-6 ids (MODEL_CENSUS_1212 listed rows; server/codex-models.mjs CODEX_LISTED_FALLBACK reads these in order). priceRef: a priced id, else the ChatGPT plan.
-      { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "active", retireDate: null, bestRoles: roles(["implement", "mid", "medium"], ["review", "normal", "medium"]), source: "Routing conference 12-13: ROLE_FIT_MAP 3/3 clean, normal Implement and Phase 1 Review" },
-      { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "gpt-6.3-astra", status: "active", retireDate: null, bestRoles: roles(["implement", "top", "high"], ["review", "top", "high"], ["implement", "tierA-security", "high"], ["review", "tierA-security", "high"], ["implement", "tierA-invariant", "high"], ["review", "tierA-invariant", "high"]), source: "ROLE_FIT_MAP and Astra A1/A5: Tier A Implement and Review" },
+      { id: "gpt-6.2-sol", family: "codex", pool: "codex", priceRef: "gpt-6.2-sol", status: "active", retireDate: null, lateFor: [...CODEX_ADDED_ROLES, "cheap"], bestRoles: roles(
+        ["implement", "mid", "medium"], ["review", "normal", "medium"],
+        ...CODEX_ADDED_ROLES.map(role => [role, "mid", "medium"]),
+        ...CODEX_COORDINATORS.map(role => [role, "top", "high"]),
+        ["pre-check", "cheap", "low"],
+      ), source: "Routing conference 12-13 and owner approval ny-3828fe3dd0452e678f16: coordinator and worker fallback" },
+      { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "gpt-6.3-astra", status: "active", retireDate: null, lateFor: CODEX_COORDINATORS, bestRoles: roles(
+        ...["implement", "review", ...CODEX_COORDINATORS].flatMap(role =>
+          ["top", "tierA-security", "tierA-invariant"].map(stakes => [role, stakes, "high"])),
+      ), source: "ROLE_FIT_MAP and Astra A1/A5: Tier A Implement, Review and coordinators" },
       { id: "gpt-6.2-astra", family: "codex", pool: "codex", priceRef: "gpt-6.2-astra", status: "off", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213: superseded by GPT-6.3 Astra" },
       { id: "gpt-6.1-terra", family: "codex", pool: "codex", priceRef: "gpt-6.1-terra", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213: OpenAI API pricing" },
       { id: "gpt-6.1-sol", family: "codex", pool: "codex", priceRef: "gpt-6.1-sol", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
@@ -659,7 +669,7 @@ function routingTables(rows, custom = false) {
   function chain(role, tier) {
     const rank = ({ row, fit }) => {
       // The role chain is shared across tiers. A top specialist must not promote its pool's mid fallback.
-      if (row.lateFor?.includes(role)) return 4;
+      if (row.lateFor?.includes(tier ?? role)) return 4;
       if (fit.stakes === "normal" || (!tier && topSpecialist(fit))) return 3;
       if (fit.role !== "*") return 0;
       return row.preferredFor?.includes(tier ?? role) ? 1 : 2;
@@ -795,7 +805,8 @@ export function sharedPoolAllows(pool, tier, role, model, ladder = DEFAULT_TIER_
   if (isRegionGated(model)) return false;
   if (!tier && role === "worker") return true;
   const levels = ladder[pool];
-  const shared = Object.values(DEFAULT_TIER_LADDER[pool] ?? levels ?? {}).some(r => r.alternatives || r.customRows);
+  const shared = Object.values(DEFAULT_TIER_LADDER[pool] ?? levels ?? {}).some(r =>
+    (ROUTE_POOLS[pool] && r.alternatives) || r.customRows);
   if (!shared) return true;
   const rung = levels?.[tier];
   const row = routingRow(pool, model) ?? rung?.customRows?.find(r => r.id === model)
@@ -1304,6 +1315,18 @@ export const LEGACY_COORDINATOR_DEFAULTS = deepFreeze([
   ["claude", ANTIGRAVITY_PROVIDER_ID, "codex", "opencode"],
   ["claude", ANTIGRAVITY_PROVIDER_ID],
 ]);
+
+// Persisted default chains immediately before Codex joined these roles.
+export const PRE_CODEX_ROLE_CHAINS = deepFreeze({
+  lead: [ANTIGRAVITY_PROVIDER_ID, "claude"],
+  brainstorm: [ANTIGRAVITY_PROVIDER_ID, "claude"],
+  planner: ["claude", ANTIGRAVITY_PROVIDER_ID],
+  "work-order": [OPENCODE_GO_POOL, "claude", ANTIGRAVITY_PROVIDER_ID],
+  "ux-review": ["claude", ANTIGRAVITY_PROVIDER_ID],
+  "pre-check": [OPENCODE_GO_POOL, ANTIGRAVITY_PROVIDER_ID, "claude"],
+  "art-director": [ANTIGRAVITY_PROVIDER_ID, "claude"],
+  "art-painter": ["claude", ANTIGRAVITY_PROVIDER_ID],
+});
 
 // v1 mode source groups, in historical provider order. A group can include a saved-only alias
 // before its shipped counterpart. Cross-role groups (such as UX and Art Director) copy the mode.

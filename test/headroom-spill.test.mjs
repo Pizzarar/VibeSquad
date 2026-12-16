@@ -262,7 +262,7 @@ test("spawn admission serializes unknown canaries and rolls back a failed runner
 
 test("Review spills past soft Claude while UX Review can still use its last four points", async () => {
   const slots = createDispatchSlots();
-  const usage = [sample("claude", 91), sample("antigravity-cli", 95), sample("opencode-go", 10)];
+  const usage = [sample("claude", 91), sample("antigravity-cli", 95), sample("opencode-go", 10), sample("codex", 95)];
   const hit = (role, writer = "codex") => roleSpawnProfile(role, {
     ...quotaSnapshot(usage, [], { role, now: afterReviewResets }), slots, directClaude: true, writerFamilies: [writer],
   });
@@ -289,12 +289,12 @@ test("Review spills past soft Claude while UX Review can still use its last four
   assert.doesNotMatch(text, /claude capped|2099-12-31/);
 
   const only = hit("ux-review", "gemini").reviewWaits;
-  assert.equal(only.kind, "reserved");
-  assert.deepEqual(only.waitingOn, []);
+  assert.equal(only.kind, "capped");
+  assert.deepEqual(only.waitingOn, ["codex"]);
   assert.deepEqual(only.reservedOn, ["claude"]);
   const retry = formatReviewWaits({ ...only, resets });
-  assert.match(retry, /claude temporarily reserved .*retry .*when leases finish/);
-  assert.doesNotMatch(retry, /capped until|cap clears|no other review family/);
+  assert.match(retry, /claude temporarily reserved .*headroom/);
+  assert.match(retry, /codex capped/);
   await slots.finish("ux-0");
   assert.equal(hit("ux-review").reviewWaits, undefined);
 });
@@ -324,7 +324,9 @@ test("a disabled alternative does not hide a temporary UX Review wait or overrid
 test("UX Review waits for a running quota canary without a reset hint", async () => {
   const slots = createDispatchSlots();
   await slots.reserve("claude", "ux-review", {}, "probe");
-  const { reviewWaits } = roleSpawnProfile("ux-review", { slots, directClaude: true, writerFamilies: ["gemini"] });
+  const profilesPath = join(dir, "ux-canary-disabled.json");
+  writeFileSync(profilesPath, JSON.stringify({ providers: { disabled: ["codex"] } }));
+  const { reviewWaits } = roleSpawnProfile("ux-review", { slots, directClaude: true, writerFamilies: ["gemini"], profilesPath });
   assert.deepEqual(reviewWaits.waitingOn, []);
   assert.deepEqual(reviewWaits.reservedReasons, { claude: "canary-in-flight" });
   assert.match(formatReviewWaits(reviewWaits), /claude temporarily reserved .*canary in flight.*retry .*canary finishes/);
@@ -453,8 +455,7 @@ test("final admission rechecks shared-pool role fit after expanding a caller's a
     on() { return () => {}; },
   });
   t.after(stop);
-  const scalar = modelRows().find(r => r.status === "active" && !r.goMonthlyCap &&
-    r.bestRoles.some(b => b.stakes === "mid" && b.role === "implement") && !r.bestRoles.some(b => b.role === "*"));
+  const scalar = modelRows().find(r => r.id === "gemini-4-carbon");
   for (const role of ["lead", "brainstorm"]) for (const worker of [row, scalar]) {
     const request = {
       config: { cwd: dir, provider: worker.provider, model: worker.id, title: "Coordinator" },

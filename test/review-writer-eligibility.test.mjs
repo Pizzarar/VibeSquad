@@ -12,15 +12,16 @@ import { codexHookDecision } from "../runner/codex-hook.mjs";
 import { agyHookDecision } from "../runner/agy-hook.mjs";
 
 const roles = { review: { ...ROLE_TABLE.review, providers: ["codex"] } };
-const { top, mid } = DEFAULT_TIER_LADDER.codex;
+const { mid } = DEFAULT_TIER_LADDER.codex;
+const tierAReviewer = "gpt-6.3-astra";
 const options = { roles, caps: [] };
 
 test("Review follows automatic modes, hard caps and the stakes ladder", () => {
   const reviewers = opts => eligible("gemini", { ...options, ...opts }).eligible.map(r => r.model);
   assert.deepEqual(reviewers({ modes: { codex: "active" } }), [mid.model]);
   for (const stakes of ["tierA-invariant", "tierA-security"]) {
-    assert.deepEqual(reviewers({ stakes }), [top.model]);
-    assert.deepEqual(reviewers({ stakes, modelModes: { [top.model]: "off" } }), []);
+    assert.deepEqual(reviewers({ stakes }), [tierAReviewer]);
+    assert.deepEqual(reviewers({ stakes, modelModes: { [tierAReviewer]: "off" } }), []);
   }
   for (const mode of ["manual-only", "off"]) {
     assert.deepEqual(reviewers({ modes: { codex: mode } }), []);

@@ -140,7 +140,7 @@ export function ladderPick(role: RoleLike, ladder: LadderLike | undefined, stake
   const provider = effectiveWalkOrder(role, ladder, stakes, roleKey)[0] ?? "";
   const tier = tierFor(role, stakes);
   const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
-  return { provider, model: roleRungs(provider, tier, key, ladder?.[provider]?.[tier])[0]?.model ?? "" };
+  return { provider, model: roleRungs(provider, tier, key, ladder?.[provider]?.[tier], { stakes })[0]?.model ?? "" };
 }
 
 function normalizeSoftCapped(softCapped?: readonly string[] | Record<string, string | boolean>): Map<string, string> {
@@ -177,7 +177,7 @@ function roleChoices(role: RoleLike, ladder: LadderLike | undefined, stakes: str
   const tierOf = (provider: string) => coordinatorProfiles.some(profile => profile.provider === provider) ? "mid" : tier;
   const candidateOf = (provider: string, writers: string[] = []) => {
     const modelTier = tierOf(provider);
-    return roleRungs(provider, modelTier, roleKey, ladder?.[provider]?.[modelTier], { writers })[0];
+    return roleRungs(provider, modelTier, roleKey, ladder?.[provider]?.[modelTier], { writers, stakes })[0];
   };
   return { roleKey, tierOf, candidateOf };
 }

@@ -195,7 +195,7 @@ const NOTE_BODIES = {
     "4. Test counts are present with 0 failures and meet any floor the repo defines.",
     "5. Every stop condition the worker hit was reported, not worked around.",
     "",
-    "Output exactly PASS or FAIL, one evidence line per check, then ≤5 summary lines. Apply the cause-vs-symptom gate below; otherwise don't judge design. If Gemini is down, Pre-check fails over along its provider chain (claude, then DeepSeek read-only).",
+    "Output exactly PASS or FAIL, one evidence line per check, then ≤5 summary lines. Apply the cause-vs-symptom gate below; otherwise don't judge design. On provider caps, Pre-check follows the configured role chain.",
     CAUSE_GATE_NOTE,
   ].join("\n"),
   "Scout - Flash":
@@ -640,6 +640,20 @@ export function upgradeStaleDefaultNotes(profiles) {
   return changed;
 }
 
+// Fill the model and effort for built-ins that previously negotiated both at launch.
+function upgradeNegotiatedCoordinatorModels(profiles) {
+  let changed = false;
+  for (const p of profiles) {
+    if (p.model || p.thinkingOptionId || !PROVIDERS[p.provider]?.coordinator?.upgradeNegotiatedModel) continue;
+    const def = COORDINATOR_PROFILES.find(d => d.id === p.id && d.name === p.name && d.provider === p.provider);
+    if (!def?.model) continue;
+    p.model = def.model;
+    p.thinkingOptionId = def.thinkingOptionId;
+    changed = true;
+  }
+  return changed;
+}
+
 /**
  * N1 (2026-11-21): stored profiles naming a retired model (server/model-ids.mjs RETIRED_MODEL_IDS, e.g. gemini-4-argon)
  * move to its replacement, effort suffix kept. Runs on every load next to upgradeStaleDefaultNotes, so the user file is
@@ -683,6 +697,7 @@ export function loadProfiles(profilesPath, options = {}) {
       if (profiles.length > 0) {
         let dirty = upgradeStaleDefaultNotes(profiles);
         if (migrateRetiredProfileModels(profiles)) dirty = true;
+        if (upgradeNegotiatedCoordinatorModels(profiles)) dirty = true;
         const normalizedPaseo = paseoInfo.agentProfiles.map(normalizeProfile).filter(Boolean);
         if (
           options.mergePaseoIntoExisting === true &&

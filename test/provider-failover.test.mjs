@@ -139,32 +139,26 @@ test("3. resolveProfileWithFailover auto-switches Claude <-> Gemini when usage >
   assert.equal(revRev.failedOver, true);
   assert.equal(revRev.toProfile, "Review - Sonnet");
 
-  // When both claude and gemini are over quota, no active coordinator remains
-  const bothOver = [
-    { id: "claude", status: "ok", usedPct: 99 },
-    { id: "antigravity-cli", status: "ok", usedPct: 98 },
-  ];
-  const stuckRes = resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, bothOver);
-  assert.equal(stuckRes.failedOver, false);
-  assert.equal(stuckRes.profile.name, "Lead - Claude");
 });
 
-test("manual-only coordinators are explicit choices, never a default or failover hop", () => {
-  const capped = ["claude", "antigravity-cli"].map(id => ({ id, status: "ok", usedPct: 99 }));
+test("named Lead and Buddy profiles fall back to Codex when Gemini and Claude are capped or disabled", () => {
+  const blocked = ["claude", "antigravity-cli"];
+  const capped = blocked.map(id => ({ id, status: "ok", usedPct: 99 }));
   for (const role of ["lead", "brainstorm"]) {
-    const manual = COORDINATOR_PROFILES.filter(p => p.role === role && ["codex", "opencode"].includes(p.provider));
-    assert.equal(manual.length, 2);
-    assert.equal(pickRoleProfile(manual, role), null);
-    for (const p of manual) assert.equal(pickRoleProfile(manual, role, p.provider), p);
-
-    const primary = COORDINATOR_PROFILES.find(p => p.role === role && p.provider === "claude");
-    // Exclude the separate legacy DSP hop so only the manual coordinator profiles have spare capacity.
-    const result = resolveProfileWithFailover(primary.name, COORDINATOR_PROFILES, capped, {
-      skipCandidate: p => p.name === "Senior Reasoning - DSP",
-    });
-    assert.equal(result.failedOver, false);
-    assert.equal(result.profile.name, primary.name);
-    assert.equal(result.toProfile, null);
+    const forRole = provider => COORDINATOR_PROFILES.find(p => p.role === role && p.provider === provider);
+    const codex = forRole("codex");
+    const manual = forRole("opencode");
+    assert.equal(pickRoleProfile([manual], role), null);
+    assert.equal(pickRoleProfile([manual], role, manual.provider), manual);
+    assert.equal(pickRoleProfile([manual, codex], role), codex);
+    for (const [usage, opts] of [[capped, {}], [[], { disabledProviders: blocked }]]) {
+      const result = resolveProfileWithFailover(forRole("claude").name, COORDINATOR_PROFILES, usage, {
+        ...opts, ignoreDiskCaps: true, advertisedModels: {},
+      });
+      assert.equal(result.failedOver, true);
+      const { provider, model, thinkingOptionId } = result.profile;
+      assert.deepEqual([provider, model, thinkingOptionId], ["codex", "gpt-6.2-sol", "high"]);
+    }
   }
 });
 

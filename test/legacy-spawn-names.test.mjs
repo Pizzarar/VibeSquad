@@ -1,5 +1,6 @@
 // idea-1707: engine callers spawn by ROLE, not by legacy profile name. (1) the converted role spawn prefers Go Flash and preserves
 // the old fallback routes; (2) a ratchet: legacy names do not appear in engine source outside the allow-list.
+import "./setup/hermetic.mjs";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -12,9 +13,10 @@ import { digestAlternateConfig, digestSpawnConfig, DIGEST_ROLE } from "../server
 const pick = (r) => ({ provider: r.provider, model: r.model, effort: r.effort, modeId: r.modeId, role: r.role });
 
 const CAP_SETS = [[], ["antigravity-cli"], ["claude"], ["antigravity-cli", "claude"]];
+const CODEX_FALLBACK = { provider: "codex", model: "gpt-6.2-sol", effort: "low", modeId: "default" };
 
 // Go leads the role walk. Stored names keep their original provider preference.
-test("pre-check prefers Go Flash, then follows Pre-check - Flash when Go is capped", () => {
+test("pre-check prefers Go Flash, then the legacy providers, then Codex", () => {
   for (const stakes of ["normal", "mechanical"]) {
     for (const caps of CAP_SETS) {
       const route = (extra) => resolveRoute({ role: "pre-check", stakes, caps: [...caps, ...extra] });
@@ -22,26 +24,37 @@ test("pre-check prefers Go Flash, then follows Pre-check - Flash when Go is capp
         provider: "opencode-go", model: "opencode-go/deepseek-v4.1-flash", modeId: "plan", effort: "low", role: "pre-check",
       });
       const old = resolveRoute({ role: "Pre-check - Flash", stakes, caps });
-      if (!old.capped) assert.deepEqual(pick(route(["opencode-go"])), pick(old), `${stakes} ${caps}`);
-      else assert.equal(route(["opencode-go"]).capped, true);
+      const fallback = route(["opencode-go"]);
+      assert.equal(fallback.capped, false, `${stakes} ${caps}`);
+      if (!old.capped) {
+        assert.deepEqual(pick(fallback), pick(old), `${stakes} ${caps}`);
+      } else {
+        assert.deepEqual(pick(fallback), { ...CODEX_FALLBACK, role: "pre-check" });
+        assert.equal(route(["opencode-go", "codex"]).capped, true);
+      }
     }
   }
 });
 
-test("pre-check Haiku override keeps the legacy route unless Claude is capped and Go is available", () => {
+test("pre-check Haiku override falls back to Go or Codex before refusing when every pool is capped", () => {
   for (const stakes of ["normal", "mechanical"]) {
     for (const base of CAP_SETS) {
       for (const caps of [base, [...base, "opencode-go"]]) {
         const old = resolveRoute({ role: "Check - Haiku", stakes, caps });
-        const { profile, refusal } = roleSpawnProfile("pre-check", { stakes, caps, override: { provider: "claude", model: "claude-haiku-5-5" } });
-        if (old.capped && caps.includes("opencode-go")) {
-          assert.equal(profile, null);
-          assert.equal(refusal?.code, "NO_ELIGIBLE_POOL");
-          continue;
+        const spawn = (caps) => roleSpawnProfile("pre-check", {
+          stakes, caps, override: { provider: "claude", model: "claude-haiku-5-5" },
+        });
+        const { profile, refusal } = spawn(caps);
+        assert.equal(refusal, undefined, `${stakes} ${caps}`);
+        let expected = { provider: old.provider, model: old.model, effort: old.effort, modeId: old.modeId };
+        if (caps.includes("claude") && !caps.includes("opencode-go")) {
+          expected = { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", effort: "low", modeId: "plan" };
+        } else if (old.capped) {
+          expected = CODEX_FALLBACK;
+          const blocked = spawn([...caps, "codex"]);
+          assert.equal(blocked.profile, null);
+          assert.equal(blocked.refusal?.code, "NO_ELIGIBLE_POOL");
         }
-        const expected = caps.includes("claude") && !caps.includes("opencode-go")
-          ? { provider: "opencode", model: "opencode-go/deepseek-v4.1-flash", effort: "low", modeId: "plan" }
-          : { provider: old.provider, model: old.model, effort: old.effort, modeId: old.modeId };
         assert.deepEqual(
           { provider: profile.provider, model: profile.model, effort: profile.thinkingOptionId, modeId: profile.modeId },
           expected, `${stakes} ${caps}`,

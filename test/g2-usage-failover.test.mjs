@@ -250,11 +250,15 @@ test(
     assert.equal(softOver.spawnCfg.provider, "antigravity-cli");
     assert.match(softOver.failover?.reason ?? "", /pool 94% >= soft 70: interruptible only -> antigravity-cli/);
 
-    // Gemini capped (`vs cap`) while Claude is >=95%: never hop onto the capped counterpart (the walk goes on, as the hook's).
-    for (const cappedProviders of [["antigravity-cli"], ["antigravity-cli", "opencode", "codex"]]) {
-      assert.throws(() => resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders, usageProviders: freshClaude(99) }),
-        { code: "NO_ELIGIBLE_POOL" });
-    }
+    // A Gemini cap sends the handoff to Codex while Claude is over quota.
+    const usageProviders = freshClaude(99);
+    const codex = resolveLeadProfile(oldClaudeLead(), profilesPath, { ...noDisk, cappedProviders: ["antigravity-cli"], usageProviders });
+    assert.equal(codex.profileName, "Lead - Codex");
+    assert.equal(codex.spawnCfg.model, "gpt-6.2-sol");
+    assert.equal(codex.spawnCfg.thinkingOptionId, "high");
+    assert.throws(() => resolveLeadProfile(oldClaudeLead(), profilesPath, {
+      ...noDisk, cappedProviders: ["antigravity-cli", "codex"], usageProviders,
+    }), { code: "NO_ELIGIBLE_POOL" });
 
     // Role-name lead: a `vs cap` on Gemini wins over a fresh Gemini quota row that says 10% (caps are read first).
     const role = resolveLeadProfile(oldClaudeLead("lead"), profilesPath, { ...noDisk, cappedProviders: ["antigravity-cli"], usageProviders: [{ id: "antigravity-cli", usedPct: 10 }] });

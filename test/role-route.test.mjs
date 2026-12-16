@@ -247,7 +247,7 @@ test("cheap text uses Go independently of direct caps and falls back to Hydrogen
     assert.equal(cheap([O, "deepseek"]).model, "opencode-go/deepseek-v4.1-flash");
     assert.equal(cheap([go]).model, "gemini-4-hydrogen-low");
     assert.equal(cheap([go, A]).model, "claude-haiku-5-5");
-    assert.equal(cheap([go, A, C]).capped, true);
+    assert.equal(cheap([go, A, C, "codex"]).capped, true);
   }
 });
 
@@ -276,7 +276,7 @@ test("R1: ROLE_TABLE.providers reads the role-keyed failover chains; old-name ch
     assert.notEqual(r.providers, ROLE_PROVIDER_CHAINS[k], `${k}: a copy, not the shared array`);
     assert.ok(Object.isFrozen(ROLE_PROVIDER_CHAINS[k]), k);
   }
-  assert.deepEqual(ROLE_PROVIDER_CHAINS["work-order"], ["opencode-go", C, A]);
+  assert.deepEqual(ROLE_PROVIDER_CHAINS["work-order"], ["opencode-go", C, A, "codex"]);
   // Old names keep their own hop tables (read-only until R5): unchanged by the role table.
   assert.equal(COUNTERPART_PROFILES["Work Order - DSP"], "Implement - Sonnet");
   assert.deepEqual(ROLE_FAILOVER_CHAINS["Implement - Sonnet"], ["Lead - Gemini", "Work Order - DSP"]);
@@ -362,7 +362,7 @@ test("a deepseek key in the ladder file maps to opencode", () => {
 
 test("R1: planner role (mid, claude first) and work-order hidden from listings without a direct API hop", async () => {
   const { isHiddenRole, listedRoleKeys } = await import("../server/role-route.mjs");
-  assert.deepEqual([ROLE_TABLE.planner.tier, ROLE_TABLE.planner.providers], ["mid", [C, A]]);
+  assert.deepEqual([ROLE_TABLE.planner.tier, ROLE_TABLE.planner.providers], ["mid", [C, A, "codex"]]);
   for (const n of ["Planner", "planner", " PLANNER "]) assert.equal(lookupRole(n)?.key, "planner", n);
   const r = resolveRoute({ role: "Planner" });
   assert.deepEqual([r.provider, r.model, r.reason], [AGY, "claude-sonnet-5-5-medium", "default"]); // R10
@@ -381,14 +381,14 @@ test("R1: planner role (mid, claude first) and work-order hidden from listings w
 });
 
 test("UX Review role (R1 fu): mid tier, Sonnet first then Gemini Neon, no DeepSeek; not interruptible", () => {
-  assert.deepEqual([ROLE_TABLE["ux-review"].name, ROLE_TABLE["ux-review"].tier, ROLE_TABLE["ux-review"].providers], ["UX Review", "mid", [C, A]]);
-  assert.deepEqual(ROLE_PROVIDER_CHAINS["ux-review"], [C, A]);
+  assert.deepEqual([ROLE_TABLE["ux-review"].name, ROLE_TABLE["ux-review"].tier, ROLE_TABLE["ux-review"].providers], ["UX Review", "mid", [C, A, "codex"]]);
+  assert.deepEqual(ROLE_PROVIDER_CHAINS["ux-review"], [C, A, "codex"]);
   for (const n of ["UX Review", "ux-review", "ux review", "UX_REVIEW"]) assert.equal(lookupRole(n)?.key, "ux-review", n);
   assert.equal(lookupRole("UX Review").legacy, null);
   // R10: a worker role tries Claude on agy first; both are Sonnet mid.
   const d = resolveRoute({ role: "UX Review" });
   assert.deepEqual([d.provider, d.model, d.effort, d.tier, d.reason, d.interruptible], [AGY, "claude-sonnet-5-5-medium", "medium", "mid", "default", false]);
-  assert.deepEqual(d.walk, [AGY, C, A]);
+  assert.deepEqual(d.walk, [AGY, C, A, "codex"]);
   const direct = resolveRoute({ role: "UX Review", caps: [AGY] });
   assert.deepEqual(pick(direct), row(C, "claude-sonnet-5-5", "medium", "auto"));
   assert.deepEqual(direct.reasons, ["failover"]);
@@ -403,7 +403,7 @@ test("UX Review role (R1 fu): mid tier, Sonnet first then Gemini Neon, no DeepSe
     assert.deepEqual([top.tier, top.model, topGemini.tier, topGemini.effort], ["top", "claude-opus-5-5-high", "top", "high"]);
   }
   // Every family capped: never DeepSeek; keeps direct claude (R10 fu2).
-  const all = resolveRoute({ role: "UX Review", caps: [AGY, C, A, O] });
+  const all = resolveRoute({ role: "UX Review", caps: [AGY, C, A, O, "codex"] });
   assert.deepEqual([all.provider, all.reason, all.capped], [C, "all-capped", true]);
   // Not interruptible: the soft line applies, same as Review.
   const soft = resolveRoute({ role: "UX Review", softCaps: { [AGY]: "agy-claude 80%", [C]: "claude 75%" } });
@@ -427,8 +427,8 @@ test("stored coordinator orders cannot add worker-only or role-ineligible rungs"
   for (const role of ["lead", "brainstorm"]) {
     const roles = { [role]: { ...ROLE_TABLE[role], providers: [AGY, "codex", "opencode-go", O, C, A] } };
     const r = resolveRoute({ role }, { roles });
-    assert.deepEqual(r.walk, [C, A]);
-    assert.equal(r.model, "claude-sonnet-5-5");
+    assert.deepEqual(r.walk, ["codex", C, A]);
+    assert.equal(r.model, "gpt-6.2-sol");
   }
 });
 
@@ -460,4 +460,19 @@ test("role routing refuses region-blocked pins and skips a stale ladder entry", 
     ladder: { [OPENCODE_GO_POOL]: { mid: { model, alternatives: [{ model: "opencode-go/glm-5.3" }] } } },
   });
   assert.equal(route.model, "opencode-go/glm-5.3");
+});
+
+test("every role can use Codex at its default tier, with Astra reserved for top or Tier A", () => {
+  for (const [role, def] of Object.entries(ROLE_TABLE)) {
+    assert.ok(def.providers.includes("codex"), role);
+    const route = resolveRoute({ role, caps: [...def.providers.filter(p => p !== "codex"), AGY] });
+    assert.deepEqual([route.provider, route.model, route.capped], ["codex", "gpt-6.2-sol", false], role);
+    if (def.tier === "top") {
+      assert.equal(route.effort, "high", role);
+      for (const stakes of ["tierA-security", "tierA-invariant"]) {
+        const tierA = resolveRoute({ role, stakes, caps: [A, C] });
+        assert.deepEqual([tierA.provider, tierA.model, tierA.effort], ["codex", "gpt-6.3-astra", "high"], role);
+      }
+    }
+  }
 });

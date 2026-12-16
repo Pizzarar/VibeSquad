@@ -149,6 +149,14 @@ test(
             assert.deepEqual(landed(out), expected, at);
             const metric = String(out.labels?.[ROUTE_LABEL] ?? "");
             assert.match(metric, /reason=\S*legacy-name/, `${at}: ${metric}`);
+            if (expected.provider === "codex" && !a2Rerouted(name, caps)) {
+              // The legacy shadow still replays the historical two-provider coordinator walk.
+              assert.match(metric, /shadow=provider:codex!=/, `${at}: ${metric}`);
+              const role = legacyProfileRole(name).role;
+              assert.equal(out.labels.profile, role === "lead" ? "Lead - Codex" : "Brainstorm - Codex", at);
+              n++;
+              continue;
+            }
             assert.doesNotMatch(metric, /shadow=/, `${at}: ${metric}`);
             if (a2Rerouted(name, caps)) {
               // A2: a DeepSeek-pinned old name with opencode capped runs (and is labelled) as Implement.
@@ -156,7 +164,7 @@ test(
               n++;
               continue;
             }
-            // Old names keep an old profile label (failover relabels to the landed counterpart, as today).
+            // The remaining old names retain an old profile label after failover.
             assert.ok(legacyProfileRole(out.labels.profile), `${at}: label ${out.labels.profile}`);
             if (!caps.length) assert.equal(legacyProfileRole(out.labels.profile).name, legacyProfileRole(name).name === "Work Order - DSP" ? "Implement - Sonnet" : legacyProfileRole(name).name, at);
             n++;

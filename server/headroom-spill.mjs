@@ -26,7 +26,7 @@ export function spillCost(row, now = Date.now(), lookup = priceFor) {
 // Resolve a pool before ranking quota. The same meter gets one reservation,
 // one margin and one spill position regardless of the number of models.
 export function roleRungs(pool, tier, role, rung, {
-  requestedTier = tier, routingModes, selectModel = (model) => model, explicit = false, writers = [], modality, now = Date.now(), lookup,
+  requestedTier = tier, stakes, routingModes, selectModel = (model) => model, explicit = false, writers = [], modality, now = Date.now(), lookup,
 } = {}) {
   const eligible = [];
   for (const candidate of rungModels(rung)) {
@@ -40,6 +40,7 @@ export function roleRungs(pool, tier, role, rung, {
     const fit = row && rungFit(row, tier, role, requestedTier);
     eligible.push({
       model, effort: candidate.effort, row,
+      stakesFit: tier === "top" && !!(stakes && row && rungFit(row, stakes, role)),
       unsupported: !!(modality && row?.modalities && !row.modalities.includes(modality)),
       late: !!row?.lateFor?.includes(role),
       wildcard: fit?.role === "*",
@@ -49,6 +50,7 @@ export function roleRungs(pool, tier, role, rung, {
   if (eligible.length > 1) {
     for (const c of eligible) c.cost = spillCost(c.row ?? { id: c.model }, now, lookup);
     eligible.sort((a, b) => Number(a.unsupported) - Number(b.unsupported)
+      || Number(b.stakesFit) - Number(a.stakesFit)
       || Number(a.late) - Number(b.late)
       || a.cost - b.cost
       || Number(a.wildcard) - Number(b.wildcard)

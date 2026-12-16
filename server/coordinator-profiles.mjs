@@ -38,7 +38,7 @@ export function coordinatorProviders(registry = PROVIDERS) {
       ?? active[0] ?? provider.models.find(m => m.status === "trial");
     if (!model) return [];
     const label = coordinatorLabel(id, registry);
-    // Codex negotiates its model from the live session. The catalog may differ by login.
+    // Providers that opt into negotiation select their model from the live catalog.
     return [{ id, label, status: model.status, model: provider.coordinator?.negotiateModel ? "" : model.id, disabled: false }];
   });
 }

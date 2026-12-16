@@ -1055,8 +1055,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   const coordinator = profile.role === "lead" || profile.role === "brainstorm";
   if (coordinator) {
     const chain = ROLE_PROVIDER_CHAINS[profile.role];
-    const next = chain.indexOf(curFamily) + 1;
-    for (const provider of [...chain.slice(next), ...chain.slice(0, next)]) {
+    for (const provider of chain) {
       // A model-level block can leave the same runner available to another model.
       if (provider === curFamily && !check.disabled && !regionBlocked) continue;
       const candidate = coordinatorProfileForProvider(profile.role, provider, opts);
@@ -1114,7 +1113,10 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
       continue;
     }
     const pool = spawnFamily(target.provider, target.model);
-    choices.push({ pool, model, profile: target, quota: poolQuota(pool, usageProviders, checkOpts) });
+    choices.push({
+      pool, model, profile: target, quota: poolQuota(pool, usageProviders, checkOpts),
+      late: coordinator && modelRow?.lateFor?.includes(profile.role),
+    });
   }
   const { pick, ...spill } = rankSpill(choices, { ...opts, role: legacyProfileRoleKey, exclusions });
   if (!pick) {
