@@ -15,6 +15,8 @@ test("normalizes legacy naming and collapses takes by stem within generated unit
   assert.equal(subjectTitle("AI_gemini_2026-12-15_Dockmaster_Boss_v04_r3_duet.PNG"), "Dockmaster Boss");
   assert.equal(subjectTitle("bunker-hall_r2_codex.webp"), "Bunker Hall");
   assert.equal(subjectTitle("buddyBust_claude.png"), "Buddy Bust");
+  assert.equal(subjectTitle("buddyBust_antigravity-cli_Qwen_r2.png"), "Buddy Bust");
+  assert.equal(subjectTitle("buddyBust_Antigravity (Gemini).png"), "Buddy Bust");
   const takes = [generated("boss_v1.png"), generated("Boss_r2_gemini.png"),
     generated("boss.png", { unit: "D8", path: "art/D8/boss.png" }),
     project("art/AI_codex_2026-04-05_Boss_v3.png"), project("assets/boss_claude.png")];
@@ -115,6 +117,9 @@ test("take labels derive from explicit labels, providers, models, rounds and pat
   const cases = [
     [generated("boss.png", { provider: "google-gemini" }), "Gemini"],
     [generated("boss.png", { provider: "openai", model: "gpt-5-codex" }), "Codex"],
+    [generated("boss.png", { provider: "antigravity-cli" }), "Antigravity (Gemini)"],
+    [generated("boss.png", { takeLabel: " antigravity (gemini) " }), "Antigravity (Gemini)"],
+    [project("art/boss_qwen.png"), "Qwen"],
     [generated("boss.png", { takeLabel: " duet ", provider: "gemini" }), "Duet"],
     [generated("boss.png", { promotedTo: "art/boss.png" }), "Canon"],
     [generated("boss.png", { round: 4 }), "r4"],

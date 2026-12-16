@@ -1,5 +1,7 @@
 import { formatFileSize } from "./formatFileSize.ts";
 import { isMediaNoise } from "../server/media-noise.mjs";
+// @ts-expect-error The shared JS module has no declarations.
+import { MODEL_FAMILIES, PROVIDERS } from "../server/provider-registry.mjs";
 import { assetKey, roundToken, type MediaAsset, type StageTransform } from "./darkroomLogic.ts";
 
 export const boardTabs = ["Needs Review", "Good", "Missing", "Old / Cleanup"] as const;
@@ -15,10 +17,31 @@ export type SubjectCard = {
   buckets: Partial<Record<AssetTab, BoardAsset[]>>;
 };
 
+const registryTakeNames = [
+  ...Object.entries<{ label: string }>(PROVIDERS),
+  ...Object.entries<{ label: string }>(MODEL_FAMILIES),
+];
+const takeNames = new Map<string, string>();
+for (const label of [...registryTakeNames.map(([, { label }]) => label), "Duet", "Canon"]) {
+  takeNames.set(label.toLowerCase(), label);
+}
+for (const [id, { label }] of registryTakeNames) {
+  if (!takeNames.has(id)) takeNames.set(id, label);
+}
+
+const escapeTakeToken = (token: string) => token.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const takeTokens = [...takeNames.keys()].map(escapeTakeToken);
+const takeSuffix = new RegExp(`(?:[_ -](?:[vr]\\d+|${takeTokens.join("|")}))+$`, "i");
+const takeMatchers = [...takeNames].map(([token, label]) => ({
+  label,
+  pattern: new RegExp(`(?:^|[^a-z0-9])${escapeTakeToken(token)}(?:$|[^a-z0-9])`, "i"),
+}));
+const namedTake = (value: string) => takeMatchers.find(({ pattern }) => pattern.test(value))?.label;
+
 export function subjectStem(name: string): string {
   return name.replace(/\.[a-z0-9]+$/i, "")
     .replace(/^AI_.+?_\d{4}-\d{2}-\d{2}_/i, "")
-    .replace(/(?:[_ -](?:v\d+|r\d+|gemini|codex|claude|duet|canon))+$/i, "")
+    .replace(takeSuffix, "")
     .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
     .replace(/[_\s-]+/g, " ").trim().toLowerCase();
 }
@@ -47,10 +70,6 @@ export function assetStatus(asset: BoardAsset, verdicts: Readonly<Record<string,
 export const isPrunable = ({ manifest }: BoardAsset) =>
   !manifest?.pruned && !manifest?.pinned && (manifest?.source === "generated" || manifest?.source === "scratch");
 
-const takeNames = ["Gemini", "Codex", "Claude", "Duet", "Canon"];
-const namedTake = (value: string) => takeNames.find((name) =>
-  new RegExp("(?:^|[^a-z0-9])" + name + "(?:$|[^a-z0-9])", "i").test(value));
-
 const takeFilenameRound = (name: string) => {
   const match = /(?:^|[_ -])[rv](\d+)(?=[_ .-]|$)/i.exec(name);
   return match ? "r" + match[1] : undefined;
@@ -58,7 +77,7 @@ const takeFilenameRound = (name: string) => {
 
 export function takeLabel({ name, path, manifest }: BoardAsset, index: number): string {
   const explicit = manifest?.takeLabel?.trim();
-  if (explicit) return takeNames.find((label) => label.toLowerCase() === explicit.toLowerCase()) ?? explicit;
+  if (explicit) return takeNames.get(explicit.toLowerCase()) ?? explicit;
   if (manifest?.promotedTo || /(?:^|\/)(?:canon(?:ical)?|approved)\//i.test(path)) return "Canon";
   const filenameRound = takeFilenameRound(name);
   return namedTake([manifest?.provider, manifest?.model].join(" "))
