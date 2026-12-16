@@ -16,6 +16,8 @@ import { diffChanges, readSeen, seenRecord, writeSeen } from "./changes.mjs";
 import { buildGlossary } from "./glossary.mjs";
 import { buildProgress } from "./progress.mjs";
 import { readDismissed, readSuggestions, updateDismissed, writeSuggestions } from "./suggestions.mjs";
+import { studioRequest, STUDIO_ROUTE, clearStudioCache } from "./studio-api.mjs";
+export { STUDIO_ROUTE };
 
 /** team id -> adapter. Add a project here; never a repo path (those come from teams.json). */
 export const ADAPTERS = Object.freeze({ efi: engineAdapters.efi });
@@ -29,7 +31,7 @@ const cache = new Map();    // `${project}\0${sha}` -> snapshot
 const order = new Map();    // project -> [sha...] oldest first
 const inflight = new Map(); // project -> {promise: Promise<{snapshot, fetch}>, refresh}
 
-export function clearStorybookCache() { cache.clear(); order.clear(); inflight.clear(); }
+export function clearStorybookCache() { clearStudioCache(); cache.clear(); order.clear(); inflight.clear(); }
 
 function remember(project, sha, snap) {
   cache.set(`${project}\0${sha}`, snap);
@@ -286,6 +288,39 @@ const PROJECT_RE = /^\/api\/storybook\/([A-Za-z0-9._-]{1,64})(\/refresh)?\/?$/;
  */
 export function handleStorybookRoute(req, res, deps = {}) {
   const p = (req.url ?? "").split("?")[0];
+  const studio = STUDIO_ROUTE.exec(p);
+  if (studio) {
+    const [, project, action] = studio;
+    const method = action === "dismiss" ? "POST" : "GET";
+    if (req.method !== method) {
+      res.setHeader("allow", method);
+      sendJson(res, 405, { error: "method not allowed" });
+      return true;
+    }
+    // Paired owner devices resolve to owner too. Never accept an agent or a local read-only caller.
+    if (deps.caller?.kind !== "owner") {
+      sendJson(res, 403, { error: "owner-only" });
+      return true;
+    }
+    const abort = new AbortController();
+    res.once("close", () => abort.abort());
+    const key = project.toLowerCase();
+    studioRequest({
+      key, action, signal: abort.signal, query: new URL(req.url, "http://local").searchParams,
+      resolve: () => resolveProject(key, { ...deps, adapters: { [key]: engineAdapters.studio } }),
+      read: () => {
+        req.setEncoding?.("utf8"); // preserve characters spanning network chunks
+        return readJsonBody(req, 8192);
+      },
+    }).then(body => {
+      if (!abort.signal.aborted) sendJson(res, 200, body);
+    }).catch(error => {
+      if (abort.signal.aborted) return;
+      const status = error.status ?? 500;
+      sendJson(res, status, { error: status >= 500 ? "studio unavailable" : error.message });
+    });
+    return true;
+  }
   const cm = CHANGES_RE.exec(p);
   if (cm) return handleChangesRoute(req, res, cm[1], Boolean(cm[2]), deps);
   const sm = SUGGESTIONS_RE.exec(p);
@@ -328,7 +363,7 @@ function readJsonBody(req, limit = MARKS_BODY_MAX) {
   return new Promise((ok, fail) => {
     if (req.body !== undefined) return ok(typeof req.body === "string" ? JSON.parse(req.body || "{}") : req.body);
     let body = "", size = 0, done = false;
-    req.on("data", (c) => { if (done) return; size += c.length; if (size > limit) { done = true; fail(new StorybookError(413, "payload too large")); return; } body += c; });
+    req.on("data", (c) => { if (done) return; size += Buffer.byteLength(c); if (size > limit) { done = true; fail(new StorybookError(413, "payload too large")); return; } body += c; });
     req.on("end", () => { if (done) return; try { ok(JSON.parse(body.replace(/^﻿/, "") || "{}")); } catch { fail(new StorybookError(400, "bad json")); } });
     req.on("error", fail);
   });

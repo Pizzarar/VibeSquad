@@ -13,7 +13,7 @@ const MAX_FILE_BYTES = 256 * 1024;
 const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
 const MAX_PARSED_BYTES = 10 * 1024 * 1024;
 // A minimal YAML record takes roughly 48 bytes. Bound directory work even for empty files.
-const MAX_ENTRIES = Math.floor(MAX_TOTAL_BYTES / 48);
+export const MAX_ENTRIES = Math.floor(MAX_TOTAL_BYTES / 48);
 const MAX_PATH_BYTES = 512;
 // Sample-style Studio files use about 0.32 lexer tokens per source byte.
 const MAX_FILE_TOKENS = MAX_FILE_BYTES / 2;

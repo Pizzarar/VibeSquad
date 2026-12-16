@@ -74,7 +74,7 @@ export function startSignaturePoll(sig, onChange, intervalMs, isClosed) {
 
 let epochCounter = 0;
 
-function createEntry(cwd, recursive) {
+function createEntry(cwd, recursive, signature) {
   const e = { n: 0, epoch: `${Date.now().toString(36)}${++epochCounter}`, waiters: new Set(), watchers: [], timer: null, linger: null, stopPoll: null, ready: null, closed: false };
   const bump = () => {
     if (e.closed) return;
@@ -92,6 +92,23 @@ function createEntry(cwd, recursive) {
     } catch { return false; }
   };
   e.ready = (async () => {
+    // Scoped consumers can watch a small subtree (including an absent one) without
+    // subscribing to the entire repo or running git on each fallback tick.
+    if (signature) {
+      const poll = startSignaturePoll(async () => {
+        try {
+          const result = await signature(cwd);
+          e.error = null;
+          return result;
+        } catch (error) {
+          e.error = error;
+          return null;
+        }
+      }, bump, 600, () => e.closed);
+      e.stopPoll = poll.stop;
+      await poll.baseline;
+      return;
+    }
     const dirs = await gitDirs(cwd);
     let ok = recursive && add(cwd, { recursive: true }, worktreeEventRelevant);
     if (ok && dirs) {
@@ -122,23 +139,24 @@ function closeEntry(key, e) {
  * (changed true); otherwise waits for a change or `holdMs` (changed false). Aborting `signal` (client gone) leaves the entry,
  * which closes after `lingerMs` with no waiters.
  */
-export async function gitWatch(cwd, since, { holdMs = GIT_WATCH_HOLD_MS, lingerMs = GIT_WATCH_LINGER_MS, debounceMs = GIT_WATCH_DEBOUNCE_MS, recursive = true, signal } = {}) {
-  const key = norm(cwd);
+export async function gitWatch(cwd, since, { holdMs = GIT_WATCH_HOLD_MS, lingerMs = GIT_WATCH_LINGER_MS, debounceMs = GIT_WATCH_DEBOUNCE_MS, recursive = true, signal, signature } = {}) {
+  const key = signature ? "scoped\0" + resolve(cwd) : norm(cwd);
   let e = entries.get(key);
-  if (!e || e.closed) { e = createEntry(cwd, recursive); entries.set(key, e); }
+  if (!e || e.closed) { e = createEntry(cwd, recursive, signature); entries.set(key, e); }
   e.debounceMs = debounceMs;
   clearTimeout(e.linger);
   await e.ready;
+  if (e.error) { scheduleLinger(key, e, lingerMs); throw e.error; }
   const cursor = () => `${e.epoch}:${e.n}`;
   if (typeof since !== "string" || !since) { scheduleLinger(key, e, lingerMs); return { seq: cursor(), changed: false }; }
   if (since !== cursor()) { scheduleLinger(key, e, lingerMs); return { seq: cursor(), changed: true }; }
-  return new Promise((done) => {
+  return new Promise((done, reject) => {
     const finish = (changed) => {
       clearTimeout(hold);
       signal?.removeEventListener("abort", onAbort);
       e.waiters.delete(wake);
       scheduleLinger(key, e, lingerMs);
-      done({ seq: cursor(), changed });
+      if (e.error) reject(e.error); else done({ seq: cursor(), changed });
     };
     const wake = () => finish(true);
     const onAbort = () => finish(false);
