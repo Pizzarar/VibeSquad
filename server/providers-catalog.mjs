@@ -5121,7 +5121,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const providers = buildProviderOverview({ agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, limits: limitRows, credits: creditRows, home: homeDir, now: now(), probed: probeSeen, since, until, goUsage: readGoUsageState(home), codexPlanType: readCodexPlanType(home) });
   const result = {
     squad, squads, autonomy,
-    ...(meteredSpend && { meteredSpend }),
+    ...(meteredSpend && { meteredSpend, [EXPORT_SCOPE]: { since, until, weekStartDay, weekEndDay } }),
     providers,
     planScores: buildPlanScores(entries, { now: now(), squad, roleByAgent: new Map(allAgentSquads.map((a) => [a.agentId, a.st.role])) }),
     note: "Cost is summed from turn_done.costUsd; token counts come from adapter usage events and are 0 for logs that have none.",
@@ -5171,6 +5171,9 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   if (!squad) maybeScheduleUsageReview(result, home, usageReview ?? {}); // the periodic review always audits the full rollup
   return { ...result, usageReview: usageReviewState(home, result, usageReview ?? {}) };
 }
+
+// Carry the actual bucket bounds through cached rollups and object spreads without adding JSON fields.
+const EXPORT_SCOPE = Symbol("usage export scope");
 
 // Match @per's W1_SCORECARD.md baseline. Both audit libraries default to all history.
 const SCORECARD_BASELINE = "2026-12-01";
@@ -5241,7 +5244,10 @@ export async function getUsageExport({ home, since, until, now = Date.now, usage
   const endDay = day(until);
   const end = endDay === undefined ? undefined : endDay + 86400_000;
   if (scorecardStart >= (end ?? snapshot + 1)) {
-    throw Object.assign(new Error(`Usage export since (default ${SCORECARD_BASELINE} for scorecards) must precede the end of the window`), { status: 400 });
+    const message = !since && end !== undefined
+      ? `For until dates before the scorecard baseline (${SCORECARD_BASELINE}), supply an explicit since date on or before until.`
+      : `Usage export since (default ${SCORECARD_BASELINE} for scorecards) must precede the end of the window`;
+    throw Object.assign(new Error(message), { status: 400 });
   }
   const { meteredSpend, ...usage } = await getUsageAsync({
     ...opts, home, since, until, now: () => snapshot, forExport: true, usageReview: { ...usageReview, suppressSchedule: true },
@@ -5271,12 +5277,23 @@ export function usageToMarkdown(u) {
   lines.push("# VibeSquad usage benchmark");
   lines.push(`Exported ${new Date().toISOString()}`);
   lines.push("");
-  lines.push("## Totals");
+  const { since, until, weekStartDay, weekEndDay } = u[EXPORT_SCOPE] ?? {};
+  const range = (from, to) => {
+    if (!from && !to) return "all history";
+    if (from === to) return `${from} (UTC)`;
+    if (from && to) return `${from} through ${to} (UTC, inclusive)`;
+    return `${from ? `since ${from}` : `through ${to}`} (UTC, inclusive)`;
+  };
+  const squad = u.squad ? `Squad ${u.squad}` : "all Squads";
+  const scope = u[EXPORT_SCOPE] ? `${squad} · ${range(since, until)}` : squad;
+  const globalScope = u.squad ? " (all Squads)" : "";
+  lines.push(`## Totals — ${scope}`);
   lines.push(`- turns: ${t.turns ?? 0}`);
   lines.push(`- API-equivalent cost: $${round2(t.costUsd ?? 0)}`);
   lines.push(`- tokens: ${t.inputTokens ?? 0} in / ${t.outputTokens ?? 0} out`);
   if (u.actualCostByPool) {
-    lines.push("", "## Actual paid by pool (weekly subscription share + metered API)");
+    lines.push("", `## Actual paid by pool${globalScope} — weekly subscription share + metered API`);
+    if (weekStartDay && weekEndDay) lines.push(`- week: ${range(weekStartDay, weekEndDay)}`);
     for (const row of u.actualCostByPool) {
       lines.push(`- ${row.pool} — ${row.note ?? `$${round2(row.paidUsd)}`} (metered API: $${round4(row.meteredSpendUsd)})`);
     }
@@ -5284,16 +5301,17 @@ export function usageToMarkdown(u) {
   // Keep the bounds from the cached audit, even when exported again minutes later.
   const windowLine = ({ since, untilExclusive }) => `- window: since \`${since}\`, untilExclusive \`${untilExclusive}\``;
   if (u.trust) {
-    lines.push("", "## Trust audit", windowLine(u.trust.window), `- reopened judgments: ${u.trust.reopenedJudgments.total}`, `- repeated clarifications: ${u.trust.repeatedClarifications}`);
+    lines.push("", `## Trust audit${globalScope}`, windowLine(u.trust.window), `- reopened judgments: ${u.trust.reopenedJudgments.total}`, `- repeated clarifications: ${u.trust.repeatedClarifications}`);
   }
   if (u.w1) {
-    lines.push("", "## Workflow #1 scorecard", windowLine(u.w1.window), `- starting cohort: ${u.w1.startingCohort}`, `- Done PASS: ${u.w1.donePassCount}`, `- pushed: ${u.w1.pushedCount}`);
+    lines.push("", `## Workflow #1 scorecard${globalScope}`, windowLine(u.w1.window), `- starting cohort: ${u.w1.startingCohort}`, `- Done PASS: ${u.w1.donePassCount}`, `- pushed: ${u.w1.pushedCount}`);
   }
   const s = u.savings;
   if (s) {
     lines.push("");
-    lines.push("## Savings vs solo workflow (API-equivalent)");
-    lines.push(`- routed usage: $${round2(s.actualCostUsd)}`);
+    lines.push(`## Savings vs solo workflow — ${scope}`);
+    if (since || until) lines.push("Dates apply to costs and tokens. Speedup, merged unit counts and LOC use all history.");
+    lines.push(`- routed usage (API-equivalent): $${round2(s.actualCostUsd)}`);
     lines.push(`- routing saved: $${s.routingSavingsUsd} vs all-Opus $${s.soloOpusBaselineUsd}${s.routingSavingsPct === null ? "" : ` (${Math.round(s.routingSavingsPct * 100)}%)`}`);
     lines.push(`- context tokens saved: ${s.contextSavingsTokens} (monolithic baseline ${s.monolithicBaselineTokens})`);
     lines.push(`- parallel speedup: ${s.parallelSpeedup === null ? "-" : `${s.parallelSpeedup}x`}`);

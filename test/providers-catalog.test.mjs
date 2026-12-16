@@ -1942,13 +1942,34 @@ test('usage export keeps the W1 baseline, exclusive cutoff and cached windows se
   };
   const first = await getUsageExport(opts);
   check(first, start, end, 2);
+  const checkScope = (u, scope, week) => {
+    const md = usageToMarkdown(u);
+    assert.ok(md.includes(`## Totals — ${scope}\n`));
+    assert.ok(md.includes(`## Savings vs solo workflow — ${scope}\n`));
+    assert.ok(md.includes(`- week: ${week} (UTC, inclusive)\n`));
+    assert.doesNotMatch(JSON.stringify(u), /"weekStartDay"|"weekEndDay"|"meteredSpend"/);
+    return md;
+  };
+  const firstMd = checkScope(first, 'all Squads · all history', '2026-11-25 through 2026-12-01');
+  assert.doesNotMatch(firstMd, /Dates apply|Trust audit \(all Squads\)|Workflow #1 scorecard \(all Squads\)/);
   assert.equal(first.totals.costUsd, 3);
   assert.equal(fs.existsSync(path.join(home, 'runner', 'usage-ledger.jsonl')), false);
   now += 10;
   check(await getUsageExport(opts), start, end, 2);
   check(await getUsageExport({ ...opts, since: '2026-11-30' }), start - 86400_000, now + 1, 4);
-  check(await getUsageExport({ ...opts, until: '2026-12-01' }), start, end, 2);
-  check(await getUsageExport({ ...opts, since: '2026-12-02' }), end, now + 1, 1);
+  const through = await getUsageExport({ ...opts, until: '2026-12-01' });
+  check(through, start, end, 2);
+  checkScope(through, 'all Squads · through 2026-12-01 (UTC, inclusive)', '2026-11-25 through 2026-12-01');
+  const from = await getUsageExport({ ...opts, since: '2026-12-02' });
+  check(from, end, now + 1, 1);
+  checkScope(from, 'all Squads · since 2026-12-02 (UTC, inclusive)', '2026-11-26 through 2026-12-02');
+  const scoped = await getUsageExport({ ...opts, squad: 'other', since: '2026-11-30', until: '2026-11-30' });
+  check(scoped, start - 86400_000, start, 1); // owner input outside the selected Squad
+  assert.equal(scoped.totals.costUsd, 0);
+  const md = checkScope(scoped, 'Squad other · 2026-11-30 (UTC)', '2026-11-24 through 2026-11-30');
+  assert.match(md, /## Trust audit \(all Squads\)/);
+  assert.match(md, /## Workflow #1 scorecard \(all Squads\)/);
+  assert.match(md, /Speedup, merged unit counts and LOC use all history/);
   now += 600_000;
   check(await getUsageExport(opts), start, now + 1, 3);
 });
@@ -1962,9 +1983,12 @@ test('usage export returns 400 for bad windows and 503 for worker timeout', asyn
     });
     return response;
   };
-  for (const query of ['since=2026-02-30', 'since=2026-12-12&until=2026-12-11', 'until=2026-11-30']) {
+  for (const query of ['since=2026-02-30', 'since=2026-12-12&until=2026-12-11']) {
     assert.equal((await request(query)).status, 400);
   }
+  const early = await request('until=2026-11-30');
+  assert.equal(early.status, 400);
+  assert.match(early.body.error, /2026-12-01.*explicit since/);
   const original = globalThis.setTimeout;
   t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => original(fn, ms === 120_000 ? 0 : ms, ...args));
   const timeout = await request('');
@@ -2054,7 +2078,13 @@ test('usage export prices configured pools and only adds metered API spend', asy
   const md = usageToMarkdown(priced);
   assert.match(md, /Actual paid by pool/);
   assert.match(md, /opencode-go — \$12 \(metered API: \$0\)/);
-  assert.match(md, /Savings vs solo workflow \(API-equivalent\)\n- routed usage: \$232/);
+  assert.match(md, /Savings vs solo workflow — all Squads · all history\n- routed usage \(API-equivalent\): \$232/);
+  const scoped = await getUsageExport({ ...opts, squad: 'other', since: '2026-12-05', until: '2026-12-06' });
+  assert.equal(scoped.savings.actualCostUsd, 0);
+  const scopedMd = usageToMarkdown(scoped);
+  assert.match(scopedMd, /## Savings vs solo workflow — Squad other · 2026-12-05 through 2026-12-06 \(UTC, inclusive\)/);
+  assert.match(scopedMd, /## Actual paid by pool \(all Squads\).*\n- week: 2026-11-30 through 2026-12-06 \(UTC, inclusive\)/);
+  assert.match(scopedMd, /opencode — \$100 \(metered API: \$100\)/);
 });
 
 // ---------------------------------------------------------------- usa-15 / usa-19: auto-route review bullets to perfection inbox
