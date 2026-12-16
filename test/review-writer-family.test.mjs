@@ -46,6 +46,8 @@ import {
 } from "../server/review-writer.mjs";
 import { isRegionGated, modelRows, OPENCODE_GO_POOL, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { reviewFamiliesOfRoute } from "../server/review-rule.mjs";
+import { defaultGit, sameRepoAsRuns } from "../server/review-writer-evidence.mjs";
+import { verifyReview } from "../server/review-risk.mjs";
 import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile, routeMetricText } from "../server/spawn-route.mjs";
 
 const UNIT = "unit-rw-test";
@@ -2005,6 +2007,71 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
     for (const writer of agents) {
       assert.match((await run({ "vs.review-writers": "" }, writer)).err, /reviewer-ineligible=/);
     }
+  } finally { h.stop?.(); }
+}));
+
+test("W3: swept sanctuary writers still count, and a live foreign repo refuses review", async () => {
+  await withEnv(async env => {
+    const { repo, agents } = evFixture(env, { geminiCommits: true });
+    const root = join(env.dir, "sanctuary");
+    const previousRoot = process.env.VIBESQUAD_WORKTREES_DIR;
+    process.env.VIBESQUAD_WORKTREES_DIR = root;
+    const swept = join(root, EV_UNIT, "earlier-round");
+    const writer = { ...agents[0], cwd: swept, labels: { ...agents[0].labels, branch: EV_UNIT } };
+    const h = harness();
+    try {
+      evCommit(repo, "auth.mjs", EV_T0 + 30 * EV_MIN);
+      evGit(repo, ["worktree", "add", "--detach", swept, "HEAD"]);
+      evGit(repo, ["worktree", "remove", swept]);
+      assert.equal(existsSync(swept), false);
+      const spawn = () => h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
+      await h.attachPaseo([{ ...writer, cwd: join(root, "other-repo", "earlier-round") }, agents[1]]);
+      await assert.rejects(spawn, /Cannot verify Tier A writer repositories/);
+      await h.attachPaseo([writer, agents[1]]);
+      const out = await spawn();
+      assert.equal(out.labels["vs.review-writers"], "claude+gemini");
+
+      mkdirSync(swept, { recursive: true });
+      evGit(swept, ["init", "-q"]);
+      assert.equal(await sameRepoAsRuns(repo, [writer], defaultGit), false);
+      await assert.rejects(spawn, /Cannot verify Tier A writer repositories/);
+    } finally {
+      if (previousRoot === undefined) delete process.env.VIBESQUAD_WORKTREES_DIR;
+      else process.env.VIBESQUAD_WORKTREES_DIR = previousRoot;
+      h.stop?.();
+    }
+  })();
+});
+
+test("W3: a post-merge review uses the full fork and rejects a narrowed range", withEnv(async env => {
+  const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
+  const base = evGit(repo, ["rev-parse", "master"]);
+  const tip = evCommit(repo, "ordinary.txt", EV_T0 + 30 * EV_MIN);
+  evGit(repo, ["checkout", "-q", "master"]);
+  evGit(repo, ["merge", "-q", "--no-ff", "--no-edit", EV_UNIT]);
+  const upstream = evCommit(repo, "mainline.txt", EV_T0 + 40 * EV_MIN);
+  evGit(repo, ["update-ref", "refs/remotes/origin/master", upstream]);
+  evGit(repo, ["update-ref", "refs/remotes/origin/main", geminiSha]);
+  evGit(repo, ["checkout", "-q", EV_UNIT]);
+  assert.equal(evGit(repo, ["log", "--oneline", "origin/master..HEAD"]), "");
+  const h = harness();
+  try {
+    await h.attachPaseo(agents);
+    const spawn = reviewRange => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("Review", { stakes: "tierA-security", reviewRange }),
+    });
+    await assert.rejects(() => spawn(`${geminiSha}..${tip}`), /verifiable full branch base/);
+    const out = await spawn(`${base}..${tip}`);
+    assert.equal(out.labels["vs.review-base"], base);
+    assert.equal(out.labels["vs.review-tip"], tip);
+    assert.equal(out.labels["vs.review-writers"], "claude+gemini");
+    assert.equal(out.labels.reviewRange, undefined);
+    await verifyReview(repo, tip, { ...out.config, labels: out.labels }, async () => agents);
+    const narrowed = { ...out.config, labels: { ...out.labels, "vs.review-base": geminiSha } };
+    await assert.rejects(() => verifyReview(repo, tip, narrowed, async () => agents), /verifiable full branch base/);
+    await assert.rejects(() => spawn(`${tip}..${tip}`), /verifiable full branch base/);
+    evGit(repo, ["update-ref", "refs/remotes/origin/master", tip]);
+    await assert.rejects(() => spawn(`${base}..${tip}`), /verifiable full branch base/);
   } finally { h.stop?.(); }
 }));
 

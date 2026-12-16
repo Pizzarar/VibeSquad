@@ -1,7 +1,7 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, reviewFork, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
-import { cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, worktreeNameOfCwd } from "./review-writer.mjs";
+import { defaultGit, postMergeReviewBase, reviewFork, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
+import { cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { reviewRisk } from "./risk-classifier.mjs";
 
 export async function inspectReview(cwd, labels, expectedTip = "") {
@@ -29,7 +29,9 @@ export async function inspectReview(cwd, labels, expectedTip = "") {
     branch ||= current;
   }
   if (!/^[0-9a-f]{40,64}$/.test(tip)) throw new Error("Cannot resolve Review tip");
-  const base = await reviewFork(cwd, tip);
+  const historicalRef = expectedTip ? labels["vs.review-base"] : reviewRangeBaseOf(labels);
+  const mergedBase = await postMergeReviewBase(cwd, tip, historicalRef);
+  const base = mergedBase ?? await reviewFork(cwd, tip);
   const names = base
     ? await git("diff", "--name-only", "-z", "--no-renames", `${base}..${tip}`, "--")
     // No mainline to compare against. Include deletions too, never let an
@@ -55,7 +57,7 @@ export async function promiseWriters(cwd, labels, review, agents) {
     return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true };
   });
   return cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor: async runs => {
-    if (!await sameRepoAsRuns(cwd, runs, defaultGit)) throw new Error("Cannot verify Tier A writer repositories");
+    if (!await sameRepoAsRuns(cwd, runs, defaultGit, { allowSwept: true })) throw new Error("Cannot verify Tier A writer repositories");
     const activity = {};
     for (const run of runs) activity[run.id] = await readRunActivity(run.id);
     return activity;

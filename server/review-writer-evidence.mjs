@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { runnerHome } from "./backend/runner-client.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
+import { resolveManagedWorktreePath } from "./team-worktrees.mjs";
 import { runActivityFromLog } from "./review-writer.mjs";
 
 /** More commits than this between the fork point and the tip: not a unit branch, no evidence (fail closed). */
@@ -16,7 +17,8 @@ export const MAX_RUN_LOG_BYTES = 32 * 1024 * 1024;
 const LOG_DIRS = ["agents", "agents-archive"];
 const RUNNER_ID_RE = /^rn-[A-Za-z0-9_-]{1,61}$/;
 const REF_SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9._/@~^-]{0,199}$/;
-const MAINLINES = ["refs/remotes/origin/HEAD", "refs/remotes/origin/master", "refs/remotes/origin/main", "refs/heads/master", "refs/heads/main"];
+const UPSTREAM_MAINLINES = ["refs/remotes/origin/HEAD", "refs/remotes/origin/master", "refs/remotes/origin/main"];
+const MAINLINES = [...UPSTREAM_MAINLINES, "refs/heads/master", "refs/heads/main"];
 
 export const defaultGit = async (cwd, args) => {
   const r = await gitExecOffLoop(cwd, args, 5000).catch(() => null);
@@ -54,11 +56,10 @@ async function gitCommonDir(dir, git) {
 }
 
 /**
- * True when every candidate run's cwd is on disk and in the same repo (git common dir) as `cwd`. A run with no cwd, a gone
- * cwd (a swept worktree) or one in no git repo = false (cannot tell): otherwise a run planted in a look-alike repo could
- * stand in for real runs whose worktree is gone.
+ * Live candidate directories must share the review repo's git common dir. W3 can retain a swept run when its recorded
+ * directory is a missing worktree in the configured sanctuary namespace for that repo.
  */
-export async function sameRepoAsRuns(cwd, runs, git) {
+export async function sameRepoAsRuns(cwd, runs, git, { allowSwept = false } = {}) {
   const want = await gitCommonDir(cwd, git);
   if (!want) return false;
   const seen = new Map();
@@ -67,14 +68,41 @@ export async function sameRepoAsRuns(cwd, runs, git) {
     if (!raw || !path.isAbsolute(raw)) return false;
     const dir = path.resolve(raw);
     try {
-      if (!fs.statSync(dir).isDirectory()) return false;
-    } catch {
+      fs.lstatSync(dir);
+    } catch (error) {
+      if (allowSwept && error.code === "ENOENT" &&
+          dir === resolveManagedWorktreePath(path.dirname(want), path.basename(dir))) continue;
       return false;
     }
     if (!seen.has(dir)) seen.set(dir, await gitCommonDir(dir, git));
     if (seen.get(dir) !== want) return false;
   }
   return true;
+}
+
+/** Return the fork proved by the upstream merge, "" if unverifiable, or null if the tip is unmerged. */
+export async function postMergeReviewBase(cwd, tip, baseRef = "", git = defaultGit) {
+  for (const ref of UPSTREAM_MAINLINES) {
+    const upstream = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))?.trim();
+    if (!upstream) continue;
+    const common = (await git(cwd, ["merge-base", tip, upstream]))?.trim();
+    if (!common) return "";
+    if (common !== tip) return null;
+    const history = await git(cwd, ["rev-list", "--ancestry-path", "--first-parent", "--reverse", `${tip}..${upstream}`]);
+    const integration = history?.split("\n", 1)[0];
+    if (!integration) return "";
+    // The first upstream commit containing tip must have acquired it from a side parent.
+    // If its first parent already contains tip, upstream history has no separate landing boundary.
+    const fork = (await git(cwd, ["merge-base", "--all", `${integration}^1`, tip]))?.trim();
+    if (!/^[0-9a-f]{40,64}$/.test(fork ?? "") || fork === tip) return "";
+    if (baseRef) {
+      if (!REF_SAFE_RE.test(baseRef) || baseRef.includes("..")) return "";
+      const base = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]))?.trim();
+      if (!base || await git(cwd, ["merge-base", "--is-ancestor", base, fork]) === null) return "";
+    }
+    return fork;
+  }
+  return null;
 }
 
 /**
