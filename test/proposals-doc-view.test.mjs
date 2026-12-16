@@ -81,9 +81,28 @@ test("presentation defaults use the first matching lesson in API order", () => {
     ["Start with comparisons", "today-vs-proposed"],
     ["Show open dissent", "open-dissent"],
     ["Highlight assumptions", "open-assumptions"],
+    ["Show all proposals", "all"],
+    ["Use the Authorized view", "authorized"],
   ]) {
     assert.equal(parsePresentationDefaults([ignored, presentation(rule), presentation("Use compact")]), mode);
   }
+  assert.equal(parsePresentationDefaults([presentation("Use compact"), presentation("Show all proposals")]), "compact");
+});
+
+test("presentation defaults only accept affirmative, unambiguous All and Authorized preferences", () => {
+  const presentation = (rule) => ({ category: "presentation", title: "Proposal view", rule });
+  for (const rule of [
+    "All hands should review the proposals",
+    "Authorized builds require a promise",
+    "Don't show all proposals",
+    "Do not use the Authorized view",
+    "Never show all proposals",
+    "Avoid the Authorized view",
+  ]) {
+    assert.equal(parsePresentationDefaults([presentation(rule)]), "compact", rule);
+  }
+  assert.equal(parsePresentationDefaults([presentation("Show all proposals with comparisons")]), "today-vs-proposed");
+  assert.equal(parsePresentationDefaults([presentation("Use the Authorized view and show open dissent")]), "open-dissent");
 });
 
 test("diff summaries format server line hunks, first reads, and proposal changes", () => {
