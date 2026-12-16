@@ -2005,7 +2005,7 @@ function datedSavingsFixture({ failNumstat = false, zeroLoc = false, firstDate, 
   const start = Date.UTC(2026, 11, 10);
   const end = Date.UTC(2026, 11, 12);
   fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [
-    { id: 'vs', lanes: [{ id: 'usage', code: 'usa' }] },
+    { id: 'dated-savings', lanes: [{ id: 'usage', code: 'usa' }] },
     { id: 'efi', lanes: [{ id: 'game', code: 'gam' }] },
   ] }));
   writeAgent(home, 'rn-work', [
@@ -2024,7 +2024,7 @@ function datedSavingsFixture({ failNumstat = false, zeroLoc = false, firstDate, 
   ]);
   const now = () => end + 5 * 86400_000;
   syncUsageLedger(home, [{
-    kind: 'unit', sha: 'archived', squad: 'vs', ts: '2026-12-12T00:59:59+01:00',
+    kind: 'unit', sha: 'archived', squad: 'dated-savings', ts: '2026-12-12T00:59:59+01:00',
     locAdded: 40, locDeleted: 10, ...archived,
   }], now);
   const [after, last, other, first, before] = [...'abcde'].map(c => c.repeat(40));
@@ -2042,7 +2042,7 @@ function datedSavingsFixture({ failNumstat = false, zeroLoc = false, firstDate, 
       L(before, 'base side1', sec(start - 1000), "Merge branch 'before' (@usa)"),
     ].join('\n');
   };
-  return { home, git, now, squad: 'vs', since: '2026-12-10', until: '2026-12-11' };
+  return { home, git, now, squad: 'dated-savings', since: '2026-12-10', until: '2026-12-11' };
 }
 
 test('usa-112: Savings uses inclusive UTC dates and Squad for spend, raw merges and archived LOC', async () => {
@@ -2055,7 +2055,7 @@ test('usa-112: Savings uses inclusive UTC dates and Squad for spend, raw merges 
   assert.equal(savings.costPerMergedUnit, 5);
   assert.equal(savings.costPer100Loc, 15);
   assert.equal(savings.ratioNote, undefined);
-  assert.match(note, /Squad vs · 2026-12-10 through 2026-12-11 \(UTC, inclusive\)/);
+  assert.match(note, /Squad dated-savings · 2026-12-10 through 2026-12-11 \(UTC, inclusive\)/);
   assert.match(usageToMarkdown(report), /\$\/unit: \$5 \| \$\/100 LOC: \$15\n/);
   const historical = getUsage({ ...opts, since: undefined, until: undefined }).savings;
   assert.equal(historical.costPerMergedUnit, 4);
