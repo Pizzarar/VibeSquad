@@ -42,12 +42,15 @@ export function filterProposalsForView(proposals: ViewProposal[], mode: Proposal
 }
 
 export function parsePresentationDefaults(lessons: Pick<LessonEntry, "category" | "title" | "rule">[]): ProposalViewMode {
+  // A comma starts a new clause only before an explicit directive, so a list stays in scope of its negation.
+  const negation = /\b(?:do\s+not|don't|never|avoid)\b/;
+  const preference = /(?:show|use|start\s+with|highlight)\s+(?:the\s+)?(?:all\s+proposals|authorized\s+view|compact|today\s+vs\s+proposed|comparisons?|(?:open\s+)?(?:dissents?|assumptions?))\b/;
+  const clauseBoundary = new RegExp(`[.!?;\\n]+|,\\s*(?=(?:but\\s+)?(?:${negation.source}|${preference.source}))`);
   // The API returns the shared presentation lessons newest first.
   for (const { category, title, rule } of lessons) {
     if (category !== "presentation") continue;
     const words = `${title} ${rule}`.toLowerCase().replace(/[-–—]/g, " ");
-    const affirmative = words.split(/[.!?;\n]+/).filter((clause) =>
-      !/\b(?:do\s+not|don't|never|avoid)\b/.test(clause)).join(". ");
+    const affirmative = words.split(clauseBoundary).filter((clause) => !negation.test(clause)).join(". ");
     if (/\bcompact\b/.test(affirmative)) return "compact";
     if (/\btoday\s+vs\.?\s+proposed\b|\bcomparisons?\b/.test(affirmative)) return "today-vs-proposed";
     if (/\bdissents?\b/.test(affirmative)) return "open-dissent";
