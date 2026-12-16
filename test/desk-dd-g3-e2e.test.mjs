@@ -285,7 +285,7 @@ async function openDesk({ theme, width, height, dpr = 1 }, t) {
   const page = await newDeskPage(t, context);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
-  await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" }), t);
+  await bstep("openDesk: page.goto", () => page.goto(`${baseUrl}/?demo=&view=decisions`, { waitUntil: "domcontentloaded" }), t);
   await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
   await page.waitForSelector(`[data-testid="boring-decision-card-${fixtureIds.capHead}"]`, { timeout: 10000 });
   await page.waitForTimeout(400);

@@ -139,7 +139,7 @@ export function lifecycleRoleOf(key) {
 export function quotaSnapshot(usageList, extra = [], opts = {}) {
   const automatic = new Set(poolIds(extra, "automatic"));
   const caps = [], unknown = [], softCaps = {}, quota = {};
-  const options = { ...opts, disabledProviders: [] };
+  const options = { ...opts, now: opts.now ?? Date.now(), disabledProviders: [] };
   const disabled = disabledRoutes(opts.profilesPath);
   for (const pool of poolIds(extra)) {
     const q = poolQuota(pool, usageList, options);
@@ -206,9 +206,9 @@ export function reviewTierARefusal(name, model) {
  * replaces the rung's model only when the route really lands on the preferred family at stakes=normal with no override;
  * a failover hop, a capped family, tierA/mechanical stakes or a caller override keep the rung (or the caller's) model.
  * @param {string} hint
- * @param {{advertisedModels?: any, callerTeam?: string, callerRole?: string, callerLane?: string, callerIsHub?: boolean, baseDir?: string, team?: string, workId?: string, promiseRef?: string, homeDir?: string, rootDir?: string, authorizePromiseFn?: Function, now?: number, lookup?: Function, lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, callerModel?: {provider: string, model: string, effort?: string}, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
+ * @param {{advertisedModels?: any, callerTeam?: string, callerRole?: string, callerLane?: string, callerIsHub?: boolean, baseDir?: string, team?: string, workId?: string, promiseRef?: string, homeDir?: string, rootDir?: string, authorizePromiseFn?: Function, now?: number, lookup?: Function, lane?: string, stakes?: string, kind?: string, caps?: string[], usageList?: any[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], quota?: Record<string, any>, slots?: ReturnType<typeof import("./dispatch-slots.mjs").createDispatchSlots>, modality?: string, roles?: Record<string, any>, ladder?: Record<string, any>, explicitModel?: string, callerModel?: {provider: string, model: string, effort?: string}, prefer?: string, tier?: string, armModel?: string, override?: {provider?: string, model?: string} | null, directClaude?: boolean, skipHostedPool?: string, writerFamilies?: string[] | string, claudeCross?: any, crossLines?: Record<string, any> | null, writersUnresolved?: boolean}} [opts]
  */
-export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, caps = [], softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, callerModel, prefer, tier, armModel, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath, now, lookup, advertisedModels } = {}) {
+export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, caps = [], usageList, softCaps = {}, unknown = [], quota, slots, modality, roles, ladder, explicitModel, callerModel, prefer, tier, armModel, override, directClaude = false, skipHostedPool, writerFamilies = [], claudeCross = null, crossLines = null, writersUnresolved = false, profilesPath, now, lookup, advertisedModels } = {}) {
   if (team || workId || promiseRef || homeDir || callerRole) {
     const role = roleNameHit(hint, roles ?? ROLE_TABLE)?.key ?? String(hint).toLowerCase();
     assertStudioSpawn({ callerTeam, callerRole, callerLane, callerIsHub, profile: hint, role,
@@ -294,14 +294,17 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
   let explicit = null;
   if (ovProvider) explicit = { provider: ovProvider, ...(ovModel ? { model: ovModel } : {}) };
   else if (ovModel && (modeRow(ovModel) || (ovModelFam && rungs[ovModelFam]))) explicit = { model: ovModel };
-  let route = resolveRoute(explicit ? { ...base, explicit } : base, { roles: table });
+  // A writer-filtered default chain is still automatic. An arm preference
+  // or a user order is authoritative even if filtering makes it look default.
+  const routeOptions = { roles: table, originalProviders: preferHit ? undefined : order0 };
+  let route = resolveRoute(explicit ? { ...base, explicit } : base, routeOptions);
   const unavailableOverride = route.reason === "model-unavailable";
   if (unavailableOverride) {
     if (isReviewRole(found.key)) {
       return { profile: null, route, explicitCapped: false, override: null,
         refusal: spillRefusal(found.key, route.spill.exclusions, route.reason) };
     }
-    const retry = resolveRoute(base, { roles: table });
+    const retry = resolveRoute(base, routeOptions);
     route = { ...retry, reasons: [...retry.reasons, "failover"] };
     explicit = null;
   }
@@ -325,10 +328,23 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
       override: { provider: ovProvider, model: ovModel, hopped: false, modelDropped, refused: true, reason: route.reason },
     };
   }
+  const independentReviewWait = (exclusions = {}) => {
+    const blocked = order.map(routeProviderFamily).filter(pool => Object.hasOwn(exclusions, pool) || reviewDisabled.has(pool));
+    const waits = splitReviewWaits(blocked, exclusions, { disabledProviders: [...reviewDisabled] });
+    let kind = "capped";
+    if (!waits.waitingOn.length) {
+      if (waits.reservedOn) kind = "reserved";
+      else if (waits.disabledOn) kind = "disabled";
+      else if (waits.structuralReasons) kind = "ineligible";
+    }
+    return { kind, writer: writers, pinned: "", ...waits };
+  };
   // A fully disabled independent chain can still qualify for the existing
   // cross-line verdict. Never return a disabled route as the all-capped pick.
   if (!route?.provider && !(writers.length && order.some(p => reviewDisabled.has(routeProviderFamily(p))))) {
-    if (writers.length && !explicit) return { profile: null, route: null, explicitCapped: false, override: null, reviewWaits: { kind: "capped", writer: writers, pinned: "", waitingOn: [] } };
+    if (writers.length && !explicit) {
+      return { profile: null, route: null, explicitCapped: false, override: null, reviewWaits: independentReviewWait(route?.spill?.exclusions) };
+    }
     return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, route?.spill?.exclusions ?? {}) };
   }
   let explicitCapped = false;
@@ -346,7 +362,7 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
         applied.refused = true;
       } else {
         // The caller's provider is capped: hop along the role's own list, as failover does for any spawn.
-        const walk = resolveRoute(base, { roles: table });
+        const walk = resolveRoute(base, routeOptions);
         if (walk?.provider && !walk.capped && walk.provider !== route.provider) {
           route = ovModel && ovModelFam === walk.provider ? resolveRoute({ ...base, explicit: { model: ovModel } }, { roles: table }) : walk;
           applied.hopped = true;
@@ -372,9 +388,7 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
       reviewWaits = { kind: "pinned", writer: writers, pinned: ovProvider || ovModel || route.provider, waitingOn: [] };
     } else if (!explicit && (!order.length || !route.provider || route.capped || writers.includes(landed))) {
       // Only quota waits have reset times. A reservation ends when dispatch capacity returns.
-      const waits = splitReviewWaits(order.map(routeProviderFamily), route.spill?.exclusions, { disabledProviders: [...reviewDisabled] });
-      const kind = waits.waitingOn.length ? "capped" : waits.reservedOn ? "reserved" : waits.disabledOn ? "disabled" : "capped";
-      reviewWaits = { kind, writer: writers, pinned: "", ...waits };
+      reviewWaits = independentReviewWait(route.spill?.exclusions);
     }
     // idea-1798 claude-cross: a review that would wait on a Claude-written scope runs on a Claude model line no Claude writer
     // used, when the independent review chain is hard-capped (review-writer.mjs claudeCrossVerdict).
@@ -420,7 +434,11 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
     const excluded = [];
     for (;;) {
       const family = reviewFamilyOf(route.provider, route.model);
-      const { reason } = eligibleReviewersForWriter(family, { roles, stakes, profilesPath, ladder: rungs, caps, routingModes: base.routingModes });
+      // Re-evaluate quota for Review when raw usage is available. The writer snapshot uses the writer's hard line.
+      const { reason } = eligibleReviewersForWriter(family, {
+        roles, stakes, profilesPath, ladder: rungs, now, routingModes: base.routingModes,
+        caps: usageList ? {} : caps, usageList,
+      });
       if (!reason) break;
       const refusal = reviewerRefusal(family, reason);
       if (explicit || explicitModel || excluded.includes(family)) {
@@ -429,7 +447,7 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
       // Exclude lineages, not whole pools. Another model sharing the
       // writer's quota can still leave an independent Review available.
       excluded.push(family);
-      const retry = resolveRoute({ ...base, writers: excluded }, { roles: table });
+      const retry = resolveRoute({ ...base, writers: excluded }, routeOptions);
       if (!retry?.provider || retry.capped) return { profile: null, route, explicitCapped, override: applied, refusal };
       route = {
         ...retry,
@@ -548,7 +566,7 @@ export function roleMcpExtras(name, profiles, provider, profilesPath) {
  * resolveRoute for an old profile name/alias (or null when it is not one): the tier/role stamp + `legacy-name`, and
  * whether a caller model on a capped family was dropped. Never decides the old name's routing (today's walk does).
  * @param {string} name
- * @param {{lane?: string, stakes?: string, kind?: string, caps?: string[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], explicitModel?: string, stakesLadder?: Record<string, any>}} [opts]
+ * @param {{lane?: string, stakes?: string, kind?: string, caps?: string[], usageList?: any[], softCaps?: Record<string, string | boolean> | string[], unknown?: string[], explicitModel?: string, stakesLadder?: Record<string, any>}} [opts]
  */
 export function legacyRouteMeta(name, { lane, stakes, kind, caps = [], softCaps = {}, unknown = [], quota, explicitModel, stakesLadder, profilesPath } = {}) {
   if (!legacyProfileRole(name)) return null;
@@ -659,12 +677,13 @@ export function routeMetricText({ stakes, model, effort, reason, legacyName = fa
  * the same values it would pick. null = not a role name (callers keep their profile path). `override` = the caller's own
  * provider/model (spawn_worker, H1): routed as in roleSpawnProfile, so the spawn config already names that provider's rung.
  */
-export function roleSpawnConfig(name, { callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, profiles, profilesPath, lane, stakes, kind, usageList = [], slots, modality, prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null } = {}) {
+export function roleSpawnConfig(name, { callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, profiles, profilesPath, lane, stakes, kind, usageList = [], slots, modality, prefer, tier, armModel, override, softThreshold, softThresholds, env, writerFamilies = [], claudeCross = null, now = Date.now() } = {}) {
   const roles = liveRoles(profiles, profilesPath);
-  if (!roleNameHit(name, roles)) return null;
+  const found = roleNameHit(name, roles);
+  if (!found) return null;
   const quotaOpts = { ignoreDiskCaps: true, profilesPath }; // B2: profilesPath finds providers.disabled
-  const snapshot = quotaSnapshot(usageList, [], { ...quotaOpts, stakes, kind, role: name, softThreshold, softThresholds, env });
-  const hit = roleSpawnProfile(name, { callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, ...snapshot, slots, modality, roles, prefer, tier, armModel, override, writerFamilies, claudeCross, profilesPath });
+  const snapshot = quotaSnapshot(usageList, [], { ...quotaOpts, stakes, kind, role: found.key, now, softThreshold, softThresholds, env });
+  const hit = roleSpawnProfile(name, { callerTeam, callerRole, callerLane, callerIsHub, baseDir, team, workId, promiseRef, homeDir, rootDir, authorizePromiseFn, lane, stakes, kind, ...snapshot, usageList, now, slots, modality, roles, prefer, tier, armModel, override, writerFamilies, claudeCross, profilesPath });
   if (hit?.refusal) throw hit.refusal;
   if (hit?.reviewWaits?.kind === "tierA-only") throw reviewTierARefusal(name, hit.reviewWaits.pinned);
   if (!hit?.profile) return null;

@@ -15,6 +15,7 @@ import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { verifiedIdentity } from "./helpers/agent-token.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
+import { saveRoles } from "../server/roles-api.mjs";
 import {
   CLAUDE_CROSS_LABEL,
   WRITER_FAMILY_ENV,
@@ -46,6 +47,8 @@ import {
 } from "../server/review-writer.mjs";
 import { isRegionGated, modelRows, OPENCODE_GO_POOL, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { reviewFamiliesOfRoute } from "../server/review-rule.mjs";
+import { defaultGit, sameRepoAsRuns } from "../server/review-writer-evidence.mjs";
+import { verifyReview } from "../server/review-risk.mjs";
 import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile, routeMetricText } from "../server/spawn-route.mjs";
 
 const UNIT = "unit-rw-test";
@@ -251,6 +254,39 @@ test("security: a caller writer label cannot hide the branch's real implementer 
 });
 
 // ---- roleSpawnProfile
+
+test("Tier A Review shows a reset only for the hard-capped independent pool", () => {
+  const hit = roleSpawnProfile("Review", {
+    stakes: "tierA-invariant",
+    writerFamilies: ["claude", "codex"],
+    caps: ["antigravity-cli"],
+  });
+  assert.equal(hit.route.spill.exclusions[OPENCODE_GO_POOL], "inactive-or-role-tier");
+  assert.deepEqual(hit.reviewWaits.waitingOn, ["antigravity-cli"]);
+  const reset = "2026-12-06T13:32:05.000Z";
+  const otherReset = "2026-12-06T13:14:00.000Z";
+  const text = formatReviewWaits({
+    ...hit.reviewWaits,
+    independent: true,
+    resets: { "antigravity-cli": reset, [OPENCODE_GO_POOL]: otherReset },
+  });
+  assert.ok(text.includes(`antigravity-cli capped until ${reset}`));
+  assert.ok(text.includes(`${OPENCODE_GO_POOL}: no active rung for this review role and tier`));
+  assert.ok(text.endsWith(`retry the Review spawn after ${reset}.`));
+  assert.ok(!text.includes(otherReset));
+});
+
+test("Tier A Review with only a structural exclusion gives no cap retry hint", () => {
+  const { reviewWaits } = roleSpawnProfile("Review", {
+    stakes: "tierA-invariant",
+    writerFamilies: ["claude", "codex", "gemini"],
+  });
+  assert.equal(reviewWaits.kind, "ineligible");
+  assert.deepEqual(reviewWaits.waitingOn, []);
+  const text = formatReviewWaits({ ...reviewWaits, independent: true });
+  assert.ok(text.includes(`${OPENCODE_GO_POOL}: no active rung for this review role and tier`));
+  assert.doesNotMatch(text, /capped|cap clears/);
+});
 
 test("Claude-written + agy and Codex capped -> reviewWaits; no claude / agy-claude route", () => {
   const hit = roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: CLAUDE_REVIEW_CAPS });
@@ -717,7 +753,8 @@ test(
 
 const row = (id, usedPct) => ({ id, status: "ok", usedPct, remainingPct: 100 - usedPct });
 
-test("idea-2601: role and legacy review refusals only show the binding quota reset", withEnv(async () => {
+test("idea-2601: role and legacy review refusals only show the binding quota reset", t => withEnv(async () => {
+  t.mock.method(Date, "now", () => Date.parse("2026-12-19T22:32:05.000Z"));
   const dispatchSlots = createDispatchSlots();
   for (let i = 0; i < 4; i++) await dispatchSlots.reserve("claude", "ux-review", { usedPct: 91, hard: 95 }, `ux-${i}`);
   const weekly = "2099-12-31T00:00:00.000Z";
@@ -742,7 +779,7 @@ test("idea-2601: role and legacy review refusals only show the binding quota res
   } finally {
     h.stop?.();
   }
-}));
+})());
 
 test(
   "M3: legacy Review - Gemini on a Claude-written branch, agy past soft only -> stays on agy (no failover to Review - Sonnet, no wait)",
@@ -2007,6 +2044,71 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
   } finally { h.stop?.(); }
 }));
 
+test("W3: swept sanctuary writers still count, and a live foreign repo refuses review", async () => {
+  await withEnv(async env => {
+    const { repo, agents } = evFixture(env, { geminiCommits: true });
+    const root = join(env.dir, "sanctuary");
+    const previousRoot = process.env.VIBESQUAD_WORKTREES_DIR;
+    process.env.VIBESQUAD_WORKTREES_DIR = root;
+    const swept = join(root, EV_UNIT, "earlier-round");
+    const writer = { ...agents[0], cwd: swept, labels: { ...agents[0].labels, branch: EV_UNIT } };
+    const h = harness();
+    try {
+      evCommit(repo, "auth.mjs", EV_T0 + 30 * EV_MIN);
+      evGit(repo, ["worktree", "add", "--detach", swept, "HEAD"]);
+      evGit(repo, ["worktree", "remove", swept]);
+      assert.equal(existsSync(swept), false);
+      const spawn = () => h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
+      await h.attachPaseo([{ ...writer, cwd: join(root, "other-repo", "earlier-round") }, agents[1]]);
+      await assert.rejects(spawn, /Cannot verify Tier A writer repositories/);
+      await h.attachPaseo([writer, agents[1]]);
+      const out = await spawn();
+      assert.equal(out.labels["vs.review-writers"], "claude+gemini");
+
+      mkdirSync(swept, { recursive: true });
+      evGit(swept, ["init", "-q"]);
+      assert.equal(await sameRepoAsRuns(repo, [writer], defaultGit), false);
+      await assert.rejects(spawn, /Cannot verify Tier A writer repositories/);
+    } finally {
+      if (previousRoot === undefined) delete process.env.VIBESQUAD_WORKTREES_DIR;
+      else process.env.VIBESQUAD_WORKTREES_DIR = previousRoot;
+      h.stop?.();
+    }
+  })();
+});
+
+test("W3: a post-merge review uses the full fork and rejects a narrowed range", withEnv(async env => {
+  const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
+  const base = evGit(repo, ["rev-parse", "master"]);
+  const tip = evCommit(repo, "ordinary.txt", EV_T0 + 30 * EV_MIN);
+  evGit(repo, ["checkout", "-q", "master"]);
+  evGit(repo, ["merge", "-q", "--no-ff", "--no-edit", EV_UNIT]);
+  const upstream = evCommit(repo, "mainline.txt", EV_T0 + 40 * EV_MIN);
+  evGit(repo, ["update-ref", "refs/remotes/origin/master", upstream]);
+  evGit(repo, ["update-ref", "refs/remotes/origin/main", geminiSha]);
+  evGit(repo, ["checkout", "-q", EV_UNIT]);
+  assert.equal(evGit(repo, ["log", "--oneline", "origin/master..HEAD"]), "");
+  const h = harness();
+  try {
+    await h.attachPaseo(agents);
+    const spawn = reviewRange => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("Review", { stakes: "tierA-security", reviewRange }),
+    });
+    await assert.rejects(() => spawn(`${geminiSha}..${tip}`), /verifiable full branch base/);
+    const out = await spawn(`${base}..${tip}`);
+    assert.equal(out.labels["vs.review-base"], base);
+    assert.equal(out.labels["vs.review-tip"], tip);
+    assert.equal(out.labels["vs.review-writers"], "claude+gemini");
+    assert.equal(out.labels.reviewRange, undefined);
+    await verifyReview(repo, tip, { ...out.config, labels: out.labels }, async () => agents);
+    const narrowed = { ...out.config, labels: { ...out.labels, "vs.review-base": geminiSha } };
+    await assert.rejects(() => verifyReview(repo, tip, narrowed, async () => agents), /verifiable full branch base/);
+    await assert.rejects(() => spawn(`${tip}..${tip}`), /verifiable full branch base/);
+    evGit(repo, ["update-ref", "refs/remotes/origin/master", tip]);
+    await assert.rejects(() => spawn(`${base}..${tip}`), /verifiable full branch base/);
+  } finally { h.stop?.(); }
+}));
+
 test("W3: discretionary and authorized Tier A refuse same-family fallback with a delta base", withEnv(async env => {
   const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
   const h = harness(CODEX_CAPPED);
@@ -2041,3 +2143,39 @@ test("W3: a lock on a merged side branch raises stakes and counts the side paren
     assert.ok(metricLines(env.vsHome).some(t => t.startsWith("risk-elevated=persistence ")));
   } finally { h.stop?.(); }
 }));
+
+test("beforeAgentCreate admits Review and UX Review for a Codex writer at 96% and 97% until each 99% threshold expires", t => withEnv(async () => {
+  const claudeReset = Date.parse("2026-12-17T07:00:00.000Z");
+  const geminiReset = Date.parse("2026-12-19T22:32:05.000Z");
+  let now = claudeReset - 1;
+  t.mock.method(Date, "now", () => now);
+  // Put the healthy writer first, then prefer Claude over Gemini independently of research scores.
+  const providers = ["codex", "claude", "antigravity-cli"];
+  saveRoles({ review: { providers }, "ux-review": { providers } });
+  const h = harness({ usage: [
+    row("codex", 0), row("claude", 96), row("antigravity-cli", 97), row("agy-claude", 100), row("opencode", 100),
+  ] });
+  try {
+    const spawn = profile => h.spawn({ provider: "claude" }, { labels: LABELS(profile, { [WRITER_FAMILY_LABEL]: "codex" }) });
+    const profiles = ["Review", "UX Review"];
+    const expectReviewer = async (provider, family) => {
+      for (const profile of profiles) {
+        const out = await spawn(profile);
+        assert.equal(out.config.provider, provider, profile);
+        assert.equal(reviewFamilyOf(out.config.provider, out.config.model), family, profile);
+        assert.match(out.labels[ROUTE_LABEL], /skip-writer-family:codex\b/, profile);
+      }
+    };
+    await expectReviewer("claude", "claude");
+    now = claudeReset;
+    await expectReviewer("antigravity-cli", "gemini");
+    now = geminiReset - 1;
+    await expectReviewer("antigravity-cli", "gemini");
+    now = geminiReset;
+    for (const profile of profiles) {
+      await assert.rejects(spawn(profile), { code: "REVIEW_WAITS_WRITER_FAMILY" }, profile);
+    }
+  } finally {
+    h.stop?.();
+  }
+})());

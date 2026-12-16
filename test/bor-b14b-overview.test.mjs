@@ -1,5 +1,5 @@
 // @bor B14b: Project Overview Living Signature restyle (docs/PLAN_BORING_MODE_B14.md Block 2).
-// Renders <BoringApp>'s Overview lane table (src/BoringAde.tsx ~1052-1099) as a DOM and asserts the B13 Living
+// Renders <BoringApp>'s project overview and asserts the B13 Living
 // Signature language: Art14 canon mini-busts with theme-aware src and state classes, the correct status text for
 // Desk / Bugs (idle, running, needs-you) / lane rows, the calm segmented tabs, and WCAG >= 4.5:1 text contrast.
 import assert from "node:assert/strict";
@@ -51,7 +51,7 @@ stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; 
 stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
 stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
 stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
-stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionCount = () => 0;`);
+stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionCount = () => 0; export const useDecisionRefreshError = () => false;`);
 stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; }`);
 stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => Object.assign(["lane", v.team.id, p.lane.id, Boolean(o && o.onRemove), o && o.displayName], { onRemove: o && o.onRemove }); export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; export const parseUrlState = (search) => { const p = new URLSearchParams(search); return { team: p.get("team") || null, agent: p.get("agent") || null }; };`);
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
@@ -92,7 +92,11 @@ stub(
   "useBotFace.mjs",
   "export const useBotFace = () => null; export const useDpr = () => 1; export const useFacesModel = () => null; export const useImageOk = () => false; export const usePrefersReducedMotion = () => false; export const useSkyCloudsModel = () => null; export const useTheme = () => globalThis.__theme ?? 'dark';",
 );
+stub("BoringStationBar.mjs", "export function BoringStationBar() { return null; }");
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
+stub("ContextChip.mjs", "export function ContextChip() { return null; }");
+stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");
+stub("ApplyToPromiseSheet.mjs", "export function applyFromConversation() {}");
 const adeCode = transformSync("BoringAde.tsx", ade, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
@@ -149,97 +153,34 @@ const props = (view, extra = {}) => ({
 });
 const render = (p) => ((hs.i = 0), BoringApp(p));
 
-// A row is <tr data-testid="boring-lane-row-<laneId>"> with four boring-lane-cell buttons:
-// [identity, brainstorm bust, lead bust, workers]. Return one bust cell's mini-avatar span class, img src and status text.
-const bustOf = (t, rowId, role) => {
-  const row = byId(t, `boring-lane-row-${rowId}`);
-  const cells = walk(row, (n) => n.type === "button" && n.props?.className === "boring-lane-cell");
-  const cell = role === "bs" ? cells[1] : cells[2];
-  const mini = walk(cell, (n) => typeof n.type === "string" && String(n.props?.className ?? "").includes("boring-lane-mini"))[0];
-  const img = walk(cell, (n) => n.type === "img" && n.props?.className === "boring-bust-img")[0];
-  const stat = walk(cell, (n) => n.type === "span" && n.props?.className === "boring-lane-stat")[0];
-  return {
-    cls: mini ? String(mini.props.className) : "",
-    src: img ? String(img.props.src) : null,
-    stat: stat ? String(stat.props.children) : null,
-  };
-};
-
-test("B14b: Overview table renders theme-aware Art14 mini-busts with state class and status text (dark)", () => {
-  reset();
-  const t = render(props(squad()));
-  assert.ok(byId(t, "boring-lane-table"));
-  // Desk: RiffBot brainstorm (idle) + Overlord lead (running)
-  assert.deepEqual(bustOf(t, "_desk", "bs"), { cls: "boring-lane-mini idle", src: "/ui/busts/riffbot.png", stat: "idle" });
-  assert.deepEqual(bustOf(t, "_desk", "ld"), { cls: "boring-lane-mini run lit", src: "/ui/busts/overlord.png", stat: "running" });
-  // Bugs: both cells are the Bugs mascot; needs-you 1 + leadRunning -> attn lit (bs) / running (ld)
-  assert.deepEqual(bustOf(t, "_bugs", "bs"), { cls: "boring-lane-mini attn lit", src: "/ui/busts/bugs.png", stat: "needs you" });
-  assert.deepEqual(bustOf(t, "_bugs", "ld"), { cls: "boring-lane-mini attn lit", src: "/ui/busts/bugs.png", stat: "running" });
-  // feature lane with a running lead and needs-you: idle brainstorm carries the attn ring, lead is attn lit
-  assert.deepEqual(bustOf(t, "ade", "bs"), { cls: "boring-lane-mini attn", src: "/ui/busts/buddy.png", stat: "idle" });
-  assert.deepEqual(bustOf(t, "ade", "ld"), { cls: "boring-lane-mini attn lit", src: "/ui/busts/lead.png", stat: "running" });
-  // idle lane with no lead: idle buddy + hollow lead slot (no bust, no img)
-  assert.deepEqual(bustOf(t, "per", "bs"), { cls: "boring-lane-mini idle", src: "/ui/busts/buddy.png", stat: "idle" });
-  assert.deepEqual(bustOf(t, "per", "ld"), { cls: "boring-lane-mini none", src: null, stat: "—" });
+test("H3: Desk cards use theme-specific busts and put state on the card ring", () => {
+  for (const theme of ["dark", "light"]) {
+    reset();
+    globalThis.__theme = theme;
+    const t = render(props(squad()));
+    const desk = byId(t, "boring-project-trinity");
+    for (const [role, state] of [["overlord", "attn"], ["riffbot", "idle"], ["bugs", "attn"]]) {
+      const card = byId(desk, `boring-project-core-${role}`);
+      assert.match(card.props.className, new RegExp(`boring-mate ${state}`));
+      const avatar = walk(card, n => n.type === "img")[0];
+      assert.equal(avatar.props.src, `/ui/busts/${role}${theme === "light" ? "-light" : ""}.png`);
+    }
+    assert.equal(walk(desk, n => n.props?.["data-testid"]?.startsWith("boring-trinity-inert")).length, 1);
+    assert.ok(byId(desk, "boring-trinity-inert"));
+  }
 });
 
-test("B14b: light theme swaps every bust to its -light variant; hollow slots stay imageless", () => {
-  reset();
-  globalThis.__theme = "light";
-  const t = render(props(squad()));
-  assert.equal(bustOf(t, "_desk", "bs").src, "/ui/busts/riffbot-light.png");
-  assert.equal(bustOf(t, "_desk", "ld").src, "/ui/busts/overlord-light.png");
-  assert.equal(bustOf(t, "_bugs", "bs").src, "/ui/busts/bugs-light.png");
-  assert.equal(bustOf(t, "ade", "ld").src, "/ui/busts/lead-light.png");
-  assert.equal(bustOf(t, "per", "bs").src, "/ui/busts/buddy-light.png");
-  assert.equal(bustOf(t, "per", "ld").src, null);
-});
-
-test("B14b M1: Bugs status text follows live/needs-you, never a stale 'idle' next to a lit bust", () => {
-  // idle: no lead running, no needs-you
-  reset();
-  let t = render(props(squad({ bugs: { pin: null, leadRunning: false, needsYou: 0 } })));
-  assert.deepEqual(bustOf(t, "_bugs", "bs"), { cls: "boring-lane-mini idle", src: "/ui/busts/bugs.png", stat: "idle" });
-
-  // running: leadRunning with no needs-you must read "running" (the M1 fix), with the lit running ring
-  reset();
-  t = render(props(squad({ bugs: { pin: lanePin("bug", { brainstorm: mem("bug-bs") }), leadRunning: true, needsYou: 0 } })));
-  assert.deepEqual(bustOf(t, "_bugs", "bs"), { cls: "boring-lane-mini run lit", src: "/ui/busts/bugs.png", stat: "running" });
-
-  // needs-you: attention due, no lead running
-  reset();
-  t = render(props(squad({ bugs: { pin: lanePin("bug", { brainstorm: mem("bug-bs") }), leadRunning: false, needsYou: 2 } })));
-  assert.deepEqual(bustOf(t, "_bugs", "bs"), { cls: "boring-lane-mini attn", src: "/ui/busts/bugs.png", stat: "needs you" });
-});
-
-test("B14b: each row keeps the identity cell first (dot + name + code + Needs-you badge) and the table testids", () => {
+test("H3: lanes are ordered by urgency and keep identity, role and attention controls", () => {
   reset();
   const t = render(props(squad()));
-  for (const id of ["boring-lane-table", "boring-overview-tabs", "boring-overview-new-lane-btn", "boring-lane-row-_desk", "boring-lane-row-_bugs", "boring-lane-row-ade", "boring-lane-row-per"]) assert.ok(byId(t, id), id);
-  // Desk, Bugs, then needs-you lanes first (ade) then idle (per)
-  const rows = walk(t, (n) => /^boring-lane-row-/.test(String(n.props?.["data-testid"] ?? ""))).map((n) => n.props["data-testid"]);
-  assert.deepEqual(rows, ["boring-lane-row-_desk", "boring-lane-row-_bugs", "boring-lane-row-ade", "boring-lane-row-per"]);
-  // the needs-you lane row carries the attn left rule, its identity cell keeps dot + name + @code + badge
-  const adeRow = byId(t, "boring-lane-row-ade");
-  assert.match(String(adeRow.props.className), /attn/);
-  const identity = walk(adeRow, (n) => n.type === "button" && n.props?.className === "boring-lane-cell")[0];
-  assert.ok(walk(identity, (n) => n.type === "span" && /boring-dot/.test(String(n.props?.className ?? ""))).length >= 1, "dot");
-  assert.ok(walk(identity, (n) => n.type === "span" && n.props?.className === "boring-row-label boring-lane-name")[0], "lane name");
-  assert.ok(walk(identity, (n) => n.type === "code" && n.props?.className === "boring-lane-code")[0], "@code");
-  assert.match(JSON.stringify(identity.props.children), /Needs you/);
-});
-
-test("B14b: Overview renders the segmented tabs, + New lane button and the lane-table card", () => {
-  reset();
-  const t = render(props(squad()));
-  for (const id of ["boring-tab-overview", "boring-tab-inbox", "boring-tab-feed"]) assert.ok(byId(t, id), id);
-  assert.match(String(byId(t, "boring-tab-overview").props.className), /on/);
-  assert.match(JSON.stringify(byId(t, "boring-tab-inbox").props.children), /Idea Inbox/);
-  assert.match(JSON.stringify(byId(t, "boring-tab-feed").props.children), /Standup Feed/);
-  const add = byId(t, "boring-overview-new-lane-btn");
-  assert.ok(add, "+ New lane");
-  assert.match(JSON.stringify(add.props.children), /\+ New lane/);
-  assert.match(String(byId(t, "boring-lane-table").props.className), /boring-lane-table/);
+  for (const id of ["boring-overview-tabs", "boring-overview-new-lane-btn", "boring-project-trinity"]) assert.ok(byId(t, id), id);
+  const strip = byId(t, "boring-lane-strip");
+  const rows = walk(strip, n => /^boring-lane-row-/.test(n.props?.["data-testid"] ?? ""));
+  assert.deepEqual(rows.map(n => n.props["data-testid"]), ["boring-lane-row-ade", "boring-lane-row-per"]);
+  const ade = rows[0];
+  assert.match(ade.props.className, /attn/);
+  assert.match(JSON.stringify(ade.props.children), /Needs you/);
+  for (const role of ["lead", "brainstorm"]) assert.ok(byId(ade, `boring-project-${role}-ade`));
 });
 
 test("B14b: CSS section is scoped, placed before D4 polish, and has no !important or top-level @keyframes", () => {

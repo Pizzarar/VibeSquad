@@ -1,4 +1,5 @@
 import { drawerSoftReason, drawerSpawnWhy } from "./roleSpawn";
+import { AgentContextChip } from "./ContextChip";
 import { RoleModelChip } from "./RoleModelChip";
 import { useEffect, useRef, useState } from "react";
 import type { PaseoAgent } from "./agentTypes";
@@ -28,6 +29,7 @@ import { openToolOf } from "./attentionItems";
 import { roleNameFor, shortModel, useProfiles } from "./profiles";
 
 export type BoringAgentHeaderProps = {
+  promiseStatus?: React.ReactNode;
   agent: PaseoAgent;
   agentType: AgentType;
   used: number;
@@ -207,6 +209,7 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
         <span className="boring-agent-role muted" data-testid="boring-agent-role" title={`${prov.name}${agent.model ? ` · ${agent.model}` : ""}`}>
           {roleLine}
         </span>
+        <AgentContextChip agent={agent} />
         <RoleModelChip model={cfg.staged?.model ?? agent.model} reason={chipReason} staged={!!cfg.staged} provider={agent.provider} softReason={drawerSoftReason(labels)} />
         {showMeter && (
           <span
@@ -218,6 +221,7 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
             <span className="boring-ctx-meter-pct">{Math.round(ctxPct!)}%</span>
           </span>
         )}
+        {p.promiseStatus}
         <span className="boring-agent-spacer" />
         {running && (
           <button

@@ -409,3 +409,27 @@ test("log reader: an out-of-order old line is skipped, not the end of the read",
   const items = await dec.collectOpenDecisions({ teams: [{ id: "gamma", name: "Gamma", lanes: [{ id: "g", name: "G" }] }], agents: [], now: NOW });
   assert.deepEqual(items.map((i) => i.ask), ["gamma older ask", "gamma newer ask"]);
 });
+
+test("an answer card exposes its originating message and stays open until a reply is delivered", async () => {
+  const ask = "What is the default fixture width?";
+  const sourceRef = `message:rn-uilead/${iso(0.25)}`;
+  const log = readLog("alpha");
+  writeLog("alpha", [...log, ny("rn-uilead", "ui", 0.2, ask, {
+    summary: ask, kind: "answer", refs: ["message:rn-artbuddy/2026-12-15T14:00:00Z", sourceRef],
+  })]);
+  try {
+    const item = byAsk(await list(), ask);
+    assert.equal(item.kind, "answer");
+    assert.equal(item.sourceRef, sourceRef);
+    assert.equal(byAsk(await list(), ask).id, item.id);
+    failSendTo.add("rn-uilead");
+    const payload = [{ id: item.id, choice: "reply", text: "960 pixels." }];
+    assert.equal((await answer(payload)).body.results[0].status, "failed");
+    assert.equal(byAsk(await list(), ask).id, item.id);
+    failSendTo.clear();
+    assert.equal((await answer(payload)).body.results[0].status, "delivered");
+    assert.equal(byAsk(await list(), ask), undefined);
+  } finally {
+    writeLog("alpha", log);
+  }
+});

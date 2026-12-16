@@ -687,7 +687,7 @@ test("U1 e2e: ?sb= coexists with ?tab= / ?slot=: Storybook keeps the keys, closi
 // ── U1 r2 (docs/UX_REVIEW_R33_desk-u1.md M1 + Review-Gemini Major 1/2 + UX m1) ──────────────────────────────────────────────────────
 // Storybook's HEAD probe answers 200 so its topbar button shows; GET stays 404 (the takeover shows its empty state).
 const withStorybook = (context) => context.route("**/api/storybook/**", (r) => (r.request().method() === "HEAD" ? r.fulfill({ status: 200, body: "" }) : r.fulfill({ status: 404, body: "nf" })));
-const crumbOf = (page) => page.evaluate(() => [...document.querySelectorAll(".boring-crumb-seg")].map((e) => (e.querySelector(".boring-crumb-cur, .boring-crumb-btn")?.textContent ?? "").trim()));
+const crumbOf = (page) => page.evaluate(() => [...document.querySelectorAll('[data-testid="boring-breadcrumb"] [data-testid^="boring-crumb-"]')].map((e) => e.textContent.trim()));
 const sortedQ = (u) => [...new URLSearchParams(u)].map((kv) => kv.join("=")).sort().join("&");
 
 // M1: the BoringApp unmount (screen keys cleared) must never write history; a key-order-only difference is the same URL.
@@ -851,7 +851,8 @@ test("U1 r2 e2e (R33 m1): the breadcrumb names the Idea Inbox / Standup Feed tab
   await page.locator('[data-testid="boring-tab-feed"]').click();
   await page.waitForTimeout(500);
   assert.deepEqual(await crumbOf(page), ["VibeSquad", "Standup Feed"]);
-  await page.locator('[data-testid="boring-crumb-project"]').click(); // the project crumb is the Overview
+  await page.getByTestId("boring-crumb-project").click();
+  await page.getByRole("group", { name: "Projects", exact: true }).getByRole("button", { name: "VibeSquad", exact: true }).click();
   await page.waitForTimeout(500);
   assert.deepEqual(await crumbOf(page), ["VibeSquad", "Overview"]);
   assert.deepEqual(await screenOf(page), OV("vibesquad"));
@@ -940,8 +941,8 @@ test("P3 e2e (idea-1000): a lane's empty card has its own URL (?lane=): one push
   await page.waitForTimeout(900);
   assert.deepEqual(await screenOf(page), OV("vibesquad"));
   await take();
-  // Runner Pilot has an idle Lead and no Brainstorm: its Brainstorm cell opens the lane's empty card.
-  const nav = await u1Step(page, take, "open lane card", () => page.locator('[data-testid="boring-lane-row-runner-pilot"] td:nth-child(2) button').click(), LANE_CARD);
+  // Runner Pilot has an idle Lead and no Brainstorm: its Brainstorm button opens the lane's empty card.
+  const nav = await u1Step(page, take, "open lane card", () => page.getByTestId("boring-project-brainstorm-runner-pilot").click(), LANE_CARD);
   assert.equal(pushes(nav.s), 1, `one pushState (${JSON.stringify(nav.s.h)})`);
   assert.equal(nav.s.hlen - nav.before.hlen, 1, "history.length +1");
   assert.equal(await laneHead(page), "Runner Pilot · Lead idle · no Brainstorm");
@@ -1036,7 +1037,7 @@ test("P3 e2e (Bor3): the split's right-pane lane card (rightCard) writes no URL 
 
 // ── S1 (PLAN_DESK_SWEEP_1127; idea-1096, idea-1104, idea-1105): empty Lead cell/pill + split + reload ─────────────────────────────────
 for (const theme of ["dark", "light"]) {
-  test(`S1 e2e (${theme}, 1920): empty Lead cell & pill keep split and show Lead card; reload keeps card and right pane`, T, async (t) => {
+  test(`S1 e2e (${theme}, 1920): empty Lead button & pill keep split and show Lead card; reload keeps card and right pane`, T, async (t) => {
     if (unavailable) return t.skip(unavailable);
     const context = await newCtx({ viewport: { width: 1920, height: 1080 }, colorScheme: theme });
     await context.addInitScript(HISTORY_WRAP);
@@ -1051,15 +1052,15 @@ for (const theme of ["dark", "light"]) {
     const savedPanes = () => page.evaluate(() => JSON.parse(localStorage.getItem("vs.panes.v1") || "{}"));
     await take();
 
-    // 1) idea-1096: Overview Lead cell on Bug Chaser (has Brainstorm, no Lead) opens the Lead empty card, not Brainstorm.
+    // 1) idea-1096: Overview Lead button on Bug Chaser (has Brainstorm, no Lead) opens the Lead empty card, not Brainstorm.
     const h0 = await page.evaluate(() => history.length);
-    await page.locator('[data-testid="boring-lane-row-bug-chaser"] td:nth-child(3) button').click();
+    await page.getByTestId("boring-project-lead-bug-chaser").click();
     await page.waitForTimeout(900);
     const sCell = await take();
-    assert.equal(sCell.url, "?demo=&riff=1&team=vibesquad&lane=bug-chaser&role=lead", "Overview Lead cell opens Lead card URL");
-    assert.equal(pushes(sCell), 1, "Overview Lead cell: 1 pushState");
-    assert.equal(sCell.hlen - h0, 1, "Overview Lead cell: history.length +1");
-    assert.equal(await laneHead(page), "Bug Chaser · Brainstorm ready · no Lead", "Overview Lead cell shows Lead empty card");
+    assert.equal(sCell.url, "?demo=&riff=1&team=vibesquad&lane=bug-chaser&role=lead", "Overview Lead button opens Lead card URL");
+    assert.equal(pushes(sCell), 1, "Overview Lead button: 1 pushState");
+    assert.equal(sCell.hlen - h0, 1, "Overview Lead button: history.length +1");
+    assert.equal(await laneHead(page), "Bug Chaser · Brainstorm ready · no Lead", "Overview Lead button shows Lead empty card");
 
     // 2) Switch to Bug Chaser Brainstorm, open split, and put Plugins Lead in the right pane.
     await page.locator('[data-testid="boring-empty-cta"]').click();

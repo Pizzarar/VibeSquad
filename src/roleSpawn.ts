@@ -9,7 +9,7 @@ import { COORDINATOR_PROFILES, inheritedCoordinatorProfile, registryLabel } from
 // @ts-expect-error The shared JS module has no declarations.
 import { modelRows, familyOfProviderModel, HOSTED_POOLS, ROUTE_POOLS, resolveRegisteredModel, reviewModelRequiresTierA, sharedPoolAllows, TIER_PROVIDER_CHAINS } from "../server/provider-registry.mjs";
 // @ts-expect-error The shared JS module has no declarations.
-import { rankSpill, roleRungs } from "../server/headroom-spill.mjs";
+import { isRegistryOrder, rankRoleWalk, rankSpill, roleRungs } from "../server/headroom-spill.mjs";
 // @ts-expect-error The shared JS module has no declarations.
 import { REVIEWABLE_ROLES } from "../server/review-rule.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "../server/interruptible-work.mjs";
@@ -125,14 +125,18 @@ export function effectiveWalkOrder(role: RoleLike, ladder: LadderLike | undefine
   const tier = tierFor(role, stakes);
   const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
   const order = walkOrder(role, stakes).filter(pool => !ladder || roleRungs(pool, tier, key, ladder[pool]?.[tier]).length);
-  if (isCoordinatorRole(key)) return order;
+  if (!ladder) return order;
+  const rank = () => isRegistryOrder(key, role.providers)
+    ? rankRoleWalk(order, key, (pool: string) => roleRungs(pool, tier, key, ladder[pool]?.[tier], { stakes })[0])
+    : order;
+  if (isCoordinatorRole(key)) return rank();
   for (const [pool, { direct }] of HOSTED_POOLS) {
     const index = order.indexOf(direct);
     if (index >= 0 && !order.includes(pool) && roleRungs(pool, tier, key, ladder?.[pool]?.[tier]).length) {
       order.splice(index, 0, pool);
     }
   }
-  return order;
+  return rank();
 }
 
 /** The provider + model the ladder would pick (the first provider of the stakes' walk order x tier for these stakes). */
@@ -140,7 +144,7 @@ export function ladderPick(role: RoleLike, ladder: LadderLike | undefined, stake
   const provider = effectiveWalkOrder(role, ladder, stakes, roleKey)[0] ?? "";
   const tier = tierFor(role, stakes);
   const key = (roleKey ?? role.key ?? role.name).trim().toLowerCase().replace(/\s+/g, "-");
-  return { provider, model: roleRungs(provider, tier, key, ladder?.[provider]?.[tier])[0]?.model ?? "" };
+  return { provider, model: roleRungs(provider, tier, key, ladder?.[provider]?.[tier], { stakes })[0]?.model ?? "" };
 }
 
 function normalizeSoftCapped(softCapped?: readonly string[] | Record<string, string | boolean>): Map<string, string> {
@@ -177,7 +181,7 @@ function roleChoices(role: RoleLike, ladder: LadderLike | undefined, stakes: str
   const tierOf = (provider: string) => coordinatorProfiles.some(profile => profile.provider === provider) ? "mid" : tier;
   const candidateOf = (provider: string, writers: string[] = []) => {
     const modelTier = tierOf(provider);
-    return roleRungs(provider, modelTier, roleKey, ladder?.[provider]?.[modelTier], { writers })[0];
+    return roleRungs(provider, modelTier, roleKey, ladder?.[provider]?.[modelTier], { writers, stakes })[0];
   };
   return { roleKey, tierOf, candidateOf };
 }
@@ -246,6 +250,7 @@ export function landingPick(
   const unknownSet = interruptible ? new Set<string>() : new Set(opts.unknown ?? []);
   const walk = providers;
   const excluded: string[] = [];
+  const useScores = isRegistryOrder(choices.roleKey, role.providers) && walk.every(pool => candidateOf(pool)?.row);
   const rank = () => rankSpill(walk.map(pool => {
     const rung = candidateOf(pool, excluded);
     return {
@@ -253,7 +258,7 @@ export function landingPick(
       quota: { softOverQuota: softMap.has(pool) },
       exclude: (capped.includes(pool) && "capped") || (excluded.length > 0 && !rung && "review-coverage"),
     };
-  }), { unknownSet }).pick;
+  }), { role: choices.roleKey, useScores, unknownSet }).pick;
   let candidate = rank();
   const firstCandidate = candidate;
   while (candidate && lacksReviewer(candidate.pool, candidate.model ?? "")) {

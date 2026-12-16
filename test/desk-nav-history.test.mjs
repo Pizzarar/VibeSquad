@@ -46,7 +46,7 @@ stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; 
 stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
 stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
 stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
-stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionCount = () => 0;`);
+stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionCount = () => 0; export const useDecisionRefreshError = () => false;`);
 stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; }`);
 stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => Object.assign(["lane", v.team.id, p.lane.id, Boolean(o && o.onRemove), o && o.displayName], { onRemove: o && o.onRemove }); export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; ` + realParseUrlState);
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
@@ -88,7 +88,14 @@ stub("BoringInbox.mjs", `export const BoringInbox = function BoringInbox() { ret
 // B17: the real picker (pure builders + presentational component), transformed like BoringAde itself.
 writeFileSync(join(dir, "BoringPanePicker.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("BoringPanePicker.tsx", readFileSync(resolve(import.meta.dirname, "..", "src", "BoringPanePicker.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`));
 stub("ui.mjs", `export const StatusDot = function StatusDot() { return null; }; export const cleanTitle = (t) => { let s = String(t ?? "untitled").trim(); const l = s.toLowerCase(); if (l.startsWith("★ lead · ")) s = s.slice(9).trim(); else if (l.startsWith("brainstorm · ")) s = s.slice(13).trim(); return s; };`);
+const stationSource = readFileSync(resolve(import.meta.dirname, "..", "src", "BoringStationBar.tsx"), "utf8");
+writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.stringify(reactUrl)};\n`
+  + transformSync("BoringStationBar.tsx", stationSource, { lang: "tsx", jsx: { runtime: "classic" } })
+    .code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
+stub("ContextChip.mjs", "export function ContextChip() { return null; }");
+stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");
+stub("ApplyToPromiseSheet.mjs", "export function applyFromConversation() {}");
 const adeCode = transformSync("BoringAde.tsx", src, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
@@ -127,7 +134,7 @@ const walk = (n, f, out = []) => {
   if (!n || typeof n !== "object") return out;
   if (Array.isArray(n)) return n.forEach((c) => walk(c, f, out)), out;
   if (f(n)) out.push(n);
-  walk(n.props?.children, f, out);
+  walk(n.type?.name === "BoringStationBar" ? n.type(n.props) : n.props?.children, f, out);
   return out;
 };
 const byId = (t, id) => walk(t, (n) => n.props?.["data-testid"] === id)[0] ?? null;
@@ -200,7 +207,8 @@ test("boringLandingFromUrl: no team and no agent -> null (squads-home / usage ar
 test("B1: navGen bump with ?agent= lands in chat even though the active agent is unchanged", () => {
   reset();
   const view = squad();
-  // Start on the Overview (mode = "project", the default when nothing is focused).
+  // Start on the explicitly linked Overview.
+  globalThis.location = { search: "?team=vs" };
   let t = render(props(view));
   assert.ok(byId(t, "boring-project-view"));
   assert.equal(byType(t, "AgentDrawer"), null);
@@ -690,10 +698,7 @@ test("idea-1096: Overview Lead cell on a lane with no Lead opens the Lead empty 
   let t = render(props(view));
   const row = byId(t, "boring-lane-row-per");
   assert.ok(row, "Overview has lane row for per");
-  // td:nth-child(3) button is the Lead cell
-  const cells = walk(row, (n) => n.props?.className === "boring-lane-cell");
-  assert.ok(cells.length >= 3, "row has lane, Brainstorm, Lead cells");
-  cells[2].props.onClick();
+  byId(row, "boring-project-lead-per").props.onClick();
   t = render(props(view));
   assert.equal(globalThis.__calls.some((c) => c[0] === "onOpenPin"), false, "never calls onOpenPin (which opens Brainstorm)");
   assert.equal(globalThis.__calls.some((c) => c[0] === "openAgent" || c[0] === "openAgentInTab"), false, "never opens Brainstorm agent");

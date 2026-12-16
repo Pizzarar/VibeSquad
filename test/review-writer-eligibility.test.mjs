@@ -12,15 +12,16 @@ import { codexHookDecision } from "../runner/codex-hook.mjs";
 import { agyHookDecision } from "../runner/agy-hook.mjs";
 
 const roles = { review: { ...ROLE_TABLE.review, providers: ["codex"] } };
-const { top, mid } = DEFAULT_TIER_LADDER.codex;
+const { mid } = DEFAULT_TIER_LADDER.codex;
+const tierAReviewer = "gpt-6.3-astra";
 const options = { roles, caps: [] };
 
 test("Review follows automatic modes, hard caps and the stakes ladder", () => {
   const reviewers = opts => eligible("gemini", { ...options, ...opts }).eligible.map(r => r.model);
   assert.deepEqual(reviewers({ modes: { codex: "active" } }), [mid.model]);
   for (const stakes of ["tierA-invariant", "tierA-security"]) {
-    assert.deepEqual(reviewers({ stakes }), [top.model]);
-    assert.deepEqual(reviewers({ stakes, modelModes: { [top.model]: "off" } }), []);
+    assert.deepEqual(reviewers({ stakes }), [tierAReviewer]);
+    assert.deepEqual(reviewers({ stakes, modelModes: { [tierAReviewer]: "off" } }), []);
   }
   for (const mode of ["manual-only", "off"]) {
     assert.deepEqual(reviewers({ modes: { codex: mode } }), []);
@@ -89,4 +90,15 @@ test("explicit profiles path and active cap file govern default eligibility", t 
   assert.equal(available(), 1);
   writeFileSync(cappedProvidersPath, JSON.stringify({ capped: { codex: { reason: "quota" } } }));
   assert.equal(available(), 0);
+});
+
+test("W1 counts independent Review headroom until each pool resets", () => {
+  const review = { ...ROLE_TABLE.review, providers: ["claude", "antigravity-cli"] };
+  const usageList = [{ id: "claude", usedPct: 96 }, { id: "antigravity-cli", usedPct: 97 }, { id: "agy-claude", usedPct: 100 }];
+  const claudeReset = Date.parse("2026-12-17T07:00:00.000Z");
+  const agyReset = Date.parse("2026-12-19T22:32:05.000Z");
+  const pools = now => new Set(eligible("codex", { roles: { review }, caps: [], usageList, now }).eligible.map(r => r.pool));
+  assert.deepEqual(pools(claudeReset - 1), new Set(["claude", "antigravity-cli"]));
+  assert.deepEqual(pools(claudeReset), new Set(["antigravity-cli"]));
+  assert.deepEqual(pools(agyReset), new Set());
 });

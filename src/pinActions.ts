@@ -1,3 +1,4 @@
+import { decodeChatTransfer, encodeChatTransfer } from "./contextChipLogic";
 import { inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
 // Pinned teams step 3 (docs/PLAN_PINNED_FEATURES.md §3): the side-effecting half of the pin resolver.
 // src/pins.ts stays pure; this file talks to the dev-server middleware and the teams store.
@@ -201,7 +202,7 @@ export async function renamePin(pin: Pin, name: string): Promise<void> {
 // The pin ⋯ menu and the drawer's "Fresh session · from brief ⋯" divider both open the same
 // editor. They call openBriefEditor(); <BriefEditorHost/> (mounted once) renders the modal.
 
-export type BriefTarget = { squadId?: string; laneId: string; laneName?: string };
+export type BriefTarget = { squadId?: string; laneId: string; laneName?: string; initialView?: "all" | "authorized" };
 const BRIEF_EVENT = "vs:open-brief";
 
 export function openBriefEditor(target: BriefTarget): void {
@@ -721,7 +722,10 @@ export async function sendIdeaToTeam(laneId: string, text: string, from?: string
     return "Parked in the inbox";
   }
   const live = findCrossTeamBrainstorm(resolve(deps.agents ?? getPaseoState().agents), lane.id, "", { includeClosed: true });
-  const msg = from ? `Idea sent over from ${from}:\n\n${idea}` : idea;
+  const transfer = decodeChatTransfer(idea);
+  const body = transfer?.body ?? idea;
+  const textWithSender = from ? `Idea sent over from ${from}:\n\n${body}` : body;
+  const msg = encodeChatTransfer(textWithSender, transfer?.sourceRef, transfer?.chat);
   if (live) {
     await (deps.send ?? sendMessage)(live.agent.id, msg);
     return `Sent to ${lane.name}`;

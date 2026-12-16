@@ -216,16 +216,18 @@ test("K2b agy lead past the soft flag: bare /compact, compacted -> no nudge, no 
   w.stop();
 });
 
-test("K2b agy lead past the hard cap: forced handoff at once, no compaction first", async () => {
+test("K2b agy lead past the hard cap: forced handoff at once, no compaction first", async (t) => {
   const { r, watch } = setup("ok");
-  r.agents.set("rn-al", lead("rn-al", "antigravity-cli"));
+  const agent = lead("rn-al", "antigravity-cli");
+  const tokens = LEAD_HARD_CAP_DEFAULT + 1;
+  agent.lastUsage = { contextWindowUsedTokens: tokens, inputTokens: tokens };
+  r.agents.set(agent.id, agent);
   const w = watch();
-  r.usage("rn-al", LEAD_HARD_CAP_DEFAULT + 1);
-  await tick(300);
+  t.after(() => w.stop());
+  await w.evaluate(agent);
   assert.equal(compacts(r).length, 0);
   assert.equal(r.created.length, 1);
   assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
-  w.stop();
 });
 
 test("second crossing without a drop under the re-arm line: no second compaction, the handoff runs", async () => {
@@ -310,16 +312,18 @@ test("lead: still over / timeout -> the unchanged ladder runs (soft nudge)", asy
   }
 });
 
-test("lead: past the hard cap -> forced handoff at once, no compaction attempt first (K2c)", async () => {
+test("lead: past the hard cap -> forced handoff at once, no compaction attempt first (K2c)", async (t) => {
   const { r, watch } = setup("ok");
-  r.agents.set("rn-l", lead("rn-l"));
+  const agent = lead("rn-l");
+  const tokens = LEAD_HARD_CAP_DEFAULT + 1;
+  agent.lastUsage = { contextWindowUsedTokens: tokens, inputTokens: tokens };
+  r.agents.set(agent.id, agent);
   const w = watch();
-  r.usage("rn-l", LEAD_HARD_CAP_DEFAULT + 1);
-  await tick(300);
+  t.after(() => w.stop());
+  await w.evaluate(agent);
   assert.equal(compacts(r).length, 0);
   assert.equal(r.created.length, 1);
   assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
-  w.stop();
 });
 
 for (const [label, extra] of [["errored", { status: "error" }], ["lost", { status: "idle", lost: true }]]) {
@@ -369,15 +373,17 @@ test("lead: running lead past the soft flag defers: no nudge, no stamp, compacte
   w.stop();
 });
 
-test("lead: running lead past the hard cap still goes to the forced handoff (no deferral)", async () => {
+test("lead: running lead past the hard cap still goes to the forced handoff (no deferral)", async (t) => {
   const { r, watch } = setup("ok");
-  r.agents.set("rn-l", { ...lead("rn-l"), status: "running" });
+  const agent = { ...lead("rn-l"), status: "running" };
+  const tokens = LEAD_HARD_CAP_DEFAULT + 1;
+  agent.lastUsage = { contextWindowUsedTokens: tokens, inputTokens: tokens };
+  r.agents.set(agent.id, agent);
   const w = watch();
-  r.usage("rn-l", LEAD_HARD_CAP_DEFAULT + 1);
-  await tick(300);
+  t.after(() => w.stop());
+  await w.evaluate(agent);
   assert.equal(compacts(r).length, 0);
   assert.equal(r.created.length, 1);
-  w.stop();
 });
 
 // Real claude-adapter log shapes: usage never carries costUsd; turn_done carries the session-cumulative total_cost_usd;

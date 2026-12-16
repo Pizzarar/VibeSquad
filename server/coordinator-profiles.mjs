@@ -1,5 +1,6 @@
 // Browser-safe defaults shared by the offline picker, profiles API and failover bootstrap.
-import { PROVIDERS, MODEL_FAMILIES, ROUTE_POOLS, ROLE_PROVIDER_CHAINS, poolOfKey } from "./provider-registry.mjs";
+import { roleRungs } from "./headroom-spill.mjs";
+import { DEFAULT_TIER_LADDER, PROVIDERS, MODEL_FAMILIES, ROUTE_POOLS, ROLE_PROVIDER_CHAINS, poolOfKey } from "./provider-registry.mjs";
 import { andList, planningDocsReviewText } from "./review-rule.mjs";
 
 export const OPUS_COORDINATOR_LANES = Object.freeze(["vibesquad", "bug-chaser", "release-desk"]);
@@ -38,7 +39,7 @@ export function coordinatorProviders(registry = PROVIDERS) {
       ?? active[0] ?? provider.models.find(m => m.status === "trial");
     if (!model) return [];
     const label = coordinatorLabel(id, registry);
-    // Codex negotiates its model from the live session. The catalog may differ by login.
+    // Providers that opt into negotiation select their model from the live catalog.
     return [{ id, label, status: model.status, model: provider.coordinator?.negotiateModel ? "" : model.id, disabled: false }];
   });
 }
@@ -66,11 +67,15 @@ export function coordinatorProfiles(registry = PROVIDERS) {
   return ["lead", "brainstorm"].flatMap(role => {
     const profiles = orderedCoordinatorProviders(role, providers).map(({ id: provider, label, model }) => {
       const { coordinator = {}, roleMode, roleEffort, modes, featureValues } = registry[provider];
+      // Generated aliases and handoffs must use the same top model as a
+      // role spawn when several models in one pool can coordinate.
+      const top = registry === PROVIDERS && !coordinator.negotiateModel
+        ? roleRungs(provider, "top", role, DEFAULT_TIER_LADDER[provider]?.top)[0] : null;
       const effort = coordinator.effort ?? roleEffort;
       return {
         id: coordinator.ids?.[role] ?? `agent_profile_${role}_${provider}`,
         name: profileName(role, label),
-        role, provider, model,
+        role, provider, model: top?.model ?? model,
         icon: role === "lead" ? "brain" : "flask",
         color: coordinator.color ?? "emerald",
         modeId: roleMode ?? modes[0][0],

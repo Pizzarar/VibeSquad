@@ -122,8 +122,14 @@ test(
     vsCap(capFile, "claude");
     const disk = resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile });
     assert.deepEqual([disk.profileName, disk.spawnCfg.provider], ["Lead - Gemini", "antigravity-cli"]);
-    // Claude + Gemini capped: never hop onto the capped Gemini lead.
+    // Claude and Gemini capped: the handoff uses Codex.
     vsCap(capFile, "antigravity-cli");
+    const codex = resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile });
+    const { provider, model, thinkingOptionId } = codex.spawnCfg;
+    assert.deepEqual([codex.profileName, provider, model, thinkingOptionId], ["Lead - Codex", "codex", "gpt-6.2-sol", "high"]);
+    assert.deepEqual(codex.failover, { from: "Lead - Sonnet", to: "Lead - Codex", reason: "claude status is exhausted" });
+
+    vsCap(capFile, "codex");
     assert.throws(() => resolveLeadProfile(old, profilesPath, { cappedProvidersPath: capFile }), { code: "NO_ELIGIBLE_POOL", role: "lead" });
   }),
 );

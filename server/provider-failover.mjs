@@ -5,9 +5,9 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { updateJsonFileSync } from "./file-lock.mjs";
 import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
-import { LEGACY_PROFILE_ROLES } from "./legacy-profile-roles.mjs";
+import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
-import { INTERRUPTIBLE_KINDS, isInterruptibleWork } from "./interruptible-work.mjs";
+import { INTERRUPTIBLE_KINDS, isInterruptibleWork, normWorkKey } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel, migrateProviderModelId } from "./model-ids.mjs";
 import { familyOfProviderModel, providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
@@ -30,6 +30,11 @@ export function availableSpawnModel(provider, model, effort, advertisedModels = 
 }
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
+const REVIEW_QUOTA_FAILOVER_THRESHOLD = 99;
+const REVIEW_QUOTA_RESET_MS = new Map([
+  [ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct, Date.parse("2026-12-17T07:00:00.000Z")],
+  [ROUTE_POOLS[AGY_CLAUDE_FAMILY].runner, Date.parse("2026-12-19T22:32:05.000Z")],
+]);
 /**
  * Per-family soft quota line (@per PLAN_PER_QUOTA_FIT_1126 C): at or above this pool % (and under the hard line),
  * only interruptible work (stakes=mechanical, or kind/role in docs, audit, spike, pre-check) routes to that family.
@@ -719,9 +724,14 @@ export function setProviderCapped(providerId, capped = true, { reason = "manual 
 }
 
 /** Hard quota line for a family (agy-claude trips earlier). The one place routing and the review-waits hint read it. */
-export function quotaHardLine(targetFamily, threshold = QUOTA_FAILOVER_THRESHOLD) {
+export function quotaHardLine(targetFamily, threshold = QUOTA_FAILOVER_THRESHOLD, { role, now = Date.now() } = {}) {
   let line = typeof threshold === "number" && Number.isFinite(threshold) ? threshold : QUOTA_FAILOVER_THRESHOLD;
   if (targetFamily === AGY_CLAUDE_FAMILY) line = Math.min(line, AGY_CLAUDE_FAILOVER_THRESHOLD);
+  const reset = REVIEW_QUOTA_RESET_MS.get(targetFamily);
+  if (reset !== undefined && now < reset) {
+    const key = legacyProfileRole(role)?.role ?? normWorkKey(role);
+    if (key === "review" || key === "ux-review") return Math.max(line, REVIEW_QUOTA_FAILOVER_THRESHOLD);
+  }
   return line;
 }
 
@@ -853,7 +863,7 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
     return { overQuota: false, reason: null, usedPct: null, softOverQuota: false, softThreshold: null, softReason: null, hasRow: false };
   }
 
-  const limitThreshold = quotaHardLine(targetFamily, threshold);
+  const limitThreshold = quotaHardLine(targetFamily, threshold, opts);
   const softLimit = resolveSoftQuotaThreshold(targetFamily, opts);
   const status = usageEntryStatus(entry);
   const windows = matching.length === 1 ? usageEntryWindows(entry) : matching.flatMap(item => [item, ...usageEntryWindows(item)]);
@@ -945,8 +955,9 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
 }
 
 export function poolQuota(pool, usage, opts = {}) {
-  const hard = quotaHardLine(pool, opts.threshold);
-  const q = isProviderOverQuota(pool, usage, hard, opts);
+  const options = { ...opts, now: opts.now ?? Date.now() };
+  const hard = quotaHardLine(normalizeProviderFamily(pool), opts.threshold, options);
+  const q = isProviderOverQuota(pool, usage, opts.threshold, options);
   return { ...q, hard, softThreshold: isInterruptibleWork(opts) ? null : q.softThreshold };
 }
 
@@ -1044,8 +1055,7 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   const coordinator = profile.role === "lead" || profile.role === "brainstorm";
   if (coordinator) {
     const chain = ROLE_PROVIDER_CHAINS[profile.role];
-    const next = chain.indexOf(curFamily) + 1;
-    for (const provider of [...chain.slice(next), ...chain.slice(0, next)]) {
+    for (const provider of chain) {
       // A model-level block can leave the same runner available to another model.
       if (provider === curFamily && !check.disabled && !regionBlocked) continue;
       const candidate = coordinatorProfileForProvider(profile.role, provider, opts);
@@ -1103,9 +1113,12 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
       continue;
     }
     const pool = spawnFamily(target.provider, target.model);
-    choices.push({ pool, model, profile: target, quota: poolQuota(pool, usageProviders, checkOpts) });
+    choices.push({
+      pool, model, profile: target, quota: poolQuota(pool, usageProviders, checkOpts),
+      late: coordinator && modelRow?.lateFor?.includes(profile.role),
+    });
   }
-  const { pick, ...spill } = rankSpill(choices, { ...opts, role: legacyProfileRoleKey, exclusions });
+  const { pick, ...spill } = rankSpill(choices, { ...opts, role: legacyProfileRoleKey, useScores: false, exclusions });
   if (!pick) {
     // Keep quota-blocked profiles for the review wait path.
     if (unavailable) exclusions[profile.name] = "model-unavailable";

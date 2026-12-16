@@ -622,7 +622,7 @@ test("UX Reviewer - Opus: profile wired (vision+code+playwright, no edit-source)
   // The UX Review role carries the UX brief and Playwright, so a role spawn behaves like the old profile did.
   const { buildRolesFromProfiles } = await import("../server/profiles-v2.mjs");
   const role = buildRolesFromProfiles([]).roles["ux-review"];
-  assert.deepEqual([role.name, role.tier, role.providers], ["UX Review", "mid", ["claude", "antigravity-cli"]]);
+  assert.deepEqual([role.name, role.tier, role.providers], ["UX Review", "mid", ["claude", "antigravity-cli", "codex"]]);
   assert.equal(role.prompt, ux.notes);
   for (const instruction of ["scripts/ui-overlap/env.mjs", "withBrowserSession"]) {
     assert.ok(role.prompt.includes(instruction), `UX Review role includes ${instruction}`);
@@ -962,10 +962,11 @@ test("Add Buddy keeps custom profiles on a shared provider and requires an expli
     providers: COORDINATOR_PROVIDERS.map(p => ({ ...p, disabled: ["claude", "antigravity-cli"].includes(p.id) })),
   };
   const { options, selected, disabled } = buddyProfileOptions(state, "");
-  assert.equal(selected, undefined);
+  assert.equal(selected.name, "Brainstorm - Codex");
+  assert.equal(buddyProfileOptions(state, "").viaRole, true);
   assert.deepEqual(options, state.profiles.filter(p => p.role === "brainstorm"));
   assert.equal(disabled.has("claude"), true);
-  assert.equal(buddyProfileOptions(state, "Brainstorm - Claude").selected, undefined);
+  assert.equal(buddyProfileOptions(state, "Brainstorm - Claude").selected, selected);
   for (const profile of [custom, external]) {
     const pick = buddyProfileOptions(state, profile.name);
     assert.equal(pick.selected, profile);

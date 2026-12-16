@@ -266,10 +266,10 @@ test(
       hCap.stop?.();
     }
 
-    // 2. Hard-capped by quota (>= 95%)
+    // 2. Hard-capped by quota, including during the temporary 99% Review line.
     const hQuota = harness({
       usage: [
-        { id: "claude", usedPct: 96 },
+        { id: "claude", usedPct: 99 },
         { id: "antigravity-cli", usedPct: 10 },
       ],
     });

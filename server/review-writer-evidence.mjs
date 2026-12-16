@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { runnerHome } from "./backend/runner-client.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
+import { resolveManagedWorktreePath } from "./team-worktrees.mjs";
 import { runActivityFromLog } from "./review-writer.mjs";
 
 /** More commits than this between the fork point and the tip: not a unit branch, no evidence (fail closed). */
@@ -16,7 +17,8 @@ export const MAX_RUN_LOG_BYTES = 32 * 1024 * 1024;
 const LOG_DIRS = ["agents", "agents-archive"];
 const RUNNER_ID_RE = /^rn-[A-Za-z0-9_-]{1,61}$/;
 const REF_SAFE_RE = /^[A-Za-z0-9][A-Za-z0-9._/@~^-]{0,199}$/;
-const MAINLINES = ["refs/remotes/origin/HEAD", "refs/remotes/origin/master", "refs/remotes/origin/main", "refs/heads/master", "refs/heads/main"];
+const UPSTREAM_MAINLINES = ["refs/remotes/origin/HEAD", "refs/remotes/origin/master", "refs/remotes/origin/main"];
+const MAINLINES = [...UPSTREAM_MAINLINES, "refs/heads/master", "refs/heads/main"];
 
 export const defaultGit = async (cwd, args) => {
   const r = await gitExecOffLoop(cwd, args, 5000).catch(() => null);
@@ -54,11 +56,10 @@ async function gitCommonDir(dir, git) {
 }
 
 /**
- * True when every candidate run's cwd is on disk and in the same repo (git common dir) as `cwd`. A run with no cwd, a gone
- * cwd (a swept worktree) or one in no git repo = false (cannot tell): otherwise a run planted in a look-alike repo could
- * stand in for real runs whose worktree is gone.
+ * Live candidate directories must share the review repo's git common dir. W3 can retain a swept run when its recorded
+ * directory is a missing worktree in the configured sanctuary namespace for that repo.
  */
-export async function sameRepoAsRuns(cwd, runs, git) {
+export async function sameRepoAsRuns(cwd, runs, git, { allowSwept = false } = {}) {
   const want = await gitCommonDir(cwd, git);
   if (!want) return false;
   const seen = new Map();
@@ -67,14 +68,57 @@ export async function sameRepoAsRuns(cwd, runs, git) {
     if (!raw || !path.isAbsolute(raw)) return false;
     const dir = path.resolve(raw);
     try {
-      if (!fs.statSync(dir).isDirectory()) return false;
-    } catch {
+      fs.lstatSync(dir);
+    } catch (error) {
+      if (allowSwept && error.code === "ENOENT" &&
+          dir === resolveManagedWorktreePath(path.dirname(want), path.basename(dir))) continue;
       return false;
     }
     if (!seen.has(dir)) seen.set(dir, await gitCommonDir(dir, git));
     if (seen.get(dir) !== want) return false;
   }
   return true;
+}
+
+/** Resolve the upstream once. A local integration can contain commits still pending upstream. */
+export async function reviewScope(cwd, tip, baseRef = "", git = defaultGit) {
+  const { upstream, bases, mergedBase } = await upstreamReview(cwd, tip, baseRef, git);
+  if (mergedBase != null) return { base: mergedBase, range: mergedBase ? [`${mergedBase}..${tip}`] : [] };
+  if (upstream) return nearestFork(cwd, tip, upstream, bases, git);
+  return reviewForkScope(cwd, tip, git);
+}
+
+/** Return the fork proved by the upstream merge, "" if unverifiable, or null if the tip is unmerged. */
+export async function postMergeReviewBase(cwd, tip, baseRef = "", git = defaultGit) {
+  return (await upstreamReview(cwd, tip, baseRef, git)).mergedBase ?? null;
+}
+
+async function upstreamReview(cwd, tip, baseRef, git) {
+  for (const ref of UPSTREAM_MAINLINES) {
+    const upstream = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))?.trim();
+    if (!upstream) continue;
+    const bases = await mergeBases(cwd, tip, upstream, git);
+    if (!bases) return { mergedBase: "" };
+    if (bases[0] !== tip) return { upstream, bases };
+    return { mergedBase: await historicalFork(cwd, tip, upstream, baseRef, git) };
+  }
+  return {};
+}
+
+async function historicalFork(cwd, tip, upstream, baseRef, git) {
+  const history = await git(cwd, ["rev-list", "--ancestry-path", "--first-parent", "--reverse", `${tip}..${upstream}`]);
+  const integration = history?.split("\n", 1)[0];
+  if (!integration) return "";
+  // The first upstream commit containing tip must have acquired it from a side parent.
+  // If its first parent already contains tip, upstream history has no separate landing boundary.
+  const fork = (await git(cwd, ["merge-base", "--all", `${integration}^1`, tip]))?.trim();
+  if (!/^[0-9a-f]{40,64}$/.test(fork ?? "") || fork === tip) return "";
+  if (baseRef) {
+    if (!REF_SAFE_RE.test(baseRef) || baseRef.includes("..")) return "";
+    const base = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]))?.trim();
+    if (!base || await git(cwd, ["merge-base", "--is-ancestor", base, fork]) === null) return "";
+  }
+  return fork;
 }
 
 /**
@@ -180,9 +224,9 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
   };
   const tip = (await revParse(`refs/heads/${b}`)) || (await revParse(`refs/remotes/origin/${b}`));
   if (!tip) return null;
-  const fork = await reviewFork(cwd, tip, git);
+  const { base: fork, range: revisions } = await reviewForkScope(cwd, tip, git);
   if (!fork) return null; // no mainline to fork from (or every one already holds the tip): cannot scope, fail closed
-  const log = await git(cwd, ["log", "--first-parent", "--format=%H%x1f%at%x1f%ct%x1f%P", `--max-count=${MAX_BRANCH_COMMITS + 1}`, `${fork}..${tip}`]);
+  const log = await git(cwd, ["log", "--first-parent", "--format=%H%x1f%at%x1f%ct%x1f%P", `--max-count=${MAX_BRANCH_COMMITS + 1}`, ...revisions]);
   if (log === null) return null;
   const commits = [];
   for (const line of log.split("\n")) {
@@ -227,26 +271,38 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
 }
 
 export async function reviewFork(cwd, tip, git = defaultGit) {
-  // Fork point = the NEAREST mainline merge-base (fewest branch commits): a stale origin/main must not pull merged mainline
-  // history into the branch's commits.
-  let fork = "";
-  let forkCount = Infinity;
-  const judged = new Set(); // origin/HEAD, origin/master and master are often one sha: judge it once
-  for (const ref of MAINLINES) {
-    const main = String((await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`])) ?? "").trim();
-    if (!/^[0-9a-f]{40,64}$/.test(main) || main === tip || judged.has(main)) continue;
-    judged.add(main);
-    const mb = String((await git(cwd, ["merge-base", tip, main])) ?? "").trim();
-    // mb === tip: this mainline already holds the branch (merged, or a fast-forward); it says nothing about the fork point.
-    if (!/^[0-9a-f]{40,64}$/.test(mb) || mb === tip) continue;
-    // rn-80f82116e662 L1: a failed or odd count (null, "", "abc") is no count: Number("") = 0 would win the fork point.
-    const raw = String((await git(cwd, ["rev-list", "--count", `${mb}..${tip}`])) ?? "").trim();
-    if (!/^\d+$/.test(raw)) continue;
-    const n = Number(raw);
-    if (n < forkCount) {
-      fork = mb;
-      forkCount = n;
-    }
+  return (await reviewForkScope(cwd, tip, git)).base;
+}
+
+async function mergeBases(cwd, tip, main, git) {
+  const bases = (await git(cwd, ["merge-base", "--all", tip, main]))?.trim().split("\n");
+  return bases?.every(sha => /^[0-9a-f]{40,64}$/.test(sha)) ? bases : null;
+}
+
+async function nearestFork(cwd, tip, main, bases, git, best = { base: "", range: [], count: Infinity }) {
+  for (const base of bases) {
+    // rn-80f82116e662 L1: a failed or odd count is no count (Number("") = 0 would win).
+    const raw = (await git(cwd, ["rev-list", "--count", `${base}..${tip}`]))?.trim();
+    if (!raw || !/^\d+$/.test(raw) || Number(raw) >= best.count) continue;
+    // A single base still identifies the review stamp. In a criss-cross
+    // history exclude the mainline itself to cover every shared parent.
+    best = { base, range: bases.length > 1 ? [tip, "--not", main] : [`${base}..${tip}`], count: Number(raw) };
   }
-  return fork;
+  return best;
+}
+
+async function reviewForkScope(cwd, tip, git) {
+  // First-parent evidence can also be requested for a merged tip. Keep looking
+  // for the nearest usable fork if a mainline already contains the tip.
+  let best = { base: "", range: [], count: Infinity };
+  const judged = new Set();
+  for (const ref of MAINLINES) {
+    const main = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))?.trim();
+    if (!main || !/^[0-9a-f]{40,64}$/.test(main) || main === tip || judged.has(main)) continue;
+    judged.add(main);
+    const bases = await mergeBases(cwd, tip, main, git);
+    if (!bases || bases[0] === tip) continue;
+    best = await nearestFork(cwd, tip, main, bases, git, best);
+  }
+  return best;
 }

@@ -103,44 +103,45 @@ test("lead: one soft nudge + needs-you at 100k without compacting, none again af
   w.stop();
 });
 
-test("lead: hard cap runs one successor handoff, none again after restart", async () => {
+test("lead: hard cap runs one successor handoff, none again after restart", async (t) => {
   const rootDir = makeRoot();
   const r = makeRunner();
   r.agents.set("rn-lead", lead("rn-lead"));
   let w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home") });
+  t.after(() => w.stop());
+  const evaluate = t.mock.method(w.coordinator, "evaluateLead");
   r.usage("rn-lead", LEAD_HARD_CAP_DEFAULT + 1);
   r.usage("rn-lead", LEAD_HARD_CAP_DEFAULT + 2);
-  await tick();
-  await tick();
+  assert.equal(evaluate.mock.callCount(), 1);
+  await evaluate.mock.calls[0].result;
   assert.equal(r.created.length, 1);
   assert.equal(r.created[0].labels["vs.handoff-from"], "rn-lead");
   assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
   w.stop();
   w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home") });
+  const evaluateAfterRestart = t.mock.method(w.coordinator, "evaluateLead");
   r.usage("rn-lead", LEAD_HARD_CAP_DEFAULT + 3);
-  await tick();
-  await tick();
+  await evaluateAfterRestart.mock.calls[0].result;
   assert.equal(r.created.length, 1);
-  w.stop();
 });
 
-test("idea-214: the hard-cap handoff re-points a busy worker with a steer-only notice through the token-watch wiring", async () => {
+test("idea-214: the hard-cap handoff re-points a busy worker with a steer-only notice through the token-watch wiring", async (t) => {
   const rootDir = makeRoot();
   const r = makeRunner();
   r.agents.set("rn-lead", lead("rn-lead"));
   const w1 = { ...worker("rn-w1"), status: "running", labels: { ...worker("rn-w1").labels, "vs.parent": "rn-lead" } };
   r.agents.set("rn-w1", w1);
   const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home") });
+  t.after(() => w.stop());
   r.emit({ kind: "agent", agent: { ...w1, labels: { ...w1.labels } } }); // the watcher's live roster sees the busy worker
+  const evaluate = t.mock.method(w.coordinator, "evaluateLead");
   r.usage("rn-lead", LEAD_HARD_CAP_DEFAULT + 1);
-  await tick();
-  await tick();
+  await evaluate.mock.calls[0].result;
   assert.equal(r.created.length, 1);
   const notice = r.sent.filter((s) => s.id === "rn-w1");
   assert.equal(notice.length, 1);
   assert.match(notice[0].text, /^Report to /);
   assert.equal(notice[0].steerOnly, true, "steerOnly reaches runner.sendAgentPrompt: a worker idle by now is never woken");
-  w.stop();
 });
 
 test("buddy: one warn at 80k, one restart at the hard limit, none after restart", async () => {
@@ -583,17 +584,18 @@ test("G2: the non-Claude lead cap rules ride the successor prompt, claude's does
   assert.ok(!buildSuccessorPrompt({ ...base, provider: "claude" }).includes(NON_CLAUDE_LEAD_CAP_RULES));
 });
 
-test("G2 review M: the preamble subtraction never delays the 300k hard cap (raw meter)", async () => {
+test("G2 review M: the preamble subtraction never delays the 300k hard cap (raw meter)", async (t) => {
   const rootDir = makeRoot();
   const r = makeRunner();
-  r.agents.set("rn-agy-hard", { ...lead("rn-agy-hard"), provider: "antigravity-cli" });
+  const agent = { ...lead("rn-agy-hard"), provider: "antigravity-cli" };
+  const tokens = LEAD_HARD_CAP_DEFAULT + 1; // raw over the cap, working tokens (265k) under it
+  agent.lastUsage = { contextWindowUsedTokens: tokens, inputTokens: tokens };
+  r.agents.set(agent.id, agent);
   const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home") });
-  r.usage("rn-agy-hard", LEAD_HARD_CAP_DEFAULT + 1); // raw over the cap, working tokens (265k) under it
-  await tick();
-  await tick();
+  t.after(() => w.stop());
+  await w.evaluate(agent);
   assert.equal(r.created.length, 1);
   assert.equal(r.created[0].labels["vs.handoff-trigger"], "hard-300");
-  w.stop();
 });
 
 test("stale work labels and unreadable scheduler data do not suppress context safeguards", async () => {
@@ -607,12 +609,12 @@ test("stale work labels and unreadable scheduler data do not suppress context sa
     runner.agents.set(agent.id, agent);
     const watcher = startTokenWatcher({ runner, rootDir, baseHome });
     try {
-      runner.usage(agent.id, LEAD_FLAG_DEFAULT);
-      await tick();
+      agent.lastUsage = { contextWindowUsedTokens: LEAD_FLAG_DEFAULT, inputTokens: LEAD_FLAG_DEFAULT };
+      await watcher.evaluate(agent);
       assert.equal(runner.sent[0]?.text, SOFT_FLAG_NUDGE, state);
-      runner.usage(agent.id, LEAD_HARD_CAP_DEFAULT + 1);
-      await tick();
-      await tick();
+      const tokens = LEAD_HARD_CAP_DEFAULT + 1;
+      agent.lastUsage = { contextWindowUsedTokens: tokens, inputTokens: tokens };
+      await watcher.evaluate(agent);
       assert.equal(runner.created[0]?.labels["vs.handoff-trigger"], "hard-300", state);
     } finally { watcher.stop(); }
   }

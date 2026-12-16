@@ -29,7 +29,7 @@ import {
   profilesFileBody,
 } from "./profiles.mjs";
 import { ROLE_TABLE, routeProviderFamily } from "./role-route.mjs";
-import { LEGACY_COORDINATOR_DEFAULTS, LEGACY_ROLE_MODE_NAMES, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
+import { LEGACY_COORDINATOR_DEFAULTS, LEGACY_ROLE_MODE_NAMES, PRE_CODEX_ROLE_CHAINS, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
 import { TIERS } from "./stakes-ladder.mjs";
 import { writeSettingsAtomic } from "./user-settings.mjs";
 
@@ -299,7 +299,8 @@ export function normalizeRoles(rawRoles, { profiles } = {}) {
     // R1 persisted the worker defaults in the same order as the legacy mode sources.
     // Upgrade only exact copies. A custom order or subset remains authoritative.
     const prior = key === "lead" || key === "brainstorm"
-      ? LEGACY_COORDINATOR_DEFAULTS : [Object.keys(ROLE_MODE_SOURCES[key] ?? {})];
+      ? [...LEGACY_COORDINATOR_DEFAULTS] : [Object.keys(ROLE_MODE_SOURCES[key] ?? {})];
+    if (PRE_CODEX_ROLE_CHAINS[key]) prior.push(PRE_CODEX_ROLE_CHAINS[key]);
     const stored = fill?.providers;
     if (Array.isArray(stored) && prior.some(order => order.length === stored.length && order.every((p, i) => p === stored[i]))) {
       fill = { ...fill, providers: def.providers };

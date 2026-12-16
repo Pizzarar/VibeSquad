@@ -15,6 +15,7 @@ import {
   counterpartProfileName,
   isProviderOverQuota,
   pickRoleProfile,
+  poolQuota,
   readCappedProviders,
   resolveCappedProvidersPath,
   resolveProfileWithFailover,
@@ -138,32 +139,26 @@ test("3. resolveProfileWithFailover auto-switches Claude <-> Gemini when usage >
   assert.equal(revRev.failedOver, true);
   assert.equal(revRev.toProfile, "Review - Sonnet");
 
-  // When both claude and gemini are over quota, no active coordinator remains
-  const bothOver = [
-    { id: "claude", status: "ok", usedPct: 99 },
-    { id: "antigravity-cli", status: "ok", usedPct: 98 },
-  ];
-  const stuckRes = resolveProfileWithFailover("Lead - Claude", DEFAULT_PACK_PROFILES, bothOver);
-  assert.equal(stuckRes.failedOver, false);
-  assert.equal(stuckRes.profile.name, "Lead - Claude");
 });
 
-test("manual-only coordinators are explicit choices, never a default or failover hop", () => {
-  const capped = ["claude", "antigravity-cli"].map(id => ({ id, status: "ok", usedPct: 99 }));
+test("named Lead and Buddy profiles fall back to Codex when Gemini and Claude are capped or disabled", () => {
+  const blocked = ["claude", "antigravity-cli"];
+  const capped = blocked.map(id => ({ id, status: "ok", usedPct: 99 }));
   for (const role of ["lead", "brainstorm"]) {
-    const manual = COORDINATOR_PROFILES.filter(p => p.role === role && ["codex", "opencode"].includes(p.provider));
-    assert.equal(manual.length, 2);
-    assert.equal(pickRoleProfile(manual, role), null);
-    for (const p of manual) assert.equal(pickRoleProfile(manual, role, p.provider), p);
-
-    const primary = COORDINATOR_PROFILES.find(p => p.role === role && p.provider === "claude");
-    // Exclude the separate legacy DSP hop so only the manual coordinator profiles have spare capacity.
-    const result = resolveProfileWithFailover(primary.name, COORDINATOR_PROFILES, capped, {
-      skipCandidate: p => p.name === "Senior Reasoning - DSP",
-    });
-    assert.equal(result.failedOver, false);
-    assert.equal(result.profile.name, primary.name);
-    assert.equal(result.toProfile, null);
+    const forRole = provider => COORDINATOR_PROFILES.find(p => p.role === role && p.provider === provider);
+    const codex = forRole("codex");
+    const manual = forRole("opencode");
+    assert.equal(pickRoleProfile([manual], role), null);
+    assert.equal(pickRoleProfile([manual], role, manual.provider), manual);
+    assert.equal(pickRoleProfile([manual, codex], role), codex);
+    for (const [usage, opts] of [[capped, {}], [[], { disabledProviders: blocked }]]) {
+      const result = resolveProfileWithFailover(forRole("claude").name, COORDINATOR_PROFILES, usage, {
+        ...opts, ignoreDiskCaps: true, advertisedModels: {},
+      });
+      assert.equal(result.failedOver, true);
+      const { provider, model, thinkingOptionId } = result.profile;
+      assert.deepEqual([provider, model, thinkingOptionId], ["codex", "gpt-6.2-sol", "high"]);
+    }
   }
 });
 
@@ -421,4 +416,39 @@ test("legacy spawn migrates retired models and skips models absent from a known 
   assert.equal(missing.profile?.provider, alternate.provider);
   assert.equal(missing.failedOver, true);
   assert.match(missing.reason, /model-unavailable/);
+});
+
+test("temporary hard lines apply only to Review profiles and expire per pool", () => {
+  const resets = {
+    claude: Date.parse("2026-12-17T07:00:00.000Z"),
+    "antigravity-cli": Date.parse("2026-12-19T22:32:05.000Z"),
+  };
+  const usage = [{ id: "claude", usedPct: 96 }, { id: "antigravity-cli", usedPct: 97 }];
+  for (const { id } of usage) {
+    for (const role of ["review", "Review", "ux-review", "UX Review", "Review - Sonnet", "UX Reviewer - Opus"]) {
+      for (const now of [resets.claude - 1, resets.claude, resets["antigravity-cli"]]) {
+        const beforeReset = now < resets[id];
+        const q = poolQuota(id, usage, { role, now });
+        assert.equal(q.hard, beforeReset ? 99 : 95, `${id} ${role} ${now}`);
+        assert.equal(q.overQuota, !beforeReset);
+        assert.equal(q.softOverQuota, beforeReset);
+      }
+      const now = resets[id] - 1;
+      const windows = [{ window: "weekly", usedPct: 98 }, { window: "5h", remainingPct: 1 }];
+      const atLine = [{ id, windows }];
+      const capped = isProviderOverQuota(id, atLine, 95, { role, now });
+      assert.equal(capped.overQuota, true);
+      assert.match(capped.capDetail, /5h window 99%/);
+      assert.equal(isProviderOverQuota(id, atLine, 100, { role, now }).overQuota, false);
+      assert.equal(isProviderOverQuota(id, [{ id, status: "exhausted" }], 95, { role, now }).overQuota, true);
+    }
+    for (const role of ["Implement", "Lead", "Brainstorm", "Planner", "Pre-check", "Art Director", "Art Painter"]) {
+      const q = poolQuota(id, usage, { role, now: resets.claude - 1 });
+      assert.equal(q.hard, 95, role);
+      assert.equal(q.overQuota, true, role);
+    }
+  }
+  const opts = { role: "Review", now: resets.claude - 1 };
+  assert.equal(poolQuota("codex", [{ id: "codex", usedPct: 95 }], opts).overQuota, true);
+  assert.equal(poolQuota("agy-claude", [], opts).hard, 85);
 });

@@ -1331,15 +1331,15 @@ function capKeyNames(key, routeFamily) {
  * several -> the latest (all must clear). Nothing identifiable as capped -> the earliest future reset (never the
  * latest: an uncapped weekly window must not push the hint days out), else the latest past one.
  * @param {string} routeFamily
- * @param {{usageList?: any[], capMap?: Record<string, any>, now?: number}} [opts]
+ * @param {{usageList?: any[], capMap?: Record<string, any>, role?: string, now?: number}} [opts]
  */
-export function familyResetIso(routeFamily, { usageList = [], capMap = {}, now = Date.now() } = {}) {
+export function familyResetIso(routeFamily, { usageList = [], capMap = {}, role, now = Date.now() } = {}) {
   const toMs = (raw) => {
     if (raw === undefined || raw === null || raw === "") return NaN;
     const n = typeof raw === "number" ? raw : /^\d+(\.\d+)?$/.test(String(raw).trim()) ? Number(raw) : NaN;
     return Number.isFinite(n) ? (n < 1e11 ? n * 1000 : n) : Date.parse(String(raw));
   };
-  const limit = quotaHardLine(routeFamily);
+  const limit = quotaHardLine(routeFamily, undefined, { role, now });
   const num = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
   const over = (o) => usageOverLine(o, limit);
   const capped = [];
@@ -1378,15 +1378,16 @@ export function familyResetIso(routeFamily, { usageList = [], capMap = {}, now =
  * Why a family is capped, for the refusal text (idea-1660): "5h window 100% (weekly 76%)" for a quota window, or
  * "manual cap (vs cap)"; "" when unknown.
  * @param {string} routeFamily
- * @param {{usageList?: any[], capMap?: Record<string, any>}} [opts]
+ * @param {{usageList?: any[], capMap?: Record<string, any>, role?: string, now?: number}} [opts]
  */
-export function familyCapDetail(routeFamily, { usageList = [], capMap = {} } = {}) {
+export function familyCapDetail(routeFamily, { usageList = [], capMap = {}, role, now = Date.now() } = {}) {
+  const limit = quotaHardLine(routeFamily, undefined, { role, now });
   let quota = "";
   let quotaResetMs = NaN;
   for (const e of Array.isArray(usageList) ? usageList : []) {
     const ids = [e?.id, e?.provider, e?.sourceId].map((x) => clean(String(x ?? "")));
     if (!ids.some((id) => id && capKeyNames(id, routeFamily))) continue;
-    const bw = bindingQuotaWindows(e, quotaHardLine(routeFamily));
+    const bw = bindingQuotaWindows(e, limit);
     if (!bw) continue;
     const rest = [...bw.binding.filter((x) => x.window !== bw.window), ...bw.others].map((x) => `${x.window} ${x.usedPct}%`);
     quota = `${bw.window} window ${bw.usedPct}%${rest.length ? `; ${rest.join(", ")}` : ""}`;
@@ -1403,7 +1404,7 @@ export function familyCapDetail(routeFamily, { usageList = [], capMap = {} } = {
   if (!quota) return manual;
   if (!manual) return quota;
   // Both bind: name the one whose reset familyResetIso shows (the later one; a manual cap with no reset time never wins).
-  const manualResetMs = Date.parse(familyResetIso(routeFamily, { capMap }));
+  const manualResetMs = Date.parse(familyResetIso(routeFamily, { capMap, role, now }));
   return Number.isFinite(manualResetMs) && (!Number.isFinite(quotaResetMs) || manualResetMs >= quotaResetMs) ? manual : quota;
 }
 
@@ -1420,6 +1421,15 @@ export function splitDisabledWaits(families, opts = {}) {
   return { waitingOn, disabledOn };
 }
 
+const STRUCTURAL_REVIEW_REASONS = new Map([
+  ["inactive-or-role-tier", "no active rung for this review role and tier"],
+  ["inactive-or-role", "no active model for this review role"],
+  ["writer-family", "writer's own family"],
+  ["model-unavailable", "review model unavailable"],
+  ["region-blocked", "review model unavailable in this region"],
+  ["modality", "review model does not support the requested modality"],
+]);
+
 // Spill also sees pools outside the configured chain (hosted routes and legacy
 // alternatives). Include their temporary waits without treating them as caps.
 export function splitReviewWaits(families, exclusions = {}, opts = {}) {
@@ -1428,15 +1438,18 @@ export function splitReviewWaits(families, exclusions = {}, opts = {}) {
     if (isTemporaryExclusion(reason)) pools.add(pool);
   }
   const { waitingOn: enabled, disabledOn } = splitDisabledWaits([...pools], opts);
-  const waitingOn = [], reservedOn = [];
+  const waitingOn = [], reservedOn = [], structural = [];
   for (const f of enabled) {
-    if (exclusions[f] === "disabled") disabledOn.push(f);
-    else if (isTemporaryExclusion(exclusions[f])) reservedOn.push(f);
+    const reason = exclusions[f];
+    if (reason === "disabled") disabledOn.push(f);
+    else if (isTemporaryExclusion(reason)) reservedOn.push(f);
+    else if (STRUCTURAL_REVIEW_REASONS.has(reason)) structural.push([f, STRUCTURAL_REVIEW_REASONS.get(reason)]);
     else waitingOn.push(f);
   }
   return {
     waitingOn,
     ...(disabledOn.length ? { disabledOn } : {}),
+    ...(structural.length ? { structuralReasons: Object.fromEntries(structural) } : {}),
     ...(reservedOn.length ? { reservedOn, reservedReasons: Object.fromEntries(reservedOn.map(f => [f, exclusions[f]])) } : {}),
   };
 }
@@ -1445,9 +1458,9 @@ export function splitReviewWaits(families, exclusions = {}, opts = {}) {
  * The refusal text: "review waits: <family> capped until <reset ISO>" + the retry hint (no needs-you required).
  * idea-2217 `crossReason`: the claude-cross refusal of a pinned Claude reviewer (same-model:<line> free=<lines>) names the
  * free lines in the hint. B3 `family`: whose lines crossReason names (default claude: "Claude line"; gemini: "Gemini line").
- * @param {{writer?: string | string[], independent?: boolean, waitingOn?: string[], reservedOn?: string[], reservedReasons?: Record<string, string>, resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string, family?: string, disabledOn?: string[]}} [opts]
+ * @param {{writer?: string | string[], independent?: boolean, waitingOn?: string[], reservedOn?: string[], reservedReasons?: Record<string, string>, resets?: Record<string, string>, pinned?: string, details?: Record<string, string>, crossReason?: string, family?: string, disabledOn?: string[], structuralReasons?: Record<string, string>}} [opts]
  */
-export function formatReviewWaits({ writer, independent = false, waitingOn = [], reservedOn = [], reservedReasons = {}, disabledOn = [], resets = {}, pinned = "", details = {}, crossReason = "", family = DEFAULT_REVIEW_FAMILY } = {}) {
+export function formatReviewWaits({ writer, independent = false, waitingOn = [], reservedOn = [], reservedReasons = {}, disabledOn = [], structuralReasons = {}, resets = {}, pinned = "", details = {}, crossReason = "", family = DEFAULT_REVIEW_FAMILY } = {}) {
   const w = (Array.isArray(writer) ? writer : [writer]).filter(Boolean).join("+") || "?";
   // U4 (review-rule.mjs reviewRuleFor): a writer token naming no known family fails closed, pinned or not.
   const toks = (Array.isArray(writer) ? writer : [writer]).flatMap((x) => String(x ?? "").split("+")).map((x) => x.trim());
@@ -1475,7 +1488,8 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
     ? `${f} temporarily reserved (quota canary in flight)`
     : `${f} temporarily reserved (in-flight dispatch leases at headroom limit)`);
   const disabledParts = disabledOn.map((f) => `${f} disabled (providers.disabled, not a quota cap)`);
-  const parts = [...cappedParts, ...reservedParts, ...disabledParts];
+  const structuralParts = Object.entries(structuralReasons).map(([f, reason]) => `${f}: ${reason}`);
+  const parts = [...cappedParts, ...reservedParts, ...disabledParts, ...structuralParts];
   if (!parts.length) parts.push("no other review family in the Review chain");
   const resetList = waitingOn.map((f) => resets[f]).filter(Boolean).sort();
   const disabledFix = `re-enable ${disabledOn.join(" / ")} in Settings or add a provider`;
@@ -1486,6 +1500,8 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
     hint = `retry the Review spawn when ${retry}`;
   } else if (!waitingOn.length && disabledOn.length) {
     hint = `waiting will not help (a disabled provider never resets): ${disabledFix}`;
+  } else if (!waitingOn.length && structuralParts.length) {
+    hint = "retry the Review spawn with an eligible independent provider";
   } else {
     hint = resetList.length ? `retry the Review spawn after ${resetList[0]}` : "retry the Review spawn once a family's cap clears (`vs cap list`)";
   }

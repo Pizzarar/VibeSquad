@@ -96,6 +96,7 @@ stub("BoringAde.mjs", "export const boringStateGlyph = () => 'idle';");
 stub("DrawerHeader.mjs", "export const AttachFiles = () => null;\nexport const HardeningBar = () => null;\nexport const NeedsYouControls = () => null;\nexport const SessionActions = () => null;\nexport const formatCostUsd = (n) => `$${n}`;");
 stub("useAgentConfig.mjs", "export const useAgentConfig = () => ({ providerSelect: null, modelControl: null, modeSelect: null, thinkingSelect: null, providerSwitchBtn: null, staged: null, modelError: '', reloadError: '', setReloadError() {}, effectiveProv: { name: 'Test' } });");
 stub("FeaturesMenu.mjs", "export const FeaturesMenu = () => null;");
+stub("ContextChip.mjs", "export const AgentContextChip = () => null;");
 stub("SandboxView.mjs", "export const SandboxView = () => null;");
 stub("antigravity.mjs", "export const CANCEL_AND_RESUME_PROMPT = () => '';\nexport const auditAntigravityAgent = () => ({ a5ReadBlocked: false, a3HungTool: null });");
 stub("pinActions.mjs", "export const openBriefEditor = () => {};");

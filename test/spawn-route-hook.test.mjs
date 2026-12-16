@@ -149,6 +149,14 @@ test(
             assert.deepEqual(landed(out), expected, at);
             const metric = String(out.labels?.[ROUTE_LABEL] ?? "");
             assert.match(metric, /reason=\S*legacy-name/, `${at}: ${metric}`);
+            if (expected.provider === "codex" && !a2Rerouted(name, caps)) {
+              // The legacy shadow still replays the historical two-provider coordinator walk.
+              assert.match(metric, /shadow=provider:codex!=/, `${at}: ${metric}`);
+              const role = legacyProfileRole(name).role;
+              assert.equal(out.labels.profile, role === "lead" ? "Lead - Codex" : "Brainstorm - Codex", at);
+              n++;
+              continue;
+            }
             assert.doesNotMatch(metric, /shadow=/, `${at}: ${metric}`);
             if (a2Rerouted(name, caps)) {
               // A2: a DeepSeek-pinned old name with opencode capped runs (and is labelled) as Implement.
@@ -156,7 +164,7 @@ test(
               n++;
               continue;
             }
-            // Old names keep an old profile label (failover relabels to the landed counterpart, as today).
+            // The remaining old names retain an old profile label after failover.
             assert.ok(legacyProfileRole(out.labels.profile), `${at}: label ${out.labels.profile}`);
             if (!caps.length) assert.equal(legacyProfileRole(out.labels.profile).name, legacyProfileRole(name).name === "Work Order - DSP" ? "Implement - Sonnet" : legacyProfileRole(name).name, at);
             n++;
@@ -1386,3 +1394,26 @@ test("role routing skips a provider when its cached CLI list omits the rung", as
     h.stop();
   }
 });
+
+test("W1 admits a Codex writer while an independent Review pool has temporary headroom", t => withEnv(async ({ profilesPath }) => {
+  let now = Date.parse("2026-12-17T06:59:59.999Z");
+  t.mock.method(Date, "now", () => now);
+  saveRoles({
+    implement: { ...ROLE_TABLE.implement, providers: ["codex"] },
+    review: { ...ROLE_TABLE.review, providers: [C, A] },
+  }, profilesPath);
+  const h = harness({
+    cappedProviders: { [AGY]: { capped: true } },
+    usageProviders: [{ id: "codex", usedPct: 10 }, { id: C, usedPct: 96 }, { id: A, usedPct: 97 }],
+  });
+  try {
+    const spawn = () => h.spawn({ provider: "codex" }, { labels: LABELS("Implement") });
+    assert.equal((await spawn()).config.provider, "codex");
+    now = Date.parse("2026-12-17T07:00:00.000Z");
+    assert.equal((await spawn()).config.provider, "codex");
+    now = Date.parse("2026-12-19T22:32:05.000Z");
+    await assert.rejects(spawn(), { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "codex" });
+  } finally {
+    h.stop();
+  }
+})());

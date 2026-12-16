@@ -18,11 +18,11 @@ function snapshot(opts) {
   const caps = readCappedProviders({ ...opts, cappedProviders: opts.caps ?? opts.cappedProviders,
     useDiskCaps: opts.caps == null, ignoreDiskCaps: opts.caps != null || opts.ignoreDiskCaps });
   const usage = opts.usageList ?? (opts.caps == null ? liveQuotaUsage() : []);
-  return { roles, ladder, routingModes, caps, usage };
+  return { roles, ladder, routingModes, caps, usage, now: opts.now ?? Date.now() };
 }
 
 function candidates(role, stakes, state, writers = []) {
-  const { roles, ladder, routingModes, caps, usage } = state;
+  const { roles, ladder, routingModes, caps, usage, now } = state;
   const def = roles[role] ?? ROLE_TABLE[role];
   const review = role === "review";
   const tier = stakesTier(stakes) ?? (review && def.tier === "top" ? "mid" : def.tier ?? "mid");
@@ -34,7 +34,7 @@ function candidates(role, stakes, state, writers = []) {
     if (!choices.length) continue;
     // resolveRoute inserts hosted rungs only for a surviving direct route.
     for (const [id, host] of HOSTED_POOLS) if (host.direct === pool) pools.add(id);
-    if (poolQuota(pool, usage, { stakes, role, cappedProviders: caps, ignoreDiskCaps: true, routingModes }).overQuota) continue;
+    if (poolQuota(pool, usage, { stakes, role, now, cappedProviders: caps, ignoreDiskCaps: true, routingModes }).overQuota) continue;
     for (const { model } of choices) {
       const family = familyOfProviderModel(pool, model);
       if (review) {

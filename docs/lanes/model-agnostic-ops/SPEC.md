@@ -107,6 +107,22 @@ Prompt lines: see "Open" (the shrink to a one-line pointer waits on B1, which ow
     (`agyGateArgs` skips `--add-dir` there; the hook command is POSIX sh; agy runs hooks with `cmd /c` on Windows).
 - Gaps that stay: absolute paths (`/bin/mkdir`), rewritten PATH, provider-native file tools (the same limits as the git shim; accident guard, not a sandbox). win32 has no shims (POSIX sh).
 
+## Capability score proposals and inspection
+
+`@usa` proposes registry score changes in `docs/lanes/usage/MODEL_RESEARCH_<mmdd>.md` using this table. The example reproduces the shipped Hydrogen Pre-check prior.
+
+| model | role | score | basis | n | asOf |
+| --- | --- | --- | --- | --- | --- |
+| `gemini-4-hydrogen` | `pre-check` | 65 | `web` | 0 | 2026-12-13 |
+
+- Use a registry model ID and a supported role key. The registry stores `{ score, basis, n, asOf }` under `roleScores[role]`. The score is a finite number from 0 through 100, inclusive. Higher scores rank ahead in the comparable candidate set.
+- Use `web` for a research prior with `n = 0`. Once `byProfile` has at least 20 priced runs for the same model and role, propose a `measured` score based on first-try PASS and cost per merged unit. Set `n` to the integer count of priced runs in that cohort.
+- Set `asOf` to the evidence date as a valid `YYYY-MM-DD` calendar date. Registry validation warns when `asOf` is more than 30 days old.
+- Cite the evidence in the row-level `scoreSource` as an exact, tracked, repo-relative `<path>#L<number>` anchor. The validator accepts the usage lane's `MODEL_RESEARCH_<mmdd>[A-Z].md` series (the letter is optional) and the model-agnostic-ops lane's `GO_BAKEOFF_<mmdd>.md` or `ROLE_FIT_MAP.md`. The one-based line must be a table row with the exact model ID or route ID as a token in its first cell. The Hydrogen example uses `docs/lanes/usage/MODEL_RESEARCH_1213.md#L27`, whose first cell contains `gemini-4-hydrogen`. Recheck anchors when editing research tables.
+- A human with `@mod` reviews the evidence, cohort, scores, and anchors before approving the registry diff. `@mod` applies approved changes manually. Proposals are never auto-applied.
+
+`vs profiles --roles` shows capability ranks for the displayed role and tier. With `--json`, each role's `capabilities[pool]` gives `{ rank, scoreSource }` for the model in `rungs[pool]`. Ranks are one-based positions in the R1 ordering of the displayed rungs. An unscored role/rung has `null` for both fields. Custom provider orders or unknown ladder models have no numeric rank, and scored rungs still cite their source. Actual spawns also account for live modes, quota, Review writer lineage, and other request constraints.
+
 ## Open
 
 - Prompt shrink: R6/R10/R19 text still reads in full in all rule sources (agent-duties.ts, profiles.mjs, src/profiles.ts, `docs/profiles/*`, sync tests `test/r10-rule-sync.test.mjs`, `test/profiles.test.mjs`). Shrinking needs one scripted edit across them; `server/profiles.mjs` is B1's file, so it waits for B1 to land.

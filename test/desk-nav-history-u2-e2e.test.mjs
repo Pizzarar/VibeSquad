@@ -78,7 +78,7 @@ const snap = (page) => page.evaluate(() => {
   const card = document.querySelector('[data-testid="boring-empty-card"]');
   const ov = document.querySelector('[data-testid="boring-project-view"]');
   const tab = ov ? ["overview", "inbox", "feed"].find((t) => document.querySelector(`[data-testid="boring-tab-${t}"]`)?.classList.contains("on")) ?? null : null;
-  const crumb = [...document.querySelectorAll(".boring-crumb-seg")].map((e) => (e.querySelector(".boring-crumb-cur, .boring-crumb-btn")?.textContent ?? "").trim()).join(" › ");
+  const crumb = [...document.querySelectorAll('[data-testid="boring-breadcrumb"] [data-testid^="boring-crumb-"]')].map((e) => e.textContent.trim()).join(" › ");
   const sidebar = !!document.querySelector(".boring-sidebar");
   return {
     url: location.search, hlen: history.length, h: window.__h.splice(0),

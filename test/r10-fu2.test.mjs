@@ -9,7 +9,7 @@ import { armCapped, armCapKey, decideArm } from "../server/exp6-arm.mjs";
 import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
 import { QUOTA_WINDOW_MS, usageFromLimits } from "../server/limits-read.mjs";
 import { AGY_CLAUDE_FAMILY } from "../server/model-ids.mjs";
-import { resolveRoute } from "../server/role-route.mjs";
+import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
 
 const NOW = Date.parse("2026-11-25T16:00:00.000Z");
 const MIN = 60_000;
@@ -88,15 +88,22 @@ test("fu2-2 (L3): role-spawn sonnet needs BOTH agy-claude and claude capped; leg
 
 // 3. All capped: keep the head unless that head is agy-claude, which uses direct Claude.
 test("fu2-3: all-capped Tier A Implement keeps Astra and Planner uses direct Claude", () => {
-  const caps = ["codex", "antigravity-cli", "claude", AGY_CLAUDE_FAMILY, "opencode", "deepseek"];
+  // Control the head independently of scores. The resolver inserts hosted Claude before direct Claude.
+  const roles = {
+    implement: { ...ROLE_TABLE.implement, providers: ["codex", "claude"] },
+    planner: { ...ROLE_TABLE.planner, providers: ["claude", "codex"] },
+  };
+  const allCaps = ["codex", "claude", AGY_CLAUDE_FAMILY];
   for (const [role, head, provider, model] of [
     ["Implement", "codex", "codex", "gpt-6.3-astra"],
     ["Planner", AGY_CLAUDE_FAMILY, "claude", "claude-opus-5-5"],
   ]) {
-    const r = resolveRoute({ role, stakes: "tierA-invariant", caps });
+    const route = caps => resolveRoute({ role, stakes: "tierA-invariant", caps }, { roles });
+    assert.equal(route([]).provider, head, role);
+    const r = route(allCaps);
     assert.deepEqual([r.walk[0], r.provider, r.model], [head, provider, model], role);
     assert.ok(r.reasons.includes("all-capped"), role);
-    assert.equal(resolveRoute({ role, stakes: "tierA-invariant", caps: [] }).provider, head);
+    assert.equal(r.capped, true, role);
   }
 });
 

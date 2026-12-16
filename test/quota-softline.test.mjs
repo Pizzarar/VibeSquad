@@ -683,7 +683,7 @@ test("fu1 L5: a kind=docs worker respawned after a quota death stays interruptib
   try {
     const docs = await respawn("rn-fu1-docs", { kind: "docs" });
     assert.equal(docs.length, 1);
-    assert.equal(spawnFamily(docs[0].provider, docs[0].model), "antigravity-cli", "failed source triggers ranking by remaining margin even for docs");
+    assert.equal(spawnFamily(docs[0].provider, docs[0].model), "claude", "interruptible docs retain the higher-scored soft pool despite less margin");
     const normal = await respawn("rn-fu1-normal", {});
     assert.equal(normal.length, 1);
     assert.equal(spawnFamily(normal[0].provider, normal[0].model), "antigravity-cli", "normal work skips the soft Claude pool");

@@ -1,6 +1,6 @@
 import { cachedModelLists } from "./model-advertisements.mjs";
 import { WRITER_ROLES } from "./review-rule.mjs";
-import { rankSpill, roleRungs } from "./headroom-spill.mjs";
+import { isRegistryOrder, rankRoleWalk, rankSpill, roleRungs } from "./headroom-spill.mjs";
 // Role-only routing (docs/PLAN_PROFILES_ROLE_ONLY.md P5a, idea-77): a profile names a ROLE; the model + effort come from
 // one ladder: role default tier x stakes -> tier -> provider rung (server/stakes-ladder.mjs DEFAULT_TIER_LADDER).
 // The caller may supply a routingModes snapshot and passes the ladders (loadTierLadder()/loadStakesLadder() for the
@@ -8,11 +8,11 @@ import { rankSpill, roleRungs } from "./headroom-spill.mjs";
 // v2, P5b) come in as opts.roles from server/profiles-v2.mjs loadRoles(); ROLE_TABLE is the default.
 // Legacy profile names (Workaround, removed in P5f) do NOT use the tier ladder: they replay today's routing exactly
 // (failover hop profiles + the old per-stakes ladder), with the Review ceiling applied to legacy model defaults.
-import { coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinatorLane } from "./coordinator-profiles.mjs";
+import { COORDINATOR_PROFILES, coordinatorProfileAlias, inheritedCoordinatorProfile, isOpusCoordinatorLane } from "./coordinator-profiles.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES, LEGACY_PROFILE_ROLES } from "./profiles.mjs";
 import { AGY_CLAUDE_FAMILY, migrateProviderModelId } from "./model-ids.mjs";
 import { ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, isInterruptibleWork, availableSpawnModel, readRoutingModes, spawnFamily } from "./provider-failover.mjs";
-import { PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel } from "./provider-registry.mjs";
+import { ROLE_TIERS, PROVIDERS, ROUTE_POOLS, HOSTED_POOLS, modeRow, routingMode, poolOfRun, sharedPoolAllows, isRegionGated, resolveRegisteredModel, supportsRequestModality, familyOfProviderModel } from "./provider-registry.mjs";
 import {
   DEFAULT_STAKES_LADDER,
   DEFAULT_TIER_LADDER,
@@ -31,25 +31,30 @@ const AGY_POOL = ROUTE_POOLS[AGY_CLAUDE_FAMILY];
 
 // Modes belong to the runner, including for pools that share a runner.
 // A rung's effort takes precedence over these profile defaults.
-function roleDefinition(key, name, tier) {
-  const modes = Object.fromEntries(Object.entries(PROVIDERS).map(([id, p]) => [id, {
-    modeId: p.roleModes?.[key] ?? p.roleMode ?? p.modes?.[0]?.[0],
-    effort: tier === "cheap" ? p.cheapEffort ?? "low" : p.roleEffort ?? "medium",
-  }]));
+function roleDefinition(key, name) {
+  const tier = ROLE_TIERS[key];
+  const coordinator = key === "lead" || key === "brainstorm";
+  const modes = Object.fromEntries(Object.entries(PROVIDERS).map(([id, p]) => {
+    const coordinatorEffort = coordinator ? p.coordinator?.effort : undefined;
+    return [id, {
+      modeId: p.roleModes?.[key] ?? p.roleMode ?? p.modes?.[0]?.[0],
+      effort: tier === "cheap" ? p.cheapEffort ?? "low" : coordinatorEffort ?? p.roleEffort ?? "medium",
+    }];
+  }));
   return { name, tier, providers: roleChain(key), modes };
 }
 
 export const ROLE_TABLE = deepFreeze({
-  lead: roleDefinition("lead", "Lead", "top"),
-  brainstorm: roleDefinition("brainstorm", "Brainstorm", "top"),
-  planner: roleDefinition("planner", "Planner", "mid"),
-  implement: roleDefinition("implement", "Implement", "mid"),
-  "work-order": { ...roleDefinition("work-order", "Work Order", "mid"), hidden: true },
-  review: roleDefinition("review", "Review", "mid"),
-  "ux-review": roleDefinition("ux-review", "UX Review", "mid"),
-  "pre-check": roleDefinition("pre-check", "Pre-check", "cheap"),
-  "art-director": roleDefinition("art-director", "Art Director", "mid"),
-  "art-painter": roleDefinition("art-painter", "Art Painter", "mid"),
+  lead: roleDefinition("lead", "Lead"),
+  brainstorm: roleDefinition("brainstorm", "Brainstorm"),
+  planner: roleDefinition("planner", "Planner"),
+  implement: roleDefinition("implement", "Implement"),
+  "work-order": { ...roleDefinition("work-order", "Work Order"), hidden: true },
+  review: roleDefinition("review", "Review"),
+  "ux-review": roleDefinition("ux-review", "UX Review"),
+  "pre-check": roleDefinition("pre-check", "Pre-check"),
+  "art-director": roleDefinition("art-director", "Art Director"),
+  "art-painter": roleDefinition("art-painter", "Art Painter"),
 });
 
 // Legacy names are pins. Replay the shipped profile's exact mode, effort and model,
@@ -134,7 +139,10 @@ export function lookupRole(name, { roles = ROLE_TABLE, legacy = LEGACY_ROUTES, a
   if (legacy[raw]) return legacyHit(raw);
   const alias = (aliases === LEGACY_PROFILE_ALIASES ? coordinatorProfileAlias(raw, lane) : undefined) ?? aliases?.[raw];
   if (alias && legacy[alias]) return legacyHit(alias, raw);
-  const k = roleKey(raw);
+  // A newly ranked coordinator can have a generated profile outside
+  // the historical pin table. Its alias still resolves to the live role.
+  const coordinator = alias && COORDINATOR_PROFILES.find(p => p.name === alias);
+  const k = coordinator?.role ?? roleKey(raw);
   if (roles[k]) return { key: k, role: roles[k], legacy: null };
   const byName = Object.entries(roles).find(([, r]) => roleKey(r.name) === k);
   if (byName) return { key: byName[0], role: byName[1], legacy: null };
@@ -317,7 +325,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     if (!choices.has(pool)) {
       const t = tierForPool(pool);
       const rung = rungs[pool]?.[t];
-      const options = { routingModes, writers, modality, now, lookup };
+      const options = { routingModes, writers, modality, now, lookup, stakes: s };
       let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => select(pool, model, effort) })[0];
       if (!pick && callerModel && pool === callerPool && !exProvider && !exModel) {
         // Keep the pool in the role walk when only its default launch model is missing.
@@ -338,7 +346,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     return choices.get(pool);
   }
   const exclusions = {};
-  const order = [];
+  let order = [];
   for (const p of legacy ? hops.map((h) => routeProviderFamily(h.provider)) : (roleDef?.providers ?? [])) {
     if (!p || order.includes(p)) continue;
     if (disabled.has(p)) { exclusions[p] = "disabled"; continue; }
@@ -371,6 +379,10 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
       if (choice(id)) order.splice(index, 0, id);
     }
   }
+
+  const useScores = !legacy && isRegistryOrder(found?.key, opts.originalProviders ?? roleDef?.providers)
+    && order.every(pool => choice(pool)?.row);
+  if (useScores) order = rankRoleWalk(order, found.key, choice, now, lookup);
 
   // Pins are resolved separately so the caller can enforce review pin policy.
   const capped = cappedSet(caps);
@@ -406,7 +418,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     }));
     // The flags-only API has no numeric margins. Preserve its known/unknown
     // partition and chain ties without assigning a synthetic usage percentage.
-    const { pick, ...decision } = rankSpill(candidates, { role: found?.key, slots, modality, exclusions, unknownSet, now, lookup });
+    const { pick, ...decision } = rankSpill(candidates, { role: found?.key, useScores, slots, modality, exclusions, unknownSet, now, lookup });
     spill = decision;
     if (pick) {
       provider = pick.pool;
@@ -454,7 +466,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
   } else {
     const fallback = (exProvider || exModel) && !disabledOverride ? rungs[provider]?.[tier] : undefined;
     const pinned = fallback && roleRungs(provider, tier, found?.key, fallback,
-      { routingModes, explicit: true, writers, modality, now, lookup, selectModel: (model, effort) => select(provider, model, effort) })[0];
+      { routingModes, explicit: true, writers, modality, now, lookup, stakes: s, selectModel: (model, effort) => select(provider, model, effort) })[0];
     const rung = roleDef ? pinned ?? choice(provider) ?? fallback ?? {} : {};
     // agy-claude runs on the antigravity-cli runner: same mode set as Gemini unless a stored role names its own.
     // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
