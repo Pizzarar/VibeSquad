@@ -2,9 +2,9 @@
 // Perfection audit run (PLAN_PERFECTION_AUDIT A2). The run follows docs/lanes/perfection/AUDIT_BRIEF.md, which reads
 // docs/lanes/perfection/AUDIT_CHECKLIST.md.
 //   node scripts/audit-perfection.mjs [--since <ISO>] [--json]
-//       -> compact W1 scorecard (default window: last 24 hours).
+//       -> compact W1 scorecard (default window: last 24 hours) and preference candidates.
 //   node scripts/audit-perfection.mjs collect [--dir <runner/agents>] [--since <ISO>] [--repo <git dir>]
-//       -> JSON { findings: [...], w1: [...] } and a readable W1 section on stderr.
+//       -> JSON { findings: [...], w1: [...], prefs: [...] } and readable summaries on stderr.
 //   node scripts/audit-perfection.mjs file <findings.json|-> [--dry-run]
 //       -> files each finding as one inbox item (lane perfection, source "audit:perfection"), deduped against OPEN items and keys archived/rejected in the last 14 days.
 // A finding is { key, text, evidence, risky? }. `key` is the stable dedupe id; risky/owner-only ones also go to `vs log needs-you`.
@@ -20,6 +20,7 @@ import { loadTierLadder, routeProviderFamily, stakesLadderPath } from '../server
 import { migrateModelId } from '../server/model-ids.mjs';
 import { audit, loadRuns, relayBucket, handoffBucket, fixerBucket, fixOfferBucket, scriptableTurnsBucket, gitMerges } from './audit-owner-stamps.mjs';
 import { auditW1Scorecard, formatW1Decide, formatW1Desk, formatW1Duration, formatW1StallTexts } from './w1-scorecard.mjs';
+import { auditPreferences } from './audit-trust.mjs';
 import { createHash } from 'node:crypto';
 
 const shortHash = (s) => createHash('sha1').update(String(s)).digest('hex').slice(0, 8);
@@ -276,6 +277,21 @@ async function w1Summary({ since }) {
   }
 }
 
+async function preferenceSummary() {
+  try {
+    const { evidence, reviewed, candidates } = await auditPreferences();
+    const events = evidence.length;
+    const count = candidates.length;
+    const unavailable = reviewed.some(({ reason }) => reason === 'Haiku clarification judgment unavailable.');
+    return [
+      `Prefs: ${count} ${count === 1 ? 'candidate' : 'candidates'} (${events} ${events === 1 ? 'event' : 'events'})${unavailable ? ' — Haiku unavailable' : ''}`,
+      ...candidates.map(({ title, rule, evidenceCount }) => `  ${title} (${evidenceCount} events) — ${rule}`),
+    ];
+  } catch {
+    return ['Prefs: unavailable (preference audit failed)'];
+  }
+}
+
 function parseArgs(argv) {
   const a = { _: [], dir: path.join(process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'), 'runner', 'agents'), repo: process.cwd(), dryRun: false };
   for (let i = 0; i < argv.length; i++) {
@@ -306,11 +322,13 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
       ...(await newModelFindings({})),
     ];
     const w1 = await w1Summary({ since });
-    if (!args.json) console.error(w1.join('\n'));
-    console.log(JSON.stringify({ findings, w1 }, null, 2));
+    const prefs = await preferenceSummary();
+    if (!args.json) console.error([...w1, ...prefs].join('\n'));
+    console.log(JSON.stringify({ findings, w1, prefs }, null, 2));
   } else if (verb === undefined) {
     const w1 = await w1Summary({ since });
-    console.log(args.json ? JSON.stringify({ w1 }, null, 2) : w1.join('\n'));
+    const prefs = await preferenceSummary();
+    console.log(args.json ? JSON.stringify({ w1, prefs }, null, 2) : [...w1, ...prefs].join('\n'));
   } else if (verb === 'file') {
     const src = args._[1];
     if (!src) { console.error('usage: audit-perfection.mjs file <findings.json|-> [--dry-run]'); process.exit(2); }
