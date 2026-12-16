@@ -4105,7 +4105,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
           if (config.labels) next.labels = nextReqLabels;
-          next.systemPrompt = `${next.systemPrompt ?? ""}\nTier A requires independent full-promise review of ${risk.base}..${risk.tip}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
+          next.systemPrompt = `${next.systemPrompt ?? ""}\nTier A requires independent full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           envChanged = changed = true;
         }

@@ -208,9 +208,9 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
   };
   const tip = (await revParse(`refs/heads/${b}`)) || (await revParse(`refs/remotes/origin/${b}`));
   if (!tip) return null;
-  const fork = await reviewFork(cwd, tip, git);
+  const { base: fork, range: revisions } = await reviewForkScope(cwd, tip, git);
   if (!fork) return null; // no mainline to fork from (or every one already holds the tip): cannot scope, fail closed
-  const log = await git(cwd, ["log", "--first-parent", "--format=%H%x1f%at%x1f%ct%x1f%P", `--max-count=${MAX_BRANCH_COMMITS + 1}`, `${fork}..${tip}`]);
+  const log = await git(cwd, ["log", "--first-parent", "--format=%H%x1f%at%x1f%ct%x1f%P", `--max-count=${MAX_BRANCH_COMMITS + 1}`, ...revisions]);
   if (log === null) return null;
   const commits = [];
   for (const line of log.split("\n")) {
@@ -255,26 +255,33 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
 }
 
 export async function reviewFork(cwd, tip, git = defaultGit) {
+  return (await reviewForkScope(cwd, tip, git)).base;
+}
+
+export async function reviewForkScope(cwd, tip, git = defaultGit) {
   // Fork point = the NEAREST mainline merge-base (fewest branch commits): a stale origin/main must not pull merged mainline
   // history into the branch's commits.
-  let fork = "";
+  let scope = { base: "", range: [] };
   let forkCount = Infinity;
   const judged = new Set(); // origin/HEAD, origin/master and master are often one sha: judge it once
   for (const ref of MAINLINES) {
     const main = String((await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`])) ?? "").trim();
     if (!/^[0-9a-f]{40,64}$/.test(main) || main === tip || judged.has(main)) continue;
     judged.add(main);
-    const mb = String((await git(cwd, ["merge-base", tip, main])) ?? "").trim();
-    // mb === tip: this mainline already holds the branch (merged, or a fast-forward); it says nothing about the fork point.
-    if (!/^[0-9a-f]{40,64}$/.test(mb) || mb === tip) continue;
-    // rn-80f82116e662 L1: a failed or odd count (null, "", "abc") is no count: Number("") = 0 would win the fork point.
-    const raw = String((await git(cwd, ["rev-list", "--count", `${mb}..${tip}`])) ?? "").trim();
-    if (!/^\d+$/.test(raw)) continue;
-    const n = Number(raw);
-    if (n < forkCount) {
-      fork = mb;
-      forkCount = n;
+    const bases = (await git(cwd, ["merge-base", "--all", tip, main]))?.trim().split("\n");
+    if (!bases?.every(sha => /^[0-9a-f]{40,64}$/.test(sha) && sha !== tip)) continue;
+    for (const base of bases) {
+      // rn-80f82116e662 L1: a failed or odd count is no count (Number("") = 0 would win).
+      const raw = (await git(cwd, ["rev-list", "--count", `${base}..${tip}`]))?.trim();
+      if (!raw || !/^\d+$/.test(raw)) continue;
+      const n = Number(raw);
+      if (n < forkCount) {
+        // A single base still identifies the review stamp. In a criss-cross
+        // history only excluding the mainline itself covers every shared parent.
+        scope = { base, range: bases.length > 1 ? [tip, "--not", main] : [`${base}..${tip}`] };
+        forkCount = n;
+      }
     }
   }
-  return fork;
+  return scope;
 }
