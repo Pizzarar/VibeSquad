@@ -1,3 +1,4 @@
+import "./setup/hermetic.mjs";
 import { Lexer } from "yaml";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
