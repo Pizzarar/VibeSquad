@@ -11,12 +11,13 @@ import { DECISION_REF_PREFIX, logItemId } from '../server/decisions.mjs';
 import { isNeedsYouType } from '../server/needs-you-fields.mjs';
 import { readInboxCards } from '../server/inbox.mjs';
 import { buildPlanScores, readUsageLedger, usageTestHooks } from '../server/providers-catalog.mjs';
-import { createCommsLabeler, excerptPreviousAgentText, evaluateFixture, labelComms, summarizeLabels } from './comms-labeler.mjs';
+import { createCommsLabeler, createPreferenceClarifyJudge, excerptPreviousAgentText, evaluateFixture, labelComms, summarizeLabels } from './comms-labeler.mjs';
 
 const MINUTE = 60_000;
 // The runner started marking authenticated owner inputs at this point.
 const OWNER_MARKER_START = Date.parse('2026-11-07T17:56:00Z');
 const DAY = 1440 * MINUTE;
+const PREFS_START = Date.parse('2026-12-01');
 const BUCKETS = ['presentation', 'perspective', 'misunderstood', 'reversal', 'revise', 'other'];
 const SUBS = ['missing-options', 'clarify', 'reformat', 'repeat-answered', 'status', 'approval', 'bug-report', 'directive', 'new-idea'];
 const DIMENSIONS = ['lane', 'role', 'model', 'provider'];
@@ -100,8 +101,8 @@ const actualOwnerInput = (e) => typeof e.text === 'string' && e.text.trim()
 const OWNER_NAMES = [['au', 'b'], ['ros', 'ser'], ['fu', 'gma']].map((parts) => parts.join(''));
 const OWNER_NAME = new RegExp(`\\b(?:${OWNER_NAMES.join('|')})(?:[ ._-]?(?:${OWNER_NAMES.join('|')}))?\\b`, 'gi');
 
-export function scrubSample(text) {
-  const cleaned = text
+function redactSample(text) {
+  return text
     .replace(/\b(?:https?|file):\/\/[^\s<>]+/gi, '[redacted]')
     .replace(/(["`])(?:[A-Z]:[\\/]|[~.]?\/)[^\n]+?\1/gi, '[redacted]')
     .replace(/(?<![\w/])(?:[A-Z]:[\\/]|\\\\|[~.]?\/|[\w.-]+[\\/](?=[\w.]))[^\s"'<>`]+/gi, '[redacted]')
@@ -111,12 +112,21 @@ export function scrubSample(text) {
     .replace(OWNER_NAME, '[redacted]')
     .replace(/\b(?:Mr|Ms|Mrs|Dr)\.?\s+[A-Z][\w'-]+(?:\s+[A-Z][\w'-]+)?\b/g, '[redacted]')
     .replace(/\s+/g, ' ').replace(/\[redacted\](?: \[redacted\])+/g, '[redacted]').trim();
-  if (cleaned.length <= 60) return cleaned;
-  return cleaned.slice(0, 59).replace(/\[[a-z]*$/, '').trimEnd() + '…';
+}
+
+function trimSample(cleaned, limit = 60) {
+  if (cleaned.length <= limit) return cleaned;
+  return cleaned.slice(0, limit - 1).replace(/\[[a-z]*$/, '').trimEnd() + '…';
+}
+
+export function scrubSample(text) {
+  return trimSample(redactSample(text));
 }
 
 // loadRuns supplies inputs and identities. Read additional events for reply context and evidence.
-export function readComms(dir, window, { includeOutputs = false, runs = fs.existsSync(dir) ? loadRuns(dir) : [] } = {}) {
+export function readComms(dir, window, {
+  includeOutputs = false, includePreferenceContext = false, runs = fs.existsSync(dir) ? loadRuns(dir) : [],
+} = {}) {
   const inputs = [];
   const evidence = [];
   const versions = [];
@@ -148,6 +158,7 @@ export function readComms(dir, window, { includeOutputs = false, runs = fs.exist
     let priorQuestion = '';
     let lastInputTs = -Infinity;
     let nextReply;
+    let preferenceReply;
     for (const e of events) {
       if (['created', 'session', 'model'].includes(e.type)) {
         provider = e.provider || e.meta?.provider || provider;
@@ -163,6 +174,7 @@ export function readComms(dir, window, { includeOutputs = false, runs = fs.exist
         const tail = prefix.slice(-80);
         prev = { ts: e.ts, text: prefix + e.text };
         continuingReply = true;
+        if (includePreferenceContext) preferenceReply = prev;
         const splitEvidence = tail && !reportText(tail) && reportText(tail + e.text.slice(0, 80));
         const isEvidence = includeOutputs ? e.ts >= window.since - 120 * MINUTE
           : inWindow(e.ts, window) && (reportText(e.text) || splitEvidence);
@@ -193,8 +205,10 @@ export function readComms(dir, window, { includeOutputs = false, runs = fs.exist
         }
         if (includeOutputs) nextReply = { text: '', calls: [] };
         inputs.push({ ...identity, ts: e.ts, provider, model, agentId: run.id, seq: e.seq,
-          text: e.text, prevAgentText: prev ? excerptPreviousAgentText(prev.text) : undefined, regex: result, ...(nextReply && { nextReply }) });
+          text: e.text, prevAgentText: prev ? excerptPreviousAgentText(prev.text) : undefined, regex: result,
+          ...(preferenceReply && { preferenceReply }), ...(nextReply && { nextReply }) });
       }
+      preferenceReply = undefined;
       priorQuestion = question;
       lastInputTs = e.ts;
     }
@@ -460,6 +474,155 @@ export async function auditTrust({ home = process.env.VIBESQUAD_HOME || path.joi
   };
 }
 
+const PREFERENCE_RULES = {
+  clarify: {
+    title: 'Lead with a direct explanation',
+    rule: 'State what the answer covers and include the details the reader needs to act.',
+    lean: 'Give the direct answer and its scope in the opening.',
+    alternatives: ['Add a short scope note after the answer.', 'Spell out destinations or prerequisites beside the relevant step.'],
+  },
+  'missing-options': {
+    title: 'Show the available options',
+    rule: 'Include viable choices before asking the reader to decide.',
+    lean: 'Show the recommendation and each viable alternative together.',
+    alternatives: ['Show the recommendation and offer alternatives on request.'],
+  },
+  reformat: {
+    title: 'Make long replies easy to scan',
+    rule: 'Lead with a short summary and put supporting details below it.',
+    lean: 'Default to a short summary followed by details.',
+    alternatives: ['Use bullets for findings.', 'Collapse long sections behind short previews.'],
+  },
+};
+
+async function assessPreference({ agentId, seq, text, preferenceReply }, label, clarifyJudge) {
+  if (!preferenceReply) return { reason: 'No preceding reply since the previous owner input.' };
+  if (label.bucket === 'perspective') return { reason: 'The cached Haiku label identifies a request for a different perspective.' };
+  if (label.bucket !== 'presentation') return { reason: 'The cached Haiku label is outside the presentation bucket.' };
+
+  const ask = text.trim().replace(/[’‘]/g, "'").replace(/\s+/g, ' ');
+  switch (label.sub) {
+    case 'clarify': {
+      if (/\b(?:(?:just\s*)?clicked|tapped|opened|tried|using (?:it )?wrong|didn'?t see anything)\b/i.test(ask)) {
+        return { reason: 'The follow-up describes a troubleshooting step or product behavior.' };
+      }
+      if (/\b(?:what(?:'s| is) (?:going on|happening)|why (?:is|are) .{1,80} happening|what(?:'s| is) the (?:current )?status)\b/i.test(ask)) {
+        return { reason: 'The follow-up asks about system or project state.' };
+      }
+      const judgment = await clarifyJudge({
+        agentId, seq, text, prevAgentText: excerptPreviousAgentText(preferenceReply.text),
+      });
+      if (judgment === 'a') {
+        return { signal: 'clarify', reason: 'Haiku judged this a request to explain or reshape the preceding reply.' };
+      }
+      if (judgment === 'b') {
+        return { reason: 'Haiku judged this a coverage check or another request outside reply clarification.' };
+      }
+      return { reason: 'Haiku clarification judgment unavailable.' };
+    }
+    case 'reformat':
+      return { signal: 'reformat', reason: 'Haiku labelled the follow-up as feedback on the format or length of the preceding reply.' };
+    case 'missing-options':
+      if (/\b(?:consider|explore|look at) (?:some )?(?:other|different)\b/i.test(ask)) {
+        return { reason: 'The follow-up asks the agent to explore a different direction.' };
+      }
+      if (/^(?:can|could|would)\b.*\bor (?:do|would|will) (?:i|we) (?:need|have) to\b/i.test(ask)) {
+        return { reason: 'The reader asks whether a new course of action is possible.' };
+      }
+      if (detectPriorOptions(preferenceReply.text)) {
+        return { reason: 'The preceding reply already offered choices.' };
+      }
+      return { signal: 'missing-options', reason: 'Haiku labelled the follow-up as asking for choices omitted from the preceding reply.' };
+    default:
+      return { reason: 'The label does not identify a supported presentation preference.' };
+  }
+}
+
+// Keep common feedback words. Names, identifiers, and unfamiliar terms stay masked
+// even when the shared scrubber cannot recognize them as sensitive.
+const SAMPLE_WORDS = new Set(`a about account across actually adjust all already alternatives am and answer answers any anything
+  are as at available balance be because been before better both bug but can can't cap capped card cards change
+  choice choose clarify clear cleanup clicked collapse conference confused consider considered could current cut-off did disk didn't different do does don't done dropped each easy
+  enough even every expand expanding explanation explain fine first fix folder for forever format from get getting give
+  go going had has have held here's how huh i i'm if in initial input is it it's just keep keeps last lean leans let limit
+  line lines list live long longer made make many may mean message missing more most much need next no normal not now
+  of ok okay on one only option options or other our out output overview part please point prompt push pushed question
+  ready reply report restart right same say scroll scrolling seat see sent should short shorter show simple so something still
+  summary sure table tell text than that the their them then there these they thing things this those through time tldr
+  to too turn two up update updates urgent usage use using very want was way we were what when where which why will work working
+  with without words would wrong wwrong yes you your another anotehr inital teh wont`.split(/\s+/));
+
+function preferenceSample(text, limit) {
+  const masked = redactSample(text).replace(/\[redacted\]|[\p{L}\p{N}\p{M}_]+(?:['’-][\p{L}\p{N}\p{M}_]+)*/gu,
+    (word) => SAMPLE_WORDS.has(word.toLowerCase().replace(/’/g, "'")) ? word : '[redacted]');
+  return trimSample(masked.replace(/(?:\s*\[redacted\])+/g, ' [redacted]').trim(), limit);
+}
+
+export async function auditPreferences({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
+  since = PREFS_START, until, now = Date.now(), noLlm = false,
+  clarifyJudge = createPreferenceClarifyJudge({ home, noLlm }) } = {}) {
+  const window = { since, until: until ?? now + 1 };
+  const { inputs } = readComms(path.join(home, 'runner', 'agents'), window, { includePreferenceContext: true });
+  const labels = await labelComms(inputs, createCommsLabeler({
+    home, noLlm: true, useCacheWithoutModel: true, includeCachedLabel: true,
+  }));
+  const groups = new Map();
+  const evidence = [];
+  const reviewed = [];
+  const seen = new Set();
+  let cachedInputs = 0;
+  let presentationInputs = 0;
+  for (const [i, input] of inputs.entries()) {
+    const { labeler, cached, bucket, cachedLabel } = labels[i];
+    const key = JSON.stringify([input.agentId, input.seq]);
+    if (labeler !== 'haiku' || !cached || seen.has(key)) continue;
+    seen.add(key);
+    cachedInputs++;
+    const presentation = bucket === 'presentation' || cachedLabel.bucket === 'presentation';
+    if (!presentation) continue;
+    presentationInputs++;
+    const { signal, reason } = await assessPreference(input, cachedLabel, clarifyJudge);
+    const snippet = preferenceSample(input.text);
+    const previousOutput = input.preferenceReply ? preferenceSample(input.preferenceReply.text, 150) : null;
+    const item = { snippet, previousOutput, reason };
+    reviewed.push({ ...item, label: `${cachedLabel.bucket}/${cachedLabel.sub ?? 'none'}`, kept: Boolean(signal) });
+    if (!signal) continue;
+    evidence.push({ signal, ...item });
+    if (!groups.has(signal)) groups.set(signal, []);
+    groups.get(signal).push(snippet);
+  }
+  return {
+    cachedInputs, presentationInputs, evidence, reviewed,
+    candidates: [...groups.entries()]
+      .filter(([, group]) => group.length >= 2)
+      .sort(([a, first], [b, second]) => second.length - first.length || a.localeCompare(b))
+      .slice(0, 5)
+      .map(([signal, snippets]) => ({
+        signal, ...PREFERENCE_RULES[signal], evidenceCount: snippets.length, snippets: snippets.slice(0, 2),
+      })),
+  };
+}
+
+function formatPreferences({ cachedInputs, presentationInputs, evidence, reviewed, candidates }) {
+  return [
+    `Preference candidates | ${cachedInputs} cached Haiku-labelled owner inputs`,
+    `Contextual evidence: ${evidence.length} kept | ${reviewed.length} reviewed (${presentationInputs} presentation-labelled)`,
+    ...reviewed.flatMap(({ snippet, previousOutput, reason, label, kept }) => [
+      `  - ${kept ? 'Kept' : 'Rejected'} [${label}]: ${snippet}`,
+      `    Previous reply: ${previousOutput ?? '(none)'}`,
+      `    Reason: ${reason}`,
+    ]),
+    ...candidates.flatMap(({ title, rule, lean, alternatives, evidenceCount, snippets }) => [
+      `${title} (${evidenceCount} evidence)`,
+      `  Rule: ${rule}`,
+      `  Lean: ${lean}`,
+      ...alternatives.map((alt) => `  Alternative: ${alt}`),
+      ...snippets.map((snippet) => `  - ${snippet}`),
+    ]),
+    ...(!candidates.length ? ['No candidates with two distinct evidence events.'] : []),
+  ].join('\n');
+}
+
 export function formatTrustReport(report) {
   const timing = ({ medianMs, p90Ms, n }) => n ? 'median ' + medianMs + ' ms, p90 ' + p90Ms + ' ms (n=' + n + ')' : 'no samples (n=0)';
   const fmt = (value) => value ?? 'n/a';
@@ -497,6 +660,7 @@ export function parseTrustArgs(args, now = Date.now()) {
   const options = { now };
   let json = false;
   let evalFixture = false;
+  let prefs = false;
   for (let i = 0; i < args.length; i++) {
     const flag = args[i];
     if (flag === '--json') json = true;
@@ -504,6 +668,7 @@ export function parseTrustArgs(args, now = Date.now()) {
     else if (flag === '--cached-only') options.cachedOnly = true;
     else if (flag === '--backfill') options.backfill = true;
     else if (flag === '--eval-fixture') evalFixture = true;
+    else if (flag === '--prefs') prefs = true;
     else if (flag === '--since') {
       const value = args[++i];
       const relative = /^([1-9]\d*)d$/.exec(value ?? '');
@@ -512,15 +677,20 @@ export function parseTrustArgs(args, now = Date.now()) {
     } else if (flag === '--until') options.until = parseDay(args[++i]) + DAY;
     else throw new Error('Unknown argument');
   }
+  if (prefs && (evalFixture || options.backfill)) throw new Error('--prefs cannot evaluate fixtures or backfill');
+  if (prefs) options.since ??= PREFS_START;
   if (options.since >= (options.until ?? now + 1)) throw new Error('--since must precede the end of the window');
   if ((options.noLlm || options.cachedOnly) && evalFixture) throw new Error('--eval-fixture requires the model');
-  return { options, json, ...(evalFixture && { evalFixture }) };
+  return { options, json, ...(evalFixture && { evalFixture }), ...(prefs && { prefs }) };
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   try {
-    const { options, json, evalFixture } = parseTrustArgs(process.argv.slice(2));
-    if (evalFixture) {
+    const { options, json, evalFixture, prefs } = parseTrustArgs(process.argv.slice(2));
+    if (prefs) {
+      const report = await auditPreferences(options);
+      console.log(json ? JSON.stringify(report, null, 2) : formatPreferences(report));
+    } else if (evalFixture) {
       const report = await evaluateFixture();
       console.log(JSON.stringify(report, null, 2));
       if (report.agreement.haiku.percent < 80 || report.unavailable) process.exitCode = 1;
