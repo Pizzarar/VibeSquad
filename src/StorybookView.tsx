@@ -31,6 +31,7 @@ import { hasSessionError } from "./storybookMarksLogic";
 import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
 import { TEAMS, useTeams } from "./teams";
 import { StudioWorkspace } from "./storybook/StudioWorkspace";
+import { storybookProjectFromSearch, storybookUrlWithProject } from "./storybook/studioGraphModel";
 import "./storybook.css";
 
 // ── open/close store (module-level, like openOverlay) ───────────────────────────
@@ -38,14 +39,9 @@ type Target = { projectId: string; name: string } | null;
 let target: Target = null;
 const subs = new Set<() => void>();
 const emit = () => subs.forEach((f) => f());
-// The open Storybook is mirrored in the URL (?sb=<project>) so reload / a shared link / Back+Forward keep it (UX R18 m8).
-const urlProject = (): string | null => (typeof location === "undefined" ? null : new URLSearchParams(location.search).get("sb") || null);
-const withSb = (projectId: string | null): string => {
-  const p = new URLSearchParams(location.search);
-  if (projectId) p.set("sb", projectId); else p.delete("sb");
-  const q = p.toString();
-  return `${location.pathname}${q ? `?${q}` : ""}${location.hash}`;
-};
+// The open Storybook is mirrored in the URL (?sb=<project>, or a Studio finding's squad/ws/node link).
+const urlProject = (): string | null => (typeof location === "undefined" ? null : storybookProjectFromSearch(location.search));
+const withSb = (projectId: string | null): string => storybookUrlWithProject(location.href, projectId);
 let pushed = false;
 let popped = false; // U2: the open Storybook is a ?sb= entry Back/Forward landed on (not openStorybook's push, not a cold link)
 let replaceUntil = 0;

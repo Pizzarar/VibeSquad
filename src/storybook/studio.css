@@ -1,5 +1,5 @@
 .studio-workspace {
-  width: min(100%, 1200px);
+  width: min(100%, 1600px);
   margin-inline: auto;
   padding: 20px 24px 40px;
   display: grid;
@@ -11,6 +11,14 @@
   grid-template-columns: minmax(230px, 300px) minmax(0, 1fr);
   gap: 14px;
   align-items: start;
+}
+.studio-columns.has-graph {
+  grid-template-columns: minmax(220px, 260px) minmax(420px, 1fr) minmax(280px, 340px);
+}
+.studio-columns.has-graph .studio-card {
+  max-height: calc(100dvh - 180px);
+  overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 .studio-panel {
   min-width: 0;
@@ -103,6 +111,109 @@
 .studio-finding.sb-sev-error { border-inline-start-color: var(--sb-bad); }
 .studio-finding.sb-sev-warn { border-inline-start-color: var(--sb-warn); }
 .studio-findings textarea { display: block; min-height: 80px; }
+
+.studio-filter-grid { display: grid: grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+.studio-filter-grid label { display: grid; gap: 3px; min-width: 0; color: var(--sb-text2); font-size: 11px; }
+.studio-filter-grid select { width: 100%; min-width: 0; min-height: 36px; padding-block: 5px; font-size: 12px; }
+.studio-deep-link { display: inline-flex; align-items: center; text-decoration: none; color: var(--sb-text); }
+.studio-copy-status { color: var(--sb-text2); font-size: 12px; }
+.studio-graph-panel { padding: 0; overflow: hidden; }
+.studio-graph-toolbar {
+  min-height: 58px;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--sb-line);
+  background: var(--sb-panel);
+}
+.studio-graph-heading { display: grid; gap: 2px; margin-right: auto; }
+.studio-graph-heading strong::before { content: "◉"; margin-right: 7px; color: var(--sb-accent-text); font-size: 13px; }
+.studio-graph-heading span, .studio-graph-hint { color: var(--sb-text2); font-size: 11px; }
+.studio-flow-canvas {
+  position: relative;
+  height: clamp(480px, calc(100dvh - 250px), 780px);
+  background:
+    radial-gradient(ellipse at 50% 115%, color-mix(in srgb, var(--living-warm, #ff9d5c) 14%, transparent) 0%, transparent 58%),
+    radial-gradient(ellipse at 50% 105%, color-mix(in srgb, var(--sb-accent) 9%, transparent) 0%, transparent 48%),
+    var(--sb-bg);
+}
+.studio-graph-empty { position: absolute; inset: 20px auto auto 20px; z-index: 2; color: var(--sb-text2); }
+.studio-flow-node {
+  position: relative;
+  width: 220px;
+  height: 96px;
+  border: 1px solid var(--sb-line);
+  border-radius: 12px;
+  background: linear-gradient(145deg, color-mix(in srgb, var(--sb-accent) 7%, var(--sb-panel)), var(--sb-panel));
+  color: var(--sb-text);
+  box-shadow: 0 8px 22px #00000018;
+}
+.studio-flow-node.is-selected { border-color: var(--sb-accent); box-shadow: 0 0 0 2px var(--sb-accent), 0 8px 22px #00000024; }
+.studio-flow-node.is-highlighted { border-color: var(--sb-warn); box-shadow: 0 0 0 4px color-mix(in srgb, var(--sb-warn) 42%, transparent); }
+.studio-flow-node.is-missing { border-style: dashed; border-color: var(--sb-bad); }
+.studio-flow-node-main {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 10px 34px 10px 12px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.studio-flow-node-main strong {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  font-size: 14px;
+  line-height: 1.2;
+  overflow-wrap: anywhere;
+}
+.studio-flow-kind { color: var(--sb-text2); font-size: 10px; letter-spacing: .05em; text-transform: uppercase; }
+.studio-flow-id { max-width: 100%; overflow: hidden; color: var(--sb-text2); font: 10px var(--mono, ui-monospace, monospace); text-overflow: ellipsis; white-space: nowrap; }
+.studio-flow-badge {
+  position: absolute;
+  z-index: 2;
+  top: 7px;
+  right: 7px;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid var(--sb-warn);
+  border-radius: 999px;
+  background: var(--sb-warn);
+  color: var(--sb-bg);
+  font: 700 12px/1 inherit;
+  cursor: pointer;
+}
+.studio-flow-node .react-flow__handle { width: 6px; height: 6px; opacity: 0; pointer-events: none; }
+.studio-flow-canvas .react-flow__edge-path { stroke: var(--sb-text2); stroke-width: 1.5; }
+.studio-flow-canvas .react-flow__edge-interaction { pointer-events: none; }
+.studio-flow-canvas .react-flow__edge.is-missing .react-flow__edge-path { stroke: var(--sb-bad); stroke-dasharray: 5 4; }
+.studio-flow-canvas .react-flow__edge.is-highlighted .react-flow__edge-path { stroke: var(--sb-warn); stroke-width: 3; }
+.studio-flow-canvas .react-flow__edge-text { fill: var(--sb-text2); font-size: 10px; }
+.studio-flow-canvas .react-flow__edge-textbg { fill: var(--sb-panel); }
+.studio-flow-canvas .react-flow__controls { border: 1px solid var(--sb-line); border-radius: 8px; box-shadow: none; }
+.studio-flow-canvas .react-flow__controls-button { width: 32px; height: 32px; border-bottom-color: var(--sb-line); background: var(--sb-panel); color: var(--sb-text); }
+.studio-flow-canvas .react-flow__controls-button svg { fill: currentColor; }
+.studio-flow-canvas .react-flow__controls-button:hover { background: var(--sb-panel2); }
+.studio-flow-canvas .react-flow__attribution { background: var(--sb-panel); color: var(--sb-text2); font-size: 10px; }
+
+@media (max-width: 1000px) and (min-width: 601px) {
+  .studio-workspace { padding-inline: 14px; }
+  .studio-columns.has-graph { grid-template-columns: minmax(200px, 240px) minmax(0, 1fr); }
+  .studio-columns.has-graph .studio-card { grid-column: 2; grid-row: 1; }
+  .studio-columns.has-graph .studio-graph-panel { grid-column: 1 / -1; grid-row: 2; }
+}
 
 @media (max-width: 600px) {
   .studio-workspace { padding: 12px 12px 28px; }

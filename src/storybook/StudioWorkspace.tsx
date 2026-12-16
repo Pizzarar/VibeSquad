@@ -1,39 +1,45 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { ProjectTabs } from "../ProjectTabs";
 import { studioCall } from "./studioApi";
+import {
+  dialogueRootsFor,
+  EMPTY_STUDIO_GRAPH_FILTERS,
+  studioDeepLink,
+  studioFilterOptions,
+  studioGraphAllowed,
+  studioNodeMatchesFilters,
+  type StudioGraphFilters,
+  type StudioLedgerHighlight,
+} from "./studioGraphModel";
+import type { StudioGraphScene } from "./StudioGraph";
+import type { StudioCard, StudioEdge, StudioFinding, StudioIndex, StudioNode } from "./studioTypes";
 import "./studio.css";
 
-type Location = { file: string; pointer: string };
-type Subject = { kind: string; id: string };
-type Node = Subject & { parent: string | null; data: Record<string, unknown>; location: Location; deleted: boolean };
-type Edge = { source: Subject; target: Subject | null; ref: string; relation: string; status: string };
-type Finding = {
-  id: string; rule: string; severity: string; message: string; subject: Subject;
-  location: Location | null; dismissed: { reason: string } | null;
-};
-type Index = {
-  seq: string; truncated: boolean; initialized: boolean; findings: Finding[];
-  index: { symbols: Record<string, Node>; flags: Record<string, Node>; errors: { message: string }[] };
-};
-type Update = Index | { seq: string; changed: false };
-type Card = { node: Node; inbound: Edge[]; outbound: Edge[] };
+const LazyStudioGraph = lazy(() => import("./StudioGraph"));
+type Update = StudioIndex | { seq: string; changed: false };
 type Props = {
-  projectId: string; name: string; onClose: () => void; needsYou?: number; onNeedsYou?: () => void;
+  projectId: string;
+  name: string;
+  onClose: () => void;
+  needsYou?: number;
+  onNeedsYou?: () => void;
+  /** B7 flag-ledger rows pass their set/read subjects here without triggering layout. */
+  graphHighlight?: StudioLedgerHighlight | null;
 };
 
 const label = (key: string) => key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/-/g, " ").replace(/^./, c => c.toUpperCase());
-const titleOf = (node: Node) => String(node.data.title || node.data.name || node.id.split("#").at(-1));
+const titleOf = (node: StudioNode) => String(node.data.title || node.data.name || node.data.text || node.id.split("#").at(-1));
 const messageOf = (error: unknown) => error instanceof Error ? error.message : "Request failed.";
 const isChildOf = (id: string, parent: string) => id.startsWith(parent + "#");
-const rank = (node: Node) => node.kind === "quest" ? 0 : node.kind === "dialogue" ? 1 : 2;
-const category = (node: Node) =>
+const rank = (node: StudioNode) => node.kind === "quest" ? 0 : node.kind === "dialogue" ? 1 : 2;
+const category = (node: StudioNode) =>
   node.kind === "quest" ? String(node.data.act || "Quests") :
   node.kind === "dialogue" ? "Dialogues" : node.kind === "flag" ? "Flags" : "Entities";
 
 type OutlineEntry = { id: string; title: string; search: string; children: { id: string; title: string }[] };
-function buildOutline(items: Record<string, Node>, flags: Record<string, Node>) {
+function buildOutline(items: Record<string, StudioNode>, flags: Record<string, StudioNode>) {
   const groups = new Map<string, OutlineEntry[]>();
-  const children = new Map<string, Node[]>();
+  const children = new Map<string, StudioNode[]>();
   for (const node of Object.values(items)) {
     if (!node.parent || node.deleted) continue;
     if (!children.has(node.parent)) children.set(node.parent, []);
@@ -61,13 +67,17 @@ function buildOutline(items: Record<string, Node>, flags: Record<string, Node>) 
   return groups;
 }
 
-export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeedsYou }: Props) {
-  const [index, setIndex] = useState<Index | null>(null);
+export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeedsYou, graphHighlight }: Props) {
+  const [index, setIndex] = useState<StudioIndex | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [indexError, setIndexError] = useState("");
   const [selected, setSelected] = useState("");
   const [search, setSearch] = useState("");
   const [brokenOnly, setBrokenOnly] = useState(false);
+  const [facets, setFacets] = useState({ act: "", faction: "", area: "", speaker: "" });
+  const [scene, setScene] = useState<StudioGraphScene>({ kind: "quests" });
+  const [graphEnabled, setGraphEnabled] = useState(() => typeof window !== "undefined" &&
+    studioGraphAllowed(window.innerWidth, window.navigator.userAgent));
   const [drawer, setDrawer] = useState(false);
   const [scope, setScope] = useState("project");
   const [busy, setBusy] = useState(false);
@@ -75,6 +85,7 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
   const [dismissId, setDismissId] = useState("");
   const [reason, setReason] = useState("");
   const cardHeading = useRef<HTMLHeadingElement>(null);
+  const handledDeepLink = useRef("");
 
   useEffect(() => {
     const controller = new AbortController();
@@ -98,6 +109,18 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
   }, [projectId, refresh]);
 
   useEffect(() => {
+    const media = window.matchMedia("(min-width: 601px)");
+    const update = () => setGraphEnabled(studioGraphAllowed(window.innerWidth, window.navigator.userAgent));
+    update();
+    media.addEventListener("change", update);
+    window.addEventListener("resize", update);
+    return () => {
+      media.removeEventListener("change", update);
+      window.removeEventListener("resize", update);
+    };
+  }, []);
+
+  useEffect(() => {
     function back(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
         (event.target instanceof HTMLElement && (event.target.isContentEditable || event.target.matches("input, textarea, select"))) ||
@@ -113,22 +136,78 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
   const groups = useMemo(() => index ? buildOutline(index.index.symbols, index.index.flags) : new Map<string, OutlineEntry[]>(), [index]);
   const first = groups.values().next().value?.[0]?.id ?? "";
   const activeId = selected || first;
-  const findings = (index?.findings ?? []).filter(finding => !finding.dismissed);
+  const findings = useMemo<StudioFinding[]>(() => (index?.findings ?? []).filter(finding => !finding.dismissed), [index]);
+  const graphFilters = useMemo<StudioGraphFilters>(() => ({
+    ...EMPTY_STUDIO_GRAPH_FILTERS, query: search, brokenOnly, ...facets,
+  }), [search, brokenOnly, facets]);
+  const filterOptions = useMemo(() => index ? {
+    act: studioFilterOptions(index.index, "act"),
+    faction: studioFilterOptions(index.index, "faction"),
+    area: studioFilterOptions(index.index, "area"),
+    speaker: studioFilterOptions(index.index, "speaker"),
+  } : { act: [], faction: [], area: [], speaker: [] }, [index]);
   const scoped = scope === "selection" && activeId
     ? findings.filter(finding => finding.subject.id === activeId || isChildOf(finding.subject.id, activeId))
     : findings;
-  const broken = new Set(findings.map(finding => finding.subject.id.split("#")[0]));
   const query = search.trim().toLowerCase();
   const visibleGroups = [...groups].map(([group, entries]) => ({
-    group, entries: entries.filter(entry => entry.search.includes(query) && (!brokenOnly || broken.has(entry.id))),
+    group, entries: entries.filter(entry => {
+      if (!entry.search.includes(query)) return false;
+      const node = index?.index.symbols[entry.id] ?? index?.index.flags[entry.id];
+      return !node || studioNodeMatchesFilters(node, { ...graphFilters, query: "" }, findings);
+    }),
   })).filter(({ entries }) => entries.length);
-  const canOpen = (id: string) => Boolean(index && !index.truncated &&
+  const canOpen = useCallback((id: string) => Boolean(index && !index.truncated &&
     (Object.hasOwn(index.index.symbols, id) || Object.hasOwn(index.index.flags, id) ||
-      (id.includes("#") && index.index.symbols[id.split("#")[0]]?.kind === "quest")));
-  const select = (id: string, focus = true) => {
+      (id.includes("#") && index.index.symbols[id.split("#")[0]]?.kind === "quest"))), [index]);
+  const select = useCallback((id: string, focus = true) => {
     setSelected(id);
+    if (typeof window !== "undefined") {
+      window.history.replaceState(window.history.state, "", studioDeepLink(window.location.href, projectId, id));
+    }
     if (focus) cardHeading.current?.focus();
-  };
+  }, [projectId]);
+  const selectFromGraph = useCallback((id: string) => select(id, false), [select]);
+  const openFindings = useCallback((id: string) => {
+    select(id, false);
+    setScope("selection");
+    setDrawer(true);
+  }, [select]);
+  const openDialogue = useCallback((id: string) => {
+    if (!index) return;
+    const roots = dialogueRootsFor(index.index, id);
+    if (!roots.length) return;
+    const backId = scene.kind === "dialogue" ? scene.backId : id.startsWith("quest.") ? id : first;
+    setScene({ kind: "dialogue", roots, backId });
+    const root = roots[0];
+    const start = index.index.symbols[root]?.data.start;
+    const startId = typeof start === "string" ? `${root}#${start}` : root;
+    select(canOpen(startId) ? startId : root, false);
+  }, [index, scene, first, select, canOpen]);
+  const backToQuests = useCallback(() => {
+    if (scene.kind !== "dialogue") return;
+    const backId = scene.backId;
+    setScene({ kind: "quests" });
+    select(backId, false);
+  }, [scene, select]);
+
+  useEffect(() => {
+    handledDeepLink.current = "";
+    setSelected("");
+    setScene({ kind: "quests" });
+  }, [projectId]);
+  useEffect(() => {
+    if (!index) return;
+    const id = new URLSearchParams(window.location.search).get("node") ?? "";
+    const marker = `${projectId}:${id}`;
+    if (!id || handledDeepLink.current === marker) return;
+    handledDeepLink.current = marker;
+    if (!canOpen(id)) return;
+    setSelected(id);
+    const roots = dialogueRootsFor(index.index, id);
+    if (id.startsWith("dlg.") && roots.length) setScene({ kind: "dialogue", roots, backId: first });
+  }, [index, projectId, first, canOpen]);
+
   const reload = () => {
     setIndexError("");
     setRefresh(value => value + 1);
@@ -182,26 +261,57 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
             {!dismissId && writeError && <p role="alert" className="sb-err">{writeError}</p>}
           </section>}
         {index && (index.initialized || index.truncated) &&
-          <div className="studio-columns">
+          <div className={`studio-columns${graphEnabled && !index.truncated ? " has-graph" : ""}`}>
             <aside className="studio-panel studio-outline" aria-labelledby="studio-outline-title">
               <h3 id="studio-outline-title">Outline</h3>
-              <input type="search" aria-label="Search outline" placeholder="Search outline" value={search} onChange={event => setSearch(event.target.value)} />
-              <label className="studio-check"><input type="checkbox" checked={brokenOnly} onChange={event => setBrokenOnly(event.target.checked)} /> With findings</label>
+              <input type="search" aria-label="Search outline" placeholder="Search outline and graph" value={search} onChange={event => setSearch(event.target.value)} />
+              <label className="studio-check"><input type="checkbox" checked={brokenOnly} onChange={event => setBrokenOnly(event.target.checked)} /> Broken only</label>
+              <div className="studio-filter-grid">
+                {(["act", "faction", "area", "speaker"] as const).map(key => <label key={key}>
+                  <span>{label(key)}</span>
+                  <select aria-label={`Filter by ${label(key)}`} value={facets[key]} onChange={event =>
+                    setFacets(current => ({ ...current, [key]: event.target.value }))}>
+                    <option value="">All</option>
+                    {filterOptions[key].map(value => <option key={value} value={value}>{value}</option>)}
+                  </select>
+                </label>)}
+              </div>
               <div className="studio-outline-list">
                 {!groups.size && <p>{index.truncated ? "Outline unavailable." : "No story content yet. Add a quest or dialogue with vs story new."}</p>}
                 {visibleGroups.map(({ group, entries }) =>
                   <section key={group}><h4>{group}</h4><ul>{entries.map(entry =>
                     <li key={entry.id}>
-                      <button className="studio-outline-button" aria-current={activeId === entry.id || undefined} onClick={() => select(entry.id)}>{entry.title}</button>
+                      <button className="studio-outline-button" aria-current={activeId === entry.id || undefined}
+                        onClick={() => select(entry.id)} onDoubleClick={() => openDialogue(entry.id)} onKeyDown={event => {
+                          if (event.shiftKey && event.key === "Enter") { event.preventDefault(); openDialogue(entry.id); }
+                        }}>{entry.title}</button>
                       {entry.children.length > 0 && (activeId === entry.id || isChildOf(activeId, entry.id) || search.trim()) &&
                         <ul>{entry.children.map(child => <li key={child.id}>
-                          <button className="studio-outline-button" aria-current={activeId === child.id || undefined} onClick={() => select(child.id)}>{child.title}</button>
+                          <button className="studio-outline-button" aria-current={activeId === child.id || undefined}
+                            onClick={() => select(child.id)} onDoubleClick={() => openDialogue(child.id)} onKeyDown={event => {
+                              if (event.shiftKey && event.key === "Enter") { event.preventDefault(); openDialogue(child.id); }
+                            }}>{child.title}</button>
                         </li>)}</ul>}
                     </li>)}</ul></section>,
                 )}
                 {groups.size > 0 && !visibleGroups.length && <p>No matching items.</p>}
               </div>
             </aside>
+            {graphEnabled && !index.truncated && <Suspense fallback={<section className="studio-panel studio-graph-panel" role="status">Loading graph…</section>}>
+              <LazyStudioGraph
+                index={index.index}
+                findings={findings}
+                scene={scene}
+                filters={graphFilters}
+                selectedId={activeId}
+                highlight={graphHighlight}
+                canOpen={canOpen}
+                onSelect={selectFromGraph}
+                onDrill={openDialogue}
+                onBadge={openFindings}
+                onBack={backToQuests}
+              />
+            </Suspense>}
             <section className="studio-panel studio-card" aria-labelledby="studio-card-title">
               <h3 id="studio-card-title" tabIndex={-1} ref={cardHeading}>Story card</h3>
               {activeId && !index.truncated
@@ -220,7 +330,7 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
               </select></label>
               {!scoped.length && <p>No open findings.</p>}
               <ul>{scoped.map(finding =>
-                <li className={`studio-finding sb-sev-${finding.severity}`} key={finding.id}>
+                <li className={`studio-finding sb-sev-${finding.severity}`} key={finding.id} data-finding-subject={finding.subject.id}>
                   <strong>{label(finding.severity)} · {finding.rule}</strong>
                   <p>{finding.message}</p>
                   {finding.location && <small className="sb-mono">{finding.location.file}{finding.location.pointer && "#" + finding.location.pointer}</small>}
@@ -249,10 +359,12 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
 function StudioCard({ projectId, id, seq, canOpen, onSelect }: {
   projectId: string; id: string; seq: string; canOpen: (id: string) => boolean; onSelect: (id: string) => void;
 }) {
-  const [result, setResult] = useState<{ id: string; card?: Card; error?: string } | null>(null);
+  const [result, setResult] = useState<{ id: string; card?: StudioCard; error?: string } | null>(null);
+  const [copyStatus, setCopyStatus] = useState("");
+  useEffect(() => setCopyStatus(""), [id]);
   useEffect(() => {
     const controller = new AbortController();
-    studioCall<Card>(projectId, "node?" + new URLSearchParams({ id }), { signal: controller.signal })
+    studioCall<StudioCard>(projectId, "node?" + new URLSearchParams({ id }), { signal: controller.signal })
       .then(card => { if (!controller.signal.aborted) setResult({ id, card }); })
       .catch(error => { if (!controller.signal.aborted) setResult({ id, error: messageOf(error) }); });
     return () => controller.abort();
@@ -261,11 +373,25 @@ function StudioCard({ projectId, id, seq, canOpen, onSelect }: {
   if (result?.id !== id) return <p role="status">Loading card…</p>;
   if (!result.card) return <p className="sb-err" role="alert">{result.error}</p>;
   const { node, inbound, outbound } = result.card;
+  const deepLink = studioDeepLink(window.location.href, projectId, node.id);
   const fields = Object.entries(node.data).filter(([key]) =>
     !["id", "title", "name", "text", "schemaVersion", "nodes", "steps", "deleted"].includes(key));
   return <>
     <h4 className="studio-card-title">{titleOf(node)}</h4>
     <p className="sb-mono">{node.id} · {label(node.kind)}{node.deleted && " · Deleted"}</p>
+    <div className="studio-actions">
+      <a className="sb-btn studio-deep-link" data-testid="studio-deep-link" href={deepLink}>Deep link</a>
+      <button className="sb-btn" type="button" onClick={async () => {
+        try {
+          if (!navigator.clipboard) throw new Error("Clipboard unavailable");
+          await navigator.clipboard.writeText(deepLink);
+          setCopyStatus("Copied");
+        } catch {
+          setCopyStatus("Copy unavailable — use the link");
+        }
+      }}>Copy deep link</button>
+      {copyStatus && <span className="studio-copy-status" role="status">{copyStatus}</span>}
+    </div>
     {typeof node.data.text === "string" && <blockquote className="sb-quote">{node.data.text}</blockquote>}
     {fields.length > 0 && <dl className="studio-fields">{fields.map(([key, value]) =>
       <div key={key}><dt>{label(key)}</dt><dd><FieldValue value={value} /></dd></div>,
@@ -285,7 +411,7 @@ function FieldValue({ value }: { value: unknown }) {
 }
 
 function References({ title, edges, inbound, canOpen, onSelect }: {
-  title: string; edges: Edge[]; inbound?: boolean; canOpen: (id: string) => boolean; onSelect: (id: string) => void;
+  title: string; edges: StudioEdge[]; inbound?: boolean; canOpen: (id: string) => boolean; onSelect: (id: string) => void;
 }) {
   if (!edges.length) return null;
   return <section className="studio-refs"><h4>{title}</h4><ul>{edges.map((edge, i) => {

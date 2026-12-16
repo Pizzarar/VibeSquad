@@ -290,14 +290,16 @@ export const takeDarkroomReplace = () => false;`,
 
   writeFileSync(join(dir, "studio.mjs"), `export const TEAMS = [{ id: "studio", studioEnabled: true }];
 export const useTeams = () => 0;
-export const StudioWorkspace = () => null;`);
+export const StudioWorkspace = () => null;
+export const storybookProjectFromSearch = (search) => new URLSearchParams(search).get("sb") || null;
+export const storybookUrlWithProject = () => "/";`);
 
   const sbCode = transformSync("StorybookView.tsx", readFileSync(new URL("../src/StorybookView.tsx", import.meta.url), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/^/, `import React from "./react.mjs";\n`)
     .replace(/import "\.\/storybook\.css";\n?/, "")
     .replace(/from "\.\/darkroomNavigation"/g, `from "./darkroomNavigation.mjs"`)
     .replace(/from "react"/g, `from "./react.mjs"`)
-    .replace(/from "\.\/(teams|storybook\/StudioWorkspace)"/g, `from "./studio.mjs"`)
+    .replace(/from "\.\/(teams|storybook\/StudioWorkspace|storybook\/studioGraphModel)"/g, `from "./studio.mjs"`)
     .replace(/from "(react-dom|\.\/MermaidView|\.\/pinMenuPlace|\.\/storybookLogic|\.\/ProjectTabs|\.\/StorybookHome|\.\/StorybookText|\.\/storybookReview|\.\/StorybookItems|\.\/StorybookGlossary|\.\/StorybookArc|\.\/StorybookSheet|\.\/StorybookMarks|\.\/storybookMarksLogic|\.\/storybookProgressLogic|\.\/storybookSuggestionsLogic|\.\/StorybookGuide|\.\/storybookGuideLogic)"/g, `from "./stub.mjs"`);
   writeFileSync(join(dir, "StorybookView.mjs"), sbCode);
 

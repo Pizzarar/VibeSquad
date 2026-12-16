@@ -57,3 +57,8 @@ Attribution format used across plans, commits, `CREDITS.md`, and release notes:
 
 - **Ajv 8.20.0** by `Evgeny Poberezkin` and contributors (MIT) — Storybook Studio JSON Schema validation for the server, CLI, and fixture tests.
 - **yaml 2.9.1** by `eemeli` (ISC) — Storybook Studio YAML parsing for the server and CLI.
+- **React Flow 13.1.0** by `xyflow` (MIT) — lazy desktop Studio graph navigation.
+- **Dagre 3.1.5** by `Chris Pettitt` (MIT) — stable Studio graph layout.
+
+Implemented Studio graph navigation — Thanks to React Flow by xyflow
+Implemented Studio graph layout — Thanks to Dagre by Chris Pettitt
