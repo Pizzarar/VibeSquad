@@ -10,6 +10,7 @@ import * as lore from "./lore.mjs";
 import * as length from "./length.mjs";
 import * as items from "./items.mjs";
 import * as terms from "./terms.mjs";
+import * as narrative from "./narrative.mjs";
 
 export const CHECK_MODULES = [structural, text, lore, length, items, terms];
 
@@ -26,6 +27,7 @@ function cmp(a, b) {
 
 /** Run every registered check. Never throws for a check's failure: that becomes one warn finding. Deterministic order. */
 export async function runChecks(snapshot, adapter, { reader = null, modules = CHECK_MODULES } = {}) {
+  if (adapter.id === "studio") return sortAudit(narrative.run(snapshot));
   const registry = makeRegistry(snapshot.entities);
   const ctx = { snapshot, registry, adapter, hooks: adapter.hooks, reader };
   const out = [];
@@ -53,6 +55,7 @@ export async function runChecks(snapshot, adapter, { reader = null, modules = CH
  */
 export async function runAudit(snapshot, adapter, { reader = null, findings = null, modules = CHECK_MODULES } = {}) {
   const found = findings ?? await runChecks(snapshot, adapter, { reader, modules });
+  if (adapter.id === "studio") return found;
   const out = [];
   for (const f of found) out.push(auditFromFinding(f, { project: snapshot.project, lane: STORYBOOK_LANE }));
   out.push(...coverageFindings(snapshot, { lane: STORYBOOK_LANE }));
