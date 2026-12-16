@@ -57,6 +57,10 @@ export function roleRungs(pool, tier, role, rung, {
   return eligible;
 }
 
+export function isTemporaryExclusion(reason) {
+  return reason === "reserved" || reason === "canary-in-flight";
+}
+
 export function spillRefusal(role, exclusions, reason = "all-capped") {
   return Object.assign(new Error(`No eligible pool for ${role}: ${JSON.stringify(exclusions)}`),
     { spawnRefused: true, code: "NO_ELIGIBLE_POOL", reason, role, exclusions });

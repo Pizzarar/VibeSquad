@@ -1,5 +1,5 @@
 import { createDispatchSlots } from "../dispatch-slots.mjs";
-import { spillRefusal } from "../headroom-spill.mjs";
+import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
 import { coordinatorProfileAlias, defaultClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
 // VibeSquad agent duties: the hook closure the VS server hosts for runner agents (server/backend/runner-hooks.mjs).
 //
@@ -58,7 +58,7 @@ import { availableSpawnModel, effectiveModelMode, effectiveProviderMode, QUOTA_F
 import { ROUTE_WHY_KEY, shownSpawnReason } from "../spawn-reason.mjs";
 import { liveQuotaUsage } from "../limits-read.mjs";
 import { legacyReviewMidRung, lookupRole, sharedPoolAllows } from "../role-route.mjs";
-import { loadTierLadder, normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA, routeProviderFamily } from "../stakes-ladder.mjs";
+import { loadTierLadder, normalizeStakes, resolveStakesRoute, reviewModelRequiresTierA } from "../stakes-ladder.mjs";
 import { GEMINI_CHEAP_MODEL, migrateModelId, migrateProviderModelId } from "../model-ids.mjs";
 import { WF_LABEL, deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../wf-label.mjs";
 import {
@@ -108,7 +108,7 @@ import {
   formatInvalidWriterRefusal,
   invalidWriterTokens,
   invalidWriterTokensOf,
-  splitDisabledWaits,
+  splitReviewWaits,
   parseWriterFamilies,
   resolveWriterFamilies,
   REVIEW_RANGE_LABEL_KEYS,
@@ -2722,7 +2722,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const team = labels.team || ctx.request.env?.VS_TEAM;
             const lane = labels.lane || ctx.request.env?.VS_LANE;
             const key = JSON.stringify([team, lane, failure.role]);
-            const temporary = Object.values(failure.exclusions).some(v => v === "canary-in-flight" || v === "reserved");
+            const temporary = Object.values(failure.exclusions).some(isTemporaryExclusion);
             if (team && lane && !temporary) {
               try {
                 await slots.noticeOnce(key, () => appendLog(team, {
@@ -2999,6 +2999,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // Claude reads the top-level writer fields (resolveWriterFamilies: equal to lines.claude), as before.
         const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider]) : [];
         const crossDisabled = reviewWriter ? disabledReviewRoutes(stakesRaw) : new Set<string>();
+        // Only quota waits have binding windows. Never look up a reset for a dispatch reservation.
+        const reviewCapInfo = (waitingOn: string[]) => {
+          const capMap = readCappedProviderMap();
+          const resets: Record<string, string> = {};
+          const details: Record<string, string> = {};
+          for (const f of waitingOn) {
+            resets[f] = familyResetIso(f, { usageList, capMap });
+            details[f] = familyCapDetail(f, { usageList, capMap });
+          }
+          return { resets, details };
+        };
+        const reviewWaitMetric = ({ waitingOn = [], reservedOn = [] }: { waitingOn?: string[], reservedOn?: string[] }) =>
+          `waiting-on=${waitingOn.join("+") || "none"}${reservedOn.length ? ` reserved-on=${reservedOn.join("+")}` : ""}`;
         const crossData = (family: string) =>
           MODEL_FAMILIES[family]?.legacyCrossReview
             ? { writerModels: reviewWriter?.writerModels ?? [], records: reviewWriter?.records ?? [], writerModelsKnown: reviewWriter?.writerModelsKnown === true }
@@ -3061,15 +3074,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (waits) {
               if (risk?.elevated) for (const family of waits.writer) logReviewerIneligible(family, "refused");
               if (waits.kind === "tierA-only") refuseTierAReviewModel(waits.pinned);
-              const capMap = readCappedProviderMap();
-              const resets: Record<string, string> = {};
-              const details: Record<string, string> = {};
-              for (const f of waits.waitingOn ?? []) {
-                resets[f] = familyResetIso(f, { usageList, capMap });
-                details[f] = familyCapDetail(f, { usageList, capMap });
-              }
-              const text = formatReviewWaits({ independent: risk?.elevated, writer: waits.writer, waitingOn: waits.waitingOn, disabledOn: waits.disabledOn ?? [], resets, pinned: waits.pinned, details, crossReason: waits.crossReason ?? "", family: waits.crossFamily || DEFAULT_REVIEW_FAMILY });
-              logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName} writer=${waits.writer.join("+")} source=${reviewWriter?.source ?? "?"} ${waits.kind === "pinned" ? `pinned=${waits.pinned}` : `waiting-on=${(waits.waitingOn ?? []).join("+") || "none"}`}`, []);
+              const text = formatReviewWaits({
+                ...waits, ...reviewCapInfo(waits.waitingOn ?? []),
+                independent: risk?.elevated, family: waits.crossFamily || DEFAULT_REVIEW_FAMILY,
+              });
+              logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName} writer=${waits.writer.join("+")} source=${reviewWriter?.source ?? "?"} ${waits.kind === "pinned" ? `pinned=${waits.pinned}` : reviewWaitMetric(waits)}`, []);
               throw Object.assign(new Error(`refused ${requestedProfileName} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
             }
             if (roleRoute?.override?.refused) {
@@ -3146,6 +3155,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         /** idea-1517 M3: an old review name whose own (non-writer) family is hard-capped with no non-writer family left. */
         let legacyReviewHardCapped = "";
+        let legacyReviewReserved = false;
         // Remember whether the caller explicitly named the profile BEFORE any failover, so a
         // fuzzy (role/title/cwd) match can never be promoted to an explicit match and silently
         // overwrite the caller's provider/model. An explicit profile owns the provider choice;
@@ -3212,6 +3222,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             legacySpill = fo.spill;
             if (fo.refusal && (!writerFams.length || ["region-blocked", "model-unavailable"].includes(fo.refusal.reason))) throw fo.refusal;
             if (writerFams.length && !fo.failedOver && fo.reason) legacyReviewHardCapped = String(fo.reason);
+            // fo.reason describes quota only. A lease can block a healthy primary with no quota reason.
+            if (writerFams.length && fo.refusal) {
+              legacyReviewReserved = isTemporaryExclusion(legacySpill?.exclusions?.[spawnFamily(matchedProfile.provider, matchedProfile.model)]);
+            }
             if (fo.failedOver && fo.profile) {
               if ("softFailover" in fo && fo.softFailover && fo.reason) softFailoverReason = fo.reason;
               matchedProfile = fo.profile;
@@ -3283,35 +3297,26 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (reqAgentId) failoverSpawns.set(reqAgentId, { profile: label, at });
             const lc = legacyCross.route.crossLine;
             log(`${MODEL_FAMILIES[lc.family]?.legacyCrossReview ? "legacy-review-claude-cross:" : `legacy-review-cross-line: family=${lc.family}`} ${requestedProfileName || "?"} -> ${label} model=${legacyCross.route.model} mode=${lc.mode}`);
-          } else if (onWriter || legacyReviewHardCapped) {
+          } else if (onWriter || legacyReviewHardCapped || legacyReviewReserved) {
             const writerRoute = new Set(reviewWriter.families.flatMap(routeFamiliesOf));
             const ownOver = isProviderOverQuota(matchedProfile.provider, usageList, QUOTA_FAILOVER_THRESHOLD, {
               stakes: stakesRaw,
               kind: kindRaw,
               role: matchedProfile.name,
             }).overQuota;
-            // Capped (not pinned) when the named profile itself is over its hard line: then every non-writer family is
-            // capped too (failover found none), and the text lists them all, the named one included.
-            const capped = Boolean(legacyReviewHardCapped) || ownOver;
-            const { waitingOn, disabledOn } = splitDisabledWaits(capped
-              ? [
-                  ...new Set([
-                    ...(onWriter ? [] : [routeProviderFamily(matchedProfile.provider)].filter(Boolean)),
-                    ...[...crossCaps, ...crossDisabled].filter((f) => !ROUTE_POOLS[f] && !writerRoute.has(f)),
-                  ]),
-                ]
-              : []);
-            const capMap = readCappedProviderMap();
-            const resets: Record<string, string> = {};
-            const details: Record<string, string> = {};
-            for (const f of waitingOn) {
-              resets[f] = familyResetIso(f, { usageList, capMap });
-              details[f] = familyCapDetail(f, { usageList, capMap });
-            }
-            const crossReason = !capped && landed ? crossWhy(landed, String(matchedProfile.model ?? "")) : "";
+            // Releasing a lease cannot make a pin on the writer's own family independent.
+            const blocked = Boolean(legacyReviewHardCapped) || ownOver || (legacyReviewReserved && !onWriter);
+            const waits = splitReviewWaits(blocked ? [
+              ...(onWriter ? [] : [spawnFamily(matchedProfile.provider, matchedProfile.model)].filter(Boolean)),
+              ...[...crossCaps, ...crossDisabled].filter((f) => !ROUTE_POOLS[f] && !writerRoute.has(f)),
+            ] : [], blocked ? legacySpill?.exclusions : {}, { disabledProviders: [...crossDisabled] });
+            const crossReason = !blocked && landed ? crossWhy(landed, String(matchedProfile.model ?? "")) : "";
             if (risk?.elevated) for (const family of reviewWriter.families) logReviewerIneligible(family, "refused");
-            const text = formatReviewWaits({ independent: risk?.elevated, writer: reviewWriter.families, waitingOn, disabledOn, resets, pinned: capped ? "" : matchedProfile.name, details, crossReason, family: landed || DEFAULT_REVIEW_FAMILY });
-            logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName || matchedProfile.name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} legacy=${matchedProfile.name} ${capped ? `waiting-on=${[...waitingOn, ...disabledOn].join("+") || "none"}` : "pinned"}`, []);
+            const text = formatReviewWaits({
+              ...waits, ...reviewCapInfo(waits.waitingOn), independent: risk?.elevated, writer: reviewWriter.families,
+              pinned: blocked ? "" : matchedProfile.name, crossReason, family: landed || DEFAULT_REVIEW_FAMILY,
+            });
+            logProfileMetric(reqLabels, cwd, `review-writer: refused ${requestedProfileName || matchedProfile.name} writer=${reviewWriter.families.join("+")} source=${reviewWriter.source} legacy=${matchedProfile.name} ${blocked ? reviewWaitMetric(waits) : "pinned"}`, []);
             throw Object.assign(new Error(`refused ${requestedProfileName || matchedProfile.name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
         }
