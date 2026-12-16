@@ -80,29 +80,45 @@ export async function sameRepoAsRuns(cwd, runs, git, { allowSwept = false } = {}
   return true;
 }
 
+/** Resolve the upstream once. A local integration can contain commits still pending upstream. */
+export async function reviewScope(cwd, tip, baseRef = "", git = defaultGit) {
+  const { upstream, bases, mergedBase } = await upstreamReview(cwd, tip, baseRef, git);
+  if (mergedBase != null) return { base: mergedBase, range: mergedBase ? [`${mergedBase}..${tip}`] : [] };
+  if (upstream) return nearestFork(cwd, tip, upstream, bases, git);
+  return reviewForkScope(cwd, tip, git);
+}
+
 /** Return the fork proved by the upstream merge, "" if unverifiable, or null if the tip is unmerged. */
 export async function postMergeReviewBase(cwd, tip, baseRef = "", git = defaultGit) {
+  return (await upstreamReview(cwd, tip, baseRef, git)).mergedBase ?? null;
+}
+
+async function upstreamReview(cwd, tip, baseRef, git) {
   for (const ref of UPSTREAM_MAINLINES) {
     const upstream = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))?.trim();
     if (!upstream) continue;
-    const common = (await git(cwd, ["merge-base", tip, upstream]))?.trim();
-    if (!common) return "";
-    if (common !== tip) return null;
-    const history = await git(cwd, ["rev-list", "--ancestry-path", "--first-parent", "--reverse", `${tip}..${upstream}`]);
-    const integration = history?.split("\n", 1)[0];
-    if (!integration) return "";
-    // The first upstream commit containing tip must have acquired it from a side parent.
-    // If its first parent already contains tip, upstream history has no separate landing boundary.
-    const fork = (await git(cwd, ["merge-base", "--all", `${integration}^1`, tip]))?.trim();
-    if (!/^[0-9a-f]{40,64}$/.test(fork ?? "") || fork === tip) return "";
-    if (baseRef) {
-      if (!REF_SAFE_RE.test(baseRef) || baseRef.includes("..")) return "";
-      const base = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]))?.trim();
-      if (!base || await git(cwd, ["merge-base", "--is-ancestor", base, fork]) === null) return "";
-    }
-    return fork;
+    const bases = await mergeBases(cwd, tip, upstream, git);
+    if (!bases) return { mergedBase: "" };
+    if (bases[0] !== tip) return { upstream, bases };
+    return { mergedBase: await historicalFork(cwd, tip, upstream, baseRef, git) };
   }
-  return null;
+  return {};
+}
+
+async function historicalFork(cwd, tip, upstream, baseRef, git) {
+  const history = await git(cwd, ["rev-list", "--ancestry-path", "--first-parent", "--reverse", `${tip}..${upstream}`]);
+  const integration = history?.split("\n", 1)[0];
+  if (!integration) return "";
+  // The first upstream commit containing tip must have acquired it from a side parent.
+  // If its first parent already contains tip, upstream history has no separate landing boundary.
+  const fork = (await git(cwd, ["merge-base", "--all", `${integration}^1`, tip]))?.trim();
+  if (!/^[0-9a-f]{40,64}$/.test(fork ?? "") || fork === tip) return "";
+  if (baseRef) {
+    if (!REF_SAFE_RE.test(baseRef) || baseRef.includes("..")) return "";
+    const base = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${baseRef}^{commit}`]))?.trim();
+    if (!base || await git(cwd, ["merge-base", "--is-ancestor", base, fork]) === null) return "";
+  }
+  return fork;
 }
 
 /**
@@ -208,9 +224,9 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
   };
   const tip = (await revParse(`refs/heads/${b}`)) || (await revParse(`refs/remotes/origin/${b}`));
   if (!tip) return null;
-  const fork = await reviewFork(cwd, tip, git);
+  const { base: fork, range: revisions } = await reviewForkScope(cwd, tip, git);
   if (!fork) return null; // no mainline to fork from (or every one already holds the tip): cannot scope, fail closed
-  const log = await git(cwd, ["log", "--first-parent", "--format=%H%x1f%at%x1f%ct%x1f%P", `--max-count=${MAX_BRANCH_COMMITS + 1}`, `${fork}..${tip}`]);
+  const log = await git(cwd, ["log", "--first-parent", "--format=%H%x1f%at%x1f%ct%x1f%P", `--max-count=${MAX_BRANCH_COMMITS + 1}`, ...revisions]);
   if (log === null) return null;
   const commits = [];
   for (const line of log.split("\n")) {
@@ -255,26 +271,38 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
 }
 
 export async function reviewFork(cwd, tip, git = defaultGit) {
-  // Fork point = the NEAREST mainline merge-base (fewest branch commits): a stale origin/main must not pull merged mainline
-  // history into the branch's commits.
-  let fork = "";
-  let forkCount = Infinity;
-  const judged = new Set(); // origin/HEAD, origin/master and master are often one sha: judge it once
-  for (const ref of MAINLINES) {
-    const main = String((await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`])) ?? "").trim();
-    if (!/^[0-9a-f]{40,64}$/.test(main) || main === tip || judged.has(main)) continue;
-    judged.add(main);
-    const mb = String((await git(cwd, ["merge-base", tip, main])) ?? "").trim();
-    // mb === tip: this mainline already holds the branch (merged, or a fast-forward); it says nothing about the fork point.
-    if (!/^[0-9a-f]{40,64}$/.test(mb) || mb === tip) continue;
-    // rn-80f82116e662 L1: a failed or odd count (null, "", "abc") is no count: Number("") = 0 would win the fork point.
-    const raw = String((await git(cwd, ["rev-list", "--count", `${mb}..${tip}`])) ?? "").trim();
-    if (!/^\d+$/.test(raw)) continue;
-    const n = Number(raw);
-    if (n < forkCount) {
-      fork = mb;
-      forkCount = n;
-    }
+  return (await reviewForkScope(cwd, tip, git)).base;
+}
+
+async function mergeBases(cwd, tip, main, git) {
+  const bases = (await git(cwd, ["merge-base", "--all", tip, main]))?.trim().split("\n");
+  return bases?.every(sha => /^[0-9a-f]{40,64}$/.test(sha)) ? bases : null;
+}
+
+async function nearestFork(cwd, tip, main, bases, git, best = { base: "", range: [], count: Infinity }) {
+  for (const base of bases) {
+    // rn-80f82116e662 L1: a failed or odd count is no count (Number("") = 0 would win).
+    const raw = (await git(cwd, ["rev-list", "--count", `${base}..${tip}`]))?.trim();
+    if (!raw || !/^\d+$/.test(raw) || Number(raw) >= best.count) continue;
+    // A single base still identifies the review stamp. In a criss-cross
+    // history exclude the mainline itself to cover every shared parent.
+    best = { base, range: bases.length > 1 ? [tip, "--not", main] : [`${base}..${tip}`], count: Number(raw) };
   }
-  return fork;
+  return best;
+}
+
+async function reviewForkScope(cwd, tip, git) {
+  // First-parent evidence can also be requested for a merged tip. Keep looking
+  // for the nearest usable fork if a mainline already contains the tip.
+  let best = { base: "", range: [], count: Infinity };
+  const judged = new Set();
+  for (const ref of MAINLINES) {
+    const main = (await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))?.trim();
+    if (!main || !/^[0-9a-f]{40,64}$/.test(main) || main === tip || judged.has(main)) continue;
+    judged.add(main);
+    const bases = await mergeBases(cwd, tip, main, git);
+    if (!bases || bases[0] === tip) continue;
+    best = await nearestFork(cwd, tip, main, bases, git, best);
+  }
+  return best;
 }

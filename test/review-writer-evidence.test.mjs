@@ -9,6 +9,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import test from "node:test";
+import { inspectReview, promiseWriters, reviewStamp, verifyReview } from "../server/review-risk.mjs";
 import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
 import {
   COMMIT_SLACK_AFTER_MS,
@@ -1002,6 +1003,63 @@ function withRepo(fn) {
     }
   };
 }
+
+test("idea-2652: criss-cross review excludes both upstream parents but requires every unit writer",
+  withRepo(async ({ repo, root }) => {
+    git(repo, ["checkout", "-q", "-b", "side"]);
+    const side = commitFile(repo, "tokens.ts", T0);
+    git(repo, ["checkout", "-q", "master"]);
+    commitFile(repo, "main.txt", T0 + MIN);
+    const main = commitFile(repo, "auth.ts", T0 + 2 * MIN);
+    git(repo, ["merge", "-q", "--no-edit", side], T0 + 3 * MIN);
+    git(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+
+    git(repo, ["checkout", "-q", "-b", UNIT, root]);
+    commitFile(repo, "unit.txt", T0 + 5 * MIN);
+    git(repo, ["merge", "-q", "--no-edit", side], T0 + 6 * MIN);
+    git(repo, ["merge", "-q", "--no-commit", main], T0 + 7 * MIN);
+    commitFile(repo, "storage.ts", T0 + 7 * MIN); // introduced only in the merge resolution
+    const tip = commitFile(repo, "tip.txt", T0 + 8 * MIN);
+    const agents = [{ ...CLAUDE, cwd: repo, createdAt: new Date(T0 + 4 * MIN).toISOString(),
+      updatedAt: new Date(T0 + 9 * MIN).toISOString() }];
+    const labels = { branch: UNIT };
+    const review = await inspectReview(repo, labels);
+    const writers = await promiseWriters(repo, labels, review, agents);
+    assert.deepEqual(writers, ["claude"]);
+    assert.equal(review.base, main);
+    assert.deepEqual(review.matches.map(m => m.path), ["storage.ts"]);
+    assert.equal(review.stakes, "tierA-invariant");
+    await verifyReview(repo, tip, { ...GEMINI, labels: reviewStamp(review, writers) }, async () => agents);
+
+    commitFile(repo, "unowned.txt", T0 + 15 * MIN);
+    const changed = await inspectReview(repo, labels);
+    await assert.rejects(promiseWriters(repo, labels, changed, agents), /Unexplained Tier A/);
+
+    // A local integration not on origin/master must not hide the unowned commit.
+    git(repo, ["branch", "-f", "master", "HEAD"]);
+    commitFile(repo, "owned.txt", T0 + 20 * MIN);
+    const later = { ...agents[0], id: "rn-later", createdAt: new Date(T0 + 19 * MIN).toISOString(),
+      updatedAt: new Date(T0 + 21 * MIN).toISOString() };
+    const local = await inspectReview(repo, labels);
+    await assert.rejects(promiseWriters(repo, labels, local, [...agents, later]), /Unexplained Tier A/);
+  }),
+);
+
+test("idea-2652: rejecting an upstream credential file in a merge resolution still raises risk",
+  withRepo(async ({ repo }) => {
+    git(repo, ["checkout", "-q", "-b", "side"]);
+    const side = commitFile(repo, "tokens.ts", T0);
+    git(repo, ["checkout", "-q", "master"]);
+    const main = commitFile(repo, "ordinary.txt", T0 + MIN);
+    git(repo, ["merge", "-q", "--no-edit", side], T0 + 2 * MIN);
+    git(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+    git(repo, ["checkout", "-q", "-b", UNIT, main]);
+    git(repo, ["merge", "-q", "--no-edit", "-s", "ours", side], T0 + 3 * MIN);
+    const review = await inspectReview(repo, { branch: UNIT });
+    assert.equal(review.stakes, "tierA-security");
+    assert.deepEqual(review.matches.map(m => m.path), ["tokens.ts"]);
+  }),
+);
 
 test(
   "loadWriterEvidence: first-parent branch commits fork..tip; back-merged mainline commits left out; merges flagged",
