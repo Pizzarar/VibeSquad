@@ -1000,28 +1000,36 @@ describe("SSH connect retry and --scratch (Block 3)", () => {
     assert.equal(attempts, 1);
   });
 
-  test("connect retries share a single --timeout budget", async () => {
+  test("connect retries share a single --timeout budget", async (t) => {
+    t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 0 });
     const lockDir = path.join(tmpRoot, "locks-retry-budget");
-    let attempts = 0;
+    const attemptStarts = [];
     const spawnFn = () => {
-      attempts++;
+      attemptStarts.push(Date.now());
       return makeFakeChild({
         code: 255,
         stderr: "ssh: connect to host winbox-ssh port 22: Connection refused\r\n",
-        delayMs: 35,
+        delayMs: 15,
       });
     };
-    const code = await runRemote(parseRemoteArgs(["winbox", "--timeout", "0.05", "--", "Write-Output hi"]), {
+    const run = runRemote(parseRemoteArgs(["winbox", "--timeout", "0.05", "--", "Write-Output hi"]), {
       spawnFn,
       env: {},
       stdout: makeWriter(),
       stderr: makeWriter(),
       configPath: HOSTS_CFG,
       lockDir,
-      retryDelaysMs: [30, 30],
+      retryDelaysMs: [15, 15],
     });
-    assert.equal(code, EXIT_TIMEOUT);
-    assert.ok(attempts <= 2, `expected shared budget to stop before 3rd attempt, got ${attempts}`);
+
+    // First failure at 15 ms, second start at 30 ms, second failure at 45 ms.
+    // Only 5 ms of the second backoff fit before the shared deadline.
+    for (const elapsed of [15, 15, 15, 5]) {
+      t.mock.timers.tick(elapsed);
+      await Promise.resolve(); // Let runRemote handle the completed attempt or backoff.
+    }
+    assert.equal(await run, EXIT_TIMEOUT);
+    assert.deepEqual(attemptStarts, [0, 30]);
   });
 
   test("--sh --scratch groups if-not-exist so cd and cmd run whether dir exists or not", () => {
