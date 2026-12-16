@@ -1,0 +1,8 @@
+schemaVersion: 1
+id: quest.collect_shells
+title: Collect Sea Glass
+steps:
+  - id: search
+    text: Search the beach.
+outcomes:
+  - id: collected
