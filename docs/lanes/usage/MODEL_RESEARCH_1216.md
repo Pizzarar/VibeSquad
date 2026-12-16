@@ -41,7 +41,7 @@ Tier A security/top and invariant/top have a qualifying sample only for Opus. Me
 | `claude-opus-5-5` | `tierA-security/top` | 33 | 18/33 | 54.5% |
 | `claude-haiku-5-5` | `mechanical/cheap` | 22 | 17/22 | 77.3% |
 
-Cells absent from a model's rows have zero matched runs. The threshold census below keeps the full one-to-one audit counts visible. Only the qualifying comparison cell contributes to a measured score.
+The strata table covers models with at least 20 matched runs. Within those models, unlisted stakes/tier cells have zero matched runs. Outside that scope, `gpt-6.3-astra` had one matched `tierA-invariant/top` run (1/1 first-try PASS, $20.034632). The threshold census below gives the full one-to-one audit counts. Only the qualifying comparison cell contributes to a measured score.
 
 | Model | Role | Scan priced | Matched priced n | First-try PASS | Matched cost USD | USD per merge | Disposition |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | --- |
