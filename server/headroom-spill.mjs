@@ -1,5 +1,4 @@
-import { priceFor } from "../runner/adapters/pricing.mjs";
-import { routingMode, automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, isRegionGated, registryRow } from "./provider-registry.mjs";
+import { ROLE_PROVIDER_CHAINS, compareRoleRank, spillCost, routingMode, automaticRung, familyOfProviderModel, routingRow, rungFit, rungModels, DEFAULT_TIER_LADDER, ROUTE_POOLS, customProviders, normalizeProviderFamily, providerSwitchIds, isRegionGated, registryRow } from "./provider-registry.mjs";
 
 // All switchable quota pools for hard caps, ladder pools for automatic routing,
 // and only runners for catalog rows. Read custom registrations on each call.
@@ -10,18 +9,7 @@ export function poolIds(extra = [], scope = "all") {
   return [...new Set([...ids, ...[...extra].map(normalizeProviderFamily).filter(Boolean)])];
 }
 
-// Compare one million agent tokens using MODEL_RESEARCH_1213B §1's mix.
-// Monthly caps convert list cost to a fraction of the shared meter. Missing
-// list prices never count as free.
-export function spillCost(row, now = Date.now(), lookup = priceFor) {
-  const price = lookup(row?.priceRef && row.priceRef !== "plan" ? row.priceRef : row?.id, now);
-  if (!price) return Infinity;
-  const date = new Date(now);
-  const band = row?.peakBands?.find(b => b.days.includes(date.getUTCDay())
-    && b.startUtcHour <= date.getUTCHours() && date.getUTCHours() < b.endUtcHour);
-  const list = 0.90 * (price.cachedRead ?? price.input) + 0.09 * price.input + 0.01 * price.output;
-  return list / (row?.goMonthlyCap ?? 1) * (band?.multiplier ?? 1);
-}
+export { spillCost } from "./provider-registry.mjs";
 
 // Resolve a pool before ranking quota. The same meter gets one reservation,
 // one margin and one spill position regardless of the number of models.
@@ -51,12 +39,25 @@ export function roleRungs(pool, tier, role, rung, {
     for (const c of eligible) c.cost = spillCost(c.row ?? { id: c.model }, now, lookup);
     eligible.sort((a, b) => Number(a.unsupported) - Number(b.unsupported)
       || Number(b.stakesFit) - Number(a.stakesFit)
-      || Number(a.late) - Number(b.late)
-      || a.cost - b.cost
-      || Number(a.wildcard) - Number(b.wildcard)
-      || Number(b.preferred) - Number(a.preferred));
+      || compareRoleRank(a, b, role));
   }
   return eligible;
+}
+
+// Re-rank the actual rungs after tier, model availability and writer
+// filtering. Explicit provider preferences and stored custom orders win.
+export function isRegistryOrder(role, providers) {
+  const defaults = ROLE_PROVIDER_CHAINS[role];
+  return Array.isArray(defaults) && defaults.length === providers?.length && defaults.every((p, i) => p === providers[i]);
+}
+
+export function rankRoleWalk(order, role, choice, now = Date.now(), lookup) {
+  const ranked = order.map(pool => {
+    const pick = choice(pool);
+    return { pool, ...pick, cost: spillCost(pick?.row ?? { id: pick?.model }, now, lookup) };
+  });
+  if (ranked.some(c => !c.row)) return order; // user-supplied ladder model
+  return ranked.sort((a, b) => compareRoleRank(a, b, role, false)).map(c => c.pool);
 }
 
 export function isTemporaryExclusion(reason) {
@@ -71,7 +72,7 @@ export function spillRefusal(role, exclusions, reason = "all-capped") {
 // Candidates are already scoped to the requested role, tier and independent
 // families. Keep chain order without pressure. On spill, a missing reading
 // gets a bounded probe after measured headroom, never a fictitious margin.
-export function rankSpill(candidates, { role, slots, modality, force = false, now = Date.now(), lookup, unknownSet, exclusions = {} } = {}) {
+export function rankSpill(candidates, { role, useScores = true, slots, modality, force = false, now = Date.now(), lookup, unknownSet, exclusions = {} } = {}) {
   const eligible = [];
   let pressure = force;
   for (const c of candidates) {
@@ -104,22 +105,22 @@ export function rankSpill(candidates, { role, slots, modality, force = false, no
   }
   // A healthy source stays first even if an unrelated tail pool is capped.
   if (pressure && (force || eligible[0]?.candidate !== candidates[0] || eligible[0]?.soft || !eligible[0]?.known)) {
-    // Compare prices only within fully priced ties. Otherwise preserve the
-    // original chain for that tie (a flat subscription has no list price).
+    // Legacy pins and stored overrides retain margin-based spill.
+    const rankedRole = useScores ? role : undefined;
+    // A flat plan with no price must not demote a legacy preference.
     const unpriced = new Set();
     for (const e of eligible) {
       e.cost = spillCost(e.row ?? { id: e.candidate.model }, now, lookup);
-      e.tie = [e.late, e.last, !!e.soft, e.margin].join("/");
-      if (!Number.isFinite(e.cost)) unpriced.add(e.tie);
+      if (!Number.isFinite(e.cost)) unpriced.add(e.margin);
+      e.lateProbe = e.late && !e.known && !e.row?.roleScores?.[rankedRole];
     }
     eligible.sort((a, b) =>
-      Number(a.late) - Number(b.late)
-      || (Number(a.last) - Number(b.last))
+      Number(a.lateProbe) - Number(b.lateProbe)
       || Number(a.soft) - Number(b.soft)
       || Number(b.known) - Number(a.known)
       || Number(a.unread) - Number(b.unread)
-      || (b.margin - a.margin)
-      || (a.known && !unpriced.has(a.tie) ? a.cost - b.cost : 0));
+      || Number(a.last) - Number(b.last)
+      || compareRoleRank(a, b, rankedRole, a.known && !unpriced.has(a.margin)));
   }
   const pick = eligible[0]?.candidate;
   return { pick, source: candidates[0]?.pool, exclusions, chosen: pick?.pool, model: pick?.model };
