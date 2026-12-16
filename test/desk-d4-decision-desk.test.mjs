@@ -58,6 +58,7 @@ stub("ui.mjs", `export const StatusDot = () => null; export const cleanTitle = (
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
 writeFileSync(join(dir, "decisionFilter.mjs"), transformSync("decisionFilter.ts", readFileSync(join(ROOT, "src", "decisionFilter.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 
+writeFileSync(join(dir, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(join(ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code);
 const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
 const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
@@ -66,6 +67,9 @@ const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc, { lang: "tsx", jsx
 writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
+  BoringDecisionDesk,
+  refreshDecisions,
+  resetDecisionStoreForTest,
   DECISION_DESK_DEFAULT_LANDING,
   DECISION_UNDO_MS,
   classifyDecisionRow,
@@ -441,4 +445,140 @@ test("D4 P2 (UX R38 m2 + m4, idea-1070): wide rail grows past 580px; stacked lay
   assert.match(tail, /\.boring-decision-desk:not\(\.is-wide\)\s+\.boring-decision-strip\.has-scroll-more\s+\.boring-decision-strip-fade\s*\{[^}]*position:\s*sticky;/, "P2b m2: bottom fade scroll cue when stacked strip overflows");
   assert.match(tail, /\.is-wide\s+\.boring-decision-strip-groups\s*\{[^}]*grid-template-columns:\s*max-content\s+max-content\s+max-content\s+max-content\s+minmax\(0,\s*1fr\)\s+auto;/, "P2b r2 m1: rail lines share one column set");
   assert.match(tail, /\.is-wide\s+\.boring-decision-strip-line\s*\{[^}]*grid-template-columns:\s*subgrid;/, "P2b r2 m1: rail lines subgrid from the shared columns");
+});
+
+test("F4 shows one oldest answer per project and six deferred answers with ages", async (t) => {
+  const now = Date.parse("2026-12-15T18:00:00Z");
+  const ask = (squad, index, kind, minutes) => ({
+    id: `${squad}-${index}`,
+    squad,
+    lane: "desk",
+    kind,
+    ask: `Owner, choose ${index} for ${squad}`,
+    ts: now - minutes * 60_000,
+  });
+  const views = ["one", "two", "three"].map((id) => squad(id, id));
+  const questions = views.flatMap(({ team }) => [
+    ask(team.id, "new", "", 10),
+    ask(team.id, "old", "answer", 30),
+    { ...ask(team.id, "middle", "", 20), lean: "  " },
+  ]);
+  const permission = ask("one", "permission", "permission", 40);
+  const chore = { ...ask("one", "chore", "", 35), lean: "Run the build" };
+  t.mock.method(globalThis, "fetch", async (url) => ({
+    ok: true,
+    json: async () => url === "/__vibesquad/decisions" ? { items: [...questions, permission, chore] } : [],
+  }));
+  t.after(() => {
+    for (const slot of hs.slots) slot?.cleanup?.();
+    hs.slots = [];
+    resetDecisionStoreForTest();
+  });
+  hs.i = 0;
+  hs.slots = [];
+  await refreshDecisions();
+  const renderFeed = () => {
+    hs.i = 0;
+    return byId(BoringDecisionDesk({ views, now }), "boring-decision-feed");
+  };
+  const feed = renderFeed();
+  const deferred = byId(feed, "boring-decision-deferred");
+  const clickSummary = (fold) => fold.props.children[0].props.onClick({ preventDefault() {} });
+  const title = walk(deferred, (n) => n.props?.id === "boring-decision-deferred-title")[0];
+  const note = walk(deferred, (n) => n.props?.id === "boring-decision-deferred-note")[0];
+  const meta = walk(feed, (n) => n.props?.className === "boring-decision-section-meta")[0];
+  assert.equal(deferred.type, "details");
+  assert.equal(deferred.props.open, false);
+  assert.equal(title.props.children.join(""), "Deferred · 6");
+  assert.equal(note.props.children.trim(), "Held back: one creative question per project, 3 projects at a time. They move up as you answer.");
+  assert.equal(meta.props.children.join(""), "Oldest first · 5 shown · 6 deferred");
+  assert.equal(deferred.props.children[1].props.className, "boring-decision-deferred-cards");
+  for (const { team } of views) {
+    const prominent = byId(feed, `boring-decision-squad-${team.id}`);
+    assert.ok(byId(prominent, `boring-decision-card-${team.id}-old`));
+    for (const [index, age] of [["new", "10m"], ["middle", "20m"]]) {
+      const id = `${team.id}-${index}`;
+      assert.equal(byId(prominent, `boring-decision-card-${id}`), null);
+      const card = byId(deferred, `boring-decision-card-${id}`);
+      assert.equal(walk(card, (n) => n.props?.className === "boring-decision-age")[0].props.children, age);
+      assert.ok(byId(card, `boring-decision-input-${id}`));
+    }
+  }
+  for (const item of [permission, chore]) {
+    assert.ok(byId(feed, `boring-decision-card-${item.id}`));
+    assert.equal(byId(deferred, `boring-decision-card-${item.id}`), null);
+  }
+
+  const foldFrom = () => byId(renderFeed(), "boring-decision-deferred");
+  clickSummary(deferred);
+  const openFold = foldFrom();
+  assert.equal(openFold.props.open, true);
+  const inputFrom = (fold) => byId(fold, "boring-decision-input-one-new");
+  inputFrom(openFold).props.onChange({ target: { value: "Use blue" } });
+  clickSummary(foldFrom());
+  assert.equal(foldFrom().props.open, true);
+  inputFrom(foldFrom()).props.onChange({ target: { value: "" } });
+  clickSummary(foldFrom());
+  assert.equal(foldFrom().props.open, false);
+
+  const anchor = "boring-decision-card-one-new";
+  assert.equal(byId(deferred, anchor).props.id, anchor);
+  const detailElement = { open: false };
+  const cardElement = {
+    closest: () => detailElement,
+    scrollIntoView: t.mock.fn(() => assert.equal(detailElement.open, true)),
+    focus: t.mock.fn(),
+  };
+  const originalDocument = globalThis.document;
+  const originalLocation = window.location;
+  globalThis.document = { getElementById: (id) => id === anchor ? cardElement : null };
+  window.location = { hash: `#${anchor}` };
+  try {
+    foldFrom();
+    assert.equal(foldFrom().props.open, true);
+    assert.equal(cardElement.scrollIntoView.mock.callCount(), 1);
+    assert.equal(cardElement.focus.mock.callCount(), 1);
+  } finally {
+    globalThis.document = originalDocument;
+    window.location = originalLocation;
+  }
+});
+
+test("F4 caps legacy answers across four projects and keeps permissions and chores prominent", async () => {
+  const { splitCreativeQuestions } = await import("../src/decisionLogic.ts");
+  const items = [
+    { squad: "four", kind: "", ts: 5 },
+    { squad: "one", kind: "answer", ts: 1 },
+    { squad: "two", ts: 2 },
+    { squad: "three", kind: "", lean: "   ", ts: 3 },
+    { squad: "ONE", kind: "", ts: 4 },
+  ];
+  const uncapped = [
+    { squad: "one", kind: "permission", ts: 6 },
+    { squad: "one", kind: "chore", ts: 7 },
+    { squad: "one", kind: "", lean: "Run the build", ts: 8 },
+    { squad: "one", kind: "offscreen", ts: 9 },
+  ];
+  assert.deepEqual(splitCreativeQuestions([...items, ...uncapped]), {
+    prominent: [items[1], items[2], items[3], ...uncapped],
+    deferred: [items[4], items[0]],
+  });
+  assert.deepEqual(splitCreativeQuestions(items.filter((item) => item.squad !== "two")).prominent, [
+    items[1], items[3], items[0],
+  ]);
+});
+
+test("Decision card IDs remain compatible with persisted pin card IDs", async () => {
+  const { decisionCardId } = await import("../src/decisionLogic.ts");
+  const { cardId } = await import("../server/pin-ideas.mjs");
+  const decision = {
+    summary: "Ask Owner",
+    decides: "Sets the  palette",
+    action: "Use BLUE",
+    alternatives: ["Try red", "Try green"],
+    riffLane: "art",
+  };
+  const text = [decision.summary, decision.decides, decision.action, ...decision.alternatives].join("\n");
+  assert.equal(decisionCardId("rn-author", decision), cardId("decision", "rn-author", "art", text));
+  assert.equal(decisionCardId("rn-successor", decision), decisionCardId("rn-author", decision));
 });

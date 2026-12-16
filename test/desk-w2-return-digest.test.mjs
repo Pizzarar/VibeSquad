@@ -118,6 +118,7 @@ test("return digest tracks project spend and allocator budget stops", async t =>
   await setStudioCaps({ project: "garden", spendingLimit: null }, opts);
 
   await setStudioCaps({ project: "studio", spendingLimit: { maxUsd: 50 } }, opts);
+  await setStudioCaps({ spendCapUsd: 100 }, opts);
   const stop = await recordWorkSpend(item.workId, { usd: 37.5 }, opts);
   assert.equal(stop.stopReason, "spend-cap");
   assert.equal(stop.state, "evidence-ready");
@@ -125,7 +126,9 @@ test("return digest tracks project spend and allocator budget stops", async t =>
   assert.equal(stopped.budgetTracked, true);
   assert.equal(stopped.budget, "Cap $50.00 · Spent $50.00");
   assert.equal(stopped.stoppedAtBudget, true);
-  assert.equal(unaffected.stoppedAtBudget, null);
+  assert.equal(unaffected.stoppedAtBudget, false);
+  const filtered = await fetch(base + "/__vibesquad/return?project=studio", { headers: ownerHeaders() });
+  assert.equal((await filtered.json()).studioBudget, "Studio spent $50.00 · Studio cap $100.00");
 });
 
 test("return digest reports a project held when its scheduler work is held", async t => {
