@@ -10,7 +10,9 @@ import { listRepoWorktrees } from "../../team-worktrees.mjs";
 
 const MAX_FILE_BYTES = 256 * 1024;
 const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
-const MAX_ENTRIES = 2048;
+const MAX_PARSED_BYTES = 10 * 1024 * 1024;
+// A minimal YAML record takes roughly 48 bytes. Bound directory work even for empty files.
+const MAX_ENTRIES = Math.floor(MAX_TOTAL_BYTES / 48);
 const MAX_PATH_BYTES = 512;
 // Sample-style Studio files use about 0.32 lexer tokens per source byte.
 const MAX_FILE_TOKENS = MAX_FILE_BYTES / 2;
@@ -25,8 +27,8 @@ const MAX_GRAPH_ITEMS = 160_000;
 const MAX_GRAPH_BYTES = 48 * 1024 * 1024;
 const MAX_CACHE_BYTES = 64 * 1024 * 1024;
 const CACHE_BATCH_BYTES = 64 * 1024;
-const MAX_SCHEMA_NODES = 128;
-const MAX_SCHEMA_LIST = 32;
+const MAX_SCHEMA_NODES = 256;
+const MAX_SCHEMA_LIST = 128;
 const PROJECT_SCHEMA_KEYWORDS = new Set([
   "type", "properties", "required", "additionalProperties", "items", "enum", "const",
   "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties",
@@ -77,7 +79,7 @@ function errorBuffer(folder) {
     push(error) {
       if (limited) return;
       const next = jsonBytes(error);
-      if (items.length === MAX_ERRORS - 2 || bytes + next > MAX_ERROR_BYTES - 4096) {
+      if (items.length === MAX_ERRORS - 3 || bytes + next > MAX_ERROR_BYTES - 4096) {
         limited = true;
         items.push(loadError("NAR010", { kind: "studio", id: folder }, { file: folder, pointer: "" },
           "Studio diagnostic limit reached; additional errors omitted"));
@@ -125,41 +127,88 @@ function fileError(errors, file, message, kind = "studio") {
   errors.push(loadError("NAR010", { kind, id: file }, { file, pointer: "" }, message));
 }
 
-async function inventory(root, folder, errors) {
+async function inventory(root, folder, errors, dismissalErrors) {
   const files = [];
-  let count = 0;
-  let limited = false;
-  async function scan(prefix) {
+  const visited = new Map();
+  const story = { count: 0, errors };
+  const dismissals = { count: 0, errors: dismissalErrors };
+
+  function inspect(name, child, scope) {
+    if (++scope.count > MAX_ENTRIES) {
+      scope.errors.markTruncated("Studio entry count exceeds " + MAX_ENTRIES);
+      return false;
+    }
+    const file = folder + "/" + name;
+    if (Buffer.byteLength(file) > MAX_PATH_BYTES) {
+      scope.errors.markTruncated("Studio path exceeds " + MAX_PATH_BYTES + " bytes");
+      fileError(scope.errors, file, "Studio path exceeds " + MAX_PATH_BYTES + " bytes");
+    } else if (child.isSymbolicLink()) {
+      fileError(scope.errors, file, "Symbolic links are not supported in Studio");
+    } else if (child.isDirectory()) {
+      return true;
+    } else {
+      files.push({ name, regular: child.isFile() });
+    }
+    return false;
+  }
+
+  function directoryError(name, error, scope) {
+    scope.errors.markTruncated("a Studio directory could not be read");
+    fileError(scope.errors, name ? folder + "/" + name : folder,
+      "Could not read Studio directory (" + (error.code ?? error.message) + ")");
+  }
+
+  async function scan(name, scope) {
+    if (scope.count > MAX_ENTRIES) return;
     try {
-      const directory = await fs.opendir(path.join(root, prefix));
+      const directory = await fs.opendir(path.join(root, name));
       for await (const child of directory) {
-        if (++count > MAX_ENTRIES) {
-          errors.markTruncated("Studio entry count exceeds " + MAX_ENTRIES);
-          limited = true;
-          break;
+        const relative = name ? name + "/" + child.name : child.name;
+        const previous = visited.get(relative);
+        if (previous === true || (previous === undefined && inspect(relative, child, scope))) {
+          await scan(relative, scope);
         }
-        const name = prefix + child.name;
-        if (Buffer.byteLength(folder + "/" + name) > MAX_PATH_BYTES) {
-          const file = folder + "/" + name;
-          errors.markTruncated("Studio path exceeds " + MAX_PATH_BYTES + " bytes");
-          fileError(errors, file, "Studio path exceeds " + MAX_PATH_BYTES + " bytes");
-        } else if (child.isSymbolicLink()) {
-          fileError(errors, folder + "/" + name, "Symbolic links are not supported in Studio");
-        } else if (child.isDirectory()) {
-          await scan(name + "/");
-          if (limited) break;
-        } else {
-          files.push({ name, regular: child.isFile() });
-        }
+        if (scope.count > MAX_ENTRIES) break;
       }
     } catch (error) {
-      if (!prefix && error.code === "ENOENT") return;
-      errors.markTruncated("a Studio directory could not be read");
-      fileError(errors, folder + (prefix ? "/" + prefix.slice(0, -1) : ""),
-        "Could not read Studio directory (" + (error.code ?? error.message) + ")");
+      if (name || error.code !== "ENOENT") directoryError(name, error, scope);
     }
   }
-  await scan("");
+
+  // Probe known paths before enumerating bulk directories. A visited directory
+  // stays eligible for the bulk walk only if we have yet to scan its contents.
+  async function prioritize(relative, scope, { scanDirectory = true } = {}) {
+    let name = "";
+    for (const part of relative.split("/")) {
+      name = name ? name + "/" + part : part;
+      if (visited.has(name)) {
+        if (!visited.get(name)) return;
+        continue;
+      }
+      let child;
+      try {
+        child = await fs.lstat(path.join(root, name));
+      } catch (error) {
+        if (error.code !== "ENOENT") directoryError(name, error, scope);
+        visited.set(name, false);
+        return;
+      }
+      const isDirectory = inspect(name, child, scope);
+      visited.set(name, isDirectory);
+      if (!isDirectory) return;
+    }
+    if (scanDirectory) {
+      await scan(relative, scope);
+      visited.set(relative, false);
+    }
+  }
+
+  await prioritize("studio.yaml", story, { scanDirectory: false });
+  await prioritize("studio.yml", story, { scanDirectory: false });
+  await prioritize("schemas/entity-types", story);
+  await prioritize("narrative/flags", story);
+  await prioritize("findings/dismissed", dismissals);
+  await scan("", story);
   return files.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
 }
 
@@ -250,7 +299,7 @@ function projectSchemaIssue(schema) {
   while (stack.length) {
     const [value, pointer] = stack.pop();
     if (++checked > MAX_SCHEMA_NODES) {
-      return { limited: true, pointer: "/schema", message: "Project schema exceeds " + MAX_SCHEMA_NODES + " schema nodes" };
+      return { pointer: "/schema", message: "Project schema exceeds " + MAX_SCHEMA_NODES + " schema nodes" };
     }
     if (Array.isArray(value)) return { pointer, message: "Project schemas require a single schema at this position" };
     if (!value || typeof value !== "object") continue;
@@ -266,7 +315,7 @@ function projectSchemaIssue(schema) {
         stack.push([child, next]);
       } else if (key === "type" || key === "enum" || key === "required") {
         if (Array.isArray(child) && (child.length > MAX_SCHEMA_LIST || child.some(isComposite))) {
-          return { limited: child.length > MAX_SCHEMA_LIST, pointer: next, message: "Project schema " + key + " must use at most " + MAX_SCHEMA_LIST + " scalar values" };
+          return { pointer: next, message: "Project schema " + key + " must use at most " + MAX_SCHEMA_LIST + " scalar values" };
         }
       } else if (key === "const" && isComposite(child)) {
         return { pointer: next, message: "Project schema const must be a scalar value" };
@@ -280,17 +329,20 @@ function isComposite(value) {
   return value !== null && typeof value === "object";
 }
 
-async function readRecords(root, folder, files, errors) {
+async function readRecords(root, folder, files, errors, dismissalErrors) {
   const kinds = await (schemaValidators ??= validators());
-  const typeAjv = new Ajv({ strict: false, ownProperties: true, addUsedSchema: false });
+  const typeAjv = new Ajv({ strict: false, ownProperties: true, addUsedSchema: false, loopEnum: 32, loopRequired: 32 });
   const types = new Map();
   const records = [];
-  const budget = { input: 0, parsed: 0, tokens: 0 };
+  const story = { input: 0, parsed: 0, tokens: 0 };
+  const dismissals = { input: 0, parsed: 0, tokens: 0 };
   // Config, types and flag declarations get the budget before bulk narrative records.
   const scheduled = files.map((file) => ({ ...file, priority: layouts.findIndex(([pattern]) => pattern.test(file.name)) }))
     .filter(({ priority }) => priority !== -1).sort((a, b) => a.priority - b.priority);
   for (const { name, regular, priority } of scheduled) {
     const kind = layouts[priority][1];
+    const budget = kind === "dismissal" ? dismissals : story;
+    const recordErrors = kind === "dismissal" ? dismissalErrors : errors;
     const file = folder + "/" + name;
     const location = { file, pointer: "" };
     let data;
@@ -298,14 +350,14 @@ async function readRecords(root, folder, files, errors) {
       if (!regular) throw new Error("expected a regular YAML file");
       const parsed = await parseYaml(await readYaml(path.join(root, name), budget), budget);
       const bytes = jsonBytes(parsed);
-      if (budget.parsed + bytes > MAX_TOTAL_BYTES) {
-        throw new LoadLimit("Parsed Studio YAML total exceeds " + MAX_TOTAL_BYTES + " bytes");
+      if (budget.parsed + bytes > MAX_PARSED_BYTES) {
+        throw new LoadLimit("Parsed Studio YAML total exceeds " + MAX_PARSED_BYTES + " bytes");
       }
       budget.parsed += bytes;
       data = parsed;
     } catch (error) {
       if (error instanceof LoadLimit || error.code) {
-        errors.markTruncated(error.code ? "could not read " + file + " (" + error.code + ")" : error.message);
+        recordErrors.markTruncated(error.code ? "could not read " + file + " (" + error.code + ")" : error.message);
       }
       errors.push(loadError("NAR010", subjectFor(kind, null, file), location,
         error.code ? "could not read YAML (" + error.code + ")" : error.message));
@@ -314,7 +366,6 @@ async function readRecords(root, folder, files, errors) {
     const subject = subjectFor(kind, data, file);
     const issue = kind === "entity-type" ? projectSchemaIssue(data?.schema) : null;
     if (issue) {
-      if (issue.limited) errors.markTruncated(issue.message);
       errors.push(loadError("NAR010", subject, { file, pointer: issue.pointer }, issue.message));
     }
     let valid = !issue && schemaErrors(kinds.get(kind), data, subject, location, errors);
@@ -368,11 +419,29 @@ async function makeGraph(records, errors) {
     return declaration;
   }
 
+  const invalidSymbols = new Map();
+  const invalidFlags = new Set();
   let batch = 0;
   for (const record of records) {
     if (++batch % 128 === 0) await yieldToIO();
-    if (!record.valid) continue;
     const { kind, id, data } = record;
+    if (!record.valid) {
+      if (kind === "flags" && typeof data?.namespace === "string" &&
+          isComposite(data.flags) && !Array.isArray(data.flags)) {
+        for (const key of Object.keys(data.flags ?? {})) {
+          if (++batch % 128 === 0) await yieldToIO();
+          // A qualified reference cannot name a flag with a dot in its key.
+          if (key.includes(".")) continue;
+          invalidFlags.add(data.namespace + "." + key);
+          invalidFlags.add(key);
+        }
+      } else if (typeof data?.id === "string" && ["entity", "quest", "dialogue"].includes(kind)) {
+        const ids = invalidSymbols.get(kind) ?? new Set();
+        ids.add(id);
+        invalidSymbols.set(kind, ids);
+      }
+      continue;
+    }
     if (kind === "flags") {
       for (const [key, flag] of entries(data.flags)) {
         if (++batch % 128 === 0) await yieldToIO();
@@ -428,14 +497,20 @@ async function makeGraph(records, errors) {
       return edgeFor(source, relation, null, ref, pointer, undefined,
         "Expected a " + entityKind + " reference, found " + JSON.stringify(target.kind));
     }
-    return edgeFor(source, relation, target, ref, pointer);
+    const invalid = expected === "dialogue-node"
+      ? !symbols.has(id.split("#")[0]) && invalidSymbols.get("dialogue")?.has(id.split("#")[0])
+      : invalidSymbols.get(expected)?.has(id);
+    return edgeFor(source, relation, target, ref, pointer, undefined,
+      invalid ? "Reference target is invalid " + JSON.stringify(ref) : undefined);
   }
 
   function* flagLinks(source, relation, values, pointer) {
     for (const [ref, value] of entries(values)) {
       const matches = bareFlags.get(ref) ?? [];
       const id = ref.includes(".") ? ref : matches.length === 1 ? matches[0] : null;
-      yield edgeFor(source, relation, flags.get(id), ref, pointer + "/" + segment(ref), value);
+      const invalid = matches.length < 2 && invalidFlags.has(ref);
+      yield edgeFor(source, relation, flags.get(id), ref, pointer + "/" + segment(ref), value,
+        invalid ? "Reference target is invalid " + JSON.stringify(ref) : undefined);
     }
   }
 
@@ -643,12 +718,17 @@ export async function loadStudioIndex({ repo, squad, studioDir = "studio",
     }
   }
   const rootBlocked = errors.items.length > 0;
-  const files = rootBlocked ? [] : await inventory(root, folder, errors);
+  let dismissalLimit;
+  const dismissalErrors = {
+    push: errors.push,
+    markTruncated(message) { dismissalLimit ??= message; },
+  };
+  const files = rootBlocked ? [] : await inventory(root, folder, errors, dismissalErrors);
   if (!rootBlocked && !files.some(({ name }) => /^studio\.ya?ml$/.test(name)) && await studioConfigMissing(root)) {
     const file = folder + "/studio.yaml";
     errors.push(loadError("NAR010", { kind: "studio", id: file }, { file, pointer: "" }, "Missing studio.yaml"));
   }
-  const records = await readRecords(root, folder, files, errors);
+  const records = await readRecords(root, folder, files, errors, dismissalErrors);
   let graph = { declarations: [], symbols: {}, flags: {}, edges: [] };
   if (!errors.truncated) {
     try {
@@ -658,7 +738,12 @@ export async function loadStudioIndex({ repo, squad, studioDir = "studio",
       errors.markTruncated(error.message);
     }
   }
-  const diagnostics = errors.truncated ? [errors.truncation(), ...errors.items] : errors.items;
+  const diagnostics = errors.truncated ? [errors.truncation(), ...errors.items] : [...errors.items];
+  if (dismissalLimit) {
+    diagnostics.push(loadError("NAR010", { kind: "studio", id: folder },
+      { file: folder + "/findings/dismissed", pointer: "" },
+      "Studio dismissals incomplete: " + dismissalLimit));
+  }
   const index = { schemaVersion: 2, squad, folder, truncated: errors.truncated, files: files.filter(({ regular }) => regular)
     .map(({ name }) => folder + "/" + name), records, ...graph, errors: diagnostics };
   await writeCache(index, home, root);
