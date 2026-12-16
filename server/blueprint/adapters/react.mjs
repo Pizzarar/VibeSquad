@@ -84,8 +84,10 @@ function defaultExportBinding(tokens, index) {
   let end = index;
   if (["memo", "forwardRef"].includes(rawAt(tokens, callee)) && rawAt(tokens, callee + 1) === "(") {
     nameIndex = callee + 2;
-    end = nameIndex + (rawAt(tokens, nameIndex + 1) === "," ? 2 : 1);
-    if (tokens[callee + 1].close !== end) return;
+    const close = tokens[callee + 1].close;
+    const afterName = nameIndex + 1;
+    if (close == null || (afterName !== close && rawAt(tokens, afterName) !== ",")) return;
+    end = close;
   }
   const name = rawAt(tokens, nameIndex);
   if (!capitalized.test(name ?? "")) return;

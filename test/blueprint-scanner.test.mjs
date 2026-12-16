@@ -95,6 +95,21 @@ test("React resolves nested JSX and object route paths and entry renders", (t) =
   assert.equal(graph.summary.duplicates, 0);
 });
 
+for (const comparator of ["areEqual", "() => true"]) {
+  test(`React recognizes a memo default export with comparator ${comparator}`, (t) => {
+    const { root, put } = fixture(t);
+    put("src/Timeline.tsx", [
+      'function DiffView() { return <button>Diff control</button>; }',
+      'function Timeline() { return <DiffView />; }',
+      'const areEqual = () => true;',
+      `export default memo(Timeline, ${comparator});`,
+    ].join("\n"));
+
+    const screens = scanBlueprint(root).nodes.filter(({ kind }) => kind === "screen");
+    assert.deepEqual(screens.map(({ label }) => label), ["Timeline"]);
+  });
+}
+
 test("Godot reads scenes, attached scripts, connections, instantiation, UID entry and autoloads", (t) => {
   const { root, put } = fixture(t);
   put("project.godot", '[application]\nrun/main_scene="uid://main"\n[autoload]\nShared="*res://main.gd"\nCopy="*res://main.gd"');
