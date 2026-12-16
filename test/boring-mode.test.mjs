@@ -809,7 +809,11 @@ test("R3.2 parity: stalled agents add to hub, lane and bugs badges, and the coll
 
 test("D2 2.1 / R2.5 BoringApp: badges sit on collapsed containers only, tinted by worst state", () => {
   reset();
-  const v = squad({ zones: { hub: { lane: { id: "hub" }, needsYou: 2 }, riffbot: zone(mem("rb")), overlord: zone(mem("ov")) }, needsYou: 5 });
+  const workers = [
+    wk("pick-one", "idle", "pick"),
+    wk("pick-two", "idle", "pick"),
+  ];
+  const v = squad({ zones: { hub: { lane: { id: "hub" }, needsYou: 2, workers }, riffbot: zone(mem("rb")), overlord: zone(mem("ov")) }, needsYou: 5 });
   let t = render(props(v));
   // B8a: the Trinity card is always open, so hub rows are visible and carry no collapsed badge; the project row carries none either.
   assert.ok(byId(t, "boring-core-overlord") && byId(t, "boring-core-riffbot") && byId(t, "boring-core-bugs"));

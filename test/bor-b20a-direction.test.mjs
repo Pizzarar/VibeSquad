@@ -151,8 +151,12 @@ for (const theme of ["dark", "light"]) {
 
             await openProject("vibesquad");
             await trigger.waitFor();
-            await chip.waitFor({ state: "detached" });
+            await chip.waitFor();
             assert.equal(await page.locator("html").getAttribute("data-theme"), theme);
+            assert.equal(await chip.getAttribute("aria-label"), expectedTitle);
+            assert.equal(await chip.getAttribute("title"), expectedTitle);
+            assert.equal(await chip.evaluate(el => el.tagName), "SPAN");
+            const overviewText = await checkChip(chip, 5);
             await checkHeader(header, topItems);
             await checkCrumb(projectCrumb);
             await checkHeader(overview.locator(".boring-overview-bar"), ".boring-overview-tabs > button, .boring-overview-actions button");
@@ -199,10 +203,12 @@ for (const theme of ["dark", "light"]) {
             const inboxText = await checkChip(chip, 5);
             await overview.getByTestId("boring-tab-overview").click();
             await openProject("efi");
+            await chip.waitFor({ state: "detached" });
             await inbox.click();
             await chip.waitFor({ state: "detached" });
             await overview.getByTestId("boring-tab-overview").click();
             await openProject("vibesquad");
+            await chip.waitFor();
             await openChat();
             const button = header.getByRole("button", { name: expectedTitle + ". Open project Overview" });
             await button.waitFor();
@@ -214,12 +220,12 @@ for (const theme of ["dark", "light"]) {
             await checkCrumb(laneCrumb);
             const chatText = await checkChip(chip, 5);
             await checkHeader(crumbs, ".boring-crumb-sep, .boring-crumb-btn, .boring-crumb-cur", ".boring-crumb-btn");
-            t.diagnostic(`${width}×${height}: chat "${chatText}", Idea Inbox "${inboxText}"`);
+            t.diagnostic(`${width}×${height}: chat "${chatText}", Overview "${overviewText}", Idea Inbox "${inboxText}"`);
             await shot(page, `${shotLabel}-chat`);
 
             await button.click();
             await trigger.waitFor();
-            await chip.waitFor({ state: "detached" });
+            assert.equal(await chip.getAttribute("aria-label"), expectedTitle);
             assert.deepEqual(writes, []);
             const directions = await page.evaluate(() => JSON.parse(localStorage.getItem("vibesquad.teams"))
               .teams.map(({ id, direction }) => [id, direction]));
@@ -228,6 +234,7 @@ for (const theme of ["dark", "light"]) {
             activeRegistry = { ...registry, teams: [{ ...project, direction: { hold: direction.hold } }, registry.teams[1]] };
             await page.reload();
             await openProject("vibesquad");
+            assert.equal(await checkChip(chip, 1), "Held");
             await inbox.click();
             await chip.waitFor();
             assert.equal(await checkChip(chip, 1), "Held");

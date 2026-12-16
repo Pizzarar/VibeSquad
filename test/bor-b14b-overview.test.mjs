@@ -165,9 +165,8 @@ test("H3: Desk cards use theme-specific busts and put state on the card ring", (
       const avatar = walk(card, n => n.type === "img")[0];
       assert.equal(avatar.props.src, `/ui/busts/${role}${theme === "light" ? "-light" : ""}.png`);
     }
-    assert.ok(byId(desk, "boring-trinity-inert-overlord"));
-    assert.ok(byId(desk, "boring-trinity-inert-riffbot"));
-    assert.equal(byId(desk, "boring-trinity-inert-bugs"), null);
+    assert.equal(walk(desk, n => n.props?.["data-testid"]?.startsWith("boring-trinity-inert")).length, 1);
+    assert.ok(byId(desk, "boring-trinity-inert"));
   }
 });
 

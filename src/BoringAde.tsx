@@ -358,7 +358,7 @@ export function boringSidebarModel(view: TeamView | undefined, now = Date.now())
   // A feature lane whose id is the project id duplicates the hub: fold its members into the Desk instead of a second row.
   const deskPins = (view ? pinsForSquad(view).pinned : []).filter((p) => !isHubPin(p) && p.lane.id === view?.team.id);
   const deskWorkers: Pin["workers"] = [];
-  for (const m of [...(zones.hub?.workers ?? []), ...deskPins.flatMap((p) => [p.lead, p.brainstorm, ...(p.workers ?? [])])]) {
+  for (const m of [...pinMembers(zones.hub), ...deskPins.flatMap(pinMembers)]) {
     if (m && !deskWorkers.some((x) => x.agent.id === m.agent.id) && m.agent.id !== zones.overlord.member?.agent.id && m.agent.id !== zones.riffbot.member?.agent.id) deskWorkers.push(m);
   }
   const core = {
@@ -403,7 +403,7 @@ export function boringSidebarModel(view: TeamView | undefined, now = Date.now())
   const deskErr = pinErr(zones.hub) || deskPins.some(pinErr) || memberErr(zones.overlord.member) || memberErr(zones.riffbot.member);
   const projectErr = deskErr || core.bugs.err || conversations.some((c) => c.err);
   // R8-6: Overlord and RiffBot render their own badges on always-visible rows, so the Desk header counts only the remaining Desk workers (header + rows == hubNeedsYou).
-  const deskWorkersNeedsYou = Math.max(0, hubNeedsYou - core.overlord.needsYou - core.riffbot.needsYou);
+  const deskWorkersNeedsYou = deskWorkers.filter(worker => isInNeedsYou(worker, now)).length;
   const deskWorkersErr = deskWorkers.some(memberErr);
   return { core, conversations, hubNeedsYou, totalNeedsYou, deskErr, projectErr, deskWorkersNeedsYou, deskWorkersErr };
 }
@@ -1156,10 +1156,10 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
       <span className="boring-conv-age">{formatTimestamp(w.agent.updatedAt, "relative")}</span>
     </button>
   );
-  /** R3.1: under Desk / a lane the tree shows only the on-screen worker row (B7a); all other workers, alerting ones included, fold into "▸ N running · M idle", which opens the right panel's Workers tab. */
+  /** R3.1: show on-screen and Needs-you workers, then fold the remaining workers into the Workers tab. */
   const workerList = (v: TeamView, pin: Pin, laneId: string, workers: Pin["workers"], listId: string, foldId: string, onScreen: boolean, open: () => void, testPrefix?: string) => {
     // A worker open in either split pane counts as on screen (R3.1), not only the selected one.
-    const inPane = (id: string) => panes.split && (id === panes.leftActiveId || id === panes.rightActiveId);
+    const inPane = (id: string) => mode === "chat" && panes.split && (id === panes.leftActiveId || id === panes.rightActiveId);
     // R3.1: every worker Needs-you counts (permission, pick, error, stalled) gets its own row, so own rows == the lane badge.
     const shown = workers.filter((w) => isOn(v, "worker:" + w.agent.id) || inPane(w.agent.id) || isInNeedsYou(w, now));
     const rest = workers.filter((w) => !shown.includes(w));
@@ -1513,7 +1513,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         <header className="boring-topbar" data-testid="boring-topbar" data-home={homeView || undefined}>
           <div className="boring-topbar-lead">
             {view && mode !== "decisions" && mode !== "usage" && mode !== "return" && mode !== "home" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
-            {view && (mode === "chat" || (mode === "project" && overviewTab !== "overview")) && (
+            {view && (mode === "chat" || mode === "project") && (
               <DirectionChip project={view.team.name} direction={view.team.direction} onOpenOverview={mode === "chat" ? () => {
                 setOverviewTab("overview");
                 openProject(view.team.id);
@@ -1627,6 +1627,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
                     <h2 id="boring-project-desk-heading">Desk</h2>
                     <ContextChip key={view.team.id} teamId={view.team.id} />
                   </div>
+                  <div className="boring-project-thinking" data-testid="boring-trinity-inert"><ThinkingSpacePill /></div>
                   <div className="boring-project-trinity-grid">
                     {(["overlord", "riffbot"] as const).map(role => {
                       const card = core[role];
@@ -1636,12 +1637,14 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
                           {deskTile(view, `boring-project-core-${role}`, role === "overlord" ? "desk:lead" : "desk:brainstorm",
                             role, card.label, card.short, card.status, card.needsYou, card.err, card.age,
                             () => pickCore(slot, card.agentId))}
-                          <div data-testid={`boring-trinity-inert-${role}`}><ThinkingSpacePill /></div>
-                          {ownerCanEdit && view.team.id !== UNASSIGNED.id && (
-                            <button type="button" className="boring-project-apply"
-                              onClick={() => applyFromConversation(view.team.id, hubPin?.lane.id ?? view.team.id, card.short, card.agentId,
-                                [{ id: hubPin?.lane.id ?? view.team.id, name: "Desk" }, ...conversations.map(lane => ({ id: lane.laneId, name: lane.name }))])}>
-                              Apply to Promise
+                          {card.agentId && card.status !== "none" && ownerCanEdit && view.team.id !== UNASSIGNED.id && (
+                            <button type="button" className="boring-project-apply" aria-haspopup="menu" aria-label={`${card.short} actions`}
+                              onClick={event => openContextMenu(event, [{
+                                label: "Apply to Promise",
+                                run: () => applyFromConversation(view.team.id, hubPin?.lane.id ?? view.team.id, card.short, card.agentId,
+                                  [{ id: hubPin?.lane.id ?? view.team.id, name: "Desk" }, ...conversations.map(lane => ({ id: lane.laneId, name: lane.name }))]),
+                              }])}>
+                              ⋯
                             </button>
                           )}
                         </div>
@@ -1654,12 +1657,16 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
                     </div>
                   </div>
                   {hubPin && core.deskWorkers.length > 0 && (
-                    <details className="boring-project-desk-workers">
-                      <summary>Desk workers {badge(model.deskWorkersNeedsYou, model.deskWorkersErr)}</summary>
+                    <div className="boring-project-desk-workers" role="group" aria-label="Desk workers">
+                      {model.deskWorkersNeedsYou > 0 && (
+                        <div className="boring-project-desk-attention" data-testid="boring-project-desk-attention">
+                          Needs you {badge(model.deskWorkersNeedsYou, model.deskWorkersErr)}
+                        </div>
+                      )}
                       {workerList(view, hubPin, "_desk", core.deskWorkers,
                         "boring-project-desk-workers", "boring-project-desk-workers-fold", false,
                         () => pickCore("_overlord", core.overlord.agentId), "boring-project-worker")}
-                    </details>
+                    </div>
                   )}
                 </section>
                 <section className="boring-project-lane-strip" aria-labelledby="boring-project-lanes-heading" data-testid="boring-lane-strip">
@@ -1682,6 +1689,21 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
                             {crunchMark(view, laneId, `ov-${laneId}`, pin.lane)}
                             {lane.needsYou > 0 && <span className="badge boring-badge">Needs you · {lane.needsYou}</span>}
                           </button>
+                          <div className="boring-project-lane-roles">
+                            {(["lead", "brainstorm"] as const).map(role => {
+                              const member = pin[role];
+                              const status = isLive(member) ? member.agent.status : "none";
+                              const tone = member?.attention?.tone;
+                              return (
+                                <button key={role} type="button" className="boring-lane-cell" data-testid={`boring-project-${role}-${laneId}`}
+                                  onClick={() => pickRoleIn(view, pin, laneId, role)}>
+                                  <span className={`boring-dot ${glyphCls(status, tone)}`} />
+                                  <span>{role === "lead" ? "Lead" : "Brainstorm"}</span>
+                                  <span className="boring-lane-stat">{status === "none" ? "No agent" : status}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
                           {canApply && (
                             <button type="button" className="boring-project-apply" aria-haspopup="menu"
                               aria-label={`${lane.name} project lane actions`}
@@ -1689,21 +1711,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
                               ⋯
                             </button>
                           )}
-                        </div>
-                        <div className="boring-project-lane-roles">
-                          {(["lead", "brainstorm"] as const).map(role => {
-                            const member = pin[role];
-                            const status = isLive(member) ? member.agent.status : "none";
-                            const tone = member?.attention?.tone;
-                            return (
-                              <button key={role} type="button" className="boring-lane-cell" data-testid={`boring-project-${role}-${laneId}`}
-                                onClick={() => pickRoleIn(view, pin, laneId, role)}>
-                                <span className={`boring-dot ${glyphCls(status, tone)}`} />
-                                <span>{role === "lead" ? "Lead" : "Brainstorm"}</span>
-                                <span className="boring-lane-stat">{status === "none" ? "No agent" : status}</span>
-                              </button>
-                            );
-                          })}
                         </div>
                         {pin.workers.length > 0 && workerList(view, pin, laneId, pin.workers,
                           `boring-project-workers-${laneId}`, `boring-project-workers-fold-${laneId}`, false, open, "boring-project-worker")}

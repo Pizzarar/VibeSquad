@@ -45,13 +45,17 @@ for (const theme of ["dark", "light"]) {
       const current = () => readTeamsConfig(home).teams[0].direction;
       const inbox = page.getByTestId("boring-tab-inbox");
       await page.getByTestId("boring-project-header-garden").click();
+      await directionChip.filter({ hasText: "Priority park" }).waitFor();
       await inbox.click();
       await directionChip.filter({ hasText: "Priority park" }).waitFor();
+      await page.getByTestId("boring-tab-overview").click();
       await trigger.click();
       assert.equal(await button("Park").getAttribute("aria-pressed"), "true");
       await page.getByTestId("boring-project-header-studio").click();
+      await directionChip.waitFor({ state: "detached" });
       await inbox.click();
       await directionChip.waitFor({ state: "detached" });
+      await page.getByTestId("boring-tab-overview").click();
       await trigger.click();
       await menu.waitFor();
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);

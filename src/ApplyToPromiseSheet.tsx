@@ -47,6 +47,8 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
   const [excerpt, setExcerpt] = useState({ text: source.text, sourceRef: source.sourceRef });
   const [loadingSource, setLoadingSource] = useState(Boolean(conversation?.agentId));
   const dialog = useRef<HTMLDialogElement>(null);
+  const note = useRef<HTMLTextAreaElement>(null);
+  const [sourceError, setSourceError] = useState(false);
   const [choices, setChoices] = useState<ProposalRecord[]>();
   const [proposalId, setProposalId] = useState("");
   const [kind, setKind] = useState<"explore" | "deliver">("explore");
@@ -69,7 +71,9 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
         sourceRef: formatObjectRef("message", `${entry.sourceAgentId ?? agentId}/${entry.timestamp}`),
       });
       setTitle(text.split(/\r?\n/, 1)[0].slice(0, 100));
-    }).catch(() => {}).finally(() => { if (active) setLoadingSource(false); });
+    }).catch(() => {
+      if (active) setSourceError(true);
+    }).finally(() => { if (active) setLoadingSource(false); });
     return () => { active = false; };
   }, [conversation]);
 
@@ -79,6 +83,10 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
     element.showModal();
     return () => element.close();
   }, []);
+
+  useLayoutEffect(() => {
+    note.current?.focus();
+  }, [loadingSource]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -117,11 +125,12 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
       <form onSubmit={submit}>
         <h2 id="promise-heading">Apply to Promise</h2>
         <div><ContextChip teamId={teamId} laneId={laneId} /> <SourceChatChip sourceRef={excerpt.sourceRef} /></div>
+        {sourceError && <span role="alert">Could not load the conversation. You can enter a note below.</span>}
         {loadingSource ? <span role="status">Loading conversation…</span> : excerpt.sourceRef.startsWith("message:") || !conversation ? (
           <blockquote tabIndex={0} aria-label="Source excerpt">{excerpt.text}</blockquote>
         ) : (
-          <label>Note from {conversation.label}
-            <textarea required maxLength={4000} value={excerpt.text} disabled={saving}
+          <label>{conversation.agentId ? `Note from ${conversation.label}` : "Note"}
+            <textarea ref={note} required maxLength={4000} value={excerpt.text} disabled={saving}
               onChange={event => setExcerpt({ ...excerpt, text: event.target.value })} />
           </label>
         )}
