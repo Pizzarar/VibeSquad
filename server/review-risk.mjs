@@ -1,6 +1,6 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, postMergeReviewBase, reviewForkScope, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
+import { defaultGit, reviewScope, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
 import { cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { reviewRisk } from "./risk-classifier.mjs";
 
@@ -30,19 +30,20 @@ export async function inspectReview(cwd, labels, expectedTip = "") {
   }
   if (!/^[0-9a-f]{40,64}$/.test(tip)) throw new Error("Cannot resolve Review tip");
   const historicalRef = expectedTip ? labels["vs.review-base"] : reviewRangeBaseOf(labels);
-  const mergedBase = await postMergeReviewBase(cwd, tip, historicalRef);
-  const { base, range } = mergedBase === null
-    ? await reviewForkScope(cwd, tip)
-    : { base: mergedBase, range: mergedBase ? [`${mergedBase}..${tip}`] : [] };
+  const { base, range } = await reviewScope(cwd, tip, historicalRef);
   let names;
   if (!base) {
     // No mainline to compare against. Include deletions too, never let an
     // unavailable fork point turn an elevated change into ordinary work.
     names = await git("log", "--format=", "--name-only", "-z", "--no-renames", tip, "--");
   } else if (range.length > 1) {
-    // No single tree represents all merge bases. Inspect the unit commits,
-    // including merge resolutions, without counting clean upstream imports.
-    names = await git("log", "--format=", "--name-only", "-z", "--no-renames", "--diff-merges=combined", ...range, "--");
+    // Inspect unit changes relative to clean merges. Combined diffs miss
+    // resolutions that discard an upstream change by taking one parent.
+    const paths = (...flags) => git("log", "--format=", "--name-only", "-z", "--no-renames", ...flags, ...range, "--");
+    const changes = await paths("--max-parents=2", "--remerge-diff");
+    // Git cannot remerge octopus merges. Include their full parent diffs.
+    const octopus = await paths("--min-parents=3", "--diff-merges=separate");
+    names = changes == null || octopus == null ? null : changes + octopus;
   } else {
     names = await git("diff", "--name-only", "-z", "--no-renames", ...range, "--");
   }
