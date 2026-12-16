@@ -11,6 +11,28 @@ import { RunnerClient, readDiscovery, runnerHome } from "../server/backend/runne
 
 const real = path.join(os.homedir(), ".vibesquad");
 
+test("idea-2618: CLI operands are not test execution evidence", () => {
+  const cli = ["node", "cli/vs.mjs", "task", "set", "u1"];
+  for (const args of [
+    ["--files", "server/providers-catalog.mjs,test/providers-catalog.test.mjs"],
+    ["--done-check", "node --test test/providers-catalog.test.mjs"],
+    ["--test"],
+    ["test/example.test.js"],
+  ]) {
+    assert.equal(underTestRunner({}, [...cli, ...args], []), false, args.join(" "));
+  }
+});
+
+test("guard detects direct test scripts, Node runner flags and runner environments", () => {
+  assert.ok(underTestRunner({}, ["node", "/repo/test/direct.test.mjs", "arg"], []));
+  assert.ok(underTestRunner({}, ["node", "C:\\repo\\direct.test.cjs"], []));
+  assert.ok(underTestRunner({}, ["node", "test/plain.mjs"], ["--test", "--experimental-test-isolation=none"]));
+  assert.ok(underTestRunner({}, ["node"], ["--test-isolation=none"]));
+  for (const env of [{ NODE_TEST_CONTEXT: "child-v8" }, { VITEST: "true" }, { NODE_ENV: "test" }]) {
+    assert.ok(underTestRunner(env, ["node", "cli/vs.mjs"], []));
+  }
+});
+
 test("guard: real home is forbidden under the test runner, temp homes are not, VS_ALLOW_REAL_HOME opts out", () => {
   assert.ok(underTestRunner());
   assert.ok(isForbiddenRealHome(real));

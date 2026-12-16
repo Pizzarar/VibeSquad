@@ -5,10 +5,10 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-// NODE_TEST_CONTEXT is only set in child processes of `node --test`; a file run directly (node test/x.test.mjs) or with
-// --test-isolation=none has none, which is how a fixture reached the real home. So also detect the runner by argv/execArgv.
+// Direct scripts and --test-isolation=none can lack NODE_TEST_CONTEXT. Node puts runner flags in execArgv
+// and the script in argv[1]. Later operands can describe tests without running them (vs task set --files).
 const TEST_FILE = /(^|[\\/])[^\\/]+\.test\.[cm]?[jt]sx?$/;
-const testArgv = (argv, execArgv) => execArgv.some((a) => /^--test(-|$)/.test(a)) || argv.slice(1).some((a) => a === "--test" || TEST_FILE.test(String(a)));
+const testArgv = (argv, execArgv) => execArgv.some((a) => /^--test(-|$)/.test(a)) || TEST_FILE.test(argv[1] ?? "");
 export const underTestRunner = (env = process.env, argv = env === process.env ? process.argv : [], execArgv = env === process.env ? process.execArgv : []) =>
   Boolean(env.NODE_TEST_CONTEXT || env.VITEST || env.NODE_ENV === "test" || testArgv(argv, execArgv));
 
