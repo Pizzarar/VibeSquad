@@ -318,3 +318,39 @@ test("Buddy restart migrates inherited Claude profiles by lane and keeps explici
     }
   }
 });
+
+
+test("Buddy restart and first spawn use Codex Sol high when Gemini and Claude are capped", async (t) => {
+  const lane = "codex-fallback";
+  const env = makeTestEnv(lane, "Brainstorm - Gemini");
+  t.after(() => env.cleanup());
+  resetBrainstormRestartState();
+  const oldAgent = {
+    id: "old-buddy", title: "Buddy", cwd: env.dir, provider: "antigravity-cli",
+    labels: { team: "vibesquad", lane, role: "brainstorm", profile: "Brainstorm - Gemini" },
+  };
+  const created = [];
+  const agentClient = {
+    async fetchAgents() { return []; },
+    async createAgent(req) {
+      created.push(req.config);
+      return { id: "new-buddy", labels: req.labels };
+    },
+    async archiveAgent() {},
+    async updateAgent() {},
+  };
+  for (const request of [
+    { agentId: oldAgent.id, oldAgent, reason: "manual" },
+    { reason: "start-brainstorm", profile: "brainstorm" },
+  ]) {
+    await performBrainstormRestart({
+      ...request, laneId: lane, teamId: "vibesquad", profilesPath: env.profilesPath,
+      cappedProviders: ["antigravity-cli", "claude"], cappedProvidersPath: join(env.vsHome, "caps.json"),
+      agents: [], agentClient,
+    }, env.dir);
+  }
+  assert.deepEqual(created.map(({ provider, model, thinkingOptionId }) => [provider, model, thinkingOptionId]), [
+    ["codex", "gpt-6.2-sol", "high"],
+    ["codex", "gpt-6.2-sol", "high"],
+  ]);
+});

@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { AGY_CLAUDE_FAMILY, ROUTE_POOLS, registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
-import { handoffLogText, isStalePredecessor, isNonClaudeProvider, providerPreambleTokens } from "../server/lead-handoff.mjs";
+import { handoffLogText, isStalePredecessor, isNonClaudeProvider, providerPreambleTokens, resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
 import { scanLogProgress } from "../server/backend/runner-backend.mjs";
 import {
@@ -92,6 +92,31 @@ function makeTempEnv() {
     },
   };
 }
+
+test("Lead handoff uses Codex Sol high for named and role profiles when Gemini and Claude are blocked", (t) => {
+  const { profilesPath, cleanup } = makeTempEnv();
+  t.after(cleanup);
+  const stored = JSON.parse(readFileSync(profilesPath, "utf8"));
+  const codex = stored.profiles.find(p => p.name === "Lead - Codex");
+  codex.model = "";
+  delete codex.thinkingOptionId;
+  const blocked = ["antigravity-cli", "claude"];
+  for (const disabled of [false, true]) {
+    writeFileSync(profilesPath, JSON.stringify({
+      ...stored, schemaVersion: 2,
+      roles: { lead: { providers: blocked } },
+      providers: { disabled: disabled ? blocked : [] },
+    }));
+    for (const profile of ["Lead - Gemini", "lead"]) {
+      const oldLead = { provider: "antigravity-cli", labels: { profile } };
+      const { spawnCfg } = resolveLeadProfile(oldLead, profilesPath, {
+        cappedProviders: disabled ? [] : blocked,
+        cappedProvidersPath: join(dirname(profilesPath), "capped-providers.json"),
+      });
+      assert.deepEqual([spawnCfg.provider, spawnCfg.model, spawnCfg.thinkingOptionId], ["codex", "gpt-6.2-sol", "high"]);
+    }
+  }
+});
 
 // ---------------------------------------------------------------------------
 // isStalePredecessor: stale only when the CURRENT turn never got going (status

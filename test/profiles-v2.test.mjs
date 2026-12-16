@@ -235,7 +235,7 @@ test("migrated real-pack roles: sources, prompts, tools, and routing identical t
       const p = pool === "opencode-go" ? O : pool;
       assert.equal(r.modes[p].modeId, def.modes[p].modeId, `${key}/${p} modeId`);
       assert.equal(r.modes[p].effort, def.modes[p].effort, `${key}/${p} effort`);
-      if (p === "codex") assert.equal(sources[key][p], "table");
+      if (p === "codex" && key !== "lead" && key !== "brainstorm") assert.equal(sources[key][p], "table");
       else assert.notEqual(sources[key][p], "table", `${key}/${p} copied from a profile`);
     }
   }
@@ -614,9 +614,9 @@ test("R2 upgrades saved worker defaults without reordering custom provider lists
 test("v2 coordinator defaults upgrade to Gemini first without reordering custom providers", () => {
   for (const key of ["lead", "brainstorm"]) {
     const load = providers => normalizeRoles({ [key]: { providers, prompt: "my prompt" } })[key];
-    for (const prior of [[C, A, O], [C, A, "codex", O], [C, A]]) {
+    for (const prior of [[C, A, O], [C, A, "codex", O], [C, A], [A, C]]) {
       const upgraded = load(prior);
-      assert.deepEqual(upgraded.providers, [A, C]);
+      assert.deepEqual(upgraded.providers, [A, C, "codex"]);
       assert.equal(upgraded.prompt, "my prompt");
       assert.deepEqual(load(upgraded.providers), upgraded);
     }
@@ -624,4 +624,12 @@ test("v2 coordinator defaults upgrade to Gemini first without reordering custom 
       assert.deepEqual(load(custom).providers, custom);
     }
   }
+});
+
+test("stored worker defaults pick up the Codex rung and preserve custom lists", () => {
+  const old = { planner: { providers: [C, A] }, "pre-check": { providers: ["opencode-go", A, C] } };
+  const roles = normalizeRoles(old);
+  assert.deepEqual(roles.planner.providers, [C, A, "codex"]);
+  assert.deepEqual(roles["pre-check"].providers, ["opencode-go", A, C, "codex"]);
+  assert.deepEqual(normalizeRoles({ planner: { providers: [A, C] } }).planner.providers, [A, C]);
 });

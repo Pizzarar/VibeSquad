@@ -34,8 +34,8 @@ test("vs profiles (no flags): roles + ladder, custom profiles, old names hidden 
   const r = run([]);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^Roles \(spawn with profile=<label>; stakes picks the model/m);
-  assert.match(r.stdout, /^Planner · label=Planner · tier=mid · claude=claude-sonnet-5-5\/medium > antigravity-cli=gemini-4-neon$/m);
-  assert.match(r.stdout, /^codex: gpt-6\.3-astra\/high \[active\] \| gpt-6\.2-sol\/medium \[active\] \| -$/m);
+  assert.match(r.stdout, /^Planner · label=Planner · tier=mid · claude=claude-sonnet-5-5\/medium > antigravity-cli=gemini-4-neon > codex=gpt-6\.2-sol\/medium$/m);
+  assert.match(r.stdout, /^codex: gpt-6\.2-sol\/high \[active\], gpt-6\.3-astra\/high \[active\] \| gpt-6\.2-sol\/medium \[active\] \| gpt-6\.2-sol\/low \[active\]$/m);
   assert.match(r.stdout, /opencode-go\/deepseek-v4\.1-flash\/low \[active\]/);
   assert.match(r.stdout, /^Implement · label=Implement · tier=mid/m);
   assert.doesNotMatch(r.stdout, /Work Order/, "hidden role is not listed");
@@ -88,7 +88,7 @@ test("vs profiles: built-ins missing from a stored profiles.json still resolve; 
   assert.equal(r.status, 0, r.stderr);
   // R1 fu: UX Reviewer - Opus is now a hidden alias of the UX Review role, listed as a role instead.
   assert.doesNotMatch(r.stdout, /^UX Reviewer - Opus · /m);
-  assert.match(r.stdout, /^UX Review · label=UX Review · tier=mid · claude=claude-sonnet-5-5\/medium > antigravity-cli=gemini-4-neon$/m);
+  assert.match(r.stdout, /^UX Review · label=UX Review · tier=mid · claude=claude-sonnet-5-5\/medium > antigravity-cli=gemini-4-neon > codex=gpt-6\.2-sol\/medium$/m);
   assert.doesNotMatch(r.stdout, /^My Custom .*\[built-in\]/m, "custom profiles are not marked");
   assert.match(r.stdout, /^Implement · label=Implement/m, "role names still listed as routing labels");
   const j = JSON.parse(run(["--name", "UX Reviewer", "--json"]).stdout);

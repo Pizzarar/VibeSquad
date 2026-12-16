@@ -32,10 +32,14 @@ const AGY_POOL = ROUTE_POOLS[AGY_CLAUDE_FAMILY];
 // Modes belong to the runner, including for pools that share a runner.
 // A rung's effort takes precedence over these profile defaults.
 function roleDefinition(key, name, tier) {
-  const modes = Object.fromEntries(Object.entries(PROVIDERS).map(([id, p]) => [id, {
-    modeId: p.roleModes?.[key] ?? p.roleMode ?? p.modes?.[0]?.[0],
-    effort: tier === "cheap" ? p.cheapEffort ?? "low" : p.roleEffort ?? "medium",
-  }]));
+  const coordinator = key === "lead" || key === "brainstorm";
+  const modes = Object.fromEntries(Object.entries(PROVIDERS).map(([id, p]) => {
+    const coordinatorEffort = coordinator ? p.coordinator?.effort : undefined;
+    return [id, {
+      modeId: p.roleModes?.[key] ?? p.roleMode ?? p.modes?.[0]?.[0],
+      effort: tier === "cheap" ? p.cheapEffort ?? "low" : coordinatorEffort ?? p.roleEffort ?? "medium",
+    }];
+  }));
   return { name, tier, providers: roleChain(key), modes };
 }
 
@@ -317,7 +321,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     if (!choices.has(pool)) {
       const t = tierForPool(pool);
       const rung = rungs[pool]?.[t];
-      const options = { routingModes, writers, modality, now, lookup };
+      const options = { routingModes, writers, modality, now, lookup, stakes: s };
       let pick = roleRungs(pool, t, found?.key, rung, { ...options, selectModel: (model, effort) => select(pool, model, effort) })[0];
       if (!pick && callerModel && pool === callerPool && !exProvider && !exModel) {
         // Keep the pool in the role walk when only its default launch model is missing.
@@ -454,7 +458,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
   } else {
     const fallback = (exProvider || exModel) && !disabledOverride ? rungs[provider]?.[tier] : undefined;
     const pinned = fallback && roleRungs(provider, tier, found?.key, fallback,
-      { routingModes, explicit: true, writers, modality, now, lookup, selectModel: (model, effort) => select(provider, model, effort) })[0];
+      { routingModes, explicit: true, writers, modality, now, lookup, stakes: s, selectModel: (model, effort) => select(provider, model, effort) })[0];
     const rung = roleDef ? pinned ?? choice(provider) ?? fallback ?? {} : {};
     // agy-claude runs on the antigravity-cli runner: same mode set as Gemini unless a stored role names its own.
     // B6: opencode-qwen / opencode-llama likewise take the opencode modes.
