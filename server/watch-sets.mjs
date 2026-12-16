@@ -464,7 +464,7 @@ export function classifyItem(item, set, ctx) {
     const ours = (x) => Boolean(x) && (anyRun || String(x.agentId ?? "") === item.ref) && x.full === true && timeOf(x.startedAt) >= created;
     const rec = ctx.suite?.result;
     if (ours(rec)) {
-      const run = { pid: rec.pid ?? null, startedAt: rec.startedAt };
+      const run = { agentId: rec.agentId ?? null, pid: rec.pid ?? null, startedAt: rec.startedAt };
       if (rec.died) return { phase: "died", state: "stalled", reason: "died", run, report: `suite holder pid ${rec.pid ?? "?"} died with no result` };
       const fail = Number(rec.fail) || 0;
       const files = Array.isArray(rec.failingFiles) && rec.failingFiles.length ? `; failing: ${rec.failingFiles.join(", ")}` : "";
@@ -636,7 +636,12 @@ function notUpdatedFor(rec, requests) {
 
 function itemLabel(item) {
   if (item.kind === "agent") return `agent ${item.ref}`;
-  if (item.kind === "suite") return ANY_SUITE.has(item.ref.toLowerCase()) ? "suite" : `suite (${item.ref})`;
+  if (item.kind === "suite") {
+    const bound = ANY_SUITE.has(item.ref.toLowerCase()) ? "" : item.ref;
+    if (!item.run) return bound ? `suite (${bound})` : "suite";
+    const agent = oneLine(item.run.agentId) || bound || "unknown agent";
+    return `suite (${agent}, pid ${oneLine(item.run.pid) || "?"})`;
+  }
   return item.ref ? `restart ${item.ref}` : "restart";
 }
 

@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { callTool, createContext, VS_TOOLS } from "../server/mcp/tools.mjs";
-import { commandAgentVerb, runAgentVerb } from "../cli/vs.mjs";
+import { commandAgentVerb, parseArgs, runAgentVerb } from "../cli/vs.mjs";
 import { tokenFor, verifiedIdentity } from "./helpers/agent-token.mjs";
 
 process.env.VS_DEFAULT_BACKEND = "paseo";
@@ -78,7 +78,7 @@ test("self ok: a lead registers agents + suite + restart for itself (owner, team
       owner: "rn-lead",
       team: "site",
       lane: "site-polish",
-      items: [{ kind: "agent", ref: "rn-a" }, { kind: "agent", ref: "rn-b" }, { kind: "suite", ref: "" }, { kind: "restart", ref: "" }],
+      items: [{ kind: "agent", ref: "rn-a" }, { kind: "agent", ref: "rn-b" }, { kind: "suite", ref: "rn-lead" }, { kind: "restart", ref: "" }],
       stallMin: 20,
     });
   } finally { t.cleanup(); }
@@ -198,8 +198,20 @@ test("CLI arg parsing: runAgentVerb maps --suite/--restart/--stall and positiona
   try {
     const r = await runAgentVerb("watch", { _: ["rn-a", "rn-b"], watchAction: "add", suite: true, restart: true, stall: "30" }, t.ctx);
     assert.deepEqual(r, { id: "w-1" });
-    assert.deepEqual(t.watchCalls.add[0].items, [{ kind: "agent", ref: "rn-a" }, { kind: "agent", ref: "rn-b" }, { kind: "suite", ref: "" }, { kind: "restart", ref: "" }]);
+    assert.deepEqual(t.watchCalls.add[0].items, [{ kind: "agent", ref: "rn-a" }, { kind: "agent", ref: "rn-b" }, { kind: "suite", ref: "rn-lead" }, { kind: "restart", ref: "" }]);
     assert.equal(t.watchCalls.add[0].stallMin, 30);
+  } finally { t.cleanup(); }
+});
+
+test("CLI --suite binds the caller even with another owner, and --suite any opts out", async () => {
+  const t = setup({ callerRole: "lead", callerId: "rn-hub-lead", lane: "site-hub" });
+  try {
+    const add = (...argv) => commandAgentVerb("watch", parseArgs(["add", ...argv]), () => t.ctx, () => {});
+    await add("--suite", "rn-a", "--owner", "rn-lead");
+    assert.equal(t.watchCalls.add[0].owner, "rn-lead");
+    assert.deepEqual(t.watchCalls.add[0].items, [{ kind: "agent", ref: "rn-a" }, { kind: "suite", ref: "rn-hub-lead" }]);
+    await add("--suite", "any");
+    assert.deepEqual(t.watchCalls.add[1].items, [{ kind: "suite", ref: "" }]);
   } finally { t.cleanup(); }
 });
 
