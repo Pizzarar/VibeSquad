@@ -1128,6 +1128,22 @@ test('usage review: oneShotReviewRun resolves text on exit 0', async () => {
   assert.equal(res.text, 'route via gemini');
 });
 
+test('usage review: oneShotReviewRun can collect usage printed by a failed command', async () => {
+  const text = '{"total_cost_usd":0.001}';
+  const res = await oneShotReviewRun('claude', ['-p'])({
+    prompt: 'hi',
+    captureFailureOutput: true,
+    spawnImpl: reviewSpawn((child) => {
+      child.emit('exit', 1);
+      child.stdout.emit('data', text);
+      child.emit('close', 1);
+    }),
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'exit 1');
+  assert.equal(res.text, text);
+});
+
 test('usage review: oneShotReviewRun nonzero exit with no stderr -> "exit <code>"', async () => {
   const res = await oneShotReviewRun('agy', ['-p'])({ prompt: 'hi', spawnImpl: reviewSpawn((c) => c.emit('exit', 2)) });
   assert.equal(res.ok, false);

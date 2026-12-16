@@ -3681,7 +3681,7 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
  * ignores stdin): the prompt is written to prompt.md in a private temp dir, the child runs with that dir as cwd and a short argv
  * instruction to read it; the dir is removed when the run finishes. */
 export function oneShotReviewRun(cmd, args, { promptFile = false } = {}) {
-  return ({ prompt, spawnImpl, timeoutMs = 60_000 }) =>
+  return ({ prompt, spawnImpl, timeoutMs = 60_000, captureFailureOutput = false }) =>
     new Promise((resolve) => {
       if (!spawnImpl && underTestRunner()) return resolve({ ok: false, error: `refusing to spawn the real ${cmd} under a test runner`, ms: 0 });
       const started = Date.now();
@@ -3712,7 +3712,9 @@ export function oneShotReviewRun(cmd, args, { promptFile = false } = {}) {
       child.stdout?.on("data", (d) => { out += d; });
       child.stderr?.on("data", (d) => { err = (err + d).slice(-2000); }); // bounded tail: an unread stderr pipe can stall the child
       child.on("error", (e) => finish({ ok: false, error: String(e?.message ?? e) }));
-      child.on("exit", (code) => finish(code === 0 ? { ok: true, text: out.trim() } : { ok: false, error: err || `exit ${code}` }));
+      child.on(captureFailureOutput ? "close" : "exit", (code) => finish(code === 0
+        ? { ok: true, text: out.trim() }
+        : { ok: false, error: err || `exit ${code}`, ...(captureFailureOutput && { text: out.trim() }) }));
       child.on("exit", cleanup);
       child.on("close", cleanup);
       if (child.stdin) {
