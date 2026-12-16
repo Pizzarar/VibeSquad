@@ -62,11 +62,11 @@ test("picker renders testids, filter and active strip; host owns split-empty/clo
   const src = read("src", "BoringAde.tsx");
   assert.match(src, /className="boring-split-empty" data-testid="boring-split-empty"/);
   assert.match(src, /data-testid="boring-split-close"/);
-  assert.ok(src.includes("Shift+click any sidebar row to open it on the right."));
+  assert.ok(src.includes("Shift+click an agent in Decide or on a project page to open it on the right."));
   // Gemini L1: data is built lazily inside the picker, never eagerly per BoringApp render; L3: keyed per project
   assert.match(src, /<BoringPanePicker key=\{view\?\.team\.id\} getData=\{\(\) => buildPickerData\(/);
-  // the strip is the sidebar's own queue
-  assert.match(src, /needsYouRows\(\[view\], now\)\.filter\(\(r\) => r\.item\.kind !== "finished"\)/);
+  // the strip uses the same countable items as Decide
+  assert.match(src, /needsYouRows\(\[view\], now\)\.filter\(\(r\) => isCountedAttention\(r\.item\)\)/);
 });
 
 test("picker interaction: pills/cards open the agent, filter narrows, no-match message (real hooks via a recording shim)", () => {
@@ -295,7 +295,8 @@ async function app({ openPage, step }, baseUrl, w, hh, dpr, theme, qs = "?demo=1
     defaultTimeout: STEP_MS,
   });
   await step(`${label}: open demo-aud chat`, async () => {
-    await page.locator('[data-testid="boring-worker-demo-aud"]').click({ timeout: 15000 });
+    await page.getByTestId("boring-decisions-nav").click();
+    await page.getByTestId("boring-needs-open-demo-aud").click({ timeout: 15000 });
     await page.locator('[data-testid="boring-chat-column"]').waitFor({ timeout: STEP_MS });
     await page.waitForFunction(
       () => {
@@ -354,7 +355,7 @@ test("browser: left/right edges of composer, perm card and pinned todo line up a
   );
 });
 
-test("browser: split picker in the real app: strip = sidebar Needs-you, names readable, dormant pills show the lane's empty card, keyboard, contrast, Psycho untouched", { skip, timeout: 400000 }, async (t) => {
+test("browser: split picker in the real app: strip matches station attention count, names readable, dormant pills show the lane's empty card, keyboard, contrast, Psycho untouched", { skip, timeout: 400000 }, async (t) => {
   await withBrowserSession(
     { signal: t.signal, chromium, exe, stepTimeoutMs: STEP_MS },
     async ({ baseUrl, step, openPage }) => {
@@ -362,16 +363,15 @@ test("browser: split picker in the real app: strip = sidebar Needs-you, names re
         const label = `picker-${w}x${hh}-${theme}`;
         const { ctx, page } = await app({ openPage, step }, baseUrl, w, hh, dpr, theme, "?demo=1", label);
         await step(`${label}: open split picker and check layout/contrast`, async () => {
-          await page.locator(".sidebar .boring-needs-item, .boring-sidebar .boring-needs-item").first().waitFor({ state: "visible", timeout: STEP_MS });
-          const sidebarNeeds = await page.locator(".sidebar .boring-needs-item, .boring-sidebar .boring-needs-item").count();
+          const needsCount = Number((await page.getByTestId("boring-decisions-nav-count").innerText()).replace(/\D/g, ""));
           await page.locator('[data-testid="boring-split-toggle"]').click();
           const empty = page.locator('[data-testid="boring-split-empty"]');
           await empty.waitFor();
           // UX L2: the filter takes focus when the picker opens
           assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "boring-pp-filter", "filter focused on open");
-          // UX M1 / Gemini L2: every sidebar Needs-you row has a needs-you card in the strip
+          // UX M1 / Gemini L2: the station’s Needs-you count has a needs-you card in the strip
           const attn = await page.locator('[data-testid^="boring-pp-agent-"].attn').count();
-          assert.ok(sidebarNeeds > 0 && attn >= Math.min(sidebarNeeds, 4), `strip needs-you cards ${attn} vs sidebar rows ${sidebarNeeds}`);
+          assert.ok(needsCount > 0 && attn >= Math.min(needsCount, 4), `strip needs-you cards ${attn} vs station count ${needsCount}`);
           const noOverflow = await page.evaluate(() => { const e = document.querySelector('[data-testid="boring-split-empty"]'); return { doc: document.documentElement.scrollWidth - document.documentElement.clientWidth, pane: e.scrollWidth - e.clientWidth }; });
           assert.ok(noOverflow.doc <= 0 && noOverflow.pane <= 0, `no horizontal overflow ${w}: ${JSON.stringify(noOverflow)}`);
           // UX M2: lane names keep at least 8 visible characters of room (never "R." / "B…")

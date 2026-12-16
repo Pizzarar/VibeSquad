@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { answerItem, attentionItems, clearItem, formatAge, itemSince, laterItem, type AttentionDeps, type AttentionItem } from "./attentionItems";
+import { answerItem, attentionItems, clearItem, formatAge, isCountedAttention, itemSince, laterItem, type AttentionDeps, type AttentionItem } from "./attentionItems";
 import { clearUnreadLocal, dismissLocal, snoozeLocal } from "./attentionLocal";
 import type { FeedEntry } from "./demo";
 import { bumpAgents, clearAgentAttention, clearNeedsYou, snoozeNeedsYou } from "./paseo";
@@ -114,7 +114,7 @@ export function doneRecently(finished: NeedsYouRow[], logs: DoneLog[], limit = R
  * `sidebarMenu` (Psycho left sidebar, default false = Normal markup unchanged): the hover `⋯` menu drops role="menu"/"menuitem", because the
  * always-mounted hidden menu would match SKY_ESC_POPOVER_SELECTOR (`[role='menu']`) and make an open sky takeover ignore Esc.
  */
-export function BoringInbox({ views, onOpen, now, logs: injected, sidebarMenu = false }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; logs?: DoneLog[]; sidebarMenu?: boolean }) {
+export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
@@ -129,11 +129,11 @@ export function BoringInbox({ views, onOpen, now, logs: injected, sidebarMenu = 
     });
     return () => { live = false; };
   }, [teamKey, injected]);
-  const all = needsYouRows(views, now);
+  const all = suppliedRows ?? needsYouRows(views, now);
   // Finished work is not a request: it lists under Done recently, so the count always equals the rows above it.
-  const rows = all.filter((r) => r.item.kind !== "finished");
+  const rows = all.filter((r) => isCountedAttention(r.item));
   const finished = all.filter((r) => r.item.kind === "finished");
-  const shown = showAll ? rows : rows.slice(0, NEEDS_YOU_VISIBLE);
+  const shown = showEveryRow || showAll ? rows : rows.slice(0, NEEDS_YOU_VISIBLE);
   const done = doneRecently(finished, injected ?? fetched, RECENT_DONE_VISIBLE, now, views);
   const run = (id: string, fn: () => Promise<void>) => {
     setBusy(id);
@@ -199,7 +199,7 @@ export function BoringInbox({ views, onOpen, now, logs: injected, sidebarMenu = 
           })}
         </ul>
       )}
-      {rows.length > NEEDS_YOU_VISIBLE && (
+      {!showEveryRow && rows.length > NEEDS_YOU_VISIBLE && (
         <button type="button" className="boring-idle-toggle" data-testid="boring-needs-you-more" aria-expanded={showAll} onClick={() => setShowAll((v) => !v)}>
           {showAll ? "▾ Show fewer" : `▸ ${moreLabel(rows.length - NEEDS_YOU_VISIBLE)}`}
         </button>

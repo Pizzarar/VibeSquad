@@ -7,8 +7,9 @@ type Props = {
   crumbs: readonly Crumb[];
   projectCrumb: boolean;
   projects: readonly { id: string; name: string }[];
-  decisionCount: number;
-  decisionError: boolean;
+  attentionCount: number;
+  attentionError: boolean;
+  decisionRefreshError?: boolean;
   onHome?: Action;
   onTry?: Action;
   onDecide: Action;
@@ -25,7 +26,7 @@ type Props = {
 type Disclosure = "projects" | "crumb" | "more";
 
 export function BoringStationBar({
-  selection, crumbs, projectCrumb, projects, decisionCount, decisionError,
+  selection, crumbs, projectCrumb, projects, attentionCount, attentionError, decisionRefreshError,
   onHome, onTry, onDecide, onConference, onSearch, onLeave, onReturn, onUsage, onSettings, onProject, onLane,
 }: Props) {
   const [open, setOpen] = useState<Disclosure | null>(null);
@@ -95,12 +96,12 @@ export function BoringStationBar({
           aria-current={selection.mode === "home" ? "page" : undefined}>
           <span className="station-icon" aria-hidden="true">⌂</span><span className="station-label">Home</span>
         </button>}
-        <button type="button" className="station-button" title="Decide" onClick={onDecide} data-testid="boring-decisions-nav"
-          aria-label={`Decide, ${decisionCount} open${decisionError ? ", refresh failed" : ""}`}
+        <button type="button" className="station-button" title={`Decide · ${attentionCount}${decisionRefreshError ? " (refresh failed)" : ""}`} onClick={onDecide} data-testid="boring-decisions-nav"
+          aria-label={`Decide, ${attentionCount} open${decisionRefreshError ? ", refresh failed" : ""}`}
           aria-current={selection.mode === "decisions" ? "page" : undefined}>
           <span className="station-icon" aria-hidden="true">◇</span><span className="station-label">Decide</span>
           <span data-testid="boring-decisions-nav-count" className="station-count"
-            data-tone={decisionError ? "error" : decisionCount ? "attention" : undefined}>{`· ${decisionCount}`}</span>
+            data-tone={attentionError || decisionRefreshError ? "error" : attentionCount ? "attention" : undefined}>{`· ${attentionCount}`}</span>
         </button>
         {onTry && <button type="button" className="station-button" title="Try" aria-label="Try" onClick={onTry}>
           <span className="station-icon" aria-hidden="true">▷</span><span className="station-label">Try</span>
@@ -150,17 +151,18 @@ export function BoringStationBar({
               {crumb.key === "project" && projectCrumb ? (
                 <button type="button" data-testid={testId} title={crumb.label}
                   aria-expanded={open === "crumb"} aria-controls={open === "crumb" ? "station-crumb-list" : undefined}
-                  aria-current={current ? "page" : undefined} onClick={event => toggle("crumb", event)}>{crumb.label}</button>
+                  aria-current={current && selection.mode !== "home" && selection.mode !== "decisions" && selection.mode !== "usage" ? "page" : undefined} onClick={event => toggle("crumb", event)}>{crumb.label}</button>
               ) : crumb.key === "lane" && !current ? (
                 <button type="button" data-testid={testId} title={crumb.label} onClick={onLane}>{crumb.label}</button>
               ) : (
-                <span data-testid={testId} title={crumb.label} aria-current={current ? "page" : undefined}>{crumb.label}</span>
+                <span data-testid={testId} title={crumb.label} aria-current={current && selection.mode !== "home" && selection.mode !== "decisions" && selection.mode !== "usage" ? "page" : undefined}>{crumb.label}</span>
               )}
               {crumb.key === "project" && projectList("crumb")}
             </div>
           );
         })}
       </nav>
+      <div className="station-relay" data-testid="boring-station-relay" />
     </header>
   );
 }

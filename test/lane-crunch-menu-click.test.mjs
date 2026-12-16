@@ -62,14 +62,14 @@ for (const how of ["click", "enter"]) {
       page.on("pageerror", (e) => errs.push(String(e)));
       await step("goto demo vibesquad", async () => {
         await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded", timeout: STEP_MS });
-        await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
-        await page.locator('.boring-sidebar [data-testid^="boring-lane-menu-"]').first().waitFor({ state: "attached", timeout: 20000 });
+        await page.waitForSelector(".boring-station-bar", { timeout: 20000 });
+        await page.locator('[data-testid="boring-project-view"] [data-testid^="boring-lane-menu-"]').first().waitFor({ state: "attached", timeout: 20000 });
       });
       const menu = page.locator('[data-testid="custom-context-menu"]');
       const crunch = menu.getByRole("menuitem", { name: /^Crunch:/ });
       // Right-click lane rows until one opens a menu carrying the Crunch item (hub / pin-less rows have none).
       await step(`open Crunch submenu via ${how} and pick On`, async () => {
-        const lines = page.locator(".boring-sidebar .boring-conv-line");
+        const lines = page.locator(".boring-project-lane-head");
         const n = await lines.count();
         let found = false;
         for (let i = 0; i < n && !found; i++) {
@@ -155,7 +155,7 @@ test("m9: mouse-opening the Crunch submenu keeps hover == focus (stationary and 
     await step("goto demo vibesquad and wait for plugins crunch override", async () => {
       await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded", timeout: STEP_MS });
       // Wait until /api/teams has applied (Plugins shows its "Off" override mark under Squad on).
-      await page.waitForSelector('[data-testid="boring-lane-crunch-plugins"]', { timeout: 20000 });
+      await page.waitForSelector('[data-testid="boring-lane-crunch-ov-plugins"]', { timeout: 20000 });
     });
 
     const menuBtn = page.locator('[data-testid="boring-lane-menu-plugins"]');
@@ -176,7 +176,7 @@ test("m9: mouse-opening the Crunch submenu keeps hover == focus (stationary and 
       );
 
     // 1. Click the part of "Crunch: Off ▸" that overlaps "On" after the submenu opens.
-    // With the station bar, the parent menu opens lower and the trigger's bottom edge overlaps disabled "Off".
+    // The project page places the parent menu so the lower part of the trigger overlaps On.
     // Press Enter without moving the pointer. Focus and highlight must match "On" and Enter must write crunch: true.
     await step("m9 stationary pointer submenu open + Enter", async () => {
       await menuBtn.scrollIntoViewIfNeeded();
@@ -184,7 +184,7 @@ test("m9: mouse-opening the Crunch submenu keeps hover == focus (stationary and 
       const parent = menu.getByRole("menuitem", { name: /^Crunch: Off/ });
       await parent.waitFor({ timeout: 5000 });
       const pb = await parent.boundingBox();
-      await page.mouse.click(pb.x + pb.width / 2, pb.y + pb.height / 3);
+      await page.mouse.click(pb.x + pb.width / 2, pb.y + pb.height * 0.85);
       await menu.getByRole("menuitem", { name: /^Crunch for / }).waitFor({ timeout: 5000 });
       await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
 
@@ -263,8 +263,8 @@ test("idea-1353: right-click menu leaves a focused textarea alone on hover, and 
     page.on("pageerror", (e) => errs.push(String(e)));
     await step("goto demo vibesquad", async () => {
       await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded", timeout: STEP_MS });
-      await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
-      await page.locator('[data-testid="boring-conv-plugins"] .boring-conv-title').waitFor({ state: "visible", timeout: 20000 });
+      await page.waitForSelector(".boring-station-bar", { timeout: 20000 });
+      await page.locator('[data-testid="boring-lane-row-plugins"] .boring-project-lane-head .boring-lane-cell').waitFor({ state: "visible", timeout: 20000 });
     });
     await step("verify right-click hover preserves textarea focus and Escape restores pre-menu element", async () => {
       // A focused field outside the menu.
@@ -278,8 +278,8 @@ test("idea-1353: right-click menu leaves a focused textarea alone on hover, and 
       const row = page.locator('[data-testid="boring-lane-menu-plugins"]');
       await row.scrollIntoViewIfNeeded();
       // A real right-click on a button moves focus on mousedown; suppress that so the menu opens while the textarea keeps focus (the host must not move it either).
-      await page.evaluate(() => document.querySelector('[data-testid="boring-conv-plugins"] .boring-conv-title').addEventListener("mousedown", (e) => e.preventDefault()));
-      await page.locator('[data-testid="boring-conv-plugins"] .boring-conv-title').click({ button: "right" });
+      await page.evaluate(() => document.querySelector('[data-testid="boring-lane-row-plugins"] .boring-project-lane-head .boring-lane-cell').addEventListener("mousedown", (e) => e.preventDefault()));
+      await page.locator('[data-testid="boring-lane-row-plugins"] .boring-project-lane-head .boring-lane-cell').click({ button: "right" });
       const menu = page.locator('[data-testid="custom-context-menu"]');
       await menu.waitFor({ timeout: 5000 });
       assert.equal(await page.evaluate(() => document.activeElement?.id), "polish-ta", "mouse open leaves focus in the textarea");
@@ -293,7 +293,7 @@ test("idea-1353: right-click menu leaves a focused textarea alone on hover, and 
 
       // Mouse open from a non-field, hover into the menu (focus enters the menu), Escape: focus must not land on <body>.
       await page.evaluate(() => { const b = document.querySelector('[data-testid="boring-lane-menu-plugins"]'); b.focus(); window.__prev = document.activeElement; });
-      await page.locator('[data-testid="boring-conv-plugins"] .boring-conv-title').click({ button: "right" });
+      await page.locator('[data-testid="boring-lane-row-plugins"] .boring-project-lane-head .boring-lane-cell').click({ button: "right" });
       await menu.waitFor({ timeout: 5000 });
       await menu.getByRole("menuitem").nth(1).hover(); // row 0 ("Stop All Running") is disabled
       assert.equal(await page.evaluate(() => !!document.activeElement?.closest('[data-testid="custom-context-menu"]')), true, "hover focuses a row when focus was not in a field");
@@ -307,7 +307,7 @@ test("idea-1353: right-click menu leaves a focused textarea alone on hover, and 
   });
 });
 
-test("m5/n4: marked lane row mark is a glyph-only 10px mark on a narrow sidebar and keeps aria-label", { skip, timeout: TEST_MS }, async (t) => {
+test("m5/n4: marked lane row mark is a glyph-only 10px mark on a narrow project card and keeps aria-label", { skip, timeout: TEST_MS }, async (t) => {
   await withCrunchSession(t, async ({ baseUrl, step, openPage }) => {
     const exampleReg = JSON.parse(readFileSync(path.join(REPO_ROOT, "teams.example.json"), "utf8"));
     exampleReg.teams.find((tm) => tm.id === "vibesquad").vibeMode = true;
@@ -328,20 +328,21 @@ test("m5/n4: marked lane row mark is a glyph-only 10px mark on a narrow sidebar 
         defaultTimeout: STEP_MS,
       });
       out[name] = await step(`m5-n4-${name}: measure crunch mark`, async () => {
-        await page.waitForSelector('[data-testid="boring-lane-crunch-plugins"]', { timeout: 20000 });
-        return page.evaluate(() => {
-          const m = document.querySelector('[data-testid="boring-lane-crunch-plugins"]');
+        await page.waitForSelector('[data-testid="boring-lane-crunch-ov-plugins"]', { timeout: 20000 });
+        return page.evaluate((width) => {
+          const m = document.querySelector('[data-testid="boring-lane-crunch-ov-plugins"]');
+          m.closest(".boring-project-lane").style.width = width + "px";
           const w = m.querySelector(".boring-lane-crunch-word");
           const g = m.querySelector(".boring-lane-crunch-glyph");
-          return { aria: m.getAttribute("aria-label"), wordShown: getComputedStyle(w).display !== "none", glyphW: g.getBoundingClientRect().width, markW: m.getBoundingClientRect().width, side: document.querySelector(".boring-sidebar").getBoundingClientRect().width };
-        });
+          return { aria: m.getAttribute("aria-label"), wordShown: getComputedStyle(w).display !== "none", glyphW: g.getBoundingClientRect().width, markW: m.getBoundingClientRect().width, card: m.closest(".boring-project-lane").getBoundingClientRect().width };
+        }, name === "narrow" ? 300 : 500);
       });
       await step(`m5-n4-${name}: context.close`, () => context.close());
     }
     assert.equal(out.narrow.aria, "Crunch off");
     assert.equal(out.narrow.wordShown, false, JSON.stringify(out));
     assert.ok(out.narrow.markW <= 18, `narrow mark is glyph-sized: ${JSON.stringify(out)}`);
-    assert.equal(out.wide.wordShown, true, `wide sidebar keeps glyph + word: ${JSON.stringify(out)}`);
+    assert.equal(out.wide.wordShown, true, `wide project card keeps glyph + word: ${JSON.stringify(out)}`);
   });
 });
 
@@ -452,7 +453,7 @@ test("idea-1356 m11: picking a ctx-menu item by mouse or keyboard restores focus
     page.on("pageerror", (e) => errs.push(String(e)));
     await step("goto demo vibesquad", async () => {
       await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded", timeout: STEP_MS });
-      await page.waitForSelector('[data-testid="boring-lane-crunch-plugins"]', { timeout: 20000 });
+      await page.waitForSelector('[data-testid="boring-lane-crunch-ov-plugins"]', { timeout: 20000 });
     });
 
     const menuBtn = page.locator('[data-testid="boring-lane-menu-plugins"]');
@@ -580,8 +581,8 @@ test("idea-1359: stale right-click focus is not restored by a later keyboard-ope
         document.body.appendChild(ta);
         ta.focus();
       });
-      await page.evaluate(() => document.querySelector('[data-testid="boring-conv-plugins"] .boring-conv-title').addEventListener("mousedown", (e) => e.preventDefault()));
-      await page.locator('[data-testid="boring-conv-plugins"] .boring-conv-title').click({ button: "right" });
+      await page.evaluate(() => document.querySelector('[data-testid="boring-lane-row-plugins"] .boring-project-lane-head .boring-lane-cell').addEventListener("mousedown", (e) => e.preventDefault()));
+      await page.locator('[data-testid="boring-lane-row-plugins"] .boring-project-lane-head .boring-lane-cell').click({ button: "right" });
       await menu.waitFor({ timeout: 5000 });
       await page.evaluate(() => { document.getElementById("hide-me-ta").style.display = "none"; });
       await page.keyboard.press("Escape");
@@ -757,7 +758,7 @@ test("idea-1339 m7: Crunch pill shows '· <Squad>' on Desk and Usage only, omits
         // Navigate to Squad Overview (?team=vibesquad): omits "· <Squad>", keeps override suffix + tooltip/aria.
         await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded", timeout: STEP_MS });
         await page.waitForSelector('[data-testid="boring-project-view"]', { timeout: 20000 });
-        await page.waitForSelector('[data-testid="boring-lane-crunch-plugins"]', { timeout: 20000 });
+        await page.waitForSelector('[data-testid="boring-lane-crunch-ov-plugins"]', { timeout: 20000 });
         const projText = (await pill.textContent() ?? "").trim();
         assert.equal(await page.locator('[data-testid="crunch-toggle-squad"]').count(), 0, "Squad Overview omits Squad span");
         assert.equal(projText, "Crunch all lanes on (1 lane overrides)", `Squad Overview keeps state + override suffix without Squad (got "${projText}")`);

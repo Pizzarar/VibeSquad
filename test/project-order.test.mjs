@@ -90,32 +90,28 @@ test("menu labels flip and disable at the ends (source)", () => {
   assert.match(src("projectOrderActions.ts"), /saveTeams\(\(cur\) => update\(cur\) as TeamDef\[\]\)[\s\S]*rollback: resetTeamsToDisk/);
 });
 
-test("sidebar sources its order from teams.json via buildTeamViews; Main is lifted out by mainView", () => {
+test("Home sources its order from teams.json via buildTeamViews; Main is lifted out by mainView", () => {
   assert.match(src("teams.ts"), /const all = \[\.\.\.TEAMS, UNASSIGNED\]/);
-  assert.match(src("BoringAde.tsx"), /partitionViews\(mainV \? allViews\.filter\(\(v\) => v !== mainV\) : allViews, folders, stat\)/);
+  assert.match(src("BoringHome.tsx"), /partitionViews\(projects\.filter\(view => view !== main\), folders/);
 });
 
-test("O2: Main row is pinned outside the scrolling tree, compact, with an Open target to the Buddy chat", () => {
-  const ade = src("BoringAde.tsx"), css = src("boring.css");
-  assert.ok(ade.indexOf('data-testid="boring-main-pin"') < ade.indexOf('data-testid="boring-project-tree"'), "pin sits above the tree (and its scroll/folders)");
-  assert.match(ade, /renderProject\(mainV, true\)/);
-  assert.match(ade, /pickCore\("_riffbot", m\.core\.riffbot\.agentId, v\.team\.id\)/, "Open goes straight to that Squad's Buddy chat");
-  assert.match(ade, /projectOpen\[v\.team\.id\] \?\? false/, "starts compact");
-  const block = css.slice(css.indexOf("PLAN_PROJECT_ORDER O2"), css.indexOf("end PLAN_PROJECT_ORDER O2"));
-  assert.match(block, /\.boring-main-pin \{[^}]*border: 1px solid var\(--accent\)/);
-  assert.match(block, /\.boring-main-line\.boring-project-line \{[^}]*min-height: 54px/, "~1.5x the 36px row");
-  assert.ok(!/opacity: 0\./.test(block) && !/image-rendering: auto/.test(block), "dim by colour, no fractional opacity");
-  assert.match(css, /\.boring-project-line:focus-within \.boring-drag-grip/, "grip shows on hover/focus/active row (a touch tap sticks :hover); the keyboard path is ⋯ → Move up/down");
+test("O2: Main is first on Home, highlighted, with an Open target to the Buddy chat", () => {
+  const home = src("BoringHome.tsx"), css = src("boringHome.css"), ade = src("BoringAde.tsx");
+  assert.match(home, /main && card\(main,[^\n]*\n\s*\{activeViews\.map/);
+  assert.match(home, /data-main=\{isMain \|\| undefined\}/);
+  assert.match(home, /aria-label=\{`Open \$\{team\.name\} Buddy chat`\} onClick=\{\(\) => onOpenMain\(view\)\}/);
+  assert.match(ade, /onOpenMain=\{v => pickCore\("_riffbot",/);
+  assert.match(css, /\.home-project-card\[data-main\] \{ border-color: var\(--accent\)/);
 });
 
 test("O2: drag uses pointer events (mouse + touch), same-list guard, drop persists through projectOrder.drop", () => {
-  const ade = src("BoringAde.tsx"), css = src("boring.css");
-  assert.match(ade, /onPointerDown=.*setPointerCapture/);
-  assert.match(ade, /dataset\.orderGroup !== orderGroup\(v\)/, "cross-list targets are ignored");
-  assert.match(ade, /projectOrder\.drop\(d\.id, d\.over, d\.where, knownF\)/);
-  assert.match(css, /\.boring-drag-grip \{[^}]*touch-action: none/);
-  assert.match(css, /drop-before \{ box-shadow: inset 0 2px 0 var\(--accent\)/, "visible drop indicator");
-  assert.ok(!/boring-drag-grip/.test(src("App.tsx")), "Psycho gets no new UI");
+  const home = src("BoringHome.tsx"), css = src("boringHome.css");
+  assert.match(home, /onPointerDown=[\s\S]*setPointerCapture/);
+  assert.match(home, /dataset\.orderGroup !== current\.group/, "cross-list targets are ignored");
+  assert.match(home, /projectOrder\.drop\(current\.id, current\.over, current\.where, knownFolders\)/);
+  assert.match(css, /\.home-drag-grip \{[^}]*touch-action: none/);
+  assert.match(css, /\[data-drop="before"\] \{ box-shadow: inset 0 2px 0 var\(--accent\)/);
+  assert.doesNotMatch(src("App.tsx"), /home-drag-grip/);
 });
 
 test("r1: Main sharing a list is never a visible neighbour (Move up/down, drop)", () => {
@@ -148,27 +144,14 @@ test("r1: Main sharing a list is never a visible neighbour (Move up/down, drop)"
   assert.deepEqual(ids(po.dropTeam(teams, "b", "a", "before", known)), ["b", "a", "m"].sort((x, y) => 0) && ["b", "a", "m"]);
 });
 
-test("r1: the Main menu has no Move items; the drag cancels on Escape; the chevron toggles from the shown state", () => {
-  const cp = src("CommandPalette.tsx"), ade = src("BoringAde.tsx");
+test("r1: the Main menu has no Move items and Home drag cancels on Escape", () => {
+  const cp = src("CommandPalette.tsx"), home = src("BoringHome.tsx");
   assert.match(cp, /if \(!isMain\) \{\s*items\.push\(\{ label: "Move up"/);
-  assert.match(ade, /e\.key === "Escape"[\s\S]{0,60}dragCancel\(\)/);
-  assert.match(ade, /releasePointerCapture/);
-  assert.match(ade, /const setDragNow = \(d: typeof drag\) => \{ dragRef\.current = d;/, "ref set synchronously so pointerup after Escape commits nothing");
-  assert.match(ade, /\[v\.team\.id\]: !open \}\)\), projectName/, "Main chevron negates the shown state, not projectIsOpen");
-  assert.ok(!/className="boring-drag-grip" role=/.test(ade), "pointer-only grip is not a fake button");
-  const css = src("boring.css"), block = css.slice(css.indexOf("PLAN_PROJECT_ORDER O2"), css.indexOf("end PLAN_PROJECT_ORDER O2"));
-  assert.match(block, /\.boring-main-pin \{ flex: 0 1 auto; min-height: 60px; overflow-y: auto; border: 1px solid var\(--accent\)/, "shrinks + scrolls inside to keep the footer, never below its header");
-  assert.match(block, /\.boring-main-pin:has\(\.boring-project-block\.open\) \{ min-height: 220px; \}/, "expanded floor");
-  assert.match(block, /\.boring-main-pin \.boring-project-block\.open \{ background: transparent; border: 0; border-radius: 0; padding: 0 9px;/, "no open-card chrome in the pin: header does not jump on expand");
-  assert.ok(!/max-height/.test(block));
-  assert.match(block, /\.boring-main-line\.boring-project-line \{ position: sticky;/, "sticky beats .boring-project-line { position: relative }");
-  assert.match(block, /\.boring-main-pin ~ \.boring-project-tree \{ flex-basis: 0; min-height: 120px; \}/, "tree floor = master 120px");
-  assert.ok(!/max-height: 40%/.test(block));
-  assert.match(block, /\.boring-drag-grip \{ position: absolute; left: -8px;/, "grip sits in the row's left padding, clear of the 16px chevron");
-  assert.ok(!/boring-project-row\.on\) \.boring-drag-grip/.test(block), "not shown on the selected row without hover");
-  assert.ok(!/const toggleProject/.test(ade), "dead toggleProject removed");
-  assert.match(ade, /activeTeamId === mainV\?\.team\.id \? o\[activeTeamId\] : o\[activeTeamId\] \?\? true/, "leaving a collapsed Main does not expand it");
-  assert.match(ade, /boring-main-bust" src=\{bustUrl\("riffbot", theme\)\} alt="" width=\{24\} height=\{24\}/, "img attrs match the 24px CSS");
+  assert.match(home, /event\.key === "Escape"[\s\S]{0,90}finishDrag\(false\)/);
+  assert.match(home, /releasePointerCapture/);
+  assert.match(home, /dragRef\.current = next;\s*setDrag\(next\)/);
+  assert.match(home, /const reorderable = !isMain/);
+  assert.match(home, /className="home-drag-grip" aria-hidden="true"/);
 });
 
 test("r1: phone project picker lists Main first, then teams.json order (no drag, no Move)", () => {
@@ -186,11 +169,11 @@ test("MM1 main marker renders nothing until the sheet loads, decorative, blink c
   const { resolve } = await import("node:path");
   const root = resolve(import.meta.dirname, "..");
   const tsx = readFileSync(resolve(root, "src", "MainMarker.tsx"), "utf8");
-  const ade = readFileSync(resolve(root, "src", "BoringAde.tsx"), "utf8");
+  const home = readFileSync(resolve(root, "src", "BoringHome.tsx"), "utf8");
   const css = readFileSync(resolve(root, "src", "MainMarker.css"), "utf8");
   assert.match(tsx, /const ok = useImageOk\(sheet\);\s*if \(!ok\) return null;/);
   assert.match(tsx, /aria-hidden="true"/);
-  assert.match(ade, /\{isMain && <MainMarker \/>\}/);
+  assert.match(home, /\{isMain && <><MainMarker \/>/);
   assert.match(css, /\.boring-main-marker \{[^}]*background-size: 300% 100%[^}]*image-rendering: pixelated[^}]*animation: main-marker-blink 4s/);
   assert.match(css, /@keyframes main-marker-blink \{[^@]*50% 0[^@]*100% 0/);
   assert.match(css, /prefers-reduced-motion: reduce\) \{[^}]*\.boring-main-marker \{ animation: none; \}/);

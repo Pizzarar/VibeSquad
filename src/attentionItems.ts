@@ -140,7 +140,8 @@ export function squadQueue(members: Member[]): AttentionItem[] {
 }
 
 /** Items the badge counts (finished ones are listed but not counted). */
-export const countedItems = (items: AttentionItem[]) => items.filter((i) => i.kind !== "finished");
+export const isCountedAttention = (item: AttentionItem): boolean => item.kind !== "finished";
+export const countedItems = (items: AttentionItem[]) => items.filter(isCountedAttention);
 
 /**
  * R3.2: THE Needs-you count (list rows, sidebar badges). One source so the heading never differs from the badges' sum:
@@ -177,7 +178,7 @@ export function glyphStatusOf(a: PaseoAgent, now: number): string | undefined {
 export const isNeedsYouStalled = (m: Member, now: number): boolean => stalledCount([m], now) > 0;
 
 /** A worker that counts toward Needs-you (permission, pick, error, label, stalled; not `finished`): it gets its own tree row instead of folding. */
-export const isInNeedsYou = (m: Member, now: number): boolean => attentionItems([m], now).some((i) => i.kind !== "finished");
+export const isInNeedsYou = (m: Member, now: number): boolean => attentionItems([m], now).some(isCountedAttention);
 
 const signatureOf = (a: PaseoAgent, kind: ItemKind) =>
   kind === "error" && a.status === "error" ? (a.lastError ?? "error") : (a.attentionReason ?? "attention");

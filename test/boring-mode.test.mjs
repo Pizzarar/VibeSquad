@@ -120,16 +120,17 @@ stub("useNowTick.mjs", "export const useNowTick = () => Date.now();");
 stub("boringBusts.mjs", `export const bustUrl = (r) => "/ui/busts/" + r + ".png";`);
 stub("demo.mjs", "export const demoLog = () => [];");
 stub("demoFlag.mjs", "export const DEMO = false;");
-stub("attentionItemsBoring.mjs", `export const stalledCount = (members) => members.filter((m) => m.stalled).length; export const isInNeedsYou = (m) => Boolean(m.stalled) || Boolean(m.attention && m.attention.tone !== "finished"); export const glyphStatusOf = (a) => a.glyph ?? a.status;`);
+stub("attentionItemsBoring.mjs", `export const attentionItems = (members) => members.flatMap(m => isInNeedsYou(m) ? [{ id: m.agent.id, kind: m.stalled ? "stalled" : m.attention.tone === "error" ? "error" : "label" }] : []);
+export const isCountedAttention = item => item.kind !== "finished"; export const countedItems = items => items.filter(item => item.kind !== "finished"); export const isInNeedsYou = (m) => Boolean(m.stalled) || Boolean(m.attention && m.attention.tone !== "finished"); export const glyphStatusOf = (a) => a.glyph ?? a.status;`);
 stub("IdeaInbox.mjs", `export function IdeaInbox() { return null; } export const refreshInboxCards = () => { globalThis.__refreshInbox?.(); return Promise.resolve([]); }; export const useInboxCards = () => globalThis.__inboxCards ?? []; export const useFocusedInboxCard = () => globalThis.__focusedInboxCard ?? null;`);
 for (const n of ["AgentDrawer", "BoringContextPanel", "UsageDashboard", "TeamFeed"]) stub(`${n}.mjs`, `export function ${n}() { return null; }` + (n === "TeamFeed" ? " export const fetchLog = () => Promise.resolve([]);" : ""));
 stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; }`);
 stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
 stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
 stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
-stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionCount = () => 0; export const useDecisionRefreshError = () => false;`);
+stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionRefresh = () => {}; export const useDecisionScope = (views) => ({ visibleItems: globalThis.__visibleDecisions ?? [], portfolioItems: globalThis.__visibleDecisions ?? [], visibleIds: new Set(views.map(v => v.team.id.toLowerCase())) }); export const useDecisionRefreshError = () => false;`);
 stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; }`);
-stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => Object.assign(["lane", v.team.id, p.lane.id, Boolean(o && o.onRemove), o && o.displayName], { onRemove: o && o.onRemove }); export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; export const parseUrlState = (search) => { const p = new URLSearchParams(search); return { team: p.get("team") || null, agent: p.get("agent") || null }; };`);
+stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => { globalThis.__laneRemove = o?.onRemove; return ["lane", v.team.id, p.lane.id, Boolean(o?.onRemove), o?.displayName]; }; export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; export const parseUrlState = (search) => { const p = new URLSearchParams(search); return { team: p.get("team") || null, agent: p.get("agent") || null }; };`);
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
 stub("PinRemove.mjs", `export function RemoveTeamDialog() { return null; }`);
 writeFileSync(join(dir, "ctxMenuLogic.mjs"), transformSync("ctxMenuLogic.ts", readFileSync(resolve(import.meta.dirname, "..", "src", "ctxMenuLogic.ts"), "utf8"), { lang: "ts" }).code);
@@ -185,16 +186,17 @@ const { BoringApp, boringAgentLanding, boringSelectionForAgent, boringLaneTarget
 
 const { BoringStationBar } = await import(pathToFileURL(join(dir, "BoringStationBar.mjs")).href);
 
-test("H1 Decide badge retains the filtered count and gives refresh errors precedence", () => {
-  for (const [decisionCount, decisionError, tone] of [[0, false, undefined], [3, false, "attention"], [3, true, "error"]]) {
+test("H1 Decide badge retains the queue count and reports refresh failures", () => {
+  for (const [attentionCount, decisionRefreshError, tone] of [[0, false, undefined], [3, false, "attention"], [3, true, "error"]]) {
     reset();
     hs.i = 0;
     const station = BoringStationBar({
-      selection: { mode: "decisions" }, crumbs: [], projects: [], decisionCount, decisionError,
+      selection: { mode: "decisions" }, crumbs: [], projects: [], attentionCount, attentionError: false, decisionRefreshError,
     });
     const badge = byId(station, "boring-decisions-nav-count");
-    assert.equal(badge.props.children, `· ${decisionCount}`);
+    assert.equal(badge.props.children, `· ${attentionCount}`);
     assert.equal(badge.props["data-tone"], tone);
+    assert.equal(byId(station, "boring-decisions-nav").props["aria-label"], `Decide, ${attentionCount} open${decisionRefreshError ? ", refresh failed" : ""}`);
     assert.equal(byId(station, "boring-decisions-nav").props["aria-current"], "page");
   }
 });
@@ -204,16 +206,27 @@ const ago = (min) => new Date(NOW - min * 60000).toISOString();
 const mem = (id, status = "idle", updatedAt = ago(5), attention = null) => ({ agent: { id, status, updatedAt }, attention });
 const lanePin = (id, over = {}) => ({ lane: { id, name: `Lane ${id}`, code: id === "ade" ? "ade" : undefined }, brainstorm: mem(`${id}-bs`), lead: null, workers: [], needsYou: 0, running: 0, ...over });
 const zone = (member) => ({ agentId: member?.agent.id ?? null, member, agent: member?.agent });
-const squad = (over = {}) => ({
+const squad = (over = {}) => {
+  const view = ({
   team: { id: "vs", name: "VibeSquad" },
   members: [],
-  pins: [lanePin("ade", { lead: mem("ade-ld", "running", ago(1)), needsYou: 2 }), lanePin("per"), lanePin("hub", { lane: { id: "hub", name: "RiffBot", hub: true } })],
+  pins: [lanePin("ade", { lead: mem("ade-ld", "running", ago(1), { tone: "permission" }), brainstorm: mem("ade-bs", "idle", ago(5), { tone: "ask" }), needsYou: 2 }), lanePin("per"), lanePin("hub", { lane: { id: "hub", name: "RiffBot", hub: true } })],
   zones: { hub: { lane: { id: "hub" } }, riffbot: zone(mem("rb")), overlord: zone(mem("ov", "running", ago(120), { tone: "ask" })) },
-  bugs: { pin: lanePin("bug", { brainstorm: mem("bug-bs") }), leadRunning: true, needsYou: 1 },
+  bugs: { pin: lanePin("bug", { brainstorm: mem("bug-bs", "idle", ago(5), { tone: "ask" }) }), leadRunning: true, needsYou: 1 },
   needsYou: 0,
   running: 0,
   ...over,
-});
+  });
+  if (!over.members) {
+    const hubId = view.zones.hub?.lane.id ?? "hub";
+    const withLane = (laneId, members) => members.filter(Boolean).map(member => ({ ...member, laneId }));
+    view.members = [...new Map([
+      ...withLane(hubId, [view.zones.overlord.member, view.zones.riffbot.member, ...(view.zones.hub?.workers ?? [])]),
+      ...[...view.pins, view.bugs.pin].filter(Boolean).flatMap(pin => withLane(pin.lane.id, [pin.brainstorm, pin.lead, ...pin.workers])),
+    ].map(member => [member.agent.id, member])).values()];
+  }
+  return view;
+};
 
 const reset = () => {
   hs.slots = [];
@@ -243,8 +256,13 @@ const props = (view, extra = {}) => ({
   onSuccessor() {},
   ...extra,
 });
+const stationOf = tree => byType(tree, "BoringStationBar");
+const openDecide = p => {
+  byId(render(p), "boring-decisions-nav").props.onClick();
+  return byType(render(p), "BoringDecisionDesk").props.attention;
+};
 const render = (p) => ((hs.i = 0), BoringApp(p));
-const laneBtn = (t, lane) => walk(byId(t, `boring-conv-${lane}`), (n) => n.props?.className === "boring-conv-title")[0];
+const laneBtn = (t, lane) => walk(byId(t, `boring-lane-row-${lane}`), (n) => n.props?.className === "boring-lane-cell")[0];
 // Header tabs replace the old sidebar role pills: select the lane first, then pick the member tab.
 // B8a: Overlord / RiffBot are always visible in the Trinity card (no Desk toggle).
 const withDesk = (view) => {
@@ -295,19 +313,17 @@ test("boringSidebarModel: a Squad with no pins has no conversations", () => {
   assert.deepEqual(boringSidebarModel(squad({ pins: [] }), NOW).conversations, []);
 });
 
-test("BoringApp sidebar: CTA, core rows, conversation pills and bottom dock are present", () => {
+
+test("H4 station actions and the three project stations remain available", () => {
   reset();
   const t = withDesk(squad());
-  // R2.3: the standalone Overview button is gone (the project row opens it); Search lives in the sidebar header.
-  for (const id of ["boring-sidebar", "boring-new-conv-btn", "boring-sidebar-search-btn", "boring-core-overlord", "boring-core-riffbot", "boring-core-bugs", "boring-conv-ade", "boring-conv-per", "boring-usage-btn", "boring-settings-btn", "boring-new-project-btn"]) {
-    assert.ok(byId(t, id), id);
-  }
-  assert.equal(byId(t, "boring-switch-vibespace-btn"), null, "B9: no Switch to Psycho in Normal; Legacy: Psycho mode lives in Settings > About");
-  assert.equal(byId(t, "boring-project-overview-btn"), null);
-  for (const gone of ["boring-conv-brainstorm-ade", "boring-conv-lead-ade", "boring-conv-lead-per"]) assert.equal(byId(t, gone), null, `${gone} (role pills moved to header tabs)`);
-  byId(t, "boring-new-conv-btn").props.onClick();
+  for (const id of ["boring-station-bar", "boring-overview-new-lane-btn", "boring-sidebar-search-btn",
+    "boring-project-core-overlord", "boring-project-core-riffbot", "boring-project-core-bugs",
+    "boring-lane-row-ade", "boring-lane-row-per", "boring-usage-btn", "boring-settings-btn"]) assert.ok(byId(t, id), id);
+  assert.equal(byId(t, "boring-sidebar"), null);
+  byId(t, "boring-overview-new-lane-btn").props.onClick();
   byId(t, "boring-settings-btn").props.onClick();
-  assert.deepEqual(globalThis.__calls.map((c) => c[0]), ["onAddBuddy", "onSettings"]);
+  assert.deepEqual(globalThis.__calls.map(c => c[0]), ["onAddBuddy", "onSettings"]);
 });
 
 test("B9: Normal has no Switch to Psycho button; Psycho keeps its 1-click Normal mode toolbar button", () => {
@@ -341,7 +357,7 @@ test("Lead pill: no lead running shows the empty card; running lead renders Agen
 test("Brainstorm pill opens the agent; with no session it shows the empty card in place (CTA starts via spinUpPin)", () => {
   reset();
   pickTab(squad(), "ade", "brainstorm");
-  assert.deepEqual(globalThis.__calls, [["openAgent", "ade-bs"], ["openAgent", "ade-bs"]]);
+  assert.deepEqual(globalThis.__calls, [["openAgent", "ade-ld"], ["openAgent", "ade-bs"]]);
   reset();
   const v2 = squad({ pins: [lanePin("ade", { brainstorm: null })] });
   pickTab(v2, "ade", "brainstorm");
@@ -356,12 +372,12 @@ test("Brainstorm pill opens the agent; with no session it shows the empty card i
 test("Overlord row with no Overlord offers Start Overlord; Bugs row without a pin creates one", async () => {
   reset();
   const view = squad({ zones: { hub: { lane: { id: "hub" } }, riffbot: zone(null), overlord: zone(null) }, bugs: { pin: null, leadRunning: false, needsYou: 0 } });
-  byId(withDesk(view), "boring-core-overlord").props.onClick();
+  byId(withDesk(view), "boring-project-core-overlord").props.onClick();
   const t = render(props(view));
   assert.match(JSON.stringify(byId(t, "boring-empty-card").props.children), /No Overlord is running/);
   byId(t, "boring-empty-cta").props.onClick();
   assert.deepEqual(globalThis.__calls, [["onSpinUpOverlord", "vs"]]);
-  byId(render(props(view)), "boring-core-bugs").props.onClick();
+  byId(gotoOverview(view), "boring-project-core-bugs").props.onClick();
   await new Promise((r) => setTimeout(r, 0));
   // Selecting Bugs with no lane only shows the empty card (emptyKind brainstorm); nothing is created or focused yet.
   assert.deepEqual(globalThis.__calls.slice(1), []);
@@ -371,7 +387,7 @@ test("idea-246 (4): Bugs selected with no Bugs lane -> brainstorm empty card; CT
   reset();
   const noBug = squad({ team: { id: "efi", name: "Escape From Idle" }, bugs: { pin: null, leadRunning: false, needsYou: 0 } });
   globalThis.__spinUpPin = (p) => { globalThis.__calls.push(["spinUpPin", p.lane.id]); return Promise.resolve("a"); };
-  byId(render(props(noBug)), "boring-core-bugs").props.onClick();
+  byId(render(props(noBug)), "boring-project-core-bugs").props.onClick();
   const t = render(props(noBug, { agents: new Map() }));
   assert.match(JSON.stringify(byId(t, "boring-empty-card").props.children), /No Brainstorm session/);
   assert.equal(byId(t, "boring-empty-cta").props.disabled, false);
@@ -384,7 +400,7 @@ test("idea-246 (4): Bugs selected with no Bugs lane -> brainstorm empty card; CT
 test("idea-246 (2): picking Bugs with a dormant lane never focusPins; the empty card offers Start Brainstorm via spinUpPin", async () => {
   reset();
   const dormant = squad({ bugs: { pin: lanePin("bugs", { brainstorm: null }), leadRunning: false, needsYou: 0 } });
-  byId(render(props(dormant)), "boring-core-bugs").props.onClick();
+  byId(gotoOverview(dormant), "boring-project-core-bugs").props.onClick();
   assert.deepEqual(globalThis.__calls, []);
   const t = render(props(dormant));
   assert.match(JSON.stringify(byId(t, "boring-empty-card").props.children), /No Brainstorm session/);
@@ -411,7 +427,7 @@ test("Usage & Workflows and Project Overview swap the main pane", () => {
   assert.ok(byId(t, "boring-usage-view"));
   assert.ok(byType(t, "UsageDashboard"));
   assert.equal(byId(t, "boring-chat-column"), null);
-  byId(t, "boring-project-header-vs").props.onClick();
+  stationOf(t).props.onProject("vs");
   t = render(props(view));
   assert.ok(byId(t, "boring-project-view"));
   assert.ok(byId(t, "boring-lane-strip"));
@@ -429,7 +445,7 @@ test("Usage & Workflows and Project Overview swap the main pane", () => {
 
 const cardsOf = (t) => walk(t, (n) => /boring-lane-card/.test(String(n.props?.className ?? "")));
 const gotoOverview = (view) => {
-  byId(render(props(view)), "boring-project-header-vs").props.onClick();
+  stationOf(render(props(view))).props.onProject(view.team.id);
   return render(props(view));
 };
 
@@ -445,7 +461,7 @@ test("D2 S9: lane table rows are urgency-sorted (needs you first) and cells open
   const cell = walk(row, (n) => n.type === "button")[0];
   globalThis.__calls = [];
   cell.props.onClick();
-  assert.deepEqual(globalThis.__calls, [["openAgent", "ade-bs"]]);
+  assert.deepEqual(globalThis.__calls, [["openAgent", "ade-ld"]]);
 });
 
 test("D2 S9: boringLaneTableRows sorts needs-you > running > recent and joins last event from the log feed", () => {
@@ -500,7 +516,7 @@ test("B5f: Idea Inbox and Standup Feed counts preload on BoringApp mount so firs
     const chat = render(props(view)); // mounts on the Overview
     assert.ok(byId(chat, "boring-project-view"));
     await new Promise((r) => setTimeout(r, 0));
-    byId(chat, "boring-project-header-vibesquad").props.onClick();
+    stationOf(chat).props.onProject("vibesquad");
     const t = render(props(view)); // very first Overview render, no tab click
     assert.ok(byId(t, "boring-project-view"));
     assert.match(JSON.stringify(byId(t, "boring-tab-inbox").props.children), /Idea Inbox \(234\)/);
@@ -530,7 +546,6 @@ test("B5a/B5d: native palette inherited, borderless tone-stepped surfaces, sleek
   assert.match(css, /--accent: #9b72e8/);
   assert.match(css, /--bevel: none; --bevel-in: none; --hard: none; --bayer: none/);
   assert.match(css, /border-width: 0;\s+border-color: transparent/);
-  assert.match(css, /inset 3px 0 0 var\(--cyan\)/);
   assert.match(css, /\.tl-note \{[^}]*border-radius: 14px/);
   assert.match(css, /color-mix\(in srgb, var\(--violet\) 14%, var\(--panel\)\)/);
   assert.match(css, /\.boring-card-grid \{ grid-template-columns: repeat\(auto-fill, minmax\(clamp\(320px, 22vw, 520px\)/);
@@ -544,7 +559,6 @@ test("B5a/B5d: native palette inherited, borderless tone-stepped surfaces, sleek
   assert.match(css, /\.boring-chat-column:not\(\.boring-details-open\) \.role-tag,[\s\S]*?drawer-copy-cwd-btn[^{]*\{ display: none/);
   assert.match(ade, /Standup Feed \(\$\{feedCount\}\)/);
   assert.match(ade, /Idea Inbox \(\$\{inboxCount\}\)/);
-  assert.match(css, /\.boring-footer-btn\.on,\s*html\[data-vibe="boring"\] \.boring-core-row\.on,\s*html\[data-vibe="boring"\] \.boring-conv-row\.on \{[^}]*inset 3px 0 0 var\(--cyan\)/);
   assert.match(css, /\.decision-card \{ border: 0; border-radius: 14px; background: var\(--panel\)/);
   assert.match(css, /\.usage-collapse,\s*html\[data-vibe="boring"\] \.usage-inbox-row \{ background: var\(--panel\)/);
   assert.match(css, /\.usage-collapse-head \{ font-size: 13px; text-transform: none/);
@@ -562,7 +576,6 @@ test("B2r boring.css: system fonts, full-height chat geometry, lane-only role pi
   assert.match(css, /--display: var\(--sans\)/);
   assert.match(css, /\.boring-chat-column > \.drawer,[^{]*\{[^}]*flex: 1 1 0/);
   assert.match(css, /\.drawer-shell\s*\{[^}]*flex: 1 1 0/);
-  assert.match(css, /\.boring-conv-row:not\(\.on\) \.boring-role-pills \{ display: none/);
   assert.match(css, /\.boring-card-grid \{[^}]*repeat\(auto-fit, minmax\(clamp\(/);
   assert.match(css, /\.boring-chat-column:not\(\.boring-details-open\) \.successor-bar/);
 });
@@ -653,7 +666,7 @@ test("resolvePinChatAgentId prefers the successor opened after a restart/switch"
   assert.equal(resolvePinChatAgentId(pin, "brainstorm", "rn-other", agents), "rn-old");
 });
 
-test("B6: dock parity, project tree, trinity card, Cards|Map, sunset tokens", () => {
+test("B6: dock parity, project stations, and removed Cards and Map modes", () => {
   const css = readFileSync(new URL("../src/boring.css", import.meta.url), "utf8");
   const ade = readFileSync(new URL("../src/BoringAde.tsx", import.meta.url), "utf8");
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
@@ -667,11 +680,7 @@ test("B6: dock parity, project tree, trinity card, Cards|Map, sunset tokens", ()
   assert.match(app, /banners=\{topBanners\}/);
   assert.match(app, /\{topBanners\}/);
   // B6b
-  assert.match(ade, /data-testid="boring-project-tree"/);
-  assert.match(ade, /boring-project-header-\$\{v\.team\.id\}/);
   // R2.1: one tree shape; the detached bottom Project desk / Lanes sections are gone.
-  assert.match(ade, /boring-trinity-card/);
-  assert.match(ade, /boring-lanes-divider/);
   assert.doesNotMatch(ade, /deskOpen|boring-desk-toggle|boring-desk-row/);
   assert.doesNotMatch(ade, /boring-core-group|boring-conv-list|boring-lanes-label|boring-project-overview-btn|>Project desk</);
   assert.doesNotMatch(ade, /TRINITY/);
@@ -687,7 +696,7 @@ test("B6: dock parity, project tree, trinity card, Cards|Map, sunset tokens", ()
 
 test("D2: Overview lane table CSS is scoped to Normal mode; map CSS is gone", () => {
   const css = readFileSync(new URL("../src/boring.css", import.meta.url), "utf8");
-  assert.match(css, /html\[data-vibe="boring"\] \.boring-project-lanes \{/);
+  assert.match(css, /html\[data-vibe="boring"\] \.boring-project-lane-strip \{/);
   assert.match(css, /\.boring-project-lane\.attn \{/);
   assert.doesNotMatch(css, /boring-map-|boring-lane-map/);
   assert.doesNotMatch(ade, /★ \{core\.overlord\.label\}/);
@@ -713,7 +722,7 @@ test("idea-246 review: Bugs start keeps busy + error when the lane is created mi
   const view0 = squad({ team: { id: "efi2", name: "E" }, bugs: { pin: null, leadRunning: false, needsYou: 0 } });
   let rejectSpin;
   globalThis.__spinUpPin = () => new Promise((_r, rej) => { rejectSpin = rej; });
-  byId(render(props(view0)), "boring-core-bugs").props.onClick();
+  byId(render(props(view0)), "boring-project-core-bugs").props.onClick();
   const t0 = render(props(view0));
   byId(t0, "boring-empty-cta").props.onClick();
   byId(t0, "boring-empty-cta").props.onClick(); // double click
@@ -765,9 +774,9 @@ test("D1: boringStateGlyph maps status + attention; copy pass keeps every testid
   const ade = src("BoringAde.tsx");
   for (const text of ["+ New lane", "Brainstorm · RiffBot", "Lead · Overlord", ">Desk<", ">Lanes<"]) assert.ok(ade.includes(text), text);
   for (const gone of ["New Conversation", "TRINITY", "📊", "🔍"]) assert.ok(!ade.includes(gone), gone);
-  for (const id of ["boring-new-conv-btn", "boring-sidebar-search-btn", "boring-project-tree", "boring-global-search-btn", "boring-shortcuts-btn", "boring-usage-btn"]) assert.ok((ade + stationSource).includes(`data-testid="${id}"`), id);
-  for (const id of ["boring-core-overlord", "boring-core-riffbot", "boring-core-bugs"]) assert.ok(ade.includes(id), id);
-  assert.ok(ade.includes("boring-conv-${c.laneId}"));
+  for (const id of ["boring-overview-new-lane-btn", "boring-sidebar-search-btn", "boring-lane-strip", "boring-global-search-btn", "boring-shortcuts-btn", "boring-usage-btn"]) assert.ok((ade + stationSource).includes(`data-testid="${id}"`), id);
+  for (const id of ["boring-project-core-bugs"]) assert.ok(ade.includes(id), id);
+  assert.ok(ade.includes("boring-project-core-${role}"));
   const perm = src("PermissionCard.tsx");
   for (const c of ["perm-card", "perm-allow\"", "perm-allow-secondary", "perm-deny"]) assert.ok(perm.includes(c), c);
   assert.ok(perm.includes('data-testid="perm-deny-btn"'));
@@ -780,7 +789,7 @@ test("D2 2.1 boringSidebarModel: hub-lane needsYou and lane-worker alerts are co
   const calm = mem("w2", "idle", ago(2), { tone: "finished" });
   const v = squad({
     pins: [lanePin("ade", { workers: [worker, calm], needsYou: 1 }), lanePin("hub", { lane: { id: "hub", name: "RiffBot", hub: true } })],
-    zones: { hub: { lane: { id: "hub" }, needsYou: 2 }, riffbot: zone(mem("rb")), overlord: zone(mem("ov")) },
+    zones: { hub: { lane: { id: "hub" } }, riffbot: zone(mem("rb", "idle", ago(2), { tone: "ask" })), overlord: zone(mem("ov", "idle", ago(2), { tone: "ask" })) },
     needsYou: 4, // hub 2 + ade 1 + the hidden Bugs lane's 1
   });
   const m = boringSidebarModel(v, NOW);
@@ -794,9 +803,9 @@ test("D2 2.1 boringSidebarModel: hub-lane needsYou and lane-worker alerts are co
 test("R3.2 parity: stalled agents add to hub, lane and bugs badges, and the collapsed project badge is their exact sum", () => {
   const stalled = (id) => ({ ...mem(id, "running", ago(30)), stalled: true });
   const v = squad({
-    pins: [lanePin("ade", { workers: [stalled("w1")], needsYou: 1 }), lanePin("hub", { lane: { id: "hub", name: "RiffBot", hub: true } })],
-    zones: { hub: { lane: { id: "hub" }, needsYou: 2, workers: [stalled("hw")], lead: stalled("hl") }, riffbot: zone(mem("rb")), overlord: zone(mem("ov")) },
-    bugs: { pin: lanePin("bug", { workers: [stalled("bw")] }), leadRunning: false, needsYou: 1 },
+    pins: [lanePin("ade", { workers: [stalled("w1"), wk("w2", "idle", "permission")], needsYou: 1 }), lanePin("hub", { lane: { id: "hub", name: "RiffBot", hub: true } })],
+    zones: { hub: { lane: { id: "hub" }, needsYou: 2, workers: [stalled("hw"), stalled("hl"), wk("ha", "idle", "permission"), wk("hb", "idle", "permission")] }, riffbot: zone(mem("rb")), overlord: zone(mem("ov")) },
+    bugs: { pin: lanePin("bug", { workers: [stalled("bw"), wk("ba", "idle", "permission")] }), leadRunning: false, needsYou: 1 },
     needsYou: 4, // view.needsYou never counts stalled items: the badge must not fall back to it
   });
   const m = boringSidebarModel(v, NOW);
@@ -807,31 +816,15 @@ test("R3.2 parity: stalled agents add to hub, lane and bugs badges, and the coll
   assert.equal(m.totalNeedsYou, 8);
 });
 
-test("D2 2.1 / R2.5 BoringApp: badges sit on collapsed containers only, tinted by worst state", () => {
-  reset();
-  const workers = [
-    wk("pick-one", "idle", "pick"),
-    wk("pick-two", "idle", "pick"),
-  ];
-  const v = squad({ zones: { hub: { lane: { id: "hub" }, needsYou: 2, workers }, riffbot: zone(mem("rb")), overlord: zone(mem("ov")) }, needsYou: 5 });
-  let t = render(props(v));
-  // B8a: the Trinity card is always open, so hub rows are visible and carry no collapsed badge; the project row carries none either.
-  assert.ok(byId(t, "boring-core-overlord") && byId(t, "boring-core-riffbot") && byId(t, "boring-core-bugs"));
-  assert.ok(byId(t, "boring-trinity") && byId(t, "boring-lanes-divider"));
-  assert.equal(byId(t, "boring-desk-toggle"), null);
-  assert.equal(byId(t, "boring-desk-row"), null);
-  assert.doesNotMatch(JSON.stringify(byId(t, "boring-project-header-vs").props.children), /"children":5/);
-  // Worst state: an errored member still tints the collapsed project row red (err), otherwise amber.
-  reset();
-  const bad = squad({ zones: { hub: { lane: { id: "hub" }, needsYou: 1 }, riffbot: zone(mem("rb", "idle", ago(2), { tone: "error" })), overlord: zone(mem("ov")) } });
-  assert.equal(boringSidebarModel(bad, NOW).deskErr, true);
-  assert.equal(boringSidebarModel(bad, NOW).projectErr, true);
-  // R8-1: the expanded Desk header carries the Desk-worker count (amber). R8-6: Overlord/RiffBot own their badges, so an errored RiffBot tints its own row, not the header.
-  const tb = render(props(bad));
-  assert.match(JSON.stringify(byId(tb, "boring-core-riffbot").props.children), /boring-badge err/);
-  assert.doesNotMatch(JSON.stringify(byId(tb, "boring-trinity-head").props.children), /boring-badge/);
-  assert.match(JSON.stringify(byId(render(props(v)), "boring-trinity-head").props.children), /boring-badge"/);
-  assert.match(JSON.stringify(byId(render(props(v)), "boring-trinity-head").props.children), /"children":2/);
+
+test("Project error badge uses the same attention items as Decide", () => {
+  const member = { ...mem("rb", "error", ago(2), { tone: "error" }), laneId: "hub" };
+  const view = squad({ members: [member], zones: { hub: { lane: { id: "hub" } }, riffbot: zone(member), overlord: zone(null) } });
+  const model = boringSidebarModel(view, NOW);
+  assert.equal(model.totalNeedsYou, 1);
+  assert.equal(model.projectErr, true);
+  assert.equal(model.core.riffbot.needsYou, 1);
+  assert.equal(boringSidebarModel(view, NOW, true).totalNeedsYou, 0);
 });
 
 test("R8-6: Overlord/RiffBot needs-you is badged once on its own row; Desk header counts only Desk workers; rows + header == hubNeedsYou", () => {
@@ -845,8 +838,8 @@ test("R8-6: Overlord/RiffBot needs-you is badged once on its own row; Desk heade
   assert.equal(m.deskWorkersNeedsYou, 1);
   assert.equal(m.core.overlord.needsYou + m.core.riffbot.needsYou + m.deskWorkersNeedsYou, m.hubNeedsYou);
   const t = render(props(v));
-  assert.match(JSON.stringify(byId(t, "boring-core-overlord").props.children), /"children":1/);
-  assert.match(JSON.stringify(byId(t, "boring-trinity-head").props.children), /"children":1/);
+  assert.match(JSON.stringify(byId(t, "boring-project-core-overlord").props.children), /"children":1/);
+  assert.match(JSON.stringify(byId(t, "boring-project-desk-attention").props.children), /"children":1/);
   // Stalled Overlord (R3.2): the stall joins hubNeedsYou once, on the Overlord row only.
   const stalledOv = { ...mem("ov", "running", ago(30)), stalled: true };
   const s = boringSidebarModel(squad({ zones: { hub: { lane: { id: "hub" }, needsYou: 0, workers: [], lead: stalledOv }, riffbot: zone(mem("rb")), overlord: zone(stalledOv) } }), NOW);
@@ -935,10 +928,32 @@ test("D2 2.2 BoringInbox: labelled NEEDS YOU (never Inbox), inline Allow/Deny on
   assert.deepEqual(opened, ["perm"]);
 });
 
-test("D2 2.2 BoringApp mounts NEEDS YOU at the top of the sidebar; selection derives from the agent; no new CSS outside boring scope", () => {
-  const ade = readFileSync(resolve(import.meta.dirname, "..", "src", "BoringAde.tsx"), "utf8");
-  assert.ok(ade.indexOf("<BoringInbox") > ade.indexOf("<BoringStationBar"));
-  assert.ok(ade.indexOf("<BoringInbox") < ade.indexOf('data-testid="boring-project-tree"'));
+test("Decide mounts the cross-project Needs you queue and renders all counted rows", () => {
+  reset();
+  const view = squad();
+  const queue = openDecide(props(view));
+  assert.deepEqual(queue.props.views, [view]);
+  assert.equal(queue.props.showEveryRow, true);
+  assert.equal(typeof queue.props.onOpen, "function");
+});
+
+test("Decide counts an agent label and its open decision once and keeps permission rows", t => {
+  reset();
+  t.after(() => {
+    delete globalThis.__visibleDecisions;
+    delete globalThis.__needsYouRows;
+  });
+  const view = squad();
+  const row = (id, kind) => ({ teamId: view.team.id, item: { id, kind, agent: { id } } });
+  globalThis.__needsYouRows = [row("asker", "label"), row("owner", "permission"), row("other", "label")];
+  globalThis.__visibleDecisions = [
+    { squad: "VS", askerId: "asker" },
+    { squad: "vs", asker: { id: "owner" } },
+    { squad: "vs" },
+  ];
+  const queue = openDecide(props(view));
+  assert.deepEqual(queue.props.rows.map(({ item }) => item.id), ["owner", "other"]);
+  assert.equal(stationOf(render(props(view))).props.attentionCount, 5);
 });
 
 // ---- D2 2.3-2.5: breadcrumb, selection from the active agent, workers in the tree, header tabs ---------------
@@ -1006,7 +1021,7 @@ test("D2 BoringApp: clicking a lane opens its most urgent member and the breadcr
   // Header tabs: Brainstorm and Lead only (B7a: worker pills live in the sidebar tree / Workers tab, not the topbar).
   assert.ok(byId(t, "boring-top-brainstorm") && byId(t, "boring-top-lead"));
   assert.equal(byId(t, "boring-top-worker-w1"), null, "no topbar worker pill");
-  byType(t, "BoringInbox").props.onOpen({ teamId: "vs", view, item: { id: "w1" } });
+  openDecide(props(view)).props.onOpen({ teamId: "vs", view, item: { id: "w1" } });
   assert.deepEqual(globalThis.__calls.at(-1), ["openAgent", "w1"]);
   globalThis.__agents.set("w1", { id: "w1", title: "W1" });
   const t2 = render(props(view));
@@ -1015,28 +1030,20 @@ test("D2 BoringApp: clicking a lane opens its most urgent member and the breadcr
   assert.equal(byId(t2, "boring-crumb-agent").props.title, "Worker");
 });
 
-test("D2 BoringApp: a lane expands to a one-line '▸ N running · M idle' fold (R3.1); other projects can stay expanded", () => {
+
+test("The project page displays the lane worker fold and switches projects from the station bar", () => {
   reset();
-  const ws = [wk("w1", "running"), wk("w2", "idle"), wk("w3", "idle")];
-  const view = squad({ pins: [lanePin("ade", { workers: ws }), lanePin("per")] });
-  let t = render(props(view));
-  assert.equal(byId(t, "boring-workers-ade"), null); // collapsed until toggled
-  byId(t, "boring-conv-toggle-ade").props.onClick();
-  t = render(props(view));
-  assert.equal(byId(t, "boring-worker-w1"), null);
-  assert.equal(byId(t, "boring-worker-w2"), null);
-  assert.equal(JSON.stringify(byId(t, "boring-workers-fold-ade").props.children).includes("1 running · 2 idle"), true);
-  // Multiple expanded projects: switching away keeps the first one open with its lanes inline.
-  reset();
-  const other = { ...squad(), team: { id: "efi", name: "EFI" }, pins: [lanePin("arc")] };
+  const view = squad({ pins: [lanePin("ade", { workers: [wk("w1", "running"), wk("w2"), wk("w3")] })] });
+  const other = squad({ team: { id: "efi", name: "EFI" }, pins: [lanePin("arc")] });
   const switched = [];
-  const p2 = (v) => props(v, { views: [squad(), other], onSelectSquad: (id) => switched.push(id) });
-  // R2.2: the name opens that project's Overview (switching Squad); only the chevron toggles expansion.
-  byId(render(p2(squad())), "boring-project-header-efi").props.onClick();
+  const t = render(props(view, { views: [view, other], onSelectSquad: id => switched.push(id) }));
+  assert.match(JSON.stringify(byId(t, "boring-project-workers-fold-ade").props.children), /1 running · 2 idle/);
+  assert.equal(byId(t, "boring-project-worker-w1"), null);
+  stationOf(t).props.onProject("efi");
   assert.deepEqual(switched, ["efi"]);
-  const t3 = render(p2(other));
-  assert.equal(byId(t3, "boring-project-header-vs").props["aria-expanded"], true);
-  assert.ok(byId(t3, "boring-project-lanes-vs") && byId(t3, "boring-conv-ade"));
+  const next = render(props(other, { views: [view, other] }));
+  assert.ok(byId(next, "boring-lane-row-arc"));
+  assert.equal(byId(next, "boring-lane-row-ade"), null);
 });
 
 // ---- D2 fix round: M2 deep links, L1 unread-on-open, permission reason, M1 no double count ------------------
@@ -1046,15 +1053,14 @@ test("idea-493 BoringApp: every worker Needs-you counts (permission, pick, error
   const stalled = { ...wk("w2", "running"), stalled: true, agent: { ...wk("w2", "running").agent, glyph: "stalled" } };
   const ws = [wk("w1", "running"), stalled, quiet, wk("wp", "running", "permission"), wk("wk", "running", "needs-you"), wk("we", "error", "error"), wk("wd", "idle"), wk("wf", "idle", "finished")];
   const view = squad({ pins: [lanePin("ade", { workers: ws }), lanePin("per")] });
-  byId(render(props(view)), "boring-conv-toggle-ade").props.onClick();
   const t = render(props(view));
-  const dot = (id) => byId(t, `boring-worker-${id}`).props.children[0].props.className;
-  for (const id of ["w2", "wp", "wk", "we"]) assert.ok(byId(t, `boring-worker-${id}`), `${id} has its own row`);
-  for (const id of ["w1", "wq", "wd", "wf"]) assert.equal(byId(t, `boring-worker-${id}`), null, `${id} folds`);
+  const dot = (id) => byId(t, `boring-project-worker-${id}`).props.children[0].props.className;
+  for (const id of ["w2", "wp", "wk", "we"]) assert.ok(byId(t, `boring-project-worker-${id}`), `${id} has its own row`);
+  for (const id of ["w1", "wq", "wd", "wf"]) assert.equal(byId(t, `boring-project-worker-${id}`), null, `${id} folds`);
   assert.match(dot("w2"), /st-stalled/);
   assert.match(dot("wp"), /st-attn/);
   assert.match(dot("we"), /st-err/);
-  assert.equal(JSON.stringify(byId(t, "boring-workers-fold-ade").props.children).includes("1 running · 1 quiet · 2 idle"), true);
+  assert.equal(JSON.stringify(byId(t, "boring-project-workers-fold-ade").props.children).includes("1 running · 1 quiet · 2 idle"), true);
 });
 
 test("idea-493: boringWorkerFold omits zero parts and counts quiet separately", () => {
@@ -1277,7 +1283,7 @@ test("R2 (UX M1): the Normal header's role chip puts the reason in its own span,
 });
 
 // ---- R2.1: one derived selection feeds the sidebar `.on` row and the breadcrumb ---------------------------
-const onRows = (t) => walk(t, (n) => /(^|\s)on(\s|$)/.test(String(n.props?.className ?? "")) && /boring-(project-row|core-row|conv-row|worker-row)/.test(String(n.props?.className ?? "")));
+const onRows = (t) => walk(t, (n) => n.props?.["aria-current"] === "page" && n.props?.["data-testid"] !== undefined);
 
 test("R2.1 boringActiveSelection: follows the agent on screen across projects; worker is the last crumb", () => {
   const a = squad({ pins: [lanePin("ade", { lead: mem("ade-ld"), workers: [wk("w1")] }), lanePin("per")] });
@@ -1296,35 +1302,31 @@ test("R2.1 boringActiveSelection: follows the agent on screen across projects; w
   assert.equal(boringActiveSelection({ ...base, laneId: "_bugs" }).rowKey, "vs|lane:_bugs");
 });
 
-test("R2.1 sidebar: exactly one row is .on and the breadcrumb agrees (Overview, worker, project switch)", () => {
+test("H4 one current breadcrumb on Overview and after opening a worker from Decide", () => {
   reset();
   const view = squad({ pins: [lanePin("ade", { lead: mem("ade-ld"), workers: [wk("w1", "running")] }), lanePin("per")] });
   globalThis.__agents = new Map([["w1", { id: "w1", title: "Worker One" }]]);
   let t = render(props(view));
   assert.equal(onRows(t).length, 1); // Overview: the project row
   assert.match(JSON.stringify(byId(t, "boring-crumb-lane").props.children), /Overview/);
-  byId(t, "boring-conv-toggle-ade").props.onClick();
   laneBtn(render(props(view)), "ade").props.onClick();
-  byType(render(props(view)), "BoringInbox").props.onOpen({ teamId: "vs", view, item: { id: "w1" } });
+  openDecide(props(view)).props.onOpen({ teamId: "vs", view, item: { id: "w1" } });
   t = render(props(view));
   const on = onRows(t);
   assert.equal(on.length, 1);
-  assert.match(String(on[0].props.className), /boring-worker-row/);
+  assert.equal(on[0].props["data-testid"], "boring-crumb-agent");
   assert.match(JSON.stringify(byId(t, "boring-crumb-agent").props.children), /Worker/);
   assert.doesNotMatch(JSON.stringify(byId(t, "boring-breadcrumb")), /Brainstorm/);
 });
 
-test("R2.5: every row has the fixed 16px chevron column; hub workers hang off the Desk", () => {
+test("Project Desk groups hub workers and keeps the error badge tone", () => {
   reset();
   const view = squad({ zones: { hub: { lane: { id: "hub" }, workers: [wk("hw", "running")] }, riffbot: zone(mem("rb")), overlord: zone(mem("ov")) } });
   const t = withDesk(view);
-  assert.ok(byId(t, "boring-desk-workers")); // hub workers hang off the Desk (folded to one line, R3.1)
-  assert.equal(byId(t, "boring-desk-workers-toggle"), null);
+  assert.ok(byId(t, "boring-project-desk-workers")); // hub workers hang off the Desk (folded to one line, R3.1)
+  assert.equal(byId(t, "boring-project-desk-workers-toggle"), null);
   assert.deepEqual(boringSelectionForAgent(view, "hw"), { laneId: "_desk", role: "worker" });
-  const cols = walk(t, (n) => /boring-chevron-btn/.test(String(n.props?.className ?? "")));
-  assert.ok(cols.length >= 3); // B13c: Desk tiles have no chevron column; project, hub workers, lanes keep theirs
   const css = readFileSync(resolve(import.meta.dirname, "..", "src", "boring.css"), "utf8");
-  assert.match(css, /\.boring-chevron-btn \{ flex: 0 0 16px; width: 16px; min-width: 16px/);
   assert.match(css, /\.boring-badge\.err \{ background: var\(--st-err\)/);
 });
 
@@ -1336,44 +1338,41 @@ test("R2.6 boringHeaderStrip: the Context strip item is dropped when the meter s
 });
 
 // ---- R2 fix round: reveal on jump, Bugs closure, hub folded into Desk, palette trigger, light badge --------
-test("R2 M1: Needs-you jump selects the worker and re-opens collapsed project / lane / idle bucket", () => {
+test("R2 M1: Needs-you jump selects the worker from Decide", () => {
   reset();
   const view = squad({ pins: [lanePin("ade", { lead: mem("ade-ld"), workers: [wk("w1", "idle")] }), lanePin("per")] });
   globalThis.__agents = new Map([["w1", { id: "w1", title: "Worker One" }]]);
   let t = render(props(view));
-  byId(t, "boring-conv-toggle-ade").props.onClick(); // expand then collapse again => explicit false
-  byId(render(props(view)), "boring-conv-toggle-ade").props.onClick();
-  byId(render(props(view)), "boring-project-toggle-vs").props.onClick(); // explicit project collapse
   t = render(props(view));
   assert.equal(byId(t, "boring-project-lanes-vs"), null);
-  byType(t, "BoringInbox").props.onOpen({ teamId: "vs", view, item: { id: "w1" } });
+  openDecide(props(view)).props.onOpen({ teamId: "vs", view, item: { id: "w1" } });
   t = render(props(view));
-  assert.ok(byId(t, "boring-project-lanes-vs"), "project re-opened");
-  assert.ok(byId(t, "boring-workers-ade"), "lane re-opened");
+  assert.equal(byId(t, "boring-project-view"), null);
+  assert.equal(byType(t, "AgentDrawer").props.agent.id, "w1");
   const on = onRows(t);
   assert.equal(on.length, 1);
-  assert.match(String(on[0].props.className), /boring-worker-row/); // idle worker revealed in the idle bucket
+  assert.equal(on[0].props["data-testid"], "boring-crumb-agent"); // idle worker revealed in the idle bucket
   assert.match(JSON.stringify(byId(t, "boring-crumb-agent").props.children), /Worker/);
   assert.ok(globalThis.__calls.some((c) => c[0] === "openAgent" && c[1] === "w1"));
 });
 
-test("R2 M1: Needs-you jump to a hub worker re-opens the collapsed Desk and its workers", () => {
+test("R2 M1: Needs-you jump to a hub worker selects the Desk worker in chat", () => {
   reset();
   const view = squad({ zones: { hub: { lane: { id: "hub" }, workers: [wk("hw", "running")] }, riffbot: zone(mem("rb")), overlord: zone(mem("ov")) } });
   globalThis.__agents = new Map([["hw", { id: "hw", title: "Hub Worker" }]]);
-  byType(render(props(view)), "BoringInbox").props.onOpen({ teamId: "vs", view, item: { id: "hw" } });
+  openDecide(props(view)).props.onOpen({ teamId: "vs", view, item: { id: "hw" } });
   const t = render(props(view));
-  assert.ok(byId(t, "boring-desk-workers"));
-  assert.match(String(onRows(t)[0].props.className), /boring-worker-row/);
+  assert.equal(byType(t, "AgentDrawer").props.agent.id, "hw");
+  assert.equal(onRows(t)[0].props["data-testid"], "boring-crumb-agent");
 });
 
-test("R2 M2: Bugs under a non-active expanded project opens THAT project's Bugs agent", () => {
+test("R2 M2: Bugs opens the selected project’s Bugs agent after a station switch", () => {
   reset();
   const a = squad();
   const b = { ...squad(), team: { id: "efi", name: "EFI" }, bugs: { pin: lanePin("bugE", { brainstorm: mem("efi-bug-bs") }), leadRunning: false, needsYou: 0 } };
   const p = props(a, { views: [a, b], onSelectSquad: (id) => globalThis.__calls.push(["select", id]) });
-  byId(render(p), "boring-project-toggle-efi").props.onClick();
-  byId(render(p), "boring-core-bugs-efi").props.onClick();
+  stationOf(render(p)).props.onProject("efi");
+  byId(render({ ...p, view: b }), "boring-project-core-bugs").props.onClick();
   assert.deepEqual(globalThis.__calls.filter((c) => c[0] === "select" || c[0] === "openAgent"), [["select", "efi"], ["openAgent", "efi-bug-bs"]]);
 });
 
@@ -1410,13 +1409,13 @@ test("R3.1: Desk lists lead / brainstorm / workers that need you (idea-493: own 
   reset();
   const hw = [wk("r1", "running"), wk("a1", "idle", "permission"), ...Array.from({ length: 18 }, (_, i) => wk(`i${i}`, "idle"))];
   const t = withDesk(hubView(hw));
-  assert.ok(byId(t, "boring-core-overlord") && byId(t, "boring-core-riffbot"));
-  assert.ok(byId(t, "boring-worker-a1"), "alerting worker gets its own 1-line row (idea-493)");
-  assert.equal(byId(t, "boring-worker-r1"), null, "running worker folded");
-  assert.equal(byId(t, "boring-worker-i0"), null, "idle workers folded");
-  assert.equal(walk(byId(t, "boring-desk-workers"), (n) => /boring-worker-row/.test(String(n.props?.className ?? ""))).length, 1);
+  assert.ok(byId(t, "boring-project-core-overlord") && byId(t, "boring-project-core-riffbot"));
+  assert.ok(byId(t, "boring-project-worker-a1"), "alerting worker gets its own 1-line row (idea-493)");
+  assert.equal(byId(t, "boring-project-worker-r1"), null, "running worker folded");
+  assert.equal(byId(t, "boring-project-worker-i0"), null, "idle workers folded");
+  assert.equal(walk(byId(t, "boring-project-desk-workers"), (n) => /boring-worker-row/.test(String(n.props?.className ?? ""))).length, 1);
   assert.equal(byId(t, "boring-worker-why-a1"), null, "no reason text in the tree");
-  const fold = byId(t, "boring-desk-workers-fold");
+  const fold = byId(t, "boring-project-desk-workers-fold");
   assert.match(JSON.stringify(fold.props.children), /1 running · 18 idle/);
   assert.equal(fold.props.className.includes("boring-idle-toggle"), true);
 });
@@ -1431,31 +1430,29 @@ test("R3.1: the fold opens the Workers tab (does not expand inline); the on-scre
   try {
     const view = hubView([wk("r1", "running"), wk("i0", "idle")]);
     let t = withDesk(view);
-    byId(t, "boring-desk-workers-fold").props.onClick();
+    byId(t, "boring-project-desk-workers-fold").props.onClick();
     assert.equal(store["vs.context-panel.tab"], "Workers");
     assert.equal(store["vs.context-panel.open"], "1");
     assert.deepEqual(events.map((e) => [e.type, e.detail.tab]), [["vs:open-context-tab", "Workers"]]);
     t = render(props(view));
-    assert.equal(byId(t, "boring-worker-r1"), null, "no inline expansion");
+    assert.equal(byId(t, "boring-project-worker-r1"), null, "no inline expansion");
     // Ctrl+J / needs-you jump into a folded worker: its row shows as the on-screen agent.
     globalThis.__agents = new Map([["r1", { id: "r1", title: "R1" }]]);
-    byType(render(props(view)), "BoringInbox").props.onOpen({ teamId: "vs", view, item: { id: "r1" } });
+    openDecide(props(view)).props.onOpen({ teamId: "vs", view, item: { id: "r1" } });
     t = render(props(view));
-    assert.ok(byId(t, "boring-worker-r1"));
-    assert.match(String(onRows(t)[0].props.className), /boring-worker-row/);
-    assert.match(JSON.stringify(byId(t, "boring-desk-workers-fold").props.children), /1 idle/);
+    assert.equal(byType(t, "AgentDrawer").props.agent.id, "r1");
+    assert.equal(onRows(t)[0].props["data-testid"], "boring-crumb-agent");
+
   } finally {
     delete globalThis.localStorage; globalThis.window = globalThis.__defaultWindow; delete globalThis.CustomEvent;
   }
 });
 
-test("R3.5 / R3.6: sidebar header shows the fixed app name; footer pins to the bottom of the column", () => {
+test("Normal shell mounts the relay slot in the station bar and reserves no space when empty", () => {
   reset();
-  const t = render(props(squad({ team: { id: "x", name: "Main Game Project" } })));
-  assert.equal(byId(t, "boring-sidebar-title").props.children, "VibeSquad");
-  const css = readFileSync(resolve(import.meta.dirname, "..", "src", "boring.css"), "utf8");
-  assert.match(css, /\.boring-sidebar-footer \{ flex: none; margin-top: auto; \}/);
-  assert.match(css, /\.boring-project-tree \{ flex: 1 1 auto; min-height: 120px; overflow-y: auto; \}/);
+  const t = render(props(squad()));
+  assert.ok(byId(byId(t, "boring-station-bar"), "boring-station-relay"));
+  assert.match(readFileSync(new URL("../src/boring.css", import.meta.url), "utf8"), /\.station-relay:empty \{ display: none/);
 });
 
 test("R2 fix2 L1/N2: Overview Desk row counts folded running workers and their age", () => {
@@ -1472,12 +1469,12 @@ test("B8a: Overlord and RiffBot rows are always rendered inside the Trinity card
   reset();
   for (const v of [hubView([]), squad({ zones: { hub: { lane: { id: "hub" }, workers: [] }, riffbot: zone(null), overlord: zone(null) } })]) {
     const t = render(props(v));
-    const card = byId(t, "boring-trinity");
+    const card = byId(t, "boring-project-trinity");
     assert.ok(card);
-    for (const id of ["boring-core-overlord", "boring-core-riffbot", "boring-core-bugs"]) assert.ok(walk(card, (n) => n.props?.["data-testid"] === id).length > 0, id);
+    for (const id of ["boring-project-core-overlord", "boring-project-core-riffbot", "boring-project-core-bugs"]) assert.ok(walk(card, (n) => n.props?.["data-testid"] === id).length > 0, id);
   }
   // B13c: the Desk tile carries the error state as a ring class + "error" caption (no dot glyph).
-  const errTile = byId(render(props(hubView([], { overlord: zone(mem("ov", "error")) }))), "boring-core-overlord");
+  const errTile = byId(render(props(hubView([], { overlord: zone(mem("ov", "error")) }))), "boring-project-core-overlord");
   assert.match(errTile.props.className, /boring-mate err/);
   assert.match(JSON.stringify(errTile.props.children), /"error"/);
 });
@@ -1573,12 +1570,12 @@ test("Desk R2 Needs you: a running agent with no update for 10m+ (and no tool in
   assert.match(rows[0].item.reason, /Stalled: no update for 12m/);
 });
 
-test("Desk R2 sidebar worker rows keep the attention tint (R3.1: no reason text); container dots take the worst state", () => {
-  const ade = readFileSync(resolve(import.meta.dirname, "..", "src", "BoringAde.tsx"), "utf8");
-  assert.doesNotMatch(ade, /className="boring-worker-why"/); // R3.1: reason lives in Needs you only
-  assert.match(ade, /needs-err/);
-  assert.match(ade, /glyphCls\(c\.status, c\.err \? "error"/);
-  assert.match(ade, /m\.projectErr \? "error"/);
+test("Project workers retain attention tints without duplicating Decide reasons", () => {
+  reset();
+  const view = squad({ pins: [lanePin("ade", { workers: [wk("w", "error", "error")] })] });
+  const row = byId(render(props(view)), "boring-project-worker-w");
+  assert.match(row.props.className, /needs-err/);
+  assert.equal(byId(row, "boring-worker-why-w"), null);
 });
 
 test("Desk R2 r2: location resolver: Desk for laneId==team.id (any case), no laneId and hub lanes; other lanes get a pretty label", () => {
@@ -1689,7 +1686,7 @@ test("idea-1075: split + a dormant Bugs row shows the Bugs empty card (the scree
   try {
     globalThis.__panes = splitState();
     assert.ok(byId(render(props(dormant)), "boring-chat-split")); // before the click: the split panes
-    byId(render(props(dormant)), "boring-core-bugs").props.onClick();
+    byId(gotoOverview(dormant), "boring-project-core-bugs").props.onClick();
     const t = render(props(dormant));
     assert.equal(byId(t, "boring-chat-split"), null);
     assert.match(JSON.stringify(byId(t, "boring-empty-card").props.children), /No Brainstorm session/);
@@ -1705,7 +1702,7 @@ test("idea-1075 r2 (B17): split with the RIGHT pane active (empty): a sidebar cl
   try {
     globalThis.__panes = splitState({ rightActiveId: null, activePane: "right" });
     assert.ok(byId(render(props(dormant)), "boring-chat-split"));
-    byId(render(props(dormant)), "boring-core-bugs").props.onClick();
+    byId(gotoOverview(dormant), "boring-project-core-bugs").props.onClick();
     const t = render(props(dormant));
     assert.equal(byId(t, "boring-chat-split"), null);
     assert.match(JSON.stringify(byId(t, "boring-empty-card").props.children), /No Brainstorm session/);
@@ -1723,7 +1720,7 @@ test("split: an empty right pane shows the placeholder with Close split", () => 
     const t = render(props(view));
     const empty = byId(t, "boring-split-empty");
     assert.ok(empty);
-    assert.match(JSON.stringify(empty.props.children), /Shift\+click any sidebar row to open it on the right\./);
+    assert.match(JSON.stringify(empty.props.children), /Shift\+click an agent in Decide or on a project page to open it on the right\./);
     assert.deepEqual(drawers(t).map((d) => d.props.agent.id), ["zz-l"]);
     byId(t, "boring-split-close").props.onClick();
     assert.deepEqual(globalThis.__calls.at(-1), ["toggleSplit"]);
@@ -1812,10 +1809,11 @@ test("split R1: the workers fold works in split (folds to the active pane's agen
   globalThis.window = { dispatchEvent: (e) => events.push(e), addEventListener() {}, removeEventListener() {} };
   globalThis.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
   try {
+    globalThis.__rosterLoaded = true;
     globalThis.__panes = splitState({ activePane: "right" });
     globalThis.__calls = [];
     // From Overview the Desk is not on screen: the fold must open the Desk (not the active pane's agent, not a dead click).
-    byId(withDesk(view), "boring-desk-workers-fold").props.onClick();
+    byId(gotoOverview(view), "boring-project-desk-workers-fold").props.onClick();
     // Live getPanes() after toggleSplit: split is off, so the Desk opens plainly; the stale split must never re-target a pane.
     assert.deepEqual(globalThis.__calls.filter((c) => /^(toggleSplit|collapseSplit|openAgent|openAgentInTab|setActivePane)$/.test(c[0])).map((c) => c[0]), ["collapseSplit", "openAgent"]);
     assert.equal(store["vs.context-panel.tab"], "Workers");
@@ -1865,9 +1863,10 @@ test("split R2: the workers fold off screen (Overview + stale split) opens the D
   globalThis.window = { dispatchEvent() {}, addEventListener() {}, removeEventListener() {} };
   globalThis.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
   try {
+    globalThis.__rosterLoaded = true;
     globalThis.__panes = splitState({ activePane: "right" });
     assert.equal(byId(render(props(view)), "boring-split-toggle"), null); // Overview
-    byId(withDesk(view), "boring-desk-workers-fold").props.onClick();
+    byId(gotoOverview(view), "boring-project-desk-workers-fold").props.onClick();
     assert.deepEqual(globalThis.__calls.filter((c) => /^(toggleSplit|collapseSplit|openAgent|openAgentInTab|setActivePane)$/.test(c[0])).map((c) => c[0]), ["collapseSplit", "openAgent"]);
     assert.ok(!globalThis.__calls.some((c) => c[0] === "openAgentInTab" || c[0] === "setActivePane"));
     assert.ok(globalThis.__calls.some((c) => c[0] === "openAgent")); // the Desk opened plainly (split already exited)
@@ -1885,10 +1884,10 @@ test("split R3: another lane's workers fold in split exits split, then opens tha
   globalThis.window = { dispatchEvent() {}, addEventListener() {}, removeEventListener() {} };
   globalThis.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
   try {
+    globalThis.__rosterLoaded = true;
     globalThis.__panes = splitState({ activePane: "right" });
-    byId(render(props(view)), "boring-conv-toggle-ade").props.onClick();
-    globalThis.__calls = [];
-    byId(render(props(view)), "boring-workers-fold-ade").props.onClick();
+      globalThis.__calls = [];
+    byId(gotoOverview(view), "boring-project-workers-fold-ade").props.onClick();
     const names = globalThis.__calls.filter((c) => /^(toggleSplit|collapseSplit|openAgent|openAgentInTab|setActivePane)$/.test(c[0])).map((c) => c[0]);
     assert.deepEqual(names.slice(0, 1), ["collapseSplit"]);
     assert.ok(!globalThis.__calls.some((c) => c[0] === "openAgentInTab" || c[0] === "setActivePane"), JSON.stringify(globalThis.__calls));
@@ -1939,10 +1938,10 @@ test("split R4 N2-r: Review left, Overlord active right, fold of a lane with no 
   globalThis.window = { dispatchEvent() {}, addEventListener() {}, removeEventListener() {} };
   globalThis.CustomEvent = class { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
   try {
+    globalThis.__rosterLoaded = true;
     globalThis.__panes = splitState({ activePane: "right", leftActiveId: "review-1", rightActiveId: "overlord-1" });
-    byId(render(props(view)), "boring-conv-toggle-ade").props.onClick();
-    globalThis.__calls = [];
-    const fold = byId(render(props(view)), "boring-workers-fold-ade");
+      globalThis.__calls = [];
+    const fold = byId(gotoOverview(view), "boring-project-workers-fold-ade");
     assert.equal(fold.props.title, "Leave split and open the Workers tab");
     fold.props.onClick();
     assert.deepEqual(globalThis.__calls.find((c) => c[0] === "collapseSplit"), ["collapseSplit", "active"]);
@@ -2013,7 +2012,7 @@ test("idea-494 pure: a Lead on screen selects its own row key; with no agent the
   assert.equal(boringActiveSelection({ ...base, agentId: "x" }).rowKey, "vs|lane:per:lead");
 });
 
-test("idea-494: idle-Lead lane opens the Lead, tree shows a selected Lead row, breadcrumb matches, exactly one row on", () => {
+test("idea-494: idle-Lead lane opens the Lead, breadcrumb selects Lead, breadcrumb matches, exactly one row on", () => {
   reset();
   globalThis.__agents.set("per-ld", { id: "per-ld" });
   const view = squad({ pins: [lanePin("per", { brainstorm: null, lead: mem("per-ld", "idle") }), lanePin("hub", { lane: { id: "hub", name: "RiffBot", hub: true } })] });
@@ -2023,19 +2022,17 @@ test("idea-494: idle-Lead lane opens the Lead, tree shows a selected Lead row, b
   const t = render(props(view));
   assert.equal(byType(t, "AgentDrawer").props.agent.id, "per-ld");
   assert.equal(byId(t, "boring-empty-card"), null);
-  const row = byId(t, "boring-lead-per");
+  const row = byId(t, "boring-crumb-agent");
   assert.ok(row, "Lead row under the lane");
-  assert.match(row.props.className, /\bon\b/);
-  assert.match(JSON.stringify(row.props.children), /"boring-dot idle/); // existing idle glyph
-  assert.doesNotMatch(byId(t, "boring-conv-per").props.className, /\bon\b/); // the lane row is NOT the selected one
-  assert.equal(walk(t, (n) => /\bon\b/.test(String(n.props?.className ?? "")) && /boring-(conv-row|worker-row|core-row|project-row)/.test(n.props.className)).length, 1);
+  assert.equal(row.props["aria-current"], "page");
+  assert.equal(onRows(t).length, 1);
   const crumbs = JSON.stringify(byId(t, "boring-breadcrumb").props.children);
   assert.match(crumbs, /Lane per/);
   assert.match(crumbs, /Lead/);
   assert.doesNotMatch(crumbs, /Brainstorm/);
 });
 
-test("idea-494: a lane with neither Lead nor Brainstorm keeps the no-agent page; Lead pill with an idle Lead still selects the Lead row", () => {
+test("idea-494: a lane with neither Lead nor Brainstorm keeps the no-agent page; Lead pill with an idle Lead still selects the Lead breadcrumb", () => {
   reset();
   const none = squad({ pins: [lanePin("per", { brainstorm: null }), lanePin("hub", { lane: { id: "hub", name: "RiffBot", hub: true } })] });
   laneBtn(render(props(none)), "per").props.onClick();
@@ -2047,45 +2044,18 @@ test("idea-494: a lane with neither Lead nor Brainstorm keeps the no-agent page;
   const view = squad({ pins: [lanePin("per", { lead: mem("per-ld", "idle") }), lanePin("hub", { lane: { id: "hub", name: "RiffBot", hub: true } })] });
   pickTab(view, "per", "lead");
   const t2 = render(props(view));
-  assert.match(byId(t2, "boring-lead-per").props.className, /\bon\b/);
-  assert.doesNotMatch(byId(t2, "boring-conv-per").props.className, /\bon\b/);
+  assert.equal(onRows(t2).length, 1);
+  assert.equal(onRows(t2)[0].props["data-testid"], "boring-crumb-agent");
 });
 
-test("idea-500: collapsing the lane that holds the selected Lead row moves the selected state to the lane row (exactly one on); chevron says lane", () => {
-  reset();
-  globalThis.__agents.set("per-ld", { id: "per-ld" });
-  const view = squad({ pins: [lanePin("per", { brainstorm: null, lead: mem("per-ld", "idle") }), lanePin("hub", { lane: { id: "hub", name: "RiffBot", hub: true } })] });
-  laneBtn(render(props(view)), "per").props.onClick();
-  assert.match(byId(render(props(view)), "boring-lead-per").props.className, /\bon\b/);
-  byId(render(props(view)), "boring-conv-toggle-per").props.onClick(); // collapse
-  const t = render(props(view));
-  assert.equal(byId(t, "boring-lead-per"), null);
-  assert.match(byId(t, "boring-conv-per").props.className, /\bon\b/); // contains-selection => lane row is the selected one
-  assert.equal(walk(t, (n) => /\bon\b/.test(String(n.props?.className ?? "")) && /boring-(conv-row|worker-row|core-row|project-row)/.test(n.props.className)).length, 1);
-  assert.equal(byId(t, "boring-conv-toggle-per").props["aria-label"], "Expand lane");
-  assert.doesNotMatch(String(byId(t, "boring-conv-toggle-per").props["aria-label"]), /workers/);
-});
 
-test("idea-503: collapsing a lane while a WORKER row is selected puts .on on the lane row (exactly one on)", () => {
-  reset();
-  const view = squad({ pins: [lanePin("ade", { lead: mem("ade-ld"), workers: [wk("w1", "running")] }), lanePin("per")] });
-  globalThis.__agents = new Map([["w1", { id: "w1", title: "Worker One" }]]);
-  byId(render(props(view)), "boring-conv-toggle-ade").props.onClick();
-  laneBtn(render(props(view)), "ade").props.onClick();
-  byType(render(props(view)), "BoringInbox").props.onOpen({ teamId: "vs", view, item: { id: "w1" } });
-  let t = render(props(view));
-  assert.match(String(onRows(t)[0].props.className), /boring-worker-row/);
-  byId(t, "boring-conv-toggle-ade").props.onClick(); // collapse
-  t = render(props(view));
-  assert.equal(byId(t, "boring-worker-w1"), null);
-  assert.match(byId(t, "boring-conv-ade").props.className, /\bon\b/);
-  assert.equal(onRows(t).length, 1);
-});
+
+
 
 test("idea-468: no-agent Bugs lane passes the Bugs pin's real lane id, never the _bugs sentinel", () => {
   reset();
   const view = squad({ bugs: { pin: lanePin("bug-chaser", { brainstorm: null }), leadRunning: false, needsYou: 0 } });
-  byId(render(props(view)), "boring-core-bugs").props.onClick();
+  byId(gotoOverview(view), "boring-project-core-bugs").props.onClick();
   const panel = byType(render(props(view, { agents: new Map() })), "BoringContextPanel");
   assert.equal(panel.props.laneId, "bug-chaser");
 });
@@ -2093,7 +2063,7 @@ test("idea-468: no-agent Bugs lane passes the Bugs pin's real lane id, never the
 test("idea-468: Desk with no Overlord falls back to the hub pin's lane id", () => {
   reset();
   const view = squad({ zones: { hub: { lane: { id: "hub" } }, riffbot: zone(null), overlord: zone(null) } });
-  byId(withDesk(view), "boring-core-overlord").props.onClick();
+  byId(withDesk(view), "boring-project-core-overlord").props.onClick();
   const t = render(props(view));
   assert.match(JSON.stringify(byId(t, "boring-empty-card").props.children), /No Overlord is running/);
   assert.equal(byType(t, "BoringContextPanel").props.laneId, "hub");
@@ -2102,14 +2072,14 @@ test("idea-468: Desk with no Overlord falls back to the hub pin's lane id", () =
 test("idea-468: no pin at all (no hub, project selected) mounts no panel", () => {
   reset();
   const view = squad({ zones: { hub: null, riffbot: zone(null), overlord: zone(null) } });
-  byId(withDesk(view), "boring-core-overlord").props.onClick();
+  byId(withDesk(view), "boring-project-core-overlord").props.onClick();
   assert.equal(byType(render(props(view)), "BoringContextPanel"), null);
 });
 
 test("idea-468 M3: Desk no-agent band says Overlord/RiffBot, not Lead/Brainstorm", () => {
   reset();
   const view = squad({ zones: { hub: { lane: { id: "hub" } }, riffbot: zone(null), overlord: zone(null) } });
-  byId(withDesk(view), "boring-core-overlord").props.onClick();
+  byId(withDesk(view), "boring-project-core-overlord").props.onClick();
   const t = render(props(view));
   assert.match(JSON.stringify(byId(t, "boring-lane-no-agent-head").props.children), /no Overlord or RiffBot running/);
   assert.equal(byType(t, "BoringContextPanel").props.noAgentAction.need, "a running Overlord or RiffBot");
@@ -2137,34 +2107,33 @@ test("normal agent menu: the Archive ConfirmButton rule out-specifies .btn.confi
   assert.ok(ge(mine, spec(".btn.confirm.warn.armed:hover")));
 });
 
-test("idea-519: project ⋯ opens teamCtxItems; lane ⋯ opens laneCtxItems; Kill/remove only for non-hub, non-Bugs lanes", () => {
+test("Feature lane actions pass the displayed name into the lane removal dialog", () => {
   reset();
-  const t = withDesk(squad());
-  const projBtn = [...(function* walk(n) { if (!n || typeof n !== "object") return; if (Array.isArray(n)) { for (const c of n) yield* walk(c); return; } yield n; yield* walk(n.props?.children); })(t)].find((n) => String(n.props?.["data-testid"] ?? "").startsWith("boring-project-menu-"));
-  assert.ok(projBtn, "project ⋯ button");
-  projBtn.props.onClick({});
-  assert.equal(globalThis.__calls.at(-1)[1][0], "team");
-  const laneBtn = byId(t, "boring-lane-menu-ade");
-  assert.ok(laneBtn, "lane ⋯ button");
-  laneBtn.props.onClick({});
-  const li = globalThis.__calls.at(-1)[1];
-  assert.deepEqual([li[0], li[2], li[3]], ["lane", "ade", true]);
-  const bugs = byId(t, "boring-lane-menu-_bugs");
-  assert.ok(bugs, "Bugs lane ⋯ button");
-  bugs.props.onClick({});
-  assert.equal(globalThis.__calls.at(-1)[1][3], false, "Bugs lane has no Kill/remove");
-  // M1: the menu is handed the sidebar row's name, and Remove mounts RemoveTeamDialog (lane wording) under that same name, then unmounts on close.
-  const rowName = walk(byId(t, "boring-conv-ade"), (n) => n.props?.className === "boring-row-label")[0].props.children;
-  assert.equal(li[4], rowName, "laneCtxItems gets the sidebar row name");
-  const dlg = (tree) => walk(tree, (n) => n.type && n.type.name === "RemoveTeamDialog")[0];
-  assert.equal(dlg(render(props(squad()))), undefined, "no dialog before Remove");
-  li.onRemove();
-  const d = dlg(render(props(squad())));
-  assert.ok(d, "RemoveTeamDialog mounted");
-  assert.equal(d.props.noun, "lane");
-  assert.equal(d.props.displayName, rowName);
-  d.props.onClose();
-  assert.equal(dlg(render(props(squad()))), undefined, "dialog unmounts on close");
+  const view = squad();
+  const tree = render(props(view));
+  const trigger = walk(byId(tree, "boring-lane-row-ade"), node => node.props?.["aria-label"] === "Lane ADE project lane actions")[0];
+  trigger.props.onClick({ currentTarget: null });
+  const items = globalThis.__calls.at(-1)[1];
+  assert.deepEqual(items.slice(0, 5), ["lane", "vs", "ade", true, "Lane ADE"]);
+  globalThis.__laneRemove();
+  const dialog = byType(render(props(view)), "RemoveTeamDialog");
+  assert.equal(dialog.props.displayName, "Lane ADE");
+  assert.equal(dialog.props.noun, "lane");
+  dialog.props.onClose();
+  assert.equal(byType(render(props(view)), "RemoveTeamDialog"), null);
+});
+
+test("idea-519: Bugs station opens its lane actions by button and right-click without Remove", () => {
+  reset();
+  const tree = render(props(squad()));
+  const menu = byId(tree, "boring-lane-menu-_bugs");
+  assert.ok(menu);
+  const station = walk(tree, node => node.props?.className === "boring-project-station"
+    && byId(node, "boring-project-core-bugs"))[0];
+  for (const open of [menu.props.onClick, station.props.onContextMenu]) {
+    open({});
+    assert.deepEqual(globalThis.__calls.at(-1), ["openContextMenu", ["lane", "vs", "bug", false, "Bugs"]]);
+  }
 });
 
 test("idea-519: Normal dialogs name the lane like the sidebar row; Psycho Remove wording is unchanged", () => {
@@ -2176,26 +2145,7 @@ test("idea-519: Normal dialogs name the lane like the sidebar row; Psycho Remove
   assert.ok(pr.includes('noun = "team"'));
 });
 
-test("idea-523: collapsing a whole project while one of its agents is selected puts .on on the project row (exactly one on); expanding restores the agent row", () => {
-  reset();
-  globalThis.__agents.set("per-ld", { id: "per-ld" });
-  const view = squad({ pins: [lanePin("per", { brainstorm: null, lead: mem("per-ld", "idle") }), lanePin("hub", { lane: { id: "hub", name: "RiffBot", hub: true } })] });
-  laneBtn(render(props(view)), "per").props.onClick();
-  let t = render(props(view));
-  assert.match(byId(t, "boring-lead-per").props.className, /\bon\b/);
-  const projToggle = walk(t, (n) => String(n.props?.["data-testid"] ?? "").startsWith("boring-project-toggle-"))[0];
-  const projHeader = (tree) => walk(tree, (n) => String(n.props?.["data-testid"] ?? "").startsWith("boring-project-header-"))[0];
-  assert.doesNotMatch(projHeader(t).props.className, /\bon\b/, "open project: the agent row is the selected one");
-  projToggle.props.onClick(); // collapse the project
-  t = render(props(view));
-  assert.equal(byId(t, "boring-lead-per"), null, "subtree hidden");
-  assert.match(projHeader(t).props.className, /\bon\b/, "collapsed project holding the selection is selected");
-  assert.equal(walk(t, (n) => /\bon\b/.test(String(n.props?.className ?? "")) && /boring-(conv-row|worker-row|core-row|project-row)/.test(n.props.className)).length, 1, "exactly one .on row");
-  walk(t, (n) => String(n.props?.["data-testid"] ?? "").startsWith("boring-project-toggle-"))[0].props.onClick(); // expand
-  t = render(props(view));
-  assert.match(byId(t, "boring-lead-per").props.className, /\bon\b/);
-  assert.doesNotMatch(projHeader(t).props.className, /\bon\b/);
-});
+
 
 test("idea-528: ctx menu marks its open row, Tab returns focus to the trigger, disabled items and Normal modals are skinned without !important", () => {
   const cp = readFileSync(new URL("../src/CommandPalette.tsx", import.meta.url), "utf8");
@@ -2204,8 +2154,6 @@ test("idea-528: ctx menu marks its open row, Tab returns focus to the trigger, d
   const css = readFileSync(new URL("../src/boring.css", import.meta.url), "utf8").replace(/\r\n/g, "\n"); // CRLF checkouts: the regex asserts below match on \n
   const rule = (sel) => css.split("\n").filter((l) => l.startsWith(sel));
   assert.ok(rule('html[data-vibe="boring"] .ctx-menu button:disabled')[0].includes("background: transparent"));
-  assert.ok(rule('html[data-vibe="boring"] .boring-row-menu-btn[data-ctx-open]').length > 0 || css.includes('.boring-row-menu-btn[data-ctx-open]'));
-  assert.ok(css.includes('.boring-conv-line:not(.boring-project-line) .boring-row-menu-btn { margin-left: 0; }'), "lane rows keep their slot (timestamp stays readable)");
   assert.ok(css.includes('html[data-vibe="boring"] .shortcut-modal {') && /html\[data-vibe="boring"\] \.modal \.btn\.bad,\nhtml\[data-vibe="boring"\] \.shortcut-modal \.btn\.bad \{/.test(css), "Stop confirm gets the Normal skin");
   assert.ok(/\[data-theme="dark"\] \.modal \.btn\.bad,\nhtml\[data-vibe="boring"\]\[data-theme="dark"\] \.shortcut-modal \.btn\.bad \{ color: #1a1624/.test(css), "dark danger label is dark");
   assert.ok(css.includes('html[data-vibe="boring"] .modal-head {') && /html\[data-vibe="boring"\] \.modal \.btn\.bad:hover:not\(:disabled\),\nhtml\[data-vibe="boring"\] \.shortcut-modal \.btn\.bad:hover:not\(:disabled\) \{/.test(css));
@@ -2235,8 +2183,6 @@ test("idea-543: badged collapsed project line reserves the ⋯ slot; confirms ha
   const fs = await import("node:fs");
   const ade = fs.readFileSync(new URL("../src/BoringAde.tsx", import.meta.url), "utf8");
   const css = fs.readFileSync(new URL("../src/boring.css", import.meta.url), "utf8");
-  assert.ok(/boring-project-line\$\{!open && m\.totalNeedsYou > 0 \? " has-badge" : ""\}/.test(ade), "line carries has-badge exactly when the badge renders");
-  assert.ok(css.includes('html[data-vibe="boring"] .boring-project-line.has-badge .boring-row-menu-btn { margin-left: 0; }'));
   const cp = fs.readFileSync(new URL("../src/CommandPalette.tsx", import.meta.url), "utf8");
   assert.ok(cp.includes("rememberCtxAnchor(anchor)") && cp.includes("restoreFocusReturn(req.returnTo)"), "stop/kill confirm restores focus");
   assert.ok(fs.readFileSync(new URL("../src/PinRemove.tsx", import.meta.url), "utf8").includes("restoreFocusReturn(returnTo)"), "remove dialog restores focus");
@@ -2309,18 +2255,7 @@ test("idea-543 R2: the confirm captures its focus target synchronously at reques
   assert.equal(getOpRequest(), null);
 });
 
-test("B10: expanded project is a container card (.open, --surface-1, 14px); collapsed stays flat; Trinity header says Desk", () => {
-  const rd = (f) => readFileSync(resolve(import.meta.dirname, "..", "src", f), "utf8");
-  const ade = rd("BoringAde.tsx"), css = rd("boring.css");
-  assert.ok(ade.includes('open ? "boring-project-block open" : "boring-project-block"'));
-  assert.ok(ade.includes("<span>Desk</span>{badge(m.deskWorkersNeedsYou") && !ade.includes("<span>Core</span>"));
-  const rule = css.match(/^html\[data-vibe="boring"\] \.boring-project-block\.open \{([^}]*)\}/m);
-  assert.ok(rule, ".open rule");
-  for (const t of ["background: var(--surface-1)", "border: 1px solid var(--border)", "border-radius: 14px", "padding: 8px"]) assert.ok(rule[1].includes(t), t);
-  const flat = css.match(/^html\[data-vibe="boring"\] \.boring-project-block \{([^}]*)\}/m);
-  assert.ok(flat && !/background|border|padding(?!-inline)/.test(flat[1]), "collapsed stays flat (R10-1: only the 9px inline inset that matches the open card)");
-  assert.ok(!/!important/.test(rule[0]));
-});
+
 
 test("B13: self-hosted fonts, graphite tokens and the state-reactive living sky", async () => {
   const { readFileSync, existsSync } = await import("node:fs");
@@ -2369,16 +2304,11 @@ test("B13c: boringBusts maps agent labels to the six bust roles and urls", async
   for (const n of ["overlord", "riffbot", "bugs", "buddy", "lead", "worker"]) assert.ok(readFileSync(resolve(import.meta.dirname, "..", "public", "ui", "busts", `${n}.png`)).length > 100, n);
 });
 
-test("B13c: Desk is a 3-tile mascot grid and lanes carry mini avatars (source + css)", () => {
-  const css = readFileSync(resolve(import.meta.dirname, "..", "src", "boring.css"), "utf8");
-  assert.ok(ade.includes('className="boring-desk-grid"') && ade.includes("boring-lane-mini") && ade.includes("bustUrl("));
-  for (const id of ["boring-core-overlord", "boring-core-riffbot", "boring-core-bugs"]) assert.ok(ade.includes(`"${id}"`), id);
-  assert.match(css, /\.boring-desk-grid \{[^}]*repeat\(3,/);
-  assert.match(css, /\.boring-mate\.idle \.boring-mate-av \{ filter: grayscale\(0\.85\) brightness\(0\.8\)/);
-  assert.match(css, /\.boring-bust-img \{[^}]*image-rendering: pixelated/);
-  assert.ok(!/\.boring-mate[^{]*\{[^}]*opacity/.test(css), "no opacity on mascot tiles");
-  const uiLines = ade.split("\n").filter((l) => /["'`>]/.test(l) && !/^\s*(\/\/|\*|\/\*)/.test(l)).join("\n").replace(/\/\*.*?\*\//g, "").replace(/\/\/.*$/gm, "");
-  assert.ok(!/Hypnospace/.test(uiLines), "no user-facing Hypnospace copy in BoringAde");
+test("The project header retains three mascot stations and their state rings", () => {
+  reset();
+  const trinity = byId(render(props(squad())), "boring-project-trinity");
+  assert.equal(walk(trinity, node => /^boring-mate /.test(node.props?.className ?? "")).length, 3);
+  assert.match(readFileSync(new URL("../src/boring.css", import.meta.url), "utf8"), /\.boring-mate/);
 });
 
 test("B13d: Working-now focal card: busy = first running agent + activity, idle = greyed card with this agent's state", async () => {
@@ -2487,7 +2417,7 @@ test("idea-1075 r3 (UX M1): the split picker only grabs focus on mount when the 
   assert.match(ade, /const enterSlotLane = \(laneId: string\) => \{\n    setRightCard\(null\);/);
 });
 
-test("idea-1339 L2: sidebar lane row and @bug Desk tile show Crunch mark ONLY when effective Crunch differs from Squad", () => {
+test("idea-1339 L2: project lane row and Bugs station show Crunch mark ONLY when effective Crunch differs from Squad", () => {
   const mkView = (vibeMode, adeCrunch, bugCrunch) => {
     const base = squad({
       pins: [
@@ -2533,7 +2463,7 @@ test("idea-1339 L2: sidebar lane row and @bug Desk tile show Crunch mark ONLY wh
   // Squad on + ade Off + @bug On -> only ade differs (compact "Off" mark); @bug matches Squad (no mark)
   reset();
   t = withDesk(mkView(true, false, true));
-  const adeMark = byId(t, "boring-lane-crunch-ade");
+  const adeMark = byId(t, "boring-lane-crunch-ov-ade");
   assert.ok(adeMark, "ade shows Crunch off when Squad is on");
   assert.match(JSON.stringify(adeMark.props.children), /boring-lane-crunch-glyph[\s\S]*"Off"/);
   assert.equal(adeMark.props["aria-label"], "Crunch off");

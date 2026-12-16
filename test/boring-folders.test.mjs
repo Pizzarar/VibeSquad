@@ -37,30 +37,29 @@ test("isViewAsleep / filterAwakeViews drop asleep-folder projects only", () => {
   assert.deepEqual(F.filterAwakeViews(views, folders).map((v) => v.team.id), ["a", "c", "d"]);
 });
 
-test("R11 fixes (source): Ctrl+J skips asleep projects, honest Wake label, muted badge, a11y, open-folder migration", () => {
+test("R11 fixes (source): Ctrl+J skips asleep projects, honest Wake label, a11y, open-folder migration", () => {
   const app = read("App.tsx");
   const ade = read("BoringAde.tsx");
-  const css = read("boring.css");
-  // Ctrl+J target = top of the awake-only list: asleep projects are filtered out first.
-  assert.match(app, /topNeedsYouId\(filterAwakeViews\(derived\(\)\.views, getFolders\(\)\)/);
+  const home = read("BoringHome.tsx");
+  assert.match(app, /topNeedsYouId\(filterAwakeViews\(derived\(\)\.views, getFolders\(\)/);
   assert.deepEqual(F.filterAwakeViews(views, folders).map((v) => v.team.id).filter((id) => id === "b" || id === "e"), []);
   assert.match(ade, /Wake project/);
   assert.match(ade, /op: "setTeamFolder", teamId: view\.team\.id, folder: null/);
-  assert.match(ade, /aria-label=\{`Sleep \$\{g\.folder\.name\}`\} aria-pressed=\{asleep\}/);
-  assert.match(ade, /migrateOpenFolder\(f\.name, n\)/);
-  assert.match(ade, /migrateOpenFolder\(f\.name\)/);
-  assert.ok(!/\.boring-badge\.muted \{[^}]*opacity/.test(css));
-  assert.match(css, /\.boring-badge\.muted \{[^}]*background: transparent[^}]*border: 1px solid var\(--border\)/);
-  assert.match(css, /\[data-theme="light"\] \.boring-badge:not\(\.muted\) \{ color: #ffffff !important/);
+  assert.match(home, /aria-label=\{`\$\{folder\.asleep \? "Wake" : "Sleep"\} folder \$\{folder\.name\}\x60\}/);
+  assert.match(home, /migrateOpenFolder\(folder\.name, name\)/);
+  assert.match(home, /migrateOpenFolder\(folder\.name\)/);
 });
 
-test("R11-6/R11-2 (source): light .err badge stays red; muted folder badge drops legacy .badge", () => {
+test("R11-6/R11-2 (source): light error badge stays red and asleep group uses Home badges", () => {
   const css = read("boring.css");
-  const ade = read("BoringAde.tsx");
+  const home = read("BoringHome.tsx");
+  const homeCss = read("boringHome.css");
   assert.match(css, /\[data-theme="light"\] \.boring-badge:not\(\.muted\):not\(\.err\) \{ background: #8a5700/);
   assert.match(css, /\.boring-badge\.err \{ background: var\(--st-err\)/);
   assert.doesNotMatch(css, /\.boring-badge:not\(\.muted\) \{ background: #8a5700/);
-  assert.match(ade, /asleep \? `boring-badge\$\{g\.err \? " err" : ""\} muted` : `badge boring-badge/);
+  assert.match(home, /folder\.asleep && <span className="home-badge">Asleep/);
+  assert.match(home, /className="home-badge" data-status=\{err \? "error" : "needs you"\}/);
+  assert.match(homeCss, /\.home-badge\[data-status="error"\].*color: var\(--st-err\)/);
 });
 
 test("folderSlug", () => assert.equal(F.folderSlug("Back log!"), "back-log"));
@@ -78,32 +77,28 @@ test("patchTeamsFolder PATCHes /api/teams and refreshes; surfaces server errors"
   assert.deepEqual(bad, { ok: false, error: "conflict" });
 });
 
-test("sidebar wiring (source): folder rows, toggle, asleep bar, awake-only inbox, menu items, R10 polish", () => {
+test("Home wiring (source): folder rows, toggle, asleep bar, awake-only inbox, menu items, R10 polish", () => {
   const ade = read("BoringAde.tsx");
   const pal = read("CommandPalette.tsx");
   const app = read("App.tsx");
-  const css = read("boring.css");
-  assert.match(ade, /boring-folder-row-\$\{slug\}/);
-  assert.match(ade, /boring-folder-sleep-\$\{slug\}/);
-  assert.match(ade, /vs\.boringOpenFolders/);
-  assert.match(ade, /openFolders\[g\.folder\.name\] === true/); // collapsed by default
-  assert.match(ade, /💤/);
-  assert.match(ade, /Rename folder…/);
-  assert.match(ade, /Delete folder/);
+  const home = read("BoringHome.tsx");
+  assert.match(home, /aria-label=\{folder\.name\} className="home-folder"/);
+  assert.match(home, /op: "setFolderAsleep", name: folder\.name, asleep: !folder\.asleep/);
+  assert.match(home, /vs\.boringOpenFolders/);
+  assert.match(home, /open=\{openFolders\[folder\.name\] \?\? !folder\.asleep\}/);
+  assert.match(home, />Asleep<\/span>/);
+  assert.match(home, /Rename folder…/);
+  assert.match(home, /Delete folder/);
   assert.match(ade, /<BoringInbox views=\{awakeViews\}/);
   assert.match(ade, /boring-asleep-bar/);
   assert.match(ade, /boring-asleep-wake-btn/);
   assert.match(ade, /Asleep · Automated wake-ups paused/);
-  assert.ok(ade.indexOf("partition.activeViews.map(renderProject)") < ade.indexOf("partition.folderGroups.map"));
+  assert.match(home, /activeViews\.map[\s\S]*folderGroups\.map/);
   assert.match(pal, /Move to \$\{f\.name\}/);
   assert.match(pal, /Remove from folder/);
   assert.match(pal, /New folder…/);
   assert.match(app, /useAttentionTitle\(filterAwakeViews\(/);
   assert.match(app, /folders=\{getFolders\(\)\}/);
-  assert.match(ade, /className="boring-row-label" title=/);
-  assert.match(css, /\.boring-project-block \{[^}]*padding-inline: 9px/);
-  const added = css.slice(css.indexOf("B11b: sidebar project folders"));
-  assert.ok(!/!important|@media/.test(added.slice(0, 3000)));
   assert.ok(!/Hypnospace/.test(ade.replace(/\/\/.*|\/\*[\s\S]*?\*\//g, "")));
 });
 
@@ -142,20 +137,19 @@ test("B11d lastFolder helpers: set/get/clear, rename, delete, corrupt JSON, no l
   });
 });
 
-test("B11d (source): Back to <lastFolder>, Remove/Wake remember folder, R11-5/R11-7 CSS", () => {
+test("B11d (source): Back to <lastFolder>, Remove/Wake remember folder, Home sleep and folder migration", () => {
   const cp = read("CommandPalette.tsx");
   const ade = read("BoringAde.tsx");
-  const css = read("boring.css");
+  const home = read("BoringHome.tsx");
   assert.match(cp, /getLastFolder\(view\.team\.id\)/);
   assert.match(cp, /label: `Back to \$\{back\}`/);
   assert.match(cp, /f\.name !== back/);
   assert.match(cp, /if \(r\.ok\) setLastFolder\(view\.team\.id, cur\)/);
   assert.match(cp, /if \(r\.ok\) setLastFolder\(view\.team\.id, null\)/);
   assert.match(ade, /setLastFolder\(view\.team\.id, prev \?\? null\)/);
-  assert.match(ade, /migrateLastFolder\(f\.name, n\)/);
-  assert.match(ade, /migrateLastFolder\(f\.name\)/);
-  assert.ok(!/\.boring-folder\.asleep \.boring-folder-projects \{[^}]*opacity/.test(css));
-  assert.match(css, /\.boring-folder\.asleep \.boring-folder-projects \.boring-project-name \{ color: var\(--text-2\)/);
-  assert.match(ade, /boring-folder-dot-spacer/);
-  assert.match(css, /\.boring-folder-dot-spacer \{ width: 8px/);
+  assert.match(home, /setLastFolder\(team\.id, folder\.name\)/);
+  assert.match(home, /migrateLastFolder\(folder\.name, name\)/);
+  assert.match(home, /migrateLastFolder\(folder\.name\)/);
+  assert.match(home, /getLastFolder\(team\.id\)/);
+  assert.match(home, /teamCtxItems\(view, \{ folders \}\)/);
 });

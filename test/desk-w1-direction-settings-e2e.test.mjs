@@ -44,14 +44,16 @@ for (const theme of ["dark", "light"]) {
       const held = directionChip.filter({ hasText: /\bHeld\b/ });
       const current = () => readTeamsConfig(home).teams[0].direction;
       const inbox = page.getByTestId("boring-tab-inbox");
-      await page.getByTestId("boring-project-header-garden").click();
+      await page.getByRole("button", { name: "Projects", exact: true }).click();
+      await page.locator("#station-projects-list").getByRole("button", { name: "Garden", exact: true }).click();
       await directionChip.filter({ hasText: "Priority park" }).waitFor();
       await inbox.click();
       await directionChip.filter({ hasText: "Priority park" }).waitFor();
       await page.getByTestId("boring-tab-overview").click();
       await trigger.click();
       assert.equal(await button("Park").getAttribute("aria-pressed"), "true");
-      await page.getByTestId("boring-project-header-studio").click();
+      await page.getByRole("button", { name: "Projects", exact: true }).click();
+      await page.locator("#station-projects-list").getByRole("button", { name: "Studio", exact: true }).click();
       await directionChip.waitFor({ state: "detached" });
       await inbox.click();
       await directionChip.waitFor({ state: "detached" });

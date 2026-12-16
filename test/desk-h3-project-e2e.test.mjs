@@ -69,7 +69,7 @@ for (const theme of ["dark", "light"]) {
         assert.ok((await trinity.boundingBox()).y < (await strip.boundingBox()).y);
         if (viewport.width <= 720) {
           assert.equal(await page.getByTestId("boring-main").evaluate(el => getComputedStyle(el).gridColumnStart), "1");
-          assert.equal(await page.getByTestId("boring-sidebar").evaluate(el => getComputedStyle(el).gridRowStart), "3");
+          assert.equal(await page.getByTestId("boring-sidebar").count(), 0);
         }
         await page.screenshot({ path: join(screenshots, `project-${viewport.width}x${viewport.height}-${theme}.png`), animations: "disabled" });
       }
@@ -117,7 +117,8 @@ for (const theme of ["dark", "light"]) {
       await fold.click();
       await page.getByTestId("boring-context-panel").getByRole("tab", { name: "Workers", selected: true }).waitFor();
 
-      await page.getByTestId("boring-project-header-efi").click();
+      await page.getByRole("button", { name: "Projects", exact: true }).click();
+      await page.locator("#station-projects-list").getByRole("button", { name: "Main Game Project", exact: true }).click();
       await trinity.getByRole("button", { name: "★ Overlord no agent" }).waitFor();
       assert.equal(await actions.count(), 0);
     });

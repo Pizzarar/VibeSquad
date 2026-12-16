@@ -63,17 +63,12 @@ test("idea-1062: collapsed rail badge contrast >= 4.5:1 on st-err and st-attn, d
   }
 });
 
-test("B18a: new section sits between B17 and D4 polish, hygiene, O2 floors untouched", () => {
+test("B18a: new section sits between B17 and D4 polish, and keeps chat and picker gradients scoped", () => {
   assert.ok(css.indexOf("/* B18a/c visual (@bor) */") > css.indexOf("B17 deadspace"));
   assert.ok(section.length > 200);
   assert.doesNotMatch(section, /!important|@keyframes|@media/);
   for (const line of section.split("\n").filter((l) => l.trim() && !l.startsWith("/*"))) assert.match(line, /^html\[data-vibe="boring"\]/, line.slice(0, 60));
-  assert.match(css, /\.boring-main-pin \{ flex: 0 1 auto; min-height: 60px;/);
-  assert.match(css, /\.boring-main-pin:has\(\.boring-project-block\.open\) \{ min-height: 220px; \}/);
-  assert.match(css, /\.boring-main-pin ~ \.boring-project-tree \{ flex-basis: 0; min-height: 120px; \}/);
   assert.doesNotMatch(section, /min-height:\s*(60|220|120)px/);
-  assert.match(section, /boring-project-tree \{[^}]*mask-image: linear-gradient\(to bottom, #000 0%, #000 calc\(100% - 24px\), transparent 100%\)/);
-  assert.match(section, /boring-sidebar-footer \{[^}]*border-top: 1px solid var\(--border\)/);
   assert.match(section, /boring-ctx-body \{ background: radial-gradient\(110% 42% at 50% 104%/);
   assert.match(section, /boring-split-empty \{ background: radial-gradient\(110% 42% at 50% 104%/);
 });
@@ -127,18 +122,13 @@ async function openPicker({ openPage, step }, baseUrl, w, h, dpr, theme) {
     url: `${baseUrl}/?demo=1`,
     defaultTimeout: STEP_MS,
   });
-  // Wait for GET /api/teams (4-project registry: Plugins is only a project row once /api/teams replaces teams.example.json).
-  await step("wait for 4-project /api/teams registry", () =>
-    page.locator('[data-testid="boring-project-header-plugins"]').waitFor({ state: "visible", timeout: STEP_MS }),
-  );
-  const aud = page.locator('[data-testid="boring-worker-demo-aud"]');
-  if (!(await step("check demo-aud mounted", () => aud.count()))) {
-    await step("select vibesquad project", () =>
-      page.locator('[data-testid="boring-project-header-vibesquad"]').click({ timeout: STEP_MS }),
-    );
-  }
-  await step("open demo-aud chat", async () => {
-    await aud.click({ timeout: STEP_MS });
+  await step("wait for the project registry and open demo-aud in Decide", async () => {
+    const openProjects = page.getByRole("button", { name: "Projects", exact: true });
+    await openProjects.click();
+    await page.locator("#station-projects-list").getByRole("button", { name: "Plugins", exact: true }).waitFor();
+    await openProjects.click();
+    await page.getByTestId("boring-decisions-nav").click();
+    await page.getByTestId("boring-needs-open-demo-aud").click({ timeout: STEP_MS });
     await page.locator('[data-testid="boring-chat-column"]').waitFor({ timeout: STEP_MS });
     await page.waitForFunction(
       () => {
@@ -247,10 +237,12 @@ test("browser: Other projects disclosure is live in the real app (collapsed, fil
 
       // idea-1062: Overlord, RiffBot and Bugs tile labels fit without ellipsis at 1920x1080 and 1280x720
       await step("core tile labels fit without ellipsis across viewports", async () => {
+        await page.getByRole("button", { name: "Projects", exact: true }).click();
+        await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
         for (const [w, h] of [[1920, 1080], [1280, 720]]) {
           await page.setViewportSize({ width: w, height: h });
           await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-          for (const id of ["boring-core-overlord", "boring-core-riffbot", "boring-core-bugs"]) {
+          for (const id of ["boring-project-core-overlord", "boring-project-core-riffbot", "boring-project-core-bugs"]) {
             const m = await page.locator(`[data-testid="${id}"] .boring-mate-name`).first().evaluate((el) => ({ text: el.textContent, sw: el.scrollWidth, cw: el.clientWidth }));
             assert.ok(m.sw <= m.cw, `${id} ("${m.text}") truncated at ${w}x${h}: scrollWidth ${m.sw} > clientWidth ${m.cw}`);
           }

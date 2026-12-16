@@ -1,6 +1,6 @@
 // B18e (@bor, idea-1085 = @bug 1075 UX m1/m2):
 // - m1: "◫ Back to split" button over full-screen dormant card restores parked split without collapsing it.
-// - m2: Shift+click on dormant Bugs/Desk sidebar row while split opens B17's right-pane card (clearing right tab if needed) without collapsing split.
+// - m2: Shift+click on dormant Bugs/Desk project card while split opens B17's right-pane card (clearing right tab if needed) without collapsing split.
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -34,11 +34,10 @@ async function openSplitApp({ openPage, step }, baseUrl, w, h, theme, label = "b
     label,
     contextOptions: { viewport: { width: w, height: h }, colorScheme: theme },
     initScript: init(theme),
-    url: `${baseUrl}/?demo=1`,
+    url: `${baseUrl}/?demo=1&team=vibesquad&agent=demo-aud`,
     defaultTimeout: WAIT,
   });
   await step(`${label}: open demo-aud chat`, async () => {
-    await page.locator('[data-testid="boring-worker-demo-aud"]').click();
     await page.locator('[data-testid="boring-chat-column"]').waitFor();
     await page.waitForFunction(() => {
       const hdr = document.querySelector('[data-testid="boring-agent-header"]');
@@ -47,6 +46,12 @@ async function openSplitApp({ openPage, step }, baseUrl, w, h, theme, label = "b
     }, null, { timeout: WAIT });
   });
   return { ctx, page };
+}
+
+async function openCore(page, role, modifiers = []) {
+  await page.getByRole("button", { name: "Projects", exact: true }).click();
+  await page.getByRole("group", { name: "Projects", exact: true }).getByRole("button", { name: "VibeSquad", exact: true }).click();
+  await page.getByTestId(`boring-project-core-${role}`).click({ modifiers });
 }
 
 async function pickRightAgentByFilter(page, query) {
@@ -95,7 +100,7 @@ test("browser B18e m1 + m2: Back to split restores parked split; Shift+click dor
           assert.ok(leftBefore && rightBefore && leftBefore !== rightBefore, `both panes open: ${leftBefore} vs ${rightBefore}`);
 
           // Plain click dormant Bugs -> full-screen dormant card with "◫ Back to split"
-          await page.locator('[data-testid="boring-core-bugs"]').click();
+          await openCore(page, "bugs");
           await page.locator('[data-testid="boring-empty-card"]').waitFor();
           await page.locator('[data-testid="boring-chat-split"]').waitFor({ state: "detached" });
           assert.equal(await page.locator('[data-testid="boring-chat-split"]').count(), 0, "m1: full-screen dormant card replaces split view");
@@ -129,7 +134,7 @@ test("browser B18e m1 + m2: Back to split restores parked split; Shift+click dor
             null,
             { timeout: WAIT },
           );
-          await page.locator('[data-testid="boring-core-overlord"]').click();
+          await openCore(page, "overlord");
           await page.locator('[data-testid="boring-empty-card"]').waitFor();
           const btn = page.locator('[data-testid="boring-split-toggle"]');
           assert.equal((await btn.innerText()).trim(), "◫ Back to split");
@@ -152,7 +157,7 @@ test("browser B18e m1 + m2: Back to split restores parked split; Shift+click dor
           await page.locator('[data-testid="boring-split-empty"]').waitFor();
 
           // 3a) Right pane on picker -> Shift+click dormant Bugs -> B17 right card opens, left pane untouched, no ?slot=
-          await page.locator('[data-testid="boring-core-bugs"]').click({ modifiers: ["Shift"] });
+          await openCore(page, "bugs", ["Shift"]);
           await waitRightCardLane(page, "Bugs");
           assert.equal(await page.locator('[data-testid="boring-chat-split"]').count(), 1, "m2 (picker): split stays open");
           assert.equal(await page.locator('[data-testid="boring-pane-left"] [data-testid="boring-agent-header"]').getAttribute("data-agent-id"), leftBefore, "m2 (picker): left pane untouched");
@@ -162,7 +167,7 @@ test("browser B18e m1 + m2: Back to split restores parked split; Shift+click dor
           // 3b) Open a live agent in the right pane, then Shift+click dormant Overlord -> clears right tab without collapsing split, opens Overlord right card
           await page.locator('[data-testid="boring-pp-back"]').click();
           await pickRightAgentByFilter(page, "ui bois");
-          await page.locator('[data-testid="boring-core-overlord"]').click({ modifiers: ["Shift"] });
+          await openCore(page, "overlord", ["Shift"]);
           await waitRightCardLane(page, "Overlord");
           assert.equal(await page.locator('[data-testid="boring-chat-split"]').count(), 1, "m2 (live right): split stays open");
           assert.equal(await page.locator('[data-testid="boring-pane-left"] [data-testid="boring-agent-header"]').getAttribute("data-agent-id"), leftBefore, "m2 (live right): left pane untouched");
@@ -170,7 +175,7 @@ test("browser B18e m1 + m2: Back to split restores parked split; Shift+click dor
           assert.ok(!page.url().includes("slot=overlord"), `m2 (live right): URL has no ?slot=overlord (${page.url()})`);
 
           // 3c) Shift+click dormant Bugs while Overlord right card is open -> swaps right card to Bugs
-          await page.locator('[data-testid="boring-core-bugs"]').click({ modifiers: ["Shift"] });
+          await openCore(page, "bugs", ["Shift"]);
           await waitRightCardLane(page, "Bugs");
           assert.equal(await page.locator('[data-testid="boring-chat-split"]').count(), 1, "m2 (swap card): split stays open");
           assert.equal((await page.locator('[data-testid="boring-pp-empty"] [data-testid="boring-empty-lane"]').innerText()).trim(), "Bugs");

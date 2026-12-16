@@ -266,3 +266,10 @@ test("Desk Psycho U2: the sidebar where-label drops the 'Desk · ' prefix and ca
   assert.match(srcOf("boring.css"), /\.boring-needs-lane:not\(:empty\)\s*\+\s*\.boring-needs-proj::before\s*\{\s*content:\s*"\\00a0·\\00a0";\s*\}/);
   assert.match(srcOf("styles.css"), /\.sidebar \.boring-needs-lane:not\(:empty\)\s*\+\s*\.boring-needs-proj::before\s*\{\s*content:\s*"\\00a0·\\00a0";\s*\}/);
 });
+
+
+test("Normal opens Decide attention through the shared split-aware agent opener", () => {
+  const source = srcOf("BoringAde.tsx");
+  assert.match(source, /attention=\{<BoringInbox[^>]*onOpen=\{openNeedsYou\}[^>]*showEveryRow/);
+  assert.match(source, /const openNeedsYou = \(row: NeedsYouRow\) => openAgentIn\(row.view, row.item.id\)/);
+});

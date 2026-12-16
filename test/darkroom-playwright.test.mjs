@@ -331,7 +331,7 @@ test("Darkroom project and generated media support navigation, annotations, crop
     await palette.locator("input").fill("VibeSquad squad team");
     await page.keyboard.press("Enter");
     await page.waitForURL((url) => !url.searchParams.has("dr"));
-    await page.locator(".boring-sidebar").waitFor();
+    await page.locator(".boring-station-bar").waitFor();
     await tab.click();
     await status("Good").click();
     await card("Frame").waitFor();

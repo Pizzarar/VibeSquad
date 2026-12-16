@@ -7,12 +7,18 @@ import { createServer } from "node:http";
 import { createReadStream, existsSync, statSync } from "node:fs";
 import path from "node:path";
 import { REPO_ROOT, ensureDist, withStepTimeout, closeBrowser, closeServer, LOCK_WAIT_MS, VITE_BUILD_MS, DEFAULT_LAUNCH_TIMEOUT_MS, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
-// Needs-you rows as {title, text}: title = the where-span title= ("Lane · Project", full text; the separator is CSS-drawn since U3), text = row textContent.
-const needsRows = (page) => page.locator(".boring-sidebar .boring-needs-open").evaluateAll((els) => els.map((e) => ({ title: (e.querySelector('[data-testid="boring-needs-where"]')?.getAttribute("title") || "").trim(), text: (e.textContent || "").trim() })));
-// Same-project (VibeSquad) Needs-you rows' text, optionally excluding some, in DOM order.
-const sameProjectRows = async (page, excl = null) => (await needsRows(page)).filter((r) => r.text && /· VibeSquad$/.test(r.title) && !(excl && excl.test(r.text))).map((r) => r.text);
-// The Needs-you row with this exact textContent (rows are unique by reason text).
-const needsRowByText = async (page, text) => { const i = (await needsRows(page)).findIndex((r) => r.text === text); return page.locator(".boring-sidebar .boring-needs-open").nth(i); };
+const station = ".boring-station-bar";
+const projectRow = async (page, name) => {
+  await page.getByRole("button", { name: "Projects", exact: true }).click();
+  await page.getByRole("group", { name: "Projects", exact: true }).getByRole("button", { name, exact: true }).click();
+};
+const agentPick = async (page, title) => {
+  await page.keyboard.press("Control+k");
+  await page.getByTestId("command-palette-input").fill(title);
+  await page.getByTestId("command-palette-item").filter({ has: page.getByText(title, { exact: true }) }).click();
+};
+const audit = (page) => agentPick(page, "Audit - token scout");
+const sameProjectAgents = ["Mechanical - rename sweep", "Review · drawer", "Implement - drawer crash"];
 
 let pw, exe, server, baseUrl, browser, unavailable;
 
@@ -70,7 +76,7 @@ async function openChat(theme, setup) {
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
   const page = await newPg(context);
   await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
-  await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+  await page.waitForSelector(station, { timeout: 20000 });
   await page.waitForTimeout(900);
   const take = () => page.evaluate(() => ({ h: window.__h.splice(0), hlen: history.length, url: location.search, chat: !!document.querySelector(".boring-timeline, .timeline") }));
   return { context, page, take };
@@ -85,21 +91,21 @@ async function drive(t, theme) {
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
-  await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+  await page.waitForSelector(station, { timeout: 20000 });
   await page.waitForTimeout(900);
 
   const take = () => page.evaluate(() => ({ h: window.__h.splice(0), hlen: history.length, url: location.search, chat: !!document.querySelector(".boring-timeline, .timeline") }));
   const noPush = (s, label) => assert.equal(s.h.filter((k) => k === "pushState").length, 0, `${label}: no pushState while popping (got ${JSON.stringify(s.h)})`);
 
-  // Open the chat through the realistic path: the "Audit - token scout" Needs-you row (pushes an entry).
-  await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
+  // Open the "Audit - token scout" chat through Search (pushes an entry).
+  await audit(page);
   await page.waitForTimeout(900);
   const chatState = await take();
   assert.match(chatState.url, /agent=demo-aud/, `chat URL names the agent: ${chatState.url}`);
   assert.equal(chatState.chat, true, "chat shown");
 
   // Cross-project navigation: click "Main Game Project" (one entry since B2).
-  await page.locator(".boring-sidebar .boring-project-row", { hasText: "Main Game Project" }).first().click();
+  await projectRow(page, "Main Game Project");
   await page.waitForTimeout(900);
   const projState = await take();
   assert.equal(projState.chat, false, "project row shows the Overview");
@@ -140,7 +146,7 @@ test("B1 e2e: cross-project Back/Forward never pushState while a pop settles (li
 test("B1 e2e: pop never pushes; an immediate user navigation after Back pushes exactly once", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
-  await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
+  await audit(page);
   await page.waitForTimeout(900);
   await take();
   await page.goBack(); // -> the Overview entry before the chat
@@ -152,9 +158,11 @@ test("B1 e2e: pop never pushes; an immediate user navigation after Back pushes e
   await page.waitForTimeout(900);
   await take();
   await page.goBack();
-  await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click(); // immediately, no waitForTimeout
+  await audit(page); // immediately, no waitForTimeout
   await page.waitForTimeout(900);
   const nav = await take();
+  assert.equal(nav.url, "?demo=&team=vibesquad&agent=demo-aud");
+  assert.equal(nav.chat, true);
   assert.equal(pushes(nav), 1, `Back then an immediate user navigation: exactly 1 pushState (got ${JSON.stringify(nav.h)})`);
   await closeCtx(context);
 });
@@ -170,7 +178,7 @@ test("B1 e2e: pop to an unknown agent, then a user navigation, still pushes", T,
   await page.waitForTimeout(900);
   const pop = await take();
   assert.equal(pushes(pop), 0, `unknown-agent pop: 0 pushState (got ${JSON.stringify(pop.h)})`);
-  await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
+  await audit(page);
   await page.waitForTimeout(900);
   const nav = await take();
   assert.ok(pushes(nav) >= 1, `flag cleared: the next user navigation pushes (got ${JSON.stringify(nav.h)})`);
@@ -180,11 +188,11 @@ test("B1 e2e: pop to an unknown agent, then a user navigation, still pushes", T,
 // (a)-(d) R24/Gemini: the pop ends when BoringAde reports the settle, not when URLs match. Each case: land on a pop whose settled URL differs
 // from the popped one, then a user nav must push exactly once (and `?team=gone` / non-canonical order are not special-cased).
 async function mixedChat(page, take) {
-  await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
+  await audit(page);
   await page.waitForTimeout(900);
   // B2 stopped the app writing mixed entries; seed the pre-B2 one (a legacy entry still in a tab's history), then ?team=efi on top of it.
   await page.evaluate(() => history.pushState(null, "", "?demo=&team=efi&agent=demo-aud"));
-  await page.locator(".boring-sidebar .boring-project-row", { hasText: "Main Game Project" }).first().click();
+  await projectRow(page, "Main Game Project");
   await page.waitForTimeout(900);
   await take();
 }
@@ -199,12 +207,12 @@ test("B1 e2e (a,d): Back onto a mixed team=A&agent=<B's agent> entry: 0 pushes w
   assert.match(back.url, /agent=demo-aud/);
   const len0 = back.hlen;
   const urls = [];
-  const names = (await sameProjectRows(page, /Audit - token scout/)); // same-project rows: one push each
-  assert.ok(names.length >= 3, `demo has >=3 other Needs-you rows (${JSON.stringify(names)})`);
+  const names = sameProjectAgents; // same-project picks: one push each
+  assert.ok(names.length >= 3, `demo has >=3 other agents (${JSON.stringify(names)})`);
   await page.evaluate(() => { window.__u = []; const o = history.pushState.bind(history); history.pushState = (...a) => { window.__u.push(String(a[2])); return o(...a); }; });
   let pushed = 0;
   for (let i = 0; i < 3; i++) {
-    await (await needsRowByText(page, names[i])).click();
+    await agentPick(page, names[i]);
     await page.waitForTimeout(700);
     const s = await take();
     pushed += pushes(s);
@@ -228,7 +236,7 @@ test("B1 e2e (b,c): Back to ?team=gone and to a non-canonical ?agent=..&team=.. 
     await page.waitForTimeout(900);
     const pop = await take();
     assert.equal(pushes(pop), 0, `${popped}: 0 pushState while popping (got ${JSON.stringify(pop.h)})`);
-    await page.locator(".boring-sidebar .boring-needs-open", { hasNotText: "Audit - token scout" }).first().click();
+    await agentPick(page, sameProjectAgents[0]);
     await page.waitForTimeout(900);
     const nav = await take();
     assert.ok(pushes(nav) >= 1, `${popped}: the next user navigation pushes (got ${JSON.stringify(nav.h)})`);
@@ -246,7 +254,7 @@ test("B1 e2e (a): a pop followed by a non-Boring route and then a user nav pushe
   await page.waitForTimeout(900);
   await take();
   await page.keyboard.press("Escape"); // first user input ends the pop
-  await page.locator(".boring-sidebar .boring-needs-open", { hasNotText: "Audit - token scout" }).first().click();
+  await agentPick(page, sameProjectAgents[0]);
   await page.waitForTimeout(900);
   const nav = await take();
   assert.ok(pushes(nav) >= 1, `a user nav after the pop pushes (got ${JSON.stringify(nav.h)})`);
@@ -257,17 +265,17 @@ test("B1 e2e (a): a pop followed by a non-Boring route and then a user nav pushe
 test("B1 e2e (b): double Back lands on the 2nd target; a click on a different agent pushes", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
-  const rows = (await sameProjectRows(page));
-  assert.ok(rows.length >= 3, `>=3 same-project rows (${JSON.stringify(rows)})`);
+  const rows = sameProjectAgents;
+  assert.ok(rows.length >= 3, `>=3 same-project agents (${JSON.stringify(rows)})`);
   const urls = [];
-  for (const r of rows.slice(0, 3)) { await (await needsRowByText(page, r)).click(); await page.waitForTimeout(500); urls.push(await page.evaluate(() => location.search)); }
+  for (const r of rows.slice(0, 3)) { await agentPick(page, r); await page.waitForTimeout(500); urls.push(await page.evaluate(() => location.search)); }
   await take();
   await page.evaluate(() => { history.back(); history.back(); }); // two pops in one tick: rows[2] -> rows[1] -> rows[0]
   await page.waitForTimeout(1200);
   const two = await take();
   assert.equal(pushes(two), 0, `double Back: 0 pushState (got ${JSON.stringify(two.h)})`);
   assert.equal(two.url, urls[0], "the double Back lands on the 2nd target (rows[0]'s URL)");
-  await (await needsRowByText(page, rows[2])).click();
+  await agentPick(page, rows[2]);
   await page.waitForTimeout(900);
   const nav = await take();
   assert.ok(pushes(nav) >= 1, `a click on a different agent pushes (got ${JSON.stringify(nav.h)})`);
@@ -279,10 +287,10 @@ test("B1 e2e (b): double Back lands on the 2nd target; a click on a different ag
 test("B1 e2e: go(-2) over a mixed entry, Forward x2, Back x3 never pushes and never traps", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
-  await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
+  await audit(page);
   await page.waitForTimeout(900);
   await page.evaluate(() => history.pushState(null, "", "?demo=&team=efi&agent=demo-aud")); // seed the pre-B2 mixed entry (the app no longer writes one)
-  await page.locator(".boring-sidebar .boring-project-row", { hasText: "Main Game Project" }).first().click(); // then ?team=efi
+  await projectRow(page, "Main Game Project"); // then ?team=efi
   await page.waitForTimeout(900);
   await take();
   const len0 = await page.evaluate(() => history.length);
@@ -343,15 +351,9 @@ test("B1: urlSyncDecision never pushes while a pop is active; takeStorybookRepla
 // history.length by exactly 1, write no interim URL (no mixed team=<x>&agent=<y> entry), and one Back must return to the chat.
 const B2_ROUTES = {
   "a Ctrl+K agent pick": async (page) => { await page.keyboard.press("Control+k"); await page.waitForTimeout(400); await page.keyboard.type("UI Lab"); await page.waitForTimeout(400); await page.keyboard.press("Enter"); },
-  "b Needs-you row": (page) => page.locator(".boring-sidebar .boring-needs-open", { hasText: "Main Game Project" }).first().click(),
-  "c sidebar agent row": async (page) => {
-    await page.locator(".boring-sidebar .boring-project-row", { hasText: "Main Game Project" }).locator("xpath=..").locator(".boring-chevron-btn").first().click();
-    await page.waitForTimeout(400);
-    await page.locator(".boring-sidebar .boring-conv-title", { hasText: "UI Lab" }).locator("xpath=..").locator(".boring-chevron-btn").first().click();
-    await page.waitForTimeout(400);
-    await page.locator(".boring-sidebar .boring-worker-row", { hasText: /^Lead/ }).first().click();
-  },
-  "d project row": (page) => page.locator(".boring-sidebar .boring-project-row", { hasText: "Main Game Project" }).first().click(),
+  "b Needs-you row": (page) => page.getByTestId("boring-needs-open-demo-lead-efi").click(),
+  "c project lane Lead": (page) => page.getByTestId("boring-project-lead-ui-lab").click(),
+  "d project row": (page) => projectRow(page, "Main Game Project"),
   "e notification click": (page) => page.evaluate(() => window.postMessage({ type: "vs:select-agent", agentId: "demo-lead-ui" }, "*")),
   // Round 2 (Review-Gemini M1): the notification lands the agent a commit before its team; a pinsHome flip (from the Overview) or a
   // pinLayout flip (focus=needs-you) in that commit used to push ?team=<old>&agent=<new> first.
@@ -359,22 +361,39 @@ const B2_ROUTES = {
   "g notification click with focus=needs-you": (page) => page.evaluate(() => window.postMessage({ type: "vs:select-agent", agentId: "demo-lead-ui", url: "/?focus=needs-you" }, "*")),
 };
 const B2_FROM_OVERVIEW = new Set(["f notification click from the Overview"]);
-const B2_FINAL = { "a Ctrl+K agent pick": "?demo=&team=efi&agent=demo-lead-ui", "b Needs-you row": "?demo=&team=efi&agent=demo-lead-efi", "c sidebar agent row": "?demo=&team=efi&agent=demo-lead-ui", "d project row": "?demo=&team=efi", "e notification click": "?demo=&team=efi&agent=demo-lead-ui", "f notification click from the Overview": "?demo=&team=efi&agent=demo-lead-ui", "g notification click with focus=needs-you": "?demo=&team=efi&agent=demo-lead-ui" };
+const B2_FINAL = { "a Ctrl+K agent pick": "?demo=&team=efi&agent=demo-lead-ui", "b Needs-you row": "?demo=&team=efi&agent=demo-lead-efi", "c project lane Lead": "?demo=&team=efi&agent=demo-lead-ui", "d project row": "?demo=&team=efi", "e notification click": "?demo=&team=efi&agent=demo-lead-ui", "f notification click from the Overview": "?demo=&team=efi&agent=demo-lead-ui", "g notification click with focus=needs-you": "?demo=&team=efi&agent=demo-lead-ui" };
 for (const [route, act] of Object.entries(B2_ROUTES)) {
   const fromOv = B2_FROM_OVERVIEW.has(route);
-  test(`B2 e2e (${route}): cross-project nav from ${fromOv ? "the Overview" : "a chat"} = exactly 1 entry, no mixed entry, one Back returns`, T, async (t) => {
+  const fromDecide = route === "b Needs-you row";
+  const fromLanePage = route === "c project lane Lead";
+  const from = fromDecide ? "Decide" : fromLanePage ? "the destination Overview" : fromOv ? "the Overview" : "a chat";
+  test(`B2 e2e (${route}): navigation from ${from} = exactly 1 entry, no mixed entry, one Back returns`, T, async (t) => {
     if (unavailable) return t.skip(unavailable);
     const { context, page, take } = await openChat("dark");
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));
     await page.evaluate(() => { window.__w = []; for (const k of ["pushState", "replaceState"]) { const o = history[k].bind(history); history[k] = (...a) => { window.__w.push([k, String(a[2]).replace(/^.*\?/, "?")]); return o(...a); }; } });
     if (!fromOv) {
-      await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
+      await audit(page);
       await page.waitForTimeout(900);
     }
+    if (fromDecide || fromLanePage) {
+      const prior = await take();
+      assert.equal(prior.url, "?demo=&team=vibesquad&agent=demo-aud");
+      assert.equal(prior.chat, true);
+      await page.evaluate(() => { window.__w = []; });
+      if (fromDecide) await page.getByTestId("boring-decisions-nav").click();
+      else await projectRow(page, "Main Game Project");
+      await page.waitForTimeout(900);
+      const stationEntry = await take();
+      assert.equal(pushes(stationEntry), 1, "opening the station pushes once");
+      assert.equal(stationEntry.hlen - prior.hlen, 1);
+      const stationWrites = await page.evaluate(() => window.__w.splice(0));
+      assert.deepEqual(stationWrites.map(([, url]) => url).filter(url => url !== stationEntry.url), []);
+    }
     const s0 = await take();
-    assert.equal(s0.url, fromOv ? "?demo=&team=vibesquad" : "?demo=&team=vibesquad&agent=demo-aud");
-    assert.equal(s0.chat, !fromOv);
+    assert.equal(s0.url, fromDecide ? "?demo=&view=decisions" : fromLanePage ? "?demo=&team=efi" : fromOv ? "?demo=&team=vibesquad" : "?demo=&team=vibesquad&agent=demo-aud");
+    assert.equal(s0.chat, !(fromOv || fromDecide || fromLanePage));
     await page.evaluate(() => { window.__w = []; });
     await act(page);
     await page.waitForTimeout(900);
@@ -390,6 +409,15 @@ for (const [route, act] of Object.entries(B2_ROUTES)) {
     assert.equal(s2.url, s0.url, "one Back returns to the start URL");
     assert.equal(s2.chat, s0.chat, "one Back shows the start screen again (not a dead Back)");
     assert.equal(pushes(s2), 0, `Back never pushes (${JSON.stringify(s2.h)})`);
+    if (fromDecide || fromLanePage) {
+      await page.getByTestId(fromDecide ? "boring-decisions-view" : "boring-project-view").waitFor();
+      await page.goBack();
+      await page.waitForTimeout(900);
+      const chat = await take();
+      assert.equal(chat.url, "?demo=&team=vibesquad&agent=demo-aud");
+      assert.equal(chat.chat, true);
+      assert.equal(pushes(chat), 0);
+    }
     assert.deepEqual(errs, [], "no page errors");
     await closeCtx(context);
   });
@@ -471,7 +499,7 @@ async function u1Step(page, take, label, fn, want) {
 }
 async function u1Reload(page, label, want) {
   await page.reload({ waitUntil: "domcontentloaded" });
-  await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+  await page.waitForSelector(station, { timeout: 20000 });
   await page.waitForTimeout(1200);
   const sc = await screenOf(page);
   const h = await page.evaluate(() => window.__h.splice(0));
@@ -492,10 +520,7 @@ async function u1Drive(page, take, { label, from, act, to }) {
   await u1Reload(page, label, to);
 }
 const OV = (team, tab = "overview") => ({ url: `?demo=&team=${team}${tab === "inbox" ? "&tab=inbox" : tab === "feed" ? "&tab=standup" : ""}`, card: null, tab, chat: false });
-const overlordTile = async (page, team) => {
-  const sel = `.boring-sidebar [data-testid="boring-core-overlord-${team}"], .boring-sidebar [data-testid="boring-core-overlord"]`;
-  return page.locator(sel).first().click();
-};
+const overlordTile = (page) => page.getByTestId("boring-project-core-overlord").click();
 
 test("U1 e2e (idea-997): the empty Start Overlord card has its own URL (?slot=overlord): one push; Back, Forward, reload restore it", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
@@ -504,9 +529,9 @@ test("U1 e2e (idea-997): the empty Start Overlord card has its own URL (?slot=ov
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));
     // Open a chat first so the persisted pane has an active agent: reload must still land on the card, not that chat.
-    await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
+    await audit(page);
     await page.waitForTimeout(900);
-    await page.locator(".boring-sidebar .boring-project-row", { hasText: "Main Game Project" }).first().click();
+    await projectRow(page, "Main Game Project");
     await page.waitForTimeout(900);
     assert.deepEqual(await screenOf(page), OV("efi"), "start: the Main Game Project Overview");
     await take();
@@ -521,24 +546,29 @@ test("U1 e2e (idea-997): the empty Start Overlord card has its own URL (?slot=ov
   }
 });
 
-test("U1 e2e (idea-997): opening another project's empty Overlord card from a chat is one entry (team + slot land together)", T, async (t) => {
+test("U1 e2e (idea-997): opening another project and its empty Overlord card from a chat creates one entry per step", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
   await page.evaluate(() => { window.__w = []; for (const k of ["pushState", "replaceState"]) { const o = history[k].bind(history); history[k] = (...a) => { window.__w.push([k, String(a[2]).replace(/^.*\?/, "?")]); return o(...a); }; } });
-  await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
+  await audit(page);
   await page.waitForTimeout(900);
   const chat = await screenOf(page);
   assert.equal(chat.url, "?demo=&team=vibesquad&agent=demo-aud");
-  await page.locator(".boring-sidebar .boring-project-row", { hasText: "Main Game Project" }).locator("xpath=..").locator(".boring-chevron-btn").first().click().catch(() => {});
-  await page.waitForTimeout(400);
-  await take();
+  await page.evaluate(() => { window.__w = []; });
+  const project = await u1Step(page, take, "cross-project Overview", () => projectRow(page, "Main Game Project"), OV("efi"));
+  assert.equal(pushes(project.s), 1);
+  assert.equal(project.s.hlen - project.before.hlen, 1);
+  const projectWrites = await page.evaluate(() => window.__w.splice(0));
+  assert.deepEqual(projectWrites.map(([, url]) => url).filter(url => url !== project.sc.url), []);
   await page.evaluate(() => { window.__w = []; });
   const nav = await u1Step(page, take, "cross-project slot", () => overlordTile(page, "efi"), { url: "?demo=&team=efi&slot=overlord", card: "Start Overlord", tab: null, chat: false });
   const writes = await page.evaluate(() => window.__w.splice(0));
   assert.equal(pushes(nav.s), 1, `one pushState (${JSON.stringify(writes)})`);
   assert.equal(nav.s.hlen - nav.before.hlen, 1, "history.length +1");
   assert.deepEqual(writes.map(([, u]) => u).filter((u) => u !== nav.sc.url), [], `no interim URL (${JSON.stringify(writes)})`);
-  const back = await u1Step(page, take, "Back", () => page.goBack(), { url: chat.url, card: null, tab: null, chat: true });
+  const overview = await u1Step(page, take, "Back to Overview", () => page.goBack(), OV("efi"));
+  assert.equal(pushes(overview.s), 0);
+  const back = await u1Step(page, take, "Back to chat", () => page.goBack(), { url: chat.url, card: null, tab: null, chat: true });
   assert.equal(pushes(back.s), 0);
   await closeCtx(context);
 });
@@ -567,9 +597,9 @@ test("U1 e2e (idea-895): the sub-tab resets on project change; Back restores the
     await page.waitForTimeout(900);
     assert.deepEqual(await screenOf(page), OV("vibesquad", tab));
     await take();
-    await u1Drive(page, take, { label: `project switch from ${tab}`, from: OV("vibesquad", tab), act: () => page.locator(".boring-sidebar .boring-project-row", { hasText: "Main Game Project" }).first().click(), to: OV("efi") });
+    await u1Drive(page, take, { label: `project switch from ${tab}`, from: OV("vibesquad", tab), act: () => projectRow(page, "Main Game Project"), to: OV("efi") });
     // Without a reload in between: tab -> other project -> back by the first project's row shows its Overview tab (the reset sticks).
-    const row = (name) => page.locator(".boring-sidebar .boring-project-row", { hasText: name }).first().click();
+    const row = (name) => projectRow(page, name);
     await row("VibeSquad");
     await page.waitForTimeout(900);
     await page.locator(`[data-testid="boring-tab-${tab}"]`).click();
@@ -602,7 +632,7 @@ test("U1 e2e: unknown ?slot= / ?tab= values fall back to the Overview and are dr
   page.on("pageerror", (e) => errs.push(String(e)));
   for (const q of ["slot=nope", "tab=bogus", "slot=nope&tab=bogus", "tab=overview"]) {
     await page.goto(`${baseUrl}/?demo=&team=vibesquad&${q}`, { waitUntil: "domcontentloaded" });
-    await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+    await page.waitForSelector(station, { timeout: 20000 });
     await page.waitForTimeout(900);
     const sc = await screenOf(page);
     assert.deepEqual({ card: sc.card, tab: sc.tab, chat: sc.chat }, { card: null, tab: "overview", chat: false }, `${q}: the Overview`);
@@ -671,11 +701,11 @@ test("U1 e2e: ?sb= coexists with ?tab= / ?slot=: Storybook keeps the keys, closi
     page.on("pageerror", (e) => errs.push(String(e)));
     await page.goto(`${baseUrl}/?demo=&${q}&sb=vibesquad`, { waitUntil: "domcontentloaded" });
     await page.waitForTimeout(1500);
-    assert.equal(await page.locator(".boring-sidebar").count(), 0, `${q}: Storybook takeover (BoringApp unmounted)`);
+    assert.equal(await page.locator(station).count(), 0, `${q}: Storybook takeover (BoringApp unmounted)`);
     const sorted = (u) => [...new URLSearchParams(u)].map((kv) => kv.join("=")).sort().join("&");
     assert.equal(sorted(await page.evaluate(() => location.search)), sorted(`?demo=&${q}&sb=vibesquad`), `${q}: the Storybook entry keeps its screen keys`);
     await page.keyboard.press("Escape");
-    await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+    await page.waitForSelector(station, { timeout: 20000 });
     await page.waitForTimeout(900);
     const sc = await screenOf(page);
     assert.deepEqual({ url: sc.url, card: sc.card, tab: sc.tab, chat: sc.chat }, want, `${q}: closing Storybook lands on the URL's screen`);
@@ -708,12 +738,12 @@ test("U1 r2 e2e (R33 M1): opening Storybook is +1 entry; Esc goes back to the sc
     await page.getByRole("button", { name: "Storybook" }).first().click();
     await page.waitForTimeout(1200);
     const s1 = await take();
-    assert.equal(await page.locator(".boring-sidebar").count(), 0, `${tab}: Storybook takeover shown`);
+    assert.equal(await page.locator(station).count(), 0, `${tab}: Storybook takeover shown`);
     assert.equal(pushes(s1), 1, `${tab}: opening Storybook is one pushState (${JSON.stringify(s1.h)})`);
     assert.equal(s1.hlen - s0.hlen, 1, `${tab}: opening Storybook is history.length +1`);
     assert.equal(sortedQ(s1.url), sortedQ(`${pre.url}&sb=vibesquad`), `${tab}: the Storybook URL`);
     await page.keyboard.press("Escape");
-    await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+    await page.waitForSelector(station, { timeout: 20000 });
     await page.waitForTimeout(900);
     const s2 = await take();
     assert.ok(s2.h.includes("back"), `${tab}: Esc is history.back() (${JSON.stringify(s2.h)})`);
@@ -724,7 +754,7 @@ test("U1 r2 e2e (R33 M1): opening Storybook is +1 entry; Esc goes back to the sc
     await page.waitForTimeout(900);
     const s3 = await take();
     assert.equal(pushes(s3), 0, `${tab}: Back writes no entry (${JSON.stringify(s3.h)})`);
-    assert.equal(await page.locator(".boring-sidebar").count(), 1, `${tab}: Back does not reopen Storybook`);
+    assert.equal(await page.locator(station).count(), 1, `${tab}: Back does not reopen Storybook`);
     assert.deepEqual(await screenOf(page), OV("vibesquad", "feed"), `${tab}: Back lands on the entry before (Standup)`);
     assert.deepEqual(errs, [], "no page errors");
     await closeCtx(context);
@@ -740,7 +770,7 @@ test("U1 r2 e2e (Gemini Major 1): a fallback view on cold load never adopts the 
   const page = await newPg(context);
   for (const q of ["team=gone&tab=inbox", "team=gone&tab=standup", "team=gone&slot=overlord"]) {
     await page.goto(`${baseUrl}/?demo=&${q}`, { waitUntil: "domcontentloaded" });
-    await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+    await page.waitForSelector(station, { timeout: 20000 });
     await page.waitForTimeout(900);
     const sc = await screenOf(page);
     assert.deepEqual({ card: sc.card, tab: sc.tab, chat: sc.chat }, { card: null, tab: "overview", chat: false }, `${q}: the fallback project's Overview tab`);
@@ -757,14 +787,14 @@ test("U1 r2 e2e (Gemini Major 1): Storybook over a tab, then a Ctrl+K project sw
     await page.waitForTimeout(900);
     await page.getByRole("button", { name: "Storybook" }).first().click();
     await page.waitForTimeout(1200);
-    assert.equal(await page.locator(".boring-sidebar").count(), 0, "Storybook takeover shown");
+    assert.equal(await page.locator(station).count(), 0, "Storybook takeover shown");
     await take();
     await page.keyboard.press("Control+k");
     await page.waitForTimeout(400);
     await page.keyboard.type("Main Game squad team"); // the team item (hint "squad team"), not "Open Storybook: Main Game Project"
     await page.waitForTimeout(400);
     await page.keyboard.press("Enter");
-    await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+    await page.waitForSelector(station, { timeout: 20000 });
     await page.waitForTimeout(900);
     assert.deepEqual(await screenOf(page), OV("efi"), `${tab}: Ctrl+K to Main Game Project shows its Overview tab (no stale tab)`);
     await closeCtx(context);
@@ -788,11 +818,11 @@ test("U1 r2 e2e (Gemini Major 2): cold load of ?team=<late>&tab=inbox keeps the 
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));
     await page.goto(`${baseUrl}/?demo=&team=late&${q}`, { waitUntil: "domcontentloaded" });
-    await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+    await page.waitForSelector(station, { timeout: 20000 });
     await page.waitForTimeout(300);
     const early = await screenOf(page);
     assert.equal(early.tab, "overview", `${q}: the fallback view (before /api/teams answers) shows its own Overview tab`);
-    await page.locator(".boring-sidebar .boring-project-row", { hasText: "Late Project" }).first().waitFor({ timeout: 10000 });
+    await page.getByTestId("boring-crumb-project").filter({ hasText: "Late Project" }).waitFor({ timeout: 10000 });
     await page.waitForTimeout(1200);
     assert.ok(served > 0, "the late registry was served");
     const sc = await screenOf(page);
@@ -809,21 +839,21 @@ test("U1 r2 e2e (R33 M1): Storybook over an Overview reached from a chat stays o
   const { context, page, take } = await openChat("dark", withStorybook);
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
-  await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
+  await audit(page);
   await page.waitForTimeout(900);
-  await page.locator(".boring-sidebar .boring-project-row", { hasText: "VibeSquad" }).first().click();
+  await projectRow(page, "VibeSquad");
   await page.waitForTimeout(900);
   assert.deepEqual(await screenOf(page), OV("vibesquad"), "start: the VibeSquad Overview after the Audit chat");
   const s0 = await take();
   await page.getByRole("button", { name: "Storybook" }).first().click();
   await page.waitForTimeout(1200);
   const s1 = await take();
-  assert.equal(await page.locator(".boring-sidebar").count(), 0, `Storybook stays open (${JSON.stringify(s1.h)} ${s1.url})`);
+  assert.equal(await page.locator(station).count(), 0, `Storybook stays open (${JSON.stringify(s1.h)} ${s1.url})`);
   assert.equal(pushes(s1), 1, `one pushState (${JSON.stringify(s1.h)})`);
   assert.equal(s1.hlen - s0.hlen, 1, "history.length +1");
   assert.equal(sortedQ(s1.url), sortedQ("?demo=&team=vibesquad&sb=vibesquad"), "the Storybook URL names no agent");
   await page.keyboard.press("Escape");
-  await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+  await page.waitForSelector(station, { timeout: 20000 });
   await page.waitForTimeout(900);
   const s2 = await take();
   assert.ok(s2.h.includes("back"), `Esc is history.back() (${JSON.stringify(s2.h)})`);
@@ -852,7 +882,10 @@ test("U1 r2 e2e (R33 m1): the breadcrumb names the Idea Inbox / Standup Feed tab
   await page.waitForTimeout(500);
   assert.deepEqual(await crumbOf(page), ["VibeSquad", "Standup Feed"]);
   await page.getByTestId("boring-crumb-project").click();
-  await page.getByRole("group", { name: "Projects", exact: true }).getByRole("button", { name: "VibeSquad", exact: true }).click();
+  const projects = page.getByRole("group", { name: "Projects", exact: true });
+  const bounds = await projects.boundingBox();
+  assert.ok(bounds && bounds.x >= 0 && bounds.x + bounds.width <= page.viewportSize().width, "breadcrumb projects are fully on-screen");
+  await projects.getByRole("button", { name: "VibeSquad", exact: true }).click();
   await page.waitForTimeout(500);
   assert.deepEqual(await crumbOf(page), ["VibeSquad", "Overview"]);
   assert.deepEqual(await screenOf(page), OV("vibesquad"));
@@ -935,9 +968,9 @@ test("P3 e2e (idea-1000): a lane's empty card has its own URL (?lane=): one push
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   // A chat first, so the persisted pane has an active agent: reload must still land on the card, not that chat.
-  await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
+  await audit(page);
   await page.waitForTimeout(900);
-  await page.locator('[data-testid="boring-project-header-vibesquad"]').click();
+  await projectRow(page, "VibeSquad");
   await page.waitForTimeout(900);
   assert.deepEqual(await screenOf(page), OV("vibesquad"));
   await take();
@@ -947,7 +980,7 @@ test("P3 e2e (idea-1000): a lane's empty card has its own URL (?lane=): one push
   assert.equal(nav.s.hlen - nav.before.hlen, 1, "history.length +1");
   assert.equal(await laneHead(page), "Runner Pilot · Lead idle · no Brainstorm");
   // Elsewhere (another project), then Back / Forward / Back / reload.
-  const away = await u1Step(page, take, "go elsewhere", () => page.locator('[data-testid="boring-project-header-efi"]').click(), OV("efi"));
+  const away = await u1Step(page, take, "go elsewhere", () => projectRow(page, "Main Game Project"), OV("efi"));
   assert.equal(pushes(away.s), 1);
   assert.equal(away.s.hlen - away.before.hlen, 1, "history.length +1");
   const back = await u1Step(page, take, "Back", () => page.goBack(), LANE_CARD);
@@ -976,7 +1009,7 @@ test("P3 e2e (idea-1000): the 'Brainstorm ready · no Lead' card (?lane=&role=le
   // ?riff=1: the demo's Bug Chaser lane has a Brainstorm and no Lead.
   const url = "?demo=&riff=1&team=vibesquad&lane=bug-chaser&role=lead";
   await page.goto(`${baseUrl}/${url}`, { waitUntil: "domcontentloaded" });
-  await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+  await page.waitForSelector(station, { timeout: 20000 });
   await page.waitForTimeout(1200);
   const take = () => page.evaluate(() => ({ h: window.__h.splice(0), hlen: history.length, url: location.search }));
   const s0 = await take();
@@ -984,7 +1017,7 @@ test("P3 e2e (idea-1000): the 'Brainstorm ready · no Lead' card (?lane=&role=le
   assert.equal(pushes(s0), 0, "load canonicalization never pushes");
   const head = "Bug Chaser · Brainstorm ready · no Lead";
   assert.equal(await laneHead(page), head);
-  await page.locator('[data-testid="boring-project-header-efi"]').click();
+  await projectRow(page, "Main Game Project");
   await page.waitForTimeout(900);
   const s1 = await take();
   assert.equal(s1.url, "?demo=&riff=1&team=efi");
@@ -1005,7 +1038,7 @@ test("P3 e2e (idea-1000): the 'Brainstorm ready · no Lead' card (?lane=&role=le
   await page.waitForTimeout(900);
   await take();
   await page.reload({ waitUntil: "domcontentloaded" });
-  await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+  await page.waitForSelector(station, { timeout: 20000 });
   await page.waitForTimeout(1200);
   const s4 = await take();
   assert.equal(s4.url, url, "reload keeps the URL");
@@ -1018,7 +1051,7 @@ test("P3 e2e (idea-1000): the 'Brainstorm ready · no Lead' card (?lane=&role=le
 test("P3 e2e (Bor3): the split's right-pane lane card (rightCard) writes no URL key and no history entry", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { context, page, take } = await openChat("dark");
-  await page.locator(".boring-sidebar .boring-needs-open", { hasText: "Audit - token scout" }).first().click();
+  await audit(page);
   await page.waitForTimeout(900);
   const s0 = await take();
   assert.equal(s0.url, "?demo=&team=vibesquad&agent=demo-aud");
@@ -1046,7 +1079,7 @@ for (const theme of ["dark", "light"]) {
     const errs = [];
     page.on("pageerror", (e) => errs.push(String(e)));
     await page.goto(`${baseUrl}/?demo=&riff=1&team=vibesquad`, { waitUntil: "domcontentloaded" });
-    await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+    await page.waitForSelector(station, { timeout: 20000 });
     await page.waitForTimeout(900);
     const take = () => page.evaluate(() => ({ h: window.__h.splice(0), hlen: history.length, url: location.search }));
     const savedPanes = () => page.evaluate(() => JSON.parse(localStorage.getItem("vs.panes.v1") || "{}"));
@@ -1094,7 +1127,7 @@ for (const theme of ["dark", "light"]) {
 
     // 4) idea-1105: Reload on the empty Lead card -> same card shown, 0 pushes, and Back restores BOTH panes intact.
     await page.reload({ waitUntil: "domcontentloaded" });
-    await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+    await page.waitForSelector(station, { timeout: 20000 });
     await page.waitForTimeout(1200);
     const sReload = await take();
     assert.equal(sReload.url, "?demo=&riff=1&team=vibesquad&lane=bug-chaser&role=lead", "reload keeps Lead card URL");
