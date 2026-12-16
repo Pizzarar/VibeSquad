@@ -48,7 +48,7 @@ import {
 } from "./role-route.mjs";
 import { TIERS, loadStakesLadder, loadTierLadder, normalizeStakes, reviewModelRequiresTierA, stakesTier } from "./stakes-ladder.mjs";
 import { armCapped } from "./exp6-arm.mjs";
-import { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal, crossLineBlocker, crossLineVerdict, reviewFamilyOf, splitDisabledWaits } from "./review-writer.mjs";
+import { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal, crossLineBlocker, crossLineVerdict, reviewFamilyOf, splitReviewWaits } from "./review-writer.mjs";
 import { reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 
 import { isForeignModel } from "./route-override.mjs";
@@ -371,10 +371,10 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
       // A pin (provider and/or model) naming the writer's own family: same rule, no failover (idea-1414 keeps pins in-family).
       reviewWaits = { kind: "pinned", writer: writers, pinned: ovProvider || ovModel || route.provider, waitingOn: [] };
     } else if (!explicit && (!order.length || !route.provider || route.capped || writers.includes(landed))) {
-      // Every remaining review family is hard-capped (or none is left): wait, never substitute a same-family reviewer.
-      // disabled-wait-reason: a providers.disabled family never resets; list it apart (kind "disabled" when nothing else is waited on).
-      const { waitingOn, disabledOn } = splitDisabledWaits([...new Set(order.map((p) => routeProviderFamily(p)))], { disabledProviders: [...reviewDisabled] });
-      reviewWaits = { kind: waitingOn.length || !disabledOn.length ? "capped" : "disabled", writer: writers, pinned: "", waitingOn, ...(disabledOn.length ? { disabledOn } : {}) };
+      // Only quota waits have reset times. A reservation ends when dispatch capacity returns.
+      const waits = splitReviewWaits(order.map(routeProviderFamily), route.spill?.exclusions, { disabledProviders: [...reviewDisabled] });
+      const kind = waits.waitingOn.length ? "capped" : waits.reservedOn ? "reserved" : waits.disabledOn ? "disabled" : "capped";
+      reviewWaits = { kind, writer: writers, pinned: "", ...waits };
     }
     // idea-1798 claude-cross: a review that would wait on a Claude-written scope runs on a Claude model line no Claude writer
     // used, when the independent review chain is hard-capped (review-writer.mjs claudeCrossVerdict).
