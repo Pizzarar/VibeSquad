@@ -62,14 +62,13 @@ for (const theme of ["dark", "light"]) {
 
     await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       const { page } = await openPage({
-        url: baseUrl + "/?team=studio",
+        url: baseUrl + "/?view=return",
         routes: null,
         routeHandlers: [[/\/(api|__vibesquad)\//, api]],
         contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
         initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 10_000,
       });
-      await page.getByRole("button", { name: "Return", exact: true }).click();
       await page.getByRole("heading", { name: "While you were away" }).waitFor();
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
       await page.waitForURL("**/?view=return");
@@ -108,7 +107,7 @@ for (const theme of ["dark", "light"]) {
 
       await page.goBack();
       await studio.getByRole("link", { name: "Level preview" }).waitFor();
-      assert.deepEqual(requests.slice(1).sort((a, b) => a.project.localeCompare(b.project)), [
+      assert.deepEqual(requests.filter(request => request.project).sort((a, b) => a.project.localeCompare(b.project)), [
         { project: "garden", since: generatedAt }, { project: "studio", since: generatedAt },
       ]);
 

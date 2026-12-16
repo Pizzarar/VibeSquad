@@ -127,7 +127,7 @@ stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; 
 stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
 stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
 stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
-stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionCount = () => 0;`);
+stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionCount = () => 0; export const useDecisionRefreshError = () => false;`);
 stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; }`);
 stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => Object.assign(["lane", v.team.id, p.lane.id, Boolean(o && o.onRemove), o && o.displayName], { onRemove: o && o.onRemove }); export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; export const parseUrlState = (search) => { const p = new URLSearchParams(search); return { team: p.get("team") || null, agent: p.get("agent") || null }; };`);
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
@@ -165,6 +165,10 @@ stub("ProjectTabs.mjs", `export function ProjectTabs() { return null; }`);
 stub("CrunchToggle.mjs", `export function CrunchToggle() { return null; } export const useCrunchMode = () => false;`);
 stub("CrunchToggle.mjs", `export function CrunchToggle() { return null; } export const setCrunchMode = async () => true;`);
 stub("projectOrderActions.mjs", `export const projectOrder = { drop: async () => true, move: async () => true, setMain: async () => true }; export const knownFolderNames = (f) => new Set(f.map((x) => x.name));`);
+const stationSource = readFileSync(resolve(import.meta.dirname, "..", "src", "BoringStationBar.tsx"), "utf8");
+writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.stringify(reactUrl)};\n`
+  + transformSync("BoringStationBar.tsx", stationSource, { lang: "tsx", jsx: { runtime: "classic" } })
+    .code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
 const adeCode = transformSync("BoringAde.tsx", ade, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
@@ -175,6 +179,22 @@ const adeCode = transformSync("BoringAde.tsx", ade, { lang: "tsx", jsx: { runtim
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
 writeFileSync(join(dir, "BoringAde.mjs"), adeCode);
 const { BoringApp, boringAgentLanding, boringSelectionForAgent, boringLaneTarget, boringBreadcrumb, boringActiveSelection, boringLaneLabel, boringWorkerIsLive, boringConversationAge, boringActiveRole, boringSidebarModel, boringLaneTableRows, boringStateGlyph, boringWorkerFold, boringStartBrainstorm, boringStartBugs } = await import(pathToFileURL(join(dir, "BoringAde.mjs")).href);
+
+const { BoringStationBar } = await import(pathToFileURL(join(dir, "BoringStationBar.mjs")).href);
+
+test("H1 Decide badge retains the filtered count and gives refresh errors precedence", () => {
+  for (const [decisionCount, decisionError, tone] of [[0, false, undefined], [3, false, "attention"], [3, true, "error"]]) {
+    reset();
+    hs.i = 0;
+    const station = BoringStationBar({
+      selection: { mode: "decisions" }, crumbs: [], projects: [], decisionCount, decisionError,
+    });
+    const badge = byId(station, "boring-decisions-nav-count");
+    assert.equal(badge.props.children, `· ${decisionCount}`);
+    assert.equal(badge.props["data-tone"], tone);
+    assert.equal(byId(station, "boring-decisions-nav").props["aria-current"], "page");
+  }
+});
 
 const NOW = Date.parse("2026-11-11T12:00:00Z");
 const ago = (min) => new Date(NOW - min * 60000).toISOString();
@@ -202,7 +222,7 @@ const walk = (n, f, out = []) => {
   if (!n || typeof n !== "object") return out;
   if (Array.isArray(n)) return n.forEach((c) => walk(c, f, out)), out;
   if (f(n)) out.push(n);
-  walk(n.props?.children, f, out);
+  walk(n.type?.name === "BoringStationBar" ? n.type(n.props) : n.props?.children, f, out);
   return out;
 };
 const byId = (t, id) => walk(t, (n) => n.props?.["data-testid"] === id)[0] ?? null;
@@ -742,7 +762,7 @@ test("D1: boringStateGlyph maps status + attention; copy pass keeps every testid
   const ade = src("BoringAde.tsx");
   for (const text of ["+ New lane", "Brainstorm · RiffBot", "Lead · Overlord", ">Desk<", ">Lanes<"]) assert.ok(ade.includes(text), text);
   for (const gone of ["New Conversation", "TRINITY", "📊", "🔍"]) assert.ok(!ade.includes(gone), gone);
-  for (const id of ["boring-new-conv-btn", "boring-sidebar-search-btn", "boring-project-tree", "boring-global-search-btn", "boring-shortcuts-btn", "boring-usage-btn"]) assert.ok(ade.includes(`data-testid="${id}"`), id);
+  for (const id of ["boring-new-conv-btn", "boring-sidebar-search-btn", "boring-project-tree", "boring-global-search-btn", "boring-shortcuts-btn", "boring-usage-btn"]) assert.ok((ade + stationSource).includes(`data-testid="${id}"`), id);
   for (const id of ["boring-core-overlord", "boring-core-riffbot", "boring-core-bugs"]) assert.ok(ade.includes(id), id);
   assert.ok(ade.includes("boring-conv-${c.laneId}"));
   const perm = src("PermissionCard.tsx");
@@ -910,7 +930,7 @@ test("D2 2.2 BoringInbox: labelled NEEDS YOU (never Inbox), inline Allow/Deny on
 
 test("D2 2.2 BoringApp mounts NEEDS YOU at the top of the sidebar; selection derives from the agent; no new CSS outside boring scope", () => {
   const ade = readFileSync(resolve(import.meta.dirname, "..", "src", "BoringAde.tsx"), "utf8");
-  assert.ok(ade.indexOf("<BoringInbox") > ade.indexOf('data-testid="boring-sidebar-search-btn"'));
+  assert.ok(ade.indexOf("<BoringInbox") > ade.indexOf("<BoringStationBar"));
   assert.ok(ade.indexOf("<BoringInbox") < ade.indexOf('data-testid="boring-project-tree"'));
 });
 
@@ -1361,7 +1381,7 @@ test("R2: a lane named after the project folds into the Desk (no second VibeSqua
   assert.deepEqual([bugs.brainstorm, bugs.lead], ["—", "running"]);
 });
 
-test("R2: sidebar Search opens the Command Palette (Ctrl+K); idle toggle sits on the chevron column; light badge text is white", () => {
+test("H1: station Search opens the Command Palette (Ctrl+K); idle toggle sits on the chevron column; light badge text is white", () => {
   reset();
   const t = render(props(squad()));
   const b = byId(t, "boring-sidebar-search-btn");
@@ -2517,17 +2537,7 @@ test("idea-1339 L2: sidebar lane row and @bug Desk tile show Crunch mark ONLY wh
 
 test("idea-1388: breadcrumb shrinks the first (project/Squad) ancestor crumb before middle ancestors", () => {
   const css = readFileSync(resolve(import.meta.dirname, "..", "src", "boring.css"), "utf8");
-  const start = css.indexOf("/* --- @bug idea-945/985 overlap fixes");
-  const end = css.indexOf("/* === PLAN_PROJECT_ORDER O2", start);
-  assert.ok(start > 0 && end > start, "idea-945/985 overlap fixes section present");
-  const sect = css.slice(start, end);
-  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg \{ flex: 0 1 auto; \}/);
-  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:first-child:not\(:last-child\) \{ flex-shrink: 1000000; min-width: min\(calc\(10ch \+ 8px\), var\(--crumb-w, 0px\)\); \}/);
-  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:first-child:not\(:last-child\) > \.boring-crumb-btn \{ min-width: 0; \}/);
-  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-seg:last-child \{ flex: 0 0 auto; \}/);
-  assert.match(sect, /html\[data-vibe="boring"\] \.boring-crumb-btn \{ min-width: 3ch;/);
-  const tsx = readFileSync(resolve(import.meta.dirname, "..", "src", "BoringAde.tsx"), "utf8");
-  assert.match(tsx, /firstCrumbRef\.current\?\.scrollWidth/);
-  assert.match(tsx, /document\.fonts\?\.ready\?\.then\(measure\)/);
-  assert.match(tsx, /i === 0 && crumbs\.length > 1 && firstCrumbW != null \? \(\{ "--crumb-w": `\$\{firstCrumbW\}px` \}/);
+  assert.match(css, /\.station-breadcrumb > \.station-project-crumb \{ flex-shrink: 12; \}/);
+  assert.match(css, /\.station-breadcrumb button,[\s\S]*?text-overflow: ellipsis/);
+  assert.match(stationSource, /crumb.key === "project" && projectCrumb \? " station-project-crumb"/);
 });

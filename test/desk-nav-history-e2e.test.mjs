@@ -687,7 +687,7 @@ test("U1 e2e: ?sb= coexists with ?tab= / ?slot=: Storybook keeps the keys, closi
 // ── U1 r2 (docs/UX_REVIEW_R33_desk-u1.md M1 + Review-Gemini Major 1/2 + UX m1) ──────────────────────────────────────────────────────
 // Storybook's HEAD probe answers 200 so its topbar button shows; GET stays 404 (the takeover shows its empty state).
 const withStorybook = (context) => context.route("**/api/storybook/**", (r) => (r.request().method() === "HEAD" ? r.fulfill({ status: 200, body: "" }) : r.fulfill({ status: 404, body: "nf" })));
-const crumbOf = (page) => page.evaluate(() => [...document.querySelectorAll(".boring-crumb-seg")].map((e) => (e.querySelector(".boring-crumb-cur, .boring-crumb-btn")?.textContent ?? "").trim()));
+const crumbOf = (page) => page.evaluate(() => [...document.querySelectorAll('[data-testid="boring-breadcrumb"] [data-testid^="boring-crumb-"]')].map((e) => e.textContent.trim()));
 const sortedQ = (u) => [...new URLSearchParams(u)].map((kv) => kv.join("=")).sort().join("&");
 
 // M1: the BoringApp unmount (screen keys cleared) must never write history; a key-order-only difference is the same URL.
@@ -851,7 +851,8 @@ test("U1 r2 e2e (R33 m1): the breadcrumb names the Idea Inbox / Standup Feed tab
   await page.locator('[data-testid="boring-tab-feed"]').click();
   await page.waitForTimeout(500);
   assert.deepEqual(await crumbOf(page), ["VibeSquad", "Standup Feed"]);
-  await page.locator('[data-testid="boring-crumb-project"]').click(); // the project crumb is the Overview
+  await page.getByTestId("boring-crumb-project").click();
+  await page.getByRole("group", { name: "Projects", exact: true }).getByRole("button", { name: "VibeSquad", exact: true }).click();
   await page.waitForTimeout(500);
   assert.deepEqual(await crumbOf(page), ["VibeSquad", "Overview"]);
   assert.deepEqual(await screenOf(page), OV("vibesquad"));

@@ -110,7 +110,6 @@ const load = async (query = "") => {
   await page.goto(`${baseUrl}/?demo=1${query}`, { waitUntil: "domcontentloaded", timeout: 30000 });
   await page.locator(tid("boring-app")).waitFor({ timeout: 15000 });
   await page.locator(tid("boring-needs-you")).waitFor({ timeout: 15000 });
-  await page.locator(tid("boring-sidebar-footer")).waitFor({ timeout: STEP_MS });
   await sleep(1200);
 };
 const shot = async (name) => {
@@ -147,7 +146,6 @@ const crumb = () => page.evaluate(() => {
 });
 /** The agent whose chat is open: the header data-agent-id (stable; titles change), mapped to its project via the demo cast. */
 const openAgent = () => page.evaluate(() => document.querySelector('[data-testid="boring-agent-header"]')?.getAttribute("data-agent-id") ?? null);
-const footerY = () => page.evaluate(() => Math.round(document.querySelector('[data-testid="boring-sidebar-footer"]').getBoundingClientRect().top));
 
 /** The states of invariants 3, 4, 6, 7. Each returns after the UI has settled. */
 const STATES = [
@@ -259,7 +257,9 @@ test("2c. Expanded-vs-collapsed project badge sum also holds after the clock pas
 test("3. Exactly one selected sidebar row in every state", { timeout: TEST_MS }, guard("inv3", async () => {
   const bad = [];
   for (const s of STATES) {
-    await s.go();
+    // Global stations select their station button. Exercise the initial sidebar selection on a project deep link.
+    if (s.id === "initial") await load("&team=vibesquad");
+    else await s.go();
     const rows = (await selectedRows()).filter((r) => r.visible);
     if (rows.length !== 1) { bad.push(`${s.id}: ${rows.length} selected ${JSON.stringify(rows.map((r) => r.tid ?? r.cls))}`); await shot(`inv3-${s.id}`); }
   }
@@ -332,10 +332,11 @@ test("6. No agent title appears more than twice in the visible viewport", { time
   assert.deepEqual(bad, [], bad.join("\n"));
 }));
 
-test("7. Sidebar footer y is the same in every state", { timeout: TEST_MS }, guard("inv7", async () => {
-  const ys = {};
-  for (const s of STATES) { await s.go(); ys[s.id] = await footerY(); }
-  assert.equal(new Set(Object.values(ys)).size, 1, `footer top by state: ${JSON.stringify(ys)}`);
+test("7. The empty sidebar footer takes up no space in every state", { timeout: TEST_MS }, guard("inv7", async () => {
+  for (const s of STATES) {
+    await s.go();
+    assert.equal(await page.locator(tid("boring-sidebar-footer")).boundingBox(), null, s.id);
+  }
 }));
 
 test("8. A Needs-you reason shows at least 40 characters before truncating", { timeout: TEST_MS }, guard("inv8", async () => {
