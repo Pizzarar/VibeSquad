@@ -12,13 +12,15 @@ import { deriveWfArm, normalizeWfLabel, resolveWfLabel } from "../server/wf-labe
 
 // ---- pure derivation --------------------------------------------------------
 
-test("deriveWfArm: every default pack profile maps to its arm", () => {
+test("deriveWfArm: the default pack and Tier A Codex model map to their workflow arms", () => {
   // Expected arms keyed by the profile's model/provider, never by a profile name: a role rename or provider
   // re-pin does not need a test edit, while a new model still fails here until it gets an arm.
   const ARM_BY_MODEL = {
     "claude-opus-5-5": "opus",
     "claude-sonnet-5-5": "sonnet",
     "claude-haiku-5-5": "haiku",
+    "gpt-6.2-sol": "codex",
+    "gpt-6.3-astra": "codex",
     "gemini-4-neon": "gemini",
     "gemini-4-hydrogen-low": "flash",
     "deepseek/deepseek-v4-pro": "dsp",
@@ -31,6 +33,7 @@ test("deriveWfArm: every default pack profile maps to its arm", () => {
     assert.ok(want, `${p.name}: add ${p.model || p.provider} to the wf-arm map`);
     assert.equal(deriveWfArm({ provider: p.provider, model: p.model, profile: p }), want, p.name);
   }
+  assert.equal(deriveWfArm({ provider: "codex", model: "gpt-6.3-astra" }), ARM_BY_MODEL["gpt-6.3-astra"]);
 });
 
 test("deriveWfArm: the resolved model beats the profile name (ladder upgrade, failover)", () => {

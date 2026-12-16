@@ -69,6 +69,10 @@ test("an active Acme registry provider appears as a drawer, handoff and phone de
     assert.equal(nextProviderChoice(choices, beforeAcme, choice => choice.profile.provider).label, "Acme");
     const options = providerSwitchOptions(state, undefined, role, "vibesquad");
     assert.equal(nextProviderSwitchTarget(options, beforeAcme).provider, "acme");
+    const codexTarget = resolveProviderSwitchTarget(options, "claude", "codex");
+    assert.deepEqual(providerSwitchConfig(codexTarget), {
+      provider: "codex", model: "gpt-6.2-sol", modeId: "default", thinkingOptionId: "high",
+    });
     const target = resolveProviderSwitchTarget(options, beforeAcme, "acme");
     assert.equal(target.profile, choices.find(choice => choice.label === "Acme").name);
     assert.deepEqual(providerSwitchConfig(target), { provider: "acme", model: "acme-one", modeId: "build" });
@@ -84,9 +88,8 @@ test("an active Acme registry provider appears as a drawer, handoff and phone de
   assert.equal(normalizeProviderId("anthropic"), "claude");
   assert.equal(normalizeProviderId("openai"), "codex");
   const codex = resolveProviderSwitchTarget(workerOptions, "opencode", "codex");
-  assert.equal(codex.model, "");
-  assert.equal("model" in providerSwitchConfig(codex), false);
-  assert.equal(providerSwitchConfig({ ...codex, model: "gpt-6.2-sol", thinkingOptionId: "high" }).thinkingOptionId, "high");
+  assert.deepEqual(providerSwitchConfig(codex), { provider: "codex", model: "gpt-6.2-sol", modeId: "default" });
+  assert.equal("model" in providerSwitchConfig({ ...codex, model: "" }), false);
   assert.match(agentSrc, /runnerSpawn\(\{\s*config: \{\s*\.\.\.providerSwitchConfig\(switchTarget\)/);
   assert.match(drawerSrc, /runnerSpawn\(\{\s*config: \{\s*\.\.\.providerSwitchConfig\(target\)/);
 });

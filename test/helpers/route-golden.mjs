@@ -92,10 +92,19 @@ const A2_CHEAP = { [A]: row(A, "gemini-4-hydrogen-low", "medium", "accept-edits"
 /** True when the hook reroutes this old name (opencode capped). */
 export const a2Rerouted = (name, caps) => A2_REROUTED_NAMES.includes(name) && caps.includes(O);
 
-/** The spawn hook's route for an old name: today() unless A2 reroutes it (then the Implement row above). */
+const CODEX_COORDINATOR_NAMES = new Set([
+  "Lead", "Lead - Claude", "Lead - Gemini", "Lead - Opus", "Builder - Gemini",
+  "Brainstorm", "Brainstorm - Claude", "Brainstorm - Gemini", "Brainstorm - Opus", "Buddy", "RiffBot",
+]);
+
+/** Today's legacy spawn route with the coordinator and A2 fallback deltas. */
 export function todayHook(name, caps, stakes) {
-  if (!a2Rerouted(name, caps)) return today(name, caps, stakes);
   const tierA = typeof stakes === "string" && stakes.startsWith("tierA-");
+  if (CODEX_COORDINATOR_NAMES.has(name) && caps.includes(C) && caps.includes(A)
+      && !caps.includes("codex") && stakes !== "mechanical") {
+    return tierA ? { ...A2_TOP.codex } : row("codex", "gpt-6.2-sol", "high", "default");
+  }
+  if (!a2Rerouted(name, caps)) return today(name, caps, stakes);
   if (!tierA && !caps.includes("opencode-go")) return row(O, "opencode-go/deepseek-v4.1-flash", "low", "build");
   const [rungs, order] = tierA ? [A2_TOP, ["codex", AGY, C, A]] : [A2_CHEAP, [A, C]];
   return { ...rungs[order.find((f) => !caps.includes(f)) ?? order[0]] };
