@@ -18,14 +18,23 @@ and validate against the JSON Schema Draft 7 contracts here.
 Register `common.schema.json` alongside the file schemas to resolve their
 shared references locally. The `starters/` directory contains the `generic`,
 `rpg`, and `action` sets. Copy the YAML files from one set into the project's
-`schemas/entity-types/` to customize it. An empty starter has no type schemas.
+`schemas/entity-types/` to customize it. An empty starter has no type schemas. Project entity-type
+schemas cannot use `pattern`, `patternProperties`, or `format` anywhere in the
+schema. The bundled schemas still validate the syntax of IDs and references.
 
 Use one file per record, except flags, which share a file by namespace.
 IDs use `<type>.<slug>`, such as `npc.ada`, `quest.light_beacon`, and
 `dlg.workshop`. Keep IDs unique and stable when renaming the display name.
 Keep deleted entities, quests, and dialogues as tombstones with `deleted: true`
-and their original identifiers. Derived caches and indexes live outside
-`studio/`.
+and their original identifiers. An entity ID prefix must match its declared
+`type`. Studio reads up to 2,048 directory entries, 256 KiB per YAML file, and
+8 MiB each of source and parsed YAML. The loader reports unreadable content,
+symbolic links, and files that exceed those limits as schema errors.
+
+Derived caches and indexes live outside `studio/`. The version 2 disk cache
+stores document data in `records`. Each declaration's `record` is a zero-based
+record index, and its `location.pointer` locates the data within that record.
+The `symbols` and `flags` maps point to zero-based declaration indexes.
 
 Dialogue edges use a local node key or a qualified target like
 `dlg.workshop#start`. A dialogue node needs text or at least one exit: a jump target, a nonempty

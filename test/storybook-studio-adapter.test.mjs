@@ -46,13 +46,23 @@ test("studio indexes uncommitted files and preserves the input for narrative lin
   ]);
 
   const cache = path.join(home, "cache", options.squad, "story-index.json");
-  assert.deepEqual(JSON.parse(await fs.readFile(cache, "utf8")), index);
+  const cached = JSON.parse(await fs.readFile(cache, "utf8"));
+  assert.equal(cached.schemaVersion, 2);
+  const cachedNode = cached.declarations[cached.symbols["dlg.arrival#wander"]];
+  assert.equal(cachedNode.location.pointer, "/nodes/wander");
+  assert.ok(!Object.hasOwn(cachedNode, "data"));
+  assert.equal(cached.records[cachedNode.record].data.nodes.wander.text, "Mind the tide.");
+  assert.equal(cached.declarations[cached.flags["beacon.has_oil"]].id, "beacon.has_oil");
+  const liveNode = index.symbols["dlg.arrival#wander"];
+  assert.equal(liveNode, index.declarations.find(({ id }) => id === liveNode.id));
+  assert.equal(liveNode.data, index.records.find(({ id }) => id === "dlg.arrival").data.nodes.wander);
+  assert.equal(index.symbols["loc.beacon"].kind, "location");
   const dialogue = path.join(options.repo, "studio/narrative/dialogue/workshop.yaml");
   const original = await fs.readFile(dialogue, "utf8");
   await fs.writeFile(dialogue, original.replace("dlg.log#missing", "dlg.log#start"));
   const updated = await ADAPTERS.studio.load({ ...options, repo: path.join(options.repo, "studio") });
   assert.ok(!updated.errors.some(({ rule }) => rule === "NAR004"));
-  assert.deepEqual(JSON.parse(await fs.readFile(cache, "utf8")), updated);
+  assert.deepEqual(JSON.parse(await fs.readFile(cache, "utf8")).errors, updated.errors);
 });
 
 test("studio retains malformed YAML, project schema violations and malformed goto targets as load errors", async (t) => {
@@ -61,13 +71,130 @@ test("studio retains malformed YAML, project schema violations and malformed got
   await fs.writeFile(path.join(folder, "narrative/dialogue/bad.yaml"), "nodes: [\n");
   await fs.writeFile(path.join(folder, "narrative/dialogue/bad_goto.yaml"),
     "schemaVersion: 1\nid: dlg.bad_goto\nstart: route\nnodes:\n  route: { goto: dlg.log }\n");
-  await fs.appendFile(path.join(folder, "entities/npc/ada.yaml"), "faction: npc.keeper\n");
+  await fs.appendFile(path.join(folder, "schemas/entity-types/npc.yaml"), "    role: { type: string }\n");
+  await fs.appendFile(path.join(folder, "entities/npc/ada.yaml"), "role: 42\n");
+  await fs.writeFile(path.join(folder, "entities/npc/mismatch.yaml"),
+    "schemaVersion: 1\nid: loc.mismatch\ntype: npc\nname: Mismatch\n");
+  await fs.writeFile(path.join(folder, "entities/npc/guild.yaml"),
+    "schemaVersion: 1\nid: fac.guild\ntype: fac\nname: Guild\n");
 
   const index = await ADAPTERS.studio.load(options);
   const errorsFor = (id) => index.errors.filter(({ subject }) => subject.id === id);
   assert.equal(errorsFor("studio/narrative/dialogue/bad.yaml")[0].rule, "NAR010");
   assert.deepEqual(errorsFor("dlg.bad_goto").map(({ rule, location }) => [rule, location.pointer]),
     [["NAR010", "/nodes/route/goto"]]);
-  assert.equal(errorsFor("npc.ada")[0].location.pointer, "/faction");
+  assert.equal(errorsFor("npc.ada")[0].location.pointer, "/role");
   assert.ok(index.records.some(({ id, valid }) => id === "npc.ada" && !valid));
+  assert.equal(errorsFor("loc.mismatch")[0].location.pointer, "/id");
+  assert.equal(index.symbols["fac.guild"].kind, "faction");
+});
+
+test("Studio caps input size per file and in aggregate", async (t) => {
+  const options = await checkout(t);
+  const folder = path.join(options.repo, "studio", "entities", "npc");
+  const oversized = path.join(folder, "oversized.yaml");
+  await fs.writeFile(oversized, "");
+  await fs.truncate(oversized, 60 * 1024 * 1024);
+  // Each file fits individually. Comments count against the source budget.
+  const padding = ("#" + " ".repeat(1022) + "\n").repeat(250);
+  for (let i = 0; i < 34; i++) {
+    await fs.writeFile(path.join(folder, "padded" + i + ".yaml"),
+      padding + "schemaVersion: 1\nid: npc.padded" + i + "\ntype: npc\nname: Padded\n");
+  }
+  const index = await ADAPTERS.studio.load(options);
+  assert.ok(index.errors.some(({ rule, location, message }) =>
+    rule === "NAR010" && location.file.endsWith("/oversized.yaml") && /file exceeds/.test(message)));
+  assert.ok(index.errors.some(({ rule, message }) => rule === "NAR010" && /YAML total exceeds/.test(message)));
+  assert.ok(index.records.some(({ id }) => /^npc\.padded/.test(id)));
+});
+
+test("Studio stops inventory at the entry cap", async (t) => {
+  const options = await checkout(t);
+  const folder = path.join(options.repo, "studio", "extra");
+  await fs.mkdir(folder);
+  for (let i = 0; i < 2050; i++) await fs.writeFile(path.join(folder, String(i)), "");
+  const index = await ADAPTERS.studio.load(options);
+  assert.ok(index.files.length <= 2048);
+  assert.ok(index.errors.some(({ rule, message }) => rule === "NAR010" && /entry count exceeds/.test(message)));
+});
+
+test("Studio refuses regex-bearing schema keywords and excess aliases", async (t) => {
+  const options = await checkout(t);
+  const folder = path.join(options.repo, "studio");
+  const schemas = {
+    pattern: "properties: { name: { pattern: '^(a+)+$' } }",
+    patternProperties: "allOf: [{ patternProperties: { '^(a+)+$': { type: string } } }]",
+    format: "properties: { name: { format: regex } }",
+  };
+  for (const [keyword, body] of Object.entries(schemas)) {
+    await fs.writeFile(path.join(folder, "schemas/entity-types", keyword + ".yaml"),
+      "schemaVersion: 1\ntype: npc\nschema:\n  " + body + "\n");
+  }
+  await fs.writeFile(path.join(folder, "entities/npc/aliases.yaml"),
+    "schemaVersion: 1\nid: npc.aliases\ntype: npc\nname: &name Ada\nextra: [" +
+    Array(24).fill("*name").join(", ") + "]\n");
+
+  const index = await ADAPTERS.studio.load(options);
+  for (const keyword of Object.keys(schemas)) {
+    assert.ok(index.errors.some(({ rule, location, message }) =>
+      rule === "NAR010" && location.file.endsWith("/" + keyword + ".yaml") &&
+      location.pointer.endsWith("/" + keyword) && message.includes(keyword)));
+  }
+  assert.ok(index.errors.some(({ rule, location, message }) =>
+    rule === "NAR010" && location.file.endsWith("/aliases.yaml") && /alias/i.test(message)));
+});
+
+test("Studio rejects traversal and refuses symlinks in Studio and cache paths", async (t) => {
+  const options = await checkout(t);
+  const folder = path.join(options.repo, "studio");
+  await assert.rejects(ADAPTERS.studio.load({ ...options, squad: "../fixture" }), /Invalid Storybook Squad ID/);
+  for (const studioDir of ["../studio", "studio/../studio", "studio\\..\\studio", folder]) {
+    await assert.rejects(ADAPTERS.studio.load({ ...options, studioDir }), /inside the main checkout/);
+  }
+  await assert.rejects(ADAPTERS.studio.load({ ...options, home: path.join(folder, "home") }), /outside studio/);
+  if (process.platform === "win32") return; // Symlink creation can require host privileges.
+
+  const dialogue = path.join(folder, "narrative/dialogue");
+  await fs.symlink(path.join(dialogue, "arrival.yaml"), path.join(dialogue, "linked.yaml"));
+  await fs.symlink(dialogue, path.join(folder, "linked-dir"));
+  await fs.symlink(folder, path.join(options.repo, "linked-root"));
+  await fs.symlink(folder, options.home);
+  await assert.rejects(ADAPTERS.studio.load(options), /outside studio/);
+  await assert.rejects(fs.stat(path.join(folder, "cache")), { code: "ENOENT" });
+
+  const home = options.home + "-real";
+  const index = await ADAPTERS.studio.load({ ...options, home });
+  assert.deepEqual(index.errors.filter(({ message }) => /Symbolic links/.test(message))
+    .map(({ location }) => location.file).sort(), [
+    "studio/linked-dir", "studio/narrative/dialogue/linked.yaml",
+  ]);
+  const linked = await ADAPTERS.studio.load({ ...options, home, studioDir: "linked-root" });
+  assert.equal(linked.records.length, 0);
+  assert.equal(linked.errors[0].rule, "NAR010");
+  assert.match(linked.errors[0].message, /Symbolic links/);
+});
+
+test("Studio reports a file in place of the Studio directory", async (t) => {
+  const options = await checkout(t);
+  await fs.writeFile(path.join(options.repo, "not-a-directory"), "");
+  const index = await ADAPTERS.studio.load({ ...options, studioDir: "not-a-directory" });
+  assert.equal(index.records.length, 0);
+  assert.equal(index.errors[0].rule, "NAR010");
+  assert.match(index.errors[0].message, /ENOTDIR/);
+});
+
+test("Studio retains readable siblings of an unreadable directory", {
+  skip: process.platform === "win32" || process.getuid?.() === 0,
+}, async (t) => {
+  const options = await checkout(t);
+  const unreadable = path.join(options.repo, "studio/narrative/quests");
+  try {
+    await fs.chmod(unreadable, 0);
+    const index = await ADAPTERS.studio.load(options);
+    assert.ok(index.errors.some(({ rule, location, message }) =>
+      rule === "NAR010" && location.file === "studio/narrative/quests" && /EACCES/.test(message)));
+    assert.ok(index.symbols["dlg.arrival"]);
+  } finally {
+    await fs.chmod(unreadable, 0o700);
+  }
 });
