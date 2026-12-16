@@ -3,10 +3,16 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
-import { AUTONOMY_DESCRIPTIONS, AUTONOMY_MODES } from "../server/studio-autonomy-policy.mjs";
 import { readTeamsConfig } from "../server/teams-file.mjs";
 import { directionServer, endpoint, team } from "./helpers/desk-direction.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
+
+const autonomyCopy = {
+  Explore: "Authorized Explore only.",
+  Build: "No extra restrictions (same as unset).",
+  Health: "Maintenance only. Explore is blocked.",
+  Leave: "No new workers (including Review) or idle kicks.",
+};
 
 for (const theme of ["dark", "light"]) {
   test(`Normal Direction settings persist in ${theme} and navigation never writes teams`, { timeout: 120_000 }, async t => {
@@ -107,12 +113,21 @@ for (const theme of ["dark", "light"]) {
         : ["Newest studio choice", "Design choice", "Old studio choice"]);
       assert.equal(await recent.getByText("Some proposal scopes are unavailable.").count(), theme === "light" ? 1 : 0);
       assert.deepEqual(proposalReads.slice(2).sort(), [["studio", "design", "GET"], ["studio", "studio", "GET"]]);
-      for (const mode of AUTONOMY_MODES) {
-        const option = button(mode[0].toUpperCase() + mode.slice(1));
-        const descriptionId = await option.getAttribute("aria-describedby");
-        assert.equal(await menu.locator(`[id="${descriptionId}"]`).textContent(), AUTONOMY_DESCRIPTIONS[mode]);
+      for (const [mode, expected] of Object.entries(autonomyCopy)) {
+        const descriptionId = await button(mode).getAttribute("aria-describedby");
+        const description = menu.locator(`[id="${descriptionId}"]`);
+        assert.equal(await description.textContent(), expected);
+        assert.equal(await description.evaluate(el => {
+          const range = document.createRange();
+          range.selectNodeContents(el);
+          return range.getClientRects().length;
+        }), 1, mode + " explanation wraps");
       }
-      await menu.getByText("Release controls are separate from autonomy.").waitFor();
+      for (const note of [
+        "These modes apply while the owner is present. Hold, Park, and spend caps still apply.",
+        "Health allows work on bug, health, or maintenance lanes, or work the owner marks as maintenance. A deadline alone does not qualify.",
+        "Release controls are separate from autonomy.",
+      ]) await menu.getByText(note, { exact: true }).waitFor();
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
       assert.equal(await menu.locator('[aria-pressed="true"]').count(), 0);
       assert.deepEqual(writes, []);
@@ -150,7 +165,7 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await button("Park").count(), 0);
       await menu.getByText("No hold", { exact: true }).waitFor();
       assert.equal(await button("Hold here").count(), 0);
-      for (const description of Object.values(AUTONOMY_DESCRIPTIONS)) {
+      for (const description of Object.values(autonomyCopy)) {
         await menu.getByText(description, { exact: true }).waitFor();
       }
       assert.equal(await recent.count(), 0);

@@ -30,7 +30,7 @@ html[data-vibe="boring"] .boring-direction-menu .boring-direction-popover {
   z-index: 10;
   top: calc(100% + 6px);
   right: 0;
-  width: min(320px, 80vw);
+  width: min(420px, 80vw);
   max-height: 65vh;
   overflow: auto;
   overflow-wrap: anywhere;
@@ -93,7 +93,8 @@ html[data-vibe="boring"] .boring-direction-options:has(.boring-direction-explana
   gap: 8px;
 }
 html[data-vibe="boring"] .boring-direction-options:has(.boring-direction-explanations) .boring-direction-current { justify-self: start; }
-html[data-vibe="boring"] .boring-direction-release-note,
+html[data-vibe="boring"] .boring-direction-policy-notes { display: grid; gap: 6px; }
+html[data-vibe="boring"] .boring-direction-policy-notes p,
 html[data-vibe="boring"] .boring-direction-choices :is(h3, p, ul) { margin: 0; }
 html[data-vibe="boring"] .boring-direction-choices {
   display: grid;

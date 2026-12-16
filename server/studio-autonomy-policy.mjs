@@ -2,8 +2,8 @@
 export const AUTONOMY_MODES = Object.freeze(["explore", "build", "health", "leave"]);
 
 export const AUTONOMY_DESCRIPTIONS = Object.freeze({
-  explore: "Allows authorized Explore work only.",
-  build: "Allows authorized Explore and Deliver work.",
-  health: "Allows maintenance Deliver work only. Deadlines affect priority only.",
-  leave: "Blocks new scheduled work and spawns. Running work can continue.",
+  explore: "Authorized Explore only.",
+  build: "No extra restrictions (same as unset).",
+  health: "Maintenance only. Explore is blocked.",
+  leave: "No new workers (including Review) or idle kicks.",
 });
