@@ -6,7 +6,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { fileFindings, staleUsageReviewFindings, transcriptFindings, newModelFindings, AUDIT_SOURCE } from '../scripts/audit-perfection.mjs';
+import { fileFindings, staleUsageReviewFindings, transcriptFindings, newModelFindings, preferenceSummary, AUDIT_SOURCE } from '../scripts/audit-perfection.mjs';
+import { COMMS_PROMPT_VERSION } from '../scripts/comms-labeler.mjs';
 import { readInboxCards, addInboxCards } from '../server/inbox.mjs';
 
 const tmpDirs = [];
@@ -16,30 +17,85 @@ const f = (key, extra = {}) => ({ key, text: `Panel ${key} opens expanded.`, evi
 
 const auditCli = fileURLToPath(new URL('../scripts/audit-perfection.mjs', import.meta.url));
 
-test('W1 daily section stays compact and renders an empty home without transcripts or labels', () => {
+test('daily sections stay compact and render an empty home without transcripts or labels', () => {
   const home = tmp();
   const run = (...flags) => execFileSync(process.execPath, [auditCli, '--since', '2026-12-01', ...flags], {
     env: { ...process.env, VIBESQUAD_HOME: home }, encoding: 'utf8',
   });
   const lines = run().trimEnd().split('\n');
-  assert.ok(lines.length <= 8);
+  assert.ok(lines.length <= 9);
   assert.equal(lines[0], 'W1 Scorecard (unit: plan (proxy), since 2026-12-01)');
   assert.equal(lines[1], 'Cohort 0 | Done PASS 0 (n/a) | Pushed 0 (n/a) | Unfinished 0');
   assert.match(lines.join('\n'), /Attributed 0\/0 .* Haiku-labeled 0\/0 \(n\/a\)/);
   assert.match(lines.join('\n'), /Clear Decide too few \(n=0\)/);
   assert.match(lines.join('\n'), /Open Desk questions: 0 open/);
-  assert.match(lines.at(-1), /Actual \$: unset$/);
-  assert.deepEqual(JSON.parse(run('--json')).w1, lines);
+  assert.match(lines.at(-2), /Actual \$: unset$/);
+  assert.equal(lines.at(-1), 'Prefs: 0 candidates (0 events)');
+  assert.deepEqual(JSON.parse(run('--json')), { w1: lines.slice(0, -1), prefs: lines.slice(-1) });
 });
 
-test('W1 daily section reports unavailable data when transcript storage is unreadable as a directory', () => {
+test('daily sections report unavailable data when transcript storage is unreadable as a directory', () => {
   const home = tmp();
   fs.mkdirSync(path.join(home, 'runner'));
   fs.writeFileSync(path.join(home, 'runner', 'agents'), '');
   const output = execFileSync(process.execPath, [auditCli, '--since', '2026-12-01'], {
     env: { ...process.env, VIBESQUAD_HOME: home }, encoding: 'utf8',
   });
-  assert.equal(output.trimEnd(), 'W1 Scorecard (unit: plan (proxy), since 2026-12-01)\nW1 data unavailable');
+  assert.deepEqual(output.trimEnd().split('\n'), [
+    'W1 Scorecard (unit: plan (proxy), since 2026-12-01)', 'W1 data unavailable',
+    'Prefs: unavailable (preference audit failed)',
+  ]);
+});
+
+test('preference deadline stops a never-resolving pass and its detached subprocess', { timeout: 5000 }, async () => {
+  const home = tmp();
+  const script = path.join(home, 'stuck-prefs.mjs');
+  const pidFile = path.join(home, 'prefs.pid');
+  fs.writeFileSync(script, `
+    import { spawn } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    spawn(process.execPath, ['-e', 'setTimeout(() => {}, 8000)'], {
+      detached: process.platform !== 'win32', stdio: ['ignore', 'inherit', 'ignore'],
+    });
+    writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+    await new Promise(() => {});
+  `);
+  assert.deepEqual(await preferenceSummary({ script, timeoutMs: 1000 }), [
+    'Prefs: unavailable (timed out after 1s)',
+  ]);
+  // The subprocess inherits the pass's stdout, so the close event requires both to stop.
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+});
+
+test('daily preference section shows candidates and flags unavailable Haiku', () => {
+  const home = tmp();
+  const agentId = 'prefs-run';
+  const ts = Date.parse('2026-12-02');
+  const events = [{ ts, type: 'created' }];
+  const labels = ['reformat', 'reformat', 'clarify'].map((sub, i) => {
+    const seq = i + 1;
+    events.push(
+      { ts: ts + 2 * seq, type: 'output', text: 'The worker will retry after backoff.' },
+      { ts: ts + 2 * seq + 1, type: 'input', owner: true, seq, text: sub === 'reformat' ? 'tldr' : 'What does backoff mean?' },
+    );
+    return { agentId, seq, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
+      label: { bucket: 'presentation', sub, confidence: 1 }, usage: { tokens: 10, usd: 0 } };
+  });
+  for (const [file, entries] of [[`runner/agents/${agentId}.jsonl`, events], ['trust/labels.jsonl', labels]]) {
+    const target = path.join(home, file);
+    fs.mkdirSync(path.dirname(target), { recursive: true });
+    fs.writeFileSync(target, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
+  }
+  const output = execFileSync(process.execPath, [auditCli, '--json'], {
+    env: { ...process.env, NODE_ENV: 'test', VIBESQUAD_HOME: home }, encoding: 'utf8',
+  });
+  const { w1, prefs } = JSON.parse(output);
+  assert.match(w1[0], /^W1 Scorecard/);
+  assert.deepEqual(prefs, [
+    'Prefs: 1 candidate (2 events) — Haiku unavailable',
+    '  Make long replies easy to scan (2 events) — Lead with a short summary and put supporting details below it.',
+  ]);
 });
 
 test('files with source audit:perfection, lane perfection, and a second run files nothing', () => {
