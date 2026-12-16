@@ -40,6 +40,7 @@ export type BlueprintEdge = Source & {
 export type BlueprintIssue = Source & {
   id: string;
   nodeId: string;
+  relatedNodeIds?: string[];
   kind: IssueKind;
   message: string;
 };

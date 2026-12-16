@@ -235,3 +235,47 @@ test("scanner skips external and internal file and directory links", (t) => {
   assert.deepEqual(scanBlueprint(root).nodes.map(({ file }) => file), ["App.tsx"]);
   assert.throws(() => scanBlueprint(join(root, "directory")), /Invalid Blueprint root/);
 });
+
+test("React diagnoses only real unwired JSX controls and uses their enclosing component", (t) => {
+  const { root, put } = fixture(t);
+  put("src/Timeline.tsx", [
+    'function DiffView() { return <div />; }',
+    'export function Timeline() {',
+    '  const [tab] = useState<Tab>("home");',
+    '  const ref = useRef<Link>(null);',
+    '  const index = new Map<string, Button>();',
+    '  const nested = new Map<string, Map<Link, Button>>();',
+    '  const generic = <Link,>(value: Link) => value;',
+    '  return <><DiffView /><CopyMsgButton title="Custom" /><div role="button">Custom role</div>',
+    '    <form onSubmit={save}><section>',
+    '      <button>Default submit</button>',
+    '      <input type="submit" aria-label="Explicit submit" />',
+    '      <button type="button">Explicit button</button>',
+    '    </section></form>',
+    '    <button>Outside form</button>',
+    '    <form onSubmit={() => {}}><button>No-op form</button></form>',
+    '    <button title="Forwarded" {...props} />',
+    '    <NavLink title="Forwarded router link" {...rest} />',
+    '    <Link to="/settings">Working router link</Link>',
+    '    <NavLink>Missing router target</NavLink>',
+    '    <input type="button" aria-label="Unwired input" />',
+    '    <input type="text" aria-label="Text input" />',
+    '    <a href="#">Placeholder</a></>;',
+    '}',
+    'export const Toolbar = () => <button>Toolbar control</button>;',
+  ].join("\n"));
+  const graph = scanBlueprint(root);
+  const controls = graph.nodes.filter(({ kind }) => kind === "control");
+  assert.deepEqual(controls.map(({ label }) => label).sort(), [
+    "Default submit", "Explicit button", "Explicit submit", "Forwarded", "Forwarded router link",
+    "Missing router target", "No-op form", "Outside form", "Placeholder", "Toolbar control",
+    "Unwired input", "Working router link",
+  ]);
+  assert.deepEqual(graph.issues.filter(({ kind }) => kind === "unwired-control").map(({ label }) => label).sort(), [
+    "Explicit button", "Missing router target", "No-op form", "Outside form", "Placeholder", "Toolbar control", "Unwired input",
+  ]);
+  for (const control of controls) {
+    const owner = graph.nodes.find(({ id }) => id === control.parentId);
+    assert.equal(owner?.label, control.label === "Toolbar control" ? "Toolbar" : "Timeline", control.label);
+  }
+});

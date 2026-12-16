@@ -19,7 +19,7 @@ const nodes = [
   makeNode("home", "screen", "Home"),
   makeNode("hidden", "screen", "Hidden", "dead"),
   makeNode("duplicate", "screen", "Home Copy", "duplicate"),
-  makeNode("state", "system", "Game State"),
+  { ...makeNode("state", "system", "Game State"), file: "src/state/game.ts", line: 27 },
 ];
 const edges = [
   { id: "play-home", from: "play", to: "home", kind: "nav", ...source },
@@ -28,7 +28,7 @@ const edges = [
 const issues = [
   { id: "dead", nodeId: "hidden", kind: "dead-screen", label: "Hidden", message: "No incoming screen references", severity: "warn", suggestedAction: "remove-dead", ...source },
   { id: "wire", nodeId: "settings", kind: "unwired-control", label: "Settings", message: "No working handler", severity: "warn", suggestedAction: "wire", ...source },
-  { id: "dupe", nodeId: "duplicate", kind: "duplicate", label: "Home Copy", message: "Shares a name", severity: "error", suggestedAction: "merge-duplicate", ...source },
+  { id: "dupe", nodeId: "duplicate", kind: "duplicate", label: "Home Copy", message: "Shares a name", severity: "error", suggestedAction: "merge-duplicate", relatedNodeIds: ["home"], ...source },
 ];
 
 async function checkGeometryAndContrast(root) {
@@ -42,6 +42,15 @@ async function checkGeometryAndContrast(root) {
     const nodes = [...element.querySelectorAll(".bp-node")].map(bounds);
     const chrome = [...element.querySelectorAll(".bp-header button, .bp-header h1, .bp-toolbar button, .bp-toolbar input, .bp-toolbar output")].map(bounds);
     const inspector = bounds(element.querySelector(".bp-inspector"));
+    const composer = element.querySelector(".bp-rewire-composer");
+    if (composer) {
+      const fields = [...composer.querySelectorAll("input, select, button")].map(bounds);
+      const panel = bounds(composer);
+      if (!within(panel, inspector) || overlaps(panel, stage) || composer.scrollWidth > composer.clientWidth) problems.push("Composer bounds");
+      fields.forEach((field, i) => {
+        if (!within(field, panel) || fields.slice(i + 1).some((other) => overlaps(field, other))) problems.push("Composer field overlap or overflow");
+      });
+    }
     if (!within(inspector, rect) || overlaps(stage, inspector)) problems.push("Inspector bounds");
     if (document.documentElement.scrollWidth > innerWidth || document.documentElement.scrollHeight > innerHeight) problems.push("Page overflow");
     for (const [boxes, area] of [[nodes, stage], [chrome, rect]]) {
@@ -53,7 +62,7 @@ async function checkGeometryAndContrast(root) {
     const luminance = (rgb) => rgb.match(/[\d.]+/g).slice(0, 3).map(Number)
       .map((value) => value / 255).map((s) => s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4)
       .reduce((sum, value, i) => sum + value * [0.2126, 0.7152, 0.0722][i], 0);
-    for (const el of element.querySelectorAll("button, input, h1, h1 span, .bp-layer, .bp-badge, .bp-badges, .bp-inspector code, .bp-inspector dt")) {
+    for (const el of element.querySelectorAll("button, input, select, h1, h1 span, .bp-layer, .bp-badge, .bp-badges, .bp-inspector code, .bp-inspector dt")) {
       const style = getComputedStyle(el);
       let surface = el;
       let background = style.backgroundColor;
@@ -69,7 +78,7 @@ async function checkGeometryAndContrast(root) {
   assert.deepEqual(problems, []);
 }
 
-test("Blueprint opens as a project station and inspects, filters, refreshes, and fits the graph across themes", { timeout: 115000 }, async (t) => {
+test("Blueprint opens as a project station and inspects, filters, refreshes, fits the graph and dispatches rewires across themes", { timeout: 115000 }, async (t) => {
   const pw = resolvePlaywright({ npx: false });
   const exe = findBrowser();
   assert.ok(pw?.chromium && exe, "Playwright and a Chromium browser are required for the Blueprint smoke test");
@@ -85,10 +94,17 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, and
     labels: { team: project.id, lane: project.id, role: "lead", profile: "Lead" },
     cwd, createdAt: now, updatedAt: now, pendingPermissions: [], requiresAttention: false,
   }];
+  agents.push(...[
+    ["rn-buddy", "Blueprint Buddy", "brainstorm"],
+    ["rn-old", "Lead (old)", "lead"],
+    ["rn-former", "Former Blueprint Lead", "former-lead"],
+  ].map(([id, title, role]) => ({ ...agents[0], id, title, labels: { ...agents[0].labels, role } })));
   const requests = [];
+  const dispatches = [];
   const pageErrors = [];
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, ensureTimeoutMs: 70000 }, async ({ baseUrl, openPage }) => {
     let graphResponse = "normal";
+    let roster = agents;
     const { page } = await openPage({
       label: "blueprint",
       contextOptions: { viewport: { width: 1280, height: 800 } },
@@ -98,7 +114,11 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, and
         const url = new URL(route.request().url());
         if (url.pathname === "/__vibesquad/runner/status") return route.fulfill({ json: { enabled: true } });
         if (url.pathname === "/__vibesquad/runner/events") {
-          return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents })}\n\n` });
+          return route.fulfill({ contentType: "text/event-stream", body: `data: ${JSON.stringify({ kind: "roster", agents: roster })}\n\n` });
+        }
+        if (/^\/__vibesquad\/runner\/agents\/[^/]+\/input$/.test(url.pathname)) {
+          dispatches.push({ path: url.pathname, method: route.request().method(), body: route.request().postDataJSON() });
+          return route.fulfill({ json: { ok: true } });
         }
         if (url.pathname === "/api/teams") return route.fulfill({ json: { teams: [project], revision: "blueprint" } });
         if (url.pathname === "/__vibesquad/first-run/status") return route.fulfill({ status: 404 });
@@ -113,6 +133,11 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, and
           requests.push(refresh);
           if (graphResponse === "error") return route.fulfill({ status: 503, json: { error: "Scanner unavailable." } });
           if (graphResponse === "empty") return route.fulfill({ json: { ...graph, nodes: [], edges: [], issues: [] } });
+          if (graphResponse === "resolved" && refresh === "1") {
+            return route.fulfill({ json: { ...graph, nodes: nodes.map((node) =>
+              node.id === "settings" ? { ...node, status: "ok" } : node),
+              issues: issues.filter(({ id }) => id !== "wire") } });
+          }
           if (graphResponse === "large") return route.fulfill({ json: largeGraph });
           return route.fulfill({ json: { ...graph, truncated: refresh === "1",
             truncationReasons: refresh === "1" ? ["File cap hit (limit: 400)."] : undefined } });
@@ -364,6 +389,86 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, and
     await node("Screen 00").click();
     await inspector.getByRole("button", { name: "Screen 95" }).click();
     await assertCentered("Screen 95");
+    graphResponse = "normal";
+    await page.goto(workspace + "&bp=" + project.id);
+    await node("Home").press("Enter");
+    await inspector.getByRole("heading", { name: "Home", exact: true }).waitFor();
+    assert.equal(await inspector.evaluate((panel) => panel === document.activeElement), true);
+    await page.keyboard.press("Escape");
+    const rewire = root.getByRole("button", { name: "Rewire", exact: true });
+    const fit = root.getByRole("button", { name: "Fit", exact: true });
+    const composer = root.getByRole("form", { name: "Rewire composer" });
+    await rewire.click();
+    await fit.click();
+    await node("Settings").click();
+    await root.getByText("Click a target screen or system…", { exact: false }).waitFor();
+    assert.equal(await node("Settings").getAttribute("data-rewire-source"), "true");
+    await fit.click();
+    await node("Game State").click();
+    await composer.getByText("src/Home.tsx:14", { exact: true }).waitFor();
+    await composer.getByText("src/state/game.ts:27", { exact: true }).waitFor();
+    assert.equal(await composer.getByLabel("Action").inputValue(), "wire");
+    const picker = composer.getByLabel("Send to");
+    await picker.locator('option[value="rn-blueprint-test"]').waitFor({ state: "attached" });
+    assert.equal(await picker.inputValue(), "rn-blueprint-test");
+    assert.deepEqual(await picker.locator("option").evaluateAll((options) => options.map(({ value }) => value)),
+      ["rn-blueprint-test", "rn-buddy"]);
+    await picker.selectOption("rn-buddy");
+    await composer.getByLabel("Owner note (optional)").fill("Keep the current layout.");
+    for (const theme of ["dark", "light"]) {
+      await page.evaluate((value) => { document.documentElement.dataset.theme = value; }, theme);
+      await fit.click();
+      await checkGeometryAndContrast(root);
+    }
+    await composer.getByRole("button", { name: "Send", exact: true }).click();
+    await composer.getByRole("status").filter({ hasText: "Sent to Blueprint Buddy." }).waitFor();
+    assert.equal(dispatches.length, 1);
+    assert.equal(dispatches[0].method, "POST");
+    assert.equal(dispatches[0].path, "/__vibesquad/runner/agents/rn-buddy/input");
+    assert.deepEqual(Object.keys(dispatches[0].body), ["text"]);
+    for (const snippet of ["Requested action: wire", "src/Home.tsx:14", "src/state/game.ts:27", "Keep the current layout.", "R17"]) {
+      assert.ok(dispatches[0].body.text.includes(snippet));
+    }
+    graphResponse = "resolved";
+    await composer.getByRole("button", { name: "Refresh map" }).click();
+    await root.getByRole("button", { name: "Unwired 0" }).waitFor();
+    assert.equal(requests.at(-1), "1");
+    assert.doesNotMatch(await node("Settings").textContent(), /Unwired/);
+
+    for (const [label, action, value] of [
+      ["Hidden", "Remove dead", "remove-dead"], ["Home Copy", "Merge duplicate", "merge-duplicate"],
+    ]) {
+      await fit.click();
+      await node(label).click();
+      await inspector.getByRole("button", { name: action, exact: true }).click();
+      assert.equal(await composer.getByLabel("Action").inputValue(), value);
+      if (value === "merge-duplicate") await composer.getByText("Related", { exact: false }).waitFor();
+      await page.keyboard.press("Escape");
+      await composer.waitFor({ state: "hidden" });
+      await inspector.getByRole("heading", { name: label, exact: true }).waitFor();
+      await page.keyboard.press("Escape");
+      await inspector.waitFor({ state: "hidden" });
+    }
+
+    await connection.focus();
+    await page.keyboard.press("Space");
+    await inspector.getByRole("heading", { name: "Connection" }).waitFor();
+    assert.equal(await inspector.evaluate((panel) => panel === document.activeElement), true);
+    await inspector.getByRole("button", { name: "Redirect…" }).click();
+    await fit.click();
+    await node("Hidden").click();
+    assert.equal(await composer.getByLabel("Action").inputValue(), "redirect");
+    await page.keyboard.press("Escape");
+    await composer.waitFor({ state: "hidden" });
+    await inspector.getByRole("heading", { name: "Connection" }).waitFor();
+
+    roster = [];
+    await page.goto(workspace + "&bp=" + project.id);
+    await node("Hidden").click();
+    await inspector.getByRole("button", { name: "Remove dead" }).click();
+    assert.equal(await picker.isDisabled(), true);
+    assert.equal(await picker.locator("option").textContent(), "No live agents");
+    assert.equal(await composer.getByRole("button", { name: "Send", exact: true }).isDisabled(), true);
     assert.deepEqual(pageErrors, []);
   });
 });

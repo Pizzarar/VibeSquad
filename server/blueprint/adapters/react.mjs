@@ -20,7 +20,7 @@ function tokenize(source) {
     const raw = match[0];
     if (!raw.startsWith("//") && !raw.startsWith("/*")) {
       const index = tokens.length;
-      tokens.push({ raw, line, start: offset, end: offset + raw.length });
+      tokens.push({ raw, line, start: offset, end: offset + raw.length, parent: stack.at(-1) });
       if (opening.has(raw)) stack.push(index);
       if (opening.get(tokens[stack.at(-1)]?.raw) === raw) tokens[stack.pop()].close = index;
     }
@@ -82,11 +82,13 @@ function openTag(tokens, index) {
   const tag = rawAt(tokens, index + 1);
   if (!/^[\w$][\w$-]*$/.test(tag ?? "")) return;
   const attrs = new Map();
+  let spread = false;
   let i = index + 2;
   while (tokens[i]) {
     const raw = tokens[i].raw;
-    if (raw === ">" || (raw === "/" && rawAt(tokens, i + 1) === ">")) return { tag, attrs, end: i };
+    if (raw === ">" || (raw === "/" && rawAt(tokens, i + 1) === ">")) return { tag, attrs, spread, end: i };
     if (raw === "{" && tokens[i].close != null) {
+      spread ||= [1, 2, 3].every((offset) => rawAt(tokens, i + offset) === ".");
       i = tokens[i].close + 1;
       continue;
     }
@@ -125,6 +127,14 @@ function routeObject(tokens, index) {
   if ((props.has("path") || props.has("index")) && (props.has("element") || props.has("Component") || props.has("children"))) return props;
 }
 
+const jsxExpressionStart = new Set(["return", "=>", "(", "{", "[", "=", ":", "?", "&", "|", ",", ">", ";"]);
+
+function enclosingComponent(module, index) {
+  const owner = module.declarations.findLast(({ name, callable, start, end }) =>
+    start < index && end >= index && (callable || capitalized.test(name)));
+  return owner && capitalized.test(owner.name) ? owner : undefined;
+}
+
 function sourceModule(file, source) {
   const tokens = tokenize(source);
   const imports = [];
@@ -132,7 +142,8 @@ function sourceModule(file, source) {
   const tags = [];
   const routes = [];
   const calls = [];
-  const jsxRoutes = [];
+  const jsxStack = [];
+  const jsxFile = /\.[jt]sx$|\.[cm]?js$/.test(file);
   const objectRoutes = [];
   for (let i = 0; i < tokens.length; i++) {
     const { raw, line } = tokens[i];
@@ -144,8 +155,16 @@ function sourceModule(file, source) {
     if (["function", "class", "const", "let"].includes(raw) && /^[\w$]+$/.test(next ?? "")) {
       const defaultExport = rawAt(tokens, i - 1) === "default";
       let end = i + 2;
-      if (raw === "function" || raw === "class") {
-        while (tokens[end] && !["{", ";", "="].includes(tokens[end].raw)) end = (tokens[end].close ?? end) + 1;
+      const callable = raw === "function" || raw === "class";
+      if (callable) {
+        let typeDepth = 0;
+        while (tokens[end]) {
+          const token = tokens[end].raw;
+          if (!typeDepth && ["{", ";", "="].includes(token)) break;
+          if (token === "<") typeDepth++;
+          if (token === ">" && typeDepth) typeDepth--;
+          end = (tokens[end].close ?? end) + 1;
+        }
         end = tokens[end]?.close ?? end;
       } else {
         while (tokens[end] && ![";", "export", "const", "function"].includes(tokens[end].raw)) {
@@ -154,19 +173,27 @@ function sourceModule(file, source) {
         }
         end--;
       }
-      declarations.push({ name: next, line, start: i, end, defaultExport });
+      declarations.push({ name: next, line, start: i, end, defaultExport, callable });
     }
-    if (raw === "<") {
-      if (next === "/" && rawAt(tokens, i + 2) === "Route") jsxRoutes.pop();
-      const jsx = openTag(tokens, i);
-      if (jsx) {
-        const text = source.slice(tokens[jsx.end + (tokens[jsx.end].raw === "/" ? 1 : 0)].end);
-        const content = tokens[jsx.end].raw === ">" ? text.match(/^([^<>{}\r\n]{1,200})</)?.[1]?.trim() : undefined;
-        tags.push({ ...jsx, index: i, line, content });
-        if (jsx.tag === "Route") {
-          const route = { attrs: jsx.attrs, line, index: i, parent: jsxRoutes.at(-1) };
-          routes.push(route);
-          if (tokens[jsx.end].raw === ">") jsxRoutes.push(route);
+    if (raw === "<" && jsxFile) {
+      const frame = jsxStack.at(-1);
+      const child = frame && frame.end < i && frame.parent === tokens[i].parent;
+      if (next === "/" && child && (rawAt(tokens, i + 2) === (frame.tag || ">"))) {
+        jsxStack.pop();
+      } else if (next !== "/" && (child || !i || jsxExpressionStart.has(rawAt(tokens, i - 1)))) {
+        const jsx = next === ">" ? { tag: "", end: i + 1 } : openTag(tokens, i);
+        // A generic arrow's type parameters can look like a bare JSX tag.
+        if (jsx && (child || rawAt(tokens, jsx.end + 1) !== "(" || jsx.attrs?.size)) {
+          if (jsx.tag) {
+            const text = source.slice(tokens[jsx.end + (tokens[jsx.end].raw === "/" ? 1 : 0)].end);
+            const content = tokens[jsx.end].raw === ">" ? text.match(/^([^<>{}\r\n]{1,200})</)?.[1]?.trim() : undefined;
+            const form = child || (frame && frame.end < i) ? jsxStack.findLast((entry) => entry.tag === "form") : undefined;
+            tags.push({ ...jsx, index: i, line, content, form });
+          }
+          const parentRoute = jsxStack.findLast((entry) => entry.route)?.route;
+          const route = jsx.tag === "Route" ? { attrs: jsx.attrs, line, index: i, parent: parentRoute } : undefined;
+          if (route) routes.push(route);
+          if (tokens[jsx.end].raw === ">") jsxStack.push({ ...jsx, parent: tokens[i].parent, route });
         }
       }
     }
@@ -212,8 +239,8 @@ function routePath({ attrs, parent }) {
   if (attrs.has("index")) return base;
   return own == null ? undefined : posix.join(base, own);
 }
-const jsxControl = (tag, attrs) => ["button", "a", "Link", "NavLink", "Tab", "MenuItem"].includes(tag) ||
-  ["button", "tab", "menuitem"].includes(attr(attrs, "role")) || /(?:Button|MenuItem|TabTrigger)$/.test(tag);
+const jsxControl = (tag, attrs) => ["button", "a", "Link", "NavLink"].includes(tag) ||
+  (tag === "input" && ["button", "submit"].includes(attr(attrs, "type")?.toLowerCase()));
 const placeholder = (value) => !value || value === "#" || /^javascript:\s*void/i.test(value);
 
 function activeHandler(value, module) {
@@ -248,6 +275,11 @@ export function scanReact(files, truncated) {
     for (const decl of module.declarations) {
       if (capitalized.test(decl.name) && (screenName.test(decl.name) || (pageFile && (decl.defaultExport || decl.name === name)) ||
           (app && decl.name === "App"))) addScreen(graph, module, decl.name, decl.line);
+    }
+    for (const { tag, attrs, index } of module.tags) {
+      if (!jsxControl(tag, attrs)) continue;
+      const owner = enclosingComponent(module, index);
+      if (owner) addScreen(graph, module, owner.name, owner.line);
     }
     if ((pageFile || app) && !module.screens.size && module.tags.length) addScreen(graph, module, name, module.tags[0].line);
     if (app) for (const node of module.screens.values()) graph.entry(node);
@@ -314,8 +346,8 @@ export function scanReact(files, truncated) {
   for (const module of modules.values()) {
     const { file, screens, bindings } = module;
     function ownerAt(index) {
-      const enclosing = module.declarations.filter((decl) => decl.start < index && decl.end >= index && screens.has(decl.name));
-      return screens.get(enclosing.at(-1)?.name) ?? (screens.size === 1 ? screens.values().next().value : undefined);
+      const owner = enclosingComponent(module, index);
+      return owner ? screens.get(owner.name) : undefined;
     }
     for (const [local, { target, imported, line }] of bindings) {
       if (!target || !systemName.test(target.file.replace(/\.[^.]+$/, "")) && !systemName.test(local)) continue;
@@ -325,17 +357,22 @@ export function scanReact(files, truncated) {
       for (const screen of screens.values()) graph.edge(screen, system, "state", file, line, local);
     }
     const controls = [];
-    for (const { tag, attrs, line, index, content } of module.tags) {
+    for (const { tag, attrs, line, index, content, form, spread } of module.tags) {
       const owner = ownerAt(index);
       graph.edge(owner, component(module, tag), "nav", file, line, "Render");
       if (!jsxControl(tag, attrs)) continue;
       const label = attr(attrs, "aria-label") || attr(attrs, "title") || content || tag;
       const node = graph.node("control", label, file, line, owner ? { parentId: owner.id } : {}, [file, index]);
-      const destination = attr(attrs, "to") ?? attr(attrs, "href");
-      const dynamicDestination = ["to", "href"].some((key) => attrs.get(key)?.length &&
-        attr(attrs, key) === undefined && !["undefined", "null"].includes(attrs.get(key)[0].raw));
-      const wired = ["onClick", "onPress", "onSelect"].some((key) => activeHandler(attrs.get(key), module)) ||
-        dynamicDestination || !placeholder(destination) || attr(attrs, "type") === "submit";
+      const destinationKey = tag === "a" ? "href" : ["Link", "NavLink"].includes(tag) ? "to" : undefined;
+      const destination = attr(attrs, destinationKey);
+      const destinationValue = attrs.get(destinationKey);
+      const dynamicDestination = destinationValue?.length && destination === undefined &&
+        !["undefined", "null", "false"].includes(destinationValue[0].raw);
+      const type = attr(attrs, "type")?.toLowerCase();
+      const submits = type === "submit" || (tag === "button" && (!type || !["button", "reset"].includes(type)) &&
+        activeHandler(form?.attrs.get("onSubmit"), module));
+      const wired = spread || ["onClick", "onPress", "onSelect"].some((key) => activeHandler(attrs.get(key), module)) ||
+        dynamicDestination || !placeholder(destination) || submits;
       if (!wired) graph.issue(node, "unwired-control");
       if (!placeholder(destination)) link(node, destination, "nav", file, line, tag);
       for (const key of ["onClick", "onPress", "onSelect"]) {

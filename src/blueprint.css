@@ -30,7 +30,7 @@ html[data-theme="light"] .bp-root {
   --bp-grid: #4e386025;
 }
 
-html:root .bp-root :is(button, input) {
+html:root .bp-root :is(button, input, select) {
   box-sizing: border-box;
   min-width: 0;
   border: 1px solid var(--bp-line);
@@ -44,7 +44,7 @@ html:root .bp-root :is(button, input) {
 
 .bp-root button { cursor: pointer; }
 .bp-root button:disabled { cursor: default; }
-html:root .bp-root :is(button, input):is(:hover, :focus-visible) { border-color: var(--bp-active); }
+html:root .bp-root :is(button, input, select):is(:hover, :focus-visible) { border-color: var(--bp-active); }
 .bp-root :focus-visible { outline: 2px solid var(--bp-active); outline-offset: -2px; }
 
 .bp-header,
@@ -191,3 +191,24 @@ html:root .bp-root .bp-node[aria-pressed="true"] {
   .bp-layout { flex-direction: column; }
   .bp-inspector { flex: 0 1 36%; border-left: 0; border-top: 1px solid var(--bp-line); }
 }
+
+.bp-rewire-notice { color: var(--bp-active); overflow-wrap: anywhere; }
+html:root .bp-root .bp-node[data-rewire-source] {
+  border-color: var(--bp-active);
+  box-shadow: inset 0 0 0 2px var(--bp-active);
+}
+.bp-edge-target[data-rewire-source] { color: var(--bp-active); opacity: 1; }
+.bp-edge-target[data-rewire-source] .bp-edge { stroke-width: 3; }
+
+.bp-rewire-composer {
+  display: grid;
+  gap: 6px;
+  padding: 8px;
+  margin: 6px 0 10px;
+  border: 1px solid var(--bp-line);
+  border-radius: 6px;
+  background: var(--bp-bg);
+}
+.bp-rewire-composer label { display: grid; gap: 2px; min-width: 0; }
+.bp-rewire-composer :is(input, select) { width: 100%; }
+.bp-rewire-composer [role="alert"] { color: var(--bp-issue); }
