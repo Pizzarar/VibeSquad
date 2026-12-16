@@ -1245,7 +1245,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
               <div className="usage-saving-card" data-testid="usage-saving-routing">
                 <div className="usage-cohort-label small">Model routing saved</div>
                 <div className="usage-cohort-value">{usdText(data.savings.routingSavingsUsd)}{data.savings.routingSavingsPct !== null && <small> · {pctText(data.savings.routingSavingsPct)}</small>}</div>
-                <div className="small muted">vs all-Opus {usdText(data.savings.soloOpusBaselineUsd)}</div>
+                <div className="small muted">vs all-Opus {usdText(data.savings.soloOpusBaselineUsd)} · API-equivalent</div>
               </div>
               <div className="usage-saving-card" data-testid="usage-saving-quality">
                 <div className="usage-cohort-label small">Quality (1st-try PASS)</div>
