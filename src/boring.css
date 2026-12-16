@@ -1112,6 +1112,21 @@ html[data-vibe="boring"] .boring-chat-column:not(.boring-details-open) .boring-a
 html[data-vibe="boring"] .boring-chat-column:not(.boring-details-open) .boring-agent-menu [data-testid="drawer-fork-btn"],
 html[data-vibe="boring"] .boring-chat-column:not(.boring-details-open) .boring-agent-menu [data-testid="drawer-export-btn"] { display: inline-flex; }
 
+/* Project Desk layout on narrow screens. */
+@media (max-width: 720px) {
+  html[data-vibe="boring"] .boring-app:has(.boring-project-desk) { grid-template: auto minmax(0, 1fr) minmax(0, 22vh) / minmax(0, 1fr); }
+  html[data-vibe="boring"] .boring-app:has(.boring-project-desk) > .boring-main { grid-area: 2 / 1; }
+  html[data-vibe="boring"] .boring-app:has(.boring-project-desk) > .boring-sidebar {
+    grid-area: 3 / 1;
+    width: 100%;
+    border: 0;
+    border-top: 1px solid var(--border);
+  }
+  html[data-vibe="boring"] .boring-dashboard-wrap:has(.boring-project-desk) { padding: 12px; gap: 12px; }
+  html[data-vibe="boring"] .boring-project-trinity-grid { gap: 5px; }
+  html[data-vibe="boring"] .boring-project-station { padding: 6px 4px; }
+}
+
 /* --- D3c: single Normal-mode right context panel (UX_REVIEW 2.8). Replaces the inner RightDock. --- */
 html[data-vibe="boring"] .boring-chat-column:has(.boring-context-panel) { max-width: 100%; }
 html[data-vibe="boring"] .boring-context-panel { flex: 0 0 auto; display: flex; flex-direction: column; min-height: 0; background: var(--panel); border-left: 1px solid var(--border); }
@@ -2857,20 +2872,6 @@ html[data-vibe="boring"] .boring-project-lane .boring-lane-event { margin: 0 8px
 html[data-vibe="boring"] .boring-project-lane .boring-worker-list,
 html[data-vibe="boring"] .boring-project-desk .boring-worker-list { margin: 0; }
 html[data-vibe="boring"] .boring-project-lane .boring-worker-fold { color: var(--text-2); }
-
-@media (max-width: 720px) {
-  html[data-vibe="boring"] .boring-app:has(.boring-project-desk) { grid-template: auto minmax(0, 1fr) minmax(0, 22vh) / minmax(0, 1fr); }
-  html[data-vibe="boring"] .boring-app:has(.boring-project-desk) > .boring-main { grid-area: 2 / 1; }
-  html[data-vibe="boring"] .boring-app:has(.boring-project-desk) > .boring-sidebar {
-    grid-area: 3 / 1;
-    width: 100%;
-    border: 0;
-    border-top: 1px solid var(--border);
-  }
-  html[data-vibe="boring"] .boring-dashboard-wrap:has(.boring-project-desk) { padding: 12px; gap: 12px; }
-  html[data-vibe="boring"] .boring-project-trinity-grid { gap: 5px; }
-  html[data-vibe="boring"] .boring-project-station { padding: 6px 4px; }
-}
 
 /* @desk D4 r2 (UX R37): lean opt-in, quiet-lane fold, wide right rail, slim header */
 html[data-vibe="boring"] .boring-decision-head { align-items: center; }

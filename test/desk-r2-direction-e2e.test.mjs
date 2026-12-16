@@ -50,11 +50,11 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
       await trigger.click();
       await menu.getByLabel("Stop polish").click();
+      await page.getByTestId("boring-tab-inbox").click();
       await chip.waitFor();
       assert.equal(readTeamsConfig(home).teams[0].direction.polishStopped, true);
       await page.reload();
       await chip.waitFor();
-      await page.getByTestId("boring-tab-inbox").click();
       await page.getByRole("button", { name: "Defer", exact: true }).click();
       await card.waitFor();
       assert.ok(readInboxCards(home)[0].parkedAt);

@@ -1,3 +1,4 @@
+import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
@@ -11,6 +12,7 @@ for (const theme of ["dark", "light"]) {
     const screenshots = process.env.VS_H3_SCREENSHOTS || join(homedir(), ".cache", "vs-test-tmp", "desk-h3-project");
     mkdirSync(screenshots, { recursive: true });
     const captured = [];
+    const authorizationRequests = [];
     let sourceAgentId;
     const timestamp = "2026-12-15T18:00:00.000Z";
     await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
@@ -22,6 +24,7 @@ for (const theme of ["dark", "light"]) {
           if (path === "/__vibesquad/health") return route.fulfill({ json: { localAccess: "owner" } });
           if (path === "/__vibesquad/decisions") return route.fulfill({ json: { ok: true, items: [], agentsOk: true } });
           if (path === "/__vibesquad/proposals") return route.fulfill({ json: { ok: true, proposals: [] } });
+          if (path.startsWith("/__vibesquad/proposals/") && path.endsWith("/authorize")) authorizationRequests.push(path);
           if (path === "/__vibesquad/proposals/apply") {
             captured.push(route.request().postDataJSON());
             return route.fulfill({ json: { ok: true, proposalId: "prop-test", stage: "captured" } });
@@ -61,7 +64,9 @@ for (const theme of ["dark", "light"]) {
 
       await apply.first().click();
       const dialog = page.getByRole("dialog", { name: "Apply to Promise" });
-      await dialog.getByText("Explore a smaller project header", { exact: true }).waitFor();
+      const preview = dialog.locator('blockquote[aria-label="Source excerpt"]');
+      assert.equal(await preview.textContent(), "Explore a smaller project header");
+      assert.equal(await dialog.getByRole("button", { name: /authorize/i }).count(), 0);
       assert.equal(captured.length, 0);
       await dialog.getByLabel("Lane", { exact: true }).selectOption("ui-bois");
       await dialog.getByRole("button", { name: "Capture promise" }).click();
@@ -70,6 +75,8 @@ for (const theme of ["dark", "light"]) {
         teamId: "vibesquad", laneId: "ui-bois", sourceRef: `message:${sourceAgentId}/${timestamp}`,
         text: "Explore a smaller project header", title: "Explore a smaller project header", kind: "explore",
       }]);
+
+      assert.deepEqual(authorizationRequests, []);
 
       const lane = strip.getByTestId("boring-lane-row-ui-bois");
       await lane.getByTestId("boring-project-lead-ui-bois").waitFor();
