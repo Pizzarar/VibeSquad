@@ -36,6 +36,7 @@ test("four weeks: per-week values, deltas, excluded skipped", () => {
   assert.equal(d.weeks[0].implOpusShare, 0.5);
   assert.equal(d.deltas.tokensPerUnit, 1); // W50 vs W49: +100%
   assert.match(d.md, /2026-W50/);
+  assert.match(d.md, /API-equivalent costs/);
 });
 
 test("pre-byPool days: runs/unit is n/a, tokens still shown", () => {
