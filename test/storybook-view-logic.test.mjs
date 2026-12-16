@@ -288,10 +288,18 @@ export const getDarkroomTarget = () => null;
 export const takeDarkroomReplace = () => false;`,
   );
 
+  writeFileSync(
+    join(dir, "blueprintNavigation.mjs"),
+    `export const closeBlueprint = () => {};
+export const getBlueprintTarget = () => null;
+export const takeBlueprintReplace = () => false;`,
+  );
+
   const sbCode = transformSync("StorybookView.tsx", readFileSync(new URL("../src/StorybookView.tsx", import.meta.url), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/^/, `import React from "./react.mjs";\n`)
     .replace(/import "\.\/storybook\.css";\n?/, "")
     .replace(/from "\.\/darkroomNavigation"/g, `from "./darkroomNavigation.mjs"`)
+    .replace(/from "\.\/blueprintNavigation"/g, `from "./blueprintNavigation.mjs"`)
     .replace(/from "react"/g, `from "./react.mjs"`)
     .replace(/from "(react-dom|\.\/MermaidView|\.\/pinMenuPlace|\.\/storybookLogic|\.\/ProjectTabs|\.\/StorybookHome|\.\/StorybookText|\.\/storybookReview|\.\/StorybookItems|\.\/StorybookGlossary|\.\/StorybookArc|\.\/StorybookSheet|\.\/StorybookMarks|\.\/storybookMarksLogic|\.\/storybookProgressLogic|\.\/storybookSuggestionsLogic|\.\/StorybookGuide|\.\/storybookGuideLogic)"/g, `from "./stub.mjs"`);
   writeFileSync(join(dir, "StorybookView.mjs"), sbCode);
