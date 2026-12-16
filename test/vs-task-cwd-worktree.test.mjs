@@ -13,7 +13,7 @@ const git = (cwd, ...a) => {
   assert.equal(r.status, 0, r.stderr);
 };
 
-function setup({ registryPath, rootIsMain = false }) {
+function setup({ registryPath, rootIsMain = false, homeRegistry = false }) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "vs-1056-")));
   const main = join(dir, "projects", "Proj");
   const specRoot = join(dir, "projects", "Spec");
@@ -23,16 +23,46 @@ function setup({ registryPath, rootIsMain = false }) {
   git(main, "init", "-q");
   git(main, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init");
   git(main, "worktree", "add", "-q", wt, "-b", "unit-x");
-  const teamsFile = join(dir, "teams.json");
+  const home = join(dir, ".vibesquad");
+  if (homeRegistry) mkdirSync(home);
+  const teamsFile = join(homeRegistry ? home : dir, "teams.json");
   const rp = registryPath(dir, main);
   writeFileSync(teamsFile, JSON.stringify({ teams: [{ id: "squad", name: "Squad", paths: [rp], lanes: [{ id: "feat-x", name: "Feat X" }] }] }));
   const env = { ...Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(PASEO_(AGENT_|CLI)|VS_)/.test(k))),
-    VIBESQUAD_HOME: join(dir, ".vibesquad"), VIBESQUAD_ROOT: rootIsMain ? main : specRoot, VIBESQUAD_TEAMS_FILE: teamsFile, PASEO_HOME: join(dir, ".paseo") };
+    VIBESQUAD_HOME: home, VIBESQUAD_ROOT: rootIsMain ? main : specRoot, PASEO_HOME: join(dir, ".paseo") };
+  if (homeRegistry) {
+    // Simulate an ordinary CLI invocation. A false test detection hides this fake home registry.
+    for (const key of ["NODE_TEST_CONTEXT", "NODE_ENV", "VITEST", "VIBESQUAD_TEAMS_FILE", "VIBESQUAD_IGNORE_HOME_TEAMS"]) delete env[key];
+    env.HOME = env.USERPROFILE = dir;
+    env.VS_TEST_REAL_HOME = home;
+  } else {
+    env.VIBESQUAD_TEAMS_FILE = teamsFile;
+  }
   const run = (cwd, args) => spawnSync(process.execPath, [CLI, ...args], { cwd, encoding: "utf8", env, input: "" });
   return { dir, main, specRoot, wt, run };
 }
 
 const ids = ["--team", "squad", "--lane", "feat-x"];
+
+test("idea-2618: test paths in task metadata keep the home registry and target the linked worktree", () => {
+  const { dir, main, specRoot, wt, run } = setup({ registryPath: (d, m) => m, homeRegistry: true });
+  try {
+    const files = ["server/providers-catalog.mjs", "test/providers-catalog.test.mjs"];
+    const doneCheck = "node --test test/providers-catalog.test.mjs";
+    const set = run(wt, ["task", "set", "u1", "--files", files.join(","), "--done-check", doneCheck, ...ids]);
+    assert.equal(set.status, 0, set.stderr);
+    const list = run(wt, ["task", "list", "--json", ...ids]);
+    assert.equal(list.status, 0, list.stderr);
+    const [unit] = JSON.parse(list.stdout).units;
+    assert.deepEqual(unit.files, files);
+    assert.equal(unit.doneCheck, doneCheck);
+    const rel = join("docs", "lanes", "feat-x", "TASKS.json");
+    assert.ok(existsSync(join(wt, rel)));
+    for (const root of [main, specRoot]) assert.ok(!existsSync(join(root, rel)));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
 
 for (const [name, registryPath] of [
   ["registry path is relative to the projects directory", () => "Proj"],
