@@ -229,6 +229,10 @@ test("Inbox and Palette render real lane stages via GET in dark and light", { ti
       await page.locator("#station-projects-list").getByRole("button", { name: "Studio", exact: true }).click();
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
       await page.getByTestId("boring-tab-inbox").click();
+      const deferred = page.getByTestId("inbox-deferred");
+      const deferredToggle = deferred.getByRole("button", { name: /Deferred \(1\)$/ });
+      assert.equal(await deferredToggle.getAttribute("aria-expanded"), "false");
+      await deferredToggle.click();
       const palette = page.getByTestId("command-palette");
       for (let i = 0; i < laneIds.length; i++) {
         const card = page.getByTestId(`inbox-card-idea-${i + 1}`);

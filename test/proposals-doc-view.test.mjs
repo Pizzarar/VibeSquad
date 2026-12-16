@@ -73,7 +73,8 @@ test("focused views project comparison, unverified assumption, and open dissent 
 test("presentation defaults use the first matching lesson in API order", () => {
   const ignored = { category: "process", title: "Compact", rule: "Use compact" };
   const presentation = (rule) => ({ category: "presentation", title: "Proposal view", rule });
-  assert.equal(parsePresentationDefaults([ignored]), "all");
+  assert.equal(parsePresentationDefaults([]), "compact");
+  assert.equal(parsePresentationDefaults([ignored, presentation("Show the latest proposals")]), "compact");
   for (const [rule, mode] of [
     ["Use compact", "compact"],
     ["Use Today-vs-Proposed", "today-vs-proposed"],
@@ -127,6 +128,7 @@ test("proposal filters only set React state and never drive fetching or agent me
   assert.match(view, /\}, \[lane, team\]\);/);
   assert.match(view, /filterProposalsForView\(data\?\.proposals \?\? \[\], currentMode\)/);
   assert.match(view, /"lessons\?category=presentation"/);
+  assert.match(view, /useState<ProposalViewMode>\(DEFAULT_PROPOSAL_VIEW_MODE\)/);
 });
 
 test("brief saves preserve the write guard and notify only when the owner opts in", () => {

@@ -3,7 +3,7 @@ import { SourceChatChip } from "./ContextChip";
 import { useEffect, useState, type FormEvent } from "react";
 import { refreshLaneStages } from "./LaneStageBadges";
 import type { DocDiff, LaneProposals, LaneProposalStage, LessonEntry, ProposalRecord } from "./proposalsViewTypes";
-import { buildEligible, filterProposalsForView, getAuthBadgeInfo, parsePresentationDefaults, summarizeDocDiff,
+import { buildEligible, DEFAULT_PROPOSAL_VIEW_MODE, filterProposalsForView, getAuthBadgeInfo, parsePresentationDefaults, summarizeDocDiff,
   type ProposalViewMode, type ViewProposal } from "./proposalsViewLogic";
 
 type Target = { lane: string; team?: string };
@@ -146,7 +146,7 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
 }) {
   const [data, setData] = useState<ProposalResponse>();
   const [mode, setMode] = useState<ProposalViewMode | undefined>(initialMode);
-  const [defaultMode, setDefaultMode] = useState<ProposalViewMode>("all");
+  const [defaultMode, setDefaultMode] = useState<ProposalViewMode>(DEFAULT_PROPOSAL_VIEW_MODE);
   const [edit, setEdit] = useState<Edit>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
@@ -162,7 +162,7 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
       .then(({ lessons }) => {
         if (!controller.signal.aborted) setDefaultMode(parsePresentationDefaults(lessons));
       })
-      .catch(() => {}); // The All view is available when lessons cannot be loaded.
+      .catch(() => {}); // Keep the current default when lessons cannot be loaded.
     return () => controller.abort();
   }, [lane, team]);
 

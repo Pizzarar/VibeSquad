@@ -1,6 +1,7 @@
 import type { DocDiff, LessonEntry, LineDiff, ProposalBuildAuthState, ProposalRecord } from "./proposalsViewTypes";
 
 export type ProposalViewMode = "all" | "today-vs-proposed" | "open-assumptions" | "open-dissent" | "compact" | "authorized";
+export const DEFAULT_PROPOSAL_VIEW_MODE = "compact";
 export type ViewProposal = ProposalRecord & { authorizationState: ProposalBuildAuthState };
 
 export function buildEligible({ status }: Pick<ProposalRecord, "status">) {
@@ -50,7 +51,7 @@ export function parsePresentationDefaults(lessons: Pick<LessonEntry, "category" 
     if (/\bdissents?\b/.test(words)) return "open-dissent";
     if (/\bassumptions?\b/.test(words)) return "open-assumptions";
   }
-  return "all";
+  return DEFAULT_PROPOSAL_VIEW_MODE;
 }
 
 export function formatDiffHunks(diff: LineDiff) {
