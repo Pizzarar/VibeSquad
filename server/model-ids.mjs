@@ -6,7 +6,7 @@
 // family id and pass the effort as thinkingOptionId, and runner/adapters/acp.mjs pickModel() picks the advertised variant.
 // R1 (docs/PLAN_MODEL_REGISTRY_1212.md): every model id below is READ from the model rows in provider-registry.mjs (a leaf with no
 // imports, so still cycle-free); change a model there. Exported names and values are unchanged.
-import { AGY_CLAUDE_FAMILY as _AGY_FAMILY, OPENCODE_GO_POOL as _GO_POOL, OPENCODE_GO_PREFIX as _GO_PREFIX, OPENCODE_LLAMA_POOL as _LLAMA_POOL, OPENCODE_QWEN_POOL as _QWEN_POOL, modelIdByKey, modelRowByKey, modelRowOf, modelRows, modeRow, normalizeProviderFamily, ROUTE_POOLS } from "./provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY as _AGY_FAMILY, OPENCODE_GO_POOL as _GO_POOL, OPENCODE_GO_PREFIX as _GO_PREFIX, OPENCODE_LLAMA_POOL as _LLAMA_POOL, OPENCODE_QWEN_POOL as _QWEN_POOL, modelIdByKey, modelRowByKey, modelRowOf, modelRows, modeRow, normalizeProviderFamily, registryRow, ROUTE_POOLS } from "./provider-registry.mjs";
 
 /** Top/mid-tier Gemini (leads, Buddies, reviewers, implementers, Tier A). Was gemini-4-argon until N1. */
 export const GEMINI_TOP_MODEL = modelIdByKey("GEMINI_TOP_MODEL");
@@ -54,8 +54,8 @@ export function migrateModelId(model) {
   const m = /^((?:[^/]+\/)?)(.+?)(-(?:minimal|low|medium|high|xhigh|max))?$/i.exec(model.trim());
   if (!m) return model;
   const [, prefix, base, suffix = ""] = m;
-  // A registered namespaced model has its own replacement rules.
-  const qualified = prefix && modelRowOf(`${prefix}${base}`);
+  // A registered namespaced model has its own replacement rules, even when it is watch-only.
+  const qualified = prefix && registryRow(`${prefix}${base}`);
   if (qualified) {
     const next = RETIRED_MODEL_IDS[qualified.id];
     return next ? `${next}${suffix}` : model;
