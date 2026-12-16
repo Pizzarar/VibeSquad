@@ -71,7 +71,7 @@ for (const theme of ["dark", "light"]) {
       };
       const { page } = await openPage({
         url: baseUrl + "/?team=studio", routes: null, routeHandlers: [[/\/(api|__vibesquad)\//, api]],
-        contextOptions: { viewport: { width: 1920, height: 1080 }, colorScheme: theme },
+        contextOptions: { viewport: theme === "light" ? { width: 1280, height: 720 } : { width: 1920, height: 1080 }, colorScheme: theme },
         initScript: `localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 8_000,
       });
@@ -108,10 +108,22 @@ for (const theme of ["dark", "light"]) {
       await menu.waitFor();
       const recent = menu.getByRole("region", { name: "Recent choices" });
       await recent.getByText("Newest studio choice", { exact: true }).waitFor();
-      assert.deepEqual(await recent.getByRole("listitem").allTextContents(), theme === "light"
+      assert.deepEqual(await recent.locator("li > span").allTextContents(), theme === "light"
         ? ["Newest studio choice", "Old studio choice", "Oldest studio choice"]
         : ["Newest studio choice", "Design choice", "Old studio choice"]);
-      assert.equal(await recent.getByText("Some proposal scopes are unavailable.").count(), theme === "light" ? 1 : 0);
+      assert.deepEqual(await recent.locator("li > small").allTextContents(), theme === "light"
+        ? ["Hub · Dec 16", "Hub · Dec 11", "Hub · Dec 10"]
+        : ["Hub · Dec 16", "Design · Dec 15", "Hub · Dec 11"]);
+      assert.equal(await recent.locator("time").first().getAttribute("datetime"), "2026-12-16T10:00:00Z");
+      assert.equal(await recent.getByText("Some lanes couldn't be read.", { exact: true }).count(), theme === "light" ? 1 : 0);
+      assert.ok(await menu.evaluate(dialog => {
+        const title = dialog.querySelector(".boring-direction-choices h3");
+        const releaseForm = dialog.querySelector("form");
+        return title.getBoundingClientRect().bottom <= dialog.getBoundingClientRect().bottom &&
+          !!(title.compareDocumentPosition(releaseForm) & Node.DOCUMENT_POSITION_FOLLOWING);
+      }), "Recent choices heading should be visible on open and precede the release form");
+      await menu.getByRole("group", { name: "Autonomy · Not set", exact: true }).waitFor();
+      assert.equal(await button("Not set").count(), 0);
       assert.deepEqual(proposalReads.slice(2).sort(), [["studio", "design", "GET"], ["studio", "studio", "GET"]]);
       for (const [mode, expected] of Object.entries(autonomyCopy)) {
         const descriptionId = await button(mode).getAttribute("aria-describedby");
@@ -124,7 +136,7 @@ for (const theme of ["dark", "light"]) {
         }), 1, mode + " explanation wraps");
       }
       for (const note of [
-        "These modes apply while the owner is present. Hold, Park, and spend caps still apply.",
+        "These modes apply whether you’re here or away. Hold, Park, spend caps, and quiet hours apply separately.",
         "Health allows work on bug, health, or maintenance lanes, or work the owner marks as maintenance. A deadline alone does not qualify.",
         "Release controls are separate from autonomy.",
       ]) await menu.getByText(note, { exact: true }).waitFor();
@@ -140,6 +152,8 @@ for (const theme of ["dark", "light"]) {
       await button("Push").click();
       await button("Build").click();
       await menu.getByRole("button", { name: "Build", pressed: true }).waitFor();
+      await menu.getByRole("group", { name: "Autonomy", exact: true }).waitFor();
+      assert.equal(await menu.getByText("Not set").count(), 0);
       assert.deepEqual(current(), { hold, priority: "push", autonomy: "build" });
       await page.reload();
       await held.waitFor();

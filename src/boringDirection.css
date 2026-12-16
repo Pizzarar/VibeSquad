@@ -33,6 +33,9 @@ html[data-vibe="boring"] .boring-direction-menu .boring-direction-popover {
   width: min(420px, 80vw);
   max-height: 65vh;
   overflow: auto;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+  scrollbar-color: var(--border-strong) var(--surface-2);
   overflow-wrap: anywhere;
   padding: 16px;
   background: var(--surface-1);
@@ -104,3 +107,9 @@ html[data-vibe="boring"] .boring-direction-choices {
 }
 html[data-vibe="boring"] .boring-direction-choices h3 { font-size: inherit; }
 html[data-vibe="boring"] .boring-direction-choices ul { padding-inline-start: 18px; }
+html[data-vibe="boring"] .boring-direction-unset,
+html[data-vibe="boring"] .boring-direction-choices small {
+  color: var(--text-2);
+  font-weight: 400;
+}
+html[data-vibe="boring"] .boring-direction-choices small { display: block; }

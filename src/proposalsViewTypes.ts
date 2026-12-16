@@ -73,6 +73,12 @@ export interface BuildAuthorization {
   revokedBy?: ProposalOwner;
 }
 
+export interface ProposalChoiceSummary {
+  id: string;
+  summary: string;
+  createdAt: string;
+}
+
 export interface ProposalRecord {
   kind?: "explore" | "deliver";
   promise?: { kind: "explore" | "deliver" };
@@ -86,6 +92,7 @@ export interface ProposalRecord {
   author: ProposalActor;
   createdAt: string;
   updatedAt: string;
+  choices: ProposalChoiceSummary[];
   comparisons: ComparisonRecord[];
   assumptions: AssumptionRecord[];
   dissents: DissentRecord[];

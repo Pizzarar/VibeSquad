@@ -61,7 +61,10 @@ function DirectionOptions<T extends string>({ label, options, descriptions, valu
   const name = (option: T) => option[0].toUpperCase() + option.slice(1);
   return (
     <fieldset className="boring-direction-options" disabled={disabled}>
-      <legend>{label}</legend>
+      <legend>
+        {label}
+        {descriptions && !readOnly && !value && <span className="boring-direction-unset"> · Not set</span>}
+      </legend>
       {readOnly && <span className="boring-direction-current">{value ? name(value) : "Not set"}</span>}
       {descriptions ? (
         <ul className="boring-direction-explanations">
@@ -145,10 +148,11 @@ export function BoringDirectionMenu({ squadId, team, direction, ownerCanEdit, on
             value={direction?.autonomy} disabled={busy} readOnly={!ownerCanEdit}
             onSelect={autonomy => void save(() => onChange({ ...direction, autonomy }))} />
           <div className="boring-direction-policy-notes">
-            <p>These modes apply while the owner is present. Hold, Park, and spend caps still apply.</p>
+            <p>These modes apply whether you’re here or away. Hold, Park, spend caps, and quiet hours apply separately.</p>
             <p>Health allows work on bug, health, or maintenance lanes, or work the owner marks as maintenance. A deadline alone does not qualify.</p>
             <p>Release controls are separate from autonomy.</p>
           </div>
+          {ownerCanEdit && <BoringDirectionChoices team={team} />}
           {ownerCanEdit ? (
             <>
               <button className="boring-direction-hold" type="button" disabled={busy}
@@ -198,7 +202,6 @@ export function BoringDirectionMenu({ squadId, team, direction, ownerCanEdit, on
               <button disabled={busy}>Freeze release scope</button>
             </form>
           ) : <span>Release scope open</span>}
-          {ownerCanEdit && <BoringDirectionChoices team={team} />}
           {error && <span role="alert">{error}</span>}
         </div>
       )}
