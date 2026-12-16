@@ -328,10 +328,23 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
       override: { provider: ovProvider, model: ovModel, hopped: false, modelDropped, refused: true, reason: route.reason },
     };
   }
+  const independentReviewWait = (exclusions = {}) => {
+    const blocked = order.map(routeProviderFamily).filter(pool => Object.hasOwn(exclusions, pool) || reviewDisabled.has(pool));
+    const waits = splitReviewWaits(blocked, exclusions, { disabledProviders: [...reviewDisabled] });
+    let kind = "capped";
+    if (!waits.waitingOn.length) {
+      if (waits.reservedOn) kind = "reserved";
+      else if (waits.disabledOn) kind = "disabled";
+      else if (waits.structuralReasons) kind = "ineligible";
+    }
+    return { kind, writer: writers, pinned: "", ...waits };
+  };
   // A fully disabled independent chain can still qualify for the existing
   // cross-line verdict. Never return a disabled route as the all-capped pick.
   if (!route?.provider && !(writers.length && order.some(p => reviewDisabled.has(routeProviderFamily(p))))) {
-    if (writers.length && !explicit) return { profile: null, route: null, explicitCapped: false, override: null, reviewWaits: { kind: "capped", writer: writers, pinned: "", waitingOn: [] } };
+    if (writers.length && !explicit) {
+      return { profile: null, route: null, explicitCapped: false, override: null, reviewWaits: independentReviewWait(route?.spill?.exclusions) };
+    }
     return { profile: null, route, explicitCapped: false, override: null, refusal: spillRefusal(found.key, route?.spill?.exclusions ?? {}) };
   }
   let explicitCapped = false;
@@ -375,9 +388,7 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
       reviewWaits = { kind: "pinned", writer: writers, pinned: ovProvider || ovModel || route.provider, waitingOn: [] };
     } else if (!explicit && (!order.length || !route.provider || route.capped || writers.includes(landed))) {
       // Only quota waits have reset times. A reservation ends when dispatch capacity returns.
-      const waits = splitReviewWaits(order.map(routeProviderFamily), route.spill?.exclusions, { disabledProviders: [...reviewDisabled] });
-      const kind = waits.waitingOn.length ? "capped" : waits.reservedOn ? "reserved" : waits.disabledOn ? "disabled" : "capped";
-      reviewWaits = { kind, writer: writers, pinned: "", ...waits };
+      reviewWaits = independentReviewWait(route.spill?.exclusions);
     }
     // idea-1798 claude-cross: a review that would wait on a Claude-written scope runs on a Claude model line no Claude writer
     // used, when the independent review chain is hard-capped (review-writer.mjs claudeCrossVerdict).

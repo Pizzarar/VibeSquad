@@ -255,6 +255,39 @@ test("security: a caller writer label cannot hide the branch's real implementer 
 
 // ---- roleSpawnProfile
 
+test("Tier A Review shows a reset only for the hard-capped independent pool", () => {
+  const hit = roleSpawnProfile("Review", {
+    stakes: "tierA-invariant",
+    writerFamilies: ["claude", "codex"],
+    caps: ["antigravity-cli"],
+  });
+  assert.equal(hit.route.spill.exclusions[OPENCODE_GO_POOL], "inactive-or-role-tier");
+  assert.deepEqual(hit.reviewWaits.waitingOn, ["antigravity-cli"]);
+  const reset = "2026-12-06T13:32:05.000Z";
+  const otherReset = "2026-12-06T13:14:00.000Z";
+  const text = formatReviewWaits({
+    ...hit.reviewWaits,
+    independent: true,
+    resets: { "antigravity-cli": reset, [OPENCODE_GO_POOL]: otherReset },
+  });
+  assert.ok(text.includes(`antigravity-cli capped until ${reset}`));
+  assert.ok(text.includes(`${OPENCODE_GO_POOL}: no active rung for this review role and tier`));
+  assert.ok(text.endsWith(`retry the Review spawn after ${reset}.`));
+  assert.ok(!text.includes(otherReset));
+});
+
+test("Tier A Review with only a structural exclusion gives no cap retry hint", () => {
+  const { reviewWaits } = roleSpawnProfile("Review", {
+    stakes: "tierA-invariant",
+    writerFamilies: ["claude", "codex", "gemini"],
+  });
+  assert.equal(reviewWaits.kind, "ineligible");
+  assert.deepEqual(reviewWaits.waitingOn, []);
+  const text = formatReviewWaits({ ...reviewWaits, independent: true });
+  assert.ok(text.includes(`${OPENCODE_GO_POOL}: no active rung for this review role and tier`));
+  assert.doesNotMatch(text, /capped|cap clears/);
+});
+
 test("Claude-written + agy and Codex capped -> reviewWaits; no claude / agy-claude route", () => {
   const hit = roleSpawnProfile("Review", { writerFamilies: ["claude"], caps: CLAUDE_REVIEW_CAPS });
   assert.ok(hit.reviewWaits, "must wait");
