@@ -150,19 +150,28 @@ test("dismiss writes a versioned record once, ignores forged attribution and ref
   assert.equal(parse(fs.readFileSync(file, "utf8")).reason, body.reason.trim());
 });
 
-test("dismiss refuses symlinks at every component and at the file", { skip: process.platform === "win32" }, async () => {
-  for (const [i, name] of ["", "findings", "findings/dismissed", "file"].entries()) {
+for (const [i, name] of ["", "findings", "findings/dismissed", "file"].entries()) {
+  test("dismiss refuses a link at " + (name || "studio"), async t => {
     const { call, studio } = fixture("link" + i);
     const { id } = (await call("findings")).findings[0];
     const target = name === "file" ? path.join(studio, "findings/dismissed", id + ".yaml") : path.join(studio, name);
     const outside = path.join(root, "outside" + i);
     if (name !== "file") fs.renameSync(target, outside);
-    fs.symlinkSync(outside, target);
+    // Directory junctions work without Windows symlink privileges.
+    const type = name === "file" ? "file" : process.platform === "win32" ? "junction" : "dir";
+    try {
+      fs.symlinkSync(outside, target, type);
+    } catch (error) {
+      if (process.platform === "win32" && type === "file" && error.code === "EPERM") {
+        return t.skip("Windows file symlink creation requires Developer Mode or privilege");
+      }
+      throw error;
+    }
     await call("dismiss", 409, owner, { id, reason: "x" });
     assert.equal(fs.existsSync(outside), name !== "file");
     if (name !== "file") assert.ok(!fs.readdirSync(outside, { recursive: true }).some(f => f.includes(id)));
-  }
-});
+  });
+}
 
 test("index long poll delivers graph and lint within 3 seconds after a burst of edits", async () => {
   const { call, studio } = fixture("live");
