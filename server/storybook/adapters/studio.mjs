@@ -12,8 +12,16 @@ const MAX_FILE_BYTES = 256 * 1024;
 const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
 const MAX_ENTRIES = 2048;
 const MAX_ALIAS_COUNT = 16;
-const REGEX_KEYWORDS = new Set(["pattern", "patternProperties", "format"]);
+const MAX_SCHEMA_NODES = 128;
+const MAX_SCHEMA_LIST = 32;
+const PROJECT_SCHEMA_KEYWORDS = new Set([
+  "type", "properties", "required", "additionalProperties", "items", "enum", "const",
+  "minLength", "maxLength", "minItems", "maxItems", "minProperties", "maxProperties",
+  "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum",
+  "title", "description", "default",
+]);
 const ENTITY_KINDS = new Map([["fac", "faction"], ["loc", "location"]]);
+const ENTITY_LINK_KINDS = new Map([["faction", "faction"], ["home", "location"]]);
 
 const schemaDir = new URL("../studio-schemas/", import.meta.url);
 const layouts = [
@@ -130,23 +138,46 @@ async function readYaml(file, budget) {
   }
 }
 
-function forbiddenKeyword(schema) {
+// Inspect schema positions before passing any project input to Ajv's meta-validator or compiler.
+function projectSchemaIssue(schema) {
   const stack = [[schema, "/schema"]];
+  let checked = 0;
   while (stack.length) {
     const [value, pointer] = stack.pop();
+    if (++checked > MAX_SCHEMA_NODES) {
+      return { pointer: "/schema", message: "Project schema exceeds " + MAX_SCHEMA_NODES + " schema nodes" };
+    }
+    if (Array.isArray(value)) return { pointer, message: "Project schemas require a single schema at this position" };
     if (!value || typeof value !== "object") continue;
     for (const [key, child] of entries(value)) {
       const next = pointer + "/" + segment(key);
-      if (REGEX_KEYWORDS.has(key)) return { key, pointer: next };
-      if (child && typeof child === "object") stack.push([child, next]);
+      if (!PROJECT_SCHEMA_KEYWORDS.has(key)) {
+        return { pointer: next, message: "Project schema keyword " + key + " is not supported" };
+      }
+      if (key === "properties" && child && typeof child === "object" && !Array.isArray(child)) {
+        // Property names are authored field names. Only their values are schemas.
+        for (const [name, property] of entries(child)) stack.push([property, next + "/" + segment(name)]);
+      } else if (key === "items" || key === "additionalProperties") {
+        stack.push([child, next]);
+      } else if (key === "type" || key === "enum" || key === "required") {
+        if (Array.isArray(child) && (child.length > MAX_SCHEMA_LIST || child.some(isComposite))) {
+          return { pointer: next, message: "Project schema " + key + " must use at most " + MAX_SCHEMA_LIST + " scalar values" };
+        }
+      } else if (key === "const" && isComposite(child)) {
+        return { pointer: next, message: "Project schema const must be a scalar value" };
+      }
     }
   }
   return null;
 }
 
+function isComposite(value) {
+  return value !== null && typeof value === "object";
+}
+
 async function readRecords(root, folder, files, errors) {
   const kinds = await (schemaValidators ??= validators());
-  const typeAjv = new Ajv({ allErrors: true, strict: false, ownProperties: true, addUsedSchema: false });
+  const typeAjv = new Ajv({ strict: false, ownProperties: true, addUsedSchema: false });
   const types = new Map();
   const records = [];
   const budget = { input: 0, parsed: 0 };
@@ -175,12 +206,9 @@ async function readRecords(root, folder, files, errors) {
       continue;
     }
     const subject = subjectFor(kind, data, file);
-    const forbidden = kind === "entity-type" ? forbiddenKeyword(data?.schema) : null;
-    if (forbidden) {
-      errors.push(loadError("NAR010", subject, { file, pointer: forbidden.pointer },
-        "Project schema keyword " + forbidden.key + " is not supported"));
-    }
-    let valid = !forbidden && schemaErrors(kinds.get(kind), data, subject, location, errors);
+    const issue = kind === "entity-type" ? projectSchemaIssue(data?.schema) : null;
+    if (issue) errors.push(loadError("NAR010", subject, { file, pointer: issue.pointer }, issue.message));
+    let valid = !issue && schemaErrors(kinds.get(kind), data, subject, location, errors);
     if (valid && kind === "entity-type") {
       try {
         const validate = typeAjv.compile(data.schema);
@@ -248,16 +276,16 @@ function makeGraph(records, errors) {
     }
   }
 
-  function add(source, relation, target, ref, pointer, value) {
+  function add(source, relation, target, ref, pointer, value, message) {
     const subject = { kind: source.kind, id: source.id };
     const location = located(source, source.location.pointer + pointer);
     const status = target?.deleted ? "deleted" : target ? "resolved" : "unresolved";
     edges.push({ source: subject, relation, ref, target: target ? { kind: target.kind, id: target.id } : null,
       status, location, ...(value === undefined ? {} : { value }) });
     if (status === "unresolved") errors.push(loadError("NAR004", subject, location,
-      relation.startsWith("flag-") && (bareFlags.get(ref)?.length ?? 0) > 1
+      message ?? (relation.startsWith("flag-") && (bareFlags.get(ref)?.length ?? 0) > 1
         ? "Ambiguous flag reference " + JSON.stringify(ref)
-        : "Unknown reference " + JSON.stringify(ref)));
+        : "Unknown reference " + JSON.stringify(ref))));
   }
 
   function link(source, relation, ref, pointer, expected, tree) {
@@ -270,6 +298,12 @@ function makeGraph(records, errors) {
     }
     if (expected === "entity" && target?.recordKind !== "entity") target = null;
     if (expected && expected !== "entity" && (target?.kind !== expected || target?.recordKind === "entity")) target = null;
+    const entityKind = expected === "entity" ? ENTITY_LINK_KINDS.get(relation) : null;
+    if (entityKind && target && target.kind !== entityKind) {
+      add(source, relation, null, ref, pointer, undefined,
+        "Expected a " + entityKind + " reference, found " + JSON.stringify(target.kind));
+      return;
+    }
     add(source, relation, target, ref, pointer);
   }
 
@@ -342,7 +376,6 @@ function cacheData(index) {
     .map(([id, declaration]) => [id, declarationNumbers.get(declaration)]));
   return {
     ...index,
-    schemaVersion: 2,
     declarations: index.declarations.map(({ data, ...declaration }) => ({
       ...declaration, record: recordNumbers.get(declaration.location.file),
     })),
@@ -411,7 +444,7 @@ export async function loadStudioIndex({ repo, squad, studioDir = "studio",
     errors.push(loadError("NAR010", { kind: "studio", id: file }, { file, pointer: "" }, "Missing studio.yaml"));
   }
   const records = await readRecords(root, folder, files, errors);
-  const index = { schemaVersion: 1, squad, folder, files: files.filter(({ regular }) => regular)
+  const index = { schemaVersion: 2, squad, folder, files: files.filter(({ regular }) => regular)
     .map(({ name }) => folder + "/" + name), records, ...makeGraph(records, errors), errors };
   await writeCache(index, home, root);
   return index;

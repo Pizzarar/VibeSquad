@@ -19,20 +19,26 @@ Register `common.schema.json` alongside the file schemas to resolve their
 shared references locally. The `starters/` directory contains the `generic`,
 `rpg`, and `action` sets. Copy the YAML files from one set into the project's
 `schemas/entity-types/` to customize it. An empty starter has no type schemas. Project entity-type
-schemas cannot use `pattern`, `patternProperties`, or `format` anywhere in the
-schema. The bundled schemas still validate the syntax of IDs and references.
+schemas support `type`, `properties`, `required`, `additionalProperties`, a
+single `items` schema, scalar `enum` and `const`, minimum and maximum bounds,
+and the `title`, `description`, and `default` annotations. There is a limit of
+128 schema nodes and 32 values per `type`, `enum`, or `required` list. Keywords
+such as `uniqueItems`, `pattern`, and `$ref` are unsupported in project schemas.
+Field names inside `properties` are unrestricted by the keyword list.
 
 Use one file per record, except flags, which share a file by namespace.
 IDs use `<type>.<slug>`, such as `npc.ada`, `quest.light_beacon`, and
 `dlg.workshop`. Keep IDs unique and stable when renaming the display name.
 Keep deleted entities, quests, and dialogues as tombstones with `deleted: true`
 and their original identifiers. An entity ID prefix must match its declared
-`type`. Studio reads up to 2,048 directory entries, 256 KiB per YAML file, and
+`type`. The `faction` and `home` references must resolve to a faction and a
+location respectively. Studio reads up to 2,048 directory entries, 256 KiB per YAML file, and
 8 MiB each of source and parsed YAML. The loader reports unreadable content,
 symbolic links, and files that exceed those limits as schema errors.
 
-Derived caches and indexes live outside `studio/`. The version 2 disk cache
-stores document data in `records`. Each declaration's `record` is a zero-based
+Derived caches and indexes live outside `studio/`. The in-memory index and
+disk cache both report `schemaVersion: 2`. The disk cache stores document data
+in `records`. Each declaration's `record` is a zero-based
 record index, and its `location.pointer` locates the data within that record.
 The `symbols` and `flags` maps point to zero-based declaration indexes.
 

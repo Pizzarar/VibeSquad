@@ -47,7 +47,8 @@ test("studio indexes uncommitted files and preserves the input for narrative lin
 
   const cache = path.join(home, "cache", options.squad, "story-index.json");
   const cached = JSON.parse(await fs.readFile(cache, "utf8"));
-  assert.equal(cached.schemaVersion, 2);
+  assert.equal(index.schemaVersion, 2);
+  assert.equal(cached.schemaVersion, index.schemaVersion);
   const cachedNode = cached.declarations[cached.symbols["dlg.arrival#wander"]];
   assert.equal(cachedNode.location.pointer, "/nodes/wander");
   assert.ok(!Object.hasOwn(cachedNode, "data"));
@@ -118,13 +119,15 @@ test("Studio stops inventory at the entry cap", async (t) => {
   assert.ok(index.errors.some(({ rule, message }) => rule === "NAR010" && /entry count exceeds/.test(message)));
 });
 
-test("Studio refuses regex-bearing schema keywords and excess aliases", async (t) => {
+test("Studio refuses unsupported schema keywords and excess aliases", async (t) => {
   const options = await checkout(t);
   const folder = path.join(options.repo, "studio");
   const schemas = {
-    pattern: "properties: { name: { pattern: '^(a+)+$' } }",
-    patternProperties: "allOf: [{ patternProperties: { '^(a+)+$': { type: string } } }]",
-    format: "properties: { name: { format: regex } }",
+    pattern: "properties: { name: { pattern: '^A' } }",
+    patternProperties: "additionalProperties: { patternProperties: { '^A': { type: string } } }",
+    format: "properties: { name: { format: email } }",
+    uniqueItems: "properties: { bag: { type: array, uniqueItems: true } }",
+    allOf: "properties: { name: { allOf: [{ type: string }] } }",
   };
   for (const [keyword, body] of Object.entries(schemas)) {
     await fs.writeFile(path.join(folder, "schemas/entity-types", keyword + ".yaml"),
@@ -134,7 +137,10 @@ test("Studio refuses regex-bearing schema keywords and excess aliases", async (t
     "schemaVersion: 1\nid: npc.aliases\ntype: npc\nname: &name Ada\nextra: [" +
     Array(24).fill("*name").join(", ") + "]\n");
 
+  await fs.appendFile(path.join(folder, "entities/npc/ada.yaml"), "bag: [{ id: 1 }, { id: 2 }]\n");
+
   const index = await ADAPTERS.studio.load(options);
+  assert.equal(index.symbols["npc.ada"].data.bag.length, 2);
   for (const keyword of Object.keys(schemas)) {
     assert.ok(index.errors.some(({ rule, location, message }) =>
       rule === "NAR010" && location.file.endsWith("/" + keyword + ".yaml") &&
@@ -197,4 +203,41 @@ test("Studio retains readable siblings of an unreadable directory", {
   } finally {
     await fs.chmod(unreadable, 0o700);
   }
+});
+
+test("Studio accepts supported schemas for fields named like unsupported keywords", async (t) => {
+  const options = await checkout(t);
+  const folder = path.join(options.repo, "studio");
+  await fs.appendFile(path.join(folder, "schemas/entity-types/npc.yaml"),
+    "    pattern: { type: string }\n    format: { type: string }\n" +
+    "    uniqueItems: { type: array, items: { type: integer } }\n");
+  await fs.appendFile(path.join(folder, "entities/npc/ada.yaml"),
+    "pattern: Spots\nformat: Painted\nuniqueItems: [1, 2]\n");
+
+  const index = await ADAPTERS.studio.load(options);
+  const schema = index.records.find(({ kind, id }) => kind === "entity-type" && id === "npc");
+  assert.equal(schema.valid, true);
+  assert.equal(index.symbols["npc.ada"].data.pattern, "Spots");
+
+  await fs.writeFile(path.join(folder, "entities/npc/ada_copy.yaml"),
+    "schemaVersion: 1\nid: npc.invalid\ntype: npc\nname: Invalid\nuniqueItems: [wrong]\n");
+  const updated = await ADAPTERS.studio.load(options);
+  assert.ok(updated.errors.some(({ rule, subject, location }) =>
+    rule === "NAR010" && subject.id === "npc.invalid" && location.pointer === "/uniqueItems/0"));
+});
+
+test("Studio requires faction and home references to resolve to the appropriate kinds", async (t) => {
+  const options = await checkout(t);
+  await fs.writeFile(path.join(options.repo, "studio/entities/npc/check_links.yaml"),
+    "schemaVersion: 1\nid: npc.check_links\ntype: npc\nname: Link check\n" +
+    "faction: npc.keeper\nhome: npc.ada\n");
+
+  const index = await ADAPTERS.studio.load(options);
+  const errors = index.errors.filter(({ subject }) => subject.id === "npc.check_links");
+  assert.deepEqual(errors.map(({ rule, location }) => [rule, location.pointer]),
+    [["NAR004", "/faction"], ["NAR004", "/home"]]);
+  assert.ok(errors[0].message.includes("faction"));
+  assert.ok(errors[1].message.includes("location"));
+  const home = index.edges.find(({ source, relation }) => source.id === "npc.ada" && relation === "home");
+  assert.equal(home.target.kind, "location");
 });
