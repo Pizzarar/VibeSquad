@@ -146,7 +146,7 @@ function sourceModule(file, source) {
   const jsxFile = /\.[jt]sx$|\.[cm]?js$/.test(file);
   const objectRoutes = [];
   for (let i = 0; i < tokens.length; i++) {
-    const { raw, line } = tokens[i];
+    const { raw, line, parent } = tokens[i];
     const next = rawAt(tokens, i + 1);
     if (raw === "import") {
       const binding = importBindings(tokens, i);
@@ -173,7 +173,13 @@ function sourceModule(file, source) {
         }
         end--;
       }
-      declarations.push({ name: next, line, start: i, end, defaultExport, callable });
+      const exported = defaultExport || rawAt(tokens, i - 1) === "export" ||
+        (rawAt(tokens, i - 1) === "async" && rawAt(tokens, i - 2) === "export");
+      // An unmatched delimiter (for example inside a regex literal) cannot
+      // establish a scope for the rest of the file.
+      let scope = parent;
+      while (scope != null && tokens[scope].close == null) scope = tokens[scope].parent;
+      declarations.push({ name: next, line, start: i, end, defaultExport, exported, topLevel: scope == null, callable });
     }
     if (raw === "<" && jsxFile) {
       const frame = jsxStack.at(-1);
@@ -262,6 +268,11 @@ function activeHandler(value, module) {
   return equal < 0 || equal === tokens.length - 1 || !noOp.test(withoutComments(textOf(tokens.slice(equal + 1))));
 }
 
+function activeAction(value, module) {
+  const path = literal(value?.[0]?.raw);
+  return path === undefined ? activeHandler(value, module) : Boolean(path.trim());
+}
+
 export function scanReact(files, truncated) {
   const graph = adapterGraph("react", truncated);
   const modules = new Map([...files].map(([file, source]) => [file, sourceModule(file, source)]));
@@ -272,14 +283,18 @@ export function scanReact(files, truncated) {
     const name = stem(module.file);
     const app = /^(?:src\/)?App\.[cm]?[jt]sx?$/i.test(module.file);
     const pageFile = screenName.test(name) || /(?:^|\/)(?:pages|screens|views)\//i.test(module.file);
-    for (const decl of module.declarations) {
-      if (capitalized.test(decl.name) && (screenName.test(decl.name) || (pageFile && (decl.defaultExport || decl.name === name)) ||
-          (app && decl.name === "App"))) addScreen(graph, module, decl.name, decl.line);
-    }
-    for (const { tag, attrs, index } of module.tags) {
-      if (!jsxControl(tag, attrs)) continue;
-      const owner = enclosingComponent(module, index);
-      if (owner) addScreen(graph, module, owner.name, owner.line);
+    const topLevel = module.declarations.filter((decl) => decl.topLevel && capitalized.test(decl.name));
+    const primary = topLevel.find((decl) => decl.exported && decl.name === name) ??
+      topLevel.find((decl) => decl.defaultExport);
+    module.primary = primary?.name;
+    // When a file exposes its main component alongside a private View, treat the
+    // View as part of the exported component instead of giving it its own screen.
+    const hasPrivateView = topLevel.some((decl) => !decl.exported && screenName.test(decl.name));
+    for (const decl of topLevel) {
+      if ((screenName.test(decl.name) && (decl.exported || !primary || decl === primary)) ||
+          (decl === primary && hasPrivateView) ||
+          (pageFile && (decl === primary || decl.name === name)) ||
+          (app && decl.name === "App")) addScreen(graph, module, decl.name, decl.line);
     }
     if ((pageFile || app) && !module.screens.size && module.tags.length) addScreen(graph, module, name, module.tags[0].line);
     if (app) for (const node of module.screens.values()) graph.entry(node);
@@ -347,7 +362,8 @@ export function scanReact(files, truncated) {
     const { file, screens, bindings } = module;
     function ownerAt(index) {
       const owner = enclosingComponent(module, index);
-      return owner ? screens.get(owner.name) : undefined;
+      return (owner && screens.get(owner.name)) ?? screens.get(module.primary) ??
+        (screens.size === 1 ? screens.values().next().value : undefined);
     }
     for (const [local, { target, imported, line }] of bindings) {
       if (!target || !systemName.test(target.file.replace(/\.[^.]+$/, "")) && !systemName.test(local)) continue;
@@ -363,16 +379,24 @@ export function scanReact(files, truncated) {
       if (!jsxControl(tag, attrs)) continue;
       const label = attr(attrs, "aria-label") || attr(attrs, "title") || content || tag;
       const node = graph.node("control", label, file, line, owner ? { parentId: owner.id } : {}, [file, index]);
-      const destinationKey = tag === "a" ? "href" : ["Link", "NavLink"].includes(tag) ? "to" : undefined;
-      const destination = attr(attrs, destinationKey);
-      const destinationValue = attrs.get(destinationKey);
+      const to = attrs.get("to");
+      const destinationValue = tag === "a" ? attrs.get("href") : ["Link", "NavLink"].includes(tag)
+        ? (!to?.length || ["null", "undefined"].includes(to[0].raw) ? attrs.get("href") : to)
+        : undefined;
+      const destination = literal(destinationValue?.[0]?.raw);
       const dynamicDestination = destinationValue?.length && destination === undefined &&
         !["undefined", "null", "false"].includes(destinationValue[0].raw);
       const type = attr(attrs, "type")?.toLowerCase();
-      const submits = type === "submit" || (tag === "button" && (!type || !["button", "reset"].includes(type)) &&
-        activeHandler(form?.attrs.get("onSubmit"), module));
-      const wired = spread || ["onClick", "onPress", "onSelect"].some((key) => activeHandler(attrs.get(key), module)) ||
-        dynamicDestination || !placeholder(destination) || submits;
+      const submits = ["button", "input"].includes(tag) && type === "submit";
+      const defaultSubmit = tag === "button" && !["button", "reset", "submit"].includes(type);
+      const click = activeHandler(attrs.get("onClick"), module);
+      const wiredSubmit = (submits || defaultSubmit) && (activeAction(attrs.get("formAction"), module) ||
+        activeHandler(form?.attrs.get("onSubmit"), module) || activeAction(form?.attrs.get("action"), module));
+      // A menu trigger can open through CSS hover or focus without a JSX handler.
+      const menuTrigger = tag === "button" && ["menu", "true"].includes(attr(attrs, "aria-haspopup"));
+      const wired = click || wiredSubmit || (!submits && (spread || menuTrigger ||
+        ["onPress", "onSelect"].some((key) => activeHandler(attrs.get(key), module)) ||
+        dynamicDestination || !placeholder(destination)));
       if (!wired) graph.issue(node, "unwired-control");
       if (!placeholder(destination)) link(node, destination, "nav", file, line, tag);
       for (const key of ["onClick", "onPress", "onSelect"]) {

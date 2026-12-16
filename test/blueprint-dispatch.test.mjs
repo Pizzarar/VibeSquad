@@ -21,6 +21,16 @@ test("Blueprint prioritizes the live project Lead, Buddy, then another live memb
   assert.deepEqual(resolveBlueprintTargets([resolved], context).eligible, [resolved]);
 });
 
+test("Blueprint lane Lead and Buddy outrank other project lanes", () => {
+  const onLane = (member, lane) => ({ ...member, id: `${member.id}-${lane}`, labels: { ...member.labels, lane } });
+  const blueprintLead = onLane(lead, "blueprint");
+  const blueprintBuddy = onLane(buddy, "blueprint");
+  const hubLead = onLane(lead, "vibesquad");
+  const otherLead = onLane(lead, "other");
+  assert.deepEqual(resolveBlueprintTargets([otherLead, hubLead, blueprintBuddy, blueprintLead], context).eligible,
+    [blueprintLead, blueprintBuddy, hubLead, otherLead]);
+});
+
 test("Blueprint excludes archived, closed, retired, and foreign agents", () => {
   const agents = [
     ...["exited", "closed", "error", "archived"].map((status) => ({ ...lead, status })),

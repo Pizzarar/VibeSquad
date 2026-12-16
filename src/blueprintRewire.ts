@@ -36,6 +36,7 @@ export type RewireState =
 export type RewireEvent =
   | { type: "toggle" | "cancel" }
   | ({ type: "start" } & Omit<Draft, "target">)
+  | { type: "pick-target" }
   | { type: "choose-target"; target: BlueprintNode }
   | { type: "change-action"; action: RewireAction };
 
@@ -49,6 +50,9 @@ export function transitionRewire(state: RewireState, event: RewireEvent): Rewire
       const { action, source, related } = event;
       return { step: needsRewireTarget(action) ? "target" : "compose", action, source, related };
     }
+    case "pick-target":
+      return state.step === "compose" && needsRewireTarget(state.action)
+        ? { ...state, step: "target", target: undefined } : state;
     case "choose-target": {
       const { target } = event;
       if (state.step !== "target" || target.kind === "control" || target.id === state.source.id) return state;

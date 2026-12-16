@@ -17,7 +17,11 @@ export function resolveBlueprintTargets(agents: readonly Target[], { projectId }
   });
   const priority = (agent: Target) => {
     const role = agent.labels.role?.trim().toLowerCase();
-    return role === "lead" ? 0 : role === "brainstorm" ? 1 : 2;
+    const lane = agent.labels.lane?.trim().toLowerCase();
+    if (lane === "blueprint" && role === "lead") return 0;
+    if (lane === "blueprint" && role === "brainstorm") return 1;
+    if (lane === "vibesquad" && role === "lead") return 2;
+    return role === "lead" ? 3 : role === "brainstorm" ? 4 : 5;
   };
   eligible.sort((a, b) => priority(a) - priority(b));
   return { eligible, defaultTarget: eligible[0] };

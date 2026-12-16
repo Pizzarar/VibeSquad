@@ -36,7 +36,7 @@ test("React finds screens, static navigation, systems, unwired controls and dupl
     '    <button onClick={noop}>No-op</button>',
     '    <button>Unwired</button>',
     '    <button onClick={() => navigate("/settings")}>Go</button>',
-    '    <form><button type="submit">Submit</button></form></>;',
+    '    <form action="/save"><button type="submit">Submit</button></form></>;',
     '}',
   ].join("\n"));
   put("src/DetailView.tsx", 'export default function DetailView() { return <main />; }');
@@ -239,7 +239,7 @@ test("scanner skips external and internal file and directory links", (t) => {
 test("React diagnoses only real unwired JSX controls and uses their enclosing component", (t) => {
   const { root, put } = fixture(t);
   put("src/Timeline.tsx", [
-    'function DiffView() { return <div />; }',
+    'function DiffView() { return <button>Diff control</button>; }',
     'export function Timeline() {',
     '  const [tab] = useState<Tab>("home");',
     '  const ref = useRef<Link>(null);',
@@ -267,15 +267,72 @@ test("React diagnoses only real unwired JSX controls and uses their enclosing co
   const graph = scanBlueprint(root);
   const controls = graph.nodes.filter(({ kind }) => kind === "control");
   assert.deepEqual(controls.map(({ label }) => label).sort(), [
-    "Default submit", "Explicit button", "Explicit submit", "Forwarded", "Forwarded router link",
+    "Default submit", "Diff control", "Explicit button", "Explicit submit", "Forwarded", "Forwarded router link",
     "Missing router target", "No-op form", "Outside form", "Placeholder", "Toolbar control",
     "Unwired input", "Working router link",
   ]);
   assert.deepEqual(graph.issues.filter(({ kind }) => kind === "unwired-control").map(({ label }) => label).sort(), [
-    "Explicit button", "Missing router target", "No-op form", "Outside form", "Placeholder", "Toolbar control", "Unwired input",
+    "Diff control", "Explicit button", "Missing router target", "No-op form", "Outside form", "Placeholder", "Toolbar control", "Unwired input",
   ]);
   for (const control of controls) {
     const owner = graph.nodes.find(({ id }) => id === control.parentId);
-    assert.equal(owner?.label, control.label === "Toolbar control" ? "Toolbar" : "Timeline", control.label);
+    assert.equal(owner?.label, "Timeline", control.label);
+  }
+});
+
+test("React validates explicit submit controls and recognizes form actions", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", [
+    'export const App = () => <>',
+    '  <form action="/save"><button>Default action</button></form>',
+    '  <button type="submit">Outside submit</button>',
+    '  <form onSubmit={() => {}}><input type="submit" aria-label="No-op submit" /></form>',
+    '  <form action=" "><button type="submit">Empty action</button></form>',
+    '  <button type="submit" formAction="/save">Control action</button>',
+    '  <input type="submit" onClick={save} aria-label="Clicked submit" />',
+    '  <button type="button" aria-haspopup="menu">More actions</button>',
+    '</>;',
+  ].join("\n"));
+  const graph = scanBlueprint(root);
+  assert.deepEqual(graph.issues.filter(({ kind }) => kind === "unwired-control").map(({ label }) => label).sort(),
+    ["Empty action", "No-op submit", "Outside submit"]);
+});
+
+test("React links with href navigate to the route when to is absent", (t) => {
+  const { root, put } = fixture(t);
+  put("src/App.tsx", [
+    'export const App = () => <>',
+    '  <Route path="/settings" element={<Settings />} />',
+    '  <Link href="/settings">Settings link</Link>',
+    '  <NavLink to={null} href="/settings">Settings nav link</NavLink>',
+    '</>;',
+    'function Settings() { return <main />; }',
+  ].join("\n"));
+  const graph = scanBlueprint(root);
+  const route = graph.nodes.find(({ route }) => route === "/settings");
+  for (const label of ["Settings link", "Settings nav link"]) {
+    const link = graph.nodes.find((node) => node.label === label);
+    assert.equal(link.status, "ok");
+    assert.ok(graph.edges.some(({ from, to, kind }) => from === link.id && to === route.id && kind === "nav"));
+  }
+});
+
+test("React rolls private helpers into their primary screen without duplicate issues", (t) => {
+  const { root, put } = fixture(t);
+  put("src/Timeline.tsx", [
+    'function DiffView() { return <Row />; }',
+    'function Row() { return <button>Timeline row</button>; }',
+    'export function Timeline() { return <><DiffView /><button>Timeline control</button></>; }',
+  ].join("\n"));
+  put("src/HistoryView.tsx", [
+    'function Row() { return <button>History row</button>; }',
+    'export function HistoryView() { return <Row />; }',
+  ].join("\n"));
+  const graph = scanBlueprint(root);
+  const screens = graph.nodes.filter(({ kind }) => kind === "screen");
+  assert.deepEqual(screens.map(({ label }) => label).sort(), ["HistoryView", "Timeline"]);
+  assert.equal(graph.summary.duplicates, 0);
+  for (const [label, owner] of [["Timeline row", "Timeline"], ["History row", "HistoryView"]]) {
+    assert.equal(graph.nodes.find((node) => node.label === label)?.parentId, screens.find((node) => node.label === owner).id);
   }
 });

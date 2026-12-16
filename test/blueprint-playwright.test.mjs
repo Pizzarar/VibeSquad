@@ -17,7 +17,7 @@ const nodes = [
   { ...makeNode("play", "control", "Play"), parentId: "home" },
   { ...makeNode("settings", "control", "Settings", "unwired"), parentId: "home" },
   makeNode("home", "screen", "Home"),
-  makeNode("hidden", "screen", "Hidden", "dead"),
+  { ...makeNode("hidden", "screen", "Hidden", "dead"), file: "src/Hidden.tsx" },
   makeNode("duplicate", "screen", "Home Copy", "duplicate"),
   { ...makeNode("state", "system", "Game State"), file: "src/state/game.ts", line: 27 },
 ];
@@ -398,11 +398,50 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, fit
     const rewire = root.getByRole("button", { name: "Rewire", exact: true });
     const fit = root.getByRole("button", { name: "Fit", exact: true });
     const composer = root.getByRole("form", { name: "Rewire composer" });
+    const targetPicker = root.getByRole("region", { name: "Rewire target picker" });
+    const targetSearch = targetPicker.getByRole("searchbox", { name: "Search targets" });
+    await rewire.click();
+    await fit.click();
+    await node("Home").click();
+    await inspector.getByRole("heading", { name: "Home", exact: true }).waitFor();
+    const unwired = inspector.getByRole("region", { name: "Issues" }).getByRole("listitem").filter({ hasText: "Settings" });
+    await unwired.getByRole("button", { name: "Wire to target…" }).click();
+    await targetPicker.getByText("Settings", { exact: true }).waitFor();
+    assert.equal(await node("Settings").count(), 0);
+    assert.equal(await targetSearch.evaluate((input) => input === document.activeElement), true);
+    await targetSearch.fill("game state");
+    assert.equal(await targetPicker.getByRole("button").count(), 1);
+    await page.keyboard.press("Escape");
+    assert.equal(await targetSearch.inputValue(), "");
+    assert.equal(await targetSearch.evaluate((input) => input === document.activeElement), false);
+    assert.equal(await rewire.getAttribute("aria-pressed"), "true");
+    await targetSearch.fill("hidden");
+    await targetPicker.getByRole("button", { name: /Hidden/ }).click();
+    await composer.getByText("src/Hidden.tsx:14", { exact: true }).waitFor();
+    assert.equal(await node("Hidden").getAttribute("data-rewire-target"), "true");
+    await composer.getByRole("button", { name: "Change target" }).click();
+    await targetSearch.fill("game state");
+    await targetPicker.getByRole("button", { name: /Game State/ }).click();
+    await composer.getByText("src/state/game.ts:27", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await composer.waitFor({ state: "hidden" });
+
+    await root.getByRole("button", { name: "Show controls" }).click();
     await rewire.click();
     await fit.click();
     await node("Settings").click();
-    await root.getByText("Click a target screen or system…", { exact: false }).waitFor();
-    assert.equal(await node("Settings").getAttribute("data-rewire-source"), "true");
+    await targetPicker.getByText("Settings", { exact: true }).waitFor();
+    assert.equal(await node("Settings").count(), 0);
+    assert.equal(await node("Play").count(), 0);
+    await targetSearch.focus();
+    await page.keyboard.press("Escape");
+    assert.equal(await targetSearch.evaluate((input) => input === document.activeElement), false);
+    await page.keyboard.press("Escape");
+    await targetPicker.waitFor({ state: "hidden" });
+    assert.equal(await rewire.getAttribute("aria-pressed"), "false");
+    await rewire.click();
+    await fit.click();
+    await node("Settings").click();
     await fit.click();
     await node("Game State").click();
     await composer.getByText("src/Home.tsx:14", { exact: true }).waitFor();
@@ -422,6 +461,8 @@ test("Blueprint opens as a project station and inspects, filters, refreshes, fit
     }
     await composer.getByRole("button", { name: "Send", exact: true }).click();
     await composer.getByRole("status").filter({ hasText: "Sent to Blueprint Buddy." }).waitFor();
+    assert.equal(await composer.getByRole("button", { name: "Refresh map" })
+      .evaluate((button) => button === document.activeElement), true);
     assert.equal(dispatches.length, 1);
     assert.equal(dispatches[0].method, "POST");
     assert.equal(dispatches[0].path, "/__vibesquad/runner/agents/rn-buddy/input");

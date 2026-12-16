@@ -27,7 +27,7 @@ function locationLabel(source: { file: string; line: number }) {
 
 type Selection = { kind: "node" | "edge"; id: string };
 
-function BlueprintInspector({ node, edge, index, select, close, actions, composer }: {
+function BlueprintInspector({ node, edge, index, select, close, actions, composer, wireControl }: {
   node?: BlueprintNode;
   edge?: BlueprintEdge;
   index: ReturnType<typeof indexBlueprint>;
@@ -35,6 +35,7 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
   close: () => void;
   actions: ReactNode;
   composer: ReactNode;
+  wireControl?: (control: BlueprintNode) => void;
 }) {
   const controls = (node ? index.controls.get(node.id) ?? [] : []).map((control) => {
     const issues = index.issues.get(control.id) ?? [];
@@ -86,6 +87,9 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
               <li key={control.id}>
                 <button type="button" onClick={() => select(control.id)}>{control.label}</button>
                 <strong> {badges.join(" · ")}</strong>
+                {wireControl && badges.includes(healthLabels.unwired) && <>
+                  {" "}<button type="button" onClick={() => wireControl(control)}>Wire to target…</button>
+                </>}
                 {issues.length ? issues.map((issue) => (
                   <div key={issue.id}><div>{issue.message}</div><code>{locationLabel(issue)}</code></div>
                 )) : <code>{locationLabel(control)}</code>}
@@ -115,13 +119,14 @@ function BlueprintInspector({ node, edge, index, select, close, actions, compose
 type RewireTargets = ReturnType<typeof resolveBlueprintTargets>;
 type RewireDraft = Extract<RewireState, { source: RewireSource }>;
 
-function RewireComposer({ draft, actions, targets, note, onNote, onAction, onCancel, send, refresh, busy }: {
+function RewireComposer({ draft, actions, targets, note, onNote, onAction, onPickTarget, onCancel, send, refresh, busy }: {
   draft: RewireDraft;
   actions: RewireAction[];
   targets: RewireTargets;
   note: string;
   onNote: (note: string) => void;
   onAction: (action: RewireAction) => void;
+  onPickTarget: () => void;
   onCancel: () => void;
   send: (agentId: string) => Promise<void>;
   refresh: () => void;
@@ -132,10 +137,12 @@ function RewireComposer({ draft, actions, targets, note, onNote, onAction, onCan
   const [sent, setSent] = useState("");
   const [error, setError] = useState("");
   const actionRef = useRef<HTMLSelectElement>(null);
+  const refreshRef = useRef<HTMLButtonElement>(null);
   const { eligible, defaultTarget } = targets;
   const target = choice ? eligible.find(({ id }) => id === choice) : defaultTarget;
   const showTarget = needsRewireTarget(draft.action);
   useLayoutEffect(() => { actionRef.current?.focus(); }, []);
+  useLayoutEffect(() => { if (sent) refreshRef.current?.focus(); }, [sent]);
 
   return <form className="bp-rewire-composer" aria-label="Rewire composer" onSubmit={async (event) => {
     event.preventDefault();
@@ -160,8 +167,11 @@ function RewireComposer({ draft, actions, targets, note, onNote, onAction, onCan
         ))}
       </select>
     </label>
-    <div>Source <code>{rewireLocation(draft.source)}</code></div>
-    {showTarget && draft.target && <div>Target <code>{rewireLocation(draft.target)}</code></div>}
+    <div>Source <strong>{draft.source.label}</strong> <code>{rewireLocation(draft.source)}</code></div>
+    {showTarget && draft.target && <div>
+      Target <strong>{draft.target.label}</strong> <code>{rewireLocation(draft.target)}</code>
+      {!sent && <>{" "}<button type="button" disabled={sending} onClick={onPickTarget}>Change target</button></>}
+    </div>}
     {draft.action === "merge-duplicate" && draft.related?.map((node) => (
       <div key={node.id}>Related <code>{rewireLocation(node)}</code></div>
     ))}
@@ -178,7 +188,7 @@ function RewireComposer({ draft, actions, targets, note, onNote, onAction, onCan
       </select>
     </label>
     <div className="bp-tools">
-      {sent ? <button type="button" disabled={busy} onClick={refresh}>Refresh map</button>
+      {sent ? <button ref={refreshRef} type="button" disabled={busy} onClick={refresh}>Refresh map</button>
         : <button type="submit" disabled={!target || sending || DEMO}>{sending ? "Sending…" : "Send"}</button>}
       <button type="button" onClick={onCancel}>{sent ? "Done" : "Cancel"}</button>
     </div>
@@ -210,6 +220,15 @@ function BlueprintView({ projectId, name, onClose, targets }: {
   const [inspector, setInspector] = useState(false);
   const [rewire, changeRewire] = useReducer(transitionRewire, { step: "off" });
   const [note, setNote] = useState("");
+  const [targetSearch, setTargetSearch] = useState("");
+  const [sourceFeedback, setSourceFeedback] = useState("");
+  const targetSearchRef = useRef<HTMLInputElement>(null);
+  const pickingTarget = rewire.step === "target";
+  const composing = rewire.step === "compose";
+  const chosenTarget = composing && needsRewireTarget(rewire.action) ? rewire.target?.id : undefined;
+  useLayoutEffect(() => {
+    if (pickingTarget) targetSearchRef.current?.focus();
+  }, [pickingTarget]);
   const focusInspector = useRef(false);
   const rewireToggle = useRef<HTMLButtonElement>(null);
   useLayoutEffect(() => {
@@ -220,6 +239,7 @@ function BlueprintView({ projectId, name, onClose, targets }: {
   function cancelRewire() {
     changeRewire({ type: "cancel" });
     setNote("");
+    setTargetSearch("");
     rewireToggle.current?.focus();
   }
   const [camera, setCamera] = useState<Viewport>();
@@ -259,7 +279,10 @@ function BlueprintView({ projectId, name, onClose, targets }: {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing ||
           document.querySelector(".modal-back, [role='dialog']")) return;
       event.preventDefault();
-      if (rewire.step !== "off") {
+      if (pickingTarget && (targetSearch || document.activeElement === targetSearchRef.current)) {
+        setTargetSearch("");
+        targetSearchRef.current?.blur();
+      } else if (rewire.step !== "off") {
         cancelRewire();
       } else if (search || document.activeElement === searchRef.current) {
         if (search) {
@@ -275,7 +298,7 @@ function BlueprintView({ projectId, name, onClose, targets }: {
     }
     window.addEventListener("keydown", escape);
     return () => window.removeEventListener("keydown", escape);
-  }, [inspector, onClose, rewire.step, search, selected]);
+  }, [inspector, onClose, pickingTarget, rewire.step, search, selected, targetSearch]);
 
   useLayoutEffect(() => {
     const element = stageRef.current;
@@ -291,26 +314,31 @@ function BlueprintView({ projectId, name, onClose, targets }: {
   const index = useMemo(() => indexBlueprint(data), [data]);
   const counts = useMemo(() => summarizeHealth(data.nodes, index.issues), [data, index]);
   const controlCount = useMemo(() => data.nodes.filter((node) => node.kind === "control").length, [data]);
+  const targetSourceId = pickingTarget ? rewire.source.id : undefined;
+  const eligibleNodes = useMemo(() => data.nodes.filter((node) => node.kind !== "control" && node.id !== targetSourceId),
+    [data, targetSourceId]);
   const map = useMemo(
-    () => blueprintMap(data.nodes, index, health, search, showControls),
-    [data, index, health, search, showControls],
+    () => pickingTarget
+      ? blueprintMap(eligibleNodes, index, "all", "", false)
+      : blueprintMap(data.nodes, index, chosenTarget ? "all" : health, chosenTarget ? "" : search, showControls),
+    [data, eligibleNodes, index, health, search, showControls, pickingTarget, chosenTarget],
   );
   const layout = useMemo(() => layoutBlueprint(map.nodes), [map]);
-  const edges = useMemo(() => data.edges.flatMap((edge, ordinal) => {
+  const edges = useMemo(() => pickingTarget ? [] : data.edges.flatMap((edge, ordinal) => {
     const from = layout.placements.get(map.endpoints.get(edge.from) ?? "");
     const to = layout.placements.get(map.endpoints.get(edge.to) ?? "");
     if (!from || !to || (from === to && (edge.from !== from.node.id || edge.to !== to.node.id))) return [];
     return [{ edge, from: from.node.id, to: to.node.id, path: edgePath(from, to, ordinal) }];
-  }), [data, layout, map]);
+  }), [data, layout, map, pickingTarget]);
   const selectionVisible = !selected || (selected.kind === "node"
     ? layout.placements.has(selected.id)
     : edges.some(({ edge }) => edge.id === selected.id));
   useLayoutEffect(() => {
-    if (!selectionVisible) {
+    if (!pickingTarget && !selectionVisible) {
       setSelected(undefined);
       setInspector(false);
     }
-  }, [selectionVisible]);
+  }, [pickingTarget, selectionVisible]);
   const centered = center ? layout.placements.get(center) : undefined;
   const baseView = camera ?? fitViewport(stage, layout, 1);
   const view = centered ? centerViewport(baseView, centered, stage) : clampViewport(baseView, stage, layout);
@@ -386,29 +414,39 @@ function BlueprintView({ projectId, name, onClose, targets }: {
     const related = [...new Set((index.issues.get(source.id) ?? []).flatMap((issue) => issue.relatedNodeIds ?? []))]
       .flatMap((id) => index.nodes.get(id) ?? []);
     setNote("");
-    if (needsRewireTarget(action)) {
-      setSearch("");
-      setHealth("all");
-      if (node?.kind === "control") setShowControls(true);
-    }
+    if (needsRewireTarget(action)) moveCamera();
+    setTargetSearch("");
     changeRewire({ type: "start", action, source, related });
+  }
+  function chooseTarget(target: BlueprintNode) {
+    setTargetSearch("");
+    changeRewire({ type: "choose-target", target });
   }
   function activate(selection: Selection, keyboard: boolean, node?: BlueprintNode, edge?: BlueprintEdge) {
     if (rewire.step === "compose") return;
     if (rewire.step === "target") {
-      if (node) changeRewire({ type: "choose-target", target: node });
+      if (node) chooseTarget(node);
       return;
     }
     if (keyboard) focusInspector.current = true;
     select(selection);
     if (rewire.step === "source") {
+      const rolledUpUnwired = !showControls && node?.kind === "screen" &&
+        index.controls.get(node.id)?.some((control) => actionsFor(control).includes("wire"));
+      if (rolledUpUnwired) {
+        setSourceFeedback("Choose an unwired control in the inspector.");
+        focusInspector.current = true;
+        return;
+      }
       const [action] = actionsFor(node, edge);
       if (action) startRewire(action, node, edge);
+      else setSourceFeedback(`${node?.label ?? "Selection"} has no available rewire actions.`);
     }
   }
   function refresh() {
     changeRewire({ type: "cancel" });
     setNote("");
+    setTargetSearch("");
     setError("");
     setBusy(true);
     setAttempt((previous) => previous + 1);
@@ -445,16 +483,16 @@ function BlueprintView({ projectId, name, onClose, targets }: {
       <div className="bp-toolbar">
         <div className="bp-tools" role="group" aria-label="Health filters">
           {filters.map((filter) => (
-            <button key={filter} type="button" aria-pressed={health === filter} onClick={() => {
+            <button key={filter} type="button" disabled={pickingTarget} aria-pressed={health === filter} onClick={() => {
               setHealth(filter);
               setHovered(undefined);
               moveCamera();
             }}>{healthLabels[filter]} <span>{counts[filter]}</span></button>
           ))}
         </div>
-        <input ref={searchRef} type="search" aria-label="Search Blueprint" placeholder="Search nodes" value={search}
+        <input ref={searchRef} disabled={pickingTarget} type="search" aria-label="Search Blueprint" placeholder="Search nodes" value={search}
           onChange={(event) => { setSearch(event.target.value); setHovered(undefined); moveCamera(); }} />
-        <button className="bp-controls" type="button" aria-pressed={showControls} disabled={!controlCount}
+        <button className="bp-controls" type="button" aria-pressed={showControls} disabled={pickingTarget || !controlCount}
           onClick={() => { setShowControls(!showControls); setHovered(undefined); moveCamera(); }}>
           {showControls ? `Controls (${controlCount})` : "Show controls"}
         </button>
@@ -467,11 +505,11 @@ function BlueprintView({ projectId, name, onClose, targets }: {
         <button type="button" ref={rewireToggle} aria-pressed={rewire.step !== "off"} disabled={!graph}
           onClick={() => {
             if (rewire.step === "off") {
-              setShowControls(true);
+              setSourceFeedback("");
               setHovered(undefined);
               moveCamera();
-            }
-            changeRewire({ type: "toggle" });
+              changeRewire({ type: "toggle" });
+            } else cancelRewire();
           }}>Rewire</button>
         <button type="button" aria-busy={busy} disabled={busy} onClick={refresh}>Refresh</button>
         <button type="button" aria-expanded={inspector} aria-controls={inspector ? "bp-inspector" : undefined}
@@ -482,10 +520,21 @@ function BlueprintView({ projectId, name, onClose, targets }: {
         {!!graph.truncationReasons?.length && ` ${graph.truncationReasons.join(" · ")}`}
       </p>}
       {busy && <p className="bp-notice" role="status">{graph ? "Refreshing Blueprint…" : "Loading Blueprint…"}</p>}
-      {rewire.step === "source" && <p className="bp-notice" role="status">Click an unwired control, dead screen, duplicate, or connection.</p>}
-      {rewire.step === "target" && <p className="bp-notice bp-rewire-notice" role="status">
-        <strong>{rewire.source.label}</strong> selected. Click a target screen or system…
+      {rewire.step === "source" && <p className="bp-notice" role="status">
+        {sourceFeedback || "Click an unwired control, dead screen, duplicate, or connection."}
       </p>}
+      {rewire.step === "target" && <section className="bp-notice bp-rewire-notice" aria-label="Rewire target picker">
+        <p role="status"><strong>{rewire.source.label}</strong> selected. Click a target screen or system…</p>
+        <input ref={targetSearchRef} type="search" aria-label="Search targets" placeholder="Search targets" value={targetSearch}
+          onChange={(event) => setTargetSearch(event.target.value)} />
+        <ul aria-label="Eligible targets">
+          {filterBlueprint(eligibleNodes, index.issues, "all", targetSearch).map((node) => <li key={node.id}>
+            <button type="button" onClick={() => chooseTarget(node)}>
+              {node.label} <span>· {node.kind} · {node.route ?? locationLabel(node)}</span>
+            </button>
+          </li>)}
+        </ul>
+      </section>}
       <div className="bp-layout">
         <div className="bp-stage" ref={stageRef} role="region" aria-label="Blueprint canvas" tabIndex={0}
           onPointerDownCapture={() => { pointerFocus.current = true; }}
@@ -516,10 +565,15 @@ function BlueprintView({ projectId, name, onClose, targets }: {
               return (
                 <button key={node.id} type="button" className="bp-node" aria-pressed={selected?.kind === "node" && selected.id === node.id}
                   data-rewire-source={sourceId === node.id || undefined}
+                  data-rewire-target={chosenTarget === node.id || undefined}
+                  aria-disabled={composing || undefined} tabIndex={composing ? -1 : undefined}
                   style={{ left: x, top: y, width, height }} onClick={(event) => {
+                    if (composing) return;
                     activate({ kind: "node", id: node.id }, event.detail === 0, node);
-                    setCamera(view);
-                    setCenter(node.id);
+                    if (!pickingTarget) {
+                      setCamera(view);
+                      setCenter(node.id);
+                    }
                   }}
                   onPointerEnter={() => setHovered({ kind: "node", id: node.id })}
                   onPointerLeave={() => setHovered(undefined)}
@@ -547,9 +601,10 @@ function BlueprintView({ projectId, name, onClose, targets }: {
                 <path d="M0 0 L8 4 L0 8 Z" />
               </marker></defs>
               {edges.map(({ edge, from, to, path }) => (
-                <g key={edge.id} className="bp-edge-target" role="button" tabIndex={0}
+                <g key={edge.id} className="bp-edge-target" role="button" tabIndex={composing ? -1 : 0}
                   aria-label={`${edge.kind}: ${index.nodes.get(edge.from)?.label} to ${index.nodes.get(edge.to)?.label}`}
                   aria-pressed={selected?.kind === "edge" && selected.id === edge.id}
+                  aria-disabled={composing || undefined}
                   data-state={edgeState(edge, from, to)}
                   data-rewire-source={sourceId === edge.id || undefined}
                   onPointerEnter={() => setHovered({ kind: "edge", id: edge.id })}
@@ -577,10 +632,11 @@ function BlueprintView({ projectId, name, onClose, targets }: {
             </svg>
           </div>
         </div>
-        {(draft || (inspector && selectionVisible)) && <BlueprintInspector
+        {!pickingTarget && (draft || (inspector && selectionVisible)) && <BlueprintInspector
           node={selectedNode} edge={selectedEdge} index={index} select={jumpToNode}
+          wireControl={rewire.step === "source" ? (control) => startRewire("wire", control) : undefined}
           close={() => { if (draft) cancelRewire(); else closeInspector(); }}
-          actions={<div className="bp-tools">{actionsFor(selectedNode, selectedEdge).map((action) => (
+          actions={<div className="bp-tools bp-inspector-actions">{actionsFor(selectedNode, selectedEdge).map((action) => (
             <button key={action} type="button" onClick={() => startRewire(action, selectedNode, selectedEdge)}>
               {rewireActions[action]}{needsRewireTarget(action) ? "…" : ""}
             </button>
@@ -588,6 +644,7 @@ function BlueprintView({ projectId, name, onClose, targets }: {
           composer={draft?.step === "compose" && <RewireComposer draft={draft} targets={targets} note={note}
             actions={actionsFor(index.nodes.get(draft.source.id), data.edges.find(({ id }) => id === draft.source.id))}
             onNote={setNote} onAction={(action) => changeRewire({ type: "change-action", action })}
+            onPickTarget={() => { moveCamera(); changeRewire({ type: "pick-target" }); }}
             onCancel={cancelRewire} refresh={() => { refresh(); rewireToggle.current?.focus(); }} busy={busy}
             send={(agentId) => dispatchBlueprintRewire(agentId, targets, buildRewireIntent(draft, {
               projectName: name, projectRoot: cwd.current ?? "", note,
