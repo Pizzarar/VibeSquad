@@ -122,3 +122,14 @@ test("Psycho U1: HubPages is the Squad home: strip=null, PinRail hidden on the h
   assert.match(src("HubPages.tsx"), /\{strip\}/); // the slot stays
   assert.match(src("styles.css"), /\.app\.pin-focus\.hub-focus\.hub-home \.hub-body \{ grid-column: 2 \/ -1; \}/);
 });
+
+
+test("Normal project pages put Trinity ahead of lanes without a sidebar disclosure", () => {
+  const source = readFileSync(new URL("../src/BoringAde.tsx", import.meta.url), "utf8");
+  const trinity = source.indexOf('data-testid="boring-project-trinity"');
+  const lanes = source.indexOf('data-testid="boring-lane-strip"');
+  assert.ok(trinity >= 0 && lanes > trinity);
+  assert.match(source.slice(trinity, lanes), /\["overlord", "riffbot"\]/);
+  assert.match(source.slice(trinity, lanes), /boring-project-core-bugs/);
+  assert.doesNotMatch(source, /<aside className="boring-sidebar"/);
+});

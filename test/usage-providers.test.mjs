@@ -304,7 +304,7 @@ test("usa-83 e2e: Providers table, row click opens detail + sets ?usageProvider=
     assert.match(await d.locator('[data-testid="usage-provider-facts"]').innerText(), /Reviews\s+3 given · 2 received/);
     // reload: URL + storage restore the same detail
     await page.reload({ waitUntil: "domcontentloaded" });
-    await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+    await page.waitForSelector(".boring-station-bar", { timeout: 20000 });
     await page.getByRole("button", { name: "Usage & workflows" }).first().click(); // desktop Usage is not a routed screen: re-enter it
     await page.waitForSelector('[data-testid="usage-provider-detail"]', { timeout: 15000 });
     assert.equal(await page.locator('[data-testid="usage-provider-detail"]').getAttribute("data-provider"), "antigravity-cli");

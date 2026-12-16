@@ -178,7 +178,7 @@ test("a chat question has one action and its pin clears after a composer reply",
       await page.getByTestId("decision-card-pin").waitFor({ state: "hidden" });
       assert.equal(await questionAction.count(), 0);
 
-      await page.setViewportSize({ width: 1920, height: 1080 });
+      await page.setViewportSize({ width: 1600, height: 1080 });
       await page.getByTestId("boring-split-toggle").click();
       await page.locator(".boring-chat-split").waitFor();
       const splitChip = page.locator(".boring-chat-split").getByTestId("context-chip");

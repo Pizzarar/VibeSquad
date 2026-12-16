@@ -1,4 +1,4 @@
-// @desk U3 (UX R25 m1 + m3, R32 m1–m3): Needs-you location line geometry, probed in a real browser (?demo) at sidebar widths 290/307, light + dark.
+// @desk U3 (UX R25 m1 + m3, R32 m1–m3): Needs-you location line geometry, probed in a real browser (?demo) at queue widths 290/307, light + dark.
 // Replaces the former CSS-string pins in desk-b3-needsyou-fit. Skips when no Playwright/Chromium is available.
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
@@ -14,11 +14,10 @@ const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css
 const WRITE_SHOTS = process.env.DESK_U3_SHOTS === "1";
 const SHOTS = WRITE_SHOTS ? path.join(REPO_ROOT, "artifacts", "desk-u3") : path.join(os.tmpdir(), "desk-u3-unused");
 
-// Normal sidebar width is clamp(290px, 16vw, 380px) (src/boring.css:150), so drive it via viewport width:
-// 1280px -> 16vw = 204.8px -> clamped to 290px; 1920px -> 16vw = 307.2px -> ~307px.
+// Constrain the Decide queue to the former narrow widths to keep the same stress cases.
 const WIDTH_CASES = [
-  { label: 290, viewport: { width: 1280, height: 900 }, expectedSidebarW: 290 },
-  { label: 307, viewport: { width: 1920, height: 1080 }, expectedSidebarW: 307.2 },
+  { label: 290, viewport: { width: 1280, height: 900 }, expectedQueueW: 290 },
+  { label: 307, viewport: { width: 1920, height: 1080 }, expectedQueueW: 307.2 },
 ];
 
 let launched, tearingDown = false;
@@ -55,26 +54,26 @@ after(async () => {
   await closeServer(server);
 });
 
-const measuredSidebarWidths = new Map();
+const measuredQueueWidths = new Map();
 
 for (const theme of ["light", "dark"]) {
-  for (const { label: width, viewport, expectedSidebarW } of WIDTH_CASES) {
-    test(`U3: Needs-you rows at ${width}px (${theme}): real sidebar width, stock geometry, long-name elision + project floor, empty-lane separator`, T, async (t) => {
+  for (const { label: width, viewport, expectedQueueW } of WIDTH_CASES) {
+    test(`U3: Needs-you rows at ${width}px (${theme}): real queue width, stock geometry, long-name elision + project floor, empty-lane separator`, T, async (t) => {
       if (unavailable) return t.skip(unavailable);
       const context = await newCtx({ viewport, colorScheme: theme });
       await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
       const page = await newPg(context);
       try {
-        await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
+        await page.goto(`${baseUrl}/?demo=&view=decisions`, { waitUntil: "domcontentloaded" });
         await page.waitForSelector('[data-testid="boring-needs-you-item"]', { timeout: 20000 });
-        await page.waitForTimeout(600);
+        await page.addStyleTag({ content: `[data-testid="boring-needs-you"] { box-sizing: border-box; width: ${expectedQueueW}px }` });
 
         // 1. Assert the Normal sidebar actually rendered at the expected clamp(290px, 16vw, 380px) width.
-        const sidebarW = await page.evaluate(() => document.querySelector(".boring-sidebar")?.getBoundingClientRect().width ?? 0);
-        assert.ok(Math.abs(sidebarW - expectedSidebarW) <= 1.5, `sidebar width at ${viewport.width}px viewport should be ~${expectedSidebarW}px, got ${sidebarW}px`);
-        measuredSidebarWidths.set(`${theme}:${width}`, sidebarW);
+        const queueW = await page.evaluate(() => document.querySelector('[data-testid="boring-needs-you"]')?.getBoundingClientRect().width ?? 0);
+        assert.ok(Math.abs(queueW - expectedQueueW) <= 1.5, `queue width at ${viewport.width}px viewport should be ~${expectedQueueW}px, got ${queueW}px`);
+        measuredQueueWidths.set(`${theme}:${width}`, queueW);
 
-        // Capture stock-demo screenshot at the real sidebar width.
+        // Capture stock-demo screenshot at the real queue width.
         if (WRITE_SHOTS) await page.locator('[data-testid="boring-needs-you"]').screenshot({ path: path.join(SHOTS, `needs-you-${width}-${theme}.png`) });
 
         // 2. Assert stock row geometry.
@@ -179,11 +178,11 @@ for (const theme of ["light", "dark"]) {
   }
 }
 
-test("U3: 290px and 307px runs actually exercised distinct sidebar widths", (t) => {
+test("U3: 290px and 307px runs actually exercised distinct queue widths", (t) => {
   if (unavailable) return t.skip(unavailable);
   for (const theme of ["light", "dark"]) {
-    const w290 = measuredSidebarWidths.get(`${theme}:290`);
-    const w307 = measuredSidebarWidths.get(`${theme}:307`);
-    assert.ok(w307 - w290 >= 15, `${theme}: 307px sidebar (${w307}) must be wider than 290px sidebar (${w290})`);
+    const w290 = measuredQueueWidths.get(`${theme}:290`);
+    const w307 = measuredQueueWidths.get(`${theme}:307`);
+    assert.ok(w307 - w290 >= 15, `${theme}: 307px queue (${w307}) must be wider than 290px queue (${w290})`);
   }
 });

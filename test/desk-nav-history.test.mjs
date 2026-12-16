@@ -39,14 +39,14 @@ stub("useNowTick.mjs", "export const useNowTick = () => Date.now();");
 stub("boringBusts.mjs", `export const bustUrl = (r) => "/ui/busts/" + r + ".png";`);
 stub("demo.mjs", "export const demoLog = () => [];");
 stub("demoFlag.mjs", "export const DEMO = false;");
-stub("attentionItemsBoring.mjs", `export const stalledCount = (members) => members.filter((m) => m.stalled).length; export const isInNeedsYou = (m) => Boolean(m.stalled) || Boolean(m.attention && m.attention.tone !== "finished"); export const glyphStatusOf = (a) => a.glyph ?? a.status;`);
+stub("attentionItemsBoring.mjs", `export const isCountedAttention = item => item.kind !== "finished"; export const attentionItems = () => []; export const countedItems = items => items.filter(isCountedAttention); export const stalledCount = (members) => members.filter((m) => m.stalled).length; export const isInNeedsYou = (m) => Boolean(m.stalled) || Boolean(m.attention && m.attention.tone !== "finished"); export const glyphStatusOf = (a) => a.glyph ?? a.status;`);
 stub("IdeaInbox.mjs", `export function IdeaInbox() { return null; } export const refreshInboxCards = () => { globalThis.__refreshInbox?.(); return Promise.resolve([]); }; export const useInboxCards = () => globalThis.__inboxCards ?? []; export const useFocusedInboxCard = () => globalThis.__focusedInboxCard ?? null;`);
 for (const n of ["AgentDrawer", "BoringContextPanel", "UsageDashboard", "TeamFeed"]) stub(`${n}.mjs`, `export function ${n}() { return null; }` + (n === "TeamFeed" ? " export const fetchLog = () => Promise.resolve([]);" : ""));
 stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; }`);
 stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
 stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
 stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
-stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionCount = () => 0; export const useDecisionRefreshError = () => false;`);
+stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionRefresh = () => {}; export const useDecisionScope = (views) => ({ visibleItems: [], portfolioItems: [], visibleIds: new Set(views.map(v => v.team.id.toLowerCase())) }); export const useDecisionRefreshError = () => false;`);
 stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; }`);
 stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => Object.assign(["lane", v.team.id, p.lane.id, Boolean(o && o.onRemove), o && o.displayName], { onRemove: o && o.onRemove }); export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; ` + realParseUrlState);
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
@@ -625,7 +625,7 @@ test("idea-1099: a cold load (reload, or pendingUrl0 when the team resolves afte
   }
 });
 
-test("idea-1099: pickRole on a lane with no member (sidebar click on a dormant lane) clears B17's right card, so the lane card is the screen", () => {
+test("idea-1099: pickRole on a lane with no member (project page click on a dormant lane) clears B17's right card, so the lane card is the screen", () => {
   reset();
   const view = p3Squad();
   globalThis.__agents.set("ade-ld", { id: "ade-ld" });
@@ -638,7 +638,9 @@ test("idea-1099: pickRole on a lane with no member (sidebar click on a dormant l
     walk(t, (n) => n.props && typeof n.props.onEmptyTarget === "function")[0].props.onEmptyTarget({ key: "_overlord", pill: "open" }); // B17
     t = render(props(view, { navGen: 1 }));
     assert.ok(walk(t, (n) => n.props && "onEmptyTarget" in n.props)[0]?.props.emptyTarget, "the right card is shown");
-    const title = walk(byId(t, "boring-conv-solo"), (n) => n.props?.className === "boring-conv-title")[0];
+    walk(t, n => n.type?.name === "BoringStationBar")[0].props.onProject(view.team.id);
+    t = render(props(view, { navGen: 1 }));
+    const title = walk(byId(t, "boring-lane-row-solo"), (n) => n.props?.className === "boring-lane-cell")[0];
     title.props.onClick(); // openLane -> pickRole(pin, "solo", "brainstorm"), no member
     assert.equal(globalThis.__calls.some((c) => c[0] === "onOpenPin"), false, "idea-1104: dormant lane enters its empty card in place without calling onOpenPin");
     t = render(props(view, { navGen: 1 }));

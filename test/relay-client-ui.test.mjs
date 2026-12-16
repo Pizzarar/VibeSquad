@@ -998,9 +998,9 @@ describe("relay session pill: placement (UX R1 #1)", () => {
     assert.doesNotMatch(pill, /position:\s*["']fixed["']/);
     assert.doesNotMatch(pill, /zIndex/);
     const slots = main.slice(main.indexOf("const RELAY_PILL_SLOTS"), main.indexOf("const shown ="));
-    assert.match(slots, /boring-sidebar-footer/);
+    assert.match(slots, /boring-station-relay/);
     assert.match(slots, /\.phone-bar/);
-    assert.ok(slots.indexOf("boring-sidebar-footer") < slots.indexOf(".phone-bar"), "desktop slot is tried first");
+    assert.ok(slots.indexOf("boring-station-relay") < slots.indexOf(".phone-bar"), "desktop slot is tried first");
     const css = src("src/styles.css");
     assert.match(css, /\.relay-pill-slot\[data-place="float"\] \{ position: fixed;[^}]*z-index: 50;/, "float only as the loading fallback, low z-index");
   });

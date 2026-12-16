@@ -1,4 +1,4 @@
-// UX-C (docs/UX_REVIEW_PROCESS.md section 3C): the 8 Normal-mode (data-vibe=boring) UX invariants as Playwright tests
+// UX-C (docs/UX_REVIEW_PROCESS.md section 3C): the Normal-mode (data-vibe=boring) UX invariants as Playwright tests
 // against `?demo=1` at 3200x1800. Reuses the overlap guard's harness (scripts/ui-overlap/env.mjs: Playwright/Edge resolution,
 // dist build, static server, API mocks) and the app's own data-testids. Skips cleanly when no browser is available.
 //
@@ -8,9 +8,10 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import os from "node:os";
 import * as E from "../scripts/ui-overlap/env.mjs";
 
-const OUT = path.join(E.REPO_ROOT, "scratch", "normal-invariants");
+const OUT = path.join(os.tmpdir(), "normal-invariants");
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const tid = (id) => `[data-testid="${id}"]`;
 
@@ -91,9 +92,6 @@ before(async (t) => {
     await step("ctx.addInitScript", () => ctx.addInitScript(`try { localStorage.clear(); sessionStorage.clear(); localStorage.setItem("vs.prefs.v1", JSON.stringify({ "app.vibe": "boring" })); localStorage.setItem("vs.vibePicked", "1"); } catch {}`));
     await step("installRoutes", () => E.installRoutes(ctx));
     await step("ctx.route(api/teams)", () => ctx.route("**/api/teams", (r) => (r.request().method() === "GET" ? r.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify(REGISTRY) }) : r.fallback())));
-    page = await step("ctx.newPage", () => ctx.newPage());
-    page.setDefaultTimeout?.(STEP_MS);
-    page.setDefaultNavigationTimeout?.(STEP_MS);
     fs.mkdirSync(OUT, { recursive: true });
   } catch (err) {
     forceClose = true;
@@ -109,8 +107,9 @@ after(async () => {
 const load = async (query = "") => {
   await page.goto(`${baseUrl}/?demo=1${query}`, { waitUntil: "domcontentloaded", timeout: 30000 });
   await page.locator(tid("boring-app")).waitFor({ timeout: 15000 });
-  await page.locator(tid("boring-needs-you")).waitFor({ timeout: 15000 });
-  await sleep(1200);
+  await page.locator(tid("boring-station-bar")).waitFor();
+  const destination = query.includes("&agent=") ? "boring-agent-header" : "boring-home-view";
+  await page.locator(tid(destination)).waitFor();
 };
 const shot = async (name) => {
   const f = path.join(OUT, `${name}.png`);
@@ -122,6 +121,7 @@ const guard = (name, fn) => async (t) => {
   const onAbort = () => { forceClose = true; };
   t.signal?.addEventListener("abort", onAbort, { once: true });
   try {
+    page = await E.withStepTimeout("ctx.newPage", () => ctx.newPage(), STEP_MS, { signal: t.signal });
     await E.withStepTimeout(name, () => fn(t), CASE_MS, { signal: t.signal });
   } catch (e) {
     const timedOut = /timed out after \d+ms|aborted/.test(String(e?.message ?? ""));
@@ -131,42 +131,91 @@ const guard = (name, fn) => async (t) => {
     throw e;
   } finally {
     t.signal?.removeEventListener("abort", onAbort);
+    if (page && !forceClose) await E.withStepTimeout("page.close", () => page.close(), CLOSE_MS);
   }
 };
 
 // ── probes ──────────────────────────────────────────────────────────────────
-const selectedRows = () => page.evaluate(() => [...document.querySelectorAll('[data-testid="boring-sidebar"] .on')].map((e) => ({
-  cls: e.className, tid: e.getAttribute("data-testid") ?? e.querySelector("[data-testid]")?.getAttribute("data-testid") ?? null,
-  project: e.closest(".boring-project-block")?.querySelector('[data-testid^="boring-project-header-"] .boring-project-name')?.textContent?.trim() ?? null,
-  visible: !!(e.offsetWidth || e.offsetHeight),
-})));
-const crumb = () => page.evaluate(() => {
-  const t = (k) => document.querySelector(`[data-testid="boring-crumb-${k}"]`)?.textContent?.trim() ?? null;
-  return { project: t("project"), lane: t("lane"), agent: t("agent") };
-});
-/** The agent whose chat is open: the header data-agent-id (stable; titles change), mapped to its project via the demo cast. */
-const openAgent = () => page.evaluate(() => document.querySelector('[data-testid="boring-agent-header"]')?.getAttribute("data-agent-id") ?? null);
+const station = () => page.getByTestId("boring-station-bar");
+const queue = () => page.getByTestId("boring-needs-you");
+const needsOpen = () => queue().getByTestId("boring-needs-you-item").locator('[data-testid^="boring-needs-open-"]');
+const homeCard = (id) => page.getByTestId(`home-project-${id}`);
+const openHome = async () => {
+  await station().getByRole("button", { name: "Home", exact: true }).click();
+  await page.getByTestId("boring-home-view").waitFor();
+};
+const openDecide = async () => {
+  await station().getByTestId("boring-decisions-nav").click();
+  await queue().waitFor();
+};
+const openProject = async (id) => {
+  await homeCard(id).getByRole("button", { name: PROJECT_NAME[id], exact: true }).click();
+  await page.getByTestId("boring-project-view").waitFor();
+};
+const openAgent = () => page.getByTestId("boring-agent-header").getAttribute("data-agent-id");
+const projectCrumb = () => station().getByTestId("boring-crumb-project").innerText();
+const currentItems = () => station().locator('[aria-current="page"]:visible');
+const readCount = async (locator) => {
+  const label = await locator.innerText();
+  const count = /\d+/.exec(label);
+  assert.ok(count, `missing badge count in "${label}"`);
+  return Number(count[0]);
+};
+const queueCount = () => readCount(queue().getByTestId("boring-needs-you-count"));
+const stationCount = () => readCount(station().getByTestId("boring-decisions-nav-count"));
+const projectBadge = async (id) => {
+  await homeCard(id).waitFor();
+  const badge = homeCard(id).locator(".home-project-status .home-attention");
+  return await badge.count() ? readCount(badge) : 0;
+};
 
-/** The states of invariants 3, 4, 6, 7. Each returns after the UI has settled. */
+const pickQueueTarget = async (index) => {
+  const row = queue().getByTestId("boring-needs-you-item").nth(index);
+  return {
+    project: await row.locator(".boring-needs-proj").innerText(),
+    agent: (await needsOpen().nth(index).getAttribute("data-testid")).replace("boring-needs-open-", ""),
+  };
+};
+
 const STATES = [
-  { id: "initial", go: () => load() },
-  { id: "lane-click", go: async () => { await load(); await page.locator(tid("boring-conv-main-game")).locator(".boring-conv-title").click(); await sleep(800); } },
-  { id: "ctrl-j", go: async () => { await load(); await page.keyboard.press("Control+J"); await sleep(900); } },
-  { id: "needs-you-click", go: async () => { await load(); await page.locator('[data-testid^="boring-needs-open-"]').nth(2).click(); await sleep(900); } },
-  { id: "deep-link-agent", go: () => load("&agent=demo-art-o") },
+  { id: "initial", current: "Home", go: () => load() },
+  { id: "decide", current: "boring-decisions-nav", go: async () => { await load(); await openDecide(); } },
+  { id: "project", current: "boring-crumb-lane", go: async () => { await load(); await openProject("vibesquad"); } },
+  { id: "lane-click", current: "boring-crumb-agent", go: async () => {
+    await load();
+    await openProject("efi");
+    await page.getByTestId("boring-project-lead-main-game").click();
+    return { project: PROJECT_NAME.efi, agent: "demo-lead-efi" };
+  } },
+  { id: "ctrl-j", current: "boring-crumb-agent", go: async () => {
+    await load();
+    await openDecide();
+    const target = await pickQueueTarget(0);
+    await openHome();
+    await page.keyboard.press("Control+J");
+    return target;
+  } },
+  { id: "needs-you-click", current: "boring-crumb-agent", go: async () => {
+    await load();
+    await openDecide();
+    const target = await pickQueueTarget(2);
+    await needsOpen().nth(2).click();
+    return target;
+  } },
+  { id: "deep-link-agent", current: "boring-crumb-agent", go: async () => {
+    await load("&agent=demo-art-o");
+    return { project: PROJECT_NAME.vibesquad, agent: "demo-art-o" };
+  } },
 ];
 
-test("1. Needs-you header count = items shown + 'N more'", { timeout: TEST_MS }, guard("inv1", async () => {
+test("1. Decide and tab title counts equal all Needs-you rows", { timeout: TEST_MS }, guard("inv1", async () => {
   await load();
-  const count = Number(await page.locator(tid("boring-needs-you-count")).innerText());
-  const shown = await page.locator(tid("boring-needs-you-item")).count();
-  const more = await page.locator(tid("boring-needs-you-more")).count();
-  const moreN = more ? Number(/\+?\s*(\d+)\s+more/.exec(await page.locator(tid("boring-needs-you-more")).innerText())?.[1] ?? NaN) : 0;
+  await openDecide();
+  const count = await queueCount();
   assert.ok(count > 0, "demo should have Needs-you items");
-  assert.equal(shown + moreN, count, `header says ${count}, list shows ${shown} + ${moreN} more`);
-  if (more) { await page.locator(tid("boring-needs-you-more")).click(); await sleep(300); }
-  assert.equal(await page.locator(tid("boring-needs-you-item")).count(), count, "expanded list length");
-  // R5-2: the tab title carries the same number as the Needs-you heading.
+  assert.equal(await queue().getByTestId("boring-needs-you-more").count(), 0, "Decide shows the full queue");
+  assert.equal(await queue().getByTestId("boring-needs-you-item").count(), count);
+  assert.equal(await stationCount(), count);
   const titleN = await page.evaluate(() => Number(/^\((\d+)\+?\)/.exec(document.title)?.[1] ?? 0));
   assert.equal(titleN, count, `title "${await page.title()}" vs Needs you ${count}`);
 }));
@@ -179,213 +228,215 @@ const loadClocked = async () => {
 
 test("1b. Tab title count == Needs-you count, also after the clock passes the stall threshold", { timeout: TEST_MS }, guard("inv1b", async () => {
   await loadClocked();
+  await openDecide();
   const read = () => page.evaluate(() => ({
     count: Number(document.querySelector('[data-testid="boring-needs-you-count"]')?.textContent?.trim() ?? 0),
+    station: Number(/\d+/.exec(document.querySelector('[data-testid="boring-decisions-nav-count"]')?.textContent ?? "")?.[0]),
     title: Number(/^\((\d+)\+?\)/.exec(document.title)?.[1] ?? 0),
   }));
   const t0 = await read();
+  assert.ok(t0.count > 0);
+  assert.equal(t0.station, t0.count);
   assert.equal(t0.title, t0.count, `t0: ${JSON.stringify(t0)}`);
   await page.clock.fastForward(66 * 60_000);
   await sleep(600);
   const t1 = await read();
   assert.ok(t1.count > t0.count, `stalled agents join the count after 66m: ${JSON.stringify([t0, t1])}`);
+  assert.equal(t1.station, t1.count);
   assert.equal(t1.title, t1.count, `+66m: ${JSON.stringify(t1)}`);
 }));
 
 test("1c. Title count == Needs-you count at off-tick offsets across the stall line (one shared now tick)", { timeout: TEST_MS }, guard("inv1c", async () => {
   await loadClocked();
+  await openDecide();
   const read = () => page.evaluate(() => ({
     count: Number(document.querySelector('[data-testid="boring-needs-you-count"]')?.textContent?.trim() ?? 0),
+    station: Number(/\d+/.exec(document.querySelector('[data-testid="boring-decisions-nav-count"]')?.textContent ?? "")?.[0]),
     title: Number(/^\((\d+)\+?\)/.exec(document.title)?.[1] ?? 0),
   }));
   for (const ms of [9 * 60_000 + 45_000, 30_000, 10_000 + 15_000]) {
     await page.clock.fastForward(ms);
     await sleep(400);
     const t = await read();
+    assert.ok(t.count > 0);
+    assert.equal(t.station, t.count);
     assert.equal(t.title, t.count, `after +${ms}ms: ${JSON.stringify(t)}`);
   }
 }));
 
-test("2. All projects collapsed: project badges sum to the Needs-you count", { timeout: TEST_MS }, guard("inv2", async () => {
+test("2. Home project badges sum to the Decide Needs-you count", { timeout: TEST_MS }, guard("inv2", async () => {
   await load();
-  const count = Number(await page.locator(tid("boring-needs-you-count")).innerText());
-  for (const t of REGISTRY.teams) {
-    const hdr = page.locator(tid(`boring-project-header-${t.id}`));
-    if ((await hdr.getAttribute("aria-expanded")) === "true") { await page.locator(tid(`boring-project-toggle-${t.id}`)).click(); await sleep(200); }
-    assert.equal(await hdr.getAttribute("aria-expanded"), "false", `${t.id} collapsed`);
-  }
-  const badges = await page.evaluate(() => [...document.querySelectorAll('[data-testid^="boring-project-header-"]')].map((h) => ({ id: h.getAttribute("data-testid"), n: Number(h.querySelector(".boring-badge")?.textContent?.trim() || 0) })));
-  assert.equal(badges.reduce((s, b) => s + b.n, 0), count, `badges ${JSON.stringify(badges)} vs Needs-you ${count}`);
+  const badges = await Promise.all(REGISTRY.teams.map(async ({ id }) => ({ id, count: await projectBadge(id) })));
+  await openDecide();
+  const count = await queueCount();
+  assert.ok(count > 0);
+  assert.equal(badges.reduce((sum, badge) => sum + badge.count, 0), count, JSON.stringify(badges));
 }));
 
-test("2b. Expanding a project keeps its Needs-you total: Desk header + Bugs + lane badges equal the collapsed project badge", { timeout: TEST_MS }, guard("inv2b", async () => {
-  await load();
-  const bad = [];
-  for (const t of REGISTRY.teams) {
-    const hdr = page.locator(tid(`boring-project-header-${t.id}`));
-    const toggle = page.locator(tid(`boring-project-toggle-${t.id}`));
-    if ((await hdr.getAttribute("aria-expanded")) === "true") { await toggle.click(); await sleep(200); }
-    const collapsed = (await hdr.locator(".boring-badge").count()) ? Number(await hdr.locator(".boring-badge").first().innerText()) : 0;
-    if (collapsed === 0) continue;
-    await toggle.click(); await sleep(200);
-    const inner = await page.evaluate((id) => [...(document.querySelector(`[data-testid="boring-project-lanes-${id}"]`)?.querySelectorAll(".boring-badge") ?? [])].reduce((s, b) => s + Number(b.textContent?.trim() || 0), 0), t.id);
-    if (inner !== collapsed) { bad.push(`${t.id}: collapsed ${collapsed} vs expanded ${inner}`); await shot(`inv2b-${t.id}`); }
-    await toggle.click(); await sleep(200);
+const checkProjectBadgeBreakdown = async () => {
+  const mismatches = [];
+  for (const { id } of REGISTRY.teams) {
+    const total = await projectBadge(id);
+    await openProject(id);
+    assert.equal(await projectCrumb(), PROJECT_NAME[id]);
+    const badges = await page.getByTestId("boring-project-view")
+      .locator(".boring-project-desk .boring-badge:visible, .boring-project-lane-strip .boring-badge:visible").allTextContents();
+    const breakdown = badges.reduce((sum, badge) => sum + Number(/\d+/.exec(badge)?.[0]), 0);
+    if (breakdown !== total) mismatches.push(`${id}: Home ${total} vs project ${breakdown} (${badges.join(", ")})`);
+    await openHome();
   }
-  assert.deepEqual(bad, [], bad.join("\n"));
+  assert.deepEqual(mismatches, []);
+};
+
+test("2b. Trinity, Desk workers and lane badges sum to each Home project badge", { timeout: TEST_MS }, guard("inv2b", async () => {
+  await load();
+  await checkProjectBadgeBreakdown();
 }));
 
-test("2c. Expanded-vs-collapsed project badge sum also holds after the clock passes the stall threshold (stalled Overlord, R8-6)", { timeout: TEST_MS }, guard("inv2c", async () => {
+test("2c. Project badge breakdown still holds after the stall threshold (R8-6)", { timeout: TEST_MS }, guard("inv2c", async () => {
   await loadClocked();
   await page.clock.fastForward(66 * 60_000);
   await sleep(600);
-  const bad = [];
-  for (const t of REGISTRY.teams) {
-    const hdr = page.locator(tid(`boring-project-header-${t.id}`));
-    const toggle = page.locator(tid(`boring-project-toggle-${t.id}`));
-    if ((await hdr.getAttribute("aria-expanded")) === "true") { await toggle.click(); await sleep(200); }
-    const collapsed = (await hdr.locator(".boring-badge").count()) ? Number(await hdr.locator(".boring-badge").first().innerText()) : 0;
-    if (collapsed === 0) continue;
-    await toggle.click(); await sleep(200);
-    const inner = await page.evaluate((id) => [...(document.querySelector(`[data-testid="boring-project-lanes-${id}"]`)?.querySelectorAll(".boring-badge") ?? [])].reduce((s, b) => s + Number(b.textContent?.trim() || 0), 0), t.id);
-    if (inner !== collapsed) { bad.push(`${t.id}: collapsed ${collapsed} vs expanded ${inner}`); await shot(`inv2c-${t.id}`); }
-    await toggle.click(); await sleep(200);
-  }
-  assert.deepEqual(bad, [], bad.join("\n"));
+  await checkProjectBadgeBreakdown();
 }));
 
-test("3. Exactly one selected sidebar row in every state", { timeout: TEST_MS }, guard("inv3", async () => {
-  const bad = [];
-  for (const s of STATES) {
-    // Global stations select their station button. Exercise the initial sidebar selection on a project deep link.
-    if (s.id === "initial") await load("&team=vibesquad");
-    else await s.go();
-    const rows = (await selectedRows()).filter((r) => r.visible);
-    if (rows.length !== 1) { bad.push(`${s.id}: ${rows.length} selected ${JSON.stringify(rows.map((r) => r.tid ?? r.cls))}`); await shot(`inv3-${s.id}`); }
+test("3. Exactly one visible station or breadcrumb is current in every state", { timeout: TEST_MS }, guard("inv3", async () => {
+  for (const state of STATES) {
+    const target = await state.go();
+    if (target) assert.equal(await openAgent(), target.agent, state.id);
+    const items = await currentItems().evaluateAll(elements => elements.map(element => element.getAttribute("data-testid") ?? element.getAttribute("aria-label")));
+    assert.deepEqual(items, [state.current], state.id);
   }
-  assert.deepEqual(bad, [], bad.join("\n"));
 }));
 
-test("4. Breadcrumb project = selected row project = open agent project", { timeout: TEST_MS }, guard("inv4", async () => {
-  const bad = [];
+test("4. Breadcrumb project = navigation target project = open agent project", { timeout: TEST_MS }, guard("inv4", async () => {
   await load();
-  let prev = await openAgent();
-  for (const s of STATES.filter((x) => x.id !== "initial")) {
-    await s.go();
-    const c = await crumb();
-    const rows = (await selectedRows()).filter((r) => r.visible);
-    const name = await openAgent();
-    // Every transition must actually change the open agent, or it proves nothing.
-    if (name === prev) bad.push(`${s.id}: open agent did not change (still ${JSON.stringify(name)})`);
-    prev = name;
-    const agentProject = name ? DEMO_TEAM[name] ?? `?${name}` : null;
-    const rowProject = rows[0]?.project ?? null;
-    const ok = name && c.project && c.project === rowProject && c.project === agentProject;
-    if (!ok) { bad.push(`${s.id}: crumb=${c.project} row=${rowProject} agent=${JSON.stringify(name)}->${agentProject}`); await shot(`inv4-${s.id}`); }
+  assert.equal(await page.getByTestId("boring-agent-header").count(), 0, "Home starts without a chat");
+  let previous = null;
+  for (const state of STATES.filter(({ current }) => current === "boring-crumb-agent")) {
+    const target = await state.go();
+    const agent = await openAgent();
+    assert.notEqual(agent, previous, `${state.id}: open agent must change`);
+    assert.equal(agent, target.agent, state.id);
+    assert.equal(await projectCrumb(), target.project, state.id);
+    assert.equal(DEMO_TEAM[agent], target.project, state.id);
+    previous = agent;
   }
-  assert.deepEqual(bad, [], bad.join("\n"));
 }));
 
-test("5. Two expanded projects have the same child structure", { timeout: TEST_MS }, guard("inv5", async () => {
+test("5. Every project has an always-visible Trinity above its separate lane strip", { timeout: TEST_MS }, guard("inv5", async () => {
   await load();
-  for (const t of REGISTRY.teams) {
-    const hdr = page.locator(tid(`boring-project-header-${t.id}`));
-    if ((await hdr.getAttribute("aria-expanded")) !== "true") { await page.locator(tid(`boring-project-toggle-${t.id}`)).click(); await sleep(200); }
+  for (const { id } of REGISTRY.teams) {
+    await openProject(id);
+    assert.equal(await projectCrumb(), PROJECT_NAME[id]);
+    const trinity = page.getByTestId("boring-project-trinity");
+    const lanes = page.getByTestId("boring-lane-strip");
+    assert.ok(await trinity.isVisible(), `${id}: Trinity visible on entry`);
+    assert.ok(await lanes.isVisible(), `${id}: lane strip visible on entry`);
+    assert.equal(await page.locator('[data-testid="boring-project-trinity"] + [data-testid="boring-lane-strip"]').count(), 1);
+    for (const role of ["overlord", "riffbot", "bugs"]) {
+      const tile = `boring-project-core-${role}`;
+      assert.ok(await trinity.getByTestId(tile).isVisible(), `${id}: ${role} visible on entry`);
+      assert.equal(await lanes.getByTestId(tile).count(), 0);
+    }
+    const headerBox = await trinity.boundingBox();
+    const laneBox = await lanes.boundingBox();
+    assert.ok(headerBox.y + headerBox.height <= laneBox.y, `${id}: Trinity and lanes must not overlap`);
+    await openHome();
   }
-  const shapes = await page.evaluate(() => [...document.querySelectorAll(".boring-project-block")].map((b) => {
-    const kids = [...(b.querySelector(".boring-project-lanes")?.children ?? [])];
-    const kind = (k) => (k.classList.contains("boring-trinity-card") ? "trinity" : k.classList.contains("boring-lanes-divider") ? "lanes-divider" : k.matches(".boring-conv-row") ? "lane" : k.tagName.toLowerCase() + "." + k.className);
-    return { project: b.querySelector(".boring-project-name")?.textContent?.trim(), kids: kids.map(kind) };
-  }));
-  assert.equal(shapes.length, REGISTRY.teams.length);
-  for (const s of shapes) assert.deepEqual(s.kids.slice(0, 2), ["trinity", "lanes-divider"], `${s.project} must start Trinity, Lanes divider: ${JSON.stringify(shapes)}`);
-  // Overlord, RiffBot and Bugs are visible inside the Trinity card without expanding anything.
-  const core = await page.evaluate(() => [...document.querySelectorAll(".boring-trinity-card")].map((c) => ["overlord", "riffbot", "bugs"].map((n) => { const e = c.querySelector(`[data-testid^="boring-core-${n}"]`); const r = e?.getBoundingClientRect(); return !!r && r.width > 0 && r.height > 0; })));
-  for (const c of core) assert.deepEqual(c, [true, true, true], "Trinity rows must be visible");
-  const nonLane = (s) => s.kids.filter((k) => k !== "lane");
-  for (const s of shapes.slice(1)) assert.deepEqual(nonLane(s), nonLane(shapes[0]), `non-lane children differ: ${JSON.stringify(shapes)}`);
 }));
 
 test("6. No agent title appears more than twice in the visible viewport", { timeout: TEST_MS }, guard("inv6", async () => {
+  await load();
+  await openDecide();
+  const queuedTitles = await queue().locator(".boring-needs-who").allTextContents();
+  assert.ok(queuedTitles.length > 0);
   const bad = [];
   for (const s of STATES) {
-    await s.go();
-    const counts = await page.evaluate(() => {
+    const target = await s.go();
+    if (target) assert.equal(await openAgent(), target.agent, s.id);
+    const counts = await page.evaluate((queuedTitles) => {
       const vw = innerWidth, vh = innerHeight;
       const inView = (e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0 && r.bottom > 0 && r.top < vh && r.right > 0 && r.left < vw && getComputedStyle(e).visibility !== "hidden"; };
-      const titles = new Set([...document.querySelectorAll('.boring-needs-who, [data-testid^="boring-worker-"]:not([data-testid^="boring-worker-why"]) .boring-row-label, [data-testid="boring-agent-name"], [data-testid^="boring-top-worker-"]')].map((e) => e.textContent.trim()).filter((t) => t.length > 3));
+      const titles = new Set([...queuedTitles, ...[...document.querySelectorAll('.boring-needs-who, [data-testid^="boring-project-worker-"] .boring-row-label, [data-testid^="boring-worker-"]:not([data-testid^="boring-worker-why"]) .boring-row-label, [data-testid="boring-agent-name"], [data-testid^="boring-top-worker-"]')].map((e) => e.textContent)].map((t) => t.trim()).filter((t) => t.length > 3));
       const out = {};
       for (const e of document.querySelectorAll("body *")) {
         if (e.children.length || !inView(e)) continue;
-        // The open agent header is the chat pane itself, not a duplicate list entry: the 2 allowed navigation hits are Needs you + the selected tree row.
+        // The open chat header is excluded from the two navigation hits.
         if (e.closest('[data-testid="boring-agent-header"]')) continue;
-        // The Workers roster is the detail view behind the sidebar fold and must list every worker so its counts match the fold; the 2 allowed navigation hits stay Needs you + the tree row.
+        // The Workers detail view includes the complete roster.
         if (e.closest('.boring-ctx-worker')) continue;
         const t = e.textContent.trim();
         if (titles.has(t)) out[t] = (out[t] ?? 0) + 1;
       }
       return out;
-    });
+    }, queuedTitles);
     const over = Object.entries(counts).filter(([, n]) => n > 2);
     if (over.length) { bad.push(`${s.id}: ${JSON.stringify(over)}`); await shot(`inv6-${s.id}`); }
   }
   assert.deepEqual(bad, [], bad.join("\n"));
 }));
 
-test("7. The empty sidebar footer takes up no space in every state", { timeout: TEST_MS }, guard("inv7", async () => {
+test("7. The sidebar is absent and its footer takes up no space in every state", { timeout: TEST_MS }, guard("inv7", async () => {
   for (const s of STATES) {
-    await s.go();
-    assert.equal(await page.locator(tid("boring-sidebar-footer")).boundingBox(), null, s.id);
+    const target = await s.go();
+    if (target) assert.equal(await openAgent(), target.agent, s.id);
+    assert.equal(await page.locator(`${tid("boring-sidebar")}, .boring-sidebar`).count(), 0, s.id);
+    assert.equal(await page.getByTestId("boring-sidebar-footer").count(), 0, s.id);
   }
 }));
 
 test("8. A Needs-you reason shows at least 40 characters before truncating", { timeout: TEST_MS }, guard("inv8", async () => {
   await load();
-  const rows = await page.evaluate(() => [...document.querySelectorAll(".boring-needs-reason")].map((e) => {
-    const len = e.textContent.length;
-    const truncated = e.scrollWidth > e.clientWidth;
-    return { text: e.textContent, len, truncated, visibleChars: truncated ? Math.floor((e.clientWidth / e.scrollWidth) * len) : len };
+  await openDecide();
+  const rows = await queue().locator(".boring-needs-reason").evaluateAll(elements => elements.map((e) => {
+    const text = e.textContent;
+    const truncated = e.scrollWidth > e.clientWidth || e.scrollHeight > e.clientHeight;
+    if (!truncated) return { text, truncated, visibleChars: text.length };
+    const range = document.createRange();
+    const bounds = e.getBoundingClientRect();
+    let visibleChars = 0;
+    for (const node of e.childNodes) {
+      if (node.nodeType !== Node.TEXT_NODE) continue;
+      for (let i = 0; i < node.length; i++) {
+        range.setStart(node, i);
+        range.setEnd(node, i + 1);
+        const rect = range.getBoundingClientRect();
+        if (rect.right <= bounds.right && rect.bottom <= bounds.bottom) visibleChars++;
+      }
+    }
+    return { text, truncated, visibleChars };
   }));
   assert.ok(rows.length > 0);
   const bad = rows.filter((r) => r.truncated && r.visibleChars < 40);
   assert.deepEqual(bad, [], `truncated below 40 chars: ${JSON.stringify(bad)}`);
 }));
 
-test("9. The Needs-you count and badges don't change when you open and close an agent (also after the clock passes 66m)", { timeout: TEST_MS }, guard("inv9", async () => {
+test("9. Needs-you counts stay stable when opening and closing each agent, including after 66m", { timeout: TEST_MS }, guard("inv9", async () => {
   await loadClocked();
-  const snap = () => page.evaluate(() => ({
-    count: document.querySelector('[data-testid="boring-needs-you-count"]')?.textContent?.trim() ?? null,
-    badges: [...document.querySelectorAll(".boring-badge")].map((b) => b.textContent?.trim()),
-  }));
-  // Expand "N more" so every Needs-you row (not just the first 5) is opened and closed.
-  const expand = async () => { const more = page.locator('[data-testid="boring-needs-you-more"][aria-expanded="false"]'); if (await more.count()) { await more.first().click(); await sleep(200); } };
+  await openDecide();
+  const snap = async () => ({ count: await queueCount(), badge: await stationCount() });
+  const agents = () => needsOpen().evaluateAll(elements => elements.map(element => element.dataset.testid.replace("boring-needs-open-", "")));
   const pass = async (label) => {
     const before = await snap();
-    await expand();
-    const n = await page.locator('[data-testid^="boring-needs-open-"]').count();
-    assert.ok(n > 0, `${label}: demo should list Needs-you rows`);
-    const bad = [];
-    for (let i = 0; i < n; i++) {
-      await expand();
-      await page.locator('[data-testid^="boring-needs-open-"]').nth(i).click();
-      await sleep(700);
-      await page.locator('[data-testid="boring-project-header-vibesquad"]').click(); // back to the Overview
-      await sleep(700);
-      const after = await snap();
-      // The Needs-you count must not move. Badges are compared by the count only: opening an agent expands its project/lane (collapsed-only
-      // badges legitimately swap) and the Overview shows that project's table, so per-badge equality is not a stable contract (see R4-1 report).
-      if (after.count !== before.count) bad.push(`${label} row ${i}: ${JSON.stringify(before)} -> ${JSON.stringify(after)}`);
+    const expectedAgents = await agents();
+    assert.ok(expectedAgents.length > 0, `${label}: demo should list Needs-you rows`);
+    assert.equal(before.count, expectedAgents.length, label);
+    assert.equal(before.badge, before.count, label);
+    for (const agent of expectedAgents) {
+      await queue().getByTestId(`boring-needs-open-${agent}`).click();
+      assert.equal(await openAgent(), agent, label);
+      assert.equal(await stationCount(), before.badge, `${label}: while ${agent} is open`);
+      await openDecide();
+      assert.equal(await page.getByTestId("boring-agent-header").count(), 0, label);
+      assert.deepEqual(await snap(), before, `${label}: after closing ${agent}`);
     }
-    assert.deepEqual(bad, [], bad.join("\n"));
   };
-  // R4-1: stalled is back in the count; the demo has a quiet agent with no tool (listed) and a quiet agent whose server-reported tool is in
-  // flight while its timeline also shows one (not listed, before or after it is opened): the case that used to flip the count.
-  await expand();
-  const texts = await page.locator('[data-testid^="boring-needs-open-"]').allTextContents();
-  assert.ok(texts.some((t) => t.startsWith("Mechanical - rename sweep")), `the quiet no-tool agent is listed as stalled: ${JSON.stringify(texts)}`);
-  assert.ok(!texts.some((t) => t.startsWith("Art Director")), `the quiet agent with a tool in flight is not listed: ${JSON.stringify(texts)}`);
+  // R4-1: count the quiet agent without a tool, and exclude the quiet agent with a tool in flight.
+  const titles = await queue().locator(".boring-needs-who").allTextContents();
+  assert.ok(titles.some(title => title.startsWith("Mechanical - rename sweep")), JSON.stringify(titles));
+  assert.ok(!titles.some(title => title.startsWith("Art Director")), JSON.stringify(titles));
   await pass("t0");
-  // R5-3: every demo agent carries openToolSince, so the count stays put at +66m too (no per-tab timeline hint).
   await page.clock.fastForward(66 * 60_000);
   await sleep(600);
   await pass("+66m");
@@ -393,8 +444,9 @@ test("9. The Needs-you count and badges don't change when you open and close an 
 
 test("10. (R6-2) Ctrl+J opens Needs-you row 0, the same list the count renders", { timeout: TEST_MS }, guard("inv10", async () => {
   await load();
-  const row0 = await page.locator(tid("boring-needs-you-item")).first().locator('[data-testid^="boring-needs-open-"]').getAttribute("data-testid");
+  await openDecide();
+  const { agent } = await pickQueueTarget(0);
+  await openHome();
   await page.keyboard.press("Control+J");
-  await sleep(900);
-  assert.equal(await openAgent(), row0.replace("boring-needs-open-", ""), "Ctrl+J target must be Needs-you row 0");
+  assert.equal(await openAgent(), agent, "Ctrl+J target must be Needs-you row 0");
 }));

@@ -1,4 +1,4 @@
-// @bug idea-1206 A2: the sidebar Needs you list caps at ~4 cards and scrolls inside; Projects keeps its space.
+// Home Shell H4: the Decide page scrolls as one surface.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
@@ -27,7 +27,7 @@ async function serveStaticDist() {
 }
 
 for (const theme of ["dark", "light"]) for (const [w, h] of [[1440, 720], [1920, 900]]) {
-  test(`needs-you list scrolls internally with 10 cards (${theme} ${w}x${h})`, { skip, timeout: TEST_MS }, async (t) => {
+  test(`the Decide page scrolls past the full Needs-you list (${theme} ${w}x${h})`, { skip, timeout: TEST_MS }, async (t) => {
     await withBrowserSession(
       {
         signal: t.signal,
@@ -43,48 +43,29 @@ for (const theme of ["dark", "light"]) for (const [w, h] of [[1440, 720], [1920,
           contextOptions: { viewport: { width: w, height: h }, colorScheme: theme },
           initScript: `try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`,
           routes: false,
-          url: `${baseUrl}/?demo=`,
+          url: `${baseUrl}/?demo=1&riff=1&crowd=1&view=decisions`,
           defaultTimeout: STEP_MS,
         });
         try {
-          await step(`${label}: pad list to 10 cards and measure scroll box`, async () => {
+          await step(`${label}: verify the full Needs-you list fits without nested scrolling`, async () => {
             await page.waitForSelector(".boring-needs-rows .boring-needs-item", { timeout: 20000 });
-            // Pad the real list to 10 cards by cloning its first card (layout test, not a data test).
-            await page.evaluate(() => {
-              const ul = document.querySelector(".boring-needs-rows");
-              const first = ul.querySelector(".boring-needs-item");
-              while (ul.querySelectorAll(".boring-needs-item").length < 10) ul.appendChild(first.cloneNode(true));
-            });
             const m = await page.evaluate(() => {
               const ul = document.querySelector(".boring-needs-rows");
               const items = [...ul.querySelectorAll(".boring-needs-item")];
-              const cardH = Math.max(...items.map((i) => i.getBoundingClientRect().height));
-              const head = document.querySelector('[data-testid="boring-projects-head"]').getBoundingClientRect();
-              const tree = document.querySelector('[data-testid="boring-project-tree"]');
-              const tr = tree.getBoundingClientRect();
-              const side = document.querySelector('[data-testid="boring-sidebar"]').getBoundingClientRect();
-              return { sh: ul.scrollHeight, ch: ul.clientHeight, sw: ul.scrollWidth, cw: ul.clientWidth, cardH, n: items.length, headTop: head.top, headH: head.height, treeH: tr.height, sideBottom: side.bottom };
+              return { sh: ul.scrollHeight, ch: ul.clientHeight, sw: ul.scrollWidth, cw: ul.clientWidth, n: items.length, overflow: getComputedStyle(ul).overflowY };
             });
             console.log(`${theme} ${w}x${h}`, JSON.stringify(m));
-            assert.ok(m.sh > m.ch, "list scrolls internally");
-            assert.ok(m.ch <= m.cardH * 4.5, `list height ${m.ch} holds near 4 cards (card ${m.cardH})`);
-            assert.ok(m.ch < m.sh * 0.8, "well below 10 cards");
+            assert.equal(m.overflow, "visible");
+            assert.ok(m.sh <= m.ch + 1, "all rows fit in the list");
             assert.ok(m.sw <= m.cw + 1, "no horizontal clip/scroll");
-            assert.ok(m.headTop < m.sideBottom - 20, "Projects header stays on-screen");
-            assert.ok(m.treeH > 40 || m.headTop + m.headH < m.sideBottom, "Projects section not squished");
+            assert.ok(m.n >= 10, "fixture uses actual queue rows");
+            const summary = page.getByTestId("boring-decision-summary");
+            await summary.scrollIntoViewIfNeeded();
+            const bounds = await summary.boundingBox();
+            assert.ok(bounds.y >= 0 && bounds.y + bounds.height <= h, "decision summary is reachable by page scrolling");
           });
 
-          await step(`${label}: verify row menu on last visible card sits inside scroll box`, async () => {
-            // The row menu on the last visible card must sit fully inside the scroll box (never clipped).
-            const mb = await page.evaluate(() => {
-              const ul = document.querySelector(".boring-needs-rows");
-              const items = [...ul.querySelectorAll(".boring-needs-item")];
-              const lr = ul.getBoundingClientRect();
-              const last = items.find((i) => i.getBoundingClientRect().bottom > lr.bottom - 1) ?? items[items.length - 1];
-              ul.scrollTop = ul.scrollHeight;
-              return { ok: !!last };
-            });
-            assert.ok(mb.ok);
+          await step(`${label}: verify the last row menu stays visible`, async () => {
             const more = page.locator(".boring-needs-rows .boring-needs-item .boring-needs-more").last();
             await more.scrollIntoViewIfNeeded();
             await more.focus();

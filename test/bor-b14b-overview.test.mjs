@@ -44,14 +44,14 @@ stub("useNowTick.mjs", "export const useNowTick = () => Date.now();");
 stub("boringBusts.mjs", `export const bustUrl = (r, theme) => "/ui/busts/" + r + (theme === "light" ? "-light" : "") + ".png";`);
 stub("demo.mjs", "export const demoLog = () => [];");
 stub("demoFlag.mjs", "export const DEMO = false;");
-stub("attentionItemsBoring.mjs", `export const stalledCount = (members) => members.filter((m) => m.stalled).length; export const isInNeedsYou = (m) => Boolean(m.stalled) || Boolean(m.attention && m.attention.tone !== "finished"); export const glyphStatusOf = (a) => a.glyph ?? a.status;`);
+stub("attentionItemsBoring.mjs", `export const isCountedAttention = item => item.kind !== "finished"; export const attentionItems = members => members.filter(isInNeedsYou).map(member => ({ id: member.agent.id, kind: "label" })); export const countedItems = items => items.filter(isCountedAttention); export const stalledCount = (members) => members.filter((m) => m.stalled).length; export const isInNeedsYou = (m) => Boolean(m.stalled) || Boolean(m.attention && m.attention.tone !== "finished"); export const glyphStatusOf = (a) => a.glyph ?? a.status;`);
 stub("IdeaInbox.mjs", `export function IdeaInbox() { return null; } export const refreshInboxCards = () => { globalThis.__refreshInbox?.(); return Promise.resolve([]); }; export const useInboxCards = () => globalThis.__inboxCards ?? []; export const useFocusedInboxCard = () => globalThis.__focusedInboxCard ?? null;`);
 for (const n of ["AgentDrawer", "BoringContextPanel", "UsageDashboard", "TeamFeed"]) stub(`${n}.mjs`, `export function ${n}() { return null; }` + (n === "TeamFeed" ? " export const fetchLog = () => Promise.resolve([]);" : ""));
 stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; }`);
 stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
 stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
 stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
-stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionCount = () => 0; export const useDecisionRefreshError = () => false;`);
+stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionRefresh = () => {}; export const useDecisionScope = (views) => ({ visibleItems: [], portfolioItems: [], visibleIds: new Set(views.map(v => v.team.id.toLowerCase())) }); export const useDecisionRefreshError = () => false;`);
 stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; }`);
 stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => Object.assign(["lane", v.team.id, p.lane.id, Boolean(o && o.onRemove), o && o.displayName], { onRemove: o && o.onRemove }); export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; export const parseUrlState = (search) => { const p = new URLSearchParams(search); return { team: p.get("team") || null, agent: p.get("agent") || null }; };`);
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
@@ -114,7 +114,11 @@ const lanePin = (id, over = {}) => ({ lane: { id, name: `Lane ${id}`, code: id =
 const zone = (member) => ({ agentId: member?.agent.id ?? null, member, agent: member?.agent });
 const squad = (over = {}) => ({
   team: { id: "vs", name: "VibeSquad" },
-  members: [],
+  members: [
+    { ...mem("ov", "running", ago(120), { tone: "ask" }), laneId: "hub" },
+    { ...mem("ade-ld", "running", ago(1), { tone: "permission" }), laneId: "ade" },
+    { ...mem("bug-bs", "idle", ago(5), { tone: "ask" }), laneId: "bug" },
+  ],
   pins: [lanePin("ade", { lead: mem("ade-ld", "running", ago(1)), needsYou: 2 }), lanePin("per"), lanePin("hub", { lane: { id: "hub", name: "RiffBot", hub: true } })],
   zones: { hub: { lane: { id: "hub" } }, riffbot: zone(mem("rb")), overlord: zone(mem("ov", "running", ago(120), { tone: "ask" })) },
   bugs: { pin: lanePin("bug", { brainstorm: mem("bug-bs") }), leadRunning: true, needsYou: 1 },

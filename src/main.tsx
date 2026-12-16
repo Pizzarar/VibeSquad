@@ -173,11 +173,11 @@ function RemoteRoot() {
 }
 
 // UX R1 #1: the pill never floats over app controls. It lives IN the app's own chrome, in the first slot that is on
-// screen: the boring sidebar footer (next to Settings), the classic sidebar footer row, or the phone top bar (before
+// screen: the Normal station bar, the classic sidebar footer row, or the phone top bar (before
 // the More button). One container node is moved between slots, so the React portal inside it stays mounted. Only
 // while no slot exists yet (the app is still loading) does it float at the bottom-left, over nothing interactive.
 const RELAY_PILL_SLOTS: ReadonlyArray<{ sel: string; place: "top" | "bottom"; before?: string }> = [
-  { sel: '[data-testid="boring-sidebar-footer"]', place: "bottom" },
+  { sel: '[data-testid="boring-station-relay"]', place: "top" },
   { sel: ".sidebar-footer-row", place: "bottom" },
   { sel: ".phone-bar", place: "top", before: ".phone-more" },
 ];

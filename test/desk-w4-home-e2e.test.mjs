@@ -26,7 +26,7 @@ const decisions = [{ id: "ask-studio", squad: "studio", squadName: "Studio", lan
   ask: "Approve the checkpoint layout?", structured: true, kind: "answer", ts: now, source: "log" }];
 
 for (const theme of ["dark", "light"]) {
-  test(`Home opens by default and connects Projects, Decide, Try, Discovery and Watch in ${theme}`, { timeout: 120_000 }, async t => {
+  test(`Home opens by default and connects Projects, Decide, Try and Discovery in ${theme}`, { timeout: 120_000 }, async t => {
     const { chromium } = resolvePlaywright({ npx: false });
     const screenshotDir = join(homedir(), ".cache", "vs-test-tmp", "desk-w4-home");
     mkdirSync(screenshotDir, { recursive: true });
@@ -69,9 +69,9 @@ for (const theme of ["dark", "light"]) {
       const home = page.getByTestId("boring-home-view");
       const desk = page.getByTestId("boring-decisions-view");
       await home.waitFor();
-      await page.getByTestId("boring-sidebar").waitFor();
+      assert.equal(await page.getByTestId("boring-sidebar").count(), 0);
       await page.waitForURL("**/?view=home");
-      assert.deepEqual(await home.getByRole("heading", { level: 2 }).allTextContents(), ["Decide", "Try", "Watch", "Projects"]);
+      assert.deepEqual(await home.getByRole("heading", { level: 2 }).allTextContents(), ["Decide", "Try", "Projects"]);
       const loadError = home.getByRole("alert");
       await loadError.waitFor();
       assert.ok((await loadError.boundingBox()).y < (await home.getByRole("heading", { name: "Decide" }).boundingBox()).y);
@@ -97,7 +97,9 @@ for (const theme of ["dark", "light"]) {
       await desk.getByText("Approve the checkpoint layout?", { exact: true }).waitFor();
       await page.goBack();
       await tryColumn.getByRole("link", { name: "Controller preview" }).waitFor();
-      await home.getByRole("region", { name: "Watch" }).getByRole("button", { name: "Garden Held" }).click();
+      await home.getByTestId("home-project-garden").waitFor({ state: "hidden" });
+      await home.getByRole("region", { name: "Backlog" }).locator("summary").click();
+      await home.getByTestId("home-project-garden").getByRole("button", { name: "Garden", exact: true }).click();
       await page.waitForURL("**/?team=garden");
       await page.getByTestId("boring-project-view").waitFor();
 
@@ -125,13 +127,17 @@ for (const theme of ["dark", "light"]) {
       await page.waitForURL("**/?team=studio&lane=design");
       await page.goBack();
       const garden = backlog.getByTestId("home-project-garden");
-      await garden.waitFor({ state: "hidden" });
-      await backlog.locator("summary").click();
+      await garden.waitFor({ state: "visible" });
+      assert.equal(await backlog.locator("details").getAttribute("open"), "", "Home remembers opening Backlog across navigation and reload");
       await garden.getByText("Held", { exact: true }).waitFor();
       await garden.getByRole("button", { name: "Desk Ready to start" }).waitFor();
       await studio.getByRole("button", { name: "Sleep Studio" }).click();
       await backlog.getByTestId("home-project-studio").waitFor();
       await studio.getByRole("button", { name: "Wake Studio" }).click();
+      await backlog.getByTestId("home-project-studio").waitFor({ state: "detached" });
+      await studio.getByRole("button", { name: "Studio actions" }).click();
+      await page.getByRole("menuitem", { name: "Back to Backlog" }).click();
+      await backlog.getByTestId("home-project-studio").getByRole("button", { name: "Wake Studio" }).click();
       await backlog.getByTestId("home-project-studio").waitFor({ state: "detached" });
       await studio.getByRole("button", { name: "Studio", exact: true }).click();
       await page.waitForURL("**/?team=studio");
@@ -172,7 +178,8 @@ for (const theme of ["dark", "light"]) {
       await mainLane.waitFor();
       const attention = vibe.getByRole("button", { name: /need you in VibeSquad/ });
       await attention.click();
-      await page.waitForURL(url => url.searchParams.get("agent")?.startsWith("demo-"));
+      await page.waitForURL(url => url.searchParams.get("view") === "decisions");
+      await desk.getByTestId("boring-needs-you-item").first().waitFor();
       await page.goBack();
       await deskLane.click();
       await page.waitForURL(url => url.searchParams.get("agent")?.startsWith("demo-"));

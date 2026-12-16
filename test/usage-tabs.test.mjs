@@ -99,7 +99,7 @@ const selTab = (page) => page.locator('[data-testid="usage-tabs"] [role=tab][ari
 const usageParam = (page) => page.evaluate(() => new URLSearchParams(location.search).get("usageTab"));
 async function openDesktopUsage(page, url = `${baseUrl}/?demo=&team=vibesquad`) {
   await page.goto(url, { waitUntil: "domcontentloaded" });
-  await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+  await page.waitForSelector(".boring-station-bar", { timeout: 20000 });
   await page.getByRole("button", { name: "Usage & workflows" }).first().click();
   await page.waitForSelector('[data-testid="usage-tabs"]', { timeout: 10000 });
 }
@@ -171,9 +171,10 @@ test("usa-82 e2e (desktop): tab clicks never add history entries or dead Back pr
   const { context, page } = await newPage();
   try {
     await page.goto(`${baseUrl}/?demo=&team=vibesquad`, { waitUntil: "domcontentloaded" });
-    await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+    await page.waitForSelector(".boring-station-bar", { timeout: 20000 });
     await page.waitForTimeout(900);
-    await page.locator(".boring-sidebar .boring-project-row", { hasText: "Main Game Project" }).first().click(); // a real entry to come back to
+    await page.getByRole("button", { name: "Projects", exact: true }).click();
+    await page.locator("#station-projects-list").getByRole("button", { name: "Main Game Project", exact: true }).click(); // a real entry to come back to
     await page.waitForTimeout(700);
     await page.getByRole("button", { name: "Usage & workflows" }).first().click();
     await page.waitForSelector('[data-testid="usage-tabs"]', { timeout: 10000 });

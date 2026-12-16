@@ -69,7 +69,7 @@ async function open(q = "team=vibesquad", { storybook = false } = {}) {
   const errs = [];
   page.on("pageerror", (e) => errs.push(String(e)));
   await page.goto(`${baseUrl}/?demo=${q ? `&${q}` : ""}`, { waitUntil: "domcontentloaded" });
-  await page.waitForSelector(".boring-sidebar, .sb-root, [data-testid='storybook-view']", { timeout: 20000 });
+  await page.waitForSelector(".boring-station-bar, .sb-root, [data-testid='storybook-view']", { timeout: 20000 });
   await page.waitForTimeout(900);
   return { context, page, errs };
 }
@@ -79,31 +79,37 @@ const snap = (page) => page.evaluate(() => {
   const ov = document.querySelector('[data-testid="boring-project-view"]');
   const tab = ov ? ["overview", "inbox", "feed"].find((t) => document.querySelector(`[data-testid="boring-tab-${t}"]`)?.classList.contains("on")) ?? null : null;
   const crumb = [...document.querySelectorAll('[data-testid="boring-breadcrumb"] [data-testid^="boring-crumb-"]')].map((e) => e.textContent.trim()).join(" › ");
-  const sidebar = !!document.querySelector(".boring-sidebar");
+  const station = !!document.querySelector(".boring-station-bar");
   return {
     url: location.search, hlen: history.length, h: window.__h.splice(0),
-    screen: !sidebar ? "storybook" : card ? `card:${(card.querySelector('[data-testid="boring-empty-cta"]')?.textContent ?? "").trim()}` : ov ? `overview:${tab}` : document.querySelector(".boring-timeline, .timeline") ? "chat" : "?",
+    screen: !station ? "storybook" : card ? `card:${(card.querySelector('[data-testid="boring-empty-cta"]')?.textContent ?? "").trim()}` : ov ? `overview:${tab}` : document.querySelector(".boring-timeline, .timeline") ? "chat" : "?",
     crumb,
   };
 });
 const sortedQ = (u) => [...new URLSearchParams(u)].map((kv) => kv.join("=")).sort().join("&");
 const writes = (s) => s.h.filter((k) => /^(pushState|replaceState)/.test(k));
 const pushes = (s) => s.h.filter((k) => k.startsWith("pushState")).length;
-const projectRow = (page, name) => page.locator(".boring-sidebar .boring-project-row", { hasText: name }).first().click();
-const needsRow = (page, name) => page.locator(".boring-sidebar .boring-needs-open", { hasText: name }).first().click();
+const projectRow = async (page, name) => {
+  await page.getByRole("button", { name: "Projects", exact: true }).click();
+  await page.getByRole("group", { name: "Projects", exact: true }).getByRole("button", { name, exact: true }).click();
+};
+const audit = async (page) => {
+  await page.keyboard.press("Control+k");
+  await page.getByTestId("command-palette-input").fill("Audit - token scout");
+  await page.getByTestId("command-palette-item").filter({ has: page.getByText("Audit - token scout", { exact: true }) }).click();
+};
 
-// A trail of every entry kind, one push each: [0] VibeSquad Overview (load), [1] Audit chat, [2] Main Game Overview, [3] its Standup tab,
-// [4] its empty Overlord card (?slot=), [5] VibeSquad Overview (row), [6] its Idea Inbox tab, [7] the Audit chat again.
+// One push per step, covering Overview, chat, empty card, and both project sub-tabs.
 const TRAIL = [
-  (p) => needsRow(p, "Audit - token scout"),
+  audit,
   (p) => projectRow(p, "Main Game Project"),
-  (p) => p.locator('[data-testid="boring-tab-feed"]').click(),
-  (p) => p.locator('.boring-sidebar [data-testid="boring-core-overlord-efi"], .boring-sidebar [data-testid="boring-core-overlord"]').first().click(),
+  (p) => p.getByTestId("boring-project-core-overlord").click(),
   (p) => projectRow(p, "VibeSquad"),
-  (p) => p.locator('[data-testid="boring-tab-inbox"]').click(),
-  (p) => needsRow(p, "Audit - token scout"),
+  (p) => p.getByTestId("boring-tab-feed").click(),
+  (p) => p.getByTestId("boring-tab-inbox").click(),
+  audit,
 ];
-const WANT_TRAIL = ["?demo=&team=vibesquad", "?demo=&team=vibesquad&agent=demo-aud", "?demo=&team=efi", "?demo=&team=efi&tab=standup", "?demo=&team=efi&slot=overlord", "?demo=&team=vibesquad", "?demo=&team=vibesquad&tab=inbox", "?demo=&team=vibesquad&agent=demo-aud"];
+const WANT_TRAIL = ["?demo=&team=vibesquad", "?demo=&team=vibesquad&agent=demo-aud", "?demo=&team=efi", "?demo=&team=efi&slot=overlord", "?demo=&team=vibesquad", "?demo=&team=vibesquad&tab=standup", "?demo=&team=vibesquad&tab=inbox", "?demo=&team=vibesquad&agent=demo-aud"];
 async function buildTrail(page) {
   const trail = [await snap(page)];
   for (const act of TRAIL) { await act(page); await page.waitForTimeout(650); trail.push(await snap(page)); }
@@ -140,7 +146,7 @@ test(`U2 e2e (idea-983): goBack() ×2 / goForward() ×2 with no gap land on the 
       assert.deepEqual(errs, [], "no page errors");
       pass++;
     } catch (e) {
-      fails.push(String(e.message).split("\n")[0]);
+      fails.push(String(e.message));
     } finally {
       await closeCtx(context);
     }
@@ -156,7 +162,7 @@ for (const kind of ["pushed", "cold"]) {
   test(`U2 e2e (idea-971): Back into a stale ?sb= entry (${kind}) reopens Storybook; URL = screen; Esc and Back stay live`, T, async (t) => {
     if (unavailable) return t.skip(unavailable);
     const { context, page, errs } = await open("team=vibesquad", { storybook: true });
-    await needsRow(page, "Audit - token scout"); await page.waitForTimeout(800);
+    await audit(page); await page.waitForTimeout(800);
     const chat = await snap(page);
     assert.equal(chat.url, "?demo=&team=vibesquad&agent=demo-aud");
     const sbUrl = `${chat.url}&sb=vibesquad`;
@@ -180,7 +186,7 @@ for (const kind of ["pushed", "cold"]) {
     assert.deepEqual({ q: sortedQ(sb2.url), screen: sb2.screen }, { q: sortedQ(sbUrl), screen: "storybook" }, `Forward into it reopens Storybook :: ${sb2.h.join(" | ")}`);
     // Esc closes it onto a screen that is not Storybook, URL and screen agree, and the next Back is live (the screen changes).
     await page.keyboard.press("Escape");
-    await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+    await page.waitForSelector(".boring-station-bar", { timeout: 20000 });
     await page.waitForTimeout(900);
     const esc = await snap(page);
     assert.equal(pushes(esc), 0, `Esc never pushes :: ${esc.h.join(" | ")}`);
@@ -296,7 +302,7 @@ test("U2 e2e (landedGen safety): after a no-route pop, a Storybook pop (BoringAp
     const sb = await snap(page);
     assert.equal(sb.screen, "storybook", `(b) Back into ?sb= shows Storybook :: ${sb.h.join(" | ")}`);
     if (leave === "Esc") await page.keyboard.press("Escape"); else await page.goBack();
-    await page.waitForSelector(".boring-sidebar", { timeout: 20000 }); await page.waitForTimeout(1000);
+    await page.waitForSelector(".boring-station-bar", { timeout: 20000 }); await page.waitForTimeout(1000);
     const out = await snap(page);
     assert.deepEqual({ url: out.url, screen: out.screen }, { url: "?demo=&team=vibesquad", screen: "overview:overview" }, `(b) ${leave} out of Storybook :: ${out.h.join(" | ")}`);
     await clickPushesOnce(page, `(b) after ${leave}`, "Main Game Project", "?demo=&team=efi");

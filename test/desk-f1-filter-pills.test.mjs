@@ -205,8 +205,12 @@ test("F1 source contracts: BoringAde passes allViews+folders, CSS scoped to .bor
   const ade = readSrc("BoringAde.tsx");
   const dd = readSrc("BoringDecisionDesk.tsx");
   const css = readSrc("boring.css");
-  assert.match(ade, /useDecisionCount\(allViews, folders\)/);
-  assert.match(ade, /<BoringDecisionDesk views=\{allViews\} folders=\{folders\}/);
+  assert.match(ade, /useDecisionScope\(allViews, folders, shownDecisionProject\)/);
+  assert.match(ade, /const decideCount = pendingAttention\.length \+ decisionScope\.portfolioItems\.length/);
+  assert.match(ade, /attentionCount=\{decideCount\}/);
+  assert.match(ade, /const awakeViews = filterAwakeViews\(allViews, folders\);/);
+  assert.match(ade, /attention={<BoringInbox views=\{awakeViews\} rows=\{shownDecisionProject \? withoutDecisionAskers\(decisionScope\.visibleItems\) : portfolioAttention\}/);
+  assert.match(ade, /<BoringDecisionDesk views=\{allViews\} scope=\{decisionScope\}/);
   assert.match(dd, /export const DECISION_LEANS_OPT_IN = true;/);
   assert.match(dd, /data-testid="boring-decision-pills"/);
   assert.match(dd, /data-testid="boring-decision-preset-active"/);
@@ -220,7 +224,9 @@ test("F1 source contracts: BoringAde passes allViews+folders, CSS scoped to .bor
 
   const f1Start = css.indexOf("/* @desk F1 (PLAN_DESK_DD_FILTER)");
   assert.ok(f1Start > 0, "F1 CSS block present");
-  const f1Css = css.slice(f1Start);
+  const f1End = css.indexOf("/* End @desk F1 Decision Desk project filter pills */", f1Start);
+  assert.ok(f1End > f1Start, "F1 CSS block ends before other shell rules");
+  const f1Css = css.slice(f1Start, f1End);
   assert.doesNotMatch(f1Css, /@(media|container)\b/, "no @media/@container in F1 CSS");
   for (const line of f1Css.split("\n").filter((l) => /\{/.test(l))) {
     assert.match(line, /^html\[data-vibe="boring"\] \.boring-decision-pill/, `scoped to .boring-decision-pill*: ${line}`);

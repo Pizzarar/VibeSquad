@@ -180,7 +180,7 @@ for (const cfg of [
       // 1. Explicit Decision Desk route + sidebar badge + URL agreement
       assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions", "explicit Decision Desk route keeps ?view=decisions");
       assert.deepEqual(await page.evaluate(() => window.__urls.filter((u) => new URLSearchParams(u).get("team"))), [], "m3: landing never writes ?team= before the Desk");
-      assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 12");
+      assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${12 + await page.getByTestId("boring-needs-you-item").count()}`);
       assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "12 open · 9 here · 3 off-screen");
 
       // 2. Live status strip: every lane line visible without leaving the page
@@ -239,14 +239,15 @@ for (const cfg of [
             ["ny-00000000000000000003", "reply", "45000"],
           ],
         );
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 9");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${9 + await page.getByTestId("boring-needs-you-item").count()}`);
         assert.equal(await page.locator('[data-testid="boring-decision-summary"]').textContent(), "9 open · 6 here · 3 off-screen");
         const stripText = await page.locator('[data-testid="boring-decision-strip"]').textContent();
         assert.match(stripText, /Answered: alt:0/, "status strip updated with latest lane event");
 
         // 4. Back/Forward/reload with ?view=decisions
         await page.evaluate(() => window.__h.splice(0));
-        await page.locator('.boring-sidebar .boring-project-row', { hasText: "VibeSquad" }).first().click();
+        await page.getByRole("button", { name: "Projects", exact: true }).click();
+        await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
         await page.waitForSelector('[data-testid="boring-project-view"]', { timeout: 5000 });
         await page.waitForTimeout(300);
         assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("team")), "vibesquad");
@@ -275,7 +276,7 @@ for (const cfg of [
         await page.waitForSelector('[data-testid="boring-decision-desk"]', { timeout: 20000 });
         await page.waitForTimeout(500);
         assert.equal(await page.evaluate(() => new URLSearchParams(location.search).get("view")), "decisions");
-        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), "· 9");
+        assert.equal(await page.locator('[data-testid="boring-decisions-nav-count"]').textContent(), `· ${9 + await page.getByTestId("boring-needs-you-item").count()}`);
       }
 
       assert.deepEqual(errs, [], `zero pageerrors: ${errs.join("; ")}`);

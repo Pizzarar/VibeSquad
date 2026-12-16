@@ -15,7 +15,6 @@ import {
   applyActivePreset,
   applyAllPreset,
   buildDecisionPills,
-  countVisibleDecisions,
   decisionFilterPresetState,
   filterDecisionItems,
   formatHiddenStagedLabel,
@@ -760,17 +759,41 @@ export function useDecisionRefreshError(): boolean {
   return useSyncExternalStore(subscribeStore, () => Boolean(storeState.error), () => false);
 }
 
-/** Station hook: subscribes to the filtered open decision count and keeps it fresh in the background. */
-export function useDecisionCount(views: readonly TeamView[] = [], folders: readonly FolderDef[] = []): number {
-  const s = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
-  const overrides = useSyncExternalStore(subscribeFilterOverrides, getFilterOverrides, () => EMPTY_OVERRIDES);
+export function useDecisionScope(views: TeamView[], folders: FolderDef[], initialProject: string | null) {
+  const items = useOpenDecisions();
+  const savedOverrides = useSyncExternalStore(subscribeFilterOverrides, getFilterOverrides, () => EMPTY_OVERRIDES);
+  const [session, setSession] = useState<{ project: string | null; overrides: DecisionFilterOverrides } | null>(null);
+  useEffect(() => { setSession(null); }, [initialProject]);
+
+  const overrides = useMemo(() => {
+    if (!initialProject) return savedOverrides;
+    if (session?.project === initialProject) return session.overrides;
+    const project = initialProject.toLowerCase();
+    const ids = [...views.map(view => view.team.id), ...items.map(item => item.squad)];
+    return Object.fromEntries(ids.map(id => [id.toLowerCase(), id.toLowerCase() === project]));
+  }, [initialProject, savedOverrides, session, views, items]);
+
+  const updateOverrides = (next: DecisionFilterOverrides) => {
+    if (initialProject) setSession({ project: initialProject, overrides: next });
+    else setFilterOverrides(next);
+  };
+  const savedPills = useMemo(() => buildDecisionPills(views, folders, items, savedOverrides), [views, folders, items, savedOverrides]);
+  const pills = useMemo(() => initialProject ? buildDecisionPills(views, folders, items, overrides) : savedPills,
+    [views, folders, items, overrides, initialProject, savedPills]);
+  const visibleIds = useMemo(() => visibleSquadIds(pills.all), [pills.all]);
+  const portfolioItems = useMemo(() => filterDecisionItems(items, visibleSquadIds(savedPills.all)), [items, savedPills]);
+  const visibleItems = useMemo(() => initialProject ? filterDecisionItems(items, visibleIds) : portfolioItems,
+    [items, visibleIds, initialProject, portfolioItems]);
+  return { overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems };
+}
+
+export function useDecisionRefresh(): void {
   useEffect(() => {
     void refreshDecisions();
     if (typeof window === "undefined") return;
     const h = window.setInterval(() => void refreshDecisions(), 15_000);
     return () => window.clearInterval(h);
   }, []);
-  return useMemo(() => countVisibleDecisions(views, folders, s.items, overrides), [views, folders, s.items, overrides]);
 }
 
 /** Server cap per answer request (mirrors DECISIONS_MAX_BATCH in server/decisions.mjs; a test pins them equal). */
@@ -882,31 +905,23 @@ type PendingSend = {
 
 export function BoringDecisionDesk({
   views,
-  folders = [],
   now,
   onOpenAgent,
   onOpenProject,
   undoMs = DECISION_UNDO_MS,
-  initialProject,
+  scope,
+  attention,
 }: {
   views: TeamView[];
-  folders?: FolderDef[];
   now: number;
   onOpenAgent?: (view: TeamView, agentId: string) => void;
   onOpenProject?: (teamId: string) => void;
   undoMs?: number;
-  initialProject?: string | null;
+  scope: ReturnType<typeof useDecisionScope>;
+  attention?: React.ReactNode;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
-  const savedOverrides = useSyncExternalStore(subscribeFilterOverrides, getFilterOverrides, () => EMPTY_OVERRIDES);
-  const [sessionOverrides, setSessionOverrides] = useState<DecisionFilterOverrides | null>(null);
-  const overrides = useMemo(() => {
-    if (!initialProject) return savedOverrides;
-    if (sessionOverrides) return sessionOverrides;
-    const project = initialProject.toLowerCase();
-    const ids = [...views.map(view => view.team.id), ...store.items.map(item => item.squad)];
-    return Object.fromEntries(ids.map(id => [id.toLowerCase(), id.toLowerCase() === project]));
-  }, [initialProject, savedOverrides, sessionOverrides, views, store.items]);
+  const { overrides, updateOverrides, pills, visibleIds, visibleItems } = scope;
   const [deferredOpen, setDeferredOpen] = useState(false);
   const [staged, setStaged] = useState<Record<string, StagedChoice>>({});
   const [note, setNote] = useState("");
@@ -972,15 +987,7 @@ export function BoringDecisionDesk({
     if (flashTimerRef.current) clearTimeout(flashTimerRef.current);
   }, []);
 
-  const updateOverrides = (next: DecisionFilterOverrides) => {
-    if (initialProject) setSessionOverrides(next);
-    else setFilterOverrides(next);
-  };
-
-  const pills = useMemo(() => buildDecisionPills(views, folders, store.items, overrides), [views, folders, store.items, overrides]);
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
-  const visibleIds = useMemo(() => visibleSquadIds(pills.all), [pills.all]);
-  const visibleItems = useMemo(() => filterDecisionItems(store.items, visibleIds), [store.items, visibleIds]);
   const visibleViews = useMemo(() => views.filter((v) => visibleIds.has(v.team.id.toLowerCase())), [views, visibleIds]);
 
   const statusGroups = useMemo(() => buildStatusStrip(visibleViews, logsByTeam, now, visibleItems), [visibleViews, logsByTeam, now, visibleItems]);
@@ -1395,6 +1402,7 @@ export function BoringDecisionDesk({
 
   return (
     <div className={`boring-decision-desk${wide ? " is-wide" : ""}`} data-testid="boring-decision-desk">
+      {attention}
       <header className="boring-decision-head">
         <span className="boring-decision-sub" title="Open decisions = shown in the feed here + off-screen items below">
           <span data-testid="boring-decision-summary">

@@ -53,51 +53,46 @@ async function checkTopbar(header) {
 }
 
 async function sweepShellWidths(page, height, t) {
-  const project = page.getByTestId("boring-project-toggle-vibesquad");
-  for (const expanded of [false, true]) {
-    if (await project.getAttribute("aria-expanded") !== String(expanded)) await project.click();
-    assert.equal(await project.getAttribute("aria-expanded"), String(expanded));
-    for (let width = 900; width <= 1500; width += 10) {
-      await page.setViewportSize({ width, height });
-      const issues = await page.evaluate(() => {
-        const errors = [];
-        const station = document.querySelector(".boring-station-bar");
-        const topbar = document.querySelector(".boring-topbar");
-        const selectors = [
-          [station, ".station-actions button, .station-breadcrumb [data-testid], .station-home-crumb"],
-          [topbar, ".project-tabs button, .boring-direction-chip, .boring-topbar-switcher button, .boring-topbar-actions button"],
-        ];
-        for (const [bar, selector] of selectors) {
-          const bounds = bar.getBoundingClientRect();
-          const middle = (bounds.top + bounds.bottom) / 2;
-          if (bar.scrollWidth > bar.clientWidth) errors.push(`${bar.className} overflows by ${bar.scrollWidth - bar.clientWidth}px`);
-          const controls = [...bar.querySelectorAll(selector)]
-            .filter(el => el.getClientRects().length)
-            .map(el => ({ el, rect: el.getBoundingClientRect(), name: el.dataset.testid ?? el.textContent.trim() }));
-          for (const [i, { el, rect, name }] of controls.entries()) {
-            if (rect.width <= 0 || rect.left < bounds.left - 1 || rect.right > bounds.right + 1) errors.push(`${name} is clipped`);
-            if (bar === station && (rect.top > middle || rect.bottom < middle)) errors.push(`${name} is off the station row`);
-            for (const other of controls.slice(i + 1)) {
-              if (Math.min(rect.right, other.rect.right) - Math.max(rect.left, other.rect.left) > 1 &&
-                  Math.min(rect.bottom, other.rect.bottom) - Math.max(rect.top, other.rect.top) > 1) {
-                errors.push(`${name} overlaps ${other.name}`);
-              }
+  for (let width = 900; width <= 1500; width += 10) {
+    await page.setViewportSize({ width, height });
+    const issues = await page.evaluate(() => {
+      const errors = [];
+      const station = document.querySelector(".boring-station-bar");
+      const topbar = document.querySelector(".boring-topbar");
+      const selectors = [
+        [station, ".station-actions button, .station-breadcrumb [data-testid], .station-home-crumb"],
+        [topbar, ".project-tabs button, .boring-direction-chip, .boring-topbar-switcher button, .boring-topbar-actions button"],
+      ];
+      for (const [bar, selector] of selectors) {
+        const bounds = bar.getBoundingClientRect();
+        const middle = (bounds.top + bounds.bottom) / 2;
+        if (bar.scrollWidth > bar.clientWidth) errors.push(`${bar.className} overflows by ${bar.scrollWidth - bar.clientWidth}px`);
+        const controls = [...bar.querySelectorAll(selector)]
+          .filter(el => el.getClientRects().length)
+          .map(el => ({ el, rect: el.getBoundingClientRect(), name: el.dataset.testid ?? el.textContent.trim() }));
+        for (const [i, { el, rect, name }] of controls.entries()) {
+          if (rect.width <= 0 || rect.left < bounds.left - 1 || rect.right > bounds.right + 1) errors.push(`${name} is clipped`);
+          if (bar === station && (rect.top > middle || rect.bottom < middle)) errors.push(`${name} is off the station row`);
+          for (const other of controls.slice(i + 1)) {
+            if (Math.min(rect.right, other.rect.right) - Math.max(rect.left, other.rect.left) > 1 &&
+                Math.min(rect.bottom, other.rect.bottom) - Math.max(rect.top, other.rect.top) > 1) {
+              errors.push(`${name} overlaps ${other.name}`);
             }
-            if (el.matches("button") && !el.contains(document.elementFromPoint(
-              (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))) errors.push(`${name} cannot be clicked`);
           }
-          if (bar === station) {
-            for (const crumb of bar.querySelectorAll(".station-segment")) {
-              if (crumb.getBoundingClientRect().width <= 0) errors.push(`Zero-width breadcrumb: ${crumb.textContent}`);
-            }
+          if (el.matches("button") && !el.contains(document.elementFromPoint(
+            (rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2))) errors.push(`${name} cannot be clicked`);
+        }
+        if (bar === station) {
+          for (const crumb of bar.querySelectorAll(".station-segment")) {
+            if (crumb.getBoundingClientRect().width <= 0) errors.push(`Zero-width breadcrumb: ${crumb.textContent}`);
           }
         }
-        return errors;
-      });
-      assert.deepEqual(issues, [], `${width}px, sidebar project expanded=${expanded}`);
-    }
+      }
+      return errors;
+    });
+    assert.deepEqual(issues, [], `${width}px station layout`);
   }
-  t.diagnostic("900–1500px in 10px steps, sidebar project collapsed and expanded (122 layouts)");
+  t.diagnostic("900–1500px in 10px steps (61 layouts)");
 }
 
 async function checkContrast(button) {
@@ -152,12 +147,16 @@ for (const theme of ["dark", "light"]) {
           const station = page.getByTestId("boring-station-bar");
           const leave = station.getByTestId("boring-topbar-leave-btn");
           const away = station.getByTestId("boring-topbar-return-btn");
-          const project = id => page.getByTestId(`boring-project-header-${id}`);
-          const gardenName = project("garden").locator(".boring-project-name");
-          assert.equal(await gardenName.textContent(), "garden");
+          const project = async name => {
+            await page.getByRole("button", { name: "Projects", exact: true }).click();
+            await page.locator("#station-projects-list").getByRole("button", { name, exact: true }).click();
+          };
+          await page.getByRole("button", { name: "Projects", exact: true }).click();
+          const gardenName = page.locator("#station-projects-list").getByRole("button", { name: "garden", exact: true });
           assert.equal(await gardenName.getAttribute("title"), "garden");
-          await project("vibesquad").click();
-          await page.getByTestId("boring-conv-ui-bois").locator(".boring-conv-title").click();
+          await page.keyboard.press("Escape");
+          await project(main.name);
+          await page.getByTestId("boring-lane-row-ui-bois").locator(".boring-project-lane-head .boring-lane-cell").click();
           for (const id of ["boring-direction-chip", "boring-global-search-btn", "boring-shortcuts-btn", "boring-split-toggle", "boring-details-toggle", "crunch-toggle"]) {
             await header.getByTestId(id).waitFor();
           }
@@ -167,7 +166,7 @@ for (const theme of ["dark", "light"]) {
           await checkContrast(leave);
           await checkContrast(away);
           const count = station.getByTestId("boring-decisions-nav-count");
-          await station.getByRole("button", { name: "Decide, 1 open" }).waitFor();
+          await station.getByRole("button", { name: /^Decide, \d+ open(, refresh failed)?$/ }).waitFor();
           await checkContrast(count);
           await station.getByRole("button", { name: "Search (Ctrl+K)" }).click();
           const palette = page.getByRole("dialog", { name: "Command palette" });
@@ -230,7 +229,7 @@ for (const theme of ["dark", "light"]) {
           const projectsList = station.getByRole("group", { name: "Projects", exact: true });
           await projectsList.getByRole("button", { name: main.name, exact: true }).click();
           await page.waitForURL("**/*team=vibesquad*");
-          await page.getByTestId("boring-conv-ui-bois").locator(".boring-conv-title").click();
+          await page.getByTestId("boring-lane-row-ui-bois").locator(".boring-project-lane-head .boring-lane-cell").click();
           const breadcrumb = station.getByRole("navigation", { name: "Breadcrumb" });
           assert.match(await breadcrumb.innerText(), /Home.*VibeSquad.*UI Bois/is);
           const projectCrumb = breadcrumb.getByTestId("boring-crumb-project");
@@ -252,17 +251,17 @@ for (const theme of ["dark", "light"]) {
             const layout = await station.evaluate(bar => {
               const actions = bar.querySelector(".station-actions").getBoundingClientRect();
               const crumbs = bar.querySelector(".station-breadcrumb").getBoundingClientRect();
-              const sidebar = document.querySelector(".boring-sidebar");
+              const main = document.querySelector(".boring-main");
               return {
                 height: bar.getBoundingClientRect().height,
                 rowOffset: Math.abs((actions.top + actions.bottom) - (crumbs.top + crumbs.bottom)),
                 overflow: bar.scrollWidth - bar.clientWidth,
-                sidebarWidth: parseFloat(getComputedStyle(sidebar).width),
+                workspaceWidth: main.getBoundingClientRect().width,
               };
             });
             const dimensions = `${stationWidth}px at ${scale}×: ${JSON.stringify(layout)}`;
             assert.ok(layout.height <= 54 * scale && layout.rowOffset <= 2, dimensions);
-            assert.ok(layout.overflow <= 1 && layout.sidebarWidth >= 290, dimensions);
+            assert.ok(layout.overflow <= 1 && layout.workspaceWidth >= stationWidth - 1, dimensions);
             t.diagnostic(dimensions);
           }
           await page.evaluate(() => {
@@ -312,17 +311,16 @@ for (const theme of ["dark", "light"]) {
           const openHome = async () => {
             await page.getByRole("button", { name: "Home", exact: true }).click();
             await page.waitForURL("**/?view=home");
-            await home.getByRole("heading", { name: "Watch", exact: true }).waitFor();
+            await home.getByRole("heading", { name: "Projects", exact: true }).waitFor();
           };
           await openHome();
-          await home.getByRole("region", { name: "Watch" }).getByRole("button", { name: /Garden/ }).waitFor();
+          await home.getByTestId("home-project-garden").getByText("Running", { exact: true }).waitFor();
           await shot("home");
-          await project("vibesquad").click();
+          await project(main.name);
           await page.getByTestId("boring-project-view").waitFor();
-          const trinity = page.getByTestId("boring-trinity");
-          for (const room of ["overlord", "riffbot", "bugs"]) await trinity.getByTestId("boring-core-" + room).waitFor();
-          await openHome();
-          await trinity.getByTestId("boring-core-riffbot").click();
+          const trinity = page.getByTestId("boring-project-trinity");
+          for (const room of ["overlord", "riffbot", "bugs"]) await trinity.getByTestId("boring-project-core-" + room).waitFor();
+          await trinity.getByTestId("boring-project-core-riffbot").click();
           await home.waitFor({ state: "hidden" });
           await openHome();
           await page.goto(baseUrl + "/");

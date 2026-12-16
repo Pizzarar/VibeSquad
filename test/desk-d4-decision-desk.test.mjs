@@ -51,7 +51,7 @@ stub("chatContext.mjs", "export const openContextAnswer = () => {};");
 stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined;");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
-stub("attentionItems.mjs", `export const formatAge = (ts, now = Date.now()) => Number.isFinite(ts) ? Math.max(0, Math.round((now - ts) / 60000)) + "m" : ""; export const stalledCount = () => 0; export const isInNeedsYou = () => false; export const glyphStatusOf = (a) => a.status;`);
+stub("attentionItems.mjs", `export const formatAge = (ts, now = Date.now()) => Number.isFinite(ts) ? Math.max(0, Math.round((now - ts) / 60000)) + "m" : ""; export const isCountedAttention = item => item.kind !== "finished"; export const attentionItems = () => []; export const countedItems = items => items.filter(isCountedAttention); export const stalledCount = () => 0; export const isInNeedsYou = () => false; export const glyphStatusOf = (a) => a.status;`);
 stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; export const directionHoldLabel = () => 'Held';");
 writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = (team, lane) => lane.hub === true || (!team.lanes.some((l) => l.hub === true) && lane.id === team.id);\nexport const UNASSIGNED = { id: "_unassigned" };\nexport const saveTeamDirection = () => { throw new Error("Unexpected direction write"); };`);
 writeFileSync(join(dir, "boringLocation.mjs"), transformSync("boringLocation.ts", readFileSync(join(ROOT, "src", "boringLocation.ts"), "utf8"), { lang: "ts" }).code.replace("./teams.ts", "./teams.mjs"));
@@ -71,6 +71,7 @@ writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
   BoringDecisionDesk,
+  useDecisionScope,
   refreshDecisions,
   resetDecisionStoreForTest,
   DECISION_DESK_DEFAULT_LANDING,
@@ -498,7 +499,7 @@ test("F4 shows one oldest answer per project and six deferred answers with ages"
   await refreshDecisions();
   const renderFeed = () => {
     hs.i = 0;
-    return byId(BoringDecisionDesk({ views, now }), "boring-decision-feed");
+    return byId(BoringDecisionDesk({ views, now, scope: useDecisionScope(views, [], null) }), "boring-decision-feed");
   };
   const feed = renderFeed();
   const deferred = byId(feed, "boring-decision-deferred");

@@ -55,7 +55,7 @@ import { ConferenceRoom } from "./ConferenceRoom";
 import { CommandPaletteHost, agentCtxItems, dateBucket, teamCtxItems, openContextMenu, openOverlay, parseUrlState, serializeUrlState, type DateBucket } from "./CommandPalette";
 import { RunnerUsageHeaderChip } from "./RunnerSettingsSection";
 import { MobileBar, useMobileTeamView } from "./MobileBar";
-import { BoringApp, boringAgentLanding } from "./BoringAde";
+import { BORING_OPEN_AGENT_EVENT, BoringApp, boringAgentLanding } from "./BoringAde";
 import { DECISION_DESK_DEFAULT_LANDING, getBoringDecisionView, refreshDecisions, useBoringDecisionView, useOpenDecisions } from "./BoringDecisionDesk";
 import { deskLandingAtLoad, deskLandingGate, urlSyncAgent, urlSyncDecision, urlSyncScreen } from "./urlSync";
 import { BlueprintHost } from "./BlueprintView";
@@ -2087,7 +2087,16 @@ export function App() {
     }),
     [openNewAgent, openSettings, openConference],
   );
-  const onPaletteAgent = useCallback((m: Member) => onAgent(m.team.id, m.agent.id), [onAgent]);
+  const onPaletteAgent = useCallback((m: Member) => {
+    const panes = getPanes();
+    const activeId = panes.split && panes.activePane === "right" ? panes.rightActiveId : panes.leftActiveId;
+    if (vibe === "boring" && m.agent.id === activeId) {
+      // The overview leaves the tab active. An explicit pick must still switch the shell back to chat.
+      const event = new CustomEvent(BORING_OPEN_AGENT_EVENT, { detail: { agentId: activeId }, cancelable: true });
+      if (!window.dispatchEvent(event)) return;
+    }
+    onAgent(m.team.id, m.agent.id);
+  }, [vibe, onAgent]);
   const paneSuccessor = useCallback((id: string, profileName?: string) => setSuccessor({ id, profileName }), []);
 
   // Entering focus with nothing open shows the team's brainstorm or lead (opens it; never spawns).

@@ -424,15 +424,15 @@ test("m3: bare 'crunch' lists no lane rows; lane rows need a lane name/alias/@co
   assert.deepEqual(ids("crunch old"), [], "removed lane stays out");
 });
 
-test("m5/n4: marked lane row renders a bolt glyph + word, narrow sidebar container query hides the word, aria/title kept", () => {
+test("m5/n4: marked lane row renders a bolt glyph + word, narrow project card container query hides the word, aria/title kept", () => {
   const tsx = readFileSync(resolve("src/BoringAde.tsx"), "utf8");
   const css = readFileSync(resolve("src/boring.css"), "utf8");
   assert.match(tsx, /boring-lane-crunch-glyph/);
   assert.match(tsx, /aria-label=\{full\}/);
   assert.match(tsx, /title=\{effOn \? "Crunch on for this lane/);
   assert.match(tsx, /\{!effOn && <path/, "off variant is struck");
-  assert.match(css, /\.boring-sidebar \{ container-type: inline-size; container-name: boring-sidebar; \}/);
-  assert.match(css, /@container boring-sidebar \(max-width: 340px\) \{[\s\S]*?\.boring-lane-crunch\.mini \.boring-lane-crunch-word \{ display: none; \}/);
+  assert.match(css, /\.boring-project-lane \{ container: boring-crunch-card \/ inline-size; \}/);
+  assert.match(css, /@container boring-crunch-card \(max-width: 340px\) \{[\s\S]*?\.boring-lane-crunch\.mini \.boring-lane-crunch-word \{ display: none; \}/);
   for (const line of css.split("\n").filter((l) => /^html\[data-vibe="boring"\] \.boring-lane-crunch/.test(l))) assert.doesNotMatch(line, /opacity: 0?\.\d/, "dim by colour, never opacity");
 });
 

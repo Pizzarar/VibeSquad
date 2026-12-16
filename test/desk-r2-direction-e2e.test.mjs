@@ -46,7 +46,8 @@ for (const theme of ["dark", "light"]) {
       const chip = page.getByTestId("boring-direction-chip").filter({ hasText: "Polish stopped" });
       const group = page.getByTestId("inbox-deferred");
       const card = group.getByTestId("inbox-card-idea-12");
-      await page.getByTestId("boring-project-header-studio").click();
+      await page.getByRole("button", { name: "Projects", exact: true }).click();
+      await page.locator("#station-projects-list").getByRole("button", { name: "Studio", exact: true }).click();
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
       await trigger.click();
       await menu.getByLabel("Stop polish").click();

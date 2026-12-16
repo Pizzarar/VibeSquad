@@ -136,12 +136,20 @@ for (const theme of ["dark", "light"]) {
             const trigger = overview.getByTestId("boring-direction-menu-btn");
             const chip = header.getByTestId("boring-direction-chip");
             const topItems = ".project-tabs, .boring-direction-chip, .boring-direction-summary, .boring-topbar-switcher, .boring-topbar-actions";
-            const openProject = id => page.getByTestId(`boring-project-header-${id}`).click();
-            const lane = page.getByTestId("boring-conv-ui-bois").locator(".boring-conv-title");
+            const openProject = async id => {
+              await page.getByRole("button", { name: "Projects", exact: true }).click();
+              await page.locator("#station-projects-list").getByRole("button", {
+                name: activeRegistry.teams.find(team => team.id === id).name, exact: true,
+              }).click();
+            };
+            const lane = page.getByTestId("boring-lane-row-ui-bois").locator(".boring-project-lane-head .boring-lane-cell");
             const openChat = async () => {
+              await overview.getByTestId("boring-tab-overview").click();
+              const name = await lane.locator(".boring-lane-name").textContent();
               await lane.click();
               await page.getByTestId("boring-top-lead").waitFor();
               await page.getByTestId("boring-chat-column").waitFor();
+              return name;
             };
             const shotLabel = access === "owner" && width === 1920 ? theme : `${theme}-${access}-${width}`;
             const crumbs = page.getByTestId("boring-breadcrumb");
@@ -209,13 +217,13 @@ for (const theme of ["dark", "light"]) {
             await overview.getByTestId("boring-tab-overview").click();
             await openProject("vibesquad");
             await chip.waitFor();
-            await openChat();
+            const laneName = await openChat();
             const button = header.getByRole("button", { name: expectedTitle + ". Open project Overview" });
             await button.waitFor();
             const chatHeight = (await header.boundingBox()).height;
             await checkContrast(button);
             await checkHeader(header, topItems, ".boring-topbar-switcher");
-            assert.equal(await laneCrumb.textContent(), await lane.locator(".boring-row-label").textContent());
+            assert.equal(await laneCrumb.textContent(), laneName);
             await checkCrumb(projectCrumb);
             await checkCrumb(laneCrumb);
             const chatText = await checkChip(chip, 5);

@@ -225,7 +225,8 @@ test("Inbox and Palette render real lane stages via GET in dark and light", { ti
         initScript: `localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
         defaultTimeout: 8_000,
       });
-      await page.getByTestId("boring-project-header-studio").click();
+      await page.getByRole("button", { name: "Projects", exact: true }).click();
+      await page.locator("#station-projects-list").getByRole("button", { name: "Studio", exact: true }).click();
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
       await page.getByTestId("boring-tab-inbox").click();
       const palette = page.getByTestId("command-palette");

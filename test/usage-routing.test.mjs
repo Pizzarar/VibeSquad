@@ -174,7 +174,7 @@ async function newPage({ phone = false, mutate, scheme = "dark" } = {}) {
 }
 async function openDesktopUsage(page, url = `${baseUrl}/?demo=&team=vibesquad`) {
   await page.goto(url, { waitUntil: "domcontentloaded" });
-  await page.waitForSelector(".boring-sidebar", { timeout: 20000 });
+  await page.waitForSelector(".boring-station-bar", { timeout: 20000 });
   await page.getByRole("button", { name: "Usage & workflows" }).first().click();
   await page.waitForSelector('[data-testid="usage-tabs"]', { timeout: 10000 });
 }

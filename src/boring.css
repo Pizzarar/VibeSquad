@@ -153,20 +153,15 @@ html[data-vibe="boring"] .boring-ade-actions { display: inline-flex; gap: 4px; m
 
 /* B2: <BoringApp> whole-app shell (src/BoringAde.tsx). Sidebar of Projects > Conversations + one centered chat. */
 html[data-vibe="boring"] .boring-app { display: flex; height: 100vh; height: 100dvh; overflow: hidden; background: var(--bg); color: var(--text); }
-html[data-vibe="boring"] .boring-sidebar { flex: 0 0 clamp(290px, 16vw, 380px); width: clamp(290px, 16vw, 380px); display: flex; flex-direction: column; gap: 8px; padding: 12px; overflow-y: auto; background: var(--bg-elev); border-right: 1px solid var(--border); }
 html[data-vibe="boring"] .boring-main { flex: 1 1 0; height: 100%; min-height: 0; min-width: 0; display: flex; flex-direction: column; overflow: hidden; background: var(--bg); }
 html[data-vibe="boring"] .boring-topbar { min-height: 48px; padding: 8px 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px; background: var(--bg-elev); border-bottom: 1px solid var(--border); }
 html[data-vibe="boring"] .boring-topbar-title { font-weight: 600; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 html[data-vibe="boring"] .boring-topbar-switcher,
 html[data-vibe="boring"] .boring-topbar-actions,
-html[data-vibe="boring"] .boring-role-pills,
 html[data-vibe="boring"] .boring-lane-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 
 /* Big obvious tap targets. */
 html[data-vibe="boring"] .boring-new-conv-btn,
-html[data-vibe="boring"] .boring-footer-btn,
-html[data-vibe="boring"] .boring-core-row,
-html[data-vibe="boring"] .boring-conv-title,
 html[data-vibe="boring"] .boring-primary-cta,
 html[data-vibe="boring"] .boring-checkin-btn,
 html[data-vibe="boring"] .boring-switch-pill,
@@ -178,43 +173,24 @@ html[data-vibe="boring"] .boring-role-pill {
 html[data-vibe="boring"] .boring-new-conv-btn,
 html[data-vibe="boring"] .boring-primary-cta { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; justify-content: center; }
 html[data-vibe="boring"] .boring-new-conv-btn { width: 100%; }
-html[data-vibe="boring"] .boring-footer-btn:hover,
-html[data-vibe="boring"] .boring-core-row:hover,
-html[data-vibe="boring"] .boring-conv-title:hover,
 html[data-vibe="boring"] .boring-checkin-btn:hover,
 html[data-vibe="boring"] .boring-switch-pill:hover,
 html[data-vibe="boring"] .boring-role-pill:hover { background: var(--bg-hover); }
 html[data-vibe="boring"] .boring-new-conv-btn:hover,
 html[data-vibe="boring"] .boring-primary-cta:hover { filter: brightness(1.1); }
-html[data-vibe="boring"] .boring-core-row:active,
 html[data-vibe="boring"] .boring-new-conv-btn:active,
-html[data-vibe="boring"] .boring-footer-btn:active,
 html[data-vibe="boring"] .boring-role-pill:active { transform: translateY(1px); }
-html[data-vibe="boring"] .boring-core-row.on,
 html[data-vibe="boring"] .boring-switch-pill.on { background: var(--bg-hover); border-color: var(--accent); }
 html[data-vibe="boring"] .boring-new-conv-btn:disabled,
 html[data-vibe="boring"] .boring-checkin-btn:disabled,
 html[data-vibe="boring"] .boring-primary-cta:disabled,
 html[data-vibe="boring"] .boring-role-pill:disabled { opacity: 0.5; cursor: not-allowed; }
-
-html[data-vibe="boring"] .boring-project-header { display: flex; flex-direction: column; gap: 6px; }
-html[data-vibe="boring"] .boring-project-name { font-weight: 700; padding: 4px 2px; }
-html[data-vibe="boring"] .boring-project-select { min-height: 40px; padding: 6px 8px; border: 1px solid var(--border); background: var(--bg-card); color: var(--text); font: inherit; }
-html[data-vibe="boring"] .boring-core-group,
-html[data-vibe="boring"] .boring-conv-list { display: flex; flex-direction: column; gap: 4px; }
-html[data-vibe="boring"] .boring-conv-list { flex: 1; min-height: 0; }
-html[data-vibe="boring"] .boring-conv-row { display: flex; flex-direction: column; gap: 4px; padding: 4px; border: 1px solid transparent; }
-html[data-vibe="boring"] .boring-conv-row.on { border-color: var(--border-strong); background: var(--bg-hover); }
-html[data-vibe="boring"] .boring-conv-title { border: 0; background: transparent; width: 100%; }
 html[data-vibe="boring"] .boring-row-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--t-ui); font-weight: 500; color: var(--text); }
 html[data-vibe="boring"] .boring-conv-age,
-html[data-vibe="boring"] .boring-conv-code,
 html[data-vibe="boring"] .boring-muted { color: var(--text-dim); font-size: 12px; }
-html[data-vibe="boring"] .boring-conv-code { font-family: var(--mono); }
 html[data-vibe="boring"] .boring-badge { background: var(--accent); color: #fff; padding: 0 6px; font-size: 11px; }
 html[data-vibe="boring"] .boring-dot { width: 8px; height: 8px; background: var(--border-strong); flex: none; }
 html[data-vibe="boring"] .boring-dot.running { background: var(--accent); }
-html[data-vibe="boring"] .boring-sidebar-footer { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border); }
 
 html[data-vibe="boring"] .boring-chat-column { flex: 1 1 0; height: 100%; min-height: 0; width: 100%; max-width: clamp(920px, 68vw, 1360px); margin: 0 auto; display: flex; flex-direction: column; overflow: hidden; }
 html[data-vibe="boring"] .boring-dashboard-wrap { --wrap-pt: 16px; flex: 1; min-height: 0; overflow: auto; padding: 16px; display: flex; flex-direction: column; gap: 16px; }
@@ -292,8 +268,6 @@ html[data-vibe="boring"] .boring-chat-column:not(.boring-details-open) [data-tes
 html[data-vibe="boring"] .boring-chat-column:not(.boring-details-open) [data-testid="drawer-export-btn"] { display: none; }
 
 /* B2r: sidebar readability: status dot, no @code in rows, role pills only on the active lane. */
-html[data-vibe="boring"] .boring-conv-title .boring-conv-code { display: none; }
-html[data-vibe="boring"] .boring-conv-row:not(.on) .boring-role-pills { display: none; }
 
 /* B2r: distinct card surfaces and 40px controls. */
 html[data-vibe="boring"] .tl-user,
@@ -383,39 +357,23 @@ html[data-vibe="boring"] .composer-row > .btn:not(.ghost):not(.warn) { backgroun
 html[data-vibe="boring"] .boring-app { width: calc(100vw / var(--vs-ui-scale, 1)); height: calc(100vh / var(--vs-ui-scale, 1)); height: calc(100dvh / var(--vs-ui-scale, 1)); }
 
 /* ===== B5: sleek pass. Borderless tone-stepped surfaces; radius 14 (cards) / 10 (controls) / 999 (pills); one --cyan accent. ===== */
-html[data-vibe="boring"] .boring-sidebar { background: var(--panel); border-right: 1px solid var(--border); gap: 4px; }
 html[data-vibe="boring"] .boring-topbar { background: var(--bg); border-bottom: 0; }
 
 /* B5b: quiet borderless list rows; active = fill + inset cyan indicator. */
-html[data-vibe="boring"] .boring-footer-btn,
-html[data-vibe="boring"] .boring-core-row,
-html[data-vibe="boring"] .boring-conv-title,
-html[data-vibe="boring"] .boring-project-select,
 html[data-vibe="boring"] .boring-checkin-btn,
 html[data-vibe="boring"] .boring-switch-pill,
 html[data-vibe="boring"] .boring-role-pill { border: 0; background: transparent; border-radius: 10px; min-height: 40px; transition: background-color 120ms ease; }
 html[data-vibe="boring"] .boring-switch-pill,
 html[data-vibe="boring"] .boring-role-pill { border-radius: 999px; background: var(--panel-hi); }
-html[data-vibe="boring"] .boring-footer-btn { color: var(--muted); }
-html[data-vibe="boring"] .boring-project-select { background: var(--panel-hi); }
-html[data-vibe="boring"] .boring-footer-btn:hover,
-html[data-vibe="boring"] .boring-core-row:hover,
-html[data-vibe="boring"] .boring-conv-title:hover,
 html[data-vibe="boring"] .boring-checkin-btn:hover,
 html[data-vibe="boring"] .boring-switch-pill:hover,
 html[data-vibe="boring"] .boring-role-pill:hover { background: var(--panel-hi); color: var(--text); }
-html[data-vibe="boring"] .boring-footer-btn.on,
-html[data-vibe="boring"] .boring-core-row.on,
-html[data-vibe="boring"] .boring-conv-row.on { background: var(--panel-hi); color: var(--text); border: 0; box-shadow: inset 3px 0 0 var(--cyan); }
-html[data-vibe="boring"] .boring-conv-row { border: 0; border-radius: 10px; padding: 0; }
-html[data-vibe="boring"] .boring-conv-row.on .boring-conv-title { background: transparent; }
 html[data-vibe="boring"] .boring-switch-pill.on { border: 0; box-shadow: none; background: color-mix(in srgb, var(--violet) 22%, var(--panel)); color: var(--text); }
 html[data-vibe="boring"] .boring-new-conv-btn,
 html[data-vibe="boring"] .boring-primary-cta { background: var(--cyan); border: 0; color: var(--on-accent); border-radius: 10px; }
 html[data-vibe="boring"] .boring-badge { background: var(--amber); color: var(--on-accent); border-radius: 999px; }
 html[data-vibe="boring"] .boring-dot { background: var(--muted); }
 html[data-vibe="boring"] .boring-dot.running { background: var(--cyan); }
-html[data-vibe="boring"] .boring-sidebar-footer { border-top: 0; }
 
 /* B5c: Overview tabs, core strip, lane cards (one click target, no buttons inside), idle disclosure. */
 html[data-vibe="boring"] .boring-dashboard-wrap { --wrap-pt: 24px; padding: 24px 32px; gap: 24px; width: 100%; max-width: 1280px; margin: 0 auto; }
@@ -552,7 +510,6 @@ html[data-vibe="boring"] .decision-card .btn:hover { filter: brightness(1.08); }
 /* ===== B5f: 4K type scale, wide Overview, segmented tabs, round dots, calm chat header. ===== */
 html[data-vibe="boring"] .boring-card-line,
 html[data-vibe="boring"] .boring-conv-age,
-html[data-vibe="boring"] .boring-conv-code,
 html[data-vibe="boring"] .boring-muted,
 html[data-vibe="boring"] .boring-badge,
 html[data-vibe="boring"] .badge,
@@ -669,12 +626,6 @@ html[data-vibe="boring"] .right-dock-tab.on,
 html[data-vibe="boring"] .right-dock-tab[aria-selected="true"] { background: var(--panel-hi); }
 
 /* B6b: project tree + Trinity card */
-html[data-vibe="boring"] .boring-project-tree { display: flex; flex-direction: column; gap: 2px; }
-html[data-vibe="boring"] .boring-project-row { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 6px 10px; border: 0; background: transparent; color: var(--text); font: inherit; text-align: left; cursor: pointer; }
-html[data-vibe="boring"] .boring-project-row:hover,
-html[data-vibe="boring"] .boring-project-row.on { background: var(--panel-hi); }
-html[data-vibe="boring"] .boring-project-row .boring-project-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 0; }
-html[data-vibe="boring"] .boring-chevron { width: 1em; color: var(--muted); }
 html[data-vibe="boring"] .boring-section-label { padding: 4px 10px; font-size: 0.72em; font-weight: 700; letter-spacing: 0.08em; color: var(--muted); }
 
 /* B6c: overview Cards | Map */
@@ -736,14 +687,12 @@ html[data-vibe="boring"] :focus-visible { outline: 2px solid var(--focus); outli
 /* 1.1 flat canvas + 2px brand hairline (the only gradient on screen). */
 html[data-vibe="boring"] .boring-app { position: relative; background: var(--surface-0); }
 html[data-vibe="boring"] .boring-app::before { content: ""; position: fixed; top: 0; left: 0; right: 0; height: 2px; background: var(--titlebar); z-index: 50; pointer-events: none; }
-html[data-vibe="boring"] .boring-sidebar { background: var(--surface-1); border-right: 1px solid var(--border); padding: 16px 12px; gap: 8px; }
 html[data-vibe="boring"] .boring-topbar { background: var(--surface-0); }
 
 /* Type: one scale. Messages + composer share --t-body. */
 html[data-vibe="boring"] .boring-app { font-size: var(--t-ui); line-height: var(--lh-ui); }
 html[data-vibe="boring"] .boring-row-label { font-size: var(--t-ui); line-height: var(--lh-ui); font-weight: 500; }
 html[data-vibe="boring"] .boring-conv-age,
-html[data-vibe="boring"] .boring-conv-code,
 html[data-vibe="boring"] .boring-muted,
 html[data-vibe="boring"] .boring-card-line { line-height: var(--lh-caption); color: var(--text-3); }
 html[data-vibe="boring"] .boring-section-label { font-size: var(--t-small); line-height: var(--lh-small); font-weight: 600; letter-spacing: 0; text-transform: none; color: var(--text-3); padding: 8px 12px 4px; }
@@ -780,26 +729,9 @@ html[data-vibe="boring"] .tl-assistant p,
 html[data-vibe="boring"] .tl-user .tl-body { max-width: var(--measure-prose); }
 html[data-vibe="boring"] .timeline { padding: 24px 24px; gap: 16px; }
 html[data-vibe="boring"] .composer { padding: 16px 24px; }
-
-html[data-vibe="boring"] .boring-footer-btn,
-html[data-vibe="boring"] .boring-core-row,
-html[data-vibe="boring"] .boring-conv-title,
-html[data-vibe="boring"] .boring-project-row,
-html[data-vibe="boring"] .boring-project-select { min-height: var(--row-h); padding: 4px 12px; border-radius: 6px; }
 html[data-vibe="boring"] .boring-new-conv-btn { min-height: var(--row-h); padding: 4px 12px; border-radius: 6px; background: var(--accent); color: var(--on-accent); font-size: var(--t-ui); font-weight: 600; }
 html[data-vibe="boring"] .boring-role-pill,
 html[data-vibe="boring"] .boring-checkin-btn { min-height: 28px; padding: 2px 10px; font-size: var(--t-small); }
-html[data-vibe="boring"] .boring-conv-row { border-radius: 6px; }
-html[data-vibe="boring"] .boring-conv-row.on,
-html[data-vibe="boring"] .boring-core-row.on,
-html[data-vibe="boring"] .boring-footer-btn.on { background: var(--surface-3); box-shadow: inset 2px 0 0 var(--accent); }
-html[data-vibe="boring"] .boring-core-row:hover,
-html[data-vibe="boring"] .boring-conv-title:hover,
-html[data-vibe="boring"] .boring-footer-btn:hover,
-html[data-vibe="boring"] .boring-project-row:hover { background: var(--surface-3); }
-html[data-vibe="boring"] .boring-project-row.on { background: transparent; }
-html[data-vibe="boring"] .boring-project-row.on .boring-project-name { font-weight: 600; color: var(--text-1); }
-html[data-vibe="boring"] .boring-sidebar .boring-footer-btn { color: var(--text-2); }
 html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill { min-height: 28px; padding: 2px 10px; font-size: var(--t-small); }
 html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill:not([data-testid="boring-split-toggle"][aria-pressed="true"]) { background: var(--surface-2); color: var(--text-2); }
 html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill:not([data-testid="boring-split-toggle"][aria-pressed="true"]):hover { background: var(--surface-3); }
@@ -899,14 +831,7 @@ html[data-vibe="boring"] .drawer-head .btn.on {
 html[data-vibe="boring"] [data-testid="tl-pinned-todo"] { max-width: var(--measure-col); width: 100%; margin-inline: auto; box-sizing: border-box; background: transparent; border-bottom: 1px solid var(--border); color: var(--text-2); font-size: var(--t-small); }
 
 /* Sidebar: default text-2/400, selected text-1/500; row pitch exactly --row-h. */
-html[data-vibe="boring"] .boring-project-name { font-weight: 500; }
 html[data-vibe="boring"] .boring-row-label { font-weight: 400; color: var(--text-2); }
-html[data-vibe="boring"] .boring-core-row.on .boring-row-label,
-html[data-vibe="boring"] .boring-conv-row.on .boring-row-label,
-html[data-vibe="boring"] .boring-project-row.on .boring-project-name { font-weight: 500; color: var(--text-1); }
-html[data-vibe="boring"] .boring-core-group,
-html[data-vibe="boring"] .boring-conv-list { gap: 0; }
-html[data-vibe="boring"] .boring-conv-row { padding: 0; }
 html[data-vibe="boring"] .boring-badge { color: var(--on-accent); font-weight: 600; }
 html[data-vibe="boring"][data-theme="light"] .boring-badge:not(.muted):not(.err) { background: #8a5700; color: #ffffff; }
 
@@ -959,11 +884,6 @@ html[data-vibe="boring"] .boring-crumb-sep { color: var(--text-3); padding: 0 4p
 html[data-vibe="boring"] .boring-crumb-btn { font-weight: 500; border: 0; background: transparent; color: var(--text-2); font: inherit; padding: 2px 6px; cursor: pointer; }
 html[data-vibe="boring"] .boring-crumb-btn:hover { background: var(--surface-3); color: var(--text-1); }
 html[data-vibe="boring"] .boring-crumb-cur { color: var(--text-1); padding: 2px 6px; }
-html[data-vibe="boring"] .boring-conv-line { display: flex; align-items: center; min-width: 0; }
-html[data-vibe="boring"] .boring-conv-line .boring-conv-title { flex: 1 1 auto; min-width: 0; padding-left: 4px; }
-html[data-vibe="boring"] .boring-chevron-btn { flex: 0 0 16px; width: 16px; text-align: center; height: var(--row-h); border: 0; background: transparent; color: var(--text-2); font: inherit; font-size: var(--t-small); cursor: pointer; padding: 0; }
-html[data-vibe="boring"] .boring-chevron-btn:disabled { cursor: default; }
-html[data-vibe="boring"] .boring-project-lanes { padding-left: 14px; display: flex; flex-direction: column; gap: 2px; }
 html[data-vibe="boring"] .boring-worker-list { display: flex; flex-direction: column; gap: 1px; padding: 0 0 4px 28px; }
 html[data-vibe="boring"] .boring-worker-row { display: flex; align-items: center; gap: 6px; min-height: var(--row-h); padding: 2px 8px; border: 0; background: transparent; color: var(--text-2); font: inherit; font-size: var(--t-small); text-align: left; cursor: pointer; }
 html[data-vibe="boring"] .boring-worker-row:hover { background: var(--surface-3); color: var(--text-1); }
@@ -971,36 +891,14 @@ html[data-vibe="boring"] .boring-worker-row.on { background: color-mix(in srgb, 
 html[data-vibe="boring"] .boring-worker-row .boring-row-label { color: var(--text-2); }
 html[data-vibe="boring"] .boring-worker-row.on .boring-row-label { font-weight: 500; color: var(--text-1); }
 /* The active lane highlight belongs to its own line, not the workers under it. */
-html[data-vibe="boring"] .boring-conv-row.on { background: transparent; box-shadow: none; }
-html[data-vibe="boring"] .boring-conv-row.on:not(:has(.boring-worker-row.on)) > .boring-conv-line { background: var(--surface-3); box-shadow: inset 2px 0 0 var(--accent); }
-html[data-vibe="boring"] .boring-conv-row.on > .boring-conv-line .boring-conv-title { background: transparent; }
-html[data-vibe="boring"] .boring-conv-row.on .boring-worker-row .boring-row-label { font-weight: 400; color: var(--text-2); }
-html[data-vibe="boring"] .boring-conv-row.on .boring-worker-row.on .boring-row-label { font-weight: 500; color: var(--text-1); }
 html[data-vibe="boring"] .boring-worker-row .boring-row-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: var(--t-small); font-weight: 400; }
 html[data-vibe="boring"] .boring-worker-idle { min-height: 24px; padding: 2px 8px; font-size: var(--t-small); }
 html[data-vibe="boring"] .boring-worker-tab { max-width: 200px; }
 html[data-vibe="boring"] .boring-topbar-switcher .boring-switch-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; min-height: 28px; border-radius: 999px; }
 html[data-vibe="boring"] .boring-tab-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-html[data-vibe="boring"] .boring-tab-more { color: var(--text-3); font-size: var(--t-small); white-space: nowrap; padding: 0 6px; }
-html[data-vibe="boring"] .boring-project-block { display: flex; flex-direction: column; gap: 2px; padding-inline: 9px; } /* R10-1: 9px = open card border 1 + padding 8, so the chevron/name do not jump on toggle */
-html[data-vibe="boring"] .boring-project-block.open { background: var(--surface-1); border: 1px solid var(--border); border-radius: 14px; padding: 8px; gap: 4px; }
+html[data-vibe="boring"] .boring-tab-more { color: var(--text-3); font-size: var(--t-small); white-space: nowrap; padding: 0 6px; } /* R10-1: 9px = open card border 1 + padding 8, so the chevron/name do not jump on toggle */
 
 /* ===== B11b: sidebar project folders ===== */
-html[data-vibe="boring"] .boring-folder { display: flex; flex-direction: column; gap: 2px; margin-top: 4px; }
-html[data-vibe="boring"] .boring-folder-line { gap: 4px; align-items: center; padding-inline: 9px; }
-html[data-vibe="boring"] .boring-folder-row { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 6px; min-height: var(--row-h); padding: 4px 6px 4px 0; background: transparent; border: 0; color: var(--text-2); font: inherit; text-align: left; cursor: pointer; border-radius: 8px; }
-html[data-vibe="boring"] .boring-folder-row:hover { color: var(--text-1); background: var(--surface-2); }
-html[data-vibe="boring"] .boring-folder-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
-html[data-vibe="boring"] .boring-folder-count { color: var(--text-3); font-size: var(--t-small); }
-html[data-vibe="boring"] .boring-folder-zzz { font-size: var(--t-small); }
-html[data-vibe="boring"][data-theme] .boring-folder .boring-badge.muted { background: transparent; border: 1px solid var(--border); color: var(--text-2); }
-html[data-vibe="boring"] .boring-folder-row .boring-chevron-btn { display: inline-flex; align-items: center; justify-content: center; height: auto; align-self: center; }
-html[data-vibe="boring"] .boring-folder-sleep { flex: 0 0 auto; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text-2); font: inherit; font-size: var(--t-small); cursor: pointer; }
-html[data-vibe="boring"] .boring-folder-sleep.asleep { color: var(--text-3); background: transparent; }
-html[data-vibe="boring"] .boring-folder-sleep:hover { border-color: var(--accent); }
-html[data-vibe="boring"] .boring-folder-projects { display: flex; flex-direction: column; gap: 4px; padding-left: 12px; margin-left: 9px; border-left: 1px solid var(--border); }
-html[data-vibe="boring"] .boring-folder.asleep .boring-folder-projects .boring-project-name { color: var(--text-2); }
-html[data-vibe="boring"] .boring-folder-dot-spacer { width: 8px; height: 8px; flex: none; }
 html[data-vibe="boring"] .boring-asleep-bar { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 4px 12px; background: var(--surface-2); border-bottom: 1px solid var(--border); color: var(--text-2); font-size: var(--t-small); }
 html[data-vibe="boring"] .boring-asleep-wake { padding: 1px 10px; border-radius: 999px; border: 1px solid var(--accent); background: transparent; color: var(--text-1); font: inherit; font-size: var(--t-small); cursor: pointer; }
 html[data-vibe="boring"] .boring-asleep-wake:hover { background: var(--surface-3); }
@@ -1160,42 +1058,20 @@ html[data-vibe="boring"] .boring-ctx-body .changes-commit-msg { flex: 1 1 0; min
 html[data-vibe="boring"] .boring-ctx-body .changes-commit-box .btn { flex: 0 0 auto; }
 
 /* ===== R2 sidebar (@desk unit-desk-r2-sidebar): one tree shape, search header, Projects heading, 16px chevron column ===== */
-html[data-vibe="boring"] .boring-sidebar-head { display: flex; flex-direction: column; gap: 8px; padding: 2px 0 4px; }
-html[data-vibe="boring"] .boring-sidebar-title { font-size: var(--t-body); font-weight: 600; color: var(--text-1); padding: 0 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 html[data-vibe="boring"] .boring-search-trigger { display: flex; align-items: center; gap: 8px; width: 100%; min-height: var(--row-h); padding: 4px 12px; border: 1px solid var(--border); border-radius: 6px; background: var(--surface-2, var(--panel)); color: var(--text-2); font: inherit; font-size: var(--t-small); cursor: pointer; text-align: left; }
 html[data-vibe="boring"] .boring-search-trigger:hover { background: var(--surface-3); color: var(--text-1); }
 html[data-vibe="boring"] .boring-search-trigger .boring-kbd { margin-left: auto; }
-html[data-vibe="boring"] .boring-section-head { display: flex; align-items: center; justify-content: space-between; padding: 8px 4px 0 10px; }
-html[data-vibe="boring"] .boring-section-head .boring-section-label { padding: 0; }
 html[data-vibe="boring"] .boring-icon-btn { width: 24px; height: 24px; display: inline-flex; align-items: center; justify-content: center; border: 0; border-radius: 6px; background: transparent; color: var(--text-2); font: inherit; font-size: var(--t-body); line-height: 1; cursor: pointer; }
 html[data-vibe="boring"] .boring-icon-btn:hover, html[data-vibe="boring"] .boring-icon-btn:focus-visible { background: var(--surface-3); color: var(--text-1); }
-html[data-vibe="boring"] .boring-project-line { gap: 0; }
-html[data-vibe="boring"] .boring-project-line .boring-project-row { flex: 1 1 auto; min-width: 0; padding-left: 4px; }
-html[data-vibe="boring"] .boring-project-line .boring-project-row.on { background: var(--surface-3); box-shadow: inset 2px 0 0 var(--accent); }
 html[data-vibe="boring"] .boring-lane-add { flex: 0 0 auto; margin-left: 4px; padding: 2px 8px; border: 1px solid var(--border); border-radius: 6px; background: transparent; color: var(--text-2); font: inherit; font-size: var(--t-caption); cursor: pointer; opacity: 0; }
-html[data-vibe="boring"] .boring-project-line:hover .boring-lane-add, html[data-vibe="boring"] .boring-lane-add:focus-visible, html[data-vibe="boring"] .boring-project-row.on ~ .boring-lane-add { opacity: 1; }
+html[data-vibe="boring"] .boring-lane-add:focus-visible { opacity: 1; }
 /* idea-519/528: hover/focus-revealed row ⋯ (project + lane). Net-zero width (22px box, -22px margin) so it overlays the previous sibling right edge: idle rows reserve no slot and revealing it never shifts anything. */
-html[data-vibe="boring"] .boring-row-menu-btn { position: relative; margin-left: -22px; flex: 0 0 22px; width: 22px; height: 22px; padding: 0; border: 0; border-radius: 4px; background: var(--surface-3); color: var(--text-3); font: inherit; line-height: 1; cursor: pointer; opacity: 0; }
-html[data-vibe="boring"] .boring-conv-line:hover .boring-row-menu-btn,
-html[data-vibe="boring"] .boring-row-menu-btn[data-ctx-open],
-html[data-vibe="boring"] .boring-row-menu-btn:focus-visible { opacity: 1; }
 /* idea-528 m6: the row whose menu is open keeps the hover look. */
 /* idea-528 mi1: lane rows keep a real 22px slot (the right-aligned "Nm ago" must stay readable); only the project row overlays its ⋯. */
-html[data-vibe="boring"] .boring-conv-line:not(.boring-project-line) .boring-row-menu-btn { margin-left: 0; }
 /* idea-543 mi4: a collapsed project line that renders a Needs-you badge keeps a real 22px slot so the ⋯ never covers the count. */
-html[data-vibe="boring"] .boring-project-line.has-badge .boring-row-menu-btn { margin-left: 0; }
-html[data-vibe="boring"] .boring-conv-line:has([data-ctx-open]), html[data-vibe="boring"] .boring-conv-line[data-ctx-open] { background: var(--surface-3); }
-html[data-vibe="boring"] .boring-row-menu-btn:hover { background: var(--surface-3); color: var(--text-1); }
-html[data-vibe="boring"] .boring-row-menu-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 html[data-vibe="boring"] .boring-lane-add:hover { background: var(--surface-3); color: var(--text-1); }
 html[data-vibe="boring"] .boring-overview-add { margin-left: auto; opacity: 1; min-height: 32px; font-size: var(--t-small); }
 html[data-vibe="boring"] .boring-overview-bar { display: flex; align-items: center; gap: 12px; }
-html[data-vibe="boring"] .boring-chevron-btn { flex: 0 0 16px; width: 16px; min-width: 16px; padding: 0; }
-html[data-vibe="boring"] .boring-chevron-spacer { display: inline-block; cursor: default; }
-html[data-vibe="boring"] .boring-project-lanes { padding-left: 16px; }
-html[data-vibe="boring"] .boring-conv-line .boring-core-row { flex: 1 1 auto; min-width: 0; padding-left: 4px; }
-html[data-vibe="boring"] .boring-core-row.on { background: var(--surface-3); box-shadow: inset 2px 0 0 var(--accent); }
-html[data-vibe="boring"] .boring-conv-row.on:not(:has(.boring-worker-row.on)) > .boring-conv-line { background: var(--surface-3); box-shadow: inset 2px 0 0 var(--accent); }
 html[data-vibe="boring"] .boring-worker-list { padding-left: 16px; } /* children of the lane: same 16px level step as the Desk members */
 html[data-vibe="boring"] .boring-worker-row { padding-left: 20px; } /* 16px chevron slot + 4px, so the worker dot sits one level right of the lane dot */
 html[data-vibe="boring"] .boring-worker-list > .boring-idle-toggle { display: inline-flex; align-items: center; gap: 0; min-height: 24px; padding: 2px 8px 2px 0; }
@@ -1250,8 +1126,6 @@ html[data-vibe="boring"] .boring-done-row > .boring-needs-line .boring-done-text
 /* Desk R3 Unit A: tree shows lead / brainstorm / on-screen / alerting only (one line, reason lives in Needs you); the rest folds; footer pinned. */
 html[data-vibe="boring"] .boring-worker-fold { color: var(--text-3); }
 html[data-vibe="boring"] .boring-worker-fold:hover { color: var(--text-1); }
-html[data-vibe="boring"] .boring-project-tree { flex: 1 1 auto; min-height: 120px; overflow-y: auto; }
-html[data-vibe="boring"] .boring-sidebar-footer { flex: none; margin-top: auto; }
 
 /* R3.3: Needs-you line 1 = name, location (muted), age; line 2 = the full-width reason. */
 html[data-vibe="boring"] .boring-needs-open .boring-needs-who { flex: 0 1 auto; max-width: 55%; }
@@ -1304,11 +1178,6 @@ html[data-vibe="boring"] .boring-split-text { white-space: nowrap; }
 /* Keep the text separator in the inline content and match the pill's 8px gap. */
 html[data-vibe="boring"] .boring-split-space { font-size: 0; line-height: 0; padding-inline-start: 8px; }
 /* B8a: always-visible Trinity card (Overlord, RiffBot, Bugs) set apart from the feature lanes. */
-html[data-vibe="boring"] .boring-trinity-card { display: flex; flex-direction: column; gap: 1px; padding: 6px 5px; margin: 4px 0 6px; background: var(--surface-2); border: 1px solid var(--border); border-left: 3px solid var(--accent); }
-html[data-vibe="boring"] .boring-trinity-head { display: flex; align-items: center; justify-content: space-between; padding: 2px 4px 4px; font-size: var(--t-caption); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); }
-html[data-vibe="boring"] .boring-trinity-card .boring-core-row .boring-row-label,
-html[data-vibe="boring"] .boring-trinity-card > .boring-conv-row .boring-conv-title .boring-row-label { font-weight: 500; color: var(--text-1); }
-html[data-vibe="boring"] .boring-lanes-divider { padding: 6px 4px 2px; font-size: var(--t-caption); font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; color: var(--text-3); border-top: 1px solid var(--border); margin-top: 2px; }
 
 /* idea-519 UX m3/m4: Normal-mode context menu skin (plain surface, no Psycho pixel stripe), danger + disabled entries. */
 html[data-vibe="boring"] .ctx-menu { background: var(--surface-2); background-image: none; padding: 4px; border: 1px solid var(--border); border-radius: 8px; box-shadow: 0 6px 20px rgba(0, 0, 0, 0.28); }
@@ -1375,14 +1244,7 @@ html[data-vibe="boring"] [data-squad-state="busy"] .boring-mate.run .boring-mate
 html[data-vibe="boring"] [data-squad-state="idle"] .boring-mate.run .boring-mate-av { filter: grayscale(0.85) brightness(0.8); }
 html[data-vibe="boring"] .boring-mate > .boring-badge { position: absolute; top: 4px; right: 4px; }
 html[data-vibe="boring"] .boring-bugs-subs { display: flex; flex-direction: column; gap: 1px; }
-html[data-vibe="boring"] .boring-lane-mini { display: inline-grid; place-items: center; flex: none; width: 22px; height: 22px; border-radius: 6px; overflow: hidden; background: var(--surface-sunken); transition: box-shadow 0.9s ease, filter 0.9s ease; }
-html[data-vibe="boring"] .boring-lane-mini.none { background: transparent; box-shadow: inset 0 0 0 1.5px var(--border-strong); }
-html[data-vibe="boring"] .boring-lane-mini.idle { filter: grayscale(0.85) brightness(0.8); }
-html[data-vibe="boring"] .boring-lane-mini.attn { box-shadow: 0 0 0 1.5px var(--st-attn); }
-html[data-vibe="boring"] .boring-lane-mini.err { box-shadow: 0 0 0 1.5px var(--st-err); }
-html[data-vibe="boring"] [data-squad-state="busy"] .boring-lane-mini.lit:not(.attn) { box-shadow: 0 0 0 1.5px var(--living-warm); }
-html[data-vibe="boring"] [data-squad-state="idle"] .boring-lane-mini.lit { filter: grayscale(0.85) brightness(0.8); }
-@media (prefers-reduced-motion: reduce) { html[data-vibe="boring"] .boring-mate-av, html[data-vibe="boring"] .boring-lane-mini { transition: none; } }
+@media (prefers-reduced-motion: reduce) { html[data-vibe="boring"] .boring-mate-av { transition: none; } }
 
 /* ---- B13d: chat "Working now" focal card, message avatars + name line, right-aligned own bubbles, warm permission card (mockup 2-living). Normal only; Psycho never matches. ---- */
 html[data-vibe="boring"] .boring-now { display: flex; align-items: center; gap: 18px; margin: 16px auto 0; width: calc(100% - 48px); max-width: var(--measure-col); box-sizing: border-box; padding: 16px 20px; border-radius: 16px; background: color-mix(in srgb, var(--surface-1) 85%, transparent); border: 1px solid color-mix(in srgb, var(--text-1) 8%, transparent); color: var(--text-1); transition: border-color 1.2s cubic-bezier(.2,.7,.2,1), box-shadow 1.2s cubic-bezier(.2,.7,.2,1); }
@@ -1517,7 +1379,6 @@ html[data-vibe="boring"] .boring-lane-name { color: var(--text-1); font-weight: 
 html[data-vibe="boring"] .boring-lane-code { font-family: var(--mono); font-size: var(--t-caption, 11px); color: var(--text-3); background: transparent; }
 html[data-vibe="boring"] .boring-lane-stat { font-family: var(--mono); font-size: var(--t-caption, 11px); letter-spacing: 0.01em; color: var(--text-2); white-space: nowrap; }
 /* Empty-role bust slots (no Brainstorm/Lead) read as broken images: soften the full-strength box to a low-opacity ghost. */
-html[data-vibe="boring"] .boring-lane-table .boring-lane-mini.none { box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--border-strong) 40%, transparent); }
 /* Busts reuse the B13c mini-avatar ring vocabulary (working = lit glow, idle = greyscale, needs-you = amber, error = red). */
 @media (prefers-reduced-motion: reduce) { html[data-vibe="boring"] .boring-overview-tabs .boring-switch-pill, html[data-vibe="boring"] .boring-overview-add, html[data-vibe="boring"] .boring-lane-row { transition: none; } }
 
@@ -1545,15 +1406,6 @@ html[data-vibe="boring"] .boring-composer-send .btn, html[data-vibe="boring"] .b
 html[data-vibe="boring"] .boring-composer-send .boring-composer-send-btn { background: color-mix(in srgb, var(--accent) 70%, #000000); border: 1px solid color-mix(in srgb, var(--accent) 70%, #000000); color: #ffffff; font-weight: 600; padding: 0 18px; border-radius: 8px; }
 html[data-vibe="boring"][data-theme="light"] .boring-composer-bar .boring-composer-send .btn.composer-interrupt-btn:not(:disabled) { color: #ffffff; }
 html[data-vibe="boring"] .boring-composer-send .boring-composer-send-btn:disabled { background: #475569; border-color: #475569; color: #ffffff; opacity: 0.85; }
-
-/* H1: station navigation spans the retained project tree and workspace. */
-html[data-vibe="boring"] .boring-app {
-  display: grid;
-  container: boring-shell / inline-size;
-  grid-template: auto minmax(0, 1fr) / auto minmax(0, 1fr);
-}
-html[data-vibe="boring"] .boring-app > .boring-sidebar { grid-area: 2 / 1; }
-html[data-vibe="boring"] .boring-app > .boring-main { grid-area: 2 / 2; }
 
 /* Project stations and feature lanes. */
 html[data-vibe="boring"] .boring-project-desk,
@@ -1623,7 +1475,8 @@ html[data-vibe="boring"] .promise-sheet textarea {
   color: var(--text-1);
   font: inherit;
 }
-html[data-vibe="boring"] .boring-project-apply {
+html[data-vibe="boring"] .boring-project-apply,
+html[data-vibe="boring"] .boring-row-menu-btn {
   min-height: 32px;
   padding: 4px 8px;
   border: 1px solid var(--border-strong);
@@ -1633,7 +1486,8 @@ html[data-vibe="boring"] .boring-project-apply {
   font: inherit;
   cursor: pointer;
 }
-html[data-vibe="boring"] .boring-project-apply:hover { background: var(--surface-3); }
+html[data-vibe="boring"] .boring-project-apply:hover,
+html[data-vibe="boring"] .boring-row-menu-btn:hover { background: var(--surface-3); }
 html[data-vibe="boring"] .boring-project-lane {
   display: grid;
   gap: 6px;
@@ -1655,7 +1509,11 @@ html[data-vibe="boring"] .boring-project-desk .boring-worker-list { margin: 0; }
 html[data-vibe="boring"] .boring-project-lane .boring-worker-fold { color: var(--text-2); }
 
 /* Project Desk layout on narrow screens. */
-@media (max-width: 720px) { html[data-vibe="boring"] .boring-app:has(.boring-project-desk) { grid-template: auto minmax(0, 1fr) minmax(0, 22vh) / minmax(0, 1fr); } html[data-vibe="boring"] .boring-app:has(.boring-project-desk) > .boring-main { grid-area: 2 / 1; } html[data-vibe="boring"] .boring-app:has(.boring-project-desk) > .boring-sidebar { grid-area: 3 / 1; width: 100%; border: 0; border-top: 1px solid var(--border); } html[data-vibe="boring"] .boring-dashboard-wrap:has(.boring-project-desk) { padding: 12px; gap: 12px; } html[data-vibe="boring"] .boring-project-trinity-grid { gap: 5px; } html[data-vibe="boring"] .boring-project-station { padding: 3px; } }
+@media (max-width: 720px) {
+  html[data-vibe="boring"] .boring-dashboard-wrap:has(.boring-project-desk) { padding: 12px; gap: 12px; }
+  html[data-vibe="boring"] .boring-project-trinity-grid { gap: 5px; }
+  html[data-vibe="boring"] .boring-project-station { padding: 3px; }
+}
 
 /* ---- B17 deadspace: fluid chat column (vars above) + inline split picker + enriched empty-lane card. ---- */
 html[data-vibe="boring"] .boring-split-empty { margin: 0; max-width: none; width: 100%; height: 100%; min-height: 0; padding: 20px 24px; box-sizing: border-box; text-align: left; align-items: stretch; justify-content: flex-start; gap: 14px; overflow: auto; background: var(--surface-0); color: var(--text-1); }
@@ -1731,9 +1589,9 @@ html[data-vibe="boring"] .boring-lane-crunch.on { color: var(--text); background
 html[data-vibe="boring"] .boring-lane-crunch.off { color: var(--muted); background: var(--surface-2); box-shadow: inset 0 0 0 1px var(--border); }
 html[data-vibe="boring"] .boring-lane-crunch.mini { display: inline-flex; align-items: center; gap: 3px; }
 html[data-vibe="boring"] .boring-lane-crunch-glyph { flex: 0 0 auto; display: block; }
-/* Polish idea-1352 (m5/n4): narrow sidebars show only the ~10px bolt glyph (name keeps its width); wide ones keep glyph + word. */
-html[data-vibe="boring"] .boring-sidebar { container-type: inline-size; container-name: boring-sidebar; }
-@container boring-sidebar (max-width: 340px) {
+html[data-vibe="boring"] .boring-project-station,
+html[data-vibe="boring"] .boring-project-lane { container: boring-crunch-card / inline-size; }
+@container boring-crunch-card (max-width: 340px) {
   html[data-vibe="boring"] .boring-lane-crunch.mini { padding: 2px; gap: 0; }
   html[data-vibe="boring"] .boring-lane-crunch.mini .boring-lane-crunch-word { display: none; }
 }
@@ -1743,7 +1601,7 @@ html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill.boring-crunc
 html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill.boring-crunch-pill .boring-crunch-squad { min-width: 0; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 /* B20a: keep the compact chat direction chip next to the project tabs on narrow workspaces. */
 html[data-vibe="boring"] .boring-main { container: boring-main / inline-size; }
-@container boring-main (max-width: 1100px) {
+@container boring-main (max-width: 1390px) {
   html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) { gap: 4px; padding-inline: 8px; }
   html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-topbar-lead { gap: 4px; }
   html[data-vibe="boring"] .boring-topbar:has(.boring-direction-chip) .boring-topbar-actions { gap: 3px; }
@@ -1754,7 +1612,7 @@ html[data-vibe="boring"] .boring-main { container: boring-main / inline-size; }
 }
 /* B20b: compact the topbar when the main pane narrows. */
 html[data-vibe="boring"] .boring-topbar .boring-action-icon { display: none; }
-@container boring-main (max-width: 1200px) {
+@container boring-main (max-width: 1330px) {
   html[data-vibe="boring"] .boring-main .boring-topbar { gap: 4px; padding-inline: 6px; }
   html[data-vibe="boring"] .boring-main .boring-topbar .boring-topbar-actions { gap: 3px; }
   html[data-vibe="boring"] .boring-main .boring-topbar .boring-topbar-actions .boring-switch-pill { padding-inline: 4px; font-size: var(--t-caption); }
@@ -1803,7 +1661,7 @@ html[data-vibe="boring"] .boring-topbar .boring-action-icon { display: none; }
 html[data-vibe="boring"] .boring-topbar-actions .boring-shell-trigger { white-space: nowrap; }
 html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-switcher { min-width: max-content; }
 html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-title { font-size: var(--t-body); }
-@container boring-main (max-width: 1200px) {
+@container boring-main (max-width: 1330px) {
   html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger),
   html[data-vibe="boring"] .boring-topbar:has(.project-tabs) { gap: 4px; padding-inline: 6px; }
   html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topbar-actions,
@@ -1878,7 +1736,13 @@ html[data-vibe="boring"] .boring-topbar:has(.boring-shell-trigger) .boring-topba
   html[data-vibe="boring"] .boring-topbar:has(.project-tabs) .project-tabs .boring-switch-pill { padding-inline: 1px; }
 }
 
-/* H1: station navigation spans the retained project tree and workspace. */
+/* Station navigation sits above the workspace. */
+html[data-vibe="boring"] .boring-app {
+  display: grid;
+  container: boring-shell / inline-size;
+  grid-template: auto minmax(0, 1fr) / minmax(0, 1fr);
+}
+html[data-vibe="boring"] .boring-app > .boring-main { grid-area: 2 / 1; }
 /* Reclaim the old outer inset while keeping Usage's rows and typography intact. */
 html[data-vibe="boring"] .boring-usage-wrap { --wrap-pt: 6px; padding-block: var(--wrap-pt); }
 html[data-vibe="boring"] .boring-station-bar {
@@ -1981,8 +1845,7 @@ html[data-vibe="boring"] .station-popover {
   border-radius: 4px;
   box-shadow: inset 0 1px var(--surface-3), 0 6px 18px #0004;
 }
-html[data-vibe="boring"] .station-projects > .station-popover,
-html[data-vibe="boring"] .station-project-crumb > .station-popover { inset-inline: auto 0; }
+html[data-vibe="boring"] .station-projects > .station-popover { inset-inline: auto 0; }
 html[data-vibe="boring"] .station-popover > button {
   min-height: 32px;
   padding: 4px 8px;
@@ -2031,7 +1894,7 @@ html[data-vibe="boring"] .station-empty { padding: 4px 8px; color: var(--text-2)
   html[data-vibe="boring"] .station-breadcrumb > .station-segment { min-width: 22px; }
   html[data-vibe="boring"] .station-button { min-width: 32px; padding-inline: 4px; }
   html[data-vibe="boring"] .station-project-crumb { position: static; }
-  html[data-vibe="boring"] .station-project-crumb > .station-popover { inset-inline-end: 6px; }
+  html[data-vibe="boring"] .station-project-crumb > .station-popover { inset-inline: auto 6px; }
 }
 @container boring-shell (max-width: 600px) {
   html[data-vibe="boring"] .station-button { min-height: 44px; min-width: 44px; }
@@ -2046,12 +1909,6 @@ html[data-vibe="boring"] .station-empty { padding: 4px 8px; color: var(--text-2)
 }
 
 /* B18a/c visual (@bor) */
-html[data-vibe="boring"] .boring-project-tree { padding-bottom: 24px; -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%); mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%); }
-html[data-vibe="boring"] .boring-sidebar-footer { border-top: 1px solid var(--border); background: var(--surface-0); }
-html[data-vibe="boring"] .boring-sidebar-footer:empty { display: none; }
-html[data-vibe="boring"] .boring-project-block.open { background: linear-gradient(155deg, color-mix(in srgb, var(--living-warm) 8%, var(--surface-1)) 0%, color-mix(in srgb, var(--accent) 6%, var(--surface-1)) 100%); }
-html[data-vibe="boring"] .boring-main-pin.boring-main-pin { background: linear-gradient(155deg, color-mix(in srgb, var(--living-warm) 12%, var(--surface-2)) 0%, color-mix(in srgb, var(--accent) 10%, var(--surface-2)) 100%); }
-html[data-vibe="boring"] .boring-main-pin .boring-main-line.boring-main-line { background: color-mix(in srgb, var(--living-warm) 12%, var(--surface-2)); }
 html[data-vibe="boring"] .boring-ctx-body { background: radial-gradient(110% 42% at 50% 104%, color-mix(in srgb, var(--living-warm) 10%, transparent) 0%, color-mix(in srgb, var(--accent) 5%, transparent) 48%, transparent 76%); }
 html[data-vibe="boring"] .boring-split-empty { background: radial-gradient(110% 42% at 50% 104%, color-mix(in srgb, var(--living-warm) 10%, transparent) 0%, color-mix(in srgb, var(--accent) 5%, transparent) 48%, transparent 76%), var(--surface-0); }
 html[data-vibe="boring"] .boring-pp-others { border-top: 1px solid var(--border); padding-top: 10px; display: flex; flex-direction: column; gap: 12px; }
@@ -2124,37 +1981,6 @@ html[data-vibe="boring"] .boring-crumb-sep { padding: 0 2px; }
 html[data-vibe="boring"] .boring-crumb-btn, html[data-vibe="boring"] .boring-crumb-cur { padding: 2px 4px; }
 html[data-vibe="boring"] .boring-topbar-lead { gap: 8px; }
 html[data-vibe="boring"] .boring-topbar-actions .boring-switch-pill { padding: 2px 8px; }
-html[data-vibe="boring"] .boring-project-lanes { padding-left: 10px; }
-html[data-vibe="boring"] .boring-conv-line .boring-conv-title { padding-right: 4px; }
-
-/* === PLAN_PROJECT_ORDER O2: pinned Main project row + drag-reorder (@ui-bois). @boring-mode polish: build on this block, keep the hooks.
-   The pin sits OUTSIDE .boring-project-tree (the scroller) so folder collapse and scroll never hide it. It is sized by content, shrinks and
-   scrolls inside to keep the footer on screen, and never below its full header (60px collapsed, 220px expanded); below that the sidebar scrolls. */
-html[data-vibe="boring"] .boring-main-pin { flex: 0 1 auto; min-height: 60px; overflow-y: auto; border: 1px solid var(--accent); border-radius: 6px; background: var(--surface-3); }
-html[data-vibe="boring"] .boring-main-pin:has(.boring-project-block.open) { min-height: 220px; }
-/* No open-card chrome inside the pin (it has its own frame): the header must not jump when Main expands. */
-html[data-vibe="boring"] .boring-main-pin .boring-project-block, html[data-vibe="boring"] .boring-main-pin .boring-project-block.open { background: transparent; border: 0; border-radius: 0; padding: 0 9px; gap: 2px; }
-html[data-vibe="boring"] .boring-main-pin ~ .boring-project-tree { flex-basis: 0; min-height: 120px; }
-/* Two-line header so the name keeps the width: line 1 = dot, bust, name, badge; line 2 = Open, actions. ~1.5x a normal row. */
-html[data-vibe="boring"] .boring-main-line, html[data-vibe="boring"] .boring-main-line.boring-project-line { position: sticky; top: 0; z-index: 1; background: var(--surface-3); display: grid; grid-template-columns: 16px 1fr auto auto; align-items: center; min-height: 54px; padding-bottom: 2px; }
-html[data-vibe="boring"] .boring-main-line > .boring-chevron-btn { grid-column: 1; grid-row: 1 / span 2; }
-html[data-vibe="boring"] .boring-main-line .boring-project-row { grid-column: 2 / -1; grid-row: 1; min-height: 30px; gap: 8px; font-weight: 600; padding-top: 2px; padding-bottom: 2px; }
-html[data-vibe="boring"] .boring-main-line .boring-project-row.on { box-shadow: none; }
-html[data-vibe="boring"] .boring-main-bust { flex: 0 0 24px; width: 24px; height: 24px; image-rendering: pixelated; }
-html[data-vibe="boring"] .boring-main-open { grid-column: 2; grid-row: 2; justify-self: start; margin-left: 4px; padding: 1px 12px; border: 1px solid var(--accent); border-radius: 4px; background: transparent; color: var(--text); font: inherit; font-size: 12px; cursor: pointer; }
-html[data-vibe="boring"] .boring-main-open:hover, html[data-vibe="boring"] .boring-main-open:focus-visible { background: var(--accent); color: var(--on-accent); }
-html[data-vibe="boring"] .boring-main-line .boring-row-menu-btn { grid-column: 3; grid-row: 2; margin-left: 0; opacity: 1; background: transparent; }
-html[data-vibe="boring"] .boring-main-line .boring-lane-add { grid-column: 4; grid-row: 2; }
-/* Grip: pointer-only (keyboard uses ⋯ → Move up/down). Sits in the row's left padding (never over the chevron or another control), hover/focus only, so it takes no width and rows match master. */
-html[data-vibe="boring"] .boring-project-line { position: relative; }
-html[data-vibe="boring"] .boring-drag-grip { position: absolute; left: -8px; top: 50%; transform: translateY(-50%); width: 7px; text-align: center; color: var(--muted); opacity: 1; cursor: grab; user-select: none; touch-action: none; line-height: 1; visibility: hidden; z-index: 1; font-size: 11px; }
-html[data-vibe="boring"] .boring-project-line:hover .boring-drag-grip, html[data-vibe="boring"] .boring-project-line:focus-within .boring-drag-grip { visibility: visible; }
-html[data-vibe="boring"] .boring-drag-grip:hover { color: var(--text); }
-html[data-vibe="boring"] .boring-project-block.dragging { background: var(--surface-3); }
-html[data-vibe="boring"] .boring-project-block.drop-before { box-shadow: inset 0 2px 0 var(--accent); }
-html[data-vibe="boring"] .boring-project-block.drop-after { box-shadow: inset 0 -2px 0 var(--accent); }
-html[data-vibe="boring"] .boring-main-pin .boring-project-block.is-main { min-width: 0; } /* hook for the Main block (polish) */
-/* === end PLAN_PROJECT_ORDER O2 === */
 
 /* B20a: Squad direction stays visible in Overview and chat. */
 html[data-vibe="boring"] .boring-overview-actions { position: relative; display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; margin-inline-start: auto; }
@@ -2925,6 +2751,7 @@ html[data-vibe="boring"] .boring-decision-desk.is-wide {
   display: grid;
   grid-template-columns: minmax(0, 1fr) clamp(520px, 44%, 920px);
   grid-template-areas:
+    "attention attention"
     "head head"
     "alert alert"
     "feed strip"
@@ -2934,6 +2761,7 @@ html[data-vibe="boring"] .boring-decision-desk.is-wide {
   row-gap: 14px;
   align-items: start;
 }
+html[data-vibe="boring"] .is-wide > .boring-needs-you { grid-area: attention; }
 html[data-vibe="boring"] .is-wide .boring-decision-head { grid-area: head; }
 html[data-vibe="boring"] .is-wide .boring-decision-alert { grid-area: alert; }
 html[data-vibe="boring"] .is-wide .boring-decision-feed { grid-area: feed; }
@@ -3156,3 +2984,14 @@ html[data-vibe="boring"] .boring-decision-pill-name { white-space: nowrap; }
 html[data-vibe="boring"] .boring-decision-pill-count { font: 600 11px/14px var(--mono); color: var(--text-3); }
 html[data-vibe="boring"] .boring-decision-pill.on .boring-decision-pill-count { color: var(--text-2); }
 html[data-vibe="boring"] .boring-decision-pill-staged-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent); flex-shrink: 0; }
+
+/* End @desk F1 Decision Desk project filter pills */
+html[data-vibe="boring"] .station-relay:empty { display: none; }
+html[data-vibe="boring"] .boring-decision-desk > .boring-needs-you { margin-bottom: 12px; }
+html[data-vibe="boring"] .boring-decision-desk > .boring-needs-you .boring-needs-rows {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  max-height: none;
+  overflow: visible;
+  scrollbar-gutter: auto;
+}

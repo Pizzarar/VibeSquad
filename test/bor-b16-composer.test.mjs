@@ -214,16 +214,15 @@ test("B18b browser: real app at 1280x720 (ctx panel open) and narrow ~550px spli
   await withBrowserSession(
     { signal: t.signal, chromium, exe, stepTimeoutMs: STEP_MS },
     async ({ baseUrl, step, openPage }) => {
-      for (const [label, w, h, ctxOpen, split] of [["1280x720 ctx open", 1280, 720, true, false], ["narrow split (~550px pane)", 1400, 800, false, true]]) {
+      for (const [label, w, h, ctxOpen, split] of [["1280x720 ctx open", 1280, 720, true, false], ["narrow split (~550px pane)", 1100, 800, false, true]]) {
         const { context: ctx, page: p } = await openPage({
           label,
           contextOptions: { viewport: { width: w, height: h }, colorScheme: "dark" },
           initScript: `try{localStorage.setItem("vs.vibeMigratedNormal","1");localStorage.setItem("vs.vibePicked","1");localStorage.setItem("vs.context-panel.open","${ctxOpen ? "1" : "0"}");const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}");localStorage.setItem("vs.prefs.v1",JSON.stringify({...p,"app.vibe":"boring","app.theme":"dark"}));}catch{}`,
-          url: `${baseUrl}/?demo=1`,
+          url: `${baseUrl}/?demo=1&team=vibesquad&agent=demo-aud`,
           defaultTimeout: STEP_MS,
         });
         await step(`${label}: open demo-aud composer`, async () => {
-          await p.locator('[data-testid="boring-worker-demo-aud"]').click({ timeout: 15000 });
           await p.locator('[data-testid="boring-composer-bar"]').first().waitFor({ state: "visible", timeout: 10000 });
           await p.waitForFunction(
             () => document.querySelector('[data-testid="boring-agent-header"]')?.getAttribute("data-agent-id") === "demo-aud",
