@@ -3,5 +3,5 @@ type: npc
 schema:
   type: object
   properties:
-    faction: { type: string, pattern: '^fac[.][a-z][a-z0-9_-]*$' }
-    home: { type: string, pattern: '^loc[.][a-z][a-z0-9_-]*$' }
+    faction: { type: string }
+    home: { type: string }

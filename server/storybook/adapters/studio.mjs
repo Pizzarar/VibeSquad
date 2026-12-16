@@ -1,10 +1,18 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import { constants } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import Ajv from "ajv";
 import { parseDocument } from "yaml";
 import { listRepoWorktrees } from "../../team-worktrees.mjs";
+
+const MAX_FILE_BYTES = 256 * 1024;
+const MAX_TOTAL_BYTES = 8 * 1024 * 1024;
+const MAX_ENTRIES = 2048;
+const MAX_ALIAS_COUNT = 16;
+const REGEX_KEYWORDS = new Set(["pattern", "patternProperties", "format"]);
+const ENTITY_KINDS = new Map([["fac", "faction"], ["loc", "location"]]);
 
 const schemaDir = new URL("../studio-schemas/", import.meta.url);
 const layouts = [
@@ -57,15 +65,81 @@ function schemaErrors(validate, data, subject, location, errors) {
   return false;
 }
 
-async function inventory(directory, prefix = "") {
-  const children = await fs.readdir(directory, { withFileTypes: true });
+function fileError(errors, file, message, kind = "studio") {
+  errors.push(loadError("NAR010", { kind, id: file }, { file, pointer: "" }, message));
+}
+
+async function inventory(root, folder, errors) {
   const files = [];
-  for (const child of children) {
-    const name = prefix + child.name;
-    if (child.isDirectory()) files.push(...await inventory(path.join(directory, child.name), name + "/"));
-    else files.push({ name, regular: child.isFile() });
+  let count = 0;
+  let limited = false;
+  async function scan(prefix) {
+    try {
+      const directory = await fs.opendir(path.join(root, prefix));
+      for await (const child of directory) {
+        if (++count > MAX_ENTRIES) {
+          if (!limited) fileError(errors, folder, "Studio entry count exceeds " + MAX_ENTRIES);
+          limited = true;
+          break;
+        }
+        const name = prefix + child.name;
+        if (child.isSymbolicLink()) {
+          fileError(errors, folder + "/" + name, "Symbolic links are not supported in Studio");
+        } else if (child.isDirectory()) {
+          await scan(name + "/");
+          if (limited) break;
+        } else {
+          files.push({ name, regular: child.isFile() });
+        }
+      }
+    } catch (error) {
+      if (!prefix && error.code === "ENOENT") return;
+      fileError(errors, folder + (prefix ? "/" + prefix.slice(0, -1) : ""),
+        "Could not read Studio directory (" + (error.code ?? error.message) + ")");
+    }
   }
+  await scan("");
   return files.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+}
+
+async function readYaml(file, budget) {
+  const info = await fs.lstat(file);
+  if (!info.isFile()) throw new Error("expected a regular YAML file");
+  const handle = await fs.open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = await handle.stat();
+    if (!stat.isFile()) throw new Error("expected a regular YAML file");
+    if (stat.size > MAX_FILE_BYTES) throw new Error("YAML file exceeds " + MAX_FILE_BYTES + " bytes");
+    if (budget.input + stat.size > MAX_TOTAL_BYTES) {
+      throw new Error("Studio YAML total exceeds " + MAX_TOTAL_BYTES + " bytes");
+    }
+    const bytes = Buffer.alloc(stat.size + 1);
+    let offset = 0;
+    while (offset < bytes.length) {
+      const { bytesRead } = await handle.read(bytes, offset, bytes.length - offset);
+      if (!bytesRead) break;
+      offset += bytesRead;
+    }
+    budget.input += stat.size;
+    if (offset > stat.size) throw new Error("YAML file grew during read");
+    return bytes.toString("utf8", 0, offset);
+  } finally {
+    await handle.close();
+  }
+}
+
+function forbiddenKeyword(schema) {
+  const stack = [[schema, "/schema"]];
+  while (stack.length) {
+    const [value, pointer] = stack.pop();
+    if (!value || typeof value !== "object") continue;
+    for (const [key, child] of entries(value)) {
+      const next = pointer + "/" + segment(key);
+      if (REGEX_KEYWORDS.has(key)) return { key, pointer: next };
+      if (child && typeof child === "object") stack.push([child, next]);
+    }
+  }
+  return null;
 }
 
 async function readRecords(root, folder, files, errors) {
@@ -73,6 +147,7 @@ async function readRecords(root, folder, files, errors) {
   const typeAjv = new Ajv({ allErrors: true, strict: false, ownProperties: true, addUsedSchema: false });
   const types = new Map();
   const records = [];
+  const budget = { input: 0, parsed: 0 };
   for (const { name, regular } of files) {
     const layout = layouts.find(([pattern]) => pattern.test(name));
     if (!layout) continue;
@@ -82,11 +157,15 @@ async function readRecords(root, folder, files, errors) {
     let data;
     try {
       if (!regular) throw new Error("expected a regular YAML file");
-      const doc = parseDocument(await fs.readFile(path.join(root, name), "utf8"), { stringKeys: true });
+      const doc = parseDocument(await readYaml(path.join(root, name), budget), { stringKeys: true });
       if (doc.errors.length) throw new Error(doc.errors.map((error) => error.message).join("\n"));
-      const parsed = doc.toJS();
-      // Reject recursive YAML values before schema traversal or cache serialization.
-      JSON.stringify(parsed);
+      const parsed = doc.toJS({ maxAliasCount: MAX_ALIAS_COUNT });
+      // Serializing here also rejects recursive aliases before validation.
+      const bytes = Buffer.byteLength(JSON.stringify(parsed));
+      if (budget.parsed + bytes > MAX_TOTAL_BYTES) {
+        throw new Error("Parsed Studio YAML total exceeds " + MAX_TOTAL_BYTES + " bytes");
+      }
+      budget.parsed += bytes;
       data = parsed;
     } catch (error) {
       errors.push(loadError("NAR010", subjectFor(kind, null, file), location,
@@ -94,7 +173,12 @@ async function readRecords(root, folder, files, errors) {
       continue;
     }
     const subject = subjectFor(kind, data, file);
-    let valid = schemaErrors(kinds.get(kind), data, subject, location, errors);
+    const forbidden = kind === "entity-type" ? forbiddenKeyword(data?.schema) : null;
+    if (forbidden) {
+      errors.push(loadError("NAR010", subject, { file, pointer: forbidden.pointer },
+        "Project schema keyword " + forbidden.key + " is not supported"));
+    }
+    let valid = !forbidden && schemaErrors(kinds.get(kind), data, subject, location, errors);
     if (valid && kind === "entity-type") {
       try {
         const validate = typeAjv.compile(data.schema);
@@ -107,7 +191,14 @@ async function readRecords(root, folder, files, errors) {
     records.push({ ...subject, location, data, valid });
   }
   for (const record of records) {
-    if (!record.valid || record.kind !== "entity" || record.data.deleted) continue;
+    if (!record.valid || record.kind !== "entity") continue;
+    const { id, type, deleted } = record.data;
+    if (!id.startsWith(type + ".")) {
+      record.valid = false;
+      errors.push(loadError("NAR010", { kind: "entity", id }, located(record, "/id"),
+        "Entity ID prefix must match its type " + JSON.stringify(type)));
+    }
+    if (!record.valid || deleted) continue;
     const validate = types.get(record.data.type);
     if (validate) record.valid = schemaErrors(validate, record.data,
       { kind: record.kind, id: record.id }, record.location, errors);
@@ -143,7 +234,7 @@ function makeGraph(records, errors) {
       }
     }
     if (!["entity", "quest", "dialogue"].includes(kind)) continue;
-    const declaration = declare(record, kind === "entity" ? (data.type === "fac" ? "faction" : data.type) : kind, id, data);
+    const declaration = declare(record, kind === "entity" ? (ENTITY_KINDS.get(data.type) ?? data.type) : kind, id, data);
     const first = !symbols.has(id);
     if (first) symbols.set(id, declaration);
     if (kind !== "dialogue") continue;
@@ -242,13 +333,31 @@ async function canonical(candidate) {
   }
 }
 
+function cacheData(index) {
+  const recordNumbers = new Map(index.records.map((record, number) => [record.location.file, number]));
+  const declarationNumbers = new Map(index.declarations.map((declaration, number) => [declaration, number]));
+  const references = (lookup) => Object.fromEntries(entries(lookup)
+    .map(([id, declaration]) => [id, declarationNumbers.get(declaration)]));
+  return {
+    ...index,
+    schemaVersion: 2,
+    declarations: index.declarations.map(({ data, ...declaration }) => ({
+      ...declaration, record: recordNumbers.get(declaration.location.file),
+    })),
+    symbols: references(index.symbols),
+    flags: references(index.flags),
+  };
+}
+
 async function writeCache(index, home, studioRoot) {
   const directory = path.resolve(home, "cache", index.squad);
-  if (inside(studioRoot, await canonical(directory))) throw new Error("Storybook cache must be outside studio");
+  if (inside(studioRoot, directory) || inside(studioRoot, await canonical(directory))) {
+    throw new Error("Storybook cache must be outside studio");
+  }
   await fs.mkdir(directory, { recursive: true });
   const temporary = path.join(directory, ".story-index-" + randomUUID() + ".tmp");
   try {
-    await fs.writeFile(temporary, JSON.stringify(index) + "\n", { flag: "wx" });
+    await fs.writeFile(temporary, JSON.stringify(cacheData(index)) + "\n", { flag: "wx" });
     await fs.rename(temporary, path.join(directory, "story-index.json"));
   } finally {
     await fs.rm(temporary, { force: true });
@@ -267,17 +376,35 @@ export async function loadStudioIndex({ repo, squad, studioDir = "studio",
   const [main] = listRepoWorktrees(repo);
   if (!main || main.bare) throw new Error("Storybook Studio requires a main checkout");
   const checkout = await fs.realpath(main.path);
-  const root = await canonical(path.resolve(checkout, studioDir));
+  if (typeof studioDir !== "string" || path.win32.isAbsolute(studioDir) ||
+      /^[a-z]:/i.test(studioDir) || studioDir.split(/[\\/]/).includes("..")) {
+    throw new Error("Studio folder must be inside the main checkout");
+  }
+  const root = path.resolve(checkout, studioDir);
   if (root === checkout || !inside(checkout, root)) throw new Error("Studio folder must be inside the main checkout");
   const folder = path.relative(checkout, root).split(path.sep).join("/");
   const errors = [];
-  let files = [];
-  try {
-    files = await inventory(root);
-  } catch (error) {
-    if (error.code !== "ENOENT") throw error;
+  let directory = checkout;
+  for (const part of folder.split("/")) {
+    directory = path.join(directory, part);
+    try {
+      const info = await fs.lstat(directory);
+      if (info.isSymbolicLink()) {
+        fileError(errors, folder, "Symbolic links are not supported in the Studio folder path");
+        break;
+      }
+      if (!info.isDirectory()) {
+        fileError(errors, folder, "Could not read Studio directory (ENOTDIR)");
+        break;
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") fileError(errors, folder, "Could not read Studio directory (" + error.code + ")");
+      break;
+    }
   }
-  if (!files.some(({ name }) => /^studio\.ya?ml$/.test(name))) {
+  const files = errors.length ? [] : await inventory(root, folder, errors);
+  if (!errors.some((error) => error.location.file === folder) &&
+      !files.some(({ name }) => /^studio\.ya?ml$/.test(name))) {
     const file = folder + "/studio.yaml";
     errors.push(loadError("NAR010", { kind: "studio", id: file }, { file, pointer: "" }, "Missing studio.yaml"));
   }
