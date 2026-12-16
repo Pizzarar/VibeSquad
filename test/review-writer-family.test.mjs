@@ -717,7 +717,8 @@ test(
 
 const row = (id, usedPct) => ({ id, status: "ok", usedPct, remainingPct: 100 - usedPct });
 
-test("idea-2601: role and legacy review refusals only show the binding quota reset", withEnv(async () => {
+test("idea-2601: role and legacy review refusals only show the binding quota reset", t => withEnv(async () => {
+  t.mock.method(Date, "now", () => Date.parse("2026-12-19T22:32:05.000Z"));
   const dispatchSlots = createDispatchSlots();
   for (let i = 0; i < 4; i++) await dispatchSlots.reserve("claude", "ux-review", { usedPct: 91, hard: 95 }, `ux-${i}`);
   const weekly = "2099-12-31T00:00:00.000Z";
@@ -742,7 +743,7 @@ test("idea-2601: role and legacy review refusals only show the binding quota res
   } finally {
     h.stop?.();
   }
-}));
+})());
 
 test(
   "M3: legacy Review - Gemini on a Claude-written branch, agy past soft only -> stays on agy (no failover to Review - Sonnet, no wait)",
@@ -2041,3 +2042,25 @@ test("W3: a lock on a merged side branch raises stakes and counts the side paren
     assert.ok(metricLines(env.vsHome).some(t => t.startsWith("risk-elevated=persistence ")));
   } finally { h.stop?.(); }
 }));
+
+test("beforeAgentCreate admits Review and UX Review for a Codex writer at 96% and 97%", t => withEnv(async () => {
+  let now = Date.parse("2026-12-17T06:59:59.999Z");
+  t.mock.method(Date, "now", () => now);
+  const h = harness({ usage: [
+    row("claude", 96), row("antigravity-cli", 97), row("agy-claude", 100), row("opencode", 100),
+  ] });
+  try {
+    const spawn = profile => h.spawn({ provider: "claude" }, { labels: LABELS(profile, { [WRITER_FAMILY_LABEL]: "codex" }) });
+    for (const profile of ["Review", "UX Review"]) {
+      assert.equal((await spawn(profile)).config.provider, "claude", profile);
+    }
+    now = Date.parse("2026-12-17T07:00:00.000Z");
+    for (const profile of ["Review", "UX Review"]) {
+      assert.equal((await spawn(profile)).config.provider, "antigravity-cli", profile);
+    }
+    now = Date.parse("2026-12-19T22:32:05.000Z");
+    await assert.rejects(spawn("Review"), { code: "REVIEW_WAITS_WRITER_FAMILY" });
+  } finally {
+    h.stop?.();
+  }
+})());

@@ -1331,15 +1331,15 @@ function capKeyNames(key, routeFamily) {
  * several -> the latest (all must clear). Nothing identifiable as capped -> the earliest future reset (never the
  * latest: an uncapped weekly window must not push the hint days out), else the latest past one.
  * @param {string} routeFamily
- * @param {{usageList?: any[], capMap?: Record<string, any>, now?: number}} [opts]
+ * @param {{usageList?: any[], capMap?: Record<string, any>, role?: string, now?: number}} [opts]
  */
-export function familyResetIso(routeFamily, { usageList = [], capMap = {}, now = Date.now() } = {}) {
+export function familyResetIso(routeFamily, { usageList = [], capMap = {}, role, now = Date.now() } = {}) {
   const toMs = (raw) => {
     if (raw === undefined || raw === null || raw === "") return NaN;
     const n = typeof raw === "number" ? raw : /^\d+(\.\d+)?$/.test(String(raw).trim()) ? Number(raw) : NaN;
     return Number.isFinite(n) ? (n < 1e11 ? n * 1000 : n) : Date.parse(String(raw));
   };
-  const limit = quotaHardLine(routeFamily);
+  const limit = quotaHardLine(routeFamily, undefined, { role, now });
   const num = (x) => (typeof x === "number" && Number.isFinite(x) ? x : null);
   const over = (o) => usageOverLine(o, limit);
   const capped = [];
@@ -1378,15 +1378,16 @@ export function familyResetIso(routeFamily, { usageList = [], capMap = {}, now =
  * Why a family is capped, for the refusal text (idea-1660): "5h window 100% (weekly 76%)" for a quota window, or
  * "manual cap (vs cap)"; "" when unknown.
  * @param {string} routeFamily
- * @param {{usageList?: any[], capMap?: Record<string, any>}} [opts]
+ * @param {{usageList?: any[], capMap?: Record<string, any>, role?: string, now?: number}} [opts]
  */
-export function familyCapDetail(routeFamily, { usageList = [], capMap = {} } = {}) {
+export function familyCapDetail(routeFamily, { usageList = [], capMap = {}, role, now = Date.now() } = {}) {
+  const limit = quotaHardLine(routeFamily, undefined, { role, now });
   let quota = "";
   let quotaResetMs = NaN;
   for (const e of Array.isArray(usageList) ? usageList : []) {
     const ids = [e?.id, e?.provider, e?.sourceId].map((x) => clean(String(x ?? "")));
     if (!ids.some((id) => id && capKeyNames(id, routeFamily))) continue;
-    const bw = bindingQuotaWindows(e, quotaHardLine(routeFamily));
+    const bw = bindingQuotaWindows(e, limit);
     if (!bw) continue;
     const rest = [...bw.binding.filter((x) => x.window !== bw.window), ...bw.others].map((x) => `${x.window} ${x.usedPct}%`);
     quota = `${bw.window} window ${bw.usedPct}%${rest.length ? `; ${rest.join(", ")}` : ""}`;
@@ -1403,7 +1404,7 @@ export function familyCapDetail(routeFamily, { usageList = [], capMap = {} } = {
   if (!quota) return manual;
   if (!manual) return quota;
   // Both bind: name the one whose reset familyResetIso shows (the later one; a manual cap with no reset time never wins).
-  const manualResetMs = Date.parse(familyResetIso(routeFamily, { capMap }));
+  const manualResetMs = Date.parse(familyResetIso(routeFamily, { capMap, role, now }));
   return Number.isFinite(manualResetMs) && (!Number.isFinite(quotaResetMs) || manualResetMs >= quotaResetMs) ? manual : quota;
 }
 

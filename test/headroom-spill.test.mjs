@@ -28,6 +28,7 @@ after(() => {
 });
 const profilesPath = join(dir, "profiles.json");
 const now = Date.parse("2026-12-14T03:00:00Z");
+const afterReviewResets = Date.parse("2026-12-19T22:32:05.000Z");
 const sample = (id, usedPct) => ({ id, usedPct });
 const failure = pool => ({ pool, quota: { overQuota: true, reason: "failed" } });
 const role = "implement";
@@ -263,7 +264,7 @@ test("Review spills past soft Claude while UX Review can still use its last four
   const slots = createDispatchSlots();
   const usage = [sample("claude", 91), sample("antigravity-cli", 95), sample("opencode-go", 10)];
   const hit = (role, writer = "codex") => roleSpawnProfile(role, {
-    ...quotaSnapshot(usage, [], { role }), slots, directClaude: true, writerFamilies: [writer],
+    ...quotaSnapshot(usage, [], { role, now: afterReviewResets }), slots, directClaude: true, writerFamilies: [writer],
   });
   const ux = hit("ux-review");
   assert.equal(ux.route.provider, "claude");
@@ -304,7 +305,7 @@ test("a disabled alternative does not hide a temporary UX Review wait or overrid
   const slots = createDispatchSlots();
   await slots.reserve("claude", "ux-review", { usedPct: 94, hard: 95 }, "last-point");
   const hit = caps => roleSpawnProfile("ux-review", {
-    ...quotaSnapshot([sample("claude", 94)], [], { profilesPath, role: "ux-review" }),
+    ...quotaSnapshot([sample("claude", 94)], [], { profilesPath, role: "ux-review", now: afterReviewResets }),
     profilesPath, slots, caps, writerFamilies: ["codex"],
   }).reviewWaits;
   const waits = hit([]);
@@ -547,5 +548,20 @@ test("every caller model form uses the canonical model for final admission and m
         } finally { stop(); }
       });
     }
+  }
+});
+
+test("Review spills to each pool until its own reset for a Codex writer", () => {
+  const usage = [sample("claude", 96), sample("antigravity-cli", 97), sample("agy-claude", 100), sample("opencode-go", 100)];
+  const roles = { ...ROLE_TABLE, review: { ...ROLE_TABLE.review, providers: ["claude", "antigravity-cli"] } };
+  const claudeReset = Date.parse("2026-12-17T07:00:00.000Z");
+  for (const role of ["Review", "UX Review"]) {
+    const pick = now => roleSpawnProfile(role, {
+      roles, profilesPath, now, directClaude: true, writerFamilies: ["codex"],
+      ...quotaSnapshot(usage, [], { profilesPath, role, now }),
+    });
+    assert.equal(pick(claudeReset - 1).route.spill.chosen, "claude");
+    assert.equal(pick(claudeReset).route.spill.chosen, "antigravity-cli");
+    assert.equal(pick(afterReviewResets).reviewWaits.kind, "capped");
   }
 });

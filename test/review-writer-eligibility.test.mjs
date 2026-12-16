@@ -90,3 +90,14 @@ test("explicit profiles path and active cap file govern default eligibility", t 
   writeFileSync(cappedProvidersPath, JSON.stringify({ capped: { codex: { reason: "quota" } } }));
   assert.equal(available(), 0);
 });
+
+test("W1 counts independent Review headroom until each pool resets", () => {
+  const review = { ...ROLE_TABLE.review, providers: ["claude", "antigravity-cli"] };
+  const usageList = [{ id: "claude", usedPct: 96 }, { id: "antigravity-cli", usedPct: 97 }, { id: "agy-claude", usedPct: 100 }];
+  const claudeReset = Date.parse("2026-12-17T07:00:00.000Z");
+  const agyReset = Date.parse("2026-12-19T22:32:05.000Z");
+  const pools = now => new Set(eligible("codex", { roles: { review }, caps: [], usageList, now }).eligible.map(r => r.pool));
+  assert.deepEqual(pools(claudeReset - 1), new Set(["claude", "antigravity-cli"]));
+  assert.deepEqual(pools(claudeReset), new Set(["antigravity-cli"]));
+  assert.deepEqual(pools(agyReset), new Set());
+});

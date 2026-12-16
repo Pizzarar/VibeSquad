@@ -86,11 +86,11 @@ function quotaRouteState(usage, profilesPath) {
     const list = [...disk.map((id) => ({ id, status: "exhausted", usedPct: 100 })), ...live];
     const opts = { ignoreDiskCaps: true, profilesPath };
     const { caps, softCaps, unknown, quota } = quotaSnapshot(list, [], opts);
-    return { capped: [...new Set([...disk, ...caps])], softCapped: softCaps, quotaUnknown: unknown,
+    return { disk, usageList: live, capped: [...new Set([...disk, ...caps])], softCapped: softCaps, quotaUnknown: unknown,
       margins: Object.fromEntries(Object.entries(quota).filter(([, q]) => !q.overQuota && Number.isFinite(q.usedPct))
         .map(([pool, q]) => [pool, q.hard - q.usedPct])) };
   } catch {
-    return { capped: disk, softCapped: {}, quotaUnknown: [] };
+    return { disk, usageList: [], capped: disk, softCapped: {}, quotaUnknown: [] };
   }
 }
 
@@ -108,7 +108,7 @@ export function getRolesState({ profilesPath, ladderPath, usage } = {}) {
     roles,
     hiddenRoles: Object.keys(loaded.roles).filter((k) => isHiddenRole(k, loaded.roles)),
     ladder,
-    reviewableWriters: reviewableWriterFamilies({ profilesPath, roles: loaded.roles, ladder, caps: quota.capped }),
+    reviewableWriters: reviewableWriterFamilies({ profilesPath, roles: loaded.roles, ladder, caps: quota.disk, usageList: quota.usageList }),
     ladderDefaults: JSON.parse(JSON.stringify(DEFAULT_TIER_LADDER)),
     tiers: [...TIERS],
     efforts: [...EFFORT_VALUES],

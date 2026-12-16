@@ -15,6 +15,7 @@ import {
   counterpartProfileName,
   isProviderOverQuota,
   pickRoleProfile,
+  poolQuota,
   readCappedProviders,
   resolveCappedProvidersPath,
   resolveProfileWithFailover,
@@ -421,4 +422,39 @@ test("legacy spawn migrates retired models and skips models absent from a known 
   assert.equal(missing.profile?.provider, alternate.provider);
   assert.equal(missing.failedOver, true);
   assert.match(missing.reason, /model-unavailable/);
+});
+
+test("temporary hard lines apply only to Review profiles and expire per pool", () => {
+  const resets = {
+    claude: Date.parse("2026-12-17T07:00:00.000Z"),
+    "antigravity-cli": Date.parse("2026-12-19T22:32:05.000Z"),
+  };
+  const usage = [{ id: "claude", usedPct: 96 }, { id: "antigravity-cli", usedPct: 97 }];
+  for (const { id } of usage) {
+    for (const role of ["review", "Review", "ux-review", "UX Review", "Review - Sonnet", "UX Reviewer - Opus"]) {
+      for (const now of [resets.claude - 1, resets.claude, resets["antigravity-cli"]]) {
+        const beforeReset = now < resets[id];
+        const q = poolQuota(id, usage, { role, now });
+        assert.equal(q.hard, beforeReset ? 99 : 95, `${id} ${role} ${now}`);
+        assert.equal(q.overQuota, !beforeReset);
+        assert.equal(q.softOverQuota, beforeReset);
+      }
+      const now = resets[id] - 1;
+      const windows = [{ window: "weekly", usedPct: 98 }, { window: "5h", remainingPct: 1 }];
+      const atLine = [{ id, windows }];
+      const capped = isProviderOverQuota(id, atLine, 95, { role, now });
+      assert.equal(capped.overQuota, true);
+      assert.match(capped.capDetail, /5h window 99%/);
+      assert.equal(isProviderOverQuota(id, atLine, 100, { role, now }).overQuota, false);
+      assert.equal(isProviderOverQuota(id, [{ id, status: "exhausted" }], 95, { role, now }).overQuota, true);
+    }
+    for (const role of ["Implement", "Lead", "Brainstorm", "Planner", "Pre-check", "Art Director", "Art Painter"]) {
+      const q = poolQuota(id, usage, { role, now: resets.claude - 1 });
+      assert.equal(q.hard, 95, role);
+      assert.equal(q.overQuota, true, role);
+    }
+  }
+  const opts = { role: "Review", now: resets.claude - 1 };
+  assert.equal(poolQuota("codex", [{ id: "codex", usedPct: 95 }], opts).overQuota, true);
+  assert.equal(poolQuota("agy-claude", [], opts).hard, 85);
 });
