@@ -74,3 +74,32 @@ html[data-vibe="boring"] .boring-direction-current {
   font-weight: 600;
 }
 html[data-vibe="boring"] .boring-direction-popover:focus-visible { outline: 2px solid var(--accent); }
+html[data-vibe="boring"] .boring-direction-explanations {
+  display: grid;
+  gap: 6px;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+html[data-vibe="boring"] .boring-direction-explanations li {
+  display: grid;
+  grid-template-columns: 66px minmax(0, 1fr);
+  align-items: center;
+  gap: 8px;
+}
+html[data-vibe="boring"] .boring-direction-options:has(.boring-direction-explanations) {
+  display: grid;
+  gap: 8px;
+}
+html[data-vibe="boring"] .boring-direction-options:has(.boring-direction-explanations) .boring-direction-current { justify-self: start; }
+html[data-vibe="boring"] .boring-direction-release-note,
+html[data-vibe="boring"] .boring-direction-choices :is(h3, p, ul) { margin: 0; }
+html[data-vibe="boring"] .boring-direction-choices {
+  display: grid;
+  gap: 6px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+html[data-vibe="boring"] .boring-direction-choices h3 { font-size: inherit; }
+html[data-vibe="boring"] .boring-direction-choices ul { padding-inline-start: 18px; }

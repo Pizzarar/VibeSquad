@@ -3,6 +3,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+import { AUTONOMY_DESCRIPTIONS, AUTONOMY_MODES } from "../server/studio-autonomy-policy.mjs";
 import { readTeamsConfig } from "../server/teams-file.mjs";
 import { directionServer, endpoint, team } from "./helpers/desk-direction.mjs";
 import { ownerHeaders } from "./helpers/local-owner.mjs";
@@ -10,17 +11,48 @@ import { ownerHeaders } from "./helpers/local-owner.mjs";
 for (const theme of ["dark", "light"]) {
   test(`Normal Direction settings persist in ${theme} and navigation never writes teams`, { timeout: 120_000 }, async t => {
     const { home, file, base } = await directionServer(t);
-    const other = { id: "garden", name: "Garden", paths: [], lanes: [], direction: { priority: "park" } };
+    const other = { id: "garden", name: "Garden", paths: [], lanes: [{ id: "garden", name: "Garden hub", hub: true }], direction: { priority: "park" } };
     writeFileSync(file, JSON.stringify({ teams: [team, other], folders: [] }));
     const { chromium } = resolvePlaywright({ npx: false });
     await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
       let readOnly = false;
       const writes = [];
+      const proposalReads = [];
+      const choices = (...records) => [{ id: "p1", choices: records.map(([summary, day], i) => ({
+        id: "c" + i, summary, createdAt: `2026-12-${day}T10:00:00Z`,
+      })) }];
+      let delayGarden = false;
+      let releaseGarden;
+      let gardenPending;
+      const gardenStarted = new Promise(resolve => { gardenPending = resolve; });
       const api = async route => {
         const req = route.request();
-        const { pathname } = new URL(req.url());
+        const { pathname, searchParams } = new URL(req.url());
         if (pathname === "/__vibesquad/health") {
           return route.fulfill({ json: { localAccess: readOnly ? "read-only" : "owner" } });
+        }
+        if (pathname === "/__vibesquad/proposals") {
+          const project = searchParams.get("team");
+          const laneId = searchParams.get("lane");
+          proposalReads.push([project, laneId, req.method()]);
+          if (project === "garden" && laneId === "garden") {
+            if (!delayGarden) return route.fulfill({ json: { ok: true, laneId, proposals: [] } });
+            await new Promise(resolve => {
+              releaseGarden = resolve;
+              gardenPending();
+            });
+            return route.fulfill({ json: { ok: true, laneId, proposals: choices(["Garden choice", 15]) } }).catch(() => {});
+          }
+          if (project === "studio" && laneId === "studio") {
+            return route.fulfill({ json: { ok: true, laneId, proposals: choices(
+              ["Newest studio choice", 16], ["Old studio choice", 11], ["Oldest studio choice", 10],
+            ) } });
+          }
+          if (project === "studio" && laneId === "design") {
+            if (theme === "light") return route.fulfill({ status: 409, json: { ok: false } });
+            return route.fulfill({ json: { ok: true, laneId, proposals: choices(["Design choice", 15]) } });
+          }
+          return route.fulfill({ status: 400, json: { ok: false } });
         }
         if (/^\/(api|__vibesquad)\/teams(\/|$)/.test(pathname) && req.method() !== "GET") writes.push(pathname);
         if (!["/api/teams", endpoint].includes(pathname)) return route.fulfill({ status: 404, json: {} });
@@ -50,16 +82,37 @@ for (const theme of ["dark", "light"]) {
       await inbox.click();
       await directionChip.filter({ hasText: "Priority park" }).waitFor();
       await page.getByTestId("boring-tab-overview").click();
+      assert.deepEqual(proposalReads, []);
       await trigger.click();
+      await menu.getByText("No choices recorded.", { exact: true }).waitFor();
+      assert.deepEqual(proposalReads, [["garden", "garden", "GET"]]);
       assert.equal(await button("Park").getAttribute("aria-pressed"), "true");
+      await trigger.click();
+      delayGarden = true;
+      await trigger.click();
+      await gardenStarted;
       await page.getByRole("button", { name: "Projects", exact: true }).click();
       await page.locator("#station-projects-list").getByRole("button", { name: "Studio", exact: true }).click();
+      releaseGarden();
       await directionChip.waitFor({ state: "detached" });
       await inbox.click();
       await directionChip.waitFor({ state: "detached" });
       await page.getByTestId("boring-tab-overview").click();
       await trigger.click();
       await menu.waitFor();
+      const recent = menu.getByRole("region", { name: "Recent choices" });
+      await recent.getByText("Newest studio choice", { exact: true }).waitFor();
+      assert.deepEqual(await recent.getByRole("listitem").allTextContents(), theme === "light"
+        ? ["Newest studio choice", "Old studio choice", "Oldest studio choice"]
+        : ["Newest studio choice", "Design choice", "Old studio choice"]);
+      assert.equal(await recent.getByText("Some proposal scopes are unavailable.").count(), theme === "light" ? 1 : 0);
+      assert.deepEqual(proposalReads.slice(2).sort(), [["studio", "design", "GET"], ["studio", "studio", "GET"]]);
+      for (const mode of AUTONOMY_MODES) {
+        const option = button(mode[0].toUpperCase() + mode.slice(1));
+        const descriptionId = await option.getAttribute("aria-describedby");
+        assert.equal(await menu.locator(`[id="${descriptionId}"]`).textContent(), AUTONOMY_DESCRIPTIONS[mode]);
+      }
+      await menu.getByText("Release controls are separate from autonomy.").waitFor();
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
       assert.equal(await menu.locator('[aria-pressed="true"]').count(), 0);
       assert.deepEqual(writes, []);
@@ -88,6 +141,7 @@ for (const theme of ["dark", "light"]) {
       await button("Release hold").click();
       await held.waitFor({ state: "hidden" });
       assert.deepEqual(current(), { hold: null, priority: "push", autonomy: "build" });
+      const readCount = proposalReads.length;
       readOnly = true;
       await page.reload();
       await trigger.click();
@@ -96,6 +150,11 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await button("Park").count(), 0);
       await menu.getByText("No hold", { exact: true }).waitFor();
       assert.equal(await button("Hold here").count(), 0);
+      for (const description of Object.values(AUTONOMY_DESCRIPTIONS)) {
+        await menu.getByText(description, { exact: true }).waitFor();
+      }
+      assert.equal(await recent.count(), 0);
+      assert.equal(proposalReads.length, readCount);
       assert.deepEqual(writes, [endpoint, endpoint, endpoint, endpoint]);
     });
   });

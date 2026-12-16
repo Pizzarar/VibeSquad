@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { withFileLock, withFileLockSync } from "./file-lock.mjs";
+import { AUTONOMY_MODES } from "./studio-autonomy-policy.mjs";
 import { isForbiddenRealHome, isForbiddenRepoTeams } from "./test-guard.mjs";
 import { clearConfigWarning, readJsonFileWithBom } from "./user-settings.mjs";
 
@@ -165,7 +166,7 @@ function validateDirection(direction) {
   if (priority !== undefined && !["push", "maintain", "park"].includes(priority)) {
     throw new Error("priority must be push, maintain or park");
   }
-  if (autonomy !== undefined && !["explore", "build", "health", "leave"].includes(autonomy)) {
+  if (autonomy !== undefined && !AUTONOMY_MODES.includes(autonomy)) {
     throw new Error("autonomy must be explore, build, health or leave");
   }
   if (hold != null) {

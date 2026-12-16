@@ -1364,7 +1364,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
               <div className="boring-overview-actions">
                 {view && view.team.id !== UNASSIGNED.id && (
                   <BoringDirectionMenu key={view.team.id} squadId={view.team.id} direction={view.team.direction}
-                    ownerCanEdit={ownerCanEdit} onChange={next => saveTeamDirection(view.team.id, next)} />
+                    ownerCanEdit={ownerCanEdit} onChange={next => saveTeamDirection(view.team.id, next)} team={view.team} />
                 )}
                 <button type="button" className="boring-lane-add boring-overview-add" data-testid="boring-overview-new-lane-btn" onClick={onAddBuddy}>+ New lane</button>
               </div>
