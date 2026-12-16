@@ -658,7 +658,7 @@ test("suite item: a last-run record in a group/other-open or symlinked lock dir 
     clock.t += 1000;
     await engine.tick();
     assert.equal(engine.get(a.id).items[0].state, "done", "the same record counts from a private dir");
-    assert.match(delivered[0]?.text ?? "", /suite \(rn-runner\): done — PASS 5\/5 pass/);
+    assert.match(delivered[0]?.text ?? "", /suite \(rn-runner, pid 111\): done — PASS 5\/5 pass/);
   } finally {
     sb.cleanup();
   }
@@ -684,6 +684,8 @@ test("suite watches ignore foreign and unidentified full runs unless explicitly 
     assert.equal(delivered.length, 1);
     await finish(333, "rn-lead");
     assert.deepEqual(delivered.map((d) => d.setId), [any, bound]);
+    assert.match(delivered[0].text, /suite \(rn-other, pid 111\): done — PASS/);
+    assert.match(delivered[1].text, /suite \(rn-lead, pid 333\): done — PASS/);
   } finally {
     sb.cleanup();
   }
@@ -713,7 +715,7 @@ test("suite item: PASS record = done, FAIL record = done-with-FAIL (pinged), dea
     clock.t += 1000;
     await engine.tick();
     assert.equal(delivered.length, 1);
-    assert.match(delivered[0].text, /suite \(rn-runner\) FAIL/);
+    assert.match(delivered[0].text, /suite \(rn-runner, pid 111\) FAIL/);
     assert.match(delivered[0].text, /1198\/1200 pass, 2 fail; failing: test\/a\.test\.mjs/);
     assert.equal(engine.get(a.id).firedAt, undefined);
 
@@ -784,7 +786,7 @@ test("suite item: only a full run started after registration counts; a queued 17
     await engine.tick();
     let bp = delivered.filter((d) => d.setId === b.id);
     assert.equal(bp.length, 1);
-    assert.match(bp[0].text, /suite FAIL/);
+    assert.match(bp[0].text, /suite \(rn-full, pid 444\) FAIL/);
     writeFileSync(resultFile, JSON.stringify(partial(clock.t)));
     clock.t += MIN;
     engine.onRunnerEvent({ kind: "timeline", agentId: "w-1" });
@@ -797,7 +799,7 @@ test("suite item: only a full run started after registration counts; a queued 17
     bp = delivered.filter((d) => d.setId === b.id);
     assert.equal(bp.length, 2);
     assert.match(bp[1].text, /finished: 1 done, 1 FAIL/);
-    assert.match(bp[1].text, /suite: FAIL — FAIL 1298\/1300/);
+    assert.match(bp[1].text, /suite \(rn-full, pid 444\): FAIL — FAIL 1298\/1300/);
     assert.doesNotMatch(bp[1].text, /17\/17|complete: all/);
 
     // (d) The full run is still going (or not yet seen) when the 17-test run's PASS lands: waiting, not green; the full PASS then completes it.
@@ -829,7 +831,7 @@ test("suite item: only a full run started after registration counts; a queued 17
     await engine.tick();
     const dp = delivered.filter((x) => x.setId === d.id);
     assert.equal(dp.length, 1);
-    assert.match(dp[0].text, /suite stalled \(died\)/);
+    assert.match(dp[0].text, /suite \(rn-full, pid 445\) stalled \(died\)/);
   } finally {
     sb.cleanup();
   }
