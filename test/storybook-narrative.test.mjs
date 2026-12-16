@@ -125,7 +125,8 @@ test("cross-tree goto reaches the target and its successors", async (t) => {
 
 test("an empty authored ID still produces a valid audit subject", async (t) => {
   const options = await fixture(t);
-  await edit(options, "narrative/dialogue/old_signal.yaml", (yaml) => yaml.replace("id: dlg.old_signal", 'id: ""'));
+  await edit(options, "narrative/dialogue/old_signal.yaml", (yaml) =>
+    yaml.replace("schemaVersion: 99", "schemaVersion: 1").replace("id: dlg.old_signal", 'id: ""'));
   const findings = (await lint(options)).filter(({ rule, location }) =>
     rule === "NAR010" && location.file.endsWith("/old_signal.yaml"));
   assert.ok(findings.some(({ location }) => location.pointer === "/id"));

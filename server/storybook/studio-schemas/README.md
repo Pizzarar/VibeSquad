@@ -22,7 +22,7 @@ shared references locally. The `starters/` directory contains the `generic`,
 schemas support `type`, `properties`, `required`, `additionalProperties`, a
 single `items` schema, scalar `enum` and `const`, minimum and maximum bounds,
 and the `title`, `description`, and `default` annotations. There is a limit of
-128 schema nodes and 32 values per `type`, `enum`, or `required` list. Keywords
+256 schema nodes and 128 values per `type`, `enum`, or `required` list. Keywords
 such as `uniqueItems`, `pattern`, and `$ref` are unsupported in project schemas.
 Field names inside `properties` are unrestricted by the keyword list.
 
@@ -32,9 +32,28 @@ IDs use `<type>.<slug>`, such as `npc.ada`, `quest.light_beacon`, and
 Keep deleted entities, quests, and dialogues as tombstones with `deleted: true`
 and their original identifiers. An entity ID prefix must match its declared
 `type`. The `faction` and `home` references must resolve to a faction and a
-location respectively. Studio reads up to 2,048 directory entries, 256 KiB per YAML file, and
-8 MiB each of source and parsed YAML. The loader reports unreadable content,
-symbolic links, and files that exceed those limits as schema errors.
+location respectively. Studio reads up to 174,762 directory entries (the 8 MiB
+source budget divided by 48 bytes per minimal record) and accepts relative paths
+up to 512 bytes. YAML input is limited to 256 KiB and 131,072 lexer tokens per
+file, with totals of 8 MiB of source, 10 MiB of parsed data, and 4,194,304 lexer
+tokens. Dismissal history has its own directory, source, parsed data, and token
+budgets of the same sizes. The parser allows up to 32 levels on
+its syntax stack and 2,048 keys per mapping, at most 256 bytes each. It reports
+duplicate keys and does not expand YAML aliases. Bundled and project schema
+validators stop at the first failure for each record.
+
+The loader keeps up to 256 diagnostics within 256 KiB, including a notice
+when it omits further diagnostics. The loader inventories and reads config,
+entity-type schemas, and flag declarations before bulk story records. A project
+schema that exceeds its limits produces a diagnostic for that schema. Reaching
+a dismissal history limit produces a dismissal diagnostic and leaves reference
+checks available. If a story source limit is reached or the
+graph exceeds 160,000 declarations and edges combined or 48 MiB of graph
+metadata, the index sets `truncated: true` and starts with a truncation
+diagnostic. Parsed records remain available, and the loader omits the graph
+and reference findings. Project schema validation may be incomplete. If
+the disk cache would exceed 64 MiB, the loader replaces it with a stub
+containing the cache limit diagnostic.
 
 Derived caches and indexes live outside `studio/`. The in-memory index and
 disk cache both report `schemaVersion: 2`. The disk cache stores document data
