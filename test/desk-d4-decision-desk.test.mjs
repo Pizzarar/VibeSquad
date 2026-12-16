@@ -46,6 +46,9 @@ writeFileSync(join(dir, "urlSync.mjs"), transformSync("urlSync.ts", readFileSync
 const { urlSyncScreen, urlSyncDecision, deskLandingAtLoad, deskLandingGate } = await import(pathToFileURL(join(dir, "urlSync.mjs")).href);
 
 // Stubs for BoringDecisionDesk.tsx
+stub("ContextChip.mjs", "export const ContextChip = () => null;");
+stub("chatContext.mjs", "export const openContextAnswer = () => {};");
+stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined;");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
 stub("attentionItems.mjs", `export const formatAge = (ts, now = Date.now()) => Number.isFinite(ts) ? Math.max(0, Math.round((now - ts) / 60000)) + "m" : ""; export const stalledCount = () => 0; export const isInNeedsYou = () => false; export const glyphStatusOf = (a) => a.status;`);
@@ -58,7 +61,7 @@ stub("ui.mjs", `export const StatusDot = () => null; export const cleanTitle = (
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
 writeFileSync(join(dir, "decisionFilter.mjs"), transformSync("decisionFilter.ts", readFileSync(join(ROOT, "src", "decisionFilter.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 
-writeFileSync(join(dir, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(join(ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code);
+writeFileSync(join(dir, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(join(ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code.replace("./contextChipLogic.ts", "./contextChipLogic.mjs"));
 const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
 const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)

@@ -754,6 +754,7 @@ html[data-vibe="boring"] .tl-body,
 html[data-vibe="boring"] .tl-user,
 html[data-vibe="boring"] .tl-assistant,
 html[data-vibe="boring"] .composer textarea,
+html[data-vibe="boring"] .vs-context-answer textarea,
 html[data-vibe="boring"] .composer input:not([type="file"]) { font-size: var(--t-body); line-height: var(--lh-body); }
 html[data-vibe="boring"] .tl-tool,
 html[data-vibe="boring"] .drawer-head,
@@ -1522,6 +1523,7 @@ html[data-vibe="boring"] .boring-lane-table .boring-lane-mini.none { box-shadow:
 
 /* ---- B16 composer bar: Normal-mode two-row composer card (textarea on top; attach / secure input / park + provider, model, thinking, mode + send below). ---- */
 html[data-vibe="boring"] .composer-row.boring-composer-row { flex-direction: column; align-items: stretch; gap: 6px; padding: 8px 10px 8px 14px; background: var(--surface-sunken); border: 1px solid var(--border); border-radius: 10px; }
+html[data-vibe="boring"] .vs-context-answer textarea { background: var(--panel-hi); border: 0; border-radius: 10px; min-height: 44px; padding-block: 4px; }
 html[data-vibe="boring"] .boring-composer-row > textarea { width: 100%; min-height: 44px; box-sizing: border-box; padding: 4px 0; resize: vertical; }
 html[data-vibe="boring"] .boring-composer-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; padding-top: 6px; border-top: 1px solid var(--border); }
 html[data-vibe="boring"] .boring-composer-actions { display: flex; align-items: center; gap: 4px; }

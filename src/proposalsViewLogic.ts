@@ -1,7 +1,11 @@
 import type { DocDiff, LessonEntry, LineDiff, ProposalBuildAuthState, ProposalRecord } from "./proposalsViewTypes";
 
-export type ProposalViewMode = "all" | "today-vs-proposed" | "open-assumptions" | "open-dissent" | "compact";
+export type ProposalViewMode = "all" | "today-vs-proposed" | "open-assumptions" | "open-dissent" | "compact" | "authorized";
 export type ViewProposal = ProposalRecord & { authorizationState: ProposalBuildAuthState };
+
+export function buildEligible({ status }: Pick<ProposalRecord, "status">) {
+  return status !== "rejected" && status !== "superseded";
+}
 
 export function getAuthBadgeInfo(proposal: Pick<ProposalRecord, "revision" | "buildAuthorization"> & {
   authorizationState?: ProposalBuildAuthState;
@@ -19,16 +23,18 @@ export function getAuthBadgeInfo(proposal: Pick<ProposalRecord, "revision" | "bu
 
 export function filterProposalsForView(proposals: ViewProposal[], mode: ProposalViewMode) {
   return proposals.flatMap((proposal) => {
-    const comparisons = mode === "all" || mode === "today-vs-proposed" ? proposal.comparisons : [];
-    const assumptions = mode === "all" ? proposal.assumptions : mode === "open-assumptions"
+    if (mode === "authorized" && (!proposal.promise || !buildEligible(proposal) || getAuthBadgeInfo(proposal).state !== "authorized")) return [];
+    const full = mode === "all" || mode === "authorized";
+    const comparisons = full || mode === "today-vs-proposed" ? proposal.comparisons : [];
+    const assumptions = full ? proposal.assumptions : mode === "open-assumptions"
       ? proposal.assumptions.filter((item) => item.status === "unverified") : [];
-    const dissents = mode === "all" ? proposal.dissents : mode === "open-dissent"
+    const dissents = full ? proposal.dissents : mode === "open-dissent"
       ? proposal.dissents.filter((item) => item.status === "open") : [];
-    if (mode !== "all" && mode !== "compact" && !comparisons.length && !assumptions.length && !dissents.length) return [];
+    if (!full && mode !== "compact" && !comparisons.length && !assumptions.length && !dissents.length) return [];
     const { id, title, status, revision } = proposal;
     return [{
       id, title, status, revision, auth: getAuthBadgeInfo(proposal), comparisons, assumptions, dissents,
-      details: mode === "all" ? proposal : undefined,
+      details: full ? proposal : undefined,
       counts: { comparisons: proposal.comparisons.length, assumptions: proposal.assumptions.length, dissents: proposal.dissents.length },
     }];
   });

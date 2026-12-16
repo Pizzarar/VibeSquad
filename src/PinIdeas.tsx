@@ -1,6 +1,8 @@
 // Pinned teams step 6 (docs/PLAN_PINNED_FEATURES.md §5): idea capture. The misroute card
 // ("Send to <Team> ↗ · Dismiss") on a tile and above the focused drawer, the overview "+" idea box,
 // and the toast both report to. Side effects live in src/pinActions.ts.
+import { SourceChatChip } from "./ContextChip";
+import { messageSourceRef, encodeChatTransfer } from "./contextChipLogic";
 import { coordinatorChoices } from "./coordinatorChoices";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { createPortal } from "react-dom";
@@ -53,7 +55,7 @@ export function PinToast() {
 }
 
 // ── Misroute offer (vs:send-to marker in the newest Brainstorm message) ───────
-export type SendToOffer = { id: string; laneId: string; text: string; legacyIds?: string[] };
+export type SendToOffer = { id: string; laneId: string; text: string; legacyIds?: string[]; sourceRef?: string };
 type TimelineEntry = { item: any; seqStart?: number; timestamp?: string };
 
 // Offer per Brainstorm, fed by PinGrid's usePreview loads (tiles and rail) so nothing fetches twice.
@@ -62,9 +64,14 @@ const offerListeners = new Set<() => void>();
 
 export function noteSendTo(agentId: string, entries: TimelineEntry[]) {
   noteSpinOff(agentId, entries);
-  const next = sendToFrom(agentId, entries);
+  const offer = sendToFrom(agentId, entries);
+  const next = offer ? {
+    ...offer,
+    sourceRef: messageSourceRef(agentId, [...entries].reverse().find(entry =>
+      entry.item?.type === "assistant_message" && typeof entry.item.text === "string")),
+  } : null;
   const cur = offers.get(agentId) ?? null;
-  if (cur?.id === next?.id && cur?.text === next?.text) return;
+  if (cur?.id === next?.id && cur?.text === next?.text && cur?.sourceRef === next?.sourceRef) return;
   offers.set(agentId, next);
   offerListeners.forEach((l) => l());
 }
@@ -185,7 +192,7 @@ export function SendToCard({ pin, offer, variant = "tile" }: { pin: Pin; offer: 
     setPreview(false);
     setBusy(true);
     try {
-      showPinToast(await sendIdeaToTeam(offer.laneId, offer.text, pin.lane.name));
+      showPinToast(await sendIdeaToTeam(offer.laneId, encodeChatTransfer(offer.text, offer.sourceRef, pin.lane.name), pin.lane.name));
       dismissSendTo(offer.id);
       setHidden(true);
     } catch (e) {
@@ -196,6 +203,7 @@ export function SendToCard({ pin, offer, variant = "tile" }: { pin: Pin; offer: 
   };
   return (
     <div className={`pin-send-to ${variant}`} data-testid={`pin-send-to-${pin.lane.id}`} onClick={(e) => e.stopPropagation()}>
+      <SourceChatChip sourceRef={offer.sourceRef} chat={pin.lane.name} />
       <span className="pin-send-to-text" title={offer.text}>
         {lines[0]}
       </span>

@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { ContextChip, SourceChatChip } from "./ContextChip";
 import type { ProposalRecord } from "./proposalsViewTypes";
 import { showPinToast } from "./PinIdeas";
 import "./applyToPromise.css";
@@ -83,7 +84,7 @@ function CaptureForm({ source, close }: { source: Source; close: () => void }) {
       onCancel={event => { event.preventDefault(); if (!saving) close(); }}>
       <form onSubmit={submit}>
         <h2 id="promise-heading">Apply to Promise</h2>
-        <span>{teamId} › {laneId}</span>
+        <div><ContextChip teamId={teamId} laneId={laneId} /> <SourceChatChip sourceRef={source.sourceRef} /></div>
         <blockquote tabIndex={0} aria-label="Source excerpt">{text}</blockquote>
         {!choices && !error && <span role="status">Loading promises…</span>}
         {choices && <>

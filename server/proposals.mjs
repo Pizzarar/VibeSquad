@@ -440,6 +440,24 @@ function eligibleForBuild(proposal) {
   return proposal.status !== "rejected" && proposal.status !== "superseded";
 }
 
+function promisePrerequisiteReason(proposal) {
+  if (!eligibleForBuild(proposal)) return `proposal_${proposal.status}`;
+  // Stored terms have already passed checkPromise.
+  if (!proposal.promise) return "promise_missing";
+}
+
+function promiseAuthorizationReason(proposal) {
+  const reason = promisePrerequisiteReason(proposal);
+  if (reason) return reason;
+  const state = proposalBuildAuthState(proposal);
+  if (state === "none") return "not_authorized";
+  if (state !== "authorized") return `authorization_${state}`;
+}
+
+export function laneHasAuthorizedPromise(doc) {
+  return !doc.unreadable && doc.proposals.some((proposal) => !promiseAuthorizationReason(proposal));
+}
+
 export function assertAuthorizedPromise(teamId, laneId, proposalId, rootDir, baseDir) {
   const doc = readLaneProposals(teamId, laneId, rootDir, baseDir);
   const proposal = doc.proposals.find((record) => record.id === proposalId) ?? null;
@@ -448,22 +466,13 @@ export function assertAuthorizedPromise(teamId, laneId, proposalId, rootDir, bas
     promiseId: proposalId, revision: proposal?.revision ?? null, kind: promise?.kind ?? null,
     spendingLimit: promise?.spendingLimit ?? null, deadlineAt: promise?.deadlineAt ?? null, proposal, promise,
   };
-  let reason;
-  if (doc.unreadable) reason = "store_unreadable";
-  else if (!proposal) reason = "proposal_not_found";
-  else if (!eligibleForBuild(proposal)) reason = `proposal_${proposal.status}`;
-  else if (!promise) reason = "promise_missing";
-  else {
-    const state = proposalBuildAuthState(proposal);
-    if (state === "none") reason = "not_authorized";
-    else if (state !== "authorized") reason = `authorization_${state}`;
-  }
+  const reason = doc.unreadable ? "store_unreadable" : !proposal ? "proposal_not_found" : promiseAuthorizationReason(proposal);
   return reason ? { authorized: false, reason, ...details } : { authorized: true, ...details };
 }
 
 export function summarizeLaneProposalStage(doc, opts = {}) {
   const proposals = doc?.proposals ?? [];
-  if (proposals.some((p) => eligibleForBuild(p) && proposalBuildAuthState(p) === "authorized")) return "authorized";
+  if (doc && laneHasAuthorizedPromise(doc)) return "authorized";
   return proposals.length || opts.hasSpec === true ? "exploring" : "captured";
 }
 
@@ -481,7 +490,11 @@ function changeAuthorization(teamId, laneId, input, actor, rootDir, baseDir, cha
 
 export function authorizeProposalBuild(teamId, laneId, input, actor, rootDir, baseDir) {
   return changeAuthorization(teamId, laneId, input, actor, rootDir, baseDir, (proposal, now, owner, note) => {
-    if (!eligibleForBuild(proposal)) {
+    const reason = promisePrerequisiteReason(proposal);
+    if (reason === "promise_missing") {
+      fail("Ask this lane’s Brainstorm to fill in the promise terms.", "PROPOSAL_PROMISE_MISSING", 409);
+    }
+    if (reason) {
       fail("Cannot authorize a rejected or superseded proposal", "PROPOSAL_AUTH_FORBIDDEN_STATUS", 409);
     }
     const { revision } = input;
