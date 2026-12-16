@@ -161,6 +161,7 @@ const ABORT_REASON_MAX = 900;
  */
 export function deferredAbortReason(r) {
   const d = r?.deferred;
+  if (d?.suite) return cleanHead(`the restart deferred on ${suiteDescription(d.suite)}`, ABORT_REASON_MAX);
   const lines = Array.isArray(d?.blocking) && d.blocking.length ? d.blocking
     : (d?.heldAgents ?? []).map((id) => {
       const lead = (d.leads ?? []).find((l) => (l.heldAgents ?? []).includes(id));
@@ -599,7 +600,7 @@ export function progressLine(p, now = Date.now()) {
     const left = Math.round((Date.parse(p.waitDeadline ?? "") - now) / 60_000);
     const who = Array.isArray(p.heldAgents) && p.heldAgents.length ? `: ${p.heldAgents.slice(0, 6).join(", ")}` : "";
     const dl = Number.isFinite(left) ? `, wait deadline ${p.waitDeadline} (${left >= 0 ? `in ${left} min` : `${-left} min ago`}; then held work defers, running turns are cut)` : "";
-    return `${head} for runner idle (${p.running ?? "?"} running, ${p.held ?? "?"} held${who})${dl}; updated ${p.at ?? "?"}`;
+    return `${head} for runner idle (${p.running ?? "?"} running, ${p.held ?? "?"} held${who}${p.suite ? `, waiting for ${suiteDescription(p.suite)}` : ""})${dl}; updated ${p.at ?? "?"}`;
   }
   if (p.phase === "finished") return `${head}${p.ok === false ? " (not ok)" : ""}${p.resultFile ? `, result ${path.basename(p.resultFile)}` : ""}; updated ${p.at ?? "?"}`;
   return `${head}; updated ${p.at ?? "?"}`;

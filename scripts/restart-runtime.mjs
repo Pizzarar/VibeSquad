@@ -872,6 +872,18 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
     markerTimer.unref?.();
     step('marker touched', { file: markerFile });
 
+    // A foreground suite can be invisible to /health, even when owned by
+    // the requester. Keep the existing explicit stop overrides.
+    const slot = opts.wait && !opts.killBackground ? await import('../cli/suite-slot.mjs') : null;
+    const readSuite = () => slot?.liveFullSuite({ env, now: d.now(), alive: d.pidAlive });
+    const deferForSuite = (suite) => {
+      const description = slot.suiteDescription(suite);
+      result.deferred = { suite, blocking: [description], held: 0, heldAgents: [], leads: [], unresolved: [] };
+      step('deferred: full suite still running', { suite });
+      result.errors.push(`deferred: ${description} still running, nothing was stopped`);
+      throw new Error('abort');
+    };
+
     // 2. wait for the runner to go idle: no open turns and no idle agent holding background work (a held park). A runner
     // build without the `held` field reports none.
     if (det.runner.health && opts.wait) {
@@ -903,8 +915,9 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         : criticalGraceDefault(env?.VS_RESTART_CRITICAL_GRACE);
       // idea-604: the last /health as read (the settle below reads its held list the restart request's way).
       let lastHealth = health0;
-      step('waiting for runner idle', { running, held, timeoutSec: opts.waitTimeoutSec, ...(opts.requester ? { requester: opts.requester } : {}) });
-      const waitProgress = () => progress('waiting', { waitDeadline: new Date(deadline).toISOString(), waitTimeoutSec: opts.waitTimeoutSec, running, held, heldAgents: heldAgents.slice(0, 20), ...(critical.length ? { critical: critical.slice(0, 20) } : {}), ...(lastControl ? { control: lastControl } : {}) });
+      let suite = readSuite();
+      step('waiting for runner idle', { running, held, ...(suite ? { suite } : {}), timeoutSec: opts.waitTimeoutSec, ...(opts.requester ? { requester: opts.requester } : {}) });
+      const waitProgress = () => progress('waiting', { waitDeadline: new Date(deadline).toISOString(), waitTimeoutSec: opts.waitTimeoutSec, running, held, ...(suite ? { suite } : {}), heldAgents: heldAgents.slice(0, 20), ...(critical.length ? { critical: critical.slice(0, 20) } : {}), ...(lastControl ? { control: lastControl } : {}) });
       // idea-673: extend or abort the wait (vs restart extend / abort). An extend refreshes the drain to cover the new deadline.
       const applyControl = async () => {
         const c = takeControl(outDir);
@@ -937,6 +950,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       let waitErr = null; // idea-375: a failed /health poll ends the wait; say so instead of a bare 'runner idle'
       const fetchHealth = async () => mine((await runnerCall(det, d, 'GET', '/health', 5000)).body ?? {});
       const applyHealth = (h) => {
+        suite = readSuite();
         lastHealth = h;
         running = h.running ?? running;
         heldAgents = h.heldAgents ?? [];
@@ -944,7 +958,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
         heldWork = h.heldWork ?? {};
         critical = Array.isArray(h.critical) ? h.critical : [];
       };
-      while ((running !== 0 || held > 0) && d.now() < deadline) {
+      while ((running !== 0 || held > 0 || suite) && d.now() < deadline) {
         await d.sleep(2000);
         await applyControl();
         try { applyHealth(await fetchHealth()); } catch (e) { running = 0; held = 0; critical = []; waitErr = e?.message ?? String(e); break; } // runner died on its own (or did not answer)
@@ -1008,6 +1022,10 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
           for (const b of blocking) log(`blocking: ${b}`);
           throw new Error('abort');
         }
+      }
+      if (suite) {
+        const current = readSuite();
+        if (current) deferForSuite(current);
       }
       if (running !== 0 || held > 0 || critical.length > 0) {
         try { result.cutAgents = agentList((await runnerCall(det, d, 'GET', '/agents?full=1')).body).filter((a) => a.status === 'running').map(brief); } catch (e) { fail('list cut agents', e); }
@@ -1176,6 +1194,10 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       clearRunnerFiles(r0.pid);
       return true;
     };
+    // Last check after all async preflight work, including the agent snapshot.
+    // Also covers absent/unhealthy runners. Never defer halfway through a stop.
+    const atStop = readSuite();
+    if (atStop) deferForSuite(atStop);
     if (!(await stopRunner())) throw new Error('runner did not stop');
 
     // 4. stop the server. serve.mjs has no state to flush: its only exit hooks (onServerExit: terminals.mjs, workspace-scripts.mjs)
