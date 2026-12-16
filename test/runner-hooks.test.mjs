@@ -27,7 +27,7 @@ const CWD = path.join(tmp(), 'VibeSquad');
 mkdirSync(CWD, { recursive: true });
 writeFileSync(
   path.join(VS_HOME, 'teams.json'),
-  JSON.stringify({ teams: [{ id: 'vibesquad', name: 'VibeSquad', storybookEnabled: true, lanes: [{ id: 'bug-chaser', paths: ['VibeSquad'] }], paths: ['VibeSquad'] }] }),
+  JSON.stringify({ teams: [{ id: 'vibesquad', name: 'VibeSquad', studioEnabled: true, lanes: [{ id: 'bug-chaser', paths: ['VibeSquad'] }], paths: ['VibeSquad'] }] }),
 );
 
 const { Runner } = await import('../runner/runner.mjs');

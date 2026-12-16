@@ -153,12 +153,15 @@ function questFindingNode(index, finding) {
   return { ...subject, recordKind: "quest", parent, data, location, deleted: quest.deleted };
 }
 
-export async function studioRequest({ key, action, query, resolve, read, signal, rootDir }) {
+export async function studioRequest({ key, action, query, resolve, read, signal, rootDir, origin }) {
   const since = query.get("since");
   if (since !== null && (action !== "index" || !/^[a-z0-9]{1,48}:\d{1,16}$/.test(since))) fail(400, "invalid cursor");
   const id = query.get("id");
   if (action === "node" && (query.getAll("id").length !== 1 || id.length > 512 ||
       !NODE_ID.test(id))) fail(400, "invalid node id");
+  if (action === "findings" && id !== null && (query.getAll("id").length !== 1 || !FINDING_ID.test(id))) {
+    fail(400, "invalid finding id");
+  }
   const input = action === "dismiss" ? dismissal(await read()) : null;
   const send = action === "send-to-lane" ? handoff(await read()) : null;
   const project = await resolve();
@@ -178,7 +181,12 @@ export async function studioRequest({ key, action, query, resolve, read, signal,
   const { index, findings } = await snapshot(repo, key, seq);
   const { truncated } = index;
   if (action === "index") return { seq, changed, truncated, index, findings };
-  if (action === "findings") return { seq, truncated, findings };
+  if (action === "findings") {
+    if (id === null) return { seq, truncated, findings };
+    const finding = findings.find(f => f.id === id);
+    if (!finding) fail(404, "unknown finding");
+    return { seq, truncated, finding };
+  }
   // A partial load retains diagnostics and records but has no reference graph.
   // Neither lookups nor dismissals can rely on the resulting finding set.
   if (truncated) fail(409, index.errors[0].message);
@@ -191,12 +199,23 @@ export async function studioRequest({ key, action, query, resolve, read, signal,
     if (nodeId && !node) fail(404, "unknown node");
     const subject = finding?.subject ?? { id: node.id, kind: node.kind };
     const location = finding ? finding.location : node.location;
-    const deepLink = finding?.deepLink ?? "?" + new URLSearchParams({ squad: key, ws: "storybook", node: subject.id });
-    const card = await addStorybookInboxCard({
+    // Use the exact Studio read endpoint so this URL works before a UI consumer is available.
+    if (!/^https?:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:.]+\])(?::[0-9]{1,5})?$/.test(origin ?? "")) {
+      fail(400, "invalid Storybook server origin");
+    }
+    let deepLink;
+    try {
+      const url = new URL(`/api/storybook/${key}/${finding ? "findings" : "node"}`, origin);
+      url.searchParams.set("id", finding?.id ?? subject.id);
+      deepLink = url.href;
+    } catch {
+      fail(400, "invalid Storybook server origin");
+    }
+    const handoff = await addStorybookInboxCard({
       project: key, laneId: send.laneId, subject, location, deepLink, finding: finding ?? null,
       label: node?.data?.title || node?.data?.name || subject.id,
     }, rootDir);
-    return { ok: true, card };
+    return { ok: true, ...handoff };
   }
   if (action === "node") {
     const related = findings.filter(f => f.subject.id === id);

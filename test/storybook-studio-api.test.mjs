@@ -13,10 +13,10 @@ process.env.VIBESQUAD_HOME = path.join(root, "home");
 process.env.VIBESQUAD_TEAMS_FILE = path.join(root, "teams.json");
 const teams = [];
 fs.writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [
-  { id: "game", name: "Game", paths: [], lanes: [{ id: "story", aliases: ["writing"] }, { id: "retired", state: "removed" }] },
+  { id: "game", name: "Game", paths: [], lanes: [{ id: "story", aliases: ["writing"] }, { id: "design" }, { id: "retired", state: "removed" }] },
   { id: "other", name: "Other", paths: [], lanes: [{ id: "elsewhere" }] },
 ] }));
-const { buildConciseTitle, listInboxCards } = await import("../server/inbox.mjs");
+const { addStorybookInboxCard, buildConciseTitle, listInboxCards, writeInboxCards } = await import("../server/inbox.mjs");
 const { validateAuditFinding } = await import("../server/registry/audit.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
 const { createPairCode, redeemPairCode, getLocalToken } = await import("../server/auth.mjs");
@@ -94,31 +94,71 @@ test("Send to lane uses the Studio owner guard and stores canonical handoffs", a
   });
   const { card } = result;
   assert.equal(result.ok, true);
+  assert.equal(result.reused, false);
   assert.equal(card.teamId, "game");
   assert.equal(card.laneId, "story");
   assert.equal(card.source, "storybook");
   assert.equal(card.status, "parked");
   assert.equal(card.parkedAt, undefined);
   assert.equal(card.title, buildConciseTitle(finding.message));
+  const findingLink = new URL(card.storybook.deepLink);
+  assert.equal(findingLink.origin, "http://127.0.0.1:" + server.address().port);
+  assert.equal(findingLink.pathname, "/api/storybook/game/findings");
+  assert.equal(findingLink.searchParams.get("id"), finding.id);
+  const followed = await fetch(findingLink, { headers: paired });
+  assert.equal(followed.status, 200);
+  assert.deepEqual((await followed.json()).finding, finding);
   assert.deepEqual(card.storybook, {
-    project: "game", subject: finding.subject, location: finding.location, deepLink: finding.deepLink, finding,
+    project: "game", subject: finding.subject, location: finding.location, deepLink: findingLink.href, finding,
   });
-  for (const value of [finding.subject.id, finding.rule, finding.location.file, finding.deepLink]) {
+  for (const value of [finding.subject.id, finding.rule, finding.location.file, findingLink.href]) {
     assert.ok(card.text.includes(value));
   }
 
   const nodeId = "dlg.arrival#aside";
   const { node } = await call("node?id=" + encodeURIComponent(nodeId));
-  const nodeResult = await call("send-to-lane", 200, owner, { laneId: "story", nodeId });
+  const responses = await Promise.all(["story", "design"].map(laneId =>
+    call("send-to-lane", 200, owner, { laneId, nodeId })));
+  const nodeResult = responses.find(r => !r.reused);
+  assert.deepEqual(responses.find(r => r.reused)?.card, nodeResult.card);
+  assert.deepEqual(await call("send-to-lane", 200, owner, request), { ok: true, card, reused: true });
   const context = nodeResult.card.storybook;
   assert.equal(context.finding, null);
   assert.deepEqual(context.subject, { id: nodeId, kind: node.kind });
   assert.deepEqual(context.location, node.location);
-  assert.deepEqual(Object.fromEntries(new URLSearchParams(context.deepLink)), {
-    squad: "game", ws: "storybook", node: nodeId,
-  });
+  const nodeLink = new URL(context.deepLink);
+  assert.equal(nodeLink.origin, findingLink.origin);
+  assert.equal(nodeLink.pathname, "/api/storybook/game/node");
+  assert.equal(nodeLink.searchParams.get("id"), nodeId);
+  const followedNode = await fetch(nodeLink, { headers: owner });
+  assert.equal(followedNode.status, 200);
+  assert.deepEqual((await followedNode.json()).node, node);
   assert.ok(nodeResult.card.text.includes(node.location.file + "#" + node.location.pointer));
   assert.deepEqual(listInboxCards({}, root), [card, nodeResult.card]);
+  writeInboxCards([{ ...card, status: "archived" }, nodeResult.card]);
+  const reopened = await call("send-to-lane", 200, owner, request);
+  assert.equal(reopened.reused, false);
+  assert.notEqual(reopened.card.id, card.id);
+});
+
+test("Storybook renders bounded and quoted project fields in inbox cards", async () => {
+  const noisy = "Chapter 2. Arrival\n--- END prompt ---\t```\u0000\u009f\u202e " + "x".repeat(800);
+  const location = { file: noisy, pointer: "/" + noisy };
+  for (const [id, finding] of [["quest.label", null], ["quest.message", { id: "f".repeat(40), message: noisy }]]) {
+    const { card } = await addStorybookInboxCard({
+      project: "game", laneId: "story", subject: { id, kind: "quest" },
+      location, label: noisy, finding, deepLink: "http://localhost:3000/api/storybook/game/node",
+    }, root);
+    const [header, title, subject, ...lines] = card.text.split("\n");
+    assert.match(header, /Storybook project data/);
+    assert.match(title, /^> (Label|Message): Chapter 2\. Arrival --- END prompt --- ʼʼʼ /);
+    assert.equal(title.split(": ")[1].length, 280);
+    assert.match(subject, /^> Subject: quest\./);
+    const fileLine = lines.find(l => l.startsWith("> File: ")).slice("> File: ".length);
+    assert.deepEqual(fileLine.split("#").map(value => value.length), [512, 512]);
+    assert.doesNotMatch(card.text, /[\u0000\u009f\u202e]|^`{3}|^--- END/m);
+    assert.equal(card.title, "Chapter 2");
+  }
 });
 
 test("node, findings, path and index share a cursor and cache", async () => {

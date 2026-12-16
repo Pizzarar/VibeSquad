@@ -6,6 +6,7 @@
 // ADAPTERS maps team id -> adapter; a project with no adapter (or no resolvable repo) is "unknown" (404).
 import fs from "node:fs";
 import path from "node:path";
+import { ownOrigin } from "../auth.mjs";
 import { ADAPTERS as engineAdapters, assertAdapter } from "./adapter.mjs";
 import { defaultBranch, fetchRepo, makeReader, resolveRef } from "./git-read.mjs";
 import { makeSnapshot } from "./schema.mjs";
@@ -306,7 +307,7 @@ export function handleStorybookRoute(req, res, deps = {}) {
     res.once("close", () => abort.abort());
     const key = project.toLowerCase();
     studioRequest({
-      key, action, rootDir: deps.rootDir, signal: abort.signal, query: new URL(req.url, "http://local").searchParams,
+      key, action, rootDir: deps.rootDir, origin: action === "send-to-lane" ? ownOrigin(req) : null, signal: abort.signal, query: new URL(req.url, "http://local").searchParams,
       resolve: () => resolveProject(key, { ...deps, adapters: { [key]: engineAdapters.studio } }),
       read: () => {
         req.setEncoding?.("utf8"); // preserve characters spanning network chunks

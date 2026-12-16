@@ -665,7 +665,7 @@ interface TeamDef {
   };
   name?: string;
   vibeMode?: boolean;
-  storybookEnabled?: boolean;
+  studioEnabled?: boolean;
   lanes?: { id: string; hub?: boolean; aliases?: string[]; crunch?: boolean }[];
   paths?: string[];
 }
@@ -1651,13 +1651,13 @@ export function firstDispatchMetricText(
   return "first-dispatch context: " + size + " (lead=" + parentId + ", ord=" + (ord ?? "?") + ", provider=" + (parent.provider || "?") + ", model=" + (parent.model || "?") + ")";
 }
 
-const STORYBOOK_DUTIES = "Storybook duties: Put story content under `studio/narrative/`. Scaffold it with `vs story new`. Run `vs story lint` before reporting done. Keep the work open if it introduces new `error` findings.";
+const STORYBOOK_DUTIES = "Storybook duties: Put story content under `studio/narrative/`. Scaffold it with `vs story new`. Run `vs story lint` before reporting done. Keep the work open if it introduces new `error` findings. Use the CLI to query story data when needed.";
 
-export function injectedPrefix(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false, storybookEnabled = false): string {
+export function injectedPrefix(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false, studioEnabled = false): string {
   return [
     EVERYONE_LAYER,
     rolePack(role, cwd, vibeMode, isHub, fromLane),
-    storybookEnabled && STORYBOOK_DUTIES,
+    studioEnabled && STORYBOOK_DUTIES,
   ].filter(Boolean).join("\n\n");
 }
 
@@ -3807,7 +3807,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         st.team = spawnTeamId;
         st.lane = explicitLane;
         const prefix = injectedPrefix(
-          role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch, spawnTeam?.storybookEnabled === true,
+          role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch, spawnTeam?.studioEnabled === true,
         );
         const profileNotes = isHubBuddy ? "" : dedupeNotesAgainst((matchedProfile?.notes ?? "").trim(), prefix);
         let bootPluginChars = 0;
