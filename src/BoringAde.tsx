@@ -1657,7 +1657,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
                     </div>
                   </div>
                   {hubPin && core.deskWorkers.length > 0 && (
-                    <div className="boring-project-desk-workers" role="group" aria-label="Desk workers">
+                    <div role="group" aria-label="Desk workers">
                       {model.deskWorkersNeedsYou > 0 && (
                         <div className="boring-project-desk-attention" data-testid="boring-project-desk-attention">
                           Needs you {badge(model.deskWorkersNeedsYou, model.deskWorkersErr)}
