@@ -115,6 +115,20 @@ function writeDismissal(repo, id, reason) {
   }
 }
 
+// NAR009 links to a step or outcome. These live inside the quest record,
+// while the graph stores their edges on the quest with a JSON Pointer.
+function questFindingNode(index, finding) {
+  if (!finding || !["quest-step", "quest-outcome"].includes(finding.subject.kind)) return;
+  const { subject, location } = finding;
+  const [parent, slug] = subject.id.split("#");
+  const quest = index.symbols[parent];
+  const match = /^\/(steps|outcomes)\/(\d+)$/.exec(location?.pointer);
+  if (!match || quest?.kind !== "quest" || quest.location.file !== location.file) return;
+  const data = quest.data[match[1]]?.[match[2]];
+  if (data?.id !== slug) return;
+  return { ...subject, recordKind: "quest", parent, data, location, deleted: quest.deleted };
+}
+
 export async function studioRequest({ key, action, query, resolve, read, signal }) {
   const since = query.get("since");
   if (since !== null && (action !== "index" || !/^[a-z0-9]{1,48}:\d{1,16}$/.test(since))) fail(400, "invalid cursor");
@@ -140,10 +154,13 @@ export async function studioRequest({ key, action, query, resolve, read, signal 
   if (action === "index") return { seq, changed, index, findings };
   if (action === "findings") return { seq, findings };
   if (action === "node") {
-    const node = index.symbols[id] ?? index.flags[id];
+    const related = findings.filter(f => f.subject.id === id);
+    const node = index.symbols[id] ?? index.flags[id] ?? questFindingNode(index, related[0]);
     if (!node) fail(404, "unknown node");
-    return { seq, node, inbound: index.edges.filter(e => e.target?.id === id),
-      outbound: index.edges.filter(e => e.source.id === id), findings: findings.filter(f => f.subject.id === id) };
+    const outbound = node.recordKind === "quest" && node.parent
+      ? index.edges.filter(e => e.source.id === node.parent && e.location.pointer.startsWith(node.location.pointer + "/"))
+      : index.edges.filter(e => e.source.id === id);
+    return { seq, node, inbound: index.edges.filter(e => e.target?.id === id), outbound, findings: related };
   }
   if (!input) fail(405, "method not allowed");
   if (!findings.some(f => f.id === input.id)) fail(404, "unknown finding");

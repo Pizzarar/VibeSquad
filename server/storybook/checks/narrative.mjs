@@ -12,8 +12,8 @@ function append(map, key, value) {
 }
 
 function reachableFrom(starts, outgoing) {
-  const seen = new Set(starts);
   const pending = [...starts];
+  const seen = new Set(pending);
   for (const node of pending) {
     for (const next of outgoing.get(node) ?? []) {
       if (seen.has(next)) continue;
@@ -25,17 +25,18 @@ function reachableFrom(starts, outgoing) {
 }
 
 function checkDialogue(trees, nodes, starts, outgoing, emit) {
+  // A walk from every entry also covers nodes entered through cross-tree jumps.
+  const reachable = reachableFrom(starts.values(), outgoing);
   for (const tree of trees) {
     const start = starts.get(tree.id);
     // A bad start already has a reference finding. There is no root to walk.
-    const reachable = start && reachableFrom([start], outgoing);
     for (const node of nodes.get(tree.id) ?? []) {
       const { choices, goto, startsQuest, end } = node.data;
       if (!choices?.length && !goto && !startsQuest && end !== true) {
         emit("NAR001", node, node.location, `Node '${node.id}' has no exit.`);
       }
-      if (reachable && !reachable.has(node.id)) {
-        emit("NAR002", node, node.location, `Node '${node.id}' cannot be reached from '${start}'.`);
+      if (start && !reachable.has(node.id)) {
+        emit("NAR002", node, node.location, `Node '${node.id}' cannot be reached from any dialogue entry.`);
       }
     }
   }
@@ -99,7 +100,7 @@ function checkFlags(flags, flagEdges, emit) {
   }
 }
 
-function checkOutcomes(quests, starts, edges, flags, emit) {
+function checkFlagReachability(quests, starts, edges, flags, emit) {
   const obtainable = new Map(flags.map(({ id, data }) => [id, new Set([data.default])]));
   const reads = new Map();
   const writes = new Map();
@@ -125,10 +126,9 @@ function checkOutcomes(quests, starts, edges, flags, emit) {
   const canPass = (gate) => (reads.get(gate) ?? []).every(({ target, value }) => obtainable.get(target.id).has(value));
   const reached = new Set(starts.values());
   const outcomes = quests.flatMap((quest) => {
-    const gates = [quest.id + "/requires", ...quest.data.steps.map((_, i) => quest.id + `/steps/${i}/completeWhen`)];
     return quest.data.outcomes.map((outcome, i) => {
       const pointer = `/outcomes/${i}`;
-      return { quest, outcome, pointer, key: quest.id + pointer, gates };
+      return { quest, outcome, pointer, key: quest.id + pointer };
     });
   });
   const possible = new Set();
@@ -158,12 +158,21 @@ function checkOutcomes(quests, starts, edges, flags, emit) {
         }
       }
     }
-    for (const { key, gates } of outcomes) {
-      if (possible.has(key) || !gates.every(canPass) || !canPass(key + "/requires")) continue;
+    for (const { quest, key } of outcomes) {
+      if (possible.has(key) || !canPass(quest.id + "/requires") || !canPass(key + "/requires")) continue;
       possible.add(key);
       grant(key);
     }
   } while (changed);
+  for (const quest of quests) {
+    for (const [i, step] of quest.data.steps.entries()) {
+      const pointer = `/steps/${i}`;
+      if (canPass(quest.id + pointer + "/completeWhen")) continue;
+      const id = quest.id + "#" + step.id;
+      emit("NAR009", { kind: "quest-step", id }, { file: quest.location.file, pointer },
+        `Step '${id}' requires an unobtainable flag value to complete.`);
+    }
+  }
   for (const { quest, outcome, pointer, key } of outcomes) {
     if (!possible.has(key)) {
       const id = quest.id + "#" + outcome.id;
@@ -194,7 +203,7 @@ function checkInventory(index, emit) {
     const relative = file.slice(index.folder.length + 1);
     const segments = relative.toLowerCase().split("/");
     const name = segments.at(-1);
-    if (segments.includes(".cache") || segments.slice(0, -1).includes("cache")
+    if (segments.includes(".cache") || (segments.length > 1 && segments[0] === "cache")
       || /^(?:(?:story-)?(?:index|cache)\.json|\.story-index-.+\.tmp)$/.test(name)) {
       emit("NAR012", { kind: "file", id: file }, { file, pointer: "" }, `Derived cache file '${file}' belongs outside Studio.`);
     }
@@ -257,7 +266,7 @@ export function run(index) {
   checkDialogue(trees, nodes, starts, outgoing, emit);
   checkQuests(quests, resolved, emit);
   checkFlags(flags, resolved.filter(({ relation }) => relation.startsWith("flag-")), emit);
-  checkOutcomes(quests, starts, resolved, flags, emit);
+  checkFlagReachability(quests, starts, resolved, flags, emit);
   checkInventory(index, emit);
   return [...findings.values()];
 }

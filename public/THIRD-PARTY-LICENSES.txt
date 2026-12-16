@@ -64,9 +64,8 @@ Attribution format used across plans, commits, `CREDITS.md`, and release notes:
 
 ## Storybook Studio dependencies
 
-- **Ajv 8.20.0** by Evgeny Poberezkin (MIT) — Storybook Studio JSON Schema validation for the server and CLI.
+- **Ajv 8.20.0** by `Evgeny Poberezkin` and contributors (MIT) — Storybook Studio JSON Schema validation for the server, CLI, and fixture tests.
 - **yaml 2.9.1** by `eemeli` (ISC) — Storybook Studio YAML parsing for the server and CLI.
-- **Ajv 8.20.0** by `Evgeny Poberezkin` and contributors (MIT) — development-only JSON Schema validation for the Studio fixtures.
 
 ==============================================================================
 Paseo (the project VibeSquad's agent orchestration was originally built on) - Apache-2.0

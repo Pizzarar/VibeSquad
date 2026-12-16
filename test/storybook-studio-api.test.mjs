@@ -13,6 +13,7 @@ process.env.VIBESQUAD_HOME = path.join(root, "home");
 process.env.VIBESQUAD_TEAMS_FILE = path.join(root, "teams.json");
 const teams = [];
 fs.writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [{ id: "game", name: "Game", paths: [], lanes: [] }] }));
+const { validateAuditFinding } = await import("../server/registry/audit.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
 const { createPairCode, redeemPairCode, getLocalToken } = await import("../server/auth.mjs");
 const owner = { "x-vibesquad-token": getLocalToken() };
@@ -80,9 +81,39 @@ test("node, findings, path and index share a cursor and cache", async () => {
   assert.equal(card.findings[0].rule, "NAR002");
   assert.deepEqual(await call("path"), { project: "cards", supported: false, steps: [] });
   const cache = path.join(process.env.VIBESQUAD_HOME, "cache/cards/story-index.json");
+  for (const finding of lint.findings) {
+    assert.equal(finding.domain, "narrative");
+    assert.deepEqual(validateAuditFinding(finding), { ok: true, errors: [] });
+  }
+  const disk = JSON.parse(fs.readFileSync(cache, "utf8"));
+  assert.equal(disk.schemaVersion, 2);
+  const declaration = disk.declarations[disk.symbols[card.node.id]];
+  assert.deepEqual(declaration.location, card.node.location);
+  assert.deepEqual(disk.records[declaration.record].data.nodes.aside, card.node.data);
   const before = fs.statSync(cache).ino;
   await call("index");
   assert.equal(fs.statSync(cache).ino, before);
+});
+
+test("quest step and outcome deep links resolve their JSON pointers and only their own edges", async () => {
+  const { call, studio } = fixture("gates");
+  const file = path.join(studio, "narrative/quests/light_beacon.yaml");
+  fs.writeFileSync(file, fs.readFileSync(file, "utf8").replace("    dialogue: dlg.workshop",
+    "    dialogue: dlg.workshop\n    completeWhen: { flags: { has_oil: true } }"));
+  const { findings } = await call("findings");
+  for (const [kind, pointer, slug] of [["quest-step", "/steps/0", "inspect"], ["quest-outcome", "/outcomes/0", "lit"]]) {
+    const finding = findings.find(f => f.subject.kind === kind);
+    const id = new URLSearchParams(finding.deepLink).get("node");
+    const card = await call("node?id=" + encodeURIComponent(id));
+    assert.deepEqual(card.findings, [finding]);
+    assert.equal(card.node.kind, kind);
+    assert.equal(card.node.location.pointer, pointer);
+    assert.equal(card.node.data.id, slug);
+    assert.equal(card.node.parent, "quest.light_beacon");
+    assert.ok(card.outbound.length > 0);
+    assert.ok(card.outbound.every(edge => edge.location.pointer.startsWith(pointer + "/")));
+  }
+  await call("node?id=quest.light_beacon%23missing", 404);
 });
 
 test("traversal, bad keys, invalid dismissal inputs and unknown subjects", async () => {

@@ -3,7 +3,10 @@
 // AuditFinding keeps {signal, severity, entityId, lane, msg, source} and adds
 // {id, domain, rule, confidence, subject:{kind,id}, location:{file,pointer}, message,
 // deepLink, firstSeen, dismissed}. A missing location, link, or first observation
-// is null. dismissed is null or {by, at, reason}; message mirrors msg.
+// is null. location.pointer is a JSON Pointer ("" means the file root).
+// Line-only sources retain their line in source.line. EFI uses domain "narrative".
+// confidence is "deterministic", "heuristic", or "llm".
+// dismissed is null or {by, at, reason}; message mirrors msg.
 // The id hashes the rule, subject, and location, independent of dismissal and time.
 //
 // Signals (docs/research/storybook-studio-pitch-2026-11-24.md §3):
@@ -43,6 +46,15 @@ const NOT_FINAL = new Set(PRODUCTION_STATES.filter((s) => s !== "missing" && s !
 
 const isStr = (v) => typeof v === "string";
 const isObj = (v) => v && typeof v === "object" && !Array.isArray(v);
+const isPointer = (pointer) => isStr(pointer) && /^(?:\/(?:[^~/]|~[01])*)*$/u.test(pointer);
+
+export function isDismissalTimestamp(value) {
+  if (!isStr(value) || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/u.test(value)) return false;
+  if (!Number.isFinite(Date.parse(value)) || value.slice(11, 13) === "24") return false;
+  const date = value.slice(0, 10);
+  return new Date(date).toISOString().slice(0, 10) === date;
+}
+
 const isSource = (s) => isObj(s) && isStr(s.path) && s.path !== "" && (s.line === null || (Number.isInteger(s.line) && s.line >= 1));
 
 /** One audit finding. Throws on a bad signal/severity (a programming error, not a data finding). */
@@ -50,7 +62,7 @@ export function makeAuditFinding({
   signal, severity, entityId = null, lane = null, msg, source = null,
   domain = lane ?? "registry", rule = signal, confidence = "deterministic",
   subject = { kind: entityId ? "entity" : "source", id: entityId ?? source?.path ?? rule },
-  location = source ? { file: source.path, pointer: source.line === null ? "" : String(source.line) } : null,
+  location = source ? { file: source.path, pointer: "" } : null,
   deepLink = null, firstSeen = null, dismissed = null,
 }) {
   if (!SIGNALS.includes(signal)) throw new TypeError(`audit signal ${JSON.stringify(signal)} must be one of ${SIGNALS.join("|")}`);
@@ -77,14 +89,14 @@ export function validateAuditFinding(f) {
   for (const field of ["domain", "rule"]) {
     if (!isStr(f[field]) || !f[field]) errors.push(`${field} must be a non-empty string`);
   }
-  if (!["deterministic", "heuristic"].includes(f.confidence)) errors.push("invalid confidence");
+  if (!["deterministic", "heuristic", "llm"].includes(f.confidence)) errors.push("invalid confidence");
   if (!isObj(f.subject) || !isStr(f.subject.kind) || !f.subject.kind || !isStr(f.subject.id) || !f.subject.id) errors.push("subject must be {kind,id}");
-  if (f.location !== null && (!isObj(f.location) || !isStr(f.location.file) || !f.location.file || !isStr(f.location.pointer))) errors.push("location must be {file,pointer} or null");
+  if (f.location !== null && (!isObj(f.location) || !isStr(f.location.file) || !f.location.file || !isPointer(f.location.pointer))) errors.push("location must be {file,pointer} with a JSON pointer, or null");
   if (f.message !== f.msg) errors.push("message must match msg");
   if (f.deepLink !== null && (!isStr(f.deepLink) || !f.deepLink)) errors.push("deepLink must be a non-empty string or null");
   if (f.firstSeen !== null && (!isStr(f.firstSeen) || !Number.isFinite(Date.parse(f.firstSeen)))) errors.push("firstSeen must be a timestamp or null");
   if (f.dismissed !== null && (!isObj(f.dismissed) || !isStr(f.dismissed.by) || !f.dismissed.by
-    || !isStr(f.dismissed.at) || !Number.isFinite(Date.parse(f.dismissed.at))
+    || !isDismissalTimestamp(f.dismissed.at)
     || !isStr(f.dismissed.reason) || !f.dismissed.reason.trim())) errors.push("dismissed must be {by,at,reason} or null");
   return { ok: errors.length === 0, errors };
 }
@@ -98,13 +110,14 @@ export function auditFromFinding(finding, { project, lane = null } = {}) {
   const ref = finding.entityRef ?? null;
   const entityId = ref ? studioId(project, ref.kind, ref.id) : null;
   const source = finding.source ?? null;
-  const location = source ? { file: source.path, pointer: source.line === null ? "" : `/lines/${source.line}` } : null;
-  // Legacy checks supply prose as the only discriminator for multiple hits at one site.
-  const subject = { kind: ref?.kind ?? "source", id: JSON.stringify([entityId ?? project ?? null, finding.msg]) };
+  // Preserve per-line identity when legacy sources can only point to the file root.
+  const identity = [entityId ?? project ?? null, finding.msg];
+  if (source?.line != null) identity.push(source.line);
+  const subject = { kind: ref?.kind ?? "source", id: JSON.stringify(identity) };
   return makeAuditFinding({
     signal, severity: finding.severity, entityId, lane, msg: finding.msg, source,
     domain: "narrative", rule: finding.check, confidence: HEURISTIC_CHECKS.has(finding.check) ? "heuristic" : "deterministic",
-    subject, location,
+    subject,
   });
 }
 
@@ -128,7 +141,7 @@ export function coverageFindings(snapshot, { lane = null, table = KIND_TABLE } =
     const slots = def.slots.filter((s) => CONTENT_SLOTS.has(s));
     for (const slot of slots) {
       if (productionOf(e, slot, def) === "missing") {
-        out.push(makeAuditFinding({ signal: "coverage", rule: `missing-${slot}`, severity: "warn", entityId: entityStudioId(snapshot.project, e), lane, msg: `${e.kind} ${e.id} is missing its ${slot} slot`, source: e.source ?? null }));
+        out.push(makeAuditFinding({ domain: "narrative", signal: "coverage", rule: `missing-${slot}`, severity: "warn", entityId: entityStudioId(snapshot.project, e), lane, msg: `${e.kind} ${e.id} is missing its ${slot} slot`, source: e.source ?? null }));
       }
     }
   }
@@ -155,7 +168,7 @@ export function artCoverageFindings(snapshot, { lane = null, table = KIND_TABLE 
   const out = [];
   for (const e of ents) {
     if (!ART_CHARACTER_KINDS.has(e.kind) || present.has(`${e.kind}\u0000${e.id}`)) continue;
-    out.push(makeAuditFinding({ signal: "coverage", rule: "missing-art", severity: "info", entityId: entityStudioId(snapshot.project, e), lane, msg: `${e.kind} ${e.id} has no art (portrait or sprite)`, source: e.source ?? null }));
+    out.push(makeAuditFinding({ domain: "narrative", signal: "coverage", rule: "missing-art", severity: "info", entityId: entityStudioId(snapshot.project, e), lane, msg: `${e.kind} ${e.id} has no art (portrait or sprite)`, source: e.source ?? null }));
   }
   return out;
 }
@@ -172,7 +185,7 @@ export function signoffFindings(snapshot, { lane = null, table = KIND_TABLE } = 
     const primary = def.slots[0];
     const state = productionOf(e, primary, def);
     if (state && NOT_FINAL.has(state)) {
-      out.push(makeAuditFinding({ signal: "signoff", rule: "production-status", severity: state === "placeholder" ? "info" : "warn", entityId: entityStudioId(snapshot.project, e), lane, msg: `${e.kind} ${e.id} ${primary} slot is ${state}`, source: e.source ?? null }));
+      out.push(makeAuditFinding({ domain: "narrative", signal: "signoff", rule: "production-status", severity: state === "placeholder" ? "info" : "warn", entityId: entityStudioId(snapshot.project, e), lane, msg: `${e.kind} ${e.id} ${primary} slot is ${state}`, source: e.source ?? null }));
     }
   }
   return out;
