@@ -87,18 +87,9 @@ test("2. Fresh install with empty Paseo seeds the default pack with 0 EFI/ord38/
     assert.equal(loaded.needsSetup, false);
     assert.equal(loaded.profiles.length, DEFAULT_PACK_PROFILES.length);
 
-    const forbidden = /[A-Za-z]:\\/i;
     for (const p of loaded.profiles) {
-      assert.equal(
-        forbidden.test(p.notes.replaceAll("mediapp `C:\\DropOff`", "")),
-        false,
-        `Default note for "${p.name}" matched forbidden project-specific pattern: ${p.notes}`,
-      );
-      assert.deepEqual(detectNoteWarnings(p.notes), []);
+      assert.deepEqual(detectNoteWarnings(p.notes), [], `Default note for "${p.name}"`);
     }
-
-    // A path inside DropOff is still flagged when it names a specific local file.
-    assert.match(detectNoteWarnings("mediapp `C:\\DropOff\\project.md`")[0], /Windows path/);
 
     // Verify that importing a profile with EFI / absolute path triggers the warning
     const dirty = importPaseoProfiles([
@@ -116,6 +107,20 @@ test("2. Fresh install with empty Paseo seeds the default pack with 0 EFI/ord38/
     assert.match(warns[0], /project-specific\? move it to the repo's AGENTS\.md/);
   } finally {
     env.cleanup();
+  }
+});
+
+test("Profile notes exempt the standalone R20 delivery folder from Windows path warnings", () => {
+  const destination = "mediapp `C:\\DropOff`";
+  assert.deepEqual(detectNoteWarnings(`Copy to ${destination} (see R20).`), []);
+  for (const notes of [
+    "C:\\DropOff",
+    "mediapp `C:\\DropOff\\project.md`",
+    `${destination}\\project.md`,
+    `${destination}/project.md`,
+    `${destination} and D:\\project.md`,
+  ]) {
+    assert.match(detectNoteWarnings(notes)[0], /Windows path/, notes);
   }
 });
 

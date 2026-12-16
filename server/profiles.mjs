@@ -271,7 +271,7 @@ export function detectNoteWarnings(notes) {
   if (!text) return [];
   const matches = [];
   // R20 names the shared delivery folder in otherwise portable default notes.
-  const withoutDropOff = text.replaceAll("mediapp `C:\\DropOff`", "");
+  const withoutDropOff = text.replace(/\bmediapp `C:\\DropOff`(?![\\/])/g, " ");
   if (/[A-Za-z]:\\/.test(withoutDropOff)) matches.push("Windows path");
   if (/\/(?:Users|home)\/[^\s/]+/.test(text)) matches.push("Unix home path");
   if (/%TEMP%/i.test(text)) matches.push("%TEMP%");
