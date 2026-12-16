@@ -1,0 +1,184 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test, { after } from "node:test";
+import { parse } from "yaml";
+
+const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-api-"));
+process.env.VIBESQUAD_HOME = path.join(root, "home");
+process.env.VIBESQUAD_TEAMS_FILE = path.join(root, "teams.json");
+const teams = [];
+fs.writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [{ id: "game", name: "Game", paths: [], lanes: [] }] }));
+const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+const { createPairCode, redeemPairCode, getLocalToken } = await import("../server/auth.mjs");
+const owner = { "x-vibesquad-token": getLocalToken() };
+async function pair(role) {
+  const rawCode = createPairCode(undefined, null, { role, allowedTeams: role === "owner" ? null : ["game"] });
+  const device = await redeemPairCode({ rawCode });
+  assert.equal(device.state, "paired");
+  return { authorization: "Bearer " + device.token };
+}
+const paired = await pair("owner");
+const tester = await pair("bug-tester");
+const agent = { "x-vs-agent-id": "lead", "x-vs-agent-token": "good" };
+const mw = createVibesquadMiddleware(root, {
+  storybook: { teams, resolvePath: p => p },
+  verifyAgent: async ({ id }) => ({ id, role: "lead", team: "game", lane: "story" }),
+});
+const server = http.createServer((req, res) => mw(req, res, () => res.writeHead(404).end()));
+await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+after(async () => {
+  await new Promise(resolve => server.close(resolve));
+  fs.rmSync(root, { recursive: true, force: true });
+});
+
+function fixture(project) {
+  const repo = path.join(root, project);
+  execFileSync("git", ["init", "-q", repo]);
+  const studio = path.join(repo, "studio");
+  fs.cpSync(new URL("./fixtures/story/studio/", import.meta.url), studio, { recursive: true });
+  teams.push({ id: project, paths: [repo] });
+  const call = async (route, status = 200, headers = owner, body) => {
+    const res = await fetch("http://127.0.0.1:" + server.address().port + "/api/storybook/" + project + "/" + route, {
+      headers: { ...headers, "content-type": "application/json" }, method: body === undefined ? "GET" : "POST",
+      body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(4000),
+    });
+    const text = await res.text();
+    assert.equal(res.status, status, route + " " + text.slice(0, 180));
+    assert.ok(!text.includes(root));
+    return text && JSON.parse(text);
+  };
+  return { call, studio, repo };
+}
+
+test("all five Studio routes require owner proof, including on loopback", async () => {
+  const { call, studio } = fixture("game");
+  const { findings } = await call("findings");
+  for (const route of ["index", "node?id=dlg.arrival%23aside", "findings", "path", "dismiss"]) {
+    const body = route === "dismiss" ? { id: findings[0].id, reason: "test" } : undefined;
+    for (const headers of [{}, tester, agent]) await call(route, 403, headers, body);
+    await call(route, 200, owner, body);
+    if (body) body.id = findings[1].id;
+    await call(route, 200, paired, body);
+  }
+  assert.equal(fs.readdirSync(path.join(studio, "findings/dismissed")).length, 3);
+  await call("dismiss", 405);
+  await call("index", 405, owner, {});
+});
+
+test("node, findings, path and index share a cursor and cache", async () => {
+  const { call } = fixture("cards");
+  const [graph, card, lint] = await Promise.all([call("index"), call("node?id=dlg.arrival%23aside"), call("findings")]);
+  assert.equal(graph.seq, card.seq);
+  assert.equal(graph.seq, lint.seq);
+  assert.deepEqual(graph.index.symbols["dlg.arrival#aside"], card.node);
+  assert.deepEqual(graph.findings, lint.findings);
+  assert.equal(card.findings[0].rule, "NAR002");
+  assert.deepEqual(await call("path"), { project: "cards", supported: false, steps: [] });
+  const cache = path.join(process.env.VIBESQUAD_HOME, "cache/cards/story-index.json");
+  const before = fs.statSync(cache).ino;
+  await call("index");
+  assert.equal(fs.statSync(cache).ino, before);
+});
+
+test("traversal, bad keys, invalid dismissal inputs and unknown subjects", async () => {
+  const { call } = fixture("hostile");
+  for (const id of ["", "../game", "..%2Fgame", "x%5Cy", "__proto__", "quest.foo%00", "a.b&id=c.d", "a".repeat(513)]) {
+    await call("node?id=" + id, 400);
+  }
+  await call("node", 400);
+  await call("node?id=npc.unknown", 404);
+  await call("index?since=bad", 400);
+  for (const project of ["unknown", "..%2Fgame", "game%5C..", "__proto__", "constructor", "a".repeat(65)]) {
+    await call("../" + project + "/index", 404);
+  }
+  const id = (await call("findings")).findings[0].id;
+  for (const bad of [null, [id], "../" + id, id + ".yaml", id + "\n", id.slice(1), "A".repeat(40)]) {
+    await call("dismiss", 400, owner, { id: bad, reason: "x" });
+  }
+  for (const reason of [undefined, 1, {}, "   ", "a".repeat(2001)]) await call("dismiss", 400, owner, { id, reason });
+  await call("dismiss", 413, owner, { id, reason: "a".repeat(8200) });
+  await call("dismiss", 404, owner, { id: "f".repeat(40), reason: "x" });
+});
+
+test("dismiss writes a versioned record once, ignores forged attribution and refreshes lint", async () => {
+  const { call, studio } = fixture("reasons");
+  const { id } = (await call("findings")).findings[0];
+  const body = { id, by: "spoof", reason: "  intentional\nby: someone else  " };
+  const { dismissed } = await call("dismiss", 200, paired, body);
+  assert.equal(dismissed.by, "owner");
+  assert.equal(dismissed.reason, body.reason.trim());
+  const file = path.join(studio, "findings/dismissed", id + ".yaml");
+  assert.deepEqual(parse(fs.readFileSync(file, "utf8")), { schemaVersion: 1, ...dismissed });
+  assert.deepEqual((await call("findings")).findings.find(f => f.id === id).dismissed, dismissed);
+  await call("dismiss", 409, owner, { id, reason: "replacement" });
+  assert.equal(parse(fs.readFileSync(file, "utf8")).reason, body.reason.trim());
+});
+
+test("dismiss refuses symlinks at every component and at the file", { skip: process.platform === "win32" }, async () => {
+  for (const [i, name] of ["", "findings", "findings/dismissed", "file"].entries()) {
+    const { call, studio } = fixture("link" + i);
+    const { id } = (await call("findings")).findings[0];
+    const target = name === "file" ? path.join(studio, "findings/dismissed", id + ".yaml") : path.join(studio, name);
+    const outside = path.join(root, "outside" + i);
+    if (name !== "file") fs.renameSync(target, outside);
+    fs.symlinkSync(outside, target);
+    await call("dismiss", 409, owner, { id, reason: "x" });
+    assert.equal(fs.existsSync(outside), name !== "file");
+    if (name !== "file") assert.ok(!fs.readdirSync(outside, { recursive: true }).some(f => f.includes(id)));
+  }
+});
+
+test("index long poll delivers graph and lint within 3 seconds after a burst of edits", async () => {
+  const { call, studio } = fixture("live");
+  const { seq, findings } = await call("index");
+  const waiting = call("index?since=" + seq);
+  const quest = path.join(studio, "narrative/quests/collect_shells.yaml");
+  const source = fs.readFileSync(quest, "utf8");
+  const start = performance.now();
+  fs.writeFileSync(quest, source.replace("Collect Sea Glass", "Collect the shells"));
+  fs.writeFileSync(quest, source.replace("Collect Sea Glass", "New title\ngiver: npc.ada"));
+  const update = await waiting;
+  assert.ok(performance.now() - start < 3000);
+  assert.equal(update.changed, true);
+  assert.notEqual(update.seq, seq);
+  assert.equal(update.index.symbols["quest.collect_shells"].data.title, "New title");
+  assert.equal(update.findings.length, findings.length - 1);
+  assert.equal((await call("index?since=" + seq)).seq, update.seq);
+});
+
+test("a gitdir pointer resolves reads and dismissals to the main checkout", async () => {
+  const { call, repo, studio } = fixture("pointer");
+  const pointer = path.join(root, "pointer-checkout");
+  fs.mkdirSync(pointer);
+  fs.writeFileSync(path.join(pointer, ".git"), "gitdir: " + path.join(repo, ".git") + "\n");
+  teams.find(team => team.id === "pointer").paths = [pointer];
+  const { findings } = await call("index");
+  const { id } = findings.find(f => f.rule === "NAR002");
+  await call("dismiss", 200, owner, { id, reason: "intended" });
+  assert.ok(fs.existsSync(path.join(studio, "findings/dismissed", id + ".yaml")));
+  assert.ok(!fs.existsSync(path.join(pointer, "studio")));
+});
+
+test("two viewers share the next cursor for a same-size edit", async () => {
+  const { call, studio } = fixture("viewers");
+  const { seq } = await call("index");
+  const waiting = Promise.all([call("index?since=" + seq), call("index?since=" + seq)]);
+  const quest = path.join(studio, "narrative/quests/collect_shells.yaml");
+  fs.writeFileSync(quest, fs.readFileSync(quest, "utf8").replace("Sea Glass", "SEA GLASS"));
+  const [a, b] = await waiting;
+  assert.equal(a.seq, b.seq);
+  assert.notEqual(a.seq, seq);
+  assert.equal(a.index.symbols["quest.collect_shells"].data.title, "Collect SEA GLASS");
+});
+
+test("watch refuses excessive nesting before invoking the loader", async () => {
+  const { call, studio } = fixture("depth");
+  fs.mkdirSync(path.join(studio, "nested/".repeat(35)), { recursive: true });
+  await call("index", 413);
+  assert.ok(!fs.existsSync(path.join(process.env.VIBESQUAD_HOME, "cache/depth/story-index.json")));
+});
