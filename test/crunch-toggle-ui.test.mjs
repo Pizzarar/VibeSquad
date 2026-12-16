@@ -75,7 +75,7 @@ test("r2: keyed toggles, current-Squad settings target, Normal sb-head 13px, fai
 test("r3: Psycho chip keyed, flip hook resets on Squad change, Storybook-aware current Squad, Normal phone colours", () => {
   assert.ok(src("App.tsx").includes('<CrunchToggle key={props.squadId} teamId={props.squadId} variant="psycho" />'));
   assert.match(src("CrunchToggle.tsx"), /setBusy\(false\); setFailed\(false\); \}, \[teamId\]/);
-  assert.match(src("App.tsx"), /setCurrentSquadId\(resolveCurrentSquad\(view\?\.team\.id, sbTarget\?\.projectId, deviceRole\)\)/);
+  assert.match(src("App.tsx"), /setCurrentSquadId\(resolveCurrentSquad\(view\?\.team\.id, blueprintTarget\?\.projectId\s*\?\?\s*sbTarget\?\.projectId, deviceRole\)\)/);
   const b = src("boring.css");
   assert.match(b, /html\[data-vibe="boring"\] \.btn\.phone-crunch-btn\.on \{[^}]*box-shadow: inset 3px 0 0 var\(--accent\)/);
   assert.match(b, /\.btn\.phone-crunch-btn\[data-failed\] \{ color: var\(--st-err/);

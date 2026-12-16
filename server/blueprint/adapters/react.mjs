@@ -1,0 +1,456 @@
+import { posix } from "node:path";
+import { adapterGraph } from "../schema.mjs";
+
+const screenName = /(?:View|Page|Screen)$/;
+const capitalized = /^[A-Z][\w$]*$/;
+const systemName = /(?:^|[\W_])(?:api|stores?|hooks?|services?|context)(?:[\W_]|$)|(?:Store|Context|Service|Api)$|^use[A-Z]/;
+const noOp = /^(?:\(\)|[\w$]+|\([^)]*\))\s*=>\s*(?:\{\s*(?:return\s*(?:undefined|void\s+0)?\s*;?\s*)?\}|undefined|void\s+0)$/;
+
+function tokenize(source) {
+  // Keep source locations and matched delimiters. Comments, strings, and templates
+  // form single tokens so their contents cannot be mistaken for code.
+  const pattern = /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|`(?:\\[\s\S]|[^`\\])*`|[\w$]+|=>|[^\s]/g;
+  const tokens = [];
+  const stack = [];
+  const opening = new Map([["(", ")"], ["{", "}"], ["[", "]"]]);
+  let line = 1;
+  let offset = 0;
+  for (const match of source.matchAll(pattern)) {
+    while (offset < match.index) if (source[offset++] === "\n") line++;
+    const raw = match[0];
+    if (!raw.startsWith("//") && !raw.startsWith("/*")) {
+      const index = tokens.length;
+      tokens.push({ raw, line, start: offset, end: offset + raw.length, parent: stack.at(-1) });
+      if (opening.has(raw)) stack.push(index);
+      if (opening.get(tokens[stack.at(-1)]?.raw) === raw) tokens[stack.pop()].close = index;
+    }
+    for (const char of raw) if (char === "\n") line++;
+    offset += raw.length;
+  }
+  return tokens;
+}
+
+const rawAt = (tokens, index) => tokens[index]?.raw;
+const literal = (raw) => raw && (/^["']/.test(raw) || (raw.startsWith("`") && !raw.includes("${")))
+  ? raw.slice(1, -1) : undefined;
+
+function valueAt(tokens, index) {
+  const first = tokens[index];
+  if (!first) return [];
+  return first.raw === "{" && first.close != null
+    ? tokens.slice(index + 1, first.close) : [first];
+}
+
+function componentValue(tokens) {
+  const values = tokens.map(({ raw }) => raw);
+  const name = values[0] === "<" ? values[1] : values[0];
+  return capitalized.test(name ?? "") ? name : undefined;
+}
+
+function importBindings(tokens, index) {
+  const bindings = [];
+  let i = index + 1;
+  if (rawAt(tokens, i) === "type") return null;
+  if (/^[\w$]+$/.test(rawAt(tokens, i) ?? "")) bindings.push([tokens[i++].raw, "default"]);
+  if (rawAt(tokens, i) === ",") i++;
+  if (rawAt(tokens, i) === "{") {
+    const close = tokens[i].close;
+    for (i++; close != null && i < close; i++) {
+      if (tokens[i].raw === ",") continue;
+      if (tokens[i].raw === "type" && rawAt(tokens, i + 1) !== "as") {
+        while (i < close && tokens[i].raw !== ",") i++;
+        continue;
+      }
+      const imported = tokens[i].raw;
+      let local = imported;
+      if (rawAt(tokens, i + 1) === "as") {
+        local = tokens[i + 2]?.raw;
+        i += 2;
+      }
+      if (local) bindings.push([local, imported]);
+    }
+    if (close != null) i = close + 1;
+  } else if (rawAt(tokens, i) === "*" && rawAt(tokens, i + 1) === "as") {
+    if (tokens[i + 2]) bindings.push([tokens[i + 2].raw, "*"]);
+    i += 3;
+  }
+  const specifier = rawAt(tokens, i) === "from" && literal(rawAt(tokens, i + 1));
+  return specifier && bindings.length ? { specifier, bindings, line: tokens[index].line } : null;
+}
+
+function defaultExportBinding(tokens, index) {
+  const callee = rawAt(tokens, index) === "React" && rawAt(tokens, index + 1) === "." ? index + 2 : index;
+  let nameIndex = index;
+  let end = index;
+  if (["memo", "forwardRef"].includes(rawAt(tokens, callee)) && rawAt(tokens, callee + 1) === "(") {
+    nameIndex = callee + 2;
+    const close = tokens[callee + 1].close;
+    const afterName = nameIndex + 1;
+    if (close == null || (afterName !== close && rawAt(tokens, afterName) !== ",")) return;
+    end = close;
+  }
+  const name = rawAt(tokens, nameIndex);
+  if (!capitalized.test(name ?? "")) return;
+  const following = tokens[end + 1];
+  if (!following || following.raw === ";" ||
+      (following.line > tokens[end].line && !/^[.(\[\x60?+*/%<>=!&|^,-]/.test(following.raw) &&
+        !["as", "satisfies", "in", "instanceof"].includes(following.raw))) return name;
+}
+
+function collectNamedExports(tokens, index, names) {
+  const close = tokens[index].close;
+  if (close == null || rawAt(tokens, close + 1) === "from") return;
+  for (let i = index + 1; i < close; i++) {
+    const name = tokens[i].raw;
+    if (capitalized.test(name) && ["{", ","].includes(rawAt(tokens, i - 1)) &&
+        [",", "}", "as"].includes(rawAt(tokens, i + 1))) names.add(name);
+  }
+}
+
+function openTag(tokens, index) {
+  const tag = rawAt(tokens, index + 1);
+  if (!/^[\w$][\w$-]*$/.test(tag ?? "")) return;
+  const attrs = new Map();
+  let spread = false;
+  let i = index + 2;
+  while (tokens[i]) {
+    const raw = tokens[i].raw;
+    if (raw === ">" || (raw === "/" && rawAt(tokens, i + 1) === ">")) return { tag, attrs, spread, end: i };
+    if (raw === "{" && tokens[i].close != null) {
+      spread ||= [1, 2, 3].every((offset) => rawAt(tokens, i + offset) === ".");
+      i = tokens[i].close + 1;
+      continue;
+    }
+    if (!/^[\w$-]+$/.test(raw)) return;
+    let name = raw;
+    i++;
+    while (rawAt(tokens, i) === "-" || rawAt(tokens, i) === ":") {
+      name += tokens[i].raw + (rawAt(tokens, i + 1) ?? "");
+      i += 2;
+    }
+    if (rawAt(tokens, i) !== "=") {
+      attrs.set(name, []);
+      continue;
+    }
+    const value = tokens[++i];
+    if (!value) return;
+    attrs.set(name, valueAt(tokens, i));
+    i = (value.raw === "{" ? value.close ?? i : i) + 1;
+  }
+}
+
+function routeObject(tokens, index) {
+  const close = tokens[index].close;
+  if (close == null || !["path", "index", "id", "element", "Component", "children", "loader"].includes(
+    literal(rawAt(tokens, index + 1)) ?? rawAt(tokens, index + 1))) return;
+  const props = new Map();
+  for (let i = index + 1; i < close; i++) {
+    const name = literal(tokens[i].raw) ?? tokens[i].raw;
+    if (rawAt(tokens, i + 1) === ":") {
+      const start = i + 2;
+      i = start;
+      while (i < close && rawAt(tokens, i) !== ",") i = (tokens[i].close ?? i) + 1;
+      props.set(name, tokens.slice(start, i));
+    }
+  }
+  if ((props.has("path") || props.has("index")) && (props.has("element") || props.has("Component") || props.has("children"))) return props;
+}
+
+const jsxExpressionStart = new Set(["return", "=>", "(", "{", "[", "=", ":", "?", "&", "|", ",", ">", ";"]);
+
+function enclosingComponent(module, index) {
+  const owner = module.declarations.findLast(({ name, callable, start, end }) =>
+    start < index && end >= index && (callable || capitalized.test(name)));
+  return owner && capitalized.test(owner.name) ? owner : undefined;
+}
+
+function sourceModule(file, source) {
+  const tokens = tokenize(source);
+  const imports = [];
+  const declarations = [];
+  const namedExports = new Set();
+  let defaultBinding;
+  const tags = [];
+  const routes = [];
+  const calls = [];
+  const jsxStack = [];
+  const jsxFile = /\.[jt]sx$|\.[cm]?js$/.test(file);
+  const objectRoutes = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const { raw, line, parent } = tokens[i];
+    const next = rawAt(tokens, i + 1);
+    if (raw === "import") {
+      const binding = importBindings(tokens, i);
+      if (binding) imports.push(binding);
+    }
+    if (raw === "export" && parent == null) {
+      if (next === "default") defaultBinding = defaultExportBinding(tokens, i + 2);
+      if (next === "{") collectNamedExports(tokens, i + 1, namedExports);
+    }
+    if (["function", "class", "const", "let"].includes(raw) && /^[\w$]+$/.test(next ?? "")) {
+      const defaultExport = rawAt(tokens, i - 1) === "default";
+      let end = i + 2;
+      const callable = raw === "function" || raw === "class";
+      if (callable) {
+        let typeDepth = 0;
+        while (tokens[end]) {
+          const token = tokens[end].raw;
+          if (!typeDepth && ["{", ";", "="].includes(token)) break;
+          if (token === "<") typeDepth++;
+          if (token === ">" && typeDepth) typeDepth--;
+          end = (tokens[end].close ?? end) + 1;
+        }
+        end = tokens[end]?.close ?? end;
+      } else {
+        while (tokens[end] && ![";", "export", "const", "function"].includes(tokens[end].raw)) {
+          if (tokens[end].line > line && ["}", "return"].includes(tokens[end].raw)) break;
+          end = (tokens[end].close ?? end) + 1;
+        }
+        end--;
+      }
+      const exported = defaultExport || rawAt(tokens, i - 1) === "export" ||
+        (rawAt(tokens, i - 1) === "async" && rawAt(tokens, i - 2) === "export");
+      // An unmatched delimiter (for example inside a regex literal) cannot
+      // establish a scope for the rest of the file.
+      let scope = parent;
+      while (scope != null && tokens[scope].close == null) scope = tokens[scope].parent;
+      declarations.push({ name: next, line, start: i, end, defaultExport, exported, topLevel: scope == null, callable });
+    }
+    if (raw === "<" && jsxFile) {
+      const frame = jsxStack.at(-1);
+      const child = frame && frame.end < i && frame.parent === tokens[i].parent;
+      if (next === "/" && child && (rawAt(tokens, i + 2) === (frame.tag || ">"))) {
+        jsxStack.pop();
+      } else if (next !== "/" && (child || !i || jsxExpressionStart.has(rawAt(tokens, i - 1)))) {
+        const jsx = next === ">" ? { tag: "", end: i + 1 } : openTag(tokens, i);
+        // A generic arrow's type parameters can look like a bare JSX tag.
+        if (jsx && (child || rawAt(tokens, jsx.end + 1) !== "(" || jsx.attrs?.size)) {
+          if (jsx.tag) {
+            const text = source.slice(tokens[jsx.end + (tokens[jsx.end].raw === "/" ? 1 : 0)].end);
+            const content = tokens[jsx.end].raw === ">" ? text.match(/^([^<>{}\r\n]{1,200})</)?.[1]?.trim() : undefined;
+            const form = child || (frame && frame.end < i) ? jsxStack.findLast((entry) => entry.tag === "form") : undefined;
+            tags.push({ ...jsx, index: i, line, content, form });
+          }
+          const parentRoute = jsxStack.findLast((entry) => entry.route)?.route;
+          const route = jsx.tag === "Route" ? { attrs: jsx.attrs, line, index: i, parent: parentRoute } : undefined;
+          if (route) routes.push(route);
+          if (tokens[jsx.end].raw === ">") jsxStack.push({ ...jsx, parent: tokens[i].parent, route });
+        }
+      }
+    }
+    if (raw === "{") {
+      const attrs = routeObject(tokens, i);
+      while (objectRoutes.at(-1)?.close < i) objectRoutes.pop();
+      if (attrs) {
+        const route = { attrs, line, index: i, close: tokens[i].close, parent: objectRoutes.at(-1) };
+        routes.push(route);
+        objectRoutes.push(route);
+      }
+    }
+    if (/^(?:navigate|setView|setTab|setActive\w*|push)$/.test(raw) && next === "(") {
+      const target = literal(rawAt(tokens, i + 2));
+      if (target) calls.push({ name: raw, target, line, index: i });
+    }
+  }
+  for (const declaration of declarations) {
+    if (!declaration.topLevel) continue;
+    if (declaration.name === defaultBinding) declaration.defaultExport = true;
+    if (declaration.defaultExport || namedExports.has(declaration.name)) declaration.exported = true;
+  }
+  return { file, source, tokens, imports, declarations, tags, routes, calls, screens: new Map(), bindings: new Map() };
+}
+
+const stem = (file) => posix.basename(file).replace(/\.[^.]+$/, "");
+const normalizedName = (name) => name.replace(screenName, "").replace(/[^a-z0-9]/gi, "").toLowerCase();
+const extensions = ["tsx", "jsx", "ts", "js", "mts", "mjs", "cts", "cjs"];
+function resolveImport(modules, file, specifier) {
+  const base = specifier.startsWith(".") ? posix.join(posix.dirname(file), specifier)
+    : specifier.startsWith("@/") ? "src/" + specifier.slice(2) : null;
+  if (base == null) return;
+  const bare = base.replace(/\.[cm]?[jt]sx?$/, "");
+  return modules.get(base) ?? extensions.map((ext) => modules.get(bare + "." + ext)).find(Boolean) ??
+    extensions.map((ext) => modules.get(bare + "/index." + ext)).find(Boolean);
+}
+
+function addScreen(graph, module, name, line = 1) {
+  if (!module.screens.has(name)) module.screens.set(name, graph.node("screen", name, module.file, line));
+  return module.screens.get(name);
+}
+
+const attr = (attrs, name) => literal(attrs.get(name)?.[0]?.raw);
+function routePath({ attrs, parent }) {
+  const own = attr(attrs, "path");
+  if (own?.startsWith("/")) return own;
+  const base = parent?.path ?? "/";
+  if (attrs.has("index")) return base;
+  return own == null ? undefined : posix.join(base, own);
+}
+const jsxControl = (tag, attrs) => ["button", "a", "Link", "NavLink"].includes(tag) ||
+  (tag === "input" && ["button", "submit"].includes(attr(attrs, "type")?.toLowerCase()));
+const placeholder = (value) => !value || value === "#" || /^javascript:\s*void/i.test(value);
+
+function activeHandler(value, module) {
+  if (!value?.length) return false;
+  const textOf = (tokens) => module.source.slice(tokens[0].start, tokens.at(-1).end);
+  const withoutComments = (text) => text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, "").trim();
+  const text = withoutComments(textOf(value));
+  if (/^(?:undefined|null|false)$/.test(text) || noOp.test(text)) return false;
+  if (value.length !== 1) return true;
+  const declaration = module.declarations.find(({ name }) => name === text);
+  if (!declaration) return true;
+  const { start, end } = declaration;
+  const tokens = module.tokens.slice(start, end + 1);
+  if (tokens[0].raw === "function") {
+    const body = tokens.findIndex(({ raw }) => raw === "{");
+    return body < 0 || !noOp.test("() => " + withoutComments(textOf(tokens.slice(body))));
+  }
+  const equal = tokens.findIndex(({ raw }) => raw === "=");
+  return equal < 0 || equal === tokens.length - 1 || !noOp.test(withoutComments(textOf(tokens.slice(equal + 1))));
+}
+
+function activeAction(value, module) {
+  const path = literal(value?.[0]?.raw);
+  return path === undefined ? activeHandler(value, module) : Boolean(path.trim());
+}
+
+export function scanReact(files, truncated) {
+  const graph = adapterGraph("react", truncated);
+  const modules = new Map([...files].map(([file, source]) => [file, sourceModule(file, source)]));
+  const routeRecords = [];
+  const routeTargets = new Map();
+
+  for (const module of modules.values()) {
+    const name = stem(module.file);
+    const app = /^(?:src\/)?App\.[cm]?[jt]sx?$/i.test(module.file);
+    const pageFile = screenName.test(name) || /(?:^|\/)(?:pages|screens|views)\//i.test(module.file);
+    const topLevel = module.declarations.filter((decl) => decl.topLevel && capitalized.test(decl.name));
+    const primary = topLevel.find((decl) => decl.exported && decl.name === name) ??
+      topLevel.find((decl) => decl.defaultExport);
+    module.primary = primary?.name;
+    // When a file exposes its main component alongside a private View, treat the
+    // View as part of the exported component instead of giving it its own screen.
+    const hasPrivateView = topLevel.some((decl) => !decl.exported && screenName.test(decl.name));
+    for (const decl of topLevel) {
+      if ((screenName.test(decl.name) && (decl.exported || !primary || decl === primary)) ||
+          (decl === primary && hasPrivateView) ||
+          (pageFile && (decl === primary || decl.name === name)) ||
+          (app && decl.name === "App")) addScreen(graph, module, decl.name, decl.line);
+    }
+    if ((pageFile || app) && !module.screens.size && module.tags.length) addScreen(graph, module, name, module.tags[0].line);
+    if (app) for (const node of module.screens.values()) graph.entry(node);
+    for (const { specifier, bindings, line } of module.imports) {
+      const target = resolveImport(modules, module.file, specifier);
+      for (const [local, imported] of bindings) module.bindings.set(local, { target, imported, line });
+    }
+  }
+
+  function component(module, name, create = false) {
+    if (!name) return;
+    const binding = module.bindings.get(name);
+    const target = binding ? binding.target : module;
+    if (!target) return;
+    const declared = binding?.imported === "default"
+      ? target.declarations.find(({ defaultExport }) => defaultExport) : target.declarations.find((decl) => decl.name === (binding?.imported ?? name));
+    const resolved = declared?.name ?? (binding?.imported === "default" ? stem(target.file) : binding?.imported ?? name);
+    return target.screens.get(resolved) ?? (binding?.imported === "default" && target.screens.size === 1
+      ? target.screens.values().next().value : undefined) ??
+      (create && (declared || binding) ? addScreen(graph, target, resolved, declared?.line ?? 1) : undefined);
+  }
+
+  for (const module of modules.values()) {
+    const entry = /^(?:src\/)?(?:main|index)\.[cm]?[jt]sx?$/.test(module.file);
+    if (entry) for (const tag of module.tags) {
+      if (!capitalized.test(tag.tag)) continue;
+      const screen = component(module, tag.tag, true);
+      if (screen) graph.entry(screen);
+    }
+    for (const route of module.routes) {
+      const { attrs, line, index, parent } = route;
+      const path = routePath(route);
+      route.path = path ?? parent?.path;
+      const name = componentValue(attrs.get("element") ?? attrs.get("Component") ?? attrs.get("component") ?? []);
+      const screen = component(module, name, true);
+      if (!screen && path == null) continue;
+      const node = graph.node("screen", screen?.label ?? path ?? "Route", module.file, line,
+        { ...(path && { route: path }), meta: { routeDeclaration: true, ...(attrs.has("index") && { index: true }) } }, [module.file, "route", index]);
+      route.node = node;
+      routeRecords.push(node);
+      if (path) {
+        if (!routeTargets.has(path)) routeTargets.set(path, []);
+        routeTargets.get(path).push(node);
+        if (path === "/") graph.entry(node);
+      }
+      graph.edge(node, screen, "nav", module.file, line, "Route element");
+      const owner = parent?.node ?? module.screens.values().next().value;
+      graph.edge(owner, node, "nav", module.file, line, "Route");
+    }
+  }
+
+  const components = [...modules.values()].flatMap(({ screens }) => [...screens.values()]);
+  const byName = new Map();
+  for (const node of components) {
+    const name = normalizedName(node.label);
+    if (!byName.has(name)) byName.set(name, []);
+    byName.get(name).push(node);
+  }
+  function link(from, target, kind, file, line, label) {
+    const matches = kind === "state" ? byName.get(normalizedName(target)) : routeTargets.get(target.split(/[?#]/)[0]);
+    for (const node of matches ?? []) graph.edge(from, node, kind, file, line, label);
+  }
+
+  for (const module of modules.values()) {
+    const { file, screens, bindings } = module;
+    function ownerAt(index) {
+      const owner = enclosingComponent(module, index);
+      return (owner && screens.get(owner.name)) ?? screens.get(module.primary) ??
+        (screens.size === 1 ? screens.values().next().value : undefined);
+    }
+    for (const [local, { target, imported, line }] of bindings) {
+      if (!target || !systemName.test(target.file.replace(/\.[^.]+$/, "")) && !systemName.test(local)) continue;
+      const name = stem(target.file);
+      const system = graph.node("system", name, target.file,
+        target.declarations.find((decl) => decl.name === imported || (imported === "default" && decl.defaultExport))?.line ?? 1);
+      for (const screen of screens.values()) graph.edge(screen, system, "state", file, line, local);
+    }
+    const controls = [];
+    for (const { tag, attrs, line, index, content, form, spread } of module.tags) {
+      const owner = ownerAt(index);
+      graph.edge(owner, component(module, tag), "nav", file, line, "Render");
+      if (!jsxControl(tag, attrs)) continue;
+      const label = attr(attrs, "aria-label") || attr(attrs, "title") || content || tag;
+      const node = graph.node("control", label, file, line, owner ? { parentId: owner.id } : {}, [file, index]);
+      const to = attrs.get("to");
+      const destinationValue = tag === "a" ? attrs.get("href") : ["Link", "NavLink"].includes(tag)
+        ? (!to?.length || ["null", "undefined"].includes(to[0].raw) ? attrs.get("href") : to)
+        : undefined;
+      const destination = literal(destinationValue?.[0]?.raw);
+      const dynamicDestination = destinationValue?.length && destination === undefined &&
+        !["undefined", "null", "false"].includes(destinationValue[0].raw);
+      const type = attr(attrs, "type")?.toLowerCase();
+      const submits = ["button", "input"].includes(tag) && type === "submit";
+      const defaultSubmit = tag === "button" && !["button", "reset", "submit"].includes(type);
+      const click = activeHandler(attrs.get("onClick"), module);
+      const wiredSubmit = (submits || defaultSubmit) && (activeAction(attrs.get("formAction"), module) ||
+        activeHandler(form?.attrs.get("onSubmit"), module) || activeAction(form?.attrs.get("action"), module));
+      // A menu trigger can open through CSS hover or focus without a JSX handler.
+      const menuTrigger = tag === "button" && ["menu", "true"].includes(attr(attrs, "aria-haspopup"));
+      const wired = click || wiredSubmit || (!submits && (spread || menuTrigger ||
+        ["onPress", "onSelect"].some((key) => activeHandler(attrs.get(key), module)) ||
+        dynamicDestination || !placeholder(destination)));
+      if (!wired) graph.issue(node, "unwired-control");
+      if (!placeholder(destination)) link(node, destination, "nav", file, line, tag);
+      for (const key of ["onClick", "onPress", "onSelect"]) {
+        const handler = attrs.get(key);
+        if (handler?.length) controls.push({ node, start: handler[0].start, end: handler.at(-1).end });
+      }
+    }
+    for (const { name, target, line, index } of module.calls) {
+      const position = module.tokens[index].start;
+      const from = controls.find(({ start, end }) => start <= position && position < end)?.node ?? ownerAt(index);
+      link(from, target, name.startsWith("set") ? "state" : "nav", file, line, name);
+    }
+  }
+  graph.duplicates(routeRecords.filter(({ meta }) => !meta.index), ({ route }) => route?.replace(/\/+$/, "") || (route ? "/" : undefined));
+  graph.duplicates(components, ({ label }) => label.toLowerCase());
+  return graph.finish();
+}

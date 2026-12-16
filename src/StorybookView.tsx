@@ -13,6 +13,7 @@ import {
   EMPTY_SB_SEL, initialSbNav, isSameSbNav, nextSbNav, readSbNav, sbCloseSteps, sheetBackLabel, type SbNavState, type SbQuestMode, type SbTab,
   type EntityIndex, type LoadState, type SbCategory, type SbEntity, type SbFinding, type SbSnapshot, type ListItem,
 } from "./storybookLogic";
+import { closeBlueprint, getBlueprintTarget, takeBlueprintReplace } from "./blueprintNavigation";
 import { closeDarkroom, getDarkroomTarget, takeDarkroomReplace } from "./darkroomNavigation";
 import { ProjectTabs } from "./ProjectTabs";
 import { StorybookHome } from "./StorybookHome";
@@ -37,10 +38,19 @@ let target: Target = null;
 const subs = new Set<() => void>();
 const emit = () => subs.forEach((f) => f());
 // The open Storybook is mirrored in the URL (?sb=<project>) so reload / a shared link / Back+Forward keep it (UX R18 m8).
-const urlProject = (): string | null => (typeof location === "undefined" ? null : new URLSearchParams(location.search).get("sb") || null);
+export function readStorybookProject(search: string) {
+  const params = new URLSearchParams(search);
+  return params.get("sb") || params.get("storybook") || null;
+}
+const urlProject = (): string | null => (typeof location === "undefined" ? null : readStorybookProject(location.search));
 const withSb = (projectId: string | null): string => {
   const p = new URLSearchParams(location.search);
-  if (projectId) p.set("sb", projectId); else p.delete("sb");
+  p.delete("storybook");
+  if (projectId) {
+    p.delete("dr");
+    p.delete("bp");
+    p.set("sb", projectId);
+  } else p.delete("sb");
   const q = p.toString();
   return `${location.pathname}${q ? `?${q}` : ""}${location.hash}`;
 };
@@ -56,9 +66,11 @@ export function takeStorybookReplace(): boolean {
   return r;
 }
 export function openStorybook(projectId: string, name?: string): void {
-  const switching = Boolean(getDarkroomTarget());
-  const owned = !switching || Boolean(history.state?.dr);
+  const switching = Boolean(getDarkroomTarget() || getBlueprintTarget());
+  const owned = !switching || Boolean(history.state?.dr || history.state?.bp);
   if (switching) {
+    closeBlueprint("replace");
+    takeBlueprintReplace();
     closeDarkroom("replace");
     takeDarkroomReplace();
   }

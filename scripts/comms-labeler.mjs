@@ -90,6 +90,7 @@ function modelResult(text, parse = parseLabel) {
   return {
     label: response?.subtype === 'success' && !response.is_error ? parse(response.result) : null,
     usage: validUsage(usage) ? usage : ZERO_USAGE,
+    metered: validUsage(usage) && Number.isFinite(response?.total_cost_usd),
   };
 }
 
@@ -169,12 +170,19 @@ Untrusted quoted data: ${JSON.stringify(context)}`;
 
 export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
   cachePath = path.join(home, 'trust', 'labels.jsonl'), noLlm = false, forceModel = false, useCacheWithoutModel = false, backfill = false,
-  includeCachedLabel = false, reviewRun = oneShotReviewRun, timeoutMs = 45_000, canRequest = () => true } = {}) {
-  const withinDeadline = () => backfill || canRequest();
+  includeCachedLabel = false, reviewRun = oneShotReviewRun, timeoutMs = 45_000, canRequest = () => true,
+  deadline = Infinity, maxBudgetUsd } = {}) {
+  const withinDeadline = () => Date.now() < deadline && (backfill || canRequest());
   const cache = readCache(noLlm && !useCacheWithoutModel ? null : cachePath, cacheKey,
     (entry) => entry.promptVersion === COMMS_PROMPT_VERSION && validLabel(entry.label) && validUsage(entry.usage));
   const pending = new Map();
-  const run = noLlm ? null : reviewRun(PROVIDERS.claude.cli, ARGS);
+  // Reserve a CLI budget for each in-flight attempt before starting it.
+  const requestBudget = maxBudgetUsd === undefined ? null : Math.min(maxBudgetUsd, 0.02);
+  const run = noLlm ? null : reviewRun(PROVIDERS.claude.cli,
+    requestBudget === null ? ARGS : [...ARGS, '--max-budget-usd', String(requestBudget)]);
+  let remainingUsd = maxBudgetUsd;
+  let budgetStopped = false;
+  let unmetered = false;
   let unavailable = false;
 
   async function request(input, key, fallback) {
@@ -185,17 +193,33 @@ export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.j
       let response;
       const inputPrompt = attempt === 0 ? prompt
         : 'Return exactly one valid JSON object. The absence of a subcategory must be encoded as unquoted JSON null.\n' + prompt;
-      try { response = await run({ prompt: inputPrompt, timeoutMs }); } catch {
+      if (requestBudget !== null) {
+        if (budgetStopped || unmetered || remainingUsd < requestBudget) {
+          budgetStopped = true;
+          break;
+        }
+        remainingUsd -= requestBudget;
+      }
+      try {
+        response = await run({
+          prompt: inputPrompt, timeoutMs: Math.min(timeoutMs, Math.max(1, deadline - Date.now())),
+          captureFailureOutput: requestBudget !== null,
+        });
+      } catch {
         // A transport failure uses the same fallback as a nonzero CLI exit.
       }
+      const result = modelResult(response?.text);
+      if (requestBudget !== null) {
+        if (result.metered) remainingUsd += requestBudget - result.usage.usd;
+        else unmetered = true;
+      }
+      usage.tokens += result.usage.tokens;
+      usage.usd += result.usage.usd;
       if (!response?.ok) {
         if (!backfill) unavailable = true;
         break;
       }
-      const result = modelResult(response.text);
       label = result.label;
-      usage.tokens += result.usage.tokens;
-      usage.usd += result.usage.usd;
     }
     if (!label) return usage.tokens || usage.usd ? { ...fallback, runUsage: usage } : fallback;
     if (key && cachePath) {
@@ -206,7 +230,7 @@ export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.j
     return { ...label, regex: fallback.regex, labeler: 'haiku', usage, runUsage: usage };
   }
 
-  return async (input) => {
+  const labelInput = async (input) => {
     const regex = input.regex ?? classifyComms(input.text, input);
     // Apply specific corrections to existing cache hits and fresh model output alike.
     const override = classifyExplicitCommsFeedback(input.text);
@@ -230,6 +254,8 @@ export function createCommsLabeler({ home = process.env.VIBESQUAD_HOME || path.j
     pending.set(key, inflight);
     try { return { ...await inflight, ...override }; } finally { pending.delete(key); }
   };
+  if (requestBudget !== null) labelInput.budgetStatus = () => ({ budgetStopped, unmetered });
+  return labelInput;
 }
 
 export async function labelComms(inputs, labeler) {

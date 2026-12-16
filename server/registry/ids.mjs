@@ -3,7 +3,7 @@
 //   <project>:<kind>:<id>      e.g.  efi:trader:doc   efi:squad:doc   efi:line:rel:doc:friendly
 //
 //   project  the studio project key (the team id, e.g. "efi"): /^[a-z0-9][a-z0-9_-]*$/, no colon
-//   kind     a registry kind name: /^[a-z][a-z0-9_]*$/, no colon
+//   kind     a registry kind name: /^[a-z][a-z0-9_-]*$/, no colon
 //   id       the entity's existing in-project id, verbatim and non-empty; it MAY contain colons (`rel:doc:friendly`),
 //            so parsing splits on the first two colons only
 //
@@ -12,7 +12,7 @@
 // trader and a squad member).
 
 export const PROJECT_RE = /^[a-z0-9][a-z0-9_-]*$/;
-const KIND_RE = /^[a-z][a-z0-9_]*$/;
+const KIND_RE = /^[a-z][a-z0-9_-]*$/;
 
 /** Build a studio ID. Throws TypeError on a malformed project/kind or an empty id. */
 export function studioId(project, kind, id) {

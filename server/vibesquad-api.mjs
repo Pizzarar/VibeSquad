@@ -4,7 +4,7 @@ import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { isProfileDisabled } from "./provider-failover.mjs";
 import { reviewCoverageWarnings } from "./review-eligibility.mjs";
 import { PROVIDER_IDS, modeRow, providerModeKey, providerSwitchIds } from "./provider-registry.mjs";
-import { handleStorybookMarksRoute, handleStorybookRoute } from "./storybook/api.mjs";
+import { handleStorybookMarksRoute, handleStorybookRoute, STUDIO_ROUTE } from "./storybook/api.mjs";
 import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
 import { appendTesterThreadLine, isOwnerPlaytestCard, isTesterCard, OWNER_PLAYTEST_SOURCE, readTesterThread, testerThreadLines } from "./tester-thread.mjs";
@@ -50,6 +50,7 @@ import { isServerSideFsError, withFileLock } from "./file-lock.mjs";
 import { briefRootFor, primaryProjectsDir, resolveProjectPath } from "./brief-path.mjs";
 import { contentRevision, createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
 import { ADE_GATED_READ_PATHS, isUnsafeRoot, handleFileList, handleFsList, handleFsMutation, handleFsWatch, handleFsRead, handleFsResolve, handleSearch } from "./file-search.mjs";
+import { handleBlueprintApi } from "./blueprint/api.mjs";
 import { handleDarkroomAssets, handleDarkroomMutation } from "./darkroom-assets.mjs";
 import { handleSecretInputRequest } from "./secret-input.mjs";
 import {
@@ -627,6 +628,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
     typeof urlOrPath === "string" && urlOrPath.startsWith("/") && !String(pathOrMethod ?? "").startsWith("/")
       ? urlOrPath
       : urlOrPath;
+  if (STUDIO_ROUTE.test(path)) return true; // Studio working-tree content, including paired owner devices
   if (path === RETURN_PATH || path === "/__vibesquad/leave" || isSchedulerPath(path)) return true;
   if (path === "/__vibesquad/push/vapid-public-key") return true; // creates and writes vapid.json on first call
   if (path === "/__vibesquad/devices" || path === "/__vibesquad/pair/pending") return true; // X1 E4a M3: device inventory, pending pairings
@@ -3697,6 +3699,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/darkroom/generated":
       case "/__vibesquad/darkroom/asset":
         return handleDarkroomAssets(req, res, navRoots(rootDir, opts), sendJson);
+      case "/__vibesquad/blueprint/graph":
+        return handleBlueprintApi(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/fs/list":
         return handleFsList(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/fs/resolve":

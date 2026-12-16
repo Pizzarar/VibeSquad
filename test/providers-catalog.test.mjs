@@ -1128,6 +1128,22 @@ test('usage review: oneShotReviewRun resolves text on exit 0', async () => {
   assert.equal(res.text, 'route via gemini');
 });
 
+test('usage review: oneShotReviewRun can collect usage printed by a failed command', async () => {
+  const text = '{"total_cost_usd":0.001}';
+  const res = await oneShotReviewRun('claude', ['-p'])({
+    prompt: 'hi',
+    captureFailureOutput: true,
+    spawnImpl: reviewSpawn((child) => {
+      child.emit('exit', 1);
+      child.stdout.emit('data', text);
+      child.emit('close', 1);
+    }),
+  });
+  assert.equal(res.ok, false);
+  assert.equal(res.error, 'exit 1');
+  assert.equal(res.text, text);
+});
+
 test('usage review: oneShotReviewRun nonzero exit with no stderr -> "exit <code>"', async () => {
   const res = await oneShotReviewRun('agy', ['-p'])({ prompt: 'hi', spawnImpl: reviewSpawn((c) => c.emit('exit', 2)) });
   assert.equal(res.ok, false);
@@ -1947,7 +1963,10 @@ test('usage export keeps the W1 baseline, exclusive cutoff and cached windows se
     assert.ok(md.includes(`## Totals — ${scope}\n`));
     assert.ok(md.includes(`## Savings vs solo workflow — ${scope}\n`));
     assert.ok(md.includes(`- week: ${week} (UTC, inclusive)\n`));
-    assert.doesNotMatch(JSON.stringify(u), /"weekStartDay"|"weekEndDay"|"meteredSpend"/);
+    const { paidWeek, ...rest } = JSON.parse(JSON.stringify(u));
+    const [weekStartDay, weekEndDay] = week.split(' through ');
+    assert.deepEqual(paidWeek, { weekStartDay, weekEndDay });
+    assert.doesNotMatch(JSON.stringify(rest), /"weekStartDay"|"weekEndDay"|"weekEnd"|"meteredSpend"/);
     return md;
   };
   const firstMd = checkScope(first, 'all Squads · all history', '2026-11-25 through 2026-12-01');
@@ -2040,6 +2059,41 @@ test('usage export matches both JSON CLIs and refreshes the scorecards at ten mi
   assert.equal(refreshed.trust.comms.overall.ownerInputs, 2);
   assert.strictEqual(refreshed.w1, concurrent.w1);
   assert.strictEqual(refreshed.trust, concurrent.trust);
+});
+
+test('usage export keeps paidWeek, metered spend and subscription eligibility together across UTC midnight', async () => {
+  const home = tmp();
+  const midnight = Date.parse('2026-12-12T00:00:00Z');
+  let now = midnight - 2;
+  // Injecting git bypasses the rollup cache. Use a short, deterministic TTL.
+  const opts = { home, now: () => now, cacheMs: 5000 };
+  const dir = path.join(home, 'runner', 'agents');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'metered.jsonl'), [
+    { ts: midnight - 7 * 86400_000, type: 'created', provider: 'opencode', model: 'deepseek/deepseek-v4-pro' },
+    { ts: midnight - 7 * 86400_000 + 1, type: 'turn_done', costUsd: 3 },
+    { ts: midnight - 100, type: 'turn_done', costUsd: 5 },
+  ].map(JSON.stringify).join('\n') + '\n');
+  saveUserSettings({ usage: { subscriptions: [
+    { pool: 'opencode', usdPerMonth: 52, since: '2026-12-12' },
+    { pool: 'codex', usdPerMonth: 52, since: '2026-12-11T23:59:59.999Z' },
+  ] } }, home);
+
+  const check = (usage, weekStartDay, weekEndDay, spend, paid, plan) => {
+    const json = JSON.parse(JSON.stringify(usage));
+    assert.deepEqual(json.paidWeek, { weekStartDay, weekEndDay });
+    assert.ok(usageToMarkdown(usage).includes(`- week: ${weekStartDay} through ${weekEndDay} (UTC, inclusive)\n`));
+    const byPool = Object.fromEntries(json.actualCostByPool.map(row => [row.pool, row]));
+    assert.equal(byPool.opencode.meteredSpendUsd, spend);
+    assert.equal(byPool.opencode.paidUsd, paid);
+    assert.equal(byPool.codex.paidUsd, plan);
+  };
+  check(await getUsageExport(opts), '2026-12-05', '2026-12-11', 5, null, null);
+  now = midnight;
+  check(await getUsageExport(opts), '2026-12-05', '2026-12-11', 5, null, null);
+  now += opts.cacheMs;
+  check(await getUsageExport(opts), '2026-12-06', '2026-12-12', 2, 14, 12);
+  check(await getUsageExport({ ...opts, until: '2026-12-11' }), '2026-12-05', '2026-12-11', 5, null, 12);
 });
 
 test('usage export prices configured pools and only adds metered API spend', async () => {

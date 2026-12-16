@@ -725,6 +725,14 @@ Usage:
   vs verdict <reviewerAgentId> --branch <branch> [--cwd <dir>]   merge gate: exit 0 only if the reviewer's own FIRST line is "PASS H/M/L <hash>" and <hash> prefixes git rev-parse <branch>; else non-zero (1 FAIL, 2 no verdict line, 3 hash mismatch/stale review, 4 not a reviewer, 5 branch unresolved)
   vs push-guard check [remote] | install [--force]   shared-master push guard (idea-452): check = would pushing HEAD to <remote>/master pass (exit 1 when it carries another lane's or an untagged merge); install = core.hooksPath=.githooks (pre-push, pre-merge-commit, pre-commit) so every git push of master runs it. Override one merge: git -c vs.pushInclude=<sha> push ... Verdict gate (idea-883): a unit merge into master/main (git merge, and push) needs a reviewer's recorded PASS on the merged tip in this repo's Squad log; docs-only/lead-checked units: the lead overrides with git -c vs.verdictOverride=<tip> on the merge AND the push (each use is logged)
   vs slot run --pool <name> [--max <N>] [--timeout <sec>] [--squad <id>] -- <cmd> [args...]   run <cmd> in a machine-wide N-slot pool (idea-267): waits FIFO for a free slot ("waiting for <pool> slot (N ahead)" every ~30s; N counts only waiters that can block you), passes the exit code through; a dead or silent holder is reclaimed. Godot suites: --pool godot (3 slots; VS_SLOT_MAX_GODOT overrides). --timeout: max wait for a slot, then exit 124. Reservations (idea-578): VS_SLOT_RESERVE_<POOL>=<squad>:<n>[,<squad>:<n>] or none; godot defaults to efi:2, so Squad efi may use all 3 slots and every other Squad together at most 1 (a caller takes a slot only if the unused part of each other Squad's reservation stays free). Your Squad is your agent's team label (VS_AGENT_ID); no agent or an unknown one = shared slots only; --squad <id> sets it. FIFO within each class; a waiter the rule blocks never holds up the waiters behind it
+  vs story init [--starter generic|rpg|action|empty]   initialize Studio in this worktree
+  vs story new <quest|dialogue|entity|flag> <id>     scaffold Studio content
+  vs story lint [--rule NAR001]                     check narrative and fail on errors
+  vs story query <id> | refs <id> | find <text>      inspect content and references
+  vs story flags [<flag>]                           show flag declarations, reads and writes
+  vs story path --to <id> [--flags k=v,...]          report path simulator availability
+  vs story build [--out <file.json>]                compile narrative for Godot
+  Every vs story command accepts --json.
   vs storybook check <project> [--json]   report-only Storybook consistency check of a project (Squad id, e.g. efi) at origin/<default>: prints [STORYBOOK] sha=<short> #<check>=<n> ... total=<n> (--json: the snapshot); never gates, exit 0
   vs slot status [--pool <name>] [--json]   holders and waiters of a pool (default godot), with their Squads and the pool's reservations
   vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>   run a one-shot command on a configured remote Windows host (hosts from <VIBESQUAD_HOME>/remote-hosts.json or VS_REMOTE_HOSTS; none built in) over SSH (idea-1395): PowerShell EncodedCommand by default (strips CLIXML & PQ warnings), --sh raw, per-host slot lock (exit 75 busy, --wait queues, --status shows holder/idle), --timeout kills remote process tree (exit 124), --scratch uses %USERPROFILE%\vs-scratch\<agent-id>\, no env/secrets passed through
@@ -4316,6 +4324,7 @@ export const KNOWN_VERBS = [
   "scratch",
   "slot",
   "remote",
+  "story",
   "storybook",
   "open",
   "help",
@@ -4610,6 +4619,7 @@ async function commandArt(flags) {
 }
 
 export function main(argv) {
+  if (argv[0] === "story") return import("./story.mjs").then(({ commandStory }) => commandStory(argv.slice(1)));
   // `vs slot run ... -- <cmd> [args]` and `vs remote <host> ... -- <cmd>` parse their own argv so wrapped command flags never reach the shared parser.
   if (argv[0] === "slot") {
     return commandSlot(argv.slice(1)).catch((err) => {

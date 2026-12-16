@@ -12,7 +12,7 @@
 // counts too; another tip does not). The fire runs the existing `vs restart` path as the owner's shell (the same path and
 // identity scripts/restart-runtime.mjs uses for its done broadcast); this module never restarts anything itself.
 // idea-369: each ask and `vs restart status` carry the runner's held background work (/health heldAgents + heldWork) per lead.
-// idea-398: a request with `--needs build` (the Live-Needs token) runs the source repo's sync-runtime (it rebuilds a stale
+// idea-398: a request with `--needs build` (the Live-Needs token) runs the selected tip's sync-runtime (it rebuilds a stale
 // dist, then copies the runtime) right before the `vs restart` launch, once the leads have drained. A sync that does not
 // happen is never silent: the request logs `sync-skipped reason=...` (restart-feedback) and fires on the runtime as last synced.
 // idea-402: auto-drain. A lead whose lane the runner holds no background work for (restart-coord laneHolders: the very check
@@ -1092,11 +1092,6 @@ export function syncRepoRoot(env = process.env) {
 }
 
 const SYNC_TIMEOUT_MS = 20 * 60_000; // sync-runtime's own lock staleMs: it outlasts a vite build
-/**
- * Run `<repo>/server/sync-runtime.mjs` (its git guard, drain guard, build-if-stale and copy) async, so the loop never
- * blocks. Never --force and never the owner's drain override: a guard that says no is reported, not bypassed.
- * Returns { ok: true, commit, built } | { ok: false, reason }.
- */
 /** Earlier folded tips that must be ancestors of `req.tip` before building/restarting (Hub4 #3). */
 export function foldedAncestors(req) {
   if (!Array.isArray(req?.tips) || req.tips.length < 2) return [];
@@ -1104,10 +1099,15 @@ export function foldedAncestors(req) {
   return req.tips.map((t) => String(t ?? "").trim()).filter((t) => t && t !== tip);
 }
 
+/**
+ * Run the tip sync via the live runtime (its git guard, drain guard, build-if-stale and copy) async, so the loop never
+ * blocks. Never --force and never the owner's drain override: a guard that says no is reported, not bypassed.
+ * Returns { ok: true, commit, built } | { ok: false, reason }.
+ */
 export function runSyncAsync({ env = process.env, repoRoot = syncRepoRoot(env), timeoutMs = SYNC_TIMEOUT_MS, tip = null, ancestors = [] } = {}) {
   if (!repoRoot) return Promise.resolve({ ok: false, reason: "the live runtime has no build-stamp.json naming its source checkout" });
-  const script = path.join(repoRoot, "server", "sync-runtime.mjs");
-  if (!fs.existsSync(script)) return Promise.resolve({ ok: false, reason: `no server/sync-runtime.mjs in ${repoRoot}` });
+  // The stamp names the object store and shared dependencies. Its checkout can be hundreds of commits behind.
+  const script = path.join(import.meta.dirname, "restart-sync.mjs");
   const resultFile = path.join(os.tmpdir(), `vs-sync-result-${process.pid}-${randomBytes(4).toString("hex")}.json`);
   const e = { ...env, VIBESQUAD_SYNC_RESULT: resultFile, VIBESQUAD_SYNC_FORCE: "", VIBESQUAD_IGNORE_DRAIN: "" };
   for (const k of AGENT_ENV_KEYS) delete e[k];

@@ -3681,7 +3681,7 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
  * ignores stdin): the prompt is written to prompt.md in a private temp dir, the child runs with that dir as cwd and a short argv
  * instruction to read it; the dir is removed when the run finishes. */
 export function oneShotReviewRun(cmd, args, { promptFile = false } = {}) {
-  return ({ prompt, spawnImpl, timeoutMs = 60_000 }) =>
+  return ({ prompt, spawnImpl, timeoutMs = 60_000, captureFailureOutput = false }) =>
     new Promise((resolve) => {
       if (!spawnImpl && underTestRunner()) return resolve({ ok: false, error: `refusing to spawn the real ${cmd} under a test runner`, ms: 0 });
       const started = Date.now();
@@ -3712,7 +3712,9 @@ export function oneShotReviewRun(cmd, args, { promptFile = false } = {}) {
       child.stdout?.on("data", (d) => { out += d; });
       child.stderr?.on("data", (d) => { err = (err + d).slice(-2000); }); // bounded tail: an unread stderr pipe can stall the child
       child.on("error", (e) => finish({ ok: false, error: String(e?.message ?? e) }));
-      child.on("exit", (code) => finish(code === 0 ? { ok: true, text: out.trim() } : { ok: false, error: err || `exit ${code}` }));
+      child.on(captureFailureOutput ? "close" : "exit", (code) => finish(code === 0
+        ? { ok: true, text: out.trim() }
+        : { ok: false, error: err || `exit ${code}`, ...(captureFailureOutput && { text: out.trim() }) }));
       child.on("exit", cleanup);
       child.on("close", cleanup);
       if (child.stdin) {
@@ -5121,7 +5123,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const providers = buildProviderOverview({ agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, limits: limitRows, credits: creditRows, home: homeDir, now: now(), probed: probeSeen, since, until, goUsage: readGoUsageState(home), codexPlanType: readCodexPlanType(home) });
   const result = {
     squad, squads, autonomy,
-    ...(meteredSpend && { meteredSpend, [EXPORT_SCOPE]: { since, until, weekStartDay, weekEndDay } }),
+    ...(meteredSpend && { meteredSpend, [EXPORT_SCOPE]: { since, until, weekStartDay, weekEndDay, weekEnd } }),
     providers,
     planScores: buildPlanScores(entries, { now: now(), squad, roleByAgent: new Map(allAgentSquads.map((a) => [a.agentId, a.st.role])) }),
     note: "Cost is summed from turn_done.costUsd; token counts come from adapter usage events and are 0 for logs that have none.",
@@ -5172,7 +5174,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   return { ...result, usageReview: usageReviewState(home, result, usageReview ?? {}) };
 }
 
-// Carry the actual bucket bounds through cached rollups and object spreads without adding JSON fields.
+// Keep the exact subscription cutoff with the metered buckets through cache hits and object spreads.
 const EXPORT_SCOPE = Symbol("usage export scope");
 
 // Match @per's W1_SCORECARD.md baseline. Both audit libraries default to all history.
@@ -5255,7 +5257,7 @@ export async function getUsageExport({ home, since, until, now = Date.now, usage
   const scorecards = await exportScorecards({ home, since: scorecardStart, until: end, now: snapshot }, now);
   const { data } = readJsonFileWithBom(settingsPath(home), { rewriteBom: false, recordWarning: false });
   const subscriptions = new Map(normalizeUsageSubscriptions(data?.usage?.subscriptions).map((entry) => [entry.pool, entry]));
-  const weekEnd = Math.min(snapshot, (end ?? Infinity) - 1);
+  const { weekStartDay, weekEndDay, weekEnd } = usage[EXPORT_SCOPE];
   const actualCostByPool = SUBSCRIPTION_POOL_IDS.map((pool) => {
     const subscription = subscriptions.get(pool);
     const meteredSpendUsd = meteredSpend.get(pool) ?? 0;
@@ -5265,8 +5267,9 @@ export async function getUsageExport({ home, since, until, now = Date.now, usage
     return { pool, meteredSpendUsd, paidUsd, note: paidUsd === null ? ACTUAL_COST_UNSET : null };
   });
   return {
-    ...usage, ...scorecards, actualCostByPool,
-    note: usage.note + " savings.actualCostUsd is API-equivalent. Weekly paidUsd includes the amortized subscription and metered API spend.",
+    ...usage, ...scorecards, actualCostByPool, paidWeek: { weekStartDay, weekEndDay },
+    note: usage.note + " savings.actualCostUsd is API-equivalent. Weekly paidUsd includes the amortized subscription and metered API spend."
+      + " paidWeek covers seven inclusive UTC dates (YYYY-MM-DD) ending on the rollup day or until, whichever is earlier.",
   };
 }
 

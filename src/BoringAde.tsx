@@ -1662,7 +1662,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
                     </details>
                   )}
                 </section>
-                <section className="boring-project-lanes" aria-labelledby="boring-project-lanes-heading" data-testid="boring-lane-strip">
+                <section className="boring-project-lane-strip" aria-labelledby="boring-project-lanes-heading" data-testid="boring-lane-strip">
                   <h2 id="boring-project-lanes-heading">Lanes</h2>
                   {conversations.length === 0 && <p>No lanes yet</p>}
                   {laneRows.flatMap(row => {
