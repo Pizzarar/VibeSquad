@@ -618,7 +618,7 @@ export function profileSummary(profiles: unknown[]): string {
 
 export function workflowSummary(savings: { routingSavingsUsd: number; parallelSpeedup: number | null } | null | undefined, modes: number): string {
   const parts = ["Savings & Workflow Era"];
-  if (savings) parts.push(`saved ${usdText(savings.routingSavingsUsd)} vs Opus`, `${speedupText(savings.parallelSpeedup)} speedup`);
+  if (savings) parts.push(`saved ${usdText(savings.routingSavingsUsd)} vs Opus (API-equivalent)`, `${speedupText(savings.parallelSpeedup)} speedup`);
   parts.push(`${modes} mode${modes === 1 ? "" : "s"}`);
   return parts.join(" · ");
 }

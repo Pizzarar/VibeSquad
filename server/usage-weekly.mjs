@@ -127,6 +127,8 @@ export function buildWeeklyDigest({ home, now = Date.now(), readLedger = readUsa
     "",
     `Complete ISO weeks ${weeks[0].week} to ${weeks[3].week}. Zero-token digest (usa-100). \`excluded\` unit rows skipped; runs/unit is n/a for a week with a day row lacking byPool.`,
     "",
+    "The table uses API-equivalent costs.",
+    "",
     "| week | units | tokens/unit | runs/unit | $/unit | Opus share of $ (all roles) | Opus share of unit $ (implementer-only) | peak pool %/wk |",
     "|---|---|---|---|---|---|---|---|",
     ...weeks.map((w) => `| ${w.week} | ${w.units} | ${f(w.tokensPerUnit)} | ${f(w.runsPerUnit)} | ${f(w.costPerUnit)} | ${w.opusShare === null ? `n/a (all-role split starts ${firstFam ?? "n/a"})` : `${Math.round(w.opusShare * 100)}%`} | ${f(w.implOpusShare === null ? null : Math.round(w.implOpusShare * 100), "%")} (implementer-only) | ${Object.entries(w.peakPool).map(([p, v]) => `${p} ${Math.round(v)}%`).join(", ") || "n/a"} |`),
