@@ -183,6 +183,34 @@ for (const theme of ["dark", "light"]) {
           await projectsList.getByRole("button", { name: "Garden", exact: true }).waitFor();
           await page.keyboard.press("Escape");
           assert.equal(await projectCrumb.evaluate(el => el === document.activeElement), true);
+          for (const [stationWidth, scale] of [[width, 1], [900, 1], [720, 1], [601, 1], [640, 1.2], [1280, 1.5], [1280, 2]]) {
+            await page.setViewportSize({ width: stationWidth, height });
+            await page.evaluate(value => {
+              document.documentElement.style.zoom = value;
+              document.documentElement.style.setProperty("--vs-ui-scale", value);
+            }, scale);
+            const layout = await station.evaluate(bar => {
+              const actions = bar.querySelector(".station-actions").getBoundingClientRect();
+              const crumbs = bar.querySelector(".station-breadcrumb").getBoundingClientRect();
+              const sidebar = document.querySelector(".boring-sidebar");
+              return {
+                height: bar.getBoundingClientRect().height,
+                rowOffset: Math.abs((actions.top + actions.bottom) - (crumbs.top + crumbs.bottom)),
+                overflow: bar.scrollWidth - bar.clientWidth,
+                sidebarWidth: parseFloat(getComputedStyle(sidebar).width),
+              };
+            });
+            const dimensions = `${stationWidth}px at ${scale}×: ${JSON.stringify(layout)}`;
+            assert.ok(layout.height <= 54 * scale && layout.rowOffset <= 2, dimensions);
+            assert.ok(layout.overflow <= 1 && layout.sidebarWidth >= 290, dimensions);
+            t.diagnostic(dimensions);
+          }
+          await page.evaluate(() => {
+            document.documentElement.style.zoom = "1";
+            document.documentElement.style.setProperty("--vs-ui-scale", "1");
+          });
+          await page.setViewportSize({ width, height });
+
           await projectCrumb.click();
           await projectsList.getByRole("button", { name: "Garden", exact: true }).click();
           await page.waitForURL("**/*team=garden*");
@@ -203,6 +231,7 @@ for (const theme of ["dark", "light"]) {
           const tryHeading = page.getByRole("heading", { name: "Try", exact: true });
           await tryHeading.waitFor();
           assert.equal(await tryHeading.evaluate(el => el === document.activeElement), true);
+          assert.equal(await tryHeading.evaluate(el => getComputedStyle(el.parentElement).outlineStyle), "solid");
           if (width === 1280) await shot("narrow");
           await page.evaluate(() => { delete window.innerWidth; });
           await page.setViewportSize({ width, height });

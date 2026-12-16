@@ -1643,7 +1643,7 @@ html[data-vibe="boring"] .boring-main { container: boring-main / inline-size; }
 /* B20b: compact the topbar when the main pane narrows. */
 html[data-vibe="boring"] .boring-topbar .boring-action-icon { display: none; }
 html[data-vibe="boring"] .boring-main .boring-topbar .boring-topbar-switcher { min-width: max-content; }
-@container boring-main (max-width: 1140px) {
+@container boring-main (max-width: 1200px) {
   html[data-vibe="boring"] .boring-main .boring-topbar { gap: 4px; padding-inline: 6px; }
   html[data-vibe="boring"] .boring-main .boring-topbar .boring-topbar-actions { gap: 3px; }
   html[data-vibe="boring"] .boring-main .boring-topbar .boring-topbar-actions .boring-switch-pill { padding-inline: 4px; font-size: var(--t-caption); }
@@ -1663,6 +1663,8 @@ html[data-vibe="boring"] .boring-main .boring-topbar .boring-topbar-switcher { m
     padding-inline: 2px;
     font-size: var(--t-caption);
   }
+}
+@container boring-main (max-width: 760px) {
   html[data-vibe="boring"] .boring-main .boring-topbar .boring-topbar-lead-status,
   html[data-vibe="boring"] .boring-main .boring-topbar .boring-action-label {
     position: absolute;
@@ -1690,6 +1692,7 @@ html[data-vibe="boring"] .boring-main .boring-topbar .boring-topbar-switcher { m
 /* B18a/c visual (@bor) */
 html[data-vibe="boring"] .boring-project-tree { padding-bottom: 24px; -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%); mask-image: linear-gradient(to bottom, #000 0%, #000 calc(100% - 24px), transparent 100%); }
 html[data-vibe="boring"] .boring-sidebar-footer { border-top: 1px solid var(--border); background: var(--surface-0); }
+html[data-vibe="boring"] .boring-sidebar-footer:empty { display: none; }
 html[data-vibe="boring"] .boring-project-block.open { background: linear-gradient(155deg, color-mix(in srgb, var(--living-warm) 8%, var(--surface-1)) 0%, color-mix(in srgb, var(--accent) 6%, var(--surface-1)) 100%); }
 html[data-vibe="boring"] .boring-main-pin.boring-main-pin { background: linear-gradient(155deg, color-mix(in srgb, var(--living-warm) 12%, var(--surface-2)) 0%, color-mix(in srgb, var(--accent) 10%, var(--surface-2)) 100%); }
 html[data-vibe="boring"] .boring-main-pin .boring-main-line.boring-main-line { background: color-mix(in srgb, var(--living-warm) 12%, var(--surface-2)); }
@@ -1714,6 +1717,9 @@ html[data-vibe="boring"] .boring-app > .boring-main { grid-area: 2 / 2; }
 html[data-vibe="boring"] .boring-usage-wrap { --wrap-pt: 6px; padding-block: var(--wrap-pt); }
 html[data-vibe="boring"] .boring-station-bar {
   grid-area: 1 / 1 / 2 / -1;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   position: relative;
   z-index: 4;
   min-width: 0;
@@ -1727,10 +1733,9 @@ html[data-vibe="boring"] .station-actions,
 html[data-vibe="boring"] .station-secondary {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 2px 4px;
 }
-html[data-vibe="boring"] .station-more { margin-inline-start: auto; }
+html[data-vibe="boring"] .station-actions { flex: none; }
 html[data-vibe="boring"] .boring-station-bar button {
   border: 1px solid transparent;
   border-radius: 4px;
@@ -1772,9 +1777,11 @@ html[data-vibe="boring"] .station-breadcrumb > .station-segment {
   min-width: 0;
   gap: 4px;
 }
-html[data-vibe="boring"] .station-breadcrumb > .station-segment:first-child,
-html[data-vibe="boring"] .station-breadcrumb > .station-segment:last-child { flex: 0 1 auto; min-width: 0; }
+html[data-vibe="boring"] .station-breadcrumb > .station-segment:last-child { flex-shrink: 0; max-width: 50%; }
+html[data-vibe="boring"] .station-breadcrumb > .station-segment:only-of-type { flex-shrink: 1; max-width: none; }
 html[data-vibe="boring"] .station-breadcrumb > .station-project-crumb { flex-shrink: 12; }
+html[data-vibe="boring"] .station-breadcrumb > .station-home-crumb,
+html[data-vibe="boring"] .station-breadcrumb .station-separator { flex: none; }
 html[data-vibe="boring"] .station-breadcrumb { min-height: 28px; padding-inline: 4px; color: var(--text-2); }
 html[data-vibe="boring"] .station-breadcrumb button,
 html[data-vibe="boring"] .station-segment > span:not(.station-separator) {
@@ -1804,7 +1811,8 @@ html[data-vibe="boring"] .station-popover {
   border-radius: 4px;
   box-shadow: inset 0 1px var(--surface-3), 0 6px 18px #0004;
 }
-html[data-vibe="boring"] .station-projects > .station-popover { inset-inline: auto 0; }
+html[data-vibe="boring"] .station-projects > .station-popover,
+html[data-vibe="boring"] .station-project-crumb > .station-popover { inset-inline: auto 0; }
 html[data-vibe="boring"] .station-popover > button {
   min-height: 32px;
   padding: 4px 8px;
@@ -1812,21 +1820,20 @@ html[data-vibe="boring"] .station-popover > button {
   overflow-wrap: anywhere;
 }
 html[data-vibe="boring"] .station-empty { padding: 4px 8px; color: var(--text-2); }
-@container boring-shell (max-width: 600px) {
-  html[data-vibe="boring"] .boring-app > .boring-sidebar { width: 28vw; padding-inline: 4px; }
+@container boring-shell (max-width: 980px) {
   html[data-vibe="boring"] .boring-station-bar { padding-inline: 6px; }
   html[data-vibe="boring"] .station-actions { gap: 2px; }
   html[data-vibe="boring"] .station-icon,
   html[data-vibe="boring"] .station-more > .station-more-trigger { display: inline-flex; font-size: 1.25rem; }
   html[data-vibe="boring"] .station-label { display: none; }
-  html[data-vibe="boring"] .station-button { min-height: 44px; min-width: 44px; padding-inline: 4px; }
+  html[data-vibe="boring"] .station-button { min-width: 32px; padding-inline: 4px; }
   html[data-vibe="boring"] .station-projects,
   html[data-vibe="boring"] .station-more { position: static; }
-  html[data-vibe="boring"] .station-projects > .station-popover { inset-inline: auto 6px; inset-block-start: 48px; }
+  html[data-vibe="boring"] .station-projects > .station-popover { inset-inline: auto 6px; inset-block-start: 100%; }
   html[data-vibe="boring"] .station-secondary {
     position: absolute;
     z-index: 1;
-    inset-block-start: 48px;
+    inset-block-start: 100%;
     inset-inline-end: 6px;
     display: grid;
     padding: 4px;
@@ -1837,7 +1844,18 @@ html[data-vibe="boring"] .station-empty { padding: 4px 8px; color: var(--text-2)
   }
   html[data-vibe="boring"] .station-secondary[data-open="false"] { display: none; }
   html[data-vibe="boring"] .station-secondary > button { justify-content: flex-start; padding-inline: 8px; }
+}
+@container boring-shell (max-width: 600px) {
+  html[data-vibe="boring"] .station-button { min-height: 44px; min-width: 44px; }
   html[data-vibe="boring"] .station-popover > button { min-height: 44px; }
+  /* The primary Home button already provides this shortcut in the compact row. */
+  html[data-vibe="boring"] .station-home-crumb,
+  html[data-vibe="boring"] .station-home-crumb + .station-separator { display: none; }
+}
+@container boring-shell (max-width: 420px) {
+  html[data-vibe="boring"] .station-button { min-width: 36px; }
+  html[data-vibe="boring"] .station-project-crumb { position: static; }
+  html[data-vibe="boring"] .station-project-crumb > .station-popover { inset-inline-end: 6px; }
 }
 
 /* --- D4 polish: composer/panel seam, 36px context tabs, idle disclosure, rail badge, Plan dedup --- */

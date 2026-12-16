@@ -1518,8 +1518,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
             </div>
           )}
           <div className="boring-topbar-actions">
-            <button type="button" className="boring-switch-pill" data-testid="boring-global-search-btn" title="Search all transcripts" aria-label="Search transcripts" onClick={() => openOverlay("search")}>
-              <span className="boring-action-icon" aria-hidden="true">⌕</span><span className="boring-action-label">Search</span>
+            <button type="button" className="boring-switch-pill" data-testid="boring-global-search-btn" title="Search all chats" aria-label="Search chats" onClick={() => openOverlay("search")}>
+              <span className="boring-action-icon" aria-hidden="true">⌕</span><span className="boring-action-label">Search chats</span>
             </button>
             <button type="button" className="boring-switch-pill" data-testid="boring-shortcuts-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => openOverlay("shortcuts")}>
               <span className="boring-action-label">Shortcuts</span> <kbd className="boring-kbd">?</kbd>

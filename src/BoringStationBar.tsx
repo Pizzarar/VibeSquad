@@ -139,7 +139,7 @@ export function BoringStationBar({
       </nav>
       <nav className="station-breadcrumb" data-testid="boring-breadcrumb" aria-label="Breadcrumb">
         {selection.mode !== "home" && onHome && <>
-          <button type="button" aria-label="Go to Home" onClick={onHome}>Home</button><span className="station-separator" aria-hidden="true">›</span>
+          <button type="button" className="station-home-crumb" aria-label="Go to Home" onClick={onHome}>Home</button><span className="station-separator" aria-hidden="true">›</span>
         </>}
         {crumbs.map((crumb, i) => {
           const current = i === crumbs.length - 1;
