@@ -2479,15 +2479,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
       if (!match?.explicit && !routedByBefore && !String(labels.tier ?? "").trim() && labels["vs.spawn-configured"] !== "1") {
         const roles = liveRoles(loadStoredProfiles());
-        if (roleNameHit(hint, roles)) {
+        const found = roleNameHit(hint, roles);
+        if (found) {
           // C fu1 L5: the same soft line (+ kind, no-row ranking) as before(agent.create), so a re-route never undoes it.
           const usageNow = currentUsageList();
-          const softOpts = { stakes: labels.stakes, kind: labels.kind, role: hint };
+          const softOpts = { stakes: labels.stakes, kind: labels.kind, role: found.key };
           const hit = roleSpawnProfile(hint, {
             lane: labels.lane || labels.lead,
             stakes: labels.stakes,
             kind: labels.kind,
             ...quotaSnapshot(usageNow, [], softOpts),
+            usageList: usageNow,
             roles,
             ...armRouteFor(hint, labels["vs.arm"]),
             override: parseRouteOverride(labels[ROUTE_OVERRIDE_LABEL]), // H1: the caller's provider/model still win here
@@ -2681,15 +2683,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const stored = loadStoredProfiles();
       const roles = liveRoles(stored);
       const failedFam = normalizeProviderFamily(failedProvider);
-      if (roleNameHit(fromProfile, roles)) {
+      const found = roleNameHit(fromProfile, roles);
+      if (found) {
         const exhausted = (id: string) => ({ id, status: "exhausted", usedPct: 100 });
         const quota = quotaList();
         const usage: any[] = [...(failedFam ? [exhausted(failedFam)] : []), ...Object.keys(readCappedProviderMap()).map(exhausted), ...quota];
-        const softOpts = { stakes: stakes || undefined, kind: kind || undefined, role: fromProfile };
+        const softOpts = { stakes: stakes || undefined, kind: kind || undefined, role: found.key };
         const route = roleSpawnProfile(fromProfile, {
           stakes: stakes || undefined,
           kind: kind || undefined,
           ...quotaSnapshot(usage, failedFam ? [failedFam] : [], softOpts), slots,
+          usageList: usage,
           roles,
         });
         const p = (route?.profile ?? null) as StoredProfile | null;
@@ -2997,7 +3001,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // B3: the same test for ANY writer family (crossLineVerdict, family = the reviewer's): that family's own lines, once
         // every other review-chain family is capped; a writer run of unknown family (unresolved) refuses every grant.
         // Claude reads the top-level writer fields (resolveWriterFamilies: equal to lines.claude), as before.
-        const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider]) : [];
+        const reviewQuotaOpts = { role: "review" };
+        const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider], reviewQuotaOpts) : [];
         const crossDisabled = reviewWriter ? disabledReviewRoutes(stakesRaw) : new Set<string>();
         // Only quota waits have binding windows. Never look up a reset for a dispatch reservation.
         const reviewCapInfo = (waitingOn: string[]) => {
@@ -3005,8 +3010,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const resets: Record<string, string> = {};
           const details: Record<string, string> = {};
           for (const f of waitingOn) {
-            resets[f] = familyResetIso(f, { usageList, capMap });
-            details[f] = familyCapDetail(f, { usageList, capMap });
+            resets[f] = familyResetIso(f, { usageList, capMap, ...reviewQuotaOpts });
+            details[f] = familyCapDetail(f, { usageList, capMap, ...reviewQuotaOpts });
           }
           return { resets, details };
         };
@@ -3050,7 +3055,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             : "";
         if (spawnRoles) {
           const roles = spawnRoles;
-          if (roleNameHit(requestedProfileName, roles)) {
+          const found = roleNameHit(requestedProfileName, roles);
+          if (found) {
             const args = {
               lane: routeLane,
               writerFamilies: reviewWriter?.families ?? [],
@@ -3058,7 +3064,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               writersUnresolved: reviewWriter?.unresolved === true,
               stakes: stakesRaw,
               kind: kindRaw,
-              ...quotaSnapshot(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName }),
+              ...quotaSnapshot(usageList, [provider], { stakes: stakesRaw, kind: kindRaw, role: found.key }),
+              usageList,
               slots, modality: config.modality ?? reqLabels.modality,
               roles,
               explicitModel: rawCallerModel,
@@ -3115,6 +3122,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               stakes: reroute.stakes,
               kind: kindRaw,
               ...quotaSnapshot(usageList, [provider], { stakes: reroute.stakes, kind: kindRaw, role: reroute.role }),
+              usageList,
               slots, modality: config.modality ?? reqLabels.modality,
               roles: liveRoles(loadStoredProfiles()),
               explicitModel: rawCallerModel,
@@ -3182,7 +3190,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (legacyReviewPinned) {
             // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider
             // families by soft-line or quota logic; refuse with a clear error when hard-capped.
-            const q = isProviderOverQuota(matchedProfile.provider, usageList, QUOTA_FAILOVER_THRESHOLD, {
+            const q = isProviderOverQuota(spawnFamily(matchedProfile.provider, matchedProfile.model), usageList, QUOTA_FAILOVER_THRESHOLD, {
               stakes: stakesRaw,
               kind: kindRaw,
               role: matchedProfile.name,
@@ -3299,7 +3307,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             log(`${MODEL_FAMILIES[lc.family]?.legacyCrossReview ? "legacy-review-claude-cross:" : `legacy-review-cross-line: family=${lc.family}`} ${requestedProfileName || "?"} -> ${label} model=${legacyCross.route.model} mode=${lc.mode}`);
           } else if (onWriter || legacyReviewHardCapped || legacyReviewReserved) {
             const writerRoute = new Set(reviewWriter.families.flatMap(routeFamiliesOf));
-            const ownOver = isProviderOverQuota(matchedProfile.provider, usageList, QUOTA_FAILOVER_THRESHOLD, {
+            const ownOver = isProviderOverQuota(spawnFamily(matchedProfile.provider, matchedProfile.model), usageList, QUOTA_FAILOVER_THRESHOLD, {
               stakes: stakesRaw,
               kind: kindRaw,
               role: matchedProfile.name,
@@ -4071,7 +4079,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const writerRoles = { roles: liveRoles(loadStoredProfiles()) };
         if (REVIEWABLE_ROLES.has(key) || isWriterRole(writerTarget, writerRoles)) {
           const { reason } = eligibleReviewersForWriter(finalFam, {
-            ...writerRoles, stakes: admission.stakes, caps: cappedFamilies(usageList, [provider]),
+            ...writerRoles, stakes: admission.stakes, caps: {}, usageList,
           });
           if (reason) refuseSpawnRoute(reviewerRefusal(finalFam, reason));
         }
@@ -4082,7 +4090,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           envChanged = changed = true;
         }
         if (pool && admission.reserve) {
-          const q = poolQuota(pool, usageList, { ignoreDiskCaps: true });
+          const q = poolQuota(pool, usageList, { ignoreDiskCaps: true, role: admission.role });
           const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
           onReserve(await slots.reserve(pool, key, q, undefined, noticeKey));
         }
