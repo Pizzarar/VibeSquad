@@ -273,6 +273,87 @@ test("12-12 replay: Gemini weekly 21% in <4h after reset fires burn exactly once
   assert.match(r.pushes[0].title, /^Gemini weekly burning fast: .* · 21% used$/);
 });
 
+test("r2 M1: confirmed same-reset jitter is normalized at both lookback boundaries", () => {
+  for (const firstMinutesAgo of [91, 121]) {
+    const r = rig();
+    const resetsAt = inDays(3);
+    useLimitSamples(r, { resetsAt, samples: [[firstMinutesAgo, 99], [11, 98], [0, 99]] });
+    const [limit] = r.limits;
+    assert.equal(limit.usedPct, 99, "normalization must not change reported usage");
+    assert.equal(limit.recentBurnPctPerHour, 0, `${firstMinutesAgo}m lookback has zero net consumption`);
+    assert.equal(limit.recentBurnSpanMinutes, 11);
+    assert.equal(limit.burnPctPerHour, 0);
+    assert.equal(limit.etaToCap, null);
+    assert.deepEqual(burnCrossings(r.limits, { now: T }), []);
+  }
+});
+
+test("r2 M2: a sidecar-only poll matures the measured span without duplicate delivery", async () => {
+  const r = rig();
+  const resetsAt = inDays(3);
+  useLimitSamples(r, { resetsAt, samples: [[9, 40], [0, 42]] });
+  assert.equal(r.limits[0].recentBurnPctPerHour, null, "nine minutes is not yet measurable");
+
+  let now = T, sidecarVersion = 0, reads = 0;
+  const read = (home) => { reads++; return readLimits(home, { now }); };
+  const stat = (file) => {
+    const st = fs.statSync(file);
+    return { mtimeMs: path.basename(file) === "limits-checked.json" ? sidecarVersion : 1, size: st.size };
+  };
+  const w = startQuotaAlertWatcher({
+    ...r.deps(), now: () => now, readLimits: read, stat,
+    setIntervalFn: () => ({ unref() {} }), clearIntervalFn() {},
+  });
+  await new Promise((res) => setImmediate(res));
+  assert.equal(reads, 1, "a missing sidecar does not block the initial JSONL check");
+  assert.equal(r.pushes.length, 0);
+
+  now += 60_000;
+  sidecarVersion++;
+  fs.writeFileSync(path.join(r.home, "runner", "limits-checked.json"), JSON.stringify({ "gemini|weekly": new Date(now).toISOString() }));
+  const [matured] = readLimits(r.home, { now });
+  assert.equal(matured.recentBurnPctPerHour, 12);
+  assert.equal(matured.recentBurnSpanMinutes, 10);
+  await w.tick();
+  assert.equal(reads, 2, "one shared read covers quota and burn after a sidecar-only change");
+  assert.equal(r.pushes.length, 1);
+  assert.match(r.pushes[0].title, /12%\/hr \(last 10 min\)/);
+
+  await w.tick();
+  assert.equal(reads, 2, "unchanged JSONL and sidecar signatures stay cheap");
+  assert.equal(r.pushes.length, 1);
+
+  now += 30_000;
+  sidecarVersion++;
+  fs.writeFileSync(path.join(r.home, "runner", "limits-checked.json"), JSON.stringify({ "gemini|weekly": new Date(now).toISOString() }));
+  await w.tick();
+  assert.equal(reads, 3);
+  assert.equal(r.pushes.length, 1, "later changed polls remain deduped");
+  assert.equal(r.calls.filter((c) => c[0] === "log" && c[1] === "metric").length, 1);
+  w.stop();
+});
+
+test("r2 M3: weekly fallback waits ten minutes while early usage remains independent", async () => {
+  const shortReset = resetAfterRollover(1 / 360); // ten seconds since rollover
+  const short = rig();
+  useLimitSamples(short, { resetsAt: shortReset, samples: [[1 / 6, 0], [0, 1]] });
+  assert.equal(short.limits[0].recentBurnPctPerHour, null);
+  assert.deepEqual(burnCrossings(short.limits, { now: T }), [], "10 seconds must not extrapolate to 360%/hr");
+
+  const early = rig();
+  useLimitSamples(early, { resetsAt: shortReset, samples: [[1 / 6, 0], [0, 16]] });
+  const [earlyHit] = await early.burn();
+  assert.equal(earlyHit?.reason, "early", "the independent >15% early trigger still fires");
+  assert.match(earlyHit.text, /avg unavailable/);
+  assert.ok(!earlyHit.text.includes("5760.0%/hr"), "early-alert text also suppresses the short positive average");
+
+  const boundary = rig();
+  useLimitSamples(boundary, { resetsAt: resetAfterRollover(1 / 6), samples: [[10, 0], [0, 1]] });
+  const [boundaryHit] = burnCrossings([{ ...boundary.limits[0], recentBurnPctPerHour: null }], { now: T });
+  assert.equal(boundaryHit?.reason, "rate", "the average fallback is eligible at exactly ten minutes");
+  assert.equal(boundaryHit.weeklyAverage, 6);
+});
+
 test("wow: tokens/unit and runs/unit >35% above prior 7d trigger", () => {
   const ledger = [];
   fill(ledger, 3, 6, 600, 12); // current: 100 tok/unit, 2 runs/unit

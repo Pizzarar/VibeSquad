@@ -6,7 +6,7 @@ import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 import { PROVIDERS, ROUTE_POOLS, poolOfKey } from "./provider-registry.mjs";
 import { registryLabel } from "./coordinator-profiles.mjs";
-import { QUOTA_WINDOW_MS, RECENT_BURN_MINUTES } from "./limits-read.mjs";
+import { MIN_BURN_SPAN_MS, QUOTA_WINDOW_MS, RECENT_BURN_MINUTES } from "./limits-read.mjs";
 
 export const QUOTA_ALERT_LEFT_PCT = 2;
 /** provider -> window names ("*" = all windows). */
@@ -156,8 +156,14 @@ export function burnCrossings(limits, { now = Date.now(), windowMs = QUOTA_WINDO
     // cumulative average since the weekly reset, through the last observation.
     if (isCooling(l)) continue;
     const observedAt = Date.parse(l.checkedAt ?? l.at ?? "");
-    const observedHours = (Math.min(now, observedAt) - (reset - winMs)) / 3600_000;
-    const weeklyAverage = observedHours > 0 ? used / observedHours : Number(l.burnPctPerHour);
+    const observedSpanMs = Number.isFinite(observedAt) ? Math.min(now, observedAt) - (reset - winMs) : null;
+    let weeklyAverage = Number(l.burnPctPerHour);
+    if (observedSpanMs !== null && observedSpanMs > 0) {
+      // Match the recent-rate guard: positive cumulative extrapolation needs ten measured minutes.
+      // Missing timestamps never manufacture an average; the existing overall-burn fallback remains.
+      const averageMeasured = used <= 0 || observedSpanMs >= MIN_BURN_SPAN_MS;
+      weeklyAverage = averageMeasured ? used / (observedSpanMs / 3600_000) : NaN;
+    }
     const rate = (l.recentBurnPctPerHour ?? weeklyAverage) > perHour;
     const early = sinceRoll >= 0 && sinceRoll <= earlyHours * 3600_000 && used > earlyPct;
     if (rate || early) out.push({ ...l, weeklyAverage, reason: rate ? "rate" : "early", sinceRollHours: Math.round(Math.max(0, sinceRoll) / 360_000) / 10 });
@@ -302,6 +308,7 @@ export function activeTripwireAlerts(home, { now = Date.now(), limits = [] } = {
 export function startQuotaAlertWatcher({ home, intervalMs = 30_000, wowIntervalMs = WOW_CHECK_INTERVAL_MS, stat = (f) => fs.statSync(f), setIntervalFn = setInterval, clearIntervalFn = clearInterval, ...deps } = {}) {
   const dir = home || vibesquadHome();
   const file = path.join(dir, "runner", "limits.jsonl");
+  const checkedFile = path.join(dir, "runner", "limits-checked.json");
   const clock = deps.now ?? Date.now;
   let sig = null, busy = false, timer = null, lastWow = -Infinity;
   const tick = async () => {
@@ -314,7 +321,9 @@ export function startQuotaAlertWatcher({ home, intervalMs = 30_000, wowIntervalM
       }
       let s = null;
       try { const st = stat(file); s = `${st.mtimeMs}:${st.size}`; } catch { s = null; }
-      if (s === null || s === sig) return;
+      if (s === null) return;
+      try { const st = stat(checkedFile); s += `|${st.mtimeMs}:${st.size}`; } catch { s += "|-"; }
+      if (s === sig) return;
       let rows = null; // one limits read per tick, shared by the quota and burn checks
       const readLimits = (h) => rows ?? (rows = deps.readLimits(h, { now: clock() }));
       await checkQuotaAlerts({ home: dir, ...deps, readLimits });

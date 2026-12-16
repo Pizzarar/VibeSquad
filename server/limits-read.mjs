@@ -74,8 +74,17 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
       const rolled = resetChanged || (usedDrop > 0 && !onePointJitter);
       if (rolled) start = i;
     }
-    const cur = pts.slice(start).filter((p) => p.atMs >= last.atMs - BURN_LOOKBACK_MS);
-    const burn = burnForSpan(last.used - cur[0].used, last.atMs - cur[0].atMs) ?? 0;
+    // Normalize only a confirmed one-point dip (x -> x-1 -> x) inside one known reset for rate
+    // baselines. Keep raw samples and reported usage untouched; genuine rises still set the span.
+    const ratePts = pts.map((p) => ({ ...p, rateUsed: p.used }));
+    for (let i = 1; i < pts.length - 1; i++) {
+      const prev = pts[i - 1], p = pts[i], next = pts[i + 1];
+      const sameKnownReset = p.resetMs !== null && p.resetMs === prev.resetMs && p.resetMs === next.resetMs;
+      const confirmedDip = sameKnownReset && Math.abs(prev.used - p.used - 1) < 1e-9 && Math.abs(next.used - prev.used) < 1e-9;
+      if (confirmedDip) ratePts[i].rateUsed = prev.used;
+    }
+    const cur = ratePts.slice(start).filter((p) => p.atMs >= last.atMs - BURN_LOOKBACK_MS);
+    const burn = burnForSpan(last.used - cur[0].rateUsed, last.atMs - cur[0].atMs) ?? 0;
     let etaToCap = null;
     if (burn > 0) {
       const eta = last.used >= 100 ? last.atMs : last.atMs + ((100 - last.used) / burn) * 3600_000;
@@ -91,14 +100,14 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
           tsMs(state.checkedAt) !== checkedMs || resetToMs(state.resetsAt) !== last.resetMs) continue;
     }
     const cutoff = now - RECENT_BURN_MINUTES * 60_000;
-    const firstRecent = pts.find((p, i) => i >= start && p.atMs >= cutoff);
+    const firstRecent = ratePts.find((p, i) => i >= start && p.atMs >= cutoff);
     // The sidecar confirms unchanged usage on polls deduped out of limits.jsonl.
     let recentBurnPctPerHour = null;
     let recentBurnSpanMinutes = null;
     if (checkedMs >= cutoff && checkedMs <= now) {
       if (firstRecent && checkedMs > firstRecent.atMs) {
         const spanMs = checkedMs - firstRecent.atMs;
-        recentBurnPctPerHour = burnForSpan(last.used - firstRecent.used, spanMs);
+        recentBurnPctPerHour = burnForSpan(last.used - firstRecent.rateUsed, spanMs);
         if (recentBurnPctPerHour !== null) recentBurnSpanMinutes = Math.round(spanMs / 60_000);
       } else if (!firstRecent && checkedMs > last.atMs) {
         recentBurnPctPerHour = 0;
