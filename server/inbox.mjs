@@ -5,7 +5,7 @@ import os from "node:os";
 import { join, resolve } from "node:path";
 import { createAgentClient } from "./brainstorm.mjs";
 import { getBackend } from "./backend/index.mjs";
-import { AUDIT_LANE_FALLBACK_IDS, BUG_LANE_FALLBACK_IDS, findLaneInRegistry, resolveLeadWinner, whoCandidate } from "./identity.mjs";
+import { AUDIT_LANE_FALLBACK_IDS, BUG_LANE_FALLBACK_IDS, findLaneInRegistry, isRemovedLane, resolveLeadWinner, whoCandidate } from "./identity.mjs";
 import { findBugLane, isHubLane } from "./lane-pure.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { clearConfigWarning, readJsonFileWithBom } from "./user-settings.mjs";
@@ -510,9 +510,34 @@ export function addInboxCards(body = {}, rootDir = REPO_ROOT, scope = {}) {
  * defaultLaneId; still validated against scope.teamId) and `scope.meta` (a plain object of server-owned fields such as
  * `telemetry`, `testerDeviceId`, `testerDeviceName`, merged onto every card after the built-in fields, so a client body
  * can never set or spoof them, and they can never overwrite the card's own id/text/team/lane/status).
+ * A server may supply `scope.title` as the text from which to generate the concise title.
  */
 export async function addInboxCardsAsync(body = {}, rootDir = REPO_ROOT, scope = {}) {
   return addInboxCardsWith(updateInboxCards, body, rootDir, scope);
+}
+
+/** Add a Studio handoff to a registered lane of the project Squad. */
+export async function addStorybookInboxCard({ project, laneId, subject, location, deepLink, finding, label }, rootDir) {
+  const destination = findLaneInRegistry(laneId, loadTeamsForInbox(rootDir), project);
+  if (!destination || !sameTeamId(destination.team.id, project) || isRemovedLane(destination.lane)) {
+    throw Object.assign(new Error("choose an active lane in this Squad"), { status: 400 });
+  }
+  const title = finding?.message ?? label;
+  const text = [
+    title,
+    `Subject: ${subject.id} (${subject.kind})`,
+    ...(finding ? [`Finding: ${finding.rule} (${finding.severity}, ${finding.id})`] : []),
+    ...(location ? [`File: ${location.file}${location.pointer ? "#" + location.pointer : ""}`] : []),
+    `Storybook: ${deepLink}`,
+  ].join("\n");
+  const { added: [card] } = await addInboxCardsAsync({ ideas: [text] }, rootDir, {
+    teamId: destination.team.id,
+    laneId: destination.lane.id,
+    source: "storybook",
+    title,
+    meta: { storybook: { project, subject, location, deepLink, finding } },
+  });
+  return card;
 }
 
 function addInboxCardsWith(update, body, rootDir, scope = {}) {
@@ -566,7 +591,7 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
       const card = {
         id: nextCardId(working),
         text: ideaText,
-        title: sorted.title,
+        title: scope?.title ? buildConciseTitle(scope.title) : sorted.title,
         teamId: finalTeam,
         laneId: finalLane,
         scope: sorted.scope,

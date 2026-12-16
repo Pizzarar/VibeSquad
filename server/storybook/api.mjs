@@ -291,7 +291,7 @@ export function handleStorybookRoute(req, res, deps = {}) {
   const studio = STUDIO_ROUTE.exec(p);
   if (studio) {
     const [, project, action] = studio;
-    const method = action === "dismiss" ? "POST" : "GET";
+    const method = ["dismiss", "send-to-lane"].includes(action) ? "POST" : "GET";
     if (req.method !== method) {
       res.setHeader("allow", method);
       sendJson(res, 405, { error: "method not allowed" });
@@ -306,7 +306,7 @@ export function handleStorybookRoute(req, res, deps = {}) {
     res.once("close", () => abort.abort());
     const key = project.toLowerCase();
     studioRequest({
-      key, action, signal: abort.signal, query: new URL(req.url, "http://local").searchParams,
+      key, action, rootDir: deps.rootDir, signal: abort.signal, query: new URL(req.url, "http://local").searchParams,
       resolve: () => resolveProject(key, { ...deps, adapters: { [key]: engineAdapters.studio } }),
       read: () => {
         req.setEncoding?.("utf8"); // preserve characters spanning network chunks

@@ -12,7 +12,11 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-api-"));
 process.env.VIBESQUAD_HOME = path.join(root, "home");
 process.env.VIBESQUAD_TEAMS_FILE = path.join(root, "teams.json");
 const teams = [];
-fs.writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [{ id: "game", name: "Game", paths: [], lanes: [] }] }));
+fs.writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [
+  { id: "game", name: "Game", paths: [], lanes: [{ id: "story", aliases: ["writing"] }, { id: "retired", state: "removed" }] },
+  { id: "other", name: "Other", paths: [], lanes: [{ id: "elsewhere" }] },
+] }));
+const { buildConciseTitle, listInboxCards } = await import("../server/inbox.mjs");
 const { validateAuditFinding } = await import("../server/registry/audit.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
 const { createPairCode, redeemPairCode, getLocalToken } = await import("../server/auth.mjs");
@@ -57,7 +61,7 @@ function fixture(project) {
 }
 
 test("all five Studio routes require owner proof, including on loopback", async () => {
-  const { call, studio } = fixture("game");
+  const { call, studio } = fixture("guard");
   const { findings } = await call("findings");
   for (const route of ["index", "node?id=dlg.arrival%23aside", "findings", "path", "dismiss"]) {
     const body = route === "dismiss" ? { id: findings[0].id, reason: "test" } : undefined;
@@ -69,6 +73,52 @@ test("all five Studio routes require owner proof, including on loopback", async 
   assert.equal(fs.readdirSync(path.join(studio, "findings/dismissed")).length, 3);
   await call("dismiss", 405);
   await call("index", 405, owner, {});
+});
+
+test("Send to lane uses the Studio owner guard and stores canonical handoffs", async () => {
+  const { call } = fixture("game");
+  const { findings: [finding] } = await call("findings");
+  const request = { laneId: "@writing", findingId: finding.id };
+  await call("send-to-lane", 405);
+  for (const headers of [{}, tester, agent]) await call("send-to-lane", 403, headers, request);
+  for (const laneId of ["typo", "elsewhere", "retired", " "]) {
+    await call("send-to-lane", 400, owner, { ...request, laneId });
+  }
+  await call("send-to-lane", 400, owner, { ...request, nodeId: "dlg.arrival#aside" });
+  await call("send-to-lane", 404, owner, { ...request, findingId: "f".repeat(40) });
+  await call("send-to-lane", 404, owner, { laneId: "story", nodeId: "dlg.missing" });
+  assert.deepEqual(listInboxCards({}, root), []);
+
+  const result = await call("send-to-lane", 200, paired, {
+    ...request, teamId: "other", title: "forged", deepLink: "forged", location: { file: "forged" },
+  });
+  const { card } = result;
+  assert.equal(result.ok, true);
+  assert.equal(card.teamId, "game");
+  assert.equal(card.laneId, "story");
+  assert.equal(card.source, "storybook");
+  assert.equal(card.status, "parked");
+  assert.equal(card.parkedAt, undefined);
+  assert.equal(card.title, buildConciseTitle(finding.message));
+  assert.deepEqual(card.storybook, {
+    project: "game", subject: finding.subject, location: finding.location, deepLink: finding.deepLink, finding,
+  });
+  for (const value of [finding.subject.id, finding.rule, finding.location.file, finding.deepLink]) {
+    assert.ok(card.text.includes(value));
+  }
+
+  const nodeId = "dlg.arrival#aside";
+  const { node } = await call("node?id=" + encodeURIComponent(nodeId));
+  const nodeResult = await call("send-to-lane", 200, owner, { laneId: "story", nodeId });
+  const context = nodeResult.card.storybook;
+  assert.equal(context.finding, null);
+  assert.deepEqual(context.subject, { id: nodeId, kind: node.kind });
+  assert.deepEqual(context.location, node.location);
+  assert.deepEqual(Object.fromEntries(new URLSearchParams(context.deepLink)), {
+    squad: "game", ws: "storybook", node: nodeId,
+  });
+  assert.ok(nodeResult.card.text.includes(node.location.file + "#" + node.location.pointer));
+  assert.deepEqual(listInboxCards({}, root), [card, nodeResult.card]);
 });
 
 test("node, findings, path and index share a cursor and cache", async () => {

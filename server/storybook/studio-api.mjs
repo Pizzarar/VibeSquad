@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { addStorybookInboxCard } from "../inbox.mjs";
 import { gitWatch } from "../git-watch.mjs";
 import { listRepoWorktrees } from "../team-worktrees.mjs";
 import { MAX_ENTRIES, studioAdapter } from "./adapters/studio.mjs";
 import { runChecks } from "./checks/index.mjs";
 
-export const STUDIO_ROUTE = /^\/api\/storybook\/([a-zA-Z0-9_-]{1,64})\/(index|node|findings|path|dismiss)\/?$/;
+export const STUDIO_ROUTE = /^\/api\/storybook\/([a-zA-Z0-9_-]{1,64})\/(index|node|findings|path|dismiss|send-to-lane)\/?$/;
 const snapshots = new Map();
 const MAX_SNAPSHOTS = 8;
 // Allow both loader inventories (story and dismissals) plus the root.
@@ -75,9 +76,25 @@ async function snapshot(repo, key, seq) {
   }
 }
 
+const FINDING_ID = /^[0-9a-f]{40}$/;
+const NODE_ID = /^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*(?:#[a-z][a-z0-9_-]*)?$/;
+
+function handoff(body) {
+  const { laneId, nodeId, findingId } = body ?? {};
+  if (typeof laneId !== "string" || !laneId.trim() || laneId.length > 256) fail(400, "laneId required");
+  if (findingId !== undefined) {
+    if (nodeId !== undefined || typeof findingId !== "string" || !FINDING_ID.test(findingId)) {
+      fail(400, "specify exactly one valid nodeId or findingId");
+    }
+  } else if (typeof nodeId !== "string" || nodeId.length > 512 || !NODE_ID.test(nodeId)) {
+    fail(400, "specify exactly one valid nodeId or findingId");
+  }
+  return { laneId, nodeId, findingId };
+}
+
 function dismissal(body) {
   const { id, reason } = body ?? {};
-  if (typeof id !== "string" || !/^[0-9a-f]{40}$/.test(id)) fail(400, "invalid finding id");
+  if (typeof id !== "string" || !FINDING_ID.test(id)) fail(400, "invalid finding id");
   if (typeof reason !== "string" || !reason.trim() || reason.length > 2000) fail(400, "reason required (max 2000 characters)");
   return { id, reason: reason.trim() };
 }
@@ -136,13 +153,14 @@ function questFindingNode(index, finding) {
   return { ...subject, recordKind: "quest", parent, data, location, deleted: quest.deleted };
 }
 
-export async function studioRequest({ key, action, query, resolve, read, signal }) {
+export async function studioRequest({ key, action, query, resolve, read, signal, rootDir }) {
   const since = query.get("since");
   if (since !== null && (action !== "index" || !/^[a-z0-9]{1,48}:\d{1,16}$/.test(since))) fail(400, "invalid cursor");
   const id = query.get("id");
   if (action === "node" && (query.getAll("id").length !== 1 || id.length > 512 ||
-      !/^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*(?:#[a-z][a-z0-9_-]*)?$/.test(id))) fail(400, "invalid node id");
+      !NODE_ID.test(id))) fail(400, "invalid node id");
   const input = action === "dismiss" ? dismissal(await read()) : null;
+  const send = action === "send-to-lane" ? handoff(await read()) : null;
   const project = await resolve();
   if (!project) fail(404, "unknown studio project");
   const { repoPath } = project;
@@ -164,6 +182,22 @@ export async function studioRequest({ key, action, query, resolve, read, signal 
   // A partial load retains diagnostics and records but has no reference graph.
   // Neither lookups nor dismissals can rely on the resulting finding set.
   if (truncated) fail(409, index.errors[0].message);
+  if (send) {
+    const finding = send.findingId ? findings.find(f => f.id === send.findingId) : null;
+    if (send.findingId && !finding) fail(404, "unknown finding");
+    const nodeId = send.nodeId;
+    const related = nodeId && findings.find(f => f.subject.id === nodeId);
+    const node = nodeId && (index.symbols[nodeId] ?? index.flags[nodeId] ?? questFindingNode(index, related));
+    if (nodeId && !node) fail(404, "unknown node");
+    const subject = finding?.subject ?? { id: node.id, kind: node.kind };
+    const location = finding ? finding.location : node.location;
+    const deepLink = finding?.deepLink ?? "?" + new URLSearchParams({ squad: key, ws: "storybook", node: subject.id });
+    const card = await addStorybookInboxCard({
+      project: key, laneId: send.laneId, subject, location, deepLink, finding: finding ?? null,
+      label: node?.data?.title || node?.data?.name || subject.id,
+    }, rootDir);
+    return { ok: true, card };
+  }
   if (action === "node") {
     const related = findings.filter(f => f.subject.id === id);
     const node = index.symbols[id] ?? index.flags[id] ?? questFindingNode(index, related[0]);
