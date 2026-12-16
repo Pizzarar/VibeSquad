@@ -43,12 +43,13 @@ function sameLockEntry(installed, target) {
     installed.integrity === target.integrity;
 }
 
-function platformExcludesPackage(entry, platform = process.platform, arch = process.arch) {
+function platformExcludesPackage(entry, libc, platform = process.platform, arch = process.arch) {
   function excludes(values, current) {
     return Array.isArray(values) && (values.includes(`!${current}`) ||
       (!values.includes(current) && values.some((value) => !value.startsWith("!"))));
   }
-  return excludes(entry.os, platform) || excludes(entry.cpu, arch);
+  return excludes(entry.os, platform) || excludes(entry.cpu, arch) ||
+    (platform === "linux" && libc !== null && excludes(entry.libc, libc));
 }
 
 function nestedPackages(packages) {
@@ -64,16 +65,19 @@ function nestedPackages(packages) {
   return groups;
 }
 
-function matchesPackages(repoRoot, packages) {
+function matchesPackages(repoRoot, packages, libc = null) {
   const installed = json(join(repoRoot, "node_modules", hiddenLock))?.packages;
   if (!installed || !packages) return false;
+  if (process.platform === "linux") {
+    libc ??= process.report?.getReport?.()?.header?.glibcVersionRuntime ? "glibc" : "musl";
+  }
   for (const [parent, entries] of nestedPackages(installed)) {
     if (packages[parent] && [...entries.keys()].some((path) => !packages[path])) return false;
   }
   return Object.entries(packages).every(([path, pkg]) => {
     if (!path || pkg.link) return true;
     const dir = join(repoRoot, safePath(path));
-    if (pkg.optional === true && platformExcludesPackage(pkg) && !info(dir)) {
+    if (pkg.optional === true && platformExcludesPackage(pkg, libc) && !info(dir)) {
       return !installed[path] || sameLockEntry(installed[path], pkg);
     }
     return sameLockEntry(installed[path], pkg) && statSync(dir, { throwIfNoEntry: false })?.isDirectory() &&
@@ -81,11 +85,11 @@ function matchesPackages(repoRoot, packages) {
   });
 }
 
-export function installedLockMatches({ repoRoot, lockfileText }) {
+export function installedLockMatches({ repoRoot, lockfileText, libc }) {
   const dir = join(repoRoot, "node_modules");
   if (info(join(dir, pending))) return false;
   const current = read(join(dir, stamp));
-  return current === null ? matchesPackages(repoRoot, JSON.parse(lockfileText).packages) : current.trim() === hash(lockfileText);
+  return current === null ? matchesPackages(repoRoot, JSON.parse(lockfileText).packages, libc) : current.trim() === hash(lockfileText);
 }
 
 function gitFile(repoRoot, ...args) {

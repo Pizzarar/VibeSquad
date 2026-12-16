@@ -153,6 +153,25 @@ test("requires absent optional packages unless their platform constraints exclud
   assert.equal(matches({ os: [`!${otherPlatform}`] }), false);
 });
 
+test("uses libc to check absent optional packages on Linux", () => {
+  const f = fixture();
+  const installed = JSON.parse(f.text);
+  const optional = "node_modules/@scope/libc-binding";
+  put(join(f.dir, ".package-lock.json"), installed);
+  mkdirSync(join(f.dir, "foo"));
+  mkdirSync(join(f.dir, "@scope/pkg"));
+
+  const matches = (libc) => installedLockMatches({
+    repoRoot: f.repoRoot,
+    libc: "glibc",
+    lockfileText: JSON.stringify({ packages: {
+      ...installed.packages, [optional]: { version: "1", optional: true, libc },
+    } }),
+  });
+  assert.equal(matches(["musl"]), process.platform === "linux");
+  assert.equal(matches(["glibc"]), false);
+});
+
 test("failed install leaves shared files intact and releases the lock and stage", () => {
   const f = fixture();
   assert.throws(() => ensureMainNodeModules({ ...f, install() { throw new Error("offline"); } }), /offline/);
