@@ -1,13 +1,15 @@
 import test, { after } from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { execFileSync } from 'node:child_process';
+import { COMMS_PROMPT_VERSION } from '../scripts/comms-labeler.mjs';
 import './setup/hermetic.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
   AUTONOMY_UNITS_PER_TOUCH_NOTE,
-  buildCatalog, buildLedgerSnapshot, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, getUsageAsync, handleProvidersApi, intervalMs,
+  buildCatalog, buildLedgerSnapshot, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, getUsageAsync, getUsageExport, handleProvidersApi, intervalMs,
   loadRunnerSettings, loadUsageReviewPrompt, LOOP_TURN_THRESHOLD, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats,
   readBootSizes, foldBootSizes, readMergedUnits, readRouteChangedAt, readRouteChangedAtForRepo, readUsageLedger, readUsageLogSignals, readUsageReviews, resetUsageReviewPromptWarnForTest, resolveUsageReviewPromptPath,
   ROUTE_BACKOFF_MS, ROUTING_FILES, runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, warmRouteChangedAt, withPoolAgents,
@@ -1911,6 +1913,82 @@ test('usa-10: GET /usage-export returns json or markdown, 400 on bad format', as
   assert.match(bad.data.error, /bad format/);
   const post = await call('POST', '/__vibesquad/providers/usage-export');
   assert.equal(post.code, 405);
+});
+
+test('usage export matches both JSON CLIs and refreshes the scorecards at ten minutes', async () => {
+  const home = tmp();
+  const ts = Date.parse('2026-12-11T12:00:00Z');
+  let now = ts;
+  const runDir = path.join(home, 'runner', 'agents');
+  fs.mkdirSync(runDir, { recursive: true });
+  fs.mkdirSync(path.join(home, 'trust'));
+  const runFile = path.join(runDir, 'agent-a.jsonl');
+  fs.writeFileSync(runFile, [
+    { ts, type: 'created', provider: 'codex', model: 'gpt-6.2-sol', meta: { lane: 'usage', team: 'squad', role: 'brainstorm' } },
+    { ts: ts + 1, seq: 1, type: 'input', text: 'Can we adjust it?', owner: true },
+  ].map(JSON.stringify).join('\n') + '\n');
+  fs.writeFileSync(path.join(home, 'trust', 'labels.jsonl'), JSON.stringify({
+    agentId: 'agent-a', seq: 1, model: 'claude-haiku-5-5', promptVersion: COMMS_PROMPT_VERSION,
+    label: { bucket: 'revise', sub: 'tweak', confidence: 1 }, usage: { usd: 0.001, tokens: 10 },
+  }));
+  const opts = { home, since: '2026-12-10', until: '2026-12-11', now: () => now, git: noGit };
+  const first = await getUsageExport(opts);
+  assert.equal(first.w1.ownerInputs, 1);
+  assert.equal(first.w1.labeler, 'haiku');
+  assert.equal(first.trust.comms.overall.ownerInputs, 1);
+  for (const [key, script] of [['trust', 'audit-trust'], ['w1', 'w1-scorecard']]) {
+    for (const flags of [[], ['--cached-only']]) {
+      const cli = execFileSync(process.execPath, [
+        `scripts/${script}.mjs`, '--json', ...flags, '--since', opts.since, '--until', opts.until,
+      ], { encoding: 'utf8', env: { ...process.env, VIBESQUAD_HOME: home, PATH: '' }, timeout: 10_000 });
+      assert.deepEqual(first[key], JSON.parse(cli));
+    }
+  }
+  fs.appendFileSync(runFile, JSON.stringify({ ts: ts + 2, seq: 2, type: 'input', text: 'What do you mean?', owner: true }) + '\n');
+  now += 599_999;
+  const cached = await getUsageExport(opts);
+  assert.deepEqual(cached.w1, first.w1);
+  assert.deepEqual(cached.trust, first.trust);
+  assert.equal((await getUsageExport({ ...opts, home: tmp() })).w1.ownerInputs, 0);
+  assert.equal((await getUsageExport({ ...opts, until: '2026-12-10' })).w1.ownerInputs, 0);
+  now += 1;
+  const [refreshed, concurrent] = await Promise.all([getUsageExport(opts), getUsageExport(opts)]);
+  assert.equal(refreshed.w1.ownerInputs, 2);
+  assert.equal(refreshed.trust.comms.overall.ownerInputs, 2);
+  assert.strictEqual(refreshed.w1, concurrent.w1);
+  assert.strictEqual(refreshed.trust, concurrent.trust);
+});
+
+test('usage export prices configured pools and only adds metered API spend', async () => {
+  const home = tmp();
+  const ts = Date.parse('2026-12-11T12:00:00Z');
+  const runDir = path.join(home, 'runner', 'agents');
+  fs.mkdirSync(runDir, { recursive: true });
+  for (const [model, costUsd] of [['deepseek/deepseek-v4-pro', 2], ['opencode-go/kimi-k3.1-pro', 30]]) {
+    fs.writeFileSync(path.join(runDir, model.replace('/', '-') + '.jsonl'), [
+      { ts, type: 'created', provider: 'opencode', model },
+      { ts: ts + 1, type: 'turn_done', costUsd },
+      { ts: ts - 7 * 86400_000, type: 'turn_done', costUsd: 100 },
+    ].map(JSON.stringify).join('\n') + '\n');
+  }
+  const opts = { home, now: () => ts + 10, git: noGit };
+  const unset = await getUsageExport(opts);
+  assert.ok(unset.actualCostByPool.every((row) => row.actualCostUsd === null));
+  assert.match(usageToMarkdown(unset), /actual \$: unset \(owner enters plan prices\)/);
+  saveUserSettings({ usage: { subscriptions: [
+    { pool: 'opencode', usdPerMonth: 0, since: '2026-12-01' },
+    { pool: 'opencode-go', usdPerMonth: 52, since: '2026-12-01' },
+    { pool: 'codex', usdPerMonth: 52, since: '2026-12-12' },
+    { pool: '__proto__', usdPerMonth: 52, since: '2026-12-01' },
+    { pool: 'claude', usdPerMonth: -5, since: '2026-12-01' },
+  ] } }, home);
+  assert.equal(loadUserSettings(home).usage.subscriptions.length, 3);
+  const priced = await getUsageExport(opts);
+  const byPool = Object.fromEntries(priced.actualCostByPool.map((row) => [row.pool, row]));
+  assert.deepEqual(byPool.opencode, { pool: 'opencode', meteredSpendUsd: 2, actualCostUsd: 2, note: null });
+  assert.equal(byPool['opencode-go'].actualCostUsd, 12);
+  assert.equal(byPool['opencode-go'].meteredSpendUsd, 0);
+  assert.equal(byPool.codex.actualCostUsd, null);
 });
 
 // ---------------------------------------------------------------- usa-15 / usa-19: auto-route review bullets to perfection inbox

@@ -597,12 +597,12 @@ export function computeW1Scorecard({
   resolveLane = (_squad, lane) => lane.toLowerCase(), isRoot = isRootLane, identities = new Map(),
   classifyAvoidableNeedsYou = () => false, needsYouLabels = new Map(), frictionSources = {},
   teams = [], deskAgents = [], ownerNames = ['you'], ownerTimelineInputs = inputs,
+  desk = readDeskHistory(logs, cards, window.until, teams, deskAgents, ownerNames),
 }) {
   const canonical = (row) => ({ ...row, lane: resolveLane(row.squad, row.lane ?? '') });
   const orderedLogs = logs.filter((entry) => entry.ts < window.until).map(canonical).sort(byTime);
   const { plans, namedPushCoverage } = planLifecycle(orderedLogs, window, resolveLane, isRoot);
   const ownerInputs = inputs.filter((input) => inWindow(input.ts, window)).map(canonical).sort(byTime);
-  const desk = readDeskHistory(logs, cards, window.until, teams, deskAgents, ownerNames);
   const timeline = ownerSessions(ownerTimelineInputs, desk.decisions, desk.interactions, window);
   const avoidableAnswers = desk.decisions.filter((entry) => inWindow(entry.ts, window)).flatMap((entry) => {
     const decisionId = entry.decisionIds.find((id) => needsYouLabels.get(id)?.label === 'avoidable');
@@ -889,26 +889,28 @@ function countExploreGo(logs, inbox, rooms, window) {
 
 export async function auditW1Scorecard({
   home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), '.vibesquad'),
-  since, until = Date.now() + 1, now = Date.now(), noLlm = false, backfill = false, reviewRun,
+  since, until = Date.now() + 1, now = Date.now(), noLlm = false, cachedOnly = false, backfill = false, reviewRun, runs,
 } = {}) {
   const logs = readLogs(home);
   const bootEvents = readBootEvents([...logs, ...readGlobalBootLogs(home)]);
   const window = { since: since ?? -Infinity, until };
   const agentDir = path.join(home, 'runner', 'agents');
+  const hasAgentDir = fs.existsSync(agentDir);
+  runs ??= hasAgentDir ? loadRuns(agentDir) : [];
   const { inputs: observedInputs, evidence, identities, roles } = readComms(agentDir,
-    { ...window, since: since === undefined ? -Infinity : since - 60 * MINUTE }, { includeOutputs: true });
+    { ...window, since: since === undefined ? -Infinity : since - 60 * MINUTE }, { includeOutputs: true, runs });
   const inputs = observedInputs.filter(({ ts }) => inWindow(ts, window));
   window.since = since ?? Math.min(inputs[0]?.ts ?? now, logs[0]?.ts ?? now, bootEvents.reduce((min, event) => Math.min(min, event.ts), now), until - 1);
   // Use cached labels throughout. Limit new requests so a cold cache still yields a report.
   let deadlineMs;
   const labeler = createCommsLabeler({
-    home, noLlm, backfill, reviewRun, useCacheWithoutModel: true,
+    home, noLlm: noLlm || cachedOnly, backfill, reviewRun, useCacheWithoutModel: true,
     timeoutMs: backfill ? undefined : 3000, canRequest: () => Date.now() < deadlineMs,
   });
 
   const laneCodes = readLaneCodes(home);
   const localTeams = readJsonFileWithBom(path.join(home, 'teams.json'), { rewriteBom: false, recordWarning: false }).data;
-  const teams = loadTeamsRegistry(Array.isArray(localTeams?.teams) ? localTeams : undefined);
+  const teams = loadTeamsRegistry(Array.isArray(localTeams?.teams) ? localTeams : undefined, { rewriteBom: false });
   const registry = new Map(teams.map((team) => [team.id, team]));
   const resolvedLanes = new Map();
   const hubLanes = new Map(teams.map((team) => [team.id, team.lanes?.find((lane) => isHubLane(team, lane))?.id]));
@@ -929,7 +931,7 @@ export async function auditW1Scorecard({
     .map((row) => ({ ...row, mergedAtMs: typeof row.ts === 'number' ? row.ts : Date.parse(row.ts) }));
   const settings = readJsonFileWithBom(path.join(home, 'settings.json'), { rewriteBom: false, recordWarning: false }).data;
   const ownerNames = ['you', settings?.userName].filter(Boolean);
-  const inbox = readInboxCards(home);
+  const inbox = readInboxCards(home, { rewriteBom: false });
   const { agents, deskAgents, lastOwnerBeforeWindow } = readFrictionAgents(home, window);
   const cards = decisionCards(logs, until);
   const desk = readDeskHistory(logs, cards, until, teams, deskAgents, ownerNames);
@@ -938,7 +940,7 @@ export async function auditW1Scorecard({
     ...desk.history.filter((card) => inWindow(card.ts, window) || answeredIds.has(card.id)),
     ...desk.open,
   ].map((item) => [item.id, item])).values()];
-  const needsYouLabeler = createNeedsYouLabeler({ home, noLlm, backfill, reviewRun,
+  const needsYouLabeler = createNeedsYouLabeler({ home, noLlm: noLlm || cachedOnly, backfill, reviewRun,
     timeoutMs: backfill ? undefined : 3000, canRequest: () => Date.now() < deadlineMs });
   deadlineMs = backfill ? Infinity : Date.now() + 10_000;
   // Start with Desk asks and share the same four model slots with the W1 inputs.
@@ -956,8 +958,8 @@ export async function auditW1Scorecard({
   const frictionSources = {
     agents,
     archives: readJsonLines(archiveFile),
-    fixers: fs.existsSync(agentDir) ? fixerBucket(loadRuns(agentDir).filter((run) => inWindow(tsOf(run.ts), window)), mergeBranches) : undefined,
-    fixOffers: fs.existsSync(agentDir) ? fixOfferBucket(agentDir, { ...window, until: until - 1 }).total : undefined,
+    fixers: hasAgentDir ? fixerBucket(runs.filter((run) => inWindow(tsOf(run.ts), window)), mergeBranches) : undefined,
+    fixOffers: hasAgentDir ? fixOfferBucket(agentDir, { ...window, until: until - 1 }).total : undefined,
     goCards: countExploreGo(logs, inbox, rooms, window),
     ship: shipTimings(logs, inbox, roles, window, new Map([...laneCodes.byTeam].flatMap(([squad, lanes]) =>
       [...lanes].map(([code, lane]) => [JSON.stringify([squad, code]), lane])))),
@@ -965,7 +967,7 @@ export async function auditW1Scorecard({
   };
   const scorecard = computeW1Scorecard({
     window, logs, bootEvents, identities, inputs: inputs.map((input, i) => ({ ...input, bucket: labels[i].bucket, sub: labels[i].sub })),
-    evidence, cards, merges, resolveLane, isRoot, needsYouLabels, frictionSources, teams, deskAgents, ownerNames,
+    evidence, cards, merges, resolveLane, isRoot, needsYouLabels, frictionSources, teams, deskAgents, ownerNames, desk,
     ownerTimelineInputs: [
       ...(Number.isFinite(lastOwnerBeforeWindow) ? [{ ts: lastOwnerBeforeWindow }] : []),
       ...inputs.map((input, i) => ({ ...input, sub: labels[i].sub }))],
