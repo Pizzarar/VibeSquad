@@ -59,7 +59,7 @@
 .leave-sheet :is(button, select):enabled { cursor: pointer; }
 .leave-sheet button:enabled:hover { background: var(--bg-hover); }
 .leave-sheet button[aria-pressed="true"] { border-color: var(--accent); }
-.leave-sheet :is(button, select):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.leave-sheet :is(button, select, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .leave-window { display: flex; flex-wrap: wrap; gap: 6px 24px; color: var(--text-dim); }
 .leave-overnight { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; margin-top: 12px; }
@@ -67,11 +67,26 @@
 .leave-overnight span { color: var(--text-dim); }
 .leave-overnight input { width: 18px; height: 18px; margin: 0; accent-color: var(--accent); }
 
+.leave-details {
+  margin-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.leave-details > summary {
+  padding: 6px 4px;
+  border-radius: 6px;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.leave-details > summary strong { margin-inline-end: 6px; color: var(--text); }
+.leave-details > summary:hover { background: var(--bg-hover); }
+.leave-details[open] .leave-spend-summary { display: none; }
+
 .leave-columns {
   display: grid;
   grid-template-columns: minmax(0, 1.45fr) minmax(0, 1fr) minmax(0, .65fr);
   border-top: 1px solid var(--border);
-  margin-top: 16px;
 }
 
 .leave-columns section { padding: 16px 16px 0; min-width: 0; }

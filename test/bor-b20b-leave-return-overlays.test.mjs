@@ -187,7 +187,7 @@ for (const theme of ["dark", "light"]) {
             assert.equal(await trigger.evaluate(el => el === document.activeElement), true);
           };
           for (const [trigger, dialog, content, name] of [
-            [leave, leaveSheet, "Authorized work", "leave"],
+            [leave, leaveSheet, main.name, "leave"],
             [away, returnOverlay, "Playable results", "return"],
           ]) {
             await trigger.click();
