@@ -1988,9 +1988,136 @@ test('usage export keeps the W1 baseline, exclusive cutoff and cached windows se
   const md = checkScope(scoped, 'Squad other · 2026-11-30 (UTC)', '2026-11-24 through 2026-11-30');
   assert.match(md, /## Trust audit \(all Squads\)/);
   assert.match(md, /## Workflow #1 scorecard \(all Squads\)/);
-  assert.match(md, /Speedup, merged unit counts and LOC use all history/);
+  assert.match(md, /Parallel speedup uses all history/);
+  assert.match(md, /Totals count usage by activity date/);
+  assert.match(md, /2026-12-01.*explicit since/);
+  assert.match(scoped.note, /Totals and Savings cover Squad other · 2026-11-30 \(UTC\)/);
+  assert.match(scoped.note, /2026-12-01.*explicit since/);
+  assert.match(scoped.note, /paidWeek and actualCostByPool cover all Squads even with a Squad filter/);
   now += 600_000;
   check(await getUsageExport(opts), start, now + 1, 3);
+});
+
+// One Squad has merges and spend at both UTC boundaries and just outside each.
+// The other has in-window spend and a merge with no numstat.
+function datedSavingsFixture({ failNumstat = false, zeroLoc = false, firstDate, archived = {} } = {}) {
+  const home = tmp();
+  const start = Date.UTC(2026, 11, 10);
+  const end = Date.UTC(2026, 11, 12);
+  fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [
+    { id: 'dated-savings', lanes: [{ id: 'usage', code: 'usa' }] },
+    { id: 'efi', lanes: [{ id: 'game', code: 'gam' }] },
+  ] }));
+  writeAgent(home, 'rn-work', [
+    { ts: start - 2000, type: 'created', provider: 'claude', meta: { lane: 'usage', role: 'worker' } },
+    { ts: start - 2000, type: 'status', status: 'running' },
+    // Claude reports cumulative spend. The turn deltas are 2, 6, 9 and 3.
+    { ts: start - 1, type: 'turn_done', costUsd: 2 },
+    { ts: start, type: 'turn_done', costUsd: 8 },
+    { ts: end - 1, type: 'turn_done', costUsd: 17 },
+    { ts: end, type: 'turn_done', costUsd: 20 },
+    { ts: end + 2000, type: 'status', status: 'idle' },
+  ]);
+  writeAgent(home, 'rn-other', [
+    { ts: start, type: 'created', provider: 'claude', meta: { lane: 'game' } },
+    { ts: start, type: 'turn_done', costUsd: 100 },
+  ]);
+  const now = () => end + 5 * 86400_000;
+  syncUsageLedger(home, [{
+    kind: 'unit', sha: 'archived', squad: 'dated-savings', ts: '2026-12-12T00:59:59+01:00',
+    locAdded: 40, locDeleted: 10, ...archived,
+  }], now);
+  const [after, last, other, first, before] = [...'abcde'].map(c => c.repeat(40));
+  const git = (args) => {
+    if (args[0] === 'rev-parse') return after;
+    if (args.includes('--numstat')) {
+      if (failNumstat) throw new Error('numstat unavailable');
+      return [after, '50\t0\ta', last, '15\t10\tb', first, zeroLoc ? '' : '20\t5\tc', before, '50\t0\td'].join('\n');
+    }
+    return [
+      L(after, `${last} side5`, sec(end), "Merge branch 'after' (@usa)"),
+      L(last, `${other} side4`, sec(end - 1000), "Merge branch 'last' (@usa)"),
+      L(other, `${first} side3`, sec(start + 1000), "Merge branch 'other' (@gam)"),
+      L(first, `${before} side2`, firstDate ?? sec(start), "Merge branch 'first' (@usa)"),
+      L(before, 'base side1', sec(start - 1000), "Merge branch 'before' (@usa)"),
+    ].join('\n');
+  };
+  return { home, git, now, squad: 'dated-savings', since: '2026-12-10', until: '2026-12-11' };
+}
+
+test('usa-112: Savings uses inclusive UTC dates and Squad for spend, raw merges and archived LOC', async () => {
+  const opts = datedSavingsFixture();
+  const report = await getUsageExport(opts);
+  const { savings, merged, totals, note } = JSON.parse(JSON.stringify(report));
+  assert.equal(totals.costUsd, 15);
+  assert.equal(merged.units.length, 5, 'historical merge list stays intact');
+  assert.equal(savings.totalLocChanged, 100);
+  assert.equal(savings.costPerMergedUnit, 5);
+  assert.equal(savings.costPer100Loc, 15);
+  assert.equal(savings.ratioNote, undefined);
+  assert.match(note, /Squad dated-savings · 2026-12-10 through 2026-12-11 \(UTC, inclusive\)/);
+  assert.match(usageToMarkdown(report), /\$\/unit: \$5 \| \$\/100 LOC: \$15\n/);
+  const historical = getUsage({ ...opts, since: undefined, until: undefined }).savings;
+  assert.equal(historical.costPerMergedUnit, 4);
+  assert.equal(historical.costPer100Loc, 10);
+  assert.ok(historical.parallelSpeedup > 0);
+  assert.equal(savings.parallelSpeedup, historical.parallelSpeedup);
+  assert.equal(savings.wallClockActiveSpanMs, historical.wallClockActiveSpanMs);
+  assert.equal(getUsage({ ...opts, since: undefined }).savings.costPerMergedUnit, 17 / 4);
+  assert.equal(getUsage({ ...opts, until: undefined }).savings.costPerMergedUnit, 18 / 4);
+});
+
+test('usa-112: unknown raw or archived merge dates suppress both ratios even with known merges', async () => {
+  for (const params of [{ firstDate: '' }, { archived: { ts: null } }, { archived: { ts: 'invalid' } }]) {
+    const report = await getUsageExport(datedSavingsFixture(params));
+    assert.equal(report.savings.costPerMergedUnit, null);
+    assert.equal(report.savings.costPer100Loc, null);
+    assert.match(report.savings.ratioNote, /merge dates are unknown/);
+    const md = usageToMarkdown(report);
+    assert.ok(md.includes(report.savings.ratioNote));
+    assert.ok(md.includes('$/unit: - | $/100 LOC: -'));
+  }
+});
+
+test('usa-112: failed numstat and legacy missing LOC suppress only the dated LOC ratio', async () => {
+  for (const params of [{ failNumstat: true }, { archived: { locDeleted: undefined } }]) {
+    const opts = datedSavingsFixture(params);
+    const report = await getUsageExport(opts);
+    assert.ok(report.savings.totalLocChanged > 0, 'partial sum exists');
+    assert.equal(report.savings.costPerMergedUnit, 5);
+    assert.equal(report.savings.costPer100Loc, null);
+    assert.match(report.savings.ratioNote, /LOC data is incomplete/);
+    const md = usageToMarkdown(report);
+    assert.ok(md.includes(report.savings.ratioNote));
+    assert.ok(md.includes('$/unit: $5 | $/100 LOC: -'));
+    const historical = getUsage({ ...opts, since: undefined, until: undefined }).savings;
+    assert.equal(historical.costPerMergedUnit, 4);
+    assert.equal(historical.costPer100Loc, 20 / historical.totalLocChanged * 100);
+  }
+});
+
+test('usa-112: missing numstat remains unknown after a ledger round trip', () => {
+  const opts = datedSavingsFixture({ failNumstat: true });
+  getUsage({ ...opts, squad: undefined });
+  const saved = readUsageLedger(opts.home).find(row => row.unit === 'first');
+  assert.equal(saved.locIncomplete, true);
+  const folded = getUsage(datedSavingsFixture({ archived: {
+    locAdded: saved.locAdded, locDeleted: saved.locDeleted, locIncomplete: saved.locIncomplete,
+  } }));
+  assert.equal(folded.savings.costPerMergedUnit, 5);
+  assert.equal(folded.savings.costPer100Loc, null);
+});
+
+test('usa-112: zero LOC, out-of-window missing LOC and empty windows have distinct results', async () => {
+  const opts = datedSavingsFixture({ zeroLoc: true, archived: { locAdded: undefined } });
+  const zero = await getUsageExport({ ...opts, until: opts.since });
+  assert.equal(zero.savings.costPerMergedUnit, 6);
+  assert.equal(zero.savings.costPer100Loc, null);
+  assert.match(zero.savings.ratioNote, /zero lines/);
+  const empty = await getUsageExport({ ...opts, since: '2026-12-14', until: '2026-12-14' });
+  assert.equal(empty.savings.costPerMergedUnit, null);
+  assert.equal(empty.savings.costPer100Loc, null);
+  assert.match(usageToMarkdown(empty), /no units merged in the window/);
 });
 
 test('usage export returns 400 for bad windows and 503 for worker timeout', async (t) => {
