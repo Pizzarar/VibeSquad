@@ -1,7 +1,11 @@
 import { execFile, spawn, spawnSync } from "node:child_process";
 import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, watch, writeFileSync } from "node:fs";
+import { stat } from "node:fs/promises";
+import { isMediaNoise } from "./media-noise.mjs";
 import { homedir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+
+export { isMediaNoise };
 
 // Quick open (GET /__vibesquad/files) and find in files (GET /__vibesquad/search) for the Files dock.
 // The Paseo daemon has no content-search RPC, so both run here: `git ls-files` / `git grep` (git is always
@@ -17,7 +21,7 @@ export const SEARCH_MAX_MATCHES = 500;
 export const SEARCH_MAX_LINE = 200;
 export const SEARCH_TIMEOUT_MS = 10_000;
 export const FILES_MAX = 20_000;
-export const isMediaPath = (path) => /\.(png|jpe?g|gif|webp|svg|bmp|ico|mp3|wav|ogg|m4a|mp4|webm|mov)$/i.test(path);
+export const isMediaPath = (path) => /\.(png|jpe?g|gif|webp|svg|bmp|ico|mp3|wav|ogg|m4a|flac|aac|mp4|webm|mov)$/i.test(path);
 const FILES_TTL_MS = 30_000;
 const SKIP_DIRS = new Set([".git", "node_modules", ".worktrees", "dist", "build", "target", ".next", ".venv", "__pycache__"]);
 
@@ -261,10 +265,25 @@ const fileInflight = new Map(); // real cwd -> in-flight listFilesAsync (single-
 
 /** listFiles() for the request handlers (idea-518): same cache and result, but `git ls-files` runs async (it was a
  * spawnSync on the server loop, up to SEARCH_TIMEOUT_MS per cold call). Concurrent cold calls for one dir share a spawn. */
-export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), media = false } = {}) {
+async function readMediaTimes(cwd, files) {
+  const modifiedAt = Object.create(null);
+  for (let i = 0; i < files.length; i += 32) {
+    await Promise.all(files.slice(i, i + 32).map(async (path) => {
+      const target = resolveInCwd(cwd, path);
+      if (target.error) return;
+      try {
+        const info = await stat(target.real);
+        if (info.isFile()) modifiedAt[path] = info.mtime.toISOString();
+      } catch { /* The index can contain recently removed files. */ }
+    }));
+  }
+  return modifiedAt;
+}
+
+export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), media = false, includeNoise = false, timestamps = false } = {}) {
   const cwd = realOr(rawCwd);
-  const key = media ? `media:${cwd}` : cwd;
-  const accepts = media ? isMediaPath : undefined;
+  const key = media ? `media:${includeNoise}:${timestamps}:${cwd}` : cwd;
+  const accepts = media ? (path) => isMediaPath(path) && (includeNoise || !isMediaNoise(slash(path))) : undefined;
   const hit = fileCache.get(key);
   if (hit && !refresh && now - hit.at < FILES_TTL_MS) return Promise.resolve(hit.value);
   const inflight = fileInflight.get(key);
@@ -273,8 +292,9 @@ export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), medi
     try {
       execFile("git", LS_FILES_ARGS, { cwd, windowsHide: true, timeout: SEARCH_TIMEOUT_MS, maxBuffer: 64 * 1024 * 1024, encoding: "buffer" }, (err, stdout) => ok(err ? null : stdout));
     } catch { ok(null); }
-  }).then((out) => {
+  }).then(async (out) => {
     const value = out ? { ...parseLsFiles(out.toString("utf8"), FILES_MAX, accepts), source: "git" } : { ...walkFiles(cwd, FILES_MAX, accepts), source: "walk" };
+    if (media && timestamps) value.modifiedAt = await readMediaTimes(cwd, value.files);
     fileCache.set(key, { at: now, value });
     if (fileCache.size > 32) fileCache.delete(fileCache.keys().next().value);
     return value;
@@ -315,7 +335,9 @@ export function handleFileList(req, res, roots, sendJson, projectCwd) {
   if (project && !cwd) return sendJson(res, 404, { ok: false, error: "No project folder is configured." });
   return confined(cwd ?? "", roots, (c) => {
     if (c.error) return sendJson(res, c.status ?? 400, { ok: false, error: c.error });
-    return listFilesAsync(c.cwd, { refresh: params.get("refresh") === "1", media }).then(
+    return listFilesAsync(c.cwd, { refresh: params.get("refresh") === "1", media, includeNoise: params.get("includeNoise") === "1",
+      timestamps: params.get("timestamps") === "1",
+    }).then(
       (v) => sendJson(res, 200, { ok: true, ...v, ...(media ? { cwd: c.cwd } : {}) }),
       (e) => sendJson(res, 500, { ok: false, error: String(e?.message ?? e) }),
     );
@@ -349,7 +371,7 @@ export const FS_READ_MAX = 25 * 1024 * 1024;
 const FS_MIME = {
   png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg", gif: "image/gif", webp: "image/webp", svg: "image/svg+xml",
   ico: "image/x-icon", bmp: "image/bmp", pdf: "application/pdf", mp3: "audio/mpeg", wav: "audio/wav", ogg: "audio/ogg",
-  m4a: "audio/mp4", mov: "video/quicktime", mp4: "video/mp4", webm: "video/webm", json: "application/json", html: "text/html", md: "text/markdown",
+  m4a: "audio/mp4", flac: "audio/flac", aac: "audio/aac", mov: "video/quicktime", mp4: "video/mp4", webm: "video/webm", json: "application/json", html: "text/html", md: "text/markdown",
 };
 export const fsMime = (p) => FS_MIME[(p.split(".").pop() ?? "").toLowerCase()] ?? "application/octet-stream";
 
