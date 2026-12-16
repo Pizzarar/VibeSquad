@@ -12,7 +12,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { killTree } from '../runner/spawn.mjs';
 import { addInboxCards, readInboxCards, triageInboxCards, buildConciseTitle } from '../server/inbox.mjs';
 import { canonicalFamily, crossLineProviderOf, lineageOfModel, poolOfRun } from '../server/provider-registry.mjs';
 import { buildCatalog, probeModelLists } from '../server/providers-catalog.mjs';
@@ -20,7 +21,6 @@ import { loadTierLadder, routeProviderFamily, stakesLadderPath } from '../server
 import { migrateModelId } from '../server/model-ids.mjs';
 import { audit, loadRuns, relayBucket, handoffBucket, fixerBucket, fixOfferBucket, scriptableTurnsBucket, gitMerges } from './audit-owner-stamps.mjs';
 import { auditW1Scorecard, formatW1Decide, formatW1Desk, formatW1Duration, formatW1StallTexts } from './w1-scorecard.mjs';
-import { auditPreferences } from './audit-trust.mjs';
 import { createHash } from 'node:crypto';
 
 const shortHash = (s) => createHash('sha1').update(String(s)).digest('hex').slice(0, 8);
@@ -277,9 +277,30 @@ async function w1Summary({ since }) {
   }
 }
 
-async function preferenceSummary() {
+const trustAudit = fileURLToPath(new URL('./audit-trust.mjs', import.meta.url));
+const PREFS_TIMEOUT_MS = 90_000;
+
+export async function preferenceSummary({ script = trustAudit, timeoutMs = PREFS_TIMEOUT_MS } = {}) {
+  let timer;
+  let timedOut = false;
   try {
-    const { evidence, reviewed, candidates } = await auditPreferences();
+    const report = await new Promise((resolve, reject) => {
+      // Leave the root in our process group so POSIX killTree walks descendants,
+      // including Haiku, which the runner starts in its own group.
+      const child = spawn(process.execPath, [script, '--prefs', '--json'], {
+        stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
+      });
+      let output = '';
+      child.stdout.setEncoding('utf8').on('data', (chunk) => { output += chunk; });
+      child.once('error', reject);
+      child.once('close', (code) => resolve(code === 0 ? output : null));
+      timer = setTimeout(() => {
+        timedOut = true;
+        killTree(child, { posix: { signal: 'SIGKILL' } });
+      }, timeoutMs);
+    });
+    if (timedOut) return [`Prefs: unavailable (timed out after ${timeoutMs / 1000}s)`];
+    const { evidence, reviewed, candidates } = JSON.parse(report);
     const events = evidence.length;
     const count = candidates.length;
     const unavailable = reviewed.some(({ reason }) => reason === 'Haiku clarification judgment unavailable.');
@@ -289,6 +310,8 @@ async function preferenceSummary() {
     ];
   } catch {
     return ['Prefs: unavailable (preference audit failed)'];
+  } finally {
+    clearTimeout(timer);
   }
 }
 

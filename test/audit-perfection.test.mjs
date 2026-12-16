@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { fileFindings, staleUsageReviewFindings, transcriptFindings, newModelFindings, AUDIT_SOURCE } from '../scripts/audit-perfection.mjs';
+import { fileFindings, staleUsageReviewFindings, transcriptFindings, newModelFindings, preferenceSummary, AUDIT_SOURCE } from '../scripts/audit-perfection.mjs';
 import { COMMS_PROMPT_VERSION } from '../scripts/comms-labeler.mjs';
 import { readInboxCards, addInboxCards } from '../server/inbox.mjs';
 
@@ -45,6 +45,27 @@ test('daily sections report unavailable data when transcript storage is unreadab
     'W1 Scorecard (unit: plan (proxy), since 2026-12-01)', 'W1 data unavailable',
     'Prefs: unavailable (preference audit failed)',
   ]);
+});
+
+test('preference deadline stops a never-resolving pass and its detached subprocess', { timeout: 5000 }, async () => {
+  const home = tmp();
+  const script = path.join(home, 'stuck-prefs.mjs');
+  const pidFile = path.join(home, 'prefs.pid');
+  fs.writeFileSync(script, `
+    import { spawn } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    spawn(process.execPath, ['-e', 'setTimeout(() => {}, 8000)'], {
+      detached: process.platform !== 'win32', stdio: ['ignore', 'inherit', 'ignore'],
+    });
+    writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));
+    await new Promise(() => {});
+  `);
+  assert.deepEqual(await preferenceSummary({ script, timeoutMs: 1000 }), [
+    'Prefs: unavailable (timed out after 1s)',
+  ]);
+  // The subprocess inherits the pass's stdout, so the close event requires both to stop.
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
 });
 
 test('daily preference section shows candidates and flags unavailable Haiku', () => {
