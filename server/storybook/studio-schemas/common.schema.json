@@ -26,14 +26,8 @@
       "pattern": "^dlg\\.[a-z][a-z0-9_-]*#[a-z][a-z0-9_-]*$"
     },
     "target": {
-      "anyOf": [
-        {
-          "$ref": "#/definitions/slug"
-        },
-        {
-          "$ref": "#/definitions/dialogueNodeId"
-        }
-      ]
+      "type": "string",
+      "pattern": "^(?:dlg\\.[a-z][a-z0-9_-]*#)?[a-z][a-z0-9_-]*$"
     },
     "flagValues": {
       "type": "object",

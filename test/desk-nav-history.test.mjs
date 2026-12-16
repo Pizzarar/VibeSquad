@@ -297,7 +297,7 @@ test("B1 M1: App owns the pop alone: popActive armed in onPop, ended only by inp
   assert.match(app, /addEventListener\("pointerdown", end, \{ capture: true, once: true \}\)/);
   assert.match(app, /addEventListener\("keydown", end, \{ capture: true, once: true \}\)/);
   assert.match(app, /popActive: popActive\.current, storybookReplace: takeWorkspaceReplace/, "the URL decision receives the active pop and the workspace replace callback");
-  assert.match(app, /function takeWorkspaceReplace\(\) \{\s+const darkroom = takeDarkroomReplace\(\);\s+return takeStorybookReplace\(\) \|\| darkroom;\s+\}/, "both replace flags are consumed even when one is set");
+  assert.match(app, /function takeWorkspaceReplace\(\) \{\s+const darkroom = takeDarkroomReplace\(\);\s+const blueprint = takeBlueprintReplace\(\);\s+return takeStorybookReplace\(\) \|\| darkroom \|\| blueprint;\s+\}/, "all station replace flags are consumed even when one is set");
   assert.doesNotMatch(app, /app\.vibe"\) === "boring"\) popActive/, "armed in every vibe/screen: nothing depends on BoringApp");
 });
 
@@ -348,7 +348,7 @@ test("U2: load arms the pop; the URL sync waits for BoringApp to land the latest
   assert.match(app, /if \(popActive\.current && !popDisarm\.current\) armPop\(\);/, "the load's landing is ended by the first input, like a pop");
   assert.match(app, /if \(vibe === "boring" && landed !== undefined && landed < popGen\.current\) return;/, "no write before BoringApp landed the latest pop");
   assert.match(app, /boringScreen, boringLanded\]\);/, "the landing re-runs the sync");
-  assert.match(app, /if \(popActive\.current && \(new URLSearchParams\(location\.search\)\.get\("sb"\) \|\| readDarkroomProject\(location\.search\)\)\) return;\s+closeDarkroom\("replace"\);\s+closeStorybook\("replace"\);/, "sbNav protects popped Storybook and Darkroom entries before either close");
+  assert.match(app, /if \(popActive\.current && \(readStorybookProject\(location\.search\) \|\| readDarkroomProject\(location\.search\) \|\| readBlueprintProject\(location\.search\)\)\) return;\s+closeBlueprint\("replace"\);\s+closeDarkroom\("replace"\);\s+closeStorybook\("replace"\);/, "sbNav protects popped Storybook, Darkroom, and Blueprint entries before closing stations");
   assert.match(src, /setLandedGen\(navGen\);\n    pendingUrl0\.current = null;/, "BoringApp marks the pop landed with that landing's state (also when nothing routes)");
   assert.ok(src.indexOf("setBoringLandedGen(landedGen)") > src.indexOf("setBoringScreenKeys({ team: screenTeam"), "landed is published after the shown agent / screen keys");
   // Safety (B1's settle-gate lesson): the gate opens on its own. Off outside Normal and while BoringApp is unmounted (undefined), and a

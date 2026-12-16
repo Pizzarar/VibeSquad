@@ -1,7 +1,8 @@
+import { closeBlueprint, openBlueprint } from "./blueprintNavigation";
 import { closeStorybook, openStorybook } from "./StorybookView";
 import { closeDarkroom, openDarkroom } from "./darkroomNavigation";
 
-export type ProjectTab = "code" | "darkroom" | "storybook";
+export type ProjectTab = "code" | "darkroom" | "blueprint" | "storybook";
 
 export function ProjectTabs({ projectId, name, active, storybookPresent }: {
   projectId: string;
@@ -10,8 +11,13 @@ export function ProjectTabs({ projectId, name, active, storybookPresent }: {
   storybookPresent?: boolean;
 }) {
   const tabs = [
-    { id: "code", label: "Code", open: () => active === "storybook" ? closeStorybook() : closeDarkroom() },
+    { id: "code", label: "Code", open: () => {
+      if (active === "storybook") closeStorybook();
+      if (active === "darkroom") closeDarkroom();
+      if (active === "blueprint") closeBlueprint();
+    } },
     { id: "darkroom", label: "Darkroom", open: () => openDarkroom(projectId, name) },
+    { id: "blueprint", label: "Blueprint", open: () => openBlueprint(projectId, name) },
     ...(storybookPresent || active === "storybook"
       ? [{ id: "storybook", label: "Storybook", open: () => openStorybook(projectId, name) }]
       : []),

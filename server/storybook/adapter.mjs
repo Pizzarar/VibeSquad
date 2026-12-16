@@ -1,4 +1,8 @@
-// Storybook adapter interface (SB1). One adapter per project; the engine (schema + generic checks) never knows project paths.
+// Storybook adapters use a pinned Git reader or resolve a live Studio checkout.
+import { efiAdapter } from "./adapters/efi.mjs";
+import { studioAdapter } from "./adapters/studio.mjs";
+
+export const ADAPTERS = Object.freeze({ efi: efiAdapter, studio: studioAdapter });
 
 /**
  * @typedef {import('./schema.mjs').Entity} Entity
@@ -31,13 +35,15 @@ export function assertAdapter(a) {
   if (typeof a.id !== "string" || !a.id) bad("id missing");
   if (a.defaultRepoPath !== null && typeof a.defaultRepoPath !== "string") bad("defaultRepoPath missing");
   if (typeof a.load !== "function") bad("load() missing");
+  if (a.readModel === "working-tree") return a;
   if (!a.hooks || typeof a.hooks.spawnWindow !== "function" || typeof a.hooks.killTargetLocations !== "function") bad("hooks.spawnWindow/killTargetLocations missing");
   return a;
 }
 
-/** Run an adapter and wrap the result into a snapshot. */
+/** Load either a Studio index from checkout options or a pinned-sha snapshot from a Reader. */
 export async function loadSnapshot(adapter, reader, { ref = "", generatedAt } = {}) {
   assertAdapter(adapter);
+  if (adapter.readModel === "working-tree") return adapter.load(reader);
   const { makeSnapshot } = await import("./schema.mjs");
   const { entities, warnings } = await adapter.load(reader, reader.sha);
   return makeSnapshot({ project: adapter.id, ref, sha: reader.sha, entities, warnings, generatedAt });

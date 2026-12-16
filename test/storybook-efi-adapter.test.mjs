@@ -7,7 +7,7 @@ import { makeFakeRepo, FILES } from "./storybook-fake-repo.mjs";
 import { makeReader } from "../server/storybook/git-read.mjs";
 import { efiAdapter, NEVER_SAYS_OVERRIDES, inferSystemScreenId, isDevOnlyCsvRow } from "../server/storybook/adapters/efi.mjs";
 import { assertAdapter, loadSnapshot } from "../server/storybook/adapter.mjs";
-import { makeRegistry, validateSnapshot, KINDS, validateEntity } from "../server/storybook/schema.mjs";
+import { makeRegistry, validateSnapshot, validateEntity } from "../server/storybook/schema.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const FIXTURE = path.join(here, "fixtures/storybook/efi-mini.json");
@@ -28,9 +28,12 @@ test("adapter satisfies the interface", () => {
   assert.throws(() => assertAdapter({ id: "x", defaultRepoPath: 5 }), /defaultRepoPath/);
 });
 
-test("snapshot is valid and covers every v1 kind", () => {
+const EFI_KINDS = ["trader", "squad", "enemy", "location", "room", "item", "skill",
+  "contract", "recipe", "quest_step", "line", "voice_card", "lore", "art_slot"];
+
+test("snapshot is valid and covers every EFI kind", () => {
   assert.deepEqual(validateSnapshot(snap).errors, []);
-  for (const k of Object.keys(KINDS)) assert.ok(reg.byKind(k).length >= 1, `kind ${k} present`);
+  for (const k of EFI_KINDS) assert.ok(reg.byKind(k).length >= 1, `kind ${k} present`);
   for (const e of snap.entities) assert.equal(validateEntity(e).ok, true, `${e.kind}:${e.id}`);
   assert.deepEqual(snap.findings, []);
   assert.equal(snap.sha, fake.sha);
@@ -241,7 +244,7 @@ test("missing files become warnings, not throws", async () => {
   assert.ok(r.warnings.length >= 10);
 });
 
-test("fixture efi-mini.json: matches the adapter output (+1 hand-made finding), valid, covers all v1 kinds", () => {
+test("fixture efi-mini.json: matches the adapter output (+1 hand-made finding), valid, covers all EFI kinds", () => {
   const generated = { ...snap, findings: [SAMPLE_FINDING] };
   if (process.env.UPDATE_FIXTURE === "1") {
     fs.mkdirSync(path.dirname(FIXTURE), { recursive: true });
@@ -251,7 +254,7 @@ test("fixture efi-mini.json: matches the adapter output (+1 hand-made finding), 
   assert.deepEqual(validateSnapshot(fx).errors, []);
   assert.equal(fx.findings.length, 1);
   const kinds = new Set(fx.entities.map((e) => e.kind));
-  for (const k of Object.keys(KINDS)) assert.ok(kinds.has(k), `fixture has ${k}`);
+  for (const k of EFI_KINDS) assert.ok(kinds.has(k), `fixture has ${k}`);
   assert.deepEqual({ ...fx, sha: "x" }, { ...generated, sha: "x" }, "regenerate with UPDATE_FIXTURE=1 node --test test/storybook-efi-adapter.test.mjs");
 });
 

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { fileFindings, staleUsageReviewFindings, transcriptFindings, newModelFindings, preferenceSummary, AUDIT_SOURCE } from '../scripts/audit-perfection.mjs';
+import { fileFindings, staleUsageReviewFindings, transcriptFindings, newModelFindings, preferenceSummary, trustSummary, AUDIT_SOURCE } from '../scripts/audit-perfection.mjs';
 import { COMMS_PROMPT_VERSION } from '../scripts/comms-labeler.mjs';
 import { readInboxCards, addInboxCards } from '../server/inbox.mjs';
 
@@ -23,15 +23,19 @@ test('daily sections stay compact and render an empty home without transcripts o
     env: { ...process.env, VIBESQUAD_HOME: home }, encoding: 'utf8',
   });
   const lines = run().trimEnd().split('\n');
-  assert.ok(lines.length <= 9);
+  const trust = lines.slice(-7, -1);
+  const w1 = lines.slice(0, -7);
+  assert.ok(w1.length <= 8);
   assert.equal(lines[0], 'W1 Scorecard (unit: plan (proxy), since 2026-12-01)');
   assert.equal(lines[1], 'Cohort 0 | Done PASS 0 (n/a) | Pushed 0 (n/a) | Unfinished 0');
   assert.match(lines.join('\n'), /Attributed 0\/0 .* Haiku-labeled 0\/0 \(n\/a\)/);
   assert.match(lines.join('\n'), /Clear Decide too few \(n=0\)/);
   assert.match(lines.join('\n'), /Open Desk questions: 0 open/);
-  assert.match(lines.at(-2), /Actual \$: unset$/);
+  assert.match(w1.at(-1), /Actual \$: unset$/);
+  assert.equal(trust[0], 'Trust (since 2026-12-01) | 0 inputs | Haiku-labelled 0, without Haiku 0');
+  assert.match(trust[3], /Total n\/a \(n=0\)$/);
   assert.equal(lines.at(-1), 'Prefs: 0 candidates (0 events)');
-  assert.deepEqual(JSON.parse(run('--json')), { w1: lines.slice(0, -1), prefs: lines.slice(-1) });
+  assert.deepEqual(JSON.parse(run('--json')), { w1, trust, prefs: lines.slice(-1) });
 });
 
 test('daily sections report unavailable data when transcript storage is unreadable as a directory', () => {
@@ -43,8 +47,35 @@ test('daily sections report unavailable data when transcript storage is unreadab
   });
   assert.deepEqual(output.trimEnd().split('\n'), [
     'W1 Scorecard (unit: plan (proxy), since 2026-12-01)', 'W1 data unavailable',
+    'Trust: unavailable (trust audit failed)',
     'Prefs: unavailable (preference audit failed)',
   ]);
+});
+
+test('trust deadline stops the audit process and its detached model subprocess', { timeout: 5000 }, async () => {
+  const dir = tmp();
+  const script = path.join(dir, 'stuck-trust.mjs');
+  const pidFile = path.join(dir, 'trust.pid');
+  fs.writeFileSync(script, `
+    import { spawn } from 'node:child_process';
+    import { writeFileSync } from 'node:fs';
+    const model = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 8000)'], {
+      detached: process.platform !== 'win32', stdio: 'ignore',
+    });
+    writeFileSync(${JSON.stringify(pidFile)}, String(model.pid));
+    for (;;) {}
+  `);
+  const started = Date.now();
+  assert.deepEqual(await trustSummary({ script, timeoutMs: 1000 }), [
+    'Trust: unavailable (timed out after 1s)',
+  ]);
+  assert.ok(Date.now() - started < 5000);
+  const pid = Number(fs.readFileSync(pidFile, 'utf8'));
+  if (process.platform === 'linux' && fs.existsSync(`/proc/${pid}/stat`)) {
+    assert.match(fs.readFileSync(`/proc/${pid}/stat`, 'utf8'), /^\d+ \(.+\) Z /);
+  } else {
+    assert.throws(() => process.kill(pid, 0), { code: 'ESRCH' });
+  }
 });
 
 test('preference deadline stops a never-resolving pass and its detached subprocess', { timeout: 5000 }, async () => {
@@ -87,11 +118,14 @@ test('daily preference section shows candidates and flags unavailable Haiku', ()
     fs.mkdirSync(path.dirname(target), { recursive: true });
     fs.writeFileSync(target, entries.map((entry) => JSON.stringify(entry)).join('\n') + '\n');
   }
-  const output = execFileSync(process.execPath, [auditCli, '--json'], {
+  const output = execFileSync(process.execPath, [auditCli, '--since', '2026-12-02T00:00:00.004Z', '--json'], {
     env: { ...process.env, NODE_ENV: 'test', VIBESQUAD_HOME: home }, encoding: 'utf8',
   });
-  const { w1, prefs } = JSON.parse(output);
+  const { w1, trust, prefs } = JSON.parse(output);
   assert.match(w1[0], /^W1 Scorecard/);
+  assert.equal(trust.length, 6);
+  assert.match(trust[0], /2 inputs \| Haiku-labelled 2, without Haiku 0$/);
+  assert.match(trust[1], /Presentation failures 2 \(100\/100\) \| Perspective requests 0 \(0\/100\)/);
   assert.deepEqual(prefs, [
     'Prefs: 1 candidate (2 events) — Haiku unavailable',
     '  Make long replies easy to scan (2 events) — Lead with a short summary and put supporting details below it.',

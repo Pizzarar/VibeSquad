@@ -2,7 +2,7 @@
 // every *.mjs there and builds a frozen table. Adding a kind = dropping one file in server/registry/kinds/.
 //
 // KindDef = { kind, label, order, reserved, lane, required[], slots[], character? }
-//   kind      /^[a-z][a-z0-9_]*$/, unique across the table
+//   kind      /^[a-z][a-z0-9_-]*$/, unique across the table
 //   order     sort key (v1 kinds 10..130, reserved 1010..); ties break on kind name
 //   reserved  schema only: entities of this kind are valid but must carry empty data
 //   lane      owning lane handle (e.g. "storybook"), or null while unclaimed; drives cross-lane link detection
@@ -17,7 +17,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 export const DEFAULT_KINDS_DIR = path.join(path.dirname(fileURLToPath(import.meta.url)), "kinds");
 
-const KIND_RE = /^[a-z][a-z0-9_]*$/;
+const KIND_RE = /^[a-z][a-z0-9_-]*$/;
 const isStrArr = (v) => Array.isArray(v) && v.every((s) => typeof s === "string" && s !== "");
 
 function checkDef(d, where) {

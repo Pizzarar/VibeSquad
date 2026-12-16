@@ -183,6 +183,8 @@ export function darkroomUrl(location: Pick<Location, "pathname" | "search" | "ha
   const params = new URLSearchParams(location.search);
   if (project) {
     params.delete("sb");
+    params.delete("storybook");
+    params.delete("bp");
     params.set("dr", project);
   } else params.delete("dr");
   const query = params.toString();
