@@ -366,11 +366,19 @@ test("idea-1406 (Hub4 #2): runSync --tip builds ONLY in a clean worktree under ~
   const lines = [];
   let builtDir = null;
   let builtAt = null;
+  let ensured = null;
   const res = runSync({
+    ensureDeps: ({ repoRoot, commit }) => {
+      assert.equal(repoRoot, dir);
+      assert.ok(existsSync(join(runtime, "sync.lock")));
+      assert.equal(git(dir, "worktree", "list", "--porcelain").match(/^worktree /gm).length, 1);
+      ensured = commit;
+    },
     repoRoot: dir,
     env: envWithCache,
     tip: tipSha.slice(0, 8),
     build: (r) => {
+      assert.equal(ensured, tipSha);
       builtDir = r;
       builtAt = git(r, "rev-parse", "HEAD");
       put(r, "dist/index.html", "built-tip");
@@ -580,33 +588,63 @@ test("idea-1406 L1: tip sync prunes stale tip-* worktrees after detaching links 
   assert.ok(!wtList.includes("tip-deadbee-99999-leaked"), "git worktree metadata pruned");
 });
 
-test("idea-1406 L2: tip sync warns loudly when tip package-lock.json differs from main checkout without refusing", () => {
+test("idea-2608: dependency failure refuses HEAD and tip sync before a build or runtime update", () => {
   const dir = trackedRepo();
-  put(dir, "package-lock.json", JSON.stringify({ name: "vibesquad", lockfileVersion: 3, packages: { "": { version: "1.0.0" } } }));
-  const base = commitAll(dir, "add lockfile v1");
+  const { env, runtime } = fakeInstall();
+  const head = git(dir, "rev-parse", "HEAD");
+  const calls = [];
+  for (const tip of [null, head]) {
+    const result = runSync({
+      repoRoot: dir, env, tip, log: () => {},
+      ensureDeps({ commit }) { calls.push(commit); throw new Error("npm offline"); },
+      build: assert.fail,
+    });
+    assert.equal(result.synced, false);
+    assert.match(result.refused, /dependency sync failed.*npm offline/);
+    assert.equal(existsSync(join(runtime, "build-stamp.json")), false);
+    assert.equal(existsSync(join(runtime, "sync.lock")), false);
+  }
+  assert.deepEqual(calls, [head, head]);
+});
 
+test("idea-2608: sync ships the tracked dependency helper", () => {
+  const dir = trackedRepo();
+  const helper = readFileSync(new URL("../server/deps-sync.mjs", import.meta.url), "utf8");
+  put(dir, "server/deps-sync.mjs", helper);
+  commitAll(dir, "add deps-sync");
+  const { env, runtime } = fakeInstall();
+  assert.equal(syncRuntimeDir(dir, { env }).synced, true);
+  assert.equal(read(runtime, "server/deps-sync.mjs"), helper);
+});
+
+test("idea-1406 L2: compare tip lock to installed state even when main checkout lags", () => {
+  const dir = trackedRepo();
+  const lock = (version) => JSON.stringify({ lockfileVersion: 3, packages: { "node_modules/pkg": { version } } });
+  put(dir, "package-lock.json", lock("1"));
+  commitAll(dir, "add lockfile v1");
   git(dir, "checkout", "-qb", "ahead-lock");
-  put(dir, "package-lock.json", JSON.stringify({ name: "vibesquad", lockfileVersion: 3, packages: { "": { version: "2.0.0" } } }));
-  const tipSha = commitAll(dir, "bump lockfile v2");
-  git(dir, "update-ref", "refs/remotes/origin/master", tipSha);
+  put(dir, "package-lock.json", lock("2"));
+  const tip = commitAll(dir, "bump lockfile v2");
+  git(dir, "update-ref", "refs/remotes/origin/master", tip);
   git(dir, "checkout", "-q", "master");
 
   const { env } = fakeInstall();
-  const envWithCache = { ...env, XDG_CACHE_HOME: tmp() };
+  const logs = [];
+  const sync = () => runSync({
+    repoRoot: dir, env: { ...env, XDG_CACHE_HOME: tmp() }, tip,
+    ensureDeps: () => {}, build: okBuild, log: (line) => logs.push(line),
+  });
+  put(dir, "node_modules/pkg/index.js", "");
+  put(dir, "node_modules/.package-lock.json", lock("2"));
+  const match = sync();
+  assert.equal(match.synced, true, match.refused);
+  assert.equal(match.warnings, undefined);
+  assert.ok(!logs.some((line) => /package-lock\.json/.test(line)));
 
-  // 1) Matching package-lock.json (tip == base) -> no warning.
-  const logsMatch = [];
-  const resMatch = runSync({ repoRoot: dir, env: envWithCache, tip: base, build: okBuild, log: (l) => logsMatch.push(l) });
-  assert.equal(resMatch.synced, true, resMatch.refused);
-  assert.equal(resMatch.warnings, undefined);
-  assert.ok(!logsMatch.some((l) => /package-lock\.json/.test(l)));
-
-  // 2) Different package-lock.json (tip == tipSha, main == base) -> succeeds with loud warning in logs and result.
-  const logsDiff = [];
-  const resDiff = runSync({ repoRoot: dir, env: envWithCache, tip: tipSha, build: okBuild, log: (l) => logsDiff.push(l) });
-  assert.equal(resDiff.synced, true, resDiff.refused);
-  assert.equal(resDiff.commit, tipSha);
-  assert.ok(Array.isArray(resDiff.warnings) && resDiff.warnings.length === 1);
-  assert.match(resDiff.warnings[0], /package-lock\.json .* differs from main checkout/);
-  assert.ok(logsDiff.some((l) => /WARNING:.*package-lock\.json .* differs from main checkout/.test(l)), `expected lockfile warning in logs, got: ${logsDiff.join(" | ")}`);
+  put(dir, "node_modules/.package-lock.json", lock("1"));
+  const mismatch = sync();
+  assert.equal(mismatch.synced, true, mismatch.refused);
+  assert.equal(mismatch.warnings.length, 1);
+  assert.match(mismatch.warnings[0], /package-lock\.json .* differs from installed shared node_modules/);
+  assert.ok(logs.some((line) => line.includes("WARNING: " + mismatch.warnings[0])));
 });
