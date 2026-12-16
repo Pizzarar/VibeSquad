@@ -28,7 +28,8 @@ and their original identifiers. Derived caches and indexes live outside
 `studio/`.
 
 Dialogue edges use a local node key or a qualified target like
-`dlg.workshop#start`. A dialogue node needs text, a jump target, or both.
+`dlg.workshop#start`. A dialogue node needs text or at least one exit: a jump target, a nonempty
+choice list, a quest start, or `end: true`.
 Quest triggers require a qualified dialogue node ID. Quest and dialogue
 conditions use `requires`, quest steps use `completeWhen`, and quest outcomes
 can have their own `requires`. Flag maps accept bare keys when the flag name

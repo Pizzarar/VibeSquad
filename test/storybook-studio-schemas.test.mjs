@@ -124,12 +124,21 @@ test('the four PLAN_V1 source examples validate against their schemas', () => {
   }
 });
 
-test('dialogue nodes require text or a valid goto target', () => {
+test('dialogue nodes require text or at least one exit', () => {
   const dialogue = { schemaVersion: 1, id: 'dlg.test', start: 'entry' };
-  for (const entry of [{}, { speaker: 'npc.bob' }, { goto: 'dlg.missing_node_key' }]) {
+  for (const entry of [
+    { goto: 'next' }, { choices: [{ text: 'Next', to: 'next' }] },
+    { startsQuest: 'quest.test' }, { end: true }, { text: 'Dead end for lint' },
+  ]) {
+    assert.equal(validateWith('dialogue', { ...dialogue, nodes: { entry } }), null);
+  }
+  for (const entry of [{}, { speaker: 'npc.bob' }, { choices: [] }, { end: false }]) {
     const errors = validateWith('dialogue', { ...dialogue, nodes: { entry } });
     assert.ok(errors?.some(({ instancePath }) => instancePath.startsWith('/nodes/entry')), JSON.stringify(entry));
   }
+  const badGoto = validateWith('dialogue', { ...dialogue, nodes: { entry: { goto: 'dlg.missing_node_key' } } });
+  assert.deepEqual(badGoto.map(({ instancePath, keyword }) => ({ instancePath, keyword })),
+    [{ instancePath: '/nodes/entry/goto', keyword: 'pattern' }]);
 });
 
 test('quest triggers require a qualified dialogue node ID', () => {

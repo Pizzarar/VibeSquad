@@ -80,6 +80,32 @@
             "required": [
               "goto"
             ]
+          },
+          {
+            "required": [
+              "choices"
+            ],
+            "properties": {
+              "choices": {
+                "type": "array",
+                "minItems": 1
+              }
+            }
+          },
+          {
+            "required": [
+              "startsQuest"
+            ]
+          },
+          {
+            "required": [
+              "end"
+            ],
+            "properties": {
+              "end": {
+                "const": true
+              }
+            }
           }
         ]
       }
