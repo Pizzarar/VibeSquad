@@ -137,6 +137,9 @@ writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.strin
   + transformSync("BoringStationBar.tsx", stationSource, { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
+stub("ContextChip.mjs", "export function ContextChip() { return null; }");
+stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");
+stub("ApplyToPromiseSheet.mjs", "export function applyFromConversation() {}");
 const adeCode = transformSync("BoringAde.tsx", adeSrc, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)

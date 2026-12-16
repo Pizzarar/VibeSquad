@@ -2697,6 +2697,101 @@ html[data-vibe="boring"] .boring-palette-toast { color: var(--st-ok); }
 html[data-vibe="boring"] .boring-palette-toast[data-error] { color: var(--st-err); }
 html[data-vibe="boring"] .cmd-kind { min-width: 64px; color: var(--text-3); opacity: 1; }
 
+/* Project stations and feature lanes. */
+html[data-vibe="boring"] .boring-project-desk,
+html[data-vibe="boring"] .boring-project-lanes { display: grid; gap: 12px; }
+html[data-vibe="boring"] .boring-project-desk {
+  padding: clamp(12px, 2vw, 22px);
+  border: 1px solid var(--border-strong);
+  border-radius: 18px;
+  background: radial-gradient(ellipse at 70% 0%, color-mix(in srgb, var(--living-warm) 12%, transparent), transparent 72%), var(--surface-1);
+}
+html[data-vibe="boring"] .boring-project-heading { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+html[data-vibe="boring"] .boring-project-heading h2,
+html[data-vibe="boring"] .boring-project-lanes h2 { margin: 0; color: var(--text-1); font-size: 1.15rem; }
+html[data-vibe="boring"] .boring-project-trinity-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+html[data-vibe="boring"] .boring-project-station {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  min-width: 0;
+  gap: 8px;
+  padding: 10px;
+  text-align: center;
+  border: 1px solid var(--border);
+  border-radius: 40px 40px 12px 12px;
+  background: var(--surface-0);
+}
+html[data-vibe="boring"] .boring-project-station .boring-mate { width: 100%; background: transparent; padding-inline: 6px; }
+html[data-vibe="boring"] .boring-project-station .boring-mate:hover { background: var(--surface-3); }
+html[data-vibe="boring"] .boring-project-station .boring-mate-av { border-radius: 50%; outline: 1px solid var(--border-strong); }
+html[data-vibe="boring"] .boring-project-station .boring-mate.idle .boring-mate-av { filter: none; }
+html[data-vibe="boring"] .boring-project-station .boring-mate.run .boring-mate-av { outline: 2px solid var(--st-run); }
+html[data-vibe="boring"] .boring-project-station .boring-mate .boring-mate-name { font-size: var(--t-body); white-space: normal; }
+html[data-vibe="boring"] .boring-project-station .boring-mate-cap { color: var(--text-1); white-space: normal; }
+html[data-vibe="boring"] .boring-project-station .thinking-space-pill { display: inline-block; white-space: normal; color: var(--text-1); }
+html[data-vibe="boring"] .boring-project-desk-workers summary { cursor: pointer; color: var(--text-1); }
+html[data-vibe="boring"] .boring-dashboard-wrap:has(.boring-project-desk) .boring-overview-bar { margin-bottom: 0; }
+html[data-vibe="boring"] .promise-sheet textarea {
+  min-height: 84px;
+  resize: vertical;
+  padding: 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--surface-0);
+  color: var(--text-1);
+  font: inherit;
+}
+html[data-vibe="boring"] .boring-project-apply {
+  min-height: 32px;
+  margin-top: auto;
+  padding: 4px 8px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-1);
+  color: var(--text-1);
+  font: inherit;
+  cursor: pointer;
+}
+html[data-vibe="boring"] .boring-project-apply:hover { background: var(--surface-3); }
+html[data-vibe="boring"] .boring-project-lane {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--surface-1);
+}
+html[data-vibe="boring"] .boring-project-lane.attn { border-inline-start: 3px solid var(--st-attn); }
+html[data-vibe="boring"] .boring-project-lane-head,
+html[data-vibe="boring"] .boring-project-lane-roles { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+html[data-vibe="boring"] .boring-project-lane-head .boring-lane-cell { flex: 1; flex-wrap: wrap; }
+html[data-vibe="boring"] .boring-project-lane .boring-lane-cell { height: auto; min-height: 34px; }
+html[data-vibe="boring"] .boring-project-lane-roles .boring-lane-cell { width: auto; }
+html[data-vibe="boring"] .boring-project-lane .boring-lane-event { margin: 0 8px; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .boring-project-lane .boring-worker-list,
+html[data-vibe="boring"] .boring-project-desk .boring-worker-list { margin: 0; }
+html[data-vibe="boring"] .boring-project-lane .boring-worker-fold { color: var(--text-2); }
+
+@media (max-width: 720px) {
+  html[data-vibe="boring"] .boring-app:has(.boring-project-desk) { grid-template: auto minmax(0, 1fr) minmax(0, 22vh) / minmax(0, 1fr); }
+  html[data-vibe="boring"] .boring-app:has(.boring-project-desk) > .boring-main { grid-area: 2 / 1; }
+  html[data-vibe="boring"] .boring-app:has(.boring-project-desk) > .boring-sidebar {
+    grid-area: 3 / 1;
+    width: 100%;
+    border: 0;
+    border-top: 1px solid var(--border);
+  }
+  html[data-vibe="boring"] .boring-dashboard-wrap:has(.boring-project-desk) { padding: 12px; gap: 12px; }
+  html[data-vibe="boring"] .boring-project-trinity-grid { gap: 5px; }
+  html[data-vibe="boring"] .boring-project-station { padding: 6px 4px; }
+}
+
 /* @desk D4 r2 (UX R37): lean opt-in, quiet-lane fold, wide right rail, slim header */
 html[data-vibe="boring"] .boring-decision-head { align-items: center; }
 html[data-vibe="boring"] .boring-decision-sub {

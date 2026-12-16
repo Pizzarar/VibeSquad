@@ -2,9 +2,13 @@ import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "re
 import { ContextChip, SourceChatChip } from "./ContextChip";
 import type { ProposalRecord } from "./proposalsViewTypes";
 import { showPinToast } from "./PinIdeas";
+import { formatObjectRef } from "./objectRef";
+import { runnerFetchTimeline } from "./runnerBridge";
+import type { Entry } from "./Timeline";
 import "./applyToPromise.css";
 
 type Source = { teamId: string; laneId: string; sourceRef: string; text: string };
+type CaptureSource = Source & { conversation?: { label: string; agentId?: string | null }; lanes?: { id: string; name: string }[] };
 const openEvent = "vs:apply-to-promise";
 
 export function openApplyToPromise(source: Source) {
@@ -14,10 +18,16 @@ export function openApplyToPromise(source: Source) {
   }));
 }
 
+export function applyFromConversation(teamId: string, laneId: string, label: string, agentId?: string | null, lanes?: CaptureSource["lanes"]) {
+  window.dispatchEvent(new CustomEvent<CaptureSource>(openEvent, {
+    detail: { teamId, laneId, sourceRef: formatObjectRef("lane", `${teamId}/${laneId}`), text: "", conversation: { label, agentId }, lanes },
+  }));
+}
+
 export function ApplyToPromiseSheet() {
-  const [source, setSource] = useState<Source | null>(null);
+  const [source, setSource] = useState<CaptureSource | null>(null);
   useEffect(() => {
-    const open = (event: Event) => setSource((event as CustomEvent<Source>).detail);
+    const open = (event: Event) => setSource((event as CustomEvent<CaptureSource>).detail);
     window.addEventListener(openEvent, open);
     return () => window.removeEventListener(openEvent, open);
   }, []);
@@ -31,34 +41,56 @@ async function request(path: string, init: RequestInit) {
   return body;
 }
 
-function CaptureForm({ source, close }: { source: Source; close: () => void }) {
-  const { teamId, laneId, text } = source;
+function CaptureForm({ source, close }: { source: CaptureSource; close: () => void }) {
+  const { teamId, conversation, lanes } = source;
+  const [laneId, setLaneId] = useState(source.laneId);
+  const [excerpt, setExcerpt] = useState({ text: source.text, sourceRef: source.sourceRef });
+  const [loadingSource, setLoadingSource] = useState(Boolean(conversation?.agentId));
   const dialog = useRef<HTMLDialogElement>(null);
   const [choices, setChoices] = useState<ProposalRecord[]>();
   const [proposalId, setProposalId] = useState("");
   const [kind, setKind] = useState<"explore" | "deliver">("explore");
-  const [title, setTitle] = useState(text.split(/\r?\n/, 1)[0].slice(0, 100));
+  const [title, setTitle] = useState(source.text.split(/\r?\n/, 1)[0].slice(0, 100));
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const existing = choices?.find(p => p.id === proposalId);
+
+  useEffect(() => {
+    const agentId = conversation?.agentId;
+    if (!agentId) return;
+    let active = true;
+    runnerFetchTimeline(agentId, { limit: 60 }).then(result => {
+      const entry = (result.entries as Entry[]).slice().reverse().find(item => item.item?.type === "assistant_message" &&
+        item.timestamp && typeof item.item.text === "string" && item.item.text.trim());
+      if (!active || !entry) return;
+      const text = entry.item.text.trim();
+      setExcerpt({
+        text: text.length > 4000 ? text.slice(0, 3999) + "…" : text,
+        sourceRef: formatObjectRef("message", `${entry.sourceAgentId ?? agentId}/${entry.timestamp}`),
+      });
+      setTitle(text.split(/\r?\n/, 1)[0].slice(0, 100));
+    }).catch(() => {}).finally(() => { if (active) setLoadingSource(false); });
+    return () => { active = false; };
+  }, [conversation]);
 
   // Close while the dialog is still connected so the browser restores focus.
   useLayoutEffect(() => {
     const element = dialog.current!;
     element.showModal();
+    return () => element.close();
+  }, []);
+
+  useEffect(() => {
     const controller = new AbortController();
     request("?" + new URLSearchParams({ teamId, laneId }), { signal: controller.signal })
-      .then(body => setChoices(body.proposals))
+      .then(body => { if (!controller.signal.aborted) setChoices(body.proposals); })
       .catch(err => { if (!controller.signal.aborted) setError(err.message); });
-    return () => {
-      controller.abort();
-      element.close();
-    };
+    return () => controller.abort();
   }, [teamId, laneId]);
 
   async function submit(event: FormEvent) {
     event.preventDefault();
-    if (!choices || saving) return;
+    if (!choices || saving || loadingSource || !excerpt.text.trim()) return;
     setSaving(true);
     setError("");
     try {
@@ -66,7 +98,7 @@ function CaptureForm({ source, close }: { source: Source; close: () => void }) {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({
-          ...source,
+          teamId, laneId, ...excerpt,
           kind: existing?.promise?.kind ?? existing?.kind ?? kind,
           ...(existing ? { proposalId } : { title: title.trim() }),
         }),
@@ -84,8 +116,27 @@ function CaptureForm({ source, close }: { source: Source; close: () => void }) {
       onCancel={event => { event.preventDefault(); if (!saving) close(); }}>
       <form onSubmit={submit}>
         <h2 id="promise-heading">Apply to Promise</h2>
-        <div><ContextChip teamId={teamId} laneId={laneId} /> <SourceChatChip sourceRef={source.sourceRef} /></div>
-        <blockquote tabIndex={0} aria-label="Source excerpt">{text}</blockquote>
+        <div><ContextChip teamId={teamId} laneId={laneId} /> <SourceChatChip sourceRef={excerpt.sourceRef} /></div>
+        {loadingSource ? <span role="status">Loading conversation…</span> : excerpt.sourceRef.startsWith("message:") || !conversation ? (
+          <blockquote tabIndex={0} aria-label="Source excerpt">{excerpt.text}</blockquote>
+        ) : (
+          <label>Note from {conversation.label}
+            <textarea required maxLength={4000} value={excerpt.text} disabled={saving}
+              onChange={event => setExcerpt({ ...excerpt, text: event.target.value })} />
+          </label>
+        )}
+        {lanes && lanes.length > 1 && (
+          <label htmlFor="promise-capture-lane"><span>Lane</span>
+            <select id="promise-capture-lane" aria-label="Lane" value={laneId} disabled={saving} onChange={event => {
+              setChoices(undefined);
+              setError("");
+              setProposalId("");
+              setLaneId(event.target.value);
+            }}>
+              {lanes.map(lane => <option key={lane.id} value={lane.id}>{lane.name}</option>)}
+            </select>
+          </label>
+        )}
         {!choices && !error && <span role="status">Loading promises…</span>}
         {choices && <>
           <label>Destination
@@ -113,7 +164,7 @@ function CaptureForm({ source, close }: { source: Source; close: () => void }) {
         {error && <span role="alert">{error}</span>}
         <footer>
           <button type="button" disabled={saving} onClick={close}>Cancel</button>
-          <button type="submit" disabled={!choices || saving || (!existing && !title.trim())}>
+          <button type="submit" disabled={!choices || saving || loadingSource || !excerpt.text.trim() || (!existing && !title.trim())}>
             {saving ? "Saving…" : existing ? "Add note" : "Capture promise"}
           </button>
         </footer>

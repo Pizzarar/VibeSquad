@@ -93,6 +93,9 @@ writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.strin
   + transformSync("BoringStationBar.tsx", stationSource, { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
+stub("ContextChip.mjs", "export function ContextChip() { return null; }");
+stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");
+stub("ApplyToPromiseSheet.mjs", "export function applyFromConversation() {}");
 const adeCode = transformSync("BoringAde.tsx", src, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
@@ -695,10 +698,7 @@ test("idea-1096: Overview Lead cell on a lane with no Lead opens the Lead empty 
   let t = render(props(view));
   const row = byId(t, "boring-lane-row-per");
   assert.ok(row, "Overview has lane row for per");
-  // td:nth-child(3) button is the Lead cell
-  const cells = walk(row, (n) => n.props?.className === "boring-lane-cell");
-  assert.ok(cells.length >= 3, "row has lane, Brainstorm, Lead cells");
-  cells[2].props.onClick();
+  byId(row, "boring-project-lead-per").props.onClick();
   t = render(props(view));
   assert.equal(globalThis.__calls.some((c) => c[0] === "onOpenPin"), false, "never calls onOpenPin (which opens Brainstorm)");
   assert.equal(globalThis.__calls.some((c) => c[0] === "openAgent" || c[0] === "openAgentInTab"), false, "never opens Brainstorm agent");
