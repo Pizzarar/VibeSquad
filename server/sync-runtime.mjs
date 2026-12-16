@@ -1,8 +1,9 @@
 import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { copyFileSync, cpSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { withFileLockSync } from "./file-lock.mjs";
 import { linkNodeModules, runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
@@ -105,7 +106,11 @@ function gitExec(repoRoot, args, { input, env } = {}) {
 
 /** The blob paths git tracks under TRACKED_ENTRIES at `commit` (submodule links skipped). */
 export function trackedRuntimeFiles(repoRoot, commit) {
-  const out = gitExec(repoRoot, ["ls-tree", "-r", "-z", "--full-tree", commit, "--", ...TRACKED_ENTRIES]);
+  return trackedFiles(repoRoot, commit, TRACKED_ENTRIES);
+}
+
+function trackedFiles(repoRoot, commit, entries) {
+  const out = gitExec(repoRoot, ["ls-tree", "-r", "-z", "--full-tree", commit, "--", ...entries]);
   const files = [];
   for (const rec of out.split("\0")) {
     const tab = rec.indexOf("\t");
@@ -618,6 +623,86 @@ export function pruneStaleTipWorktrees(repoRoot, cacheBase, git = defaultGit, { 
   return removed;
 }
 
+// Shared by the live bootstrap (before importing any requested code) and the selected sync itself.
+function resolveSyncTip(repoRoot, wantTip, ancestors, git = defaultGit) {
+  const refuse = (refused) => ({ synced: false, refused });
+  const allRefs = [wantTip, ...(Array.isArray(ancestors) ? ancestors.map((a) => String(a ?? "").trim()).filter(Boolean) : [])];
+  const resolved = [];
+  const seen = new Set();
+  for (let i = 0; i < allRefs.length; i++) {
+    const ref = allRefs[i];
+    let sha;
+    try {
+      sha = git(repoRoot, "rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`);
+    } catch (err) {
+      return refuse(`${i === 0 ? "requested tip" : "earlier folded tip"} ${ref} is not a known commit (${firstLine(err)})`);
+    }
+    if (!seen.has(sha)) {
+      seen.add(sha);
+      resolved.push({ ref, sha });
+    }
+  }
+  const isAncestor = (a, b) => {
+    if (a === b) return true;
+    try {
+      git(repoRoot, "merge-base", "--is-ancestor", a, b);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  // M2: pick the single folded tip that descends from all others (regardless of request order);
+  // refuse only on real divergence where no tip contains all folded work.
+  const descendant = resolved.find((cand) => resolved.every((other) => isAncestor(other.sha, cand.sha)));
+  if (!descendant) {
+    return refuse(`folded tips diverge (${resolved.map((r) => short(r.sha)).join(", ")}); no single tip is a descendant of all folded tips`);
+  }
+  const tipSha = descendant.sha;
+  const isOnMaster = (sha) => {
+    for (const ref of ["refs/remotes/origin/master", "refs/heads/master"]) {
+      try {
+        git(repoRoot, "merge-base", "--is-ancestor", sha, ref);
+        return true;
+      } catch {}
+    }
+    return false;
+  };
+  if (!isOnMaster(tipSha)) {
+    return refuse(`requested tip ${descendant.ref} (${short(tipSha)}) is not an ancestor of refs/remotes/origin/master or refs/heads/master`);
+  }
+  return { tipSha, ancestors: resolved.map(({ sha }) => sha).filter((sha) => sha !== tipSha) };
+}
+
+/**
+ * idea-2615: the runtime starts this child with the stamped checkout as cwd. Load the tip's whole sync
+ * module graph before even dependency reconciliation (which precedes the Vite worktree). Use the same
+ * throwaway-index staging as the runtime copy, independent of either old TRACKED_ENTRIES list.
+ */
+export async function runRestartSync(repoRoot, { tip, ancestors }) {
+  if (!tip) {
+    const skipped = syncSkipReason(repoRoot);
+    if (skipped) return { synced: false, skipped };
+    tip = "HEAD";
+  }
+  const selected = resolveSyncTip(repoRoot, tip, ancestors);
+  if (selected.refused) return selected;
+  const guard = checkDrainGuard("sync-runtime", { vsHome: vsHomeFor(process.env) });
+  if (!guard.ok) return { synced: false, refused: guard.message };
+  const cache = cacheWorktreesDir();
+  mkdirSync(cache, { recursive: true });
+  const dir = mkdtempSync(join(cache, "bootstrap-"));
+  try {
+    const stage = join(dir, "source");
+    const files = trackedFiles(repoRoot, selected.tipSha, ["server", "runner", "cli", "scripts", "package.json"]);
+    stageFromCommit(repoRoot, selected.tipSha, files, stage, join(dir, "index"));
+    const sync = await import(pathToFileURL(join(stage, "server", "sync-runtime.mjs")).href);
+    // Pin even branch names and reverse folds. The tip rechecks the guards and takes the normal runtime lock.
+    return await sync.runSync({ repoRoot, tip: selected.tipSha, ancestors: selected.ancestors });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 export function runSync({
   repoRoot = rootDir, env = process.env, force = false, noBuild = false, dryRun = false, lockTimeoutMs = 5000,
   git = defaultGit, build = viteBuild, log = (line) => console.log(line), now = Date.now, ignoreDrain = false, logVs = null,
@@ -645,50 +730,9 @@ export function runSync({
   // - For folded requests (`ancestors`), refuse if any earlier folded tip is not an ancestor of `tip`.
   let tipSha = null;
   if (wantTip) {
-    const allRefs = [wantTip, ...(Array.isArray(ancestors) ? ancestors.map((a) => String(a ?? "").trim()).filter(Boolean) : [])];
-    const resolved = [];
-    const seen = new Set();
-    for (let i = 0; i < allRefs.length; i++) {
-      const ref = allRefs[i];
-      let sha;
-      try {
-        sha = git(repoRoot, "rev-parse", "--verify", `${ref}^{commit}`);
-      } catch (err) {
-        return refuse(`${i === 0 ? "requested tip" : "earlier folded tip"} ${ref} is not a known commit (${firstLine(err)})`);
-      }
-      if (!seen.has(sha)) {
-        seen.add(sha);
-        resolved.push({ ref, sha });
-      }
-    }
-    const isAncestor = (a, b) => {
-      if (a === b) return true;
-      try {
-        git(repoRoot, "merge-base", "--is-ancestor", a, b);
-        return true;
-      } catch {
-        return false;
-      }
-    };
-    // M2: pick the single folded tip that descends from all others (regardless of request order);
-    // refuse only on real divergence where no tip contains all folded work.
-    const descendant = resolved.find((cand) => resolved.every((other) => isAncestor(other.sha, cand.sha)));
-    if (!descendant) {
-      return refuse(`folded tips diverge (${resolved.map((r) => short(r.sha)).join(", ")}); no single tip is a descendant of all folded tips`);
-    }
-    tipSha = descendant.sha;
-    const isOnMaster = (sha) => {
-      for (const ref of ["refs/remotes/origin/master", "refs/heads/master"]) {
-        try {
-          git(repoRoot, "merge-base", "--is-ancestor", sha, ref);
-          return true;
-        } catch {}
-      }
-      return false;
-    };
-    if (!isOnMaster(tipSha)) {
-      return refuse(`requested tip ${descendant.ref} (${short(tipSha)}) is not an ancestor of refs/remotes/origin/master or refs/heads/master`);
-    }
+    const selected = resolveSyncTip(repoRoot, wantTip, ancestors, git);
+    if (selected.refused) return refuse(selected.refused);
+    tipSha = selected.tipSha;
   } else {
     const skip = syncSkipReason(repoRoot, { force, git });
     if (skip) {
@@ -907,12 +951,16 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename
       tip: parsed.tip,
       ancestors: parsed.ancestors,
     });
-    if (res.refused) process.exitCode = 1;
-    // idea-398: the restart-request loop runs this script and reads the outcome here instead of parsing log lines.
-    const out = process.env[SYNC_RESULT_ENV];
-    if (out) {
-      const { synced = false, skipped = null, refused = null, commit = null, built = false, warnings } = res;
-      try { writeFileSync(out, JSON.stringify({ synced, skipped, refused, commit, built, ...(warnings?.length ? { warnings } : {}) }), "utf8"); } catch {}
-    }
+    finishSync(res);
+  }
+}
+
+export function finishSync(res) {
+  if (res.refused) process.exitCode = 1;
+  // idea-398: the restart-request loop runs this script and reads the outcome here instead of parsing log lines.
+  const out = process.env[SYNC_RESULT_ENV];
+  if (out) {
+    const { synced = false, skipped = null, refused = null, commit = null, built = false, warnings } = res;
+    try { writeFileSync(out, JSON.stringify({ synced, skipped, refused, commit, built, ...(warnings?.length ? { warnings } : {}) }), "utf8"); } catch {}
   }
 }

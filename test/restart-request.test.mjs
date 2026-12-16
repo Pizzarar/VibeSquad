@@ -3,7 +3,7 @@
 import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 const rtEnv = (lad) => ({ LOCALAPPDATA: lad, VIBESQUAD_RUNTIME_DIR: path.join(lad, "VibeSquad", "runtime") }); // pins the runtime dir on every OS
 import os from "node:os";
@@ -1079,6 +1079,17 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
   // Create a newer commit on branch `ahead` and a diverged commit on `diverged`, while `master` stays behind AND dirty.
   git("checkout", "-qb", "ahead");
   writeFileSync(path.join(repo, "server", "marker.txt"), "new-at-tip");
+  // idea-2615: neither the stale checkout nor the running server knows this entry or dependency hook.
+  const script = path.join(repo, "server", "sync-runtime.mjs");
+  writeFileSync(script, readFileSync(script, "utf8").replace("TRACKED_ENTRIES = Object.freeze([",
+    'TRACKED_ENTRIES = Object.freeze(["scripts/tip-only.mjs",'));
+  mkdirSync(path.join(repo, "scripts"));
+  writeFileSync(path.join(repo, "scripts", "tip-only.mjs"), "tip-only");
+  const deps = path.join(repo, "server", "deps-sync.mjs");
+  writeFileSync(deps, readFileSync(deps, "utf8").replace('  const manifest = (path) =>', `
+  if (!info(join(env.VIBESQUAD_RUNTIME_DIR, "sync.lock"))) throw new Error("missing runtime lock");
+  writeFileSync(join(env.VIBESQUAD_HOME, "deps-ran"), JSON.stringify({ repoRoot, commit }));
+  const manifest = (path) =>`));
   git("add", ".");
   git("commit", "-qm", "tip");
   const tipSha = git("rev-parse", "HEAD");
@@ -1086,6 +1097,7 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
 
   git("checkout", "-qb", "diverged", oldSha);
   writeFileSync(path.join(repo, "server", "marker.txt"), "diverged");
+  appendFileSync(script, '\nthrow new Error("unmerged sync code executed");\n');
   git("add", ".");
   git("commit", "-qm", "diverged");
   const divergedSha = git("rev-parse", "HEAD");
@@ -1099,11 +1111,26 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
   mkdirSync(env.VIBESQUAD_RUNTIME_DIR, { recursive: true });
   writeFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), JSON.stringify({ commit: oldSha, repo: path.join(repo, ".git") }));
 
+  const depMarker = path.join(env.VIBESQUAD_HOME, "deps-ran");
+  env.VIBESQUAD_SYNC_FORCE = env.VIBESQUAD_IGNORE_DRAIN = "1";
+  const unmerged = await runSyncAsync({ env, tip: divergedSha });
+  assert.match(unmerged.reason, /not an ancestor of refs/);
+  const unknown = await runSyncAsync({ env, tip: tipSha, ancestors: ["bad-ref"] });
+  assert.match(unknown.reason, /earlier folded tip bad-ref is not a known commit/);
+  const startedAt = new Date(Date.now() - 60_000).toISOString();
+  const record = path.join(env.VIBESQUAD_HOME, `restart-${startedAt.replace(/[:.]/g, "-")}.json`);
+  writeFileSync(record, JSON.stringify({ startedAt, finishedAt: startedAt, ok: false, deferred: { held: 1, leads: [] } }));
+  const drain = await runSyncAsync({ env, tip: tipSha });
+  assert.match(drain.reason, /coordinated drain/);
+  rmSync(record);
+
   // 1) Folded request with diverged earlier tip -> refused loudly, old runtime stamp preserved.
   const badFold = await runSyncAsync({ env, tip: tipSha.slice(0, 8), ancestors: [divergedSha.slice(0, 8)] });
   assert.equal(badFold.ok, false);
   assert.match(badFold.reason, /folded tips diverge/);
   assert.equal(JSON.parse(readFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), "utf8")).commit, oldSha);
+
+  assert.equal(existsSync(depMarker), false, "guard refusals never run tip dependencies");
 
   // 2) Valid folded request [oldSha -> tipSha] with dirty main checkout -> builds in clean ~/.cache worktree, main checkout untouched!
   const okFold = await runSyncAsync({ env, tip: tipSha.slice(0, 8), ancestors: [oldSha.slice(0, 8)] });
@@ -1114,6 +1141,12 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
   assert.equal(readFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "server", "marker.txt"), "utf8"), "new-at-tip");
   assert.equal(JSON.parse(readFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), "utf8")).commit, tipSha);
 
+  const extra = path.join(env.VIBESQUAD_RUNTIME_DIR, "scripts", "tip-only.mjs");
+  assert.equal(readFileSync(extra, "utf8"), "tip-only");
+  assert.deepEqual(JSON.parse(readFileSync(depMarker)), { repoRoot: repo, commit: tipSha });
+  rmSync(extra);
+  rmSync(depMarker);
+
   // 3) M2: Reverse fold order (descendant tipSha requested first, ancestor oldSha folded second) -> picks descendant tipSha!
   const homeRev = tmp();
   createRestartRequest(homeRev, { tip: tipSha.slice(0, 8), requestedBy: "rn-ove", team: "vibesquad", lane: "vibesquad", needs: "build", now: T0 });
@@ -1123,6 +1156,9 @@ test("idea-1406 (Hub4 #2 & #3): runSyncAsync builds --tip in clean ~/.cache work
   const okRev = await runSyncAsync({ env, tip: foldedRev.tip, ancestors: foldedAncestors(foldedRev) });
   assert.equal(okRev.ok, true, okRev.reason);
   assert.equal(okRev.commit, tipSha, "reverse-order fold still builds the descendant tip");
+  assert.equal(readFileSync(extra, "utf8"), "tip-only");
+  assert.equal(JSON.parse(readFileSync(depMarker)).commit, tipSha);
+  assert.deepEqual(readdirSync(path.join(env.XDG_CACHE_HOME, "vibesquad-sync-worktrees")), []);
 });
 
 test("idea-1406 (Hub4 #5): explicit --needs build works unchanged; auto-add only adds and never removes needs", async () => {
