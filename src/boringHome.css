@@ -32,6 +32,10 @@
   border-radius: 12px;
   padding: 16px;
 }
+.home-column:has(#home-try:focus) {
+  outline: 2px solid var(--focus);
+  outline-offset: -2px;
+}
 .home-column h2 {
   font-size: 17px;
   margin: 0 0 12px;

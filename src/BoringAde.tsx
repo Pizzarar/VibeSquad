@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent, type ReactNode } from "react";
 import { BoringLeaveSheet } from "./BoringLeaveSheet";
 import { OPEN_USAGE_EVENT, takeColdUsageFocus } from "./usageHelpers";
 import { useNowTick } from "./useNowTick";
@@ -42,9 +42,10 @@ import { knownFolderNames, projectOrder } from "./projectOrderActions";
 import { BoringReturnView } from "./BoringReturnView";
 import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
+import { BoringStationBar } from "./BoringStationBar";
 import { BoringHome } from "./BoringHome";
 import { isHomeLandingEnabled } from "./homePortfolio";
-import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionCount } from "./BoringDecisionDesk";
+import { BoringDecisionDesk, DECISION_DESK_DEFAULT_LANDING, useDecisionCount, useDecisionRefreshError } from "./BoringDecisionDesk";
 
 export { VIBE_PICKED_KEY, VibePickerCards, FirstLaunchVibePicker, shouldShowFirstLaunchVibePicker } from "./FirstRunModal";
 
@@ -559,6 +560,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   const [projectOpen, setProjectOpen] = useState<Record<string, boolean>>({});
   const allViews = views.length > 0 ? views : view ? [view] : [];
   const decisionCount = useDecisionCount(allViews, folders);
+  const decisionError = useDecisionRefreshError();
   useEffect(() => {
     if (mode === "project" && (url0?.view === "decisions" || (DECISION_DESK_DEFAULT_LANDING && !url0?.team && !url0?.agent))) setMode("decisions");
   }, []);
@@ -921,34 +923,17 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   // R7-1: a deep link waiting on the roster shows a bare breadcrumb + "Opening agent…", never the default project's Overview.
   const opening = boringDeepLinkPending({ rosterLoaded: !!rosterLoaded, activeAgentId });
   const crumbs = opening ? [{ key: "project" as const, label: "Opening…" }] : boringBreadcrumb({ project: selView?.team.name ?? "", mode, laneLabel: splitEmptyActive ? (rightCard && panes.activePane === "right" ? rightCardName(rightCard) : "Split · pick an agent") : sel.laneId ? laneLabel : null, agentLabel: sel.agentLabel, tab: overviewTab });
-  const firstCrumbLabel = crumbs.length > 1 ? crumbs[0].label : null;
-  const firstCrumbRef = useRef<HTMLButtonElement | null>(null);
-  const [firstCrumbMeasure, setFirstCrumbMeasure] = useState<{ label: string; width: number } | null>(null);
+  const [tryRequest, setTryRequest] = useState(false);
   useLayoutEffect(() => {
-    if (firstCrumbLabel === null) {
-      setFirstCrumbMeasure(null);
-      return;
-    }
-    let cancelled = false;
-    const measure = () => {
-      const w = firstCrumbRef.current?.scrollWidth;
-      if (!cancelled && w && w > 0) {
-        setFirstCrumbMeasure((prev) => (prev && prev.label === firstCrumbLabel && prev.width === w ? prev : { label: firstCrumbLabel, width: w }));
-      }
-    };
-    measure();
-    if (typeof document !== "undefined") void document.fonts?.ready?.then(measure);
-    return () => { cancelled = true; };
-  }, [firstCrumbLabel]);
-  const firstCrumbW = firstCrumbLabel !== null && firstCrumbMeasure?.label === firstCrumbLabel ? firstCrumbMeasure.width : null;
-  const onCrumb = (key: Crumb["key"]) => {
-    if (key === "project" && mode === "project") setOverviewTab("overview"); // on a sub-tab, the project crumb is its Overview
-    if (key === "project") setMode("project");
-    else if (key === "lane" && mode === "chat") {
-      if (currentConv && view) openLane(view, currentConv);
-      else if (selectedLaneId === "_bugs") pickBugs();
-    }
-  };
+    if (!tryRequest || (opening && mode === "home")) return;
+    setTryRequest(false);
+    if (mode !== "home") return;
+    const heading = document.getElementById("home-try");
+    if (!heading) return;
+    heading.tabIndex = -1;
+    heading.focus();
+    heading.scrollIntoView({ block: "nearest" });
+  }, [tryRequest, mode, opening]);
 
   // One stable key per start: the Bugs lane may be created mid-flight (pin goes null -> set), which must not drop busy/error.
   const startKeyFor = (pin: Pin | null, laneId: string | null = selectedLaneId) => (laneId === "_bugs" ? "_bugs" : pin ? `${pin.squad?.id}/${pin.lane.id}` : null);
@@ -1425,22 +1410,26 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   return (
     <div className="boring-app" data-testid="boring-app" data-squad-state={squadState}>
       {removingPin && <RemoveTeamDialog pin={removingPin.pin} displayName={removingPin.name} noun="lane" returnTo={removingPin.returnTo} onClose={() => setRemovingPin(null)} />}
+      <BoringStationBar selection={sel} crumbs={crumbs}
+        projectCrumb={!opening && !!selView && (mode === "project" || mode === "chat" || mode === "usage")}
+        projects={allViews.map(({ team }) => team)}
+        decisionCount={decisionCount} decisionError={decisionError}
+        onHome={owner ? () => setMode("home") : undefined}
+        onTry={owner ? () => { setMode("home"); setTryRequest(true); } : undefined}
+        onDecide={() => { setDecisionProject(null); setMode("decisions"); }}
+        onConference={onConference} onSearch={() => openOverlay("palette")}
+        onLeave={ownerCanLeave ? trigger => openShellDialog("leave", trigger) : undefined}
+        onReturn={owner ? trigger => openShellDialog("return", trigger) : undefined}
+        onUsage={() => setMode("usage")} onSettings={onSettings}
+        onProject={id => { setOverviewTab("overview", id); openProject(id); }}
+        onLane={() => {
+          if (currentConv && view) openLane(view, currentConv);
+          else if (selectedLaneId === "_bugs") pickBugs();
+        }} />
       <aside className="boring-sidebar" data-testid="boring-sidebar">
         <div className="boring-sidebar-head" data-testid="boring-sidebar-head">
           <span className="boring-sidebar-title" data-testid="boring-sidebar-title">{APP_NAME}</span>
-          <button type="button" className="boring-search-trigger" data-testid="boring-sidebar-search-btn" title="Command palette (Ctrl+K)" aria-label="Search: open command palette (Ctrl+K)" onClick={() => openOverlay("palette")}>
-            <span aria-hidden="true">⌕</span><span>Search</span><kbd className="boring-kbd">Ctrl+K</kbd>
-          </button>
         </div>
-        <button type="button" className={`boring-decision-nav${mode === "decisions" ? " on" : ""}`} data-testid="boring-decisions-nav" onClick={() => { setDecisionProject(null); setMode("decisions"); }}>
-          <span className="boring-decision-nav-label">Decisions</span>
-          <span className="boring-decision-nav-count" data-testid="boring-decisions-nav-count">{`· ${decisionCount}`}</span>
-        </button>
-        {owner && <button type="button" className={`boring-decision-nav${homeView ? " on" : ""}`}
-          aria-current={homeView ? "page" : undefined} onClick={() => setMode("home")}>Home</button>}
-        {owner && <button type="button" className={`boring-decision-nav${returnView ? " on" : ""}`}
-          aria-current={returnView ? "page" : undefined} onClick={() => setMode("return")}>Return</button>}
-        {onConference && <button type="button" className="boring-decision-nav" onClick={onConference}>Conference</button>}
         <BoringInbox views={awakeViews} onOpen={openNeedsYou} now={now} />
         <div className="boring-section-head" data-testid="boring-projects-head">
           <span className="boring-section-label">Projects</span>
@@ -1478,16 +1467,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
           })}
           {views.length === 0 && !view && !mainV && <span className="boring-project-name">No project</span>}
         </div>
-        <div className="boring-sidebar-footer" data-testid="boring-sidebar-footer">
-          {ownerCanLeave && <button type="button" className="boring-footer-btn" aria-haspopup="dialog"
-            onClick={event => openShellDialog("leave", event.currentTarget)}>Before you leave</button>}
-          <button type="button" className={`boring-footer-btn${mode === "usage" ? " on" : ""}`} data-testid="boring-usage-btn" onClick={() => setMode("usage")}>
-            Usage & workflows
-          </button>
-          <button type="button" className="boring-footer-btn" data-testid="boring-settings-btn" onClick={onSettings}>
-            Settings
-          </button>
-        </div>
+        {/* The relay status pill still mounts here while the sidebar is present. */}
+        <div className="boring-sidebar-footer" data-testid="boring-sidebar-footer" />
       </aside>
       {ownerCanLeave && shellDialog === "leave" && <BoringLeaveSheet onClose={closeShellDialog} />}
       {owner && shellDialog === "return" && (
@@ -1512,22 +1493,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         {banners}
         <header className="boring-topbar" data-testid="boring-topbar">
           <div className="boring-topbar-lead">
-            <nav className="boring-topbar-title boring-breadcrumb" data-testid="boring-breadcrumb" aria-label="Breadcrumb">
-              {crumbs.map((c, i) => (
-                <span
-                  key={c.key}
-                  className="boring-crumb-seg"
-                  style={i === 0 && crumbs.length > 1 && firstCrumbW != null ? ({ "--crumb-w": `${firstCrumbW}px` } as CSSProperties) : undefined}
-                >
-                  {i > 0 && <span className="boring-crumb-sep" aria-hidden="true">›</span>}
-                  {i === crumbs.length - 1 ? (
-                    <span className="boring-crumb-cur" data-testid={`boring-crumb-${c.key}`} aria-current="page" title={c.label}>{c.label}</span>
-                  ) : (
-                    <button ref={i === 0 ? firstCrumbRef : undefined} type="button" className="boring-crumb-btn" data-testid={`boring-crumb-${c.key}`} onClick={() => onCrumb(c.key)} title={c.label}>{c.label}</button>
-                  )}
-                </span>
-              ))}
-            </nav>
             {view && mode !== "decisions" && mode !== "usage" && mode !== "return" && mode !== "home" && <ProjectTabs projectId={view.team.id} name={view.team.name} active="code" storybookPresent={storybookPresent} />}
             {view && (mode === "project" || mode === "chat") && (
               <DirectionChip project={view.team.name} direction={view.team.direction} onOpenOverview={mode === "chat" ? () => {
@@ -1552,8 +1517,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
             </div>
           )}
           <div className="boring-topbar-actions">
-            <button type="button" className="boring-switch-pill" data-testid="boring-global-search-btn" title="Search all transcripts" aria-label="Search transcripts" onClick={() => openOverlay("search")}>
-              <span className="boring-action-icon" aria-hidden="true">⌕</span><span className="boring-action-label">Search</span>
+            <button type="button" className="boring-switch-pill" data-testid="boring-global-search-btn" title="Search all chats" aria-label="Search chats" onClick={() => openOverlay("search")}>
+              <span className="boring-action-icon" aria-hidden="true">⌕</span><span className="boring-action-label">Search chats</span>
             </button>
             <button type="button" className="boring-switch-pill" data-testid="boring-shortcuts-btn" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts" onClick={() => openOverlay("shortcuts")}>
               <span className="boring-action-label">Shortcuts</span> <kbd className="boring-kbd">?</kbd>
@@ -1578,10 +1543,6 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
                 <span aria-hidden="true">{detailsOpen ? "▾" : "⋯"}</span><span className="boring-action-label">Details</span>
               </button>
             )}
-            {ownerCanLeave && <button type="button" className="boring-switch-pill boring-shell-trigger" aria-haspopup="dialog"
-              data-testid="boring-topbar-leave-btn" onClick={event => openShellDialog("leave", event.currentTarget)}>Leave</button>}
-            {owner && <button type="button" className="boring-switch-pill boring-shell-trigger" aria-haspopup="dialog"
-              data-testid="boring-topbar-return-btn" onClick={event => openShellDialog("return", event.currentTarget)}>While you were away</button>}
             {/* Last, so it stays put when Split/Details appear with an open agent (UX R26 n1). */}
             {view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="boring" showSquad={mode === "decisions" || mode === "usage"} />}
           </div>
@@ -1614,7 +1575,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
           </div>
         )}
         {!opening && mode === "usage" && (
-          <div className="boring-dashboard-wrap" data-testid="boring-usage-view">
+          <div className="boring-dashboard-wrap boring-usage-wrap" data-testid="boring-usage-view">
             <UsageDashboard perfection={{ pin: perfectionPin(views), onOpen: (p) => { setMode("chat"); setSelectedLaneId(p.lane.id); return onOpenPin(p); } }} />
           </div>
         )}

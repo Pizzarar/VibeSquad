@@ -129,6 +129,10 @@ stub("useBotFace.mjs", `export const useTheme = () => "dark";`);
 stub("railCheckin.mjs", `export const runCheckin = async () => "send";`);
 
 const adeSrc = readFileSync(join(ROOT, "src", "BoringAde.tsx"), "utf8");
+const stationSource = readFileSync(resolve(import.meta.dirname, "..", "src", "BoringStationBar.tsx"), "utf8");
+writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.stringify(reactUrl)};\n`
+  + transformSync("BoringStationBar.tsx", stationSource, { lang: "tsx", jsx: { runtime: "classic" } })
+    .code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
 const adeCode = transformSync("BoringAde.tsx", adeSrc, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
@@ -141,7 +145,7 @@ const walk = (n, f, out = []) => {
   if (!n || typeof n !== "object") return out;
   if (Array.isArray(n)) return n.forEach((c) => walk(c, f, out)), out;
   if (f(n)) out.push(n);
-  walk(n.props?.children, f, out);
+  walk(n.type?.name === "BoringStationBar" ? n.type(n.props) : n.props?.children, f, out);
   return out;
 };
 const byId = (t, id) => walk(t, (n) => n.props?.["data-testid"] === id)[0] ?? null;
@@ -326,7 +330,7 @@ test("D4 BoringAde wiring: default landing is Decision Desk, sidebar entry switc
   hs.i = 0;
   const t = BoringApp(baseProps);
   assert.ok(byId(t, "boring-decisions-view"), "bare URL lands on Decision Desk by default");
-  assert.ok(byId(t, "boring-decisions-nav"), "sidebar Decisions · N entry is present");
+  assert.ok(byId(t, "boring-decisions-nav"), "station Decide count is present");
   assert.equal(byId(t, "boring-project-view"), null);
   assert.deepEqual(boringLandingFromUrl([v], "?view=decisions"), { mode: "decisions", teamId: null });
   assert.deepEqual(boringBreadcrumb({ project: "VibeSquad", mode: "decisions", laneLabel: null, agentLabel: null }), [{ key: "project", label: "Decision Desk" }]);
