@@ -9,7 +9,7 @@ import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork, normWorkKey } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel, migrateProviderModelId } from "./model-ids.mjs";
-import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest } from "./provider-registry.mjs";
+import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, PROVIDERS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 import { cachedModelLists } from "./model-advertisements.mjs";
@@ -414,6 +414,8 @@ export function disabledFamilies(opts = {}) {
       out.add(fam);
       for (const k of capKin(fam)) out.add(k);
     }
+    // A dedicated runner such as Grok Build owns one pool. Its namesake lineage can span other accounts.
+    if (PROVIDERS[fam]?.capPool) continue;
     for (const r of routesOfFamily(e)) out.add(r);
   }
   return out;

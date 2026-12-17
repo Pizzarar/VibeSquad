@@ -30,7 +30,7 @@ test('Grok Build is an isolated plan account with no automatic role', () => {
   assert.equal(p.adapter, 'acp');
   assert.deepEqual(ACP_PROVIDERS.grok, { command: 'grok', args: ['agent', 'stdio'] });
   assert.ok(!ACP_PROVIDERS.grok.allowsUnlistedModel);
-  assert.ok(p.models.every(row => row.status === 'trial' && !row.bestRoles.length));
+  assert.ok(p.models.length > 0 && p.models.every(row => row.status === 'trial' && !row.bestRoles.length));
   assert.deepEqual(Object.keys(p.roleModes).sort(), ['pre-check', 'review']);
   assert.equal(GROK_SUB_POOL, 'grok-sub');
   assert.equal(GROK_SUB_PREFIX, 'grok-sub/');

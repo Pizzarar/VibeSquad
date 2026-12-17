@@ -601,6 +601,21 @@ for (const action of ['reject', 'crash', 'cancel', 'kill', 'archive', 'restart',
   });
 }
 
+test('metered OpenCode xAI emits an estimated USD charge from token usage', { timeout: 15000 }, async t => {
+  const runner = meteredRunner(t, reply => reply({
+    stopReason: 'end_turn', usage: { inputTokens: 100000, outputTokens: 100000 },
+  }));
+  const done = Promise.withResolvers();
+  runner.subscribe((_, event) => {
+    if (event.type === 'turn_done') done.resolve(event);
+    if (event.type === 'error') done.reject(new Error(event.message));
+  });
+  runner.create({ provider: 'opencode', model: 'xai/grok-4.7', cwd: '.', prompt: 'first' });
+  const turn = await done.promise;
+  assert.equal(turn.costEstimated, true);
+  assert.equal(turn.costUsd, 0.8);
+});
+
 for (const missing of [false, true]) {
   test('metered ACP checks queued prompts after each turn: ' + (missing ? 'missing cost' : '80% warning and 100% stop'), { timeout: 15000 }, async t => {
     let prompts = 0;

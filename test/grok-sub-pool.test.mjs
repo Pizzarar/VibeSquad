@@ -1,9 +1,16 @@
 import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
+import { mkdtempSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { estimateCostUsd, priceFor } from "../runner/adapters/pricing.mjs";
+import { capFamilyOf } from "../server/backend/runner-backend.mjs";
 import { budgetPool, checkPoolBudget } from "../server/provider-budget.mjs";
-import { availableSpawnModel, capKin, isProviderOverQuota, spawnFamily } from "../server/provider-failover.mjs";
+import {
+  availableSpawnModel, capKin, effectiveModelMode, effectiveProviderMode, isProviderDisabled,
+  isProviderOverQuota, spawnFamily,
+} from "../server/provider-failover.mjs";
 import {
   GROK_SUB_POOL as sub, OPENCODE_XAI_POOL as xai, grokBuildModelId, isPlanBilledModel,
   modelRows, poolOfRun, quotaMatcherFamilies, registryRow, routesOfFamily, routingMode,
@@ -11,7 +18,7 @@ import {
 } from "../server/provider-registry.mjs";
 import { subAccountOfRun } from "../server/providers-catalog.mjs";
 import { resolveRoute } from "../server/role-route.mjs";
-import { cappedFamilies } from "../server/spawn-route.mjs";
+import { cappedFamilies, disabledRoutes } from "../server/spawn-route.mjs";
 
 const models = ["grok-4.7", "grok-4.6", "grok-4.5"];
 const validate = rows => validateModelRegistry({ rows, priceFor, warn() {} });
@@ -88,6 +95,50 @@ test("Grok routes share lineage but pool caps and usage stay independent", () =>
     }
   }
 });
+
+test("a model-less Grok Build fault and a raw grok cap affect only the subscription", () => {
+  assert.equal(capFamilyOf({ provider: "grok" }), sub);
+  assert.equal(capFamilyOf({ provider: "opencode", model: "xai/grok-4.7" }), xai);
+  for (const key of ["grok", sub, xai]) {
+    const usage = [{ id: key, usedPct: 100 }];
+    const caps = cappedFamilies(usage);
+    for (const target of ["grok", sub, xai]) {
+      const expected = (target === xai) === (key === xai);
+      const label = `${key} cap on ${target}`;
+      assert.equal(capKin(target).includes(key), expected, label);
+      assert.equal(isProviderOverQuota(target, [], undefined, { cappedProviders: [key] }).overQuota, expected, label);
+      assert.equal(caps.includes(target), expected, label);
+    }
+    for (const [provider, model] of [["grok", "grok-sub/grok-4.7"], ["opencode", "xai/grok-4.7"]]) {
+      const route = resolveRoute({ role: "worker", explicit: { provider, model }, caps: [key] });
+      assert.equal(route.capped, (provider === "opencode") === (key === xai), key + " -> " + provider);
+    }
+  }
+});
+
+for (const mode of ["off", "manual-only"]) {
+  test(`Grok Build and metered xAI keep ${mode} switches separate in both directions`, () => {
+    for (const key of ["grok", sub, xai]) {
+      const profilesPath = join(mkdtempSync(join(tmpdir(), "grok-modes-")), "profiles.json");
+      writeFileSync(profilesPath, JSON.stringify({ providers: { modes: { [key]: mode } } }));
+      const opts = { profilesPath };
+      const disabled = disabledRoutes(profilesPath);
+      for (const target of ["grok", sub, xai]) {
+        const same = (target === xai) === (key === xai);
+        const off = same && mode === "off";
+        const label = `${key} ${mode} on ${target}`;
+        assert.equal(isProviderDisabled(target, opts), off, label);
+        assert.equal(disabled.has(target), off, label);
+        assert.equal(isProviderOverQuota(target, [], undefined, opts).overQuota, off, label);
+        assert.equal(effectiveProviderMode(target, opts), same ? mode : "active", label);
+        const [runner, prefix] = target === xai ? ["opencode", "xai/"] : ["grok", "grok-sub/"];
+        assert.equal(effectiveModelMode(runner, prefix + "grok-4.7", opts), off ? "off" : "manual-only", label);
+        // A trial row already has a manual ceiling. Use an unlisted line to detect leaked manual modes.
+        assert.equal(effectiveModelMode(runner, prefix + "grok-9.9", opts), same ? mode : "active", label);
+      }
+    }
+  });
+}
 
 test("Go and Grok Build skip price estimates while xAI remains metered", () => {
   assert.equal(isPlanBilledModel("opencode-go/grok-4.7"), true);
