@@ -1,5 +1,6 @@
 import { GEMINI_CHEAP_MODEL } from "../server/model-ids.mjs";
 import "./helpers/clean-env.mjs";
+import { writeGrokLogin } from './helpers/grok-login.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
@@ -42,6 +43,11 @@ function fakeSpawn(onStdin) {
 // The fake spawn skips PATH resolution, so these tests need no CLI installed.
 const fakeAdapter = (spawnImpl, provider) => {
   const a = createAcpAdapter({ spawnImpl, provider, mcp: false, resolved: { file: '/bin/fake', args: [] } });
+  if (provider === 'grok') {
+    const home = tmp();
+    writeGrokLogin(home);
+    return { start: o => a.start({ ...o, env: { ...o.env, HOME: home, USERPROFILE: home } }) };
+  }
   return { start: (o) => a.start(o) };
 };
 
@@ -63,12 +69,13 @@ test('pickModel: exact id, variant suffix (prefers medium), provider/model, unkn
 
 for (const [provider, def] of Object.entries(ACP_PROVIDERS)) {
   const readOnly = provider === 'grok';
+  const target = readOnly ? 'grok-4.7' : 'm-high';
   test(`${provider} adapter (${def.command} ${def.args.join(' ')}): model select, permission policy, cancel`, async () => {
     const spawnImpl = fakeSpawn((m, child) => {
       if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
       if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S',
-        modes: readOnly ? { currentModeId: 'read-only', availableModes: [{ id: 'read-only' }] } : undefined,
-        models: { currentModelId: 'm-medium', availableModels: [{ modelId: 'm-medium' }, { modelId: 'm-high' }] } } });
+        modes: readOnly ? { currentModeId: 'ask', availableModes: [{ id: 'ask' }] } : undefined,
+        models: { currentModelId: 'm-medium', availableModels: [{ modelId: 'm-medium' }, { modelId: target }] } } });
       if (m.method === 'session/set_model') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
       if (m.method === 'session/prompt') {
         child.push({ jsonrpc: '2.0', id: 99, method: 'session/request_permission', params: { options: [{ optionId: 'rej', kind: 'reject_once' }, { optionId: 'yes', kind: 'allow_once' }] } });
@@ -77,16 +84,16 @@ for (const [provider, def] of Object.entries(ACP_PROVIDERS)) {
       }
     });
     const runner = new Runner({ dir: tmp(), adapters: { [provider]: fakeAdapter(spawnImpl, provider) } });
-    const id = runner.create({ provider, model: 'm-high', cwd: '.', prompt: 'hi',
+    const id = runner.create({ provider, model: target, cwd: '.', prompt: 'hi',
       meta: readOnly ? { role: 'worker', profile: 'Review' } : {} });
     await tick(); await tick(); await tick();
     const child = spawnImpl.last;
     assert.deepEqual(child.written.map((m) => m.method ?? 'response'), ['initialize', 'session/new', 'session/set_model', 'session/prompt', 'response']);
-    assert.equal(child.written[2].params.modelId, 'm-high');
+    assert.equal(child.written[2].params.modelId, target);
     assert.deepEqual(child.written[4].result, readOnly
       ? { outcome: { outcome: 'cancelled' } }
       : { outcome: { outcome: 'selected', optionId: 'yes' } });
-    assert.equal(runner.timeline(id).find((e) => e.type === 'session').model, 'm-high');
+    assert.equal(runner.timeline(id).find((e) => e.type === 'session').model, target);
     runner.cancel(id);
     await tick();
     assert.equal(child.written.at(-1).method, 'session/cancel');

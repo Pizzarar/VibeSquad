@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -12,14 +12,14 @@ import { ROLE_TABLE } from '../server/role-route.mjs';
 import { agentEnv } from '../runner/runner.mjs';
 import { matchProviderProcess } from '../runner/health-diag.mjs';
 import { workerRecords } from '../runner/source-guard.mjs';
-import { SHELL_SHIM } from '../runner/shell-gate.mjs';
+import { writeGrokLogin } from './helpers/grok-login.mjs';
 import {
   GROK_SUB_POOL, GROK_SUB_PREFIX, PROVIDERS, ROUTE_POOLS, ROLE_PROVIDER_CHAINS,
   familyOfProviderModel, poolOfRun, quotaMatcherFamilies,
 } from '../server/provider-registry.mjs';
 
 const base = {
-  HOME: join(tmpdir(), 'fake-home'), PATH: process.env.PATH,
+  HOME: join(tmpdir(), 'fake-home'), PATH: process.env.PATH, SHELL: '/bin/bash',
   GROK_API_KEY: 'metered', GROK_TOKEN: 'other', VS_GROK_SUB_TOKEN: 'usage', GroK_Token: 'mixed',
 };
 const review = { role: 'worker', profile: 'Review' };
@@ -40,12 +40,12 @@ test('Grok Build is an isolated plan account with no model rows or automatic rol
   assert.ok(!Object.hasOwn(pool, 'budgetRequired'));
   assert.equal(p.subAccounts[0].billing, 'plan');
   assert.deepEqual(quotaMatcherFamilies(GROK_SUB_POOL), [GROK_SUB_POOL]);
-  assert.equal(poolOfRun('grok', 'grok-sub/fixture'), GROK_SUB_POOL);
+  assert.equal(poolOfRun('grok', 'grok-sub/grok-4.7'), GROK_SUB_POOL);
   assert.equal(poolOfRun('opencode', 'grok-sub/grok-4.7'), '');
   assert.equal(poolOfRun('grok', 'xai/grok-4.7'), '');
   assert.equal(budgetPool('', 'grok-sub/grok-4.7'), undefined);
   assert.equal(budgetPool('', 'xai/grok-4.7'), 'opencode-xai');
-  assert.equal(familyOfProviderModel('grok', 'grok-sub/fixture'), 'grok');
+  assert.equal(familyOfProviderModel('grok', 'grok-sub/grok-4.7'), 'grok');
   assert.equal(familyOfProviderModel('grok', 'grok-sub/claude-opus-5-5'), '');
   assert.ok(!Object.values(ROLE_PROVIDER_CHAINS).flat().some(id => [p.id, GROK_SUB_POOL].includes(id)));
   assert.ok(Object.values(ROLE_TABLE).every(role => !Object.hasOwn(role.modes, p.id)));
@@ -57,7 +57,7 @@ test('Grok Build is an isolated plan account with no model rows or automatic rol
 
 test('subscription login is a protected home file and the child receives no Grok env credentials', () => {
   assert.deepEqual(PROVIDERS.grok.credentialStore.grokUsage, {
-    integrationId: GROK_SUB_POOL, authFile: '~/.grok/auth.json', envVar: 'VS_GROK_SUB_TOKEN',
+    integrationId: GROK_SUB_POOL, authFile: '~/.grok/auth.json',
   });
   assert.ok(workerRecords(base).files.includes(join(base.HOME, '.grok', 'auth.json')));
   const env = agentEnv('rn-test', review, base, { provider: 'grok' });
@@ -71,8 +71,6 @@ test('subscription login is a protected home file and the child receives no Grok
 test('unified Grok login discovery checks presence without decoding the CLI session', async t => {
   const home = mkdtempSync(join(tmpdir(), 'vs-grok-login-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const dir = join(home, '.grok');
-  mkdirSync(dir);
   const status = async () => {
     const { providers: [provider] } = await inspectFirstRunStatus({
       registry: { grok: PROVIDERS.grok }, env: { HOME: home, USERPROFILE: home, PATH: '' },
@@ -81,16 +79,18 @@ test('unified Grok login discovery checks presence without decoding the CLI sess
     return provider;
   };
   assert.equal((await status()).loggedIn, false);
-  // Only the key name reflects the installed CLI. No schema or expiry is inferred.
-  const session = { 'cursor::session': 'fake-opaque-session' };
-  writeFileSync(join(dir, 'auth.json'), JSON.stringify(session), { mode: 0o000 });
+  writeGrokLogin(home);
   const provider = await status();
   assert.equal(provider.loggedIn, true);
-  assert.ok(!JSON.stringify(provider).includes(session['cursor::session']));
+  assert.doesNotMatch(JSON.stringify(provider), /fake\.jwt|fake-refresh/);
 });
 
-// A scripted ACP peer. No CLI resolution, filesystem login, or network access.
-function fixture({ mode = 'read-only', reject = false } = {}) {
+// Scripted ACP peer using a private fake home, without CLI resolution or network access.
+function fixture(t, { mode = 'ask', reject = false, current = 'grok-4.7' } = {}) {
+  const home = mkdtempSync(join(tmpdir(), 'vs-grok-peer-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const file = writeGrokLogin(home);
+  const events = [];
   const messages = [];
   const calls = [];
   const spawnImpl = (file, args, opts) => {
@@ -106,12 +106,22 @@ function fixture({ mode = 'read-only', reject = false } = {}) {
       if (!m.method) return;
       const { id } = m;
       if (m.method === 'session/new') {
-        const modes = mode && { currentModeId: 'build', availableModes: [{ id: 'build' }, { id: mode }] };
-        return reply({ id, result: { sessionId: 'fixture', modes } });
+        const modes = mode && { currentModeId: 'default', availableModes: [{ id: 'default' }, { id: mode }] };
+        const models = { currentModelId: current, availableModels:
+          ['grok-4.7', 'grok-4.6', 'grok-4.5', 'auto', 'claude-opus-5-5', 'gpt-6', 'composer-2.5'].map(modelId => ({ modelId })) };
+        return reply({ id, result: { sessionId: 'fixture', modes, models } });
       }
       if (m.method === 'session/set_mode' && reject) return reply({ id, error: { code: -1, message: 'mode refused' } });
       if (m.method === 'session/prompt') {
-        reply({ id: 99, method: 'session/request_permission', params: { options: [{ optionId: 'yes', kind: 'allow_once' }] } });
+        for (const [i, toolCall] of [
+          { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'echo test > out.txt' } },
+          { kind: 'edit', title: 'ApplyPatchInput' }, { kind: 'write', title: 'write_file' },
+          { kind: 'unknown', title: 'future_tool' }, {},
+        ].entries()) {
+          reply({ id: 99 + i, method: 'session/request_permission', params: {
+            toolCall, options: [{ optionId: 'yes', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }],
+          } });
+        }
         return reply({ id, result: { stopReason: 'end_turn' } });
       }
       reply({ id, result: {} });
@@ -119,12 +129,15 @@ function fixture({ mode = 'read-only', reject = false } = {}) {
     return child;
   };
   const adapter = createAcpAdapter({ provider: 'grok', spawnImpl, resolved: { file: 'grok', args: [] } });
-  const start = meta => adapter.start({ cwd: tmpdir(), env: base, meta, emit() {}, onExit() {} });
-  return { start, calls, messages };
+  const start = (meta, model) => adapter.start({
+    cwd: home, env: { ...base, HOME: home, USERPROFILE: home }, meta, model,
+    emit(type, data) { events.push({ type, ...data }); }, onExit() {},
+  });
+  return { start, calls, messages, events, file, home };
 }
 
-test('Grok refuses unscoped and write-capable roles before spawn', () => {
-  const { start, calls } = fixture();
+test('Grok refuses unscoped and write-capable roles before spawn', t => {
+  const { start, calls } = fixture(t);
   for (const meta of [{}, { role: 'lead', profile: 'Review' }, { role: 'worker', profile: 'Implement' }]) {
     assert.throws(() => start(meta), /Review or Pre-check/);
   }
@@ -132,9 +145,9 @@ test('Grok refuses unscoped and write-capable roles before spawn', () => {
 });
 
 for (const meta of [review, { labels: { role: 'worker', profile: 'Pre-check' } }]) {
-  test(`Grok ${meta.profile ?? meta.labels.profile} forces read-only before prompt and cancels permission requests`, async t => {
-    const { start, calls, messages } = fixture();
-    const handle = start({ ...meta, acpMode: 'build', permissionMode: 'auto' });
+  test(`Grok ${meta.profile ?? meta.labels.profile} forces ask before prompt and cancels permission requests`, async t => {
+    const { start, calls, messages } = fixture(t);
+    const handle = start({ ...meta, acpMode: 'default', permissionMode: 'auto' });
     t.after(() => handle.kill());
     handle.send('review');
     await handle.ready;
@@ -143,35 +156,93 @@ for (const meta of [review, { labels: { role: 'worker', profile: 'Pre-check' } }
     assert.deepEqual([file, ...args], ['grok', 'agent', 'stdio']);
     assert.equal(opts.shell, false);
     assert.deepEqual(Object.keys(opts.env).filter(k => /grok/i.test(k)), []);
-    if (process.platform !== 'win32') assert.equal(opts.env.SHELL, SHELL_SHIM);
+    assert.equal(opts.env.SHELL, base.SHELL);
     assert.deepEqual(messages.map(m => m.method ?? 'response'), [
-      'initialize', 'session/new', 'session/set_mode', 'session/prompt', 'response',
+      'initialize', 'session/new', 'session/set_mode', 'session/prompt', ...Array(5).fill('response'),
     ]);
     assert.deepEqual(messages[1].params.mcpServers, []);
-    assert.equal(messages[2].params.modeId, 'read-only');
-    assert.deepEqual(messages[4].result, { outcome: { outcome: 'cancelled' } });
+    assert.equal(messages[2].params.modeId, 'ask');
+    for (const m of messages.slice(4)) assert.deepEqual(m.result, { outcome: { outcome: 'cancelled' } });
   });
 }
 
-test('Grok never sends queued prompts when read-only mode is absent or rejected', async () => {
-  for (const options of [{ mode: null }, { mode: 'build' }, { reject: true }]) {
-    const { start, messages } = fixture(options);
+test('Grok never sends queued prompts when ask mode is absent or rejected', async t => {
+  for (const options of [{ mode: null }, { mode: 'plan' }, { reject: true }]) {
+    const { start, messages } = fixture(t, options);
     const handle = start(review);
     handle.send('must stay queued');
-    await assert.rejects(handle.ready, /required mode read-only|mode refused/);
+    await assert.rejects(handle.ready, /required mode ask|mode refused/);
     assert.ok(!messages.some(m => m.method === 'session/prompt'));
   }
 });
 
-test('Grok ends a live session if the peer leaves read-only mode', async () => {
-  const { start, calls } = fixture();
+test('Grok ends a live session if the peer leaves ask mode', async t => {
+  const { start, calls } = fixture(t);
   const handle = start(review);
   await handle.ready;
   const [{ child, reply }] = calls;
   let exited = false;
   child.once('exit', () => { exited = true; });
   reply({ method: 'session/update', params: {
-    sessionId: 'fixture', update: { sessionUpdate: 'current_mode_update', currentModeId: 'build' },
+    sessionId: 'fixture', update: { sessionUpdate: 'current_mode_update', currentModeId: 'default' },
   } });
   assert.equal(exited, true);
+});
+
+test('expired, absent or unknown expiry makes Grok unavailable without exposing auth contents', t => {
+  const { start, file, home, calls } = fixture(t);
+  rmSync(file);
+  const unavailable = () => assert.throws(() => start(review), { message: 'Grok subscription login unavailable or expired' });
+  unavailable();
+  for (const expires of ['2000-01-01T00:00:00Z', null, 'bad-date']) {
+    writeGrokLogin(home, expires);
+    unavailable();
+  }
+  for (const body of ['{"future::session":{}}', '{"cursor::session":{"key":"fake.jwt.fixture"']) {
+    writeFileSync(file, body);
+    unavailable();
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('Grok rechecks expiry before sending another turn', async t => {
+  const { start, home, file, messages, events } = fixture(t);
+  const auth = JSON.parse(readFileSync(file, 'utf8'));
+  writeFileSync(file, JSON.stringify({ 'future::session': {}, ...auth }));
+  const handle = start(review);
+  t.after(() => handle.kill());
+  await handle.ready;
+  writeGrokLogin(home, '2000-01-01T00:00:00Z');
+  handle.send('must stay local');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(events.find(e => e.type === 'error')?.message, 'Grok subscription login unavailable or expired');
+  assert.ok(!messages.some(m => m.method === 'session/prompt'));
+  assert.doesNotMatch(JSON.stringify(events), /fake\.jwt|fake-refresh/);
+});
+
+test('Grok exposes only advertised Grok ids and maps a qualified pin to the CLI id', async t => {
+  const { start, calls, messages, events } = fixture(t);
+  for (const model of ['auto', 'composer-2.5', 'gpt-6', 'grok-sub/claude-opus-5-5', 'grok-sub/auto', 'xai/grok-4.7']) {
+    assert.equal(familyOfProviderModel('grok', model), '');
+    assert.equal(familyOfProviderModel(GROK_SUB_POOL, model), '');
+    assert.throws(() => start(review, model), /requires a Grok model id/);
+  }
+  assert.equal(calls.length, 0);
+  const handle = start(review, 'grok-sub/grok-4.6');
+  t.after(() => handle.kill());
+  await handle.ready;
+  assert.equal(messages.find(m => m.method === 'session/set_model').params.modelId, 'grok-4.6');
+  const session = events.find(e => e.type === 'session');
+  assert.deepEqual(session.models, ['grok-4.7', 'grok-4.6', 'grok-4.5']);
+  assert.deepEqual(session.modes, ['ask']);
+});
+
+test('Auto defaults and unadvertised Grok models cannot receive prompts', async t => {
+  for (const model of [undefined, 'grok-9.9']) {
+    const { start, messages } = fixture(t, { current: 'auto' });
+    const handle = start(review, model);
+    handle.send('must stay local');
+    await assert.rejects(handle.ready, /advertised Grok model/);
+    assert.ok(!messages.some(m => m.method === 'session/prompt'));
+  }
 });

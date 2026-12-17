@@ -675,25 +675,25 @@ const providerEntries = {
     label: "Grok Build",
     family: "grok",
     turnCap: 2,
-    commandHook: "shell",
+    // Unified Grok launches PATH bash with commands on fd 5, bypassing $SHELL.
+    commandHook: "permission",
     process: {
       requiredArgs: /\sagent\s+stdio(?:\s|$)/i,
       wrapped: /(?:^|[\s"'\\/])grok(?:\.(?:exe|m?js|cjs))?["']?\s+agent\s+stdio(?:\s|$)/i,
     },
     setup: { credentials: [GROK_AUTH_FILE] },
-    // Presence only. The unified CLI owns the opaque session (including cursor::session),
-    // expiry and refresh. Only the future usage reader may use the explicit override.
+    // Only the runner checks cursor::session.expires_at. The CLI owns refresh and usage.
     credentialStore: {
-      grokUsage: { integrationId: GROK_SUB_POOL, authFile: "~/" + GROK_AUTH_FILE, envVar: "VS_GROK_SUB_TOKEN" },
+      grokUsage: { integrationId: GROK_SUB_POOL, authFile: "~/" + GROK_AUTH_FILE },
     },
     stripEnv: ["GROK_API_KEY", "GROK_TOKEN", "VS_GROK_SUB_TOKEN"],
     subAccounts: [
       { id: GROK_SUB_POOL, prefix: GROK_SUB_PREFIX, label: "Grok Build", billing: "plan", pool: GROK_SUB_POOL, limitProvider: GROK_SUB_POOL },
     ],
-    // Gate reach and the CLI's actual modes still need a live probe. No automatic rungs.
+    // Unified 2.0.21 offers default, plan and ask. Deny all ACP permissions even in ask.
     readOnlyWorker: true,
-    roleModes: { review: "read-only", "pre-check": "read-only" },
-    modes: [["read-only", "Read only", ""]],
+    roleModes: { review: "ask", "pre-check": "ask" },
+    modes: [["ask", "Ask", ""]],
     models: [],
   },
 };
@@ -1196,6 +1196,14 @@ export function lineageOfModel(model) {
   return "";
 }
 
+// The unified CLI advertises a mixed Cursor catalog. Allow only concrete Grok
+// version ids, never Auto, a foreign provider prefix or an unrecognized alias.
+export function grokBuildModelId(model) {
+  const raw = String(model ?? "").trim();
+  const id = raw.startsWith(GROK_SUB_PREFIX) ? raw.slice(GROK_SUB_PREFIX.length) : raw;
+  return /^grok-\d+(?:\.\d+)+$/.test(id) && lineageOfModel(id) === "grok" ? id : "";
+}
+
 /** Families a provider (or route pool) serves, from its model rows, the lineages it runs without a row, and its own family. */
 export function servedFamilies(providerOrPool) {
   // r5 (rn-165ac79591d4 L1): own-key reads — a prototype key ("constructor") is neither a pool nor a provider row
@@ -1220,6 +1228,9 @@ export function servedFamilies(providerOrPool) {
 export function familyOfProviderModel(provider, model = "") {
   // opencode-go: `opencode` running an `opencode-go/<model>` id is the Go pool, whatever name the caller used.
   // r5 (rn-165ac79591d4 L1): own-key reads — a prototype key ("constructor") is neither a pool nor a provider row.
+  if ((provider === GROK_SUB_POOL || provider === ROUTE_POOLS[GROK_SUB_POOL].runner) && String(model ?? "").trim()) {
+    return lineageOfModel(grokBuildModelId(model));
+  }
   const poolKey = poolOfRun(provider, model) || provider;
   const pool = Object.hasOwn(ROUTE_POOLS, poolKey) ? ROUTE_POOLS[poolKey] : undefined;
   if (pool?.modelPrefix && !pool.family) return lineageOfModel(model); // by lineage alone; "" (unknown, fails closed) for an unknown id

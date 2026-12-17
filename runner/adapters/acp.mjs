@@ -14,7 +14,7 @@ import { estimateCostUsd } from './pricing.mjs';
 import { migrateProviderModelId } from "../../server/model-ids.mjs";
 import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
-import { localRouteOf, localRouteOpencodeConfig, resolveModelRequest, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
+import { grokBuildModelId, localRouteOf, localRouteOpencodeConfig, resolveModelRequest, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
 import { physical, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
@@ -265,6 +265,24 @@ function guardEditPermissions(env, key, cwd, worker) {
   env[key] = JSON.stringify({ ...config, permission: { ...permission, edit } });
 }
 
+// Keep login parsing runner-local. Never return credentials or surface file/JSON
+// errors (including possible snippets). Check again on each turn after rotation.
+function requireGrokLogin(env) {
+  const home = env.HOME || env.USERPROFILE;
+  const file = PROVIDERS.grok.credentialStore.grokUsage.authFile;
+  try {
+    if (home) {
+      const auth = path.join(home, file.slice(2));
+      const stat = statSync(auth);
+      if (stat.isFile() && stat.size <= 1024 * 1024) {
+        const expiry = JSON.parse(readFileSync(auth, 'utf8'))?.['cursor::session']?.expires_at;
+        if (typeof expiry === 'string' && Date.parse(expiry) > Date.now()) return;
+      }
+    }
+  } catch { /* Missing, unreadable or malformed means unavailable. */ }
+  throw new Error('Grok subscription login unavailable or expired');
+}
+
 // The runner filters its private copy and direct ACP launches must do the same.
 // Env keys are case-insensitive on Windows, including mixed-case inherited duplicates.
 export function stripProviderEnv(provider, env) {
@@ -276,6 +294,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
   const readOnly = PROVIDERS[id]?.readOnlyWorker;
+  const grok = def === ACP_PROVIDERS.grok;
   const { commandHook, editPermissionConfig, acpResumeConfigEnv } = PROVIDERS[id] ?? customProviders().get(id) ?? {};
   if (!def && !command) throw new Error(`no ACP definition for provider "${provider}"`);
   const launch = !command && !args && !resolved ? def?.launch?.() : undefined;
@@ -295,9 +314,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (!isWorkerAgent(meta) || !Object.hasOwn(modes, profile)) {
           throw new Error(`${id} requires a Review or Pre-check worker`);
         }
-        meta = { ...meta, acpMode: modes[profile], permissionMode: 'deny' };
+        meta = { ...meta, acpMode: modes[profile] };
         env = { ...(env ?? process.env), VS_ROLE: 'worker' };
         stripProviderEnv(id, env);
+      }
+      if (grok) {
+        const requested = grokBuildModelId(model);
+        if (model && !requested) throw new Error('Grok Build requires a Grok model id');
+        model = requested;
+        requireGrokLogin(env);
       }
       env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env, { cwd });
       // acp-mid-turn-drain-gate: the $SHELL gate judges each command the agent hands its shell (drain veto for every role when the
@@ -305,7 +330,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       const sourceGuard = isLeadAgent(meta, env);
       const worker = isWorkerAgent(meta, env);
       if ((worker || sourceGuard) && !env?.VS_ROLE) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
-      const gate = Boolean(env) && (Boolean(drainFile) || worker || sourceGuard);
+      const gate = commandHook !== 'permission' && Boolean(env) && (Boolean(drainFile) || worker || sourceGuard);
       if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate, drainFile });
       if (env && editPermissionConfig && (sourceGuard || worker)) guardEditPermissions(env, editPermissionConfig, cwd, worker);
       // acp-shell-gate-codex: codex runs a literal `/bin/bash -lc` and ignores $SHELL, so the same checks reach it through its native
@@ -486,7 +511,6 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           }
         } else if (m.method && m.id !== undefined) {
           // Agent -> client request. The spike grants no permissions and no fs/terminal capabilities.
-          // Read-only workers force permissionMode 'deny' before the handshake.
           let result = null;
           if (m.method === 'session/request_permission') {
             // Logged as request + resolved so pendingPermissions (derived from the log) is accurate for any future non-auto policy.
@@ -494,7 +518,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const rawTitle = m.params?.toolCall?.title;
             const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
             emit('permission', { phase: 'request', id: permId, toolName });
-            const why = worker ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
+            // Deny every request for read-only workers, including missing or unknown tool kinds.
+            const why = readOnly ? 'Read-only worker cannot grant ACP tool permissions'
+              : worker ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode);
             emit('permission', { phase: 'resolved', id: permId, outcome: result.outcome?.outcome });
@@ -600,9 +626,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const viaConfig = !s.models && !!opt;
         let current = s.models?.currentModelId ?? opt?.currentValue;
         configOptions = s.configOptions ?? [];
-        availableModelIds = (s.models?.availableModels ?? []).map((m) => m.modelId ?? m.id).filter(Boolean);
+        const advertised = s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }));
+        let offeredIds = advertised.map(m => m.modelId ?? m.id).filter(Boolean);
+        if (grok) {
+          offeredIds = offeredIds.filter(id => grokBuildModelId(id) === id);
+          model ||= current;
+          if (!model || !offeredIds.includes(model)) throw new Error('Grok Build requires an advertised Grok model id');
+        }
+        availableModelIds = s.models ? offeredIds : [];
         if (model) {
-          const advertised = s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }));
           const candidates = pinOnResume
             ? advertised.filter((m) => modelFamily(m?.modelId ?? m?.id) === modelFamily(model))
             : advertised;
@@ -684,7 +716,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // modes/models the agent really offers, so the UI lists only those and a live change to anything else is refused up front
         activeModel = current ?? model;
         sessionReady = true;
-        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), mode, modes, models: (s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }))).map((m) => m.modelId ?? m.id).filter(Boolean) });
+        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), mode, modes: readOnly ? [mode] : modes, models: offeredIds });
       })();
       let failed = null;
       ready.catch((e) => {
@@ -764,6 +796,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         try {
           // Only here is the actual selection known and every queued turn
           // serialized behind the preceding turn_done, including on resume.
+          if (grok) requireGrokLogin(env);
           const pool = budgetPool(provider, activeModel);
           if (pool) {
             allowance = await poolAllowance(pool, budgetHome, activeModel, { id: agentId, sessionId });
@@ -911,9 +944,9 @@ export function acpMcpServer(spec, env = {}) {
 }
 
 // Restart drain (Runner.setDrain / setRequestDrain) and R6 mid-turn: Claude Code's --settings PreToolUse hook
-// (adapters/claude.mjs drainHookSettings + runner/drain-hook.mjs) refuses before a tool runs. ACP providers have no PreToolUse
-// equivalent, and `session/request_permission` (permissionOutcome below) is sent only when the provider's own policy asks, with a
-// title rather than a guaranteed command, so it cannot veto. Instead start() points $SHELL at the shell gate
+// (adapters/claude.mjs drainHookSettings + runner/drain-hook.mjs) refuses before a tool runs. ACP only sends
+// session/request_permission when the provider asks. Grok bypasses $SHELL and auto-runs reads, so denying every
+// request cannot enforce a mid-turn drain there. For shell-aware providers start() points $SHELL at the shell gate
 // (runner/shell-gate.mjs applyShellGate, acp-mid-turn-drain-gate): each command the agent hands `$SHELL -c` is judged once, at
 // depth 0, by the hook's own checks (a self-backgrounding command during a drain; a worker's long sleep / poll loop). agy and codex
 // ignore $SHELL and get the same checks from their native PreToolUse hooks (runner/agy-hook.mjs, runner/codex-hook.mjs). A

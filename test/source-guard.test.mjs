@@ -5,6 +5,7 @@ import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { realpathSync, renameSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { writeGrokLogin } from './helpers/grok-login.mjs';
 import { fixtureNode } from './helpers/git-shim-home.mjs';
 import os, { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -81,6 +82,12 @@ for (const [id, { commandHook, editPermissionConfig }] of [...Object.entries(PRO
     for (const role of ['lead', 'brainstorm', 'worker']) {
       if (PROVIDERS[id]?.readOnlyWorker && role !== 'worker') {
         assert.throws(() => launch(id, commandHook, role), /requires a Review or Pre-check worker/);
+        continue;
+      }
+      if (commandHook === 'permission') {
+        writeGrokLogin(root);
+        const call = launch(id, commandHook, role);
+        assert.equal(call.env.SHELL, base.SHELL); // PATH bash bypasses $SHELL. ACP denials have a separate fixture.
         continue;
       }
       const call = launch(id, commandHook, role);
