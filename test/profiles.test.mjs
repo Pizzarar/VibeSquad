@@ -941,6 +941,15 @@ test("coordinator profiles use a new provider's registry defaults", async () => 
     [["Lead - Acme", "edit", "high"], ["Brainstorm - Acme", "edit", "high"]]);
 });
 
+test("read-only worker providers never generate Lead or Brainstorm profiles", async () => {
+  const { coordinatorProviders, coordinatorProfiles } = await import("../server/coordinator-profiles.mjs");
+  const worker = status => ({ readOnlyWorker: true, modes: [["ask"]], models: [{ id: "worker", status }] });
+  const registry = { trialWorker: worker("trial"), activeWorker: worker("active") };
+  assert.deepEqual(coordinatorProviders(registry), []);
+  assert.deepEqual(coordinatorProfiles(registry), []);
+  assert.ok(!COORDINATOR_PROFILES.some(p => p.provider === "grok"));
+});
+
 test("coordinator choices exclude watch/off, allow trial explicitly and reconcile stale selections", async () => {
   const { coordinatorProviders } = await import("../server/coordinator-profiles.mjs");
   const { coordinatorChoices } = await import("../src/coordinatorChoices.ts");

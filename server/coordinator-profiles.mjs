@@ -34,6 +34,8 @@ export function inheritedCoordinatorProfile(role, lane, name) {
 
 export function coordinatorProviders(registry = PROVIDERS) {
   return Object.entries(registry).flatMap(([id, provider]) => {
+    // Worker-only adapters reject Lead and Brainstorm even on an explicit trial pick.
+    if (provider.readOnlyWorker) return [];
     const active = provider.models.filter(m => m.status === "active");
     const model = active.find(m => m.family === provider.family && m.bestRoles?.some(r => r.stakes === "top"))
       ?? active[0] ?? provider.models.find(m => m.status === "trial");
