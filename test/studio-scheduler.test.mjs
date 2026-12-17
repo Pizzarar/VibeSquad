@@ -183,6 +183,18 @@ test("firing requires a pinned, verified active SHA and a matching stamp", () =>
   }
 });
 
+test("idea-2684: a work item parked during drain still pins its named restart only", () => {
+  const at = new Date().toISOString();
+  const parked = { ...input, workId: "parked", state: "parked", verificationSha: "deadbeef" };
+  for (const workId of [undefined, parked.workId]) {
+    const req = { id: "r", team: input.project, lane: input.lane, state: "firing", tip: input.verificationSha, firedAt: at, workId };
+    stepRequest(req, { results: [{ ok: true, startedAt: at }], stamp: { commit: req.tip },
+      workRecords: [{ ...input, workId: "active" }, parked] });
+    assert.equal(req.state, workId ? "aborted" : "done");
+    if (workId) assert.match(req.abortReason, /verificationSha mismatch.*parked=deadbeef/);
+  }
+});
+
 test("unscoped restarts verify only VibeSquad work and match project and lane case-insensitively", () => {
   const at = new Date().toISOString();
   const verify = (team, workRecords) => {
