@@ -4,9 +4,9 @@ import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { markDocRead } from "../server/doc-reads.mjs";
+import { markDocRead, readDocWatermark } from "../server/doc-reads.mjs";
 import { authorizeProposalBuild, revokeProposalBuild, upsertProposal } from "../server/proposals.mjs";
-import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import { createVibesquadMiddleware, handleProposals } from "../server/vibesquad-api.mjs";
 
 const home = process.env.VIBESQUAD_HOME;
 const owner = { kind: "owner", id: "owner" };
@@ -82,10 +82,26 @@ test("owner finds hub and feature proposals only in the exact Squad and checkout
   }
   assert.equal((await request("teamId=beta&proposalId=" + feature.id)).proposal.title, "Other Squad");
   await request(find("elsewhere"), 404);
-  for (const teamId of ["Studio", "ALPHA", "missing"]) await request(`teamId=${teamId}&pending=1`, 404);
+  assert.deepEqual((await request(pending)).items.map(i => i.proposal.title), [hub.title, feature.title]);
 });
 
-test("verified agents stay on their exact lane, including the hub lead, and testers cannot borrow agent access", async () => {
+test("both selectors reject a team prefix, display name, case variant or wrong agent team", async () => {
+  const { request, seed } = fixture();
+  seed("ui", "mine");
+  seed("ui", "mine", {}, "beta");
+  for (const selector of ["proposalId=mine", "pending=1"]) {
+    for (const teamId of ["alph", "Studio", "ALPHA", "missing"]) {
+      await request(`teamId=${teamId}&${selector}`, 404);
+    }
+    for (const id of ["lead", "buddy"]) {
+      for (const teamId of ["alph", "ALPHA", "beta"]) {
+        await request(`teamId=${teamId}&${selector}`, 403, agent(id));
+      }
+    }
+  }
+});
+
+test("verified leads and Buddies stay on their exact lane, including the hub lead", async () => {
   const { request, seed } = fixture();
   seed("desk", "hub-prop");
   seed("ui", "mine");
@@ -93,12 +109,15 @@ test("verified agents stay on their exact lane, including the hub lead, and test
     assert.equal((await request(find("mine"), 200, agent(id))).laneId, "ui");
     assert.deepEqual((await request(pending, 200, agent(id))).items.map(i => i.proposal.id), ["mine"]);
     await request(find("hub-prop"), 404, agent(id));
-    await request("teamId=beta&pending=1", 403, agent(id));
-    await request("teamId=ALPHA&pending=1", 403, agent(id));
     await request(pending + "&lane=desk", 400, agent(id));
   }
   await request(find("mine"), 404, agent("hub"));
   assert.deepEqual((await request(pending, 200, agent("hub"))).items.map(i => i.laneId), ["desk"]);
+});
+
+test("workers, testers and other unbound callers get 403 in both modes", async () => {
+  const { request, seed } = fixture();
+  seed("ui", "mine");
   for (const headers of [{}, tester, { ...tester, ...agent("lead") }, ...["worker", "tester", "other", "alias", "removed", "unknown"].map(agent)]) {
     await request(find("mine"), 403, headers);
     await request(pending, 403, headers);
@@ -135,6 +154,28 @@ test("pending includes only open promises with none, stale or revoked authorizat
   assert.deepEqual(items.map(i => [i.laneId, i.proposal.id, i.authorizationState]), [
     ["desk", "fresh", "none"], ["ui", "stale", "stale"], ["ui", "revoked", "revoked"],
   ]);
+});
+
+test("find matches the existing lane GET after an authorized edit and pending includes the stale revision", async () => {
+  const { request, seed, root } = fixture();
+  const id = "edited";
+  seed("desk", id);
+  authorizeProposalBuild("alpha", "desk", { proposalId: id, revision: 1 }, owner, root);
+  assert.equal((await request(find(id))).authorizationState, "authorized");
+  assert.deepEqual((await request(pending)).items, []);
+
+  seed("desk", id, { title: "Changed terms" });
+  const req = { method: "GET", url: "/__vibesquad/proposals?teamId=alpha&lane=desk&id=" + id };
+  const res = { setHeader() {}, end(body) { this.body = JSON.parse(body); } };
+  await handleProposals(req, res, owner, root);
+  assert.equal(res.statusCode, 200);
+  const { authorizationState, ...proposal } = res.body.proposal;
+  assert.equal(authorizationState, "stale");
+  assert.equal(proposal.revision, 2);
+  assert.equal(proposal.buildAuthorization.revision, 1);
+  const expected = { laneId: "desk", proposal, authorizationState };
+  assert.deepEqual(await request(find(id)), { ok: true, ...expected });
+  assert.deepEqual(await request(pending), { ok: true, items: [expected] });
 });
 
 test("duplicates conflict before filtering and only across visible lanes", async () => {
@@ -192,7 +233,7 @@ test("missing configured checkouts cannot fall back to the team or server root",
 test("lookup and pending leave auth, registry, artifacts and document watermarks untouched", async () => {
   const { request, seed, root } = fixture();
   const { doc } = seed("desk", "first");
-  markDocRead("alpha", "desk", "proposals", doc);
+  const watermark = markDocRead("alpha", "desk", "proposals", doc);
   seed("desk", "next");
   seed("ui", "feature");
   const file = join(root, "docs", "lanes", "desk", "PROPOSALS.json");
@@ -206,7 +247,10 @@ test("lookup and pending leave auth, registry, artifacts and document watermarks
   }
   const before = snapshot();
   await request(find("first"));
+  assert.deepEqual(readDocWatermark("alpha", "desk", "proposals"), watermark);
   await request(pending);
+  assert.deepEqual(readDocWatermark("alpha", "desk", "proposals"), watermark);
+  assert.equal(readDocWatermark("alpha", "ui", "proposals"), null);
   await request(pending, 200, agent("buddy"));
   await request(find("missing"), 404);
   assert.deepEqual(snapshot(), before);
