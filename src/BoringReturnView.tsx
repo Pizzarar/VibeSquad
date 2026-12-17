@@ -21,8 +21,39 @@ function planHeading(plan: string | null) {
     : heading;
 }
 
+export const RETURN_PLAYABLE_VISIBLE = 3;
+export const RETURN_CHANGES_VISIBLE = 4;
+
+function countLabel(count: number, singular: string) {
+  return count + " " + singular + (count === 1 ? "" : "s");
+}
+
+function MoreToggle({ expanded, hidden, noun, onToggle }: { expanded: boolean; hidden: number; noun: string; onToggle: () => void }) {
+  return (
+    <button type="button" className="return-more" aria-expanded={expanded} onClick={onToggle}>
+      {expanded ? `▾ Show fewer ${noun}` : `▸ +${hidden} more ${noun}`}
+    </button>
+  );
+}
+
 function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnProject } & Pick<Props, "onOpenDecide" | "onOpenProject">) {
   const { status, decisions, playable, changes } = project;
+  const [showAllPlayable, setShowAllPlayable] = useState(false);
+  const [showAllChanges, setShowAllChanges] = useState(false);
+  const changeCount = changes.reduce((count, group) => count + group.entries.length, 0);
+  const hiddenPlayable = Math.max(0, playable.length - RETURN_PLAYABLE_VISIBLE);
+  const hiddenChanges = Math.max(0, changeCount - RETURN_CHANGES_VISIBLE);
+  const shownPlayable = showAllPlayable ? playable : playable.slice(0, RETURN_PLAYABLE_VISIBLE);
+  let changeBudget = showAllChanges ? Infinity : RETURN_CHANGES_VISIBLE;
+  const shownChanges = changes.map(group => {
+    const entries = group.entries.slice(0, Math.max(0, changeBudget));
+    changeBudget -= entries.length;
+    return { group, entries };
+  }).filter(item => item.entries.length > 0);
+  const summary = [
+    playable.length ? countLabel(playable.length, "playable result") : "No playable results",
+    changeCount ? countLabel(changeCount, "change") : "No changes",
+  ].join(" · ");
   return (
     <article className="return-card" aria-label={project.name}>
       <header className="return-card-header">
@@ -43,12 +74,14 @@ function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnP
           Decide · {decisions.openCount}
         </button>
       </header>
+      <details className="return-details" data-testid={`return-details-${project.projectId}`}>
+      <summary><strong>Details</strong> <span>{summary}</span></summary>
       <div className="return-card-body">
         <section>
           <h3>Playable results</h3>
           {playable.length ? (
             <ul className="return-playable">
-              {playable.map(item => {
+              {shownPlayable.map(item => {
                 const external = item.href && /^https?:/i.test(item.href);
                 const versionId = item.kind === "version" ? item.versionId : undefined;
                 const label = item.label === versionId ? "Playable version" : item.label;
@@ -66,14 +99,15 @@ function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnP
               })}
             </ul>
           ) : <p>No playable results yet.</p>}
+          {hiddenPlayable > 0 && <MoreToggle expanded={showAllPlayable} hidden={hiddenPlayable} noun="results" onToggle={() => setShowAllPlayable(value => !value)} />}
         </section>
         <section>
           <h3>Meaningful changes</h3>
-          {changes.length ? changes.map(group => (
+          {changes.length ? shownChanges.map(({ group, entries }) => (
             <div key={group.plan ?? ""} className="return-plan">
               <h4 title={group.plan ?? undefined}>{planHeading(group.plan)}</h4>
               <ul>
-                {group.entries.map((entry, index) => {
+                {entries.map((entry, index) => {
                   const passed = entry.kind === "pass";
                   return (
                     <li key={`${entry.at}:${index}`}>
@@ -87,8 +121,10 @@ function ReturnCard({ project, onOpenDecide, onOpenProject }: { project: ReturnP
               </ul>
             </div>
           )) : <p>No changes since your last visit.</p>}
+          {hiddenChanges > 0 && <MoreToggle expanded={showAllChanges} hidden={hiddenChanges} noun="changes" onToggle={() => setShowAllChanges(value => !value)} />}
         </section>
       </div>
+      </details>
       {(decisions.recentCount > 0 || status.budget) && (
         <footer className="return-card-footer">
           {decisions.recentCount > 0 && (
