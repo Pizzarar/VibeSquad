@@ -3,7 +3,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { stat as fspStat } from 'node:fs/promises';
 import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS } from './adapters/claude.mjs';
-import { createAcpAdapter, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
+import { createAcpAdapter, stripProviderEnv, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
 import { providerLimitKind } from './provider-limit.mjs';
 import { LogStore } from './log.mjs';
 import { LimitStore, createAgyUsagePoller, agyPollConfigFromEnv, usageTableProviders, createCodexUsagePoller, CODEX_LIMITS_PROVIDER } from './limits.mjs';
@@ -92,8 +92,9 @@ export function validateCreate({ model, cwd, meta = {} }) {
 // so every agent id/team/lane/role is overwritten from its own meta. The per-agent token (X1a) is set from the runner's
 // memory only, and an inherited one (the runner was started from an agent's shell) is always dropped first: a child
 // never carries another agent's token. Workers also get the provider-neutral git gate on PATH (idea-888).
-export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentDir } = {}) {
+export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentDir, provider = meta.provider } = {}) {
   const env = { ...base, VS_AGENT_ID: id, PASEO_AGENT_ID: id };
+  stripProviderEnv(provider, env);
   delete env.VS_AGENT_TOKEN;
   // --dir can put the authoritative agent logs outside the default runner home.
   if (agentDir) env.VS_RUNNER_AGENT_DIR = path.resolve(agentDir);
@@ -1103,7 +1104,7 @@ export class Runner {
     };
     try {
       entry.handle = this.adapters[provider].start({
-        id, env: agentEnv(id, meta, process.env, { token: this.tokenFor(id), cwd, agentDir: this.store.dir }), model, cwd, meta, systemPrompt, emit, resume, budgetHome: this.budgetHome, history: () => this._primer(id),
+        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir }), model, cwd, meta, systemPrompt, emit, resume, budgetHome: this.budgetHome, history: () => this._primer(id),
         onExit: (info) => {
           if (entry.parked) return; // stopped on purpose; the log already says parked
           entry.status = 'exited';

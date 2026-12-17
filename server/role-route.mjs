@@ -29,12 +29,15 @@ export { routeProviderFamily, sharedPoolAllows };
 /** R10 agy-claude pool (registry ROUTE_POOLS): runs on `runner`, sits just before its `direct` provider in worker walks. */
 const AGY_POOL = ROUTE_POOLS[AGY_CLAUDE_FAMILY];
 
-// Modes belong to the runner, including for pools that share a runner.
+// Include runners reached through pools so their mode and effort defaults survive.
+// Adapters outside the role chains would add unsaveable modes to every role.
+const roleProviders = new Set(Object.values(ROLE_PROVIDER_CHAINS).flat()
+  .flatMap(id => ROUTE_POOLS[id] ? [id, ROUTE_POOLS[id].runner] : [id]));
 // A rung's effort takes precedence over these profile defaults.
 function roleDefinition(key, name) {
   const tier = ROLE_TIERS[key];
   const coordinator = key === "lead" || key === "brainstorm";
-  const modes = Object.fromEntries(Object.entries(PROVIDERS).map(([id, p]) => {
+  const modes = Object.fromEntries(Object.entries(PROVIDERS).filter(([id]) => roleProviders.has(id)).map(([id, p]) => {
     const coordinatorEffort = coordinator ? p.coordinator?.effort : undefined;
     return [id, {
       modeId: p.roleModes?.[key] ?? p.roleMode ?? p.modes?.[0]?.[0],
