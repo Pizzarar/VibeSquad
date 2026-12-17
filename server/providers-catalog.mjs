@@ -8,6 +8,7 @@ import { readCodexPlanType, readCredits, readGoUsageState, readLimits } from "./
 import { DEFAULT_CREDIT_THRESHOLD_USD, isProviderDeliberatelyCapped, readLiveCreditCaps } from "./credit-guard.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL } from "./exp6-arm.mjs";
 import { execFile, execFileSync } from "node:child_process";
+import { updateJsonFile } from "./file-lock.mjs";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, realpathSync, rmSync, mkdtempSync, writeFileSync, statSync } from "node:fs";
@@ -547,11 +548,13 @@ function foldEvent(st, ev) {
     if (ev.meta?.labels?.["vs.restarted-from"]) st.restartedOrResumed = true;
   } else if (ev.type === "resume") {
     st.restartedOrResumed = true;
-  } else if (ev.type === "session" && ev.model) {
-    st.model = ev.model;
-    // ACP estimates accumulate only within one adapter process. A resumed
-    // session can start with an estimate equal to or above the prior total.
+  } else if (ev.type === "session") {
+    if (ev.model) st.model = ev.model;
+    // Provider totals survive a resume of the same session. Estimates restart
+    // with every ACP process, even if the session id stays the same.
     st.freshMeter = ROUTE_POOLS[spawnFamily(st.provider, st.model)]?.budgetRequired;
+    if (st.freshMeter && (!ev.sessionId || ev.sessionId !== st.meterSession)) st.prevCost = 0;
+    st.meterSession = st.freshMeter ? ev.sessionId : undefined;
   } else if (ev.type === "meta") {
     // Runner.updateMeta appends { type: "meta", patch: { lane?, labels?, profile? } }.
     const lane = ev.patch?.lane ?? ev.patch?.labels?.lane;
@@ -666,7 +669,9 @@ function foldEvent(st, ev) {
     if (day && ev.meterId) {
       const bucket = bucketFor(st, day);
       bucket.unpricedTurns = (bucket.unpricedTurns ?? 0) + 1;
-      st.pendingMeter = { id: ev.meterId, bucket };
+      const key = "start:" + ev.meterId;
+      (st.unknownMeters ??= new Map()).set(key, bucket);
+      st.pendingMeter = { id: ev.meterId, bucket, key };
     }
   } else if (ev.type === "turn_done" || ev.type === "meter_interrupted") {
     if (st.curLine && st.curLine.trim()) noteVerdictLine(st, st.curLine.trim(), t); // usa-60: a final verdict line often has no trailing newline
@@ -743,11 +748,14 @@ function foldEvent(st, ev) {
     b.turns += 1;
     if (ev.meterId && st.pendingMeter?.id === ev.meterId) {
       st.pendingMeter.bucket.unpricedTurns--;
+      st.unknownMeters.delete(st.pendingMeter.key);
       st.pendingMeter = undefined;
     }
     // An interrupted turn's last cumulative cost may omit the final call.
-    if ((ev.type === "meter_interrupted" || !Number.isFinite(ev.costUsd) || ev.costUsd < 0) && ROUTE_POOLS[spawnFamily(st.provider, st.model)]?.budgetRequired)
+    if ((ev.type === "meter_interrupted" || !Number.isFinite(ev.costUsd) || ev.costUsd < 0) && ROUTE_POOLS[spawnFamily(st.provider, st.model)]?.budgetRequired) {
       b.unpricedTurns = (b.unpricedTurns ?? 0) + 1;
+      (st.unknownMeters ??= new Map()).set("end:" + (ev.meterId ?? ev.seq ?? st.turns), b);
+    }
     b.costUsd += delta;
     st.turns += 1;
   }
@@ -4150,9 +4158,12 @@ async function archiveListingAsync(homeDir, strict) {
     return { dir, names: [], folded: true };
   }
   const c = archiveIndex.get(homeDir);
-  if (c && c.mtimeMs === s.mtimeMs) return { dir, ...c, entry: c };
+  if (!strict && c && c.mtimeMs === s.mtimeMs) return { dir, ...c, entry: c };
   let names = [];
   try { names = (await readdirAsync(dir)).filter((n) => n.endsWith(".jsonl")); } catch (err) { if (strict) throw err; }
+  // A guest can start in the same directory clock tick as the last listing.
+  if (c && c.mtimeMs === s.mtimeMs && names.length === c.names.length && names.every((n, i) => n === c.names[i]))
+    return { dir, ...c, entry: c };
   return { dir, ...newArchiveEntry(homeDir, s.mtimeMs, names) };
 }
 function newArchiveEntry(homeDir, mtimeMs, names) {
@@ -4172,7 +4183,7 @@ function agentLogSources(dir, liveNames, arch) {
 }
 
 /** Brings usageFiles (agent logs) and logLineFiles (vs logs) up to date without holding the loop; returns the agent files folded. */
-async function warmUsageCaches(home, { forBudget = false } = {}) {
+async function warmUsageCaches(home, { forBudget = false, retryMove = true } = {}) {
   const homeDir = home || vibesquadHome();
   const warmed = new Set();
   if (isForbiddenRealHome(homeDir)) return warmed;
@@ -4187,7 +4198,7 @@ async function warmUsageCaches(home, { forBudget = false } = {}) {
   let toStat = sources;
   if (arch.folded) {
     toStat = [];
-    for (const x of sources) { if (x.archived && usageFiles.has(x.file)) warmed.add(x.file); else toStat.push(x); }
+    for (const x of sources) { if (x.archived && usageFiles.has(x.file) && !usageFiles.get(x.file).pendingMeter) warmed.add(x.file); else toStat.push(x); }
   }
   if (!arch.folded && arch.names.length) archiveFolds += 1;
   for (let i = 0; i < toStat.length; i += USAGE_STAT_BATCH) {
@@ -4206,7 +4217,17 @@ async function warmUsageCaches(home, { forBudget = false } = {}) {
   }
   if (arch.entry && !arch.folded && archiveIndex.get(homeDir) === arch.entry) arch.entry.folded = true;
   if (forBudget) {
-    if (warmed.size !== sources.length) throw new Error("Incomplete runner usage");
+    if (warmed.size !== sources.length) {
+      // A live log can move to the archive between readdir and stat/read.
+      // Relist both sides once, including on coarse directory mtimes. Never
+      // silently drop a vanished log or accept a still-incomplete second pass.
+      if (!retryMove) throw new Error("Incomplete runner usage");
+      archiveIndex.delete(homeDir);
+      const retry = await warmUsageCaches(homeDir, { forBudget, retryMove: false });
+      const found = new Set([...retry].map(file => basename(file)));
+      if (sources.some(x => !found.has(x.n))) throw new Error("Missing runner usage");
+      return retry;
+    }
     return warmed;
   }
   const logFiles = vsLogFiles(homeDir);
@@ -4217,30 +4238,86 @@ async function warmUsageCaches(home, { forBudget = false } = {}) {
   return warmed;
 }
 
-/** Closed UTC days survive log pruning in the ledger. The same day may still be
- * present in the live/archive fold, which also covers today and unsynced days.
- * Keep the larger total per day, never add both or count unit/week summaries. */
-export async function monthlyPoolSpend(home, pool, now = Date.now()) {
+// Preserve known spend. A reconciliation covers specific unknown turns plus
+// the corresponding per-day counts that survive pruning in the UTC ledger.
+const adjustmentsPath = home => join(home, "runner", "pool-reconciliations.json");
+
+async function poolTotals(home, pool, now, session) {
   const today = dayOf(now);
-  const inMonth = day => day >= today.slice(0, 7) + "-01" && day <= today;
-  const priced = row => {
-    if (row.unpricedTurns || !Number.isFinite(row.costUsd) || row.costUsd < 0)
-      throw Object.assign(new Error("Unpriced pool usage"), { code: "UNPRICED_TURN" });
-    return row.costUsd;
-  };
-  const totals = new Map();
+  const month = today.slice(0, 7);
+  const inMonth = day => day >= month + "-01" && day <= today;
+  const totals = new Map(), counts = new Map(), unknown = [];
+  const matches = b => inMonth(b.day) && spawnFamily(b.provider, b.model) === pool;
+  let baseline = 0;
+  function add(day, row, ledger = false) {
+    const count = row.unpricedTurns ?? 0;
+    if (!Number.isFinite(row.costUsd) || row.costUsd < 0 || !Number.isSafeInteger(count) || count < 0)
+      throw new Error("Invalid pool usage");
+    // A closed day may be present in both sources. Keep the larger total.
+    const combine = ledger ? Math.max : (a, b) => a + b;
+    totals.set(day, combine(totals.get(day) ?? 0, row.costUsd));
+    counts.set(day, combine(counts.get(day) ?? 0, count));
+  }
   for (const file of await warmUsageCaches(home, { forBudget: true })) {
-    for (const b of usageFiles.get(file).buckets.values()) {
-      if (!inMonth(b.day) || (!b.costUsd && !b.unpricedTurns) || spawnFamily(b.provider, b.model) !== pool) continue;
-      totals.set(b.day, (totals.get(b.day) ?? 0) + priced(b));
+    const st = usageFiles.get(file);
+    if (session?.id && session.sessionId && basename(file) === session.id + ".jsonl" && session.sessionId === st.meterSession)
+      baseline = st.prevCost;
+    for (const b of st.buckets.values()) if ((b.costUsd !== 0 || b.unpricedTurns) && matches(b)) add(b.day, b);
+    for (const [key, b] of st.unknownMeters ?? []) {
+      if (matches(b)) unknown.push(JSON.stringify([basename(file), b.day, key]));
     }
   }
   for (const row of readUsageLedger(home, { strict: true })) {
-    if (row.kind !== "day" || !inMonth(row.day) || !row.byPool?.[pool]) continue;
-    const usd = priced(row.byPool[pool]);
-    totals.set(row.day, Math.max(usd, totals.get(row.day) ?? 0));
+    if (row.kind === "day" && inMonth(row.day) && row.byPool?.[pool]) add(row.day, row.byPool[pool], true);
   }
-  return [...totals.values()].reduce((sum, usd) => sum + usd, 0);
+  const known = [...totals.values()].reduce((sum, usd) => sum + usd, 0);
+  return { month, known, baseline, unknown, counts };
+}
+
+function adjustedSpend(records, pool, { month, known, unknown, counts }) {
+  if (!Array.isArray(records)) throw new Error("Invalid pool reconciliations");
+  const covered = new Set(), days = new Map();
+  let spent = known;
+  for (const r of records) {
+    if (r.pool !== pool || r.month !== month) continue;
+    if (!Number.isFinite(r.usd) || r.usd < 0) throw new Error("Invalid pool reconciliation");
+    spent += r.usd;
+    for (const id of r.unknown) covered.add(id);
+    for (const [day, count] of r.counts) days.set(day, Math.max(days.get(day) ?? 0, count));
+  }
+  const pending = unknown.filter(id => !covered.has(id));
+  const increases = [...counts].filter(([day, n]) => n > (days.get(day) ?? 0));
+  return { spent, unresolved: pending.length > 0 || increases.length > 0, pending, increases };
+}
+
+export async function poolSpendSnapshot(home, pool, now, session) {
+  const totals = await poolTotals(home, pool, now, session);
+  let records = [];
+  try { records = JSON.parse(readFileSync(adjustmentsPath(home), "utf8")); }
+  catch (e) { if (e.code !== "ENOENT") throw e; }
+  const { spent, unresolved } = adjustedSpend(records, pool, totals);
+  if (unresolved) throw Object.assign(new Error("Unpriced pool usage"), { code: "UNPRICED_TURN", spent });
+  return { spent, baseline: totals.baseline };
+}
+
+export async function monthlyPoolSpend(home, pool, now = Date.now()) {
+  return (await poolSpendSnapshot(home, pool, now)).spent;
+}
+
+export async function reconcilePoolSpend(body, home = vibesquadHome(), now = Date.now()) {
+  const { pool, usd } = body ?? {};
+  if (typeof pool !== "string" || !ROUTE_POOLS[pool]?.budgetRequired || !Number.isFinite(usd) || usd < 0)
+    throw Object.assign(new Error("Expected a metered pool and non-negative additional USD"), { status: 400 });
+  const totals = await poolTotals(home, pool, now);
+  let result;
+  await updateJsonFile(adjustmentsPath(home), records => {
+    const { spent, unresolved, pending, increases } = adjustedSpend(records, pool, totals);
+    if (!unresolved) throw Object.assign(new Error("No unknown spend to reconcile"), { status: 409 });
+    const { month } = totals;
+    records.push({ pool, month, usd, at: new Date(now).toISOString(), unknown: pending, counts: increases });
+    result = { pool, month, usd, spentUsd: spent + usd };
+  }, { fallback: [] });
+  return result;
 }
 
 /** Drives a usage step generator to completion in one go (the synchronous getUsage() contract). */
@@ -4692,7 +4769,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     seen.add(file);
     let st;
     // warmed: getUsageAsync just folded it; archived + folded listing: immutable, reuse the fold without a stat
-    try { st = (warmed?.has(file) && usageFiles.get(file)) || (archived && arch.folded && usageFiles.get(file)) || refreshFile(file, statSync(file)); } catch { continue; }
+    try { st = (warmed?.has(file) && usageFiles.get(file)) || (archived && arch.folded && !usageFiles.get(file)?.pendingMeter && usageFiles.get(file)) || refreshFile(file, statSync(file)); } catch { continue; }
     const agentSquad = st.team ?? laneTeams.get(st.lane) ?? null;
     allAgentSquads.push({ st, squad: agentSquad, agentId: n.slice(0, -6) });
     if (meteredSpend) {

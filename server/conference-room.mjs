@@ -252,7 +252,7 @@ function defaultRunGuest(args) {
 }
 
 // Race cancellation even if the runner doesn't settle on abort.
-async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer) {
+async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad) {
   const started = Date.now();
   const timeoutMs = opts.timeoutMs ?? SEAT_TIMEOUT_MS;
   const timer = new AbortController();
@@ -266,7 +266,7 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer) {
       signal.addEventListener("abort", onAbort, { once: true });
     });
     const run = opts.runGuest ?? defaultRunGuest;
-    result = await Promise.race([cancelled, run({ prompt, seat, timeoutMs, signal })]);
+    result = await Promise.race([cancelled, run({ prompt, seat, timeoutMs, signal, baseHome: opts.baseHome, capOpts: opts.capOpts, teamId: squad, laneId: squad })]);
   } catch (e) {
     result = { ok: false, error: String(e?.message ?? e) };
   } finally {
@@ -284,7 +284,7 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer) {
     ms: Number.isFinite(result?.ms) ? result.ms : Date.now() - started, usage,
   };
   if (status === "error") reply.error = String(result?.error ?? "guest run failed or returned no text").slice(0, 500);
-  return { reply, slate: block.slate };
+  return { reply, slate: block.slate, usageRecorded: result?.usageRecorded };
 }
 
 function roomById(rooms, id) {
@@ -440,7 +440,7 @@ export function createConferenceRoom(opts = {}) {
         const seat = room.lineup[i];
         const isFinalizer = i === room.finalizer;
         const prompt = buildRelayPrompt({ docs: activeDocs, slate, owner, replies: room.rounds.at(-1).replies, isFinalizer });
-        const result = await runSeat(opts, seat, i, prompt, controller.signal, isFinalizer);
+        const result = await runSeat(opts, seat, i, prompt, controller.signal, isFinalizer, room.squad);
         if (controller.signal.aborted) break;
         const { reply } = result;
         room = await write(rooms => {
@@ -465,7 +465,7 @@ export function createConferenceRoom(opts = {}) {
         });
         const latest = room.rounds.at(-1);
         if (latest.roundId !== roundId || latest.status === "stopped") break;
-        if (reply.status === "ok") {
+        if (reply.status === "ok" && !result.usageRecorded) {
           try {
             council.recordGuestUsage({ askId: `${roundId}-${i}`, teamId: room.squad, laneId: room.squad, seat, usage: reply.usage, baseHome: opts.baseHome });
           } catch (e) { console.warn("conference usage recording failed", e); }

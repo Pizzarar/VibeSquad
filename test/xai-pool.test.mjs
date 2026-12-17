@@ -1,7 +1,10 @@
 import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { syncBuiltinESMExports } from "node:module";
+import fsPromises from "node:fs/promises";
+import { mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { priceFor, estimateCostUsd } from "../runner/adapters/pricing.mjs";
 import { familyOfProviderModel, modelLineOf, modelRows, validateModelRegistry, OPENCODE_XAI_POOL as pool,
@@ -10,9 +13,10 @@ import { spawnFamily } from "../server/provider-failover.mjs";
 import { reviewFamilyOf, REVIEW_FAMILIES } from "../server/review-writer.mjs";
 import { Runner } from "../runner/runner.mjs";
 import { checkPoolBudget } from "../server/provider-budget.mjs";
-import { runGuestSeat } from "../server/council-ask.mjs";
+import { createConferenceRoom } from "../server/conference-room.mjs";
+import { createCouncilAsk, runGuestSeat } from "../server/council-ask.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
-import { buildLedgerSnapshot, monthlyPoolSpend } from "../server/providers-catalog.mjs";
+import { buildLedgerSnapshot, monthlyPoolSpend, reconcilePoolSpend } from "../server/providers-catalog.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
 
 const trial = ["4.3", "4.5", "4.6", "4.7"];
@@ -230,4 +234,139 @@ test("a resumed ACP process starts its own estimated total", async () => {
   }
   assert.equal(await monthlyPoolSpend(home, pool), 1.5);
   await assert.rejects(checkPoolBudget(pool, home), { reason: "xai-budget-exhausted" });
+});
+
+test("reported cost resets only for a fresh session, including an interrupted first turn", async () => {
+  const { home, dir } = fixture(10);
+  const runner = new Runner({ dir, adapters: {} });
+  const append = (type, data) => runner.store.append("rn-session", type, data);
+  append("created", { provider: "opencode", model });
+  for (const [sessionId, costUsd] of [["a", 1], ["b", 1], ["b", 2], ["c", 4]]) {
+    append("session", { sessionId, model });
+    append("turn_done", { costUsd });
+  }
+  assert.equal(await monthlyPoolSpend(home, pool), 7);
+  append("session", { sessionId: "d", model });
+  append("meter_interrupted", { meterId: "d1", costUsd: 5 });
+  await assert.rejects(checkPoolBudget(pool, home), /recorded USD 12.*vs provider reconcile opencode-xai/);
+  await reconcilePoolSpend({ pool, usd: 0 }, home);
+  assert.equal(await monthlyPoolSpend(home, pool), 12);
+  await assert.rejects(checkPoolBudget(pool, home), { reason: "xai-budget-exhausted" });
+  append("meter_start", { meterId: "d2" });
+  await assert.rejects(monthlyPoolSpend(home, pool), { code: "UNPRICED_TURN" });
+  await reconcilePoolSpend({ pool, usd: 0 }, home);
+  append("meter_interrupted", { meterId: "d2", costUsd: 6 });
+  await assert.rejects(monthlyPoolSpend(home, pool), { code: "UNPRICED_TURN" });
+});
+
+test("reconciliation preserves partial charges through archive and ledger pruning, scopes later unknowns and UTC months", async () => {
+  const { home, dir } = fixture(10);
+  const now = Date.parse("2026-12-12T12:00:00Z");
+  const file = join(dir, "rn-x.jsonl");
+  const archive = join(home, "runner", "agents-archive");
+  mkdirSync(archive);
+  const events = [{ type: "created", provider: "opencode", model },
+    { type: "meter_start", meterId: "a" }, { type: "meter_interrupted", meterId: "a", costUsd: 1 }];
+  writeFileSync(file, events.map(e => JSON.stringify({ ...e, ts: now }) + "\n").join(""));
+  const results = await Promise.allSettled([1, 2].map(() => reconcilePoolSpend({ pool, usd: 0.5 }, home, now)));
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  renameSync(file, join(archive, "rn-x.jsonl"));
+  assert.equal(await monthlyPoolSpend(home, pool, now), 1.5);
+  const ledger = count => writeFileSync(join(home, "runner", "usage-ledger.jsonl"), JSON.stringify({
+    kind: "day", day: "2026-12-12", byPool: { [pool]: { costUsd: 1, unpricedTurns: count } },
+  }) + "\n");
+  ledger(1);
+  renameSync(join(archive, "rn-x.jsonl"), join(home, "pruned"));
+  assert.equal(await monthlyPoolSpend(home, pool, now), 1.5);
+  ledger(2);
+  await assert.rejects(monthlyPoolSpend(home, pool, now), { code: "UNPRICED_TURN" });
+  await reconcilePoolSpend({ pool, usd: 1.5 }, home, now);
+  assert.equal(await monthlyPoolSpend(home, pool, now), 3);
+  assert.equal(await monthlyPoolSpend(home, pool, Date.parse("2027-01-01")), 0);
+});
+
+test("budget fold relists on an archive move but refuses a genuinely missing file", async t => {
+  const { home, dir } = fixture(10);
+  const file = join(dir, "rn-moving.jsonl");
+  const archive = join(home, "runner", "agents-archive");
+  mkdirSync(archive);
+  const log = [{ type: "created", provider: "opencode", model }, { type: "turn_done", costUsd: 2 }]
+    .map(e => JSON.stringify({ ...e, ts: Date.now() }) + "\n").join("");
+  writeFileSync(file, log);
+  const stat = fsPromises.stat;
+  const mock = t.mock.method(fsPromises, "stat", async path => {
+    if (path === file) renameSync(file, join(archive, "rn-moving.jsonl"));
+    if (path === join(dir, "rn-lost.jsonl")) renameSync(path, join(home, "lost"));
+    return stat(path);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  assert.equal(await monthlyPoolSpend(home, pool), 2);
+  writeFileSync(join(dir, "rn-lost.jsonl"), log);
+  await assert.rejects(checkPoolBudget(pool, home), { reason: "xai-usage-unavailable" });
+});
+
+test("direct guest runs reserve before dispatch and record actual, estimated or unknown spend", async () => {
+  const { home } = fixture(10);
+  const providers = { opencode: { cli: "fake", models: [{ id: model, family: "grok", status: "trial" }],
+    oneShotGuest: { kind: "cli", args: ["{model}"], parserKind: "claude-json" },
+    oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "test/fixture" },
+  } };
+  const run = async result => {
+    const started = Promise.withResolvers();
+    const response = runGuestSeat({ provider: "opencode", model }, {
+      prompt: "hello", baseHome: home, capOpts: { providers, useDiskCaps: false },
+      spawnImpl() {
+        const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(),
+          stdin: { end() { started.resolve(child); } } });
+        return child;
+      },
+    });
+    const child = await Promise.race([started.promise, response.then(r => { throw new Error(r.error); })]);
+    await assert.rejects(checkPoolBudget(pool, home), { reason: "xai-spend-unknown" });
+    child.stdout.emit("data", Buffer.from(JSON.stringify(result)));
+    child.emit("exit", result ? 0 : 1);
+    return response;
+  };
+  assert.equal((await run({ result: "hello", total_cost_usd: 1 })).usageRecorded, true);
+  assert.equal(await monthlyPoolSpend(home, pool), 1);
+  await run({ result: "estimated", usage: { input_tokens: 100000, output_tokens: 100000 } });
+  assert.equal(await monthlyPoolSpend(home, pool), 1.8);
+  assert.equal((await run(null)).ok, false);
+  await assert.rejects(checkPoolBudget(pool, home), { reason: "xai-spend-unknown" });
+  await reconcilePoolSpend({ pool, usd: 0.2 }, home);
+  assert.equal(await monthlyPoolSpend(home, pool), 2);
+  await run({ result: "no charges reported" });
+  await assert.rejects(checkPoolBudget(pool, home), { reason: "xai-spend-unknown" });
+});
+
+test("council and conference callers charge each guest once, including a failed answer with a price", async () => {
+  const { home } = fixture(10);
+  const seat = { provider: "opencode", model };
+  const providers = { opencode: { cli: "fake", models: [{ id: model, family: "grok", status: "trial" }],
+    oneShotGuest: { kind: "cli", args: ["{model}"], parserKind: "claude-json" },
+    oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "test/fixture" },
+  } };
+  let calls = 0;
+  function spawnImpl() {
+    const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(),
+      stdin: { end() {
+        child.stdout.emit("data", Buffer.from(JSON.stringify({ result: "hello", total_cost_usd: 0.5, is_error: ++calls === 2 })));
+        child.emit("exit", 0);
+      } } });
+    return child;
+  }
+  const opts = { baseHome: home, capOpts: { providers, useDiskCaps: false } };
+  const service = createCouncilAsk({ ...opts, spawnImpl });
+  const result = await service.ask({ agentId: "rn-bot", guest: seat, packet: "hello" }, {
+    agents: [{ id: "rn-bot", status: "idle", labels: { role: "brainstorm", team: "alpha", lane: "alpha" } }],
+    teams: [{ id: "alpha", name: "Alpha", paths: [], lanes: [{ id: "alpha", name: "Alpha Hub", hub: true }] }],
+  });
+  assert.equal(result.body.ok, true, result.body.error);
+  assert.equal(await monthlyPoolSpend(home, pool), 0.5);
+  const conference = createConferenceRoom({ ...opts, runGuest: args => runGuestSeat(args.seat, { ...args, spawnImpl }) });
+  const room = await conference.create({ squad: "alpha", lineup: [seat, seat] });
+  const { round } = await conference.round(room.id, { message: "test" });
+  assert.deepEqual(round.replies.map(r => r.status), ["error", "ok"]);
+  assert.equal(await monthlyPoolSpend(home, pool), 1.5);
 });

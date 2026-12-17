@@ -18,6 +18,10 @@ export function budgetPool(provider, model) {
 // load the usage fold in the runner, and no admission caches a budget decision.
 export async function checkPoolBudget(pool, home = vibesquadHome(), model) {
   if (!ROUTE_POOLS[pool]?.budgetRequired) return "";
+  return (await poolAllowance(pool, home, model)).warning;
+}
+
+export async function poolAllowance(pool, home = vibesquadHome(), model, session) {
   const refuse = (reason, advice = "Check usage and the monthly limit (vs provider budget set " + pool + " <usd>).") => {
     throw Object.assign(new Error(reason + " for " + pool + ". " + advice),
       { status: 403, code: "PROVIDER_BUDGET_REFUSED", reason, spawnRefused: true });
@@ -28,15 +32,19 @@ export async function checkPoolBudget(pool, home = vibesquadHome(), model) {
   const { value } = readJsonFileWithBom(file, { fallback: null, rewriteBom: false });
   const limit = value?.providers?.budgets?.[pool]?.usdMonth;
   if (!Number.isFinite(limit) || limit <= 0 || limit > MAX_MONTHLY_USD) return refuse("xai-no-budget");
-  let spent;
+  let spent, baseline;
   try {
-    const { monthlyPoolSpend } = await import("./providers-catalog.mjs");
-    spent = await monthlyPoolSpend(home, pool);
+    const { poolSpendSnapshot } = await import("./providers-catalog.mjs");
+    ({ spent, baseline } = await poolSpendSnapshot(home, pool, Date.now(), session));
   } catch (err) {
-    return refuse(err?.code === "UNPRICED_TURN" ? "xai-spend-unknown" : "xai-usage-unavailable");
+    if (err?.code === "UNPRICED_TURN")
+      return refuse("xai-spend-unknown", "Wait for active turns to finish. Owner: verify this UTC month's charges (recorded USD " +
+        err.spent + "), then run vs provider reconcile " + pool + " <additional-usd> for missing spend only.");
+    return refuse("xai-usage-unavailable", "Check the runner usage logs and retry.");
   }
   // Allow for floating point error when adding fractional-dollar turns.
   const ratio = spent / limit + 1e-12;
   if (ratio >= 1) return refuse("xai-budget-exhausted");
-  return ratio >= 0.8 ? "budget-warning=" + Math.floor(ratio * 100) + "% spentUsd=" + spent + " usdMonth=" + limit : "";
+  const warning = ratio >= 0.8 ? "budget-warning=" + Math.floor(ratio * 100) + "% spentUsd=" + spent + " usdMonth=" + limit : "";
+  return { warning, remaining: limit - spent, baseline };
 }

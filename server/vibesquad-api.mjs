@@ -22,7 +22,7 @@ import { abortRestartRequest, createRestartRequest, formatRequestStatus, readRes
 import { isHubLane } from "./lane-pure.mjs";
 import { handleTerminalsApi, isTerminalsPath } from "./terminals-api.mjs";
 import { handleGitApi, isGitPath } from "./git-api.mjs";
-import { handleProvidersApi } from "./providers-catalog.mjs";
+import { handleProvidersApi, reconcilePoolSpend } from "./providers-catalog.mjs";
 import { assertLegacyProfilesWritable, handleRolesApi, saveProviderBudget, saveProviderChain } from "./roles-api.mjs";
 import { peekStale, readBuildStamp, refreshStale } from "./stale-runtime.mjs";
 import { execFile } from "node:child_process";
@@ -2275,6 +2275,18 @@ function checkReviewCoverage(actor, rootDir) {
   return warnings;
 }
 
+async function handleProviderReconciliation(req, res, caller, rootDir) {
+  if (caller.kind !== "owner") return sendJson(res, 403, { error: "only the owner may reconcile spend" });
+  if (req.method !== "POST") return sendJson(res, 405, { error: "use POST" });
+  try {
+    const result = await reconcilePoolSpend(await readCleanBody(req));
+    auditProviderSwitch({ who: "owner" }, rootDir, "providers.reconcile", null, result);
+    return sendFor(req, res, 200, result);
+  } catch (e) {
+    return sendCaughtError(req, res, e, "providers.reconcile", { rootDir });
+  }
+}
+
 async function handleProviderSetting(req, res, caller, rootDir, save) {
   const budget = save === saveProviderBudget;
   const metric = budget ? "providers.budget" : "providers.chain";
@@ -3574,6 +3586,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res, owner);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);
+    if (path === "/__vibesquad/providers/reconcile") return handleProviderReconciliation(req, res, caller, rootDir);
     if (path === "/__vibesquad/providers/budget") return handleProviderSetting(req, res, caller, rootDir, saveProviderBudget);
     if (path === "/__vibesquad/providers/chain") return handleProviderSetting(req, res, caller, rootDir, saveProviderChain);
     if (path === "/__vibesquad/providers/disabled") return handleProvidersDisabled(req, res, caller, rootDir);
