@@ -197,6 +197,38 @@ test("spawn and successor role routes honor Claude first, caps, and explicit ove
   assert.equal(roleSpawnConfig("lead", { profilesPath, override: { provider: "codex" } }).spawnCfg.provider, "codex");
 });
 
+test("manual picks beat a saved order until 99%, automatic picks still spill at 95%", async () => {
+  seed({ profiles: [] });
+  assert.equal((await post(both)).status, 200);
+  const provider = "codex", model = "gpt-6.3-astra";
+  const pinned = (usedPct, override) => roleSpawnConfig("lead", {
+    profilesPath, usageList: [{ id: provider, usedPct }], override,
+  }).spawnCfg;
+  for (const pct of [95, 96, 98.9]) {
+    assert.equal(pinned(pct).provider, "claude");
+    assert.equal(pinned(pct, { provider }).provider, provider);
+    for (const override of [{ model }, { provider, model }]) {
+      const hit = pinned(pct, override);
+      assert.deepEqual([hit.provider, hit.model], [provider, model]);
+    }
+  }
+  for (const pct of [99, 100]) assert.equal(pinned(pct, { provider, model }).provider, "claude");
+  const usageList = [{ id: "claude", usedPct: 96 }];
+  assert.equal(roleSpawnConfig("lead", { profilesPath, usageList }).spawnCfg.provider, "antigravity-cli");
+  // A capped pick returns to the normal walk, including the first pool's 95% cap.
+  const retry = roleSpawnConfig("lead", {
+    profilesPath, usageList: [...usageList, { id: provider, usedPct: 99 }], override: { provider, model },
+  });
+  assert.equal(retry.spawnCfg.provider, "antigravity-cli");
+  const mode = value => post({ target: "provider", id: provider, mode: value }, "owner", "modes");
+  assert.equal((await mode("manual-only")).status, 200);
+  assert.equal(pinned(96, { provider, model }).model, model);
+  assert.equal((await mode("off")).status, 200);
+  assert.throws(() => pinned(96, { provider, model }), /off|disabled/i);
+  seed({ profiles: [], providers: { disabled: [provider], modes: {} } });
+  assert.throws(() => pinned(96, { provider }), /off|disabled/i);
+});
+
 test("a custom Review chain still enforces Tier A and writer lineage", async () => {
   seed({ profiles: [] });
   assert.equal((await post({ roles: ["review"], providers: order })).status, 200);
