@@ -82,7 +82,7 @@ test("Grok routes share lineage but pool caps and usage stay independent", () =>
     assert.ok(!capKin(capped).includes(other));
     const opts = { cappedProviders: [capped], ignoreDiskCaps: true };
     assert.equal(isProviderOverQuota(capped, [], undefined, opts).overQuota, true);
-    assert.equal(isProviderOverQuota(other, [], undefined, opts).overQuota, false);
+    assert.equal(isProviderOverQuota(other, [{ id: other, usedPct: 10, checkedAt: Date.now() }], undefined, opts).overQuota, false);
     const usage = [{ id: capped, usedPct: 100 }];
     assert.equal(isProviderOverQuota(capped, usage).overQuota, true);
     assert.equal(isProviderOverQuota(other, usage).hasRow, false);

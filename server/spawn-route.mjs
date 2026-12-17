@@ -152,7 +152,9 @@ export function quotaSnapshot(usageList, extra = [], opts = {}) {
   for (const pool of poolIds(extra)) {
     const q = poolQuota(pool, usageList, options);
     quota[pool] = q;
-    if (q.overQuota) caps.push(pool);
+    // Unknown limits exclude automatic rungs. A manual-only trial has no rung
+    // and must remain pinnable even for consumers of the caps-only API.
+    if (q.overQuota && !(q.status === "unknown" && !automatic.has(pool))) caps.push(pool);
     else if (!disabled.has(pool) && automatic.has(pool) && !isInterruptibleWork(opts)) {
       if (q.softOverQuota) softCaps[pool] = q.softReason;
       if (!Number.isFinite(q.usedPct)) unknown.push(pool);

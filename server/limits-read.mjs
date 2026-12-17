@@ -6,10 +6,10 @@
 // (provider-failover.mjs isProviderOverQuota, QUOTA_FAILOVER_THRESHOLD) judges, dropping stale and rolled-over readings.
 import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { CODEX_USAGE_STATE_FILE, GO_USAGE_STATE_FILE } from "../runner/usage-state-files.mjs";
+import { CODEX_USAGE_STATE_FILE, GO_USAGE_STATE_FILE, GROK_USAGE_STATE_FILE, GROK_USAGE_MAX_AGE_MS, grokUsageState } from "../runner/usage-state-files.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
-import { poolOfKey } from "./provider-registry.mjs";
+import { GROK_SUB_POOL, poolOfKey } from "./provider-registry.mjs";
 
 const BURN_LOOKBACK_MS = 2 * 3600_000;
 export const RECENT_BURN_MINUTES = 90;
@@ -72,6 +72,13 @@ export function readLimits(home, { now = Date.now(), includeExpired = false } = 
     }
     const sidecarMs = tsMs(checked[`${last.provider}|${last.window}`]);
     const checkedMs = sidecarMs === null ? last.atMs : Math.max(sidecarMs, last.atMs);
+    // The poll outcome invalidates a prior success immediately, even when a failed
+    // check produced no new numeric sample. Match the dedupe sidecar on success.
+    if (last.provider === GROK_SUB_POOL) {
+      const state = readGrokUsageState(dir, { now, includeExpired });
+      if (state.status !== "ok" || state.window !== last.window || state.usedPct !== last.used ||
+          tsMs(state.checkedAt) !== checkedMs || resetToMs(state.resetsAt) !== last.resetMs) continue;
+    }
     const cutoff = now - RECENT_BURN_MINUTES * 60_000;
     const firstRecent = pts.find((p, i) => i >= start && p.atMs >= cutoff);
     // The sidecar confirms unchanged usage on polls deduped out of limits.jsonl.
@@ -136,15 +143,19 @@ export function usageFromLimits(rows, { now = Date.now(), maxAgeMs = QUOTA_READI
     const seenMs = Math.max(tsMs(r.checkedAt) ?? -Infinity, tsMs(r.at) ?? -Infinity);
     const resetMs = resetToMs(r.resetsAt);
     if (resetMs !== null && resetMs <= now) continue;
+    if (provider === GROK_SUB_POOL && (seenMs > now || now - seenMs > GROK_USAGE_MAX_AGE_MS)) continue;
     const windowMs = QUOTA_WINDOW_MS[String(r.window ?? "")] ?? 0;
     const heldToReset = resetMs !== null && windowMs > QUOTA_READING_MAX_AGE_MS && resetMs - now <= windowMs;
     if (!Number.isFinite(seenMs) || now - seenMs > (heldToReset ? Math.max(maxAgeMs, windowMs) : maxAgeMs)) continue;
-    getOrSet(byProvider, provider, () => []).push({ window: String(r.window ?? ""), usedPct: used, resetsAt: resetMs === null ? null : new Date(resetMs).toISOString() });
+    getOrSet(byProvider, provider, () => []).push({
+      window: String(r.window ?? ""), usedPct: used, resetsAt: resetMs === null ? null : new Date(resetMs).toISOString(),
+      ...(provider === GROK_SUB_POOL && { checkedAt: new Date(seenMs).toISOString() }),
+    });
   }
   return [...byProvider].map(([id, windows]) => ({ id, source: "limits.jsonl", windows }));
 }
 
-// readLimits re-parses the whole append-only file: cache its rows on the two files' mtime+size (spawns call this a few times each).
+// readLimits re-parses the whole append-only file: cache its rows on the data and sidecar files' mtime+size (spawns call this a few times each).
 let rowsCache = null; // { key, rows }
 const fileSig = (f) => {
   try {
@@ -167,7 +178,8 @@ export function liveQuotaUsage({ home, now = Date.now(), maxAgeMs = QUOTA_READIN
     if (read) rows = read(home);
     else {
       const dir = home || vibesquadHome();
-      const key = `${dir}|${fileSig(join(dir, "runner", "limits.jsonl"))}|${fileSig(join(dir, "runner", "limits-checked.json"))}`;
+      const files = ["limits.jsonl", "limits-checked.json", GROK_USAGE_STATE_FILE];
+      const key = [dir, ...files.map(file => fileSig(join(dir, "runner", file)))].join("|");
       if (rowsCache?.key !== key) rowsCache = { key, rows: readLimits(dir, { includeExpired: true }) };
       rows = rowsCache.rows;
     }
@@ -203,6 +215,23 @@ export function readCredits(home) {
     });
   }
   return out.sort((a, b) => a.provider.localeCompare(b.provider));
+}
+
+/** A failed check supersedes any previous Grok percentage. Cached rows are aged again by usageFromLimits. */
+export function readGrokUsageState(home, { now = Date.now(), includeExpired = false } = {}) {
+  const dir = home || vibesquadHome();
+  const unknown = { status: "unknown", checkedAt: null };
+  if (isForbiddenRealHome(dir)) return unknown;
+  try {
+    const doc = JSON.parse(readFileSync(join(dir, "runner", GROK_USAGE_STATE_FILE), "utf8"));
+    if (doc.provider !== GROK_SUB_POOL) return unknown;
+    const state = grokUsageState(doc);
+    const age = now - Date.parse(state.checkedAt);
+    if (!includeExpired && (age < 0 || age > GROK_USAGE_MAX_AGE_MS || (state.resetsAt && Date.parse(state.resetsAt) <= now))) {
+      return { status: "unknown", reason: "stale", checkedAt: state.checkedAt };
+    }
+    return state;
+  } catch { return unknown; }
 }
 
 /**

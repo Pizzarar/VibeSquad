@@ -1,3 +1,4 @@
+import { GROK_USAGE_MAX_AGE_MS } from "../runner/usage-state-files.mjs";
 import { rankSpill, spillRefusal } from "./headroom-spill.mjs";
 import { automaticCoordinator, COORDINATOR_PROFILES, coordinatorProfileAlias, defaultClaudeCoordinatorProfile, inheritedCoordinatorProfile, COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
@@ -833,6 +834,22 @@ export function quotaWindowCaps(usageProviders = []) {
   return out;
 }
 
+// A shared lineage is not proof of available Grok Build usage. Check the subscription
+// itself, and age any snapshot retained by a caller since liveQuotaUsage read it.
+function grokUsageKnown(entry, now, hard) {
+  if ((entry?.id ?? entry?.provider) !== GROK_SUB_POOL || !["", "ok"].includes(usageEntryStatus(entry))) return false;
+  return [entry, ...usageEntryWindows(entry)].some(w => {
+    if (!Number.isFinite(w?.usedPct) || w.usedPct < 0) return false;
+    if (w.resetsAt != null && !(Date.parse(w.resetsAt) > now)) return false;
+    const checked = w.checkedAt ?? w.at ?? entry.checkedAt ?? entry.at;
+    // A bare hard cap supplied by a caller still binds. An untimed percentage
+    // below it cannot establish headroom for automatic routing.
+    if (checked == null) return w.usedPct >= hard;
+    const age = now - (typeof checked === "number" ? checked : Date.parse(checked));
+    return age >= 0 && age <= GROK_USAGE_MAX_AGE_MS;
+  });
+}
+
 /**
  * Quota verdict for one family: { overQuota, reason, usedPct } (hard line) + { softOverQuota, softThreshold, softReason }
  * (the soft line; never set for interruptible work, opts.stakes/kind/role) + hasRow: false when no usage row or cap
@@ -870,11 +887,18 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
     }
   }
 
+  const limitThreshold = quotaHardLine(targetFamily, threshold, opts);
+  // Manual caps and provider faults bind both automatic routes and explicit pins.
+  if (targetFamily === GROK_SUB_POOL && !["unavailable", "error", "exhausted"].includes(usageEntryStatus(entry))
+      && !matching.some(item => grokUsageKnown(item, opts.now ?? Date.now(), limitThreshold))) {
+    return { status: "unknown", overQuota: !opts.explicitPick, autoCapOnly: true, reason: opts.explicitPick ? null : "grok-sub usage unknown",
+      usedPct: null, softOverQuota: false, softThreshold: null, softReason: null, hasRow: false };
+  }
+
   if (!entry) {
     return { overQuota: false, reason: null, usedPct: null, softOverQuota: false, softThreshold: null, softReason: null, hasRow: false };
   }
 
-  const limitThreshold = quotaHardLine(targetFamily, threshold, opts);
   const softLimit = resolveSoftQuotaThreshold(targetFamily, opts);
   const status = usageEntryStatus(entry);
   const windows = matching.length === 1 ? usageEntryWindows(entry) : matching.flatMap(item => [item, ...usageEntryWindows(item)]);
