@@ -1,0 +1,215 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import test from "node:test";
+import { markDocRead } from "../server/doc-reads.mjs";
+import { authorizeProposalBuild, revokeProposalBuild, upsertProposal } from "../server/proposals.mjs";
+import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+
+const home = process.env.VIBESQUAD_HOME;
+const owner = { kind: "owner", id: "owner" };
+const promise = { kind: "explore", curiosity: "Which layout?", experiment: "Compare two", spendingLimit: { maxUnits: 1 } };
+const devices = ["owner", "bug-tester"].map(role => ({
+  id: role, role, allowedTeams: ["alpha"], tokenHash: createHash("sha256").update(`fixture-device-${role}`).digest("hex"),
+}));
+const deviceBytes = "\uFEFF" + JSON.stringify({ devices });
+writeFileSync(join(home, "devices.json"), deviceBytes);
+const paired = { "x-vs-device-token": "fixture-device-owner" };
+const tester = { "x-vs-device-token": "fixture-device-bug-tester" };
+const agent = id => ({ "x-vs-agent-id": id, "x-vs-agent-token": "good" });
+const lead = { team: "alpha", lane: "ui", role: "lead" };
+const agents = {
+  lead, buddy: { ...lead, role: "brainstorm" }, worker: { ...lead, role: "worker" },
+  tester: { ...lead, role: "tester" }, hub: { ...lead, lane: "desk", overlord: true },
+  other: { ...lead, team: "beta" }, alias: { ...lead, lane: "design" }, removed: { ...lead, lane: "old" },
+};
+
+function fixture() {
+  const root = mkdtempSync(join(home, "find-"));
+  const ui = join(root, "ui-project");
+  const beta = join(root, "beta-project");
+  for (const path of [ui, beta]) mkdirSync(path);
+  const teams = [
+    { id: "beta", name: "Beta", paths: [beta], lanes: [{ id: "ui" }, { id: "other" }] },
+    { id: "alpha", name: "Studio", paths: [root], lanes: [
+      { id: "desk", hub: true, aliases: ["ui"] }, { id: "ui", aliases: ["design"], paths: [ui] },
+      { id: "empty" }, { id: "old", state: "removed" },
+    ] },
+  ];
+  process.env.VIBESQUAD_TEAMS_FILE = join(root, "teams.json");
+  const saveTeams = () => writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, "\uFEFF" + JSON.stringify({ teams }));
+  saveTeams();
+  const api = createVibesquadMiddleware(root, {
+    verifyAgent: async ({ id, token }) => token === "good" && agents[id] ? { id, ...agents[id] } : null,
+  });
+  // Exercise the middleware, including auth, without opening a listener.
+  async function request(query, status = 200, headers = paired, method = "GET") {
+    const req = {
+      url: "/__vibesquad/proposals/find?" + query, method, headers: { host: "localhost", ...headers },
+      socket: { localAddress: "127.0.0.1" },
+    };
+    const res = { setHeader() {}, end(body) { this.body = JSON.parse(body); } };
+    await api(req, res, () => assert.fail("route fell through"));
+    assert.equal(res.statusCode, status, `${method} ${query} ${JSON.stringify(res.body).slice(0, 200)}`);
+    if (status === 200) assert.equal(res.body.ok, true);
+    else {
+      assert.equal(res.body.items, undefined);
+      assert.equal(res.body.proposal, undefined);
+    }
+    return res.body;
+  }
+  function seed(lane, id, patch = {}, team = "alpha") {
+    const baseDir = team === "beta" ? beta : lane === "ui" ? ui : root;
+    return upsertProposal(team, lane, { id, title: id, status: "open", promise, ...patch }, owner, root, baseDir);
+  }
+  return { root, ui, teams, saveTeams, seed, request };
+}
+
+const pending = "teamId=alpha&pending=1";
+const find = id => "teamId=alpha&proposalId=" + id;
+
+test("owner finds hub and feature proposals only in the exact Squad and checkout", async () => {
+  const { request, seed } = fixture();
+  const hub = seed("desk", "hub-prop").proposal;
+  const feature = seed("ui", "prop-abcdef12").proposal;
+  seed("old", "hub-prop");
+  seed("ui", feature.id, { title: "Other Squad" }, "beta");
+  seed("other", "elsewhere", {}, "beta");
+  for (const [laneId, proposal] of [["desk", hub], ["ui", feature]]) {
+    assert.deepEqual(await request(find(proposal.id)), { ok: true, laneId, proposal, authorizationState: "none" });
+  }
+  assert.equal((await request("teamId=beta&proposalId=" + feature.id)).proposal.title, "Other Squad");
+  await request(find("elsewhere"), 404);
+  for (const teamId of ["Studio", "ALPHA", "missing"]) await request(`teamId=${teamId}&pending=1`, 404);
+});
+
+test("verified agents stay on their exact lane, including the hub lead, and testers cannot borrow agent access", async () => {
+  const { request, seed } = fixture();
+  seed("desk", "hub-prop");
+  seed("ui", "mine");
+  for (const id of ["lead", "buddy"]) {
+    assert.equal((await request(find("mine"), 200, agent(id))).laneId, "ui");
+    assert.deepEqual((await request(pending, 200, agent(id))).items.map(i => i.proposal.id), ["mine"]);
+    await request(find("hub-prop"), 404, agent(id));
+    await request("teamId=beta&pending=1", 403, agent(id));
+    await request("teamId=ALPHA&pending=1", 403, agent(id));
+    await request(pending + "&lane=desk", 400, agent(id));
+  }
+  await request(find("mine"), 404, agent("hub"));
+  assert.deepEqual((await request(pending, 200, agent("hub"))).items.map(i => i.laneId), ["desk"]);
+  for (const headers of [{}, tester, { ...tester, ...agent("lead") }, ...["worker", "tester", "other", "alias", "removed", "unknown"].map(agent)]) {
+    await request(find("mine"), 403, headers);
+    await request(pending, 403, headers);
+  }
+});
+
+test("GET requires one exact teamId and a single unambiguous selector", async () => {
+  const { request } = fixture();
+  for (const query of [
+    "", "teamId=alpha", "pending=1", "team=alpha&pending=1", "teamId=&pending=1", "teamId=../x&pending=1",
+    find(""), find("@x"), find("bad%20id"), find("a".repeat(65)), "teamId=alpha&pending=0", "teamId=alpha&pending=true",
+    pending + "&proposalId=x", pending + "&pending=1", pending + "&teamId=beta", find("x") + "&proposalId=y",
+    ...["lane", "laneId", "team", "baseDir", "id", "all"].map(key => pending + "&" + key + "=x"),
+  ]) await request(query, 400);
+  for (const method of ["HEAD", "POST", "PUT", "DELETE"]) await request(pending, 405, paired, method);
+  assert.deepEqual(await request(pending), { ok: true, items: [] });
+});
+
+test("pending includes only open promises with none, stale or revoked authorization", async () => {
+  const { request, seed, root, ui } = fixture();
+  seed("desk", "fresh");
+  seed("desk", "no-terms", { promise: undefined });
+  for (const status of ["draft", "accepted", "rejected", "superseded"]) seed("desk", status, { status });
+  for (const id of ["authorized", "stale", "revoked"]) {
+    seed("ui", id);
+    const input = { proposalId: id, revision: 1 };
+    authorizeProposalBuild("alpha", "ui", input, owner, root, ui);
+    if (id === "revoked") revokeProposalBuild("alpha", "ui", input, owner, root, ui);
+    if (id === "stale") seed("ui", id, { title: "Edited" });
+    assert.equal((await request(find(id))).authorizationState, id);
+  }
+  assert.equal((await request(find("rejected"))).proposal.status, "rejected");
+  const { items } = await request(pending);
+  assert.deepEqual(items.map(i => [i.laneId, i.proposal.id, i.authorizationState]), [
+    ["desk", "fresh", "none"], ["ui", "stale", "stale"], ["ui", "revoked", "revoked"],
+  ]);
+});
+
+test("duplicates conflict before filtering and only across visible lanes", async () => {
+  const { request, seed } = fixture();
+  seed("desk", "same");
+  seed("desk", "unique");
+  seed("ui", "same", { status: "rejected" });
+  for (const query of [pending, find("same"), find("unique")]) {
+    assert.equal((await request(query, 409)).code, "PROPOSAL_AMBIGUOUS");
+  }
+  assert.equal((await request(find("same"), 200, agent("lead"))).laneId, "ui");
+  assert.deepEqual((await request(pending, 200, agent("lead"))).items, []);
+});
+
+test("unreadable and invalid later documents block every owner result without exposing other lanes to agents", async () => {
+  const { request, seed, root } = fixture();
+  seed("desk", "first");
+  const dir = join(root, "docs", "lanes", "empty");
+  mkdirSync(dir, { recursive: true });
+  const file = join(dir, "PROPOSALS.json");
+  for (const bytes of ["{", '{"schemaVersion":1,"laneId":"wrong","proposals":[]}']) {
+    writeFileSync(file, bytes);
+    for (const query of [pending, find("first"), find("absent")]) {
+      assert.equal((await request(query, 409)).code, "PROPOSALS_UNREADABLE");
+    }
+    assert.equal(readFileSync(file, "utf8"), bytes);
+    await request(find("first"), 200, agent("hub"));
+  }
+});
+
+test("a non-file proposal artifact fails closed for both selectors", async () => {
+  const { request, seed, root } = fixture();
+  seed("desk", "first");
+  mkdirSync(join(root, "docs", "lanes", "empty", "PROPOSALS.json"), { recursive: true });
+  for (const query of [pending, find("first")]) {
+    assert.equal((await request(query, 409)).code, "PROPOSALS_UNREADABLE");
+  }
+});
+
+test("missing configured checkouts cannot fall back to the team or server root", async () => {
+  const { request, seed, teams, saveTeams, root } = fixture();
+  seed("desk", "first");
+  teams[1].lanes[1].paths = [join(root, "missing-ui")];
+  saveTeams();
+  await request(find("first"), 409);
+  await request(pending, 409, agent("lead"));
+  await request(find("first"), 200, agent("hub"));
+  teams[1].lanes[1].paths = [];
+  teams[1].paths = [join(root, "missing")];
+  saveTeams();
+  await request(find("first"), 409);
+  await request(pending, 409);
+});
+
+test("lookup and pending leave auth, registry, artifacts and document watermarks untouched", async () => {
+  const { request, seed, root } = fixture();
+  const { doc } = seed("desk", "first");
+  markDocRead("alpha", "desk", "proposals", doc);
+  seed("desk", "next");
+  seed("ui", "feature");
+  const file = join(root, "docs", "lanes", "desk", "PROPOSALS.json");
+  writeFileSync(file, "\uFEFF" + readFileSync(file, "utf8"));
+  function snapshot() {
+    return readdirSync(home, { recursive: true }).sort().map(name => {
+      const path = join(home, name);
+      const stat = statSync(path);
+      return [name, stat.mtimeMs, stat.isFile() && readFileSync(path, "utf8")];
+    });
+  }
+  const before = snapshot();
+  await request(find("first"));
+  await request(pending);
+  await request(pending, 200, agent("buddy"));
+  await request(find("missing"), 404);
+  assert.deepEqual(snapshot(), before);
+  assert.equal(readFileSync(join(home, "devices.json"), "utf8"), deviceBytes);
+  assert.throws(() => statSync(join(home, "local-token")), { code: "ENOENT" });
+});
