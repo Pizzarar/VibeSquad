@@ -111,6 +111,32 @@ test("presentation defaults only accept affirmative, unambiguous All and Authori
   ]), "all");
 });
 
+for (const rule of ["Show all proposals, do not use compact", "Do not use compact, show all proposals"]) {
+  test(`presentation defaults honor the affirmative preference in "${rule}"`, () => {
+    const lesson = { category: "presentation", title: "Proposal view", rule };
+    assert.equal(parsePresentationDefaults([lesson]), "all");
+  });
+}
+
+test("presentation defaults skip comma-separated lists of negated preferences", () => {
+  const presentation = (rule) => ({ category: "presentation", title: "Proposal view", rule });
+  for (const rule of ["Avoid compact, comparisons and dissent", "Avoid compact, assumptions, and use of comparisons"]) {
+    const negativeList = presentation(rule);
+    assert.equal(parsePresentationDefaults([negativeList]), "compact", rule);
+    assert.equal(parsePresentationDefaults([negativeList, presentation("Use the Authorized view")]), "authorized", rule);
+  }
+});
+
+test("presentation defaults retain Authorized beside a negated list in either order", () => {
+  for (const rule of [
+    "Use the Authorized view, avoid compact, comparisons and dissent",
+    "Avoid compact, comparisons and dissent, use the Authorized view",
+  ]) {
+    const lesson = { category: "presentation", title: "Proposal view", rule };
+    assert.equal(parsePresentationDefaults([lesson]), "authorized", rule);
+  }
+});
+
 test("diff summaries format server line hunks, first reads, and proposal changes", () => {
   const brief = diffSinceRead("brief", "same\nnew", { snapshot: "same\nold" });
   assert.deepEqual(formatDiffHunks(brief.diff), ["  same", "- old", "+ new"]);
