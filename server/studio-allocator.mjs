@@ -83,10 +83,12 @@ function authorization(w, opts, cfg) {
 
 // Direction lives only in the team registry. A caller-supplied kind is never
 // proof of an authorized experiment, nor can spawn labels mark maintenance.
-function projectPolicy(cfg, project) {
+function projectPolicy(cfg, project, pending) {
   const team = cfg.teams?.find(t => same(t.id, project));
   const { autonomy, hold, priority } = directionOf(team);
-  return { team, autonomy, paused: autonomy != null && (hold != null || priority === "park" || team.posture === "park") };
+  // Slots reconcile before this transaction mirrors the new posture to teams.json.
+  const posture = pending?.fresh && pending.mirror ? pending.posture : team?.posture;
+  return { team, autonomy, paused: hold != null || priority === "park" || posture === "park" };
 }
 
 function autonomyRefusal({ team, autonomy }, w, auth) {
@@ -153,7 +155,7 @@ function stop(state, w, ts, reason, opts, summary = "", evidenceRefs = []) {
 }
 
 function eligible(state, w, cfg, config, opts, { incumbent = false, readOnly = false } = {}) {
-  const policy = projectPolicy(cfg, w.project);
+  const policy = projectPolicy(cfg, w.project, state.pending[w.project.toLowerCase()]);
   const p = projectInfo(w.project, state, cfg);
   if (policy.paused || p.asleep || p.held || p.posture === "park") return { code: "PROJECT_PAUSED" };
   const auth = authorization(w, opts, cfg);
@@ -377,6 +379,7 @@ export function checkStudioSpawnGate(opts = {}) {
     if (!requiresPromise && ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
     const cfg = teams(opts);
     const policy = projectPolicy(cfg, opts.team || opts.callerTeam);
+    if (policy.paused) return refuse("PROJECT_PAUSED");
     const team = policy.autonomy ? opts.team || opts.callerTeam : opts.team;
     // Legacy lanes kick by lane alone. With direction set, bind a TASKS or
     // inbox item to its own work rather than a sibling's eligible slot.
@@ -399,7 +402,7 @@ export function checkStudioSpawnGate(opts = {}) {
     if (overBudget(state, config, team)) return refuse("SPEND_CAP");
     if (team && /^[\w-]+$/.test(team)) {
       const p = projectInfo(team, state, cfg);
-      if (policy.paused || p.held || p.asleep || p.posture === "park") return refuse("PROJECT_PAUSED");
+      if (p.held || p.asleep || p.posture === "park") return refuse("PROJECT_PAUSED");
     }
     if (policy.autonomy === "leave") return refuse("AUTONOMY_LEAVE");
     const governed = policy.autonomy != null && !readOnly;
