@@ -664,6 +664,18 @@ test("typed range preserves both endpoints and counts in gate, watch and recorde
   assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage, tip }).line, line);
 });
 
+test("legacy sentence punctuation is display-only and cannot truncate a range", () => {
+  assert.equal(parseVerdictLine("FAIL 0/1/0 abc1234. Tests passed.").verdict, "FAIL");
+  assert.equal(parseVerdictLine("FAIL 0/1/0 abc1234..def5678.").hash, "def5678");
+  assert.equal(parseVerdictLine("PASS 0/0/0 abc1234.."), null);
+  assert.equal(parseVerdictLine("PASS 0/0/0 abc1234...def5678"), null);
+  for (const suffix of [".", ". Tests passed."]) {
+    const lastMessage = "PASS 0/0/0 abc1234" + suffix;
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip: "abc1234" }).code, GATE_EXIT.noVerdict);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }), null);
+  }
+});
+
 test("unparseable, ambiguous or partial verdicts never yield a binding PASS", () => {
   const tip = "a".repeat(40);
   const pass = "PASS 0/0/0 aaaaaaa";

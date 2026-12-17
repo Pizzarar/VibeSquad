@@ -8,7 +8,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS } from "../server/provider-registry.mjs";
 import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
-import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
+import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
 import {
   DEFAULT_PACK_PROFILES,
   addInboxCards,
@@ -566,7 +566,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
     ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS,
     DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL,
     renderReviewRule, reviewerDutyText, CHEAP_REASONING_TEXT,
-    MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT,
+    MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE,
   };
   const evaluated = new Function(...Object.keys(bindings), jsSlice + "\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };")(...Object.values(bindings));
 

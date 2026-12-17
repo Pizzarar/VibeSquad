@@ -9,7 +9,9 @@ const BOLD = "(?:\\*\\*|__)?";
 export const VERDICT_PREFIX_SRC = `${BOLD}[ \\t]*(?:VERDICT[ \\t]*:[ \\t]*${BOLD}[ \\t]*)?`;
 // Consume the entire target. Never read the base of a malformed range as a reviewed tip.
 const SHA_SRC = "(?:[0-9a-f]{7,40}|[0-9a-f]{64})";
-const TARGET_SRC = "(?:" + SHA_SRC + "(?:\\.\\." + SHA_SRC + ")?|plan:[0-9a-f]{64})(?=$|\\s|\\*\\*|__)";
+// Historical scorecard entries end the verdict sentence with a period. Look
+// past it only at a sentence boundary. COMPLETE_LINE_RE still rejects suffixes.
+const TARGET_SRC = "(?:" + SHA_SRC + "(?:\\.\\." + SHA_SRC + ")?|plan:[0-9a-f]{64})(?=$|\\s|\\*\\*|__|\\.(?=\\s|$))";
 /** A single repo-relative path segment (idea-382): starts and ends with `[A-Za-z0-9]`, with `[A-Za-z0-9._-]` in between.
  * Rejects `.`/`..` segments, a leading `/`, a drive letter or scheme (`:` is not in the class), and a trailing `_`/`.`/`-`. */
 const PATH_SEG = "[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?";

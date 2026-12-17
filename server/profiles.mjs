@@ -1,6 +1,6 @@
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "./coordinator-profiles.mjs";
 import { createHash } from "node:crypto";
-import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, renderReviewRule, reviewerDutyText } from "./review-rule.mjs";
+import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, renderReviewRule, reviewerDutyText } from "./review-rule.mjs";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -143,9 +143,6 @@ const REVIEW_CONTEXT_BUDGET_NOTE =
 
 const CAUSE_GATE_NOTE =
   'Cause-vs-symptom gate: your verdict must answer "Does this fix the cause or hide the symptom?" Hiding the symptom (timeout or cap bump, retry loop, swallowed error, manual cleanup, flag flip) with no named follow-up that replaces it is a FAIL.';
-
-const VERDICT_LINE_NOTE =
-  "Start with exactly one plain verdict line. Use PASS or FAIL, numeric high/medium/low finding counts, then the exact target you reviewed. Code format `PASS 0/1/2 <tip>` or `FAIL 1/0/0 <base>..<tip>` with full commit SHAs. For plan reviews (including untracked files), use `PASS 0/0/0 plan:<sha256>` or FAIL with the 64 lowercase hex digits from sha256sum on the reviewed file. Put findings on separate lines below. No markdown, suffix, or path in the verdict.";
 
 // Reviewer bodies use the family and provider of the shipped profile.
 const NOTE_BODIES = {
