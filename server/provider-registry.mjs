@@ -93,6 +93,11 @@ const xaiRow = (model, status) => ({
   retireDate: null, bestRoles: [], listed: true, privacyUnverified: true, zdr: false,
   source: "OpenCode models, https://docs.grok.com/developers/models/" + model,
 });
+const grokSubRow = (model, status, details) => ({
+  id: GROK_SUB_PREFIX + model, routeId: model, family: "grok", status, pool: GROK_SUB_POOL, priceRef: "plan",
+  retireDate: null, bestRoles: [], listed: true, privacyUnverified: true, zdr: false,
+  source: "Grok Build ACP session/new, Cursor login is_zdr=false (2026-12-17, rn-79d73287881c)", ...details,
+});
 const GO_PRIVATE = { training: false, zdr: true };
 const GO_CONTRIBUTOR = { training: true, zdr: false };
 const DRIFT_SEED = "drift-seed 12-12"; // live `agy models` / `opencode models` ids with no row, seeded as watch rows (pool/priceRef unknown, left unset)
@@ -270,7 +275,7 @@ export const MODEL_FAMILIES = deepFreeze({
   grok: {
     label: "Grok",
     match: /(?:^|\/)grok/,
-    routes: [OPENCODE_XAI_POOL],
+    routes: [OPENCODE_XAI_POOL, GROK_SUB_POOL],
     lines: ["4.20", "4.3", "4.5", "4.6", "4.7"],
     weakest: "4.20",
     reviewLines: [], // No same-family grants. Review requires an active row.
@@ -694,7 +699,11 @@ const providerEntries = {
     readOnlyWorker: true,
     roleModes: { review: "ask", "pre-check": "ask" },
     modes: [["ask", "Ask", ""]],
-    models: [],
+    models: [
+      grokSubRow("grok-4.7", "trial"),
+      grokSubRow("grok-4.6", "trial"),
+      grokSubRow("grok-4.5", "trial"),
+    ],
   },
 };
 export const PROVIDERS = deepFreeze(Object.fromEntries(
@@ -1339,6 +1348,15 @@ export function poolOfRun(provider, model) {
   return "";
 }
 
+const planAccounts = Object.values(PROVIDERS).flatMap(p => p.subAccounts ?? []).filter(s => s.billing === "plan");
+
+// ACP can report a bare CLI id. The runner disambiguates Grok Build from metered OpenCode in that case.
+export function isPlanBilledModel(model, provider) {
+  const id = String(model ?? "").trim().toLowerCase();
+  const pool = provider ? poolOfRun(provider, id) : registryRow(id)?.pool;
+  return planAccounts.some(account => account.pool === pool || id.startsWith(account.prefix));
+}
+
 /** The family's display label ("GPT" for codex); the id itself when unknown. */
 export function familyLabel(family) {
   return familyRow(family)?.label || String(family ?? "");
@@ -1864,6 +1882,10 @@ function validateCoverage(rows, ladder, chains, disabled, routingModes, familyEx
   }
 }
 
+function isUnverifiedGrokPool(pool) {
+  return pool === OPENCODE_XAI_POOL || pool === GROK_SUB_POOL;
+}
+
 /**
  * Shape check of the model registry: [] when sound, else one message per problem. `priceFor` (runner/adapters/pricing.mjs) is
  * passed in (avoid importing the adapter back into the registry). Rules: ids unique; status valid; every active/trial row has a pool
@@ -1896,10 +1918,13 @@ export function validateModelRegistry({
       || !Number.isInteger(b.startUtcHour) || !Number.isInteger(b.endUtcHour)
       || b.startUtcHour < 0 || b.endUtcHour > 24 || b.startUtcHour >= b.endUtcHour
       || !Number.isFinite(b.multiplier) || b.multiplier <= 0))) bad.push(at + ": invalid peakBands");
-    for (const field of ["training", "zdr", "spillLast"]) {
+    for (const field of ["training", "zdr", "privacyUnverified", "spillLast"]) {
       if (Object.hasOwn(r, field) && typeof r[field] !== "boolean") bad.push(`${at}: ${field} must be boolean`);
     }
-    const unverifiedTrial = r.pool === OPENCODE_XAI_POOL && id.startsWith(XAI_PREFIX) &&
+    if (r.privacyUnverified === true && r.status === "active") {
+      bad.push(`${at}: privacyUnverified rows cannot be active`);
+    }
+    const unverifiedTrial = isUnverifiedGrokPool(r.pool) && id.startsWith(ROUTE_POOLS[r.pool].modelPrefix) &&
       r.privacyUnverified === true && ["trial", "watch"].includes(r.status);
     if ((r.training === true || (r.zdr === false && !unverifiedTrial)) && r.status !== "off") {
       bad.push(`${at}: training or non-ZDR rows must be off`);

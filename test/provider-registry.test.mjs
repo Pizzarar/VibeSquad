@@ -31,8 +31,7 @@ test("resolveRegisteredModel skips region-gated prefix matches and preserves exa
 test("reviewFamilyOf: every provider x model row in the registry resolves to the row's family", () => {
   const rows = providerModelRows();
   assert.ok(rows.length >= Object.keys(PROVIDERS).length);
-  // Grok Build is registered for probing before it has verified model ids.
-  assert.deepEqual(Object.keys(PROVIDERS).filter(id => !rows.some(r => r.provider === id)), ["grok"]);
+  assert.deepEqual(Object.keys(PROVIDERS).filter(id => !rows.some(r => r.provider === id)), []);
   for (const { provider, model, family } of rows) {
     assert.ok(MODEL_FAMILIES[family], `${provider}/${model}: ${family} is a registry family`);
     assert.equal(reviewFamilyOf(provider, model), family, `${provider} x ${model}`);

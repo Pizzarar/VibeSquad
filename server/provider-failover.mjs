@@ -9,7 +9,7 @@ import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 import { INTERRUPTIBLE_KINDS, isInterruptibleWork, normWorkKey } from "./interruptible-work.mjs";
 import { AGY_CLAUDE_FAMILY, isAgyClaudeModel, migrateProviderModelId } from "./model-ids.mjs";
-import { familyOfProviderModel, providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest } from "./provider-registry.mjs";
+import { familyOfProviderModel, grokBuildModelId, GROK_SUB_POOL, providerModeKey, modeRow, routingMode, PACK_FALLBACK_PROFILES, isRegionGated, registryRow, customProviders, normalizeCustomEntry, CAP_KIN_TABLE, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, TIER_PROVIDER_CHAINS, normalizeProviderFamily, poolOfRun, routesOfFamily, setCustomProviderLoader, resolveModelRequest } from "./provider-registry.mjs";
 import { loadStakesLadder, resolveStakesRoute, stakesTier } from "./stakes-ladder.mjs";
 import { statSync } from "node:fs";
 import { cachedModelLists } from "./model-advertisements.mjs";
@@ -23,6 +23,11 @@ export function availableSpawnModel(provider, model, effort, advertisedModels = 
   const row = modeRow(migrated);
   if (row?.status === "off") return null;
   const models = advertisedModels[runner]?.models;
+  // Match the ACP adapter's exact bare Grok id while preserving the qualified billing key.
+  if (models?.length && runner === ROUTE_POOLS[GROK_SUB_POOL].runner) {
+    const id = grokBuildModelId(migrated);
+    return id && models.some(m => (m.modelId ?? m.id) === id) ? migrated : null;
+  }
   if (!models?.length || resolveModelRequest(migrated, models, effort)) return migrated;
   // Honor the same registered fallback as a fresh ACP session.
   const fallback = row?.provider === runner && row.routeId === migrated && row.fallbackId;

@@ -24,13 +24,13 @@ const base = {
 };
 const review = { role: 'worker', profile: 'Review' };
 
-test('Grok Build is an isolated plan account with no model rows or automatic role', () => {
+test('Grok Build is an isolated plan account with no automatic role', () => {
   const p = PROVIDERS.grok;
   assert.equal(p.cli, 'grok');
   assert.equal(p.adapter, 'acp');
   assert.deepEqual(ACP_PROVIDERS.grok, { command: 'grok', args: ['agent', 'stdio'] });
   assert.ok(!ACP_PROVIDERS.grok.allowsUnlistedModel);
-  assert.deepEqual(p.models, []);
+  assert.ok(p.models.every(row => row.status === 'trial' && !row.bestRoles.length));
   assert.deepEqual(Object.keys(p.roleModes).sort(), ['pre-check', 'review']);
   assert.equal(GROK_SUB_POOL, 'grok-sub');
   assert.equal(GROK_SUB_PREFIX, 'grok-sub/');
@@ -133,7 +133,7 @@ function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7
             toolCall, options: [{ optionId: 'yes', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }],
           } });
         }
-        return reply({ id, result: { stopReason: 'end_turn' } });
+        return reply({ id, result: { stopReason: 'end_turn', usage: { inputTokens: 120, outputTokens: 30 } } });
       }
       reply({ id, result: {} });
     });
@@ -146,6 +146,20 @@ function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7
   });
   return { start, calls, messages, events, file, home };
 }
+
+test('Grok Build records token usage without an estimated USD charge', async t => {
+  const { start, events } = fixture(t);
+  const handle = start(review, 'grok-sub/grok-4.7');
+  t.after(() => handle.kill());
+  await handle.ready;
+  handle.send('review');
+  await new Promise(resolve => setImmediate(resolve));
+  assert.ok(events.some(e => e.type === 'usage' && e.inputTokens === 120 && e.outputTokens === 30));
+  const done = events.find(e => e.type === 'turn_done');
+  assert.ok(done);
+  assert.equal('costUsd' in done, false);
+  assert.equal('costEstimated' in done, false);
+});
 
 test('Grok refuses unscoped and write-capable roles before spawn', t => {
   const { start, calls } = fixture(t);
