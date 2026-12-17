@@ -133,11 +133,19 @@ test("three long seat answers end at sentence boundaries and fit the relay packe
     return prompts.length === 3 ? final(long) : answer(long);
   };
 
-  const { round } = await service.round(id, { message: "m".repeat(4_000) });
+  const message = "m".repeat(4_000);
+  const { round } = await service.round(id, { message });
   assert.deepEqual(round.replies.map(r => r.text), [long, long, long]);
   assert.equal(round.slateAfter, "summary");
   assert.equal(prompts.length, 3);
-  for (const prompt of prompts) assert.ok(prompt.length <= 113_000 && prompt.endsWith("</packet>"));
+  const ownerLine = "\nOwner: " + message;
+  const end = "\n</packet>";
+  for (const prompt of prompts) {
+    const ownerStart = prompt.indexOf(ownerLine);
+    assert.ok(ownerStart >= 0 && prompt.endsWith(end));
+    const replyChars = prompt.length - ownerStart - ownerLine.length - end.length;
+    assert.ok(replyChars <= MAX_PACKET_CHARS);
+  }
   const excerpts = prompts[2].split("\n").filter(line => /^Seat [12] /.test(line));
   assert.equal(excerpts.length, 2);
   for (const [i, line] of excerpts.entries()) {

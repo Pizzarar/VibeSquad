@@ -15,6 +15,7 @@ VibeSquad owns its portable 20-profile store in `~/.vibesquad/profiles.json` (`s
 - **R10 (Releases):** Never run release, publish, tag or signing scripts yourself (release.mjs/sign-windows refuse outside the desk). When the owner asks for a release, send `vs log handoff "release <project> <stable|beta> <commit|branch>" -> Release Desk` plus a `send` (VS MCP / `vs send`) message to the Release Desk Buddy (`vs who brainstorm --lane release-desk`) with the change list and credits, then go back to your work. The desk versions, audits, signs, publishes and reports back.
 - **R20 (Owner files):** For files the owner needs to drag/drop, open or upload (packs, exports, reports), copy to mediapp `C:\DropOff` (`scp <file> mediapp:C:/DropOff/<name>`) and give the DropOff path every time.
 - **R21 (Visual, low-chat):** Keep owner-facing status, needs-you and plans visual and shorthand-first. Use short, scannable lines and direct controls or annotations. Skip raw file dumps and chat-heavy walls.
+- **R22 (Try it big, keep it reversible):** owner decides by trying; build full-size reversible Explores instead of small pilots; stage carefully only for holds, releases, master merges, deletes, money and review independence.
 
 ## Squad, Feature Lane & Buddy Model
 

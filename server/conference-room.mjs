@@ -18,7 +18,11 @@ export { MAX_OUTPUT_CHARS } from "./council-ask.mjs";
 export const MAX_MESSAGE_CHARS = council.MAX_OUTPUT_CHARS;
 export const MAX_LINEUP_SEATS = 8;
 export const SEAT_TIMEOUT_MS = council.GUEST_TIMEOUT_MS;
-export const PREAMBLE = `You are a guest in a conference room relay. Answer the owner's pitch directly. No actions.\n${council.GUEST_REPLY_RULES}`;
+export const PREAMBLE = [
+  "You are a guest in a conference room relay. Answer the owner's pitch directly. No actions.",
+  council.GUEST_REPLY_RULES,
+  "- R22 (Try it big, keep it reversible): owner decides by trying; build full-size reversible Explores instead of small pilots; stage carefully only for holds, releases, master merges, deletes, money and review independence.",
+].join("\n");
 const finalize = [
   "End your reply with a fenced ```slate block (at most " + MAX_SLATE_CHARS.toLocaleString("en-US") + " characters).",
   "Merge the discussion into decisions and open questions. Do not recap each seat.",
