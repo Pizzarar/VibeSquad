@@ -31,7 +31,7 @@ export const VERDICT_LINE_RE = new RegExp(VERDICT_LINE_SRC, "m");
 /** Prefix for display, including old stamped digest lines. */
 const LINE_PARSE_RE = new RegExp(VERDICT_LINE_SRC);
 const COMPLETE_LINE_RE = new RegExp(VERDICT_LINE_SRC + BOLD + "[ \\t]*$");
-const VERDICT_ATTEMPT_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "(?:PASS|FAIL)\\b", "i");
+const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "FAIL\\b", "i");
 const NON_IMPLEMENTER_REVIEW_PROFILE_RE = /^Review\b/i;
 /** idea-1200: a code-review profile: `Review…` / `Reviewer…` (UX Review(er) profiles are refused before this is read). */
 const REVIEW_PROFILE_RE = /^Review(?:er)?\b/i;
@@ -155,24 +155,30 @@ function lastLine(text) {
   return "";
 }
 
-// Scan every line for FAIL, including when a malformed or conflicting line makes PASS
-// ambiguous. A failed parse must not fall through to another line that happens to pass.
+// A malformed PASS can be corrected in the same message. Even an incomplete FAIL
+// still blocks approval, so scan the whole message before choosing a verdict.
 function scanVerdicts(text) {
   const entries = [];
-  let malformed = false;
+  let malformedFail = false;
   for (const raw of String(text ?? "").split(/\r?\n/)) {
     if (!raw.trim() || TRANSPORT_NOISE_RE.test(raw)) continue;
     const verdict = parseVerdictLine(raw);
     if (verdict) entries.push({ line: raw.trimEnd(), verdict });
-    else if (VERDICT_ATTEMPT_RE.test(raw)) malformed = true;
+    else if (FAIL_ATTEMPT_RE.test(raw)) malformedFail = true;
   }
-  return { entries, malformed };
+  return { entries, malformedFail };
 }
 
 function effectiveVerdict(text) {
-  const { entries, malformed } = scanVerdicts(text);
-  return entries.find(x => x.verdict.verdict === "FAIL")
-    ?? (!malformed && entries.length === 1 ? entries[0] : null);
+  const { entries, malformedFail } = scanVerdicts(text);
+  const fail = entries.find(x => x.verdict.verdict === "FAIL");
+  if (fail) return fail;
+  if (malformedFail) return null;
+  // Preserve lone legacy lines for display. Among multiple PASS attempts only
+  // complete numeric lines count, and two such lines are still ambiguous.
+  if (entries.length === 1) return entries[0];
+  const passes = entries.filter(typedReview);
+  return passes.length === 1 ? passes[0] : null;
 }
 
 /** A typed review from the reviewer's own final. Legacy letters and path-only docs
