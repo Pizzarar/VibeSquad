@@ -30,7 +30,7 @@ import {
   profilesFileBody,
 } from "./profiles.mjs";
 import { ROLE_TABLE, routeProviderFamily } from "./role-route.mjs";
-import { LEGACY_COORDINATOR_DEFAULTS, LEGACY_ROLE_MODE_NAMES, PRE_CODEX_ROLE_CHAINS, PRE_1216_ROLE_CHAINS, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
+import { LEGACY_COORDINATOR_DEFAULTS, LEGACY_ROLE_MODE_NAMES, PRE_CODEX_ROLE_CHAINS, PRE_1216_ROLE_CHAINS, PRE_GROK_REVIEW_CHAIN, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
 import { TIERS } from "./stakes-ladder.mjs";
 import { writeSettingsAtomic } from "./user-settings.mjs";
 
@@ -203,7 +203,7 @@ export function normalizeRole(raw, fallback = null) {
   for (const fam of providers) {
     const runner = ROUTE_POOLS[fam]?.runner;
     // Inherit the runner mode at lookup time. A copied pool mode would shadow later runner edits.
-    if (runner && !modes[fam]) {
+    if (runner && !modes[fam] && !fb.modes?.[fam]) {
       modes[runner] ??= normalizeMode({}, fb.modes?.[runner]);
       continue;
     }
@@ -305,6 +305,7 @@ export function normalizeRoles(rawRoles, { profiles } = {}) {
       ? [...LEGACY_COORDINATOR_DEFAULTS] : [Object.keys(ROLE_MODE_SOURCES[key] ?? {})];
     if (PRE_CODEX_ROLE_CHAINS[key]) prior.push(PRE_CODEX_ROLE_CHAINS[key]);
     if (PRE_1216_ROLE_CHAINS[key]) prior.push(PRE_1216_ROLE_CHAINS[key]);
+    if (key === "review") prior.push(PRE_GROK_REVIEW_CHAIN);
     const stored = fill?.providers;
     if (fill?.providersExplicit !== true && Array.isArray(stored) && prior.some(order => order.length === stored.length && order.every((p, i) => p === stored[i]))) {
       fill = { ...fill, providers: def.providers };
