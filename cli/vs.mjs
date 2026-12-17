@@ -642,6 +642,7 @@ Usage:
   vs whoami [--agent <id>] [--lane <lane>] [--json]
   vs who [lead|brainstorm|buddy|workers|all] [--team <team>] [--lane <lane>] [--json]
   vs profiles [--roles] [--aliases] [--role <role>] [--name <name>] [--notes] [--json]  (no filter: roles + tier ladder; spawn by role name, stakes picks the model; --aliases also lists the old model-named profiles)
+  vs profiles chain set <role[,role...]> <provider> [<provider> ...] [--json]   replace global order for one or more role keys (owner or Overlord). Custom order overrides capability rank. Registry order restores ranking.
   vs log <type> "<text>" [--ref <ref>...]
   vs log --since-me [--limit <N>] [--peek]
   vs log handoff|done "<text>" --plan docs/PLAN_<x>.md [--pass]  (plan lifecycle for @usage: stored as plan=<path> on the entry; --pass only on done, when the whole plan passed; text naming a PLAN path auto-fills it)
@@ -1664,7 +1665,25 @@ async function commandWhoami(flags) {
   return exitCode;
 }
 
+export async function commandProfileChain(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
+  const [noun, action, keys, ...ids] = flags._;
+  if (noun !== "chain" || action !== "set" || !keys || !ids.length || flags.ref?.length || flags.alt?.length
+    || Object.keys(flags).some(k => !["_", "ref", "alt", "json"].includes(k))) {
+    throw new Error("usage: vs profiles chain set <role[,role...]> <provider> [<provider> ...] [--json]");
+  }
+  const result = await postToVsServer(ctx, "/__vibesquad/providers/chain", {
+    roles: keys.split(","), providers: ids.flatMap(id => id.split(",")),
+  });
+  if (flags.json) out(JSON.stringify(result, null, 2) + "\n");
+  else {
+    for (const [role, chain] of Object.entries(result.chains)) out(`${role}: ${chain.join(" -> ")}\n`);
+    for (const w of result.reviewCoverageWarnings) out(`Warning: ${w.writerFamily} (${w.stakes}) ${w.reason}\n`);
+  }
+  return 0;
+}
+
 function commandProfiles(flags) {
+  if (flags._.length) return commandProfileChain(flags);
   const { profiles } = loadProfiles(undefined, { autoSeed: false, listBuiltins: true }); // idea-732: same set GET /api/profiles (and spawn_worker) accepts, read from the same file, so no server needed
   const rawRole = flags.role ? String(flags.role).trim().toLowerCase() : "";
   const wantRole =

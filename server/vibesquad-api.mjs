@@ -23,7 +23,7 @@ import { isHubLane } from "./lane-pure.mjs";
 import { handleTerminalsApi, isTerminalsPath } from "./terminals-api.mjs";
 import { handleGitApi, isGitPath } from "./git-api.mjs";
 import { handleProvidersApi } from "./providers-catalog.mjs";
-import { assertLegacyProfilesWritable, handleRolesApi } from "./roles-api.mjs";
+import { assertLegacyProfilesWritable, handleRolesApi, saveProviderChain } from "./roles-api.mjs";
 import { peekStale, readBuildStamp, refreshStale } from "./stale-runtime.mjs";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -414,6 +414,7 @@ export const AGENT_WRITE_ALLOWLIST = Object.freeze([
   VERSION_REF_PATH,
   "/__vibesquad/providers/disabled",
   "/__vibesquad/providers/modes",
+  "/__vibesquad/providers/chain",
   "/__vibesquad/log",
   "/__vibesquad/vs-log",
   "/__vibesquad/inbox",
@@ -2264,6 +2265,24 @@ function checkReviewCoverage(actor, rootDir) {
   return warnings;
 }
 
+async function handleProviderChain(req, res, caller, rootDir) {
+  try {
+    if (req.method !== "POST") return sendJson(res, 405, { error: "use POST" });
+    const actor = providerSwitchActor(caller, rootDir);
+    if (!actor) return sendJson(res, 403, { error: "only the owner or Overlord may change provider chains" });
+    const body = await readCleanBody(req);
+    const profilesPath = getProfilesPath();
+    const result = await withFileLock(profilesPath, lock => {
+      const { before, after } = saveProviderChain(body, profilesPath, lock);
+      auditProviderSwitch(actor, rootDir, "providers.chain", before, after);
+      return { chains: after, reviewCoverageWarnings: checkReviewCoverage(actor, rootDir) };
+    });
+    return sendFor(req, res, 200, result);
+  } catch (e) {
+    return sendCaughtError(req, res, e, "providers.chain", { rootDir });
+  }
+}
+
 async function handleProviderModes(req, res, caller, rootDir) {
   try {
     if (req.method === "GET") return sendFor(req, res, 200, providerModesView());
@@ -3543,6 +3562,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res, owner);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);
+    if (path === "/__vibesquad/providers/chain") return handleProviderChain(req, res, caller, rootDir);
     if (path === "/__vibesquad/providers/disabled") return handleProvidersDisabled(req, res, caller, rootDir);
     if (path.startsWith("/api/storybook/") && handleStorybookMarksRoute(req, res, { rootDir, ...opts.storybook })) return; // V6 owner marks (POST = owner write, same guard)
     if (path.startsWith("/api/storybook/") && handleStorybookRoute(req, res, { rootDir, caller, ...opts.storybook })) return; // SB4; behind the same guard as /api/teams (POST refresh = owner write)

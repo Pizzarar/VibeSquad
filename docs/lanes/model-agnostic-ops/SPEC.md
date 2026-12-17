@@ -125,6 +125,18 @@ Prompt lines: see "Open" (the shrink to a one-line pointer waits on B1, which ow
 
 `vs profiles --roles` shows capability ranks for the displayed role and tier at normal stakes. With `--json`, each role's `capabilities[pool]` gives `{ rank, scoreSource }` for the model in `rungs[pool]`. Ranks are one-based positions in the R1 ordering of the displayed rungs. An unscored role/rung has `null` for both fields. Custom provider orders or unknown ladder models have no numeric rank, and scored rungs still cite their source. Actual spawns also account for live modes, quota, Review writer lineage, and other request constraints.
 
+## Global role provider chains (idea-2695)
+
+The owner or Overlord can replace the whole provider list for one role or several roles in one request. Use role keys from `vs profiles --roles --json`. For example, to prefer Claude for both coordinators, run
+
+```sh
+vs profiles chain set lead,brainstorm claude antigravity-cli codex
+```
+
+Use `--json` for the saved chains and Review coverage warnings. The server accepts exact registered provider and pool IDs and aliases such as `openai` for `codex`. Empty lists, unknown keys and duplicates after canonicalization reject the entire request. The POST to `/__vibesquad/providers/chain` shares the provider mode authorization, file lock and audit path. It backs up a v1 file before migrating and saves all changes in a single atomic rename. Each selected v2 role keeps its order in `providers`. The `providersExplicit` flag prevents an intentional order matching a historical default from being upgraded on reload.
+
+A custom chain takes precedence over capability rank for automatic role spawns and role-based successors. Setting the exact current registry order restores capability ranking for known rungs. Explicit picks and inherited named profiles retain their existing behavior. Modes, tier and Review eligibility, hosted pools, quota and available headroom still affect the result. Inspect the saved order with `vs profiles --roles`. The example leaves Pre-check unchanged.
+
 ## Open
 
 - Prompt shrink: R6/R10/R19 text still reads in full in all rule sources (agent-duties.ts, profiles.mjs, src/profiles.ts, `docs/profiles/*`, sync tests `test/r10-rule-sync.test.mjs`, `test/profiles.test.mjs`). Shrinking needs one scripted edit across them; `server/profiles.mjs` is B1's file, so it waits for B1 to land.
