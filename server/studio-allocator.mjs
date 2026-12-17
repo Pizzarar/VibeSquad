@@ -169,6 +169,20 @@ function eligible(state, w, cfg, config, opts, { incumbent = false, readOnly = f
     deadline: Math.min(...[auth.promise?.deadlineAt, w.deadlineAt].filter(Boolean).map(Date.parse)) };
 }
 
+// Read-only: a queue in another pool, or work that still couldn't run in
+// this slot (including the per-project Deliver cap), isn't pressure here.
+export function hasStudioSlotPressure(state, incumbent, opts = {}) {
+  const config = limits(state);
+  const work = Object.values(state.work);
+  const peers = work.filter(w => w.state === "active" && w.kind === incumbent.kind);
+  if (peers.length < config[incumbent.kind + "Slots"]) return false;
+  const remaining = peers.filter(w => w.workId !== incumbent.workId);
+  const cfg = teams(opts);
+  return work.some(w => w.state === "queued" && w.kind === incumbent.kind &&
+    !state.pending?.[w.project.toLowerCase()] && fits(remaining, w, config) &&
+    !eligible(state, w, cfg, config, opts).code);
+}
+
 // Retain all valid incumbents except the single work item checkpointing
 // in this transaction. Old checkpoints never confer permission to preempt.
 export function reconcileSlots(state, cfg, ts, opts, boundary = null) {
