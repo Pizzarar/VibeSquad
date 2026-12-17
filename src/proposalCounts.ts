@@ -16,3 +16,16 @@ export function setProposalCounts(next: ProposalCounts): void {
 export function useProposalCounts(): ProposalCounts {
   return useSyncExternalStore((f) => { subs.add(f); return () => void subs.delete(f); }, () => current, () => EMPTY);
 }
+
+// Whether the pending-proposal check has answered, so Decide never claims all-clear before it knows (R4 M1).
+export type ProposalStatus = "loading" | "ready" | "error";
+let status: ProposalStatus = "loading";
+const statusSubs = new Set<() => void>();
+export function setProposalStatus(next: ProposalStatus): void {
+  if (next === status) return;
+  status = next;
+  statusSubs.forEach((f) => f());
+}
+export function useProposalStatus(): ProposalStatus {
+  return useSyncExternalStore((f) => { statusSubs.add(f); return () => void statusSubs.delete(f); }, () => status, () => "loading");
+}

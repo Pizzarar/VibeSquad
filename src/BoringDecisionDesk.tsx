@@ -12,7 +12,7 @@ import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { cleanTitle } from "./ui";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
-import { useProposalCounts } from "./proposalCounts";
+import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
   applyActivePreset,
   applyAllPreset,
@@ -992,11 +992,15 @@ export function BoringDecisionDesk({
 
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
   const proposalCounts = useProposalCounts();
+  const proposalStatus = useProposalStatus();
   const waitingProposals = [...visibleIds].reduce((n, id) => n + (proposalCounts[id] ?? 0), 0);
   const totalProposals = Object.values(proposalCounts).reduce((n, c) => n + c, 0);
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
   const summaryText = (() => {
     const base = visibleItems.length === 0 && store.items.length > 0 ? "0 open in selected projects" : decisionSummary(visibleItems);
+    if (totalProposals === 0 && proposalStatus === "loading" && visibleItems.length === 0) return "Checking for proposals…";
+    if (proposalStatus === "error" && visibleItems.length === 0) return `No open decisions · Couldn't check proposals`;
+    if (proposalStatus === "error" && totalProposals === 0) return `${base} · Couldn't check proposals`;
     if (totalProposals === 0) return base;  // all-clear only when no proposal is pending anywhere, filter or not
     const hiddenTail = hiddenProposals > 0 ? ` · ${hiddenProposals} waiting in projects hidden by the filter` : "";
     const tail = waitingProposals > 0 ? `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting` : "";
@@ -1552,6 +1556,10 @@ export function BoringDecisionDesk({
                   Show all
                 </button>
               </>
+            ) : proposalStatus === "loading" ? (
+              <span data-testid="boring-decision-empty-checking">Checking for proposals…</span>
+            ) : proposalStatus === "error" ? (
+              <span data-testid="boring-decision-empty-unchecked">{"No open decisions, but we couldn't check proposals."}</span>
             ) : (
               "No open decisions right now. Lanes are running on their own."
             )}

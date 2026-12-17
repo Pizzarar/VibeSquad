@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ProposalApplyCard } from "./ProposalApplyCard";
 import { groupWaiting, isWaiting, mergeWaiting, visibleWaiting, waitingKey, type WaitingRow } from "./proposalsWaiting";
-import { setProposalCounts } from "./proposalCounts";
+import { setProposalCounts, setProposalStatus } from "./proposalCounts";
 import type { ApplyItem } from "./proposalApplyLogic";
 
 const POLL_MS = 15_000;
@@ -19,6 +19,7 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
   const touched = useRef(new Set<string>());
   const key = teamIds.join("|");
+  const resolved = useRef(new Set<string>());  // Squads whose pending check has answered ok at least once
 
   const load = useCallback(async (manual: boolean) => {
     if (typeof fetch !== "function" || teamIds.length === 0) return;
@@ -33,12 +34,16 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
     }));
     const fresh = settled.flatMap((s) => s.items?.map((i) => ({ ...i, teamId: s.teamId })) ?? []);
     const failed = new Set(settled.filter((s) => s.error).map((s) => s.teamId));
+    for (const t of settled) if (!t.error) resolved.current.add(t.teamId);
+    setProposalStatus(failed.size > 0 ? "error" : "ready");
     setErrors(Object.fromEntries(settled.filter((s) => s.error).map((s) => [s.teamId, s.error!])));
     // A failed Squad keeps its last rows rather than flickering to zero.
     setRows((prev) => mergeWaiting(prev, [...prev.filter((r) => failed.has(r.teamId)), ...fresh], touched.current));
   }, [teamIds]);
 
   useEffect(() => {
+    // New Squads we have not heard from yet: not "all clear" until they answer. Polls and refreshes never go back to loading.
+    if (teamIds.some((t) => !resolved.current.has(t))) setProposalStatus("loading");
     void load(false);
     const h = window.setInterval(() => void load(false), POLL_MS);
     return () => window.clearInterval(h);
@@ -59,7 +64,7 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
     return out;
   }, [rows, dismissed, done]);
   useEffect(() => { setProposalCounts(byTeam); }, [byTeam]);
-  useEffect(() => () => setProposalCounts({}), []);
+  useEffect(() => () => { setProposalCounts({}); setProposalStatus("loading"); }, []);
   const card = (r: WaitingRow) => (
     <div key={waitingKey(r)} className="boring-proposals-waiting-row" data-testid={needs(r) ? "boring-proposals-waiting-row" : "boring-proposals-authorized-row"}
       data-squad={r.teamId} onClickCapture={() => touched.current.add(waitingKey(r))}>
@@ -69,17 +74,21 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
     </div>
   );
   const errorTeams = Object.keys(errors).filter((t) => visibleIds.has(t.toLowerCase()));
-  if (shown.length === 0 && hidden === 0 && errorTeams.length === 0) return null;
+  const anyError = Object.keys(errors).length > 0;
+  if (shown.length === 0 && hidden === 0 && !anyError) return null;
   return (
     <section className="boring-proposals-waiting" data-testid="boring-proposals-waiting" aria-label="Proposals waiting for you">
       <div className="boring-decision-section-head">
         <h2 className="boring-decision-section-title">Proposals waiting for you · <span data-testid="boring-proposals-waiting-count">{shownNeeding.length}</span></h2>
-        <button type="button" className="boring-decision-refresh" data-testid="boring-proposals-waiting-refresh" onClick={() => void load(true)}>Refresh proposals</button>
+        <button type="button" className="boring-decision-refresh" data-testid="boring-proposals-waiting-refresh" onClick={() => void load(true)}>{anyError ? "Retry" : "Refresh proposals"}</button>
       </div>
       {hidden > 0 && (
         <p className="boring-decision-section-meta" data-testid="boring-proposals-waiting-hidden">
           {hidden} more in projects hidden by the filter.
         </p>
+      )}
+      {anyError && errorTeams.length === 0 && (
+        <p role="alert" className="proposal-apply-error" data-testid="boring-proposals-waiting-error">Couldn't check proposals for some projects.</p>
       )}
       {errorTeams.map((t) => (
         <p key={t} role="alert" className="proposal-apply-error" data-testid="boring-proposals-waiting-error">

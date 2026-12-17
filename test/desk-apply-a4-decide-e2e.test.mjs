@@ -51,7 +51,12 @@ before(async () => {
     }
     if (p === "/__vibesquad/proposals/find") {
       const team = u.searchParams.get("teamId"), id = u.searchParams.get("proposalId");
-      if (u.searchParams.get("pending") === "1") return json(res, 200, { ok: true, items: pending(team) });
+      if (u.searchParams.get("pending") === "1") {
+        if (state.failPending) return json(res, 500, { ok: false, error: "fixture proposals down" });
+        const items = pending(team);
+        if (state.delayMs) return void setTimeout(() => json(res, 200, { ok: true, items }), state.delayMs);
+        return json(res, 200, { ok: true, items });
+      }
       const hit = (state.proposals[team] ?? []).find((i) => i.proposal.id === id);
       return hit ? json(res, 200, { ok: true, ...hit }) : json(res, 404, { ok: false, error: "not found" });
     }
@@ -79,14 +84,14 @@ before(async () => {
 });
 after(async () => { await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]); });
 
-async function open(viewport, query = "") {
+async function open(viewport, query = "", { waitProposals = true } = {}) {
   const context = await browser.newContext({ viewport });
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
   const page = await context.newPage();
   page.setDefaultTimeout(30_000);
   await page.goto(`${baseUrl}/?demo=&view=decisions${query}`, { waitUntil: "domcontentloaded" });
   await page.getByTestId("boring-decision-desk").waitFor({ timeout: 20_000 });
-  await page.getByTestId("boring-proposals-waiting").waitFor({ timeout: 20_000 });
+  if (waitProposals) await page.getByTestId("boring-proposals-waiting").waitFor({ timeout: 20_000 });
   return { context, page };
 }
 const count = async (page) => ({
@@ -298,6 +303,77 @@ test("A4 R3 M1: filters hiding every pending proposal never show all clear; one 
       assert.doesNotMatch(await summary.textContent(), /All clear/);
       await page.getByTestId("boring-decision-summary-show-hidden").click();
       await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
+    } finally { await context.close(); }
+  }
+});
+
+test("A4 R4 M1: delayed first proposals response shows Checking, never all clear, then the result", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const [name, vp, light] of [["1440-dark", { width: 1440, height: 900 }, false], ["601-light", { width: 601, height: 844 }, true]]) {
+    reset(); state.asleepSite = true; state.proposals.efi = []; state.delayMs = 1500;
+    const { context, page } = await open(vp, "", { waitProposals: false });
+    try {
+      if (light) await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      const summary = page.getByTestId("boring-decision-summary");
+      // Sample the summary continuously until it settles: "All clear" must never appear.
+      await page.evaluate(() => {
+        window.__seen = [];
+        const tick = () => { window.__seen.push(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""); };
+        tick(); window.__seenH = setInterval(tick, 20);
+      });
+      await page.waitForFunction(() => /Checking for proposals/.test(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""), null, { timeout: 5_000 });
+      await page.screenshot({ path: path.join(SHOTS, `r4-m1-checking-${name}.png`) });
+      await page.waitForFunction(() => /waiting in projects hidden/.test(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""), null, { timeout: 20_000 });
+      const seen = await page.evaluate(() => { clearInterval(window.__seenH); return window.__seen; });
+      assert.ok(seen.some((x) => /Checking for proposals/.test(x)), `${name}: saw checking`);
+      assert.ok(!seen.some((x) => /All clear/.test(x)), `${name}: never all clear (${[...new Set(seen)].join(" | ")})`);
+      assert.equal(await summary.textContent(), "No open decisions · 1 waiting in projects hidden by the filter");
+      // Polls and manual refresh never flash all clear or checking again.
+      await page.evaluate(() => { window.__seen = []; window.__seenH = setInterval(() => window.__seen.push(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""), 20); });
+      await page.getByTestId("boring-decision-summary-show-hidden").click();
+      await page.getByTestId("boring-proposals-waiting-refresh").click();
+      await page.waitForTimeout(2_200);
+      const after = await page.evaluate(() => { clearInterval(window.__seenH); return window.__seen; });
+      assert.ok(!after.some((x) => /All clear|Checking/.test(x)), `${name}: no flash on refresh (${[...new Set(after)].join(" | ")})`);
+      await page.screenshot({ path: path.join(SHOTS, `r4-m1-resolved-${name}.png`) });
+    } finally { await context.close(); }
+  }
+});
+
+test("A4 R4 M1: delayed response with zero pending proposals shows all clear only after it resolves", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  reset(); state.proposals = { efi: [], site: [], vibesquad: [] }; state.delayMs = 1200;
+  const { context, page } = await open({ width: 1440, height: 900 }, "", { waitProposals: false });
+  try {
+    const summary = page.getByTestId("boring-decision-summary");
+    await page.waitForFunction(() => /Checking for proposals/.test(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""), null, { timeout: 5_000 });
+    assert.equal(await page.getByTestId("boring-decision-empty-checking").count(), 1, "empty state also says checking");
+    assert.doesNotMatch(await page.getByTestId("boring-decision-empty").textContent(), /Lanes are running/);
+    await page.waitForFunction(() => /All clear across Squads/.test(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""), null, { timeout: 20_000 });
+    assert.equal(await summary.textContent(), "All clear across Squads");
+  } finally { await context.close(); }
+});
+
+test("A4 R4 M1: failed proposals check shows Couldn't check with Retry, never all clear; retry recovers", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const [name, vp, light] of [["1440-dark", { width: 1440, height: 900 }, false], ["601-light", { width: 601, height: 844 }, true]]) {
+    reset(); state.failPending = true; state.proposals = { efi: [prop("prop-aaaa0001", "main-game")], site: [], vibesquad: [] };
+    const { context, page } = await open(vp);
+    try {
+      if (light) await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      const summary = page.getByTestId("boring-decision-summary");
+      await page.getByTestId("boring-proposals-waiting-error").first().waitFor();
+      assert.match(await summary.textContent(), /Couldn't check proposals/);
+      assert.doesNotMatch(await summary.textContent(), /All clear/);
+      assert.doesNotMatch(await page.getByTestId("boring-decision-empty").textContent(), /Lanes are running/);
+      const retry = page.getByTestId("boring-proposals-waiting-refresh");
+      assert.equal((await retry.textContent()).trim(), "Retry");
+      await page.screenshot({ path: path.join(SHOTS, `r4-m1-error-${name}.png`) });
+      state.failPending = false;
+      await retry.click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
+      assert.equal(await page.getByTestId("boring-proposals-waiting-error").count(), 0);
+      assert.doesNotMatch(await summary.textContent(), /All clear|Couldn't check/);
     } finally { await context.close(); }
   }
 });
