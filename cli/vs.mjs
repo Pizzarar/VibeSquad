@@ -15,6 +15,7 @@
 // (`vs restart`, the owner turn of `vs send`) need owner proof (no agent id + a readable ~/.vibesquad/local-token).
 
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
 import { spawn, spawnSync } from "node:child_process";
@@ -723,7 +724,8 @@ Usage:
   vs ls [--lane <lane>] [--team <team>]   list live agents in your lane
   vs logs <agent> [--limit <N>]   agent timeline entries
   vs inspect <agent>   full agent record
-  vs verdict <reviewerAgentId> --branch <branch> [--cwd <dir>]   merge gate: exit 0 only if the reviewer's own FIRST line is "PASS H/M/L <hash>" and <hash> prefixes git rev-parse <branch>; else non-zero (1 FAIL, 2 no verdict line, 3 hash mismatch/stale review, 4 not a reviewer, 5 branch unresolved)
+  vs verdict <reviewerAgentId> --branch <branch> [--cwd <dir>] [--json]   merge gate: PASS H/M/L <tip> or <base>..<tip> on the exact branch tip
+  vs verdict <reviewerAgentId> --plan <file> [--cwd <dir>] [--json]   plan gate: PASS H/M/L plan:<SHA-256 of file bytes>. Both gates require numeric counts (0 PASS, 1 FAIL, 2 unparseable, 3 stale, 4 ineligible, 5 target unresolved)
   vs push-guard check [remote] | install [--force]   shared-master push guard (idea-452): check = would pushing HEAD to <remote>/master pass (exit 1 when it carries another lane's or an untagged merge); install = core.hooksPath=.githooks (pre-push, pre-merge-commit, pre-commit) so every git push of master runs it. Override one merge: git -c vs.pushInclude=<sha> push ... Verdict gate (idea-883): a unit merge into master/main (git merge, and push) needs a reviewer's recorded PASS on the merged tip in this repo's Squad log; docs-only/lead-checked units: the lead overrides with git -c vs.verdictOverride=<tip> on the merge AND the push (each use is logged)
   vs slot run --pool <name> [--max <N>] [--timeout <sec>] [--squad <id>] -- <cmd> [args...]   run <cmd> in a machine-wide N-slot pool (idea-267): waits FIFO for a free slot ("waiting for <pool> slot (N ahead)" every ~30s; N counts only waiters that can block you), passes the exit code through; a dead or silent holder is reclaimed. Godot suites: --pool godot (3 slots; VS_SLOT_MAX_GODOT overrides). --timeout: max wait for a slot, then exit 124. Reservations (idea-578): VS_SLOT_RESERVE_<POOL>=<squad>:<n>[,<squad>:<n>] or none; godot defaults to efi:2, so Squad efi may use all 3 slots and every other Squad together at most 1 (a caller takes a slot only if the unused part of each other Squad's reservation stays free). Your Squad is your agent's team label (VS_AGENT_ID); no agent or an unknown one = shared slots only; --squad <id> sets it. FIFO within each class; a waiter the rule blocks never holds up the waiters behind it
   vs story init [--starter generic|rpg|action|empty]   initialize Studio in this worktree
@@ -2715,15 +2717,23 @@ function gitRevParse(branch, cwd) {
   return r.status === 0 ? String(r.stdout ?? "").trim() : "";
 }
 
-/**
- * idea-170 merge gate: `vs verdict <reviewerAgentId> --branch <branch>`. Reads the reviewer's record + last assistant message
- * over the same read-only backend path as `vs inspect` / `vs logs` (it writes nothing), takes the FIRST line, and exits 0 only
- * for `PASS H/M/L <hash>` with <hash> a prefix of the branch tip. Prints the verdict line, then the reason.
- */
+/** Plan files may be untracked. Bind the review to the file bytes, independent of HEAD. */
+function planDigest(file) {
+  try {
+    if (fs.statSync(file).isFile()) return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  } catch { /* missing or unreadable target */ }
+  return "";
+}
+
+/** Only the reviewer's final assistant message is evidence. JSON includes the gate
+ * decision separately because a typed PASS can still be stale or ineligible. */
 export async function commandVerdict(flags, makeContext = createContext, { out = (s) => process.stdout.write(s), err = (s) => process.stderr.write(s), revParse = gitRevParse } = {}) {
   const id = String(flags._[0] ?? "").trim();
   const branch = flags.branch === undefined || flags.branch === true ? "" : String(flags.branch).trim();
-  if (!id || flags._.length > 1 || !branch) throw new Error("usage: vs verdict <reviewerAgentId> --branch <branch> [--cwd <dir>]");
+  const plan = typeof flags.plan === "string" ? flags.plan.trim() : "";
+  if (!id || flags._.length > 1 || (flags.plan !== undefined ? !plan || flags.branch !== undefined : !branch)) {
+    throw new Error("usage: vs verdict <reviewerAgentId> (--branch <branch> | --plan <file>) [--cwd <dir>] [--json]");
+  }
   if (branch.startsWith("-")) throw new Error(`--branch must name a branch or commit, got "${branch}"`);
   const identity = resolveIdentity(flags);
   const ctx = makeContext({ identity: { agentId: identity.agentId, token: identity.token, team: identity.team.id, lane: identity.lane, role: identity.role } });
@@ -2743,10 +2753,24 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     return { agent: rec?.agent ?? rec, lastMessage: lastAssistantText(tl, Infinity), readId: cur };
   });
   const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
-  const tip = revParse(branch, cwd);
-  const res = evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch });
-  out(`${res.line || "(no final message)"}\n`);
-  if (res.ok) {
+  const tip = plan ? "" : revParse(branch, cwd);
+  const planSha = plan ? planDigest(path.resolve(cwd, plan)) : undefined;
+  const res = evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch, planSha });
+  const finish = (code, reason) => {
+    const ok = code === GATE_EXIT.pass;
+    if (flags.json) {
+      out(JSON.stringify({ ok, code, reason, reviewer: readId, target: planSha ?? tip, review: res.review }) + "\n");
+    } else {
+      if (ok || code === GATE_EXIT.fail) out(`${res.line}\n`);
+      if (ok) out(`vs verdict: ${reason}\n`);
+      else err(`vs verdict: REFUSED: ${reason}\n`);
+    }
+    return code;
+  };
+  if (res.ok && !plan) {
+    const { sha, base } = res.review;
+    const { resolveInRepo } = await import("../server/push-guard.mjs");
+    if (resolveInRepo({ cwd })(sha, base) !== tip) return finish(GATE_EXIT.staleHash, "stale review: ambiguous SHA or invalid base..tip range");
     try {
       await verifyReview(cwd, tip, agent, () =>
         ctx.withBackend({ id }, async b => {
@@ -2754,13 +2778,11 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
           return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map(e => e?.agent ?? e);
         }));
     } catch (error) {
-      err(`vs verdict: REFUSED: ${error.message}\n`);
-      return GATE_EXIT.notReviewer;
+      return finish(GATE_EXIT.notReviewer, error.message);
     }
+    if (revParse(branch, cwd) !== tip) return finish(GATE_EXIT.staleHash, "stale review: branch moved during verification");
   }
-  if (res.ok) out(`vs verdict: ${res.reason}\n`);
-  else err(`vs verdict: REFUSED: ${res.reason}\n`);
-  return res.code;
+  return finish(res.code, res.reason);
 }
 
 // Every repo file cli/vs.mjs can reach through relative imports (static or dynamic), so the runtime copy stays complete.

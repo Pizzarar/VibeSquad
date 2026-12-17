@@ -6,6 +6,7 @@ import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>`
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -33,7 +34,9 @@ const { RunnerClient } = await import("../server/backend/runner-client.mjs");
 const { RunnerBackend } = await import("../server/backend/runner-backend.mjs");
 const { createVibesquadMiddleware, verbatimDigestText } = await import("../server/vibesquad-api.mjs");
 const { STANDING_RULES, renderLessonsDigest } = await import("../server/lessons.mjs");
-const { extractVerdictLine, digestVerdictText, evaluateVerdictGate, isReviewerAgent, isDocsTarget, GATE_EXIT, parseVerdictLine, IMPLEMENTER_PROFILE_FAMILIES, IMPLEMENTER_ROLE_KEYS } = await import("../server/verdict.mjs");
+const { classifyItem, itemVerdict, verdictBlock } = await import("../server/watch-sets.mjs");
+const { resolveInRepo } = await import("../server/push-guard.mjs");
+const { reviewVerdict, attestedVerdict, latestRecordedVerdict, runnerRecordVerdict, extractVerdictLine, digestVerdictText, evaluateVerdictGate, isReviewerAgent, isDocsTarget, GATE_EXIT, parseVerdictLine, IMPLEMENTER_PROFILE_FAMILIES, IMPLEMENTER_ROLE_KEYS } = await import("../server/verdict.mjs");
 const { LEGACY_PROFILE_ALIASES } = await import("../server/profile-aliases.mjs");
 const { LEGACY_PROFILE_ROLES } = await import("../server/legacy-profile-roles.mjs");
 const { commandVerdict } = await import("../cli/vs.mjs");
@@ -338,9 +341,9 @@ test("/vs-log: a digest's done entry is rewritten in code from the worker's own 
 });
 
 test("idea-883 /vs-log: only a digest of a reviewer gets the server-attested `verdict` field; a body `verdict` is never stored", async () => {
-  const rev = await worker("Findings below.\nPASS 0/0/1 abc1234 clean", { profile: "Review - Gemini" });
+  const rev = await worker("Findings below.\nPASS 0/0/1 abc1234", { profile: "Review - Gemini" });
   const e1 = await digestLog(digestFor(rev), "PASS: clean");
-  assert.deepEqual(e1.verdict, { reviewer: rev, profile: "Review - Gemini", line: "PASS 0/0/1 abc1234 clean" });
+  assert.deepEqual(e1.verdict, { reviewer: rev, profile: "Review - Gemini", line: "PASS 0/0/1 abc1234" });
   // The digest's own words never become the attested line: a FAIL reviewer stays FAIL however the digest reads.
   const failing = await worker("FAIL 1/0/0 abc1234 race", { profile: "Review - Gemini" });
   assert.equal((await digestLog(digestFor(failing), "PASS 0/0/0 abc1234 all good")).verdict.line, "FAIL 1/0/0 abc1234 race");
@@ -390,24 +393,23 @@ test("evaluateVerdictGate: PASS on the tip -> 0; FAIL, stale hash, no verdict, n
   assert.equal(evaluateVerdictGate({ agent: rev, lastMessage: "PASS 0/0/0 ecba323", tip: "" }).code, GATE_EXIT.noBranch);
 });
 
-// idea-427/437/444/449: accept the canonical numeric counts, a highest-severity letter, a `VERDICT:` prefix,
+// idea-427/437/444/449: accept the canonical numeric counts, a `VERDICT:` prefix,
 // markdown bold, and a verdict on the first OR last non-empty line; a bare PASS (no hash) stays unverified.
-test("evaluateVerdictGate accepts every verdict form and still rejects no-hash / in-prose FAIL", () => {
+test("evaluateVerdictGate accepts formatted numeric verdicts and requires counts and a hash", () => {
   const tip = "abc1234def5678abc1234def5678abc1234def56";
   const rev = { id: "rn-r", title: "Review - Gemini", labels: { profile: "Review - Gemini" } };
   const code = (msg) => evaluateVerdictGate({ agent: rev, lastMessage: msg, tip }).code;
   assert.equal(code("PASS 0/1/2 abc1234"), GATE_EXIT.pass, "canonical numeric counts");
-  assert.equal(code("PASS H abc1234"), GATE_EXIT.pass, "highest-severity letter H");
-  assert.equal(code("PASS M abc1234"), GATE_EXIT.pass, "highest-severity letter M");
-  assert.equal(code("PASS L abc1234"), GATE_EXIT.pass, "highest-severity letter L");
+  assert.equal(code("PASS H abc1234"), GATE_EXIT.noVerdict, "highest-severity letter H");
+  assert.equal(code("PASS M abc1234"), GATE_EXIT.noVerdict, "highest-severity letter M");
+  assert.equal(code("PASS L abc1234"), GATE_EXIT.noVerdict, "highest-severity letter L");
   assert.equal(code("VERDICT: PASS 0/1/2 abc1234"), GATE_EXIT.pass, "VERDICT: prefix");
   assert.equal(code("**PASS 0/1/2 abc1234**"), GATE_EXIT.pass, "markdown bold");
   assert.equal(code("**VERDICT:** PASS 0/1/2 abc1234"), GATE_EXIT.pass, "bold around the VERDICT: prefix");
   assert.equal(code("VERDICT: **PASS 0/1/2 abc1234**"), GATE_EXIT.pass, "bold around the verdict after the prefix");
   assert.equal(code("Findings first.\nPASS 0/1/2 abc1234"), GATE_EXIT.pass, "verdict on the last line");
   const fail = evaluateVerdictGate({ agent: rev, lastMessage: "FAIL H abc1234", tip });
-  assert.equal(fail.code, GATE_EXIT.fail);
-  assert.match(fail.reason, /highest severity H/);
+  assert.equal(fail.code, GATE_EXIT.noVerdict);
   assert.equal(code("PASS"), GATE_EXIT.noVerdict, "bare PASS has no hash");
   assert.equal(code("VERDICT: PASS 0/1/2"), GATE_EXIT.noVerdict, "VERDICT: prefix without a hash");
   assert.equal(code("The review FAILed because of a stale lock"), GATE_EXIT.noVerdict, "FAIL inside prose is not a verdict line");
@@ -540,22 +542,13 @@ test("extractVerdictLine and digestVerdictText: a docs-target line is kept byte-
   assert.ok(inverted.text.startsWith("PASS 0/0/0 EXP3.md — VERDICT-MISMATCH: digest said FAIL"), inverted.text);
 });
 
-test("evaluateVerdictGate: a docs target only passes when nothing is gated; with a tip/branch it is a stale hash (idea-382 H1)", () => {
-  const rev = { id: "rn-r", title: "Review - Gemini", labels: { profile: "Review - Gemini" } };
-  // no tip, no branch -> a docs-only review passes
-  const docs = evaluateVerdictGate({ agent: rev, lastMessage: "PASS 0/0/0 docs:docs/lanes/perfection/EXP3.md", tip: "", branch: "" });
-  assert.equal(docs.code, GATE_EXIT.pass);
-  assert.match(docs.reason, /docs target/);
-  // a tip is supplied -> a docs target cannot gate a code branch
-  const gated = evaluateVerdictGate({ agent: rev, lastMessage: "PASS 0/0/0 notes.md", tip: "ecba3231f00d1234567890abcdef1234567890ab", branch: "unit-code" });
-  assert.equal(gated.code, GATE_EXIT.staleHash);
-  assert.match(gated.reason, /docs target can't gate a code branch/);
-  // a branch alone (unresolved tip) is still gating -> stale
-  const bareBranch = evaluateVerdictGate({ agent: rev, lastMessage: "PASS 0/0/0 EXP3.md", tip: "", branch: "unit-x" });
-  assert.equal(bareBranch.code, GATE_EXIT.staleHash);
-  // a FAIL docs target still fails closed
-  const fail = evaluateVerdictGate({ agent: rev, lastMessage: "FAIL 1/0/0 docs:docs/lanes/x/SPEC.md", tip: "ecba3231f00d" });
-  assert.equal(fail.code, GATE_EXIT.fail);
+test("a legacy docs path is display-only and cannot approve a plan or a branch", () => {
+  const agent = { labels: { profile: "Review" } };
+  for (const lastMessage of ["PASS 0/0/0 docs:docs/PLAN_X.md", "PASS 0/0/0 notes.md"]) {
+    for (const target of [{}, { branch: "unit-x", tip: "a".repeat(40) }, { planSha: "a".repeat(64) }]) {
+      assert.equal(evaluateVerdictGate({ agent, lastMessage, ...target }).code, GATE_EXIT.noVerdict);
+    }
+  }
 });
 
 test("digestVerdictText: new forms are copied byte-for-byte and the word is still recognized", () => {
@@ -639,4 +632,164 @@ test("evaluateVerdictGate skips transport-noise lines but still needs PASS H/M/L
   assert.equal(evaluateVerdictGate({ agent, lastMessage: `${noise}PASS 0/0/0 ffff111`, tip }).code, 3);
   assert.equal(evaluateVerdictGate({ agent, lastMessage: `${noise}VERDICT: PASS 0/0/0`, tip }).code, 2);
   assert.equal(evaluateVerdictGate({ agent, lastMessage: `Some prose\nPASS 0/0/0 abc1234`, tip }).code, 0, "the verdict on the last line counts");
+});
+
+// B4: one typed line, independently checked against a branch or the plan bytes.
+const reviewer = { id: "rn-review", labels: { profile: "Review" } };
+test("review prompts specify numeric counts, code ranges and plan content hashes", async () => {
+  const { buildDefaultPackNotesMap } = await import("../server/profiles.mjs");
+  const notes = buildDefaultPackNotesMap();
+  for (const profile of ["Review - Sonnet", "Review - Gemini"]) {
+    assert.match(notes[profile], /numeric high\/medium\/low/);
+    assert.match(notes[profile], /<base>\.\.<tip>/);
+    assert.match(notes[profile], /plan:<sha256>/);
+  }
+});
+
+test("typed range preserves both endpoints and counts in gate, watch and recorded review", () => {
+  const tip = "b".repeat(40);
+  const line = "PASS 0/2/3 aaaaaaa..bbbbbbb";
+  const lastMessage = "Findings first.\n" + line;
+  const res = evaluateVerdictGate({ agent: reviewer, lastMessage, tip });
+  assert.equal(res.code, GATE_EXIT.pass);
+  assert.deepEqual(res.review, { kind: "code", verdict: "PASS", high: 0, medium: 2, low: 3, base: "aaaaaaa", sha: "bbbbbbb", line });
+  assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip: "a".repeat(40) }).code, GATE_EXIT.staleHash);
+  const stamped = { labels: { profile: "Review", "vs.review-base": "c".repeat(40) } };
+  assert.equal(evaluateVerdictGate({ agent: stamped, lastMessage, tip }).code, GATE_EXIT.staleHash);
+  assert.equal(attestedVerdict({ worker: stamped, workerText: lastMessage }), null);
+  assert.equal(itemVerdict({ kind: "agent", final: lastMessage }), line);
+  const entry = { type: "done", verdict: attestedVerdict({ worker: reviewer, workerText: lastMessage }) };
+  assert.equal(latestRecordedVerdict([entry], tip).line, line);
+  assert.equal(latestRecordedVerdict([entry], "a".repeat(40)), null);
+  assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage, tip }).line, line);
+});
+
+test("unparseable, ambiguous or partial verdicts never yield a binding PASS", () => {
+  const tip = "a".repeat(40);
+  const pass = "PASS 0/0/0 aaaaaaa";
+  for (const lastMessage of [
+    "", "Reported R2 PASS (aaaaaaa)", "PASS 0/0 aaaaaaa", "PASS H aaaaaaa",
+    "PASS 999999999999999999/0/0 aaaaaaa", pass + "..", pass + "...bbbbbbb", pass + "..HEAD",
+    pass + "-dirty", pass + "/foo", "**" + pass, pass + " FAIL", pass + "\nFAIL no counts", pass + "\n" + pass,
+    pass + "\nPASS 0/0/1 bbbbbbb", "PASS 0/0/0 plan:" + "a".repeat(63),
+  ]) {
+    assert.equal(reviewVerdict(lastMessage), null, lastMessage);
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.noVerdict, lastMessage);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }), null, lastMessage);
+    assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage, tip }), null, lastMessage);
+    assert.equal(itemVerdict({ kind: "agent", final: lastMessage || "no verdict", report: pass }), null, lastMessage);
+  }
+});
+
+test("typed FAIL beats a PASS line, test counts and an inverted watch or digest summary", () => {
+  const tip = "b".repeat(40);
+  const pass = "PASS 0/0/0 bbbbbbb";
+  const fail = "FAIL 0/1/0 aaaaaaa..bbbbbbb";
+  const lastMessage = [pass, "Tests 65/65 pass", fail].join("\n");
+  const item = { kind: "agent", ref: reviewer.id, state: "done", final: lastMessage, report: pass };
+  assert.equal(itemVerdict(item), fail);
+  assert.equal(verdictBlock({ items: [item] }).split("\n")[1], "- agent rn-review: " + fail);
+  assert.equal(digestVerdictText({ workerText: lastMessage, digestText: pass, reviewer: true }).verdictLine, fail);
+  assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.fail);
+  const verdict = attestedVerdict({ worker: reviewer, workerText: lastMessage });
+  assert.equal(latestRecordedVerdict([{ type: "done", text: pass, verdict }], tip).verdict, "FAIL");
+  assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage, tip }).verdict, "FAIL");
+  assert.equal(latestRecordedVerdict([{ type: "done", verdict: { ...verdict, line: lastMessage } }], tip), null);
+});
+
+test("watch without a timeline uses the attested line over an inverted summary", () => {
+  const line = "FAIL 0/0/1 aaaaaaa..bbbbbbb";
+  const done = { type: "done", ts: "2026-12-17T12:00:00Z", agent: "digest", text: "PASS 0/0/0 bbbbbbb",
+    verdict: { reviewer: reviewer.id, line } };
+  const item = { kind: "agent", ref: reviewer.id };
+  const info = classifyItem(item, { createdAt: done.ts }, {
+    now: Date.parse(done.ts), reports: new Map([[item.ref, [done]]]), agents: new Map([[item.ref, { status: "idle" }]]),
+  });
+  assert.equal(itemVerdict({ ...item, ...info }), line);
+  assert.equal(itemVerdict({ ...item, report: "PASS 0/0/0 bbbbbbb FAIL" }), null);
+  assert.equal(itemVerdict({ ...item, report: line + " reviewer=Review — notes" }), line);
+});
+
+test("a watch self-report cannot supersede a failed or malformed final", () => {
+  const item = { kind: "agent", ref: reviewer.id };
+  const done = { type: "done", ts: "2026-12-17T12:00:00Z", agent: reviewer.id, text: "PASS 0/0/0 bbbbbbb" };
+  for (const finalText of ["FAIL 1/0/0 bbbbbbb", "FAIL missing counts"]) {
+    const info = classifyItem(item, { createdAt: done.ts }, {
+      now: Date.parse(done.ts), reports: new Map([[item.ref, [done]]]), agents: new Map([[item.ref, { status: "idle", finalText }]]),
+    });
+    assert.equal(itemVerdict({ ...item, ...info }), finalText.includes("missing") ? null : finalText);
+  }
+});
+
+async function jsonVerdict(id, cwd, target, revParse) {
+  let text = "";
+  const code = await commandVerdict({ _: [id], cwd, json: true, ...target }, () => ({
+    withBackend: (_opts, fn) => fn(backend),
+  }), { out: chunk => { text += chunk; }, revParse });
+  const result = JSON.parse(text);
+  assert.equal(result.code, code);
+  assert.equal(result.ok, code === 0);
+  assert.equal(result.reviewer, id);
+  return result;
+}
+
+test("vs verdict --plan binds even an untracked plan to its exact bytes and never authorizes code", async () => {
+  const cwd = tmp("vs-verdict-plan-");
+  const plan = "PLAN_X.md";
+  const bytes = Buffer.from("Version 1\r\n");
+  const sha = createHash("sha256").update(bytes).digest("hex");
+  writeFileSync(path.join(cwd, plan), bytes);
+  const line = "PASS 0/0/2 plan:" + sha;
+  const id = await worker(line, { profile: "Review" });
+  const result = await jsonVerdict(id, cwd, { plan });
+  assert.equal(result.code, GATE_EXIT.pass);
+  assert.deepEqual(result.review, { kind: "plan", sha, base: null, line, verdict: "PASS", high: 0, medium: 0, low: 2 });
+  const failed = await worker("FAIL 0/1/0 plan:" + sha, { profile: "Review" });
+  assert.equal((await jsonVerdict(failed, cwd, { plan })).code, GATE_EXIT.fail);
+  assert.equal((await jsonVerdict(id, cwd, { branch: "HEAD" })).code, GATE_EXIT.staleHash);
+  assert.equal((await jsonVerdict(id, cwd, { plan: "absent.md" })).code, GATE_EXIT.noBranch);
+  await assert.rejects(jsonVerdict(id, cwd, { branch: "HEAD", plan }), /usage: vs verdict/);
+  const code = await worker("PASS 0/0/0 " + sha.slice(0, 7), { profile: "Review" });
+  assert.equal((await jsonVerdict(code, cwd, { plan })).code, GATE_EXIT.staleHash);
+  const verdict = attestedVerdict({ worker: reviewer, workerText: line });
+  assert.equal(latestRecordedVerdict([{ type: "done", verdict }], sha), null);
+  writeFileSync(path.join(cwd, plan), "Version 1\n");
+  assert.equal((await jsonVerdict(id, cwd, { plan })).code, GATE_EXIT.staleHash);
+});
+
+test("vs verdict --branch --json validates the reviewed range and rejects a moved tip", async () => {
+  const cwd = tmp("vs-verdict-range-");
+  const git = (...args) => {
+    const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  git("init", "-q", "-b", "unit-x");
+  const commit = title => {
+    git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", title);
+    return git("rev-parse", "HEAD");
+  };
+  const base = commit("base");
+  const tip = commit("tip");
+  const run = id => jsonVerdict(id, cwd, { branch: "unit-x" });
+  const review = line => worker(line, { profile: "Review" });
+  const id = await review("PASS 0/0/0 " + base + ".." + tip);
+  const result = await run(id);
+  assert.equal(result.code, GATE_EXIT.pass, result.reason);
+  assert.equal(result.target, tip);
+  assert.equal(result.review.base, base);
+  const tips = [tip, base];
+  const moved = await jsonVerdict(id, cwd, { branch: "unit-x" }, () => tips.shift());
+  assert.equal(moved.code, GATE_EXIT.staleHash);
+  assert.match(moved.reason, /moved during verification/);
+  assert.equal((await run(await review("PASS 0/0/0 " + tip + ".." + tip))).code, GATE_EXIT.staleHash);
+  assert.equal((await run(await review("PASS 0/0/0 " + tip + "..bad"))).code, GATE_EXIT.noVerdict);
+  const next = commit("next");
+  assert.equal((await run(id)).code, GATE_EXIT.staleHash);
+  const resolve = resolveInRepo({ cwd });
+  const valid = { type: "done", verdict: { reviewer: id, line: result.review.line } };
+  const invalid = { type: "done", verdict: { reviewer: id, line: "PASS 0/0/0 " + next + ".." + tip } };
+  assert.equal(latestRecordedVerdict([valid], tip, { resolve }).verdict, "PASS");
+  assert.equal(latestRecordedVerdict([valid, invalid], tip, { resolve }).line, valid.verdict.line);
+  assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage: invalid.verdict.line, tip, resolve }), null);
 });

@@ -10,6 +10,8 @@ export interface WatchItem {
   phaseSince?: string;
   reason?: string;
   report?: string;
+  final?: string;
+  verdictLine?: string;
   doneAt?: string;
   stallFiredAt?: string;
   /** idea-160: idle-no-report escalation steps (owner re-ping, Overlord ping) and the one auto-nudge */
