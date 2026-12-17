@@ -7,10 +7,12 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 import { promisify } from "node:util";
 import { AGENT_ID_HEADER, AGENT_TOKEN_HEADER, getLocalToken } from "../server/auth.mjs";
+import { isRegistryOrder } from "../server/headroom-spill.mjs";
 import { resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { loadRoles } from "../server/profiles-v2.mjs";
 import { saveRoles } from "../server/roles-api.mjs";
 import { liveRoles, roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
+import { STAKES_VALUES } from "../server/stakes-ladder.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
 const home = process.env.VIBESQUAD_HOME;
@@ -92,6 +94,51 @@ test("forbidden and invalid requests leave even a v1 file byte-identical", async
     assert.ok((await post(both)).status >= 400);
     assert.equal(read(), bad);
   }
+});
+
+test("chain writes round-trip through Settings and reject unsupported pools atomically", async () => {
+  seed({ profiles: [] });
+  assert.equal((await post(both)).status, 200);
+  const { roles } = JSON.parse(read());
+  const patch = Object.fromEntries(both.roles.map(key => [key, { providers: roles[key].providers }]));
+  saveRoles(patch, profilesPath);
+  const saved = loadRoles(profilesPath).roles;
+  for (const key of both.roles) assert.deepEqual(saved[key].providers, order);
+
+  const original = read();
+  for (const pool of ["agy-claude", "opencode-qwen", "opencode-llama"]) {
+    const response = await post({ roles: both.roles, providers: ["codex", pool] });
+    assert.equal(response.status, 400, pool);
+    assert.equal(read(), original);
+  }
+});
+
+test("restoring registry order clears the explicit flag and resumes capability ranking", async () => {
+  seed({ profiles: [] });
+  assert.equal((await post(both)).status, 200);
+  assert.equal(JSON.parse(read()).roles.lead.providersExplicit, true);
+  assert.equal(roleSpawnConfig("lead", { profilesPath }).spawnCfg.provider, "claude");
+
+  const providers = ["antigravity-cli", "codex", "claude"];
+  assert.equal((await post({ roles: ["lead"], providers })).status, 200);
+  const { roles } = JSON.parse(read());
+  assert.equal(Object.hasOwn(roles.lead, "providersExplicit"), false);
+  assert.equal(roles.brainstorm.providersExplicit, true);
+  assert.equal(isRegistryOrder("lead", loadRoles(profilesPath).roles.lead.providers), true);
+  assert.equal(roleSpawnConfig("lead", { profilesPath }).spawnCfg.provider, "antigravity-cli");
+  const preview = JSON.parse((await cli("--roles", "--json")).stdout);
+  assert.equal(preview.roles.find(r => r.key === "lead").capabilities["antigravity-cli"].rank, 1);
+});
+
+test("Claude-only Review warns about missing independent reviewers at all four stakes", async () => {
+  seed({ profiles: [] });
+  const response = await post({ roles: ["review"], providers: ["claude"] });
+  assert.equal(response.status, 200);
+  const { reviewCoverageWarnings } = await response.json();
+  assert.equal(reviewCoverageWarnings.length, 4);
+  assert.deepEqual(reviewCoverageWarnings, STAKES_VALUES.map(stakes => ({
+    writerFamily: "claude", stakes, reason: "no-independent-reviewer",
+  })));
 });
 
 test("concurrent mode and chain writes retain raw customizations and omitted roles", async () => {

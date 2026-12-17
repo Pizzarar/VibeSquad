@@ -10,7 +10,8 @@
 // other fault (fs, lock) = the caller's serverError (500, logged, generic). Writes run under a file lock (handler).
 import { existsSync, readFileSync } from "node:fs";
 import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
-import { ROUTE_POOLS, providerModeKey, providerSwitchIds } from "./provider-registry.mjs";
+import { ROUTE_POOLS, providerModeKey } from "./provider-registry.mjs";
+import { isRegistryOrder } from "./headroom-spill.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { readCappedProviders } from "./provider-failover.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
@@ -179,12 +180,11 @@ function preserveDisabledRoleFields(raw, stored, disabled) {
 export function saveProviderChain({ roles, providers }, profilesPath, lock) {
   if (!Array.isArray(roles) || !roles.length) throw bad("Expected at least one role");
   if (!Array.isArray(providers) || !providers.length) throw bad("Expected at least one provider");
-  const ids = new Set(providerSwitchIds());
   const chain = providers.map(raw => {
     // Exact registry aliases only. routeProviderFamily alone also accepts model prefixes.
     if (typeof raw !== "string") throw bad("Provider IDs must be strings");
     const id = providerModeKey(raw);
-    if (!id || !ids.has(id)) throw bad(`Unknown provider or route pool "${raw}"`);
+    if (!id || !isRoleProvider(id)) throw bad(`Unknown or unsupported role provider "${raw}"`);
     return id;
   });
   if (new Set(chain).size !== chain.length) throw bad("Duplicate provider in chain");
@@ -218,7 +218,10 @@ export function saveProviderChain({ roles, providers }, profilesPath, lock) {
     if (own(doc.roles, stored) && !isObj(doc.roles[stored])) throw httpError(409, `Invalid stored role "${key}"`);
     before[key] = current[key].providers;
     after[key] = chain;
-    doc.roles[stored] = { ...(doc.roles[stored] ?? current[key]), providers: chain, providersExplicit: true };
+    const role = { ...(doc.roles[stored] ?? current[key]), providers: chain };
+    if (isRegistryOrder(key, chain)) delete role.providersExplicit;
+    else role.providersExplicit = true;
+    doc.roles[stored] = role;
   }
   if (raw && migration.changed) backupProfilesFile(path, raw);
   lock.assertOwned();

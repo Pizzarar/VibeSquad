@@ -133,7 +133,9 @@ The owner or Overlord can replace the whole provider list for one role or severa
 vs profiles chain set lead,brainstorm claude antigravity-cli codex
 ```
 
-Use `--json` for the saved chains and Review coverage warnings. The server accepts exact registered provider and pool IDs and aliases such as `openai` for `codex`. Empty lists, unknown keys and duplicates after canonicalization reject the entire request. The POST to `/__vibesquad/providers/chain` shares the provider mode authorization, file lock and audit path. It backs up a v1 file before migrating and saves all changes in a single atomic rename. Each selected v2 role keeps its order in `providers`. The `providersExplicit` flag prevents an intentional order matching a historical default from being upgraded on reload.
+Use `--json` for the saved chains and Review coverage warnings. Choose providers and pools supported by the Settings role editor. The server resolves exact aliases such as `openai` to `codex`. Empty lists, unsupported providers, unknown keys and duplicates after canonicalization reject the entire request.
+
+The POST to `/__vibesquad/providers/chain` shares the provider mode authorization, file lock and audit path. It backs up a v1 file before migrating and saves all changes in a single atomic rename. Each selected v2 role keeps its order in `providers`. The `providersExplicit` flag protects custom orders matching historical defaults on reload. Restoring the current registry order clears the flag so future default upgrades apply.
 
 A custom chain takes precedence over capability rank for automatic role spawns and role-based successors. Setting the exact current registry order restores capability ranking for known rungs. Explicit picks and inherited named profiles retain their existing behavior. Modes, tier and Review eligibility, hosted pools, quota and available headroom still affect the result. Inspect the saved order with `vs profiles --roles`. The example leaves Pre-check unchanged.
 
