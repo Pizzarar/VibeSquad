@@ -102,8 +102,10 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
   );
 }
 
-export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss }: {
+export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onActionable }: {
   teamId: string; laneId?: string; proposalId: string; onDismiss?: () => void;
+  /** False once the proposal no longer needs the owner (authorized, or the authorize just landed). Mid-Undo stays true. */
+  onActionable?: (actionable: boolean) => void;
 }) {
   const owner = useDeviceRole() === "owner";
   const [item, setItem] = useState<ApplyItem>();
@@ -129,6 +131,9 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss }: {
       (e: Error) => { if (live) { setPhase("error"); setError(e.message); } });
     return () => { live = false; win.current?.dispose(); };
   }, [load]);
+
+  const actionable = !item || (item.authorizationState !== "authorized" && phase !== "done");
+  useEffect(() => { onActionable?.(actionable); }, [actionable]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   if (dismissed) return null;
   if (!item) return <section className="proposal-apply-card" data-testid="proposal-apply-card" aria-busy={!error}>

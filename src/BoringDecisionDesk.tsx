@@ -12,6 +12,7 @@ import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { cleanTitle } from "./ui";
 import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
+import { useProposalCounts } from "./proposalCounts";
 import {
   applyActivePreset,
   applyAllPreset,
@@ -762,6 +763,7 @@ export function useDecisionRefreshError(): boolean {
 
 export function useDecisionScope(views: TeamView[], folders: FolderDef[], initialProject: string | null) {
   const items = useOpenDecisions();
+  const proposalCounts = useProposalCounts();
   const savedOverrides = useSyncExternalStore(subscribeFilterOverrides, getFilterOverrides, () => EMPTY_OVERRIDES);
   const [session, setSession] = useState<{ project: string | null; overrides: DecisionFilterOverrides } | null>(null);
   useEffect(() => { setSession(null); }, [initialProject]);
@@ -778,9 +780,9 @@ export function useDecisionScope(views: TeamView[], folders: FolderDef[], initia
     if (initialProject) setSession({ project: initialProject, overrides: next });
     else setFilterOverrides(next);
   };
-  const savedPills = useMemo(() => buildDecisionPills(views, folders, items, savedOverrides), [views, folders, items, savedOverrides]);
-  const pills = useMemo(() => initialProject ? buildDecisionPills(views, folders, items, overrides) : savedPills,
-    [views, folders, items, overrides, initialProject, savedPills]);
+  const savedPills = useMemo(() => buildDecisionPills(views, folders, items, savedOverrides, proposalCounts), [views, folders, items, savedOverrides, proposalCounts]);
+  const pills = useMemo(() => initialProject ? buildDecisionPills(views, folders, items, overrides, proposalCounts) : savedPills,
+    [views, folders, items, overrides, proposalCounts, initialProject, savedPills]);
   const visibleIds = useMemo(() => visibleSquadIds(pills.all), [pills.all]);
   const portfolioItems = useMemo(() => filterDecisionItems(items, visibleSquadIds(savedPills.all)), [items, savedPills]);
   const visibleItems = useMemo(() => initialProject ? filterDecisionItems(items, visibleIds) : portfolioItems,
@@ -989,6 +991,14 @@ export function BoringDecisionDesk({
   }, []);
 
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
+  const proposalCounts = useProposalCounts();
+  const waitingProposals = [...visibleIds].reduce((n, id) => n + (proposalCounts[id] ?? 0), 0);
+  const summaryText = (() => {
+    const base = visibleItems.length === 0 && store.items.length > 0 ? "0 open in selected projects" : decisionSummary(visibleItems);
+    if (waitingProposals === 0) return base;
+    const tail = `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting`;
+    return visibleItems.length === 0 ? `No open decisions · ${tail}` : `${base} · ${tail}`;
+  })();
   const visibleViews = useMemo(() => views.filter((v) => visibleIds.has(v.team.id.toLowerCase())), [views, visibleIds]);
 
   const statusGroups = useMemo(() => buildStatusStrip(visibleViews, logsByTeam, now, visibleItems), [visibleViews, logsByTeam, now, visibleItems]);
@@ -1407,7 +1417,7 @@ export function BoringDecisionDesk({
       <header className="boring-decision-head">
         <span className="boring-decision-sub" title="Open decisions = shown in the feed here + off-screen items below">
           <span data-testid="boring-decision-summary">
-            {visibleItems.length === 0 && store.items.length > 0 ? "0 open in selected projects" : decisionSummary(visibleItems)}
+            {summaryText}
           </span>
           {offscreenCount > 0 && (
             <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-offscreen-link" onClick={jumpToOffscreen}>

@@ -43,6 +43,7 @@ const reactUrl = import.meta.resolve("react");
 const stub = (name, body) => writeFileSync(path.join(COMP_DIR, name), `import React from ${JSON.stringify(reactUrl)};\n${body}\n`);
 stub("ContextChip.mjs", "export const ContextChip = () => null;");
 stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
+stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {};");
 stub("chatContext.mjs", "export const openContextAnswer = () => {};");
 stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined;");
 stub("demoFlag.mjs", "export const DEMO = false;");

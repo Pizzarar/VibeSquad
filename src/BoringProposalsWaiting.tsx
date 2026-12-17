@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ProposalApplyCard } from "./ProposalApplyCard";
 import { groupWaiting, isWaiting, mergeWaiting, visibleWaiting, waitingKey, type WaitingRow } from "./proposalsWaiting";
+import { setProposalCounts } from "./proposalCounts";
 import type { ApplyItem } from "./proposalApplyLogic";
 
 const POLL_MS = 15_000;
@@ -42,15 +43,26 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf }: {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key]);
 
+  const [done, setDone] = useState<ReadonlySet<string>>(new Set());  // cards that no longer need action (authorized)
+  const needs = (r: WaitingRow) => !done.has(waitingKey(r));
   const shown = useMemo(() => visibleWaiting(rows, visibleIds, dismissed), [rows, visibleIds, dismissed]);
-  const hidden = rows.filter((r) => !dismissed.has(waitingKey(r))).length - shown.length;
+  const shownNeeding = shown.filter(needs);
+  const hidden = rows.filter((r) => !dismissed.has(waitingKey(r)) && needs(r)).length - shownNeeding.length;
   const groups = useMemo(() => groupWaiting(shown), [shown]);
+  // Counts per Squad for the project pills and the Decide summary: every row that still needs action, filter-independent.
+  const byTeam = useMemo(() => {
+    const out: Record<string, number> = {};
+    for (const r of rows) if (!dismissed.has(waitingKey(r)) && !done.has(waitingKey(r))) out[r.teamId.toLowerCase()] = (out[r.teamId.toLowerCase()] ?? 0) + 1;
+    return out;
+  }, [rows, dismissed, done]);
+  useEffect(() => { setProposalCounts(byTeam); }, [byTeam]);
+  useEffect(() => () => setProposalCounts({}), []);
   const errorTeams = Object.keys(errors).filter((t) => visibleIds.has(t.toLowerCase()));
   if (shown.length === 0 && hidden === 0 && errorTeams.length === 0) return null;
   return (
     <section className="boring-proposals-waiting" data-testid="boring-proposals-waiting" aria-label="Proposals waiting for you">
       <div className="boring-decision-section-head">
-        <h2 className="boring-decision-section-title">Proposals waiting for you · <span data-testid="boring-proposals-waiting-count">{shown.length}</span></h2>
+        <h2 className="boring-decision-section-title">Proposals waiting for you · <span data-testid="boring-proposals-waiting-count">{shownNeeding.length}</span></h2>
         <button type="button" className="boring-decision-refresh" data-testid="boring-proposals-waiting-refresh" onClick={() => void load(true)}>Refresh proposals</button>
       </div>
       {hidden > 0 && (
@@ -65,11 +77,12 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf }: {
       ))}
       {groups.map((g) => (
         <div key={g.teamId} className="boring-proposals-waiting-group" data-testid={`boring-proposals-waiting-group-${g.teamId}`}>
-          <h3 className="boring-proposals-waiting-squad">{nameOf?.(g.teamId) ?? g.teamId} · <span data-testid={`boring-proposals-waiting-group-count-${g.teamId}`}>{g.rows.length}</span></h3>
+          <h3 className="boring-proposals-waiting-squad">{nameOf?.(g.teamId) ?? g.teamId} · <span data-testid={`boring-proposals-waiting-group-count-${g.teamId}`}>{g.rows.filter(needs).length}</span></h3>
           {g.rows.map((r) => (
             <div key={waitingKey(r)} className="boring-proposals-waiting-row" data-testid="boring-proposals-waiting-row"
               onClickCapture={() => touched.current.add(waitingKey(r))}>
               <ProposalApplyCard teamId={r.teamId} laneId={r.laneId} proposalId={r.proposal.id}
+                onActionable={(a) => setDone((d) => { const k = waitingKey(r); if (a === !d.has(k)) return d; const n = new Set(d); if (a) n.delete(k); else n.add(k); return n; })}
                 onDismiss={() => setDismissed((d) => new Set(d).add(waitingKey(r)))} />
             </div>
           ))}
