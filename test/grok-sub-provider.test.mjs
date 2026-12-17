@@ -1,10 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { ACP_PROVIDERS, createAcpAdapter } from '../runner/adapters/acp.mjs';
+import { inspectFirstRunStatus } from '../server/first-run.mjs';
 import { budgetPool } from '../server/provider-budget.mjs';
 import { ROLE_TABLE } from '../server/role-route.mjs';
 import { agentEnv } from '../runner/runner.mjs';
@@ -64,6 +66,27 @@ test('subscription login is a protected home file and the child receives no Grok
   assert.deepEqual(Object.keys(env).filter(k => /grok/i.test(k)), []);
   assert.equal(agentEnv('rn-test', review, base, { provider: 'opencode' }).GROK_API_KEY, 'metered');
   assert.equal(base.GROK_TOKEN, 'other');
+});
+
+test('unified Grok login discovery checks presence without decoding the CLI session', async t => {
+  const home = mkdtempSync(join(tmpdir(), 'vs-grok-login-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const dir = join(home, '.grok');
+  mkdirSync(dir);
+  const status = async () => {
+    const { providers: [provider] } = await inspectFirstRunStatus({
+      registry: { grok: PROVIDERS.grok }, env: { HOME: home, USERPROFILE: home, PATH: '' },
+      augmentPath: async () => [], probeVersions: false,
+    });
+    return provider;
+  };
+  assert.equal((await status()).loggedIn, false);
+  // Only the key name reflects the installed CLI. No schema or expiry is inferred.
+  const session = { 'cursor::session': 'fake-opaque-session' };
+  writeFileSync(join(dir, 'auth.json'), JSON.stringify(session), { mode: 0o000 });
+  const provider = await status();
+  assert.equal(provider.loggedIn, true);
+  assert.ok(!JSON.stringify(provider).includes(session['cursor::session']));
 });
 
 // A scripted ACP peer. No CLI resolution, filesystem login, or network access.

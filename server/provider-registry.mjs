@@ -681,7 +681,8 @@ const providerEntries = {
       wrapped: /(?:^|[\s"'\\/])grok(?:\.(?:exe|m?js|cjs))?["']?\s+agent\s+stdio(?:\s|$)/i,
     },
     setup: { credentials: [GROK_AUTH_FILE] },
-    // The CLI uses its own login. Only the future usage reader may use the explicit override.
+    // Presence only. The unified CLI owns the opaque session (including cursor::session),
+    // expiry and refresh. Only the future usage reader may use the explicit override.
     credentialStore: {
       grokUsage: { integrationId: GROK_SUB_POOL, authFile: "~/" + GROK_AUTH_FILE, envVar: "VS_GROK_SUB_TOKEN" },
     },
