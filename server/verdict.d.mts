@@ -2,7 +2,16 @@ export const VERDICT_LINE_RE: RegExp;
 export const VERDICT_PREFIX_SRC: string;
 export const VERDICT_WRITER_CAPABILITY: "attested-verdict";
 export function extractVerdictLine(text: unknown): string | null;
-export function parseVerdictLine(line: unknown): { verdict: "PASS" | "FAIL"; high: number | null; medium: number | null; low: number | null; severity: "H" | "M" | "L" | null; hash: string } | null;
+export function parseVerdictLine(line: unknown): { verdict: "PASS" | "FAIL"; high: number | null; medium: number | null; low: number | null; severity: "H" | "M" | "L" | null; hash: string; base?: string } | null;
+export type ReviewVerdict = {
+  line: string;
+  verdict: "PASS" | "FAIL";
+  high: number;
+  medium: number;
+  low: number;
+  sha: string;
+} & ({ kind: "code"; base: string | null } | { kind: "plan"; base: null });
+export function reviewVerdict(text: unknown): ReviewVerdict | null;
 export function isDocsTarget(token: unknown): boolean;
 export function firstLine(text: unknown): string;
 export function isReviewerAgent(agent: { id?: string; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined): boolean;
@@ -20,6 +29,7 @@ export const GATE_EXIT: { pass: 0; fail: 1; noVerdict: 2; staleHash: 3; notRevie
 export function evaluateVerdictGate(args: {
   agent: { id?: string; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined;
   lastMessage: unknown;
-  tip: unknown;
+  tip?: unknown;
   branch?: string;
-}): { code: number; ok: boolean; line: string; reason: string };
+  planSha?: string;
+}): { code: number; ok: boolean; line: string; reason: string; review: ReviewVerdict | null };

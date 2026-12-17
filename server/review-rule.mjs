@@ -160,6 +160,9 @@ export function renderReviewRule() {
   ].join(" ");
 }
 
+export const VERDICT_LINE_NOTE =
+  "Start with exactly one plain verdict line. Use PASS or FAIL, numeric high/medium/low finding counts, then the exact target you reviewed. Code format `PASS 0/1/2 <tip>` or `FAIL 1/0/0 <base>..<tip>` with full commit SHAs. For plan reviews (including untracked files), use `PASS 0/0/0 plan:<sha256>` or FAIL with the 64 lowercase hex digits from sha256sum on the reviewed file. Put findings on separate lines below. No markdown, suffix, or path in the verdict.";
+
 /** What a reviewer of this family reviews. */
 export function reviewerDutyText(family) {
   const name = familyLabel(canonicalFamily(family));

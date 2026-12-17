@@ -255,11 +255,19 @@ export async function repoSquads({ cwd = process.cwd(), git = defaultGit, teams 
     .map((t) => String(t.id));
 }
 
-/** idea-883: `git rev-parse <hash>^{commit}` in the repo: the one commit a short hash names here, "" when none or ambiguous. */
+/** Resolve the reviewed tip, requiring a proper ancestor when the verdict names a range.
+ * Used by both vs verdict and the recorded-verdict fallback. */
 export function resolveInRepo({ cwd = process.cwd(), git = defaultGit } = {}) {
-  return (hash) => {
+  const commit = hash => git(["rev-parse", "--verify", "--quiet", `${hash}^{commit}`], cwd).trim();
+  return (hash, base) => {
     try {
-      return git(["rev-parse", "--verify", "--quiet", `${hash}^{commit}`], cwd).trim();
+      const tip = commit(hash);
+      if (base) {
+        const from = commit(base);
+        if (!from.startsWith(base) || from === tip) return "";
+        git(["merge-base", "--is-ancestor", from, tip], cwd);
+      }
+      return tip;
     } catch {
       return "";
     }
