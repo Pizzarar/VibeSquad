@@ -4059,7 +4059,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           team: spawnTeamId || envOrReqLabels.team, lane: crunchLane || spawnLoc?.lane,
           role, kind: kindRaw, workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID,
           promiseRef: reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF,
-          homeDir: baseDir(), baseDir: baseDir(), rootDir: REPO_ROOT,
+          // Scheduler state lives in home. Leave the artifact checkout to the lane registry.
+          homeDir: baseDir(), rootDir: REPO_ROOT,
         });
         // Check the canonical launch target again after every override and
         // stakes rewrite. Profile-derived fields and failover hops are automatic.
