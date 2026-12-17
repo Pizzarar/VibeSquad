@@ -945,7 +945,7 @@ test("read-only worker providers never generate Lead or Brainstorm profiles", as
   const { coordinatorProviders, coordinatorProfiles } = await import("../server/coordinator-profiles.mjs");
   const worker = status => ({ readOnlyWorker: true, modes: [["ask"]], models: [{ id: "worker", status }] });
   const registry = { trialWorker: worker("trial"), activeWorker: worker("active") };
-  assert.deepEqual(coordinatorProviders(registry), []);
+  assert.deepEqual(coordinatorProviders(registry).map(p => p.id), ["trialWorker", "activeWorker"]);
   assert.deepEqual(coordinatorProfiles(registry), []);
   assert.ok(!COORDINATOR_PROFILES.some(p => p.provider === "grok"));
 });

@@ -441,7 +441,7 @@ function coordinatorCustomProviders(opts) {
 
 export function activeCoordinatorProviderIds(opts = {}) {
   return [
-    ...COORDINATOR_PROVIDERS.filter(p => p.status === "active").map(p => p.id),
+    ...COORDINATOR_PROVIDERS.filter(p => p.status === "active" && COORDINATOR_PROFILES.some(profile => profile.provider === p.id)).map(p => p.id),
     ...coordinatorCustomProviders(opts).keys(),
   ].filter(id => effectiveProviderMode(id, opts) === "active");
 }
@@ -465,6 +465,7 @@ export function coordinatorProfileForProvider(role, provider, opts = {}) {
   if (!known) return customCoordinatorProfiles(role, opts).find(p => p.provider === id) ?? null;
   if (known.status !== "active") return null;
   const profile = COORDINATOR_PROFILES.find(p => p.role === role && p.provider === id);
+  if (!profile) return null;
   const name = opts.lane === undefined ? profile.name : inheritedCoordinatorProfile(role, opts.lane, profile.name);
   return COORDINATOR_PROFILES.find(p => p.name === name) ?? profile;
 }

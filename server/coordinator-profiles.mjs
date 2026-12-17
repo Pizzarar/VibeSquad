@@ -32,10 +32,9 @@ export function inheritedCoordinatorProfile(role, lane, name) {
     : name;
 }
 
+// The profiles API and first-run checklist also consume this active/trial catalog.
 export function coordinatorProviders(registry = PROVIDERS) {
   return Object.entries(registry).flatMap(([id, provider]) => {
-    // Worker-only adapters reject Lead and Brainstorm even on an explicit trial pick.
-    if (provider.readOnlyWorker) return [];
     const active = provider.models.filter(m => m.status === "active");
     const model = active.find(m => m.family === provider.family && m.bestRoles?.some(r => r.stakes === "top"))
       ?? active[0] ?? provider.models.find(m => m.status === "trial");
@@ -65,7 +64,8 @@ export function orderedCoordinatorProviders(role, providers = COORDINATOR_PROVID
 }
 
 export function coordinatorProfiles(registry = PROVIDERS) {
-  const providers = coordinatorProviders(registry);
+  // Worker-only adapters reject Lead and Brainstorm even on an explicit trial pick.
+  const providers = coordinatorProviders(registry).filter(({ id }) => !registry[id].readOnlyWorker);
   return ["lead", "brainstorm"].flatMap(role => {
     const profiles = orderedCoordinatorProviders(role, providers).map(({ id: provider, label, model }) => {
       const { coordinator = {}, roleMode, roleEffort, modes, featureValues } = registry[provider];
