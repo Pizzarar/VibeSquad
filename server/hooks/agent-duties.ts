@@ -43,7 +43,7 @@ import {
   resolveLeadWinner,
   topicOf,
 } from "../identity.mjs";
-import { isWorkWakeBlocked } from "../studio-scheduler.mjs";
+import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { tailLinesSync } from "../log-tail.mjs";
@@ -4052,13 +4052,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         // Recheck the actual route with the runner identity, never the request labels.
         const studioCaller = await reviewCaller?.();
+        const studioPromise = reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF;
         const studioWork = assertStudioSpawn({
           callerRole: studioCaller?.role, callerTeam: studioCaller?.team, callerLane: studioCaller?.lane,
           callerIsHub: studioCaller?.overlord || undefined, callerTeams: currentTeams(),
           profile: writerTarget, targetRole: key,
           team: spawnTeamId || envOrReqLabels.team, lane: crunchLane || spawnLoc?.lane,
           role, kind: kindRaw, workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID,
-          promiseRef: reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF,
+          promiseRef: studioPromise,
           // Scheduler state lives in home. Leave the artifact checkout to the lane registry.
           homeDir: baseDir(), rootDir: REPO_ROOT,
         });
@@ -4086,6 +4087,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ...writerRoles, stakes: admission.stakes, caps: {}, usageList,
           });
           if (reason) refuseSpawnRoute(reviewerRefusal(finalFam, reason));
+        }
+        if (studioWork || (role === "worker" && studioPromise)) {
+          const brief = buildWorkerBrief(studioWork, {
+            homeDir: baseDir(), rootDir: REPO_ROOT, project: spawnTeamId || envOrReqLabels.team || studioCaller?.team,
+            lane: crunchLane || spawnLoc?.lane, promiseRef: studioPromise,
+          });
+          if (brief) {
+            next.systemPrompt = [next.systemPrompt ?? rawSysPrompt, defangPromptFences(brief)].filter(Boolean).join("\n\n");
+            changed = true;
+          }
         }
         if (studioWork) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.work-id": studioWork };

@@ -213,7 +213,11 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
     if (revoke) {
       await mutate("proposals/revoke-authorization", { proposalId: proposal.id });
     } else if (proposal.promise && proposal.authorizationState !== "authorized") {
-      await mutate("proposals/authorize", { proposalId: proposal.id, revision: proposal.revision });
+      if (proposal.targetSha) {
+        await mutate("proposals/authorize", { proposalId: proposal.id, revision: proposal.revision, targetSha: proposal.targetSha });
+      } else {
+        await mutate("proposals/authorize", { proposalId: proposal.id, revision: proposal.revision });
+      }
     }
   };
 
@@ -303,6 +307,8 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
           {details && (
             <>
               <p style={{ whiteSpace: "pre-wrap" }}>{details.summary}</p>
+              {details.targetSha && <p>Target <code>{details.targetSha}</code></p>}
+              {details.corrections?.map(c => <p key={c.revision}>Correction (rev {c.revision}) · {c.text}</p>)}
               {!!details.sourceRefs?.length && <details>
                 <summary>Captured notes · {details.sourceRefs.length}</summary>
                 {details.sourceRefs.map(({ sourceRef, text }, index) => (

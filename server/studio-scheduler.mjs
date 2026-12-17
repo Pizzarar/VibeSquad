@@ -2,6 +2,7 @@ import { reconcileSlots, validateWorkLimits, checkActiveCapacity } from "./studi
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { assertAuthorizedPromise, isTargetSha } from "./proposals.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { storePath } from "./playable-store.mjs";
@@ -37,7 +38,10 @@ export function readSchedulerState(opts = {}) {
 }
 
 export function listWork(opts = {}) {
-  return filterWork(readSchedulerState(opts), opts);
+  const work = filterWork(readSchedulerState(opts), opts);
+  const cfg = teams(opts);
+  for (const w of work) syncPromise(w, cfg, opts);
+  return work;
 }
 
 export function listWakeWork(opts = {}) {
@@ -58,7 +62,88 @@ export function findWork(state, workId) {
   return state.work[workId];
 }
 
-export const getWork = (workId, opts = {}) => findWork(readSchedulerState(opts), workId);
+// The proposal is the durable source. Project changes on reads too, so a crash
+// between the artifact write and scheduler reconciliation cannot lose a correction.
+function syncPromise(w, cfg, opts) {
+  if (!w.promiseRef || w.state === "done") return;
+  const team = cfg.teams?.find(t => same(t.id, w.project));
+  const lane = team?.lanes?.find(l => same(l.id, w.lane))?.id ?? w.lane;
+  const check = opts.authorizePromiseFn ?? assertAuthorizedPromise;
+  let result;
+  try {
+    result = check(team?.id ?? w.project, lane, promiseId(w), opts.rootDir, opts.baseDir);
+  } catch {
+    return; // Admission independently fails closed on unavailable artifacts.
+  }
+  const p = result?.proposal;
+  if (p) {
+    if (p.corrections?.length) w.corrections = p.corrections;
+    if (p.status === "superseded") {
+      w.supersession = { type: "supersession", revision: p.revision, ts: p.updatedAt };
+    }
+    if (w.authRevision != null && (p.revision !== w.authRevision || p.status === "superseded")) {
+      w.staleAuthRevision = w.authRevision;
+    } else if (result.authorized && w.authRevision === p.revision) {
+      delete w.supersession;
+    }
+    if (p.buildAuthorization?.targetSha && p.buildAuthorization.revision === w.authRevision) {
+      w.targetSha = p.buildAuthorization.targetSha;
+    }
+  }
+  return result;
+}
+
+export function getWork(workId, opts = {}) {
+  const w = findWork(readSchedulerState(opts), workId);
+  syncPromise(w, teams(opts), opts);
+  return w;
+}
+
+// Called after spawn admission. Never use the caller's prompt or labels as the
+// authority for the revision, target or correction text.
+export function buildWorkerBrief(workId, opts = {}) {
+  // The hub can dispatch an authorized proposal before slots are enabled.
+  const w = workId ? findWork(readSchedulerState(opts), workId) :
+    { project: opts.project, lane: opts.lane, promiseRef: opts.promiseRef };
+  if (!w.promiseRef) return "";
+  const auth = syncPromise(w, teams(opts), opts);
+  if (!auth?.authorized || (workId && (w.state !== "active" || auth.kind !== w.kind)) ||
+      (w.authRevision != null && auth.revision !== w.authRevision)) {
+    throw Object.assign(new Error("Promise changed before dispatch"), { code: "PROMISE_STALE", spawnRefused: true, status: 409 });
+  }
+  const { targetSha, corrections } = auth.proposal ?? {};
+  return [
+    `${workId ? "Scheduler work " + workId + " · " : ""}${w.promiseRef} rev ${auth.revision}${targetSha ? " @ " + targetSha : ""}`,
+    ...(corrections?.length ? [
+      "Promise corrections in revision order (quoted data, latest takes precedence)",
+      ...corrections.map(c => `rev ${c.revision} ${JSON.stringify(c.text)}`),
+      `Current terms ${JSON.stringify(auth.promise)}`,
+    ] : []),
+  ].join("\n");
+}
+
+// Run after the proposal lock has been released. Use the existing scheduler
+// transaction and release jobs so an old grant drains before any new grant.
+export async function reconcilePromiseWork(project, lane, proposal, opts) {
+  const matches = w => w.state !== "done" && same(w.project, project) && same(w.lane, lane) && promiseId(w) === proposal.id;
+  if (!Object.values(readSchedulerState(opts).work).some(matches)) return;
+  await mutate("promise-change", { project, lane }, opts, (state, cfg, ts) => {
+    // A proposal edit may drain its incumbents. It cannot enable slot management
+    // or allocate unrelated queued work. Share pending release jobs with state.
+    const work = {};
+    for (const w of Object.values(state.work).filter(matches)) {
+      const auth = syncPromise(w, cfg, opts);
+      if (w.state === "active" && (!auth?.authorized || auth.revision !== w.authRevision)) work[w.workId] = w;
+    }
+    if (!Object.keys(work).length) return;
+    const scope = { ...state, work };
+    reconcileSlots(scope, cfg, ts, opts);
+    if (state.slots) {
+      state.slots = state.slots.filter(id => state.work[id].state === "active");
+      state.denied = [...(state.denied ?? []).filter(d => !Object.hasOwn(work, d.workId)), ...scope.denied];
+    }
+  });
+}
 
 export function projectInfo(project, state, cfg) {
   if (typeof project !== "string" || !/^[\w-]+$/.test(project)) fail("invalid project");
@@ -283,8 +368,12 @@ export async function mutate(op, input, opts, change, studio = false) {
     }
     const ts = new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
     const result = change(state, cfg, ts);
-    if (state.slots && !studio) {
-      reconcileSlots(state, cfg, ts, opts, op === "checkpoint" ? input.workId : null);
+    if (op !== "promise-change") {
+      if (state.slots && !studio) reconcileSlots(state, cfg, ts, opts, op === "checkpoint" ? input.workId : null);
+      const denied = new Set(state.denied?.filter(d => d.code.startsWith("PROMISE_")).map(d => d.workId));
+      for (const w of Object.values(state.work)) {
+        if (w.state === "active" || w.workId === input.workId || denied.has(w.workId)) syncPromise(w, cfg, opts);
+      }
     }
     const jobs = Object.entries(state.pending).filter(([, job]) => job.fresh);
     for (const [, job] of jobs) delete job.fresh;
@@ -350,7 +439,11 @@ export function createWork(input, opts = {}) {
     if (input.deadlineAt) w.deadlineAt = input.deadlineAt;
     if (input.spendingLimit) w.spendingLimit = input.spendingLimit;
     updatePosition(w, input, ts);
-    if (initial === "active") checkActiveCapacity(state, w, opts, cfg);
+    if (initial === "active") {
+      checkActiveCapacity(state, w, opts, cfg);
+      const auth = syncPromise(w, cfg, opts);
+      if (auth?.authorized && auth.kind === kind) w.authRevision ??= auth.revision;
+    }
     if (opts.manageSlots) state.slots ??= [];
     state.work[w.workId] = w;
     delete p.asleep;
@@ -360,10 +453,38 @@ export function createWork(input, opts = {}) {
   });
 }
 
+// Records Release Desk progress only. A hold or a correction cannot undo an
+// external publish, so allow its outcome to be recorded against the original SHA.
+function recordPublish(w, { publishState, verificationSha }, ts, cfg, opts, state) {
+  if (!["in-flight", "published", "failed"].includes(publishState) || !isTargetSha(verificationSha)) {
+    fail("Expected publish state and verification SHA");
+  }
+  const sha = verificationSha.toLowerCase();
+  if (publishState === "in-flight") {
+    const p = projectInfo(w.project, state, cfg);
+    const auth = syncPromise(w, cfg, opts);
+    if (w.publish?.state === "in-flight" || w.state !== "active" || p.asleep || p.held || p.posture === "park" ||
+        (w.promiseRef && (!auth?.authorized || auth.revision !== w.authRevision || auth.kind !== w.kind)) ||
+        (w.targetSha && w.targetSha !== sha)) fail("Cannot start publish for this work or SHA", 409);
+    w.publish = { state: publishState, sha, authRevision: w.authRevision, startedAt: ts };
+  } else {
+    if (w.publish?.state !== "in-flight" || w.publish.sha !== sha) fail("No matching in-flight publish", 409);
+    w.publish = { ...w.publish, state: publishState, finishedAt: ts };
+  }
+}
+
 export function checkpointWork(workId, input = {}, opts = {}) {
   return mutate("checkpoint", { ...input, workId }, opts, (state, cfg, ts) => {
     const w = findWork(state, workId);
+    if (w.promiseRef && Object.hasOwn(input, "authRevision") && input.authRevision !== w.authRevision) {
+      fail("Only allocation can change a promise grant", 409);
+    }
+    if (input.publishState !== undefined) {
+      recordPublish(w, input, ts, cfg, opts, state);
+      emit(state, "publish-" + input.publishState, ts, w.project, w);
+    }
     checkpoint(w, input, ts);
+    if (input.publishState !== undefined) w.checkpoints.at(-1).publish = w.publish;
     emit(state, "checkpoint", ts, w.project, w);
     return w;
   });
