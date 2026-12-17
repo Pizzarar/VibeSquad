@@ -484,8 +484,16 @@ export function isProfileDisabled(p, opts = {}) {
   return !!p && isModelAutoDisabled(p.provider, p.model, opts);
 }
 
+// A dedicated runner and its pool share a quota even before a model is selected.
+function quotaPoolOf(id) {
+  const family = normalizeProviderFamily(id);
+  return PROVIDERS[family]?.capPool ?? family;
+}
+
 function matchesProvider(entry, targetFamily) {
   if (!entry || typeof entry !== "object" || !targetFamily) return false;
+  // A metered xAI report can also be labelled "Grok". Only trust the account key.
+  if (targetFamily === GROK_SUB_POOL) return quotaPoolOf(entry.id ?? entry.provider ?? entry.sourceId) === targetFamily;
   const kin = capKin(targetFamily); // shared by every usageProviders caller (agent-duties, spawn-route, brainstorm)
   const candidates = [entry.id, entry.sourceId, entry.provider, entry.name, entry.sourceLabel];
   for (const c of candidates) {
@@ -837,7 +845,7 @@ export function quotaWindowCaps(usageProviders = []) {
 // A shared lineage is not proof of available Grok Build usage. Check the subscription
 // itself, and age any snapshot retained by a caller since liveQuotaUsage read it.
 function grokUsageKnown(entry, now, hard) {
-  if ((entry?.id ?? entry?.provider) !== GROK_SUB_POOL || !["", "ok"].includes(usageEntryStatus(entry))) return false;
+  if (!["", "ok"].includes(usageEntryStatus(entry))) return false;
   return [entry, ...usageEntryWindows(entry)].some(w => {
     if (!Number.isFinite(w?.usedPct) || w.usedPct < 0) return false;
     if (w.resetsAt != null && !(Date.parse(w.resetsAt) > now)) return false;
@@ -857,7 +865,7 @@ function grokUsageKnown(entry, now, hard) {
  * QUOTA_READING_MAX_AGE_MS), so a stale row reads as no row (C fu1 L4: the soft pass ranks no-row families last).
  */
 export function isProviderOverQuota(providerId, usageProviders = [], threshold = QUOTA_FAILOVER_THRESHOLD, opts = {}) {
-  const targetFamily = normalizeProviderFamily(providerId);
+  const targetFamily = quotaPoolOf(providerId);
   if (!targetFamily) {
     return { overQuota: false, reason: null, usedPct: null, softOverQuota: false, softThreshold: null, softReason: null, hasRow: false };
   }
@@ -891,7 +899,12 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   // Manual caps and provider faults bind both automatic routes and explicit pins.
   if (targetFamily === GROK_SUB_POOL && !["unavailable", "error", "exhausted"].includes(usageEntryStatus(entry))
       && !matching.some(item => grokUsageKnown(item, opts.now ?? Date.now(), limitThreshold))) {
-    return { status: "unknown", overQuota: !opts.explicitPick, autoCapOnly: true, reason: opts.explicitPick ? null : "grok-sub usage unknown",
+    // A settings/cap lookup without a workload reports only configured blocks.
+    // Routing (poolQuota) always specifies whether the pick is explicit.
+    const policyOnly = !entry && opts.explicitPick == null && !opts.role && !opts.kind && !opts.stakes &&
+      (opts.cappedProviders || opts.useDiskCaps || opts.profilesPath || opts.routingModes || opts.modes || opts.disabledProviders);
+    const blocked = !opts.explicitPick && !policyOnly;
+    return { status: "unknown", overQuota: blocked, autoCapOnly: true, reason: blocked ? "grok-sub usage unknown" : null,
       usedPct: null, softOverQuota: false, softThreshold: null, softReason: null, hasRow: false };
   }
 
@@ -994,8 +1007,8 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
 }
 
 export function poolQuota(pool, usage, opts = {}) {
-  const options = { ...opts, now: opts.now ?? Date.now() };
-  const hard = quotaHardLine(normalizeProviderFamily(pool), opts.threshold, options);
+  const options = { ...opts, now: opts.now ?? Date.now(), explicitPick: opts.explicitPick ?? false };
+  const hard = quotaHardLine(quotaPoolOf(pool), opts.threshold, options);
   const q = isProviderOverQuota(pool, usage, opts.threshold, options);
   return { ...q, hard, softThreshold: isInterruptibleWork(opts) ? null : q.softThreshold };
 }

@@ -152,9 +152,10 @@ export function quotaSnapshot(usageList, extra = [], opts = {}) {
   for (const pool of poolIds(extra)) {
     const q = poolQuota(pool, usageList, options);
     quota[pool] = q;
-    // Unknown limits exclude automatic rungs. A manual-only trial has no rung
-    // and must remain pinnable even for consumers of the caps-only API.
-    if (q.overQuota && !(q.status === "unknown" && !automatic.has(pool))) caps.push(pool);
+    // An extra runner or pool supplied for a pin is not an automatic rung.
+    // Keep unknown usage in quota for the walk, out of a trial's hard caps.
+    if (q.status === "unknown" && !DEFAULT_TIER_LADDER[pool]) continue;
+    if (q.overQuota) caps.push(pool);
     else if (!disabled.has(pool) && automatic.has(pool) && !isInterruptibleWork(opts)) {
       if (q.softOverQuota) softCaps[pool] = q.softReason;
       if (!Number.isFinite(q.usedPct)) unknown.push(pool);
