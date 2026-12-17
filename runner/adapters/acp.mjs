@@ -379,6 +379,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       });
       let sessionId = null;
       let sessionReady = false;
+      let reportedMode;
+      let wakeModeCheck;
       let promptInFlight = false;
       let imageCapable = false;
       let cancelling = false; // cancel() sent: the aborted prompt's rejection and a following exit are ours, never an upstream failure
@@ -470,7 +472,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           const u = m.params?.update ?? {};
           switch (u.sessionUpdate) {
             case 'current_mode_update':
-              if (readOnly && sessionReady && !stopped && u.currentModeId !== meta.acpMode) {
+              if (!readOnly || !sessionId || m.params.sessionId !== sessionId) break;
+              reportedMode = u.currentModeId;
+              wakeModeCheck?.();
+              if (sessionReady && !stopped && reportedMode !== meta.acpMode) {
                 stopped = true;
                 emit('error', { message: `${name} left required mode ${meta.acpMode}` });
                 killTree(child);
@@ -533,6 +538,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         interruptMeter();
         clearTimeout(shutdownTimer);
         lifetime.abort(error);
+        wakeModeCheck?.();
         for (const p of pending.values()) p.reject(error);
         pending.clear();
         for (const change of effortChanges.splice(0)) change.reject(error);
@@ -700,13 +706,32 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         }
         // The profile mode is this provider's own ACP mode (meta.acpMode); apply it only if the agent advertises it.
         const modes = (s.modes?.availableModes ?? []).map((m) => m.id);
-        let mode = s.modes?.currentModeId;
+        let mode = reportedMode ?? s.modes?.currentModeId;
         // Never send a prompt in the default mode when a mandatory mode is absent or rejected.
         if (readOnly && !modes.includes(meta.acpMode)) throw new Error(`${name} does not offer required mode ${meta.acpMode}`);
         if (meta.acpMode && s.modes && !modes.includes(meta.acpMode)) emit('stderr', { line: `mode "${meta.acpMode}" not offered by ${name}; using ${mode ?? 'its default'}` });
         if (meta.acpMode && modes.includes(meta.acpMode) && meta.acpMode !== mode) {
           try {
-            await request('session/set_mode', { sessionId, modeId: meta.acpMode });
+            reportedMode = undefined;
+            const state = await request('session/set_mode', { sessionId, modeId: meta.acpMode });
+            if (readOnly) {
+              // Require positive confirmation. current_mode_update can arrive
+              // on either side of an empty RPC acknowledgement.
+              const current = state?.modes?.currentModeId ?? state?.currentModeId;
+              if (!current && !reportedMode) {
+                await new Promise(resolve => {
+                  const timer = setTimeout(resolve, 1000);
+                  wakeModeCheck = () => { clearTimeout(timer); resolve(); };
+                });
+                wakeModeCheck = undefined;
+              }
+              lifetime.signal.throwIfAborted();
+              if ((reportedMode ?? current) !== meta.acpMode ||
+                  (current != null && current !== meta.acpMode) ||
+                  (state?.sessionId != null && state.sessionId !== sessionId)) {
+                throw new Error(`${name} did not confirm required mode ${meta.acpMode}`);
+              }
+            }
             mode = meta.acpMode;
           } catch (e) {
             if (readOnly) throw e;

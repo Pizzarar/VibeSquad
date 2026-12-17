@@ -149,6 +149,7 @@ export function workerRecords(env = process.env) {
   const vs = env.VIBESQUAD_HOME || path.join(home, '.vibesquad');
   const files = [env.VIBESQUAD_PROFILES_PATH, env.VIBESQUAD_CAPPED_PROVIDERS_PATH,
     path.join(vs, 'profiles.json'), path.join(vs, 'stakes-ladder.json'), path.join(vs, 'capped-providers.json')];
+  // Grok auto-runs reads without permission prompts. E5 must verify credential read protection before any row goes active.
   for (const { setup, credentialStore } of Object.values(PROVIDERS)) {
     // Same data and legacy config roots as runner/limits.mjs.
     if (credentialStore?.directory) {

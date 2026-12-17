@@ -86,7 +86,7 @@ test('unified Grok login discovery checks presence without decoding the CLI sess
 });
 
 // Scripted ACP peer using a private fake home, without CLI resolution or network access.
-function fixture(t, { mode = 'ask', reject = false, current = 'grok-4.7' } = {}) {
+function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7' } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'vs-grok-peer-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const file = writeGrokLogin(home);
@@ -111,7 +111,18 @@ function fixture(t, { mode = 'ask', reject = false, current = 'grok-4.7' } = {})
           ['grok-4.7', 'grok-4.6', 'grok-4.5', 'auto', 'claude-opus-5-5', 'gpt-6', 'composer-2.5'].map(modelId => ({ modelId })) };
         return reply({ id, result: { sessionId: 'fixture', modes, models } });
       }
-      if (m.method === 'session/set_mode' && reject) return reply({ id, error: { code: -1, message: 'mode refused' } });
+      if (m.method === 'session/set_mode') {
+        if (confirmation === 'reject') return reply({ id, error: { code: -1, message: 'mode refused' } });
+        if (confirmation === 'state') return reply({ id, result: { modes: { currentModeId: 'ask' } } });
+        const update = () => reply({ method: 'session/update', params: {
+          sessionId: confirmation === 'foreign' ? 'another' : 'fixture',
+          update: { sessionUpdate: 'current_mode_update', currentModeId: 'ask' },
+        } });
+        if (['update', 'foreign', 'conflict'].includes(confirmation)) update();
+        if (confirmation === 'conflict') return reply({ id, result: { modes: { currentModeId: 'default' } } });
+        if (confirmation === 'late') setImmediate(update);
+        return reply({ id, result: {} });
+      }
       if (m.method === 'session/prompt') {
         for (const [i, toolCall] of [
           { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'echo test > out.txt' } },
@@ -167,12 +178,34 @@ for (const meta of [review, { labels: { role: 'worker', profile: 'Pre-check' } }
 }
 
 test('Grok never sends queued prompts when ask mode is absent or rejected', async t => {
-  for (const options of [{ mode: null }, { mode: 'plan' }, { reject: true }]) {
+  for (const options of [{ mode: null }, { mode: 'plan' }, { confirmation: 'reject' }]) {
     const { start, messages } = fixture(t, options);
     const handle = start(review);
     handle.send('must stay queued');
     await assert.rejects(handle.ready, /required mode ask|mode refused/);
     assert.ok(!messages.some(m => m.method === 'session/prompt'));
+  }
+});
+
+test('Grok refuses a successful set_mode without confirmation from this session', async t => {
+  await Promise.all(['silent', 'foreign', 'conflict'].map(async confirmation => {
+    const { start, messages, events } = fixture(t, { confirmation });
+    const handle = start(review);
+    handle.send('must stay queued');
+    await assert.rejects(handle.ready, /did not confirm required mode ask/);
+    assert.ok(messages.some(m => m.method === 'session/set_mode'));
+    assert.ok(!messages.some(m => m.method === 'session/prompt'));
+    assert.ok(!events.some(e => e.type === 'session'));
+  }));
+});
+
+test('Grok accepts ask confirmed by session state or an update after the acknowledgement', async t => {
+  for (const confirmation of ['state', 'late']) {
+    const { start, events } = fixture(t, { confirmation });
+    const handle = start(review);
+    t.after(() => handle.kill());
+    await handle.ready;
+    assert.equal(events.find(e => e.type === 'session')?.mode, 'ask');
   }
 });
 
