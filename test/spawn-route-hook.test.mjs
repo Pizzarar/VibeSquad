@@ -1417,3 +1417,31 @@ test("W1 admits a Codex writer while an independent Review pool has temporary he
     h.stop();
   }
 })());
+
+test("explicit xAI spawn fails closed, warns at 80%, stops at 100%", withEnv(async ({ vsHome, profilesPath }) => {
+  const h = harness({ cappedProviders: {} });
+  const model = "xai/grok-4.7";
+  const spawn = () => h.spawn({ provider: O, model }, { labels: LABELS("Implement", OV(O, model)) });
+  try {
+    await assert.rejects(spawn, { reason: "xai-no-budget", spawnRefused: true });
+    await assert.rejects(h.spawn({ provider: O, model }, { labels: { role: "worker" } }), { reason: "xai-no-budget" });
+    await assert.rejects(h.spawn({ provider: O + "/" + model }), { reason: "xai-no-budget" });
+    writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { budgets: { "opencode-xai": { usdMonth: 10 } } } }));
+    const dir = join(vsHome, "runner", "agents");
+    mkdirSync(dir, { recursive: true });
+    const run = join(dir, "fixture.jsonl");
+    const turn = costUsd => JSON.stringify({ type: "turn_done", ts: Date.now(), costUsd }) + "\n";
+    writeFileSync(run, JSON.stringify({ type: "created", provider: O, model }) + "\n" + turn(7));
+    const under = await spawn();
+    assert.equal(under.config.model, model);
+    assert.doesNotMatch(under.labels[ROUTE_LABEL], /budget-warning/);
+    writeFileSync(run, turn(8), { flag: "a" });
+    assert.match((await spawn()).labels[ROUTE_LABEL], /budget-warning=80%/);
+    writeFileSync(run, turn(10), { flag: "a" });
+    await assert.rejects(spawn, { reason: "xai-budget-exhausted", spawnRefused: true });
+    writeFileSync(join(vsHome, "runner", "usage-ledger.jsonl"), "{broken");
+    await assert.rejects(spawn, { reason: "xai-usage-unavailable", spawnRefused: true });
+  } finally {
+    h.stop();
+  }
+}));

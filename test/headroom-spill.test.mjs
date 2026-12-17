@@ -547,7 +547,7 @@ test("final admission rechecks shared-pool role fit after expanding a caller's a
 });
 
 test("every caller model form uses the canonical model for final admission and modality", async t => {
-  const [pool, { runner, modelPrefix }] = Object.entries(ROUTE_POOLS).find(([, pool]) => pool.modelPrefix);
+  const [pool, { runner, modelPrefix }] = Object.entries(ROUTE_POOLS).find(([id, pool]) => pool.modelPrefix && modelRows().some(row => row.pool === id && isRegionGated(row)));
   const rows = modelRows().filter(row => row.pool === pool);
   const canonical = rows.find(row => !isRegionGated(row) && row.status === "active" && row.modalities?.length === 1 && row.modalities.includes("text"));
   const gated = rows.find(isRegionGated);

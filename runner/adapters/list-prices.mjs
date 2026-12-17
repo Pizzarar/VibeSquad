@@ -42,6 +42,15 @@ export const MODEL_PRICES = {
   'gpt-5-nano': { input: 0.05, output: 0.4, cachedRead: 0.005 },
   'gpt-5': { input: 1.25, output: 10, cachedRead: 0.125 },
   'gemini-3.8-flash': { input: 0.5, output: 3, cachedRead: 0.05 },
+  // Global API, USD/M tokens. Keep the account prefix so Go pricing stays separate.
+  // https://docs.grok.com/developers/pricing and /developers/models/<id> for the hidden 4.20 variants.
+  'xai/grok-4.20-0309-non-reasoning': { input: 1.25, cachedRead: 0.20, output: 2.50 },
+  'xai/grok-4.20-0309-reasoning': { input: 1.25, cachedRead: 0.20, output: 2.50 },
+  'xai/grok-4.20-multi-agent-0309': { input: 1.25, cachedRead: 0.20, output: 2.50 },
+  'xai/grok-4.3': { input: 1.25, cachedRead: 0.20, output: 2.50, doubleFrom: 200000 },
+  'xai/grok-4.5': { input: 2, cachedRead: 0.30, output: 6, doubleFrom: 200000 },
+  'xai/grok-4.6': { input: 2, cachedRead: 0.50, output: 6, doubleFrom: 200000 },
+  'xai/grok-4.7': { input: 2, cachedRead: 0.50, output: 6, doubleFrom: 200000 },
   // B6 2026-12-11: Qwen / Llama hosted on opencode, LIST-PRICE ESTIMATES (not re-read live; no spend until the plan's Open item
   // is answered). qwen3-coder-plus: first input tier (<=32K): https://openrouter.ai/qwen/qwen3-coder-plus
   'qwen3-coder-plus': { input: 1, output: 5, cachedRead: 0.1 },

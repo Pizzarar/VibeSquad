@@ -18,5 +18,6 @@ export function estimateCostUsd(model, { inputTokens = 0, outputTokens = 0, cach
   if (!p) return null;
   const read = Math.min(cachedReadTokens, inputTokens);
   const fresh = Math.max(0, inputTokens - read);
-  return (fresh * p.input + read * (p.cachedRead ?? p.input) + outputTokens * p.output) / 1e6;
+  const multiplier = inputTokens >= p.doubleFrom ? 2 : 1;
+  return multiplier * (fresh * p.input + read * (p.cachedRead ?? p.input) + outputTokens * p.output) / 1e6;
 }

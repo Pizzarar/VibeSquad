@@ -3254,17 +3254,20 @@ const ledgerCostMissing = (r) => !(Number.isFinite(r?.costUsd) && r.costUsd > 0)
 
 /** usage-ledger.jsonl -> records (newest last). Missing file / bad lines tolerated. usa-42: the file is append-only, so a
  * later line for the same unit sha / day supersedes the earlier one (last wins, kept at the first line's position). */
-export function readUsageLedger(home) {
+export function readUsageLedger(home, { strict = false } = {}) {
   const dir = home || vibesquadHome();
   if (isForbiddenRealHome(dir)) return [];
   let text = "";
-  try { text = readFileSync(join(dir, "runner", "usage-ledger.jsonl"), "utf8"); } catch { return []; }
+  try { text = readFileSync(usageLedgerPath(dir), "utf8"); } catch (err) {
+    if (strict && err.code !== "ENOENT") throw err;
+    return [];
+  }
   const out = [];
   const at = new Map(); // ledgerKey -> index in out
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue;
     let r;
-    try { r = JSON.parse(line); } catch { continue; /* bad line */ }
+    try { r = JSON.parse(line); } catch (err) { if (strict) throw err; continue; /* bad line */ }
     const k = ledgerKey(r);
     if (k !== null && at.has(k)) { out[at.get(k)] = r; continue; }
     if (k !== null) at.set(k, out.length);
@@ -4115,14 +4118,18 @@ function archiveListingSync(homeDir) {
   return { dir, ...newArchiveEntry(homeDir, s.mtimeMs, names) };
 }
 /** Async twin of archiveListingSync for the warm path (stat + readdir on the threadpool). */
-async function archiveListingAsync(homeDir) {
+async function archiveListingAsync(homeDir, strict) {
   const dir = join(homeDir, "runner", "agents-archive");
   let s;
-  try { s = await statAsync(dir); } catch { archiveIndex.delete(homeDir); return { dir, names: [], folded: true }; }
+  try { s = await statAsync(dir); } catch (err) {
+    if (strict && err.code !== "ENOENT") throw err;
+    archiveIndex.delete(homeDir);
+    return { dir, names: [], folded: true };
+  }
   const c = archiveIndex.get(homeDir);
   if (c && c.mtimeMs === s.mtimeMs) return { dir, ...c, entry: c };
   let names = [];
-  try { names = (await readdirAsync(dir)).filter((n) => n.endsWith(".jsonl")); } catch { /* raced away */ }
+  try { names = (await readdirAsync(dir)).filter((n) => n.endsWith(".jsonl")); } catch (err) { if (strict) throw err; }
   return { dir, ...newArchiveEntry(homeDir, s.mtimeMs, names) };
 }
 function newArchiveEntry(homeDir, mtimeMs, names) {
@@ -4142,14 +4149,16 @@ function agentLogSources(dir, liveNames, arch) {
 }
 
 /** Brings usageFiles (agent logs) and logLineFiles (vs logs) up to date without holding the loop; returns the agent files folded. */
-async function warmUsageCaches(home) {
+async function warmUsageCaches(home, { forBudget = false } = {}) {
   const homeDir = home || vibesquadHome();
   const warmed = new Set();
   if (isForbiddenRealHome(homeDir)) return warmed;
   const dir = join(homeDir, "runner", "agents");
   let names = [];
-  try { names = (await readdirAsync(dir)).filter((n) => n.endsWith(".jsonl")); } catch { /* no runner yet */ }
-  const arch = await archiveListingAsync(homeDir);
+  try { names = (await readdirAsync(dir)).filter((n) => n.endsWith(".jsonl")); } catch (err) {
+    if (forBudget && err.code !== "ENOENT") throw err;
+  }
+  const arch = await archiveListingAsync(homeDir, forBudget);
   const sources = agentLogSources(dir, names, arch);
   // A folded archive listing needs no stats: its files are immutable and already in usageFiles (a missing one is refolded by usageSteps).
   let toStat = sources;
@@ -4173,12 +4182,38 @@ async function warmUsageCaches(home) {
     }
   }
   if (arch.entry && !arch.folded && archiveIndex.get(homeDir) === arch.entry) arch.entry.folded = true;
+  if (forBudget) {
+    if (warmed.size !== sources.length) throw new Error("Incomplete runner usage");
+    return warmed;
+  }
   const logFiles = vsLogFiles(homeDir);
   const liveLogs = new Set(logFiles);
   const homePrefix = homeDir + sep;
   for (const k of [...logLineFiles.keys()]) if (k.startsWith(homePrefix) && !liveLogs.has(k)) logLineFiles.delete(k); // log removed: forget it (as usageFiles does)
   for (const file of logFiles) { while (!logLinesStep(file, LOG_WARM_SLICE_BYTES)) await yieldLoop(); await yieldLoop(); } // 6 MB cold = ~200 ms in one go
   return warmed;
+}
+
+/** Closed UTC days survive log pruning in the ledger. The same day may still be
+ * present in the live/archive fold, which also covers today and unsynced days.
+ * Keep the larger total per day, never add both or count unit/week summaries. */
+export async function monthlyPoolSpend(home, pool, now = Date.now()) {
+  const today = dayOf(now);
+  const inMonth = day => day >= today.slice(0, 7) + "-01" && day <= today;
+  const totals = new Map();
+  for (const file of await warmUsageCaches(home, { forBudget: true })) {
+    for (const b of usageFiles.get(file).buckets.values()) {
+      if (!inMonth(b.day) || !b.costUsd || spawnFamily(b.provider, b.model) !== pool) continue;
+      totals.set(b.day, (totals.get(b.day) ?? 0) + b.costUsd);
+    }
+  }
+  for (const row of readUsageLedger(home, { strict: true })) {
+    if (row.kind !== "day" || !inMonth(row.day) || !row.byPool?.[pool]) continue;
+    const usd = row.byPool[pool].costUsd;
+    if (!Number.isFinite(usd) || usd < 0) throw new Error("Invalid ledger pool cost");
+    totals.set(row.day, Math.max(usd, totals.get(row.day) ?? 0));
+  }
+  return [...totals.values()].reduce((sum, usd) => sum + usd, 0);
 }
 
 /** Drives a usage step generator to completion in one go (the synchronous getUsage() contract). */
