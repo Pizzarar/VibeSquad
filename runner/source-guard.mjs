@@ -151,7 +151,7 @@ export function workerRecords(env = process.env) {
     path.join(vs, 'profiles.json'), path.join(vs, 'stakes-ladder.json'), path.join(vs, 'capped-providers.json')];
   for (const { setup, credentialStore } of Object.values(PROVIDERS)) {
     // Same data and legacy config roots as runner/limits.mjs.
-    if (credentialStore) {
+    if (credentialStore?.directory) {
       const { directory } = credentialStore;
       for (const base of [env.XDG_DATA_HOME, env.XDG_CONFIG_HOME, env.LOCALAPPDATA,
         path.join(home, '.local', 'share'), path.join(home, '.config')].filter(Boolean)) {

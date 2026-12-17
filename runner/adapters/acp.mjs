@@ -123,6 +123,7 @@ export const compactMarker = (u) => u?._meta?.['opencode/compaction'] ?? null;
 export const CODEX_ACP_PACKAGE = '@agentclientprotocol/codex-acp';
 export const ACP_PROVIDERS = {
   opencode: { command: 'opencode', args: ['acp'] },
+  grok: { command: 'grok', args: ['agent', 'stdio'] },
   'antigravity-cli': { command: 'agy', args: ['acp'] },
   codex: { command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolve: resolveNpx, launch: codexAcpLaunch, gracefulStdioShutdown: true, allowsUnlistedModel: true },
 };
@@ -264,9 +265,17 @@ function guardEditPermissions(env, key, cwd, worker) {
   env[key] = JSON.stringify({ ...config, permission: { ...permission, edit } });
 }
 
+// The runner filters its private copy and direct ACP launches must do the same.
+// Env keys are case-insensitive on Windows, including mixed-case inherited duplicates.
+export function stripProviderEnv(provider, env) {
+  const keys = PROVIDERS[provider]?.stripEnv;
+  if (keys) for (const key of Object.keys(env)) if (keys.includes(key.toUpperCase())) delete env[key];
+}
+
 export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null } = {}) {
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
+  const readOnly = PROVIDERS[id]?.readOnlyWorker;
   const { commandHook, editPermissionConfig, acpResumeConfigEnv } = PROVIDERS[id] ?? customProviders().get(id) ?? {};
   if (!def && !command) throw new Error(`no ACP definition for provider "${provider}"`);
   const launch = !command && !args && !resolved ? def?.launch?.() : undefined;
@@ -280,6 +289,16 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
     start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome }) {
       if (resume) model = migrateProviderModelId(id, model);
+      if (readOnly) {
+        const profile = String(meta.profile ?? meta.labels?.profile ?? '').trim().toLowerCase();
+        const modes = PROVIDERS[id].roleModes;
+        if (!isWorkerAgent(meta) || !Object.hasOwn(modes, profile)) {
+          throw new Error(`${id} requires a Review or Pre-check worker`);
+        }
+        meta = { ...meta, acpMode: modes[profile], permissionMode: 'deny' };
+        env = { ...(env ?? process.env), VS_ROLE: 'worker' };
+        stripProviderEnv(id, env);
+      }
       env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env, { cwd });
       // acp-mid-turn-drain-gate: the $SHELL gate judges each command the agent hands its shell (drain veto for every role when the
       // runner has a drain file, R6 for workers). Only on a runner-built env (agentEnv copy); `env` undefined = the inherited env.
@@ -425,6 +444,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (replaying) return;
           const u = m.params?.update ?? {};
           switch (u.sessionUpdate) {
+            case 'current_mode_update':
+              if (readOnly && sessionReady && !stopped && u.currentModeId !== meta.acpMode) {
+                stopped = true;
+                emit('error', { message: `${name} left required mode ${meta.acpMode}` });
+                killTree(child);
+              }
+              break;
             case 'config_option_update':
               if (Array.isArray(u.configOptions)) configOptions = u.configOptions;
               break;
@@ -460,7 +486,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           }
         } else if (m.method && m.id !== undefined) {
           // Agent -> client request. The spike grants no permissions and no fs/terminal capabilities.
-          // Approve by default (like the claude adapter's 'auto'); only an explicit lane permissionMode 'deny' denies.
+          // Read-only workers force permissionMode 'deny' before the handshake.
           let result = null;
           if (m.method === 'session/request_permission') {
             // Logged as request + resolved so pendingPermissions (derived from the log) is accurate for any future non-auto policy.
@@ -529,7 +555,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (listing !== undefined) verifyCodexHookTrust(env, listing);
         }
         imageCapable = !!init?.agentCapabilities?.promptCapabilities?.image;
-        const sessionParams = { cwd, mcpServers: mcp ? [acpMcpServer(mcpServerSpec({ env, path: mcpPath }), env)] : [] };
+        const sessionParams = { cwd, mcpServers: mcp && !readOnly ? [acpMcpServer(mcpServerSpec({ env, path: mcpPath }), env)] : [] };
         const caps = init?.agentCapabilities ?? {};
         let s = null;
         if (resume) {
@@ -643,12 +669,17 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // The profile mode is this provider's own ACP mode (meta.acpMode); apply it only if the agent advertises it.
         const modes = (s.modes?.availableModes ?? []).map((m) => m.id);
         let mode = s.modes?.currentModeId;
+        // Never send a prompt in the default mode when a mandatory mode is absent or rejected.
+        if (readOnly && !modes.includes(meta.acpMode)) throw new Error(`${name} does not offer required mode ${meta.acpMode}`);
         if (meta.acpMode && s.modes && !modes.includes(meta.acpMode)) emit('stderr', { line: `mode "${meta.acpMode}" not offered by ${name}; using ${mode ?? 'its default'}` });
         if (meta.acpMode && modes.includes(meta.acpMode) && meta.acpMode !== mode) {
           try {
             await request('session/set_mode', { sessionId, modeId: meta.acpMode });
             mode = meta.acpMode;
-          } catch (e) { emit('stderr', { line: `set_mode ${meta.acpMode} failed: ${e.message}` }); }
+          } catch (e) {
+            if (readOnly) throw e;
+            emit('stderr', { line: `set_mode ${meta.acpMode} failed: ${e.message}` });
+          }
         }
         // modes/models the agent really offers, so the UI lists only those and a live change to anything else is refused up front
         activeModel = current ?? model;

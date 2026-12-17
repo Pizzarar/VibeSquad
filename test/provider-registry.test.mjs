@@ -31,7 +31,8 @@ test("resolveRegisteredModel skips region-gated prefix matches and preserves exa
 test("reviewFamilyOf: every provider x model row in the registry resolves to the row's family", () => {
   const rows = providerModelRows();
   assert.ok(rows.length >= Object.keys(PROVIDERS).length);
-  for (const id of Object.keys(PROVIDERS)) assert.ok(rows.some((r) => r.provider === id), `${id} has a model row`);
+  // Grok Build is registered for probing before it has verified model ids.
+  assert.deepEqual(Object.keys(PROVIDERS).filter(id => !rows.some(r => r.provider === id)), ["grok"]);
   for (const { provider, model, family } of rows) {
     assert.ok(MODEL_FAMILIES[family], `${provider}/${model}: ${family} is a registry family`);
     assert.equal(reviewFamilyOf(provider, model), family, `${provider} x ${model}`);
@@ -142,7 +143,7 @@ test("a GPT-written branch has writer family codex (census 2b)", () => {
 
 test("registry tables feed the catalog, chains and cap kin unchanged", () => {
   assert.deepEqual(REVIEW_FAMILIES, Object.keys(MODEL_FAMILIES));
-  assert.deepEqual(PROBE_COMMANDS, { claude: "claude", codex: "codex-acp", "antigravity-cli": "agy", opencode: "opencode" });
+  assert.deepEqual(PROBE_COMMANDS, { claude: "claude", codex: "codex-acp", "antigravity-cli": "agy", opencode: "opencode", grok: "grok" });
   assert.deepEqual(ROLE_PROVIDER_CHAINS.review, ["antigravity-cli", "claude", OPENCODE_GO_POOL, "codex"]);
   assert.deepEqual(capKin("opencode"), ["opencode", "deepseek"]);
   assert.deepEqual(capKin("deepseek"), ["deepseek", "opencode"]);

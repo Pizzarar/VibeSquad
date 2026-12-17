@@ -44,8 +44,9 @@ function launch(provider, commandHook, role, cwd = main) {
   };
   const options = { provider, spawnImpl, command: process.execPath, args: [], mcp: false, promptsDir: root, resolved: { file: process.execPath, args: [] } };
   const adapter = commandHook === 'drain' ? createClaudeAdapter(options) : createAcpAdapter(options);
-  const env = agentEnv('fixture', { role }, base);
-  const handle = adapter.start({ id: 'fixture', cwd, env, meta: { role }, emit() {}, onExit() {} });
+  const meta = PROVIDERS[provider]?.readOnlyWorker ? { role, profile: 'Review' } : { role };
+  const env = agentEnv('fixture', meta, base, { provider });
+  const handle = adapter.start({ id: 'fixture', cwd, env, meta, emit() {}, onExit() {} });
   handle.kill?.();
   return call;
 }
@@ -78,6 +79,10 @@ assert.ok(customProviders().has('acme'));
 for (const [id, { commandHook, editPermissionConfig }] of [...Object.entries(PROVIDERS), ...customProviders()]) {
   test(`B1 ${id} via ${commandHook} without a drain`, { skip: !posix }, () => {
     for (const role of ['lead', 'brainstorm', 'worker']) {
+      if (PROVIDERS[id]?.readOnlyWorker && role !== 'worker') {
+        assert.throws(() => launch(id, commandHook, role), /requires a Review or Pre-check worker/);
+        continue;
+      }
       const call = launch(id, commandHook, role);
       if (editPermissionConfig && role !== 'worker') {
         const rules = JSON.parse(call.env[editPermissionConfig]).permission.edit;

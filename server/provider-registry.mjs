@@ -22,6 +22,9 @@ export const OPENCODE_QWEN_POOL = "opencode-qwen";
 export const OPENCODE_LLAMA_POOL = "opencode-llama";
 export const OPENCODE_XAI_POOL = "opencode-xai";
 const XAI_PREFIX = "xai/";
+export const GROK_SUB_POOL = "grok-sub";
+export const GROK_SUB_PREFIX = "grok-sub/";
+const GROK_AUTH_FILE = ".grok/auth.json";
 /** Route pool for the OpenCode Go subscription: models named `opencode-go/<model>`; its own cap key. */
 export const OPENCODE_GO_POOL = "opencode-go";
 /** The model-id prefix that routes a run to the Go pool. */
@@ -666,6 +669,32 @@ const providerEntries = {
     ],
     modes: [["default", "Default", ""]],
   },
+  grok: {
+    cli: "grok",
+    adapter: "acp",
+    label: "Grok Build",
+    family: "grok",
+    turnCap: 2,
+    commandHook: "shell",
+    process: {
+      requiredArgs: /\sagent\s+stdio(?:\s|$)/i,
+      wrapped: /(?:^|[\s"'\\/])grok(?:\.(?:exe|m?js|cjs))?["']?\s+agent\s+stdio(?:\s|$)/i,
+    },
+    setup: { credentials: [GROK_AUTH_FILE] },
+    // The CLI uses its own login. Only the future usage reader may use the explicit override.
+    credentialStore: {
+      grokUsage: { integrationId: GROK_SUB_POOL, authFile: "~/" + GROK_AUTH_FILE, envVar: "VS_GROK_SUB_TOKEN" },
+    },
+    stripEnv: ["GROK_API_KEY", "GROK_TOKEN", "VS_GROK_SUB_TOKEN"],
+    subAccounts: [
+      { id: GROK_SUB_POOL, prefix: GROK_SUB_PREFIX, label: "Grok Build", billing: "plan", pool: GROK_SUB_POOL, limitProvider: GROK_SUB_POOL },
+    ],
+    // Gate reach and the CLI's actual modes still need a live probe. No automatic rungs.
+    readOnlyWorker: true,
+    roleModes: { review: "read-only", "pre-check": "read-only" },
+    modes: [["read-only", "Read only", ""]],
+    models: [],
+  },
 };
 export const PROVIDERS = deepFreeze(Object.fromEntries(
   Object.entries(providerEntries).map(([id, provider]) => [id, { ...provider, id }]),
@@ -699,6 +728,7 @@ export const ROUTE_POOLS = deepFreeze({
   // codex / gemini ..., lineageOfModel strips the prefix), so the pool has no family of its own. A Go cap never stops the
   // direct DeepSeek key (`opencode` / `deepseek`) and the reverse: it has no cap kin.
   [OPENCODE_GO_POOL]: { label: "OpenCode Go", runner: "opencode", family: "", modelPrefix: OPENCODE_GO_PREFIX, keys: [], quotaMatchers: ["opencode-go"] },
+  [GROK_SUB_POOL]: { label: "Grok Build (SuperGrok)", runner: "grok", family: "grok", modelPrefix: GROK_SUB_PREFIX, keys: [], lineageStrict: true, quotaMatchers: [GROK_SUB_POOL] },
   // The metered API and Go share Grok lineage only. Prefix checks precede lineage lookup.
   [OPENCODE_XAI_POOL]: { label: "xAI API", runner: "opencode", family: "grok", modelPrefix: XAI_PREFIX, keys: [], lineageStrict: true, budgetRequired: true },
 });
@@ -1159,6 +1189,7 @@ export function lineageOfModel(model) {
   let m = String(model ?? "").trim().toLowerCase();
   // opencode-go: a Go-routed id is the lineage of the model behind the prefix ("opencode-go/claude-opus-5-5" is Claude).
   if (m.startsWith(OPENCODE_GO_PREFIX)) m = m.slice(OPENCODE_GO_PREFIX.length);
+  else if (m.startsWith(GROK_SUB_PREFIX)) m = m.slice(GROK_SUB_PREFIX.length);
   if (!m) return "";
   for (const [id, f] of Object.entries(MODEL_FAMILIES)) if (f.match.test(m)) return id;
   return "";
@@ -1286,7 +1317,9 @@ export function poolOfRun(provider, model) {
   const id = String(model ?? "").trim().toLowerCase();
   for (const [poolId, pool] of Object.entries(ROUTE_POOLS)) {
     const prefix = pool.modelPrefix;
-    if (prefix && pool.runner === runner && (id === prefix.replace(/\/$/, "") || id.startsWith(prefix))) return poolId;
+    // A qualified id belongs only to its own runner. Falling through by lineage
+    // would charge a model-only Grok Build lookup to the metered xAI pool.
+    if (prefix && (id === prefix.replace(/\/$/, "") || id.startsWith(prefix))) return pool.runner === runner ? poolId : "";
   }
   const lin = runner ? lineageOfModel(model) : "";
   if (!lin) return "";
