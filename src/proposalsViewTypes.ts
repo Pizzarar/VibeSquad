@@ -65,6 +65,7 @@ export type ProposalBuildAuthState = "authorized" | "stale" | "revoked" | "none"
 export type LaneProposalStage = "captured" | "exploring" | "authorized";
 
 export interface BuildAuthorization {
+  targetSha?: string;
   revision: number;
   authorizedAt: string;
   authorizedBy: ProposalOwner;
@@ -80,6 +81,8 @@ export interface ProposalChoiceSummary {
 }
 
 export interface ProposalRecord {
+  targetSha?: string;
+  corrections?: Array<{ type: "correction"; revision: number; ts: string; text: string }>;
   kind?: "explore" | "deliver";
   promise?: { kind: "explore" | "deliver" };
   sourceRefs?: Array<{ sourceRef: string; text: string }>;

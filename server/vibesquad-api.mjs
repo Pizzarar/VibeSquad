@@ -1355,7 +1355,7 @@ function withAuthorizationState(proposal) {
   return { ...proposal, authorizationState: proposalBuildAuthState(proposal) };
 }
 
-export async function handleProposals(req, res, caller, rootDir, operation) {
+export async function handleProposals(req, res, caller, rootDir, operation, opts = {}) {
   const dispatchCheck = operation === "dispatch-check";
   const apply = operation === "apply";
   const authAction = dispatchCheck || apply ? undefined : operation;
@@ -1425,9 +1425,16 @@ export async function handleProposals(req, res, caller, rootDir, operation) {
 
     const { action, proposalId, patch } = body;
     const actor = owner ? { kind: "owner", id: "owner" } : { kind: "agent", id: caller.id, role: caller.role };
+    const reconcile = proposal => scheduler.reconcilePromiseWork(teamId, lane, proposal, {
+      rootDir, homeDir: opts.homeDir, appendLog: opts.appendLog, releaseWorkersFn: opts.releaseWorkersFn,
+      backend: opts.backend ?? sharedRunnerBackend(),
+    });
     if (apply) {
-      const { proposal } = applyToProposal(teamId, lane, body, actor, rootDir);
-      return sendJson(res, 200, { ok: true, proposalId: proposal.id, stage: "captured" });
+      const { proposal, receipt, doc } = applyToProposal(teamId, lane, body, actor, rootDir);
+      if (body.correction) await reconcile(proposal);
+      return sendJson(res, 200, { ok: true, proposalId: proposal.id,
+        stage: body.correction ? proposalStage(doc, teamId, rootDir) : "captured",
+        ...(body.revision !== undefined || body.targetSha ? { receipt } : {}) });
     }
     if (authAction) {
       const change = authAction === "authorize" ? authorizeProposalBuild : revokeProposalBuild;
@@ -1468,6 +1475,8 @@ export async function handleProposals(req, res, caller, rootDir, operation) {
       default:
         return sendJson(res, 400, { ok: false, error: "Unknown proposal action" });
     }
+    if (action !== "record-choice" && (result.proposal.status === "superseded" ||
+        proposalBuildAuthState(result.proposal) === "stale")) await reconcile(result.proposal);
     return sendFor(req, res, 200, { ok: true, ...result }, rootDir);
   } catch (e) {
     if (sendServerFsError(res, e, "proposals", { status: 503, retryable: true })) return;
@@ -3500,9 +3509,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/preferences/feedback") return handlePreferences(req, res, caller, rootDir, "feedback");
     // The proposal endpoint applies its own 128 KiB limit (400) before the general size check.
     if (path === "/__vibesquad/proposals/stages") return handleProposalStages(req, res, rootDir);
-    if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir);
+    if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir, undefined, opts);
     if (path === "/__vibesquad/proposals/dispatch-check") return handleProposals(req, res, caller, rootDir, "dispatch-check");
-    if (path === "/__vibesquad/proposals/apply") return handleProposals(req, res, caller, rootDir, "apply");
+    if (path === "/__vibesquad/proposals/apply") return handleProposals(req, res, caller, rootDir, "apply", opts);
     if (path === "/__vibesquad/proposals/authorize") return handleProposals(req, res, caller, rootDir, "authorize");
     if (path === "/__vibesquad/proposals/revoke-authorization") return handleProposals(req, res, caller, rootDir, "revoke-authorization");
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;

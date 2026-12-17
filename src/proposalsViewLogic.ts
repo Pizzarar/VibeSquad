@@ -8,12 +8,12 @@ export function buildEligible({ status }: Pick<ProposalRecord, "status">) {
   return status !== "rejected" && status !== "superseded";
 }
 
-export function getAuthBadgeInfo(proposal: Pick<ProposalRecord, "revision" | "buildAuthorization"> & {
+export function getAuthBadgeInfo(proposal: Pick<ProposalRecord, "revision" | "buildAuthorization" | "targetSha"> & {
   authorizationState?: ProposalBuildAuthState;
 }) {
   const auth = proposal.buildAuthorization;
   const state = proposal.authorizationState ?? (auth?.revokedAt ? "revoked" :
-    !auth ? "none" : auth.revision === proposal.revision ? "authorized" : "stale");
+    !auth ? "none" : auth.revision === proposal.revision && auth.targetSha === proposal.targetSha ? "authorized" : "stale");
   switch (state) {
     case "authorized": return { state, label: `Authorized (rev ${proposal.revision})`, tone: "ok" };
     case "stale": return { state, label: `Stale (auth rev ${auth?.revision ?? "?"} / current rev ${proposal.revision})`, tone: "stat-alert" };

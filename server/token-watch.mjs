@@ -62,7 +62,7 @@ export function startTokenWatcher({
   isAsleep = (agent) => {
     const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
     // Work labels can outlive their item. Context limits follow the active lane.
-    return isWorkWakeBlocked({ project: teamId, lane: laneId },
+    return isWorkWakeBlocked({ project: teamId, lane: laneId, role: effectiveAgentRole(agent) },
       { rootDir, homeDir: baseHome });
   },
 } = {}) {
