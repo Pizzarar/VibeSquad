@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AUTONOMY_LIVE, allocateSlots, checkStudioSpawnGate, setStudioCaps } from "../server/studio-allocator.mjs";
-import { checkpointWork, createWork, holdHere, readSchedulerState, setProjectPosture } from "../server/studio-scheduler.mjs";
+import { checkpointWork, createWork, holdHere, readSchedulerState, resumeProject, setProjectPosture } from "../server/studio-scheduler.mjs";
 import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
 import { assertStudioSpawn, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { authorizeProposalBuild, upsertProposal } from "../server/proposals.mjs";
@@ -195,6 +195,26 @@ for (const [name, direction, team] of [
     assert.equal((await allocateSlots(opts)).slots[0].workId, workId);
   });
 }
+
+test("resume grants a slot immediately unless Direction still holds or parks the project", async () => {
+  for (const mode of [null, "build"]) {
+    for (const [direction, paused] of [
+      [{}, false],
+      [{ hold: { at: now, by: "owner" } }, true],
+      [{ priority: "park" }, true],
+    ]) {
+      const opts = setup(mode);
+      const { workId } = await createWork(bug, opts);
+      await allocateSlots(opts);
+      await setProjectPosture({ project, posture: "park" }, opts);
+      setMode(opts, mode, direction, { posture: "park" });
+      await resumeProject({ project }, opts);
+      const { slots, denied } = readSchedulerState(opts);
+      assert.deepEqual(slots, paused ? [] : [workId]);
+      assert.deepEqual(denied, paused ? [{ workId, code: "PROJECT_PAUSED" }] : []);
+    }
+  }
+});
 
 test("build still obeys project and studio caps, Hold here, Park and asleep folders", async () => {
   for (const [code, pause] of [

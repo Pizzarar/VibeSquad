@@ -83,10 +83,12 @@ function authorization(w, opts, cfg) {
 
 // Direction lives only in the team registry. A caller-supplied kind is never
 // proof of an authorized experiment, nor can spawn labels mark maintenance.
-function projectPolicy(cfg, project) {
+function projectPolicy(cfg, project, pending) {
   const team = cfg.teams?.find(t => same(t.id, project));
   const { autonomy, hold, priority } = directionOf(team);
-  return { team, autonomy, paused: hold != null || priority === "park" || team?.posture === "park" };
+  // Slots reconcile before this transaction mirrors the new posture to teams.json.
+  const posture = pending?.fresh && pending.mirror ? pending.posture : team?.posture;
+  return { team, autonomy, paused: hold != null || priority === "park" || posture === "park" };
 }
 
 function autonomyRefusal({ team, autonomy }, w, auth) {
@@ -153,7 +155,7 @@ function stop(state, w, ts, reason, opts, summary = "", evidenceRefs = []) {
 }
 
 function eligible(state, w, cfg, config, opts, { incumbent = false, readOnly = false } = {}) {
-  const policy = projectPolicy(cfg, w.project);
+  const policy = projectPolicy(cfg, w.project, state.pending[w.project.toLowerCase()]);
   const p = projectInfo(w.project, state, cfg);
   if (policy.paused || p.asleep || p.held || p.posture === "park") return { code: "PROJECT_PAUSED" };
   const auth = authorization(w, opts, cfg);
