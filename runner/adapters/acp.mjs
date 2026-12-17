@@ -13,7 +13,7 @@ import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
 import { migrateProviderModelId } from "../../server/model-ids.mjs";
 import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
-import { budgetPool, checkPoolBudget } from '../../server/provider-budget.mjs';
+import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { localRouteOf, localRouteOpencodeConfig, resolveModelRequest, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
 import { physical, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
@@ -278,7 +278,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     name,
     allowsUnlistedModel: def?.allowsUnlistedModel,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
-    start({ cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome }) {
+    start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome }) {
       if (resume) model = migrateProviderModelId(id, model);
       env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env, { cwd });
       // acp-mid-turn-drain-gate: the $SHELL gate judges each command the agent hands its shell (drain veto for every role when the
@@ -367,9 +367,34 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let reportedCost; // agent-reported cumulative session cost (usage_update.cost), if any
       let costTotal = 0; // cumulative session cost, same convention as claude's total_cost_usd (the fold diffs it)
       let costKnown = false;
+      let meterId, allowance, estimatedInput, estimatedOutput, promptEstimate;
+      function cancel() {
+        for (const q of queue.splice(0)) if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q)); // logged, so the recap skips it too
+        if (promptInFlight) cancelling = true;
+        interruptMeter();
+        if (sessionId && !stopped) write({ method: 'session/cancel', params: { sessionId } });
+      }
+
+      // USD updates are session totals. Without them, each usage_update
+      // reports the context of one model call, not the whole tool loop.
+      function checkRunningCost(update, outputChars = 0) {
+        if (!meterId) return;
+        if (reportedCost === undefined) {
+          if (Number.isFinite(update?.used) && update.used > 0) estimatedInput += update.used;
+          estimatedOutput += outputChars / 4;
+        }
+        const { baseline, remaining } = allowance;
+        const estimate = reportedCost === undefined
+          ? estimateCostUsd(activeModel, { inputTokens: estimatedInput || promptEstimate, outputTokens: Math.ceil(estimatedOutput) })
+          : reportedCost >= baseline ? reportedCost - baseline : reportedCost;
+        if (estimate >= remaining) {
+          cancel();
+          emit('error', { reason: 'xai-budget-exhausted', message: 'xai-budget-exhausted: cancelled turn at estimated USD ' +
+            estimate + ' (remaining USD ' + remaining + '). Verify the final charge before reconciling.' });
+        }
+      }
       // Teardown can detach the runner's event sink before the rejected RPC
       // reaches pump(). Record the interruption synchronously, at most once.
-      let meterId;
       function interruptMeter() {
         if (!meterId) return;
         const interrupted = { meterId };
@@ -403,8 +428,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             case 'config_option_update':
               if (Array.isArray(u.configOptions)) configOptions = u.configOptions;
               break;
-            case 'agent_message_chunk': if (u.content?.type === 'text') emit('output', { text: u.content.text }); break;
-            case 'agent_thought_chunk': if (u.content?.type === 'text') emit('thought', { text: u.content.text }); break;
+            case 'agent_message_chunk':
+            case 'agent_thought_chunk':
+              if (u.content?.type === 'text') {
+                emit(u.sessionUpdate === 'agent_message_chunk' ? 'output' : 'thought', { text: u.content.text });
+                if (meterId) checkRunningCost(null, u.content.text?.length);
+              }
+              break;
             case 'tool_call': {
               const rawCmd = u.kind === 'execute' ? (u.rawInput?.command ?? u.rawInput?.CommandLine ?? u.rawInput?.cmd ?? (typeof u.rawInput === 'string' ? u.rawInput : null)) : null;
               const command = typeof rawCmd === 'string' && rawCmd.trim() ? maskCommandSecrets(rawCmd).slice(0, 512) : undefined;
@@ -417,7 +447,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               if (Number.isFinite(u.used) && compacting) compactHeld = u;
               else if (Number.isFinite(u.used)) { ctxNow = u.used; emit('usage', { contextTokens: u.used, contextMax: u.size }); }
               // some agents report a cumulative session cost here; it beats our price-table estimate
-              if (Number.isFinite(u.cost?.amount) && (u.cost.currency ?? 'USD') === 'USD') reportedCost = u.cost.amount;
+              if (Number.isFinite(u.cost?.amount) && u.cost.amount >= 0 && (u.cost.currency ?? 'USD') === 'USD') reportedCost = u.cost.amount;
+              if (meterId) checkRunningCost(u);
               break;
             case 'tool_call_update': emit('tool', { phase: 'update', id: u.toolCallId, status: u.status }); break;
             case 'session_info_update': {
@@ -622,7 +653,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // modes/models the agent really offers, so the UI lists only those and a live change to anything else is refused up front
         activeModel = current ?? model;
         sessionReady = true;
-        emit('session', { sessionId, model: current, mode, modes, models: (s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }))).map((m) => m.modelId ?? m.id).filter(Boolean) });
+        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), mode, modes, models: (s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }))).map((m) => m.modelId ?? m.id).filter(Boolean) });
       })();
       let failed = null;
       ready.catch((e) => {
@@ -704,7 +735,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           // serialized behind the preceding turn_done, including on resume.
           const pool = budgetPool(provider, activeModel);
           if (pool) {
-            const warning = await checkPoolBudget(pool, budgetHome, activeModel);
+            allowance = await poolAllowance(pool, budgetHome, activeModel, { id: agentId, sessionId });
+            const { warning } = allowance;
+            estimatedInput = estimatedOutput = 0;
+            promptEstimate = (ctxPrev ?? 0) + Math.ceil(text.length / 4);
             if (stopped || cancelling) throw new Error('prompt cancelled during budget check');
             if (warning) emit('stderr', { line: warning });
             // A previous cumulative total is not evidence of a zero-cost turn.
@@ -819,12 +853,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         },
         // Cancel ends the current turn AND drops prompts queued behind it (a cancelled lane must not resume on stale asks).
         // Differs from the claude adapter, whose cancel only interrupts the current turn and lets later prompts run.
-        cancel() {
-          for (const q of queue.splice(0)) if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q)); // logged, so the recap skips it too
-          if (promptInFlight) cancelling = true;
-          interruptMeter();
-          if (sessionId && !stopped) write({ method: 'session/cancel', params: { sessionId } });
-        },
+        cancel,
         kill() {
           if (lifetime.signal.aborted) return;
           stopped = true;

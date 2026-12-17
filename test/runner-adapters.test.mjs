@@ -1501,3 +1501,35 @@ test('ACP model unavailable on a clean CLI exit remains a spawn failure without 
   assert.match(info.error, /model unavailable/);
   assert.equal(providerFaultOf({ type: 'exit', error: info.error, upstream: true }), null);
 });
+
+for (const source of ['reported', 'estimated']) {
+  test('metered ACP cancels mid-turn once at remaining allowance using ' + source + ' cost', { timeout: 10000 }, async t => {
+    let prompts = 0;
+    const ready = Promise.withResolvers();
+    const runner = meteredRunner(t, (reply, child) => {
+      if (++prompts === 1) {
+        upd(child, { sessionUpdate: 'usage_update', cost: { amount: 0.75 } });
+        reply({ stopReason: 'end_turn' });
+      } else ready.resolve({ child, reply });
+    });
+    const id = runner.create({ provider: 'opencode', model: 'xai/grok-4.7', cwd: '.', prompt: 'first' });
+    runner.send(id, 'second');
+    runner.send(id, 'queued');
+    const { child, reply } = await ready.promise;
+    const cancels = () => child.written.filter(m => m.method === 'session/cancel').length;
+    const update = amount => upd(child, { sessionUpdate: 'usage_update',
+      ...(source === 'reported' ? { cost: { amount, currency: 'USD' } } : { used: 70000 }) });
+    update(0.9);
+    assert.equal(cancels(), 0);
+    update(1.01);
+    update(1.02);
+    assert.equal(cancels(), 1);
+    reply({ stopReason: 'cancelled' });
+    await assert.rejects(checkPoolBudget('opencode-xai', runner.budgetHome), { reason: 'xai-spend-unknown' });
+    assert.equal(prompts, 2);
+    const events = runner.timeline(id);
+    assert.equal(events.filter(e => e.type === 'meter_interrupted').length, 1);
+    assert.equal(events.filter(e => e.type === 'turn_done').length, 1);
+    assert.ok(events.some(e => e.type === 'error' && e.reason === 'xai-budget-exhausted'));
+  });
+}

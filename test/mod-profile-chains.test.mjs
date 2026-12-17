@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -260,4 +260,30 @@ test("monthly budget requires owner or Overlord and shares the audited settings 
   assert.equal((await post({ pool, usdMonth: 10000 }, "owner", "budget")).status, 200);
   assert.equal((await post({ pool, usdMonth: 0 }, "owner", "budget")).status, 200);
   assert.equal(JSON.parse(read()).providers.budgets[pool].usdMonth, 0);
+});
+
+test("only owner CLI can reconcile unknown charges, once and without editing limits", async () => {
+  const pool = "opencode-xai";
+  const body = { pool, usd: 0.25 };
+  seed({ profiles: [], keep: true });
+  const before = read();
+  const dir = join(home, "runner", "agents");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "rn-meter.jsonl"), [
+    { type: "created", provider: "opencode", model: "xai/grok-4.7" },
+    { type: "meter_interrupted", costUsd: 0.5 },
+  ].map(e => JSON.stringify({ ...e, ts: Date.now() }) + "\n").join(""));
+  for (const actor of ["worker", "lead", "hub"])
+    assert.equal((await post(body, actor, "reconcile")).status, 403);
+  for (const invalid of [{ pool: "opencode-go" }, { usd: null }, { usd: -1 }, { usd: "1" }, { usd: undefined }])
+    assert.equal((await post({ ...body, ...invalid }, "owner", "reconcile")).status, 400);
+  const run = (...args) => promisify(execFile)(process.execPath, ["cli/vs.mjs", "provider", "reconcile", pool, ...args], {
+    env: { ...process.env, VIBESQUAD_PORT: String(port) },
+  });
+  await assert.rejects(run(), /usage: vs provider reconcile/);
+  const { stdout } = await run(".25", "--json");
+  assert.equal(JSON.parse(stdout).spentUsd, 0.75);
+  assert.equal((await post(body, "owner", "reconcile")).status, 409);
+  assert.match(readFileSync(join(home, "logs", "sq--sq.jsonl"), "utf8"), /providers\.reconcile/);
+  assert.equal(read(), before);
 });
