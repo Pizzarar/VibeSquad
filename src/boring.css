@@ -2999,22 +2999,19 @@ html[data-vibe="boring"] .boring-decision-desk > .boring-needs-you .boring-needs
 }
 
 /* ProposalApplyCard (@desk A2 idea-2694) */
-.proposal-apply-card { display: grid; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; }
-.proposal-apply-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; min-width: 0; }
-.proposal-apply-title { margin: 0; font-size: 14px; min-width: 0; }
-.proposal-apply-id { font-size: 12px; white-space: nowrap; }
-.proposal-apply-card p { margin: 0; }
-.proposal-apply-diff { border-left: 3px solid var(--st-attn, #ffc15e); background: var(--st-attn-bg, #ffc46c1a); padding: 6px 8px; border-radius: 4px; }
-.proposal-apply-diff ul { margin: 4px 0 0; padding-left: 18px; }
-.proposal-apply-diff del { opacity: 0.7; }
-.proposal-apply-diff ins { text-decoration: none; font-weight: 600; }
-.proposal-apply-error { color: var(--st-err, #ff7f93); }
-.proposal-apply-ok { color: var(--st-ok, #79dfa8); }
-.proposal-apply-actions { display: flex; flex-wrap: wrap; gap: 6px; }
-.proposal-apply-actions .btn { min-height: 36px; }
-@media (max-width: 600px) {
-  .proposal-apply-actions .btn { flex: 1 1 100%; min-height: 44px; }
-}
+html[data-vibe="boring"] .proposal-apply-card { display: grid; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .proposal-apply-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; min-width: 0; }
+html[data-vibe="boring"] .proposal-apply-title { margin: 0; font-size: 14px; min-width: 0; }
+html[data-vibe="boring"] .proposal-apply-id { font-size: 12px; white-space: nowrap; }
+html[data-vibe="boring"] .proposal-apply-card p { margin: 0; }
+html[data-vibe="boring"] .proposal-apply-diff { border-left: 3px solid var(--st-attn, #ffc15e); background: var(--st-attn-bg, #ffc46c1a); padding: 6px 8px; border-radius: 4px; }
+html[data-vibe="boring"] .proposal-apply-diff ul { margin: 4px 0 0; padding-left: 18px; }
+html[data-vibe="boring"] .proposal-apply-diff del { opacity: 0.7; }
+html[data-vibe="boring"] .proposal-apply-diff ins { text-decoration: none; font-weight: 600; }
+html[data-vibe="boring"] .proposal-apply-error { color: var(--st-err, #ff7f93); }
+html[data-vibe="boring"] .proposal-apply-ok { color: var(--st-ok, #79dfa8); }
+html[data-vibe="boring"] .proposal-apply-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+html[data-vibe="boring"] .proposal-apply-actions .btn { flex: 1 1 auto; min-height: 44px; }
 
 /* Decide: Proposals waiting for you (@desk A4 idea-2694) */
 html[data-vibe="boring"] .boring-proposals-waiting { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
