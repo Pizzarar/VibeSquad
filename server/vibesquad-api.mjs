@@ -22,8 +22,8 @@ import { abortRestartRequest, createRestartRequest, formatRequestStatus, readRes
 import { isHubLane } from "./lane-pure.mjs";
 import { handleTerminalsApi, isTerminalsPath } from "./terminals-api.mjs";
 import { handleGitApi, isGitPath } from "./git-api.mjs";
-import { handleProvidersApi } from "./providers-catalog.mjs";
-import { assertLegacyProfilesWritable, handleRolesApi, saveProviderChain } from "./roles-api.mjs";
+import { handleProvidersApi, reconcilePoolSpend } from "./providers-catalog.mjs";
+import { assertLegacyProfilesWritable, handleRolesApi, saveProviderBudget, saveProviderChain } from "./roles-api.mjs";
 import { peekStale, readBuildStamp, refreshStale } from "./stale-runtime.mjs";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -415,6 +415,7 @@ export const AGENT_WRITE_ALLOWLIST = Object.freeze([
   "/__vibesquad/providers/disabled",
   "/__vibesquad/providers/modes",
   "/__vibesquad/providers/chain",
+  "/__vibesquad/providers/budget",
   "/__vibesquad/log",
   "/__vibesquad/vs-log",
   "/__vibesquad/inbox",
@@ -1355,7 +1356,7 @@ function withAuthorizationState(proposal) {
   return { ...proposal, authorizationState: proposalBuildAuthState(proposal) };
 }
 
-export async function handleProposals(req, res, caller, rootDir, operation) {
+export async function handleProposals(req, res, caller, rootDir, operation, opts = {}) {
   const dispatchCheck = operation === "dispatch-check";
   const apply = operation === "apply";
   const authAction = dispatchCheck || apply ? undefined : operation;
@@ -1425,9 +1426,16 @@ export async function handleProposals(req, res, caller, rootDir, operation) {
 
     const { action, proposalId, patch } = body;
     const actor = owner ? { kind: "owner", id: "owner" } : { kind: "agent", id: caller.id, role: caller.role };
+    const reconcile = proposal => scheduler.reconcilePromiseWork(teamId, lane, proposal, {
+      rootDir, homeDir: opts.homeDir, appendLog: opts.appendLog, releaseWorkersFn: opts.releaseWorkersFn,
+      backend: opts.backend ?? sharedRunnerBackend(),
+    });
     if (apply) {
-      const { proposal } = applyToProposal(teamId, lane, body, actor, rootDir);
-      return sendJson(res, 200, { ok: true, proposalId: proposal.id, stage: "captured" });
+      const { proposal, receipt, doc } = applyToProposal(teamId, lane, body, actor, rootDir);
+      if (body.correction) await reconcile(proposal);
+      return sendJson(res, 200, { ok: true, proposalId: proposal.id,
+        stage: body.correction ? proposalStage(doc, teamId, rootDir) : "captured",
+        ...(body.revision !== undefined || body.targetSha ? { receipt } : {}) });
     }
     if (authAction) {
       const change = authAction === "authorize" ? authorizeProposalBuild : revokeProposalBuild;
@@ -1468,6 +1476,8 @@ export async function handleProposals(req, res, caller, rootDir, operation) {
       default:
         return sendJson(res, 400, { ok: false, error: "Unknown proposal action" });
     }
+    if (action !== "record-choice" && (result.proposal.status === "superseded" ||
+        proposalBuildAuthState(result.proposal) === "stale")) await reconcile(result.proposal);
     return sendFor(req, res, 200, { ok: true, ...result }, rootDir);
   } catch (e) {
     if (sendServerFsError(res, e, "proposals", { status: 503, retryable: true })) return;
@@ -2266,21 +2276,35 @@ function checkReviewCoverage(actor, rootDir) {
   return warnings;
 }
 
-async function handleProviderChain(req, res, caller, rootDir) {
+async function handleProviderReconciliation(req, res, caller, rootDir) {
+  if (caller.kind !== "owner") return sendJson(res, 403, { error: "only the owner may reconcile spend" });
+  if (req.method !== "POST") return sendJson(res, 405, { error: "use POST" });
+  try {
+    const result = await reconcilePoolSpend(await readCleanBody(req));
+    auditProviderSwitch({ who: "owner" }, rootDir, "providers.reconcile", null, result);
+    return sendFor(req, res, 200, result);
+  } catch (e) {
+    return sendCaughtError(req, res, e, "providers.reconcile", { rootDir });
+  }
+}
+
+async function handleProviderSetting(req, res, caller, rootDir, save) {
+  const budget = save === saveProviderBudget;
+  const metric = budget ? "providers.budget" : "providers.chain";
   try {
     if (req.method !== "POST") return sendJson(res, 405, { error: "use POST" });
     const actor = providerSwitchActor(caller, rootDir);
-    if (!actor) return sendJson(res, 403, { error: "only the owner or Overlord may change provider chains" });
+    if (!actor) return sendJson(res, 403, { error: "only the owner or Overlord may change provider chains or budgets" });
     const body = await readCleanBody(req);
     const profilesPath = getProfilesPath();
     const result = await withFileLock(profilesPath, lock => {
-      const { before, after } = saveProviderChain(body, profilesPath, lock);
-      auditProviderSwitch(actor, rootDir, "providers.chain", before, after);
-      return { chains: after, reviewCoverageWarnings: checkReviewCoverage(actor, rootDir) };
+      const { before, after } = save(body, profilesPath, lock);
+      auditProviderSwitch(actor, rootDir, metric, before, after);
+      return budget ? { budgets: after } : { chains: after, reviewCoverageWarnings: checkReviewCoverage(actor, rootDir) };
     });
     return sendFor(req, res, 200, result);
   } catch (e) {
-    return sendCaughtError(req, res, e, "providers.chain", { rootDir });
+    return sendCaughtError(req, res, e, metric, { rootDir });
   }
 }
 
@@ -3501,9 +3525,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/preferences/feedback") return handlePreferences(req, res, caller, rootDir, "feedback");
     // The proposal endpoint applies its own 128 KiB limit (400) before the general size check.
     if (path === "/__vibesquad/proposals/stages") return handleProposalStages(req, res, rootDir);
-    if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir);
+    if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir, undefined, opts);
     if (path === "/__vibesquad/proposals/dispatch-check") return handleProposals(req, res, caller, rootDir, "dispatch-check");
-    if (path === "/__vibesquad/proposals/apply") return handleProposals(req, res, caller, rootDir, "apply");
+    if (path === "/__vibesquad/proposals/apply") return handleProposals(req, res, caller, rootDir, "apply", opts);
     if (path === "/__vibesquad/proposals/authorize") return handleProposals(req, res, caller, rootDir, "authorize");
     if (path === "/__vibesquad/proposals/revoke-authorization") return handleProposals(req, res, caller, rootDir, "revoke-authorization");
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;
@@ -3563,7 +3587,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/api/teams") return handleTeams(req, res, rootDir, opts);
     if (path === "/api/profiles") return handleProfiles(req, res, owner);
     if (path === "/__vibesquad/providers/modes") return handleProviderModes(req, res, caller, rootDir);
-    if (path === "/__vibesquad/providers/chain") return handleProviderChain(req, res, caller, rootDir);
+    if (path === "/__vibesquad/providers/reconcile") return handleProviderReconciliation(req, res, caller, rootDir);
+    if (path === "/__vibesquad/providers/budget") return handleProviderSetting(req, res, caller, rootDir, saveProviderBudget);
+    if (path === "/__vibesquad/providers/chain") return handleProviderSetting(req, res, caller, rootDir, saveProviderChain);
     if (path === "/__vibesquad/providers/disabled") return handleProvidersDisabled(req, res, caller, rootDir);
     if (path.startsWith("/api/storybook/") && handleStorybookMarksRoute(req, res, { rootDir, ...opts.storybook })) return; // V6 owner marks (POST = owner write, same guard)
     if (path.startsWith("/api/storybook/") && handleStorybookRoute(req, res, { rootDir, caller, ...opts.storybook })) return; // SB4; behind the same guard as /api/teams (POST refresh = owner write)

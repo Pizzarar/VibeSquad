@@ -43,7 +43,7 @@ import {
   resolveLeadWinner,
   topicOf,
 } from "../identity.mjs";
-import { isWorkWakeBlocked } from "../studio-scheduler.mjs";
+import { buildWorkerBrief, isWorkWakeBlocked } from "../studio-scheduler.mjs";
 import { refreshWhosHere } from "../whos-here.mjs";
 import { effectiveCrunch, laneCrunchFlag } from "../crunch-pure.mjs";
 import { tailLinesSync } from "../log-tail.mjs";
@@ -152,6 +152,7 @@ import { isManagedScratchCheckout, gitCheckoutKind, gitDirsFs, readHeadFs, resol
 import type { GitDirs } from "../git-refs-fs.mjs";
 import { gitExecOffLoop } from "../git-spawn.mjs";
 import { driftDue, liveLists, runDriftCheck } from "../model-drift.mjs";
+import { checkPoolBudget } from "../provider-budget.mjs";
 import { probeModelLists } from "../providers-catalog.mjs";
 import { codexListedModels } from "../codex-models.mjs";
 
@@ -3990,6 +3991,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           changed = true;
         }
         const { model: finalModel, family: finalFam, pool, role: key } = admission;
+        if (ROUTE_POOLS[pool]?.budgetRequired) {
+          const warning = await checkPoolBudget(pool, undefined, finalModel);
+          if (warning) {
+            logProfileMetric(reqLabels, cwd, "spawn: pool=" + pool + " " + warning, reqAgentId ? [reqAgentId] : []);
+            nextReqLabels = { ...(nextReqLabels ?? reqLabels), [ROUTE_LABEL]: ((nextReqLabels ?? reqLabels)[ROUTE_LABEL] || "") + " " + warning };
+            changed = true;
+          }
+          // An unregistered alias may have no price or mode ceiling.
+          if (admission.row?.pool !== pool || admission.row.id !== finalModel || (admission.review && admission.row.status !== "active"))
+            throw spillRefusal(key, { [pool]: "inactive-or-role-tier" });
+        }
         if (isRegionGated(finalModel)) {
           throw spillRefusal(requestedProfileName || "spawn", { [finalModel]: "region-blocked" }, "region-blocked");
         }
@@ -4052,13 +4064,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
         // Recheck the actual route with the runner identity, never the request labels.
         const studioCaller = await reviewCaller?.();
+        const studioPromise = reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF;
         const studioWork = assertStudioSpawn({
           callerRole: studioCaller?.role, callerTeam: studioCaller?.team, callerLane: studioCaller?.lane,
           callerIsHub: studioCaller?.overlord || undefined, callerTeams: currentTeams(),
           profile: writerTarget, targetRole: key,
+          tier: admission.tier, model: finalModel || "", requestedModel: routeOverride?.model || rawCallerModel || undefined,
           team: spawnTeamId || envOrReqLabels.team, lane: crunchLane || spawnLoc?.lane,
           role, kind: kindRaw, workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID,
-          promiseRef: reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF,
+          promiseRef: studioPromise,
           // Scheduler state lives in home. Leave the artifact checkout to the lane registry.
           homeDir: baseDir(), rootDir: REPO_ROOT,
         });
@@ -4086,6 +4100,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             ...writerRoles, stakes: admission.stakes, caps: {}, usageList,
           });
           if (reason) refuseSpawnRoute(reviewerRefusal(finalFam, reason));
+        }
+        if (studioWork || (role === "worker" && studioPromise)) {
+          const brief = buildWorkerBrief(studioWork, {
+            homeDir: baseDir(), rootDir: REPO_ROOT, project: spawnTeamId || envOrReqLabels.team || studioCaller?.team,
+            lane: crunchLane || spawnLoc?.lane, promiseRef: studioPromise,
+          });
+          if (brief) {
+            next.systemPrompt = [next.systemPrompt ?? rawSysPrompt, defangPromptFences(brief)].filter(Boolean).join("\n\n");
+            changed = true;
+          }
         }
         if (studioWork) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.work-id": studioWork };
@@ -4874,9 +4898,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // ---- Hook 3: event-driven lead wakeups ---------------------------------
 
     /** B11a: never throws; an unreadable registry counts as awake so a config fault never silences a Squad. */
-    const teamAsleep = (team: string, lane?: string): boolean => {
+    const teamAsleep = (team: string, lane?: string, role?: string): boolean => {
       try {
-        return deps.teamAsleep ? deps.teamAsleep(team) : isWorkWakeBlocked({ project: team, lane }, { rootDir: REPO_ROOT, homeDir: baseDir() });
+        return deps.teamAsleep ? deps.teamAsleep(team) : isWorkWakeBlocked({ project: team, lane, role }, { rootDir: REPO_ROOT, homeDir: baseDir() });
       } catch {
         return false;
       }
@@ -5075,7 +5099,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       // idea-450: a duplicate [done] line (a digest re-running `vs log done`) must not wake the lead a second time.
       if (entry.type === "done" && duplicateDoneRelay(entry)) return;
       // B11a: an asleep Squad's lead is not woken by agent log lines; the owner's own `you` lines still wake it.
-      if (!isOwnerWake(entry) && teamAsleep(team, entry.lane)) return;
+      if (!isOwnerWake(entry) && teamAsleep(team, entry.lane, "lead")) return;
       queueWake(team, entry);
     }
 
@@ -5346,7 +5370,7 @@ ${detail}` : text, refs: [d.setId] };
         refs: agent.id ? [String(agent.id)] : [],
       });
       // B11a: an asleep Squad's lead is not woken by a former lead's children finishing.
-      if (teamAsleep(where.team, where.lane)) return;
+      if (teamAsleep(where.team, where.lane, "lead")) return;
       queueWake(where.team, {
         ts: new Date().toISOString(),
         agent: String(agent.id ?? "former-lead"),
@@ -5686,7 +5710,7 @@ ${detail}` : text, refs: [d.setId] };
       for (const { team, lane, entries: queued } of byKey.values()) {
         try {
           // B11a: events buffered before the Squad went to sleep no longer wake its lead; owner lines still do.
-          const entries = teamAsleep(team, lane) ? queued.filter(isOwnerWake) : queued;
+          const entries = teamAsleep(team, lane, "lead") ? queued.filter(isOwnerWake) : queued;
           if (!entries.length) continue;
           const lead = await findLead(paseo, team, lane);
           if (!lead) continue;
@@ -5846,7 +5870,7 @@ ${detail}` : text, refs: [d.setId] };
         // B11a: the Squad went to sleep while these waited. Non-owner events are dropped; a watch ping is dropped WITHOUT
         // markAttempted, so the watch engine (which holds asleep Squads) re-offers it after the wake.
         const sleepTeam = teamOf(liveLead.labels, liveLead.cwd)?.team;
-        if (sleepTeam && teamAsleep(sleepTeam, liveLead.labels?.lane)) {
+        if (sleepTeam && teamAsleep(sleepTeam, liveLead.labels?.lane, effectiveAgentRole(liveLead))) {
           const held = pendingWake.get(leadId) ?? [];
           const owner = held.filter(isOwnerWake);
           if (owner.length !== held.length) {

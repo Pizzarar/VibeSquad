@@ -984,9 +984,9 @@ export function createWatchEngine({
   asleep = () => false,
 } = {}) {
   const file = watchesPath({ home });
-  const isAsleep = (team, lane) => {
+  const isAsleep = (team, lane, role) => {
     try {
-      return Boolean(team) && Boolean(asleep(team, lane));
+      return Boolean(team) && Boolean(asleep(team, lane, role));
     } catch {
       return false;
     }
@@ -1424,9 +1424,12 @@ export function createWatchEngine({
         const key = pingKeyOf(set, ping);
         if (t - (lastOffer.get(key) ?? -Infinity) < retryMs) continue; // not offered this tick: no cancel re-check needed
         if (isCancelled(key)) break; // cancelled while an earlier offer awaited: the cache is stale
+        const merge = spawnDigest && ping.text.length > DIGEST_MERGE_MAX;
+        // A paused digest must neither claim the ping nor start its retry delay.
+        if (merge && !set.digestSpawnedAt && isAsleep(set.team, set.lane, "digest")) continue;
         lastOffer.set(key, t);
         const d = { key, setId: set.id, pingKey: ping.key, text: ping.text, ...(ping.detail ? { detail: ping.detail } : {}), ...(ping.finalRefs ? { finalRefs: ping.finalRefs } : {}), owner: set.owner, team: set.team, lane: set.lane, ...(ping.target ? { target: ping.target } : {}), set: structuredClone(set) };
-        if (spawnDigest && ping.text.length > DIGEST_MERGE_MAX) {
+        if (merge) {
           // W4: a too-long ping is merged by one Pre-check - Flash worker, which sends the digest to the owner. The one-ping
           // guarantee holds: attemptedAt is persisted BEFORE the spawn, so the ping is never offered (spawned) twice. At most
           // one Flash worker per set: any later over-long ping on the same set falls straight to the truncated raw fallback.

@@ -1,13 +1,13 @@
 import { useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { ContextChip, SourceChatChip } from "./ContextChip";
-import type { ProposalRecord } from "./proposalsViewTypes";
+import type { ViewProposal } from "./proposalsViewLogic";
 import { showPinToast } from "./PinIdeas";
 import { formatObjectRef } from "./objectRef";
 import { runnerFetchTimeline } from "./runnerBridge";
 import type { Entry } from "./Timeline";
 import "./applyToPromise.css";
 
-type Source = { teamId: string; laneId: string; sourceRef: string; text: string };
+type Source = { teamId: string; laneId: string; sourceRef: string; text: string; targetSha?: string };
 type CaptureSource = Source & { conversation?: { label: string; agentId?: string | null }; lanes?: { id: string; name: string }[] };
 const openEvent = "vs:apply-to-promise";
 
@@ -49,13 +49,16 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
   const dialog = useRef<HTMLDialogElement>(null);
   const note = useRef<HTMLTextAreaElement>(null);
   const [sourceError, setSourceError] = useState(false);
-  const [choices, setChoices] = useState<ProposalRecord[]>();
+  const [choices, setChoices] = useState<ViewProposal[]>();
+  const [correction, setCorrection] = useState(false);
+  const [targetSha, setTargetSha] = useState(source.targetSha ?? "");
   const [proposalId, setProposalId] = useState("");
   const [kind, setKind] = useState<"explore" | "deliver">("explore");
   const [title, setTitle] = useState(source.text.split(/\r?\n/, 1)[0].slice(0, 100));
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
   const existing = choices?.find(p => p.id === proposalId);
+  const selectedSha = existing ? source.targetSha ?? existing.targetSha : targetSha.trim() || undefined;
 
   useEffect(() => {
     const agentId = conversation?.agentId;
@@ -108,10 +111,11 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
         body: JSON.stringify({
           teamId, laneId, ...excerpt,
           kind: existing?.promise?.kind ?? existing?.kind ?? kind,
-          ...(existing ? { proposalId } : { title: title.trim() }),
+          targetSha: selectedSha,
+          ...(existing ? { proposalId, revision: existing.revision, correction } : { title: title.trim() }),
         }),
       });
-      showPinToast(`Captured in ${existing?.title ?? title.trim()}`);
+      showPinToast(`${correction ? "Correction saved in" : "Captured in"} ${existing?.title ?? title.trim()}`);
       close();
     } catch (err) {
       setError((err as Error).message);
@@ -140,6 +144,7 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
               setChoices(undefined);
               setError("");
               setProposalId("");
+              setCorrection(false);
               setLaneId(event.target.value);
             }}>
               {lanes.map(lane => <option key={lane.id} value={lane.id}>{lane.name}</option>)}
@@ -149,14 +154,22 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
         {!choices && !error && <span role="status">Loading promises…</span>}
         {choices && <>
           <label>Destination
-            <select value={proposalId} disabled={saving} onChange={e => setProposalId(e.target.value)}>
+            <select value={proposalId} disabled={saving} onChange={e => { setProposalId(e.target.value); setCorrection(false); }}>
               <option value="">New promise</option>
               {choices.map(p => <option key={p.id} value={p.id}>{p.title} · {p.id}</option>)}
             </select>
           </label>
+          {existing && <span>rev {existing.revision} {selectedSha && <code>{selectedSha}</code>}</span>}
+          {existing?.authorizationState === "authorized" && <label>
+            <input type="checkbox" checked={correction} disabled={saving} onChange={e => setCorrection(e.target.checked)} />
+            Apply as a correction
+          </label>}
           {!existing && <>
             <label>Title
               <input required maxLength={200} value={title} disabled={saving} onChange={e => setTitle(e.target.value)} />
+            </label>
+            <label>Target SHA (optional)
+              <input value={targetSha} maxLength={64} disabled={saving} onChange={e => setTargetSha(e.target.value)} />
             </label>
             <fieldset disabled={saving}>
               <legend>Promise type</legend>
@@ -169,12 +182,12 @@ function CaptureForm({ source, close }: { source: CaptureSource; close: () => vo
             </fieldset>
           </>}
         </>}
-        <span>{existing ? "Adds a note. Authorization stays unchanged." : "Captures the idea without authorizing work."}</span>
+        <span>{correction ? "Stops work until the new revision is authorized." : existing ? "Adds a note. Authorization stays unchanged." : "Captures the idea without authorizing work."}</span>
         {error && <span role="alert">{error}</span>}
         <footer>
           <button type="button" disabled={saving} onClick={close}>Cancel</button>
           <button type="submit" disabled={!choices || saving || loadingSource || !excerpt.text.trim() || (!existing && !title.trim())}>
-            {saving ? "Saving…" : existing ? "Add note" : "Capture promise"}
+            {saving ? "Saving…" : correction ? "Save correction" : existing ? "Add note" : "Capture promise"}
           </button>
         </footer>
       </form>

@@ -171,11 +171,36 @@ function ownerIdentity(actor) {
   return { kind, id };
 }
 
+export const isTargetSha = value => typeof value === "string" && /^(?:[a-f0-9]{7,40}|[a-f0-9]{64})$/i.test(value);
+
+function checkSha(value) {
+  if (value !== undefined && !isTargetSha(value)) fail("Invalid target SHA");
+}
+
+// Both owner surfaces confirm the revision they actually displayed, under the artifact lock.
+function checkBinding(proposal, { revision, targetSha }) {
+  if (!Number.isSafeInteger(revision)) fail("Expected an integer revision");
+  if (revision !== proposal.revision) fail("Proposal revision changed", "PROPOSAL_REVISION_MISMATCH", 409);
+  checkSha(targetSha);
+  if (proposal.targetSha && proposal.targetSha !== targetSha?.toLowerCase()) {
+    fail("Proposal target changed", "PROPOSAL_SHA_MISMATCH", 409);
+  }
+}
+
+function bindTarget(proposal, targetSha, advancing = false) {
+  if (!targetSha || proposal.targetSha) return;
+  if (!advancing && proposal.buildAuthorization?.revision === proposal.revision) {
+    fail("Cannot retarget a grant at the same revision", "PROPOSAL_SHA_MISMATCH", 409);
+  }
+  proposal.targetSha = targetSha.toLowerCase();
+}
+
 function checkAuthorization(auth, revision) {
   checkObject(auth, "build authorization");
   if (!Number.isSafeInteger(auth.revision) || auth.revision < 1 || auth.revision > revision) {
     fail("Invalid authorization revision");
   }
+  checkSha(auth.targetSha);
   timestamp(auth.authorizedAt);
   ownerIdentity(auth.authorizedBy);
   if (auth.note !== undefined) text(auth.note, "note", 1000, false);
@@ -203,6 +228,18 @@ function checkProposal(record) {
   if (!PROPOSAL_STATUSES.includes(record.status)) fail("Invalid proposal status");
   if (!Number.isSafeInteger(record.revision) || record.revision < 1) fail("Invalid revision");
   if (record.buildAuthorization !== undefined) checkAuthorization(record.buildAuthorization, record.revision);
+  checkSha(record.targetSha);
+  if (record.corrections !== undefined) {
+    if (!Array.isArray(record.corrections) || record.corrections.length > MAX_ITEMS_PER_PROPOSAL) fail("Invalid corrections");
+    let previous = 1;
+    for (const entry of record.corrections) {
+      if (entry?.type !== "correction" || !Number.isSafeInteger(entry.revision) ||
+          entry.revision <= previous || entry.revision > record.revision) fail("Invalid correction revision");
+      text(entry.text, "correction", 4000);
+      timestamp(entry.ts);
+      previous = entry.revision;
+    }
+  }
   author(record.author);
   timestamp(record.createdAt);
   timestamp(record.updatedAt);
@@ -221,6 +258,16 @@ function checkDocument(doc, laneId) {
   }
   timestamp(doc.updatedAt);
   checkRecords(doc.proposals, MAX_PROPOSALS_PER_LANE, checkProposal);
+  if (doc.applies !== undefined) {
+    if (!Array.isArray(doc.applies) || doc.applies.length > MAX_REFS * MAX_PROPOSALS_PER_LANE) fail("Invalid applies");
+    for (const receipt of doc.applies) {
+      checkObject(receipt, "apply");
+      const p = doc.proposals.find(p => p.id === receipt.proposalId);
+      if (!Number.isSafeInteger(receipt.sourceIndex) || !p?.sourceRefs?.[receipt.sourceIndex] ||
+          !Number.isSafeInteger(receipt.revision) || receipt.revision < 1 || receipt.revision > p.revision) fail("Invalid apply");
+      checkSha(receipt.targetSha);
+    }
+  }
 }
 
 function proposalLocation(teamId, lane, rootDir, baseDir) {
@@ -267,7 +314,7 @@ function mutate(teamId, lane, rootDir, baseDir, edit, { preserveRevision = false
       checkDocument(data, laneId);
       loaded = true;
       const now = new Date().toISOString();
-      result = edit(data.proposals, now);
+      result = edit(data.proposals, now, data);
       if (!preserveRevision) result.proposal.revision++;
       result.proposal.updatedAt = data.updatedAt = now;
       checkProposal(result.proposal);
@@ -328,6 +375,14 @@ function upsertDraft(records, patch, writer, now) {
   });
 }
 
+function changedTerms(promise) {
+  return "Promise terms changed · " + (promise.direction ?? promise.experiment);
+}
+
+function recordCorrection(proposal, text, ts) {
+  (proposal.corrections ??= []).push({ type: "correction", revision: proposal.revision + 1, text, ts });
+}
+
 export function upsertProposal(teamId, laneId, patch, actor, rootDir, baseDir) {
   return mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
     if (patch?.buildAuthorization !== undefined) {
@@ -339,6 +394,9 @@ export function upsertProposal(teamId, laneId, patch, actor, rootDir, baseDir) {
     applyStatus(proposal, patch.status, writer, OWNER_ONLY_PROPOSAL_STATUSES);
     if (patch.promise !== undefined) proposal.promise = promiseFrom(patch.promise);
     if (patch.refs !== undefined) proposal.refs = refs(patch.refs);
+    if (proposalBuildAuthState(proposal) === "authorized" && eligibleForBuild(proposal)) {
+      recordCorrection(proposal, patch.summary?.trim() || (patch.promise ? changedTerms(proposal.promise) : proposal.title), now);
+    }
     return { proposal };
   });
 }
@@ -350,8 +408,8 @@ function findProposal(records, proposalId) {
   return proposal;
 }
 
-// Sources are notes outside the revision authorized for execution. Never merge
-// them into existing terms, summary, or status, even when the caller is the owner.
+// Notes preserve existing terms and authority. An explicit correction binds
+// the prior revision, then advances it without granting the revised work.
 export function applyToProposal(teamId, laneId, input, actor, rootDir, baseDir) {
   if (actor?.kind !== "owner") fail("Only the owner may apply a source", "PROPOSAL_OWNER_ONLY", 403);
   checkObject(input, "capture");
@@ -361,16 +419,33 @@ export function applyToProposal(teamId, laneId, input, actor, rootDir, baseDir) 
   checkSource(input);
   const source = { sourceRef, text: input.text.trim() };
   const append = proposalId !== undefined;
-  return mutate(teamId, laneId, rootDir, baseDir, (records, now) => {
+  const { revision, targetSha, correction = false } = input;
+  if (typeof correction !== "boolean" || (correction && !append)) fail("Invalid correction");
+  checkSha(targetSha);
+  return mutate(teamId, laneId, rootDir, baseDir, (records, now, doc) => {
     const proposal = append ? findProposal(records, proposalId) : upsertDraft(records, {}, ownerIdentity(actor), now);
     if (!append) {
-      // Capture intent only. A complete promise requires separately supplied limits and terms.
+      if (revision !== undefined) fail("New capture has no prior revision");
       proposal.kind = kind;
       proposal.title = title?.trim() ?? source.text.split(/\r?\n/, 1)[0].slice(0, 200);
+    } else {
+      // Legacy unversioned notes are still inert. A correction always requires explicit assent.
+      if (revision !== undefined || correction || targetSha !== undefined) checkBinding(proposal, input);
+      if (correction) {
+        if (promiseAuthorizationReason(proposal)) fail("Correction requires an authorized promise", "PROPOSAL_NOT_AUTHORIZED", 409);
+        recordCorrection(proposal, source.text, now);
+      }
     }
-    (proposal.sourceRefs ??= []).push(source);
-    return { proposal };
-  }, { preserveRevision: append });
+    bindTarget(proposal, targetSha, correction);
+    const sourceIndex = (proposal.sourceRefs ??= []).push(source) - 1;
+    // Keep sourceRefs compatible with existing chat excerpts. Receipts are immutable
+    // even when the proposal is subsequently edited or reauthorized.
+    const sha = proposal.targetSha;
+    const receipt = { proposalId: proposal.id, sourceIndex, revision: proposal.revision || 1,
+      ...(sha && { targetSha: sha }) };
+    (doc.applies ??= []).push(receipt);
+    return { proposal, receipt };
+  }, { preserveRevision: append && !correction });
 }
 
 function mutateItem(teamId, laneId, proposalId, actor, rootDir, baseDir, edit) {
@@ -381,8 +456,9 @@ function mutateItem(teamId, laneId, proposalId, actor, rootDir, baseDir, edit) {
 }
 
 export function setProposalPromise(teamId, laneId, proposalId, promiseInput, actor, rootDir, baseDir) {
-  const result = mutateItem(teamId, laneId, proposalId, actor, rootDir, baseDir, (proposal) => {
+  const result = mutateItem(teamId, laneId, proposalId, actor, rootDir, baseDir, (proposal, now) => {
     proposal.promise = promiseFrom(promiseInput);
+    if (proposalBuildAuthState(proposal) === "authorized") recordCorrection(proposal, changedTerms(proposal.promise), now);
   });
   return { ...result, authorizationState: proposalBuildAuthState(result.proposal) };
 }
@@ -433,7 +509,7 @@ export function proposalBuildAuthState(proposal) {
   const auth = proposal?.buildAuthorization;
   if (!auth) return "none";
   if (auth.revokedAt !== undefined) return "revoked";
-  return auth.revision === proposal.revision ? "authorized" : "stale";
+  return auth.revision === proposal.revision && auth.targetSha === proposal.targetSha ? "authorized" : "stale";
 }
 
 function eligibleForBuild(proposal) {
@@ -464,6 +540,7 @@ export function assertAuthorizedPromise(teamId, laneId, proposalId, rootDir, bas
   const promise = proposal?.promise ?? null;
   const details = {
     promiseId: proposalId, revision: proposal?.revision ?? null, kind: promise?.kind ?? null,
+    ...(proposal?.targetSha && { targetSha: proposal.targetSha }),
     spendingLimit: promise?.spendingLimit ?? null, deadlineAt: promise?.deadlineAt ?? null, proposal, promise,
   };
   const reason = doc.unreadable ? "store_unreadable" : !proposal ? "proposal_not_found" : promiseAuthorizationReason(proposal);
@@ -497,10 +574,11 @@ export function authorizeProposalBuild(teamId, laneId, input, actor, rootDir, ba
     if (reason) {
       fail("Cannot authorize a rejected or superseded proposal", "PROPOSAL_AUTH_FORBIDDEN_STATUS", 409);
     }
-    const { revision } = input;
-    if (!Number.isSafeInteger(revision)) fail("Expected an integer revision");
-    if (revision !== proposal.revision) fail("Proposal revision changed", "PROPOSAL_REVISION_MISMATCH", 409);
-    proposal.buildAuthorization = { revision, authorizedAt: now, authorizedBy: owner, ...(note ? { note } : {}) };
+    checkBinding(proposal, input);
+    bindTarget(proposal, input.targetSha);
+    const { revision, targetSha } = proposal;
+    proposal.buildAuthorization = { revision, ...(targetSha && { targetSha }), authorizedAt: now,
+      authorizedBy: owner, ...(note ? { note } : {}) };
   });
 }
 

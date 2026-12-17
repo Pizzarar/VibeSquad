@@ -10,6 +10,7 @@
 // other fault (fs, lock) = the caller's serverError (500, logged, generic). Writes run under a file lock (handler).
 import { existsSync, readFileSync } from "node:fs";
 import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
+import { MAX_MONTHLY_USD } from "./provider-budget.mjs";
 import { ROUTE_POOLS, providerModeKey } from "./provider-registry.mjs";
 import { isRegistryOrder } from "./headroom-spill.mjs";
 import { withFileLock } from "./file-lock.mjs";
@@ -173,6 +174,31 @@ function preserveDisabledRoleFields(raw, stored, disabled) {
     };
   }
   return saved;
+}
+
+/** Preserve the raw roles, modes and unrelated settings. Zero disarms the pool. */
+export function saveProviderBudget({ pool, usdMonth }, profilesPath, lock) {
+  if (typeof pool !== "string" || !own(ROUTE_POOLS, pool) || !ROUTE_POOLS[pool].budgetRequired)
+    throw bad("Expected a metered budget pool");
+  if (!Number.isFinite(usdMonth) || usdMonth < 0 || usdMonth > MAX_MONTHLY_USD) throw bad(`Expected a monthly USD budget from 0 to ${MAX_MONTHLY_USD}`);
+  const path = getProfilesPath(profilesPath);
+  let doc;
+  try {
+    doc = existsSync(path) ? readJson(path) : {};
+  } catch {
+    throw httpError(409, "Unreadable profiles.json");
+  }
+  if (Array.isArray(doc)) doc = { profiles: doc };
+  if (!isObj(doc) || (own(doc, "providers") && !isObj(doc.providers))
+      || (own(doc.providers, "budgets") && !isObj(doc.providers.budgets)))
+    throw httpError(409, "Invalid provider settings in profiles.json");
+  const providers = doc.providers ??= {};
+  const budgets = providers.budgets ??= {};
+  const before = { [pool]: budgets[pool] ?? null };
+  budgets[pool] = { ...budgets[pool], usdMonth };
+  lock.assertOwned();
+  writeSettingsAtomic(path, doc);
+  return { before, after: { [pool]: budgets[pool] } };
 }
 
 /** Called under the same profiles lock as Settings and provider modes. Merge into the raw

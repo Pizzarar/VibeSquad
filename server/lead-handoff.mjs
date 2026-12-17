@@ -1,4 +1,5 @@
-import { listWakeWork } from "./studio-scheduler.mjs";
+import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams, wakeState } from "./studio-scheduler.mjs";
+import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-coord.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -357,8 +358,6 @@ export function readLaneLogEntries({ teamId, laneId, sinceIso, baseHome }) {
   return entries;
 }
 
-const BUSY_STATUSES = new Set(["running", "queued", "initializing", "starting", "working"]);
-
 export function findOpenWorkersForLead(agents, oldLead, teamId, laneId) {
   if (!Array.isArray(agents) || !oldLead) return [];
   const safeTeam = safeSegment(teamId).toLowerCase();
@@ -378,6 +377,33 @@ export function findOpenWorkersForLead(agents, oldLead, teamId, laneId) {
     const aTeam = safeSegment(l.team || "").toLowerCase();
     const aLane = safeSegment(l.lane || l.lead || "").toLowerCase();
     return aTeam === safeTeam && aLane === safeLane;
+  });
+}
+
+function handoffWorkers(agents, oldLead, teamId, laneId, opts) {
+  const now = Date.now();
+  const workers = findOpenWorkersForLead(agents, oldLead, teamId, laneId)
+    .filter(a => isInFlightHandoffWorker(a, now));
+  if (!workers.length) return [];
+
+  const state = wakeState(opts);
+  const snapshot = { state, teamsConfig: schedulerTeams(opts) };
+  if (isWorkWakeBlocked({ project: teamId, lane: laneId }, snapshot)) return [];
+
+  // Follow releaseWorkers' ownership rule. A tagged worker belongs to that
+  // item alone. For older, untagged workers use the lane's writer records.
+  const blockedWork = new Set();
+  const blockedWriters = new Set();
+  for (const work of Object.values(state.work)) {
+    if (!matchesWorkScope(work, teamId) || !isWorkWakeBlocked(work, snapshot)) continue;
+    blockedWork.add(work.workId);
+    if (matchesWorkScope(work, teamId, laneId) && Array.isArray(work.writerProvenance)) {
+      for (const writer of work.writerProvenance) blockedWriters.add(writer?.agentId);
+    }
+  }
+  return workers.filter(a => {
+    const workId = a.labels?.["vs.work-id"];
+    return workId ? !blockedWork.has(workId) : !blockedWriters.has(a.id);
   });
 }
 
@@ -898,7 +924,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const runSpawn = async () => {
     const laneUpper = (laneName || laneId).toUpperCase();
     const { newTitle, oldTitle } = leadTitles({ laneId, laneName, nextOrd, oldOrd, oldLead, job, rootDir });
-    const openWorkers = findOpenWorkersForLead(allAgents, oldLead, teamId, laneId);
+    const workerOpts = { homeDir: getBaseHome(getBase()), rootDir };
+    const openWorkers = handoffWorkers(allAgents, oldLead, teamId, laneId, workerOpts);
     timer.mark("fetchAgents");
 
     const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
@@ -1072,24 +1099,30 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     // Re-point open in-flight workers and notify them to report to the new lead.
     const repointedWorkers = [];
-    let idleRepointed = 0;
+    // A pause, archive or turn end can land during successor creation. Refresh
+    // once for the batch and never expand beyond the workers in the packet.
+    let workers = [];
+    if (openWorkers.length) {
+      const included = new Set(openWorkers.map(w => w.id));
+      try {
+        workers = handoffWorkers(await listAgents(), oldLead, teamId, laneId, workerOpts)
+          .filter(w => included.has(w.id));
+      } catch (e) {
+        console.warn(`[vibesquad] lead-handoff: skipping worker transfer after roster refresh failed: ${e.message}`);
+      }
+    }
     // idea-105: only vs.parent changes (the runner merges labels, so the rest of the set never has to be re-sent). Re-sending
     // the full label set made RunnerBackend.updateAgent see role/lane/team/ord and treat every repoint as a possible
     // Who's-here move, paying two extra fetchAgent round-trips per worker. Run them concurrently too, so the step's wall
     // time is bounded by the slowest worker rather than the sum (30 serial workers = the 4.8s repoint, the closest call to
     // the 6s stall budget). Best-effort per worker: a failed repoint must not abort the handoff after the successor exists.
-    await Promise.all(openWorkers.map(async (w) => {
+    await Promise.all(workers.map(async (w) => {
       try {
         await setLabels(w.id, { "vs.parent": successor.id }); // the one parent key (RunnerBackend.toAgent reads it; X1c dropped paseo.parent-agent-id)
         repointedWorkers.push(w.id);
-        // idea-201: messaging an IDLE worker starts a turn that re-states its last final report; turn_ended then
-        // re-delivers it (and spawns a fresh digest) to the successor as if new. The vs.parent label is all an idle
-        // worker needs; only a worker mid-turn is told, since it will report on its own.
-        // idea-214: steerOnly, because the status above is a snapshot: a worker that went idle since then must not be woken
-        // (same replay as above). A dropped notice costs nothing: vs.parent already points at the successor.
-        if (BUSY_STATUSES.has(String(w.status ?? "").toLowerCase())) {
-          await sendMessage(w.id, `Report to ${successor.title} (${successor.id}).`, { steerOnly: true });
-        } else idleRepointed++;
+        // idea-214: a turn may still end during the label write. Drop the
+        // notice in that case to avoid replaying its report and digest.
+        await sendMessage(w.id, `Report to ${successor.title} (${successor.id}).`, { steerOnly: true });
       } catch {}
     }));
 
@@ -1109,7 +1142,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     await deleteHeartbeat(oldLead.id);
 
     // Record handoff log entry with trigger=self | auto-250 | hard-300.
-    const logText = handoffLogText({ oldId: oldLead.id, successorId: successor.id, oldOrd, nextOrd, trigger, plan: latestPlan, idleRepointed, watchesReowned: reownedWatches.length });
+    const logText = handoffLogText({ oldId: oldLead.id, successorId: successor.id, oldOrd, nextOrd, trigger, plan: latestPlan, watchesReowned: reownedWatches.length });
     appendLog(teamId, {
       agent: successor.id,
       lane: laneId,

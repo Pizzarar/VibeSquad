@@ -1557,7 +1557,7 @@ export function createRestartRequestLoop({
         if (sentTo.has(a.leadId)) continue;
         sentTo.add(a.leadId);
         const lead = leads?.find(l => l.leadId === a.leadId);
-        if (lead && isWorkWakeBlocked({ project: lead.team, lane: lead.lane }, schedulerOpts)) continue;
+        if (lead && isWorkWakeBlocked({ project: lead.team, lane: lead.lane, role: "lead" }, schedulerOpts)) continue;
         if (lead && req.state === "done") {
           const active = workRecords.filter(w => matchesWorkScope(w, lead.team, lead.lane) && w.state === "active");
           if (active.length) {

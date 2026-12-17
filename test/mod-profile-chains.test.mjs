@@ -1,7 +1,7 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { join } from "node:path";
 import { after, test } from "node:test";
@@ -239,4 +239,51 @@ test("a custom Review chain still enforces Tier A and writer lineage", async () 
   const blocked = roleSpawnProfile("review", { ...opts, writerFamilies: ["unknown-writer"] });
   assert.equal(blocked.profile, null);
   assert.equal(blocked.reviewWaits.kind, "unknown");
+});
+
+test("monthly budget requires owner or Overlord and shares the audited settings lock", async () => {
+  const pool = "opencode-xai";
+  const body = { pool, usdMonth: 12.5 };
+  const doc = { profiles: [], providers: { custom: true }, keep: 42 };
+  seed(doc);
+  for (const who of ["worker", "lead", "buddy"]) assert.equal((await post(body, who, "budget")).status, 403);
+  for (const invalid of [{ pool: "opencode-go" }, { usdMonth: -1 }, { usdMonth: "42" }, { usdMonth: 10001 }, { usdMonth: 1e308 }, { usdMonth: Infinity }])
+    assert.equal((await post({ ...body, ...invalid }, "owner", "budget")).status, 400);
+  assert.deepEqual(JSON.parse(read()), doc);
+  const { stdout } = await promisify(execFile)(process.execPath, ["cli/vs.mjs", "provider", "budget", "set", pool, "12.5", "--json"], {
+    env: { ...process.env, VIBESQUAD_PORT: String(port), VS_AGENT_ID: "hub", VS_AGENT_TOKEN: "test-token" },
+  });
+  const budgets = { [pool]: { usdMonth: 12.5 } };
+  assert.deepEqual(JSON.parse(stdout).budgets, budgets);
+  assert.deepEqual(JSON.parse(read()), { ...doc, providers: { custom: true, budgets } });
+  assert.match(readFileSync(join(home, "logs", "sq--sq.jsonl"), "utf8"), /providers\.budget/);
+  assert.equal((await post({ pool, usdMonth: 10000 }, "owner", "budget")).status, 200);
+  assert.equal((await post({ pool, usdMonth: 0 }, "owner", "budget")).status, 200);
+  assert.equal(JSON.parse(read()).providers.budgets[pool].usdMonth, 0);
+});
+
+test("only owner CLI can reconcile unknown charges, once and without editing limits", async () => {
+  const pool = "opencode-xai";
+  const body = { pool, usd: 0.25 };
+  seed({ profiles: [], keep: true });
+  const before = read();
+  const dir = join(home, "runner", "agents");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "rn-meter.jsonl"), [
+    { type: "created", provider: "opencode", model: "xai/grok-4.7" },
+    { type: "meter_interrupted", costUsd: 0.5 },
+  ].map(e => JSON.stringify({ ...e, ts: Date.now() }) + "\n").join(""));
+  for (const actor of ["worker", "lead", "hub"])
+    assert.equal((await post(body, actor, "reconcile")).status, 403);
+  for (const invalid of [{ pool: "opencode-go" }, { usd: null }, { usd: -1 }, { usd: "1" }, { usd: undefined }])
+    assert.equal((await post({ ...body, ...invalid }, "owner", "reconcile")).status, 400);
+  const run = (...args) => promisify(execFile)(process.execPath, ["cli/vs.mjs", "provider", "reconcile", pool, ...args], {
+    env: { ...process.env, VIBESQUAD_PORT: String(port) },
+  });
+  await assert.rejects(run(), /usage: vs provider reconcile/);
+  const { stdout } = await run(".25", "--json");
+  assert.equal(JSON.parse(stdout).spentUsd, 0.75);
+  assert.equal((await post(body, "owner", "reconcile")).status, 409);
+  assert.match(readFileSync(join(home, "logs", "sq--sq.jsonl"), "utf8"), /providers\.reconcile/);
+  assert.equal(read(), before);
 });

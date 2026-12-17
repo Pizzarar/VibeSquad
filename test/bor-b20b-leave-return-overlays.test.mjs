@@ -190,10 +190,14 @@ for (const theme of ["dark", "light"]) {
             [away, returnOverlay, "Playable results", "return"],
           ]) {
             await trigger.click();
-            await dialog.getByRole("heading", { name: content }).first().waitFor();
+            if (name === "return") await dialog.locator("summary").first().waitFor();
+            else await dialog.getByRole("heading", { name: content }).first().waitFor();
             const close = dialog.getByRole("button", { name: "Close", exact: true });
+            await close.waitFor();
             assert.equal(await close.evaluate(el => el === document.activeElement), true);
             await checkContrast(close);
+            if (name === "return") await dialog.locator("summary").first().click();
+            await dialog.getByRole("heading", { name: content }).first().waitFor();
             await shot(name);
             await dialog.getByRole("heading", { name: content }).first().click();
             assert.equal(await dialog.isVisible(), true);

@@ -1,5 +1,6 @@
 // /__vibesquad/runner/* : the UI's window onto the agent runner (the browser reaches agents only through these routes).
 // Writes are gated by the caller (vibesquad-api.mjs: owner, or an allow-listed verified agent forwarded to the runner's scope rules).
+import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
 import { sharedRunnerBackend } from "./backend/index.mjs";
 import { callerOf } from "./auth.mjs";
 import { pickBugIntakeAgent, readInboxCards } from "./inbox.mjs";
@@ -133,6 +134,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
         else if (action === "meta") await backend.updateAgent(id, body, as);
         else if (action === "config") {
           if (agent) return sendJson(res, 403, { error: "config is owner-only" }); // not on AGENT_WRITE_ALLOWLIST; belt and braces
+          if (body?.model) await checkPoolBudget(budgetPool(null, body.model), undefined, body.model);
           return sendJson(res, 200, { ok: true, ...(await backend.setAgentConfig(id, body ?? {})) }); // model / mode / thinking: applies from the next turn
         }
         else return sendJson(res, 404, { error: "not found" });

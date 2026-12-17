@@ -366,7 +366,7 @@ export function parseArgs(argv) {
     "closes",
     "stepTimeout",
   ]);
-  const schedulerFields = new Set(["workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "summary",
+  const schedulerFields = new Set(["workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
     "deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd",
     "deadlinePreemptWindowMs", "evidenceRefs", "reaction", "usd", "tokens", "units", "minutes"]);
   const booleans = new Set([
@@ -677,7 +677,7 @@ Usage:
     summary --object <ref> | revoke <judgmentId> | scope <judgmentId> <local|broad>
   vs scheduler status [<project>] | posture <project> push|maintain|park | resume <project> [push|maintain] [--json]
   vs scheduler hold|unhold <project> [--work-id <id>] [--reason <text>] [--json]
-  vs scheduler work list [--project <p>] [--lane <l>] | work show <id> | work checkpoint <id> [--summary <text>] [--next-action <text>] [--last-playable-ref <ref>] [--direction-ref <ref>] [--verification-sha <sha>] [--json]
+  vs scheduler work list [--project <p>] [--lane <l>] | work show <id> | work checkpoint <id> [--summary <text>] [--next-action <text>] [--last-playable-ref <ref>] [--direction-ref <ref>] [--verification-sha <sha>] [--publish-state in-flight|published|failed] [--json]
   vs scheduler slots | allocate | caps [--deliver-slots N] [--explore-slots N] [--max-deliver-per-project N]
     [--spend-cap-usd N] [--project-spend-cap-usd N] [--deadline-preempt-window-ms N] [--json]
   vs scheduler caps --project <project> --spend-cap-usd N
@@ -707,6 +707,8 @@ Usage:
   vs proposal assume <proposalId> [--id <asmId>] [--text <text>] [--status <unverified|verified|invalidated>] [--evidence <text>] [--lane <lane>] [--team <team>] [--json]
   vs proposal dissent <proposalId> [--id <disId>] [--position <text>] [--rationale <text>] [--status <open|addressed|overruled>] [--resolution <text>] [--lane <lane>] [--team <team>] [--json]
   vs provider list [<id>] | vs provider mode <id> <active|manual-only|off>   show or set routing modes for providers, pools and models
+  vs provider reconcile <pool> <additional-usd>   record missing spend for this UTC month after all turns stop (owner only)
+  vs provider budget set <pool> <usd>   monthly UTC spend limit (0 disables spending, owner or Overlord only)
   vs provider disable <id> | vs provider enable <id>   provider or pool mode aliases for off and active (writes require owner or Overlord)
   vs cap [list | add <provider> | clear <provider>]
   vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
@@ -3909,6 +3911,22 @@ function modeLabel(configured, effective) {
 
 export async function commandProvider(flags, ctx = createContext(), out = (s) => process.stdout.write(s)) {
   const [action = "list", rawId, rawMode] = flags._;
+  if (action === "budget" || action === "reconcile") {
+    const reconcile = action === "reconcile";
+    const [pool, amount] = flags._.slice(reconcile ? 1 : 2);
+    if ((!reconcile && flags._[1] !== "set") || flags._.length !== (reconcile ? 3 : 4) || flags.ref?.length || flags.alt?.length
+      || Object.keys(flags).some(k => !["_", "ref", "alt", "json"].includes(k))
+      || !/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(amount) || !Number.isFinite(Number(amount)))
+      throw new Error(reconcile ? "usage: vs provider reconcile <pool> <additional-usd>" : "usage: vs provider budget set <pool> <usd>");
+    if (reconcile) {
+      const result = await postToVsServer(ctx, "/__vibesquad/providers/reconcile", { pool, usd: Number(amount) });
+      out((flags.json ? JSON.stringify(result) : pool + " " + result.month + " UTC spend USD " + result.spentUsd) + "\n");
+      return 0;
+    }
+    const result = await postToVsServer(ctx, "/__vibesquad/providers/budget", { pool, usdMonth: Number(amount) });
+    out((flags.json ? JSON.stringify(result) : pool + " monthly budget USD " + result.budgets[pool].usdMonth) + "\n");
+    return 0;
+  }
   const id = String(rawId ?? "").trim().toLowerCase();
   const mode = action === "disable" ? "off" : action === "enable" ? "active" : rawMode;
   const list = action === "list";
@@ -4332,7 +4350,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
       result = await postToVsServer(ctx, path + "/" + target, { ...fields[target], idempotencyKey });
     }
     else if (target === "checkpoint") result = await postToVsServer(ctx, path + "/checkpoint",
-      { idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha });
+      { idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha, publishState: flags.publishState });
     else usage();
   } else if (["posture", "hold", "unhold", "resume"].includes(action) && (target || workId)) {
     if ((action === "posture" && !value) || (["hold", "unhold"].includes(action) && value)) usage();
@@ -4346,7 +4364,13 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
       ...(result.slots ? [`Deliver ${work.filter(w => w.kind === "deliver").length}/${result.config.deliverSlots}  Explore ${work.filter(w => w.kind === "explore").length}/${result.config.exploreSlots}  USD ${result.spend.usd}/${result.config.spendCapUsd ?? "unlimited"}`,
         `Per project  Deliver ${result.config.maxDeliverPerProject}  USD ${result.config.projectSpendCapUsd ?? "unlimited"}`] : []),
       ...projects.map(p => [p.project, p.posture, p.held && "held", p.asleep && "asleep"].filter(Boolean).join(" ")),
-      ...work.map(w => [w.workId, w.project + "/" + w.lane, w.kind, w.state, w.nextAction].filter(Boolean).join(" ")),
+      ...work.flatMap(w => [
+        [w.workId, w.project + "/" + w.lane, w.kind, w.state, w.nextAction,
+          w.promiseRef, w.authRevision != null && "rev " + w.authRevision, w.targetSha,
+          w.staleAuthRevision != null && "stale", w.supersession && "superseded",
+          w.publish && `publish ${w.publish.state} @ ${w.publish.sha}`].filter(Boolean).join(" "),
+        ...(w.corrections ?? []).map(c => `  correction rev ${c.revision} ${JSON.stringify(c.text)}`),
+      ]),
     ];
     out((lines.join("\n") || "No scheduler work") + "\n");
   }

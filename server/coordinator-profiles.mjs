@@ -125,6 +125,6 @@ export function registryLabel(key, familyFirst = false) {
   if (familyFirst && MODEL_FAMILIES[key]?.label) return MODEL_FAMILIES[key].label;
   if (PROVIDERS[key]?.label) return PROVIDERS[key].label;
   const pool = ROUTE_POOLS[poolOfKey(key)];
-  if (pool?.modelPrefix) return `${PROVIDERS[pool.runner].label} Go`;
+  if (pool?.modelPrefix) return pool.label;
   return MODEL_FAMILIES[pool?.family || key]?.label;
 }

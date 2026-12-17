@@ -33,7 +33,8 @@ function setup({ callerRole, callerId, lane = "site-polish" }) {
   const add = (id, role, over = {}) => { const a = mk(id, role, over); a.labels = { team: "site", lane: "site-polish", role, ...(role === "lead" ? { ord: "3", profile: "Lead" } : {}), ...(over.labels ?? {}) }; agents.set(id, a); return a; };
   add("rn-lead", "lead");
   add("rn-lead-b", "lead", { labels: { lane: "other" } });
-  add("rn-worker", "worker", { status: "running", labels: { "vs.parent": "rn-lead" } });
+  // The worker must be within the seven-day handoff window even when its lead is older.
+  add("rn-worker", "worker", { status: "running", createdAt: new Date().toISOString(), labels: { "vs.parent": "rn-lead" } });
   if (!agents.has("rn-buddy")) add("rn-buddy", "brainstorm");
   add("rn-buddy-b", "brainstorm", { labels: { lane: "other" } });
   add("rn-hub-lead", "lead", { labels: { lane: "site-hub", ord: "1" } });

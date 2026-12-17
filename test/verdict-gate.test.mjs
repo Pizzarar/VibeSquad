@@ -581,6 +581,9 @@ test("vs verdict <reviewer> --branch <b>: real runner + real git: PASS on the ti
   const pass = await run(await worker(`PASS 0/0/1 ${tip.slice(0, 7)}\nL1: nit`, { profile: "Review - Gemini" }));
   assert.equal(pass.code, 0, pass.err);
   assert.equal(pass.out.split("\n")[0], `PASS 0/0/1 ${tip.slice(0, 7)}`, "prints the verdict line");
+  const corrected = await run(await worker(`PASS ${tip} 0/0/4\nFindings below.\nPASS 0/0/4 ${tip}`, { profile: "Review - Gemini" }));
+  assert.equal(corrected.code, GATE_EXIT.pass, corrected.err);
+  assert.equal(corrected.out.split("\n")[0], `PASS 0/0/4 ${tip}`);
   const fail = await run(await worker(`FAIL 1/0/0 ${tip.slice(0, 7)}\nH1: bug`, { profile: "Review - Gemini" }));
   assert.equal(fail.code, GATE_EXIT.fail);
   assert.match(fail.err, /REFUSED: FAIL/);
@@ -674,6 +677,23 @@ test("legacy sentence punctuation is display-only and cannot truncate a range", 
     assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip: "abc1234" }).code, GATE_EXIT.noVerdict);
     assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }), null);
   }
+});
+
+test("idea-2718: skip malformed PASS lines without losing FAIL precedence or target binding", () => {
+  const tip = "b".repeat(40);
+  const malformed = "PASS bbbbbbb 0/0/4";
+  const pass = "PASS 0/0/4 bbbbbbb";
+  const fail = "FAIL 1/0/4 bbbbbbb";
+  const gate = lastMessage => evaluateVerdictGate({ agent: reviewer, lastMessage, tip });
+  const corrected = [malformed, "All checks PASS", pass].join("\n");
+  assert.equal(gate(corrected).code, GATE_EXIT.pass);
+  assert.equal(attestedVerdict({ worker: reviewer, workerText: corrected }).line, pass);
+  assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage: corrected, tip }).line, pass);
+  assert.equal(gate(malformed).code, GATE_EXIT.noVerdict);
+  assert.equal(gate(malformed + "\n" + fail).code, GATE_EXIT.fail);
+  assert.equal(gate(corrected + "\n" + fail).code, GATE_EXIT.fail);
+  assert.equal(gate(malformed + "\nPASS 0/0/4 aaaaaaa").code, GATE_EXIT.staleHash);
+  assert.equal(gate("PASS 0/0/4 aaaaaaa (draft)\n" + pass).line, pass);
 });
 
 test("unparseable, ambiguous or partial verdicts never yield a binding PASS", () => {

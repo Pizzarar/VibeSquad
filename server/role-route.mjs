@@ -505,7 +505,11 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     spill = { source: provider, exclusions };
     provider = model = undefined;
   }
-  if (provider && found && !sharedPoolAllows(provider, tier, found.key, model, rungs)) {
+  // Do not turn a bare metered pool into the runner's default model.
+  const meteredRow = ROUTE_POOLS[provider]?.budgetRequired && modeRow(model);
+  const invalidPin = ROUTE_POOLS[provider]?.budgetRequired && (meteredRow?.pool !== provider ||
+    (REVIEW_ROLES.has(found?.key) && meteredRow.status !== "active"));
+  if (provider && found && (invalidPin || !sharedPoolAllows(provider, tier, found.key, model, rungs))) {
     exclusions[provider] = "inactive-or-role-tier";
     reasons.unshift("inactive-or-role-tier");
     spill = { source: provider, exclusions };
