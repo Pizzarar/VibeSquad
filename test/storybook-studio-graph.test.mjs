@@ -200,6 +200,14 @@ test("Studio deep links preserve the current route and encode the selected node"
   assert.equal(link.hash, "#card");
 });
 
+test("Storybook query parsing accepts legacy and workspace links with legacy precedence", () => {
+  assert.equal(storybookProjectFromSearch("?sb=legacy-project"), "legacy-project");
+  assert.equal(storybookProjectFromSearch("?ws=storybook&squad=studio-project"), "studio-project");
+  assert.equal(storybookProjectFromSearch("?sb=legacy-project&ws=storybook&squad=studio-project"), "legacy-project");
+  assert.equal(storybookProjectFromSearch("?sb=&ws=storybook&squad=studio-project"), "studio-project");
+  assert.equal(storybookProjectFromSearch("?ws=code&squad=studio-project"), null);
+});
+
 test("raw finding links open the takeover and close removes only Storybook state", () => {
   const raw = "https://example.test/cockpit?squad=pr22-sample&ws=storybook&node=dlg.workshop%23start&demo=1#top";
   assert.equal(storybookProjectFromSearch(new URL(raw).search), "pr22-sample");

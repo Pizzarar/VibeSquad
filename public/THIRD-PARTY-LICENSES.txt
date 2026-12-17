@@ -69,8 +69,8 @@ Attribution format used across plans, commits, `CREDITS.md`, and release notes:
 - **React Flow 13.1.0** by `xyflow` (MIT) — lazy desktop Studio graph navigation.
 - **Dagre 3.1.5** by `Chris Pettitt` (MIT) — stable Studio graph layout.
 
-Implemented Studio graph navigation — Thanks to React Flow by xyflow
-Implemented Studio graph layout — Thanks to Dagre by Chris Pettitt
+- Implemented Studio graph navigation — Thanks to React Flow by xyflow
+- Implemented Studio graph layout — Thanks to Dagre by Chris Pettitt
 
 ==============================================================================
 Paseo (the project VibeSquad's agent orchestration was originally built on) - Apache-2.0
