@@ -546,6 +546,42 @@ function usageHarness(provider, model, promptReplies) {
 }
 const upd = (child, u) => child.push({ jsonrpc: '2.0', method: 'session/update', params: { update: u } });
 
+for (const missing of [false, true]) {
+  test('metered ACP checks queued prompts after each turn: ' + (missing ? 'missing cost' : '80% warning and 100% stop'), { timeout: 15000 }, async t => {
+    const home = tmp();
+    const dir = path.join(home, 'runner', 'agents');
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(path.join(home, 'profiles.json'), JSON.stringify({ providers: { budgets: { 'opencode-xai': { usdMonth: 1 } } } }));
+    const model = 'xai/grok-4.7[high]';
+    let prompts = 0;
+    const spawnImpl = fakeSpawn((m, child) => {
+      const reply = result => child.push({ jsonrpc: '2.0', id: m.id, result });
+      if (m.method === 'initialize') reply({ protocolVersion: 1 });
+      if (m.method === 'session/new') reply({ sessionId: 'S', models: { currentModelId: model, availableModels: [{ modelId: model }] } });
+      if (m.method === 'session/prompt') {
+        prompts++;
+        const usage = prompts === 1 ? { inputTokens: 100000, outputTokens: 100000 }
+          : missing ? undefined : { inputTokens: 100000, outputTokens: 0 };
+        reply({ stopReason: 'end_turn', usage });
+      }
+    });
+    const runner = new Runner({ dir, adapters: { opencode: fakeAdapter(spawnImpl, 'opencode') }, parkGraceMs: 60000 });
+    t.after(() => runner.shutdown());
+    const events = new EventEmitter();
+    runner.subscribe((_, event) => { if (event.type === 'error') events.emit('refusal', event); });
+    const refused = once(events, 'refusal');
+    const id = runner.create({ provider: 'opencode', model: 'xai/grok-4.7', cwd: '.', prompt: 'first' });
+    runner.send(id, 'second');
+    runner.send(id, 'third');
+    const [error] = await refused;
+    assert.equal(error.reason, missing ? 'xai-spend-unknown' : 'xai-budget-exhausted');
+    assert.equal(prompts, 2);
+    const log = runner.timeline(id);
+    assert.ok(log.some(e => e.type === 'stderr' && e.line.includes('budget-warning=80%')));
+    assert.deepEqual(log.filter(e => e.type === 'turn_done').map(e => e.costUsd), [0.8, missing ? undefined : 1]);
+  });
+}
+
 test('opencode: PromptResponse.usage -> usage + cumulative turn_done.costUsd (price table, estimated flag)', async () => {
   const { runner, id } = usageHarness('opencode', 'deepseek/deepseek-v4-pro', [
     (c, m) => c.push({ jsonrpc: '2.0', id: m.id, result: { stopReason: 'end_turn', usage: { inputTokens: 1000000, outputTokens: 100000, cachedReadTokens: 0, totalTokens: 1100000 } } }),

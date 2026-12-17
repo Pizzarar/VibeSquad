@@ -86,6 +86,7 @@ const goRow = (model, family, status, details) => ({
 });
 const xaiRow = (model, status) => ({
   id: XAI_PREFIX + model, family: "grok", status, pool: OPENCODE_XAI_POOL, priceRef: XAI_PREFIX + model,
+  // Here zdr: false means unverified. No zero-retention guarantee has been established.
   retireDate: null, bestRoles: [], listed: true, privacyUnverified: true, zdr: false,
   source: "OpenCode models, https://docs.grok.com/developers/models/" + model,
 });
@@ -1232,7 +1233,7 @@ export function modelLineOf(family, model) {
   if (!f || !m || !Array.isArray(f.lines) || !f.lines.length || lineageOfModel(m) !== id) return "";
   // B6: a line told by the id's route, not its name ("ollama/qwen3-coder:30b" -> "local").
   for (const [line, re] of f.linePatterns ?? []) if (re.test(m)) return line;
-  const hit = new RegExp(`(?:^|[^a-z])(${f.lines.map(line => line.replaceAll(".", "\\.")).join("|")})(?=$|[^a-z])`).exec(m);
+  const hit = new RegExp(`(?:^|[^a-z])(${f.lines.map(line => line.replaceAll(".", "\\.")).join("|")})(?=$|[^a-z0-9])`).exec(m);
   if (hit) return hit[1];
   return f.defaultLine ?? "";
 }

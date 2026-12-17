@@ -152,7 +152,8 @@ import { isManagedScratchCheckout, gitCheckoutKind, gitDirsFs, readHeadFs, resol
 import type { GitDirs } from "../git-refs-fs.mjs";
 import { gitExecOffLoop } from "../git-spawn.mjs";
 import { driftDue, liveLists, runDriftCheck } from "../model-drift.mjs";
-import { monthlyPoolSpend, probeModelLists } from "../providers-catalog.mjs";
+import { checkPoolBudget } from "../provider-budget.mjs";
+import { probeModelLists } from "../providers-catalog.mjs";
 import { codexListedModels } from "../codex-models.mjs";
 
 const MODEL_FAMILIES: Readonly<Partial<Record<string, {
@@ -812,22 +813,6 @@ function resolveAdmission(input: {
     modality: input.modality, reserve: input.identity === "worker" || input.reserveProfile,
     replaceModel: model !== requested && (registryRow(requested) !== row || spawnFamily(provider, requested) !== pool),
   });
-}
-
-// Meter the actual launch, including caller overrides and legacy profile pins.
-async function checkSpawnBudget(pool: string) {
-  const refuse = (reason: string): never => {
-    throw Object.assign(new Error(reason + " for " + pool + ". Check usage and the monthly limit (vs provider budget set " + pool + " <usd>)."),
-      { code: "PROVIDER_BUDGET_REFUSED", reason, spawnRefused: true });
-  };
-  const { value } = readJsonFileWithBom(profilesFilePath(), { fallback: null, rewriteBom: false });
-  const limit = value?.providers?.budgets?.[pool]?.usdMonth;
-  if (!Number.isFinite(limit) || limit <= 0) return refuse("xai-no-budget");
-  const spent = await monthlyPoolSpend(baseDir(), pool).catch(() => refuse("xai-usage-unavailable"));
-  // Allow for floating point error when adding fractional-dollar turns.
-  const ratio = spent / limit + 1e-12;
-  if (ratio >= 1) return refuse("xai-budget-exhausted");
-  return ratio >= 0.8 ? "budget-warning=" + Math.floor(ratio * 100) + "% spentUsd=" + spent + " usdMonth=" + limit : "";
 }
 
 function admissionRoleFits({ pool, model, role, profileRole, tier }: ReturnType<typeof resolveAdmission>) {
@@ -4007,7 +3992,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         const { model: finalModel, family: finalFam, pool, role: key } = admission;
         if (ROUTE_POOLS[pool]?.budgetRequired) {
-          const warning = await checkSpawnBudget(pool);
+          const warning = await checkPoolBudget(pool);
           if (warning) {
             logProfileMetric(reqLabels, cwd, "spawn: pool=" + pool + " " + warning, reqAgentId ? [reqAgentId] : []);
             nextReqLabels = { ...(nextReqLabels ?? reqLabels), [ROUTE_LABEL]: ((nextReqLabels ?? reqLabels)[ROUTE_LABEL] || "") + " " + warning };

@@ -10,6 +10,7 @@
 // other fault (fs, lock) = the caller's serverError (500, logged, generic). Writes run under a file lock (handler).
 import { existsSync, readFileSync } from "node:fs";
 import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
+import { MAX_MONTHLY_USD } from "./provider-budget.mjs";
 import { ROUTE_POOLS, providerModeKey } from "./provider-registry.mjs";
 import { isRegistryOrder } from "./headroom-spill.mjs";
 import { withFileLock } from "./file-lock.mjs";
@@ -179,7 +180,7 @@ function preserveDisabledRoleFields(raw, stored, disabled) {
 export function saveProviderBudget({ pool, usdMonth }, profilesPath, lock) {
   if (typeof pool !== "string" || !own(ROUTE_POOLS, pool) || !ROUTE_POOLS[pool].budgetRequired)
     throw bad("Expected a metered budget pool");
-  if (!Number.isFinite(usdMonth) || usdMonth < 0) throw bad("Expected a nonnegative monthly USD budget");
+  if (!Number.isFinite(usdMonth) || usdMonth < 0 || usdMonth > MAX_MONTHLY_USD) throw bad(`Expected a monthly USD budget from 0 to ${MAX_MONTHLY_USD}`);
   const path = getProfilesPath(profilesPath);
   let doc;
   try {

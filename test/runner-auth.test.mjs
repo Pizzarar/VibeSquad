@@ -82,6 +82,24 @@ async function squad({ parkGraceMs = 60_000, teamLog } = {}) {
   return { dir, runner, fake, ids, srv, port, call, as, via, stop };
 }
 
+test("runner HTTP refuses metered model changes for a lane lead and admin before applying config", async t => {
+  const s = await squad();
+  t.after(s.stop);
+  s.runner.adapters.opencode = s.fake.adapter;
+  const model = "xai/grok-4.7";
+  const id = s.runner.create({ provider: "opencode", model: "opencode-go/grok-4.7", cwd: process.cwd(),
+    meta: { team: "sq", lane: "art", role: "worker", labels: { "vs.parent": s.ids.lead } } });
+  for (const caller of [s.as(s.ids.lead), "admin"]) {
+    const result = await s.call(caller, "POST", '/agents/' + id + '/config', { model });
+    assert.equal(result.status, 403);
+    assert.match(result.body.error, /xai-no-budget/);
+  }
+  assert.equal(s.runner.status(id).model, "opencode-go/grok-4.7");
+  const create = await s.call("admin", "POST", "/agents", { provider: "opencode", model, cwd: process.cwd() });
+  assert.equal(create.status, 403);
+  assert.match(create.body.error, /xai-no-budget/);
+});
+
 test("X1a: every route refuses x-vs-agent-id with a wrong or missing token (403), whatever else the request carries", async () => {
   const s = await squad();
   try {

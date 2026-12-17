@@ -94,7 +94,7 @@ test("B6 family resolution: each row by bare id, opencode/<id>, provider + model
   assert.equal(reviewFamilyOf("opencode", "some-new-model"), "deepseek");
   assert.equal(reviewFamilyOf("opencode", "deepseek/deepseek-v4-pro"), "deepseek");
   assert.equal(reviewFamilyOf("opencode"), "deepseek");
-  assert.deepEqual(servedFamilies("opencode").sort(), ["deepseek", "llama", "qwen"]);
+  assert.deepEqual(servedFamilies("opencode").sort(), ["deepseek", "grok", "llama", "qwen"]);
 });
 
 test("B6 pools: own routes (never opencode), runner opencode, no role chain walks them, no automatic ladder slots", () => {

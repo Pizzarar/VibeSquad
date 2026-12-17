@@ -247,7 +247,7 @@ test("monthly budget requires owner or Overlord and shares the audited settings 
   const doc = { profiles: [], providers: { custom: true }, keep: 42 };
   seed(doc);
   for (const who of ["worker", "lead", "buddy"]) assert.equal((await post(body, who, "budget")).status, 403);
-  for (const invalid of [{ pool: "opencode-go" }, { usdMonth: -1 }, { usdMonth: "42" }])
+  for (const invalid of [{ pool: "opencode-go" }, { usdMonth: -1 }, { usdMonth: "42" }, { usdMonth: 10001 }, { usdMonth: 1e308 }, { usdMonth: Infinity }])
     assert.equal((await post({ ...body, ...invalid }, "owner", "budget")).status, 400);
   assert.deepEqual(JSON.parse(read()), doc);
   const { stdout } = await promisify(execFile)(process.execPath, ["cli/vs.mjs", "provider", "budget", "set", pool, "12.5", "--json"], {
@@ -257,6 +257,7 @@ test("monthly budget requires owner or Overlord and shares the audited settings 
   assert.deepEqual(JSON.parse(stdout).budgets, budgets);
   assert.deepEqual(JSON.parse(read()), { ...doc, providers: { custom: true, budgets } });
   assert.match(readFileSync(join(home, "logs", "sq--sq.jsonl"), "utf8"), /providers\.budget/);
+  assert.equal((await post({ pool, usdMonth: 10000 }, "owner", "budget")).status, 200);
   assert.equal((await post({ pool, usdMonth: 0 }, "owner", "budget")).status, 200);
   assert.equal(JSON.parse(read()).providers.budgets[pool].usdMonth, 0);
 });

@@ -18,6 +18,7 @@ import { appendFileSync, chmodSync, mkdirSync, readFileSync, readdirSync, rmSync
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { Runner, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from './runner.mjs';
 import { FOLD_INDEX_FILE } from './fold-index.mjs';
 import { createChildLedger, sweepOrphans } from './children.mjs';
@@ -261,6 +262,8 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
           const b = await readBody(req);
           // An agent spawn gets the caller's team + parent stamped and its role checked (never silently downgraded): see spawnMetaForAgent.
           if (isAgent) b.meta = spawnMetaForAgent(caller, b.meta ?? {}, { laneHasLiveLead: (team, lane) => runner.laneHasLiveLead(team, lane) });
+          const pool = budgetPool(b.provider, b.meta?.model ?? b.model);
+          if (pool) await checkPoolBudget(pool, runner.budgetHome);
           const nid = runner.create(b);
           return json(res, 201, { id: nid, ...runner.queuePosition(nid) }); // over a turn cap it queues and answers at once
         }
@@ -315,14 +318,14 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       if (parts[2] === 'resume' && req.method === 'POST') {
         if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
         if (!scoped(res, caller, 'resume', id)) return;
-        if (!runner.resume(id)) return json(res, 409, { error: 'agent cannot be resumed' });
+        if (!await runner.resume(id)) return json(res, 409, { error: 'agent cannot be resumed' });
         return json(res, 202, { ok: true });
       }
       if (parts[2] === 'unwedge' && req.method === 'POST') {
         if (isAgent) return forbid(res, 'unwedge is admin only');
         if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
         const b = await readBody(req);
-        return json(res, 200, { ok: true, ...runner.unwedge(id, { retry: b.retry === true, reason: typeof b.reason === 'string' ? b.reason.slice(0, 300) : '' }) });
+        return json(res, 200, { ok: true, ...await runner.unwedge(id, { retry: b.retry === true, reason: typeof b.reason === 'string' ? b.reason.slice(0, 300) : '' }) });
       }
       if (parts[2] === 'stop-background' && req.method === 'POST') {
         // Ideas 228 + 229: stop an idle agent's background work, each shell's whole tree (taskkill /T /F). Same scope as cancel,
@@ -346,7 +349,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
           if (hit) return forbid(res, `an agent may not set ${hit.join(', ')} (admin only)`);
           if (!scoped(res, caller, 'meta', id)) return;
         }
-        runner.updateMeta(id, patch);
+        await runner.updateMeta(id, patch);
         return json(res, 202, { ok: true });
       }
       if (parts[2] === 'config' && req.method === 'POST') {
@@ -356,7 +359,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (isAgent && caller.role === 'worker' && b?.model !== undefined) {
           return forbid(res, 'a worker may not rewrite the recorded model');
         }
-        return json(res, 202, { ok: true, ...runner.setConfig(id, b) });
+        return json(res, 202, { ok: true, ...await runner.setConfig(id, b) });
       }
       if (parts[2] === 'archive' && req.method === 'POST') {
         if (!scoped(res, caller, 'archive', id)) return;
@@ -365,7 +368,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       }
       if (parts[2] === 'unarchive' && req.method === 'POST') {
         if (!scoped(res, caller, 'unarchive', id)) return;
-        runner.unarchive(id);
+        await runner.unarchive(id);
         return json(res, 202, { ok: true });
       }
       return json(res, 404, { error: 'not found' });

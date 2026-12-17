@@ -549,6 +549,9 @@ function foldEvent(st, ev) {
     st.restartedOrResumed = true;
   } else if (ev.type === "session" && ev.model) {
     st.model = ev.model;
+    // ACP estimates accumulate only within one adapter process. A resumed
+    // session can start with an estimate equal to or above the prior total.
+    st.freshMeter = ROUTE_POOLS[spawnFamily(st.provider, st.model)]?.budgetRequired;
   } else if (ev.type === "meta") {
     // Runner.updateMeta appends { type: "meta", patch: { lane?, labels?, profile? } }.
     const lane = ev.patch?.lane ?? ev.patch?.labels?.lane;
@@ -659,6 +662,8 @@ function foldEvent(st, ev) {
   } else if (ev.type === "turn_done") {
     if (st.curLine && st.curLine.trim()) noteVerdictLine(st, st.curLine.trim(), t); // usa-60: a final verdict line often has no trailing newline
     // claude reports a session-cumulative total_cost_usd; a lower value means a fresh process, so count it whole.
+    if (st.freshMeter && ev.costEstimated) st.prevCost = 0;
+    st.freshMeter = false;
     const c = Number(ev.costUsd);
     let delta = 0;
     const hasCost = Number.isFinite(c) && c >= 0;
@@ -727,6 +732,8 @@ function foldEvent(st, ev) {
     }
     const b = bucketFor(st, day);
     b.turns += 1;
+    if ((!Number.isFinite(ev.costUsd) || ev.costUsd < 0) && ROUTE_POOLS[spawnFamily(st.provider, st.model)]?.budgetRequired)
+      b.unpricedTurns = (b.unpricedTurns ?? 0) + 1;
     b.costUsd += delta;
     st.turns += 1;
   }
@@ -1041,6 +1048,7 @@ const FIX_UNIT_RE = /\b(?:fix|hotfix|regress(?:ion)?|revert)\b/i;
 const zeroStats = () => ({ turns: 0, costUsd: 0, inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
 const addStats = (t, b) => {
   t.turns += b.turns;
+  if (b.unpricedTurns) t.unpricedTurns = (t.unpricedTurns ?? 0) + b.unpricedTurns;
   t.costUsd += b.costUsd;
   t.inputTokens += b.inputTokens;
   t.outputTokens += b.outputTokens;
@@ -3397,6 +3405,7 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
     const poolIds = getOrSet(poolAgentIds, `${r.day}|${poolKey}`, () => new Set());
     if (ids) for (const id of ids) poolIds.add(id); else for (let i = 0; i < (r.agents ?? 1); i++) poolIds.add(`${poolKey}:${r.lane}:${r.model}:${i}`); // no ids: best-effort fallback
     pl.turns += r.turns;
+    if (r.unpricedTurns) pl.unpricedTurns = (pl.unpricedTurns ?? 0) + r.unpricedTurns;
     pl.costUsd += r.costUsd;
     pl.totalTokens += r.inputTokens + r.outputTokens;
     pl.runs = poolIds.size;
@@ -4200,17 +4209,21 @@ async function warmUsageCaches(home, { forBudget = false } = {}) {
 export async function monthlyPoolSpend(home, pool, now = Date.now()) {
   const today = dayOf(now);
   const inMonth = day => day >= today.slice(0, 7) + "-01" && day <= today;
+  const priced = row => {
+    if (row.unpricedTurns || !Number.isFinite(row.costUsd) || row.costUsd < 0)
+      throw Object.assign(new Error("Unpriced pool usage"), { code: "UNPRICED_TURN" });
+    return row.costUsd;
+  };
   const totals = new Map();
   for (const file of await warmUsageCaches(home, { forBudget: true })) {
     for (const b of usageFiles.get(file).buckets.values()) {
-      if (!inMonth(b.day) || !b.costUsd || spawnFamily(b.provider, b.model) !== pool) continue;
-      totals.set(b.day, (totals.get(b.day) ?? 0) + b.costUsd);
+      if (!inMonth(b.day) || (!b.costUsd && !b.unpricedTurns) || spawnFamily(b.provider, b.model) !== pool) continue;
+      totals.set(b.day, (totals.get(b.day) ?? 0) + priced(b));
     }
   }
   for (const row of readUsageLedger(home, { strict: true })) {
     if (row.kind !== "day" || !inMonth(row.day) || !row.byPool?.[pool]) continue;
-    const usd = row.byPool[pool].costUsd;
-    if (!Number.isFinite(usd) || usd < 0) throw new Error("Invalid ledger pool cost");
+    const usd = priced(row.byPool[pool]);
     totals.set(row.day, Math.max(usd, totals.get(row.day) ?? 0));
   }
   return [...totals.values()].reduce((sum, usd) => sum + usd, 0);

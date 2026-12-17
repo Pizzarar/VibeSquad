@@ -12,6 +12,7 @@ import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
 import { migrateProviderModelId } from "../../server/model-ids.mjs";
 import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
+import { budgetPool, checkPoolBudget } from '../../server/provider-budget.mjs';
 import { localRouteOf, localRouteOpencodeConfig, resolveModelRequest, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
 import { physical, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
@@ -276,7 +277,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     name,
     allowsUnlistedModel: def?.allowsUnlistedModel,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
-    start({ cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history }) {
+    start({ cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome }) {
       if (resume) model = migrateProviderModelId(id, model);
       env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env, { cwd });
       // acp-mid-turn-drain-gate: the $SHELL gate judges each command the agent hands its shell (drain veto for every role when the
@@ -665,7 +666,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const real = queue.shift();
         const next = steers.length ? { text: [...steers.map((q) => q.text), real.text].join('\n\n'), images: [...steers.flatMap((q) => q.images ?? []), ...(real.images ?? [])] } : real;
         let text = next.text;
-        if (pendingSystem) { text = `${pendingSystem}\n\n${text}`; pendingSystem = ''; } // ACP has no system slot: lead the first turn with it
+        if (pendingSystem) text = `${pendingSystem}\n\n${text}`; // ACP has no system slot: lead the first turn with it
         if (!running) {
           running = true;
           // A fresh turn after an idle gap: a prior turn's failure must not be read as this turn's cause. A queued
@@ -687,6 +688,18 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // K2b: where this turn's agy transcript lines start (the summarizing call's output is the fallback `after`).
         const transcriptStart = compactPrompt && synthCompact && sessionId ? fileSizeOf(agyTranscriptPath(sessionId)) : undefined;
         try {
+          // Only here is the actual selection known and every queued turn
+          // serialized behind the preceding turn_done, including on resume.
+          const pool = budgetPool(provider, activeModel);
+          if (pool) {
+            const warning = await checkPoolBudget(pool, budgetHome);
+            if (stopped || cancelling) throw new Error('prompt cancelled during budget check');
+            if (warning) emit('stderr', { line: warning });
+            // A previous cumulative total is not evidence of a zero-cost turn.
+            reportedCost = undefined;
+            costKnown = false;
+          }
+          pendingSystem = '';
           const ctxStart = ctxPrev;
           const r = await request('session/prompt', { sessionId, prompt });
           compacting = false;
@@ -739,7 +752,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (costKnown) done.costUsd = costTotal;
           lastError = null;
           emit('turn_done', done);
-        } catch (e) { compacting = false; if (!cancelling && !stopped) lastError = e.message; emit('error', { message: e.message }); }
+        } catch (e) {
+          compacting = false;
+          if (!cancelling && !stopped) lastError = e.message;
+          emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });
+        }
         promptInFlight = false;
         if (!stopped) {
           pump();

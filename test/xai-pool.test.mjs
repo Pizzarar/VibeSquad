@@ -1,14 +1,18 @@
 import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { priceFor, estimateCostUsd } from "../runner/adapters/pricing.mjs";
-import { familyOfProviderModel, modelLineOf, modelRows, OPENCODE_XAI_POOL as pool,
+import { familyOfProviderModel, modelLineOf, modelRows, validateModelRegistry, OPENCODE_XAI_POOL as pool,
   poolOfRun, ROLE_PROVIDER_CHAINS, routingMode } from "../server/provider-registry.mjs";
 import { spawnFamily } from "../server/provider-failover.mjs";
 import { reviewFamilyOf, REVIEW_FAMILIES } from "../server/review-writer.mjs";
-import { monthlyPoolSpend } from "../server/providers-catalog.mjs";
+import { Runner } from "../runner/runner.mjs";
+import { checkPoolBudget } from "../server/provider-budget.mjs";
+import { runGuestSeat } from "../server/council-ask.mjs";
+import { handleRunnerApi } from "../server/runner-api.mjs";
+import { buildLedgerSnapshot, monthlyPoolSpend } from "../server/providers-catalog.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
 
 const trial = ["4.3", "4.5", "4.6", "4.7"];
@@ -74,4 +78,118 @@ test("UTC month combines closed ledger days and live cumulative deltas once", as
     { type: "session", model: go }, turn("2026-12-03T10:00:00Z", 50),
   ]));
   assert.equal(await monthlyPoolSpend(home, pool, Date.parse("2026-12-03T12:00:00Z")), 10);
+});
+
+test("variant prices keep the API account and Grok lines end at a digit boundary", () => {
+  for (const suffix of ["[high]", "/high", "-high"]) {
+    assert.deepEqual(priceFor(model + suffix), priceFor(model));
+    assert.equal(estimateCostUsd(model + suffix, { inputTokens: 100000 }), 0.2);
+    assert.equal(priceFor(go + suffix), null);
+    assert.equal(poolOfRun("opencode", model + suffix), pool);
+  }
+  for (const v of watch) {
+    const id = "xai/grok-" + v;
+    assert.equal(estimateCostUsd(id, { inputTokens: 199999 }), 199999 * 1.25 / 1e6);
+    assert.equal(estimateCostUsd(id, { inputTokens: 200000 }), 0.5);
+  }
+  assert.equal(modelLineOf("grok", "xai/grok-4.30"), "");
+});
+
+test("unverified retention exception excludes active, training and unrelated rows", () => {
+  const validate = patch => validateModelRegistry({ priceFor, warn() {},
+    rows: modelRows().map(row => row.id === model ? { ...row, ...patch } : row),
+  }).filter(s => s.includes(model) && s.includes("non-ZDR"));
+  assert.deepEqual(validate({}), []);
+  for (const patch of [{ status: "active" }, { training: true }, { privacyUnverified: false }, { pool: "opencode-go" }])
+    assert.equal(validate(patch).length, 1);
+});
+
+function fixture(usdMonth) {
+  const home = mkdtempSync(join(process.env.VIBESQUAD_HOME, "meter-"));
+  const dir = join(home, "runner", "agents");
+  mkdirSync(dir, { recursive: true });
+  if (usdMonth !== undefined)
+    writeFileSync(join(home, "profiles.json"), JSON.stringify({ providers: { budgets: { [pool]: { usdMonth } } } }));
+  return { home, dir };
+}
+
+test("runner config, meta and owner config refuse before changing the model without a budget", async () => {
+  const { dir } = fixture();
+  const runner = new Runner({ dir, adapters: {} });
+  const id = "rn-config";
+  runner.store.append(id, "created", { provider: "opencode", model: go, cwd: ".", meta: {} });
+  await assert.rejects(runner.setConfig(id, { model }), { reason: "xai-no-budget" });
+  await assert.rejects(runner.updateMeta(id, { model }), { reason: "xai-no-budget" });
+  assert.equal(runner.status(id).model, go);
+  let forwarded = false;
+  const result = await handleRunnerApi({ url: "/__vibesquad/runner/agents/rn-config/config", method: "POST" }, {}, {
+    caller: { kind: "owner" }, readBody: async () => ({ model }), sendJson: (_, status, body) => ({ status, body }),
+    backend: { setAgentConfig() { forwarded = true; } },
+  });
+  assert.equal(result.status, 403);
+  assert.match(result.body.error, /xai-no-budget/);
+  assert.equal(forwarded, false);
+});
+
+test("runner refuses resume and unarchive against the effective model at 100%", async () => {
+  const { dir } = fixture(1);
+  const runner = new Runner({ dir, adapters: {} });
+  const id = "rn-resume";
+  runner.store.append(id, "created", { provider: "opencode", model: go, cwd: ".", meta: {} });
+  await runner.setConfig(id, { model });
+  runner.store.append(id, "session", { sessionId: "fixture", model });
+  runner.store.append(id, "turn_done", { costUsd: 1 });
+  runner.store.append(id, "parked", { sessionId: "fixture" });
+  await assert.rejects(runner.resume(id), { reason: "xai-budget-exhausted" });
+  runner.store.append(id, "archive", {});
+  await assert.rejects(runner.unarchive(id), { reason: "xai-budget-exhausted" });
+  assert.ok(runner.status(id).archivedAt);
+  assert.equal(runner.live.size, 0);
+});
+
+test("unpriced turns fail closed both live and after ledger archival", async () => {
+  const { home, dir } = fixture(10);
+  const now = Date.now();
+  const day = new Date(now).toISOString().slice(0, 10);
+  const events = [{ type: "created", provider: "opencode", model }, { type: "turn_done", costUsd: 0 }];
+  const write = () => writeFileSync(join(dir, "fixture.jsonl"), events.map(e => JSON.stringify({ ts: now, ...e }) + "\n").join(""));
+  write();
+  assert.equal(await checkPoolBudget(pool, home), "");
+  events.push({ type: "turn_done" });
+  write();
+  await assert.rejects(checkPoolBudget(pool, home), { reason: "xai-spend-unknown" });
+  const archived = fixture(10);
+  const [row] = buildLedgerSnapshot([], [{ day, provider: "opencode", model, turns: 2, unpricedTurns: 1, costUsd: 0, inputTokens: 0, outputTokens: 0 }]);
+  assert.equal(row.byPool[pool].unpricedTurns, 1);
+  writeFileSync(join(archived.home, "runner", "usage-ledger.jsonl"), JSON.stringify(row) + "\n");
+  await assert.rejects(checkPoolBudget(pool, archived.home), { reason: "xai-spend-unknown" });
+  await assert.rejects(checkPoolBudget(pool, fixture(1e308).home), { reason: "xai-no-budget" });
+});
+
+test("a proven guest adapter cannot start a metered seat without a budget", async () => {
+  const providers = { opencode: { cli: "fake", models: [{ id: model, family: "grok", status: "trial" }],
+    oneShotGuest: { kind: "cli", args: ["{model}"] },
+    oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "test/fixture" },
+  } };
+  let launched = false;
+  const result = await runGuestSeat({ provider: "opencode", model }, {
+    prompt: "hello", capOpts: { providers, useDiskCaps: false }, baseHome: fixture().home,
+    spawnImpl() { launched = true; throw new Error("unexpected launch"); },
+  });
+  assert.match(result.error, /xai-no-budget/);
+  assert.equal(launched, false);
+});
+
+test("a resumed ACP process starts its own estimated total", async () => {
+  const { home, dir } = fixture(1);
+  const runner = new Runner({ dir, adapters: {} });
+  const id = "rn-estimates";
+  runner.store.append(id, "created", { provider: "opencode", model, cwd: ".", meta: {} });
+  for (const suffix of ["[high]", "/high", "-high"]) {
+    runner.store.append(id, "session", { sessionId: "same", model: model + suffix });
+    runner.store.append(id, "turn_done", { costUsd: 0.25, costEstimated: true });
+    runner.store.append(id, "turn_done", { costUsd: 0.5, costEstimated: true });
+  }
+  assert.equal(await monthlyPoolSpend(home, pool), 1.5);
+  await assert.rejects(checkPoolBudget(pool, home), { reason: "xai-budget-exhausted" });
 });
