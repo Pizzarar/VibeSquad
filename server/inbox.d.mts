@@ -71,6 +71,8 @@ export function addInboxCards(
     laneId?: string;
     source?: string;
     splitDump?: boolean;
+    cardType?: InboxCardType | string;
+    payload?: Record<string, unknown>;
     baseHome?: string;
   },
   rootDir?: string,

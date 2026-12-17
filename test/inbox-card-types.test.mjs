@@ -55,3 +55,28 @@ test("bug card needs no payload; typed card keeps request id idempotency", (t) =
   assert.equal(readInboxCards(baseHome).length, 1);
   assert.deepEqual(a.added[0].payload, {});
 });
+
+// B8 rework: UI display helpers (additive; untyped renders nothing) and wiring in Inbox + Desk.
+test("inboxCardType helpers and UI wiring", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { transformSync } = await import("rolldown/utils");
+  const root = path.resolve(import.meta.dirname, "..");
+  const src = readFileSync(path.join(root, "src/inboxCardType.ts"), "utf8");
+  const js = transformSync("inboxCardType.ts", src).code;
+  const m = await import("data:text/javascript;base64," + Buffer.from(js).toString("base64"));
+  assert.equal(m.cardTypeLabel("bug"), "bug");
+  assert.equal(m.cardTypeLabel("owner-confirm"), "owner-confirm");
+  assert.equal(m.cardTypeLabel(undefined), null);
+  assert.equal(m.cardTypeLabel("toString"), null);
+  assert.equal(m.cardPayloadSummary(undefined, { a: 1 }), "");
+  assert.equal(m.cardPayloadSummary("bug", {}), "");
+  assert.equal(m.cardPayloadSummary("pref", { value: "dark", key: "theme" }), "key: theme · value: dark");
+  assert.equal(m.cardPayloadSummary("owner-confirm", { options: ["yes", "no"], question: "Ship?" }), "question: Ship? · options: yes / no");
+  assert.ok(m.cardPayloadSummary("bug", { note: "x".repeat(500) }).length <= 160);
+  for (const f of ["src/IdeaInbox.tsx", "src/BoringDecisionDesk.tsx"]) {
+    const s = readFileSync(path.join(root, f), "utf8");
+    assert.match(s, /cardTypeLabel\(/, f);
+    assert.match(s, /cardPayloadSummary\(/, f);
+  }
+  assert.match(readFileSync(path.join(root, "server/inbox.d.mts"), "utf8"), /splitDump\?: boolean;\s+cardType\?:/);
+});
