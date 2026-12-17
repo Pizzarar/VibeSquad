@@ -4056,6 +4056,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           callerRole: studioCaller?.role, callerTeam: studioCaller?.team, callerLane: studioCaller?.lane,
           callerIsHub: studioCaller?.overlord || undefined, callerTeams: currentTeams(),
           profile: writerTarget, targetRole: key,
+          tier: admission.tier, model: finalModel || "", requestedModel: routeOverride?.model || undefined,
           team: spawnTeamId || envOrReqLabels.team, lane: crunchLane || spawnLoc?.lane,
           role, kind: kindRaw, workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID,
           promiseRef: reqLabels["vs.promise-ref"] || env?.VS_PROMISE_REF,
