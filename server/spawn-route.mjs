@@ -251,7 +251,10 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   const order0 = found0.role.providers ?? [];
   const rungs = ladder ?? loadTierLadder();
   const rule = reviewRuleFor(writerTokens, { ladder: rungs, role: found0.key, chain: writerTokens.length ? order0 : [], routeOf: routeProviderFamily });
-  if (rule.reason === "writer-family-unknown" || (isReviewRole(found0.key) && writersUnresolved)) {
+  // The resolver widens ambiguous runs to every possible writer family. Exclude
+  // those families below, but keep independent routes. Without any candidates
+  // an unresolved run cannot establish independence.
+  if (rule.reason === "writer-family-unknown" || (isReviewRole(found0.key) && writersUnresolved && !rule.writers.length)) {
     const writer = [...rule.writers, ...rule.unknown.map((u) => u || "?")];
     return { profile: null, route: null, explicitCapped: false, override: null, reviewWaits: { kind: "unknown", writer, pinned: "", waitingOn: [] } };
   }

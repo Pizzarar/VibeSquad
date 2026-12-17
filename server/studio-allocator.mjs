@@ -396,7 +396,7 @@ function requiresSeparateAuthority({ action, kind, targetBranch }) {
     const op = String(value ?? "").trim().toLowerCase().replace(/[-_ ]+/g, "");
     if (op === "merge") {
       const branch = String(targetBranch ?? "").replace(/^refs\/heads\//, "");
-      return !/^[\w-][\w.-]*(\/[\w-][\w.-]*)*$/.test(branch) || /^(?:refs\/|HEAD$|(?:origin\/)?(?:master|main)$)/i.test(branch);
+      return !/^[\w-][\w.-]*(\/[\w-][\w.-]*)*$/.test(branch) || /^refs\/|(?:^|\/)(?:HEAD|master|main)$/i.test(branch);
     }
     return ["hold", "unhold", "release", "publish", "mastermerge", "mergemaster", "mainmerge", "mergemain", "delete"].includes(op);
   });
@@ -410,7 +410,8 @@ export function checkStudioSpawnGate(opts = {}) {
     const requiresPromise = studioHubCaller(opts) && !readOnly;
     if (requiresPromise && !validPromiseRef(opts.promiseRef))
       return refuse("INERT_THINKING_SPACE");
-    if (readOnly && !opts.action && !opts.workId && !opts.promiseRef &&
+    // Handoffs and restart wakes carry the lane work ID for continuity.
+    if (readOnly && !opts.action && !opts.promiseRef &&
         ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
     const cfg = teams(opts);
     const team = opts.team || opts.callerTeam;

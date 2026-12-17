@@ -42,6 +42,31 @@ test("a coordinator label cannot exempt a worker profile from an exhausted proje
   assert.equal(checkStudioSpawnGate(req).allowed, true);
 });
 
+test("lead handoffs and restart wakes carry the work ID without inheriting worker caps", async () => {
+  const opts = home();
+  const spendingLimit = { maxTier: "mid", maxTokens: 2 };
+  const { workId } = await createWork({ project, lane, kind: "deliver", spendingLimit }, opts);
+  await allocateSlots(opts);
+  const lead = { ...request(opts), workId, role: "lead", profile: "Lead", tier: "top", ...pin };
+  for (const code of ["TIER_CAP", "SPEND_CAP"]) {
+    if (code === "SPEND_CAP") await recordWorkSpend(workId, { tokens: 2 }, opts);
+    assert.throws(() => assertStudioSpawn({ ...lead, profile: "Implement" }), refused(code));
+    assert.equal(checkStudioSpawnGate(lead).allowed, true, code);
+    assert.equal(checkStudioSpawnGate({ ...lead, role: "brainstorm", profile: "Brainstorm" }).allowed, true, code);
+  }
+});
+
+test("only a top ceiling admits registered models with no tier listing", async () => {
+  const opts = home();
+  const req = { ...request(opts), model: "claude-fable-5-2" };
+  await createWork({ project, lane, kind: "deliver" }, opts);
+  await setStudioCaps({ spendingLimit: { maxTier: "top" } }, opts);
+  assert.equal(checkStudioSpawnGate(req).allowed, true);
+  assert.throws(() => assertStudioSpawn({ ...req, model: "unknown" }), refused("TIER_CAP"));
+  await setStudioCaps({ spendingLimit: { maxTier: "mid" } }, opts);
+  assert.throws(() => assertStudioSpawn(req), refused("TIER_CAP"));
+});
+
 test("strictest tier wins before failover, and the actual model must also fit", async () => {
   const opts = home();
   await setStudioCaps({ spendingLimit: { maxTier: "top" }, projectSpendingLimit: { maxTier: "mid" } }, opts);
@@ -61,6 +86,15 @@ test("strictest tier wins before failover, and the actual model must also fit", 
   await assert.rejects(setStudioCaps({ spendingLimit: { maxTier: "premium" } }, opts), /invalid spendingLimit/);
 });
 
+test("unresolved writers exclude their possible families while independent review still routes", () => {
+  const opts = { ...request(home()), writerFamilies: ["codex"], writersUnresolved: true };
+  for (const stakes of ["normal", "tierA-invariant"]) {
+    const { spawnCfg } = roleSpawnConfig("Review", { ...opts, stakes });
+    assert.equal(spawnCfg.provider, "antigravity-cli");
+    assert.equal(spawnCfg.model, "gemini-4-neon");
+  }
+});
+
 test("waiting reviews never build a spawn config, and Tier A stays independent when all other families cap", () => {
   const opts = { ...request(home()), writerFamilies: ["claude"], override: { provider: "claude" } };
   const line = { models: ["sonnet", "haiku"], records: [["sonnet", "haiku"]], modelsKnown: true };
@@ -75,6 +109,7 @@ test("waiting reviews never build a spawn config, and Tier A stays independent w
     refused("REVIEW_WAITS_WRITER_FAMILY"));
   const lower = { ...opts, claudeCross: line, caps };
   assert.equal(roleSpawnProfile("Review", lower).route.crossLine.mode, "self");
+  assert.ok(roleSpawnProfile("Review", { ...lower, writersUnresolved: true }).reviewWaits);
   assert.equal(roleSpawnProfile("Review", { ...lower, caps: [] }).profile, null);
 });
 
@@ -85,13 +120,16 @@ test("scheduler grants cannot approve protected operations, even with an owner l
       refused("AUTHORITY_REQUIRED"));
     assert.throws(() => assertStudioSpawn({ ...opts, kind: action }), refused("AUTHORITY_REQUIRED"));
   }
+  for (const targetBranch of ["upstream/master", "remotes/origin/master", "refs/heads/master", "refs/heads/main", "upstream/main"]) {
+    assert.throws(() => assertStudioSpawn({ ...opts, action: "merge", targetBranch }), refused("AUTHORITY_REQUIRED"));
+  }
   assert.equal(checkStudioSpawnGate({ ...opts, action: "merge", targetBranch: "feature" }).allowed, true);
 });
 
 test("the final runner hook checks the resolved model and tier", async t => {
   const homeDir = process.env.VIBESQUAD_HOME;
   const before = new Map();
-  const stop = createPlugin({ startWatcher: false })({
+  const stop = createPlugin({ startWatcher: false, cappedProviders: { claude: { capped: true } } })({
     before: (name, fn) => { before.set(name, fn); return () => {}; },
     on: () => () => {},
   });
@@ -100,6 +138,7 @@ test("the final runner hook checks the resolved model and tier", async t => {
   await createWork({ project, lane, kind: "deliver" }, { homeDir, appendLog() {} });
   const spawn = routingFixture(before.get("agent.create"));
   const labels = { team: project, lane, role: "worker", profile: "Implement" };
+  await assert.rejects(spawn({ request: { config: { cwd: homeDir, ...pin }, labels } }), refused("TIER_CAP"));
   await assert.rejects(spawn({ request: {
     config: { cwd: homeDir, provider: "claude" }, labels: { ...labels, stakes: "tierA-invariant" },
   } }), refused("TIER_CAP"));

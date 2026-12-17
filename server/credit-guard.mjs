@@ -39,8 +39,13 @@ export function studioTierExceeded(maxTier, { tier, model, requestedModel }) {
   if (!maxTier) return false;
   const allowed = TIERS.slice(TIERS.indexOf(maxTier));
   if (tier !== undefined && !allowed.includes(tier)) return true;
-  return [requestedModel, model].some(id => id != null &&
-    !modeRow(id)?.bestRoles?.some(fit => allowed.includes(fit.stakes === "normal" ? "mid" : fit.stakes)));
+  return [requestedModel, model].some(id => {
+    if (id == null) return false;
+    const row = modeRow(id);
+    if (!row) return true;
+    // A registered model needs a proven tier only below the highest ceiling.
+    return maxTier !== "top" && !row.bestRoles?.some(fit => allowed.includes(fit.stakes === "normal" ? "mid" : fit.stakes));
+  });
 }
 
 export const DEFAULT_CREDIT_THRESHOLD_USD = 10;
