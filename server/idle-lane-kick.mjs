@@ -6,8 +6,9 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import { checkStudioSpawnGate } from "./studio-allocator.mjs";
-import { isWorkWakeBlocked } from "./studio-scheduler.mjs";
-import { asleepTeamIds, effectiveAgentRole, isLiveAgent, loadTeamsRegistry, readTeamsConfig, resolveAgentIdentity, isDigestAgent } from "./identity.mjs";
+import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams } from "./studio-scheduler.mjs";
+import { laneControllerOf, onClassicRestored, resolveTeamsWritePath } from "./teams-file.mjs";
+import { asleepTeamIds, effectiveAgentRole, isLiveAgent, readTeamsConfig, resolveAgentIdentity, isDigestAgent } from "./identity.mjs";
 import { isHubLane } from "./lane-pure.mjs";
 import { watchesPath } from "./watch-sets.mjs";
 import { findOpenWorkersForLead } from "./lead-handoff.mjs";
@@ -238,6 +239,21 @@ async function laneOpenWorkItems({ teamId, laneId, rootDir, baseHome, nowMs = Da
   return items;
 }
 
+// Like a cold lead handoff, supply only the current position for each eligible
+// work item. Recheck the same authorization and slot gates as an ordinary kick.
+function classicResumeContext(active, storage) {
+  const context = [];
+  for (const w of active) {
+    const { project: team, lane, workId, kind, promiseRef } = w;
+    if (!checkStudioSpawnGate({ ...storage, team, lane, role: "kick", workId, kind, promiseRef }).allowed) continue;
+    const checkpoint = w.checkpoints?.at(-1);
+    const { nextAction, lastPlayableRef, directionRef, verificationSha } = checkpoint ?? w;
+    context.push({ workId, promiseRef, checkpointId: checkpoint?.id, summary: checkpoint?.summary?.slice(0, 500),
+      nextAction, lastPlayableRef, directionRef, verificationSha });
+  }
+  return context;
+}
+
 export function createIdleLaneKick({
   rootDir,
   baseHome,
@@ -248,28 +264,44 @@ export function createIdleLaneKick({
   now = () => Date.now(),
   idleMs = IDLE_KICK_MIN * 60_000,
   escalateMs = IDLE_KICK_ESCALATE_MIN * 60_000,
-  teams = () => loadTeamsRegistry(rootDir),
+  teams = () => schedulerTeams({ rootDir, homeDir: baseHome }).teams ?? readTeamsConfig(rootDir).teams,
   armedOwners = () => armedWatchOwners(baseHome), // async: ONE read of watches.json per tick
   openNeedsYou = (teamId, laneId, agents) => laneHasOpenNeedsYou({ teamId, laneId, baseHome, agents, nowMs: now() }),
   openWork = (teamId, laneId) => laneOpenWorkItems({ teamId, laneId, rootDir, baseHome, nowMs: now() }),
   workTtlMs = IDLE_KICK_WORK_TTL_MS,
   log = ({ teamId, laneId, text }) => appendVsLogEntry({ teamId, laneId, agent: "vibesquad-server", type: "metric", text }),
-  // B11a: lowercased ids of asleep Squads, read EVERY tick (mtime-cached), never via the 5-min regCache, so a wake lands next tick.
+  // B11a: lowercased ids of asleep Squads, read EVERY tick (mtime-cached).
   asleepTeams = () => asleepTeamIds(readTeamsConfig(rootDir)),
 } = {}) {
   const idleSince = new Map(); // agent id -> ms first seen idle (or its lastProgressAt)
   const episode = new Map(); // lane key -> { acted } (one action per idle episode)
   const itemState = new Map(); // `${laneKey}|${item}` -> { at, escalated }: at most 1 kick + 1 escalation per item until the item changes
   const workCache = new Map(); // lane key -> { at, items } (TASKS/inbox/brief reads cached for workTtlMs)
-  let regCache = { at: -Infinity, reg: [] };
+  const resumeClassic = new Set();
+  const storage = { rootDir, homeDir: baseHome };
   const keyOf = (t, l) => `${t}/${l}`.toLowerCase();
   const sameId = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+
+  // Discard Classic's stale kick/escalation history, never the shared work.
+  function restoreClassic(teamId, laneId) {
+    const k = keyOf(teamId, laneId);
+    resumeClassic.add(k);
+    episode.delete(k);
+    workCache.delete(k);
+    for (const key of itemState.keys()) if (key.startsWith(k + "|")) itemState.delete(key);
+  }
+
+  function paused(k, lane, reg) {
+    if (laneControllerOf(lane.teamId, lane.laneId, { teams: reg }) !== "one-chat") return false;
+    if (!resumeClassic.has(k)) restoreClassic(lane.teamId, lane.laneId);
+    return true;
+  }
 
   async function tick() {
     const t0 = now();
     const agents = ((await listAgents()) ?? []).filter((a) => a && isLiveAgent(a) && !isDigestAgent(a));
-    if (t0 - regCache.at > workTtlMs) regCache = { at: t0, reg: teams() };
-    const reg = regCache.reg;
+    // The registry is mtime-cached independently of the five-minute work cache.
+    const reg = teams();
     let owners = null;
     const byLane = new Map();
     for (const a of agents) {
@@ -293,15 +325,18 @@ export function createIdleLaneKick({
     const asleep = asleepTeams() ?? new Set();
     for (const [k, lane] of byLane) {
       // B11a: an asleep Squad gets no kick and no Overlord escalation. The episode resets so a wake can kick on the next tick.
-      if (asleep.has(String(lane.teamId).toLowerCase()) ||
-          isWorkWakeBlocked({ project: lane.teamId, lane: lane.laneId }, { rootDir, homeDir: baseHome })) {
+      const scope = { project: lane.teamId, lane: lane.laneId };
+      if (paused(k, lane, reg) || asleep.has(String(lane.teamId).toLowerCase()) ||
+          isWorkWakeBlocked(scope, storage)) {
         episode.delete(k);
         continue;
       }
       const team = (reg ?? []).find((t) => sameId(t.id, lane.teamId));
       const laneDef = (team?.lanes ?? []).find((l) => sameId(l.id, lane.laneId));
-      if (team && laneDef && isHubLane(team, laneDef)) continue;
       const lead = lane.agents.find((x) => x.role === "lead");
+      const resume = lead && resumeClassic.has(k);
+      const hub = team && laneDef && isHubLane(team, laneDef);
+      if (hub && !resume) continue;
       const target = (lead ?? lane.agents.find((x) => x.role === "brainstorm" || x.role === "buddy"))?.a;
       if (!target) continue;
       // A lead or Buddy still turning means the lane is not idle: the episode is over.
@@ -313,19 +348,38 @@ export function createIdleLaneKick({
         episode.delete(k);
         continue;
       }
-      if (t0 - idleSince.get(target.id) < idleMs) continue;
+      if (!resume && t0 - idleSince.get(target.id) < idleMs) continue;
       const ep = episode.get(k) ?? { acted: false };
       if (ep.acted) continue; // never twice per episode
       // idea-2587: wait until the Squad can spawn before spending a kick or escalation.
       if (quietHoursRefusal({ squad: lane.teamId, nowMs: t0, env, processEnv: env,
         file: baseHome ? join(baseHome, "settings.json") : undefined })) continue;
       episode.set(k, ep);
-      // no running workers (lane workers, per findOpenWorkersForLead's rule)
-      if (findOpenWorkersForLead(agents.filter((a) => a.id !== target.id), target, lane.teamId, lane.laneId).some((w) => BUSY.has(String(w.status ?? "").toLowerCase()))) continue;
+      // A Reject restores context only. It can coexist with running WF1 workers.
+      const busyWorkers = findOpenWorkersForLead(agents.filter((a) => a.id !== target.id), target, lane.teamId, lane.laneId).some((w) => BUSY.has(String(w.status ?? "").toLowerCase()));
+      if (!resume && busyWorkers) continue;
       if (lane.agents.some(({ a }) => (a.pendingPermissions?.length ?? 0) > 0 || a.requiresAttention === true)) continue;
       owners ??= await armedOwners();
       if (lane.agents.some(({ a }) => owners.has(a.id))) continue;
       if (await openNeedsYou(lane.teamId, lane.laneId, lane.agents.map((x) => x.a))) continue;
+      if (resume) {
+        const fresh = await freshAgent(target.id);
+        if (fresh && (!isLiveAgent(fresh) || fresh.status !== "idle" || effectiveAgentRole(fresh) !== "lead")) continue;
+        if (paused(k, lane, teams()) || isWorkWakeBlocked(scope, storage)) continue;
+        const active = listWakeWork({ ...storage, ...scope }).filter(w => w.state === "active");
+        if (active.length) {
+          const context = classicResumeContext(active, storage);
+          if (!context.length) continue;
+          const result = await send(target.id, "Classic control restored. Review these checkpoints and existing workers. Do not duplicate running work.\n" + JSON.stringify(context));
+          if (result?.delivered === false) continue;
+          resumeClassic.delete(k);
+          ep.acted = true;
+          results.push({ lane: lane.laneId, action: "reprime" });
+          continue;
+        }
+        resumeClassic.delete(k);
+        if (hub || busyWorkers || t0 - idleSince.get(target.id) < idleMs) continue;
+      }
       let wc = workCache.get(k);
       if (!wc || t0 - wc.at > workTtlMs) workCache.set(k, (wc = { at: t0, items: await openWork(lane.teamId, lane.laneId) }));
       if (!wc.items.length) continue;
@@ -351,14 +405,12 @@ export function createIdleLaneKick({
         }
         if (!["AUTONOMY_EXPLORE_ONLY", "AUTONOMY_HEALTH_ONLY"].includes(gate.code)) break;
       }
-      if (!top) continue;
+      if (!top || paused(k, lane, teams()) || isWorkWakeBlocked(scope, storage)) continue;
       const item = typeof top === "string" ? top : top.text;
       for (const key of [...itemState.keys()]) if (key.startsWith(`${k}|`) && key !== `${k}|${item}`) itemState.delete(key); // item changed: reset
       const st = itemState.get(`${k}|${item}`);
       if (st) {
         if (st.escalated || t0 - st.at > escalateMs) continue; // 1 kick + 1 escalation per item; no re-kick
-        ep.acted = true;
-        st.escalated = true;
         const ov = agents.find((a) => {
           if (effectiveAgentRole(a) !== "lead") return false;
           const i = resolveAgentIdentity(a, { teams: reg, cwd: a.cwd });
@@ -366,6 +418,12 @@ export function createIdleLaneKick({
           const ld = (team?.lanes ?? []).find((l) => sameId(l.id, i.laneId));
           return !!ld && isHubLane(team, ld);
         });
+        if (ov) {
+          const hubId = resolveAgentIdentity(ov, { teams: reg, cwd: ov.cwd });
+          if (laneControllerOf(hubId.teamId, hubId.laneId, { teams: teams() }) === "one-chat") continue;
+        }
+        ep.acted = true;
+        st.escalated = true;
         if (ov) await send(ov.id, escalateText(lane.laneId, item, Math.round(escalateMs / 60_000)));
         log({ teamId: lane.teamId, laneId: lane.laneId, text: `idle-escalate lane=${lane.laneId} item=${item}` });
         results.push({ lane: lane.laneId, action: "escalate", item });
@@ -382,7 +440,7 @@ export function createIdleLaneKick({
     }
     return results;
   }
-  return { tick };
+  return { tick, restoreClassic };
 }
 
 /** Server wiring: one tick a minute against the runner's roster. Returns { stop }. */
@@ -395,6 +453,11 @@ export function startIdleLaneKick({ runner, rootDir, baseHome, tickMs = IDLE_KIC
     send: (id, text) => runner.sendAgentPrompt(id, text),
     ...rest,
   });
+  const unsubscribe = onClassicRestored((file, teamId, laneId) => {
+    if (file === (baseHome ? join(baseHome, "teams.json") : resolveTeamsWritePath(rootDir))) {
+      kick.restoreClassic(teamId, laneId);
+    }
+  });
   let running = false;
   const t = setInterval(() => {
     if (running) return;
@@ -402,5 +465,5 @@ export function startIdleLaneKick({ runner, rootDir, baseHome, tickMs = IDLE_KIC
     kick.tick().catch((e) => console.warn(`[vibesquad] idle-lane-kick: ${e?.message ?? e}`)).finally(() => { running = false; });
   }, tickMs);
   t.unref?.();
-  return { stop: () => clearInterval(t), tick: kick.tick };
+  return { stop: () => { unsubscribe(); clearInterval(t); }, tick: kick.tick };
 }

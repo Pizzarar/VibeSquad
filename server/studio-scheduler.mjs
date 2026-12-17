@@ -7,7 +7,7 @@ import { updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { storePath } from "./playable-store.mjs";
 import { getJudgingSession, isValidProjectSlug, parkJudgingSession, resumeJudgingSession } from "./playable-versions.mjs";
 import { effectiveAgentRole, isLiveAgent } from "./identity.mjs";
-import { isTeamAsleep, patchTeamsRegistryAsync, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
+import { isTeamAsleep, laneControllerOf, patchTeamsRegistryAsync, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
 
 const home = opts => resolve(opts.homeDir || vibesquadHome());
 const stateFile = opts => join(home(opts), "studio-scheduler", "state.json");
@@ -76,7 +76,9 @@ export function schedulerStatus(opts = {}) {
   const { projects, work, events, pending } = readSchedulerState(opts);
   const cfg = teams(opts);
   const ids = opts.project ? [opts.project] : [...Object.keys(projects), ...(cfg.teams ?? []).map(t => t.id)];
+  const controller = opts.project && opts.lane && laneControllerOf(opts.project, opts.lane, cfg);
   return {
+    ...(controller && { controller, classicDeskReadOnly: controller === "one-chat" }),
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
     work: Object.values(work).filter(w => !opts.project || same(w.project, opts.project)),
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,
@@ -118,10 +120,17 @@ export function isWorkWakeBlocked(work, opts = {}) {
   const current = Object.hasOwn(state.work, supplied.workId) ? state.work[supplied.workId] : null;
   const w = current && (!supplied.project || same(supplied.project, current.project)) ? current : supplied;
   if (!w.project) return false;
-  let p;
-  try { p = projectInfo(w.project, state, teams(opts)); }
-  catch { return false; } // Legacy team labels may not be valid scheduler project ids.
+  let p, cfg;
+  try {
+    cfg = teams(opts);
+    p = projectInfo(w.project, state, cfg);
+  } catch { return false; } // Legacy team labels may not be valid scheduler project ids.
   if (p.held || p.asleep || p.posture === "park") return true;
+  // Lead and digest notifications wake a lane. A WF1 worker's own work and
+  // checkpoints remain live, including during a controller switch.
+  const role = supplied.role ?? opts.role;
+  if (w.lane && (role === "lead" || role === "digest" || role === "kick" || (!role && !w.workId)) &&
+      laneControllerOf(w.project, w.lane, cfg) === "one-chat") return true;
   if (w.workId) return ["held", "parked", "done", "blocked", "evidence-ready"].includes(w.state);
   const items = Object.values(state.work).filter(x => same(x.project, w.project) && (!w.lane || same(x.lane, w.lane)));
   return items.some(x => x.state === "held") && !items.some(x => ["active", "queued"].includes(x.state));
@@ -253,7 +262,8 @@ export async function mutate(op, input, opts, change, studio = false) {
       throw Object.assign(new Error("idempotencyKey already used for a different request"),
         { status: 409, code: "IDEMPOTENCY_CONFLICT" });
     }
-    const project = input.workId != null ? findWork(state, input.workId).project : input.project;
+    const target = input.workId != null ? findWork(state, input.workId) : input;
+    const project = target.project;
     if ((!studio || project != null) && typeof project !== "string") fail("invalid project");
     const projectKey = project?.toLowerCase();
     // A studio operation can affect several projects. Replays retry just their
@@ -265,6 +275,12 @@ export async function mutate(op, input, opts, change, studio = false) {
     if (prior) return { result: prior.result };
     const start = state.events.length;
     const cfg = teams(opts);
+    // The owner scheduler API manages slots. Only its lane-scoped Desk writes
+    // are fenced here, never WF1's internal checkpoint or allocation path.
+    if (opts.manageSlots && op !== "hold" && target.lane &&
+        laneControllerOf(project, target.lane, cfg) === "one-chat") {
+      fail("Classic Desk is read-only for this lane except for holds", 409);
+    }
     const ts = new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
     const result = change(state, cfg, ts);
     if (state.slots && !studio) {

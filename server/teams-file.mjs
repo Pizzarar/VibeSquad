@@ -35,6 +35,36 @@ export function foldersOf(data) {
 
 const lc = (v) => String(v ?? "").trim().toLowerCase();
 
+// A controller owns one lane, even when the team shares a direction across lanes.
+export function laneControllerOf(teamId, laneId, cfg) {
+  const team = cfg?.teams?.find(t => lc(t?.id) === lc(teamId));
+  const lane = Array.isArray(team?.lanes) && team.lanes.find(l => lc(l?.id) === lc(laneId));
+  return lane?.controller === "one-chat" ? "one-chat" : "classic";
+}
+
+// Capture even a short pilot that starts and ends between two idle ticks.
+const classicListeners = new Set();
+export function onClassicRestored(fn) {
+  classicListeners.add(fn);
+  return () => classicListeners.delete(fn);
+}
+
+function notifyClassicRestored(file, before, after) {
+  if (!classicListeners.size || !Array.isArray(before)) return;
+  for (const team of before) {
+    if (!Array.isArray(team?.lanes)) continue;
+    for (const lane of team.lanes) {
+      if (lane?.controller !== "one-chat") continue;
+      const current = after.find(t => t.id === team.id)?.lanes?.find(l => l.id === lane.id);
+      if (!current || current.controller === "one-chat") continue;
+      for (const fn of classicListeners) {
+        try { fn(file, team.id, lane.id); }
+        catch (err) { console.warn("[vibesquad] Classic resume listener failed", err); }
+      }
+    }
+  }
+}
+
 /**
  * True when a team sits in an asleep folder. `teamOrId` is a team object or an id looked up (case-insensitive) in `cfg.teams`.
  * No folder, an unknown folder or an unknown team: awake (false), so a typo never silences a Squad.
@@ -203,6 +233,7 @@ export function validateTeamsBody(teams) {
   for (const t of teams) {
     if (!t || typeof t !== "object" || Array.isArray(t)) throw new Error("each team must be an object");
     if (typeof t.id !== "string" || !TEAM_ID.test(t.id)) throw new Error("bad team id");
+    if (t.controller !== undefined) throw new Error("controller belongs on a lane");
     if (t.direction !== undefined) validateDirection(t.direction);
     checkPaths(t, `team ${t.id}`);
     if (t.folder !== undefined && (typeof t.folder !== "string" || !t.folder.trim() || t.folder !== t.folder.trim() || t.folder.length > MAX_FOLDER_NAME)) {
@@ -223,6 +254,9 @@ export function validateTeamsBody(teams) {
     for (const l of t.lanes) {
       if (!l || typeof l !== "object" || Array.isArray(l)) throw new Error(`team ${t.id}: each lane must be an object`);
       if (typeof l.id !== "string" || !TEAM_ID.test(l.id)) throw new Error(`team ${t.id}: bad lane id`);
+      if (l.controller !== undefined && !["classic", "one-chat"].includes(l.controller)) {
+        throw new Error(`lane ${l.id}: controller must be classic or one-chat`);
+      }
       checkPaths(l, `lane ${l.id}`);
     }
   }
@@ -246,7 +280,8 @@ export async function writeTeamsRegistryAsync(parsed, rootDir = REPO_ROOT) {
 /**
  * B11a: one direction or folder edit applied to the CURRENT registry inside the lock, so it never clobbers a concurrent write.
  * `op`: createFolder {name, asleep?} | renameFolder {name, newName} | deleteFolder {name} | setFolderAsleep {name, asleep}
- * | setTeamPosture {teamId, posture} | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}; optional `revision` is checked like a PUT. Returns `{ status, file, prevTeams, body }`
+ * | setTeamPosture {teamId, posture} | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}
+ * | setLaneController {teamId, laneId, controller}; optional `revision` is checked like a PUT. Returns `{ status, file, prevTeams, body }`
  * (400 bad op, 404 unknown folder/team, 409 duplicate name or stale revision).
  */
 export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverride) {
@@ -259,7 +294,14 @@ export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverr
     }
     const teams = Array.isArray(cur.teams) ? cur.teams : [];
     let r;
-    if (op.op === "setDirection") {
+    if (op.op === "setLaneController") {
+      if (op.controller === undefined) return { status: 400, body: { error: "controller is required" } };
+      const team = teams.find(t => t.id === op.teamId);
+      const lane = team?.lanes?.find(l => l.id === op.laneId);
+      if (!lane) return { status: 404, body: { error: "unknown team or lane" } };
+      const lanes = team.lanes.map(l => l === lane ? { ...l, controller: op.controller } : l);
+      r = { teams: teams.map(t => t === team ? { ...t, lanes } : t), folders: foldersOf(cur) };
+    } else if (op.op === "setDirection") {
       if (op.direction === undefined) return { status: 400, body: { error: "direction is required" } };
       if (!teams.some(t => t.id === op.teamId)) return { status: 404, body: { error: "unknown team" } };
       r = { teams: teams.map(t => t.id === op.teamId ? { ...t, direction: op.direction } : t), folders: foldersOf(cur) };
@@ -422,6 +464,7 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders }) {
     ...(folders !== undefined ? { folders } : {}),
   };
   writeRegistryAtomic(lock, file, next);
+  notifyClassicRestored(file, cur.teams, next.teams);
   return {
     status: 200,
     file,
