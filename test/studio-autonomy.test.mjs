@@ -5,7 +5,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AUTONOMY_LIVE, allocateSlots, checkStudioSpawnGate, setStudioCaps } from "../server/studio-allocator.mjs";
-import { checkpointWork, createWork, holdHere, readSchedulerState, setProjectPosture } from "../server/studio-scheduler.mjs";
+import { checkpointWork, createWork, holdHere, readSchedulerState, resumeProject, setProjectPosture } from "../server/studio-scheduler.mjs";
 import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
 import { assertStudioSpawn, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { authorizeProposalBuild, upsertProposal } from "../server/proposals.mjs";
@@ -164,6 +164,55 @@ test("health refuses deadline-only work and Explore even on a maintenance lane",
     assert.equal(gate(opts, work).code, "AUTONOMY_HEALTH_ONLY");
     const { workId } = await createWork(work, opts);
     assert.deepEqual((await allocateSlots(opts)).denied, [{ workId, code: "AUTONOMY_HEALTH_ONLY" }]);
+  }
+});
+
+for (const [name, direction, team] of [
+  ["Hold", { hold: { at: now, by: "owner" } }],
+  ["Park priority", { priority: "park" }],
+  ["Park posture", {}, { posture: "park" }],
+]) {
+  test(`unset autonomy respects ${name} for spawns, grants and idle kicks`, async () => {
+    const opts = setup(null);
+    const { workId } = await createWork(bug, opts);
+    setMode(opts, null, direction, team);
+    assert.equal(gate(opts).code, "PROJECT_PAUSED");
+    assert.equal(gate(opts, { kind: "idea" }).code, "PROJECT_PAUSED");
+    assert.equal(gate(opts, { team: undefined, callerTeam: project }).code, "PROJECT_PAUSED");
+    await assert.rejects(createWork({ ...bug, state: "active" }, opts), /project cannot wake/);
+    const { slots, denied } = await allocateSlots(opts);
+    assert.deepEqual(slots, []);
+    assert.deepEqual(denied, [{ workId, code: "PROJECT_PAUSED" }]);
+
+    const k = idle(opts, lane, () => [{ text: "idea", kind: "idea" }]);
+    await k.tick();
+    assert.deepEqual(k.sent, []);
+    setMode(opts, null);
+    // Legacy ideas still bypass the empty managed slot list once unpaused.
+    assert.equal(gate(opts, { kind: "idea" }).allowed, true);
+    await k.tick();
+    assert.deepEqual(k.sent, ["lead"]);
+    assert.equal((await allocateSlots(opts)).slots[0].workId, workId);
+  });
+}
+
+test("resume grants a slot immediately unless Direction still holds or parks the project", async () => {
+  for (const mode of [null, "build"]) {
+    for (const [direction, paused] of [
+      [{}, false],
+      [{ hold: { at: now, by: "owner" } }, true],
+      [{ priority: "park" }, true],
+    ]) {
+      const opts = setup(mode);
+      const { workId } = await createWork(bug, opts);
+      await allocateSlots(opts);
+      await setProjectPosture({ project, posture: "park" }, opts);
+      setMode(opts, mode, direction, { posture: "park" });
+      await resumeProject({ project }, opts);
+      const { slots, denied } = readSchedulerState(opts);
+      assert.deepEqual(slots, paused ? [] : [workId]);
+      assert.deepEqual(denied, paused ? [{ workId, code: "PROJECT_PAUSED" }] : []);
+    }
   }
 });
 

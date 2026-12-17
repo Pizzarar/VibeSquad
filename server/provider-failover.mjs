@@ -30,7 +30,7 @@ export function availableSpawnModel(provider, model, effort, advertisedModels = 
 }
 
 export const QUOTA_FAILOVER_THRESHOLD = 95;
-const REVIEW_QUOTA_FAILOVER_THRESHOLD = 99;
+const PIN_AND_REVIEW_QUOTA_THRESHOLD = 99;
 const REVIEW_QUOTA_RESET_MS = new Map([
   [ROUTE_POOLS[AGY_CLAUDE_FAMILY].direct, Date.parse("2026-12-17T07:00:00.000Z")],
   [ROUTE_POOLS[AGY_CLAUDE_FAMILY].runner, Date.parse("2026-12-19T22:32:05.000Z")],
@@ -724,13 +724,16 @@ export function setProviderCapped(providerId, capped = true, { reason = "manual 
 }
 
 /** Hard quota line for a family (agy-claude trips earlier). The one place routing and the review-waits hint read it. */
-export function quotaHardLine(targetFamily, threshold = QUOTA_FAILOVER_THRESHOLD, { role, now = Date.now() } = {}) {
+export function quotaHardLine(targetFamily, threshold = QUOTA_FAILOVER_THRESHOLD, { role, now = Date.now(), explicitPick = false } = {}) {
   let line = typeof threshold === "number" && Number.isFinite(threshold) ? threshold : QUOTA_FAILOVER_THRESHOLD;
   if (targetFamily === AGY_CLAUDE_FAMILY) line = Math.min(line, AGY_CLAUDE_FAILOVER_THRESHOLD);
+  // Manual picks can use the direct provider's remaining headroom. Shared
+  // pools and custom thresholds retain their own limits.
+  if (explicitPick && !ROUTE_POOLS[targetFamily] && line === QUOTA_FAILOVER_THRESHOLD) return PIN_AND_REVIEW_QUOTA_THRESHOLD;
   const reset = REVIEW_QUOTA_RESET_MS.get(targetFamily);
   if (reset !== undefined && now < reset) {
     const key = legacyProfileRole(role)?.role ?? normWorkKey(role);
-    if (key === "review" || key === "ux-review") return Math.max(line, REVIEW_QUOTA_FAILOVER_THRESHOLD);
+    if (key === "review" || key === "ux-review") return Math.max(line, PIN_AND_REVIEW_QUOTA_THRESHOLD);
   }
   return line;
 }
@@ -909,8 +912,12 @@ export function isProviderOverQuota(providerId, usageProviders = [], threshold =
   if (usageOverLine(entry, limitThreshold) || windows.some((w) => usageOverLine(w, limitThreshold))) {
     const reportedPct = effectiveUsedPct ?? limitThreshold;
     const bw = describeQuotaBinding(entry, limitThreshold);
+    // Only a measured percentage can bind automatic routing alone. A manual
+    // cap or an exhausted/error status above always binds both routes.
+    const pinLine = quotaHardLine(targetFamily, threshold, { ...opts, explicitPick: true });
     return {
       overQuota: true,
+      ...(reportedPct < pinLine && { autoCapOnly: true }),
       reason: `${targetFamily} usage ${reportedPct}% >= ${limitThreshold}%`,
       // idea-1660: the binding window for refusal text only; `reason` stays stable (it is stored in labels/env).
       capDetail: bw ? `quota window: ${bw}` : null,

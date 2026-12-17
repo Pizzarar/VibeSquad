@@ -460,8 +460,10 @@ export function listInboxCards(filter = {}, rootDir = REPO_ROOT) {
   const teamId = filter.teamId || filter.team || "";
   const laneId = filter.laneId || filter.lane || "";
   const status = filter.status || "";
+  const requestId = typeof filter.requestId === "string" ? filter.requestId.trim() : "";
 
   return cards.filter((c) => {
+    if (requestId && c.requestId !== requestId) return false;
     if (status === "open") {
       if (!isOpenInboxCard(c)) return false;
     } else if (status && status !== "all" && c.status !== status) return false;
@@ -543,9 +545,24 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
   const explicitLane = explicitLaneRaw ? assertKnownLane(explicitLaneRaw, teams, scopeTeam) : "";
   const defaultLane = scopeTeam && defaultLaneRaw ? assertKnownLane(defaultLaneRaw, teams, scopeTeam) : defaultLaneRaw;
 
+  // B9: shared request id. Caller-supplied (idempotent retry) or generated; stored additively on each card.
+  const rawReqId = typeof body.requestId === "string" ? body.requestId.trim() : "";
+  if (rawReqId && !/^[A-Za-z0-9._:-]{1,80}$/.test(rawReqId)) {
+    throw new Error("requestId must be 1-80 chars of letters, digits, . _ : -");
+  }
+  const requestId = rawReqId || `req-${randomBytes(6).toString("hex")}`;
+
   let added = [];
+  let replayed = false;
   const written = update(baseHome, (working) => {
     added = [];
+    replayed = false;
+    const prior = rawReqId ? working.filter((c) => c.requestId === requestId) : [];
+    if (prior.length) {
+      added = prior;
+      replayed = true;
+      return working;
+    }
     const now = new Date().toISOString();
 
     for (const ideaText of rawIdeas) {
@@ -577,6 +594,7 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
         topicAgentId: null,
         summaryNote: null,
         source,
+        requestId,
         createdAt: now,
         updatedAt: now,
       };
@@ -588,7 +606,7 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
     return working;
   });
 
-  return thenMaybe(written, (cards) => ({ ok: true, added, cards, summary: `parked ${added.length} ideas → Inbox` }));
+  return thenMaybe(written, (cards) => ({ ok: true, requestId, replayed, added, cards, summary: replayed ? `request ${requestId} already parked ${added.length} ideas (no change)` : `parked ${added.length} ideas → Inbox` }));
 }
 
 const RESERVED_META_KEYS = new Set(["__proto__", "constructor", "prototype"]);

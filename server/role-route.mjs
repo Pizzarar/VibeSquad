@@ -266,6 +266,7 @@ const REASON_ORDER = ["provider-disabled", "model-disabled", "model-unavailable"
  * @param {string} [input.skipHostedPool] Hosted pool to leave out for a direct-route pin
  * @param {boolean} [input.directClaude] R10: never walk agy-claude (a caller's explicit Claude model/effort pins direct claude)
  * @param {object} [opts]           {roles, legacy, hops, aliases} table overrides (tests, P5b)
+ * @param {boolean} [opts.automaticPin] internal probes and automatic cross-line reviews use the automatic quota line
  * @returns {null | {provider, model, effort, modeId, tier, reason, reasons, capped, stakes, role, legacy, alias, hop}}
  *   hop = the legacy profile name the walk landed on (legacy names only, else null).
  *   null = unknown role and no explicit provider (caller keeps its request). `reason` is the primary one, in precedence
@@ -406,6 +407,9 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     disabledOverride = disabled.has(provider) && (routingModes.legacyDisabled || routingMode(provider, "", routingModes) !== "off");
     if (disabledOverride) {
       if (!order.length) reasons.push("provider-disabled");
+    } else if (!opts.automaticPin && quota?.[provider]?.autoCapOnly) {
+      // Only relax this pin's local cap set. A retry walks the original snapshot.
+      capped.delete(provider);
     } else if (capped.has(provider)) reasons.push("explicit-capped");
   }
   let spill;

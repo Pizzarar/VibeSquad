@@ -43,6 +43,7 @@ import { checkStampAgainstTip, readBuildStamp } from "./stale-runtime.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { execOffLoop } from "./git-spawn.mjs";
 import { linesFromEndSync } from "./log-tail.mjs";
+import { hasStudioSlotPressure } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, wakeState } from "./studio-scheduler.mjs";
 export { reconcileRestartWithWork, planUnattendedLeadReconstruction, WARM_SESSION_MIN_IDLE_MS } from "./restart-coord.mjs";
 import { matchesWorkScope, planUnattendedLeadReconstruction, reconcileRestartWithWork, DONE_TEXT, DRAINED_TEXT, DRAIN_LOG_SLACK_MS, doneText, heldCmdRedacted, heldShells, holderLeads, laneHolders } from "./restart-coord.mjs";
@@ -619,6 +620,8 @@ function planLeadWake(active, agent, verifiedTip, now, policy) {
   } : null;
   const plans = active.map(w => planUnattendedLeadReconstruction(w, { now, liveSession, verifiedTip, ...policy }));
   const labels = { ...plans[0].labels, "vs.work-id": single?.workId ?? "" };
+  // Runner patches merge labels. Clear any old measurement on fallback or unknown idle.
+  if (agent?.labels?.["vs.idle-min"] && !labels["vs.idle-min"]) labels["vs.idle-min"] = "";
   let context = "";
   for (const [index, plan] of plans.entries()) {
     if (plan.mode !== "checkpoint") continue;
@@ -1283,12 +1286,12 @@ export function fireArgs(req) {
  * tick() reads the inputs outside the lock, steps under it, persists, then runs the effects; it never overlaps itself.
  */
 export function createRestartRequestLoop({
-  home,
+  home, rootDir = path.resolve(import.meta.dirname, ".."),
   env = process.env,
   listAgents,
   listAgentsWithArchived = null,
   updateLeadLabels = null,
-  slotPressure = false, warmSessionMinIdleMs,
+  slotPressure, warmSessionMinIdleMs,
   heldList = async () => null,
   runVs = (args) => runVsAsync(args),
   // idea-695: the fire names the request's requester, so its own held work does not hold or defer the restart it asked for.
@@ -1422,8 +1425,9 @@ export function createRestartRequestLoop({
         }
       }
     }
-    const schedulerOpts = { homeDir: vsHomeOf(home) };
-    const workRecords = cur.state === "firing" ? Object.values(wakeState(schedulerOpts).work) : [];
+    const schedulerOpts = { homeDir: vsHomeOf(home), rootDir };
+    const scheduler = cur.state === "firing" ? wakeState(schedulerOpts) : null;
+    const workRecords = scheduler ? Object.values(scheduler.work) : [];
     const { req, actions, successor } = await mutateAsync(home, (doc) => {
       if (!doc.current || doc.current.id !== cur.id) return { req: doc.current, actions: [] };
       const req = doc.current;
@@ -1558,7 +1562,12 @@ export function createRestartRequestLoop({
           const active = workRecords.filter(w => matchesWorkScope(w, lead.team, lead.lane) && w.state === "active");
           if (active.length) {
             const agent = liveAgents.find(x => x.id === lead.leadId);
-            const plan = planLeadWake(active, agent, stamp?.commit, now(), { slotPressure, warmSessionMinIdleMs });
+            let pressure = false;
+            if (active.length === 1 && agent?.status === "idle") {
+              try { pressure = slotPressure ?? hasStudioSlotPressure(scheduler, active[0], schedulerOpts); }
+              catch (e) { log(`restart-request: cannot determine slot pressure for ${lead.leadId}: ${e.message}`); }
+            }
+            const plan = planLeadWake(active, agent, stamp?.commit, now(), { slotPressure: pressure, warmSessionMinIdleMs });
             try { await updateLeadLabels?.(lead.leadId, plan.labels); }
             catch (e) { log(`restart-request: could not label ${lead.leadId}: ${e.message}`); }
             a.text += plan.context;
@@ -1609,12 +1618,12 @@ export function requestDrainBody(req, ttlMs = REQUEST_DRAIN_TTL_MS) {
 }
 
 /** The production loop on the real home: the shared runner backend's agent list and /health held list. */
-export async function startRestartRequestLoop({ home, log = (l) => console.warn(l) } = {}) {
-  const { sharedRunnerBackend } = await import("./backend/index.mjs");
-  const backend = sharedRunnerBackend();
+export async function startRestartRequestLoop({
+  home, log = (l) => console.warn(l), backend, runVs, teams, stampOf, now,
+} = {}) {
+  backend ??= (await import("./backend/index.mjs")).sharedRunnerBackend();
   const loop = createRestartRequestLoop({
-    home,
-    log,
+    home, log, runVs, teams, stampOf, now,
     listAgents: () => backend.listAgents(),
     updateLeadLabels: (id, labels) => backend.updateAgent(id, { labels }),
     listAgentsWithArchived: () => backend.listAgents({ filter: { includeArchived: true } }),

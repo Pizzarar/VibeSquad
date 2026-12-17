@@ -760,6 +760,8 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
   }
   await refuseOnQuietHours(ctx, { team: labels.team, asLead }); // idea-2153: before createAgent (and before a lane-hold notice is claimed)
   if (!asLead && labels.lane) await refuseOnLaneHold(ctx, { team: labels.team, lane: labels.lane }); // idea-820: before createAgent
+  const explicitRef = Object.hasOwn(labels, "vs.promise-ref");
+  const promiseRef = explicitRef ? labels["vs.promise-ref"] : args.promiseRef;
   if (role === "worker") {
     const { assertStudioSpawn, studioHubCaller } = await import("../spawn-route.mjs");
     const caller = { callerRole: clean(ctx.identity.role).toLowerCase(), callerTeam: team, callerLane: lane };
@@ -769,8 +771,13 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       studioHubCaller({ ...caller, callerTeams: ctx.teams, homeDir, rootDir });
     const workId = assertStudioSpawn({ team: labels.team, lane: labels.lane, role, kind: labels.kind,
       ...caller, callerIsHub, profile: labels.profile, targetRole: profile?.roleKey || profile?.role,
-      workId: labels["vs.work-id"], promiseRef: labels["vs.promise-ref"], homeDir, rootDir, baseDir: ctx.baseDir });
+      workId: labels["vs.work-id"], promiseRef, homeDir, rootDir, baseDir: ctx.baseDir });
     if (workId) labels["vs.work-id"] = workId;
+  }
+  // Preserve the gate's refusal codes above. Optional routes still need a well-formed ref.
+  if (!explicitRef && promiseRef !== undefined) {
+    if (typeof promiseRef !== "string" || !PROMISE_REF_RE.test(promiseRef)) throw new Error("Invalid promiseRef, expected proposal:<id>");
+    labels["vs.promise-ref"] = promiseRef;
   }
   const env = {
     VS_ROLE: role,
@@ -1467,6 +1474,8 @@ async function postBuddyRestartToServer(body, ctx) {
 
 const obj = (properties, required = []) => ({ type: "object", properties, required, additionalProperties: true });
 const S = { type: "string" };
+const PROMISE_REF_RE = /^proposal:[\w.-]+$/;
+const PROMISE_REF_PARAM = { ...S, pattern: PROMISE_REF_RE.source, description: "Authorized proposal reference (proposal:<id>). An explicit vs.promise-ref label wins." };
 const SPAWN_LABELS = obj({
   [ALLOW_MAIN_CHECKOUT_LABEL]: {
     ...S,
@@ -1502,7 +1511,7 @@ export async function renderUnitArtGallery({ lane, env = process.env, cwd = proc
 export const VS_TOOLS = {
   spawn_worker: {
     description: "Start a worker agent in your lane. profile = a role name (Implement, Review, UX Review, Planner, Pre-check, Art Director, Art Painter; see `vs profiles`). stakes picks the model + effort from the role's tier ladder (tierA-security | tierA-invariant | normal | mechanical; same as labels.stakes, labels.stakes wins if both; tierA-* requires stakesReason naming the auth/crypto/relay/remote-proxy or state-machine/lock/migration invariant, and rework/fixer respawns default stakes to normal); pass provider/model only to override. Review pins require overrideReason plus either owner/Overlord authority or overrideAuthRef (ISO timestamp of a Squad owner/Overlord decision within 15 minutes with exact text review-override-auth caller=<agent-id> lane=<lane-id>). Returns {id, title}.",
-    inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, overrideReason: S, overrideAuthRef: S, thinkingOptionId: S, thinking: S, partnerId: S, sprites: PAINTER_SPRITES, labels: SPAWN_LABELS, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }, ["title", "profile", "prompt"]),
+    inputSchema: obj({ title: S, profile: S, prompt: S, cwd: S, provider: S, model: S, overrideReason: S, overrideAuthRef: S, thinkingOptionId: S, thinking: S, partnerId: S, sprites: PAINTER_SPRITES, labels: SPAWN_LABELS, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM, promiseRef: PROMISE_REF_PARAM }, ["title", "profile", "prompt"]),
     run: spawnWorker,
   },
   art_gallery: {
@@ -1566,7 +1575,7 @@ const aliasResult = (name, r) => {
 // Paseo-shaped inputs per alias (agentId, prompt/initialPrompt, mode/modeId); the canonical schemas stay VS-shaped.
 const AGENT_ID = { agentId: S, id: S };
 const ALIAS_SCHEMAS = {
-  create_agent: obj({ title: S, provider: S, model: S, overrideReason: S, overrideAuthRef: S, modeId: S, mode: S, initialPrompt: S, prompt: S, cwd: S, labels: SPAWN_LABELS, profile: S, thinkingOptionId: S, thinking: S, sprites: PAINTER_SPRITES, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM }),
+  create_agent: obj({ title: S, provider: S, model: S, overrideReason: S, overrideAuthRef: S, modeId: S, mode: S, initialPrompt: S, prompt: S, cwd: S, labels: SPAWN_LABELS, profile: S, thinkingOptionId: S, thinking: S, sprites: PAINTER_SPRITES, stakes: STAKES_PARAM, stakesReason: STAKES_REASON_PARAM, rework: REWORK_PARAM, kind: KIND_PARAM, promiseRef: PROMISE_REF_PARAM }),
   send_agent_prompt: obj({ ...AGENT_ID, prompt: S, text: S }),
   get_agent_status: obj({ ...AGENT_ID, full: { type: "boolean" } }),
   list_agents: obj({}),

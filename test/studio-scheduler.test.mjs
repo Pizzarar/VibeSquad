@@ -10,7 +10,7 @@ import { getJudgingSession, getVersion, pinJudgingSession, registerVersion, upda
 import * as scheduler from "../server/studio-scheduler.mjs";
 import { createLeadHandoffCoordinator, seedDefaultPack } from "../server/vibesquad-api.mjs";
 import { applyFolderOp } from "../server/teams-file.mjs";
-import { createRestartRequestLoop, requestPath, planUnattendedLeadReconstruction, stepRequest, WARM_SESSION_MIN_IDLE_MS } from "../server/restart-request.mjs";
+import { startRestartRequestLoop, requestPath, planUnattendedLeadReconstruction, stepRequest, WARM_SESSION_MIN_IDLE_MS } from "../server/restart-request.mjs";
 
 const position = { nextAction: "test", lastPlayableRef: "version:pv_1", directionRef: "direction:1" };
 const input = { project: "site", lane: "art", kind: "deliver", state: "active", promiseRef: "proposal:p1",
@@ -45,7 +45,8 @@ test("concurrent creation and checkpoint replay across lead succession and reloa
   });
   const result = await coordinator.spawnSuccessor({ oldLead, trigger: "manual", forceSynthesize: true });
   assert.equal(result.successor.labels["vs.work-id"], w.workId);
-  assert.equal(result.successor.labels["vs.warm"], "keep");
+  assert.equal(result.successor.labels["vs.warm"], undefined);
+  assert.equal(result.successor.labels["vs.idle-min"], undefined);
   for (const text of [readFileSync(result.packetPath, "utf8"), result.prompt]) {
     for (const value of [w.workId, w.promiseRef, '"authRevision":2', w.verificationSha, saved.checkpoints[0].id, ...Object.values(position)]) {
       assert.ok(text.includes(value), value);
@@ -201,57 +202,91 @@ test("E17 keeps verified sessions warm and releases long-idle leads first under 
   assert.equal(WARM_SESSION_MIN_IDLE_MS, 3_600_000);
   const now = Date.now(), verifiedTip = input.verificationSha;
   const liveSession = { live: true, lastActiveAt: now - WARM_SESSION_MIN_IDLE_MS, verificationSha: verifiedTip };
-  const check = (extra, mode) => {
+  const check = (extra, arm, minutes) => {
     const plan = planUnattendedLeadReconstruction(input, { now, verifiedTip, liveSession, ...extra });
-    assert.equal(plan.mode, mode);
-    assert.equal(plan.labels["vs.warm"], mode === "warm" ? "keep" : "60");
+    assert.equal(plan.mode, arm === "keep" ? "warm" : "checkpoint");
+    assert.equal(plan.labels["vs.warm"], arm);
+    assert.equal(plan.labels["vs.idle-min"], minutes);
   };
-  check({ now: now + 1 }, "warm");
-  check({ slotPressure: true, now: now - 1 }, "warm");
-  check({ slotPressure: true }, "checkpoint");
-  check({ slotPressure: true, warmSessionMinIdleMs: 7_200_000 }, "warm");
+  check({ now: now + 1 }, "keep", "60");
+  check({ slotPressure: true, now: now - 1 }, "keep", "59");
+  check({ slotPressure: true }, "60", "60");
+  check({ slotPressure: true, warmSessionMinIdleMs: 7_200_000 }, "keep", "60");
   const previous = process.env.VS_WARM_SESSION_MIN_IDLE_MS;
   try {
     process.env.VS_WARM_SESSION_MIN_IDLE_MS = "7200000";
-    check({ slotPressure: true }, "warm");
+    check({ slotPressure: true }, "keep", "60");
   } finally {
     if (previous == null) delete process.env.VS_WARM_SESSION_MIN_IDLE_MS;
     else process.env.VS_WARM_SESSION_MIN_IDLE_MS = previous;
   }
-  check({ slotPressure: true, liveSession: { ...liveSession, lastActiveAt: null } }, "warm");
+  check({ slotPressure: true, liveSession: { ...liveSession, lastActiveAt: null } }, "keep");
   for (const extra of [{ liveSession: null }, { verifiedTip: null }, { verifiedTip: "deadbeef" },
     { liveSession: { ...liveSession, live: false } }, { liveSession: { ...liveSession, verificationSha: "deadbeef" } }]) {
-    check(extra, "checkpoint");
+    check(extra, "fallback");
+    check({ ...extra, slotPressure: true }, "fallback");
   }
 });
 
-test("restart loop reads durable work before waking the lead and stamps the selected mode", async () => {
-  for (const slotPressure of [false, true]) {
+const waiting = { project: "other", lane: "art", kind: "deliver" };
+for (const { name, absent, slots = 1, peer, queued, idle = 60, status = "idle", mismatch, arm = "keep" } of [
+  { name: "no scheduler state", absent: true },
+  { name: "free slot with a project-capped queue", slots: 2, queued: { ...waiting, project: "site" } },
+  { name: "full without a queue" },
+  { name: "full but another project would still be capped", slots: 2, peer: "other", queued: waiting },
+  { name: "full with a queue for this project", slots: 2, peer: "other", queued: { ...waiting, project: "site" }, arm: "60" },
+  { name: "full with a pending dependency", queued: { ...waiting, dependencies: ["wrk_dep"] } },
+  { name: "full with an unauthorized promise", queued: { ...waiting, promiseRef: "proposal:missing" } },
+  { name: "full with demand in another pool", queued: { ...waiting, kind: "explore" } },
+  { name: "full with eligible work just before the idle threshold", queued: waiting, idle: 59 },
+  { name: "full with a running lead", queued: waiting, status: "running" },
+  { name: "full with eligible work at the idle threshold", queued: waiting, arm: "60" },
+  { name: "full with a mismatched session", queued: waiting, mismatch: true, arm: "fallback" },
+]) {
+  test("production restart loop: " + name, async () => {
     const opts = setup();
-    const w = await scheduler.createWork({ ...input, lane: "ART" }, opts);
-    const saved = await scheduler.checkpointWork(w.workId, { summary: "restore" }, opts);
+    let saved;
+    if (!absent) {
+      await scheduler.setStudioCaps({ deliverSlots: slots, exploreSlots: 0 }, opts);
+      const w = await scheduler.createWork({ ...input, lane: "ART", promiseRef: null, dependencies: [] }, opts);
+      saved = await scheduler.checkpointWork(w.workId, { summary: "restore" }, opts);
+      if (peer) await scheduler.createWork({ project: peer, lane: "build", kind: "deliver", state: "active" }, opts);
+      if (queued) assert.equal((await scheduler.createWork(queued, opts)).state, "queued");
+    }
+    const before = scheduler.readSchedulerState(opts);
     const now = Date.now(), at = new Date(now).toISOString();
-    const lead = { id: "rn-art", status: "idle", lastProgressAt: new Date(now - WARM_SESSION_MIN_IDLE_MS).toISOString(),
-      labels: { team: "site", lane: "art", role: "lead", "vs.work-id": w.workId, "vs.verification-sha": w.verificationSha } };
+    const lead = { id: "rn-art", status, lastProgressAt: new Date(now - idle * 60_000).toISOString(),
+      labels: { team: "site", lane: "art", role: "lead", "vs.work-id": saved?.workId,
+        "vs.verification-sha": mismatch ? "deadbeef" : saved?.verificationSha } };
+    if (mismatch) lead.labels["vs.idle-min"] = "75";
     const current = { id: "rr-test", tip: input.verificationSha, team: "site", lane: "art", state: "firing",
       firedAt: at, createdAt: at, requestedBy: lead.id };
     writeFileSync(requestPath(opts.homeDir), JSON.stringify({ current }));
     writeFileSync(join(opts.homeDir, "restart-test.json"), JSON.stringify({ ok: true, startedAt: at, finishedAt: at }));
-    const sends = [], labels = [];
-    const loop = createRestartRequestLoop({
-      home: opts.homeDir, slotPressure, now: () => now, teams: () => [{ id: "site", lanes: [{ id: "art" }] }],
-      listAgents: async () => [lead], stampOf: () => ({ commit: input.verificationSha }),
+    const sends = [], labels = [], logs = [];
+    const loop = await startRestartRequestLoop({
+      home: opts.homeDir, now: () => now, teams: () => [{ id: "site", lanes: [{ id: "art" }] }],
+      stampOf: () => ({ commit: input.verificationSha }), log: line => logs.push(line),
       runVs: async args => { if (args[0] === "send") sends.push(args[2]); return { ok: true }; },
-      updateLeadLabels: async (id, patch) => labels.push([id, patch]),
+      backend: {
+        listAgents: async () => [lead], rc: { request: async () => ({}) },
+        updateAgent: async (id, patch) => labels.push([id, patch.labels]),
+      },
     });
-    assert.equal((await loop.tick()).state, "done");
-    await loop.tick();
+    try {
+      assert.equal((await loop.tick()).state, "done");
+      await loop.tick();
+    } finally { loop.stop(); }
+    assert.deepEqual(logs, []);
     assert.equal(sends.length, 1);
-    assert.deepEqual(labels, [[lead.id, { "vs.work-id": w.workId, "vs.warm": slotPressure ? "60" : "keep" }]]);
-    assert.equal(sends[0].includes(saved.checkpoints[0].id), slotPressure);
-    assert.deepEqual(scheduler.listWork(opts), [saved]);
-  }
-});
+    const expected = { "vs.work-id": saved?.workId, "vs.warm": arm };
+    expected["vs.idle-min"] = arm === "fallback" ? "" : String(idle);
+    assert.deepEqual(labels, absent ? [] : [[lead.id, expected]]);
+    if (saved) assert.equal(sends[0].includes(saved.checkpoints[0].id), arm !== "keep");
+    else assert.doesNotMatch(sends[0], /Resume wrk_/);
+    assert.deepEqual(scheduler.readSchedulerState(opts), before);
+  });
+}
 
 test("idle lane automation waits through work and project holds and park until resume", async () => {
   const opts = setup();
