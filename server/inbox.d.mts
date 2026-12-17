@@ -1,4 +1,5 @@
 export type InboxScope = "art" | "mechanic" | "plugin" | "UI" | "infra" | "docs" | "other";
+export type InboxCardType = "bug" | "pref" | "owner-confirm";
 export type InboxStatus = "parked" | "handed-off" | "archived" | "accepted" | "rejected";
 
 export interface InboxCard {
@@ -20,12 +21,16 @@ export interface InboxCard {
   deliveredAt?: string | null;
   summaryNote?: string | null;
   source?: string;
+  cardType?: InboxCardType;
+  payload?: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
 }
 
 export const INBOX_SCOPES: InboxScope[];
 export const INBOX_LANES: string[];
+export const INBOX_CARD_TYPES: InboxCardType[];
+export function normalizeCardType(body?: { cardType?: unknown; payload?: unknown }): { cardType?: InboxCardType; payload?: Record<string, unknown> };
 export const INBOX_STATUSES: InboxStatus[];
 export function isOpenInboxCard(card: { status?: string } | null | undefined): boolean;
 export function significantTokenOverlap(textA: string, textB: string): { shared: number; jaccard: number };
@@ -54,7 +59,7 @@ export function splitIdeaDump(input: string | string[], splitDump?: boolean): st
 export function matchesTeamFilter(card: InboxCard, teamFilter: string, teams?: any[]): boolean;
 export function parkedByTriage(card: { status?: string; parkedAt?: string }): boolean;
 export function listInboxCards(
-  filter?: { teamId?: string; team?: string; laneId?: string; lane?: string; status?: string; baseHome?: string },
+  filter?: { teamId?: string; team?: string; laneId?: string; lane?: string; status?: string; cardType?: string; requestId?: string; baseHome?: string },
   rootDir?: string,
 ): InboxCard[];
 export function addInboxCards(
