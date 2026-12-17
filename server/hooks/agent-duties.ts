@@ -3098,7 +3098,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 throw routingModeRefusal(requestedProfileName, fam, roleRoute.route.reason);
               }
               // idea-1660: say why (quota window vs manual cap vs cli cap), not just "hard-capped".
-              const capQ = isProviderOverQuota(fam, usageList, QUOTA_FAILOVER_THRESHOLD, { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName, useDiskCaps: true, cappedProviders: readCappedProviderMap() });
+              const capQ = isProviderOverQuota(fam, usageList, QUOTA_FAILOVER_THRESHOLD, { stakes: stakesRaw, kind: kindRaw, role: requestedProfileName, explicitPick: !reqLabels.schedule, useDiskCaps: true, cappedProviders: readCappedProviderMap() });
               const capWhy = capQ.overQuota && capQ.reason ? `${capQ.reason}${(capQ as any).capDetail ? ` (${(capQ as any).capDetail})` : ""}; ` : "";
               throw Object.assign(
                 new Error(
@@ -3172,6 +3172,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // overwrite the caller's provider/model. An explicit profile owns the provider choice;
         // a fuzzy match only infers a default and must not clobber the caller's selection.
         const wasExplicit = Boolean(profileMatch?.explicit);
+        const legacyReviewPinned = !roleRoute && wasExplicit && isReviewRole(matchedProfile?.name) &&
+          Boolean(reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV]);
 
         // Auto-failover: when the matched profile's provider is over quota or capped, switch
         // to its healthy counterpart before the session is created. No data still
@@ -3186,10 +3188,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const callerPm = splitProviderModel(config.provider, config.model);
           const matchedPm = splitProviderModel(matchedProfile.provider, matchedProfile.model);
           const fuzzyOnCallerProvider = !callerPm.provider || callerPm.provider === matchedPm.provider;
-          const legacyReviewPinned =
-            wasExplicit &&
-            isReviewRole(matchedProfile.name) &&
-            Boolean(reqLabels[PROVIDER_PIN_LABEL] || env?.[PROVIDER_PIN_ENV]);
           if (legacyReviewPinned) {
             // idea-1414: an explicit provider/model pin on a review-kind spawn must never reroute across provider
             // families by soft-line or quota logic; refuse with a clear error when hard-capped.
@@ -3197,6 +3195,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               stakes: stakesRaw,
               kind: kindRaw,
               role: matchedProfile.name,
+              explicitPick: !reqLabels.schedule,
               cappedProviders: readCappedProviderMap(),
             });
             if (q.overQuota) {
@@ -3649,9 +3648,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             if (meta) {
               routeTier = meta.route.tier;
               routeRole = meta.route.role ?? "";
-              explicitCapped = meta.explicitCapped && !keepModel && !keepCaller;
-              // Only when the hook applied the profile (profile-override keeps the caller's own settings, by design).
-              if (!keepCaller) {
+              explicitCapped = meta.explicitCapped && !keepModel && !keepCaller && !legacyReviewPinned;
+              // The automatic replay cannot predict a retained caller setting or a pinned legacy reviewer.
+              if (!keepCaller && !legacyReviewPinned) {
                 shadow = legacyShadowMismatch(
                   meta,
                   { provider: String(next.provider ?? provider), model: next.model, effort: next.thinkingOptionId },
@@ -4093,7 +4092,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           envChanged = changed = true;
         }
         if (pool && admission.reserve) {
-          const q = poolQuota(pool, usageList, { ignoreDiskCaps: true, role: admission.role });
+          const q = poolQuota(pool, usageList, {
+            ignoreDiskCaps: true, role: admission.role,
+            explicitPick: Boolean(explicitPick || (legacyReviewPinned && !reqLabels.schedule)),
+          });
           const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
           onReserve(await slots.reserve(pool, key, q, undefined, noticeKey));
         }

@@ -375,7 +375,7 @@ export function roleSpawnProfile(hint, { callerTeam, callerRole, callerLane, cal
   } else {
     const exModel = String(explicitModel ?? "").trim();
     if (exModel) {
-      const probe = resolveRoute({ ...base, explicit: { model: exModel } }, { roles: table });
+      const probe = resolveRoute({ ...base, explicit: { model: exModel } }, { roles: table, automaticPin: true });
       explicitCapped = Boolean(probe?.reasons?.includes("explicit-capped"));
     }
   }
@@ -535,7 +535,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
   }
   const crossTable = { ...table, [found.key]: { ...table[found.key], providers: [provider] } };
   // directClaude: the route is the family's own provider, never a pool walked beside it (a no-op for a family without one).
-  const route = resolveRoute({ ...base, directClaude: true, explicit: { provider, model } }, { roles: crossTable });
+  const route = resolveRoute({ ...base, directClaude: true, explicit: { provider, model } }, { roles: crossTable, automaticPin: !explicit });
   if (!route?.provider || route.capped || route.provider !== provider) return null;
   const v = crossLineVerdict({ ...pre, reviewerModel: route.model });
   if (!v.ok) return null;
@@ -576,7 +576,7 @@ export function legacyRouteMeta(name, { lane, stakes, kind, caps = [], softCaps 
   const route = resolveRoute(base);
   if (!route) return null;
   const exModel = String(explicitModel ?? "").trim();
-  const probe = exModel ? resolveRoute({ ...base, explicit: { model: exModel } }) : null;
+  const probe = exModel ? resolveRoute({ ...base, explicit: { model: exModel } }, { automaticPin: true }) : null;
   return { route, explicitCapped: Boolean(probe?.reasons?.includes("explicit-capped")) };
 }
 
