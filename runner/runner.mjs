@@ -2369,9 +2369,11 @@ export class Runner {
   // operations synchronous and read live state again after that fold settles.
   _withBudget(id, model, apply) {
     const f = this._specFold(id);
-    const pool = f?.created && budgetPool(adapterProvider(f.created.provider), model ?? effModel(f.created, f.meta));
+    if (!f?.created) return apply();
+    const target = model ?? effModel(f.created, f.meta);
+    const pool = budgetPool(adapterProvider(f.created.provider), target);
     if (!pool) return apply();
-    return checkPoolBudget(pool, this.budgetHome).then(apply);
+    return checkPoolBudget(pool, this.budgetHome, target).then(apply);
   }
 
   // ACP effort-only changes go directly to the session between prompts. Model, mode and Claude CLI settings
@@ -2446,10 +2448,8 @@ export class Runner {
   // Undoes archive (an agent archived by mistake): the log keeps the archive event, `unarchive` supersedes it. Never resumes anything.
   unarchive(id) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
-    return this._withBudget(id, undefined, () => {
-      this._clearArchive(this.live.get(id));
-      this.store.append(id, 'unarchive', {});
-    });
+    this._clearArchive(this.live.get(id));
+    this.store.append(id, 'unarchive', {});
   }
 
   // Reads only this agent's log (lazy: no other file is touched).
@@ -2950,7 +2950,12 @@ export class Runner {
     } else { this.clearDrain(); this.clearRequestDrain(); } // the drains end with this runner (their timers and the hook's file)
     const waiting = new Set(this.queue.map((j) => j.id)); // agents with a queued, unstarted input: their log must keep ending in `queued` so the next boot re-enqueues them
     this.queue.length = 0;
-    for (const e of this.live.values()) { clearTimeout(e.parkTimer); this._clearArchive(e); }
+    for (const e of this.live.values()) {
+      clearTimeout(e.parkTimer);
+      this._clearArchive(e);
+      // keepResumable suppresses adapter events once parked, including kill().
+      try { e.handle?.interruptMeter?.(); } catch { /* unmatched meter_start still fails closed */ }
+    }
     for (const id of [...this.live.keys()]) {
       if (waiting.has(id)) { const e = this.live.get(id); if (e) e.parked = true; this.kill(id); continue; } // parked flag: onExit logs nothing
       if (keepResumable) {

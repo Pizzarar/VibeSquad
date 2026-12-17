@@ -361,7 +361,7 @@ export async function runGuestSeat(guest, { prompt, spawnImpl, fetchImpl, timeou
   const timeout = setTimeout(() => timer.abort(), timeoutMs);
   try {
     stop.throwIfAborted();
-    await checkPoolBudget(spawnFamily(seat.provider, seat.model), home(baseHome));
+    await checkPoolBudget(spawnFamily(seat.provider, seat.model), home(baseHome), seat.model);
     stop.throwIfAborted();
     const run = entry.oneShotGuest.kind === "cli" ? runGuestCli : runGuestHttp;
     const text = await run(entry, seat.model, { prompt, spawnImpl, fetchImpl, signal: stop });

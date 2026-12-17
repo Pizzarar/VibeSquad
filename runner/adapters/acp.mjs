@@ -1,5 +1,6 @@
 // Agent Client Protocol adapter (JSON-RPC 2.0 over stdio). Generic on purpose: every ACP agent differs only in
 // command + args (ACP_PROVIDERS) and in how its model ids are spelled (pickModel).
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -366,6 +367,16 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let reportedCost; // agent-reported cumulative session cost (usage_update.cost), if any
       let costTotal = 0; // cumulative session cost, same convention as claude's total_cost_usd (the fold diffs it)
       let costKnown = false;
+      // Teardown can detach the runner's event sink before the rejected RPC
+      // reaches pump(). Record the interruption synchronously, at most once.
+      let meterId;
+      function interruptMeter() {
+        if (!meterId) return;
+        const interrupted = { meterId };
+        meterId = undefined;
+        if (reportedCost !== undefined) interrupted.costUsd = reportedCost;
+        emit('meter_interrupted', interrupted);
+      }
       let modelUnavailable = null; // model selection failed: fail over this spawn without capping the provider
       let lastError = null; // latest session/prompt (or handshake) failure: the agent often exits right after it, so the exit must carry it
       let compacting = false; // a /compact prompt is in flight: its usage_update is the summarizer call's prompt, not the new context
@@ -436,6 +447,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       });
       lineReader(child.stderr, (line) => { stderrTail.push(line); if (stderrTail.length > 5) stderrTail.shift(); emit('stderr', { line }); });
       const endRequests = (error) => {
+        interruptMeter();
         clearTimeout(shutdownTimer);
         lifetime.abort(error);
         for (const p of pending.values()) p.reject(error);
@@ -692,17 +704,26 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           // serialized behind the preceding turn_done, including on resume.
           const pool = budgetPool(provider, activeModel);
           if (pool) {
-            const warning = await checkPoolBudget(pool, budgetHome);
+            const warning = await checkPoolBudget(pool, budgetHome, activeModel);
             if (stopped || cancelling) throw new Error('prompt cancelled during budget check');
             if (warning) emit('stderr', { line: warning });
             // A previous cumulative total is not evidence of a zero-cost turn.
             reportedCost = undefined;
             costKnown = false;
+            lifetime.signal.throwIfAborted();
+            // An unmatched start survives even a hard runner restart. Only
+            // write it after admission, immediately before the billable RPC.
+            meterId = randomUUID();
+            emit('meter_start', { meterId });
           }
           pendingSystem = '';
           const ctxStart = ctxPrev;
           const r = await request('session/prompt', { sessionId, prompt });
           compacting = false;
+          if (pool && (cancelling || stopped || r?.stopReason === 'cancelled')) {
+            interruptMeter();
+            return;
+          }
           // Real per-turn tokens from PromptResponse.usage; else estimate from context-size growth (marked estimated).
           let tok = parseAcpUsage(r?.usage);
           const compacted = compactPrompt && (compactSeen || (synthCompact && r?.stopReason === 'end_turn' && BARE_COMPACT_RE.test(text)));
@@ -751,21 +772,26 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           else if (turnCost !== null) { costTotal += turnCost; costKnown = true; done.costEstimated = true; } // price-table figure, not provider-billed
           if (costKnown) done.costUsd = costTotal;
           lastError = null;
+          if (meterId) done.meterId = meterId;
+          meterId = undefined;
           emit('turn_done', done);
         } catch (e) {
+          interruptMeter();
           compacting = false;
           if (!cancelling && !stopped) lastError = e.message;
           emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });
-        }
-        promptInFlight = false;
-        if (!stopped) {
-          pump();
-        } else if (running) {
-          running = false;
-          emit('status', { status: 'idle' });
+        } finally {
+          promptInFlight = false;
+          if (!stopped) {
+            pump();
+          } else if (running) {
+            running = false;
+            emit('status', { status: 'idle' });
+          }
         }
       }
       return {
+        interruptMeter, // flush any partial cost before shutdown detaches the event sink
         pid: child.pid, // the runner probes this tree for background work before an after-turn park
         ready, // the session handshake: a prompt-less resume reads `starting` until it resolves
         steerable,
@@ -796,11 +822,13 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         cancel() {
           for (const q of queue.splice(0)) if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q)); // logged, so the recap skips it too
           if (promptInFlight) cancelling = true;
+          interruptMeter();
           if (sessionId && !stopped) write({ method: 'session/cancel', params: { sessionId } });
         },
         kill() {
           if (lifetime.signal.aborted) return;
           stopped = true;
+          interruptMeter();
           lifetime.abort(new Error('process stopped'));
           if (def?.gracefulStdioShutdown && sessionReady && !promptInFlight) {
             // codex-acp handles EOF by shutting down app-server, which releases the thread writer.

@@ -1,3 +1,4 @@
+import { listPriceFor } from "../runner/adapters/list-prices.mjs";
 import { join } from "node:path";
 import { ROUTE_POOLS, normalizeProviderFamily, poolOfRun } from "./provider-registry.mjs";
 import { readJsonFileWithBom, vibesquadHome } from "./user-settings.mjs";
@@ -15,12 +16,14 @@ export function budgetPool(provider, model) {
 
 // Meter the actual launch and every subsequent prompt. Only metered routes
 // load the usage fold in the runner, and no admission caches a budget decision.
-export async function checkPoolBudget(pool, home = vibesquadHome()) {
+export async function checkPoolBudget(pool, home = vibesquadHome(), model) {
   if (!ROUTE_POOLS[pool]?.budgetRequired) return "";
-  const refuse = reason => {
-    throw Object.assign(new Error(reason + " for " + pool + ". Check usage and the monthly limit (vs provider budget set " + pool + " <usd>)."),
+  const refuse = (reason, advice = "Check usage and the monthly limit (vs provider budget set " + pool + " <usd>).") => {
+    throw Object.assign(new Error(reason + " for " + pool + ". " + advice),
       { status: 403, code: "PROVIDER_BUDGET_REFUSED", reason, spawnRefused: true });
   };
+  if (model !== undefined && !listPriceFor(model, Date.now(), { exact: true }))
+    return refuse("xai-model-unpriced", "Choose a model with a listed price.");
   const file = process.env.VIBESQUAD_PROFILES_PATH || join(home, "profiles.json");
   const { value } = readJsonFileWithBom(file, { fallback: null, rewriteBom: false });
   const limit = value?.providers?.budgets?.[pool]?.usdMonth;

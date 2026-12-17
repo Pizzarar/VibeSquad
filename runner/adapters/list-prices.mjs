@@ -109,12 +109,13 @@ export function pickTier(entry, atMs) {
   return rest;
 }
 
-export function listPriceFor(model, atMs = Date.now()) {
+export function listPriceFor(model, atMs = Date.now(), { exact = false } = {}) {
   const full = String(model ?? "").toLowerCase();
   // An explicit suffixed row wins before effort normalization falls back to the base model.
   if (Object.hasOwn(MODEL_PRICES, full)) return pickTier(MODEL_PRICES[full], atMs);
   const base = withoutEffort(full);
   if (Object.hasOwn(MODEL_PRICES, base)) return pickTier(MODEL_PRICES[base], atMs);
+  if (exact) return null; // Metered accounts cannot borrow another provider’s bare model price.
   const id = normalizeModelId(model);
   if (!id) return null;
   const key = Object.keys(MODEL_PRICES).filter((k) => id === k || id.startsWith(`${k}-`) || id.startsWith(`${k}.`)).sort((a, b) => b.length - a.length)[0];

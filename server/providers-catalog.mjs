@@ -659,7 +659,16 @@ function foldEvent(st, ev) {
     }
     // real claude /compact emits no usage before `compacted`; the turn's usage is the adapter's post_tokens one right after it
     if (st.compactPending) { st.compactPending.inputTokens += inT; st.compactPending.outputTokens += outT; }
-  } else if (ev.type === "turn_done") {
+  } else if (ev.type === "meter_start") {
+    // Reserve an unknown turn before dispatch. A crash can leave no terminal
+    // event at all. A later prompt must never clear an earlier interruption.
+    const day = dayOf(ev.ts ?? Date.now());
+    if (day && ev.meterId) {
+      const bucket = bucketFor(st, day);
+      bucket.unpricedTurns = (bucket.unpricedTurns ?? 0) + 1;
+      st.pendingMeter = { id: ev.meterId, bucket };
+    }
+  } else if (ev.type === "turn_done" || ev.type === "meter_interrupted") {
     if (st.curLine && st.curLine.trim()) noteVerdictLine(st, st.curLine.trim(), t); // usa-60: a final verdict line often has no trailing newline
     // claude reports a session-cumulative total_cost_usd; a lower value means a fresh process, so count it whole.
     if (st.freshMeter && ev.costEstimated) st.prevCost = 0;
@@ -732,7 +741,12 @@ function foldEvent(st, ev) {
     }
     const b = bucketFor(st, day);
     b.turns += 1;
-    if ((!Number.isFinite(ev.costUsd) || ev.costUsd < 0) && ROUTE_POOLS[spawnFamily(st.provider, st.model)]?.budgetRequired)
+    if (ev.meterId && st.pendingMeter?.id === ev.meterId) {
+      st.pendingMeter.bucket.unpricedTurns--;
+      st.pendingMeter = undefined;
+    }
+    // An interrupted turn's last cumulative cost may omit the final call.
+    if ((ev.type === "meter_interrupted" || !Number.isFinite(ev.costUsd) || ev.costUsd < 0) && ROUTE_POOLS[spawnFamily(st.provider, st.model)]?.budgetRequired)
       b.unpricedTurns = (b.unpricedTurns ?? 0) + 1;
     b.costUsd += delta;
     st.turns += 1;

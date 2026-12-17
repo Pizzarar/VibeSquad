@@ -1427,6 +1427,8 @@ test("explicit xAI spawn fails closed, warns at 80%, stops at 100%", withEnv(asy
     await assert.rejects(h.spawn({ provider: O, model }, { labels: { role: "worker" } }), { reason: "xai-no-budget" });
     await assert.rejects(h.spawn({ provider: O + "/" + model }), { reason: "xai-no-budget" });
     writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { budgets: { "opencode-xai": { usdMonth: 10 } } } }));
+    await assert.rejects(h.spawn({ provider: O, model: "xai/grok-4.30" }, { labels: { role: "worker" } }),
+      { reason: "xai-model-unpriced", spawnRefused: true });
     const dir = join(vsHome, "runner", "agents");
     mkdirSync(dir, { recursive: true });
     const run = join(dir, "fixture.jsonl");

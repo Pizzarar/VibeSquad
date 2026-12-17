@@ -98,6 +98,9 @@ test("runner HTTP refuses metered model changes for a lane lead and admin before
   const create = await s.call("admin", "POST", "/agents", { provider: "opencode", model, cwd: process.cwd() });
   assert.equal(create.status, 403);
   assert.match(create.body.error, /xai-no-budget/);
+  const unknown = await s.call("admin", "POST", "/agents", { provider: "opencode", model: "xai/grok-4.30", cwd: process.cwd() });
+  assert.equal(unknown.status, 403);
+  assert.match(unknown.body.error, /xai-model-unpriced/);
 });
 
 test("X1a: every route refuses x-vs-agent-id with a wrong or missing token (403), whatever else the request carries", async () => {

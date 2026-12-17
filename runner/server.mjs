@@ -262,8 +262,9 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
           const b = await readBody(req);
           // An agent spawn gets the caller's team + parent stamped and its role checked (never silently downgraded): see spawnMetaForAgent.
           if (isAgent) b.meta = spawnMetaForAgent(caller, b.meta ?? {}, { laneHasLiveLead: (team, lane) => runner.laneHasLiveLead(team, lane) });
-          const pool = budgetPool(b.provider, b.meta?.model ?? b.model);
-          if (pool) await checkPoolBudget(pool, runner.budgetHome);
+          const model = b.meta?.model ?? b.model;
+          const pool = budgetPool(b.provider, model);
+          if (pool) await checkPoolBudget(pool, runner.budgetHome, model);
           const nid = runner.create(b);
           return json(res, 201, { id: nid, ...runner.queuePosition(nid) }); // over a turn cap it queues and answers at once
         }

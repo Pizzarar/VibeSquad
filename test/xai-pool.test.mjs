@@ -131,7 +131,25 @@ test("runner config, meta and owner config refuse before changing the model with
   assert.equal(forwarded, false);
 });
 
-test("runner refuses resume and unarchive against the effective model at 100%", async () => {
+test("runner refuses unpriced metered config, meta and resume before any spend", async () => {
+  const { home, dir } = fixture(10);
+  const runner = new Runner({ dir, adapters: {} });
+  const id = "rn-unpriced";
+  const unpriced = "xai/grok-4.30";
+  const reason = "xai-model-unpriced";
+  runner.store.append(id, "created", { provider: "opencode", model: go, cwd: ".", meta: {} });
+  await assert.rejects(runner.setConfig(id, { model: unpriced }), { reason });
+  await assert.rejects(runner.updateMeta(id, { model: unpriced }), { reason });
+  assert.equal(runner.status(id).model, go);
+  runner.store.append(id, "meta", { patch: { model: unpriced } });
+  runner.store.append(id, "parked", { sessionId: "fixture" });
+  await assert.rejects(runner.resume(id), { reason });
+  assert.equal(runner.live.size, 0);
+  assert.equal(await checkPoolBudget(pool, home, model + "/high"), "");
+  assert.equal(await monthlyPoolSpend(home, pool), 0);
+});
+
+test("runner permits unarchive but refuses resume against the effective model at 100%", async () => {
   const { dir } = fixture(1);
   const runner = new Runner({ dir, adapters: {} });
   const id = "rn-resume";
@@ -142,9 +160,29 @@ test("runner refuses resume and unarchive against the effective model at 100%", 
   runner.store.append(id, "parked", { sessionId: "fixture" });
   await assert.rejects(runner.resume(id), { reason: "xai-budget-exhausted" });
   runner.store.append(id, "archive", {});
-  await assert.rejects(runner.unarchive(id), { reason: "xai-budget-exhausted" });
   assert.ok(runner.status(id).archivedAt);
+  await runner.unarchive(id);
+  assert.ok(!runner.status(id).archivedAt);
+  await assert.rejects(runner.resume(id), { reason: "xai-budget-exhausted" });
   assert.equal(runner.live.size, 0);
+});
+
+test("later priced turns cannot erase interrupted spend or an unmatched start after a restart", async () => {
+  for (const interrupted of [true, false]) {
+    const { home, dir } = fixture(10);
+    const runner = new Runner({ dir, adapters: {} });
+    const append = (type, data) => runner.store.append("rn-restart", type, data);
+    append("created", { provider: "opencode", model, cwd: ".", meta: {} });
+    for (let i = 1; i <= 3; i++) {
+      append("meter_start", { meterId: String(i) });
+      if (interrupted) append("meter_interrupted", { meterId: String(i), costUsd: i / 100 });
+    }
+    append("session", { model, sessionId: "new" });
+    append("meter_start", { meterId: "4" });
+    append("turn_done", { meterId: "4", costUsd: 0.002, costEstimated: true });
+    await assert.rejects(monthlyPoolSpend(home, pool), { code: "UNPRICED_TURN" });
+    await assert.rejects(checkPoolBudget(pool, home, model), { reason: "xai-spend-unknown" });
+  }
 });
 
 test("unpriced turns fail closed both live and after ledger archival", async () => {

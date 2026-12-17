@@ -3992,7 +3992,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         const { model: finalModel, family: finalFam, pool, role: key } = admission;
         if (ROUTE_POOLS[pool]?.budgetRequired) {
-          const warning = await checkPoolBudget(pool);
+          const warning = await checkPoolBudget(pool, undefined, finalModel);
           if (warning) {
             logProfileMetric(reqLabels, cwd, "spawn: pool=" + pool + " " + warning, reqAgentId ? [reqAgentId] : []);
             nextReqLabels = { ...(nextReqLabels ?? reqLabels), [ROUTE_LABEL]: ((nextReqLabels ?? reqLabels)[ROUTE_LABEL] || "") + " " + warning };
