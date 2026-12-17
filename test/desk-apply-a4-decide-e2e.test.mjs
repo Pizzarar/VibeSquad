@@ -1,0 +1,191 @@
+// @desk A4 (docs/PLAN_DESK_ONE_TAP_APPLY.md): Decide "Proposals waiting for you" on fixtures only.
+// Non-hub lane (efi / main-game), 8s Undo, stale revision refused with a diff, project tab filter, 3 viewports.
+// Note: at <=600px the app swaps in the Phone cockpit (src/PhoneCockpit.tsx), which has no Decide desk, so the narrowest Decide width is 601px.
+// A Playwright/browser SKIP is not a pass: when the browser is unavailable this test FAILS unless VS_ALLOW_E2E_SKIP=1.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { createReadStream, existsSync, mkdirSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason, withStepTimeout, closeBrowser, closeServer } from "../scripts/ui-overlap/env.mjs";
+
+const SHOTS = process.env.A4_SHOTS_DIR || path.join(os.homedir(), ".cache", "vs-test-tmp", "desk-apply-a4", "shots");
+const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
+let pw, exe, server, baseUrl, browser, unavailable, state;
+const promise = (units) => ({ kind: "deliver", direction: "Ship the fixture", spendingLimit: { maxUnits: units, maxUsd: 600, maxTokens: 2e6 } });
+const prop = (id, lane, over = {}) => ({ laneId: lane, authorizationState: "none", proposal: { id, title: `Fixture ${id}`, summary: "S", status: "open", revision: 2, promise: promise(11), ...over } });
+
+function reset() {
+  state = {
+    authorizeCalls: [],
+    // Squad -> proposals. efi lane main-game is a non-hub lane.
+    proposals: {
+      efi: [prop("prop-aaaa0001", "main-game"), prop("prop-aaaa0002", "ui-lab"), prop("prop-aaaa0003", "main-game", { promise: undefined }), prop("prop-aaaa0004", "main-game", { status: "rejected" })],
+      site: [prop("prop-bbbb0001", "site-polish")],
+      vibesquad: [],
+    },
+  };
+}
+const pending = (team) => (state.proposals[team] ?? []).filter((i) => i.proposal.status === "open" && i.proposal.promise && i.authorizationState !== "authorized");
+const json = (res, code, body) => { res.statusCode = code; res.setHeader("content-type", "application/json"); res.end(JSON.stringify(body)); };
+
+before(async () => {
+  pw = resolvePlaywright({ npx: false });
+  exe = findBrowser();
+  const why = browserSkipReason({ pw, exe });
+  if (why) { unavailable = why; return; }
+  await withStepTimeout("ensureDist", () => ensureDist(), 330_000);
+  mkdirSync(SHOTS, { recursive: true });
+  reset();
+  const dist = path.join(REPO_ROOT, "dist");
+  server = createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    const p = decodeURIComponent(u.pathname);
+    if (p === "/__vibesquad/decisions") return json(res, 200, { ok: true, items: [], count: 0, agentsOk: true, generatedAt: new Date().toISOString() });
+    if (p === "/__vibesquad/log") return json(res, 200, []);
+    if (p === "/__vibesquad/proposals/find") {
+      const team = u.searchParams.get("teamId"), id = u.searchParams.get("proposalId");
+      if (u.searchParams.get("pending") === "1") return json(res, 200, { ok: true, items: pending(team) });
+      const hit = (state.proposals[team] ?? []).find((i) => i.proposal.id === id);
+      return hit ? json(res, 200, { ok: true, ...hit }) : json(res, 404, { ok: false, error: "not found" });
+    }
+    if (p === "/__vibesquad/proposals/authorize" && req.method === "POST") {
+      let raw = ""; req.on("data", (c) => { raw += c; });
+      req.on("end", () => {
+        const body = JSON.parse(raw || "{}");
+        state.authorizeCalls.push(body);
+        const hit = Object.values(state.proposals).flat().find((i) => i.proposal.id === body.proposalId);
+        if (!hit) return json(res, 404, { ok: false, error: "unknown proposal" });
+        if (hit.proposal.revision !== body.revision) return json(res, 409, { ok: false, error: `Revision changed: r${body.revision} is now r${hit.proposal.revision}` });
+        hit.authorizationState = "authorized"; hit.proposal.buildAuthorization = { revision: body.revision };
+        json(res, 200, { ok: true });
+      });
+      return;
+    }
+    const fp = path.join(dist, p === "/" ? "index.html" : p);
+    if (!existsSync(fp) || statSync(fp).isDirectory()) { res.statusCode = 404; res.end("nf"); return; }
+    res.setHeader("content-type", MIME[path.extname(fp).toLowerCase()] ?? "application/octet-stream");
+    createReadStream(fp).on("error", () => { res.statusCode = 404; res.end(); }).pipe(res);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  browser = await withStepTimeout("chromium.launch", () => pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: 45_000 }), 47_000);
+});
+after(async () => { await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]); });
+
+async function open(viewport) {
+  const context = await browser.newContext({ viewport });
+  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  const page = await context.newPage();
+  page.setDefaultTimeout(30_000);
+  await page.goto(`${baseUrl}/?demo=&view=decisions`, { waitUntil: "domcontentloaded" });
+  await page.getByTestId("boring-decision-desk").waitFor({ timeout: 20_000 });
+  await page.getByTestId("boring-proposals-waiting").waitFor({ timeout: 20_000 });
+  return { context, page };
+}
+const count = async (page) => ({
+  header: Number(await page.getByTestId("boring-proposals-waiting-count").textContent()),
+  rows: await page.getByTestId("boring-proposals-waiting-row").count(),
+  groups: (await page.locator('[data-testid^="boring-proposals-waiting-group-count-"]').allTextContents()).map(Number),
+});
+
+test("A4 skip guard: browser must be available (a SKIP is not a pass)", (t) => {
+  if (unavailable && process.env.VS_ALLOW_E2E_SKIP !== "1") assert.fail(`browser e2e unavailable: ${unavailable}`);
+  if (unavailable) t.skip(unavailable);
+});
+
+for (const vp of [{ name: "1440x900", width: 1440, height: 900 }, { name: "1280x720", width: 1280, height: 720 }, { name: "narrow-601", width: 601, height: 844 }]) {
+  test(`A4 Decide proposals section renders ${vp.name}, no overflow, header count == rows`, { timeout: 120_000 }, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    reset();
+    const { context, page } = await open(vp);
+    try {
+      const c = await count(page);
+      // Only open + promised + unauthorized rows: 2 efi + 1 site (no-promise and rejected are excluded).
+      assert.equal(c.rows, 3);
+      assert.equal(c.header, c.rows, "header count equals rows");
+      assert.equal(c.groups.reduce((a, b) => a + b, 0), c.rows, "per-squad counts sum to the header");
+      assert.ok(await page.locator('[data-proposal-id="prop-aaaa0001"][data-revision="2"]').first().isVisible());
+      assert.match(await page.locator('[data-testid="proposal-apply-btn"]').first().textContent(), /^Apply · prop-/);
+      assert.equal(await page.locator("body").evaluate((b) => b.scrollWidth <= window.innerWidth + 1), true, "no horizontal overflow");
+      await page.screenshot({ path: path.join(SHOTS, `decide-${vp.name}.png`) });
+    } finally { await context.close(); }
+  });
+}
+
+test("A4 project tab filter keeps header, group and tab counts consistent", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  reset();
+  const { context, page } = await open({ width: 1440, height: 900 });
+  try {
+    await page.getByTestId("boring-decision-preset-all").click();
+    assert.deepEqual((await count(page)).rows, 3);
+    const pill = page.getByTestId("boring-decision-pill-efi");
+    await pill.click();  // hide efi
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
+    const c = await count(page);
+    assert.equal(c.header, 1); assert.equal(c.rows, 1);
+    assert.match(await page.getByTestId("boring-proposals-waiting-hidden").textContent(), /^2 more/);
+    await pill.click();  // back
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 3);
+    const back = await count(page);
+    assert.equal(back.header, back.rows);
+    assert.equal(await page.locator('[data-testid="boring-proposals-waiting-hidden"]').count(), 0);
+    // Not now removes one row and the header follows.
+    await page.getByTestId("proposal-apply-notnow").first().click();
+    assert.equal((await count(page)).header, 2);
+    assert.equal((await count(page)).rows, 2);
+  } finally { await context.close(); }
+});
+
+test("A4 non-hub lane: Undo within 8s sends nothing, then Apply authorizes the exact revision", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  reset();
+  const { context, page } = await open({ width: 1440, height: 900 });
+  try {
+    const card = page.locator('[data-proposal-id="prop-aaaa0001"]');
+    await card.getByTestId("proposal-apply-btn").click();
+    await card.getByTestId("proposal-apply-wait").waitFor();
+    assert.match(await card.getByTestId("proposal-apply-wait").textContent(), /prop-aaaa0001 r2/);
+    await card.getByTestId("proposal-apply-undo").click();
+    await page.waitForTimeout(9000);
+    assert.deepEqual(state.authorizeCalls, [], "Undo inside the window sends nothing");
+    await card.getByTestId("proposal-apply-btn").click();
+    await card.getByTestId("proposal-apply-state").filter({ hasText: "Authorized r2" }).waitFor({ timeout: 20_000 });
+    assert.equal(state.authorizeCalls.length, 1);
+    assert.deepEqual({ ...state.authorizeCalls[0] }, { lane: "main-game", team: "efi", proposalId: "prop-aaaa0001", revision: 2 });
+    // Header still equals the rows (the authorized row stays until a manual refresh).
+    const c = await count(page);
+    assert.equal(c.header, c.rows);
+    await page.getByTestId("boring-proposals-waiting-refresh").click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 2);
+    const after = await count(page);
+    assert.equal(after.header, 2);
+  } finally { await context.close(); }
+});
+
+test("A4 stale revision: authorize is refused, card shows the diff and never applies silently", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  reset();
+  const { context, page } = await open({ width: 1440, height: 900 });
+  try {
+    const card = page.locator('[data-proposal-id="prop-aaaa0002"]');
+    await card.getByTestId("proposal-apply-btn").click();
+    await card.getByTestId("proposal-apply-wait").waitFor();
+    // The lane edits the promise while the owner is inside the 8s window: r2 -> r3.
+    const hit = state.proposals.efi.find((i) => i.proposal.id === "prop-aaaa0002");
+    hit.proposal.revision = 3; hit.proposal.title = "Fixture prop-aaaa0002 (edited)"; hit.proposal.promise = promise(40);
+    const diff = page.locator('[data-proposal-id="prop-aaaa0002"] [data-testid="proposal-apply-diff"]');
+    await diff.waitFor({ timeout: 25_000 });
+    assert.match(await diff.textContent(), /Changed to r3, review again \(you saw r2\)/);
+    assert.equal(state.authorizeCalls.length, 1);
+    assert.equal(state.authorizeCalls[0].revision, 2, "the bound revision is the one the owner reviewed");
+    assert.equal(hit.authorizationState, "none", "nothing was authorized");
+    assert.equal(await page.locator('[data-proposal-id="prop-aaaa0002"] [data-testid="proposal-apply-btn"]').count(), 0, "no Apply until reviewed");
+    await page.screenshot({ path: path.join(SHOTS, "decide-stale-1440x900.png") });
+    await page.locator('[data-proposal-id="prop-aaaa0002"]').getByTestId("proposal-apply-review").click();
+    await page.locator('[data-proposal-id="prop-aaaa0002"]').getByTestId("proposal-apply-btn").waitFor();
+    assert.equal(state.authorizeCalls.length, 1, "review sends nothing");
+  } finally { await context.close(); }
+});

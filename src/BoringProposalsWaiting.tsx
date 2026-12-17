@@ -1,0 +1,80 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ProposalApplyCard } from "./ProposalApplyCard";
+import { groupWaiting, isWaiting, mergeWaiting, visibleWaiting, waitingKey, type WaitingRow } from "./proposalsWaiting";
+import type { ApplyItem } from "./proposalApplyLogic";
+
+const POLL_MS = 15_000;
+
+/** Every open, promised, not-yet-authorized proposal across the Squad's lanes (A1 pending list). Each row is an A2 card. */
+export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf }: {
+  teamIds: readonly string[];
+  visibleIds: ReadonlySet<string>;
+  nameOf?: (teamId: string) => string;
+}) {
+  const [rows, setRows] = useState<WaitingRow[]>([]);
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(new Set());
+  const touched = useRef(new Set<string>());
+  const key = teamIds.join("|");
+
+  const load = useCallback(async (manual: boolean) => {
+    if (typeof fetch !== "function" || teamIds.length === 0) return;
+    if (manual) touched.current.clear();
+    const settled = await Promise.all(teamIds.map(async (teamId) => {
+      try {
+        const res = await fetch(`/__vibesquad/proposals/find?${new URLSearchParams({ teamId, pending: "1" })}`);
+        const body = await res.json();
+        if (!res.ok || !body.ok || !Array.isArray(body.items)) throw new Error(body?.error ?? `HTTP ${res.status}`);
+        return { teamId, items: (body.items as ApplyItem[]).filter(isWaiting) };
+      } catch (e) { return { teamId, error: (e as Error).message }; }
+    }));
+    const fresh = settled.flatMap((s) => s.items?.map((i) => ({ ...i, teamId: s.teamId })) ?? []);
+    const failed = new Set(settled.filter((s) => s.error).map((s) => s.teamId));
+    setErrors(Object.fromEntries(settled.filter((s) => s.error).map((s) => [s.teamId, s.error!])));
+    // A failed Squad keeps its last rows rather than flickering to zero.
+    setRows((prev) => mergeWaiting(prev, [...prev.filter((r) => failed.has(r.teamId)), ...fresh], touched.current));
+  }, [teamIds]);
+
+  useEffect(() => {
+    void load(false);
+    const h = window.setInterval(() => void load(false), POLL_MS);
+    return () => window.clearInterval(h);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key]);
+
+  const shown = useMemo(() => visibleWaiting(rows, visibleIds, dismissed), [rows, visibleIds, dismissed]);
+  const hidden = rows.filter((r) => !dismissed.has(waitingKey(r))).length - shown.length;
+  const groups = useMemo(() => groupWaiting(shown), [shown]);
+  const errorTeams = Object.keys(errors).filter((t) => visibleIds.has(t.toLowerCase()));
+  if (shown.length === 0 && hidden === 0 && errorTeams.length === 0) return null;
+  return (
+    <section className="boring-proposals-waiting" data-testid="boring-proposals-waiting" aria-label="Proposals waiting for you">
+      <div className="boring-decision-section-head">
+        <h2 className="boring-decision-section-title">Proposals waiting for you · <span data-testid="boring-proposals-waiting-count">{shown.length}</span></h2>
+        <button type="button" className="boring-decision-refresh" data-testid="boring-proposals-waiting-refresh" onClick={() => void load(true)}>Refresh proposals</button>
+      </div>
+      {hidden > 0 && (
+        <p className="boring-decision-section-meta" data-testid="boring-proposals-waiting-hidden">
+          {hidden} more in projects hidden by the filter.
+        </p>
+      )}
+      {errorTeams.map((t) => (
+        <p key={t} role="alert" className="proposal-apply-error" data-testid="boring-proposals-waiting-error">
+          Could not read proposals for {nameOf?.(t) ?? t}: {errors[t]}
+        </p>
+      ))}
+      {groups.map((g) => (
+        <div key={g.teamId} className="boring-proposals-waiting-group" data-testid={`boring-proposals-waiting-group-${g.teamId}`}>
+          <h3 className="boring-proposals-waiting-squad">{nameOf?.(g.teamId) ?? g.teamId} · <span data-testid={`boring-proposals-waiting-group-count-${g.teamId}`}>{g.rows.length}</span></h3>
+          {g.rows.map((r) => (
+            <div key={waitingKey(r)} className="boring-proposals-waiting-row" data-testid="boring-proposals-waiting-row"
+              onClickCapture={() => touched.current.add(waitingKey(r))}>
+              <ProposalApplyCard teamId={r.teamId} laneId={r.laneId} proposalId={r.proposal.id}
+                onDismiss={() => setDismissed((d) => new Set(d).add(waitingKey(r)))} />
+            </div>
+          ))}
+        </div>
+      ))}
+    </section>
+  );
+}

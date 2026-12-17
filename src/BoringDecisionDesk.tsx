@@ -11,6 +11,7 @@ import { isHubPin, isLive, liveBuddyId, pinsForSquad, quickBugsChipState } from 
 import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { cleanTitle } from "./ui";
+import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
 import {
   applyActivePreset,
   applyAllPreset,
@@ -1504,6 +1505,10 @@ export function BoringDecisionDesk({
           {store.error}
         </div>
       )}
+
+      {/* 0. @desk A4: open, promised, unauthorized proposals across every lane; follows the project tabs. */}
+      <BoringProposalsWaiting teamIds={views.map((v) => v.team.id)} visibleIds={visibleIds}
+        nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />
 
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
       <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">

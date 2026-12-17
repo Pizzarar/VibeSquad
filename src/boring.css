@@ -2754,6 +2754,7 @@ html[data-vibe="boring"] .boring-decision-desk.is-wide {
     "attention attention"
     "head head"
     "alert alert"
+    "props props"
     "feed strip"
     "off strip"
     "bar bar";
@@ -2765,6 +2766,7 @@ html[data-vibe="boring"] .is-wide > .boring-needs-you { grid-area: attention; }
 html[data-vibe="boring"] .is-wide .boring-decision-head { grid-area: head; }
 html[data-vibe="boring"] .is-wide .boring-decision-alert { grid-area: alert; }
 html[data-vibe="boring"] .is-wide .boring-decision-feed { grid-area: feed; }
+html[data-vibe="boring"] .is-wide .boring-proposals-waiting { grid-area: props; }
 html[data-vibe="boring"] .is-wide .boring-decision-offscreen { grid-area: off; }
 html[data-vibe="boring"] .is-wide .boring-decision-bar { grid-area: bar; }
 html[data-vibe="boring"] .is-wide .boring-decision-strip {
@@ -3013,3 +3015,9 @@ html[data-vibe="boring"] .boring-decision-desk > .boring-needs-you .boring-needs
 @media (max-width: 600px) {
   .proposal-apply-actions .btn { flex: 1 1 100%; min-height: 44px; }
 }
+
+/* Decide: Proposals waiting for you (@desk A4 idea-2694) */
+html[data-vibe="boring"] .boring-proposals-waiting { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+html[data-vibe="boring"] .boring-proposals-waiting-group { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+html[data-vibe="boring"] .boring-proposals-waiting-squad { margin: 0; font-size: 13px; color: var(--text-2); }
+html[data-vibe="boring"] .boring-proposals-waiting-row { min-width: 0; }
