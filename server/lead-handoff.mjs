@@ -359,6 +359,14 @@ export function readLaneLogEntries({ teamId, laneId, sinceIso, baseHome }) {
   return entries;
 }
 
+/** B7: the capped chips block for a lane (chat turns and classic re-prime). Pure read of vs records. */
+export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], lead, baseHome }) {
+  return buildContextChips({
+    laneId, work, openWorkers,
+    logEntries: readLaneLogEntries({ teamId, laneId, sinceIso: lead?.createdAt, baseHome }),
+  });
+}
+
 export function findOpenWorkersForLead(agents, oldLead, teamId, laneId) {
   if (!Array.isArray(agents) || !oldLead) return [];
   const safeTeam = safeSegment(teamId).toLowerCase();
@@ -542,9 +550,12 @@ export function buildSuccessorPrompt({
   work = [],
   alreadyRetired = false,
   provider = "",
+  chipsRoster = false,
 }) {
   const laneUpper = (laneName || laneId).toUpperCase();
-  const workerLines = openWorkers.length
+  const workerLines = chipsRoster
+    ? ["- see \"Open workers\" in the context chips below (capped; all workers are still re-pointed to you)"]
+    : openWorkers.length
     ? openWorkers.map(
         (w) => `- ${w.title || w.labels?.job || w.id} (${w.id}) [${w.status || "running"}]`,
       )
@@ -933,49 +944,48 @@ export function createLeadHandoffCoordinator(deps = {}) {
     let packetContent = "";
     let synthesized = false;
 
-    const packetExists = existsSync(packetPath);
-    let packetStale = false;
-    if (packetExists && oldLead?.createdAt) {
-      try {
-        const createdMs = Date.parse(oldLead.createdAt);
-        const mtimeMs = statSync(packetPath).mtimeMs;
-        if (!Number.isNaN(createdMs) && mtimeMs < createdMs) {
-          packetStale = true;
-        }
-      } catch {}
-    }
-
-    // Never overwrite a predecessor-written packet: synthesize only when none exists, when the existing one is older
-    // than this predecessor's own creation, or when the caller forced it (e.g. the 300k hard cap).
-    const work = activeWork(teamId, laneId, getBase());
-    const synthesizeNow = !packetExists || packetStale || forceSynthesize;
-    if (synthesizeNow) {
-      const synthReason = !packetExists ? "no packet" : packetStale ? "stale packet" : "forced synthesis";
-      const syn = synthesizeHandoffPacket({
-        lead: oldLead,
-        teamId,
-        teamName,
-        laneId,
-        laneName,
-        openWorkers,
-        rootDir,
-        baseHome: getBase(),
-        reason: synthReason,
-        work,
-      });
-      packetContent = syn.content;
-      synthesized = true;
-    } else {
-      packetContent = readFileSync(packetPath, "utf8");
-    }
-    // B7: a one-chat pilot lane re-primes from capped, deterministic records, not the prose packet. Classic lanes are untouched.
+    // B7: a one-chat pilot lane re-primes from capped, deterministic records, never the prose packet (no read, no write,
+    // so a prose failure cannot block it). Classic lanes are untouched.
     const chipsLane = usesContextChips(teamId, laneId, { teams: loadTeamsRegistry(rootDir) });
+    const work = activeWork(teamId, laneId, getBase());
     if (chipsLane) {
       synthesized = true; // chips already carry the work records; don't repeat them in the prompt
-      packetContent = buildContextChips({
-        laneId, work, openWorkers,
-        logEntries: readLaneLogEntries({ teamId, laneId, sinceIso: oldLead?.createdAt, baseHome: getBase() }),
-      });
+      packetContent = laneChipsContext({ teamId, laneId, work, openWorkers, lead: oldLead, baseHome: getBase() });
+    } else {
+      const packetExists = existsSync(packetPath);
+      let packetStale = false;
+      if (packetExists && oldLead?.createdAt) {
+        try {
+          const createdMs = Date.parse(oldLead.createdAt);
+          const mtimeMs = statSync(packetPath).mtimeMs;
+          if (!Number.isNaN(createdMs) && mtimeMs < createdMs) {
+            packetStale = true;
+          }
+        } catch {}
+      }
+
+      // Never overwrite a predecessor-written packet: synthesize only when none exists, when the existing one is older
+      // than this predecessor's own creation, or when the caller forced it (e.g. the 300k hard cap).
+      const synthesizeNow = !packetExists || packetStale || forceSynthesize;
+      if (synthesizeNow) {
+        const synthReason = !packetExists ? "no packet" : packetStale ? "stale packet" : "forced synthesis";
+        const syn = synthesizeHandoffPacket({
+          lead: oldLead,
+          teamId,
+          teamName,
+          laneId,
+          laneName,
+          openWorkers,
+          rootDir,
+          baseHome: getBase(),
+          reason: synthReason,
+          work,
+        });
+        packetContent = syn.content;
+        synthesized = true;
+      } else {
+        packetContent = readFileSync(packetPath, "utf8");
+      }
     }
 
     const summary = readBrainstormSummary(laneId, rootDir);
@@ -1028,7 +1038,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
       summaryPath: summary.path,
       summaryContent: summary.content,
       latestPlan,
-      openWorkers,
+      openWorkers: chipsLane ? [] : openWorkers, // pilot: the roster comes from the capped chips only
+      chipsRoster: chipsLane,
       steer,
       work: synthesized ? [] : work,
       alreadyRetired: retireNow,
@@ -1099,7 +1110,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       // An adopted agent gets no new initial prompt. Keep a durable copy even
       // if the transport drops the notification without rejecting the send.
       const checklist = inheritedQuestions.join("\n");
-      if (!packetContent.includes(checklist)) {
+      if (!chipsLane && !packetContent.includes(checklist)) {
         try { appendFileSync(packetPath, "\n" + checklist, "utf8"); }
         catch (e) { console.warn(`[vibesquad] lead-handoff: could not save checklist: ${e.message}`); }
       }

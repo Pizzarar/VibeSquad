@@ -1467,3 +1467,21 @@ test("B7: classic lanes keep the prose handoff packet; chips are not used for th
   assert.match(prompt, /PROSE PACKET BODY/);
   assert.doesNotMatch(prompt, /Context chips/);
 });
+
+test("B7 M3: chipsRoster prompt omits the uncapped worker roster; classic keeps it", async () => {
+  const { buildSuccessorPrompt } = await import("../server/lead-handoff.mjs");
+  const openWorkers = Array.from({ length: 30 }, (_, i) => ({ id: `wk${i}`, title: "x".repeat(400), status: "running" }));
+  const base = { laneId: "pilot", packetPath: "/p.md", packetContent: "CHIPS", summaryPath: "/s.md", summaryContent: "s" };
+  const pilot = buildSuccessorPrompt({ ...base, openWorkers: [], chipsRoster: true });
+  assert.doesNotMatch(pilot, /wk\d/);
+  assert.match(pilot, /context chips/);
+  assert.match(buildSuccessorPrompt({ ...base, openWorkers }), /wk29/);
+});
+
+test("B7 L1/M1: laneChipsContext reads records only and is capped", async () => {
+  const { laneChipsContext } = await import("../server/lead-handoff.mjs");
+  const openWorkers = Array.from({ length: 30 }, (_, i) => ({ id: `wk${i}`, title: "x".repeat(400), status: "running" }));
+  const out = laneChipsContext({ teamId: "t", laneId: "pilot", openWorkers, baseHome: "/nonexistent-b7" });
+  assert.ok((out.match(/^- worker /gm) ?? []).length <= 12);
+  assert.ok(out.length <= 6000);
+});
