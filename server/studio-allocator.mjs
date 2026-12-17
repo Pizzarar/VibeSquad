@@ -1,4 +1,5 @@
-import { studioSpendCapReached as overBudget, SPEND_DIMENSIONS as dimensions } from "./credit-guard.mjs";
+import { studioSpendCapReached as overBudget, studioMaxTier, studioTierExceeded, SPEND_DIMENSIONS as dimensions } from "./credit-guard.mjs";
+import { TIERS } from "./provider-registry.mjs";
 import { randomUUID } from "node:crypto";
 import { directionOf } from "./teams-file.mjs";
 import { findBugLane, findLaneInRegistry, isHubLane } from "./identity.mjs";
@@ -26,7 +27,7 @@ const validDeadline = x => typeof x === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d(
 export function validateWorkLimits({ spendingLimit, deadlineAt }) {
   if (deadlineAt != null && !validDeadline(deadlineAt)) fail("invalid deadlineAt");
   if (spendingLimit != null && (!record(spendingLimit) || Object.entries(spendingLimit)
-    .some(([k, v]) => !Object.values(dimensions).includes(k) || !amount(v)))) fail("invalid spendingLimit");
+    .some(([k, v]) => k === "maxTier" ? !TIERS.includes(v) : !Object.values(dimensions).includes(k) || !amount(v)))) fail("invalid spendingLimit");
 }
 
 function validateConfig(config) {
@@ -111,17 +112,21 @@ function fits(active, w, config) {
     peers.filter(a => same(a.project, w.project)).length < config.maxDeliverPerProject);
 }
 
+function refuseSpendCap() {
+  throw Object.assign(new Error("studio spend cap"), { code: "SPEND_CAP", status: 409 });
+}
+
 export function checkActiveCapacity(state, w, opts, cfg) {
   const config = limits(state);
   const active = Object.values(state.work).filter(a => a.state === "active");
   if (!fits(active, w, config)) fail("studio capacity exhausted", 409);
-  if (overBudget(state, config, w.project, w)) fail("studio spend cap", 409);
+  if (overBudget(state, config, w.project, w)) refuseSpendCap();
   const policy = projectPolicy(cfg, w.project);
   if (policy.paused) fail("project cannot wake", 409);
   if (policy.autonomy || opts.manageSlots || state.slots || opts.authorizePromiseFn) {
     const auth = authorization(w, opts, cfg);
     const code = auth.code ?? autonomyRefusal(policy, w, auth);
-    if (overBudget(state, config, w.project, w, auth.promise)) fail("studio spend cap", 409);
+    if (overBudget(state, config, w.project, w, auth.promise)) refuseSpendCap();
     if (code) throw Object.assign(new Error(code), { code, status: 409 });
   }
 }
@@ -383,18 +388,35 @@ function isWorkDispatch({ profile, targetRole, role }) {
 
 const validPromiseRef = ref => typeof ref === "string" && /^proposal:[\w.-]+$/.test(ref);
 
+// Work authorization never confers owner, Release Desk or mainline authority.
+// Leave these operations to their existing authenticated entry points. A generic
+// merge without a known feature target cannot establish that it is safe.
+function requiresSeparateAuthority({ action, kind, targetBranch }) {
+  return [action, kind].some(value => {
+    const op = String(value ?? "").trim().toLowerCase().replace(/[-_ ]+/g, "");
+    if (op === "merge") {
+      const branch = String(targetBranch ?? "").replace(/^refs\/heads\//, "");
+      return !/^[\w-][\w.-]*(\/[\w-][\w.-]*)*$/.test(branch) || /^refs\/|(?:^|\/)(?:HEAD|master|main)$/i.test(branch);
+    }
+    return ["hold", "unhold", "release", "publish", "mastermerge", "mergemaster", "mainmerge", "mergemain", "delete"].includes(op);
+  });
+}
+
 export function checkStudioSpawnGate(opts = {}) {
   const { lane, role } = opts;
   try {
+    if (requiresSeparateAuthority(opts)) return refuse("AUTHORITY_REQUIRED");
     const readOnly = role !== "kick" && !isWorkDispatch(opts);
     const requiresPromise = studioHubCaller(opts) && !readOnly;
     if (requiresPromise && !validPromiseRef(opts.promiseRef))
       return refuse("INERT_THINKING_SPACE");
-    if (!requiresPromise && ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
+    // Handoffs and restart wakes carry the lane work ID for continuity.
+    if (readOnly && !opts.action && !opts.promiseRef &&
+        ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
     const cfg = teams(opts);
-    const policy = projectPolicy(cfg, opts.team || opts.callerTeam);
+    const team = opts.team || opts.callerTeam;
+    const policy = projectPolicy(cfg, team);
     if (policy.paused) return refuse("PROJECT_PAUSED");
-    const team = policy.autonomy ? opts.team || opts.callerTeam : opts.team;
     // Legacy lanes kick by lane alone. With direction set, bind a TASKS or
     // inbox item to its own work rather than a sibling's eligible slot.
     const kickItem = role === "kick" && policy.autonomy ? opts.kickItem : null;
@@ -412,7 +434,13 @@ export function checkStudioSpawnGate(opts = {}) {
       if (!record(target) || (target.spend !== undefined && (!record(target.spend) ||
           !Object.values(target.spend).every(amount)))) return refuse("STUDIO_STATE_INVALID");
     }
+    for (const project of Object.values(state.projects)) validateWorkLimits({ spendingLimit: project.spendingLimit });
     const config = limits(state);
+    const grant = (w, promise) => {
+      const maxTier = studioMaxTier(state, config, team, w, promise);
+      if (studioTierExceeded(maxTier, opts)) return refuse("TIER_CAP");
+      return { ...allow, ...(w && { workId: w.workId }), ...(maxTier && { maxTier }) };
+    };
     if (overBudget(state, config, team)) return refuse("SPEND_CAP");
     if (team && /^[\w-]+$/.test(team)) {
       const p = projectInfo(team, state, cfg);
@@ -438,6 +466,8 @@ export function checkStudioSpawnGate(opts = {}) {
       // of unregistered work. TASKS and inbox items can identify work,
       // but cannot grant maintenance status unavailable to the spawn.
       const proposal = !blocked && promiseRef && (requiresPromise || governed);
+      if (blocked && overBudget(state, config, team, blocked)) return refuse("SPEND_CAP");
+      let authorizedPromise;
       let capacityKind = requestedKind ?? "deliver";
       if (governed || proposal) {
         if (proposal && !validPromiseRef(promiseRef)) return refuse("PROMISE_NOT_AUTHORIZED");
@@ -447,23 +477,27 @@ export function checkStudioSpawnGate(opts = {}) {
         if (overBudget(state, config, team, blocked, auth.promise)) return refuse("SPEND_CAP");
         const code = autonomyRefusal(policy, work, auth);
         if (code) return refuse(code);
+        authorizedPromise = auth.promise;
         capacityKind = auth.kind ?? work.kind ?? capacityKind;
       } else if (blocked?.promiseRef && (state.slots || workId || promiseRef)) {
-        const { code } = authorization(blocked, opts, cfg);
-        if (code) return refuse(code);
+        const auth = authorization(blocked, opts, cfg);
+        if (auth.code) return refuse(auth.code);
+        if (overBudget(state, config, team, blocked, auth.promise)) return refuse("SPEND_CAP");
+        authorizedPromise = auth.promise;
       }
       if (state.slots || workId || (promiseRef && !proposal) ||
           (blocked && !(role === "kick" && blocked.state === "queued")) ||
           !fits(active, { project: team, kind: capacityKind }, config)) return refuse("NO_STUDIO_SLOT");
-      return allow;
+      return grant(undefined, authorizedPromise);
     }
     let code;
     for (const w of candidates) {
       if (w.state !== "active" || !fits(active.filter(a => a !== w), w, config)) return refuse("NO_STUDIO_SLOT");
       const job = state.pending[w.project.toLowerCase()];
       if (job?.release && (job.effects ?? [job]).some(e => !e.workId || e.workId === w.workId)) return refuse("RELEASE_PENDING");
-      ({ code } = eligible(state, w, cfg, config, opts, { readOnly }));
-      if (!code) return { ...allow, workId: w.workId };
+      const decision = eligible(state, w, cfg, config, opts, { readOnly });
+      if (!decision.code) return grant(w, decision.promise);
+      code = decision.code;
     }
     return refuse(code);
   } catch {
