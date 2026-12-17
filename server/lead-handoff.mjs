@@ -1,5 +1,6 @@
 import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams, wakeState } from "./studio-scheduler.mjs";
 import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-coord.mjs";
+import { buildContextChips, usesContextChips } from "./context-chips.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -966,6 +967,15 @@ export function createLeadHandoffCoordinator(deps = {}) {
       synthesized = true;
     } else {
       packetContent = readFileSync(packetPath, "utf8");
+    }
+    // B7: a one-chat pilot lane re-primes from capped, deterministic records, not the prose packet. Classic lanes are untouched.
+    const chipsLane = usesContextChips(teamId, laneId, { teams: loadTeamsRegistry(rootDir) });
+    if (chipsLane) {
+      synthesized = true; // chips already carry the work records; don't repeat them in the prompt
+      packetContent = buildContextChips({
+        laneId, work, openWorkers,
+        logEntries: readLaneLogEntries({ teamId, laneId, sinceIso: oldLead?.createdAt, baseHome: getBase() }),
+      });
     }
 
     const summary = readBrainstormSummary(laneId, rootDir);

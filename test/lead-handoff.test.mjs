@@ -1456,3 +1456,14 @@ test("F4b: a failed retirement leaves the predecessor responsible until a succes
   assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, true);
   assert.equal((await collect())[0].askerId, successorId);
 });
+
+test("B7: classic lanes keep the prose handoff packet; chips are not used for them", async () => {
+  const { usesContextChips } = await import("../server/context-chips.mjs");
+  const cfg = { teams: [{ id: "t", lanes: [{ id: "classic-lane" }, { id: "pilot", controller: "one-chat" }] }] };
+  assert.equal(usesContextChips("t", "classic-lane", cfg), false);
+  assert.equal(usesContextChips("t", "pilot", cfg), true);
+  const { buildSuccessorPrompt } = await import("../server/lead-handoff.mjs");
+  const prompt = buildSuccessorPrompt({ laneId: "classic-lane", packetPath: "/p.md", packetContent: "PROSE PACKET BODY", summaryPath: "/s.md", summaryContent: "s" });
+  assert.match(prompt, /PROSE PACKET BODY/);
+  assert.doesNotMatch(prompt, /Context chips/);
+});
