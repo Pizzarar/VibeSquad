@@ -55,6 +55,7 @@ function deepFreeze(o) {
  *   bestRoles  [{ role, stakes, thinking }]: what the ladder does with it today. role = a role key or "*"; stakes = a ladder
  *              tier / stakes name (top, mid, cheap, mechanical, tierA-security, ...); thinking = effort or null.
  *              Rows with no entries run only on an explicit pick. A routeId selects an advertised effort variant of the catalog id.
+ *   trialRoles  optional fits for a shadow trial, never automatic rungs or review capacity.
  *   retireDate ISO date (YYYY-MM-DD) the model is announced to go away, or null.
  *   status     "active" (the ladder may route to it), "trial" (spawns only on an explicit pick or a bake-off, never the
  *              ladder: bestRoles must be empty), "off" (never routed; retired or switched off), "watch" (a model we track but don't subscribe to: no spawns ever, no ladder slot; needs family + source, pool/priceRef optional).
@@ -93,9 +94,12 @@ const xaiRow = (model, status) => ({
   retireDate: null, bestRoles: [], listed: true, privacyUnverified: true, zdr: false,
   source: "OpenCode models, https://docs.grok.com/developers/models/" + model,
 });
+// Trial fits describe the shadow Review chain only. Promotion to bestRoles
+// requires verified privacy. Tier A needs a separate decision after E1-E8.
 const grokSubRow = (model, status, details) => ({
   id: GROK_SUB_PREFIX + model, routeId: model, family: "grok", status, pool: GROK_SUB_POOL, priceRef: "plan",
   retireDate: null, bestRoles: [], listed: true, privacyUnverified: true, zdr: false,
+  trialRoles: roles(["review", "mid", "medium"], ["review", "normal", "medium"]),
   source: "Grok Build ACP session/new, Cursor login is_zdr=false (2026-12-17, rn-79d73287881c)", ...details,
 });
 const GO_PRIVATE = { training: false, zdr: true };
@@ -278,6 +282,7 @@ export const MODEL_FAMILIES = deepFreeze({
     routes: [OPENCODE_XAI_POOL, GROK_SUB_POOL],
     lines: ["4.20", "4.3", "4.5", "4.6", "4.7"],
     weakest: "4.20",
+    strongest: "4.7",
     reviewLines: [], // No same-family grants. Review requires an active row.
   },
   // Shared quota routes can serve several independent Review families.
@@ -825,6 +830,11 @@ export const ROLE_TIERS = Object.freeze({
 
 export const ROLE_KEYS = Object.freeze(Object.keys(ROLE_TIERS));
 
+function trialReviewPool(row) {
+  return row.pool === GROK_SUB_POOL && row.status === "trial" && !isRegionGated(row)
+    && row.trialRoles?.some(fit => fit.role === "review" && fit.stakes === "normal");
+}
+
 function routingTables(rows, custom = false) {
   const now = Date.now();
   const ladder = {};
@@ -864,7 +874,10 @@ function routingTables(rows, custom = false) {
         row, cost: spillCost(row, now), wildcard: fit.role === "*" || fit.stakes === "normal",
         late: row.lateFor?.includes(tier ?? role), preferred: row.preferredFor?.includes(tier ?? role),
       }));
-    return [...new Set(picks.sort((a, b) => compareRoleRank(a, b, role, false)).map(c => c.row.pool))];
+    const order = picks.sort((a, b) => compareRoleRank(a, b, role, false)).map(c => c.row.pool);
+    // Show shadow reviewers last, without creating an automatic rung or counting capacity.
+    if (role === "review" && !custom) order.push(...rows.filter(trialReviewPool).map(row => row.pool));
+    return [...new Set(order)];
   }
   return deepFreeze({ ladder, stakes, roles: Object.fromEntries(ROLE_KEYS.map(role => [role, chain(role)])), tiers: { cheap: chain(null, "cheap") } });
 }
@@ -982,9 +995,23 @@ export function rungFit(row, tier, role, requestedTier = tier) {
   return matches.find(b => b.role === role) ?? matches[0];
 }
 
+// Independent review still observes the weakest line when a family grants
+// no same-family review. Families without lines (Kimi, GLM) have no floor.
+function topReviewAllowed(pool, model) {
+  const family = familyOfProviderModel(pool, model);
+  const { lines, reviewLines, weakest, tierAArms } = familyLines(family);
+  if (!lines.length) return true;
+  const line = modelLineOf(family, model);
+  return line !== weakest && (!reviewLines.length || reviewLines.includes(line) || tierAArms.includes(line));
+}
+
 // Stored orders may include retired pools. Keep custom providers and unknown user models,
 // but never let a registered model cross a role boundary or enter via an inactive row.
 export function automaticRung(pool, tier, role, model, requestedTier = tier, row = routingRow(pool, model)) {
+  // A stored ladder must not turn an unlisted CLI id into an automatic
+  // subscription route while all of the catalog rows are still trials.
+  if (pool === GROK_SUB_POOL && (!row || !Object.hasOwn(PROVIDERS.grok.roleModes, role))) return false;
+  if (role === "review" && (tier === "top" || requestedTier === "top") && !topReviewAllowed(pool, model)) return false;
   if (ROUTE_POOLS[pool]?.direct && (role === "lead" || role === "brainstorm")) return false;
   if (row) return !isRegionGated(row) && row.status === "active" && row.pool === pool && !!rungFit(row, tier, role, requestedTier);
   return Boolean(model) || (!PROVIDERS[pool] && !ROUTE_POOLS[pool]);
@@ -995,6 +1022,12 @@ export function automaticRung(pool, tier, role, model, requestedTier = tier, row
 export function sharedPoolAllows(pool, tier, role, model, ladder = DEFAULT_TIER_LADDER) {
   if (isRegionGated(model)) return false;
   if (!tier && role === "worker") return true;
+  if (pool === GROK_SUB_POOL) {
+    if (!Object.hasOwn(PROVIDERS.grok.roleModes, role) || !grokBuildModelId(model)) return false;
+    // Shadow picks are normal-stakes only. A pin cannot grant a Tier A rung.
+    if (tier === "top") return automaticRung(pool, tier, role, model);
+    if (role === "review" && tier !== "mid") return false;
+  }
   const levels = ladder[pool];
   const shared = Object.values(DEFAULT_TIER_LADDER[pool] ?? levels ?? {}).some(r =>
     (ROUTE_POOLS[pool] && r.alternatives) || r.customRows);
@@ -1551,6 +1584,8 @@ export const PRE_1216_ROLE_CHAINS = deepFreeze({
   review: [ANTIGRAVITY_PROVIDER_ID, "claude", "codex", OPENCODE_GO_POOL],
 });
 
+export const PRE_GROK_REVIEW_CHAIN = Object.freeze([ANTIGRAVITY_PROVIDER_ID, "claude", OPENCODE_GO_POOL, "codex"]);
+
 // v1 mode source groups, in historical provider order. A group can include a saved-only alias
 // before its shipped counterpart. Cross-role groups (such as UX and Art Director) copy the mode.
 export const LEGACY_ROLE_MODE_NAMES = deepFreeze({
@@ -1952,6 +1987,13 @@ export function validateModelRegistry({
     if (isRegionGated(r) && (r.status === "active" || r.status === "trial" || r.bestRoles?.length)) {
       bad.push(`${at}: region-gated row cannot be active, trial, or have a ladder slot (bestRoles)`);
     }
+    if (r.pool === GROK_SUB_POOL && Array.isArray(r.bestRoles)) {
+      for (const fit of r.bestRoles) {
+        if (!Object.hasOwn(PROVIDERS.grok.roleModes, fit?.role)) bad.push(at + ": unsupported Grok Build role");
+        if (["top", "tierA-security", "tierA-invariant"].includes(fit?.stakes)
+            && modelLineOf("grok", id) !== MODEL_FAMILIES.grok.strongest) bad.push(at + ": only the strongest Grok Build line can review at Tier A");
+      }
+    }
     if (r.status === "watch") { // owner 12-12 2:48 PM ET: a model we track but don't subscribe to; never spawned, never routed
       if (!r.family) bad.push(`${at}: watch row needs a family`);
       if (r.bestRoles?.length) bad.push(`${at}: watch row has a ladder slot (bestRoles)`);
@@ -1986,6 +2028,7 @@ export function validateModelRegistry({
     }
   }
   for (const [role, pools] of Object.entries(chains)) for (const pool of pools) {
+    if (role === "review" && !ladder[pool] && rows.some(row => row.pool === pool && trialReviewPool(row))) continue;
     if (!slots.get(pool)?.some(b => fits(b, role))) bad.push(role + ": no active role slot for " + pool);
   }
   for (const [tier, pools] of Object.entries(tiers)) for (const pool of pools) {

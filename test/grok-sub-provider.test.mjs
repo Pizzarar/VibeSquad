@@ -47,7 +47,11 @@ test('Grok Build is an isolated plan account with no automatic role', () => {
   assert.equal(budgetPool('', 'xai/grok-4.7'), 'opencode-xai');
   assert.equal(familyOfProviderModel('grok', 'grok-sub/grok-4.7'), 'grok');
   assert.equal(familyOfProviderModel('grok', 'grok-sub/claude-opus-5-5'), '');
-  assert.ok(!Object.values(ROLE_PROVIDER_CHAINS).flat().some(id => [p.id, GROK_SUB_POOL].includes(id)));
+  for (const [role, chain] of Object.entries(ROLE_PROVIDER_CHAINS)) {
+    assert.equal(chain.includes(GROK_SUB_POOL), role === 'review');
+    assert.ok(!chain.includes(p.id));
+    assert.equal(Object.hasOwn(ROLE_TABLE[role].modes, GROK_SUB_POOL), Object.hasOwn(p.roleModes, role));
+  }
   assert.ok(Object.values(ROLE_TABLE).every(role => !Object.hasOwn(role.modes, p.id)));
   assert.equal(matchProviderProcess({ name: 'grok', cmd: 'grok login' }), null);
   assert.equal(matchProviderProcess({ name: 'grok', cmd: 'grok agent stdio' }), 'grok');

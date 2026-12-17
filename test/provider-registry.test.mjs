@@ -143,7 +143,7 @@ test("a GPT-written branch has writer family codex (census 2b)", () => {
 test("registry tables feed the catalog, chains and cap kin unchanged", () => {
   assert.deepEqual(REVIEW_FAMILIES, Object.keys(MODEL_FAMILIES));
   assert.deepEqual(PROBE_COMMANDS, { claude: "claude", codex: "codex-acp", "antigravity-cli": "agy", opencode: "opencode", grok: "grok" });
-  assert.deepEqual(ROLE_PROVIDER_CHAINS.review, ["antigravity-cli", "claude", OPENCODE_GO_POOL, "codex"]);
+  assert.deepEqual(ROLE_PROVIDER_CHAINS.review, ["antigravity-cli", "claude", OPENCODE_GO_POOL, "codex", "grok-sub"]);
   assert.deepEqual(capKin("opencode"), ["opencode", "deepseek"]);
   assert.deepEqual(capKin("deepseek"), ["deepseek", "opencode"]);
   assert.equal(capAliasRoute("deepseek/deepseek-v4-pro"), "opencode");

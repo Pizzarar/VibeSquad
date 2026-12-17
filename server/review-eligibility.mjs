@@ -1,6 +1,6 @@
 // Independent automatic Review routes only. Cross-line/self review is a
 // recovery path for work already written, never capacity for a new writer.
-import { canonicalFamily, familyOfProviderModel, familyLines, HOSTED_POOLS, modelLineOf, REVIEW_FAMILY_IDS, reviewModelRequiresTierA } from "./provider-registry.mjs";
+import { canonicalFamily, familyOfProviderModel, HOSTED_POOLS, REVIEW_FAMILY_IDS, reviewModelRequiresTierA } from "./provider-registry.mjs";
 import { roleRungs } from "./headroom-spill.mjs";
 import { loadRoles } from "./profiles-v2.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
@@ -37,14 +37,8 @@ function candidates(role, stakes, state, writers = []) {
     if (poolQuota(pool, usage, { stakes, role, now, cappedProviders: caps, ignoreDiskCaps: true, routingModes }).overQuota) continue;
     for (const { model } of choices) {
       const family = familyOfProviderModel(pool, model);
-      if (review) {
-        if (!REVIEW_FAMILY_IDS.includes(family) || reviewModelRequiresTierA(model, stakes)) continue;
-        if (tier === "top") {
-          const { reviewLines, weakest, tierAArms } = familyLines(family);
-          const line = modelLineOf(family, model);
-          if (reviewLines.length && (line === weakest || !(reviewLines.includes(line) || tierAArms.includes(line)))) continue;
-        }
-      }
+      // roleRungs applies the top-tier line floor here and in the spawn walk.
+      if (review && (!REVIEW_FAMILY_IDS.includes(family) || reviewModelRequiresTierA(model, stakes))) continue;
       results.push({ family, pool, model });
     }
   }
