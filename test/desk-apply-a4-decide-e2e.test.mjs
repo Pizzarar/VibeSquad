@@ -162,9 +162,11 @@ test("A4 non-hub lane: Undo within 8s sends nothing, then Apply authorizes the e
     assert.deepEqual({ ...state.authorizeCalls[0] }, { lane: "main-game", team: "efi", proposalId: "prop-aaaa0001", revision: 2 });
     // The authorized row stays visible until a manual refresh, but no longer counts as waiting.
     const c = await count(page);
-    assert.equal(c.rows, 3); assert.equal(c.header, 2);
+    assert.equal(c.rows, 2); assert.equal(c.header, 2);
+    assert.equal(await page.getByTestId("boring-proposals-authorized-row").count(), 1);
     await page.getByTestId("boring-proposals-waiting-refresh").click();
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 2);
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-authorized-row"]').length === 0);
     const after = await count(page);
     assert.equal(after.header, 2);
   } finally { await context.close(); }
@@ -233,7 +235,7 @@ test("A4 fix2: summary and pills never say all clear while proposals wait", { ti
     assert.equal(await pillCount(page, "efi") + await pillCount(page, "site"), c.header, "pills sum to header");
     await page.getByTestId("boring-decision-pill-efi").click();  // hide efi: summary follows the tab
     await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
-    assert.equal(await summary.textContent(), "No open decisions · 1 proposal waiting");
+    assert.equal(await summary.textContent(), "No open decisions · 1 proposal waiting · 2 waiting in projects hidden by the filter");
     assert.equal(await pillCount(page, "efi"), 2, "hidden project pill still shows its work");
     await page.screenshot({ path: path.join(SHOTS, "fix2-summary-601x844.png") });
     state.proposals.efi = []; state.proposals.site = [];
@@ -258,11 +260,44 @@ test("A4 fix3: authorized card drops from header, group and pill counts at once;
     await card.getByTestId("proposal-apply-state").filter({ hasText: "Authorized r2" }).waitFor({ timeout: 20_000 });
     await page.waitForFunction(() => document.querySelector('[data-testid="boring-proposals-waiting-count"]')?.textContent === "2");
     c = await count(page);
-    assert.equal(c.rows, 3, "card stays visible showing Authorized ✓");
-    assert.equal(c.header, 2);
+    assert.equal(c.rows, 2, "waiting heading holds only waiting cards");
+    assert.equal(c.header, c.rows, "header equals waiting rows");
+    const done = page.getByTestId("boring-proposals-authorized-row");
+    assert.equal(await done.count(), 1, "authorized card stays visible in its own group");
+    assert.equal(await page.getByTestId("boring-proposals-authorized-count").textContent(), "1");
+    assert.match(await page.getByTestId("boring-proposals-authorized-heading").textContent(), /^Just authorized/);
+    assert.ok(await done.locator('[data-proposal-id="prop-aaaa0001"]').isVisible());
+    assert.equal(await page.locator('[data-testid="boring-proposals-waiting-row"] [data-proposal-id="prop-aaaa0001"]').count(), 0, "not under waiting");
     assert.deepEqual(c.groups.slice().sort(), [1, 1]);
     assert.equal(await pillCount(page, "efi"), 1);
     assert.equal(await page.getByTestId("boring-decision-summary").textContent(), "No open decisions · 2 proposals waiting");
     await page.screenshot({ path: path.join(SHOTS, "fix3-authorized-1440x900.png") });
   } finally { await context.close(); }
+});
+
+test("A4 R3 M1: filters hiding every pending proposal never show all clear; one tap reveals them", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const [name, vp, light] of [["1440-dark", { width: 1440, height: 900 }, false], ["1280-light", { width: 1280, height: 720 }, true], ["601-dark", { width: 601, height: 844 }, false]]) {
+    reset(); state.asleepSite = true; state.proposals.efi = [];
+    const { context, page } = await open(vp);
+    try {
+      if (light) await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      const summary = page.getByTestId("boring-decision-summary");
+      await page.getByTestId("boring-decision-pill-site").waitFor();
+      await page.waitForFunction(() => /waiting in projects hidden/.test(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""));
+      let text = await summary.textContent();
+      assert.doesNotMatch(text, /All clear/, `${name}: no all-clear while hidden work exists`);
+      assert.equal(text, "No open decisions · 1 waiting in projects hidden by the filter");
+      await page.screenshot({ path: path.join(SHOTS, `r3-m1-hidden-${name}.png`) });
+      await page.getByTestId("boring-proposals-waiting-show-hidden").click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
+      assert.equal(await summary.textContent(), "No open decisions · 1 proposal waiting");
+      // Hide every project again (none selected) and use the summary's own control.
+      await page.getByTestId("boring-decision-pill-site").click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 0);
+      assert.doesNotMatch(await summary.textContent(), /All clear/);
+      await page.getByTestId("boring-decision-summary-show-hidden").click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
+    } finally { await context.close(); }
+  }
 });

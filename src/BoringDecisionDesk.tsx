@@ -993,11 +993,15 @@ export function BoringDecisionDesk({
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
   const proposalCounts = useProposalCounts();
   const waitingProposals = [...visibleIds].reduce((n, id) => n + (proposalCounts[id] ?? 0), 0);
+  const totalProposals = Object.values(proposalCounts).reduce((n, c) => n + c, 0);
+  const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
   const summaryText = (() => {
     const base = visibleItems.length === 0 && store.items.length > 0 ? "0 open in selected projects" : decisionSummary(visibleItems);
-    if (waitingProposals === 0) return base;
-    const tail = `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting`;
-    return visibleItems.length === 0 ? `No open decisions · ${tail}` : `${base} · ${tail}`;
+    if (totalProposals === 0) return base;  // all-clear only when no proposal is pending anywhere, filter or not
+    const hiddenTail = hiddenProposals > 0 ? ` · ${hiddenProposals} waiting in projects hidden by the filter` : "";
+    const tail = waitingProposals > 0 ? `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting` : "";
+    const lead = visibleItems.length === 0 ? "No open decisions" : base;
+    return `${lead}${tail ? ` · ${tail}` : ""}${hiddenTail}`;
   })();
   const visibleViews = useMemo(() => views.filter((v) => visibleIds.has(v.team.id.toLowerCase())), [views, visibleIds]);
 
@@ -1419,6 +1423,11 @@ export function BoringDecisionDesk({
           <span data-testid="boring-decision-summary">
             {summaryText}
           </span>
+          {hiddenProposals > 0 && (
+            <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-summary-show-hidden" onClick={() => updateOverrides(applyAllPreset(pills.all))}>
+              show
+            </button>
+          )}
           {offscreenCount > 0 && (
             <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-offscreen-link" onClick={jumpToOffscreen}>
               jump to off-screen
@@ -1518,6 +1527,7 @@ export function BoringDecisionDesk({
 
       {/* 0. @desk A4: open, promised, unauthorized proposals across every lane; follows the project tabs. */}
       <BoringProposalsWaiting teamIds={views.map((v) => v.team.id)} visibleIds={visibleIds}
+        onShowHidden={() => updateOverrides(applyAllPreset(pills.all))}
         nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />
 
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
