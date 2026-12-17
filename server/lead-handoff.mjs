@@ -1005,7 +1005,6 @@ export function createLeadHandoffCoordinator(deps = {}) {
       role: "lead",
       ord: String(nextOrd),
       profile: profileName,
-      ...(work.length ? { "vs.warm": "keep" } : {}),
       ...(work.length === 1 ? { "vs.work-id": work[0].workId, "vs.verification-sha": work[0].verificationSha ?? "" } : {}),
       "vs.handoff-from": oldLead.id,
       "vs.handoff-trigger": trigger,

@@ -21,7 +21,6 @@ import { addInboxCardsAsync, readInboxCards } from "../server/inbox.mjs";
 import { getEvidence, registerEvidence } from "../server/evidence.mjs";
 import { getJudgingSession, pinJudgingSession, registerVersion } from "../server/playable-versions.mjs";
 import { createRestartRequestLoop, requestPath } from "../server/restart-request.mjs";
-import { planUnattendedLeadReconstruction } from "../server/restart-coord.mjs";
 
 const minute = 60_000;
 const lane = "art";
@@ -252,7 +251,8 @@ async function handoff(f, lead, id, ordinal) {
   });
   assert.equal(successor.labels["vs.work-id"], id, JSON.stringify(successor.labels));
   assert.equal(successor.labels["vs.verification-sha"], tip);
-  assert.equal(successor.labels["vs.warm"], "keep");
+  assert.equal(successor.labels["vs.warm"], undefined);
+  assert.equal(successor.labels["vs.idle-min"], undefined);
   for (const text of [prompt, await readFile(packetPath, "utf8")]) {
     for (const ref of [id, before.promiseRef, before.nextAction, tip, before.checkpoints.at(-1).id]) {
       assert.ok(text.includes(ref), `handoff omitted ${ref}`);
@@ -271,14 +271,14 @@ async function handoff(f, lead, id, ordinal) {
   return { ...successor, status: "idle" };
 }
 
-async function restart(f, lead, id, sequence, { slotPressure = false, mismatch = false } = {}) {
+async function restart(f, lead, id, sequence, { idleMs = 60 * minute, mismatch = false } = {}) {
   const { opts, work, summary, teams } = f;
   const now = opts.now();
   const at = iso(now);
   const before = work(id);
   assert.equal(before.state, "active");
   const stamp = { commit: mismatch ? "deadbeef" : tip };
-  const lastProgressAt = iso(now - 60 * minute);
+  const lastProgressAt = iso(now - idleMs);
   const current = { id: `rr-soak-${sequence}`, tip, team: "b", lane, state: "firing",
     workId: id, firedAt: at, createdAt: at, requestedBy: lead.id };
   await writeFile(requestPath(opts.homeDir), JSON.stringify({ current }));
@@ -287,7 +287,7 @@ async function restart(f, lead, id, sequence, { slotPressure = false, mismatch =
 
   const commands = [], labels = [];
   const loop = createRestartRequestLoop({
-    home: opts.homeDir, now: opts.now, slotPressure, warmSessionMinIdleMs: 60 * minute,
+    home: opts.homeDir, rootDir: opts.rootDir, now: opts.now, warmSessionMinIdleMs: 60 * minute,
     teams: () => teams, listAgents: async () => [{ ...lead, lastProgressAt }], stampOf: () => stamp,
     runVs: async args => { commands.push(args); return { ok: true }; },
     updateLeadLabels: async (target, patch) => labels.push([target, patch]),
@@ -305,25 +305,19 @@ async function restart(f, lead, id, sequence, { slotPressure = false, mismatch =
     return;
   }
 
-  const warm = slotPressure ? "60" : "keep";
+  // Deliver is full with authorized work waiting at both restarts.
+  const warm = idleMs >= 60 * minute ? "60" : "keep";
   assert.equal(result.state, "done");
   assert.equal(persisted.result.ok, true);
   await loop.tick();
-  assert.deepEqual(labels, [[lead.id, { "vs.work-id": id, "vs.warm": warm }]]);
+  assert.deepEqual(labels, [[lead.id, { "vs.work-id": id, "vs.warm": warm, "vs.idle-min": String(Math.floor(idleMs / minute)) }]]);
   const sends = commands.filter(args => args[0] === "send");
   assert.equal(sends.length, 1);
   assert.equal(sends[0][1], lead.id);
   assert.match(sends[0][2], /restart-done/);
-  assert.equal(sends[0][2].includes(before.checkpoints.at(-1).id), slotPressure);
+  assert.equal(sends[0][2].includes(before.checkpoints.at(-1).id), warm === "60");
   assert.equal(commands.filter(args => args[0] === "log" && args[2].includes("restart-done")).length, 1);
 
-  const plan = offset => planUnattendedLeadReconstruction(before, {
-    now: now + offset, slotPressure: true, verifiedTip: tip, warmSessionMinIdleMs: 60 * minute,
-    liveSession: { live: true, workId: id, lastActiveAt: lastProgressAt, verificationSha: tip },
-  });
-  assert.equal(plan(-1).labels["vs.warm"], "keep");
-  assert.equal(plan(0).labels["vs.warm"], "60");
-  assert.deepEqual(plan(0).checkpoint, before.checkpoints.at(-1));
   summary.restartsReconciled++;
   summary.telemetry.E17 += labels.length;
 }
@@ -392,9 +386,9 @@ async function threeHours(f) {
       await checkpoint(b, { summary: "Verified before handoff" });
       lead = await handoff(f, lead, b, 2);
     },
-    80: async () => { await restart(f, lead, b, 1); },
+    80: async () => { await restart(f, lead, b, 1, { idleMs: 60 * minute - 1 }); },
     95: async () => { lead = await handoff(f, lead, b, 3); },
-    120: async () => { await restart(f, lead, b, 2, { slotPressure: true }); },
+    120: async () => { await restart(f, lead, b, 2); },
     140: async () => { await restart(f, lead, b, 3, { mismatch: true }); },
     150: async () => {
       await parkProject({ project: "c" }, opts);
