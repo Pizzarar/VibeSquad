@@ -151,15 +151,15 @@ type ProjectsProps = Omit<Props, "owner" | "onOpenDecide" | "decisions" | "atten
 function HomeProjects({ views, folders, projectModel, renderDirection, now, onNewProject, onOpenProject, onOpenLane, onOpenAttention, onOpenMain, watch }: ProjectsProps) {
   const projects = views.filter(view => view.team.id !== UNASSIGNED.id || projectModel(view, now).totalNeedsYou > 0);
   const main = mainView(projects);
-  const { activeViews, folderGroups } = partitionViews(projects.filter(view => view !== main), folders,
+  const { activeViews: allActive, folderGroups } = partitionViews(projects.filter(view => view !== main), folders,
     view => {
       const model = projectModel(view, now, folders.some(folder => folder.asleep && folder.name === view.team.folder));
       return { needsYou: model.totalNeedsYou, err: model.projectErr };
     });
   const [showAllProjects, setShowAllProjects] = useState(false);
   const mainCount = main ? 1 : 0;
-  const hiddenProjects = Math.max(0, mainCount + activeViews.length - HOME_PROJECTS_VISIBLE);
-  const shownActive = showAllProjects ? activeViews : activeViews.slice(0, Math.max(0, HOME_PROJECTS_VISIBLE - mainCount));
+  const hiddenProjects = Math.max(0, mainCount + allActive.length - HOME_PROJECTS_VISIBLE);
+  const activeViews = showAllProjects ? allActive : allActive.slice(0, Math.max(0, HOME_PROJECTS_VISIBLE - mainCount));
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [removing, setRemoving] = useState<{ team: TeamDef; returnTo: unknown } | null>(null);
@@ -381,9 +381,9 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
         <button type="button" id="home-new-project" className="home-action" onClick={onNewProject}>+ New project</button>
       </div>
       {error && !removing && <p className="home-message" role="alert">{error}</p>}
-      {(main || activeViews.length > 0) && <div className="home-columns">
+      {(main || allActive.length > 0) && <div className="home-columns">
         {main && card(main, folders.find(folder => folder.name === main.team.folder))}
-        {shownActive.map(view => card(view))}
+        {activeViews.map(view => card(view))}
       </div>}
       {hiddenProjects > 0 && <button type="button" className="home-action" aria-expanded={showAllProjects}
         onClick={() => setShowAllProjects(value => !value)}>{showAllProjects ? "▾ Show fewer" : `▸ +${hiddenProjects} more projects`}</button>}
@@ -415,7 +415,7 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
           </details>
         </section>
       ))}
-      {!main && activeViews.length === 0 && folderGroups.length === 0 && <p className="home-message">No projects</p>}
+      {!main && allActive.length === 0 && folderGroups.length === 0 && <p className="home-message">No projects</p>}
       {removing && createPortal(
         <Modal title={`Remove ${removing.team.name}?`} onClose={pending ? () => {} : dismiss} footer={<>
           <button type="button" className="btn ghost small" disabled={pending} onClick={dismiss}>Cancel</button>
