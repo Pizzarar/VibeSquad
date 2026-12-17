@@ -86,7 +86,7 @@ function authorization(w, opts, cfg) {
 function projectPolicy(cfg, project) {
   const team = cfg.teams?.find(t => same(t.id, project));
   const { autonomy, hold, priority } = directionOf(team);
-  return { team, autonomy, paused: autonomy != null && (hold != null || priority === "park" || team.posture === "park") };
+  return { team, autonomy, paused: hold != null || priority === "park" || team?.posture === "park" };
 }
 
 function autonomyRefusal({ team, autonomy }, w, auth) {
@@ -377,6 +377,7 @@ export function checkStudioSpawnGate(opts = {}) {
     if (!requiresPromise && ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
     const cfg = teams(opts);
     const policy = projectPolicy(cfg, opts.team || opts.callerTeam);
+    if (policy.paused) return refuse("PROJECT_PAUSED");
     const team = policy.autonomy ? opts.team || opts.callerTeam : opts.team;
     // Legacy lanes kick by lane alone. With direction set, bind a TASKS or
     // inbox item to its own work rather than a sibling's eligible slot.
@@ -399,7 +400,7 @@ export function checkStudioSpawnGate(opts = {}) {
     if (overBudget(state, config, team)) return refuse("SPEND_CAP");
     if (team && /^[\w-]+$/.test(team)) {
       const p = projectInfo(team, state, cfg);
-      if (policy.paused || p.held || p.asleep || p.posture === "park") return refuse("PROJECT_PAUSED");
+      if (p.held || p.asleep || p.posture === "park") return refuse("PROJECT_PAUSED");
     }
     if (policy.autonomy === "leave") return refuse("AUTONOMY_LEAVE");
     const governed = policy.autonomy != null && !readOnly;
