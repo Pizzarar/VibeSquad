@@ -40,6 +40,7 @@ Attribution format used across plans, commits, `CREDITS.md`, and release notes:
 - Implemented outbound E2EE relay hardening — Thanks to **@noble/curves** by `Paul Miller (paulmillr)`
 - Implemented runtime debug bridge — Thanks to **godot-mcp-runtime** by `Erodenn`
 - Implemented Normal-mode self-hosted typography — Thanks to **Plus Jakarta Sans** by `Tokotype` (SIL OFL 1.1) and **IBM Plex Mono** by `IBM` (SIL OFL 1.1); woff2 + licences in `public/fonts/`
+- Implemented Grok Build (grok-sub) ACP subscription pool and usage meter — Thanks to **Paseo** by `getpaseo`
 
 ## Darkroom
 
