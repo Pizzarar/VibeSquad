@@ -36,12 +36,16 @@ type Props = {
   onOpenMain: (view: TeamView) => void;
 };
 
+export const HOME_TRY_VISIBLE = 5;
+export const HOME_PROJECTS_VISIBLE = 6;
+
 export function BoringHome({ owner, decisions, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
   const [history, setHistory] = useState(() => readTryHistory(owner));
   const [error, setError] = useState(false);
   const [request, setRequest] = useState(0);
   const restoredFocus = useRef<string | null>(null);
+  const [showAllTry, setShowAllTry] = useState(false);
   useEffect(() => {
     const controller = new AbortController();
     setError(false);
@@ -64,6 +68,7 @@ export function BoringHome({ owner, decisions, attention, onOpenAttentionRow, vi
     ...decide.map(item => ({ item, since: item.ts, priority: 1 })),
   ].sort((a, b) => a.priority - b.priority || a.since - b.since);
   const moreDecide = decideRows.length - NEEDS_YOU_VISIBLE;
+  const moreTry = active.length - HOME_TRY_VISIBLE;
   const record = (row: HomeTryRow, action: "openedAt" | "restoredAt") =>
     setHistory(current => recordTryVisit(current, row.id, action, Date.now()));
   const projectButton = (id: string, name: string) =>
@@ -95,7 +100,7 @@ export function BoringHome({ owner, decisions, attention, onOpenAttentionRow, vi
         </section>
         <section className="home-column" aria-labelledby="home-try">
           <h2 id="home-try">Try</h2>
-          {active.length ? <ul className="home-list" aria-label="Unopened results">{active.map(row => (
+          {active.length ? <ul className="home-list" aria-label="Unopened results">{(showAllTry ? active : active.slice(0, HOME_TRY_VISIBLE)).map(row => (
             <li className="home-row" key={row.id}>
               <div className="home-row-main">
                 <a className="home-row-link" href={row.href} target="_blank" rel="noopener noreferrer"
@@ -112,6 +117,8 @@ export function BoringHome({ owner, decisions, attention, onOpenAttentionRow, vi
               {projectButton(row.projectId, row.projectName)}
             </li>
           ))}</ul> : !error && <p className="home-message" role="status">{digest ? "No unopened results" : "Loading playable results…"}</p>}
+          {moreTry > 0 && <button type="button" className="home-action" aria-expanded={showAllTry}
+            onClick={() => setShowAllTry(value => !value)}>{showAllTry ? "▾ Show fewer" : `▸ +${moreTry} more results`}</button>}
           {!!discovery.length && <details className="home-discovery">
             <summary>Discovery <span className="home-badge">{discovery.length}</span></summary>
             <ul className="home-list">{discovery.map(row => (
@@ -147,6 +154,10 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
       const model = projectModel(view, now, folders.some(folder => folder.asleep && folder.name === view.team.folder));
       return { needsYou: model.totalNeedsYou, err: model.projectErr };
     });
+  const [showAllProjects, setShowAllProjects] = useState(false);
+  const mainCount = main ? 1 : 0;
+  const hiddenProjects = Math.max(0, mainCount + activeViews.length - HOME_PROJECTS_VISIBLE);
+  const shownActive = showAllProjects ? activeViews : activeViews.slice(0, Math.max(0, HOME_PROJECTS_VISIBLE - mainCount));
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
   const [removing, setRemoving] = useState<{ team: TeamDef; returnTo: unknown } | null>(null);
@@ -370,8 +381,10 @@ function HomeProjects({ views, folders, projectModel, renderDirection, now, onNe
       {error && !removing && <p className="home-message" role="alert">{error}</p>}
       {(main || activeViews.length > 0) && <div className="home-columns">
         {main && card(main, folders.find(folder => folder.name === main.team.folder))}
-        {activeViews.map(view => card(view))}
+        {shownActive.map(view => card(view))}
       </div>}
+      {hiddenProjects > 0 && <button type="button" className="home-action" aria-expanded={showAllProjects}
+        onClick={() => setShowAllProjects(value => !value)}>{showAllProjects ? "▾ Show fewer" : `▸ +${hiddenProjects} more projects`}</button>}
       {folderGroups.map(({ folder, views: projects, needsYou, err }) => (
         <section key={folder.name} aria-label={folder.name} className="home-folder">
           <div className="home-folder-controls">

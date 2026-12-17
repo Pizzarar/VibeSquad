@@ -1,0 +1,93 @@
+import assert from "node:assert/strict";
+import { mkdirSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { findBrowser, resolvePlaywright, serveDist, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const generatedAt = new Date().toISOString();
+const since = new Date(Date.parse(generatedAt) - 86_400_000).toISOString();
+const status = { budgetTracked: false, budget: "not tracked yet", stoppedAtBudget: null };
+const names = ["Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Hotel"];
+const teams = names.map((name, i) => ({ id: name.toLowerCase(), name, color: "#58a6ff", paths: [], lanes: [{ id: "main", name: "Main" }], order: i }));
+const entries = n => Array.from({ length: n }, (_, i) => ({ at: generatedAt, kind: i % 2 ? "pass" : "merge", text: `Change number ${i + 1}` }));
+const projects = names.map((name, i) => ({
+  projectId: name.toLowerCase(), name, status,
+  playable: Array.from({ length: i === 0 ? 7 : 1 }, (_, k) => ({ kind: "storybook", label: `${name} result ${k + 1}`, href: `/?sb=${name}${k}` })),
+  decisions: { openCount: 0, recentCount: 0 },
+  changes: i === 0 ? [{ plan: "docs/PLAN_ALPHA.md", entries: entries(6) }, { plan: "docs/PLAN_BETA.md", entries: entries(3) }] : [],
+}));
+const decisions = Array.from({ length: 8 }, (_, i) => ({
+  id: `ask-${i}`, squad: "alpha", squadName: "Alpha", lane: "main", ask: `Decision number ${i + 1}?`,
+  structured: true, kind: "answer", ts: Date.parse(generatedAt) + i, source: "log",
+}));
+
+const sizes = [[1440, 900], [1280, 720], [601, 900]];
+for (const theme of ["dark", "light"]) for (const [width, height] of sizes) {
+  test(`Compact Return and Home at ${width}x${height} in ${theme}`, { timeout: 120_000 }, async t => {
+    const { chromium } = resolvePlaywright({ npx: false });
+    const dir = join(homedir(), ".cache", "vs-test-tmp", "desk-compact-return-home");
+    mkdirSync(dir, { recursive: true });
+    const api = async route => {
+      const url = new URL(route.request().url());
+      switch (url.pathname) {
+        case "/api/teams": return route.fulfill({ json: { ok: true, teams, folders: [], revision: "t" } });
+        case "/__vibesquad/health": return route.fulfill({ json: { localAccess: "owner" } });
+        case "/__vibesquad/log": return route.fulfill({ json: [] });
+        case "/__vibesquad/decisions": return route.fulfill({ json: { ok: true, items: decisions, agentsOk: true } });
+        case "/__vibesquad/return": return route.fulfill({ json: { ok: true, since, generatedAt, studioBudget: null, projects } });
+        default: return route.fulfill({ status: 404, json: {} });
+      }
+    };
+    await withBrowserSession({ signal: t.signal, chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
+      const open = async path => (await openPage({
+        url: baseUrl + path, routes: null, routeHandlers: [[/\/(api|__vibesquad)\//, api]],
+        contextOptions: { viewport: { width, height }, colorScheme: theme },
+        initScript: `localStorage.setItem("vs.vibePicked","1"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        defaultTimeout: 10_000,
+      })).page;
+
+      // Return view: collapsed summaries, limited rows with counts.
+      let page = await open("/?view=return");
+      await page.getByRole("heading", { name: "While you were away" }).waitFor();
+      const alpha = page.getByRole("article", { name: "Alpha" });
+      await alpha.locator("summary").getByText("7 playable results · 9 changes", { exact: true }).waitFor();
+      await page.getByRole("article", { name: "Bravo" }).locator("summary").getByText("1 playable result · No changes", { exact: true }).waitFor();
+      assert.deepEqual(await page.locator("details.return-details").evaluateAll(d => d.map(x => x.open)), names.map(() => false));
+      assert.equal(await page.getByRole("link", { name: /result/ }).filter({ visible: true }).count(), 0);
+      await page.screenshot({ path: join(dir, `return-collapsed-${width}-${theme}.png`), animations: "disabled" });
+      await alpha.locator("summary").click();
+      assert.equal(await alpha.getByRole("link", { name: /Alpha result/ }).count(), 3);
+      assert.equal(await alpha.locator(".return-plan li").count(), 4);
+      await alpha.getByRole("button", { name: "▸ +4 more results" }).waitFor();
+      await alpha.getByRole("button", { name: "▸ +5 more changes" }).click();
+      assert.equal(await alpha.locator(".return-plan li").count(), 9);
+      await alpha.getByRole("button", { name: "▸ +4 more results" }).click();
+      assert.equal(await alpha.getByRole("link", { name: /Alpha result/ }).count(), 7);
+      assert.equal(await alpha.getByRole("button", { name: "▾ Show fewer" }).count(), 2);
+      await page.screenshot({ path: join(dir, `return-open-${width}-${theme}.png`), animations: "disabled" });
+      await page.context().close();
+
+      // Home: Decide limited with count, Try limited with count, project cards limited with count.
+      page = await open("/");
+      const home = page.getByTestId("boring-home-view");
+      await home.waitFor();
+      const decide = home.getByRole("region", { name: "Decide" });
+      await decide.getByText("8", { exact: true }).first().waitFor();
+      assert.equal(await decide.getByRole("button", { name: /Decision number/ }).count(), 5);
+      await decide.getByRole("button", { name: "▸ 3 more in Decide" }).waitFor();
+      const tryColumn = home.getByRole("region", { name: "Try" });
+      await tryColumn.getByRole("link", { name: /result/ }).first().waitFor();
+      assert.equal(await tryColumn.getByRole("link").count(), 5);
+      await tryColumn.getByRole("button", { name: "▸ +9 more results" }).waitFor();
+      assert.equal(await home.locator('[data-testid^="home-project-"]').count(), 6);
+      await home.getByRole("button", { name: "▸ +2 more projects" }).waitFor();
+      await page.screenshot({ path: join(dir, `home-compact-${width}-${theme}.png`), animations: "disabled" });
+      await tryColumn.getByRole("button", { name: "▸ +9 more results" }).click();
+      assert.equal(await tryColumn.getByRole("link").count(), 14);
+      await home.getByRole("button", { name: "▸ +2 more projects" }).click();
+      assert.equal(await home.locator('[data-testid^="home-project-"]').count(), 8);
+      await page.screenshot({ path: join(dir, `home-expanded-${width}-${theme}.png`), animations: "disabled" });
+    });
+  });
+}
