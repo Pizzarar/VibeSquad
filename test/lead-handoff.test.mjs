@@ -8,6 +8,7 @@ import { AGY_CLAUDE_FAMILY, ROUTE_POOLS, registerCustomProvider, clearCustomProv
 import { handoffLogText, isStalePredecessor, isNonClaudeProvider, providerPreambleTokens, resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
 import { scanLogProgress } from "../server/backend/runner-backend.mjs";
+import { isInFlightHandoffWorker } from "../server/restart-coord.mjs";
 import {
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
@@ -622,10 +623,10 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
     assert.match(workerNotice.text, /Report to ★ Sit19 \(succ-ord19\)/i);
     // idea-214: steer-only, so a worker that went idle after the status snapshot is never woken (dropped; vs.parent suffices).
     assert.equal(workerNotice.steerOnly, true, "the repoint notice is a steer-only send");
-    // idea-201: an idle worker is re-pointed by label only (no message => no replayed report / re-digest).
+    // A parked runner also appears idle. Leave both its parent and turn alone.
     assert.equal(messages.filter((m) => m.id === "w-idle-1").length, 0);
-    assert.equal(agents.get("w-idle-1").labels["vs.parent"], succ.id);
-    assert.match(logEntries[0].text, /1 idle workers re-pointed; last reports already delivered/);
+    assert.equal(agents.get("w-idle-1").labels["vs.parent"], oldLead.id);
+    assert.doesNotMatch(logEntries[0].text, /idle workers re-pointed/);
 
     // 4. Old lead's heartbeat deleted and handoff logged with trigger=hard-300
     assert.deepEqual(deletedHeartbeats, [oldLead.id]);
@@ -1110,7 +1111,74 @@ test("HTTP self-handoff with slow createAgent returns 202 + handoffId quickly wi
   }
 });
 
-test("idea-105: a 30-worker repoint writes only vs.parent per worker (no full-label set, so no per-worker Who's-here fan-out) and still re-owns watch sets", async (t) => {
+test("idea-2684: worker age uses creation time and excludes only ages over seven days", () => {
+  const now = Date.now();
+  const boundary = now - 7 * 86400_000;
+  const worker = { id: "w", status: "running", updatedAt: now };
+  assert.equal(isInFlightHandoffWorker({ ...worker, createdAt: boundary }, now), true);
+  assert.equal(isInFlightHandoffWorker({ ...worker, createdAt: new Date(boundary - 1).toISOString() }, now), false);
+});
+
+test("idea-2684: handoff transfers only live workers, including when a pause races successor creation", async t => {
+  const env = makeTempEnv();
+  t.after(() => env.cleanup());
+  const scope = { team: "site", lane: "site-polish" };
+  const oldLead = { id: "lead-mixed", title: "★ SITE POLISH ord1", status: "idle", cwd: env.dir,
+    labels: { ...scope, role: "lead", ord: "1", profile: "Lead" } };
+  const now = Date.now();
+  const worker = (id, extra = {}, labels = {}) => ({
+    id, title: id, status: "running", createdAt: now, ...extra,
+    labels: { ...scope, role: "worker", "vs.parent": oldLead.id, ...labels },
+  });
+  const roster = [
+    worker("live-worker", {}, { "vs.work-id": "active" }),
+    worker("stale-worker", { createdAt: now - 8 * 86400_000, updatedAt: now }),
+    worker("idle-worker", { status: "idle" }),
+    worker("parked-worker", { status: "parked" }),
+    worker("held-worker", { status: "held" }),
+    worker("archived-worker", { archivedAt: now }),
+    worker("archived-flag", { archived: true }),
+    worker("released-worker", {}, { "vs.scheduler-release": "hold" }),
+    worker("parked-work", {}, { "vs.work-id": "parked" }),
+    worker("held-work", {}, { "vs.work-id": "held" }),
+    worker("untagged-held"),
+    worker("paused-during-spawn", {}, { "vs.work-id": "changing" }),
+    worker("finished-during-spawn"),
+  ];
+  const dir = join(env.vsHome, "studio-scheduler");
+  mkdirSync(dir, { recursive: true });
+  const save = changing => {
+    const work = {};
+    for (const [workId, state] of Object.entries({ active: "active", held: "held", parked: "parked", changing })) {
+      work[workId] = { project: scope.team, lane: scope.lane, workId, state,
+        writerProvenance: state === "held" ? [{ agentId: "untagged-held" }, { agentId: "live-worker" }] : [] };
+    }
+    writeFileSync(join(dir, "state.json"), JSON.stringify({ projects: {}, work }));
+  };
+  save("active");
+  const writes = [], messages = [];
+  const coordinator = createLeadHandoffCoordinator({
+    rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
+    listAgents: async () => [oldLead, ...roster],
+    createAgent: async () => {
+      save("held");
+      roster.find(w => w.id === "finished-during-spawn").status = "idle";
+      return { id: "new-lead" };
+    },
+    setLabels: async (id, labels) => { if (id !== oldLead.id) writes.push([id, labels]); },
+    sendMessage: async (id, text, opts) => { if (id !== oldLead.id) messages.push([id, opts]); },
+    appendLog: () => {},
+  });
+  const result = await coordinator.spawnSuccessor({ oldLead, trigger: "manual", forceSynthesize: true });
+  assert.deepEqual(result.repointedWorkers, ["live-worker"]);
+  assert.deepEqual(writes, [["live-worker", { "vs.parent": "new-lead" }]]);
+  assert.deepEqual(messages, [["live-worker", { steerOnly: true }]]);
+  assert.match(result.prompt, /live-worker/);
+  assert.doesNotMatch(result.prompt, /stale-worker|parked-worker|untagged-held|held-work|parked-work/);
+  assert.equal(result.successor.labels["vs.warm"], undefined);
+});
+
+test("idea-105: a 30-worker repoint writes only vs.parent per in-flight worker and still re-owns watch sets", async (t) => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   process.env.VIBESQUAD_HOME = env.vsHome;
@@ -1121,7 +1189,7 @@ test("idea-105: a 30-worker repoint writes only vs.parent per worker (no full-la
   });
 
   const N = 30;
-  const BUSY = 20; // running workers get a steer-only notice; the rest are idle (label-only)
+  const BUSY = 20;
   const oldLead = {
     id: "lead-repoint-1",
     title: "★ SITE POLISH ord9",
@@ -1195,18 +1263,16 @@ test("idea-105: a 30-worker repoint writes only vs.parent per worker (no full-la
   const succId = res.successorId;
   assert.equal(succId, "succ-repoint-10");
 
-  // Every open worker re-pointed to the successor.
-  for (const id of workerIds) assert.equal(agents.get(id).labels["vs.parent"], succId, `${id} re-pointed`);
-
   // The regression guard: each worker's label write carried ONLY vs.parent. A full-label set (with role/lane/team/ord)
   // would make RunnerBackend.updateAgent treat it as a possible Who's-here move and pay two extra fetchAgent round-trips.
   const workerCalls = labelCalls.filter((c) => workerIds.has(c.id));
-  assert.equal(workerCalls.length, N, "one label write per open worker");
+  assert.equal(workerCalls.length, BUSY, "one label write per in-flight worker");
   for (const c of workerCalls) assert.deepEqual(c.labels, { "vs.parent": succId }, `minimal payload for ${c.id}`);
 
-  // Busy workers are told (steer-only); idle workers are label-only (idea-201/214).
+  // Busy workers are told (steer-only). Idle workers keep their parent.
   for (let i = 0; i < N; i++) {
     const id = `w-repoint-${i}`;
+    assert.equal(agents.get(id).labels["vs.parent"], i < BUSY ? succId : oldLead.id, id);
     if (i < BUSY) {
       const notice = messages.find((m) => m.id === id);
       assert.ok(notice, `${id} told about the new lead`);
