@@ -31,7 +31,7 @@ function countLabel(count: number, singular: string) {
 function MoreToggle({ expanded, hidden, noun, onToggle }: { expanded: boolean; hidden: number; noun: string; onToggle: () => void }) {
   return (
     <button type="button" className="return-more" aria-expanded={expanded} onClick={onToggle}>
-      {expanded ? "▾ Show fewer" : `▸ +${hidden} more ${noun}`}
+      {expanded ? `▾ Show fewer ${noun}` : `▸ +${hidden} more ${noun}`}
     </button>
   );
 }

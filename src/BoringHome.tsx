@@ -127,6 +127,8 @@ export function BoringHome({ owner, decisions, attention, onOpenAttentionRow, vi
                   <span>{row.label}</span>
                   <button type="button" className="home-action" aria-label={`Restore ${row.label}`} onClick={() => {
                     restoredFocus.current = row.id;
+                    // A restored row may land past the cap; expand so its link mounts and takes focus.
+                    if (active.length >= HOME_TRY_VISIBLE) setShowAllTry(true);
                     record(row, "restoredAt");
                   }}>Restore</button>
                 </div>
