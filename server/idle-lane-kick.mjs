@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { checkStudioSpawnGate } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams } from "./studio-scheduler.mjs";
 import { laneControllerOf, onClassicRestored, resolveTeamsWritePath } from "./teams-file.mjs";
+import { defangPromptFences } from "./write-guards.mjs";
 import { asleepTeamIds, effectiveAgentRole, isLiveAgent, readTeamsConfig, resolveAgentIdentity, isDigestAgent } from "./identity.mjs";
 import { isHubLane } from "./lane-pure.mjs";
 import { watchesPath } from "./watch-sets.mjs";
@@ -248,7 +249,7 @@ function classicResumeContext(active, storage) {
     if (!checkStudioSpawnGate({ ...storage, team, lane, role: "kick", workId, kind, promiseRef }).allowed) continue;
     const checkpoint = w.checkpoints?.at(-1);
     const { nextAction, lastPlayableRef, directionRef, verificationSha } = checkpoint ?? w;
-    context.push({ workId, promiseRef, checkpointId: checkpoint?.id, summary: checkpoint?.summary?.slice(0, 500),
+    context.push({ workId, promiseRef, checkpointId: checkpoint?.id, summary: defangPromptFences(checkpoint?.summary?.slice(0, 500)),
       nextAction, lastPlayableRef, directionRef, verificationSha });
   }
   return context;
@@ -325,7 +326,7 @@ export function createIdleLaneKick({
     const asleep = asleepTeams() ?? new Set();
     for (const [k, lane] of byLane) {
       // B11a: an asleep Squad gets no kick and no Overlord escalation. The episode resets so a wake can kick on the next tick.
-      const scope = { project: lane.teamId, lane: lane.laneId };
+      const scope = { project: lane.teamId, lane: lane.laneId, role: "kick" };
       if (paused(k, lane, reg) || asleep.has(String(lane.teamId).toLowerCase()) ||
           isWorkWakeBlocked(scope, storage)) {
         episode.delete(k);
@@ -367,9 +368,8 @@ export function createIdleLaneKick({
         if (fresh && (!isLiveAgent(fresh) || fresh.status !== "idle" || effectiveAgentRole(fresh) !== "lead")) continue;
         if (paused(k, lane, teams()) || isWorkWakeBlocked(scope, storage)) continue;
         const active = listWakeWork({ ...storage, ...scope }).filter(w => w.state === "active");
-        if (active.length) {
-          const context = classicResumeContext(active, storage);
-          if (!context.length) continue;
+        const context = classicResumeContext(active, storage);
+        if (context.length) {
           const result = await send(target.id, "Classic control restored. Review these checkpoints and existing workers. Do not duplicate running work.\n" + JSON.stringify(context));
           if (result?.delivered === false) continue;
           resumeClassic.delete(k);
@@ -377,7 +377,9 @@ export function createIdleLaneKick({
           results.push({ lane: lane.laneId, action: "reprime" });
           continue;
         }
-        resumeClassic.delete(k);
+        // Retry gated checkpoints later, but let independently eligible work
+        // pass the ordinary idle and spawn checks in the meantime.
+        if (!active.length) resumeClassic.delete(k);
         if (hub || busyWorkers || t0 - idleSince.get(target.id) < idleMs) continue;
       }
       let wc = workCache.get(k);

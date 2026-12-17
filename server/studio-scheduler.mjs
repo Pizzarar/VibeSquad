@@ -78,7 +78,7 @@ export function schedulerStatus(opts = {}) {
   const ids = opts.project ? [opts.project] : [...Object.keys(projects), ...(cfg.teams ?? []).map(t => t.id)];
   const controller = opts.project && opts.lane && laneControllerOf(opts.project, opts.lane, cfg);
   return {
-    ...(controller && { controller, classicDeskReadOnly: controller === "one-chat" }),
+    ...(controller === "one-chat" && { controller, classicDeskReadOnly: true }),
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
     work: Object.values(work).filter(w => !opts.project || same(w.project, opts.project)),
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,
@@ -126,10 +126,10 @@ export function isWorkWakeBlocked(work, opts = {}) {
     p = projectInfo(w.project, state, cfg);
   } catch { return false; } // Legacy team labels may not be valid scheduler project ids.
   if (p.held || p.asleep || p.posture === "park") return true;
-  // Lead and digest notifications wake a lane. A WF1 worker's own work and
-  // checkpoints remain live, including during a controller switch.
+  // Only explicit Classic wake paths pause. A missing role can also mean
+  // a scheduled worker or other lane-wide caller.
   const role = supplied.role ?? opts.role;
-  if (w.lane && (role === "lead" || role === "digest" || role === "kick" || (!role && !w.workId)) &&
+  if (w.lane && (role === "lead" || role === "digest" || role === "kick") &&
       laneControllerOf(w.project, w.lane, cfg) === "one-chat") return true;
   if (w.workId) return ["held", "parked", "done", "blocked", "evidence-ready"].includes(w.state);
   const items = Object.values(state.work).filter(x => same(x.project, w.project) && (!w.lane || same(x.lane, w.lane)));

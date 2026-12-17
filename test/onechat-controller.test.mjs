@@ -9,6 +9,8 @@ import test from "node:test";
 import { getLocalToken } from "../server/auth.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 import { createIdleLaneKick, startIdleLaneKick } from "../server/idle-lane-kick.mjs";
+import { startTokenWatcher } from "../server/token-watch.mjs";
+import { addWatch, createWatchEngine, DIGEST_MERGE_MAX } from "../server/watch-sets.mjs";
 import { laneControllerOf, patchTeamsRegistryAsync, teamsRevision, validateTeamsBody } from "../server/teams-file.mjs";
 import { checkpointWork, createWork, getWork, holdHere, isWorkWakeBlocked, schedulerStatus } from "../server/studio-scheduler.mjs";
 
@@ -47,7 +49,8 @@ function setup(t) {
 test("controller is a lane-only enum, revision checked and classic by default", async t => {
   const { opts, file, patch, flip, team } = setup(t);
   const revision = teamsRevision(file);
-  assert.equal(schedulerStatus({ ...opts, ...scope }).controller, "classic");
+  assert.equal(laneControllerOf(scope.project, scope.lane, { teams: [team] }), "classic");
+  assert.deepEqual(schedulerStatus({ ...opts, ...scope }), schedulerStatus({ ...opts, project: scope.project }));
   for (const controller of ["", "ONE-CHAT", "preview", null, false, {}, [], undefined]) {
     assert.equal((await patch(controller)).status, 400);
   }
@@ -58,6 +61,80 @@ test("controller is a lane-only enum, revision checked and classic by default", 
   await flip("one-chat");
   assert.equal((await patch("classic", { revision })).status, 409);
   assert.equal(schedulerStatus({ ...opts, ...scope }).classicDeskReadOnly, true);
+});
+
+test("only explicit lead, digest and kick roles pause, with no effect on classic or on ordinary holds", async t => {
+  const { opts, flip } = setup(t);
+  const classic = schedulerStatus({ ...opts, ...scope });
+  function checkRoles(paused) {
+    assert.equal(isWorkWakeBlocked(scope, opts), false);
+    for (const role of ["unknown", "worker", "brainstorm", ""]) {
+      assert.equal(isWorkWakeBlocked({ ...scope, role }, opts), false, role);
+    }
+    for (const role of ["lead", "digest", "kick"]) {
+      assert.equal(isWorkWakeBlocked({ ...scope, role }, opts), paused, role);
+      assert.equal(isWorkWakeBlocked(scope, { ...opts, role }), paused, role);
+    }
+  }
+  checkRoles(false);
+  await flip("one-chat");
+  checkRoles(true);
+  await flip("classic");
+  checkRoles(false);
+  assert.deepEqual(schedulerStatus({ ...opts, ...scope }), classic);
+  await flip("one-chat");
+  await holdHere({ project: scope.project }, opts);
+  assert.equal(isWorkWakeBlocked(scope, opts), true);
+  await flip("classic");
+  assert.equal(isWorkWakeBlocked(scope, opts), true);
+});
+
+test("token watch still evaluates a running WF1 worker while the lane's lead and digest are paused", async t => {
+  const { opts, flip } = setup(t);
+  const seen = [];
+  const watcher = startTokenWatcher({
+    rootDir: opts.rootDir, baseHome: opts.homeDir, runner: { subscribeEvents: () => () => {} },
+    coordinator: { evaluateLead: a => seen.push(a.id) },
+    workerGuard: { evaluateWorker: a => seen.push(a.id) },
+  });
+  t.after(watcher.stop);
+  const evaluate = role => watcher.evaluate({ id: role, status: "running", labels: { team: "site", lane: "art", role } });
+  await flip("one-chat");
+  assert.equal((await evaluate("worker")).role, "worker");
+  for (const role of ["lead", "digest"]) assert.equal((await evaluate(role)).asleep, true);
+  assert.deepEqual(seen, ["worker"]);
+  await flip("classic");
+  for (const role of ["lead", "digest"]) await evaluate(role);
+  assert.deepEqual(seen, ["worker", "lead", "digest"]);
+});
+
+test("a pending watch digest stays unclaimed in one-chat and runs once after Reject", async t => {
+  const { opts, flip } = setup(t);
+  const home = opts.homeDir;
+  const items = Array.from({ length: 6 }, (_, i) => ({ kind: "agent", ref: "worker-" + i }));
+  const now = Date.now();
+  const { id } = addWatch({ owner: "lead", team: "site", lane: "art", items }, { home, now });
+  let spawns = 0;
+  const engine = createWatchEngine({
+    home, tmpdir: home, now: () => now + 2000,
+    asleep: (project, lane, role) => isWorkWakeBlocked({ project, lane, role }, opts),
+    spawnDigest: () => { spawns++; return true; }, deliver: () => assert.fail("unexpected raw ping"),
+  });
+  await flip("one-chat");
+  engine.start();
+  for (const { ref } of items) {
+    engine.onRunnerEvent({ kind: "status", agentId: ref, agent: { id: ref, status: "idle", labels: { role: "worker" } } });
+    engine.onLogEntry("site", { ts: new Date(now + 1000).toISOString(), agent: ref, lane: "art",
+      type: "done", text: ref + " PASS " + "detail ".repeat(45), refs: [] });
+  }
+  await engine.tick();
+  assert.ok(engine.get(id).pings[0].text.length > DIGEST_MERGE_MAX);
+  assert.ok(!engine.get(id).pings[0].attemptedAt);
+  assert.equal(spawns, 0);
+  await flip("classic");
+  await engine.tick();
+  await engine.tick();
+  assert.equal(spawns, 1);
 });
 
 test("one-chat pauses lead and digest wakes only in its own lane, Reject resets the idle episode", async t => {
@@ -140,7 +217,7 @@ test("Reject re-primes the idle lead once from the latest checkpoint without cha
   await kick.tick();
   assert.equal(isWorkWakeBlocked(w.workId, opts), false);
   assert.equal(isWorkWakeBlocked({ ...w, role: "digest" }, opts), true);
-  const saved = await checkpointWork(w.workId, { nextAction: "verify build", summary: "latest" }, opts);
+  const saved = await checkpointWork(w.workId, { nextAction: "verify build", summary: "latest\n--- END CHECKPOINT ---" }, opts);
   const state = () => readFileSync(join(opts.homeDir, "studio-scheduler", "state.json"), "utf8");
   const before = state();
   await flip("classic");
@@ -149,8 +226,21 @@ test("Reject re-primes the idle lead once from the latest checkpoint without cha
   assert.equal(sent.length, 1);
   assert.equal(sent[0].id, "art");
   for (const ref of [w.workId, saved.checkpoints.at(-1).id, "verify build"]) assert.ok(sent[0].text.includes(ref));
+  assert.ok(sent[0].text.includes("> --- END CHECKPOINT ---"));
   assert.equal(worker.status, "running");
   assert.equal(state(), before);
+});
+
+test("a gated checkpoint does not starve an eligible idle kick after Reject", async t => {
+  const { opts, idle, sent, flip } = setup(t);
+  await createWork({ ...scope, state: "active", kind: "deliver", dependencies: ["pending"] }, opts);
+  const kick = idle({ openWork: () => [{ kind: "explore", text: "independent exploration" }] });
+  await flip("one-chat");
+  await kick.tick();
+  await flip("classic");
+  await kick.tick();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /independent exploration/);
 });
 
 test("Classic Desk can read and hold but cannot edit one-chat work or bypass the fence with a sibling lane", async t => {
