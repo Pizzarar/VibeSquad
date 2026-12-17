@@ -152,6 +152,7 @@ import { isManagedScratchCheckout, gitCheckoutKind, gitDirsFs, readHeadFs, resol
 import type { GitDirs } from "../git-refs-fs.mjs";
 import { gitExecOffLoop } from "../git-spawn.mjs";
 import { driftDue, liveLists, runDriftCheck } from "../model-drift.mjs";
+import { checkPoolBudget } from "../provider-budget.mjs";
 import { probeModelLists } from "../providers-catalog.mjs";
 import { codexListedModels } from "../codex-models.mjs";
 
@@ -3990,6 +3991,17 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           changed = true;
         }
         const { model: finalModel, family: finalFam, pool, role: key } = admission;
+        if (ROUTE_POOLS[pool]?.budgetRequired) {
+          const warning = await checkPoolBudget(pool, undefined, finalModel);
+          if (warning) {
+            logProfileMetric(reqLabels, cwd, "spawn: pool=" + pool + " " + warning, reqAgentId ? [reqAgentId] : []);
+            nextReqLabels = { ...(nextReqLabels ?? reqLabels), [ROUTE_LABEL]: ((nextReqLabels ?? reqLabels)[ROUTE_LABEL] || "") + " " + warning };
+            changed = true;
+          }
+          // An unregistered alias may have no price or mode ceiling.
+          if (admission.row?.pool !== pool || admission.row.id !== finalModel || (admission.review && admission.row.status !== "active"))
+            throw spillRefusal(key, { [pool]: "inactive-or-role-tier" });
+        }
         if (isRegionGated(finalModel)) {
           throw spillRefusal(requestedProfileName || "spawn", { [finalModel]: "region-blocked" }, "region-blocked");
         }

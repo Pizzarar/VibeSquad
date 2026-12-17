@@ -707,6 +707,7 @@ Usage:
   vs proposal assume <proposalId> [--id <asmId>] [--text <text>] [--status <unverified|verified|invalidated>] [--evidence <text>] [--lane <lane>] [--team <team>] [--json]
   vs proposal dissent <proposalId> [--id <disId>] [--position <text>] [--rationale <text>] [--status <open|addressed|overruled>] [--resolution <text>] [--lane <lane>] [--team <team>] [--json]
   vs provider list [<id>] | vs provider mode <id> <active|manual-only|off>   show or set routing modes for providers, pools and models
+  vs provider budget set <pool> <usd>   monthly UTC spend limit (0 disables spending, owner or Overlord only)
   vs provider disable <id> | vs provider enable <id>   provider or pool mode aliases for off and active (writes require owner or Overlord)
   vs cap [list | add <provider> | clear <provider>]
   vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
@@ -3906,6 +3907,16 @@ function modeLabel(configured, effective) {
 
 export async function commandProvider(flags, ctx = createContext(), out = (s) => process.stdout.write(s)) {
   const [action = "list", rawId, rawMode] = flags._;
+  if (action === "budget") {
+    const [, verb, pool, amount] = flags._;
+    if (verb !== "set" || flags._.length !== 4 || flags.ref?.length || flags.alt?.length
+      || Object.keys(flags).some(k => !["_", "ref", "alt", "json"].includes(k))
+      || !/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(amount) || !Number.isFinite(Number(amount)))
+      throw new Error("usage: vs provider budget set <pool> <usd>");
+    const result = await postToVsServer(ctx, "/__vibesquad/providers/budget", { pool, usdMonth: Number(amount) });
+    out((flags.json ? JSON.stringify(result) : pool + " monthly budget USD " + result.budgets[pool].usdMonth) + "\n");
+    return 0;
+  }
   const id = String(rawId ?? "").trim().toLowerCase();
   const mode = action === "disable" ? "off" : action === "enable" ? "active" : rawMode;
   const list = action === "list";

@@ -549,6 +549,9 @@ function foldEvent(st, ev) {
     st.restartedOrResumed = true;
   } else if (ev.type === "session" && ev.model) {
     st.model = ev.model;
+    // ACP estimates accumulate only within one adapter process. A resumed
+    // session can start with an estimate equal to or above the prior total.
+    st.freshMeter = ROUTE_POOLS[spawnFamily(st.provider, st.model)]?.budgetRequired;
   } else if (ev.type === "meta") {
     // Runner.updateMeta appends { type: "meta", patch: { lane?, labels?, profile? } }.
     const lane = ev.patch?.lane ?? ev.patch?.labels?.lane;
@@ -656,9 +659,20 @@ function foldEvent(st, ev) {
     }
     // real claude /compact emits no usage before `compacted`; the turn's usage is the adapter's post_tokens one right after it
     if (st.compactPending) { st.compactPending.inputTokens += inT; st.compactPending.outputTokens += outT; }
-  } else if (ev.type === "turn_done") {
+  } else if (ev.type === "meter_start") {
+    // Reserve an unknown turn before dispatch. A crash can leave no terminal
+    // event at all. A later prompt must never clear an earlier interruption.
+    const day = dayOf(ev.ts ?? Date.now());
+    if (day && ev.meterId) {
+      const bucket = bucketFor(st, day);
+      bucket.unpricedTurns = (bucket.unpricedTurns ?? 0) + 1;
+      st.pendingMeter = { id: ev.meterId, bucket };
+    }
+  } else if (ev.type === "turn_done" || ev.type === "meter_interrupted") {
     if (st.curLine && st.curLine.trim()) noteVerdictLine(st, st.curLine.trim(), t); // usa-60: a final verdict line often has no trailing newline
     // claude reports a session-cumulative total_cost_usd; a lower value means a fresh process, so count it whole.
+    if (st.freshMeter && ev.costEstimated) st.prevCost = 0;
+    st.freshMeter = false;
     const c = Number(ev.costUsd);
     let delta = 0;
     const hasCost = Number.isFinite(c) && c >= 0;
@@ -727,6 +741,13 @@ function foldEvent(st, ev) {
     }
     const b = bucketFor(st, day);
     b.turns += 1;
+    if (ev.meterId && st.pendingMeter?.id === ev.meterId) {
+      st.pendingMeter.bucket.unpricedTurns--;
+      st.pendingMeter = undefined;
+    }
+    // An interrupted turn's last cumulative cost may omit the final call.
+    if ((ev.type === "meter_interrupted" || !Number.isFinite(ev.costUsd) || ev.costUsd < 0) && ROUTE_POOLS[spawnFamily(st.provider, st.model)]?.budgetRequired)
+      b.unpricedTurns = (b.unpricedTurns ?? 0) + 1;
     b.costUsd += delta;
     st.turns += 1;
   }
@@ -1041,6 +1062,7 @@ const FIX_UNIT_RE = /\b(?:fix|hotfix|regress(?:ion)?|revert)\b/i;
 const zeroStats = () => ({ turns: 0, costUsd: 0, inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 });
 const addStats = (t, b) => {
   t.turns += b.turns;
+  if (b.unpricedTurns) t.unpricedTurns = (t.unpricedTurns ?? 0) + b.unpricedTurns;
   t.costUsd += b.costUsd;
   t.inputTokens += b.inputTokens;
   t.outputTokens += b.outputTokens;
@@ -3254,17 +3276,20 @@ const ledgerCostMissing = (r) => !(Number.isFinite(r?.costUsd) && r.costUsd > 0)
 
 /** usage-ledger.jsonl -> records (newest last). Missing file / bad lines tolerated. usa-42: the file is append-only, so a
  * later line for the same unit sha / day supersedes the earlier one (last wins, kept at the first line's position). */
-export function readUsageLedger(home) {
+export function readUsageLedger(home, { strict = false } = {}) {
   const dir = home || vibesquadHome();
   if (isForbiddenRealHome(dir)) return [];
   let text = "";
-  try { text = readFileSync(join(dir, "runner", "usage-ledger.jsonl"), "utf8"); } catch { return []; }
+  try { text = readFileSync(usageLedgerPath(dir), "utf8"); } catch (err) {
+    if (strict && err.code !== "ENOENT") throw err;
+    return [];
+  }
   const out = [];
   const at = new Map(); // ledgerKey -> index in out
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue;
     let r;
-    try { r = JSON.parse(line); } catch { continue; /* bad line */ }
+    try { r = JSON.parse(line); } catch (err) { if (strict) throw err; continue; /* bad line */ }
     const k = ledgerKey(r);
     if (k !== null && at.has(k)) { out[at.get(k)] = r; continue; }
     if (k !== null) at.set(k, out.length);
@@ -3394,6 +3419,7 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
     const poolIds = getOrSet(poolAgentIds, `${r.day}|${poolKey}`, () => new Set());
     if (ids) for (const id of ids) poolIds.add(id); else for (let i = 0; i < (r.agents ?? 1); i++) poolIds.add(`${poolKey}:${r.lane}:${r.model}:${i}`); // no ids: best-effort fallback
     pl.turns += r.turns;
+    if (r.unpricedTurns) pl.unpricedTurns = (pl.unpricedTurns ?? 0) + r.unpricedTurns;
     pl.costUsd += r.costUsd;
     pl.totalTokens += r.inputTokens + r.outputTokens;
     pl.runs = poolIds.size;
@@ -4115,14 +4141,18 @@ function archiveListingSync(homeDir) {
   return { dir, ...newArchiveEntry(homeDir, s.mtimeMs, names) };
 }
 /** Async twin of archiveListingSync for the warm path (stat + readdir on the threadpool). */
-async function archiveListingAsync(homeDir) {
+async function archiveListingAsync(homeDir, strict) {
   const dir = join(homeDir, "runner", "agents-archive");
   let s;
-  try { s = await statAsync(dir); } catch { archiveIndex.delete(homeDir); return { dir, names: [], folded: true }; }
+  try { s = await statAsync(dir); } catch (err) {
+    if (strict && err.code !== "ENOENT") throw err;
+    archiveIndex.delete(homeDir);
+    return { dir, names: [], folded: true };
+  }
   const c = archiveIndex.get(homeDir);
   if (c && c.mtimeMs === s.mtimeMs) return { dir, ...c, entry: c };
   let names = [];
-  try { names = (await readdirAsync(dir)).filter((n) => n.endsWith(".jsonl")); } catch { /* raced away */ }
+  try { names = (await readdirAsync(dir)).filter((n) => n.endsWith(".jsonl")); } catch (err) { if (strict) throw err; }
   return { dir, ...newArchiveEntry(homeDir, s.mtimeMs, names) };
 }
 function newArchiveEntry(homeDir, mtimeMs, names) {
@@ -4142,14 +4172,16 @@ function agentLogSources(dir, liveNames, arch) {
 }
 
 /** Brings usageFiles (agent logs) and logLineFiles (vs logs) up to date without holding the loop; returns the agent files folded. */
-async function warmUsageCaches(home) {
+async function warmUsageCaches(home, { forBudget = false } = {}) {
   const homeDir = home || vibesquadHome();
   const warmed = new Set();
   if (isForbiddenRealHome(homeDir)) return warmed;
   const dir = join(homeDir, "runner", "agents");
   let names = [];
-  try { names = (await readdirAsync(dir)).filter((n) => n.endsWith(".jsonl")); } catch { /* no runner yet */ }
-  const arch = await archiveListingAsync(homeDir);
+  try { names = (await readdirAsync(dir)).filter((n) => n.endsWith(".jsonl")); } catch (err) {
+    if (forBudget && err.code !== "ENOENT") throw err;
+  }
+  const arch = await archiveListingAsync(homeDir, forBudget);
   const sources = agentLogSources(dir, names, arch);
   // A folded archive listing needs no stats: its files are immutable and already in usageFiles (a missing one is refolded by usageSteps).
   let toStat = sources;
@@ -4173,12 +4205,42 @@ async function warmUsageCaches(home) {
     }
   }
   if (arch.entry && !arch.folded && archiveIndex.get(homeDir) === arch.entry) arch.entry.folded = true;
+  if (forBudget) {
+    if (warmed.size !== sources.length) throw new Error("Incomplete runner usage");
+    return warmed;
+  }
   const logFiles = vsLogFiles(homeDir);
   const liveLogs = new Set(logFiles);
   const homePrefix = homeDir + sep;
   for (const k of [...logLineFiles.keys()]) if (k.startsWith(homePrefix) && !liveLogs.has(k)) logLineFiles.delete(k); // log removed: forget it (as usageFiles does)
   for (const file of logFiles) { while (!logLinesStep(file, LOG_WARM_SLICE_BYTES)) await yieldLoop(); await yieldLoop(); } // 6 MB cold = ~200 ms in one go
   return warmed;
+}
+
+/** Closed UTC days survive log pruning in the ledger. The same day may still be
+ * present in the live/archive fold, which also covers today and unsynced days.
+ * Keep the larger total per day, never add both or count unit/week summaries. */
+export async function monthlyPoolSpend(home, pool, now = Date.now()) {
+  const today = dayOf(now);
+  const inMonth = day => day >= today.slice(0, 7) + "-01" && day <= today;
+  const priced = row => {
+    if (row.unpricedTurns || !Number.isFinite(row.costUsd) || row.costUsd < 0)
+      throw Object.assign(new Error("Unpriced pool usage"), { code: "UNPRICED_TURN" });
+    return row.costUsd;
+  };
+  const totals = new Map();
+  for (const file of await warmUsageCaches(home, { forBudget: true })) {
+    for (const b of usageFiles.get(file).buckets.values()) {
+      if (!inMonth(b.day) || (!b.costUsd && !b.unpricedTurns) || spawnFamily(b.provider, b.model) !== pool) continue;
+      totals.set(b.day, (totals.get(b.day) ?? 0) + priced(b));
+    }
+  }
+  for (const row of readUsageLedger(home, { strict: true })) {
+    if (row.kind !== "day" || !inMonth(row.day) || !row.byPool?.[pool]) continue;
+    const usd = priced(row.byPool[pool]);
+    totals.set(row.day, Math.max(usd, totals.get(row.day) ?? 0));
+  }
+  return [...totals.values()].reduce((sum, usd) => sum + usd, 0);
 }
 
 /** Drives a usage step generator to completion in one go (the synchronous getUsage() contract). */

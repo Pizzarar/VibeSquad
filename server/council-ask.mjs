@@ -22,6 +22,7 @@ import { priceFor } from "../runner/adapters/pricing.mjs";
 import { isForbiddenRealUserHome, underTestRunner } from "./test-guard.mjs";
 import { updateJsonFile } from "./file-lock.mjs";
 import { effectiveAgentRole, findTeamInRegistry, isHubLane, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity } from "./identity.mjs";
+import { checkPoolBudget } from "./provider-budget.mjs";
 import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, localRouteOf } from "./provider-registry.mjs";
 import { isModelHardDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 
@@ -350,7 +351,7 @@ async function runGuestHttp(entry, model, { prompt, fetchImpl, signal }) {
 
 /** Revalidate a seat before every run. Only registry data can select a transport, argv or URL.
  * Success returns raw text and its parserKind for parseGuestOutput. */
-export async function runGuestSeat(guest, { prompt, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, capOpts } = {}) {
+export async function runGuestSeat(guest, { prompt, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, capOpts, baseHome } = {}) {
   const started = Date.now();
   const seat = findSeat(guest, capOpts);
   if (!seat?.available) return { ok: false, error: seat?.reason ?? "unknown guest seat", ms: 0 };
@@ -359,6 +360,8 @@ export async function runGuestSeat(guest, { prompt, spawnImpl, fetchImpl, timeou
   const stop = signal ? AbortSignal.any([timer.signal, signal]) : timer.signal;
   const timeout = setTimeout(() => timer.abort(), timeoutMs);
   try {
+    stop.throwIfAborted();
+    await checkPoolBudget(spawnFamily(seat.provider, seat.model), home(baseHome), seat.model);
     stop.throwIfAborted();
     const run = entry.oneShotGuest.kind === "cli" ? runGuestCli : runGuestHttp;
     const text = await run(entry, seat.model, { prompt, spawnImpl, fetchImpl, signal: stop });
@@ -451,7 +454,7 @@ export function createCouncilAsk(opts = {}) {
         const run = opts.runGuest ?? guestRunFor(seat);
         res = await run({
           prompt: buildGuestPrompt(packet, question), spawnImpl: opts.spawnImpl, fetchImpl: opts.fetchImpl,
-          timeoutMs: opts.timeoutMs ?? GUEST_TIMEOUT_MS, capOpts: opts.capOpts, signal: opts.signal,
+          timeoutMs: opts.timeoutMs ?? GUEST_TIMEOUT_MS, capOpts: opts.capOpts, signal: opts.signal, baseHome: opts.baseHome,
         });
       } catch (e) {
         res = { ok: false, error: String(e?.message ?? e) };
