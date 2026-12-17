@@ -26,6 +26,7 @@ const RULE_MARKERS = [
   "- R17 (Main checkout is shared)",
   "- R20 (Owner files)",
   "- R21 (Visual, low-chat)",
+  "- R22 (Try it big, keep it reversible)",
   "- Attribution (Community Accolades)",
   "Project rules first:",
   "To find your current lead:",
