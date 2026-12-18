@@ -807,6 +807,9 @@ function foldIdentity(st, m) {
     if (rr && rr !== "-") st.routeRole = rr.toLowerCase();
     const rt = /(?:^|\s)tier=([A-Za-z0-9_-]+)/.exec(rawRoute)?.[1];
     if (rt && rt !== "-") st.routeTier = rt.toLowerCase();
+    // idea-2743: `shadow=<diff>` = a legacy-name spawn whose walk landed differently from resolveRoute's replay.
+    const sh = /(?:^|\s)shadow=(\S+)/.exec(rawRoute)?.[1];
+    if (sh) st.routeShadow = sh;
   }
   // usa-66: arm pick labels (exp6-arm.mjs vs.arm / vs.arm-reason) carried onto merged unit rows.
   const rawArm = typeof m.labels?.[ARM_LABEL] === "string" ? m.labels[ARM_LABEL].trim() : "";
@@ -1782,6 +1785,7 @@ function agentV2(st, agentId, archived = false) {
     routeWhy: st.routeWhy ?? "",
     routeRole: st.routeRole ?? "",
     routeTier: st.routeTier ?? "",
+    routeShadow: st.routeShadow ?? "",
     wfLabel: st.wfLabel ?? null,
     respawnOf: !!st.respawnOf,
     jobKind: classifyJobKind(st),
@@ -4454,11 +4458,13 @@ const ROUTING_ALLCAPPED_LIMIT = 500; // every all-capped row in 7d is kept (rare
  * usa-81: getUsage().routing health. Built from the already-folded agents + merged units (squad filter applies upstream).
  *   roleProvider7d: [{ role, provider, runs, costUsd, turns }] runs created in the last 7 days, role = vs.route role= (else the run role).
  *   failoverTotals: { total7d, byWhy: {failover, soft, all-capped}, byMove: [{ from, to, why, n }] } over every 7d spawn (not the list slice).
+ *   shadowMismatch: { count7d, recent: [{ at, agentId, profile, shadow }] } legacy-name spawns with `shadow=` on vs.route (walk != resolveRoute replay), newest 5, 7d.
  *   reviewMatrix7d: reviewMatrix over units merged in the last 7 days.
  *   failovers: 7d spawns with why=failover|soft|all-capped, newest 200 plain failovers, newest 200 soft, and every all-capped row (cap 500): { at, agentId, lane, role, why, from, to, tier } (from null when unknown;
  *     all-capped ran on `to` though capped, from = to).
  *   reviewMatrix: { [writerFamily]: { [reviewerFamily]: units } } over reviewed merged units (each unit counted once; since/until windowed).
  */
+const ROUTING_SHADOW_RECENT = 5;
 function buildRoutingHealth({ agents, merged, now, since, until }) {
   const ids = new Set(poolIds([], "runners"));
   const idOf = (raw) => providerRowId(raw, ids) ?? (String(raw ?? "").trim().toLowerCase().split("/")[0] || "unknown");
@@ -4480,6 +4486,14 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
       fo.push({ at: a.createdAt, agentId: a.agentId, lane: a.lane ?? null, role: a.routeRole || a.role || "unknown", why: a.routeWhy, from, to, tier: a.routeTier || null });
     }
   }
+  // idea-2743: legacy-name spawns whose walk disagreed with resolveRoute's replay (`shadow=` on vs.route), same 7d window.
+  const shadowRows = agents
+    .filter((a) => a.routeShadow && a.createdAt !== null && a.createdAt !== undefined && a.createdAt >= weekAgo && a.createdAt <= now)
+    .sort((x, y) => y.createdAt - x.createdAt);
+  const shadowMismatch = {
+    count7d: shadowRows.length,
+    recent: shadowRows.slice(0, ROUTING_SHADOW_RECENT).map((a) => ({ at: new Date(a.createdAt).toISOString(), agentId: a.agentId, profile: a.profile, shadow: a.routeShadow })),
+  };
   const roleProvider7d = [...rp.values()].map((g) => ({ ...g, costUsd: round4(g.costUsd) })).sort((x, y) => x.role.localeCompare(y.role) || y.runs - x.runs || x.provider.localeCompare(y.provider));
   // usa-84 r1 M1: totals cover the whole 7d window; the list keeps the newest 200 plain failovers, the newest 200 soft, and every
   // all-capped row (cap 500), each bucket bounded, 7d only.
@@ -4522,7 +4536,7 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
   });
   // usa-84 r1 m2: the same matrix over units merged in the last 7 days (the window the grid uses), ignoring since/until.
   const reviewMatrix7d = matrixOf((u) => { const t = Date.parse(u.mergedAt); return Number.isFinite(t) && t >= weekAgo && t <= now; });
-  return { roleProvider7d, failovers, failoverTotals, reviewMatrix, reviewMatrix7d };
+  return { roleProvider7d, failovers, failoverTotals, reviewMatrix, reviewMatrix7d, shadowMismatch };
 }
 
 function providerUsageTotals() {

@@ -214,7 +214,7 @@ export type UsageData = {
   burstCohorts?: BurstCohorts;
   readyTime?: ReadyTime | null;
   compaction?: CompactionStats | null;
-  routing?: { routeChangedAt: RouteChangedAt; roleProvider7d?: RoleProviderRow[]; failovers?: FailoverRow[]; failoverTotals?: FailoverTotals; reviewMatrix?: ReviewMatrix; reviewMatrix7d?: ReviewMatrix };
+  routing?: { routeChangedAt: RouteChangedAt; roleProvider7d?: RoleProviderRow[]; failovers?: FailoverRow[]; failoverTotals?: FailoverTotals; shadowMismatch?: ShadowMismatch; reviewMatrix?: ReviewMatrix; reviewMatrix7d?: ReviewMatrix };
   /** usa-80: one row per registry + custom provider (server/providers-catalog.mjs buildProviderOverview). */
   providers?: ProviderRow[];
 };
@@ -223,6 +223,8 @@ export type UsageData = {
 export type RoleProviderRow = { role: string; provider: string; runs: number; costUsd: number; turns: number };
 export type FailoverRow = { at: string; agentId?: string; lane?: string | null; role: string; why: string; from: string | null; to: string; tier?: string | null };
 export type FailoverTotals = { total7d: number; byWhy: Record<string, number>; byMove: { from: string | null; to: string; why: string; n: number }[] };
+/** idea-2743: legacy-name spawns whose walk disagreed with resolveRoute's replay (`shadow=` on vs.route), 7d. */
+export type ShadowMismatch = { count7d: number; recent: { at: string; agentId?: string; profile: string; shadow: string }[] };
 export type ReviewMatrix = Record<string, Record<string, number>>;
 
 /** usa-80 provider row. Spend/units follow the squad filter; limits, credits and status are global. */
@@ -1815,6 +1817,12 @@ export function failoverSummaryText(totals: FailoverTotals | undefined, label: (
   const mv = totals?.byMove ?? [];
   const parts = mv.slice(0, max).map((m) => `${failoverMoveText(m, label)} ${m.n}${m.why === "soft" ? " (soft)" : ""}`);
   return parts.join(" · ") + (mv.length > max ? ` · +${mv.length - max} more` : "");
+}
+/** One-line route-shadow summary, "" when none: "route shadow: 3 in 7d · Implement provider:codex!=claude". */
+export function shadowSummaryText(s: ShadowMismatch | undefined): string {
+  if (!s || s.count7d <= 0) return "";
+  const last = s.recent[0];
+  return `route shadow: ${s.count7d} in 7d` + (last ? ` · ${last.profile} ${last.shadow}` : "");
 }
 /** Storms newest first, and how many ended inside the last `days` days. */
 export function stormsRecent(storms: readonly SpawnStorm[], now: number, days = 7): { sorted: SpawnStorm[]; recent: number; older: number } {
