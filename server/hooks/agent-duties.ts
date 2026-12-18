@@ -2170,7 +2170,9 @@ function workerActivityAt(a: AgentSnap): number {
   const turns = [a.lastPromptAt, a.lastProgressAt, a.lastUserMessageAt, a.lastTurnAt];
   const clocks = turns.some((v) => v != null) ? turns : [a.updatedAt, a.lastActivityAt];
   const times = clocks.filter((v): v is string => v != null).map((v) => Date.parse(v));
-  return times.length ? Math.max(...times, Date.parse(a.createdAt ?? "1970-01-01")) : NaN;
+  if (!times.length) return NaN;
+  if (a.createdAt != null) times.push(Date.parse(a.createdAt));
+  return Math.max(...times);
 }
 
 type AgeOutGit = { unit: string; keep?: "dirty" | "unmerged" | "unknown-branch" };
@@ -6247,6 +6249,10 @@ ${detail}` : text, refs: [d.setId] };
         const cutoff = now - WORKER_AGE_OUT_MS;
         const idle = (a: AgentSnap) => ["idle", "closed"].includes(String(a.status ?? "").toLowerCase());
         const blocked = (a: AgentSnap) => a.requiresAttention || a.pendingPermissions?.length;
+        const stillWorker = (fresh: AgentSnap | null, listed: AgentSnap): fresh is AgentSnap =>
+          !!fresh && !fresh.archivedAt && !fresh.internal && fresh.labels[AUTO_ARCHIVED_LABEL] !== "1" &&
+          isExplicitWorker(fresh.labels) && !isDigestAgent(fresh.labels) && !liveDuetPainterOf(fresh, agents) &&
+          fresh.cwd === listed.cwd && ["team", "lane", "branch", "unit"].every((k) => fresh.labels[k] === listed.labels[k]);
         for (const listed of agents) {
           let a = listed;
           if (!a.id || a.archivedAt || a.internal || a.labels[AUTO_ARCHIVED_LABEL] === "1") continue;
@@ -6261,21 +6267,15 @@ ${detail}` : text, refs: [d.setId] };
             keep("duet-partner"); // idea-783: an Art Director stays while its Painter is live (same rule as closeFinishedWorker)
             continue;
           }
-          if (!where) {
-            keep("no-squad");
-            continue;
-          }
-          let idx = logIndex.get(where.team);
-          if (!idx) logIndex.set(where.team, (idx = await indexDoneEntries(where.team, authorKind)));
-          const done = idx.get(a.id);
+          if (where && !logIndex.has(where.team)) logIndex.set(where.team, await indexDoneEntries(where.team, authorKind));
+          const done = where ? logIndex.get(where.team)?.get(a.id) : undefined;
           const at = Date.parse(done?.ts ?? "");
           // Runner lists omit turn clocks. An old worker recently re-labelled by handoff
           // needs its single-agent clocks to distinguish that write from a real turn.
           if (Date.parse(a.createdAt ?? "") < cutoff && workerActivityAt(a) >= cutoff &&
               !a.lastPromptAt && !a.lastProgressAt && (!done || at < cutoff)) {
             const detail = await snap(paseo, a.id);
-            if (!detail || detail.archivedAt || detail.internal || !isExplicitWorker(detail.labels) ||
-                isDigestAgent(detail.labels) || liveDuetPainterOf(detail, agents) || detail.cwd !== a.cwd) continue;
+            if (!stillWorker(detail, a)) continue;
             a = detail;
           }
           const aged = workerActivityAt(a) < cutoff && (!done || at < cutoff);
@@ -6296,6 +6296,10 @@ ${detail}` : text, refs: [d.setId] };
             }
             unit = state.unit;
           } else {
+            if (!where) {
+              keep("no-squad");
+              continue;
+            }
             if (!idle(a)) {
               keep("not-idle");
               continue;
@@ -6316,7 +6320,7 @@ ${detail}` : text, refs: [d.setId] };
               keep("fail");
               continue;
             }
-            if (at < cutoff && workerActivityAt(a) >= cutoff) {
+            if (at < cutoff || Date.parse(a.lastPromptAt ?? "") > at) {
               keep("recent-turn"); // a stale PASS cannot close a fresh fix round
               continue;
             }
@@ -6336,10 +6340,8 @@ ${detail}` : text, refs: [d.setId] };
           if (apply) {
             // Re-read right before archiving: a fix round may have started since the list.
             const fresh = await snap(paseo, a.id);
-            if (!fresh || fresh.archivedAt || fresh.internal || fresh.labels[AUTO_ARCHIVED_LABEL] === "1" ||
-                !isExplicitWorker(fresh.labels) || isDigestAgent(fresh.labels) || liveDuetPainterOf(fresh, agents) ||
-                fresh.cwd !== a.cwd || fresh.labels.branch !== a.labels.branch || fresh.labels.unit !== a.labels.unit) continue;
-            if (aged ? !(workerActivityAt(fresh) < cutoff) : !idle(fresh) || blocked(fresh)) continue;
+            if (!stillWorker(fresh, a)) continue;
+            if (aged ? !(workerActivityAt(fresh) < cutoff) : !idle(fresh) || blocked(fresh) || Date.parse(fresh.lastPromptAt ?? "") > at) continue;
             await deps.setLabels(a.id, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((err: unknown) => log(`auto-archive marker failed for ${a.id}: ${err}`));
             try {
               await deps.archiveAgent(a.id);
@@ -6347,7 +6349,7 @@ ${detail}` : text, refs: [d.setId] };
               log(`worker sweep archive failed for ${a.id}: ${err}`);
               continue;
             }
-            appendLog(where.team, { agent: a.id, lane: where.lane, type: "metric", text: `worker-auto-archive id=${a.id} unit=${unit || a.labels.unit || "-"}${aged ? " age-out" : ""}`, refs: [a.id] });
+            if (where) appendLog(where.team, { agent: a.id, lane: where.lane, type: "metric", text: `worker-auto-archive id=${a.id} unit=${unit || a.labels.unit || "-"}${aged ? " age-out" : ""}`, refs: [a.id] });
           }
           report.archive.push(item);
           ((report.byLane[item.team] ??= {})[item.lane] ??= []).push(item.id);

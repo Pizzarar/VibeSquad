@@ -2565,6 +2565,7 @@ test(
     add("buddy", {}, "brainstorm");
     add("failed");
     add("missing-report", { cwd: undefined });
+    add("orphan", { cwd: undefined, labels: { role: "worker" } });
     add("stuck", { status: "running" });
     add("wedged", { status: "initializing", requiresAttention: true });
     add("relabelled", { createdAt: old, updatedAt: recent });
@@ -2573,6 +2574,7 @@ test(
     add("prompt", { lastPromptAt: recent });
     add("progress", { lastProgressAt: recent, lastPromptAt: old });
     add("old-pass-new-turn", { lastActivityAt: recent });
+    add("new-prompt", { lastPromptAt: recent });
     add("new-report");
     add("racing");
     const h = harness(agents, {
@@ -2588,12 +2590,13 @@ test(
       mkdirSync(join(vsHome, "teams", "vibesquad"), { recursive: true });
       const line = (agent: string, text: string, ts = old) => JSON.stringify({ agent, ts, type: "done", text, refs: [agent] }) + "\n";
       writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
-        line("failed", "FAIL: red") + line("old-pass-new-turn", "PASS") + line("new-report", "FAIL", recent));
-      const expected = ["failed", "missing-report", "stuck", "wedged", "relabelled"];
+        line("failed", "FAIL: red") + line("old-pass-new-turn", "PASS") + line("new-report", "FAIL", recent) +
+        line("new-prompt", "PASS", new Date(now - 3600_000).toISOString()));
+      const expected = ["failed", "missing-report", "orphan", "stuck", "wedged", "relabelled"];
       const dry = await h.sweepDoneWorkersReport({ now });
       assert.deepEqual(dry.archive.map((a: any) => a.id), [...expected, "racing"]);
       assert.deepEqual(h.archivedIds, []);
-      assert.deepEqual(h.setLabelsCalls, []);
+      assert.equal(h.setLabelsCalls.length, 0);
       assert.deepEqual(await h.sweepDoneWorkers(now), expected);
       assert.deepEqual(h.archivedIds, expected);
       assert.deepEqual(h.setLabelsCalls.map((x) => x.agentId), expected);
