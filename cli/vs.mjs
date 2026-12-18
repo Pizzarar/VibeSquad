@@ -2808,7 +2808,7 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
           const roster = await (b.listAgents ?? b.fetchAgents).call(b, { filter: { includeArchived: true, includeBackground: true } });
           return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map(e => e?.agent ?? e);
         }), (waiverId, review, family) => waiverAudited(readLog(identity), {
-          id: waiverId, review, family, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
+          id: waiverId, reviewerId: readId, review, family, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
         }));
     } catch (error) {
       return finish(GATE_EXIT.notReviewer, error.message);

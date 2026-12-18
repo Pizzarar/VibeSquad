@@ -21,7 +21,7 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
   }
   function active(scope) {
     const grant = current(scope);
-    return grant && grant.promiseRef === scope.promiseRef && grant.branches.includes(scope.branch) ? grant : null;
+    return grant && !grant.reserved && grant.promiseRef === scope.promiseRef && grant.branches.includes(scope.branch) ? grant : null;
   }
   function grant(caller, input) {
     if (caller?.kind !== "owner") refuse("Only the owner can waive reviewer independence", 403);
@@ -49,23 +49,41 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
 
   // Recheck object identity synchronously at final admission. A concurrent
   // spawn cannot spend a stale lookup or consume a later replacement grant.
-  function consume(waiver, { branch, base, tip, family, promiseRef }) {
-    if (!waiver || current(waiver) !== waiver) refuse("Expired, unknown or already used review waiver", 403);
+  function reserve(waiver, { branch, base, tip, family, promiseRef }) {
+    if (!waiver || waiver.reserved || current(waiver) !== waiver) refuse("Expired, unknown or already used review waiver", 403);
     if (!waiver.branches.includes(branch) || (waiver.promiseRef && promiseRef !== waiver.promiseRef))
       refuse("Wrong review chain", 403);
-    appendLog(waiver.team, { agent: "plugin", lane: waiver.lane, type: "metric",
-      text: `review-waiver used mode=waived family=${family} branch=${branch}`, refs: [waiver.id, base, tip, waiver.target] });
-    pending.delete(key(waiver));
+    const audit = (event, reviewerId = "") => appendLog(waiver.team, {
+      agent: "plugin", lane: waiver.lane, type: "metric",
+      text: `review-waiver ${event} mode=waived family=${family} branch=${branch}`,
+      refs: [waiver.id, base, tip, waiver.target, reviewerId],
+    });
+    const slot = key(waiver);
+    const reservation = { ...waiver, reserved: true };
+    audit("reserved");
+    pending.set(slot, reservation);
+    let settled = false;
+    // RunnerBackend settles once the POST returns an id, before any follow-up
+    // reads. An aborted POST frees only its own slot, with the original expiry.
+    return (reviewerId = "") => {
+      if (settled) return;
+      settled = true;
+      if (pending.get(slot) === reservation) {
+        if (reviewerId || !current(waiver)) pending.delete(slot);
+        else pending.set(slot, Object.freeze({ ...waiver }));
+      }
+      audit(reviewerId ? "used" : "released", reviewerId);
+    };
   }
-  return { grant, active, consume };
+  return { grant, active, reserve };
 }
 
 // A spent grant authorizes only the resulting protected Review stamp. The
 // verdict can be rechecked after a restart, without reviving the grant.
-export function waiverAudited(rows, { id, review, family, branch, labels, team, lane }) {
-  if (!id || labels.team !== team || labels.lane !== lane || branch.replace(/^origin\//, "") !== review.branch) return false;
+export function waiverAudited(rows, { id, reviewerId, review, family, branch, labels, team, lane }) {
+  if (!id || !reviewerId || labels.team !== team || labels.lane !== lane || branch.replace(/^origin\//, "") !== review.branch) return false;
   const records = rows.filter(r => r?.lane === lane && r.refs?.[0] === id);
-  const used = records.find(r => r.type === "metric" && r.agent === "plugin" && r.refs[1] === review.base && r.refs[2] === review.tip &&
+  const used = records.find(r => r.type === "metric" && r.agent === "plugin" && r.refs[1] === review.base && r.refs[2] === review.tip && r.refs[4] === reviewerId &&
     r.text === `review-waiver used mode=waived family=${family} branch=${review.branch}`);
   if (!used) return false;
   const target = used.refs[3];

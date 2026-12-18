@@ -2720,17 +2720,26 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     // ---- Hook 1: before agent.create ---------------------------------------
 
+    type Dispatch = { lease?: any; settleWaiver?: (id?: string) => void };
     stops.push(
-      server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string) => Promise<void>, token: string) => void }) => {
+      server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string) => Promise<void>, token?: string) => void }) => {
         const t0 = Date.now();
         const st = stepTimer() as StepTimer & { team?: string; lane?: string };
-        let lease: any;
+        const dispatch: Dispatch = {};
         try {
-          const out = await beforeAgentCreate(ctx, st, value => { lease = value; });
-          if (lease) ctx.onDispatch?.(id => id ? slots.bind(lease.token, id) : slots.releasePending(lease.token), lease.token);
+          const out = await beforeAgentCreate(ctx, st, dispatch);
+          const { lease, settleWaiver } = dispatch;
+          if (settleWaiver && !ctx.onDispatch) throw new Error("Review waiver requires runner dispatch confirmation");
+          if (lease || settleWaiver) ctx.onDispatch?.(async id => {
+            try { settleWaiver?.(id); }
+            finally {
+              if (lease) await (id ? slots.bind(lease.token, id) : slots.releasePending(lease.token));
+            }
+          }, lease?.token);
           return out;
         } catch (err) {
-          if (lease) await slots.releasePending(lease.token).catch(e => log(`dispatch rollback failed: ${e}`));
+          try { dispatch.settleWaiver?.(); } catch (e) { log(`waiver release audit failed: ${e}`); }
+          if (dispatch.lease) await slots.releasePending(dispatch.lease.token).catch(e => log(`dispatch rollback failed: ${e}`));
           const failure = err as any;
           if (failure?.code === "NO_ELIGIBLE_POOL") {
             const labels = ctx.request.labels ?? ctx.request.config?.labels ?? {};
@@ -2762,7 +2771,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
       }),
     );
-    const beforeAgentCreate = async ({ request, reviewCaller }: { request: any; reviewCaller?: () => Promise<any> }, st: StepTimer & { team?: string; lane?: string }, onReserve: (lease: any) => void) => {
+    const beforeAgentCreate = async ({ request, reviewCaller }: { request: any; reviewCaller?: () => Promise<any> }, st: StepTimer & { team?: string; lane?: string }, dispatch: Dispatch) => {
         const config: any = request.config ?? {};
         const env = (request as any).env as Record<string, string> | undefined;
         const rawReqLabels = ((request as any).labels ?? config?.labels) as Labels | undefined;
@@ -4141,7 +4150,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             explicitPick: Boolean(explicitPick || (legacyReviewPinned && !reqLabels.schedule)),
           });
           const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
-          onReserve(await slots.reserve(pool, key, q, undefined, noticeKey));
+          dispatch.lease = await slots.reserve(pool, key, q, undefined, noticeKey);
         }
         if (admission.replaceModel) {
           next.model = finalModel;
@@ -4156,7 +4165,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (waived) {
             if (!waiver || waiver.team !== spawnTeamId || waiver.lane !== (crunchLane || spawnLoc?.lane))
               throw new Error("Review waiver scope changed");
-            reviewWaivers.consume(waiver, { branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise });
+            dispatch.settleWaiver = reviewWaivers.reserve(waiver, { branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise });
           }
           const duty = waived ? "Owner waived reviewer independence for this Tier A" : "Tier A requires independent";
           next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;

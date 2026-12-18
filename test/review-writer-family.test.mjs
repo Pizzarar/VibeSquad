@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
@@ -2180,6 +2181,31 @@ test("beforeAgentCreate admits Review and UX Review for a Codex writer at 96% an
   }
 })());
 
+// Exercise the real dispatch settlement path. Only the runner transport is fake.
+async function waiverDispatch(before, request, failure) {
+  let posted;
+  const backend = new RunnerBackend({
+    client: {
+      requireRunning: async () => {},
+      request: async (method, path, body) => {
+        assert.equal(method, "POST");
+        assert.equal(path, "/agents");
+        if (failure === "post") throw new Error("runner refused create");
+        posted = body;
+        return { id: "rn-apply-review" };
+      },
+    },
+    hooks: { before: (_, ctx) => before(ctx) },
+  });
+  backend.fetchAgent = async id => {
+    if (failure === "fetch") throw new Error("failed to fetch created reviewer");
+    const { team, lane, role, profile, labels } = posted.meta;
+    return { agent: { id, config: posted, labels: { team, lane, role, profile, ...labels } } };
+  };
+  backend.refreshLaneWhosHere = async () => {};
+  return backend.createAgent(request);
+}
+
 test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with exact range verdict and Gemini follow-up", withEnv(async env => {
   const { repo, agents } = evFixture(env, { geminiCommits: true });
   Object.assign(agents[0], { provider: "codex", model: "gpt-6.3-astra" });
@@ -2195,12 +2221,12 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
     writeFileSync(join(dir, "log.jsonl"), JSON.stringify({ ts: authRef, type: "decision", agent: "owner",
       text: "review-override-auth caller=rn-des18 lane=vibesquad" }) + "\n");
     const model = "claude-opus-5-5";
-    const spawn = (extra = {}, who = caller) => inspectSpawn(ctx => h.before({ ...ctx, reviewCaller: async () => who }), {
+    const spawn = (extra = {}, who = caller, failure) => waiverDispatch(ctx => h.before({ ...ctx, reviewCaller: async () => who }), {
       config: { title: "Review", cwd: repo, provider: "claude", model }, prompt: "review this diff",
       labels: LABELS("Review", { stakes: "tierA-invariant", stakesReason: "Apply state machine",
         "vs.override-reason": "independent family capped", "vs.override-auth-ref": authRef,
         [ROUTE_OVERRIDE_LABEL]: "provider=claude model=" + model, ...extra }),
-    });
+    }, failure);
     const refusal = /pinned provider "claude" is the writer's own family; Tier A requires an independent reviewer across the full promise \(writer=claude\+codex\)/;
     await assert.rejects(spawn({ [CLAUDE_CROSS_LABEL]: "mode=waived", "vs.review-waiver": "fake" }), refusal);
     const grant = target => h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, reason: "Gemini capped", ...target });
@@ -2212,6 +2238,9 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
     await assert.rejects(spawn({}, { ...caller, lane: "other" }), refusal);
     await assert.rejects(spawn({ profile: "UX Review" }), refusal);
     await assert.rejects(spawn({ reviewRange: "master..other" }), refusal);
+    await assert.rejects(spawn({}, caller, "post"), /runner refused create/);
+    assert.ok(metricLines(env.vsHome).some(t => t.includes("review-waiver released mode=waived")));
+    assert.equal(metricLines(env.vsHome).some(t => t.includes("review-waiver used")), false);
     const out = await spawn({ unit: EV_UNIT, reviewRange: "master..HEAD" });
     const tip = evGit(repo, ["rev-parse", "HEAD"]);
     const base = evGit(repo, ["rev-parse", "master"]);
@@ -2222,7 +2251,7 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
     assert.ok(out.config.systemPrompt.includes(base + ".." + tip));
     assert.ok(metricLines(env.vsHome).some(t => t.includes("review-waiver used mode=waived family=claude")));
     await assert.rejects(spawn(), refusal);
-    const reviewer = { ...out.config, labels: { ...out.labels, "vs.spawn-configured": "1" }, id: "rn-apply-review" };
+    const reviewer = { ...out.config, labels: out.labels, id: out.id };
     await h.created(reviewer);
     await h.created(reviewer);
     assert.equal(cards.length, 1);
@@ -2270,9 +2299,10 @@ test("idea-2726: writer relabelling cannot extend a promise waiver to another br
   try {
     await h.attachPaseo(agents);
     h.stop.grantReviewWaiver(owner, { ...scope, promiseRef, branches: ["another-approved", EV_UNIT], reason: "independent family capped" });
-    const spawn = ref => h.spawn({ provider: "claude", cwd: repo }, {
+    const spawn = (ref, failure) => waiverDispatch(routingFixture(h.before), {
+      config: { title: "Review", provider: "claude", cwd: repo }, prompt: "review",
       labels: LABELS("Review", { stakes: "tierA-security", "vs.promise-ref": ref }),
-    });
+    }, failure);
     evGit(repo, ["checkout", "-q", "-b", "unrelated"]);
     await assert.rejects(spawn(promiseRef), REFUSED);
     Object.assign(agents[1].labels, scope, { branch: "unrelated", "vs.promise-ref": promiseRef });
@@ -2281,8 +2311,9 @@ test("idea-2726: writer relabelling cannot extend a promise waiver to another br
     delete agents[1].labels.branch;
     delete agents[1].labels["vs.promise-ref"];
     await assert.rejects(spawn("proposal:other"), REFUSED);
-    const out = await spawn(promiseRef);
-    assert.match(out.labels[CLAUDE_CROSS_LABEL], /mode=waived/);
+    // Once the runner returned an id, a failed follow-up read must not free the grant.
+    await assert.rejects(spawn(promiseRef, "fetch"), /failed to fetch created reviewer/);
+    assert.ok(metricLines(env.vsHome).some(t => t.includes("review-waiver used mode=waived")));
     await assert.rejects(spawn(promiseRef), REFUSED);
   } finally { h.stop?.(); }
 }));

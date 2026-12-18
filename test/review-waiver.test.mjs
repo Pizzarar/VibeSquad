@@ -69,10 +69,10 @@ test("one exact scope, no forged/replayed waiver or concurrent second use", () =
   assert.throws(() => book.grant(owner, input), /pending/);
   for (const change of [{ team: "x" }, { lane: "x" }, { branch: "desk-apply-a3" }])
     assert.equal(book.active({ ...input, ...change }), null);
-  assert.throws(() => book.consume({ ...grant }, use), /unknown/);
-  assert.throws(() => book.consume(grant, { ...use, branch: "different" }), /Wrong review chain/);
-  book.consume(grant, use);
-  assert.throws(() => book.consume(second, use), /used/);
+  assert.throws(() => book.reserve({ ...grant }, use), /unknown/);
+  assert.throws(() => book.reserve(grant, { ...use, branch: "different" }), /Wrong review chain/);
+  book.reserve(grant, use)("rn-review");
+  assert.throws(() => book.reserve(second, use), /used/);
   assert.equal(book.active(input), null);
 });
 
@@ -85,7 +85,7 @@ test("promise expires at seven days and cannot spend a replacement", () => {
   advance(7 * 86400_000);
   assert.equal(book.active(target), null);
   const replacement = book.grant(owner, target);
-  assert.throws(() => book.consume(grant, use), /Expired/);
+  assert.throws(() => book.reserve(grant, use), /Expired/);
   assert.equal(book.active(target), replacement);
 });
 
@@ -105,14 +105,17 @@ test("only the owner decision and matching server consumption together can attes
   const { book, log } = fixture();
   const promiseRef = "proposal:a2";
   const grant = book.grant(owner, { ...input, promiseRef });
-  const verify = (rows, review = use) => waiverAudited(rows, { ...scope, labels: scope, id: grant.id,
+  const verify = (rows, review = use, reviewerId = "rn-review") => waiverAudited(rows, { ...scope, reviewerId, labels: scope, id: grant.id,
     review, family: use.family, branch: use.branch });
   assert.equal(verify(log), false);
-  assert.throws(() => book.consume(grant, { ...use, promiseRef: "proposal:other" }), /Wrong review chain/);
-  book.consume(grant, { ...use, promiseRef });
+  assert.throws(() => book.reserve(grant, { ...use, promiseRef: "proposal:other" }), /Wrong review chain/);
+  const settle = book.reserve(grant, { ...use, promiseRef });
+  assert.equal(verify(log), false);
+  settle("rn-review");
+  assert.equal(verify(log, use, "rn-other"), false);
   assert.equal(verify(log), true);
   assert.equal(verify(log.slice(1)), false);
-  assert.equal(verify([{ ...log[0], agent: "rn-fake" }, log[1]]), false);
+  assert.equal(verify([{ ...log[0], agent: "rn-fake" }, ...log.slice(1)]), false);
   assert.equal(verify(log, { ...use, base: "different" }), false);
   assert.equal(verify(log, { ...use, tip: "different" }), false);
 });
@@ -134,8 +137,40 @@ test("promise branch list is immutable and shares one use across all approved br
   assert.equal(lookup("desk-apply-a4"), null);
   assert.equal(lookup("desk-apply-a2-copy"), null);
   assert.throws(() => book.grant(owner, { ...target, branches }), /pending/);
-  assert.throws(() => book.consume(grant, { ...use, promiseRef, branch: "desk-apply-a4" }), /Wrong review chain/);
-  book.consume(grant, { ...use, promiseRef, branch: "desk-apply-a3" });
+  assert.throws(() => book.reserve(grant, { ...use, promiseRef, branch: "desk-apply-a4" }), /Wrong review chain/);
+  book.reserve(grant, { ...use, promiseRef, branch: "desk-apply-a3" })("rn-review");
   assert.equal(lookup(input.branch), null);
   assert.equal(lookup("desk-apply-a3"), null);
+});
+
+test("aborted creation restores the original deadline and invalidates stale reservations", () => {
+  const { book, log, advance } = fixture();
+  const grant = book.grant(owner, input);
+  const settle = book.reserve(grant, use);
+  assert.equal(book.active(input), null);
+  assert.throws(() => book.reserve(grant, use), /used/);
+  assert.throws(() => book.grant(owner, input), /pending/);
+  advance(60_000);
+  settle();
+  const restored = book.active(input);
+  assert.equal(restored.id, grant.id);
+  assert.equal(restored.expires, grant.expires);
+  assert.throws(() => book.reserve(grant, use), /used/);
+  const retry = book.reserve(restored, use);
+  settle("rn-late");
+  assert.equal(book.active(input), null);
+  retry("rn-success");
+  retry();
+  assert.equal(book.active(input), null);
+  assert.deepEqual(log.slice(1).map(r => r.text.split(" ")[1]), ["reserved", "released", "reserved", "used"]);
+  assert.equal(log.at(-1).refs[4], "rn-success");
+});
+
+test("late release cannot replace a new owner decision after expiry", () => {
+  const { book, advance } = fixture();
+  const settle = book.reserve(book.grant(owner, input), use);
+  advance(7 * 86400_000);
+  const replacement = book.grant(owner, input);
+  settle();
+  assert.equal(book.active(input), replacement);
 });
