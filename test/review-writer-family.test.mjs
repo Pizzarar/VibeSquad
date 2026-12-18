@@ -10,6 +10,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
@@ -409,7 +410,7 @@ function withEnv(fn) {
   };
 }
 
-function harness({ usage = [], cappedProviders = {}, queueInboxCard, dispatchSlots, capGo = true } = {}) {
+function harness({ plugin = createPlugin, usage = [], cappedProviders = {}, queueInboxCard, dispatchSlots, capGo = true } = {}) {
   const before = new Map();
   const on = new Map();
   const server = {
@@ -423,7 +424,7 @@ function harness({ usage = [], cappedProviders = {}, queueInboxCard, dispatchSlo
     },
   };
   // These hook cases exercise the original writer families and their cross-line fallback.
-  const stop = createPlugin({
+  const stop = plugin({
     dispatchSlots,
     usageProviders: () => capGo ? [...usage, { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 }] : usage,
     cappedProviders: capGo ? { [OPENCODE_GO_POOL]: { capped: true }, ...cappedProviders } : cappedProviders,
@@ -454,7 +455,7 @@ function harness({ usage = [], cappedProviders = {}, queueInboxCard, dispatchSlo
   };
   /** idea-1798: fire agent.created for a spawned agent (the reviewer now has an id). */
   const created = (agent) => on.get("agent.created")?.({ agent }, { paseo: paseoClient });
-  return { spawn, stop, attachPaseo, created, hook: (req) => routingFixture(before.get("agent.create"))({ request: req }) };
+  return { spawn, stop, attachPaseo, created, before: before.get("agent.create"), hook: (req) => routingFixture(before.get("agent.create"))({ request: req }) };
 }
 
 const LABELS = (profile, extra = {}) => ({ team: "vibesquad", lane: "vibesquad", role: "worker", profile, ...extra });
@@ -1380,6 +1381,14 @@ test("2217 label, metric and spot-check card mark a self-review; old labels pars
   assert.match(claudeCrossSpotCheckText({ ...info, mode: "cross" }), /^Gemini spot-check after merge \(idea-1798 claude-cross\)/);
 });
 
+test("idea-2726: a waived spot-check avoids both the reviewer and writer families", () => {
+  const card = (family, writers) => claudeCrossSpotCheckText({ mode: "waived", family, writers });
+  assert.match(card("claude", ["claude", "codex"]), /^Gemini spot-check .*spawn Review \(Gemini\)/);
+  for (const text of [card("gemini", ["claude"]), card("claude", ["gemini", "claude"])]) {
+    assert.match(text, /^Cross-family spot-check .*spawn Review \(an independent family\)/);
+  }
+});
+
 const metricLines = (vsHome) => {
   const file = join(vsHome, "teams", "vibesquad", "log.jsonl");
   if (!existsSync(file)) return [];
@@ -2179,3 +2188,140 @@ test("beforeAgentCreate admits Review and UX Review for a Codex writer at 96% an
     h.stop?.();
   }
 })());
+
+// Exercise the real dispatch settlement path. Only the runner transport is fake.
+async function waiverDispatch(before, request, failure) {
+  let posted;
+  const backend = new RunnerBackend({
+    client: {
+      requireRunning: async () => {},
+      request: async (method, path, body) => {
+        assert.equal(method, "POST");
+        assert.equal(path, "/agents");
+        if (failure === "post") throw new Error("runner refused create");
+        posted = body;
+        return { id: "rn-apply-review" };
+      },
+    },
+    hooks: { before: (_, ctx) => before(ctx) },
+  });
+  backend.fetchAgent = async id => {
+    if (failure === "fetch") throw new Error("failed to fetch created reviewer");
+    const { team, lane, role, profile, labels } = posted.meta;
+    return { agent: { id, config: posted, labels: { team, lane, role, profile, ...labels } } };
+  };
+  backend.refreshLaneWhosHere = async () => {};
+  return backend.createAgent(request);
+}
+
+test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with exact range verdict and Gemini follow-up", withEnv(async env => {
+  const { repo, agents } = evFixture(env, { geminiCommits: true });
+  Object.assign(agents[0], { provider: "codex", model: "gpt-6.3-astra" });
+  const cards = [];
+  const h = harness({ usage: AGY_CAPPED_USAGE.filter(u => u.id !== "codex"), queueInboxCard: async (body, scope) => cards.push({ body, scope }) });
+  try {
+    await h.attachPaseo(agents);
+    const scope = { team: "vibesquad", lane: "vibesquad" };
+    const caller = { ...scope, kind: "agent", role: "lead", id: "rn-des18" };
+    const authRef = new Date().toISOString();
+    const dir = join(env.vsHome, "teams", scope.team);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "log.jsonl"), JSON.stringify({ ts: authRef, type: "decision", agent: "owner",
+      text: "review-override-auth caller=rn-des18 lane=vibesquad" }) + "\n");
+    const model = "claude-opus-5-5";
+    const spawn = (extra = {}, who = caller, failure) => waiverDispatch(ctx => h.before({ ...ctx, reviewCaller: async () => who }), {
+      config: { title: "Review", cwd: repo, provider: "claude", model }, prompt: "review this diff",
+      labels: LABELS("Review", { stakes: "tierA-invariant", stakesReason: "Apply state machine",
+        "vs.override-reason": "independent family capped", "vs.override-auth-ref": authRef,
+        [ROUTE_OVERRIDE_LABEL]: "provider=claude model=" + model, ...extra }),
+    }, failure);
+    const refusal = /pinned provider "claude" is the writer's own family; Tier A requires an independent reviewer across the full promise \(writer=claude\+codex\)/;
+    await assert.rejects(spawn({ [CLAUDE_CROSS_LABEL]: "mode=waived", "vs.review-waiver": "fake" }), refusal);
+    const grant = target => h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, reason: "Gemini capped", ...target });
+    grant({ branch: "other" });
+    await assert.rejects(spawn(), refusal);
+    const waiver = grant({ branch: EV_UNIT });
+    await assert.rejects(spawn({ "vs.override-auth-ref": "fake" }), /REVIEW_OVERRIDE_UNAUTHORIZED|unauthorized/i);
+    await assert.rejects(spawn({ unit: "other" }), refusal);
+    await assert.rejects(spawn({}, { ...caller, lane: "other" }), refusal);
+    await assert.rejects(spawn({ profile: "UX Review" }), refusal);
+    await assert.rejects(spawn({ reviewRange: "master..other" }), refusal);
+    await assert.rejects(spawn({}, caller, "post"), /runner refused create/);
+    assert.ok(metricLines(env.vsHome).some(t => t.includes("review-waiver released mode=waived")));
+    assert.equal(metricLines(env.vsHome).some(t => t.includes("review-waiver used")), false);
+    const out = await spawn({ unit: EV_UNIT, reviewRange: "master..HEAD" });
+    const tip = evGit(repo, ["rev-parse", "HEAD"]);
+    const base = evGit(repo, ["rev-parse", "master"]);
+    assert.equal(out.config.model, model);
+    assert.equal(out.labels["vs.review-writers"], "claude+codex");
+    assert.equal(out.labels.reviewRange, undefined);
+    assert.match(out.labels[CLAUDE_CROSS_LABEL], new RegExp("mode=waived .*scope=waiver:" + waiver.id));
+    assert.ok(out.config.systemPrompt.includes(base + ".." + tip));
+    assert.ok(metricLines(env.vsHome).some(t => t.includes("review-waiver used mode=waived family=claude")));
+    await assert.rejects(spawn(), refusal);
+    const reviewer = { ...out.config, labels: out.labels, id: out.id };
+    await h.created(reviewer);
+    await h.created(reviewer);
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].scope.meta.claudeCross.mode, "waived");
+    assert.match(cards[0].body.ideas[0], /Gemini spot-check after merge.*mode=waived.*spawn Review \(Gemini\)/);
+    // Bind the CLI's home to this fixture, independent of earlier imports.
+    const { commandVerdict } = await import("../cli/vs.mjs?waiver");
+    const verdict = async (branch = EV_UNIT, stamp = out.labels[CLAUDE_CROSS_LABEL]) =>
+      commandVerdict({ ...scope, _: [reviewer.id], branch, cwd: repo }, () => ({ withBackend: (_, fn) => fn({
+        fetchAgent: async () => ({ agent: { ...reviewer, labels: { ...out.labels, [CLAUDE_CROSS_LABEL]: stamp } } }),
+        fetchAgentTimeline: async () => ({ entries: [{ item: { type: "assistant_message", text: "PASS 0/0/0 " + tip } }] }),
+        listAgents: async () => agents,
+      }) }), { out: () => {}, err: () => {} });
+    assert.equal(await verdict(), 0);
+    assert.equal(await verdict(EV_UNIT, out.labels[CLAUDE_CROSS_LABEL].replace(waiver.id, "fake")), 4);
+    evGit(repo, ["branch", "other", tip]);
+    assert.equal(await verdict("other"), 4);
+  } finally { h.stop?.(); }
+}));
+
+test("idea-2726: writer relabelling cannot extend a promise waiver to another branch at the same tip", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const scope = { team: "vibesquad", lane: "vibesquad" };
+  const promiseRef = "proposal:apply";
+  const { upsertProposal, authorizeProposalBuild } = await import("../server/proposals.mjs");
+  const { createWork } = await import("../server/studio-scheduler.mjs");
+  const { allocateSlots } = await import("../server/studio-allocator.mjs");
+  writeFileSync(join(env.vsHome, "teams.json"), JSON.stringify({ teams: [
+    { id: scope.team, lanes: [{ id: scope.lane, path: repo }] },
+  ] }));
+  const owner = { kind: "owner", id: "owner" };
+  const opts = { homeDir: env.vsHome, rootDir: repo, baseDir: repo, appendLog() {} };
+  const promise = { kind: "deliver", direction: "ship", accountableLead: scope.lane,
+    acceptanceScene: "preview", completionCondition: "approved", spendingLimit: { maxUsd: 2 } };
+  await upsertProposal(scope.team, scope.lane, { title: "Apply", id: "apply", promise }, owner, repo, repo);
+  await authorizeProposalBuild(scope.team, scope.lane, { proposalId: "apply", revision: 1 }, owner, repo, repo);
+  await createWork({ project: scope.team, lane: scope.lane, kind: "deliver", promiseRef }, opts);
+  await allocateSlots(opts);
+  const oldRoot = process.env.VIBESQUAD_ROOT;
+  process.env.VIBESQUAD_ROOT = repo;
+  const { createPlugin: plugin } = await import("../server/hooks/agent-duties.ts?waiver");
+  if (oldRoot === undefined) delete process.env.VIBESQUAD_ROOT;
+  else process.env.VIBESQUAD_ROOT = oldRoot;
+  const h = harness({ plugin, usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+  try {
+    await h.attachPaseo(agents);
+    h.stop.grantReviewWaiver(owner, { ...scope, promiseRef, branches: ["another-approved", EV_UNIT], reason: "independent family capped" });
+    const spawn = (ref, failure) => waiverDispatch(routingFixture(h.before), {
+      config: { title: "Review", provider: "claude", cwd: repo }, prompt: "review",
+      labels: LABELS("Review", { stakes: "tierA-security", "vs.promise-ref": ref }),
+    }, failure);
+    evGit(repo, ["checkout", "-q", "-b", "unrelated"]);
+    await assert.rejects(spawn(promiseRef), REFUSED);
+    Object.assign(agents[1].labels, scope, { branch: "unrelated", "vs.promise-ref": promiseRef });
+    await assert.rejects(spawn(promiseRef), REFUSED);
+    evGit(repo, ["checkout", "-q", EV_UNIT]);
+    delete agents[1].labels.branch;
+    delete agents[1].labels["vs.promise-ref"];
+    await assert.rejects(spawn("proposal:other"), REFUSED);
+    // Once the runner returned an id, a failed follow-up read must not free the grant.
+    await assert.rejects(spawn(promiseRef, "fetch"), /failed to fetch created reviewer/);
+    assert.ok(metricLines(env.vsHome).some(t => t.includes("review-waiver used mode=waived")));
+    await assert.rejects(spawn(promiseRef), REFUSED);
+  } finally { h.stop?.(); }
+}));

@@ -16,7 +16,7 @@
 export { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal } from "./review-eligibility.mjs";
 import path from "node:path";
 import { isTemporaryExclusion } from "./headroom-spill.mjs";
-import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
+import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
@@ -992,12 +992,14 @@ function capRouteFamilies(caps) {
  * B3: the preconditions of a `family` cross-line review that do not depend on the reviewer: "" when met, else why not
  * (writer-not-<family> | writer-family-unknown | uncapped:<route families>). `writersUnresolved` = some writer run's
  * family is unknown (it may be any family, any line): never a grant.
- * @param {{family?: string, writers?: string[], writersUnresolved?: boolean, stakes?: string, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @param {{waived?: boolean, family?: string, writers?: string[], writersUnresolved?: boolean, stakes?: string, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
  */
-export function crossLineBlocker({ family = "", writers = [], writersUnresolved = false, caps = [], disabled = new Set(), stakes = "" } = {}) {
+export function crossLineBlocker({ waived = false, family = "", writers = [], writersUnresolved = false, caps = [], disabled = new Set(), stakes = "" } = {}) {
   const fam = canonicalFamily(family);
   if (!fam || !Array.isArray(writers) || !writers.includes(fam)) return `writer-not-${fam || "?"}`;
   if (writersUnresolved) return "writer-family-unknown";
+  // Waive only independence. The caller still checks the actual reviewer model, tier and availability.
+  if (waived && isTierAStakes(stakes)) return "";
   const capped = capRouteFamilies(caps);
   const open = crossCapFamilies(fam, stakesTier(stakes) ?? "mid").filter((f) => !disabled.has(f) && !capped.has(f));
   if (open.length) return `uncapped:${open.join("+")}`;
@@ -1027,8 +1029,8 @@ export function claudeWriterModelsKnown({ writerModels = [], writerModelsKnown =
  * Same contract and rules as claudeCrossVerdict (below), with the family's own lines. At tierA the reviewer's line must be
  * a tierA review line (familyReviewLines) or one of the family's tierAArms (Claude Fable, its pre-B3 grant), else
  * tierA-no-<line> (rn-f91a6592780e M1: codex nano, gemini carbon/argon are refused, not just the weakest review line).
- * @param {{family?: string, reviewerModel?: string, stakes?: string, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
- * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self", family: string}}
+ * @param {{waived?: boolean, family?: string, reviewerModel?: string, stakes?: string, writers?: string[], writersUnresolved?: boolean, writerModels?: string[], records?: string[][], writerModelsKnown?: boolean, disabled?: Set<string>, caps?: string[] | Set<string> | Record<string, any>}} [opts]
+ * @returns {{ok: boolean, reason: string, reviewer: string, mode: "" | "cross" | "self" | "waived", family: string}}
  */
 export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "", ...pre } = {}) {
   const fam = canonicalFamily(family);
@@ -1045,6 +1047,7 @@ export function crossLineVerdict({ family = "", reviewerModel = "", stakes = "",
   const lines = familyReviewLines(fam, stakes);
   if (!lines.length) return no("reviewer-model-unknown"); // a family with no review lines never reviews itself
   if (isTierAStakes(stakes) && !lines.includes(reviewer) && !tierAArms.includes(reviewer)) return no(`tierA-no-${reviewer}`);
+  if (pre.waived && isTierAStakes(stakes)) return yes("waived");
   const lineList = (xs) => (Array.isArray(xs) ? xs.filter((m) => familyLineIds.includes(m)) : []);
   // rn-3a89ae2c810d M1: each looked-up branch's record on its own (resolveWriterFamilies records); never merged.
   const records = Array.isArray(pre.records) ? pre.records.map(lineList) : null;
@@ -1102,14 +1105,14 @@ export function claudeCrossVerdict(opts = {}) {
  */
 export const CLAUDE_CROSS_LABEL = "vs.claude-cross";
 
-/** idea-2217: the claude-cross mode token ("self" only when said; anything else is "cross", the idea-1798 grant). */
-const crossMode = (mode) => (mode === "self" ? "self" : "cross");
+/** Only explicit self or owner-waived stamps change the legacy cross mode. */
+const crossMode = (mode) => (mode === "waived" || mode === "self" ? mode : "cross");
 
 /** B3: a cross-line family token ("" / unknown = claude, the idea-1798 label had none). */
 const crossFamily = (family) => canonicalFamily(family) || DEFAULT_REVIEW_FAMILY;
 
 /**
- * CLAUDE_CROSS_LABEL value: `reviewer=<line> mode=<cross|self> model=<id> writers=<a+b> scope=<s> branch=<b> tip=<sha>`,
+ * CLAUDE_CROSS_LABEL value: `reviewer=<line> mode=<cross|self|waived> model=<id> writers=<a+b> scope=<s> branch=<b> tip=<sha>`,
  * plus ` family=<f>` for a non-Claude cross-line review (B3; a Claude one keeps the idea-1798 text byte for byte).
  * @param {{family?: string, reviewer?: string, mode?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
  */
@@ -1145,7 +1148,7 @@ export function parseClaudeCrossLabel(raw) {
 const capsText = (fam) => (MODEL_FAMILIES[fam]?.legacyCrossMetricCaps ?? crossCapFamilies(fam)).join(",");
 
 /**
- * The `review-writer: claude-cross mode=<cross|self> ...` metric line (idea-2217: mode=self = a same-model review).
+ * The `review-writer: claude-cross mode=<cross|self|waived> ...` metric line (idea-2217: mode=self = a same-model review).
  * B3: a non-Claude family reads `review-writer: cross-line family=<f> mode=...` with that family's caps.
  * @param {{family?: string, reviewer?: string, mode?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
  */
@@ -1154,7 +1157,7 @@ export function claudeCrossMetricText({ family = DEFAULT_REVIEW_FAMILY, reviewer
   const head = MODEL_FAMILIES[fam]?.legacyCrossReview ? "review-writer: claude-cross" : `review-writer: cross-line family=${fam}`;
   return (
     `${head} mode=${crossMode(mode)} reviewer=${reviewer || "?"}${model ? `(${model})` : ""} writers=${writers.join("+") || "?"}` +
-    ` scope=${scope || "branch"} caps=${capsText(fam)} branch=${branch || "?"} tip=${tip || "unknown"}`
+    ` scope=${scope || "branch"} caps=${mode === "waived" ? "waived" : capsText(fam)} branch=${branch || "?"} tip=${tip || "unknown"}`
   );
 }
 
@@ -1164,6 +1167,16 @@ export function claudeCrossMetricText({ family = DEFAULT_REVIEW_FAMILY, reviewer
  * @param {{family?: string, branch?: string, tip?: string, reviewerId?: string, reviewer?: string, mode?: string, writers?: string[]}} [info]
  */
 export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branch = "", tip = "", reviewerId = "", reviewer = "", mode = "cross", writers = [] } = {}) {
+  if (mode === "waived") {
+    // Match the spot-check pool that idle-lane-kick watches for a cap reset.
+    const spotFamily = modelRowByKey("GEMINI_TOP_MODEL").family;
+    const target = family === spotFamily || writers.includes(spotFamily) ? "" : familyLabel(spotFamily);
+    return (
+      `${target || "Cross-family"} spot-check after merge (owner waiver, mode=waived): branch ${branch} tip ${tip} was reviewed by ` +
+      `${reviewerId} (${family} ${reviewer}) on ${writers.join("+")}-written work. Once caps reset, spawn Review ` +
+      `(${target || "an independent family"}) on the full range ending at ${tip} and log its verdict.`
+    );
+  }
   const self = crossMode(mode) === "self";
   const fam = crossFamily(family);
   if (!MODEL_FAMILIES[fam]?.legacyCrossReview) {

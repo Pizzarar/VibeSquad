@@ -516,6 +516,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
     family,
     writers,
     writersUnresolved,
+    waived: data.waived === true,
     writerModels: data.models ?? [],
     ...(Array.isArray(data.records) ? { records: data.records } : {}),
     writerModelsKnown: data.modelsKnown === true,
@@ -548,7 +549,7 @@ function crossLineRoute({ family, data, writers, writersUnresolved = false, caps
   const selfOk = judged.filter((j) => j.v.mode === "self");
   const self =
     selfOk.find((j) => !knownLines.includes(j.v.reviewer)) ?? selfOk.find((j) => !recordLines.includes(j.v.reviewer)) ?? selfOk[0];
-  const model = (cross ?? self)?.m;
+  const model = (cross ?? self ?? judged.find(j => j.v.mode === "waived"))?.m;
   if (!model) {
     if (explicit && judged[0]) return { refused: judged[0].v.reason };
     // rn-3a89ae2c810d M1: records that disagree make the unpinned review wait too; say why (fix the labels).

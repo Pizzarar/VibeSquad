@@ -133,7 +133,8 @@ import {
   resolveRegisteredModel,
   supportsRequestModality,
 } from "../provider-registry.mjs";
-import { inspectReview, promiseWriters, reviewStamp } from "../review-risk.mjs";
+import { createReviewWaivers } from "../review-waiver.mjs";
+import { inspectReview, matchReviewWaiver, promiseWriters, reviewStamp } from "../review-risk.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -2160,6 +2161,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
   return function contribute(server: PluginServerContext) {
     // Read per use (mtime-cached): a snapshot here missed lanes registered after load.
     const currentTeams = () => loadTeams();
+    const reviewWaivers = createReviewWaivers({
+      appendLog,
+      laneExists: (team: string, lane: string) => currentTeams().find(t => t.id === team)
+        ?.lanes?.some(l => l.id === lane && !isRemovedLane(l)),
+    });
     const lifetime = new AbortController();
     const timers = new Set<ReturnType<typeof setTimeout>>();
     const stops: (() => void)[] = [];
@@ -2714,17 +2720,26 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     // ---- Hook 1: before agent.create ---------------------------------------
 
+    type Dispatch = { lease?: any; settleWaiver?: (id?: string) => void };
     stops.push(
-      server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string) => Promise<void>, token: string) => void }) => {
+      server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string) => Promise<void>, token?: string) => void }) => {
         const t0 = Date.now();
         const st = stepTimer() as StepTimer & { team?: string; lane?: string };
-        let lease: any;
+        const dispatch: Dispatch = {};
         try {
-          const out = await beforeAgentCreate(ctx, st, value => { lease = value; });
-          if (lease) ctx.onDispatch?.(id => id ? slots.bind(lease.token, id) : slots.releasePending(lease.token), lease.token);
+          const out = await beforeAgentCreate(ctx, st, dispatch);
+          const { lease, settleWaiver } = dispatch;
+          if (settleWaiver && !ctx.onDispatch) throw new Error("Review waiver requires runner dispatch confirmation");
+          if (lease || settleWaiver) ctx.onDispatch?.(async id => {
+            try { settleWaiver?.(id); }
+            finally {
+              if (lease) await (id ? slots.bind(lease.token, id) : slots.releasePending(lease.token));
+            }
+          }, lease?.token);
           return out;
         } catch (err) {
-          if (lease) await slots.releasePending(lease.token).catch(e => log(`dispatch rollback failed: ${e}`));
+          try { dispatch.settleWaiver?.(); } catch (e) { log(`waiver release audit failed: ${e}`); }
+          if (dispatch.lease) await slots.releasePending(dispatch.lease.token).catch(e => log(`dispatch rollback failed: ${e}`));
           const failure = err as any;
           if (failure?.code === "NO_ELIGIBLE_POOL") {
             const labels = ctx.request.labels ?? ctx.request.config?.labels ?? {};
@@ -2756,7 +2771,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
       }),
     );
-    const beforeAgentCreate = async ({ request, reviewCaller }: { request: any; reviewCaller?: () => Promise<any> }, st: StepTimer & { team?: string; lane?: string }, onReserve: (lease: any) => void) => {
+    const beforeAgentCreate = async ({ request, reviewCaller }: { request: any; reviewCaller?: () => Promise<any> }, st: StepTimer & { team?: string; lane?: string }, dispatch: Dispatch) => {
         const config: any = request.config ?? {};
         const env = (request as any).env as Record<string, string> | undefined;
         const rawReqLabels = ((request as any).labels ?? config?.labels) as Labels | undefined;
@@ -2922,6 +2937,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const refuseTierAReviewModel = (model: string) => {
           throw reviewTierARefusal(requestedProfileName || matchedProfile?.name || "Review", model);
         };
+        let waiver: ReturnType<typeof reviewWaivers.active> = null;
+        let waived = false;
         const risk = reviewSpawn ? await inspectReview(cwd, { ...reqLabels, stakes: stakesRaw }) : null;
         if (risk) {
           stakesRaw = risk.stakes;
@@ -2950,6 +2967,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (risk?.elevated && risk.tip) {
             try {
               const families = await promiseWriters(cwd, writerLabels, risk, await loadAgents());
+              if (isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name })) {
+                waiver = await matchReviewWaiver(reviewWaivers, { reviewCaller, labels: reqLabels, env, cwd, review: risk });
+              }
               promise = { families, branch: risk.branch, tip: risk.tip };
             } catch (error) {
               logReviewerIneligible("unknown", "refused");
@@ -3029,7 +3049,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const crossJudge = (family: string, model: string, stakes = stakesRaw) => {
           const d = crossData(family);
           return crossLineVerdict({
-            family,
+            family, waived: Boolean(waiver),
             writers: reviewWriter!.families,
             writersUnresolved: reviewWriter!.unresolved === true,
             writerModels: d.writerModels,
@@ -3043,7 +3063,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         };
         /** roleSpawnProfile `crossLines`: { [family]: { models, records, modelsKnown } } for every writer family. */
         const crossLinesArg = () => {
-          if (!reviewWriter || risk?.elevated) return null;
+          if (!reviewWriter) return null;
+          if (risk?.elevated) return waiver
+            ? Object.fromEntries(reviewWriter.families.map(f => [f, { waived: true }])) : null;
           const out: Record<string, { models: string[]; records: string[][]; modelsKnown: boolean }> = {};
           for (const f of new Set([DEFAULT_REVIEW_FAMILY, ...Object.keys(reviewWriter.lines ?? {})])) {
             if (f === undefined) continue;
@@ -3052,7 +3074,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           return out;
         };
-        const crossOk = (family: string, model: string) => !risk?.elevated && Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model).ok;
+        const crossOk = (family: string, model: string) => (!risk?.elevated || Boolean(waiver)) && Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model).ok;
         /** idea-2217: why a `family` reviewer model is refused (names the free lines for a pinned writer line); "" otherwise. */
         const crossWhy = (family: string, model: string) =>
           Boolean(family) && reviewWriter?.families.includes(family) && reviewFamilyOf(crossLineProviderOf(family), model) === family
@@ -4013,11 +4035,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (admission.review && reviewWriter?.families.length) {
           const finalMaybeWriter = admission.possibleFamilies.filter((f: string) => reviewWriter!.families.includes(f));
           const pinned = [admission.provider, finalModel].filter(Boolean).join("/") || finalFam || "unknown";
-          if (risk?.elevated && (!finalFam || finalMaybeWriter.length || reviewWriter.families.includes(finalFam))) {
+          const onWriter = finalFam && reviewWriter.families.includes(finalFam);
+          if (risk?.elevated && (!finalFam || finalMaybeWriter.length || (onWriter && !waiver))) {
             logReviewerIneligible(finalFam, "refused");
             throw Object.assign(new Error(`Tier A requires an independent reviewer (writer=${reviewWriter.families.join("+")})`), { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true });
           }
-          const verdict = finalFam && reviewWriter.families.includes(finalFam)
+          const verdict = onWriter
             ? crossJudge(finalFam, finalModel, admission.stakes) : null;
           if (verdict?.ok) {
             // idea-1798 claude-cross (B3: cross-line, any family): allowed. Metric line now; the spot-check is queued once the
@@ -4031,24 +4054,28 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const out = String(r?.ok ? r.out ?? "" : "").trim();
               if (/^[0-9a-f]{40,64}$/.test(out)) tip = out;
             }
+            waived = verdict.mode === "waived";
+            if (risk?.elevated && !(waived && waiver)) throw new Error("Tier A requires an independent reviewer");
+            const scope = reviewWriter.scope?.includes("range") ? "range" : reviewWriter.scope || "branch";
             const info = {
               family: finalFam,
               reviewer: verdict.reviewer,
               // idea-2217: mode=self = a binding same-model review (every review line wrote, or the writer models are unknown).
               mode: verdict.mode,
               model: finalModel,
-              writers: crossData(finalFam).writerModels,
-              scope: reviewWriter.scope ? (reviewWriter.scope.includes("range") ? "range" : reviewWriter.scope) : "branch",
+              writers: waived ? reviewWriter.families : crossData(finalFam).writerModels,
+              scope: waived && waiver ? `waiver:${waiver.id}` : scope,
               branch: tipBranch,
               tip,
             };
-            logProfileMetric(reqLabels, cwd, claudeCrossMetricText(info), reqAgentId ? [reqAgentId] : []);
+            // A waiver is only audited once all gates pass. Never cache it under a reusable title/cwd.
+            if (!waived) logProfileMetric(reqLabels, cwd, claudeCrossMetricText(info), reqAgentId ? [reqAgentId] : []);
             const crossText = claudeCrossLabelText(info);
-            if ((request as any).labels) {
+            if (waived || (request as any).labels) {
               nextReqLabels = { ...(nextReqLabels ?? reqLabels), [CLAUDE_CROSS_LABEL]: crossText };
               changed = true;
             }
-            claudeCrossSpawns.set(reqAgentId || `${title}::${cwd}`, { text: crossText, at: Date.now() });
+            if (!waived) claudeCrossSpawns.set(reqAgentId || `${title}::${cwd}`, { text: crossText, at: Date.now() });
           } else if (verdict) {
             const name = requestedProfileName || matchedProfile?.name || "Review";
             const text = formatReviewWaits({ writer: reviewWriter.families, pinned, crossReason: verdict.reason, family: finalFam });
@@ -4123,7 +4150,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             explicitPick: Boolean(explicitPick || (legacyReviewPinned && !reqLabels.schedule)),
           });
           const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
-          onReserve(await slots.reserve(pool, key, q, undefined, noticeKey));
+          dispatch.lease = await slots.reserve(pool, key, q, undefined, noticeKey);
         }
         if (admission.replaceModel) {
           next.model = finalModel;
@@ -4135,7 +4162,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
           if (config.labels) next.labels = nextReqLabels;
-          next.systemPrompt = `${next.systemPrompt ?? ""}\nTier A requires independent full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
+          if (waived) {
+            if (!waiver || waiver.team !== spawnTeamId || waiver.lane !== (crunchLane || spawnLoc?.lane))
+              throw new Error("Review waiver scope changed");
+            dispatch.settleWaiver = reviewWaivers.reserve(waiver, { branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise });
+          }
+          const duty = waived ? "Owner waived reviewer independence for this Tier A" : "Tier A requires independent";
+          next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           envChanged = changed = true;
         }
@@ -6314,6 +6347,7 @@ ${detail}` : text, refs: [d.setId] };
     (dispose as any).scanLogs = scanLogs;
     (dispose as any).watchSets = watch;
     (dispose as any).sweepDoneWorkers = sweepDoneWorkers;
+    (dispose as any).grantReviewWaiver = reviewWaivers.grant;
     (dispose as any).sweepDoneWorkersReport = sweepDoneWorkersReport;
     (dispose as any).sweepStaleDigests = sweepStaleDigests;
     (dispose as any).handoffCoordinator = handoffCoordinator;
