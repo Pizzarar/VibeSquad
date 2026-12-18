@@ -131,7 +131,7 @@ test("createManagedWorktree + sweepMergedWorktrees removes merged clean worktree
 test("cleanupProjectsFolder never touches products, removes merged spam, and moves unmerged spam to the sanctuary", () => {
   const root = mkdtempSync(join(tmpdir(), "vs-projects-"));
   const sanctuary = join(root, "sanctuary");
-  const env = { VIBESQUAD_WORKTREES_DIR: sanctuary };
+  const env = { ...process.env, VIBESQUAD_WORKTREES_DIR: sanctuary };
   try {
     const projects = join(root, "projects");
     mkdirSync(projects, { recursive: true });

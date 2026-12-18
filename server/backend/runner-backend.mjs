@@ -468,23 +468,33 @@ export function listRunnerAgentsSync({ env = process.env, requireComplete = fals
   for (const dir of dirs) {
     const ids = runnerLogIds(dir);
     if (!ids) {
-      if (requireComplete) throw new Error("runner agent directory unreadable");
+      if (requireComplete) throw new Error(`cannot read runner log directory ${path.basename(dir)}`);
       continue;
     }
     // The shared index covers the standard roster. Custom logs can have the same IDs, so fold them separately.
     if (isForbiddenRealHome(dir) && dir !== agentsDir) throw new Error("runner agent directory unavailable to tests");
     const folded = dir === agentsDir ? indexedFoldSync(home, ids, ROSTER_FOLD, { requireReadable: requireComplete }) : ids.map((id) => {
       const file = path.join(dir, `${id}.jsonl`);
-      if (!fs.statSync(file).isFile()) throw new Error("runner agent log unreadable");
       const state = newFoldState();
-      for (const line of fs.readFileSync(file, "utf8").split("\n")) feedFoldLine(state, line);
+      try {
+        if (!fs.statSync(file).isFile()) throw new Error("not a regular file");
+        for (const line of fs.readFileSync(file, "utf8").split("\n")) feedFoldLine(state, line);
+      } catch (err) {
+        throw new Error(`cannot read runner log ${id}.jsonl`, { cause: err });
+      }
       return { id, state };
     });
-    if (requireComplete && (folded.length !== ids.length || folded.some(({ state }) => typeof state.created?.cwd !== "string" || !state.created.cwd.trim() || state.invalidLine))) {
-      throw new Error("runner roster incomplete");
-    }
     for (const { id, state } of folded) {
-      const agent = finishFold(id, state, home, env, liveness);
+      if (requireComplete && (typeof state.created?.cwd !== "string" || !state.created.cwd.trim() || state.invalidLine)) {
+        throw new Error(`incomplete runner log ${id}.jsonl`);
+      }
+      let agent;
+      try {
+        agent = finishFold(id, state, home, env, liveness);
+      } catch (err) {
+        if (requireComplete) throw new Error(`invalid runner record in ${id}.jsonl`, { cause: err });
+        throw err;
+      }
       if (agent) agents.push(agent);
     }
   }

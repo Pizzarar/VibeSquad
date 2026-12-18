@@ -1,7 +1,7 @@
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -10,7 +10,7 @@ import { Runner } from "../runner/runner.mjs";
 import { createServer, writeDiscovery } from "../runner/server.mjs";
 import { RunnerClient } from "../server/backend/runner-client.mjs";
 import { RunnerBackend } from "../server/backend/runner-backend.mjs";
-import { archiveWorktree, cleanupProjectsFolder, removeSweptWorktree, removeTeamWorktrees, sweepAllRepos, ZERO_COMMIT_HOLD_MS } from "../server/team-worktrees.mjs";
+import { ARCHIVE_LEDGER_FILE, archiveWorktree, cleanupProjectsFolder, defaultGit, removeSweptWorktree, removeTeamWorktrees, sweepAllRepos, ZERO_COMMIT_HOLD_MS } from "../server/team-worktrees.mjs";
 import { pruneStaleTipWorktrees, removeTempWorktree } from "../server/sync-runtime.mjs";
 import { runHeavyInWorker } from "../server/worktree-autosweep.mjs";
 
@@ -66,8 +66,14 @@ test("a partially unreadable roster keeps the worktree", (t) => {
   recordAgent(root, "idle");
   const unreadable = join(agentsDir, "rn-268200000002.jsonl");
   writeFileSync(unreadable, "truncated log");
-  t.after(() => rmSync(unreadable, { force: true }));
-  assert.deepEqual(removeSweptWorktree(repo, wt), { removed: false, reason: "live-cwd-unknown" });
+  t.after(() => rmSync(unreadable, { recursive: true, force: true }));
+  const warnings = t.mock.method(console, "warn", () => {});
+  const reason = "live-cwd-unknown (incomplete runner log rn-268200000002.jsonl)";
+  assert.deepEqual(removeSweptWorktree(repo, wt), { removed: false, reason });
+  assert.match(warnings.mock.calls[0].arguments[0], /rn-268200000002\.jsonl/);
+  rmSync(unreadable);
+  mkdirSync(unreadable);
+  assert.deepEqual(removeSweptWorktree(repo, wt), { removed: false, reason: "live-cwd-unknown (cannot read runner log rn-268200000002.jsonl)" });
   assert.ok(existsSync(wt));
 });
 
@@ -82,9 +88,12 @@ test("team deletion keeps the worktree and its branch", (t) => {
 
 test("projects cleanup keeps a live linked checkout when merged or unmerged", (t) => {
   const { root, wt } = fixture(t);
-  recordAgent(wt, "parked");
+  const env = { ...process.env, VIBESQUAD_HOME: join(root, "other-home"), VIBESQUAD_WORKTREES_DIR: join(root, "sanctuary") };
+  const dir = join(env.VIBESQUAD_HOME, "runner", "agents");
+  mkdirSync(dir, { recursive: true });
+  recordAgent(wt, "parked", { file: join(dir, agentId + ".jsonl") });
   function check() {
-    const row = cleanupProjectsFolder(root, { apply: true }).items.find((item) => item.path === wt);
+    const row = cleanupProjectsFolder(root, { apply: true, env }).items.find((item) => item.path === wt);
     assert.deepEqual([row.action, row.reason], ["kept", "live-cwd"]);
     assert.ok(existsSync(wt));
     return row;
@@ -177,10 +186,11 @@ test("auto-sweep worker keeps a worktree that gained a run after the tick took i
 });
 
 test("retention keeps the checkout and rolls back its archive ref when a run appears late", (t) => {
-  const { repo, wt } = fixture(t);
+  const { root, repo, wt } = fixture(t);
   let checks = 0;
   const result = archiveWorktree(repo, wt, {
     branch: "unit",
+    ledgerRoot: root,
     beforeRef: () => {
       if (++checks === 2) recordAgent(wt, "idle");
       return null;
@@ -189,6 +199,39 @@ test("retention keeps the checkout and rolls back its archive ref when a run app
   assert.deepEqual(result, { archived: false, reason: "live-cwd", ref: "refs/vs-archive/unit" });
   assert.equal(git(["for-each-ref", "refs/vs-archive/unit"], repo), "");
   assert.ok(existsSync(wt));
+  const [archive, rollback] = readFileSync(join(root, ARCHIVE_LEDGER_FILE), "utf8").trim().split("\n").map(JSON.parse);
+  assert.equal(archive.op, "archive");
+  assert.equal(rollback.op, "archive-rollback");
+  assert.equal(rollback.commit, archive.commit);
+  assert.equal(rollback.rolledBack, true);
+  assert.equal(rollback.reason, "live-cwd");
+});
+
+test("retention writes the archive ledger before the forced git removal", (t) => {
+  const { root, repo, wt } = fixture(t);
+  let refAtRemoval;
+  const result = archiveWorktree(repo, wt, {
+    branch: "unit",
+    ledgerRoot: root,
+    git: (args, cwd, opts) => {
+      if (args.includes("--force") && args.includes("remove")) {
+        refAtRemoval = JSON.parse(readFileSync(join(root, ARCHIVE_LEDGER_FILE), "utf8")).ref;
+      }
+      return defaultGit(args, cwd, opts);
+    },
+  });
+  assert.equal(result.removed, true);
+  assert.equal(refAtRemoval, result.ref);
+});
+
+test("retention keeps the checkout when it cannot write the archive ledger", (t) => {
+  const { root, repo, wt } = fixture(t);
+  writeFileSync(join(root, ARCHIVE_LEDGER_FILE), "");
+  t.mock.method(console, "warn", () => {});
+  const result = archiveWorktree(repo, wt, { branch: "unit", ledgerRoot: join(root, ARCHIVE_LEDGER_FILE) });
+  assert.equal(result.reason, "archive-ledger-unwritable");
+  assert.ok(existsSync(wt));
+  assert.equal(git(["for-each-ref", result.ref], repo), "");
 });
 
 test("restart sync keeps a live tip worktree during stale-cache and current-build cleanup", (t) => {
@@ -217,6 +260,6 @@ test("worktree removal honors a parked run in a runner's custom log directory", 
   recordAgent(wt, "parked", { file });
   assert.deepEqual(removeSweptWorktree(repo, wt, { env }), { removed: false, reason: "live-cwd" });
   rmSync(custom, { recursive: true });
-  assert.deepEqual(removeSweptWorktree(repo, wt, { env }), { removed: false, reason: "live-cwd-unknown" });
+  assert.deepEqual(removeSweptWorktree(repo, wt, { env }), { removed: false, reason: "live-cwd-unknown (cannot read runner log directory custom-agent-dir)" });
   assert.ok(existsSync(wt));
 });

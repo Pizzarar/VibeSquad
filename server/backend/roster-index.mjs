@@ -262,10 +262,13 @@ function* scan(home, ids, fold, requireReadable = false) {
         const file = path.join(dir, `${id}.jsonl`);
         st = fs.statSync(file);
         if (requireReadable) {
-          if (!st.isFile()) continue;
+          if (!st.isFile()) throw new Error("not a regular file");
           fs.accessSync(file, fs.constants.R_OK);
         }
-      } catch { continue; }
+      } catch {
+        if (requireReadable) throw new Error(`cannot read runner log ${id}.jsonl`);
+        continue;
+      }
       stats.set(id, { st, at });
       pending += Math.max(0, st.size - resumeAt(index.get(id), st));
       yield "tick";
@@ -295,8 +298,18 @@ function* scan(home, ids, fold, requireReadable = false) {
         try { state = fold.load(e.state); } catch { state = null; }
       }
       if (!state) {
-        const r = yield* foldOne(path.join(dir, `${id}.jsonl`), st, at, e, fold);
-        if (!r) { changed = true; continue; }
+        let r;
+        try {
+          r = yield* foldOne(path.join(dir, `${id}.jsonl`), st, at, e, fold);
+        } catch (err) {
+          if (requireReadable) throw new Error(`cannot read runner log ${id}.jsonl`, { cause: err });
+          throw err;
+        }
+        if (!r) {
+          if (requireReadable) throw new Error(`cannot read runner log ${id}.jsonl`);
+          changed = true;
+          continue;
+        }
         ({ entry, result: state } = r);
         changed = true;
       }

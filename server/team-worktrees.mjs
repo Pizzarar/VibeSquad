@@ -1153,19 +1153,28 @@ export const cwdHoldsWorktree = (wtPath, cwds) => (cwds ?? []).some((c) => c && 
 export function lockUnusedWorktree(wtPath, { env = process.env } = {}) {
   const home = runnerHome(env);
   let release;
-  let reason = "live-cwd-unknown";
+  let reason;
   try {
-    if (!isForbiddenRealHome(home)) {
-      release = acquireWorktreeRunLock(join(home, "agents"));
-      if (!release) return { reason: "live-cwd-busy" };
-      const cwds = liveAgentCwds(listRunnerAgentsSync({ env, requireComplete: true }));
-      if (cwds.every(isAbsolute)) {
-        if (!cwdHoldsWorktree(wtPath, cwds)) return { release };
-        reason = "live-cwd";
-      }
+    if (isForbiddenRealHome(home)) throw new Error("runner home unavailable to tests");
+    release = acquireWorktreeRunLock(join(home, "agents"));
+    if (!release) return { reason: "live-cwd-busy" };
+    const agents = listRunnerAgentsSync({ env, requireComplete: true });
+    const now = Date.now();
+    const cwds = liveAgentCwds(agents, { now });
+    const invalidCwd = cwds.find((cwd) => !isAbsolute(cwd));
+    if (invalidCwd) {
+      const agent = agents.find((a) => a.cwd?.trim() === invalidCwd && liveAgentCwds([a], { now }).length);
+      throw new Error(`relative cwd in ${agent.id}.jsonl`);
     }
-  } catch {
-    // A partial roster can hide the run that holds this worktree.
+    if (!cwdHoldsWorktree(wtPath, cwds)) return { release };
+    reason = "live-cwd";
+  } catch (err) {
+    // A partial roster can hide a run. Keep the diagnostic on one line, without echoing host paths from fs errors.
+    const detail = err?.code
+      ? `cannot read ${err.path ? basename(err.path) : "runner state"} (${err.code})`
+      : String(err?.message ?? err).split(/\r?\n/, 1)[0];
+    reason = `live-cwd-unknown (${detail})`;
+    console.warn(`[vibesquad] worktree cleanup kept checkout: ${reason}`);
   }
   release?.();
   return { reason };
@@ -1969,7 +1978,7 @@ export function cleanupProjectsFolder(
     const base = { path: dirPath, kind: "worktree", branch: branch || null, clean, merged };
     if (clean && merged) {
       if (apply) {
-        const [result] = removeTeamWorktrees([{ path: dirPath, branch }], { git, exists });
+        const [result] = removeTeamWorktrees([{ path: dirPath, branch }], { git, exists, env });
         items.push(result.worktree === "removed" ? { ...base, action: "removed-merged" } : { ...base, action: "kept", reason: result.reason });
       } else {
         items.push({ ...base, action: "would-remove-merged" });
@@ -1977,7 +1986,7 @@ export function cleanupProjectsFolder(
     } else {
       const targetPath = resolveManagedWorktreePath(repoRoot, basename(dirPath), env);
       if (apply && clean) {
-        const guard = lockUnusedWorktree(dirPath);
+        const guard = lockUnusedWorktree(dirPath, { env });
         if (guard.reason) {
           items.push({ ...base, action: "kept", reason: guard.reason });
           continue;
@@ -2314,12 +2323,14 @@ const archiveRef = (unit) => `${ARCHIVE_REF_PREFIX}${unit}`;
 const refExists = (git, repo, ref) => tryGit(git, ["rev-parse", "--verify", "--quiet", ref], repo) !== null;
 
 function appendLedger(root, entry) {
-  if (!root) return;
+  if (!root) return true;
   try {
     mkdirSync(root, { recursive: true });
     appendFileSync(join(root, ARCHIVE_LEDGER_FILE), JSON.stringify(entry) + "\n");
+    return true;
   } catch (e) {
     console.warn(`[vibesquad] archive ledger not written: ${e?.message ?? e}`);
+    return false;
   }
 }
 
@@ -2411,18 +2422,21 @@ export function archiveWorktree(
     tryGit(git, ["update-ref", "-d", ref, commit], repoRoot);
     return keep("changed-during-archive");
   }
-  // The re-capture walks the whole tree again (seconds on a big target/): re-check live cwd + lock right before removal.
+  const entry = { op: "archive", unit, repo: resolve(repoRoot), path: base, branch, head: plan.head, ref, commit, at: new Date(now).toISOString() };
+  if (!appendLedger(ledgerRoot, entry)) {
+    tryGit(git, ["update-ref", "-d", ref, commit], repoRoot);
+    return keep("archive-ledger-unwritable");
+  }
+  const rollback = (reason) => {
+    const rolledBack = tryGit(git, ["update-ref", "-d", ref, commit], repoRoot) !== null;
+    appendLedger(ledgerRoot, { ...entry, op: "archive-rollback", rolledBack, reason });
+    return keep(reason);
+  };
+  // The re-capture walks the whole tree again. Re-check the live CWD and sweep lock before removing.
   const why2 = beforeRef ? beforeRef() : null;
-  if (why2) {
-    tryGit(git, ["update-ref", "-d", ref, commit], repoRoot);
-    return keep(why2);
-  }
+  if (why2) return rollback(why2);
   const res = removeSweptWorktree(repoRoot, base, { git, buildOutput: sc.buildDirs ?? [], force: true });
-  if (res.reason?.startsWith("live-cwd")) {
-    tryGit(git, ["update-ref", "-d", ref, commit], repoRoot);
-    return keep(res.reason);
-  }
-  appendLedger(ledgerRoot, { op: "archive", unit, repo: resolve(repoRoot), path: base, branch, head: plan.head, ref, commit, at: new Date(now).toISOString() });
+  if (res.reason?.startsWith("live-cwd")) return rollback(res.reason);
   if (res.removed) tryGit(git, ["worktree", "prune"], repoRoot);
   return { archived: true, ref, commit, removed: res.removed, ...(res.removed ? {} : { removeReason: res.reason }) };
 }

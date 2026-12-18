@@ -2,6 +2,7 @@
 // and server/backend/runner-client.mjs (starting.lock, held only while one process spawns the runner).
 import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import path from 'node:path';
+import { inspectProcess, START_TOLERANCE_MS } from './children.mjs';
 
 export const STALE_START_LOCK_MS = 15000;
 // How long a live runner.lock holder that has not published runner.json yet counts as booting. A boot folds every agent log
@@ -145,7 +146,7 @@ export function acquireStartLock(file, { staleMs = STALE_START_LOCK_MS, alive = 
     const info = readLock(file);
     let age;
     try { age = Date.now() - statSync(file).mtimeMs; } catch { continue; } // vanished: retry
-    if (info && alive(info.pid) && age < staleMs) return false;
+    if (info && alive(info.pid, info) && age < staleMs) return false;
     if (!info && age < 1000) return false; // created but not yet written
     if (!stealStaleLock(file, info, { pid, alive, onSteal, guardStaleMs, createOpts })) return false;
   }
@@ -154,10 +155,17 @@ export function acquireStartLock(file, { staleMs = STALE_START_LOCK_MS, alive = 
 
 export const WORKTREE_CLEANUP_BUSY = 'worktree cleanup is in progress; retry shortly';
 
-// Serializes worktree removal with log events that can add a live cwd. A live holder never expires.
-export function acquireWorktreeRunLock(agentsDir) {
+// A recycled PID must not keep a stale lock alive. A matching or unverifiable owner still holds it.
+export function acquireWorktreeRunLock(agentsDir, { alive = pidAlive, inspect = inspectProcess } = {}) {
   const file = path.join(agentsDir, '.worktree-run.lock');
-  return acquireStartLock(file, { staleMs: Infinity }) ? () => releaseLock(file) : null;
+  const ownerAlive = (pid, { startedAt }) => {
+    if (!alive(pid)) return false;
+    // Skip process inspection for normal short contention and for sibling threads of this process.
+    if (pid === process.pid || Date.now() - startedAt < START_TOLERANCE_MS) return true;
+    const createdMs = inspect(pid)?.createdMs;
+    return !Number.isFinite(createdMs) || createdMs <= startedAt + START_TOLERANCE_MS;
+  };
+  return acquireStartLock(file, { staleMs: Infinity, alive: ownerAlive }) ? () => releaseLock(file) : null;
 }
 
 const WORKTREE_LOG_DIRS_FILE = '.worktree-log-dirs.json';
@@ -220,7 +228,7 @@ function stealStaleLock(file, seen, { pid, alive, onSteal, guardStaleMs, createO
     try { age = Date.now() - statSync(file).mtimeMs; } catch { return true; } // released meanwhile: retry the create
     if (seen ? !sameHolder(now, seen) : now || age < 1000) return true; // replaced meanwhile: re-judge it
     if (seen) {
-      try { onSteal?.(seen, alive(seen.pid) ? "stale" : "dead"); } catch {} // a failed record must not wedge the lock
+      try { onSteal?.(seen, alive(seen.pid, seen) ? "stale" : "dead"); } catch {} // a failed record must not wedge the lock
     }
     rmSync(file, { force: true });
     return true;
