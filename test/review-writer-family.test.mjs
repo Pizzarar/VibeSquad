@@ -2412,6 +2412,13 @@ test("idea-2739: writer and reviewer match the same live promise, including expi
     assert.equal(await match({ "vs.promise-ref": "proposal:other" }), null);
     assert.equal(await match({ "vs.promise-ref": undefined }), null);
     assert.equal(await match({ branch: "another" }), null);
+    if (review) {
+      assert.equal(await match({}, async () => {
+        evGit(repo, ["checkout", "-q", "-b", "another"]);
+        return owner;
+      }), null);
+      evGit(repo, ["checkout", "-q", EV_UNIT]);
+    }
     now = original.expires;
     assert.equal(await match(), null);
     grant();
@@ -2420,6 +2427,33 @@ test("idea-2739: writer and reviewer match the same live promise, including expi
     assert.equal(await match(), null);
   }
 }));
+
+test("idea-2739: expiry during writer reservation refuses dispatch and rolls the lease back", t => withEnv(async env => {
+  const { repo } = evFixture(env);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const slots = createDispatchSlots({ clock: () => 0 });
+  let reserved = false;
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED, dispatchSlots: {
+    ...slots, reserve: async (...args) => {
+      const lease = await slots.reserve(...args);
+      reserved = true;
+      now += 7 * 86400_000;
+      return lease;
+    },
+  } });
+  try {
+    const scope = { team: "vibesquad", lane: "vibesquad" };
+    h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, branch: EV_UNIT, reason: "capped" });
+    await assert.rejects(waiverDispatch(routingFixture(h.before), {
+      config: { title: "Implement", provider: "claude", cwd: repo }, prompt: "implement Apply",
+      labels: LABELS("Implement", { stakes: "tierA-security", "vs.allow-main-checkout": "1",
+        [ROUTE_OVERRIDE_LABEL]: "provider=claude" }),
+    }), { code: "NO_ELIGIBLE_REVIEWER" });
+    assert.equal(reserved, true);
+    assert.equal(slots.state("claude", "implement", true).count, 0);
+  } finally { h.stop?.(); }
+})());
 
 test("idea-2739: Implement borrows exact active coverage, only Review can spend and attest it", withEnv(async env => {
   const { repo, agents } = evFixture(env);

@@ -83,8 +83,9 @@ export async function matchReviewWaiver(book, { reviewCaller, labels, env, cwd, 
   if ((env?.VS_TEAM && env.VS_TEAM !== team) || (env?.VS_LANE && env.VS_LANE !== lane)) return null;
   // A writer may have no diff yet. Always bind to the real checkout, even
   // when a label names another approved branch pointing at the same commit.
-  const branch = (await defaultGit(cwd, ["branch", "--show-current"]))?.trim();
-  if (!branch || (review && branch !== review.branch)) return null;
+  const checkout = async () => (await defaultGit(cwd, ["branch", "--show-current"]))?.trim();
+  const branch = review ? review.branch : await checkout();
+  if (!branch) return null;
   const promiseRef = labels["vs.promise-ref"] ?? env?.VS_PROMISE_REF;
   if (env?.VS_PROMISE_REF && promiseRef !== env.VS_PROMISE_REF) return null;
   const waiver = book.active({ team, lane, branch }) ||
@@ -93,6 +94,9 @@ export async function matchReviewWaiver(book, { reviewCaller, labels, env, cwd, 
   const caller = await reviewCaller?.();
   if (!(caller?.kind === "owner" || (caller?.kind === "agent" && caller.id &&
       caller.team === team && caller.lane === lane))) return null;
+  // Verify the inspected Review branch after the asynchronous caller lookup.
+  // Writers repeat this match at final admission, after acquiring a slot.
+  if (review && await checkout() !== branch) return null;
   if ([labels.branch, labels.unit].some(name => name && String(name).replace(/^origin\//, "") !== branch)) return null;
   for (const key of REVIEW_RANGE_LABEL_KEYS) {
     if (!labels[key]) continue;
