@@ -78,6 +78,9 @@ test("unit dispatch passes only the live reviewed pair, injects parent decisions
   assert.equal(f.git("rev-parse", "feature"), f.base);
   assert.deepEqual(f.calls.map(a => a.profile), ["Implement", "Review"]);
   assert.equal(f.calls[1].labels.writerFamily, "codex");
+  assert.equal(f.calls[1].labels["vs.review-base"], receipt.base);
+  assert.equal(f.calls[1].labels["vs.review-tip"], receipt.tip);
+  assert.ok(f.calls[1].prompt.includes("numeric H/M/L and " + f.range()));
   for (const a of f.calls) {
     assert.match(a.prompt, /Compact controls/);
     assert.match(a.prompt, /decision-123/);
@@ -145,17 +148,18 @@ test("controller flip, spent promise, stale assent and hold while writing block 
 });
 
 test("no assent for same-family, stale range, findings, moved target or resumed reviewer", async () => {
-  for (const reason of ["family", "range", "findings", "target", "respawn"]) {
+  for (const reason of ["family", "range", "tipOnly", "findings", "target", "respawn"]) {
     const f = await fixture();
     f.finished = agent => {
       if (agent.labels.profile !== "Review") return;
       if (reason === "family") Object.assign(agent, { provider: "codex", model: "gpt-5.4" });
-      if (reason === "range") f.answer = () => "PASS 0/0/0 " + f.base;
+      if (reason === "range") f.answer = () => "PASS 0/0/0 " + "a".repeat(40) + ".." + f.git("rev-parse", "HEAD");
+      if (reason === "tipOnly") f.answer = () => "PASS 0/0/0 " + f.git("rev-parse", "HEAD");
       if (reason === "findings") f.answer = () => "PASS 0/1/0 " + f.range();
       if (reason === "target") f.git("branch", "-f", "feature", "HEAD");
       if (reason === "respawn") agent.labels.respawnedAs = "rn-other";
     };
-    await assert.rejects(f.dispatch(), { code: { family: "REVIEW_NOT_INDEPENDENT", range: "STALE_VERDICT",
+    await assert.rejects(f.dispatch(), { code: { family: "REVIEW_NOT_INDEPENDENT", range: "STALE_VERDICT", tipOnly: "STALE_VERDICT",
       findings: "OPEN_FINDINGS", target: "STALE_BRANCH", respawn: "INVALID_WORKER" }[reason] });
     assert.equal(f.calls.length, 2);
     assert.equal(f.work().verificationSha, null);
@@ -169,6 +173,33 @@ test("uncertain launch never spawns twice and scheduler attempts disable upstrea
   await assert.rejects(f.dispatch(), { code: "SPAWN_UNCONFIRMED" });
   assert.equal(f.calls.length, 1);
   assert.deepEqual(upstreamRespawnPlan([], f.calls[0].labels, { role: "worker" }), { skip: "scheduler-owned" });
+});
+
+test("owner reset abandons only a stopped attempt and retains the grant's retry cap", async () => {
+  const f = await fixture();
+  f.answer = () => "PASS 0/0/1 " + f.range();
+  await assert.rejects(f.dispatch(), { code: "OPEN_FINDINGS" });
+  const attempt = f.work().dispatch.attempts.at(-1).id;
+  const env = { VIBESQUAD_HOME: f.opts.homeDir, VIBESQUAD_TEST_LOCK_DIR: join(f.opts.homeDir, "locks") };
+  ensureLocalToken(join(f.opts.homeDir, "local-token"));
+  const flags = parseArgs(["scheduler", "work", "reset-dispatch", f.workId, "--attempt", attempt]);
+  flags._.shift();
+  let status = "running";
+  const reset = () => commandScheduler(flags, { env, rootDir: f.opts.rootDir, withBackend: (_, fn) =>
+    fn({ listAgents: async () => [{ id: "rn-2", status }] }) });
+  await assert.rejects(commandScheduler(flags, { env: { ...env, VS_AGENT_ID: "rn-test" } }), /owner verb/);
+  await assert.rejects(reset(), { code: "DISPATCH_BUSY" });
+  status = "closed";
+  assert.equal(await reset(), 0);
+  await assert.rejects(reset(), /DISPATCH_STALE/);
+  assert.equal(f.work().dispatch, undefined);
+  await assert.rejects(f.dispatch(), { code: "STALE_BRANCH" });
+  f.git("switch", "-qc", "unit-retry", f.base);
+  await assert.rejects(f.dispatch({ retryCap: 2 }), { code: "DISPATCH_STALE" });
+  f.answer = () => "FAIL 1/0/0 " + f.range();
+  await assert.rejects(f.dispatch(), { code: "RETRY_CAP" });
+  assert.equal(f.calls.length, 4);
+  assert.equal(f.work().verificationSha, null);
 });
 
 test("CLI dispatch requires owner, rejects parallel checkout use and runs the live gate on replay", async () => {
@@ -187,7 +218,7 @@ test("CLI dispatch requires owner, rejects parallel checkout use and runs the li
   assert.deepEqual(JSON.parse(out), receipt);
 });
 
-test("owner CLI routes both roles through the live spawn hook and accepts a typed tip", async t => {
+test("owner CLI routes both roles through the live spawn hook and accepts a typed range", async t => {
   const f = await fixture();
   const env = { VIBESQUAD_ROOT: f.opts.rootDir, VIBESQUAD_HOME: f.opts.homeDir, VIBESQUAD_TEST_LOCK_DIR: join(f.opts.homeDir, "locks"),
     VIBESQUAD_SCRATCH_DIR: dirname(f.cwd) };
@@ -213,7 +244,6 @@ test("owner CLI routes both roles through the live spawn hook and accepts a type
       return a;
     },
   };
-  f.answer = () => "PASS 0/0/0 " + f.git("rev-parse", "HEAD");
   const ctx = createContext({ env, rootDir: f.opts.rootDir, withBackend: (_, fn) => fn(backend), writeLog() {} });
   const flags = parseArgs(["scheduler", "work", "dispatch", f.workId, "--cwd", f.cwd, "--target-branch", "feature"]);
   flags._.shift();

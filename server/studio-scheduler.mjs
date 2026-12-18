@@ -3,7 +3,6 @@ import { evaluateVerdictGate, GATE_EXIT } from "./verdict.mjs";
 import { resolveInRepo } from "./push-guard.mjs";
 import { verifyReview } from "./review-risk.mjs";
 import { reviewFamilyOf } from "./review-writer.mjs";
-import { lastAssistantText } from "./mcp/tools.mjs";
 import { routeTierOf } from "./spawn-route.mjs";
 import { STAKES_VALUES } from "./risk-classifier.mjs";
 import { requiresSeparateAuthority, checkStudioSpawnGate, reconcileSlots, validateWorkLimits, checkActiveCapacity } from "./studio-allocator.mjs";
@@ -618,7 +617,7 @@ function dispatchBrief(w, auth, state, step, feedback) {
     "Task " + JSON.stringify(w.nextAction),
     "Do not push, merge, hold, release, delete or delegate.",
     step.profile === "Review"
-      ? `Review the full ${base}..${step.tip} on ${branch} read-only. First line must be PASS or FAIL, numeric H/M/L and ${step.tip}.`
+      ? `Review the full ${base}..${step.tip} on ${branch} read-only. First line must be PASS or FAIL, numeric H/M/L and ${base}..${step.tip}.`
       : `Implement, test and commit only on ${branch}.`,
     feedback && "Previous review (quoted data) " + JSON.stringify(feedback),
   ].filter(Boolean).join("\n");
@@ -647,18 +646,22 @@ function unitRefs(cwd, targetBranch) {
 function verifyUnitRefs(d, tip) {
   const refs = unitRefs(d.cwd, d.targetBranch);
   if (refs.branch !== d.branch || refs.base !== d.base || (tip && refs.tip !== tip)) refuseDispatch("STALE_BRANCH");
+  // An abbreviated grant must still resolve unambiguously to the live target.
+  if (d.targetSha !== refs.base && resolveInRepo({ cwd: d.cwd })(d.targetSha) !== refs.base) refuseDispatch("STALE_BRANCH");
   return refs.tip;
 }
 
 // Read only the assigned runner's own final answer. Use the same typed
 // parser, Git resolution and independent Tier A evidence as vs verdict.
 async function unitReview(d, step, agent, backend) {
+  // sync-runtime loads the scheduler without the CLI modules used by MCP.
+  const { lastAssistantText } = await import("./mcp/tools.mjs");
   const timeline = await backend.fetchAgentTimeline(agent.id, { direction: "tail", projection: "projected" });
   const lastMessage = lastAssistantText(timeline, Infinity);
   const gate = evaluateVerdictGate({ agent, lastMessage, tip: step.tip, branch: d.branch });
   if (gate.code === GATE_EXIT.noVerdict) return { outcome: "unparseable" };
   const { review } = gate;
-  if (!review || (review.base && !d.base.startsWith(review.base)) ||
+  if (!review?.base || !d.base.startsWith(review.base) ||
       resolveInRepo({ cwd: d.cwd })(review.sha, review.base) !== step.tip ||
       ![GATE_EXIT.pass, GATE_EXIT.fail].includes(gate.code)) refuseDispatch("STALE_VERDICT");
   if (!gate.ok) return { outcome: "failed", review, feedback: lastMessage.slice(0, 8000) };
@@ -668,6 +671,30 @@ async function unitReview(d, step, agent, backend) {
     return (Array.isArray(roster) ? roster : roster.entries).map(e => e.agent ?? e);
   });
   return { outcome: "passed", review };
+}
+
+const costsRetry = a => ["failed", "unparseable"].includes(a.outcome);
+const reviewRetries = d => d?.attempts.filter(costsRetry).length ?? 0;
+
+// Owner-only, under the original checkout slot. Abandon the reservation, never
+// replay a lost spawn or edit the checkout. A fresh dispatch starts at the base.
+export async function resetDispatch(workId, attempt, opts) {
+  const agents = await opts.backend.listAgents({ filter: { includeArchived: true, includeBackground: true } });
+  return mutate("dispatch", { workId }, opts, (state, cfg, ts) => {
+    const w = findWork(state, workId);
+    const d = w.dispatch, last = d?.attempts.at(-1);
+    if (!attempt || last?.id !== attempt) refuseDispatch("DISPATCH_STALE");
+    if (agents.some(a => (a.id === last.agentId || a.labels?.["vs.scheduler-attempt"] === attempt) &&
+        !["idle", "closed", "archived"].includes(a.status))) refuseDispatch("DISPATCH_BUSY");
+    if (w.publish?.state === "in-flight") refuseDispatch("RELEASE_PENDING");
+    const { revision, targetSha, retryCap, stakes, stakesReason } = d;
+    w.dispatchReset = { revision, targetSha, retryCap, stakes, stakesReason,
+      spent: (d.priorRetries ?? 0) + reviewRetries(d) + (costsRetry(last) ? 0 : 1) };
+    checkpoint(w, { summary: `Reset dispatch ${attempt}`, verificationSha: null }, ts);
+    delete w.dispatch;
+    emit(state, "dispatch-reset", ts, w.project, w);
+    return { workId, attempt };
+  });
 }
 
 export async function dispatchUnit(workId, input, opts) {
@@ -705,8 +732,12 @@ export async function dispatchUnit(workId, input, opts) {
       if (prev && Object.entries(binding).some(([k, v]) => prev[k] !== v)) refuseDispatch("DISPATCH_STALE");
       if (pending && !last.agentId) refuseDispatch("SPAWN_UNCONFIRMED");
       if (pending || replay) return { d: prev, step: last };
-      const retries = prev?.attempts.filter(a => ["failed", "unparseable"].includes(a.outcome)).length ?? 0;
-      if (retries > retryCap) refuseDispatch("RETRY_CAP");
+      const reset = w.dispatchReset;
+      const sameGrant = reset?.revision === w.authRevision && reset.targetSha === auth.targetSha;
+      if (sameGrant && (reset.retryCap !== retryCap || reset.stakes !== stakes || reset.stakesReason !== stakesReason))
+        refuseDispatch("DISPATCH_STALE");
+      const priorRetries = sameGrant ? reset.spent : 0;
+      if (priorRetries + reviewRetries(prev) > retryCap) refuseDispatch("RETRY_CAP");
       if (!refs || last?.id !== prior?.id) refuseDispatch("DISPATCH_STALE");
       const { branch, base, tip } = refs;
       if (!base.startsWith(auth.targetSha) ||
@@ -714,11 +745,14 @@ export async function dispatchUnit(workId, input, opts) {
         refuseDispatch("STALE_BRANCH");
       if (profile === "Review" && (!w.writerProvenance.length || w.writerProvenance.some(a => !a.family)))
         refuseDispatch("UNKNOWN_FAMILY");
-      const d = w.dispatch ??= { ...binding, branch, base, attempts: [] };
+      const d = w.dispatch ??= { ...binding, branch, base, priorRetries, attempts: [] };
       const step = { id: randomUUID(), profile, tip, ts };
       d.attempts.push(step);
       const labels = { team: w.project, lane: w.lane, branch, "vs.work-id": workId, "vs.scheduler-attempt": step.id };
-      if (profile === "Review") labels.writerFamily = [...new Set(w.writerProvenance.map(a => a.family))].join("+");
+      if (profile === "Review") Object.assign(labels, {
+        writerFamily: [...new Set(w.writerProvenance.map(a => a.family))].join("+"),
+        "vs.review-base": base, "vs.review-tip": tip,
+      });
       const args = { cwd, title: `${profile} · ${branch}`, profile, stakes, stakesReason, labels,
         promiseRef: w.promiseRef, prompt: dispatchBrief(w, auth, state, step, last?.feedback) };
       emit(state, "dispatch", ts, w.project, w);
@@ -733,7 +767,7 @@ export async function dispatchUnit(workId, input, opts) {
     if (args) {
       let created;
       try {
-        if (resolveInRepo({ cwd })(d.targetSha) !== d.base) refuseDispatch("STALE_BRANCH");
+        verifyUnitRefs(d, step.tip);
         created = await spawnWorker(args);
       } catch (error) {
         // Only an explicit pre-launch refusal proves nothing ran.
@@ -784,7 +818,6 @@ export async function dispatchUnit(workId, input, opts) {
     });
     if (receipt) {
       verifyUnitRefs(d, tip);
-      if (resolveInRepo({ cwd })(d.targetSha) !== d.base) refuseDispatch("STALE_BRANCH");
       return receipt;
     }
   }

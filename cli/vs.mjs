@@ -366,7 +366,7 @@ export function parseArgs(argv) {
     "closes",
     "stepTimeout",
   ]);
-  const schedulerFields = new Set(["targetBranch", "retries", "workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
+  const schedulerFields = new Set(["targetBranch", "retries", "attempt", "workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
     "deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd",
     "deadlinePreemptWindowMs", "evidenceRefs", "reaction", "usd", "tokens", "units", "minutes"]);
   const booleans = new Set([
@@ -683,6 +683,7 @@ Usage:
   vs scheduler caps --project <project> --spend-cap-usd N
   vs scheduler work dispatch <id> --cwd <unit-worktree> --target-branch <feature> [--retries 0..2] [--stakes <s> --stakes-reason <text>]
     One-chat only. Run Implement and Review, then gate the exact branch pair without moving refs. Repeat to recheck.
+  vs scheduler work reset-dispatch <id> --attempt <last-attempt-id>  Owner abandons a stalled attempt. Redispatch from a clean base.
   vs scheduler work block|unblock <id> [--reason <text>] [--next-action <text>]
   vs scheduler work evidence-ready <id> [--summary <text>] [--evidence-refs <ref,ref>]
   vs scheduler work reaction <id> --reaction <text> [--note <text>]
@@ -4339,19 +4340,24 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
     result = await getFromVsServer(ctx, base + "/" + action + (query.size ? "?" + query : ""));
   } else if (action === "work" && /^wrk_[a-z0-9]+_[a-f0-9]{6}$/.test(value)) {
     const path = base + "/work/" + value;
-    if (target === "dispatch") {
-      if (!flags.cwd || !flags.targetBranch || (flags.retries != null && !/^[012]$/.test(flags.retries))) usage();
+    if (target === "dispatch" || target === "reset-dispatch") {
+      const reset = target === "reset-dispatch";
+      if (reset ? !flags.attempt : !flags.cwd || !flags.targetBranch || (flags.retries != null && !/^[012]$/.test(flags.retries))) usage();
       if (flags.model || flags.provider) throw new Error("scheduler dispatch does not accept routing overrides");
       if (!await hasOwnerProof(ctx)) throw new Error("scheduler dispatch requires owner proof");
-      const { dispatchUnit } = await import("../server/studio-scheduler.mjs");
-      const cwd = fs.realpathSync(flags.cwd);
+      const { dispatchUnit, getWork, resetDispatch } = await import("../server/studio-scheduler.mjs");
       const rootDir = ctx.rootDir ?? ctx.env.VIBESQUAD_ROOT ?? LANE_SPEC_ROOT;
+      const opts = { rootDir, homeDir: ctx.env.VIBESQUAD_HOME };
+      const d = reset && getWork(value, opts).dispatch;
+      if (reset && d?.attempts.at(-1)?.id !== flags.attempt) throw new Error("DISPATCH_STALE");
+      const cwd = reset ? d.cwd : fs.realpathSync(flags.cwd);
       const input = { cwd, targetBranch: flags.targetBranch, action: flags.action, kind: flags.kind,
         retryCap: Number(flags.retries ?? 1), stakes: flags.stakes, stakesReason: flags.stakesReason };
       result = await slotPool.withDispatchSlot(cwd, () => ctx.withBackend({ requireRunner: true }, async backend => {
+        if (reset) return resetDispatch(value, flags.attempt, { ...opts, backend });
         if (!await backend.hookHost()) throw new Error("scheduler dispatch requires runner spawn guards");
         return dispatchUnit(value, input, {
-          backend, rootDir, homeDir: ctx.env.VIBESQUAD_HOME,
+          ...opts, backend,
           spawnWorker: args => callTool({ ...ctx, rootDir, identity: { team: args.labels.team, lane: args.labels.lane } },
             "spawn_worker", args),
         });
