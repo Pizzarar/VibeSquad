@@ -6,21 +6,23 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { Runner } from "../runner/runner.mjs";
-import { cleanupProjectsFolder, removeSweptWorktree, removeTeamWorktrees } from "../server/team-worktrees.mjs";
+import { archiveWorktree, cleanupProjectsFolder, removeSweptWorktree, removeTeamWorktrees, sweepAllRepos } from "../server/team-worktrees.mjs";
+import { pruneStaleTipWorktrees, removeTempWorktree } from "../server/sync-runtime.mjs";
+import { runHeavyInWorker } from "../server/worktree-autosweep.mjs";
 
 const git = (args, cwd) => execFileSync("git", ["-c", "user.email=test@example.com", "-c", "user.name=Test", ...args], { cwd, encoding: "utf8", stdio: "pipe" }).trim();
 const agentsDir = join(process.env.VIBESQUAD_HOME, "runner", "agents");
 const agentId = "rn-268200000001";
 const agentFile = join(agentsDir, agentId + ".jsonl");
 
-function fixture(t) {
+function fixture(t, worktreePath = ["unit"]) {
   const root = mkdtempSync(join(tmpdir(), "vs-live-worktree-"));
   t.after(() => {
     rmSync(root, { recursive: true, force: true });
     rmSync(agentFile, { force: true });
   });
   const repo = join(root, "repo");
-  const wt = join(root, "unit");
+  const wt = join(root, ...worktreePath);
   git(["init", "-q", "-b", "master", repo], root);
   git(["commit", "-q", "--allow-empty", "-m", "base"], repo);
   git(["worktree", "add", "-q", "-b", "unit", wt], repo);
@@ -100,4 +102,65 @@ test("runner create and unarchive cannot register a live run during removal", (t
   };
   assert.deepEqual(removeSweptWorktree(repo, wt, { git: guardedGit }), { removed: true });
   assert.doesNotThrow(() => runner.unarchive(agentId));
+});
+
+test("manual apply rechecks the real roster even with a stale live-CWD snapshot", (t) => {
+  const { root, wt } = fixture(t, ["sanctuary", "repo", "unit"]);
+  recordAgent(join(wt, "nested"), "running");
+  const res = sweepAllRepos({ root: join(root, "sanctuary"), apply: true, liveCwds: [], freshGraceMs: 0 });
+  const [row] = res.repos[0].results;
+  assert.deepEqual([row.action, row.reason], ["kept", "live-cwd"]);
+  assert.ok(existsSync(wt));
+});
+
+test("auto-sweep worker keeps a worktree that gained a run after the tick took its snapshot", async (t) => {
+  const { root, repo, wt } = fixture(t, ["sanctuary", "repo", "unit"]);
+  const prev = git(["rev-parse", "HEAD"], repo);
+  git(["commit", "-q", "--allow-empty", "-m", "unit"], wt);
+  git(["merge", "-q", "--no-ff", "-m", "Merge branch 'unit'", "unit"], repo);
+  recordAgent(wt, "parked");
+  const res = await runHeavyInWorker("sweep", {
+    root: join(root, "sanctuary"),
+    groups: [{
+      repo: { name: "repo", repoRoot: repo },
+      def: { name: "master", refs: ["refs/heads/master"] },
+      moves: [{ prev, tip: git(["rev-parse", "HEAD"], repo), ref: "refs/heads/master" }],
+    }],
+    apply: true,
+    now: Date.now(),
+    liveCwds: [],
+  });
+  const [row] = res.results;
+  assert.deepEqual([row.action, row.reason], ["kept", "live-cwd"]);
+  assert.ok(existsSync(wt));
+});
+
+test("retention keeps the checkout and rolls back its archive ref when a run appears late", (t) => {
+  const { repo, wt } = fixture(t);
+  let checks = 0;
+  const result = archiveWorktree(repo, wt, {
+    branch: "unit",
+    beforeRef: () => {
+      if (++checks === 2) recordAgent(wt, "idle");
+      return null;
+    },
+  });
+  assert.deepEqual(result, { archived: false, reason: "live-cwd", ref: "refs/vs-archive/unit" });
+  assert.equal(git(["for-each-ref", "refs/vs-archive/unit"], repo), "");
+  assert.ok(existsSync(wt));
+});
+
+test("restart sync keeps a live tip worktree during stale-cache and current-build cleanup", (t) => {
+  const { root, repo, wt } = fixture(t, ["cache", "tip-live"]);
+  recordAgent(wt, "parked");
+  const logs = [];
+  const options = { log: (line) => logs.push(line), detach: () => assert.fail("live worktree must not be touched") };
+  assert.deepEqual(pruneStaleTipWorktrees(repo, join(root, "cache"), undefined, options), []);
+  assert.equal(removeTempWorktree(repo, wt, undefined, options), false);
+  assert.equal(logs.filter((line) => line.endsWith("(live-cwd)")).length, 2);
+  assert.ok(existsSync(wt));
+
+  recordAgent(wt, "parked", { archived: true });
+  assert.deepEqual(pruneStaleTipWorktrees(repo, join(root, "cache")), ["tip-live"]);
+  assert.equal(existsSync(wt), false);
 });

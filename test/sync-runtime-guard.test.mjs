@@ -1,4 +1,4 @@
-import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
+import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { execFileSync } from "node:child_process";
@@ -193,7 +193,9 @@ function fakeInstall() {
   const lad = tmp();
   const runtime = join(lad, "VibeSquad", "runtime");
   mkdirSync(runtime, { recursive: true });
-  return { runtime, env: { LOCALAPPDATA: lad, VIBESQUAD_HOME: tmp(), VIBESQUAD_RUNTIME_DIR: runtime } };
+  const home = tmp();
+  mkdirSync(join(home, "runner", "agents"), { recursive: true });
+  return { runtime, env: { LOCALAPPDATA: lad, VIBESQUAD_HOME: home, VIBESQUAD_RUNTIME_DIR: runtime } };
 }
 
 test("idea-404: untracked files in server/, cli/, runner/, public/ never reach the runtime; tracked ones and dist/ do", () => {

@@ -1,4 +1,5 @@
 // docs/PLAN_BUGS_BATCH1.md: Remove team (block 1) and archived agents out of badges (block 2).
+import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
