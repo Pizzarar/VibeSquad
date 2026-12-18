@@ -143,6 +143,7 @@ export function startTokenWatcher({
         }),
       compactStep: runCompact,
       compactCrossing,
+      getWorkerTurn: async (id) => (await runner.fetchAgent(id))?.agent,
       listAgents: async () => [...live.values()],
       getAgent: async (id) => live.get(id) ?? (await runner.fetchAgent(id).catch((err) => { if (isAgentNotFoundError(err)) return null; throw err; }))?.agent ?? null,
       deleteHeartbeat: (id) => runner.deleteHeartbeat(id),
