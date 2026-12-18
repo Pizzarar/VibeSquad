@@ -2179,8 +2179,8 @@ type AgeOutGit = { unit: string; keep?: "dirty" | "unmerged" | "unknown-branch" 
 // A local merge alone is insufficient for age-out. Check HEAD even on master
 // and detached checkouts, and include untracked files regardless of git config.
 async function ageOutGit(cwd?: string): Promise<AgeOutGit> {
-  if (!cwd) return { unit: "" };
   const unknown = { unit: "", keep: "unknown-branch" } as const;
+  if (!cwd) return unknown;
   try {
     let dir = await fs.promises.realpath(cwd);
     for (;;) {
@@ -2194,8 +2194,8 @@ async function ageOutGit(cwd?: string): Promise<AgeOutGit> {
       if (parent === dir) return { unit: "" }; // confirmed non-repository
       dir = parent;
     }
-  } catch (err: any) {
-    return err.code === "ENOENT" ? { unit: "" } : unknown;
+  } catch {
+    return unknown;
   }
   const status = await unitBranchGit(cwd, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none"]);
   if (!status.ok) return unknown;
@@ -6290,7 +6290,7 @@ ${detail}` : text, refs: [d.setId] };
               keep(state.keep);
               continue;
             }
-            // A missing cwd with a named branch is not proof the branch was merged.
+            // A named branch must match the checkout we inspected.
             const named = String(a.labels.branch || a.labels.unit || "").replace(/^origin\//, "");
             if (named && state.unit !== named) {
               keep("unknown-branch");

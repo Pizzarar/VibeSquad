@@ -2566,6 +2566,7 @@ test(
     add("buddy", {}, "brainstorm");
     add("failed");
     add("missing-report", { cwd: undefined });
+    add("missing-dir", { cwd: join(briefRoot, "nonexistent") });
     add("orphan", { cwd: undefined, labels: { role: "worker" } });
     add("stuck", { status: "running" });
     add("wedged", { status: "initializing", requiresAttention: true });
@@ -2595,9 +2596,10 @@ test(
       writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
         line("failed", "FAIL: red") + line("old-pass-new-turn", "PASS") + line("new-report", "FAIL", recent) +
         line("new-prompt", "PASS", new Date(now - 3600_000).toISOString()));
-      const expected = ["failed", "missing-report", "orphan", "stuck", "wedged", "relabelled", "stranded"];
+      const expected = ["failed", "stuck", "wedged", "relabelled", "stranded"];
       const dry = await h.sweepDoneWorkersReport({ now });
       assert.deepEqual(dry.archive.map((a: any) => a.id), [...expected, "racing"]);
+      assert.deepEqual(dry.kept["unknown-branch"].map((a: any) => a.id), ["missing-report", "missing-dir", "orphan"]);
       assert.deepEqual(h.archivedIds, []);
       assert.equal(h.setLabelsCalls.length, 0);
       assert.deepEqual(await h.sweepDoneWorkers(now), expected);
