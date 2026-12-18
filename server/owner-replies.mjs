@@ -39,17 +39,49 @@ export function liveReplyLead(agent, scope, teams) {
 }
 
 const fileFor = scope => join(home(scope.baseHome), "owner-replies", laneKey(scope) + ".json");
-function read(file) {
+const emptyState = () => ({ gen: randomUUID(), seq: 0, targets: [] });
+const validSeq = seq => Number.isSafeInteger(seq) && seq >= 0;
+const validId = id => typeof id === "string" && /^[A-Za-z0-9_-]+$/.test(id);
+const validTarget = t => validId(t?.id)
+  && [t.block, t.chips, t.adopted].every(v => v === undefined || typeof v === "string")
+  && [t.ack, t.seen, t.rejected].every(v => v === undefined || validSeq(v));
+const validReply = reply => validSeq(reply?.seq) && validId(reply.agentId)
+  && typeof reply.text === "string" && (reply.holder === undefined || validId(reply.holder));
+
+function validState(state) {
+  if (!validSeq(state?.seq) || !Array.isArray(state.targets) || !state.targets.every(validTarget)) return false;
+  if (state.gen !== undefined && (typeof state.gen !== "string" || !/^[a-f0-9-]{36}$/.test(state.gen))) return false;
+  if (state.reply !== undefined && !validReply(state.reply)) return false;
+  const p = state.pending;
+  return p === undefined || (validId(p?.id) && typeof p.nonce === "string" && p.nonce.length > 0
+    && validSeq(p.offset) && validTarget(p.target) && p.target.id === p.id
+    && (p.reply === undefined || validReply(p.reply)));
+}
+
+function read(file, laneLock) {
+  let contents;
+  try { contents = readFileSync(file, "utf8"); }
+  catch (err) {
+    if (err.code === "ENOENT") return null;
+    throw err;
+  }
   try {
-    const state = JSON.parse(readFileSync(file, "utf8"));
-    if (!Number.isSafeInteger(state.seq) || !Array.isArray(state.targets)) throw new Error("Invalid reply file");
-    return state;
-  } catch (err) { if (err.code !== "ENOENT") throw err; }
-  return { seq: 0, targets: [] };
+    const state = JSON.parse(contents);
+    if (validState(state)) return state;
+  } catch (err) { if (!(err instanceof SyntaxError)) throw err; }
+
+  // Admission only holds the input lock. The lane writer owns quarantine.
+  if (laneLock) {
+    laneLock.assertOwned();
+    const corrupt = file + ".corrupt-" + Date.now() + "-" + randomUUID();
+    renameSync(file, corrupt);
+    console.warn(`[owner-replies] Quarantined invalid reply store at ${corrupt}`);
+  }
+  return null;
 }
 
 function inputLog(scope, id) {
-  if (!/^[A-Za-z0-9_-]+$/.test(id)) throw new Error("Invalid reply target");
+  if (!validId(id)) throw new Error("Invalid reply target");
   return join(home(scope.baseHome), "runner", "agents", id + ".jsonl");
 }
 
@@ -61,8 +93,10 @@ async function received(scope, pending) {
   try {
     for await (const line of createInterface({ input: stream, crlfDelay: Infinity })) {
       if (!line.includes(pending.nonce)) continue;
-      const event = JSON.parse(line);
-      if (event.type === "input" && event.pilotReceipt === pending.nonce) return true;
+      let event;
+      try { event = JSON.parse(line); }
+      catch { continue; } // The runner cannot replay a torn input line.
+      if (event?.type === "input" && event.pilotReceipt === pending.nonce) return true;
     }
     return false;
   } finally { stream.destroy(); }
@@ -78,7 +112,7 @@ export function admitPilotInput(scope, ticket, id, accept) {
   const file = fileFor(scope);
   return withFileLock(file + ".input", async lock => {
     const state = read(file);
-    if (!matches(state, ticket, id) || await received(scope, state.pending)) {
+    if (!state || !matches(state, ticket, id) || await received(scope, state.pending)) {
       throw new Error("Stale pilot delivery");
     }
     lock.assertOwned();
@@ -103,7 +137,7 @@ export function withPilotSpawn(scope, run) {
 export function withReplyLane(scope, run) {
   const file = fileFor(scope);
   return withFileLock(file, async lock => {
-    const state = read(file);
+    let state = read(file, lock) ?? emptyState();
     const write = () => {
       lock.assertOwned();
       const tmp = file + "." + randomUUID() + ".tmp";
@@ -114,7 +148,11 @@ export function withReplyLane(scope, run) {
       state.targets = state.targets.filter(t => t.id !== target.id).concat(target);
     };
     const settle = (ticket, ok) => withFileLock(file + ".input", async () => {
-      const current = read(file);
+      const current = read(file, lock);
+      if (!current) {
+        state = emptyState();
+        return false;
+      }
       if (!matches(current, ticket, ticket.id)) throw new Error("Stale pilot acknowledgement");
       const p = current.pending;
       const delivered = ok || await received(scope, p);
@@ -145,8 +183,10 @@ export function withReplyLane(scope, run) {
       const from = agent.labels?.["vs.handoff-from"];
       const t = targetFor(agent.id);
       if (!r || ![agent.id, from].includes(r.holder ?? r.agentId)) return null;
-      if (!restore && (t.seen === r.seq || Number(agent.labels?.["vs.reply-seq"]) === r.seq)) return null;
-      return r;
+      // Existing stores keep their numeric labels until they are rebuilt.
+      const sequenceLabel = state.gen ? `${state.gen}:${r.seq}` : String(r.seq);
+      if (!restore && (t.seen === r.seq || agent.labels?.["vs.reply-seq"] === sequenceLabel)) return null;
+      return { ...r, sequenceLabel };
     }
     async function deliver({ agent, kind, chips, reply, text, send }) {
       const id = agent.id;
