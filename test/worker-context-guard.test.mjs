@@ -8,6 +8,7 @@ import { existsSync, mkdtempSync, mkdirSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { workerRepo } from "./helpers/worker-branch.mjs";
 import { startTokenWatcher, BRAINSTORM_WARN_NUDGE } from "../server/token-watch.mjs";
 import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, SOFT_FLAG_NUDGE } from "../server/lead-handoff.mjs";
 import {
@@ -195,6 +196,44 @@ test("P0: an idle (or queued) worker over the line never gets an input, even on 
   await tick();
   w.stop();
   assert.deepEqual(r.sent, []);
+});
+
+test("idea-2684: a landed tip skips wrap-up and lead pings until the branch moves", async () => {
+  const { rootDir, home } = makeEnv();
+  const git = workerRepo(rootDir);
+  const sent = [];
+  const guard = createWorkerContextGuard({
+    rootDir, currentStatus: async () => "running", getAgent: async id => lead(id),
+    sendMessage: async (id, text) => sent.push([id, text]),
+  });
+  const w = worker("rn-w", { branch: "landed" }, { cwd: rootDir, lastProgressAt: Date.now() });
+  for (const usedTokens of [WORKER_SOFT_DEFAULT, WORKER_SOFT_DEFAULT + 1, WORKER_HARD_DEFAULT]) {
+    assert.equal((await guard.evaluateWorker(w, { usedTokens })).stage, "merged");
+  }
+  assert.deepEqual(sent, []);
+  assert.deepEqual(metrics(home), []);
+  assert.equal(guard.marks[w.id], undefined);
+  git("branch", "-f", "landed", "unit");
+  const result = await guard.evaluateWorker(w, { usedTokens: WORKER_HARD_DEFAULT + 1 });
+  assert.deepEqual(result.fired, ["soft", "hard"]);
+  assert.deepEqual(sent[0], [w.id, WORKER_WRAP_NUDGE]);
+  assert.deepEqual(sent.slice(1).map(([id]) => id), ["rn-lead", "rn-lead"]);
+});
+
+test("idea-2684: unknown branch skips an old turn but a live prompt can establish recency", async () => {
+  const { rootDir } = makeEnv();
+  const sent = [];
+  const w = worker("rn-w", {}, { createdAt: Date.now() - 2 * 86400_000, updatedAt: Date.now() });
+  const live = { status: "running" };
+  const guard = createWorkerContextGuard({
+    rootDir, currentWorker: async () => live, getAgent: async id => lead(id),
+    sendMessage: async id => sent.push(id),
+  });
+  assert.equal((await guard.evaluateWorker(w, { usedTokens: WORKER_SOFT_DEFAULT })).stage, "stale");
+  assert.deepEqual(sent, []);
+  live.lastPromptAt = Date.now();
+  assert.equal((await guard.evaluateWorker(w, { usedTokens: WORKER_SOFT_DEFAULT + 1 })).stage, "soft");
+  assert.deepEqual(sent, [w.id, "rn-lead"]);
 });
 
 test("P0: a running worker crossing 150k gets exactly one wrap-up and its lead exactly one ping, plus one metric line", async () => {
