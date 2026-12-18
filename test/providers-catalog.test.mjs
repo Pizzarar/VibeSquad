@@ -5005,3 +5005,49 @@ test('matchedCohorts reports historyAvailable=false (no cells) when history is m
   assert.equal(r.asOf, null);
   assert.equal(r.excluded.total, 0);
 });
+
+// ---- idea-2759 r2 fixes
+test('matchedCohorts r2 M3: a run claimed by two merges excludes every merge involved, order-independent', () => {
+  const agents = new Map([
+    ['m3a', { agentId: 'm3a', provider: 'claude', model: 'claude-sonnet-5-5-high', cwd: '/w/ua', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 }],
+    ['m3b', { agentId: 'm3b', provider: 'claude', model: 'claude-sonnet-5-5-high', cwd: '/w/ua', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 }],
+  ]);
+  const row = (sha, id, unit = 'ua') => ({ sha, unit, mergedAtMs: T0, costUsd: 1, firstReviewVerdict: 'PASS', implementerAgentId: id, implementerProvider: 'claude', implementerModel: 'claude-sonnet-5-5' });
+  const A = row('A', 'm3a'), A2 = row('A', 'm3b'), B = row('B', 'm3a');
+  const f = matchedCohorts({ merged: [A, A2, B], agentById: agents });
+  const r = matchedCohorts({ merged: [B, A2, A], agentById: agents });
+  assert.equal(JSON.stringify(f), JSON.stringify(r));
+  assert.equal(f.cells.length, 0);
+  assert.equal(f.excluded.total, 2);
+});
+
+test('matchedCohorts r2 M1: a unit with several same-profile worked runs is excluded as multi-implementer', () => {
+  const agents = new Map([['m1', { agentId: 'm1', provider: 'claude', model: 'claude-sonnet-5-5-high', cwd: '/w/um', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 }]]);
+  const base = { sha: 'M', unit: 'um', mergedAtMs: T0, costUsd: 1, firstReviewVerdict: 'PASS', implementerAgentId: 'm1', implementerProvider: 'claude', implementerModel: 'claude-sonnet-5-5' };
+  assert.equal(matchedCohorts({ merged: [base], agentById: agents }).cells.length, 1);
+  const r = matchedCohorts({ merged: [{ ...base, implementerMultiRun: true }], agentById: agents });
+  assert.equal(r.cells.length, 0);
+  assert.equal(r.excluded.byReason['multi-implementer'], 1);
+});
+
+test('matchedCohorts r2 M2: registered agy effort-suffixed id is exported exactly; claude effort suffix strips', () => {
+  const mk = (provider, model, rec) => {
+    const agents = new Map([['x', { agentId: 'x', provider, model, cwd: '/w/ux', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 }]]);
+    return matchedCohorts({ merged: [{ sha: 'X', unit: 'ux', mergedAtMs: T0, costUsd: 1, firstReviewVerdict: 'PASS', implementerAgentId: 'x', implementerProvider: provider, implementerModel: rec }], agentById: agents });
+  };
+  assert.equal(mk('antigravity-cli', 'claude-sonnet-5-5-medium', 'claude-sonnet-5-5-medium').cells[0]?.model, 'claude-sonnet-5-5-medium');
+  assert.equal(mk('claude', 'claude-sonnet-5-5-high', 'claude-sonnet-5-5').cells[0]?.model, 'claude-sonnet-5-5');
+});
+
+test('parseLoggedStakes r2 L1: stakes=normal.invalid is not normal', () => {
+  assert.equal(parseLoggedStakes(undefined, 'stakes=normal.invalid model=x'), undefined);
+  assert.equal(parseLoggedStakes(undefined, 'stakes=normal'), 'normal');
+  assert.equal(parseLoggedStakes(undefined, 'role=implement stakes=normal, model=x'), 'normal');
+});
+
+test('matchedCohorts r2 L2: a sub-micro-dollar unit is unpriced, so every exported cell has usd > 0', () => {
+  const agents = new Map([['t', { agentId: 't', provider: 'claude', model: 'claude-sonnet-5-5-high', cwd: '/w/ut', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1e-7 }]]);
+  const r = matchedCohorts({ merged: [{ sha: 'T', unit: 'ut', mergedAtMs: T0, costUsd: 1e-7, firstReviewVerdict: 'PASS', implementerAgentId: 't', implementerProvider: 'claude', implementerModel: 'claude-sonnet-5-5' }], agentById: agents });
+  assert.equal(r.cells.length, 0);
+  assert.equal(r.excluded.byReason.unpriced, 1);
+});
