@@ -341,6 +341,11 @@ export function start() {
   started = true;
   if (DEMO) {
     set({ conn: "connected", status: "connected", error: undefined, rosterLoaded: true, agents: demoAgents(), workspaces: demoWorkspaces() as Map<string, PaseoWorkspace>, providerUsage: normalizeProviderUsage(demoProviderUsage()) });
+    // Test seam (idea-2777 e2e): patch an agent through the real store so the UI re-renders like a live update.
+    if (typeof window !== "undefined") (window as unknown as { __vsDemoPatchAgent?: unknown }).__vsDemoPatchAgent = (id: string, patch: Partial<PaseoAgent>) => {
+      const a = state.agents.get(id);
+      if (a) upsertLocalAgent({ ...a, ...patch, labels: { ...a.labels, ...patch.labels } });
+    };
     return;
   }
   // The runner stream (startRunnerBridge, below) drives conn and the roster; usage is polled on a slow timer.
