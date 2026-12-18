@@ -19,7 +19,7 @@ const stub = (name, body) => writeFileSync(join(dir, name), `import React from $
 
 const hs = (globalThis.__hs = { slots: [], i: 0 });
 globalThis.__calls = [];
-globalThis.window = { addEventListener() {}, removeEventListener() {}, setInterval: () => 0, clearInterval() {} };
+globalThis.window = { setTimeout: () => 0, clearTimeout() {}, addEventListener() {}, removeEventListener() {}, setInterval: () => 0, clearInterval() {} };
 globalThis.location = { search: "" };
 globalThis.__agents = new Map();
 globalThis.__rosterLoaded = true;
@@ -68,7 +68,7 @@ writeFileSync(join(dir, "decisionLogic.mjs"), transformSync("decisionLogic.ts", 
 writeFileSync(join(dir, "CardPayloadLine.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("CardPayloadLine.tsx", readFileSync(join(ROOT, "src", "CardPayloadLine.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 writeFileSync(join(dir, "inboxCardType.mjs"), transformSync("inboxCardType.ts", readFileSync(join(ROOT, "src", "inboxCardType.ts"), "utf8"), { lang: "ts" }).code);
 const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
-const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc, { lang: "tsx", jsx: { runtime: "classic" } })
+const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc + "\nexport { NewWaiver, ReviewWaivers, grantStatus, waiverScope };", { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
@@ -76,6 +76,7 @@ writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
   BoringDecisionDesk,
+  NewWaiver, ReviewWaivers, PhoneOwnerActions, grantStatus, waiverScope,
   useDecisionScope,
   refreshDecisions,
   resetDecisionStoreForTest,
@@ -749,7 +750,7 @@ test("waiver card explains the bound grant and requires confirmation after a sta
 
   assert.equal(button("Approve"), undefined);
   await button("Review waiver").props.onClick();
-  for (const text of [target.team, target.lane, target.branch, target.reason, preview.reviewerGate, "days after approval, or upon use"]) {
+  for (const text of [views[0].team.name, target.lane, target.branch, target.reason, "Skip cross-family review for Tier A", "1 use · expires 7 days after approval"]) {
     assert.ok(waiverDetails().includes(text), text);
   }
   button("Approve").props.onClick();
@@ -759,7 +760,7 @@ test("waiver card explains the bound grant and requires confirmation after a sta
   button("Approve").props.onClick();
   await button("Confirm waiver").props.onClick();
   assert.deepEqual(approvals, [{ cardId: item.id, verb: "review-waiver", previewHash: "vacant" }]);
-  assert.match(waiverDetails(), /Reserved.*8:00 AM ET/);
+  assert.match(waiverDetails(), /in use.*0 \/ 1 uses left.*8:00 AM ET/);
   assert.match(JSON.stringify(render()), /The waiver preview changed/);
   assert.equal(button("Approve"), undefined);
   assert.equal(button("Confirm waiver"), undefined);
@@ -832,4 +833,189 @@ test("catch-up card presents the reviewed refs and WIP and keeps a paused action
   assert.match(markup(), /main checkout has staged changes/);
   assert.ok(button("Refresh preview"));
   assert.equal(button("Approve"), undefined);
+});
+
+test("owner reviews the exact waiver before POST and can edit scope without leaking fields", async (t) => {
+  hs.slots = [];
+  t.after(() => { hs.slots = []; });
+  const requests = [];
+  const grants = [];
+  let receipt;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    requests.push([url, options.method, JSON.parse(options.body)]);
+    if (requests.length === 1) return { ok: false, status: 409, json: async () => ({ error: "Already granted" }) };
+    return { ok: true, json: async () => ({ id: "grant", expires: 12345 }) };
+  });
+  const views = [{ team: { id: "alpha", name: "Alpha", lanes: [{ id: "desk" }] } }];
+  const render = () => {
+    hs.i = 0;
+    return NewWaiver({ views, grants, onGranted: value => { receipt = value; }, disabled: false });
+  };
+  const button = name => walk(render(), n => n.type === "button" && n.props.children === name)[0].props;
+  const field = name => walk(render(), n => n.type === "label" && n.props.children[0] === name)[0].props.children[1].props;
+  const change = (name, value) => field(name).onChange({ target: { value } });
+  const preview = () => {
+    const node = walk(render(), n => !!n.props?.preview)[0];
+    return JSON.stringify(node.type(node.props));
+  };
+  button("New waiver").onClick();
+  change("Team", "alpha");
+  change("Lane", "desk");
+  change("Branch name", "discard");
+  change("Reason (required)", "discard");
+  change("Expiry", "168");
+  change("Use cap", "9");
+  change("Scope", "promise");
+  change("Promise reference", "proposal:discard");
+  button("Review waiver").onClick();
+  button("Cancel").onClick();
+  button("New waiver").onClick();
+  for (const name of ["Team", "Lane", "Branch name", "Reason (required)"]) assert.equal(field(name).value, "");
+  assert.equal(field("Scope").value, "branch");
+  assert.equal(field("Use cap").value, 1);
+  change("Scope", "promise");
+  assert.equal(field("Promise reference").value, "");
+  assert.equal(field("Use cap").value, 3);
+  change("Scope", "branch");
+  change("Team", "alpha");
+  change("Lane", "desk");
+  change("Branch name", "feature/a");
+  assert.equal(field("Expiry").value, 24);
+  assert.equal(field("Use cap").value, 1);
+  assert.equal(field("Use cap").children.length, 10);
+  change("Reason (required)", "  ");
+  assert.equal(button("Review waiver").disabled, true);
+  change("Reason (required)", "  Families capped  ");
+  button("Review waiver").onClick();
+  assert.match(preview(), /Alpha/);
+  assert.match(preview(), /Branch · feature\/a.*1 use · expires 1 day/);
+  button("Edit").onClick();
+  change("Scope", "lane");
+  assert.equal(field("Use cap").value, 3);
+  change("Expiry", "1");
+  button("Review waiver").onClick();
+  assert.match(preview(), /Lane · only branches whose writers are all in this team and lane.*3 uses · expires 1 hour/);
+  grants.push({ team: "alpha", lane: "desk", scope: "lane" });
+  assert.equal(button("Confirm waiver").disabled, true);
+  button("Edit").onClick();
+  change("Scope", "promise");
+  assert.equal(button("Review waiver").disabled, true);
+  change("Promise reference", "proposal:oak");
+  assert.equal(field("Use cap").value, 3);
+  change("Use cap", "10");
+  change("Scope", "branch");
+  assert.equal(field("Use cap").value, 10);
+  change("Scope", "promise");
+  assert.equal(field("Use cap").value, 10);
+  button("Review waiver").onClick();
+  assert.match(preview(), /Promise · proposal:oak · desk branches only · all writers must be in this team and lane with this promise reference.*10 uses · expires 1 hour/);
+  assert.deepEqual(requests, []);
+  await button("Confirm waiver").onClick();
+  assert.deepEqual(requests, [["/__vibesquad/runner/review-waiver", "POST", {
+    team: "alpha", lane: "desk", reason: "Families capped", scope: "promise",
+    promiseRef: "proposal:oak", maxUses: 10, expiresInMs: 3600000,
+  }]]);
+  assert.equal(receipt, undefined);
+  assert.match(JSON.stringify(render()), /Already granted/);
+  await button("Confirm waiver").onClick();
+  assert.equal(receipt.id, "grant");
+});
+
+test("listed promises keep their branches and remaining uses with Eastern expiry", () => {
+  const grant = { scope: "promise", promiseRef: "proposal:oak", branches: ["a", "b"], usesLeft: 2, maxUses: 3,
+    status: "pending", expires: Date.parse("2026-12-25T13:00:00Z") };
+  assert.equal(waiverScope(grant), "Promise · proposal:oak · only branches a, b");
+  assert.match(grantStatus(grant, grant.expires - 6 * 86400000), /partly used · 2 \/ 3 uses left · Expires .*8:00 AM ET · in 6d/);
+  assert.match(grantStatus({ ...grant, usesLeft: 3 }), /^unused/);
+});
+
+for (const phone of [false, true]) {
+  test(`${phone ? "Phone" : "Desktop"} Decide opens active waivers, shows earliest expiry and confirms revoke`, async t => {
+    hs.slots = [];
+    t.after(() => { hs.slots = []; });
+    const views = [{ team: { id: "alpha", name: "Alpha Squad", lanes: [{ id: "desk", name: "Desk UI" }] } }];
+    const now = Date.now();
+    const grants = [
+      { team: "alpha", lane: "desk", id: "wide", scope: "lane", expires: now + 6 * 86400000 },
+      { team: "alpha", lane: "desk", id: "one", branch: "task", expires: now + 2 * 86400000 },
+    ];
+    const deleted = [];
+    let available;
+    const onWaiverAvailability = value => { available = value; };
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      if (url !== "/__vibesquad/runner/review-waiver") return { ok: true, json: async () => ({ items: [] }) };
+      if (options?.method === "DELETE") deleted.push(JSON.parse(options.body));
+      return { ok: true, json: async () => ({ grants }) };
+    });
+    const props = phone
+      ? walk(PhoneOwnerActions({ views, onWaiverAvailability }), n => n.type === ReviewWaivers)[0].props
+      : { views, result: null, onWaiversChanged() {} };
+    hs.slots = [];
+    const render = () => { hs.i = 0; return ReviewWaivers(props); };
+    const find = type => walk(render(), n => n.type === type);
+    const button = label => find("button").find(n => n.props.children === label).props;
+    assert.equal(find(NewWaiver).length, phone ? 0 : 1);
+    if (!phone) assert.equal(find(NewWaiver)[0].props.disabled, true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(find("details")[0].props.open, true);
+    await new Promise(resolve => setImmediate(resolve)); // settle the phone decision refresh before clicking
+    assert.match(find("summary")[0].props.children.join(""), /Standing waivers · 2 active · Next expiry .* ET · in 2d/);
+    assert.match(JSON.stringify(find("li")[0]), /LANE.*Alpha Squad.*Desk UI.*writers are all/);
+    if (phone) assert.equal(available, true);
+    else assert.equal(find(NewWaiver)[0].props.disabled, false);
+    button("Revoke").onClick({ currentTarget: {} });
+    assert.equal(button("Revoke").hidden, true);
+    assert.deepEqual(deleted, []);
+    await button("Confirm revoke").onClick();
+    assert.deepEqual(deleted, [{ id: "wide" }]);
+    assert.equal(find("li").length, 1);
+    assert.match(find("summary")[0].props.children.join(""), /1 active/);
+  });
+}
+
+test("waiver list failure keeps the editor disabled and exposes retry", async t => {
+  hs.slots = [];
+  t.after(() => { hs.slots = []; });
+  t.mock.method(globalThis, "fetch", async () => ({ ok: false }));
+  const render = () => { hs.i = 0; return ReviewWaivers({ views: [], result: null, hasPending: true }); };
+  render();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(walk(render(), n => n.type === NewWaiver)[0].props.disabled, true);
+  assert.equal(walk(render(), n => n.type === "details")[0].props.open, true);
+  assert.match(JSON.stringify(render()), /Could not load review waivers.*Refresh waivers/);
+});
+
+test("pending cards take priority until expiry is within an hour, opening and decision refresh reload waivers", async t => {
+  hs.slots = [];
+  t.after(() => { hs.slots = []; resetDecisionStoreForTest(); });
+  let reads = 0;
+  const grant = { id: "w", team: "a", lane: "l", branch: "b", expires: Date.now() + 7200000 };
+  t.mock.method(globalThis, "fetch", async (url, opts) => {
+    if (url === "/__vibesquad/decisions") return { ok: true, json: async () => ({ items: [] }) };
+    if (opts?.method === "DELETE") return { ok: false };
+    reads++;
+    return { ok: true, json: async () => ({ grants: [{ ...grant }] }) };
+  });
+  const render = () => { hs.i = 0; return ReviewWaivers({ views: [], hasPending: true, result: null }); };
+  const details = () => walk(render(), n => n.type === "details")[0].props;
+  const settle = async () => { render(); await new Promise(resolve => setImmediate(resolve)); };
+  await settle();
+  assert.equal(details().open, false);
+  assert.match(walk(render(), n => n.type === "summary")[0].props.children.join(""), /1 active · Next expiry/);
+  grant.expires = Date.now() + 3600000;
+  await refreshDecisions();
+  await settle();
+  assert.equal(reads, 2);
+  assert.equal(details().open, true);
+  details().onToggle({ currentTarget: { open: false } });
+  assert.equal(details().open, false);
+  details().onToggle({ currentTarget: { open: true } });
+  await settle();
+  assert.equal(reads, 3);
+  const button = label => walk(render(), n => n.type === "button" && n.props.children === label)[0].props;
+  button("Revoke").onClick({ currentTarget: {} });
+  await button("Confirm revoke").onClick();
+  assert.match(JSON.stringify(render()), /Could not verify revocation/);
+  assert.equal(walk(render(), n => n.type === "li").length, 1);
+  assert.equal(button("Revoke").disabled, false);
 });

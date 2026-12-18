@@ -1,15 +1,15 @@
-import { REVIEW_WAIVER_TTL_MS, ownerReviewWaiver, reviewWaiverDecision, reviewWaiverSlot } from "./review-waiver.mjs";
+import { ownerReviewWaiver, reviewWaiverDecision, reviewWaiverSlot } from "./review-waiver.mjs";
 
 const invalid = (message) => Object.assign(new Error(message), { status: 400, code: "OWNER_ACTION_INVALID" });
 
 export const reviewWaiverAction = {
   validateArgs(args) {
-    const promise = args && Object.hasOwn(args, "promiseRef");
-    const fields = promise ? ["team", "lane", "promiseRef", "branches", "reason"] : ["team", "lane", "branch", "reason"];
+    const fields = ["team", "lane", "reason", "scope", "expiresInMs", "maxUses", "branch", "promiseRef", "branches"];
     if (!args || typeof args !== "object" || Array.isArray(args) ||
-        Object.keys(args).length !== fields.length || !fields.every((field) => Object.hasOwn(args, field)) ||
-        (promise && typeof args.promiseRef !== "string")) {
-      throw invalid("Name a team, lane, branch or promise with explicit branches, and reason");
+        Object.keys(args).some(field => !fields.includes(field)) ||
+        (Object.hasOwn(args, "branches") && !Object.hasOwn(args, "promiseRef")) ||
+        (Object.hasOwn(args, "branch") && Object.hasOwn(args, "promiseRef"))) {
+      throw invalid("Name a team, lane, reason and one waiver scope");
     }
     let scope;
     try {
@@ -18,16 +18,19 @@ export const reviewWaiverAction = {
       if (error.status !== 400) throw error;
       throw invalid(error.message);
     }
-    const { team, lane, branch, branches, promiseRef, reason } = scope;
-    return { team, lane, ...(promise ? { promiseRef, branches } : { branch }), reason };
+    const { team, lane, branch, branches, promiseRef, reason, expiresInMs, maxUses } = scope;
+    return { team, lane, scope: scope.scope, reason, expiresInMs, maxUses,
+      ...(branch && { branch }), ...(promiseRef && { promiseRef }), ...(promiseRef && branches && { branches }) };
   },
 
   async preview(args, context) {
+    if (context.card.squad !== args.team) throw invalid("Waiver must belong to the proposing Squad");
     const { grants } = await ownerReviewWaiver("GET", context);
     return {
       targets: [args],
       reviewerGate: "Tier A reviewer independence",
-      expiresAfterMs: REVIEW_WAIVER_TTL_MS,
+      expiresAfterMs: args.expiresInMs,
+      maxUses: args.maxUses,
       existingGrants: grants.filter((grant) => reviewWaiverSlot(grant) === reviewWaiverSlot(args)),
     };
   },

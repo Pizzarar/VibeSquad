@@ -41,7 +41,7 @@ const catchItem = { id: "ny-00000000000000000902", kind: "action", source: "log"
 
 const waiverItem = { id: "ny-00000000000000000903", kind: "action", source: "log", ask: "Tier A review needs a waiver", squad: "vibesquad", lane: "desk", ts: Date.now(), structured: true, action: { verb: "review-waiver", args: { team: "vibesquad", lane: "desk", branch: "desk-phone-actions", reason: "Reviewer family capped" } } };
 
-async function openPhone(theme, width, height, items, setup) {
+async function openPhone(theme, width, height, items, setup, { demo = true } = {}) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 2, colorScheme: theme, hasTouch: true, isMobile: true });
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
   const page = await context.newPage();
@@ -49,7 +49,7 @@ async function openPhone(theme, width, height, items, setup) {
   const live = [...items];
   await page.route("**/__vibesquad/decisions", (route) => route.fulfill({ json: { ok: true, items: live, count: live.length, agentsOk: true, generatedAt: new Date().toISOString() } }));
   if (setup) page.__proposals = await setup(page);
-  await page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" });
+  await page.goto(`${baseUrl}/${demo ? "?demo=" : ""}`, { waitUntil: "domcontentloaded" });
   await page.getByTestId("phone-cockpit").waitFor({ timeout: 20_000 });
   return { context, page, live };
 }
@@ -292,5 +292,32 @@ test("phone Decide stays reachable with Retry when the proposal feed fails and n
     await retry.click();
     await page.waitForFunction(() => !document.querySelector('[data-testid="boring-proposals-waiting-error"]'));
     assert.ok(st.finds > before, "Retry refetched the feed");
+  } finally { await context.close(); }
+});
+
+test("phone hides the waiver panel and waiver-only Decide tab after the last revoke", async t => {
+  if (unavailable) return t.skip(unavailable);
+  let grants = [{ id: "grant", team: "efi", lane: "desk", branch: "desk", expires: Date.now() + 7200000 }];
+  const { context, page } = await openPhone("dark", 390, 844, [], async page => {
+    await page.addInitScript(() => localStorage.setItem("vs.firstRunDone", "1"));
+    await page.route("**/api/teams", route => route.fulfill({ json: { revision: "fixture", teams: [
+      { id: "efi", name: "EFI", lanes: [{ id: "desk", name: "Desk" }] },
+    ] } }));
+    await page.route("**/__vibesquad/proposals/find*", route => route.fulfill({ json: { ok: true, items: [] } }));
+    await page.route("**/__vibesquad/runner/review-waiver", route => {
+      if (route.request().method() === "DELETE") grants = [];
+      return route.fulfill({ json: { grants } });
+    });
+  }, { demo: false });
+  try {
+    page.setDefaultTimeout(6000);
+    const tab = page.getByTestId("phone-tab-decide");
+    await tab.click();
+    const panel = page.locator(".boring-waiver-panel");
+    await panel.getByRole("button", { name: /^Revoke waiver/ }).click();
+    await panel.getByText("Confirm revoke").click();
+    await panel.waitFor({ state: "detached" });
+    await tab.waitFor({ state: "detached" });
+    assert.equal(grants.length, 0);
   } finally { await context.close(); }
 });

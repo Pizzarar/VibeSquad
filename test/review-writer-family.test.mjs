@@ -2756,7 +2756,7 @@ test("idea-2726: writer relabelling cannot extend a promise waiver to another br
   const h = harness({ plugin, usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
   try {
     await h.attachPaseo(agents);
-    await h.stop.grantReviewWaiver(owner, { ...scope, promiseRef, branches: ["another-approved", EV_UNIT], reason: "independent family capped" });
+    await h.stop.grantReviewWaiver(owner, { ...scope, promiseRef, branches: ["another-approved", EV_UNIT], maxUses: 1, reason: "independent family capped" });
     const spawn = (ref, failure) => waiverDispatch(routingFixture(h.before), {
       config: { title: "Review", provider: "claude", cwd: repo }, prompt: "review",
       labels: LABELS("Review", { stakes: "tierA-security", "vs.promise-ref": ref }),

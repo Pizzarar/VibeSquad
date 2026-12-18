@@ -7342,6 +7342,32 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 .card-payload-more[open] > summary { white-space: normal; }
 .card-payload-full { white-space: normal; overflow-wrap: anywhere; margin-top: 2px; }
 
+/* Standing waiver rows shared by desktop and phone Decide. */
+.phone-actions .boring-decision-choice[hidden] { display: none; }
+.boring-waiver-chip {
+  display: inline-block;
+  padding: 1px 5px;
+  border: 1px solid currentColor;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.boring-waiver-chip[data-scope="lane"] { color: var(--st-attn, #ed9b22); }
+.phone-actions .boring-waiver-grants small { font-size: 12px; }
+.phone-actions .boring-waiver-grants { padding: 0; list-style: none; }
+.boring-waiver-grants li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 8px 0;
+  border-block-start: 1px solid var(--border, var(--line));
+}
+
+.boring-waiver-grants .boring-owner-confirm { grid-column: 1 / -1; }
+.phone-actions .boring-waiver-grants li { grid-template-columns: minmax(0, 1fr); }
+.phone-actions .boring-waiver-grants li > button { justify-self: end; }
+
 /* idea-2800: phone Decide surface. The owner action cards (boring-decision-card / boring-owner-action) scroll in one column inside .phone-chat; padding sits below the bar, never under it (the bar is a flex sibling, not fixed). */
 .phone-actions { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; padding: 10px 10px calc(10px + env(safe-area-inset-bottom, 0px)); box-sizing: border-box; min-width: 0; }
 .phone-actions > * { flex: 0 0 auto; min-width: 0; }
