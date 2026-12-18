@@ -4031,7 +4031,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         st.mark("lane-artifacts");
         // Lessons digest (server/lessons.mjs): `vs lesson add` entries reach every spawn, lane-scoped
-        // and capped. A read failure must never break the spawn: log it and append nothing.
+        // and capped. A read failure must never break the spawn: log it, append nothing, still strip stale blocks.
         // Any digest already in the incoming prompt (e.g. a legacy global one) is replaced by the
         // block recomputed for the resolved lane, or removed when that lane has no tagged lessons.
         {
@@ -4040,12 +4040,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           let lessonsBlock = "";
           let readOk = true;
           try {
-            lessonsBlock = lessonsDigestBlock({ lane: artifactLane, role });
+            // A registered alias (`bug`) resolves to its lane id (`bug-chaser`) so lane lessons match.
+            const lessonLane = (artifactLane && findLaneInRegistry(artifactLane, currentTeams(), spawnTeamId)?.lane?.id) || artifactLane;
+            lessonsBlock = lessonsDigestBlock({ lane: lessonLane, role });
           } catch (err) {
             log(`lessons digest skipped: ${err}`);
-            readOk = false; // a failed read leaves the prompt untouched
+            readOk = false; // a failed read appends nothing, but a stale inherited block is still stripped
           }
-          if (readOk && (lessonsBlock || stripped !== sysBefore.trim())) {
+          if (!readOk) lessonsBlock = "";
+          if (lessonsBlock || stripped !== sysBefore.trim()) {
             const after = [stripped, lessonsBlock].filter(Boolean).join("\n\n");
             if (after !== sysBefore) {
               next.systemPrompt = after;

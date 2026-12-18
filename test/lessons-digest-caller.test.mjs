@@ -196,4 +196,42 @@ describe("lessons digest wiring in before(agent.create)", () => {
       }
     }),
   );
+
+  it(
+    "R3: a legacy digest is stripped even when the lessons store is unreadable (EISDIR)",
+    withEnv(async ({ vsHome }) => {
+      mkdirSync(join(vsHome, "lessons.jsonl"), { recursive: true });
+      const legacy = `${LESSONS_BEGIN}\n## Recent lessons\n- [global] stale global — rule\n${LESSONS_END}`;
+      const h = harness();
+      try {
+        const out = await h.spawn(LABELS, { provider: "claude", systemPrompt: `base prompt\n\n${legacy}` });
+        const sys = String(out?.config?.systemPrompt ?? "");
+        assert.ok(!sys.includes(LESSONS_BEGIN), "stale block removed despite read error");
+        assert.ok(!sys.includes("stale global"));
+        assert.ok(sys.includes("base prompt"), "spawn still succeeds");
+      } finally {
+        h.stop?.();
+      }
+    }),
+  );
+
+  it(
+    "R3: a lane alias label resolves to the registered lane id for the lessons lookup",
+    withEnv(async ({ vsHome }) => {
+      writeFileSync(
+        join(vsHome, "teams.json"),
+        JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "bug-chaser", aliases: ["bug"], paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }),
+        "utf8",
+      );
+      appendLesson(lesson({ category: "bug-chaser", title: "bug lane lesson" }), { storePath: join(vsHome, "lessons.jsonl") });
+      const h = harness();
+      try {
+        const out = await h.spawn({ team: "vibesquad", lane: "bug", role: "worker" }, { provider: "claude" });
+        const sys = String(out?.config?.systemPrompt ?? "");
+        assert.match(sys, /\[bug-chaser\] bug lane lesson/);
+      } finally {
+        h.stop?.();
+      }
+    }),
+  );
 });
