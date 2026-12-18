@@ -419,3 +419,74 @@ test("R3-5: whitespace in changed spans is preserved and whitespace-only edits a
   const [mixed] = revisionDiff(s("a b"), s("a  c"));
   assert.match(mixed.hunks[0].before + mixed.hunks[0].after, /␠/);
 });
+
+// --- A24 R4 / UX R6b regressions ---
+test("R4-M1: every correction renders on its own row with its revision, never clipped", () => {
+  const long = "x".repeat(3996);
+  const p = prop({ revision: 3, corrections: [{ type: "correction", revision: 2, text: long }, { type: "correction", revision: 3, text: "Preserve the source archive." }] });
+  const out = html({ item: item("none", p) });
+  assert.match(out, /Correction r2/);
+  assert.match(out, /Correction r3<\/dt><dd>Preserve the source archive\./);
+  assert.ok(out.includes(long));
+  // still there after Review (no stale diff mounted)
+  const reviewed = html({ item: item("none", p), reviewed: p });
+  assert.match(reviewed, /Preserve the source archive\./);
+});
+
+test("R4-M2: assumption, comparison, dissent, ref and other-record edits are shown, not an empty diff", () => {
+  const base = prop({ revision: 2, assumptions: [], comparisons: [], dissents: [], refs: [] });
+  const fields = (over) => revisionDiff(base, prop({ revision: 3, assumptions: [], comparisons: [], dissents: [], refs: [], ...over })).map((c) => c.field);
+  assert.deepEqual(fields({ assumptions: [{ id: "asm-1", text: "The source directory is writable", status: "unverified" }] }), ["assumptions"]);
+  assert.deepEqual(fields({ comparisons: [{ id: "cmp-1", label: "L", today: "a", proposed: "b" }] }), ["comparisons"]);
+  assert.deepEqual(fields({ dissents: [{ id: "dis-1", position: "No", rationale: "Because", status: "open" }] }), ["dissents"]);
+  assert.deepEqual(fields({ refs: ["version:v1"] }), ["refs"]);
+  assert.deepEqual(fields({ choices: [{ id: "c1" }] }), ["other"]);
+  // timestamps alone are not a change; truly nothing else changed -> empty
+  assert.deepEqual(fields({ updatedAt: "2026-01-01T00:00:00Z" }), []);
+  const out = html({ item: item("none", prop({ revision: 3, assumptions: [{ id: "asm-1", text: "The source directory is writable", status: "unverified" }] })), reviewed: prop({ revision: 2 }) });
+  assert.match(out, /Assumptions:/);
+  assert.match(out, /The source directory is writable/);
+  assert.doesNotMatch(out, /Only the revision number changed/);
+  assert.match(html({ item: item("none", { revision: 3 }), reviewed: prop({ revision: 2 }) }), /Only the revision number changed/);
+});
+
+test("R4-m3: changed interior whitespace (incl. U+00A0, tab, newline) is marked in mixed edits; unchanged plain spaces stay raw", () => {
+  const [c] = revisionDiff(prop({ revision: 2, summary: 'Only copy "Team A.csv".' }), prop({ revision: 3, summary: 'Only copy "New B.csv".' }));
+  const h = c.hunks[0];
+  assert.match(h.after, /⟦U\+00A0⟧/);
+  assert.equal(c.fullAfter, 'Only copy "New B.csv".');
+  const [d] = revisionDiff(prop({ revision: 2, summary: "Run backup" }), prop({ revision: 3, summary: "Run safe\n\tdocument checksum" }));
+  assert.match(d.hunks[0].after, /↵⇥/);
+  assert.match(d.hunks[0].after, /safe/);
+  assert.doesNotMatch(d.hunks[0].after, /␠/);
+});
+
+test("R6b-m2: neighbouring hunks never repeat context; complete values get no disclosure", () => {
+  const a = "one two three four five six seven eight nine ten";
+  const b = "one TWO three four five six seven eight NINE ten";
+  const [c] = revisionDiff(prop({ revision: 2, summary: a }), prop({ revision: 3, summary: b }));
+  assert.equal(c.hunks.length, 2);
+  assert.ok(c.complete);
+  assert.equal(c.hunks.map((h) => h.lead + h.before + h.tail).join(""), a);
+  assert.equal(c.hunks.map((h) => h.lead + h.after + h.tail).join(""), b);
+  const out = html({ item: item("none", { revision: 3, summary: b }), reviewed: prop({ revision: 2, summary: a }) });
+  assert.doesNotMatch(out, /proposal-apply-full"/);
+  const long = Array.from({ length: 60 }, (_, i) => `w${i}`).join(" ");
+  const [l] = revisionDiff(prop({ revision: 2, summary: long }), prop({ revision: 3, summary: long.replace("w30", "X") }));
+  assert.equal(l.complete, false);
+  assert.match(html({ item: item("none", { revision: 3, summary: long.replace("w30", "X") }), reviewed: prop({ revision: 2, summary: long }) }), /proposal-apply-full/);
+});
+
+test("R6b-M1: accent buttons keep fill and text paired on hover/active/focus; >=4.5:1 in both themes", () => {
+  const css = readFileSync(new URL("../src/boring.css", import.meta.url), "utf8");
+  assert.match(css, /\.btn\.ok:not\(:disabled\):hover,[^{]*:focus-visible \{ background: var\(--cyan\); color: var\(--on-accent\); \}/);
+  const lum = (h) => { const c = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((v) => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+  const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
+  for (const [fill, text] of [["#6d4bc9", "#ffffff"], ["#9b72e8", "#14111c"]]) assert.ok(ratio(fill, text) >= 4.5, `${fill}/${text} ${ratio(fill, text)}`);
+});
+
+test("R6b-M2: the actual scroller and disclosures carry footer-height scroll insets", () => {
+  const css = readFileSync(new URL("../src/boring.css", import.meta.url), "utf8");
+  assert.match(css, /\.boring-decision-wrap \{[^}]*scroll-padding-bottom: 140px/);
+  assert.match(css, /\.proposal-apply-full summary \{ scroll-margin-bottom: 140px; \}/);
+});

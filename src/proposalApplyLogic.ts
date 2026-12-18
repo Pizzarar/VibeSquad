@@ -14,6 +14,11 @@ export type ApplyProposal = {
   buildAuthorization?: { revision: number };
   targetSha?: string;
   corrections?: { type?: string; revision: number; text: string; ts?: string }[];
+  assumptions?: Record<string, unknown>[];
+  comparisons?: Record<string, unknown>[];
+  dissents?: Record<string, unknown>[];
+  refs?: string[];
+  [extra: string]: unknown;
 };
 export type ApplyItem = { laneId: string; proposal: ApplyProposal; authorizationState: ApplyState };
 
@@ -80,8 +85,10 @@ export function directionTruncated(promise: ApplyProposal["promise"]): boolean {
  */
 export type Hunk = { lead: string; before: string; after: string; tail: string; /** True when only whitespace changed; before/after then show each character as a visible mark. */ ws?: boolean };
 /** `full*` hold the whole old and new text so the card can always show everything. */
-export type FieldChange = { field: string; hunks: Hunk[]; fullBefore: string; fullAfter: string };
+export type FieldChange = { field: string; hunks: Hunk[]; fullBefore: string; fullAfter: string; /** True when the hunks already show both values whole, so no full-text disclosure is needed. */ complete: boolean };
 const CONTEXT_WORDS = 6;
+/** Unchanged gaps up to this many tokens (words and spaces) are shown once, split between the two neighbouring hunks. */
+const GAP_MERGE = 2 * CONTEXT_WORDS + 2;
 
 function tokens(text: string): string[] {
   return text.match(/\s+|\S+/g) ?? [];
@@ -93,13 +100,15 @@ export function visibleWhitespace(text: string): string {
     : `⟦U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟧`);
 }
 const isBlank = (t: string) => t.trim() === "";
-/** Edge whitespace that differs between the two sides is marked; the rest stays raw (rendered pre-wrap). */
-function markEdges(before: string, after: string): [string, string] {
+/** Edge whitespace that differs between the two sides is marked, and so is any interior run other than one plain space. */
+function markMixed(before: string, after: string): [string, string] {
   const lead = (t: string) => /^\s*/.exec(t)![0];
   const trail = (t: string) => /\s*$/.exec(t)![0];
+  const interior = (t: string) => t.replace(/\s+/g, (run) => run === " " ? run : visibleWhitespace(run));
   const mark = (t: string, l: boolean, r: boolean) => {
     const a = lead(t), b = trail(t);
-    return (l ? visibleWhitespace(a) : a) + t.slice(a.length, t.length - b.length) + (r ? visibleWhitespace(b) : b);
+    const mid = t.slice(a.length, t.length - b.length);
+    return (l ? visibleWhitespace(a) : interior(a)) + interior(mid) + (r ? visibleWhitespace(b) : interior(b));
   };
   const lDiff = lead(before) !== lead(after), rDiff = trail(before) !== trail(after);
   return [mark(before, lDiff, rDiff), mark(after, lDiff, rDiff)];
@@ -132,19 +141,20 @@ export function diffHunks(a: string, b: string): Hunk[] {
   }
   for (const t of x.slice(x.length - s)) ops.push({ k: "eq", t });
 
-  const ctxBefore = (end: number) => {
+  const ctxBefore = (end: number, max: number, floor: number, split = false) => {
     const words: string[] = [];
-    for (let q = end - 1; q >= 0 && ops[q].k === "eq" && words.length < CONTEXT_WORDS; q--) words.unshift(ops[q].t);
-    const cut = end - words.length > 0 && ops[end - words.length - 1]?.k === "eq";
+    for (let q = end - 1; q >= floor && ops[q].k === "eq" && words.length < max; q--) words.unshift(ops[q].t);
+    const cut = !split && end - words.length > floor && ops[end - words.length - 1]?.k === "eq";
     return (cut ? "…" : "") + words.join("");
   };
-  const ctxAfter = (start: number) => {
+  const ctxAfter = (start: number, max: number, ceil: number, split = false) => {
     const words: string[] = [];
-    for (let q = start; q < ops.length && ops[q].k === "eq" && words.length < CONTEXT_WORDS; q++) words.push(ops[q].t);
-    const cut = start + words.length < ops.length && ops[start + words.length]?.k === "eq";
+    for (let q = start; q < ceil && ops[q].k === "eq" && words.length < max; q++) words.push(ops[q].t);
+    const cut = !split && start + words.length < ceil && ops[start + words.length]?.k === "eq";
     return words.join("") + (cut ? "…" : "");
   };
-  const hunks: Hunk[] = [];
+  // First find each edit region, then split the unchanged gap between neighbours so context is never repeated.
+  const regions: { start: number; end: number; before: string; after: string }[] = [];
   for (let q = 0; q < ops.length;) {
     if (ops[q].k === "eq") { q++; continue; }
     const start = q;
@@ -155,13 +165,19 @@ export function diffHunks(a: string, b: string): Hunk[] {
       if (q + 1 < ops.length && ops[q].k === "eq" && isBlank(ops[q].t) && ops[q + 1].k !== "eq") { before += ops[q].t; after += ops[q].t; q++; continue; }
       break;
     }
-    if (isBlank(before) && isBlank(after)) {
-      hunks.push({ lead: ctxBefore(start), before: visibleWhitespace(before), after: visibleWhitespace(after), tail: ctxAfter(q), ws: true });
-    } else {
-      const [b, a] = markEdges(before, after);
-      hunks.push({ lead: ctxBefore(start), before: b, after: a, tail: ctxAfter(q) });
-    }
+    regions.push({ start, end: q, before, after });
   }
+  const hunks: Hunk[] = regions.map((r, idx) => {
+    const prevEnd = idx > 0 ? regions[idx - 1].end : 0;
+    const nextStart = idx + 1 < regions.length ? regions[idx + 1].start : ops.length;
+    const gapBefore = r.start - prevEnd, gapAfter = nextStart - r.end;
+    // A gap short enough for both sides' context is shown once: the earlier hunk takes the first half, the later one the rest.
+    const lead = idx > 0 && gapBefore <= GAP_MERGE ? ctxBefore(r.start, Math.floor(gapBefore / 2), prevEnd, true) : ctxBefore(r.start, CONTEXT_WORDS, prevEnd);
+    const tail = idx + 1 < regions.length && gapAfter <= GAP_MERGE ? ctxAfter(r.end, Math.ceil(gapAfter / 2), nextStart, true) : ctxAfter(r.end, CONTEXT_WORDS, nextStart);
+    if (isBlank(r.before) && isBlank(r.after)) return { lead, before: visibleWhitespace(r.before), after: visibleWhitespace(r.after), tail, ws: true };
+    const [mb, ma] = markMixed(r.before, r.after);
+    return { lead, before: mb, after: ma, tail };
+  });
   return hunks;
 }
 
@@ -175,6 +191,21 @@ const capRaw = (p: ApplyProposal["promise"], key: string) => {
   return typeof v === "number" ? String(v) : "";
 };
 export const correctionsText = (p: ApplyProposal) => (p.corrections ?? []).map((c) => `r${c.revision}: ${text(c.text)}`).join("\n");
+
+const KNOWN_KEYS = new Set(["id", "title", "summary", "status", "revision", "promise", "buildAuthorization", "targetSha", "corrections",
+  "assumptions", "comparisons", "dissents", "refs", "createdAt", "updatedAt"]);
+/** Stable one-line-per-record rendering so edits to records outside the promise show up in the diff. */
+function recordLines(list: unknown): string {
+  if (!Array.isArray(list)) return "";
+  return list.map((r) => {
+    if (!r || typeof r !== "object") return String(r);
+    const { updatedAt: _u, createdAt: _c, ...rest } = r as Record<string, unknown>;
+    return Object.keys(rest).sort().map((k) => `${k}=${typeof rest[k] === "string" ? rest[k] : JSON.stringify(rest[k])}`).join("; ");
+  }).join("\n");
+}
+function otherRecords(p: ApplyProposal): string {
+  return Object.keys(p).filter((k) => !KNOWN_KEYS.has(k) && p[k] !== undefined).sort().map((k) => `${k}: ${JSON.stringify(p[k])}`).join("\n");
+}
 
 /** Typed projection of the whole stored proposal terms; every field is compared raw. */
 function fieldsOf(p: ApplyProposal, keys: string[]): Record<string, string> {
@@ -190,7 +221,18 @@ function fieldsOf(p: ApplyProposal, keys: string[]): Record<string, string> {
   for (const k of keys) out[`cap:${k}`] = capRaw(promise, k);
   out.deadline = text(promise?.deadlineAt);
   out.corrections = correctionsText(p);
+  out.assumptions = recordLines(p.assumptions);
+  out.comparisons = recordLines(p.comparisons);
+  out.dissents = recordLines(p.dissents);
+  out.refs = Array.isArray(p.refs) ? p.refs.join("\n") : "";
+  out.other = otherRecords(p);
   return out;
+}
+
+function changeOf(field: string, before: string, after: string): FieldChange {
+  const hunks = diffHunks(before, after);
+  const complete = hunks.map((h) => h.lead + h.before + h.tail).join("") === before && hunks.map((h) => h.lead + h.after + h.tail).join("") === after;
+  return { field, hunks, fullBefore: before, fullAfter: after, complete };
 }
 
 /** Field-level diff between the revision the owner saw and the one now on disk. */
@@ -198,7 +240,7 @@ export function revisionDiff(before: ApplyProposal, after: ApplyProposal): Field
   const keys = capKeys(before.promise, after.promise);
   const a = fieldsOf(before, keys);
   const b = fieldsOf(after, keys);
-  return Object.keys(a).flatMap((field) => a[field] === b[field] ? [] : [{ field, hunks: diffHunks(a[field], b[field]), fullBefore: a[field], fullAfter: b[field] }]);
+  return Object.keys(a).flatMap((field) => a[field] === b[field] ? [] : [changeOf(field, a[field], b[field])]);
 }
 
 /** Every term the owner is authorizing, exactly as stored, for the card to show before Apply. */
@@ -207,8 +249,10 @@ export function promiseTerms(p: ApplyProposal): { label: string; value: string }
   const rows = [["Target SHA", f.target], ["Kind", f.kind], ["Direction", f.direction], ["Curiosity", f.curiosity], ["Accountable lead", f.accountableLead],
     ["Acceptance scene", f.acceptanceScene], ["Completion condition", f.completionCondition], ["Experiment", f.experiment], ["Deadline", f.deadline]];
   for (const k of capKeys(p.promise)) rows.push([`Cap ${k}`, f[`cap:${k}`]]);
-  rows.push(["Corrections", f.corrections]);
-  return rows.filter(([, value]) => value !== "").map(([label, value]) => ({ label, value: clip(value, DIRECTION_CAP) }));
+  // Each correction is its own row with its revision, whole: a valid correction is never cut or dropped.
+  const out = rows.filter(([, value]) => value !== "").map(([label, value]) => ({ label, value: clip(value, DIRECTION_CAP) }));
+  for (const c of p.corrections ?? []) out.push({ label: `Correction r${c.revision}`, value: text(c.text) });
+  return out;
 }
 
 type Timers = {

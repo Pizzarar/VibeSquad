@@ -37,7 +37,8 @@ export type ProposalApplyViewProps = {
 const FIELD_LABEL: Record<string, string> = {
   title: "Title", summary: "Summary", status: "Status", target: "Target SHA", kind: "Kind", direction: "Direction", curiosity: "Curiosity",
   accountableLead: "Accountable lead", acceptanceScene: "Acceptance scene", completionCondition: "Completion condition", experiment: "Experiment",
-  deadline: "Deadline", corrections: "Corrections",
+  deadline: "Deadline", corrections: "Corrections", assumptions: "Assumptions", comparisons: "Comparisons", dissents: "Dissents", refs: "Refs",
+  other: "Other records (outside the promise)",
 };
 const fieldLabel = (f: string) => f.startsWith("cap:") ? `Cap ${f.slice(4)}` : FIELD_LABEL[f] ?? f;
 
@@ -91,14 +92,14 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
                     {h.tail && <span className="proposal-apply-ctx">{h.tail}</span>}
                   </div>
                 ))}
-                <details className="proposal-apply-full" data-testid="proposal-apply-full">
+                {!c.complete && <details className="proposal-apply-full" data-testid="proposal-apply-full">
                   <summary>Show full old and new text</summary>
                   <p><strong>Old:</strong> <span className="proposal-apply-full-old">{c.fullBefore || "(empty)"}</span></p>
                   <p><strong>New:</strong> <span className="proposal-apply-full-new">{c.fullAfter || "(empty)"}</span></p>
-                </details>
+                </details>}
               </li>
             ))}</ul>
-          ) : <p className="muted">Only the revision number changed.</p>}
+          ) : <p className="muted" data-testid="proposal-apply-rev-only">Only the revision number changed.</p>}
         </div>
       )}
       {controls.reason && <p className="proposal-apply-reason muted" data-testid="proposal-apply-reason">{controls.reason}</p>}

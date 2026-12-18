@@ -433,6 +433,10 @@ html[data-vibe="boring"] .brainstorm-ctx-track { border: 0; background: var(--pa
 html[data-vibe="boring"] .brainstorm-ctx-fill { background: var(--cyan); }
 /* :disabled repeats the fill on purpose: styles.css ":root:root :is(.btn):disabled" (0,4,0) would otherwise turn modal submits into the Psycho dashed ghost (master kept the solid fill with an important flag). */
 html[data-vibe="boring"] .btn.ok, html[data-vibe="boring"] .btn.ok:disabled { background: var(--cyan); border: 0; border-radius: 10px; color: var(--on-accent); }
+/* Fill and text stay paired in every state: the shared .btn:hover neutral fill must not pair with the accent-on text (was 1.28:1). */
+html[data-vibe="boring"]:root:root .btn.ok:not(:disabled):hover,
+html[data-vibe="boring"]:root:root .btn.ok:not(:disabled):active,
+html[data-vibe="boring"]:root:root .btn.ok:not(:disabled):focus-visible { background: var(--cyan); color: var(--on-accent); }
 html[data-vibe="boring"] .usage-crt,
 html[data-vibe="boring"] .inbox-card,
 html[data-vibe="boring"] .feed-entry,
@@ -2122,6 +2126,8 @@ html[data-vibe="boring"] .boring-decision-nav-count {
 
 html[data-vibe="boring"] .boring-decision-wrap {
   padding-bottom: 0;
+  /* This element is the scroller; the sticky Send bar (up to ~2 wrapped rows) must never cover a focused control. */
+  scroll-padding-bottom: 140px;
 }
 html[data-vibe="boring"] .boring-decision-desk {
   width: 100%;
@@ -3022,6 +3028,7 @@ html[data-vibe="boring"] .proposal-apply-ws { font-size: 12px; color: var(--text
 html[data-vibe="boring"] .proposal-apply-terms { display: grid; gap: 2px; margin: 0; font-size: 12px; }
 html[data-vibe="boring"] .proposal-apply-terms dt { color: var(--text-2); }
 html[data-vibe="boring"] .proposal-apply-terms dd { margin: 0 0 2px; white-space: pre-wrap; }
+html[data-vibe="boring"] .proposal-apply-full, html[data-vibe="boring"] .proposal-apply-full summary { scroll-margin-bottom: 140px; }
 html[data-vibe="boring"] .proposal-apply-full summary { cursor: pointer; font-size: 12px; }
 html[data-vibe="boring"] .proposal-apply-full p { margin: 2px 0; white-space: pre-wrap; }
 html[data-vibe="boring"] .proposal-apply-error { color: var(--st-err, #ff7f93); }
