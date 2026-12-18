@@ -4,7 +4,7 @@
 import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -62,6 +62,11 @@ function unitBranch(repo, wtBase, branch, { merge = true, keepWt = false } = {})
 }
 const OLD = Date.parse("2026-01-01T00:00:00Z");
 const NOW = OLD + 7 * 24 * 3600_000;
+const HOUR_MS = 3600_000;
+const setAge = (path, hours) => {
+  const time = new Date(NOW - hours * HOUR_MS);
+  utimesSync(path, time, time);
+};
 const byUnit = (res) => Object.fromEntries(res.results.map((r) => [r.unit, r]));
 
 async function withTmp(fn) {
@@ -244,6 +249,114 @@ test("paths: .. and symlinked unit/project dirs are refused; the sweep never fol
     assert.ok(existsSync(join(outside, "u-plink")));
   }));
 
+test("TTL uses the newest tree mtime or record time and requires both exact branch refs to be absent", () =>
+  withTmp((tmp) => {
+    const root = join(tmp, "scratch");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    const make = (unit, hours = 49, now = OLD) => {
+      const { path } = createLocalScratch({ root, project: "P", unit, branch: unit, repoRoot: repo, now });
+      const file = join(path, "nested", "output");
+      mkdirSync(join(path, "nested"));
+      writeFileSync(file, "output");
+      for (const p of [file, join(path, "nested"), path]) setAge(p, hours);
+      return path;
+    };
+    const old = make("old");
+    make("young", 47);
+    make("boundary", 48);
+    const recentEdit = make("recent-edit");
+    setAge(join(recentEdit, "nested", "output"), 47);
+    make("recent-record", 49, NOW - 47 * HOUR_MS);
+    make("local-ref");
+    git(["branch", "local-ref"], repo);
+    make("origin-ref");
+    git(["update-ref", "refs/remotes/origin/origin-ref", "HEAD"], repo);
+    git(["pack-refs", "--all"], repo);
+
+    const opts = { root, worktreeRoot: join(tmp, "sanct"), now: NOW, liveCwds: [], holdersOf: () => [] };
+    const res = sweepScratch(opts);
+    assert.equal(res.apply, false);
+    assert.deepEqual(res.results.filter((r) => r.action === "ttl-eligible").map((r) => r.unit), ["old"]);
+    assert.deepEqual(byUnit(res).old, {
+      host: "local", project: "P", unit: "old", branch: "old", path: old,
+      merged: null, mergedBy: null, action: "ttl-eligible", reason: "branch-missing", bytes: 6, capped: false, ageMs: 49 * HOUR_MS,
+    });
+    assert.equal(byUnit(sweepScratch({ ...opts, freshGraceMs: 50 * HOUR_MS })).old.reason, "fresh");
+    const uncertainGit = (args, cwd) => {
+      if (args[0] === "show-ref" && args.at(-1) === "refs/remotes/origin/old") throw Object.assign(new Error("lookup failed"), { status: 1 });
+      return git(args, cwd);
+    };
+    assert.equal(byUnit(sweepScratch({ ...opts, git: uncertainGit })).old.action, "kept");
+    assert.equal(byUnit(sweepScratch({ ...opts, apply: true })).old.action, "ttl-eligible");
+    assert.ok(existsSync(join(old, "nested", "output")));
+    assert.ok(readScratchRecords(root).some((r) => r.unit === "old"));
+  }));
+
+test("TTL keeps pinned, live, held, dirty, escaped, or uncertain scratch", () =>
+  withTmp((tmp) => {
+    const root = join(tmp, "scratch");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    const make = (unit) => createLocalScratch({ root, project: "P", unit, branch: unit, repoRoot: repo, now: OLD }).path;
+    const pinned = make("pinned");
+    writeFileSync(join(pinned, SCRATCH_KEEP_MARKER), "");
+    const live = make("live");
+    const held = make("held");
+    const unknown = make("unknown-holder");
+    const dirty = make("dirty");
+    git(["clone", "-q", repo, join(dirty, "clone")], tmp);
+    writeFileSync(join(dirty, "clone", "README.md"), "changed");
+    for (const p of [pinned, live, held, unknown]) setAge(p, 49);
+    // Judge the freshly cloned tree 49 hours from now, including its nested .git directory.
+    const now = Date.now() + 49 * HOUR_MS;
+    const escape = join(root, "P", "escape");
+    symlinkSync(repo, escape, "junction");
+    recordScratch(root, { project: "P", unit: "escape", branch: "escape", repoRoot: repo, now: OLD });
+    const opts = { root, worktreeRoot: join(tmp, "sanct"), now, liveCwds: [live], holdersOf: (p) => {
+      if (p === unknown) throw new Error("probe unavailable");
+      return p === held ? [123] : [];
+    } };
+    const rows = byUnit(sweepScratch(opts));
+    assert.deepEqual(Object.fromEntries(Object.entries(rows).map(([unit, r]) => [unit, r.reason])), {
+      dirty: "dirty", escape: "escape", held: "open-handle", live: "live-cwd", pinned: "pinned", "unknown-holder": "open-handle-unknown",
+    });
+    const blind = byUnit(sweepScratch({ ...opts, liveCwds: null }));
+    assert.equal(blind.live.reason, "live-cwd-unknown");
+    assert.equal(byUnit(sweepScratch({ ...opts, holdersOf: () => null })).held.reason, "open-handle-unknown");
+  }));
+
+test("TTL reports unregistered units only in marked projects with known-empty registry slots", () =>
+  withTmp((tmp) => {
+    const root = join(tmp, "scratch");
+    const make = (project, unit) => {
+      const path = join(root, project, unit);
+      mkdirSync(path, { recursive: true });
+      setAge(path, 49);
+      return path;
+    };
+    const orphan = make("marked", "orphan");
+    make("marked", "bad-record");
+    make("marked", "linked-record");
+    make("unmarked", "stray");
+    make("linked-marker", "stray");
+    const marker = join(root, "marked", SCRATCH_MANAGED_MARKER);
+    writeFileSync(marker, "idea-2040\n");
+    symlinkSync(marker, join(root, "linked-marker", SCRATCH_MANAGED_MARKER), "file");
+    const registry = join(root, ".registry", "local", "marked");
+    mkdirSync(registry, { recursive: true });
+    writeFileSync(join(registry, "bad-record.json"), "bad json\n");
+    symlinkSync(join(tmp, "missing"), join(registry, "linked-record.json"), "file");
+    const opts = { root, now: NOW, liveCwds: [], worktreeRoot: join(tmp, "sanct"), holdersOf: () => [], only: () => false, reportTtl: true };
+    for (const apply of [false, true]) {
+      assert.deepEqual(sweepScratch({ ...opts, apply }).results, [{
+        host: "local", project: "marked", unit: "orphan", branch: null, path: orphan,
+        action: "ttl-eligible", reason: "unregistered", ageMs: 49 * HOUR_MS, bytes: 0, capped: false,
+      }]);
+      assert.ok(existsSync(orphan));
+    }
+  }));
+
 test("list: a 300 GB unit dir (capped walk) shows biggest first with merged state; unregistered dirs of marked projects show too", () =>
   withTmp((tmp) => {
     const repo = join(tmp, "repo");
@@ -396,6 +509,8 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     commitIn(other, "o.txt", "o\n");
     const local = createLocalScratch({ root, project: "repo", unit: "u-auto", branch: "u-auto", repoRoot: repo, now: OLD }).path;
     const untouched = createLocalScratch({ root, project: "repo", unit: "u-other", branch: "u-other", repoRoot: repo, now: OLD }).path;
+    const orphan = createLocalScratch({ root, project: "repo", unit: "orphan", branch: "deleted", repoRoot: repo, now: OLD }).path;
+    setAge(orphan, 49);
     recordScratch(root, { host: "mediapp", project: "repo", unit: "u-auto", branch: "u-auto", repoRoot: repo, now: OLD });
     const scripts = [];
     const runPs = async (host, script) => {
@@ -415,6 +530,10 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     const ds = Object.fromEntries(dres.scratch.map((r) => [`${r.host}/${r.unit}`, r]));
     assert.equal(ds["local/u-auto"].action, "would-remove", "dry run reports the scratch the worktree removal would free");
     assert.equal(ds["mediapp/u-auto"].action, "would-remove");
+    if (process.platform === "linux") {
+      assert.equal(ds["local/orphan"].action, "ttl-eligible");
+      assert.ok(dryLogs.includes(`scratch-autosweep ttl-eligible host=local unit=repo/orphan branch=deleted bytes=0 ageMs=${49 * HOUR_MS} reason=branch-missing`));
+    }
     assert.ok(existsSync(local));
     assert.ok(dryLogs.some((t) => /^scratch-autosweep would-remove host=local unit=repo\/u-auto /.test(t)), dryLogs.join("\n"));
     assert.ok(scripts.every((s) => /\$vsApply=\$false/.test(s.script)));
@@ -426,6 +545,7 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     assert.equal(s["mediapp/u-auto"].action, "removed");
     assert.ok(scripts.some((x) => x.host === "mediapp" && /\$vsApply=\$true/.test(x.script)));
     assert.ok(existsSync(untouched), "an unmerged unit's scratch is not a candidate");
+    assert.ok(existsSync(orphan), "autosweep apply still leaves TTL candidates in place");
     assert.equal(s["local/u-other"], undefined);
     assert.ok(!readScratchRecords(root).some((r) => r.unit === "u-auto"));
     assert.ok(logs.some((t) => /^scratch-autosweep removed host=mediapp unit=repo\/u-auto branch=u-auto bytes=7$/.test(t)), logs.join("\n"));

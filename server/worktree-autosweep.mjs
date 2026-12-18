@@ -167,6 +167,7 @@ export const AUTOSWEEP_HEAVY = {
           heartbeat: apply ? release.beat : null,
           refreshLiveCwds: apply && refreshRoster ? (typeof readRoster === "function" ? throttledLiveCwds(readRoster) : () => null) : null,
           only: (rec) => (rec.lane === undefined && retry.has(scratchKey(rec))) || scratchFilters.some((f) => f(rec)),
+          reportTtl: true,
           worktreeRoot: root,
           generatedRepos,
           dryRunGoneBranches: apply ? null : new Set(results.filter((r) => r.action === "would-remove" && r.branch).map((r) => r.branch)),
@@ -350,6 +351,10 @@ export function createWorktreeAutoSweep({
         continue;
       }
       const key = scratchKey(r);
+      if (r.action === "ttl-eligible") {
+        say(`scratch-autosweep ttl-eligible host=${r.host} unit=${r.project}/${r.unit} branch=${r.branch ?? "?"} bytes=${r.bytes} ageMs=${r.ageMs} reason=${r.reason}`);
+        continue;
+      }
       if (r.action === "kept" && RETRYABLE_SCRATCH_REASONS.has(r.reason)) {
         next.set(key, r.reason);
         if (pendingScratch.has(key) && pendingScratch.get(key) === r.reason) continue;
