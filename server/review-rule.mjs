@@ -156,7 +156,7 @@ export function renderReviewRule() {
   return [
     "Spawn Review by role name.",
     REVIEW_ORDER_TEXT,
-    "Sol, Neon and Opus can review automatically at Tier A. Grok Build needs an active, privacy-cleared Review fit for automatic routing. Astra and Fable require an authorized model pin for Review.",
+    "Sol, Neon, Opus and Grok Build 4.7 can review automatically at Tier A. Astra and Fable require an authorized model pin for Review.",
     "The server skips capped routes. Tier A requires full base..tip review by a family that wrote no commit in that range. At lower stakes, once all other families are capped or disabled, review runs on the writer's own family only if one of its model lines is eligible.",
     "It uses a review line no writer used that has a ladder rung (mode=cross). Once no review line is free (every one wrote, or the writer lines are unknown), the same line may give a binding self-review (logged mode=self, queues a cross-family spot-check after merge). Tier A never lands on the family's weakest line.",
     "With no eligible line the review waits for a reset. A free review line without a ladder rung requires a model pin. A family with review lines but no own ladder rung can review its own work only through an eligible model pin. A family with no review lines always waits for cross-family capacity.",

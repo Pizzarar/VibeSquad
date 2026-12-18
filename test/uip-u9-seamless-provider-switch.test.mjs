@@ -9,7 +9,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { performBrainstormRestart, resetBrainstormRestartState } from "../server/brainstorm.mjs";
 import { seedDefaultPack } from "../server/profiles.mjs";
-import { coordinatorChoices, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "../src/coordinatorChoices.ts";
+import { coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "../src/coordinatorChoices.ts";
 import { COORDINATOR_PROFILES, coordinatorProviders, orderedCoordinatorProviders } from "../server/coordinator-profiles.mjs";
 import { PROVIDERS } from "../server/provider-registry.mjs";
 import { matchesFilter } from "../src/timelineFilter.ts";
@@ -61,13 +61,21 @@ ${stripTypeScriptTypes(norm + switchers)}
 test("an active Acme registry provider appears as a drawer, handoff and phone destination", async () => {
   const state = { providers: fixtureProviders, profiles: fixtureProfiles };
   const { normalizeProviderId, providerSwitchOptions, nextProviderSwitchTarget, resolveProviderSwitchTarget, providerSwitchConfig } = await drawerSwitchHelpers();
+  assert.equal(fixtureProviders.find(p => p.id === "grok")?.status, "active");
   for (const role of ["lead", "brainstorm"]) {
     const choices = coordinatorSwitchChoices(state, role, "vibesquad");
-    const expected = orderedCoordinatorProviders(role, fixtureProviders).filter(p => p.status === "active").map(p => p.id);
+    const expected = orderedCoordinatorProviders(role, fixtureProviders)
+      .filter(p => p.status === "active" && fixtureProfiles.some(profile => profile.role === role && profile.provider === p.id))
+      .map(p => p.id);
     assert.deepEqual(choices.map(choice => choice.profile.provider), expected);
     const beforeAcme = expected[expected.indexOf("acme") - 1];
     assert.equal(nextProviderChoice(choices, beforeAcme, choice => choice.profile.provider).label, "Acme");
     const options = providerSwitchOptions(state, undefined, role, "vibesquad");
+    assert.ok(choices.every(choice => choice.profile.provider !== "grok"));
+    assert.ok(options.every(option => option.provider !== "grok"));
+    assert.equal(resolveProviderSwitchTarget(options, "claude", "grok"), null);
+    assert.equal(coordinatorProviderRows(state, role, "vibesquad").find(row => row.provider === "grok")?.reason,
+      "No profile for this role");
     assert.equal(nextProviderSwitchTarget(options, beforeAcme).provider, "acme");
     const codexTarget = resolveProviderSwitchTarget(options, "claude", "codex");
     assert.deepEqual(providerSwitchConfig(codexTarget), {
@@ -138,21 +146,28 @@ test("Overlord honors the Acme override and dormant lead, and falls back to acti
 
 test("a disabled provider disappears from drawer, handoff and phone switchers even with a saved profile", async () => {
   const { providerSwitchOptions, nextProviderSwitchTarget, resolveProviderSwitchTarget } = await drawerSwitchHelpers();
+  const enabledState = { providers: fixtureProviders, profiles: fixtureProfiles };
+  for (const role of ["lead", "brainstorm"]) {
+    for (const { name: preferred, profile } of coordinatorSwitchChoices(enabledState, role, "vibesquad")) {
+      const disabled = profile.provider;
+      const state = {
+        ...enabledState,
+        providers: fixtureProviders.map(p => ({ ...p, disabled: p.id === disabled })),
+      };
+      const choices = coordinatorSwitchChoices(state, role, "vibesquad", preferred);
+      assert.ok(choices.every(choice => choice.profile.provider !== disabled));
+      assert.notEqual(selectCoordinator(choices, preferred, disabled)?.profile.provider, disabled);
+      const options = providerSwitchOptions(state, preferred, role, "vibesquad");
+      assert.ok(options.every(option => option.provider !== disabled));
+      assert.notEqual(nextProviderSwitchTarget(options, disabled)?.provider, disabled);
+      assert.equal(resolveProviderSwitchTarget(options, options[0].provider, disabled), null);
+    }
+  }
   for (const disabled of fixtureProviders.filter(p => p.status === "active")) {
     const state = {
       providers: fixtureProviders.map(p => ({ ...p, disabled: p.id === disabled.id })),
       profiles: fixtureProfiles,
     };
-    for (const role of ["lead", "brainstorm"]) {
-      const preferred = coordinatorChoices({ ...state, providers: fixtureProviders }, role).choices.find(c => c.profile.provider === disabled.id).name;
-      const choices = coordinatorSwitchChoices(state, role, "vibesquad", preferred);
-      assert.ok(choices.every(choice => choice.profile.provider !== disabled.id));
-      assert.notEqual(selectCoordinator(choices, preferred, disabled.id)?.profile.provider, disabled.id);
-      const options = providerSwitchOptions(state, preferred, role, "vibesquad");
-      assert.ok(options.every(option => option.provider !== disabled.id));
-      assert.notEqual(nextProviderSwitchTarget(options, disabled.id)?.provider, disabled.id);
-      assert.equal(resolveProviderSwitchTarget(options, options[0].provider, disabled.id), null);
-    }
     assert.ok(providerSwitchOptions(state).every(option => option.provider !== disabled.id));
   }
 });

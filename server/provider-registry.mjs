@@ -61,7 +61,8 @@ function deepFreeze(o) {
  *   status     "active" (the ladder may route to it), "trial" (spawns only on an explicit pick or a bake-off, never the
  *              ladder: bestRoles must be empty), "off" (never routed; retired or switched off), "watch" (a model we track but don't subscribe to: no spawns ever, no ladder slot; needs family + source, pool/priceRef optional).
  *   regionGated  optional account region gate. Blocks routing and explicit pins.
- *   training, zdr  optional booleans from the provider catalog when published. Known training or non-ZDR rows must be off. Unverified xAI rows are budget-gated and never active.
+ *   training, zdr  optional booleans from the provider catalog when published. Known training or non-ZDR rows must be off, subject to the Grok Build Review decision below. Unverified xAI API rows are never active.
+ *   privacyDecision  optional owner decision authorizing the Grok Build 4.7 Review row with its recorded privacy flags.
  *   goMonthlyCap  standard monthly dollar allowance for a paid subscription row.
  *   peakBands  UTC weekday numbers (Sunday = 0), half-open hour ranges and rate multipliers.
  *   roleScores  optional role -> { score (0..100), basis, n (priced runs), asOf }.
@@ -96,12 +97,11 @@ const xaiRow = (model, status, prior) => ({
   retireDate: null, bestRoles: [], listed: true, privacyUnverified: true, zdr: false,
   source: "OpenCode models, https://docs.grok.com/developers/models/" + model, ...prior,
 });
-// Trial fits describe the shadow Review chain only. Promotion to bestRoles
-// requires verified privacy. Tier A needs a separate decision after E1-E8.
+// Trial fits describe the shadow Review chain only.
 const grokSubRow = (model, status, details) => ({
   id: GROK_SUB_PREFIX + model, routeId: model, family: "grok", status, pool: GROK_SUB_POOL, priceRef: "plan",
   retireDate: null, bestRoles: [], listed: true, privacyUnverified: true, zdr: false,
-  trialRoles: roles(["review", "mid", "medium"], ["review", "normal", "medium"]),
+  ...(status === "trial" && { trialRoles: roles(["review", "mid", "medium"], ["review", "normal", "medium"]) }),
   source: "Grok Build ACP session/new, Cursor login is_zdr=false (2026-12-17, rn-79d73287881c)", ...details,
 });
 const GO_PRIVATE = { training: false, zdr: true };
@@ -719,7 +719,14 @@ const providerEntries = {
     roleModes: { review: "ask", "pre-check": "ask" },
     modes: [["ask", "Ask", ""]],
     models: [
-      grokSubRow("grok-4.7", "trial"),
+      grokSubRow("grok-4.7", "active", {
+        privacyDecision: "Owner, Dec 18, 2026, 4:05 PM ET (idea-2815, via Hub34). Approved automatic Grok Build Review with unverified privacy and no ZDR guarantee.",
+        ...xaiPrior(57, "2026-09-16", { review: 52 }),
+        bestRoles: roles(
+          ["review", "mid", "medium"], ["review", "normal", "medium"],
+          ...["top", "tierA-security", "tierA-invariant"].map(stakes => ["review", stakes, "high"]),
+        ),
+      }),
       grokSubRow("grok-4.6", "trial"),
       grokSubRow("grok-4.5", "trial"),
     ],
@@ -1027,8 +1034,7 @@ const ASTRA_REVIEW_MODEL = /(?:^|\/)(?:gpt-[\d.]+-)?astra(?=$|-|\[)/i;
 // Stored orders may include retired pools. Keep custom providers and unknown user models,
 // but never let a registered model cross a role boundary or enter via an inactive row.
 export function automaticRung(pool, tier, role, model, requestedTier = tier, row = routingRow(pool, model)) {
-  // A stored ladder must not turn an unlisted CLI id into an automatic
-  // subscription route while all of the catalog rows are still trials.
+  // Automatic subscription routes require a registered model and a supported role.
   if (pool === GROK_SUB_POOL && (!row || !Object.hasOwn(PROVIDERS.grok.roleModes, role))) return false;
   if (role === "review" && (isExplicitOnlyModel(model) || ASTRA_REVIEW_MODEL.test(String(model ?? "").trim()))) return false;
   if (role === "review" && (tier === "top" || requestedTier === "top") && !topReviewAllowed(pool, model)) return false;
@@ -1995,12 +2001,16 @@ export function validateModelRegistry({
     for (const field of ["training", "zdr", "privacyUnverified", "spillLast"]) {
       if (Object.hasOwn(r, field) && typeof r[field] !== "boolean") bad.push(`${at}: ${field} must be boolean`);
     }
-    if (r.privacyUnverified === true && r.status === "active") {
+    const approvedGrokReview = r.status === "active" && r.pool === GROK_SUB_POOL
+      && r.id === GROK_SUB_PREFIX + "grok-4.7" && r.routeId === "grok-4.7" && r.provider === "grok" && r.family === "grok"
+      && typeof r.privacyDecision === "string" && !!r.privacyDecision.trim()
+      && Array.isArray(r.bestRoles) && r.bestRoles.length > 0 && r.bestRoles.every(fit => fit?.role === "review");
+    if (r.privacyUnverified === true && r.status === "active" && !approvedGrokReview) {
       bad.push(`${at}: privacyUnverified rows cannot be active`);
     }
     const unverifiedTrial = isUnverifiedGrokPool(r.pool) && id.startsWith(ROUTE_POOLS[r.pool].modelPrefix) &&
       r.privacyUnverified === true && ["trial", "watch"].includes(r.status);
-    if ((r.training === true || (r.zdr === false && !unverifiedTrial)) && r.status !== "off") {
+    if ((r.training === true || (r.zdr === false && !unverifiedTrial && !approvedGrokReview)) && r.status !== "off") {
       bad.push(`${at}: training or non-ZDR rows must be off`);
     }
     if (Object.hasOwn(r, "replacedBy")) {

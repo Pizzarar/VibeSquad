@@ -48,7 +48,7 @@ import {
   writerFamiliesOfRun,
   writerRunsByEvidence,
 } from "../server/review-writer.mjs";
-import { isRegionGated, modelRows, OPENCODE_GO_POOL, ROUTE_POOLS } from "../server/provider-registry.mjs";
+import { GROK_SUB_POOL, isRegionGated, modelRows, OPENCODE_GO_POOL, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { reviewFamiliesOfRoute } from "../server/review-rule.mjs";
 import { defaultGit, loadRangeWriterFamilies, sameRepoAsRuns } from "../server/review-writer-evidence.mjs";
 import { verifyReview } from "../server/review-risk.mjs";
@@ -56,7 +56,7 @@ import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile, routeMetricText
 
 const UNIT = "unit-rw-test";
 const CWD = `/home/u/.vibesquad/worktrees/VibeSquad/${UNIT}`;
-const CLAUDE_REVIEW_CAPS = ["antigravity-cli", OPENCODE_GO_POOL, "codex"];
+const CLAUDE_REVIEW_CAPS = ["antigravity-cli", OPENCODE_GO_POOL, "codex", GROK_SUB_POOL];
 const CLAUDE_FAMS = new Set(["claude", "agy-claude"]);
 const isClaudeRoute = (r) => CLAUDE_FAMS.has(r?.route?.provider) || /^claude/.test(String(r?.profile?.model ?? ""));
 
@@ -261,7 +261,7 @@ test("security: a caller writer label cannot hide the branch's real implementer 
 test("Tier A Review shows a reset only for the hard-capped independent pool", () => {
   const hit = roleSpawnProfile("Review", {
     stakes: "tierA-invariant",
-    writerFamilies: ["claude", "codex"],
+    writerFamilies: ["claude", "codex", "grok"],
     caps: ["antigravity-cli"],
   });
   assert.equal(hit.route.spill.exclusions[OPENCODE_GO_POOL], "inactive-or-role-tier");
@@ -282,7 +282,7 @@ test("Tier A Review shows a reset only for the hard-capped independent pool", ()
 test("Tier A Review with only a structural exclusion gives no cap retry hint", () => {
   const { reviewWaits } = roleSpawnProfile("Review", {
     stakes: "tierA-invariant",
-    writerFamilies: ["claude", "codex", "gemini"],
+    writerFamilies: ["claude", "codex", "gemini", "grok"],
   });
   assert.equal(reviewWaits.kind, "ineligible");
   assert.deepEqual(reviewWaits.waitingOn, []);
@@ -315,7 +315,7 @@ test("Claude-written + agy capped routes to Go ahead of inactive DeepSeek", () =
 });
 
 test("Gemini-written + claude and agy-claude and codex capped -> waits (never Gemini)", () => {
-  const hit = roleSpawnProfile("Review", { writerFamilies: ["gemini"], caps: ["claude", "agy-claude", "codex", OPENCODE_GO_POOL] });
+  const hit = roleSpawnProfile("Review", { writerFamilies: ["gemini"], caps: ["claude", "agy-claude", "codex", OPENCODE_GO_POOL, GROK_SUB_POOL] });
   assert.ok(hit.reviewWaits);
   assert.equal(hit.reviewWaits.kind, "capped");
   assert.deepEqual(hit.reviewWaits.writer, ["gemini"]);
@@ -375,7 +375,7 @@ test("pin to the writer's family -> reviewWaits.kind === 'pinned' (provider, mod
 });
 
 test("every family wrote it -> waits with no family left; non-review roles ignore writerFamilies", () => {
-  const all = roleSpawnProfile("Review", { writerFamilies: ["claude", "gemini", "codex", ...reviewFamiliesOfRoute(OPENCODE_GO_POOL)] });
+  const all = roleSpawnProfile("Review", { writerFamilies: ["claude", "gemini", "codex", "grok", ...reviewFamiliesOfRoute(OPENCODE_GO_POOL)] });
   assert.equal(all.profile, null);
   assert.equal(all.reviewWaits.kind, "capped");
   assert.deepEqual(all.reviewWaits.waitingOn, []);
@@ -462,7 +462,7 @@ function harness({ plugin = createPlugin, usage = [], cappedProviders = {}, queu
 }
 
 const LABELS = (profile, extra = {}) => ({ team: "vibesquad", lane: "vibesquad", role: "worker", profile, ...extra });
-const AGY_CAPPED = { "antigravity-cli": { capped: true }, codex: { capped: true } };
+const AGY_CAPPED = { "antigravity-cli": { capped: true }, codex: { capped: true }, [GROK_SUB_POOL]: { capped: true } };
 // Role routes read caps from usage rows (cappedFamilies), the legacy path from the cap map: give both.
 const AGY_CAPPED_USAGE = [
   { id: "antigravity-cli", status: "exhausted", usedPct: 100 },
@@ -767,7 +767,7 @@ test("idea-2731: only a provider switch gives a disabled hint when Sol cannot ro
   const review = (mode, disabled = []) => {
     const profilesPath = join(dir, `${mode}-${disabled.length}.json`);
     writeFileSync(profilesPath, JSON.stringify({ providers: { disabled, modelModes: { [model]: mode } } }));
-    return roleSpawnProfile("Review", { profilesPath, stakes: "tierA-security", writerFamilies: ["claude", "gemini"] });
+    return roleSpawnProfile("Review", { profilesPath, stakes: "tierA-security", writerFamilies: ["claude", "gemini", "grok"] });
   };
   assert.equal(review("active").profile.model, model);
   for (const mode of ["manual-only", "off"]) {
@@ -792,7 +792,7 @@ test("idea-2731: a provider-wide restriction cannot be lifted by activating the 
     const providers = { modes: { codex: mode }, modelModes };
     writeFileSync(profilesPath, JSON.stringify({ providers }));
     const { profile, reviewWaits } = roleSpawnProfile("Review", {
-      profilesPath, stakes: "tierA-security", writerFamilies: ["claude", "gemini"],
+      profilesPath, stakes: "tierA-security", writerFamilies: ["claude", "gemini", "grok"],
     });
     assert.equal(profile, null);
     assert.deepEqual(reviewWaits.waitingOn, []);
@@ -807,7 +807,7 @@ test("idea-2731: runner and family aliases disable review pools and keep the re-
     const profilesPath = join(dir, `${disabled[0]}.json`);
     writeFileSync(profilesPath, JSON.stringify({ providers: { disabled } }));
     const { profile, reviewWaits } = roleSpawnProfile("Review", {
-      profilesPath, stakes: "normal", writerFamilies: ["claude", "gemini"],
+      profilesPath, stakes: "normal", writerFamilies: ["claude", "gemini", "grok"],
     });
     assert.equal(profile, null);
     assert.deepEqual(reviewWaits.waitingOn, []);
@@ -903,7 +903,7 @@ test(
       [sonnetUnknown, undefined, "haiku"],
       [sonnetUnknown, "tierA-security", "opus"],
     ]) {
-      const h = harness({ usage, cappedProviders: { "antigravity-cli": { capped: true }, codex: { capped: true } } });
+      const h = harness({ usage, cappedProviders: AGY_CAPPED });
       try {
         await h.attachPaseo(writers);
         const why = `${writers.map((w) => w.model || "?").join("+")} ${stakes ?? "normal"}`;
@@ -1323,9 +1323,9 @@ test("1798 claudeCrossVerdict: Haiku on Sonnet-written ok when both capped; refu
   assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: new Set(CLAUDE_REVIEW_CAPS) }).ok, true);
   assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: Object.fromEntries(CLAUDE_REVIEW_CAPS.map(pool => [pool, true])) }).ok, true);
   // Either family uncapped -> refused.
-  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["codex", OPENCODE_GO_POOL] }).reason, "uncapped:antigravity-cli");
-  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: ["antigravity-cli", OPENCODE_GO_POOL] }).reason, "uncapped:codex");
-  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: [] }).reason, `uncapped:antigravity-cli+${OPENCODE_GO_POOL}+codex`);
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: CLAUDE_REVIEW_CAPS.slice(1) }).reason, "uncapped:antigravity-cli");
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: CLAUDE_REVIEW_CAPS.filter(pool => pool !== "codex") }).reason, "uncapped:codex");
+  assert.equal(crossV(["sonnet"], "claude-haiku-5-5", { caps: [] }).reason, `uncapped:${CLAUDE_REVIEW_CAPS.join("+")}`);
   // Same model line while another review line is free (idea-2217: the free lines are named).
   assert.equal(crossV(["sonnet"], "claude-sonnet-5-5").reason, "same-model:sonnet free=haiku");
   assert.equal(crossV(["sonnet"], "sonnet-5-5-medium").reason, "same-model:sonnet free=haiku");
@@ -1557,8 +1557,8 @@ test("2217 roleSpawnProfile: any non-Claude family uncapped -> today's routing (
   assert.equal(self.route.provider, "claude");
   assert.equal(self.route.claudeCross.mode, "self");
   // The verdict agrees: uncapped:<family>, never a self grant.
-  assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-opus-5-5", { caps: ["codex", OPENCODE_GO_POOL] }).reason, "uncapped:antigravity-cli");
-  assert.equal(crossV([], "claude-sonnet-5-5", { caps: ["antigravity-cli", OPENCODE_GO_POOL], known: false }).reason, "uncapped:codex");
+  assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-opus-5-5", { caps: CLAUDE_REVIEW_CAPS.slice(1) }).reason, "uncapped:antigravity-cli");
+  assert.equal(crossV([], "claude-sonnet-5-5", { caps: CLAUDE_REVIEW_CAPS.filter(pool => pool !== "codex"), known: false }).reason, "uncapped:codex");
 });
 
 test("2217 caps unreadable (no usage rows, no cap map, null caps) -> unchanged: no self grant, the review waits or goes cross-family", () => {
@@ -1566,7 +1566,7 @@ test("2217 caps unreadable (no usage rows, no cap map, null caps) -> unchanged: 
   for (const usage of [[], null, undefined, {}]) assert.deepEqual(cappedFamilies(usage, [], { ignoreDiskCaps: true }), [], String(usage));
   for (const caps of [[], null, undefined, {}, new Set()]) {
     const v = claudeCrossVerdict({ writers: ["claude"], writerModels: ["opus", "sonnet", "haiku"], records: [["opus", "sonnet", "haiku"]], writerModelsKnown: true, caps, reviewerModel: "claude-opus-5-5" });
-    assert.deepEqual([v.ok, v.mode, v.reason], [false, "", `uncapped:antigravity-cli+${OPENCODE_GO_POOL}+codex`], String(caps));
+    assert.deepEqual([v.ok, v.mode, v.reason], [false, "", `uncapped:${CLAUDE_REVIEW_CAPS.join("+")}`], String(caps));
   }
   const r = roleSpawnProfile("Review", { writerFamilies: ["claude"], claudeCross: { models: [], modelsKnown: false }, caps: [], stakes: "tierA-security" });
   assert.equal(r.route.claudeCross, undefined);
@@ -1581,7 +1581,7 @@ test("2217 agy weekly window over the line counts as gemini capped (idea-2074 a)
   ];
   const caps = cappedFamilies(usage, [], { ignoreDiskCaps: true });
   assert.ok(caps.includes("antigravity-cli") && caps.includes("codex"), caps.join(","));
-  assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-sonnet-5-5", { caps: [...caps, OPENCODE_GO_POOL] }).mode, "self");
+  assert.equal(crossV(["opus", "sonnet", "haiku"], "claude-sonnet-5-5", { caps: [...caps, OPENCODE_GO_POOL, GROK_SUB_POOL] }).mode, "self");
 });
 
 test("2217 non-Claude writer never gets a same-family review: Gemini/DeepSeek writers stay writer-not-claude", () => {
@@ -1590,7 +1590,7 @@ test("2217 non-Claude writer never gets a same-family review: Gemini/DeepSeek wr
     assert.equal(v.reason, "writer-not-claude", writers[0]);
   }
   // Gemini-written, claude + codex capped, gemini free: still waits (never Gemini), even with a claudeCross arg.
-  const r = roleSpawnProfile("Review", { writerFamilies: ["gemini"], claudeCross: { models: [], modelsKnown: false }, caps: ["claude", "agy-claude", "codex", OPENCODE_GO_POOL] });
+  const r = roleSpawnProfile("Review", { writerFamilies: ["gemini"], claudeCross: { models: [], modelsKnown: false }, caps: ["claude", "agy-claude", "codex", OPENCODE_GO_POOL, GROK_SUB_POOL] });
   assert.equal(r.reviewWaits?.kind, "capped");
 });
 

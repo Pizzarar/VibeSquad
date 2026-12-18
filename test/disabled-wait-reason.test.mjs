@@ -1,7 +1,7 @@
 // disabled-wait-reason: a providers.disabled family is not a quota wait (no reset), the text says what to do.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
+import { GROK_SUB_POOL, OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import { formatReviewWaits, splitDisabledWaits } from "../server/review-writer.mjs";
 
 test("splitDisabledWaits separates disabled from capped, order kept", () => {
@@ -44,7 +44,7 @@ test("roleSpawnProfile reads providers.disabled from the passed profilesPath, no
   const dir = mkdtempSync(join(base, "dwr-"));
   const pp = join(dir, "profiles.json");
   writeFileSync(pp, JSON.stringify({ providers: { disabled: ["codex"] } }));
-  const caps = ["antigravity-cli", "codex", OPENCODE_GO_POOL];
+  const caps = ["antigravity-cli", "codex", OPENCODE_GO_POOL, GROK_SUB_POOL];
   const args = { stakes: "normal", writerFamilies: ["claude"], caps };
   const withPath = roleSpawnProfile("Review", { ...args, profilesPath: pp });
   const without = roleSpawnProfile("Review", args);

@@ -24,13 +24,13 @@ const base = {
 };
 const review = { role: 'worker', profile: 'Review' };
 
-test('Grok Build is an isolated plan account with no automatic role', () => {
+test('Grok Build is an isolated plan account with automatic Review', () => {
   const p = PROVIDERS.grok;
   assert.equal(p.cli, 'grok');
   assert.equal(p.adapter, 'acp');
   assert.deepEqual(ACP_PROVIDERS.grok, { command: 'grok', args: ['agent', 'stdio'] });
   assert.ok(!ACP_PROVIDERS.grok.allowsUnlistedModel);
-  assert.ok(p.models.length > 0 && p.models.every(row => row.status === 'trial' && !row.bestRoles.length));
+  assert.deepEqual(p.models.filter(row => row.status === 'active').map(row => row.routeId), ['grok-4.7']);
   assert.deepEqual(Object.keys(p.roleModes).sort(), ['pre-check', 'review']);
   assert.equal(GROK_SUB_POOL, 'grok-sub');
   assert.equal(GROK_SUB_PREFIX, 'grok-sub/');
