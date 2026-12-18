@@ -877,7 +877,7 @@ test("idea-2791: review copies report only after 48h and confirmed source merge 
     const clone = make("landed-ux-r2");
     git(["clone", "-q", repo, clone], tmp);
     git(["branch", "landed-ux-r2", "landed"], repo);
-    make("deleted-review");
+    make("explicit-deleted-review", "deleted");
     createLocalScratch({ root, project: "P", unit: "short-ux-r4", branch: "short-ux-r4", repoRoot: repo, agentId: "reviewer", now: OLD });
     make("open-ux-r6");
     make("explicit-review", "landed");
@@ -894,8 +894,8 @@ test("idea-2791: review copies report only after 48h and confirmed source merge 
     assert.equal(rows["landed-ux5-review"].action, "ttl-eligible");
     assert.equal(rows["landed-ux-r2"].action, "ttl-eligible");
     assert.equal(rows["landed-ux-r2"].reason, "review-source-merged");
-    assert.equal(rows["deleted-review"].reason, "review-source-missing");
-    assert.equal(rows["deleted-review"].action, "ttl-eligible");
+    assert.equal(rows["explicit-deleted-review"].reason, "review-source-missing");
+    assert.equal(rows["explicit-deleted-review"].action, "ttl-eligible");
     assert.equal(rows["explicit-review"].action, "ttl-eligible");
     assert.equal(rows["explicit-open-review"].action, "kept");
     assert.equal(rows["open-ux-r6"].reason, "review-source-unmerged");
@@ -910,7 +910,7 @@ test("idea-2791: review copies report only after 48h and confirmed source merge 
       if (args[0] === "show-ref" && args.at(-1).endsWith("/deleted")) throw new Error("broken git");
       return git(args, cwd);
     };
-    assert.equal(check({ git: fail })["deleted-review"].action, "kept");
+    assert.equal(check({ git: fail })["explicit-deleted-review"].action, "kept");
     writeFileSync(join(clone, "README.md"), "edit");
     assert.equal(check()["landed-ux-r2"].reason, "dirty");
     git(["config", "user.email", "t@example.invalid"], clone);
@@ -920,4 +920,35 @@ test("idea-2791: review copies report only after 48h and confirmed source merge 
     git(["update-ref", "refs/remotes/origin/saved", "HEAD"], clone);
     assert.equal(check()["landed-ux-r2"].reason, "own-commit");
     assert.ok(existsSync(clone));
+  }));
+
+test("idea-2791: legacy review sources require an existing creator or suffix-derived branch", () =>
+  withTmp((tmp) => {
+    const repo = join(tmp, "repo");
+    const root = join(tmp, "scratch");
+    const worktreeRoot = join(tmp, "wts");
+    initRepo(repo);
+    unitBranch(repo, worktreeRoot, "landed");
+    git(["update-ref", "refs/remotes/origin/remote", "landed"], repo);
+    const creatorCwds = new Map([
+      ["reviewer", join(worktreeRoot, "P", "unrelated-folder", "src")],
+      ["other", join(worktreeRoot, "P", "invalid ref")],
+    ]);
+    const units = ["landed-review", "landed-ux-review", "landed-ux5-review", "remote-ux-r4"];
+    for (const unit of [...units, "missing-review"]) {
+      const agentId = unit === "landed-ux-review" ? "other" : "reviewer";
+      createLocalScratch({ root, project: "P", unit, branch: unit, repoRoot: repo, agentId, now: OLD });
+    }
+    const opts = { root, worktreeRoot, creatorCwds };
+    const rows = byUnit(sweepScratch({ ...opts, now: ttlFixtureNow(), liveCwds: [], holdersOf: () => [] }));
+    const listed = Object.fromEntries(listLocalScratch(opts).map((r) => [r.unit, r]));
+    for (const unit of units) {
+      assert.equal(rows[unit].source, unit.split("-")[0]);
+      assert.equal(rows[unit].reason, "review-source-merged");
+      assert.equal(rows[unit].action, "ttl-eligible");
+      assert.equal(listed[unit].source, rows[unit].source);
+    }
+    assert.equal(rows["missing-review"].action, "kept");
+    assert.equal(rows["missing-review"].reason, "review-source-unknown");
+    assert.equal(listed["missing-review"].mergedNote, "review-source-unknown");
   }));

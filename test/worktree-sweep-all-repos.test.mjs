@@ -1046,9 +1046,31 @@ test("idea-2792: rebased commits match, an additional unique commit keeps the un
     assert.equal(check().merged, false);
   }));
 
-test("idea-2792: CLI gates sweep removal before discovery and server schedules reports only", () => {
+test("idea-2792: auto-sweep keeps an unpushed local merge until origin catches up", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "vs-w1-unpushed-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sanct = join(root, "sanct");
+  const repo = join(root, "repo");
+  initRepo(repo);
+  git(["update-ref", "refs/remotes/origin/master", "HEAD"], repo);
+  const wt = addWorktree(repo, sanct, "repo", "local-only");
+  commitFile(wt, "local.txt", "local");
+  const agents = [{ id: "other", status: "running", cwd: join(root, "elsewhere") }];
+  const sweep = createWorktreeAutoSweep({ root: sanct, listAgents: async () => agents, log: () => {} });
+  await sweep.tick();
+  git(["merge", "-q", "--no-ff", "-m", "Merge branch 'local-only'", "local-only"], repo);
+  const local = byBranch(await sweep.tick())["local-only"];
+  assert.equal(local.action, "kept");
+  assert.equal(local.reason, "unmerged");
+  git(["update-ref", "refs/remotes/origin/master", "HEAD"], repo);
+  assert.equal(byBranch(await sweep.tick())["local-only"].action, "would-remove");
+  assert.ok(existsSync(wt));
+});
+
+test("idea-2792: CLI gates removal before discovery and server removal requires an explicit opt-in", () => {
   const cli = readFileSync(new URL("../cli/vs.mjs", import.meta.url), "utf8");
   assert.match(cli, /if \(sub === "sweep"\) \{\s+if \(apply\) assertOwnerShell\("vs worktree sweep --apply"\)/);
   const serve = readFileSync(new URL("../server/serve.mjs", import.meta.url), "utf8");
-  assert.match(serve, /startWorktreeAutoSweep\(\{ runner: sharedRunnerBackend\(\), apply: false \}\)/);
+  assert.match(serve, /if \(process\.env\.VS_WORKTREE_AUTOSWEEP !== "0"\)/);
+  assert.match(serve, /startWorktreeAutoSweep\(\{ runner: sharedRunnerBackend\(\), apply: process\.env\.VS_WORKTREE_AUTOSWEEP === "apply" \}\)/);
 });

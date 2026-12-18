@@ -726,36 +726,42 @@ function scratchBranchMissing(rec, { git, cache }) {
   }
 }
 
-// idea-2791: an explicit --branch names the source. Older scratch copies
-// recorded the scratch name itself. Prefer the creator's managed worktree
-// (even after removal), then strip only recognized trailing review rounds.
+// idea-2791: older copies recorded the scratch name itself. A creator can
+// change cwd, so neither the folder nor a stripped name proves deletion.
 const REVIEW_SUFFIX = /-(?:review|ux\d*)(?:-(?:review|r\d+))*$/i;
 export const isReviewScratch = unit => REVIEW_SUFFIX.test(unit);
 
-function reviewSource(rec, creatorCwds, worktreeRoot) {
-  if (!isReviewScratch(rec.unit)) return null;
-  if (rec.branch !== rec.unit) return rec.branch;
+function legacyReviewSources(rec, creatorCwds, worktreeRoot) {
+  const candidates = new Set();
   const cwd = creatorCwds?.get(rec.createdBy);
   if (worktreeRoot && typeof cwd === "string" && isAbsolute(cwd)) {
     const rel = relative(join(worktreeRoot, rec.project), cwd);
     const unit = rel.split(sep)[0];
-    if (!isAbsolute(rel) && unit && unit !== ".." && unit !== rec.unit) return unit;
+    if (!isAbsolute(rel) && unit && unit !== ".." && unit !== rec.unit) candidates.add(unit);
   }
-  return rec.unit.replace(REVIEW_SUFFIX, "") || null;
+  const stripped = rec.unit.replace(REVIEW_SUFFIX, "");
+  if (stripped) candidates.add(stripped);
+  return candidates;
 }
 
-function reviewState(rec, source, { git, cache }) {
+function reviewState(rec, { git, cache, creatorCwds, worktreeRoot }) {
   const unknown = { reason: "review-unknown" };
   const { repoRoot, unit } = rec;
-  if (!repoRoot || !source) return unknown;
+  if (!repoRoot || !rec.branch) return unknown;
   const ctx = repoContext(cache, repoRoot, git);
-  if (!ctx.def?.refs.length || PROTECTED.has(source.toLowerCase()) || source === ctx.def.name) return unknown;
+  if (!ctx.def?.refs.length) return unknown;
   try {
     if (keyOf(git(["rev-parse", "--show-toplevel"], repoRoot).trim()) !== keyOf(repoRoot)) return unknown;
     // Check both exact refs. A failed local lookup must not fall through to a
     // merged remote, or a missing source be inferred from an arbitrary error.
-    const tips = (branch) => {
-      git(["check-ref-format", "refs/heads/" + branch], repoRoot);
+    const tips = (branch, inferred = false) => {
+      try {
+        git(["check-ref-format", "refs/heads/" + branch], repoRoot);
+      } catch (e) {
+        // A folder name need not be a valid ref. Only skip a confirmed invalid name.
+        if (inferred && e.status === 1 && !e.signal) return [];
+        throw e;
+      }
       const found = [];
       for (const ref of ["refs/heads/" + branch, "refs/remotes/origin/" + branch]) {
         try {
@@ -768,14 +774,22 @@ function reviewState(rec, source, { git, cache }) {
       }
       return [...new Set(found)];
     };
+    // Only an explicitly recorded source can be recognized after deletion.
+    const legacy = rec.branch === unit;
+    const candidates = legacy ? legacyReviewSources(rec, creatorCwds, worktreeRoot) : [rec.branch];
     const merged = tip => mergedStatus(repoRoot, tip, sweepBases(ctx.def), { git, treeCache: ctx.treeCache }).merged;
-    const own = tips(unit);
-    if (own.length && (branchHasOwnCommit(repoRoot, unit, { git }) !== false || !own.every(merged))) {
-      return { reason: "review-branch-held" };
+    for (const source of candidates) {
+      const upstream = tips(source, legacy);
+      if (legacy && !upstream.length) continue;
+      if (PROTECTED.has(source.toLowerCase()) || source === ctx.def.name) return unknown;
+      const own = tips(unit);
+      if (own.length && (branchHasOwnCommit(repoRoot, unit, { git }) !== false || !own.every(merged))) {
+        return { source, reason: "review-branch-held" };
+      }
+      if (!upstream.every(merged)) return { source, reason: "review-source-unmerged" };
+      return { source, done: true, reason: upstream.length ? "review-source-merged" : "review-source-missing" };
     }
-    const upstream = tips(source);
-    if (!upstream.every(merged)) return { reason: "review-source-unmerged" };
-    return { done: true, reason: upstream.length ? "review-source-merged" : "review-source-missing" };
+    return { reason: "review-source-unknown" };
   } catch {
     return unknown;
   }
@@ -1130,14 +1144,13 @@ export function sweepScratch({
         if (!unregistered && !Number.isFinite(t)) return keep("record-unreadable");
         if (now - t < freshGraceMs) return keep("fresh");
       }
-      const source = isLocal && !generated && !unregistered && reviewSource(rec, creatorCwds, wtRootAbs);
-      if (source) {
-        r.source = source;
+      if (isLocal && !generated && !unregistered && isReviewScratch(rec.unit)) {
         keep("review-ttl");
         if (!ttl) return;
-        const state = reviewState(rec, source, { git, cache });
+        const state = reviewState(rec, { git, cache, creatorCwds, worktreeRoot: wtRootAbs });
+        r.source = state.source;
         if (!state.done) return keep(state.reason);
-        return judgeTtl(real, unitWt, t, { source, reason: state.reason });
+        return judgeTtl(real, unitWt, t, state);
       }
       if (!selected) return judgeTtl(real, unitWt, t);
       const m = scratchMergedState(rec, { git, cache });
@@ -1492,9 +1505,8 @@ export function listLocalScratch({ root = resolveManagedScratchRoot(), creatorCw
     }
     if (rec.error) row.state = "record-unreadable";
     else if (merged && isReviewScratch(rec.unit)) {
-      row.source = reviewSource(rec, creatorCwds, worktreeRoot);
-      const state = reviewState(rec, row.source, { git, cache });
-      Object.assign(row, { merged: null, mergedNote: state.reason });
+      const state = reviewState(rec, { git, cache, creatorCwds, worktreeRoot });
+      Object.assign(row, { source: state.source, merged: null, mergedNote: state.reason });
     } else if (merged) {
       const m = scratchMergedState(rec, { git, cache });
       Object.assign(row, { merged: m.merged, mergedBy: m.how ?? null, ...(m.merged === null ? { mergedNote: m.reason } : {}) });

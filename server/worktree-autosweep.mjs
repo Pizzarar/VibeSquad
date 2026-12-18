@@ -6,7 +6,7 @@
 // its branch is named in the merge subject ("Merge branch 'x'", "Merge pull request #n from owner/x"); the full sweep
 // checks (sweepMergedWorktrees) still decide. The first tick only records tips: merges made while the server was down are
 // left to `vs worktree sweep`. Squash merges have no parent link, so they are also left to the manual sweep.
-// The server reports would-remove only. An explicit apply from a library caller holds
+// Dry run by default (logs would-remove): removal needs `apply: true` (server: VS_WORKTREE_AUTOSWEEP=apply). An apply holds
 // the sanctuary sweep lock (shared with `vs worktree sweep --apply`). In the server the synchronous git work (discovery and
 // the sweep itself) runs in a worker thread, so the event loop is never blocked.
 // idea-2040 (PLAN_INBOX_1211A A): the same tick sweeps managed scratch (server/managed-scratch.mjs) of the units the moved
@@ -30,6 +30,7 @@ import {
   liveAgentCwds,
   resolveManagedScratchRoot,
   resolveManagedWorktreeRoot,
+  sweepBases,
   sweepMergedWorktrees,
   throttledLiveCwds,
 } from "./team-worktrees.mjs";
@@ -144,7 +145,7 @@ export const AUTOSWEEP_HEAVY = {
           git,
           sanctuaryRoot: root,
           targetBranch: def.name,
-          targetRefs: def.refs,
+          targetRefs: sweepBases(def),
           now,
           only: (wt) => heads.has(wt.head) || Boolean(wt.branch && names.has(wt.branch)),
           heartbeat: apply ? release.beat : null,
