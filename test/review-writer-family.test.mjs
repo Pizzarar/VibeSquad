@@ -1155,6 +1155,31 @@ test("2802 M1: an unrelated Gemini run cannot hide a Claude range when Codex is 
   }
 }));
 
+test("2802 M2: an unknown co-author blocks a mixed range even with other writer evidence", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const base = evGit(repo, ["rev-parse", "HEAD"]);
+  const claude = "Co-Authored-By: Claude Sonnet 5.5 <bot@x>";
+  const mystery = "Co-Authored-By: Mystery Model <bot@x>";
+  evGit(repo, ["commit", "--allow-empty", "-m", "Known", "-m", claude]);
+  evGit(repo, ["commit", "--allow-empty", "-m", "Human edit"]);
+  const h = harness();
+  try {
+    const review = () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("Review", { reviewRange: `${base}..HEAD` }),
+    });
+    assert.match((await review()).labels[ROUTE_LABEL], /review-writer=git:claude/);
+    evGit(repo, ["commit", "--allow-empty", "-m", "Unknown", "-m", mystery]);
+    const refused = e => UNKNOWN_WRITER(e) && e.spawnRefused && /Co-Authored-By/.test(e.message);
+    await assert.rejects(review, refused);
+    // Check each trailer independently, even on one commit with an unrelated local run.
+    evGit(repo, ["commit", "--amend", "--allow-empty", "-m", "Mixed", "-m", `${claude}\n${mystery}`]);
+    await h.attachPaseo([agents[0]]);
+    await assert.rejects(review, refused);
+  } finally {
+    h.stop?.();
+  }
+}));
+
 test("2802: non-merge authors and trailers only add exclusions, never a self-review", withEnv(async env => {
   const { repo } = evFixture(env);
   const base = evGit(repo, ["rev-parse", "HEAD"]);
