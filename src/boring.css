@@ -3145,7 +3145,8 @@ html[data-vibe="boring"] .boring-waiver-fields :is(input, select) {
 }
 
 html[data-vibe="boring"] .boring-waiver-panel,
-html[data-vibe="boring"] .boring-waiver-facts { overflow-wrap: anywhere; }
+html[data-vibe="boring"] .boring-waiver-panel .boring-owner-action,
+html[data-vibe="boring"] .boring-waiver-facts { overflow-wrap: break-word; word-break: normal; }
 
 html[data-vibe="boring"] .boring-waiver-facts {
   display: grid;
@@ -3159,7 +3160,8 @@ html[data-vibe="boring"] .boring-waiver-facts {
 
 html[data-vibe="boring"] .boring-waiver-facts dt,
 html[data-vibe="boring"] .boring-waiver-grants small { color: var(--text-2); }
-html[data-vibe="boring"] .boring-waiver-facts dd { margin: 0; }
+html[data-vibe="boring"] .boring-waiver-facts dd { margin: 0; min-width: 0; }
+html[data-vibe="boring"] .boring-waiver-grants small { font-size: 12px; }
 
 html[data-vibe="boring"] .boring-owner-action .boring-waiver-approve,
 html[data-vibe="boring"] .boring-owner-action .boring-waiver-approve:hover:not(:disabled) {

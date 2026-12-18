@@ -7345,6 +7345,7 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
   font-weight: 700;
 }
 .boring-waiver-chip[data-scope="lane"] { color: var(--st-attn, #ed9b22); }
+.phone-actions .boring-waiver-grants small { font-size: 12px; }
 .phone-actions .boring-waiver-grants { padding: 0; list-style: none; }
 .boring-waiver-grants li {
   display: grid;

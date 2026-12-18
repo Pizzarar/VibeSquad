@@ -745,7 +745,7 @@ test("waiver card explains the bound grant and requires confirmation after a sta
 
   assert.equal(button("Approve"), undefined);
   await button("Review waiver").props.onClick();
-  for (const text of [target.team, target.lane, target.branch, target.reason, "Skip cross-family review for Tier A", "1 use · expires 7 days after approval"]) {
+  for (const text of [views[0].team.name, target.lane, target.branch, target.reason, "Skip cross-family review for Tier A", "1 use · expires 7 days after approval"]) {
     assert.ok(waiverDetails().includes(text), text);
   }
   button("Approve").props.onClick();
@@ -856,6 +856,24 @@ test("owner reviews the exact waiver before POST and can edit scope without leak
   button("New waiver").onClick();
   change("Team", "alpha");
   change("Lane", "desk");
+  change("Branch name", "discard");
+  change("Reason (required)", "discard");
+  change("Expiry", "168");
+  change("Use cap", "9");
+  change("Scope", "promise");
+  change("Promise reference", "proposal:discard");
+  button("Review waiver").onClick();
+  button("Cancel").onClick();
+  button("New waiver").onClick();
+  for (const name of ["Team", "Lane", "Branch name", "Reason (required)"]) assert.equal(field(name).value, "");
+  assert.equal(field("Scope").value, "branch");
+  assert.equal(field("Use cap").value, 1);
+  change("Scope", "promise");
+  assert.equal(field("Promise reference").value, "");
+  assert.equal(field("Use cap").value, 3);
+  change("Scope", "branch");
+  change("Team", "alpha");
+  change("Lane", "desk");
   change("Branch name", "feature/a");
   assert.equal(field("Expiry").value, 24);
   assert.equal(field("Use cap").value, 1);
@@ -864,6 +882,7 @@ test("owner reviews the exact waiver before POST and can edit scope without leak
   assert.equal(button("Review waiver").disabled, true);
   change("Reason (required)", "  Families capped  ");
   button("Review waiver").onClick();
+  assert.match(preview(), /Alpha/);
   assert.match(preview(), /Branch · feature\/a.*1 use · expires 1 day/);
   button("Edit").onClick();
   change("Scope", "lane");
@@ -900,7 +919,7 @@ test("owner reviews the exact waiver before POST and can edit scope without leak
 test("listed promises keep their branches and remaining uses with Eastern expiry", () => {
   const grant = { scope: "promise", promiseRef: "proposal:oak", branches: ["a", "b"], usesLeft: 2, maxUses: 3,
     status: "pending", expires: Date.parse("2026-12-25T13:00:00Z") };
-  assert.equal(waiverScope(grant), "Promise · proposal:oak (a, b)");
+  assert.equal(waiverScope(grant), "Promise · proposal:oak · only branches a, b");
   assert.match(grantStatus(grant, grant.expires - 6 * 86400000), /partly used · 2 \/ 3 uses left · Expires .*8:00 AM ET · in 6d/);
   assert.match(grantStatus({ ...grant, usesLeft: 3 }), /^unused/);
 });
@@ -909,7 +928,7 @@ for (const phone of [false, true]) {
   test(`${phone ? "Phone" : "Desktop"} Decide opens active waivers, shows earliest expiry and confirms revoke`, async t => {
     hs.slots = [];
     t.after(() => { hs.slots = []; });
-    const views = [{ team: { id: "alpha", lanes: [{ id: "desk", name: "Desk UI" }] } }];
+    const views = [{ team: { id: "alpha", name: "Alpha Squad", lanes: [{ id: "desk", name: "Desk UI" }] } }];
     const now = Date.now();
     const grants = [
       { team: "alpha", lane: "desk", id: "wide", scope: "lane", expires: now + 6 * 86400000 },
@@ -936,7 +955,7 @@ for (const phone of [false, true]) {
     assert.equal(find("details")[0].props.open, true);
     await new Promise(resolve => setImmediate(resolve)); // settle the phone decision refresh before clicking
     assert.match(find("summary")[0].props.children.join(""), /Standing waivers · 2 active · Next expiry .* ET · in 2d/);
-    assert.match(JSON.stringify(find("li")[0]), /LANE.*Desk UI.*writers are all/);
+    assert.match(JSON.stringify(find("li")[0]), /LANE.*Alpha Squad.*Desk UI.*writers are all/);
     if (phone) assert.equal(available, true);
     else assert.equal(find(NewWaiver)[0].props.disabled, false);
     button("Revoke").onClick({ currentTarget: {} });

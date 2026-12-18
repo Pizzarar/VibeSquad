@@ -958,18 +958,31 @@ function sweepSize(bytes: number): string {
   return `${bytes} B`;
 }
 
+function waiverTeam(target: WaiverTarget, views: TeamView[]) {
+  return views.find(v => v.team.id === target.team)?.team.name || target.team;
+}
+
 function waiverLane(target: WaiverTarget, views: TeamView[]) {
   return views.find(v => v.team.id === target.team)?.team.lanes.find(l => l.id === target.lane)?.name || target.lane;
 }
 
-function waiverScope(target: WaiverTarget, views: TeamView[] = []): string {
-  if (target.scope === "lane") return "Lane · only branches whose writers are all in this team and lane";
+function waiverKind(target: WaiverTarget) {
+  return target.scope ?? (target.promiseRef ? "promise" : "branch");
+}
+
+function waiverCoverage(target: WaiverTarget, views: TeamView[]) {
+  if (target.scope === "lane") return "only branches whose writers are all in this team and lane";
   if (target.promiseRef) {
-    const limit = target.branches ? ` (${target.branches.join(", ")})`
-      : ` · ${waiverLane(target, views)} branches only · all writers must be in this team and lane with this promise reference`;
-    return `Promise · ${target.promiseRef}${limit}`;
+    const limit = target.branches ? `only branches ${target.branches.join(", ")}`
+      : `${waiverLane(target, views)} branches only · all writers must be in this team and lane with this promise reference`;
+    return `${target.promiseRef} · ${limit}`;
   }
-  return `Branch · ${target.branch}`;
+  return target.branch;
+}
+
+function waiverScope(target: WaiverTarget, views: TeamView[] = []): string {
+  const kind = waiverKind(target);
+  return `${kind[0].toUpperCase()}${kind.slice(1)} · ${waiverCoverage(target, views)}`;
 }
 
 function waiverExpiry(expires: number, now = Date.now()) {
@@ -994,7 +1007,7 @@ function WaiverPreviewDetails({ preview, views }: { views: TeamView[]; preview: 
   return (
     <>
       <dl className="boring-waiver-facts">
-        <dt>Team · Lane</dt><dd>{target.team} · {waiverLane(target, views)}</dd>
+        <dt>Team · Lane</dt><dd>{waiverTeam(target, views)} · {waiverLane(target, views)}</dd>
         <dt>Scope</dt><dd>{waiverScope(target, views)}</dd>
         <dt>Reason</dt><dd>{target.reason}</dd>
         <dt>Reviewer gate</dt><dd>{preview.reviewerGate === "Tier A reviewer independence" ? "Skip cross-family review for Tier A" : preview.reviewerGate}</dd>
@@ -1185,7 +1198,7 @@ function OwnerActionCard({ views, item, onSweep, onCatchUp, onWaiver }: {
       {busy === "run" && <span className="boring-decision-decides" role="status">{isWaiver ? "Granting waiver…" : `Keep Decide open for the ${actionName.toLowerCase()} result.`}</span>}
       {confirm && ready ? (
         <div className="boring-owner-confirm" ref={confirmRef}>
-          <strong id={confirmationId}>{waiver ? `Skip cross-family review for ${waiver.targets[0].team} · ${waiverLane(waiver.targets[0], views)} · ${waiverScope(waiver.targets[0], views)} · ${waiverLimits(waiver)}?`
+          <strong id={confirmationId}>{waiver ? `Skip cross-family review for ${waiverTeam(waiver.targets[0], views)} · ${waiverLane(waiver.targets[0], views)} · ${waiverScope(waiver.targets[0], views)} · ${waiverLimits(waiver)}?`
             : isCatchUp ? "Move master to the reviewed origin/master commit?"
             : `Permanently delete ${targets.length} ${targets.length === 1 ? "directory" : "directories"}?`}</strong>
           <div className="boring-decision-choices">
@@ -1283,7 +1296,7 @@ export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAv
               after();
             }}
             onWaiver={(r) => {
-              note(`Waiver granted · ${r.target.team} · ${waiverLane(r.target, views)} · ${waiverScope(r.target, views)} · expires ${waiverExpiry(r.expires)}`, r.auditWarning);
+              note(`Waiver granted · ${waiverTeam(r.target, views)} · ${waiverLane(r.target, views)} · ${waiverScope(r.target, views)} · expires ${waiverExpiry(r.expires)}`, r.auditWarning);
               setLastGrant(r);
               after();
             }}
@@ -1317,6 +1330,20 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const lock = useRef(false);
+  const cancel = () => {
+    setTeam("");
+    setLane("");
+    setScope("branch");
+    setBranch("");
+    setPromiseRef("");
+    setReason("");
+    setHours(24);
+    setMaxUses(1);
+    capTouched.current = false;
+    setReview(null);
+    setError("");
+    setEditing(false);
+  };
   const lanes = views.find(v => v.team.id === team)?.team.lanes ?? [];
   const valid = lanes.some(l => l.id === lane) && reason.trim() &&
     (scope === "branch" ? branch.trim() : scope === "promise" ? /^proposal:[\w.-]+$/.test(promiseRef.trim()) : true);
@@ -1396,7 +1423,7 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
             ...(scope === "branch" ? { branch: branch.trim() } : scope === "promise" ? { promiseRef: promiseRef.trim() } : {}),
           })}>Review waiver</button>}
         <button type="button" className="boring-decision-dismiss" disabled={busy}
-          onClick={() => { setReview(null); setError(""); setEditing(false); }}>Cancel</button>
+          onClick={cancel}>Cancel</button>
       </div>
     </div>
   );
@@ -1503,7 +1530,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
     <div className="boring-decision-card boring-owner-action boring-waiver-panel">
       {result && !revokeOnly && (
         <div role="status" tabIndex={-1} ref={resultRef}>
-          <strong>Waiver granted</strong> · {result.target.team} · {waiverLane(result.target, views)} · {waiverScope(result.target, views)}
+          <strong>Waiver granted</strong> · {waiverTeam(result.target, views)} · {waiverLane(result.target, views)} · {waiverScope(result.target, views)}
           <div>Expires {waiverExpiry(result.expires)}</div>
           {result.auditWarning && <div className="boring-owner-alert">{result.auditWarning}</div>}
         </div>
@@ -1522,7 +1549,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
           {!revokeOnly && <NewWaiver key={created} views={views} grants={grants} disabled={loading || !!error || !!confirmId}
             onGranted={grant => {
               setCreated(grant.id);
-              setStatus(`Waiver granted · ${grant.team} · ${waiverLane(grant, views)} · ${waiverScope(grant, views)} · expires ${waiverExpiry(grant.expires)}`);
+              setStatus(`Waiver granted · ${waiverTeam(grant, views)} · ${waiverLane(grant, views)} · ${waiverScope(grant, views)} · expires ${waiverExpiry(grant.expires)}`);
               refresh(value => value + 1);
               onWaiversChanged();
             }} />}
@@ -1534,10 +1561,10 @@ function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly
               {grants.map((grant) => (
                 <li key={grant.id}>
                   <div>
-                    <span className="boring-waiver-chip" data-scope={grant.scope ?? (grant.promiseRef ? "promise" : "branch")}>
-                      {(grant.scope ?? (grant.promiseRef ? "promise" : "branch")).toUpperCase()}
+                    <span className="boring-waiver-chip" data-scope={waiverKind(grant)}>
+                      {waiverKind(grant).toUpperCase()}
                     </span>{" "}
-                    <strong>{grant.team} · {waiverLane(grant, views)} · {waiverScope(grant, views)}</strong>
+                    <strong>{waiverTeam(grant, views)} · {waiverLane(grant, views)} · {waiverCoverage(grant, views)}</strong>
                     <div>{grant.reason}</div>
                     <small>{grantStatus(grant)}</small>
                   </div>
