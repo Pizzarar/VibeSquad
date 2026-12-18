@@ -133,6 +133,16 @@ describe("lessons digest wiring in before(agent.create)", () => {
 
   const LABELS = { team: "vibesquad", lane: "vibesquad", role: "worker" };
 
+  it("L1: a lane lesson behind 50+ newer other-lane lessons is still found", () => {
+    const store = tempStore();
+    appendLesson(lesson({ id: "old-hub", category: "hub", title: "hub lesson", ts: "2026-01-01T00:00:00Z" }), { storePath: store });
+    for (let i = 0; i < 55; i++) {
+      appendLesson(lesson({ id: `g${i}`, category: "other", title: `other ${i}` }), { storePath: store });
+    }
+    const block = lessonsDigestBlock({ storePath: store, lane: "hub" });
+    assert.match(block, /\[hub\] hub lesson/);
+  });
+
   it(
     "a thrown error in the lessons step leaves the spawn prompt unchanged",
     withEnv(async ({ vsHome }) => {
@@ -164,6 +174,23 @@ describe("lessons digest wiring in before(agent.create)", () => {
         const sys = String(out?.config?.systemPrompt ?? "");
         assert.ok(sys.includes("<!-- vibesquad:lessons:begin -->"), "digest marker present");
         assert.match(sys, /\[vibesquad\] lane lesson/);
+      } finally {
+        h.stop?.();
+      }
+    }),
+  );
+
+  it(
+    "M1: a legacy digest in the incoming prompt is stripped on a lane with no tagged lessons",
+    withEnv(async () => {
+      const legacy = `${LESSONS_BEGIN}\n## Recent lessons\n- [global] legacy thing — rule\n${LESSONS_END}`;
+      const h = harness();
+      try {
+        const out = await h.spawn(LABELS, { provider: "claude", systemPrompt: `base prompt\n\n${legacy}` });
+        const sys = String(out?.config?.systemPrompt ?? "");
+        assert.ok(!sys.includes(LESSONS_BEGIN), "legacy block removed");
+        assert.ok(!sys.includes("legacy thing"));
+        assert.ok(sys.includes("base prompt"));
       } finally {
         h.stop?.();
       }

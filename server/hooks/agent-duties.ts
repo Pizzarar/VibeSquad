@@ -1558,7 +1558,10 @@ export function lessonsDigestBlock(
       : MAX_LESSONS_DIGEST_CHARS;
   const lane = String(opts.lane ?? "").trim().toLowerCase();
 
-  const all = readLessons({ storePath: opts.storePath, rootDir: opts.rootDir });
+  // Lane filter happens inside the reader, before its limit, so a lane lesson is never crowded out
+  // by newer lessons from other lanes.
+  if (!lane) return "";
+  const all = readLessons({ category: lane, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir });
   if (!all.length) return "";
 
   // Lane-only (idea-2769): lessons tagged with this lane (category === lane). No global fallback:
@@ -4029,16 +4032,25 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         st.mark("lane-artifacts");
         // Lessons digest (server/lessons.mjs): `vs lesson add` entries reach every spawn, lane-scoped
         // and capped. A read failure must never break the spawn: log it and append nothing.
-        const lessonsMarker = "<!-- vibesquad:lessons:begin -->";
-        if (!String(next.systemPrompt ?? rawSysPrompt ?? "").includes(lessonsMarker)) {
+        // Any digest already in the incoming prompt (e.g. a legacy global one) is replaced by the
+        // block recomputed for the resolved lane, or removed when that lane has no tagged lessons.
+        {
+          const sysBefore = String(next.systemPrompt ?? rawSysPrompt ?? "");
+          const stripped = sysBefore.replace(/\n*<!-- vibesquad:lessons:begin -->[\s\S]*?<!-- vibesquad:lessons:end -->\n*/g, "\n\n").trim();
+          let lessonsBlock = "";
+          let readOk = true;
           try {
-            const lessonsBlock = lessonsDigestBlock({ lane: artifactLane, role });
-            if (lessonsBlock) {
-              next.systemPrompt = [String(next.systemPrompt ?? rawSysPrompt ?? "").trim(), lessonsBlock].filter(Boolean).join("\n\n");
-              changed = true;
-            }
+            lessonsBlock = lessonsDigestBlock({ lane: artifactLane, role });
           } catch (err) {
             log(`lessons digest skipped: ${err}`);
+            readOk = false; // a failed read leaves the prompt untouched
+          }
+          if (readOk && (lessonsBlock || stripped !== sysBefore.trim())) {
+            const after = [stripped, lessonsBlock].filter(Boolean).join("\n\n");
+            if (after !== sysBefore) {
+              next.systemPrompt = after;
+              changed = true;
+            }
           }
         }
 
