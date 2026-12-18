@@ -777,6 +777,23 @@ test("idea-2731: only a provider switch gives a disabled hint when Astra cannot 
   assert.doesNotMatch(formatReviewWaits(reviewWaits), /manual-only/);
 }));
 
+test("idea-2731: a provider-wide restriction cannot be lifted by activating the review model", withEnv(async ({ dir }) => {
+  const manual = { "gpt-6.3-astra": "manual-only" };
+  for (const [mode, modelModes] of [["manual-only", {}], ["manual-only", manual], ["off", manual]]) {
+    const profilesPath = join(dir, `provider-${mode}-${Object.keys(modelModes).length}.json`);
+    const providers = { modes: { codex: mode }, modelModes };
+    writeFileSync(profilesPath, JSON.stringify({ providers }));
+    const { profile, reviewWaits } = roleSpawnProfile("Review", {
+      profilesPath, stakes: "tierA-security", writerFamilies: ["claude", "gemini"],
+    });
+    assert.equal(profile, null);
+    assert.deepEqual(reviewWaits.waitingOn, []);
+    assert.doesNotMatch(formatReviewWaits(reviewWaits), /manual-only|pin it/);
+    if (mode === "off") assert.deepEqual(reviewWaits.disabledOn, ["codex"]);
+    else assert.match(reviewWaits.structuralReasons.codex, /no active rung/);
+  }
+}));
+
 test("idea-2731: runner and family aliases disable review pools and keep the re-enable hint", withEnv(async ({ dir }) => {
   for (const disabled of [["opencode", "codex"], ["kimi", "openai"]]) {
     const profilesPath = join(dir, `${disabled[0]}.json`);

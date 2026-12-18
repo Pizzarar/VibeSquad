@@ -97,6 +97,7 @@ export function disabledRoutes(profilesPath) {
 export function reviewRouteAvailability(stakes, profilesPath) {
   const unavailable = disabledRoutes(profilesPath);
   const routingModes = readRoutingModes({ profilesPath });
+  const withoutModelModes = { routingModes: { modes: routingModes.modes } };
   const manualRungs = new Map();
   const tier = stakesTier(stakes) ?? "mid";
   for (const [pool, levels] of Object.entries(DEFAULT_TIER_LADDER)) {
@@ -104,7 +105,9 @@ export function reviewRouteAvailability(stakes, profilesPath) {
     const candidates = roleRungs(pool, tier, "review", levels[tier]);
     if (!candidates.length || candidates.some(c => !isModelAutoDisabled(pool, c.model, { routingModes }))) continue;
     unavailable.add(pool);
-    const manual = candidates.find(c => effectiveModelMode(pool, c.model, { routingModes }) === "manual-only");
+    // Suggest activating a model only when removing modelModes would open its rung.
+    const manual = candidates.find(c => effectiveModelMode(pool, c.model, { routingModes }) === "manual-only"
+      && !isModelAutoDisabled(pool, c.model, withoutModelModes));
     if (manual) manualRungs.set(pool, manual.model);
   }
   // Admission needs the union. Only provider settings justify a providers.disabled hint.
