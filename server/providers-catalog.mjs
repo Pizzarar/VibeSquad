@@ -1886,11 +1886,11 @@ function buildReadyTime(agents) {
  * (compactEvents, see readCompactStepEvents) and successor/predecessor turn costs (firstTurnCostUsd / wrapUpCostUsd on agentV2).
  * Shape (existing fields unchanged):
  * getUsage().compaction = { runs, totalCostUsd, avgCostUsd, totalTokens, avgTokens, tokensSaved, handoffRuns, restartOverheadCostUsd, avgHandoffCostUsd,
- *   attempts, okCount, failedCount, timeoutCount, stillOverCount, okRate, medianBeforeTokens, medianAfterTokens, medianDropPct,
+ *   attempts, okCount, failedCount, timeoutCount, stillOverCount, okRate, lifeCapCount ({ [kind]: n } of `compact-life-cap` lines, not attempts), medianBeforeTokens, medianAfterTokens, medianDropPct,
  *   meanOkCostUsd, failedCostUsd, meanSuccessorFirstTurnCostUsd, predecessorWrapUpTurns, predecessorWrapUpCostUsd,
  *   meanPredecessorWrapUpCostUsd, meanHandoffOverheadCostUsd }
  */
-function buildCompaction(agents, floor, compactEvents = []) {
+function buildCompaction(agents, floor, compactEvents = [], lifeCapEvents = []) {
   let runs = 0, cost = 0, tokens = 0, saved = 0, handoffRuns = 0, handoffCost = 0;
   for (const a of agents) {
     runs += a.compactions; cost += a.compactCostUsd; tokens += a.compactInputTokens + a.compactOutputTokens; saved += a.compactSavedTokens;
@@ -1933,10 +1933,14 @@ function buildCompaction(agents, floor, compactEvents = []) {
   const meanPredecessorWrapUpCostUsd = wrapUpTurns ? round2(wrapUpCost / wrapUpTurns) : null;
   const meanHandoffOverheadCostUsd = meanSuccessorFirstTurnCostUsd !== null ? round2(meanSuccessorFirstTurnCostUsd + (meanPredecessorWrapUpCostUsd ?? 0)) : null;
 
+  // idea-2743: `compact-life-cap` lines (crossings past the life cap that fell to handoff). Kept out of attempts/okRate on purpose.
+  const lifeCapCount = {};
+  for (const e of lifeCapEvents) lifeCapCount[e.kind || "unknown"] = (lifeCapCount[e.kind || "unknown"] ?? 0) + 1;
+
   return {
     runs, totalCostUsd: cost, avgCostUsd, totalTokens: tokens, avgTokens: runs ? Math.round(tokens / runs) : null,
     tokensSaved: saved, handoffRuns, restartOverheadCostUsd: floor?.restartOverheadCostUsd ?? 0, avgHandoffCostUsd: handoffRuns ? handoffCost / handoffRuns : null,
-    attempts, okCount, failedCount, timeoutCount, stillOverCount, okRate,
+    attempts, okCount, failedCount, timeoutCount, stillOverCount, okRate, lifeCapCount,
     medianBeforeTokens, medianAfterTokens, medianDropPct, meanOkCostUsd, failedCostUsd: round2(failedCost),
     meanSuccessorFirstTurnCostUsd, predecessorWrapUpTurns: wrapUpTurns, predecessorWrapUpCostUsd: round2(wrapUpCost), meanPredecessorWrapUpCostUsd, meanHandoffOverheadCostUsd,
   };
@@ -2268,6 +2272,32 @@ function readCompactStepEvents(home, { squad, laneTeams } = {}) {
         costUsd: num(/costUsd=(\S+)/.exec(text)?.[1]),
         tokens: num(/tokens=(\S+)/.exec(text)?.[1]),
       });
+    }
+  }
+  return out;
+}
+
+/**
+ * idea-2743: `compact-life-cap <kind> agent=<id> count=.. cap=.. before=..` metric lines (server/compact-crossing.mjs lifeCapMetric),
+ * deduped on agent+ts like readCompactStepEvents. A separate reader: these are not compact-step attempts. -> [{ kind, agent }]
+ */
+function readCompactLifeCapEvents(home, { squad, laneTeams } = {}) {
+  const dir = home || vibesquadHome();
+  if (isForbiddenRealHome(dir)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const file of vsLogFiles(dir)) {
+    for (const e of logLines(file)) {
+      if (e.type !== "metric" || e.t === null) continue;
+      const text = typeof e.text === "string" ? e.text : "";
+      if (!text.startsWith("compact-life-cap ")) continue;
+      const own = typeof e.team === "string" && e.team ? e.team : typeof e.squad === "string" && e.squad ? e.squad : null;
+      if (squad && (own ?? laneTeams?.get(e.lane)) !== squad) continue;
+      const agent = /agent=(\S+)/.exec(text)?.[1] ?? "";
+      const key = `${agent}\u0000${e.t}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ kind: /^compact-life-cap\s+(\S+)/.exec(text)?.[1] ?? "", agent });
     }
   }
   return out;
@@ -5276,6 +5306,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const burstCohorts = buildBurstCohorts(merged);
   const floor = buildFloor(merged, agents, totalsFinal);
   const compactEvents = readCompactStepEvents(home, { squad, laneTeams });
+  const lifeCapEvents = readCompactLifeCapEvents(home, { squad, laneTeams });
   yield;
 
   // ---- usa-24: Squad filter + autonomy scorecard (bySquad always compares every Squad, unfiltered)
@@ -5346,7 +5377,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     turnTriggers,
     postHandoffCost,
     readyTime,
-    compaction: buildCompaction(agents, floor, compactEvents),
+    compaction: buildCompaction(agents, floor, compactEvents, lifeCapEvents),
     bootSize,
     recentErrors,
     byWorkflow,

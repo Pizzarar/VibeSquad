@@ -3357,6 +3357,24 @@ test('usa-38: compact-step vs-log outcomes fold into compaction (okRate, medians
   assert.equal(cp.handoffRuns, 0);
 });
 
+test('idea-2743: compact-life-cap lines count per kind in lifeCapCount and never touch attempts/okRate', () => {
+  const home = tmp();
+  clearUsageCache();
+  const T0 = Date.UTC(2026, 10, 11, 12);
+  const line = (at, agent, text) => writeLog(home, 'logs/usage--compaction.jsonl', L_ENTRY(T0 + at, agent, 'usage', 'metric', text));
+  const none = getUsage({ home, git: noGit }).compaction;
+  assert.deepEqual(none.lifeCapCount, {}); // baseline: no lines -> empty
+  clearUsageCache();
+  line(1, 'rn-a', 'compact-step lead agent=rn-a outcome=ok before=150000 after=15000 cap=150000 ms=56000');
+  line(2, 'rn-b', 'compact-life-cap lead agent=rn-b count=5 cap=150000 before=160000 reason=life-cap -> falling through to handoff');
+  line(3, 'rn-c', 'compact-life-cap lead agent=rn-c count=5 cap=150000 before=170000 reason=life-cap -> falling through to handoff');
+  line(4, 'rn-d', 'compact-life-cap buddy agent=rn-d count=5 cap=150000 before=180000 reason=life-cap -> falling through to handoff');
+  const cp = getUsage({ home, git: noGit }).compaction;
+  assert.deepEqual(cp.lifeCapCount, { lead: 2, buddy: 1 });
+  assert.equal(cp.attempts, 1);
+  assert.equal(cp.okRate, 1);
+});
+
 test('usa-38: successor first-turn + predecessor wrap-up costs fold into handoff overhead', () => {
   const home = tmp();
   clearUsageCache();
