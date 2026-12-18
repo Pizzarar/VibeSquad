@@ -8,6 +8,7 @@ import { homedir } from "node:os";
 import { checkStudioSpawnGate } from "./studio-allocator.mjs";
 import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams } from "./studio-scheduler.mjs";
 import { laneControllerOf, onClassicRestored, resolveTeamsWritePath } from "./teams-file.mjs";
+import { liveReplyLead, withReplyLane } from "./owner-replies.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { asleepTeamIds, effectiveAgentRole, isLiveAgent, readTeamsConfig, resolveAgentIdentity, isDigestAgent } from "./identity.mjs";
 import { isHubLane } from "./lane-pure.mjs";
@@ -364,20 +365,30 @@ export function createIdleLaneKick({
       if (lane.agents.some(({ a }) => owners.has(a.id))) continue;
       if (await openNeedsYou(lane.teamId, lane.laneId, lane.agents.map((x) => x.a))) continue;
       if (resume) {
-        const fresh = await freshAgent(target.id);
-        if (fresh && (!isLiveAgent(fresh) || fresh.status !== "idle" || effectiveAgentRole(fresh) !== "lead")) continue;
         if (paused(k, lane, teams()) || isWorkWakeBlocked(scope, storage)) continue;
         const active = listWakeWork({ ...storage, ...scope }).filter(w => w.state === "active");
         const context = classicResumeContext(active, storage);
-        if (context.length) {
-          // B7: the pilot lane re-primes from the capped chips builder (same bytes the handoff uses), not checkpoint JSON.
+        const replyScope = { teamId: lane.teamId, laneId: lane.laneId, baseHome };
+        const sent = await withReplyLane(replyScope, async store => {
+          const reply = store.savedFor(target, { restore: true });
+          const needed = reply && store.targetFor(target.id).rejected !== reply.seq;
+          if (!context.length && !needed) return null;
+          const current = await freshAgent(target.id) ?? target;
+          const registry = teams();
+          if (paused(k, lane, registry) || isWorkWakeBlocked(scope, storage) ||
+              current.status !== "idle" || !liveReplyLead(current, replyScope, registry)) return false;
           const chips = laneChipsContext({
-            teamId: lane.teamId, laneId: lane.laneId, lead: target, baseHome,
-            work: context.map((c) => ({ workId: c.workId, promiseRef: c.promiseRef, authRevision: c.authRevision, verificationSha: c.verificationSha, checkpointId: c.checkpointId, nextAction: c.nextAction, summary: c.summary, lastPlayableRef: c.lastPlayableRef, directionRef: c.directionRef })),
-            openWorkers: findOpenWorkersForLead(agents, target, lane.teamId, lane.laneId),
+            ...replyScope, lead: current, work: context,
+            openWorkers: findOpenWorkersForLead(agents, current, lane.teamId, lane.laneId),
           });
-          const result = await send(target.id, "Classic control restored. Review these checkpoints and existing workers. Do not duplicate running work.\n" + chips);
-          if (result?.delivered === false) continue;
+          const text = "Classic control restored. Review these checkpoints and existing workers. Do not duplicate running work.\n";
+          if (!needed) return (await send(target.id, text + chips))?.delivered !== false;
+          const result = await store.deliver({ kind: "reject", agent: current, reply, chips, text,
+            send: (message, opts) => send(target.id, message, opts) });
+          return result.ok;
+        });
+        if (sent === false) continue;
+        if (sent) {
           resumeClassic.delete(k);
           ep.acted = true;
           results.push({ lane: lane.laneId, action: "reprime" });
@@ -458,7 +469,7 @@ export function startIdleLaneKick({ runner, rootDir, baseHome, tickMs = IDLE_KIC
     baseHome,
     listAgents: () => runner.listAgents(),
     freshAgent: async (id) => (await runner.fetchAgent(id).catch(() => null))?.agent ?? null,
-    send: (id, text) => runner.sendAgentPrompt(id, text),
+    send: (id, text, opts) => runner.sendAgentPrompt(id, text, opts),
     ...rest,
   });
   const unsubscribe = onClassicRestored((file, teamId, laneId) => {

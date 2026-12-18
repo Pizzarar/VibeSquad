@@ -681,6 +681,39 @@ async function verifyResumed(det, d, opts, result, step, fail) {
   else step('resumed agents started after retry', { count: retried.length });
 }
 
+// Reconcile only agents actually resumed by this restart. The lane transaction
+// resolves an interrupted POST from its runner receipt before planning a resend.
+export async function reprimePilotLeads(det, d, result, step, agents, opts = {}) {
+  const ids = new Set(result.resumedAgents.filter(a => a.ok).map(a => a.id));
+  for (const a of result.resumeFailed) ids.delete(a.id);
+  if (!ids.size) return;
+  const out = [];
+  try {
+    const { resumePilotLead, hasPilotLanes } = await import('../server/lead-handoff.mjs');
+    if (!hasPilotLanes(opts)) return;
+    const { toAgent } = await import('../server/backend/runner-backend.mjs');
+    const convert = a => a.meta ? toAgent(a) : a;
+    const roster = agents.map(convert);
+    for (const agent of roster.filter(a => ids.has(a.id))) {
+      const route = '/agents/' + encodeURIComponent(agent.id);
+      try {
+        const sent = await resumePilotLead(agent, roster, async () => {
+          const r = await runnerCall(det, d, 'GET', route, 5000);
+          return r.status === 200 && !['starting', 'lost', 'exited'].includes(r.body.status) ? convert(r.body) : null;
+        }, async (text, ticket) => {
+          const r = await runnerCall(det, d, 'POST', route + '/input', 15000, { text, ...ticket });
+          return r.status === 202 ? r.body : { ok: false };
+        }, opts);
+        if (sent) out.push({ id: agent.id, ...sent });
+      } catch (err) { out.push({ id: agent.id, ok: false, error: err.message }); }
+    }
+  } catch (err) { out.push({ ok: false, error: err.message }); }
+  if (out.length) {
+    result.reprimed = out;
+    step('re-primed pilot leads', { count: out.length, failed: out.filter(a => !a.ok).length });
+  }
+}
+
 /** idea-604: how long `vs restart` settles unprobed-only holders before deferring: park grace (3 s) + one snapshot (20 s cap) + margin. */
 export const UNPROBED_SETTLE_MS = 30_000;
 export const UNPROBED_SETTLE_POLL_MS = 2_000;
@@ -1504,6 +1537,7 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       }
       step('resumed lost agents', { count: result.resumedAgents.length, failed: result.resumedAgents.filter((x) => !x.ok).length });
       await verifyResumed(det, d, opts, result, step, fail);
+      await reprimePilotLeads(det, d, result, step, agents, { baseHome: vsHome(env) });
     }
     result.ok = result.errors.length === 0;
     if (result.ok) await doneBroadcast(d, outDir, result, step);

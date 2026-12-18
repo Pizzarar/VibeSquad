@@ -68,6 +68,7 @@ export function runnerPaseoFacade(backend, plugin, { pollMs = 1000 } = {}) {
           // raw send: no sender, so the retired-lead redirect never re-enters itself
           send: (text, opts) => opts?.steerOnly
             ? backend.sendAgentPrompt(id, text, { steerOnly: true })
+            : opts?.pilotDelivery ? backend.sendAgentPrompt(id, text, { pilotDelivery: opts.pilotDelivery })
             : backend.sendAgentPrompt(id, text),
           archive: () => backend.archiveAgent(id),
           detach: async () => {}, // runner agents are independent processes, not children of the spawner

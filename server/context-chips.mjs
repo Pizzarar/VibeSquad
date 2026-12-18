@@ -47,3 +47,16 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
   }
   return out.length > maxChars ? out.slice(0, maxChars) : out;
 }
+
+// Give the saved reply priority without trimming inherited decisions. Drop
+// complete records from the same sections and in the same order as the builder.
+export function withSavedReply(chips, reply) {
+  if (!reply) return chips;
+  const lines = chips.split("\n");
+  lines.splice(1, 0, "", "## Latest owner reply (quoted context)", "- " + JSON.stringify(clip(String(reply.text).replace(/[\x00-\x1f]/g, " "), 2000)));
+  for (const header of ["## Recent vs log", "## Open workers", "## Active work", "## Inherited"]) {
+    const first = lines.findIndex(line => line.startsWith(header)) + 1;
+    while (first && lines[first]?.startsWith("- ") && lines.join("\n").length > CHIPS_MAX_CHARS) lines.splice(first, 1);
+  }
+  return lines.join("\n").slice(0, CHIPS_MAX_CHARS);
+}

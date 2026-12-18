@@ -18,6 +18,8 @@ import { appendFileSync, chmodSync, mkdirSync, readFileSync, readdirSync, rmSync
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { admitPilotInput, liveReplyLead } from '../server/owner-replies.mjs';
+import { loadTeamsRegistry } from '../server/identity.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { Runner, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from './runner.mjs';
 import { FOLD_INDEX_FILE } from './fold-index.mjs';
@@ -308,7 +310,17 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         let activeTurnBehavior = b.activeTurnBehavior;
         if (isAgent && activeTurnBehavior === 'interrupt' && !agentMay(caller, 'cancel', target)) activeTurnBehavior = 'steer';
         // steerOnly (idea-169): join the open turn or drop ({ delivered: false, reason }); never starts a turn. Any caller may ask: it is strictly weaker.
-        const pos = runner.send(id, b.text, { images: b.images, activeTurnBehavior, owner, senderId, ...(b.steerOnly === true ? { steerOnly: true } : {}) }); // over a turn cap it queues and answers at once
+        const send = pilotReceipt => runner.send(id, b.text, { images: b.images, activeTurnBehavior, owner, senderId,
+          ...(pilotReceipt ? { pilotReceipt } : {}), ...(b.steerOnly === true ? { steerOnly: true } : {}) });
+        const ticket = !isAgent && !b.steerOnly && b.pilotDelivery;
+        const pos = ticket ? await admitPilotInput({ ...ticket, baseHome: path.dirname(path.dirname(runner.store.dir)) }, ticket, id, receipt => {
+          const rec = runner.status(id);
+          const labels = { ...rec?.meta?.labels, ...rec?.meta };
+          if (!rec || rec.status === 'exited' || !liveReplyLead({ ...rec, labels }, ticket, loadTeamsRegistry())) {
+            throw new Error('Pilot delivery target changed');
+          }
+          return send(receipt);
+        }) : send();
         if (xsquad) {
           // Audit: every cross-Squad input lands in the sender's team log. Never fails the delivered send.
           const to = target.meta?.team ?? target.meta?.labels?.team;

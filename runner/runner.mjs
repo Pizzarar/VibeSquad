@@ -2206,6 +2206,8 @@ export class Runner {
   send(id, text, opts = {}) {
     const senderId = typeof opts.senderId === 'string' && opts.senderId ? { senderId: opts.senderId } : opts.origin === 'bg-wake' ? { origin: 'bg-wake' } : {}; // origin: a runtime wake (idea-112), never a caller's
     if (opts.steerOnly === true) return this._sendSteerOnly(id, text, opts, senderId);
+    // Persist the receipt in the very same event as the accepted input.
+    if (opts.pilotReceipt) senderId.pilotReceipt = opts.pilotReceipt;
     let live = this.live.get(id);
     if (live?.configStale && live.inflight === 0 && this._parkableNow(live)) { this.park(id); live = undefined; } // new model/mode/thinking: the next turn runs in a fresh process (one with background work keeps serving: never killed for a config change)
     // A lost agent (its process died in a runner restart) resumes in place on the next send, same id + session.
