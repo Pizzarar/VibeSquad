@@ -107,6 +107,7 @@ import {
   createRemoteScratch,
   formatScratchList,
   inferScratchKey,
+  isReviewScratch,
   listLocalScratch,
   listRemoteScratch,
   readScratchRecords,
@@ -4105,6 +4106,10 @@ export function defaultBaseRef(repoRoot, opts) {
   return resolveWorktreeBase(repoRoot, opts).baseRef;
 }
 
+function scratchCreatorCwds(agents) {
+  return new Map(agents.map(a => [a.id, a.cwd ?? a.config?.cwd]));
+}
+
 function commandWorktree(flags) {
   const sub = String(flags._[0] ?? "root").toLowerCase();
   // Main checkout of the caller's cwd (so a worktree-pinned script still targets the real repo); outside a
@@ -4133,16 +4138,19 @@ function commandWorktree(flags) {
   }
 
   if (sub === "sweep") {
+    if (apply) assertOwnerShell("vs worktree sweep --apply");
     // W1 (PLAN_DISK_LIFECYCLE_1121): every repo with worktrees in the sanctuary, each against its own default branch
     // (--here: only the cwd's repo). Merged = ancestor | git cherry | tree match; untracked build output is not dirt.
     // Branch refs are never deleted. --apply needs the agent roster for the live-cwd guard: unreadable roster, nothing removed.
     let liveCwds = null;
     let holdCwds = null;
+    let creatorCwds = null;
     try {
       const agents = listRunnerAgentsSync();
       // [] also means "runner logs unreadable" (the fold returns [] then): treat it as unknown, so --apply removes nothing.
       if (agents.length) {
         liveCwds = liveAgentCwds(agents);
+        creatorCwds = scratchCreatorCwds(agents);
         holdCwds = holdAgentCwds(agents); // idea-1043: + agents archived < 24h, for worktrees with no commit of their own
       }
     } catch {}
@@ -4175,6 +4183,7 @@ function commandWorktree(flags) {
               root: scratchRoot,
               apply,
               liveCwds,
+              creatorCwds,
               refreshLiveCwds: refreshScratchCwds,
               heartbeat,
               dryRunGoneBranches: apply ? null : new Set((report?.repos ?? []).flatMap((r) => (r.results ?? []).filter((x) => x.action === "would-remove" && x.branch).map((x) => x.branch))),
@@ -4662,6 +4671,12 @@ async function commandScratch(flags) {
     if (!key) throw new Error("vs scratch create: could not work out the project; pass --project <p>");
     const repoRoot = scratchRepoRootForCli(key.project, cwdRepoRoot);
     let branch = flags.branch ? String(flags.branch).trim() : "";
+    if (!branch && isLocal && isReviewScratch(key.unit) && fromCwd?.unit !== key.unit) {
+      // Keep a prior registration idempotent. New reviews in a source worktree
+      // record its actual branch, which can differ from the directory name.
+      const prior = readScratchRecords(root).find(r => r.host === "local" && r.project === key.project && r.unit === key.unit);
+      branch = prior?.branch || (fromCwd?.project === key.project && scratchBranchFromCwd({ cwd, cwdIsRepo, fromCwd, key: fromCwd })) || "";
+    }
     if (!branch) branch = scratchBranchFromCwd({ cwd, cwdIsRepo, fromCwd, key }) || "";
     const base = { root, project: key.project, unit: key.unit, branch: branch || key.unit, repoRoot, agentId: process.env.VS_AGENT_ID || null };
     if (!repoRoot) process.stderr.write(`Warning: no repo named ${key.project} found (cwd or worktree sanctuary); the scratch is recorded without one and the sweep keeps it.\n`);
@@ -4670,7 +4685,11 @@ async function commandScratch(flags) {
     return 0;
   }
   if (sub === "list" || sub === "ls") {
-    const rows = isLocal ? listLocalScratch({ root }) : await listRemoteScratch({ root, host });
+    let creatorCwds = null;
+    if (isLocal) {
+      try { creatorCwds = scratchCreatorCwds(listRunnerAgentsSync()); } catch {}
+    }
+    const rows = isLocal ? listLocalScratch({ root, creatorCwds }) : await listRemoteScratch({ root, host });
     process.stdout.write(flags.json ? JSON.stringify(rows, null, 2) + "\n" : formatScratchList(rows));
     return 0;
   }

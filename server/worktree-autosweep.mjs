@@ -30,6 +30,7 @@ import {
   liveAgentCwds,
   resolveManagedScratchRoot,
   resolveManagedWorktreeRoot,
+  sweepBases,
   sweepMergedWorktrees,
   throttledLiveCwds,
 } from "./team-worktrees.mjs";
@@ -144,7 +145,7 @@ export const AUTOSWEEP_HEAVY = {
           git,
           sanctuaryRoot: root,
           targetBranch: def.name,
-          targetRefs: def.refs,
+          targetRefs: sweepBases(def),
           now,
           only: (wt) => heads.has(wt.head) || Boolean(wt.branch && names.has(wt.branch)),
           heartbeat: apply ? release.beat : null,
