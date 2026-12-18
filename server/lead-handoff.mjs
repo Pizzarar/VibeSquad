@@ -361,9 +361,25 @@ export function readLaneLogEntries({ teamId, laneId, sinceIso, baseHome }) {
 }
 
 /** B7: the capped chips block for a lane (chat turns and classic re-prime). Pure read of vs records. */
-export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], lead, baseHome }) {
+const ownerReplyPath = (teamId, laneId, baseHome) => join(getBaseHome(baseHome), "teams", safeSegment(teamId), `owner-reply-${safeSegment(laneId)}.json`);
+
+/** B7: durable latest owner chat reply for a pilot lane (one small file; overwritten each reply). */
+export function recordOwnerReply({ teamId, laneId, text, baseHome, now = new Date() }) {
+  try {
+    const p = ownerReplyPath(teamId, laneId, baseHome);
+    mkdirSync(dirname(p), { recursive: true });
+    writeFileSync(p, JSON.stringify({ ts: now.toISOString(), text: String(text ?? "").slice(0, 2000) }), "utf8");
+  } catch {}
+}
+
+export function readOwnerReply({ teamId, laneId, baseHome }) {
+  try { return JSON.parse(readFileSync(ownerReplyPath(teamId, laneId, baseHome), "utf8")); } catch { return null; }
+}
+
+export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], lead, baseHome, withOwnerReply = true }) {
   return buildContextChips({
     laneId, work, openWorkers,
+    ownerReply: withOwnerReply ? readOwnerReply({ teamId, laneId, baseHome }) : null,
     logEntries: readLaneLogEntries({ teamId, laneId, sinceIso: lead?.createdAt, baseHome }),
   });
 }
@@ -372,13 +388,14 @@ export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], 
  * B7 M1: chips for a live pilot (one-chat) lane lead, resolved from the agent's own labels. Returns "" for any
  * non-pilot lane or non-lead agent, so classic callers stay byte-identical. `agents` is the roster for the worker list.
  */
-export function pilotLaneChipsFor(agent, agents = [], { rootDir = REPO_ROOT, baseHome } = {}) {
+export function pilotLaneChipsFor(agent, agents = [], { rootDir = REPO_ROOT, baseHome, withOwnerReply = true, laneOut } = {}) {
   try {
     if (!agent || effectiveAgentRole(agent) !== "lead") return "";
     const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
     if (!teamId || !laneId || !usesContextChips(teamId, laneId, { teams: loadTeamsRegistry(rootDir) })) return "";
+    if (laneOut) Object.assign(laneOut, { teamId, laneId });
     return laneChipsContext({
-      teamId, laneId, lead: agent, baseHome,
+      teamId, laneId, lead: agent, baseHome, withOwnerReply,
       work: activeWork(teamId, laneId, baseHome),
       openWorkers: findOpenWorkersForLead(agents, agent, teamId, laneId),
     });
@@ -389,8 +406,12 @@ const chipsDelivered = new Map(); // agentId -> last chips block sent on the cha
 
 /** B7 M1: owner chat text for a pilot lead, prefixed with the capped chips once per session or when they change. */
 export function withPilotChatChips(agent, agents, text, opts = {}) {
-  const chips = pilotLaneChipsFor(agent, agents, opts);
-  if (!chips || chipsDelivered.get(agent.id) === chips) return text;
+  // The reply is the message itself, so the chat chips leave it out (no resend per turn); it is stored for handoff/re-prime.
+  const lane = {};
+  const chips = pilotLaneChipsFor(agent, agents, { ...opts, withOwnerReply: false, laneOut: lane });
+  if (!chips) return text;
+  recordOwnerReply({ ...lane, text, baseHome: opts.baseHome });
+  if (chipsDelivered.get(agent.id) === chips) return text;
   chipsDelivered.set(agent.id, chips);
   return `${chips}\n\n${text}`;
 }
@@ -1170,7 +1191,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       prompt,
     };
 
-    if (adoptable && inherited.length) {
+    if (adoptable && (inherited.length || chipsLane)) {
       const target = agentTeamAndLane(adoptable, teams);
       if (target.teamId !== teamId.toLowerCase() || target.laneId !== laneId.toLowerCase()) {
         throw new Error("lead-handoff: cannot transfer decisions to a successor outside the lane");
@@ -1184,7 +1205,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
       }
       // B7 M1: an adopted pilot successor gets no fresh prompt, so deliver the capped chips with the checklist.
       const adoptChips = chipsLane ? packetContent : "";
-      try { await sendMessage(successor.id, adoptChips ? `${checklist}\n\n${adoptChips}` : checklist); }
+      const adoptMsg = [inherited.length ? checklist : "", adoptChips].filter(Boolean).join("\n\n");
+      try { await sendMessage(successor.id, adoptMsg); }
       catch (e) { console.warn(`[vibesquad] lead-handoff: checklist notification failed for ${successor.id}: ${e.message}`); }
     }
 

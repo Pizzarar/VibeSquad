@@ -7,6 +7,7 @@ export const CHIPS_MAX_LOG = 20;
 export const CHIPS_MAX_WORK = 8;
 export const CHIPS_MAX_WORKERS = 12;
 const LINE_MAX = 240;
+export const OWNER_REPLY_MAX = 600;
 
 const clip = (v, n = LINE_MAX) => {
   const s = String(v ?? "").replace(/\s+/g, " ").trim();
@@ -23,7 +24,7 @@ export function usesContextChips(teamId, laneId, teamsConfig) {
  * Build the chip block. Order is fixed (work by workId, workers by id, log by ts/type/text, newest kept) so the same
  * records always give the same bytes. The whole block never exceeds `maxChars`: whole lines are dropped, oldest log first.
  */
-export function buildContextChips({ laneId = "", work = [], openWorkers = [], logEntries = [], maxChars = CHIPS_MAX_CHARS } = {}) {
+export function buildContextChips({ laneId = "", work = [], openWorkers = [], logEntries = [], ownerReply = null, maxChars = CHIPS_MAX_CHARS } = {}) {
   const workLines = [...work].sort((a, b) => cmp(String(a?.workId), String(b?.workId))).slice(0, CHIPS_MAX_WORK)
     .map((w) => `- work ${clip(w.workId, 80)} promise=${clip(w.promiseRef, 80) || "-"} rev=${clip(w.authRevision, 40) || "-"} sha=${clip(w.verificationSha, 40) || "-"} ckpt=${clip(w.checkpointId, 60) || "-"} next=${clip(w.nextAction, 120) || "-"}${w.lastPlayableRef ? ` playable=${clip(w.lastPlayableRef, 60)}` : ""}${w.directionRef ? ` dir=${clip(w.directionRef, 60)}` : ""}${w.summary ? ` summary=${clip(w.summary, 160)}` : ""}`);
   const workerLines = [...openWorkers].sort((a, b) => cmp(String(a?.id), String(b?.id))).slice(0, CHIPS_MAX_WORKERS)
@@ -32,7 +33,10 @@ export function buildContextChips({ laneId = "", work = [], openWorkers = [], lo
   const logLines = logSorted.slice(-CHIPS_MAX_LOG).map((e) => `- [${clip(e.ts, 30)}] ${clip(e.type, 20)}: ${clip(e.text)}`);
 
   const head = `# Context chips (${laneId}, from vs records; capped ${maxChars} chars)`;
-  const sections = [["## Active work", workLines], ["## Open workers", workerLines], ["## Recent vs log (oldest dropped first)", logLines]];
+  // B7: the owner's latest chat reply (small cap) so a handoff or restart cannot lose it. Absent -> block unchanged.
+  const replyText = clip(ownerReply?.text, OWNER_REPLY_MAX);
+  const replySection = replyText ? [["## Latest owner reply", [`- [${clip(ownerReply.ts, 30)}] ${replyText}`]]] : [];
+  const sections = [["## Active work", workLines], ["## Open workers", workerLines], ["## Recent vs log (oldest dropped first)", logLines], ...replySection];
   const render = () => [head, ...sections.flatMap(([t, l]) => ["", t, ...(l.length ? l : ["- none"])])].join("\n");
   let out = render();
   // Shed the oldest log lines, then workers, then work, until it fits.

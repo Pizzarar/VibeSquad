@@ -124,7 +124,7 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           // B7 M1: the owner's chat to a pilot (one-chat) lead carries the capped chips once per session or when they change.
           // Non-pilot agents and agent-sent steers are untouched (withPilotChatChips returns the text as is).
           if (!agent && !steerOnly && inputText) {
-            try { inputText = withPilotChatChips(await backend.fetchAgent(id), await backend.listAgents(), inputText); } catch {}
+            try { inputText = withPilotChatChips((await backend.fetchAgent(id))?.agent, await backend.listAgents(), inputText); } catch {}
           }
           const r = await backend.sendAgentPrompt(id, inputText, {
             images: Array.isArray(body?.images) ? body.images : undefined,
