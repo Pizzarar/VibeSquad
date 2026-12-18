@@ -2233,6 +2233,7 @@ async function handleInbox(req, res, rootDir) {
           teamId: q.get("teamId") || q.get("team") || "",
           laneId: q.get("laneId") || q.get("lane") || "",
           status: q.get("status") || "",
+          cardType: q.get("cardType") || "",
         },
         rootDir,
       );

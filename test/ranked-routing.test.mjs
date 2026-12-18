@@ -90,7 +90,7 @@ test("stale and custom Review ladders skip Astra and Fable, including hosted and
     const custom = { model: "host/gpt-6.4-astra[xhigh]", effort: "high", alternatives };
     assert.deepEqual(roleRungs("custom-review", tier, "review", custom, { stakes }).map(row => row.model), []);
   }
-  const opus = roleSpawnProfile("Review", { stakes: "tierA-invariant", writerFamilies: ["codex", "gemini"], caps: ["agy-claude"] });
+  const opus = roleSpawnProfile("Review", { stakes: "tierA-invariant", writerFamilies: ["codex", "gemini"], caps: ["agy-claude", registry.GROK_SUB_POOL] });
   assert.equal(opus.profile.model, "claude-opus-5-5");
 });
 

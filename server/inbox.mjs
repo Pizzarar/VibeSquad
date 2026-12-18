@@ -18,6 +18,29 @@ const REPO_ROOT = resolve(import.meta.dirname, "..");
 export const INBOX_SCOPES = ["art", "mechanic", "plugin", "UI", "infra", "docs", "other"];
 export const INBOX_LANES = ["main-game", "ui-lab", "plugins", "vibesquad", "site-polish"];
 /** Valid card lifecycle statuses (a card may also be "accepted" or "rejected" by a triager). */
+/** B8: optional typed cards. A card without `cardType` is a plain idea card, unchanged. */
+export const INBOX_CARD_TYPES = ["bug", "pref", "owner-confirm"];
+const CARD_PAYLOAD_REQUIRED = { bug: [], pref: ["key"], "owner-confirm": ["question"] };
+
+/** Validate `cardType` + `payload` from an add body. Returns {} (untyped) or { cardType, payload }. Throws on a bad type or payload. */
+export function normalizeCardType(body = {}) {
+  const raw = body.cardType;
+  if (raw === undefined || raw === null || raw === "") {
+    if (body.payload !== undefined && body.payload !== null) throw new Error("payload needs a cardType");
+    return {};
+  }
+  const type = typeof raw === "string" ? raw.trim() : "";
+  if (!INBOX_CARD_TYPES.includes(type)) throw new Error(`cardType must be one of: ${INBOX_CARD_TYPES.join(", ")}`);
+  const payload = body.payload === undefined || body.payload === null ? {} : body.payload;
+  if (typeof payload !== "object" || Array.isArray(payload)) throw new Error("payload must be a plain object");
+  for (const k of CARD_PAYLOAD_REQUIRED[type]) {
+    if (typeof payload[k] !== "string" || !payload[k].trim()) throw new Error(`${type} card payload needs a non-empty "${k}"`);
+  }
+  const clean = forcedCardMeta(payload);
+  if (JSON.stringify(clean).length > 4096) throw new Error("payload too large (4096 chars max)");
+  return { cardType: type, payload: clean };
+}
+
 export const INBOX_STATUSES = ["parked", "handed-off", "archived", "accepted", "rejected"];
 
 /** An open card: no status yet, parked, or accepted (the `status: "open"` filter of the list view). */
@@ -461,8 +484,15 @@ export function listInboxCards(filter = {}, rootDir = REPO_ROOT) {
   const laneId = filter.laneId || filter.lane || "";
   const status = filter.status || "";
   const requestId = typeof filter.requestId === "string" ? filter.requestId.trim() : "";
+  const cardType = typeof filter.cardType === "string" ? filter.cardType.trim() : "";
+  if (cardType && cardType !== "all" && cardType !== "untyped" && !INBOX_CARD_TYPES.includes(cardType)) {
+    throw new Error(`cardType filter must be one of: ${INBOX_CARD_TYPES.join(", ")}, untyped, all`);
+  }
 
   return cards.filter((c) => {
+    if (cardType === "untyped") {
+      if (c.cardType) return false;
+    } else if (cardType && cardType !== "all" && c.cardType !== cardType) return false;
     if (requestId && c.requestId !== requestId) return false;
     if (status === "open") {
       if (!isOpenInboxCard(c)) return false;
@@ -552,6 +582,8 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
   }
   const requestId = rawReqId || `req-${randomBytes(6).toString("hex")}`;
 
+  const typed = normalizeCardType(body);
+
   let added = [];
   let replayed = false;
   const written = update(baseHome, (working) => {
@@ -595,6 +627,7 @@ function addInboxCardsWith(update, body, rootDir, scope = {}) {
         summaryNote: null,
         source,
         requestId,
+        ...(typed.cardType ? { cardType: typed.cardType, payload: JSON.parse(JSON.stringify(typed.payload)) } : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -730,6 +763,25 @@ function triageInboxCardsWith(update, body, rootDir) {
         }
         delete src.attachments;
         removeInboxMedia(src.id, baseHome);
+      }
+      // An untyped target adopts the first typed source. Keep the other payloads, including those from earlier merges.
+      const typedSources = sources.filter((s) => s.cardType);
+      if (!target.cardType && typedSources.length) {
+        const adopted = typedSources.shift();
+        target.cardType = adopted.cardType;
+        target.payload = JSON.parse(JSON.stringify(adopted.payload ?? {}));
+      }
+      const sourcePayloads = [
+        ...typedSources.map(({ id, cardType, payload }) => ({ id, cardType, payload: payload ?? {} })),
+        ...sources.flatMap((s) => Array.isArray(s.mergedTyped) ? s.mergedTyped : []),
+      ];
+      if (sourcePayloads.length) {
+        const priorPayloads = Array.isArray(target.mergedTyped) ? target.mergedTyped : [];
+        const byId = new Map(priorPayloads.map((entry) => [entry.id, entry]));
+        for (const entry of sourcePayloads) {
+          if (!byId.has(entry.id)) byId.set(entry.id, entry);
+        }
+        target.mergedTyped = JSON.parse(JSON.stringify([...byId.values()]));
       }
       target.mergedFromIds = [...mergedFrom];
       if (sourceIds.includes(target.relatedCardId)) {
@@ -928,6 +980,8 @@ function buildDeliveryText(card, { toOverlord }) {
       : `Inbox card #${card.id} for @${card.laneId}: ${card.title}`,
     ...(toOverlord ? [`Title: ${card.title}`] : []),
     `Scope: ${card.scope || "other"}${merged ? ` · merged from ${merged}` : ""}`,
+    ...(card.cardType ? [`Card type: ${card.cardType}`, defangPromptFences(`Payload: ${JSON.stringify(card.payload ?? {})}`)] : []),
+    ...(Array.isArray(card.mergedTyped) ? card.mergedTyped.map((t) => defangPromptFences(`Merged ${t.cardType} card #${t.id} payload: ${JSON.stringify(t.payload ?? {})}`)) : []),
     "",
     defangPromptFences(String(card.text || "").trim()),
     // PTO v1.2 T: a tester never sees this chat; it reads only its own lines plus replies addressed to its card.

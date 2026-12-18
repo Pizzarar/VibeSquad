@@ -106,7 +106,8 @@ export function rankSpill(candidates, { role, useScores = true, slots, modality,
     const soft = quota.softOverQuota || (known && quota.softThreshold != null && quota.usedPct + reserved >= quota.softThreshold);
     const invalidMargin = c.margin != null && !Number.isFinite(c.margin);
     const noHeadroom = invalidMargin || (known && (!Number.isFinite(margin) || margin <= 0));
-    const reason = c.exclude || quota.reason || (quota.overQuota && "capped")
+    const reason = c.exclude || (quota.status === "unknown" && quota.overQuota && "quota-unknown")
+      || quota.reason || (quota.overQuota && "capped")
       || (modality && row?.modalities && !row.modalities.includes(modality) && "modality")
       || slot?.blocked || (noHeadroom && "reserved");
     if (reason) {

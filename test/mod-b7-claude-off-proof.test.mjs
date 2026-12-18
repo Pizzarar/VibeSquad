@@ -15,7 +15,7 @@ import test from "node:test";
 import { performBrainstormRestart, resetBrainstormRestartState } from "../server/brainstorm.mjs";
 import { createLeadHandoffCoordinator } from "../server/lead-handoff.mjs";
 import { LLAMA_MID_MODEL, QWEN_MID_MODEL } from "../server/model-ids.mjs";
-import { OPENCODE_GO_POOL, clearCustomProviders } from "../server/provider-registry.mjs";
+import { GROK_SUB_POOL, OPENCODE_GO_POOL, clearCustomProviders } from "../server/provider-registry.mjs";
 import { disabledFamilies, isProviderDisabled, resetDisabledCache } from "../server/provider-failover.mjs";
 import { seedDefaultPack } from "../server/profiles.mjs";
 import { reviewFamilyOf, writerFamiliesFromAgents } from "../server/review-writer.mjs";
@@ -178,7 +178,7 @@ const CAP_SETS = [
   { name: "gemini capped", caps: ["antigravity-cli"] },
   { name: "deepseek capped", caps: ["opencode"] },
   { name: "gemini+deepseek capped", caps: ["antigravity-cli", "opencode"] },
-  { name: "gemini+codex+go capped", caps: ["antigravity-cli", "codex", OPENCODE_GO_POOL] },
+  { name: "all independent Review routes capped", caps: ["antigravity-cli", "codex", OPENCODE_GO_POOL, GROK_SUB_POOL] },
 ];
 
 test("B7 Review routing: every writer family gets a non-Claude reviewer from another family, or a reasoned wait", proofEnv((e) => {
@@ -217,7 +217,7 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
   for (const [family] of WRITERS) assert.ok(matrix.find((m) => m.startsWith(`${family} / none -> `) && !m.includes("WAIT")), `${family} / none reviews`);
   // With every active reviewer down even writers with a separate trial/off pool must wait.
   for (const [family] of WRITERS) {
-    const cell = matrix.find((m) => m.startsWith(`${family} / gemini+codex+go capped -> `));
+    const cell = matrix.find((m) => m.startsWith(`${family} / all independent Review routes capped -> `));
     assert.match(cell, /WAIT\(/, cell);
   }
   // Go can review both DeepSeek and Codex work when Gemini is capped.
@@ -229,7 +229,7 @@ test("B7 Review routing: every writer family gets a non-Claude reviewer from ano
 }));
 
 test("B7 Qwen/Llama review requires a pin when the active chain is down, including tierA", proofEnv((e) => {
-  const caps = ["antigravity-cli", "codex", OPENCODE_GO_POOL];
+  const caps = ["antigravity-cli", "codex", OPENCODE_GO_POOL, GROK_SUB_POOL];
   for (const [family, , retired] of WRITERS.filter(([f]) => f === "qwen" || f === "llama")) {
     // Retired hosted rows are hard-disabled. Exercise line policy on a
     // synthetic unlisted variant and verify the original row cannot run.

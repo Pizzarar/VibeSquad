@@ -123,6 +123,14 @@ function labelNeedsYou(agent, now) {
 }
 
 /** G2: an item some `closes` entry at or after its ask closes, written by an agent mayCloseItem allows. */
+/** B8: carry an entry's typed-card metadata (cardType + plain-object payload) onto the Desk item; {} when untyped/invalid. */
+function typedMetaOf(e) {
+  const t = typeof e?.cardType === "string" ? e.cardType.trim() : "";
+  if (!["bug", "pref", "owner-confirm"].includes(t)) return {};
+  const p = e.payload && typeof e.payload === "object" && !Array.isArray(e.payload) ? e.payload : {};
+  return { cardType: t, payload: p };
+}
+
 function closedByAgent(item, closers, ctx) {
   const list = closers?.get(item.id);
   if (!list) return false;
@@ -203,6 +211,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         kind: structured && typeof e.kind === "string" ? norm(e.kind) : "",
         ...(action ? { action } : {}),
         structured,
+        ...typedMetaOf(e),
         rawText: text,
         ts: tsOf(e.ts),
       });

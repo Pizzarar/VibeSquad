@@ -3,7 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
+import { GROK_SUB_POOL, OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES } from "../server/profiles.mjs";
 import { COUNTERPART_PROFILES, ROLE_FAILOVER_CHAINS, ROLE_PROVIDER_CHAINS } from "../server/provider-failover.mjs";
@@ -186,7 +186,7 @@ test("role failover only walks providers with an active rung for that role and t
   assert.deepEqual(pick(normal), NEON_AE);
   assert.deepEqual(normal.walk, [A, AGY, OPENCODE_GO_POOL, C, "codex"]);
   for (const role of ["lead", "Review", "Art Director", "Art Painter", "Planner"]) {
-    const r = resolveRoute({ role, caps: [AGY, A, C, "codex", OPENCODE_GO_POOL] });
+    const r = resolveRoute({ role, caps: [AGY, A, C, "codex", OPENCODE_GO_POOL, GROK_SUB_POOL] });
     assert.equal(r.capped, true, role);
     assert.ok(!r.walk.includes(O), role);
   }
@@ -256,9 +256,9 @@ test("role table: 10 roles, every preferred provider has a ladder and a mode; lo
   for (const [k, r] of Object.entries(ROLE_TABLE)) {
     assert.ok(TIERS.includes(r.tier), k);
     for (const p of r.providers) {
-      if (p === "grok-sub") {
+      if (p === GROK_SUB_POOL) {
         assert.equal(k, "review");
-        assert.equal(DEFAULT_TIER_LADDER[p], undefined, "trial only");
+        assert.equal(DEFAULT_TIER_LADDER[p][r.tier].model, "grok-4.7");
         assert.equal(r.modes[p].modeId, "ask");
         continue;
       }
@@ -296,7 +296,7 @@ test("unknown role -> null; unknown role with an explicit provider still routes"
 });
 
 test("all providers capped -> first preference kept, reason all-capped, capped=true", () => {
-  const r = resolveRoute({ role: "review", caps: [A, AGY, C, O, "codex", OPENCODE_GO_POOL] });
+  const r = resolveRoute({ role: "review", caps: [A, AGY, C, O, "codex", OPENCODE_GO_POOL, GROK_SUB_POOL] });
   assert.deepEqual([r.provider, r.model, r.reason, r.capped], [A, "gemini-4-neon", "all-capped", true]);
   const l = resolveRoute({ role: "Lead - Gemini", caps: [A, C, O] });
   assert.deepEqual([pick(l), l.reasons, l.capped], [NEON_AE, ["legacy-name", "all-capped"], true]);

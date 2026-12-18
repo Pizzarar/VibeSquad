@@ -77,7 +77,7 @@ function cappedFamilies() {
 /**
  * C fu1 L2 (@per PLAN_PER_QUOTA_FIT_1126): the caps the New Agent / Add Buddy badge walks, from the same list the spawn
  * hook routes on (agent-duties.ts currentUsageList: disk caps as `exhausted` rows ahead of the live quota rows), so the
- * badge lands where the server does: `capped` (disk caps + families over their hard line), `softCapped` (family -> soft
+ * badge lands where the server does: `capped` (pools unavailable for automatic routing), `softCapped` (family -> soft
  * reason, under hard and past soft; landingPick ignores it for interruptible work) and `quotaUnknown` (no fresh row).
  * `usage` is injectable for tests; default = liveQuotaUsage(). Never throws (unreadable = the disk caps alone).
  */
@@ -88,7 +88,8 @@ function quotaRouteState(usage, profilesPath) {
     const list = [...disk.map((id) => ({ id, status: "exhausted", usedPct: 100 })), ...live];
     const opts = { ignoreDiskCaps: true, profilesPath };
     const { caps, softCaps, unknown, quota } = quotaSnapshot(list, [], opts);
-    return { disk, usageList: live, capped: [...new Set([...disk, ...caps])], softCapped: softCaps, quotaUnknown: unknown,
+    const unavailable = Object.keys(DEFAULT_TIER_LADDER).filter(pool => quota[pool]?.status === "unknown" && quota[pool].overQuota);
+    return { disk, usageList: live, capped: [...new Set([...disk, ...caps, ...unavailable])], softCapped: softCaps, quotaUnknown: unknown,
       margins: Object.fromEntries(Object.entries(quota).filter(([, q]) => !q.overQuota && Number.isFinite(q.usedPct))
         .map(([pool, q]) => [pool, q.hard - q.usedPct])) };
   } catch {

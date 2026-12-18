@@ -4,6 +4,8 @@ import { messageSource } from "./contextChipLogic";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
+import { cardTypeLabel } from "./inboxCardType";
+import { CardPayloadLine } from "./CardPayloadLine";
 import { formatAge } from "./attentionItems";
 import { etDateTime } from "./etTime";
 import { splitCreativeQuestions } from "./decisionLogic";
@@ -97,6 +99,9 @@ export type DecisionItem = {
   /** G1: distinct { squad, lane } pairs contributing to this card. */
   askedBy?: DecisionAskedBy[];
   rawText?: string;
+  /** B8: optional typed-card info (bug / pref / owner-confirm); absent = untyped, renders as before. */
+  cardType?: string;
+  payload?: Record<string, unknown>;
   /** C1: plain-text excerpt of the asker's defining message (max 1500 chars, \n kept). Render as plain text ONLY. */
   context?: string;
   ts: number;
@@ -1873,7 +1878,13 @@ export function BoringDecisionDesk({
                 {age && <span className="boring-decision-age">{age}</span>}
               </div>
 
-              <div className="boring-decision-ask">{item.ask}</div>
+              <div className="boring-decision-ask">
+                {cardTypeLabel(item.cardType) && (
+                  <span className="boring-decision-type-badge" data-testid="decision-type-badge">{cardTypeLabel(item.cardType)} </span>
+                )}
+                {item.ask}
+              </div>
+              <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
               {rowType === "action" ? (
                 <OwnerActionCard item={item} onSweep={(result) => {
                   setSweepResult(result);
@@ -2238,7 +2249,13 @@ export function BoringDecisionDesk({
                       )}
                       {age && <span className="boring-decision-age">{age}</span>}
                     </div>
-                    <div className="boring-decision-ask">{item.ask}</div>
+                    <div className="boring-decision-ask">
+                      {cardTypeLabel(item.cardType) && (
+                        <span className="boring-decision-type-badge" data-testid="decision-type-badge">{cardTypeLabel(item.cardType)} </span>
+                      )}
+                      {item.ask}
+                    </div>
+                    <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
                     {item.decides && (
                       <div className="boring-decision-decides">
                         <span className="boring-decision-decides-label">Decides:</span> {item.decides}
