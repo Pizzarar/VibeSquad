@@ -111,6 +111,11 @@ before(async () => {
       });
       return;
     }
+    if (pathname === "/__vibesquad/proposals/find" && req.method === "GET") {
+      res.setHeader("content-type", "application/json");
+      res.end(JSON.stringify({ ok: true, items: [] })); // A4: Decide asks for pending proposals; none in this fixture
+      return;
+    }
     if (pathname === "/__vibesquad/log" && req.method === "GET") {
       const team = u.searchParams.get("team") || "";
       res.setHeader("content-type", "application/json");
