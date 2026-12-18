@@ -50,7 +50,8 @@ import { startUsageWeeklyWatcher } from "./usage-weekly.mjs";
 import { startCreditGuardWatcher } from "./credit-guard.mjs";
 import { startGrokUsageWatcher } from "./grok-usage-guard.mjs";
 import { startOpencodeGoUsageWatcher } from "./go-usage-guard.mjs";
-import { loadRunnerSettings, readLimits, readUsageLedger } from "./providers-catalog.mjs";
+import { startShadowTrials } from "./shadow-trials.mjs";
+import { loadRunnerSettings, onUsageRefresh, readLimits, readUsageLedger } from "./providers-catalog.mjs";
 import { runVsAsync } from "./restart-request.mjs";
 import { startTokenWatcher } from "./token-watch.mjs";
 import { startIdleLaneKick } from "./idle-lane-kick.mjs";
@@ -587,6 +588,10 @@ if (isMain) {
       console.warn("relay not started:", err?.message ?? err);
     }
     startPushWatcher(rootDir);
+    if (!underTestRunner()) {
+      const shadows = startShadowTrials({ subscribe: onUsageRefresh });
+      server.once("close", shadows.stop);
+    }
     if (process.env.VS_QUOTA_ALERT !== "0" && !underTestRunner()) {
       try { const qa = startQuotaAlertWatcher({ readLimits, readLedger: readUsageLedger, push: broadcastWebPush, pushEnabled: pushKindEnabled, runVs: runVsAsync, log: (m) => console.warn(m) }); server.once("close", () => qa.stop()); } catch (err) { console.warn("quota alert not started:", err?.message ?? err); }
     }

@@ -1524,6 +1524,7 @@ export class RunnerBackend {
     if (opts.images?.length) body.images = opts.images;
     if (opts.activeTurnBehavior) body.activeTurnBehavior = opts.activeTurnBehavior;
     if (opts.owner) body.owner = true;
+    if (opts.pilotDelivery) body.pilotDelivery = opts.pilotDelivery;
     if (opts.steerOnly) {
       body.steerOnly = true;
       // No revive (an archived worker is not in a turn) and no retry: a steer-only input never brings an agent back.

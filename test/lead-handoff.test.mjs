@@ -1622,21 +1622,31 @@ test("B7 L1/Low: pilot 250k handoff with no packet file hands off from chips, no
   }
 });
 
+async function acceptedChat(agent, workers, text, opts) {
+  const { isPilotLead, sendPilotChat } = await import("../server/lead-handoff.mjs");
+  if (!isPilotLead(agent, opts)) return text;
+  let sent;
+  await sendPilotChat(agent, () => [agent, ...workers], text, message => {
+    sent = message;
+    return { ok: true };
+  }, opts);
+  return sent;
+}
+
 test("B7 M1: pilot chat input gets chips once per change; classic lead and non-lead are untouched", async () => {
   const env = pilotEnv();
   try {
-    const { withPilotChatChips } = await import("../server/lead-handoff.mjs");
     const opts = { rootDir: env.dir, baseHome: env.vsHome };
     const pilot = { id: "lead-chat", createdAt: "2026-11-01T00:00:00.000Z", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } };
-    const first = withPilotChatChips(pilot, [], "hello", opts);
+    const first = await acceptedChat(pilot, [], "hello", opts);
     assert.match(first, /^# Context chips/);
     assert.match(first, /\n\nhello$/);
-    assert.equal(withPilotChatChips(pilot, [], "again", opts), "again", "unchanged chips are not re-sent");
+    assert.equal(await acceptedChat(pilot, [], "again", opts), "again", "unchanged chips are not re-sent");
     const worker = [{ id: "rn-w1", status: "running", title: "w", labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } }];
-    assert.match(withPilotChatChips(pilot, worker, "third", opts), /worker rn-w1/);
+    assert.match(await acceptedChat(pilot, worker, "third", opts), /worker rn-w1/);
     const classic = { id: "lead-cl", labels: { team: "site", lane: "site-polish", role: "lead" } };
-    assert.equal(withPilotChatChips(classic, [], "hi", opts), "hi");
-    assert.equal(withPilotChatChips({ ...pilot, id: "w", labels: { ...pilot.labels, role: "worker" } }, [], "hi", opts), "hi");
+    assert.equal(await acceptedChat(classic, [], "hi", opts), "hi");
+    assert.equal(await acceptedChat({ ...pilot, id: "w", labels: { ...pilot.labels, role: "worker" } }, [], "hi", opts), "hi");
   } finally { env.cleanup(); }
 });
 
@@ -1655,7 +1665,7 @@ test("B7 r3: adopted pilot successor gets one plain send with zero inherited dec
       rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
       listAgents: async () => [...agents.values()], getAgent: async (id) => agents.get(id) ?? null,
       setLabels: async (id, labels) => { const c = agents.get(id); if (c) c.labels = { ...c.labels, ...labels }; },
-      sendMessage: async (...args) => { messages.push(args); },
+      sendMessage: async (...args) => { messages.push(args); return { ok: true }; },
       createAgent: async (payload) => {
         const created = { id: `spawned-${createdAgents.length + 1}`, title: payload.title, provider: payload.config.provider, model: payload.config.model, cwd: payload.cwd, status: "idle", labels: { ...payload.labels }, prompt: payload.prompt };
         createdAgents.push(created); agents.set(created.id, created); return created;
@@ -1672,7 +1682,7 @@ test("B7 r3: adopted pilot successor gets one plain send with zero inherited dec
     assert.equal((await coordinator.evaluateLead(lead, { usedTokens: 300_000 })).stage, "retired");
     const toSucc = messages.filter(([id]) => id === "spawned-1");
     assert.equal(toSucc.length, 1);
-    assert.equal(toSucc[0].length, 2);
+    assert.ok(toSucc[0][2].pilotDelivery.seq > 0);
     assert.match(toSucc[0][1], /^# Context chips/);
     assert.doesNotMatch(toSucc[0][1], /Inherited needs-you/);
   } finally {
@@ -1703,7 +1713,7 @@ test("B7 r6 M1: pilot chips exclude sibling-lane handoff and metric, keep shared
   } finally { env.cleanup(); }
 });
 
-test("B7: a thrown adoption send is logged and never replayed", async (t) => {
+test("B7: a thrown adoption send waits for owner chat without replaying on handoff retry", async (t) => {
   const env = pilotEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   process.env.VIBESQUAD_HOME = env.vsHome;
@@ -1755,12 +1765,11 @@ test("B7: a thrown adoption send is logged and never replayed", async (t) => {
     assert.equal(sends.length, 1);
 
     writeFileSync(logPath, "");
-    const { withPilotChatChips } = await import("../server/lead-handoff.mjs");
     const opts = { rootDir: env.dir, baseHome: env.vsHome };
-    const chat = withPilotChatChips(successor, [], "hi", opts);
+    const chat = await acceptedChat(successor, [], "hi", opts);
     assert.match(chat, /^# Context chips/);
-    assert.doesNotMatch(chat, /PREDECESSOR-DECISION/);
-    assert.equal(withPilotChatChips(successor, [], "next", opts), "next");
+    assert.match(chat, /PREDECESSOR-DECISION/);
+    assert.doesNotMatch(await acceptedChat(successor, [], "next", opts), /PREDECESSOR-DECISION/);
   } finally {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
     env.cleanup();

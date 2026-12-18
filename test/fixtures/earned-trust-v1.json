@@ -1,0 +1,242 @@
+{
+  "version": 1,
+  "asOf": "2026-12-06T00:00:00.000Z",
+  "threshold": 10,
+  "records": [
+    {
+      "unitId": "unit-1",
+      "groupId": "g-a",
+      "repo": "VibeSquad",
+      "area": "usage",
+      "stakes": "normal",
+      "writerLine": "sonnet",
+      "writerFamilies": [
+        "claude"
+      ],
+      "branch": "dev-1",
+      "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa1",
+      "reviewerId": "rn-review1",
+      "reviewerFamily": "gemini",
+      "firstAt": "2026-12-05T00:01:00.000Z",
+      "verdict": "PASS",
+      "high": 0,
+      "eligible": true,
+      "clean": true,
+      "excludedReasons": [],
+      "bugIds": []
+    },
+    {
+      "unitId": "unit-2",
+      "groupId": "g-a",
+      "repo": "VibeSquad",
+      "area": "usage",
+      "stakes": "normal",
+      "writerLine": "sonnet",
+      "writerFamilies": [
+        "claude"
+      ],
+      "branch": "dev-2",
+      "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa2",
+      "reviewerId": "rn-review2",
+      "reviewerFamily": "gemini",
+      "firstAt": "2026-12-05T00:02:00.000Z",
+      "verdict": "PASS",
+      "high": 0,
+      "eligible": true,
+      "clean": true,
+      "excludedReasons": [],
+      "bugIds": []
+    },
+    {
+      "unitId": "unit-3",
+      "groupId": "g-a",
+      "repo": "VibeSquad",
+      "area": "usage",
+      "stakes": "normal",
+      "writerLine": "sonnet",
+      "writerFamilies": [
+        "claude"
+      ],
+      "branch": "dev-3",
+      "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa3",
+      "reviewerId": "rn-review3",
+      "reviewerFamily": "gemini",
+      "firstAt": "2026-12-05T00:03:00.000Z",
+      "verdict": "PASS",
+      "high": 0,
+      "eligible": true,
+      "clean": true,
+      "excludedReasons": [],
+      "bugIds": []
+    },
+    {
+      "unitId": "unit-4",
+      "groupId": "g-a",
+      "repo": "VibeSquad",
+      "area": "usage",
+      "stakes": "normal",
+      "writerLine": "sonnet",
+      "writerFamilies": [
+        "claude"
+      ],
+      "branch": "dev-4",
+      "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa4",
+      "reviewerId": "rn-review4",
+      "reviewerFamily": "gemini",
+      "firstAt": "2026-12-05T00:04:00.000Z",
+      "verdict": "PASS",
+      "high": 0,
+      "eligible": true,
+      "clean": true,
+      "excludedReasons": [],
+      "bugIds": []
+    },
+    {
+      "unitId": "unit-5",
+      "groupId": "g-a",
+      "repo": "VibeSquad",
+      "area": "usage",
+      "stakes": "normal",
+      "writerLine": "sonnet",
+      "writerFamilies": [
+        "claude"
+      ],
+      "branch": "dev-5",
+      "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa5",
+      "reviewerId": "rn-review5",
+      "reviewerFamily": "gemini",
+      "firstAt": "2026-12-05T00:05:00.000Z",
+      "verdict": "PASS",
+      "high": 0,
+      "eligible": true,
+      "clean": true,
+      "excludedReasons": [],
+      "bugIds": []
+    },
+    {
+      "unitId": "unit-6",
+      "groupId": "g-a",
+      "repo": "VibeSquad",
+      "area": "usage",
+      "stakes": "normal",
+      "writerLine": "sonnet",
+      "writerFamilies": [
+        "claude"
+      ],
+      "branch": "dev-6",
+      "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa6",
+      "reviewerId": "rn-review6",
+      "reviewerFamily": "gemini",
+      "firstAt": "2026-12-05T00:06:00.000Z",
+      "verdict": "PASS",
+      "high": 0,
+      "eligible": true,
+      "clean": true,
+      "excludedReasons": [],
+      "bugIds": []
+    },
+    {
+      "unitId": "unit-7",
+      "groupId": "g-a",
+      "repo": "VibeSquad",
+      "area": "usage",
+      "stakes": "normal",
+      "writerLine": "sonnet",
+      "writerFamilies": [
+        "claude"
+      ],
+      "branch": "dev-7",
+      "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa7",
+      "reviewerId": "rn-review7",
+      "reviewerFamily": "gemini",
+      "firstAt": "2026-12-05T00:07:00.000Z",
+      "verdict": "PASS",
+      "high": 0,
+      "eligible": true,
+      "clean": true,
+      "excludedReasons": [],
+      "bugIds": []
+    },
+    {
+      "unitId": "unit-8",
+      "groupId": "g-a",
+      "repo": "VibeSquad",
+      "area": "usage",
+      "stakes": "normal",
+      "writerLine": "sonnet",
+      "writerFamilies": [
+        "claude"
+      ],
+      "branch": "dev-8",
+      "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa8",
+      "reviewerId": "rn-review8",
+      "reviewerFamily": "gemini",
+      "firstAt": "2026-12-05T00:08:00.000Z",
+      "verdict": "PASS",
+      "high": 0,
+      "eligible": true,
+      "clean": true,
+      "excludedReasons": [],
+      "bugIds": []
+    },
+    {
+      "unitId": "unit-9",
+      "groupId": "g-a",
+      "repo": "VibeSquad",
+      "area": "usage",
+      "stakes": "normal",
+      "writerLine": "sonnet",
+      "writerFamilies": [
+        "claude"
+      ],
+      "branch": "dev-9",
+      "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa9",
+      "reviewerId": "rn-review9",
+      "reviewerFamily": "gemini",
+      "firstAt": "2026-12-05T00:09:00.000Z",
+      "verdict": "PASS",
+      "high": 0,
+      "eligible": true,
+      "clean": true,
+      "excludedReasons": [],
+      "bugIds": []
+    },
+    {
+      "unitId": "unit-10",
+      "groupId": "g-a",
+      "repo": "VibeSquad",
+      "area": "usage",
+      "stakes": "normal",
+      "writerLine": "sonnet",
+      "writerFamilies": [
+        "claude"
+      ],
+      "branch": "dev-10",
+      "tip": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa10",
+      "reviewerId": "rn-review10",
+      "reviewerFamily": "gemini",
+      "firstAt": "2026-12-05T00:10:00.000Z",
+      "verdict": "PASS",
+      "high": 0,
+      "eligible": true,
+      "clean": true,
+      "excludedReasons": [],
+      "bugIds": []
+    }
+  ],
+  "groups": [
+    {
+      "groupId": "g-a",
+      "repo": "VibeSquad",
+      "area": "usage",
+      "stakes": "normal",
+      "writerLine": "sonnet",
+      "streak": 10,
+      "eligible": true,
+      "qualified": true,
+      "triggerUnitId": "unit-10",
+      "qualifiedAt": "2026-12-05T00:10:00.000Z",
+      "blockedReasons": []
+    }
+  ]
+}
