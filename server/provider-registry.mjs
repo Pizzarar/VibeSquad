@@ -863,6 +863,8 @@ function routingTables(rows, custom = false) {
         if (fitsTier(row, fit, "mid") && !ROUTE_POOLS[row.pool]?.direct) slots.push({ row, fit });
         continue;
       }
+      // Review-specific fits must not replace the role-agnostic legacy defaults.
+      if (!tier && fit.role === "review") continue;
       const table = tier ? ladder : stakes;
       const pool = table[row.pool] ??= {};
       const rung = { model: routeId(row), ...(fit.thinking ? { effort: fit.thinking } : {}) };

@@ -59,6 +59,15 @@ test("Codex legacy stakes ladder selects Astra at both Tier A stakes", () => {
   }
 });
 
+test("Codex legacy Tier A Review selects Sol at both stakes", () => {
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    const { model, effort } = resolveStakesRoute("codex", { model: "gpt-6.2-sol" }, stakes, false, {
+      ladder: DEFAULT_STAKES_LADDER, review: true,
+    });
+    assert.deepEqual([model, effort], ["gpt-6.2-sol", "high"]);
+  }
+});
+
 test("override file merges rungs; bad file falls back to defaults", () => {
   const dir = mkdtempSync(join(tmpdir(), "vs-stakes-"));
   try {

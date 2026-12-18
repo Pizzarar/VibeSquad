@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { customTierLadder, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, isRegionGated, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
+import { automaticRung, customTierLadder, rungModels, PROVIDERS, TIERS, isExplicitOnlyModel, isRegionGated, registryRow, DEFAULT_STAKES_LADDER, DEFAULT_TIER_LADDER } from "./provider-registry.mjs";
 import { normalizeProviderFamily } from "./provider-failover.mjs";
 import { migrateModelId } from "./model-ids.mjs";
 
@@ -64,7 +64,15 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   if (keep.model && keep.effort) return { ...base, reason: "explicit", apply: false };
   if (s === "normal") return { ...base, reason: keep.model || keep.effort ? "explicit" : "default", apply: false };
   const ladder = opts.ladder ?? loadStakesLadder();
-  const rung = ladder[normalizeProviderFamily(provider)]?.[s];
+  const family = normalizeProviderFamily(provider);
+  let rung = ladder[family]?.[s];
+  if (opts.review && family === "codex" && stakesTier(s) === "top") {
+    const eligible = (candidate) => candidate?.model && automaticRung(family, "top", "review", candidate.model);
+    if (!eligible(rung)) {
+      const reviewRung = rungModels(DEFAULT_TIER_LADDER[family]?.top).find(eligible);
+      rung = !rung?.model && rung?.effort ? { ...reviewRung, effort: rung.effort } : reviewRung;
+    }
+  }
   const model = keep.model || isRegionGated(rung?.model) ? undefined : rung?.model || undefined;
   const effort = keep.effort ? undefined : rung?.effort || undefined;
   if (!model && !effort) return { ...base, reason: keep.model || keep.effort ? "explicit" : "default", apply: false };
