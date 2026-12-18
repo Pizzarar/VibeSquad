@@ -1,12 +1,12 @@
 // PLAN_X1_IDENTITY X1a guard tests ("403 on spoof"): the per-agent token the runner mints, the admin/agent split on the
 // runner API, the scope rules for agent callers, and "the token never lands on disk or in a log".
 // Fake adapters, in-process runner + HTTP server on an ephemeral port, temp dirs only: nothing touches ~/.vibesquad.
-import "./helpers/clean-env.mjs";
+import "./setup/hermetic.mjs";
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { HOOK_ONLY_SPAWN_LABELS, Runner, agentEnv, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from "../runner/runner.mjs";
@@ -18,6 +18,7 @@ import { RunnerClient, RunnerHttpError, agentCallerFromEnv, authHeadersFor } fro
 import * as runnerClientModule from "../server/backend/runner-client.mjs";
 import { RunnerBackend, VS_SERVER_SPAWN_TIMEOUT_MS, spawnViaVsServer } from "../server/backend/runner-backend.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
+import { checkPoolBudget } from "../server/provider-budget.mjs";
 import http from "node:http";
 
 const dirs = [];
@@ -101,6 +102,17 @@ test("runner HTTP refuses metered model changes for a lane lead and admin before
   const unknown = await s.call("admin", "POST", "/agents", { provider: "opencode", model: "xai/grok-4.30", cwd: process.cwd() });
   assert.equal(unknown.status, 403);
   assert.match(unknown.body.error, /xai-model-unpriced/);
+});
+
+test("the metered budget guard refuses when profiles are missing or unreadable", async () => {
+  const home = tmp("vs-auth-budget-");
+  const refusal = { status: 403, reason: "xai-no-budget" };
+
+  await assert.rejects(checkPoolBudget("opencode-xai", home, "xai/grok-4.7"), refusal, "missing profiles");
+
+  // A directory at the file path forces a read failure even under elevated permissions.
+  mkdirSync(path.join(home, "profiles.json"));
+  await assert.rejects(checkPoolBudget("opencode-xai", home, "xai/grok-4.7"), refusal, "unreadable profiles");
 });
 
 test("X1a: every route refuses x-vs-agent-id with a wrong or missing token (403), whatever else the request carries", async () => {
