@@ -2394,6 +2394,69 @@ test("idea-2739: waived UX Review spends one branch grant and queues one spot-ch
   } finally { h.stop?.(); }
 }));
 
+test("idea-2739: writer and reviewer match the same live promise, including expiry and revocation during lookup", withEnv(async env => {
+  const { repo } = evFixture(env);
+  const { createReviewWaivers } = await import("../server/review-waiver.mjs");
+  const { matchReviewWaiver } = await import("../server/review-risk.mjs");
+  let now = 1;
+  const book = createReviewWaivers({ now: () => now, laneExists: () => true, appendLog() {} });
+  const owner = { kind: "owner" };
+  const promiseRef = "proposal:apply";
+  const labels = LABELS("Implement", { "vs.promise-ref": promiseRef });
+  const grant = () => book.grant(owner, { ...labels, promiseRef, branches: [EV_UNIT, "another"], reason: "capped" });
+  for (const review of [null, { elevated: true, branch: EV_UNIT, base: "a", tip: "b" }]) {
+    const match = (extra = {}, reviewCaller = async () => owner) =>
+      matchReviewWaiver(book, { cwd: repo, labels: { ...labels, ...extra }, review, reviewCaller });
+    const original = grant();
+    assert.equal(await match(), original);
+    assert.equal(await match({ "vs.promise-ref": "proposal:other" }), null);
+    assert.equal(await match({ "vs.promise-ref": undefined }), null);
+    assert.equal(await match({ branch: "another" }), null);
+    now = original.expires;
+    assert.equal(await match(), null);
+    grant();
+    assert.equal(await match({}, async () => { book.revokeAll(); grant(); return owner; }), null);
+    book.revokeAll();
+    assert.equal(await match(), null);
+  }
+}));
+
+test("idea-2739: Implement borrows exact active coverage, only Review can spend and attest it", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const scope = { team: "vibesquad", lane: "desk" };
+  writeFileSync(join(env.vsHome, "teams.json"), JSON.stringify({ teams: [
+    { id: scope.team, lanes: [{ id: scope.lane, path: repo }] },
+  ] }));
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+  try {
+    await h.attachPaseo(agents);
+    const caller = { ...scope, kind: "agent", role: "lead", id: "rn-des18" };
+    const stakes = "tierA-invariant";
+    const spawn = (extra = {}, who = caller) => waiverDispatch(ctx => h.before({ ...ctx, reviewCaller: async () => who }), {
+      config: { title: "Implement", provider: "claude", cwd: repo }, prompt: "implement Apply",
+      labels: LABELS("Implement", { ...scope, stakes, "vs.allow-main-checkout": "1", [ROUTE_OVERRIDE_LABEL]: "provider=claude", ...extra }),
+    });
+    const refused = { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "claude" };
+    await assert.rejects(spawn({ "vs.review-waiver": "fake", [CLAUDE_CROSS_LABEL]: "mode=waived" }), refused);
+    const grant = h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, branch: EV_UNIT, reason: "independent families capped" });
+    await assert.rejects(spawn({ unit: "other" }), refused);
+    await assert.rejects(spawn({}, { ...caller, lane: "other" }), refused);
+    evGit(repo, ["checkout", "-q", "-b", "other"]);
+    await assert.rejects(spawn({ branch: EV_UNIT }), refused);
+    evGit(repo, ["checkout", "-q", EV_UNIT]);
+    const writer = await spawn({ branch: EV_UNIT });
+    assert.equal(writer.config.provider, "claude");
+    assert.equal(writer.labels[CLAUDE_CROSS_LABEL], undefined);
+    assert.equal(writer.labels["vs.review-tip"], undefined);
+    assert.equal(metricLines(env.vsHome).some(t => t.includes("review-waiver used")), false);
+    const review = await waiverDispatch(routingFixture(h.before), {
+      config: { title: "Review", provider: "claude", cwd: repo }, prompt: "review", labels: LABELS("Review", { ...scope, stakes }),
+    });
+    assert.match(review.labels[CLAUDE_CROSS_LABEL], new RegExp("mode=waived .*scope=waiver:" + grant.id));
+    await assert.rejects(spawn(), refused);
+  } finally { h.stop?.(); }
+}));
+
 test("idea-2726: writer relabelling cannot extend a promise waiver to another branch at the same tip", withEnv(async env => {
   const { repo, agents } = evFixture(env);
   const scope = { team: "vibesquad", lane: "vibesquad" };
