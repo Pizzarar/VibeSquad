@@ -1757,7 +1757,7 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
     }
     if (run && input.verb !== card.action.verb) return sendJson(res, 400, { ok: false, error: "verb does not match the card" });
 
-    const prepared = await prepareOwnerAction(card, { fixtureTargets: opts.ownerActionFixtureTargets, fixtureRun: opts.ownerActionFixtureRun });
+    const prepared = await prepareOwnerAction(card, { rootDir, fixtureTargets: opts.ownerActionFixtureTargets, fixtureRun: opts.ownerActionFixtureRun });
     const { preview } = prepared;
     if (!run) return sendJson(res, 200, { ok: true, preview });
     const { verb, targets, previewHash: hash } = preview;
@@ -1791,14 +1791,18 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
     let succeeded = false;
     try {
       result = await prepared.run();
-      succeeded = true;
+      succeeded = !result?.error;
     } catch (error) {
       console.warn("[vibesquad] owner action execution failed:", error);
       result = { error: "owner action execution failed" };
     }
-    const retryReason = succeeded && verb === "sweep-apply" ? result.outcomes[0]?.reason : null;
-    const retryable = (retryReason === "live-cwd-unknown" || retryReason === "sweep-lock-busy")
-      && result.outcomes.every((row) => row.action === "kept" && row.reason === retryReason);
+    let retryReason = succeeded ? prepared.retryReason?.(result) : null;
+    if (succeeded && verb === "sweep-apply") {
+      const reason = result.outcomes[0]?.reason;
+      if ((reason === "live-cwd-unknown" || reason === "sweep-lock-busy") &&
+          result.outcomes.every((row) => row.action === "kept" && row.reason === reason)) retryReason = reason;
+    }
+    const retryable = Boolean(retryReason);
     const status = retryable ? "retryable" : succeeded ? "completed" : "failed";
     let auditWarning;
     try {

@@ -256,6 +256,71 @@ test("OA2 shows the sweep confirmation and moves keyboard focus through the flow
   }
 });
 
+test("OA3 catch-up requires a fresh approval after a stale or paused run", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  resetBackend();
+  const item = {
+    id: "ny-00000000000000000021", kind: "action", source: "log", ask: "Catch up shared main",
+    squad: "vibesquad", lane: "ui-bois", ts: Date.now(), structured: true,
+    action: { verb: "catch-up-shared-main", args: { repoPath: "/projects/VibeSquad" } },
+  };
+  state.items.push(item);
+  const target = {
+    path: "/projects/VibeSquad", tip: "a".repeat(40), targetSha: "b".repeat(40),
+    recoveryRef: "recovery/2026-12-18T12-00-00-000Z-fixture",
+    wip: Array.from({ length: 24 }, (_, i) => ({ path: `wip/file-${i}.txt`, status: " M" })),
+  };
+  const first = { cardId: item.id, verb: item.action.verb, previewHash: "first", targets: [target], blocked: null };
+  const fresh = { ...first, previewHash: "fresh", targets: [{ ...target, tip: "c".repeat(40) }] };
+  const { context, page, errs } = await openDesk({ theme: "dark", width: 601, height: 900 }, t);
+  try {
+    const hashes = [];
+    await page.route("**/__vibesquad/owner-actions/preview?*", (route) => route.fulfill({ json: { preview: hashes.length ? fresh : first } }));
+    await page.route("**/__vibesquad/owner-actions/run", (route) => {
+      hashes.push(route.request().postDataJSON().previewHash);
+      if (hashes.length === 1) return route.fulfill({ status: 409, json: { code: "OWNER_ACTION_STALE", preview: fresh } });
+      if (hashes.length === 2) return route.fulfill({ json: { retryReason: "catch-up-paused", result: { message: "Resolve the conflict before retrying." } } });
+      state.items = state.items.filter((row) => row.id !== item.id);
+      return route.fulfill({ json: { result: { tip: target.targetSha, recoveryRef: target.recoveryRef } } });
+    });
+    const card = page.getByTestId(`boring-decision-card-${item.id}`);
+    const focusIs = (name) => page.waitForFunction((text) => document.activeElement?.textContent?.trim() === text, name);
+    const approve = card.getByRole("button", { name: "Approve", exact: true });
+    const confirm = card.getByRole("button", { name: "Confirm catch-up" });
+    const review = card.getByRole("button", { name: "Review catch-up" });
+    await review.click();
+    await focusIs("Approve");
+    assert.equal(await card.getByRole("list", { name: "Work in progress" }).locator("li").count(), 24);
+    await approve.press("Enter");
+    await focusIs("Cancel");
+    const above = await confirm.evaluate((button) => {
+      const { bottom } = button.getBoundingClientRect();
+      return bottom < document.querySelector('[aria-label="Work in progress"]').getBoundingClientRect().top;
+    });
+    assert.equal(above, true);
+    await page.keyboard.press("Enter");
+    await focusIs("Approve");
+    assert.deepEqual(hashes, []);
+    await approve.click();
+    await confirm.click();
+    await focusIs("Approve");
+    assert.equal(await card.getByText(fresh.targets[0].tip, { exact: true }).isVisible(), true);
+    await approve.click();
+    await confirm.click();
+    await focusIs("Review catch-up");
+    assert.equal(await card.getByRole("alert").filter({ hasText: "Resolve the conflict" }).isVisible(), true);
+    await review.click();
+    await approve.click();
+    await confirm.click();
+    await focusIs("Catch-up result");
+    await card.waitFor({ state: "detached" });
+    assert.deepEqual(hashes, ["first", "fresh", "fresh"]);
+    assert.deepEqual(errs, []);
+  } finally {
+    await closeContext(context);
+  }
+});
+
 for (const cfg of [
   { name: "dark-1920", theme: "dark", width: 1920, height: 1080, dpr: 1, fullDrive: true },
   { name: "light-1920", theme: "light", width: 1920, height: 1080, dpr: 1, fullDrive: false },
