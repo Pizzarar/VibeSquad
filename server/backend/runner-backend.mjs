@@ -2,6 +2,7 @@
 // squad/team/lane/role/ord/profile are first-class fields on the runner record; this class maps them (and the
 // runner's event log) back into the agent shapes callers read.
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +14,7 @@ import { HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, protectedMetaIn } from "../../ru
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { MODEL_UNAVAILABLE_RE, REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
-import { pidAlive, worktreeLogDirs } from "../../runner/lock.mjs";
+import { pidAlive, WORKTREE_CLEANUP_BUSY, worktreeLogDirs } from "../../runner/lock.mjs";
 import { applyToolEvent, oldestOpenTool, clearsOpenTools } from "../../runner/open-tools.mjs";
 import { refreshWhosHere, whosHereKey } from "../whos-here.mjs";
 
@@ -74,6 +75,24 @@ const bounded =(p, ms = ROSTER_FETCH_MS) => {
   let t;
   return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error("runner request timed out")), ms); t.unref?.(); })]).finally(() => clearTimeout(t));
 };
+
+export const isAutoArchivedWorker = (agent) =>
+  Boolean(agent?.archivedAt && agent.labels?.role === "worker" && agent.labels?.["vs.auto-archived"] === "1");
+
+// The runner returns this specific 409 before mutating the agent log. Retrying other failures could duplicate a spawn.
+async function retryWorktreeCleanup(request) {
+  const deadline = performance.now() + 10_000;
+  for (;;) {
+    try {
+      return await request();
+    } catch (err) {
+      const remaining = deadline - performance.now();
+      if (err?.status !== 409 || err.message !== WORKTREE_CLEANUP_BUSY || remaining <= 0) throw err;
+      await delay(Math.min(250, remaining));
+      if (performance.now() >= deadline) throw err;
+    }
+  }
+}
 
 export const isRunnerId =(id) => typeof id === "string" && id.startsWith("rn-");
 
@@ -1275,14 +1294,14 @@ export class RunnerBackend {
       const systemPrompt = [prefix, config.systemPrompt].filter(Boolean).join("\n\n") || undefined;
       let id;
       try {
-        id = (await this.rc.request("POST", "/agents", {
+        id = (await retryWorktreeCleanup(() => this.rc.request("POST", "/agents", {
           provider: config.provider,
           model: config.model,
           cwd: config.cwd,
           prompt: initialPrompt || prompt || undefined,
           systemPrompt,
           meta,
-        }, as)).id;
+        }, as))).id;
       } finally { mark("post"); }
       if (settleDispatch) {
         const settle = settleDispatch;
@@ -1507,17 +1526,17 @@ export class RunnerBackend {
     // clearing the auto-archived marker afterwards is this backend's own bookkeeping (vs.auto-archived is admin-only meta).
     const revive = async () => {
       const a = (await this.fetchAgent(id)).agent;
-      if (!a.archivedAt || a.labels?.role !== "worker" || a.labels?.["vs.auto-archived"] !== "1") return false;
+      if (!isAutoArchivedWorker(a)) return false;
       await this.unarchiveAgent(id, as);
       await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
       return true;
     };
-    if (this.live.archived.has(id)) await revive().catch(() => false);
+    if (this.live.archived.has(id)) await revive();
     // The runner's answer ({ ok, queued, ahead? }) goes back: the compact step (K2a) must know whether its /compact is waiting in the queue.
     try {
       return await post();
     } catch (err) {
-      if (!/not running/.test(String(err?.message ?? err)) || !(await revive().catch(() => false))) throw err;
+      if (!/not running/.test(String(err?.message ?? err)) || !(await revive())) throw err;
       return await post();
     }
   }
@@ -1605,7 +1624,7 @@ export class RunnerBackend {
 
   /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). */
   async unarchiveAgent(id, opts = {}) {
-    await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts));
+    await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts)));
     await this.refreshLaneWhosHere((await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane);
     return { archivedAt: null };
   }

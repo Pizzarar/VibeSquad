@@ -10,7 +10,7 @@ import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch
 export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
 import { acquireWorktreeRunLock } from "../runner/lock.mjs";
 import { runnerHome } from "./backend/runner-client.mjs";
-import { listRunnerAgentsSync } from "./backend/runner-backend.mjs";
+import { isAutoArchivedWorker, listRunnerAgentsSync } from "./backend/runner-backend.mjs";
 import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
@@ -1072,38 +1072,36 @@ function squashPatchMatch(repoRoot, head, ref, git, cache) {
   return false;
 }
 
+/** How long a recently archived run can hold its checkout. */
+export const ZERO_COMMIT_HOLD_MS = 24 * 60 * 60_000;
+
+function withinArchiveHold(agent, now, holdMs) {
+  const at = typeof agent.archivedAt === "number" ? agent.archivedAt : Date.parse(String(agent.archivedAt ?? ""));
+  return !Number.isFinite(at) || now - at < holdMs;
+}
+
 /**
- * cwds of agents that may still be working: everything not archived, except a closed agent with no resumable session.
- * `lost` agents stay in (the process may still run): toAgent flattens the runner's `lost` to status "closed" + `lost: true`,
- * so the flag is checked as well as the raw status.
+ * CWDs held by live or resumable agents, including auto-archived workers during their follow-up window (idea-2682).
+ * Lost agents still hold their CWD: the roster represents them as closed with `lost: true`.
  */
-export function liveAgentCwds(agents) {
+export function liveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
   const out = [];
   for (const a of Array.isArray(agents) ? agents : []) {
-    if (!a || a.archivedAt || a.archived) continue;
-    if (a.status === "closed" && a.resumable !== true && a.lost !== true) continue;
+    if (!a) continue;
+    if (a.archivedAt || a.archived) {
+      if (!isAutoArchivedWorker(a) || !withinArchiveHold(a, now, holdMs)) continue;
+    } else if (a.status === "closed" && a.resumable !== true && a.lost !== true) continue;
     const cwd = String(a.cwd ?? a.config?.cwd ?? "").trim();
     if (cwd) out.push(cwd);
   }
   return out;
 }
 
-/** How long an archived agent still holds a worktree with no commit of its own (holdAgentCwds). */
-export const ZERO_COMMIT_HOLD_MS = 24 * 60 * 60_000;
-
-/**
- * idea-1043 / idea-949: cwds that hold a worktree with no commit of its own (a read-only MEAS / probe unit). Everything
- * liveAgentCwds holds, plus agents archived less than `holdMs` ago (or at an unreadable time). A done worker is
- * auto-archived (vs.auto-archived) yet resumable: a follow-up `send` unarchives it and respawns it in the same cwd.
- * orm-w3 (11-25) was swept in that window: parked 18:45Z, auto-archived 18:47Z, tree removed, follow-up at 18:57Z failed
- * with "working directory not found". `agents` must include archived records (the roster with includeArchived).
- */
+/** idea-1043: For worktrees with no own commit, hold CWDs for other kinds of recent archives as well. */
 export function holdAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
-  const out = liveAgentCwds(agents);
+  const out = liveAgentCwds(agents, { now, holdMs });
   for (const a of Array.isArray(agents) ? agents : []) {
-    if (!a || !(a.archivedAt || a.archived)) continue;
-    const at = typeof a.archivedAt === "number" ? a.archivedAt : Date.parse(String(a.archivedAt ?? ""));
-    if (Number.isFinite(at) && now - at >= holdMs) continue; // archived long ago: done
+    if (!a || !(a.archivedAt || a.archived) || isAutoArchivedWorker(a) || !withinArchiveHold(a, now, holdMs)) continue;
     const cwd = String(a.cwd ?? a.config?.cwd ?? "").trim();
     if (cwd) out.push(cwd);
   }

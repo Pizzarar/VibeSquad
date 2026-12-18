@@ -7,7 +7,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { registerWorktreeLogDir } from "../runner/lock.mjs";
 import { Runner } from "../runner/runner.mjs";
-import { archiveWorktree, cleanupProjectsFolder, removeSweptWorktree, removeTeamWorktrees, sweepAllRepos } from "../server/team-worktrees.mjs";
+import { createServer, writeDiscovery } from "../runner/server.mjs";
+import { RunnerClient } from "../server/backend/runner-client.mjs";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
+import { archiveWorktree, cleanupProjectsFolder, removeSweptWorktree, removeTeamWorktrees, sweepAllRepos, ZERO_COMMIT_HOLD_MS } from "../server/team-worktrees.mjs";
 import { pruneStaleTipWorktrees, removeTempWorktree } from "../server/sync-runtime.mjs";
 import { runHeavyInWorker } from "../server/worktree-autosweep.mjs";
 
@@ -30,14 +33,14 @@ function fixture(t, worktreePath = ["unit"]) {
   return { root, repo, wt };
 }
 
-function recordAgent(cwd, status, { archived = false, file = agentFile } = {}) {
+function recordAgent(cwd, status, { archived = false, autoArchived = false, archiveTime = Date.now(), file = agentFile } = {}) {
   const events = [
-    { type: "created", provider: "claude", cwd },
+    { type: "created", provider: "claude", cwd, ...(autoArchived ? { meta: { role: "worker", labels: { "vs.auto-archived": "1" } } } : {}) },
     { type: "session", sessionId: "saved-session" },
     { type: "status", status },
   ];
-  if (archived) events.push({ type: "archive" });
-  writeFileSync(file, events.map((event, seq) => JSON.stringify({ ...event, seq, ts: Date.now() })).join("\n") + "\n");
+  if (archived || autoArchived) events.push({ type: "archive", ts: archiveTime });
+  writeFileSync(file, events.map((event, seq) => JSON.stringify({ ts: Date.now(), ...event, seq })).join("\n") + "\n");
 }
 
 test("swept worktree keeps active and resumable runs before touching build output", (t) => {
@@ -51,7 +54,9 @@ test("swept worktree keeps active and resumable runs before touching build outpu
     assert.deepEqual(removeSweptWorktree(repo, wt, { buildOutput: ["dist"] }), { removed: false, reason: "live-cwd" });
     assert.ok(existsSync(marker));
   }
-  recordAgent(cwd, "parked", { archived: true });
+  recordAgent(cwd, "parked", { autoArchived: true });
+  assert.deepEqual(removeSweptWorktree(repo, wt, { buildOutput: ["dist"] }), { removed: false, reason: "live-cwd" });
+  recordAgent(cwd, "parked", { autoArchived: true, archiveTime: Date.now() - ZERO_COMMIT_HOLD_MS });
   assert.deepEqual(removeSweptWorktree(repo, wt, { buildOutput: ["dist"] }), { removed: true });
   assert.equal(existsSync(wt), false);
 });
@@ -102,7 +107,42 @@ test("runner create and unarchive cannot register a live run during removal", (t
     return git(args, cwd, options);
   };
   assert.deepEqual(removeSweptWorktree(repo, wt, { git: guardedGit }), { removed: true });
-  assert.doesNotThrow(() => runner.unarchive(agentId));
+  assert.throws(() => runner.unarchive(agentId), { status: 410, message: "worktree swept; spawn a fresh worker" });
+});
+
+test("incident replay: a merged worker checkout survives the follow-up window and a later send reports a swept checkout", async (t) => {
+  const { root, repo, wt } = fixture(t, ["sanctuary", "repo", "unit"]);
+  git(["commit", "-q", "--allow-empty", "-m", "worker commit"], wt);
+  git(["merge", "-q", "--no-ff", "-m", "Merge branch 'unit'", "unit"], repo);
+  const sweep = () => sweepAllRepos({ root: join(root, "sanctuary"), apply: true, liveCwds: [], freshGraceMs: 0 }).repos[0].results[0];
+  recordAgent(wt, "parked", { autoArchived: true, archiveTime: Date.now() - 11 * 60_000 });
+  assert.equal(sweep().reason, "live-cwd");
+  assert.ok(existsSync(wt));
+  recordAgent(wt, "parked", { autoArchived: true, archiveTime: Date.now() - ZERO_COMMIT_HOLD_MS });
+  assert.equal(sweep().action, "removed");
+  assert.equal(existsSync(wt), false);
+
+  const runner = new Runner({ dir: agentsDir, adapters: { claude: { canPark: true } }, bgProbe: null });
+  const server = createServer(runner, { token: "test-token" });
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+    runner.shutdown();
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const home = join(process.env.VIBESQUAD_HOME, "runner");
+  t.after(() => {
+    rmSync(join(home, "runner.json"), { force: true });
+    rmSync(join(home, "token"), { force: true });
+  });
+  writeDiscovery(home, { port: server.address().port, token: "test-token" });
+  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }) });
+  await assert.rejects(backend.sendAgentPrompt(agentId, "follow-up"), { status: 410, message: "worktree swept; spawn a fresh worker" });
+  backend.live.archived.add(agentId);
+  await assert.rejects(backend.sendAgentPrompt(agentId, "cached follow-up"), { status: 410, message: "worktree swept; spawn a fresh worker" });
+  const { agent } = await backend.fetchAgent(agentId);
+  assert.ok(agent.archivedAt);
+  assert.equal(agent.labels["vs.auto-archived"], "1");
 });
 
 test("manual apply rechecks the real roster even with a stale live-CWD snapshot", (t) => {

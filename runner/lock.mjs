@@ -152,6 +152,8 @@ export function acquireStartLock(file, { staleMs = STALE_START_LOCK_MS, alive = 
   return false;
 }
 
+export const WORKTREE_CLEANUP_BUSY = 'worktree cleanup is in progress; retry shortly';
+
 // Serializes worktree removal with log events that can add a live cwd. A live holder never expires.
 export function acquireWorktreeRunLock(agentsDir) {
   const file = path.join(agentsDir, '.worktree-run.lock');
@@ -182,7 +184,7 @@ export function registerWorktreeLogDir(agentsDir, logDir) {
   if (logDir === agentsDir) return;
   mkdirSync(agentsDir, { recursive: true });
   const release = acquireWorktreeRunLock(agentsDir);
-  if (!release) throw new Error('worktree cleanup is in progress; retry shortly');
+  if (!release) throw new Error(WORKTREE_CLEANUP_BUSY);
   try {
     const dirs = worktreeLogDirs(agentsDir).slice(1);
     if (dirs.includes(logDir)) return;

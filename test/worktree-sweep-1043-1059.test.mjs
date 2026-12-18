@@ -78,7 +78,7 @@ test("holdAgentCwds: live agents plus agents archived < 24h (auto-archived resum
     { id: "odd", cwd: "/w/odd", archived: true }, // archived at an unreadable time: holds (fail closed)
     { id: "gone", cwd: "/w/gone", status: "closed", resumable: false },
   ];
-  assert.deepEqual(liveAgentCwds(agents), ["/w/live"], "the live set is unchanged");
+  assert.deepEqual(liveAgentCwds(agents, { now }), ["/w/live", "/w/meas-w1"]);
   assert.deepEqual(holdAgentCwds(agents, { now }).sort(), ["/w/live", "/w/meas-w1", "/w/num", "/w/odd"]);
   assert.deepEqual(holdAgentCwds(null), []);
 });
@@ -115,7 +115,7 @@ test("worktreeHasOwnCommit: checkouts, resets and fast-forwards are not commits;
     assert.equal(worktreeHasOwnCommit(join(root, "nope")), null, "no worktree: unknown");
   }));
 
-test("idea-1043 replay: zero-commit worktree whose worker is auto-archived is kept (in-use-no-commits); 24h later, or with commits, it goes", () =>
+test("archive holds expire after 24h for zero-commit checkouts and auto-archived workers with commits", () =>
   withTmp((root) => {
     const repo = join(root, "repo");
     const sanct = join(root, "sanct");
@@ -130,7 +130,7 @@ test("idea-1043 replay: zero-commit worktree whose worker is auto-archived is ke
     const now = Date.now();
     const archived = new Date(now - 10 * 60_000).toISOString(); // parked, auto-archived 10 min ago, resumable
     const agents = [
-      { id: "meas", cwd: meas, status: "idle", archivedAt: archived, labels: { role: "worker", "vs.auto-archived": "1" } },
+      { id: "meas", cwd: meas, status: "idle", archivedAt: archived },
       { id: "done", cwd: done, status: "idle", archivedAt: archived, labels: { role: "worker", "vs.auto-archived": "1" } },
       { id: "lead", cwd: repo, status: "running" },
     ];
@@ -142,12 +142,14 @@ test("idea-1043 replay: zero-commit worktree whose worker is auto-archived is ke
     assert.equal(res["meas-w1"].action, "kept");
     assert.equal(res["meas-w1"].reason, "in-use-no-commits");
     assert.ok(existsSync(meas), "the MEAS tree survives the archive window");
-    assert.equal(res["unit-done"].action, "removed", "a merged unit with its own commits still goes (normal flow unchanged)");
+    assert.equal(res["unit-done"].reason, "live-cwd");
+    assert.ok(existsSync(done));
 
     const later = now + ZERO_COMMIT_HOLD_MS + 60_000;
-    const res2 = byBranch(sweepMergedWorktrees(repo, { ...opts, holdCwds: holdAgentCwds(agents, { now: later }) }));
+    const res2 = byBranch(sweepMergedWorktrees(repo, { ...opts, liveCwds: liveAgentCwds(agents, { now: later }), holdCwds: holdAgentCwds(agents, { now: later }) }));
     assert.equal(res2["meas-w1"].action, "removed", "archived for over a day: done");
     assert.ok(!existsSync(meas));
+    assert.equal(res2["unit-done"].action, "removed");
     assert.equal(git(["rev-parse", "--verify", "--quiet", "refs/heads/meas-w1"], repo).length, 40, "branch ref kept");
   }));
 

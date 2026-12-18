@@ -11,7 +11,7 @@ import { createBackgroundProbe, shellCmdTail } from './background.mjs';
 import { killPidTree } from './spawn.mjs';
 import { sha256 } from './reap.mjs';
 import { readDetachedLedger, writeDetachedLedger } from './detached.mjs';
-import { acquireWorktreeRunLock, pidAlive as defaultPidAlive } from './lock.mjs';
+import { acquireWorktreeRunLock, pidAlive as defaultPidAlive, WORKTREE_CLEANUP_BUSY } from './lock.mjs';
 import { MAX_OPEN_TOOLS, oldestOpenTool } from './open-tools.mjs';
 import { maskCommandSecrets } from './mask-cmd.mjs';
 export { maskCommandSecrets };
@@ -2457,6 +2457,14 @@ export class Runner {
   unarchive(id) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     this._registerWorktreeRun(() => {
+      const cwd = this._fold(id)?.created?.cwd;
+      let isDirectory;
+      try {
+        isDirectory = cwd && statSync(cwd).isDirectory();
+      } catch (err) {
+        if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+      }
+      if (!isDirectory) throw Object.assign(new Error('worktree swept; spawn a fresh worker'), { status: 410 });
       this._clearArchive(this.live.get(id));
       this.store.append(id, 'unarchive', {});
     });
@@ -2464,7 +2472,7 @@ export class Runner {
 
   _registerWorktreeRun(write) {
     const release = acquireWorktreeRunLock(this.worktreeRunLockDir);
-    if (!release) throw Object.assign(new Error('worktree cleanup is in progress; retry shortly'), { status: 409 });
+    if (!release) throw Object.assign(new Error(WORKTREE_CLEANUP_BUSY), { status: 409 });
     try { write(); } finally { release(); }
   }
 
