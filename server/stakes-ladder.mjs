@@ -66,9 +66,11 @@ export function resolveStakesRoute(provider, profile, stakes, explicit, opts = {
   const ladder = opts.ladder ?? loadStakesLadder();
   const family = normalizeProviderFamily(provider);
   let rung = ladder[family]?.[s];
-  if (opts.review && family === "codex" && stakesTier(s) === "top") {
+  if (opts.review && stakesTier(s) === "top") {
     const eligible = (candidate) => candidate?.model && automaticRung(family, "top", "review", candidate.model);
-    if (!eligible(rung)) {
+    // Preserve profile-only routes and effort-only overrides unless the legacy model is ineligible.
+    const legacyRung = rung?.model ? rung : DEFAULT_STAKES_LADDER[family]?.[s];
+    if (legacyRung?.model && !eligible(legacyRung)) {
       const reviewRung = rungModels(DEFAULT_TIER_LADDER[family]?.top).find(eligible);
       rung = !rung?.model && rung?.effort ? { ...reviewRung, effort: rung.effort } : reviewRung;
     }
