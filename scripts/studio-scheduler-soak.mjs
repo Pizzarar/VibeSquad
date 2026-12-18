@@ -2,6 +2,7 @@
 import { mkdir, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { assertKeepDirSafe, realRegistryPaths, registryFingerprints } from "./studio-scenario-guard.mjs";
 
 const usage = `Usage: node scripts/studio-scheduler-soak.mjs [--scenario 1h|3h|lifecycle|pilot|all]
        [--mode fake-clock|live] [--duration-min <minutes>] [--json]
@@ -31,9 +32,13 @@ async function main() {
   if (!["1h", "3h", "lifecycle", "pilot", "all"].includes(scenario)) throw new Error("Invalid --scenario");
   if (!["fake-clock", "live"].includes(mode)) throw new Error("Invalid --mode");
   if (keepDirArg !== undefined && keepDirArg.trim() === "") throw new Error("--keep-dir must not be empty");
+  // Capture the operator's real registry config before hermetic.mjs replaces it, and fingerprint it before any setup.
+  const realEnv = { ...process.env };
+  const realBefore = await registryFingerprints(realRegistryPaths(realEnv));
   let keepRoot;
   if (keepDirArg !== undefined && keepDirArg.trim() !== "") {
     keepRoot = resolve(keepDirArg);
+    assertKeepDirSafe(keepRoot, [realEnv]);
     await mkdir(keepRoot, { recursive: true });
     if ((await readdir(keepRoot)).length !== 0) {
       throw new Error(`--keep-dir must be an empty directory: ${keepRoot}`);
@@ -56,7 +61,7 @@ async function main() {
       try {
         const keepDir = keepRoot === undefined ? undefined
           : scenario === "all" ? join(keepRoot, name) : keepRoot;
-        const result = await runStudioScenario(name, { liveMs, keepDir });
+        const result = await runStudioScenario(name, { liveMs, keepDir, realEnv, realBefore });
         results.push({ status: "PASS", ...result, ...(liveMs !== undefined && { wallClockMinutes: liveMs / 60_000 }) });
       } catch (error) {
         results.push({ status: "FAIL", scenario: name, error: error.stack ?? String(error) });
@@ -75,7 +80,7 @@ async function main() {
         `spend checks ${r.spendCapChecks}, overruns ${r.spendCapOverruns}, handoffs ${r.handoffs}, ` +
         `restarts ${r.restartsReconciled}, tip rejections ${r.restartTipRejections}, ` +
         `O1/O3/E17 ${r.telemetry.O1}/${r.telemetry.O3}/${r.telemetry.E17}` +
-        (r.rollbackMs === undefined ? "" : `, rollback_ms ${r.rollbackMs}, reprimes ${r.reprimes}, lost work ${r.lostWork}, ` +
+        (r.fixtureRollbackMs === undefined ? "" : `, fixture_rollback_ms ${r.fixtureRollbackMs} (fixture only; production timing: W2-3 drill), reprimes ${r.reprimes}, lost work ${r.lostWork}, ` +
           `real registry writes ${r.realRegistryWrites}, sibling policy: ${r.siblingPolicy}`));
     }
   }

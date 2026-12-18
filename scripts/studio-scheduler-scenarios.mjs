@@ -16,8 +16,7 @@ import { assertAuthorizedPromise, authorizeProposalBuild, upsertProposal } from 
 import { withFileLock } from "../server/file-lock.mjs";
 import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
 import { laneControllerOf, patchTeamsRegistryAsync } from "../server/teams-file.mjs";
-import { createHash } from "node:crypto";
-import { homedir } from "node:os";
+import { assertKeepDirSafe, realRegistryPaths, registryFingerprints } from "./studio-scenario-guard.mjs";
 import { createLeadHandoffCoordinator } from "../server/lead-handoff.mjs";
 import { seedDefaultPack } from "../server/vibesquad-api.mjs";
 import { addInboxCardsAsync, readInboxCards } from "../server/inbox.mjs";
@@ -535,9 +534,6 @@ async function lifecycle(f) {
 async function pilotRun(f) {
   const { opts, work, slots, checkpoint, advance, attach, spend, finish, add, summary } = f;
   const { homeDir } = opts;
-  const realTeams = join(homedir(), ".vibesquad", "teams.json");
-  const hashReal = async () => readFile(realTeams).then(b => createHash("sha256").update(b).digest("hex"), () => "absent");
-  const realBefore = await hashReal();
   assert.equal(process.env.VIBESQUAD_TEAMS_FILE, join(homeDir, "teams.json"), "pilot must use the fixture registry");
 
   const patch = controller => patchTeamsRegistryAsync({
@@ -568,11 +564,32 @@ async function pilotRun(f) {
     assert.deepEqual(result.body.teams[0].lanes.find(l => l.id === siblingLane), siblingBefore);
   };
 
+  // Lost-work check: every work record, the scheduler state and every live WF1 worker must survive each flip unchanged.
+  const snapshot = () => ({
+    workers: structuredClone([...f.liveWorkers()]),
+    work: structuredClone(readSchedulerState(opts).work),
+    state: JSON.stringify(readSchedulerState(opts)),
+  });
+  summary.lostWork = 0;
+  const checkNoLoss = (before, flip) => {
+    const after = snapshot();
+    const liveIds = new Set(after.workers.map(w => w.id));
+    const lost = before.workers.filter(w => !liveIds.has(w.id)).length +
+      Object.keys(before.work).filter(id => !after.work[id]).length;
+    summary.lostWork += lost;
+    assert.equal(lost, 0, `${flip} lost ${lost} work items or workers`);
+    assert.deepEqual(after.workers, before.workers, `WF1 workers changed across the ${flip} flip`);
+    assert.deepEqual(after.work, before.work, `work records changed across the ${flip} flip`);
+    assert.equal(after.state, before.state, `scheduler state disturbed by the ${flip} flip`);
+  };
+
   const half = Math.round(f.minutes / 2);
-  let rollbackMs, saved;
+  let fixtureRollbackMs, saved;
   await advance(f.minutes, {
     5: async () => {
+      const beforeFlip = snapshot();
       await flipTo("one-chat");
+      checkNoLoss(beforeFlip, "one-chat");
       assert.equal(modGate("lead"), true);
       assert.equal(modGate("worker"), false);
       assert.equal(sibGate("lead"), false);
@@ -585,24 +602,22 @@ async function pilotRun(f) {
     [half]: async () => {
       await spend(mod, { minutes: 5, usd: 1 });
       saved = await checkpoint(mod, { nextAction: "wf1 verify build" });
-      const workersBefore = structuredClone([...f.liveWorkers()]);
-      const workBefore = structuredClone(Object.values(readSchedulerState(opts).work));
-      const stateBefore = JSON.stringify(readSchedulerState(opts));
+      const beforeRollback = snapshot();
+      // fixtureRollbackMs is fixture-only: one registry patch plus two manual ticks with a synchronous fake sender.
+      // It proves nothing about production restore latency (real sender, 60s tick scheduling, wall clock): W2-3 drill.
       const t0 = performance.now();
       await flipTo("classic");
       await kick.tick();
       await kick.tick();
-      rollbackMs = Math.round(performance.now() - t0);
-      assert.ok(rollbackMs < 5000, `rollback took ${rollbackMs}ms`);
+      fixtureRollbackMs = Math.round(performance.now() - t0);
       assert.equal(modGate("lead"), false);
       assert.equal(sent.length, 1, `lead re-primed ${sent.length} times`);
       assert.equal(sent[0].id, modLane);
       for (const ref of [mod, saved.checkpoints.at(-1).id, "wf1 verify build"]) assert.ok(sent[0].text.includes(ref), `re-prime omitted ${ref}`);
-      assert.deepEqual(structuredClone([...f.liveWorkers()]), workersBefore, "WF1 workers changed across the flip");
-      assert.deepEqual(Object.values(readSchedulerState(opts).work), workBefore, "work records changed across the flip");
-      assert.equal(JSON.stringify(readSchedulerState(opts)), stateBefore, "scheduler state disturbed by the flip");
+      checkNoLoss(beforeRollback, "classic rollback");
       summary.reprimes = sent.length;
-      summary.rollbackMs = rollbackMs;
+      summary.fixtureRollbackMs = fixtureRollbackMs;
+      summary.productionRollbackTiming = "not claimed: measured by the W2-3 drill (real sender, real ticks, wall clock)";
     },
     [half + 5]: async () => {
       await kick.tick();
@@ -612,10 +627,7 @@ async function pilotRun(f) {
   });
   assert.equal(laneControllerOf(pilotProject, modLane, await registry()), "classic");
   assert.deepEqual(slots().map(w => w.workId).sort(), [mod, sib].sort());
-  assert.equal(await hashReal(), realBefore, "real teams.json was touched");
   summary.siblingPolicy = "not exercised (project-wide hold/park needs sibling-lane policy)";
-  summary.lostWork = 0;
-  summary.realRegistryWrites = 0;
   return finish({ [mod]: "active", [sib]: "active" });
 }
 
@@ -628,11 +640,18 @@ const scenarios = {
 export const scenarioNames = Object.keys(scenarios);
 
 // Run scenarios sequentially. Registry consumers without a home override use this process-wide path.
-export async function runStudioScenario(name, { liveMs, keepDir } = {}) {
+// realEnv/realBefore: a caller that replaced the env (soak CLI -> hermetic.mjs) passes the original env and the
+// fingerprints it took before any setup, so the guard covers the registries the operator actually configured.
+export async function runStudioScenario(name, { liveMs, keepDir, realEnv, realBefore: callerBefore = {} } = {}) {
   const { duration, run } = scenarios[name];
+  // Armed before any fixture setup (including --keep-dir creation): every configured real registry path.
+  const envs = realEnv ? [realEnv, process.env] : [process.env];
+  const realRegistries = [...new Set(envs.flatMap(env => realRegistryPaths(env)))];
+  const realBefore = { ...(await registryFingerprints(realRegistries)), ...callerBefore };
   let homeDir;
   if (keepDir) {
     homeDir = resolve(keepDir);
+    assertKeepDirSafe(homeDir, envs);
     await mkdir(homeDir, { recursive: true });
     if ((await readdir(homeDir)).length !== 0) {
       throw new Error(`--keep-dir must be an empty directory: ${homeDir}`);
@@ -645,6 +664,11 @@ export async function runStudioScenario(name, { liveMs, keepDir } = {}) {
   try {
     const f = await fixture(homeDir, name, duration, liveMs);
     const result = await run(f);
+    const realAfter = await registryFingerprints(realRegistries);
+    const touched = realRegistries.filter(p => realAfter[p] !== realBefore[p]);
+    result.realRegistryWrites = touched.length;
+    result.realRegistriesChecked = realRegistries.length;
+    if (touched.length) throw new Error(`real registry written during the ${name} scenario: ${touched.join(", ")}`);
     return keepDir ? { ...result, homeDir } : result;
   } finally {
     if (previousTeamsFile === undefined) delete process.env.VIBESQUAD_TEAMS_FILE;

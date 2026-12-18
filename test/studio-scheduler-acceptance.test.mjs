@@ -2,12 +2,13 @@ import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdtemp, readdir, rm } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { runStudioScenario } from "../scripts/studio-scheduler-scenarios.mjs";
+import { realRegistryPaths, registryFingerprints } from "../scripts/studio-scenario-guard.mjs";
 
 const execFileAsync = promisify(execFile);
 const soakScript = fileURLToPath(new URL("../scripts/studio-scheduler-soak.mjs", import.meta.url));
@@ -23,10 +24,14 @@ test("lifecycle: project switches, tangent capture, unanswered questions, Park a
 
 test("pilot: @mod one-chat flip with forced Reject back to classic loses no work and leaves the sibling lane untouched", async () => {
   const result = await runStudioScenario("pilot");
-  assert.ok(result.rollbackMs < 5000);
+  // Fixture-only timing; production rollback latency is not claimed here (W2-3 drill).
+  assert.equal(typeof result.fixtureRollbackMs, "number");
+  assert.equal("rollbackMs" in result, false);
+  assert.match(result.productionRollbackTiming, /W2-3 drill/);
   assert.equal(result.reprimes, 1);
   assert.equal(result.lostWork, 0);
   assert.equal(result.realRegistryWrites, 0);
+  assert.ok(result.realRegistriesChecked >= 1);
   assert.equal(result.restartsReconciled, 0);
   assert.equal(result.promisesAccounted, result.promisesStarted);
   assert.equal(result.leakedSlots, 0);
@@ -80,6 +85,71 @@ test("soak CLI --keep-dir validates the root and creates per-scenario subdirecto
       () => execFileAsync(process.execPath,
         [soakScript, "--keep-dir", "   "], { cwd: resolve(parent) }),
       error => error.code !== 0 && /--keep-dir must not be empty/.test(error.stderr));
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("keepDir refuses the configured registry's directory or any parent of a real VS home, before creating anything", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "studio-scenario-guard-"));
+  const saved = { file: process.env.VIBESQUAD_TEAMS_FILE, home: process.env.VIBESQUAD_HOME };
+  try {
+    // Configured registry is absent and its directory is empty: the probe that used to create it and still PASS.
+    const regDir = join(parent, "reg");
+    const configured = join(regDir, "teams.json");
+    process.env.VIBESQUAD_TEAMS_FILE = configured;
+    await assert.rejects(() => runStudioScenario("pilot", { keepDir: regDir }), /must not contain or equal a real VibeSquad/);
+    await assert.rejects(() => runStudioScenario("pilot", { keepDir: parent }), /must not contain or equal a real VibeSquad/);
+    await assert.rejects(access(configured));
+    await assert.rejects(access(regDir));
+    delete process.env.VIBESQUAD_TEAMS_FILE;
+
+    const home = join(parent, "home");
+    process.env.VIBESQUAD_HOME = home;
+    await assert.rejects(() => runStudioScenario("1h", { keepDir: home }), /must not contain or equal/);
+    await assert.rejects(() => runStudioScenario("1h", { keepDir: parent }), /must not contain or equal/);
+    await assert.rejects(access(home));
+  } finally {
+    for (const [k, v] of [["VIBESQUAD_TEAMS_FILE", saved.file], ["VIBESQUAD_HOME", saved.home]]) {
+      if (v === undefined) delete process.env[k]; else process.env[k] = v;
+    }
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("real-registry baseline taken before setup counts creation and touch as writes", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "studio-scenario-baseline-"));
+  try {
+    const configured = join(parent, "real", "teams.json");
+    const realEnv = { VIBESQUAD_TEAMS_FILE: configured, VIBESQUAD_HOME: join(parent, "real-home") };
+    // Created after the caller's baseline: a write.
+    const absent = await registryFingerprints(realRegistryPaths(realEnv));
+    await mkdir(join(parent, "real"), { recursive: true });
+    await writeFile(configured, "{\"teams\":[]}");
+    await assert.rejects(() => runStudioScenario("pilot", { realEnv, realBefore: absent }), /real registry written/);
+    // Same bytes, new mtime: a write.
+    const present = await registryFingerprints(realRegistryPaths(realEnv));
+    const { mtime } = await stat(configured);
+    await utimes(configured, mtime, new Date(mtime.getTime() + 5000));
+    await assert.rejects(() => runStudioScenario("pilot", { realEnv, realBefore: present }), /real registry written/);
+    // Untouched: passes and reports every configured path checked.
+    const result = await runStudioScenario("pilot", { realEnv });
+    assert.equal(result.realRegistryWrites, 0);
+    assert.equal(result.realRegistriesChecked, 3);
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("soak CLI refuses a --keep-dir that is the operator-configured registry's directory (checked before hermetic env)", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "studio-soak-guard-"));
+  try {
+    const regDir = join(parent, "reg");
+    await assert.rejects(
+      () => execFileAsync(process.execPath, [soakScript, "--scenario", "pilot", "--keep-dir", regDir, "--json"],
+        { cwd: resolve(parent), env: { ...process.env, VIBESQUAD_TEAMS_FILE: join(regDir, "teams.json") } }),
+      error => error.code !== 0 && /must not contain or equal a real VibeSquad/.test(error.stderr));
+    await assert.rejects(access(regDir));
   } finally {
     await rm(parent, { recursive: true, force: true });
   }
