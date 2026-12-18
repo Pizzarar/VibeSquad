@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import type { ActiveSelection, Crumb } from "./BoringAde";
+import { spendPillText, type SpendSummary } from "./shellV2Logic";
 
 type Action = (event: MouseEvent<HTMLButtonElement>) => void;
 type Props = {
@@ -21,13 +22,17 @@ type Props = {
   onSettings: Action;
   onProject: (id: string) => void;
   onLane: () => void;
+  /** Shell v2 only. Undefined in Classic, so the bar is unchanged there; null while the scheduler read is pending. */
+  spend?: SpendSummary | null;
+  /** Shown in the More group while Classic is on: the one way into Shell v2. */
+  onShellV2?: Action;
 };
 
 type Disclosure = "projects" | "crumb" | "more";
 
 export function BoringStationBar({
   selection, crumbs, projectCrumb, projects, attentionCount, attentionError, decisionRefreshError,
-  onHome, onTry, onDecide, onConference, onSearch, onLeave, onReturn, onUsage, onSettings, onProject, onLane,
+  onHome, onTry, onDecide, onConference, onSearch, onLeave, onReturn, onUsage, onSettings, onProject, onLane, spend, onShellV2,
 }: Props) {
   const [open, setOpen] = useState<Disclosure | null>(null);
   const trigger = useRef<HTMLButtonElement | null>(null);
@@ -135,6 +140,8 @@ export function BoringStationBar({
               onClick={event => overflowAction(onUsage, event)}>Usage</button>
             <button type="button" className="station-button" data-testid="boring-settings-btn"
               onClick={event => overflowAction(onSettings, event)}>Settings</button>
+            {onShellV2 && <button type="button" className="station-button" data-testid="boring-shell-v2-btn" title="Try the Shell v2 frame. Back to Classic is one tap."
+              onClick={event => overflowAction(onShellV2, event)}>Shell v2</button>}
           </div>
         </div>
       </nav>
@@ -162,6 +169,16 @@ export function BoringStationBar({
           );
         })}
       </nav>
+      {spend !== undefined && (() => {
+        const text = spend && spendPillText(spend);
+        return (
+          <button type="button" className="station-spend" data-testid="boring-spend-pill" onClick={onUsage}
+            aria-label={text ? text.label : "Spend is not loaded. Open Usage."} title={text ? text.label : "Spend is not loaded"}>
+            <span data-testid="boring-spend-usd">{text ? text.usd : "$ —"}</span>
+            <span className="station-spend-tokens" data-testid="boring-spend-tokens">{text ? text.tokens : "— tok"}</span>
+          </button>
+        );
+      })()}
       <div className="station-relay" data-testid="boring-station-relay" />
     </header>
   );

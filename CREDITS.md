@@ -41,6 +41,7 @@ Attribution format used across plans, commits, `CREDITS.md`, and release notes:
 - Implemented runtime debug bridge — Thanks to **godot-mcp-runtime** by `Erodenn`
 - Implemented Normal-mode self-hosted typography — Thanks to **Plus Jakarta Sans** by `Tokotype` (SIL OFL 1.1) and **IBM Plex Mono** by `IBM` (SIL OFL 1.1); woff2 + licences in `public/fonts/`
 - Implemented Grok Build (grok-sub) ACP subscription pool and usage meter — Thanks to **Paseo** by `getpaseo`
+- Implemented Shell v2 interface redesign — Thanks to **Carbon** (redesign conference with Fable + Astra) by `VibeSquad`
 
 ## Darkroom
 

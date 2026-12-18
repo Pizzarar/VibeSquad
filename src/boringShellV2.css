@@ -1,0 +1,196 @@
+/* Shell v2 frame (PLAN_DESK_SHELL_V2 U3). Only applies under .boring-app[data-shell="v2"]; Classic is untouched. */
+html[data-vibe="boring"] .boring-app[data-shell="v2"] { grid-template-rows: auto auto minmax(0, 1fr); }
+html[data-vibe="boring"] .boring-app[data-shell="v2"] > .boring-main { grid-area: 3 / 1; }
+html[data-vibe="boring"] .shell-v2-frame {
+  grid-area: 2 / 1;
+  position: relative;
+  z-index: 3;
+  min-width: 0;
+  background: var(--surface-1);
+  border-bottom: 1px solid var(--border);
+  color: var(--text-1);
+}
+html[data-vibe="boring"] .shell-v2-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 48px;
+  padding: 4px 12px;
+  position: relative;
+}
+html[data-vibe="boring"] .shell-v2-title { display: grid; flex: 1 1 0; min-width: 8ch; line-height: 1.25; }
+html[data-vibe="boring"] .shell-v2-title > * { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-vibe="boring"] .shell-v2-sub { color: var(--text-2); font-size: var(--t-small); }
+html[data-vibe="boring"] .shell-v2-frame button {
+  min-height: 32px;
+  padding: 3px 10px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  font: inherit;
+  white-space: nowrap;
+  cursor: pointer;
+}
+html[data-vibe="boring"] .shell-v2-frame button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border-strong); }
+html[data-vibe="boring"] .shell-v2-frame button:focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+html[data-vibe="boring"] .shell-v2-frame button:disabled { color: var(--text-3); cursor: default; }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-link { flex: none; }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-classic { flex: none; }
+
+/* One-tap Hold. */
+html[data-vibe="boring"] .shell-v2-hold { display: flex; flex: none; align-items: center; gap: 4px; position: relative; }
+html[data-vibe="boring"] .shell-v2-hold-title { color: var(--text-2); font-size: var(--t-small); font-weight: 600; }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-hold-button { min-width: 5.5ch; }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-hold-button[data-held],
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-hold-button[data-held]:hover:not(:disabled) {
+  border-color: var(--st-attn);
+  background: var(--st-attn-bg);
+  color: var(--st-attn);
+  font-weight: 600;
+}
+html[data-vibe="boring"] .shell-v2-lift,
+html[data-vibe="boring"] .shell-v2-hold-error {
+  position: absolute;
+  z-index: 2;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-end: 0;
+  width: max-content;
+  max-width: min(40rem, 90vw);
+  padding: 6px 8px;
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  box-shadow: 0 6px 18px #0004;
+}
+html[data-vibe="boring"] .shell-v2-lift { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+html[data-vibe="boring"] .shell-v2-hold-error { color: var(--st-err); }
+
+/* Promise track: full width, one fixed-height row. */
+html[data-vibe="boring"] .shell-v2-track { position: relative; padding: 0 12px 4px; border-top: 1px solid var(--border); }
+html[data-vibe="boring"] .shell-v2-track-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 32px;
+  padding-inline-end: 80px; /* the stamp box sits here */
+}
+html[data-vibe="boring"] .shell-v2-track-title { flex: none; margin: 0; font-size: var(--t-small); font-weight: 600; color: var(--text-2); }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-summary { flex: none; font-variant-numeric: tabular-nums; }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-summary:disabled { color: var(--text-1); border-color: transparent; background: transparent; }
+html[data-vibe="boring"] .shell-v2-segments { display: flex; flex: 1 1 0; align-items: center; gap: 2px; min-width: 0; overflow: hidden; }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-segment {
+  flex: 1 1 0;
+  min-width: 10px;
+  min-height: 24px;
+  height: 24px;
+  padding: 5px 0;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  --seg: var(--text-3);
+}
+html[data-vibe="boring"] .shell-v2-segment > i { display: block; height: 100%; border-radius: 2px; border: 2px solid var(--seg); box-sizing: border-box; }
+html[data-vibe="boring"] .shell-v2-segment[data-tone="done"] { --seg: var(--st-done); }
+html[data-vibe="boring"] .shell-v2-segment[data-tone="run"] { --seg: var(--st-run); }
+html[data-vibe="boring"] .shell-v2-segment[data-tone="blocked"] { --seg: var(--st-err); }
+html[data-vibe="boring"] .shell-v2-segment[data-tone="held"] { --seg: var(--st-attn); }
+/* Shape as well as colour: finished and running are filled, blocked is striped, held is dashed, waiting is hollow. */
+html[data-vibe="boring"] .shell-v2-segment[data-tone="done"] > i,
+html[data-vibe="boring"] .shell-v2-segment[data-tone="run"] > i { background: var(--seg); }
+html[data-vibe="boring"] .shell-v2-segment[data-tone="done"] > i { opacity: 0.6; }
+html[data-vibe="boring"] .shell-v2-segment[data-tone="blocked"] > i { background: repeating-linear-gradient(135deg, var(--seg) 0 3px, transparent 3px 6px); }
+html[data-vibe="boring"] .shell-v2-segment[data-tone="held"] > i { border-style: dashed; }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-segment[aria-pressed="true"] { background: var(--surface-3); outline: 2px solid var(--text-1); outline-offset: -1px; }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-segment:hover:not(:disabled) { background: var(--surface-3); }
+html[data-vibe="boring"] .shell-v2-segment-fold {
+  flex: none;
+  max-width: none;
+  height: auto;
+  padding: 2px 8px;
+  border: 1px solid var(--st-done);
+  color: var(--text-1);
+  font-size: var(--t-small);
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .shell-v2-track[data-empty] .shell-v2-track-row { align-items: flex-end; }
+html[data-vibe="boring"] .shell-v2-track[data-empty] .shell-v2-track-title { padding-block-end: 4px; }
+html[data-vibe="boring"] .shell-v2-track-empty { display: grid; justify-items: start; gap: 4px; min-width: 0; padding-block: 4px; color: var(--text-2); }
+
+/* Weird-layer slots (contract for @art U7). Fixed boxes, left empty here. Controls never live inside one. */
+html[data-vibe="boring"] .shell-v2-frame [data-weird-slot] { display: block; flex: none; overflow: hidden; pointer-events: none; }
+html[data-vibe="boring"] .shell-v2-slot-mascot { width: 40px; height: 40px; }
+html[data-vibe="boring"] .shell-v2-slot-mascot-more { width: 24px; height: 24px; }
+html[data-vibe="boring"] .shell-v2-slot-chrome { position: relative; width: 100%; height: 6px; }
+html[data-vibe="boring"] .shell-v2-slot-chrome::before { content: ""; position: absolute; inset: 0 0 auto; height: 1px; background: var(--surface-sunken); }
+html[data-vibe="boring"] .shell-v2-slot-stamp { position: absolute; inset-block-start: 12px; inset-inline-end: 12px; width: 72px; height: 20px; }
+html[data-vibe="boring"] .shell-v2-slot-vignette { width: 160px; height: 120px; }
+/* Plain mode hides what is inside a slot. The box keeps its size, so nothing moves. */
+html[data-plain="1"] [data-weird-slot] > * { visibility: hidden; }
+
+/* Spend pill in the station bar (only rendered in Shell v2). It yields before the breadcrumb does: when the bar is
+   tight the token half wraps onto a clipped second line, so the pill shows dollars only (full text stays in title). */
+html[data-vibe="boring"] .boring-station-bar .station-spend {
+  display: flex;
+  flex: 0 1000 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  align-content: flex-start;
+  justify-content: center;
+  gap: 0 6px;
+  height: 32px;
+  min-width: min-content;
+  overflow: hidden;
+  margin-inline-start: auto;
+  padding: 0 10px;
+  border-color: var(--border);
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-variant-numeric: tabular-nums;
+  line-height: 30px;
+  white-space: nowrap;
+}
+html[data-vibe="boring"] .station-spend-tokens { color: var(--text-2); }
+html[data-vibe="boring"] .station-spend-tokens::before { content: "· "; }
+
+/* The pill needs about 7.5rem next to the breadcrumb's 21rem. */
+@container boring-shell (width > 76rem) {
+  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-actions { max-width: calc(100% - 28.5rem); }
+}
+/* With the pill in the bar the inline More group stops fitting below 87rem, so it folds into the same
+   popover Classic uses at 76rem (rules mirror boring.css). */
+@container boring-shell (76rem < width <= 87rem) {
+  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-more > .station-more-trigger { display: inline-flex; font-size: 1.25rem; }
+  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-projects,
+  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-more { position: static; }
+  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-projects > .station-popover { inset-inline: auto 6px; inset-block-start: 100%; }
+  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-secondary {
+    position: absolute;
+    z-index: 1;
+    inset-block-start: 100%;
+    inset-inline-end: 6px;
+    display: grid;
+    padding: 4px;
+    background: var(--surface-1);
+    border: 1px solid var(--border-strong);
+    border-radius: 4px;
+    box-shadow: 0 6px 18px #0004;
+  }
+  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-secondary[data-open="false"] { display: none; }
+  html[data-vibe="boring"] .boring-app[data-shell="v2"] .station-secondary > button { display: inline-flex; justify-content: flex-start; padding-inline: 8px; overflow: visible; }
+}
+
+@container boring-shell (max-width: 52rem) {
+  html[data-vibe="boring"] .shell-v2-header { flex-wrap: wrap; justify-content: flex-end; }
+  /* The project and the picked card share the first row with the two mascot boxes (40 + 24 + gaps); the controls wrap under it. */
+  html[data-vibe="boring"] .shell-v2-title { flex-basis: calc(100% - 80px); }
+  html[data-vibe="boring"] .shell-v2-hold-title { display: none; }
+  html[data-vibe="boring"] .shell-v2-track-row { flex-wrap: wrap; }
+  html[data-vibe="boring"] .shell-v2-segments { flex-basis: 100%; }
+  /* Narrow: the confirmation spans the header instead of hanging off the Hold group. */
+  html[data-vibe="boring"] .shell-v2-hold { position: static; }
+  html[data-vibe="boring"] .shell-v2-lift,
+  html[data-vibe="boring"] .shell-v2-hold-error { inset-inline: 8px; width: auto; max-width: none; }
+}
