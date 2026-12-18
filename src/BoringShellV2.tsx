@@ -67,7 +67,7 @@ export function useSchedulerStatus(active: boolean): SchedulerFeed {
   return { ...state, refresh };
 }
 
-/** Posts every request. A 409 means the card stopped being holdable since the read: skipped, not fatal.
+/** Posts every request. A Hold refused with "work cannot be held" means the card stopped being holdable since the read: skipped, not fatal.
  * Anything else is a genuine failure; the rest still go out and the failures are reported together. */
 async function send(requests: HoldRequest[]) {
   const failed: string[] = [];
@@ -75,9 +75,10 @@ async function send(requests: HoldRequest[]) {
   for (const { path, body } of requests) {
     try {
       const response = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-      if (response.status === 409) { skipped += 1; continue; }
       if (!response.ok) {
         const detail = await response.json().catch(() => null) as { error?: string } | null;
+        // Only the scheduler's "work cannot be held" refusal on a Hold is a skip. Any other 409 (a Lift, or an authority refusal) is reported.
+        if (response.status === 409 && path.endsWith("/hold") && detail?.error === "work cannot be held") { skipped += 1; continue; }
         failed.push(detail?.error || `request failed (${response.status})`);
       }
     } catch (e) {
@@ -117,7 +118,15 @@ function HoldControls({ targets, resolve, onDone }: {
   const buttons = useRef<Partial<Record<HoldScope, HTMLButtonElement | null>>>({});
   const keep = useRef<HTMLButtonElement | null>(null);
 
+  const refocus = useRef<HoldScope | null>(null);
   useEffect(() => { if (lifting) keep.current?.focus(); }, [lifting]);
+  // The busy state disables the focused button, which drops focus to BODY: once it is enabled again, put focus back on it.
+  useEffect(() => {
+    if (busy !== null || !refocus.current) return;
+    const button = buttons.current[refocus.current];
+    refocus.current = null;
+    if (button && (!document.activeElement || document.activeElement === document.body)) button.focus();
+  }, [busy]);
   // The confirmation is about the target it opened on. If the selection, project or held state moves, it closes.
   useEffect(() => {
     if (lifting && liftSig(targets[lifting.scope]) !== lifting.sig) setLifting(null);
@@ -140,6 +149,7 @@ function HoldControls({ targets, resolve, onDone }: {
     } finally {
       setBusy(null);
       onDone();
+      refocus.current = scope;
     }
   };
   return (
@@ -209,6 +219,7 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
   const frame = useRef<HTMLElement | null>(null);
   // Opening the list puts focus on the selected card (or the first one); picking a card moves focus to its actions.
   useEffect(() => {
+    typed.current = { text: "", at: 0 };
     if (!pickerOpen) return;
     const items = [...(pickerList.current?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
     (items.find(item => item.getAttribute("aria-pressed") === "true") ?? items[0])?.focus();
@@ -233,14 +244,17 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
     else if (event.key === "End") next = items.length - 1;
     else if (event.key === "PageDown") next = Math.min(items.length - 1, at + 10);
     else if (event.key === "PageUp") next = Math.max(0, at - 10);
-    else if (event.key.length === 1 && (event.key !== " " || Date.now() - typed.current.at < 800)) {
+    else if (event.key.length === 1) {
       // Type to find: letters typed in quick succession extend the prefix; the search starts after the focused row.
       const now = Date.now();
-      const text = (now - typed.current.at < 800 ? typed.current.text : "") + event.key.toLowerCase();
-      typed.current = { text, at: now };
+      const live = now - typed.current.at < 800;
+      const text = (live ? typed.current.text : "") + event.key.toLowerCase();
       const names = items.map(item => item.querySelector(".shell-v2-picker-name")?.textContent?.toLowerCase() ?? "");
       const from = text.length > 1 ? at : at + 1;
       next = [...names.keys()].map(i => (i + from) % names.length).find(i => names[i].startsWith(text)) ?? -1;
+      // A Space that cannot extend a matching search stays the native button activation.
+      if (event.key === " " && (!live || next < 0)) return;
+      typed.current = { text, at: now };
     } else return;
     event.preventDefault();
     if (next >= 0) items[next].focus();

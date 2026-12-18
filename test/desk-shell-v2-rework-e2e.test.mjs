@@ -30,7 +30,9 @@ async function session(t, viewport, work, body, hooks = {}) {
           const request = route.request();
           if (request.method() === "GET") { hooks.onGet?.(status); return route.fulfill({ json: { ok: true, ...status, events: [], pending: {} } }); }
           const { workId } = request.postDataJSON();
-          if (hooks.onPost?.(status, workId)) { writes.push(["409", workId]); return route.fulfill({ status: 409, json: { ok: false, error: "work cannot be held" } }); }
+          const refusal = hooks.onPost?.(status, workId);
+          if (refusal === "readonly") { writes.push(["readonly", workId]); return route.fulfill({ status: 409, json: { ok: false, error: "Classic Desk is read-only for this lane except for holds" } }); }
+          if (refusal) { writes.push(["409", workId]); return route.fulfill({ status: 409, json: { ok: false, error: "work cannot be held" } }); }
           const path = new URL(request.url()).pathname.replace("/__vibesquad/scheduler", "");
           writes.push([path, workId]);
           const item = status.work.find(w => w.workId === workId);
@@ -135,4 +137,28 @@ test("on Home the selected-card caption names the project", { timeout: 90_000, s
     await page.getByRole("button", { name: /^Alpha · / }).click();
     assert.match(await id("shell-v2-selection").innerText(), /^Card: Alpha · .+ · .+ · queued$/);
   });
+});
+
+test("a Lift refused with a 409 shows the refusal; the picker keeps native Space; focus stays on the Hold button", { timeout: 90_000, skip }, async t => {
+  const lane = [card("a", "held", "Alpha"), card("b", "queued", "Beta")];
+  await session(t, { width: 1440, height: 900 }, lane, async ({ page, writes, id }) => {
+    await page.getByRole("button", { name: "Alpha · vibesquad · held" }).click();
+    await id("shell-v2-hold-card").click();
+    await id("shell-v2-lift-yes").click();
+    await page.locator(".shell-v2-hold-error").waitFor();
+    assert.match(await page.locator(".shell-v2-hold-error").innerText(), /read-only for this lane/);
+    assert.deepEqual(writes, [["readonly", "a"]]);
+    // Typing then Space with no match keeps the button activation (selects the focused card, closing the picker).
+    await id("shell-v2-picker-toggle").focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("b");
+    await page.keyboard.press(" ");
+    assert.equal(await id("shell-v2-picker-list").count(), 0);
+    // Focus returns to the originating control after a successful Hold.
+    await id("shell-v2-hold-card").focus();
+    await page.keyboard.press("Enter");
+    await page.getByRole("button", { name: /^Lift hold: Card \(Beta/ }).waitFor();
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "shell-v2-hold-card");
+  }, { onPost: (status, workId) => (workId === "a" ? "readonly" : false) });
 });
