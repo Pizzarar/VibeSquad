@@ -975,7 +975,7 @@ function grantStatus(grant: WaiverGrant) {
   return `${grant.status === "reserved" ? "Reserved" : "Pending"} · ${grant.usesLeft ?? (grant.status === "reserved" ? 0 : 1)} / ${grant.maxUses ?? 1} uses left · Expires ${etDateTime(grant.expires)}`;
 }
 
-function WaiverPreviewDetails({ preview }: { preview: WaiverPreview }) {
+function WaiverPreviewDetails({ preview }: { preview: Omit<WaiverPreview, "cardId" | "verb" | "previewHash"> }) {
   const [target] = preview.targets;
   return (
     <>
@@ -1277,8 +1277,110 @@ export function PhoneOwnerActions({ teamIds = [], nameOf }: { teamIds?: readonly
 
 const WAIVER_API = "/__vibesquad/runner/review-waiver";
 
-function ReviewWaivers({ result, onRevoke }: { result: WaiverResult | null; onRevoke: () => void }) {
+// Existing action cards are immutable. Owner-authored grants use the same
+// owner-only runner resource as list/revoke, with a frozen review step.
+function NewWaiver({ views, grants, onGranted, disabled }: {
+  views: TeamView[]; grants: WaiverGrant[]; onGranted: (grant: WaiverGrant) => void; disabled: boolean;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [team, setTeam] = useState("");
+  const [lane, setLane] = useState("");
+  const [scope, setScope] = useState<WaiverScope>("branch");
+  const [branch, setBranch] = useState("");
+  const [promiseRef, setPromiseRef] = useState("");
+  const [reason, setReason] = useState("");
+  const [hours, setHours] = useState(168);
+  const [maxUses, setMaxUses] = useState(1);
+  const [review, setReview] = useState<(WaiverTarget & { expiresInMs: number; maxUses: number }) | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const lock = useRef(false);
+  const lanes = views.find(v => v.team.id === team)?.team.lanes ?? [];
+  const valid = lanes.some(l => l.id === lane) && reason.trim() &&
+    (scope === "branch" ? branch.trim() : scope === "promise" ? /^proposal:[\w.-]+$/.test(promiseRef.trim()) : true);
+  const existingGrants = review ? grants.filter(g => g.team === review.team && g.lane === review.lane &&
+    g.promiseRef === review.promiseRef && g.branch === review.branch) : [];
+  const grant = () => runExclusive(lock, async () => {
+    if (!review || existingGrants.length || disabled) return;
+    setBusy(true);
+    setError("");
+    try {
+      const res = await fetch(WAIVER_API, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(review),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        setError(data.error || "Could not grant waiver. Check the target and refresh the list.");
+        return;
+      }
+      if (!data.id || !Number.isFinite(data.expires)) throw new Error("Missing receipt");
+      onGranted(data);
+    } catch {
+      setError("Could not verify approval. Refresh the waiver list before trying again.");
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  if (!editing) return <button type="button" className="boring-decision-choice" disabled={disabled}
+    onClick={() => setEditing(true)}>New waiver</button>;
+  return (
+    <div className="boring-owner-action">
+      <strong>Waive Tier A reviewer independence</strong>
+      {review ? <WaiverPreviewDetails preview={{
+        targets: [review], reviewerGate: "Tier A reviewer independence",
+        expiresAfterMs: review.expiresInMs, maxUses: review.maxUses, existingGrants,
+      }} /> : (
+        <div className="boring-waiver-fields">
+          <label>Team<select value={team} onChange={e => { setTeam(e.target.value); setLane(""); }}>
+            <option value="">Choose team</option>
+            {views.map(({ team }) => <option key={team.id} value={team.id}>{team.name} ({team.id})</option>)}
+          </select></label>
+          <label>Lane<select value={lane} disabled={!team} onChange={e => setLane(e.target.value)}>
+            <option value="">Choose lane</option>
+            {lanes.map(l => <option key={l.id} value={l.id}>{l.id}</option>)}
+          </select></label>
+          <label>Scope<select value={scope} onChange={e => {
+            setScope(e.target.value as WaiverScope);
+            setMaxUses(e.target.value === "branch" ? 1 : 3);
+          }}>
+            <option value="branch">Branch</option><option value="lane">Lane</option><option value="promise">Promise</option>
+          </select></label>
+          {scope === "branch" ? <label>Branch name<input required value={branch} onChange={e => setBranch(e.target.value)} /></label>
+            : scope === "promise" ? <label>Promise reference<input required placeholder="proposal:id" value={promiseRef}
+                onChange={e => setPromiseRef(e.target.value)} /></label>
+            : <span>All branches with writers in this team and lane.</span>}
+          <label>Expiry<select value={hours} onChange={e => setHours(Number(e.target.value))}>
+            <option value={1}>1 hour</option><option value={24}>24 hours</option>
+            <option value={72}>3 days</option><option value={168}>7 days</option>
+          </select></label>
+          <label>Use cap<select value={maxUses} onChange={e => setMaxUses(Number(e.target.value))}>
+            {Array.from({ length: 10 }, (_, i) => <option key={i} value={i + 1}>{i + 1}</option>)}
+          </select></label>
+          <label>Reason (required)<input required value={reason} onChange={e => setReason(e.target.value)} /></label>
+        </div>
+      )}
+      {error && <div className="boring-owner-alert" role="alert">{error}</div>}
+      <div className="boring-decision-choices">
+        {review ? <>
+          <button type="button" className="boring-decision-choice boring-waiver-approve"
+            disabled={disabled || busy || !!existingGrants.length} onClick={grant}>{busy ? "Granting…" : "Confirm waiver"}</button>
+          <button type="button" className="boring-decision-choice" disabled={busy}
+            onClick={() => { setError(""); setReview(null); }}>Edit</button>
+        </> : <button type="button" className="boring-decision-choice" disabled={disabled || !valid}
+          onClick={() => setReview({ team, lane, scope, reason: reason.trim(), maxUses, expiresInMs: hours * 3_600_000,
+            ...(scope === "branch" ? { branch: branch.trim() } : scope === "promise" ? { promiseRef: promiseRef.trim() } : {}),
+          })}>Review waiver</button>}
+        <button type="button" className="boring-decision-dismiss" disabled={busy}
+          onClick={() => { setReview(null); setError(""); setEditing(false); }}>Cancel</button>
+      </div>
+    </div>
+  );
+}
+
+function ReviewWaivers({ views, result, onWaiversChanged }: { views: TeamView[]; result: WaiverResult | null; onWaiversChanged: () => void }) {
   const [open, setOpen] = useState(false);
+  const [created, setCreated] = useState("");
   const [grants, setGrants] = useState<WaiverGrant[]>([]);
   const [loading, setLoading] = useState(false);
   const [revision, refresh] = useState(0);
@@ -1342,7 +1444,7 @@ function ReviewWaivers({ result, onRevoke }: { result: WaiverResult | null; onRe
       if (!res.ok) throw new Error("Waiver revoke failed");
       setGrants((rows) => rows.filter((row) => row.id !== id));
       setStatus("Waiver revoked.");
-      onRevoke();
+      onWaiversChanged();
     } catch {
       setError("Could not verify revocation. Refresh the list to check the waiver.");
     } finally {
@@ -1364,6 +1466,13 @@ function ReviewWaivers({ result, onRevoke }: { result: WaiverResult | null; onRe
       <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary ref={summaryRef}>Review waivers</summary>
         <div className="boring-owner-action">
+          <NewWaiver key={created} views={views} grants={grants} disabled={loading || !!error || !!confirmId}
+            onGranted={grant => {
+              setCreated(grant.id);
+              setStatus(`Waiver granted · ${grant.team} · ${grant.lane} · ${waiverScope(grant)} · expires ${etDateTime(grant.expires)}`);
+              refresh(value => value + 1);
+              onWaiversChanged();
+            }} />
           {(loading || status) && <div role="status">{loading ? "Loading review waivers…" : status}</div>}
           {error && <div className="boring-owner-alert" role="alert">{error}</div>}
           {!loading && !error && grants.length === 0 && <div>No pending or reserved waivers.</div>}
@@ -2101,7 +2210,7 @@ export function BoringDecisionDesk({
           <h2 className="boring-decision-section-title">Decisions</h2>
           <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
         </div>
-        {!DEMO && <ReviewWaivers result={waiverResult} onRevoke={() => setLogRev((n) => n + 1)} />}
+        {!DEMO && <ReviewWaivers views={views} result={waiverResult} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
         {sweepResult && (
           <div className="boring-decision-card boring-owner-action">
             <h3 className="boring-owner-result-title" tabIndex={-1} ref={ownerResultHeading}>Sweep result</h3>
