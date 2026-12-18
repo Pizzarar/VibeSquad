@@ -13,7 +13,12 @@ export function CardPayloadLine({ cardType, payload, className, testId }: {
   if (full === short) return <div className={className} data-testid={testId}>{short}</div>;
   return (
     <details className={`${className} card-payload-more`} data-testid={testId}>
-      <summary title={full}>{short} <span className="card-payload-toggle">show full</span></summary>
+      <summary title={full}>
+        <span className="card-payload-summary">
+          <span className="card-payload-preview">{short}</span>{" "}
+          <span className="card-payload-toggle">show full</span>
+        </span>
+      </summary>
       <div className="card-payload-full" data-testid={`${testId}-full`}>{full}</div>
     </details>
   );
