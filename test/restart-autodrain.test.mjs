@@ -5,7 +5,7 @@
 import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -19,6 +19,7 @@ import {
   stepRequest,
   UNPROBED_ASK_GRACE_MS,
 } from "../server/restart-request.mjs";
+import * as slots from "../scripts/suite-lock.mjs";
 import { drainedLogRefusal, heldShells, laneHolders } from "../server/restart-coord.mjs";
 
 const dirs = [];
@@ -46,10 +47,10 @@ function writeResult(home, startMs, rec) {
   const at = new Date(startMs).toISOString();
   writeFileSync(path.join(home, `restart-${at.replace(/[:.]/g, "-")}.json`), JSON.stringify({ startedAt: at, finishedAt: at, dryRun: false, errors: [], ...rec }));
 }
-function world(home, { agents = [OVE, BUG, UI], held = null, heldList = null, listAgentsWithArchived = undefined } = {}) {
+function world(home, { lockDir = home, drain = null, agents = [OVE, BUG, UI], held = null, heldList = null, listAgentsWithArchived = undefined } = {}) {
   const w = { now: T0, agents, held, calls: [], fires: 0 };
   w.loop = () => createRestartRequestLoop({
-    home,
+    home, drain, env: { ...process.env, VIBESQUAD_TEST_LOCK_DIR: lockDir },
     teams: () => TEAMS,
     now: () => w.now,
     listAgents: async () => w.agents,
@@ -358,4 +359,64 @@ test("idea-674 x idea-402/604: a queued request gets no auto-drain, no hold-off 
   w.now = win + MIN;
   assert.equal((await loop.tick()).state, "firing", "a clean first probe auto-drains rn-ui: fires without one ask");
   assert.equal(w.sends().length, 0);
+});
+
+test("idea-2626: foreground full suite blocks auto-ready machine-wide, then fires once on release", async () => {
+  const home = tmp(), lockDir = tmp(), paths = slots.suitePaths(lockDir);
+  const w = world(home, { lockDir, held: NO_HELD() });
+  const slot = slots.tryAcquireSlot(paths, { full: true, agentId: "rn-outside" });
+  request(home, { scope: "team" });
+  const loop = w.loop();
+  assert.equal((await loop.tick()).state, "draining");
+  assert.match(formatRequestStatus(readRestartRequest(home)), new RegExp(`full suite.*pid ${slot.pid}.*rn-outside`, "i"));
+  w.now += 1000;
+  await loop.tick();
+  assert.equal(w.logs().filter((l) => /full suite/i.test(l)).length, 1);
+  assert.equal(w.fires, 0);
+  slots.finishSlot(paths, slot);
+  assert.equal((await loop.tick()).state, "firing");
+  await loop.tick();
+  assert.equal(w.fires, 1);
+  assert.equal(readRestartRequest(home).suite, undefined);
+});
+
+test("idea-2626: deadline aborts and clears the drain without firing or touching the live lock", async () => {
+  const home = tmp(), paths = slots.suitePaths(home), cleared = [];
+  const w = world(home, { held: NO_HELD(), drain: { set() {}, clear(id) { cleared.push(id); } } });
+  const slot = slots.tryAcquireSlot(paths, { full: true });
+  const { id } = request(home, { deadlineMin: 1 });
+  const loop = w.loop();
+  await loop.tick();
+  w.now += MIN;
+  assert.equal((await loop.tick()).state, "aborted");
+  assert.match(readRestartRequest(home).abortReason, /deadline.*full suite.*pid/i);
+  assert.deepEqual(cleared, [id]);
+  assert.equal(w.fires, 0);
+  assert.equal(slots.slotHolder(paths).pid, slot.pid);
+  assert.equal(slots.readLast(paths), null);
+});
+
+test("idea-2626: FIFO waiter, targeted, dead and stale locks do not block or get reaped by restart", async () => {
+  for (const kind of ["waiter", "targeted", "dead", "stale"]) {
+    const home = tmp(), paths = slots.suitePaths(home);
+    const w = world(home, { held: NO_HELD() });
+    if (kind === "waiter") {
+      writeFileSync(paths.queue, JSON.stringify({ op: "join", id: "w", pid: process.pid, at: Date.now() }) + "\n");
+    } else {
+      slots.tryAcquireSlot(paths, { full: kind !== "targeted", pid: kind === "dead" ? 2147483647 : process.pid });
+      if (kind === "stale") utimesSync(paths.lock, new Date(T0), new Date(T0 - slots.SUITE_STALE_MS));
+    }
+    const before = slots.slotHolder(paths);
+    request(home);
+    assert.equal((await w.loop().tick()).state, "firing", kind);
+    assert.deepEqual(slots.slotHolder(paths), before);
+    assert.equal(slots.readLast(paths), null);
+  }
+});
+
+test("idea-2626: a dead primary cannot mask a live full suite in the legacy directory", () => {
+  const paths = slots.suitePaths(tmp(), { legacyDir: tmp() });
+  writeFileSync(paths.lock, JSON.stringify({ full: true, pid: 101 }));
+  writeFileSync(paths.legacyLock, JSON.stringify({ full: true, pid: 102 }));
+  assert.equal(slots.liveFullSuite({ paths, alive: (pid) => pid === 102 }).pid, 102);
 });

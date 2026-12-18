@@ -284,3 +284,60 @@ test("sync-runtime CLI accepts --ignore-drain (not an unknown flag)", () => {
   assert.doesNotMatch(r.stdout + r.stderr, /unknown flag/);
   assert.notEqual(r.status, 2);
 });
+
+test("idea-2626: a restart that begins as the suite takes the slot wins before spawn, queued or direct", (t) => {
+  const home = tmp(t, "vs-drain-home-");
+  const dir = tmp(t, "vs-drain-lock-");
+  const paths = suitePaths(dir);
+  const preload = path.join(dir, "race.mjs");
+  // Publish a live restart at the exclusive create. Trap spawn even on a regression.
+  writeFileSync(preload, `
+    import fs from "node:fs";
+    import cp from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    cp.spawn = () => { throw new Error("unexpected suite spawn"); };
+    const open = fs.openSync;
+    fs.openSync = (file, ...args) => {
+      const fd = open(file, ...args);
+      if (file === ${JSON.stringify(paths.lock)} && args[0] === "wx") {
+        fs.writeFileSync(${JSON.stringify(path.join(home, "restart-runtime.lock"))}, JSON.stringify({ pid: process.pid, at: Date.now() }));
+      }
+      return fd;
+    };
+    syncBuiltinESMExports();
+  `);
+  const env = cleanEnv({ VIBESQUAD_HOME: home, VIBESQUAD_TEST_LOCK_DIR: dir, VS_TEST_ORPHAN_GUARD: "0" });
+  for (const args of [[], ["--queue"]]) {
+    const r = spawnSync(process.execPath, ["--import", preload, RUN_TESTS, ...args], { cwd: root, env, encoding: "utf8", timeout: 10000 });
+    assert.equal(r.status, 1, r.stderr);
+    assert.match(r.stderr, /refused:.*restart pid/i);
+    assert.equal(existsSync(paths.lock), false);
+    assert.equal(existsSync(paths.last), false, "an unstarted suite never satisfies a watch");
+  }
+});
+
+test("idea-2626: only active requests and live runtime stops gate suite entry, with the existing owner override", async (t) => {
+  const { suiteStartBlocker } = await import("../server/restart-request.mjs");
+  const home = ownerHome(t), now = Date.now();
+  const request = (state, remaining = 1000) => writeFileSync(path.join(home, "restart-request.json"),
+    JSON.stringify({ current: { id: "rr-test", state, deadline: stamp(now + remaining), firedAt: stamp(now) } }));
+  for (const state of ["queued", "chained", "done", "aborted"]) {
+    request(state);
+    assert.equal(suiteStartBlocker(home, now), null);
+  }
+  request("draining", -1);
+  assert.equal(suiteStartBlocker(home, now), null);
+  for (const state of ["requested", "draining", "ready", "firing"]) {
+    request(state);
+    const active = suiteStartBlocker(home, now);
+    assert.match(active, /rr-test/);
+    assert.equal(checkDrainGuard("sync-runtime", { vsHome: home, now }).ok, true);
+    assert.equal(checkDrainGuard("npm test", { vsHome: home, now, active }).ok, false);
+    const logs = [];
+    const g = checkDrainGuard("npm test", { vsHome: home, now, active, override: true, env: { VIBESQUAD_HOME: home },
+      logVs: (args) => { logs.push(args); return { ok: true }; } });
+    assert.equal(g.overridden, true);
+    assert.equal(logs.length, 1);
+    assert.match(logs[0][2], /rr-test/);
+  }
+});

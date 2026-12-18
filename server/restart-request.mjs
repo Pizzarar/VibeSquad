@@ -4,7 +4,7 @@
 //
 //   requested --(live leads listed, drain asks sent)--> draining
 //   draining  --(every asked lead drained or gone, runner holds none of their work)--> ready
-//   draining  --(deadline passed: laggards logged)--> ready
+//   draining  --(deadline passed: laggards logged)--> ready (aborted if a full suite still holds the slot)
 //   ready     --(firedAt persisted BEFORE the launch: one fire per request, also across a server restart)--> firing
 //   firing    --(restart-<ts>.json ok)--> done (restart-done logged + sent) | (refused / deferred / failed / no result)--> aborted
 //
@@ -37,7 +37,8 @@ import path from "node:path";
 import { execFile, spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { withFileLock, withFileLockSync } from "./file-lock.mjs";
-import { pidAlive } from "../runner/lock.mjs";
+import { liveFullSuite, suiteDescription } from "../cli/suite-slot.mjs";
+import { pidAlive, readLock } from "../runner/lock.mjs";
 import { runtimeDir as runtimeDirOf } from "./runtime-dir.mjs";
 import { checkStampAgainstTip, readBuildStamp } from "./stale-runtime.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
@@ -161,6 +162,7 @@ const ABORT_REASON_MAX = 900;
  */
 export function deferredAbortReason(r) {
   const d = r?.deferred;
+  if (d?.suite) return cleanHead(`the restart deferred on ${suiteDescription(d.suite)}`, ABORT_REASON_MAX);
   const lines = Array.isArray(d?.blocking) && d.blocking.length ? d.blocking
     : (d?.heldAgents ?? []).map((id) => {
       const lead = (d.leads ?? []).find((l) => (l.heldAgents ?? []).includes(id));
@@ -208,6 +210,19 @@ function mutateAsync(home, fn) {
 /** The current (open or last finished) request, or null. */
 export function readRestartRequest(home) {
   return readDoc(requestPath(home)).current;
+}
+
+// Suite-only gate. Sync must still run during a request. The runtime takes
+// its lock before detection and holds it through stop, even without /health.
+// Bound stale files by the existing firing timeout, including extended waits.
+export function suiteStartBlocker(home, now = Date.now()) {
+  const lock = readLock(path.join(vsHomeOf(home), "restart-runtime.lock"));
+  if (lock && now - lock.at < FIRING_TIMEOUT_MS && pidAlive(lock.pid)) return `restart pid ${lock.pid}`;
+  let req;
+  try { req = readRestartRequest(home); } catch { return null; }
+  if (!requestHoldsDrain(req, now)) return null;
+  if (req.state !== "firing" && !(now < Date.parse(req.deadline))) return null;
+  return `restart request ${req.id}`;
 }
 
 /**
@@ -599,7 +614,7 @@ export function progressLine(p, now = Date.now()) {
     const left = Math.round((Date.parse(p.waitDeadline ?? "") - now) / 60_000);
     const who = Array.isArray(p.heldAgents) && p.heldAgents.length ? `: ${p.heldAgents.slice(0, 6).join(", ")}` : "";
     const dl = Number.isFinite(left) ? `, wait deadline ${p.waitDeadline} (${left >= 0 ? `in ${left} min` : `${-left} min ago`}; then held work defers, running turns are cut)` : "";
-    return `${head} for runner idle (${p.running ?? "?"} running, ${p.held ?? "?"} held${who})${dl}; updated ${p.at ?? "?"}`;
+    return `${head} for runner idle (${p.running ?? "?"} running, ${p.held ?? "?"} held${who}${p.suite ? `, waiting for ${suiteDescription(p.suite)}` : ""})${dl}; updated ${p.at ?? "?"}`;
   }
   if (p.phase === "finished") return `${head}${p.ok === false ? " (not ok)" : ""}${p.resultFile ? `, result ${path.basename(p.resultFile)}` : ""}; updated ${p.at ?? "?"}`;
   return `${head}; updated ${p.at ?? "?"}`;
@@ -649,7 +664,7 @@ const heldLine = (list) => (list ?? []).map((h) => (h.work?.length ? `${h.agentI
 export function requestAskText(req, lead, held, now = Date.now()) {
   // idea-371 L2: minutes LEFT at ask time (a lead asked later in the drain window is not told the full initial duration).
   const left = Math.max(0, Math.round((Date.parse(req.deadline) - now) / 60000));
-  return `Restart request ${req.id} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}) from ${req.requestedBy}${req.team ? ` (Squad ${req.team}${req.scope === "team" ? " only" : ", all Squads are asked: the restart is machine-wide"})` : ""}: the server restarts the runtime once every live lead has drained, or at ${req.deadline} (~${left} min) regardless. ` +
+  return `Restart request ${req.id} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}) from ${req.requestedBy}${req.team ? ` (Squad ${req.team}${req.scope === "team" ? " only" : ", all Squads are asked: the restart is machine-wide"})` : ""}: the server restarts the runtime once every live lead has drained, or at ${req.deadline} (~${left} min) unless a full suite is still running. ` +
     `Please drain: let running suites finish or stop what is not needed (vs stop <agent> --background, idle agents only), hold new background suites (the runner already refuses new background shells until the restart is done), then run: vs log restart-feedback '${DRAINED_TEXT} ${req.tip}'. ` +
     (held?.length ? `The runner holds background work in your lane right now: ${heldLine(held)}; it must finish or be stopped before your drain counts. ` : "") +
     `You get '${DONE_TEXT}' after the restart; lift the hold then. Progress: vs restart status.`;
@@ -675,7 +690,7 @@ export function pendingLeads(req) {
  * read while firing BEFORE the results; idea-653: a dead script pid with no result aborts). Returns the side effects for the driver, which persists `req` BEFORE running any of them:
  * { kind: "ask", leadId, text } | { kind: "log", text } | { kind: "fire" } | { kind: "send", leadId, text }.
  */
-export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false } = {}) {
+export function stepRequest(req, { now = Date.now(), leads = null, drained = null, held = undefined, suite = null, results = [], asleep = null, verdicts = null, progress = null, stamp = null, workRecords = [], requesterWatched = false } = {}) {
   const actions = [];
   const at = iso(now);
   req.asked ??= {};
@@ -703,6 +718,23 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
   // idea-402: verdicts count only with this tick's held list and lead list (fail safe: stale or missing data auto-drains nobody).
   const v = leads && held ? (verdicts ?? null) : null;
 
+  // A foreground holder need not appear in runner health or belong to an asked
+  // lane. Keep collecting lead drains, but gate both paths to fire independently.
+  if (["requested", "draining", "ready"].includes(req.state)) {
+    if (suite) {
+      if (req.suite?.pid !== suite.pid || req.suite?.startedAt !== suite.startedAt) {
+        const text = `waiting for ${suiteDescription(suite)}`;
+        event(req, at, text);
+        actions.push({ kind: "log", text: `restart-request ${req.id} ${text}` });
+      }
+      req.suite = suite;
+      if (now >= Date.parse(req.deadline)) {
+        abort(req, at, `deadline passed with ${suiteDescription(suite)} still running, nothing fired`);
+        return close();
+      }
+      if (req.state === "ready") return actions;
+    } else delete req.suite;
+  }
   if (req.state === "requested" || req.state === "draining") {
     if (leads) {
       const auto = [];
@@ -775,6 +807,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       req.drained[id] = ts;
       event(req, at, `${leadName({ leadId: id, ...req.asked[id] })} drained`);
     }
+    if (suite) return actions;
     const past = now >= Date.parse(req.deadline);
     if (req.state === "requested") {
       if (!past) return actions;
@@ -1045,6 +1078,7 @@ export function formatRequestStatus(req, now = Date.now(), { progress = null } =
   if (req.next) lines.push(`  next: ${req.next.id} (${req.next.state}, tip ${req.next.tip}, needs ${req.next.needs || "none"})`);
   if (req.promotedAt) lines.push(`  promoted from the ${req.windowAt} window at ${req.promotedAt}`);
   else if (req.windowAt && !queued) lines.push(`  window ${req.windowAt}; drain started ${req.requestedAt ?? "?"}`);
+  if (req.suite && !TERMINAL.has(req.state)) lines.push(`  waiting for ${suiteDescription(req.suite)}`);
   const asked = Object.entries(req.asked ?? {});
   const settled = asked.filter(([id]) => req.drained?.[id] || req.gone?.[id]).length;
   if (asked.length) lines.push(`  leads: ${settled}/${asked.length} drained or gone`);
@@ -1432,7 +1466,8 @@ export function createRestartRequestLoop({
       if (!doc.current || doc.current.id !== cur.id) return { req: doc.current, actions: [] };
       const req = doc.current;
       const ms = now();
-      const actions = stepRequest(req, { workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched });
+      const suite = open && due ? liveFullSuite({ env, now: ms }) : null;
+      const actions = stepRequest(req, { suite, workRecords, now: ms, leads, drained, held, results, asleep, verdicts, progress, stamp, requesterWatched });
       // Commit both sides of the handoff under the same lock. A crash leaves either the firing
       // parent with its successor or the new drain, never a done parent with stranded work.
       if (req.state === "done" && req.next) {
