@@ -1,5 +1,5 @@
 // idea-2746. Rebuild from immutable Review spawns, including swept worktrees.
-// No cached approvals: a newly reported bug or a recovered archive can revoke one.
+// Short-lived export snapshot only. Each rebuild replays bugs and recovered history.
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, openSync, readFileSync, readdirSync, readSync } from "node:fs";
@@ -8,7 +8,7 @@ import { Worker, parentPort, workerData } from "node:worker_threads";
 import { resolveProjectPath } from "./brief-path.mjs";
 import { classifyRisk, STAKES_VALUES } from "./risk-classifier.mjs";
 import { branchWriterRuns, familyModelKeyOf, reviewBranchesOf, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS } from "./review-writer.mjs";
-import { entryVerdict, isReviewerAgent, reviewVerdict } from "./verdict.mjs";
+import { entryVerdict, isDocsTarget, isReviewerAgent, parseVerdictLine, reviewVerdict } from "./verdict.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 
 const threshold = 10;
@@ -25,19 +25,31 @@ function iso(value) {
 const byTime = (a, b) => (a.at ?? "").localeCompare(b.at ?? "") || a.id.localeCompare(b.id);
 const inflight = new Map();
 
-// Scan off the request loop. Null asOf distinguishes unavailable history from
-// a completed scan with zero qualifiers. Never return partial groups on I/O loss.
-export async function readEarnedTrust(home) {
+// Bound cache memory to one completed home. Never cache unavailable scans.
+let recent;
+export async function readEarnedTrust(home, { fresh = false } = {}) {
   if (!home || isForbiddenRealHome(home)) return snapshot();
   home = resolve(home);
   if (!inflight.has(home)) {
+    if (!fresh && recent?.home === home && recent.until > Date.now()) return recent.value;
     const scan = new Promise(resolveScan => {
       const worker = new Worker(new URL(import.meta.url), { workerData: { earnedTrustHome: home }, execArgv: [] });
+      const timer = setTimeout(() => {
+        resolveScan(snapshot());
+        void worker.terminate();
+      }, 120_000);
       worker.once("message", resolveScan);
       worker.once("error", () => resolveScan(snapshot()));
-      worker.once("exit", () => resolveScan(snapshot()));
+      worker.once("exit", () => {
+        clearTimeout(timer);
+        resolveScan(snapshot());
+      });
     });
-    inflight.set(home, scan.finally(() => inflight.delete(home)));
+    inflight.set(home, scan.then(value => {
+      if (value.asOf) recent = { home, value, until: Date.now() + 60_000 };
+      else if (recent?.home === home) recent = undefined;
+      return value;
+    }).finally(() => inflight.delete(home)));
   }
   return inflight.get(home);
 }
@@ -49,9 +61,23 @@ function optional(read, fallback) {
   }
 }
 const json = (file, fallback) => optional(() => JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, "")), fallback);
-function* lines(file, filter = "") {
+// Appends can race a scan. Report location without logging prompt contents
+// or adding fields to v1. Damaged evidence for a known run cannot earn credit.
+function parseEvent(line, file, number, reasons) {
+  try {
+    const event = JSON.parse(line);
+    if (event && typeof event === "object" && !Array.isArray(event)) return event;
+  } catch {}
+  console.warn(`earned-trust: malformed-jsonl ${basename(file)}:${number}`);
+  reasons?.push("malformed-jsonl");
+}
+function* lines(file, reasons) {
+  let number = 0;
   for (const line of readFileSync(file, "utf8").split("\n")) {
-    if (line.trim() && line.includes(filter)) yield JSON.parse(line);
+    number++;
+    if (!line.trim()) continue;
+    const event = parseEvent(line, file, number, reasons);
+    if (event) yield event;
   }
 }
 
@@ -67,8 +93,12 @@ function created(file, buffer) {
       if (newline >= 0) { end += newline; break; }
       end += n;
     }
-    const event = JSON.parse(buffer.toString("utf8", 0, end));
-    if (event.type !== "created") throw new Error("Missing runner creation event");
+    const event = parseEvent(buffer.toString("utf8", 0, end), file, 1);
+    if (!event) return;
+    if (event.type !== "created") {
+      console.warn(`earned-trust: missing creation event ${basename(file)}`);
+      return;
+    }
     return event;
   } finally { closeSync(fd); }
 }
@@ -81,24 +111,35 @@ function collectUnits(home) {
     const names = sub === "agents" ? readdirSync(dir) : optional(() => readdirSync(dir), []);
     for (const name of names.sort()) {
       if (!/^rn-[\w-]+\.jsonl$/.test(name) || seen.has(name)) continue;
-      seen.add(name);
       const file = join(dir, name);
-      const { meta = {}, provider, model, cwd, ts } = created(file, buffer);
+      const event = created(file, buffer);
+      if (!event) continue;
+      seen.add(name);
+      const { meta = {}, provider, model, cwd, ts } = event;
       const { labels = {} } = meta;
       if (labels["vs.shadow-trial"] || labels["vs.shadow"] || labels.shadow || labels.digestFor) continue;
       const agent = { ...meta, labels, provider, model: meta.model ?? model, cwd, id: name.slice(0, -6), file, at: iso(ts) };
       const team = meta.team || labels.team, lane = meta.lane || labels.lane;
       const review = isReviewerAgent(agent);
       const stamped = labels["vs.review-branch"];
+      // UX and other non-code profiles can have a Tier A stamp too.
+      if (stamped && !review) continue;
       const branches = reviewBranchesOf(labels, cwd);
       const branch = stamped || branches[0];
-      if (!branch || (!review && !stamped && !branchWriterRuns(branch, [agent]).length)) continue;
-      const id = key("unit", team, lane, branch.toLowerCase());
-      if (!units.has(id)) units.set(id, { id, team, lane, branch, reviews: [], writers: [] });
+      if (!branch || (!review && !branchWriterRuns(branch, [agent]).length)) continue;
+      // Resolve explicit plan/docs targets before recording any scope or
+      // lane conflicts. An absent or unclear verdict still counts as an attempt.
+      if (review) {
+        agent.notes = [];
+        agent.reply = firstReply(agent, agent.notes);
+        if (agent.reply?.kind === "non-code") continue;
+      }
+      const id = key("unit", team, branch.toLowerCase());
+      if (!units.has(id)) units.set(id, { id, team, branch, reviews: [], writers: [] });
       const unit = units.get(id);
-      if (branches.some(b => b !== branch.toLowerCase()) || (meta.team && labels.team && meta.team !== labels.team) ||
+      if (!lane || branches.some(b => b !== branch.toLowerCase()) || (meta.team && labels.team && meta.team !== labels.team) ||
           (meta.lane && labels.lane && meta.lane !== labels.lane)) unit.conflict = true;
-      (review || stamped ? unit.reviews : unit.writers).push(agent);
+      (review ? unit.reviews : unit.writers).push(agent);
     }
   }
   return [...units.values()];
@@ -111,7 +152,7 @@ function attestations(home) {
     if (!team.isDirectory()) continue;
     const file = join(dir, team.name, "log.jsonl");
     optional(() => {
-      for (const event of lines(file, '"verdict"')) {
+      for (const event of lines(file)) {
         const att = entryVerdict(event);
         if (!att) continue;
         if (!result.has(att.reviewer)) result.set(att.reviewer, []);
@@ -124,16 +165,26 @@ function attestations(home) {
 
 // A later turn of the same agent is also a retry. Reassemble streamed output
 // up to its first completion, ignoring tool results, prompts and digest prose.
-function firstReply(agent) {
+function firstReply(agent, reasons) {
   let text = "";
-  for (const e of lines(agent.file)) {
+  for (const e of lines(agent.file, reasons)) {
     if (e.type === "meta" && e.patch?.model !== undefined && e.patch.model !== agent.model) return null;
     if (e.type === "output") text += e.text ?? "";
     if (e.type === "tool" && e.phase === "call") text = "";
     if (e.type === "error" || e.type === "exit") break;
     if (e.type === "turn_done") {
       if (e.stopReason && !["end_turn", "success", "stop"].includes(e.stopReason)) break;
-      return reviewVerdict(text);
+      // Deduplicate exact verdict lines only in Usage. Distinct PASS lines
+      // stay ambiguous and the shared parser still gives FAIL precedence.
+      const distinct = [...new Set(text.split(/\r?\n/).map(line => line.trimEnd()))];
+      const result = reviewVerdict(distinct.join("\n"));
+      if (!reasons.length && result?.kind !== "code") {
+        const targets = distinct.map(parseVerdictLine).filter(Boolean);
+        if (targets.length === 1 && (isDocsTarget(targets[0].hash) || result?.kind === "plan")) {
+          return { kind: "non-code" };
+        }
+      }
+      return result;
     }
   }
   return null;
@@ -142,7 +193,7 @@ function firstReply(agent) {
 function verdictOf(agent, team, attest, reasons) {
   const tip = agent.labels["vs.review-tip"];
   if (!hash(tip)) return null;
-  const source = firstReply(agent);
+  const source = agent.reply;
   const valid = v => v?.kind === "code" && tip.startsWith(v.sha) &&
     (!v.base || agent.labels["vs.review-base"]?.startsWith(v.base));
   if (!valid(source)) {
@@ -198,6 +249,27 @@ function protectedPath(p) {
   return /(?:^|[^a-z0-9])(?:auth\w*|remote\w*|owner\w*|ssh|meshnet|permissions?|access-control)(?:$|[^a-z0-9])/.test(words);
 }
 
+// Stable ownership is the top-level component, with one feature level
+// inside src/. Companion tests and docs follow the changed source. Mirrored
+// paths (test/server/..., docs/src/cards/...) retain explicit ownership even
+// without source. Standalone unowned tests/docs stay in their own area.
+// Risk classification always sees every path, regardless of this grouping.
+function areasOf(paths) {
+  const owners = [], companions = [];
+  for (const path of paths) {
+    const parts = posix.dirname(path).split("/");
+    if (["test", "tests", "docs", "__tests__"].includes(parts[0])) {
+      const companion = parts.shift();
+      if (!["src", "server", "runner", "cli"].includes(parts[0])) {
+        companions.push(companion);
+        continue;
+      }
+    }
+    owners.push(parts.slice(0, parts[0] === "src" ? 2 : 1).join("/"));
+  }
+  return unique(owners.length ? owners : companions);
+}
+
 function collectStakes(labels, levels, reasons) {
   const route = labels["vs.route"]?.match(/(?:^|\s)stakes=(\S+)/)?.[1];
   if (!labels.stakes && !route) reasons.push("unknown-stakes");
@@ -211,8 +283,14 @@ function collectStakes(labels, levels, reasons) {
   }
   // A previously recorded risk floor cannot be downgraded by a rule change.
   if (labels["vs.risk"]) {
-    const matches = JSON.parse(labels["vs.risk"]);
-    for (const { floor } of matches) {
+    let matches;
+    try { matches = JSON.parse(labels["vs.risk"]); } catch {}
+    if (!Array.isArray(matches)) {
+      reasons.push("malformed-risk");
+      return;
+    }
+    for (const match of matches) {
+      const floor = match?.floor;
       if (STAKES_VALUES.includes(floor)) levels.add(floor);
       else reasons.push("unknown-stakes");
     }
@@ -220,19 +298,18 @@ function collectStakes(labels, levels, reasons) {
 }
 
 function evidence(unit, repository, attest) {
-  const { team, lane, branch, reviews, writers } = unit;
+  const { team, branch, reviews, writers } = unit;
+  const reasons = reviews.flatMap(agent => agent.notes);
   const first = reviews.sort(byTime)[0], writer = writers.sort(byTime)[0];
   const labels = first?.labels ?? {};
   const { root, repo } = repository(unit);
-  const reasons = [];
-  if (!team || !lane || unit.conflict || !root) reasons.push("unknown-scope");
+  if (!team || unit.conflict || !root) reasons.push("unknown-scope");
   if (!first) reasons.push("unreviewed");
   if (!first?.at || (reviews.length > 1 && first.at === reviews[1].at)) reasons.push("unknown-first-attempt");
   if (!labels["vs.review-branch"] || !hash(labels["vs.review-tip"]) || !hash(labels["vs.review-base"]) ||
       !/^[a-z0-9-]+(?:\+[a-z0-9-]+)*$/.test(labels["vs.review-writers"] ?? ""))
     reasons.push("missing-review-stamp");
   if (REVIEW_RANGE_LABEL_KEYS.some(k => labels[k])) reasons.push("partial-review");
-  if (first && !isReviewerAgent(first)) reasons.push("unknown-reviewer");
 
   const paths = [];
   const stakesSeen = new Set();
@@ -256,7 +333,7 @@ function evidence(unit, repository, attest) {
   }
   const stakes = STAKES_VALUES.find(level => stakesSeen.has(level)) ?? null;
   if (stakes !== "normal") reasons.push("non-normal-stakes");
-  const areas = unique(paths.map(p => posix.dirname(p)));
+  const areas = areasOf(paths);
   const area = only(areas);
   if (!area) reasons.push(areas.length ? "multiple-areas" : "unknown-area");
 
@@ -267,7 +344,7 @@ function evidence(unit, repository, attest) {
   const models = writers.flatMap(a => {
     const runs = [a];
     if (labels["vs.review-tip"]) {
-      for (const e of lines(a.file, '"meta"')) {
+      for (const e of lines(a.file, reasons)) {
         if (e.type === "meta" && e.patch?.model !== undefined) runs.push({ ...a, model: e.patch.model });
       }
     }
@@ -364,23 +441,22 @@ function replay(rows) {
       blockedReasons: stakes === "normal" ? [] : ["non-normal-stakes"],
     });
   }
-  const events = [], seenTimes = new Set();
+  const events = [], seenTimes = new Map();
   for (const row of rows) {
     const { record: r, areas, writerLines, at, bugs } = row;
     const affected = [...groups.values()].filter(g => plausible(g, row));
     for (const group of affected) {
-      const timeKey = group.groupId + at;
-      const ambiguous = areas.length > 1 || writerLines.length > 1 || r.writerFamilies.length > 1 ||
-        (!r.groupId && affected.length > 1) || bugs.some(b => b.ambiguous) || seenTimes.has(timeKey);
-      seenTimes.add(timeKey);
-      if (ambiguous || !at) {
-        group.eligible = false;
-        group.blockedReasons = unique([...group.blockedReasons, "ambiguous-history"]);
-      }
       if (group.groupId !== r.groupId && r.clean) continue;
+      const timeKey = group.groupId + at;
+      const simultaneous = seenTimes.get(timeKey);
+      if (simultaneous) simultaneous.ambiguous = true;
+      const ambiguous = !at || !!simultaneous || areas.length > 1 || writerLines.length > 1 ||
+        r.writerFamilies.length > 1 || (!r.groupId && affected.length > 1) || bugs.some(b => b.ambiguous);
       const reason = r.excludedReasons.find(s => s.includes("high")) ?? (r.high ? "high" :
         r.bugIds.length ? "linked-bug" : r.excludedReasons[0] ?? "failed-first-review");
-      events.push({ group, at, record: r, reason });
+      const event = { group, at, record: r, reason, ambiguous };
+      seenTimes.set(timeKey, event);
+      events.push(event);
       // Apply delayed reports at discovery too. Ten clean units between the
       // originating change and a late report cannot preserve qualification.
       for (const bug of bugs) events.push({ group, at: bug.at, reason: "linked-bug" });
@@ -389,13 +465,18 @@ function replay(rows) {
   }
   const last = "9999-12-31T23:59:59.999Z";
   events.sort((a, b) => (a.at ?? last).localeCompare(b.at ?? last) || Number(!a.record) - Number(!b.record));
-  for (const { group: g, at, record, reason } of events) {
-    if (!g.eligible) continue;
-    if (!record?.clean) {
+  // An ambiguous unit resets every plausible streak. Only a strictly
+  // later, unambiguous original in that exact group can lift the freeze.
+  // Ties freeze both originals, and undated events sort last.
+  for (const { group: g, at, record, reason, ambiguous } of events) {
+    if (g.stakes !== "normal") continue;
+    if (ambiguous || !at) g.eligible = false;
+    else if (record?.groupId === g.groupId) g.eligible = true;
+    if (!g.eligible || !record?.clean) {
       g.streak = 0;
       g.qualified = false;
       g.triggerUnitId = g.qualifiedAt = null;
-      g.blockedReasons = [reason];
+      g.blockedReasons = [g.eligible ? reason : "ambiguous-history"];
     } else {
       g.blockedReasons = [];
       if (++g.streak === threshold) {

@@ -1177,7 +1177,7 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
     const fw = await mk(false).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "fw" }, labels: { job: "k", "vs.spawn-configured": "1" }, caller: worker });
     assert.equal(s.runner.status(fw.id).meta.labels["vs.spawn-configured"], undefined);
     assert.equal(s.runner.status(fw.id).meta.labels["vs.parent"], s.ids.worker);
-    const riskKeys = ["vs.review-base", "vs.review-tip", "vs.review-branch", "vs.review-writers", "vs.risk"];
+    const riskKeys = ["vs.review-base", "vs.review-tip", "vs.review-branch", "vs.review-writers", "vs.risk", "vs.review-evidence"];
     const riskLabels = Object.fromEntries(riskKeys.map(k => [k, "forged"]));
     const bogus = await mk(passThrough).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "bad-risk" }, labels: { ...forged, ...riskLabels } });
     for (const key of riskKeys) {
@@ -1186,6 +1186,15 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
     }
     for (const key of [...riskKeys, "stakes", "vs.min-stakes"]) {
       assert.deepEqual(protectedMetaIn({ labels: { [key]: "normal" } }), ["labels." + key]);
+    }
+    const evidence = { "vs.review-base": "a".repeat(40), "vs.review-tip": "b".repeat(40),
+      "vs.review-branch": "unit-1", "vs.review-writers": "codex", "vs.risk": "[]", "vs.review-evidence": "usage" };
+    const normalHook = { before: async (_n, { request }) => ({ ...request,
+      labels: { ...request.labels, stakes: "normal", ...evidence } }) };
+    const normal = await mk(normalHook).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "Review" } });
+    for (const key of riskKeys) {
+      assert.equal(s.runner.status(normal.id).meta.labels[key], evidence[key], "runner retains " + key);
+      assert.equal(normal.labels[key], undefined, "verdict callers do not receive " + key);
     }
     // idea-1798: vs.claude-cross (the hook's claude-cross grant) is hook-only too: a caller's copy never reaches the hook or
     // the agent; the hook's own stamp is kept.

@@ -164,7 +164,7 @@ export const PROTECTED_META_KEYS = ['model', 'role', 'lane', 'team', 'squad', 'o
 // idea-1798: vs.claude-cross (review-writer.mjs CLAUDE_CROSS_LABEL) likewise: the hook's record that a Claude reviewer was
 // allowed on Claude-written work; agent.created queues the Gemini spot-check from it.
 // W3: vs verdict trusts only a spawn hook's immutable full-promise record.
-const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-branch', 'vs.review-writers', 'vs.risk'];
+export const REVIEW_STAMPS = ['vs.review-base', 'vs.review-tip', 'vs.review-branch', 'vs.review-writers', 'vs.risk', 'vs.review-evidence'];
 // Branch matching and lineage fallback in review-writer.mjs trust these spawn labels.
 export const PROTECTED_LABEL_KEYS = [...REVIEW_STAMPS, 'stakes', 'vs.min-stakes', 'unit', 'branch', 'provider', 'model', 'vs.model', 'vs.writer-family', 'vs.writer-source', 'role', 'lane', 'team', 'squad', 'ord', 'profile', 'lead', 'digestFor', 'digestTurn', 'orphan', 'topic', 'vs.parent', 'paseo.parent-agent-id', 'vs.auto-archived', 'schedule', 'scheduleName', 'vs.route', 'vs.spawn-configured', 'vs.claude-cross', 'vs.dispatch-lease'];
 /**

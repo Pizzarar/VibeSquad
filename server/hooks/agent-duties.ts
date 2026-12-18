@@ -4223,6 +4223,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           changed = true;
         }
 
+        // Record the inspected normal range after routing. Keep delta labels
+        // so Usage can exclude partial reviews. No promise or waiver duties.
+        const normalEvidence = risk?.stakes === "normal" && risk.tip && reviewWriter &&
+          isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
+        if (normalEvidence && risk && reviewWriter) {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families), "vs.review-evidence": "usage" };
+          if (config.labels) next.labels = nextReqLabels;
+          changed = true;
+        }
         if (risk?.elevated && risk.tip && reviewWriter) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families) };
           for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
@@ -4241,7 +4250,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return changed
           ? {
               ...request,
-              ...(nextReqLabels && ((request as any).labels || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
+              ...(nextReqLabels && ((request as any).labels || normalEvidence || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
               config: next,
               ...(envChanged ? { env: nextEnv } : {}),
             }

@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { loadProfiles, profileMcpExtras } from "../profiles.mjs";
 import { roleMcpExtras } from "../spawn-route.mjs";
 import { RunnerClient, RunnerHttpError, agentCallerFromEnv, readDiscovery, runnerHome } from "./runner-client.mjs";
-import { HOOK_ONLY_SPAWN_LABELS, protectedMetaIn } from "../../runner/runner.mjs";
+import { HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, protectedMetaIn } from "../../runner/runner.mjs";
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { MODEL_UNAVAILABLE_RE, REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
@@ -164,6 +164,12 @@ export function toAgent(rec) {
   const defaultMode = providerConfig?.nativePermissionConfig ? providerConfig.roleMode ?? null : null;
   const labels = { ...(meta.labels ?? {}) };
   for (const k of FIRST_CLASS) if (meta[k] !== undefined && meta[k] !== null && meta[k] !== "") labels[k] = String(meta[k]);
+  // Normal review evidence belongs to the immutable runner log only. Project
+  // the same agent as before for verdict checks and server attestation, which
+  // interpret a visible tip/base as a binding Tier A assignment.
+  if (labels["vs.review-evidence"] === "usage" && labels.stakes === "normal") {
+    for (const key of REVIEW_STAMPS) delete labels[key];
+  }
   labels.backend = "runner";
   return {
     id: rec.id,

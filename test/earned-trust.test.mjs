@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readEarnedTrust } from "../server/earned-trust.mjs";
@@ -67,7 +67,7 @@ function fixture(t) {
   const review = (n, opts) => spawn(n, "Review", { provider: "claude", model: "claude-opus-5-5", ...opts });
   const unit = (n, opts, writer) => { write(n, writer); return review(n, opts); };
   const series = (count, offset = 0) => { for (let n = 1; n <= count; n++) unit(offset + n); };
-  return { home, agents, normal, change, reverted, write, review, unit, series, read: () => readEarnedTrust(home) };
+  return { home, agents, normal, change, reverted, spawn, write, review, unit, series, read: () => readEarnedTrust(home, { fresh: true }) };
 }
 
 test("v1 replay, live/archive dedupe, 9→10→11 and Usage JSON share the original trigger", async t => {
@@ -115,7 +115,7 @@ test("first archived failure, changed tip, same-agent retries and shadows never 
   assert.equal(s.groups[0].streak, 0);
 });
 
-test("unavailable, corrupt and empty history are distinguishable, no trial", async t => {
+test("unavailable and empty history differ, malformed lines do not blank the scan", async t => {
   const f = fixture(t);
   const empty = await f.read();
   assert.ok(Date.parse(empty.asOf));
@@ -124,7 +124,21 @@ test("unavailable, corrupt and empty history are distinguishable, no trial", asy
   assert.deepEqual(absent, { version: 1, asOf: null, threshold: 10, records: [], groups: [] });
   f.series(10);
   writeFileSync(join(f.agents, "rn-corrupt.jsonl"), "{");
+  writeFileSync(join(f.home, "teams", "squad", "log.jsonl"), '{"verdict":');
+  const id = f.unit(11);
+  const path = join(f.agents, id + ".jsonl");
+  writeFileSync(path, readFileSync(path, "utf8").replace("\n", "\n{broken\n"));
+  f.unit(12, { labels: { "vs.risk": "{" } });
+  const result = await f.read();
+  assert.ok(result.asOf);
+  assert.equal(result.records.length, 12);
+  assert.equal(result.records.filter(r => r.clean).length, 10);
+  assert.ok(result.records[10].excludedReasons.includes("malformed-jsonl"));
+  assert.ok(result.records[11].excludedReasons.includes("malformed-risk"));
+  assert.equal(result.groups[0].streak, 0);
+  mkdirSync(join(f.agents, "rn-unreadable.jsonl"));
   assert.deepEqual(await f.read(), absent);
+  assert.deepEqual(await readEarnedTrust(f.home), absent);
 });
 
 test("missing earlier stamps, ambiguous attempts, stale verdicts and abandoned writers break streaks", async t => {
@@ -183,12 +197,20 @@ test("mixed model lines and multiple areas freeze every plausible group", async 
   f.write(13, mini);
   f.unit(13);
   f.unit(14, { range: f.change("src/cards/new.ts", "src/modal/menu.ts") });
-  f.series(10, 14);
   const s = await f.read();
   assert.equal(s.groups.length, 3);
   assert.ok(s.groups.every(g => !g.eligible && !g.qualified && g.blockedReasons.includes("ambiguous-history")));
   assert.equal(s.records[12].writerLine, null);
   assert.equal(s.records[13].area, null);
+  f.series(9, 14);
+  const next = await f.read();
+  const rebuilt = next.groups.find(g => g.groupId === s.records[0].groupId);
+  assert.equal(rebuilt.streak, 9);
+  assert.equal(rebuilt.qualified, false);
+  assert.equal(next.groups.filter(g => !g.eligible).length, 2);
+  f.unit(24);
+  const after = await f.read();
+  assert.equal(after.groups.find(g => g.groupId === rebuilt.groupId).triggerUnitId, after.records.at(-1).unitId);
 });
 
 test("independence, missing writer evidence, high findings and contradictory attestation", async t => {
@@ -282,4 +304,74 @@ test("late causal bug link resets at discovery, ordinary follow-up does not, reb
   f.series(10, 13);
   const after = await f.read();
   assert.equal(after.groups[0].triggerUnitId, after.records.at(-1).unitId);
+});
+
+
+test("a timed-out scan returns unavailable and the next export retries", async t => {
+  const f = fixture(t);
+  f.unit(1);
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pending = f.read();
+  t.mock.timers.tick(120_000);
+  assert.equal((await pending).asOf, null);
+  t.mock.timers.reset();
+  assert.equal((await readEarnedTrust(f.home)).records.length, 1);
+});
+
+test("concurrent exports share the scan, cache one snapshot, and refresh on expiry", async t => {
+  const f = fixture(t);
+  f.unit(1);
+  const [first, second] = await Promise.all([readEarnedTrust(f.home), readEarnedTrust(f.home)]);
+  assert.equal(first.asOf, second.asOf);
+  f.unit(2);
+  assert.equal((await readEarnedTrust(f.home)).records.length, 1);
+  const later = Date.now() + 61_000;
+  t.mock.method(Date, "now", () => later);
+  assert.equal((await readEarnedTrust(f.home)).records.length, 2);
+});
+
+test("identical repeated PASS counts once, distinct verdicts fail closed", async t => {
+  const f = fixture(t);
+  const pass = "PASS 0/0/1 " + f.normal.tip.slice(0, 8);
+  f.unit(1, { reply: pass + "\nReviewed.\n" + pass });
+  f.unit(2, { reply: pass + "\nPASS 0/1/0 " + f.normal.tip });
+  f.unit(3, { reply: pass + "\nFAIL 1/0/0 " + f.normal.tip + "\n" + pass });
+  const s = await f.read();
+  assert.deepEqual(s.records.map(r => r.verdict), ["PASS", null, "FAIL"]);
+  assert.deepEqual(s.records.map(r => r.clean), [true, false, false]);
+  assert.equal(s.groups[0].streak, 0);
+});
+
+test("one branch across lanes, UX and plan reviews cannot take the first code attempt", async t => {
+  const f = fixture(t);
+  f.write(1, { lane: "desk" });
+  f.write(1, { lane: "other" });
+  f.spawn(1, "UX Review", { ts: at(0), labels: { "vs.review-branch": "unit-1", stakes: "tierA-invariant" } });
+  f.review(1, { ts: at(1), labels: { unit: "plan-task" }, reply: "PASS 0/0/0 plan:" + "b".repeat(64) });
+  f.review(1, { ts: at(2), reply: "PASS 0/0/0 docs:docs/example.md" });
+  const id = f.review(1, { lane: "bug", ts: at(3) });
+  const before = await f.read();
+  assert.equal(before.records.length, 1);
+  assert.equal(before.records[0].reviewerId, id);
+  assert.ok(before.records[0].clean);
+  f.review(1, { lane: "perfection", ts: at(4), reply: "FAIL 1/0/0 " + f.normal.tip });
+  const after = await f.read();
+  assert.equal(after.records.length, 1);
+  assert.equal(after.records[0].unitId, before.records[0].unitId);
+  assert.equal(after.records[0].reviewerId, id);
+  assert.equal(after.records[0].clean, false);
+});
+
+test("source, tests and docs keep one area without weakening scope floors", async t => {
+  const f = fixture(t);
+  f.unit(1, { range: f.change("server/hooks/list.ts", "test/list.test.mjs", "docs/list.md") });
+  f.unit(2, { range: f.change("server/list.ts") });
+  f.unit(3, { range: f.change("test/server/list.test.mjs") });
+  f.unit(4, { range: f.change("server/list.ts", "test/src/cards/list.test.ts") });
+  f.unit(5, { range: f.change("src/cards/details/list.ts", "docs/list.md", "test/owner-only.test.mjs") });
+  const { records } = await f.read();
+  assert.deepEqual(records.map(r => r.area), ["server", "server", "server", null, "src/cards"]);
+  assert.ok(records.slice(0, 3).every(r => r.clean && r.groupId === records[0].groupId));
+  assert.ok(records[3].excludedReasons.includes("multiple-areas"));
+  assert.equal(records[4].stakes, "tierA-security");
 });
