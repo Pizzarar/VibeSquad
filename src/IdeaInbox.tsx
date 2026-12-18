@@ -582,7 +582,7 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
             {card.scope}
           </span>
           {cardTypeLabel(card.cardType) && (
-            <span className={`inbox-scope-badge inbox-type-badge type-${card.cardType}`} data-testid="inbox-type-badge">
+            <span className="inbox-scope-badge boring-decision-type-badge" data-testid="inbox-type-badge">
               {cardTypeLabel(card.cardType)}
             </span>
           )}
