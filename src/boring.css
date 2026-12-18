@@ -3131,7 +3131,8 @@ html[data-vibe="boring"] .boring-waiver-fields label {
 
 html[data-vibe="boring"] .boring-waiver-fields label:last-child { grid-column: 1 / -1; }
 
-html[data-vibe="boring"] .boring-waiver-fields :is(input, select) {
+html[data-vibe="boring"] .boring-waiver-fields input,
+html[data-vibe="boring"] .boring-waiver-fields select {
   box-sizing: border-box;
   min-width: 0;
   width: 100%;
