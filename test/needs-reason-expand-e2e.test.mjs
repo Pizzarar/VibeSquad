@@ -41,35 +41,59 @@ for (const theme of ["dark", "light"]) for (const [w, h, dpr] of [[3200, 1800, 1
       try {
         await step(label, async () => {
           await page.waitForSelector(".boring-needs-rows .boring-needs-item", { timeout: 20000 });
-          const items = page.locator(".boring-needs-rows .boring-needs-item");
-          // Swap the first row's text to a long reason (same DOM node, React keeps it); the observer re-measures.
-          await items.first().locator(".boring-needs-reason").evaluate((el, txt) => { el.textContent = txt; }, LONG);
-          const first = items.first();
-          const toggle = first.getByTestId("boring-needs-reason-toggle");
+          const patch = (p) => page.evaluate((p) => window.__vsDemoPatchAgent("demo-aud", p), p);
+          const perm = (command) => ({ pendingPermissions: [{ id: "p1", name: "Bash", title: "Bash", input: { command } }] });
+          const row = page.locator(".boring-needs-rows .boring-needs-item", { has: page.getByTestId("boring-needs-open-demo-aud") });
+          const toggle = row.getByTestId("boring-needs-reason-toggle");
+          const bounds = (sel) => row.evaluate((li, sel) => [...li.querySelectorAll(sel)].map((b) => { const r = b.getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }), sel);
+          const controls = async () => ({ allow: await bounds("[data-testid=boring-needs-allow]"), deny: await bounds("[data-testid=boring-needs-deny]"), open: await bounds(".boring-needs-open") });
+          // Reason changes go through the real store -> React render path (not a DOM edit).
+          await patch(perm(LONG));
           await toggle.waitFor({ timeout: 5000 });
-          const pre = await first.evaluate((li) => ({ h: li.getBoundingClientRect().height, btn: [...li.querySelectorAll(".boring-needs-open")].map((b) => b.getBoundingClientRect().top) }));
           assert.equal(await toggle.getAttribute("aria-expanded"), "false");
+          assert.equal((await controls()).allow.length, 1, "clipped permission row has Allow");
+          const pre = await controls();
+          const preH = await row.evaluate((li) => li.getBoundingClientRect().height);
           const cs = await toggle.evaluate((b) => ({ op: getComputedStyle(b).opacity, color: getComputedStyle(b).color }));
           assert.equal(cs.op, "1", "dim by colour, not opacity");
-          if (SHOTS) { mkdirSync(SHOTS, { recursive: true }); await first.screenshot({ path: path.join(SHOTS, `${label}-collapsed.png`) }); }
+          if (SHOTS) { mkdirSync(SHOTS, { recursive: true }); await row.screenshot({ path: path.join(SHOTS, `${label}-collapsed.png`) }); }
           await toggle.focus();
           await page.keyboard.press("Enter");
           assert.equal(await toggle.getAttribute("aria-expanded"), "true");
           assert.ok(await toggle.evaluate((b) => b === document.activeElement), "focus stays on the toggle");
-          const post = await first.evaluate((li) => { const r = li.querySelector(".boring-needs-reason"); return { h: li.getBoundingClientRect().height, clipped: r.scrollHeight - r.clientHeight > 1, btn: [...li.querySelectorAll(".boring-needs-open")].map((b) => b.getBoundingClientRect().top) }; });
+          const post = await row.evaluate((li) => { const r = li.querySelector(".boring-needs-reason"); return { h: li.getBoundingClientRect().height, clipped: r.scrollHeight - r.clientHeight > 1 }; });
           assert.equal(post.clipped, false, "full text visible when expanded");
-          assert.ok(post.h > pre.h, "row grows when expanded");
-          assert.deepEqual(post.btn, pre.btn, "line-1 controls do not shift");
-          if (SHOTS) await first.screenshot({ path: path.join(SHOTS, `${label}-expanded.png`) });
+          assert.ok(post.h > preH, "row grows when expanded");
+          assert.deepEqual(await controls(), pre, "Allow, Deny and Open keep their full bounds when the reason expands");
+          if (SHOTS) await row.screenshot({ path: path.join(SHOTS, `${label}-expanded.png`) });
+          // Keyboard order: decision buttons come before the growing reason + toggle.
+          assert.ok(await row.evaluate((li) => { const k = (id) => li.querySelector(`[data-testid=${id}]`); return !!(k("boring-needs-allow").compareDocumentPosition(k("boring-needs-reason-toggle")) & Node.DOCUMENT_POSITION_FOLLOWING); }), "Allow precedes the toggle");
           await page.keyboard.press("Space");
           assert.equal(await toggle.getAttribute("aria-expanded"), "false");
-          const back = await first.evaluate((li) => li.getBoundingClientRect().height);
-          assert.equal(back, pre.h, "collapses to the original height");
-          // A reason that fits: no toggle, height unchanged by this feature.
+          assert.deepEqual(await controls(), pre, "bounds identical after collapse");
+          assert.equal(await row.evaluate((li) => li.getBoundingClientRect().height), preH, "collapses to the original height");
+          // R3: expanded + toggle focused, then a shorter reason arrives for the same row: collapsed, toggle gone, focus on Open.
+          await page.keyboard.press("Enter");
+          assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+          await patch(perm("ls"));
+          await toggle.waitFor({ state: "detached", timeout: 5000 });
+          assert.equal(await row.locator(".boring-needs-reason.expanded").count(), 0, "new reason starts collapsed");
+          assert.ok(await row.evaluate((li) => document.activeElement === li.querySelector(".boring-needs-open")), "focus moves to the row's Open button, not body");
+          // R1: text reflows (a web font landing) without resizing the clamped box: remeasure on fonts loadingdone.
+          await patch(perm("ls -la /tmp/save_dir/slots"));
+          assert.equal(await toggle.count(), 0, "fitting reason has no toggle");
+          const box0 = await row.locator(".boring-needs-reason").evaluate((e) => [e.clientWidth, e.clientHeight]);
+          await row.locator(".boring-needs-reason").evaluate((e) => { e.style.height = `${e.clientHeight}px`; e.style.letterSpacing = "60px"; });
+                    await page.evaluate(() => document.fonts.dispatchEvent(new Event("loadingdone")));
+          await toggle.waitFor({ timeout: 5000 });
+          assert.deepEqual(await row.locator(".boring-needs-reason").evaluate((e) => [e.clientWidth, e.clientHeight]), box0, "clamped box did not change size");
+          await row.locator(".boring-needs-reason").evaluate((e) => { e.style.letterSpacing = ""; e.style.height = ""; });
+          // A reason that fits: no toggle on the other rows.
+          const items = page.locator(".boring-needs-rows .boring-needs-item");
           const n = await items.count();
           let short = 0;
-          for (let i = 1; i < n; i++) {
-            const m = await items.nth(i).evaluate((li) => { const r = li.querySelector(".boring-needs-reason"); return r ? { fits: r.scrollHeight - r.clientHeight <= 1, tog: !!li.querySelector(".boring-needs-reason-toggle") } : null; });
+          for (let i = 0; i < n; i++) {
+            const m = await items.nth(i).evaluate((li) => { const r = li.querySelector(".boring-needs-reason"); return r && !li.querySelector("[data-testid=boring-needs-open-demo-aud]") ? { fits: r.scrollHeight - r.clientHeight <= 1, tog: !!li.querySelector(".boring-needs-reason-toggle") } : null; });
             if (m?.fits) { short++; assert.equal(m.tog, false, "no toggle when the reason fits"); }
           }
           assert.ok(short > 0, "fixture has fitting rows");

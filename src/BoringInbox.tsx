@@ -31,23 +31,43 @@ const deps: AttentionDeps = {
 /** idea-2777: reason clamped to 2 lines; a compact button expands it in place, only when the text is actually clipped. */
 function NeedsReason({ text, toggle }: { text: string; toggle: boolean }) {
   const ref = useRef<HTMLSpanElement>(null);
+  const toggleRef = useRef<HTMLButtonElement>(null);
+  const pendingFocus = useRef(false);
   const [expanded, setExpanded] = useState(false);
   const [clipped, setClipped] = useState(false);
+  // A different reason on the same row (keyed by agent id) starts collapsed; remember if the toggle held focus.
+  const seenText = useRef(text);
+  useLayoutEffect(() => {
+    if (seenText.current === text) return;
+    seenText.current = text;
+    pendingFocus.current = typeof document !== "undefined" && !!toggleRef.current && document.activeElement === toggleRef.current;
+    setExpanded(false);
+  }, [text]);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el || expanded) return; // measure only while collapsed; the toggle stays while expanded
-    const measure = () => setClipped(isReasonClipped(el.scrollHeight, el.clientHeight));
+    const measure = () => {
+      const next = isReasonClipped(el.scrollHeight, el.clientHeight);
+      if (pendingFocus.current) {
+        pendingFocus.current = false;
+        if (!next) el.closest("li")?.querySelector<HTMLElement>(".boring-needs-open")?.focus(); // the focused toggle is about to go
+      }
+      setClipped(next);
+    };
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const ro = new ResizeObserver(measure);
     ro.observe(el);
-    return () => ro.disconnect();
+    // A web font landing re-flows the text without resizing the clamped box, so the observer stays silent: remeasure.
+    const fonts = typeof document !== "undefined" ? document.fonts : undefined;
+    fonts?.addEventListener?.("loadingdone", measure);
+    return () => { ro.disconnect(); fonts?.removeEventListener?.("loadingdone", measure); };
   }, [text, expanded]);
   return (
     <>
       <span ref={ref} className={`boring-needs-reason${expanded ? " expanded" : ""}`} data-testid="boring-needs-reason">{text}</span>
       {toggle && showReasonToggle(clipped, expanded) && (
-        <button type="button" className="boring-needs-reason-toggle" data-testid="boring-needs-reason-toggle" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+        <button ref={toggleRef} type="button" className="boring-needs-reason-toggle" data-testid="boring-needs-reason-toggle" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
           {expanded ? "Show less" : "Show more"}
         </button>
       )}
@@ -213,15 +233,15 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
                   </button>
                   {menu(r)}
                 </div>
-                <div className="boring-needs-why" title={`${needsYouReason(item)} · ${r.project} › ${r.lane}`}>
-                  <NeedsReason text={needsYouReason(item)} toggle={!sidebarMenu} />
-                </div>
-                  {quick && (
+                {quick && (
                     <span className="boring-needs-actions">
                       <button type="button" className="boring-needs-btn ok" disabled={dis} data-testid="boring-needs-allow" onClick={() => run(item.id, () => answerItem(item, "allow", deps))}>Allow</button>
                       <button type="button" className="boring-needs-btn bad" disabled={dis} data-testid="boring-needs-deny" onClick={() => run(item.id, () => answerItem(item, "deny", deps))}>Deny</button>
                     </span>
                   )}
+                <div className="boring-needs-why" title={`${needsYouReason(item)} · ${r.project} › ${r.lane}`}>
+                  <NeedsReason text={needsYouReason(item)} toggle={!sidebarMenu} />
+                </div>
               </li>
             );
           })}
