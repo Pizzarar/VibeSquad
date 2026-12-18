@@ -1729,3 +1729,84 @@ test("B7 r6 M2: a throwing adoption chip send is retried, never duplicated after
     env.cleanup();
   }
 });
+
+async function r7Harness(env, sendImpl) {
+  const agents = new Map(); const sends = []; const created = [];
+  const lead = { id: "lead-r7", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
+    labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
+  agents.set(lead.id, lead);
+  const coordinator = createLeadHandoffCoordinator({
+    rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
+    listAgents: async () => [...agents.values()], getAgent: async (id) => agents.get(id) ?? null,
+    setLabels: async (id, labels) => { const c = agents.get(id); if (c) c.labels = { ...c.labels, ...labels }; },
+    sendMessage: async (id, text) => { sends.push({ id, text }); return await sendImpl(sends.length); },
+    createAgent: async (p) => { const c = { id: `spawned-${created.length + 1}`, title: p.title, provider: p.config.provider, model: p.config.model, cwd: p.cwd, status: "idle", labels: { ...p.labels }, prompt: p.prompt }; created.push(c); agents.set(c.id, c); return c; },
+    deleteHeartbeat: async () => {}, appendLog: () => {},
+  });
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  mkdirSync(join(env.vsHome, "teams", "vibesquad"), { recursive: true });
+  const logPath = join(env.vsHome, "teams", "vibesquad", "log.jsonl");
+  writeFileSync(logPath, JSON.stringify({ ts: new Date().toISOString(), lane: "vibesquad", agent: "lead-r7", type: "needs-you", text: "R7-PRED-DECISION" }) + "\n");
+  return { agents, sends, created, lead, coordinator, logPath };
+}
+
+test("B7 r7: {ok:false} send result is a failure; the exact retained block is retried, never duplicated after success", async () => {
+  const env = pilotEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  try {
+    const h = await r7Harness(env, async (n) => (n === 1 ? { ok: false, error: "down" } : { ok: true }));
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 }); // adoption send reports failure
+    const toSucc = () => h.sends.filter((s) => s.id === "spawned-1");
+    assert.equal(toSucc().length, 1);
+    assert.match(toSucc()[0].text, /R7-PRED-DECISION/);
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(h.logPath, ""); // the fresh block no longer holds the decision
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 }); // rerun retries
+    assert.equal(toSucc().length, 2);
+    assert.equal(toSucc()[1].text, toSucc()[0].text, "same exact block incl. the predecessor decision");
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    assert.equal(toSucc().length, 2, "no resend after confirmed success");
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  }
+});
+
+test("B7 r7: after a failed adoption send the next chat turn carries the retained decision until accepted", async () => {
+  const env = pilotEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  try {
+    const h = await r7Harness(env, async () => { throw new Error("transport down"); });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    const { preparePilotChat } = await import("../server/lead-handoff.mjs");
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(h.logPath, "");
+    const opts = { rootDir: env.dir, baseHome: env.vsHome };
+    const succ = h.agents.get("spawned-1");
+    const p1 = preparePilotChat(succ, [], "hi", opts);
+    assert.match(p1.text, /R7-PRED-DECISION/);
+    assert.match(p1.text, /\n\nhi$/);
+    // Not accepted (no commit): carried again.
+    assert.match(preparePilotChat(succ, [], "hi2", opts).text, /R7-PRED-DECISION/);
+    p1.commit();
+    assert.doesNotMatch(preparePilotChat(succ, [], "hi3", opts).text, /R7-PRED-DECISION/);
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  }
+});
+
+test("B7 r7: both production send adapters surface failure as {ok:false} (source-level; callers ignore the result)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const http = readFileSync(new URL("../server/lead-handoff.mjs", import.meta.url), "utf8");
+  const hook = readFileSync(new URL("../server/hooks/agent-duties.ts", import.meta.url), "utf8");
+  assert.match(http, /\(e\) => \(\{ ok: false, error: String\(e\?\.message \?\? e\) \}\)/);
+  assert.match(http, /return \{ ok: false, error: "runner not connected" \}/);
+  assert.match(hook, /return \{ ok: false, error: String\(\(e as any\)\?\.message \?\? e\) \}/);
+  assert.match(hook, /return \{ ok: false, error: "paseo api unavailable" \}/);
+});

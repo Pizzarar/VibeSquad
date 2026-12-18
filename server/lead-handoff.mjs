@@ -418,6 +418,7 @@ export function hasPilotLanes({ rootDir = REPO_ROOT } = {}) {
 }
 
 const adoptedChipsSent = new Map(); // successorId -> chips block an adoption send delivered
+const pendingAdoption = new Map(); // successorId -> exact adoption block whose send failed (retried; prepended to the next chat turn)
 const chipsDelivered = new Map(); // agentId -> last chips block sent on the chat route this session
 
 /**
@@ -427,8 +428,12 @@ const chipsDelivered = new Map(); // agentId -> last chips block sent on the cha
 export function preparePilotChat(agent, agents, text, opts = {}) {
   const chips = pilotLaneChipsFor(agent, agents, opts);
   if (!chips) return { text, commit() {} };
-  const prefix = chipsDelivered.get(agent.id) === chips ? "" : `${chips}\n\n`;
-  return { text: `${prefix}${text}`, commit() { chipsDelivered.set(agent.id, chips); } };
+  const pending = pendingAdoption.get(agent.id);
+  const chipsPart = chipsDelivered.get(agent.id) === chips ? "" : chips;
+  // A failed adoption send is carried (once) ahead of the fresh chips until a send is accepted.
+  const pendingPart = pending && pending !== chipsPart ? pending : "";
+  const prefix = [pendingPart, chipsPart].filter(Boolean).map((b) => `${b}\n\n`).join("");
+  return { text: `${prefix}${text}`, commit() { chipsDelivered.set(agent.id, chips); if (pending && pendingAdoption.get(agent.id) === pending) pendingAdoption.delete(agent.id); } };
 }
 
 /** Mark a chips block as delivered to an agent (accepted send outside the chat route, e.g. adoption). */
@@ -917,6 +922,16 @@ export function createLeadHandoffCoordinator(deps = {}) {
   // Returns null when the earlier handoff's pending successor is dead (closed non-resumable / archived / retired / not a lead): the slot
   // is evicted so the caller falls through to a fresh spawn (or adopt) instead of leaving the lane on the old lead with a dead successor.
   // A fetch error is not "dead": only a definite not-found / non-lead answer evicts. `evicted` collects the dead successor ids.
+  // A repeated handoff / retired-lead tick retries a retained (undelivered) adoption block; a confirmed send clears it, so it is never repeated.
+  async function retryPendingAdoption(successorId) {
+    const block = pendingAdoption.get(successorId);
+    if (!block) return;
+    let delivered = false;
+    try { const r = await sendMessage(successorId, block); delivered = !(r && r.ok === false); }
+    catch (e) { console.warn(`[vibesquad] lead-handoff: adoption retry failed for ${successorId}: ${e.message}`); }
+    if (delivered) { pendingAdoption.delete(successorId); adoptedChipsSent.set(successorId, block); markChipsDelivered(successorId, block); }
+  }
+
   async function settleDeduped(slotKey, prev, retireNow, oldLeadId, evicted) {
     const dropSlot = () => { if (completedBySlot.get(slotKey)?.oldLeadId === prev?.oldLeadId) completedBySlot.delete(slotKey); };
     // The slot is lane+ord, not lead: an entry left by another old lead at the same ord (e.g. a replacement lead spawned at ord1
@@ -953,6 +968,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         return null;
       }
     }
+    if (prev?.successorId) await retryPendingAdoption(prev.successorId);
     let out = { ...(prev ?? {}), triggered: false, deduped: true, reason: "already-handed-off" };
     if (retireNow && prev?.pendingConfirmation && prev.successorId) {
       const c = await confirmTakeover(prev.successorId);
@@ -1237,10 +1253,19 @@ export function createLeadHandoffCoordinator(deps = {}) {
       // A failed send is not delivered: nothing is marked, so a repeated handoff retries it and the next owner chat turn
       // carries the chips (chat dedup keys on accepted delivery only). A successful send is never repeated.
       if (!(chipsLane && adoptedChipsSent.get(successor.id) === adoptChips)) {
+        // Retry the exact retained undelivered block (it holds the predecessor's decisions) until one send is confirmed.
+        const retained = chipsLane ? pendingAdoption.get(successor.id) : undefined;
+        const outMsg = retained ?? adoptMsg;
+        let delivered = false;
         try {
-          await sendMessage(successor.id, adoptMsg);
-          if (chipsLane) { adoptedChipsSent.set(successor.id, adoptChips); markChipsDelivered(successor.id, adoptChips); }
+          const r = await sendMessage(successor.id, outMsg);
+          delivered = !(r && r.ok === false);
+          if (!delivered) console.warn(`[vibesquad] lead-handoff: checklist notification not delivered for ${successor.id}${r?.error ? `: ${r.error}` : ""}`);
         } catch (e) { console.warn(`[vibesquad] lead-handoff: checklist notification failed for ${successor.id}: ${e.message}`); }
+        if (chipsLane) {
+          if (delivered) { pendingAdoption.delete(successor.id); adoptedChipsSent.set(successor.id, adoptChips); markChipsDelivered(successor.id, adoptChips); }
+          else pendingAdoption.set(successor.id, outMsg);
+        }
       }
     }
 
@@ -1737,6 +1762,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     if (!lead || !lead.id) return { stage: "none", triggered: false };
     let labels = lead.labels ?? {}; // K2c: reassigned after a compaction write, so the stage writes below carry it (labels merge)
     if (isRetiredAgent(lead)) {
+      for (const rec of completedBySlot.values()) if (rec?.oldLeadId === lead.id && rec.successorId) await retryPendingAdoption(rec.successorId);
       return { stage: "retired", triggered: false };
     }
 
@@ -2014,8 +2040,9 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
       },
       async sendMessage(agentId, text, opts) {
         if (connected && client && typeof backend.sendAgentPrompt === "function") {
-          return await (opts ? backend.sendAgentPrompt(agentId, text, opts) : backend.sendAgentPrompt(agentId, text)).catch(() => {});
+          return await (opts ? backend.sendAgentPrompt(agentId, text, opts) : backend.sendAgentPrompt(agentId, text)).then(() => ({ ok: true }), (e) => ({ ok: false, error: String(e?.message ?? e) }));
         }
+        return { ok: false, error: "runner not connected" };
       },
       async createAgent(payload) {
         if (connected && client && typeof backend.createAgent === "function") {

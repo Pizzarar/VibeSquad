@@ -2324,8 +2324,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       baseHome: () => baseDir(),
       setLabels: (agentId: string, labels: Labels, name?: string) => deps.setLabels(agentId, labels, name),
       sendMessage: async (agentId: string, text: string, opts?: { steerOnly?: boolean }) => {
-        if (!paseoApi) return;
-        await paseoApi.agents.ref(agentId).send(text, opts).catch((e: unknown) => log(`handoff message failed: ${e}`));
+        if (!paseoApi) return { ok: false, error: "paseo api unavailable" };
+        // Surface failure as a result (not a throw) so best-effort callers are unchanged and adoption can observe it.
+        return await paseoApi.agents.ref(agentId).send(text, opts).then(
+          () => ({ ok: true }),
+          (e: unknown) => { log(`handoff message failed: ${e}`); return { ok: false, error: String((e as any)?.message ?? e) }; },
+        );
       },
       createAgent: async (payload: any) => {
         if (!paseoApi) return null;
