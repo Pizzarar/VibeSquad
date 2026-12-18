@@ -21,6 +21,17 @@ test("3h: five projects account for every promise across preemption, Explore sto
 test("lifecycle: project switches, tangent capture, unanswered questions, Park and Hold here preserve position",
   () => runStudioScenario("lifecycle"));
 
+test("pilot: @mod one-chat flip with forced Reject back to classic loses no work and leaves the sibling lane untouched", async () => {
+  const result = await runStudioScenario("pilot");
+  assert.ok(result.rollbackMs < 5000);
+  assert.equal(result.reprimes, 1);
+  assert.equal(result.lostWork, 0);
+  assert.equal(result.realRegistryWrites, 0);
+  assert.equal(result.restartsReconciled, 0);
+  assert.equal(result.promisesAccounted, result.promisesStarted);
+  assert.equal(result.leakedSlots, 0);
+});
+
 test("keepDir preserves scenario fixture state and rejects a non-empty directory", async () => {
   const parent = await mkdtemp(join(tmpdir(), "studio-scenario-keep-"));
   const keepDir = join(parent, "run");

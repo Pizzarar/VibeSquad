@@ -3,12 +3,13 @@ import { mkdir, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-const usage = `Usage: node scripts/studio-scheduler-soak.mjs [--scenario 1h|3h|lifecycle|all]
+const usage = `Usage: node scripts/studio-scheduler-soak.mjs [--scenario 1h|3h|lifecycle|pilot|all]
        [--mode fake-clock|live] [--duration-min <minutes>] [--json]
        [--keep-dir <path>]
 
 Live mode uses wall-clock pacing and isolated fixture state, with simulated runner
-and restart commands. Defaults are 60, 180 and 60 minutes by scenario.
+and restart commands. "all" excludes the opt-in pilot. Defaults are 60, 180 and 60 minutes by scenario. "pilot" is the One Chat W1 @mod dry run
+(flip to one-chat, forced Reject back to classic at 50%, fixture registry only; 60 minutes).
 --duration-min overrides the wall-clock duration per selected scenario.
 --keep-dir preserves each scenario's fixture homeDir in the given empty directory
 (for --scenario all, one subdirectory per scenario).`;
@@ -27,7 +28,7 @@ async function main() {
     return;
   }
   const { scenario, mode, json, "duration-min": durationArg, "keep-dir": keepDirArg } = values;
-  if (!["1h", "3h", "lifecycle", "all"].includes(scenario)) throw new Error("Invalid --scenario");
+  if (!["1h", "3h", "lifecycle", "pilot", "all"].includes(scenario)) throw new Error("Invalid --scenario");
   if (!["fake-clock", "live"].includes(mode)) throw new Error("Invalid --mode");
   if (keepDirArg !== undefined && keepDirArg.trim() === "") throw new Error("--keep-dir must not be empty");
   let keepRoot;
@@ -50,7 +51,7 @@ async function main() {
   const log = console.log;
   if (json) console.log = console.error;
   try {
-    for (const name of scenario === "all" ? scenarioNames : [scenario]) {
+    for (const name of scenario === "all" ? scenarioNames.filter(n => n !== "pilot") : [scenario]) {
       const liveMs = mode === "live" ? (durationArg === undefined ? (name === "3h" ? 180 : 60) : duration) * 60_000 : undefined;
       try {
         const keepDir = keepRoot === undefined ? undefined
@@ -73,7 +74,9 @@ async function main() {
         `peak Deliver/Explore ${r.peakDeliver}/${r.peakExplore}, slot checks ${r.slotChecks}, leaks ${r.leakedSlots}, ` +
         `spend checks ${r.spendCapChecks}, overruns ${r.spendCapOverruns}, handoffs ${r.handoffs}, ` +
         `restarts ${r.restartsReconciled}, tip rejections ${r.restartTipRejections}, ` +
-        `O1/O3/E17 ${r.telemetry.O1}/${r.telemetry.O3}/${r.telemetry.E17}`);
+        `O1/O3/E17 ${r.telemetry.O1}/${r.telemetry.O3}/${r.telemetry.E17}` +
+        (r.rollbackMs === undefined ? "" : `, rollback_ms ${r.rollbackMs}, reprimes ${r.reprimes}, lost work ${r.lostWork}, ` +
+          `real registry writes ${r.realRegistryWrites}, sibling policy: ${r.siblingPolicy}`));
     }
   }
   if (status === "FAIL") process.exitCode = 1;
