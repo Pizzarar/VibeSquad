@@ -3032,7 +3032,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (risk?.elevated && risk.tip) {
             try {
               const families = await promiseWriters(cwd, writerLabels, risk, await loadAgents());
-              if (isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name })) {
+              // UX Review shares Review routing and waiver consumption, but cannot attest a code verdict.
+              // Require consistent role hints so a stray UX label cannot qualify a different profile.
+              const uxReview = requestedProfileName && matchedReview && (!rawRole || rawRole === "worker") &&
+                [requestedProfileName, reqLabels.profile, env?.VS_PROFILE].filter(Boolean)
+                  .every(name => roleNameHit(name, spawnRoles)?.key === "ux-review");
+              if (uxReview || isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name })) {
                 waiver = await matchReviewWaiver(reviewWaivers, { reviewCaller, labels: reqLabels, env, cwd, review: risk });
               }
               promise = { families, branch: risk.branch, tip: risk.tip };
@@ -3146,6 +3151,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           Boolean(family) && reviewWriter?.families.includes(family) && reviewFamilyOf(crossLineProviderOf(family), model) === family
             ? crossJudge(family, model).reason
             : "";
+        // The writer can rely on pending review capacity, never spend the grant
+        // or receive a reviewer stamp. Only the live host can supply this match.
+        const writerWaiver = !reviewSpawn && reviewWaivers.hasPending() &&
+          (isWriterRole(requestedProfileName || matchedProfile?.name, { roles: spawnRoles }) ||
+            REVIEWABLE_ROLES.has(roleNameHit(requestedProfileName, spawnRoles)?.key ?? ""))
+          ? await matchReviewWaiver(reviewWaivers, { reviewCaller, labels: reqLabels, env, cwd, review: null }) : null;
         if (spawnRoles) {
           const roles = spawnRoles;
           const found = roleNameHit(requestedProfileName, roles);
@@ -3154,6 +3165,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               lane: routeLane,
               writerFamilies: reviewWriter?.families ?? [],
               crossLines: crossLinesArg(),
+              allowSameFamily: Boolean(writerWaiver),
               writersUnresolved: reviewWriter?.unresolved === true,
               stakes: stakesRaw,
               kind: kindRaw,
@@ -3213,6 +3225,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (reroute) {
             const args = {
               stakes: reroute.stakes,
+              allowSameFamily: Boolean(writerWaiver),
               kind: kindRaw,
               ...quotaSnapshot(usageList, [provider], { stakes: reroute.stakes, kind: kindRaw, role: reroute.role }),
               usageList,
@@ -4187,12 +4200,15 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         // Legacy names and caller overrides can change the writer after the
         // role walk. Check the actual launch before reserving a slot.
+        let reliesOnWaiver = false;
         const writerRoles = { roles: liveRoles(loadStoredProfiles()) };
         if (REVIEWABLE_ROLES.has(key) || isWriterRole(writerTarget, writerRoles)) {
-          const { reason } = eligibleReviewersForWriter(finalFam, {
+          const coverage = eligibleReviewersForWriter(finalFam, {
+            allowSameFamily: Boolean(writerWaiver),
             ...writerRoles, stakes: admission.stakes, caps: {}, usageList,
           });
-          if (reason) refuseSpawnRoute(reviewerRefusal(finalFam, reason));
+          if (coverage.reason) refuseSpawnRoute(reviewerRefusal(finalFam, coverage.reason));
+          reliesOnWaiver = "waived" in coverage && coverage.waived;
         }
         if (studioWork || (role === "worker" && studioPromise)) {
           const brief = buildWorkerBrief(studioWork, {
@@ -4218,6 +4234,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const noticeKey = JSON.stringify([reqLabels.team || env?.VS_TEAM, routeLane, key]);
           dispatch.lease = await slots.reserve(pool, key, q, undefined, noticeKey);
         }
+        // Slot acquisition can yield to a competing reviewer or expiry. Recheck
+        // the original object, authenticated caller, checkout and resolved lane.
+        if (reliesOnWaiver && (!writerWaiver || writerWaiver.team !== spawnTeamId ||
+            writerWaiver.lane !== (crunchLane || spawnLoc?.lane) ||
+            await matchReviewWaiver(reviewWaivers, {
+              reviewCaller: async () => studioCaller, labels: reqLabels, env, cwd, review: null,
+            }) !== writerWaiver)) refuseSpawnRoute(reviewerRefusal(finalFam, "no-independent-reviewer"));
         if (admission.replaceModel) {
           next.model = finalModel;
           changed = true;
@@ -6481,6 +6504,7 @@ ${detail}` : text, refs: [d.setId] };
     }
 
     const dispose = () => {
+      reviewWaivers.revokeAll();
       lifetime.abort();
       if (interval) clearInterval(interval);
       for (const t of timers) clearTimeout(t);

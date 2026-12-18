@@ -75,7 +75,8 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
       audit(reviewerId ? "used" : "released", reviewerId);
     };
   }
-  return { grant, active, reserve };
+  // In-flight lookups must also lose their authority when the host unloads.
+  return { grant, active, reserve, hasPending: () => pending.size > 0, revokeAll: () => pending.clear() };
 }
 
 // A spent grant authorizes only the resulting protected Review stamp. The
