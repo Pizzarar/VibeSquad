@@ -637,7 +637,8 @@ test("GET seats: Claude available, capped / disabled / no-tools-off reasons, lim
   assert.ok(claude.every((s) => s.available === true && !s.reason));
   const proven = seats.filter(s => s.provider === "antigravity-cli" && s.available);
   assert.deepEqual(proven.map(s => s.model).sort(), ["gemini-4-carbon", "gemini-4-neon"]);
-  for (const seat of seats) assert.deepEqual(seat.toolsAllowed, proven.includes(seat) ? ["search_web"] : []);
+  // idea-2831: the grok-sub ACP guest is read-only (ask mode), not tools-off; it carries its canary's read_file marker.
+  for (const seat of seats) assert.deepEqual(seat.toolsAllowed, proven.includes(seat) ? ["search_web"] : seat.available && seat.provider === "grok" ? ["read_file"] : []);
   assert.ok(seats.filter((s) => s.provider === "codex").every((s) => !s.available && s.reason === "capped"));
   assert.ok(seats.filter((s) => s.provider === "opencode").every((s) => !s.available && s.reason === "disabled"));
   assert.deepEqual(r.body.limits, { maxPacketChars: 16000, maxOutputChars: 200000 });

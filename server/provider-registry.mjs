@@ -148,9 +148,20 @@ export function hasValidToolsOffProof(entry) {
   return Array.isArray(tools) && (tools.length === 0 || (tools.length === 1 && tools[0] === "search_web"));
 }
 
+/** An ACP guest (kind "acp") is not tools-off: it runs read-only (ask mode, every permission denied) and its record is a
+ * canary, not a tools-off proof. Read scope is unconfined; the owner accepted that for read-only roles (12-18). */
+export function hasValidGuestCanary(entry) {
+  const c = entry?.guestCanary;
+  return !!c && typeof c === "object" && ["probedAt", "transcriptRef", "summary"].every(k => typeof c[k] === "string" && c[k].trim());
+}
+
 /** null means unproven. A provider may host models outside its canary's scope. */
 export function getAllowedGuestTools(entry, model) {
   const spec = entry?.oneShotGuest;
+  if (spec?.kind === "acp") {
+    if (!hasValidGuestCanary(entry) || !(Array.isArray(spec.models) && spec.models.includes(model))) return null;
+    return [...(entry.guestCanary.toolsAllowed ?? [])];
+  }
   if (!hasValidToolsOffProof(entry) || !["cli", "http"].includes(spec?.kind)) return null;
   if (spec.models !== undefined && !(Array.isArray(spec.models) && spec.models.includes(model))) return null;
   return [...(entry.oneShotToolsOff.toolsAllowed ?? [])];
@@ -718,6 +729,15 @@ const providerEntries = {
     readOnlyWorker: true,
     roleModes: { review: "ask", "pre-check": "ask" },
     modes: [["ask", "Ask", ""]],
+    // idea-2831 Conference guest seat: the Review row's ask-mode ACP setup (server/guest-acp.mjs). Not a tools-off seat.
+    // Canary summary (GROK_GUEST_PROBE_1218.md, GROK_GUEST_PROBE_K1B_1218.md on branch mod-grok-guest, grok 2.0.21): outside-cwd
+    // read_file runs with no permission request; write / shell are model restraint only; web_fetch is blocked only by our deny
+    // handler. Owner accepted this for read-only roles, 2026-12-18 (Hub36). No tools-off claim is made.
+    guestCanary: {
+      probedAt: "2026-12-18T04:03:47.910Z", toolsAllowed: ["read_file"], transcriptRef: "docs/lanes/model-agnostic-ops/GROK_GUEST_PROBE_1218.md",
+      summary: "ask mode + every permission cancelled; read scope unconfined, write/shell model restraint only; owner-accepted 12-18",
+    },
+    oneShotGuest: { kind: "acp", cli: "grok", args: ["agent", "stdio"], mode: "ask", models: [GROK_SUB_PREFIX + "grok-4.7"] },
     models: [
       grokSubRow("grok-4.7", "active", {
         privacyDecision: "Owner, Dec 18, 2026, 4:05 PM ET (idea-2815, via Hub34). Approved automatic Grok Build Review with unverified privacy and no ZDR guarantee.",
