@@ -2304,8 +2304,14 @@ function logOwner(e, file, laneTeams) {
   if (typeof e.team === "string" && e.team) return e.team;
   if (typeof e.squad === "string" && e.squad) return e.squad;
   if (basename(file) === "log.jsonl" && basename(dirname(dirname(file))) === "teams") return basename(dirname(file));
-  const lf = /^(.+?)--.+\.jsonl$/.exec(basename(file)); // logs/<team>--<lane>.jsonl: the writer's mirror of the team log
-  if (lf && basename(dirname(file)) === "logs") return lf[1];
+  // Legacy rows without a team stamp: logs/<team>--<lane>.jsonl is the writer's mirror of the team log. A team id may contain `--`,
+  // so never split the name; peel the row's own lane off the end. No match -> unknown owner (skipped, never double counted).
+  if (basename(dirname(file)) === "logs" && typeof e.lane === "string" && e.lane) {
+    const suffix = `--${e.lane}.jsonl`;
+    const base = basename(file);
+    if (base.endsWith(suffix) && base.length > suffix.length) return base.slice(0, -suffix.length);
+    return null;
+  }
   return laneTeams?.get(e.lane) ?? null;
 }
 
@@ -2365,7 +2371,7 @@ export function readUsageLogSignals(home, { sinceMs, squad } = {}) {
       const hm = type === "metric" ? /^(team-mismatch|lane-autofix|team-label-fallback):/.exec(textStr) : null;
       const hteam = hm ? (hm[1] === "team-mismatch" ? /\bderived=(\S+)/ : /\bteam=(\S+)/).exec(textStr)?.[1] ?? "?" : "";
       if (hm && squad && hteam !== squad) continue; // Squad scope first, so another Squad's same-ms row cannot shadow this one
-      const key = `${lane}\u0000${t}\u0000${hteam}\u0000${textStr.slice(0, 60)}`;
+      const key = hm ? `${lane}\u0000${t}\u0000${hteam}\u0000${textStr}` : `${lane}\u0000${t}\u0000${hteam}\u0000${textStr.slice(0, 60)}`; // hygiene rows: full text, so distinct same-ms rows both count
       if (seen.has(key)) continue;
       seen.add(key);
       if (type === "metric") {

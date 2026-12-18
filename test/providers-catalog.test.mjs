@@ -5239,3 +5239,34 @@ test('idea-2743 L1: brief-fallback and worker-auto-archive emissions stay (the u
   assert.doesNotMatch(src, /log\(`profile-failover:/);
   assert.doesNotMatch(src, /route-shadow: \$\{requestedProfileName\}/);
 });
+
+test("idea-2743 r4: Squad ids containing '--' own their own life-cap rows (real writer), legacy unstamped rows resolve by the row's lane", () => {
+  const home = tmp();
+  clearUsageCache();
+  appendVsLogEntry({ teamId: 'alpha--ops', laneId: 'bug', agent: 'rn-b', type: 'metric', text: 'compact-life-cap buddy agent=rn-b count=5 cap=150000 before=160000' }, { homeDir: home });
+  assert.ok(fs.existsSync(path.join(home, 'logs/alpha--ops--bug.jsonl')));
+  fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [{ id: 'alpha', lanes: [{ id: 'bug' }] }, { id: 'alpha--ops', lanes: [{ id: 'bug' }] }] }));
+  clearUsageCache();
+  assert.deepEqual(getUsage({ home, git: noGit, squad: 'alpha' }).compaction.lifeCapCount, {});
+  assert.deepEqual(getUsage({ home, git: noGit, squad: 'alpha--ops' }).compaction.lifeCapCount, { buddy: 1 });
+  // legacy row (no team stamp) in the lane mirror: owner peeled from the filename using the row's own lane
+  const legacy = tmp();
+  fs.mkdirSync(path.join(legacy, 'logs'), { recursive: true });
+  fs.writeFileSync(path.join(legacy, 'logs/alpha--ops--bug.jsonl'), JSON.stringify({ ts: new Date(Date.now() - 1000).toISOString(), agent: 'rn-b', lane: 'bug', type: 'metric', text: 'compact-life-cap buddy agent=rn-b count=5 cap=150000 before=1' }) + '\n');
+  fs.writeFileSync(path.join(legacy, 'teams.json'), JSON.stringify({ teams: [{ id: 'alpha', lanes: [{ id: 'bug' }] }, { id: 'alpha--ops', lanes: [{ id: 'bug' }] }] }));
+  clearUsageCache();
+  assert.deepEqual(getUsage({ home: legacy, git: noGit, squad: 'alpha' }).compaction.lifeCapCount, {});
+  assert.deepEqual(getUsage({ home: legacy, git: noGit, squad: 'alpha--ops' }).compaction.lifeCapCount, { buddy: 1 });
+});
+
+test('idea-2743 r4: hygiene dedupe collapses only true mirror copies, not distinct same-ms rows of one Squad', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.now() - 3600_000;
+  const row = (cwd) => L_ENTRY(t0, 'plugin', 'bug', 'metric', `lane-autofix: callerLane=(none) derivedLane=bug team=alpha cwd=${cwd}`);
+  writeLog(home, 'teams/alpha/log.jsonl', row('/repo/one'));
+  writeLog(home, 'teams/alpha/log.jsonl', row('/repo/two'));
+  writeLog(home, 'logs/alpha--bug.jsonl', row('/repo/one')); // mirrored copy of the first row
+  const s = readUsageLogSignals(home, { sinceMs: null, squad: 'alpha' });
+  assert.deepEqual(s.spawnHygiene, [{ kind: 'lane-autofix', team: 'alpha', lane: 'bug', count: 2 }]);
+});
