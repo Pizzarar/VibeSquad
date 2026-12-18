@@ -3020,6 +3020,12 @@ html[data-vibe="boring"] .proposal-apply-error { color: var(--st-err, #ff7f93); 
 html[data-vibe="boring"] .proposal-apply-ok { color: var(--st-ok, #79dfa8); }
 html[data-vibe="boring"] .proposal-apply-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 html[data-vibe="boring"] .proposal-apply-actions .btn { flex: 1 1 auto; min-height: 44px; }
+html[data-vibe="boring"] .proposal-apply-meta, html[data-vibe="boring"] .proposal-apply-lane-note, html[data-vibe="boring"] .proposal-apply-reason { font-size: 12px; }
+html[data-vibe="boring"] .proposal-apply-direction, html[data-vibe="boring"] .proposal-apply-caps { font-size: 13px; }
+html[data-vibe="boring"] .proposal-apply-wait { color: var(--st-attn, #ffc15e); }
+html[data-vibe="boring"] .proposal-apply-card.state-authorized { border-color: var(--st-ok, #79dfa8); }
+html[data-vibe="boring"] .proposal-apply-card.state-stale { border-color: var(--st-attn, #ffc15e); }
+html[data-vibe="boring"] .proposal-apply-card.state-revoked { border-color: var(--st-err, #ff7f93); }
 
 /* Decide: Proposals waiting for you (@desk A4 idea-2694) */
 html[data-vibe="boring"] .boring-proposals-waiting { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
