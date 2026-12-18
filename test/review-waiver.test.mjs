@@ -525,8 +525,9 @@ test("caps and deadlines validate at grant and expired grants are audited once",
   advance(3599999);
   assert.equal(book.active(input), grant);
   advance(1);
-  assert.equal(book.active(input), null);
   assert.throws(() => book.reserve(grant, use), /Expired/);
+  assert.match(log.at(-1).text, /review-waiver expired/);
+  assert.equal(book.active(input), null);
   assert.deepEqual(book.list(owner), []);
   assert.deepEqual(log.filter(r => r.text.includes("expired")).map(r => r.refs), [[grant.id]]);
 });
@@ -641,4 +642,17 @@ test("scope validation never broadens an invalid branch or explicit promise list
     { ...openPromise, branches: [] }, { ...openPromise, branches: null }, { ...laneGrant, scope: "branch" }])
     assert.throws(() => book.grant(owner, invalid), { status: 400 });
   assert.deepEqual(book.list(owner), []);
+});
+
+test("a failed settlement after runner acceptance cannot be retried as an abort", async () => {
+  const { open, file, log } = durable();
+  const book = open();
+  const settle = await book.reserve(await book.grant(owner, input), use);
+  const saved = readFileSync(file);
+  writeFileSync(file, "{");
+  await assert.rejects(settle("rn-accepted"), /unavailable/);
+  writeFileSync(file, saved);
+  await settle();
+  assert.equal(open().list(owner)[0].usesLeft, 0);
+  assert.equal(log.some(r => r.text.includes("released")), false);
 });

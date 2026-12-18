@@ -157,19 +157,30 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
   function update(change) {
     const run = lock => {
       refresh(true, true);
-      const next = new Map(pending);
-      // Keep the audit in lock order, but never attest a failed write.
-      const rows = [];
-      const audit = (team, row) => rows.push([team, row]);
-      for (const [slot, row] of next) if (now() >= row.expires) {
-        next.delete(slot);
-        audit(row.team, decision(row, "expired"));
+      // Keep expiry cleanup independent of a denied reserve or revoke. Never
+      // publish a failed mutation or attest a write before the atomic rename.
+      const fresh = new Map(pending);
+      const expired = [];
+      for (const [slot, row] of fresh) if (now() >= row.expires) {
+        fresh.delete(slot);
+        expired.push([row.team, decision(row, "expired")]);
       }
-      const result = change(next, audit);
-      if (file) save(file, next, lock);
-      migrate = false;
-      pending = next;
-      for (const [team, row] of rows) appendLog(team, row);
+      const publish = (records, rows) => {
+        if (file) save(file, records, lock);
+        migrate = false;
+        pending = records;
+        for (const [team, row] of rows) appendLog(team, row);
+      };
+      const next = new Map(fresh);
+      const rows = [];
+      let result;
+      try {
+        result = change(next, (team, row) => rows.push([team, row]));
+      } catch (error) {
+        if (expired.length) publish(fresh, expired);
+        throw error;
+      }
+      publish(next, [...expired, ...rows]);
       return result;
     };
     return file ? withFileLock(file, run, { staleMs: Infinity, checkProcessStart: true }) : run();
@@ -262,12 +273,12 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
   }
 
   function reserve(waiver, request) {
-    const { branch, base, tip, family } = request;
     return update((next, audit) => {
+      const { branch, base, tip, family } = request;
       const live = waiver && current(waiver);
-      if (closed || !issuedHere.has(waiver) || !live?.usesLeft || live.id !== waiver.id || live.revision !== waiver.revision) refuse("Expired, unknown or already used review waiver", 403);
-      if (!covers(live, request))
-        refuse("Wrong review chain", 403);
+      if (closed || !issuedHere.has(waiver) || !live?.usesLeft || live.id !== waiver.id || live.revision !== waiver.revision)
+        refuse("Expired, unknown or already used review waiver", 403);
+      if (!covers(live, request)) refuse("Wrong review chain", 403);
       const metric = (event, reviewerId = "") => ({
         agent: "plugin", lane: waiver.lane, type: "metric",
         text: `review-waiver ${event} mode=waived family=${family} branch=${branch}`.slice(0, 240),
@@ -291,16 +302,22 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
       if (!usesLeft) audit(waiver.team, decision(waiver, "exhausted"));
       // Keep uncertain dispatches charged across restarts. Only a confirmed
       // abort can release its own reservation. Never revive a replaced grant.
-      return (reviewerId = "") => update((records, audit) => {
-        const row = records.get(slot);
-        if (row?.id !== waiver.id || !row.reservations.includes(reservation)) return;
-        const remaining = Object.freeze(row.reservations.filter(id => id !== reservation));
-        const balance = row.usesLeft + (reviewerId ? 0 : 1);
-        if (!remaining.length && !balance) records.delete(slot);
-        else records.set(slot, Object.freeze({ ...row, usesLeft: balance, reserved: !!remaining.length,
-          reservations: remaining, revision: reviewerId ? row.revision : randomUUID() }));
-        audit(waiver.team, metric(reviewerId ? "used" : "released", reviewerId));
-      });
+      let settled = false;
+      return (reviewerId = "") => {
+        // A failed write after runner acceptance must never be retried as an abort.
+        if (settled) return;
+        settled = true;
+        return update((records, audit) => {
+          const row = records.get(slot);
+          if (row?.id !== waiver.id || !row.reservations.includes(reservation)) return;
+          const remaining = Object.freeze(row.reservations.filter(id => id !== reservation));
+          const balance = row.usesLeft + (reviewerId ? 0 : 1);
+          if (!remaining.length && !balance) records.delete(slot);
+          else records.set(slot, Object.freeze({ ...row, usesLeft: balance, reserved: !!remaining.length,
+            reservations: remaining, revision: reviewerId ? row.revision : randomUUID() }));
+          audit(waiver.team, metric(reviewerId ? "used" : "released", reviewerId));
+        });
+      };
     });
   }
   return { grant, list, revoke, active, reserve, hasPending, dispose: () => { closed = true; } };
@@ -310,7 +327,7 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
 // verdict can be rechecked after a restart, without reviving the grant.
 export function waiverAudited(rows, { id, reviewerId, review, family, branch, labels, team, lane }) {
   if (!id || !reviewerId || labels.team !== team || labels.lane !== lane || branch.replace(/^origin\//, "") !== review.branch) return false;
-  const records = rows.filter(r => r?.lane === lane && r.refs?.[0] === id);
+  const records = rows.filter(r => r?.lane === lane && (r.team === undefined || r.team === team) && r.refs?.[0] === id);
   const metric = `review-waiver used mode=waived family=${family} branch=${review.branch}`;
   const used = records.find(r => r.type === "metric" && r.agent === "plugin" && r.refs[1] === review.base && r.refs[2] === review.tip && r.refs[4] === reviewerId &&
     r.text === metric.slice(0, 240) && (r.refs[5] === review.branch || (r.refs.length === 5 && metric.length <= 240)));
