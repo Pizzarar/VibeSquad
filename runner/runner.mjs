@@ -11,7 +11,7 @@ import { createBackgroundProbe, shellCmdTail } from './background.mjs';
 import { killPidTree } from './spawn.mjs';
 import { sha256 } from './reap.mjs';
 import { readDetachedLedger, writeDetachedLedger } from './detached.mjs';
-import { pidAlive as defaultPidAlive } from './lock.mjs';
+import { acquireWorktreeRunLock, pidAlive as defaultPidAlive } from './lock.mjs';
 import { MAX_OPEN_TOOLS, oldestOpenTool } from './open-tools.mjs';
 import { maskCommandSecrets } from './mask-cmd.mjs';
 export { maskCommandSecrets };
@@ -936,10 +936,13 @@ export class Runner {
 
   create({ provider, model, cwd, prompt, systemPrompt, meta = {} }) {
     if (!this.adapters[provider]) throw new Error(`unknown provider "${provider}"`);
-    validateCreate({ model, cwd, meta });
     const id = `rn-${randomBytes(6).toString('hex')}`; // rn- prefix: the VS router tells runner ids from Paseo uuids without a lookup
-    this.tokenFor(id); // minted before anything is logged: the log store redacts it from this agent's first line on
-    this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: pickMeta(meta), ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
+    this._registerWorktreeRun(() => {
+      validateCreate({ model, cwd, meta });
+      cwd = path.resolve(cwd);
+      this.tokenFor(id); // minted before anything is logged: the log store redacts it from this agent's first line on
+      this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: pickMeta(meta), ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
+    });
     if (prompt) this.store.append(id, 'input', { text: prompt });
     // Over a cap the agent still exists (its log says queued, N ahead) and starts when its turn comes: never refused.
     const job = {
@@ -2452,8 +2455,16 @@ export class Runner {
   // Undoes archive (an agent archived by mistake): the log keeps the archive event, `unarchive` supersedes it. Never resumes anything.
   unarchive(id) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
-    this._clearArchive(this.live.get(id));
-    this.store.append(id, 'unarchive', {});
+    this._registerWorktreeRun(() => {
+      this._clearArchive(this.live.get(id));
+      this.store.append(id, 'unarchive', {});
+    });
+  }
+
+  _registerWorktreeRun(write) {
+    const release = acquireWorktreeRunLock(this.store.dir);
+    if (!release) throw Object.assign(new Error('worktree cleanup is in progress; retry shortly'), { status: 409 });
+    try { write(); } finally { release(); }
   }
 
   // Reads only this agent's log (lazy: no other file is touched).

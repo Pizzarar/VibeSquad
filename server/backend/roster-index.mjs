@@ -201,7 +201,7 @@ function* foldOne(file, st, statAt, entry, fold) {
     const buf = Buffer.allocUnsafe(Math.max(1, Math.min(CHUNK, size - offset)));
     while (pos < size) {
       const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
-      if (n <= 0) break;
+      if (n <= 0) return null; // the log shrank during the scan; an incomplete fold cannot attest to liveness
       pos += n;
       const data = carry ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
       let from = 0;

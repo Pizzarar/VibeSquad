@@ -8,6 +8,9 @@ import { appendFileSync, closeSync, openSync, chmodSync, existsSync, lstatSync, 
 import { homedir, tmpdir } from "node:os";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
+import { acquireWorktreeRunLock } from "../runner/lock.mjs";
+import { runnerHome } from "./backend/runner-client.mjs";
+import { listRunnerAgentsSync } from "./backend/runner-backend.mjs";
 import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
@@ -248,7 +251,7 @@ const tryGit = (git, args, cwd, opts) => {
  * Remove each worktree and its branch. `items` are { path, branch? } from the confirm dialog.
  * Returns one result per item: { path, branch, worktree: "removed" | "kept" | "missing", branchResult, reason? }.
  */
-export function removeTeamWorktrees(items, { git = defaultGit, exists = existsSync, lstat } = {}) {
+export function removeTeamWorktrees(items, { git = defaultGit, exists = existsSync, lstat, env = process.env } = {}) {
   const out = [];
   for (const raw of Array.isArray(items) ? items : []) {
     const path = String(raw?.path ?? "").trim();
@@ -284,20 +287,26 @@ export function removeTeamWorktrees(items, { git = defaultGit, exists = existsSy
       } catch {}
       r.branch = branch || null;
     }
-    // A node_modules or .venv junction (see linkNodeModules, linkVenv) must be detached, never recursed into: git/rm
-    // walking it would delete the main checkout's real node_modules or .venv. A link that will not detach keeps the worktree.
-    try {
-      detachDependencyLinks(path, lstat ? { lstat } : {}); // `lstat`: test seam only
-    } catch (e) {
-      r.reason = `dependency link not detached (${e?.code ?? "error"})`;
+    const guard = lockUnusedWorktree(path, { env });
+    if (guard.reason) {
+      r.reason = guard.reason;
       continue;
     }
     try {
+      // Detach dependency junctions before git can recurse into the main checkout's real dependencies.
+      try {
+        detachDependencyLinks(path, lstat ? { lstat } : {}); // `lstat`: test seam only
+      } catch (e) {
+        r.reason = `dependency link not detached (${e?.code ?? "error"})`;
+        continue;
+      }
       git(["worktree", "remove", path], repoRoot);
       r.worktree = "removed";
     } catch (e) {
       r.reason = gitError(e);
       continue;
+    } finally {
+      guard.release();
     }
     if (!branch) {
       r.branchResult = "none";
@@ -1142,6 +1151,28 @@ export function branchHasOwnCommit(repoRoot, branch, { git = defaultGit } = {}) 
  *  (realpath fails) but is lexically inside still holds the tree, so a live agent's worktree is never removed. */
 export const cwdHoldsWorktree = (wtPath, cwds) => (cwds ?? []).some((c) => c && (isInside(c, wtPath) || lexInside(c, wtPath)));
 
+/** Call before the first destructive step and hold through removal. Runner create/unarchive take the same lock. */
+export function lockUnusedWorktree(wtPath, { env = process.env } = {}) {
+  const home = runnerHome(env);
+  let release;
+  let reason = "live-cwd-unknown";
+  try {
+    if (!isForbiddenRealHome(home)) {
+      release = acquireWorktreeRunLock(join(home, "agents"));
+      if (!release) return { reason: "live-cwd-busy" };
+      const cwds = liveAgentCwds(listRunnerAgentsSync({ env, requireComplete: true }));
+      if (cwds.every(isAbsolute)) {
+        if (!cwdHoldsWorktree(wtPath, cwds)) return { release };
+        reason = "live-cwd";
+      }
+    }
+  } catch {
+    // A partial roster can hide the run that holds this worktree.
+  }
+  release?.();
+  return { reason };
+}
+
 /**
  * `refs` minus any ref at the same commit as an earlier one (local master == origin/master: test it once) and any ref
  * that is an ancestor of another listed ref. A ref that
@@ -1354,37 +1385,43 @@ function buildOutputTarget(wtPath, rel) {
 export function removeSweptWorktree(
   repoRoot,
   wtPath,
-  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity } = {},
+  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity, env = process.env } = {},
 ) {
+  const guard = lockUnusedWorktree(wtPath, { env });
+  if (guard.reason) return { removed: false, reason: guard.reason };
   try {
-    const wtRoot = normPath(wtPath);
-    // idea-1090: the root node_modules/.venv junctions first, by name (detachUntrackedLinks below would also find them).
-    detachDependencyLinks(resolve(wtPath), { unlinkLink });
-    for (const rel of buildOutput) {
-      // Lexical containment, not realpath: a nested build-output link pointing outside must still be unlinked here,
-      // before `git worktree remove` could walk it.
-      const abs = buildOutputTarget(wtPath, rel);
-      if (abs) removeTreeNoFollow(abs, wtRoot, onListed, deadline); // `onListed`: test seam only
+    try {
+      const wtRoot = normPath(wtPath);
+      // idea-1090: the root node_modules/.venv junctions first, by name (detachUntrackedLinks below would also find them).
+      detachDependencyLinks(resolve(wtPath), { unlinkLink });
+      for (const rel of buildOutput) {
+        // Lexical containment, not realpath: a nested build-output link pointing outside must still be unlinked here,
+        // before `git worktree remove` could walk it.
+        const abs = buildOutputTarget(wtPath, rel);
+        if (abs) removeTreeNoFollow(abs, wtRoot, onListed, deadline); // `onListed`: test seam only
+      }
+      detachUntrackedLinks(resolve(wtPath), { git, unlinkLink, onListed: onLinkWalkListed, deadline });
+    } catch (e) {
+      return { removed: false, reason: `build output not removed (${e?.code ?? "error"})` };
     }
-    detachUntrackedLinks(resolve(wtPath), { git, unlinkLink, onListed: onLinkWalkListed, deadline });
-  } catch (e) {
-    return { removed: false, reason: `build output not removed (${e?.code ?? "error"})` };
+    try {
+      // `force` only for R1 retention, after its WIP is committed to refs/vs-archive/<unit> and re-verified.
+      // core.longpaths=true: git deletes the whole tree (deep ignored build output included) and must not bail on
+      // >260-char paths (idea-514, "Filename too long").
+      git(
+        [...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []), "worktree", "remove", ...(force ? ["--force"] : []), wtPath],
+        repoRoot,
+      );
+    } catch (e) {
+      return { removed: false, reason: gitError(e) };
+    }
+    // git may drop the worktree's metadata but leave the folder behind (a partial removal). Claim success
+    // only when the directory is actually gone; otherwise report an orphan for the next sweep.
+    if (existsSync(toLongPath(wtPath))) return { removed: false, reason: "orphan" };
+    return { removed: true };
+  } finally {
+    guard.release();
   }
-  try {
-    // `force` only for R1 retention, after its WIP is committed to refs/vs-archive/<unit> and re-verified.
-    // core.longpaths=true: git deletes the whole tree (deep ignored build output included) and must not bail on
-    // >260-char paths (idea-514, "Filename too long").
-    git(
-      [...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []), "worktree", "remove", ...(force ? ["--force"] : []), wtPath],
-      repoRoot,
-    );
-  } catch (e) {
-    return { removed: false, reason: gitError(e) };
-  }
-  // git may drop the worktree's metadata but leave the folder behind (a partial removal). Claim success
-  // only when the directory is actually gone; otherwise report an orphan for the next sweep.
-  if (existsSync(toLongPath(wtPath))) return { removed: false, reason: "orphan" };
-  return { removed: true };
 }
 
 /** Bytes under `abs`, never following links (a node_modules junction counts as 0). */
@@ -1934,17 +1971,26 @@ export function cleanupProjectsFolder(
     const base = { path: dirPath, kind: "worktree", branch: branch || null, clean, merged };
     if (clean && merged) {
       if (apply) {
-        removeTeamWorktrees([{ path: dirPath, branch }], { git, exists });
-        items.push({ ...base, action: "removed-merged" });
+        const [result] = removeTeamWorktrees([{ path: dirPath, branch }], { git, exists });
+        items.push(result.worktree === "removed" ? { ...base, action: "removed-merged" } : { ...base, action: "kept", reason: result.reason });
       } else {
         items.push({ ...base, action: "would-remove-merged" });
       }
     } else {
       const targetPath = resolveManagedWorktreePath(repoRoot, basename(dirPath), env);
       if (apply && clean) {
-        mkdirSync(dirname(targetPath), { recursive: true });
-        git(["worktree", "move", dirPath, targetPath], repoRoot);
-        items.push({ ...base, action: "moved-to-sanctuary", targetPath });
+        const guard = lockUnusedWorktree(dirPath);
+        if (guard.reason) {
+          items.push({ ...base, action: "kept", reason: guard.reason });
+          continue;
+        }
+        try {
+          mkdirSync(dirname(targetPath), { recursive: true });
+          git(["worktree", "move", dirPath, targetPath], repoRoot);
+          items.push({ ...base, action: "moved-to-sanctuary", targetPath });
+        } finally {
+          guard.release();
+        }
       } else {
         items.push({ ...base, action: apply ? "kept-dirty" : "would-move-to-sanctuary", targetPath });
       }
@@ -2373,8 +2419,12 @@ export function archiveWorktree(
     tryGit(git, ["update-ref", "-d", ref, commit], repoRoot);
     return keep(why2);
   }
-  appendLedger(ledgerRoot, { op: "archive", unit, repo: resolve(repoRoot), path: base, branch, head: plan.head, ref, commit, at: new Date(now).toISOString() });
   const res = removeSweptWorktree(repoRoot, base, { git, buildOutput: sc.buildDirs ?? [], force: true });
+  if (res.reason?.startsWith("live-cwd")) {
+    tryGit(git, ["update-ref", "-d", ref, commit], repoRoot);
+    return keep(res.reason);
+  }
+  appendLedger(ledgerRoot, { op: "archive", unit, repo: resolve(repoRoot), path: base, branch, head: plan.head, ref, commit, at: new Date(now).toISOString() });
   if (res.removed) tryGit(git, ["worktree", "prune"], repoRoot);
   return { archived: true, ref, commit, removed: res.removed, ...(res.removed ? {} : { removeReason: res.reason }) };
 }

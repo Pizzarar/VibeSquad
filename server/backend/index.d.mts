@@ -27,4 +27,4 @@ export function sharedRunnerBackend(): RunnerBackend;
 export function isRunnerId(id: unknown): boolean;
 export function getBackend<T>(client: T): T;
 export function readRunnerAgentSync(id: string, opts?: { env?: Record<string, string | undefined> }): any | null;
-export function listRunnerAgentsSync(opts?: { env?: Record<string, string | undefined> }): any[];
+export function listRunnerAgentsSync(opts?: { env?: Record<string, string | undefined>; requireComplete?: boolean }): any[];

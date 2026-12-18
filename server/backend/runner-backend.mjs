@@ -313,7 +313,8 @@ const USAGE_KEYS = ["contextTokens", "contextMax", "inputTokens", "outputTokens"
 export function feedFoldLine(st, line) {
   if (!line) return;
   let e;
-  try { e = JSON.parse(line); } catch { return; }
+  try { e = JSON.parse(line); } catch { st.invalidLine = true; return; }
+  if (typeof e?.type !== "string") { st.invalidLine = true; return; }
   st.hasLast = true;
   st.lastTs = e?.ts;
   applyToolEvent(st.tools, e);
@@ -439,12 +440,19 @@ function runnerLogIds(home) {
  * Every runner agent on this machine (sync, log-derived). Empty when no runner dir exists. Folds only the bytes appended since
  * the last read (roster-index.mjs): the full re-fold of every log on each call was 7-11s of CPU live (unit-roster-no-refold).
  */
-export function listRunnerAgentsSync({ env = process.env } = {}) {
+export function listRunnerAgentsSync({ env = process.env, requireComplete = false } = {}) {
   const home = runnerHome(env);
   const ids = runnerLogIds(home);
-  if (!ids) return [];
+  if (!ids) {
+    if (requireComplete) throw new Error("runner agent directory unreadable");
+    return [];
+  }
   const liveness = runnerLiveness(home); // once for the whole list, not per agent
-  return indexedFoldSync(home, ids, ROSTER_FOLD).map(({ id, state }) => finishFold(id, state, home, env, liveness)).filter(Boolean);
+  const folded = indexedFoldSync(home, ids, ROSTER_FOLD);
+  if (requireComplete && (folded.length !== ids.length || folded.some(({ state }) => typeof state.created?.cwd !== "string" || !state.created.cwd.trim() || state.invalidLine))) {
+    throw new Error("runner roster incomplete");
+  }
+  return folded.map(({ id, state }) => finishFold(id, state, home, env, liveness)).filter(Boolean);
 }
 
 /**

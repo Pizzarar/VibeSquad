@@ -152,6 +152,12 @@ export function acquireStartLock(file, { staleMs = STALE_START_LOCK_MS, alive = 
   return false;
 }
 
+// Serializes worktree removal with log events that can add a live cwd. A live holder never expires.
+export function acquireWorktreeRunLock(agentsDir) {
+  const file = path.join(agentsDir, '.worktree-run.lock');
+  return acquireStartLock(file, { staleMs: Infinity }) ? () => releaseLock(file) : null;
+}
+
 const sameHolder = (a, b) => a?.pid === b?.pid && a?.startedAt === b?.startedAt;
 
 /**
