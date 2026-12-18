@@ -118,3 +118,16 @@ test("r2-2: legacy mappers no longer rewrite POSIX backslashes", () => {
   // drive paths keep their Windows separators
   assert.equal(localPathTarget("C:\\Repo\\docs\\a.md", "C:\\Repo").path, "docs/a.md");
 });
+
+import { literalClickTarget, parseFileToken } from "../src/fileLinks.ts";
+test("click target: POSIX literal backslash is refused, never rewritten to a separator", () => {
+  const tgt0 = parseFileToken("docs/a\\b.md", { backticked: true });
+  assert.ok(tgt0, "legacy parser would accept it");
+  assert.deepEqual(literalClickTarget(tgt0, "docs/a\\b.md", "/ws/repo"), { tgt: null, lit: null });
+  assert.deepEqual(literalClickTarget(tgt0, "docs/a\\b.md", undefined), { tgt: null, lit: null });
+  const ok = parseFileToken("docs/a.md:3", { backticked: true });
+  const r = literalClickTarget(ok, "docs/a.md:3", "/ws/repo");
+  assert.equal(r.tgt.path, "docs/a.md"); assert.equal(r.tgt.line, 3); assert.equal(r.lit.rel, "docs/a.md");
+  const w = parseFileToken("docs\\a.md", { backticked: true });
+  assert.equal(literalClickTarget(w, "docs\\a.md", "C:\\repo").tgt.path, "docs/a.md"); // Windows workspace: separator
+});

@@ -213,7 +213,7 @@ test("wiring: Files dock uses the VS server, file links don't select the message
 });
 
 // ── runner (rn-) agents + junction escape + gate ─────────────────────────────────────────────
-import { agentCwdFor, isGatedRead } from "../server/vibesquad-api.mjs";
+import { agentCwdFor, agentCwdStrict, isGatedRead } from "../server/vibesquad-api.mjs";
 import { mkdtempSync as mk } from "node:fs";
 
 test("agentCwdFor: rn- id resolves via the runner record (API first, then its on-disk log), then root", async () => {
@@ -233,7 +233,13 @@ test("agentCwdFor: rn- id resolves via the runner record (API first, then its on
     assert.equal(await agentCwdFor("rn-disk1", repoRoot, { runner: down }), wt);
     // 3. unknown rn- id and malformed ids fall back to the repo root
     assert.equal(await agentCwdFor("rn-nope", repoRoot, { runner: down }), repoRoot);
-    assert.equal(await agentCwdFor("../evil", repoRoot, { runner: down }), repoRoot);
+    assert.equal(await agentCwdFor("../evil", repoRoot, { runner: down }), repoRoot); // generic Files reads keep the repo-root fallback
+    // The STRICT resolver (both chat endpoints, guarded reads) never falls back: unresolved is null
+    assert.equal(await agentCwdStrict("rn-disk1", { runner: down }), wt);
+    assert.equal(await agentCwdStrict("rn-nope", { runner: down }), null);
+    assert.equal(await agentCwdStrict("../evil", { runner: down }), null);
+    assert.equal(await agentCwdStrict("not-a-runner", { runner: down }), null);
+    assert.equal(await agentCwdStrict("rn-nocwd", { runner: { fetchAgent: async () => ({ agent: {} }) } }), null);
   } finally {
     if (prev === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prev;
   }
@@ -332,4 +338,73 @@ test("agentCwdFor prefers the on-disk runner record over the HTTP API", async ()
   } finally {
     if (prev === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prev;
   }
+});
+
+test("strict source resolver: unresolved agent is rejected by resolve and by guarded read, never answered from the repo root", async () => {
+  const down = { fetchAgent: async () => { throw new Error("RUNNER_DOWN"); } };
+  const strict = (id) => agentCwdStrict(id, { runner: down });
+  const res = mkRes();
+  await handleFsResolve({ method: "GET", url: "/x?agentId=rn-ghost&name=README.md" }, res, strict, sendJson, [root]);
+  assert.equal(res.statusCode, 404);
+  assert.equal(JSON.parse(res.body).ok, false);
+  const rd = mkRes();
+  const q = new URLSearchParams({ cwd: root, path: "README.md", guard: "download", agentId: "rn-ghost" });
+  await handleFsRead({ method: "GET", url: `/x?${q}` }, rd, [root], sendJson, undefined, undefined, strict);
+  assert.equal(rd.statusCode, 409, "expected workspace == repo root must not pass when no source cwd was established");
+});
+
+test("client: platform-aware workspace identity (POSIX backslash is a name character)", () => {
+  assert.equal(sameWorkspace("/ws/a\\b", "/ws/a/b"), false);
+  assert.equal(sameWorkspace("/ws/a\\b", "/ws/a\\b/"), true);
+  assert.equal(sameWorkspace("C:\\Repo\\", "c:/repo"), true);
+  assert.equal(sameWorkspace("C:\\Repo", "/repo"), false);
+});
+
+test("client: in-flight answer that lands after an invalidation installs no miss and no cooldown; the lookup is asked again", async () => {
+  _resetBareNames();
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  const slow = async () => { await gate; return { json: async () => ({ ok: false, error: "restarting" }) }; };
+  lookupBareName("ag", "/ws", "late.png", slow);
+  invalidateBareNameMisses(); // reconnect while the request is in flight
+  release();
+  await new Promise((r) => setTimeout(r, 5));
+  const good = async () => ({ json: async () => ({ ok: true, path: "docs/late.png", cwd: "/ws" }) });
+  assert.equal(lookupBareName("ag", "/ws", "late.png", good), undefined, "no cooldown from the stale failure: asked again at once");
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(lookupBareName("ag", "/ws", "late.png"), "docs/late.png");
+});
+
+test("client: a transient failure notifies subscribers after the cooldown so a quiet timeline recovers", async () => {
+  _resetBareNames();
+  const { subscribeBareNames, bareNamesVersion } = await import("../src/fileLinks.ts");
+  let woke = 0;
+  const off = subscribeBareNames(() => woke++);
+  const realST = globalThis.setTimeout;
+  const delays = [];
+  globalThis.setTimeout = (fn, ms, ...a) => { delays.push(ms); return realST(fn, 0, ...a); };
+  try {
+    lookupBareName("ag", "/ws", "flaky.png", async () => { throw new Error("net"); });
+    await new Promise((r) => realST(r, 20));
+  } finally { globalThis.setTimeout = realST; off(); }
+  assert.ok(delays.some((d) => d >= 5000), "a wake-up is scheduled for the end of the cooldown");
+  assert.ok(woke >= 1, "subscribers were notified");
+  assert.ok(bareNamesVersion() > 0);
+});
+
+test("client: roster removal clears the recorded browser cwd", async () => {
+  const { setAgentCwd, getAgentCwd, clearAgentCwd } = await import("../src/attachments.ts");
+  setAgentCwd("gone1", "/ws/x");
+  assert.equal(getAgentCwd("gone1"), "/ws/x");
+  clearAgentCwd("gone1");
+  assert.equal(getAgentCwd("gone1"), undefined);
+});
+
+test("server: POSIX backslash in a git path is a literal name, not a separator (no phantom bare-name match)", async () => {
+  const { parseLsFiles, resolveBareName } = await import("../server/file-search.mjs");
+  if (process.platform === "win32") return;
+  const { files } = parseLsFiles("docs\\a.md\0docs/a.md\0");
+  assert.deepEqual(files, ["docs\\a.md", "docs/a.md"]);
+  assert.deepEqual(resolveBareName(["docs\\a.md"], "a.md"), { path: null, count: 0 });
+  assert.equal(resolveBareName(["docs/a.md"], "a.md").path, "docs/a.md");
 });

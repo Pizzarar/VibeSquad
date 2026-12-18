@@ -1,6 +1,7 @@
 // Detects repo-path tokens in chat text so they can open in the Files dock.
 // Every chat path goes through parseFileToken; nothing links without passing it.
-import { parseLiteral } from "./literalPath.ts";
+import { parseLiteral, parseTokenLiteral, sameWorkspace, type LiteralPath } from "./literalPath.ts";
+export { sameWorkspace };
 
 export type FileTarget = { path: string; line: number | null; isDir: boolean };
 
@@ -53,6 +54,22 @@ export function parseFileToken(raw: string, opts: ParseOpts = {}): FileTarget | 
   return { path, line, isDir: false };
 }
 
+/**
+ * The click target + action literal for a path token written in chat. With a known workspace the literal parser is the ONLY
+ * authority: refused (POSIX backslash, outside, dot segments) means no link at all, never a rewritten different file. Without
+ * a workspace there is no platform to say what a backslash means, so such a token does not link; separator-free tokens keep the
+ * plain repo-path fallback (no actions without a workspace).
+ */
+export function literalClickTarget(tgt0: FileTarget | null, raw: string, cwd: string | undefined): { tgt: FileTarget | null; lit: LiteralPath | null } {
+  if (!tgt0) return { tgt: null, lit: null };
+  if (tgt0.isDir) return { tgt: raw.includes("\\") ? null : tgt0, lit: null };
+  if (cwd) {
+    const lit = parseTokenLiteral(raw, cwd);
+    return lit ? { tgt: { path: lit.rel, line: tgt0.line, isDir: false }, lit } : { tgt: null, lit: null };
+  }
+  return raw.includes("\\") ? { tgt: null, lit: null } : { tgt: tgt0, lit: null };
+}
+
 /** Bare (unquoted) path matcher used by renderInline; every hit is still validated by parseFileToken. */
 export const BARE_PATH_RE = /(?<![\w@.\/\x5c:#~-])((?:[\w.\-]+[\/\x5c])+(?:[\w.\-]*[\w\/])?)/g;
 
@@ -101,20 +118,14 @@ type Resolved = string | null | undefined; // undefined = not asked yet / in fli
 const resolved = new Map<string, string | null>();
 const retryAt = new Map<string, number>(); // transient failures (no verdict from the server): ask again after the delay
 const inflight = new Set<string>();
+const timers = new Set<ReturnType<typeof setTimeout>>();
+let generation = 0; // bumped by every invalidation
 const listeners = new Set<() => void>();
 let version = 0;
 const RETRY_MS = 5000;
 const notify = () => { version++; listeners.forEach((l) => l()); };
 export const subscribeBareNames = (cb: () => void) => { listeners.add(cb); return () => { listeners.delete(cb); }; };
 export const bareNamesVersion = () => version;
-
-/** Same workspace on both sides of the wire: separators, trailing slash and (for drive paths) case are not identity. */
-export function sameWorkspace(a: unknown, b: unknown): boolean {
-  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
-  const n = (x: string) => x.replaceAll("\\", "/").replace(/\/+$/, "");
-  const x = n(a), y = n(b);
-  return /^[A-Za-z]:/.test(x) || /^[A-Za-z]:/.test(y) ? x.toLowerCase() === y.toLowerCase() : x === y;
-}
 
 /**
  * Cached repo path for a bare name in `cwd` (null = zero or several matches); kicks off the lookup on first sight. The server
@@ -128,28 +139,41 @@ export function lookupBareName(agentId: string | undefined, cwd: string | undefi
   if ((retryAt.get(key) ?? 0) > Date.now()) return null;
   if (!inflight.has(key)) {
     inflight.add(key);
+    const gen = generation; // an invalidation (reconnect / roster update) while this is in flight makes its answer stale
+    const retryLater = () => {
+      if (gen !== generation) return;
+      retryAt.set(key, Date.now() + RETRY_MS);
+      // A quiet timeline has no other trigger: wake the subscribers once the cooldown ends so the lookup is asked again.
+      const t = setTimeout(() => { timers.delete(t); if (gen === generation) notify(); }, RETRY_MS + 1) as unknown as { unref?: () => void };
+      t.unref?.();
+      timers.add(t);
+    };
     fetcher(`/__vibesquad/fs/resolve?agentId=${encodeURIComponent(agentId)}&name=${encodeURIComponent(name)}`)
       .then((r) => r.json())
       .then((j) => {
+        if (gen !== generation) return; // stale: installs neither a verdict, a miss nor a cooldown
         if (j?.ok && sameWorkspace(j.cwd, cwd)) { resolved.set(key, typeof j.path === "string" ? j.path : null); retryAt.delete(key); }
-        else retryAt.set(key, Date.now() + RETRY_MS); // error or another workspace's answer: not a verdict
+        else retryLater(); // error or another workspace's answer: not a verdict
       })
-      .catch(() => { retryAt.set(key, Date.now() + RETRY_MS); })
+      .catch(retryLater)
       .finally(() => {
-        inflight.delete(key);
-        if (resolved.get(key)) notify(); // a miss changes nothing on screen
+        if (gen === generation) inflight.delete(key);
+        if (gen !== generation || resolved.get(key)) notify(); // stale: subscribers ask again under the new generation; a miss changes nothing on screen
       });
   }
   return undefined;
 }
-/** An authoritative workspace update or a reconnect: every unresolved (null) verdict is asked again, positives for this workspace stay keyed. */
+/** An authoritative workspace update or a reconnect: every unresolved verdict and cooldown is dropped and in-flight answers go stale; positives stay keyed. */
 export function invalidateBareNameMisses() {
-  let any = false;
-  for (const [k, v] of resolved) if (v === null) { resolved.delete(k); any = true; }
-  if (retryAt.size) { retryAt.clear(); any = true; }
-  if (any) notify();
+  generation++;
+  for (const [k, v] of resolved) if (v === null) resolved.delete(k);
+  retryAt.clear();
+  inflight.clear();
+  for (const t of timers) clearTimeout(t);
+  timers.clear();
+  notify();
 }
-export const _resetBareNames = () => { resolved.clear(); inflight.clear(); retryAt.clear(); };
+export const _resetBareNames = () => { generation++; resolved.clear(); inflight.clear(); retryAt.clear(); for (const t of timers) clearTimeout(t); timers.clear(); };
 
 /** A markdown link href that points at the local disk (`file:` URL, drive path or UNC), not the web. */
 export const isLocalHref = (href: string) => /^(?:file:|[A-Za-z]:[\x5c/]|[\x5c/]{2})/i.test(href.trim());

@@ -25,7 +25,7 @@ import { RefLink } from "./RefPopover";
 import { openRightDockTab } from "./RightDock";
 import { perfEndPainted, perfSendEvent } from "./perf";
 import { TIMELINE_FILTERS, adjacentPrompt, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, type SearchLocation, type TimelineFilter, type TimelinePrompt } from "./timelineFilter";
-import { BARE_NAME_RE, BARE_PATH_RE, bareNamesVersion, isAbsInlinePath, isLocalHref, localLinkTarget, lookupBareName, parseFileToken, parseInlineCodePath, subscribeBareNames } from "./fileLinks";
+import { BARE_NAME_RE, BARE_PATH_RE, bareNamesVersion, isAbsInlinePath, isLocalHref, localLinkTarget, literalClickTarget, lookupBareName, parseFileToken, parseInlineCodePath, subscribeBareNames } from "./fileLinks";
 import { toolStartsExpanded, usePref } from "./prefs";
 import { TOOL_OUTPUT_FOLD_LINES, diffStats, foldLines, formatDuration, summarizeTools, toolDurationMs, toolKind, toolTarget } from "./toolRows";
 import { groupToolRuns, isFailedTool, isRunExpanded, isSubAgentTool, toggleRunExpanded, toolRunToggleKey, type ToolRunGroup } from "./toolRuns";
@@ -322,8 +322,11 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
         bareHit = hit;
         tgt = hit ? { ...tgt, path: hit } : null;
       }
-      const ilit = tgt && !tgt.isDir ? (bareHit ? parseLiteral(bareHit, icwd) : parseTokenLiteral(m[7], icwd)) : null;
-      if (tgt && ilit) tgt = { path: ilit.rel, line: tgt.line, isDir: false }; // the click opens the very path the actions read
+      let ilit: ReturnType<typeof parseLiteral> = null;
+      if (tgt && !tgt.isDir) {
+        if (bareHit) { ilit = parseLiteral(bareHit, icwd); tgt = ilit ? { path: ilit.rel, line: tgt.line, isDir: false } : null; }
+        else { const r = literalClickTarget(tgt, m[7], icwd); ilit = r.lit; tgt = r.tgt; } // the click opens the very path the actions read
+      } else if (tgt) tgt = literalClickTarget(tgt, m[7], icwd).tgt;
       const sha = tgt ? null : parseCommitToken(m[7]);
       const commitCwd = sha && agentId ? getAgentCwd(agentId) : undefined;
       const ref = !tgt && !sha && citing ? parseContextRef(m[7]) : null;
@@ -364,8 +367,7 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
       const raw = (m[11] ?? m[14]) as string;
       const tgt0 = parseFileToken(raw);
       const pcwd = agentId ? getAgentCwd(agentId) : undefined;
-      const plit = tgt0 && !tgt0.isDir ? parseTokenLiteral(raw, pcwd) : null;
-      const tgt = tgt0 && plit ? { path: plit.rel, line: tgt0.line, isDir: false } : tgt0; // line is metadata; the path is the literal
+      const { tgt, lit: plit } = literalClickTarget(tgt0, raw, pcwd); // line is metadata; the path is the literal
       nodes.push(
         tgt ? (
           <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(plit, pcwd)}
@@ -390,8 +392,7 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
       // bare repo path
       const tgt0 = parseFileToken(m[17]);
       const qcwd = agentId ? getAgentCwd(agentId) : undefined;
-      const qlit = tgt0 && !tgt0.isDir ? parseTokenLiteral(m[17], qcwd) : null;
-      const tgt = tgt0 && qlit ? { path: qlit.rel, line: tgt0.line, isDir: false } : tgt0;
+      const { tgt, lit: qlit } = literalClickTarget(tgt0, m[17], qcwd);
       nodes.push(
         tgt ? (
           <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(qlit, qcwd)}
@@ -763,7 +764,7 @@ function SummaryWithLinks({ text, cwd, rawPath }: { text: string; cwd?: string; 
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
     if (m.index > last) parts.push(<span key={ki++} className="muted">{text.slice(last, m.index)}</span>);
-    const tgt = parseFileToken(m[0]);
+    const { tgt } = literalClickTarget(parseFileToken(m[0]), m[0], cwd);
     parts.push(
       tgt ? (
         <button key={ki++} className="tl-file-link" data-testid="tl-file-link"

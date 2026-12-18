@@ -15,6 +15,7 @@ import { demoAgents, demoArchived, demoProviderUsage, demoWorkspaces } from "./d
 import { perfRecord, perfSendBegin, perfSendResolved } from "./perf";
 import { addPending, failPending, markDelivered, retryPending } from "./pendingSend";
 import { invalidateBareNameMisses } from "./fileLinks";
+import { clearAgentCwd } from "./attachments";
 
 // DEMO lives in a leaf module (see demoFlag.ts); re-exported for existing importers.
 export { DEMO };
@@ -63,7 +64,7 @@ function flush() {
     const agents = new Map(state.agents);
     for (const [id, a] of pendingAgents) {
       if (a) agents.set(id, a);
-      else agents.delete(id);
+      else { agents.delete(id); clearAgentCwd(id); }
     }
     pendingAgents.clear();
     state = { ...state, agents };
@@ -109,6 +110,7 @@ export function removeLocalAgent(agentId: string) {
   const existing = agents.get(agentId);
   pendingAgents.delete(agentId);
   agents.delete(agentId);
+  clearAgentCwd(agentId);
   const archivedAgents = new Map(state.archivedAgents);
   if (existing) {
     archivedAgents.set(agentId, {
@@ -141,6 +143,7 @@ function applyRoster(list: PaseoAgent[], archivedIds: string[], snapshot: boolea
     if (!isRunnerId(id) || live.has(id)) continue;
     pendingAgents.delete(id);
     (agents ??= new Map(state.agents)).delete(id);
+    clearAgentCwd(id);
     if (!archivedIds.includes(id)) continue;
     noteLocalRemove(id);
     (archivedAgents ??= new Map(state.archivedAgents)).set(id, { ...existing, status: "closed", archivedAt: new Date().toISOString() } as PaseoAgent);

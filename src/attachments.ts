@@ -173,6 +173,10 @@ export function setAgentCwd(id: string, cwd: string | undefined) {
   cwds.set(id, cwd);
   if (changed) queueMicrotask(invalidateBareNameMisses); // an authoritative workspace update: unresolved lookups are asked again (called during render, so deferred)
 }
+/** The roster no longer has this agent: forget its workspace so nothing resolves against a stale one. */
+export function clearAgentCwd(id: string) {
+  if (cwds.delete(id)) queueMicrotask(invalidateBareNameMisses);
+}
 export function getAgentCwd(id: string): string | undefined {
   return cwds.get(id);
 }

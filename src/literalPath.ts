@@ -13,6 +13,23 @@ export type LiteralPath = { raw: string; platform: Platform; rel: string; name: 
 const WIN_ABS = /^(?:[A-Za-z]:[\\/]|\\\\)/;
 export const platformOf = (cwd: string): Platform => (WIN_ABS.test(cwd) ? "win" : "posix");
 
+/**
+ * The ONE workspace-identity comparison (browser side). Platform-aware: a drive/UNC path is Windows (separators
+ * interchangeable, case-insensitive); anything else is POSIX where `\\` is a literal name character, never a separator,
+ * and case matters. Only trailing slashes are ignored. Mixed platforms are never the same workspace.
+ */
+export function sameWorkspace(a: unknown, b: unknown): boolean {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  const pa = platformOf(a), pb = platformOf(b);
+  if (pa !== pb) return false;
+  if (pa === "win") {
+    const n = (x: string) => x.replaceAll("\\", "/").replace(/\/+$/, "").toLowerCase();
+    return n(a) === n(b);
+  }
+  const n = (x: string) => x.replace(/\/+$/, "");
+  return n(a) === n(b);
+}
+
 /** Parse `raw` (absolute inside `cwd`, or relative to it) into a literal workspace-relative path, or null if it is unsafe/outside. */
 export function parseLiteral(raw: string, cwd: string | undefined): LiteralPath | null {
   if (typeof raw !== "string" || !raw || !cwd || raw.includes("\0")) return null;

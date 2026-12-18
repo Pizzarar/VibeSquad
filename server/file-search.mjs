@@ -84,7 +84,8 @@ const clip = (text) => {
   const t = text.replace(/\r$/, "");
   return t.length > SEARCH_MAX_LINE ? `${t.slice(0, SEARCH_MAX_LINE)}…` : t;
 };
-const slash = (p) => p.replace(/\\/g, "/").replace(/^\.\//, "");
+// Backslash is a separator only on Windows; on POSIX it is a literal file-name character (rewriting it invents paths).
+const slash = (p) => (process.platform === "win32" ? p.replace(/\\/g, "/") : p).replace(/^\.\//, "");
 
 /** One `git grep -z --column` line: file\0line\0col\0text. */
 export function parseGitGrepLine(line) {
@@ -821,7 +822,7 @@ export function handleFsWatch(req, res, roots, sendJson) {
 /** Repo paths whose basename equals `name`; only an unambiguous single hit resolves. */
 export function resolveBareName(files, name) {
   const want = String(name ?? "");
-  if (!want || /[\/]/.test(want)) return { path: null, count: 0 };
+  if (!want || /[\/]/.test(want) || (process.platform === "win32" && want.includes("\\"))) return { path: null, count: 0 };
   const hits = files.filter((f) => f === want || f.endsWith(`/${want}`));
   return { path: hits.length === 1 ? hits[0] : null, count: hits.length };
 }
