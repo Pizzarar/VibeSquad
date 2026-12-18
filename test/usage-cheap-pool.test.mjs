@@ -91,7 +91,7 @@ test("M1: a past week with days lacking byPool is partial with a coverage count 
   const ledger = [day(PREV, "opencode-go"), { kind: "day", day: "2026-12-09", totalTokens: 10, inputTokens: 10, outputTokens: 0 }];
   const w = wk(buildCheapPool({ ledger, now: NOW }));
   assert.equal(w.partial, true);
-  assert.deepEqual(w.coverage, { ledgerDays: 2, daysMissingPoolSplit: 1 });
+  assert.deepEqual(w.coverage, { ledgerDays: 2, daysMissingPoolSplit: 1, daysRunnerFilled: 0 });
   assert.match(usageToMarkdown({ cheapPool: buildCheapPool({ ledger, now: NOW }) }), /2026-W50 \(partial\) \(1 day\(s\) lack pool split\)/);
   assert.equal(wk(buildCheapPool({ ledger: [day(PREV, "opencode-go")], now: NOW })).partial, false);
 });
@@ -187,4 +187,34 @@ test("r2 L1: baseline $ is order-independent (three fresh-input rows, 638 + 1 + 
   const a = wk(buildCheapPool({ ledger: rows, now: NOW })), b = wk(buildCheapPool({ ledger: [...rows].reverse(), now: NOW }));
   assert.equal(a.claudeEquivUsd, b.claudeEquivUsd);
   assert.equal(a.claudeEquivUsd, 0.02);
+});
+
+// usa-126 r3 M1: runner day rows fill missing per-pool splits when totals reconcile.
+const mixedLedger = () => [poolDay(PREV, { "opencode-go": split({ totalTokens: 1e6 }), claude: split({ totalTokens: 1e6 }) }, { totalTokens: 2e6, inputTokens: 1e6, outputTokens: 1e6, freshInputTokens: 1e6 })];
+const runnerDay = (goTotal) => poolDay(PREV, {
+  "opencode-go": split({ totalTokens: goTotal, inputTokens: 1e6, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 1e6, cacheWriteTokens: 0 }),
+});
+
+test("r3 M1: ledger-only mixed day is null; runner split with reconciling totals prices it (runner-filled), no double count", () => {
+  const none = wk(buildCheapPool({ ledger: mixedLedger(), now: NOW }));
+  assert.equal(none.claudeEquivUsd, null);
+  assert.equal(none.pricing, "ledger-only");
+  const w = wk(buildCheapPool({ ledger: mixedLedger(), runnerDays: [runnerDay(1e6)], now: NOW }));
+  assert.equal(w.pricing, "runner-filled");
+  assert.equal(w.coverage.daysRunnerFilled, 1);
+  assert.equal(w.claudeEquivUsd, 0.3); // 1M cache-read at $0.30
+  assert.equal(w.tokens, 1e6); // ledger count kept, runner tokens not added
+  assert.equal(w.runs, 1);
+  const rev = wk(buildCheapPool({ ledger: mixedLedger().reverse(), runnerDays: [runnerDay(1e6)].reverse(), now: NOW }));
+  assert.equal(JSON.stringify(rev), JSON.stringify(w));
+});
+
+test("r3 M1: non-reconciling totals stay null; pruned (absent) runner stays null", () => {
+  const bad = wk(buildCheapPool({ ledger: mixedLedger(), runnerDays: [runnerDay(999999)], now: NOW }));
+  assert.equal(bad.claudeEquivUsd, null);
+  assert.equal(bad.gptEquivUsd, null);
+  assert.equal(bad.pricing, "ledger-only");
+  const pruned = wk(buildCheapPool({ ledger: mixedLedger(), runnerDays: [], now: NOW }));
+  assert.equal(pruned.claudeEquivUsd, null);
+  assert.equal(pruned.pricing, "ledger-only");
 });

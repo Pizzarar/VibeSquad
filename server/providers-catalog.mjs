@@ -3684,15 +3684,18 @@ function cpPoolRatePerToken(day, pk, rates) {
 
 /** Per ISO week (last 4, current one flagged partial): cheap-pool runs/tokens, priced against Claude/GPT mid-tier at the day's token mix,
  * plus first-try review PASS rate over units those pools implemented. Unknown inputs give null, never 0. Deterministic order. */
-export function buildCheapPool({ ledger = [], subscriptions = new Map(), limits = [], now = Date.now(), since = null, until = null, squad = null } = {}) {
+export function buildCheapPool({ ledger = [], runnerDays = [], subscriptions = new Map(), limits = [], now = Date.now(), since = null, until = null, squad = null } = {}) {
   const cur = cpWeekStartMs(now);
   const weeks = [];
+  // usa-126 r3 M1: runner day rows (same shape as ledger day rows) fill missing per-pool token splits when the pool's total tokens reconcile.
+  const runnerByDay = new Map();
+  for (const r of runnerDays) if (r?.kind === "day" && r.day && r.byPool && typeof r.byPool === "object" && !runnerByDay.has(r.day)) runnerByDay.set(r.day, r);
   for (let k = 3; k >= 0; k--) {
     const from = cur - k * 7 * 86400_000, to = from + 7 * 86400_000;
     const inW = (ms) => Number.isFinite(ms) && ms >= from && ms < to;
     const days = ledger.filter((r) => r?.kind === "day" && inW(cpDayMs(r.day)) && (!since || r.day >= since) && (!until || r.day <= until));
     const metered = { go: 0, direct: 0 }; // integer micro-dollars: order-independent sums, rounded once (L1)
-    let runs = 0, tokens = 0, peak = 0, turns = 0, unpricedGo = false, unpricedDirect = false, claude = 0, gpt = 0, planDay = false, equivKnown = true, any = false, missing = 0;
+    let runs = 0, tokens = 0, peak = 0, turns = 0, unpricedGo = false, unpricedDirect = false, claude = 0, gpt = 0, planDay = false, equivKnown = true, any = false, missing = 0, filled = 0;
     const pools = {};
     const sub = subscriptions.get(CHEAP_POOL_SUBSCRIPTION);
     for (const d of days) {
@@ -3716,7 +3719,15 @@ export function buildCheapPool({ ledger = [], subscriptions = new Map(), limits 
           if (p.unpricedTurns) { if (goPool) unpricedGo = true; else unpricedDirect = true; }
         }
         if (pt > 0) {
-          const cr = cpPoolRatePerToken(d, pk, CHEAP_BASELINE_RATES.claude), gr = cpPoolRatePerToken(d, pk, CHEAP_BASELINE_RATES.gpt);
+          let cr = cpPoolRatePerToken(d, pk, CHEAP_BASELINE_RATES.claude), gr = cpPoolRatePerToken(d, pk, CHEAP_BASELINE_RATES.gpt);
+          if (cr === null || gr === null) {
+            const rp = runnerByDay.get(d.day)?.byPool?.[pk];
+            if (rp && Number(rp.totalTokens) === pt) { // reconciled: same day/pool total, so the runner split prices the ledger's count (never added on top)
+              const rd = { byPool: { [pk]: { ...rp, totalTokens: pt } } };
+              const cr2 = cpPoolRatePerToken(rd, pk, CHEAP_BASELINE_RATES.claude), gr2 = cpPoolRatePerToken(rd, pk, CHEAP_BASELINE_RATES.gpt);
+              if (cr2 !== null && gr2 !== null) { cr = cr2; gr = gr2; filled++; }
+            }
+          }
           if (cr === null || gr === null) equivKnown = false; else { claude += Math.round(pt * cr * 1e6); gpt += Math.round(pt * gr * 1e6); } // integer micro-dollars: order-independent (r2 L1)
         }
       }
@@ -3730,7 +3741,8 @@ export function buildCheapPool({ ledger = [], subscriptions = new Map(), limits 
     const n = reviewed.length;
     weeks.push({
       week: isoWeek(from), partial: k === 0 || missing > 0,
-      coverage: { ledgerDays: days.length, daysMissingPoolSplit: missing },
+      coverage: { ledgerDays: days.length, daysMissingPoolSplit: missing, daysRunnerFilled: filled },
+      pricing: filled > 0 ? "runner-filled" : "ledger-only",
       peakDailyAgents: any ? peak : null, runs: any ? runs : null, tokens: any ? tokens : null,
       pools: Object.fromEntries(Object.keys(pools).sort().map((k2) => [k2, pools[k2]])),
       actualUsd: actual === null ? null : cpR2(actual),
@@ -5659,7 +5671,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     byWorkflow,
     measuredCohorts,
     savings,
-    cheapPool: buildCheapPool({ ledger, subscriptions: usageSubscriptions(home), limits: limitRows, now: now(), since, until, squad }),
+    cheapPool: buildCheapPool({ ledger, runnerDays: buildLedgerSnapshot(merged, rows, aggAgents).filter((r) => r.kind === "day"), subscriptions: usageSubscriptions(home), limits: limitRows, now: now(), since, until, squad }),
     cohorts,
     burstCohorts,
     floor,
