@@ -65,11 +65,12 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
     <section className={`proposal-apply-card state-${stale ? "stale" : state}`} data-testid="proposal-apply-card" data-proposal-id={proposal.id}
       data-revision={proposal.revision} aria-label={`Proposal ${proposal.id} revision ${proposal.revision}`}>
       <header className="proposal-apply-head">
-        <h4 className="proposal-apply-title">{clip(proposal.title, 120)}</h4>
+        <h4 className="proposal-apply-title">{proposal.title}</h4>
         <code className="proposal-apply-id" data-testid="proposal-apply-id">{proposal.id} r{proposal.revision}</code>
       </header>
       <p className="proposal-apply-meta muted">{proposal.status} · <span data-testid="proposal-apply-state">{stateLabel}</span> · lane {item.laneId}</p>
       {laneNote && <p className="proposal-apply-lane-note muted" data-testid="proposal-apply-lane-note">{laneNote}</p>}
+      {proposal.summary && <p className="proposal-apply-summary muted" data-testid="proposal-apply-summary">{proposal.summary}</p>}
       {direction && <p className="proposal-apply-direction" data-testid="proposal-apply-direction">{direction}</p>}
       {cut && <p className="proposal-apply-error" role="alert" data-testid="proposal-apply-cut">Direction is too long to show in full. Open it in Proposals to read the whole text before applying.</p>}
       {caps.length > 0 && <p className="proposal-apply-caps" data-testid="proposal-apply-caps">Caps: {caps.join(" · ")}</p>}
@@ -86,6 +87,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
               <li key={c.field}>{fieldLabel(c.field)}:
                 {c.hunks.map((h, i) => (
                   <div key={i} className="proposal-apply-hunk" data-testid="proposal-apply-hunk">
+                    {h.label && <strong className="proposal-apply-hunk-label">{h.label}: </strong>}
                     {h.ws && <em className="proposal-apply-ws">whitespace only </em>}
                     {h.lead && <span className="proposal-apply-ctx">{h.lead}</span>}
                     {h.before && <del>{h.before}</del>}{h.before && h.after && " → "}{h.after && <ins>{h.after}</ins>}

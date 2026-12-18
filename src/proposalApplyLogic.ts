@@ -83,10 +83,12 @@ export function directionTruncated(promise: ApplyProposal["promise"]): boolean {
  * One changed region. `before`/`after` are the changed words in full (never clipped, they can carry
  * authorization terms); only the unchanged `lead`/`tail` context is capped (ellipsised when cut).
  */
-export type Hunk = { lead: string; before: string; after: string; tail: string; /** True when only whitespace changed; before/after then show each character as a visible mark. */ ws?: boolean };
+export type Hunk = { /** Record and field this hunk belongs to, e.g. "cmp-1 proposed". */ label?: string; lead: string; before: string; after: string; tail: string; /** True when only whitespace changed; before/after then show each character as a visible mark. */ ws?: boolean };
 /** `full*` hold the whole old and new text so the card can always show everything. */
 export type FieldChange = { field: string; hunks: Hunk[]; fullBefore: string; fullAfter: string; /** True when the hunks already show both values whole, so no full-text disclosure is needed. */ complete: boolean };
 const CONTEXT_WORDS = 6;
+/** Max LCS table cells per field diff (about 1 MB); larger middles fall back to one whole-text replacement. */
+const LCS_CELLS = 250_000;
 /** Unchanged gaps up to this many tokens (words and spaces) are shown once, split between the two neighbouring hunks. */
 const GAP_MERGE = 2 * CONTEXT_WORDS + 2;
 
@@ -99,6 +101,11 @@ export function visibleWhitespace(text: string): string {
   return text.replace(/\s/gu, (c) => c === " " ? "␠" : c === "\t" ? "⇥" : c === "\n" ? "↵" : c === "\r" ? "⏎"
     : `⟦U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟧`);
 }
+/** Zero-width, bidi and other format/control characters that render as nothing: shown as labelled marks so a changed path never looks unchanged. */
+const INVISIBLE = /[\p{Cf}\p{Cc}\u180E\u034F\u115F\u1160\u3164\uFFA0]/gu;
+const HAS_INVISIBLE = new RegExp(INVISIBLE.source, "u");
+const hex = (c: string) => `⟦U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟧`;
+export const labelInvisible = (t: string) => t.replace(INVISIBLE, (c) => /\s/u.test(c) ? c : hex(c));
 const isBlank = (t: string) => t.trim() === "";
 /** Edge whitespace that differs between the two sides is marked, and so is any interior run other than one plain space. */
 function markMixed(before: string, after: string): [string, string] {
@@ -125,19 +132,25 @@ export function diffHunks(a: string, b: string): Hunk[] {
   const mx = x.slice(p, x.length - s);
   const my = y.slice(p, y.length - s);
   const n = mx.length, m = my.length;
-  // lcs[i][j] = LCS length of mx[i..] and my[j..]
-  const lcs: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
-  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
-    lcs[i][j] = mx[i] === my[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
-  }
-  // Ops over the whole token streams: eq / del / ins, in order.
   type Op = { k: "eq" | "del" | "ins"; t: string };
   const ops: Op[] = x.slice(0, p).map((t) => ({ k: "eq" as const, t }));
-  let i = 0, j = 0;
-  while (i < n || j < m) {
-    if (i < n && j < m && mx[i] === my[j]) { ops.push({ k: "eq", t: mx[i] }); i++; j++; }
-    else if (j < m && (i >= n || lcs[i][j + 1] >= lcs[i + 1][j])) ops.push({ k: "ins", t: my[j++] });
-    else ops.push({ k: "del", t: mx[i++] });
+  if ((n + 1) * (m + 1) > LCS_CELLS) {
+    // Too large to align word by word: the whole differing middle is one replaced region, shown in full.
+    if (n) ops.push({ k: "del", t: mx.join("") });
+    if (m) ops.push({ k: "ins", t: my.join("") });
+  } else {
+    // lcs[i * w + j] = LCS length of mx[i..] and my[j..]; one bounded allocation.
+    const w = m + 1;
+    const lcs = new Uint32Array((n + 1) * w);
+    for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
+      lcs[i * w + j] = mx[i] === my[j] ? lcs[(i + 1) * w + j + 1] + 1 : Math.max(lcs[(i + 1) * w + j], lcs[i * w + j + 1]);
+    }
+    let i = 0, j = 0;
+    while (i < n || j < m) {
+      if (i < n && j < m && mx[i] === my[j]) { ops.push({ k: "eq", t: mx[i] }); i++; j++; }
+      else if (j < m && (i >= n || lcs[i * w + j + 1] >= lcs[(i + 1) * w + j])) ops.push({ k: "ins", t: my[j++] });
+      else ops.push({ k: "del", t: mx[i++] });
+    }
   }
   for (const t of x.slice(x.length - s)) ops.push({ k: "eq", t });
 
@@ -176,7 +189,7 @@ export function diffHunks(a: string, b: string): Hunk[] {
     const tail = idx + 1 < regions.length && gapAfter <= GAP_MERGE ? ctxAfter(r.end, Math.ceil(gapAfter / 2), nextStart, true) : ctxAfter(r.end, CONTEXT_WORDS, nextStart);
     if (isBlank(r.before) && isBlank(r.after)) return { lead, before: visibleWhitespace(r.before), after: visibleWhitespace(r.after), tail, ws: true };
     const [mb, ma] = markMixed(r.before, r.after);
-    return { lead, before: mb, after: ma, tail };
+    return { lead, before: labelInvisible(mb), after: labelInvisible(ma), tail };
   });
   return hunks;
 }
@@ -194,14 +207,26 @@ export const correctionsText = (p: ApplyProposal) => (p.corrections ?? []).map((
 
 const KNOWN_KEYS = new Set(["id", "title", "summary", "status", "revision", "promise", "buildAuthorization", "targetSha", "corrections",
   "assumptions", "comparisons", "dissents", "refs", "createdAt", "updatedAt"]);
-/** Stable one-line-per-record rendering so edits to records outside the promise show up in the diff. */
-function recordLines(list: unknown): string {
-  if (!Array.isArray(list)) return "";
-  return list.map((r) => {
-    if (!r || typeof r !== "object") return String(r);
-    const { updatedAt: _u, createdAt: _c, ...rest } = r as Record<string, unknown>;
-    return Object.keys(rest).sort().map((k) => `${k}=${typeof rest[k] === "string" ? rest[k] : JSON.stringify(rest[k])}`).join("; ");
-  }).join("\n");
+const LIST_FIELDS = ["assumptions", "comparisons", "dissents"] as const;
+const isList = (f: string) => (LIST_FIELDS as readonly string[]).includes(f);
+type RecordFields = Map<string, string>;
+/** Records keyed by id (or position when there is none), each field's value kept apart so no two edits can serialize alike. */
+function recordMap(list: unknown): Map<string, RecordFields> {
+  const out = new Map<string, RecordFields>();
+  if (!Array.isArray(list)) return out;
+  list.forEach((r, i) => {
+    const base = r && typeof r === "object" && typeof (r as Record<string, unknown>).id === "string" ? String((r as Record<string, unknown>).id) : `#${i + 1}`;
+    let key = base;
+    for (let n = 2; out.has(key); n++) key = `${base}~${n}`;
+    const fields: RecordFields = new Map();
+    if (!r || typeof r !== "object") fields.set("value", String(r));
+    else for (const [k, v] of Object.entries(r as Record<string, unknown>)) {
+      if (k === "updatedAt" || k === "createdAt" || v === undefined) continue;
+      fields.set(k, typeof v === "string" ? v : JSON.stringify(v));
+    }
+    out.set(key, fields);
+  });
+  return out;
 }
 function otherRecords(p: ApplyProposal): string {
   return Object.keys(p).filter((k) => !KNOWN_KEYS.has(k) && p[k] !== undefined).sort().map((k) => `${k}: ${JSON.stringify(p[k])}`).join("\n");
@@ -221,18 +246,39 @@ function fieldsOf(p: ApplyProposal, keys: string[]): Record<string, string> {
   for (const k of keys) out[`cap:${k}`] = capRaw(promise, k);
   out.deadline = text(promise?.deadlineAt);
   out.corrections = correctionsText(p);
-  out.assumptions = recordLines(p.assumptions);
-  out.comparisons = recordLines(p.comparisons);
-  out.dissents = recordLines(p.dissents);
   out.refs = Array.isArray(p.refs) ? p.refs.join("\n") : "";
   out.other = otherRecords(p);
   return out;
 }
 
-function changeOf(field: string, before: string, after: string): FieldChange {
-  const hunks = diffHunks(before, after);
-  const complete = hunks.map((h) => h.lead + h.before + h.tail).join("") === before && hunks.map((h) => h.lead + h.after + h.tail).join("") === after;
-  return { field, hunks, fullBefore: before, fullAfter: after, complete };
+type Entry = { label?: string; before: string; after: string };
+function entryHunks(e: Entry): { hunks: Hunk[]; complete: boolean } {
+  const hunks = diffHunks(e.before, e.after).map((h) => (e.label ? { ...h, label: e.label } : h));
+  const whole = hunks.map((h) => h.lead + h.before + h.tail).join("") === e.before && hunks.map((h) => h.lead + h.after + h.tail).join("") === e.after;
+  return { hunks, complete: whole && !HAS_INVISIBLE.test(e.before + e.after) };
+}
+
+function changeOf(field: string, entries: Entry[]): FieldChange {
+  const parts = entries.map(entryHunks);
+  const line = (e: Entry, v: string) => (e.label ? `${e.label}: ${JSON.stringify(v)}` : v);
+  const side = (pick: (e: Entry) => string) => labelInvisible(entries.map((e) => line(e, pick(e))).join("\n"));
+  return { field, hunks: parts.flatMap((q) => q.hunks), fullBefore: side((e) => e.before), fullAfter: side((e) => e.after), complete: parts.every((q) => q.complete) };
+}
+
+/** Per record, per field changes for a list of stored records; unchanged records cost one string compare per field. */
+function listEntries(before: unknown, after: unknown): Entry[] {
+  const a = recordMap(before), b = recordMap(after);
+  const keys = [...new Set([...a.keys(), ...b.keys()])];
+  const out: Entry[] = [];
+  for (const key of keys) {
+    const x = a.get(key), y = b.get(key);
+    if (!x || !y) out.push({ label: `${key} (record)`, before: x ? "present" : "absent", after: y ? "present" : "absent" });
+    for (const f of [...new Set([...(x?.keys() ?? []), ...(y?.keys() ?? [])])].sort()) {
+      const bv = x?.get(f), av = y?.get(f);
+      if (bv !== av) out.push({ label: `${key} ${f}`, before: bv ?? "", after: av ?? "" });
+    }
+  }
+  return out;
 }
 
 /** Field-level diff between the revision the owner saw and the one now on disk. */
@@ -240,7 +286,16 @@ export function revisionDiff(before: ApplyProposal, after: ApplyProposal): Field
   const keys = capKeys(before.promise, after.promise);
   const a = fieldsOf(before, keys);
   const b = fieldsOf(after, keys);
-  return Object.keys(a).flatMap((field) => a[field] === b[field] ? [] : [changeOf(field, a[field], b[field])]);
+  const scalar = Object.keys(a).flatMap((field) => a[field] === b[field] ? [] : [changeOf(field, [{ before: a[field], after: b[field] }])]);
+  const lists = LIST_FIELDS.flatMap((f) => {
+    const entries = listEntries(before[f], after[f]);
+    return entries.length ? [changeOf(f, entries)] : [];
+  });
+  // Keep the stored field order: lists sit between corrections and refs.
+  const order = ["corrections", "assumptions", "comparisons", "dissents", "refs", "other"];
+  const all = [...scalar, ...lists];
+  const rank = (f: string) => { const i = order.indexOf(f); return i < 0 ? -1 : i; };
+  return all.sort((p, q) => rank(p.field) - rank(q.field));
 }
 
 /** Every term the owner is authorizing, exactly as stored, for the card to show before Apply. */

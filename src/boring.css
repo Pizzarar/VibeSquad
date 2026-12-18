@@ -3016,7 +3016,8 @@ html[data-vibe="boring"] .boring-decision-desk > .boring-needs-you .boring-needs
 /* ProposalApplyCard (@desk A2 idea-2694) */
 html[data-vibe="boring"] .proposal-apply-card { display: grid; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; }
 html[data-vibe="boring"] .proposal-apply-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; min-width: 0; }
-html[data-vibe="boring"] .proposal-apply-title { margin: 0; font-size: 14px; min-width: 0; }
+html[data-vibe="boring"] .proposal-apply-title { margin: 0; font-size: 14px; min-width: 0; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .proposal-apply-summary { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 html[data-vibe="boring"] .proposal-apply-id { font-size: 12px; white-space: nowrap; }
 html[data-vibe="boring"] .proposal-apply-card p { margin: 0; }
 html[data-vibe="boring"] .proposal-apply-diff { border-left: 3px solid var(--st-attn, #ffc15e); background: var(--st-attn-bg, #ffc46c1a); padding: 6px 8px; border-radius: 4px; }
