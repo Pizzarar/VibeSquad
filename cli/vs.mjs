@@ -723,7 +723,7 @@ Usage:
     Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision from the last 15 minutes. Issue it with vs log decision "review-override-auth caller=<agent-id> lane=<lane-id>"
   vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (--profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
   vs restart [--dry-run] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
-  vs restart request <tip> [--deadline <min, default 30>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] | vs restart status [--json] | vs restart abort [--reason "<why>"] | vs restart extend <min>   request/abort/extend: OWNER/Overlord only. extend (idea-673) pushes an open request's drain deadline out, or a vs restart still waiting for runner idle (its wait deadline and drain); abort while vs restart waits stops it before anything is stopped. Requests drain immediately (--urgent is a compatibility alias, --reason optional). Later tips join the current drain or chain after a ready/firing restart succeeds. Abort or failure cancels the chain.
+  vs restart request <tip> [--deadline <min, default 30>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] | vs restart status [--json] | vs restart abort [--reason "<why>"] | vs restart extend <min>   request/abort/extend: OWNER/Overlord only. extend (idea-673) pushes an open request's drain deadline out, or a vs restart still waiting for runner idle (its wait deadline and drain); abort while vs restart waits stops it before anything is stopped. Requests drain immediately after a quiet period. A successful restart queues normal requests for 15 minutes from its finish. --urgent bypasses the cooldown. Later tips join the current drain or chain after a ready/firing restart succeeds. Abort or failure cancels the chain.
     Only if the owner asks, --window queues for the next fixed UTC window (13:00Z / 21:00Z; VS_RESTART_WINDOWS="HH:MM,HH:MM" overrides). Window requests batch while queued and are refused during a drain or fire. An immediate request promotes queued tips.
     When draining, the server asks every live lead of every Squad (--team-only: yours only; the restart is machine-wide) to drain (naming held background work), marks each lead drained on vs log restart-feedback 'drained restart <tip>' (dead leads count as drained), then fires vs restart once (all drained, or the deadline with the laggards logged) and logs restart-done. No agent turn holds the timer
   ${buddyRestartUsage()}   restart a lane's Buddy via the brainstorm-restart path, or start its first one if it has none (lane lead: its own lane; Overlord: any lane in its Squad; hub Buddy: only a Buddy-less lane's first Buddy in its Squad; owner: any)
@@ -3575,7 +3575,7 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
           : `extend to ${new Date(ctl.extendUntil).toISOString()} written for vs restart pid ${ctl.pid}; it reads it on its next 2 s poll (vs restart status shows the new wait deadline).\n`);
       return 0;
     }
-    process.stdout.write(req.state === "queued" ? `${req.id} (queued for ${req.windowAt}): the drain now runs ${req.deadlineMin} min after the window.\n` : `${req.id} (${req.state}): deadline now ${req.deadline}.\n`);
+    process.stdout.write(req.state === "queued" ? `${req.id} (queued for ${req.cooldownUntil ?? req.windowAt}): the drain now runs ${req.deadlineMin} min after the ${req.cooldownUntil ? "cooldown" : "window"}.\n` : `${req.id} (${req.state}): deadline now ${req.deadline}.\n`);
     return 0;
   }
   if (sub === "abort") {
@@ -3603,7 +3603,7 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
   if (flags.window && env.VS_RESTART_WINDOWS && !rr.parseRestartWindows(env.VS_RESTART_WINDOWS)) process.stderr.write(`vs restart request: warning: VS_RESTART_WINDOWS=${JSON.stringify(String(env.VS_RESTART_WINDOWS).slice(0, 80))} is not a comma list of HH:MM UTC times; using the default windows ${rr.DEFAULT_WINDOWS_UTC.join(", ")}Z\n`);
   let prev = null;
   try { prev = rr.readRestartRequest(vsHome); } catch { prev = null; } // display only: the create below is the locked truth
-  const req = rr.createRestartRequest(vsHome, { tip: flags._[1], requestedBy: by, ...where, needs: flags.needs ?? "", deadlineMin, scope: flags.teamOnly ? "team" : "all", window: Boolean(flags.window), reason: flags.reason ?? "", env, now: now() });
+  const req = rr.createRestartRequest(vsHome, { tip: flags._[1], requestedBy: by, ...where, needs: flags.needs ?? "", deadlineMin, scope: flags.teamOnly ? "team" : "all", window: Boolean(flags.window), urgent: Boolean(flags.urgent), reason: flags.reason ?? "", env, now: now() });
   if (req.state === "chained") {
     process.stdout.write(`${rr.formatRequestStatus(req, now())}\nAbort or failure of ${req.afterId} cancels this request. Progress: vs restart status\n`);
     return 0;
@@ -3612,17 +3612,22 @@ export async function commandRestartRequest(flags, { identity = null, teams = TE
   const who = req.scope === "team" ? ` of Squad ${req.team}` : " of every Squad (the restart is machine-wide; --team-only limits it to yours)";
   const tips = Array.isArray(req.tips) && req.tips.length > 1 ? ` Batched tips: ${req.tips.join(", ")}.` : "";
   if (req.state === "queued") {
+    if (req.cooldownUntil) {
+      process.stdout.write(`${rr.formatRequestStatus(req, now())}\nProgress: vs restart status\n`);
+      return 0;
+    }
     process.stdout.write(`${req.id} ${folded ? "updated: folded into the queued request" : "queued"} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}) for the restart window ${req.windowAt} (${rr.windowCountdown(req.windowAt, now())}).${tips} ` +
       `Nothing happens before then: no lead is asked and no background work is held; further --window requests fold into this one. At the window the server sends the drain ask to every live lead${who}, ` +
       `fires vs restart once all have logged restart-feedback 'drained restart ${req.tip}' (or ${req.deadlineMin} min after the window, naming who did not), and logs restart-done. ` +
-      `To drain now: vs restart request ${req.tip}. No timer to hold: end your turn. Progress: vs restart status\n`);
+      `To drain now: vs restart request ${req.tip} --urgent. No timer to hold: end your turn. Progress: vs restart status\n`);
     return 0;
   }
   if (prev?.id === req.id && !folded) {
     process.stdout.write(`${req.id} folded into active drain (tip ${req.tip}, deadline ${req.deadline}${req.reason ? `, reason: ${req.reason}` : ""}).${tips} Existing drain acknowledgments still count. Progress: vs restart status\n`);
     return 0;
   }
-  process.stdout.write(`${req.id} ${folded ? `promoted the queued request (window ${req.windowAt}) to drain NOW` : "draining NOW"} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}, deadline ${req.deadline}${req.reason ? `, reason: ${req.reason}` : ""}).${tips} The server sends the drain ask to every live lead${who} within ~${rr.TICK_MS / 1000}s, ` +
+  const queuedFor = req.cooldownUntil ? `cooldown until ${req.cooldownUntil}` : `window ${req.windowAt}`;
+  process.stdout.write(`${req.id} ${folded ? `promoted the queued request (${queuedFor}) to drain NOW` : "draining NOW"} (tip ${req.tip}${req.needs ? `, needs ${req.needs}` : ""}, deadline ${req.deadline}${req.reason ? `, reason: ${req.reason}` : ""}).${tips} The server sends the drain ask to every live lead${who} within ~${rr.TICK_MS / 1000}s, ` +
     `fires vs restart once all have logged restart-feedback 'drained restart ${req.tip}' (or at the deadline, naming who did not), and logs restart-done. No timer to hold: end your turn. Progress: vs restart status\n`);
   return 0;
 }
@@ -3662,7 +3667,9 @@ export async function commandRestart(flags, { spawnFn = null, identity = null, t
   if (!flags.dryRun) {
     try {
       const open = (await import("../server/restart-request.mjs")).readRestartRequest(vsHome);
-      if (open?.state === "queued") {
+      if (open?.state === "queued" && open.cooldownUntil) {
+        process.stderr.write(`vs restart: warning: restart request ${open.id} (tip ${open.tip}) is queued until ${open.cooldownUntil}; this manual restart goes ahead now, and the queued request will still drain and restart again unless you vs restart abort it.\n`);
+      } else if (open?.state === "queued") {
         // idea-674: the queued request still fires its own restart at its window unless aborted.
         process.stderr.write(`vs restart: warning: restart request ${open.id} (tip ${open.tip}) is queued for the restart window ${open.windowAt}; this manual restart goes ahead now, and the window will still drain and restart again unless you vs restart abort it.
 `);

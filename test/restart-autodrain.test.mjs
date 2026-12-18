@@ -420,3 +420,126 @@ test("idea-2626: a dead primary cannot mask a live full suite in the legacy dire
   writeFileSync(paths.legacyLock, JSON.stringify({ full: true, pid: 102 }));
   assert.equal(slots.liveFullSuite({ paths, alive: (pid) => pid === 102 }).pid, 102);
 });
+
+test("idea-2546: normal requests fold during a fixed cooldown measured from finishedAt", async () => {
+  const home = tmp(), holds = [];
+  const w = world(home, { held: NO_HELD(), drain: { set(req) { holds.push(req.id); }, clear() {} } });
+  const loop = w.loop();
+  assert.equal(request(home).state, "requested");
+  assert.equal((await loop.tick()).state, "firing", "first drain fires immediately");
+  const finishedAt = T0 + 4 * MIN;
+  const due = finishedAt + 15 * MIN;
+  writeResult(home, T0, { ok: true, finishedAt: new Date(finishedAt).toISOString() });
+  w.now = finishedAt + 3 * MIN;
+  assert.equal((await loop.tick()).state, "done");
+
+  const first = request(home, { now: w.now, tip: "second" });
+  assert.equal(first.state, "queued");
+  assert.equal(first.cooldownUntil, new Date(due).toISOString());
+  assert.equal(first.requestedAt, undefined);
+  const folded = request(home, { now: due - 1, tip: "third", needs: "runner-restart" });
+  assert.equal(folded.id, first.id);
+  assert.equal(folded.cooldownUntil, first.cooldownUntil);
+  assert.equal(folded.state, "queued");
+  assert.equal(folded.needs, "server-restart,runner-restart");
+  assert.deepEqual(folded.tips, ["second", "third"]);
+  const before = [w.calls.length, w.fires, holds.length];
+  w.now = due - 1;
+  const newLoop = w.loop();
+  assert.equal((await newLoop.tick()).state, "queued");
+  assert.deepEqual([w.calls.length, w.fires, holds.length], before);
+
+  w.now = due;
+  assert.equal((await newLoop.tick()).state, "firing");
+  assert.equal(w.fires, 2);
+  const active = readRestartRequest(home);
+  assert.equal(active.requestedAt, new Date(due).toISOString());
+  assert.equal(active.deadline, new Date(due + 30 * MIN).toISOString());
+});
+
+test("idea-2546: after a success, --window stays opt-in and a request at the cooldown boundary starts immediately", async () => {
+  const home = tmp();
+  const w = world(home, { held: NO_HELD() });
+  const loop = w.loop();
+  request(home);
+  await loop.tick();
+  writeResult(home, T0, { ok: true });
+  assert.equal((await loop.tick()).state, "done");
+  const windowed = request(home, { window: true, windows: ["10:45"], now: T0 + MIN });
+  assert.equal(windowed.state, "queued");
+  assert.equal(windowed.windowAt, "2026-11-19T10:45:00.000Z");
+  assert.equal(windowed.cooldownUntil, undefined);
+  abortRestartRequest(home, { now: T0 + 2 * MIN });
+  const stillCooling = request(home, { now: T0 + 14 * MIN });
+  assert.equal(stillCooling.cooldownUntil, new Date(T0 + 15 * MIN).toISOString(), "an abort does not erase the last success");
+  abortRestartRequest(home, { now: T0 + 14 * MIN });
+  assert.equal(request(home, { now: T0 + 15 * MIN }).state, "requested");
+});
+
+test("idea-2546: a chained request waits through the cooldown and a full suite, then establishes its own cooldown", async () => {
+  const home = tmp(), paths = slots.suitePaths(home);
+  const w = world(home, { held: NO_HELD() });
+  const loop = w.loop();
+  request(home);
+  assert.equal((await loop.tick()).state, "firing");
+  const next = request(home, { tip: "second", now: T0 + MIN });
+  assert.equal(next.state, "chained");
+  w.now = T0 + 2 * MIN;
+  writeResult(home, T0, { ok: true, finishedAt: new Date(w.now).toISOString() });
+  assert.equal((await loop.tick()).state, "queued");
+  const cooldown = T0 + 17 * MIN;
+  assert.equal(readRestartRequest(home).cooldownUntil, new Date(cooldown).toISOString());
+  assert.equal(request(home, { tip: "third", needs: "runner-restart", now: T0 + 3 * MIN }).id, next.id);
+
+  const slot = slots.tryAcquireSlot(paths, { full: true });
+  assert.ok(slot);
+  w.now = cooldown;
+  assert.equal((await loop.tick()).state, "draining");
+  assert.match(formatRequestStatus(readRestartRequest(home), w.now), /waiting for .*full suite/i);
+  assert.equal(w.fires, 1);
+  const folded = request(home, { tip: "fourth", needs: "frontend-reload", now: w.now });
+  assert.equal(folded.id, next.id, "new work can still fold into the activated drain");
+  assert.equal(folded.needs, "server-restart,runner-restart,frontend-reload");
+  slots.finishSlot(paths, slot);
+  assert.equal((await loop.tick()).state, "firing");
+  assert.equal(w.fires, 2);
+  assert.equal((await loop.tick()).state, "firing");
+
+  w.now += 3 * MIN;
+  writeResult(home, cooldown, { ok: true, finishedAt: new Date(w.now).toISOString() });
+  assert.equal((await loop.tick()).state, "done");
+  assert.equal(request(home, { now: w.now }).cooldownUntil, new Date(w.now + 15 * MIN).toISOString());
+});
+
+test("idea-2546: a failed restart finishes without starting a cooldown", async () => {
+  const home = tmp();
+  const w = world(home, { held: NO_HELD() });
+  const loop = w.loop();
+  request(home);
+  assert.equal((await loop.tick()).state, "firing");
+  w.now = T0 + MIN;
+  writeResult(home, T0, { ok: false, finishedAt: new Date(w.now).toISOString(), errors: ["failed to start server"] });
+  assert.equal((await loop.tick()).state, "aborted");
+  assert.equal(request(home, { now: w.now }).state, "requested");
+});
+
+test("idea-2546: an urgent request folded into a chain bypasses cooldown and waits for the full suite", async () => {
+  const home = tmp(), paths = slots.suitePaths(home);
+  const w = world(home, { held: NO_HELD() });
+  const loop = w.loop();
+  request(home);
+  assert.equal((await loop.tick()).state, "firing");
+  const next = request(home, { tip: "second", now: T0 + MIN });
+  assert.equal(request(home, { tip: "urgent", urgent: true, now: T0 + MIN }).id, next.id);
+  assert.equal(request(home, { tip: "latest", now: T0 + MIN }).id, next.id);
+  const slot = slots.tryAcquireSlot(paths, { full: true });
+  assert.ok(slot);
+  w.now = T0 + 2 * MIN;
+  writeResult(home, T0, { ok: true, finishedAt: new Date(w.now).toISOString() });
+  assert.equal((await loop.tick()).state, "requested");
+  assert.equal((await loop.tick()).state, "draining");
+  assert.equal(w.fires, 1);
+  slots.finishSlot(paths, slot);
+  assert.equal((await loop.tick()).state, "firing");
+  assert.equal(w.fires, 2);
+});
