@@ -92,3 +92,22 @@ test("m4 (R6): each full-text disclosure names its field", () => {
   const out = html({ item: { laneId: "l", authorizationState: "none", proposal: b }, reviewed: a });
   assert.match(out, /Show full [^<]*Direction[^<]*comparison/i);
 });
+
+test("R7: literal bracket beside a real zero-width char never collides with a label", () => {
+  const d = (x) => prop({ promise: { ...promise, direction: x } });
+  const base = d("Rename a.csv");
+  const lit = revisionDiff(base, { ...d("Rename \"file⟦U+200B⟧.csv\" only"), revision: 3 })[0];
+  const real = revisionDiff(base, { ...d("Rename \"file⟦​.csv\" only"), revision: 3 })[0];
+  assert.notEqual(lit.fullAfter, real.fullAfter);
+  assert.notEqual(lit.hunks[0].after, real.hunks[0].after);
+  assert.match(real.fullAfter, /\\⟦⟦U\+200B⟧/);
+  assert.match(lit.fullAfter, /\\⟦U\+200B\\⟧/);
+});
+
+test("R7: U+FEFF is labelled in the full comparison, ordinary whitespace is kept", () => {
+  const d = (x) => prop({ promise: { ...promise, direction: x } });
+  const [c] = revisionDiff(d("file.csv\ta"), { ...d("file﻿.csv\ta"), revision: 3 });
+  assert.equal(c.complete, false);
+  assert.match(c.fullAfter, /file⟦U\+FEFF⟧\.csv\ta/);
+  assert.ok(!c.fullAfter.includes("﻿"));
+});

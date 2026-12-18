@@ -105,9 +105,10 @@ export function visibleWhitespace(text: string): string {
 const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\u180E\u034F\u115F\u1160\u3164\uFFA0]/gu;
 const HAS_INVISIBLE = new RegExp(INVISIBLE.source, "u");
 const hex = (c: string) => `⟦U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟧`;
-const labelRaw = (t: string) => t.replace(INVISIBLE, (c) => /\s/u.test(c) ? c : hex(c));
-/** User text that already looks like one of our marks gets its opening bracket doubled, so a literal "⟦U+200B⟧" never matches a real U+200B. */
-const escapeLiteral = (t: string) => t.replace(/⟦(?=U\+[0-9A-F]{4,6}⟧)/g, "⟦⟦");
+// U+FEFF is both default-ignorable and JS whitespace: it is always labelled, ordinary whitespace is left as is.
+const labelRaw = (t: string) => t.replace(INVISIBLE, (c) => c !== "\uFEFF" && /\s/u.test(c) ? c : hex(c));
+/** Every literal "⟦", "⟧" and "\" is backslash-escaped, so a generated "⟦U+XXXX⟧" mark can never be produced by user text. */
+const escapeLiteral = (t: string) => t.replace(/[\\⟦⟧]/g, "\\$&");
 export const labelInvisible = (t: string) => labelRaw(escapeLiteral(t));
 const isBlank = (t: string) => t.trim() === "";
 /** Edge whitespace that differs between the two sides is marked, and so is any interior run other than one plain space. */
