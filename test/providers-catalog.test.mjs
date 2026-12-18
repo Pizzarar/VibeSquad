@@ -10,7 +10,7 @@ import path from 'node:path';
 import {
   AUTONOMY_UNITS_PER_TOUCH_NOTE,
   buildCatalog, buildLedgerSnapshot, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, getUsageAsync, getUsageExport, handleProvidersApi, intervalMs,
-  loadRunnerSettings, loadUsageReviewPrompt, LOOP_TURN_THRESHOLD, matchedCohorts, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats, PROVIDER_IDS,
+  loadRunnerSettings, loadUsageReviewPrompt, parseLoggedStakes, LOOP_TURN_THRESHOLD, matchedCohorts, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats, PROVIDER_IDS,
   readBootSizes, foldBootSizes, readMergedUnits, readRouteChangedAt, readRouteChangedAtForRepo, readUsageLedger, readUsageLogSignals, readUsageReviews, resetUsageReviewPromptWarnForTest, resolveUsageReviewPromptPath,
   ROUTE_BACKOFF_MS, ROUTING_FILES, runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, warmRouteChangedAt, withPoolAgents,
 } from '../server/providers-catalog.mjs';
@@ -4931,7 +4931,7 @@ test('matchedCohorts excludes by reason, dedupes replays, and is byte-stable', (
     mk({}, { stakesLogged: false }),
     mk({}, { routeTier: '' }),
     mk({ costUsd: 0 }, { costUsd: 0 }),
-    mk({ costUsd: 1.5 }, { costUsd: 1.6 }),
+    mk({ costUsd: 1.5 }, { costUsd: 0 }), // run summary unpriced
     mk({ firstReviewVerdict: null }),
     mk({ mergedAtMs: Date.parse('2026-12-01T00:00:00Z') }), // outside the window below
   ];
@@ -4946,10 +4946,56 @@ test('matchedCohorts excludes by reason, dedupes replays, and is byte-stable', (
   const dup = run([...extra, ...merged, ...base, ...merged.slice().reverse()]);
   assert.equal(JSON.stringify(dup), JSON.stringify(r));
   assert.equal(JSON.stringify(run([...merged, ...extra])), JSON.stringify(r));
-  // one merge per run: a second merge of the same run is "shared"
-  const twice = matchedCohorts({ merged: [merged[0], { ...merged[1], implementerAgentId: merged[0].implementerAgentId, unit: merged[0].unit }], agentById: agents });
-  assert.equal(twice.cells[0].n, 1);
-  assert.equal(twice.excluded.byReason.shared, 1);
+  // a run matched by two merges is ambiguous: both are excluded (shared), order independent
+  const pair = [merged[0], { ...merged[1], implementerAgentId: merged[0].implementerAgentId, unit: merged[0].unit }];
+  const twice = matchedCohorts({ merged: pair, agentById: agents });
+  assert.equal(twice.cells.length, 0);
+  assert.equal(twice.excluded.byReason.shared, 2);
+  assert.equal(JSON.stringify(matchedCohorts({ merged: pair.slice().reverse(), agentById: agents })), JSON.stringify(twice));
+});
+
+test('matchedCohorts: conflicting copies of one SHA are excluded and input order never matters', () => {
+  const { merged, agents } = cohortFixture();
+  const a = merged[0], b = { ...merged[0], costUsd: 9, firstReviewVerdict: 'FAIL' }; // same sha, conflicting copy
+  const fwd = matchedCohorts({ merged: [a, b, merged[1]], agentById: agents });
+  const rev = matchedCohorts({ merged: [merged[1], b, a], agentById: agents });
+  assert.equal(JSON.stringify(fwd), JSON.stringify(rev));
+  assert.equal(fwd.excluded.byReason['multi-implementer'], 1);
+  assert.equal(fwd.cells.reduce((s, c) => s + c.n, 0), 1);
+  assert.equal(fwd.asOf, new Date(merged[1].mergedAtMs).toISOString());
+});
+
+test('matchedCohorts: same-named model on two providers stays two cells; join mismatch is missing-route-role', () => {
+  const agents = new Map(), merged = [];
+  [['claude', 'claude-sonnet-5-5'], ['antigravity-cli', 'claude-sonnet-5-5']].forEach(([provider, model], i) => {
+    const unit = `tp-${i}`, agentId = `tp-ag-${i}`;
+    agents.set(agentId, { agentId, provider, model: `${model}-high`, cwd: `/w/${unit}`, routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 });
+    merged.push({ sha: `tp${i}`, unit, mergedAtMs: T0 + i, costUsd: 1, firstReviewVerdict: 'PASS', implementerAgentId: agentId, implementerProvider: provider, implementerModel: model });
+  });
+  const r = matchedCohorts({ merged, agentById: agents });
+  assert.deepEqual(r.cells.map((c) => [c.provider, c.n]).sort(), [['antigravity-cli', 1], ['claude', 1]]);
+  // single-run join mismatch (worktree differs)
+  agents.set('tp-ag-0', { ...agents.get('tp-ag-0'), cwd: '/w/other' });
+  const m = matchedCohorts({ merged, agentById: agents });
+  assert.equal(m.excluded.byReason['missing-route-role'], 1);
+  assert.equal(m.cells.length, 1);
+});
+
+test('matchedCohorts: pool-qualified model id (grok-sub/grok-4.5) is the cell model', () => {
+  const agents = new Map([['g1', { agentId: 'g1', provider: 'grok', model: 'grok-sub/grok-4.5', cwd: '/w/gu', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 }]]);
+  const merged = [{ sha: 'g', unit: 'gu', mergedAtMs: T0, costUsd: 1, firstReviewVerdict: 'PASS', implementerAgentId: 'g1', implementerProvider: 'grok', implementerModel: 'grok-4.5' }];
+  const r = matchedCohorts({ merged, agentById: agents });
+  assert.equal(r.cells[0]?.model, 'grok-sub/grok-4.5');
+});
+
+test('parseLoggedStakes: a vs.route without a valid stakes= is not logged (unknown-stakes), never a guessed normal', () => {
+  assert.equal(parseLoggedStakes(undefined, 'stakes=normal model=x'), 'normal');
+  assert.equal(parseLoggedStakes(undefined, 'stakes=tierA-security model=x'), 'tierA-security');
+  assert.equal(parseLoggedStakes(undefined, 'role=implement tier=mid why=soft'), undefined);
+  assert.equal(parseLoggedStakes(undefined, 'stakes=bogus role=implement'), undefined);
+  assert.equal(parseLoggedStakes(undefined, 'tierA-security'), 'tierA-security');
+  assert.equal(parseLoggedStakes('bogus', 'stakes=normal'), undefined);
+  assert.equal(parseLoggedStakes('mechanical', 'stakes=normal'), 'mechanical');
 });
 
 test('matchedCohorts reports historyAvailable=false (no cells) when history is missing', () => {
