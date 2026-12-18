@@ -79,10 +79,30 @@ test("waiting window shows Undo only and a countdown", () => {
   assert.doesNotMatch(out, /proposal-apply-btn/);
 });
 
+test("long directions render whole; only a pathological one holds Apply", () => {
+  const tail = "Do not overwrite production backups.";
+  const out = html({ item: item("none", { promise: { ...promise, direction: `${"x ".repeat(120)}${tail}` } }) });
+  assert.ok(out.includes(tail));
+  assert.match(out, /proposal-apply-btn/);
+  const huge = html({ item: item("none", { promise: { ...promise, direction: "x".repeat(5000) } }) });
+  assert.match(huge, /proposal-apply-cut/);
+  assert.match(huge, /proposal-apply-btn[^>]*disabled/);
+});
+
+test("changed-during-countdown revision uses the stale border state", () => {
+  const out = html({ item: item("none", { revision: 3 }), reviewed: item("none", { revision: 2 }).proposal });
+  assert.match(out, /proposal-apply-card state-stale/);
+});
+
+test("Undo uses an AA pair in both themes", () => {
+  const css = readFileSync(new URL("../src/boring.css", import.meta.url), "utf8");
+  assert.match(css, /\.proposal-apply-actions \.btn\.warn \{[^}]*background: var\(--st-attn\); color: var\(--on-accent\)/);
+});
+
 test("display caps clip long text and ignore unknown caps", () => {
   assert.deepEqual(capsText({ spendingLimit: { bogus: 5, maxMinutes: 30 } }), ["30 min"]);
-  const out = html({ item: item("none", { promise: { ...promise, direction: "x".repeat(1000) } }) });
-  assert.ok(!out.includes("x".repeat(300)));
+  const out = html({ item: item("none", { promise: { ...promise, direction: "x".repeat(5000) } }) });
+  assert.ok(!out.includes("x".repeat(4100)));
 });
 
 function fakeTimers() {

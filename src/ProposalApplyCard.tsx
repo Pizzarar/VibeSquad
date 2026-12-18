@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useDeviceRole } from "./userName";
 import { openBriefEditor } from "./pinActions";
 import {
-  applyControls, buildAuthorizeRequest, buildRevokeRequest, capsText, clip, createApplyWindow, createLatest, isStaleReview, laneMismatchNote, promiseDirection, revisionDiff, APPLY_DELAY_MS,
+  applyControls, buildAuthorizeRequest, buildRevokeRequest, capsText, clip, createApplyWindow, createLatest, directionTruncated, isStaleReview, laneMismatchNote, promiseDirection, revisionDiff, APPLY_DELAY_MS,
   type ApplyItem, type ApplyProposal,
 } from "./proposalApplyLogic";
 
@@ -49,6 +49,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
   });
   const caps = capsText(proposal.promise);
   const direction = promiseDirection(proposal.promise);
+  const cut = directionTruncated(proposal.promise);
   const changes = stale && reviewed ? revisionDiff(reviewed, proposal) : [];
   const waiting = phase === "waiting";
   const busy = phase === "waiting" || phase === "sending";
@@ -56,7 +57,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
     : state === "stale" ? `Authorized r${proposal.buildAuthorization?.revision ?? "?"}, now r${proposal.revision}`
     : state === "revoked" ? "Revoked" : "Not authorized";
   return (
-    <section className={`proposal-apply-card state-${state}`} data-testid="proposal-apply-card" data-proposal-id={proposal.id}
+    <section className={`proposal-apply-card state-${stale ? "stale" : state}`} data-testid="proposal-apply-card" data-proposal-id={proposal.id}
       data-revision={proposal.revision} aria-label={`Proposal ${proposal.id} revision ${proposal.revision}`}>
       <header className="proposal-apply-head">
         <h4 className="proposal-apply-title">{clip(proposal.title, 120)}</h4>
@@ -64,7 +65,8 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
       </header>
       <p className="proposal-apply-meta muted">{proposal.status} · <span data-testid="proposal-apply-state">{stateLabel}</span> · lane {item.laneId}</p>
       {laneNote && <p className="proposal-apply-lane-note muted" data-testid="proposal-apply-lane-note">{laneNote}</p>}
-      {direction && <p className="proposal-apply-direction">{direction}</p>}
+      {direction && <p className="proposal-apply-direction" data-testid="proposal-apply-direction">{direction}</p>}
+      {cut && <p className="proposal-apply-error" role="alert" data-testid="proposal-apply-cut">Direction is too long to show in full. Open it in Proposals to read the whole text before applying.</p>}
       {caps.length > 0 && <p className="proposal-apply-caps" data-testid="proposal-apply-caps">Caps: {caps.join(" · ")}</p>}
       {stale && (
         <div className="proposal-apply-diff" role="alert" data-testid="proposal-apply-diff">
@@ -89,7 +91,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
             <button type="button" className="btn warn" data-testid="proposal-apply-undo" onClick={props.onUndo}>Undo</button>
           ) : (
             <>
-              {controls.apply && <button type="button" className="btn ok" data-testid="proposal-apply-btn" disabled={busy}
+              {controls.apply && <button type="button" className="btn ok" data-testid="proposal-apply-btn" disabled={busy || cut}
                 onClick={props.onApply}>Apply · {proposal.id} r{proposal.revision}</button>}
               {controls.review && <button type="button" className="btn ok" data-testid="proposal-apply-review"
                 onClick={props.onReview}>Review r{proposal.revision}</button>}

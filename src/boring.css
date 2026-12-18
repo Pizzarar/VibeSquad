@@ -2131,6 +2131,7 @@ html[data-vibe="boring"] .boring-decision-desk {
   flex-direction: column;
   gap: 14px;
   padding-bottom: 16px;
+  scroll-padding-bottom: 96px;
 }
 html[data-vibe="boring"] .boring-decision-head {
   display: flex;
@@ -3022,6 +3023,9 @@ html[data-vibe="boring"] .proposal-apply-actions { display: flex; flex-wrap: wra
 html[data-vibe="boring"] .proposal-apply-actions .btn { flex: 1 1 auto; min-height: 44px; }
 html[data-vibe="boring"] .proposal-apply-meta, html[data-vibe="boring"] .proposal-apply-lane-note, html[data-vibe="boring"] .proposal-apply-reason { font-size: 12px; }
 html[data-vibe="boring"] .proposal-apply-direction, html[data-vibe="boring"] .proposal-apply-caps { font-size: 13px; }
+html[data-vibe="boring"] .proposal-apply-actions .btn.warn { background: var(--st-attn); color: var(--on-accent); border: 0; text-shadow: none; }
+html[data-vibe="boring"] .proposal-apply-card { scroll-margin-bottom: 96px; }
+html[data-vibe="boring"] .proposal-apply-actions .btn { scroll-margin-bottom: 96px; }
 html[data-vibe="boring"] .proposal-apply-wait { color: var(--st-attn, #ffc15e); }
 html[data-vibe="boring"] .proposal-apply-card.state-authorized { border-color: var(--st-ok, #79dfa8); }
 html[data-vibe="boring"] .proposal-apply-card.state-stale { border-color: var(--st-attn, #ffc15e); }

@@ -58,10 +58,18 @@ export function clip(text: unknown, max = DISPLAY_CAP): string {
   return value.length > max ? `${value.slice(0, max - 1)}…` : value;
 }
 
-export function promiseDirection(promise: ApplyProposal["promise"]): string {
+/** Directions carry authorization constraints, so they render whole; only a pathological length is cut (and then Apply is held). */
+export const DIRECTION_CAP = 4000;
+function rawDirection(promise: ApplyProposal["promise"]): string {
   if (!promise) return "";
   const text = promise.kind === "explore" ? promise.curiosity : promise.direction;
-  return clip(text);
+  return typeof text === "string" ? text : "";
+}
+export function promiseDirection(promise: ApplyProposal["promise"]): string {
+  return clip(rawDirection(promise), DIRECTION_CAP);
+}
+export function directionTruncated(promise: ApplyProposal["promise"]): boolean {
+  return rawDirection(promise).length > DIRECTION_CAP;
 }
 
 export type FieldChange = { field: string; before: string; after: string };
