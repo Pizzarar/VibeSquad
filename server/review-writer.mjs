@@ -12,7 +12,7 @@
 //       isReviewerAgent, read only).
 // Security (tierA): a caller label can only ADD writer families, never remove the branch record's. A label claiming
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
-// Unknown writer = today's chain, plus a `review-writer=unknown` metric line.
+//   (c) if no run resolves, review range authors and co-authors add exclusions only (no cross-line or self grants).
 export { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal } from "./review-eligibility.mjs";
 import path from "node:path";
 import { isTemporaryExclusion } from "./headroom-spill.mjs";
@@ -322,7 +322,7 @@ export function writerFamiliesOfRun(a) {
 // seen. Branch names are matched lowercased; a mixed-case branch has no such ref, so its evidence is null (every run counts).
 // ---------------------------------------------------------------------------------------------------------------------
 
-/** Labels on a Review spawn naming the reviewed range: `<base>` or `<base>..<tip>` (the tip part is ignored). */
+/** Labels on a Review spawn naming the reviewed range: `<base>` or `<base>..<tip>` (runner evidence ignores the tip). */
 export const REVIEW_RANGE_LABEL_KEYS = Object.freeze(["reviewRange", "review-range", "reviewBase", "review-base"]);
 /**
  * Clock slack around a run's lifetime when matching commit times. Same machine, one clock: a run's own commit happens inside
@@ -1203,7 +1203,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
 }
 
 /**
- * The writer families of a Review spawn: { families, source: "label" | "branch" | "label+branch" | "unknown", branch }.
+ * The writer families of a Review spawn: { families, source: label, branch, git, their union or unknown, branch }.
  * Families = explicit label families UNION the branch record's (all branches from reviewBranchesOf). The branch record is
  * always read when a branch is known, so a caller label can add families but never drop the real implementer's.
  * `agents` may be a list or a () => list|Promise<list>.
@@ -1211,7 +1211,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * runner-log record of who wrote the branch (or the range from `base`, reviewRangeBaseOf). With it, a candidate run counts
  * only when writerRunsByEvidence says it wrote the scope, and the result carries `scope` per branch
  * ("range" | "branch" | "fallback"). A loader that throws or returns null = every candidate counts (pre-1782).
- * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string} | null}} [opts]
+ * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: () => Promise<string[]>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string} | null}} [opts]
  * idea-1798: also `writerModels` (Claude model lines: branch record UNION labels), `writerModelsKnown` (EVERY branch looked up
  * records Claude writer runs, and every one's model line is known) and `tips` (branch -> tip sha, from the evidence).
  * rn-e943b4657995 M1: known also needs the evidence to have explained every branch's scope. No loader, a loader that throws or
@@ -1227,7 +1227,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * `invalid` (r2 H2) = explicit writer label tokens naming no known family (invalidWriterTokens; the spawn refuses).
  * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>, lines: Record<string, {writerModels: string[], records: string[][], writerModelsKnown: boolean}>, unresolved?: boolean, invalid?: string[]}>}
  */
-export async function resolveWriterFamilies({ labels, cwd, agents, evidence, perFamily = false, promise = null } = {}) {
+export async function resolveWriterFamilies({ labels, cwd, agents, evidence, rangeWriters, perFamily = false, promise = null } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
   // r2 H2: explicit label tokens naming no family survive resolution (perFamily `invalid`); the hook refuses on them.
   const invalid = invalidWriterTokens(labels);
@@ -1301,9 +1301,13 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, per
       if (cm.models.length) records.push([...cm.models]);
     }
   }
-  const families = [...fromBranch];
+  // A forged credit can only add exclusions, never remove a label or
+  // contribute a writer model/record that could authorize same-family review.
+  const credits = !fromBranch.length && rangeWriters ? await rangeWriters() : [];
+  if (credits.length) unresolved = true;
+  const families = [...fromBranch, ...credits];
   for (const f of fromLabel) if (!families.includes(f)) families.push(f);
-  const source = fromLabel.length && fromBranch.length ? "label+branch" : fromBranch.length ? "branch" : fromLabel.length ? "label" : "unknown";
+  const source = [fromLabel.length && "label", fromBranch.length && "branch", credits.length && "git"].filter(Boolean).join("+") || "unknown";
   // Labels only ADD model lines; known = the branch record itself has Claude writer runs, every one with a known model.
   const writerModels = [...branchModels];
   for (const m of explicitWriterModels(labels)) if (!writerModels.includes(m)) writerModels.push(m);

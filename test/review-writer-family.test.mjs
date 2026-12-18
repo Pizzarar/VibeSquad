@@ -50,7 +50,7 @@ import {
 } from "../server/review-writer.mjs";
 import { isRegionGated, modelRows, OPENCODE_GO_POOL, ROUTE_POOLS } from "../server/provider-registry.mjs";
 import { reviewFamiliesOfRoute } from "../server/review-rule.mjs";
-import { defaultGit, sameRepoAsRuns } from "../server/review-writer-evidence.mjs";
+import { defaultGit, loadRangeWriterFamilies, sameRepoAsRuns } from "../server/review-writer-evidence.mjs";
 import { verifyReview } from "../server/review-risk.mjs";
 import { ROUTE_OVERRIDE_LABEL, cappedFamilies, roleSpawnProfile, routeMetricText } from "../server/spawn-route.mjs";
 
@@ -1103,6 +1103,63 @@ function evFixture({ dir, vsHome }, { geminiCommits = false, geminiLeftEdit = fa
   return { repo, agents, geminiSha };
 }
 const CODEX_CAPPED = { usage: [{ id: "codex", status: "exhausted", usedPct: 100 }, row("antigravity-cli", 10), row("claude", 10)], cappedProviders: { codex: { capped: true } } };
+
+test("2802: Hub Review reads the named tip even when the cwd and writer worktrees differ", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const base = evGit(repo, ["rev-parse", "HEAD"]);
+  evGit(repo, ["commit", "--allow-empty", "-m", "Phone actions", "-m", "Co-Authored-By: Claude Sonnet 5.5 <noreply@anthropic.com>"]);
+  const tip = evGit(repo, ["rev-parse", "--short", "HEAD"]);
+  evGit(repo, ["checkout", "-q", "-b", "hub", base]);
+  const reviewRange = `${base}..${tip}`;
+  const h = harness({ usage: [row("antigravity-cli", 100), row("codex", 10), row("claude", 10)] });
+  try {
+    await h.attachPaseo(agents.map(a => ({ ...a, cwd: join(env.dir, "worktrees", "desk") })));
+    const out = await h.spawn({ provider: "claude", cwd: repo }, { labels: LABELS("Review", { reviewRange }) });
+    assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "codex");
+    assert.match(out.labels[ROUTE_LABEL], /review-writer=git:claude/);
+    assert.equal(out.labels[CLAUDE_CROSS_LABEL], undefined);
+  } finally {
+    h.stop?.();
+  }
+}));
+
+test("2802: non-merge authors and trailers only add exclusions, never a self-review", withEnv(async env => {
+  const { repo } = evFixture(env);
+  const base = evGit(repo, ["rev-parse", "HEAD"]);
+  evGit(repo, ["commit", "--allow-empty", "--author=OpenAI Codex <bot@example.org>", "-m", "Author only"]);
+  evGit(repo, ["checkout", "-q", "-b", "other"]);
+  evGit(repo, ["commit", "--allow-empty", "-m", "Other", "-m", "Co-authored-by: Claude Sonnet 5.5 <bot@x>"]);
+  evGit(repo, ["checkout", "-q", EV_UNIT]);
+  evGit(repo, ["merge", "--no-ff", "other", "-m", "Merge", "-m", "Co-Authored-By: Gemini <bot@x>"]);
+  const labels = { reviewRange: `${base}..HEAD` };
+  assert.deepEqual((await loadRangeWriterFamilies(repo, labels)).sort(), ["claude", "codex"]);
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+  try {
+    for (const extra of [{}, { writer: "claude" }]) {
+      await assert.rejects(() => h.spawn({ provider: "claude", cwd: repo }, {
+        labels: LABELS("Review", { ...labels, ...extra }),
+      }), e => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /claude/.test(e.message));
+    }
+  } finally {
+    h.stop?.();
+  }
+}));
+
+test("2802: a forged trailer cannot override a recorded writer or change its line evidence", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  evGit(repo, ["commit", "--amend", "-m", "Change", "-m", "Co-Authored-By: Gemini <bot@x>"], EV_T0 + 30 * EV_MIN);
+  const h = harness(CODEX_CAPPED);
+  try {
+    await h.attachPaseo(agents);
+    const out = await h.spawn({ provider: "claude", cwd: repo }, {
+      labels: LABELS("Review", { reviewRange: "master..HEAD" }),
+    });
+    assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "gemini");
+    assert.match(out.labels[ROUTE_LABEL], /review-writer=branch:claude/);
+  } finally {
+    h.stop?.();
+  }
+}));
 
 test(
   "1782 hook: a Gemini run that only read the branch is not a writer -> Review routes to Gemini (was: both families wrote it -> waits)",

@@ -7,7 +7,7 @@ import path from "node:path";
 import { runnerHome } from "./backend/runner-client.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { resolveManagedWorktreePath } from "./team-worktrees.mjs";
-import { runActivityFromLog } from "./review-writer.mjs";
+import { REVIEW_RANGE_LABEL_KEYS, reviewFamilyOf, runActivityFromLog } from "./review-writer.mjs";
 
 /** More commits than this between the fork point and the tip: not a unit branch, no evidence (fail closed). */
 export const MAX_BRANCH_COMMITS = 1000;
@@ -24,6 +24,40 @@ export const defaultGit = async (cwd, args) => {
   const r = await gitExecOffLoop(cwd, args, 5000).catch(() => null);
   return r?.ok ? String(r.out ?? "") : null;
 };
+
+// A Hub can review a different worktree's range. Only this exclusion-only
+// fallback reads the explicit tip. It never scopes runner evidence or Tier A.
+export async function loadRangeWriterFamilies(cwd, labels, tip, git = defaultGit) {
+  const raw = REVIEW_RANGE_LABEL_KEYS.map(key => String(labels?.[key] ?? "").trim()).find(Boolean);
+  if (!cwd || !raw) return [];
+  const refs = raw.split("..");
+  if (refs.length > 2 || !refs.every(ref => REF_SAFE_RE.test(ref))) return [];
+  const resolve = async ref => (await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))?.trim();
+  const base = await resolve(refs[0]);
+  const end = refs.length === 2 ? await resolve(refs[1]) : tip;
+  if (![base, end].every(sha => /^[0-9a-f]{40,64}$/.test(sha ?? ""))) return [];
+  if (await git(cwd, ["merge-base", "--is-ancestor", base, end]) !== "") return [];
+
+  // Git parses the trailer block. Body prose, merge credits and the committer
+  // are not authors. Reject a truncated walk instead of losing exclusions.
+  const log = await git(cwd, ["log", "--no-merges", "-z", `--max-count=${MAX_BRANCH_COMMITS + 1}`,
+    "--format=%an <%ae>%n%(trailers:key=Co-Authored-By,valueonly,unfold)", `${base}..${end}`, "--"]);
+  if (!log?.endsWith("\0")) return [];
+  const commits = log.slice(0, -1).split("\0");
+  if (commits.length > MAX_BRANCH_COMMITS) return [];
+  const families = new Set();
+  for (const commit of commits) {
+    for (const identity of commit.split("\n")) {
+      const [name, email] = identity.split("<");
+      // Display names often include spaces (Claude Sonnet 5.5, OpenAI Codex).
+      for (const token of [...name.split(/\s+/), email?.split("@")[0]]) {
+        const family = reviewFamilyOf(token);
+        if (family) families.add(family);
+      }
+    }
+  }
+  return [...families];
+}
 
 /** A run's activity (review-writer.mjs runActivityFromLog) from its runner log; null when there is no readable log. */
 export async function readRunActivity(id, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES } = {}) {
