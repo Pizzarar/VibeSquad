@@ -2,7 +2,10 @@
 import "./helpers/clean-env.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildCheapPool, usageToMarkdown } from "../server/providers-catalog.mjs";
+import { mkdtempSync, mkdirSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { buildCheapPool, usageToMarkdown, getUsage, clearUsageCache } from "../server/providers-catalog.mjs";
 
 const NOW = Date.parse("2026-12-18T12:00:00Z"); // ISO week 2026-W51 (Mon 12-14)
 const day = (d, pool, extra = {}) => ({
@@ -217,4 +220,46 @@ test("r3 M1: non-reconciling totals stay null; pruned (absent) runner stays null
   const pruned = wk(buildCheapPool({ ledger: mixedLedger(), runnerDays: [], now: NOW }));
   assert.equal(pruned.claudeEquivUsd, null);
   assert.equal(pruned.pricing, "ledger-only");
+});
+
+test("r4 L1: daysRunnerFilled counts distinct days, not day x pool fills", () => {
+  const D2 = "2026-12-09";
+  const led = [PREV, D2].map((d) => poolDay(d, { "opencode-go": split({ totalTokens: 1e6 }), opencode: split({ totalTokens: 1e6 }) }, { totalTokens: 2e6, inputTokens: 2e6, outputTokens: 0, freshInputTokens: 2e6 }));
+  const run = [PREV, D2].map((d) => poolDay(d, { "opencode-go": split({ totalTokens: 1e6, inputTokens: 1e6, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 1e6, cacheWriteTokens: 0 }), opencode: split({ totalTokens: 1e6, inputTokens: 1e6, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 1e6, cacheWriteTokens: 0 }) }));
+  const w = wk(buildCheapPool({ ledger: led, runnerDays: run, now: NOW }));
+  assert.equal(w.pricing, "runner-filled");
+  assert.equal(w.coverage.ledgerDays, 2);
+  assert.equal(w.coverage.daysRunnerFilled, 2);
+});
+
+test("r4 L2: Markdown carries the pricing source marker", () => {
+  const md = usageToMarkdown({ cheapPool: buildCheapPool({ ledger: mixedLedger(), runnerDays: [runnerDay(1e6)], now: NOW }) });
+  assert.match(md, /- pricing: .*runner-filled/);
+  const md2 = usageToMarkdown({ cheapPool: buildCheapPool({ ledger: mixedLedger(), now: NOW }) });
+  assert.match(md2, /- pricing: .*ledger-only/);
+});
+
+test("r4 M1: Squad filter keeps all-Squad ledger pricing (runner rows reconciled unfiltered)", () => {
+  clearUsageCache();
+  const scratch = join(homedir(), ".cache", "vs-test-tmp", "usa-126");
+  mkdirSync(scratch, { recursive: true });
+  const home = mkdtempSync(join(scratch, "home-"));
+  mkdirSync(join(home, "runner", "agents"), { recursive: true });
+  const mk = (id, team) => writeFileSync(join(home, "runner", "agents", `${id}.jsonl`), [
+    { type: "created", ts: "2026-12-16T10:00:00Z", provider: "opencode", model: "opencode-go/deepseek-v4-pro", meta: { role: "worker", lane: "usage", team, profile: "Implement" } },
+    { type: "usage", ts: "2026-12-16T10:01:00Z", inputTokens: 500000, outputTokens: 0, cacheReadTokens: 500000 },
+    { type: "turn_done", ts: "2026-12-16T10:02:00Z", costUsd: 0 },
+  ].map((e) => JSON.stringify(e)).join("\n") + "\n");
+  mk("a-1", "alpha"); mk("b-1", "beta");
+  // ledger day row (all Squads, 1M tokens) with no per-pool split: only the runner rows can price it
+  writeFileSync(join(home, "runner", "usage-ledger.jsonl"), JSON.stringify(poolDay("2026-12-16", { "opencode-go": { turns: 2, costUsd: 0, totalTokens: 1e6, runs: 2 } }, { totalTokens: 1e6, inputTokens: 1e6, outputTokens: 0 })) + "\n");
+  const opts = { home, now: () => NOW, git: () => "", usageReview: { suppressSchedule: true } };
+  const price = (u) => u.cheapPool.weeks[3];
+  const all = price(getUsage(opts));
+  clearUsageCache();
+  const sq = price(getUsage({ ...opts, squad: "alpha" }));
+  assert.equal(all.claudeEquivUsd, 0.3);
+  assert.equal(sq.claudeEquivUsd, 0.3);
+  assert.equal(sq.tokens, 1e6);
+  assert.equal(sq.pricing, "runner-filled");
 });

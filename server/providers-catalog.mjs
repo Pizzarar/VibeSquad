@@ -3696,6 +3696,7 @@ export function buildCheapPool({ ledger = [], runnerDays = [], subscriptions = n
     const days = ledger.filter((r) => r?.kind === "day" && inW(cpDayMs(r.day)) && (!since || r.day >= since) && (!until || r.day <= until));
     const metered = { go: 0, direct: 0 }; // integer micro-dollars: order-independent sums, rounded once (L1)
     let runs = 0, tokens = 0, peak = 0, turns = 0, unpricedGo = false, unpricedDirect = false, claude = 0, gpt = 0, planDay = false, equivKnown = true, any = false, missing = 0, filled = 0;
+    const filledDays = new Set();
     const pools = {};
     const sub = subscriptions.get(CHEAP_POOL_SUBSCRIPTION);
     for (const d of days) {
@@ -3725,7 +3726,7 @@ export function buildCheapPool({ ledger = [], runnerDays = [], subscriptions = n
             if (rp && Number(rp.totalTokens) === pt) { // reconciled: same day/pool total, so the runner split prices the ledger's count (never added on top)
               const rd = { byPool: { [pk]: { ...rp, totalTokens: pt } } };
               const cr2 = cpPoolRatePerToken(rd, pk, CHEAP_BASELINE_RATES.claude), gr2 = cpPoolRatePerToken(rd, pk, CHEAP_BASELINE_RATES.gpt);
-              if (cr2 !== null && gr2 !== null) { cr = cr2; gr = gr2; filled++; }
+              if (cr2 !== null && gr2 !== null) { cr = cr2; gr = gr2; filled++; filledDays.add(d.day); }
             }
           }
           if (cr === null || gr === null) equivKnown = false; else { claude += Math.round(pt * cr * 1e6); gpt += Math.round(pt * gr * 1e6); } // integer micro-dollars: order-independent (r2 L1)
@@ -3741,7 +3742,7 @@ export function buildCheapPool({ ledger = [], runnerDays = [], subscriptions = n
     const n = reviewed.length;
     weeks.push({
       week: isoWeek(from), partial: k === 0 || missing > 0,
-      coverage: { ledgerDays: days.length, daysMissingPoolSplit: missing, daysRunnerFilled: filled },
+      coverage: { ledgerDays: days.length, daysMissingPoolSplit: missing, daysRunnerFilled: filledDays.size },
       pricing: filled > 0 ? "runner-filled" : "ledger-only",
       peakDailyAgents: any ? peak : null, runs: any ? runs : null, tokens: any ? tokens : null,
       pools: Object.fromEntries(Object.keys(pools).sort().map((k2) => [k2, pools[k2]])),
@@ -5080,6 +5081,8 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const dir = join(homeDir, "runner", "agents");
   const seen = new Set();
   const agg = new Map();
+  const aggAll = new Map(); // usa-126 r4 M1: all-Squad day rows (only filled when a Squad filter is active) so cheapPool reconciles against the same scope as the ledger
+  const aggAgentsAll = new Map();
   const aggAgents = new Map(); // agg key -> Set of agent files (one agent spans several buckets when its role changes mid-day)
   const providerFamily = new Map(); // usa-65: provider|family -> { provider, family, runs, units, turns, costUsd, costUnits, firstTryPassCount, firstTryKnown }
   const providerFamilyAgents = new Map(); // provider|family -> Set of agent file names
@@ -5106,6 +5109,15 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
         if (!b.costUsd || b.day < weekStartDay || b.day > weekEndDay) continue;
         const pool = meteredPoolOfRun(b.provider, b.model);
         if (pool) meteredSpend.set(pool, (meteredSpend.get(pool) ?? 0) + b.costUsd);
+      }
+    }
+    if (squad) {
+      for (const b of st.buckets.values()) {
+        if ((since && b.day < since) || (until && b.day > until)) continue;
+        const k = `${b.provider}|${b.model}|${b.lane}|${b.day}`;
+        const a = getOrSet(aggAll, k, () => ({ provider: b.provider, model: b.model, lane: b.lane, day: b.day, ...zeroStats(), agents: 0 }));
+        addStats(a, b);
+        a.agents = getOrSet(aggAgentsAll, k, () => new Set()).add(n).size;
       }
     }
     if (squad && agentSquad !== squad) continue;
@@ -5671,7 +5683,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     byWorkflow,
     measuredCohorts,
     savings,
-    cheapPool: buildCheapPool({ ledger, runnerDays: buildLedgerSnapshot(merged, rows, aggAgents).filter((r) => r.kind === "day"), subscriptions: usageSubscriptions(home), limits: limitRows, now: now(), since, until, squad }),
+    cheapPool: buildCheapPool({ ledger, runnerDays: (squad ? buildLedgerSnapshot(merged, [...aggAll.values()].sort((a, b) => b.day.localeCompare(a.day) || b.costUsd - a.costUsd), aggAgentsAll) : buildLedgerSnapshot(merged, rows, aggAgents)).filter((r) => r.kind === "day"), subscriptions: usageSubscriptions(home), limits: limitRows, now: now(), since, until, squad }),
     cohorts,
     burstCohorts,
     floor,
@@ -5875,6 +5887,7 @@ export function usageToMarkdown(u) {
     const d = (v) => (v === null || v === undefined ? "-" : v);
     for (const w of cheap.weeks) lines.push(`| ${w.week}${w.partial ? " (partial)" : ""}${w.coverage?.daysMissingPoolSplit ? ` (${w.coverage.daysMissingPoolSplit} day(s) lack pool split)` : ""} | ${d(w.peakDailyAgents)} | ${d(w.runs)} | ${d(w.tokens)} | ${d(w.actualUsd)} | ${d(w.claudeEquivUsd)} | ${d(w.gptEquivUsd)} | ${d(w.savedUsd)} | ${d(w.firstTryPassRate)}${w.smallSample && w.n ? " (small sample)" : ""} | ${w.reviewedUnits} |`);
     if (cheap.poolLimits.length) lines.push(`- pool limits: ${cheap.poolLimits.map((l) => `${l.pool} ${l.window} ${l.usedPct}%`).join(", ")}`);
+    lines.push(`- pricing: ${cheap.weeks.map((w) => `${w.week} ${w.pricing ?? "-"}`).join(", ")}`);
     lines.push("", cheap.note);
     if (cheap.scope?.activity === "all-squads") lines.push(`- scope: runs/tokens/$ come from per-day ledger rows that cannot be split by Squad, so they cover all Squads; first-try PASS covers ${cheap.scope.passRate} only.`);
     if (cheap.scope?.since || cheap.scope?.until) lines.push(`- cheap-pool range: ${cheap.scope.since ?? "start"} to ${cheap.scope.until ?? "now"} (UTC dates)`);
