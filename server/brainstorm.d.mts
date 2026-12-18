@@ -20,7 +20,7 @@ export function appendVsLogEntry(opts: {
   kind?: string;
   action?: { verb: string; args: Record<string, unknown> };
   actionAudit?: { verb: string; targets: unknown[]; hash: string } & (
-    { status: "started" } | { status: "completed" | "failed"; result: unknown }
+    { status: "started" } | { status: "completed" | "failed" | "retryable"; result: unknown }
   );
   actionRefusal?: { verb: string | null; cardId: string | null; code: string; caller: string };
   closes?: string[];

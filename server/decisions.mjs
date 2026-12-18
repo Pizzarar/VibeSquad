@@ -168,6 +168,9 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       if (e.type === "metric" && e.actionAudit?.status === "started") {
         for (const id of decisionRefsOf(e)) startedActions.add(id);
       }
+      if (e.type === "metric" && e.actionAudit?.status === "retryable") {
+        for (const id of decisionRefsOf(e)) startedActions.delete(id);
+      }
       if (e.type === "metric" && e.actionAudit?.status === "failed") {
         for (const id of decisionRefsOf(e)) failedActions.add(id);
       }
@@ -316,7 +319,8 @@ export async function collectOpenDecisions({ teams, selectedTeams = teams, agent
     const id = String(t?.id ?? "");
     if (!SQUAD_ID.test(id)) continue;
     const dir = join(homeDir, "teams", id);
-    const entries = await readSquadLog(join(dir, "log.jsonl"), cutoff);
+    // The tail reader returns newest first. Preserve append order for audit events with the same timestamp.
+    const entries = (await readSquadLog(join(dir, "log.jsonl"), cutoff)).reverse();
     let owners;
     try {
       owners = checkedOwners(JSON.parse(await readFile(join(dir, "decision-owners.json"), "utf8")));

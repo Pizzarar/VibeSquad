@@ -609,6 +609,7 @@ test("sweep card lists the targets and requires explicit confirmation of each pr
   const now = Date.now();
   const item = {
     id: "ny-sweep", kind: "action", ask: "Scratch budget exceeded", squad: "alpha", lane: "desk", ts: now,
+    decides: "Clears merged worktrees and scratch in Alpha",
     action: { verb: "sweep-apply", args: { project: "Alpha" } },
   };
   const targets = Array.from({ length: 7 }, (_, i) => ({
@@ -620,14 +621,17 @@ test("sweep card lists the targets and requires explicit confirmation of each pr
   };
   const fresh = { ...preview, previewHash: "second", targets: targets.slice(1), liveRoster: { status: "checked", excluded: 1 } };
   const approvals = [];
+  let previewResponse = { preview };
+  let previewOK = true;
+  const results = [];
   t.mock.method(globalThis, "fetch", async (url, options) => {
     if (url === "/__vibesquad/decisions") return { ok: true, json: async () => ({ items: [item] }) };
-    if (url.startsWith("/__vibesquad/owner-actions/preview")) return { ok: true, json: async () => ({ preview }) };
+    if (url.startsWith("/__vibesquad/owner-actions/preview")) return { ok: previewOK, json: async () => previewResponse };
     if (url === "/__vibesquad/owner-actions/run") {
       approvals.push(JSON.parse(options.body));
       return approvals.length === 1
         ? { ok: false, json: async () => ({ code: "OWNER_ACTION_STALE", preview: fresh }) }
-        : { ok: true, json: async () => ({ result: { outcomes: [] } }) };
+        : { ok: true, json: async () => ({ retryReason: "sweep-lock-busy", result: { outcomes: [] } }) };
     }
     return { ok: true, json: async () => [] };
   });
@@ -650,21 +654,42 @@ test("sweep card lists the targets and requires explicit confirmation of each pr
   hs.slots = [];
   const render = () => {
     hs.i = 0;
-    return action.type({ ...action.props, onSweep: () => {} });
+    return action.type({ ...action.props, onSweep: (result) => results.push(result) });
   };
   const button = (name) => walk(render(), (node) => node.type === "button" && node.props.children === name)[0];
   const listed = () => walk(render(), (node) => node.type === "ul")[0].props.children.map((row) => row.key);
+  const markup = () => JSON.stringify(render());
 
   assert.equal(button("Approve"), undefined);
+  assert.match(markup(), /Clears merged worktrees and scratch in Alpha/);
+  assert.match(markup(), /Review before anything is deleted/);
   await button("Review sweep").props.onClick();
   assert.deepEqual(listed(), targets.map((row) => row.path));
   button("Approve").props.onClick();
   assert.equal(approvals.length, 0);
+  assert.equal(walk(render(), (node) => node.type === "details")[0].props.open, undefined);
+  assert.equal(walk(render(), (node) => node.type === "ul")[0].props.tabIndex, 0);
+  assert.ok(markup().indexOf("Permanently delete") < markup().indexOf("Directories to delete"));
+  button("Cancel").props.onClick();
+  assert.ok(button("Approve"));
+  button("Approve").props.onClick();
   await button("Confirm deletion").props.onClick();
   assert.equal(approvals[0].previewHash, "first");
   assert.deepEqual(listed(), fresh.targets.map((row) => row.path));
+  assert.match(markup(), /Previous count: 7\. New count: 6\./);
   assert.equal(button("Confirm deletion"), undefined);
   button("Approve").props.onClick();
   await button("Confirm deletion").props.onClick();
   assert.deepEqual(approvals[1], { cardId: item.id, verb: "sweep-apply", previewHash: "second" });
+  assert.equal(results[0].retryReason, "sweep-lock-busy");
+  assert.ok(button("Review sweep"));
+  previewResponse = { preview: { ...fresh, targets: [] } };
+  await button("Review sweep").props.onClick();
+  assert.match(markup(), /No eligible directories\. Pin with \.vs-keep or merge\./);
+  previewOK = false;
+  previewResponse = { code: "OWNER_ACTION_OUTCOME_UNKNOWN", error: "raw backend detail" };
+  await button("Refresh preview").props.onClick();
+  assert.match(markup(), /Ask the lead to check the squad log before dismissing/);
+  assert.doesNotMatch(markup(), /raw backend detail/);
+  assert.ok(button("Dismiss"));
 });

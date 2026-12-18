@@ -171,6 +171,91 @@ async function openDesk({ theme, width, height, dpr = 1, fresh = false }, t) {
   return { context, page, errs };
 }
 
+test("OA2 shows the sweep confirmation and moves keyboard focus through the flow", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const cfg of [
+    { theme: "dark", width: 601, height: 900 },
+    { theme: "light", width: 1920, height: 1080 },
+  ]) {
+    resetBackend();
+    const item = {
+      id: "ny-00000000000000000020", kind: "action", source: "log", ask: "Scratch budget exceeded",
+      squad: "vibesquad", lane: "ui-bois", ts: Date.now(), structured: true,
+      action: { verb: "sweep-apply", args: { project: "VibeSquad" } },
+    };
+    state.items.push(item);
+    const targets = Array.from({ length: 24 }, (_, i) => ({
+      path: `/managed/VibeSquad/${i}-${"directory".repeat(12)}`, kind: "scratch", bytes: 1024,
+    }));
+    const preview = {
+      cardId: item.id, verb: "sweep-apply", project: "VibeSquad", previewHash: "fixture", targets,
+      liveRoster: { status: "checked", excluded: 0 },
+    };
+    const { context, page, errs } = await openDesk(cfg, t);
+    try {
+      await page.route("**/__vibesquad/owner-actions/preview?*", (route) => route.fulfill({ json: { preview } }));
+      let approvals = 0;
+      const auditWarning = cfg.width === 601 ? "Audit fixture detail" : undefined;
+      await page.route("**/__vibesquad/owner-actions/run", (route) => {
+        approvals++;
+        assert.deepEqual(route.request().postDataJSON(), {
+          cardId: item.id, verb: "sweep-apply", previewHash: preview.previewHash,
+        });
+        state.items = auditWarning
+          ? state.items.map((row) => row.id === item.id ? { ...row, actionStarted: true } : row)
+          : state.items.filter((row) => row.id !== item.id);
+        return route.fulfill({ json: {
+          result: { outcomes: [{ path: targets[0].path, action: "kept", reason: "live-cwd" }] },
+          auditWarning,
+        } });
+      });
+      const card = page.getByTestId(`boring-decision-card-${item.id}`);
+      const focusIs = (name) => page.waitForFunction((text) => document.activeElement?.textContent?.trim() === text, name);
+      const approve = card.getByRole("button", { name: "Approve", exact: true });
+      const confirm = card.getByRole("button", { name: "Confirm deletion" });
+      const list = card.locator("details");
+      await card.getByRole("button", { name: "Review sweep" }).click();
+      await focusIs("Approve");
+      await approve.press("Enter");
+      await focusIs("Cancel");
+      assert.equal(await list.evaluate((element) => element.open), false);
+      const visible = (button) => button.evaluate((element) => {
+        const { left, top, width, height, bottom } = element.getBoundingClientRect();
+        return top >= 0 && bottom <= window.innerHeight && element.contains(document.elementFromPoint(left + width / 2, top + height / 2));
+      });
+      assert.equal(await visible(confirm), true);
+      await page.keyboard.press("Enter");
+      await focusIs("Approve");
+      assert.equal(approvals, 0);
+
+      await list.locator("summary").click();
+      const metrics = await list.getByRole("list").evaluate((element) => ({
+        clipped: element.scrollHeight > element.clientHeight,
+        capped: element.clientHeight <= window.innerHeight * 0.4,
+        tabIndex: element.tabIndex,
+      }));
+      assert.deepEqual(metrics, { clipped: true, capped: true, tabIndex: 0 });
+      await approve.click();
+      await focusIs("Cancel");
+      assert.equal(await list.evaluate((element) => element.open), true);
+      assert.equal(await visible(confirm), true);
+      await confirm.click();
+      await focusIs("Sweep result");
+      if (auditWarning) {
+        assert.equal(await page.getByRole("alert").filter({ hasText: "The sweep result could not be recorded" }).isVisible(), true);
+        assert.equal(await card.getByRole("button", { name: "Review sweep" }).count(), 0);
+      } else {
+        await card.waitFor({ state: "detached" });
+      }
+      assert.equal(await page.getByRole("list", { name: "Paths requiring follow-up" }).isVisible(), true);
+      assert.equal(approvals, 1);
+      assert.deepEqual(errs, []);
+    } finally {
+      await closeContext(context);
+    }
+  }
+});
+
 for (const cfg of [
   { name: "dark-1920", theme: "dark", width: 1920, height: 1080, dpr: 1, fullDrive: true },
   { name: "light-1920", theme: "light", width: 1920, height: 1080, dpr: 1, fullDrive: false },

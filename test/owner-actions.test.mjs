@@ -2,7 +2,7 @@ import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 import { listRunnerAgentsSync } from "../server/backend/runner-backend.mjs";
 import { createLocalScratch } from "../server/managed-scratch.mjs";
 import { sweepOwnerProject } from "../server/owner-action-sweep.mjs";
+import { acquireSweepLock } from "../server/team-worktrees.mjs";
 import { getLocalToken } from "../server/auth.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
@@ -204,6 +205,20 @@ test("a started audit without a result blocks preview and run", async () => {
   await request(previewPath(preview.cardId), 404);
 });
 
+test("retryable audit rows replay in append order when their timestamps tie", async () => {
+  const preview = await makeCard("audit-tie", [{ id: "A", revision: 1 }]);
+  const ts = new Date().toISOString();
+  const audit = (status) => appendFileSync(teamLog, JSON.stringify({
+    ts, agent: "you", lane, type: "metric", refs: [`decision:${preview.cardId}`],
+    actionAudit: { status },
+  }) + "\n");
+  audit("started");
+  audit("retryable");
+  assert.equal((await request(previewPath(preview.cardId), 200)).preview.previewHash, preview.previewHash);
+  audit("started");
+  assert.equal((await request(previewPath(preview.cardId), 409)).code, "OWNER_ACTION_OUTCOME_UNKNOWN");
+});
+
 test("a known execution failure is reported and cannot be approved again", async () => {
   const preview = await makeCard("failed-execution", [{ id: "A", revision: 1 }]);
   const before = fixtureRuns;
@@ -356,6 +371,49 @@ test("sweep approval binds one project's exact paths and keeps live paths and sy
   await request("/owner-actions/run", 403, { headers: agent, body: approval(preview) });
   assert.deepEqual(readAudit(decisionId), []);
 
+  const unmerged = join(worktrees, "Alpha", "unmerged");
+  git(repo, "worktree", "add", "-qb", "unmerged", unmerged);
+  writeFileSync(join(unmerged, "unmerged"), "still in progress");
+  git(unmerged, "add", "unmerged");
+  git(unmerged, "commit", "-qm", "unmerged");
+  writeAgent("rn-274000000003", unmerged);
+  const { preview: rosterChanged } = await request(previewPath(decisionId), 200);
+  assert.equal(rosterChanged.liveRoster.excluded, 1);
+  assert.equal(rosterChanged.previewHash, preview.previewHash);
+
+  writeFileSync(join(eligible.dir, "artifact"), "x".repeat(8192));
+  const { preview: sizeChanged } = await request(previewPath(decisionId), 200);
+  assert.ok(sizeChanged.targets.find((t) => t.path === eligible.dir).bytes > preview.targets.find((t) => t.path === eligible.dir).bytes);
+  assert.equal(sizeChanged.previewHash, preview.previewHash);
+
+  const releaseSweep = acquireSweepLock(worktrees);
+  assert.ok(releaseSweep);
+  try {
+    const skipped = await runAction(preview, 200);
+    assert.equal(skipped.retryReason, "sweep-lock-busy");
+    assert.deepEqual(skipped.result.outcomes, preview.targets.map(({ path }) => ({ path, action: "kept", reason: "sweep-lock-busy" })));
+    assert.deepEqual(readAudit(decisionId).map((e) => [e.type, e.actionAudit.status]), [
+      ["metric", "started"], ["metric", "retryable"],
+    ]);
+    const { items } = await request("/decisions", 200);
+    const retryCard = items.find((item) => item.id === decisionId);
+    assert.ok(retryCard);
+    assert.equal(retryCard.actionStarted, undefined);
+    assert.equal((await request(previewPath(decisionId), 200)).preview.previewHash, preview.previewHash);
+  } finally {
+    releaseSweep();
+  }
+
+  const noRoster = sweepOwnerProject({ project: "Alpha", approved: preview.targets, readRoster: () => [] });
+  assert.deepEqual(noRoster.outcomes, preview.targets.map(({ path }) => ({ path, action: "kept", reason: "live-cwd-unknown" })));
+  git(escaped.wt, "merge", "-q", "--ff-only", "main");
+  git(escaped.wt, "commit", "-q", "--allow-empty", "-m", "New approved head needed");
+  git(repo, "merge", "-q", "--ff-only", "escape");
+  const { preview: headChanged } = await runAction(preview, 409);
+  assert.deepEqual(headChanged.targets.map(({ path }) => path), preview.targets.map(({ path }) => path));
+  assert.notEqual(headChanged.targets.find((t) => t.path === escaped.wt).head, preview.targets.find((t) => t.path === escaped.wt).head);
+  assert.notEqual(headChanged.previewHash, preview.previewHash);
+
   const outside = join(home, "outside");
   renameSync(escaped.dir, outside);
   symlinkSync(outside, escaped.dir, "junction");
@@ -369,16 +427,18 @@ test("sweep approval binds one project's exact paths and keeps live paths and sy
 
   const stale = await runAction(preview, 409);
   assert.equal(stale.code, "OWNER_ACTION_STALE");
-  assert.deepEqual(stale.preview.liveRoster, { status: "checked", excluded: 2 });
+  assert.deepEqual(stale.preview.liveRoster, { status: "checked", excluded: 3 });
   assert.deepEqual(new Set(stale.preview.targets.map((t) => t.path)), new Set([eligible.dir, eligible.wt, escaped.wt]));
-  assert.deepEqual(readAudit(decisionId), []);
+  assert.deepEqual(readAudit(decisionId).map((e) => e.actionAudit.status), ["started", "retryable"]);
   for (const path of [eligible.dir, eligible.wt, live.wt, live.dir, outside, other.wt, other.dir, trash]) assert.ok(existsSync(path), path);
 
   const result = await runAction(stale.preview, 200);
   assert.deepEqual(new Set(result.result.outcomes.filter((r) => r.action === "removed").map((r) => r.path)),
     new Set([eligible.dir, eligible.wt, escaped.wt]));
   for (const path of [eligible.dir, eligible.wt, escaped.wt]) assert.equal(existsSync(path), false, path);
-  for (const path of [live.wt, live.dir, join(outside, "artifact"), escaped.dir, other.wt, other.dir, trash]) assert.ok(existsSync(path), path);
-  assert.deepEqual(readAudit(decisionId).map((e) => e.actionAudit.status), ["started", "completed"]);
+  for (const path of [live.wt, live.dir, join(outside, "artifact"), escaped.dir, other.wt, other.dir, trash, unmerged]) assert.ok(existsSync(path), path);
+  assert.deepEqual(readAudit(decisionId).map((e) => [e.type, e.actionAudit.status]), [
+    ["metric", "started"], ["metric", "retryable"], ["metric", "started"], ["you", "completed"],
+  ]);
   await runAction(stale.preview, 404);
 });

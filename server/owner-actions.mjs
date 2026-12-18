@@ -26,6 +26,12 @@ const registry = new Map([
     async preview({ project }) {
       return { project, ...await sweep({ project }) };
     },
+    approvalDetails({ liveRoster, targets }) {
+      return {
+        rosterStatus: liveRoster.status,
+        targets: targets.map(({ path, kind, repo, identity, head, branch }) => ({ path, kind, repo, identity, head, branch })),
+      };
+    },
     run: (targets, { project }) => sweep({ project, approved: targets }),
   }],
   ["fixture", {
@@ -74,8 +80,9 @@ export async function prepareOwnerAction(card, context) {
   const definition = ownerVerb(verb);
   const details = await definition.preview(args, context);
   const cardId = card.id;
+  const approvalDetails = definition.approvalDetails ? definition.approvalDetails(details) : details;
   const previewHash = createHash("sha256")
-    .update(JSON.stringify({ cardId, verb, args, ...details }))
+    .update(JSON.stringify({ cardId, verb, args, ...approvalDetails }))
     .digest("hex");
   return {
     preview: { cardId, verb, ...details, previewHash },

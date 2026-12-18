@@ -340,11 +340,12 @@ export function createDiskAlarm({
       overByProject.get(d.project).push(d);
     }
     for (const [project, exceeded] of overByProject) {
-      const text = formatTop("Scratch budget exceeded:", exceeded, NEEDS_YOU_MAX) ?? "Scratch budget exceeded";
       const fields = isSweepProject(project)
         ? { kind: "action", action: { verb: "sweep-apply", args: { project } } }
         : undefined;
-      await log("needs-you", text, fields);
+      const hint = fields ? "" : ". Run vs scratch list to review; pin with .vs-keep.";
+      const text = formatTop("Scratch budget exceeded:", exceeded, NEEDS_YOU_MAX - hint.length) ?? "Scratch budget exceeded";
+      await log("needs-you", text + hint, fields);
       if (!shouldRun()) return;
       for (const d of exceeded) scratchState.get(d.name).alarmed = true;
     }

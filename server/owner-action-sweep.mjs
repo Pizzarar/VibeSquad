@@ -94,6 +94,7 @@ export function sweepOwnerProject({ project, approved = null, readRoster }) {
     const records = new Map();
     const scratch = sweepScratch({
       root: scratchRoot, worktreeRoot, apply, liveCwds: roster.live,
+      sizeOf: apply ? () => ({}) : undefined,
       heartbeat: release?.beat, purgeOldTrash: false,
       dryRunGonePaths: new Set(targets.filter((t) => t.kind === "worktree").map((t) => t.path)),
       only(rec) {
@@ -113,7 +114,7 @@ export function sweepOwnerProject({ project, approved = null, readRoster }) {
         try {
           const target = approvedPaths.get(row.path);
           const identity = unitIdentity(row.path, scratchRoot, project);
-          if (identity?.key !== target.identity || row.head !== target.head || row.bytes !== target.bytes || Boolean(row.capped) !== target.capped) {
+          if (identity?.key !== target.identity || row.head !== target.head) {
             return { action: "kept", reason: "target-changed" };
           }
           return remove();

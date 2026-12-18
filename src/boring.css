@@ -3076,12 +3076,38 @@ html[data-vibe="boring"] .boring-owner-action button {
   min-height: 44px;
 }
 
+html[data-vibe="boring"] .boring-owner-confirm {
+  display: grid;
+  gap: 8px;
+}
+
+html[data-vibe="boring"] .boring-owner-action .boring-owner-delete,
+html[data-vibe="boring"] .boring-owner-action .boring-owner-delete:hover:not(:disabled) {
+  background: var(--st-err);
+  border-color: var(--st-err);
+  color: var(--on-accent);
+  font-weight: 700;
+}
+
+html[data-vibe="boring"] .boring-owner-alert {
+  padding: 8px 10px;
+  border-inline-start: 3px solid var(--st-err);
+  background: var(--st-err-bg);
+}
+
+html[data-vibe="boring"] .boring-owner-result-title {
+  margin: 0;
+  font-size: 15px;
+}
+
 html[data-vibe="boring"] .boring-owner-targets {
   display: grid;
   gap: 6px;
   margin: 0;
   padding-inline-start: 20px;
   overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow: auto;
 }
 
 html[data-vibe="boring"] .boring-owner-targets small {

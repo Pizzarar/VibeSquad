@@ -896,12 +896,20 @@ type SweepPreview = {
 };
 
 type SweepOutcome = { path: string; action: string; reason: string | null };
+type SweepRetryReason = "live-cwd-unknown" | "sweep-lock-busy";
 type SweepResponse = {
   preview?: SweepPreview;
   result?: { outcomes?: SweepOutcome[] };
-  error?: string;
   code?: string;
   auditWarning?: string;
+  retryReason?: SweepRetryReason;
+};
+
+type SweepResult = {
+  project: string;
+  outcomes: SweepOutcome[];
+  auditWarning?: boolean;
+  retryReason?: SweepRetryReason;
 };
 
 function sweepSize(bytes: number): string {
@@ -915,27 +923,47 @@ function sweepSize(bytes: number): string {
 
 function OwnerActionCard({ item, onSweep }: {
   item: DecisionItem;
-  onSweep: (project: string, outcomes: SweepOutcome[], auditWarning?: string) => void;
+  onSweep: (result: SweepResult) => void;
 }) {
   const [preview, setPreview] = useState<SweepPreview | null>(null);
   const [confirm, setConfirm] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState<"preview" | "run" | "dismiss" | null>(null);
   const [message, setMessage] = useState("");
-  const [blocked, setBlocked] = useState(false);
+  const [state, setState] = useState<"failed" | "unknown" | "audit" | "done" | null>(null);
   const busyRef = useRef(false);
+  const focusNext = useRef(false);
+  const confirmRef = useRef<HTMLDivElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const primaryRef = useRef<HTMLButtonElement>(null);
+  const noticeRef = useRef<HTMLDivElement>(null);
   const supported = item.action?.verb === "sweep-apply";
-  const failed = item.actionFailed;
-  const stopped = failed || item.actionStarted || blocked;
+  const canReview = supported && !state && !item.actionFailed && !item.actionStarted;
+  const notice = state === "audit"
+    ? "The sweep result is missing from the audit. Ask the lead to check the squad log before dismissing."
+    : state === "failed" || item.actionFailed
+    ? "Sweep failed. Ask the lead to check the squad log and post a new action if needed."
+    : state === "unknown" || (item.actionStarted && state !== "done")
+    ? "Sweep outcome is unknown. Ask the lead to check the squad log before dismissing."
+    : null;
+
+  useEffect(() => {
+    if (busy || !focusNext.current) return;
+    focusNext.current = false;
+    const control = confirm ? cancelRef.current : primaryRef.current ?? noticeRef.current;
+    control?.focus({ preventScroll: true });
+    (confirm ? confirmRef.current : control)?.scrollIntoView({ block: "nearest" });
+  }, [busy, confirm, preview, state, message]);
 
   const submit = (mode: "preview" | "run" | "dismiss") => runExclusive(busyRef, async () => {
-    setBusy(true);
+    setBusy(mode);
     setMessage("");
     setConfirm(false);
+    focusNext.current = mode !== "dismiss";
     try {
       if (mode === "dismiss") {
-        const { ok, results, error } = await dispatchAnswerBatch([{ id: item.id, choice: supported ? "dismiss" : "not" }]);
+        const { ok, results } = await dispatchAnswerBatch([{ id: item.id, choice: supported ? "dismiss" : "not" }]);
         if (!ok || !results.some((row) => row.id === item.id && (row.status === "dismissed" || row.already))) {
-          throw new Error(results[0]?.error || error || "Could not dismiss the action.");
+          setMessage("Could not dismiss the action. Try again.");
         }
         return;
       }
@@ -947,33 +975,48 @@ function OwnerActionCard({ item, onSweep }: {
           })
         : await fetch(`/__vibesquad/owner-actions/preview?cardId=${encodeURIComponent(item.id)}`);
       const data: SweepResponse = await res.json();
-      if (data.preview) setPreview(data.preview);
+      setPreview(data.preview ?? null);
       if (!res.ok) {
-        if (data.code === "OWNER_ACTION_STALE") {
-          setMessage("The targets changed. Review the updated list before approving.");
-          return;
+        if (data.code === "OWNER_ACTION_STALE" && preview && data.preview) {
+          setMessage(`The targets changed. Previous count: ${preview.targets.length}. New count: ${data.preview.targets.length}. Review the updated list before approving.`);
+        } else if (data.code === "OWNER_ACTION_OUTCOME_UNKNOWN") {
+          setState("unknown");
+        } else if (data.code === "OWNER_ACTION_FAILED") {
+          setState("failed");
+        } else if (data.code !== "OWNER_ACTION_NO_TARGETS") {
+          throw new Error("Sweep request failed");
         }
-        if (data.code === "OWNER_ACTION_OUTCOME_UNKNOWN" || data.code === "OWNER_ACTION_FAILED") setBlocked(true);
-        if (mode === "run" && !data.preview) setPreview(null);
-        throw new Error(data.error || "The sweep request failed. Refresh the preview to check the action status.");
+        return;
       }
       if (mode === "run" && preview) {
-        setBlocked(true);
+        focusNext.current = false;
         setPreview(null);
-        onSweep(preview.project, data.result?.outcomes ?? [], data.auditWarning);
+        if (!data.retryReason) setState(data.auditWarning ? "audit" : "done");
+        onSweep({
+          project: preview.project, outcomes: data.result?.outcomes ?? [],
+          auditWarning: Boolean(data.auditWarning), retryReason: data.retryReason,
+        });
       }
-    } catch (error) {
+    } catch {
       if (mode === "run") setPreview(null);
-      setMessage(error instanceof Error ? error.message : "Could not reach the server.");
+      setMessage(mode === "run"
+        ? "Could not verify the sweep result. Review the sweep again to check its status."
+        : mode === "preview" ? "Could not load the sweep preview. Try again."
+        : "Could not dismiss the action. Try again.");
     } finally {
-      setBusy(false);
+      setBusy(null);
     }
   });
 
   const targets = preview?.targets ?? [];
-  const ready = !stopped && targets.length > 0 && preview?.liveRoster.status === "checked";
+  const ready = canReview && targets.length > 0 && preview?.liveRoster.status === "checked";
+  const confirmationId = `sweep-confirm-${item.id}`;
+  const changeConfirmation = (next: boolean) => {
+    focusNext.current = true;
+    setConfirm(next);
+  };
   const list = (
-    <ul className="boring-owner-targets" aria-label="Directories to delete">
+    <ul className="boring-owner-targets" aria-label="Directories to delete" tabIndex={0}>
       {targets.map((target) => (
         <li key={target.path}>
           <span>{target.path}</span>
@@ -986,41 +1029,47 @@ function OwnerActionCard({ item, onSweep }: {
   return (
     <div className="boring-owner-action">
       {!supported && <div className="boring-decision-decides">This action is unavailable in Decide.</div>}
-      {failed && <div className="boring-decision-row-err" role="alert">Action failed. Dismiss this card and ask the lead to post a new one.</div>}
-      {!failed && item.actionStarted && <div className="boring-decision-row-err" role="alert">The action outcome is unknown. Check the audit before dismissing.</div>}
-      {preview && !stopped && (
+      {notice && <div className="boring-owner-alert" role="alert" tabIndex={-1} ref={noticeRef}>{notice}</div>}
+      {state === "done" && <strong>Sweep finished.</strong>}
+      {canReview && !preview && (
+        <div className="boring-decision-decides">
+          <div>{item.decides || `Permanently deletes eligible directories for ${String(item.action?.args.project ?? item.squad)}.`}</div>
+          <div>Review before anything is deleted.</div>
+        </div>
+      )}
+      {preview && canReview && (
         <>
           <strong>{preview.project} · {targets.length} {targets.length === 1 ? "directory" : "directories"} · {targets.some((t) => t.capped) ? "At least " : ""}{sweepSize(targets.reduce((total, t) => total + t.bytes, 0))}</strong>
           <span className="boring-decision-decides">
             {preview.liveRoster.status === "checked"
-              ? `Live roster checked · ${preview.liveRoster.excluded} in-use paths kept`
+              ? `Live roster checked · ${preview.liveRoster.excluded} in-use paths skipped`
               : "Live roster unavailable. Sweep paused."}
           </span>
-          {targets.length > 6 ? <details open={confirm || undefined}><summary>All {targets.length} paths</summary>{list}</details> : targets.length > 0 ? list : null}
-          {preview.liveRoster.status === "checked" && targets.length === 0 && <span>No eligible directories.</span>}
+          {preview.liveRoster.status === "checked" && targets.length === 0 && <span>No eligible directories. Pin with .vs-keep or merge.</span>}
         </>
       )}
-      {message && <div className="boring-decision-row-err" role="alert">{message}</div>}
-      {confirm && ready && <strong role="status">Permanently delete {targets.length} {targets.length === 1 ? "directory" : "directories"}?</strong>}
-      <div className="boring-decision-choices">
-        {supported && !stopped && !ready && (
-          <button type="button" className="boring-decision-choice" disabled={busy} onClick={() => submit("preview")}>
-            {busy ? "Checking…" : preview ? "Refresh preview" : "Review sweep"}
-          </button>
-        )}
-        {ready && (confirm
-          ? <>
-              <button type="button" className="boring-decision-choice is-not selected staged" disabled={busy} onClick={() => submit("run")}>Confirm deletion</button>
-              <button type="button" className="boring-decision-choice" disabled={busy} onClick={() => setConfirm(false)}>Cancel</button>
-            </>
-          : <button type="button" className="boring-decision-choice" disabled={busy} onClick={() => setConfirm(true)}>{busy ? "Sweeping…" : "Approve"}</button>
-        )}
-        {!confirm && (
-          <button type="button" className="boring-decision-dismiss" disabled={busy} onClick={() => submit("dismiss")}>
-            {supported ? "Dismiss" : "Not supported"}
-          </button>
-        )}
-      </div>
+      {message && <div className="boring-owner-alert" role="alert">{message}</div>}
+      {busy === "run" && <span className="boring-decision-decides" role="status">Keep Decide open for the sweep result.</span>}
+      {confirm && ready ? (
+        <div className="boring-owner-confirm" ref={confirmRef}>
+          <strong id={confirmationId}>Permanently delete {targets.length} {targets.length === 1 ? "directory" : "directories"}?</strong>
+          <div className="boring-decision-choices">
+            <button type="button" className="boring-decision-choice boring-owner-delete" aria-describedby={confirmationId} onClick={() => submit("run")}>Confirm deletion</button>
+            <button type="button" className="boring-decision-choice" aria-describedby={confirmationId} ref={cancelRef} onClick={() => changeConfirmation(false)}>Cancel</button>
+          </div>
+        </div>
+      ) : state !== "done" && (
+        <div className="boring-decision-choices">
+          {canReview && (ready
+            ? <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => changeConfirmation(true)}>{busy === "run" ? "Sweeping…" : "Approve"}</button>
+            : <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => submit("preview")}>
+                {busy === "preview" ? "Checking…" : preview ? "Refresh preview" : "Review sweep"}
+              </button>
+          )}
+          <button type="button" className="boring-decision-dismiss" disabled={Boolean(busy)} onClick={() => submit("dismiss")}>Dismiss</button>
+        </div>
+      )}
+      {canReview && (targets.length > 6 ? <details><summary>All {targets.length} paths</summary>{list}</details> : targets.length > 0 ? list : null)}
     </div>
   );
 }
@@ -1086,7 +1135,10 @@ export function BoringDecisionDesk({
   const [progress, setProgress] = useState<{ sent: number; total: number } | null>(null);
   const [banner, setBanner] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [bannerOpen, setBannerOpen] = useState(false);
-  const [sweepResult, setSweepResult] = useState<{ project: string; outcomes: SweepOutcome[]; auditWarning?: string } | null>(null);
+  const [sweepResult, setSweepResult] = useState<SweepResult | null>(null);
+  const sweepResultHeading = useRef<HTMLHeadingElement>(null);
+  const sweepFollowUp = sweepResult?.outcomes.filter((row) => row.action !== "removed") ?? [];
+  const sweepKept = sweepFollowUp.filter((row) => row.action === "kept").length;
   // L3 idea-1160: sent details outlive the banner text; kept until the next Send replaces them.
   const [lastSent, setLastSent] = useState<SentAnswerSummary[] | null>(null);
   const wide = useWideRail();
@@ -1102,6 +1154,12 @@ export function BoringDecisionDesk({
   const lastNeedLookRef = useRef<string | null>(null);
 
   const teamKey = views.map((v) => v.team.id).join("|");
+
+  useEffect(() => {
+    if (!sweepResult) return;
+    sweepResultHeading.current?.focus({ preventScroll: true });
+    sweepResultHeading.current?.scrollIntoView({ block: "nearest" });
+  }, [sweepResult]);
 
   // Load decisions on mount and publish the active Decision Desk view for App's URL sync (?view=decisions).
   useEffect(() => {
@@ -1468,8 +1526,8 @@ export function BoringDecisionDesk({
 
               <div className="boring-decision-ask">{item.ask}</div>
               {rowType === "action" ? (
-                <OwnerActionCard item={item} onSweep={(project, outcomes, auditWarning) => {
-                  setSweepResult({ project, outcomes, auditWarning });
+                <OwnerActionCard item={item} onSweep={(result) => {
+                  setSweepResult(result);
                   setLogRev((n) => n + 1);
                   void refreshDecisions();
                 }} />
@@ -1701,21 +1759,28 @@ export function BoringDecisionDesk({
         </div>
         {sweepResult && (
           <div className="boring-decision-card boring-owner-action">
+            <h3 className="boring-owner-result-title" tabIndex={-1} ref={sweepResultHeading}>Sweep result</h3>
             <div role="status">
-              {sweepResult.project} · {sweepResult.outcomes.filter((row) => row.action === "removed").length} deleted · {sweepResult.outcomes.filter((row) => row.action === "kept").length} kept
+              {sweepResult.project} · {sweepResult.outcomes.length - sweepFollowUp.length} deleted · {sweepKept} kept
+              {sweepFollowUp.length > sweepKept && ` · ${sweepFollowUp.length - sweepKept} failed`}
             </div>
-            {sweepResult.outcomes.some((row) => row.action !== "removed") && (
-              <details>
-                <summary>Paths requiring follow-up</summary>
-                <ul className="boring-owner-targets">
-                  {sweepResult.outcomes.filter((row) => row.action !== "removed").map((row) => (
+            {sweepResult.retryReason && <span className="boring-decision-decides">
+              {sweepResult.retryReason === "sweep-lock-busy" ? "The sweep lock is busy." : "The live roster is unavailable."} Review the sweep again to retry.
+            </span>}
+            {sweepFollowUp.length > 0 && (
+              <div>
+                <strong>Paths requiring follow-up</strong>
+                <ul className="boring-owner-targets" tabIndex={0} aria-label="Paths requiring follow-up">
+                  {sweepFollowUp.map((row) => (
                     <li key={row.path}>{row.path}<small>{row.reason ?? row.action}</small></li>
                   ))}
                 </ul>
-              </details>
+              </div>
             )}
-            {sweepResult.auditWarning && <div role="alert">{sweepResult.auditWarning}</div>}
-            <button type="button" className="boring-decision-dismiss" onClick={() => setSweepResult(null)}>Close</button>
+            {sweepResult.auditWarning && <div className="boring-owner-alert" role="alert">The sweep result could not be recorded. Ask the lead to check the squad log.</div>}
+            <div className="boring-decision-choices">
+              <button type="button" className="boring-decision-dismiss" onClick={() => setSweepResult(null)}>Close</button>
+            </div>
           </div>
         )}
 

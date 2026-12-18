@@ -1796,12 +1796,15 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
       console.warn("[vibesquad] owner action execution failed:", error);
       result = { error: "owner action execution failed" };
     }
-    const status = succeeded ? "completed" : "failed";
+    const retryReason = succeeded && verb === "sweep-apply" ? result.outcomes[0]?.reason : null;
+    const retryable = (retryReason === "live-cwd-unknown" || retryReason === "sweep-lock-busy")
+      && result.outcomes.every((row) => row.action === "kept" && row.reason === retryReason);
+    const status = retryable ? "retryable" : succeeded ? "completed" : "failed";
     let auditWarning;
     try {
-      // A successful result also closes the card through the Decision Desk's decision ref.
+      // Only a completed run closes the card through the Decision Desk's decision ref.
       appendVsLogEntry({
-        ...auditEntry, type: succeeded ? "you" : "metric",
+        ...auditEntry, type: status === "completed" ? "you" : "metric",
         text: `Owner action ${verb} ${status}`, actionAudit: { ...audit, status, result },
       }, storage);
     } catch (error) {
@@ -1812,6 +1815,7 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
       ok: succeeded, result,
       ...(succeeded ? {} : { code: "OWNER_ACTION_FAILED", error: "Action failed. Dismiss this card and ask the lead to post a new one." }),
       ...(auditWarning ? { auditWarning } : {}),
+      ...(retryable && !auditWarning ? { retryReason } : {}),
     });
   } catch (error) {
     if (String(error?.code ?? "").startsWith("OWNER_ACTION_")) {
