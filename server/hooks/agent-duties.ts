@@ -2259,9 +2259,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       ...(deps.usageProviders !== undefined ? { usageProviders: deps.usageProviders } : {}),
       baseHome: () => baseDir(),
       setLabels: (agentId: string, labels: Labels, name?: string) => deps.setLabels(agentId, labels, name),
-      sendMessage: async (agentId: string, text: string) => {
+      sendMessage: async (agentId: string, text: string, opts?: { steerOnly?: boolean }) => {
         if (!paseoApi) return;
-        await paseoApi.agents.ref(agentId).send(text).catch((e: unknown) => log(`handoff message failed: ${e}`));
+        await paseoApi.agents.ref(agentId).send(text, opts).catch((e: unknown) => log(`handoff message failed: ${e}`));
       },
       createAgent: async (payload: any) => {
         if (!paseoApi) return null;
@@ -2289,6 +2289,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (!paseoApi) return null;
         return await snap(paseoApi, agentId);
       },
+      // Let the handoff filter distinguish an unavailable runner from a missing worker.
+      getWorkerTurn: (agentId: string) => getWatchAgent(paseoApi, agentId),
       deleteHeartbeat: async (agentId: string) => {
         if (typeof deps.deleteHeartbeat === "function") {
           await deps.deleteHeartbeat(agentId).catch((e) => log(`deleteHeartbeat failed: ${e}`));

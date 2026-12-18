@@ -281,18 +281,27 @@ test("idea-2684: a status-only reader cannot establish staleness from creation a
   assert.deepEqual(sent, [w.id, "rn-lead"]);
 });
 
-test("idea-2684: unknown branch skips an old turn but a live prompt can establish recency", async () => {
+test("idea-2684: missing live turn clocks keep wrap-up enabled even on a clean landed unit", async () => {
+  const { guard, w, land, sent } = unitGuard(async () => ({ status: "running" }));
+  land();
+  w.createdAt = Date.now() - 2 * 86400_000;
+  assert.equal((await guard.evaluateWorker(w, { usedTokens: WORKER_SOFT_DEFAULT })).stage, "soft");
+  assert.deepEqual(sent.map(([id]) => id), [w.id, "rn-lead"]);
+});
+
+test("idea-2684: an unknown branch skips only a known old turn, distinct from repeated usage", async () => {
   const { rootDir } = makeEnv();
   const sent = [];
   const w = worker("rn-w", {}, { createdAt: Date.now() - 2 * 86400_000, updatedAt: Date.now() });
-  const live = { status: "running" };
+  const live = { status: "running", lastPromptAt: w.createdAt };
   const guard = createWorkerContextGuard({
     rootDir, currentWorker: async () => live, getAgent: async id => lead(id),
     sendMessage: async id => sent.push(id),
   });
+  assert.equal((await guard.evaluateWorker(w, { usedTokens: WORKER_SOFT_DEFAULT })).stage, "unknown-branch");
   assert.equal((await guard.evaluateWorker(w, { usedTokens: WORKER_SOFT_DEFAULT })).stage, "stale");
   assert.deepEqual(sent, []);
-  live.lastPromptAt = Date.now();
+  delete live.lastPromptAt; // An unreadable log leaves both clocks absent.
   assert.equal((await guard.evaluateWorker(w, { usedTokens: WORKER_SOFT_DEFAULT + 1 })).stage, "soft");
   assert.deepEqual(sent, [w.id, "rn-lead"]);
 });

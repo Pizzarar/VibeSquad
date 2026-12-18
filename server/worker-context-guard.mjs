@@ -250,12 +250,12 @@ export function createWorkerContextGuard(deps = {}) {
       const live = await currentWorker(worker.id).catch(() => null);
       if (live?.status !== "running") return { stage: "not-running", usedTokens: used };
       const turn = { ...worker, ...live };
-      // A status-only reader cannot tell whether a later turn followed creation.
-      const clock = turn.lastPromptAt ?? turn.lastProgressAt ?? (deps.currentWorker ? turn.createdAt : undefined);
-      if (clock != null && !hasRecentWorkerTurn(turn)) {
+      // Unreadable logs omit both turn clocks. Creation alone cannot prove inactivity.
+      const clocks = deps.currentWorker ? live : worker;
+      if ((clocks.lastPromptAt ?? clocks.lastProgressAt) != null && !hasRecentWorkerTurn(turn)) {
         const branch = await workerBranchState(worker, { cache: episode.mergeCache ??= {}, requireCleanUnit: true });
         if (branch === "merged") return { stage: "merged", usedTokens: used };
-        if (branch === "unknown") return { stage: "stale", usedTokens: used };
+        if (branch === "unknown") return { stage: "unknown-branch", usedTokens: used };
         // The turn may have ended while Git was checking the unit.
         if (!(await runningNow(worker.id))) return { stage: "not-running", usedTokens: used };
       }
