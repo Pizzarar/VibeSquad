@@ -8,6 +8,7 @@ import {
   createPlugin,
   getWatchAgent,
   gitUnitBranchState,
+  formatInlineDigest,
   deriveTeamForSpawn,
   isHubCwd,
   laneBriefBlock,
@@ -21,6 +22,7 @@ import {
   gitHelperStats,
   _resetGitHelperCaches,
 } from "./agent-duties.ts";
+import { runnerPaseoFacade } from "../backend/runner-hooks.mjs";
 import type { AgentSettingsPatch } from "./agent-duties.ts";
 
 test("watch agent lookup distinguishes confirmed missing from unavailable", async () => {
@@ -367,6 +369,52 @@ test(
 // ---------------------------------------------------------------------------
 // Stage 2 — Lane Buddy spawns its Lane Lead; predecessor lead retired
 // ---------------------------------------------------------------------------
+
+test(
+  "idea-2684: a failed plugin worker read keeps the worker in the handoff packet and sends its notice",
+  withEnv(async ({ briefRoot }) => {
+    const scope = { team: "vibesquad", lane: "feat-alpha" };
+    const oldLead = { id: "lead-1", title: "★ Fea1", cwd: briefRoot, status: "idle",
+      labels: { ...scope, role: "lead", ord: "1", profile: "Lead - Claude" } };
+    const worker = { id: "unreadable-worker", title: "unreadable-worker", status: "running",
+      createdAt: Date.now() - 2 * 86400_000, updatedAt: Date.now(),
+      labels: { ...scope, role: "worker", "vs.parent": oldLead.id } };
+    const agents = new Map<string, any>([[oldLead.id, oldLead], [worker.id, worker]]);
+    const h = harness(agents, { briefRoot });
+    let reads = 0;
+    const notices: Array<{ text: string; opts: unknown }> = [];
+    const backend = {
+      listAgents: async () => [...agents.values()],
+      createAgent: async () => ({ id: "successor" }),
+      deleteHeartbeat: async () => {},
+      async getAgent(id: string) {
+        if (id === worker.id) {
+          reads++;
+          throw new Error("runner unavailable");
+        }
+        return agents.get(id);
+      },
+      async sendAgentPrompt(id: string, text: string, opts: unknown) {
+        if (id === worker.id) notices.push({ text, opts });
+      },
+    };
+    try {
+      (h.stop as any).setPaseo(runnerPaseoFacade(backend, {
+        splitProviderModel: (provider: string, model: string) => ({ provider, model }),
+      }));
+      const result = await (h.stop as any).handoffCoordinator.spawnSuccessor({
+        oldLead, trigger: "manual", forceSynthesize: true,
+      });
+      assert.equal(reads, 1);
+      assert.match(result.prompt, /unreadable-worker/);
+      assert.equal(notices.length, 1);
+      assert.match(notices[0].text, /Report to/);
+      assert.deepEqual(notices[0].opts, { steerOnly: true });
+    } finally {
+      h.stop();
+    }
+  }),
+);
 
 test(
   "Stage 2: a Lane Buddy's handoff spawn auto-assigns team/ord, does not detach the new lead (row 13 gone), and retires the predecessor",
@@ -2519,7 +2567,7 @@ test(
 );
 
 test(
-  "B3: report flags truncated at the 200 cap, busy while another sweep runs, and a retired lead's verdict-shaped ref never credits a worker",
+  "B3: report handles full rosters and concurrent sweeps, and a retired lead's verdict-shaped ref never credits a worker",
   withEnv(async ({ vsHome, briefRoot }) => {
     const mk = (id: string, labels: Record<string, string> = {}) => ({
       id, title: id, cwd: CWD, status: "idle", provider: "claude", model: "claude-opus-5-5", resumable: true,
@@ -2541,7 +2589,208 @@ test(
       assert.equal(second.busy, true, "a concurrent report says busy, not a silent count 0");
       assert.deepEqual(first.kept["no-done-report"].map((i: any) => i.id), ["w-x"], "former-lead is a manager: its ref is not w-x's report");
       for (let i = 0; i < 200; i++) agents.set(`pad-${i}`, mk(`pad-${i}`, { role: "lead" }));
-      assert.equal((await h.sweepDoneWorkersReport({ now })).truncated, true);
+      const full = await h.sweepDoneWorkersReport({ now });
+      assert.equal(full.truncated, undefined);
+      assert.equal(full.kept["not-worker"].length, 202);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-2687: idle or stuck workers age out only after seven days without a turn and without a wake",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.now();
+    const cutoff = now - 7 * 86400_000;
+    const old = new Date(cutoff - 1).toISOString();
+    const recent = new Date(now - 60_000).toISOString();
+    const agents = new Map<string, any>();
+    const add = (id: string, extra = {}, role = "worker") => agents.set(id, {
+      id, title: id, cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role }, ...extra,
+    });
+    add("lead", {}, "lead");
+    add("buddy", {}, "brainstorm");
+    add("failed");
+    add("missing-report", { cwd: undefined });
+    add("missing-dir", { cwd: join(briefRoot, "nonexistent") });
+    add("orphan", { cwd: undefined, labels: { role: "worker" } });
+    add("stuck", { status: "running" });
+    add("wedged", { status: "initializing", requiresAttention: true });
+    add("relabelled", { createdAt: old, updatedAt: recent });
+    add("missing-snapshot", { createdAt: old, updatedAt: recent });
+    add("stranded");
+    agents.get("stranded").labels["vs.auto-archived"] = "1";
+    add("boundary", { updatedAt: new Date(cutoff).toISOString() });
+    add("unknown", { updatedAt: "invalid" });
+    add("prompt", { lastPromptAt: recent });
+    add("progress", { lastProgressAt: recent, lastPromptAt: old });
+    add("old-pass-new-turn", { lastActivityAt: recent });
+    add("new-prompt", { lastPromptAt: recent });
+    add("new-report");
+    add("racing");
+    const h = harness(agents, {
+      briefRoot, unitBranchState: async () => ({ unit: "u", merged: true }),
+      snapStatusOverride: (id) => {
+        if (id === "missing-snapshot") return null;
+        if (id === "relabelled") agents.get(id).lastProgressAt = old;
+        if (id === "racing") agents.get(id).lastPromptAt = recent;
+        return undefined;
+      },
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead"));
+      mkdirSync(join(vsHome, "teams", "vibesquad"), { recursive: true });
+      const line = (agent: string, text: string, ts = old) => JSON.stringify({ agent, ts, type: "done", text, refs: [agent] }) + "\n";
+      writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
+        line("failed", "FAIL: red") + line("old-pass-new-turn", "PASS") + line("new-report", "FAIL", recent) +
+        line("new-prompt", "PASS", new Date(now - 3600_000).toISOString()));
+      const expected = ["failed", "stuck", "wedged", "relabelled", "stranded"];
+      const dry = await h.sweepDoneWorkersReport({ now });
+      assert.deepEqual(dry.archive.map((a: any) => a.id), [...expected, "racing"]);
+      assert.deepEqual(dry.kept["unverified-snapshot"].map((a: any) => a.id), ["missing-snapshot"]);
+      assert.deepEqual(dry.kept["unknown-branch"].map((a: any) => a.id), ["missing-report", "missing-dir", "orphan"]);
+      assert.deepEqual(h.archivedIds, []);
+      assert.equal(h.setLabelsCalls.length, 0);
+      assert.deepEqual(await h.sweepDoneWorkers(now), expected);
+      assert.deepEqual(h.archivedIds, expected);
+      assert.deepEqual(h.setLabelsCalls.map((x) => x.agentId), expected.filter((id) => id !== "stranded"));
+      for (const id of expected) assert.equal(agents.get(id).labels["vs.auto-archived"], "1");
+      assert.deepEqual(h.sent, []);
+      assert.deepEqual(await h.sweepDoneWorkers(now), []);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-2687: age-out requires clean work and origin/master ancestry even after a local merge",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const cwd = join(briefRoot, "repo");
+    mkdirSync(cwd);
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, stdio: "pipe" });
+    git("init", "-q", "-b", "master");
+    git("commit", "--allow-empty", "-m", "base");
+    git("update-ref", "refs/remotes/origin/master", "HEAD");
+    git("checkout", "-qb", "unit");
+    git("commit", "--allow-empty", "-m", "local only");
+    git("branch", "-f", "master", "HEAD");
+    const updatedAt = new Date(Date.now() - 8 * 86400_000).toISOString();
+    const agents = new Map<string, any>();
+    for (const role of ["lead", "worker"]) {
+      agents.set(role, { id: role, title: role, cwd, updatedAt, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role } });
+    }
+    const h = harness(agents, { briefRoot });
+    try {
+      await h.onTurnEnded(agents.get("lead"));
+      mkdirSync(join(vsHome, "teams", "vibesquad"), { recursive: true });
+      writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
+        JSON.stringify({ agent: "worker", ts: updatedAt, type: "done", text: "PASS" }) + "\n");
+      assert.equal((await h.sweepDoneWorkersReport()).kept.unmerged.length, 1);
+      git("checkout", "-q", "--detach");
+      assert.deepEqual(await h.sweepDoneWorkers(), []);
+      git("checkout", "-q", "unit");
+      git("update-ref", "refs/remotes/origin/master", "HEAD");
+      assert.equal((await h.sweepDoneWorkersReport()).count, 1);
+      writeFileSync(join(cwd, "pending"), "local changes");
+      assert.equal((await h.sweepDoneWorkersReport({ apply: true })).kept.dirty.length, 1);
+      git("add", "pending");
+      assert.deepEqual(await h.sweepDoneWorkers(), []);
+      git("commit", "-qm", "pending");
+      git("update-ref", "refs/remotes/origin/master", "HEAD");
+      assert.deepEqual(await h.sweepDoneWorkers(), ["worker"]);
+      assert.deepEqual(h.sent, []);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-2687: a no-work handoff reply preserves the last real report, including historical digest entries",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const agents = new Map<string, any>();
+    const reports = [
+      "FAIL: No new work landed; tests are red and the build broke.",
+      "FAIL: Nothing to do until the lead fixes the broken worktree.",
+      "NO-VERDICT: Nothing to do. Tests are red.",
+    ];
+    for (const text of reports) assert.equal(formatInlineDigest(text), text);
+    assert.equal(formatInlineDigest("PASS: Nothing to do."), null);
+    const regressions = reports.map((_, i) => `regression-${i}`);
+    for (const id of ["done", "failed", "regression", ...regressions]) {
+      agents.set(id, { id, title: id, cwd: CWD, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } });
+    }
+    const h = harness(agents, { briefRoot, unitBranchState: async () => ({ unit: "u", merged: true }) });
+    try {
+      const now = Date.now();
+      const line = (agent: string, text: string, min: number) =>
+        JSON.stringify({ ts: new Date(now - min * 60_000).toISOString(), agent, type: "done", lane: "vibesquad", text, refs: [agent] }) + "\n";
+      mkdirSync(join(vsHome, "teams", "vibesquad"), { recursive: true });
+      writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
+        line("done", "PASS: merged", 90) + line("failed", "FAIL: tests red", 90) + line("regression", "PASS: shipped", 90) +
+        line("done", "FAIL: Report to Bug26 (rn-123). No new task came with this message.", 5) +
+        line("failed", "PASS: Nothing to do.", 5) + line("regression", "FAIL: Nothing to do with handoff. Tests failed.", 45) +
+        reports.map((text, i) => line(regressions[i], "PASS: shipped", 90) + line(regressions[i], text, 45)).join(""));
+      h.timelineByAgent.set("done", [{ item: { type: "assistant_message", text: "FAIL: Nothing left for me to do." } }]);
+      await h.onTurnEnded(agents.get("done"));
+      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done").length, 6 + 2 * reports.length);
+      const report = await h.sweepDoneWorkersReport({ now });
+      assert.deepEqual(report.archive.map((a: any) => a.id), ["done"]);
+      assert.deepEqual(report.kept.fail.map((a: any) => a.id), ["failed", "regression", ...regressions]);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-2687: sweep reads all pages before applying, deduplicates workers and stops on a broken cursor",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const agents = new Map<string, any>();
+    for (let i = 0; i < 371; i++) {
+      const id = `a-${i}`;
+      const role = i === 199 || i === 370 ? "worker" : "lead";
+      agents.set(id, { id, title: id, cwd: CWD, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role } });
+    }
+    const h = harness(agents, { briefRoot, unitBranchState: async () => ({ unit: "u", merged: true }) });
+    try {
+      await h.onTurnEnded(agents.get("a-0"));
+      mkdirSync(join(vsHome, "teams", "vibesquad"), { recursive: true });
+      const ts = new Date(Date.now() - 3600_000).toISOString();
+      writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"), ["a-199", "a-370"].map(
+        (agent) => JSON.stringify({ ts, agent, type: "done", text: "PASS" }) + "\n",
+      ).join(""));
+      const all = [...agents.values()].map((agent) => ({ agent }));
+      // Guard the fake too so a missing production cap fails without hanging.
+      let pages = 0;
+      h.paseo.agents.list = async () => ({
+        entries: [all[199]],
+        pageInfo: { hasMore: ++pages <= 50, nextCursor: String(pages) },
+      });
+      assert.equal((await h.sweepDoneWorkersReport({ apply: true })).truncated, true);
+      assert.equal(pages, 50);
+      assert.deepEqual(h.archivedIds, []);
+
+      let broken = true;
+      const cursors: string[] = [];
+      h.paseo.agents.list = async ({ page }: any = {}) => {
+        cursors.push(page.cursor ?? "first");
+        return {
+          entries: page.cursor ? all.slice(199) : all.slice(0, 200),
+          pageInfo: { hasMore: !page.cursor || broken, nextCursor: "tail" },
+        };
+      };
+      assert.equal((await h.sweepDoneWorkersReport({ apply: true })).truncated, true);
+      assert.deepEqual(h.archivedIds, []);
+      broken = false;
+      const applied = await h.sweepDoneWorkersReport({ apply: true });
+      assert.equal(applied.truncated, undefined);
+      assert.equal(applied.busy, undefined);
+      assert.deepEqual(cursors, ["first", "tail", "first", "tail"]);
+      assert.equal(applied.kept["not-worker"].length, 369);
+      assert.deepEqual(h.archivedIds, ["a-199", "a-370"]);
     } finally {
       h.stop?.();
     }

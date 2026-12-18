@@ -1,3 +1,4 @@
+import { type OpenSuccessor } from "./handoffDraft";
 // Sky-gods hub (docs/PLAN_SKY_GODS_C2B.md G1): two sky-CRT zones above the tower. RiffBot (hub Buddy) on the
 // left, the Overlord (hub lead) on the right. Each zone is a CRT bezel with the bot's face and that bot's live
 // chat, rendered by the same DrawerSlot AgentPanes uses, so nothing about the chat is re-implemented. Every
@@ -227,7 +228,7 @@ function Zone({
   onClose?: () => void;
   /** The @art sky-CRT bezel as a border-image style (from sky-crt.json + PNG) when both exist; null → the CSS bezel. */
   frameStyle: Record<string, string> | null;
-  onSuccessor: (id: string, profileName?: string) => void;
+  onSuccessor: OpenSuccessor;
   /** Start (no Buddy) or resume (dormant) RiffBot: App's onSpinUpPin, the same path as the Spin Up button. */
   onSpinUp?: () => void;
   /** The Overlord spawn is running: its Spin Up / Resume button is disabled. */
@@ -403,7 +404,7 @@ export function SkyZones({
   initialOpen = null,
 }: {
   view: TeamView;
-  onSuccessor: (id: string, profileName?: string) => void;
+  onSuccessor: OpenSuccessor;
   /** App's onSpinUpPin (the Spin Up button's path): starts a fresh RiffBot session or resumes a dormant one. */
   onSpinUp?: (pin: Pin) => void;
   /** Spawn the hub lead (Spin Up / Resume Overlord); the new agent lands in the right zone once the store has it. */

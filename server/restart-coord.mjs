@@ -33,20 +33,13 @@ export function ownerGone(a) {
   return null;
 }
 
-const HANDOFF_WORKER_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const IN_FLIGHT = new Set(["running", "queued", "initializing", "starting", "working"]);
 
 // A stale worker can still own a real shell that blocks restart. Keep this
 // narrower handoff rule separate from ownerGone and the drain accounting.
-export function isInFlightHandoffWorker(a, now = Date.now()) {
+export function isInFlightHandoffWorker(a) {
   if (!a?.id || ownerGone(a) || a.lost || a.held || a.parked || a.labels?.["vs.scheduler-release"]) return false;
-  if (!IN_FLIGHT.has(String(a.status ?? "").toLowerCase())) return false;
-  // Metadata edits bump updatedAt. Use birth time when available, even on a
-  // recently relabelled "running" record. Legacy rosters can omit timestamps.
-  const born = a.createdAt ?? a.lastActivityAt ?? a.updatedAt;
-  if (born == null) return true;
-  const ts = typeof born === "number" ? born : Date.parse(born);
-  return Number.isFinite(ts) && now - ts <= HANDOFF_WORKER_MAX_AGE_MS;
+  return IN_FLIGHT.has(String(a.status ?? "").toLowerCase());
 }
 
 /**

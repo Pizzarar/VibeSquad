@@ -148,6 +148,9 @@ export function getAllowedGuestTools(entry, model) {
   return [...(entry.oneShotToolsOff.toolsAllowed ?? [])];
 }
 
+/** Reasoning effort pinned on Conference/council guest seats (idea-2751). */
+export const GUEST_EFFORT = "high";
+
 export const GUEST_PARSERS = Object.freeze({
   result: "claude-json", events: "codex-jsonl", chat: "ollama-chat", stream: "agy-stream-json",
 });
@@ -328,7 +331,7 @@ const providerEntries = {
     oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "docs/PLAN_CONFERENCE_ASK2_1213.md#b0" },
     oneShotGuest: {
       kind: "cli", parserKind: GUEST_PARSERS.result,
-      args: ["-p", "--model", "{model}", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json"],
+      args: ["-p", "--model", "{model}", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json", "--effort", GUEST_EFFORT],
       authCopyFiles: [[".claude", ".credentials.json"]], envKeys: ["ANTHROPIC_API_KEY"],
     },
     oneShotAuth: { envKey: "ANTHROPIC_API_KEY", loginFiles: [".claude/.credentials.json", ".claude.json"] },
@@ -399,7 +402,7 @@ const providerEntries = {
       kind: "cli", cli: "codex", parserKind: GUEST_PARSERS.events,
       args: ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-m", "{model}",
         "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent", "--disable", "apps",
-        "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state", "-c", "mcp_servers={}", "-"],
+        "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state", "-c", "mcp_servers={}", "-c", `model_reasoning_effort="${GUEST_EFFORT}"`, "-"],
       authCopyFiles: [[".codex", "auth.json"]],
     },
     quotaMatchers: ["chatgpt-plan-limit"],
@@ -467,7 +470,7 @@ const providerEntries = {
     oneShotToolsOff: { probedAt: "2026-12-14", transcriptRef: "conf-agy-g1/g1-transcripts.md", toolsAllowed: ["search_web"] },
     oneShotGuest: {
       kind: "cli", parserKind: GUEST_PARSERS.stream, models: ["gemini-4-neon", "gemini-4-carbon"],
-      args: ["--sandbox", "--disable-slash-commands", "--output-format", "stream-json", "--model", "{model}",
+      args: ["--sandbox", "--disable-slash-commands", "--output-format", "stream-json", "--model", "{model}", "--effort", GUEST_EFFORT,
         "--settings", JSON.stringify({ permissions: { deny: [
           "read_file(*)", "read_file(/)", "write_file(*)", "write_file(/)", "edit_file(*)", "command(*)",
           "read_url(*)", "execute_url(*)", "mcp(*)", "search_web", "search_web(*)",

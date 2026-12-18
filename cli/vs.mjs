@@ -38,6 +38,7 @@ export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, lastAssistantText, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
+import { waiverAudited } from "../server/review-waiver.mjs";
 import { verifyReview } from "../server/review-risk.mjs";
 import { evaluateVerdictGate, GATE_EXIT } from "../server/verdict.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
@@ -366,7 +367,7 @@ export function parseArgs(argv) {
     "closes",
     "stepTimeout",
   ]);
-  const schedulerFields = new Set(["workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
+  const schedulerFields = new Set(["targetBranch", "retries", "attempt", "workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
     "deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd",
     "deadlinePreemptWindowMs", "evidenceRefs", "reaction", "usd", "tokens", "units", "minutes"]);
   const booleans = new Set([
@@ -423,9 +424,10 @@ export function parseArgs(argv) {
     const inline = eq >= 0 ? arg.slice(eq + 1) : undefined;
     const key = rawKey.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 
+    if (flags._[0] === "review-waiver" && Object.hasOwn(flags, key)) throw new Error(`duplicate option --${rawKey}`);
     const proposal = flags._[0] === "proposal";
     const pref = flags._[0] === "pref";
-    const review = ["evidence", "version", "judgment"].includes(flags._[0]);
+    const review = ["evidence", "version", "judgment", "review-waiver"].includes(flags._[0]);
     if (pref && key === "force" && inline !== undefined) throw new Error("--force takes no value");
     const commandValue = (proposal && PROPOSAL_FIELDS.has(key))
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
@@ -451,7 +453,8 @@ export function parseArgs(argv) {
     if (key === "ownerGo" && (!value.trim() || (inline === undefined && value.startsWith("--")))) {
       throw new Error("--owner-go needs a non-empty approval reference");
     }
-    if (key === "ref") flags.ref.push(value);
+    if (flags._[0] === "review-waiver" && key === "branch") (flags.branches ??= []).push(value);
+    else if (key === "ref") flags.ref.push(value);
     else if (key === "alt") flags.alt.push(value);
     else flags[key] = value;
     if (key === "team") (flags.teamList ??= []).push(value); // E6c: `vs pair --team a --team b,c`
@@ -681,6 +684,9 @@ Usage:
   vs scheduler slots | allocate | caps [--deliver-slots N] [--explore-slots N] [--max-deliver-per-project N]
     [--spend-cap-usd N] [--project-spend-cap-usd N] [--deadline-preempt-window-ms N] [--json]
   vs scheduler caps --project <project> --spend-cap-usd N
+  vs scheduler work dispatch <id> --cwd <unit-worktree> --target-branch <feature> [--retries 0..2] [--stakes <s> --stakes-reason <text>]
+    One-chat only. Run Implement and Review, then gate the exact branch pair without moving refs. Repeat to recheck.
+  vs scheduler work reset-dispatch <id> --attempt <last-attempt-id>  Owner abandons a stalled attempt. Redispatch from a clean base.
   vs scheduler work block|unblock <id> [--reason <text>] [--next-action <text>]
   vs scheduler work evidence-ready <id> [--summary <text>] [--evidence-refs <ref,ref>]
   vs scheduler work reaction <id> --reaction <text> [--note <text>]
@@ -713,7 +719,7 @@ Usage:
   vs cap [list | add <provider> | clear <provider>]
   vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
-  vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
+  vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
     Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision from the last 15 minutes. Issue it with vs log decision "review-override-auth caller=<agent-id> lane=<lane-id>"
   vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (--profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
   vs restart [--dry-run] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
@@ -742,6 +748,11 @@ Usage:
   vs slot status [--pool <name>] [--json]   holders and waiters of a pool (default godot), with their Squads and the pool's reservations
   vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>   run a one-shot command on a configured remote Windows host (hosts from <VIBESQUAD_HOME>/remote-hosts.json or VS_REMOTE_HOSTS; none built in) over SSH (idea-1395): PowerShell EncodedCommand by default (strips CLIXML & PQ warnings), --sh raw, per-host slot lock (exit 75 busy, --wait queues, --status shows holder/idle), --timeout kills remote process tree (exit 124), --scratch uses %USERPROFILE%\vs-scratch\<agent-id>\, no env/secrets passed through
   vs stop <agent> [--background]   interrupt an agent's current turn; --background instead stops an IDLE agent's held background shells (whole process trees; it gets a notice on its next input)
+  vs review-waiver --team <id> --lane <id> --branch <name> [--promise proposal:<id> [--branch <name>...]] --reason "<why>"
+    Owner shell only. One same-family Tier A Review dispatch in the named lane. Expires after 7 days or on server restart.
+    Use the branch checkout. With --promise, repeat --branch to list every allowed branch. The Review must name the same promise.
+    Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
+    Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
   vs archive <agent>   archive a single agent
   vs scratch create [<unit>] [--host <h>] [--branch <b>] [--project <p>] [--json] | list [--host <h>] [--json] | root   managed scratch keyed by unit (idea-2040): <scratch root>/<project>/<unit> on forge or %USERPROFILE%\\vs-scratch\\<project>\\<unit> on a remote host; the unit defaults to the managed worktree the cwd is in; swept by vs worktree sweep (and the auto-sweep) once the unit's branch merges and its worktree is gone; place .vs-keep at the unit directory root to pin it; each lane owns cleanup when its units close, merge, or are abandoned
   vs temp-ttl --catch-up [--apply] [--days N] [--sample N | --checkpoint <file> [--timeout <sec>]] [--limit N] [--json]   one-time sweep of expired VS scratch dirs (vs-<name>-XXXXXX) in the temp dir: dry run by default (count + bytes by prefix and age); --sample N estimates bytes cheaply, --checkpoint resumes a long exact scan; --apply deletes (owner shell only)
@@ -2537,6 +2548,7 @@ export async function runAgentVerb(verb, flags, ctx) {
       ...(flags.provider !== undefined && String(flags.provider).trim() ? { provider: String(flags.provider).trim() } : {}),
       ...(flags.model !== undefined && String(flags.model).trim() ? { model: String(flags.model).trim() } : {}),
       ...(flags.overrideReason !== undefined ? { overrideReason: flags.overrideReason } : {}),
+      ...(flags.promise !== undefined ? { promiseRef: flags.promise } : {}),
       ...(flags.overrideAuthRef !== undefined ? { overrideAuthRef: flags.overrideAuthRef } : {}),
       ...(flags.stakesReason !== undefined ? { stakesReason: flags.stakesReason } : {}),
       ...(flags.stakes !== undefined ? { stakes: String(flags.stakes) } : {}),
@@ -2608,6 +2620,23 @@ export function loadPromptInput(verb, flags, readStdin = () => fs.readFileSync(0
   return flags;
 }
 
+export async function commandReviewWaiver(flags, out = s => process.stdout.write(s), request = fetchWithLocalToken) {
+  assertOwnerShell("vs review-waiver");
+  const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "promise", "reason"]);
+  if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||
+      (!flags.promise && flags.branches.length !== 1))
+    throw new Error("Use --team --lane --reason --branch. Multiple branches require --promise proposal:<id>");
+  const res = await request("/__vibesquad/runner/review-waiver", {
+    method: "POST", port: Number(process.env.VIBESQUAD_PORT || 4180), file: localTokenPath(BASE_DIR),
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`review-waiver refused (${res.status}): ${body.error ?? "check the server version"}`);
+  out(JSON.stringify(body) + "\n");
+  return 0;
+}
+
 // B3 (lean boot): one-time sweep of long-done workers over the running server's runner route (the hook host lives there).
 export async function requestWorkerSweep({ apply = false, port = Number(process.env.VIBESQUAD_PORT || 4180), file = localTokenPath(BASE_DIR), fetchImpl } = {}) {
   // X1 E4a L3: the listener proves it holds this install's token before the token leaves this process.
@@ -2632,7 +2661,7 @@ export async function commandAgentVerb(verb, flags, makeContext = createContext,
     const report = await requestWorkerSweep({ apply: Boolean(flags.apply) });
     out(JSON.stringify(report, null, 2) + "\n");
     if (report?.busy) process.stderr.write("Warning: the 5-min sweep is running right now; nothing was evaluated. Retry in a moment.\n");
-    else if (report?.truncated) process.stderr.write("Warning: truncated: the agent list hit the 200 cap, so more agents exist than this report covers.\n");
+    else if (report?.truncated) process.stderr.write("Warning: the agent list was incomplete. The sweep skipped all workers.\n");
     return 0;
   }
   loadPromptInput(verb, flags, readStdin);
@@ -2659,7 +2688,7 @@ export async function commandAgentVerb(verb, flags, makeContext = createContext,
     flags.watchAction = sub;
   }
   if (verb === "spawn" && (!flags.profile || !(flags.prompt ?? flags._.length))) {
-    throw new Error('usage: vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--stakes-reason <text>] [--stakes <v>] [--kind <k>]');
+    throw new Error('usage: vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <v>] [--kind <k>]');
   }
   // A role=lead profile must never be silently spawned as a worker (that leaves the lane with no lead and `vs who lead`
   // returns NONE): refuse and point at `vs lead handoff --profile <name>` instead (idea-376).
@@ -2781,6 +2810,8 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
         ctx.withBackend({ id }, async b => {
           const roster = await (b.listAgents ?? b.fetchAgents).call(b, { filter: { includeArchived: true, includeBackground: true } });
           return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map(e => e?.agent ?? e);
+        }), (waiverId, review, family) => waiverAudited(readLog(identity), {
+          id: waiverId, reviewerId: readId, review, family, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
         }));
     } catch (error) {
       return finish(GATE_EXIT.notReviewer, error.message);
@@ -4337,6 +4368,31 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
     result = await getFromVsServer(ctx, base + "/" + action + (query.size ? "?" + query : ""));
   } else if (action === "work" && /^wrk_[a-z0-9]+_[a-f0-9]{6}$/.test(value)) {
     const path = base + "/work/" + value;
+    if (target === "dispatch" || target === "reset-dispatch") {
+      const reset = target === "reset-dispatch";
+      if (reset ? !flags.attempt : !flags.cwd || !flags.targetBranch || (flags.retries != null && !/^[012]$/.test(flags.retries))) usage();
+      if (flags.model || flags.provider) throw new Error("scheduler dispatch does not accept routing overrides");
+      if (!await hasOwnerProof(ctx)) throw new Error("scheduler dispatch requires owner proof");
+      const { dispatchUnit, getWork, resetDispatch } = await import("../server/studio-scheduler.mjs");
+      const rootDir = ctx.rootDir ?? ctx.env.VIBESQUAD_ROOT ?? LANE_SPEC_ROOT;
+      const opts = { rootDir, homeDir: ctx.env.VIBESQUAD_HOME };
+      const d = reset && getWork(value, opts).dispatch;
+      if (reset && d?.attempts.at(-1)?.id !== flags.attempt) throw new Error("DISPATCH_STALE");
+      const cwd = reset ? d.cwd : fs.realpathSync(flags.cwd);
+      const input = { cwd, targetBranch: flags.targetBranch, action: flags.action, kind: flags.kind,
+        retryCap: Number(flags.retries ?? 1), stakes: flags.stakes, stakesReason: flags.stakesReason };
+      result = await slotPool.withDispatchSlot(cwd, () => ctx.withBackend({ requireRunner: true }, async backend => {
+        if (reset) return resetDispatch(value, flags.attempt, { ...opts, backend });
+        if (!await backend.hookHost()) throw new Error("scheduler dispatch requires runner spawn guards");
+        return dispatchUnit(value, input, {
+          ...opts, backend,
+          spawnWorker: args => callTool({ ...ctx, rootDir, identity: { team: args.labels.team, lane: args.labels.lane } },
+            "spawn_worker", args),
+        });
+      }), ctx.env);
+      if (flags.json) out(JSON.stringify(result) + "\n");
+      return 0;
+    }
     if (target === "show") result = await getFromVsServer(ctx, path);
     else if (["block", "unblock", "evidence-ready", "reaction", "spend"].includes(target)) {
       const fields = {
@@ -4404,6 +4460,7 @@ export const KNOWN_VERBS = [
   "logs",
   "inspect",
   "verdict",
+  "review-waiver",
   "stop",
   "archive",
   "mcp",
@@ -4762,6 +4819,7 @@ export function main(argv) {
     if (command === "worktree") return commandWorktree(flags);
     if (command === "lesson" || command === "lessons") return commandLesson(flags);
     if (command === "wait") return commandWait(flags);
+    if (command === "review-waiver") return commandReviewWaiver(flags);
     if (command === "verdict") return commandVerdict(flags);
     if (command === "storybook") return commandStorybook(flags);
     if (command === "push-guard") return commandPushGuard(flags);

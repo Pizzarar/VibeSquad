@@ -167,6 +167,8 @@ export const AUTOSWEEP_HEAVY = {
           heartbeat: apply ? release.beat : null,
           refreshLiveCwds: apply && refreshRoster ? (typeof readRoster === "function" ? throttledLiveCwds(readRoster) : () => null) : null,
           only: (rec) => (rec.lane === undefined && retry.has(scratchKey(rec))) || scratchFilters.some((f) => f(rec)),
+          // TTL inventory walks the whole scratch root. Leave it to the manual sweep to keep merge lock holds scoped.
+          reportTtl: false,
           worktreeRoot: root,
           generatedRepos,
           dryRunGoneBranches: apply ? null : new Set(results.filter((r) => r.action === "would-remove" && r.branch).map((r) => r.branch)),

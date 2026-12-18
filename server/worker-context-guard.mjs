@@ -10,7 +10,8 @@ import { dirname, join, resolve } from "node:path";
 import { appendVsLogEntry } from "./brainstorm.mjs";
 import { parentOf } from "./detach-children.mjs";
 import { effectiveAgentRole, isRetiredAgent, loadTeamsRegistry, resolveAgentIdentity, resolveLeadWinner, whoCandidate } from "./identity.mjs";
-import { LEAD_AUTO_HANDOFF_DEFAULT, leadUsedTokens, loadTeamsConfig, resolveTeamAndLane } from "./lead-handoff.mjs";
+import { workerBranchState } from "./worker-branch.mjs";
+import { LEAD_AUTO_HANDOFF_DEFAULT, hasRecentWorkerTurn, leadUsedTokens, loadTeamsConfig, resolveTeamAndLane } from "./lead-handoff.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { ctxMetricSuffix, ctxThresholds } from "./exp14-ctx.mjs";
 
@@ -87,7 +88,7 @@ export async function lastAssistantMessage(runner, id) {
 
 /**
  * deps: rootDir, baseHome, sendMessage(id, text, opts?) (opts.steerOnly: resolves { delivered: false } when dropped), listAgents() (live snapshots), getAgent(id), lastMessage(id),
- * currentStatus(id) (the runner's status NOW, not the event's), log({teamId, laneId, agent, text}), getThresholds(agent).
+ * currentWorker(id) (live status and turn clocks) or currentStatus(id), log({teamId, laneId, agent, text}), getThresholds(agent).
  * Returns { observeWorker, evaluateWorker, endEpisode, findLead, marks }.
  *
  * Fresh usage only (idea-162 P0 fix round). A roster pass (startup / reconnect seed) and a catch-up replay carry OLD usage: the first
@@ -103,7 +104,7 @@ export function createWorkerContextGuard(deps = {}) {
   const listAgents = deps.listAgents ?? (async () => []);
   const getAgent = deps.getAgent ?? (async () => null);
   const lastMessage = deps.lastMessage ?? (async () => "");
-  const currentStatus = deps.currentStatus ?? (async () => "");
+  const currentWorker = deps.currentWorker ?? (async id => ({ status: await deps.currentStatus?.(id) }));
   const getThresholds = deps.getThresholds ?? ((a) => loadWorkerThresholds(a, rootDir));
   const log = deps.log ?? (({ teamId, laneId, agent, text }) => appendVsLogEntry({ teamId, laneId, agent, type: "metric", text }));
   const marks = readMarks(file); // id -> { wip?: iso, soft?: iso, hard?: iso, seen?: { at, tokens } }; loaded once, the file is the restart-safe copy
@@ -158,7 +159,7 @@ export function createWorkerContextGuard(deps = {}) {
     const used = leadUsedTokens(w, override);
     return Number.isFinite(used) && used > 0 ? used : 0; // unknown/absent count: 0, never a trigger
   };
-  const runningNow = async (id) => String((await currentStatus(id).catch(() => "")) ?? "") === "running";
+  const runningNow = async (id) => (await currentWorker(id).catch(() => null))?.status === "running";
 
   /** A roster (startup / reconnect) or replayed snapshot: record the baseline, never send. An idle worker already over the line is marked seen. */
   function observeWorker(worker, options = {}) {
@@ -246,7 +247,18 @@ export function createWorkerContextGuard(deps = {}) {
     // Soft: also covers a worker that jumped straight past hard (it still needs the wrap-up instruction).
     if (used >= softTokens && !marks[worker.id]?.soft) {
       pendingWip.delete(worker.id);
-      if (!(await runningNow(worker.id))) return { stage: "not-running", usedTokens: used }; // the event's turn is over (replay / race): no input
+      const live = await currentWorker(worker.id).catch(() => null);
+      if (live?.status !== "running") return { stage: "not-running", usedTokens: used };
+      const turn = { ...worker, ...live };
+      // Unreadable logs omit both turn clocks. Creation alone cannot prove inactivity.
+      const clocks = deps.currentWorker ? live : worker;
+      if ((clocks.lastPromptAt ?? clocks.lastProgressAt) != null && !hasRecentWorkerTurn(turn)) {
+        const branch = await workerBranchState(worker, { cache: episode.mergeCache ??= {}, requireCleanUnit: true });
+        if (branch === "merged") return { stage: "merged", usedTokens: used };
+        if (branch === "unknown") return { stage: "unknown-branch", usedTokens: used };
+        // The turn may have ended while Git was checking the unit.
+        if (!(await runningNow(worker.id))) return { stage: "not-running", usedTokens: used };
+      }
       setMark(worker.id, "soft", new Date().toISOString());
       let sent;
       try {

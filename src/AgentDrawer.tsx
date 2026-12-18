@@ -1,3 +1,4 @@
+import { stageHandoffDraft, type HandoffDraft } from "./handoffDraft";
 import { useProfiles } from "./profiles";
 import { memo, useCallback, useEffect, useRef, useState, type CSSProperties } from "react";
 import { expandFolderMentions } from "./projectContext";
@@ -10,7 +11,7 @@ import { removeLocalAgent, sendMessage, updateAgent, upsertLocalAgent } from "./
 import { runnerSpawn } from "./runnerBridge";
 import { vsListDirectory } from "./vsFiles";
 import { DEMO } from "./demoFlag";
-import { useDraft } from "./drafts";
+import { getDraft, useDraft } from "./drafts";
 import { isRemote } from "./remoteSession";
 import { createSendLock, guardedSend, restoredDraft } from "./sendGuard";
 import { blobsToPaseoImages, rememberSent, useImageDraft } from "./imageDrafts";
@@ -150,7 +151,7 @@ export async function triggerBrainstormRestart(opts: {
 }
 
 /** `chatOnly` (sky-gods zones): messages + composer only. The right dock (Changes/Files/Terminal) is never rendered, never read from or written to the shared `vs.right-dock.open` key, and `vs:open-right-dock` is ignored. */
-type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string) => void; active?: boolean; chatOnly?: boolean; pinDecisions?: boolean; noContextPanel?: boolean };
+type DrawerProps = { agent: PaseoAgent; onClose: () => void; onSuccessor?: (profileName?: string, draft?: HandoffDraft) => void; active?: boolean; chatOnly?: boolean; pinDecisions?: boolean; noContextPanel?: boolean };
 
 /** Provider switches staged but not yet sent, per agent id (survives AgentDrawer unmount/remount). */
 export const stagedSwitchByAgent = new Map<string, ProviderSwitchTarget>();
@@ -389,13 +390,17 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
       return;
     }
 
+    const switching = stagedSwitch && normalizeProviderId(stagedSwitch.provider) !== normalizeProviderId(agent.provider);
+    const openHandoff = switching && !isBs && kindOf(agent) === "lead" ? onSuccessor : undefined;
     await guardedSend({
       lock: sendLock.current,
       clear: () => {
         setBusy(true);
-        clearDraft();
+        if (!openHandoff) clearDraft();
       },
-      restore: () => setDraft(restoredDraft(typed, draftRef.current)),
+      restore: () => {
+        if (!openHandoff) setDraft(restoredDraft(typed, draftRef.current));
+      },
       onError: (e) => setSendError(`Send failed: ${e instanceof Error ? e.message : String(e)}`),
       run: async () => {
         // Small text files are inlined; large/binary files were rejected at drop time (no upload route).
@@ -409,8 +414,24 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
         const text = appendContext(expanded, sentCtx);
 
         // Seamless provider switch: the user staged a new provider in the top bar, so hand the message to it now.
-        if (stagedSwitch && normalizeProviderId(stagedSwitch.provider) !== normalizeProviderId(agent.provider)) {
+        if (switching) {
           const switchTarget = stagedSwitch;
+          if (openHandoff) {
+            const message = !typed.trim() && imgs.images.length && text === "(image)" ? "" : text;
+            const snapshot = stageHandoffDraft(
+              message, overrideText === undefined ? typed : undefined,
+              () => getDraft(`${agent.id}:draft`),
+              clearDraft,
+            );
+            openHandoff(switchTarget.profile, {
+              text: snapshot.text,
+              onSpawned() {
+                snapshot.onSpawned();
+                if (stagedSwitchByAgent.get(agent.id) === switchTarget) setStagedSwitch(null);
+              },
+            });
+            return true;
+          }
           const turnsText = entries
             .slice(-12)
             .map((e) => {
@@ -434,8 +455,6 @@ export const AgentDrawer = memo(function AgentDrawer({ agent, onClose, onSuccess
           if (isBs) {
             if (switchTarget.profile) setLastBrainstormProfile(switchTarget.profile);
             await doRestart("provider-switch", recentTurnsAndMessage, switchTarget.profile, switchTarget.model, switchTarget.modeId, switchTarget.thinkingOptionId);
-          } else if (kindOf(agent) === "lead" && onSuccessor) {
-            onSuccessor(switchTarget.profile);
           } else {
             const spawned = await runnerSpawn({
               config: {
