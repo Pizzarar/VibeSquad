@@ -744,7 +744,7 @@ test("waiver card explains the bound grant and requires confirmation after a sta
 
   assert.equal(button("Approve"), undefined);
   await button("Review waiver").props.onClick();
-  for (const text of [target.team, target.lane, target.branch, target.reason, preview.reviewerGate, "days after approval, or upon use"]) {
+  for (const text of [target.team, target.lane, target.branch, target.reason, preview.reviewerGate, "1 use · expires 7 days after approval"]) {
     assert.ok(waiverDetails().includes(text), text);
   }
   button("Approve").props.onClick();
@@ -754,7 +754,7 @@ test("waiver card explains the bound grant and requires confirmation after a sta
   button("Approve").props.onClick();
   await button("Confirm waiver").props.onClick();
   assert.deepEqual(approvals, [{ cardId: item.id, verb: "review-waiver", previewHash: "vacant" }]);
-  assert.match(waiverDetails(), /Reserved.*8:00 AM ET/);
+  assert.match(waiverDetails(), /Reserved.*0 \/ 1 uses left.*8:00 AM ET/);
   assert.match(JSON.stringify(render()), /The waiver preview changed/);
   assert.equal(button("Approve"), undefined);
   assert.equal(button("Confirm waiver"), undefined);
