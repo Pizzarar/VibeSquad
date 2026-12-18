@@ -440,7 +440,8 @@ function workerNoticeFilter(readWorker) {
       const detail = turns.get(worker.id);
       if (detail === unavailable || (detail && hasRecentWorkerTurn(detail))) return true;
     }
-    return await workerBranchState(worker) === "unmerged";
+    const branch = await workerBranchState(worker, { requireCleanUnit: true });
+    return branch === "unmerged" || branch === "unfinished";
   };
 }
 

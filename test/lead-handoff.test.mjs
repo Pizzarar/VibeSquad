@@ -1134,12 +1134,16 @@ test("idea-2684: steer recent, outstanding and unreadable workers, keep known st
     id, title: id, status: "running", createdAt: old, updatedAt: Date.now(), cwd: env.dir, ...extra,
     labels: { ...scope, role: "worker", "vs.parent": oldLead.id, branch },
   });
-  git("branch", "landing");
+  // Check clean units in their own checkouts so the branch, reflog and tree all agree.
+  const landed = mkdtempSync(join(env.dir, "landed-"));
+  workerRepo(landed)("update-ref", "refs/remotes/origin/master", "HEAD");
+  const landing = mkdtempSync(join(env.dir, "landing-"));
+  const landGit = workerRepo(landing);
   // Valid ref syntax but missing object: merge-base exits with an error, not 1.
   writeFileSync(join(env.dir, ".git/refs/heads/broken"), "a".repeat(git("rev-parse", "HEAD").length) + "\n");
   const roster = [
-    worker("merged-old", "landed"),
-    worker("merged-recent", "landed", { lastProgressAt: Date.now() }),
+    worker("merged-old", "unit", { cwd: landed }),
+    worker("merged-recent", "unit", { cwd: landed, lastProgressAt: Date.now() }),
     worker("outstanding"),
     worker("missing-ref", "missing"),
     worker("git-error", "broken"),
@@ -1147,7 +1151,7 @@ test("idea-2684: steer recent, outstanding and unreadable workers, keep known st
     worker("recent-detail", undefined, { cwd: undefined }),
     worker("no-clocks", undefined, { cwd: undefined, createdAt: undefined, updatedAt: undefined }),
     worker("read-failed", undefined, { cwd: undefined }),
-    worker("race", "landing"),
+    worker("race", "unit", { cwd: landing }),
   ];
   const messages = [], writes = [], reads = [];
   const coordinator = createLeadHandoffCoordinator({
@@ -1159,7 +1163,7 @@ test("idea-2684: steer recent, outstanding and unreadable workers, keep known st
       return id === "recent-detail" ? { lastPromptAt: Date.now() } : { lastProgressAt: old };
     },
     createAgent: async () => {
-      git("branch", "-f", "landing", "landed");
+      landGit("update-ref", "refs/remotes/origin/master", "HEAD");
       return { id: "successor" };
     },
     setLabels: async (id, labels) => { if (id !== oldLead.id) writes.push([id, labels]); },
@@ -1173,8 +1177,36 @@ test("idea-2684: steer recent, outstanding and unreadable workers, keep known st
   assert.deepEqual(messages.sort(), ["merged-recent", "no-clocks", "outstanding", "read-failed", "recent-detail"].map(id => [id, { steerOnly: true }]));
   assert.doesNotMatch(result.prompt, /merged-old|missing-ref|git-error|no-repo/);
   assert.match(result.prompt, /outstanding/);
+  assert.match(result.prompt, /\brace\b/);
   assert.match(result.prompt, /no-clocks/);
   assert.match(result.prompt, /read-failed/);
+});
+
+test("idea-2684: keep and notify an old worker with uncommitted work on a fresh branch", async t => {
+  const env = makeTempEnv();
+  t.after(() => env.cleanup());
+  const cwd = mkdtempSync(join(env.dir, "worker-"));
+  const git = workerRepo(cwd);
+  git("switch", "-c", "fresh", "origin/master");
+  writeFileSync(join(cwd, "work.txt"), "in progress");
+  const scope = { team: "site", lane: "site-polish" };
+  const oldLead = { id: "lead-fresh", title: "★ SITE POLISH ord1", status: "idle", cwd: env.dir,
+    labels: { ...scope, role: "lead", ord: "1", profile: "Lead" } };
+  const old = Date.now() - 2 * 86400_000;
+  const worker = { id: "dirty-worker", title: "dirty-worker", status: "running", cwd, createdAt: old, lastProgressAt: old,
+    labels: { ...scope, role: "worker", "vs.parent": oldLead.id, branch: "fresh" } };
+  const messages = [];
+  const coordinator = createLeadHandoffCoordinator({
+    rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
+    listAgents: async () => [oldLead, worker],
+    createAgent: async () => ({ id: "successor" }),
+    setLabels: async () => {},
+    sendMessage: async (id, text, opts) => { if (id === worker.id) messages.push(opts); },
+    appendLog: () => {},
+  });
+  const result = await coordinator.spawnSuccessor({ oldLead, trigger: "manual", forceSynthesize: true });
+  assert.match(result.prompt, /dirty-worker/);
+  assert.deepEqual(messages, [{ steerOnly: true }]);
 });
 
 test("idea-2684: stale workers get only a parent update, and pauses still block transfers during spawn", async t => {
