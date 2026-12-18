@@ -275,6 +275,7 @@ function loopWorld(home, { setFails = false } = {}) {
   const w = { now: T0, agents: [ag("rn-ove", "vibesquad", "lead"), ag("rn-bug", "bug-chaser", "lead")], held: null, sets: [], clears: [], logs: [], fireResult: { ok: true }, setFails };
   w.loop = () => rr.createRestartRequestLoop({
     home,
+    env: { ...process.env, VIBESQUAD_TEST_LOCK_DIR: path.join(home, "test-locks") },
     teams: () => TEAMS,
     now: () => w.now,
     log: (l) => w.logs.push(l),

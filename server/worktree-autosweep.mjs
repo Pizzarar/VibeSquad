@@ -19,6 +19,7 @@
 // time), and a sweep is not latency-critical, so ticks are every 10 min and repo discovery is refreshed hourly.
 import { execFile } from "node:child_process";
 import { Worker } from "node:worker_threads";
+import { sweepOwnerProject } from "./owner-action-sweep.mjs";
 import { gitDirsFs, resolveRefsFs } from "./git-refs-fs.mjs";
 import { defaultRunRemotePs, judgeRemoteScratch, scratchCandidateFilter, sweepRemoteScratchPhase, sweepScratch } from "./managed-scratch.mjs";
 import {
@@ -30,6 +31,7 @@ import {
   liveAgentCwds,
   resolveManagedScratchRoot,
   resolveManagedWorktreeRoot,
+  sweepBases,
   sweepMergedWorktrees,
   throttledLiveCwds,
 } from "./team-worktrees.mjs";
@@ -99,6 +101,7 @@ export function mergesBetween(repoRoot, prev, tip, { git = defaultGit } = {}) {
  * are plain data (structured-clone safe); `git` and `discover` are only injectable in-process (tests).
  */
 export const AUTOSWEEP_HEAVY = {
+  ownerSweep: sweepOwnerProject,
   /** idea-2040: forge re-judgement of remote scratch candidates (judgeRemoteScratch), for sweepRemoteScratchPhase. */
   scratchJudge({ root, scratchRoot, keys, liveCwds, now, git = defaultGit }) {
     return judgeRemoteScratch({ root: scratchRoot, keys, liveCwds, now, git, worktreeRoot: root });
@@ -144,7 +147,7 @@ export const AUTOSWEEP_HEAVY = {
           git,
           sanctuaryRoot: root,
           targetBranch: def.name,
-          targetRefs: def.refs,
+          targetRefs: sweepBases(def),
           now,
           only: (wt) => heads.has(wt.head) || Boolean(wt.branch && names.has(wt.branch)),
           heartbeat: apply ? release.beat : null,
@@ -187,7 +190,11 @@ export const AUTOSWEEP_HEAVY = {
 /** Run one AUTOSWEEP_HEAVY step in a worker thread (the server path). Rejects on a worker error. */
 export function runHeavyInWorker(name, args) {
   return new Promise((done, fail) => {
-    const w = new Worker(new URL("./worktree-autosweep-worker.mjs", import.meta.url), { workerData: { name, args } });
+    // The worker shares the caller's runner home. Preloads can reset the inherited environment.
+    const w = new Worker(new URL("./worktree-autosweep-worker.mjs", import.meta.url), {
+      workerData: { name, args },
+      execArgv: [],
+    });
     let settled = false;
     w.once("message", (m) => {
       settled = true;
@@ -289,7 +296,7 @@ export function createWorktreeAutoSweep({
       say("worktree-autosweep skipped: agent roster unreadable, no live-cwd guard");
       return { skipped: "agents-unreadable" };
     }
-    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply });
+    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents, { now: now() }), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply });
     if (res.busy) {
       say("worktree-autosweep skipped: another sweep holds the sanctuary lock");
       return { skipped: "sweep-busy" };

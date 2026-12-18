@@ -1,5 +1,6 @@
 import { probeModelLists, clearModelProbeCache } from "../server/providers-catalog.mjs";
 import { routingFixture } from "./fixtures/inspect-spawn.mjs";
+import { checkPoolBudget } from "../server/provider-budget.mjs";
 import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 // P5c (docs/PLAN_PROFILES_ROLE_ONLY.md, idea-77): the spawn hook routes role names through resolveRoute and keeps
@@ -97,6 +98,8 @@ function harness(overrides = {}) {
   const spawn = async (config = {}, extra = {}) => {
     now++;
     const req = { config: { cwd: CWD, ...config }, ...extra };
+    // These routing fixtures have no repo or runner history. Supply an independent writer.
+    if (/review/i.test(req.labels?.profile || req.env?.VS_PROFILE)) req.env = { VS_WRITER_FAMILY: "glm", ...req.env };
     return (await routingFixture(before.get("agent.create"))({ request: req })) ?? req;
   };
   return { stop, spawn, onCreated: on.get("agent.created"), calls };
@@ -136,7 +139,7 @@ test(
             const topOnlyFallback = legacyProfileRole(name)?.role === "art-director" && caps.includes(A)
               && expected.provider === C && normalizeStakes(s) === "normal";
             if (topOnlyFallback || (caps.includes(expected.provider) && !a2Rerouted(name, caps))) {
-              await assert.rejects(pending, { code: "NO_ELIGIBLE_POOL" }, at);
+              await assert.rejects(pending, { code: /review/i.test(name) ? "REVIEW_WAITS_WRITER_FAMILY" : "NO_ELIGIBLE_POOL" }, at);
               n++;
               continue;
             }
@@ -322,7 +325,7 @@ test(
       assert.deepEqual(landed(out), { provider: C, model: "claude-sonnet-5-5", effort: "high", modeId: "auto" });
       assert.equal(out.labels.profile, "Review");
       assert.deepEqual([out.labels.provider, out.labels.model, out.labels.tier], [C, "claude-sonnet-5-5", "top"]);
-      assert.match(out.labels[ROUTE_LABEL], /^stakes=tierA-invariant model=claude-sonnet-5-5 effort=high reason=override tier=top role=review review-writer=unknown why=override$/);
+      assert.match(out.labels[ROUTE_LABEL], /^stakes=tierA-invariant model=claude-sonnet-5-5 effort=high reason=override\+skip-writer-family:glm tier=top role=review review-writer=label:glm why=override$/);
     } finally {
       h.stop?.();
     }
@@ -344,7 +347,7 @@ test(
           { labels: LABELS("Review", { stakes: s, "vs.profile-derived": "model,thinking", ...OV("claude") }) },
         );
         assert.deepEqual(landed(only), { provider: C, model, effort, modeId: "auto" }, `provider-only ${s}`);
-        assert.match(only.labels[ROUTE_LABEL], new RegExp(`^stakes=${s} model=${model} effort=${effort} reason=override `), `provider-only ${s}`);
+        assert.match(only.labels[ROUTE_LABEL], new RegExp(`^stakes=${s} model=${model} effort=${effort} reason=override\\+skip-writer-family:glm `), `provider-only ${s}`);
         // A config without the pre-fill (direct create) lands the same: the hook routes the rung itself.
         const bare = await h.spawn({ provider: "claude" }, { labels: LABELS("Review", { stakes: s, ...OV("claude") }) });
         assert.deepEqual(landed(bare), { provider: C, model, effort, modeId: "auto" }, `provider-only bare ${s}`);
@@ -354,12 +357,12 @@ test(
           { labels: LABELS("Review", { stakes: s, "vs.profile-derived": "thinking", ...OV("claude", "claude-sonnet-5-5") }) },
         );
         assert.deepEqual(landed(both), { provider: C, model: "claude-sonnet-5-5", effort, modeId: "auto" }, `provider+model ${s}`);
-        assert.match(both.labels[ROUTE_LABEL], /reason=override tier=\S+ role=review review-writer=unknown why=override$/, `provider+model ${s}`);
+        assert.match(both.labels[ROUTE_LABEL], /reason=override\+skip-writer-family:glm tier=\S+ role=review review-writer=label:glm why=override$/, `provider+model ${s}`);
 
         // Model only: the model's family is the provider.
         const m = await h.spawn({ provider: A, model: "claude-sonnet-5-5" }, { labels: LABELS("Review", { stakes: s, ...OV("", "claude-sonnet-5-5") }) });
         assert.deepEqual(landed(m), { provider: C, model: "claude-sonnet-5-5", effort, modeId: "auto" }, `model-only ${s}`);
-        assert.match(m.labels[ROUTE_LABEL], /reason=override /, `model-only ${s}`);
+        assert.match(m.labels[ROUTE_LABEL], /reason=override\+skip-writer-family:glm /, `model-only ${s}`);
       }
       // Implement (Claude first) overridden onto Gemini: Gemini's ladder, Gemini's mode.
       const g = await h.spawn({ provider: A }, { labels: LABELS("Implement", { stakes: "tierA-invariant", ...OV(A) }) });
@@ -368,7 +371,7 @@ test(
       // A caller thinking value still beats the rung's effort; the reason stays override.
       const t = await h.spawn({ provider: "claude", thinkingOptionId: "low" }, { labels: LABELS("Review", { stakes: "tierA-invariant", ...OV("claude") }) });
       assert.deepEqual([t.config.provider, t.config.model, t.config.thinkingOptionId], [C, "claude-opus-5-5", "low"]);
-      assert.match(t.labels[ROUTE_LABEL], /reason=override /);
+      assert.match(t.labels[ROUTE_LABEL], /reason=override\+skip-writer-family:glm /);
     } finally {
       h.stop?.();
     }
@@ -467,7 +470,7 @@ test(
         // The caller's model rides in the config too (not profile-derived): it must not come back as an explicit model.
         const out = await h.spawn({ provider: prov, model }, { labels: LABELS("Review", { stakes: "tierA-invariant", ...OV(prov, model) }) });
         assert.deepEqual(landed(out), { provider: fam, model: top(fam).model, effort: top(fam).effort, modeId: mode }, at);
-        assert.match(out.labels[ROUTE_LABEL], /reason=override tier=top role=review model-dropped=family review-writer=unknown why=override$/, at);
+        assert.match(out.labels[ROUTE_LABEL], /reason=override\+skip-writer-family:glm tier=top role=review model-dropped=family review-writer=label:glm why=override$/, at);
       }
       // Same family, and opencode's own vendor/model ids, are kept (no model-dropped).
       const same = await h.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Review", { stakes: "tierA-invariant", ...OV("claude", "claude-sonnet-5-5") }) });
@@ -504,7 +507,7 @@ test(
         { labels: LABELS("Review", { stakes: "tierA-invariant", ...OV("claude") }), env: { [ROUTE_OVERRIDE_ENV]: `provider=${A}` } },
       );
       assert.deepEqual([viaLabel.config.provider, viaLabel.config.model], [C, "claude-opus-5-5"]);
-      assert.match(viaLabel.labels[ROUTE_LABEL], /reason=override /);
+      assert.match(viaLabel.labels[ROUTE_LABEL], /reason=override\+skip-writer-family:glm /);
     } finally {
       h.stop?.();
     }
@@ -1421,10 +1424,11 @@ test("W1 admits a Codex writer while an independent Review pool has temporary he
 test("explicit xAI spawn fails closed, warns at 80%, stops at 100%", withEnv(async ({ vsHome, profilesPath }) => {
   const h = harness({ cappedProviders: {} });
   const model = "xai/grok-4.7";
-  const spawn = () => h.spawn({ provider: O, model }, { labels: LABELS("Implement", OV(O, model)) });
+  const spawn = () => h.spawn({ provider: O, model }, { labels: { role: "worker" } });
   try {
+    await assert.rejects(h.spawn({ provider: O, model }, { labels: LABELS("Implement", OV(O, model)) }),
+      { reason: "model-disabled", spawnRefused: true });
     await assert.rejects(spawn, { reason: "xai-no-budget", spawnRefused: true });
-    await assert.rejects(h.spawn({ provider: O, model }, { labels: { role: "worker" } }), { reason: "xai-no-budget" });
     await assert.rejects(h.spawn({ provider: O + "/" + model }), { reason: "xai-no-budget" });
     writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { budgets: { "opencode-xai": { usdMonth: 10 } } } }));
     await assert.rejects(h.spawn({ provider: O, model: "xai/grok-4.30" }, { labels: { role: "worker" } }),
@@ -1434,11 +1438,12 @@ test("explicit xAI spawn fails closed, warns at 80%, stops at 100%", withEnv(asy
     const run = join(dir, "fixture.jsonl");
     const turn = costUsd => JSON.stringify({ type: "turn_done", ts: Date.now(), costUsd }) + "\n";
     writeFileSync(run, JSON.stringify({ type: "created", provider: O, model }) + "\n" + turn(7));
-    const under = await spawn();
-    assert.equal(under.config.model, model);
-    assert.doesNotMatch(under.labels[ROUTE_LABEL], /budget-warning/);
+    // Budget warnings still apply to metered runs, but a budget cannot enable an off row.
+    const warning = () => checkPoolBudget("opencode-xai", vsHome, model);
+    assert.equal(await warning(), "");
+    await assert.rejects(spawn, { reason: "model-unavailable", spawnRefused: true });
     writeFileSync(run, turn(8), { flag: "a" });
-    assert.match((await spawn()).labels[ROUTE_LABEL], /budget-warning=80%/);
+    assert.match(await warning(), /budget-warning=80%/);
     writeFileSync(run, turn(10), { flag: "a" });
     await assert.rejects(spawn, { reason: "xai-budget-exhausted", spawnRefused: true });
     writeFileSync(join(vsHome, "runner", "usage-ledger.jsonl"), "{broken");

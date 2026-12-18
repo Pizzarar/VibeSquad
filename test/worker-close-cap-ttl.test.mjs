@@ -6,6 +6,7 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { acquireWorktreeRunLock, WORKTREE_CLEANUP_BUSY } from '../runner/lock.mjs';
 import { Runner } from '../runner/runner.mjs';
 import { createServer, writeDiscovery } from '../runner/server.mjs';
 import { RunnerClient } from '../server/backend/runner-client.mjs';
@@ -77,13 +78,30 @@ function parkableAdapter() {
   };
 }
 
-test('a finished worker (parked, then archived) has no live process and a later send unarchives + resumes it', async () => {
+test('create and revive retry the worktree lock, then a follow-up reaches the auto-archived worker', async () => {
   const runner = new Runner({ dir: tmp(), adapters: { claude: parkableAdapter() } });
   const server = createServer(runner, { token: 't' });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   const home = tmp();
   writeDiscovery(home, { port: server.address().port, token: 't' });
-  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }), buildPrefix: async () => '' });
+  const client = new RunnerClient({ home, env: {} });
+  const backend = new RunnerBackend({ client, buildPrefix: async () => '' });
+  const busyRoutes = [];
+  let release = acquireWorktreeRunLock(runner.store.dir);
+  assert.ok(release);
+  const request = client.request.bind(client);
+  client.request = async (method, route, ...args) => {
+    try {
+      return await request(method, route, ...args);
+    } catch (err) {
+      if (err.status === 409 && err.message === WORKTREE_CLEANUP_BUSY) {
+        busyRoutes.push(route);
+        release();
+        release = null;
+      }
+      throw err;
+    }
+  };
   try {
     const agent = await backend.createAgent({
       config: { provider: 'claude', model: 'm', cwd: process.cwd(), title: 'W' }, initialPrompt: 'work',
@@ -97,11 +115,16 @@ test('a finished worker (parked, then archived) has no live process and a later 
     assert.equal(runner.live.size, 0, 'no live process');
     assert.equal((await backend.fetchAgents()).entries.length, 0, 'archived from the roster');
 
+    release = acquireWorktreeRunLock(runner.store.dir);
+    assert.ok(release);
     await backend.sendAgentPrompt(agent.id, 'follow-up');
+    assert.deepEqual(busyRoutes, ['/agents', `/agents/${agent.id}/unarchive`]);
     const tl = await backend.getAgentTimeline(agent.id);
     assert.equal(tl.at(-1).item.text, 'echo:follow-up', 'the send was delivered, not dropped');
     assert.equal((await backend.fetchAgents()).entries.length, 1, 'back on the roster');
   } finally {
+    release?.();
+    runner.shutdown();
     server.close(); server.closeAllConnections?.();
   }
 });

@@ -1,7 +1,8 @@
 // Lockfiles that keep ONE runner per home. Shared by runner/server.mjs (runner.lock, held for the runner's life)
 // and server/backend/runner-client.mjs (starting.lock, held only while one process spawns the runner).
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import path from 'node:path';
+import { inspectProcess, START_TOLERANCE_MS } from './children.mjs';
 
 export const STALE_START_LOCK_MS = 15000;
 // How long a live runner.lock holder that has not published runner.json yet counts as booting. A boot folds every agent log
@@ -145,11 +146,62 @@ export function acquireStartLock(file, { staleMs = STALE_START_LOCK_MS, alive = 
     const info = readLock(file);
     let age;
     try { age = Date.now() - statSync(file).mtimeMs; } catch { continue; } // vanished: retry
-    if (info && alive(info.pid) && age < staleMs) return false;
+    if (info && alive(info.pid, info) && age < staleMs) return false;
     if (!info && age < 1000) return false; // created but not yet written
     if (!stealStaleLock(file, info, { pid, alive, onSteal, guardStaleMs, createOpts })) return false;
   }
   return false;
+}
+
+export const WORKTREE_CLEANUP_BUSY = 'worktree cleanup is in progress; retry shortly';
+
+// A recycled PID must not keep a stale lock alive. A matching or unverifiable owner still holds it.
+export function acquireWorktreeRunLock(agentsDir, { alive = pidAlive, inspect = inspectProcess } = {}) {
+  const file = path.join(agentsDir, '.worktree-run.lock');
+  const ownerAlive = (pid, { startedAt }) => {
+    if (!alive(pid)) return false;
+    // Skip process inspection for normal short contention and for sibling threads of this process.
+    if (pid === process.pid || Date.now() - startedAt < START_TOLERANCE_MS) return true;
+    const createdMs = inspect(pid)?.createdMs;
+    return !Number.isFinite(createdMs) || createdMs <= startedAt + START_TOLERANCE_MS;
+  };
+  return acquireStartLock(file, { staleMs: Infinity, alive: ownerAlive }) ? () => releaseLock(file) : null;
+}
+
+const WORKTREE_LOG_DIRS_FILE = '.worktree-log-dirs.json';
+
+export function worktreeLogDirs(agentsDir) {
+  let text;
+  try {
+    text = readFileSync(path.join(agentsDir, WORKTREE_LOG_DIRS_FILE), 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return [agentsDir];
+    throw err;
+  }
+  const dirs = JSON.parse(text);
+  if (!Array.isArray(dirs) || !dirs.every((dir) => typeof dir === 'string' && path.isAbsolute(dir))) {
+    throw new Error('invalid worktree log directories');
+  }
+  return [agentsDir, ...dirs];
+}
+
+// --dir may leave resumable records behind after changing log directories or stopping the runner.
+export function registerWorktreeLogDir(agentsDir, logDir) {
+  agentsDir = path.resolve(agentsDir);
+  logDir = path.resolve(logDir);
+  if (logDir === agentsDir) return;
+  mkdirSync(agentsDir, { recursive: true });
+  const release = acquireWorktreeRunLock(agentsDir);
+  if (!release) throw new Error(WORKTREE_CLEANUP_BUSY);
+  try {
+    const dirs = worktreeLogDirs(agentsDir).slice(1);
+    if (dirs.includes(logDir)) return;
+    const file = path.join(agentsDir, WORKTREE_LOG_DIRS_FILE);
+    writeFileSync(file + '.tmp', JSON.stringify([...dirs, logDir]));
+    renameSync(file + '.tmp', file);
+  } finally {
+    release();
+  }
 }
 
 const sameHolder = (a, b) => a?.pid === b?.pid && a?.startedAt === b?.startedAt;
@@ -176,7 +228,7 @@ function stealStaleLock(file, seen, { pid, alive, onSteal, guardStaleMs, createO
     try { age = Date.now() - statSync(file).mtimeMs; } catch { return true; } // released meanwhile: retry the create
     if (seen ? !sameHolder(now, seen) : now || age < 1000) return true; // replaced meanwhile: re-judge it
     if (seen) {
-      try { onSteal?.(seen, alive(seen.pid) ? "stale" : "dead"); } catch {} // a failed record must not wedge the lock
+      try { onSteal?.(seen, alive(seen.pid, seen) ? "stale" : "dead"); } catch {} // a failed record must not wedge the lock
     }
     rmSync(file, { force: true });
     return true;

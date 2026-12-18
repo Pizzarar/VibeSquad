@@ -34,6 +34,28 @@ export async function readClipboardText(): Promise<string> {
   return navigator.clipboard.readText();
 }
 
+const OSC_52_MAX_BYTES = 1024 * 1024;
+const osc52Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+/** Decode the OSC 52 body supplied by xterm. Clipboard queries have no response. */
+export function decodeOsc52Write(data: string): string | null {
+  const separator = data.indexOf(";");
+  if (separator === -1) return null;
+  const selection = data.slice(0, separator);
+  if (selection !== "c" && selection !== "p" && selection !== "") return null;
+
+  const payload = data.slice(separator + 1);
+  if (payload === "?" || payload.length > Math.ceil(OSC_52_MAX_BYTES / 3) * 4) return null;
+
+  try {
+    const binary = atob(payload);
+    if (binary.length > OSC_52_MAX_BYTES) return null;
+    return osc52Decoder.decode(Uint8Array.from(binary, (byte) => byte.charCodeAt(0)));
+  } catch {
+    return null;
+  }
+}
+
 /** Server input() keeps only the first 64 KiB per call, so a big paste is cut into chunks. */
 export const INPUT_CHUNK = 16_384;
 export const chunkInput = (data: string, size = INPUT_CHUNK): string[] => {

@@ -1,4 +1,5 @@
 import { listPriceFor } from "../runner/adapters/list-prices.mjs";
+import { STAKES_VALUES } from "./risk-classifier.mjs";
 
 // Provider/family registry (B1, docs/PLAN_MODEL_AGNOSTIC_1211.md, PLAN_ANY_PROVIDER ruling "the provider list is data"):
 // the ONE table of providers (id -> CLI, adapter, label, model rows, modes), model families (review family = model
@@ -6,7 +7,7 @@ import { listPriceFor } from "../runner/adapters/list-prices.mjs";
 // role/tier provider chains. Everything else reads it: providers-catalog.mjs (probe commands, labels, listed models,
 // modes; it re-exports this module), review-writer.mjs (REVIEW_FAMILIES, reviewFamilyOf, routeFamiliesOf),
 // provider-failover.mjs (ROLE/TIER chains, normalizeProviderFamily, cap kin), role-route.mjs, profiles.mjs, agent-duties.ts.
-// Import only the pure price table so provider-failover.mjs and review-writer.mjs can read this module without an import
+// Import only pure modules so provider-failover.mjs and review-writer.mjs can read this module without an import
 // cycle through providers-catalog.mjs (which imports profiles.mjs -> provider-failover.mjs).
 // Pool / family ids and the Go prefix (non-model constants). They live here, not in model-ids.mjs, because model-ids.mjs now
 // READS the model rows below (R1, docs/PLAN_MODEL_REGISTRY_1212.md): there is no cycle, and
@@ -64,7 +65,8 @@ function deepFreeze(o) {
  *   goMonthlyCap  standard monthly dollar allowance for a paid subscription row.
  *   peakBands  UTC weekday numbers (Sunday = 0), half-open hour ranges and rate multipliers.
  *   roleScores  optional role -> { score (0..100), basis, n (priced runs), asOf }.
- *   implementNormalMid  optional measured Implement evidence, paired with webScoreSource for the priors.
+ *   measuredScores  optional role|stakes|tier -> measured evidence, paired with webScoreSource for the priors.
+ *   implementNormalMid  one-release read alias for measuredScores["implement|normal|mid"].
  *   scoreSource  tracked research table row (repo-relative Markdown path + #L<number>).
  *   lateFor    fallback order for roles without a score.
  *   spillLast  use this model only after other qualified models when spilling.
@@ -88,11 +90,11 @@ const goRow = (model, family, status, details) => ({
   id: OPENCODE_GO_PREFIX + model, family, status, pool: OPENCODE_GO_POOL, priceRef: "plan",
   retireDate: null, bestRoles: [], listed: true, source: GO_RESEARCH, ...details,
 });
-const xaiRow = (model, status) => ({
+const xaiRow = (model, status, prior) => ({
   id: XAI_PREFIX + model, family: "grok", status, pool: OPENCODE_XAI_POOL, priceRef: XAI_PREFIX + model,
   // Here zdr: false means unverified. No zero-retention guarantee has been established.
   retireDate: null, bestRoles: [], listed: true, privacyUnverified: true, zdr: false,
-  source: "OpenCode models, https://docs.grok.com/developers/models/" + model,
+  source: "OpenCode models, https://docs.grok.com/developers/models/" + model, ...prior,
 });
 // Trial fits describe the shadow Review chain only. Promotion to bestRoles
 // requires verified privacy. Tier A needs a separate decision after E1-E8.
@@ -110,14 +112,20 @@ const CODEX_ADDED_ROLES = [...CODEX_COORDINATORS, "planner", "work-order", "ux-r
 // MODEL_RESEARCH_1216. Keep web evidence as the context-free score, including
 // for static chains. Direct and hosted variants have distinct evidence rows.
 const research = line => "docs/lanes/usage/MODEL_RESEARCH_1216.md#L" + line;
-function prior(line, asOf, scores, calibration) {
+const measured1216 = (score, n) => ({ score, basis: "measured", n, asOf: "2026-12-16" });
+function webPrior(scoreSource, asOf, scores) {
   const roleScores = Object.fromEntries(Object.entries(scores)
     .map(([role, score]) => [role, { score, basis: "web", n: 0, asOf }]));
-  if (!calibration) return { scoreSource: research(line), roleScores };
-  const { anchor, score, n } = calibration;
+  return { scoreSource, roleScores };
+}
+const xaiPrior = (line, asOf, scores) => webPrior("docs/lanes/usage/MODEL_RESEARCH_1218.md#L" + line, asOf, scores);
+function prior(line, asOf, scores, anchor, measuredScores) {
+  const web = webPrior(research(line), asOf, scores);
+  if (!measuredScores) return web;
+  const implementNormalMid = measuredScores["implement|normal|mid"];
   return {
-    scoreSource: research(anchor), webScoreSource: research(line), roleScores,
-    implementNormalMid: { score, basis: "measured", n, asOf: "2026-12-16" },
+    scoreSource: research(anchor), webScoreSource: web.scoreSource, roleScores: web.roleScores, measuredScores,
+    ...(implementNormalMid && { implementNormalMid }),
   };
 }
 const opusScores = {
@@ -376,7 +384,7 @@ const providerEntries = {
         ...prior(82, "2026-09-22", opusScores),
         bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
       { id: "claude-sonnet-5-5", key: "CLAUDE_SONNET_MODEL", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
-        ...prior(83, "2026-09-28", sonnetScores, { anchor: 22, score: 82, n: 277 }),
+        ...prior(83, "2026-09-28", sonnetScores, 22, { "implement|normal|mid": measured1216(82, 277) }),
         bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
       { id: "claude-haiku-5-5", key: "CLAUDE_HAIKU_MODEL", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
         ...prior(84, "2026-10-07", {
@@ -546,10 +554,10 @@ const providerEntries = {
         ...prior(88, "2026-11-18", {
           lead: 79, brainstorm: 79, planner: 79, implement: 86, "work-order": 79,
           review: 73, "ux-review": 73, "pre-check": 69, "art-director": 67, "art-painter": 59,
-        }, { anchor: 21, score: 87, n: 64 }),
+        }, 21, { "implement|normal|mid": measured1216(87, 64) }),
         bestRoles: roles(["*", "top", "high"], ["*", "mid", null], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "N1 2026-11-21 top/mid Gemini" },
       { id: "gemini-4-carbon", key: "GEMINI_CARBON_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-carbon", status: "active", retireDate: null,
-        ...prior(89, "2026-11-10", { implement: 68 }, { anchor: 23, score: 69, n: 40 }),
+        ...prior(89, "2026-11-10", { implement: 68 }, 23, { "implement|normal|mid": measured1216(69, 40) }),
         bestRoles: roles(["implement", "normal", null]), source: "X2 exp6 carbon arm; not a ladder rung (stakes=normal Implement pick only)" },
       { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null,
         ...prior(90, "2026-11-12", {
@@ -646,13 +654,13 @@ const providerEntries = {
         bestRoles: roles(["implement", "mid", "medium"], ["review", "normal", "medium"]) }),
       goRow("kimi-k3", "kimi", "off", { goMonthlyCap: 15, replacedBy: OPENCODE_GO_PREFIX + "kimi-k3.1-pro" }),
       goRow("qwen3.8-max", "qwen", "off", { goMonthlyCap: 15 }),
-      xaiRow("grok-4.20-0309-non-reasoning", "watch"),
-      xaiRow("grok-4.20-0309-reasoning", "watch"),
-      xaiRow("grok-4.20-multi-agent-0309", "watch"),
-      xaiRow("grok-4.3", "trial"),
-      xaiRow("grok-4.5", "trial"),
-      xaiRow("grok-4.6", "trial"),
-      xaiRow("grok-4.7", "trial"),
+      xaiRow("grok-4.20-0309-non-reasoning", "off"),
+      xaiRow("grok-4.20-0309-reasoning", "off"),
+      xaiRow("grok-4.20-multi-agent-0309", "off"),
+      xaiRow("grok-4.3", "watch", xaiPrior(47, "2026-04-30", { "pre-check": 70, planner: 54 })),
+      xaiRow("grok-4.5", "watch", xaiPrior(49, "2026-07-08", { implement: 63, "pre-check": 71, review: 56 })),
+      xaiRow("grok-4.6", "watch", xaiPrior(52, "2026-08-12", { implement: 63, "pre-check": 66 })),
+      xaiRow("grok-4.7", "off", xaiPrior(54, "2026-09-16", { implement: 58, "pre-check": 56, review: 52 })),
       goRow("grok-4.7", "grok", "off", { goMonthlyCap: 15, zdr: false }),
       goRow("muse-spark-1.2-contributor", "muse", "off", GO_CONTRIBUTOR),
       goRow("muse-spark-1.3-contributor", "muse", "off", GO_CONTRIBUTOR),
@@ -796,13 +804,16 @@ export function spillCost(row, now = Date.now(), lookup = listPriceFor) {
   return list / (row?.goMonthlyCap ?? 1) * (band?.multiplier ?? 1);
 }
 
-// The logged tier and the requested tier must agree. A fallback onto a mid
-// rung, a static chain or an unscoped diagnostic cannot borrow this cohort.
+function validScoreCell(role, stakes, tier) {
+  return ROLE_KEYS.includes(role) && STAKES_VALUES.includes(stakes) && TIERS.includes(tier);
+}
+
+// Cross-tier fallbacks, static chains and unscoped diagnostics use the prior.
 export function effectiveRoleScore(row, role, { stakes, tier, requestedTier = tier } = {}) {
   const base = row?.roleScores?.[role];
   if (!base) return undefined;
-  const measured = role === "implement" && stakes === "normal" && tier === "mid"
-    && requestedTier === tier && row.implementNormalMid;
+  const measured = row.measuredScores && requestedTier === tier && validScoreCell(role, stakes, tier)
+    && row.measuredScores[`${role}|${stakes}|${tier}`];
   return measured ? { ...measured, scoreSource: row.scoreSource }
     : { ...base, scoreSource: row.webScoreSource ?? row.scoreSource };
 }
@@ -1872,7 +1883,8 @@ function validScore(entry) {
 }
 
 function validateScores(row, bad, files, now, warn) {
-  const scoped = Object.hasOwn(row, "implementNormalMid") || Object.hasOwn(row, "webScoreSource");
+  const scoped = Object.hasOwn(row, "measuredScores") || Object.hasOwn(row, "webScoreSource")
+    || Object.hasOwn(row, "implementNormalMid");
   if (!scoped && !Object.hasOwn(row, "roleScores") && !Object.hasOwn(row, "scoreSource")) return;
   const scores = row.roleScores;
   if (!scoreAnchorMatches(row, files)) bad.push(row.id + ": scoreSource must point to its research table row");
@@ -1881,14 +1893,26 @@ function validateScores(row, bad, files, now, warn) {
     return;
   }
   if (scoped) {
-    const entry = row.implementNormalMid;
     if (!row.webScoreSource || row.webScoreSource === row.scoreSource || !scoreAnchorMatches(row, files, row.webScoreSource)) {
       bad.push(row.id + ": webScoreSource must point to its distinct web evidence row");
     }
-    if (scores.implement?.basis !== "web" || !validScore(entry) || entry.basis !== "measured") {
-      bad.push(row.id + ": implementNormalMid requires a web Implement prior and valid measured evidence with n>=20");
-    } else if (Math.floor((now - Date.parse(entry.asOf)) / 86400000) > 30) {
-      warn(row.id + " implementNormalMid: stale research asOf " + entry.asOf);
+    const map = row.measuredScores;
+    const cells = map && typeof map === "object" && !Array.isArray(map) ? Object.entries(map) : [];
+    if (!cells.length) bad.push(row.id + ": measuredScores must be a non-empty cell map");
+    for (const [key, entry] of cells) {
+      const at = row.id + " measuredScores." + key;
+      const parts = key.split("|");
+      const [role, stakes, tier] = parts;
+      if (parts.length !== 3 || !validScoreCell(role, stakes, tier)) {
+        bad.push(at + ": expected role|stakes|tier");
+      } else if (scores[role]?.basis !== "web") {
+        bad.push(at + ": requires a web prior for this role");
+      }
+      if (!validScore(entry) || entry.basis !== "measured") {
+        bad.push(at + ": expected measured score 0..100 with n>=20 and a valid asOf date");
+      } else if (Math.floor((now - Date.parse(entry.asOf)) / 86400000) > 30) {
+        warn(at + ": stale research asOf " + entry.asOf);
+      }
     }
   }
   for (const [role, entry] of Object.entries(scores)) {

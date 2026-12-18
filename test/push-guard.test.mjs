@@ -716,7 +716,7 @@ describe("push-guard: idea-883 verdict gate on real git", () => {
     assert.notEqual(run(work, ["merge", "-q", "--no-ff", "-m", "Merge unit-g-conf: x (@alp)", "unit-g-conf"]).code, 0); // conflict
     writeFileSync(join(work, "a.txt"), "resolved\n");
     ok(work, ["add", "a.txt"]);
-    const c = run(work, ["commit", "-q", "--no-edit"]);
+    const c = run(work, ["commit", "-q", "--no-edit"], baseEnv({ VS_AGENT_ID: "rn-merge", VS_ROLE: "lead" }));
     assert.notEqual(c.code, 0);
     assert.match(c.err, /vs verdict gate: refusing to merge/);
     assert.equal(ok(work, ["rev-parse", "HEAD"]), before);

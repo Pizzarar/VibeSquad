@@ -16,7 +16,7 @@ import { sharedRunnerBackend, isRunnerId, listRunnerAgents, readRunnerCwd, readR
 import { readDiscovery, runnerHome } from "./backend/runner-client.mjs";
 import { bootingHolder } from "../runner/lock.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
-import { attestedVerdict, digestVerdictText, isReviewerAgent, VERDICT_WRITER_CAPABILITY } from "./verdict.mjs";
+import { attestedVerdict, digestVerdictText, isReviewerAgent, reviewTurnText, VERDICT_WRITER_CAPABILITY } from "./verdict.mjs";
 import { drainedLogRefusal, isDrainedFeedback } from "./restart-coord.mjs";
 import { abortRestartRequest, createRestartRequest, formatRequestStatus, readRestartRequest, syncRepoRoot } from "./restart-request.mjs";
 import { isHubLane } from "./lane-pure.mjs";
@@ -70,7 +70,7 @@ import { diffSinceRead, markDocRead, readDocWatermark, validateDocTarget } from 
 import { readLessons } from "./lessons.mjs";
 import { readLaneSpec } from "./lane-spec.mjs";
 import {
-  OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals,
+  OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals, findProposals,
   applyToProposal, authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage, laneHasAuthorizedPromise,
   PROPOSAL_ID_RE, assertAuthorizedPromise, recordProposalChoice, setProposalPromise,
   upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
@@ -78,7 +78,8 @@ import {
 import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
-import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
+import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
+import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
@@ -557,10 +558,15 @@ export async function digestLogRecord(caller, type, text, backend) {
   const id = String(caller.digestFor);
   try {
     const b = backend ?? sharedRunnerBackend();
-    // idea-308: a windowed tail read (O(tail), not O(log)); only a tail with no assistant reply in it falls back to the full read.
+    // A review needs the entire turn, even when the 400-row tail already contains a PASS.
     const [rec, tail] = await Promise.all([b.fetchAgent(id), b.fetchAgentTimeline(id, { direction: "tail", limit: 400 })]);
-    const tl = tail?.hasOlder && !lastAssistantText(tail, Infinity) ? await b.fetchAgentTimeline(id, { direction: "tail" }) : tail;
     const worker = rec?.agent ?? rec;
+    const reviewer = isReviewerAgent(worker);
+    const read = (page) => reviewer ? reviewTurnText(page) : lastAssistantText(page, Infinity);
+    let workerText = read(tail);
+    if (tail?.hasOlder && (reviewer ? workerText === null : !workerText)) {
+      workerText = read(await b.fetchAgentTimeline(id, { direction: "tail" })) ?? "";
+    }
     const profile = String(worker?.labels?.profile ?? worker?.profile ?? "").trim() || null;
     // R2 (PLAN_PER_ROLES_LADDER_1125): the stamp names the model that actually reviewed (`reviewer=Review · gemini-4-pro`), so a
     // role-name reviewer is not ambiguous; it sits after the verdict prefix (the gate parser never reads it). The attested
@@ -568,8 +574,7 @@ export async function digestLogRecord(caller, type, text, backend) {
     // spawn-time `vs.model` label is only the fallback for a record that carries no model.
     const actualModel = [worker?.model, worker?.labels?.["vs.model"], worker?.labels?.model].map((v) => String(v ?? "").trim()).find(Boolean) ?? "";
     const stamp = profile && actualModel ? `${profile} · ${actualModel}` : profile;
-    const workerText = lastAssistantText(tl, Infinity);
-    const out = digestVerdictText({ workerText, digestText: text, reviewer: isReviewerAgent(worker), profile: stamp }).text;
+    const out = digestVerdictText({ workerText, digestText: text, reviewer, profile: stamp }).text;
     const verdict = attestedVerdict({ worker: { ...worker, id: worker?.id ?? id }, workerText });
     return { text: out, verdict };
   } catch {
@@ -642,6 +647,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
   if (path === "/__vibesquad/decisions" || String(path).startsWith("/__vibesquad/decisions/")) return true; // @desk D2: owner-only feed (agent asks + owner answers)
+  if (path.startsWith("/__vibesquad/owner-actions/")) return true;
   if (String(path).startsWith("/__vibesquad/conference/")) return true;
   if (String(path).startsWith("/__vibesquad/council/")) return true; // Conference B1: owner-only seat list + ask history (every council read route)
   if (path === "/__vibesquad/schedules" || path.startsWith("/__vibesquad/schedules/")) return true; // prompts, target configs, run logs
@@ -1352,6 +1358,51 @@ async function handlePreferences(req, res, caller, rootDir, operation) {
   }
 }
 
+function handleProposalFind(req, res, caller, rootDir) {
+  if (req.method !== "GET") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  const owner = caller.kind === "owner";
+  if (!owner && (caller.kind !== "agent" || !["lead", "brainstorm"].includes(caller.role) ||
+      !caller.team || !caller.lane || testerDeviceOf(req))) {
+    return sendJson(res, 403, { ok: false, error: "forbidden" });
+  }
+  try {
+    const query = new URL(req.url, "http://x").searchParams;
+    const teamId = query.get("teamId");
+    const proposalId = query.get("proposalId");
+    // Count repetitions too. No lane, team alias or checkout override.
+    const validSelector = proposalId === null ? query.get("pending") === "1" : PROPOSAL_ID_RE.test(proposalId);
+    if (query.size !== 2 || !teamId || !/^[A-Za-z0-9_-]+$/.test(teamId) || !validSelector) {
+      return sendJson(res, 400, { ok: false, error: "Expected teamId and either proposalId or pending=1" });
+    }
+    if (!owner && caller.team !== teamId) return sendJson(res, 403, { ok: false, error: "forbidden" });
+
+    const teams = loadTeamsRegistry(rootDir, { rewriteBom: false }).filter(team => team.id === teamId);
+    if (!teams.length) return sendJson(res, 404, { ok: false, error: "Unknown Squad" });
+    if (teams.length !== 1) return sendJson(res, 409, { ok: false, error: "Ambiguous Squad" });
+    const [team] = teams;
+    const visible = (team.lanes ?? []).filter(lane => !isRemovedLane(lane) && (owner || lane.id === caller.lane));
+    if (!owner && visible.length !== 1) return sendJson(res, 403, { ok: false, error: "forbidden" });
+
+    const lanes = [];
+    for (const lane of visible) {
+      // Give the resolver only this exact lane. Never substitute the team checkout
+      // for an unavailable lane checkout, or the dev root for a configured project.
+      const hasLanePath = lane.path || lane.paths?.length;
+      const scopedTeam = { id: teamId, lanes: [lane], paths: hasLanePath ? [] : team.paths };
+      const baseDir = hasLanePath || team.paths?.length ? laneWorkingDir(teamId, lane.id, rootDir, [scopedTeam]) : rootDir;
+      if (!baseDir || typeof lane.id !== "string" || !/^[A-Za-z0-9_-]+$/.test(lane.id)) {
+        return sendJson(res, 409, { ok: false, error: "Cannot resolve proposal lane", code: "PROPOSALS_UNREADABLE" });
+      }
+      lanes.push({ laneId: lane.id, baseDir });
+    }
+    const result = findProposals(teamId, lanes, proposalId, rootDir);
+    return sendFor(req, res, 200, { ok: true, ...result }, rootDir);
+  } catch (e) {
+    if ([404, 409].includes(e?.statusCode)) return sendJson(res, e.statusCode, { ok: false, error: e.message, code: e.code });
+    return sendCaughtError(req, res, e, "proposal lookup", { rootDir });
+  }
+}
+
 function withAuthorizationState(proposal) {
   return { ...proposal, authorizationState: proposalBuildAuthState(proposal) };
 }
@@ -1632,6 +1683,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
         do: body.do,
         alt: body.alt,
         kind: body.kind,
+        action: body.action,
         closes: close?.closed ? [close.id] : undefined,
       });
       // G2: a needs-you answer names its Decision Desk id (so the asker can close it); a close says what it did.
@@ -1643,6 +1695,147 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
   } catch (e) {
     if (sendServerFsError(res, e, "vs-log")) return; // idea-249: an fs fault names the host path; log it, answer generic
     sendJson(res, e?.status === 403 || e?.status === 409 || e?.status === 503 ? e.status : 400, { ok: false, error: String(e?.message ?? e) });
+  }
+}
+
+const ownerActionForbiddenMetrics = createWindowLimiter({ max: 10 });
+const ownerActionStaleMetrics = createWindowLimiter({ max: 10 });
+const isOwnerActionCardId = (id) => typeof id === "string" && id.startsWith("ny-") && DECISION_ID_RE.test(id);
+
+function logOwnerActionRefusal({ teamId, laneId, homeDir }, { verb, cardId, code, caller }) {
+  try {
+    appendVsLogEntry({
+      teamId, laneId, type: "metric", agent: caller,
+      text: `Owner action refused (${code})`,
+      actionRefusal: { verb, cardId, code, caller },
+    }, { homeDir });
+  } catch (error) {
+    console.warn("[vibesquad] owner action refusal log failed:", error);
+  }
+}
+
+async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
+  // Like proposal authorization, this uses the verified caller from the common auth gate.
+  if (caller.kind !== "owner") {
+    const code = "OWNER_ACTION_FORBIDDEN";
+    if (caller.kind === "agent" && ownerActionForbiddenMetrics.take()) {
+      const input = run
+        ? await readBody(req, 4096).catch(() => null)
+        : { cardId: new URL(req.url, "http://x").searchParams.get("cardId") };
+      logOwnerActionRefusal({ teamId: caller.team, laneId: caller.lane, homeDir: opts.homeDir }, {
+        verb: typeof input?.verb === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(input.verb) ? input.verb : null,
+        cardId: isOwnerActionCardId(input?.cardId) ? input.cardId : null,
+        code, caller: caller.id,
+      });
+    }
+    return sendJson(res, 403, { ok: false, code, error: "owner action requires the owner" });
+  }
+  if (req.method !== (run ? "POST" : "GET")) return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  if (run && !/^application\/json\b/i.test(String(req.headers["content-type"] ?? ""))) {
+    return sendJson(res, 415, { ok: false, error: "content-type must be application/json" });
+  }
+
+  let release;
+  try {
+    const input = run
+      ? validateOwnerActionApproval(await readBody(req, 4096))
+      : { cardId: new URL(req.url, "http://x").searchParams.get("cardId") };
+    const { cardId } = input;
+    if (!isOwnerActionCardId(cardId)) {
+      return sendJson(res, 400, { ok: false, error: "expected a log decision cardId" });
+    }
+    if (run) {
+      release = claimDecision(cardId);
+      if (!release) return sendJson(res, 409, { ok: false, error: "owner action in progress" });
+    }
+    const teams = loadTeamsRegistry(rootDir);
+    const backend = opts.backend ?? sharedRunnerBackend();
+    const agents = await backend.listAgents();
+    const items = await collectOpenDecisions({ teams, agents, homeDir: opts.homeDir, maxItems: Infinity });
+    const card = items.find((item) => item.id === cardId && item.source === "log" && item.action);
+    if (!card) return sendJson(res, 404, { ok: false, error: "unknown or closed owner action card" });
+    if (card.actionFailed) {
+      return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_FAILED", error: "Action failed. Dismiss this card and ask the lead to post a new one." });
+    }
+    if (card.actionStarted) {
+      return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_OUTCOME_UNKNOWN", error: "Owner action outcome unknown. Investigate the action or dismiss the card." });
+    }
+    if (run && input.verb !== card.action.verb) return sendJson(res, 400, { ok: false, error: "verb does not match the card" });
+
+    const prepared = await prepareOwnerAction(card, {
+      rootDir, caller, backend, fixtureTargets: opts.ownerActionFixtureTargets, fixtureRun: opts.ownerActionFixtureRun,
+    });
+    const { preview } = prepared;
+    if (!run) return sendJson(res, 200, { ok: true, preview });
+    const { verb, targets, previewHash: hash } = preview;
+    const logLocation = { teamId: card.squad, laneId: card.lane };
+    const storage = { homeDir: opts.homeDir };
+    if (input.previewHash !== preview.previewHash) {
+      const code = "OWNER_ACTION_STALE";
+      if (ownerActionStaleMetrics.take()) {
+        logOwnerActionRefusal({ ...logLocation, ...storage }, { verb, cardId, code, caller: "owner" });
+      }
+      return sendJson(res, 409, { ok: false, code, error: "the live preview changed", preview });
+    }
+
+    if (verb === "sweep-apply" && targets.length === 0) {
+      return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_NO_TARGETS", error: "There are no eligible paths to delete.", preview });
+    }
+    prepared.assertRunnable();
+
+    const audit = { verb, targets, hash };
+    const auditEntry = {
+      ...logLocation,
+      agent: String(loadUserSettings(opts.homeDir).userName || "you"),
+      refs: [`${DECISION_REF_PREFIX}${cardId}`],
+    };
+    try {
+      appendVsLogEntry({ ...auditEntry, type: "metric", text: `Owner action ${verb} started`, actionAudit: { ...audit, status: "started" } }, storage);
+    } catch (error) {
+      return sendServerError(res, error, "owner action start audit", { error: "Could not record the owner action start. The action did not run." });
+    }
+
+    let result;
+    let succeeded = false;
+    try {
+      result = await prepared.run();
+      succeeded = !result?.error;
+    } catch (error) {
+      console.warn("[vibesquad] owner action execution failed:", error);
+      result = { error: "owner action execution failed" };
+    }
+    let retryReason = succeeded ? prepared.retryReason?.(result) : null;
+    if (succeeded && verb === "sweep-apply") {
+      const reason = result.outcomes[0]?.reason;
+      if ((reason === "live-cwd-unknown" || reason === "sweep-lock-busy") &&
+          result.outcomes.every((row) => row.action === "kept" && row.reason === reason)) retryReason = reason;
+    }
+    const retryable = Boolean(retryReason);
+    const status = retryable ? "retryable" : succeeded ? "completed" : "failed";
+    let auditWarning;
+    try {
+      // Only a completed run closes the card through the Decision Desk's decision ref.
+      appendVsLogEntry({
+        ...auditEntry, type: status === "completed" ? "you" : "metric",
+        text: `Owner action ${verb} ${status}`, actionAudit: { ...audit, status, result },
+      }, storage);
+    } catch (error) {
+      console.warn("[vibesquad] owner action result audit failed:", error);
+      auditWarning = "Could not record the owner action result. The card cannot be run again.";
+    }
+    return sendJson(res, succeeded ? 200 : 500, {
+      ok: succeeded, result,
+      ...(succeeded ? {} : { code: "OWNER_ACTION_FAILED", error: "Action failed. Dismiss this card and ask the lead to post a new one." }),
+      ...(auditWarning ? { auditWarning } : {}),
+      ...(retryable && !auditWarning ? { retryReason } : {}),
+    });
+  } catch (error) {
+    if (String(error?.code ?? "").startsWith("OWNER_ACTION_")) {
+      return sendJson(res, error.status, { ok: false, code: error.code, error: error.message });
+    }
+    return sendCaughtError(req, res, error, "owner action", { rootDir });
+  } finally {
+    release?.();
   }
 }
 
@@ -2007,7 +2200,7 @@ async function handleRestartHost(req, res, { owner, rootDir, home = undefined, r
     if (req.method === "POST") {
       const { mode, reason } = restartHostBody(await readBody(req));
       const tip = await resolveTip();
-      const request = createRestartRequest(home, { tip, requestedBy: "owner", ...ownerHubLaneOf(rootDir), window: mode === "window", reason: reason || RESTART_HOST_DEFAULT_REASON });
+      const request = createRestartRequest(home, { tip, requestedBy: "owner", ...ownerHubLaneOf(rootDir), window: mode === "window", urgent: mode === "urgent", reason: reason || RESTART_HOST_DEFAULT_REASON });
       console.warn(`[vibesquad] restart-host: owner ${mode === "window" ? "window" : "immediate"} request ${request.id} (tip ${request.tip}) is ${request.state}`);
       return sendJson(res, 200, { ok: true, request, status: formatRequestStatus(request) });
     }
@@ -3465,6 +3658,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
   return (req, res, next) => {
     const path = (req.url ?? "").split("?")[0];
     if (path === "/__vibesquad/proposals/stages" && req.method === "GET") useReadOnlyAuth(req);
+    if (path === "/__vibesquad/proposals/find") useReadOnlyAuth(req);
     if (path === "/api/health" || path === "/__vibesquad/health") return handleHealth(req, res, rootDir);
     if (path === "/ca.crt") return handleCaCrt(req, res);
     if (path === "/pair") return handlePairRedeem(req, res);
@@ -3504,6 +3698,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     const owner = caller.kind === "owner";
     const write = req.method !== "GET" && req.method !== "HEAD";
     if (caller.kind === "denied") return sendJson(res, caller.status, { error: caller.error });
+    const ownerActionPath = path === "/__vibesquad/owner-actions/preview" || path === "/__vibesquad/owner-actions/run";
+    // Verified agents reach the refusal logger. The handler rejects them before preparing an action.
+    if (ownerActionPath && caller.kind === "agent") return handleOwnerAction(req, res, caller, rootDir, opts, path.endsWith("/run"));
     if (path === "/__vibesquad/tester/report" || path === "/__vibesquad/tester/thread") return ownerPlaytestGated(req, res, path, caller);
     if (isApi && !owner && (write || isGatedRead(path, req.url))) {
       if (caller.kind !== "agent" && originRefusal(req)) return sendCrossSiteRefused(req, res); // X1-E4b L4 (never for an agent caller)
@@ -3524,11 +3721,15 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/preferences/feedback") return handlePreferences(req, res, caller, rootDir, "feedback");
     // The proposal endpoint applies its own 128 KiB limit (400) before the general size check.
     if (path === "/__vibesquad/proposals/stages") return handleProposalStages(req, res, rootDir);
+    if (path === "/__vibesquad/proposals/find") return handleProposalFind(req, res, caller, rootDir);
     if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir, undefined, opts);
     if (path === "/__vibesquad/proposals/dispatch-check") return handleProposals(req, res, caller, rootDir, "dispatch-check");
     if (path === "/__vibesquad/proposals/apply") return handleProposals(req, res, caller, rootDir, "apply", opts);
     if (path === "/__vibesquad/proposals/authorize") return handleProposals(req, res, caller, rootDir, "authorize");
     if (path === "/__vibesquad/proposals/revoke-authorization") return handleProposals(req, res, caller, rootDir, "revoke-authorization");
+    if (ownerActionPath) {
+      return handleOwnerAction(req, res, caller, rootDir, opts, path.endsWith("/run"));
+    }
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);

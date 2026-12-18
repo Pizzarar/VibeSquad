@@ -92,7 +92,7 @@ export function topicOf(item) {
 
 /** Whether two items may share a card: same Squad (any lanes), or across Squads when both name the same shared topic. */
 export function mayGroup(a, b) {
-  if (!a || !b) return false;
+  if (!a || !b || a.action || b.action) return false;
   if (sameSquad(a, b)) return true;
   const t = topicOf(a);
   return Boolean(t) && t === topicOf(b);
@@ -312,7 +312,7 @@ export function createDecisionAssistant({
   function start(items, hold) {
     if (running) return running;
     // G1: structured items go too, as grouping-only entries (their fields are never rewritten).
-    const open = items;
+    const open = items.filter((i) => !i.action);
     const todo = open.filter((i) => !hold?.has(i.id) && !pending.has(i.id) && !hit(i.id)).slice(0, ASSIST_MAX_PER_CALL);
     if (!todo.length) return null;
     let route;

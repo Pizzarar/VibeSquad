@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { acquireStartLock, readLock, tryCreateLock } from "../runner/lock.mjs";
+import { acquireStartLock, acquireWorktreeRunLock, readLock, tryCreateLock } from "../runner/lock.mjs";
 
 function tmp(t) {
   const dir = mkdtempSync(path.join(tmpdir(), "vs-lock-retry-"));
@@ -87,4 +87,20 @@ test("acquireStartLock (runner start lock): a failed write throws and leaves nei
   assert.equal(acquireStartLock(file, { pid: 4242, alive: (p) => p === 4242 }), true);
   assert.equal(readLock(file).pid, 4242);
   assert.equal(acquireStartLock(file, { pid: 5151, alive: (p) => p === 4242 }), false);
+});
+
+test("a worktree lock is recoverable after PID reuse and keeps a matching or unknown owner", (t) => {
+  const dir = tmp(t);
+  const file = path.join(dir, ".worktree-run.lock");
+  const pid = process.pid + 1;
+  const startedAt = Date.now() - 60_000;
+  writeFileSync(file, JSON.stringify({ pid, startedAt }));
+  const alive = () => true;
+  assert.equal(acquireWorktreeRunLock(dir, { alive, inspect: () => null }), null);
+  assert.equal(acquireWorktreeRunLock(dir, { alive, inspect: () => ({ createdMs: startedAt - 1000 }) }), null);
+  const release = acquireWorktreeRunLock(dir, { alive, inspect: () => ({ createdMs: startedAt + 20_000 }) });
+  assert.equal(typeof release, "function");
+  assert.equal(readLock(file).pid, process.pid);
+  release();
+  assert.equal(existsSync(file), false);
 });

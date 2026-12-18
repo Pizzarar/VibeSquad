@@ -181,7 +181,7 @@ test(
       assertNoLabelDrift(res, last(creates), "ladder");
       assert.equal(res.ab, undefined);
       assert.equal(logs.length, 0, "no arm, no arm metric");
-      const rv = await go({ profile: "Review" });
+      const rv = await go({ profile: "Review", labels: { writer: "glm" } });
       assert.match(rv.spawned, /^Review · \S+ · ladder$/);
       assertNoLabelDrift(rv, last(creates), "review ladder");
     } finally {
@@ -195,7 +195,7 @@ test(
   withEnv(async () => {
     const { go, creates, stop } = rig();
     try {
-      const p = await go({ profile: "Review", provider: "antigravity-cli", overrideReason: "Check provider-only stamp", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
+      const p = await go({ profile: "Review", labels: { writer: "glm" }, provider: "antigravity-cli", overrideReason: "Check provider-only stamp", stakes: "tierA-invariant", stakesReason: "state-machine lock check" });
       const c = last(creates);
       assert.equal(c.out.config.provider, "antigravity-cli");
       assert.match(p.spawned, /^Review · gemini-\S+ · override$/);
@@ -380,7 +380,7 @@ test(
     });
     try {
       // Role-name raw spawn (UI / CLI / create_agent shape): the ladder picks the model; nothing named it beforehand.
-      const role = { config: { cwd: CWD, provider: "claude", title: "raw" }, labels: { team: "vibesquad", lane: "feat", role: "worker", profile: "Review", "vs.profile-derived": "provider" } };
+      const role = { config: { cwd: CWD, provider: "claude", title: "raw" }, labels: { team: "vibesquad", lane: "feat", role: "worker", profile: "Review", writer: "glm", "vs.profile-derived": "provider" } };
       const ro = (await before.get("agent.create")({ request: role })) ?? role;
       assert.ok(ro.config.model, "the ladder named a model");
       assert.equal(ro.labels["vs.model"], ro.config.model, "role raw spawn: vs.model stamped by the hook");

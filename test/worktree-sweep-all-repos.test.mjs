@@ -1,6 +1,8 @@
 // W1 (docs/PLAN_DISK_LIFECYCLE_1121.md; idea-464 parts 1+2, idea-424): sweep correctness and the merge auto-sweep.
 // Merged = ancestor (merge-commit PRs, main-only repos) | git cherry (cherry-picks) | tree match (squash); untracked build
 // output is not dirt; live-cwd guard; every sanctuary repo; branch refs are never deleted; links are never followed.
+import "./setup/hermetic.mjs";
+import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
@@ -177,7 +179,7 @@ test("idea-978: squash merge after master moved on (tree differs) is merged by s
     assert.equal(res["unit-sq"].action, "would-remove");
     assert.equal(res["unit-part"].merged, false);
     assert.equal(res["unit-part"].reason, "unmerged");
-    assert.equal(res["unit-dirty"].merged, true);
+    assert.equal(res["unit-dirty"].merged, false);
     assert.equal(res["unit-dirty"].reason, "dirty");
   }));
 
@@ -975,4 +977,101 @@ test("R2 L tips: a skipped tick does not advance tips, so the merge is swept on 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("idea-2792: every integration merge must land, including its resolution, against fresh origin", () =>
+  withTmp((root) => {
+    const origin = join(root, "origin");
+    const repo = join(root, "repo");
+    const sanct = join(root, "sanct");
+    initRepo(origin);
+    git(["clone", "-q", origin, repo], root);
+    git(["config", "user.email", "t@example.invalid"], repo);
+    git(["config", "user.name", "t"], repo);
+    const wt = addWorktree(repo, sanct, "repo", "integration");
+    const branch = addWorktree(repo, sanct, "repo", "topic");
+    commitFile(branch, "f", "hello\n");
+    git(["merge", "--no-ff", "-m", "trial", "topic"], wt);
+    commitFile(origin, "unrelated", "moved\n");
+    git(["fetch", "-q", repo, "topic"], origin);
+    git(["merge", "--no-ff", "-m", "landed", "FETCH_HEAD"], origin);
+    git(["fetch", "-q", "origin"], repo);
+    const ref = "refs/remotes/origin/master";
+    const sweep = (liveCwds = []) => byBranch(sweepMergedWorktrees(repo, {
+      ...OPTS, sanctuaryRoot: sanct, liveCwds, targetRefs: [ref],
+    })).integration;
+    assert.equal(git(["cherry", ref, "integration"], repo), "");
+    assert.equal(sweep().mergedBy, "merge-patch");
+    assert.equal(sweep().action, "would-remove");
+    assert.equal(sweep([wt]).reason, "live-cwd");
+    assert.equal(sweep(liveAgentCwds([{ cwd: wt, archivedAt: Date.now() - 60_000,
+      labels: { role: "worker", "vs.auto-archived": "1" } }])).reason, "live-cwd");
+    const failing = (args, cwd) => {
+      if (args[0] === "diff") throw new Error("git failed");
+      return git(args, cwd);
+    };
+    assert.equal(mergedStatus(repo, "integration", [ref], { git: failing }).merged, false);
+    const fetch = join(repo, ".git", "FETCH_HEAD");
+    utimesSync(fetch, 1, 1);
+    assert.equal(sweep().reason, "unmerged");
+    utimesSync(fetch, new Date(), new Date());
+    writeFile(wt, "f", "dirty\n");
+    assert.equal(sweep().merged, false);
+    assert.equal(sweep().reason, "dirty");
+    writeFile(wt, "f", "hello\n");
+    writeFile(wt, ".vs-keep", "");
+    assert.equal(sweep().reason, "pinned");
+    rmSync(join(wt, ".vs-keep"));
+    writeFile(wt, "resolution", "local only\n");
+    git(["add", "resolution"], wt);
+    git(["commit", "--amend", "--no-edit"], wt);
+    assert.equal(sweep().reason, "unmerged");
+    commitFile(wt, "extra", "unique\n");
+    assert.equal(sweep().reason, "unmerged");
+  }));
+
+test("idea-2792: rebased commits match, an additional unique commit keeps the unit", () =>
+  withTmp((root) => {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    const unit = addWorktree(repo, join(root, "sanct"), "repo", "unit");
+    commitFile(unit, "one", "one\n");
+    commitFile(unit, "two", "two\n");
+    commitFile(repo, "moved", "moved\n");
+    const rebased = addWorktree(repo, join(root, "sanct"), "repo", "land", "unit");
+    git(["rebase", "master"], rebased);
+    git(["merge", "--ff-only", "land"], repo);
+    const check = () => mergedStatus(repo, "unit", ["refs/heads/master"]);
+    assert.equal(check().how, "cherry");
+    commitFile(unit, "unique", "unique\n");
+    assert.equal(check().merged, false);
+  }));
+
+test("idea-2792: auto-sweep keeps an unpushed local merge until origin catches up", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "vs-w1-unpushed-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const sanct = join(root, "sanct");
+  const repo = join(root, "repo");
+  initRepo(repo);
+  git(["update-ref", "refs/remotes/origin/master", "HEAD"], repo);
+  const wt = addWorktree(repo, sanct, "repo", "local-only");
+  commitFile(wt, "local.txt", "local");
+  const agents = [{ id: "other", status: "running", cwd: join(root, "elsewhere") }];
+  const sweep = createWorktreeAutoSweep({ root: sanct, listAgents: async () => agents, log: () => {} });
+  await sweep.tick();
+  git(["merge", "-q", "--no-ff", "-m", "Merge branch 'local-only'", "local-only"], repo);
+  const local = byBranch(await sweep.tick())["local-only"];
+  assert.equal(local.action, "kept");
+  assert.equal(local.reason, "unmerged");
+  git(["update-ref", "refs/remotes/origin/master", "HEAD"], repo);
+  assert.equal(byBranch(await sweep.tick())["local-only"].action, "would-remove");
+  assert.ok(existsSync(wt));
+});
+
+test("idea-2792: CLI gates removal before discovery and server removal requires an explicit opt-in", () => {
+  const cli = readFileSync(new URL("../cli/vs.mjs", import.meta.url), "utf8");
+  assert.match(cli, /if \(sub === "sweep"\) \{\s+if \(apply\) assertOwnerShell\("vs worktree sweep --apply"\)/);
+  const serve = readFileSync(new URL("../server/serve.mjs", import.meta.url), "utf8");
+  assert.match(serve, /if \(process\.env\.VS_WORKTREE_AUTOSWEEP !== "0"\)/);
+  assert.match(serve, /startWorktreeAutoSweep\(\{ runner: sharedRunnerBackend\(\), apply: process\.env\.VS_WORKTREE_AUTOSWEEP === "apply" \}\)/);
 });

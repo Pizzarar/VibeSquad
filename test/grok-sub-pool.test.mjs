@@ -74,6 +74,7 @@ test("Grok Build and metered xAI charge separate pools for the same model line",
   }
 });
 
+// Use an unlisted xAI line for cap checks. All listed lines are disabled before cap evaluation.
 test("Grok routes share lineage but pool caps and usage stay independent", () => {
   assert.deepEqual(routesOfFamily("grok"), [xai, sub]);
   assert.deepEqual(quotaMatcherFamilies(sub), [sub]);
@@ -87,7 +88,7 @@ test("Grok routes share lineage but pool caps and usage stay independent", () =>
     assert.equal(isProviderOverQuota(capped, usage).overQuota, true);
     assert.equal(isProviderOverQuota(other, usage).hasRow, false);
     const caps = cappedFamilies(usage);
-    for (const [provider, model, pool] of [["grok", "grok-sub/grok-4.7", sub], ["opencode", "xai/grok-4.7", xai]]) {
+    for (const [provider, model, pool] of [["grok", "grok-sub/grok-4.7", sub], ["opencode", "xai/grok-9.9", xai]]) {
       const route = resolveRoute({ role: "worker", explicit: { provider, model }, caps,
         advertisedModels: { grok: { models: [{ id: "grok-4.7" }] } } });
       assert.equal(route.provider, pool);
@@ -109,7 +110,7 @@ test("a model-less Grok Build fault and a raw grok cap affect only the subscript
       assert.equal(isProviderOverQuota(target, [], undefined, { cappedProviders: [key] }).overQuota, expected, label);
       assert.equal(caps.includes(target), expected, label);
     }
-    for (const [provider, model] of [["grok", "grok-sub/grok-4.7"], ["opencode", "xai/grok-4.7"]]) {
+    for (const [provider, model] of [["grok", "grok-sub/grok-4.7"], ["opencode", "xai/grok-9.9"]]) {
       const route = resolveRoute({ role: "worker", explicit: { provider, model }, caps: [key] });
       assert.equal(route.capped, (provider === "opencode") === (key === xai), key + " -> " + provider);
     }
@@ -132,8 +133,8 @@ for (const mode of ["off", "manual-only"]) {
         assert.equal(isProviderOverQuota(target, [], undefined, opts).overQuota, off, label);
         assert.equal(effectiveProviderMode(target, opts), same ? mode : "active", label);
         const [runner, prefix] = target === xai ? ["opencode", "xai/"] : ["grok", "grok-sub/"];
-        assert.equal(effectiveModelMode(runner, prefix + "grok-4.7", opts), off ? "off" : "manual-only", label);
-        // A trial row already has a manual ceiling. Use an unlisted line to detect leaked manual modes.
+        assert.equal(effectiveModelMode(runner, prefix + "grok-4.7", opts), target === xai || off ? "off" : "manual-only", label);
+        // Use an unlisted line to detect leaked modes independently of the registry ceiling.
         assert.equal(effectiveModelMode(runner, prefix + "grok-9.9", opts), same ? mode : "active", label);
       }
     }
