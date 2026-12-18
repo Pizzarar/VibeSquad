@@ -461,9 +461,9 @@ export function scratchDirBytes(abs, { maxEntries = SCRATCH_SIZE_MAX_ENTRIES, ma
   const t0 = clock();
   let bytes = 0;
   let seen = 0;
-  let newestMtimeMs = -Infinity;
+  let newestActivityMs = -Infinity;
   let readable = true;
-  const result = (capped) => ({ bytes, capped, ...(withActivity ? { newestMtimeMs: readable && !capped ? newestMtimeMs : null } : {}) });
+  const result = (capped) => ({ bytes, capped, ...(withActivity ? { newestActivityMs: readable && !capped ? newestActivityMs : null } : {}) });
   const stack = [abs];
   while (stack.length) {
     if (++seen > maxEntries || clock() - t0 > maxMs) return result(true);
@@ -475,7 +475,7 @@ export function scratchDirBytes(abs, { maxEntries = SCRATCH_SIZE_MAX_ENTRIES, ma
       readable = false;
       continue;
     }
-    if (withActivity) newestMtimeMs = Math.max(newestMtimeMs, st.mtimeMs);
+    if (withActivity) newestActivityMs = Math.max(newestActivityMs, st.mtimeMs, st.ctimeMs);
     if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
       try {
@@ -979,7 +979,7 @@ export function sweepScratch({
         const holders = holdersOf(dir, { reportOnly });
         if (!Array.isArray(holders)) return "open-handle-unknown";
         if (!holders.length) return null;
-        r.holders = holders.slice(0, 5);
+        if (!reportOnly) r.holders = holders.slice(0, 5);
         return "open-handle";
       } catch {
         return "open-handle-unknown";
@@ -987,35 +987,28 @@ export function sweepScratch({
     }
 
     function judgeTtl(real, unitWt, recordTime) {
-      const reason = unregistered ? "unregistered" : "branch-missing";
       try {
-        if (!Number.isFinite(freshGraceMs) || (rec.branchSince != null && !Number.isFinite(Date.parse(rec.branchSince)))) return keep("activity-unknown");
-        if (scratchRegistryEntry(rootR, rec) !== !unregistered) return keep("record-unknown");
+        if (!Number.isFinite(freshGraceMs) || (rec.branchSince != null && !Number.isFinite(Date.parse(rec.branchSince)))) return;
+        if (scratchRegistryEntry(rootR, rec) !== !unregistered) return;
         const stat = lstatSync(real);
-        if (!stat.isDirectory()) return keep("escape");
-        if (now - stat.mtimeMs <= SCRATCH_TTL_MS) return keep(reason);
-        if (!unregistered && !scratchBranchMissing(rec, { git, cache })) return keep(reason);
-        // A file edit may leave its parent directory's mtime unchanged. Use the newest mtime in the whole tree
-        // (without following links) and the record's assignment time, whichever is later. A partial walk cannot prove age.
-        const { bytes, capped, newestMtimeMs } = scratchDirBytes(real, { withActivity: true });
-        const ageMs = now - Math.max(recordTime, newestMtimeMs);
-        if (!Number.isFinite(newestMtimeMs) || !Number.isFinite(ageMs)) return keep("activity-unknown");
-        if (ageMs < freshGraceMs) return keep("fresh");
-        if (ageMs <= SCRATCH_TTL_MS) return keep(reason);
-        if (!liveKnown || !liveCwds.every((cwd) => typeof cwd === "string" && isAbsolute(cwd))) return keep("live-cwd-unknown");
-        if (unitWt && lstatSync(unitWt, { throwIfNoEntry: false })) return keep("worktree-present");
+        if (!stat.isDirectory() || now - Math.max(stat.mtimeMs, stat.ctimeMs) <= SCRATCH_TTL_MS) return;
+        if (!unregistered && !scratchBranchMissing(rec, { git, cache })) return;
+        // A rename can preserve mtime, and a file edit can leave the parent unchanged. Check both timestamps
+        // throughout the tree without following links. A partial walk cannot establish age.
+        const { bytes, capped, newestActivityMs } = scratchDirBytes(real, { withActivity: true });
+        const ageMs = now - Math.max(recordTime, newestActivityMs);
+        if (!Number.isFinite(newestActivityMs) || !Number.isFinite(ageMs) || ageMs < freshGraceMs || ageMs <= SCRATCH_TTL_MS) return;
+        if (!liveKnown || !liveCwds.every((cwd) => typeof cwd === "string" && isAbsolute(cwd))) return;
+        if (unitWt && lstatSync(unitWt, { throwIfNoEntry: false })) return;
         if (!unregistered) {
           const { worktrees } = repoContext(cache, rec.repoRoot, git);
-          if (!worktrees?.length) return keep("worktrees-unknown");
-          if (worktrees.some((w) => w.branch === rec.branch || basename(w.path) === rec.unit)) return keep("worktree-present");
+          if (!worktrees?.length) return;
+          if (worktrees.some((w) => w.branch === rec.branch || basename(w.path) === rec.unit)) return;
         }
-        const dirt = scratchDirt(real, { git });
-        if (dirt.dirty) return keep(dirt.reason);
-        const held = holderReason(real, true);
-        if (held) return keep(held);
-        return Object.assign(r, { action: "ttl-eligible", reason, ageMs, bytes, capped });
+        if (scratchDirt(real, { git }).dirty || holderReason(real, true)) return;
+        Object.assign(r, { action: "ttl-eligible", reason: unregistered ? "unregistered" : "branch-missing", ageMs, bytes, capped });
       } catch {
-        return keep("ttl-check-unknown");
+        // An incomplete probe cannot establish TTL eligibility.
       }
     }
 
@@ -1065,7 +1058,11 @@ export function sweepScratch({
       if (!selected) return judgeTtl(real, unitWt, t);
       const m = scratchMergedState(rec, { git, cache });
       Object.assign(r, { merged: m.merged, mergedBy: m.how ?? null });
-      if (ttl && m.reason === "branch-missing") return judgeTtl(real, unitWt, t);
+      if (ttl && m.reason === "branch-missing") {
+        // TTL augments the sweep report. A failed probe leaves the normal terminal outcome intact.
+        keep(m.reason);
+        return judgeTtl(real, unitWt, t);
+      }
       if (m.merged !== true) return keep(m.reason ?? "unmerged");
       // A branch never committed on (created at the default tip) is "merged" by ancestry alone: not done.
       if (branchHasOwnCommit(rec.repoRoot, rec.branch, { git }) !== true) return keep("no-own-commit");
