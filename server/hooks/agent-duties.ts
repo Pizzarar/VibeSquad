@@ -135,7 +135,7 @@ import {
 } from "../provider-registry.mjs";
 import { createReviewWaivers } from "../review-waiver.mjs";
 import { inspectReview, matchReviewWaiver, promiseWriters, reviewStamp } from "../review-risk.mjs";
-import { loadRangeWriterFamilies, loadWriterEvidence } from "../review-writer-evidence.mjs";
+import { defaultGit, loadRangeWriterFamilies, loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
@@ -2989,7 +2989,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-1517 (@per V1): a Review spawn never routes into its writer's provider family. Writer families = UNION of
         // spawn_worker's stamp (vs.writer-family / VS_WRITER_FAMILY: the caller's explicit writer labels only), any explicit
         // writer label here, and the branch (label or worktree cwd) -> implementer runs in the agent list (archived too).
-        // Without a matching writer run, range credits only exclude families from routing.
+        // When runs do not explain the range, its credits only exclude families from routing.
         // Security (tierA): the stamp (label or env twin) is caller-reachable on other spawn paths, so it is never trusted
         // alone: it only ADDS families to the branch record, which is always re-read here (resolveWriterFamilies unions).
         // H2 (rn-946125579299): a Review spawn by any route: the requested name (role or old name) OR the profile the hook
@@ -3056,7 +3056,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           const got = await resolveWriterFamilies({
             labels: writerLabels, cwd, agents: loadAgents, promise,
-            rangeWriters: () => loadRangeWriterFamilies(cwd, writerLabels, risk?.tip),
+            rangeWriters: (explainedTip: string) => loadRangeWriterFamilies(cwd, writerLabels, risk?.tip, defaultGit, explainedTip),
             // idea-1782/1785: only runs that wrote the branch (or the reviewed range: a review-base / review-range label)
             // count, judged from git commits + the runner's own logs; unreadable evidence = every run on the branch counts.
             evidence: ({ branch, base, runs }: { branch: string; base: string; runs: any[] }) =>

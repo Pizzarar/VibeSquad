@@ -27,14 +27,15 @@ export const defaultGit = async (cwd, args) => {
 
 // A Hub can review a different worktree's range. Only this exclusion-only
 // fallback reads the explicit tip. It never scopes runner evidence or Tier A.
-export async function loadRangeWriterFamilies(cwd, labels, tip, git = defaultGit) {
+export async function loadRangeWriterFamilies(cwd, labels, tip, git = defaultGit, explainedTip = "") {
   const raw = REVIEW_RANGE_LABEL_KEYS.map(key => String(labels?.[key] ?? "").trim()).find(Boolean);
   if (!cwd || !raw) return [];
   const refs = raw.split("..");
   if (refs.length > 2 || !refs.every(ref => REF_SAFE_RE.test(ref))) return [];
   const resolve = async ref => (await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))?.trim();
-  const base = await resolve(refs[0]);
   const end = refs.length === 2 ? await resolve(refs[1]) : tip;
+  if (explainedTip && end === explainedTip) return [];
+  const base = await resolve(refs[0]);
   if (![base, end].every(sha => /^[0-9a-f]{40,64}$/.test(sha ?? ""))) return [];
   if (await git(cwd, ["merge-base", "--is-ancestor", base, end]) !== "") return [];
 

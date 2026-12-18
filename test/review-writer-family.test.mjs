@@ -1133,6 +1133,28 @@ test("2802: Hub Review reads the named tip even when the cwd and writer worktree
   }
 }));
 
+test("2802 M1: an unrelated Gemini run cannot hide a Claude range when Codex is capped", withEnv(async env => {
+  const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
+  evGit(repo, ["commit", "--amend", "-m", "Desk", "-m", "Co-Authored-By: Claude Sonnet 5.5 <bot@x>"], EV_T0 + 30 * EV_MIN);
+  const tip = evGit(repo, ["rev-parse", "--short", "HEAD"]);
+  const h = harness(CODEX_CAPPED);
+  try {
+    await h.attachPaseo([agents[0]]);
+    const review = () => h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("Review", { reviewRange: `master..${tip}` }),
+    });
+    const blocked = e => e.code === "REVIEW_WAITS_WRITER_FAMILY" && /writer=gemini\+claude/.test(e.message);
+    // The Gemini run cannot explain the Claude commit.
+    await assert.rejects(review, blocked);
+    // Even a fully explained local branch is unrelated if the range ends elsewhere.
+    evGit(repo, ["branch", "-m", "desk"]);
+    evGit(repo, ["checkout", "-q", "-b", EV_UNIT, geminiSha]);
+    await assert.rejects(review, blocked);
+  } finally {
+    h.stop?.();
+  }
+}));
+
 test("2802: non-merge authors and trailers only add exclusions, never a self-review", withEnv(async env => {
   const { repo } = evFixture(env);
   const base = evGit(repo, ["rev-parse", "HEAD"]);

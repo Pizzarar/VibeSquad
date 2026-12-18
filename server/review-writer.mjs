@@ -10,7 +10,7 @@
 //   (b) every branch the spawn points at (`branch` / `unit` label AND the worktree basename of the spawn cwd) -> the
 //       implementer runs that worked there (agent list), judged with the verdict gate's own reviewer test (verdict.mjs
 //       isReviewerAgent, read only).
-//   (c) if no run resolves, review range authors and co-authors add exclusions only (no cross-line or self grants).
+//   (c) if runs do not explain the range, its authors and co-authors add exclusions only (no cross-line or self grants).
 // Security (tierA): a caller label can only ADD writer families, never remove the branch record's. A label claiming
 // "gemini" on a Claude-written branch still excludes claude, so a forged label cannot route a same-family review.
 export { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal } from "./review-eligibility.mjs";
@@ -1203,7 +1203,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
 }
 
 /**
- * Review writer families come from labels, branch runs or, when no run resolves, the range authors.
+ * Review writer families come from labels, branch runs or, when runs do not explain the range, its authors.
  * Families = explicit label families UNION the branch record's (all branches from reviewBranchesOf). The branch record is
  * always read when a branch is known, so a caller label can add families but never drop the real implementer's.
  * `agents` may be a list or a () => list|Promise<list>.
@@ -1211,7 +1211,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * runner-log record of who wrote the branch (or the range from `base`, reviewRangeBaseOf). With it, a candidate run counts
  * only when writerRunsByEvidence says it wrote the scope, and the result carries `scope` per branch
  * ("range" | "branch" | "fallback"). A loader that throws or returns null = every candidate counts (pre-1782).
- * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: () => Promise<string[]>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string} | null}} [opts]
+ * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: (explainedTip: string) => Promise<string[]>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string} | null}} [opts]
  * idea-1798: also `writerModels` (Claude model lines: branch record UNION labels), `writerModelsKnown` (EVERY branch looked up
  * records Claude writer runs, and every one's model line is known) and `tips` (branch -> tip sha, from the evidence).
  * rn-e943b4657995 M1: known also needs the evidence to have explained every branch's scope. No loader, a loader that throws or
@@ -1303,9 +1303,12 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
   }
   // A forged credit can only add exclusions, never remove a label or
   // contribute a writer model/record that could authorize same-family review.
-  const credits = !fromBranch.length && rangeWriters ? await rangeWriters() : [];
-  const families = [...fromBranch, ...credits];
-  for (const f of fromLabel) if (!families.includes(f)) families.push(f);
+  // A local run can explain its own branch while the caller reviews a different
+  // tip. Only skip credits if the evidence covers the actual requested range.
+  const explainedTip = fromBranch.length && everyBranchExplained && scopes.every(s => s === "range")
+    && branches.every(b => tips[b] === tips[branch]) ? tips[branch] : "";
+  const credits = rangeWriters && base ? await rangeWriters(explainedTip) : [];
+  const families = [...new Set([...fromBranch, ...credits, ...fromLabel])];
   if (credits.length || !families.length) unresolved = true;
   const source = [fromLabel.length && "label", fromBranch.length && "branch", credits.length && "git"].filter(Boolean).join("+") || "unknown";
   // Labels only ADD model lines; known = the branch record itself has Claude writer runs, every one with a known model.
