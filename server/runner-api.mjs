@@ -80,13 +80,17 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
       const agents = await backend.listAgents().catch(() => []); // runner not started yet = no agents
       return sendJson(res, 200, { enabled: true, agents });
     }
-    if (parts[0] === "review-waiver" && parts.length === 1 && ["GET", "POST"].includes(req.method)) {
+    if (parts[0] === "review-waiver" && parts.length === 1 && ["GET", "POST", "DELETE"].includes(req.method)) {
       if (caller?.kind !== "owner") return sendJson(res, 403, { error: "Owner only" });
       const host = await backend.hookHost();
       if (req.method === "GET") {
         if (!host?.listReviewWaivers) return sendJson(res, 503, { error: "Review hooks unavailable" });
         res.setHeader?.("Cache-Control", "no-store");
         return sendJson(res, 200, { grants: host.listReviewWaivers(caller) });
+      }
+      if (req.method === "DELETE") {
+        if (!host?.revokeReviewWaivers) return sendJson(res, 503, { error: "Review hooks unavailable" });
+        return sendJson(res, 200, await host.revokeReviewWaivers(caller, await readBody(req)));
       }
       if (!host?.grantReviewWaiver) return sendJson(res, 503, { error: "Review hooks unavailable" });
       return sendJson(res, 201, await host.grantReviewWaiver(caller, await readBody(req)));

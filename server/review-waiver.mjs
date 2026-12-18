@@ -97,17 +97,20 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
       refresh(true);
       const next = new Map(pending);
       for (const [slot, row] of next) if (now() >= row.expires) next.delete(slot);
-      const result = change(next);
+      // Keep the audit in lock order, but never attest a failed write.
+      const rows = [];
+      const result = change(next, (team, row) => rows.push([team, row]));
       if (file) save(file, next, lock);
       pending = next;
+      for (const [team, row] of rows) appendLog(team, row);
       return result;
     };
-    return file ? withFileLock(file, run, { staleMs: Infinity }) : run();
+    return file ? withFileLock(file, run, { staleMs: Infinity, checkProcessStart: true }) : run();
   }
   refresh();
   for (const row of pending.values()) {
     if (row.reserved && now() < row.expires)
-      log(`review-waiver ${row.id} still reserved on load, unavailable until dispatch settles or it expires`);
+      log(`review-waiver ${row.id} still reserved on load. If dispatch was interrupted, owner can run vs review-waiver revoke ${row.id} before re-granting`);
   }
   if (file && [...pending.values()].some(row => now() >= row.expires))
     void update(() => {}).catch(err => log(`review-waiver expiry cleanup failed: ${err.message}`));
@@ -138,50 +141,74 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
   function grant(caller, input) {
     if (caller?.kind !== "owner") refuse("Only the owner can waive reviewer independence", 403);
     const { scope, text } = decision(input);
-    return update(next => {
+    return update((next, audit) => {
       const { team, lane } = scope;
       if (closed || !laneExists(team, lane)) refuse("Unknown team or lane");
       if (next.has(key(scope))) refuse("This chain already has a pending waiver", 409);
       const issued = now();
       const waiver = Object.freeze({ ...scope, issued, expires: issued + TTL, id: randomUUID(), revision: randomUUID(), reserved: false });
-      appendLog(team, { agent: "owner", lane, type: "decision", text, refs: [waiver.id] });
+      audit(team, { agent: "owner", lane, type: "decision", text, refs: [waiver.id] });
       next.set(key(waiver), waiver);
       return waiver;
     });
   }
 
+  function revoke(caller, input) {
+    if (caller?.kind !== "owner") refuse("Owner only", 403);
+    const { id, all, lane } = input ?? {};
+    const fields = Object.keys(input ?? {});
+    const single = uuid(id) && fields.length === 1 && fields[0] === "id";
+    const bulk = all === true && fields.every(k => k === "all" || k === "lane") &&
+      (!fields.includes("lane") || token(lane));
+    if (!single && !bulk) refuse("Specify a grant id or all with an optional lane");
+    return update((next, audit) => {
+      if (closed) refuse("Review hooks unavailable", 503);
+      const revoked = [];
+      for (const [slot, row] of next) {
+        if (single ? row.id !== id : lane !== undefined && row.lane !== lane) continue;
+        next.delete(slot);
+        revoked.push(row.id);
+        audit(row.team, {
+          agent: "owner", lane: row.lane, type: "decision", refs: [row.id],
+          text: `review-waiver revoked status=${row.reserved ? "reserved" : "pending"} ${row.target}`,
+        });
+      }
+      if (single && !revoked.length) refuse("Unknown or expired review waiver", 404);
+      return { revoked };
+    });
+  }
+
   function reserve(waiver, { branch, base, tip, family, promiseRef }) {
-    return update(next => {
+    return update((next, audit) => {
       if (closed || !waiver || waiver.reserved || current(waiver) !== waiver) refuse("Expired, unknown or already used review waiver", 403);
       if (!waiver.branches.includes(branch) || (waiver.promiseRef && promiseRef !== waiver.promiseRef))
         refuse("Wrong review chain", 403);
-      const audit = (event, reviewerId = "") => appendLog(waiver.team, {
+      const metric = (event, reviewerId = "") => ({
         agent: "plugin", lane: waiver.lane, type: "metric",
         text: `review-waiver ${event} mode=waived family=${family} branch=${branch}`,
         refs: [waiver.id, base, tip, waiver.target, reviewerId],
       });
       const slot = key(waiver);
       const reservation = Object.freeze({ ...waiver, reserved: true, revision: randomUUID() });
-      audit("reserved");
+      audit(waiver.team, metric("reserved"));
       next.set(slot, reservation);
       // A crash can follow runner acceptance but precede the response. Keep
-      // that reservation visible and blocked until expiry. Only the original
+      // that reservation blocked until expiry or owner revocation. Only the original
       // dispatch may settle it, even after its hook host has been disposed.
       let settled = false;
       return (reviewerId = "") => {
         if (settled) return;
         settled = true;
-        return update(records => {
-          if (records.get(slot)?.revision === reservation.revision) {
-            if (reviewerId) records.delete(slot);
-            else records.set(slot, Object.freeze({ ...waiver, revision: randomUUID() }));
-          }
-          audit(reviewerId ? "used" : "released", reviewerId);
+        return update((records, audit) => {
+          if (records.get(slot)?.revision !== reservation.revision) return;
+          if (reviewerId) records.delete(slot);
+          else records.set(slot, Object.freeze({ ...waiver, revision: randomUUID() }));
+          audit(waiver.team, metric(reviewerId ? "used" : "released", reviewerId));
         });
       };
     });
   }
-  return { grant, list, active, reserve, hasPending, revokeAll: () => update(next => next.clear()), dispose: () => { closed = true; } };
+  return { grant, list, revoke, active, reserve, hasPending, dispose: () => { closed = true; } };
 }
 
 // A spent grant authorizes only the resulting protected Review stamp. The

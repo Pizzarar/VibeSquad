@@ -6549,6 +6549,7 @@ ${detail}` : text, refs: [d.setId] };
     (dispose as any).sweepDoneWorkers = sweepDoneWorkers;
     (dispose as any).grantReviewWaiver = reviewWaivers.grant;
     (dispose as any).listReviewWaivers = reviewWaivers.list;
+    (dispose as any).revokeReviewWaivers = reviewWaivers.revoke;
     (dispose as any).sweepDoneWorkersReport = sweepDoneWorkersReport;
     (dispose as any).sweepStaleDigests = sweepStaleDigests;
     (dispose as any).handoffCoordinator = handoffCoordinator;

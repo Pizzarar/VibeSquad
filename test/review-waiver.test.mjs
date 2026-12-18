@@ -1,11 +1,15 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { createServer } from "node:http";
+import { once } from "node:events";
 import { workerToolRefusal } from "../runner/source-guard.mjs";
 import { commandReviewWaiver, parseArgs } from "../cli/vs.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
+import { withFileLock } from "../server/file-lock.mjs";
+import { singleConnectionClient } from "../server/local-token.mjs";
 import { crossLineVerdict, eligibleReviewersForWriter } from "../server/review-writer.mjs";
 import { createReviewWaivers, waiverAudited } from "../server/review-waiver.mjs";
 
@@ -46,7 +50,7 @@ test("owner shell only, no duplicate promise, repeatable exact branch list", asy
   await assert.rejects(commandReviewWaiver({ ...flags, promise: undefined }, () => {}, request), /--promise/);
 });
 
-test("runner checks the verified owner and records the exact decision before granting", async () => {
+test("runner checks the verified owner and records the exact grant decision", async () => {
   const { book, log } = fixture();
   const request = caller => handleRunnerApi({ method: "POST", url: "/__vibesquad/runner/review-waiver" }, {}, {
     caller, backend: { hookHost: async () => ({ grantReviewWaiver: book.grant }) },
@@ -249,6 +253,140 @@ test("crash with unknown runner outcome holds the reservation and warns, only or
   assert.equal(open().active(input), null);
 });
 
+test("owner DELETE via CLI revokes one, a lane, or all with one decision per removed grant", async () => {
+  const { open, log } = durable();
+  const host = open();
+  const first = await host.grant(owner, input);
+  const second = await host.grant(owner, { ...input, branch: "another" });
+  const third = await host.grant(owner, { ...input, lane: "other" });
+  const url = "/__vibesquad/runner/review-waiver";
+  const del = (caller, payload) => handleRunnerApi({ method: "DELETE", url }, {}, {
+    caller, backend: { hookHost: async () => ({ revokeReviewWaivers: host.revoke }) },
+    readBody: async () => payload, sendJson: (_, status, body) => ({ status, body }),
+  });
+  const revoke = async (...args) => {
+    const flags = parseArgs(["review-waiver", "revoke", ...args]);
+    flags._.shift();
+    let output = "";
+    await commandReviewWaiver(flags, s => { output += s; }, async (path, options) => {
+      assert.equal(path, url);
+      assert.equal(options.method, "DELETE");
+      const { status, body } = await del(owner, JSON.parse(options.body));
+      return { ok: status === 200, status, json: async () => body };
+    });
+    return JSON.parse(output).revoked;
+  };
+  process.env.VS_AGENT_ID = "rn-agent";
+  try { await assert.rejects(revoke("--all"), /owner verb/); }
+  finally { delete process.env.VS_AGENT_ID; }
+  for (const caller of [lead, null, {}]) {
+    assert.equal((await del(caller, { all: true, caller: owner })).status, 403);
+    assert.throws(() => host.revoke(caller, { all: true }), /Owner only/);
+  }
+  for (const bad of [{}, { id: first.id, all: true }, { all: "true" }, { all: true, lane: "" },
+    { all: true, lanes: ["desk"] }, { id: first.id, lane: scope.lane }])
+    assert.equal((await del(owner, bad)).status, 400);
+  for (const args of [[], ["--all", first.id], ["--all", "--lane="], ["--lane", scope.lane], ["--all=false"]])
+    await assert.rejects(revoke(...args), /Use vs review-waiver revoke|takes no value/);
+  assert.equal(log.length, 3);
+  assert.deepEqual(await revoke(first.id), [first.id]);
+  await assert.rejects(revoke(first.id), /404/);
+  assert.deepEqual(await revoke("--all", "--lane", scope.lane), [second.id]);
+  assert.deepEqual(open().list(owner).map(g => g.id), [third.id]);
+  assert.deepEqual(await revoke("--all"), [third.id]);
+  assert.deepEqual(open().list(owner), []);
+  assert.deepEqual(log.slice(3), [first, second, third].map(g => ({
+    team: g.team, lane: g.lane, agent: "owner", type: "decision", refs: [g.id],
+    text: `review-waiver revoked status=pending ${g.target}`,
+  })));
+});
+
+test("local HTTP transport delivers the full DELETE selector", async t => {
+  const server = createServer(async (req, res) => {
+    let body = "";
+    for await (const chunk of req) body += chunk;
+    res.end(JSON.stringify({ method: req.method, body }));
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const { port } = server.address();
+  const client = singleConnectionClient(port);
+  t.after(() => { client.close(); server.close(); });
+  const flags = parseArgs(["review-waiver", "revoke", "--all", "--lane", scope.lane]);
+  flags._.shift();
+  let output = "";
+  await commandReviewWaiver(flags, s => { output += s; },
+    (path, options) => client.fetch(`http://127.0.0.1:${port}${path}`, options));
+  assert.deepEqual(JSON.parse(output), { method: "DELETE", body: JSON.stringify({ all: true, lane: scope.lane }) });
+});
+
+test("owner can revoke an interrupted reservation and re-grant without a late release or use", async () => {
+  for (const reviewer of ["", "rn-late"]) {
+    const { open, log } = durable();
+    const old = open();
+    const grant = await old.grant(owner, input);
+    const settle = await old.reserve(grant, use);
+    old.dispose();
+    const host = open();
+    await assert.rejects(host.grant(owner, input), { status: 409 });
+    await host.revoke(owner, { id: grant.id });
+    assert.match(log.at(-1).text, /revoked status=reserved/);
+    const fresh = await host.grant(owner, input);
+    assert.notEqual(fresh.id, grant.id);
+    await settle(reviewer);
+    assert.deepEqual(open().active(input), fresh);
+    assert.equal(log.length, 4);
+  }
+});
+
+test("waiver lock reclaims a reused PID but never steals a live or legacy holder", async () => {
+  const { file, open } = durable();
+  const lock = file + ".lock";
+  let holder;
+  const book = createReviewWaivers({
+    file, appendLog() {}, laneExists() {
+      holder = JSON.parse(readFileSync(lock));
+      return true;
+    },
+  });
+  const grant = await book.grant(owner, input);
+  assert.equal(holder.pid, process.pid);
+  assert.ok(holder.processStart);
+  for (const processStart of [holder.processStart, undefined]) {
+    writeFileSync(lock, JSON.stringify({ ...holder, startedAt: 1, processStart }));
+    await assert.rejects(withFileLock(file, () => assert.fail("stole lock"),
+      { staleMs: Infinity, checkProcessStart: true, timeoutMs: 30 }), { code: "ELOCKTIMEOUT" });
+  }
+  writeFileSync(lock, JSON.stringify({ ...holder, processStart: holder.processStart + "1" }));
+  assert.deepEqual(await open().revoke(owner, { id: grant.id }), { revoked: [grant.id] });
+});
+
+test("audit only describes saved state for grant, reserve, release, use and revoke", async () => {
+  const { file } = durable();
+  const events = [];
+  const book = createReviewWaivers({
+    file, laneExists: () => true, appendLog(_, row) {
+      const saved = JSON.parse(readFileSync(file)).grants.find(g => g.id === row.refs[0]);
+      events.push([row.text.split(" ")[1], saved?.reserved]);
+    },
+  });
+  const grant = await book.grant(owner, input);
+  await (await book.reserve(grant, use))();
+  await (await book.reserve(book.active(input), use))("rn-success");
+  await book.grant(owner, input);
+  await book.revoke(owner, { all: true });
+  assert.deepEqual(events, [["mode=waived", false], ["reserved", true], ["released", false],
+    ["reserved", true], ["used", undefined], ["mode=waived", false], ["revoked", undefined]]);
+
+  const failed = durable();
+  const broken = createReviewWaivers({
+    file: failed.file, appendLog: (_, row) => failed.log.push(row),
+    laneExists() { mkdirSync(failed.file); return true; }, // obstruct the final rename after refresh
+  });
+  await assert.rejects(broken.grant(owner, input), { syscall: "rename" });
+  assert.deepEqual(failed.log, []);
+});
+
 test("concurrent hosts racing a single grant yield one durable winner", async () => {
   const { open, log } = durable();
   const a = open(), b = open();
@@ -342,6 +480,7 @@ test("idea-2778: owner list is read-only, includes reservations across reloads a
   assert.equal(grants[1].promiseRef, promiseRef);
   assert.deepEqual(grants[1].branches, ["a", "b"]);
   assert.match(await list(), /reserved .*vibesquad\/desk .*branch=desk-apply-a2 .* ET .*Gemini capped/);
+  assert.ok((await list()).includes(grant.id));
   assert.equal(readFileSync(file, "utf8"), before);
   assert.equal(log.length, 3);
   await settle("rn-review");
@@ -365,6 +504,8 @@ test("idea-2778: runner hook host exposes the same owner list after teardown and
     host.dispose();
     host = await createRunnerHookHost({});
     assert.deepEqual(host.listReviewWaivers(owner).map(g => g.id), [grant.id]);
+    assert.deepEqual(await host.revokeReviewWaivers(owner, { id: grant.id }), { revoked: [grant.id] });
+    assert.deepEqual(host.listReviewWaivers(owner), []);
   } finally {
     host?.dispose();
     process.env.VIBESQUAD_HOME = home;

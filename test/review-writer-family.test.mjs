@@ -2495,8 +2495,8 @@ test("idea-2739: writer and reviewer match the same live promise, including expi
     now = original.expires;
     assert.equal(await match(), null);
     grant();
-    assert.equal(await match({}, async () => { book.revokeAll(); grant(); return owner; }), null);
-    book.revokeAll();
+    assert.equal(await match({}, async () => { book.revoke(owner, { all: true }); grant(); return owner; }), null);
+    book.revoke(owner, { all: true });
     assert.equal(await match(), null);
   }
 }));

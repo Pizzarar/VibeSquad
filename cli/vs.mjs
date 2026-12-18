@@ -459,6 +459,8 @@ export function parseArgs(argv) {
     else flags[key] = value;
     if (key === "team") (flags.teamList ??= []).push(value); // E6c: `vs pair --team a --team b,c`
   }
+  if (flags._[0] === "review-waiver" && flags.all && argv.some(arg => arg.startsWith("--all=")))
+    throw new Error("--all takes no value");
   return flags;
 }
 
@@ -749,8 +751,11 @@ Usage:
   vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>   run a one-shot command on a configured remote Windows host (hosts from <VIBESQUAD_HOME>/remote-hosts.json or VS_REMOTE_HOSTS; none built in) over SSH (idea-1395): PowerShell EncodedCommand by default (strips CLIXML & PQ warnings), --sh raw, per-host slot lock (exit 75 busy, --wait queues, --status shows holder/idle), --timeout kills remote process tree (exit 124), --scratch uses %USERPROFILE%\vs-scratch\<agent-id>\, no env/secrets passed through
   vs stop <agent> [--background]   interrupt an agent's current turn; --background instead stops an IDLE agent's held background shells (whole process trees; it gets a notice on its next input)
   vs review-waiver list [--json]   owner only, pending and reserved grants
+  vs review-waiver revoke <grant-id>   owner only, use the ID from list
+  vs review-waiver revoke --all [--lane <id>]   owner only, across all teams
+    If an interrupted dispatch leaves a reserved grant, check the runner, revoke the grant by ID, then grant again if needed.
   vs review-waiver --team <id> --lane <id> --branch <name> [--promise proposal:<id> [--branch <name>...]] --reason "<why>"
-    Owner shell only. One same-family Tier A Review dispatch in the named lane. Expires after 7 days or on server restart.
+    Owner shell only. One same-family Tier A Review dispatch in the named lane. Survives restarts and expires after 7 days.
     Use the branch checkout. With --promise, repeat --branch to list every allowed branch. The Review must name the same promise.
     Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
     Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
@@ -2624,20 +2629,33 @@ export function loadPromptInput(verb, flags, readStdin = () => fs.readFileSync(0
 export async function commandReviewWaiver(flags, out = s => process.stdout.write(s), request = fetchWithLocalToken) {
   assertOwnerShell("vs review-waiver");
   const list = flags._[0] === "list";
+  const revoke = flags._[0] === "revoke";
+  let payload;
   if (list) {
     if (flags._.length !== 1 || Object.keys(flags).some(k => !["_", "ref", "alt", "json"].includes(k)))
       throw new Error("Use vs review-waiver list [--json]");
+  } else if (revoke) {
+    const allowed = ["_", "ref", "alt", "all", "lane"];
+    const single = flags._.length === 2 && flags._[1] && !flags.all && flags.lane === undefined;
+    const bulk = flags._.length === 1 && flags.all === true && (flags.lane === undefined || flags.lane.trim());
+    if ((!single && !bulk) || Object.keys(flags).some(k => !allowed.includes(k)))
+      throw new Error("Use vs review-waiver revoke <grant-id> or vs review-waiver revoke --all [--lane <id>]");
+    payload = single ? { id: flags._[1] } : { all: true, lane: flags.lane };
   } else {
     const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "promise", "reason"]);
     if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||
         (!flags.promise && flags.branches.length !== 1))
       throw new Error("Use --team --lane --reason --branch. Multiple branches require --promise proposal:<id>");
+    payload = { team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason };
   }
+  const data = JSON.stringify(payload);
   const res = await request("/__vibesquad/runner/review-waiver", {
     port: Number(process.env.VIBESQUAD_PORT || 4180), file: localTokenPath(BASE_DIR),
     ...(list ? { method: "GET" } : {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason }),
+      method: revoke ? "DELETE" : "POST",
+      // The local token client uses node:http, which doesn't auto-frame DELETE bodies.
+      headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(data)) },
+      body: data,
     }),
   });
   const body = await res.json().catch(() => ({}));
@@ -2647,7 +2665,7 @@ export async function commandReviewWaiver(flags, out = s => process.stdout.write
     const et = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", dateStyle: "medium", timeStyle: "short" });
     if (!body.grants.length) out("No pending or reserved review waivers.\n");
     for (const grant of body.grants) {
-      out(`${grant.status}  ${grant.team}/${grant.lane}  ${grant.target}  expires ${et.format(grant.expires)} ET  ${JSON.stringify(grant.reason)}\n`);
+      out(`${grant.status}  ${grant.id}  ${grant.team}/${grant.lane}  ${grant.target}  expires ${et.format(grant.expires)} ET  ${JSON.stringify(grant.reason)}\n`);
     }
     return 0;
   }
