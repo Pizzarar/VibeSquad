@@ -5030,13 +5030,46 @@ test('matchedCohorts r2 M1: a unit with several same-profile worked runs is excl
   assert.equal(r.excluded.byReason['multi-implementer'], 1);
 });
 
-test('matchedCohorts r2 M2: registered agy effort-suffixed id is exported exactly; claude effort suffix strips', () => {
-  const mk = (provider, model, rec) => {
-    const agents = new Map([['x', { agentId: 'x', provider, model, cwd: '/w/ux', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 }]]);
-    return matchedCohorts({ merged: [{ sha: 'X', unit: 'ux', mergedAtMs: T0, costUsd: 1, firstReviewVerdict: 'PASS', implementerAgentId: 'x', implementerProvider: provider, implementerModel: rec }], agentById: agents });
+test('matchedCohorts r3: real getUsage merge row for an agy claude-sonnet-5-5-medium run joins and lands in a cell with the registry id', () => {
+  const home = tmp();
+  clearUsageCache();
+  const T0r = Date.UTC(2026, 10, 3, 12);
+  writeAgent(home, 'rn-agy', [
+    { ts: T0r, type: 'created', provider: 'antigravity-cli', model: 'claude-sonnet-5-5-medium', cwd: '/worktrees/unit-agy', meta: { lane: 'usage', role: 'worker', labels: { 'vs.route': 'stakes=normal role=implement tier=mid model=claude-sonnet-5-5-medium' } } },
+    { ts: T0r + 1000, type: 'usage', inputTokens: 500, outputTokens: 100 },
+    { ts: T0r + 1000, type: 'turn_done', costUsd: 0.5 },
+  ]);
+  const git = (args) => {
+    if (args[0] === 'rev-parse') return 'm1\n';
+    if (args[0] === 'log') return [
+      L('m1', 'a1 b1', sec(T0r + 50000), "Merge branch 'unit-agy' (@usa)"),
+      L('b1', 'a1', sec(T0r + 40000), 'feat: agy (@usa) review r1'),
+      L('a1', 'root', sec(T0r), 'mainline'),
+      L('root', '', '0', 'init'),
+    ].join('\n');
+    return '';
   };
-  assert.equal(mk('antigravity-cli', 'claude-sonnet-5-5-medium', 'claude-sonnet-5-5-medium').cells[0]?.model, 'claude-sonnet-5-5-medium');
-  assert.equal(mk('claude', 'claude-sonnet-5-5-high', 'claude-sonnet-5-5').cells[0]?.model, 'claude-sonnet-5-5');
+  const u = getUsage({ home, git, laneCodes: { usa: 'usage' } });
+  const row = u.merged.units.find((x) => x.unit === 'unit-agy');
+  assert.equal(row.implementerAgentId, 'rn-agy');
+  assert.equal(row.implementerModel, 'claude-sonnet-5-5', 'implementerModel is unchanged for other consumers');
+  assert.equal(row.implementerModelId, 'claude-sonnet-5-5-medium', 'registry id kept exactly');
+  // The real pipeline: the join passes (no missing-route-role); only the absent verdict excludes it.
+  assert.equal(u.measuredCohorts.excluded.byReason['missing-route-role'], 0);
+  assert.equal(u.measuredCohorts.excluded.byReason['no-verdict'], 1);
+  // Feed the REAL merge row (verdict injected) plus the matching run through matchedCohorts: it lands in a cell with the registry id.
+  const agents = new Map([['rn-agy', { agentId: 'rn-agy', provider: 'antigravity-cli', model: 'claude-sonnet-5-5-medium', cwd: '/worktrees/unit-agy', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 0.5 }]]);
+  const r = matchedCohorts({ merged: [{ ...row, firstReviewVerdict: 'PASS' }], agentById: agents });
+  assert.equal(r.excluded.total, 0);
+  assert.equal(r.cells.length, 1);
+  assert.equal(r.cells[0].model, 'claude-sonnet-5-5-medium');
+  assert.equal(r.cells[0].cell, 'implement|normal|mid');
+});
+
+test('matchedCohorts r2 M2: unregistered effort suffix strips (claude)', () => {
+  const agents = new Map([['x', { agentId: 'x', provider: 'claude', model: 'claude-sonnet-5-5-high', cwd: '/w/ux', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 }]]);
+  const r = matchedCohorts({ merged: [{ sha: 'X', unit: 'ux', mergedAtMs: T0, costUsd: 1, firstReviewVerdict: 'PASS', implementerAgentId: 'x', implementerProvider: 'claude', implementerModel: 'claude-sonnet-5-5' }], agentById: agents });
+  assert.equal(r.cells[0]?.model, 'claude-sonnet-5-5');
 });
 
 test('parseLoggedStakes r2 L1: stakes=normal.invalid is not normal', () => {

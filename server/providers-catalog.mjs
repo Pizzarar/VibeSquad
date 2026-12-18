@@ -3024,6 +3024,20 @@ function buildByWorkflow(merged, agentById) {
   }).sort((a, b) => b.units - a.units || a.workflowMode.localeCompare(b.workflowMode));
 }
 
+/**
+ * idea-2759 r3: ONE normalizer for the cohort join and export. A model id registered for this provider (agy claude-sonnet-5-5-medium) is kept exactly;
+ * otherwise the effort suffix (-high / [medium]) strips. Pool-prefixed where the provider's pool qualifies ids (grok-sub/grok-4.5).
+ * mergedUnitV2 stamps `implementerModelId` through this, so the merge row and the run agree on the same string.
+ */
+function exportModelId(provider, m) {
+  if (!m) return "";
+  const raw = String(m).replace(/\[[^\]]*\]$/, "");
+  const reg = registryRow(raw);
+  const base = reg && String(reg.id).toLowerCase() === raw.toLowerCase() && (!reg.provider || reg.provider === provider) ? raw : baseModel(raw);
+  const prefix = ROUTE_POOLS[poolOfRun(provider, base)]?.modelPrefix ?? "";
+  return prefix && !base.toLowerCase().startsWith(prefix) ? `${prefix}${base}` : base;
+}
+
 /** idea-2759 (B0): measured cohorts for @mod role scores. Pure; one row per merged unit, joined one-to-one to its single implementer
  * run. Cell key `<role>|<stakes>|<tier>` from the run's logged vs.route role=/stakes=/tier=. n = units with a recorded first PASS/FAIL
  * verdict, a positive merge cost and a positive run cost, so n == firstVerdictKnown and pass <= n. Everything else lands in
@@ -3073,15 +3087,7 @@ export function matchedCohorts({ merged = [], agentById = new Map(), since = nul
       getOrSet(runMerges, u.implementerAgentId, () => new Set()).add(u.sha);
     }
   }
-  // Registry model id: effort suffix (-high / [medium]) stripped, pool-prefixed where the provider's pool qualifies ids (grok-sub/grok-4.5).
-  const modelId = (provider, m) => {
-    if (!m) return "";
-    const raw = String(m).replace(/\[[^\]]*\]$/, "");
-    const reg = registryRow(raw); // a registered id for this provider (agy claude-sonnet-5-5-medium) is exported exactly; only unregistered effort suffixes strip
-    const base = reg && String(reg.id).toLowerCase() === raw.toLowerCase() && (!reg.provider || reg.provider === provider) ? raw : baseModel(raw);
-    const prefix = ROUTE_POOLS[poolOfRun(provider, base)]?.modelPrefix ?? "";
-    return prefix && !base.toLowerCase().startsWith(prefix) ? `${prefix}${base}` : base;
-  };
+  const modelId = exportModelId;
   const cells = new Map();
   const skip = (reason) => { byReason[reason] += 1; out.excluded.total += 1; };
   for (const e of inWindow) {
@@ -3095,7 +3101,7 @@ export function matchedCohorts({ merged = [], agentById = new Map(), since = nul
     if ((runMerges.get(a.agentId)?.size ?? 0) > 1) { skip("shared"); continue; }
     const model = modelId(a.provider, a.model);
     const unitName = typeof u.unit === "string" ? u.unit.toLowerCase() : "";
-    const joined = a.provider && u.implementerProvider === a.provider && model && modelId(u.implementerProvider, u.implementerModel) === model && unitName && unitNameOfCwd(a.cwd) === unitName;
+    const joined = a.provider && u.implementerProvider === a.provider && model && modelId(u.implementerProvider, u.implementerModelId ?? u.implementerModel) === model && unitName && unitNameOfCwd(a.cwd) === unitName;
     if (!joined) { skip("missing-route-role"); continue; } // join mismatch: no verified run for this unit
     if (!a.stakesLogged || !a.routeTier) { skip("unknown-stakes"); continue; }
     if (!(Number.isFinite(u.costUsd) && r6(u.costUsd) > 0 && Number.isFinite(a.costUsd) && a.costUsd > 0)) { skip("unpriced"); continue; }
@@ -5072,6 +5078,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       implementerProfile: implementer ? implementer.profile : null,
       implementerProvider: implementer ? implementer.provider : null,
       implementerModel: implementer?.model ? baseModel(implementer.model) : null,
+      implementerModelId: implementer?.model ? exportModelId(implementer.provider, implementer.model) : null, // idea-2759 r3: registry-exact id for the cohort join; implementerModel unchanged for other consumers
       implementerFamily: implementer ? (implementer.family ?? null) : null,
       implementerArm: implementer ? (implementer.arm ?? null) : null,
       implementerArmReason: implementer ? (implementer.armReason ?? null) : null,
