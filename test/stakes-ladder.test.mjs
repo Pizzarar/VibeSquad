@@ -68,6 +68,25 @@ test("Codex legacy Tier A Review selects Sol at both stakes", () => {
   }
 });
 
+test("legacy Tier A Review rejects Astra in another provider's custom ladder", () => {
+  for (const stakes of ["tierA-security", "tierA-invariant"]) {
+    const override = { model: "gpt-6.3-astra", effort: "max" };
+    const ladder = { claude: { [stakes]: override } };
+    const review = resolveStakesRoute("claude", claudeProfile, stakes, false, { ladder, review: true });
+    assert.deepEqual([review.model, review.effort], ["claude-opus-5-5", "high"]);
+
+    const implement = resolveStakesRoute("claude", claudeProfile, stakes, false, { ladder });
+    assert.deepEqual([implement.model, implement.effort], [override.model, override.effort]);
+  }
+});
+
+test("legacy Tier A Review keeps a profile when its provider has no legacy rung", () => {
+  const route = resolveStakesRoute("agy-claude", claudeProfile, "tierA-invariant", false, {
+    ladder: DEFAULT_STAKES_LADDER, review: true,
+  });
+  assert.deepEqual([route.apply, route.model, route.effort], [false, claudeProfile.model, claudeProfile.thinkingOptionId]);
+});
+
 test("override file merges rungs; bad file falls back to defaults", () => {
   const dir = mkdtempSync(join(tmpdir(), "vs-stakes-"));
   try {
