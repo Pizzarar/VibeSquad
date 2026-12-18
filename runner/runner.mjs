@@ -18,6 +18,7 @@ export { maskCommandSecrets };
 import { applyGitShim, isWorkerAgent } from './git-guard.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
+import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { customProviders, PROVIDERS, providerOfRouteName } from '../server/provider-registry.mjs';
@@ -533,8 +534,6 @@ export function archiveKillFromEnv(env = process.env) {
   const n = Number(env.VS_RUNNER_ARCHIVE_KILL_MS);
   return Number.isInteger(n) && n >= 0 ? n : DEFAULT_ARCHIVE_KILL_MS;
 }
-// A running turn that has produced no log events for this long is flagged `quiet` and stops counting toward its family
-// turn cap (its process keeps running; its next event counts it again). 0 flags immediately (dev/test only).
 const REVIEW_TIMEOUT_MS = 60 * 60 * 1000;
 
 // idea-2771: Review is a spawn profile on a worker. Require affirmative
@@ -546,10 +545,12 @@ function reviewWorker(meta) {
   const profiles = [meta.profile, labels.profile].map((p) => String(p ?? '').trim()).filter(Boolean);
   const route = /(?:^|\s)role=(\S+)/i.exec(String(labels['vs.route'] ?? ''))?.[1]?.toLowerCase();
   if (route && route !== 'review') return false;
-  if (profiles.length) return profiles.every((p) => /^review(?:er)?(?:\s*[-·]\s*.+)?$/i.test(p));
+  if (profiles.length) return profiles.every((p) => p.toLowerCase() === 'review' || legacyProfileRole(p)?.role === 'review');
   return route === 'review' || roles.includes('review');
 }
 
+// A running turn that has produced no log events for this long is flagged `quiet` and stops counting toward its family
+// turn cap (its process keeps running; its next event counts it again). 0 flags immediately (dev/test only).
 export const DEFAULT_QUIET_MS = 600000;
 export function quietFromEnv(env = process.env) {
   const n = Number(env.VS_RUNNER_QUIET_MS);
@@ -1305,7 +1306,7 @@ export class Runner {
     const now = Date.now();
     for (const [id, e] of this.live.entries()) {
       if (e.inflight > 0 && e.status === 'running' && now - e.lastEvent > REVIEW_TIMEOUT_MS && now > (e.reviewCheckAt ?? 0)) {
-        e.reviewCheckAt = now + 30000;
+        e.reviewCheckAt = now + 30_000;
         try { this._timeoutReview(id, now, e); } catch (err) { console.error('running review timeout failed', id, err); }
       }
       if (e.inflight > 0 && !e.quiet && now - e.lastEvent >= this.quietMs) {
@@ -1314,14 +1315,12 @@ export class Runner {
         changed = true;
       }
     }
-    // Check before pumping: freeing a quiet turn's slot can admit a stale create.
-    if (this._expireReviewQueue(now) || changed) this._pump();
+    if (changed || this.queue.some((job) => now > job.reviewCheckAt && !this.live.get(job.id)?.inflight)) this._pump();
   }
 
   // Synchronous from the last log read through the action. Only the runner owns
   // both the queue and the child. A VS server restart changes neither.
-  _timeoutReview(id, now, entry = null) {
-    const f = this._fold(id);
+  _timeoutReview(id, now, entry = null, f = this._fold(id)) {
     if (!f || f.archived || f.exit || !reviewWorker(f.meta) || f.lastStatus?.reviewTimedOut) return false;
     const ageMs = now - f.lastActivityTs;
     if (!Number.isFinite(ageMs) || ageMs <= REVIEW_TIMEOUT_MS) return false;
@@ -1329,9 +1328,9 @@ export class Runner {
     const message = `Review timed out after ${Math.floor(ageMs / 60000)} min without progress (${reason})`;
     if (entry) {
       // Interrupt just the open turn. Archive arms a hard kill, unsafe here.
-      if (f.status !== 'running' || entry.limit || entry.cancelled || entry.archiveWhenIdle) return false;
+      if (f.status !== 'running' || entry.limit === 'confirmed-quota-exhausted' || entry.cancelled || entry.archiveWhenIdle) return false;
       this.store.append(id, 'error', { message, code: 'REVIEW_TIMEOUT' });
-      this.cancel(id);
+      try { this.cancel(id); } catch (err) { console.error('review interrupt failed', id, err); }
     } else {
       if (f.lastState !== 'queued' || this.live.get(id)?.inflight) return false;
       // All queued inputs are stale (a new input advances lastActivityTs).
@@ -1347,15 +1346,17 @@ export class Runner {
   }
 
   _expireReviewQueue(now) {
-    let changed = false;
     for (const job of this.queue) {
       if (now <= job.reviewCheckAt || this.live.get(job.id)?.inflight) continue;
-      job.reviewCheckAt = now + 30000;
+      job.reviewCheckAt = now + 30_000;
       try {
-        if (this._timeoutReview(job.id, now)) changed = true;
+        const f = this._fold(job.id);
+        // A late input can move the deadline even on a coalesced job.
+        const deadline = f?.lastActivityTs + REVIEW_TIMEOUT_MS;
+        if (now <= deadline) job.reviewCheckAt = deadline;
+        else this._timeoutReview(job.id, now, null, f);
       } catch (err) { console.error('queued review timeout failed', job.id, err); }
     }
-    return changed;
   }
 
   // Releases up to `n` of an entry's over-cap turns (digest reserve first, then owner) from its family's over-cap budgets.
@@ -1455,6 +1456,9 @@ export class Runner {
     if (this._pumping) return;
     this._pumping = true;
     try {
+      // A slot may open between quiet sweeps. Expire waits before admitting any
+      // job or announcing a new position (which itself advances the timeline).
+      this._expireReviewQueue(Date.now());
       // family -> highest rank that did not fit. An owner that did not fit (its over-cap budget is spent) still lets a
       // digest try its own reserve; a digest or plain job that did not fit blocks every later non-owner job of its family.
       const blocked = new Map();

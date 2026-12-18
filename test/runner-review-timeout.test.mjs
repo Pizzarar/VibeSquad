@@ -149,3 +149,52 @@ test('recoverQueued expires an old wait but preserves a fresh queued input', (t)
   assert.equal(next.status(fresh).status, 'running');
   assert.deepEqual(log().map((m) => m.refs), [[old]]);
 });
+
+test('a slot freed between quiet sweeps cannot start an expired review', (t) => {
+  const { runner, children, spawn, advance, log } = setup(t, 1);
+  const blocker = spawn({ ...review, profile: 'Implement' });
+  const id = spawn();
+  advance(HOUR + 1);
+  children.get(blocker).emit('status', { status: 'idle' });
+  assert.equal(children.has(id), false);
+  assert.equal(runner.status(id).status, 'exited');
+  assert.deepEqual(log().map((m) => m.refs), [[id]]);
+});
+
+test('re-announcing the same queue position on boot does not restart the clock', (t) => {
+  const { runner, children, spawn, advance, log, boot } = setup(t, 1);
+  spawn();
+  const id = spawn();
+  advance(HOUR / 2);
+  runner.shutdown();
+  const next = boot();
+  const blocker = next.create({ provider: 'claude', cwd: tmpdir(), meta: review, prompt: 'other' });
+  assert.deepEqual(next.recoverQueued(), [id]);
+  advance(HOUR / 2 + 1);
+  next._sweepQuiet();
+  assert.equal(children.has(id), false);
+  assert.equal(children.get(blocker).cancels, 0);
+  assert.equal(next.status(id).status, 'exited');
+  assert.deepEqual(log().map((m) => m.refs), [[id]]);
+});
+
+test('a timed-out queued follow-up returns to parked with no owed input on reboot', (t) => {
+  const { runner, children, spawn, advance, log, boot } = setup(t, 1);
+  const id = spawn();
+  children.get(id).emit('session', { sessionId: 'review-session' });
+  children.get(id).emit('status', { status: 'idle' });
+  runner.park(id);
+  spawn({ ...review, profile: 'Implement' });
+  runner.send(id, 'follow-up');
+  runner.send(id, '/compact');
+  assert.equal(runner.status(id).status, 'queued');
+  advance(HOUR + 1);
+  runner._sweepQuiet();
+  assert.equal(runner.status(id).status, 'parked');
+  assert.equal(runner.status(id).resumable, true);
+  runner.shutdown();
+  const next = boot();
+  assert.deepEqual(next.recoverQueued(), []);
+  assert.equal(next._owedOwn(id), null);
+  assert.deepEqual(log().map((m) => m.refs), [[id]]);
+});
