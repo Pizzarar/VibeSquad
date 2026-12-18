@@ -350,7 +350,7 @@ export function parseArgs(argv) {
     "title",
     "note",
     "since",
-    "source", "requestId",
+    "source", "requestId", "cardType", "payload",
     "revision",
     "stall",
     "owner",
@@ -659,9 +659,9 @@ Usage:
   vs log needs-you "<ask>" --kind action --verb <verb> [--args '<json-object>']  (typed owner action)
   vs log decision "<why>" --closes <decision-id|last>   close a Decision Desk card that is no longer needed (last = your own newest open needs-you); the server honours it only from the card's asker or its lane's live lead or Buddy
   vs handoff [--out <path>] [--judgment-file <path> | --judgment -]  (writes the packet only — does NOT start a successor; run \`vs lead handoff\` to transfer the lane; Judgment max 40 lines; never hand-edit the packet)
-  vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
+  vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>] [--card-type bug|pref|owner-confirm --payload <json>]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
     Adds untriaged cards eligible for idle kicks (JSON status "parked", no parkedAt).
-  vs inbox list [--lane <lane>|bug] [--status <status>] [--request-id <id>] [--json]
+  vs inbox list [--lane <lane>|bug] [--status <status>] [--request-id <id>] [--card-type <type>|untyped] [--json]
     JSON includes held. The held flag is true for status "parked" with a parkedAt stamp.
   vs inbox reply <idea-N> "<text>"   answer an alpha tester on their card (the only agent text a tester sees; leads/Buddies of the card's Squad)
   vs inbox triage --accept <cardId> [--owner-go "<ref>"] | --reject <cardId>
@@ -1232,6 +1232,8 @@ async function commandInbox(flags) {
       source: flags.source ? String(flags.source) : flags.fromBrainstorm ? "brainstorm-dump" : "cli",
       splitDump: Boolean(flags.splitDump),
       requestId: flags.requestId ? String(flags.requestId) : undefined,
+      cardType: flags.cardType ? String(flags.cardType) : undefined,
+      payload: flags.payload ? JSON.parse(String(flags.payload)) : undefined,
       baseHome,
     });
     process.stdout.write(`${res.replayed ? "replayed" : "added"} ${res.added.length} untriaged ideas → Inbox (request ${res.requestId})\n`);
@@ -1251,6 +1253,7 @@ async function commandInbox(flags) {
       ...resolveInboxScope(flags),
       status: listStatus,
       requestId: listRequestId,
+      cardType: flags.cardType ? String(flags.cardType) : "",
       baseHome,
     });
     if (flags.json) {

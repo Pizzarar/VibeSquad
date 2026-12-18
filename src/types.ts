@@ -42,6 +42,9 @@ export interface InboxCard {
   handedOffAt?: string | null;
   summaryNote?: string | null;
   source?: string;        // "ui" | "brainstorm-dump" | "cli"
+  /** B8: optional typed card; absent = plain idea card. */
+  cardType?: "bug" | "pref" | "owner-confirm";
+  payload?: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;
 }

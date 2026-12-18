@@ -1462,6 +1462,7 @@ const STRUCTURAL_REVIEW_REASONS = new Map([
   ["model-unavailable", "review model unavailable"],
   ["region-blocked", "review model unavailable in this region"],
   ["modality", "review model does not support the requested modality"],
+  ["quota-unknown", "review quota usage unknown"],
 ]);
 
 // Spill also sees pools outside the configured chain (hosted routes and legacy

@@ -205,18 +205,24 @@ test("Go privacy flags force off status regardless of model name", () => {
   assert.ok(blocked.every(({ status }) => status === "off"));
 });
 
-test("Grok Build activation requires verified zero data retention", () => {
+test("the owner privacy decision applies only to the active Grok Build 4.7 Review row", () => {
   const options = { ladder: {}, chains: {}, tiers: {}, modelIdsSource: "", disabledProviders: [] };
-  const trial = registryRow("grok-sub/grok-4.7");
-  const active = { ...trial, status: "active", privacyUnverified: false, zdr: true, bestRoles: trial.trialRoles };
+  const active = registryRow("grok-sub/grok-4.7");
   const validate = row => validateModelRegistry({ ...options, rows: [row] });
+  const { privacyDecision, ...withoutDecision } = active;
 
-  assert.deepEqual(validate(trial), []);
+  assert.match(privacyDecision, /idea-2815/);
+  assert.deepEqual([active.status, active.privacyUnverified, active.zdr], ["active", true, false]);
   assert.deepEqual(validate(active), []);
-  assert.deepEqual(validate({ ...active, zdr: false }), [
-    "grok/grok-sub/grok-4.7: training or non-ZDR rows must be off",
-  ]);
-  assert.deepEqual(validate({ ...active, privacyUnverified: true }), [
-    "grok/grok-sub/grok-4.7: privacyUnverified rows cannot be active",
-  ]);
+  assert.deepEqual(validate({ ...withoutDecision, privacyUnverified: false, zdr: true }), []);
+  assert.match(validate({ ...withoutDecision, zdr: true }).join(), /privacyUnverified rows cannot be active/);
+  for (const row of [withoutDecision, { ...active, privacyDecision: " " }, { ...active, training: true },
+    { ...active, bestRoles: [{ role: "pre-check", stakes: "cheap", thinking: null }] },
+    { ...registryRow("grok-sub/grok-4.6"), status: "active", privacyDecision },
+    { ...registryRow("xai/grok-4.7"), status: "active", priceRef: "plan", privacyDecision },
+    { ...registryRow("gpt-6.2-sol"), priceRef: "plan", zdr: false },
+    { ...registryRow("gpt-6.2-sol"), priceRef: "plan", zdr: false, privacyDecision },
+  ]) {
+    assert.match(validate(row).join(), /training or non-ZDR rows must be off/, row.id);
+  }
 });

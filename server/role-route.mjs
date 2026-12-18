@@ -410,6 +410,7 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     // qwen-llama-pool-caps: a pin of the pool's runner with a Qwen / Llama id ("opencode" + "qwen/...") is that pool's
     // spawn: its own cap key (opencode-qwen / opencode-llama), so a pool cap stops the pin and a DeepSeek cap does not.
     if (exProvider && exModel) provider = poolOfRun(provider, exModel) || provider;
+    if (opts.automaticPin && quota?.[provider]?.status === "unknown" && quota[provider].overQuota) capped.add(provider);
     disabledOverride = disabled.has(provider) && (routingModes.legacyDisabled || routingMode(provider, "", routingModes) !== "off");
     if (disabledOverride) {
       if (!order.length) reasons.push("provider-disabled");

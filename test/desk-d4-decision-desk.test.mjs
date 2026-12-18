@@ -65,6 +65,8 @@ stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); exp
 writeFileSync(join(dir, "decisionFilter.mjs"), transformSync("decisionFilter.ts", readFileSync(join(ROOT, "src", "decisionFilter.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
 
 writeFileSync(join(dir, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(join(ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code.replace("./contextChipLogic.ts", "./contextChipLogic.mjs"));
+writeFileSync(join(dir, "CardPayloadLine.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("CardPayloadLine.tsx", readFileSync(join(ROOT, "src", "CardPayloadLine.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
+writeFileSync(join(dir, "inboxCardType.mjs"), transformSync("inboxCardType.ts", readFileSync(join(ROOT, "src", "inboxCardType.ts"), "utf8"), { lang: "ts" }).code);
 const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
 const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc, { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
@@ -139,8 +141,11 @@ const adeSrc = readFileSync(join(ROOT, "src", "BoringAde.tsx"), "utf8");
 const stationSource = readFileSync(resolve(import.meta.dirname, "..", "src", "BoringStationBar.tsx"), "utf8");
 writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.stringify(reactUrl)};\n`
   + transformSync("BoringStationBar.tsx", stationSource, { lang: "tsx", jsx: { runtime: "classic" } })
-    .code.replace(/from "react"/, 'from "./react-hooks.mjs"'));
+    .code.replace(/from "react"/, 'from "./react-hooks.mjs"').replace('from "./shellV2Logic"', 'from "./shellV2Logic.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
+stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
+stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
+stub("shellV2Logic.mjs", `export const spendSummary = () => null; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ContextChip.mjs", "export function ContextChip() { return null; }");
 stub("ThinkingSpacePill.mjs", "export function ThinkingSpacePill() { return null; }");
 stub("ApplyToPromiseSheet.mjs", "export function applyFromConversation() {}");

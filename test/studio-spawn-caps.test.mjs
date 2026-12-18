@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { createWork } from "../server/studio-scheduler.mjs";
 import { allocateSlots, checkStudioSpawnGate, recordWorkSpend, setStudioCaps } from "../server/studio-allocator.mjs";
 import { assertStudioSpawn, roleSpawnConfig, roleSpawnProfile, ROUTE_OVERRIDE_LABEL } from "../server/spawn-route.mjs";
-import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
+import { GROK_SUB_POOL, OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { routingFixture } from "./fixtures/inspect-spawn.mjs";
 
@@ -98,7 +98,7 @@ test("unresolved writers exclude their possible families while independent revie
 test("waiting reviews never build a spawn config, and Tier A stays independent when all other families cap", () => {
   const opts = { ...request(home()), writerFamilies: ["claude"], override: { provider: "claude" } };
   const line = { models: ["sonnet", "haiku"], records: [["sonnet", "haiku"]], modelsKnown: true };
-  const caps = ["antigravity-cli", OPENCODE_GO_POOL, "codex"];
+  const caps = ["antigravity-cli", OPENCODE_GO_POOL, "codex", GROK_SUB_POOL];
   assert.throws(() => roleSpawnConfig("Review", opts), refused("REVIEW_WAITS_WRITER_FAMILY"));
   const blocked = { ...opts, stakes: "tierA-invariant", override: pin, claudeCross: line, caps };
   const result = roleSpawnProfile("Review", blocked);

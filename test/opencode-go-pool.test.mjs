@@ -10,7 +10,7 @@ import { BALANCE_ERROR_RE, RunnerBackend, capFamilyOf, capProviderOnUpstreamExit
 import { isProfileDisabled, isProviderOverQuota, normalizeProviderFamily, readCappedProviders, setProviderCapped, spawnFamily } from "../server/provider-failover.mjs";
 import { RETIRED_MODEL_IDS } from "../server/model-ids.mjs";
 import {
-  automaticRung, rungModels, DEFAULT_TIER_LADDER, familyOfProviderModel, HOSTED_POOLS, lineageOfModel,
+  automaticRung, rungModels, DEFAULT_TIER_LADDER, familyOfProviderModel, GROK_SUB_POOL, HOSTED_POOLS, lineageOfModel,
   modelRowOf, OPENCODE_GO_POOL, OPENCODE_GO_PREFIX, poolOfRun, ROLE_PROVIDER_CHAINS, TIERS,
 } from "../server/provider-registry.mjs";
 import { REVIEW_CHAIN, reviewRuleFor } from "../server/review-rule.mjs";
@@ -40,7 +40,7 @@ test("Go mid uses capability scores for Implement and Pre-check, then independen
     const hit = roleSpawnProfile(role, { caps, tier: "mid" });
     assert.deepEqual([hit.route.provider, hit.profile.model, hit.route.spill.model], [GO, expected, expected]);
   }
-  assert.equal(REVIEW_CHAIN.filter(pool => DEFAULT_TIER_LADDER[pool]).at(-2), GO);
+  assert.deepEqual(REVIEW_CHAIN.filter(pool => [GO, "codex", GROK_SUB_POOL].includes(pool)), [GO, "codex", GROK_SUB_POOL]);
   for (const [writer, expected] of [[kimi, mini], [mini, kimi], [glm, kimi], [glmFlash, kimi]]) {
     const hit = roleSpawnProfile("review", { caps, writerFamilies: [writer] });
     assert.equal(hit.reviewWaits, undefined);

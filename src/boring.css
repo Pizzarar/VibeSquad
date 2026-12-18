@@ -3013,6 +3013,30 @@ html[data-vibe="boring"] .boring-decision-desk > .boring-needs-you .boring-needs
   scrollbar-gutter: auto;
 }
 
+html[data-vibe="boring"] .boring-decision-type-badge { font-size: 11px; text-transform: uppercase; color: var(--text-2); }
+html[data-vibe="boring"] .boring-decision-payload { font-size: 13px; line-height: 18px; color: var(--text-2); }
+
+html[data-vibe="boring"] .boring-decision-payload:not(.card-payload-more) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-vibe="boring"] .boring-decision-payload.card-payload-more > summary {
+  list-style-position: outside;
+  margin-inline-start: 1em;
+  overflow: visible;
+}
+
+html[data-vibe="boring"] .boring-decision-payload .card-payload-summary {
+  display: flex;
+  gap: 4px;
+  white-space: nowrap;
+}
+
+html[data-vibe="boring"] .boring-decision-payload .card-payload-preview {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+html[data-vibe="boring"] .boring-decision-payload .card-payload-toggle { flex-shrink: 0; }
+
 /* ProposalApplyCard (@desk A2 idea-2694) */
 html[data-vibe="boring"] .proposal-apply-card { display: grid; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; }
 html[data-vibe="boring"] .proposal-apply-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; min-width: 0; }

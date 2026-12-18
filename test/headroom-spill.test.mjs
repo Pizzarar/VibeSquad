@@ -41,7 +41,8 @@ const candidate = (pool, usedPct, hard = 95, model = pool) =>
 const choose = (rows, opts) => rankSpill([failure("source"), ...rows], opts).chosen;
 
 test("healthy route matrix keeps each role's complete chain, first model, effort and tier", () => {
-  const live = poolIds().map((id, index) => sample(id, 50 - index));
+  const checkedAt = Date.now();
+  const live = poolIds().map((id, index) => ({ ...sample(id, 50 - index), checkedAt }));
   for (const key of Object.keys(ROLE_TABLE)) {
     for (const stakes of ["mechanical", "normal", "tierA-security", "tierA-invariant"]) {
       const baseline = resolveRoute({ role: key, stakes });

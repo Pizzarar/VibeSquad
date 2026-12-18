@@ -103,7 +103,7 @@ test("profiles GET includes eligible providers and respects providers.disabled w
       assert.equal(status, 200);
       const eligible = Object.keys(PROVIDERS).filter(id => PROVIDERS[id].models.some(m => ["active", "trial"].includes(m.status)));
       assert.deepEqual(json.providers.map(p => p.id), eligible);
-      assert.equal(json.providers.find(p => p.id === "grok")?.status, "trial");
+      assert.equal(json.providers.find(p => p.id === "grok")?.status, "active");
       const { choices, selected } = coordinatorChoices(json, "brainstorm");
       const coordinators = eligible.filter(id => !PROVIDERS[id].readOnlyWorker);
       const chain = ROLE_PROVIDER_CHAINS.brainstorm;

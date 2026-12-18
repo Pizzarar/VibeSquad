@@ -157,9 +157,9 @@ export function quotaSnapshot(usageList, extra = [], opts = {}) {
   for (const pool of poolIds(extra)) {
     const q = poolQuota(pool, usageList, options);
     quota[pool] = q;
-    // An extra runner or pool supplied for a pin is not an automatic rung.
-    // Keep unknown usage in quota for the walk, out of a trial's hard caps.
-    if (q.status === "unknown" && !DEFAULT_TIER_LADDER[pool]) continue;
+    // Unknown usage can block the automatic walk, but cannot establish a hard
+    // cap for the same-family Review gate.
+    if (q.status === "unknown") continue;
     if (q.overQuota) caps.push(pool);
     else if (!disabled.has(pool) && automatic.has(pool) && !isInterruptibleWork(opts)) {
       if (q.softOverQuota) softCaps[pool] = q.softReason;

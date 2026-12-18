@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { clearCustomProviders, modelRows, OPENCODE_GO_POOL, registerCustomProvider, rungModels } from "../server/provider-registry.mjs";
+import { clearCustomProviders, GROK_SUB_POOL, modelRows, OPENCODE_GO_POOL, registerCustomProvider, rungModels } from "../server/provider-registry.mjs";
 import { DEFAULT_TIER_LADDER, loadTierLadder } from "../server/stakes-ladder.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
 import { ROLE_TABLE } from "../server/role-route.mjs";
@@ -90,7 +90,8 @@ test("getRolesState carries capped families from the disk caps file; unreadable 
   try {
     const capsPath = join(dir, "capped.json");
     process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = capsPath;
-    const opts = { profilesPath: join(dir, "nope.json"), ladderPath: join(dir, "nol.json") };
+    const opts = { profilesPath: join(dir, "nope.json"), ladderPath: join(dir, "nol.json"),
+      usage: [{ id: GROK_SUB_POOL, usedPct: 10, checkedAt: Date.now() }] };
     assert.deepEqual(getRolesState(opts).capped, []);
     writeFileSync(capsPath, JSON.stringify({ claude: { reason: "capped" } }));
     assert.deepEqual(getRolesState(opts).capped, ["claude"]);

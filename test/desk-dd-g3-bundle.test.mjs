@@ -61,6 +61,8 @@ writeFileSync(
   transformSync("decisionFilter.ts", readFileSync(path.join(REPO_ROOT, "src", "decisionFilter.ts"), "utf8"), { lang: "ts" }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`),
 );
 writeFileSync(path.join(COMP_DIR, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(path.join(REPO_ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code.replace("./contextChipLogic.ts", "./contextChipLogic.mjs"));
+writeFileSync(path.join(COMP_DIR, "CardPayloadLine.mjs"), `import React from ${JSON.stringify(reactUrl)};\n` + transformSync("CardPayloadLine.tsx", readFileSync(path.join(REPO_ROOT, "src", "CardPayloadLine.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`));
+writeFileSync(path.join(COMP_DIR, "inboxCardType.mjs"), transformSync("inboxCardType.ts", readFileSync(path.join(REPO_ROOT, "src", "inboxCardType.ts"), "utf8"), { lang: "ts" }).code);
 const ddCode = transformSync("BoringDecisionDesk.tsx", readFileSync(path.join(REPO_ROOT, "src", "BoringDecisionDesk.tsx"), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from ${JSON.stringify(reactUrl)}`)
