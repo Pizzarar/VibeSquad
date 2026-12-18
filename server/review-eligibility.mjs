@@ -1,11 +1,11 @@
-// Independent automatic Review routes only. Cross-line/self review is a
-// recovery path for work already written, never capacity for a new writer.
+// Only an active owner waiver can count a same-family Review route as
+// capacity for a new writer. Never count ordinary cross-line/self recovery.
 import { canonicalFamily, familyOfProviderModel, HOSTED_POOLS, REVIEW_FAMILY_IDS, reviewModelRequiresTierA } from "./provider-registry.mjs";
 import { roleRungs } from "./headroom-spill.mjs";
 import { loadRoles } from "./profiles-v2.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { poolQuota, readCappedProviders, readRoutingModes } from "./provider-failover.mjs";
-import { REVIEWABLE_ROLES, reviewRuleFor } from "./review-rule.mjs";
+import { REVIEWABLE_ROLES, reviewRuleFor, selfReviewCapable } from "./review-rule.mjs";
 import { loadTierLadder, normalizeStakes, routeProviderFamily, stakesTier, STAKES_VALUES } from "./stakes-ladder.mjs";
 import { ROLE_TABLE } from "./role-route.mjs";
 
@@ -52,7 +52,15 @@ function independent(family, stakes, state) {
 }
 
 export function eligibleReviewersForWriter(writerFamily, opts = {}) {
-  return independent(canonicalFamily(writerFamily), normalizeStakes(opts.stakes), snapshot(opts));
+  const family = canonicalFamily(writerFamily);
+  const stakes = normalizeStakes(opts.stakes);
+  const state = snapshot(opts);
+  const result = independent(family, stakes, state);
+  if (opts.allowSameFamily === true && result.reason === "no-independent-reviewer" && selfReviewCapable(family)) {
+    const eligible = candidates("review", stakes, state).filter(c => c.family === family);
+    if (eligible.length) return { eligible, reason: "", waived: true };
+  }
+  return result;
 }
 
 /** Writer families with independent Review capacity, including families selected by a model pin. */
