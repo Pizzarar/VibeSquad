@@ -10,7 +10,7 @@ import {
   capAliasRoute,
   providerModelRows,
 } from "../server/providers-catalog.mjs";
-import { OPENCODE_GO_POOL, modelRows, validateModelRegistry, providerOfAlias, resolveRegisteredModel } from "../server/provider-registry.mjs";
+import { OPENCODE_GO_POOL, modelRows, registryRow, validateModelRegistry, providerOfAlias, resolveRegisteredModel } from "../server/provider-registry.mjs";
 import { priceFor } from "../runner/adapters/pricing.mjs";
 import { REVIEW_FAMILIES, parseWriterFamilies, reviewFamilyOf, routeFamiliesOf, writerFamiliesFromAgents } from "../server/review-writer.mjs";
 import { capKin, normalizeProviderFamily, pickRoleProfile } from "../server/provider-failover.mjs";
@@ -203,4 +203,20 @@ test("Go privacy flags force off status regardless of model name", () => {
     "opencode-go/muse-spark-1.2-contributor", "opencode-go/muse-spark-1.3-contributor",
   ]);
   assert.ok(blocked.every(({ status }) => status === "off"));
+});
+
+test("Grok Build activation requires verified zero data retention", () => {
+  const options = { ladder: {}, chains: {}, tiers: {}, modelIdsSource: "", disabledProviders: [] };
+  const trial = registryRow("grok-sub/grok-4.7");
+  const active = { ...trial, status: "active", privacyUnverified: false, zdr: true, bestRoles: trial.trialRoles };
+  const validate = row => validateModelRegistry({ ...options, rows: [row] });
+
+  assert.deepEqual(validate(trial), []);
+  assert.deepEqual(validate(active), []);
+  assert.deepEqual(validate({ ...active, zdr: false }), [
+    "grok/grok-sub/grok-4.7: training or non-ZDR rows must be off",
+  ]);
+  assert.deepEqual(validate({ ...active, privacyUnverified: true }), [
+    "grok/grok-sub/grok-4.7: privacyUnverified rows cannot be active",
+  ]);
 });
