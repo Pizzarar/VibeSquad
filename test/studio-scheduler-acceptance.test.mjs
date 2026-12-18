@@ -197,6 +197,53 @@ test("keepDir refuses symlink aliases of the registry dir or its parent, includi
   }
 });
 
+test("keepDir guard resolves symlink chains with \"..\" in a link target the way the OS does", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "studio-scenario-chain-"));
+  try {
+    const physical = join(parent, "physical");
+    const regDir = join(physical, "Registry");
+    await mkdir(join(physical, "x"), { recursive: true });
+    await mkdir(regDir);
+    await symlink(join(physical, "x"), join(parent, "sub"));
+    // Lexically "sub/../Registry" is <parent>/Registry; the kernel follows sub first and lands in physical/Registry.
+    await symlink("sub/../Registry", join(parent, "chain"));
+    const env = [{ VIBESQUAD_TEAMS_FILE: join(regDir, "custom.json") }];
+    assert.equal(resolveFsAlias(join(parent, "chain")), resolveFsAlias(regDir));
+    assert.equal(resolveFsAlias(`${parent}/sub/../Registry/new.json`), join(resolveFsAlias(regDir), "new.json"));
+    for (const keepDir of [join(parent, "chain"), `${parent}/sub/../Registry`, `${parent}/sub/..`]) {
+      assert.throws(() => assertKeepDirSafe(keepDir, env), /must not contain or equal/, keepDir);
+    }
+    // The configured registry reached through the chain refuses its real location as a keep dir.
+    assert.throws(() => assertKeepDirSafe(regDir, [{ VIBESQUAD_TEAMS_FILE: `${parent}/sub/../Registry/custom.json` }]),
+      /must not contain or equal/);
+    assert.throws(() => assertKeepDirSafe(regDir, [{ VIBESQUAD_TEAMS_FILE: join(parent, "chain", "custom.json") }]),
+      /must not contain or equal/);
+    // ".." below a segment that does not exist yet is refused outright.
+    assert.throws(() => resolveFsAlias(join(parent, "missing") + "/../x"), /non-existing/);
+    assert.throws(() => assertKeepDirSafe(`${parent}/missing/../other`, env), /must not contain or equal/);
+    // A dangling link whose target walks ".." through another symlink resolves the same way.
+    await symlink("sub/../Registry/not-yet", join(parent, "dangle"));
+    assert.equal(resolveFsAlias(join(parent, "dangle", "f.json")), join(resolveFsAlias(regDir), "not-yet", "f.json"));
+    // Unrelated dir next to the chain stays allowed.
+    await mkdir(join(parent, "ok"));
+    assertKeepDirSafe(join(parent, "ok"), env);
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("keepDir containment treats a \"..archive\" child as inside, not as a parent escape", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "studio-scenario-dotdot-"));
+  try {
+    const env = [{ VIBESQUAD_TEAMS_FILE: join(parent, "..archive", "custom.json") }];
+    assert.throws(() => assertKeepDirSafe(parent, env), /must not contain or equal/);
+    assert.throws(() => assertKeepDirSafe(join(parent, "..archive"), env), /must not contain or equal/);
+    assertKeepDirSafe(join(parent, "..archive-sibling"), env);
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
 test("soak CLI refuses a symlinked --keep-dir aliasing the registry dir with a custom filename, before writing", async () => {
   const parent = await mkdtemp(join(tmpdir(), "studio-soak-alias-"));
   try {

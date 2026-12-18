@@ -4,7 +4,7 @@ import { createHash } from "node:crypto";
 import { lstatSync, readlinkSync, realpathSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 const defaultHome = () => resolve(homedir(), ".vibesquad");
 const configuredHome = env => resolve(env.VIBESQUAD_HOME || defaultHome());
@@ -18,38 +18,48 @@ export function realRegistryPaths(env = process.env) {
 
 const containsOrEquals = (dir, target) => {
   const rel = relative(dir, target);
-  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+  return rel === "" || !(rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel));
 };
 
+// Raw segments of a path, never lexically normalized: "a/link/../b" keeps its "..", which only the OS can resolve.
+const rawSegments = p => p.split(sep).filter(s => s !== "" && s !== ".");
+const rawJoin = segs => sep + segs.join(sep);
+
 /**
- * Filesystem identity of a path that may not exist yet: realpath of the nearest existing ancestor plus the
- * remaining segments. Dangling symlinks are followed through their link text, so an alias to a not-yet-created
- * directory still resolves to where a write would land.
+ * Filesystem identity of a path that may not exist yet, resolved by the OS only: realpath (native) of the deepest
+ * existing ancestor plus the remaining non-existing segments. No path.resolve/normalize ever runs across an
+ * unresolved symlink, so "link/../x" lands where the kernel would put it. A ".." in the non-existing tail is
+ * refused (its meaning would depend on directories that do not exist yet). Dangling symlinks are followed through
+ * their link text, so an alias to a not-yet-created directory still resolves to where a write would land.
  */
 export function resolveFsAlias(path, depth = 0) {
-  const abs = resolve(path);
-  if (depth > 40) throw new Error(`too many symlink levels resolving ${abs}`);
-  const rest = [];
-  let cur = abs;
-  for (;;) {
-    let st;
-    try { st = lstatSync(cur); } catch (e) {
+  if (depth > 40) throw new Error(`too many symlink levels resolving ${path}`);
+  const segs = rawSegments(isAbsolute(path) ? path : `${process.cwd()}${sep}${path}`);
+  let real = realpathSync.native(sep);
+  let i = 0;
+  for (; i < segs.length; i++) {
+    const next = `${real === sep ? "" : real}${sep}${segs[i]}`;
+    try {
+      real = realpathSync.native(next);
+      continue;
+    } catch (e) {
       if (e.code !== "ENOENT" && e.code !== "ENOTDIR") throw e;
     }
-    if (st) {
-      let real;
-      try { real = realpathSync(cur); } catch (e) {
-        if (e.code !== "ENOENT" || !st.isSymbolicLink()) throw e;
-        // Dangling link: resolve its target (relative to the link's directory) the same way.
-        real = resolveFsAlias(resolve(resolveFsAlias(dirname(cur), depth + 1), readlinkSync(cur)), depth + 1);
-      }
-      return rest.length ? join(real, ...rest.reverse()) : real;
+    let st;
+    try { st = lstatSync(next); } catch (e) {
+      if (e.code !== "ENOENT" && e.code !== "ENOTDIR") throw e;
     }
-    const parent = dirname(cur);
-    if (parent === cur) return abs;
-    rest.push(basename(cur));
-    cur = parent;
+    if (st?.isSymbolicLink()) {
+      // Dangling link: splice its target in place (relative targets hang off the link's real directory) and redo.
+      const target = readlinkSync(next);
+      const base = isAbsolute(target) ? target : `${real}${sep}${target}`;
+      return resolveFsAlias(rawJoin([...rawSegments(base), ...segs.slice(i + 1)]), depth + 1);
+    }
+    break;
   }
+  const tail = segs.slice(i);
+  if (tail.includes("..")) throw new Error(`refusing ".." below a non-existing path segment: ${path}`);
+  return tail.length ? `${real === sep ? "" : real}${sep}${tail.join(sep)}` : real;
 }
 
 /**
@@ -59,16 +69,22 @@ export function resolveFsAlias(path, depth = 0) {
  */
 export function assertKeepDirSafe(dir, envs = [process.env]) {
   const homeDir = resolve(dir);
-  const homeIds = [...new Set([homeDir, resolveFsAlias(homeDir)])];
+  const refuse = why => new Error(`--keep-dir must not contain or equal a real VibeSquad home or registry path: ${homeDir} (${why})`);
+  const alias = p => { try { return resolveFsAlias(p); } catch (e) { throw refuse(e.message); } };
+  // The raw dir goes to the OS resolver: resolve(dir) would collapse "link/.." lexically.
+  const homeIds = [...new Set([homeDir, alias(dir)])];
   const targets = new Set([defaultHome(), join(defaultHome(), "teams.json")]);
   for (const env of envs) {
     targets.add(configuredHome(env));
     for (const p of realRegistryPaths(env)) { targets.add(p); targets.add(dirname(p)); }
   }
-  for (const t of [...targets]) targets.add(resolveFsAlias(t));
+  // Raw configured values too: resolve() in realRegistryPaths collapses "link/.." lexically, the OS does not.
+  const raw = envs.flatMap(env => [env.VIBESQUAD_HOME, env.VIBESQUAD_HOME && `${env.VIBESQUAD_HOME}${sep}teams.json`,
+    env.VIBESQUAD_TEAMS_FILE, env.VIBESQUAD_TEAMS_FILE && dirname(env.VIBESQUAD_TEAMS_FILE)]).filter(Boolean);
+  for (const t of [...targets, ...raw]) targets.add(alias(t));
   for (const id of homeIds) {
     const clash = [...targets].find(t => containsOrEquals(id, t));
-    if (clash) throw new Error(`--keep-dir must not contain or equal a real VibeSquad home or registry path: ${homeDir} (${clash})`);
+    if (clash) throw refuse(clash);
   }
 }
 
