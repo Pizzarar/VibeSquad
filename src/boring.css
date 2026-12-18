@@ -1089,10 +1089,9 @@ html[data-vibe="boring"] .boring-needs-item.attn-stalled { background: var(--st-
 html[data-vibe="boring"] .boring-needs-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
 html[data-vibe="boring"] .boring-needs-line .boring-needs-open { flex: 1; min-width: 0; }
 html[data-vibe="boring"] .boring-needs-actions { flex: none; }
-/* idea-2777: DOM order is line, reason(+toggle), actions (keyboard reads the reason first); Normal shows the actions right under the line so they stay put while the reason grows. Psycho sidebar keeps the DOM order. */
+/* idea-2777: DOM order is line, reason(+toggle), actions (keyboard reads the reason first); Normal shows the actions right under the line so they stay put while the reason grows. Psycho never matches data-vibe="boring" and keeps the DOM order. */
 html[data-vibe="boring"] .boring-needs-item > .boring-needs-actions { order: -1; }
 html[data-vibe="boring"] .boring-needs-item > .boring-needs-line { order: -2; }
-html[data-vibe="boring"] .sidebar .boring-needs-item > .boring-needs-actions, html[data-vibe="boring"] .sidebar .boring-needs-item > .boring-needs-line { order: 0; }
 html[data-vibe="boring"] .boring-needs-why { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding-left: 14px; }
 html[data-vibe="boring"] .boring-needs-reason { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 html[data-vibe="boring"] .boring-needs-why .boring-needs-where { flex: 0 1 45%; min-width: 0; text-align: right; }
