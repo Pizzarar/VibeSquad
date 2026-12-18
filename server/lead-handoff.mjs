@@ -1,5 +1,6 @@
 import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams, wakeState } from "./studio-scheduler.mjs";
 import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-coord.mjs";
+import { workerBranchState } from "./worker-branch.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -381,9 +382,7 @@ export function findOpenWorkersForLead(agents, oldLead, teamId, laneId) {
 }
 
 function handoffWorkers(agents, oldLead, teamId, laneId, opts) {
-  const now = Date.now();
-  const workers = findOpenWorkersForLead(agents, oldLead, teamId, laneId)
-    .filter(a => isInFlightHandoffWorker(a, now));
+  const workers = findOpenWorkersForLead(agents, oldLead, teamId, laneId).filter(isInFlightHandoffWorker);
   if (!workers.length) return [];
 
   const state = wakeState(opts);
@@ -405,6 +404,45 @@ function handoffWorkers(agents, oldLead, teamId, laneId, opts) {
     const workId = a.labels?.["vs.work-id"];
     return workId ? !blockedWork.has(workId) : !blockedWriters.has(a.id);
   });
+}
+
+const TURN_WINDOW_MS = 24 * 60 * 60 * 1000;
+const timeMs = value => typeof value === "number" ? value : Date.parse(value ?? "");
+
+// The runner counts creation as the initial prompt. Metadata writes (including
+// vs.parent) bump updatedAt and lastActivityAt without proving a turn ran.
+export function hasRecentWorkerTurn(worker, now = Date.now()) {
+  return [worker.lastPromptAt, worker.lastProgressAt, worker.createdAt].some(value => {
+    const ts = timeMs(value);
+    return Number.isFinite(ts) && now - ts <= TURN_WINDOW_MS;
+  });
+}
+
+function workerNoticeFilter(readWorker) {
+  // Single-agent reads can scan an entire turn log. An old updatedAt rules
+  // out a recent turn, and the parent write must not trigger another scan.
+  const turns = new Map();
+  const unavailable = Symbol("worker read failed");
+  return async worker => {
+    if (hasRecentWorkerTurn(worker)) return true;
+    if (worker.lastPromptAt == null && worker.lastProgressAt == null) {
+      const updated = timeMs(worker.updatedAt);
+      // A legacy roster with no clocks cannot establish inactivity.
+      if (worker.createdAt == null && !Number.isFinite(updated)) return true;
+      if (readWorker && !turns.has(worker.id) && (!Number.isFinite(updated) || Date.now() - updated <= TURN_WINDOW_MS)) {
+        try {
+          turns.set(worker.id, await readWorker(worker.id));
+        } catch {
+          // A runner outage must not silence the steer-only notice.
+          turns.set(worker.id, unavailable);
+        }
+      }
+      const detail = turns.get(worker.id);
+      if (detail === unavailable || (detail && hasRecentWorkerTurn(detail))) return true;
+    }
+    const branch = await workerBranchState(worker, { requireCleanUnit: true });
+    return branch === "unmerged" || branch === "unfinished";
+  };
 }
 
 function activeWork(teamId, laneId, baseHome) {
@@ -925,7 +963,10 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const laneUpper = (laneName || laneId).toUpperCase();
     const { newTitle, oldTitle } = leadTitles({ laneId, laneName, nextOrd, oldOrd, oldLead, job, rootDir });
     const workerOpts = { homeDir: getBaseHome(getBase()), rootDir };
-    const openWorkers = handoffWorkers(allAgents, oldLead, teamId, laneId, workerOpts);
+    const candidates = handoffWorkers(allAgents, oldLead, teamId, laneId, workerOpts);
+    const shouldNotifyWorker = workerNoticeFilter(deps.getWorkerTurn ?? deps.getAgent);
+    const notify = await Promise.all(candidates.map(shouldNotifyWorker));
+    const openWorkers = candidates.filter((_, i) => notify[i]);
     timer.mark("fetchAgents");
 
     const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
@@ -1097,13 +1138,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
       catch (e) { console.warn(`[vibesquad] lead-handoff: checklist notification failed for ${successor.id}: ${e.message}`); }
     }
 
-    // Re-point open in-flight workers and notify them to report to the new lead.
+    // Transfer even stale in-flight workers, but keep them out of the packet and silent.
     const repointedWorkers = [];
     // A pause, archive or turn end can land during successor creation. Refresh
-    // once for the batch and never expand beyond the workers in the packet.
+    // once for the batch and never expand beyond the original candidates.
     let workers = [];
-    if (openWorkers.length) {
-      const included = new Set(openWorkers.map(w => w.id));
+    const inPacket = new Set(openWorkers.map(w => w.id));
+    if (candidates.length) {
+      const included = new Set(candidates.map(w => w.id));
       try {
         workers = handoffWorkers(await listAgents(), oldLead, teamId, laneId, workerOpts)
           .filter(w => included.has(w.id));
@@ -1120,6 +1162,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
       try {
         await setLabels(w.id, { "vs.parent": successor.id }); // the one parent key (RunnerBackend.toAgent reads it; X1c dropped paseo.parent-agent-id)
         repointedWorkers.push(w.id);
+        // A branch can land during successor creation or the parent write.
+        if (!inPacket.has(w.id) || !(await shouldNotifyWorker(w))) return;
         // idea-214: a turn may still end during the label write. Drop the
         // notice in that case to avoid replaying its report and digest.
         await sendMessage(w.id, `Report to ${successor.title} (${successor.id}).`, { steerOnly: true });

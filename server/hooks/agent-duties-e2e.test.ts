@@ -22,6 +22,7 @@ import {
   gitHelperStats,
   _resetGitHelperCaches,
 } from "./agent-duties.ts";
+import { runnerPaseoFacade } from "../backend/runner-hooks.mjs";
 import type { AgentSettingsPatch } from "./agent-duties.ts";
 
 test("watch agent lookup distinguishes confirmed missing from unavailable", async () => {
@@ -368,6 +369,52 @@ test(
 // ---------------------------------------------------------------------------
 // Stage 2 — Lane Buddy spawns its Lane Lead; predecessor lead retired
 // ---------------------------------------------------------------------------
+
+test(
+  "idea-2684: a failed plugin worker read keeps the worker in the handoff packet and sends its notice",
+  withEnv(async ({ briefRoot }) => {
+    const scope = { team: "vibesquad", lane: "feat-alpha" };
+    const oldLead = { id: "lead-1", title: "★ Fea1", cwd: briefRoot, status: "idle",
+      labels: { ...scope, role: "lead", ord: "1", profile: "Lead - Claude" } };
+    const worker = { id: "unreadable-worker", title: "unreadable-worker", status: "running",
+      createdAt: Date.now() - 2 * 86400_000, updatedAt: Date.now(),
+      labels: { ...scope, role: "worker", "vs.parent": oldLead.id } };
+    const agents = new Map<string, any>([[oldLead.id, oldLead], [worker.id, worker]]);
+    const h = harness(agents, { briefRoot });
+    let reads = 0;
+    const notices: Array<{ text: string; opts: unknown }> = [];
+    const backend = {
+      listAgents: async () => [...agents.values()],
+      createAgent: async () => ({ id: "successor" }),
+      deleteHeartbeat: async () => {},
+      async getAgent(id: string) {
+        if (id === worker.id) {
+          reads++;
+          throw new Error("runner unavailable");
+        }
+        return agents.get(id);
+      },
+      async sendAgentPrompt(id: string, text: string, opts: unknown) {
+        if (id === worker.id) notices.push({ text, opts });
+      },
+    };
+    try {
+      (h.stop as any).setPaseo(runnerPaseoFacade(backend, {
+        splitProviderModel: (provider: string, model: string) => ({ provider, model }),
+      }));
+      const result = await (h.stop as any).handoffCoordinator.spawnSuccessor({
+        oldLead, trigger: "manual", forceSynthesize: true,
+      });
+      assert.equal(reads, 1);
+      assert.match(result.prompt, /unreadable-worker/);
+      assert.equal(notices.length, 1);
+      assert.match(notices[0].text, /Report to/);
+      assert.deepEqual(notices[0].opts, { steerOnly: true });
+    } finally {
+      h.stop();
+    }
+  }),
+);
 
 test(
   "Stage 2: a Lane Buddy's handoff spawn auto-assigns team/ord, does not detach the new lead (row 13 gone), and retires the predecessor",
