@@ -224,3 +224,40 @@ test("v2-6: a structured tool path with trailing whitespace downloads that exact
     assert.equal(state.guards.at(-1), "download");
   }, { toolRow: [CWD + "/docs/notes.md "] });
 });
+
+test("r2-4: after a collapsed regroup focus lands on THAT row's group control, not a duplicate link elsewhere", { timeout: 120_000 }, async (t) => {
+  await openChat(t, async ({ page, timeline, menu, state }) => {
+    // The tool row and the assistant message both link docs/example.md: a pane-wide path query would pick the assistant link.
+    const link = timeline.getByTestId("tl-tool-row").first().locator(".bt-target .tl-file-link").first();
+    await link.waitFor();
+    const original = await link.elementHandle();
+    await attachFromLink(page, menu, link);
+    const dialog = dialogOf(page);
+    await dialog.getByLabel("Conference room").waitFor();
+    state.toolRows.push("docs/other.md");
+    await page.evaluate(() => window.emitRunner({ kind: "timeline", agentId: "rn-chat-lane" }));
+    await page.waitForFunction((el) => !el.isConnected, original);
+    await dialog.getByRole("button", { name: "Cancel" }).click();
+    await dialog.waitFor({ state: "detached" });
+    await page.waitForFunction(() => document.activeElement?.getAttribute("data-testid") === "tl-tool-run");
+    const at = await page.evaluate(() => ({ tid: document.activeElement?.getAttribute("data-testid"), dup: !!document.activeElement?.closest(".tl-assistant") }));
+    assert.equal(at.tid, "tl-tool-run");
+    assert.equal(at.dup, false);
+  }, { toolRow: [DOC_PATH] });
+});
+
+test("r2-4: after the source pane is torn down focus goes to the active chat navigation control, not <body>", { timeout: 120_000 }, async (t) => {
+  await openChat(t, async ({ page, timeline, menu }) => {
+    const link = timeline.getByTestId("tl-tool-row").first().locator(".bt-target .tl-file-link").first();
+    await link.waitFor();
+    await attachFromLink(page, menu, link);
+    const dialog = dialogOf(page);
+    await dialog.getByLabel("Conference room").waitFor();
+    await hidePane(page); // paneGone closes the dialog; no pane is visible any more
+    await dialog.waitFor({ state: "detached" });
+    await page.waitForTimeout(100);
+    const at = await page.evaluate(() => ({ tag: document.activeElement?.tagName, current: document.activeElement?.getAttribute("aria-current") }));
+    assert.notEqual(at.tag, "BODY");
+    assert.ok(at.current, "focus is on the active navigation control (aria-current)");
+  }, { toolRow: [DOC_PATH] });
+});

@@ -54,7 +54,7 @@ export function parseHrefLiteral(href: string, cwd: string | undefined): Literal
     raw = /^\/[A-Za-z]:/.test(fm[1]) ? fm[1].slice(1) : fm[1];
   }
   let p: string;
-  try { p = decodeURIComponent(raw); } catch { return null; }
+  try { p = decodeURIComponent(raw); } catch { return null; } // the one place URL syntax is decoded
   if (/^(?:\\\\|\/\/)/.test(p)) return null;
   return parseLiteral(p, cwd);
 }

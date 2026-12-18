@@ -3754,7 +3754,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/fs/read": {
         const roots = navRoots(rootDir, opts);
         // Cross-worktree lookup is an owner read like the rest of fs/*; a read-only caller gets the plain cwd-only answer.
-        return handleFsRead(req, res, roots, sendJson, isOwner(req) ? (cwd) => laneWorktreeCandidates(cwd, roots) : undefined, worktreeLabel);
+        return handleFsRead(req, res, roots, sendJson, isOwner(req) ? (cwd) => laneWorktreeCandidates(cwd, roots) : undefined, worktreeLabel, (id) => agentCwdFor(id, rootDir));
       }
       case "/__vibesquad/fs/write":
       case "/__vibesquad/fs/create":

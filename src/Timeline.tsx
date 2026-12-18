@@ -314,15 +314,16 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
       nodes.push(<strong key={keyIdx++}>{m[5]}</strong>);
     } else if (m[6] !== undefined) {
       // inline code
-      let tgt = parseInlineCodePath(m[7], agentId ? getAgentCwd(agentId) : undefined);
+      const icwd = agentId ? getAgentCwd(agentId) : undefined;
+      let tgt = parseInlineCodePath(m[7], icwd);
       let bareHit: string | null | undefined;
       if (tgt && !tgt.isDir && !tgt.path.includes("/") && agentId && !isAbsInlinePath(m[7])) {
-        const hit = lookupBareName(agentId, tgt.path);
+        const hit = lookupBareName(agentId, icwd, tgt.path);
         bareHit = hit;
         tgt = hit ? { ...tgt, path: hit } : null;
       }
-      const icwd = agentId ? getAgentCwd(agentId) : undefined;
       const ilit = tgt && !tgt.isDir ? (bareHit ? parseLiteral(bareHit, icwd) : parseTokenLiteral(m[7], icwd)) : null;
+      if (tgt && ilit) tgt = { path: ilit.rel, line: tgt.line, isDir: false }; // the click opens the very path the actions read
       const sha = tgt ? null : parseCommitToken(m[7]);
       const commitCwd = sha && agentId ? getAgentCwd(agentId) : undefined;
       const ref = !tgt && !sha && citing ? parseContextRef(m[7]) : null;
@@ -344,10 +345,12 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
     } else if (m[8] !== undefined) {
       // link; a file:// or drive-path href can't open from an http origin, so route it to the Files dock
       if (isLocalHref(m[10])) {
-        const lt = localLinkTarget(m[10], agentId ? getAgentCwd(agentId) : undefined);
+        const hcwd = agentId ? getAgentCwd(agentId) : undefined;
+        const hlit = parseHrefLiteral(m[10], hcwd);
+        const lt = hlit ? { path: hlit.rel, line: null, isDir: false as const } : localLinkTarget(m[10], hcwd);
         const open = () => (lt.path !== null ? openFileTarget(lt) : showPinToast(`Can't open ${lt.name}: outside the workspace`));
         nodes.push(
-          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" title={m[10]} {...actionAttrs(parseHrefLiteral(m[10], agentId ? getAgentCwd(agentId) : undefined), agentId ? getAgentCwd(agentId) : undefined)}
+          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" title={m[10]} {...actionAttrs(hlit, hcwd)}
             onClick={open}>{m[9]}</button>,
         );
         last = m.index + m[0].length;
@@ -359,31 +362,39 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
     } else if (m[11] !== undefined || m[14] !== undefined) {
       // path:line / path#L12 (incl. :200-213); gated by parseFileToken like every other chat path
       const raw = (m[11] ?? m[14]) as string;
-      const tgt = parseFileToken(raw);
+      const tgt0 = parseFileToken(raw);
+      const pcwd = agentId ? getAgentCwd(agentId) : undefined;
+      const plit = tgt0 && !tgt0.isDir ? parseTokenLiteral(raw, pcwd) : null;
+      const tgt = tgt0 && plit ? { path: plit.rel, line: tgt0.line, isDir: false } : tgt0; // line is metadata; the path is the literal
       nodes.push(
         tgt ? (
-          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(tgt.isDir ? null : parseTokenLiteral(raw, agentId ? getAgentCwd(agentId) : undefined), agentId ? getAgentCwd(agentId) : undefined)}
+          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(plit, pcwd)}
             onClick={() => openFileTarget(tgt)}>{raw}</button>
         ) : (
           <span key={keyIdx++}>{raw}</span>
         ),
       );
     } else if (m[19] !== undefined) {
-      const hit = lookupBareName(agentId, m[19]);
+      const bcwd = agentId ? getAgentCwd(agentId) : undefined;
+      const hit = lookupBareName(agentId, bcwd, m[19]);
+      const blit = hit ? parseLiteral(hit, bcwd) : null;
       nodes.push(
         hit ? (
-          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(parseLiteral(hit, agentId ? getAgentCwd(agentId) : undefined), agentId ? getAgentCwd(agentId) : undefined)}
-            onClick={() => openFileTarget({ path: hit, line: null, isDir: false })}>{m[19]}</button>
+          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(blit, bcwd)}
+            onClick={() => openFileTarget({ path: blit ? blit.rel : hit, line: null, isDir: false })}>{m[19]}</button>
         ) : (
           <span key={keyIdx++}>{m[19]}</span>
         ),
       );
     } else if (m[17] !== undefined) {
       // bare repo path
-      const tgt = parseFileToken(m[17]);
+      const tgt0 = parseFileToken(m[17]);
+      const qcwd = agentId ? getAgentCwd(agentId) : undefined;
+      const qlit = tgt0 && !tgt0.isDir ? parseTokenLiteral(m[17], qcwd) : null;
+      const tgt = tgt0 && qlit ? { path: qlit.rel, line: tgt0.line, isDir: false } : tgt0;
       nodes.push(
         tgt ? (
-          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(tgt.isDir ? null : parseTokenLiteral(m[17], agentId ? getAgentCwd(agentId) : undefined), agentId ? getAgentCwd(agentId) : undefined)}
+          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(qlit, qcwd)}
             onClick={() => openFileTarget(tgt)}>{m[17]}</button>
         ) : (
           <span key={keyIdx++}>{m[17]}</span>
@@ -1339,6 +1350,7 @@ function ToolRunRow({
       {!expanded && <i hidden data-tl-seq={firstSeq} />}
       <div
         data-testid="tl-tool-run"
+        data-vs-run={run.entries.map((x) => String(x.seqStart ?? x.timestamp ?? x.item?.callId ?? "").replace(/\s/g, "")).join(" ")}
         role="button"
         tabIndex={0}
         aria-expanded={expanded}

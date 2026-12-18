@@ -1,5 +1,6 @@
 import { useCallback, useSyncExternalStore } from "react";
-import { normalizeRepoPath } from "./fileLinks.ts";
+import { invalidateBareNameMisses, normalizeRepoPath } from "./fileLinks.ts";
+import { parseLiteral } from "./literalPath.ts";
 
 // Non-image files staged in the composer. They are chips only: the draft text is never touched.
 // On send, composeMessage() inlines them as fenced blocks (small text). Large/binary files are
@@ -167,16 +168,16 @@ export function useAttachments(key: string) {
 // The timeline only knows the agent id; the drawer registers its cwd so chips can open in the Files dock.
 const cwds = new Map<string, string>();
 export function setAgentCwd(id: string, cwd: string | undefined) {
-  if (cwd) cwds.set(id, cwd);
+  if (!cwd) return;
+  const changed = cwds.get(id) !== cwd;
+  cwds.set(id, cwd);
+  if (changed) queueMicrotask(invalidateBareNameMisses); // an authoritative workspace update: unresolved lookups are asked again (called during render, so deferred)
 }
 export function getAgentCwd(id: string): string | undefined {
   return cwds.get(id);
 }
 export function repoPathFor(agentId: string, p: string): string | null {
-  const norm = p.split("\\").join("/");
-  const base = (cwds.get(agentId) ?? "").split("\\").join("/").replace(/\/$/, "");
-  // Windows drive letters / paths are case-insensitive.
-  const ci = /^[A-Za-z]:/.test(base) || /^[A-Za-z]:/.test(norm);
-  const inside = base && (ci ? norm.toLowerCase().startsWith(base.toLowerCase() + "/") : norm.startsWith(base + "/"));
-  return normalizeRepoPath(inside ? norm.slice(base.length + 1) : norm);
+  const cwd = cwds.get(agentId);
+  const rel = cwd ? parseLiteral(p, cwd)?.rel ?? null : p.includes("\\") ? null : normalizeRepoPath(p);
+  return rel && !rel.startsWith("~") ? rel : null; // the same literal parser as the file actions: no backslash rewriting on POSIX
 }

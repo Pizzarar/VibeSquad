@@ -91,3 +91,30 @@ test("attach eligibility and stamp attributes", () => {
   assert.deepEqual(actionAttrs(null, P), {});
   assert.deepEqual(actionAttrs(parseLiteral("a.md", P), undefined), {});
 });
+
+// r2-2: the click and Download derive from the SAME typed literal path; URL decoding happens only for an href.
+import { parseInlineCodePath, localLinkTarget, localPathTarget } from "../src/fileLinks.ts";
+import { parseHrefLiteral as hrefLit, parseTokenLiteral as tokLit } from "../src/literalPath.ts";
+import { setAgentCwd, repoPathFor } from "../src/attachments.ts";
+test("r2-2: absolute inline code docs/a%20b.md is the literal percent file for the click AND Download (docs/a b.md is another file)", () => {
+  const cwd = "/ws/repo";
+  const click = parseInlineCodePath("/ws/repo/docs/a%20b.md:7", cwd);
+  const dl = tokLit("/ws/repo/docs/a%20b.md:7", cwd);
+  assert.deepEqual(click, { path: "docs/a%20b.md", line: 7, isDir: false });
+  assert.equal(dl.rel, click.path);
+  assert.equal(localPathTarget("/ws/repo/docs/a%20b.md", cwd).path, "docs/a%20b.md");
+  // an md link href IS URL syntax: decoded once, identically for the click and the action
+  const href = "file:///ws/repo/docs/a%20b.md";
+  assert.equal(localLinkTarget(href, cwd).path, "docs/a b.md");
+  assert.equal(hrefLit(href, cwd).rel, "docs/a b.md");
+});
+test("r2-2: legacy mappers no longer rewrite POSIX backslashes", () => {
+  assert.equal(localPathTarget("/ws/repo/docs/a\\b.md", "/ws/repo").path, null);
+  assert.equal(localLinkTarget("file:///ws/repo/docs/a%5Cb.md", "/ws/repo").path, null);
+  assert.equal(parseInlineCodePath("/ws/repo/docs/a\\b.md", "/ws/repo"), null);
+  setAgentCwd("px", "/ws/repo");
+  assert.equal(repoPathFor("px", "docs/a\\b.md"), null);
+  assert.equal(repoPathFor("px", "/ws/repo/docs/a%20b.md"), "docs/a%20b.md");
+  // drive paths keep their Windows separators
+  assert.equal(localPathTarget("C:\\Repo\\docs\\a.md", "C:\\Repo").path, "docs/a.md");
+});

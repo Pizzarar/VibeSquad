@@ -14,6 +14,7 @@ import { DEMO } from "./demoFlag";
 import { demoAgents, demoArchived, demoProviderUsage, demoWorkspaces } from "./demo";
 import { perfRecord, perfSendBegin, perfSendResolved } from "./perf";
 import { addPending, failPending, markDelivered, retryPending } from "./pendingSend";
+import { invalidateBareNameMisses } from "./fileLinks";
 
 // DEMO lives in a leaf module (see demoFlag.ts); re-exported for existing importers.
 export { DEMO };
@@ -480,6 +481,7 @@ if (!DEMO && typeof window !== "undefined") {
         ...(up ? { error: undefined } : {}),
       });
       if (up) {
+        invalidateBareNameMisses(); // reconnect: unresolved bare-name lookups may have raced a restart
         void refetchProviderUsage();
         void refreshTeams();
       }

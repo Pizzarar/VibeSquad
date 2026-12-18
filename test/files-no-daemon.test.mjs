@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, writeFileSync, symlinkSync, realpathSync, readF
 import { tmpdir, homedir } from "node:os";
 import { join, parse } from "node:path";
 import { fsList, fsRead, resolveInCwd, resolveBareName, handleFsRead, handleFsList, handleFsResolve, isUnsafeRoot, confineReq, _resetRescan, listFiles } from "../server/file-search.mjs";
-import { lookupBareName, isBareNameCandidate, _resetBareNames } from "../src/fileLinks.ts";
+import { lookupBareName, isBareNameCandidate, _resetBareNames, invalidateBareNameMisses, sameWorkspace } from "../src/fileLinks.ts";
 import { vsReadFile, vsListDirectory, VsFilesError } from "../src/vsFiles.ts";
 
 const src = (p) => readFileSync(new URL(`../${p}`, import.meta.url), "utf8");
@@ -128,16 +128,80 @@ test("client: backend unreachable → 'Can't read files', not 'File not found'",
   } finally { globalThis.fetch = real; }
 });
 
-test("client: bare name links only when the server returns exactly one path", async () => {
+test("client: bare name links only when the server returns exactly one path in THIS workspace", async () => {
   _resetBareNames();
-  const fake = (path) => async () => ({ json: async () => ({ ok: true, path }) });
-  assert.equal(lookupBareName("ag", "pingrid-menu-500.png", fake("docs/art/pingrid-menu-500.png")), undefined);
+  const fake = (path, cwd = "/ws") => async () => ({ json: async () => ({ ok: true, path, cwd }) });
+  assert.equal(lookupBareName("ag", "/ws", "pingrid-menu-500.png", fake("docs/art/pingrid-menu-500.png")), undefined);
   await new Promise((r) => setTimeout(r, 5));
-  assert.equal(lookupBareName("ag", "pingrid-menu-500.png"), "docs/art/pingrid-menu-500.png");
-  lookupBareName("ag", "dup.png", fake(null));
+  assert.equal(lookupBareName("ag", "/ws", "pingrid-menu-500.png"), "docs/art/pingrid-menu-500.png");
+  lookupBareName("ag", "/ws", "dup.png", fake(null));
   await new Promise((r) => setTimeout(r, 5));
-  assert.equal(lookupBareName("ag", "dup.png"), null);
-  assert.equal(lookupBareName("ag", "e.g"), null);
+  assert.equal(lookupBareName("ag", "/ws", "dup.png"), null);
+  assert.equal(lookupBareName("ag", "/ws", "e.g"), null);
+});
+
+test("client: early miss (workspace not known yet) is not cached; the lookup works once the workspace arrives", async () => {
+  _resetBareNames();
+  let calls = 0;
+  const fake = async () => { calls++; return { json: async () => ({ ok: true, path: "docs/a.png", cwd: "/ws" }) }; };
+  assert.equal(lookupBareName("ag", undefined, "a.png", fake), null);
+  assert.equal(calls, 0, "no workspace, no request, nothing cached");
+  assert.equal(lookupBareName("ag", "/ws", "a.png", fake), undefined);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(lookupBareName("ag", "/ws", "a.png"), "docs/a.png");
+  // a verdict-less answer (server error) is retried, and a reconnect/workspace update re-asks every unresolved name
+  let n = 0;
+  const flaky = async () => (++n === 1 ? { json: async () => ({ ok: false, error: "unknown agent" }) } : { json: async () => ({ ok: true, path: "b.png", cwd: "/ws" }) });
+  lookupBareName("ag", "/ws", "b.png", flaky);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(lookupBareName("ag", "/ws", "b.png", flaky), null, "failure is not a cached verdict, only throttled");
+  invalidateBareNameMisses();
+  assert.equal(lookupBareName("ag", "/ws", "b.png", flaky), undefined);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(lookupBareName("ag", "/ws", "b.png"), "b.png");
+});
+
+test("client: a stale or mismatched resolver answer never becomes the new workspace's hit", async () => {
+  _resetBareNames();
+  // The server still sees the OLD workspace while the browser already shows the new one: the echoed cwd differs, so reject.
+  const stale = async () => ({ json: async () => ({ ok: true, path: "docs/old.md", cwd: "/old" }) });
+  lookupBareName("ag", "/new", "old.md", stale);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(lookupBareName("ag", "/new", "old.md"), null, "rejected, throttled, not a hit");
+  // A hit cached for the old workspace does not answer for the new one (key includes the workspace).
+  _resetBareNames();
+  const good = async () => ({ json: async () => ({ ok: true, path: "docs/x.md", cwd: "/old" }) });
+  lookupBareName("ag", "/old", "x.md", good);
+  await new Promise((r) => setTimeout(r, 5));
+  assert.equal(lookupBareName("ag", "/old", "x.md"), "docs/x.md");
+  assert.equal(lookupBareName("ag", "/new", "x.md", async () => ({ json: async () => ({ ok: true, path: null, cwd: "/new" }) })), undefined);
+  assert.equal(sameWorkspace("C:\\Repo\\", "c:/repo"), true);
+  assert.equal(sameWorkspace("/a/b", "/a/B"), false);
+});
+
+test("server: resolve echoes the workspace it resolved in", async () => {
+  const res = mkRes();
+  await handleFsResolve({ method: "GET", url: "/x?agentId=a1&name=README.md" }, res, () => root, sendJson, [root]);
+  assert.equal(JSON.parse(res.body).cwd, root);
+});
+
+test("server: guarded read is bound to the source agent's authoritative workspace (mismatch rejected before reading)", async () => {
+  const other = outside;
+  const url = (p, q) => ({ method: "GET", url: `${p}?${new URLSearchParams(q)}` });
+  {
+    const read = async (q, cwdFor) => { const res = mkRes(); await handleFsRead(url("/x", q), res, [root, other], sendJson, undefined, undefined, cwdFor); return { status: res.statusCode ?? 200, body: String(res.body) }; };
+    const q = { cwd: root, path: "README.md", guard: "download", agentId: "a1" };
+    const ok = await read(q, async () => root);
+    assert.equal(ok.status, 200);
+    const moved = await read(q, async () => other); // the server now associates the agent with another workspace
+    assert.equal(moved.status, 409);
+    assert.match(moved.body, /workspace changed/);
+    assert.ok(!/"hi"|^hi$/.test(moved.body), "nothing from the file leaked");
+    const unknown = await read(q, async () => "");
+    assert.equal(unknown.status, 409);
+    const noAgent = await read({ cwd: root, path: "README.md", guard: "attach" }, async () => root);
+    assert.equal(noAgent.status, 400);
+  }
 });
 
 test("wiring: Files dock uses the VS server, file links don't select the message", () => {

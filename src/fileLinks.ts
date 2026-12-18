@@ -1,5 +1,6 @@
 // Detects repo-path tokens in chat text so they can open in the Files dock.
 // Every chat path goes through parseFileToken; nothing links without passing it.
+import { parseLiteral } from "./literalPath.ts";
 
 export type FileTarget = { path: string; line: number | null; isDir: boolean };
 
@@ -96,32 +97,59 @@ export function isBareNameCandidate(name: string): boolean {
 }
 
 type Resolved = string | null | undefined; // undefined = not asked yet / in flight
+// Results are keyed by agent + WORKSPACE + name: a new workspace is a new key, so nothing resolved against an old one can answer.
 const resolved = new Map<string, string | null>();
+const retryAt = new Map<string, number>(); // transient failures (no verdict from the server): ask again after the delay
 const inflight = new Set<string>();
 const listeners = new Set<() => void>();
 let version = 0;
+const RETRY_MS = 5000;
+const notify = () => { version++; listeners.forEach((l) => l()); };
 export const subscribeBareNames = (cb: () => void) => { listeners.add(cb); return () => { listeners.delete(cb); }; };
 export const bareNamesVersion = () => version;
 
-/** Cached repo path for a bare name (null = zero or several matches); kicks off the lookup on first sight. */
-export function lookupBareName(agentId: string | undefined, name: string, fetcher: typeof fetch = fetch): Resolved {
-  if (!agentId || !isBareNameCandidate(name)) return null;
-  const key = `${agentId}\0${name}`;
+/** Same workspace on both sides of the wire: separators, trailing slash and (for drive paths) case are not identity. */
+export function sameWorkspace(a: unknown, b: unknown): boolean {
+  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
+  const n = (x: string) => x.replaceAll("\\", "/").replace(/\/+$/, "");
+  const x = n(a), y = n(b);
+  return /^[A-Za-z]:/.test(x) || /^[A-Za-z]:/.test(y) ? x.toLowerCase() === y.toLowerCase() : x === y;
+}
+
+/**
+ * Cached repo path for a bare name in `cwd` (null = zero or several matches); kicks off the lookup on first sight. The server
+ * echoes the workspace it resolved in: an answer for any other workspace is rejected, never cached as this one's.
+ * No known workspace = no lookup and nothing cached (the early miss that would stick).
+ */
+export function lookupBareName(agentId: string | undefined, cwd: string | undefined, name: string, fetcher: typeof fetch = fetch): Resolved {
+  if (!agentId || !cwd || !isBareNameCandidate(name)) return null;
+  const key = `${agentId}\0${cwd}\0${name}`;
   if (resolved.has(key)) return resolved.get(key);
+  if ((retryAt.get(key) ?? 0) > Date.now()) return null;
   if (!inflight.has(key)) {
     inflight.add(key);
     fetcher(`/__vibesquad/fs/resolve?agentId=${encodeURIComponent(agentId)}&name=${encodeURIComponent(name)}`)
       .then((r) => r.json())
-      .then((j) => resolved.set(key, j?.ok && typeof j.path === "string" ? j.path : null))
-      .catch(() => resolved.set(key, null))
+      .then((j) => {
+        if (j?.ok && sameWorkspace(j.cwd, cwd)) { resolved.set(key, typeof j.path === "string" ? j.path : null); retryAt.delete(key); }
+        else retryAt.set(key, Date.now() + RETRY_MS); // error or another workspace's answer: not a verdict
+      })
+      .catch(() => { retryAt.set(key, Date.now() + RETRY_MS); })
       .finally(() => {
         inflight.delete(key);
-        if (resolved.get(key)) { version++; listeners.forEach((l) => l()); } // a miss changes nothing on screen
+        if (resolved.get(key)) notify(); // a miss changes nothing on screen
       });
   }
   return undefined;
 }
-export const _resetBareNames = () => { resolved.clear(); inflight.clear(); };
+/** An authoritative workspace update or a reconnect: every unresolved (null) verdict is asked again, positives for this workspace stay keyed. */
+export function invalidateBareNameMisses() {
+  let any = false;
+  for (const [k, v] of resolved) if (v === null) { resolved.delete(k); any = true; }
+  if (retryAt.size) { retryAt.clear(); any = true; }
+  if (any) notify();
+}
+export const _resetBareNames = () => { resolved.clear(); inflight.clear(); retryAt.clear(); };
 
 /** A markdown link href that points at the local disk (`file:` URL, drive path or UNC), not the web. */
 export const isLocalHref = (href: string) => /^(?:file:|[A-Za-z]:[\x5c/]|[\x5c/]{2})/i.test(href.trim());
@@ -137,7 +165,7 @@ export type LocalLinkTarget = { path: string; line: null; isDir: false } | { pat
  */
 export function localLinkTarget(href: string, cwd?: string): LocalLinkTarget {
   const miss = (text: string): LocalLinkTarget => ({ path: null, name: text.split(/[\x5c/]/).filter(Boolean).pop() ?? text });
-  // Query/fragment go first so a decoded %23 or %3F in a filename survives.
+  // Query/fragment go first so a decoded %23 or %3F in a filename survives. URL decoding happens here, at the href boundary, and nowhere else.
   let raw = href.trim().replace(/[?#].*$/, "");
   const fm = /^file:\/\/(?:localhost)?(\/.*)?$/i.exec(raw);
   if (/^file:/i.test(raw)) {
@@ -146,14 +174,22 @@ export function localLinkTarget(href: string, cwd?: string): LocalLinkTarget {
   }
   let p: string;
   try { p = decodeURIComponent(raw); } catch { return miss(raw); }
-  p = p.replaceAll("\\", "/");
+  return localPathTarget(p, cwd);
+}
+
+/**
+ * An already-literal local path (no URL syntax): inside `cwd` it is parsed by the ONE literal parser (so it is the same
+ * workspace-relative path Download reads); inside a sanctuary worktree it keeps `worktrees/…`. Backslashes are separators only
+ * for drive paths; in a POSIX path they are file-name data and the path is refused rather than rewritten.
+ */
+export function localPathTarget(p0: string, cwd?: string): LocalLinkTarget {
+  const miss = (text: string): LocalLinkTarget => ({ path: null, name: text.split(/[\x5c/]/).filter(Boolean).pop() ?? text });
+  const drive = /^[A-Za-z]:[\x5c/]/.test(p0);
+  if (!drive && p0.includes("\\")) return miss(p0);
+  const p = drive ? p0.replaceAll("\\", "/") : p0;
   if (!/^(?:[A-Za-z]:\/|\/(?!\/))/.test(p) || p.split("/").some((seg) => seg === "." || seg === "..")) return miss(p);
-  const base = (cwd ?? "").replaceAll("\\", "/").replace(/\/$/, "");
-  // Windows drive paths are case-insensitive.
-  if (base && p.toLowerCase().startsWith(base.toLowerCase() + "/")) {
-    const rel = normalizeRepoPath(p.slice(base.length + 1));
-    if (rel) return { path: rel, line: null, isDir: false };
-  }
+  const lit = cwd ? parseLiteral(p, cwd) : null;
+  if (lit) return { path: lit.rel, line: null, isDir: false };
   const wt = /\/worktrees\/([^/]+\/[^/]+\/.+)$/i.exec(p);
   const rel = wt ? normalizeRepoPath(`worktrees/${wt[1]}`) : null;
   return rel ? { path: rel, line: null, isDir: false } : miss(p);
@@ -161,7 +197,7 @@ export function localLinkTarget(href: string, cwd?: string): LocalLinkTarget {
 
 const ABS_INLINE = /^(?:[A-Za-z]:[\x5c/]|\/(?!\/))/;
 /** True when an inline-code token is an absolute path: its parsed target is already repo-root-resolved, never a bare name to look up. */
-export const isAbsInlinePath = (raw: string): boolean => ABS_INLINE.test(raw.trim());
+export const isAbsInlinePath = (raw: string): boolean => ABS_INLINE.test(raw);
 
 /**
  * Inline-code path that may be absolute (`C:\Users\you\repo\a.ts:42`, `/home/you/a.ts:3:7`): routed through the
@@ -169,13 +205,13 @@ export const isAbsInlinePath = (raw: string): boolean => ABS_INLINE.test(raw.tri
  * Needs a file extension, so `C:\Windows` or `/usr/bin` stay plain code.
  */
 export function parseInlineCodePath(raw: string, cwd?: string): FileTarget | null {
-  const s = raw.trim();
+  const s = raw; // whitespace is data: never trimmed before the literal is parsed
   if (!ABS_INLINE.test(s) || /\s/.test(s) || s.includes("://")) return parseFileToken(raw, { backticked: true });
   let line: number | null = null;
   let p = s;
   const lm = LINE_SUFFIX.exec(p);
   if (lm) { line = parseInt(lm[1], 10); p = p.slice(0, lm.index); }
   if (!EXT.test(p.slice(Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")) + 1))) return null;
-  const t = localLinkTarget(p, cwd);
+  const t = localPathTarget(p, cwd); // literal: no URL decoding for a path written in code
   return t.path === null ? null : { path: t.path, line, isDir: false };
 }

@@ -536,11 +536,23 @@ export function setFileReadHeaders(res, { mime, modifiedAt, size }) {
 }
 
 /** `worktreesFor(cwd)` (optional) lists the lane's other worktrees to try when the file is missing under cwd. */
-export function handleFsRead(req, res, roots, sendJson, worktreesFor, labelFor = (d) => basename(d)) {
+export function handleFsRead(req, res, roots, sendJson, worktreesFor, labelFor = (d) => basename(d), cwdFor) {
   if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
   const params = new URL(req.url, "http://x").searchParams;
-  return confined(params.get("cwd") ?? "", roots, (c) => {
+  const guard0 = ["attach", "download"].includes(params.get("guard"));
+  return confined(params.get("cwd") ?? "", roots, async (c) => {
     if (c.error) return sendJson(res, c.status ?? 400, { ok: false, error: c.error });
+    // Chat file actions are bound to their SOURCE AGENT: the server's own cwd for that agent must be the cwd the browser expects.
+    if (guard0 && cwdFor) {
+      if (!params.get("agentId")) return sendJson(res, 400, { ok: false, error: "agentId is required for a guarded read" });
+      try {
+        const raw = await cwdFor(params.get("agentId"));
+        const auth = raw ? await confineReq(raw, roots) : { error: "unknown agent" };
+        if (auth.error || auth.cwd !== c.cwd) return sendJson(res, 409, { ok: false, error: auth.error ? `source agent workspace unavailable: ${auth.error}` : "source agent workspace changed" });
+      } catch (e) {
+        return sendJson(res, 500, { ok: false, error: String(e?.message ?? e) });
+      }
+    }
     const asked = Number(params.get("max"));
     const max = Number.isFinite(asked) && asked > 0 ? Math.min(asked, FS_READ_MAX) : FS_READ_MAX;
     // guard=attach|download: chat file actions. Cwd-only (never a sibling worktree) and symlink-target checked.
@@ -823,7 +835,8 @@ export async function handleFsResolve(req, res, cwdFor, sendJson, roots) {
     if (!raw) return sendJson(res, 404, { ok: false, error: "unknown agent" });
     const c = await confineReq(raw, roots ?? []); // same realpath + roots check as list/read
     if (c.error) return sendJson(res, c.status ?? 400, { ok: false, error: c.error });
-    return sendJson(res, 200, { ok: true, ...resolveBareName((await listFilesAsync(c.cwd)).files, params.get("name") ?? "") });
+    // `cwd` = the workspace this answer was resolved in; the browser rejects an answer for any other one.
+    return sendJson(res, 200, { ok: true, cwd: raw, ...resolveBareName((await listFilesAsync(c.cwd)).files, params.get("name") ?? "") });
   } catch (e) {
     return sendJson(res, 500, { ok: false, error: String(e?.message ?? e) });
   }

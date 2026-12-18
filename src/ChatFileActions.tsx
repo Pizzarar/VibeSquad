@@ -75,17 +75,31 @@ let busyFlag = false;
 
 const esc = (s: string) => (typeof CSS !== "undefined" && CSS.escape ? CSS.escape(s) : s.replace(/["\\]/g, "\\$&"));
 
-/** Where focus goes after the dialog closes: the invoking control, else the same file in the same message, else that message, else the pane, else another visible pane. */
+/** The active chat's navigation control (the on-state agent/lane button): where focus goes when no pane is visible at all. */
+const NAV_SEL = '[data-testid][aria-current="true"], button[aria-current="true"], [aria-current="page"]';
+
+/**
+ * Where focus goes after the dialog closes: the invoking control, else the same file link inside the same message row, else that
+ * row, else (row regrouped away) the collapsed tool-group control that now holds the row's sequence, else the pane, else the
+ * active chat navigation control. The path is never searched pane-wide: another occurrence of the file is another message's link.
+ */
 function restoreFocus(r: Req) {
   setTimeout(() => {
     const ok = (e: Element | null): e is HTMLElement => !!e && shown(e) && !!(e as HTMLElement).focus;
     let t: HTMLElement | null = ok(r.trigger) && shown(r.pane) ? (r.trigger as HTMLElement) : null;
     if (!t && shown(r.pane)) {
       const row = r.msg ? r.pane.querySelector<HTMLElement>(`[data-vs-msg="${esc(r.msg)}"]`) : null;
-      const same = (row ?? r.pane).querySelector<HTMLElement>(`[${FILE_ATTR}="${esc(r.rel)}"]`);
-      t = ok(same) ? same : ok(row) ? row : ok(r.pane) ? (r.pane as HTMLElement) : null;
+      if (row) {
+        const same = row.querySelector<HTMLElement>(`[${FILE_ATTR}="${esc(r.rel)}"]`);
+        t = ok(same) ? same : ok(row) ? row : null;
+      } else {
+        const grp = r.msg ? r.pane.querySelector<HTMLElement>(`[data-vs-run~="${esc(r.msg)}"]`) : null;
+        t = ok(grp) ? grp : null;
+      }
+      if (!t) t = ok(r.pane) ? (r.pane as HTMLElement) : null;
     }
     if (!t) t = [...document.querySelectorAll<HTMLElement>(PANE_SEL)].find((p) => shown(p)) ?? null;
+    if (!t) t = [...document.querySelectorAll<HTMLElement>(NAV_SEL)].find((n) => ok(n)) ?? null;
     if (t && !t.matches("a[href],button,input,select,textarea,[tabindex]")) t.setAttribute("tabindex", "-1");
     t?.focus();
   }, 0);
@@ -122,7 +136,7 @@ async function download(r: Req) {
   try {
     const early = sourceReason(r, g);
     if (early) throw new Error(early);
-    const out = await readForDownload((c, p, m, sig) => vsReadFile(c, p, m, sig, "download"), g.cwd, r.rel, r.name, DEMO);
+    const out = await readForDownload((c, p, m, sig) => vsReadFile(c, p, m, sig, "download", { agentId: r.agentId }), g.cwd, r.rel, r.name, DEMO);
     const late = sourceReason(r, g);
     if (late) throw new Error(late);
     const url = URL.createObjectURL(new Blob([out.bytes as BlobPart], { type: out.mime }));
@@ -148,7 +162,7 @@ async function openAttach(r: Req) {
   try {
     if (DEMO) throw new Error("Attaching isn't available in demo mode");
     check();
-    const read = await vsReadFile(r.guard.cwd, r.rel, MAX_DOC_BYTES + 1, ac.signal, "attach");
+    const read = await vsReadFile(r.guard.cwd, r.rel, MAX_DOC_BYTES + 1, ac.signal, "attach", { agentId: r.agentId });
     if (stale()) return;
     check();
     const text = decodeDocText(read.bytes);
