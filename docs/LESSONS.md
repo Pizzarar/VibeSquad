@@ -1,5 +1,7 @@
 # VibeSquad Lessons
 
+> **Archive (G5, 12-18, docs/PLAN_REVIEW_GUARDS_1218.md).** This file is history, not a rule source. Durable guards belong in tests, lint or `server/profiles.mjs`, not in global process lessons. Low (L) findings on a PASS do not become inbox cards: fix them in-branch only if the file is touched again; real deferred work becomes an M finding or a cause-gate follow-up.
+
 A durable catalog of recurring engineering & workflow lessons, scraped from Buddy/Brainstorm briefs,
 handoff docs, plan docs (`docs/PLAN_*.md`, `docs/HANDOFF_*.md`) and team logs
 (`~/.vibesquad/teams/*/log.jsonl`) across VibeSquad and Escape-From-Idle.

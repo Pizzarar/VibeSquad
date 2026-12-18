@@ -31,7 +31,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { isLeadAgent, isWorkerAgent } from './git-guard.mjs';
+import { usesSourceGuard, isWorkerAgent } from './git-guard.mjs';
 import { sourceToolRefusal, workerToolRefusal } from './source-guard.mjs';
 import { acpGateRefusal } from './rule-gates.mjs';
 import { lineReader } from './adapters/lines.mjs';
@@ -62,7 +62,7 @@ export function codexHookDecision(input, { env = process.env, now = Date.now(), 
     if (!command?.trim()) return null;
     why = acpGateRefusal(command, { env, now, cwd: input.tool_input?.workdir || input.cwd });
   } else if (isWorkerAgent({}, env)) why = workerToolRefusal(input, input.cwd, env);
-  else if (isLeadAgent({}, env)) why = sourceToolRefusal(input, input.cwd, env);
+  else if (usesSourceGuard({}, env)) why = sourceToolRefusal(input, input.cwd, env);
   if (!why) return null;
   return { hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: why } };
 }
@@ -200,7 +200,8 @@ export function codexGateEnv(env, { gate = false, worker = false, platform = pro
   const added = {};
   if (gate) {
     const group = codexHookGroup(hook);
-    if (worker || isLeadAgent({}, env)) group.matcher = '*'; // include native edit payloads in the trusted group
+    const guarded = worker || usesSourceGuard({}, env);
+    if (guarded) group.matcher = '*'; // include native edit payloads in the trusted group
     added.stateKey = codexHookKey(hooks.PreToolUse.length);
     hooks.PreToolUse.push(group);
     state[added.stateKey] = { trusted_hash: codexHookHash(group) };
@@ -209,7 +210,7 @@ export function codexGateEnv(env, { gate = false, worker = false, platform = pro
       delete cfg['features.hooks'];
       features.hooks = true;
     }
-    if ((worker || isLeadAgent({}, env)) && features.unified_exec_tty !== false) { features.unified_exec_tty = false; added.ttyOff = true; }
+    if (guarded && features.unified_exec_tty !== false) { features.unified_exec_tty = false; added.ttyOff = true; }
   }
   if (!hooks.PreToolUse.length) delete hooks.PreToolUse;
   if (Object.keys(state).length) hooks.state = state; else delete hooks.state;

@@ -14,6 +14,7 @@ import { RunnerBackend, providerFaultOf, toAgent, reduceTurn, newFoldState, feed
 import { ACP_PROVIDERS, codexAcpLaunch, createAcpAdapter, modelUnavailableMessage, pickModel, redactStderr, rpcErrorText, parseAcpUsage } from '../runner/adapters/acp.mjs';
 import { priceFor, estimateCostUsd, validateModelPrices, pickTier, MODEL_PRICES } from '../runner/adapters/pricing.mjs';
 import { checkPoolBudget } from '../server/provider-budget.mjs';
+import { codexHookGroup, codexHookHash, codexHookKey } from '../runner/codex-hook.mjs';
 import { resolveExecutable } from '../runner/spawn.mjs';
 
 const tmpDirs = [];
@@ -30,7 +31,22 @@ function fakeSpawn(onStdin) {
     child.kill = () => child.emit('exit', null, 'SIGTERM');
     child.written = [];
     child.stdin.on('data', (d) => {
-      for (const l of String(d).split('\n').filter(Boolean)) { const m = JSON.parse(l); child.written.push(m); onStdin?.(m, child); }
+      for (const l of String(d).split('\n').filter(Boolean)) {
+        const m = JSON.parse(l);
+        child.written.push(m);
+        if (m.method === '_codex/hooks/list') {
+          // Model the bridge's trust check from the spawned config, including for agents without a role.
+          const { hooks } = JSON.parse(opts.env.CODEX_CONFIG);
+          const listing = hooks.PreToolUse.map((group, index) => {
+            const key = codexHookKey(index);
+            const trusted = hooks.state[key]?.trusted_hash === codexHookHash(group);
+            return { key, command: group.hooks[0].command, trustStatus: trusted ? 'trusted' : 'untrusted' };
+          });
+          child.push({ jsonrpc: '2.0', id: m.id, result: { hooks: listing } });
+        } else {
+          onStdin?.(m, child);
+        }
+      }
     });
     child.push = (o) => child.stdout.write(JSON.stringify(o) + '\n');
     impl.calls.push({ file, args, opts });
@@ -88,9 +104,10 @@ for (const [provider, def] of Object.entries(ACP_PROVIDERS)) {
       meta: readOnly ? { role: 'worker', profile: 'Review' } : {} });
     await tick(); await tick(); await tick();
     const child = spawnImpl.last;
-    assert.deepEqual(child.written.map((m) => m.method ?? 'response'), ['initialize', 'session/new', 'session/set_model', 'session/prompt', 'response']);
-    assert.equal(child.written[2].params.modelId, target);
-    assert.deepEqual(child.written[4].result, readOnly
+    const probe = provider === 'codex' && process.platform !== 'win32' ? ['_codex/hooks/list'] : [];
+    assert.deepEqual(child.written.map((m) => m.method ?? 'response'), ['initialize', ...probe, 'session/new', 'session/set_model', 'session/prompt', 'response']);
+    assert.equal(child.written.at(-3).params.modelId, target);
+    assert.deepEqual(child.written.at(-1).result, readOnly
       ? { outcome: { outcome: 'cancelled' } }
       : { outcome: { outcome: 'selected', optionId: 'yes' } });
     assert.equal(runner.timeline(id).find((e) => e.type === 'session').model, target);
@@ -409,7 +426,13 @@ for (const method of ['session/resume', 'session/load']) {
     runner.send(id, 'continue');
     await runner.live.get(id).handle.ready;
     await tick();
-    assert.deepEqual(restoreConfig, { ...inheritedConfig, model, model_reasoning_effort: effort });
+    const expected = { ...inheritedConfig, model, model_reasoning_effort: effort };
+    if (process.platform !== 'win32') {
+      const group = { ...codexHookGroup(), matcher: '*' };
+      expected.features = { ...inheritedConfig.features, hooks: true, unified_exec_tty: false };
+      expected.hooks = { PreToolUse: [group], state: { [codexHookKey(0)]: { trusted_hash: codexHookHash(group) } } };
+    }
+    assert.deepEqual(restoreConfig, expected);
     assert.equal(process.env.CODEX_CONFIG, JSON.stringify(inheritedConfig));
     const calls = spawnImpl.last.written.filter((m) => m.method.startsWith('session/'));
     assert.deepEqual(calls.map((m) => m.method), [method, 'session/prompt']);

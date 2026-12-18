@@ -4,6 +4,7 @@
 // line from the reviewer can authorize a PASS (see reviewVerdict below).
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
+import { coalesceReplies } from "./reply-coalesce.mjs";
 const BOLD = "(?:\\*\\*|__)?";
 /** The bold-tolerant verdict prefix, shared with agent-duties / watch-sets: `VERDICT:`, `**VERDICT:**`, `VERDICT: **…**` (matches empty). */
 export const VERDICT_PREFIX_SRC = `${BOLD}[ \\t]*(?:VERDICT[ \\t]*:[ \\t]*${BOLD}[ \\t]*)?`;
@@ -82,6 +83,30 @@ function profileKind(profile) {
   for (const f of IMPL_FAMILY_SET) if (key === f || key.startsWith(`${f}-`)) return "impl";
   if (REVIEW_PROFILE_RE.test(p)) return "review";
   return null;
+}
+
+/** Assistant evidence for just the latest review turn. A tool call separates
+ * messages, not turns. Never splice two messages into a single verdict line.
+ * A null result means the page may hide earlier evidence (including a FAIL). */
+export function reviewTurnText(timeline) {
+  const entries = Array.isArray(timeline) ? timeline : timeline?.entries ?? [];
+  let start = entries.length;
+  let turnId;
+  while (start > 0) {
+    const e = entries[start - 1];
+    if ((e?.item ?? e)?.type === "user_message") break;
+    if (start < entries.length && e?.turnEnd) break;
+    if (turnId != null && e?.turnId != null && turnId !== e.turnId) break;
+    turnId ??= e?.turnId;
+    start--;
+  }
+  if (!start && timeline?.hasOlder) return null;
+  const parts = [];
+  for (const e of coalesceReplies(entries.slice(start))) {
+    const item = e?.item ?? e;
+    if (item?.type === "assistant_message" && item.text) parts.push(item.text);
+  }
+  return parts.join("\n");
 }
 
 /** Display the first FAIL, otherwise only an unambiguous PASS. */
@@ -169,16 +194,33 @@ function scanVerdicts(text) {
   return { entries, malformedFail };
 }
 
+// Some code reviewers supply both the requested C/H/M/L verdict and a plain
+// H/M/L copy for older consumers. Only a zero critical count can be dropped
+// losslessly. Compare the remaining counts and target byte-for-byte (idea-2727).
+function passKey(entry) {
+  const line = entry.line.trim();
+  if (entry.verdict.hash.startsWith("plan:")) return line;
+  return line.replace(/^VERDICT: PASS 0\/(?=\d+\/\d+\/\d+ )/, "PASS ");
+}
+
 function effectiveVerdict(text) {
   const { entries, malformedFail } = scanVerdicts(text);
   const fail = entries.find(x => x.verdict.verdict === "FAIL");
   if (fail) return fail;
   if (malformedFail) return null;
   // Preserve lone legacy lines for display. Among multiple PASS attempts only
-  // complete numeric lines count, and two such lines are still ambiguous.
+  // complete numeric lines count. Distinct spellings can fold to the same counts.
   if (entries.length === 1) return entries[0];
-  const passes = entries.filter(typedReview);
-  return passes.length === 1 ? passes[0] : null;
+  const [first, ...rest] = entries.filter(typedReview);
+  if (!first) return null;
+  const key = passKey(first);
+  let selected = first;
+  for (const entry of rest) {
+    if (passKey(entry) !== key) return null;
+    // Prefer the last equivalent format, keeping the original for identical repeats.
+    if (entry.line.trim() !== selected.line.trim()) selected = entry;
+  }
+  return selected;
 }
 
 /** A typed review from the reviewer's own final. Legacy letters and path-only docs

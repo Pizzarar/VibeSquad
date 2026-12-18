@@ -2849,3 +2849,62 @@ test("idea-673: a control extend pushes the wait deadline out and refreshes the 
     assert.equal(existsSync(path.join(w2.outDir, CONTROL_FILE)), true, "another run's control is left alone");
   } finally { await w2.cleanup(); }
 });
+
+test("idea-2626: a full suite acquired during the final snapshot defers before any stop", async () => {
+  const dir = rsDir(), clock = fakeClock();
+  const w = await world({ envExtra: { VIBESQUAD_TEST_LOCK_DIR: dir } });
+  const { suitePaths, slotHolder, tryAcquireSlot } = await import("../scripts/suite-lock.mjs");
+  const paths = suitePaths(dir);
+  w.alive.add(555);
+  try {
+    const r = await w.run({ requester: "rn-self" }, [], {
+      now: clock.now, sleep: clock.sleep,
+      httpCall: async (url, o) => {
+        const res = await httpCall(url, o);
+        if (url.endsWith("/agents?full=1")) tryAcquireSlot(paths, { pid: 555, full: true, agentId: "rn-self" });
+        return res;
+      },
+    });
+    assert.equal(r.deferred?.suite.pid, 555);
+    assert.match(r.errors.join(" "), /full suite.*555.*rn-self/i);
+    assert.equal(slotHolder(paths).pid, 555);
+    assert.deepEqual(w.shutdownAuth, []);
+    assert.deepEqual(w.hardKills, []);
+    assert.deepEqual(w.spawned, []);
+    assert.deepEqual(w.drainCalls.map((c) => c.method), ["POST", "DELETE"]);
+  } finally { await w.cleanup(); }
+});
+
+test("idea-2626: healthy idle runner waits on a foreground suite, resumes on release or defers at timeout", async () => {
+  const { suitePaths, tryAcquireSlot, finishSlot } = await import("../scripts/suite-lock.mjs");
+  const { readScriptProgress, progressLine } = await import("../server/restart-request.mjs");
+  for (const mode of ["release", "timeout", "override", "no-wait"]) {
+    const dir = rsDir(), clock = fakeClock();
+    const w = await world({ envExtra: { VIBESQUAD_TEST_LOCK_DIR: dir } });
+    const paths = suitePaths(dir);
+    w.alive.add(555);
+    const slot = tryAcquireSlot(paths, { pid: 555, full: true, agentId: "rn-suite" });
+    let waits = 0;
+    try {
+      const r = await w.run({ waitTimeoutSec: 4, killBackground: mode === "override", wait: mode !== "no-wait" }, [], {
+        now: clock.now, sleep: async (ms) => {
+          if (ms === 2000 && !w.shutdownAuth.length) {
+            waits++;
+            assert.match(progressLine(readScriptProgress(w.outDir), clock.now()), /full suite.*555.*rn-suite/i);
+            if (mode === "release") finishSlot(paths, slot);
+          }
+          await clock.sleep(ms);
+        },
+      });
+      assert.equal(waits, mode === "timeout" ? 2 : mode === "release" ? 1 : 0, mode);
+      if (mode === "timeout") {
+        assert.equal(r.deferred?.suite.pid, 555);
+        assert.deepEqual(w.shutdownAuth, []);
+        assert.deepEqual(w.spawned, []);
+      } else {
+        assert.equal(r.ok, true, JSON.stringify(r.errors));
+        assert.equal(w.shutdownAuth.length, 1);
+      }
+    } finally { await w.cleanup(); }
+  }
+});

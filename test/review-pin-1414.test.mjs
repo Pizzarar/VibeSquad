@@ -75,7 +75,7 @@ function harness({ usage = [], cappedProviders = {} } = {}) {
   return { spawn, stop };
 }
 
-const LABELS = (profile, extra = {}) => ({ team: "vibesquad", lane: "vibesquad", role: "worker", profile, ...extra });
+const LABELS = (profile, extra = {}) => ({ team: "vibesquad", lane: "vibesquad", role: "worker", profile, writer: "glm", ...extra });
 const OV = (provider, model) => ({
   [ROUTE_OVERRIDE_LABEL]: [provider && `provider=${provider}`, model && `model=${model}`].filter(Boolean).join(" "),
 });
@@ -130,7 +130,7 @@ test(
       );
       assert.equal(p.config.provider, "claude");
       assert.equal(p.config.model, "claude-sonnet-5-5");
-      assert.match(p.labels[ROUTE_LABEL], /reason=override /);
+      assert.match(p.labels[ROUTE_LABEL], /reason=override\+skip-writer-family:glm /);
 
       // 2. model=sonnet only (short alias, no provider)
       const m = await h.spawn(
@@ -139,7 +139,7 @@ test(
       );
       assert.equal(m.config.provider, "claude");
       assert.equal(m.config.model, "sonnet");
-      assert.match(m.labels[ROUTE_LABEL], /reason=override /);
+      assert.match(m.labels[ROUTE_LABEL], /reason=override\+skip-writer-family:glm /);
 
       // 3. provider=claude + model=sonnet
       const pm = await h.spawn(

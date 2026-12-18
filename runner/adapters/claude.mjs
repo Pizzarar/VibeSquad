@@ -57,7 +57,7 @@ export function drainHookSettings(drainFile, script = DRAIN_HOOK_SCRIPT, { gitGu
 }
 // One definition (runner/git-guard.mjs), shared with runner.mjs agentEnv's PATH gate (idea-888); the hook stays as defense in depth.
 export { isWorkerAgent } from '../git-guard.mjs';
-import { isWorkerAgent, isLeadAgent } from '../git-guard.mjs';
+import { isWorkerAgent, usesSourceGuard } from '../git-guard.mjs';
 // Extras are opt-in: a profile with mcpExtras:["playwright"] (server/profiles.mjs; the backend stamps it as the vs.mcp label)
 // or any agent labelled vs.mcp=playwright (comma list).
 export const wantsExtra = (meta = {}, name) => String(meta.labels?.['vs.mcp'] ?? '').split(',').map((s) => s.trim().toLowerCase()).includes(name);
@@ -114,8 +114,8 @@ export function createClaudeAdapter({ spawnImpl, command = 'claude', mcp = true,
       args.push('--permission-mode', effectivePermissionMode(meta));
       if (CLAUDE_EFFORTS.includes(meta.thinkingOptionId)) args.push('--effort', meta.thinkingOptionId);
       const gitGuard = isWorkerAgent(meta, env);
-      const sourceGuard = isLeadAgent(meta, env);
-      if (sourceGuard && !env?.VS_ROLE) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
+      const sourceGuard = usesSourceGuard(meta, env);
+      if (sourceGuard && !env?.VS_ROLE && (meta.role || meta.labels?.role)) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
       args.push('--settings', pluginsOffSettings(os.homedir(), drainFile || gitGuard || sourceGuard ? { hooks: drainHookSettings(drainFile, DRAIN_HOOK_SCRIPT, { gitGuard, sourceGuard }) } : {}));
       if (mcp) {
         const spec = mcpServerSpec({ env, path: mcpPath });

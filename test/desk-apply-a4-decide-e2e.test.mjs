@@ -1,0 +1,380 @@
+// @desk A4 (docs/PLAN_DESK_ONE_TAP_APPLY.md): Decide "Proposals waiting for you" on fixtures only.
+// Non-hub lane (efi / main-game), 8s Undo, stale revision refused with a diff, project tab filter, 3 viewports.
+// Note: at <=600px the app swaps in the Phone cockpit (src/PhoneCockpit.tsx), which has no Decide desk, so the narrowest Decide width is 601px.
+// A Playwright/browser SKIP is not a pass: when the browser is unavailable this test FAILS unless VS_ALLOW_E2E_SKIP=1.
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { createReadStream, existsSync, mkdirSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason, withStepTimeout, closeBrowser, closeServer } from "../scripts/ui-overlap/env.mjs";
+
+const SHOTS = process.env.A4_SHOTS_DIR || path.join(os.homedir(), ".cache", "vs-test-tmp", "desk-apply-a4", "shots");
+const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
+let pw, exe, server, baseUrl, browser, unavailable, state;
+const promise = (units) => ({ kind: "deliver", direction: "Ship the fixture", spendingLimit: { maxUnits: units, maxUsd: 600, maxTokens: 2e6 } });
+const prop = (id, lane, over = {}) => ({ laneId: lane, authorizationState: "none", proposal: { id, title: `Fixture ${id}`, summary: "S", status: "open", revision: 2, promise: promise(11), ...over } });
+
+function reset() {
+  state = {
+    authorizeCalls: [],
+    // Squad -> proposals. efi lane main-game is a non-hub lane.
+    proposals: {
+      efi: [prop("prop-aaaa0001", "main-game"), prop("prop-aaaa0002", "ui-lab"), prop("prop-aaaa0003", "main-game", { promise: undefined }), prop("prop-aaaa0004", "main-game", { status: "rejected" })],
+      site: [prop("prop-bbbb0001", "site-polish")],
+      vibesquad: [],
+    },
+  };
+}
+const pending = (team) => (state.proposals[team] ?? []).filter((i) => i.proposal.status === "open" && i.proposal.promise && i.authorizationState !== "authorized");
+const json = (res, code, body) => { res.statusCode = code; res.setHeader("content-type", "application/json"); res.end(JSON.stringify(body)); };
+
+before(async () => {
+  pw = resolvePlaywright({ npx: false });
+  exe = findBrowser();
+  const why = browserSkipReason({ pw, exe });
+  if (why) { unavailable = why; return; }
+  await withStepTimeout("ensureDist", () => ensureDist(), 330_000);
+  mkdirSync(SHOTS, { recursive: true });
+  reset();
+  const dist = path.join(REPO_ROOT, "dist");
+  server = createServer((req, res) => {
+    const u = new URL(req.url ?? "/", "http://127.0.0.1");
+    const p = decodeURIComponent(u.pathname);
+    if (p === "/__vibesquad/decisions") return json(res, 200, { ok: true, items: [], count: 0, agentsOk: true, generatedAt: new Date().toISOString() });
+    if (p === "/__vibesquad/log") return json(res, 200, []);
+    if (p === "/api/teams" && state.asleepSite) {
+      const lanes = (id) => [{ id, name: "Hub", hub: true }, { id: `${id}-l`, name: "Lane", code: "lan" }];
+      const t = (id, name, extra = {}) => ({ id, name, color: "#58a6ff", paths: [], lanes: lanes(id), ...extra });
+      return json(res, 200, { teams: [t("vibesquad", "VibeSquad"), t("efi", "Main Game Project"), t("site", "Site", { folder: "Backlog" })], folders: [{ name: "Backlog", asleep: true }], revision: "a4-asleep" });
+    }
+    if (p === "/__vibesquad/proposals/find") {
+      const team = u.searchParams.get("teamId"), id = u.searchParams.get("proposalId");
+      if (u.searchParams.get("pending") === "1") {
+        if (state.failPending) return json(res, 500, { ok: false, error: "fixture proposals down" });
+        const items = pending(team);
+        if (state.delayMs) return void setTimeout(() => json(res, 200, { ok: true, items }), state.delayMs);
+        return json(res, 200, { ok: true, items });
+      }
+      const hit = (state.proposals[team] ?? []).find((i) => i.proposal.id === id);
+      return hit ? json(res, 200, { ok: true, ...hit }) : json(res, 404, { ok: false, error: "not found" });
+    }
+    if (p === "/__vibesquad/proposals/authorize" && req.method === "POST") {
+      let raw = ""; req.on("data", (c) => { raw += c; });
+      req.on("end", () => {
+        const body = JSON.parse(raw || "{}");
+        state.authorizeCalls.push(body);
+        const hit = Object.values(state.proposals).flat().find((i) => i.proposal.id === body.proposalId);
+        if (!hit) return json(res, 404, { ok: false, error: "unknown proposal" });
+        if (hit.proposal.revision !== body.revision) return json(res, 409, { ok: false, error: `Revision changed: r${body.revision} is now r${hit.proposal.revision}` });
+        hit.authorizationState = "authorized"; hit.proposal.buildAuthorization = { revision: body.revision };
+        json(res, 200, { ok: true });
+      });
+      return;
+    }
+    const fp = path.join(dist, p === "/" ? "index.html" : p);
+    if (!existsSync(fp) || statSync(fp).isDirectory()) { res.statusCode = 404; res.end("nf"); return; }
+    res.setHeader("content-type", MIME[path.extname(fp).toLowerCase()] ?? "application/octet-stream");
+    createReadStream(fp).on("error", () => { res.statusCode = 404; res.end(); }).pipe(res);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  browser = await withStepTimeout("chromium.launch", () => pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: 45_000 }), 47_000);
+});
+after(async () => { await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]); });
+
+async function open(viewport, query = "", { waitProposals = true } = {}) {
+  const context = await browser.newContext({ viewport });
+  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); }catch{}`);
+  const page = await context.newPage();
+  page.setDefaultTimeout(30_000);
+  await page.goto(`${baseUrl}/?demo=&view=decisions${query}`, { waitUntil: "domcontentloaded" });
+  await page.getByTestId("boring-decision-desk").waitFor({ timeout: 20_000 });
+  if (waitProposals) await page.getByTestId("boring-proposals-waiting").waitFor({ timeout: 20_000 });
+  return { context, page };
+}
+const count = async (page) => ({
+  header: Number(await page.getByTestId("boring-proposals-waiting-count").textContent()),
+  rows: await page.getByTestId("boring-proposals-waiting-row").count(),
+  groups: (await page.locator('[data-testid^="boring-proposals-waiting-group-count-"]').allTextContents()).map(Number),
+});
+
+test("A4 skip guard: browser must be available (a SKIP is not a pass)", (t) => {
+  if (unavailable && process.env.VS_ALLOW_E2E_SKIP !== "1") assert.fail(`browser e2e unavailable: ${unavailable}`);
+  if (unavailable) t.skip(unavailable);
+});
+
+for (const vp of [{ name: "1440x900", width: 1440, height: 900 }, { name: "1280x720", width: 1280, height: 720 }, { name: "narrow-601", width: 601, height: 844 }]) {
+  test(`A4 Decide proposals section renders ${vp.name}, no overflow, header count == rows`, { timeout: 120_000 }, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    reset();
+    const { context, page } = await open(vp);
+    try {
+      const c = await count(page);
+      // Only open + promised + unauthorized rows: 2 efi + 1 site (no-promise and rejected are excluded).
+      assert.equal(c.rows, 3);
+      assert.equal(c.header, c.rows, "header count equals rows");
+      assert.equal(c.groups.reduce((a, b) => a + b, 0), c.rows, "per-squad counts sum to the header");
+      assert.ok(await page.locator('[data-proposal-id="prop-aaaa0001"][data-revision="2"]').first().isVisible());
+      assert.match(await page.locator('[data-testid="proposal-apply-btn"]').first().textContent(), /^Apply · prop-/);
+      assert.equal(await page.locator("body").evaluate((b) => b.scrollWidth <= window.innerWidth + 1), true, "no horizontal overflow");
+      await page.screenshot({ path: path.join(SHOTS, `decide-${vp.name}.png`) });
+    } finally { await context.close(); }
+  });
+}
+
+test("A4 project tab filter keeps header, group and tab counts consistent", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  reset();
+  const { context, page } = await open({ width: 1440, height: 900 });
+  try {
+    await page.getByTestId("boring-decision-preset-all").click();
+    assert.deepEqual((await count(page)).rows, 3);
+    const pill = page.getByTestId("boring-decision-pill-efi");
+    await pill.click();  // hide efi
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
+    const c = await count(page);
+    assert.equal(c.header, 1); assert.equal(c.rows, 1);
+    assert.match(await page.getByTestId("boring-proposals-waiting-hidden").textContent(), /^2 more/);
+    await pill.click();  // back
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 3);
+    const back = await count(page);
+    assert.equal(back.header, back.rows);
+    assert.equal(await page.locator('[data-testid="boring-proposals-waiting-hidden"]').count(), 0);
+    // Not now removes one row and the header follows.
+    await page.getByTestId("proposal-apply-notnow").first().click();
+    assert.equal((await count(page)).header, 2);
+    assert.equal((await count(page)).rows, 2);
+  } finally { await context.close(); }
+});
+
+test("A4 non-hub lane: Undo within 8s sends nothing, then Apply authorizes the exact revision", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  reset();
+  const { context, page } = await open({ width: 1440, height: 900 });
+  try {
+    const card = page.locator('[data-proposal-id="prop-aaaa0001"]');
+    await card.getByTestId("proposal-apply-btn").click();
+    await card.getByTestId("proposal-apply-wait").waitFor();
+    assert.match(await card.getByTestId("proposal-apply-wait").textContent(), /prop-aaaa0001 r2/);
+    await card.getByTestId("proposal-apply-undo").click();
+    await page.waitForTimeout(9000);
+    assert.deepEqual(state.authorizeCalls, [], "Undo inside the window sends nothing");
+    await card.getByTestId("proposal-apply-btn").click();
+    await card.getByTestId("proposal-apply-state").filter({ hasText: "Authorized r2" }).waitFor({ timeout: 20_000 });
+    assert.equal(state.authorizeCalls.length, 1);
+    assert.deepEqual({ ...state.authorizeCalls[0] }, { lane: "main-game", team: "efi", proposalId: "prop-aaaa0001", revision: 2 });
+    // The authorized row stays visible until a manual refresh, but no longer counts as waiting.
+    const c = await count(page);
+    assert.equal(c.rows, 2); assert.equal(c.header, 2);
+    assert.equal(await page.getByTestId("boring-proposals-authorized-row").count(), 1);
+    await page.getByTestId("boring-proposals-waiting-refresh").click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 2);
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-authorized-row"]').length === 0);
+    const after = await count(page);
+    assert.equal(after.header, 2);
+  } finally { await context.close(); }
+});
+
+test("A4 stale revision: authorize is refused, card shows the diff and never applies silently", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  reset();
+  const { context, page } = await open({ width: 1440, height: 900 });
+  try {
+    const card = page.locator('[data-proposal-id="prop-aaaa0002"]');
+    await card.getByTestId("proposal-apply-btn").click();
+    await card.getByTestId("proposal-apply-wait").waitFor();
+    // The lane edits the promise while the owner is inside the 8s window: r2 -> r3.
+    const hit = state.proposals.efi.find((i) => i.proposal.id === "prop-aaaa0002");
+    hit.proposal.revision = 3; hit.proposal.title = "Fixture prop-aaaa0002 (edited)"; hit.proposal.promise = promise(40);
+    const diff = page.locator('[data-proposal-id="prop-aaaa0002"] [data-testid="proposal-apply-diff"]');
+    await diff.waitFor({ timeout: 25_000 });
+    assert.match(await diff.textContent(), /Changed to r3, review again \(you saw r2\)/);
+    assert.equal(state.authorizeCalls.length, 1);
+    assert.equal(state.authorizeCalls[0].revision, 2, "the bound revision is the one the owner reviewed");
+    assert.equal(hit.authorizationState, "none", "nothing was authorized");
+    assert.equal(await page.locator('[data-proposal-id="prop-aaaa0002"] [data-testid="proposal-apply-btn"]').count(), 0, "no Apply until reviewed");
+    await page.screenshot({ path: path.join(SHOTS, "decide-stale-1440x900.png") });
+    await page.locator('[data-proposal-id="prop-aaaa0002"]').getByTestId("proposal-apply-review").click();
+    await page.locator('[data-proposal-id="prop-aaaa0002"]').getByTestId("proposal-apply-btn").waitFor();
+    assert.equal(state.authorizeCalls.length, 1, "review sends nothing");
+  } finally { await context.close(); }
+});
+
+const pillCount = async (page, id) => Number(await page.getByTestId(`boring-decision-pill-${id}`).locator(".boring-decision-pill-count").textContent());
+
+test("A4 fix1: asleep project whose only work is a proposal gets a pill, All reveals it, counts agree", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  reset(); state.asleepSite = true; state.proposals.efi = [];
+  const { context, page } = await open({ width: 1440, height: 900 });
+  try {
+    const pill = page.getByTestId("boring-decision-pill-site");
+    await pill.waitFor();
+    assert.equal(await pill.getAttribute("data-asleep"), "true", "Site pill sits in the Asleep group");
+    assert.equal(await pillCount(page, "site"), 1, "pill counts its waiting proposal");
+    assert.equal((await count(page)).rows, 0, "asleep project hidden by default");
+    assert.match(await page.getByTestId("boring-proposals-waiting-hidden").textContent(), /^1 more/);
+    await page.getByTestId("boring-decision-preset-all").click();
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
+    const c = await count(page);
+    assert.deepEqual([c.header, c.rows, c.groups], [1, 1, [1]]);
+    assert.equal(await pillCount(page, "site"), 1);
+    await page.screenshot({ path: path.join(SHOTS, "fix1-asleep-all-1440x900.png") });
+  } finally { await context.close(); }
+});
+
+test("A4 fix2: summary and pills never say all clear while proposals wait", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  reset();
+  const { context, page } = await open({ width: 601, height: 844 });
+  try {
+    await page.getByTestId("boring-decision-preset-all").click();
+    const summary = page.getByTestId("boring-decision-summary");
+    assert.equal(await summary.textContent(), "No open decisions · 3 proposals waiting");
+    assert.doesNotMatch(await summary.textContent(), /All clear/);
+    assert.equal(await pillCount(page, "efi"), 2);
+    assert.equal(await pillCount(page, "site"), 1);
+    const c = await count(page);
+    assert.equal(c.header, 3);
+    assert.equal(await pillCount(page, "efi") + await pillCount(page, "site"), c.header, "pills sum to header");
+    await page.getByTestId("boring-decision-pill-efi").click();  // hide efi: summary follows the tab
+    await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
+    assert.equal(await summary.textContent(), "No open decisions · 1 proposal waiting · 2 waiting in projects hidden by the filter");
+    assert.equal(await pillCount(page, "efi"), 2, "hidden project pill still shows its work");
+    await page.screenshot({ path: path.join(SHOTS, "fix2-summary-601x844.png") });
+    state.proposals.efi = []; state.proposals.site = [];
+    await page.getByTestId("boring-proposals-waiting-refresh").click();
+    await page.getByTestId("boring-proposals-waiting").waitFor({ state: "detached" });
+    assert.equal(await summary.textContent(), "All clear across Squads");
+  } finally { await context.close(); }
+});
+
+test("A4 fix3: authorized card drops from header, group and pill counts at once; mid-Undo card keeps counting", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  reset();
+  const { context, page } = await open({ width: 1440, height: 900 });
+  try {
+    await page.getByTestId("boring-decision-preset-all").click();
+    const card = page.locator('[data-proposal-id="prop-aaaa0001"]');
+    await card.getByTestId("proposal-apply-btn").click();
+    await card.getByTestId("proposal-apply-wait").waitFor();
+    let c = await count(page);
+    assert.equal(c.header, 3, "mid-Undo card still counts and stays visible");
+    assert.equal(await card.count(), 1);
+    await card.getByTestId("proposal-apply-state").filter({ hasText: "Authorized r2" }).waitFor({ timeout: 20_000 });
+    await page.waitForFunction(() => document.querySelector('[data-testid="boring-proposals-waiting-count"]')?.textContent === "2");
+    c = await count(page);
+    assert.equal(c.rows, 2, "waiting heading holds only waiting cards");
+    assert.equal(c.header, c.rows, "header equals waiting rows");
+    const done = page.getByTestId("boring-proposals-authorized-row");
+    assert.equal(await done.count(), 1, "authorized card stays visible in its own group");
+    assert.equal(await page.getByTestId("boring-proposals-authorized-count").textContent(), "1");
+    assert.match(await page.getByTestId("boring-proposals-authorized-heading").textContent(), /^Just authorized/);
+    assert.ok(await done.locator('[data-proposal-id="prop-aaaa0001"]').isVisible());
+    assert.equal(await page.locator('[data-testid="boring-proposals-waiting-row"] [data-proposal-id="prop-aaaa0001"]').count(), 0, "not under waiting");
+    assert.deepEqual(c.groups.slice().sort(), [1, 1]);
+    assert.equal(await pillCount(page, "efi"), 1);
+    assert.equal(await page.getByTestId("boring-decision-summary").textContent(), "No open decisions · 2 proposals waiting");
+    await page.screenshot({ path: path.join(SHOTS, "fix3-authorized-1440x900.png") });
+  } finally { await context.close(); }
+});
+
+test("A4 R3 M1: filters hiding every pending proposal never show all clear; one tap reveals them", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const [name, vp, light] of [["1440-dark", { width: 1440, height: 900 }, false], ["1280-light", { width: 1280, height: 720 }, true], ["601-dark", { width: 601, height: 844 }, false]]) {
+    reset(); state.asleepSite = true; state.proposals.efi = [];
+    const { context, page } = await open(vp);
+    try {
+      if (light) await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      const summary = page.getByTestId("boring-decision-summary");
+      await page.getByTestId("boring-decision-pill-site").waitFor();
+      await page.waitForFunction(() => /waiting in projects hidden/.test(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""));
+      let text = await summary.textContent();
+      assert.doesNotMatch(text, /All clear/, `${name}: no all-clear while hidden work exists`);
+      assert.equal(text, "No open decisions · 1 waiting in projects hidden by the filter");
+      await page.screenshot({ path: path.join(SHOTS, `r3-m1-hidden-${name}.png`) });
+      await page.getByTestId("boring-proposals-waiting-show-hidden").click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
+      assert.equal(await summary.textContent(), "No open decisions · 1 proposal waiting");
+      // Hide every project again (none selected) and use the summary's own control.
+      await page.getByTestId("boring-decision-pill-site").click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 0);
+      assert.doesNotMatch(await summary.textContent(), /All clear/);
+      await page.getByTestId("boring-decision-summary-show-hidden").click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
+    } finally { await context.close(); }
+  }
+});
+
+test("A4 R4 M1: delayed first proposals response shows Checking, never all clear, then the result", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const [name, vp, light] of [["1440-dark", { width: 1440, height: 900 }, false], ["601-light", { width: 601, height: 844 }, true]]) {
+    reset(); state.asleepSite = true; state.proposals.efi = []; state.delayMs = 1500;
+    const { context, page } = await open(vp, "", { waitProposals: false });
+    try {
+      if (light) await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      const summary = page.getByTestId("boring-decision-summary");
+      // Sample the summary continuously until it settles: "All clear" must never appear.
+      await page.evaluate(() => {
+        window.__seen = [];
+        const tick = () => { window.__seen.push(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""); };
+        tick(); window.__seenH = setInterval(tick, 20);
+      });
+      await page.waitForFunction(() => /Checking for proposals/.test(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""), null, { timeout: 5_000 });
+      await page.screenshot({ path: path.join(SHOTS, `r4-m1-checking-${name}.png`) });
+      await page.waitForFunction(() => /waiting in projects hidden/.test(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""), null, { timeout: 20_000 });
+      const seen = await page.evaluate(() => { clearInterval(window.__seenH); return window.__seen; });
+      assert.ok(seen.some((x) => /Checking for proposals/.test(x)), `${name}: saw checking`);
+      assert.ok(!seen.some((x) => /All clear/.test(x)), `${name}: never all clear (${[...new Set(seen)].join(" | ")})`);
+      assert.equal(await summary.textContent(), "No open decisions · 1 waiting in projects hidden by the filter");
+      // Polls and manual refresh never flash all clear or checking again.
+      await page.evaluate(() => { window.__seen = []; window.__seenH = setInterval(() => window.__seen.push(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""), 20); });
+      await page.getByTestId("boring-decision-summary-show-hidden").click();
+      await page.getByTestId("boring-proposals-waiting-refresh").click();
+      await page.waitForTimeout(2_200);
+      const after = await page.evaluate(() => { clearInterval(window.__seenH); return window.__seen; });
+      assert.ok(!after.some((x) => /All clear|Checking/.test(x)), `${name}: no flash on refresh (${[...new Set(after)].join(" | ")})`);
+      await page.screenshot({ path: path.join(SHOTS, `r4-m1-resolved-${name}.png`) });
+    } finally { await context.close(); }
+  }
+});
+
+test("A4 R4 M1: delayed response with zero pending proposals shows all clear only after it resolves", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  reset(); state.proposals = { efi: [], site: [], vibesquad: [] }; state.delayMs = 1200;
+  const { context, page } = await open({ width: 1440, height: 900 }, "", { waitProposals: false });
+  try {
+    const summary = page.getByTestId("boring-decision-summary");
+    await page.waitForFunction(() => /Checking for proposals/.test(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""), null, { timeout: 5_000 });
+    assert.equal(await page.getByTestId("boring-decision-empty-checking").count(), 1, "empty state also says checking");
+    assert.doesNotMatch(await page.getByTestId("boring-decision-empty").textContent(), /Lanes are running/);
+    await page.waitForFunction(() => /All clear across Squads/.test(document.querySelector('[data-testid="boring-decision-summary"]')?.textContent ?? ""), null, { timeout: 20_000 });
+    assert.equal(await summary.textContent(), "All clear across Squads");
+  } finally { await context.close(); }
+});
+
+test("A4 R4 M1: failed proposals check shows Couldn't check with Retry, never all clear; retry recovers", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  for (const [name, vp, light] of [["1440-dark", { width: 1440, height: 900 }, false], ["601-light", { width: 601, height: 844 }, true]]) {
+    reset(); state.failPending = true; state.proposals = { efi: [prop("prop-aaaa0001", "main-game")], site: [], vibesquad: [] };
+    const { context, page } = await open(vp);
+    try {
+      if (light) await page.evaluate(() => { document.documentElement.dataset.theme = "light"; });
+      const summary = page.getByTestId("boring-decision-summary");
+      await page.getByTestId("boring-proposals-waiting-error").first().waitFor();
+      assert.match(await summary.textContent(), /Couldn't check proposals/);
+      assert.doesNotMatch(await summary.textContent(), /All clear/);
+      assert.doesNotMatch(await page.getByTestId("boring-decision-empty").textContent(), /Lanes are running/);
+      const retry = page.getByTestId("boring-proposals-waiting-refresh");
+      assert.equal((await retry.textContent()).trim(), "Retry");
+      await page.screenshot({ path: path.join(SHOTS, `r4-m1-error-${name}.png`) });
+      state.failPending = false;
+      await retry.click();
+      await page.waitForFunction(() => document.querySelectorAll('[data-testid="boring-proposals-waiting-row"]').length === 1);
+      assert.equal(await page.getByTestId("boring-proposals-waiting-error").count(), 0);
+      assert.doesNotMatch(await summary.textContent(), /All clear|Couldn't check/);
+    } finally { await context.close(); }
+  }
+});

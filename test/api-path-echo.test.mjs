@@ -13,6 +13,7 @@ const dirs = [];
 const tmp = (p) => { const d = mkdtempSync(path.join(os.tmpdir(), p)); dirs.push(d); return d; };
 const HOME = tmp("vs-echo-home-");
 const ROOT = tmp("vs-echo-root-");
+fs.mkdirSync(path.join(HOME, "runner", "agents"), { recursive: true });
 process.env.VIBESQUAD_HOME = HOME;
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
 delete process.env.VIBESQUAD_TEAMS_FILE;

@@ -14,6 +14,7 @@ import { createAcpAdapter } from '../runner/adapters/acp.mjs';
 import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { gitArgvViolation, isScratchRepo } from '../runner/git-guard.mjs';
 import { agentEnv } from '../runner/runner.mjs';
+import { codexHookDecision } from '../runner/codex-hook.mjs';
 import { agyHookDecision } from '../runner/agy-hook.mjs';
 import { sourceArgvRefusal, sourceCommandRefusal, sourceToolRefusal } from '../runner/source-guard.mjs';
 
@@ -115,6 +116,24 @@ for (const [id, { commandHook, editPermissionConfig }] of [...Object.entries(PRO
     }
   });
 }
+
+test('R17: Codex and ACP install main-checkout guards without a current lead role', { skip: !posix }, () => {
+  for (const role of [undefined, 'former-lead']) {
+    for (const id of ['codex', 'opencode']) {
+      const hook = PROVIDERS[id].commandHook;
+      const call = launch(id, hook, role);
+      if (id === 'codex') {
+        const config = JSON.parse(call.env.CODEX_CONFIG);
+        assert.equal(config.hooks.PreToolUse[0].matcher, '*');
+        assert.equal(config.features.unified_exec_tty, false);
+        const edit = { tool_name: 'Write', cwd: main, tool_input: { file_path: 'src/blocked' } };
+        assert.equal(codexHookDecision(edit, { env: call.env })?.hookSpecificOutput.permissionDecision, 'deny');
+      }
+      assert.match(run(call, hook, main, 'git commit -m blocked'), /commit in a worktree/);
+      assert.match(run(call, hook, main, 'git update-ref refs/heads/master HEAD'), /commit in a worktree/);
+    }
+  }
+});
 
 test('B1 PATH handles expanded argv, fails closed and drops the shim across roles', { skip: !posix }, () => {
   const env = agentEnv('fixture', { labels: { role: 'brainstorm' } }, base);

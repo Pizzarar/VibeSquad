@@ -16,7 +16,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { MAX_WIN_CMD_LEN, SCRATCH_MANAGED_MARKER, buildPsWrapper, encodePowerShell, scratchNameOf } from "../cli/remote.mjs";
@@ -33,8 +33,10 @@ import {
   removeTreeNoFollow,
   resolveManagedScratchRoot,
   resolveManagedWorktreeRoot,
+  sweepBases,
   worktreeDirt,
 } from "./team-worktrees.mjs";
+import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 
@@ -57,6 +59,7 @@ export const LOCAL_HOST = "local";
 /** Size walk caps (list + sweep): a 300 GB cargo target/ is reported as ">= N" instead of walked to the end. */
 export const SCRATCH_SIZE_MAX_ENTRIES = 200_000;
 export const SCRATCH_SIZE_MAX_MS = 5_000;
+const SCRATCH_TTL_MS = 48 * 60 * 60_000;
 /** Remote scripts: units per `vs remote` call, and the per-call timeout. */
 export const REMOTE_SCRATCH_BATCH = 6;
 export const REMOTE_SCRATCH_TIMEOUT_SEC = 300;
@@ -456,28 +459,35 @@ export function scratchRepoRootFor({ project, cwdRepoRoot = null, sanctuaryRepos
 // ── size ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Bytes under `abs` (never following links), capped by entries and time: { bytes, capped }. */
-export function scratchDirBytes(abs, { maxEntries = SCRATCH_SIZE_MAX_ENTRIES, maxMs = SCRATCH_SIZE_MAX_MS, clock = Date.now } = {}) {
+export function scratchDirBytes(abs, { maxEntries = SCRATCH_SIZE_MAX_ENTRIES, maxMs = SCRATCH_SIZE_MAX_MS, clock = Date.now, withActivity = false } = {}) {
   const t0 = clock();
   let bytes = 0;
   let seen = 0;
+  let newestActivityMs = -Infinity;
+  let readable = true;
+  const result = (capped) => ({ bytes, capped, ...(withActivity ? { newestActivityMs: readable && !capped ? newestActivityMs : null } : {}) });
   const stack = [abs];
   while (stack.length) {
-    if (++seen > maxEntries || clock() - t0 > maxMs) return { bytes, capped: true };
+    if (++seen > maxEntries || clock() - t0 > maxMs) return result(true);
     const p = stack.pop();
     let st;
     try {
       st = lstatSync(p);
     } catch {
+      readable = false;
       continue;
     }
+    if (withActivity) newestActivityMs = Math.max(newestActivityMs, st.mtimeMs, st.ctimeMs);
     if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
       try {
         for (const name of readdirSync(p)) stack.push(join(p, name));
-      } catch {}
+      } catch {
+        readable = false;
+      }
     } else bytes += st.size;
   }
-  return { bytes, capped: false };
+  return result(false);
 }
 
 export function formatBytes(n) {
@@ -536,9 +546,9 @@ export function procHoldersOf(dir, { procRoot = "/proc" } = {}) {
 }
 
 /** Default open-handle probe: Linux /proc scan; Windows [] (the rename into .trash fails on an open handle); else null. */
-export function defaultHoldersOf(dir, { platform = process.platform } = {}) {
+export function defaultHoldersOf(dir, { platform = process.platform, reportOnly = false } = {}) {
   if (platform === "linux") return procHoldersOf(dir);
-  if (platform === "win32") return [];
+  if (platform === "win32" && !reportOnly) return [];
   return null;
 }
 
@@ -570,7 +580,7 @@ function isBareGitDirAt(dir) {
   });
 }
 
-export function scratchDirt(dir, { git = defaultGit, maxDirs = SCRATCH_DIRT_MAX_DIRS } = {}) {
+export function scratchDirt(dir, { git = defaultGit, maxDirs = SCRATCH_DIRT_MAX_DIRS, review = false } = {}) {
   const repos = [];
   const stack = [dir];
   let scanned = 0;
@@ -627,6 +637,16 @@ export function scratchDirt(dir, { git = defaultGit, maxDirs = SCRATCH_DIRT_MAX_
     }
     if (ahead) return { dirty: true, reason: "unpushed" };
     if (stash) return { dirty: true, reason: "stashed" };
+    if (review) {
+      // A pushed commit (or one subsequently reset away) is still review work.
+      try {
+        const log = git([...lp, "reflog", "show", "--all", "--format=%H%x09%gs"], r);
+        if (!hasHead || !log?.trim()) return { dirty: true, reason: "unreadable" };
+        if (reflogHasOwnCommit(log)) return { dirty: true, reason: "own-commit" };
+      } catch {
+        return { dirty: true, reason: "unreadable" };
+      }
+    }
   }
   return { dirty: false, reason: null };
 }
@@ -677,8 +697,102 @@ export function scratchMergedState(rec, { git = defaultGit, cache = new Map() } 
   if (PROTECTED.has(rec.branch.toLowerCase()) || rec.branch === ctx.def.name) return { merged: null, reason: "default-branch" };
   const tip = branchTip(rec.repoRoot, rec.branch, git);
   if (!tip) return { merged: null, reason: "branch-missing" };
-  const m = mergedStatus(rec.repoRoot, tip, ctx.def.refs, { git, treeCache: ctx.treeCache });
+  const m = mergedStatus(rec.repoRoot, tip, sweepBases(ctx.def), { git, treeCache: ctx.treeCache });
   return { merged: m.merged, how: m.how, tip, reason: m.merged ? null : "unmerged", ctx };
+}
+
+/** A missing commit tip is ambiguous. Require both exact refs to return Git's documented 'missing' status. */
+function scratchBranchMissing(rec, { git, cache }) {
+  const { repoRoot, branch } = rec;
+  if (!repoRoot || !branch || PROTECTED.has(branch.toLowerCase())) return false;
+  const ctx = repoContext(cache, repoRoot, git);
+  if (ctx.error || !ctx.def.refs.length || branch === ctx.def.name) return false;
+  try {
+    const top = git(["rev-parse", "--show-toplevel"], repoRoot)?.trim();
+    if (!top || keyOf(top) !== keyOf(repoRoot)) return false;
+    const localRef = `refs/heads/${branch}`;
+    git(["check-ref-format", localRef], repoRoot);
+    for (const ref of [localRef, `refs/remotes/origin/${branch}`]) {
+      try {
+        git(["show-ref", "--exists", ref], repoRoot);
+        return false;
+      } catch (e) {
+        if (e?.status !== 2 || e.signal) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// idea-2791: older copies recorded the scratch name itself. A creator can
+// change cwd, so neither the folder nor a stripped name proves deletion.
+const REVIEW_SUFFIX = /-(?:review|ux\d*)(?:-(?:review|r\d+))*$/i;
+export const isReviewScratch = unit => REVIEW_SUFFIX.test(unit);
+
+function legacyReviewSources(rec, creatorCwds, worktreeRoot) {
+  const candidates = new Set();
+  const cwd = creatorCwds?.get(rec.createdBy);
+  if (worktreeRoot && typeof cwd === "string" && isAbsolute(cwd)) {
+    const rel = relative(join(worktreeRoot, rec.project), cwd);
+    const unit = rel.split(sep)[0];
+    if (!isAbsolute(rel) && unit && unit !== ".." && unit !== rec.unit) candidates.add(unit);
+  }
+  const stripped = rec.unit.replace(REVIEW_SUFFIX, "");
+  if (stripped) candidates.add(stripped);
+  return candidates;
+}
+
+function reviewState(rec, { git, cache, creatorCwds, worktreeRoot }) {
+  const unknown = { reason: "review-unknown" };
+  const { repoRoot, unit } = rec;
+  if (!repoRoot || !rec.branch) return unknown;
+  const ctx = repoContext(cache, repoRoot, git);
+  if (!ctx.def?.refs.length) return unknown;
+  try {
+    if (keyOf(git(["rev-parse", "--show-toplevel"], repoRoot).trim()) !== keyOf(repoRoot)) return unknown;
+    // Check both exact refs. A failed local lookup must not fall through to a
+    // merged remote, or a missing source be inferred from an arbitrary error.
+    const tips = (branch, inferred = false) => {
+      try {
+        git(["check-ref-format", "refs/heads/" + branch], repoRoot);
+      } catch (e) {
+        // A folder name need not be a valid ref. Only skip a confirmed invalid name.
+        if (inferred && e.status === 1 && !e.signal) return [];
+        throw e;
+      }
+      const found = [];
+      for (const ref of ["refs/heads/" + branch, "refs/remotes/origin/" + branch]) {
+        try {
+          git(["show-ref", "--exists", ref], repoRoot);
+        } catch (e) {
+          if (e.status === 2 && !e.signal) continue;
+          throw e;
+        }
+        found.push(git(["rev-parse", "--verify", ref + "^{commit}"], repoRoot).trim());
+      }
+      return [...new Set(found)];
+    };
+    // Only an explicitly recorded source can be recognized after deletion.
+    const legacy = rec.branch === unit;
+    const candidates = legacy ? legacyReviewSources(rec, creatorCwds, worktreeRoot) : [rec.branch];
+    const merged = tip => mergedStatus(repoRoot, tip, sweepBases(ctx.def), { git, treeCache: ctx.treeCache }).merged;
+    for (const source of candidates) {
+      const upstream = tips(source, legacy);
+      if (legacy && !upstream.length) continue;
+      if (PROTECTED.has(source.toLowerCase()) || source === ctx.def.name) return unknown;
+      const own = tips(unit);
+      if (own.length && (branchHasOwnCommit(repoRoot, unit, { git }) !== false || !own.every(merged))) {
+        return { source, reason: "review-branch-held" };
+      }
+      if (!upstream.every(merged)) return { source, reason: "review-source-unmerged" };
+      return { source, done: true, reason: upstream.length ? "review-source-merged" : "review-source-missing" };
+    }
+    return { reason: "review-source-unknown" };
+  } catch {
+    return unknown;
+  }
 }
 
 // ── sweep ────────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -689,6 +803,41 @@ const createdAtMs = (rec) => {
   if (!Number.isFinite(Date.parse(String(rec?.createdAt ?? "")))) return NaN;
   return Math.max(...ts);
 };
+
+/** Marked projects can contain units created before their registry record was written. */
+function* markedLocalUnits(root) {
+  const dirs = (dir) => {
+    try {
+      return readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith("."));
+    } catch {
+      return [];
+    }
+  };
+  for (const { name: project } of dirs(root)) {
+    const path = join(root, project);
+    try {
+      if (scratchNameOf(project, "project") !== project || !lstatSync(join(path, SCRATCH_MANAGED_MARKER), { throwIfNoEntry: false })?.isFile()) continue;
+    } catch {
+      continue;
+    }
+    for (const { name: unit } of dirs(path)) yield { host: LOCAL_HOST, project, unit };
+  }
+}
+
+/** The registry listing skips unreadable entries and links. Confirm absence without following those links. */
+function scratchRegistryEntry(root, { project, unit }) {
+  if (scratchNameOf(unit, "unit") !== unit) return null;
+  let parent = root;
+  for (const name of [SCRATCH_REGISTRY_DIR, LOCAL_HOST, project]) {
+    parent = join(parent, name);
+    const st = lstatSync(parent, { throwIfNoEntry: false });
+    if (!st) return false;
+    if (!st.isDirectory()) return null;
+  }
+  const entry = lstatSync(registryFile(root, LOCAL_HOST, project, unit), { throwIfNoEntry: false });
+  if (!entry) return false;
+  return entry.isFile() ? true : null;
+}
 
 /** Delete leftovers in `<root>/.trash` (each was renamed there only after passing every check). Apply only. */
 function purgeTrash(rootR) {
@@ -839,9 +988,11 @@ function pruneGeneratedUnit(dir, apply) {
  * Sweep managed scratch (idea-2040). The caller holds the sanctuary sweep lock on apply. Options:
  *   root            scratch root (resolveManagedScratchRoot()).
  *   apply           false (default): report only.
+ *   creatorCwds     optional Map of agent id to cwd to resolve legacy review sources.
  *   liveCwds        live agents' cwds; required to apply (null keeps every dir: "live-cwd-unknown").
  *   generatedRepos  repositories whose generated units are considered by the same merge filter.
  *   only            optional (record) => bool: the auto-sweep's merged-unit candidate filter.
+ *   reportTtl       report local TTL candidates independently of `only`. Defaults to true on an unfiltered sweep.
  *   refreshLiveCwds optional () => cwds | null, re-read right before each removal (null/throw keeps it). The repo's
  *                   worktree list and the unit's sanctuary path are re-checked there too, with or without it.
  *   heartbeat       optional sweep-lock beat; false before a removal keeps it ("sweep-lock-lost").
@@ -850,6 +1001,9 @@ function pruneGeneratedUnit(dir, apply) {
  *   freshGraceMs    a record younger than this is kept ("fresh"), FRESH_GRACE_MS.
  *   dryRunGoneBranches  optional Set of branches whose worktree the same dry run would remove: a dry run reports their
  *                   scratch as it would be judged after that removal. Ignored on apply (the worktree must really be gone).
+ *   dryRunGonePaths     exact paths instead of branch names for a scoped preview.
+ *   purgeOldTrash      false for a scoped apply that authorizes only the selected paths.
+ *   guardRemoval      scoped sweep wrapper (row, record, remove) => result. Its dry run probes open handles too.
  * Returns { root, apply, results, remote, trashPurged }: `results` judge forge dirs (and remote records that failed a
  * forge-side check); `remote` lists remote records that passed every forge-side check, for sweepRemoteScratch.
  */
@@ -857,8 +1011,10 @@ export function sweepScratch({
   root = resolveManagedScratchRoot(),
   apply = false,
   liveCwds,
+  creatorCwds = null,
   git = defaultGit,
   only = null,
+  reportTtl = !only,
   refreshLiveCwds = null,
   heartbeat = null,
   holdersOf = defaultHoldersOf,
@@ -866,6 +1022,9 @@ export function sweepScratch({
   freshGraceMs = FRESH_GRACE_MS,
   now = Date.now(),
   dryRunGoneBranches = null,
+  dryRunGonePaths = null,
+  purgeOldTrash = true,
+  guardRemoval = null,
   generatedRepos = [],
   worktreeRoot = resolveManagedWorktreeRoot(),
 } = {}) {
@@ -878,23 +1037,76 @@ export function sweepScratch({
   const cache = new Map();
   const results = [];
   const remote = [];
-  const trashPurged = rootR && apply && liveKnown ? purgeTrash(rootR) : 0;
+  const trashPurged = rootR && apply && liveKnown && purgeOldTrash ? purgeTrash(rootR) : 0;
   const records = rootR ? readScratchRecords(rootR) : [];
   const collisions = remoteCaseCollisions(records); // over every record, before `only` narrows them
   function* candidates() {
-    for (const rec of records) yield [rec, false];
+    for (const rec of records) yield { rec };
     if (generatedRepos.length) {
-      for (const rec of generatedRecords(generatedRepos, records)) yield [rec, true];
+      for (const rec of generatedRecords(generatedRepos, records)) yield { rec, generated: true };
+    }
+    if (rootR && reportTtl) {
+      const registered = new Set(records.filter((r) => r.host === LOCAL_HOST).map((r) => `${r.project}/${r.unit}`));
+      for (const rec of markedLocalUnits(rootR)) {
+        if (!registered.has(`${rec.project}/${rec.unit}`)) yield { rec, unregistered: true };
+      }
     }
   }
-  for (const [rec, generated] of candidates()) {
-    if (only && (rec.error || !only(rec))) continue;
+  for (const { rec, generated, unregistered } of candidates()) {
+    const selected = !unregistered && (!only || (!rec.error && only(rec)));
+    const ttl = reportTtl && !generated && !rec.error && rec.host === LOCAL_HOST;
+    if (!selected && !ttl) continue;
     if (heartbeat) heartbeat();
     const r = { host: rec.host, project: rec.project, unit: rec.unit, branch: rec.branch ?? null, path: rec.path ?? null };
     if (generated) r.lane = rec.lane;
-    results.push(r);
     const keep = (reason) => Object.assign(r, { action: "kept", reason });
     judge();
+    if (selected || r.action === "ttl-eligible") results.push(r);
+
+    function holderReason(dir, reportOnly) {
+      try {
+        const holders = holdersOf(dir, { reportOnly });
+        if (!Array.isArray(holders)) return "open-handle-unknown";
+        if (!holders.length) return null;
+        if (!reportOnly) r.holders = holders.slice(0, 5);
+        return "open-handle";
+      } catch {
+        return "open-handle-unknown";
+      }
+    }
+
+    function judgeTtl(real, unitWt, recordTime, review = null) {
+      try {
+        if (!Number.isFinite(freshGraceMs) || (rec.branchSince != null && !Number.isFinite(Date.parse(rec.branchSince)))) return;
+        if (scratchRegistryEntry(rootR, rec) !== !unregistered) return;
+        const stat = lstatSync(real);
+        if (!stat.isDirectory() || now - Math.max(stat.mtimeMs, stat.ctimeMs) <= SCRATCH_TTL_MS) return;
+        if (!review && !unregistered && !scratchBranchMissing(rec, { git, cache })) return;
+        // A rename can preserve mtime, and a file edit can leave the parent unchanged. Check both timestamps
+        // throughout the tree without following links. A partial walk cannot establish age.
+        const { bytes, capped, newestActivityMs } = scratchDirBytes(real, { withActivity: true });
+        const ageMs = now - Math.max(recordTime, newestActivityMs);
+        if (!Number.isFinite(newestActivityMs) || !Number.isFinite(ageMs) || ageMs < freshGraceMs || ageMs <= SCRATCH_TTL_MS) return;
+        if (!liveKnown || !liveCwds.every((cwd) => typeof cwd === "string" && isAbsolute(cwd))) return;
+        if (unitWt && lstatSync(unitWt, { throwIfNoEntry: false })) return;
+        if (!unregistered) {
+          const { worktrees } = repoContext(cache, rec.repoRoot, git);
+          if (!worktrees?.length) return;
+          if (worktrees.some((w) => w.branch === rec.branch || (review && w.branch === review.source) || basename(w.path) === rec.unit)) return;
+        }
+        const dirt = scratchDirt(real, { git, review: !!review });
+        if (dirt.dirty) {
+          if (review) keep(dirt.reason);
+          return;
+        }
+        if (holderReason(real, true)) return;
+        const reason = review?.reason ?? (unregistered ? "unregistered" : "branch-missing");
+        Object.assign(r, { action: "ttl-eligible", reason, ageMs, bytes, capped });
+      } catch {
+        // An incomplete probe cannot establish TTL eligibility.
+      }
+    }
+
     function judge() {
       if (rec.error) return keep("record-unreadable");
       const isLocal = rec.host === LOCAL_HOST;
@@ -908,7 +1120,7 @@ export function sweepScratch({
         try {
           real = assertManagedScratchPath(expect, rootR).real;
         } catch (e) {
-          if (e?.code === "ENOENT") {
+          if (e?.code === "ENOENT" && selected) {
             // The dir is gone (removed by hand): only the record is left. Dropped on apply.
             Object.assign(r, { action: "gone", reason: null });
             if (apply && liveKnown) dropRecord(rec);
@@ -917,22 +1129,43 @@ export function sweepScratch({
           return keep("escape");
         }
         r.path = real;
-        Object.assign(r, sizeOf(real));
+        if (selected) Object.assign(r, sizeOf(real));
       }
-      const pinned = () => lstatSync(join(real, SCRATCH_KEEP_MARKER), { throwIfNoEntry: false });
-      if (real && !generated && pinned()) return keep("pinned");
+      const pinReason = () => {
+        try {
+          return lstatSync(join(real, SCRATCH_KEEP_MARKER), { throwIfNoEntry: false }) ? "pinned" : null;
+        } catch {
+          return "pin-unknown";
+        }
+      };
+      const pin = real && !generated && pinReason();
+      if (pin) return keep(pin);
       if (real && liveKnown && cwdHoldsWorktree(real, liveCwds)) return keep("live-cwd");
       // idea-2040 fix H4: the unit is live while a live agent's cwd is in its sanctuary worktree path, whatever branch
       // that worktree is on now (local and remote records alike).
       const unitWt = wtRootAbs ? join(wtRootAbs, rec.project, rec.unit) : null;
       if (liveKnown && unitWt && cwdHoldsWorktree(unitWt, liveCwds)) return keep("live-cwd");
-      const t = createdAtMs(rec);
+      const t = unregistered ? -Infinity : createdAtMs(rec);
       if (!generated) {
-        if (!Number.isFinite(t)) return keep("record-unreadable");
+        if (!unregistered && !Number.isFinite(t)) return keep("record-unreadable");
         if (now - t < freshGraceMs) return keep("fresh");
       }
+      if (isLocal && !generated && !unregistered && isReviewScratch(rec.unit)) {
+        keep("review-ttl");
+        if (!ttl) return;
+        const state = reviewState(rec, { git, cache, creatorCwds, worktreeRoot: wtRootAbs });
+        r.source = state.source;
+        if (!state.done) return keep(state.reason);
+        return judgeTtl(real, unitWt, t, state);
+      }
+      if (!selected) return judgeTtl(real, unitWt, t);
       const m = scratchMergedState(rec, { git, cache });
       Object.assign(r, { merged: m.merged, mergedBy: m.how ?? null });
+      if (ttl && m.reason === "branch-missing") {
+        // TTL augments the sweep report. A failed probe leaves the normal terminal outcome intact.
+        keep(m.reason);
+        return judgeTtl(real, unitWt, t);
+      }
       if (m.merged !== true) return keep(m.reason ?? "unmerged");
       // A branch never committed on (created at the default tip) is "merged" by ancestry alone: not done.
       if (branchHasOwnCommit(rec.repoRoot, rec.branch, { git }) !== true) return keep("no-own-commit");
@@ -942,8 +1175,9 @@ export function sweepScratch({
       // H4: any worktree on the recorded branch, at the unit's sanctuary path or in a folder named for the unit keeps it,
       // whatever branch it is on; so does anything left at the sanctuary path that git does not list.
       const atUnit = (w) => w.branch === rec.branch || basename(String(w.path ?? "")) === rec.unit || (unitWt && keyOf(w.path) === keyOf(unitWt));
-      if (wts.some((w) => atUnit(w) && !(assumeGone && w.branch && assumeGone.has(w.branch)))) return keep("worktree-present");
-      const dryGone = assumeGone && wts.some((w) => unitWt && keyOf(w.path) === keyOf(unitWt) && w.branch && assumeGone.has(w.branch));
+      const goneInPreview = (w) => !apply && (dryRunGonePaths?.has(w.path) || (w.branch && assumeGone?.has(w.branch)));
+      if (wts.some((w) => atUnit(w) && !goneInPreview(w))) return keep("worktree-present");
+      const dryGone = wts.some((w) => unitWt && keyOf(w.path) === keyOf(unitWt) && goneInPreview(w));
       if (unitWt && !dryGone && existsSync(unitWt)) return keep("worktree-present");
       if (!isLocal) {
         // Pinned/dirty/open-handle and the removal itself are judged on the host (sweepRemoteScratch).
@@ -951,13 +1185,22 @@ export function sweepScratch({
         remote.push({ ...rec });
         return;
       }
-      if (pinned()) return keep("pinned");
+      const latePin = pinReason();
+      if (latePin) return keep(latePin);
       if (!generated) {
         const dirt = scratchDirt(real, { git });
-        if (dirt.dirty) return keep(dirt.reason);
+        if (dirt.dirty) {
+          Object.assign(r, { merged: false, mergedBy: null });
+          return keep(dirt.reason);
+        }
       }
+      if (guardRemoval) r.head = m.tip;
       if (!apply) {
         if (generated) return Object.assign(r, pruneGeneratedUnit(real, false));
+        if (guardRemoval) {
+          const held = holderReason(real, false);
+          if (held) return keep(held);
+        }
         r.action = "would-remove";
         if (!liveKnown) r.liveCheck = "unknown";
         return;
@@ -984,21 +1227,13 @@ export function sweepScratch({
       }
       if (!Array.isArray(wtsNow)) return keep("worktrees-unknown");
       if (wtsNow.some(atUnit) || (unitWt && existsSync(unitWt))) return keep("worktree-present");
-      let holders;
-      try {
-        holders = holdersOf(real);
-      } catch {
-        holders = null;
-      }
-      if (!Array.isArray(holders)) return keep("open-handle-unknown");
-      if (holders.length) {
-        r.holders = holders.slice(0, 5);
-        return keep("open-handle");
-      }
+      const held = holderReason(real, false);
+      if (held) return keep(held);
       if (generated) {
         try {
           if (!generatedDir(real)) return keep("escape");
-          if (pinned()) return keep("pinned");
+          const finalPin = pinReason();
+          if (finalPin) return keep(finalPin);
           return Object.assign(r, pruneGeneratedUnit(real, true));
         } catch (e) {
           return keep(`prune-failed (${errCode(e)})`);
@@ -1010,7 +1245,11 @@ export function sweepScratch({
       } catch {
         return keep("escape");
       }
-      const res = removeLocalUnit(real, rootR, rec.project, rec.unit);
+      const remove = () => {
+        const finalPin = pinReason();
+        return finalPin ? { action: "kept", reason: finalPin } : removeLocalUnit(real, rootR, rec.project, rec.unit);
+      };
+      const res = guardRemoval ? guardRemoval(r, rec, remove) : remove();
       Object.assign(r, res);
       if (res.action !== "kept") dropRecord(rec);
     }
@@ -1263,7 +1502,7 @@ export async function sweepRemoteScratchPhase({
  * `vs scratch list` (forge): every record plus unregistered unit dirs of marked projects, with size (capped walk) and
  * merged state (true | false | null = unknown). Sorted biggest first.
  */
-export function listLocalScratch({ root = resolveManagedScratchRoot(), git = defaultGit, sizeOf = (d) => scratchDirBytes(d), merged = true } = {}) {
+export function listLocalScratch({ root = resolveManagedScratchRoot(), creatorCwds = null, worktreeRoot = resolveManagedWorktreeRoot(), git = defaultGit, sizeOf = (d) => scratchDirBytes(d), merged = true } = {}) {
   const rootAbs = resolve(root);
   if (!existsSync(rootAbs)) return [];
   const rootR = realpathSync.native(rootAbs);
@@ -1281,7 +1520,10 @@ export function listLocalScratch({ root = resolveManagedScratchRoot(), git = def
       row.state = e?.code === "ENOENT" ? "missing" : "escape";
     }
     if (rec.error) row.state = "record-unreadable";
-    else if (merged) {
+    else if (merged && isReviewScratch(rec.unit)) {
+      const state = reviewState(rec, { git, cache, creatorCwds, worktreeRoot });
+      Object.assign(row, { source: state.source, merged: null, mergedNote: state.reason });
+    } else if (merged) {
       const m = scratchMergedState(rec, { git, cache });
       Object.assign(row, { merged: m.merged, mergedBy: m.how ?? null, ...(m.merged === null ? { mergedNote: m.reason } : {}) });
     }
@@ -1370,7 +1612,7 @@ export function formatScratchList(rows) {
   const lines = rows.map((r) => {
     const size = `${r.capped ? ">=" : ""}${formatBytes(r.bytes ?? 0)}`;
     const merged = r.merged === true ? `merged(${r.mergedBy ?? "?"})` : r.merged === false ? "unmerged" : `unknown(${r.mergedNote ?? "?"})`;
-    const extra = r.state ? ` [${r.state}]` : "";
+    const extra = (r.source ? ` [review source ${r.source}, 48h report only]` : "") + (r.state ? ` [${r.state}]` : "");
     return `${size.padStart(12)}  ${r.host.padEnd(8)} ${`${r.project}/${r.unit}`.padEnd(40)} ${String(r.branch ?? "-").padEnd(32)} ${merged}${extra}`;
   });
   return lines.join("\n") + "\n";

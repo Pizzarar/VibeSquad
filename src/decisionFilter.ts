@@ -74,6 +74,8 @@ export function buildDecisionPills(
   folders: readonly FolderDef[],
   items: readonly { squad: string; squadName?: string }[],
   overrides: Readonly<DecisionFilterOverrides>,
+  /** Proposals still waiting per Squad (lowercase id). Added to each pill count and keeps an asleep project visible. */
+  proposalCounts: Readonly<Record<string, number>> = {},
 ): { awake: DecisionFilterPill[]; onHold: DecisionFilterPill[]; all: DecisionFilterPill[] } {
   const openCounts = new Map<string, number>();
   const itemSquadMeta = new Map<string, { squadId: string; squadName: string }>();
@@ -95,7 +97,7 @@ export function buildDecisionPills(
     if (seen.has(key)) continue;
     seen.add(key);
     const asleep = isViewAsleep(view, folderList);
-    const openCount = openCounts.get(key) ?? 0;
+    const openCount = (openCounts.get(key) ?? 0) + (proposalCounts[key] ?? 0);
     if (asleep && openCount === 0) continue;
     const overridden = Object.prototype.hasOwnProperty.call(overrides, key);
     const active = overridden ? Boolean(overrides[key]) : !asleep;
@@ -120,7 +122,7 @@ export function buildDecisionPills(
     awake.push({
       squadId: meta.squadId,
       squadName: meta.squadName,
-      openCount: openCounts.get(key) ?? 0,
+      openCount: (openCounts.get(key) ?? 0) + (proposalCounts[key] ?? 0),
       asleep: false,
       active,
       overridden,

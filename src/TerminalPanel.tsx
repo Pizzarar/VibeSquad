@@ -4,7 +4,7 @@ import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import { DEMO } from "./demoFlag";
-import { LOST_NOTICE, RESUME_GAP_NOTICE, exitNotice, isCopyKey, isPasteKey, makeInputSender, readClipboardText } from "./terminalIo";
+import { LOST_NOTICE, RESUME_GAP_NOTICE, decodeOsc52Write, exitNotice, isCopyKey, isPasteKey, makeInputSender, readClipboardText } from "./terminalIo";
 import { captureFileName, captureText } from "./fileOps";
 import {
   vsCreateTerminal, vsKillTerminal, vsListTerminals, vsTerminalInput, vsTerminalOutput, vsTerminalRename, vsTerminalResize, vsTerminalStream,
@@ -55,15 +55,27 @@ const inputSender = makeInputSender((id, data) => vsTerminalInput(id, data));
 const sendInput = (id: string, data: string) => inputSender(id, data);
 
 async function copyText(text: string) {
-  if (!text) return;
-  try { await navigator.clipboard.writeText(text); return; } catch { /* insecure page or denied: legacy path below */ }
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+  } catch { /* insecure page or denied: legacy path below */ }
+  const previousFocus = document.activeElement;
   const ta = document.createElement("textarea");
   ta.value = text;
   ta.style.cssText = "position:fixed;opacity:0;top:0;left:0";
   document.body.appendChild(ta);
-  ta.select();
-  try { document.execCommand("copy"); } catch { /* nothing more to try */ }
-  ta.remove();
+  try {
+    ta.select();
+    document.execCommand("copy");
+  } catch { /* nothing more to try */ }
+  finally {
+    ta.remove();
+    if (previousFocus instanceof HTMLElement && document.activeElement !== previousFocus) {
+      previousFocus.focus({ preventScroll: true });
+    }
+  }
 }
 
 function resizeTerminal(terminalId: string, cols: number, rows: number) {
@@ -137,6 +149,12 @@ export function TerminalPanel({ agent }: { agent: PaseoAgent }) {
     term.loadAddon(fit);
     term.open(el);
     try { fit.fit(); } catch {}
+
+    term.parser.registerOscHandler(52, (data) => {
+      const text = decodeOsc52Write(data);
+      if (text !== null) void copyText(text);
+      return true;
+    });
 
     term.onData((data: string) => {
       if (DEMO) {

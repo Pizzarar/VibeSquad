@@ -302,6 +302,29 @@ export function readLaneProposals(teamId, lane, rootDir, baseDir) {
   }
 }
 
+// The caller supplies only the lanes and checkout roots visible to this principal.
+// Check uniqueness before filtering, and finish the scan even after an ID match.
+export function findProposals(teamId, lanes, proposalId, rootDir) {
+  const seen = new Set();
+  const items = [];
+  for (const { laneId, baseDir } of lanes) {
+    const doc = readLaneProposals(teamId, laneId, rootDir, baseDir);
+    if (doc.unreadable) fail(UNREADABLE_MESSAGE, "PROPOSALS_UNREADABLE", 409);
+    for (const proposal of doc.proposals) {
+      if (seen.has(proposal.id)) fail("Duplicate proposal id across lanes", "PROPOSAL_AMBIGUOUS", 409);
+      seen.add(proposal.id);
+      const authorizationState = proposalBuildAuthState(proposal);
+      const include = proposalId !== null
+        ? proposal.id === proposalId
+        : proposal.status === "open" && proposal.promise && authorizationState !== "authorized";
+      if (include) items.push({ laneId, proposal, authorizationState });
+    }
+  }
+  if (proposalId === null) return { items };
+  if (!items.length) fail("Unknown proposal id", "PROPOSAL_NOT_FOUND", 404);
+  return items[0];
+}
+
 // The helper parses under the lock, checks lock ownership and calls writeFileAtomic.
 // Distinguish failures loading the existing document from invalid incoming patches.
 function mutate(teamId, lane, rootDir, baseDir, edit, { preserveRevision = false } = {}) {

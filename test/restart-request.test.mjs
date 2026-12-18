@@ -822,7 +822,7 @@ test("immediate requests fold while requested and draining; logs for any folded 
   assert.equal(w.sends().length, 2);
 });
 
-test("ready and firing freeze the parent, chain a single durable successor and start its deadline at completion", async () => {
+test("ready and firing freeze the parent and chain a single durable successor with a fresh deadline after cooldown", async () => {
   const home = tmp();
   const w = windowWorld(home);
   const parent = request(home);
@@ -846,16 +846,19 @@ test("ready and firing freeze the parent, chain a single durable successor and s
   assert.match(formatRequestStatus(readRestartRequest(home)), /next: .*tip third/);
   w.now += 15 * MIN;
   writeResult(home, w.now, { ok: true });
-  assert.equal((await w.loop().tick()).state, "requested");
+  assert.equal((await w.loop().tick()).state, "queued");
   const doc = JSON.parse(readFileSync(requestPath(home), "utf8"));
   assert.deepEqual(doc.history.map((r) => [r.id, r.state, r.next]), [[parent.id, "done", undefined]]);
   assert.equal(doc.current.id, next.id);
   assert.equal(doc.current.tip, "third");
-  assert.equal(doc.current.deadline, new Date(w.now + 10 * MIN).toISOString());
-  assert.equal(w.drainSets.at(-1), next.id);
+  assert.equal(doc.current.cooldownUntil, new Date(w.now + 15 * MIN).toISOString());
+  assert.equal(doc.current.deadline, new Date(w.now + 25 * MIN).toISOString());
+  assert.ok(!w.drainSets.includes(next.id));
   w.agents = [OVE];
-  w.now += 1000;
+  w.now += 15 * MIN + 1000;
   assert.equal((await w.loop().tick()).state, "firing");
+  assert.equal(readRestartRequest(home).deadline, new Date(w.now + 10 * MIN).toISOString());
+  assert.equal(w.drainSets.at(-1), next.id);
   assert.equal((await w.loop().tick()).state, "firing", "old result must not finish the new fire");
   writeResult(home, w.now, { ok: true });
   assert.equal((await w.loop().tick()).state, "done");
@@ -950,6 +953,18 @@ test("idea-674 RW2: --window opts in, --urgent is optional, reasons work in eith
   assert.equal(readRestartRequest(h3).windowAt, "2026-11-19T10:30:00.000Z", "VS_RESTART_WINDOWS steers the window");
   r = await cap(() => commandRestartRequest({ _: ["abort"] }, opts({ env: { VIBESQUAD_HOME: h3 } })));
   assert.match(r.out, /aborted; no lead had been asked yet, so none is messaged/);
+
+  const h4 = tmp();
+  const cooledOpts = opts({ env: { VIBESQUAD_HOME: h4 }, now: () => T0 + MIN });
+  // A pre-upgrade document with a successful request and no top-level finish time.
+  writeFileSync(requestPath(h4), JSON.stringify({ current: { state: "done", result: { ok: true, finishedAt: new Date(T0).toISOString() } } }));
+  r = await cap(() => commandRestartRequest(parseArgs(["request", TIP, "--needs", "server-restart"]), cooledOpts));
+  assert.match(r.out, /queued .*cooldown until 2026-11-19T10:15:00\.000Z/);
+  const queued = readRestartRequest(h4);
+  r = await cap(() => commandRestartRequest(parseArgs(["request", "urgent-tip", "--urgent", "--needs", "runner-restart"]), cooledOpts));
+  assert.match(r.out, /promoted the queued request .* to drain NOW/);
+  const urgent = readRestartRequest(h4);
+  assert.deepEqual([urgent.id, urgent.state, urgent.tip, urgent.needs], [queued.id, "requested", "urgent-tip", "server-restart,runner-restart"]);
 });
 
 test("idea-674 RW2: vs --help documents --urgent/--reason and the windows", () => {
@@ -1121,6 +1136,7 @@ test("ideas 1406/2615: runSyncAsync guards folded tips, runs the selected sync a
   const lad = tmp();
   const env = { ...process.env, ...rtEnv(lad), VIBESQUAD_HOME: tmp(), XDG_CACHE_HOME: tmp() };
   mkdirSync(env.VIBESQUAD_RUNTIME_DIR, { recursive: true });
+  mkdirSync(path.join(env.VIBESQUAD_HOME, "runner", "agents"), { recursive: true });
   writeFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), JSON.stringify({ commit: oldSha, repo: path.join(repo, ".git") }));
 
   const depMarker = path.join(env.VIBESQUAD_HOME, "deps-ran");
@@ -1173,6 +1189,7 @@ test("ideas 1406/2615: runSyncAsync guards folded tips, runs the selected sync a
   // The pre-upgrade server still invokes its checkout CLI. Its old list copies server/ (including
   // the bootstrap), but misses the new script. A build request after that restart repairs the same SHA.
   const fresh = { ...env, ...rtEnv(tmp()), VIBESQUAD_HOME: tmp(), VIBESQUAD_SYNC_FORCE: "", VIBESQUAD_IGNORE_DRAIN: "" };
+  mkdirSync(path.join(fresh.VIBESQUAD_HOME, "runner", "agents"), { recursive: true });
   execFileSync(process.execPath, [script, "--tip", tipSha], { cwd: repo, env: fresh });
   const installed = fresh.VIBESQUAD_RUNTIME_DIR;
   const missing = path.join(installed, "scripts", "tip-only.mjs");
