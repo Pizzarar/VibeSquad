@@ -7,7 +7,7 @@ import { pickBugIntakeAgent, readInboxCards } from "./inbox.mjs";
 import { appendTesterThreadLine, onTesterThreadLine, testerThreadLines } from "./tester-thread.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
-import { isPilotLead, preparePilotChat } from "./lead-handoff.mjs";
+import { hasPilotLanes, isPilotLead, preparePilotChat } from "./lead-handoff.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
@@ -124,10 +124,12 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           // B7 M1: the owner's chat to a pilot (one-chat) lead carries the capped chips once per session or when they change.
           // Non-pilot agents and agent-sent steers are untouched (withPilotChatChips returns the text as is).
           let pilotChat = null;
-          if (!agent && !steerOnly && inputText) {
-            // Only a pilot lead pays for the roster read; the target lookup is the single await a Classic send makes here.
+          if (!agent && !steerOnly && inputText && hasPilotLanes()) {
+            // Local registry check first: with no one-chat lane configured a Classic send makes no runner read at all (pre-B7
+            // baseline). Pilot-ness needs the agent's lane labels, so with pilot lanes present use the backend's known-agent
+            // snapshot and fetch only on a miss; only a pilot lead pays for the roster read.
             try {
-              const target = (await backend.fetchAgent(id))?.agent;
+              const target = backend.live?.known?.get?.(id) ?? (await backend.fetchAgent(id))?.agent;
               if (isPilotLead(target)) { pilotChat = preparePilotChat(target, await backend.listAgents(), inputText); inputText = pilotChat.text; }
             } catch {}
           }

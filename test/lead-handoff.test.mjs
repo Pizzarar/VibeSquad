@@ -1677,3 +1677,55 @@ test("B7 r3: adopted pilot successor gets chips with zero inherited decisions", 
   }
 });
 
+
+test("B7 r6 M1: pilot chips exclude sibling-lane handoff and metric, keep shared decisions", async () => {
+  const env = pilotEnv();
+  try {
+    const { readLaneLogEntries } = await import("../server/lead-handoff.mjs");
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    mkdirSync(join(env.vsHome, "teams", "vibesquad"), { recursive: true });
+    const row = (o) => JSON.stringify({ ts: "2026-11-02T00:00:00.000Z", ...o });
+    writeFileSync(join(env.vsHome, "teams", "vibesquad", "log.jsonl"), [
+      row({ lane: "other", type: "handoff", text: "SIB-HANDOFF" }),
+      row({ lane: "other", type: "metric", text: "SIB-METRIC" }),
+      row({ lane: "other", type: "decision", text: "SHARED-DECISION" }),
+      row({ lane: "vibesquad", type: "handoff", text: "OWN-HANDOFF" }),
+    ].join("\n"));
+    const args = { teamId: "vibesquad", laneId: "vibesquad", baseHome: env.vsHome };
+    const chips = readLaneLogEntries({ ...args, ownLaneHandoffOnly: true }).map((e) => e.text);
+    assert.deepEqual(chips.sort(), ["OWN-HANDOFF", "SHARED-DECISION"]);
+    assert.ok(readLaneLogEntries(args).some((e) => e.text === "SIB-HANDOFF"), "prose reader keeps the sibling handoff");
+  } finally { env.cleanup(); }
+});
+
+test("B7 r6 M2: a throwing adoption chip send is retried, never duplicated after success", async () => {
+  const env = pilotEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  try {
+    const agents = new Map(); const sends = []; const created = []; let fail = true;
+    const lead = { id: "lead-r6", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
+    agents.set(lead.id, lead);
+    const coordinator = createLeadHandoffCoordinator({
+      rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
+      listAgents: async () => [...agents.values()], getAgent: async (id) => agents.get(id) ?? null,
+      setLabels: async (id, labels) => { const c = agents.get(id); if (c) c.labels = { ...c.labels, ...labels }; },
+      sendMessage: async (id, text) => { sends.push(id); if (fail) { fail = false; throw new Error("transport down"); } },
+      createAgent: async (p) => { const c = { id: `spawned-${created.length + 1}`, title: p.title, provider: p.config.provider, model: p.config.model, cwd: p.cwd, status: "idle", labels: { ...p.labels }, prompt: p.prompt }; created.push(c); agents.set(c.id, c); return c; },
+      deleteHeartbeat: async () => {}, appendLog: () => {},
+    });
+    await coordinator.evaluateLead(lead, { usedTokens: 255_000 });
+    await coordinator.evaluateLead(lead, { usedTokens: 300_000 }); // adoption send throws
+    assert.equal(sends.filter((i) => i === "spawned-1").length, 1);
+    const { withPilotChatChips } = await import("../server/lead-handoff.mjs");
+    const opts = { rootDir: env.dir, baseHome: env.vsHome };
+    const succ = agents.get("spawned-1");
+    // The failed send marked nothing delivered, so the next owner chat turn carries the chips.
+    assert.match(withPilotChatChips(succ, [], "hi", opts), /^# Context chips/);
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  }
+});

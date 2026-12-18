@@ -54,3 +54,19 @@ test("chips count as delivered only after the runner accepts: a not-delivered in
   assert.match(sent[1], /^# Context chips/, "first send was dropped, so chips go again");
   assert.equal(sent[2], "three");
 });
+
+test("r6 L1: Classic sends make no fetchAgent call (pre-B7 baseline); pilot lead send still gets chips", async () => {
+  const classic = { id: "rn-classic", createdAt: "2026-11-01T00:00:00.000Z", status: "idle", labels: { team: "site", lane: "site-polish", role: "lead" } };
+  let fetches = 0;
+  const b = backend([classic, { ...pilot, id: "rn-lead-l1" }]);
+  const f = b.fetchAgent; b.fetchAgent = async (id) => { fetches++; return f(id); };
+  const sent = [];
+  b.sendAgentPrompt = async (id, text) => { sent.push({ id, text }); return { delivered: true }; };
+  b.live = { known: new Map([["rn-classic", classic]]) };
+  await post(b, "rn-classic", "hello");
+  assert.equal(fetches, 0, "known classic agent: no runner read");
+  assert.equal(sent[0].text, "hello");
+  await post(b, "rn-lead-l1", "hi");
+  assert.equal(fetches, 1, "unknown agent falls back to one fetch");
+  assert.match(sent[1].text, /^# Context chips/);
+});

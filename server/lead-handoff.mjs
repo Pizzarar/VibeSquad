@@ -320,7 +320,7 @@ export function getHandoffPacketPath(teamId, laneId, baseHome) {
   return join(home, "teams", safeSegment(teamId), `packet-${safeSegment(laneId)}.md`);
 }
 
-export function readLaneLogEntries({ teamId, laneId, sinceIso, baseHome }) {
+export function readLaneLogEntries({ teamId, laneId, sinceIso, baseHome, ownLaneHandoffOnly = false }) {
   const home = getBaseHome(baseHome);
   const safeTeam = safeSegment(teamId);
   const safeLane = safeSegment(laneId);
@@ -344,7 +344,8 @@ export function readLaneLogEntries({ teamId, laneId, sinceIso, baseHome }) {
           const entryLane = safeSegment(parsed.lane || safeLane);
           if (
             entryLane !== safeLane &&
-            !["decision", "you", "needs-you", "handoff", LEGACY_USER_TYPE, LEGACY_NEEDS_LABEL].includes(String(parsed.type))
+            // Chips (ownLaneHandoffOnly) keep Squad-shared decision records but never a sibling lane's handoff.
+            !["decision", "you", "needs-you", ...(ownLaneHandoffOnly ? [] : ["handoff"]), LEGACY_USER_TYPE, LEGACY_NEEDS_LABEL].includes(String(parsed.type))
           ) {
             continue;
           }
@@ -380,7 +381,7 @@ function pilotLaneScope(lead, rootDir = REPO_ROOT) {
 export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], lead, baseHome, decisions = [] }) {
   return buildContextChips({
     laneId, work, openWorkers, decisions,
-    logEntries: readLaneLogEntries({ teamId, laneId, sinceIso: lead?.createdAt, baseHome }),
+    logEntries: readLaneLogEntries({ teamId, laneId, sinceIso: lead?.createdAt, baseHome, ownLaneHandoffOnly: true }),
   });
 }
 
@@ -409,6 +410,14 @@ export function pilotLaneChipsFor(agent, agents = [], { rootDir = REPO_ROOT, bas
   } catch { return ""; }
 }
 
+/** Local, no runner I/O: true when any lane in the teams registry is a one-chat pilot (else no agent can be a pilot lead). */
+export function hasPilotLanes({ rootDir = REPO_ROOT } = {}) {
+  try {
+    return (loadTeamsRegistry(rootDir) ?? []).some((t) => (t?.lanes ?? []).some((l) => l?.controller === "one-chat"));
+  } catch { return false; }
+}
+
+const adoptedChipsSent = new Map(); // successorId -> chips block an adoption send delivered
 const chipsDelivered = new Map(); // agentId -> last chips block sent on the chat route this session
 
 /**
@@ -421,6 +430,9 @@ export function preparePilotChat(agent, agents, text, opts = {}) {
   const prefix = chipsDelivered.get(agent.id) === chips ? "" : `${chips}\n\n`;
   return { text: `${prefix}${text}`, commit() { chipsDelivered.set(agent.id, chips); } };
 }
+
+/** Mark a chips block as delivered to an agent (accepted send outside the chat route, e.g. adoption). */
+export function markChipsDelivered(agentId, chips) { chipsDelivered.set(agentId, chips); }
 
 /** Prepare and commit in one step (callers that have no accept signal, e.g. tests). */
 export function withPilotChatChips(agent, agents, text, opts = {}) {
@@ -1222,8 +1234,14 @@ export function createLeadHandoffCoordinator(deps = {}) {
       // B7 M1: an adopted pilot successor gets no fresh prompt, so deliver the capped chips with the checklist.
       const adoptChips = chipsLane ? packetContent : "";
       const adoptMsg = [chipsLane ? "" : inherited.length ? checklist : "", adoptChips].filter(Boolean).join("\n\n");
-      try { await sendMessage(successor.id, adoptMsg); }
-      catch (e) { console.warn(`[vibesquad] lead-handoff: checklist notification failed for ${successor.id}: ${e.message}`); }
+      // A failed send is not delivered: nothing is marked, so a repeated handoff retries it and the next owner chat turn
+      // carries the chips (chat dedup keys on accepted delivery only). A successful send is never repeated.
+      if (!(chipsLane && adoptedChipsSent.get(successor.id) === adoptChips)) {
+        try {
+          await sendMessage(successor.id, adoptMsg);
+          if (chipsLane) { adoptedChipsSent.set(successor.id, adoptChips); markChipsDelivered(successor.id, adoptChips); }
+        } catch (e) { console.warn(`[vibesquad] lead-handoff: checklist notification failed for ${successor.id}: ${e.message}`); }
+      }
     }
 
     // Transfer even stale in-flight workers, but keep them out of the packet and silent.
