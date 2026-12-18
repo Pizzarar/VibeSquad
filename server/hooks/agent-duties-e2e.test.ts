@@ -2569,6 +2569,8 @@ test(
     add("stuck", { status: "running" });
     add("wedged", { status: "initializing", requiresAttention: true });
     add("relabelled", { createdAt: old, updatedAt: recent });
+    add("stranded");
+    agents.get("stranded").labels["vs.auto-archived"] = "1";
     add("boundary", { updatedAt: new Date(cutoff).toISOString() });
     add("unknown", { updatedAt: "invalid" });
     add("prompt", { lastPromptAt: recent });
@@ -2592,14 +2594,14 @@ test(
       writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
         line("failed", "FAIL: red") + line("old-pass-new-turn", "PASS") + line("new-report", "FAIL", recent) +
         line("new-prompt", "PASS", new Date(now - 3600_000).toISOString()));
-      const expected = ["failed", "missing-report", "orphan", "stuck", "wedged", "relabelled"];
+      const expected = ["failed", "missing-report", "orphan", "stuck", "wedged", "relabelled", "stranded"];
       const dry = await h.sweepDoneWorkersReport({ now });
       assert.deepEqual(dry.archive.map((a: any) => a.id), [...expected, "racing"]);
       assert.deepEqual(h.archivedIds, []);
       assert.equal(h.setLabelsCalls.length, 0);
       assert.deepEqual(await h.sweepDoneWorkers(now), expected);
       assert.deepEqual(h.archivedIds, expected);
-      assert.deepEqual(h.setLabelsCalls.map((x) => x.agentId), expected);
+      assert.deepEqual(h.setLabelsCalls.map((x) => x.agentId), expected.filter((id) => id !== "stranded"));
       for (const id of expected) assert.equal(agents.get(id).labels["vs.auto-archived"], "1");
       assert.deepEqual(h.sent, []);
       assert.deepEqual(await h.sweepDoneWorkers(now), []);

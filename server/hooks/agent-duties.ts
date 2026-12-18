@@ -6250,12 +6250,12 @@ ${detail}` : text, refs: [d.setId] };
         const idle = (a: AgentSnap) => ["idle", "closed"].includes(String(a.status ?? "").toLowerCase());
         const blocked = (a: AgentSnap) => a.requiresAttention || a.pendingPermissions?.length;
         const stillWorker = (fresh: AgentSnap | null, listed: AgentSnap): fresh is AgentSnap =>
-          !!fresh && !fresh.archivedAt && !fresh.internal && fresh.labels[AUTO_ARCHIVED_LABEL] !== "1" &&
+          !!fresh && !fresh.archivedAt && !fresh.internal &&
           isExplicitWorker(fresh.labels) && !isDigestAgent(fresh.labels) && !liveDuetPainterOf(fresh, agents) &&
-          fresh.cwd === listed.cwd && ["team", "lane", "branch", "unit"].every((k) => fresh.labels[k] === listed.labels[k]);
+          fresh.cwd === listed.cwd && ["team", "lane", "branch", "unit", AUTO_ARCHIVED_LABEL].every((k) => fresh.labels[k] === listed.labels[k]);
         for (const listed of agents) {
           let a = listed;
-          if (!a.id || a.archivedAt || a.internal || a.labels[AUTO_ARCHIVED_LABEL] === "1") continue;
+          if (!a.id || a.archivedAt || a.internal) continue;
           const where = teamOf(a.labels, a.cwd);
           const item: SweepItem = { id: a.id, team: where?.team ?? "-", lane: where?.lane ?? String(a.labels.lane ?? "-") };
           const keep = (reason: SweepKeepReason) => void report.kept[reason].push(item);
@@ -6279,6 +6279,9 @@ ${detail}` : text, refs: [d.setId] };
             a = detail;
           }
           const aged = workerActivityAt(a) < cutoff && (!done || at < cutoff);
+          // The marker precedes the archive call. A failed call can leave an open worker
+          // marked forever, so only archivedAt proves an aged worker is already archived.
+          if (!aged && a.labels[AUTO_ARCHIVED_LABEL] === "1") continue;
           let unit = "";
           if (aged) {
             const key = a.cwd ?? "";
@@ -6342,7 +6345,9 @@ ${detail}` : text, refs: [d.setId] };
             const fresh = await snap(paseo, a.id);
             if (!stillWorker(fresh, a)) continue;
             if (aged ? !(workerActivityAt(fresh) < cutoff) : !idle(fresh) || blocked(fresh) || Date.parse(fresh.lastPromptAt ?? "") > at) continue;
-            await deps.setLabels(a.id, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((err: unknown) => log(`auto-archive marker failed for ${a.id}: ${err}`));
+            if (fresh.labels[AUTO_ARCHIVED_LABEL] !== "1") {
+              await deps.setLabels(a.id, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((err: unknown) => log(`auto-archive marker failed for ${a.id}: ${err}`));
+            }
             try {
               await deps.archiveAgent(a.id);
             } catch (err) {
