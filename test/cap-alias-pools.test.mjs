@@ -26,10 +26,15 @@ const exhausted = (id) => ({ id, status: "exhausted", usedPct: 100 });
 const over = (caps) => ALL.filter((f) => isProviderOverQuota(f, [], undefined, { cappedProviders: caps }).overQuota).sort();
 const scratch = () => mkdtempSync(join(tmpdir(), "cap-alias-"));
 
-test("CAP_KIN_TABLE is derived from the registry: provider capAliases + family <-> its lineage-strict pools, nothing else", () => {
+test("CAP_KIN_TABLE uses provider aliases and dedicated pools before lineage-strict family pools", () => {
   const want = {};
   for (const [id, p] of Object.entries(PROVIDERS)) for (const a of p.capAliases ?? []) { want[id] = [...(want[id] ?? [id]), a]; want[a] = [a, id]; }
-  const providerKin = new Set(Object.keys(want));
+  for (const [id, p] of Object.entries(PROVIDERS)) if (p.capPool) {
+    assert.equal(ROUTE_POOLS[p.capPool].runner, id);
+    want[id] = [...(want[id] ?? [id]), p.capPool];
+    want[p.capPool] = [p.capPool, id];
+  }
+  const providerKin = new Set([...Object.keys(PROVIDERS), ...Object.keys(want)]);
   for (const [fam, f] of Object.entries(MODEL_FAMILIES)) {
     if (providerKin.has(fam)) continue;
     for (const r of f.routes ?? []) {

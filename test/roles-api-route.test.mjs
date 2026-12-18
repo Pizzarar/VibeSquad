@@ -101,11 +101,14 @@ test("profiles GET includes eligible providers and respects providers.disabled w
     for (const path of ["/api/profiles", "/__vibesquad/profiles"]) {
       const { status, json } = await as("owner", "GET", path);
       assert.equal(status, 200);
-      const { choices, selected } = coordinatorChoices(json, "brainstorm");
       const eligible = Object.keys(PROVIDERS).filter(id => PROVIDERS[id].models.some(m => ["active", "trial"].includes(m.status)));
+      assert.deepEqual(json.providers.map(p => p.id), eligible);
+      assert.equal(json.providers.find(p => p.id === "grok")?.status, "trial");
+      const { choices, selected } = coordinatorChoices(json, "brainstorm");
+      const coordinators = eligible.filter(id => !PROVIDERS[id].readOnlyWorker);
       const chain = ROLE_PROVIDER_CHAINS.brainstorm;
       assert.deepEqual(choices.map(p => p.profile.provider), [
-        ...chain.filter(id => eligible.includes(id)), ...eligible.filter(id => !chain.includes(id)),
+        ...chain.filter(id => coordinators.includes(id)), ...coordinators.filter(id => !chain.includes(id)),
       ]);
       assert.equal(choices.find(p => p.profile.provider === "claude").disabled, true);
       assert.equal(choices.find(p => p.profile.provider === "codex").disabled, false);

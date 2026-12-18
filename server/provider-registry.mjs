@@ -22,6 +22,9 @@ export const OPENCODE_QWEN_POOL = "opencode-qwen";
 export const OPENCODE_LLAMA_POOL = "opencode-llama";
 export const OPENCODE_XAI_POOL = "opencode-xai";
 const XAI_PREFIX = "xai/";
+export const GROK_SUB_POOL = "grok-sub";
+export const GROK_SUB_PREFIX = "grok-sub/";
+const GROK_AUTH_FILE = ".grok/auth.json";
 /** Route pool for the OpenCode Go subscription: models named `opencode-go/<model>`; its own cap key. */
 export const OPENCODE_GO_POOL = "opencode-go";
 /** The model-id prefix that routes a run to the Go pool. */
@@ -52,6 +55,7 @@ function deepFreeze(o) {
  *   bestRoles  [{ role, stakes, thinking }]: what the ladder does with it today. role = a role key or "*"; stakes = a ladder
  *              tier / stakes name (top, mid, cheap, mechanical, tierA-security, ...); thinking = effort or null.
  *              Rows with no entries run only on an explicit pick. A routeId selects an advertised effort variant of the catalog id.
+ *   trialRoles  optional fits for a shadow trial, never automatic rungs or review capacity.
  *   retireDate ISO date (YYYY-MM-DD) the model is announced to go away, or null.
  *   status     "active" (the ladder may route to it), "trial" (spawns only on an explicit pick or a bake-off, never the
  *              ladder: bestRoles must be empty), "off" (never routed; retired or switched off), "watch" (a model we track but don't subscribe to: no spawns ever, no ladder slot; needs family + source, pool/priceRef optional).
@@ -89,6 +93,14 @@ const xaiRow = (model, status) => ({
   // Here zdr: false means unverified. No zero-retention guarantee has been established.
   retireDate: null, bestRoles: [], listed: true, privacyUnverified: true, zdr: false,
   source: "OpenCode models, https://docs.grok.com/developers/models/" + model,
+});
+// Trial fits describe the shadow Review chain only. Promotion to bestRoles
+// requires verified privacy. Tier A needs a separate decision after E1-E8.
+const grokSubRow = (model, status, details) => ({
+  id: GROK_SUB_PREFIX + model, routeId: model, family: "grok", status, pool: GROK_SUB_POOL, priceRef: "plan",
+  retireDate: null, bestRoles: [], listed: true, privacyUnverified: true, zdr: false,
+  trialRoles: roles(["review", "mid", "medium"], ["review", "normal", "medium"]),
+  source: "Grok Build ACP session/new, Cursor login is_zdr=false (2026-12-17, rn-79d73287881c)", ...details,
 });
 const GO_PRIVATE = { training: false, zdr: true };
 const GO_CONTRIBUTOR = { training: true, zdr: false };
@@ -267,9 +279,10 @@ export const MODEL_FAMILIES = deepFreeze({
   grok: {
     label: "Grok",
     match: /(?:^|\/)grok/,
-    routes: [OPENCODE_XAI_POOL],
+    routes: [OPENCODE_XAI_POOL, GROK_SUB_POOL],
     lines: ["4.20", "4.3", "4.5", "4.6", "4.7"],
     weakest: "4.20",
+    strongest: "4.7",
     reviewLines: [], // No same-family grants. Review requires an active row.
   },
   // Shared quota routes can serve several independent Review families.
@@ -300,6 +313,7 @@ export const MODEL_FAMILIES = deepFreeze({
  * credentialStore describes vendor credential paths and integration IDs independently of model routing.
  * nativePermissionConfig opts into native permission modes and CLI effort validation.
  * quotaMatchers names the upstream error classifiers that may cap this route.
+ * capPool names a runner's dedicated quota pool, including before it reports a model.
  * implementExperiment declares arm configs and the raw cap aliases / prefixes shared by those arms.
  * legacyApprovalPolicies lists stored approval policies that the spawn hook replaces with the provider default.
  * setup describes the first-run checklist: the CLI binary, its aliases, the install URL, the login hint, the
@@ -666,6 +680,38 @@ const providerEntries = {
     ],
     modes: [["default", "Default", ""]],
   },
+  grok: {
+    cli: "grok",
+    adapter: "acp",
+    label: "Grok Build",
+    family: "grok",
+    capPool: GROK_SUB_POOL,
+    turnCap: 2,
+    // Unified Grok launches PATH bash with commands on fd 5, bypassing $SHELL.
+    commandHook: "permission",
+    process: {
+      requiredArgs: /\sagent\s+stdio(?:\s|$)/i,
+      wrapped: /(?:^|[\s"'\\/])grok(?:\.(?:exe|m?js|cjs))?["']?\s+agent\s+stdio(?:\s|$)/i,
+    },
+    setup: { credentials: [GROK_AUTH_FILE] },
+    // Only the runner checks cursor::session.expires_at. The CLI owns refresh and usage.
+    credentialStore: {
+      grokUsage: { integrationId: GROK_SUB_POOL, authFile: "~/" + GROK_AUTH_FILE },
+    },
+    stripEnv: ["GROK_API_KEY", "GROK_TOKEN", "VS_GROK_SUB_TOKEN"],
+    subAccounts: [
+      { id: GROK_SUB_POOL, prefix: GROK_SUB_PREFIX, label: "Grok Build", billing: "plan", pool: GROK_SUB_POOL, limitProvider: GROK_SUB_POOL },
+    ],
+    // Unified 2.0.21 offers default, plan and ask. Deny all ACP permissions even in ask.
+    readOnlyWorker: true,
+    roleModes: { review: "ask", "pre-check": "ask" },
+    modes: [["ask", "Ask", ""]],
+    models: [
+      grokSubRow("grok-4.7", "trial"),
+      grokSubRow("grok-4.6", "trial"),
+      grokSubRow("grok-4.5", "trial"),
+    ],
+  },
 };
 export const PROVIDERS = deepFreeze(Object.fromEntries(
   Object.entries(providerEntries).map(([id, provider]) => [id, { ...provider, id }]),
@@ -699,6 +745,7 @@ export const ROUTE_POOLS = deepFreeze({
   // codex / gemini ..., lineageOfModel strips the prefix), so the pool has no family of its own. A Go cap never stops the
   // direct DeepSeek key (`opencode` / `deepseek`) and the reverse: it has no cap kin.
   [OPENCODE_GO_POOL]: { label: "OpenCode Go", runner: "opencode", family: "", modelPrefix: OPENCODE_GO_PREFIX, keys: [], quotaMatchers: ["opencode-go"] },
+  [GROK_SUB_POOL]: { label: "Grok Build (SuperGrok)", runner: "grok", family: "grok", modelPrefix: GROK_SUB_PREFIX, keys: [], lineageStrict: true, quotaMatchers: [GROK_SUB_POOL] },
   // The metered API and Go share Grok lineage only. Prefix checks precede lineage lookup.
   [OPENCODE_XAI_POOL]: { label: "xAI API", runner: "opencode", family: "grok", modelPrefix: XAI_PREFIX, keys: [], lineageStrict: true, budgetRequired: true },
 });
@@ -783,6 +830,11 @@ export const ROLE_TIERS = Object.freeze({
 
 export const ROLE_KEYS = Object.freeze(Object.keys(ROLE_TIERS));
 
+function trialReviewPool(row) {
+  return row.pool === GROK_SUB_POOL && row.status === "trial" && !isRegionGated(row)
+    && row.trialRoles?.some(fit => fit.role === "review" && fit.stakes === "normal");
+}
+
 function routingTables(rows, custom = false) {
   const now = Date.now();
   const ladder = {};
@@ -822,7 +874,10 @@ function routingTables(rows, custom = false) {
         row, cost: spillCost(row, now), wildcard: fit.role === "*" || fit.stakes === "normal",
         late: row.lateFor?.includes(tier ?? role), preferred: row.preferredFor?.includes(tier ?? role),
       }));
-    return [...new Set(picks.sort((a, b) => compareRoleRank(a, b, role, false)).map(c => c.row.pool))];
+    const order = picks.sort((a, b) => compareRoleRank(a, b, role, false)).map(c => c.row.pool);
+    // Show shadow reviewers last, without creating an automatic rung or counting capacity.
+    if (role === "review" && !custom) order.push(...rows.filter(trialReviewPool).map(row => row.pool));
+    return [...new Set(order)];
   }
   return deepFreeze({ ladder, stakes, roles: Object.fromEntries(ROLE_KEYS.map(role => [role, chain(role)])), tiers: { cheap: chain(null, "cheap") } });
 }
@@ -882,8 +937,10 @@ export function routingMode(provider, model, { modes = {}, modelModes = {} } = {
   const direct = ROUTE_POOLS[pool]?.direct;
   const bare = direct && registryRow(String(row?.id ?? model).replace(/-(?:minimal|low|medium|high|xhigh|max)$/i, ""));
   const family = lineageOfModel(model);
+  // A dedicated runner switch controls its own account, even if its name is also a model lineage.
+  const familyMode = PROVIDERS[family]?.capPool ? undefined : modes[providerModeKey(family) || family];
   return strictest(registryModeCeiling(row), modes[id], modes[runner], modes[pool], modes[direct],
-    modes[providerModeKey(family) || family], modelModes[row?.id], modelModes[bare?.id]);
+    familyMode, modelModes[row?.id], modelModes[bare?.id]);
 }
 
 /** Whether a model is blocked by an account region setting. */
@@ -938,9 +995,23 @@ export function rungFit(row, tier, role, requestedTier = tier) {
   return matches.find(b => b.role === role) ?? matches[0];
 }
 
+// Independent review still observes the weakest line when a family grants
+// no same-family review. Families without lines (Kimi, GLM) have no floor.
+function topReviewAllowed(pool, model) {
+  const family = familyOfProviderModel(pool, model);
+  const { lines, reviewLines, weakest, tierAArms } = familyLines(family);
+  if (!lines.length) return true;
+  const line = modelLineOf(family, model);
+  return line !== weakest && (!reviewLines.length || reviewLines.includes(line) || tierAArms.includes(line));
+}
+
 // Stored orders may include retired pools. Keep custom providers and unknown user models,
 // but never let a registered model cross a role boundary or enter via an inactive row.
 export function automaticRung(pool, tier, role, model, requestedTier = tier, row = routingRow(pool, model)) {
+  // A stored ladder must not turn an unlisted CLI id into an automatic
+  // subscription route while all of the catalog rows are still trials.
+  if (pool === GROK_SUB_POOL && (!row || !Object.hasOwn(PROVIDERS.grok.roleModes, role))) return false;
+  if (role === "review" && (tier === "top" || requestedTier === "top") && !topReviewAllowed(pool, model)) return false;
   if (ROUTE_POOLS[pool]?.direct && (role === "lead" || role === "brainstorm")) return false;
   if (row) return !isRegionGated(row) && row.status === "active" && row.pool === pool && !!rungFit(row, tier, role, requestedTier);
   return Boolean(model) || (!PROVIDERS[pool] && !ROUTE_POOLS[pool]);
@@ -951,6 +1022,12 @@ export function automaticRung(pool, tier, role, model, requestedTier = tier, row
 export function sharedPoolAllows(pool, tier, role, model, ladder = DEFAULT_TIER_LADDER) {
   if (isRegionGated(model)) return false;
   if (!tier && role === "worker") return true;
+  if (pool === GROK_SUB_POOL) {
+    if (!Object.hasOwn(PROVIDERS.grok.roleModes, role) || !grokBuildModelId(model)) return false;
+    // Shadow picks are normal-stakes only. A pin cannot grant a Tier A rung.
+    if (tier === "top") return automaticRung(pool, tier, role, model);
+    if (role === "review" && tier !== "mid") return false;
+  }
   const levels = ladder[pool];
   const shared = Object.values(DEFAULT_TIER_LADDER[pool] ?? levels ?? {}).some(r =>
     (ROUTE_POOLS[pool] && r.alternatives) || r.customRows);
@@ -1159,9 +1236,18 @@ export function lineageOfModel(model) {
   let m = String(model ?? "").trim().toLowerCase();
   // opencode-go: a Go-routed id is the lineage of the model behind the prefix ("opencode-go/claude-opus-5-5" is Claude).
   if (m.startsWith(OPENCODE_GO_PREFIX)) m = m.slice(OPENCODE_GO_PREFIX.length);
+  else if (m.startsWith(GROK_SUB_PREFIX)) m = m.slice(GROK_SUB_PREFIX.length);
   if (!m) return "";
   for (const [id, f] of Object.entries(MODEL_FAMILIES)) if (f.match.test(m)) return id;
   return "";
+}
+
+// The unified CLI advertises a mixed Cursor catalog. Allow only concrete Grok
+// version ids, never Auto, a foreign provider prefix or an unrecognized alias.
+export function grokBuildModelId(model) {
+  const raw = String(model ?? "").trim();
+  const id = raw.startsWith(GROK_SUB_PREFIX) ? raw.slice(GROK_SUB_PREFIX.length) : raw;
+  return /^grok-\d+(?:\.\d+)+$/.test(id) && lineageOfModel(id) === "grok" ? id : "";
 }
 
 /** Families a provider (or route pool) serves, from its model rows, the lineages it runs without a row, and its own family. */
@@ -1188,6 +1274,9 @@ export function servedFamilies(providerOrPool) {
 export function familyOfProviderModel(provider, model = "") {
   // opencode-go: `opencode` running an `opencode-go/<model>` id is the Go pool, whatever name the caller used.
   // r5 (rn-165ac79591d4 L1): own-key reads — a prototype key ("constructor") is neither a pool nor a provider row.
+  if ((provider === GROK_SUB_POOL || provider === ROUTE_POOLS[GROK_SUB_POOL].runner) && String(model ?? "").trim()) {
+    return lineageOfModel(grokBuildModelId(model));
+  }
   const poolKey = poolOfRun(provider, model) || provider;
   const pool = Object.hasOwn(ROUTE_POOLS, poolKey) ? ROUTE_POOLS[poolKey] : undefined;
   if (pool?.modelPrefix && !pool.family) return lineageOfModel(model); // by lineage alone; "" (unknown, fails closed) for an unknown id
@@ -1277,21 +1366,33 @@ export function crossLineProviderOf(family) {
 /**
  * qwen-llama-pool-caps: the lineage-strict route pool a run on runner `provider` draws on ("opencode" + "qwen/qwen3-coder-plus"
  * or "ollama/qwen3-coder:30b" -> "opencode-qwen"); "" when the model's lineage is no pool's family on that runner (a
- * DeepSeek id, an unknown id, a bare run). `provider` is a normalized provider id. agy-claude (not lineage-strict) is
- * spawnFamily's own rule (isAgyClaudeModel), never this one.
+ * DeepSeek id, an unknown id). A bare run uses the runner's dedicated capPool if present.
+ * `provider` is a normalized provider id. spawnFamily handles agy-claude via isAgyClaudeModel.
  */
 export function poolOfRun(provider, model) {
   const runner = String(provider ?? "").trim().toLowerCase();
   // A bare pool prefix can expand to a model on that pool in the ACP catalog.
   const id = String(model ?? "").trim().toLowerCase();
+  if (!id) return PROVIDERS[runner]?.capPool ?? "";
   for (const [poolId, pool] of Object.entries(ROUTE_POOLS)) {
     const prefix = pool.modelPrefix;
-    if (prefix && pool.runner === runner && (id === prefix.replace(/\/$/, "") || id.startsWith(prefix))) return poolId;
+    // A qualified id belongs only to its own runner. Falling through by lineage
+    // would charge a model-only Grok Build lookup to the metered xAI pool.
+    if (prefix && (id === prefix.replace(/\/$/, "") || id.startsWith(prefix))) return pool.runner === runner ? poolId : "";
   }
   const lin = runner ? lineageOfModel(model) : "";
   if (!lin) return "";
   for (const [id, pool] of Object.entries(ROUTE_POOLS)) if (pool.lineageStrict && pool.runner === runner && pool.family === lin) return id;
   return "";
+}
+
+const planAccounts = Object.values(PROVIDERS).flatMap(p => p.subAccounts ?? []).filter(s => s.billing === "plan");
+
+// ACP can report a bare CLI id. The runner disambiguates Grok Build from metered OpenCode in that case.
+export function isPlanBilledModel(model, provider) {
+  const id = String(model ?? "").trim().toLowerCase();
+  const pool = provider ? poolOfRun(provider, id) : registryRow(id)?.pool;
+  return planAccounts.some(account => account.pool === pool || id.startsWith(account.prefix));
 }
 
 /** The family's display label ("GPT" for codex); the id itself when unknown. */
@@ -1382,17 +1483,17 @@ export function capAliasRoute(key) {
  * Cap kin table: provider -> [provider, ...capAliases] and alias -> [alias, provider]; cap-alias-pools: a family whose
  * route is a lineage-strict pool -> [family, ...its pools] and pool -> [pool, family] (qwen <-> opencode-qwen, llama <->
  * opencode-llama), so `vs cap add qwen` and a cap on the pool are the same cap both ways. Derived from MODEL_FAMILIES.routes
- * and ROUTE_POOLS only. A pool's runner (opencode) is never its kin: DeepSeek caps and Qwen / Llama caps stay independent.
+ * and ROUTE_POOLS for non-provider families. A runner shares a cap only with its explicit capPool or aliases.
  */
 export const CAP_KIN_TABLE = (() => {
   const kin = Object.create(null);
   for (const [id, p] of Object.entries(PROVIDERS)) {
-    for (const a of p.capAliases ?? []) {
+    for (const a of [...(p.capAliases ?? []), ...(p.capPool ? [p.capPool] : [])]) {
       kin[id] = [...(kin[id] ?? [id]), a];
       kin[a] = [a, id];
     }
   }
-  const providerKin = new Set(Object.keys(kin)); // a provider / cap alias keeps its own kin (never widened here)
+  const providerKin = new Set([...PROVIDER_IDS, ...Object.keys(kin)]); // a provider / cap alias keeps its own kin
   for (const [fam, f] of Object.entries(MODEL_FAMILIES)) {
     if (providerKin.has(fam)) continue;
     for (const r of f.routes ?? []) {
@@ -1482,6 +1583,8 @@ export const PRE_1216_ROLE_CHAINS = deepFreeze({
   implement: ["codex", OPENCODE_GO_POOL, "claude", ANTIGRAVITY_PROVIDER_ID],
   review: [ANTIGRAVITY_PROVIDER_ID, "claude", "codex", OPENCODE_GO_POOL],
 });
+
+export const PRE_GROK_REVIEW_CHAIN = Object.freeze([ANTIGRAVITY_PROVIDER_ID, "claude", OPENCODE_GO_POOL, "codex"]);
 
 // v1 mode source groups, in historical provider order. A group can include a saved-only alias
 // before its shipped counterpart. Cross-role groups (such as UX and Art Director) copy the mode.
@@ -1800,7 +1903,8 @@ function validateScores(row, bad, files, now, warn) {
 // expectation only. It never lowers the two-family minimum or changes routing.
 function validateCoverage(rows, ladder, chains, disabled, routingModes, familyExclusions, bad) {
   const enabled = row => row.status === "active" && !isRegionGated(row)
-    && ![row.pool, row.provider, row.family, ROUTE_POOLS[row.pool]?.direct].some(id => disabled.has(id))
+    && ![row.pool, row.provider, ROUTE_POOLS[row.pool]?.direct].some(id => disabled.has(id))
+    && (!disabled.has(row.family) || Boolean(PROVIDERS[row.family]?.capPool))
     && routingMode(row.pool, routeId(row), routingModes) === "active";
   const active = rows.filter(enabled);
   const expected = new Set(active.filter(r => MODEL_FAMILIES[r.family]?.expectAllRoles).map(r => r.family));
@@ -1817,6 +1921,10 @@ function validateCoverage(rows, ladder, chains, disabled, routingModes, familyEx
       }
     }
   }
+}
+
+function isUnverifiedGrokPool(pool) {
+  return pool === OPENCODE_XAI_POOL || pool === GROK_SUB_POOL;
 }
 
 /**
@@ -1851,10 +1959,13 @@ export function validateModelRegistry({
       || !Number.isInteger(b.startUtcHour) || !Number.isInteger(b.endUtcHour)
       || b.startUtcHour < 0 || b.endUtcHour > 24 || b.startUtcHour >= b.endUtcHour
       || !Number.isFinite(b.multiplier) || b.multiplier <= 0))) bad.push(at + ": invalid peakBands");
-    for (const field of ["training", "zdr", "spillLast"]) {
+    for (const field of ["training", "zdr", "privacyUnverified", "spillLast"]) {
       if (Object.hasOwn(r, field) && typeof r[field] !== "boolean") bad.push(`${at}: ${field} must be boolean`);
     }
-    const unverifiedTrial = r.pool === OPENCODE_XAI_POOL && id.startsWith(XAI_PREFIX) &&
+    if (r.privacyUnverified === true && r.status === "active") {
+      bad.push(`${at}: privacyUnverified rows cannot be active`);
+    }
+    const unverifiedTrial = isUnverifiedGrokPool(r.pool) && id.startsWith(ROUTE_POOLS[r.pool].modelPrefix) &&
       r.privacyUnverified === true && ["trial", "watch"].includes(r.status);
     if ((r.training === true || (r.zdr === false && !unverifiedTrial)) && r.status !== "off") {
       bad.push(`${at}: training or non-ZDR rows must be off`);
@@ -1875,6 +1986,13 @@ export function validateModelRegistry({
     }
     if (isRegionGated(r) && (r.status === "active" || r.status === "trial" || r.bestRoles?.length)) {
       bad.push(`${at}: region-gated row cannot be active, trial, or have a ladder slot (bestRoles)`);
+    }
+    if (r.pool === GROK_SUB_POOL && Array.isArray(r.bestRoles)) {
+      for (const fit of r.bestRoles) {
+        if (!Object.hasOwn(PROVIDERS.grok.roleModes, fit?.role)) bad.push(at + ": unsupported Grok Build role");
+        if (["top", "tierA-security", "tierA-invariant"].includes(fit?.stakes)
+            && modelLineOf("grok", id) !== MODEL_FAMILIES.grok.strongest) bad.push(at + ": only the strongest Grok Build line can review at Tier A");
+      }
     }
     if (r.status === "watch") { // owner 12-12 2:48 PM ET: a model we track but don't subscribe to; never spawned, never routed
       if (!r.family) bad.push(`${at}: watch row needs a family`);
@@ -1910,6 +2028,7 @@ export function validateModelRegistry({
     }
   }
   for (const [role, pools] of Object.entries(chains)) for (const pool of pools) {
+    if (role === "review" && !ladder[pool] && rows.some(row => row.pool === pool && trialReviewPool(row))) continue;
     if (!slots.get(pool)?.some(b => fits(b, role))) bad.push(role + ": no active role slot for " + pool);
   }
   for (const [tier, pools] of Object.entries(tiers)) for (const pool of pools) {

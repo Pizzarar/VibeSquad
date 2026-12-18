@@ -4,7 +4,7 @@ import { defaultRankedRungs, poolIds } from "./headroom-spill.mjs";
 // Paseo daemon ({providers:[{provider,available,error}]}, {models:[{id,label,...}]}, {modes:[...]}).
 // Probing: `<cli> --version` on the resolved executable, no shell, cached with a TTL. No background timers.
 import { activeQuotaAlerts, activeTripwireAlerts } from "./quota-alert.mjs";
-import { readCodexPlanType, readCredits, readGoUsageState, readLimits } from "./limits-read.mjs";
+import { readCodexPlanType, readCredits, readGoUsageState, readGrokUsageState, readLimits } from "./limits-read.mjs";
 import { DEFAULT_CREDIT_THRESHOLD_USD, isProviderDeliberatelyCapped, readLiveCreditCaps } from "./credit-guard.mjs";
 import { ARM_LABEL, ARM_REASON_LABEL } from "./exp6-arm.mjs";
 import { execFile, execFileSync } from "node:child_process";
@@ -17,7 +17,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
-import { PROVIDERS as REGISTRY_PROVIDERS, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun, usageWorkflowDirectProvider, usageWorkflowFamily } from "./provider-registry.mjs";
+import { PROVIDERS as REGISTRY_PROVIDERS, GROK_SUB_POOL, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun, usageWorkflowDirectProvider, usageWorkflowFamily } from "./provider-registry.mjs";
 import { OPENCODE_GO_POOL } from "./model-ids.mjs";
 import { cachedModelLists, modelProbeCache } from "./model-advertisements.mjs";
 import { capKin, disabledFamilies, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
@@ -4548,12 +4548,12 @@ function providerUsageFields(acc, dayList) {
  *     limitCheckedAt, agents: { live, byRole }, spendTodayUsd, spend7dUsd, spendUsd, spendByDay }.
  * `rate-limited` from the Go endpoint only shows the chip as capped here; the cap file stays @mod G1's job.
  */
-function buildSubAccounts({ id, r, rowCapped, subCaps, subAcc, dayList, goUsage, now }) {
+function buildSubAccounts({ id, r, rowCapped, subCaps, subAcc, dayList, planUsage, now }) {
   return PROVIDER_SUB_ACCOUNTS[id].map((s) => {
     const acc = subAcc.get(`${id}|${s.id}`) ?? { ...providerUsageTotals(), live: 0, byRole: {} };
     const limits = r.limits.filter((l) => l.pool === s.id);
     const credits = s.credit ? r.credits.filter((c) => String(c.provider).toLowerCase() === s.credit) : [];
-    const poll = s.pool === OPENCODE_GO_POOL ? goUsage : null;
+    const poll = planUsage[s.pool] ?? null;
     const cap = s.pool ? subCaps.find((c) => c.id === s.pool) : null;
     const liveRateLimit = poll?.status === "rate-limited"
       ? (poll.rateLimited ?? []).find((w) => { const t = Date.parse(w.resetsAt ?? ""); return !Number.isFinite(t) || t > now; }) ?? null
@@ -4568,7 +4568,7 @@ function buildSubAccounts({ id, r, rowCapped, subCaps, subAcc, dayList, goUsage,
     else if (!limits.length && !credits.some((c) => c.status !== "no-key")) status = "no data";
     return {
       id: s.id, prefix: s.prefix, label: s.label, billing: s.billing, status, statusDetail, limits, credits,
-      limitStatus: poll?.status ?? null, limitCheckedAt: poll?.checkedAt ?? null,
+      limitStatus: poll?.reason ?? poll?.status ?? null, limitCheckedAt: poll?.checkedAt ?? null,
       agents: { live: acc.live, byRole: acc.byRole },
       ...providerUsageFields(acc, dayList),
     };
@@ -4585,7 +4585,7 @@ function buildSubAccounts({ id, r, rowCapped, subCaps, subAcc, dayList, goUsage,
  * Failovers count runs created in the last 7 days whose vs.route says why=failover|soft (in = landed here, out = the role's
  * default provider was skipped) or all-capped (ran here though capped).
  */
-function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTime, limits, credits, home, now, probed, since, until, goUsage = null, codexPlanType = null }) {
+function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTime, limits, credits, home, now, probed, since, until, planUsage = {}, codexPlanType = null }) {
   const customs = customProviders();
   const defs = poolIds([], "runners").map(id => {
     const row = REGISTRY_PROVIDERS[id] ?? customs.get(id);
@@ -4723,7 +4723,7 @@ function buildProviderOverview({ agents, rows, providerFamilies, merged, readyTi
       id, label: r.label, family: r.family, custom: r.custom, status, statusDetail,
       ...(id === CODEX_LIMITS_PROVIDER && codexPlanType ? { planType: codexPlanType } : {}),
       limits: r.limits, credits: r.credits, subCaps: subCapsOf.get(id) ?? [],
-      ...(PROVIDER_SUB_ACCOUNTS[id] ? { subAccounts: buildSubAccounts({ id, r, rowCapped: cappedIds.has(id), subCaps: subCapsOf.get(id) ?? [], subAcc, dayList, goUsage, now }) } : {}),
+      ...(PROVIDER_SUB_ACCOUNTS[id] ? { subAccounts: buildSubAccounts({ id, r, rowCapped: cappedIds.has(id), subCaps: subCapsOf.get(id) ?? [], subAcc, dayList, planUsage, now }) } : {}),
       agents: { live: r.live, byRole: r.byRole },
       ...providerUsageFields(r, dayList),
       units: Math.round(r.units * 1e6) / 1e6,
@@ -5288,7 +5288,11 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const liveCaps = rawCredits.length ? readLiveCreditCaps({ home, now: now() }) : {};
   const creditRows = rawCredits.map((c) => (isProviderDeliberatelyCapped(c.provider, liveCaps) ? { ...c, capped: true } : c));
   const creditThresholdUsd = loadRunnerSettings(home).creditGuard.thresholdUsd;
-  const providers = buildProviderOverview({ agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, limits: limitRows, credits: creditRows, home: homeDir, now: now(), probed: probeSeen, since, until, goUsage: readGoUsageState(home), codexPlanType: readCodexPlanType(home) });
+  const planUsage = {
+    [OPENCODE_GO_POOL]: readGoUsageState(home),
+    [GROK_SUB_POOL]: readGrokUsageState(home, { now: now() }),
+  };
+  const providers = buildProviderOverview({ agents, rows, providerFamilies: providerFamiliesByProvider, merged, readyTime, limits: limitRows, credits: creditRows, home: homeDir, now: now(), probed: probeSeen, since, until, planUsage, codexPlanType: readCodexPlanType(home) });
   const result = {
     squad, squads, autonomy,
     ...(meteredSpend && { meteredSpend, [EXPORT_SCOPE]: { since, until, weekStartDay, weekEndDay, weekEnd } }),

@@ -259,7 +259,9 @@ describe("A1: NewSquadModal local & remote startBuddy + App.tsx auto-start wirin
     assert.match(localHtml, new RegExp(`${chip(openCodeBuddy).source}[^>]*>OpenCode<\\/button>`));
     assert.match(localHtml, new RegExp(`${chip(claudeBuddy).source}[^>]*title="Claude is turned off\\. Turn it back on in Settings\\."`));
     assert.match(localHtml, new RegExp(`${chip(claudeBuddy).source}[^>]*disabled=""[^>]*aria-pressed="false"[^>]*>Claude<small> off`));
-    assert.equal((localHtml.match(/data-testid="new-squad-profile-Brainstorm/g) ?? []).length, COORDINATOR_PROVIDERS.length);
+    const buddyProviders = COORDINATOR_PROVIDERS.filter(p => profileNameFor("brainstorm", p.id));
+    assert.equal((localHtml.match(/data-testid="new-squad-profile-Brainstorm/g) ?? []).length, buddyProviders.length);
+    assert.doesNotMatch(localHtml, chip("Brainstorm - Grok Build"));
     mockRemote = true;
     try {
       const remoteHtml = renderToStaticMarkup(React.createElement(NewSquadModal, { onClose: () => {}, onCreated: () => {} }));

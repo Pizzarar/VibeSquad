@@ -22,8 +22,9 @@ import { indexedFold, indexedFoldSync } from "./roster-index.mjs";
 import { PROVIDER_ALIASES } from "../../runner/adapters/acp.mjs";
 import { PAYMENT_REQUIRED, providerLimitKind } from "../../runner/provider-limit.mjs";
 import { quotaBoundaryState, AGY_CLAUDE_FAILOVER_THRESHOLD, normalizeProviderFamily, readLiveCapDoc, setProviderCapped, spawnFamily } from "../provider-failover.mjs";
-import { AGY_CLAUDE_FAMILY, OPENCODE_GO_POOL, PROVIDERS, quotaMatcherFamilies } from "../provider-registry.mjs";
+import { AGY_CLAUDE_FAMILY, GROK_SUB_POOL, OPENCODE_GO_POOL, PROVIDERS, quotaMatcherFamilies } from "../provider-registry.mjs";
 import { liveQuotaUsage, QUOTA_WINDOW_MS } from "../limits-read.mjs";
+import { noteGrokRunEnded } from "../grok-usage-guard.mjs";
 import { noteGoRunEnded } from "../go-usage-guard.mjs";
 import { effectiveAgentRole } from "../identity.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
@@ -698,6 +699,10 @@ export function opencodeGoQuotaOf(text) {
   return { msg, resetInMs: parseQuotaResetInMs(msg) };
 }
 
+// workaround {for:'capture-grok-sub-limit-message'} CLI strings, pending a live notice and reset.
+const GROK_SUB_QUOTA_RE = /\b(?:you['’]ve hit (?:the weekly limit|the (?:credit|rate) limit for your plan|your spending cap)|you hit your free usage limit)\b/i;
+export const GROK_SUB_QUOTA_FAMILIES = quotaMatcherFamilies(GROK_SUB_POOL);
+
 /** Default cap TTL for a Claude/Gemini quota notice that carries no parseable reset duration. */
 export const PROVIDER_QUOTA_DEFAULT_TTL_MS = 30 * 60 * 1000;
 
@@ -771,6 +776,8 @@ export function providerFaultOf(e, { cwd, exists = fs.existsSync, family } = {})
   }
   if (e.modelUnavailable === true || MODEL_UNAVAILABLE_RE.test(msg)) return null;
   if (e.regionBlocked === true || REGION_BLOCKED_RE.test(msg)) return { kind: "region", msg };
+  // A reset suffix could otherwise make the generic detector claim a Grok Build notice on xAI.
+  if (family !== GROK_SUB_POOL && GROK_SUB_QUOTA_RE.test(msg)) return null;
   const quota = quotaFault(msg, { family });
   // Keep quota/balance as cap policies (different TTL and strike rules).
   if (quota) return { ...quota, classification: "confirmed-quota-exhausted" };
@@ -799,6 +806,12 @@ function quotaFault(text, { agyOnly = false, family } = {}) {
   const agy = agyQuotaOf(text);
   if (agy) return { kind: "quota", ttlMs: agy.resetInMs ?? AGY_CLAUDE_MIN_CAP_TTL_MS, msg: agy.msg, resetParsed: agy.resetInMs !== null, families: AGY_QUOTA_FAMILIES, reasonPrefix: "third-party quota" };
   if (agyOnly) return null;
+  if (family === GROK_SUB_POOL) {
+    const msg = String(text ?? "").trim();
+    if (msg.length > PROVIDER_ERROR_MAX_CHARS || !GROK_SUB_QUOTA_RE.test(msg)) return null;
+    const reset = parseQuotaResetInMs(msg);
+    return { kind: "quota", ttlMs: reset ?? PROVIDER_QUOTA_DEFAULT_TTL_MS, msg, resetParsed: reset !== null, families: GROK_SUB_QUOTA_FAMILIES, reasonPrefix: "grok-sub limit (workaround)" };
+  }
   // opencode-go G1 r2: a Go-pool run's limit text is the Go pool's, whatever its wording ("usage limit reached" also matches the
   // Claude detector below); and no other known family's run is read as Go. Workaround, see OPENCODE_GO_QUOTA_CORE.
   if (family === OPENCODE_GO_POOL) {
@@ -2082,6 +2095,7 @@ export class RunnerBackend {
     if (e.type === "exit") {
       const fam = pool;
       if (fam === OPENCODE_GO_POOL) noteGoRunEnded();
+      if (fam === GROK_SUB_POOL) void noteGrokRunEnded();
       // A generic upstream flag following a classified error cannot override it.
       if (!rateLimited && !quotaExhausted && !exitQuota) capProviderOnUpstreamExit(fam, e, { cwd: agent.cwd, agentId: id });
       // flash-gone r2: a model-unavailable start (acp guard) fails over THIS spawn only (upstream_exit respawn), logged once; no provider cap above.

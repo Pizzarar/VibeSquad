@@ -127,6 +127,9 @@ export function reviewRuleFor(writers, { chain = REVIEW_CHAIN, ladder = DEFAULT_
   const reviewers = [];
   for (const entry of Array.isArray(chain) ? chain : []) {
     const pool = routeOf(entry);
+    // A trial-only entry is visible in the chain but cannot be an independent
+    // alternative for a writer or change a no-other-family wait to ineligible.
+    if (list.length && REVIEW_CHAIN.includes(pool) && !DEFAULT_TIER_LADDER[pool] && !ladder[pool]) continue;
     const families = reviewFamiliesOfRoute(pool, ladder, undefined, role);
     const available = families.filter(f => !list.includes(f));
     if (!available.length && (families.length || own.has(pool))) continue;
