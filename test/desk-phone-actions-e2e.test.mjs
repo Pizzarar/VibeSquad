@@ -37,16 +37,39 @@ after(async () => { await Promise.all([closeBrowser(browser, { force: true }), c
 const sweepItem = { id: "ny-00000000000000000901", kind: "action", source: "log", ask: "Scratch budget exceeded", squad: "vibesquad", lane: "desk", ts: Date.now(), structured: true, action: { verb: "sweep-apply", args: { project: "VibeSquad" } } };
 const catchItem = { id: "ny-00000000000000000902", kind: "action", source: "log", ask: "Shared main is behind origin/master", squad: "vibesquad", lane: "desk", ts: Date.now(), structured: true, action: { verb: "catch-up-shared-main", args: {} } };
 
-async function openPhone(theme, width, height, items) {
+async function openPhone(theme, width, height, items, setup) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 2, colorScheme: theme, hasTouch: true, isMobile: true });
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
   const page = await context.newPage();
   page.setDefaultTimeout(30_000);
   const live = [...items];
   await page.route("**/__vibesquad/decisions", (route) => route.fulfill({ json: { ok: true, items: live, count: live.length, agentsOk: true, generatedAt: new Date().toISOString() } }));
+  if (setup) page.__proposals = await setup(page);
   await page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" });
   await page.getByTestId("phone-cockpit").waitFor({ timeout: 20_000 });
   return { context, page, live };
+}
+
+// Proposal fixtures (idea-2800 M1): the same pending feed + revision-bound authorize route the desktop Decide uses.
+const propFixture = () => ({ laneId: "main-game", authorizationState: "none", proposal: { id: "prop-aaaa0001", title: "Fixture prop-aaaa0001", summary: "S", status: "open", revision: 2, promise: { kind: "deliver", direction: "Ship the fixture", spendingLimit: { maxUnits: 11, maxUsd: 600, maxTokens: 2e6 } } } });
+async function mockProposals(page) {
+  const state = { item: propFixture(), authorizeCalls: [], findCalls: 0 };
+  await page.route("**/__vibesquad/proposals/find*", (route) => {
+    const u = new URL(route.request().url());
+    if (u.searchParams.get("pending") === "1") {
+      state.findCalls++;
+      const items = u.searchParams.get("teamId") === "efi" && state.item.authorizationState !== "authorized" ? [state.item] : [];
+      return route.fulfill({ json: { ok: true, items } });
+    }
+    return route.fulfill({ json: { ok: true, ...state.item } });
+  });
+  await page.route("**/__vibesquad/proposals/authorize", (route) => {
+    const body = route.request().postDataJSON();
+    state.authorizeCalls.push(body);
+    state.item.authorizationState = "authorized"; state.item.proposal.buildAuthorization = { revision: body.revision };
+    return route.fulfill({ json: { ok: true } });
+  });
+  return state;
 }
 
 // Nothing in the scrolling body may start above the bottom edge of the top bar.
@@ -157,3 +180,58 @@ for (const cfg of [{ theme: "dark", width: 390, height: 844 }, { theme: "light",
     } finally { await context.close(); }
   });
 }
+
+for (const cfg of [{ theme: "dark", width: 390, height: 844 }, { theme: "light", width: 390, height: 844 }]) {
+  const tag = `${cfg.theme}-${cfg.width}x${cfg.height}`;
+  test(`phone Decide: a proposal alone shows the tab and Apply authorizes the exact revision ${tag}`, { timeout: 120_000 }, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    const { context, page } = await openPhone(cfg.theme, cfg.width, cfg.height, [], async (p) => mockProposals(p));
+    try {
+      const st = page.__proposals;
+      const tab = page.getByTestId("phone-tab-decide");
+      await tab.waitFor({ timeout: 20_000 });
+      assert.equal((await tab.locator(".phone-badge").textContent()).trim(), "1");
+      await tab.click();
+      const card = page.locator('[data-proposal-id="prop-aaaa0001"][data-revision="2"]');
+      await card.waitFor();
+      const m = await belowBar(page);
+      assert.ok(m.bodyTop >= m.barBottom - 0.5, `list starts below the bar (${m.bodyTop} vs ${m.barBottom})`);
+      assert.equal(m.noHScroll, true, "no horizontal overflow");
+      await page.screenshot({ path: path.join(SHOTS, `proposal-only-${tag}.png`) });
+      const apply = card.getByTestId("proposal-apply-btn");
+      assert.ok((await apply.boundingBox()).height >= 44, "Apply is a 44px+ touch target");
+      await apply.click();
+      await card.getByTestId("proposal-apply-wait").waitFor();
+      await card.getByTestId("proposal-apply-state").filter({ hasText: "Authorized r2" }).waitFor({ timeout: 20_000 });
+      assert.deepEqual({ ...st.authorizeCalls[0] }, { lane: "main-game", team: "efi", proposalId: "prop-aaaa0001", revision: 2 });
+      assert.equal(st.authorizeCalls.length, 1);
+      await page.screenshot({ path: path.join(SHOTS, `proposal-authorized-${tag}.png`) });
+      assert.equal(await page.getByTestId("phone-actions-empty").isVisible(), false, "authorized card is not an empty state");
+    } finally { await context.close(); }
+  });
+}
+
+test("phone Decide: action cards and a proposal Apply share one list and one badge at 390x844", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await openPhone("dark", 390, 844, [sweepItem, catchItem], async (p) => mockProposals(p));
+  try {
+    const st = page.__proposals;
+    const tab = page.getByTestId("phone-tab-decide");
+    await tab.waitFor();
+    await page.waitForFunction(() => document.querySelector('[data-testid="phone-tab-decide"] .phone-badge')?.textContent.trim() === "3");
+    await tab.click();
+    await page.getByTestId(`boring-decision-card-${sweepItem.id}`).waitFor();
+    const card = page.locator('[data-proposal-id="prop-aaaa0001"]');
+    await card.waitFor();
+    assert.equal(await page.getByTestId(`boring-decision-card-${catchItem.id}`).count(), 1);
+    assert.equal(await page.getByTestId("phone-actions-empty").count(), 0);
+    await page.screenshot({ path: path.join(SHOTS, "proposal-mixed-dark-390x844.png") });
+    await card.getByTestId("proposal-apply-btn").click();
+    await card.getByTestId("proposal-apply-state").filter({ hasText: "Authorized r2" }).waitFor({ timeout: 20_000 });
+    assert.equal(st.authorizeCalls.length, 1);
+    // Switching tabs away and back keeps the feed (no lost authorized state, badge counts only the two action cards).
+    await page.getByTestId("phone-tab-overlord").click();
+    await page.getByTestId("phone-tab-decide").click();
+    await page.getByTestId(`boring-decision-card-${sweepItem.id}`).waitFor();
+  } finally { await context.close(); }
+});

@@ -1,8 +1,9 @@
 import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
-import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh } from "./BoringDecisionDesk";
+import { useProposalCounts } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
 import { normalizeProviderId, providerSwitchOptions, resolveProviderSwitchTarget } from "./DrawerHeader";
@@ -206,7 +207,10 @@ function useHostStatus(open: boolean): HostStatus | null {
 export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
   useDecisionRefresh();
-  const ownerActions = useOwnerActionItems().length;
+  const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
+  const ownerActions = useOwnerActionItems().length + proposalCount;
+  const teamIds = useMemo(() => views.map((v) => v.team.id), [views]);
+  const teamName = (id: string) => views.find((v) => v.team.id === id)?.team.name ?? id;
   const [vibe] = usePref("app.vibe");
   const [surface, setSurface] = useState<PhoneSurface>(() => defaultSurface(needsYou));
   const [buddyLane, setBuddyLane] = useState<string | null>(null);
@@ -348,7 +352,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
       <Empty what="No Bugs lane in this Squad yet." action="" />
     );
   } else if (shown === "decide") {
-    body = <PhoneOwnerActions />;
+    body = null;  // mounted below in a stable host so the proposal feed and badge survive tab switches
   } else {
     body = buddy ? (
       <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(buddy.agent.id, profile, draft)} />
@@ -581,7 +585,12 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
             {switchError && <p role="alert" className="stat-alert small">{switchError}</p>}
           </Modal>
         )}
-        <div className="phone-chat">{body}</div>
+        <div className="phone-chat">
+          <div key="decide" className="phone-decide-host" style={{ display: shown === "decide" ? "flex" : "none", flexDirection: "column" }}>
+            <PhoneOwnerActions teamIds={teamIds} nameOf={teamName} />
+          </div>
+          {shown !== "decide" && body}
+        </div>
       </div>
       <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}

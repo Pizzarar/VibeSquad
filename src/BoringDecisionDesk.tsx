@@ -1207,8 +1207,10 @@ export function useOwnerActionItems(): DecisionItem[] {
  * the desktop Decision Desk hosts, in a single scrolling column. The phone shell mounts no Decision Desk, so without this
  * a typed action card had no Review / Approve at <=600px.
  */
-export function PhoneOwnerActions() {
+export function PhoneOwnerActions({ teamIds = [], nameOf }: { teamIds?: readonly string[]; nameOf?: (teamId: string) => string } = {}) {
   useDecisionRefresh();
+  const proposalTotal = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
+  const visibleIds = useMemo(() => new Set(teamIds.map((t) => t.toLowerCase())), [teamIds.join("|")]);  // eslint-disable-line react-hooks/exhaustive-deps
   const items = useOwnerActionItems();
   const [notes, setNotes] = useState<{ id: number; text: string; warn?: string }[]>([]);
   const note = (text: string, warn?: string) => setNotes((rows) => [...rows, { id: rows.length ? rows[rows.length - 1].id + 1 : 1, text, warn }]);
@@ -1224,7 +1226,8 @@ export function PhoneOwnerActions() {
           </div>
         </div>
       ))}
-      {items.length === 0 && notes.length === 0 && <div className="phone-actions-empty muted" data-testid="phone-actions-empty">No owner actions waiting.</div>}
+      {teamIds.length > 0 && <BoringProposalsWaiting teamIds={teamIds} visibleIds={visibleIds} nameOf={nameOf} />}
+      {items.length === 0 && notes.length === 0 && proposalTotal === 0 && <div className="phone-actions-empty muted" data-testid="phone-actions-empty">No owner actions waiting.</div>}
       {items.map((item) => (
         <article key={item.id} className="boring-decision-card" id={`${DECISION_CARD_ID_PREFIX}${item.id}`} data-testid={`${DECISION_CARD_ID_PREFIX}${item.id}`} data-row-type="action">
           <div className="boring-decision-card-meta">

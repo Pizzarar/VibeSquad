@@ -7350,3 +7350,4 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 .phone-actions dt { color: var(--muted); font-size: 0.85rem; }
 .phone-actions dd { margin: 0 0 6px; min-width: 0; }
 .phone-actions code { overflow-wrap: anywhere; }
+.phone-actions:has(.boring-proposals-waiting) .phone-actions-empty { display: none; }  /* "Just authorized" cards still on screen: not an empty Decide */
