@@ -10,7 +10,7 @@ import path from 'node:path';
 import {
   AUTONOMY_UNITS_PER_TOUCH_NOTE,
   buildCatalog, buildLedgerSnapshot, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, getUsageAsync, getUsageExport, handleProvidersApi, intervalMs,
-  loadRunnerSettings, loadUsageReviewPrompt, LOOP_TURN_THRESHOLD, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats, PROVIDER_IDS,
+  loadRunnerSettings, loadUsageReviewPrompt, LOOP_TURN_THRESHOLD, matchedCohorts, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats, PROVIDER_IDS,
   readBootSizes, foldBootSizes, readMergedUnits, readRouteChangedAt, readRouteChangedAtForRepo, readUsageLedger, readUsageLogSignals, readUsageReviews, resetUsageReviewPromptWarnForTest, resolveUsageReviewPromptPath,
   ROUTE_BACKOFF_MS, ROUTING_FILES, runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, warmRouteChangedAt, withPoolAgents,
 } from '../server/providers-catalog.mjs';
@@ -4859,4 +4859,103 @@ test('usa-100 r1: day rows carry costByFamily (opus line split out); sums to cos
   assert.equal(day.costByFamily['agy-claude/opus'], 2);
   assert.equal(day.costByFamily['antigravity-cli'], 4);
   assert.equal(Object.values(day.costByFamily).reduce((s, v) => s + v, 0), day.costUsd);
+});
+
+// ---- idea-2759 (B0): matchedCohorts golden fixture, the 12-16 implement|normal|mid table (Neon 87, Sonnet 82, Carbon 69)
+const COHORT_MODELS = [
+  { model: 'gemini-4-neon', provider: 'gemini', n: 64, pass: 55, perUnit: 1.47468, web: 86 },
+  { model: 'claude-sonnet-5-5', provider: 'claude', n: 277, pass: 171, perUnit: 0.668905, web: 85 },
+  { model: 'gemini-4-carbon', provider: 'gemini', n: 40, pass: 35, perUnit: 2.441825, web: 68 },
+];
+const T0 = Date.parse('2026-12-10T00:00:00Z');
+function cohortFixture() {
+  const merged = [], agents = new Map();
+  let i = 0;
+  for (const m of COHORT_MODELS) {
+    for (let k = 0; k < m.n; k++, i++) {
+      const unit = `cu-${m.model}-${k}`, agentId = `ag-${i}`;
+      agents.set(agentId, { agentId, provider: m.provider, model: `${m.model}-high`, cwd: `/w/${unit}`, routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: m.perUnit });
+      merged.push({ sha: `sha${i}`, unit, mergedAtMs: T0 + i * 60_000, costUsd: m.perUnit, firstReviewVerdict: k < m.pass ? 'PASS' : 'FAIL', reviewRounds: k < m.pass ? 1 : 2, implementerAgentId: agentId, implementerProvider: m.provider, implementerModel: m.model, fixAfterMerge: k === 0 });
+    }
+  }
+  return { merged, agents };
+}
+// The plan's scoring formula (MODEL_RESEARCH_1216), used only to anchor the fixture
+function scoreCells(cells) {
+  const U = (c) => 0.8 * (c.pass / c.n) + 0.2 / (1 + (c.usd / c.n) / 5);
+  const half = (x) => Math.floor(x + 0.5);
+  return Object.fromEntries(cells.map((c) => {
+    const peers = cells.filter((p) => p.model !== c.model);
+    const R = peers.reduce((s, p) => s + U(p), 0) / peers.length;
+    const delta = Math.max(-5, Math.min(5, 20 * (U(c) - R) * c.n / (c.n + 50)));
+    return [c.model, half(COHORT_MODELS.find((m) => m.model === c.model).web + delta)];
+  }));
+}
+
+test('matchedCohorts reproduces the 12-16 implement|normal|mid table (Neon 87, Sonnet 82, Carbon 69)', () => {
+  const { merged, agents } = cohortFixture();
+  const r = matchedCohorts({ merged, agentById: agents });
+  assert.equal(r.version, 1);
+  assert.equal(r.historyAvailable, true);
+  assert.equal(r.excluded.total, 0);
+  assert.deepEqual(r.cells.map((c) => c.model), ['claude-sonnet-5-5', 'gemini-4-carbon', 'gemini-4-neon']);
+  for (const c of r.cells) {
+    assert.equal(c.cell, 'implement|normal|mid');
+    assert.equal(c.firstVerdictKnown, c.n);
+    assert.equal(c.unitIds.length, c.n);
+    assert.ok(c.pass <= c.n && c.usd > 0);
+  }
+  const by = Object.fromEntries(r.cells.map((c) => [c.model, c]));
+  assert.deepEqual([by['gemini-4-neon'].n, by['gemini-4-neon'].pass], [64, 55]);
+  assert.deepEqual([by['claude-sonnet-5-5'].n, by['claude-sonnet-5-5'].pass], [277, 171]);
+  assert.deepEqual([by['gemini-4-carbon'].n, by['gemini-4-carbon'].pass], [40, 35]);
+  assert.equal(by['gemini-4-neon'].usd, 94.37952);
+  assert.equal(r.asOf, new Date(T0 + 380 * 60_000).toISOString());
+  assert.deepEqual(scoreCells(r.cells), { 'gemini-4-neon': 87, 'claude-sonnet-5-5': 82, 'gemini-4-carbon': 69 });
+});
+
+test('matchedCohorts excludes by reason, dedupes replays, and is byte-stable', () => {
+  const { merged, agents } = cohortFixture();
+  const base = merged.slice(0, 4);
+  const mk = (over, aover = {}) => {
+    const n = merged.length + 100 + Math.floor(Math.random() * 1e6);
+    const unit = `ex-${n}`, agentId = `ax-${n}`;
+    agents.set(agentId, { ...agents.get('ag-0'), agentId, cwd: `/w/${unit}`, ...aover });
+    return { ...merged[0], sha: `x${n}`, unit, implementerAgentId: agentId, mergedAtMs: T0 + 1e6 + n, ...over };
+  };
+  const extra = [
+    mk({ implementerShared: true }),
+    mk({ implementerShares: [{}, {}] }),
+    mk({}, { routeRole: '' }),
+    mk({ implementerAgentId: null }),
+    mk({}, { stakesLogged: false }),
+    mk({}, { routeTier: '' }),
+    mk({ costUsd: 0 }, { costUsd: 0 }),
+    mk({ costUsd: 1.5 }, { costUsd: 1.6 }),
+    mk({ firstReviewVerdict: null }),
+    mk({ mergedAtMs: Date.parse('2026-12-01T00:00:00Z') }), // outside the window below
+  ];
+  const run = (list) => matchedCohorts({ merged: list, agentById: agents, since: '2026-12-10', until: '2026-12-31' });
+  const r = run([...merged, ...extra]);
+  assert.deepEqual(r.excluded.byReason, { 'missing-route-role': 2, shared: 1, 'multi-implementer': 1, unpriced: 2, 'no-verdict': 1, 'unknown-stakes': 2 });
+  assert.equal(r.excluded.total, 9);
+  assert.equal(r.window.since, '2026-12-10T00:00:00.000Z');
+  assert.equal(r.window.untilExclusive, '2027-01-01T00:00:00.000Z');
+  assert.equal(r.cells.reduce((s, c) => s + c.n, 0), 381);
+  // replayed (duplicate sha) rows never double count; input order is irrelevant; bytes are stable
+  const dup = run([...extra, ...merged, ...base, ...merged.slice().reverse()]);
+  assert.equal(JSON.stringify(dup), JSON.stringify(r));
+  assert.equal(JSON.stringify(run([...merged, ...extra])), JSON.stringify(r));
+  // one merge per run: a second merge of the same run is "shared"
+  const twice = matchedCohorts({ merged: [merged[0], { ...merged[1], implementerAgentId: merged[0].implementerAgentId, unit: merged[0].unit }], agentById: agents });
+  assert.equal(twice.cells[0].n, 1);
+  assert.equal(twice.excluded.byReason.shared, 1);
+});
+
+test('matchedCohorts reports historyAvailable=false (no cells) when history is missing', () => {
+  const r = matchedCohorts({ merged: [], agentById: new Map(), historyAvailable: false });
+  assert.deepEqual(r.cells, []);
+  assert.equal(r.historyAvailable, false);
+  assert.equal(r.asOf, null);
+  assert.equal(r.excluded.total, 0);
 });

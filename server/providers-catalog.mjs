@@ -1777,6 +1777,7 @@ function agentV2(st, agentId, archived = false) {
     title: st.title ?? "",
     roleOnly: !!st.roleOnly,
     stakes: normalizeStakes(st.stakes),
+    stakesLogged: st.stakes !== undefined, // idea-2759: false = no stakes label ever logged (normalizeStakes defaults to "normal")
     family: st.family ?? null,
     arm: st.arm ?? null,
     armReason: st.armReason ?? null,
@@ -3008,6 +3009,70 @@ function buildByWorkflow(merged, agentById) {
       })).sort((a, b) => b.units - a.units || b.costUsd - a.costUsd || a.family.localeCompare(b.family)),
     };
   }).sort((a, b) => b.units - a.units || a.workflowMode.localeCompare(b.workflowMode));
+}
+
+/** idea-2759 (B0): measured cohorts for @mod role scores. Pure; one row per merged unit, joined one-to-one to its single implementer
+ * run. Cell key `<role>|<stakes>|<tier>` from the run's logged vs.route role=/stakes=/tier=. n = units with a recorded first PASS/FAIL
+ * verdict AND positive merge cost agreeing with the run's cost within 1e-6, so n == firstVerdictKnown and pass <= n. Everything else
+ * lands in excluded.byReason. Deterministic: sorted, fixed rounding, asOf = newest merge in the window (never wall clock). Units are
+ * read from rows (never archived day totals). `historyAvailable:false` -> cells [] (not zero cells). */
+export const MEASURED_COHORT_REASONS = ["missing-route-role", "shared", "multi-implementer", "unpriced", "no-verdict", "unknown-stakes"];
+export function matchedCohorts({ merged = [], agentById = new Map(), since = null, until = null, historyAvailable = true } = {}) {
+  const r6 = (n) => Math.round(n * 1e6) / 1e6;
+  const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
+  const dayMs = (d) => (typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) ? Date.parse(`${d}T00:00:00Z`) : null);
+  const untilStart = dayMs(until);
+  const win = { since: iso(dayMs(since)), untilExclusive: untilStart === null ? null : iso(untilStart + 86400_000) };
+  const byReason = Object.fromEntries(MEASURED_COHORT_REASONS.map((k) => [k, 0]));
+  const out = { version: 1, asOf: null, window: win, historyAvailable: !!historyAvailable, cells: [], excluded: { byReason, total: 0 } };
+  if (!historyAvailable) return out;
+  const lo = dayMs(since), hi = untilStart === null ? null : untilStart + 86400_000;
+  const seenSha = new Set();
+  const inWindow = [];
+  for (const u of merged) { // dedupe replays by merge sha; undated merges can never be placed in a window
+    if (!u || !u.sha || seenSha.has(u.sha)) continue;
+    seenSha.add(u.sha);
+    const ms = u.mergedAtMs;
+    if (!Number.isFinite(ms) || (lo !== null && ms < lo) || (hi !== null && ms >= hi)) continue;
+    inWindow.push(u);
+  }
+  inWindow.sort((a, b) => a.mergedAtMs - b.mergedAtMs || String(a.sha).localeCompare(String(b.sha)));
+  if (inWindow.length) out.asOf = iso(inWindow[inWindow.length - 1].mergedAtMs);
+  const runUse = new Map(); // one merge per run: the earliest merge keeps it, later ones are "shared"
+  const cells = new Map();
+  const skip = (reason) => { byReason[reason] += 1; out.excluded.total += 1; };
+  for (const u of inWindow) {
+    if (u.implementerShared) { skip("shared"); continue; }
+    if (Array.isArray(u.implementerShares) && u.implementerShares.length > 1) { skip("multi-implementer"); continue; }
+    const a = u.implementerAgentId ? agentById.get(u.implementerAgentId) : null;
+    if (!a || !a.routeRole) { skip("missing-route-role"); continue; }
+    const normModel = (m) => (m ? baseModel(m).replace(/\[[^\]]*\]$/, "") : ""); // effort suffix: -high or [medium]
+    const model = normModel(a.model);
+    const unitName = typeof u.unit === "string" ? u.unit.toLowerCase() : "";
+    const joined = a.provider && u.implementerProvider === a.provider && model && normModel(u.implementerModel) === model && unitName && unitNameOfCwd(a.cwd) === unitName;
+    if (!joined) { skip("multi-implementer"); continue; } // not one run owning one unit with agreeing provider/model/worktree
+    if (runUse.has(a.agentId)) { skip("shared"); continue; }
+    runUse.set(a.agentId, u.sha);
+    if (!a.stakesLogged || !a.routeTier) { skip("unknown-stakes"); continue; }
+    if (!(Number.isFinite(u.costUsd) && u.costUsd > 0 && Number.isFinite(a.costUsd) && Math.abs(u.costUsd - a.costUsd) <= 1e-6)) { skip("unpriced"); continue; }
+    if (u.firstReviewVerdict !== "PASS" && u.firstReviewVerdict !== "FAIL") { skip("no-verdict"); continue; }
+    const cell = `${a.routeRole}|${a.stakes}|${a.routeTier}`;
+    const key = `${cell}\u0000${model}`;
+    const c = getOrSet(cells, key, () => ({ cell, role: a.routeRole, stakes: a.stakes, tier: a.routeTier, model, provider: a.provider, n: 0, pass: 0, firstVerdictKnown: 0, usd: 0, rounds: 0, fixAfterMerge: 0, newest: 0, unitIds: [] }));
+    c.n += 1; c.firstVerdictKnown += 1;
+    if (u.firstReviewVerdict === "PASS") c.pass += 1;
+    c.usd += u.costUsd;
+    c.rounds += u.reviewRounds ?? 0;
+    if (u.fixAfterMerge) c.fixAfterMerge += 1;
+    c.newest = Math.max(c.newest, u.mergedAtMs);
+    c.unitIds.push(u.unit);
+  }
+  out.cells = [...cells.values()].map((c) => ({
+    cell: c.cell, role: c.role, stakes: c.stakes, tier: c.tier, model: c.model, provider: c.provider,
+    n: c.n, pass: c.pass, firstVerdictKnown: c.firstVerdictKnown, usd: r6(c.usd), roundsAvg: r6(c.rounds / c.n),
+    fixAfterMerge: c.fixAfterMerge, newestMergeAt: iso(c.newest), unitIds: c.unitIds.sort(),
+  })).sort((x, y) => (x.cell < y.cell ? -1 : x.cell > y.cell ? 1 : x.model < y.model ? -1 : x.model > y.model ? 1 : 0));
+  return out;
 }
 
 function hasCompleteLoc(unit) {
@@ -5210,6 +5275,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const byDayFinal = by("day");
   if (foldedDayRows.length) for (const d of foldedDayRows) byDayFinal.push({ day: d.day, ...addStats(zeroStats(), d) });
   const byWorkflow = buildByWorkflow(merged, agentById);
+  const measuredCohorts = matchedCohorts({ merged, agentById, since, until, historyAvailable: merged.length > 0 && agentById.size > 0 });
   // Raw and ledger units are already Squad-filtered. Share the inclusive UTC window
   // between provider families and Savings, leaving the historical merge list intact.
   const dated = !!(since || until);
@@ -5337,6 +5403,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     bootSize,
     recentErrors,
     byWorkflow,
+    measuredCohorts,
     savings,
     cohorts,
     burstCohorts,
