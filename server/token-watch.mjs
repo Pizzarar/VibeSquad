@@ -132,14 +132,8 @@ export function startTokenWatcher({
       profilesPath,
       sharedSlots: true,
       setLabels: (id, labels, name) => runner.updateAgent(id, { ...(name ? { name } : {}), labels }),
-      sendMessage: async (id, text, o) => {
-        const { confirm, ...opts } = o ?? {};
-        const has = Object.keys(opts).length > 0;
-        const run = () => (text === SOFT_FLAG_NUDGE && !has ? sendLeadNotice(id, text) : has ? runner.sendAgentPrompt(id, text, opts) : runner.sendAgentPrompt(id, text));
-        if (typeof confirm !== "function") return run();
-        try { const r = await run(); confirm({ ok: true }); return r; }
-        catch (e) { confirm({ ok: false, error: String(e?.message ?? e) }); throw e; }
-      },
+      sendMessage: (id, text, opts) =>
+        text === SOFT_FLAG_NUDGE && !opts ? sendLeadNotice(id, text) : opts ? runner.sendAgentPrompt(id, text, opts) : runner.sendAgentPrompt(id, text),
       createAgent: (p) =>
         runner.createAgent({
           config: p.config,

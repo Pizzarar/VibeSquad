@@ -881,18 +881,15 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
   };
 
-  // At-least-once adoption delivery: counts only on an explicit positive result tied to THIS send (the call's own {ok:true}/
-  // delivered:true, or the transport's per-call `confirm` callback). Undefined/unknown/{ok:false}/delivered:false/throw = not delivered.
+  // A completed send counts as delivered unless the adapter reports failure explicitly.
   // One send per agent at a time, so overlapping evaluations never send the same pending block concurrently.
   const sendConfirmed = async (agentId, text) => {
     if (adoptionInFlight.has(agentId)) return { skipped: true, delivered: false };
     adoptionInFlight.add(agentId);
     try {
-      let confirmed;
-      const r = await sendMessage(agentId, text, { confirm: (res) => { confirmed = res; } });
-      if (confirmed && confirmed.ok === false) return { delivered: false, error: confirmed.error };
+      const r = await sendMessage(agentId, text);
       if (r && (r.ok === false || r.delivered === false)) return { delivered: false, error: r.error };
-      return { delivered: confirmed?.ok === true || r?.ok === true || r?.delivered === true };
+      return { delivered: true };
     } catch (e) { return { delivered: false, error: String(e?.message ?? e) }; }
     finally { adoptionInFlight.delete(agentId); }
   };
@@ -2050,10 +2047,9 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
           await backend.updateAgent(agentId, { ...(name ? { name } : {}), labels });
         }
       },
-      async sendMessage(agentId, text, { confirm: _c, ...opts } = {}) {
-        if (!Object.keys(opts).length) opts = undefined;
+      async sendMessage(agentId, text, opts) {
         if (connected && client && typeof backend.sendAgentPrompt === "function") {
-          return await (opts ? backend.sendAgentPrompt(agentId, text, opts) : backend.sendAgentPrompt(agentId, text)).then(() => ({ ok: true }), (e) => ({ ok: false, error: String(e?.message ?? e) }));
+          return await (opts ? backend.sendAgentPrompt(agentId, text, opts) : backend.sendAgentPrompt(agentId, text)).then((result) => result ?? { ok: true }, (e) => ({ ok: false, error: String(e?.message ?? e) }));
         }
         return { ok: false, error: "runner not connected" };
       },

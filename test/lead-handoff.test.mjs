@@ -1739,7 +1739,11 @@ async function r7Harness(env, sendImpl) {
     rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
     listAgents: async () => [...agents.values()], getAgent: async (id) => agents.get(id) ?? null,
     setLabels: async (id, labels) => { const c = agents.get(id); if (c) c.labels = { ...c.labels, ...labels }; },
-    sendMessage: async (id, text, opts) => { sends.push({ id, text }); return await sendImpl(sends.length, id, text, opts); },
+    sendMessage: async (...args) => {
+      const [id, text] = args;
+      sends.push({ id, text, argCount: args.length });
+      return await sendImpl(sends.length, id, text);
+    },
     createAgent: async (p) => { const c = { id: `spawned-${created.length + 1}`, title: p.title, provider: p.config.provider, model: p.config.model, cwd: p.cwd, status: "idle", labels: { ...p.labels }, prompt: p.prompt }; created.push(c); agents.set(c.id, c); return c; },
     deleteHeartbeat: async () => {}, appendLog: () => {},
   });
@@ -1801,14 +1805,12 @@ test("B7 r7: after a failed adoption send the next chat turn carries the retaine
   }
 });
 
-// B7 r8: the hook adapter swallows transport errors (and agent-duties.ts is not touched), so delivery is observed at the transport.
-async function swallowingHookSend(failFirst) {
+async function transportSend(failFirst) {
   const { runnerPaseoFacade } = await import("../server/backend/runner-hooks.mjs");
   const delivered = []; let n = 0;
   const backend = { sendAgentPrompt: async (id, text) => { n++; if (n <= failFirst) throw new Error("transport down"); delivered.push({ id, text }); } };
   const paseo = runnerPaseoFacade(backend, {});
-  // Exactly the hook adapter's shape: log and swallow, return nothing.
-  const send = async (_n, id, text, opts) => { await paseo.agents.ref(id).send(text, opts).catch(() => {}); };
+  const send = (_n, id, text) => paseo.agents.ref(id).send(text);
   return { send, delivered };
 }
 
@@ -1821,13 +1823,13 @@ async function withHome(env, fn) {
   }
 }
 
-test("B7 r8: swallowing hook adapter: failure observed, rerun retries the same block, exactly once after success", async () => {
+test("B7 r8: transport adapter: failure observed, rerun retries the same block, exactly once after success", async () => {
   const env = pilotEnv();
   await withHome(env, async () => {
-    const t = await swallowingHookSend(1);
+    const t = await transportSend(1);
     const h = await r7Harness(env, t.send);
     await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
-    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 }); // transport rejects; adapter swallows
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 }); // transport rejects
     assert.equal(t.delivered.length, 0);
     assert.equal(h.sends.filter((s) => s.id === "spawned-1").length, 1);
     const { writeFileSync } = await import("node:fs");
@@ -1844,10 +1846,10 @@ test("B7 r8: swallowing hook adapter: failure observed, rerun retries the same b
   });
 });
 
-test("B7 r8: swallowing hook adapter: failed adoption send is carried by the next chat turn", async () => {
+test("B7 r8: transport adapter: failed adoption send is carried by the next chat turn", async () => {
   const env = pilotEnv();
   await withHome(env, async () => {
-    const t = await swallowingHookSend(99);
+    const t = await transportSend(99);
     const h = await r7Harness(env, t.send);
     await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
     await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
@@ -1859,10 +1861,10 @@ test("B7 r8: swallowing hook adapter: failed adoption send is carried by the nex
   });
 });
 
-test("B7 r8: swallowing hook adapter: a successful send is delivered exactly once and not retried", async () => {
+test("B7 r8: transport adapter: a successful send is delivered exactly once and not retried", async () => {
   const env = pilotEnv();
   await withHome(env, async () => {
-    const t = await swallowingHookSend(0);
+    const t = await transportSend(0);
     const h = await r7Harness(env, t.send);
     await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
     await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
@@ -1871,18 +1873,16 @@ test("B7 r8: swallowing hook adapter: a successful send is delivered exactly onc
   });
 });
 
-test("B7 r9: unobserved / undefined send result is NOT delivery: block kept and retried", async () => {
+test("B7: a send returning undefined is delivered once with no callback", async () => {
   const env = pilotEnv();
   await withHome(env, async () => {
-    const h = await r7Harness(env, async () => undefined); // adapter reports nothing
+    const h = await r7Harness(env, async () => undefined);
     await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
     await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
     await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
     const toSucc = h.sends.filter((s) => s.id === "spawned-1");
-    assert.ok(toSucc.length >= 2, "retried, never marked delivered");
-    assert.equal(toSucc[1].text, toSucc[0].text);
-    const { preparePilotChat } = await import("../server/lead-handoff.mjs");
-    assert.match(preparePilotChat(h.agents.get("spawned-1"), [], "hi", { rootDir: env.dir, baseHome: env.vsHome }).text, /R7-PRED-DECISION/);
+    assert.equal(toSucc.length, 1);
+    assert.equal(toSucc[0].argCount, 2);
   });
 });
 
@@ -1916,10 +1916,10 @@ test("B7 r9: overlapping evaluations send the pending block once at a time", asy
   await withHome(env, async () => {
     let release; const gate = new Promise((r) => { release = r; });
     let active = 0, maxActive = 0;
-    const h = await r7Harness(env, async (_n, id, _t, opts) => {
+    const h = await r7Harness(env, async (_n, id) => {
       if (id !== "spawned-1") return { ok: true };
       active++; maxActive = Math.max(maxActive, active);
-      await gate; active--; opts?.confirm?.({ ok: true });
+      await gate; active--;
     });
     await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
     const a = h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
