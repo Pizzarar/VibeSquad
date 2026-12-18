@@ -1,6 +1,7 @@
 // @desk OA1: registry entries own argument validation, live previews and execution.
 import { createHash } from "node:crypto";
 import { SCRATCH_NAME_RE } from "../cli/remote.mjs";
+import { catchUpSharedMain } from "./owner-action-catchup.mjs";
 import { reviewWaiverAction } from "./owner-action-waiver.mjs";
 
 export const isSweepProject = (project) => typeof project === "string" && SCRATCH_NAME_RE.test(project)
@@ -17,6 +18,7 @@ const exactFields = (value, fields) => value !== null && typeof value === "objec
 const actionError = (status, code, message) => Object.assign(new Error(message), { status, code });
 
 const registry = new Map([
+  ["catch-up-shared-main", catchUpSharedMain],
   ["sweep-apply", {
     validateArgs(args) {
       if (!exactFields(args, ["project"]) || !isSweepProject(args.project)) {
@@ -80,7 +82,8 @@ export function validateOwnerActionApproval(body) {
 export async function prepareOwnerAction(card, context) {
   const { verb, args } = validateOwnerAction(card.action);
   const definition = ownerVerb(verb);
-  const details = await definition.preview(args, context);
+  const actionContext = { ...context, card };
+  const details = await definition.preview(args, actionContext);
   const cardId = card.id;
   const approvalDetails = definition.approvalDetails ? definition.approvalDetails(details) : details;
   const previewHash = createHash("sha256")
@@ -90,6 +93,7 @@ export async function prepareOwnerAction(card, context) {
     preview: { cardId, verb, ...details, previewHash },
     assertRunnable: () => definition.assertRunnable?.(details),
     // Execution can re-check guards, but only the hashed targets are eligible.
-    run: () => definition.run(details.targets, args, context),
+    run: () => definition.run(details.targets, args, actionContext),
+    retryReason: definition.retryReason,
   };
 }

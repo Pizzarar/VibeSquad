@@ -2,7 +2,7 @@ import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFile, execFileSync } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { join } from "node:path";
 import { promisify } from "node:util";
@@ -332,6 +332,153 @@ test("unknown verbs and extra action fields are refused; free text never builds 
   assert.equal(JSON.stringify(postedPreview).includes(text), false);
   const plain = await request("/vs-log", 200, { headers: agent, body: { type: "needs-you", text } });
   await request(previewPath(plain.decisionId), 404);
+});
+
+function catchUpRepo(t, name) {
+  const repo = join(home, name);
+  const teamsPath = join(home, "teams.json");
+  const prior = readFileSync(teamsPath);
+  const register = (path) => writeFileSync(teamsPath, JSON.stringify({ teams: [{ id: team, paths: [path], lanes: [{ id: lane }] }] }));
+  register(repo);
+  t.after(() => writeFileSync(teamsPath, prior));
+  const gitAt = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], {
+    cwd, stdio: "pipe", encoding: "utf8",
+  }).trim();
+  const git = (...args) => gitAt(repo, ...args);
+  gitAt(home, "init", "-q", "-b", "master", repo);
+  writeFileSync(join(repo, "tracked"), "base");
+  writeFileSync(join(repo, "wip"), "base");
+  git("add", ".");
+  git("commit", "-qm", "base");
+  git("checkout", "-qb", "remote");
+  writeFileSync(join(repo, "tracked"), "upstream");
+  writeFileSync(join(repo, "upstream-only"), "upstream");
+  git("add", ".");
+  git("commit", "-qm", "upstream");
+  const target = git("rev-parse", "HEAD");
+  git("update-ref", "refs/remotes/origin/master", target);
+  git("checkout", "-q", "master");
+  git("commit", "-qm", "local work", "--allow-empty");
+  const post = async (repoPath = repo, status = 200) => request("/vs-log", status, {
+    headers: agent,
+    body: { type: "needs-you", kind: "action", text: "Catch up shared main", action: { verb: "catch-up-shared-main", args: { repoPath } } },
+  });
+  return { repo, target, git, register, post };
+}
+
+test("catch-up binds tip, WIP set, and target, and records a recoverable owner run", async (t) => {
+  const { repo, target, git, post } = catchUpRepo(t, "catchup-stale");
+  const { decisionId } = await post();
+  const { preview } = await request(previewPath(decisionId), 200);
+  const tip = git("rev-parse", "HEAD");
+  assert.deepEqual(preview.targets, [{ path: repo, tip, targetSha: target, wip: [], recoveryRef: preview.targets[0].recoveryRef }]);
+  assert.match(preview.targets[0].recoveryRef, /^recovery\/\d{4}-\d{2}-\d{2}T/);
+  assert.equal(preview.blocked, null);
+  await request(previewPath(decisionId), 403, { headers: agent });
+  await request("/owner-actions/run", 403, { headers: { ...owner, ...agent }, body: approval(preview) });
+
+  async function stale(prior) {
+    const result = await runAction(prior, 409);
+    assert.equal(result.code, "OWNER_ACTION_STALE");
+    assert.notEqual(result.preview.previewHash, prior.previewHash);
+    assert.deepEqual(readAudit(decisionId), []);
+    assert.equal(git("branch", "--list", "recovery/*"), "");
+    return result.preview;
+  }
+
+  git("commit", "-qm", "new local tip", "--allow-empty");
+  const nextTip = git("rev-parse", "HEAD");
+  const tipChanged = await stale(preview);
+  assert.equal(tipChanged.targets[0].tip, nextTip);
+  writeFileSync(join(repo, "wip"), "local unstaged");
+  writeFileSync(join(repo, "untracked"), "local untracked");
+  const wipChanged = await stale(tipChanged);
+  assert.deepEqual(wipChanged.targets[0].wip, [{ status: " M", path: "wip" }, { status: "??", path: "untracked" }]);
+  const nextTarget = git("rev-parse", `${target}^`);
+  git("update-ref", "refs/remotes/origin/master", nextTarget);
+  const targetChanged = await stale(wipChanged);
+  assert.equal(targetChanged.targets[0].targetSha, nextTarget);
+  git("update-ref", "refs/remotes/origin/master", target);
+  const approved = await stale(targetChanged);
+  const { result } = await runAction(approved, 200);
+  assert.deepEqual(result, { path: repo, tip: target, recoveryRef: approved.targets[0].recoveryRef });
+  assert.equal(git("rev-parse", "master"), target);
+  assert.equal(git("rev-parse", result.recoveryRef), nextTip);
+  assert.equal(readFileSync(join(repo, "tracked"), "utf8"), "upstream");
+  assert.equal(readFileSync(join(repo, "wip"), "utf8"), "local unstaged");
+  assert.equal(readFileSync(join(repo, "untracked"), "utf8"), "local untracked");
+  const binding = { verb: "catch-up-shared-main", targets: approved.targets, hash: approved.previewHash };
+  assert.deepEqual(readAudit(decisionId).map((row) => row.actionAudit), [
+    { ...binding, status: "started" }, { ...binding, status: "completed", result },
+  ]);
+  await runAction(approved, 404);
+  git("reset", "--keep", result.recoveryRef);
+  assert.equal(git("rev-parse", "master"), nextTip);
+  assert.equal(readFileSync(join(repo, "tracked"), "utf8"), "base");
+  assert.equal(readFileSync(join(repo, "wip"), "utf8"), "local unstaged");
+});
+
+test("catch-up refuses dirty conflicts and a staged index and leaves the card retryable", async (t) => {
+  const { repo, git, post } = catchUpRepo(t, "catchup-conflict");
+  const { decisionId } = await post();
+  const tip = git("rev-parse", "HEAD");
+  for (const [file, stage, expected] of [
+    ["tracked", false, /Git cannot update/],
+    ["upstream-only", false, /Git cannot update/],
+    ["wip", true, /staged changes/],
+  ]) {
+    writeFileSync(join(repo, file), "local change");
+    if (stage) git("add", file);
+    const { preview } = await request(previewPath(decisionId), 200);
+    assert.match(preview.blocked, expected);
+    const response = await runAction(preview, 200);
+    assert.equal(response.retryReason, "catch-up-paused");
+    assert.match(response.result.message, expected);
+    assert.equal(git("rev-parse", "HEAD"), tip);
+    assert.equal(git("branch", "--list", "recovery/*"), "");
+    assert.equal(readFileSync(join(repo, file), "utf8"), "local change");
+    if (stage) assert.equal(git("show", `:${file}`), "local change");
+    if (file === "upstream-only") rmSync(join(repo, file));
+    else git("restore", "--staged", "--worktree", file);
+  }
+  // Git's dry run must also protect a local ignored file that the target would replace.
+  appendFileSync(join(repo, ".git", "info", "exclude"), "\n/upstream-only\n");
+  writeFileSync(join(repo, "upstream-only"), "local ignored change");
+  const { preview: ignored } = await request(previewPath(decisionId), 200);
+  assert.match(ignored.blocked, /Git cannot update/);
+  assert.equal((await runAction(ignored, 200)).retryReason, "catch-up-paused");
+  assert.equal(readFileSync(join(repo, "upstream-only"), "utf8"), "local ignored change");
+  rmSync(join(repo, "upstream-only"));
+  assert.deepEqual(readAudit(decisionId).map((row) => row.actionAudit.status),
+    Array.from({ length: 4 }, () => ["started", "retryable"]).flat());
+  const { preview } = await request(previewPath(decisionId), 200);
+  assert.equal(preview.blocked, null);
+  await runAction(preview, 200);
+});
+
+test("catch-up requires the exact registered checkout on master", async (t) => {
+  const { repo, git, register, post } = catchUpRepo(t, "catchup-guards");
+  await post("relative/path", 400);
+  const nested = join(repo, "nested");
+  mkdirSync(nested);
+  const linked = join(home, "linked-catchup");
+  git("worktree", "add", "-qb", "linked-catchup", linked);
+  const refusePreview = async (path) => {
+    const { decisionId } = await post(path);
+    assert.equal((await request(previewPath(decisionId), 409)).code, "OWNER_ACTION_CATCHUP_BLOCKED");
+    assert.deepEqual(readAudit(decisionId), []);
+  };
+  await refusePreview(nested);
+  await refusePreview(linked);
+  register(linked);
+  await refusePreview(linked);
+  register(repo);
+  const { decisionId } = await post();
+  const { preview } = await request(previewPath(decisionId), 200);
+  git("checkout", "-q", "remote");
+  assert.equal((await runAction(preview, 409)).code, "OWNER_ACTION_CATCHUP_BLOCKED");
+  assert.deepEqual(readAudit(decisionId), []);
+  assert.equal(git("branch", "--list", "recovery/*"), "");
 });
 
 test("sweep approval binds one project's exact paths and keeps live paths and symlink escapes", async () => {

@@ -912,12 +912,28 @@ type WaiverPreview = {
   existingGrants: WaiverGrant[];
 };
 type WaiverResult = { target: WaiverTarget; expires: number; auditWarning?: string };
+type CatchUpTarget = {
+  path: string;
+  tip: string;
+  targetSha: string;
+  recoveryRef: string;
+  wip: { status: string; path: string }[];
+};
+type CatchUpPreview = {
+  cardId: string;
+  verb: "catch-up-shared-main";
+  previewHash: string;
+  targets: [CatchUpTarget];
+  blocked: string | null;
+};
+type OwnerActionPreview = SweepPreview | CatchUpPreview | WaiverPreview;
 type OwnerActionResponse = {
-  preview?: SweepPreview | WaiverPreview;
-  result?: { outcomes?: SweepOutcome[]; grant?: { id: string; expires: number } };
+  preview?: OwnerActionPreview;
+  result?: { outcomes?: SweepOutcome[]; grant?: { id: string; expires: number }; error?: string; message?: string };
+  error?: string;
   code?: string;
   auditWarning?: string;
-  retryReason?: SweepRetryReason;
+  retryReason?: SweepRetryReason | "catch-up-paused";
 };
 
 type SweepResult = {
@@ -926,6 +942,8 @@ type SweepResult = {
   auditWarning?: boolean;
   retryReason?: SweepRetryReason;
 };
+
+type CatchUpResult = { target: CatchUpTarget; auditWarning: boolean; error?: string };
 
 function sweepSize(bytes: number): string {
   let size = bytes;
@@ -968,12 +986,13 @@ function WaiverPreviewDetails({ preview }: { preview: WaiverPreview }) {
   );
 }
 
-function OwnerActionCard({ item, onSweep, onWaiver }: {
+function OwnerActionCard({ item, onSweep, onCatchUp, onWaiver }: {
   item: DecisionItem;
   onSweep: (result: SweepResult) => void;
+  onCatchUp: (result: CatchUpResult) => void;
   onWaiver: (result: WaiverResult) => void;
 }) {
-  const [preview, setPreview] = useState<SweepPreview | WaiverPreview | null>(null);
+  const [preview, setPreview] = useState<OwnerActionPreview | null>(null);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState<"preview" | "run" | "dismiss" | null>(null);
   const [message, setMessage] = useState("");
@@ -985,13 +1004,15 @@ function OwnerActionCard({ item, onSweep, onWaiver }: {
   const primaryRef = useRef<HTMLButtonElement>(null);
   const noticeRef = useRef<HTMLDivElement>(null);
   const isWaiver = item.action?.verb === "review-waiver";
-  const supported = isWaiver || item.action?.verb === "sweep-apply";
-  const actionName = isWaiver ? "Waiver" : "Sweep";
+  const isCatchUp = item.action?.verb === "catch-up-shared-main";
+  const supported = isCatchUp || isWaiver || item.action?.verb === "sweep-apply";
+  const actionName = isCatchUp ? "Catch-up" : isWaiver ? "Waiver" : "Sweep";
   const sweep = preview?.verb === "sweep-apply" ? preview : null;
   const waiver = preview?.verb === "review-waiver" ? preview : null;
+  const catchUpPreview = preview?.verb === "catch-up-shared-main" ? preview : null;
   const canReview = supported && !state && !item.actionFailed && !item.actionStarted;
   const notice = state === "audit"
-    ? `${actionName} result is missing from the audit. Ask the lead to check the squad log before dismissing.`
+    ? `${isCatchUp ? "The catch-up" : actionName} result is missing from the audit. Ask the lead to check the squad log before dismissing.`
     : state === "failed" || item.actionFailed
     ? `${actionName} failed. Ask the lead to check the squad log and post a new action if needed.`
     : state === "unknown" || (item.actionStarted && state !== "done")
@@ -1031,6 +1052,7 @@ function OwnerActionCard({ item, onSweep, onWaiver }: {
       if (!res.ok) {
         if (data.code === "OWNER_ACTION_STALE" && preview && data.preview) {
           setMessage(isWaiver ? "The waiver preview changed. Review the updated details before approving."
+            : isCatchUp ? "The main checkout changed. Review the updated preview before approving."
             : `The targets changed. Previous count: ${preview.targets.length}. New count: ${data.preview.targets.length}. Review the updated list before approving.`);
         } else if (data.code === "OWNER_ACTION_WAIVER_EXISTS") {
           setMessage("This target already has a waiver. Refresh the preview to see its status.");
@@ -1038,28 +1060,41 @@ function OwnerActionCard({ item, onSweep, onWaiver }: {
           setState("unknown");
         } else if (data.code === "OWNER_ACTION_FAILED") {
           setState("failed");
+          if (isCatchUp && data.result?.error) setMessage(data.result.error);
+        } else if (data.code === "OWNER_ACTION_CATCHUP_BLOCKED" && data.error) {
+          setMessage(data.error);
         } else if (data.code !== "OWNER_ACTION_NO_TARGETS") {
           throw new Error(`${actionName} request failed`);
         }
         return;
       }
       if (mode === "run" && preview) {
-        focusNext.current = false;
         setPreview(null);
         if (!data.retryReason) setState(data.auditWarning ? "audit" : "done");
-        if (preview.verb === "sweep-apply") {
+        if (preview.verb === "catch-up-shared-main") {
+          if (data.retryReason === "catch-up-paused") {
+            setMessage(data.result?.message ?? "Catch-up paused. Review the catch-up again to retry.");
+          } else {
+            focusNext.current = false;
+            onCatchUp({ target: preview.targets[0], auditWarning: Boolean(data.auditWarning), error: data.result?.message });
+          }
+        } else if (preview.verb === "sweep-apply") {
+          focusNext.current = false;
           onSweep({
             project: preview.project, outcomes: data.result?.outcomes ?? [],
-            auditWarning: Boolean(data.auditWarning), retryReason: data.retryReason,
+            auditWarning: Boolean(data.auditWarning), retryReason: data.retryReason === "catch-up-paused" ? undefined : data.retryReason,
           });
-        } else if (data.result?.grant) {
-          onWaiver({ target: preview.targets[0], expires: data.result.grant.expires, auditWarning: data.auditWarning });
+        } else {
+          focusNext.current = false;
+          if (data.result?.grant) {
+            onWaiver({ target: preview.targets[0], expires: data.result.grant.expires, auditWarning: data.auditWarning });
+          }
         }
       }
     } catch {
       if (mode === "run") setPreview(null);
       setMessage(mode === "run"
-        ? `Could not verify the ${actionName.toLowerCase()} result. Review the action again to check its status.`
+        ? `Could not verify the ${actionName.toLowerCase()} result. Review the ${isCatchUp ? "catch-up" : "action"} again to check its status.`
         : mode === "preview" ? `Could not load the ${actionName.toLowerCase()} preview. Try again.`
         : "Could not dismiss the action. Try again.");
     } finally {
@@ -1067,9 +1102,12 @@ function OwnerActionCard({ item, onSweep, onWaiver }: {
     }
   });
 
+  const catchUpTarget = catchUpPreview?.targets[0];
   const targets = sweep?.targets ?? [];
-  const ready = canReview && (waiver ? waiver.existingGrants.length === 0 : targets.length > 0 && sweep?.liveRoster.status === "checked");
-  const confirmationId = `owner-confirm-${item.id}`;
+  const ready = canReview && (waiver ? waiver.existingGrants.length === 0
+    : catchUpPreview ? Boolean(catchUpTarget && !catchUpPreview.blocked)
+    : targets.length > 0 && sweep?.liveRoster.status === "checked");
+  const confirmationId = isCatchUp ? `owner-action-confirm-${item.id}` : `owner-confirm-${item.id}`;
   const changeConfirmation = (next: boolean) => {
     focusNext.current = true;
     setConfirm(next);
@@ -1089,12 +1127,13 @@ function OwnerActionCard({ item, onSweep, onWaiver }: {
     <div className="boring-owner-action">
       {!supported && <div className="boring-decision-decides">This action is unavailable in Decide.</div>}
       {notice && <div className="boring-owner-alert" role="alert" tabIndex={-1} ref={noticeRef}>{notice}</div>}
-      {state === "done" && <strong>{isWaiver ? "Waiver granted." : "Sweep finished."}</strong>}
+      {state === "done" && <strong>{isWaiver ? "Waiver granted." : `${actionName} finished.`}</strong>}
       {canReview && !preview && (
         <div className="boring-decision-decides">
           <div>{item.decides || (isWaiver ? "Waives Tier A reviewer independence for one review."
+            : isCatchUp ? "Move master to origin/master and save the current tip on a recovery branch."
             : `Permanently deletes eligible directories for ${String(item.action?.args.project ?? item.squad)}.`)}</div>
-          {!isWaiver && <div>Review before anything is deleted.</div>}
+          {!isWaiver && !isCatchUp && <div>Review before anything is deleted.</div>}
         </div>
       )}
       {waiver && canReview && <WaiverPreviewDetails preview={waiver} />}
@@ -1109,29 +1148,48 @@ function OwnerActionCard({ item, onSweep, onWaiver }: {
           {sweep.liveRoster.status === "checked" && targets.length === 0 && <span>No eligible directories. Pin with .vs-keep or merge.</span>}
         </>
       )}
+      {catchUpPreview?.blocked && canReview && <div className="boring-owner-alert" role="alert">{catchUpPreview.blocked}</div>}
       {message && <div className="boring-owner-alert" role="alert">{message}</div>}
-      {busy === "run" && <span className="boring-decision-decides" role="status">{isWaiver ? "Granting waiver…" : "Keep Decide open for the sweep result."}</span>}
+      {busy === "run" && <span className="boring-decision-decides" role="status">{isWaiver ? "Granting waiver…" : `Keep Decide open for the ${actionName.toLowerCase()} result.`}</span>}
       {confirm && ready ? (
         <div className="boring-owner-confirm" ref={confirmRef}>
           <strong id={confirmationId}>{waiver ? `Waive reviewer independence for ${waiverScope(waiver.targets[0])}?`
+            : isCatchUp ? "Move master to the reviewed origin/master commit?"
             : `Permanently delete ${targets.length} ${targets.length === 1 ? "directory" : "directories"}?`}</strong>
           <div className="boring-decision-choices">
-            <button type="button" className={`boring-decision-choice ${isWaiver ? "boring-waiver-approve" : "boring-owner-delete"}`} aria-describedby={confirmationId} onClick={() => submit("run")}>{isWaiver ? "Confirm waiver" : "Confirm deletion"}</button>
+            <button type="button" className={`boring-decision-choice${isWaiver ? " boring-waiver-approve" : isCatchUp ? "" : " boring-owner-delete"}`} aria-describedby={confirmationId} onClick={() => submit("run")}>{isWaiver ? "Confirm waiver" : isCatchUp ? "Confirm catch-up" : "Confirm deletion"}</button>
             <button type="button" className="boring-decision-choice" aria-describedby={confirmationId} ref={cancelRef} onClick={() => changeConfirmation(false)}>Cancel</button>
           </div>
         </div>
       ) : state !== "done" && (
         <div className="boring-decision-choices">
           {canReview && (ready
-            ? <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => changeConfirmation(true)}>{busy === "run" ? (isWaiver ? "Granting…" : "Sweeping…") : "Approve"}</button>
+            ? <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => changeConfirmation(true)}>{busy === "run" ? (isWaiver ? "Granting…" : isCatchUp ? "Catching up…" : "Sweeping…") : "Approve"}</button>
             : <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => submit("preview")}>
-                {busy === "preview" ? "Checking…" : preview ? "Refresh preview" : isWaiver ? "Review waiver" : "Review sweep"}
+                {busy === "preview" ? "Checking…" : preview ? "Refresh preview" : `Review ${actionName.toLowerCase()}`}
               </button>
           )}
           <button type="button" className="boring-decision-dismiss" disabled={Boolean(busy)} onClick={() => submit("dismiss")}>Dismiss</button>
         </div>
       )}
       {canReview && (targets.length > 6 ? <details><summary>All {targets.length} paths</summary>{list}</details> : targets.length > 0 ? list : null)}
+      {canReview && catchUpTarget && (
+        <>
+          <dl className="boring-owner-git-refs">
+            <dt>Main checkout</dt><dd>{catchUpTarget.path}</dd>
+            <dt>Current master</dt><dd><code>{catchUpTarget.tip}</code></dd>
+            <dt>Target origin/master</dt><dd><code>{catchUpTarget.targetSha}</code></dd>
+            <dt>Recovery branch</dt><dd><code>{catchUpTarget.recoveryRef}</code></dd>
+          </dl>
+          {catchUpTarget.wip.length > 0 ? (
+            <ul className="boring-owner-targets" aria-label="Work in progress" tabIndex={0}>
+              {catchUpTarget.wip.map(({ path, status }) => (
+                <li key={path}><code>{status.trim()}</code> {path}</li>
+              ))}
+            </ul>
+          ) : <span className="boring-decision-decides">No work in progress.</span>}
+        </>
+      )}
     </div>
   );
 }
@@ -1331,7 +1389,8 @@ export function BoringDecisionDesk({
   const [bannerOpen, setBannerOpen] = useState(false);
   const [sweepResult, setSweepResult] = useState<SweepResult | null>(null);
   const [waiverResult, setWaiverResult] = useState<WaiverResult | null>(null);
-  const sweepResultHeading = useRef<HTMLHeadingElement>(null);
+  const [catchUpResult, setCatchUpResult] = useState<CatchUpResult | null>(null);
+  const ownerResultHeading = useRef<HTMLHeadingElement>(null);
   const sweepFollowUp = sweepResult?.outcomes.filter((row) => row.action !== "removed") ?? [];
   const sweepKept = sweepFollowUp.filter((row) => row.action === "kept").length;
   // L3 idea-1160: sent details outlive the banner text; kept until the next Send replaces them.
@@ -1351,10 +1410,10 @@ export function BoringDecisionDesk({
   const teamKey = views.map((v) => v.team.id).join("|");
 
   useEffect(() => {
-    if (!sweepResult) return;
-    sweepResultHeading.current?.focus({ preventScroll: true });
-    sweepResultHeading.current?.scrollIntoView({ block: "nearest" });
-  }, [sweepResult]);
+    if (!sweepResult && !catchUpResult) return;
+    ownerResultHeading.current?.focus({ preventScroll: true });
+    ownerResultHeading.current?.scrollIntoView({ block: "nearest" });
+  }, [sweepResult, catchUpResult]);
 
   // Load decisions on mount and publish the active Decision Desk view for App's URL sync (?view=decisions).
   useEffect(() => {
@@ -1723,6 +1782,12 @@ export function BoringDecisionDesk({
               {rowType === "action" ? (
                 <OwnerActionCard item={item} onSweep={(result) => {
                   setSweepResult(result);
+                  setCatchUpResult(null);
+                  setLogRev((n) => n + 1);
+                  void refreshDecisions();
+                }} onCatchUp={(result) => {
+                  setCatchUpResult(result);
+                  setSweepResult(null);
                   setLogRev((n) => n + 1);
                   void refreshDecisions();
                 }} onWaiver={(result) => {
@@ -1959,7 +2024,7 @@ export function BoringDecisionDesk({
         {!DEMO && <ReviewWaivers result={waiverResult} onRevoke={() => setLogRev((n) => n + 1)} />}
         {sweepResult && (
           <div className="boring-decision-card boring-owner-action">
-            <h3 className="boring-owner-result-title" tabIndex={-1} ref={sweepResultHeading}>Sweep result</h3>
+            <h3 className="boring-owner-result-title" tabIndex={-1} ref={ownerResultHeading}>Sweep result</h3>
             <div role="status">
               {sweepResult.project} · {sweepResult.outcomes.length - sweepFollowUp.length} deleted · {sweepKept} kept
               {sweepFollowUp.length > sweepKept && ` · ${sweepFollowUp.length - sweepKept} failed`}
@@ -1980,6 +2045,21 @@ export function BoringDecisionDesk({
             {sweepResult.auditWarning && <div className="boring-owner-alert" role="alert">The sweep result could not be recorded. Ask the lead to check the squad log.</div>}
             <div className="boring-decision-choices">
               <button type="button" className="boring-decision-dismiss" onClick={() => setSweepResult(null)}>Close</button>
+            </div>
+          </div>
+        )}
+        {catchUpResult && (
+          <div className="boring-decision-card boring-owner-action">
+            <h3 className="boring-owner-result-title" tabIndex={-1} ref={ownerResultHeading}>Catch-up result</h3>
+            {catchUpResult.error ? <div role="status">{catchUpResult.error}</div> : (
+              <dl className="boring-owner-git-refs" role="status">
+                <dt>Master</dt><dd><code>{catchUpResult.target.targetSha}</code></dd>
+                <dt>Recovery branch</dt><dd><code>{catchUpResult.target.recoveryRef}</code></dd>
+              </dl>
+            )}
+            {catchUpResult.auditWarning && <div className="boring-owner-alert" role="alert">The catch-up result could not be recorded. Ask the lead to check the squad log.</div>}
+            <div className="boring-decision-choices">
+              <button type="button" className="boring-decision-dismiss" onClick={() => setCatchUpResult(null)}>Close</button>
             </div>
           </div>
         )}

@@ -759,3 +759,72 @@ test("waiver card explains the bound grant and requires confirmation after a sta
   assert.equal(button("Approve"), undefined);
   assert.equal(button("Confirm waiver"), undefined);
 });
+
+test("catch-up card presents the reviewed refs and WIP and keeps a paused action retryable", async (t) => {
+  const now = Date.now();
+  const item = {
+    id: "ny-catchup", kind: "action", ask: "Catch up shared main", squad: "alpha", lane: "desk", ts: now,
+    action: { verb: "catch-up-shared-main", args: { repoPath: "/projects/Alpha" } },
+  };
+  const target = {
+    path: "/projects/Alpha", tip: "a".repeat(40), targetSha: "b".repeat(40), recoveryRef: "recovery/fixture",
+    wip: [{ status: " M", path: "draft.txt" }],
+  };
+  const preview = { cardId: item.id, verb: item.action.verb, targets: [target], previewHash: "first", blocked: null };
+  const fresh = { ...preview, previewHash: "second", targets: [{ ...target, tip: "c".repeat(40) }] };
+  const approvals = [];
+  let previewResponse = preview;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url === "/__vibesquad/decisions") return { ok: true, json: async () => ({ items: [item] }) };
+    if (url.startsWith("/__vibesquad/owner-actions/preview")) return { ok: true, json: async () => ({ preview: previewResponse }) };
+    if (url === "/__vibesquad/owner-actions/run") {
+      approvals.push(JSON.parse(options.body));
+      return approvals.length === 1
+        ? { ok: false, json: async () => ({ code: "OWNER_ACTION_STALE", preview: fresh }) }
+        : { ok: true, json: async () => ({ retryReason: "catch-up-paused", result: { message: "Resolve the conflict before retrying." } }) };
+    }
+    return { ok: true, json: async () => [] };
+  });
+  t.after(() => {
+    for (const slot of hs.slots) slot?.cleanup?.();
+    hs.slots = [];
+    resetDecisionStoreForTest();
+  });
+  hs.i = 0;
+  hs.slots = [];
+  const views = [squad("alpha", "Alpha")];
+  await refreshDecisions();
+  const desk = BoringDecisionDesk({ views, now, scope: useDecisionScope(views, [], null) });
+  const card = byId(desk, `boring-decision-card-${item.id}`);
+  const action = React.Children.toArray(card.props.children).find((node) => node.props?.onCatchUp);
+  assert.ok(action);
+  hs.slots = [];
+  function render() {
+    hs.i = 0;
+    return action.type({ ...action.props, onCatchUp: () => assert.fail("A paused catch-up must stay on its card") });
+  }
+  const button = (name) => walk(render(), (node) => node.type === "button" && node.props.children === name)[0];
+  const markup = () => JSON.stringify(render());
+
+  await button("Review catch-up").props.onClick();
+  for (const field of [target.path, target.tip, target.targetSha, target.recoveryRef, "draft.txt"]) assert.ok(markup().includes(field));
+  button("Approve").props.onClick();
+  assert.ok(markup().indexOf("Confirm catch-up") < markup().indexOf("Work in progress"));
+  assert.equal(approvals.length, 0);
+  button("Cancel").props.onClick();
+  assert.ok(button("Approve"));
+  button("Approve").props.onClick();
+  await button("Confirm catch-up").props.onClick();
+  assert.ok(markup().includes(fresh.targets[0].tip));
+  assert.match(markup(), /Review the updated preview before approving/);
+  assert.equal(button("Confirm catch-up"), undefined);
+  button("Approve").props.onClick();
+  await button("Confirm catch-up").props.onClick();
+  assert.deepEqual(approvals.map(({ previewHash }) => previewHash), ["first", "second"]);
+  assert.match(markup(), /Resolve the conflict before retrying/);
+  previewResponse = { ...fresh, blocked: "The main checkout has staged changes." };
+  await button("Review catch-up").props.onClick();
+  assert.match(markup(), /main checkout has staged changes/);
+  assert.ok(button("Refresh preview"));
+  assert.equal(button("Approve"), undefined);
+});
