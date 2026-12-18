@@ -33,6 +33,7 @@ import { DEFAULT_PACK_PROFILES, getProfilesPath, normalizeProfile } from "./prof
 import { resolveTeamsFilePath } from "./teams-file.mjs";
 import { normalizeStakes } from "./stakes-ladder.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
+import { readEarnedTrust } from "./earned-trust.mjs";
 import { addInboxCardsAsync, readInboxCards, significantTokenOverlap, triageInboxCardsAsync } from "./inbox.mjs";
 import { BUG_LANE_FALLBACK_IDS } from "./lane-pure.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
@@ -5429,7 +5430,7 @@ function markdownHeadingText(text) {
 }
 
 /** Build the benchmark payload. Date filters use inclusive UTC days. */
-export async function getUsageExport({ home, since, until, now = Date.now, usageReview, ...opts } = {}) {
+export async function getUsageExport({ home, since, until, now = Date.now, usageReview, markdown = false, ...opts } = {}) {
   home = resolve(home || vibesquadHome());
   const snapshot = now();
   const day = (value) => {
@@ -5452,7 +5453,11 @@ export async function getUsageExport({ home, since, until, now = Date.now, usage
   const { meteredSpend, ...usage } = await getUsageAsync({
     ...opts, home, since, until, now: () => snapshot, forExport: true, usageReview: { ...usageReview, suppressSchedule: true },
   });
-  const scorecards = await exportScorecards({ home, since: scorecardStart, until: end, now: snapshot }, now);
+  // Trust is a current, all-history snapshot. A date or Squad filter must never hide a reset.
+  const [scorecards, earnedTrust] = await Promise.all([
+    exportScorecards({ home, since: scorecardStart, until: end, now: snapshot }, now),
+    markdown ? undefined : readEarnedTrust(home),
+  ]);
   const { data } = readJsonFileWithBom(settingsPath(home), { rewriteBom: false, recordWarning: false });
   const subscriptions = new Map(normalizeUsageSubscriptions(data?.usage?.subscriptions).map((entry) => [entry.pool, entry]));
   const { weekStartDay, weekEndDay, weekEnd } = usage[EXPORT_SCOPE];
@@ -5466,7 +5471,7 @@ export async function getUsageExport({ home, since, until, now = Date.now, usage
     return { pool, meteredSpendUsd, paidUsd, note: paidUsd === null ? ACTUAL_COST_UNSET : null };
   });
   return {
-    ...usage, ...scorecards, actualCostByPool, paidWeek: { weekStartDay, weekEndDay },
+    ...usage, ...scorecards, earnedTrust, actualCostByPool, paidWeek: { weekStartDay, weekEndDay },
     [EXPORT_SCOPE]: scope,
     note: usage.note + ` Totals and Savings cover ${exportScope(scope.label, scope)}. ${TOTALS_NOTE}`
       + (since || until ? ` ${DATED_SAVINGS_NOTE}` : "")
@@ -5676,7 +5681,7 @@ export async function handleProvidersApi(req, res, { sendJson, readBody, home, u
       if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
       const format = url.searchParams.get("format") ?? "json";
       if (format !== "md" && format !== "json") return sendJson(res, 400, { error: `bad format "${format}"` });
-      const usage = await getUsageExport({ home, since: url.searchParams.get("since") || undefined, until: url.searchParams.get("until") || undefined, squad: url.searchParams.get("squad") || undefined, leadLongThreshold: url.searchParams.get("leadLongThreshold") ?? undefined, git: probeOpts.git, usageReview });
+      const usage = await getUsageExport({ home, markdown: format === "md", since: url.searchParams.get("since") || undefined, until: url.searchParams.get("until") || undefined, squad: url.searchParams.get("squad") || undefined, leadLongThreshold: url.searchParams.get("leadLongThreshold") ?? undefined, git: probeOpts.git, usageReview });
       if (format === "json") return sendJson(res, 200, { ok: true, exportedAt: new Date().toISOString(), ...usage });
       return sendJson(res, 200, { ok: true, markdown: usageToMarkdown(usage) });
     }
