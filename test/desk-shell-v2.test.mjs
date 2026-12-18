@@ -1,0 +1,192 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test from "node:test";
+import {
+  applyPlain, formatTokens, formatUsd, holdTargets, parseSchedulerStatus, PLAIN_KEY, promiseTrack, readPlain,
+  readShell, SHELL_KEY, spendPillText, spendSummary, TRACK_COLLAPSE_AT, WEIRD_SLOTS, writePlain, writeShell,
+} from "../src/shellV2Logic.ts";
+
+const work = (workId, lane, state, extra = {}) => ({ workId, project: "Studio", lane, state, ...extra });
+const status = {
+  projects: { studio: { project: "Studio", held: false, spendingLimit: { maxUsd: 600, maxTokens: 2_000_000 } }, other: { project: "other", held: true } },
+  work: [
+    work("w1", "art", "done", { spend: { usd: 10.5, tokens: 400_000 } }),
+    work("w2", "art", "active", { nextAction: "Draw the title", spend: { usd: 2, tokens: 100_500 } }),
+    work("w3", "art", "blocked"),
+    work("w4", "code", "queued"),
+    work("w5", "code", "held"),
+    { workId: "o1", project: "other", lane: "x", state: "active", spend: { usd: 99, tokens: 1 } },
+  ],
+};
+
+function fakeBrowser(t) {
+  const names = ["localStorage", "window", "document", "fetch"];
+  const saved = names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]);
+  const storage = new Map();
+  const calls = { events: [], fetches: 0 };
+  const define = (name, value) => Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+  define("localStorage", { getItem: k => storage.get(k) ?? null, setItem: (k, v) => storage.set(k, String(v)), removeItem: k => storage.delete(k) });
+  define("window", { dispatchEvent: event => calls.events.push(event.type) });
+  define("document", { documentElement: { dataset: {} } });
+  define("fetch", () => { calls.fetches += 1; throw new Error("the shell toggle must not use the network"); });
+  t.after(() => {
+    for (const [name, descriptor] of saved) {
+      if (descriptor) Object.defineProperty(globalThis, name, descriptor);
+      else delete globalThis[name];
+    }
+  });
+  return { storage, calls };
+}
+
+test("vs.shell defaults to classic and flipping it is one local write with no network call", t => {
+  const { storage, calls } = fakeBrowser(t);
+  assert.equal(readShell(), "classic");
+  storage.set(SHELL_KEY, "something-else");
+  assert.equal(readShell(), "classic");
+  writeShell("v2");
+  assert.equal(storage.get(SHELL_KEY), "v2");
+  assert.equal(readShell(), "v2");
+  writeShell("classic");
+  assert.equal(storage.has(SHELL_KEY), false);
+  assert.deepEqual([...storage.keys()], []);
+  assert.deepEqual(calls.events, ["vs:shell-changed", "vs:shell-changed"]);
+  assert.equal(calls.fetches, 0);
+});
+
+test("vs.plain persists and mirrors onto html[data-plain]", t => {
+  const { storage } = fakeBrowser(t);
+  assert.equal(readPlain(), false);
+  writePlain(true);
+  assert.equal(storage.get(PLAIN_KEY), "1");
+  assert.equal(document.documentElement.dataset.plain, "1");
+  delete document.documentElement.dataset.plain;
+  applyPlain();
+  assert.equal(document.documentElement.dataset.plain, "1");
+  writePlain(false);
+  assert.equal(storage.has(PLAIN_KEY), false);
+  assert.equal("plain" in document.documentElement.dataset, false);
+});
+
+test("weird-layer slot sizes match the @art contract and plain mode hides contents without resizing", () => {
+  assert.deepEqual(WEIRD_SLOTS, {
+    mascot: { width: 40, height: 40, extra: 24 }, chrome: { height: 6 }, stamp: { width: 72, height: 20 },
+    vignette: { width: 160, height: 120 }, statbar: { height: 8 },
+  });
+  const css = readFileSync(new URL("../src/boringShellV2.css", import.meta.url), "utf8");
+  assert.match(css, /html\[data-plain="1"\] \[data-weird-slot\] > \* \{ visibility: hidden; \}/);
+  assert.match(css, /\.shell-v2-slot-mascot \{ width: 40px; height: 40px; \}/);
+  assert.match(css, /\.shell-v2-slot-mascot-more \{ width: 24px; height: 24px; \}/);
+  assert.match(css, /\.shell-v2-slot-chrome \{ position: relative; width: 100%; height: 6px; \}/);
+  assert.match(css, /\.shell-v2-slot-stamp \{ position: absolute;[^}]*width: 72px; height: 20px; \}/);
+  assert.match(css, /\.shell-v2-slot-vignette \{ width: 160px; height: 120px; \}/);
+  // Every v2 layout rule is scoped to the v2 frame, the v2 app attribute or the v2-only pill.
+  for (const rule of css.split("\n").filter(line => /^html\[data-vibe/.test(line))) {
+    assert.match(rule, /shell-v2|data-shell="v2"|station-spend/, rule);
+  }
+  const frame = readFileSync(new URL("../src/BoringShellV2.tsx", import.meta.url), "utf8");
+  for (const slot of ["mascot", "chrome", "stamp", "vignette"]) assert.ok(frame.includes(`data-weird-slot="${slot}"`), slot);
+  // Controls never live inside a slot: every slot element is an empty, self-closing span.
+  for (const tag of frame.match(/<[a-z]+[^>]*data-weird-slot[^>]*>/g)) assert.match(tag, /^<span [^>]*\/>$/, tag);
+});
+
+test("spend sums the project's recorded work spend against its cap", () => {
+  assert.equal(spendSummary(null, "studio"), null);
+  const studio = spendSummary(status, "studio");
+  assert.deepEqual(studio, { usd: 12.5, tokens: 500_500, capUsd: 600, capTokens: 2_000_000 });
+  assert.deepEqual(spendPillText(studio), {
+    usd: "$12.50 / $600", tokens: "501k / 2M tok",
+    label: "Spend: $12.50 dollars spent of a $600 dollars cap; 501k tokens spent of a 2M tokens cap. Open Usage.",
+  });
+  const all = spendSummary(status, null);
+  assert.deepEqual(all, { usd: 111.5, tokens: 500_501, capUsd: null, capTokens: null });
+  assert.equal(spendPillText(all).usd, "$112");
+  assert.match(spendPillText(all).label, /no cap set/);
+  const perWork = spendSummary({ projects: {}, work: [work("a", "l", "active", { spendingLimit: { maxUsd: 5 } }), work("b", "l", "queued", { spendingLimit: { maxUsd: 7 } })] }, "studio");
+  assert.equal(perWork.capUsd, 12);
+  assert.equal(perWork.capTokens, null);
+  assert.equal(formatUsd(0), "$0");
+  assert.equal(formatTokens(999), "999");
+  assert.equal(formatTokens(1_500), "1.5k");
+  assert.equal(formatTokens(999_900), "1M");
+  assert.equal(formatTokens(1_250_000), "1.3M");
+});
+
+test("the Promise track keeps one stationary segment per card and jumps to blocked first", () => {
+  const stages = { Studio: { art: { stage: "authorized", authorizationStates: [], hasAuthorizedPromise: true }, code: { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false } },
+    other: { x: { stage: "exploring", authorizationStates: [], hasAuthorizedPromise: false } } };
+  const track = promiseTrack(status, "studio", stages);
+  assert.deepEqual(track.segments.map(s => [s.workId, s.tone]), [["w1", "done"], ["w2", "run"], ["w3", "blocked"], ["w4", "wait"], ["w5", "held"]]);
+  assert.equal(track.summary, "1/5 done · 1 blocked · 1 held · +1 exploring");
+  assert.deepEqual(track.jump, { workId: "w3", lane: "art" });
+  assert.equal(track.segments[1].title, "Draw the title · art · active");
+  assert.equal(track.noAuthorizedWork, false);
+
+  const empty = promiseTrack({ projects: {}, work: [] }, "other", stages);
+  assert.equal(empty.total, 0);
+  assert.equal(empty.jump, null);
+  assert.equal(empty.noAuthorizedWork, true);
+  assert.equal(promiseTrack(null, "studio", null).noAuthorizedWork, false);
+
+  const many = { projects: {}, work: [...Array.from({ length: TRACK_COLLAPSE_AT }, (_, i) => work(`d${i}`, "art", "done")), work("live", "art", "active")] };
+  const folded = promiseTrack(many, "studio", null);
+  assert.deepEqual(folded.segments.map(s => [s.workId, s.count]), [[null, TRACK_COLLAPSE_AT], ["live", 1]]);
+  assert.equal(folded.summary, `${TRACK_COLLAPSE_AT}/${TRACK_COLLAPSE_AT + 1} done`);
+});
+
+test("Hold Card, Lane and All use the existing scheduler hold and unhold routes", () => {
+  const HOLD = "/__vibesquad/scheduler/hold", UNHOLD = "/__vibesquad/scheduler/unhold";
+  const none = holdTargets(status, { projectId: "studio", projectName: "Studio", laneId: null, workId: null });
+  assert.equal(none.card.disabled, "Select a card on the Promise track first");
+  assert.equal(none.lane.disabled, "Open a lane or select a card first");
+  assert.equal(none.all.disabled, null);
+  assert.deepEqual(none.all.place, [{ path: HOLD, body: { project: "studio", reason: "Hold all (Shell v2)" } }]);
+  assert.deepEqual(none.all.lift, [{ path: UNHOLD, body: { project: "studio", reason: "Lift hold on all (Shell v2)" } }]);
+  assert.equal(none.all.held, false);
+
+  const card = holdTargets(status, { projectId: "studio", laneId: null, workId: "w2" });
+  assert.equal(card.card.held, false);
+  assert.equal(card.card.label, "Draw the title");
+  assert.deepEqual(card.card.place, [{ path: HOLD, body: { workId: "w2", reason: "Hold card (Shell v2)" } }]);
+  // With no lane on screen, Lane follows the selected card's lane and holds every holdable card in it.
+  assert.deepEqual(card.lane.place.map(r => [r.path, r.body.workId]), [[HOLD, "w2"], [HOLD, "w3"]]);
+  assert.equal(card.lane.held, false);
+
+  const lane = holdTargets(status, { projectId: "studio", laneId: "code", laneName: "Code", workId: "w2" });
+  assert.equal(lane.lane.label, "Code");
+  assert.deepEqual(lane.lane.place.map(r => r.body.workId), ["w4"]);
+  assert.deepEqual(lane.lane.lift.map(r => [r.path, r.body.workId]), [[UNHOLD, "w5"]]);
+  const heldLane = holdTargets({ projects: {}, work: [work("w5", "code", "held"), work("w6", "code", "done")] }, { projectId: "studio", laneId: "code", workId: "w5" });
+  assert.equal(heldLane.lane.held, true);
+  assert.equal(heldLane.card.held, true);
+  assert.deepEqual(heldLane.card.lift, [{ path: UNHOLD, body: { workId: "w5", reason: "Lift card hold (Shell v2)" } }]);
+
+  assert.equal(holdTargets(status, { projectId: "studio", laneId: "nope", workId: "w1" }).lane.disabled, "No scheduled work in nope to hold");
+  assert.equal(holdTargets(status, { projectId: "studio", laneId: null, workId: "w1" }).card.disabled, "A done card cannot be held");
+  assert.equal(holdTargets(status, { projectId: "studio", laneId: null, workId: "o1" }).card.disabled, "Select a card on the Promise track first");
+  assert.equal(holdTargets(status, { projectId: "other", laneId: null, workId: null }).all.held, true);
+  assert.equal(holdTargets(status, { projectId: null, laneId: null, workId: null }).all.disabled, "Open a project to hold all of its work");
+  assert.equal(holdTargets(null, { projectId: "studio", laneId: null, workId: null }).all.disabled, "Scheduler status is not loaded");
+});
+
+test("scheduler status parsing drops malformed work and rejects other bodies", () => {
+  assert.equal(parseSchedulerStatus({ ok: true }), null);
+  assert.equal(parseSchedulerStatus(null), null);
+  assert.deepEqual(parseSchedulerStatus({ ok: true, work: [work("a", "l", "active"), { workId: 1 }, null] }), { projects: {}, work: [work("a", "l", "active")] });
+});
+
+test("Hold Lane on Home is scoped to the selected card's project (same lane id in two projects)", () => {
+  const HOLD = "/__vibesquad/scheduler/hold";
+  const both = { projects: {}, work: [
+    { ...work("vs-1", "main-game", "queued"), project: "vibesquad" },
+    { ...work("efi-1", "main-game", "active"), project: "efi" },
+    { ...work("efi-2", "main-game", "held"), project: "efi" },
+  ] };
+  const t = holdTargets(both, { projectId: null, laneId: null, workId: "efi-1" });
+  assert.deepEqual(t.lane.place, [{ path: HOLD, body: { workId: "efi-1", reason: "Hold lane (Shell v2)" } }]);
+  assert.deepEqual(t.lane.lift.map(r => r.body.workId), ["efi-2"]);
+  assert.equal(t.lane.label, "main-game in efi");
+  const other = holdTargets(both, { projectId: null, laneId: null, workId: "vs-1" });
+  assert.deepEqual(other.lane.place.map(r => r.body.workId), ["vs-1"]);
+  // No card and no lane: nothing to hold, so a lane can never span projects.
+  assert.equal(holdTargets(both, { projectId: null, laneId: null, workId: null }).lane.disabled, "Open a lane or select a card first");
+});
