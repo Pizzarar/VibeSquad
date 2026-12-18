@@ -14,7 +14,7 @@ import { reviewOverrideGrant } from "../server/route-override.mjs";
 const home = process.env.VIBESQUAD_HOME;
 const team = "vibesquad";
 const lane = "feature";
-const cwd = "/projects/VibeSquad/.worktrees/review-exception";
+const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/review-exception";
 const file = join(home, "teams", team, "log.jsonl");
 mkdirSync(join(home, "teams", team), { recursive: true });
 writeFileSync(file, "");
@@ -105,6 +105,11 @@ test("Review, UX and legacy pins are refused and counted exactly once per attemp
 
 const directive = `review-override-auth caller=${worker.id} lane=${lane}`;
 const hubAgent = { id: hub.id, labels: { role: "lead", team, lane: team } };
+// A recorded Codex writer lets the Claude pin exercise the override gates.
+const implementer = {
+  id: "rn-impl", cwd, provider: "codex", model: "gpt-6.2-sol", status: "idle",
+  labels: { role: "worker", profile: "Implement", team, lane },
+};
 const roster = (...agents) => ({ agents: { list: async () => ({ entries: agents.map(agent => ({ agent })) }) } });
 let nextTs = Date.now() - 60_000;
 function logDecision(agent, text = directive, ts = new Date(nextTs++).toISOString(), type = "decision") {
@@ -169,7 +174,7 @@ test("a configured hub replaces the default team lane for decision authority", a
   writeFileSync(teams, JSON.stringify({ teams: [{ id: team, lanes: [{ id: team }, { id: lane }, { id: "hq", hub: true }] }] }));
   const { spawn, posts, setPaseo } = rig(t);
   const hq = { id: "rn-hq", labels: { role: "lead", team, lane: "hq" } };
-  setPaseo(roster(hubAgent, hq));
+  setPaseo(roster(hubAgent, hq, implementer));
   await assert.rejects(() => spawn({ provider, overrideReason: reason, overrideAuthRef: logDecision(hub.id) }), refused);
   await spawn({ provider, overrideReason: reason, overrideAuthRef: logDecision(hq.id) });
   assert.equal(posts.length, 1);
@@ -179,12 +184,13 @@ test("a configured hub replaces the default team lane for decision authority", a
 for (const issuer of ["owner", "you", hub.id]) {
   test(`fresh scoped authorization from ${issuer} permits and audits the CLI pin`, async t => {
     const { spawn, ctx, posts, setPaseo } = rig(t);
-    setPaseo(roster(hubAgent));
+    setPaseo(roster(hubAgent, implementer));
     const decision = logDecision(issuer);
     await assert.rejects(() => spawn({ provider, overrideAuthRef: decision }), refused);
     await runAgentVerb("spawn", parseArgs(["--profile", "Review", "--title", "Review test", "--prompt", "check",
       "--provider", provider, "--model", model, "--override-reason", reason, "--override-auth-ref", decision]), ctx);
     assert.equal(posts.length, 1);
+    assert.match(posts[0].meta.labels["vs.route"], /review-writer=branch:codex/);
     assert.equal(posts[0].meta.labels["vs.override-auth-ref"], decision);
     assert.equal(posts[0].meta.labels["vs.override-reason"], reason);
     assert.match(audit().at(-1).text, /review-override-authorized review-override=authorized caller=rn-w auth=decision/);
@@ -194,7 +200,8 @@ for (const issuer of ["owner", "you", hub.id]) {
 
 for (const [auth, record] of [["owner", null], ["overlord", hub]]) {
   test(auth + " requires a reason and cannot bypass writer, Tier A or disabled provider gates", async t => {
-    const { spawn, posts } = rig(t, record);
+    const { spawn, posts, setPaseo } = rig(t, record);
+    setPaseo(roster(implementer));
     await assert.rejects(() => spawn({ provider, overrideReason: "   " }), refused);
     assert.match(audit().at(-1).text, /review-override=refused .*cause=missing-reason/);
     await spawn({ provider, model, overrideReason: reason });
@@ -219,11 +226,13 @@ for (const [auth, record] of [["owner", null], ["overlord", hub]]) {
 }
 
 test("ordinary Review and non-review pins do not need grants or emit override events", async t => {
-  const { spawn, posts } = rig(t);
+  const { spawn, posts, setPaseo } = rig(t);
+  setPaseo(roster(implementer));
   const start = audit().length;
   await spawn({});
   await spawn({ profile: "UX Review" });
   await spawn({ profile: "Review - Sonnet" });
+  setPaseo(roster());
   await spawn({ profile: "Pre-check", provider });
   assert.equal(posts.length, 4);
   assert.equal(audit().length, start);
