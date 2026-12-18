@@ -2713,6 +2713,16 @@ test(
         (agent) => JSON.stringify({ ts, agent, type: "done", text: "PASS" }) + "\n",
       ).join(""));
       const all = [...agents.values()].map((agent) => ({ agent }));
+      // Guard the fake too so a missing production cap fails without hanging.
+      let pages = 0;
+      h.paseo.agents.list = async () => ({
+        entries: [all[199]],
+        pageInfo: { hasMore: ++pages <= 50, nextCursor: String(pages) },
+      });
+      assert.equal((await h.sweepDoneWorkersReport({ apply: true })).truncated, true);
+      assert.equal(pages, 50);
+      assert.deepEqual(h.archivedIds, []);
+
       let broken = true;
       const cursors: string[] = [];
       h.paseo.agents.list = async ({ page }: any = {}) => {
@@ -2727,6 +2737,7 @@ test(
       broken = false;
       const applied = await h.sweepDoneWorkersReport({ apply: true });
       assert.equal(applied.truncated, undefined);
+      assert.equal(applied.busy, undefined);
       assert.deepEqual(cursors, ["first", "tail", "first", "tail"]);
       assert.equal(applied.kept["not-worker"].length, 369);
       assert.deepEqual(h.archivedIds, ["a-199", "a-370"]);

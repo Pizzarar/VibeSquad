@@ -5149,7 +5149,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       const agents = new Map<string, AgentSnap>();
       const cursors = new Set<string>();
       let cursor: string | undefined;
-      for (;;) {
+      const maxPages = 50;
+      for (let page = 0; page < maxPages; page++) {
         const { entries, pageInfo } = await paseo.agents.list({
           includeBackground: true, filter: { includeBackground: true }, page: { limit: 200, ...(cursor ? { cursor } : {}) },
         });
@@ -5162,6 +5163,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         cursors.add(next);
         cursor = next;
       }
+      throw new Error(`incomplete worker roster: exceeded ${maxPages} pages`);
     }
 
     /** idea-783: the live Painter id an Art Director serves, null when none, "" when the roster could not be read. */
