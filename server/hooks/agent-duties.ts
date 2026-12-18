@@ -2143,7 +2143,15 @@ interface AgentSnap {
   status?: string;
   resumable?: boolean;
   cwd?: string;
+  createdAt?: string;
   updatedAt?: string;
+  lastActivityAt?: string;
+  lastPromptAt?: string;
+  lastProgressAt?: string;
+  lastUserMessageAt?: string;
+  lastTurnAt?: string;
+  requiresAttention?: boolean;
+  pendingPermissions?: unknown[];
   archivedAt?: string | null;
   internal?: boolean;
   labels: Labels;
@@ -2152,6 +2160,50 @@ interface AgentSnap {
   profile?: string | null;
   role?: string | null;
   lastUsage?: { contextWindowUsedTokens?: number; inputTokens?: number } | null;
+}
+
+const WORKER_AGE_OUT_MS = 7 * 24 * 60 * 60_000;
+
+// The runner's updatedAt also moves on a label change. Prefer actual turn clocks
+// when available, and never infer inactivity from birth alone or a malformed date.
+function workerActivityAt(a: AgentSnap): number {
+  const turns = [a.lastPromptAt, a.lastProgressAt, a.lastUserMessageAt, a.lastTurnAt];
+  const clocks = turns.some((v) => v != null) ? turns : [a.updatedAt, a.lastActivityAt];
+  const times = clocks.filter((v): v is string => v != null).map((v) => Date.parse(v));
+  return times.length ? Math.max(...times, Date.parse(a.createdAt ?? "1970-01-01")) : NaN;
+}
+
+type AgeOutGit = { unit: string; keep?: "dirty" | "unmerged" | "unknown-branch" };
+
+// A local merge alone is insufficient for age-out. Check HEAD even on master
+// and detached checkouts, and include untracked files regardless of git config.
+async function ageOutGit(cwd?: string): Promise<AgeOutGit> {
+  if (!cwd) return { unit: "" };
+  const unknown = { unit: "", keep: "unknown-branch" } as const;
+  try {
+    let dir = await fs.promises.realpath(cwd);
+    for (;;) {
+      try {
+        await fs.promises.lstat(path.join(dir, ".git"));
+        break;
+      } catch (err: any) {
+        if (err.code !== "ENOENT") return unknown;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) return { unit: "" }; // confirmed non-repository
+      dir = parent;
+    }
+  } catch (err: any) {
+    return err.code === "ENOENT" ? { unit: "" } : unknown;
+  }
+  const status = await unitBranchGit(cwd, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none"]);
+  if (!status.ok) return unknown;
+  const unit = /^# branch\.head (.+)$/m.exec(status.out)?.[1] ?? "";
+  const tip = /^# branch\.oid ([0-9a-f]+)$/m.exec(status.out)?.[1];
+  if (/^[^#]/m.test(status.out)) return { unit, keep: "dirty" };
+  if (!unit || !tip) return unknown;
+  const merged = await unitBranchGit(cwd, ["merge-base", "--is-ancestor", tip, "refs/remotes/origin/master"]);
+  return merged.ok ? { unit } : { unit, keep: merged.code === 1 ? "unmerged" : "unknown-branch" };
 }
 
 let logStream: "stderr" | "stdout" | null = null;
@@ -6132,12 +6184,12 @@ ${detail}` : text, refs: [d.setId] };
     /**
      * B1 (lean boot): archive finished WORKERS that the immediate close missed or that waited out their grace. Same archive
      * path as `vs archive` / closeFinishedWorker (deps.archiveAgent + the auto-archived marker, so a later send revives).
-     * Skips leads, Buddies, Overlord, digests (role must be worker), an Art Director whose Painter is live (idea-783), running/permission-blocked workers, a last report that says
-     * FAIL, and workers whose unit branch is not merged yet (fix rounds go to them). Returns the archived ids.
+     * Only explicit workers outside a live duet. Normal completion requires an idle, merged pass past grace.
+     * After seven days without a turn, even a stuck worker can retire if its work is clean and on origin/master.
      * B3: `sweepDoneWorkersReport` is the same predicate with `apply: false` (dry run: no marker, no archive) and a per-Squad/lane
      * breakdown of what it would archive and why the rest is kept; `apply: true` archives through the identical path.
      */
-    type SweepKeepReason = "fail" | "unmerged" | "unknown-branch" | "in-grace" | "not-worker" | "no-done-report" | "not-idle" | "needs-attention" | "no-squad" | "duet-partner";
+    type SweepKeepReason = "dirty" | "recent-turn" | "fail" | "unmerged" | "unknown-branch" | "in-grace" | "not-worker" | "no-done-report" | "not-idle" | "needs-attention" | "no-squad" | "duet-partner";
     interface SweepItem { id: string; team: string; lane: string }
     interface SweepReport {
       dryRun: boolean;
@@ -6161,7 +6213,7 @@ ${detail}` : text, refs: [d.setId] };
         archive: [],
         count: 0,
         byLane: {},
-        kept: { fail: [], unmerged: [], "unknown-branch": [], "in-grace": [], "not-worker": [], "no-done-report": [], "not-idle": [], "needs-attention": [], "no-squad": [], "duet-partner": [] },
+        kept: { dirty: [], "recent-turn": [], fail: [], unmerged: [], "unknown-branch": [], "in-grace": [], "not-worker": [], "no-done-report": [], "not-idle": [], "needs-attention": [], "no-squad": [], "duet-partner": [] },
       };
       const paseo = paseoApi;
       if (!paseo) return report;
@@ -6191,7 +6243,12 @@ ${detail}` : text, refs: [d.setId] };
           return k;
         };
         const branchState = new Map<string, Promise<{ unit: string; merged: boolean }>>(); // once per cwd per sweep
-        for (const a of agents) {
+        const ageOutStates = new Map<string, AgeOutGit>();
+        const cutoff = now - WORKER_AGE_OUT_MS;
+        const idle = (a: AgentSnap) => ["idle", "closed"].includes(String(a.status ?? "").toLowerCase());
+        const blocked = (a: AgentSnap) => a.requiresAttention || a.pendingPermissions?.length;
+        for (const listed of agents) {
+          let a = listed;
           if (!a.id || a.archivedAt || a.internal || a.labels[AUTO_ARCHIVED_LABEL] === "1") continue;
           const where = teamOf(a.labels, a.cwd);
           const item: SweepItem = { id: a.id, team: where?.team ?? "-", lane: where?.lane ?? String(a.labels.lane ?? "-") };
@@ -6204,14 +6261,6 @@ ${detail}` : text, refs: [d.setId] };
             keep("duet-partner"); // idea-783: an Art Director stays while its Painter is live (same rule as closeFinishedWorker)
             continue;
           }
-          if (!["idle", "closed"].includes(String(a.status ?? "").toLowerCase())) {
-            keep("not-idle");
-            continue;
-          }
-          if (((a as any).pendingPermissions?.length ?? 0) > 0 || (a as any).requiresAttention) {
-            keep("needs-attention");
-            continue;
-          }
           if (!where) {
             keep("no-squad");
             continue;
@@ -6219,34 +6268,78 @@ ${detail}` : text, refs: [d.setId] };
           let idx = logIndex.get(where.team);
           if (!idx) logIndex.set(where.team, (idx = await indexDoneEntries(where.team, authorKind)));
           const done = idx.get(a.id);
-          if (!done) {
-            keep("no-done-report");
-            continue;
+          const at = Date.parse(done?.ts ?? "");
+          // Runner lists omit turn clocks. An old worker recently re-labelled by handoff
+          // needs its single-agent clocks to distinguish that write from a real turn.
+          if (Date.parse(a.createdAt ?? "") < cutoff && workerActivityAt(a) >= cutoff &&
+              !a.lastPromptAt && !a.lastProgressAt && (!done || at < cutoff)) {
+            const detail = await snap(paseo, a.id);
+            if (!detail || detail.archivedAt || detail.internal || !isExplicitWorker(detail.labels) ||
+                isDigestAgent(detail.labels) || liveDuetPainterOf(detail, agents) || detail.cwd !== a.cwd) continue;
+            a = detail;
           }
-          const at = Date.parse(done.ts);
-          if (!Number.isFinite(at) || now - at < grace) {
-            keep("in-grace");
-            continue;
-          }
-          if (FAIL_RE.test(done.text)) {
-            keep("fail"); // newest verdict is FAIL (incl. "UNVERIFIED (digest failed): FAIL"): the fix round goes here
-            continue;
-          }
-          const cwdKey = a.cwd ?? "";
-          let pending = branchState.get(cwdKey);
-          if (!pending) {
-            pending = Promise.resolve((deps.unitBranchState ?? gitUnitBranchState)(a.cwd)).catch(() => ({ unit: "", merged: false }));
-            branchState.set(cwdKey, pending);
-          }
-          const state = await pending;
-          if (!state.merged) {
-            keep(state.unit ? "unmerged" : "unknown-branch");
-            continue;
+          const aged = workerActivityAt(a) < cutoff && (!done || at < cutoff);
+          let unit = "";
+          if (aged) {
+            const key = a.cwd ?? "";
+            const state = ageOutStates.get(key) ?? await ageOutGit(a.cwd);
+            ageOutStates.set(key, state);
+            if (state.keep) {
+              keep(state.keep);
+              continue;
+            }
+            // A missing cwd with a named branch is not proof the branch was merged.
+            const named = String(a.labels.branch || a.labels.unit || "").replace(/^origin\//, "");
+            if (named && state.unit !== named) {
+              keep("unknown-branch");
+              continue;
+            }
+            unit = state.unit;
+          } else {
+            if (!idle(a)) {
+              keep("not-idle");
+              continue;
+            }
+            if (blocked(a)) {
+              keep("needs-attention");
+              continue;
+            }
+            if (!done) {
+              keep("no-done-report");
+              continue;
+            }
+            if (!Number.isFinite(at) || now - at < grace) {
+              keep("in-grace");
+              continue;
+            }
+            if (FAIL_RE.test(done.text)) {
+              keep("fail");
+              continue;
+            }
+            if (at < cutoff && workerActivityAt(a) >= cutoff) {
+              keep("recent-turn"); // a stale PASS cannot close a fresh fix round
+              continue;
+            }
+            const key = a.cwd ?? "";
+            let pending = branchState.get(key);
+            if (!pending) {
+              pending = Promise.resolve((deps.unitBranchState ?? gitUnitBranchState)(a.cwd)).catch(() => ({ unit: "", merged: false }));
+              branchState.set(key, pending);
+            }
+            const state = await pending;
+            if (!state.merged) {
+              keep(state.unit ? "unmerged" : "unknown-branch");
+              continue;
+            }
+            unit = state.unit;
           }
           if (apply) {
             // Re-read right before archiving: a fix round may have started since the list.
             const fresh = await snap(paseo, a.id);
-            if (!fresh || fresh.archivedAt || !["idle", "closed"].includes(String(fresh.status ?? "").toLowerCase())) continue;
+            if (!fresh || fresh.archivedAt || fresh.internal || fresh.labels[AUTO_ARCHIVED_LABEL] === "1" ||
+                !isExplicitWorker(fresh.labels) || isDigestAgent(fresh.labels) || liveDuetPainterOf(fresh, agents) ||
+                fresh.cwd !== a.cwd || fresh.labels.branch !== a.labels.branch || fresh.labels.unit !== a.labels.unit) continue;
+            if (aged ? !(workerActivityAt(fresh) < cutoff) : !idle(fresh) || blocked(fresh)) continue;
             await deps.setLabels(a.id, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((err: unknown) => log(`auto-archive marker failed for ${a.id}: ${err}`));
             try {
               await deps.archiveAgent(a.id);
@@ -6254,7 +6347,7 @@ ${detail}` : text, refs: [d.setId] };
               log(`worker sweep archive failed for ${a.id}: ${err}`);
               continue;
             }
-            appendLog(where.team, { agent: a.id, lane: where.lane, type: "metric", text: `worker-auto-archive id=${a.id} unit=${state.unit || a.labels.unit || "-"}`, refs: [a.id] });
+            appendLog(where.team, { agent: a.id, lane: where.lane, type: "metric", text: `worker-auto-archive id=${a.id} unit=${unit || a.labels.unit || "-"}${aged ? " age-out" : ""}`, refs: [a.id] });
           }
           report.archive.push(item);
           ((report.byLane[item.team] ??= {})[item.lane] ??= []).push(item.id);

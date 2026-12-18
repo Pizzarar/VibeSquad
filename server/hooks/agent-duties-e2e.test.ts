@@ -2551,6 +2551,105 @@ test(
 );
 
 test(
+  "idea-2687: idle or stuck workers age out only after seven days without a turn and without a wake",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const now = Date.now();
+    const cutoff = now - 7 * 86400_000;
+    const old = new Date(cutoff - 1).toISOString();
+    const recent = new Date(now - 60_000).toISOString();
+    const agents = new Map<string, any>();
+    const add = (id: string, extra = {}, role = "worker") => agents.set(id, {
+      id, title: id, cwd: briefRoot, status: "idle", updatedAt: old, labels: { team: "vibesquad", lane: "vibesquad", role }, ...extra,
+    });
+    add("lead", {}, "lead");
+    add("buddy", {}, "brainstorm");
+    add("failed");
+    add("missing-report", { cwd: undefined });
+    add("stuck", { status: "running" });
+    add("wedged", { status: "initializing", requiresAttention: true });
+    add("relabelled", { createdAt: old, updatedAt: recent });
+    add("boundary", { updatedAt: new Date(cutoff).toISOString() });
+    add("unknown", { updatedAt: "invalid" });
+    add("prompt", { lastPromptAt: recent });
+    add("progress", { lastProgressAt: recent, lastPromptAt: old });
+    add("old-pass-new-turn", { lastActivityAt: recent });
+    add("new-report");
+    add("racing");
+    const h = harness(agents, {
+      briefRoot, unitBranchState: async () => ({ unit: "u", merged: true }),
+      snapStatusOverride: (id) => {
+        if (id === "relabelled") agents.get(id).lastProgressAt = old;
+        if (id === "racing") agents.get(id).lastPromptAt = recent;
+        return undefined;
+      },
+    });
+    try {
+      await h.onTurnEnded(agents.get("lead"));
+      mkdirSync(join(vsHome, "teams", "vibesquad"), { recursive: true });
+      const line = (agent: string, text: string, ts = old) => JSON.stringify({ agent, ts, type: "done", text, refs: [agent] }) + "\n";
+      writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
+        line("failed", "FAIL: red") + line("old-pass-new-turn", "PASS") + line("new-report", "FAIL", recent));
+      const expected = ["failed", "missing-report", "stuck", "wedged", "relabelled"];
+      const dry = await h.sweepDoneWorkersReport({ now });
+      assert.deepEqual(dry.archive.map((a: any) => a.id), [...expected, "racing"]);
+      assert.deepEqual(h.archivedIds, []);
+      assert.deepEqual(h.setLabelsCalls, []);
+      assert.deepEqual(await h.sweepDoneWorkers(now), expected);
+      assert.deepEqual(h.archivedIds, expected);
+      assert.deepEqual(h.setLabelsCalls.map((x) => x.agentId), expected);
+      for (const id of expected) assert.equal(agents.get(id).labels["vs.auto-archived"], "1");
+      assert.deepEqual(h.sent, []);
+      assert.deepEqual(await h.sweepDoneWorkers(now), []);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-2687: age-out requires clean work and origin/master ancestry even after a local merge",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const cwd = join(briefRoot, "repo");
+    mkdirSync(cwd);
+    const git = (...args: string[]) => execFileSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", ...args], { cwd, stdio: "pipe" });
+    git("init", "-q", "-b", "master");
+    git("commit", "--allow-empty", "-m", "base");
+    git("update-ref", "refs/remotes/origin/master", "HEAD");
+    git("checkout", "-qb", "unit");
+    git("commit", "--allow-empty", "-m", "local only");
+    git("branch", "-f", "master", "HEAD");
+    const updatedAt = new Date(Date.now() - 8 * 86400_000).toISOString();
+    const agents = new Map<string, any>();
+    for (const role of ["lead", "worker"]) {
+      agents.set(role, { id: role, title: role, cwd, updatedAt, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role } });
+    }
+    const h = harness(agents, { briefRoot });
+    try {
+      await h.onTurnEnded(agents.get("lead"));
+      mkdirSync(join(vsHome, "teams", "vibesquad"), { recursive: true });
+      writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
+        JSON.stringify({ agent: "worker", ts: updatedAt, type: "done", text: "PASS" }) + "\n");
+      assert.equal((await h.sweepDoneWorkersReport()).kept.unmerged.length, 1);
+      git("checkout", "-q", "--detach");
+      assert.deepEqual(await h.sweepDoneWorkers(), []);
+      git("checkout", "-q", "unit");
+      git("update-ref", "refs/remotes/origin/master", "HEAD");
+      assert.equal((await h.sweepDoneWorkersReport()).count, 1);
+      writeFileSync(join(cwd, "pending"), "local changes");
+      assert.equal((await h.sweepDoneWorkersReport({ apply: true })).kept.dirty.length, 1);
+      git("add", "pending");
+      assert.deepEqual(await h.sweepDoneWorkers(), []);
+      git("commit", "-qm", "pending");
+      git("update-ref", "refs/remotes/origin/master", "HEAD");
+      assert.deepEqual(await h.sweepDoneWorkers(), ["worker"]);
+      assert.deepEqual(h.sent, []);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
   "idea-2687: a no-work handoff reply preserves the last real report, including historical digest entries",
   withEnv(async ({ vsHome, briefRoot }) => {
     const agents = new Map<string, any>();
