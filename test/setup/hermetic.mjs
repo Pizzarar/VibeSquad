@@ -31,6 +31,8 @@ if (scratch) {
 const home = mkdtempSync(join(tmpdir(), "vs-test-home-"));
 writeFileSync(join(home, "teams.json"), JSON.stringify({ teams: [] }));
 process.env.VIBESQUAD_HOME = home;
+// Restart checks in a test must never see the parent npm test process holding the real slot.
+process.env.VIBESQUAD_TEST_LOCK_DIR = join(home, "test-locks");
 const runtimeDirTmp = mkdtempSync(join(tmpdir(), "vs-test-runtime-"));
 process.env.VIBESQUAD_RUNTIME_DIR = runtimeDirTmp;
 process.on("exit", () => {
