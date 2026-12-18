@@ -71,7 +71,7 @@ import {
   ROUTE_STAMP_LABELS,
   assertStudioSpawn,
   cappedFamilies,
-  disabledReviewRoutes,
+  reviewRouteAvailability,
   formatMainCheckoutWriterRefusal,
   hasMainCheckoutOptOut,
   isForeignModel,
@@ -3028,7 +3028,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // Claude reads the top-level writer fields (resolveWriterFamilies: equal to lines.claude), as before.
         const reviewQuotaOpts = { role: "review" };
         const crossCaps = reviewWriter ? cappedFamilies(usageList, [provider], reviewQuotaOpts) : [];
-        const crossDisabled = reviewWriter ? disabledReviewRoutes(stakesRaw) : new Set<string>();
+        const reviewAvailability = reviewWriter ? reviewRouteAvailability(stakesRaw) : undefined;
+        const crossDisabled = reviewAvailability?.unavailable ?? new Set<string>();
         // Only quota waits have binding windows. Never look up a reset for a dispatch reservation.
         const reviewCapInfo = (waitingOn: string[]) => {
           const capMap = readCappedProviderMap();
@@ -3343,7 +3344,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             const waits = splitReviewWaits(blocked ? [
               ...(onWriter ? [] : [spawnFamily(matchedProfile.provider, matchedProfile.model)].filter(Boolean)),
               ...[...crossCaps, ...crossDisabled].filter((f) => !ROUTE_POOLS[f] && !writerRoute.has(f)),
-            ] : [], blocked ? legacySpill?.exclusions : {}, { disabledProviders: [...crossDisabled] });
+            ] : [], blocked ? legacySpill?.exclusions : {}, reviewAvailability);
             const crossReason = !blocked && landed ? crossWhy(landed, String(matchedProfile.model ?? "")) : "";
             if (risk?.elevated) for (const family of reviewWriter.families) logReviewerIneligible(family, "refused");
             const text = formatReviewWaits({
