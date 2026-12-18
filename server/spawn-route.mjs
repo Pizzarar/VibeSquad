@@ -459,23 +459,30 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   if (isReviewRole(found.key) && reviewModelRequiresTierA(route.model, stakes)) return tierAWait(route.model);
   if (REVIEWABLE_ROLES.has(found.key)) {
     const excluded = [];
+    let waiverFallback = null;
     for (;;) {
       const family = reviewFamilyOf(route.provider, route.model);
       // Re-evaluate quota for Review when raw usage is available. The writer snapshot uses the writer's hard line.
-      const { reason } = eligibleReviewersForWriter(family, {
+      const coverage = eligibleReviewersForWriter(family, {
         roles, stakes, profilesPath, ladder: rungs, now, routingModes: base.routingModes, allowSameFamily,
         caps: usageList ? {} : caps, usageList,
       });
-      if (!reason) break;
-      const refusal = reviewerRefusal(family, reason);
-      if (explicit || explicitModel || excluded.includes(family)) {
-        return { profile: null, route, explicitCapped, override: applied, refusal };
-      }
+      // Keep the first waiver-backed route in reserve while looking for
+      // independent coverage across every permitted writer family.
+      if ("waived" in coverage && coverage.waived) waiverFallback ??= route;
+      else if (!coverage.reason) break;
       // Exclude lineages, not whole pools. Another model sharing the
       // writer's quota can still leave an independent Review available.
+      const canRetry = !explicit && !explicitModel && !excluded.includes(family);
       excluded.push(family);
-      const retry = resolveRoute({ ...base, writers: excluded }, routeOptions);
-      if (!retry?.provider || retry.capped) return { profile: null, route, explicitCapped, override: applied, refusal };
+      const retry = canRetry ? resolveRoute({ ...base, writers: excluded }, routeOptions) : null;
+      if (!retry?.provider || retry.capped) {
+        if (!waiverFallback) {
+          return { profile: null, route, explicitCapped, override: applied, refusal: reviewerRefusal(family, coverage.reason) };
+        }
+        route = waiverFallback;
+        break;
+      }
       route = {
         ...retry,
         reason: "review-coverage",

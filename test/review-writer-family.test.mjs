@@ -2455,6 +2455,35 @@ test("idea-2739: expiry during writer reservation refuses dispatch and rolls the
   } finally { h.stop?.(); }
 })());
 
+test("idea-2739: a live waiver leaves an independent Implement and Review pairing intact", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  saveRoles({ implement: { providers: ["claude", "codex"] }, review: { providers: ["claude"] } });
+  const usage = [row("claude", 10), row("codex", 10)];
+  const h = harness({ usage });
+  try {
+    const labels = { stakes: "tierA-security", "vs.allow-main-checkout": "1" };
+    const spawn = profile => waiverDispatch(routingFixture(h.before), {
+      config: { title: profile, provider: "claude", cwd: repo }, prompt: profile, labels: LABELS(profile, labels),
+    });
+    h.stop.grantReviewWaiver({ kind: "owner" }, {
+      team: "vibesquad", lane: "vibesquad", branch: EV_UNIT, reason: "fallback if Codex caps",
+    });
+    const writer = await spawn("Implement");
+    assert.equal(reviewFamilyOf(writer.config.provider, writer.config.model), "codex");
+    // Attribute the fixture's sole edit and commit to the selected writer.
+    await h.attachPaseo([{ ...agents[1], provider: writer.config.provider, model: writer.config.model }]);
+    const reviewer = await spawn("Review");
+    assert.equal(reviewFamilyOf(reviewer.config.provider, reviewer.config.model), "claude");
+    assert.match(reviewer.labels[ROUTE_LABEL], /review-writer=branch:codex/);
+    assert.equal(reviewer.labels[CLAUDE_CROSS_LABEL], undefined);
+    // Once the independent writer caps, the same grant is still available.
+    usage[1] = { id: "codex", status: "exhausted", usedPct: 100 };
+    const fallback = await spawn("Implement");
+    assert.equal(reviewFamilyOf(fallback.config.provider, fallback.config.model), "claude");
+    assert.equal(metricLines(env.vsHome).some(t => t.includes("review-waiver used")), false);
+  } finally { h.stop?.(); }
+}));
+
 test("idea-2739: Implement borrows exact active coverage, only Review can spend and attest it", withEnv(async env => {
   const { repo, agents } = evFixture(env);
   const scope = { team: "vibesquad", lane: "desk" };
