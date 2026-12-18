@@ -2007,7 +2007,7 @@ async function handleRestartHost(req, res, { owner, rootDir, home = undefined, r
     if (req.method === "POST") {
       const { mode, reason } = restartHostBody(await readBody(req));
       const tip = await resolveTip();
-      const request = createRestartRequest(home, { tip, requestedBy: "owner", ...ownerHubLaneOf(rootDir), window: mode === "window", reason: reason || RESTART_HOST_DEFAULT_REASON });
+      const request = createRestartRequest(home, { tip, requestedBy: "owner", ...ownerHubLaneOf(rootDir), window: mode === "window", urgent: mode === "urgent", reason: reason || RESTART_HOST_DEFAULT_REASON });
       console.warn(`[vibesquad] restart-host: owner ${mode === "window" ? "window" : "immediate"} request ${request.id} (tip ${request.tip}) is ${request.state}`);
       return sendJson(res, 200, { ok: true, request, status: formatRequestStatus(request) });
     }
