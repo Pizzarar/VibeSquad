@@ -3358,7 +3358,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 changed = true;
               }
               reqLabels.profile = fo.profile.name;
-              log(`profile-failover: ${fo.fromProfile}->${fo.toProfile} reason=${fo.reason}`);
             } else if (fo.profile) {
               matchedProfile = fo.profile;
             }
@@ -3759,7 +3758,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   { provider: String(next.provider ?? provider), model: next.model, effort: next.thinkingOptionId },
                   { skipModel: keepModel, skipEffort: keepEffort },
                 );
-                if (shadow) log(`route-shadow: ${requestedProfileName} landed ${shadow} (resolveRoute replay disagrees; today's walk kept)`);
               }
             }
           }
@@ -6387,7 +6385,6 @@ ${detail}` : text, refs: [d.setId] };
               log(`worker sweep archive failed for ${a.id}: ${err}`);
               continue;
             }
-            if (where) appendLog(where.team, { agent: a.id, lane: where.lane, type: "metric", text: `worker-auto-archive id=${a.id} unit=${unit || a.labels.unit || "-"}${aged ? " age-out" : ""}`, refs: [a.id] });
           }
           report.archive.push(item);
           ((report.byLane[item.team] ??= {})[item.lane] ??= []).push(item.id);

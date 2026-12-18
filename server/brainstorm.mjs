@@ -142,11 +142,6 @@ export function writeBrainstormSummary(laneRaw, content, rootDir = REPO_ROOT, { 
   const fullPath = join(dir, `${safeLane}.md`);
   writeBriefFile(fullPath, safeLane, text);
   const fallback = resolve(root) === resolve(rootDir) && isInstalledRuntime(rootDir);
-  if (fallback) {
-    try {
-      appendVsLogEntry({ teamId: teamId || "vibesquad", laneId: safeLane, agent: "server", type: "metric", text: `brief-fallback lane=${safeLane} path=${fullPath}` });
-    } catch {}
-  }
   return { laneId: safeLane, path: relPath, fullPath, content: text, ...(fallback ? { fallback: true } : {}) };
 }
 
