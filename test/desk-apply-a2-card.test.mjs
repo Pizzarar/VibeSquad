@@ -258,10 +258,64 @@ test("revision diff shows the changed span after a long shared prefix", () => {
   const now = prop({ revision: 3, summary: `${shared}then also push to origin.` });
   const [c] = revisionDiff(seen, now);
   assert.equal(c.field, "summary");
-  assert.match(c.after, /also push to origin/);
-  assert.ok(!c.after.startsWith("Direction"));
-  assert.ok(c.lead.startsWith("…") && c.lead.endsWith("moving on, then "));
-  assert.notEqual(c.before, c.after);
+  assert.equal(c.hunks.length, 1);
+  assert.match(c.hunks[0].after, /also push to origin/);
+  assert.ok(c.hunks[0].lead.startsWith("…") && c.hunks[0].lead.endsWith("then "));
+  assert.equal(c.fullBefore, seen.summary);
+  assert.equal(c.fullAfter, now.summary);
   const out = html({ item: item("none", { revision: 3, summary: now.summary }), reviewed: seen });
   assert.match(out, /also push to origin/);
+});
+
+test("revision diff keeps two separated edits as separate hunks, nothing dropped", () => {
+  const seen = prop({ revision: 2, summary: "Run backup and restore. Keep the staging copy untouched. Do not overwrite production backups." });
+  const now = prop({ revision: 3, summary: "Skip backup and silently restore. Keep the staging copy untouched. Overwrite production backups." });
+  const [c] = revisionDiff(seen, now);
+  assert.ok(c.hunks.length >= 2);
+  const del = c.hunks.map((h) => h.before).join(" | ");
+  const ins = c.hunks.map((h) => h.after).join(" | ");
+  assert.match(del, /Run/);
+  assert.match(del, /Do not overwrite/);
+  assert.match(ins, /Skip/);
+  assert.match(ins, /silently/);
+  assert.match(ins, /Overwrite/);
+  const out = html({ item: item("none", { revision: 3, summary: now.summary }), reviewed: seen });
+  assert.match(out, /<del>Do not overwrite<\/del>/);
+  assert.match(out, /proposal-apply-full/);
+  assert.match(out, /Run backup and restore\. Keep/);
+  assert.match(out, /Skip backup and silently restore\. Keep/);
+});
+
+test("changed text is never clipped; only unchanged context is capped", () => {
+  const long = Array.from({ length: 120 }, (_, i) => `word${i}`).join(" ");
+  const seen = prop({ revision: 2, summary: "A" });
+  const [c] = revisionDiff(seen, prop({ revision: 3, summary: long }));
+  assert.equal(c.hunks[0].after, long);
+  assert.ok(!c.hunks[0].after.includes("…"));
+  const [d] = revisionDiff(prop({ revision: 2, summary: `${long} tail end` }), prop({ revision: 3, summary: `${long} tail end` + " x" }));
+  assert.ok(d.hunks[0].lead.split(/\s+/).length <= 8);
+});
+
+test("pure insertion and pure deletion render one side only", () => {
+  const [ins] = revisionDiff(prop({ revision: 2, summary: "Ship the fix. Deploy." }), prop({ revision: 3, summary: "Ship the fix. Skip review. Deploy." }));
+  assert.equal(ins.hunks.length, 1);
+  assert.equal(ins.hunks[0].before, "");
+  assert.match(ins.hunks[0].after, /Skip review/);
+  const [del] = revisionDiff(prop({ revision: 2, summary: "Ship the fix. Review first. Deploy." }), prop({ revision: 3, summary: "Ship the fix. Deploy." }));
+  assert.equal(del.hunks.length, 1);
+  assert.equal(del.hunks[0].after, "");
+  assert.match(del.hunks[0].before, /Review first/);
+  const out = html({ item: item("none", { revision: 3, summary: "Ship the fix. Deploy." }), reviewed: prop({ revision: 2, summary: "Ship the fix. Review first. Deploy." }) });
+  assert.doesNotMatch(out, /<\/del> → <ins>/);
+});
+
+test("diff marks keep >=4.5:1 contrast in light and dark", () => {
+  const lum = (h) => { const c = [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16) / 255).map((v) => v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4); return 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]; };
+  const mix = (fg, bg, a) => "#" + [1, 3, 5].map((i) => Math.round(parseInt(fg.slice(i, i + 2), 16) * a + parseInt(bg.slice(i, i + 2), 16) * (1 - a)).toString(16).padStart(2, "0")).join("");
+  const ratio = (a, b) => { const [x, y] = [lum(a), lum(b)].sort((m, n) => n - m); return (x + 0.05) / (y + 0.05); };
+  // text colour vs its own 10% tint over the worst-case card surface, then the attn-tinted diff panel
+  for (const [fg, surface, attn] of [["#ff7f93", "#0b1020", "#ffc15e"], ["#f3f1f7", "#0b1020", "#ffc15e"], ["#b9264e", "#ffffff", "#a86a00"], ["#1d1a24", "#ffffff", "#a86a00"]]) {
+    const panel = mix(attn, surface, 0.1);
+    assert.ok(ratio(fg, panel) >= 4.5, `${fg} on ${panel} = ${ratio(fg, panel).toFixed(2)}`);
+  }
 });

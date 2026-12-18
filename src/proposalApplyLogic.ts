@@ -72,24 +72,67 @@ export function directionTruncated(promise: ApplyProposal["promise"]): boolean {
   return rawDirection(promise).length > DIRECTION_CAP;
 }
 
-/** `before`/`after` are the changed spans only; `lead`/`tail` are the unchanged text around them (ellipsised when cut). */
-export type FieldChange = { field: string; before: string; after: string; lead: string; tail: string };
-const CONTEXT = 40;
-const SPAN_CAP = 200;
-export function changedSpan(a: string, b: string): Omit<FieldChange, "field"> {
+/**
+ * One changed region. `before`/`after` are the changed words in full (never clipped, they can carry
+ * authorization terms); only the unchanged `lead`/`tail` context is capped (ellipsised when cut).
+ */
+export type Hunk = { lead: string; before: string; after: string; tail: string };
+/** `full*` hold the whole old and new text so the card can always show everything. */
+export type FieldChange = { field: string; hunks: Hunk[]; fullBefore: string; fullAfter: string };
+const CONTEXT_WORDS = 6;
+
+function tokens(text: string): string[] {
+  return text.match(/\s+|\S+\s*/g) ?? [];
+}
+
+/** Word-level diff: common prefix/suffix are trimmed, the middle is an LCS, and each run of edits is its own hunk. */
+export function diffHunks(a: string, b: string): Hunk[] {
+  const x = tokens(a);
+  const y = tokens(b);
   let p = 0;
-  const max = Math.min(a.length, b.length);
-  while (p < max && a[p] === b[p]) p++;
+  while (p < x.length && p < y.length && x[p] === y[p]) p++;
   let s = 0;
-  while (s < max - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
-  const lead = a.slice(Math.max(0, p - CONTEXT), p);
-  const tail = a.slice(a.length - s, a.length - s + CONTEXT);
-  return {
-    lead: p > CONTEXT ? `…${lead}` : lead,
-    tail: s > CONTEXT ? `${tail}…` : tail,
-    before: clip(a.slice(p, a.length - s), SPAN_CAP),
-    after: clip(b.slice(p, b.length - s), SPAN_CAP),
+  while (s < x.length - p && s < y.length - p && x[x.length - 1 - s] === y[y.length - 1 - s]) s++;
+  const mx = x.slice(p, x.length - s);
+  const my = y.slice(p, y.length - s);
+  const n = mx.length, m = my.length;
+  // lcs[i][j] = LCS length of mx[i..] and my[j..]
+  const lcs: Uint32Array[] = Array.from({ length: n + 1 }, () => new Uint32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) {
+    lcs[i][j] = mx[i] === my[j] ? lcs[i + 1][j + 1] + 1 : Math.max(lcs[i + 1][j], lcs[i][j + 1]);
+  }
+  // Ops over the whole token streams: eq / del / ins, in order.
+  type Op = { k: "eq" | "del" | "ins"; t: string };
+  const ops: Op[] = x.slice(0, p).map((t) => ({ k: "eq" as const, t }));
+  let i = 0, j = 0;
+  while (i < n || j < m) {
+    if (i < n && j < m && mx[i] === my[j]) { ops.push({ k: "eq", t: mx[i] }); i++; j++; }
+    else if (j < m && (i >= n || lcs[i][j + 1] >= lcs[i + 1][j])) ops.push({ k: "ins", t: my[j++] });
+    else ops.push({ k: "del", t: mx[i++] });
+  }
+  for (const t of x.slice(x.length - s)) ops.push({ k: "eq", t });
+
+  const ctxBefore = (end: number) => {
+    const words: string[] = [];
+    for (let q = end - 1; q >= 0 && ops[q].k === "eq" && words.length < CONTEXT_WORDS; q--) words.unshift(ops[q].t);
+    const cut = end - words.length > 0 && ops[end - words.length - 1]?.k === "eq";
+    return (cut ? "…" : "") + words.join("");
   };
+  const ctxAfter = (start: number) => {
+    const words: string[] = [];
+    for (let q = start; q < ops.length && ops[q].k === "eq" && words.length < CONTEXT_WORDS; q++) words.push(ops[q].t);
+    const cut = start + words.length < ops.length && ops[start + words.length]?.k === "eq";
+    return words.join("") + (cut ? "…" : "");
+  };
+  const hunks: Hunk[] = [];
+  for (let q = 0; q < ops.length;) {
+    if (ops[q].k === "eq") { q++; continue; }
+    const start = q;
+    let before = "", after = "";
+    while (q < ops.length && ops[q].k !== "eq") { if (ops[q].k === "del") before += ops[q].t; else after += ops[q].t; q++; }
+    hunks.push({ lead: ctxBefore(start), before: before.trim(), after: after.trim(), tail: ctxAfter(q) });
+  }
+  return hunks;
 }
 function fieldsOf(p: ApplyProposal): Record<string, string> {
   return {
@@ -106,7 +149,7 @@ function fieldsOf(p: ApplyProposal): Record<string, string> {
 export function revisionDiff(before: ApplyProposal, after: ApplyProposal): FieldChange[] {
   const a = fieldsOf(before);
   const b = fieldsOf(after);
-  return Object.keys(a).flatMap((field) => a[field] === b[field] ? [] : [{ field, ...changedSpan(a[field], b[field]) }]);
+  return Object.keys(a).flatMap((field) => a[field] === b[field] ? [] : [{ field, hunks: diffHunks(a[field], b[field]), fullBefore: a[field], fullAfter: b[field] }]);
 }
 
 type Timers = {

@@ -73,7 +73,20 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
           <strong>Changed to r{proposal.revision}, review again (you saw r{reviewed!.revision}).</strong>
           {changes.length > 0 ? (
             <ul>{changes.map((c) => (
-              <li key={c.field}>{FIELD_LABEL[c.field] ?? c.field}: {c.lead && <span className="proposal-apply-ctx">{c.lead}</span>}<del>{c.before || "(empty)"}</del> → <ins>{c.after || "(empty)"}</ins>{c.tail && <span className="proposal-apply-ctx">{c.tail}</span>}</li>
+              <li key={c.field}>{FIELD_LABEL[c.field] ?? c.field}:
+                {c.hunks.map((h, i) => (
+                  <div key={i} className="proposal-apply-hunk" data-testid="proposal-apply-hunk">
+                    {h.lead && <span className="proposal-apply-ctx">{h.lead}</span>}
+                    {h.before && <del>{h.before}</del>}{h.before && h.after && " → "}{h.after && <ins>{h.after}</ins>}
+                    {h.tail && <span className="proposal-apply-ctx">{h.tail}</span>}
+                  </div>
+                ))}
+                <details className="proposal-apply-full" data-testid="proposal-apply-full">
+                  <summary>Show full old and new text</summary>
+                  <p><strong>Old:</strong> <span className="proposal-apply-full-old">{c.fullBefore || "(empty)"}</span></p>
+                  <p><strong>New:</strong> <span className="proposal-apply-full-new">{c.fullAfter || "(empty)"}</span></p>
+                </details>
+              </li>
             ))}</ul>
           ) : <p className="muted">Only the revision number changed.</p>}
         </div>
