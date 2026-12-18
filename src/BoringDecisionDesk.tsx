@@ -1291,7 +1291,7 @@ export function PhoneOwnerActions({ teamIds = [], nameOf, views = [], onWaiverAv
         </article>
       ))}
       {!DEMO && <ReviewWaivers views={views} result={lastGrant} onWaiversChanged={after}
-        revokeOnly onAvailability={onWaiverAvailability} />}
+        revokeOnly hasPending={items.length > 0 || proposalTotal > 0} onAvailability={onWaiverAvailability} />}
     </div>
   );
 }
@@ -1402,10 +1402,11 @@ function NewWaiver({ views, grants, onGranted, disabled }: {
   );
 }
 
-function ReviewWaivers({ views, result, onWaiversChanged, revokeOnly, onAvailability }: {
+function ReviewWaivers({ views, result, onWaiversChanged, hasPending, revokeOnly, onAvailability }: {
   views: TeamView[]; result: WaiverResult | null; onWaiversChanged: () => void;
-  revokeOnly?: boolean; onAvailability?: (available: boolean) => void;
+  hasPending: boolean; revokeOnly?: boolean; onAvailability?: (available: boolean) => void;
 }) {
+  const decisions = useOpenDecisions();
   const [open, setOpen] = useState<boolean | null>(null);
   const [created, setCreated] = useState("");
   const [grants, setGrants] = useState<WaiverGrant[]>([]);
@@ -1424,14 +1425,12 @@ function ReviewWaivers({ views, result, onWaiversChanged, revokeOnly, onAvailabi
 
   useEffect(() => {
     if (!result) return;
-    setOpen(true);
     resultRef.current?.focus({ preventScroll: true });
     resultRef.current?.scrollIntoView({ block: "nearest" });
   }, [result]);
 
   useEffect(() => {
     let live = true;
-    setError("");
     setLoading(true);
     void (async () => {
       try {
@@ -1439,10 +1438,15 @@ function ReviewWaivers({ views, result, onWaiversChanged, revokeOnly, onAvailabi
         if (!res.ok) throw new Error("Waiver list unavailable");
         const data: { grants: WaiverGrant[] } = await res.json();
         if (!Array.isArray(data.grants)) throw new Error("Invalid waiver list");
-        if (live) setGrants(data.grants);
+        if (live) {
+          setError("");
+          setGrants(data.grants);
+          setConfirmId(id => data.grants.some(g => g.id === id) ? id : null);
+        }
       } catch {
         if (live) {
           setGrants([]);
+          setConfirmId(null);
           setError("Could not load review waivers. Try refreshing.");
         }
       } finally {
@@ -1450,18 +1454,20 @@ function ReviewWaivers({ views, result, onWaiversChanged, revokeOnly, onAvailabi
       }
     })();
     return () => { live = false; };
-  }, [result, revision]);
+  }, [result, revision, decisions]);
 
   const soonest = Math.min(...grants.map(grant => grant.expires));
+  const urgent = soonest <= Date.now() + 3_600_000;
+  const expanded = open ?? (!!error || urgent || (!hasPending && grants.length > 0));
   useEffect(() => {
     onAvailability?.(grants.length > 0 || !!error);
   }, [onAvailability, grants.length, error]);
 
   useEffect(() => {
     if (!Number.isFinite(soonest) || soonest <= Date.now()) return;
-    const timer = window.setTimeout(() => refresh(n => n + 1), soonest - Date.now());
+    const timer = window.setTimeout(() => refresh(n => n + 1), soonest - Date.now() - (urgent ? 0 : 3_600_000));
     return () => window.clearTimeout(timer);
-  }, [soonest]);
+  }, [soonest, urgent]);
 
   useEffect(() => {
     if (confirmId) cancelRef.current?.focus();
@@ -1492,6 +1498,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, revokeOnly, onAvailabi
     }
   });
 
+  if (revokeOnly && !grants.length && !error) return null;
   return (
     <div className="boring-decision-card boring-owner-action boring-waiver-panel">
       {result && !revokeOnly && (
@@ -1501,8 +1508,14 @@ function ReviewWaivers({ views, result, onWaiversChanged, revokeOnly, onAvailabi
           {result.auditWarning && <div className="boring-owner-alert">{result.auditWarning}</div>}
         </div>
       )}
-      <details open={open ?? (grants.length > 0 || !!error)} onToggle={(event) => setOpen(event.currentTarget.open)}>
-        <summary ref={summaryRef}>Standing waivers · {loading ? "Loading…" : error && !grants.length ? "Unavailable" : `${grants.length} active`}
+      <details open={expanded} onToggle={event => {
+        const next = event.currentTarget.open;
+        // Native toggle also fires for React's default expansion.
+        if (next === expanded) return;
+        setOpen(next);
+        if (next) refresh(n => n + 1);
+      }}>
+        <summary ref={summaryRef}>Standing waivers · {loading && !grants.length ? "Loading…" : error && !grants.length ? "Unavailable" : `${grants.length} active`}
           {grants.length > 0 && ` · Next expiry ${waiverExpiry(soonest)}`}
         </summary>
         <div className="boring-owner-action">
@@ -1532,7 +1545,7 @@ function ReviewWaivers({ views, result, onWaiversChanged, revokeOnly, onAvailabi
                     <div className="boring-owner-confirm">
                       <strong>Revoke this waiver?</strong>
                       <div className="boring-decision-choices">
-                        <button type="button" className="boring-decision-choice" disabled={revoking} onClick={() => revoke(grant.id)}>Confirm revoke</button>
+                        <button type="button" className="boring-decision-choice" disabled={revoking || loading} onClick={() => revoke(grant.id)}>Confirm revoke</button>
                         <button type="button" className="boring-decision-choice" disabled={revoking} ref={cancelRef} onClick={() => {
                           restoreRevokeFocus.current = true;
                           setConfirmId(null);
@@ -2253,7 +2266,7 @@ export function BoringDecisionDesk({
           <h2 className="boring-decision-section-title">Decisions</h2>
           <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
         </div>
-        {!DEMO && <ReviewWaivers views={views} result={waiverResult} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
+        {!DEMO && <ReviewWaivers views={views} result={waiverResult} hasPending={visibleItems.length > 0 || waitingProposals > 0} onWaiversChanged={() => setLogRev((n) => n + 1)} />}
         {sweepResult && (
           <div className="boring-decision-card boring-owner-action">
             <h3 className="boring-owner-result-title" tabIndex={-1} ref={ownerResultHeading}>Sweep result</h3>

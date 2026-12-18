@@ -270,6 +270,16 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [req]);
 
+  // Leave a waiver-only tab when the last grant goes away. Other action
+  // receipts still need their selected tab after approval.
+  const hadWaivers = useRef(false);
+  useEffect(() => {
+    if (hadWaivers.current && !hasWaivers && !ownerActions && !feedError && surface === "decide") {
+      setSurface(defaultSurface(needsYou));
+    }
+    hadWaivers.current = hasWaivers;
+  }, [hasWaivers, ownerActions, feedError, surface, needsYou]);
+
   const shown = effectiveSurface(surface, buddyLane);
   const zones = skyZonesFor(view);
   const overlordProfile = selectCoordinator(
