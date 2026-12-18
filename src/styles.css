@@ -6869,7 +6869,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .usage-fo-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .usage-fo-row { display: grid; grid-template-columns: 7em minmax(8em, 14em) minmax(0, 1fr) auto; gap: var(--sp-1, 4px) var(--sp-3, 12px); align-items: baseline; padding: 2px var(--sp-2, 8px); background: none; border: 0; border-bottom: 1px solid var(--line); font-size: 12px; min-width: 0; max-width: 960px; }
 .usage-fo-row[data-why="all-capped"] { background: var(--panel-alt); box-shadow: inset 3px 0 0 var(--pink-t); }
-.usage-fo-summary { overflow-wrap: anywhere; }
+.usage-fo-summary, .usage-fo-shadow { overflow-wrap: anywhere; }
 /* usa-86 r3 m3: marks where a kind (failover / soft / all capped) runs out of kept rows in the merged log */
 .usage-fo-seam { list-style: none; padding: 2px var(--sp-2, 8px); border-top: 1px dashed var(--amber-t); border-bottom: 1px solid var(--line); }
 .usage-fo-time { white-space: nowrap; font-variant-numeric: tabular-nums; }

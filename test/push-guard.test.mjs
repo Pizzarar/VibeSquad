@@ -476,7 +476,7 @@ describe("push-guard: idea-883 verdict gate (pure)", () => {
     // attestedVerdict: the digest side stamps only a reviewer agent's own line (the same isReviewerAgent rule as vs verdict).
     const rev = { id: "rn-r", title: "Bug3 · review x", labels: { profile: "Review - Gemini" } };
     const impl = { id: "rn-i", title: "Bug3 · fix x", labels: { profile: "Implement - Sonnet" } };
-    assert.deepEqual(attestedVerdict({ worker: rev, workerText: "intro\nPASS 0/0/1 4c288c19\nbody" }), { reviewer: "rn-r", profile: "Review - Gemini", line: "PASS 0/0/1 4c288c19" });
+    assert.deepEqual(attestedVerdict({ worker: rev, workerText: "intro\nPASS 0/0/1 4c288c19\nbody" }), { reviewer: "rn-r", profile: "Review - Gemini", line: "PASS 0/0/1 4c288c19", branch: null, writer_family: null, findings: [] });
     assert.equal(attestedVerdict({ worker: impl, workerText: "PASS 0/0/0 4c288c19" }), null);
     assert.equal(attestedVerdict({ worker: rev, workerText: "no verdict here" }), null);
   });

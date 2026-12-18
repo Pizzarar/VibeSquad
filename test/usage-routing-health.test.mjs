@@ -142,3 +142,21 @@ test('usa-95 #5: a failover that lands on the chain head itself has from=null (n
     assert.equal(f[0].from, null);
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
+
+test('idea-2743: shadow= on vs.route counts as a route-shadow mismatch (7d), baseline is 0', () => {
+  clearUsageCache();
+  const home = makeHome();
+  try {
+    run('a-plain', home, { provider: 'claude', team: 'alpha', route: 'stakes=normal role=implement why=ladder' });
+    assert.deepEqual(usage(home).routing.shadowMismatch, { count7d: 0, recent: [] });
+    clearUsageCache();
+    run('a-shadow', home, { provider: 'codex', team: 'alpha', route: 'stakes=normal model=m effort=- reason=legacy-name tier=mid role=implement shadow=provider:codex!=claude why=ladder', ts: '2026-12-12T11:00:00Z' });
+    run('a-shadow-old', home, { provider: 'codex', team: 'alpha', route: 'stakes=normal reason=legacy-name shadow=model:a!=b why=ladder', ts: '2026-11-01T10:00:00Z' });
+    const sm = usage(home).routing.shadowMismatch;
+    assert.equal(sm.count7d, 1); // the 11-01 spawn is outside 7d
+    assert.equal(sm.recent.length, 1);
+    assert.equal(sm.recent[0].agentId, 'a-shadow');
+    assert.equal(sm.recent[0].profile, 'Implement');
+    assert.equal(sm.recent[0].shadow, 'provider:codex!=claude');
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});

@@ -63,7 +63,7 @@ test("lesson retire hides a lesson from reads and both digests but keeps the aud
     assert.equal(res.id, "a");
     assert.deepEqual(readLessons({ storePath: store }).map((l) => l.id), ["b"]);
     assert.ok(!renderLessonsDigest({ storePath: store }).includes("Pin Sonnet"));
-    const block = lessonsDigestBlock({ storePath: store });
+    const block = lessonsDigestBlock({ storePath: store, lane: "general" });
     assert.ok(block.includes("Keep me") && !block.includes("Pin Sonnet"));
     const raw = readFileSync(store, "utf8");
     assert.match(raw, /"title":"Pin Sonnet"/);

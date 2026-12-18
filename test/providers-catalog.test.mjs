@@ -15,6 +15,7 @@ import {
   ROUTE_BACKOFF_MS, ROUTING_FILES, runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, warmRouteChangedAt, withPoolAgents,
 } from '../server/providers-catalog.mjs';
 import { saveUserSettings, loadUserSettings, saveRemoteAccess } from '../server/user-settings.mjs';
+import { appendVsLogEntry } from '../server/brainstorm.mjs';
 import { addInboxCards, readInboxCards, triageInboxCards } from '../server/inbox.mjs';
 import './helpers/keep-alive.mjs';
 
@@ -1344,7 +1345,7 @@ test('usage review context: readUsageLogSignals harvests @usa/usage notes, frict
     { tool: 'send_agent_prompt', lane: 'ui-bois', count: 1 },
   ], 'mcp-alias hits after the cut survive');
 
-  assert.deepEqual(readUsageLogSignals(path.join(home, 'does-not-exist')), { notes: [], friction: [], mcpAlias: [] }, 'missing dirs -> empty');
+  assert.deepEqual(readUsageLogSignals(path.join(home, 'does-not-exist')), { notes: [], friction: [], mcpAlias: [], spawnHygiene: [], templateDrift: [] }, 'missing dirs -> empty');
 });
 
 test('usage review context: error events and error exits roll up to byProfile.errorCount and recentErrors', () => {
@@ -3357,6 +3358,24 @@ test('usa-38: compact-step vs-log outcomes fold into compaction (okRate, medians
   assert.equal(cp.handoffRuns, 0);
 });
 
+test('idea-2743: compact-life-cap lines count per kind in lifeCapCount and never touch attempts/okRate', () => {
+  const home = tmp();
+  clearUsageCache();
+  const T0 = Date.UTC(2026, 10, 11, 12);
+  const line = (at, agent, text) => writeLog(home, 'logs/usage--compaction.jsonl', L_ENTRY(T0 + at, agent, 'usage', 'metric', text));
+  const none = getUsage({ home, git: noGit }).compaction;
+  assert.deepEqual(none.lifeCapCount, {}); // baseline: no lines -> empty
+  clearUsageCache();
+  line(1, 'rn-a', 'compact-step lead agent=rn-a outcome=ok before=150000 after=15000 cap=150000 ms=56000');
+  line(2, 'rn-b', 'compact-life-cap lead agent=rn-b count=5 cap=150000 before=160000 reason=life-cap -> falling through to handoff');
+  line(3, 'rn-c', 'compact-life-cap lead agent=rn-c count=5 cap=150000 before=170000 reason=life-cap -> falling through to handoff');
+  line(4, 'rn-d', 'compact-life-cap buddy agent=rn-d count=5 cap=150000 before=180000 reason=life-cap -> falling through to handoff');
+  const cp = getUsage({ home, git: noGit }).compaction;
+  assert.deepEqual(cp.lifeCapCount, { lead: 2, buddy: 1 });
+  assert.equal(cp.attempts, 1);
+  assert.equal(cp.okRate, 1);
+});
+
 test('usa-38: successor first-turn + predecessor wrap-up costs fold into handoff overhead', () => {
   const home = tmp();
   clearUsageCache();
@@ -4861,6 +4880,41 @@ test('usa-100 r1: day rows carry costByFamily (opus line split out); sums to cos
   assert.equal(Object.values(day.costByFamily).reduce((s, v) => s + v, 0), day.costUsd);
 });
 
+test('idea-2743: readUsageLogSignals counts team-mismatch/lane-autofix/team-label-fallback per team+lane and lists unresolved template drift; baseline 0', () => {
+  const home = tmp();
+  const t0 = Date.UTC(2026, 11, 14, 12);
+  const base = readUsageLogSignals(home, { sinceMs: null });
+  assert.deepEqual(base.spawnHygiene, []);
+  assert.deepEqual(base.templateDrift, []);
+  const m = (at, lane, text) => writeLog(home, 'teams/alpha/log.jsonl', L_ENTRY(t0 + at, 'plugin', lane, 'metric', text));
+  m(0, 'bug', 'team-mismatch: caller=beta derived=alpha lane=bug');
+  m(1000, 'bug', 'team-mismatch: caller=beta derived=alpha lane=bug');
+  m(2000, 'bug', 'lane-autofix: callerLane=(none) derivedLane=bug team=alpha cwd=/x');
+  m(3000, 'hub', 'team-label-fallback: team=alpha lane=hub');
+  m(-9 * 86400_000, 'bug', 'team-mismatch: caller=old derived=alpha lane=bug');
+  const s = readUsageLogSignals(home, { sinceMs: t0 - 86400_000 });
+  assert.deepEqual(s.spawnHygiene, [
+    { kind: 'team-mismatch', team: 'alpha', lane: 'bug', count: 2 },
+    { kind: 'lane-autofix', team: 'alpha', lane: 'bug', count: 1 },
+    { kind: 'team-label-fallback', team: 'alpha', lane: 'hub', count: 1 },
+  ]);
+  assert.deepEqual(s.friction, [], 'hygiene metrics are not friction/notes');
+  assert.deepEqual(s.notes, []);
+  // template drift: newest per team wins, resolved rules (seen file) drop out, sinceMs does not hide the state
+  const d = (at, team, rules) => writeLog(home, `teams/${team}/log.jsonl`, L_ENTRY(t0 + at, 'template-drift', 'hub', 'metric', `template-drift: ${team} differs from the new-Squad template, not auto-fixed: ${rules}`));
+  d(-5 * 86400_000, 'bare', 'no-hub-lane,no-paths');
+  d(-4 * 86400_000, 'half', 'no-hub-lane,no-paths');
+  d(-4 * 86400_000, 'clean', 'no-paths');
+  fs.writeFileSync(path.join(home, 'template-drift-seen.json'), JSON.stringify({ bare: 'no-hub-lane,no-paths', half: 'no-paths', clean: '' }));
+  const s2 = readUsageLogSignals(home, { sinceMs: t0 });
+  assert.deepEqual(s2.templateDrift.map((x) => [x.team, x.rules]), [['bare', ['no-hub-lane', 'no-paths']], ['half', ['no-paths']]]);
+  assert.equal(s2.spawnHygiene.length, 3);
+  // getUsage().routing carries both
+  clearUsageCache();
+  const r = getUsage({ home, git: noGit }).routing;
+  assert.ok(Array.isArray(r.spawnHygiene) && Array.isArray(r.templateDrift));
+});
+
 // ---- idea-2759 (B0): matchedCohorts golden fixture, the 12-16 implement|normal|mid table (Neon 87, Sonnet 82, Carbon 69)
 const COHORT_MODELS = [
   { model: 'gemini-4-neon', provider: 'gemini', n: 64, pass: 55, perUnit: 1.47468, web: 86 },
@@ -5083,4 +5137,136 @@ test('matchedCohorts r2 L2: a sub-micro-dollar unit is unpriced, so every export
   const r = matchedCohorts({ merged: [{ sha: 'T', unit: 'ut', mergedAtMs: T0, costUsd: 1e-7, firstReviewVerdict: 'PASS', implementerAgentId: 't', implementerProvider: 'claude', implementerModel: 'claude-sonnet-5-5' }], agentById: agents });
   assert.equal(r.cells.length, 0);
   assert.equal(r.excluded.byReason.unpriced, 1);
+});
+
+// ---- idea-2743 fix round (Tier A review rn-896b4a381683): M1 cached reader / null rows, M2 Squad scope, M3 life-cap readers, L1 kept emissions
+test('idea-2743 M1: readUsageLogSignals survives null/array/garbage rows and does not re-read an unchanged log', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.UTC(2026, 11, 14, 12);
+  const p = path.join(home, 'teams/alpha/log.jsonl');
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, ['null', '[]', '42', '"s"', '{bad', ''].join('\n'));
+  writeLog(home, 'teams/alpha/log.jsonl', L_ENTRY(t0, 'plugin', 'bug', 'metric', 'team-mismatch: caller=beta derived=alpha lane=bug'));
+  const s = readUsageLogSignals(home, { sinceMs: null });
+  assert.equal(s.spawnHygiene.length, 1);
+  assert.equal(s.spawnHygiene[0].count, 1);
+  const before = usageStats().readBytes;
+  for (let i = 0; i < 5; i++) readUsageLogSignals(home, { sinceMs: null });
+  assert.equal(usageStats().readBytes, before, 'unchanged logs come from the logLines cache: no bytes re-read');
+  // an append reads only the new tail, not the whole file
+  writeLog(home, 'teams/alpha/log.jsonl', L_ENTRY(t0 + 1, 'plugin', 'bug', 'metric', 'team-mismatch: caller=beta derived=alpha lane=bug'));
+  const size = fs.statSync(p).size;
+  assert.equal(readUsageLogSignals(home, { sinceMs: null }).spawnHygiene[0].count, 2);
+  assert.ok(usageStats().readBytes - before < size, 'append re-reads the tail only');
+});
+
+test('idea-2743 M2: two Squads sharing a lane id are scoped apart (hygiene, drift, life-cap)', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.now() - 3600_000;
+  const m = (team, at, text, lane = 'bug') => writeLog(home, `teams/${team}/log.jsonl`, L_ENTRY(t0 + at, 'plugin', lane, 'metric', text));
+  m('alpha', 0, 'lane-autofix: callerLane=(none) derivedLane=bug team=alpha cwd=/a');
+  m('beta', 1, 'lane-autofix: callerLane=(none) derivedLane=bug team=beta cwd=/b');
+  m('beta', 2, 'lane-autofix: callerLane=(none) derivedLane=bug team=beta cwd=/b');
+  m('beta', 3, 'template-drift: beta differs from the new-Squad template, not auto-fixed: no-paths');
+  // life-cap goes through the REAL writer: it mirrors one event to teams/beta/log.jsonl AND logs/beta--bug.jsonl
+  appendVsLogEntry({ teamId: 'beta', laneId: 'bug', agent: 'rn-b', type: 'metric', text: 'compact-life-cap lead agent=rn-b count=5 cap=150000 before=160000' }, { homeDir: home });
+  assert.ok(fs.existsSync(path.join(home, 'logs/beta--bug.jsonl')) && fs.existsSync(path.join(home, 'teams/beta/log.jsonl')));
+  const a = readUsageLogSignals(home, { sinceMs: null, squad: 'alpha' });
+  assert.deepEqual(a.spawnHygiene, [{ kind: 'lane-autofix', team: 'alpha', lane: 'bug', count: 1 }]);
+  assert.deepEqual(a.templateDrift, []);
+  const b = readUsageLogSignals(home, { sinceMs: null, squad: 'beta' });
+  assert.deepEqual(b.spawnHygiene, [{ kind: 'lane-autofix', team: 'beta', lane: 'bug', count: 2 }]);
+  assert.deepEqual(b.templateDrift.map((x) => x.team), ['beta']);
+  // life-cap: the file's team owns it even when the lane map says alpha (shared lane id); the mirrored copy counts once
+  fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [{ id: 'alpha', lanes: [{ id: 'bug' }] }, { id: 'beta', lanes: [{ id: 'bug' }] }] }));
+  clearUsageCache();
+  const ua = getUsage({ home, git: noGit, squad: 'alpha' });
+  const ub = getUsage({ home, git: noGit, squad: 'beta' });
+  assert.deepEqual(ua.compaction.lifeCapCount, {});
+  assert.deepEqual(ub.compaction.lifeCapCount, { lead: 1 });
+  assert.deepEqual(ua.routing.spawnHygiene.map((x) => x.team), ['alpha']);
+  assert.deepEqual(ub.routing.spawnHygiene.map((x) => x.team), ['beta']);
+});
+
+test('idea-2743 r3: same-ms lane-autofix rows of two Squads do not shadow each other in the hygiene dedupe', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.now() - 3600_000;
+  const pad = 'lane-autofix: callerLane=(none) derivedLane=bug-shared-prefix-padding-padding-xx';
+  writeLog(home, 'teams/platform-shared-alpha/log.jsonl', L_ENTRY(t0, 'plugin', 'bug', 'metric', `${pad} team=platform-shared-alpha`));
+  writeLog(home, 'teams/platform-shared-beta/log.jsonl', L_ENTRY(t0, 'plugin', 'bug', 'metric', `${pad} team=platform-shared-beta`));
+  for (const sq of ['platform-shared-alpha', 'platform-shared-beta']) {
+    const r = readUsageLogSignals(home, { sinceMs: null, squad: sq });
+    assert.deepEqual(r.spawnHygiene, [{ kind: 'lane-autofix', team: sq, lane: 'bug', count: 1 }]);
+  }
+  assert.equal(readUsageLogSignals(home, { sinceMs: null }).spawnHygiene.length, 2);
+});
+
+test('idea-2743 r3: an unreadable entry named like a log (a directory) is skipped, not thrown', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.now() - 3600_000;
+  fs.mkdirSync(path.join(home, 'logs/x.jsonl'), { recursive: true });
+  writeLog(home, 'logs/alpha--bug.jsonl', L_ENTRY(t0, 'plugin', 'bug', 'metric', 'team-mismatch: caller=beta derived=alpha lane=bug'));
+  const s = readUsageLogSignals(home, { sinceMs: null });
+  assert.equal(s.spawnHygiene.length, 1);
+  assert.doesNotThrow(() => getUsage({ home, git: noGit }));
+});
+
+test('idea-2743 M3: life-cap crossings are read by the Markdown export and the usage review context', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.now() - 3600_000;
+  writeLog(home, 'logs/usage--compaction.jsonl', L_ENTRY(t0, 'rn-b', 'usage', 'metric', 'compact-life-cap lead agent=rn-b count=5 cap=150000 before=160000'));
+  const u = getUsage({ home, git: noGit });
+  assert.deepEqual(u.compaction.lifeCapCount, { lead: 1 });
+  assert.match(usageToMarkdown(u), /life-cap crossings .*: 1 \(lead x1\)/);
+  assert.match(buildUsageReviewPrompt(u, { home, sinceMs: null }), /Compaction life-cap crossings \(fell to handoff\): 1 \(lead x1\)/);
+});
+
+test('idea-2743 L1: brief-fallback and worker-auto-archive emissions stay (the usage review reads them as lane=usage notes)', () => {
+  const home = tmp();
+  const t0 = Date.now() - 3600_000;
+  writeLog(home, 'logs/usage--x.jsonl', L_ENTRY(t0, 'server', 'usage', 'metric', 'brief-fallback lane=usage path=/x'));
+  writeLog(home, 'logs/usage--x.jsonl', L_ENTRY(t0 + 1, 'server', 'usage', 'metric', 'worker-auto-archive id=w-old unit=u'));
+  const s = readUsageLogSignals(home, { sinceMs: null });
+  assert.equal(s.notes.length, 2);
+  const src = fs.readFileSync(new URL('../server/brainstorm.mjs', import.meta.url), 'utf8') + fs.readFileSync(new URL('../server/hooks/agent-duties.ts', import.meta.url), 'utf8');
+  assert.match(src, /brief-fallback lane=/);
+  assert.match(src, /worker-auto-archive id=/);
+  assert.doesNotMatch(src, /log\(`profile-failover:/);
+  assert.doesNotMatch(src, /route-shadow: \$\{requestedProfileName\}/);
+});
+
+test("idea-2743 r4: Squad ids containing '--' own their own life-cap rows (real writer), legacy unstamped rows resolve by the row's lane", () => {
+  const home = tmp();
+  clearUsageCache();
+  appendVsLogEntry({ teamId: 'alpha--ops', laneId: 'bug', agent: 'rn-b', type: 'metric', text: 'compact-life-cap buddy agent=rn-b count=5 cap=150000 before=160000' }, { homeDir: home });
+  assert.ok(fs.existsSync(path.join(home, 'logs/alpha--ops--bug.jsonl')));
+  fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [{ id: 'alpha', lanes: [{ id: 'bug' }] }, { id: 'alpha--ops', lanes: [{ id: 'bug' }] }] }));
+  clearUsageCache();
+  assert.deepEqual(getUsage({ home, git: noGit, squad: 'alpha' }).compaction.lifeCapCount, {});
+  assert.deepEqual(getUsage({ home, git: noGit, squad: 'alpha--ops' }).compaction.lifeCapCount, { buddy: 1 });
+  // legacy row (no team stamp) in the lane mirror: owner peeled from the filename using the row's own lane
+  const legacy = tmp();
+  fs.mkdirSync(path.join(legacy, 'logs'), { recursive: true });
+  fs.writeFileSync(path.join(legacy, 'logs/alpha--ops--bug.jsonl'), JSON.stringify({ ts: new Date(Date.now() - 1000).toISOString(), agent: 'rn-b', lane: 'bug', type: 'metric', text: 'compact-life-cap buddy agent=rn-b count=5 cap=150000 before=1' }) + '\n');
+  fs.writeFileSync(path.join(legacy, 'teams.json'), JSON.stringify({ teams: [{ id: 'alpha', lanes: [{ id: 'bug' }] }, { id: 'alpha--ops', lanes: [{ id: 'bug' }] }] }));
+  clearUsageCache();
+  assert.deepEqual(getUsage({ home: legacy, git: noGit, squad: 'alpha' }).compaction.lifeCapCount, {});
+  assert.deepEqual(getUsage({ home: legacy, git: noGit, squad: 'alpha--ops' }).compaction.lifeCapCount, { buddy: 1 });
+});
+
+test('idea-2743 r4: hygiene dedupe collapses only true mirror copies, not distinct same-ms rows of one Squad', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.now() - 3600_000;
+  const row = (cwd) => L_ENTRY(t0, 'plugin', 'bug', 'metric', `lane-autofix: callerLane=(none) derivedLane=bug team=alpha cwd=${cwd}`);
+  writeLog(home, 'teams/alpha/log.jsonl', row('/repo/one'));
+  writeLog(home, 'teams/alpha/log.jsonl', row('/repo/two'));
+  writeLog(home, 'logs/alpha--bug.jsonl', row('/repo/one')); // mirrored copy of the first row
+  const s = readUsageLogSignals(home, { sinceMs: null, squad: 'alpha' });
+  assert.deepEqual(s.spawnHygiene, [{ kind: 'lane-autofix', team: 'alpha', lane: 'bug', count: 2 }]);
 });

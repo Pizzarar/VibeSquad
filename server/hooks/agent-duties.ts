@@ -140,7 +140,7 @@ import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, reviewTurnText, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, reviewTurnText, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -1145,8 +1145,7 @@ function isNoWorkReport(text: string): boolean {
  *   capped at 200 chars), or `NO-VERDICT: <snippet>` when no verdict line exists (never `PASS`).
  * - Non-reviewers: returns null for empty/whitespace or still-running/no-final-report messages;
  *   otherwise skips pure markdown heading lines and returns a clean 1-line summary (<= 200 chars),
- *   preserving leading `PASS:` / `FAIL:` / `NO-VERDICT:` or prefixing `FAIL:` only when starting with `FAIL`/`BLOCKED`
- *   or carrying an explicit non-zero failure count (`1 failed`, `3 failing`, `fail 2`).
+ *   preferring verdict lines over prose. Infer failure from test counts only for reports without a verdict.
  */
 export function formatInlineDigest(last: string, worker?: InlineDigestWorker | null): string | null {
   const raw = String(last ?? "").trim();
@@ -1193,16 +1192,22 @@ export function formatInlineDigest(last: string, worker?: InlineDigestWorker | n
 
   if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(first) && bodyLines.length === 1) return null;
 
-  // Prefer an explicit leading verdict if present.
-  if (INLINE_LEADING_VERDICT_RE.test(first)) return capDigestLine(first);
   const explicitFailLine = bodyLines.find((l) => INLINE_EXPLICIT_FAIL_LINE_RE.test(l));
   if (explicitFailLine) return capDigestLine(explicitFailLine);
-  const explicitFail = INLINE_STARTS_FAIL_OR_BLOCKED_RE.test(first) || hasExplicitFailureCount(raw);
-  if (!explicitFail) {
+  // Resolve the whole set of verdict lines before falling back to test output.
+  // A report may include "fail 2" from the run before the fix (idea-2812).
+  const startsFail = INLINE_STARTS_FAIL_OR_BLOCKED_RE.test(first);
+  const leadingVerdict = INLINE_LEADING_VERDICT_RE.exec(first)?.[1];
+  if (!startsFail && leadingVerdict !== "NO-VERDICT" && VERDICT_LINE_RE.test(raw)) {
+    return capDigestLine(extractVerdictLine(raw) ?? `NO-VERDICT: ${first}`);
+  }
+  if (leadingVerdict) return capDigestLine(first);
+  if (!startsFail) {
     const explicitPassLine = bodyLines.find((l) => INLINE_EXPLICIT_PASS_LINE_RE.test(l));
     if (explicitPassLine) return capDigestLine(explicitPassLine);
   }
 
+  const explicitFail = startsFail || hasExplicitFailureCount(raw);
   const cleanedFirst = explicitFail
     ? first.replace(/^[*_\s]*fail[*_\s]*[:—\-]\s*/i, "")
     : first.replace(/^[*_\s]*pass[*_\s]*[:—\-]\s*/i, "");
@@ -1542,8 +1547,8 @@ export function laneArtifactBlock(root: string, lane: string): string {
 /**
  * The `vs lesson add` digest as a spawn-prompt block, or "" when nothing is logged. Lessons only —
  * the STANDING_RULES are too big to inject (one lesson + rules already ~2.6k chars) and are not
- * repeated here. Capped by count (the lane's own lessons first, then global, most recent first) and
- * by a hard char cap; an empty store yields no section at all.
+ * repeated here. Lane-tagged lessons only (no global fallback), capped by count (most recent first) and
+ * by a hard char cap; a lane with no tagged lessons yields no section at all.
  */
 export function lessonsDigestBlock(
   opts: { storePath?: string; rootDir?: string; limit?: number; maxChars?: number; lane?: string; role?: string } = {},
@@ -1558,12 +1563,17 @@ export function lessonsDigestBlock(
       : MAX_LESSONS_DIGEST_CHARS;
   const lane = String(opts.lane ?? "").trim().toLowerCase();
 
-  const all = readLessons({ storePath: opts.storePath, rootDir: opts.rootDir });
+  // Lane filter happens inside the reader, before its limit, so a lane lesson is never crowded out
+  // by newer lessons from other lanes.
+  if (!lane) return "";
+  const all = readLessons({ category: lane, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir });
   if (!all.length) return "";
 
-  // Lane-scoped: the lane's own lessons first (category === lane), then global (non-lane) lessons.
-  const isLaneLesson = (l: { category?: string }) => String(l.category ?? "").trim().toLowerCase() === lane;
-  const ordered = [...all.filter(isLaneLesson), ...all.filter((l) => !isLaneLesson(l))];
+  // Lane-only (idea-2769): lessons tagged with this lane (category === lane). No global fallback:
+  // no lane, or no tagged lessons, means no block at all.
+  if (!lane) return "";
+  const ordered = all.filter((l) => String(l.category ?? "").trim().toLowerCase() === lane);
+  if (!ordered.length) return "";
 
   const header = "## Recent lessons";
   const truncNote = "[... lessons digest truncated]";
@@ -3369,7 +3379,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 changed = true;
               }
               reqLabels.profile = fo.profile.name;
-              log(`profile-failover: ${fo.fromProfile}->${fo.toProfile} reason=${fo.reason}`);
             } else if (fo.profile) {
               matchedProfile = fo.profile;
             }
@@ -3770,7 +3779,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   { provider: String(next.provider ?? provider), model: next.model, effort: next.thinkingOptionId },
                   { skipModel: keepModel, skipEffort: keepEffort },
                 );
-                if (shadow) log(`route-shadow: ${requestedProfileName} landed ${shadow} (resolveRoute replay disagrees; today's walk kept)`);
               }
             }
           }
@@ -4026,17 +4034,29 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         st.mark("lane-artifacts");
         // Lessons digest (server/lessons.mjs): `vs lesson add` entries reach every spawn, lane-scoped
-        // and capped. A read failure must never break the spawn: log it and append nothing.
-        const lessonsMarker = "<!-- vibesquad:lessons:begin -->";
-        if (!String(next.systemPrompt ?? rawSysPrompt ?? "").includes(lessonsMarker)) {
+        // and capped. A read failure must never break the spawn: log it, append nothing, still strip stale blocks.
+        // Any digest already in the incoming prompt (e.g. a legacy global one) is replaced by the
+        // block recomputed for the resolved lane, or removed when that lane has no tagged lessons.
+        {
+          const sysBefore = String(next.systemPrompt ?? rawSysPrompt ?? "");
+          const stripped = sysBefore.replace(/\n*<!-- vibesquad:lessons:begin -->[\s\S]*?<!-- vibesquad:lessons:end -->\n*/g, "\n\n").trim();
+          let lessonsBlock = "";
+          let readOk = true;
           try {
-            const lessonsBlock = lessonsDigestBlock({ lane: artifactLane, role });
-            if (lessonsBlock) {
-              next.systemPrompt = [String(next.systemPrompt ?? rawSysPrompt ?? "").trim(), lessonsBlock].filter(Boolean).join("\n\n");
-              changed = true;
-            }
+            // A registered alias (`bug`) resolves to its lane id (`bug-chaser`) so lane lessons match.
+            const lessonLane = (artifactLane && findLaneInRegistry(artifactLane, currentTeams(), spawnTeamId)?.lane?.id) || artifactLane;
+            lessonsBlock = lessonsDigestBlock({ lane: lessonLane, role });
           } catch (err) {
             log(`lessons digest skipped: ${err}`);
+            readOk = false; // a failed read appends nothing, but a stale inherited block is still stripped
+          }
+          if (!readOk) lessonsBlock = "";
+          if (lessonsBlock || stripped !== sysBefore.trim()) {
+            const after = [stripped, lessonsBlock].filter(Boolean).join("\n\n");
+            if (after !== sysBefore) {
+              next.systemPrompt = after;
+              changed = true;
+            }
           }
         }
 

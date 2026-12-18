@@ -221,7 +221,7 @@ function recentPlanHandoff(laneLogPath, entry) {
   return null;
 }
 
-// idea-883: `verdict` ({ reviewer, profile, line }) is the server-attested reviewer verdict from digestLogRecord (vibesquad-api);
+// idea-883: `verdict` is the server-attested reviewer verdict from digestLogRecord (vibesquad-api);
 // only a `done` entry keeps it, and no endpoint passes a request body's value here.
 // G2: `closes` (decision ids) is likewise only what /vs-log's resolveLogClose (server/decisions.mjs) allowed for the verified
 // caller; only a `decision` entry keeps it.
@@ -239,6 +239,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
     ts: new Date().toISOString(),
     agent: String(agent || "you"),
     lane: safeLane,
+    team: safeTeam, // idea-2743: owning Squad on the row; logs/<team>--<lane>.jsonl is ambiguous when a team id contains `--`
     type: logType,
     text: pf.text,
     refs: Array.isArray(refs) ? refs.map(String) : [],
@@ -248,7 +249,14 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
     ...(actionAudit ? { actionAudit } : {}), // Internal owner-action runner only.
     ...(actionRefusal ? { actionRefusal } : {}),
     ...(logType === "done" && verdict?.reviewer && verdict?.line
-      ? { verdict: { reviewer: String(verdict.reviewer), profile: verdict.profile ? String(verdict.profile) : null, line: String(verdict.line) } }
+      ? { verdict: {
+          reviewer: String(verdict.reviewer),
+          profile: verdict.profile ? String(verdict.profile) : null,
+          line: String(verdict.line),
+          branch: verdict.branch ?? null,
+          writer_family: verdict.writer_family ?? null,
+          findings: verdict.findings ?? [],
+        } }
       : {}),
     ...(logType === "decision" && Array.isArray(closes) && closes.length ? { closes: closes.map(String) } : {}),
   };

@@ -549,7 +549,7 @@ export async function verbatimDigestText(caller, type, text, backend) {
 }
 
 /**
- * idea-883: verbatimDigestText's text plus the server-attested `verdict` ({ reviewer, profile, line }) a digest's `done` entry
+ * idea-883: verbatimDigestText's text plus the server-attested `verdict` with review evidence a digest's `done` entry
  * stores when the digested worker is a reviewer with a verdict line (attestedVerdict). The merge/push verdict gate trusts only
  * that field; it is set here, never read from a request body, so a non-reviewer's report(done) cannot produce one.
  */

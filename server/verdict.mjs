@@ -4,6 +4,8 @@
 // line from the reviewer can authorize a PASS (see reviewVerdict below).
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
+import { canonicalFamily } from "./provider-registry.mjs";
+import { FINDING_CATEGORIES } from "./review-rule.mjs";
 import { coalesceReplies } from "./reply-coalesce.mjs";
 const BOLD = "(?:\\*\\*|__)?";
 /** The bold-tolerant verdict prefix, shared with agent-duties / watch-sets: `VERDICT:`, `**VERDICT:**`, `VERDICT: **…**` (matches empty). */
@@ -194,13 +196,12 @@ function scanVerdicts(text) {
   return { entries, malformedFail };
 }
 
-// Some code reviewers supply both the requested C/H/M/L verdict and a plain
-// H/M/L copy for older consumers. Only a zero critical count can be dropped
-// losslessly. Compare the remaining counts and target byte-for-byte (idea-2727).
+// Reviewers may prefix either C/H/M/L or its H/M/L copy with VERDICT:.
+// Drop only a zero critical count. Compare remaining counts and target byte-for-byte.
 function passKey(entry) {
   const line = entry.line.trim();
   if (entry.verdict.hash.startsWith("plan:")) return line;
-  return line.replace(/^VERDICT: PASS 0\/(?=\d+\/\d+\/\d+ )/, "PASS ");
+  return line.replace(/^(?:VERDICT: )?PASS (?:0\/)?(?=\d+\/\d+\/\d+ )/, "PASS ");
 }
 
 function effectiveVerdict(text) {
@@ -379,8 +380,41 @@ export function stripUnverifiedPrefix(text) {
   return String(text ?? "").replace(UNVERIFIED_PREFIX_RE, "$1");
 }
 
+// Parse metadata only after choosing the verdict. Its counts bound the findings,
+// even when the turn contains both verdict formats or quotes more findings.
+function reviewFindings(text, { high, medium, severity }) {
+  const remaining = { H: high ?? Number(severity === "H"), M: medium ?? Number(severity === "M") };
+  const findings = [];
+  if (!remaining.H && !remaining.M) return findings;
+  for (const line of String(text).split(/\r?\n/)) {
+    const match = /^\s*(?:[-*] +)?(?:\*\*)?([HM])\d*(?:\*\*)?(?=[: \t]|$):?[ \t]*(?:\[([a-z-]+)\])?/.exec(line);
+    if (!match) continue;
+    const [, level, tag] = match;
+    if (!remaining[level]) continue;
+    remaining[level]--;
+    findings.push({ severity: level, category: FINDING_CATEGORIES.includes(tag) ? tag : "other" });
+    if (!remaining.H && !remaining.M) break;
+  }
+  // Legacy reports may give counts only. Group missing rows instead of
+  // allocating an array from an untrusted (potentially huge) verdict count.
+  for (const [level, count] of Object.entries(remaining)) {
+    if (count) findings.push({ severity: level, category: "other", ...(count > 1 && { count }) });
+  }
+  return findings;
+}
+
+// The review stamp covers all writers in the range. Older reviews may only
+// have spawn_worker's explicit writer stamp. Never infer a writer from the reviewer.
+function reviewEvidence(labels) {
+  const name = value => typeof value === "string" ? value.trim() || null : null;
+  const branch = name(labels?.["vs.review-branch"]) ?? name(labels?.branch);
+  const writers = name(labels?.["vs.review-writers"] ?? labels?.["vs.writer-family"]);
+  const families = writers?.split("+").map(canonicalFamily);
+  return { branch, writer_family: families?.every(Boolean) ? families.join("+") : null };
+}
+
 /**
- * idea-883: the attested verdict a digest's `done` entry records: { reviewer, profile, line } when the digested worker is a
+ * idea-883: the attested verdict a digest's `done` entry records when the digested worker is a
  * reviewer (isReviewerAgent, the same rule as `vs verdict`) and its own final carries a verdict line, else null. Server-only:
  * verbatimDigestText stores it as the entry's `verdict` field; the log endpoints never read a `verdict` from the request.
  */
@@ -394,7 +428,11 @@ export function attestedVerdict({ worker, workerText }) {
     if (!review || !matchesStamp(worker, review)) return null;
   }
   const profile = String(worker?.labels?.profile ?? worker?.profile ?? "").trim() || null;
-  return { reviewer: String(worker?.id ?? ""), profile, line: match.line };
+  return {
+    reviewer: String(worker?.id ?? ""), profile, line: match.line,
+    ...reviewEvidence(worker?.labels),
+    findings: reviewFindings(workerText, match.verdict),
+  };
 }
 
 /**

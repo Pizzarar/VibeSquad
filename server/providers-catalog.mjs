@@ -816,6 +816,9 @@ function foldIdentity(st, m) {
     if (rr && rr !== "-") st.routeRole = rr.toLowerCase();
     const rt = /(?:^|\s)tier=([A-Za-z0-9_-]+)/.exec(rawRoute)?.[1];
     if (rt && rt !== "-") st.routeTier = rt.toLowerCase();
+    // idea-2743: `shadow=<diff>` = a legacy-name spawn whose walk landed differently from resolveRoute's replay.
+    const sh = /(?:^|\s)shadow=(\S+)/.exec(rawRoute)?.[1];
+    if (sh) st.routeShadow = sh;
   }
   // usa-66: arm pick labels (exp6-arm.mjs vs.arm / vs.arm-reason) carried onto merged unit rows.
   const rawArm = typeof m.labels?.[ARM_LABEL] === "string" ? m.labels[ARM_LABEL].trim() : "";
@@ -944,6 +947,9 @@ const LOG_HEAD_BYTES = 64;
 /** Parsed lines of one append-only vs log, cached by (size, mtime) and extended from the last offset; a shrunk or replaced file
  * (first bytes differ) is re-read whole. Unparsable lines and non-objects are dropped, as every reader did before. */
 function logLines(file, maxBytes = Infinity) {
+  try { return logLinesUnsafe(file, maxBytes); } catch { logLineFiles.delete(file); return []; } // an unreadable entry (a directory named x.jsonl, EACCES) is skipped, as before the cache
+}
+function logLinesUnsafe(file, maxBytes) {
   let st;
   try { st = statSync(file); } catch { logLineFiles.delete(file); return []; }
   let c = logLineFiles.get(file);
@@ -1792,6 +1798,7 @@ function agentV2(st, agentId, archived = false) {
     routeWhy: st.routeWhy ?? "",
     routeRole: st.routeRole ?? "",
     routeTier: st.routeTier ?? "",
+    routeShadow: st.routeShadow ?? "",
     wfLabel: st.wfLabel ?? null,
     respawnOf: !!st.respawnOf,
     jobKind: classifyJobKind(st),
@@ -1892,11 +1899,11 @@ function buildReadyTime(agents) {
  * (compactEvents, see readCompactStepEvents) and successor/predecessor turn costs (firstTurnCostUsd / wrapUpCostUsd on agentV2).
  * Shape (existing fields unchanged):
  * getUsage().compaction = { runs, totalCostUsd, avgCostUsd, totalTokens, avgTokens, tokensSaved, handoffRuns, restartOverheadCostUsd, avgHandoffCostUsd,
- *   attempts, okCount, failedCount, timeoutCount, stillOverCount, okRate, medianBeforeTokens, medianAfterTokens, medianDropPct,
+ *   attempts, okCount, failedCount, timeoutCount, stillOverCount, okRate, lifeCapCount ({ [kind]: n } of `compact-life-cap` lines, not attempts), medianBeforeTokens, medianAfterTokens, medianDropPct,
  *   meanOkCostUsd, failedCostUsd, meanSuccessorFirstTurnCostUsd, predecessorWrapUpTurns, predecessorWrapUpCostUsd,
  *   meanPredecessorWrapUpCostUsd, meanHandoffOverheadCostUsd }
  */
-function buildCompaction(agents, floor, compactEvents = []) {
+function buildCompaction(agents, floor, compactEvents = [], lifeCapEvents = []) {
   let runs = 0, cost = 0, tokens = 0, saved = 0, handoffRuns = 0, handoffCost = 0;
   for (const a of agents) {
     runs += a.compactions; cost += a.compactCostUsd; tokens += a.compactInputTokens + a.compactOutputTokens; saved += a.compactSavedTokens;
@@ -1939,10 +1946,14 @@ function buildCompaction(agents, floor, compactEvents = []) {
   const meanPredecessorWrapUpCostUsd = wrapUpTurns ? round2(wrapUpCost / wrapUpTurns) : null;
   const meanHandoffOverheadCostUsd = meanSuccessorFirstTurnCostUsd !== null ? round2(meanSuccessorFirstTurnCostUsd + (meanPredecessorWrapUpCostUsd ?? 0)) : null;
 
+  // idea-2743: `compact-life-cap` lines (crossings past the life cap that fell to handoff). Kept out of attempts/okRate on purpose.
+  const lifeCapCount = {};
+  for (const e of lifeCapEvents) lifeCapCount[e.kind || "unknown"] = (lifeCapCount[e.kind || "unknown"] ?? 0) + 1;
+
   return {
     runs, totalCostUsd: cost, avgCostUsd, totalTokens: tokens, avgTokens: runs ? Math.round(tokens / runs) : null,
     tokensSaved: saved, handoffRuns, restartOverheadCostUsd: floor?.restartOverheadCostUsd ?? 0, avgHandoffCostUsd: handoffRuns ? handoffCost / handoffRuns : null,
-    attempts, okCount, failedCount, timeoutCount, stillOverCount, okRate,
+    attempts, okCount, failedCount, timeoutCount, stillOverCount, okRate, lifeCapCount,
     medianBeforeTokens, medianAfterTokens, medianDropPct, meanOkCostUsd, failedCostUsd: round2(failedCost),
     meanSuccessorFirstTurnCostUsd, predecessorWrapUpTurns: wrapUpTurns, predecessorWrapUpCostUsd: round2(wrapUpCost), meanPredecessorWrapUpCostUsd, meanHandoffOverheadCostUsd,
   };
@@ -2284,6 +2295,47 @@ function readCompactStepEvents(home, { squad, laneTeams } = {}) {
   return out;
 }
 
+/**
+ * idea-2743: `compact-life-cap <kind> agent=<id> count=.. cap=.. before=..` metric lines (server/compact-crossing.mjs lifeCapMetric),
+ * deduped on agent+ts like readCompactStepEvents. A separate reader: these are not compact-step attempts. -> [{ kind, agent }]
+ */
+/** Owning Squad of a vs-log record: its own team/squad field, else the teams/<t>/log.jsonl it was read from, else the lane map (last: two Squads can share a lane id). */
+function logOwner(e, file, laneTeams) {
+  if (typeof e.team === "string" && e.team) return e.team;
+  if (typeof e.squad === "string" && e.squad) return e.squad;
+  if (basename(file) === "log.jsonl" && basename(dirname(dirname(file))) === "teams") return basename(dirname(file));
+  // Legacy rows without a team stamp: logs/<team>--<lane>.jsonl is the writer's mirror of the team log. A team id may contain `--`,
+  // so never split the name; peel the row's own lane off the end. No match -> unknown owner (skipped, never double counted).
+  if (basename(dirname(file)) === "logs" && typeof e.lane === "string" && e.lane) {
+    const suffix = `--${e.lane}.jsonl`;
+    const base = basename(file);
+    if (base.endsWith(suffix) && base.length > suffix.length) return base.slice(0, -suffix.length);
+    return null;
+  }
+  return laneTeams?.get(e.lane) ?? null;
+}
+
+function readCompactLifeCapEvents(home, { squad, laneTeams } = {}) {
+  const dir = home || vibesquadHome();
+  if (isForbiddenRealHome(dir)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const file of vsLogFiles(dir)) {
+    for (const e of logLines(file)) {
+      if (e.type !== "metric" || e.t === null) continue;
+      const text = typeof e.text === "string" ? e.text : "";
+      if (!text.startsWith("compact-life-cap ")) continue;
+      if (squad && logOwner(e, file, laneTeams) !== squad) continue;
+      const agent = /agent=(\S+)/.exec(text)?.[1] ?? "";
+      const key = `${agent}\u0000${e.t}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ kind: /^compact-life-cap\s+(\S+)/.exec(text)?.[1] ?? "", agent });
+    }
+  }
+  return out;
+}
+
 // Recent vs-log signals for the periodic usage review (usa-9): @usa/usage-lane notes, friction (blockers, FAIL
 // completions, restart-feedback, cap/queue/failover decisions) and compact mcp-alias metric counts. Harvested from
 // <home>/logs/*.jsonl and <home>/teams/*/log.jsonl, deduped like readHandoffs (the same entry lands in both). Entries
@@ -2293,41 +2345,43 @@ const NOTE_TYPES = new Set(["metric", "decision", "blocker", "handoff"]);
 const FRICTION_DECISION_RE = /\b(?:cap|queue|jam|failover|re-dispatch|archiv|timeout|stuck|retry)\b/i;
 // plugin-agent metric noise (hook-timing / prompt-injection) never counts as a @usa/usage note.
 const PLUGIN_METRIC_NOISE_RE = /^(?:plugin:|hook-timing\b|prompt-injection\b)/i;
-export function readUsageLogSignals(home, { sinceMs } = {}) {
+export function readUsageLogSignals(home, { sinceMs, squad } = {}) {
   const dir = home || vibesquadHome();
-  if (isForbiddenRealHome(dir)) return { notes: [], friction: [], mcpAlias: [] };
-  const files = [];
-  try {
-    const logs = join(dir, "logs");
-    if (existsSync(logs)) for (const n of readdirSync(logs)) if (n.endsWith(".jsonl")) files.push(join(logs, n));
-  } catch { /* none */ }
-  try {
-    const teams = join(dir, "teams");
-    if (existsSync(teams)) for (const t of readdirSync(teams)) {
-      const p = join(teams, t, "log.jsonl");
-      if (existsSync(p)) files.push(p);
-    }
-  } catch { /* none */ }
+  if (isForbiddenRealHome(dir)) return { notes: [], friction: [], mcpAlias: [], spawnHygiene: [], templateDrift: [] };
+  const files = vsLogFiles(dir); // cached, sliced reader (logLines): no sync re-read/re-parse per call
   const seen = new Set();
   const hits = []; // { lane, ts, type, text, agent, note, friction } before the 25-line cap
   const mcpCounts = new Map(); // "tool|lane" -> count
+  const hygieneCounts = new Map(); // idea-2743: "kind|team|lane" -> count (team-mismatch / lane-autofix / team-label-fallback)
+  const driftLatest = new Map(); // idea-2743: team -> { ts, rules } newest `template-drift:` line (a state, so sinceMs does not apply)
   for (const file of files) {
-    let text = "";
-    try { text = readFileSync(file, "utf8"); } catch { continue; }
-    for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
-      let e;
-      try { e = JSON.parse(line); } catch { continue; }
-      const t = tsMs(e.ts);
-      if (t === null) continue;
-      if (sinceMs !== null && sinceMs !== undefined && t <= sinceMs) continue;
+    for (const e of logLines(file)) {
+      const t = e.t;
+      if (t === null || t === undefined) continue;
       const lane = typeof e.lane === "string" && e.lane ? e.lane : "";
       const textStr = typeof e.text === "string" ? e.text : "";
       const agent = typeof e.agent === "string" ? e.agent : "";
-      const key = `${lane}\u0000${t}\u0000${textStr.slice(0, 60)}`;
+      const type = e.type;
+      if (type === "metric" && textStr.startsWith("template-drift:")) {
+        const m = /^template-drift:\s*(\S+)\s.*?:\s*([\w,-]+)\s*$/.exec(textStr);
+        if (m && (!squad || m[1] === squad) && t >= (driftLatest.get(m[1])?.ts ?? 0)) driftLatest.set(m[1], { ts: t, rules: m[2].split(",").filter(Boolean) });
+        continue;
+      }
+      if (sinceMs !== null && sinceMs !== undefined && t <= sinceMs) continue;
+      const hm = type === "metric" ? /^(team-mismatch|lane-autofix|team-label-fallback):/.exec(textStr) : null;
+      const hteam = hm ? (hm[1] === "team-mismatch" ? /\bderived=(\S+)/ : /\bteam=(\S+)/).exec(textStr)?.[1] ?? "?" : "";
+      if (hm && squad && hteam !== squad) continue; // Squad scope first, so another Squad's same-ms row cannot shadow this one
+      const key = hm ? `${lane}\u0000${t}\u0000${hteam}\u0000${textStr}` : `${lane}\u0000${t}\u0000${hteam}\u0000${textStr.slice(0, 60)}`; // hygiene rows: full text, so distinct same-ms rows both count
       if (seen.has(key)) continue;
       seen.add(key);
-      const type = e.type;
+      if (type === "metric") {
+        if (hm) {
+          const team = hteam;
+          const k = `${hm[1]}|${team}|${lane || "-"}`;
+          hygieneCounts.set(k, (hygieneCounts.get(k) ?? 0) + 1);
+          continue; // spawn-hygiene counters, never listed as note/friction lines
+        }
+      }
       if (type === "metric" && textStr.startsWith("mcp-alias:")) {
         const m = /mcp-alias:\s*tool=(\S+)(?:\s+\S+)*\s+lane=(\S+)/.exec(textStr);
         const tool = m?.[1] ?? "?";
@@ -2352,7 +2406,18 @@ export function readUsageLogSignals(home, { sinceMs } = {}) {
     const [tool, lane] = k.split("|");
     return { tool, lane, count };
   }).sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool) || a.lane.localeCompare(b.lane));
-  return { notes: capped.filter((h) => h.note).map(strip), friction: capped.filter((h) => h.friction).map(strip), mcpAlias };
+  const spawnHygiene = [...hygieneCounts.entries()].map(([k, count]) => {
+    const [kind, team, hlane] = k.split("|");
+    return { kind, team, lane: hlane === "-" ? "" : hlane, count };
+  }).sort((a, b) => b.count - a.count || a.kind.localeCompare(b.kind) || a.team.localeCompare(b.team) || a.lane.localeCompare(b.lane));
+  // Only the rules that stay unresolved: `template-drift-seen.json` holds each Squad's current rule list (the writer logs nothing when drift clears).
+  let seenDrift = null;
+  try { seenDrift = JSON.parse(readFileSync(join(dir, "template-drift-seen.json"), "utf8").replace(/^\uFEFF/, "")); } catch { /* no seen file: trust the log */ }
+  const templateDrift = [...driftLatest.entries()].map(([team, v]) => {
+    const live = seenDrift && typeof seenDrift === "object" ? String(seenDrift[team] ?? "").split(",").filter(Boolean) : null;
+    return { team, rules: v.rules.filter((r) => (r === "no-hub-lane" || r === "no-paths") && (!live || live.includes(r))), ts: v.ts };
+  }).filter((d) => d.rules.length).sort((a, b) => a.team.localeCompare(b.team));
+  return { notes: capped.filter((h) => h.note).map(strip), friction: capped.filter((h) => h.friction).map(strip), mcpAlias, spawnHygiene, templateDrift };
 }
 
 /** Plan cycles: for each handoff ts, ms to the last merge before the next handoff (handoffs without a merge are skipped). */
@@ -3780,6 +3845,10 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     out.push("Recent friction signals:");
     for (const f of signals.friction) out.push(`- [${f.type}]${f.lane ? ` (${f.lane})` : ""} ${clip(f.text)}`);
   }
+  if (signals.spawnHygiene.length) out.push(`Spawn hygiene (team/lane fixes): ${signals.spawnHygiene.slice(0, 12).map((h) => `${h.kind} ${h.team}${h.lane ? `/${h.lane}` : ""} x${h.count}`).join(", ")}.`);
+  if (signals.templateDrift.length) out.push(`Template drift (unresolved): ${signals.templateDrift.map((d) => `${d.team}: ${d.rules.join(",")}`).join("; ")}.`);
+  const lifeCapTotal = Object.values(u.compaction?.lifeCapCount ?? {}).reduce((x, y) => x + y, 0);
+  if (lifeCapTotal) out.push(`Compaction life-cap crossings (fell to handoff): ${lifeCapTotal} (${Object.entries(u.compaction.lifeCapCount).map(([k, n]) => `${k} x${n}`).join(", ")}).`);
   if (signals.mcpAlias.length) out.push(`mcp-alias tool hits: ${signals.mcpAlias.map((m) => `${m.tool}@${m.lane || "-"} x${m.count}`).join(", ")}.`);
   const recentErrors = u.recentErrors ?? [];
   if (recentErrors.length) {
@@ -4571,11 +4640,13 @@ const ROUTING_ALLCAPPED_LIMIT = 500; // every all-capped row in 7d is kept (rare
  * usa-81: getUsage().routing health. Built from the already-folded agents + merged units (squad filter applies upstream).
  *   roleProvider7d: [{ role, provider, runs, costUsd, turns }] runs created in the last 7 days, role = vs.route role= (else the run role).
  *   failoverTotals: { total7d, byWhy: {failover, soft, all-capped}, byMove: [{ from, to, why, n }] } over every 7d spawn (not the list slice).
+ *   shadowMismatch: { count7d, recent: [{ at, agentId, profile, shadow }] } legacy-name spawns with `shadow=` on vs.route (walk != resolveRoute replay), newest 5, 7d.
  *   reviewMatrix7d: reviewMatrix over units merged in the last 7 days.
  *   failovers: 7d spawns with why=failover|soft|all-capped, newest 200 plain failovers, newest 200 soft, and every all-capped row (cap 500): { at, agentId, lane, role, why, from, to, tier } (from null when unknown;
  *     all-capped ran on `to` though capped, from = to).
  *   reviewMatrix: { [writerFamily]: { [reviewerFamily]: units } } over reviewed merged units (each unit counted once; since/until windowed).
  */
+const ROUTING_SHADOW_RECENT = 5;
 function buildRoutingHealth({ agents, merged, now, since, until }) {
   const ids = new Set(poolIds([], "runners"));
   const idOf = (raw) => providerRowId(raw, ids) ?? (String(raw ?? "").trim().toLowerCase().split("/")[0] || "unknown");
@@ -4597,6 +4668,14 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
       fo.push({ at: a.createdAt, agentId: a.agentId, lane: a.lane ?? null, role: a.routeRole || a.role || "unknown", why: a.routeWhy, from, to, tier: a.routeTier || null });
     }
   }
+  // idea-2743: legacy-name spawns whose walk disagreed with resolveRoute's replay (`shadow=` on vs.route), same 7d window.
+  const shadowRows = agents
+    .filter((a) => a.routeShadow && a.createdAt !== null && a.createdAt !== undefined && a.createdAt >= weekAgo && a.createdAt <= now)
+    .sort((x, y) => y.createdAt - x.createdAt);
+  const shadowMismatch = {
+    count7d: shadowRows.length,
+    recent: shadowRows.slice(0, ROUTING_SHADOW_RECENT).map((a) => ({ at: new Date(a.createdAt).toISOString(), agentId: a.agentId, profile: a.profile, shadow: a.routeShadow })),
+  };
   const roleProvider7d = [...rp.values()].map((g) => ({ ...g, costUsd: round4(g.costUsd) })).sort((x, y) => x.role.localeCompare(y.role) || y.runs - x.runs || x.provider.localeCompare(y.provider));
   // usa-84 r1 M1: totals cover the whole 7d window; the list keeps the newest 200 plain failovers, the newest 200 soft, and every
   // all-capped row (cap 500), each bucket bounded, 7d only.
@@ -4639,7 +4718,13 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
   });
   // usa-84 r1 m2: the same matrix over units merged in the last 7 days (the window the grid uses), ignoring since/until.
   const reviewMatrix7d = matrixOf((u) => { const t = Date.parse(u.mergedAt); return Number.isFinite(t) && t >= weekAgo && t <= now; });
-  return { roleProvider7d, failovers, failoverTotals, reviewMatrix, reviewMatrix7d };
+  return { roleProvider7d, failovers, failoverTotals, reviewMatrix, reviewMatrix7d, shadowMismatch };
+}
+
+/** idea-2743: 7d spawn-hygiene counts + unresolved template drift for getUsage().routing (same 7d window as the rest of routing health). */
+function spawnHygieneOf(home, nowMs, squad) {
+  const { spawnHygiene, templateDrift } = readUsageLogSignals(home, { sinceMs: nowMs - 7 * 86400_000, squad });
+  return { spawnHygiene, templateDrift };
 }
 
 function providerUsageTotals() {
@@ -5382,6 +5467,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const burstCohorts = buildBurstCohorts(merged);
   const floor = buildFloor(merged, agents, totalsFinal);
   const compactEvents = readCompactStepEvents(home, { squad, laneTeams });
+  const lifeCapEvents = readCompactLifeCapEvents(home, { squad, laneTeams });
   yield;
 
   // ---- usa-24: Squad filter + autonomy scorecard (bySquad always compares every Squad, unfiltered)
@@ -5452,7 +5538,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     turnTriggers,
     postHandoffCost,
     readyTime,
-    compaction: buildCompaction(agents, floor, compactEvents),
+    compaction: buildCompaction(agents, floor, compactEvents, lifeCapEvents),
     bootSize,
     recentErrors,
     byWorkflow,
@@ -5461,7 +5547,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     cohorts,
     burstCohorts,
     floor,
-    routing: { routeChangedAt, ...buildRoutingHealth({ agents, merged, now: now(), since, until }) },
+    routing: { routeChangedAt, ...buildRoutingHealth({ agents, merged, now: now(), since, until }), ...spawnHygieneOf(home, now(), squad) },
   };
   if (!squad) maybeScheduleUsageReview(result, home, usageReview ?? {}); // the periodic review always audits the full rollup
   return { ...result, usageReview: usageReviewState(home, result, usageReview ?? {}) };
@@ -5749,12 +5835,14 @@ export function usageToMarkdown(u) {
     for (const g of rt.byProvider) lines.push(`| ${g.provider} | ${g.count} | ${sec(g.medianFirstResponseExclQueueMs)}/${sec(g.p90FirstResponseExclQueueMs)} | ${sec(g.medianFirstResponseMs)}/${sec(g.p90FirstResponseMs)} | ${sec(g.medianReadyExclQueueMs)}/${sec(g.p90ReadyExclQueueMs)} | ${sec(g.medianQueuedMs)}/${sec(g.p90QueuedMs)} |`);
   }
   const cp = u.compaction;
-  if (cp && (cp.runs || cp.attempts || cp.handoffRuns)) {
+  const lifeCapTotal = Object.values(cp?.lifeCapCount ?? {}).reduce((x, y) => x + y, 0);
+  if (cp && (cp.runs || cp.attempts || cp.handoffRuns || lifeCapTotal)) {
     lines.push("");
     lines.push("## Compaction vs handoff");
     lines.push(`- compactions: ${cp.runs} | $${round2(cp.totalCostUsd)} total, ${cp.avgCostUsd === null ? "-" : `$${round2(cp.avgCostUsd)}`} avg | ${cp.totalTokens} tokens | saved ${cp.tokensSaved}`);
     lines.push(`- handoffs: ${cp.handoffRuns} | avg $${cp.avgHandoffCostUsd === null ? "-" : round2(cp.avgHandoffCostUsd)} | restart overhead $${round2(cp.restartOverheadCostUsd)}`);
     lines.push(`- outcomes: ${cp.attempts} attempts (${cp.okRate === null ? "-" : `${Math.round(cp.okRate * 100)}%`} ok) | ok ${cp.okCount} / failed ${cp.failedCount} / timeout ${cp.timeoutCount} / still-over ${cp.stillOverCount}`);
+    if (lifeCapTotal) lines.push(`- life-cap crossings (fell to handoff, not attempts): ${lifeCapTotal} (${Object.entries(cp.lifeCapCount).map(([k, n]) => `${k} x${n}`).join(", ")})`);
     lines.push(`- ok cost: mean $${cp.meanOkCostUsd === null ? "-" : round2(cp.meanOkCostUsd)} | failed $${round2(cp.failedCostUsd)}`);
     lines.push(`- token drop (ok): median ${cp.medianBeforeTokens ?? "-"} -> ${cp.medianAfterTokens ?? "-"}${cp.medianDropPct === null ? "" : ` (${Math.round(cp.medianDropPct * 100)}%)`}`);
     lines.push(`- successor 1st turn: $${cp.meanSuccessorFirstTurnCostUsd === null ? "-" : round2(cp.meanSuccessorFirstTurnCostUsd)} | predecessor wrap-up: $${cp.meanPredecessorWrapUpCostUsd === null ? "-" : round2(cp.meanPredecessorWrapUpCostUsd)} | handoff overhead $${cp.meanHandoffOverheadCostUsd === null ? "-" : round2(cp.meanHandoffOverheadCostUsd)}`);
