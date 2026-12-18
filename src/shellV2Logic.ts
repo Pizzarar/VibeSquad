@@ -1,0 +1,226 @@
+// Shell v2 (PLAN_DESK_SHELL_V2 U3): pure logic for the frame toggle, plain mode, the spend pill,
+// the Promise track and one-tap Hold. The shell is a frame over the same data and routes: nothing
+// here dispatches, schedules or authorizes. Only the hold helpers describe scheduler writes, and
+// those are the existing /scheduler/hold and /scheduler/unhold routes.
+import type { StudioLaneStages } from "./laneStage";
+
+export type ShellMode = "classic" | "v2";
+export const SHELL_KEY = "vs.shell";
+export const PLAIN_KEY = "vs.plain";
+export const SHELL_EVENT = "vs:shell-changed";
+export const PLAIN_EVENT = "vs:plain-changed";
+export const SCHEDULER_STATUS_PATH = "/__vibesquad/scheduler/status";
+
+/** Weird-layer slot contract for @art U7 (docs/PLAN_DESK_SHELL_V2.md). U3 reserves the boxes and leaves them empty. */
+export const WEIRD_SLOTS = {
+  mascot: { width: 40, height: 40, extra: 24 },
+  chrome: { height: 6 },
+  stamp: { width: 72, height: 20 },
+  vignette: { width: 160, height: 120 },
+  /** Mounted by @mod U5 in the Cast drawer; U3 only names it. */
+  statbar: { height: 8 },
+} as const;
+export type WeirdSlot = keyof typeof WEIRD_SLOTS;
+
+const store = () => {
+  try { return typeof localStorage === "undefined" ? null : localStorage; } catch { return null; }
+};
+const announce = (name: string) => {
+  if (typeof window !== "undefined" && typeof window.dispatchEvent === "function") window.dispatchEvent(new Event(name));
+};
+
+export function readShell(): ShellMode {
+  try { return store()?.getItem(SHELL_KEY) === "v2" ? "v2" : "classic"; } catch { return "classic"; }
+}
+
+/** Frame toggle only: one localStorage write and a local event. Never a network call. */
+export function writeShell(mode: ShellMode) {
+  try {
+    if (mode === "v2") store()?.setItem(SHELL_KEY, "v2");
+    else store()?.removeItem(SHELL_KEY);
+  } catch {}
+  announce(SHELL_EVENT);
+}
+
+export function readPlain(): boolean {
+  try { return store()?.getItem(PLAIN_KEY) === "1"; } catch { return false; }
+}
+
+/** Mirrors vs.plain onto html[data-plain="1"]. Slots keep their size; only their contents hide. */
+export function applyPlain(on = readPlain()) {
+  if (typeof document === "undefined") return;
+  if (on) document.documentElement.dataset.plain = "1";
+  else delete document.documentElement.dataset.plain;
+}
+
+export function writePlain(on: boolean) {
+  try {
+    if (on) store()?.setItem(PLAIN_KEY, "1");
+    else store()?.removeItem(PLAIN_KEY);
+  } catch {}
+  applyPlain(on);
+  announce(PLAIN_EVENT);
+}
+
+type Amounts = { units?: number; tokens?: number; usd?: number; minutes?: number };
+type Limit = { maxUsd?: number; maxTokens?: number } | null;
+export type SchedulerWork = {
+  workId: string; project: string; lane: string; state: string; kind?: string;
+  promiseRef?: string | null; nextAction?: string | null; spend?: Amounts; spendingLimit?: Limit;
+};
+export type SchedulerProject = { project?: string; held?: boolean; posture?: string; spendingLimit?: Limit };
+export type SchedulerStatus = { projects: Record<string, SchedulerProject>; work: SchedulerWork[] };
+
+const same = (a: string | null | undefined, b: string | null | undefined) =>
+  typeof a === "string" && typeof b === "string" && a.toLowerCase() === b.toLowerCase();
+const num = (x: unknown) => (typeof x === "number" && Number.isFinite(x) && x >= 0 ? x : 0);
+
+/** Tolerant read of a /scheduler/status body; null when it is not one. */
+export function parseSchedulerStatus(body: unknown): SchedulerStatus | null {
+  const b = body as { projects?: unknown; work?: unknown } | null;
+  if (!b || typeof b !== "object" || !Array.isArray(b.work)) return null;
+  const projects = b.projects && typeof b.projects === "object" ? b.projects as Record<string, SchedulerProject> : {};
+  const work = (b.work as SchedulerWork[]).filter(w => w && typeof w.workId === "string" && typeof w.project === "string"
+    && typeof w.lane === "string" && typeof w.state === "string");
+  return { projects, work };
+}
+
+const workOf = (status: SchedulerStatus | null, projectId: string | null) =>
+  (status?.work ?? []).filter(w => !projectId || same(w.project, projectId));
+
+export type SpendSummary = { usd: number; tokens: number; capUsd: number | null; capTokens: number | null };
+
+/**
+ * Display only. Spent is the scheduler's recorded work spend. The cap is the project's spending limit when one
+ * is set, else the sum of the per-work caps that exist (null when none does).
+ */
+export function spendSummary(status: SchedulerStatus | null, projectId: string | null): SpendSummary | null {
+  if (!status) return null;
+  const work = workOf(status, projectId);
+  const sum = (pick: (w: SchedulerWork) => unknown) => work.reduce((total, w) => total + num(pick(w)), 0);
+  const projectLimit = projectId ? status.projects[projectId.toLowerCase()]?.spendingLimit : null;
+  const cap = (key: "maxUsd" | "maxTokens") => {
+    if (typeof projectLimit?.[key] === "number") return projectLimit[key] as number;
+    const caps = work.map(w => w.spendingLimit?.[key]).filter((x): x is number => typeof x === "number");
+    return caps.length ? caps.reduce((a, b) => a + b, 0) : null;
+  };
+  return { usd: sum(w => w.spend?.usd), tokens: sum(w => w.spend?.tokens), capUsd: cap("maxUsd"), capTokens: cap("maxTokens") };
+}
+
+export function formatUsd(usd: number): string {
+  return usd >= 100 || Number.isInteger(usd) ? `$${Math.round(usd).toLocaleString("en-US")}` : `$${usd.toFixed(2)}`;
+}
+
+export function formatTokens(tokens: number): string {
+  const short = (value: number, unit: string) => `${value >= 10 ? Math.round(value) : Number(value.toFixed(1))}${unit}`;
+  if (tokens >= 999_500) return short(tokens / 1_000_000, "M");
+  if (tokens >= 1_000) return short(tokens / 1_000, "k");
+  return String(Math.round(tokens));
+}
+
+export function spendPillText(s: SpendSummary): { usd: string; tokens: string; label: string } {
+  const usd = s.capUsd == null ? formatUsd(s.usd) : `${formatUsd(s.usd)} / ${formatUsd(s.capUsd)}`;
+  const tokens = `${s.capTokens == null ? formatTokens(s.tokens) : `${formatTokens(s.tokens)} / ${formatTokens(s.capTokens)}`} tok`;
+  const part = (spent: string, cap: string | null, unit: string) => `${spent} ${unit} spent${cap ? ` of a ${cap} ${unit} cap` : ", no cap set"}`;
+  return {
+    usd, tokens,
+    label: `Spend: ${part(formatUsd(s.usd), s.capUsd == null ? null : formatUsd(s.capUsd), "dollars")}; ${
+      part(formatTokens(s.tokens), s.capTokens == null ? null : formatTokens(s.capTokens), "tokens")}. Open Usage.`,
+  };
+}
+
+export type TrackTone = "run" | "blocked" | "held" | "done" | "wait";
+export type TrackSegment = {
+  key: string; workId: string | null; lane: string; state: string; tone: TrackTone; title: string; count: number;
+};
+export type PromiseTrack = {
+  segments: TrackSegment[]; total: number; done: number; active: number; blocked: number; held: number;
+  exploring: number; summary: string; jump: { workId: string; lane: string } | null;
+  /** Same fact ChatPromiseStatus shows: false only when every lane reports no authorized promise. */
+  noAuthorizedWork: boolean;
+};
+
+const toneOf = (state: string): TrackTone =>
+  state === "active" ? "run" : state === "blocked" ? "blocked" : state === "held" ? "held" : state === "done" ? "done" : "wait";
+export const TRACK_COLLAPSE_AT = 24;
+
+/** One stationary segment per scheduler work item. Finished items fold into one segment once the row overflows. */
+export function promiseTrack(status: SchedulerStatus | null, projectId: string | null, stages: StudioLaneStages | null): PromiseTrack {
+  const work = workOf(status, projectId);
+  const count = (state: string) => work.filter(w => w.state === state).length;
+  const lanes = Object.entries(stages ?? {}).filter(([id]) => !projectId || same(id, projectId)).flatMap(([, value]) => Object.values(value));
+  const exploring = lanes.filter(lane => lane.stage === "exploring").length;
+  const noAuthorizedWork = lanes.length > 0 && lanes.every(lane => lane.hasAuthorizedPromise === false);
+  const done = count("done"), blocked = count("blocked"), held = count("held"), active = count("active");
+  const segment = (w: SchedulerWork): TrackSegment => ({
+    key: w.workId, workId: w.workId, lane: w.lane, state: w.state, tone: toneOf(w.state), count: 1,
+    title: [w.nextAction?.trim() || w.promiseRef || w.workId, w.lane, w.state].join(" · "),
+  });
+  const fold = work.length > TRACK_COLLAPSE_AT && done > 1;
+  const segments = fold
+    ? [{ key: "done", workId: null, lane: "", state: "done", tone: "done" as const, count: done, title: `${done} finished` },
+      ...work.filter(w => w.state !== "done").map(segment)]
+    : work.map(segment);
+  const first = (state: string) => work.find(w => w.state === state);
+  const target = first("blocked") ?? first("active") ?? first("held");
+  const parts = [`${done}/${work.length} done`, blocked && `${blocked} blocked`, held && `${held} held`, exploring && `+${exploring} exploring`];
+  return {
+    segments, total: work.length, done, active, blocked, held, exploring, noAuthorizedWork,
+    summary: parts.filter(Boolean).join(" · "), jump: target ? { workId: target.workId, lane: target.lane } : null,
+  };
+}
+
+export type HoldScope = "card" | "lane" | "all";
+export type HoldRequest = { path: "/__vibesquad/scheduler/hold" | "/__vibesquad/scheduler/unhold"; body: { workId?: string; project?: string; reason: string } };
+export type HoldTarget = {
+  scope: HoldScope; label: string; held: boolean;
+  /** Why the control is off; null when it can be used. */
+  disabled: string | null;
+  place: HoldRequest[]; lift: HoldRequest[];
+};
+
+const HOLDABLE = ["active", "queued", "blocked"];
+const hold = (body: HoldRequest["body"]): HoldRequest => ({ path: "/__vibesquad/scheduler/hold", body });
+const unhold = (body: HoldRequest["body"]): HoldRequest => ({ path: "/__vibesquad/scheduler/unhold", body });
+
+/**
+ * What each Hold control would do right now. Card = one work item, Lane = every holdable work item in the
+ * lane (the scheduler has no lane-level hold), All = the project hold. Placing is one request per target and
+ * needs no confirmation; lifting is the caller's job to confirm.
+ */
+export function holdTargets(status: SchedulerStatus | null, o: {
+  projectId: string | null; projectName?: string | null; laneId: string | null; laneName?: string | null; workId: string | null;
+}): Record<HoldScope, HoldTarget> {
+  const work = workOf(status, o.projectId);
+  const card = o.workId ? work.find(w => w.workId === o.workId) : undefined;
+  const laneId = o.laneId ?? card?.lane ?? null;
+  const laneName = (o.laneId && o.laneName) || laneId;
+  const laneWork = laneId ? work.filter(w => same(w.lane, laneId)) : [];
+  const laneOpen = laneWork.filter(w => HOLDABLE.includes(w.state));
+  const laneHeld = laneWork.filter(w => w.state === "held");
+  const project = o.projectId ? status?.projects[o.projectId.toLowerCase()] : undefined;
+  const projectName = o.projectName || o.projectId;
+  const loading = status ? null : "Scheduler status is not loaded";
+  return {
+    card: {
+      scope: "card", label: card ? card.nextAction?.trim() || card.workId : "card", held: card?.state === "held",
+      disabled: loading ?? (!card ? "Select a card on the Promise track first"
+        : card.state !== "held" && !HOLDABLE.includes(card.state) ? `A ${card.state} card cannot be held` : null),
+      place: card ? [hold({ workId: card.workId, reason: "Hold card (Shell v2)" })] : [],
+      lift: card ? [unhold({ workId: card.workId, reason: "Lift card hold (Shell v2)" })] : [],
+    },
+    lane: {
+      scope: "lane", label: laneName ?? "lane", held: laneOpen.length === 0 && laneHeld.length > 0,
+      disabled: loading ?? (!laneId ? "Open a lane or select a card first"
+        : laneOpen.length + laneHeld.length === 0 ? `No scheduled work in ${laneName} to hold` : null),
+      place: laneOpen.map(w => hold({ workId: w.workId, reason: "Hold lane (Shell v2)" })),
+      lift: laneHeld.map(w => unhold({ workId: w.workId, reason: "Lift lane hold (Shell v2)" })),
+    },
+    all: {
+      scope: "all", label: projectName ?? "project", held: project?.held === true,
+      disabled: loading ?? (!o.projectId ? "Open a project to hold all of its work" : null),
+      place: o.projectId ? [hold({ project: o.projectId, reason: "Hold all (Shell v2)" })] : [],
+      lift: o.projectId ? [unhold({ project: o.projectId, reason: "Lift hold on all (Shell v2)" })] : [],
+    },
+  };
+}
