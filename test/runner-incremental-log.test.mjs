@@ -20,7 +20,7 @@ const mkRunner = () => { const r = new Runner({ dir: path.join(tmp(), 'agents'),
 
 // Writes a realistic log: created + n events of ~`pad` bytes.
 function seed(store, id, n, pad = 200) {
-  store.append(id, 'created', { provider: 'claude', model: 'm', cwd: '/x', meta: { title: id } });
+  store.append(id, 'created', { provider: 'claude', model: 'm', cwd: path.dirname(store.dir), meta: { title: id } });
   for (let i = 1; i < n; i++) store.append(id, i % 7 === 0 ? 'status' : 'text', i % 7 === 0 ? { status: 'idle' } : { text: 'x'.repeat(pad) });
 }
 

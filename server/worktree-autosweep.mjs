@@ -187,7 +187,11 @@ export const AUTOSWEEP_HEAVY = {
 /** Run one AUTOSWEEP_HEAVY step in a worker thread (the server path). Rejects on a worker error. */
 export function runHeavyInWorker(name, args) {
   return new Promise((done, fail) => {
-    const w = new Worker(new URL("./worktree-autosweep-worker.mjs", import.meta.url), { workerData: { name, args } });
+    // The worker shares the caller's runner home. Preloads can reset the inherited environment.
+    const w = new Worker(new URL("./worktree-autosweep-worker.mjs", import.meta.url), {
+      workerData: { name, args },
+      execArgv: [],
+    });
     let settled = false;
     w.once("message", (m) => {
       settled = true;
@@ -289,7 +293,7 @@ export function createWorktreeAutoSweep({
       say("worktree-autosweep skipped: agent roster unreadable, no live-cwd guard");
       return { skipped: "agents-unreadable" };
     }
-    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply });
+    const res = await heavy("sweep", { root, groups: [...byRepo.values()], liveCwds: liveAgentCwds(agents, { now: now() }), holdCwds: holdAgentCwds(agents, { now: now() }), apply, now: now(), scratchRoot, pendingScratch: [...pendingScratch.keys()], refreshRoster: apply });
     if (res.busy) {
       say("worktree-autosweep skipped: another sweep holds the sanctuary lock");
       return { skipped: "sweep-busy" };

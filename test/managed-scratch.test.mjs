@@ -1,7 +1,8 @@
 // idea-2040 block A (docs/PLAN_INBOX_1211A.md): managed scratch keyed by unit, swept after the unit's branch merges.
 // Tier A: the sweep fails closed (unmerged, merged-unknown, no own commit, worktree still there, live cwd, open handle,
 // dirty/unpushed clone, .vs-keep, path escape all keep the dir), dry run by default, links never followed.
-import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
+import "./setup/hermetic.mjs";
+import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";

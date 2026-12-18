@@ -2,6 +2,7 @@
 // squad/team/lane/role/ord/profile are first-class fields on the runner record; this class maps them (and the
 // runner's event log) back into the agent shapes callers read.
 import { createHash } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -13,7 +14,7 @@ import { HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, protectedMetaIn } from "../../ru
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { MODEL_UNAVAILABLE_RE, REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
-import { pidAlive } from "../../runner/lock.mjs";
+import { pidAlive, WORKTREE_CLEANUP_BUSY, worktreeLogDirs } from "../../runner/lock.mjs";
 import { applyToolEvent, oldestOpenTool, clearsOpenTools } from "../../runner/open-tools.mjs";
 import { refreshWhosHere, whosHereKey } from "../whos-here.mjs";
 
@@ -74,6 +75,24 @@ const bounded =(p, ms = ROSTER_FETCH_MS) => {
   let t;
   return Promise.race([p, new Promise((_, rej) => { t = setTimeout(() => rej(new Error("runner request timed out")), ms); t.unref?.(); })]).finally(() => clearTimeout(t));
 };
+
+export const isAutoArchivedWorker = (agent) =>
+  Boolean(agent?.archivedAt && agent.labels?.role === "worker" && agent.labels?.["vs.auto-archived"] === "1");
+
+// The runner returns this specific 409 before mutating the agent log. Retrying other failures could duplicate a spawn.
+async function retryWorktreeCleanup(request) {
+  const deadline = performance.now() + 10_000;
+  for (;;) {
+    try {
+      return await request();
+    } catch (err) {
+      const remaining = deadline - performance.now();
+      if (err?.status !== 409 || err.message !== WORKTREE_CLEANUP_BUSY || remaining <= 0) throw err;
+      await delay(Math.min(250, remaining));
+      if (performance.now() >= deadline) throw err;
+    }
+  }
+}
 
 export const isRunnerId =(id) => typeof id === "string" && id.startsWith("rn-");
 
@@ -313,7 +332,8 @@ const USAGE_KEYS = ["contextTokens", "contextMax", "inputTokens", "outputTokens"
 export function feedFoldLine(st, line) {
   if (!line) return;
   let e;
-  try { e = JSON.parse(line); } catch { return; }
+  try { e = JSON.parse(line); } catch { st.invalidLine = true; return; }
+  if (typeof e?.type !== "string") { st.invalidLine = true; return; }
   st.hasLast = true;
   st.lastTs = e?.ts;
   applyToolEvent(st.tools, e);
@@ -425,10 +445,10 @@ export async function readRunnerCwd(id, { env = process.env, home } = {}) {
 }
 
 /** Ids of the agent logs in a runner home, or null when it has no agents dir. */
-function runnerLogIds(home) {
+function runnerLogIds(dir) {
   let names;
   try {
-    names = fs.readdirSync(path.join(home, "agents"));
+    names = fs.readdirSync(dir);
   } catch {
     return null;
   }
@@ -439,12 +459,46 @@ function runnerLogIds(home) {
  * Every runner agent on this machine (sync, log-derived). Empty when no runner dir exists. Folds only the bytes appended since
  * the last read (roster-index.mjs): the full re-fold of every log on each call was 7-11s of CPU live (unit-roster-no-refold).
  */
-export function listRunnerAgentsSync({ env = process.env } = {}) {
+export function listRunnerAgentsSync({ env = process.env, requireComplete = false } = {}) {
   const home = runnerHome(env);
-  const ids = runnerLogIds(home);
-  if (!ids) return [];
+  const agentsDir = path.join(home, "agents");
+  const dirs = requireComplete ? worktreeLogDirs(agentsDir) : [agentsDir];
   const liveness = runnerLiveness(home); // once for the whole list, not per agent
-  return indexedFoldSync(home, ids, ROSTER_FOLD).map(({ id, state }) => finishFold(id, state, home, env, liveness)).filter(Boolean);
+  const agents = [];
+  for (const dir of dirs) {
+    const ids = runnerLogIds(dir);
+    if (!ids) {
+      if (requireComplete) throw new Error(`cannot read runner log directory ${path.basename(dir)}`);
+      continue;
+    }
+    // The shared index covers the standard roster. Custom logs can have the same IDs, so fold them separately.
+    if (isForbiddenRealHome(dir) && dir !== agentsDir) throw new Error("runner agent directory unavailable to tests");
+    const folded = dir === agentsDir ? indexedFoldSync(home, ids, ROSTER_FOLD, { requireReadable: requireComplete }) : ids.map((id) => {
+      const file = path.join(dir, `${id}.jsonl`);
+      const state = newFoldState();
+      try {
+        if (!fs.statSync(file).isFile()) throw new Error("not a regular file");
+        for (const line of fs.readFileSync(file, "utf8").split("\n")) feedFoldLine(state, line);
+      } catch (err) {
+        throw new Error(`cannot read runner log ${id}.jsonl`, { cause: err });
+      }
+      return { id, state };
+    });
+    for (const { id, state } of folded) {
+      if (requireComplete && (typeof state.created?.cwd !== "string" || !state.created.cwd.trim() || state.invalidLine)) {
+        throw new Error(`incomplete runner log ${id}.jsonl`);
+      }
+      let agent;
+      try {
+        agent = finishFold(id, state, home, env, liveness);
+      } catch (err) {
+        if (requireComplete) throw new Error(`invalid runner record in ${id}.jsonl`, { cause: err });
+        throw err;
+      }
+      if (agent) agents.push(agent);
+    }
+  }
+  return agents;
 }
 
 /**
@@ -467,7 +521,7 @@ export async function listRunnerAgentsLive({ env = process.env, timeoutMs = 8000
 /** The pre-index listRunnerAgentsSync: every log folded from byte 0. The parity reference for the index (tests, bench). */
 export function foldAllRunnerAgentsSync({ env = process.env } = {}) {
   const home = runnerHome(env);
-  const ids = runnerLogIds(home);
+  const ids = runnerLogIds(path.join(home, "agents"));
   if (!ids) return [];
   const liveness = runnerLiveness(home);
   return ids.map((id) => readRunnerAgentSync(id, { env, home, liveness })).filter(Boolean);
@@ -1250,14 +1304,14 @@ export class RunnerBackend {
       const systemPrompt = [prefix, config.systemPrompt].filter(Boolean).join("\n\n") || undefined;
       let id;
       try {
-        id = (await this.rc.request("POST", "/agents", {
+        id = (await retryWorktreeCleanup(() => this.rc.request("POST", "/agents", {
           provider: config.provider,
           model: config.model,
           cwd: config.cwd,
           prompt: initialPrompt || prompt || undefined,
           systemPrompt,
           meta,
-        }, as)).id;
+        }, as))).id;
       } finally { mark("post"); }
       if (settleDispatch) {
         const settle = settleDispatch;
@@ -1483,17 +1537,17 @@ export class RunnerBackend {
     // clearing the auto-archived marker afterwards is this backend's own bookkeeping (vs.auto-archived is admin-only meta).
     const revive = async () => {
       const a = (await this.fetchAgent(id)).agent;
-      if (!a.archivedAt || a.labels?.role !== "worker" || a.labels?.["vs.auto-archived"] !== "1") return false;
+      if (!isAutoArchivedWorker(a)) return false;
       await this.unarchiveAgent(id, as);
       await this.updateAgent(id, { labels: { "vs.auto-archived": "" } }, { caller: null }).catch(() => {});
       return true;
     };
-    if (this.live.archived.has(id)) await revive().catch(() => false);
+    if (this.live.archived.has(id)) await revive();
     // The runner's answer ({ ok, queued, ahead? }) goes back: the compact step (K2a) must know whether its /compact is waiting in the queue.
     try {
       return await post();
     } catch (err) {
-      if (!/not running/.test(String(err?.message ?? err)) || !(await revive().catch(() => false))) throw err;
+      if (!/not running/.test(String(err?.message ?? err)) || !(await revive())) throw err;
       return await post();
     }
   }
@@ -1581,7 +1635,7 @@ export class RunnerBackend {
 
   /** Brings an archived agent back to the roster as it was (closed/idle history, no resume). */
   async unarchiveAgent(id, opts = {}) {
-    await this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts));
+    await retryWorktreeCleanup(() => this.rc.request("POST", `/agents/${encodeURIComponent(id)}/unarchive`, {}, asCaller(opts)));
     await this.refreshLaneWhosHere((await this.fetchAgent(id).catch(() => null))?.agent.labels?.lane);
     return { archivedAt: null };
   }

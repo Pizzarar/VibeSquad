@@ -1136,6 +1136,7 @@ test("ideas 1406/2615: runSyncAsync guards folded tips, runs the selected sync a
   const lad = tmp();
   const env = { ...process.env, ...rtEnv(lad), VIBESQUAD_HOME: tmp(), XDG_CACHE_HOME: tmp() };
   mkdirSync(env.VIBESQUAD_RUNTIME_DIR, { recursive: true });
+  mkdirSync(path.join(env.VIBESQUAD_HOME, "runner", "agents"), { recursive: true });
   writeFileSync(path.join(env.VIBESQUAD_RUNTIME_DIR, "build-stamp.json"), JSON.stringify({ commit: oldSha, repo: path.join(repo, ".git") }));
 
   const depMarker = path.join(env.VIBESQUAD_HOME, "deps-ran");
@@ -1188,6 +1189,7 @@ test("ideas 1406/2615: runSyncAsync guards folded tips, runs the selected sync a
   // The pre-upgrade server still invokes its checkout CLI. Its old list copies server/ (including
   // the bootstrap), but misses the new script. A build request after that restart repairs the same SHA.
   const fresh = { ...env, ...rtEnv(tmp()), VIBESQUAD_HOME: tmp(), VIBESQUAD_SYNC_FORCE: "", VIBESQUAD_IGNORE_DRAIN: "" };
+  mkdirSync(path.join(fresh.VIBESQUAD_HOME, "runner", "agents"), { recursive: true });
   execFileSync(process.execPath, [script, "--tip", tipSha], { cwd: repo, env: fresh });
   const installed = fresh.VIBESQUAD_RUNTIME_DIR;
   const missing = path.join(installed, "scripts", "tip-only.mjs");
