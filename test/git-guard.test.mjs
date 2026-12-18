@@ -418,6 +418,24 @@ const hookEnv = (extra = {}) => { const e = { ...process.env, HOME: root, ...ext
 const runHook = (args, input, extra) => spawnSync(process.execPath, [DRAIN_HOOK_SCRIPT, ...args], { input: JSON.stringify(input), encoding: 'utf8', timeout: 10_000, env: hookEnv(extra) });
 const call = (cwd, command) => ({ tool_name: 'Bash', cwd, tool_input: { command } });
 
+test('R17: Claude non-worker hook follows commit targets and refuses unresolved repositories', () => {
+  const run = (cwd, command, env) => runHook(['-', '--source-guard'], call(cwd, command), { VS_ROLE: 'lead', ...env });
+  const gd = path.join(MAIN, '.git');
+  for (const r of [
+    run(MAIN, 'git commit -m x'),
+    run(WT, `git --git-dir="${gd}" --work-tree="${WT}" commit -m x`),
+    run(WT, 'git commit -m x', { GIT_DIR: gd, GIT_WORK_TREE: WT }),
+    run(WT, `export GIT_DIR="${gd}"; bash -c 'git commit -m x'`),
+    run(WT, 'git -C "$(pwd)" commit -m x'),
+    run(WT, 'GIT_DIR="$UNSET_2793" GIT_WORK_TREE=. git commit -m x'),
+  ]) {
+    assert.equal(r.status, 2, r.stderr);
+    assert.match(r.stderr, /commit in a worktree: vs worktree create <unit>/);
+  }
+  assert.equal(run(WT, 'git commit -m x').status, 0);
+  assert.equal(run(MAIN, 'git merge --ff-only origin/master && git push').status, 0);
+});
+
 test('drain-hook --git-guard: exit 2 + reason in the main checkout, 0 in a worktree; no flag = no guard', () => {
   const r = runHook(['-', '--git-guard'], call(MAIN, 'git reset --hard'));
   assert.equal(r.status, 2, r.stderr);
@@ -475,6 +493,7 @@ test('adapter: --git-guard only for role=worker (even without a drain path); lea
   assert.match(start({ VS_ROLE: 'worker' }).PreToolUse[0].hooks[0].command, /^node .*drain-hook\.mjs - --git-guard$/);
   assert.match(start({ VS_ROLE: 'lead' }, drainFile).PreToolUse[0].hooks[0].command, /drain\.json"? --source-guard$/);
   assert.match(start({ VS_ROLE: 'brainstorm' }).PreToolUse[0].matcher, /Write/);
+  assert.match(start({ VS_AGENT_ID: 'rn-roleless' }).PreToolUse[0].hooks[0].command, /--source-guard$/);
 
   // the installed command runs through a shell and refuses in the main checkout
   const cmd = drainHookSettings(drainFile, DRAIN_HOOK_SCRIPT, { gitGuard: true }).PreToolUse[0].hooks[0].command;

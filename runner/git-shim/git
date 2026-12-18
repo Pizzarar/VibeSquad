@@ -48,7 +48,7 @@ esac
 if [ -n "$fast" ]; then
   for a in "$@"; do
     case $a in
-      reset|checkout|switch|clean|stash|restore|commit|merge|rebase|pull|cherry-pick|revert|am) fast=; break ;;
+      reset|checkout|switch|clean|stash|restore|commit|commit-tree|update-ref|merge|rebase|pull|cherry-pick|revert|am) fast=; break ;;
     esac
   done
 fi
