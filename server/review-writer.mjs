@@ -790,8 +790,9 @@ const isoMs = (v) => {
  * Returns { runs, fallback } (fallback = the evidence could not explain the scope, so every candidate counts), plus
  * `unexplained: true` when an in-scope commit falls in no candidate's lifetime (a lead's commit, a cherry-pick, a run past
  * the agent list cap): someone unrecorded wrote it (rn-e943b4657995 M1).
+ * If supplied, `unexplainedCommits` collects every such commit for the refusal message.
  */
-export function writerRunsByEvidence(runs, evidence) {
+export function writerRunsByEvidence(runs, evidence, unexplainedCommits) {
   const list = Array.isArray(runs) ? runs : [];
   const commits = Array.isArray(evidence?.commits) ? evidence.commits : null;
   if (!commits) return { runs: list, fallback: true };
@@ -817,10 +818,15 @@ export function writerRunsByEvidence(runs, evidence) {
   // rn-3420d9683a8e H1: a scope with no own commit (an empty range, only merges) explains no run's work; judging by
   // may-write calls alone would drop the run that committed the work and keep one that only ran `npm test`.
   if (!commits.some((c) => c.inScope && !c.merge)) return { runs: list, fallback: true };
+  let unexplained = false;
   for (const c of commits) {
     if (!c.inScope || c.merge) continue;
-    if (!list.some((_, i) => hits(c, i).length)) return { runs: list, fallback: true, unexplained: true }; // an unrecorded writer
+    if (list.some((_, i) => hits(c, i).length)) continue;
+    unexplained = true;
+    if (!unexplainedCommits) break;
+    unexplainedCommits.push(c);
   }
+  if (unexplained) return { runs: list, fallback: true, unexplained: true };
   const out = [];
   list.forEach((a, i) => {
     const status = clean(a.status).toLowerCase();
@@ -1530,12 +1536,16 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
 
 // Tier A has one cumulative record. No range filters, first-parent exclusions,
 // cross-line grants or label-only substitutes for missing commit evidence.
-export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor }) {
+export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained }) {
   const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
   const runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents)))];
   const activity = await activityFor(runs);
-  const judged = writerRunsByEvidence(runs, { commits, activity });
-  if (judged.fallback || !judged.runs.length) throw new Error("Unexplained Tier A commit or missing writer history");
+  const unexplained = [];
+  const judged = writerRunsByEvidence(runs, { commits, activity }, unexplained);
+  if (judged.fallback || !judged.runs.length) {
+    const detail = await describeUnexplained(unexplained, runs);
+    throw new Error(`Unexplained Tier A commit or missing writer history\n${detail}`);
+  }
   const families = new Set(explicitWriterFamilies(labels));
   for (const run of judged.runs) {
     const writer = writerFamiliesOfRun(run);
