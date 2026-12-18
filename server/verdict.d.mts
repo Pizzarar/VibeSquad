@@ -28,6 +28,12 @@ export type AttestedVerdict = {
   line: string;
   branch: string | null;
   writer_family: string | null;
+  findings: Array<{
+    severity: "H" | "M";
+    category: typeof import("./review-rule.mjs").FINDING_CATEGORIES[number];
+    /** Defaults to one. Multiple missing rows of the same severity share an other entry. */
+    count?: number;
+  }>;
 };
 export function attestedVerdict(args: {
   worker: { id?: string; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined;

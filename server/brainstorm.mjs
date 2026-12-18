@@ -254,6 +254,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
           line: String(verdict.line),
           branch: verdict.branch ?? null,
           writer_family: verdict.writer_family ?? null,
+          findings: verdict.findings ?? [],
         } }
       : {}),
     ...(logType === "decision" && Array.isArray(closes) && closes.length ? { closes: closes.map(String) } : {}),

@@ -163,8 +163,10 @@ export function renderReviewRule() {
   ].join(" ");
 }
 
+export const FINDING_CATEGORIES = Object.freeze(["validation", "docs-scope", "ui", "weak-test", "race-state", "security", "other"]);
 export const VERDICT_LINE_NOTE =
-  "Start with exactly one plain verdict line. Use PASS or FAIL, numeric high/medium/low finding counts, then the exact target you reviewed. Code format `PASS 0/1/2 <tip>` or `FAIL 1/0/0 <base>..<tip>` with full commit SHAs. For plan reviews (including untracked files), use `PASS 0/0/0 plan:<sha256>` or FAIL with the 64 lowercase hex digits from sha256sum on the reviewed file. Put findings on separate lines below. No markdown, suffix, or path in the verdict.";
+  "Start with exactly one plain verdict line. Use PASS or FAIL, numeric high/medium/low finding counts, then the exact target you reviewed. Code format `PASS 0/1/2 <tip>` or `FAIL 1/0/0 <base>..<tip>` with full commit SHAs. For plan reviews (including untracked files), use `PASS 0/0/0 plan:<sha256>` or FAIL with the 64 lowercase hex digits from sha256sum on the reviewed file. Put findings on separate lines below. No markdown, suffix, or path in the verdict. " +
+  "Start each high or medium finding with its number and one category, e.g. `H1 [validation]` or `M1 [race-state]`. Choose from " + FINDING_CATEGORIES.join(" | ") + ".";
 
 /** What a reviewer of this family reviews. */
 export function reviewerDutyText(family) {

@@ -267,7 +267,7 @@ test('(b) reviewer with PASS 0/0/1 abc1234 -> exact verdict line + R2 reviewer= 
     assert.equal(f.created.length, 0, 'zero digest agents created');
     assert.equal(entries.length, 1);
     assert.equal(entries[0].text, 'PASS 0/0/1 abc1234 reviewer=Review · gemini-4-pro — Minor nit on docs.');
-    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review', line: 'PASS 0/0/1 abc1234', branch: 'unit-2770', writer_family: 'claude' });
+    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review', line: 'PASS 0/0/1 abc1234', branch: 'unit-2770', writer_family: 'claude', findings: [] });
   } finally {
     host.dispose();
   }
@@ -280,7 +280,7 @@ test('idea-2804: a long review ending with both verdict formats logs one atteste
     workerTitle: 'Review',
     workerModel: 'claude-opus-5-5',
     workerLabels: { profile: 'Review' },
-    workerFinal: `Two follow-ups.\n\n${'Details. '.repeat(500)}\n\nVERDICT: PASS 0/0/2/2 cb9332d4\n${line}`,
+    workerFinal: `Two follow-ups.\n\nM1 [ui] clipped.\nM2: untagged.\n\n${'Details. '.repeat(500)}\n\nVERDICT: PASS 0/0/2/2 cb9332d4\n${line}`,
   });
   const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
   f.setHost(host);
@@ -289,7 +289,7 @@ test('idea-2804: a long review ending with both verdict formats logs one atteste
     const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
     assert.equal(entries.length, 1);
     assert.equal(entries[0].text, `${line} reviewer=Review · claude-opus-5-5 — Two follow-ups.`);
-    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review', line, branch: null, writer_family: null });
+    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review', line, branch: null, writer_family: null, findings: [{ severity: 'M', category: 'ui' }, { severity: 'M', category: 'other' }] });
   } finally {
     host.dispose();
   }
@@ -355,7 +355,7 @@ test('(b2) L1: formatInlineDigest and attestedVerdict share the full worker desc
     const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(revId));
     assert.equal(entries.length, 1);
     assert.equal(entries[0].text, 'PASS 0/0/0 abc1234 reviewer=Review · claude-opus-5-5 — All clean.');
-    assert.deepEqual(entries[0].verdict, { reviewer: revId, profile: 'Review', line: 'PASS 0/0/0 abc1234', branch: null, writer_family: null });
+    assert.deepEqual(entries[0].verdict, { reviewer: revId, profile: 'Review', line: 'PASS 0/0/0 abc1234', branch: null, writer_family: null, findings: [] });
   } finally {
     host2.dispose();
   }
@@ -376,7 +376,7 @@ test('(c) reviewer with FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md -> exact v
     assert.equal(f.created.length, 0, 'zero digest agents created');
     assert.equal(entries.length, 1);
     assert.ok(entries[0].text.startsWith('FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md'), `got: ${entries[0].text}`);
-    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review - Gemini', line: 'FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md', branch: null, writer_family: null });
+    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review - Gemini', line: 'FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md', branch: null, writer_family: null, findings: [{ severity: 'H', category: 'other' }] });
   } finally {
     host.dispose();
   }

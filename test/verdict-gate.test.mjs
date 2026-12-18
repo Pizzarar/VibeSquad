@@ -343,7 +343,7 @@ test("/vs-log: a digest's done entry is rewritten in code from the worker's own 
 test("idea-883 /vs-log: only a digest of a reviewer gets the server-attested `verdict` field; a body `verdict` is never stored", async () => {
   const rev = await worker("Findings below.\nPASS 0/0/1 abc1234", { profile: "Review - Gemini" });
   const e1 = await digestLog(digestFor(rev), "PASS: clean");
-  assert.deepEqual(e1.verdict, { reviewer: rev, profile: "Review - Gemini", line: "PASS 0/0/1 abc1234", branch: null, writer_family: null });
+  assert.deepEqual(e1.verdict, { reviewer: rev, profile: "Review - Gemini", line: "PASS 0/0/1 abc1234", branch: null, writer_family: null, findings: [] });
   // The digest's own words never become the attested line: a FAIL reviewer stays FAIL however the digest reads.
   const failing = await worker("FAIL 1/0/0 abc1234 race", { profile: "Review - Gemini" });
   assert.equal((await digestLog(digestFor(failing), "PASS 0/0/0 abc1234 all good")).verdict.line, "FAIL 1/0/0 abc1234 race");
@@ -365,13 +365,14 @@ test("idea-883 /vs-log: only a digest of a reviewer gets the server-attested `ve
 
 test("idea-2770: /vs-log preserves review evidence and ignores digest claims about the writer", async () => {
   const line = "FAIL 1/0/0 abc1234";
-  const rev = await worker(line, { profile: "Review", labels: {
+  const rev = await worker(line + "\nH1 [security] access check missing", { profile: "Review", labels: {
     "vs.review-branch": "unit-2770", "vs.review-writers": "codex+gemini",
     branch: "stale", "vs.writer-family": "codex",
   } });
   const entry = await digestLog(digestFor(rev), "FAIL: branch=other writer_family=claude");
   assert.deepEqual(entry.verdict, {
     reviewer: rev, profile: "Review", line, branch: "unit-2770", writer_family: "codex+gemini",
+    findings: [{ severity: "H", category: "security" }],
   });
 });
 
@@ -656,6 +657,17 @@ test("vs verdict <reviewer> --branch <b>: real runner + real git: PASS on the ti
   const fail = await run(await worker(`FAIL 1/0/0 ${tip.slice(0, 7)}\nH1: bug`, { profile: "Review - Gemini" }));
   assert.equal(fail.code, GATE_EXIT.fail);
   assert.match(fail.err, /REFUSED: FAIL/);
+  // idea-2770: category metadata never affects the CLI's original exit code or verdict line.
+  for (const [line, finding, code] of [
+    [`PASS 0/1/0 ${tip}`, "M1", GATE_EXIT.pass],
+    [`FAIL 1/0/0 ${tip}`, "H1", GATE_EXIT.fail],
+  ]) {
+    for (const tag of ["", " [validation]"]) {
+      const result = await run(await worker(`${line}\n${finding}${tag} unchecked input`, { profile: "Review" }));
+      assert.equal(result.code, code);
+      assert.equal(result.out.split("\n")[0], line);
+    }
+  }
   const stale = await run(await worker(`PASS 0/0/0 ${old.slice(0, 7)}`, { profile: "Review - Gemini" }));
   assert.equal(stale.code, GATE_EXIT.staleHash);
   assert.match(stale.err, /hash mismatch \(stale review\)/);
@@ -715,6 +727,45 @@ test("evaluateVerdictGate skips transport-noise lines but still needs PASS H/M/L
 
 // B4: one typed line, independently checked against a branch or the plan bytes.
 const reviewer = { id: "rn-review", labels: { profile: "Review" } };
+test("idea-2770: classify H/M findings in the full reviewer turn, keeping untagged and unknown categories as other", () => {
+  const workerText = [
+    "H/M/L counts below",
+    "H1 [validation] unchecked input",
+    "M1: stale warning",
+    "H2 [race-state] concurrent write",
+    "M2 [weak-test] missing assertion",
+    "M3 [unknown] follow-up",
+    "- **M4** [ui] clipped label",
+    "M5 [docs-scope] outdated example",
+    "L1 [security] low",
+    "VERDICT: FAIL 0/2/5/1 abc1234",
+    "FAIL 2/5/1 abc1234",
+  ].join("\r\n");
+  const record = attestedVerdict({ worker: reviewer, workerText });
+  assert.equal(record.line, "VERDICT: FAIL 0/2/5/1 abc1234");
+  assert.deepEqual(record.findings, [
+    { severity: "H", category: "validation" },
+    { severity: "M", category: "other" },
+    { severity: "H", category: "race-state" },
+    { severity: "M", category: "weak-test" },
+    { severity: "M", category: "other" },
+    { severity: "M", category: "ui" },
+    { severity: "M", category: "docs-scope" },
+  ]);
+});
+
+test("idea-2770: legacy findings default to other without expanding arbitrary counts", () => {
+  const findings = workerText => attestedVerdict({ worker: reviewer, workerText }).findings;
+  assert.deepEqual(findings("**VERDICT:** FAIL m docs:SPEC.md"), [{ severity: "M", category: "other" }]);
+  assert.deepEqual(findings("FAIL 1/1/0/0 abc1234\nH1 [validation] invalid path"), [
+    { severity: "H", category: "validation" }, { severity: "H", category: "other" },
+  ]);
+  assert.deepEqual(findings("PASS 0/0/1 abc1234\nL1: minor"), []);
+  assert.deepEqual(findings("FAIL 9007199254740991/0/0 abc1234"), [
+    { severity: "H", category: "other", count: Number.MAX_SAFE_INTEGER },
+  ]);
+});
+
 test("review prompts specify numeric counts, code ranges and plan content hashes", async () => {
   const { buildDefaultPackNotesMap } = await import("../server/profiles.mjs");
   const notes = buildDefaultPackNotesMap();
