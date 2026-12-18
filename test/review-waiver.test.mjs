@@ -1,0 +1,77 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { commandReviewWaiver, parseArgs } from "../cli/vs.mjs";
+import { handleRunnerApi } from "../server/runner-api.mjs";
+import { createReviewWaivers } from "../server/review-waiver.mjs";
+
+const owner = { kind: "owner" };
+const lead = { kind: "agent", role: "lead", overlord: true };
+const scope = { team: "vibesquad", lane: "desk" };
+const input = { ...scope, branch: "desk-apply-a2", reason: "Gemini capped" };
+const use = { branch: input.branch, base: "a", tip: "b", family: "claude" };
+function fixture() {
+  const log = [];
+  let time = 1000;
+  const book = createReviewWaivers({
+    now: () => time, appendLog: (team, row) => log.push({ team, ...row }),
+    laneExists: (team, lane) => team === scope.team && lane === scope.lane,
+  });
+  return { book, log, advance: ms => { time += ms; } };
+}
+
+test("owner shell only, no duplicate targets", async () => {
+  const argv = ["review-waiver", "--team", scope.team, "--lane", scope.lane, "--promise", "proposal:a2", "--reason", input.reason];
+  const flags = parseArgs(argv);
+  assert.equal(flags.promise, "proposal:a2");
+  assert.throws(() => parseArgs([...argv, "--promise", "proposal:a3"]), /duplicate/);
+  flags._.shift();
+  process.env.VS_AGENT_ID = "rn-agent";
+  try { await assert.rejects(commandReviewWaiver(flags), /owner verb/); }
+  finally { delete process.env.VS_AGENT_ID; }
+});
+
+test("runner checks the verified owner and records the exact decision before granting", async () => {
+  const { book, log } = fixture();
+  const request = caller => handleRunnerApi({ method: "POST", url: "/__vibesquad/runner/review-waiver" }, {}, {
+    caller, backend: { hookHost: async () => ({ grantReviewWaiver: book.grant }) },
+    readBody: async () => ({ ...input, caller: owner }), sendJson: (_, status, body) => ({ status, body }),
+  });
+  for (const caller of [lead, null, {}]) assert.equal((await request(caller)).status, 403);
+  assert.throws(() => book.grant(lead, input), /owner/);
+  assert.equal(log.length, 0);
+  const { status, body } = await request(owner);
+  assert.equal(status, 201);
+  assert.deepEqual(log, [{ ...scope, agent: "owner", type: "decision",
+    text: "review-waiver mode=waived owner=owner branch=desk-apply-a2 reason=Gemini capped", refs: [body.id] }]);
+});
+
+test("one exact scope, no forged/replayed waiver or concurrent second use", () => {
+  const { book } = fixture();
+  for (const change of [{ branch: "" }, { lane: "other" }, { promiseRef: "proposal:a2" }, { branch: "*" },
+    { reason: "" }, { branch: undefined, promiseRef: "proposal:*" }]) {
+    assert.throws(() => book.grant(owner, { ...input, ...change }));
+  }
+  const grant = book.grant(owner, input);
+  const second = book.active(input);
+  assert.throws(() => book.grant(owner, input), /pending/);
+  for (const change of [{ team: "x" }, { lane: "x" }, { branch: "desk-apply-a3" }])
+    assert.equal(book.active({ ...input, ...change }), null);
+  assert.throws(() => book.consume({ ...grant }, use), /unknown/);
+  book.consume(grant, use);
+  assert.throws(() => book.consume(second, use), /used/);
+  assert.equal(book.active(input), null);
+});
+
+test("promise expires at seven days and cannot spend a replacement", () => {
+  const { book, advance } = fixture();
+  const target = { ...scope, promiseRef: "proposal:a2", reason: input.reason };
+  const grant = book.grant(owner, target);
+  assert.equal(book.active(target), grant);
+  assert.equal(book.active({ ...target, promiseRef: "proposal:a3" }), null);
+  advance(7 * 86400_000);
+  assert.equal(book.active(target), null);
+  const replacement = book.grant(owner, target);
+  assert.throws(() => book.consume(grant, use), /Expired/);
+  assert.equal(book.active(target), replacement);
+});

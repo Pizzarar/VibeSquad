@@ -133,6 +133,7 @@ import {
   resolveRegisteredModel,
   supportsRequestModality,
 } from "../provider-registry.mjs";
+import { createReviewWaivers } from "../review-waiver.mjs";
 import { inspectReview, promiseWriters, reviewStamp } from "../review-risk.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
@@ -2160,6 +2161,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
   return function contribute(server: PluginServerContext) {
     // Read per use (mtime-cached): a snapshot here missed lanes registered after load.
     const currentTeams = () => loadTeams();
+    const reviewWaivers = createReviewWaivers({
+      appendLog,
+      laneExists: (team: string, lane: string) => currentTeams().find(t => t.id === team)
+        ?.lanes?.some(l => l.id === lane && !isRemovedLane(l)),
+    });
     const lifetime = new AbortController();
     const timers = new Set<ReturnType<typeof setTimeout>>();
     const stops: (() => void)[] = [];
@@ -6314,6 +6320,7 @@ ${detail}` : text, refs: [d.setId] };
     (dispose as any).scanLogs = scanLogs;
     (dispose as any).watchSets = watch;
     (dispose as any).sweepDoneWorkers = sweepDoneWorkers;
+    (dispose as any).grantReviewWaiver = reviewWaivers.grant;
     (dispose as any).sweepDoneWorkersReport = sweepDoneWorkersReport;
     (dispose as any).sweepStaleDigests = sweepStaleDigests;
     (dispose as any).handoffCoordinator = handoffCoordinator;
