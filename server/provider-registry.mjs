@@ -721,6 +721,7 @@ const providerEntries = {
     models: [
       grokSubRow("grok-4.7", "active", {
         privacyDecision: "Owner, Dec 18, 2026, 4:05 PM ET (idea-2815, via Hub34). Approved automatic Grok Build Review with unverified privacy and no ZDR guarantee.",
+        ...xaiPrior(57, "2026-09-16", { review: 52 }),
         bestRoles: roles(
           ["review", "mid", "medium"], ["review", "normal", "medium"],
           ...["top", "tierA-security", "tierA-invariant"].map(stakes => ["review", stakes, "high"]),

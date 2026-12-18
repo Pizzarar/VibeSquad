@@ -54,6 +54,9 @@ Same rubric as MODEL_RESEARCH_1216.md (C, P, V, E from 0 to 4, weights per role,
 | `xai/grok-4.7` | `implement` | 58 | web | 0 | 2026-09-16 |
 | `xai/grok-4.7` | `pre-check` | 56 | web | 0 | 2026-09-16 |
 | `xai/grok-4.7` | `review` | 52 | web | 0 | 2026-09-16 |
+| `grok-sub/grok-4.7` | `review` | 52 | web | 0 | 2026-09-16 |
+
+The Grok Build 4.7 Review prior reuses the same model's web-based Review estimate. The subscription cohort has zero measured Review outcomes in this research.
 
 These scores are 5 to 25 points under the leaders in the 1216 Implement table (Neon 87, Sonnet 82, Kimi 83, Sol 70). Pre-check at 70/71 matches the existing cheap rung (Hydrogen 70, DeepSeek Flash 69). Not enough evidence for lead, brainstorm, ux-review or art roles.
 

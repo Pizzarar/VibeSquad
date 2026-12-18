@@ -14,6 +14,8 @@ import { ensureLocalToken } from "../server/local-token.mjs";
 import { createContext } from "../server/mcp/tools.mjs";
 import { inspectSpawn } from "./fixtures/inspect-spawn.mjs";
 import { upstreamRespawnPlan } from "../server/hooks/agent-duties.ts";
+import { AGY_CLAUDE_TOP_MODEL } from "../server/model-ids.mjs";
+import { GROK_SUB_POOL } from "../server/provider-registry.mjs";
 
 const project = "studio", lane = "draw";
 const owner = { kind: "owner", id: "owner" };
@@ -381,7 +383,10 @@ for (const mode of ["normal", "tierA", "riskyPath"]) test(`owner CLI binds the $
   ensureLocalToken();
   const before = new Map();
   const { createPlugin } = await import("../server/hooks/agent-duties.ts?b6-" + mode);
-  const stop = createPlugin({ startWatcher: false })({
+  // A fresh Grok reading keeps quota spill from reranking the independent Claude reviewer.
+  const stop = createPlugin({ startWatcher: false,
+    usageProviders: () => [{ id: GROK_SUB_POOL, usedPct: 10, checkedAt: Date.now() }],
+  })({
     before: (name, fn) => { before.set(name, fn); return () => {}; }, on: () => () => {},
   });
   t.after(stop);
@@ -399,6 +404,7 @@ for (const mode of ["normal", "tierA", "riskyPath"]) test(`owner CLI binds the $
         assert.equal(a.labels["vs.review-tip"], f.git("rev-parse", "HEAD"));
         if (mode !== "normal") {
           assert.equal(a.labels.stakes, "tierA-invariant");
+          assert.deepEqual([a.provider, a.model], ["antigravity-cli", AGY_CLAUDE_TOP_MODEL]);
           assert.ok(routed.config.systemPrompt.includes(range()));
         }
         assert.ok(initialPrompt.includes("numeric H/M/L and " + range()));

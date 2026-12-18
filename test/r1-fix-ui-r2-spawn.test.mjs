@@ -153,7 +153,7 @@ test("role+override: model and provider overrides land as picked (not reverted),
         }
         if (!DEFAULT_TIER_LADDER[g.provider].top) continue;
         const rung = await h.spawn(send(key, { stakes: "tierA-invariant", override: { provider: g.provider } }));
-        assert.equal(rung.config.provider, g.provider, `${key} ${g.provider} rung`);
+        assert.equal(rung.config.provider, runnerProviderOf(g.provider), `${key} ${g.provider} rung`);
         const expected = landingPick(role, DEFAULT_TIER_LADDER, "tierA-invariant", { roleKey: key, override: { provider: g.provider } });
         assert.equal(rung.config.model, expected.model, `${key} ${g.provider} rung model`);
       }
@@ -223,7 +223,7 @@ test("Paseo shape (config + env only, no labels): role, role+stakes, role+overri
         if (!DEFAULT_TIER_LADDER[g.provider].top) continue;
         const rung = await h.spawnEnvOnly(send(key, { stakes: "tierA-invariant", override: { provider: g.provider } }), SEAT(key));
         const expected = landingPick(role2, DEFAULT_TIER_LADDER, "tierA-invariant", { roleKey: key, override: { provider: g.provider } });
-        assert.deepEqual([rung.config.provider, rung.config.model], [expected.provider, expected.model], `${key} ${g.provider} rung`);
+        assert.deepEqual([rung.config.provider, rung.config.model], [runnerProviderOf(expected.provider), expected.model], `${key} ${g.provider} rung`);
       }
     }
     const gem = await h.spawnEnvOnly(send("review", { override: { provider: "antigravity-cli" } }));
