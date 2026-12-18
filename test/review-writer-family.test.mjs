@@ -2325,7 +2325,7 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
     await assert.rejects(spawn({ "vs.override-auth-ref": "fake" }), /REVIEW_OVERRIDE_UNAUTHORIZED|unauthorized/i);
     await assert.rejects(spawn({ unit: "other" }), refusal);
     await assert.rejects(spawn({}, { ...caller, lane: "other" }), refusal);
-    await assert.rejects(spawn({ profile: "UX Review" }), refusal);
+    await assert.rejects(spawn({ profile: "UX Review", unit: "other" }), refusal);
     await assert.rejects(spawn({ reviewRange: "master..other" }), refusal);
     await assert.rejects(spawn({}, caller, "post"), /runner refused create/);
     assert.ok(metricLines(env.vsHome).some(t => t.includes("review-waiver released mode=waived")));
@@ -2358,6 +2358,39 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
     assert.equal(await verdict(EV_UNIT, out.labels[CLAUDE_CROSS_LABEL].replace(waiver.id, "fake")), 4);
     evGit(repo, ["branch", "other", tip]);
     assert.equal(await verdict("other"), 4);
+  } finally { h.stop?.(); }
+}));
+
+test("idea-2739: waived UX Review spends one branch grant and queues one spot-check without code verdict authority", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const cards = [];
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED,
+    queueInboxCard: async (body, scope) => cards.push({ body, scope }) });
+  try {
+    await h.attachPaseo(agents);
+    const scope = { team: "vibesquad", lane: "vibesquad" };
+    const caller = { ...scope, kind: "agent", role: "lead", id: "rn-des18" };
+    const spawn = (extra = {}, who = caller) => waiverDispatch(ctx => h.before({ ...ctx, reviewCaller: async () => who }), {
+      config: { title: "UX Review", provider: "claude", cwd: repo }, prompt: "review the UI",
+      labels: LABELS("UX Review", { stakes: "tierA-security", "vs.profile-derived": "provider", ...extra }),
+    });
+    await assert.rejects(spawn({ "vs.review-waiver": "fake" }), REFUSED);
+    const grant = h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, branch: EV_UNIT, reason: "independent families capped" });
+    await assert.rejects(spawn({ unit: "other" }), REFUSED);
+    await assert.rejects(spawn({}, { ...caller, lane: "other" }), REFUSED);
+    const out = await spawn();
+    assert.match(out.labels[CLAUDE_CROSS_LABEL], new RegExp("mode=waived .*scope=waiver:" + grant.id));
+    assert.equal(out.labels["vs.review-tip"], evGit(repo, ["rev-parse", "HEAD"]));
+    assert.equal(out.labels["vs.review-base"], evGit(repo, ["rev-parse", "master"]));
+    await assert.rejects(spawn(), REFUSED);
+    const reviewer = { ...out.config, labels: out.labels, id: out.id };
+    const { isReviewerAgent } = await import("../server/verdict.mjs");
+    assert.equal(isReviewerAgent(reviewer), false);
+    await h.created(reviewer);
+    await h.created(reviewer);
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].scope.meta.claudeCross.mode, "waived");
+    assert.match(cards[0].body.ideas[0], /spot-check after merge.*mode=waived/);
   } finally { h.stop?.(); }
 }));
 

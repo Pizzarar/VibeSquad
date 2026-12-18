@@ -3032,7 +3032,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (risk?.elevated && risk.tip) {
             try {
               const families = await promiseWriters(cwd, writerLabels, risk, await loadAgents());
-              if (isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name })) {
+              // UX Review shares Review routing and waiver consumption, but cannot attest a code verdict.
+              // Require consistent role hints so a stray UX label cannot qualify a different profile.
+              const uxReview = requestedProfileName && matchedReview && (!rawRole || rawRole === "worker") &&
+                [requestedProfileName, reqLabels.profile, env?.VS_PROFILE].filter(Boolean)
+                  .every(name => roleNameHit(name, spawnRoles)?.key === "ux-review");
+              if (uxReview || isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name })) {
                 waiver = await matchReviewWaiver(reviewWaivers, { reviewCaller, labels: reqLabels, env, cwd, review: risk });
               }
               promise = { families, branch: risk.branch, tip: risk.tip };
