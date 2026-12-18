@@ -1,3 +1,4 @@
+import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
 import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
@@ -53,7 +54,7 @@ type Props = {
   onConference?: () => void;
   /** `⋯` drawer slot for "Pair Another Device / Paired Devices". E4b fills it. */
   pairSlot?: ReactNode;
-  onSuccessor: (id: string, profileName?: string) => void;
+  onSuccessor: OpenSuccessor;
   onHandoffCreated: (id: string) => void;
   onSpinUp: (pin: Pin, profile?: string) => void;
   onSpinUpOverlord: (view: TeamView, profileName?: string) => void;
@@ -309,21 +310,21 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   if (shown === "overlord") {
     const m = zones.overlord.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly pinDecisions onClose={() => {}} onSuccessor={(profile) => onSuccessor(m.agent.id, profile)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly pinDecisions onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
       <Empty what="No Overlord is on duty for this Squad." action="Start Overlord" busy={overlordBusy} onAction={view && overlordProfile ? () => onSpinUpOverlord(view, overlordProfile) : undefined} />
     );
   } else if (shown === "riffbot") {
     const m = zones.riffbot.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={(profile) => onSuccessor(m.agent.id, profile)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
       <Empty what="RiffBot isn't running yet." action="Start RiffBot" onAction={zones.hub && defaultProv ? () => onSpinUp(zones.hub!, brainstormProfile(zones.hub!.lane.id)) : undefined} />
     );
   } else if (shown === "bugs") {
     const m = bugs.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={(profile) => onSuccessor(m.agent.id, profile)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : bugs.pin ? (
       <Empty what="Bugs isn't running yet." action="Start Bugs" onAction={defaultProv ? () => onSpinUp(bugs.pin!, brainstormProfile(bugs.pin!.lane.id)) : undefined} />
     ) : (
@@ -331,7 +332,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
     );
   } else {
     body = buddy ? (
-      <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly onClose={() => {}} onSuccessor={(profile) => onSuccessor(buddy.agent.id, profile)} />
+      <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(buddy.agent.id, profile, draft)} />
     ) : (
       <Empty what={`@${buddyLane} Buddy isn't running.`} action="" />
     );
