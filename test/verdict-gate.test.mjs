@@ -581,9 +581,22 @@ test("vs verdict <reviewer> --branch <b>: real runner + real git: PASS on the ti
   const pass = await run(await worker(`PASS 0/0/1 ${tip.slice(0, 7)}\nL1: nit`, { profile: "Review - Gemini" }));
   assert.equal(pass.code, 0, pass.err);
   assert.equal(pass.out.split("\n")[0], `PASS 0/0/1 ${tip.slice(0, 7)}`, "prints the verdict line");
-  const corrected = await run(await worker(`PASS ${tip} 0/0/4\nFindings below.\nPASS 0/0/4 ${tip}`, { profile: "Review - Gemini" }));
-  assert.equal(corrected.code, GATE_EXIT.pass, corrected.err);
-  assert.equal(corrected.out.split("\n")[0], `PASS 0/0/4 ${tip}`);
+  // idea-2718: only the corrected line can authorize the tip. FAIL still wins anywhere.
+  const malformed = `PASS ${tip} 0/0/4`;
+  const valid = `PASS 0/0/4 ${tip}`;
+  const failure = `FAIL 1/0/4 ${tip}`;
+  for (const [message, code, line] of [
+    [`${malformed}\nFindings below.\n${valid}`, GATE_EXIT.pass, valid],
+    [`${malformed}\nPASS 0/4 ${tip}`, GATE_EXIT.noVerdict, ""],
+    [`${malformed}\n${failure}`, GATE_EXIT.fail, failure],
+    [`${failure}\n${malformed}\n${valid}`, GATE_EXIT.fail, failure],
+    [`${malformed}\n${valid}\n${failure}`, GATE_EXIT.fail, failure],
+    [`FAIL ${tip} 1/0/4\n${valid}`, GATE_EXIT.noVerdict, ""],
+  ]) {
+    const result = await run(await worker(message, { profile: "Review - Gemini" }));
+    assert.equal(result.code, code, `${message}\n${result.err}`);
+    assert.equal(result.out.split("\n")[0], line, message);
+  }
   const fail = await run(await worker(`FAIL 1/0/0 ${tip.slice(0, 7)}\nH1: bug`, { profile: "Review - Gemini" }));
   assert.equal(fail.code, GATE_EXIT.fail);
   assert.match(fail.err, /REFUSED: FAIL/);
