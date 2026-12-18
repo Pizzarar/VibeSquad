@@ -586,7 +586,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
           </Modal>
         )}
         <div className="phone-chat">
-          <div key="decide" className="phone-decide-host" style={{ display: shown === "decide" ? "flex" : "none", flexDirection: "column" }}>
+          <div key="decide" style={{ display: shown === "decide" ? "flex" : "none", flexDirection: "column" }}>
             <PhoneOwnerActions teamIds={teamIds} nameOf={teamName} />
           </div>
           {shown !== "decide" && body}
