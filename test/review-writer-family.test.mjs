@@ -2502,3 +2502,49 @@ test("idea-2726: writer relabelling cannot extend a promise waiver to another br
     await assert.rejects(spawn(promiseRef), REFUSED);
   } finally { h.stop?.(); }
 }));
+
+test("idea-2739: spawn_worker defers stranded writer previews to live admission, including no grant", withEnv(async env => {
+  const { repo } = evFixture(env);
+  const scope = { team: "vibesquad", lane: "desk" };
+  const teams = [{ id: scope.team, lanes: [{ id: scope.lane }] }];
+  writeFileSync(join(env.vsHome, "teams.json"), JSON.stringify({ teams }));
+  saveRoles({ review: { providers: ["claude"] }, implement: { providers: ["claude"] } });
+  const caller = { ...scope, id: "rn-desk", role: "lead", kind: "agent" };
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+  let attempts = 0;
+  let unavailable = false;
+  const backend = {
+    fetchAgents: async () => ({ entries: [] }),
+    createAgent: req => {
+      attempts++;
+      if (unavailable) {
+        const offline = new RunnerBackend({ hooks: false, client: {
+          requireRunning: async () => {}, request: async () => assert.fail("must not post without admission"),
+        } });
+        return offline.createAgent(req);
+      }
+      return waiverDispatch(ctx => {
+        assert.equal(ctx.request.labels["vs.require-review-coverage"], undefined);
+        return h.before({ ...ctx, reviewCaller: async () => caller });
+      }, req);
+    },
+  };
+  const ctx = createContext({
+    ...verifiedIdentity({ ...scope, agentId: caller.id, role: caller.role }, { backend, teams }),
+    env: { VIBESQUAD_HOME: env.vsHome }, teams, cwd: repo, readCaps: async () => ({}),
+    loadProfiles: async () => DEFAULT_PACK_PROFILES, withBackend: async (_, fn) => fn(backend), writeLog: async () => {},
+  });
+  const spawn = () => callTool(ctx, "spawn_worker", {
+    title: "Apply", profile: "Implement", provider: "claude", prompt: "Implement Apply",
+    stakes: "tierA-security", stakesReason: "Apply authorization", labels: { "vs.allow-main-checkout": "1" },
+  });
+  try {
+    await assert.rejects(spawn(), { code: "NO_ELIGIBLE_REVIEWER" });
+    assert.equal(attempts, 1);
+    h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, branch: EV_UNIT, reason: "capped" });
+    assert.equal((await spawn()).id, "rn-apply-review");
+    assert.equal(attempts, 2);
+    unavailable = true;
+    await assert.rejects(spawn(), { code: "NO_ELIGIBLE_REVIEWER", status: 503 });
+  } finally { h.stop?.(); }
+}));
