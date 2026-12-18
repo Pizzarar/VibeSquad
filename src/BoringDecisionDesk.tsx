@@ -1194,6 +1194,67 @@ function OwnerActionCard({ item, onSweep, onCatchUp, onWaiver }: {
   );
 }
 
+const DECISION_CARD_ID_PREFIX = "boring-decision-card-";
+
+/** Typed owner action cards (OA1-OA4) in the store: what the phone shell's Decide tab hosts (idea-2800). */
+export function useOwnerActionItems(): DecisionItem[] {
+  const items = useOpenDecisions();
+  return useMemo(() => items.filter((item) => classifyDecisionRow(item) === "action"), [items]);
+}
+
+/**
+ * Phone Decide surface (idea-2800): the same OwnerActionCard (same owner-only, preview-hash-bound owner-actions routes)
+ * the desktop Decision Desk hosts, in a single scrolling column. The phone shell mounts no Decision Desk, so without this
+ * a typed action card had no Review / Approve at <=600px.
+ */
+export function PhoneOwnerActions() {
+  useDecisionRefresh();
+  const items = useOwnerActionItems();
+  const [notes, setNotes] = useState<{ id: number; text: string; warn?: string }[]>([]);
+  const note = (text: string, warn?: string) => setNotes((rows) => [...rows, { id: rows.length ? rows[rows.length - 1].id + 1 : 1, text, warn }]);
+  const after = () => void refreshDecisions();
+  return (
+    <div className="phone-actions" data-testid="phone-actions">
+      {notes.map((row) => (
+        <div key={row.id} className="boring-decision-card boring-owner-action" role="status" data-testid="phone-action-result">
+          <strong>{row.text}</strong>
+          {row.warn && <div className="boring-owner-alert" role="alert">{row.warn}</div>}
+          <div className="boring-decision-choices">
+            <button type="button" className="boring-decision-dismiss" onClick={() => setNotes((rows) => rows.filter((r) => r.id !== row.id))}>Close</button>
+          </div>
+        </div>
+      ))}
+      {items.length === 0 && notes.length === 0 && <div className="phone-actions-empty muted" data-testid="phone-actions-empty">No owner actions waiting.</div>}
+      {items.map((item) => (
+        <article key={item.id} className="boring-decision-card" id={`${DECISION_CARD_ID_PREFIX}${item.id}`} data-testid={`${DECISION_CARD_ID_PREFIX}${item.id}`} data-row-type="action">
+          <div className="boring-decision-card-meta">
+            <span className="boring-decision-age">{item.squadName ?? item.squad}{item.lane ? ` · ${item.lane.replace(/^@/, "")}` : ""}</span>
+          </div>
+          <div className="boring-decision-ask">{item.ask}</div>
+          <OwnerActionCard
+            item={item}
+            onSweep={(r) => {
+              const failed = r.outcomes.filter((o) => o.action !== "removed" && o.action !== "kept").length;
+              note(`Sweep ${r.project}: ${r.outcomes.filter((o) => o.action === "removed").length} deleted · ${r.outcomes.filter((o) => o.action === "kept").length} kept${failed ? ` · ${failed} failed` : ""}${r.retryReason ? ". Review the sweep again to retry." : ""}`,
+                r.auditWarning ? "The sweep result could not be recorded. Ask the lead to check the squad log." : undefined);
+              after();
+            }}
+            onCatchUp={(r) => {
+              note(r.error ?? `Catch-up finished. Master ${r.target.targetSha.slice(0, 8)} · recovery ${r.target.recoveryRef}`,
+                r.auditWarning ? "The catch-up result could not be recorded. Ask the lead to check the squad log." : undefined);
+              after();
+            }}
+            onWaiver={(r) => {
+              note(`Waiver granted · ${r.target.team} · ${r.target.lane} · ${waiverScope(r.target)} · expires ${etDateTime(r.expires)}`, r.auditWarning);
+              after();
+            }}
+          />
+        </article>
+      ))}
+    </div>
+  );
+}
+
 const WAIVER_API = "/__vibesquad/runner/review-waiver";
 
 function ReviewWaivers({ result, onRevoke }: { result: WaiverResult | null; onRevoke: () => void }) {
@@ -1326,7 +1387,6 @@ function ReviewWaivers({ result, onRevoke }: { result: WaiverResult | null; onRe
   );
 }
 
-const DECISION_CARD_ID_PREFIX = "boring-decision-card-";
 
 function revealDecisionCard(id: string, openDeferred: () => void): HTMLElement | null {
   const card = document.getElementById(id);

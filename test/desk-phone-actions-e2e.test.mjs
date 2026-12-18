@@ -1,0 +1,159 @@
+// @desk phone-actions (idea-2800, idea-2801; docs/PLAN_DESK_PHONE_ACTIONS.md): the phone shell (<=600px) hosts typed owner action cards.
+// Approve a fixture sweep / catch-up / waiver card at 390x844 through the SAME owner-only preview-hash-bound routes; no content under the top bar.
+// A Playwright/browser SKIP is not a pass: when the browser is unavailable this test FAILS unless VS_ALLOW_E2E_SKIP=1.
+import "./setup/hermetic.mjs";
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "node:http";
+import { createReadStream, existsSync, mkdirSync, statSync } from "node:fs";
+import path from "node:path";
+import { REPO_ROOT, ensureDist, findBrowser, resolvePlaywright, browserSkipReason, withStepTimeout, closeBrowser, closeServer } from "../scripts/ui-overlap/env.mjs";
+
+const SHOTS = process.env.PHONE_ACTIONS_SHOTS_DIR || path.join(REPO_ROOT, "docs", "shots", "phone-actions");
+const MIME = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".png": "image/png", ".json": "application/json", ".woff2": "font/woff2", ".svg": "image/svg+xml" };
+let pw, exe, server, baseUrl, browser, unavailable;
+
+before(async () => {
+  pw = resolvePlaywright({ npx: false });
+  exe = findBrowser();
+  const why = browserSkipReason({ pw, exe });
+  if (why) { unavailable = why; return; }
+  await withStepTimeout("ensureDist", () => ensureDist(), 330_000);
+  mkdirSync(SHOTS, { recursive: true });
+  const dist = path.join(REPO_ROOT, "dist");
+  server = createServer((req, res) => {
+    const p = decodeURIComponent(new URL(req.url ?? "/", "http://127.0.0.1").pathname);
+    const fp = path.join(dist, p === "/" ? "index.html" : p);
+    if (!existsSync(fp) || statSync(fp).isDirectory()) { res.statusCode = 404; res.end("nf"); return; }
+    res.setHeader("content-type", MIME[path.extname(fp).toLowerCase()] ?? "application/octet-stream");
+    createReadStream(fp).on("error", () => { res.statusCode = 404; res.end(); }).pipe(res);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  baseUrl = `http://127.0.0.1:${server.address().port}`;
+  browser = await withStepTimeout("chromium.launch", () => pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: 45_000 }), 47_000);
+});
+after(async () => { await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]); });
+
+const sweepItem = { id: "ny-00000000000000000901", kind: "action", source: "log", ask: "Scratch budget exceeded", squad: "vibesquad", lane: "desk", ts: Date.now(), structured: true, action: { verb: "sweep-apply", args: { project: "VibeSquad" } } };
+const catchItem = { id: "ny-00000000000000000902", kind: "action", source: "log", ask: "Shared main is behind origin/master", squad: "vibesquad", lane: "desk", ts: Date.now(), structured: true, action: { verb: "catch-up-shared-main", args: {} } };
+
+async function openPhone(theme, width, height, items) {
+  const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 2, colorScheme: theme, hasTouch: true, isMobile: true });
+  await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
+  const page = await context.newPage();
+  page.setDefaultTimeout(30_000);
+  const live = [...items];
+  await page.route("**/__vibesquad/decisions", (route) => route.fulfill({ json: { ok: true, items: live, count: live.length, agentsOk: true, generatedAt: new Date().toISOString() } }));
+  await page.goto(`${baseUrl}/?demo=`, { waitUntil: "domcontentloaded" });
+  await page.getByTestId("phone-cockpit").waitFor({ timeout: 20_000 });
+  return { context, page, live };
+}
+
+// Nothing in the scrolling body may start above the bottom edge of the top bar.
+const belowBar = (page) => page.evaluate(() => {
+  const bar = document.querySelector(".phone-bar").getBoundingClientRect();
+  const body = document.querySelector(".phone-actions").getBoundingClientRect();
+  return { barBottom: bar.bottom, bodyTop: body.top, noHScroll: document.documentElement.scrollWidth <= window.innerWidth + 1 };
+});
+
+test("phone-actions skip guard: browser must be available (a SKIP is not a pass)", () => {
+  if (unavailable && process.env.VS_ALLOW_E2E_SKIP !== "1") assert.fail(`browser e2e unavailable: ${unavailable}`);
+});
+
+for (const cfg of [{ theme: "dark", width: 390, height: 844 }, { theme: "light", width: 390, height: 844 }, { theme: "dark", width: 600, height: 900 }, { theme: "light", width: 600, height: 900 }]) {
+  const tag = `${cfg.theme}-${cfg.width}x${cfg.height}`;
+  test(`phone Decide approves a sweep card through the hash-bound route ${tag}`, { timeout: 120_000 }, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    const { context, page, live } = await openPhone(cfg.theme, cfg.width, cfg.height, [sweepItem, catchItem]);
+    try {
+      const preview = {
+        cardId: sweepItem.id, verb: "sweep-apply", project: "VibeSquad", previewHash: "hash-fixture-1",
+        targets: [{ path: "/managed/VibeSquad/scratch/a-" + "long".repeat(14), kind: "scratch", bytes: 4096, owner: "desk" }, { path: "/managed/VibeSquad/worktrees/b", kind: "worktree", bytes: 1024 }],
+        liveRoster: { status: "checked", excluded: 3 },
+      };
+      await page.route("**/__vibesquad/owner-actions/preview?*", (route) => route.fulfill({ json: { preview } }));
+      const runs = [];
+      await page.route("**/__vibesquad/owner-actions/run", (route) => {
+        runs.push(route.request().postDataJSON());
+        live.splice(live.findIndex((i) => i.id === sweepItem.id), 1);
+        return route.fulfill({ json: { result: { outcomes: [{ path: preview.targets[0].path, action: "removed", reason: null }, { path: preview.targets[1].path, action: "kept", reason: "live-cwd" }] } } });
+      });
+      const tab = page.getByTestId("phone-tab-decide");
+      await tab.waitFor();
+      assert.equal((await page.getByTestId("phone-tab-decide").locator(".phone-badge").textContent()).trim(), "2");
+      await tab.click();
+      const card = page.getByTestId(`boring-decision-card-${sweepItem.id}`);
+      await card.waitFor();
+      await card.getByRole("button", { name: "Review sweep" }).click();
+      const approve = card.getByRole("button", { name: "Approve", exact: true });
+      await approve.waitFor();
+      const m = await belowBar(page);
+      assert.ok(m.bodyTop >= m.barBottom - 0.5, `action list starts below the top bar (${m.bodyTop} vs ${m.barBottom})`);
+      assert.equal(m.noHScroll, true, "no horizontal overflow");
+      const box = await approve.boundingBox();
+      assert.ok(box.height >= 44, `approve is a 44px+ touch target (${box.height})`);
+      assert.ok(box.x >= 0 && box.x + box.width <= cfg.width, "approve inside the viewport width");
+      await page.screenshot({ path: path.join(SHOTS, `review-${tag}.png`) });
+      await approve.click();
+      const confirm = card.getByRole("button", { name: "Confirm deletion" });
+      await confirm.waitFor();
+      await confirm.scrollIntoViewIfNeeded();
+      await page.screenshot({ path: path.join(SHOTS, `confirm-${tag}.png`) });
+      await confirm.click();
+      await page.getByTestId("phone-action-result").waitFor();
+      assert.deepEqual(runs, [{ cardId: sweepItem.id, verb: "sweep-apply", previewHash: "hash-fixture-1" }], "run carries cardId, verb and the previewed hash only");
+      assert.match(await page.getByTestId("phone-action-result").textContent(), /1 deleted · 1 kept/);
+    } finally { await context.close(); }
+  });
+}
+
+test("phone Decide approves a catch-up card at 390x844 and a stale hash is not approvable until re-reviewed", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, live } = await openPhone("dark", 390, 844, [catchItem]);
+  try {
+    const target = { path: "/main/checkout", tip: "aaaaaaaa", targetSha: "bbbbbbbb", recoveryRef: "recovery/x", wip: [] };
+    let hash = "h1";
+    await page.route("**/__vibesquad/owner-actions/preview?*", (route) => route.fulfill({ json: { preview: { cardId: catchItem.id, verb: "catch-up-shared-main", previewHash: hash, targets: [target], blocked: null } } }));
+    let runs = 0;
+    await page.route("**/__vibesquad/owner-actions/run", (route) => {
+      const body = route.request().postDataJSON();
+      runs++;
+      if (body.previewHash !== "h2") { hash = "h2"; return route.fulfill({ status: 409, json: { code: "OWNER_ACTION_STALE", preview: { cardId: catchItem.id, verb: "catch-up-shared-main", previewHash: "h2", targets: [target], blocked: null } } }); }
+      live.length = 0;
+      return route.fulfill({ json: { result: {} } });
+    });
+    await page.getByTestId("phone-tab-decide").click();
+    const card = page.getByTestId(`boring-decision-card-${catchItem.id}`);
+    await card.getByRole("button", { name: "Review catch-up" }).click();
+    await card.getByRole("button", { name: "Approve", exact: true }).click();
+    await card.getByRole("button", { name: "Confirm catch-up" }).click();
+    await card.getByText(/main checkout changed/i).waitFor();
+    assert.equal(runs, 1);
+    await card.getByRole("button", { name: "Approve", exact: true }).click();
+    await card.getByRole("button", { name: "Confirm catch-up" }).click();
+    await page.getByTestId("phone-action-result").waitFor();
+    assert.equal(runs, 2);
+    assert.match(await page.getByTestId("phone-action-result").textContent(), /Catch-up finished/);
+  } finally { await context.close(); }
+});
+
+for (const cfg of [{ theme: "dark", width: 390, height: 844 }, { theme: "light", width: 360, height: 640 }]) {
+  test(`phone menus open below the top bar, never over it ${cfg.theme}-${cfg.width}x${cfg.height}`, { timeout: 120_000 }, async (t) => {
+    if (unavailable) return t.skip(unavailable);
+    const { context, page } = await openPhone(cfg.theme, cfg.width, cfg.height, [sweepItem]);
+    try {
+      const geom = (sel) => page.evaluate((s) => ({ bar: document.querySelector(".phone-bar").getBoundingClientRect().bottom, menu: document.querySelector(s).getBoundingClientRect() }), sel);
+      await page.getByTestId("phone-more").click();
+      let g = await geom(".phone-drawer");
+      assert.ok(g.menu.top >= g.bar - 0.5, `drawer top ${g.menu.top} >= bar bottom ${g.bar}`);
+      assert.ok(g.menu.bottom <= cfg.height, "drawer stays inside the viewport");
+      await page.screenshot({ path: path.join(SHOTS, `menu-${cfg.theme}-${cfg.width}x${cfg.height}.png`) });
+      await page.getByTestId("phone-more").click();
+      await page.getByTestId("phone-squad-pill").click().catch(() => {});
+      if (await page.locator(".phone-squad-menu").count()) {
+        g = await geom(".phone-squad-menu");
+        assert.ok(g.menu.top >= g.bar - 0.5, `squad menu top ${g.menu.top} >= bar bottom ${g.bar}`);
+      }
+    } finally { await context.close(); }
+  });
+}

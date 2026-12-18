@@ -188,7 +188,9 @@ test("E1b: top safe-area inset applied once on the cockpit (App's .app padding i
   assert.ok(css.includes('.phone-cockpit[data-android="true"] { --phone-safe-top: max(env(safe-area-inset-top, 0px), 28px); }'));
   assert.ok(css.includes("padding: calc(8px + var(--phone-safe-top, 0px)) 10px 8px;"));
   const menu = css.slice(css.indexOf(".phone-squad-menu, .phone-drawer {"));
-  assert.ok(menu.slice(0, 120).includes("top: calc(58px + var(--phone-safe-top, 0px));"));
+  // idea-2801: menus anchor to the measured bar bottom (set by PhoneCockpit), not a fixed offset that sat inside the bar.
+  assert.ok(menu.slice(0, 600).includes("top: var(--phone-bar-bottom, calc(61px + var(--phone-safe-top, 0px)));"));
+  assert.ok(tsx.includes('setProperty("--phone-bar-bottom"'));
   const sheet = css.slice(css.indexOf(".phone-bug-sheet {"), css.indexOf(".phone-bug-sheet .btn"));
   assert.ok(sheet.includes("calc(12px + env(safe-area-inset-bottom, 0px))"));
   // phone shell returns before the .app wrapper, so .app's own inset cannot double up
