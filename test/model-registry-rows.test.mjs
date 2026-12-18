@@ -146,7 +146,8 @@ test("default role priors have offline row anchors and do not claim a priced coh
   }
   const warnings = [];
   assert.deepEqual(validateModelRegistry({ priceFor, now: Date.parse("2026-12-16"), warn: w => warnings.push(w) }), []);
-  assert.equal(warnings.length, 70);
+  assert.equal(warnings.length, 80);
+  assert.equal(warnings.filter(w => w.startsWith("xai/")).length, 10);
   assert.ok(warnings.every(w => w.includes("stale research asOf")));
 });
 

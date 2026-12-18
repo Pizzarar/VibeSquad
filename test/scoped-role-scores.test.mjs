@@ -21,13 +21,15 @@ const sonnet = "claude-sonnet-5-5";
 const carbon = "gemini-4-carbon";
 const now = Date.parse("2026-12-16T20:13:45.942Z");
 
+const cells = line => line.split("|").slice(1, -1).map(s => s.replaceAll("`", "").trim());
+
 test("reviewed 1216 table covers every supported pair and exact primary and web anchors", () => {
   const path = "docs/lanes/usage/MODEL_RESEARCH_1216.md";
   const lines = readFileSync(new URL("../" + path, import.meta.url), "utf8").split(/\r?\n/);
-  const cells = line => line.split("|").slice(1, -1).map(s => s.replaceAll("`", "").trim());
   const proposals = lines.slice(176, 273).map(cells);
   const anchors = lines.slice(276, 291).map(cells);
   const pairs = modelRows().flatMap(row => {
+    if (row.scoreSource?.startsWith("docs/lanes/usage/MODEL_RESEARCH_1218.md#")) return [];
     const supported = ROLE_KEYS.filter(key => row.status === "active" &&
       row.bestRoles.some(b => b.role === "*" || b.role === key));
     assert.deepEqual(Object.keys(row.roleScores ?? {}).sort(), supported.sort(), row.id);
@@ -51,6 +53,22 @@ test("reviewed 1216 table covers every supported pair and exact primary and web 
       assert.equal(file, path);
       assert.equal(cells(lines[Number(line) - 1])[0], id);
     }
+  }
+});
+
+test("1218 xAI web priors match exactly the ten researched cells without measured scores", () => {
+  const path = "docs/lanes/usage/MODEL_RESEARCH_1218.md";
+  const lines = readFileSync(new URL("../" + path, import.meta.url), "utf8").split(/\r?\n/);
+  const proposals = lines.slice(46, 56).map(cells);
+  const rows = modelRows().filter(row => row.id.startsWith("xai/"));
+  assert.equal(rows.flatMap(row => Object.keys(row.roleScores ?? {})).length, 10);
+  for (const [id, role, score, basis, n, asOf] of proposals) {
+    const row = registryRow(id);
+    assert.ok(["watch", "off"].includes(row.status));
+    assert.equal(row.measuredScores, undefined);
+    assert.equal(row.scoreSource, path + "#L" + (47 + proposals.findIndex(([model]) => model === id)));
+    assert.deepEqual(effectiveRoleScore(row, role, normal),
+      { score: Number(score), basis, n: Number(n), asOf, scoreSource: row.scoreSource }, id + "/" + role);
   }
 });
 
