@@ -998,6 +998,7 @@ export function crossLineBlocker({ waived = false, family = "", writers = [], wr
   const fam = canonicalFamily(family);
   if (!fam || !Array.isArray(writers) || !writers.includes(fam)) return `writer-not-${fam || "?"}`;
   if (writersUnresolved) return "writer-family-unknown";
+  // Waive only independence. The caller still checks the actual reviewer model, tier and availability.
   if (waived && isTierAStakes(stakes)) return "";
   const capped = capRouteFamilies(caps);
   const open = crossCapFamilies(fam, stakesTier(stakes) ?? "mid").filter((f) => !disabled.has(f) && !capped.has(f));
@@ -1104,14 +1105,14 @@ export function claudeCrossVerdict(opts = {}) {
  */
 export const CLAUDE_CROSS_LABEL = "vs.claude-cross";
 
-/** idea-2217: the claude-cross mode token ("self" only when said; anything else is "cross", the idea-1798 grant). */
+/** Only explicit self or owner-waived stamps change the legacy cross mode. */
 const crossMode = (mode) => (mode === "waived" || mode === "self" ? mode : "cross");
 
 /** B3: a cross-line family token ("" / unknown = claude, the idea-1798 label had none). */
 const crossFamily = (family) => canonicalFamily(family) || DEFAULT_REVIEW_FAMILY;
 
 /**
- * CLAUDE_CROSS_LABEL value: `reviewer=<line> mode=<cross|self> model=<id> writers=<a+b> scope=<s> branch=<b> tip=<sha>`,
+ * CLAUDE_CROSS_LABEL value: `reviewer=<line> mode=<cross|self|waived> model=<id> writers=<a+b> scope=<s> branch=<b> tip=<sha>`,
  * plus ` family=<f>` for a non-Claude cross-line review (B3; a Claude one keeps the idea-1798 text byte for byte).
  * @param {{family?: string, reviewer?: string, mode?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
  */
@@ -1147,7 +1148,7 @@ export function parseClaudeCrossLabel(raw) {
 const capsText = (fam) => (MODEL_FAMILIES[fam]?.legacyCrossMetricCaps ?? crossCapFamilies(fam)).join(",");
 
 /**
- * The `review-writer: claude-cross mode=<cross|self> ...` metric line (idea-2217: mode=self = a same-model review).
+ * The `review-writer: claude-cross mode=<cross|self|waived> ...` metric line (idea-2217: mode=self = a same-model review).
  * B3: a non-Claude family reads `review-writer: cross-line family=<f> mode=...` with that family's caps.
  * @param {{family?: string, reviewer?: string, mode?: string, model?: string, writers?: string[], scope?: string, branch?: string, tip?: string}} [info]
  */
@@ -1518,7 +1519,11 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
 
 // Tier A has one cumulative record. No range filters, first-parent exclusions,
 // cross-line grants or label-only substitutes for missing commit evidence.
-export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, onWriters = (_runs) => {} }) {
+export async function cumulativeWriters(input) {
+  return (await cumulativeWriterEvidence(input)).families;
+}
+
+export async function cumulativeWriterEvidence({ labels, cwd, branches, agents, commits, activityFor }) {
   const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
   const runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents)))];
   const activity = await activityFor(runs);
@@ -1530,6 +1535,5 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
     if (writer.unresolved || !writer.families.length) throw new Error("Unknown Tier A writer family");
     for (const family of writer.families) families.add(family);
   }
-  onWriters?.(judged.runs);
-  return [...families].sort();
+  return { families: [...families].sort(), runs: judged.runs };
 }

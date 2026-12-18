@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { commandReviewWaiver, parseArgs } from "../cli/vs.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
-import { createReviewWaivers } from "../server/review-waiver.mjs";
+import { crossLineVerdict } from "../server/review-writer.mjs";
+import { createReviewWaivers, waiverAudited } from "../server/review-waiver.mjs";
 
 const owner = { kind: "owner" };
 const lead = { kind: "agent", role: "lead", overlord: true };
@@ -58,6 +59,7 @@ test("one exact scope, no forged/replayed waiver or concurrent second use", () =
   for (const change of [{ team: "x" }, { lane: "x" }, { branch: "desk-apply-a3" }])
     assert.equal(book.active({ ...input, ...change }), null);
   assert.throws(() => book.consume({ ...grant }, use), /unknown/);
+  assert.throws(() => book.consume(grant, { ...use, branch: "different" }), /Wrong review chain/);
   book.consume(grant, use);
   assert.throws(() => book.consume(second, use), /used/);
   assert.equal(book.active(input), null);
@@ -74,4 +76,32 @@ test("promise expires at seven days and cannot spend a replacement", () => {
   const replacement = book.grant(owner, target);
   assert.throws(() => book.consume(grant, use), /Expired/);
   assert.equal(book.active(target), replacement);
+});
+
+test("waiver preserves Tier A model floors, unknown-writer refusal and normal caps", () => {
+  const judge = extra => crossLineVerdict({
+    family: "claude", writers: ["claude", "codex"], reviewerModel: "claude-opus-5-5",
+    stakes: "tierA-security", waived: true, ...extra,
+  });
+  assert.equal(judge({}).mode, "waived");
+  assert.equal(judge({ writersUnresolved: true }).reason, "writer-family-unknown");
+  assert.equal(judge({ reviewerModel: "claude-haiku-5-5" }).reason, "tierA-no-haiku");
+  assert.equal(judge({ reviewerModel: "unknown" }).ok, false);
+  assert.match(judge({ stakes: "normal", reviewerModel: "claude-sonnet-5-5" }).reason, /^uncapped:/);
+});
+
+test("only the owner decision and matching server consumption together can attest a promise verdict", () => {
+  const { book, log } = fixture();
+  const promiseRef = "proposal:a2";
+  const grant = book.grant(owner, { ...scope, promiseRef, reason: input.reason });
+  const verify = (rows, review = use) => waiverAudited(rows, { ...scope, labels: scope, id: grant.id,
+    review, family: use.family, branch: use.branch });
+  assert.equal(verify(log), false);
+  assert.throws(() => book.consume(grant, { ...use, promiseRef: "proposal:other" }), /Wrong review chain/);
+  book.consume(grant, { ...use, promiseRef });
+  assert.equal(verify(log), true);
+  assert.equal(verify(log.slice(1)), false);
+  assert.equal(verify([{ ...log[0], agent: "rn-fake" }, log[1]]), false);
+  assert.equal(verify(log, { ...use, base: "different" }), false);
+  assert.equal(verify(log, { ...use, tip: "different" }), false);
 });

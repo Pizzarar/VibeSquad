@@ -2209,6 +2209,8 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
     const waiver = grant({ branch: EV_UNIT });
     await assert.rejects(spawn({ "vs.override-auth-ref": "fake" }), /REVIEW_OVERRIDE_UNAUTHORIZED|unauthorized/i);
     await assert.rejects(spawn({ unit: "other" }), refusal);
+    await assert.rejects(spawn({}, { ...caller, lane: "other" }), refusal);
+    await assert.rejects(spawn({ profile: "UX Review" }), refusal);
     await assert.rejects(spawn({ reviewRange: "master..other" }), refusal);
     const out = await spawn({ unit: EV_UNIT, reviewRange: "master..HEAD" });
     const tip = evGit(repo, ["rev-parse", "HEAD"]);

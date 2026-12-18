@@ -745,7 +745,9 @@ Usage:
   vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>   run a one-shot command on a configured remote Windows host (hosts from <VIBESQUAD_HOME>/remote-hosts.json or VS_REMOTE_HOSTS; none built in) over SSH (idea-1395): PowerShell EncodedCommand by default (strips CLIXML & PQ warnings), --sh raw, per-host slot lock (exit 75 busy, --wait queues, --status shows holder/idle), --timeout kills remote process tree (exit 124), --scratch uses %USERPROFILE%\vs-scratch\<agent-id>\, no env/secrets passed through
   vs stop <agent> [--background]   interrupt an agent's current turn; --background instead stops an IDLE agent's held background shells (whole process trees; it gets a notice on its next input)
   vs review-waiver --team <id> --lane <id> (--branch <name> | --promise proposal:<id>) --reason "<why>"
-    Owner shell only. Allows one same-family Tier A Review dispatch within 7 days or until server restart. Pins still need override authorization. Queues a Gemini spot-check after merge.
+    Owner shell only. One same-family Tier A Review dispatch in the named lane. Expires after 7 days or on server restart.
+    Use the branch checkout. For --promise, a contributing writer on the branch and the Review must carry the same proposal ref.
+    Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
   vs archive <agent>   archive a single agent
   vs scratch create [<unit>] [--host <h>] [--branch <b>] [--project <p>] [--json] | list [--host <h>] [--json] | root   managed scratch keyed by unit (idea-2040): <scratch root>/<project>/<unit> on forge or %USERPROFILE%\\vs-scratch\\<project>\\<unit> on a remote host; the unit defaults to the managed worktree the cwd is in; swept by vs worktree sweep (and the auto-sweep) once the unit's branch merges and its worktree is gone; place .vs-keep at the unit directory root to pin it; each lane owns cleanup when its units close, merge, or are abandoned
   vs temp-ttl --catch-up [--apply] [--days N] [--sample N | --checkpoint <file> [--timeout <sec>]] [--limit N] [--json]   one-time sweep of expired VS scratch dirs (vs-<name>-XXXXXX) in the temp dir: dry run by default (count + bytes by prefix and age); --sample N estimates bytes cheaply, --checkpoint resumes a long exact scan; --apply deletes (owner shell only)
@@ -2801,7 +2803,9 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
         ctx.withBackend({ id }, async b => {
           const roster = await (b.listAgents ?? b.fetchAgents).call(b, { filter: { includeArchived: true, includeBackground: true } });
           return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map(e => e?.agent ?? e);
-        }), (id, review, family) => waiverAudited(readLog(identity), { id, review, family, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane }));
+        }), (waiverId, review, family) => waiverAudited(readLog(identity), {
+          id: waiverId, review, family, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
+        }));
     } catch (error) {
       return finish(GATE_EXIT.notReviewer, error.message);
     }

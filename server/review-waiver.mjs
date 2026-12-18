@@ -15,7 +15,10 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
   const pending = new Map();
   function active(scope) {
     const grant = pending.get(key(scope));
-    if (grant && now() >= grant.issued && now() < grant.expires) return grant;
+    if (grant) {
+      const time = now();
+      if (time >= grant.issued && time < grant.expires) return grant;
+    }
     return null;
   }
   function grant(caller, input) {
@@ -40,10 +43,12 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
 
   // Recheck object identity synchronously at final admission. A concurrent
   // spawn cannot spend a stale lookup or consume a later replacement grant.
-  function consume(waiver, { branch, base, tip, family }) {
+  function consume(waiver, { branch, base, tip, family, promiseRef }) {
     if (!waiver || active(waiver) !== waiver) refuse("Expired, unknown or already used review waiver", 403);
+    if (waiver.branch ? branch !== waiver.branch : promiseRef !== waiver.promiseRef) refuse("Wrong review chain", 403);
+    const target = waiver.branch ? "branch=" + branch : "promise=" + promiseRef;
     appendLog(waiver.team, { agent: "plugin", lane: waiver.lane, type: "metric",
-      text: `review-waiver used mode=waived family=${family} branch=${branch}`, refs: [waiver.id, base, tip] });
+      text: `review-waiver used mode=waived family=${family} branch=${branch}`, refs: [waiver.id, base, tip, target] });
     pending.delete(key(waiver));
   }
   return { grant, active, consume };
@@ -54,7 +59,11 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
 export function waiverAudited(rows, { id, review, family, branch, labels, team, lane }) {
   if (!id || labels.team !== team || labels.lane !== lane || branch.replace(/^origin\//, "") !== review.branch) return false;
   const records = rows.filter(r => r?.lane === lane && r.refs?.[0] === id);
-  return records.some(r => r.type === "decision" && r.agent === "owner" && r.text?.startsWith("review-waiver mode=waived owner=owner ")) &&
-    records.some(r => r.type === "metric" && r.agent === "plugin" && r.refs[1] === review.base && r.refs[2] === review.tip &&
-      r.text === `review-waiver used mode=waived family=${family} branch=${review.branch}`);
+  const used = records.find(r => r.type === "metric" && r.agent === "plugin" && r.refs[1] === review.base && r.refs[2] === review.tip &&
+    r.text === `review-waiver used mode=waived family=${family} branch=${review.branch}`);
+  if (!used) return false;
+  const target = used.refs[3];
+  if (target !== "branch=" + review.branch && !/^promise=proposal:[\w.-]+$/.test(target)) return false;
+  return records.some(r => r.type === "decision" && r.agent === "owner" &&
+    r.text?.startsWith(`review-waiver mode=waived owner=owner ${target} reason=`));
 }
