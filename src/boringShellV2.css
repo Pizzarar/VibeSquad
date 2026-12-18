@@ -140,7 +140,13 @@ html[data-vibe="boring"] .shell-v2-picker-list {
   border-radius: 4px;
   box-shadow: 0 6px 18px #0004;
 }
-html[data-vibe="boring"] .shell-v2-picker-list button { display: grid; width: 100%; gap: 0; text-align: start; justify-items: start; }
+html[data-vibe="boring"] .shell-v2-picker-list button { display: grid; grid-template-columns: minmax(0, 1fr); width: 100%; gap: 0; text-align: start; justify-items: start; }
+html[data-vibe="boring"] .shell-v2-picker-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 html[data-vibe="boring"] .shell-v2-picker-meta { color: var(--text-2); font-size: var(--t-small); }
 html[data-vibe="boring"] .shell-v2-picker-list button[aria-pressed="true"] { outline: 2px solid var(--text-1); outline-offset: -1px; }
 
