@@ -197,6 +197,8 @@ test("sweep: merged + worktree gone is removed; unmerged, live cwd, dirty, unpus
         assert.ok(existsSync(dirs[u]), u);
       }
       assert.equal(by["u-unmerged"].merged, false);
+      assert.equal(by["u-dirty"].merged, false);
+      assert.equal(by["u-unpushed"].merged, false);
       assert.equal(by["u-missing"].merged, null, "branch missing = merged unknown (fail closed)");
       assert.ok(!readScratchRecords(root).some((r) => r.unit === "u-done"), "the removed unit's record is dropped");
       assert.equal(readdirSync(join(root, ".trash")).length, 0, "the trash is emptied");
@@ -842,6 +844,9 @@ test("cli: vs scratch create (unit + branch from the worktree cwd) | list | root
     const made = JSON.parse(run(["scratch", "create", "--json"], wt));
     assert.deepEqual([made.project, made.unit, made.branch, made.path], ["repo", "u1", "u1", join(tmp, "scratch", "repo", "u1")]);
     assert.equal(run(["scratch", "create", "u2", "--project", "repo", "--branch", "feat/u2"], tmp).trim(), join(tmp, "scratch", "repo", "u2"));
+    const review = JSON.parse(run(["scratch", "create", "short-ux-r4", "--json"], wt));
+    assert.equal(review.branch, "u1");
+    assert.equal(JSON.parse(run(["scratch", "create", "short-ux-r4", "--json"], wt)).branch, "u1");
     const rf = join(tmp, "scratch", ".registry", "local", "repo", "u1.json");
     writeFileSync(rf, JSON.stringify({ ...JSON.parse(readFileSync(rf, "utf8")), createdAt: new Date(OLD).toISOString() }));
     assert.match(run(["scratch", "list"], tmp), /repo\/u1 +u1 +merged\(/);
@@ -873,6 +878,7 @@ test("idea-2791: review copies report only after 48h and confirmed source merge 
     git(["clone", "-q", repo, clone], tmp);
     git(["branch", "landed-ux-r2", "landed"], repo);
     make("deleted-review");
+    createLocalScratch({ root, project: "P", unit: "short-ux-r4", branch: "short-ux-r4", repoRoot: repo, agentId: "reviewer", now: OLD });
     make("open-ux-r6");
     make("explicit-review", "landed");
     make("explicit-open-review", "open");
@@ -882,7 +888,9 @@ test("idea-2791: review copies report only after 48h and confirmed source merge 
     make("landed-ux-r3");
     const opts = { root, worktreeRoot, now: ttlFixtureNow(), liveCwds: [], holdersOf: () => [] };
     const check = (extra = {}) => byUnit(sweepScratch({ ...opts, ...extra }));
-    const rows = check();
+    const rows = check({ creatorCwds: new Map([["reviewer", join(worktreeRoot, "P", "open", "subdir")]]) });
+    assert.equal(rows["short-ux-r4"].source, "open");
+    assert.equal(rows["short-ux-r4"].reason, "review-source-unmerged");
     assert.equal(rows["landed-ux5-review"].action, "ttl-eligible");
     assert.equal(rows["landed-ux-r2"].action, "ttl-eligible");
     assert.equal(rows["landed-ux-r2"].reason, "review-source-merged");

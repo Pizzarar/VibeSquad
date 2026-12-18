@@ -727,18 +727,27 @@ function scratchBranchMissing(rec, { git, cache }) {
 }
 
 // idea-2791: an explicit --branch names the source. Older scratch copies
-// recorded the scratch name itself. Strip only known trailing review rounds,
-// never an arbitrary prefix or a card number. This path can ONLY report TTL.
-function reviewSource(rec) {
-  const base = rec.unit.replace(/-(?:review|ux\d*)(?:-(?:review|r\d+))*$/i, "");
-  if (!base || base === rec.unit) return null;
-  return rec.branch === rec.unit ? base : rec.branch;
+// recorded the scratch name itself. Prefer the creator's managed worktree
+// (even after removal), then strip only recognized trailing review rounds.
+const REVIEW_SUFFIX = /-(?:review|ux\d*)(?:-(?:review|r\d+))*$/i;
+export const isReviewScratch = unit => REVIEW_SUFFIX.test(unit);
+
+function reviewSource(rec, creatorCwds, worktreeRoot) {
+  if (!isReviewScratch(rec.unit)) return null;
+  if (rec.branch !== rec.unit) return rec.branch;
+  const cwd = creatorCwds?.get(rec.createdBy);
+  if (worktreeRoot && typeof cwd === "string" && isAbsolute(cwd)) {
+    const rel = relative(join(worktreeRoot, rec.project), cwd);
+    const unit = rel.split(sep)[0];
+    if (!isAbsolute(rel) && unit && unit !== ".." && unit !== rec.unit) return unit;
+  }
+  return rec.unit.replace(REVIEW_SUFFIX, "") || null;
 }
 
 function reviewState(rec, source, { git, cache }) {
   const unknown = { reason: "review-unknown" };
   const { repoRoot, unit } = rec;
-  if (!repoRoot) return unknown;
+  if (!repoRoot || !source) return unknown;
   const ctx = repoContext(cache, repoRoot, git);
   if (!ctx.def?.refs.length || PROTECTED.has(source.toLowerCase()) || source === ctx.def.name) return unknown;
   try {
@@ -965,6 +974,7 @@ function pruneGeneratedUnit(dir, apply) {
  * Sweep managed scratch (idea-2040). The caller holds the sanctuary sweep lock on apply. Options:
  *   root            scratch root (resolveManagedScratchRoot()).
  *   apply           false (default): report only.
+ *   creatorCwds     optional Map of agent id to cwd to resolve legacy review sources.
  *   liveCwds        live agents' cwds; required to apply (null keeps every dir: "live-cwd-unknown").
  *   generatedRepos  repositories whose generated units are considered by the same merge filter.
  *   only            optional (record) => bool: the auto-sweep's merged-unit candidate filter.
@@ -984,6 +994,7 @@ export function sweepScratch({
   root = resolveManagedScratchRoot(),
   apply = false,
   liveCwds,
+  creatorCwds = null,
   git = defaultGit,
   only = null,
   reportTtl = !only,
@@ -1119,7 +1130,7 @@ export function sweepScratch({
         if (!unregistered && !Number.isFinite(t)) return keep("record-unreadable");
         if (now - t < freshGraceMs) return keep("fresh");
       }
-      const source = isLocal && !generated && !unregistered && reviewSource(rec);
+      const source = isLocal && !generated && !unregistered && reviewSource(rec, creatorCwds, wtRootAbs);
       if (source) {
         r.source = source;
         keep("review-ttl");
@@ -1158,7 +1169,10 @@ export function sweepScratch({
       if (latePin) return keep(latePin);
       if (!generated) {
         const dirt = scratchDirt(real, { git });
-        if (dirt.dirty) return keep(dirt.reason);
+        if (dirt.dirty) {
+          Object.assign(r, { merged: false, mergedBy: null });
+          return keep(dirt.reason);
+        }
       }
       if (!apply) {
         if (generated) return Object.assign(r, pruneGeneratedUnit(real, false));
@@ -1459,7 +1473,7 @@ export async function sweepRemoteScratchPhase({
  * `vs scratch list` (forge): every record plus unregistered unit dirs of marked projects, with size (capped walk) and
  * merged state (true | false | null = unknown). Sorted biggest first.
  */
-export function listLocalScratch({ root = resolveManagedScratchRoot(), git = defaultGit, sizeOf = (d) => scratchDirBytes(d), merged = true } = {}) {
+export function listLocalScratch({ root = resolveManagedScratchRoot(), creatorCwds = null, worktreeRoot = resolveManagedWorktreeRoot(), git = defaultGit, sizeOf = (d) => scratchDirBytes(d), merged = true } = {}) {
   const rootAbs = resolve(root);
   if (!existsSync(rootAbs)) return [];
   const rootR = realpathSync.native(rootAbs);
@@ -1477,8 +1491,8 @@ export function listLocalScratch({ root = resolveManagedScratchRoot(), git = def
       row.state = e?.code === "ENOENT" ? "missing" : "escape";
     }
     if (rec.error) row.state = "record-unreadable";
-    else if (merged && reviewSource(rec)) {
-      row.source = reviewSource(rec);
+    else if (merged && isReviewScratch(rec.unit)) {
+      row.source = reviewSource(rec, creatorCwds, worktreeRoot);
       const state = reviewState(rec, row.source, { git, cache });
       Object.assign(row, { merged: null, mergedNote: state.reason });
     } else if (merged) {
