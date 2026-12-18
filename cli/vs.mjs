@@ -37,7 +37,7 @@ import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYo
 export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
-import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
+import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { waiverAudited } from "../server/review-waiver.mjs";
 import { verifyReview } from "../server/review-risk.mjs";
 import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "../server/verdict.mjs";
@@ -684,6 +684,8 @@ Usage:
       [--evidence <evd_id,evidence:evd_id>] [--context <ref>]
     list [--object <ref>] [--version <pv_id>] [--kind <k>] [--status <s>]
     summary --object <ref> | revoke <judgmentId> | scope <judgmentId> <local|broad>
+  vs controller revert-all [--team <id>] [--revision <rev>] [--json]   owner: every one-chat lane of the Squad (default: yours) back to
+    classic in one registry write; idle leads re-prime from their latest checkpoint. A repeat reverts 0 lanes.
   vs scheduler status [<project>] | posture <project> push|maintain|park | resume <project> [push|maintain] [--json]
   vs scheduler hold|unhold <project> [--work-id <id>] [--reason <text>] [--json]
   vs scheduler work list [--project <p>] [--lane <l>] | work show <id> | work checkpoint <id> [--summary <text>] [--next-action <text>] [--last-playable-ref <ref>] [--direction-ref <ref>] [--verification-sha <sha>] [--publish-state in-flight|published|failed] [--json]
@@ -4421,6 +4423,26 @@ function dispatchLines(w) {
   return [`  ${state}  vs scheduler work reset-dispatch ${w.workId} --attempt ${last.id}`];
 }
 
+/**
+ * One Chat W2-1: `vs controller revert-all [--team <id>] [--revision <rev>] [--json]`. Owner verb: every one-chat lane of
+ * the team (default: the caller's team) goes back to classic in one registry write on the server, which re-primes each
+ * idle lead. Idempotent: a repeat reverts 0 lanes and writes nothing.
+ */
+export async function commandController(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
+  const [action, extra] = flags._;
+  if (action !== "revert-all" || extra) throw new Error("usage: vs controller revert-all [--team <id>] [--revision <rev>] [--json]");
+  assertOwnerShell("vs controller revert-all", ctx.env);
+  const teamId = flags.team ? resolveTeam(flags.team).id : resolveIdentity({}).team.id;
+  const body = { op: "revertAllControllers", teamId, ...(flags.revision ? { revision: String(flags.revision) } : {}) };
+  const result = await patchToVsServer(ctx, "/api/teams", body);
+  const reverted = Array.isArray(result.reverted) ? result.reverted : [];
+  if (flags.json) out(JSON.stringify({ teamId: result.teamId ?? teamId, reverted, revision: result.revision }) + "\n");
+  else out(reverted.length
+    ? `${result.teamId ?? teamId}: ${reverted.length} lane(s) back to classic: ${reverted.join(", ")}\n`
+    : `${result.teamId ?? teamId}: no one-chat lanes; nothing to revert\n`);
+  return 0;
+}
+
 export async function commandScheduler(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
   assertOwnerShell("vs scheduler", ctx.env);
   const [action = "status", target, value, extra] = flags._;
@@ -4522,6 +4544,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
 
 export const KNOWN_VERBS = [
   "scheduler",
+  "controller",
   "art",
   "whoami",
   "who",
@@ -4905,6 +4928,7 @@ export function main(argv) {
     if (command === "evidence") return commandEvidence(flags);
     if (command === "judgment") return commandJudgment(flags);
     if (command === "scheduler") return commandScheduler(flags);
+    if (command === "controller") return commandController(flags);
     if (command === "version") {
       if (flags.apply && argv.some(arg => arg.startsWith("--apply="))) throw new Error("use --apply without a value, or omit it for a dry run");
       return commandVersion(flags);

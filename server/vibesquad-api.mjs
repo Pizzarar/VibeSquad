@@ -828,7 +828,9 @@ function handleTeams(req, res, rootDir, opts = {}) {
 }
 
 // B11a: PATCH /api/teams — one folder op (createFolder | renameFolder | deleteFolder | setFolderAsleep | setTeamFolder),
-// applied to the current registry under the teams.json lock. Owner-only like PUT (not in AGENT_WRITE_ALLOWLIST; testers GET only).
+// a lane controller op (setLaneController | revertAllControllers {teamId}: One Chat W2-1, every one-chat lane back to
+// classic in one write), applied to the current registry under the teams.json lock. Owner-only like PUT (not in
+// AGENT_WRITE_ALLOWLIST; testers GET only).
 function handleTeamsPatch(req, res, rootDir, directionTeamId) {
   readBody(req).then(async (op) => {
     let result;

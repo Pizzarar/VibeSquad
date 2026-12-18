@@ -1,0 +1,280 @@
+// One Chat W2-1 (docs/PLAN_ONE_CHAT_W2.md): revertAllControllers puts every one-chat lane of a team back to classic in
+// one registry write, re-primes each idle lead once from its latest checkpoint, and loses no work.
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import fs, { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { getLocalToken } from "../server/auth.mjs";
+import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+import { createIdleLaneKick, startIdleLaneKick } from "../server/idle-lane-kick.mjs";
+import { laneControllerOf, onClassicRestored, patchTeamsRegistryAsync, teamsRevision, validateTeamsBody } from "../server/teams-file.mjs";
+import { checkpointWork, createWork, getWork } from "../server/studio-scheduler.mjs";
+import { commandController, KNOWN_VERBS, parseArgs } from "../cli/vs.mjs";
+
+const lead = lane => ({ id: lane, status: "idle", labels: { team: "site", lane, role: "lead" } });
+const ONE_CHAT = ["art", "web", "ui"];
+// Default caps allow 1 active deliver per project and 2 explore: one of each kind per lane fits.
+const kindOf = lane => lane === "art" ? "deliver" : "explore";
+
+function setup(t) {
+  const homeDir = mkdtempSync(join(tmpdir(), "revert-all-"));
+  const oldHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = homeDir;
+  t.after(() => { process.env.VIBESQUAD_HOME = oldHome; });
+  const file = join(homeDir, "teams.json");
+  const team = {
+    id: "site", direction: { polishStopped: true },
+    lanes: [{ id: "art" }, { id: "web" }, { id: "ui" }, { id: "docs", controller: "classic" }, { id: "plain" }],
+  };
+  const other = { id: "other", lanes: [{ id: "art" }] };
+  writeFileSync(file, JSON.stringify({ teams: [team, other] }));
+  const opts = { homeDir, rootDir: homeDir, appendLog() {} };
+  const patch = op => patchTeamsRegistryAsync(op, homeDir);
+  const setLane = async (teamId, laneId, controller) => {
+    const r = await patch({ op: "setLaneController", teamId, laneId, controller });
+    assert.equal(r.status, 200);
+  };
+  const flipAll = async () => { for (const lane of ONE_CHAT) await setLane("site", lane, "one-chat"); };
+  const revertAll = extra => patch({ op: "revertAllControllers", teamId: "site", ...extra });
+  const registry = () => JSON.parse(readFileSync(file, "utf8"));
+  // Count registry renames (writeRegistryAtomic's single commit point) to prove one write per op.
+  const renames = [];
+  const realRename = fs.renameSync;
+  t.mock.method(fs, "renameSync", (from, to) => {
+    if (to === file) renames.push(to);
+    return realRename(from, to);
+  });
+  const restored = [];
+  t.after(onClassicRestored((f, teamId, laneId) => { if (f === file) restored.push(`${teamId}/${laneId}`); }));
+  return { opts, file, team, other, patch, setLane, flipAll, revertAll, registry, renames, restored };
+}
+
+test("revert-all sets every one-chat lane to explicit classic in one write and reports the lanes", async t => {
+  const { file, flipAll, revertAll, registry, renames, restored } = setup(t);
+  await flipAll();
+  renames.length = 0;
+  const before = teamsRevision(file);
+  // The listener runs after the write: the registry it sees already has every lane back on classic.
+  const seen = [];
+  t.after(onClassicRestored((f, teamId, laneId) => {
+    if (f !== file) return;
+    seen.push([laneId, registry().teams[0].lanes.filter(l => l.controller === "one-chat").length]);
+  }));
+  const r = await revertAll({ revision: before });
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.reverted, ONE_CHAT);
+  assert.equal(r.body.teamId, "site");
+  assert.equal(renames.length, 1);
+  assert.notEqual(r.body.revision, before);
+  assert.equal(r.body.revision, teamsRevision(file));
+  for (const lane of ONE_CHAT) {
+    assert.equal(registry().teams[0].lanes.find(l => l.id === lane).controller, "classic", lane);
+    assert.equal(laneControllerOf("site", lane, registry()), "classic");
+  }
+  assert.deepEqual(restored, ONE_CHAT.map(l => "site/" + l));
+  assert.deepEqual(seen, ONE_CHAT.map(l => [l, 0]));
+});
+
+test("revert-all is idempotent: a repeat reverts 0 lanes, writes nothing and fires no listener", async t => {
+  const { file, flipAll, revertAll, renames, restored } = setup(t);
+  await flipAll();
+  assert.equal((await revertAll()).body.reverted.length, 3);
+  renames.length = 0;
+  restored.length = 0;
+  const bytes = readFileSync(file, "utf8");
+  const rev = teamsRevision(file);
+  const again = await revertAll();
+  assert.equal(again.status, 200);
+  assert.deepEqual(again.body.reverted, []);
+  assert.equal(again.body.revision, rev);
+  // A matching revision on the no-op still answers 200 with the same revision.
+  assert.deepEqual((await revertAll({ revision: rev })).body.reverted, []);
+  assert.equal(renames.length, 0);
+  assert.deepEqual(restored, []);
+  assert.equal(readFileSync(file, "utf8"), bytes);
+});
+
+test("a stale revision is refused with 409 and no write", async t => {
+  const { file, flipAll, revertAll, registry, renames, restored } = setup(t);
+  const stale = teamsRevision(file);
+  await flipAll();
+  renames.length = 0;
+  restored.length = 0;
+  const bytes = readFileSync(file, "utf8");
+  const r = await revertAll({ revision: stale });
+  assert.equal(r.status, 409);
+  assert.equal(r.body.revision, teamsRevision(file));
+  assert.equal(renames.length, 0);
+  assert.deepEqual(restored, []);
+  assert.equal(readFileSync(file, "utf8"), bytes);
+  for (const lane of ONE_CHAT) assert.equal(laneControllerOf("site", lane, registry()), "one-chat");
+});
+
+test("bad and unknown teams are refused without a write", async t => {
+  const { patch, flipAll, renames } = setup(t);
+  await flipAll();
+  renames.length = 0;
+  assert.equal((await patch({ op: "revertAllControllers" })).status, 400);
+  assert.equal((await patch({ op: "revertAllControllers", teamId: "" })).status, 400);
+  assert.equal((await patch({ op: "revertAllControllers", teamId: "nope" })).status, 404);
+  assert.equal(renames.length, 0);
+  // Team ids match case-insensitively, like setTeamPosture.
+  assert.deepEqual((await patch({ op: "revertAllControllers", teamId: "SITE" })).body.reverted, ONE_CHAT);
+});
+
+test("sibling classic lanes, other Squads and team direction are untouched; team controller stays rejected", async t => {
+  const { team, other, setLane, flipAll, revertAll, registry } = setup(t);
+  await flipAll();
+  await setLane("other", "art", "one-chat");
+  const r = await revertAll();
+  assert.deepEqual(r.body.reverted, ONE_CHAT);
+  const after = registry();
+  assert.deepEqual(after.teams[0].direction, team.direction);
+  assert.deepEqual(after.teams[0].lanes.find(l => l.id === "docs"), { id: "docs", controller: "classic" });
+  assert.deepEqual(after.teams[0].lanes.find(l => l.id === "plain"), { id: "plain" });
+  assert.equal(after.teams[0].controller, undefined);
+  assert.deepEqual(after.teams[1], { ...other, lanes: [{ id: "art", controller: "one-chat" }] });
+  assert.equal(laneControllerOf("other", "art", after), "one-chat");
+  // W2-1 does not add a team-level controller: the registry still refuses one.
+  const teams = after.teams.map((t, i) => i === 0 ? { ...t, controller: "one-chat" } : t);
+  assert.throws(() => validateTeamsBody(teams), /controller belongs on a lane/);
+});
+
+test("a throwing listener neither splits the write nor starves the other lanes' listeners", async t => {
+  const { flipAll, revertAll, registry, renames, restored } = setup(t);
+  await flipAll();
+  renames.length = 0;
+  const warn = t.mock.method(console, "warn", () => {});
+  // setup's listener runs before the thrower; `late` runs after it.
+  t.after(onClassicRestored(() => { throw new Error("boom"); }));
+  const late = [];
+  t.after(onClassicRestored((f, teamId, laneId) => late.push(laneId)));
+  const r = await revertAll();
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.reverted, ONE_CHAT);
+  assert.equal(renames.length, 1);
+  for (const lane of ONE_CHAT) assert.equal(laneControllerOf("site", lane, registry()), "classic");
+  assert.deepEqual(restored, ONE_CHAT.map(l => "site/" + l));
+  assert.deepEqual(late, ONE_CHAT);
+  assert.equal(warn.mock.calls.filter(c => /Classic resume listener failed/.test(String(c.arguments[0]))).length, 3);
+});
+
+test("revert-all re-primes each idle lead once from its latest checkpoint, keeps workers and loses no work", async t => {
+  const { opts, flipAll, revertAll } = setup(t);
+  const agents = ONE_CHAT.map(lead);
+  const worker = { id: "writer", status: "running", labels: { team: "site", lane: "art", role: "worker" } };
+  agents.push(worker);
+  const works = {};
+  for (const lane of ONE_CHAT) {
+    works[lane] = await createWork({ project: "site", lane, kind: kindOf(lane), state: "active",
+      ...(lane === "art" ? { writerProvenance: [{ agentId: worker.id }] } : {}) }, opts);
+  }
+  const sent = [];
+  const kick = createIdleLaneKick({
+    rootDir: opts.rootDir, baseHome: opts.homeDir, idleMs: 600_000, listAgents: () => agents,
+    openWork: () => [], armedOwners: () => new Set(), openNeedsYou: () => false,
+    send: (id, text) => sent.push({ id, text }), log() {},
+  });
+  await flipAll();
+  await kick.tick();
+  assert.deepEqual(sent, []);
+  const saved = {};
+  for (const lane of ONE_CHAT) {
+    await checkpointWork(works[lane].workId, { nextAction: "older " + lane }, opts);
+    saved[lane] = await checkpointWork(works[lane].workId, { nextAction: "verify " + lane }, opts);
+  }
+  const state = () => readFileSync(join(opts.homeDir, "studio-scheduler", "state.json"), "utf8");
+  const before = state();
+  const workBefore = Object.fromEntries(ONE_CHAT.map(l => [l, getWork(works[l].workId, opts)]));
+  assert.equal((await revertAll()).body.reverted.length, 3);
+  await kick.tick();
+  await kick.tick();
+  assert.deepEqual(sent.map(s => s.id).sort(), [...ONE_CHAT].sort());
+  for (const lane of ONE_CHAT) {
+    const msg = sent.find(s => s.id === lane).text;
+    assert.match(msg, /Classic control restored/);
+    for (const ref of [works[lane].workId, saved[lane].checkpoints.at(-1).id, "verify " + lane]) assert.ok(msg.includes(ref), lane + " " + ref);
+    assert.ok(!msg.includes("older " + lane), lane);
+  }
+  assert.ok(sent.find(s => s.id === "art").text.includes("- worker writer"));
+  assert.equal(worker.status, "running");
+  // Zero lost work records: scheduler state is byte-identical across the revert.
+  assert.equal(state(), before);
+  for (const lane of ONE_CHAT) assert.deepEqual(getWork(works[lane].workId, opts), workBefore[lane]);
+});
+
+test("production listener catches a revert-all that lands between two ticks, once per lane", async t => {
+  const { opts, flipAll, revertAll } = setup(t);
+  const agents = ONE_CHAT.map(lead);
+  const sent = [];
+  const works = {};
+  for (const lane of ONE_CHAT) works[lane] = await createWork({ project: "site", lane, kind: kindOf(lane), state: "active" }, opts);
+  const runner = {
+    listAgents: () => agents, fetchAgent: async id => ({ agent: agents.find(a => a.id === id) }),
+    sendAgentPrompt: (id, text) => sent.push({ id, text }),
+  };
+  const loop = startIdleLaneKick({ runner, rootDir: opts.rootDir,
+    openNeedsYou: () => false, armedOwners: () => new Set(), openWork: () => [] });
+  t.after(loop.stop);
+  await loop.tick();
+  sent.length = 0;
+  // No tick sees the one-chat window: only the restore listener can tell the kicker.
+  await flipAll();
+  for (const lane of ONE_CHAT) await checkpointWork(works[lane].workId, { nextAction: "go " + lane }, opts);
+  await revertAll();
+  await loop.tick();
+  await loop.tick();
+  assert.deepEqual(sent.map(s => s.id).sort(), [...ONE_CHAT].sort());
+  for (const lane of ONE_CHAT) assert.ok(sent.find(s => s.id === lane).text.includes("go " + lane));
+});
+
+test("owner HTTP PATCH and `vs controller revert-all` CLI; agents are refused", async t => {
+  const { opts, file, flipAll, registry } = setup(t);
+  const api = createVibesquadMiddleware(opts.rootDir, { ...opts, backend: { listAgents: async () => [] },
+    verifyAgent: async ({ id }) => ({ id, team: "site", lane: "art", role: "lead" }) });
+  const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const port = server.address().port;
+  const owner = { "x-vibesquad-token": getLocalToken(), "content-type": "application/json" };
+  const agent = { "content-type": "application/json", "x-vs-agent-id": "rn-test", "x-vs-agent-token": "verified" };
+  const send = (headers, body) => fetch(`http://127.0.0.1:${port}/api/teams`, { method: "PATCH", headers, body: JSON.stringify(body) });
+  await flipAll();
+  for (const headers of [{ "content-type": "application/json" }, agent]) {
+    const r = await send(headers, { op: "revertAllControllers", teamId: "site" });
+    assert.equal(r.status, 403);
+    await r.text();
+  }
+  for (const lane of ONE_CHAT) assert.equal(laneControllerOf("site", lane, registry()), "one-chat");
+  const ok = await send(owner, { op: "revertAllControllers", teamId: "site", revision: teamsRevision(file) });
+  assert.equal(ok.status, 200);
+  assert.deepEqual((await ok.json()).reverted, ONE_CHAT);
+
+  assert.ok(KNOWN_VERBS.includes("controller"));
+  const env = { VIBESQUAD_HOME: process.env.VIBESQUAD_HOME, VIBESQUAD_PORT: port };
+  const cli = async (...args) => {
+    const flags = parseArgs(["controller", ...args]);
+    flags._.shift();
+    let text = "";
+    assert.equal(await commandController(flags, { env }, s => { text += s; }), 0);
+    return text;
+  };
+  await flipAll();
+  const json = JSON.parse(await cli("revert-all", "--team", "site", "--json"));
+  assert.deepEqual(json.reverted, ONE_CHAT);
+  assert.equal(json.teamId, "site");
+  assert.equal(json.revision, teamsRevision(file));
+  assert.match(await cli("revert-all", "--team", "site"), /site: no one-chat lanes; nothing to revert/);
+  await flipAll();
+  assert.match(await cli("revert-all", "--team", "site"), /site: 3 lane\(s\) back to classic: art, web, ui/);
+  await assert.rejects(cli("revert-all", "--team", "site", "--revision", "stale"), /409/);
+  await assert.rejects(cli("revert-all", "--team", "nope"), /404/);
+  await assert.rejects(cli("flip"), /usage: vs controller revert-all/);
+  await assert.rejects(commandController({ _: ["revert-all"], team: "site" }, { env: { VS_AGENT_ID: "rn-test" } }), /owner verb/);
+  await assert.rejects(commandController({ _: ["revert-all"], team: "site" }, { env: { VS_AGENT_TOKEN: "x" } }), /owner verb/);
+});

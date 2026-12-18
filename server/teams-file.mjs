@@ -281,8 +281,10 @@ export async function writeTeamsRegistryAsync(parsed, rootDir = REPO_ROOT) {
  * B11a: one direction or folder edit applied to the CURRENT registry inside the lock, so it never clobbers a concurrent write.
  * `op`: createFolder {name, asleep?} | renameFolder {name, newName} | deleteFolder {name} | setFolderAsleep {name, asleep}
  * | setTeamPosture {teamId, posture} | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}
- * | setLaneController {teamId, laneId, controller}; optional `revision` is checked like a PUT. Returns `{ status, file, prevTeams, body }`
- * (400 bad op, 404 unknown folder/team, 409 duplicate name or stale revision).
+ * | setLaneController {teamId, laneId, controller} | revertAllControllers {teamId}; optional `revision` is checked like a PUT.
+ * Returns `{ status, file, prevTeams, body }` (400 bad op, 404 unknown folder/team, 409 duplicate name or stale revision).
+ * revertAllControllers (One Chat W2-1): every "one-chat" lane of the team goes to explicit "classic" in ONE write; the
+ * restore listener fires once per reverted lane after it. body.reverted lists those lane ids; none left = no write.
  */
 export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverride) {
   if (!op || typeof op !== "object" || Array.isArray(op)) return { status: 400, body: { error: "body must be an object" } };
@@ -301,6 +303,19 @@ export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverr
       if (!lane) return { status: 404, body: { error: "unknown team or lane" } };
       const lanes = team.lanes.map(l => l === lane ? { ...l, controller: op.controller } : l);
       r = { teams: teams.map(t => t === team ? { ...t, lanes } : t), folders: foldersOf(cur) };
+    } else if (op.op === "revertAllControllers") {
+      if (typeof op.teamId !== "string" || !op.teamId) return { status: 400, body: { error: "teamId is required" } };
+      const team = teams.find(t => lc(t?.id) === lc(op.teamId));
+      if (!team) return { status: 404, body: { error: "unknown team" } };
+      const lanes = Array.isArray(team.lanes) ? team.lanes : [];
+      const reverted = lanes.filter(l => l?.controller === "one-chat").map(l => l.id);
+      if (!reverted.length) {
+        // Idempotent: nothing to revert means no write, so a repeat tap never bumps the revision or re-fires listeners.
+        return { status: 200, file: readPath, prevTeams: cur.teams,
+          body: { ok: true, teamId: team.id, reverted, revision: currentRevision } };
+      }
+      const next = lanes.map(l => l?.controller === "one-chat" ? { ...l, controller: "classic" } : l);
+      r = { teams: teams.map(t => t === team ? { ...t, lanes: next } : t), folders: foldersOf(cur), reverted, teamId: team.id };
     } else if (op.op === "setDirection") {
       if (op.direction === undefined) return { status: 400, body: { error: "direction is required" } };
       if (!teams.some(t => t.id === op.teamId)) return { status: 404, body: { error: "unknown team" } };
@@ -315,7 +330,9 @@ export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverr
     } catch (e) {
       return { status: 400, file: readPath, prevTeams: cur.teams, body: { error: String(e?.message ?? e) } };
     }
-    return commitRegistry(lock, { rootDir, file, parsed: {}, cur, teams: r.teams, folders: r.folders });
+    const result = commitRegistry(lock, { rootDir, file, parsed: {}, cur, teams: r.teams, folders: r.folders });
+    if (r.reverted) result.body = { ...result.body, teamId: r.teamId, reverted: r.reverted };
+    return result;
   });
 }
 
