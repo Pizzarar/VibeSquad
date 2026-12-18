@@ -156,6 +156,7 @@ export function renderReviewRule() {
   return [
     "Spawn Review by role name.",
     REVIEW_ORDER_TEXT,
+    "Sol, Neon and Opus can review automatically at Tier A. Grok Build needs an active, privacy-cleared Review fit for automatic routing. Astra and Fable require an authorized model pin for Review.",
     "The server skips capped routes. Tier A requires full base..tip review by a family that wrote no commit in that range. At lower stakes, once all other families are capped or disabled, review runs on the writer's own family only if one of its model lines is eligible.",
     "It uses a review line no writer used that has a ladder rung (mode=cross). Once no review line is free (every one wrote, or the writer lines are unknown), the same line may give a binding self-review (logged mode=self, queues a cross-family spot-check after merge). Tier A never lands on the family's weakest line.",
     "With no eligible line the review waits for a reset. A free review line without a ladder rung requires a model pin. A family with review lines but no own ladder rung can review its own work only through an eligible model pin. A family with no review lines always waits for cross-family capacity.",
@@ -163,8 +164,10 @@ export function renderReviewRule() {
   ].join(" ");
 }
 
+export const FINDING_CATEGORIES = Object.freeze(["validation", "docs-scope", "ui", "weak-test", "race-state", "security", "other"]);
 export const VERDICT_LINE_NOTE =
-  "Start with exactly one plain verdict line. Use PASS or FAIL, numeric high/medium/low finding counts, then the exact target you reviewed. Code format `PASS 0/1/2 <tip>` or `FAIL 1/0/0 <base>..<tip>` with full commit SHAs. For plan reviews (including untracked files), use `PASS 0/0/0 plan:<sha256>` or FAIL with the 64 lowercase hex digits from sha256sum on the reviewed file. Put findings on separate lines below. No markdown, suffix, or path in the verdict.";
+  "Start with exactly one plain verdict line. Use PASS or FAIL, numeric high/medium/low finding counts, then the exact target you reviewed. Code format `PASS 0/1/2 <tip>` or `FAIL 1/0/0 <base>..<tip>` with full commit SHAs. For plan reviews (including untracked files), use `PASS 0/0/0 plan:<sha256>` or FAIL with the 64 lowercase hex digits from sha256sum on the reviewed file. Put findings on separate lines below. No markdown, suffix, or path in the verdict. " +
+  "Start each high or medium finding with its number and one category, e.g. `H1 [validation]` or `M1 [race-state]`. Choose from " + FINDING_CATEGORIES.join(" | ") + ".";
 
 /** What a reviewer of this family reviews. */
 export function reviewerDutyText(family) {

@@ -358,8 +358,9 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     if (disabled.has(p)) { exclusions[p] = "disabled"; continue; }
     if (legacy) {
       const hop = hops.find(h => routeProviderFamily(h.provider) === p);
-      const sr = resolveStakesRoute(p, hop, s, false, { ladder: stakesLadder ?? DEFAULT_STAKES_LADDER });
-      const mid = REVIEW_ROLES.has(found?.key) && legacyReviewMidRung(p, hop.model, s);
+      const review = REVIEW_ROLES.has(found?.key);
+      const sr = resolveStakesRoute(p, hop, s, false, { ladder: stakesLadder ?? DEFAULT_STAKES_LADDER, review });
+      const mid = review && legacyReviewMidRung(p, hop.model, s);
       const target = migrateProviderModelId(p, mid?.model || (sr.apply && sr.model) || hop.model);
       if (select(p, target, mid?.effort || sr.effort || hop.effort) === null) { exclusions[p] = "model-unavailable"; continue; }
       if (routingMode(p, hop.model, routingModes) !== "active" || routingMode(p, target, routingModes) !== "active") { exclusions[p] = "disabled"; continue; }
@@ -464,10 +465,12 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
   const hop = legacy ? hops.find((h) => routeProviderFamily(h.provider) === provider) : null;
   if (hop) {
     // Legacy: today's routing replayed (hop profile, old per-stakes ladder on top, profile mode kept).
+    const review = REVIEW_ROLES.has(found?.key);
     const sr = resolveStakesRoute(provider, { model: hop.model, thinkingOptionId: hop.effort }, s, false, {
       ladder: stakesLadder && typeof stakesLadder === "object" ? stakesLadder : DEFAULT_STAKES_LADDER,
+      review,
     });
-    const reviewMid = REVIEW_ROLES.has(found?.key) && legacyReviewMidRung(hop.provider, hop.model, s);
+    const reviewMid = review && legacyReviewMidRung(hop.provider, hop.model, s);
     model = migrateProviderModelId(provider, reviewMid ? reviewMid.model : (sr.apply && sr.model) || hop.model);
     effort = reviewMid ? reviewMid.effort : (sr.apply && sr.effort) || hop.effort;
     if (reviewMid) tier = "mid";

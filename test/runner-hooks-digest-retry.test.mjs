@@ -188,6 +188,22 @@ test('formatInlineDigest: normal non-reviewer worker messages (M2 heuristic & ma
   assert.ok(capped && capped.length <= INLINE_DIGEST_MAX, `capped to <= ${INLINE_DIGEST_MAX} chars (got ${capped?.length})`);
 });
 
+test('idea-2812: explicit verdicts outrank failure counts from before the fix', () => {
+  const impl = { profile: 'Implement' };
+  const evidence = 'Now run the requested tests\nbefore the fix: fail 2\nAfter: all green.\n';
+  const pass = 'PASS 0/0/0/0 c03a33d3';
+  const fail = 'FAIL 0/1/0 c03a33d3';
+  assert.equal(formatInlineDigest(evidence + pass, impl), pass);
+  assert.equal(formatInlineDigest(evidence + pass, { profile: 'Review' }),
+    pass + ' reviewer=Review — Now run the requested tests');
+  assert.equal(formatInlineDigest(evidence + 'VERDICT: ' + pass, impl), 'VERDICT: ' + pass);
+  assert.equal(formatInlineDigest(evidence + 'PASS: fixed both tests', impl), 'PASS: fixed both tests');
+  assert.equal(formatInlineDigest(pass + '\n' + fail, impl), fail);
+  assert.match(formatInlineDigest(pass + '\nPASS 0/0/0 deadbeef', impl), /^NO-VERDICT:/);
+  assert.match(formatInlineDigest('BLOCKED: pending checks\n' + pass, impl), /^FAIL: BLOCKED/);
+  assert.match(formatInlineDigest('NO-VERDICT: pending checks\n' + pass, impl), /^NO-VERDICT:/);
+});
+
 test('formatInlineDigest: reviewer verdicts preserved byte-for-byte with R2 reviewer= stamp, NO-VERDICT when missing', () => {
   const rev = { title: 'Review - Gemini', labels: { profile: 'Review - Gemini' } };
   assert.equal(formatInlineDigest('PASS 0/0/1 abc1234', rev), 'PASS 0/0/1 abc1234 reviewer=Review - Gemini');
@@ -256,7 +272,7 @@ test('(b) reviewer with PASS 0/0/1 abc1234 -> exact verdict line + R2 reviewer= 
   const f = fakeRunner([], workerId, {
     workerTitle: 'Review',
     workerModel: 'gemini-4-pro',
-    workerLabels: { profile: 'Review', 'vs.model': 'gemini-4-pro' },
+    workerLabels: { profile: 'Review', 'vs.model': 'gemini-4-pro', branch: 'unit-2770', 'vs.writer-family': 'claude' },
     workerFinal: 'PASS 0/0/1 abc1234\nMinor nit on docs.',
   });
   const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
@@ -267,7 +283,63 @@ test('(b) reviewer with PASS 0/0/1 abc1234 -> exact verdict line + R2 reviewer= 
     assert.equal(f.created.length, 0, 'zero digest agents created');
     assert.equal(entries.length, 1);
     assert.equal(entries[0].text, 'PASS 0/0/1 abc1234 reviewer=Review · gemini-4-pro — Minor nit on docs.');
-    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review', line: 'PASS 0/0/1 abc1234' });
+    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review', line: 'PASS 0/0/1 abc1234', branch: 'unit-2770', writer_family: 'claude', findings: [] });
+  } finally {
+    host.dispose();
+  }
+});
+
+test('idea-2804: a long review ending with both verdict formats logs one attested done entry', async () => {
+  const workerId = 'rn-w-rev-tail';
+  const line = 'PASS 0/2/2 cb9332d4';
+  const f = fakeRunner([], workerId, {
+    workerTitle: 'Review',
+    workerModel: 'claude-opus-5-5',
+    workerLabels: { profile: 'Review' },
+    workerFinal: `Two follow-ups.\n\nM1 [ui] clipped.\nM2: untagged.\n\n${'Details. '.repeat(500)}\n\nVERDICT: PASS 0/0/2/2 cb9332d4\n${line}`,
+  });
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host);
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].text, `${line} reviewer=Review · claude-opus-5-5 — Two follow-ups.`);
+    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review', line, branch: null, writer_family: null, findings: [{ severity: 'M', category: 'ui' }, { severity: 'M', category: 'other' }] });
+  } finally {
+    host.dispose();
+  }
+});
+
+test('idea-2812: inline review keeps the bare compatibility verdict after mid-turn prose', () => {
+  const reviewer = { profile: 'Review' };
+  const report = 'Now run the requested tests\nPASS 0/0/0/0 c03a33d3\n';
+  assert.equal(formatInlineDigest(report + 'PASS 0/0/0 c03a33d3', reviewer),
+    'PASS 0/0/0 c03a33d3 reviewer=Review — Now run the requested tests');
+  assert.match(formatInlineDigest(report + 'PASS 0/0/1 c03a33d3', reviewer), /^NO-VERDICT:/);
+  assert.match(formatInlineDigest(report + 'FAIL 0/1/0 c03a33d3', reviewer), /^FAIL 0\/1\/0 c03a33d3/);
+});
+
+test('idea-2804: inline attestation does not lose an earlier FAIL across a long tool tail and a later PASS', async () => {
+  const workerId = 'rn-w-rev-split';
+  const line = 'FAIL 1/0/0 e5548595';
+  const f = fakeRunner([], workerId, { workerLabels: { profile: 'Review' }, workerFinal: line });
+  const fetch = f.backend.fetchAgentTimeline;
+  f.backend.fetchAgentTimeline = async (id, opts) => {
+    if (id !== workerId) return fetch(id, opts);
+    const { entries } = await fetch(id);
+    entries.push(...Array(400).fill({ item: { type: 'tool_call' } }),
+      { item: { type: 'assistant_message', text: 'PASS 0/0/0 e5548595' } });
+    return { entries: opts?.limit ? entries.slice(-opts.limit) : entries };
+  };
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host);
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && e.agent === workerId);
+    assert.equal(entries.length, 1);
+    assert.ok(entries[0].text.startsWith(line));
+    assert.equal(entries[0].verdict.line, line);
   } finally {
     host.dispose();
   }
@@ -308,7 +380,7 @@ test('(b2) L1: formatInlineDigest and attestedVerdict share the full worker desc
     const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(revId));
     assert.equal(entries.length, 1);
     assert.equal(entries[0].text, 'PASS 0/0/0 abc1234 reviewer=Review · claude-opus-5-5 — All clean.');
-    assert.deepEqual(entries[0].verdict, { reviewer: revId, profile: 'Review', line: 'PASS 0/0/0 abc1234' });
+    assert.deepEqual(entries[0].verdict, { reviewer: revId, profile: 'Review', line: 'PASS 0/0/0 abc1234', branch: null, writer_family: null, findings: [] });
   } finally {
     host2.dispose();
   }
@@ -329,7 +401,7 @@ test('(c) reviewer with FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md -> exact v
     assert.equal(f.created.length, 0, 'zero digest agents created');
     assert.equal(entries.length, 1);
     assert.ok(entries[0].text.startsWith('FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md'), `got: ${entries[0].text}`);
-    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review - Gemini', line: 'FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md' });
+    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review - Gemini', line: 'FAIL 1/0/0 docs:docs/lanes/perfection/EXP3.md', branch: null, writer_family: null, findings: [{ severity: 'H', category: 'other' }] });
   } finally {
     host.dispose();
   }

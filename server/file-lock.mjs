@@ -7,9 +7,12 @@
 // Both take the same <target>.lock (O_EXCL create via runner/lock.mjs) holding { pid, startedAt, token }, apply the same
 // stale rules, and exclude each other across processes. Old holders that write { pid, startedAt } are still understood.
 import { randomBytes } from "node:crypto";
+import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { pidAlive, readLock, releaseLock, tryCreateLock } from "../runner/lock.mjs";
+import { inspectProcess } from "../runner/children.mjs";
+import { parseProcStat } from "./proc-tree.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 
 export const FILE_LOCK_TIMEOUT_MS = 5000;
@@ -47,12 +50,43 @@ const mtimeOf = (file) => {
 };
 const isDeletePending = (e) => e?.code === "EPERM" || e?.code === "EACCES";
 
-/** Same lock instance: pid, startedAt and token all equal (token is undefined on both for old-format locks). */
-const sameLock = (a, b) => (!a || !b ? !a && !b : a.pid === b.pid && a.startedAt === b.startedAt && a.token === b.token);
+/** Opt-in for locks without an age cutoff. Only compare stable OS identities,
+ * never a start time estimated by subtracting elapsed seconds from Date.now(). */
+let ownStart;
+function processStart(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return;
+  if (pid === process.pid && ownStart) return ownStart;
+  let id;
+  try {
+    if (process.platform === "linux") {
+      const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      const start = parseProcStat(readFileSync(`/proc/${pid}/stat`, "utf8"))?.start;
+      if (boot && start) id = `${boot}/${start}`;
+    } else if (process.platform === "win32") {
+      const created = inspectProcess(pid)?.createdMs;
+      if (Number.isSafeInteger(created)) id = String(created);
+    } else if (process.platform === "darwin") {
+      const ps = spawnSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
+        encoding: "utf8", timeout: 1000, env: { LC_ALL: "C", TZ: "UTC" },
+      });
+      if (ps.status === 0) id = ps.stdout.trim() || undefined;
+    }
+  } catch { /* unknown start cannot prove reuse */ }
+  if (pid === process.pid) ownStart = id;
+  return id;
+}
+
+const sameLock = (a, b) => (!a || !b ? !a && !b :
+  a.pid === b.pid && a.startedAt === b.startedAt && a.token === b.token && a.processStart === b.processStart);
 
 /** Stale = holder pid dead, or held longer than staleMs; an unreadable lock is stale only once its mtime is old. */
-function isStale(info, mtime, { staleMs, alive }) {
+function isStale(info, mtime, { staleMs, alive, checkProcessStart }) {
   if (!info) return Date.now() - mtime > UNREADABLE_GRACE_MS;
+  if (checkProcessStart && typeof info.processStart === "string" && info.processStart) {
+    const current = processStart(info.pid);
+    if (current && current !== info.processStart) return true;
+  }
+  if (info.pid === process.pid) return false; // re-entry or another task here
   const startedAt = Number.isFinite(info.startedAt) ? info.startedAt : mtime;
   return !alive(info.pid) || Date.now() - startedAt > staleMs;
 }
@@ -64,7 +98,7 @@ function isStale(info, mtime, { staleMs, alive }) {
  * fresh pid liveness check. Returns true when the lock is gone (retry the create now), false to keep waiting.
  * Exported for tests.
  */
-export function reapStaleLock(lockFile, seen, seenMtime, { staleMs = FILE_LOCK_STALE_MS, alive = pidAlive } = {}) {
+export function reapStaleLock(lockFile, seen, seenMtime, { staleMs = FILE_LOCK_STALE_MS, alive = pidAlive, checkProcessStart } = {}) {
   const reap = `${lockFile}.reap`;
   let guarded = false;
   try {
@@ -83,7 +117,7 @@ export function reapStaleLock(lockFile, seen, seenMtime, { staleMs = FILE_LOCK_S
     if (mtime !== seenMtime) return false; // rewritten or re-created since we judged it
     const now = readLock(lockFile);
     if (!sameLock(now, seen)) return false; // a different holder, or it became readable: judge it afresh
-    if (!isStale(now, mtime, { staleMs, alive })) return false; // e.g. the holder pid answers again
+    if (!isStale(now, mtime, { staleMs, alive, checkProcessStart })) return false; // e.g. the holder pid answers again
     rmSync(lockFile, { force: true });
     return true;
   } finally {
@@ -96,10 +130,13 @@ export function reapStaleLock(lockFile, seen, seenMtime, { staleMs = FILE_LOCK_S
  * poll() returns "owned" | "wait" (poll again after POLL_MS) | "retry" (try again at once); it throws on timeout.
  * The timeout detects a stuck holder, not total queue time: a different holder than last poll restarts the clock.
  */
-function lockAttempt(targetPath, { timeoutMs, staleMs, alive, nonBlockingCreate }) {
+function lockAttempt(targetPath, { timeoutMs, staleMs, alive, checkProcessStart, nonBlockingCreate }) {
   const lockFile = `${targetPath}.lock`;
   mkdirSync(dirname(lockFile), { recursive: true });
   const token = randomBytes(8).toString("hex");
+  const body = { token };
+  if (checkProcessStart) body.processStart = processStart(process.pid);
+  const staleOptions = { staleMs, alive, checkProcessStart };
   let deadline = Date.now() + timeoutMs;
   let holderKey = null;
   const timedOut = (info) =>
@@ -111,7 +148,7 @@ function lockAttempt(targetPath, { timeoutMs, staleMs, alive, nonBlockingCreate 
     try {
       // The async front end must not sit in tryCreateLock's sync delete-pending retry: budget 0, and a delete-pending
       // name is just another busy poll.
-      if (tryCreateLock(lockFile, process.pid, { body: { token }, ...(nonBlockingCreate ? { budgetMs: 0 } : {}) })) return "owned";
+      if (tryCreateLock(lockFile, process.pid, { body, ...(nonBlockingCreate ? { budgetMs: 0 } : {}) })) return "owned";
     } catch (e) {
       // A delete-pending name that outlives tryCreateLock's own short retry budget (CPU-starved Windows box) is still just a
       // busy lock: keep polling until the caller's timeoutMs instead of leaking a raw EPERM.
@@ -128,9 +165,8 @@ function lockAttempt(targetPath, { timeoutMs, staleMs, alive, nonBlockingCreate 
     if (Date.now() >= deadline) throw timedOut(info);
     const mtime = mtimeOf(lockFile);
     if (mtime === null) return "retry"; // vanished between create and stat
-    if (info?.pid === process.pid) return "wait"; // ours (re-entry or another task here): never steal it, just time out
-    if (!isStale(info, mtime, { staleMs, alive })) return "wait";
-    return reapStaleLock(lockFile, info, mtime, { staleMs, alive }) ? "retry" : "wait";
+    if (!isStale(info, mtime, staleOptions)) return "wait";
+    return reapStaleLock(lockFile, info, mtime, staleOptions) ? "retry" : "wait";
   }
 
   /** Ours = the lock file still names this pid and this acquisition's token. */
@@ -156,7 +192,8 @@ function lockAttempt(targetPath, { timeoutMs, staleMs, alive, nonBlockingCreate 
   return { poll, handle, release };
 }
 
-const lockOptions = ({ timeoutMs = FILE_LOCK_TIMEOUT_MS, staleMs = FILE_LOCK_STALE_MS, alive = pidAlive } = {}) => ({ timeoutMs, staleMs, alive });
+const lockOptions = ({ timeoutMs = FILE_LOCK_TIMEOUT_MS, staleMs = FILE_LOCK_STALE_MS, alive = pidAlive, checkProcessStart = false } = {}) =>
+  ({ timeoutMs, staleMs, alive, checkProcessStart });
 
 /**
  * Run fn(lock) while holding <targetPath>.lock. Waits (sync, blocking the thread) up to timeoutMs without the holder

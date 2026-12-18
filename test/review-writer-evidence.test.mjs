@@ -1004,6 +1004,84 @@ function withRepo(fn) {
   };
 }
 
+async function tierADiagnostic(repo, agents) {
+  const labels = { branch: UNIT };
+  const review = await inspectReview(repo, labels);
+  let message;
+  await assert.rejects(promiseWriters(repo, labels, review, agents), error => {
+    message = error.message;
+    return message.startsWith("Unexplained Tier A");
+  });
+  return message;
+}
+
+const recordedWriter = (cwd, stakes, time = T0) => ({
+  ...CLAUDE, cwd, labels: { ...CLAUDE.labels, stakes },
+  createdAt: new Date(time).toISOString(), updatedAt: new Date(time).toISOString(),
+});
+
+test("idea-2780: list only unmatched commits and their own Tier A paths", withRepo(async ({ repo }) => {
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const owned = commitFile(repo, "storage.ts", T0);
+  const unowned = commitFile(repo, "runner-auth.test.mjs", T0 + 30 * MIN);
+  const message = await tierADiagnostic(repo, [recordedWriter(repo, "tierA-security")]);
+  assert.ok(message.includes(`${unowned.slice(0, 8)} ("runner-auth.test.mjs") — no writer run recorded`), message);
+  assert.doesNotMatch(message, new RegExp(`${owned.slice(0, 8)}|storage\\.ts`));
+  assert.match(message, /\nHint: recover the writer run history/);
+}));
+
+test("idea-2780: show non-Tier-A branch writer stakes without changing admission", withRepo(async ({ repo }) => {
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const sha = commitFile(repo, "runner-auth.test.mjs", T0 + 30 * MIN);
+  const writer = recordedWriter(repo);
+  writer.labels["vs.route"] = "stakes=normal tier=mid role=implement";
+  const message = await tierADiagnostic(repo, [writer]);
+  assert.ok(message.includes(`${sha.slice(0, 8)} ("runner-auth.test.mjs") — no writer run recorded for this commit (recorded branch writers ran at non-Tier-A stakes)`), message);
+  assert.match(message, /\nHint: respawn the writer at stakes=tierA-security/);
+  const labels = { branch: UNIT };
+  const review = await inspectReview(repo, labels);
+  assert.deepEqual(await promiseWriters(repo, labels, review, [recordedWriter(repo, "normal", T0 + 30 * MIN)]), ["claude"]);
+}));
+
+test("idea-2780: identify an unexplained local base and merge, then honor upstream scope", withRepo(async ({ repo }) => {
+  git(repo, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+  git(repo, ["checkout", "-q", "-b", "side"]);
+  commitFile(repo, "side.txt", T0);
+  git(repo, ["checkout", "-q", "master"]);
+  const base = commitFile(repo, "runner-auth.test.mjs", T0 + MIN);
+  git(repo, ["merge", "-q", "--no-commit", "side"], T0 + 2 * MIN);
+  const merge = commitFile(repo, "tokens.ts", T0 + 2 * MIN);
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  commitFile(repo, "storage.ts", T0 + 30 * MIN);
+  const agents = [recordedWriter(repo, "tierA-security", T0 + 30 * MIN)];
+  const message = await tierADiagnostic(repo, agents);
+  assert.ok(message.includes(`${merge.slice(0, 8)} (`), message);
+  assert.match(message, /"tokens\.ts".*merge commit not on origin/);
+  assert.ok(message.includes(`${base.slice(0, 8)} ("runner-auth.test.mjs") — local base commit not on origin`), message);
+  assert.match(message, /\nHint: push the intended base or integration to the upstream mainline first/);
+  git(repo, ["update-ref", "refs/remotes/origin/master", "master"]);
+  const labels = { branch: UNIT };
+  assert.deepEqual(await promiseWriters(repo, labels, await inspectReview(repo, labels), agents), ["claude"]);
+}));
+
+test("idea-2780: explain missing writer history", withRepo(async ({ repo }) => {
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const sha = commitFile(repo, "storage.ts", T0);
+  const message = await tierADiagnostic(repo, []);
+  assert.ok(message.includes(`${sha.slice(0, 8)} ("storage.ts") — no writer history at all`), message);
+  assert.match(message, /\nHint: recover the writer run history/);
+}));
+
+test("idea-2780: cap the unexplained commit list at five", withRepo(async ({ repo }) => {
+  git(repo, ["checkout", "-q", "-b", UNIT]);
+  const shas = [];
+  for (let i = 0; i < 7; i++) shas.push(commitFile(repo, "storage.ts", T0 + i * MIN));
+  const message = await tierADiagnostic(repo, []);
+  const listed = message.split("\n").slice(1, 6).map(line => line.split(" ")[0]);
+  assert.deepEqual(listed, shas.slice(2).reverse().map(sha => sha.slice(0, 8)));
+  assert.match(message, /\nand 2 more\nHint: /);
+}));
+
 test("idea-2652: criss-cross review excludes both upstream parents but requires every unit writer",
   withRepo(async ({ repo, root }) => {
     git(repo, ["checkout", "-q", "-b", "side"]);

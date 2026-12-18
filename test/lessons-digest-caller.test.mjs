@@ -30,7 +30,7 @@ describe("lessonsDigestBlock (the before(agent.create) caller)", () => {
   it("renders a lessons-only digest (no standing rules) when a lesson is logged", () => {
     const store = tempStore();
     appendLesson(lesson({ title: "BOM corrupts JSON" }), { storePath: store });
-    const block = lessonsDigestBlock({ storePath: store });
+    const block = lessonsDigestBlock({ storePath: store, lane: "worktrees" });
     assert.ok(block.startsWith(LESSONS_BEGIN), "begins with the lessons marker");
     assert.ok(block.endsWith(LESSONS_END), "ends with the lessons marker");
     assert.match(block, /\[worktrees\] BOM corrupts JSON/);
@@ -43,7 +43,7 @@ describe("lessonsDigestBlock (the before(agent.create) caller)", () => {
     for (let i = 0; i < 10; i++) {
       appendLesson(lesson({ id: `l${i}`, title: `lesson ${i}`, rule: "x".repeat(500) }), { storePath: store });
     }
-    const block = lessonsDigestBlock({ storePath: store });
+    const block = lessonsDigestBlock({ storePath: store, lane: "worktrees" });
     assert.ok(block.length <= MAX_LESSONS_DIGEST_CHARS, `capped block ${block.length} chars`);
     assert.ok(block.includes("[... lessons digest truncated]"), "truncation is marked");
     const bullets = block.split("\n").filter((l) => l.startsWith("- ["));
@@ -51,17 +51,24 @@ describe("lessonsDigestBlock (the before(agent.create) caller)", () => {
     assert.ok(bullets.length <= MAX_LESSONS_DIGEST_LESSONS, `at most ${MAX_LESSONS_DIGEST_LESSONS} lessons`);
   });
 
-  it("lane-scopes: the lane's own lessons come before global lessons", () => {
+  it("lane-only: untagged/global and other-lane lessons are never injected", () => {
     const store = tempStore();
     appendLesson(lesson({ id: "g", category: "general", title: "global lesson" }), { storePath: store });
     appendLesson(lesson({ id: "o", category: "windows", title: "other topical" }), { storePath: store });
     appendLesson(lesson({ id: "l", category: "bug-chaser", title: "lane own lesson" }), { storePath: store });
     const block = lessonsDigestBlock({ storePath: store, lane: "bug-chaser" });
-    const laneIdx = block.indexOf("lane own lesson");
-    const globalIdx = block.indexOf("global lesson");
-    assert.ok(laneIdx >= 0, "lane lesson present");
-    assert.ok(globalIdx >= 0, "global lesson present");
-    assert.ok(laneIdx < globalIdx, "lane lesson listed before the global lesson");
+    assert.match(block, /lane own lesson/);
+    assert.doesNotMatch(block, /global lesson/);
+    assert.doesNotMatch(block, /other topical/);
+  });
+
+  it("a lane with no tagged lessons gets no block (not an empty header), and no lane gets none", () => {
+    const store = tempStore();
+    appendLesson(lesson({ id: "g", category: "general", title: "global lesson" }), { storePath: store });
+    appendLesson(lesson({ id: "o", category: "windows", title: "other topical" }), { storePath: store });
+    assert.equal(lessonsDigestBlock({ storePath: store, lane: "bug-chaser" }), "");
+    assert.equal(lessonsDigestBlock({ storePath: store }), "");
+    assert.equal(lessonsDigestBlock({ storePath: store, lane: "  " }), "");
   });
 
   it("caps the most recent lessons by count", () => {
@@ -69,7 +76,7 @@ describe("lessonsDigestBlock (the before(agent.create) caller)", () => {
     appendLesson(lesson({ id: "a", title: "oldest" }), { storePath: store });
     appendLesson(lesson({ id: "b", title: "middle" }), { storePath: store });
     appendLesson(lesson({ id: "c", title: "newest" }), { storePath: store });
-    const block = lessonsDigestBlock({ storePath: store, limit: 2 });
+    const block = lessonsDigestBlock({ storePath: store, limit: 2, lane: "worktrees" });
     assert.match(block, /newest/);
     assert.match(block, /middle/);
     assert.doesNotMatch(block, /oldest/);
@@ -126,6 +133,16 @@ describe("lessons digest wiring in before(agent.create)", () => {
 
   const LABELS = { team: "vibesquad", lane: "vibesquad", role: "worker" };
 
+  it("L1: a lane lesson behind 50+ newer other-lane lessons is still found", () => {
+    const store = tempStore();
+    appendLesson(lesson({ id: "old-hub", category: "hub", title: "hub lesson", ts: "2026-01-01T00:00:00Z" }), { storePath: store });
+    for (let i = 0; i < 55; i++) {
+      appendLesson(lesson({ id: `g${i}`, category: "other", title: `other ${i}` }), { storePath: store });
+    }
+    const block = lessonsDigestBlock({ storePath: store, lane: "hub" });
+    assert.match(block, /\[hub\] hub lesson/);
+  });
+
   it(
     "a thrown error in the lessons step leaves the spawn prompt unchanged",
     withEnv(async ({ vsHome }) => {
@@ -157,6 +174,61 @@ describe("lessons digest wiring in before(agent.create)", () => {
         const sys = String(out?.config?.systemPrompt ?? "");
         assert.ok(sys.includes("<!-- vibesquad:lessons:begin -->"), "digest marker present");
         assert.match(sys, /\[vibesquad\] lane lesson/);
+      } finally {
+        h.stop?.();
+      }
+    }),
+  );
+
+  it(
+    "M1: a legacy digest in the incoming prompt is stripped on a lane with no tagged lessons",
+    withEnv(async () => {
+      const legacy = `${LESSONS_BEGIN}\n## Recent lessons\n- [global] legacy thing — rule\n${LESSONS_END}`;
+      const h = harness();
+      try {
+        const out = await h.spawn(LABELS, { provider: "claude", systemPrompt: `base prompt\n\n${legacy}` });
+        const sys = String(out?.config?.systemPrompt ?? "");
+        assert.ok(!sys.includes(LESSONS_BEGIN), "legacy block removed");
+        assert.ok(!sys.includes("legacy thing"));
+        assert.ok(sys.includes("base prompt"));
+      } finally {
+        h.stop?.();
+      }
+    }),
+  );
+
+  it(
+    "R3: a legacy digest is stripped even when the lessons store is unreadable (EISDIR)",
+    withEnv(async ({ vsHome }) => {
+      mkdirSync(join(vsHome, "lessons.jsonl"), { recursive: true });
+      const legacy = `${LESSONS_BEGIN}\n## Recent lessons\n- [global] stale global — rule\n${LESSONS_END}`;
+      const h = harness();
+      try {
+        const out = await h.spawn(LABELS, { provider: "claude", systemPrompt: `base prompt\n\n${legacy}` });
+        const sys = String(out?.config?.systemPrompt ?? "");
+        assert.ok(!sys.includes(LESSONS_BEGIN), "stale block removed despite read error");
+        assert.ok(!sys.includes("stale global"));
+        assert.ok(sys.includes("base prompt"), "spawn still succeeds");
+      } finally {
+        h.stop?.();
+      }
+    }),
+  );
+
+  it(
+    "R3: a lane alias label resolves to the registered lane id for the lessons lookup",
+    withEnv(async ({ vsHome }) => {
+      writeFileSync(
+        join(vsHome, "teams.json"),
+        JSON.stringify({ teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [{ id: "bug-chaser", aliases: ["bug"], paths: ["VibeSquad"] }], paths: ["VibeSquad"] }] }),
+        "utf8",
+      );
+      appendLesson(lesson({ category: "bug-chaser", title: "bug lane lesson" }), { storePath: join(vsHome, "lessons.jsonl") });
+      const h = harness();
+      try {
+        const out = await h.spawn({ team: "vibesquad", lane: "bug", role: "worker" }, { provider: "claude" });
+        const sys = String(out?.config?.systemPrompt ?? "");
+        assert.match(sys, /\[bug-chaser\] bug lane lesson/);
       } finally {
         h.stop?.();
       }

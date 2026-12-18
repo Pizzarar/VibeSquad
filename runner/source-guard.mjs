@@ -5,7 +5,7 @@ import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'n
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { PROVIDERS } from '../server/provider-registry.mjs';
-import { classifyGit, gitAliasLookup, isScratchRepo, msysToWin, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
+import { classifyGit, findViolation, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
 export const SOURCE_DIRS = ['src', 'server', 'runner'];
 
@@ -107,6 +107,10 @@ function gitRefusal(args, cwd, env, fromPath = false) {
   const { g, label, unsafeAlias } = classifyGit(args.map(text => ({ text })), cwd,
     { workTree: env.GIT_WORK_TREE, gitDir: env.GIT_DIR },
     { lookup: (globals, sub) => gitAliasLookup(globals, sub, { cwd, env }) });
+  if (fromPath) {
+    const v = mainCommitViolation(label, g);
+    if (v) return v.root && isScratchRepo(v.root, env) ? null : gitGuardRefusalText(v);
+  }
   // A lead can merge in a clean main checkout they own. Check the rest of
   // the shell command (including redirects) independently of this exemption.
   if (typeof g.dir !== 'string' || g.sub === 'merge') return null;
@@ -167,7 +171,8 @@ export function workerRecords(env = process.env) {
       if (env[root.env]) files.push(path.join(env[root.env], name));
     }
   }
-  return { files: files.filter(Boolean), dirs: [env.VS_RUNNER_AGENT_DIR, path.join(vs, 'runner', 'agents'), path.join(vs, 'logs')].filter(Boolean) };
+  return { files: files.filter(Boolean), dirs: [env.VS_RUNNER_AGENT_DIR, path.join(vs, 'runner', 'agents'), path.join(vs, 'logs'),
+    path.join(vs, 'review-waivers')].filter(Boolean) };
 }
 
 function recordChecker(env) {
@@ -250,6 +255,12 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
 export function sourceCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, check = checkSource } = {}) {
   if (depth > 8 || typeof command !== 'string') return null;
   cwd = msysToWin(cwd);
+  // Use the git guard's full shell walk for commits. It preserves dynamic
+  // directories, exports and nested environments that flattening argv loses.
+  if (depth === 0 && check === checkSource) {
+    const v = findViolation(command, { cwd, env, powershell, commitsOnly: true });
+    if (v) return gitGuardRefusalText(v);
+  }
   const { tokens } = tokenize(command, { env, powershell, redirects: true });
   const nested = (text, at = cwd) => sourceCommandRefusal(text, { cwd: at, env, powershell, depth: depth + 1, check });
   const stack = [];

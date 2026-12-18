@@ -867,6 +867,7 @@ globalThis.__resp = [];
 globalThis.__cleared = [];
 stub("paseoInbox.mjs", `export const bumpAgents = () => {}; export const clearAgentAttention = (id) => { globalThis.__cleared.push(["attention", id]); return Promise.resolve(); }; export const clearNeedsYou = (a) => { globalThis.__cleared.push(["needs-you", a.id]); return Promise.resolve(); }; export const snoozeNeedsYou = () => Promise.resolve();`);
 stub("PermissionCard.mjs", `export const respondToPermission = (...a) => { globalThis.__resp.push(a); return Promise.resolve(); };`);
+writeFileSync(join(dir, "reasonClip.mjs"), tsx("reasonClip.ts"));
 writeFileSync(
   join(dir, "RealInbox.mjs"),
   tsx("BoringInbox.tsx")

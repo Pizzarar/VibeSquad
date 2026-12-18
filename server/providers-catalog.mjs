@@ -17,7 +17,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
-import { PROVIDERS as REGISTRY_PROVIDERS, GROK_SUB_POOL, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun, usageWorkflowDirectProvider, usageWorkflowFamily } from "./provider-registry.mjs";
+import { PROVIDERS as REGISTRY_PROVIDERS, GROK_SUB_POOL, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun, usageWorkflowDirectProvider, usageWorkflowFamily, registryRow } from "./provider-registry.mjs";
 import { OPENCODE_GO_POOL } from "./model-ids.mjs";
 import { cachedModelLists, modelProbeCache } from "./model-advertisements.mjs";
 import { capKin, disabledFamilies, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
@@ -31,7 +31,7 @@ import { turnCapsFromEnv } from "../runner/runner.mjs";
 import { CODEX_LIMITS_PROVIDER } from "../runner/limits.mjs";
 import { DEFAULT_PACK_PROFILES, getProfilesPath, normalizeProfile } from "./profiles.mjs";
 import { resolveTeamsFilePath } from "./teams-file.mjs";
-import { normalizeStakes } from "./stakes-ladder.mjs";
+import { normalizeStakes, STAKES_VALUES } from "./stakes-ladder.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
 import { readEarnedTrust } from "./earned-trust.mjs";
 import { addInboxCardsAsync, readInboxCards, significantTokenOverlap, triageInboxCardsAsync } from "./inbox.mjs";
@@ -774,6 +774,16 @@ export function parseRouteFamily(route) {
   return m ? m[1] : null;
 }
 
+/** idea-2759: the stakes a label actually logs, or undefined. Explicit stakes wins; else vs.route `stakes=<s>` or a bare valid value.
+ * An invalid/absent stakes= is NOT a logged "normal" (the summary still defaults stakes to "normal" but stakesLogged stays false). */
+export function parseLoggedStakes(explicit, rawRoute) {
+  const valid = (v) => (typeof v === "string" && STAKES_VALUES.includes(v.trim()) ? v.trim() : undefined);
+  if (typeof explicit === "string" && explicit) return valid(explicit);
+  if (typeof rawRoute !== "string" || !rawRoute) return undefined;
+  const m = /\bstakes=([A-Za-z0-9_-]+)(?=\s|$|[,;|])/.exec(rawRoute);
+  return m ? valid(m[1]) : valid(rawRoute);
+}
+
 /** Role (brainstorm|lead|worker), handoff marker, title and profile ride on created.meta / meta.patch. */
 function foldIdentity(st, m) {
   if (!m) return;
@@ -793,10 +803,8 @@ function foldIdentity(st, m) {
   // usa-29: stakes (route label) + digest marker (identity.mjs isDigestAgent labels) ride the same meta.
   // vs.route is "stakes=<s> model=<m> effort=<e> reason=<r>" (agent-duties.ts); an explicit stakes/labels.stakes always wins.
   const rawRoute = typeof m.labels?.["vs.route"] === "string" ? m.labels["vs.route"] : undefined;
-  const route = rawRoute !== undefined ? (/\bstakes=([A-Za-z0-9_-]+)/.exec(rawRoute)?.[1] ?? rawRoute) : undefined;
-  const explicit = m.stakes ?? m.labels?.stakes;
-  if (typeof explicit === "string" && explicit) st.stakes = normalizeStakes(explicit);
-  else if (typeof route === "string" && route && st.stakes === undefined) st.stakes = normalizeStakes(route);
+  const parsedStakes = parseLoggedStakes(m.stakes ?? m.labels?.stakes, rawRoute);
+  if (parsedStakes && (st.stakes === undefined || (typeof (m.stakes ?? m.labels?.stakes) === "string" && (m.stakes ?? m.labels?.stakes)))) st.stakes = parsedStakes;
   // usa-65: quota family on vs.route (`family=<f>`); empty/absent leaves st.family unset, odd values kept verbatim.
   const routeFamily = parseRouteFamily(rawRoute);
   if (routeFamily) st.family = routeFamily;
@@ -808,6 +816,9 @@ function foldIdentity(st, m) {
     if (rr && rr !== "-") st.routeRole = rr.toLowerCase();
     const rt = /(?:^|\s)tier=([A-Za-z0-9_-]+)/.exec(rawRoute)?.[1];
     if (rt && rt !== "-") st.routeTier = rt.toLowerCase();
+    // idea-2743: `shadow=<diff>` = a legacy-name spawn whose walk landed differently from resolveRoute's replay.
+    const sh = /(?:^|\s)shadow=(\S+)/.exec(rawRoute)?.[1];
+    if (sh) st.routeShadow = sh;
   }
   // usa-66: arm pick labels (exp6-arm.mjs vs.arm / vs.arm-reason) carried onto merged unit rows.
   const rawArm = typeof m.labels?.[ARM_LABEL] === "string" ? m.labels[ARM_LABEL].trim() : "";
@@ -936,6 +947,9 @@ const LOG_HEAD_BYTES = 64;
 /** Parsed lines of one append-only vs log, cached by (size, mtime) and extended from the last offset; a shrunk or replaced file
  * (first bytes differ) is re-read whole. Unparsable lines and non-objects are dropped, as every reader did before. */
 function logLines(file, maxBytes = Infinity) {
+  try { return logLinesUnsafe(file, maxBytes); } catch { logLineFiles.delete(file); return []; } // an unreadable entry (a directory named x.jsonl, EACCES) is skipped, as before the cache
+}
+function logLinesUnsafe(file, maxBytes) {
   let st;
   try { st = statSync(file); } catch { logLineFiles.delete(file); return []; }
   let c = logLineFiles.get(file);
@@ -1777,12 +1791,14 @@ function agentV2(st, agentId, archived = false) {
     title: st.title ?? "",
     roleOnly: !!st.roleOnly,
     stakes: normalizeStakes(st.stakes),
+    stakesLogged: st.stakes !== undefined, // idea-2759: false = no stakes label ever logged (normalizeStakes defaults to "normal")
     family: st.family ?? null,
     arm: st.arm ?? null,
     armReason: st.armReason ?? null,
     routeWhy: st.routeWhy ?? "",
     routeRole: st.routeRole ?? "",
     routeTier: st.routeTier ?? "",
+    routeShadow: st.routeShadow ?? "",
     wfLabel: st.wfLabel ?? null,
     respawnOf: !!st.respawnOf,
     jobKind: classifyJobKind(st),
@@ -1883,11 +1899,11 @@ function buildReadyTime(agents) {
  * (compactEvents, see readCompactStepEvents) and successor/predecessor turn costs (firstTurnCostUsd / wrapUpCostUsd on agentV2).
  * Shape (existing fields unchanged):
  * getUsage().compaction = { runs, totalCostUsd, avgCostUsd, totalTokens, avgTokens, tokensSaved, handoffRuns, restartOverheadCostUsd, avgHandoffCostUsd,
- *   attempts, okCount, failedCount, timeoutCount, stillOverCount, okRate, medianBeforeTokens, medianAfterTokens, medianDropPct,
+ *   attempts, okCount, failedCount, timeoutCount, stillOverCount, okRate, lifeCapCount ({ [kind]: n } of `compact-life-cap` lines, not attempts), medianBeforeTokens, medianAfterTokens, medianDropPct,
  *   meanOkCostUsd, failedCostUsd, meanSuccessorFirstTurnCostUsd, predecessorWrapUpTurns, predecessorWrapUpCostUsd,
  *   meanPredecessorWrapUpCostUsd, meanHandoffOverheadCostUsd }
  */
-function buildCompaction(agents, floor, compactEvents = []) {
+function buildCompaction(agents, floor, compactEvents = [], lifeCapEvents = []) {
   let runs = 0, cost = 0, tokens = 0, saved = 0, handoffRuns = 0, handoffCost = 0;
   for (const a of agents) {
     runs += a.compactions; cost += a.compactCostUsd; tokens += a.compactInputTokens + a.compactOutputTokens; saved += a.compactSavedTokens;
@@ -1930,10 +1946,14 @@ function buildCompaction(agents, floor, compactEvents = []) {
   const meanPredecessorWrapUpCostUsd = wrapUpTurns ? round2(wrapUpCost / wrapUpTurns) : null;
   const meanHandoffOverheadCostUsd = meanSuccessorFirstTurnCostUsd !== null ? round2(meanSuccessorFirstTurnCostUsd + (meanPredecessorWrapUpCostUsd ?? 0)) : null;
 
+  // idea-2743: `compact-life-cap` lines (crossings past the life cap that fell to handoff). Kept out of attempts/okRate on purpose.
+  const lifeCapCount = {};
+  for (const e of lifeCapEvents) lifeCapCount[e.kind || "unknown"] = (lifeCapCount[e.kind || "unknown"] ?? 0) + 1;
+
   return {
     runs, totalCostUsd: cost, avgCostUsd, totalTokens: tokens, avgTokens: runs ? Math.round(tokens / runs) : null,
     tokensSaved: saved, handoffRuns, restartOverheadCostUsd: floor?.restartOverheadCostUsd ?? 0, avgHandoffCostUsd: handoffRuns ? handoffCost / handoffRuns : null,
-    attempts, okCount, failedCount, timeoutCount, stillOverCount, okRate,
+    attempts, okCount, failedCount, timeoutCount, stillOverCount, okRate, lifeCapCount,
     medianBeforeTokens, medianAfterTokens, medianDropPct, meanOkCostUsd, failedCostUsd: round2(failedCost),
     meanSuccessorFirstTurnCostUsd, predecessorWrapUpTurns: wrapUpTurns, predecessorWrapUpCostUsd: round2(wrapUpCost), meanPredecessorWrapUpCostUsd, meanHandoffOverheadCostUsd,
   };
@@ -2038,7 +2058,12 @@ function attributeImplementer(unit, agents, index = indexWorkers(agents)) {
 /** usa-55: `{ implementer, miss }` from ONE decision path, so the miss reason can never drift from the attribution. */
 function resolveImplementer(unit, agents, index) {
   const mergedAtMs = tsMs(unit.mergedAt);
-  const hit = (implementer) => ({ implementer, miss: null });
+  // M1 (idea-2759): several same-profile runs that did work were collapsed to the earliest; flag it so matchedCohorts excludes the unit.
+  const hit = (implementer, cands) => {
+    const impls = cands ? cands.filter(isImplementerWorker) : [];
+    const worked = impls.filter((a) => a.turns > 0);
+    return { implementer, miss: null, ...((worked.length ? worked : impls).length > 1 ? { multiRun: true } : {}) };
+  };
   const miss = (reason) => ({ implementer: null, miss: reason });
   if (!agents.some((a) => a.role === "worker" && sameSquad(unit, a))) return miss("other-repo-unmapped");
   let evidenceMiss = null;
@@ -2050,7 +2075,7 @@ function resolveImplementer(unit, agents, index) {
       const impls = cwdMatches.filter(isImplementerWorker);
       if (impls.length > 0) { // usa-44: zero-turn runs never spent anything
         const one = pickImplementer(impls);
-        return one ? hit(one) : multiProfileHit(impls); // usa-68: several profiles -> earliest + shares
+        return one ? hit(one, impls) : multiProfileHit(impls); // usa-68: several profiles -> earliest + shares
       }
     }
     // usa-44: no implementer ran in the unit's worktree. Main-checkout implementers carry the unit in their own evidence
@@ -2066,7 +2091,7 @@ function resolveImplementer(unit, agents, index) {
         return !first || first.sha === unit.sha;
       });
       const picked = pickImplementer(mine);
-      if (picked) return hit(picked);
+      if (picked) return hit(picked, mine);
       const multi = mine.length > 0 ? multiProfileHit(mine) : null; // usa-68: several profiles named this unit -> shares, not a miss
       if (multi) return multi;
       return miss(mine.length > 0 ? "ambiguous-implementers" : "evidence-claimed-by-other-merge"); // never fall back to the lane guess (R1 M2)
@@ -2270,6 +2295,47 @@ function readCompactStepEvents(home, { squad, laneTeams } = {}) {
   return out;
 }
 
+/**
+ * idea-2743: `compact-life-cap <kind> agent=<id> count=.. cap=.. before=..` metric lines (server/compact-crossing.mjs lifeCapMetric),
+ * deduped on agent+ts like readCompactStepEvents. A separate reader: these are not compact-step attempts. -> [{ kind, agent }]
+ */
+/** Owning Squad of a vs-log record: its own team/squad field, else the teams/<t>/log.jsonl it was read from, else the lane map (last: two Squads can share a lane id). */
+function logOwner(e, file, laneTeams) {
+  if (typeof e.team === "string" && e.team) return e.team;
+  if (typeof e.squad === "string" && e.squad) return e.squad;
+  if (basename(file) === "log.jsonl" && basename(dirname(dirname(file))) === "teams") return basename(dirname(file));
+  // Legacy rows without a team stamp: logs/<team>--<lane>.jsonl is the writer's mirror of the team log. A team id may contain `--`,
+  // so never split the name; peel the row's own lane off the end. No match -> unknown owner (skipped, never double counted).
+  if (basename(dirname(file)) === "logs" && typeof e.lane === "string" && e.lane) {
+    const suffix = `--${e.lane}.jsonl`;
+    const base = basename(file);
+    if (base.endsWith(suffix) && base.length > suffix.length) return base.slice(0, -suffix.length);
+    return null;
+  }
+  return laneTeams?.get(e.lane) ?? null;
+}
+
+function readCompactLifeCapEvents(home, { squad, laneTeams } = {}) {
+  const dir = home || vibesquadHome();
+  if (isForbiddenRealHome(dir)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const file of vsLogFiles(dir)) {
+    for (const e of logLines(file)) {
+      if (e.type !== "metric" || e.t === null) continue;
+      const text = typeof e.text === "string" ? e.text : "";
+      if (!text.startsWith("compact-life-cap ")) continue;
+      if (squad && logOwner(e, file, laneTeams) !== squad) continue;
+      const agent = /agent=(\S+)/.exec(text)?.[1] ?? "";
+      const key = `${agent}\u0000${e.t}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push({ kind: /^compact-life-cap\s+(\S+)/.exec(text)?.[1] ?? "", agent });
+    }
+  }
+  return out;
+}
+
 // Recent vs-log signals for the periodic usage review (usa-9): @usa/usage-lane notes, friction (blockers, FAIL
 // completions, restart-feedback, cap/queue/failover decisions) and compact mcp-alias metric counts. Harvested from
 // <home>/logs/*.jsonl and <home>/teams/*/log.jsonl, deduped like readHandoffs (the same entry lands in both). Entries
@@ -2279,41 +2345,43 @@ const NOTE_TYPES = new Set(["metric", "decision", "blocker", "handoff"]);
 const FRICTION_DECISION_RE = /\b(?:cap|queue|jam|failover|re-dispatch|archiv|timeout|stuck|retry)\b/i;
 // plugin-agent metric noise (hook-timing / prompt-injection) never counts as a @usa/usage note.
 const PLUGIN_METRIC_NOISE_RE = /^(?:plugin:|hook-timing\b|prompt-injection\b)/i;
-export function readUsageLogSignals(home, { sinceMs } = {}) {
+export function readUsageLogSignals(home, { sinceMs, squad } = {}) {
   const dir = home || vibesquadHome();
-  if (isForbiddenRealHome(dir)) return { notes: [], friction: [], mcpAlias: [] };
-  const files = [];
-  try {
-    const logs = join(dir, "logs");
-    if (existsSync(logs)) for (const n of readdirSync(logs)) if (n.endsWith(".jsonl")) files.push(join(logs, n));
-  } catch { /* none */ }
-  try {
-    const teams = join(dir, "teams");
-    if (existsSync(teams)) for (const t of readdirSync(teams)) {
-      const p = join(teams, t, "log.jsonl");
-      if (existsSync(p)) files.push(p);
-    }
-  } catch { /* none */ }
+  if (isForbiddenRealHome(dir)) return { notes: [], friction: [], mcpAlias: [], spawnHygiene: [], templateDrift: [] };
+  const files = vsLogFiles(dir); // cached, sliced reader (logLines): no sync re-read/re-parse per call
   const seen = new Set();
   const hits = []; // { lane, ts, type, text, agent, note, friction } before the 25-line cap
   const mcpCounts = new Map(); // "tool|lane" -> count
+  const hygieneCounts = new Map(); // idea-2743: "kind|team|lane" -> count (team-mismatch / lane-autofix / team-label-fallback)
+  const driftLatest = new Map(); // idea-2743: team -> { ts, rules } newest `template-drift:` line (a state, so sinceMs does not apply)
   for (const file of files) {
-    let text = "";
-    try { text = readFileSync(file, "utf8"); } catch { continue; }
-    for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
-      let e;
-      try { e = JSON.parse(line); } catch { continue; }
-      const t = tsMs(e.ts);
-      if (t === null) continue;
-      if (sinceMs !== null && sinceMs !== undefined && t <= sinceMs) continue;
+    for (const e of logLines(file)) {
+      const t = e.t;
+      if (t === null || t === undefined) continue;
       const lane = typeof e.lane === "string" && e.lane ? e.lane : "";
       const textStr = typeof e.text === "string" ? e.text : "";
       const agent = typeof e.agent === "string" ? e.agent : "";
-      const key = `${lane}\u0000${t}\u0000${textStr.slice(0, 60)}`;
+      const type = e.type;
+      if (type === "metric" && textStr.startsWith("template-drift:")) {
+        const m = /^template-drift:\s*(\S+)\s.*?:\s*([\w,-]+)\s*$/.exec(textStr);
+        if (m && (!squad || m[1] === squad) && t >= (driftLatest.get(m[1])?.ts ?? 0)) driftLatest.set(m[1], { ts: t, rules: m[2].split(",").filter(Boolean) });
+        continue;
+      }
+      if (sinceMs !== null && sinceMs !== undefined && t <= sinceMs) continue;
+      const hm = type === "metric" ? /^(team-mismatch|lane-autofix|team-label-fallback):/.exec(textStr) : null;
+      const hteam = hm ? (hm[1] === "team-mismatch" ? /\bderived=(\S+)/ : /\bteam=(\S+)/).exec(textStr)?.[1] ?? "?" : "";
+      if (hm && squad && hteam !== squad) continue; // Squad scope first, so another Squad's same-ms row cannot shadow this one
+      const key = hm ? `${lane}\u0000${t}\u0000${hteam}\u0000${textStr}` : `${lane}\u0000${t}\u0000${hteam}\u0000${textStr.slice(0, 60)}`; // hygiene rows: full text, so distinct same-ms rows both count
       if (seen.has(key)) continue;
       seen.add(key);
-      const type = e.type;
+      if (type === "metric") {
+        if (hm) {
+          const team = hteam;
+          const k = `${hm[1]}|${team}|${lane || "-"}`;
+          hygieneCounts.set(k, (hygieneCounts.get(k) ?? 0) + 1);
+          continue; // spawn-hygiene counters, never listed as note/friction lines
+        }
+      }
       if (type === "metric" && textStr.startsWith("mcp-alias:")) {
         const m = /mcp-alias:\s*tool=(\S+)(?:\s+\S+)*\s+lane=(\S+)/.exec(textStr);
         const tool = m?.[1] ?? "?";
@@ -2338,7 +2406,18 @@ export function readUsageLogSignals(home, { sinceMs } = {}) {
     const [tool, lane] = k.split("|");
     return { tool, lane, count };
   }).sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool) || a.lane.localeCompare(b.lane));
-  return { notes: capped.filter((h) => h.note).map(strip), friction: capped.filter((h) => h.friction).map(strip), mcpAlias };
+  const spawnHygiene = [...hygieneCounts.entries()].map(([k, count]) => {
+    const [kind, team, hlane] = k.split("|");
+    return { kind, team, lane: hlane === "-" ? "" : hlane, count };
+  }).sort((a, b) => b.count - a.count || a.kind.localeCompare(b.kind) || a.team.localeCompare(b.team) || a.lane.localeCompare(b.lane));
+  // Only the rules that stay unresolved: `template-drift-seen.json` holds each Squad's current rule list (the writer logs nothing when drift clears).
+  let seenDrift = null;
+  try { seenDrift = JSON.parse(readFileSync(join(dir, "template-drift-seen.json"), "utf8").replace(/^\uFEFF/, "")); } catch { /* no seen file: trust the log */ }
+  const templateDrift = [...driftLatest.entries()].map(([team, v]) => {
+    const live = seenDrift && typeof seenDrift === "object" ? String(seenDrift[team] ?? "").split(",").filter(Boolean) : null;
+    return { team, rules: v.rules.filter((r) => (r === "no-hub-lane" || r === "no-paths") && (!live || live.includes(r))), ts: v.ts };
+  }).filter((d) => d.rules.length).sort((a, b) => a.team.localeCompare(b.team));
+  return { notes: capped.filter((h) => h.note).map(strip), friction: capped.filter((h) => h.friction).map(strip), mcpAlias, spawnHygiene, templateDrift };
 }
 
 /** Plan cycles: for each handoff ts, ms to the last merge before the next handoff (handoffs without a merge are skipped). */
@@ -3010,6 +3089,108 @@ function buildByWorkflow(merged, agentById) {
   }).sort((a, b) => b.units - a.units || a.workflowMode.localeCompare(b.workflowMode));
 }
 
+/**
+ * idea-2759 r3: ONE normalizer for the cohort join and export. A model id registered for this provider (agy claude-sonnet-5-5-medium) is kept exactly;
+ * otherwise the effort suffix (-high / [medium]) strips. Pool-prefixed where the provider's pool qualifies ids (grok-sub/grok-4.5).
+ * mergedUnitV2 stamps `implementerModelId` through this, so the merge row and the run agree on the same string.
+ */
+function exportModelId(provider, m) {
+  if (!m) return "";
+  const raw = String(m).replace(/\[[^\]]*\]$/, "");
+  const reg = registryRow(raw);
+  const base = reg && String(reg.id).toLowerCase() === raw.toLowerCase() && (!reg.provider || reg.provider === provider) ? raw : baseModel(raw);
+  const prefix = ROUTE_POOLS[poolOfRun(provider, base)]?.modelPrefix ?? "";
+  return prefix && !base.toLowerCase().startsWith(prefix) ? `${prefix}${base}` : base;
+}
+
+/** idea-2759 (B0): measured cohorts for @mod role scores. Pure; one row per merged unit, joined one-to-one to its single implementer
+ * run. Cell key `<role>|<stakes>|<tier>` from the run's logged vs.route role=/stakes=/tier=. n = units with a recorded first PASS/FAIL
+ * verdict, a positive merge cost and a positive run cost, so n == firstVerdictKnown and pass <= n. Everything else lands in
+ * excluded.byReason. Deterministic: sorted, fixed rounding, asOf = newest merge in the window (never wall clock). Units are read from
+ * rows (never archived day totals). `historyAvailable:false` -> cells [] (not zero cells).
+ * Pricing: the merge row's cost IS the implementer run's own summary cost (both come from the same turn_done sums), so there is no
+ * independent per-run source to cross-check here; we only require both to be finite and > 0 and make no agreement claim.
+ * Ambiguity is excluded, never resolved by order: conflicting copies of one SHA, or one run matched by several merges, drop every
+ * involved merge (as the frozen 12-16 replay did), so output never depends on input order.
+ * Reason mapping (keys are fixed): shared = identity-only credit, or one run matched by >1 merge; multi-implementer = several
+ * implementer shares, or conflicting copies of one SHA; missing-route-role = no run with a logged route role, OR the single run
+ * fails the worktree/provider/model join (no verified run for this unit). Model identity is the registry id (pool-prefixed, e.g.
+ * grok-sub/grok-4.5) and cells key on provider too, so two providers' same-named model never merge. */
+export const MEASURED_COHORT_REASONS = ["missing-route-role", "shared", "multi-implementer", "unpriced", "no-verdict", "unknown-stakes"];
+export function matchedCohorts({ merged = [], agentById = new Map(), since = null, until = null, historyAvailable = true } = {}) {
+  const r6 = (n) => Math.round(n * 1e6) / 1e6;
+  const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
+  const dayMs = (d) => (typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) ? Date.parse(`${d}T00:00:00Z`) : null);
+  const untilStart = dayMs(until);
+  const win = { since: iso(dayMs(since)), untilExclusive: untilStart === null ? null : iso(untilStart + 86400_000) };
+  const byReason = Object.fromEntries(MEASURED_COHORT_REASONS.map((k) => [k, 0]));
+  const out = { version: 1, asOf: null, window: win, historyAvailable: !!historyAvailable, cells: [], excluded: { byReason, total: 0 } };
+  if (!historyAvailable) return out;
+  const lo = dayMs(since), hi = untilStart === null ? null : untilStart + 86400_000;
+  const stable = (u) => JSON.stringify(Object.keys(u).sort().map((k) => [k, u[k]]));
+  const copies = new Map(); // sha -> Map(stable json -> row): identical replays collapse, differing copies are ambiguous
+  for (const u of merged) {
+    if (!u || !u.sha) continue;
+    getOrSet(copies, u.sha, () => new Map()).set(stable(u), u);
+  }
+  const uniq = []; // [{ u, ambiguous }]
+  for (const variants of copies.values()) {
+    const rows = [...variants.values()];
+    if (rows.length === 1) uniq.push({ u: rows[0], ambiguous: false });
+    else uniq.push({ u: rows.slice().sort((x, y) => (Number(y.mergedAtMs) || 0) - (Number(x.mergedAtMs) || 0))[0], ambiguous: true, any: rows });
+  }
+  const placed = (ms) => Number.isFinite(ms) && !(lo !== null && ms < lo) && !(hi !== null && ms >= hi); // undated merges can never be placed in a window
+  const inWindow = uniq.filter((e) => (e.ambiguous ? e.any.some((r) => placed(r.mergedAtMs)) : placed(e.u.mergedAtMs)));
+  inWindow.sort((a, b) => (a.u.mergedAtMs - b.u.mergedAtMs) || String(a.u.sha).localeCompare(String(b.u.sha)));
+  const newest = inWindow.reduce((m, e) => Math.max(m, ...(e.ambiguous ? e.any : [e.u]).map((r) => (placed(r.mergedAtMs) ? r.mergedAtMs : -Infinity))), -Infinity);
+  if (Number.isFinite(newest)) out.asOf = iso(newest);
+  // A run matched by several (distinct-sha, non-shared) merges is ambiguous: none of them may claim it. Counted over every merge, not just the window.
+  const runMerges = new Map(); // run -> distinct merge shas; counted over every copy of every merge, before any dropping
+  for (const e of uniq) {
+    for (const u of e.ambiguous ? e.any : [e.u]) {
+      if (u.implementerShared || (Array.isArray(u.implementerShares) && u.implementerShares.length > 1) || !u.implementerAgentId) continue;
+      getOrSet(runMerges, u.implementerAgentId, () => new Set()).add(u.sha);
+    }
+  }
+  const modelId = exportModelId;
+  const cells = new Map();
+  const skip = (reason) => { byReason[reason] += 1; out.excluded.total += 1; };
+  for (const e of inWindow) {
+    const u = e.u;
+    if (e.ambiguous) { skip("multi-implementer"); continue; }
+    if (u.implementerShared) { skip("shared"); continue; }
+    if (Array.isArray(u.implementerShares) && u.implementerShares.length > 1) { skip("multi-implementer"); continue; }
+    if (u.implementerMultiRun) { skip("multi-implementer"); continue; } // several same-profile runs worked; the unit is costed with one
+    const a = u.implementerAgentId ? agentById.get(u.implementerAgentId) : null;
+    if (!a || !a.routeRole) { skip("missing-route-role"); continue; }
+    if ((runMerges.get(a.agentId)?.size ?? 0) > 1) { skip("shared"); continue; }
+    const model = modelId(a.provider, a.model);
+    const unitName = typeof u.unit === "string" ? u.unit.toLowerCase() : "";
+    const joined = a.provider && u.implementerProvider === a.provider && model && modelId(u.implementerProvider, u.implementerModelId ?? u.implementerModel) === model && unitName && unitNameOfCwd(a.cwd) === unitName;
+    if (!joined) { skip("missing-route-role"); continue; } // join mismatch: no verified run for this unit
+    if (!a.stakesLogged || !a.routeTier) { skip("unknown-stakes"); continue; }
+    if (!(Number.isFinite(u.costUsd) && r6(u.costUsd) > 0 && Number.isFinite(a.costUsd) && a.costUsd > 0)) { skip("unpriced"); continue; }
+    if (u.firstReviewVerdict !== "PASS" && u.firstReviewVerdict !== "FAIL") { skip("no-verdict"); continue; }
+    const cell = `${a.routeRole}|${a.stakes}|${a.routeTier}`;
+    const key = `${cell}\u0000${a.provider}\u0000${model}`;
+    const c = getOrSet(cells, key, () => ({ cell, role: a.routeRole, stakes: a.stakes, tier: a.routeTier, model, provider: a.provider, n: 0, pass: 0, firstVerdictKnown: 0, usd: 0, rounds: 0, fixAfterMerge: 0, newest: 0, unitIds: [] }));
+    c.n += 1; c.firstVerdictKnown += 1;
+    if (u.firstReviewVerdict === "PASS") c.pass += 1;
+    c.usd += u.costUsd;
+    c.rounds += u.reviewRounds ?? 0;
+    if (u.fixAfterMerge) c.fixAfterMerge += 1;
+    c.newest = Math.max(c.newest, u.mergedAtMs);
+    c.unitIds.push(u.unit);
+  }
+  const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  out.cells = [...cells.values()].map((c) => ({
+    cell: c.cell, role: c.role, stakes: c.stakes, tier: c.tier, model: c.model, provider: c.provider,
+    n: c.n, pass: c.pass, firstVerdictKnown: c.firstVerdictKnown, usd: r6(c.usd), roundsAvg: r6(c.rounds / c.n),
+    fixAfterMerge: c.fixAfterMerge, newestMergeAt: iso(c.newest), unitIds: c.unitIds.sort(),
+  })).sort((x, y) => cmp(x.cell, y.cell) || cmp(x.model, y.model) || cmp(x.provider, y.provider));
+  return out;
+}
+
 function hasCompleteLoc(unit) {
   return !unit.locIncomplete && Number.isSafeInteger(unit.locAdded) && unit.locAdded >= 0
     && Number.isSafeInteger(unit.locDeleted) && unit.locDeleted >= 0;
@@ -3664,6 +3845,10 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     out.push("Recent friction signals:");
     for (const f of signals.friction) out.push(`- [${f.type}]${f.lane ? ` (${f.lane})` : ""} ${clip(f.text)}`);
   }
+  if (signals.spawnHygiene.length) out.push(`Spawn hygiene (team/lane fixes): ${signals.spawnHygiene.slice(0, 12).map((h) => `${h.kind} ${h.team}${h.lane ? `/${h.lane}` : ""} x${h.count}`).join(", ")}.`);
+  if (signals.templateDrift.length) out.push(`Template drift (unresolved): ${signals.templateDrift.map((d) => `${d.team}: ${d.rules.join(",")}`).join("; ")}.`);
+  const lifeCapTotal = Object.values(u.compaction?.lifeCapCount ?? {}).reduce((x, y) => x + y, 0);
+  if (lifeCapTotal) out.push(`Compaction life-cap crossings (fell to handoff): ${lifeCapTotal} (${Object.entries(u.compaction.lifeCapCount).map(([k, n]) => `${k} x${n}`).join(", ")}).`);
   if (signals.mcpAlias.length) out.push(`mcp-alias tool hits: ${signals.mcpAlias.map((m) => `${m.tool}@${m.lane || "-"} x${m.count}`).join(", ")}.`);
   const recentErrors = u.recentErrors ?? [];
   if (recentErrors.length) {
@@ -4455,11 +4640,13 @@ const ROUTING_ALLCAPPED_LIMIT = 500; // every all-capped row in 7d is kept (rare
  * usa-81: getUsage().routing health. Built from the already-folded agents + merged units (squad filter applies upstream).
  *   roleProvider7d: [{ role, provider, runs, costUsd, turns }] runs created in the last 7 days, role = vs.route role= (else the run role).
  *   failoverTotals: { total7d, byWhy: {failover, soft, all-capped}, byMove: [{ from, to, why, n }] } over every 7d spawn (not the list slice).
+ *   shadowMismatch: { count7d, recent: [{ at, agentId, profile, shadow }] } legacy-name spawns with `shadow=` on vs.route (walk != resolveRoute replay), newest 5, 7d.
  *   reviewMatrix7d: reviewMatrix over units merged in the last 7 days.
  *   failovers: 7d spawns with why=failover|soft|all-capped, newest 200 plain failovers, newest 200 soft, and every all-capped row (cap 500): { at, agentId, lane, role, why, from, to, tier } (from null when unknown;
  *     all-capped ran on `to` though capped, from = to).
  *   reviewMatrix: { [writerFamily]: { [reviewerFamily]: units } } over reviewed merged units (each unit counted once; since/until windowed).
  */
+const ROUTING_SHADOW_RECENT = 5;
 function buildRoutingHealth({ agents, merged, now, since, until }) {
   const ids = new Set(poolIds([], "runners"));
   const idOf = (raw) => providerRowId(raw, ids) ?? (String(raw ?? "").trim().toLowerCase().split("/")[0] || "unknown");
@@ -4481,6 +4668,14 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
       fo.push({ at: a.createdAt, agentId: a.agentId, lane: a.lane ?? null, role: a.routeRole || a.role || "unknown", why: a.routeWhy, from, to, tier: a.routeTier || null });
     }
   }
+  // idea-2743: legacy-name spawns whose walk disagreed with resolveRoute's replay (`shadow=` on vs.route), same 7d window.
+  const shadowRows = agents
+    .filter((a) => a.routeShadow && a.createdAt !== null && a.createdAt !== undefined && a.createdAt >= weekAgo && a.createdAt <= now)
+    .sort((x, y) => y.createdAt - x.createdAt);
+  const shadowMismatch = {
+    count7d: shadowRows.length,
+    recent: shadowRows.slice(0, ROUTING_SHADOW_RECENT).map((a) => ({ at: new Date(a.createdAt).toISOString(), agentId: a.agentId, profile: a.profile, shadow: a.routeShadow })),
+  };
   const roleProvider7d = [...rp.values()].map((g) => ({ ...g, costUsd: round4(g.costUsd) })).sort((x, y) => x.role.localeCompare(y.role) || y.runs - x.runs || x.provider.localeCompare(y.provider));
   // usa-84 r1 M1: totals cover the whole 7d window; the list keeps the newest 200 plain failovers, the newest 200 soft, and every
   // all-capped row (cap 500), each bucket bounded, 7d only.
@@ -4523,7 +4718,13 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
   });
   // usa-84 r1 m2: the same matrix over units merged in the last 7 days (the window the grid uses), ignoring since/until.
   const reviewMatrix7d = matrixOf((u) => { const t = Date.parse(u.mergedAt); return Number.isFinite(t) && t >= weekAgo && t <= now; });
-  return { roleProvider7d, failovers, failoverTotals, reviewMatrix, reviewMatrix7d };
+  return { roleProvider7d, failovers, failoverTotals, reviewMatrix, reviewMatrix7d, shadowMismatch };
+}
+
+/** idea-2743: 7d spawn-hygiene counts + unresolved template drift for getUsage().routing (same 7d window as the rest of routing health). */
+function spawnHygieneOf(home, nowMs, squad) {
+  const { spawnHygiene, templateDrift } = readUsageLogSignals(home, { sinceMs: nowMs - 7 * 86400_000, squad });
+  return { spawnHygiene, templateDrift };
 }
 
 function providerUsageTotals() {
@@ -4910,7 +5111,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   }
   function mergedUnitV2(u) {
     const mergedAtMs = tsMs(u.mergedAt);
-    const { implementer: found, miss: attributionMiss, shared, shareCands } = resolveImplementer(u, agents, workerIndex);
+    const { implementer: found, miss: attributionMiss, shared, shareCands, multiRun } = resolveImplementer(u, agents, workerIndex);
     const implementer = found;
     const reviewer = attributeReviewerAgent(u, implementer, workerIndex);
     const reviewerFamily = attributeReviewerFamily(u, implementer, reviewer);
@@ -4962,6 +5163,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       implementerProfile: implementer ? implementer.profile : null,
       implementerProvider: implementer ? implementer.provider : null,
       implementerModel: implementer?.model ? baseModel(implementer.model) : null,
+      implementerModelId: implementer?.model ? exportModelId(implementer.provider, implementer.model) : null, // idea-2759 r3: registry-exact id for the cohort join; implementerModel unchanged for other consumers
       implementerFamily: implementer ? (implementer.family ?? null) : null,
       implementerArm: implementer ? (implementer.arm ?? null) : null,
       implementerArmReason: implementer ? (implementer.armReason ?? null) : null,
@@ -4970,6 +5172,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       attributionMiss: implementer ? null : attributionMiss,
       ...(implementerShares ? { implementerShares } : {}),
       reviewerAgentId: reviewer ? reviewer.agentId : null,
+      ...(multiRun && !shared ? { implementerMultiRun: true } : {}),
       implementerShared: !!shared, // usa-58: the run's primary unit owns its cost; this merge is credited identity only
       costUsd: implementer && !shared ? sumOf("costUsd") : null,
       inputTokens: implementer && !shared ? sumOf("inputTokens") : 0,
@@ -5210,6 +5413,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const byDayFinal = by("day");
   if (foldedDayRows.length) for (const d of foldedDayRows) byDayFinal.push({ day: d.day, ...addStats(zeroStats(), d) });
   const byWorkflow = buildByWorkflow(merged, agentById);
+  const measuredCohorts = matchedCohorts({ merged, agentById, since, until, historyAvailable: merged.length > 0 && agentById.size > 0 });
   // Raw and ledger units are already Squad-filtered. Share the inclusive UTC window
   // between provider families and Savings, leaving the historical merge list intact.
   const dated = !!(since || until);
@@ -5263,6 +5467,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const burstCohorts = buildBurstCohorts(merged);
   const floor = buildFloor(merged, agents, totalsFinal);
   const compactEvents = readCompactStepEvents(home, { squad, laneTeams });
+  const lifeCapEvents = readCompactLifeCapEvents(home, { squad, laneTeams });
   yield;
 
   // ---- usa-24: Squad filter + autonomy scorecard (bySquad always compares every Squad, unfiltered)
@@ -5333,15 +5538,16 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     turnTriggers,
     postHandoffCost,
     readyTime,
-    compaction: buildCompaction(agents, floor, compactEvents),
+    compaction: buildCompaction(agents, floor, compactEvents, lifeCapEvents),
     bootSize,
     recentErrors,
     byWorkflow,
+    measuredCohorts,
     savings,
     cohorts,
     burstCohorts,
     floor,
-    routing: { routeChangedAt, ...buildRoutingHealth({ agents, merged, now: now(), since, until }) },
+    routing: { routeChangedAt, ...buildRoutingHealth({ agents, merged, now: now(), since, until }), ...spawnHygieneOf(home, now(), squad) },
   };
   if (!squad) maybeScheduleUsageReview(result, home, usageReview ?? {}); // the periodic review always audits the full rollup
   return { ...result, usageReview: usageReviewState(home, result, usageReview ?? {}) };
@@ -5629,12 +5835,14 @@ export function usageToMarkdown(u) {
     for (const g of rt.byProvider) lines.push(`| ${g.provider} | ${g.count} | ${sec(g.medianFirstResponseExclQueueMs)}/${sec(g.p90FirstResponseExclQueueMs)} | ${sec(g.medianFirstResponseMs)}/${sec(g.p90FirstResponseMs)} | ${sec(g.medianReadyExclQueueMs)}/${sec(g.p90ReadyExclQueueMs)} | ${sec(g.medianQueuedMs)}/${sec(g.p90QueuedMs)} |`);
   }
   const cp = u.compaction;
-  if (cp && (cp.runs || cp.attempts || cp.handoffRuns)) {
+  const lifeCapTotal = Object.values(cp?.lifeCapCount ?? {}).reduce((x, y) => x + y, 0);
+  if (cp && (cp.runs || cp.attempts || cp.handoffRuns || lifeCapTotal)) {
     lines.push("");
     lines.push("## Compaction vs handoff");
     lines.push(`- compactions: ${cp.runs} | $${round2(cp.totalCostUsd)} total, ${cp.avgCostUsd === null ? "-" : `$${round2(cp.avgCostUsd)}`} avg | ${cp.totalTokens} tokens | saved ${cp.tokensSaved}`);
     lines.push(`- handoffs: ${cp.handoffRuns} | avg $${cp.avgHandoffCostUsd === null ? "-" : round2(cp.avgHandoffCostUsd)} | restart overhead $${round2(cp.restartOverheadCostUsd)}`);
     lines.push(`- outcomes: ${cp.attempts} attempts (${cp.okRate === null ? "-" : `${Math.round(cp.okRate * 100)}%`} ok) | ok ${cp.okCount} / failed ${cp.failedCount} / timeout ${cp.timeoutCount} / still-over ${cp.stillOverCount}`);
+    if (lifeCapTotal) lines.push(`- life-cap crossings (fell to handoff, not attempts): ${lifeCapTotal} (${Object.entries(cp.lifeCapCount).map(([k, n]) => `${k} x${n}`).join(", ")})`);
     lines.push(`- ok cost: mean $${cp.meanOkCostUsd === null ? "-" : round2(cp.meanOkCostUsd)} | failed $${round2(cp.failedCostUsd)}`);
     lines.push(`- token drop (ok): median ${cp.medianBeforeTokens ?? "-"} -> ${cp.medianAfterTokens ?? "-"}${cp.medianDropPct === null ? "" : ` (${Math.round(cp.medianDropPct * 100)}%)`}`);
     lines.push(`- successor 1st turn: $${cp.meanSuccessorFirstTurnCostUsd === null ? "-" : round2(cp.meanSuccessorFirstTurnCostUsd)} | predecessor wrap-up: $${cp.meanPredecessorWrapUpCostUsd === null ? "-" : round2(cp.meanPredecessorWrapUpCostUsd)} | handoff overhead $${cp.meanHandoffOverheadCostUsd === null ? "-" : round2(cp.meanHandoffOverheadCostUsd)}`);

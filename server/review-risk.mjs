@@ -2,7 +2,7 @@
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
 import { defaultGit, reviewScope, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
-import { reviewRisk } from "./risk-classifier.mjs";
+import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 
 export async function inspectReview(cwd, labels, expectedTip = "") {
   const git = (...args) => defaultGit(cwd, args);
@@ -53,25 +53,68 @@ export async function inspectReview(cwd, labels, expectedTip = "") {
   return { ...risk, base, tip, branch, range };
 }
 
+async function describeUnexplained(cwd, commits, runs, stakes) {
+  const limit = 5;
+  // A lower-stakes branch run is context only. Stakes labels do not prove
+  // who authored an unmatched commit and do not affect the admission check.
+  const lowerStakesOnly = runs.length > 0 && runs.every(run => {
+    const labels = run.labels ?? {};
+    const stakes = /(?:^|\s)stakes=(\S+)/.exec(labels["vs.route"] ?? "")?.[1] ?? labels.stakes;
+    return stakes === "normal" || stakes === "mechanical";
+  });
+  const reason = !runs.length ? "no writer history at all" : lowerStakesOnly
+    ? "no writer run recorded for this commit (recorded branch writers ran at non-Tier-A stakes)"
+    : "no writer run recorded for this commit";
+  const restore = "recover the writer run history or have a recorded writer redo the work";
+  const hint = lowerStakesOnly ? `respawn the writer at stakes=${stakes} and have them redo the work` : restore;
+  const details = await Promise.all(commits.slice(0, limit).map(async ({ sha, isMerge }) => {
+    const [names, refs] = await Promise.all([
+      defaultGit(cwd, ["show", "--format=", "--name-only", "-z", "--no-renames", "--diff-merges=separate", sha, "--"]),
+      defaultGit(cwd, ["for-each-ref", "--format=%(refname)", "--contains", sha,
+        "refs/heads/master", "refs/heads/main", "refs/remotes/origin"]),
+    ]);
+    const paths = [...new Set(classifyRisk((names ?? "").split("\0").filter(Boolean)).matches.map(m => m.path))];
+    const shownPaths = paths.slice(0, limit).map(path => JSON.stringify(path));
+    if (paths.length > limit) shownPaths.push(`and ${paths.length - limit} more paths`);
+    const refNames = refs?.split("\n") ?? [];
+    const onOrigin = refNames.some(ref => ref.startsWith("refs/remotes/origin/"));
+    const localBase = refNames.includes("refs/heads/master") || refNames.includes("refs/heads/main");
+    const unpublished = refs !== null && !onOrigin && (isMerge || localBase);
+    const why = unpublished ? `${isMerge ? "merge commit" : "local base commit"} not on origin; ${reason}` : reason;
+    const pathText = shownPaths.join(", ") || (names === null ? "Tier A paths unavailable" : "no Tier A paths");
+    return { line: `${sha.slice(0, 8)} (${pathText}) — ${why}`, unpublished };
+  }));
+  const lines = details.map(detail => detail.line);
+  if (!lines.length) lines.push(runs.length ? "No writer run could be established for this scope." : reason);
+  if (commits.length > limit) lines.push(`and ${commits.length - limit} more`);
+  const hasUnpublished = details.some(detail => detail.unpublished);
+  const pushHint = "push the intended base or integration to the upstream mainline first";
+  const next = hasUnpublished ? `${pushHint}. If the commits remain in scope, ${hint}` : hint;
+  lines.push(`Hint: ${next}, then retry the Review spawn.`);
+  return lines.join("\n");
+}
+
 export async function promiseWriters(cwd, labels, review, agents) {
   // Include side parents and merge commits. Decorations recover contributing
   // unit branch names on stacked branches, even when the review cwd differs.
-  const log = await defaultGit(cwd, ["log", "--decorate=full", "--format=%H%x1f%at%x1f%ct%x1f%D",
+  const log = await defaultGit(cwd, ["log", "--decorate=full", "--format=%H%x1f%at%x1f%ct%x1f%P%x1f%D",
     `--max-count=${MAX_BRANCH_COMMITS + 1}`, ...review.range, "--"]);
   const lines = log?.trim().split("\n") ?? [];
   if (!log || lines.length > MAX_BRANCH_COMMITS) throw new Error("Incomplete Tier A commit history");
   const branches = new Set([review.branch]);
   const commits = lines.map(line => {
-    const [sha, author, committer, refs = ""] = line.split("\x1f");
+    const [sha, author, committer, parents, refs = ""] = line.split("\x1f");
     for (const match of refs.matchAll(/refs\/heads\/([^, ]+)/g)) branches.add(match[1]);
-    return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true };
+    // Keep merges in the evidence check. The parent count is for diagnostics only.
+    return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true,
+      isMerge: parents.includes(" ") };
   });
   return cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor: async runs => {
     if (!await sameRepoAsRuns(cwd, runs, defaultGit, { allowSwept: true })) throw new Error("Cannot verify Tier A writer repositories");
     const activity = {};
     for (const run of runs) activity[run.id] = await readRunActivity(run.id);
     return activity;
-  } });
+  }, describeUnexplained: (unexplained, runs) => describeUnexplained(cwd, unexplained, runs, review.stakes) });
 }
 
 // Only the owner-specified branches define the scope. Mutable writer labels

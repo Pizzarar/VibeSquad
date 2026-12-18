@@ -21,6 +21,7 @@ for (const theme of ["dark", "light"]) {
         routeHandlers: [
           ["**/api/teams", route => route.fulfill({ json: registry })],
           ["**/__vibesquad/decisions", route => route.fulfill({ json: { items } })],
+          ["**/__vibesquad/proposals/find?*", route => route.fulfill({ json: { ok: true, items: [] } })], // A4: Decide checks pending proposals
         ],
         url: baseUrl + "/?demo=1&riff=1&crowd=1&lanes=24",
         contextOptions: { viewport: { width: 1440, height: 900 }, colorScheme: theme },

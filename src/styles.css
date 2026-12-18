@@ -6521,7 +6521,8 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .phone-bug-slot { display: inline-flex; align-items: center; }
 .phone-squad-menu, .phone-drawer {
   position: absolute;
-  top: calc(58px + var(--phone-safe-top, 0px));
+  /* idea-2801: anchored to the measured bottom edge of .phone-bar (PhoneCockpit sets --phone-bar-bottom); the old fixed 58px sat 3px inside the 61px bar and drifted whenever the bar grew. */
+  top: var(--phone-bar-bottom, calc(61px + var(--phone-safe-top, 0px)));
   right: 8px;
   z-index: 20;
   min-width: 220px;
@@ -6537,7 +6538,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 }
 .phone-squad-menu { left: 8px; right: auto; }
 .phone-drawer {
-  max-height: calc(100dvh - 66px - var(--phone-safe-top, 0px) - env(safe-area-inset-bottom, 0px));
+  max-height: calc(100dvh - var(--phone-bar-bottom, 61px) - 8px - env(safe-area-inset-bottom, 0px));
   overflow-y: auto;
   overscroll-behavior: contain;
 }
@@ -6868,7 +6869,7 @@ span.badge.lan-status-dot.warn { color: var(--text) !important; }
 .usage-fo-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .usage-fo-row { display: grid; grid-template-columns: 7em minmax(8em, 14em) minmax(0, 1fr) auto; gap: var(--sp-1, 4px) var(--sp-3, 12px); align-items: baseline; padding: 2px var(--sp-2, 8px); background: none; border: 0; border-bottom: 1px solid var(--line); font-size: 12px; min-width: 0; max-width: 960px; }
 .usage-fo-row[data-why="all-capped"] { background: var(--panel-alt); box-shadow: inset 3px 0 0 var(--pink-t); }
-.usage-fo-summary { overflow-wrap: anywhere; }
+.usage-fo-summary, .usage-fo-shadow { overflow-wrap: anywhere; }
 /* usa-86 r3 m3: marks where a kind (failover / soft / all capped) runs out of kept rows in the merged log */
 .usage-fo-seam { list-style: none; padding: 2px var(--sp-2, 8px); border-top: 1px dashed var(--amber-t); border-bottom: 1px solid var(--line); }
 .usage-fo-time { white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -7332,3 +7333,21 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 @media (max-width: 640px) {
   .model-mode-row { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* idea-2800: phone Decide surface. The owner action cards (boring-decision-card / boring-owner-action) scroll in one column inside .phone-chat; padding sits below the bar, never under it (the bar is a flex sibling, not fixed). */
+.phone-actions { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px; padding: 10px 10px calc(10px + env(safe-area-inset-bottom, 0px)); box-sizing: border-box; min-width: 0; }
+.phone-actions > * { flex: 0 0 auto; min-width: 0; }
+.phone-actions-empty { padding: 24px; text-align: center; }
+.phone-actions .boring-decision-card { border: 1px solid var(--line); border-radius: 10px; background: var(--panel); padding: 12px; display: flex; flex-direction: column; gap: 8px; overflow-wrap: anywhere; }
+.phone-actions .boring-decision-ask { font-weight: 650; }
+.phone-actions .boring-owner-action { display: grid; gap: 8px; min-width: 0; overflow-wrap: anywhere; }
+.phone-actions button { min-height: 44px; }
+.phone-actions .boring-decision-choices { display: flex; flex-wrap: wrap; gap: 8px; }
+.phone-actions .boring-decision-choices > button { flex: 1 1 8rem; }
+.phone-actions .boring-owner-targets { max-height: 40vh; overflow: auto; padding-inline-start: 20px; margin: 0; display: grid; gap: 6px; }
+.phone-actions .boring-owner-alert { padding: 8px 10px; border-inline-start: 3px solid var(--st-err, #ff7f93); }
+.phone-actions .boring-owner-git-refs, .phone-actions .boring-waiver-facts { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px 0; margin: 0; }
+.phone-actions dt { color: var(--muted); font-size: 0.85rem; }
+.phone-actions dd { margin: 0 0 6px; min-width: 0; }
+.phone-actions code { overflow-wrap: anywhere; }
+.phone-actions:has(.boring-proposals-waiting) .phone-actions-empty { display: none; }  /* "Just authorized" cards still on screen: not an empty Decide */

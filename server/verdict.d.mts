@@ -1,6 +1,7 @@
 export const VERDICT_LINE_RE: RegExp;
 export const VERDICT_PREFIX_SRC: string;
 export const VERDICT_WRITER_CAPABILITY: "attested-verdict";
+export function reviewTurnText(timeline: unknown): string | null;
 export function extractVerdictLine(text: unknown): string | null;
 export function parseVerdictLine(line: unknown): { verdict: "PASS" | "FAIL"; high: number | null; medium: number | null; low: number | null; severity: "H" | "M" | "L" | null; hash: string; base?: string } | null;
 export type ReviewVerdict = {
@@ -21,10 +22,23 @@ export function digestVerdictText(args: { workerText: unknown; digestText: unkno
   mismatch: boolean;
   noVerdict: boolean;
 };
+export type AttestedVerdict = {
+  reviewer: string;
+  profile: string | null;
+  line: string;
+  branch: string | null;
+  writer_family: string | null;
+  findings: Array<{
+    severity: "H" | "M";
+    category: typeof import("./review-rule.mjs").FINDING_CATEGORIES[number];
+    /** Defaults to one. Multiple missing rows of the same severity share an other entry. */
+    count?: number;
+  }>;
+};
 export function attestedVerdict(args: {
   worker: { id?: string; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined;
   workerText: unknown;
-}): { reviewer: string; profile: string | null; line: string } | null;
+}): AttestedVerdict | null;
 export const GATE_EXIT: { pass: 0; fail: 1; noVerdict: 2; staleHash: 3; notReviewer: 4; noBranch: 5 };
 export function evaluateVerdictGate(args: {
   agent: { id?: string; title?: string | null; profile?: string | null; role?: string | null; labels?: Record<string, unknown> } | null | undefined;

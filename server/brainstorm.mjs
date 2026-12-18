@@ -221,11 +221,11 @@ function recentPlanHandoff(laneLogPath, entry) {
   return null;
 }
 
-// idea-883: `verdict` ({ reviewer, profile, line }) is the server-attested reviewer verdict from digestLogRecord (vibesquad-api);
+// idea-883: `verdict` is the server-attested reviewer verdict from digestLogRecord (vibesquad-api);
 // only a `done` entry keeps it, and no endpoint passes a request body's value here.
 // G2: `closes` (decision ids) is likewise only what /vs-log's resolveLogClose (server/decisions.mjs) allowed for the verified
 // caller; only a `decision` entry keeps it.
-export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, closes }, { homeDir } = {}) {
+export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, action, closes, actionAudit, actionRefusal }, { homeDir } = {}) {
   const baseHome = homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const safeTeam = safeSegment(teamId || "vibesquad");
   const safeLane = safeSegment(laneId || safeTeam || "vibesquad");
@@ -233,39 +233,62 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
   if (!rawText) throw new Error("log text cannot be empty");
   const logType = String(type || "metric");
   const pf = planLogFields(logType, rawText, plan, pass === true);
-  const ny = validateNeedsYouFields(logType, rawText, { summary, decides, do: leanDo, alt, kind });
+  const ny = validateNeedsYouFields(logType, rawText, { summary, decides, do: leanDo, alt, kind, action });
 
   const entry = {
     ts: new Date().toISOString(),
     agent: String(agent || "you"),
     lane: safeLane,
+    team: safeTeam, // idea-2743: owning Squad on the row; logs/<team>--<lane>.jsonl is ambiguous when a team id contains `--`
     type: logType,
     text: pf.text,
     refs: Array.isArray(refs) ? refs.map(String) : [],
     ...(pf.plan ? { plan: pf.plan } : {}),
     ...(pf.plan && pf.pass ? { pass: true } : {}),
     ...(ny ?? {}),
+    ...(actionAudit ? { actionAudit } : {}), // Internal owner-action runner only.
+    ...(actionRefusal ? { actionRefusal } : {}),
     ...(logType === "done" && verdict?.reviewer && verdict?.line
-      ? { verdict: { reviewer: String(verdict.reviewer), profile: verdict.profile ? String(verdict.profile) : null, line: String(verdict.line) } }
+      ? { verdict: {
+          reviewer: String(verdict.reviewer),
+          profile: verdict.profile ? String(verdict.profile) : null,
+          line: String(verdict.line),
+          branch: verdict.branch ?? null,
+          writer_family: verdict.writer_family ?? null,
+          findings: verdict.findings ?? [],
+        } }
       : {}),
     ...(logType === "decision" && Array.isArray(closes) && closes.length ? { closes: closes.map(String) } : {}),
   };
   const line = JSON.stringify(entry) + "\n";
 
   const logsDir = join(baseHome, "logs");
-  mkdirSync(logsDir, { recursive: true });
   const laneLogPath = join(logsDir, `${safeTeam}--${safeLane}.jsonl`);
+  const tDir = join(baseHome, "teams", safeTeam);
+  const teamLogPath = join(tDir, "log.jsonl");
+  if (actionAudit) {
+    // The team log controls replay. Persist it before attempting the lane copy.
+    mkdirSync(tDir, { recursive: true });
+    appendFileSync(teamLogPath, line, { encoding: "utf8", flush: true });
+    try {
+      mkdirSync(logsDir, { recursive: true });
+      appendFileSync(laneLogPath, line, "utf8");
+    } catch (error) {
+      console.warn("[vibesquad] owner action audit lane copy failed:", error);
+    }
+    return { entry, path: laneLogPath, teamLogPath };
+  }
+
+  mkdirSync(logsDir, { recursive: true });
   // idea-454: one handoff per (lane, agent, plan) per window, checked against the log itself so a CLI spawn, an MCP send and an
   // explicit `vs log handoff --plan` (separate processes) cannot double-log one Buddy -> lead handoff.
   if (entry.type === "handoff" && entry.plan) {
     const dup = recentPlanHandoff(laneLogPath, entry);
-    if (dup) return { entry: dup, path: laneLogPath, teamLogPath: join(baseHome, "teams", safeTeam, "log.jsonl"), deduped: true };
+    if (dup) return { entry: dup, path: laneLogPath, teamLogPath, deduped: true };
   }
   appendFileSync(laneLogPath, line, "utf8");
 
-  const tDir = join(baseHome, "teams", safeTeam);
   mkdirSync(tDir, { recursive: true });
-  const teamLogPath = join(tDir, "log.jsonl");
   appendFileSync(teamLogPath, line, "utf8");
 
   return { entry, path: laneLogPath, teamLogPath };

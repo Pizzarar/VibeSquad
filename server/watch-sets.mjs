@@ -1068,6 +1068,7 @@ export function createWatchEngine({
     o.attention = (a.pendingPermissions?.length ?? 0) > 0;
     if (a.labels) o.labels = a.labels;
     if (a.profile) o.profile = String(a.profile);
+    if (a.role) o.role = String(a.role);
     if (a.title) o.title = String(a.title);
     if (activity || o.lastEventAt === undefined) o.lastEventAt = t;
   }
@@ -1314,7 +1315,9 @@ export function createWatchEngine({
         if (!o || !(o.status === "idle" || (o.archived && o.status !== "error")) || o.finalText || t - (o.finalChecked ?? 0) < SNAP_REFRESH_MS) continue;
         o.finalChecked = t;
         try {
-          o.finalText = String((await lastMessage(ref, o.archived ? { completedOnly: true } : undefined)) ?? "").trim();
+          const opts = o.archived ? { completedOnly: true } : {};
+          if (isReviewerAgent(o)) opts.reviewer = true;
+          o.finalText = String((await lastMessage(ref, opts)) ?? "").trim();
         } catch {
           /* no timeline: stays not-done */
         }

@@ -11,13 +11,14 @@ import { createBackgroundProbe, shellCmdTail } from './background.mjs';
 import { killPidTree } from './spawn.mjs';
 import { sha256 } from './reap.mjs';
 import { readDetachedLedger, writeDetachedLedger } from './detached.mjs';
-import { pidAlive as defaultPidAlive } from './lock.mjs';
+import { acquireWorktreeRunLock, pidAlive as defaultPidAlive, WORKTREE_CLEANUP_BUSY } from './lock.mjs';
 import { MAX_OPEN_TOOLS, oldestOpenTool } from './open-tools.mjs';
 import { maskCommandSecrets } from './mask-cmd.mjs';
 export { maskCommandSecrets };
 import { applyGitShim, isWorkerAgent } from './git-guard.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
+import { legacyProfileRole } from '../server/legacy-profile-roles.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { customProviders, PROVIDERS, providerOfRouteName } from '../server/provider-registry.mjs';
@@ -533,6 +534,21 @@ export function archiveKillFromEnv(env = process.env) {
   const n = Number(env.VS_RUNNER_ARCHIVE_KILL_MS);
   return Number.isInteger(n) && n >= 0 ? n : DEFAULT_ARCHIVE_KILL_MS;
 }
+const REVIEW_TIMEOUT_MS = 60 * 60 * 1000;
+
+// idea-2771: Review is a spawn profile on a worker. Require affirmative
+// identity, never a title match. Reject conflicting first-class / nested labels.
+function reviewWorker(meta) {
+  const { role, labels } = identityOf(meta);
+  const roles = [role, String(labels.role ?? '').trim().toLowerCase()].filter(Boolean);
+  if (!roles.length || roles.some((r) => r !== 'worker' && r !== 'review')) return false;
+  const profiles = [meta.profile, labels.profile].map((p) => String(p ?? '').trim()).filter(Boolean);
+  const route = /(?:^|\s)role=(\S+)/i.exec(String(labels['vs.route'] ?? ''))?.[1]?.toLowerCase();
+  if (route && route !== 'review') return false;
+  if (profiles.length) return profiles.every((p) => p.toLowerCase() === 'review' || legacyProfileRole(p)?.role === 'review');
+  return route === 'review' || roles.includes('review');
+}
+
 // A running turn that has produced no log events for this long is flagged `quiet` and stops counting toward its family
 // turn cap (its process keeps running; its next event counts it again). 0 flags immediately (dev/test only).
 export const DEFAULT_QUIET_MS = 600000;
@@ -572,10 +588,11 @@ export class Runner {
   // registry rule when no lane is flagged hub (server/lane-pure.mjs isHubLane); the real server reads teams.json.
   // drainFile: where the restart drain is mirrored for the claude PreToolUse hook (runner/drain-hook.mjs); the real server
   // passes <runner home>/drain.json. Null (tests): the drain lives in memory only and no hook is installed.
-  constructor({ dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, codexUsage = null, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null }) {
+  constructor({ dir, worktreeRunLockDir = dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, codexUsage = null, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, teamLog = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null }) {
     // The runner may be launched with --home independent of VIBESQUAD_HOME.
     this.budgetHome = path.basename(path.dirname(dir)) === 'runner' ? path.dirname(path.dirname(dir)) : undefined;
     this.store = new LogStore(dir);
+    this.worktreeRunLockDir = worktreeRunLockDir;
     this._tokenAt = new Map(); // id -> when its token was minted: nothing older can carry it (the reap's lower bound)
     this._startGen = new Map(); // id -> how many processes this runner started for it (idea-1140 review L2: a reap armed before a restart of the agent never fires)
     this.tokensById = new Map(); // id -> per-agent token, memory only (see agentEnv / verifyAgent); minted once per id per runner lifetime
@@ -636,6 +653,7 @@ export class Runner {
     this.reaper = reaper;
     this.reapDelayMs = reapDelayMs;
     this.onReap = onReap;
+    this.teamLog = teamLog;
     this.queueMaxAgeMs = queueMaxAgeMs; // recoverQueued ignores inputs queued longer ago than this (0 = no bound)
     this.quietMs = quietMs;
     this._quietSweep = setInterval(() => this._sweepQuiet(), Math.max(25, Math.min(this.quietMs, 1000)));
@@ -936,10 +954,13 @@ export class Runner {
 
   create({ provider, model, cwd, prompt, systemPrompt, meta = {} }) {
     if (!this.adapters[provider]) throw new Error(`unknown provider "${provider}"`);
-    validateCreate({ model, cwd, meta });
     const id = `rn-${randomBytes(6).toString('hex')}`; // rn- prefix: the VS router tells runner ids from Paseo uuids without a lookup
-    this.tokenFor(id); // minted before anything is logged: the log store redacts it from this agent's first line on
-    this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: pickMeta(meta), ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
+    this._registerWorktreeRun(() => {
+      validateCreate({ model, cwd, meta });
+      cwd = path.resolve(cwd);
+      this.tokenFor(id); // minted before anything is logged: the log store redacts it from this agent's first line on
+      this.store.append(id, 'created', { provider, model: model ?? null, cwd, meta: pickMeta(meta), ...(systemPrompt ? { systemPrompt } : {}) }); // kept so a lost resume restores the role prompt
+    });
     if (prompt) this.store.append(id, 'input', { text: prompt });
     // Over a cap the agent still exists (its log says queued, N ahead) and starts when its turn comes: never refused.
     const job = {
@@ -1284,13 +1305,58 @@ export class Runner {
     let changed = false;
     const now = Date.now();
     for (const [id, e] of this.live.entries()) {
+      if (e.inflight > 0 && e.status === 'running' && now - e.lastEvent > REVIEW_TIMEOUT_MS && now > (e.reviewCheckAt ?? 0)) {
+        e.reviewCheckAt = now + 30_000;
+        try { this._timeoutReview(id, now, e); } catch (err) { console.error('running review timeout failed', id, err); }
+      }
       if (e.inflight > 0 && !e.quiet && now - e.lastEvent >= this.quietMs) {
         e.quiet = true;
         try { this.store.append(id, 'turn-quiet', { since: e.lastEvent }); } catch { /* best effort */ }
         changed = true;
       }
     }
-    if (changed) this._pump();
+    if (changed || this.queue.some((job) => now > job.reviewCheckAt && !this.live.get(job.id)?.inflight)) this._pump();
+  }
+
+  // Synchronous from the last log read through the action. Only the runner owns
+  // both the queue and the child. A VS server restart changes neither.
+  _timeoutReview(id, now, entry = null, f = this._fold(id)) {
+    if (!f || f.archived || f.exit || !reviewWorker(f.meta) || f.lastStatus?.reviewTimedOut) return false;
+    const ageMs = now - f.lastActivityTs;
+    if (!Number.isFinite(ageMs) || ageMs <= REVIEW_TIMEOUT_MS) return false;
+    const reason = entry ? 'running-no-progress' : 'queued-no-progress';
+    const message = `Review timed out after ${Math.floor(ageMs / 60000)} min without progress (${reason})`;
+    if (entry) {
+      // Interrupt just the open turn. Archive arms a hard kill, unsafe here.
+      if (f.status !== 'running' || entry.limit === 'confirmed-quota-exhausted' || entry.cancelled || entry.archiveWhenIdle) return false;
+      this.store.append(id, 'error', { message, code: 'REVIEW_TIMEOUT' });
+      try { this.cancel(id); } catch (err) { console.error('review interrupt failed', id, err); }
+    } else {
+      if (f.lastState !== 'queued' || this.live.get(id)?.inflight) return false;
+      // All queued inputs are stale (a new input advances lastActivityTs).
+      // Consume even own-turn groups, then use the normal recoverable failure.
+      this.store.append(id, 'inputs-consumed', { how: 'failed' });
+      this.queue = this.queue.filter((job) => job.id !== id);
+      this._failJob({ id }, new Error(message));
+    }
+    const { team, lane } = identityOf(f.meta);
+    this.teamLog?.({ team, lane, agent: 'runner', type: 'metric', refs: [id],
+      text: `review-timeout id=${id} ageMs=${ageMs} reason=${reason}` });
+    return true;
+  }
+
+  _expireReviewQueue(now) {
+    for (const job of this.queue) {
+      if (now <= job.reviewCheckAt || this.live.get(job.id)?.inflight) continue;
+      job.reviewCheckAt = now + 30_000;
+      try {
+        const f = this._fold(job.id);
+        // A late input can move the deadline even on a coalesced job.
+        const deadline = f?.lastActivityTs + REVIEW_TIMEOUT_MS;
+        if (now <= deadline) job.reviewCheckAt = deadline;
+        else this._timeoutReview(job.id, now, null, f);
+      } catch (err) { console.error('queued review timeout failed', job.id, err); }
+    }
   }
 
   // Releases up to `n` of an entry's over-cap turns (digest reserve first, then owner) from its family's over-cap budgets.
@@ -1366,6 +1432,7 @@ export class Runner {
   // slot (the maxLive ceiling is shared across families). Everything else appends FIFO. Never ahead of a job of the same
   // agent (idea-869: its jobs run in send order).
   _enqueue(job) {
+    job.reviewCheckAt ??= Date.now() + REVIEW_TIMEOUT_MS;
     job.ahead = -1;
     job.logged = undefined; // announced afresh at its new place
     let idx = -1;
@@ -1389,6 +1456,9 @@ export class Runner {
     if (this._pumping) return;
     this._pumping = true;
     try {
+      // A slot may open between quiet sweeps. Expire waits before admitting any
+      // job or announcing a new position (which itself advances the timeline).
+      this._expireReviewQueue(Date.now());
       // family -> highest rank that did not fit. An owner that did not fit (its over-cap budget is spent) still lets a
       // digest try its own reserve; a digest or plain job that did not fit blocks every later non-owner job of its family.
       const blocked = new Map();
@@ -1897,7 +1967,11 @@ export class Runner {
     lap('tokens');
     for (const id of this.store.ids()) {
       let plan = null;
-      try { plan = this._unstartedPlan(id); } catch { /* unreadable log: skip */ }
+      try {
+        // Before the generic age cutoff or a fresh slot can hide an expired wait.
+        if (this.folds.get(id)?.lastState === 'queued' && this._timeoutReview(id, Date.now())) continue;
+        plan = this._unstartedPlan(id);
+      } catch (err) { console.error('queue recovery failed', id, err); }
       if (!plan) continue;
       if (plan.supersededBy) continue;
       plans.push({ id, plan });
@@ -1912,6 +1986,7 @@ export class Runner {
       // A cut turn's continue (g.resume, first: _pendingTexts) keeps _continueJob's unwedge retry, as resume() queued it.
       turnGroups(this._pendingTexts(id, plan)).forEach((g, i) => {
         const job = { id, spec: plan.spec, family: providerFamily(plan.spec.provider), needsTurn: true, kind: 'send', owner: plan.owner, digest: isDigestMeta(plan.spec.meta), text: g.text, images: [], run: () => { this._deliverJob(job); const e = g.resume ? this.live.get(id) : null; if (e) e.continueJob = job; }, ...(g.slash ? { slash: true } : {}), ...(i > 0 ? { ownTurn: true } : {}), ...this._turnJob(id, g, i > 0) };
+        job.reviewCheckAt = plan.ts + REVIEW_TIMEOUT_MS;
         this._admit(job);
       });
     }
@@ -1974,7 +2049,7 @@ export class Runner {
   // a turn older than queueMaxAgeMs (an old turn must not start again on a whim; same bound as recoverQueued).
   _cutTurn(id, meta) {
     const last = this._fold(id)?.lastStatus ?? null; // the log's last status event (fold, idea-307)
-    if (!last || !(last.status === 'running' || (last.status === 'starting' && last.resume !== true))) return false;
+    if (!last || last.reviewTimedOut || !(last.status === 'running' || (last.status === 'starting' && last.resume !== true))) return false;
     if (this.queueMaxAgeMs > 0 && Date.now() - (last.ts ?? 0) > this.queueMaxAgeMs) return false;
     return !isRetiredMeta(meta) && !this._successorOf(id, meta);
   }
@@ -2454,8 +2529,24 @@ export class Runner {
   // Undoes archive (an agent archived by mistake): the log keeps the archive event, `unarchive` supersedes it. Never resumes anything.
   unarchive(id) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
-    this._clearArchive(this.live.get(id));
-    this.store.append(id, 'unarchive', {});
+    this._registerWorktreeRun(() => {
+      const cwd = this._fold(id)?.created?.cwd;
+      let isDirectory;
+      try {
+        isDirectory = cwd && statSync(cwd).isDirectory();
+      } catch (err) {
+        if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err;
+      }
+      if (!isDirectory) throw Object.assign(new Error('worktree swept; spawn a fresh worker'), { status: 410 });
+      this._clearArchive(this.live.get(id));
+      this.store.append(id, 'unarchive', {});
+    });
+  }
+
+  _registerWorktreeRun(write) {
+    const release = acquireWorktreeRunLock(this.worktreeRunLockDir);
+    if (!release) throw Object.assign(new Error(WORKTREE_CLEANUP_BUSY), { status: 409 });
+    try { write(); } finally { release(); }
   }
 
   // Reads only this agent's log (lazy: no other file is touched).

@@ -7,7 +7,7 @@ import path from "node:path";
 import { runnerHome } from "./backend/runner-client.mjs";
 import { gitExecOffLoop } from "./git-spawn.mjs";
 import { resolveManagedWorktreePath } from "./team-worktrees.mjs";
-import { runActivityFromLog } from "./review-writer.mjs";
+import { REVIEW_RANGE_LABEL_KEYS, reviewFamilyOf, runActivityFromLog } from "./review-writer.mjs";
 
 /** More commits than this between the fork point and the tip: not a unit branch, no evidence (fail closed). */
 export const MAX_BRANCH_COMMITS = 1000;
@@ -24,6 +24,53 @@ export const defaultGit = async (cwd, args) => {
   const r = await gitExecOffLoop(cwd, args, 5000).catch(() => null);
   return r?.ok ? String(r.out ?? "") : null;
 };
+
+// A Hub can review a different worktree's range. Only this exclusion-only
+// fallback reads the explicit tip. It never scopes runner evidence or Tier A.
+export async function loadRangeWriterFamilies(cwd, labels, tip, git = defaultGit, explainedTip = "") {
+  const raw = REVIEW_RANGE_LABEL_KEYS.map(key => String(labels?.[key] ?? "").trim()).find(Boolean);
+  if (!cwd || !raw) return null;
+  const refs = raw.split("..");
+  if (refs.length > 2 || !refs.every(ref => REF_SAFE_RE.test(ref))) return null;
+  const resolve = async ref => (await git(cwd, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]))?.trim();
+  const end = refs.length === 2 ? await resolve(refs[1]) : tip;
+  if (explainedTip && end === explainedTip) return null;
+  const base = await resolve(refs[0]);
+  if (![base, end].every(sha => /^[0-9a-f]{40,64}$/.test(sha ?? ""))) return null;
+  if (await git(cwd, ["merge-base", "--is-ancestor", base, end]) !== "") return null;
+
+  // Git parses the trailer block. Body prose, merge credits and the committer
+  // are not authors. Reject a truncated walk instead of losing exclusions.
+  const log = await git(cwd, ["log", "--no-merges", "-z", `--max-count=${MAX_BRANCH_COMMITS + 1}`,
+    "--format=%an <%ae>%n%(trailers:key=Co-Authored-By,unfold)", `${base}..${end}`, "--"]);
+  if (!log?.endsWith("\0")) return null;
+  const commits = log.slice(0, -1).split("\0");
+  if (commits.length > MAX_BRANCH_COMMITS) return null;
+  const families = new Set();
+  let unknownCoauthor = false;
+  const addIdentity = identity => {
+    const [name, email] = identity.split("<");
+    let recognized = false;
+    // Display names often include spaces (Claude Sonnet 5.5, OpenAI Codex).
+    for (const token of [...name.split(/\s+/), email?.split("@")[0]]) {
+      const family = reviewFamilyOf(token);
+      if (!family) continue;
+      families.add(family);
+      recognized = true;
+    }
+    return recognized;
+  };
+  for (const commit of commits) {
+    const [author, ...trailers] = commit.split("\n");
+    addIdentity(author);
+    // A human author without credits is neutral. Each explicit co-author
+    // must resolve independently, even if another trailer names a known model.
+    for (const trailer of trailers) {
+      if (trailer && !addIdentity(trailer.slice(trailer.indexOf(":") + 1))) unknownCoauthor = true;
+    }
+  }
+  return { families: [...families], unknownCoauthor };
+}
 
 /** A run's activity (review-writer.mjs runActivityFromLog) from its runner log; null when there is no readable log. */
 export async function readRunActivity(id, { home = runnerHome(), maxBytes = MAX_RUN_LOG_BYTES } = {}) {

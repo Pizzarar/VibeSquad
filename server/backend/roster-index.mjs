@@ -201,7 +201,7 @@ function* foldOne(file, st, statAt, entry, fold) {
     const buf = Buffer.allocUnsafe(Math.max(1, Math.min(CHUNK, size - offset)));
     while (pos < size) {
       const n = fs.readSync(fd, buf, 0, Math.min(buf.length, size - pos), pos);
-      if (n <= 0) break;
+      if (n <= 0) return null; // the log shrank during the scan; an incomplete fold cannot attest to liveness
       pos += n;
       const data = carry ? Buffer.concat([carry, buf.subarray(0, n)]) : buf.subarray(0, n);
       let from = 0;
@@ -239,7 +239,7 @@ function* foldOne(file, st, statAt, entry, fold) {
  * yields to the loop if its slice is used up), "agents" (every YIELD_AGENTS agents: it always yields, so even a warm scan of a
  * big roster interleaves with other loop work) or { sleep: ms } (waiting on another builder's lock). Returns [{ id, state }] in `ids` order, logs without a readable file left out.
  */
-function* scan(home, ids, fold) {
+function* scan(home, ids, fold, requireReadable = false) {
   const file = path.join(home, INDEX_FILE);
   const lockFile = path.join(home, INDEX_LOCK);
   const version = fold.version;
@@ -258,7 +258,17 @@ function* scan(home, ids, fold) {
     for (const id of ids) {
       let st;
       const at = Date.now(); // taken before the stat, so an mtime written meanwhile still counts as racy
-      try { st = fs.statSync(path.join(dir, `${id}.jsonl`)); } catch { continue; }
+      try {
+        const file = path.join(dir, `${id}.jsonl`);
+        st = fs.statSync(file);
+        if (requireReadable) {
+          if (!st.isFile()) throw new Error("not a regular file");
+          fs.accessSync(file, fs.constants.R_OK);
+        }
+      } catch {
+        if (requireReadable) throw new Error(`cannot read runner log ${id}.jsonl`);
+        continue;
+      }
       stats.set(id, { st, at });
       pending += Math.max(0, st.size - resumeAt(index.get(id), st));
       yield "tick";
@@ -288,8 +298,18 @@ function* scan(home, ids, fold) {
         try { state = fold.load(e.state); } catch { state = null; }
       }
       if (!state) {
-        const r = yield* foldOne(path.join(dir, `${id}.jsonl`), st, at, e, fold);
-        if (!r) { changed = true; continue; }
+        let r;
+        try {
+          r = yield* foldOne(path.join(dir, `${id}.jsonl`), st, at, e, fold);
+        } catch (err) {
+          if (requireReadable) throw new Error(`cannot read runner log ${id}.jsonl`, { cause: err });
+          throw err;
+        }
+        if (!r) {
+          if (requireReadable) throw new Error(`cannot read runner log ${id}.jsonl`);
+          changed = true;
+          continue;
+        }
         ({ entry, result: state } = r);
         changed = true;
       }
@@ -322,8 +342,8 @@ function runSync(g, { sleep = sleepSync } = {}) {
 }
 
 /** Fold states of `ids` (sync): only bytes appended since the index was written are parsed. */
-export function indexedFoldSync(home, ids, fold) {
-  return runSync(scan(home, ids, fold));
+export function indexedFoldSync(home, ids, fold, { requireReadable = false } = {}) {
+  return runSync(scan(home, ids, fold, requireReadable));
 }
 
 /**

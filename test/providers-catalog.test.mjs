@@ -10,11 +10,12 @@ import path from 'node:path';
 import {
   AUTONOMY_UNITS_PER_TOUCH_NOTE,
   buildCatalog, buildLedgerSnapshot, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, getUsageAsync, getUsageExport, handleProvidersApi, intervalMs,
-  loadRunnerSettings, loadUsageReviewPrompt, LOOP_TURN_THRESHOLD, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats, PROVIDER_IDS,
+  loadRunnerSettings, loadUsageReviewPrompt, parseLoggedStakes, LOOP_TURN_THRESHOLD, matchedCohorts, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats, PROVIDER_IDS,
   readBootSizes, foldBootSizes, readMergedUnits, readRouteChangedAt, readRouteChangedAtForRepo, readUsageLedger, readUsageLogSignals, readUsageReviews, resetUsageReviewPromptWarnForTest, resolveUsageReviewPromptPath,
   ROUTE_BACKOFF_MS, ROUTING_FILES, runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, warmRouteChangedAt, withPoolAgents,
 } from '../server/providers-catalog.mjs';
 import { saveUserSettings, loadUserSettings, saveRemoteAccess } from '../server/user-settings.mjs';
+import { appendVsLogEntry } from '../server/brainstorm.mjs';
 import { addInboxCards, readInboxCards, triageInboxCards } from '../server/inbox.mjs';
 import './helpers/keep-alive.mjs';
 
@@ -1344,7 +1345,7 @@ test('usage review context: readUsageLogSignals harvests @usa/usage notes, frict
     { tool: 'send_agent_prompt', lane: 'ui-bois', count: 1 },
   ], 'mcp-alias hits after the cut survive');
 
-  assert.deepEqual(readUsageLogSignals(path.join(home, 'does-not-exist')), { notes: [], friction: [], mcpAlias: [] }, 'missing dirs -> empty');
+  assert.deepEqual(readUsageLogSignals(path.join(home, 'does-not-exist')), { notes: [], friction: [], mcpAlias: [], spawnHygiene: [], templateDrift: [] }, 'missing dirs -> empty');
 });
 
 test('usage review context: error events and error exits roll up to byProfile.errorCount and recentErrors', () => {
@@ -3357,6 +3358,24 @@ test('usa-38: compact-step vs-log outcomes fold into compaction (okRate, medians
   assert.equal(cp.handoffRuns, 0);
 });
 
+test('idea-2743: compact-life-cap lines count per kind in lifeCapCount and never touch attempts/okRate', () => {
+  const home = tmp();
+  clearUsageCache();
+  const T0 = Date.UTC(2026, 10, 11, 12);
+  const line = (at, agent, text) => writeLog(home, 'logs/usage--compaction.jsonl', L_ENTRY(T0 + at, agent, 'usage', 'metric', text));
+  const none = getUsage({ home, git: noGit }).compaction;
+  assert.deepEqual(none.lifeCapCount, {}); // baseline: no lines -> empty
+  clearUsageCache();
+  line(1, 'rn-a', 'compact-step lead agent=rn-a outcome=ok before=150000 after=15000 cap=150000 ms=56000');
+  line(2, 'rn-b', 'compact-life-cap lead agent=rn-b count=5 cap=150000 before=160000 reason=life-cap -> falling through to handoff');
+  line(3, 'rn-c', 'compact-life-cap lead agent=rn-c count=5 cap=150000 before=170000 reason=life-cap -> falling through to handoff');
+  line(4, 'rn-d', 'compact-life-cap buddy agent=rn-d count=5 cap=150000 before=180000 reason=life-cap -> falling through to handoff');
+  const cp = getUsage({ home, git: noGit }).compaction;
+  assert.deepEqual(cp.lifeCapCount, { lead: 2, buddy: 1 });
+  assert.equal(cp.attempts, 1);
+  assert.equal(cp.okRate, 1);
+});
+
 test('usa-38: successor first-turn + predecessor wrap-up costs fold into handoff overhead', () => {
   const home = tmp();
   clearUsageCache();
@@ -4859,4 +4878,395 @@ test('usa-100 r1: day rows carry costByFamily (opus line split out); sums to cos
   assert.equal(day.costByFamily['agy-claude/opus'], 2);
   assert.equal(day.costByFamily['antigravity-cli'], 4);
   assert.equal(Object.values(day.costByFamily).reduce((s, v) => s + v, 0), day.costUsd);
+});
+
+test('idea-2743: readUsageLogSignals counts team-mismatch/lane-autofix/team-label-fallback per team+lane and lists unresolved template drift; baseline 0', () => {
+  const home = tmp();
+  const t0 = Date.UTC(2026, 11, 14, 12);
+  const base = readUsageLogSignals(home, { sinceMs: null });
+  assert.deepEqual(base.spawnHygiene, []);
+  assert.deepEqual(base.templateDrift, []);
+  const m = (at, lane, text) => writeLog(home, 'teams/alpha/log.jsonl', L_ENTRY(t0 + at, 'plugin', lane, 'metric', text));
+  m(0, 'bug', 'team-mismatch: caller=beta derived=alpha lane=bug');
+  m(1000, 'bug', 'team-mismatch: caller=beta derived=alpha lane=bug');
+  m(2000, 'bug', 'lane-autofix: callerLane=(none) derivedLane=bug team=alpha cwd=/x');
+  m(3000, 'hub', 'team-label-fallback: team=alpha lane=hub');
+  m(-9 * 86400_000, 'bug', 'team-mismatch: caller=old derived=alpha lane=bug');
+  const s = readUsageLogSignals(home, { sinceMs: t0 - 86400_000 });
+  assert.deepEqual(s.spawnHygiene, [
+    { kind: 'team-mismatch', team: 'alpha', lane: 'bug', count: 2 },
+    { kind: 'lane-autofix', team: 'alpha', lane: 'bug', count: 1 },
+    { kind: 'team-label-fallback', team: 'alpha', lane: 'hub', count: 1 },
+  ]);
+  assert.deepEqual(s.friction, [], 'hygiene metrics are not friction/notes');
+  assert.deepEqual(s.notes, []);
+  // template drift: newest per team wins, resolved rules (seen file) drop out, sinceMs does not hide the state
+  const d = (at, team, rules) => writeLog(home, `teams/${team}/log.jsonl`, L_ENTRY(t0 + at, 'template-drift', 'hub', 'metric', `template-drift: ${team} differs from the new-Squad template, not auto-fixed: ${rules}`));
+  d(-5 * 86400_000, 'bare', 'no-hub-lane,no-paths');
+  d(-4 * 86400_000, 'half', 'no-hub-lane,no-paths');
+  d(-4 * 86400_000, 'clean', 'no-paths');
+  fs.writeFileSync(path.join(home, 'template-drift-seen.json'), JSON.stringify({ bare: 'no-hub-lane,no-paths', half: 'no-paths', clean: '' }));
+  const s2 = readUsageLogSignals(home, { sinceMs: t0 });
+  assert.deepEqual(s2.templateDrift.map((x) => [x.team, x.rules]), [['bare', ['no-hub-lane', 'no-paths']], ['half', ['no-paths']]]);
+  assert.equal(s2.spawnHygiene.length, 3);
+  // getUsage().routing carries both
+  clearUsageCache();
+  const r = getUsage({ home, git: noGit }).routing;
+  assert.ok(Array.isArray(r.spawnHygiene) && Array.isArray(r.templateDrift));
+});
+
+// ---- idea-2759 (B0): matchedCohorts golden fixture, the 12-16 implement|normal|mid table (Neon 87, Sonnet 82, Carbon 69)
+const COHORT_MODELS = [
+  { model: 'gemini-4-neon', provider: 'gemini', n: 64, pass: 55, perUnit: 1.47468, web: 86 },
+  { model: 'claude-sonnet-5-5', provider: 'claude', n: 277, pass: 171, perUnit: 0.668905, web: 85 },
+  { model: 'gemini-4-carbon', provider: 'gemini', n: 40, pass: 35, perUnit: 2.441825, web: 68 },
+];
+const T0 = Date.parse('2026-12-10T00:00:00Z');
+function cohortFixture() {
+  const merged = [], agents = new Map();
+  let i = 0;
+  for (const m of COHORT_MODELS) {
+    for (let k = 0; k < m.n; k++, i++) {
+      const unit = `cu-${m.model}-${k}`, agentId = `ag-${i}`;
+      agents.set(agentId, { agentId, provider: m.provider, model: `${m.model}-high`, cwd: `/w/${unit}`, routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: m.perUnit });
+      merged.push({ sha: `sha${i}`, unit, mergedAtMs: T0 + i * 60_000, costUsd: m.perUnit, firstReviewVerdict: k < m.pass ? 'PASS' : 'FAIL', reviewRounds: k < m.pass ? 1 : 2, implementerAgentId: agentId, implementerProvider: m.provider, implementerModel: m.model, fixAfterMerge: k === 0 });
+    }
+  }
+  return { merged, agents };
+}
+// The plan's scoring formula (MODEL_RESEARCH_1216), used only to anchor the fixture
+function scoreCells(cells) {
+  const U = (c) => 0.8 * (c.pass / c.n) + 0.2 / (1 + (c.usd / c.n) / 5);
+  const half = (x) => Math.floor(x + 0.5);
+  return Object.fromEntries(cells.map((c) => {
+    const peers = cells.filter((p) => p.model !== c.model);
+    const R = peers.reduce((s, p) => s + U(p), 0) / peers.length;
+    const delta = Math.max(-5, Math.min(5, 20 * (U(c) - R) * c.n / (c.n + 50)));
+    return [c.model, half(COHORT_MODELS.find((m) => m.model === c.model).web + delta)];
+  }));
+}
+
+test('matchedCohorts reproduces the 12-16 implement|normal|mid table (Neon 87, Sonnet 82, Carbon 69)', () => {
+  const { merged, agents } = cohortFixture();
+  const r = matchedCohorts({ merged, agentById: agents });
+  assert.equal(r.version, 1);
+  assert.equal(r.historyAvailable, true);
+  assert.equal(r.excluded.total, 0);
+  assert.deepEqual(r.cells.map((c) => c.model), ['claude-sonnet-5-5', 'gemini-4-carbon', 'gemini-4-neon']);
+  for (const c of r.cells) {
+    assert.equal(c.cell, 'implement|normal|mid');
+    assert.equal(c.firstVerdictKnown, c.n);
+    assert.equal(c.unitIds.length, c.n);
+    assert.ok(c.pass <= c.n && c.usd > 0);
+  }
+  const by = Object.fromEntries(r.cells.map((c) => [c.model, c]));
+  assert.deepEqual([by['gemini-4-neon'].n, by['gemini-4-neon'].pass], [64, 55]);
+  assert.deepEqual([by['claude-sonnet-5-5'].n, by['claude-sonnet-5-5'].pass], [277, 171]);
+  assert.deepEqual([by['gemini-4-carbon'].n, by['gemini-4-carbon'].pass], [40, 35]);
+  assert.equal(by['gemini-4-neon'].usd, 94.37952);
+  assert.equal(r.asOf, new Date(T0 + 380 * 60_000).toISOString());
+  assert.deepEqual(scoreCells(r.cells), { 'gemini-4-neon': 87, 'claude-sonnet-5-5': 82, 'gemini-4-carbon': 69 });
+});
+
+test('matchedCohorts excludes by reason, dedupes replays, and is byte-stable', () => {
+  const { merged, agents } = cohortFixture();
+  const base = merged.slice(0, 4);
+  const mk = (over, aover = {}) => {
+    const n = merged.length + 100 + Math.floor(Math.random() * 1e6);
+    const unit = `ex-${n}`, agentId = `ax-${n}`;
+    agents.set(agentId, { ...agents.get('ag-0'), agentId, cwd: `/w/${unit}`, ...aover });
+    return { ...merged[0], sha: `x${n}`, unit, implementerAgentId: agentId, mergedAtMs: T0 + 1e6 + n, ...over };
+  };
+  const extra = [
+    mk({ implementerShared: true }),
+    mk({ implementerShares: [{}, {}] }),
+    mk({}, { routeRole: '' }),
+    mk({ implementerAgentId: null }),
+    mk({}, { stakesLogged: false }),
+    mk({}, { routeTier: '' }),
+    mk({ costUsd: 0 }, { costUsd: 0 }),
+    mk({ costUsd: 1.5 }, { costUsd: 0 }), // run summary unpriced
+    mk({ firstReviewVerdict: null }),
+    mk({ mergedAtMs: Date.parse('2026-12-01T00:00:00Z') }), // outside the window below
+  ];
+  const run = (list) => matchedCohorts({ merged: list, agentById: agents, since: '2026-12-10', until: '2026-12-31' });
+  const r = run([...merged, ...extra]);
+  assert.deepEqual(r.excluded.byReason, { 'missing-route-role': 2, shared: 1, 'multi-implementer': 1, unpriced: 2, 'no-verdict': 1, 'unknown-stakes': 2 });
+  assert.equal(r.excluded.total, 9);
+  assert.equal(r.window.since, '2026-12-10T00:00:00.000Z');
+  assert.equal(r.window.untilExclusive, '2027-01-01T00:00:00.000Z');
+  assert.equal(r.cells.reduce((s, c) => s + c.n, 0), 381);
+  // replayed (duplicate sha) rows never double count; input order is irrelevant; bytes are stable
+  const dup = run([...extra, ...merged, ...base, ...merged.slice().reverse()]);
+  assert.equal(JSON.stringify(dup), JSON.stringify(r));
+  assert.equal(JSON.stringify(run([...merged, ...extra])), JSON.stringify(r));
+  // a run matched by two merges is ambiguous: both are excluded (shared), order independent
+  const pair = [merged[0], { ...merged[1], implementerAgentId: merged[0].implementerAgentId, unit: merged[0].unit }];
+  const twice = matchedCohorts({ merged: pair, agentById: agents });
+  assert.equal(twice.cells.length, 0);
+  assert.equal(twice.excluded.byReason.shared, 2);
+  assert.equal(JSON.stringify(matchedCohorts({ merged: pair.slice().reverse(), agentById: agents })), JSON.stringify(twice));
+});
+
+test('matchedCohorts: conflicting copies of one SHA are excluded and input order never matters', () => {
+  const { merged, agents } = cohortFixture();
+  const a = merged[0], b = { ...merged[0], costUsd: 9, firstReviewVerdict: 'FAIL' }; // same sha, conflicting copy
+  const fwd = matchedCohorts({ merged: [a, b, merged[1]], agentById: agents });
+  const rev = matchedCohorts({ merged: [merged[1], b, a], agentById: agents });
+  assert.equal(JSON.stringify(fwd), JSON.stringify(rev));
+  assert.equal(fwd.excluded.byReason['multi-implementer'], 1);
+  assert.equal(fwd.cells.reduce((s, c) => s + c.n, 0), 1);
+  assert.equal(fwd.asOf, new Date(merged[1].mergedAtMs).toISOString());
+});
+
+test('matchedCohorts: same-named model on two providers stays two cells; join mismatch is missing-route-role', () => {
+  const agents = new Map(), merged = [];
+  [['claude', 'claude-sonnet-5-5'], ['antigravity-cli', 'claude-sonnet-5-5']].forEach(([provider, model], i) => {
+    const unit = `tp-${i}`, agentId = `tp-ag-${i}`;
+    agents.set(agentId, { agentId, provider, model: `${model}-high`, cwd: `/w/${unit}`, routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 });
+    merged.push({ sha: `tp${i}`, unit, mergedAtMs: T0 + i, costUsd: 1, firstReviewVerdict: 'PASS', implementerAgentId: agentId, implementerProvider: provider, implementerModel: model });
+  });
+  const r = matchedCohorts({ merged, agentById: agents });
+  assert.deepEqual(r.cells.map((c) => [c.provider, c.n]).sort(), [['antigravity-cli', 1], ['claude', 1]]);
+  // single-run join mismatch (worktree differs)
+  agents.set('tp-ag-0', { ...agents.get('tp-ag-0'), cwd: '/w/other' });
+  const m = matchedCohorts({ merged, agentById: agents });
+  assert.equal(m.excluded.byReason['missing-route-role'], 1);
+  assert.equal(m.cells.length, 1);
+});
+
+test('matchedCohorts: pool-qualified model id (grok-sub/grok-4.5) is the cell model', () => {
+  const agents = new Map([['g1', { agentId: 'g1', provider: 'grok', model: 'grok-sub/grok-4.5', cwd: '/w/gu', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 }]]);
+  const merged = [{ sha: 'g', unit: 'gu', mergedAtMs: T0, costUsd: 1, firstReviewVerdict: 'PASS', implementerAgentId: 'g1', implementerProvider: 'grok', implementerModel: 'grok-4.5' }];
+  const r = matchedCohorts({ merged, agentById: agents });
+  assert.equal(r.cells[0]?.model, 'grok-sub/grok-4.5');
+});
+
+test('parseLoggedStakes: a vs.route without a valid stakes= is not logged (unknown-stakes), never a guessed normal', () => {
+  assert.equal(parseLoggedStakes(undefined, 'stakes=normal model=x'), 'normal');
+  assert.equal(parseLoggedStakes(undefined, 'stakes=tierA-security model=x'), 'tierA-security');
+  assert.equal(parseLoggedStakes(undefined, 'role=implement tier=mid why=soft'), undefined);
+  assert.equal(parseLoggedStakes(undefined, 'stakes=bogus role=implement'), undefined);
+  assert.equal(parseLoggedStakes(undefined, 'tierA-security'), 'tierA-security');
+  assert.equal(parseLoggedStakes('bogus', 'stakes=normal'), undefined);
+  assert.equal(parseLoggedStakes('mechanical', 'stakes=normal'), 'mechanical');
+});
+
+test('matchedCohorts reports historyAvailable=false (no cells) when history is missing', () => {
+  const r = matchedCohorts({ merged: [], agentById: new Map(), historyAvailable: false });
+  assert.deepEqual(r.cells, []);
+  assert.equal(r.historyAvailable, false);
+  assert.equal(r.asOf, null);
+  assert.equal(r.excluded.total, 0);
+});
+
+// ---- idea-2759 r2 fixes
+test('matchedCohorts r2 M3: a run claimed by two merges excludes every merge involved, order-independent', () => {
+  const agents = new Map([
+    ['m3a', { agentId: 'm3a', provider: 'claude', model: 'claude-sonnet-5-5-high', cwd: '/w/ua', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 }],
+    ['m3b', { agentId: 'm3b', provider: 'claude', model: 'claude-sonnet-5-5-high', cwd: '/w/ua', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 }],
+  ]);
+  const row = (sha, id, unit = 'ua') => ({ sha, unit, mergedAtMs: T0, costUsd: 1, firstReviewVerdict: 'PASS', implementerAgentId: id, implementerProvider: 'claude', implementerModel: 'claude-sonnet-5-5' });
+  const A = row('A', 'm3a'), A2 = row('A', 'm3b'), B = row('B', 'm3a');
+  const f = matchedCohorts({ merged: [A, A2, B], agentById: agents });
+  const r = matchedCohorts({ merged: [B, A2, A], agentById: agents });
+  assert.equal(JSON.stringify(f), JSON.stringify(r));
+  assert.equal(f.cells.length, 0);
+  assert.equal(f.excluded.total, 2);
+});
+
+test('matchedCohorts r2 M1: a unit with several same-profile worked runs is excluded as multi-implementer', () => {
+  const agents = new Map([['m1', { agentId: 'm1', provider: 'claude', model: 'claude-sonnet-5-5-high', cwd: '/w/um', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 }]]);
+  const base = { sha: 'M', unit: 'um', mergedAtMs: T0, costUsd: 1, firstReviewVerdict: 'PASS', implementerAgentId: 'm1', implementerProvider: 'claude', implementerModel: 'claude-sonnet-5-5' };
+  assert.equal(matchedCohorts({ merged: [base], agentById: agents }).cells.length, 1);
+  const r = matchedCohorts({ merged: [{ ...base, implementerMultiRun: true }], agentById: agents });
+  assert.equal(r.cells.length, 0);
+  assert.equal(r.excluded.byReason['multi-implementer'], 1);
+});
+
+test('matchedCohorts r3: real getUsage merge row for an agy claude-sonnet-5-5-medium run joins and lands in a cell with the registry id', () => {
+  const home = tmp();
+  clearUsageCache();
+  const T0r = Date.UTC(2026, 10, 3, 12);
+  writeAgent(home, 'rn-agy', [
+    { ts: T0r, type: 'created', provider: 'antigravity-cli', model: 'claude-sonnet-5-5-medium', cwd: '/worktrees/unit-agy', meta: { lane: 'usage', role: 'worker', labels: { 'vs.route': 'stakes=normal role=implement tier=mid model=claude-sonnet-5-5-medium' } } },
+    { ts: T0r + 1000, type: 'usage', inputTokens: 500, outputTokens: 100 },
+    { ts: T0r + 1000, type: 'turn_done', costUsd: 0.5 },
+  ]);
+  const git = (args) => {
+    if (args[0] === 'rev-parse') return 'm1\n';
+    if (args[0] === 'log') return [
+      L('m1', 'a1 b1', sec(T0r + 50000), "Merge branch 'unit-agy' (@usa)"),
+      L('b1', 'a1', sec(T0r + 40000), 'feat: agy (@usa) review r1'),
+      L('a1', 'root', sec(T0r), 'mainline'),
+      L('root', '', '0', 'init'),
+    ].join('\n');
+    return '';
+  };
+  const u = getUsage({ home, git, laneCodes: { usa: 'usage' } });
+  const row = u.merged.units.find((x) => x.unit === 'unit-agy');
+  assert.equal(row.implementerAgentId, 'rn-agy');
+  assert.equal(row.implementerModel, 'claude-sonnet-5-5', 'implementerModel is unchanged for other consumers');
+  assert.equal(row.implementerModelId, 'claude-sonnet-5-5-medium', 'registry id kept exactly');
+  // The real pipeline: the join passes (no missing-route-role); only the absent verdict excludes it.
+  assert.equal(u.measuredCohorts.excluded.byReason['missing-route-role'], 0);
+  assert.equal(u.measuredCohorts.excluded.byReason['no-verdict'], 1);
+  // Feed the REAL merge row (verdict injected) plus the matching run through matchedCohorts: it lands in a cell with the registry id.
+  const agents = new Map([['rn-agy', { agentId: 'rn-agy', provider: 'antigravity-cli', model: 'claude-sonnet-5-5-medium', cwd: '/worktrees/unit-agy', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 0.5 }]]);
+  const r = matchedCohorts({ merged: [{ ...row, firstReviewVerdict: 'PASS' }], agentById: agents });
+  assert.equal(r.excluded.total, 0);
+  assert.equal(r.cells.length, 1);
+  assert.equal(r.cells[0].model, 'claude-sonnet-5-5-medium');
+  assert.equal(r.cells[0].cell, 'implement|normal|mid');
+});
+
+test('matchedCohorts r2 M2: unregistered effort suffix strips (claude)', () => {
+  const agents = new Map([['x', { agentId: 'x', provider: 'claude', model: 'claude-sonnet-5-5-high', cwd: '/w/ux', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1 }]]);
+  const r = matchedCohorts({ merged: [{ sha: 'X', unit: 'ux', mergedAtMs: T0, costUsd: 1, firstReviewVerdict: 'PASS', implementerAgentId: 'x', implementerProvider: 'claude', implementerModel: 'claude-sonnet-5-5' }], agentById: agents });
+  assert.equal(r.cells[0]?.model, 'claude-sonnet-5-5');
+});
+
+test('parseLoggedStakes r2 L1: stakes=normal.invalid is not normal', () => {
+  assert.equal(parseLoggedStakes(undefined, 'stakes=normal.invalid model=x'), undefined);
+  assert.equal(parseLoggedStakes(undefined, 'stakes=normal'), 'normal');
+  assert.equal(parseLoggedStakes(undefined, 'role=implement stakes=normal, model=x'), 'normal');
+});
+
+test('matchedCohorts r2 L2: a sub-micro-dollar unit is unpriced, so every exported cell has usd > 0', () => {
+  const agents = new Map([['t', { agentId: 't', provider: 'claude', model: 'claude-sonnet-5-5-high', cwd: '/w/ut', routeRole: 'implement', routeTier: 'mid', stakes: 'normal', stakesLogged: true, costUsd: 1e-7 }]]);
+  const r = matchedCohorts({ merged: [{ sha: 'T', unit: 'ut', mergedAtMs: T0, costUsd: 1e-7, firstReviewVerdict: 'PASS', implementerAgentId: 't', implementerProvider: 'claude', implementerModel: 'claude-sonnet-5-5' }], agentById: agents });
+  assert.equal(r.cells.length, 0);
+  assert.equal(r.excluded.byReason.unpriced, 1);
+});
+
+// ---- idea-2743 fix round (Tier A review rn-896b4a381683): M1 cached reader / null rows, M2 Squad scope, M3 life-cap readers, L1 kept emissions
+test('idea-2743 M1: readUsageLogSignals survives null/array/garbage rows and does not re-read an unchanged log', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.UTC(2026, 11, 14, 12);
+  const p = path.join(home, 'teams/alpha/log.jsonl');
+  fs.mkdirSync(path.dirname(p), { recursive: true });
+  fs.writeFileSync(p, ['null', '[]', '42', '"s"', '{bad', ''].join('\n'));
+  writeLog(home, 'teams/alpha/log.jsonl', L_ENTRY(t0, 'plugin', 'bug', 'metric', 'team-mismatch: caller=beta derived=alpha lane=bug'));
+  const s = readUsageLogSignals(home, { sinceMs: null });
+  assert.equal(s.spawnHygiene.length, 1);
+  assert.equal(s.spawnHygiene[0].count, 1);
+  const before = usageStats().readBytes;
+  for (let i = 0; i < 5; i++) readUsageLogSignals(home, { sinceMs: null });
+  assert.equal(usageStats().readBytes, before, 'unchanged logs come from the logLines cache: no bytes re-read');
+  // an append reads only the new tail, not the whole file
+  writeLog(home, 'teams/alpha/log.jsonl', L_ENTRY(t0 + 1, 'plugin', 'bug', 'metric', 'team-mismatch: caller=beta derived=alpha lane=bug'));
+  const size = fs.statSync(p).size;
+  assert.equal(readUsageLogSignals(home, { sinceMs: null }).spawnHygiene[0].count, 2);
+  assert.ok(usageStats().readBytes - before < size, 'append re-reads the tail only');
+});
+
+test('idea-2743 M2: two Squads sharing a lane id are scoped apart (hygiene, drift, life-cap)', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.now() - 3600_000;
+  const m = (team, at, text, lane = 'bug') => writeLog(home, `teams/${team}/log.jsonl`, L_ENTRY(t0 + at, 'plugin', lane, 'metric', text));
+  m('alpha', 0, 'lane-autofix: callerLane=(none) derivedLane=bug team=alpha cwd=/a');
+  m('beta', 1, 'lane-autofix: callerLane=(none) derivedLane=bug team=beta cwd=/b');
+  m('beta', 2, 'lane-autofix: callerLane=(none) derivedLane=bug team=beta cwd=/b');
+  m('beta', 3, 'template-drift: beta differs from the new-Squad template, not auto-fixed: no-paths');
+  // life-cap goes through the REAL writer: it mirrors one event to teams/beta/log.jsonl AND logs/beta--bug.jsonl
+  appendVsLogEntry({ teamId: 'beta', laneId: 'bug', agent: 'rn-b', type: 'metric', text: 'compact-life-cap lead agent=rn-b count=5 cap=150000 before=160000' }, { homeDir: home });
+  assert.ok(fs.existsSync(path.join(home, 'logs/beta--bug.jsonl')) && fs.existsSync(path.join(home, 'teams/beta/log.jsonl')));
+  const a = readUsageLogSignals(home, { sinceMs: null, squad: 'alpha' });
+  assert.deepEqual(a.spawnHygiene, [{ kind: 'lane-autofix', team: 'alpha', lane: 'bug', count: 1 }]);
+  assert.deepEqual(a.templateDrift, []);
+  const b = readUsageLogSignals(home, { sinceMs: null, squad: 'beta' });
+  assert.deepEqual(b.spawnHygiene, [{ kind: 'lane-autofix', team: 'beta', lane: 'bug', count: 2 }]);
+  assert.deepEqual(b.templateDrift.map((x) => x.team), ['beta']);
+  // life-cap: the file's team owns it even when the lane map says alpha (shared lane id); the mirrored copy counts once
+  fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [{ id: 'alpha', lanes: [{ id: 'bug' }] }, { id: 'beta', lanes: [{ id: 'bug' }] }] }));
+  clearUsageCache();
+  const ua = getUsage({ home, git: noGit, squad: 'alpha' });
+  const ub = getUsage({ home, git: noGit, squad: 'beta' });
+  assert.deepEqual(ua.compaction.lifeCapCount, {});
+  assert.deepEqual(ub.compaction.lifeCapCount, { lead: 1 });
+  assert.deepEqual(ua.routing.spawnHygiene.map((x) => x.team), ['alpha']);
+  assert.deepEqual(ub.routing.spawnHygiene.map((x) => x.team), ['beta']);
+});
+
+test('idea-2743 r3: same-ms lane-autofix rows of two Squads do not shadow each other in the hygiene dedupe', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.now() - 3600_000;
+  const pad = 'lane-autofix: callerLane=(none) derivedLane=bug-shared-prefix-padding-padding-xx';
+  writeLog(home, 'teams/platform-shared-alpha/log.jsonl', L_ENTRY(t0, 'plugin', 'bug', 'metric', `${pad} team=platform-shared-alpha`));
+  writeLog(home, 'teams/platform-shared-beta/log.jsonl', L_ENTRY(t0, 'plugin', 'bug', 'metric', `${pad} team=platform-shared-beta`));
+  for (const sq of ['platform-shared-alpha', 'platform-shared-beta']) {
+    const r = readUsageLogSignals(home, { sinceMs: null, squad: sq });
+    assert.deepEqual(r.spawnHygiene, [{ kind: 'lane-autofix', team: sq, lane: 'bug', count: 1 }]);
+  }
+  assert.equal(readUsageLogSignals(home, { sinceMs: null }).spawnHygiene.length, 2);
+});
+
+test('idea-2743 r3: an unreadable entry named like a log (a directory) is skipped, not thrown', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.now() - 3600_000;
+  fs.mkdirSync(path.join(home, 'logs/x.jsonl'), { recursive: true });
+  writeLog(home, 'logs/alpha--bug.jsonl', L_ENTRY(t0, 'plugin', 'bug', 'metric', 'team-mismatch: caller=beta derived=alpha lane=bug'));
+  const s = readUsageLogSignals(home, { sinceMs: null });
+  assert.equal(s.spawnHygiene.length, 1);
+  assert.doesNotThrow(() => getUsage({ home, git: noGit }));
+});
+
+test('idea-2743 M3: life-cap crossings are read by the Markdown export and the usage review context', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.now() - 3600_000;
+  writeLog(home, 'logs/usage--compaction.jsonl', L_ENTRY(t0, 'rn-b', 'usage', 'metric', 'compact-life-cap lead agent=rn-b count=5 cap=150000 before=160000'));
+  const u = getUsage({ home, git: noGit });
+  assert.deepEqual(u.compaction.lifeCapCount, { lead: 1 });
+  assert.match(usageToMarkdown(u), /life-cap crossings .*: 1 \(lead x1\)/);
+  assert.match(buildUsageReviewPrompt(u, { home, sinceMs: null }), /Compaction life-cap crossings \(fell to handoff\): 1 \(lead x1\)/);
+});
+
+test('idea-2743 L1: brief-fallback and worker-auto-archive emissions stay (the usage review reads them as lane=usage notes)', () => {
+  const home = tmp();
+  const t0 = Date.now() - 3600_000;
+  writeLog(home, 'logs/usage--x.jsonl', L_ENTRY(t0, 'server', 'usage', 'metric', 'brief-fallback lane=usage path=/x'));
+  writeLog(home, 'logs/usage--x.jsonl', L_ENTRY(t0 + 1, 'server', 'usage', 'metric', 'worker-auto-archive id=w-old unit=u'));
+  const s = readUsageLogSignals(home, { sinceMs: null });
+  assert.equal(s.notes.length, 2);
+  const src = fs.readFileSync(new URL('../server/brainstorm.mjs', import.meta.url), 'utf8') + fs.readFileSync(new URL('../server/hooks/agent-duties.ts', import.meta.url), 'utf8');
+  assert.match(src, /brief-fallback lane=/);
+  assert.match(src, /worker-auto-archive id=/);
+  assert.doesNotMatch(src, /log\(`profile-failover:/);
+  assert.doesNotMatch(src, /route-shadow: \$\{requestedProfileName\}/);
+});
+
+test("idea-2743 r4: Squad ids containing '--' own their own life-cap rows (real writer), legacy unstamped rows resolve by the row's lane", () => {
+  const home = tmp();
+  clearUsageCache();
+  appendVsLogEntry({ teamId: 'alpha--ops', laneId: 'bug', agent: 'rn-b', type: 'metric', text: 'compact-life-cap buddy agent=rn-b count=5 cap=150000 before=160000' }, { homeDir: home });
+  assert.ok(fs.existsSync(path.join(home, 'logs/alpha--ops--bug.jsonl')));
+  fs.writeFileSync(path.join(home, 'teams.json'), JSON.stringify({ teams: [{ id: 'alpha', lanes: [{ id: 'bug' }] }, { id: 'alpha--ops', lanes: [{ id: 'bug' }] }] }));
+  clearUsageCache();
+  assert.deepEqual(getUsage({ home, git: noGit, squad: 'alpha' }).compaction.lifeCapCount, {});
+  assert.deepEqual(getUsage({ home, git: noGit, squad: 'alpha--ops' }).compaction.lifeCapCount, { buddy: 1 });
+  // legacy row (no team stamp) in the lane mirror: owner peeled from the filename using the row's own lane
+  const legacy = tmp();
+  fs.mkdirSync(path.join(legacy, 'logs'), { recursive: true });
+  fs.writeFileSync(path.join(legacy, 'logs/alpha--ops--bug.jsonl'), JSON.stringify({ ts: new Date(Date.now() - 1000).toISOString(), agent: 'rn-b', lane: 'bug', type: 'metric', text: 'compact-life-cap buddy agent=rn-b count=5 cap=150000 before=1' }) + '\n');
+  fs.writeFileSync(path.join(legacy, 'teams.json'), JSON.stringify({ teams: [{ id: 'alpha', lanes: [{ id: 'bug' }] }, { id: 'alpha--ops', lanes: [{ id: 'bug' }] }] }));
+  clearUsageCache();
+  assert.deepEqual(getUsage({ home: legacy, git: noGit, squad: 'alpha' }).compaction.lifeCapCount, {});
+  assert.deepEqual(getUsage({ home: legacy, git: noGit, squad: 'alpha--ops' }).compaction.lifeCapCount, { buddy: 1 });
+});
+
+test('idea-2743 r4: hygiene dedupe collapses only true mirror copies, not distinct same-ms rows of one Squad', () => {
+  const home = tmp();
+  clearUsageCache();
+  const t0 = Date.now() - 3600_000;
+  const row = (cwd) => L_ENTRY(t0, 'plugin', 'bug', 'metric', `lane-autofix: callerLane=(none) derivedLane=bug team=alpha cwd=${cwd}`);
+  writeLog(home, 'teams/alpha/log.jsonl', row('/repo/one'));
+  writeLog(home, 'teams/alpha/log.jsonl', row('/repo/two'));
+  writeLog(home, 'logs/alpha--bug.jsonl', row('/repo/one')); // mirrored copy of the first row
+  const s = readUsageLogSignals(home, { sinceMs: null, squad: 'alpha' });
+  assert.deepEqual(s.spawnHygiene, [{ kind: 'lane-autofix', team: 'alpha', lane: 'bug', count: 2 }]);
 });

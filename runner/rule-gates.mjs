@@ -13,7 +13,7 @@
 // R10 (release scripts) is server/release-gate.mjs, re-exported here.
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
 import { dirGuardRefusal, dirsCreatedBy, isManagedDir, isToolStateDir } from './dir-guard.mjs';
-import { isLeadAgent } from './git-guard.mjs';
+import { usesSourceGuard } from './git-guard.mjs';
 import { workerToolRefusal, sourceArgvRefusal, sourceCommandRefusal } from './source-guard.mjs';
 import { activeDrain, drainHookDecision } from './drain-hook.mjs';
 
@@ -120,12 +120,12 @@ export function acpGateRefusal(command, { env = process.env, cwd = process.cwd()
   const drainFile = env.VS_SHELL_GATE_DRAIN;
   const worker = String(env.VS_ROLE ?? '').trim().toLowerCase() === 'worker';
   return shellCommandRefusal(command, { drain: drainFile ? activeDrain(drainFile, now) : null, worker, now, cwd, env })
-    ?? (isLeadAgent({}, env) ? sourceCommandRefusal(command, { cwd, env }) : null);
+    ?? (usesSourceGuard({}, env) ? sourceCommandRefusal(command, { cwd, env }) : null);
 }
 
 /** The PATH gate's decision for one expanded command and its argv (R17 or worker R19). */
 export function argvRuleRefusal(cmd, args, opts) {
-  if (opts?.sourceGuard || isLeadAgent({}, opts?.env)) return sourceArgvRefusal(cmd, args, opts);
+  if (opts?.sourceGuard || usesSourceGuard({}, opts?.env)) return sourceArgvRefusal(cmd, args, opts);
   if (cmd === 'mkdir') return mkdirArgvRefusal(args, opts);
   return null;
 }

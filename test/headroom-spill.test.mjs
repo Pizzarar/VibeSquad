@@ -277,7 +277,7 @@ test("a direct pin keeps the last point at dispatch, including legacy Review pin
     const legacy = profile === "Review - Sonnet";
     const request = {
       config: { cwd: dir, ...pick },
-      labels: { profile, role: "worker", ...(!legacy && { [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel(pick) }) },
+      labels: { profile, role: "worker", ...(profile !== "Implement" && { writer: "gemini" }), ...(!legacy && { [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel(pick) }) },
       env: legacy ? { [PROVIDER_PIN_ENV]: "1" } : {},
     };
     return (await create({ request, onDispatch })) ?? request;
@@ -536,7 +536,7 @@ test("final admission rechecks shared-pool role fit after expanding a caller's a
       labels: {
         role: "worker", profile, "profile-override": "1",
         stakes: reviewOverride ? "normal" : "tierA-invariant",
-        ...(reviewOverride && { [OVERRIDE_REASON]: "Exercise pool admission for a Review model pin" }),
+        ...(reviewOverride && { writer: "claude", [OVERRIDE_REASON]: "Exercise pool admission for a Review model pin" }),
       },
     };
     const reviewCaller = reviewOverride ? async () => ({ kind: "owner" }) : undefined;

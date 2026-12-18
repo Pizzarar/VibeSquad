@@ -171,7 +171,7 @@ test(
     assert.equal(isProviderOverQuota(AGY_CLAUDE_FAMILY, poolHot).overQuota, true);
     const hPoolHot = harness({ usageProviders: poolHot });
     try {
-      const rev = await hPoolHot.spawn({ provider: C }, { labels: LABELS("Review", { "vs.profile-derived": "provider" }) });
+      const rev = await hPoolHot.spawn({ provider: C }, { labels: LABELS("Review", { writer: "claude", "vs.profile-derived": "provider" }) });
       assert.equal(rev.config.provider, A);
       assert.equal(rev.config.model, "gemini-4-neon");
     } finally {
@@ -304,7 +304,7 @@ test(
   withEnv(async ({ vsHome }) => {
     const h = harness({ usageProviders: usageFromLimits([limitRow("antigravity-cli/claude-gpt", 10)], { now: NOW }) });
     try {
-      const rev = await h.spawn({ provider: C }, { labels: LABELS("Review", { "vs.profile-derived": "provider" }) });
+      const rev = await h.spawn({ provider: C }, { labels: LABELS("Review", { writer: "claude", "vs.profile-derived": "provider" }) });
       assert.equal(rev.config.provider, A);
       assert.equal(rev.config.model, "gemini-4-neon");
       assert.doesNotMatch(rev.labels[ROUTE_LABEL], /family=agy-claude/);

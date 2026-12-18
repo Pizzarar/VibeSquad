@@ -135,12 +135,12 @@ import {
 } from "../provider-registry.mjs";
 import { createReviewWaivers } from "../review-waiver.mjs";
 import { inspectReview, matchReviewWaiver, promiseWriters, reviewStamp } from "../review-risk.mjs";
-import { loadWriterEvidence } from "../review-writer-evidence.mjs";
+import { defaultGit, loadRangeWriterFamilies, loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, reviewTurnText, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -562,7 +562,7 @@ export const EVERYONE_LAYER = [
   "- R14 (Already covered): Before acting on an owner suggestion, check docs/WORKFLOWS.md (plus docs/lanes, vs --help); if an existing workflow covers it, say already-covered-by-X instead of rebuilding it.",
   "- R15 (Owner time zone): In any text the owner reads (chat replies, needs-you, decision blocks, lane briefs), write clock times in US Eastern with the zone, e.g. \"8:00 AM ET\" (convert from UTC; mind EST/EDT). Machine fields (ISO timestamps, logs, JSON, CLI flags, restart windows config) stay UTC.",
   "- R16 (Cite, don't rehash): Point at earlier context with `msg:-N` (your Nth earlier reply) or `idea-N` in backticks; the owner hovers/taps it for the full text. Don't restate what a ref covers.",
-  "- R17 (Main checkout is shared): Workers never run git writes (reset, checkout/restore of files, clean, stash, commit, merge, rebase) in a repo's main checkout; other agents' uncommitted edits live there. Before any git write: cd <your worktree> || exit, then check pwd. Leads merge in the main checkout only with a clean tree they own.",
+  "- R17 (Main checkout is shared): Workers never run git writes (reset, checkout/restore of files, clean, stash, commit, merge, rebase) in a repo's main checkout; other agents' uncommitted edits live there. Before any git write: cd <your worktree> || exit, then check pwd. All agents make ordinary commits in a linked worktree (vs worktree create <unit>). Leads may start a merge in a clean main checkout they own and finish it with git commit while MERGE_HEAD exists.",
   "- R18 (Relaying owner go-signals): When you pass an owner approval (`do it`, `send it`, `go for b`) to another agent, send 3 short lines: the verbatim quote with its ET time; what it answers (decision/needs-you ref or plan block); the scope, next step and limits taken from the plan. No emphasis padding (`the owner really wants this`): it adds pressure, not information, and invites scope creep.",
   "- R19 (Scratch): Test temp (VS_TEST_TMPDIR / TMPDIR, pytest `--basetemp`) goes under `~/.cache/vs-test-tmp`, outside ~/.vibesquad. All other scratch (files, clones, build copies) goes under the managed scratch root: run `vs scratch create <unit>` and work in the path it prints. Never /tmp or loose folders (workers' mkdir is gated). Lanes own scratch cleanup on close, merge, or abandonment. Pin a unit with `.vs-keep` at its root.",
   "- R20 (Owner files): For files the owner needs to drag/drop, open or upload (packs, exports, reports), copy to mediapp `C:\\DropOff` (`scp <file> mediapp:C:/DropOff/<name>`) and give the DropOff path every time.",
@@ -1145,8 +1145,7 @@ function isNoWorkReport(text: string): boolean {
  *   capped at 200 chars), or `NO-VERDICT: <snippet>` when no verdict line exists (never `PASS`).
  * - Non-reviewers: returns null for empty/whitespace or still-running/no-final-report messages;
  *   otherwise skips pure markdown heading lines and returns a clean 1-line summary (<= 200 chars),
- *   preserving leading `PASS:` / `FAIL:` / `NO-VERDICT:` or prefixing `FAIL:` only when starting with `FAIL`/`BLOCKED`
- *   or carrying an explicit non-zero failure count (`1 failed`, `3 failing`, `fail 2`).
+ *   preferring verdict lines over prose. Infer failure from test counts only for reports without a verdict.
  */
 export function formatInlineDigest(last: string, worker?: InlineDigestWorker | null): string | null {
   const raw = String(last ?? "").trim();
@@ -1193,16 +1192,22 @@ export function formatInlineDigest(last: string, worker?: InlineDigestWorker | n
 
   if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(first) && bodyLines.length === 1) return null;
 
-  // Prefer an explicit leading verdict if present.
-  if (INLINE_LEADING_VERDICT_RE.test(first)) return capDigestLine(first);
   const explicitFailLine = bodyLines.find((l) => INLINE_EXPLICIT_FAIL_LINE_RE.test(l));
   if (explicitFailLine) return capDigestLine(explicitFailLine);
-  const explicitFail = INLINE_STARTS_FAIL_OR_BLOCKED_RE.test(first) || hasExplicitFailureCount(raw);
-  if (!explicitFail) {
+  // Resolve the whole set of verdict lines before falling back to test output.
+  // A report may include "fail 2" from the run before the fix (idea-2812).
+  const startsFail = INLINE_STARTS_FAIL_OR_BLOCKED_RE.test(first);
+  const leadingVerdict = INLINE_LEADING_VERDICT_RE.exec(first)?.[1];
+  if (!startsFail && leadingVerdict !== "NO-VERDICT" && VERDICT_LINE_RE.test(raw)) {
+    return capDigestLine(extractVerdictLine(raw) ?? `NO-VERDICT: ${first}`);
+  }
+  if (leadingVerdict) return capDigestLine(first);
+  if (!startsFail) {
     const explicitPassLine = bodyLines.find((l) => INLINE_EXPLICIT_PASS_LINE_RE.test(l));
     if (explicitPassLine) return capDigestLine(explicitPassLine);
   }
 
+  const explicitFail = startsFail || hasExplicitFailureCount(raw);
   const cleanedFirst = explicitFail
     ? first.replace(/^[*_\s]*fail[*_\s]*[:—\-]\s*/i, "")
     : first.replace(/^[*_\s]*pass[*_\s]*[:—\-]\s*/i, "");
@@ -1542,8 +1547,8 @@ export function laneArtifactBlock(root: string, lane: string): string {
 /**
  * The `vs lesson add` digest as a spawn-prompt block, or "" when nothing is logged. Lessons only —
  * the STANDING_RULES are too big to inject (one lesson + rules already ~2.6k chars) and are not
- * repeated here. Capped by count (the lane's own lessons first, then global, most recent first) and
- * by a hard char cap; an empty store yields no section at all.
+ * repeated here. Lane-tagged lessons only (no global fallback), capped by count (most recent first) and
+ * by a hard char cap; a lane with no tagged lessons yields no section at all.
  */
 export function lessonsDigestBlock(
   opts: { storePath?: string; rootDir?: string; limit?: number; maxChars?: number; lane?: string; role?: string } = {},
@@ -1558,12 +1563,17 @@ export function lessonsDigestBlock(
       : MAX_LESSONS_DIGEST_CHARS;
   const lane = String(opts.lane ?? "").trim().toLowerCase();
 
-  const all = readLessons({ storePath: opts.storePath, rootDir: opts.rootDir });
+  // Lane filter happens inside the reader, before its limit, so a lane lesson is never crowded out
+  // by newer lessons from other lanes.
+  if (!lane) return "";
+  const all = readLessons({ category: lane, limit: Number.MAX_SAFE_INTEGER, storePath: opts.storePath, rootDir: opts.rootDir });
   if (!all.length) return "";
 
-  // Lane-scoped: the lane's own lessons first (category === lane), then global (non-lane) lessons.
-  const isLaneLesson = (l: { category?: string }) => String(l.category ?? "").trim().toLowerCase() === lane;
-  const ordered = [...all.filter(isLaneLesson), ...all.filter((l) => !isLaneLesson(l))];
+  // Lane-only (idea-2769): lessons tagged with this lane (category === lane). No global fallback:
+  // no lane, or no tagged lessons, means no block at all.
+  if (!lane) return "";
+  const ordered = all.filter((l) => String(l.category ?? "").trim().toLowerCase() === lane);
+  if (!ordered.length) return "";
 
   const header = "## Recent lessons";
   const truncNote = "[... lessons digest truncated]";
@@ -2226,6 +2236,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // Read per use (mtime-cached): a snapshot here missed lanes registered after load.
     const currentTeams = () => loadTeams();
     const reviewWaivers = createReviewWaivers({
+      file: path.join(baseDir(), "review-waivers", "grants.json"),
+      log,
       appendLog,
       laneExists: (team: string, lane: string) => currentTeams().find(t => t.id === team)
         ?.lanes?.some(l => l.id === lane && !isRemovedLane(l)),
@@ -2786,7 +2798,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     // ---- Hook 1: before agent.create ---------------------------------------
 
-    type Dispatch = { lease?: any; settleWaiver?: (id?: string) => void };
+    type Dispatch = { lease?: any; settleWaiver?: (id?: string) => void | Promise<void> };
     stops.push(
       server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string) => Promise<void>, token?: string) => void }) => {
         const t0 = Date.now();
@@ -2797,14 +2809,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const { lease, settleWaiver } = dispatch;
           if (settleWaiver && !ctx.onDispatch) throw new Error("Review waiver requires runner dispatch confirmation");
           if (lease || settleWaiver) ctx.onDispatch?.(async id => {
-            try { settleWaiver?.(id); }
+            try { await settleWaiver?.(id); }
+            catch (err) {
+              log(`review-waiver settlement failed for ${id || "aborted dispatch"}: ${err}`);
+              throw Object.assign(new Error("Review waiver settlement failed"), { code: "WAIVER_SETTLEMENT_FAILED" });
+            }
             finally {
-              if (lease) await (id ? slots.bind(lease.token, id) : slots.releasePending(lease.token));
+              if (lease) await (id ? slots.bind(lease.token, id) : slots.releasePending(lease.token))
+                .catch(e => log(`dispatch slot settlement failed: ${e}`));
             }
           }, lease?.token);
           return out;
         } catch (err) {
-          try { dispatch.settleWaiver?.(); } catch (e) { log(`waiver release audit failed: ${e}`); }
+          try { await dispatch.settleWaiver?.(); } catch (e) { log(`waiver release audit failed: ${e}`); }
           if (dispatch.lease) await slots.releasePending(dispatch.lease.token).catch(e => log(`dispatch rollback failed: ${e}`));
           const failure = err as any;
           if (failure?.code === "NO_ELIGIBLE_POOL") {
@@ -2982,7 +2999,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-1517 (@per V1): a Review spawn never routes into its writer's provider family. Writer families = UNION of
         // spawn_worker's stamp (vs.writer-family / VS_WRITER_FAMILY: the caller's explicit writer labels only), any explicit
         // writer label here, and the branch (label or worktree cwd) -> implementer runs in the agent list (archived too).
-        // Unknown: today's chain, and the route metric says review-writer=unknown.
+        // When runs do not explain the range, its credits only exclude families from routing.
         // Security (tierA): the stamp (label or env twin) is caller-reachable on other spawn paths, so it is never trusted
         // alone: it only ADDS families to the branch record, which is always re-read here (resolveWriterFamilies unions).
         // H2 (rn-946125579299): a Review spawn by any route: the requested name (role or old name) OR the profile the hook
@@ -3049,6 +3066,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           const got = await resolveWriterFamilies({
             labels: writerLabels, cwd, agents: loadAgents, promise,
+            rangeWriters: (explainedTip: string) => loadRangeWriterFamilies(cwd, writerLabels, risk?.tip, defaultGit, explainedTip),
             // idea-1782/1785: only runs that wrote the branch (or the reviewed range: a review-base / review-range label)
             // count, judged from git commits + the runner's own logs; unreadable evidence = every run on the branch counts.
             evidence: ({ branch, base, runs }: { branch: string; base: string; runs: any[] }) =>
@@ -3079,9 +3097,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           for (const t of [...invalidWriterTokens(reqLabels), ...invalidWriterTokensOf(env?.[WRITER_FAMILY_ENV]), ...((got as any).invalid ?? [])]) {
             if (!invalidWriter.includes(t)) invalidWriter.push(t);
           }
-          if (invalidWriter.length) {
+          // Empty exclusions would leave the whole chain open, including legacy profiles and pins.
+          if (invalidWriter.length || !got.families.length) {
             const name = requestedProfileName || matchedProfile?.name || "Review";
-            const text = formatInvalidWriterRefusal(got.families, invalidWriter);
+            const text = invalidWriter.length ? formatInvalidWriterRefusal(got.families, invalidWriter)
+              : "writer family unknown. Relabel the writer run with the reviewed branch or unit, or supply reviewRange=base..tip with author credits.";
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer-family-unknown invalid=${invalidWriter.map((t) => t || "?").join("+")} writer=${got.families.join("+") || "unknown"} source=${got.source}`, []);
             throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
@@ -3359,7 +3379,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 changed = true;
               }
               reqLabels.profile = fo.profile.name;
-              log(`profile-failover: ${fo.fromProfile}->${fo.toProfile} reason=${fo.reason}`);
             } else if (fo.profile) {
               matchedProfile = fo.profile;
             }
@@ -3705,7 +3724,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 model: undefined as string | undefined,
                 effort: undefined as string | undefined,
               }
-            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel, effort: keepEffort });
+            : resolveStakesRoute(String(next.provider ?? provider), matchedProfile, stakesRaw, { model: keepModel, effort: keepEffort }, { review: reviewSpawn });
           if (keepModel || keepEffort) {
             // An explicit model/thinking beats the ladder AND an explicit profile's defaults; enforceProfileAfterSpawn must not revert it.
             if (keepModel) next.model = callerModel;
@@ -3760,7 +3779,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   { provider: String(next.provider ?? provider), model: next.model, effort: next.thinkingOptionId },
                   { skipModel: keepModel, skipEffort: keepEffort },
                 );
-                if (shadow) log(`route-shadow: ${requestedProfileName} landed ${shadow} (resolveRoute replay disagrees; today's walk kept)`);
               }
             }
           }
@@ -3792,11 +3810,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             family: ROUTE_POOLS[landedRoute]?.direct ? landedRoute : skippedHostedPool ? directRoute : "",
             softReason: roleRoute?.route?.softReason || softFailoverReason || "",
             writerSkip: roleRoute?.route?.writerSkip || "",
-            reviewWriter: reviewWriter
-              ? reviewWriter.families.length
-                ? `${reviewWriter.source}:${reviewWriter.families.join("+")}`
-                : "unknown"
-              : "",
+            reviewWriter: reviewWriter ? `${reviewWriter.source}:${reviewWriter.families.join("+")}` : "",
           });
           const spill = roleRoute?.route?.spill ?? legacySpill;
           if (spill) {
@@ -4020,17 +4034,29 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         }
         st.mark("lane-artifacts");
         // Lessons digest (server/lessons.mjs): `vs lesson add` entries reach every spawn, lane-scoped
-        // and capped. A read failure must never break the spawn: log it and append nothing.
-        const lessonsMarker = "<!-- vibesquad:lessons:begin -->";
-        if (!String(next.systemPrompt ?? rawSysPrompt ?? "").includes(lessonsMarker)) {
+        // and capped. A read failure must never break the spawn: log it, append nothing, still strip stale blocks.
+        // Any digest already in the incoming prompt (e.g. a legacy global one) is replaced by the
+        // block recomputed for the resolved lane, or removed when that lane has no tagged lessons.
+        {
+          const sysBefore = String(next.systemPrompt ?? rawSysPrompt ?? "");
+          const stripped = sysBefore.replace(/\n*<!-- vibesquad:lessons:begin -->[\s\S]*?<!-- vibesquad:lessons:end -->\n*/g, "\n\n").trim();
+          let lessonsBlock = "";
+          let readOk = true;
           try {
-            const lessonsBlock = lessonsDigestBlock({ lane: artifactLane, role });
-            if (lessonsBlock) {
-              next.systemPrompt = [String(next.systemPrompt ?? rawSysPrompt ?? "").trim(), lessonsBlock].filter(Boolean).join("\n\n");
-              changed = true;
-            }
+            // A registered alias (`bug`) resolves to its lane id (`bug-chaser`) so lane lessons match.
+            const lessonLane = (artifactLane && findLaneInRegistry(artifactLane, currentTeams(), spawnTeamId)?.lane?.id) || artifactLane;
+            lessonsBlock = lessonsDigestBlock({ lane: lessonLane, role });
           } catch (err) {
             log(`lessons digest skipped: ${err}`);
+            readOk = false; // a failed read appends nothing, but a stale inherited block is still stripped
+          }
+          if (!readOk) lessonsBlock = "";
+          if (lessonsBlock || stripped !== sysBefore.trim()) {
+            const after = [stripped, lessonsBlock].filter(Boolean).join("\n\n");
+            if (after !== sysBefore) {
+              next.systemPrompt = after;
+              changed = true;
+            }
           }
         }
 
@@ -4263,7 +4289,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // Direct hook callers (e.g. scheduler dispatch) can already bind a
         // verdict range. Never overwrite it or mark it as Usage-only, since
         // toAgent hides the entire stamp. Keep delta labels for Usage.
-        const normalEvidence = risk?.stakes === "normal" && risk.tip && reviewWriter &&
+        // Exclusions inferred from unverified identities are not writer attribution for Usage.
+        const normalEvidence = risk?.stakes === "normal" && risk.tip && reviewWriter && !reviewWriter.unresolved &&
           !("vs.review-base" in reqLabels || "vs.review-tip" in reqLabels) &&
           isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
         if (normalEvidence && risk && reviewWriter) {
@@ -4279,7 +4306,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (waived) {
             if (!waiver || waiver.team !== spawnTeamId || waiver.lane !== (crunchLane || spawnLoc?.lane))
               throw new Error("Review waiver scope changed");
-            dispatch.settleWaiver = reviewWaivers.reserve(waiver, { branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise });
+            dispatch.settleWaiver = await reviewWaivers.reserve(waiver, { branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise });
           }
           const duty = waived ? "Owner waived reviewer independence for this Tier A" : "Tier A requires independent";
           next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
@@ -4863,6 +4890,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       // A host (the Paseo daemon) may restrict on() event names: runner agents only.
     }
 
+    async function lastReviewTurn(paseo: Paseo, id: string, completedOnly = false): Promise<string> {
+      const timeline = paseo.agents.ref(id).timeline;
+      // The hook facade exposes entries only. A full page might cut off an earlier FAIL.
+      const limit = 400;
+      let page = await timeline.refetch({ direction: "tail", limit });
+      let text = reviewTurnText({ hasOlder: page.entries.length >= limit, ...page });
+      if (text === null) {
+        page = await timeline.refetch({ direction: "tail", limit: 0 });
+        text = reviewTurnText(page);
+      }
+      if (completedOnly && !completedTurnText(page.entries)) return "";
+      return text?.trim() ?? "";
+    }
+
     // strict (watch sets): a user_message after the last assistant message means a newer turn began, so that text is stale -> "".
     async function lastAssistantText(paseo: Paseo, id: string, strict = false, completedOnly = false): Promise<string> {
       try {
@@ -4956,7 +4997,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           persistDigestedTurn(workerId, null);
           return;
         }
-        const last = await lastAssistantText(paseo, workerId);
         const workerDesc: InlineDigestWorker = {
           id: workerId,
           title: fresh?.title ?? worker.title ?? null,
@@ -4965,6 +5005,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           model: fresh?.model ?? worker.model ?? null,
           labels,
         };
+        const last = isReviewerAgent(workerDesc) ? await lastReviewTurn(paseo, workerId) : await lastAssistantText(paseo, workerId);
         const text = formatInlineDigest(last, workerDesc);
         if (!text) return;
         // idea-524: the lane's live lead already received this exact final (its watch ping or a [done] relay):
@@ -5289,7 +5330,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           asleep: teamAsleep,
           ...watchOpts,
           getAgent: (id: string) => getWatchAgent(paseoApi, id),
-          lastMessage: (id: string, o?: { completedOnly?: boolean }) => (paseoApi ? lastAssistantText(paseoApi, id, true, o?.completedOnly === true) : Promise.resolve("")),
+          lastMessage: async (id, o) => {
+            if (!paseoApi) return "";
+            return o?.reviewer ? lastReviewTurn(paseoApi, id, o.completedOnly) : lastAssistantText(paseoApi, id, true, o?.completedOnly);
+          },
           deliver: (d: WatchDelivery) => deliverWatchPing(d),
           spawnDigest: (d: WatchDelivery) => spawnWatchDigest(paseoApi, d),
           nudge: (id: string, text: string) => nudgeIdleWorker(id, text),
@@ -5971,12 +6015,12 @@ ${detail}` : text, refs: [d.setId] };
       if (entry.type !== "done" || budget <= 0) return null;
       const worker = String(entry.refs?.[0] ?? "").trim();
       if (!worker || worker === entry.agent || worker === "plugin" || worker === "you") return null;
-      const text = await lastAssistantText(paseo, worker);
+      const w = await snap(paseo, worker);
+      const text = isReviewerAgent(w) ? await lastReviewTurn(paseo, worker).catch(() => "") : await lastAssistantText(paseo, worker);
       if (!text) return null;
       const hash = finalHashOf(text);
       // idea-450: this recipient already got this exact final (watch ping first, or a prior relay): never send it twice.
       if (isFinalForwarded(recipient, worker, hash)) return null;
-      const w = await snap(paseo, worker);
       const where = w ? teamOf(w.labels, w.cwd) : null;
       if (where && (await workerSentOwnReport(paseo, worker, teamIdOf(where.team, currentTeams()), Date.parse(entry.ts) || Date.now()))) return null;
       const clean = await redactReportText(text, [w?.cwd]);
@@ -6456,7 +6500,7 @@ ${detail}` : text, refs: [d.setId] };
           if (!worker || worker.archivedAt || isWorkerBusy(worker)) continue;
           const where = teamOf(worker.labels, worker.cwd);
           if (!where || doneLoggedSince(teamIdOf(where.team, currentTeams()), workerId, born)) continue;
-          const last = await lastAssistantText(paseo, workerId);
+          const last = isReviewerAgent(worker) ? await lastReviewTurn(paseo, workerId) : await lastAssistantText(paseo, workerId);
           const text = unverifiedDigestText("orphaned", last, worker);
           if (!text) continue;
           // idea-524: the lane's live lead already received this exact final: a late orphaned UNVERIFIED is a duplicate, skip it.
@@ -6529,7 +6573,7 @@ ${detail}` : text, refs: [d.setId] };
     }
 
     const dispose = () => {
-      reviewWaivers.revokeAll();
+      reviewWaivers.dispose();
       lifetime.abort();
       if (interval) clearInterval(interval);
       for (const t of timers) clearTimeout(t);
@@ -6541,6 +6585,8 @@ ${detail}` : text, refs: [d.setId] };
     (dispose as any).watchSets = watch;
     (dispose as any).sweepDoneWorkers = sweepDoneWorkers;
     (dispose as any).grantReviewWaiver = reviewWaivers.grant;
+    (dispose as any).listReviewWaivers = reviewWaivers.list;
+    (dispose as any).revokeReviewWaivers = reviewWaivers.revoke;
     (dispose as any).sweepDoneWorkersReport = sweepDoneWorkersReport;
     (dispose as any).sweepStaleDigests = sweepStaleDigests;
     (dispose as any).handoffCoordinator = handoffCoordinator;

@@ -2230,7 +2230,14 @@ test(
     const entries = readLogEntries(vsHome).filter((e) => e.type === "done");
     assert.equal(entries.length, 2);
     assert.equal(entries[0].text, "PASS 0/0/1 abc1234 reviewer=Review · gemini-4-neon — Clean diff.");
-    assert.deepEqual(entries[0].verdict, { reviewer: "w-rev-ok", profile: "Review", line: "PASS 0/0/1 abc1234" });
+    assert.deepEqual(entries[0].verdict, {
+      reviewer: "w-rev-ok",
+      profile: "Review",
+      line: "PASS 0/0/1 abc1234",
+      branch: null,
+      writer_family: null,
+      findings: [],
+    });
     assert.equal(entries[1].text, "NO-VERDICT: PASS looks fine overall");
     assert.equal(entries[1].verdict, undefined);
     assert.ok(!entries.some((e) => e.text.includes("UNVERIFIED")));
