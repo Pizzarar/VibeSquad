@@ -30,7 +30,7 @@ describe("lessonsDigestBlock (the before(agent.create) caller)", () => {
   it("renders a lessons-only digest (no standing rules) when a lesson is logged", () => {
     const store = tempStore();
     appendLesson(lesson({ title: "BOM corrupts JSON" }), { storePath: store });
-    const block = lessonsDigestBlock({ storePath: store });
+    const block = lessonsDigestBlock({ storePath: store, lane: "worktrees" });
     assert.ok(block.startsWith(LESSONS_BEGIN), "begins with the lessons marker");
     assert.ok(block.endsWith(LESSONS_END), "ends with the lessons marker");
     assert.match(block, /\[worktrees\] BOM corrupts JSON/);
@@ -43,7 +43,7 @@ describe("lessonsDigestBlock (the before(agent.create) caller)", () => {
     for (let i = 0; i < 10; i++) {
       appendLesson(lesson({ id: `l${i}`, title: `lesson ${i}`, rule: "x".repeat(500) }), { storePath: store });
     }
-    const block = lessonsDigestBlock({ storePath: store });
+    const block = lessonsDigestBlock({ storePath: store, lane: "worktrees" });
     assert.ok(block.length <= MAX_LESSONS_DIGEST_CHARS, `capped block ${block.length} chars`);
     assert.ok(block.includes("[... lessons digest truncated]"), "truncation is marked");
     const bullets = block.split("\n").filter((l) => l.startsWith("- ["));
@@ -51,17 +51,24 @@ describe("lessonsDigestBlock (the before(agent.create) caller)", () => {
     assert.ok(bullets.length <= MAX_LESSONS_DIGEST_LESSONS, `at most ${MAX_LESSONS_DIGEST_LESSONS} lessons`);
   });
 
-  it("lane-scopes: the lane's own lessons come before global lessons", () => {
+  it("lane-only: untagged/global and other-lane lessons are never injected", () => {
     const store = tempStore();
     appendLesson(lesson({ id: "g", category: "general", title: "global lesson" }), { storePath: store });
     appendLesson(lesson({ id: "o", category: "windows", title: "other topical" }), { storePath: store });
     appendLesson(lesson({ id: "l", category: "bug-chaser", title: "lane own lesson" }), { storePath: store });
     const block = lessonsDigestBlock({ storePath: store, lane: "bug-chaser" });
-    const laneIdx = block.indexOf("lane own lesson");
-    const globalIdx = block.indexOf("global lesson");
-    assert.ok(laneIdx >= 0, "lane lesson present");
-    assert.ok(globalIdx >= 0, "global lesson present");
-    assert.ok(laneIdx < globalIdx, "lane lesson listed before the global lesson");
+    assert.match(block, /lane own lesson/);
+    assert.doesNotMatch(block, /global lesson/);
+    assert.doesNotMatch(block, /other topical/);
+  });
+
+  it("a lane with no tagged lessons gets no block (not an empty header), and no lane gets none", () => {
+    const store = tempStore();
+    appendLesson(lesson({ id: "g", category: "general", title: "global lesson" }), { storePath: store });
+    appendLesson(lesson({ id: "o", category: "windows", title: "other topical" }), { storePath: store });
+    assert.equal(lessonsDigestBlock({ storePath: store, lane: "bug-chaser" }), "");
+    assert.equal(lessonsDigestBlock({ storePath: store }), "");
+    assert.equal(lessonsDigestBlock({ storePath: store, lane: "  " }), "");
   });
 
   it("caps the most recent lessons by count", () => {
@@ -69,7 +76,7 @@ describe("lessonsDigestBlock (the before(agent.create) caller)", () => {
     appendLesson(lesson({ id: "a", title: "oldest" }), { storePath: store });
     appendLesson(lesson({ id: "b", title: "middle" }), { storePath: store });
     appendLesson(lesson({ id: "c", title: "newest" }), { storePath: store });
-    const block = lessonsDigestBlock({ storePath: store, limit: 2 });
+    const block = lessonsDigestBlock({ storePath: store, limit: 2, lane: "worktrees" });
     assert.match(block, /newest/);
     assert.match(block, /middle/);
     assert.doesNotMatch(block, /oldest/);

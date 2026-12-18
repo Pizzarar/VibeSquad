@@ -1542,8 +1542,8 @@ export function laneArtifactBlock(root: string, lane: string): string {
 /**
  * The `vs lesson add` digest as a spawn-prompt block, or "" when nothing is logged. Lessons only —
  * the STANDING_RULES are too big to inject (one lesson + rules already ~2.6k chars) and are not
- * repeated here. Capped by count (the lane's own lessons first, then global, most recent first) and
- * by a hard char cap; an empty store yields no section at all.
+ * repeated here. Lane-tagged lessons only (no global fallback), capped by count (most recent first) and
+ * by a hard char cap; a lane with no tagged lessons yields no section at all.
  */
 export function lessonsDigestBlock(
   opts: { storePath?: string; rootDir?: string; limit?: number; maxChars?: number; lane?: string; role?: string } = {},
@@ -1561,9 +1561,11 @@ export function lessonsDigestBlock(
   const all = readLessons({ storePath: opts.storePath, rootDir: opts.rootDir });
   if (!all.length) return "";
 
-  // Lane-scoped: the lane's own lessons first (category === lane), then global (non-lane) lessons.
-  const isLaneLesson = (l: { category?: string }) => String(l.category ?? "").trim().toLowerCase() === lane;
-  const ordered = [...all.filter(isLaneLesson), ...all.filter((l) => !isLaneLesson(l))];
+  // Lane-only (idea-2769): lessons tagged with this lane (category === lane). No global fallback:
+  // no lane, or no tagged lessons, means no block at all.
+  if (!lane) return "";
+  const ordered = all.filter((l) => String(l.category ?? "").trim().toLowerCase() === lane);
+  if (!ordered.length) return "";
 
   const header = "## Recent lessons";
   const truncNote = "[... lessons digest truncated]";
