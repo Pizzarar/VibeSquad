@@ -1519,11 +1519,7 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
 
 // Tier A has one cumulative record. No range filters, first-parent exclusions,
 // cross-line grants or label-only substitutes for missing commit evidence.
-export async function cumulativeWriters(input) {
-  return (await cumulativeWriterEvidence(input)).families;
-}
-
-export async function cumulativeWriterEvidence({ labels, cwd, branches, agents, commits, activityFor }) {
+export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor }) {
   const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
   const runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents)))];
   const activity = await activityFor(runs);
@@ -1535,5 +1531,5 @@ export async function cumulativeWriterEvidence({ labels, cwd, branches, agents, 
     if (writer.unresolved || !writer.families.length) throw new Error("Unknown Tier A writer family");
     for (const family of writer.families) families.add(family);
   }
-  return { families: [...families].sort(), runs: judged.runs };
+  return [...families].sort();
 }

@@ -453,7 +453,8 @@ export function parseArgs(argv) {
     if (key === "ownerGo" && (!value.trim() || (inline === undefined && value.startsWith("--")))) {
       throw new Error("--owner-go needs a non-empty approval reference");
     }
-    if (key === "ref") flags.ref.push(value);
+    if (flags._[0] === "review-waiver" && key === "branch") (flags.branches ??= []).push(value);
+    else if (key === "ref") flags.ref.push(value);
     else if (key === "alt") flags.alt.push(value);
     else flags[key] = value;
     if (key === "team") (flags.teamList ??= []).push(value); // E6c: `vs pair --team a --team b,c`
@@ -744,9 +745,10 @@ Usage:
   vs slot status [--pool <name>] [--json]   holders and waiters of a pool (default godot), with their Squads and the pool's reservations
   vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>   run a one-shot command on a configured remote Windows host (hosts from <VIBESQUAD_HOME>/remote-hosts.json or VS_REMOTE_HOSTS; none built in) over SSH (idea-1395): PowerShell EncodedCommand by default (strips CLIXML & PQ warnings), --sh raw, per-host slot lock (exit 75 busy, --wait queues, --status shows holder/idle), --timeout kills remote process tree (exit 124), --scratch uses %USERPROFILE%\vs-scratch\<agent-id>\, no env/secrets passed through
   vs stop <agent> [--background]   interrupt an agent's current turn; --background instead stops an IDLE agent's held background shells (whole process trees; it gets a notice on its next input)
-  vs review-waiver --team <id> --lane <id> (--branch <name> | --promise proposal:<id>) --reason "<why>"
+  vs review-waiver --team <id> --lane <id> --branch <name> [--promise proposal:<id> [--branch <name>...]] --reason "<why>"
     Owner shell only. One same-family Tier A Review dispatch in the named lane. Expires after 7 days or on server restart.
-    Use the branch checkout. For --promise, a contributing writer on the branch and the Review must carry the same proposal ref.
+    Use the branch checkout. With --promise, repeat --branch to list every allowed branch. The Review must name the same promise.
+    Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
     Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
   vs archive <agent>   archive a single agent
   vs scratch create [<unit>] [--host <h>] [--branch <b>] [--project <p>] [--json] | list [--host <h>] [--json] | root   managed scratch keyed by unit (idea-2040): <scratch root>/<project>/<unit> on forge or %USERPROFILE%\\vs-scratch\\<project>\\<unit> on a remote host; the unit defaults to the managed worktree the cwd is in; swept by vs worktree sweep (and the auto-sweep) once the unit's branch merges and its worktree is gone; place .vs-keep at the unit directory root to pin it; each lane owns cleanup when its units close, merge, or are abandoned
@@ -2615,14 +2617,16 @@ export function loadPromptInput(verb, flags, readStdin = () => fs.readFileSync(0
   return flags;
 }
 
-export async function commandReviewWaiver(flags, out = s => process.stdout.write(s)) {
+export async function commandReviewWaiver(flags, out = s => process.stdout.write(s), request = fetchWithLocalToken) {
   assertOwnerShell("vs review-waiver");
-  if (flags._.length || Object.keys(flags).some(k => !["_", "ref", "alt", "team", "lane", "branch", "promise", "reason"].includes(k)))
-    throw new Error("Use --team --lane --reason and one of --branch or --promise");
-  const res = await fetchWithLocalToken("/__vibesquad/runner/review-waiver", {
+  const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "promise", "reason"]);
+  if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||
+      (!flags.promise && flags.branches.length !== 1))
+    throw new Error("Use --team --lane --reason --branch. Multiple branches require --promise proposal:<id>");
+  const res = await request("/__vibesquad/runner/review-waiver", {
     method: "POST", port: Number(process.env.VIBESQUAD_PORT || 4180), file: localTokenPath(BASE_DIR),
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ team: flags.team, lane: flags.lane, branch: flags.branch, promiseRef: flags.promise, reason: flags.reason }),
+    body: JSON.stringify({ team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason }),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`review-waiver refused (${res.status}): ${body.error ?? "check the server version"}`);

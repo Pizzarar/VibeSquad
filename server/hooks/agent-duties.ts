@@ -134,7 +134,7 @@ import {
   supportsRequestModality,
 } from "../provider-registry.mjs";
 import { createReviewWaivers } from "../review-waiver.mjs";
-import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
+import { inspectReview, matchReviewWaiver, promiseWriters, reviewStamp } from "../review-risk.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -2957,9 +2957,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           let promise = null;
           if (risk?.elevated && risk.tip) {
             try {
-              const { families, runs } = await promiseWriterEvidence(cwd, writerLabels, risk, await loadAgents());
+              const families = await promiseWriters(cwd, writerLabels, risk, await loadAgents());
               if (isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name })) {
-                waiver = await matchReviewWaiver(reviewWaivers, { reviewCaller, labels: reqLabels, env, cwd, review: risk, runs });
+                waiver = await matchReviewWaiver(reviewWaivers, { reviewCaller, labels: reqLabels, env, cwd, review: risk });
               }
               promise = { families, branch: risk.branch, tip: risk.tip };
             } catch (error) {

@@ -2243,7 +2243,7 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
   } finally { h.stop?.(); }
 }));
 
-test("idea-2726: promise waiver requires the matching writer and review promise, unpinned fallback spends it once", withEnv(async env => {
+test("idea-2726: writer relabelling cannot extend a promise waiver to another branch at the same tip", withEnv(async env => {
   const { repo, agents } = evFixture(env);
   const scope = { team: "vibesquad", lane: "vibesquad" };
   const promiseRef = "proposal:apply";
@@ -2269,12 +2269,17 @@ test("idea-2726: promise waiver requires the matching writer and review promise,
   const h = harness({ plugin, usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
   try {
     await h.attachPaseo(agents);
-    h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, promiseRef, reason: "independent family capped" });
+    h.stop.grantReviewWaiver(owner, { ...scope, promiseRef, branches: ["another-approved", EV_UNIT], reason: "independent family capped" });
     const spawn = ref => h.spawn({ provider: "claude", cwd: repo }, {
       labels: LABELS("Review", { stakes: "tierA-security", "vs.promise-ref": ref }),
     });
+    evGit(repo, ["checkout", "-q", "-b", "unrelated"]);
     await assert.rejects(spawn(promiseRef), REFUSED);
-    Object.assign(agents[1].labels, scope, { "vs.promise-ref": promiseRef });
+    Object.assign(agents[1].labels, scope, { branch: "unrelated", "vs.promise-ref": promiseRef });
+    await assert.rejects(spawn(promiseRef), REFUSED);
+    evGit(repo, ["checkout", "-q", EV_UNIT]);
+    delete agents[1].labels.branch;
+    delete agents[1].labels["vs.promise-ref"];
     await assert.rejects(spawn("proposal:other"), REFUSED);
     const out = await spawn(promiseRef);
     assert.match(out.labels[CLAUDE_CROSS_LABEL], /mode=waived/);

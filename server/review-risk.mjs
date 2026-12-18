@@ -1,7 +1,7 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
 import { defaultGit, reviewScope, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
-import { branchWriterRuns, CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriterEvidence, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
+import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { reviewRisk } from "./risk-classifier.mjs";
 
 export async function inspectReview(cwd, labels, expectedTip = "") {
@@ -54,10 +54,6 @@ export async function inspectReview(cwd, labels, expectedTip = "") {
 }
 
 export async function promiseWriters(cwd, labels, review, agents) {
-  return (await promiseWriterEvidence(cwd, labels, review, agents)).families;
-}
-
-export async function promiseWriterEvidence(cwd, labels, review, agents) {
   // Include side parents and merge commits. Decorations recover contributing
   // unit branch names on stacked branches, even when the review cwd differs.
   const log = await defaultGit(cwd, ["log", "--decorate=full", "--format=%H%x1f%at%x1f%ct%x1f%D",
@@ -70,7 +66,7 @@ export async function promiseWriterEvidence(cwd, labels, review, agents) {
     for (const match of refs.matchAll(/refs\/heads\/([^, ]+)/g)) branches.add(match[1]);
     return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true };
   });
-  return cumulativeWriterEvidence({ labels, cwd, branches, agents, commits, activityFor: async runs => {
+  return cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor: async runs => {
     if (!await sameRepoAsRuns(cwd, runs, defaultGit, { allowSwept: true })) throw new Error("Cannot verify Tier A writer repositories");
     const activity = {};
     for (const run of runs) activity[run.id] = await readRunActivity(run.id);
@@ -78,18 +74,18 @@ export async function promiseWriterEvidence(cwd, labels, review, agents) {
   } });
 }
 
-// A named promise on the Review alone is not evidence. Anchor it to a
-// contributing writer on the reviewed branch, not an unrelated stacked unit.
-export async function matchReviewWaiver(book, { reviewCaller, labels, env, cwd, review, runs }) {
+// Only the owner-specified branches define the scope. Mutable writer labels
+// cannot add or remove branches from a promise grant.
+export async function matchReviewWaiver(book, { reviewCaller, labels, env, cwd, review }) {
   const { team, lane } = labels;
   if (!team || !lane || !review.elevated || !review.tip || !review.base) return null;
   if ((env?.VS_TEAM && env.VS_TEAM !== team) || (env?.VS_LANE && env.VS_LANE !== lane)) return null;
   const { branch, tip } = review;
   const promiseRef = labels["vs.promise-ref"] ?? env?.VS_PROMISE_REF;
   if (env?.VS_PROMISE_REF && promiseRef !== env.VS_PROMISE_REF) return null;
-  const direct = book.active({ team, lane, branch });
-  const promise = promiseRef && book.active({ team, lane, promiseRef });
-  if (!direct && !promise) return null;
+  const waiver = book.active({ team, lane, branch }) ||
+    (promiseRef && book.active({ team, lane, branch, promiseRef }));
+  if (!waiver) return null;
   const caller = await reviewCaller?.();
   if (!(caller?.kind === "owner" || (caller?.kind === "agent" && caller.id &&
       caller.team === team && caller.lane === lane))) return null;
@@ -102,10 +98,7 @@ export async function matchReviewWaiver(book, { reviewCaller, labels, env, cwd, 
     if (end !== undefined && end !== "HEAD" && end !== branch &&
         !(/^[0-9a-f]{7,64}$/.test(end) && tip.startsWith(end))) return null;
   }
-  if (direct) return direct;
-  const refs = branchWriterRuns(branch, runs).filter(a => a.labels?.team === team && a.labels?.lane === lane)
-    .map(a => a.labels["vs.promise-ref"]).filter(Boolean);
-  return refs.length && refs.every(ref => ref === promiseRef) ? promise : null;
+  return waiver;
 }
 
 export function reviewStamp(review, writers) {

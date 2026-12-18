@@ -21,15 +21,26 @@ function fixture() {
   return { book, log, advance: ms => { time += ms; } };
 }
 
-test("owner shell only, no duplicate targets", async () => {
+test("owner shell only, no duplicate promise, repeatable exact branch list", async () => {
   const argv = ["review-waiver", "--team", scope.team, "--lane", scope.lane, "--promise", "proposal:a2", "--reason", input.reason];
-  const flags = parseArgs(argv);
+  const flags = parseArgs([...argv, "--branch", input.branch, "--branch=desk-apply-a3"]);
   assert.equal(flags.promise, "proposal:a2");
   assert.throws(() => parseArgs([...argv, "--promise", "proposal:a3"]), /duplicate/);
   flags._.shift();
   process.env.VS_AGENT_ID = "rn-agent";
   try { await assert.rejects(commandReviewWaiver(flags), /owner verb/); }
   finally { delete process.env.VS_AGENT_ID; }
+  const { book } = fixture();
+  const request = async (path, options) => {
+    assert.equal(path, "/__vibesquad/runner/review-waiver");
+    const grant = book.grant(owner, JSON.parse(options.body));
+    return { ok: true, json: async () => grant };
+  };
+  assert.equal(await commandReviewWaiver(flags, () => {}, request), 0);
+  const grant = book.active({ ...input, promiseRef: flags.promise });
+  assert.deepEqual(grant.branches, [input.branch, "desk-apply-a3"]);
+  await assert.rejects(commandReviewWaiver({ ...flags, branches: [] }, () => {}, request), /--branch/);
+  await assert.rejects(commandReviewWaiver({ ...flags, promise: undefined }, () => {}, request), /--promise/);
 });
 
 test("runner checks the verified owner and records the exact decision before granting", async () => {
@@ -49,7 +60,7 @@ test("runner checks the verified owner and records the exact decision before gra
 
 test("one exact scope, no forged/replayed waiver or concurrent second use", () => {
   const { book } = fixture();
-  for (const change of [{ branch: "" }, { lane: "other" }, { promiseRef: "proposal:a2" }, { branch: "*" },
+  for (const change of [{ branch: "" }, { lane: "other" }, { promiseRef: "bad" }, { branch: "*" },
     { reason: "" }, { branch: undefined, promiseRef: "proposal:*" }]) {
     assert.throws(() => book.grant(owner, { ...input, ...change }));
   }
@@ -67,7 +78,7 @@ test("one exact scope, no forged/replayed waiver or concurrent second use", () =
 
 test("promise expires at seven days and cannot spend a replacement", () => {
   const { book, advance } = fixture();
-  const target = { ...scope, promiseRef: "proposal:a2", reason: input.reason };
+  const target = { ...input, promiseRef: "proposal:a2" };
   const grant = book.grant(owner, target);
   assert.equal(book.active(target), grant);
   assert.equal(book.active({ ...target, promiseRef: "proposal:a3" }), null);
@@ -93,7 +104,7 @@ test("waiver preserves Tier A model floors, unknown-writer refusal and normal ca
 test("only the owner decision and matching server consumption together can attest a promise verdict", () => {
   const { book, log } = fixture();
   const promiseRef = "proposal:a2";
-  const grant = book.grant(owner, { ...scope, promiseRef, reason: input.reason });
+  const grant = book.grant(owner, { ...input, promiseRef });
   const verify = (rows, review = use) => waiverAudited(rows, { ...scope, labels: scope, id: grant.id,
     review, family: use.family, branch: use.branch });
   assert.equal(verify(log), false);
@@ -104,4 +115,27 @@ test("only the owner decision and matching server consumption together can attes
   assert.equal(verify([{ ...log[0], agent: "rn-fake" }, log[1]]), false);
   assert.equal(verify(log, { ...use, base: "different" }), false);
   assert.equal(verify(log, { ...use, tip: "different" }), false);
+});
+
+test("promise branch list is immutable and shares one use across all approved branches", () => {
+  const { book, log } = fixture();
+  const promiseRef = "proposal:apply";
+  const target = { ...scope, promiseRef, reason: input.reason };
+  for (const branches of [undefined, [], ["*"], [input.branch, input.branch], ["a", "../b"]])
+    assert.throws(() => book.grant(owner, { ...target, branches }), /branches/);
+  const branches = [input.branch, "desk-apply-a3"];
+  assert.throws(() => book.grant(owner, { ...scope, branches, reason: input.reason }), /promiseRef/);
+  const grant = book.grant(owner, { ...target, branches });
+  assert.match(log[0].text, /promise=proposal:apply branches=desk-apply-a2,desk-apply-a3 reason=/);
+  branches.push("desk-apply-a4");
+  const lookup = branch => book.active({ ...target, branch });
+  assert.equal(lookup(input.branch), grant);
+  assert.equal(lookup("desk-apply-a3"), grant);
+  assert.equal(lookup("desk-apply-a4"), null);
+  assert.equal(lookup("desk-apply-a2-copy"), null);
+  assert.throws(() => book.grant(owner, { ...target, branches }), /pending/);
+  assert.throws(() => book.consume(grant, { ...use, promiseRef, branch: "desk-apply-a4" }), /Wrong review chain/);
+  book.consume(grant, { ...use, promiseRef, branch: "desk-apply-a3" });
+  assert.equal(lookup(input.branch), null);
+  assert.equal(lookup("desk-apply-a3"), null);
 });
