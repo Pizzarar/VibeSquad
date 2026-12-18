@@ -847,6 +847,20 @@ test("idea-2804: the final verdict can follow prose, a quoted round or an equiva
   assert.equal(attestedVerdict({ worker: agent, workerText: lastMessage }), null);
 });
 
+test("idea-2812: the VERDICT prefix is optional on either compatibility line", () => {
+  const tip = "c03a33d3";
+  for (const [first, last] of [
+    ["PASS 0/0/0/0 c03a33d3", "PASS 0/0/0 c03a33d3"],
+    ["PASS 0/0/1/2 c03a33d3", "VERDICT: PASS 0/1/2 c03a33d3"],
+    ["VERDICT: PASS 0/1/2 c03a33d3", "PASS 0/0/1/2 c03a33d3"],
+    ["VERDICT: PASS 0/0/1/2 c03a33d3", "VERDICT: PASS 0/1/2 c03a33d3"],
+  ]) {
+    const lastMessage = [first, last].join("\n");
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.pass, lastMessage);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }).line, last);
+  }
+});
+
 test("idea-2804: a tail PASS cannot override FAIL, conflicting counts or a different target", () => {
   const tip = "457277ac";
   const pass = "PASS 0/0/1 457277ac";
@@ -862,6 +876,8 @@ test("idea-2804: a tail PASS cannot override FAIL, conflicting counts or a diffe
     `VERDICT: PASS 0/0/0/1 cb9332d4\n${pass}`,
     `VERDICT: PASS 0/0/0/1 cb9332d4..457277ac\n${pass}`,
     "VERDICT: PASS 1/0/0/1 457277ac\nPASS 1/0/1 457277ac",
+    "PASS 1/0/0/1 457277ac\nPASS 1/0/1 457277ac",
+    `PASS 0/0/0/1 cb9332d4\n${pass}`,
   ]) {
     assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.noVerdict, lastMessage);
     assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).noVerdict, true, lastMessage);
@@ -889,7 +905,7 @@ test("idea-2727: matching first and last lines cannot hide a conflicting verdict
   const tip = "b".repeat(40);
   const pass = "PASS 0/0/2 aaaaaaa..bbbbbbb";
   for (const other of [
-    "PASS 0/0/3 aaaaaaa..bbbbbbb", "PASS 0/0/0/2 aaaaaaa..bbbbbbb",
+    "PASS 0/0/3 aaaaaaa..bbbbbbb", "PASS 0/0/1/2 aaaaaaa..bbbbbbb",
     "PASS 0/0/2 ccccccc..bbbbbbb", "PASS 0/0/2 aaaaaaa..ccccccc",
     "PASS  0/0/2 aaaaaaa..bbbbbbb",
   ]) {

@@ -188,6 +188,22 @@ test('formatInlineDigest: normal non-reviewer worker messages (M2 heuristic & ma
   assert.ok(capped && capped.length <= INLINE_DIGEST_MAX, `capped to <= ${INLINE_DIGEST_MAX} chars (got ${capped?.length})`);
 });
 
+test('idea-2812: explicit verdicts outrank failure counts from before the fix', () => {
+  const impl = { profile: 'Implement' };
+  const evidence = 'Now run the requested tests\nbefore the fix: fail 2\nAfter: all green.\n';
+  const pass = 'PASS 0/0/0/0 c03a33d3';
+  const fail = 'FAIL 0/1/0 c03a33d3';
+  assert.equal(formatInlineDigest(evidence + pass, impl), pass);
+  assert.equal(formatInlineDigest(evidence + pass, { profile: 'Review' }),
+    pass + ' reviewer=Review — Now run the requested tests');
+  assert.equal(formatInlineDigest(evidence + 'VERDICT: ' + pass, impl), 'VERDICT: ' + pass);
+  assert.equal(formatInlineDigest(evidence + 'PASS: fixed both tests', impl), 'PASS: fixed both tests');
+  assert.equal(formatInlineDigest(pass + '\n' + fail, impl), fail);
+  assert.match(formatInlineDigest(pass + '\nPASS 0/0/0 deadbeef', impl), /^NO-VERDICT:/);
+  assert.match(formatInlineDigest('BLOCKED: pending checks\n' + pass, impl), /^FAIL: BLOCKED/);
+  assert.match(formatInlineDigest('NO-VERDICT: pending checks\n' + pass, impl), /^NO-VERDICT:/);
+});
+
 test('formatInlineDigest: reviewer verdicts preserved byte-for-byte with R2 reviewer= stamp, NO-VERDICT when missing', () => {
   const rev = { title: 'Review - Gemini', labels: { profile: 'Review - Gemini' } };
   assert.equal(formatInlineDigest('PASS 0/0/1 abc1234', rev), 'PASS 0/0/1 abc1234 reviewer=Review - Gemini');
@@ -293,6 +309,15 @@ test('idea-2804: a long review ending with both verdict formats logs one atteste
   } finally {
     host.dispose();
   }
+});
+
+test('idea-2812: inline review keeps the bare compatibility verdict after mid-turn prose', () => {
+  const reviewer = { profile: 'Review' };
+  const report = 'Now run the requested tests\nPASS 0/0/0/0 c03a33d3\n';
+  assert.equal(formatInlineDigest(report + 'PASS 0/0/0 c03a33d3', reviewer),
+    'PASS 0/0/0 c03a33d3 reviewer=Review — Now run the requested tests');
+  assert.match(formatInlineDigest(report + 'PASS 0/0/1 c03a33d3', reviewer), /^NO-VERDICT:/);
+  assert.match(formatInlineDigest(report + 'FAIL 0/1/0 c03a33d3', reviewer), /^FAIL 0\/1\/0 c03a33d3/);
 });
 
 test('idea-2804: inline attestation does not lose an earlier FAIL across a long tool tail and a later PASS', async () => {
