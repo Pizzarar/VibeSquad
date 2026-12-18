@@ -10,7 +10,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { RunnerBackend } from "../server/backend/runner-backend.mjs";
+import { readEarnedTrust } from "../server/earned-trust.mjs";
+import { attestedVerdict, evaluateVerdictGate } from "../server/verdict.mjs";
+import { RunnerBackend, toAgent } from "../server/backend/runner-backend.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
@@ -1112,6 +1114,8 @@ test(
       const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
       assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "gemini", `${out.config.provider}/${out.config.model}`);
       assert.match(out.labels[ROUTE_LABEL], /reason=skip-writer-family:claude /);
+      assert.equal(out.labels["vs.review-writers"], "claude");
+      assert.equal(out.labels["vs.review-tip"], evGit(repo, ["rev-parse", "HEAD"]));
       // A Claude pin is still the writer's family: refused.
       await assert.rejects(() => h.spawn({ provider: "claude", model: "claude-sonnet-5-5", cwd: repo }, { labels: LABELS("Review", { [ROUTE_OVERRIDE_LABEL]: "provider=claude" }) }), (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY");
     } finally {
@@ -2085,6 +2089,73 @@ test(
   }),
 );
 
+test("earned trust: ten normal Review spawns stamp Usage evidence without binding verdicts", withEnv(async ({ dir, vsHome }) => {
+  const repo = join(dir, "Example");
+  const logs = join(vsHome, "runner", "agents");
+  mkdirSync(repo);
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(join(vsHome, "teams.json"), JSON.stringify({ teams: [{ id: "vibesquad", paths: [repo] }] }));
+  evGit(repo, ["init", "-q"]);
+  const base = evCommit(repo, "root.txt", EV_T0);
+  const h = harness(CODEX_CAPPED);
+  const log = (id, events) => writeFileSync(join(logs, id + ".jsonl"), events.map(e => JSON.stringify(e)).join("\n"));
+  try {
+    for (let n = 1; n <= 10; n++) {
+      const branch = "unit-" + n, ts = EV_T0 + n * EV_MIN;
+      evGit(repo, ["checkout", "-q", "-b", branch, "master"]);
+      const tip = evCommit(repo, branch + ".txt", ts);
+      const writer = { type: "created", ts, cwd: repo, provider: "claude", model: "claude-sonnet-5-5",
+        meta: { labels: LABELS("Implement", { branch, stakes: "normal" }) } };
+      log("rn-write-" + n, [writer]);
+      const { labels, config } = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("Review", { branch, stakes: "normal", writer: "claude" }),
+      });
+      assert.equal(labels["vs.review-tip"], tip);
+      assert.equal(labels["vs.review-base"], base);
+      assert.equal(labels["vs.review-branch"], branch);
+      assert.equal(labels["vs.review-writers"], "claude");
+      assert.equal(labels.stakes, "normal");
+      assert.doesNotMatch(config.systemPrompt ?? "", /full-promise review/);
+      const created = { type: "created", ts: ts + 1, cwd: repo, provider: config.provider, model: config.model, meta: { labels } };
+      log("rn-review-" + n, [created, { type: "output", text: "PASS 0/0/0 " + tip }, { type: "turn_done" }]);
+      // A normal review could already attest a different range. Only Usage
+      // consumes the new evidence. Tier A assignments remain visible.
+      const agent = toAgent({ ...created, id: "rn-review-" + n });
+      const lastMessage = "PASS 0/0/0 " + base;
+      assert.equal(evaluateVerdictGate({ agent, lastMessage, tip: base }).ok, true);
+      assert.ok(attestedVerdict({ worker: agent, workerText: lastMessage }));
+      assert.equal(labels["vs.review-tip"], tip);
+    }
+    const { records, groups } = await readEarnedTrust(vsHome);
+    assert.equal(records.length, 10);
+    assert.ok(records.every(r => r.clean), JSON.stringify(records[0]));
+    assert.equal(groups[0].streak, 10);
+    assert.equal(groups[0].triggerUnitId, records[9].unitId);
+    const delta = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("Review", { writer: "claude", "review-base": base }),
+    });
+    assert.equal(delta.labels["review-base"], base);
+  } finally { h.stop?.(); }
+}));
+
+test("earned trust: Usage leaves an existing normal verdict assignment visible and unchanged", withEnv(async env => {
+  const { repo } = evFixture(env);
+  const base = evGit(repo, ["rev-parse", "HEAD"]);
+  const tip = evCommit(repo, "change.txt", EV_T0 + 40 * EV_MIN);
+  const h = harness(CODEX_CAPPED);
+  try {
+    for (const assignment of [{ "vs.review-base": base, "vs.review-tip": tip }, { "vs.review-base": base }, { "vs.review-tip": tip }]) {
+      const { labels } = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("Review", { stakes: "normal", writer: "claude", ...assignment }),
+      });
+      assert.equal(labels["vs.review-evidence"], undefined);
+      const agent = toAgent({ meta: { labels } });
+      assert.equal(agent.labels["vs.review-base"], assignment["vs.review-base"]);
+      assert.equal(agent.labels["vs.review-tip"], assignment["vs.review-tip"]);
+    }
+  } finally { h.stop?.(); }
+}));
+
 test("W3: Review elevates the whole promise, records paths, and vs verdict rechecks the individual tip and every writer", withEnv(async env => {
   const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
   const paths = ["tokens.ts", "provider-registry.mjs", "release-gate.ts", "profiles.json", "quota.mjs"];
@@ -2100,6 +2171,7 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
     });
     const { labels } = out;
     assert.equal(labels.stakes, "tierA-security");
+    assert.equal(toAgent({ meta: { labels } }).labels["vs.review-tip"], tip);
     assert.equal(labels["vs.review-base"], base);
     assert.equal(labels["vs.review-tip"], tip);
     assert.equal(labels["review-range"], undefined);
