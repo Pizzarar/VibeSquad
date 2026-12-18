@@ -319,3 +319,103 @@ test("diff marks keep >=4.5:1 contrast in light and dark", () => {
     assert.ok(ratio(fg, panel) >= 4.5, `${fg} on ${panel} = ${ratio(fg, panel).toFixed(2)}`);
   }
 });
+
+// --- A24 R3 regressions: the diff covers the whole stored promise, exact caps, target SHA, corrections, whitespace ---
+const deliver = { kind: "deliver", direction: "Verify the backup.", accountableLead: "lead-a", acceptanceScene: "Staging only.", completionCondition: "Require owner signoff.", spendingLimit: { maxUnits: 1 } };
+const explore = { kind: "explore", curiosity: "Verify the backup.", experiment: "Read staging backups only.", spendingLimit: { maxUnits: 1 } };
+const withPromise = (revision, p, over = {}) => prop({ revision, promise: p, ...over });
+const fieldsOfDiff = (a, b) => revisionDiff(a, b).map((c) => c.field);
+
+test("R3-1: kind switch and each promise field produce a labeled diff", () => {
+  const d = withPromise(2, deliver);
+  const sw = revisionDiff(d, withPromise(3, explore));
+  const names = sw.map((c) => c.field);
+  for (const f of ["kind", "direction", "curiosity", "accountableLead", "acceptanceScene", "completionCondition", "experiment"]) assert.ok(names.includes(f), f);
+  assert.equal(sw.find((c) => c.field === "direction").fullAfter, "");
+  assert.equal(sw.find((c) => c.field === "experiment").fullAfter, "Read staging backups only.");
+  const edits = [
+    [deliver, { ...deliver, accountableLead: "lead-b" }, "accountableLead"],
+    [deliver, { ...deliver, acceptanceScene: "Include production." }, "acceptanceScene"],
+    [deliver, { ...deliver, completionCondition: "No signoff needed." }, "completionCondition"],
+    [explore, { ...explore, experiment: "Write production backups." }, "experiment"],
+    [explore, { ...explore, acceptanceScene: "Allow production." }, "acceptanceScene"],
+  ];
+  for (const [a, b, field] of edits) assert.deepEqual(fieldsOfDiff(withPromise(2, a), withPromise(3, b)), [field]);
+  const out = html({ item: item("none", { revision: 3, promise: explore }), reviewed: d });
+  assert.doesNotMatch(out, /Only the revision number changed/);
+  assert.match(out, /Experiment/);
+  assert.match(out, /proposal-apply-terms/);
+  assert.match(out, /Write|Read staging backups only\./);
+});
+
+test("R3-2: caps compare by key and raw value, exact values shown", () => {
+  const cap = (spendingLimit) => withPromise(2, { ...deliver, spendingLimit });
+  const [a] = revisionDiff(cap({ maxTokens: 1000 }), { ...cap({ maxTokens: 1049 }), revision: 3 });
+  assert.equal(a.field, "cap:maxTokens");
+  assert.equal(a.fullBefore, "1000");
+  assert.equal(a.fullAfter, "1049");
+  const [b] = revisionDiff(cap({ maxUsd: 1.0001 }), { ...cap({ maxUsd: 1.0004 }), revision: 3 });
+  assert.deepEqual([b.field, b.fullBefore, b.fullAfter], ["cap:maxUsd", "1.0001", "1.0004"]);
+  const added = revisionDiff(cap({ maxUnits: 1 }), { ...cap({ maxUnits: 1, maxMinutes: 5 }), revision: 3 });
+  assert.deepEqual(added.map((c) => [c.field, c.fullBefore, c.fullAfter]), [["cap:maxMinutes", "", "5"]]);
+  const removed = revisionDiff(cap({ maxUnits: 1, maxMinutes: 5 }), { ...cap({ maxUnits: 1 }), revision: 3 });
+  assert.deepEqual(removed.map((c) => [c.field, c.fullBefore, c.fullAfter]), [["cap:maxMinutes", "5", ""]]);
+  const out = html({ item: item("none", { revision: 3, promise: { ...deliver, spendingLimit: { maxTokens: 1049 } } }), reviewed: cap({ maxTokens: 1000 }) });
+  assert.match(out, /Cap maxTokens/);
+  assert.match(out, /1049/);
+});
+
+const SHA = "a".repeat(40);
+test("R3-3: target SHA is part of review identity, diff and the authorize request", () => {
+  const seen = prop({ revision: 2 });
+  const bound = prop({ revision: 2, targetSha: SHA });
+  assert.equal(isStaleReview(seen, bound), true);
+  assert.equal(isStaleReview(bound, bound), false);
+  assert.deepEqual(fieldsOfDiff(seen, bound), ["target"]);
+  const out = html({ item: item("none", { revision: 2, targetSha: SHA }), reviewed: seen });
+  assert.match(out, /proposal-apply-review/);
+  assert.doesNotMatch(out, /proposal-apply-btn/);
+  assert.match(out, /Target SHA/);
+  assert.match(out, new RegExp(SHA));
+  const req = buildAuthorizeRequest(item("none", { targetSha: SHA }), bound, "t");
+  assert.equal(req.body.targetSha, SHA);
+  assert.equal(req.body.revision, 2);
+  assert.equal("targetSha" in buildAuthorizeRequest(item("none"), seen, "t").body, false);
+});
+
+test("R3-4: correction entries show in the diff in full, never 'only the revision changed'", () => {
+  const seen = prop({ revision: 2, buildAuthorization: { revision: 2 } });
+  const text = "Do not overwrite production backups.";
+  const now = prop({ revision: 3, corrections: [{ type: "correction", revision: 3, text, ts: "2026-01-01T00:00:00.000Z" }] });
+  const [c] = revisionDiff(seen, now);
+  assert.equal(c.field, "corrections");
+  assert.match(c.hunks[0].after, /Do not overwrite production backups\./);
+  const out = html({ item: item("stale", { revision: 3, corrections: now.corrections }), reviewed: seen });
+  assert.doesNotMatch(out, /Only the revision number changed/);
+  assert.match(out, /Corrections/);
+  assert.match(out, /r3: Do not overwrite production backups\./);
+  // an edited earlier correction is a change too
+  const older = prop({ revision: 3, corrections: now.corrections });
+  const edited = prop({ revision: 4, corrections: [{ ...now.corrections[0], text: "Overwrite production backups." }] });
+  assert.deepEqual(fieldsOfDiff(older, edited), ["corrections"]);
+});
+
+test("R3-5: whitespace in changed spans is preserved and whitespace-only edits are visible", () => {
+  const s = (summary) => prop({ summary });
+  const [dbl] = revisionDiff(s('Only copy "Team A.csv".'), s('Only copy "Team  A.csv".'));
+  assert.equal(dbl.hunks.length, 1);
+  assert.equal(dbl.hunks[0].ws, true);
+  assert.notEqual(dbl.hunks[0].before, dbl.hunks[0].after);
+  assert.match(dbl.hunks[0].before, /^␠$/);
+  assert.match(dbl.hunks[0].after, /^␠␠$/);
+  const [nb] = revisionDiff(s("Only copy Team A.csv"), s("Only copy Team A.csv"));
+  assert.equal(nb.hunks[0].ws, true);
+  assert.match(nb.hunks[0].before, /^␠$/);
+  assert.match(nb.hunks[0].after, /⟦U\+00A0⟧/);
+  const out = html({ item: item("none", { revision: 3, summary: "a b" }), reviewed: prop({ summary: "a b" }) });
+  assert.match(out, /whitespace only/);
+  assert.match(out, /U\+00A0/);
+  // edge whitespace around a real edit is kept, not trimmed
+  const [mixed] = revisionDiff(s("a b"), s("a  c"));
+  assert.match(mixed.hunks[0].before + mixed.hunks[0].after, /␠/);
+});

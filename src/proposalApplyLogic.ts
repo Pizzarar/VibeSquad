@@ -12,6 +12,8 @@ export type ApplyProposal = {
   revision: number;
   promise?: Record<string, unknown> & { kind?: string; spendingLimit?: Record<string, number>; deadlineAt?: string };
   buildAuthorization?: { revision: number };
+  targetSha?: string;
+  corrections?: { type?: string; revision: number; text: string; ts?: string }[];
 };
 export type ApplyItem = { laneId: string; proposal: ApplyProposal; authorizationState: ApplyState };
 
@@ -76,13 +78,31 @@ export function directionTruncated(promise: ApplyProposal["promise"]): boolean {
  * One changed region. `before`/`after` are the changed words in full (never clipped, they can carry
  * authorization terms); only the unchanged `lead`/`tail` context is capped (ellipsised when cut).
  */
-export type Hunk = { lead: string; before: string; after: string; tail: string };
+export type Hunk = { lead: string; before: string; after: string; tail: string; /** True when only whitespace changed; before/after then show each character as a visible mark. */ ws?: boolean };
 /** `full*` hold the whole old and new text so the card can always show everything. */
 export type FieldChange = { field: string; hunks: Hunk[]; fullBefore: string; fullAfter: string };
 const CONTEXT_WORDS = 6;
 
 function tokens(text: string): string[] {
-  return text.match(/\s+|\S+\s*/g) ?? [];
+  return text.match(/\s+|\S+/g) ?? [];
+}
+
+/** Whitespace shown as distinct, labelled marks so a space, a double space, a tab and U+00A0 never look alike. */
+export function visibleWhitespace(text: string): string {
+  return text.replace(/\s/gu, (c) => c === " " ? "␠" : c === "\t" ? "⇥" : c === "\n" ? "↵" : c === "\r" ? "⏎"
+    : `⟦U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟧`);
+}
+const isBlank = (t: string) => t.trim() === "";
+/** Edge whitespace that differs between the two sides is marked; the rest stays raw (rendered pre-wrap). */
+function markEdges(before: string, after: string): [string, string] {
+  const lead = (t: string) => /^\s*/.exec(t)![0];
+  const trail = (t: string) => /\s*$/.exec(t)![0];
+  const mark = (t: string, l: boolean, r: boolean) => {
+    const a = lead(t), b = trail(t);
+    return (l ? visibleWhitespace(a) : a) + t.slice(a.length, t.length - b.length) + (r ? visibleWhitespace(b) : b);
+  };
+  const lDiff = lead(before) !== lead(after), rDiff = trail(before) !== trail(after);
+  return [mark(before, lDiff, rDiff), mark(after, lDiff, rDiff)];
 }
 
 /** Word-level diff: common prefix/suffix are trimmed, the middle is an LCS, and each run of edits is its own hunk. */
@@ -129,27 +149,66 @@ export function diffHunks(a: string, b: string): Hunk[] {
     if (ops[q].k === "eq") { q++; continue; }
     const start = q;
     let before = "", after = "";
-    while (q < ops.length && ops[q].k !== "eq") { if (ops[q].k === "del") before += ops[q].t; else after += ops[q].t; q++; }
-    hunks.push({ lead: ctxBefore(start), before: before.trim(), after: after.trim(), tail: ctxAfter(q) });
+    for (;;) {
+      while (q < ops.length && ops[q].k !== "eq") { if (ops[q].k === "del") before += ops[q].t; else after += ops[q].t; q++; }
+      // A lone shared space between two edits belongs to one replaced phrase, not a boundary.
+      if (q + 1 < ops.length && ops[q].k === "eq" && isBlank(ops[q].t) && ops[q + 1].k !== "eq") { before += ops[q].t; after += ops[q].t; q++; continue; }
+      break;
+    }
+    if (isBlank(before) && isBlank(after)) {
+      hunks.push({ lead: ctxBefore(start), before: visibleWhitespace(before), after: visibleWhitespace(after), tail: ctxAfter(q), ws: true });
+    } else {
+      const [b, a] = markEdges(before, after);
+      hunks.push({ lead: ctxBefore(start), before: b, after: a, tail: ctxAfter(q) });
+    }
   }
   return hunks;
 }
-function fieldsOf(p: ApplyProposal): Record<string, string> {
-  return {
+
+const text = (v: unknown) => typeof v === "string" ? v : "";
+const KIND_FIELDS = ["direction", "curiosity", "accountableLead", "acceptanceScene", "completionCondition", "experiment"] as const;
+const CAP_KEYS = ["maxUnits", "maxUsd", "maxTokens", "maxMinutes"];
+const capKeys = (...ps: ApplyProposal["promise"][]) => [...new Set([...CAP_KEYS, ...ps.flatMap((p) => Object.keys(p?.spendingLimit ?? {}))])];
+/** Exact stored cap value, never the rounded display form. */
+const capRaw = (p: ApplyProposal["promise"], key: string) => {
+  const v = p?.spendingLimit?.[key];
+  return typeof v === "number" ? String(v) : "";
+};
+export const correctionsText = (p: ApplyProposal) => (p.corrections ?? []).map((c) => `r${c.revision}: ${text(c.text)}`).join("\n");
+
+/** Typed projection of the whole stored proposal terms; every field is compared raw. */
+function fieldsOf(p: ApplyProposal, keys: string[]): Record<string, string> {
+  const promise = p.promise;
+  const out: Record<string, string> = {
     title: p.title ?? "",
     summary: p.summary ?? "",
-    direction: promiseDirection(p.promise),
-    caps: capsText(p.promise).join(" · "),
-    deadline: typeof p.promise?.deadlineAt === "string" ? p.promise.deadlineAt : "",
     status: p.status ?? "",
+    target: p.targetSha ?? "",
+    kind: text(promise?.kind),
   };
+  for (const f of KIND_FIELDS) out[f] = text(promise?.[f]);
+  for (const k of keys) out[`cap:${k}`] = capRaw(promise, k);
+  out.deadline = text(promise?.deadlineAt);
+  out.corrections = correctionsText(p);
+  return out;
 }
 
 /** Field-level diff between the revision the owner saw and the one now on disk. */
 export function revisionDiff(before: ApplyProposal, after: ApplyProposal): FieldChange[] {
-  const a = fieldsOf(before);
-  const b = fieldsOf(after);
+  const keys = capKeys(before.promise, after.promise);
+  const a = fieldsOf(before, keys);
+  const b = fieldsOf(after, keys);
   return Object.keys(a).flatMap((field) => a[field] === b[field] ? [] : [{ field, hunks: diffHunks(a[field], b[field]), fullBefore: a[field], fullAfter: b[field] }]);
+}
+
+/** Every term the owner is authorizing, exactly as stored, for the card to show before Apply. */
+export function promiseTerms(p: ApplyProposal): { label: string; value: string }[] {
+  const f = fieldsOf(p, capKeys(p.promise));
+  const rows = [["Target SHA", f.target], ["Kind", f.kind], ["Direction", f.direction], ["Curiosity", f.curiosity], ["Accountable lead", f.accountableLead],
+    ["Acceptance scene", f.acceptanceScene], ["Completion condition", f.completionCondition], ["Experiment", f.experiment], ["Deadline", f.deadline]];
+  for (const k of capKeys(p.promise)) rows.push([`Cap ${k}`, f[`cap:${k}`]]);
+  rows.push(["Corrections", f.corrections]);
+  return rows.filter(([, value]) => value !== "").map(([label, value]) => ({ label, value: clip(value, DIRECTION_CAP) }));
 }
 
 type Timers = {
@@ -208,18 +267,19 @@ export function createApplyWindow(opts: {
 
 /** True when the owner's reviewed snapshot no longer matches what is on screen (other revision or other proposal). */
 export function isStaleReview(reviewed: ApplyProposal | undefined, proposal: ApplyProposal): boolean {
-  return !!reviewed && (reviewed.id !== proposal.id || reviewed.revision !== proposal.revision);
+  return !!reviewed && (reviewed.id !== proposal.id || reviewed.revision !== proposal.revision || (reviewed.targetSha ?? "") !== (proposal.targetSha ?? ""));
 }
 
 export type AuthorizeRequest =
-  | { ok: true; path: string; body: { lane: string; team: string; proposalId: string; revision: number } }
+  | { ok: true; path: string; body: { lane: string; team: string; proposalId: string; revision: number; targetSha?: string } }
   | { ok: false; error: string };
 
 /** Build the authorize call from the server-verified item; the caller's lane is never used. */
 export function buildAuthorizeRequest(item: ApplyItem, reviewed: ApplyProposal | undefined, teamId: string): AuthorizeRequest {
   if (reviewed && reviewed.id !== item.proposal.id) return { ok: false, error: "Reviewed proposal differs from the one shown. Review again." };
-  const revision = (reviewed ?? item.proposal).revision;
-  return { ok: true, path: "proposals/authorize", body: { lane: item.laneId, team: teamId, proposalId: item.proposal.id, revision } };
+  const { revision, targetSha } = reviewed ?? item.proposal;
+  // Same pair the Proposals view sends: a bound proposal rejects a request without its SHA.
+  return { ok: true, path: "proposals/authorize", body: { lane: item.laneId, team: teamId, proposalId: item.proposal.id, revision, ...(targetSha && { targetSha }) } };
 }
 
 export function buildRevokeRequest(item: ApplyItem, teamId: string) {

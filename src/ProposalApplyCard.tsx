@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useDeviceRole } from "./userName";
 import { openBriefEditor } from "./pinActions";
 import {
-  applyControls, buildAuthorizeRequest, buildRevokeRequest, capsText, clip, createApplyWindow, createLatest, directionTruncated, isStaleReview, laneMismatchNote, promiseDirection, revisionDiff, APPLY_DELAY_MS,
+  applyControls, buildAuthorizeRequest, buildRevokeRequest, capsText, clip, createApplyWindow, createLatest, directionTruncated, isStaleReview, laneMismatchNote, promiseDirection, promiseTerms, revisionDiff, APPLY_DELAY_MS,
   type ApplyItem, type ApplyProposal,
 } from "./proposalApplyLogic";
 
@@ -35,8 +35,11 @@ export type ProposalApplyViewProps = {
 };
 
 const FIELD_LABEL: Record<string, string> = {
-  title: "Title", summary: "Summary", direction: "Direction", caps: "Caps", deadline: "Deadline", status: "Status",
+  title: "Title", summary: "Summary", status: "Status", target: "Target SHA", kind: "Kind", direction: "Direction", curiosity: "Curiosity",
+  accountableLead: "Accountable lead", acceptanceScene: "Acceptance scene", completionCondition: "Completion condition", experiment: "Experiment",
+  deadline: "Deadline", corrections: "Corrections",
 };
+const fieldLabel = (f: string) => f.startsWith("cap:") ? `Cap ${f.slice(4)}` : FIELD_LABEL[f] ?? f;
 
 /** Presentational card: all states render from props so they can be tested with fixtures. */
 export function ProposalApplyView(props: ProposalApplyViewProps) {
@@ -50,6 +53,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
   const caps = capsText(proposal.promise);
   const direction = promiseDirection(proposal.promise);
   const cut = directionTruncated(proposal.promise);
+  const terms = promiseTerms(proposal);
   const changes = stale && reviewed ? revisionDiff(reviewed, proposal) : [];
   const waiting = phase === "waiting";
   const busy = phase === "waiting" || phase === "sending";
@@ -68,14 +72,20 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
       {direction && <p className="proposal-apply-direction" data-testid="proposal-apply-direction">{direction}</p>}
       {cut && <p className="proposal-apply-error" role="alert" data-testid="proposal-apply-cut">Direction is too long to show in full. Open it in Proposals to read the whole text before applying.</p>}
       {caps.length > 0 && <p className="proposal-apply-caps" data-testid="proposal-apply-caps">Caps: {caps.join(" · ")}</p>}
+      {terms.length > 0 && (
+        <dl className="proposal-apply-terms" data-testid="proposal-apply-terms">
+          {terms.map((t) => <div key={t.label}><dt>{t.label}</dt><dd>{t.value}</dd></div>)}
+        </dl>
+      )}
       {stale && (
         <div className="proposal-apply-diff" role="alert" data-testid="proposal-apply-diff">
-          <strong>Changed to r{proposal.revision}, review again (you saw r{reviewed!.revision}).</strong>
+          <strong>Changed to r{proposal.revision}, review again (you saw r{reviewed!.revision}{(reviewed!.targetSha ?? "") !== (proposal.targetSha ?? "") ? `, target ${reviewed!.targetSha?.slice(0, 12) ?? "none"} → ${proposal.targetSha?.slice(0, 12) ?? "none"}` : reviewed!.targetSha ? `, target ${reviewed!.targetSha.slice(0, 12)}` : ""}).</strong>
           {changes.length > 0 ? (
             <ul>{changes.map((c) => (
-              <li key={c.field}>{FIELD_LABEL[c.field] ?? c.field}:
+              <li key={c.field}>{fieldLabel(c.field)}:
                 {c.hunks.map((h, i) => (
                   <div key={i} className="proposal-apply-hunk" data-testid="proposal-apply-hunk">
+                    {h.ws && <em className="proposal-apply-ws">whitespace only </em>}
                     {h.lead && <span className="proposal-apply-ctx">{h.lead}</span>}
                     {h.before && <del>{h.before}</del>}{h.before && h.after && " → "}{h.after && <ins>{h.after}</ins>}
                     {h.tail && <span className="proposal-apply-ctx">{h.tail}</span>}
