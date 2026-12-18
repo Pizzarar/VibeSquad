@@ -134,8 +134,11 @@ test('"antigravity-cli" (and other route/provider spellings) count as their fami
 });
 
 test("baked notes describe the review rule and point to the live order", () => {
-  // Strip comments; no family id/label or provider id may appear in the module's code.
+  const eligibility = "Sol, Neon and Opus can review automatically at Tier A. Grok Build needs an active, privacy-cleared Review fit for automatic routing. Astra and Fable require an authorized model pin for Review.";
+  // Keep routing logic and shared ordering prose family-agnostic. The
+  // rendered eligibility note names the owner-approved model choices.
   const src = readFileSync(new URL("../server/review-rule.mjs", import.meta.url), "utf8")
+    .replace(eligibility, "")
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/\/\/.*$/gm, "");
   const names = new Set([...Object.keys(MODEL_FAMILIES), ...Object.values(MODEL_FAMILIES).map((f) => f.label), ...Object.keys(PROVIDERS)]);
@@ -146,7 +149,9 @@ test("baked notes describe the review rule and point to the live order", () => {
   const order = "Review goes to the first enabled family in the review chain that isn't the writer's lineage (live order: `vs profiles`).";
   const rule = renderReviewRule();
   assert.ok(rule.includes(order));
-  for (const f of REVIEW_FAMILY_IDS) assert.ok(!rule.includes(MODEL_FAMILIES[f].label), f);
+  assert.ok(rule.includes(eligibility));
+  assert.match(rule, /Tier A requires full base\.\.tip review by a family that wrote no commit in that range/);
+  for (const f of REVIEW_FAMILY_IDS) assert.ok(!rule.replace(eligibility, "").includes(MODEL_FAMILIES[f].label), f);
   assert.ok(LEAD_NOTE_BODY.includes(rule));
   const notes = (name) => DEFAULT_PACK_PROFILES.find((p) => p.name === name).notes;
   for (const name of ["Spec - Opus", "Implement - Sonnet", "Implement - Opus", "Work Order - DSP"]) {

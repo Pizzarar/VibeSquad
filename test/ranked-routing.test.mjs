@@ -1,5 +1,6 @@
 // Exercise a reviewed data change before the frozen indexes are built. Only
 // this test process sees the synthetic scores. No docs or runtime files change.
+import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
 import test from "node:test";
@@ -59,11 +60,13 @@ test("a score edit alone promotes GPT through every role, including hidden and a
   assert.equal(resolveRoute({ role: "Worker" }).model, "claude-sonnet-5-5");
 });
 
-test("higher-scored Sol cannot displace a held Tier A fit or break review independence", () => {
+test("Sol takes the Codex Tier A Review fit and Astra serves the other top roles", () => {
   for (const stakes of ["tierA-invariant", "tierA-security"]) {
-    for (const role of ["lead", "brainstorm", "implement", "review"]) {
-      assert.equal(resolveRoute({ role, stakes, caps: ["antigravity-cli", "agy-claude", "claude"] }).model, astra, role);
+    const caps = ["antigravity-cli", "agy-claude", "claude"];
+    for (const role of ["lead", "brainstorm", "implement"]) {
+      assert.equal(resolveRoute({ role, stakes, caps }).model, astra, role);
     }
+    assert.equal(resolveRoute({ role: "review", stakes, caps }).model, sol);
     const hit = roleSpawnProfile("Review", { stakes, writerFamilies: ["codex"] });
     assert.equal(hit.route.tier, "top");
     assert.equal(hit.route.spill.exclusions.codex, "writer-family");
@@ -73,6 +76,22 @@ test("higher-scored Sol cannot displace a held Tier A fit or break review indepe
   }
   assert.equal(roleSpawnProfile("Review", { writerFamilies: ["codex"] }).profile.model, "gemini-4-neon");
   assert.equal(roleSpawnProfile("Review", { writerFamilies: ["unknown"] }).reviewWaits.kind, "unknown");
+});
+
+test("stale and custom Review ladders skip Astra and Fable, including hosted and effort-decorated ids", () => {
+  const manualModels = [
+    astra, `${astra}[max]`, "host/gpt-6.3-astra-high", "host/gpt-6.4-astra[xhigh]",
+    "claude-fable-5-2", "host/claude-fable-5-2-high", "host/claude-fable-5-3[max]",
+  ];
+  for (const [tier, stakes] of [["mid", "normal"], ["top", "tierA-invariant"]]) {
+    const alternatives = [...manualModels.slice(1), sol].map(model => ({ model, effort: "high" }));
+    const stale = { model: astra, effort: "high", alternatives };
+    assert.deepEqual(roleRungs("codex", tier, "review", stale, { stakes }).map(row => row.model), [sol]);
+    const custom = { model: "host/gpt-6.4-astra[xhigh]", effort: "high", alternatives };
+    assert.deepEqual(roleRungs("custom-review", tier, "review", custom, { stakes }).map(row => row.model), []);
+  }
+  const opus = roleSpawnProfile("Review", { stakes: "tierA-invariant", writerFamilies: ["codex", "gemini"], caps: ["agy-claude"] });
+  assert.equal(opus.profile.model, "claude-opus-5-5");
 });
 
 test("same-pool score beats cost, and a spill ranks eligible scores before margin", () => {

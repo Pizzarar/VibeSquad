@@ -1,4 +1,4 @@
-import { routingFixture } from "./fixtures/inspect-spawn.mjs";
+import { inspectSpawn, routingFixture } from "./fixtures/inspect-spawn.mjs";
 // B3 (PLAN_MODEL_AGNOSTIC_1211, owner 12-11): Review never dead-ends. Table test over writer family x capped set for all six
 // review families: a reviewer of another family is found whenever one is up; the writer's own family reviews (cross-line /
 // idea-2217 self) only when every other review-chain family is capped; a same-model self-review only under the 2217 rules;
@@ -12,7 +12,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { CLAUDE_CROSS_LABEL, crossLineBlocker, crossLineVerdict, familyReviewLines, formatReviewWaits, parseClaudeCrossLabel, claudeCrossLabelText, reviewFamilyOf, writerFamiliesOfRun } from "../server/review-writer.mjs";
 import { OPENCODE_GO_POOL, automaticRung, rungModels, REVIEW_FAMILY_IDS, ROLE_PROVIDER_CHAINS, ROUTE_POOLS, crossLineProviderOf, familyLines, routesOfFamily } from "../server/provider-registry.mjs";
-import { roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
+import { ROUTE_OVERRIDE_LABEL, roleSpawnConfig, roleSpawnProfile, routeOverrideLabel } from "../server/spawn-route.mjs";
 import { DEFAULT_TIER_LADDER, stakesTier } from "../server/stakes-ladder.mjs";
 import { resolveProfileWithFailover } from "../server/provider-failover.mjs";
 import { DEFAULT_PACK_PROFILES, loadProfiles } from "../server/profiles.mjs";
@@ -260,10 +260,10 @@ function commit(cwd, name, ms) {
 }
 
 /**
- * Hook fixture: one closed writer run (`writer`) that committed on branch UNIT; claude (+ agy-claude) and codex hard-capped,
- * antigravity-cli up. fn gets { create(req) -> config/labels or the thrown refusal, created(agent), cards, logs, metrics(), repo, tip }.
+ * Hook fixture: each writer has a closed run with a recorded commit on branch UNIT.
+ * Claude, Codex and Go start capped by default.
  */
-async function withHook(writer, fn) {
+async function withHook(writers, fn, caps = ["claude", "agy-claude", OPENCODE_GO_POOL, "codex"]) {
   const dir = mkdtempSync(join(tmpdir(), "vs-b3-route-"));
   const vsHome = join(dir, ".vibesquad");
   mkdirSync(vsHome, { recursive: true });
@@ -278,14 +278,10 @@ async function withHook(writer, fn) {
   const server = { before: (n, fn) => (before.set(n, fn), () => before.delete(n)), on: (n, fn) => (on.set(n, fn), () => on.delete(n)) };
   const cards = [];
   const logs = [];
-  const usage = [
-    { id: "claude", status: "exhausted", usedPct: 100 },
-    { id: "agy-claude", status: "exhausted", usedPct: 100 },
-    { id: OPENCODE_GO_POOL, status: "exhausted", usedPct: 100 },
-    { id: "codex", status: "exhausted", usedPct: 100 },
-    { id: "antigravity-cli", status: "ok", usedPct: 10, remainingPct: 90 },
-  ];
-  const stop = createPlugin({ usageProviders: () => usage, cappedProviders: { [OPENCODE_GO_POOL]: { capped: true }, claude: { capped: true }, codex: { capped: true } }, log: () => {}, queueInboxCard: async (body, scope) => (cards.push({ body, scope }), { ok: true }) })(server);
+  const usage = caps.map(id => ({ id, status: "exhausted", usedPct: 100 }));
+  if (!caps.includes("antigravity-cli")) usage.push({ id: "antigravity-cli", status: "ok", usedPct: 10, remainingPct: 90 });
+  const cappedProviders = Object.fromEntries(caps.map(id => [id, { capped: true }]));
+  const stop = createPlugin({ usageProviders: () => usage, cappedProviders, log: () => {}, queueInboxCard: async (body, scope) => (cards.push({ body, scope }), { ok: true }) })(server);
   // The hook's own log() (legacy-review-* lines) writes "[vibesquad] <msg>" to console.log / console.error.
   const keep = { log: console.log, error: console.error };
   const grab = (orig) => (...a) => {
@@ -299,22 +295,25 @@ async function withHook(writer, fn) {
     const repo = join(dir, "worktrees", UNIT);
     mkdirSync(repo, { recursive: true });
     git(repo, ["init", "-q"]);
-    commit(repo, "root.txt", T0 - 60 * MIN);
+    const base = commit(repo, "root.txt", T0 - 60 * MIN);
     git(repo, ["checkout", "-q", "-b", UNIT]);
-    commit(repo, "gem.txt", T0 + 5 * MIN);
-    const tip = git(repo, ["rev-parse", "HEAD"]);
     const agentsDir = join(vsHome, "runner", "agents");
     mkdirSync(agentsDir, { recursive: true });
-    writeFileSync(
-      join(agentsDir, "rn-b3-gem.jsonl"),
-      [
-        { ts: T0, type: "created", cwd: repo },
-        { ts: T0 + 4 * MIN, type: "tool", phase: "call", kind: "edit", name: "File gem.txt" },
-        { ts: T0 + 5 * MIN, type: "tool", phase: "call", kind: "execute", name: "git commit", command: "git commit -am g" },
-        { ts: T0 + 10 * MIN, type: "turn_done" },
-      ].map((l) => JSON.stringify(l)).join("\n"),
-    );
-    const agents = [{ id: "rn-b3-gem", ...writer, cwd: repo, status: "closed", title: "Impl", labels: { role: "worker", branch: UNIT } }];
+    const commits = [];
+    const agents = [writers].flat().map((writer, index) => {
+      const start = T0 + index * 20 * MIN;
+      const file = `writer-${index}.txt`;
+      const id = `rn-b3-writer-${index}`;
+      commits.push(commit(repo, file, start + 5 * MIN));
+      writeFileSync(join(agentsDir, `${id}.jsonl`), [
+        { ts: start, type: "created", cwd: repo },
+        { ts: start + 4 * MIN, type: "tool", phase: "call", kind: "edit", name: `File ${file}` },
+        { ts: start + 5 * MIN, type: "tool", phase: "call", kind: "execute", name: "git commit", command: "git commit -am writer" },
+        { ts: start + 10 * MIN, type: "turn_done" },
+      ].map(record => JSON.stringify(record)).join("\n"));
+      return { id, ...writer, cwd: repo, status: "closed", title: "Impl", labels: { role: "worker", branch: UNIT } };
+    });
+    const tip = commits.at(-1);
     const paseo = {
       agents: {
         list: async () => ({ entries: agents.map((agent) => ({ agent })) }),
@@ -328,10 +327,11 @@ async function withHook(writer, fn) {
     } catch {
       // only the stored client matters
     }
-    const create = async (config, labels) => {
+    const create = async (config, labels, { authorized = true } = {}) => {
       const req = { config: { title: "Rev", cwd: repo, ...config }, prompt: "review this diff", labels: { team: "vibesquad", lane: "vibesquad", role: "worker", ...labels } };
       try {
-        return (await routingFixture(before.get("agent.create"))({ request: req })) ?? req;
+        const hook = before.get("agent.create");
+        return await inspectSpawn(authorized ? routingFixture(hook) : hook, req);
       } catch (e) {
         return { refused: e };
       }
@@ -339,7 +339,7 @@ async function withHook(writer, fn) {
     const created = (agent) => on.get("agent.created")?.({ agent }, { paseo });
     const logFile = join(vsHome, "teams", "vibesquad", "log.jsonl");
     const metrics = () => (existsSync(logFile) ? readFileSync(logFile, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((e) => e.type === "metric").map((e) => e.text) : []);
-    await fn({ create, created, cards, logs, metrics, repo, tip });
+    await fn({ create, created, cards, logs, metrics, repo, base, commits, tip });
   } finally {
     console.log = keep.log;
     console.error = keep.error;
@@ -362,9 +362,9 @@ test("B3 hook: an unresolved GPT writer permits independent normal review, Tier 
     assert.equal(out.labels[CLAUDE_CROSS_LABEL], undefined);
     assert.ok(metrics().some(m => m.includes("review-writer=branch:codex")));
     // The separate cumulative history check runs before routing for Tier A.
-    const elevated = await create(config, { profile: "Review", stakes: "tierA-invariant" });
+    const elevated = await create({}, { profile: "Review", stakes: "tierA-invariant" }, { authorized: false });
     assert.equal(elevated.refused?.message, "Unknown Tier A writer family");
-  });
+  }, ["claude", "agy-claude", OPENCODE_GO_POOL]);
 });
 
 test("B3 hook: Gemini Flash-written + independent reviewers capped -> Gemini neon-line cross-line reviewer, family label, metric, one card", async () => {
@@ -489,8 +489,8 @@ test("Review crosses Gemini and Codex at normal and Tier A stakes with Claude di
   assert.deepEqual(defaultNotes(), enabledNotes, "disabling Claude leaves the baked notes intact");
   for (const [stakes, codexModel, effort, tier] of [
     ["normal", "gpt-6.2-sol", "medium", "mid"],
-    ["tierA-security", "gpt-6.3-astra", "high", "top"],
-    ["tierA-invariant", "gpt-6.3-astra", "high", "top"],
+    ["tierA-security", "gpt-6.2-sol", "high", "top"],
+    ["tierA-invariant", "gpt-6.2-sol", "high", "top"],
   ]) {
     for (const [writer, provider, model] of [
       ["gemini", "codex", codexModel],
@@ -500,5 +500,56 @@ test("Review crosses Gemini and Codex at normal and Tier A stakes with Claude di
       assert.deepEqual([spawnCfg.provider, spawnCfg.model, spawnCfg.modeId, spawnCfg.thinkingOptionId, route.tier],
         [provider, model, "default", effort, tier], `${stakes}: ${writer}`);
     }
+  }
+});
+
+test("Tier A Review automatically spills to independent Sol when agy and Claude are capped", async () => {
+  await withHook(GEM_NEON, async ({ create, metrics }) => {
+    for (const stakes of ["tierA-security", "tierA-invariant"]) {
+      const out = await create({}, { profile: "Review", stakes }, { authorized: false });
+      assert.ifError(out.refused);
+      assert.deepEqual([out.config.provider, out.config.model, out.config.thinkingOptionId], ["codex", "gpt-6.2-sol", "high"]);
+    }
+    assert.ok(!metrics().some(metric => metric.startsWith("review-override-")));
+  }, ["antigravity-cli", "agy-claude", "claude", OPENCODE_GO_POOL]);
+});
+
+test("Tier A Review excludes every recorded writer family across base..tip", async () => {
+  const gpt = { provider: "codex", model: "gpt-6.2-sol" };
+  const caps = ["agy-claude", OPENCODE_GO_POOL];
+  await withHook([gpt, GEM_NEON], async ({ create, base, commits, tip }) => {
+    const labels = { profile: "Review", stakes: "tierA-invariant", reviewRange: `${commits[0]}..${tip}` };
+    const out = await create({}, labels, { authorized: false });
+    assert.ifError(out.refused);
+    assert.deepEqual([out.config.provider, out.config.model], ["claude", "claude-opus-5-5"]);
+    assert.equal(out.labels["vs.review-base"], base);
+  }, caps);
+  await withHook([gpt, GEM_NEON], async ({ create }) => {
+    const out = await create({}, { profile: "Review", stakes: "tierA-invariant" }, { authorized: false });
+    assert.equal(out.refused?.code, "REVIEW_WAITS_WRITER_FAMILY");
+  }, [...caps, "claude"]);
+});
+
+test("Astra and Fable Review pins require authorization and an independent Tier A writer family", async () => {
+  const pins = [
+    { provider: "codex", model: "gpt-6.3-astra" },
+    { provider: "claude", model: "claude-fable-5-2" },
+  ];
+  const labels = { profile: "Review", stakes: "tierA-invariant" };
+  await withHook(GEM_NEON, async ({ create }) => {
+    for (const pin of pins) {
+      const request = { ...labels, [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel(pin) };
+      const unauthorized = await create({}, request, { authorized: false });
+      assert.equal(unauthorized.refused?.code, "REVIEW_OVERRIDE_UNAUTHORIZED", pin.model);
+      const authorized = await create({}, request);
+      assert.ifError(authorized.refused);
+      assert.deepEqual([authorized.config.provider, authorized.config.model], [pin.provider, pin.model]);
+    }
+  }, []);
+  for (const pin of pins) {
+    await withHook(pin, async ({ create }) => {
+      const out = await create({}, { ...labels, [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel(pin) });
+      assert.equal(out.refused?.code, "REVIEW_WAITS_WRITER_FAMILY", pin.model);
+    }, []);
   }
 });

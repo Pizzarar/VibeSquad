@@ -1071,8 +1071,10 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   const { skipCandidate, ...restOpts } = opts ?? {};
   const checkOpts = { ...restOpts, routingModes: readRoutingModes(restOpts), role: opts?.role ?? profile.name };
   const stakesLadder = stakesTier(opts.stakes) ? loadStakesLadder() : null;
+  const legacyProfileRoleKey = LEGACY_PROFILE_ROLES[profile.name] ?? profile.role;
+  const review = legacyProfileRoleKey === "review" || legacyProfileRoleKey === "ux-review";
   const targetModel = p => migrateProviderModelId(p.provider,
-    (stakesLadder && resolveStakesRoute(p.provider, p, opts.stakes, false, { ladder: stakesLadder }).model) || p.model);
+    (stakesLadder && resolveStakesRoute(p.provider, p, opts.stakes, false, { ladder: stakesLadder, review }).model) || p.model);
   const blocked = p => {
     const model = targetModel(p);
     return isProfileDisabled(p, checkOpts) || (model !== p.model && isModelAutoDisabled(p.provider, model, checkOpts));
@@ -1081,7 +1083,6 @@ export function resolveProfileWithFailover(requestedNameOrProfile, profiles = []
   const primaryModel = opts.requestedModel || targetModel(profile);
   const unavailable = !available(profile, primaryModel);
   const primary = spawnFamily(profile.provider, primaryModel);
-  const legacyProfileRoleKey = LEGACY_PROFILE_ROLES[profile.name] ?? profile.role;
   const regionBlockedModel = [profile.model, targetModel(profile)].find(isRegionGated);
   const regionBlocked = Boolean(regionBlockedModel);
   let check = regionBlocked
