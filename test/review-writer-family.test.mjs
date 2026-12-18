@@ -10,7 +10,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { RunnerBackend } from "../server/backend/runner-backend.mjs";
+import { readEarnedTrust } from "../server/earned-trust.mjs";
+import { attestedVerdict, evaluateVerdictGate } from "../server/verdict.mjs";
+import { RunnerBackend, toAgent } from "../server/backend/runner-backend.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { ROUTE_LABEL, createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
@@ -1112,6 +1114,8 @@ test(
       const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, { labels: LABELS("Review") });
       assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "gemini", `${out.config.provider}/${out.config.model}`);
       assert.match(out.labels[ROUTE_LABEL], /reason=skip-writer-family:claude /);
+      assert.equal(out.labels["vs.review-writers"], "claude");
+      assert.equal(out.labels["vs.review-tip"], evGit(repo, ["rev-parse", "HEAD"]));
       // A Claude pin is still the writer's family: refused.
       await assert.rejects(() => h.spawn({ provider: "claude", model: "claude-sonnet-5-5", cwd: repo }, { labels: LABELS("Review", { [ROUTE_OVERRIDE_LABEL]: "provider=claude" }) }), (e) => e.code === "REVIEW_WAITS_WRITER_FAMILY");
     } finally {
@@ -2085,6 +2089,73 @@ test(
   }),
 );
 
+test("earned trust: ten normal Review spawns stamp Usage evidence without binding verdicts", withEnv(async ({ dir, vsHome }) => {
+  const repo = join(dir, "Example");
+  const logs = join(vsHome, "runner", "agents");
+  mkdirSync(repo);
+  mkdirSync(logs, { recursive: true });
+  writeFileSync(join(vsHome, "teams.json"), JSON.stringify({ teams: [{ id: "vibesquad", paths: [repo] }] }));
+  evGit(repo, ["init", "-q"]);
+  const base = evCommit(repo, "root.txt", EV_T0);
+  const h = harness(CODEX_CAPPED);
+  const log = (id, events) => writeFileSync(join(logs, id + ".jsonl"), events.map(e => JSON.stringify(e)).join("\n"));
+  try {
+    for (let n = 1; n <= 10; n++) {
+      const branch = "unit-" + n, ts = EV_T0 + n * EV_MIN;
+      evGit(repo, ["checkout", "-q", "-b", branch, "master"]);
+      const tip = evCommit(repo, branch + ".txt", ts);
+      const writer = { type: "created", ts, cwd: repo, provider: "claude", model: "claude-sonnet-5-5",
+        meta: { labels: LABELS("Implement", { branch, stakes: "normal" }) } };
+      log("rn-write-" + n, [writer]);
+      const { labels, config } = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("Review", { branch, stakes: "normal", writer: "claude" }),
+      });
+      assert.equal(labels["vs.review-tip"], tip);
+      assert.equal(labels["vs.review-base"], base);
+      assert.equal(labels["vs.review-branch"], branch);
+      assert.equal(labels["vs.review-writers"], "claude");
+      assert.equal(labels.stakes, "normal");
+      assert.doesNotMatch(config.systemPrompt ?? "", /full-promise review/);
+      const created = { type: "created", ts: ts + 1, cwd: repo, provider: config.provider, model: config.model, meta: { labels } };
+      log("rn-review-" + n, [created, { type: "output", text: "PASS 0/0/0 " + tip }, { type: "turn_done" }]);
+      // A normal review could already attest a different range. Only Usage
+      // consumes the new evidence. Tier A assignments remain visible.
+      const agent = toAgent({ ...created, id: "rn-review-" + n });
+      const lastMessage = "PASS 0/0/0 " + base;
+      assert.equal(evaluateVerdictGate({ agent, lastMessage, tip: base }).ok, true);
+      assert.ok(attestedVerdict({ worker: agent, workerText: lastMessage }));
+      assert.equal(labels["vs.review-tip"], tip);
+    }
+    const { records, groups } = await readEarnedTrust(vsHome);
+    assert.equal(records.length, 10);
+    assert.ok(records.every(r => r.clean), JSON.stringify(records[0]));
+    assert.equal(groups[0].streak, 10);
+    assert.equal(groups[0].triggerUnitId, records[9].unitId);
+    const delta = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+      labels: LABELS("Review", { writer: "claude", "review-base": base }),
+    });
+    assert.equal(delta.labels["review-base"], base);
+  } finally { h.stop?.(); }
+}));
+
+test("earned trust: Usage leaves an existing normal verdict assignment visible and unchanged", withEnv(async env => {
+  const { repo } = evFixture(env);
+  const base = evGit(repo, ["rev-parse", "HEAD"]);
+  const tip = evCommit(repo, "change.txt", EV_T0 + 40 * EV_MIN);
+  const h = harness(CODEX_CAPPED);
+  try {
+    for (const assignment of [{ "vs.review-base": base, "vs.review-tip": tip }, { "vs.review-base": base }, { "vs.review-tip": tip }]) {
+      const { labels } = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("Review", { stakes: "normal", writer: "claude", ...assignment }),
+      });
+      assert.equal(labels["vs.review-evidence"], undefined);
+      const agent = toAgent({ meta: { labels } });
+      assert.equal(agent.labels["vs.review-base"], assignment["vs.review-base"]);
+      assert.equal(agent.labels["vs.review-tip"], assignment["vs.review-tip"]);
+    }
+  } finally { h.stop?.(); }
+}));
+
 test("W3: Review elevates the whole promise, records paths, and vs verdict rechecks the individual tip and every writer", withEnv(async env => {
   const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
   const paths = ["tokens.ts", "provider-registry.mjs", "release-gate.ts", "profiles.json", "quota.mjs"];
@@ -2100,6 +2171,7 @@ test("W3: Review elevates the whole promise, records paths, and vs verdict reche
     });
     const { labels } = out;
     assert.equal(labels.stakes, "tierA-security");
+    assert.equal(toAgent({ meta: { labels } }).labels["vs.review-tip"], tip);
     assert.equal(labels["vs.review-base"], base);
     assert.equal(labels["vs.review-tip"], tip);
     assert.equal(labels["review-range"], undefined);
@@ -2325,7 +2397,7 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
     await assert.rejects(spawn({ "vs.override-auth-ref": "fake" }), /REVIEW_OVERRIDE_UNAUTHORIZED|unauthorized/i);
     await assert.rejects(spawn({ unit: "other" }), refusal);
     await assert.rejects(spawn({}, { ...caller, lane: "other" }), refusal);
-    await assert.rejects(spawn({ profile: "UX Review" }), refusal);
+    await assert.rejects(spawn({ profile: "UX Review", unit: "other" }), refusal);
     await assert.rejects(spawn({ reviewRange: "master..other" }), refusal);
     await assert.rejects(spawn({}, caller, "post"), /runner refused create/);
     assert.ok(metricLines(env.vsHome).some(t => t.includes("review-waiver released mode=waived")));
@@ -2358,6 +2430,165 @@ test("idea-2726: Des18 pin needs owner waiver in addition to override auth, with
     assert.equal(await verdict(EV_UNIT, out.labels[CLAUDE_CROSS_LABEL].replace(waiver.id, "fake")), 4);
     evGit(repo, ["branch", "other", tip]);
     assert.equal(await verdict("other"), 4);
+  } finally { h.stop?.(); }
+}));
+
+test("idea-2739: waived UX Review spends one branch grant and queues one spot-check without code verdict authority", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const cards = [];
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED,
+    queueInboxCard: async (body, scope) => cards.push({ body, scope }) });
+  try {
+    await h.attachPaseo(agents);
+    const scope = { team: "vibesquad", lane: "vibesquad" };
+    const caller = { ...scope, kind: "agent", role: "lead", id: "rn-des18" };
+    const spawn = (extra = {}, who = caller) => waiverDispatch(ctx => h.before({ ...ctx, reviewCaller: async () => who }), {
+      config: { title: "UX Review", provider: "claude", cwd: repo }, prompt: "review the UI",
+      labels: LABELS("UX Review", { stakes: "tierA-security", "vs.profile-derived": "provider", ...extra }),
+    });
+    await assert.rejects(spawn({ "vs.review-waiver": "fake" }), REFUSED);
+    const grant = h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, branch: EV_UNIT, reason: "independent families capped" });
+    await assert.rejects(spawn({ unit: "other" }), REFUSED);
+    await assert.rejects(spawn({}, { ...caller, lane: "other" }), REFUSED);
+    const out = await spawn();
+    assert.match(out.labels[CLAUDE_CROSS_LABEL], new RegExp("mode=waived .*scope=waiver:" + grant.id));
+    assert.equal(out.labels["vs.review-tip"], evGit(repo, ["rev-parse", "HEAD"]));
+    assert.equal(out.labels["vs.review-base"], evGit(repo, ["rev-parse", "master"]));
+    await assert.rejects(spawn(), REFUSED);
+    const reviewer = { ...out.config, labels: out.labels, id: out.id };
+    const { isReviewerAgent } = await import("../server/verdict.mjs");
+    assert.equal(isReviewerAgent(reviewer), false);
+    await h.created(reviewer);
+    await h.created(reviewer);
+    assert.equal(cards.length, 1);
+    assert.equal(cards[0].scope.meta.claudeCross.mode, "waived");
+    assert.match(cards[0].body.ideas[0], /spot-check after merge.*mode=waived/);
+  } finally { h.stop?.(); }
+}));
+
+test("idea-2739: writer and reviewer match the same live promise, including expiry and revocation during lookup", withEnv(async env => {
+  const { repo } = evFixture(env);
+  const { createReviewWaivers } = await import("../server/review-waiver.mjs");
+  const { matchReviewWaiver } = await import("../server/review-risk.mjs");
+  let now = 1;
+  const book = createReviewWaivers({ now: () => now, laneExists: () => true, appendLog() {} });
+  const owner = { kind: "owner" };
+  const promiseRef = "proposal:apply";
+  const labels = LABELS("Implement", { "vs.promise-ref": promiseRef });
+  const grant = () => book.grant(owner, { ...labels, promiseRef, branches: [EV_UNIT, "another"], reason: "capped" });
+  for (const review of [null, { elevated: true, branch: EV_UNIT, base: "a", tip: "b" }]) {
+    const match = (extra = {}, reviewCaller = async () => owner) =>
+      matchReviewWaiver(book, { cwd: repo, labels: { ...labels, ...extra }, review, reviewCaller });
+    const original = grant();
+    assert.equal(await match(), original);
+    assert.equal(await match({ "vs.promise-ref": "proposal:other" }), null);
+    assert.equal(await match({ "vs.promise-ref": undefined }), null);
+    assert.equal(await match({ branch: "another" }), null);
+    if (review) {
+      assert.equal(await match({}, async () => {
+        evGit(repo, ["checkout", "-q", "-b", "another"]);
+        return owner;
+      }), null);
+      evGit(repo, ["checkout", "-q", EV_UNIT]);
+    }
+    now = original.expires;
+    assert.equal(await match(), null);
+    grant();
+    assert.equal(await match({}, async () => { book.revokeAll(); grant(); return owner; }), null);
+    book.revokeAll();
+    assert.equal(await match(), null);
+  }
+}));
+
+test("idea-2739: expiry during writer reservation refuses dispatch and rolls the lease back", t => withEnv(async env => {
+  const { repo } = evFixture(env);
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const slots = createDispatchSlots({ clock: () => 0 });
+  let reserved = false;
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED, dispatchSlots: {
+    ...slots, reserve: async (...args) => {
+      const lease = await slots.reserve(...args);
+      reserved = true;
+      now += 7 * 86400_000;
+      return lease;
+    },
+  } });
+  try {
+    const scope = { team: "vibesquad", lane: "vibesquad" };
+    h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, branch: EV_UNIT, reason: "capped" });
+    await assert.rejects(waiverDispatch(routingFixture(h.before), {
+      config: { title: "Implement", provider: "claude", cwd: repo }, prompt: "implement Apply",
+      labels: LABELS("Implement", { stakes: "tierA-security", "vs.allow-main-checkout": "1",
+        [ROUTE_OVERRIDE_LABEL]: "provider=claude" }),
+    }), { code: "NO_ELIGIBLE_REVIEWER" });
+    assert.equal(reserved, true);
+    assert.equal(slots.state("claude", "implement", true).count, 0);
+  } finally { h.stop?.(); }
+})());
+
+test("idea-2739: a live waiver leaves an independent Implement and Review pairing intact", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  saveRoles({ implement: { providers: ["claude", "codex"] }, review: { providers: ["claude"] } });
+  const usage = [row("claude", 10), row("codex", 10)];
+  const h = harness({ usage });
+  try {
+    const labels = { stakes: "tierA-security", "vs.allow-main-checkout": "1" };
+    const spawn = profile => waiverDispatch(routingFixture(h.before), {
+      config: { title: profile, provider: "claude", cwd: repo }, prompt: profile, labels: LABELS(profile, labels),
+    });
+    h.stop.grantReviewWaiver({ kind: "owner" }, {
+      team: "vibesquad", lane: "vibesquad", branch: EV_UNIT, reason: "fallback if Codex caps",
+    });
+    const writer = await spawn("Implement");
+    assert.equal(reviewFamilyOf(writer.config.provider, writer.config.model), "codex");
+    // Attribute the fixture's sole edit and commit to the selected writer.
+    await h.attachPaseo([{ ...agents[1], provider: writer.config.provider, model: writer.config.model }]);
+    const reviewer = await spawn("Review");
+    assert.equal(reviewFamilyOf(reviewer.config.provider, reviewer.config.model), "claude");
+    assert.match(reviewer.labels[ROUTE_LABEL], /review-writer=branch:codex/);
+    assert.equal(reviewer.labels[CLAUDE_CROSS_LABEL], undefined);
+    // Once the independent writer caps, the same grant is still available.
+    usage[1] = { id: "codex", status: "exhausted", usedPct: 100 };
+    const fallback = await spawn("Implement");
+    assert.equal(reviewFamilyOf(fallback.config.provider, fallback.config.model), "claude");
+    assert.equal(metricLines(env.vsHome).some(t => t.includes("review-waiver used")), false);
+  } finally { h.stop?.(); }
+}));
+
+test("idea-2739: Implement borrows exact active coverage, only Review can spend and attest it", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  const scope = { team: "vibesquad", lane: "desk" };
+  writeFileSync(join(env.vsHome, "teams.json"), JSON.stringify({ teams: [
+    { id: scope.team, lanes: [{ id: scope.lane, path: repo }] },
+  ] }));
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+  try {
+    await h.attachPaseo(agents);
+    const caller = { ...scope, kind: "agent", role: "lead", id: "rn-des18" };
+    const stakes = "tierA-invariant";
+    const spawn = (extra = {}, who = caller) => waiverDispatch(ctx => h.before({ ...ctx, reviewCaller: async () => who }), {
+      config: { title: "Implement", provider: "claude", cwd: repo }, prompt: "implement Apply",
+      labels: LABELS("Implement", { ...scope, stakes, "vs.allow-main-checkout": "1", [ROUTE_OVERRIDE_LABEL]: "provider=claude", ...extra }),
+    });
+    const refused = { code: "NO_ELIGIBLE_REVIEWER", writerFamily: "claude" };
+    await assert.rejects(spawn({ "vs.review-waiver": "fake", [CLAUDE_CROSS_LABEL]: "mode=waived" }), refused);
+    const grant = h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, branch: EV_UNIT, reason: "independent families capped" });
+    await assert.rejects(spawn({ unit: "other" }), refused);
+    await assert.rejects(spawn({}, { ...caller, lane: "other" }), refused);
+    evGit(repo, ["checkout", "-q", "-b", "other"]);
+    await assert.rejects(spawn({ branch: EV_UNIT }), refused);
+    evGit(repo, ["checkout", "-q", EV_UNIT]);
+    const writer = await spawn({ branch: EV_UNIT });
+    assert.equal(writer.config.provider, "claude");
+    assert.equal(writer.labels[CLAUDE_CROSS_LABEL], undefined);
+    assert.equal(writer.labels["vs.review-tip"], undefined);
+    assert.equal(metricLines(env.vsHome).some(t => t.includes("review-waiver used")), false);
+    const review = await waiverDispatch(routingFixture(h.before), {
+      config: { title: "Review", provider: "claude", cwd: repo }, prompt: "review", labels: LABELS("Review", { ...scope, stakes }),
+    });
+    assert.match(review.labels[CLAUDE_CROSS_LABEL], new RegExp("mode=waived .*scope=waiver:" + grant.id));
+    await assert.rejects(spawn(), refused);
   } finally { h.stop?.(); }
 }));
 
@@ -2404,5 +2635,51 @@ test("idea-2726: writer relabelling cannot extend a promise waiver to another br
     await assert.rejects(spawn(promiseRef, "fetch"), /failed to fetch created reviewer/);
     assert.ok(metricLines(env.vsHome).some(t => t.includes("review-waiver used mode=waived")));
     await assert.rejects(spawn(promiseRef), REFUSED);
+  } finally { h.stop?.(); }
+}));
+
+test("idea-2739: spawn_worker defers stranded writer previews to live admission, including no grant", withEnv(async env => {
+  const { repo } = evFixture(env);
+  const scope = { team: "vibesquad", lane: "desk" };
+  const teams = [{ id: scope.team, lanes: [{ id: scope.lane }] }];
+  writeFileSync(join(env.vsHome, "teams.json"), JSON.stringify({ teams }));
+  saveRoles({ review: { providers: ["claude"] }, implement: { providers: ["claude"] } });
+  const caller = { ...scope, id: "rn-desk", role: "lead", kind: "agent" };
+  const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
+  let attempts = 0;
+  let unavailable = false;
+  const backend = {
+    fetchAgents: async () => ({ entries: [] }),
+    createAgent: req => {
+      attempts++;
+      if (unavailable) {
+        const offline = new RunnerBackend({ hooks: false, client: {
+          requireRunning: async () => {}, request: async () => assert.fail("must not post without admission"),
+        } });
+        return offline.createAgent(req);
+      }
+      return waiverDispatch(ctx => {
+        assert.equal(ctx.request.labels["vs.require-review-coverage"], undefined);
+        return h.before({ ...ctx, reviewCaller: async () => caller });
+      }, req);
+    },
+  };
+  const ctx = createContext({
+    ...verifiedIdentity({ ...scope, agentId: caller.id, role: caller.role }, { backend, teams }),
+    env: { VIBESQUAD_HOME: env.vsHome }, teams, cwd: repo, readCaps: async () => ({}),
+    loadProfiles: async () => DEFAULT_PACK_PROFILES, withBackend: async (_, fn) => fn(backend), writeLog: async () => {},
+  });
+  const spawn = () => callTool(ctx, "spawn_worker", {
+    title: "Apply", profile: "Implement", provider: "claude", prompt: "Implement Apply",
+    stakes: "tierA-security", stakesReason: "Apply authorization", labels: { "vs.allow-main-checkout": "1" },
+  });
+  try {
+    await assert.rejects(spawn(), { code: "NO_ELIGIBLE_REVIEWER" });
+    assert.equal(attempts, 1);
+    h.stop.grantReviewWaiver({ kind: "owner" }, { ...scope, branch: EV_UNIT, reason: "capped" });
+    assert.equal((await spawn()).id, "rn-apply-review");
+    assert.equal(attempts, 2);
+    unavailable = true;
+    await assert.rejects(spawn(), { code: "NO_ELIGIBLE_REVIEWER", status: 503 });
   } finally { h.stop?.(); }
 }));

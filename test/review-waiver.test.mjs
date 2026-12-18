@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { commandReviewWaiver, parseArgs } from "../cli/vs.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
-import { crossLineVerdict } from "../server/review-writer.mjs";
+import { crossLineVerdict, eligibleReviewersForWriter } from "../server/review-writer.mjs";
 import { createReviewWaivers, waiverAudited } from "../server/review-waiver.mjs";
 
 const owner = { kind: "owner" };
@@ -173,4 +173,16 @@ test("late release cannot replace a new owner decision after expiry", () => {
   const replacement = book.grant(owner, input);
   settle();
   assert.equal(book.active(input), replacement);
+});
+
+test("idea-2739: waived capacity never substitutes for an unknown lineage or a missing Review route", () => {
+  const opts = { allowSameFamily: true, stakes: "tierA-security", caps: {}, usageList: [],
+    roles: { review: { providers: ["claude"] } } };
+  const check = (family, extra = {}) => eligibleReviewersForWriter(family, { ...opts, ...extra });
+  assert.equal(check("unknown").reason, "writer-family-unknown");
+  assert.equal(check("claude", { allowSameFamily: false }).reason, "no-independent-reviewer");
+  assert.equal(check("claude", { roles: { review: { providers: [] } } }).reason, "no-independent-reviewer");
+  assert.equal(check("claude").waived, true);
+  assert.equal(check("codex").waived, undefined);
+  assert.equal(check("codex").eligible[0].family, "claude");
 });

@@ -1813,13 +1813,16 @@ export function sweepAllRepos(opts = {}) {
   }
 }
 
-/** idea-2040: { remove, bytes, kept: { reason: n } } of a scratch sweep's results (would-remove / removed / trashed count). */
+/** Summarize merged scratch removal, report-only TTL eligibility, and kept reasons. */
 export function scratchSummary(scratch) {
-  const s = { remove: 0, bytes: 0, kept: {}, remotePending: (scratch?.remote ?? []).length };
+  const s = { remove: 0, bytes: 0, ttlEligible: 0, ttlBytes: 0, kept: {}, remotePending: (scratch?.remote ?? []).length };
   for (const x of scratch?.results ?? []) {
     if (x.action === "would-remove" || x.action === "removed" || x.action === "trashed") {
       s.remove++;
       s.bytes += x.bytes ?? 0;
+    } else if (x.action === "ttl-eligible") {
+      s.ttlEligible++;
+      s.ttlBytes += x.bytes ?? 0;
     } else if (x.action === "kept") s.kept[x.reason] = (s.kept[x.reason] ?? 0) + 1;
   }
   return s;

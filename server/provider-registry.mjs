@@ -1,4 +1,5 @@
 import { listPriceFor } from "../runner/adapters/list-prices.mjs";
+import { STAKES_VALUES } from "./risk-classifier.mjs";
 
 // Provider/family registry (B1, docs/PLAN_MODEL_AGNOSTIC_1211.md, PLAN_ANY_PROVIDER ruling "the provider list is data"):
 // the ONE table of providers (id -> CLI, adapter, label, model rows, modes), model families (review family = model
@@ -6,7 +7,7 @@ import { listPriceFor } from "../runner/adapters/list-prices.mjs";
 // role/tier provider chains. Everything else reads it: providers-catalog.mjs (probe commands, labels, listed models,
 // modes; it re-exports this module), review-writer.mjs (REVIEW_FAMILIES, reviewFamilyOf, routeFamiliesOf),
 // provider-failover.mjs (ROLE/TIER chains, normalizeProviderFamily, cap kin), role-route.mjs, profiles.mjs, agent-duties.ts.
-// Import only the pure price table so provider-failover.mjs and review-writer.mjs can read this module without an import
+// Import only pure modules so provider-failover.mjs and review-writer.mjs can read this module without an import
 // cycle through providers-catalog.mjs (which imports profiles.mjs -> provider-failover.mjs).
 // Pool / family ids and the Go prefix (non-model constants). They live here, not in model-ids.mjs, because model-ids.mjs now
 // READS the model rows below (R1, docs/PLAN_MODEL_REGISTRY_1212.md): there is no cycle, and
@@ -64,7 +65,8 @@ function deepFreeze(o) {
  *   goMonthlyCap  standard monthly dollar allowance for a paid subscription row.
  *   peakBands  UTC weekday numbers (Sunday = 0), half-open hour ranges and rate multipliers.
  *   roleScores  optional role -> { score (0..100), basis, n (priced runs), asOf }.
- *   implementNormalMid  optional measured Implement evidence, paired with webScoreSource for the priors.
+ *   measuredScores  optional role|stakes|tier -> measured evidence, paired with webScoreSource for the priors.
+ *   implementNormalMid  one-release read alias for measuredScores["implement|normal|mid"].
  *   scoreSource  tracked research table row (repo-relative Markdown path + #L<number>).
  *   lateFor    fallback order for roles without a score.
  *   spillLast  use this model only after other qualified models when spilling.
@@ -110,14 +112,15 @@ const CODEX_ADDED_ROLES = [...CODEX_COORDINATORS, "planner", "work-order", "ux-r
 // MODEL_RESEARCH_1216. Keep web evidence as the context-free score, including
 // for static chains. Direct and hosted variants have distinct evidence rows.
 const research = line => "docs/lanes/usage/MODEL_RESEARCH_1216.md#L" + line;
-function prior(line, asOf, scores, calibration) {
+const measured1216 = (score, n) => ({ score, basis: "measured", n, asOf: "2026-12-16" });
+function prior(line, asOf, scores, anchor, measuredScores) {
   const roleScores = Object.fromEntries(Object.entries(scores)
     .map(([role, score]) => [role, { score, basis: "web", n: 0, asOf }]));
-  if (!calibration) return { scoreSource: research(line), roleScores };
-  const { anchor, score, n } = calibration;
+  if (!measuredScores) return { scoreSource: research(line), roleScores };
+  const implementNormalMid = measuredScores["implement|normal|mid"];
   return {
-    scoreSource: research(anchor), webScoreSource: research(line), roleScores,
-    implementNormalMid: { score, basis: "measured", n, asOf: "2026-12-16" },
+    scoreSource: research(anchor), webScoreSource: research(line), roleScores, measuredScores,
+    ...(implementNormalMid && { implementNormalMid }),
   };
 }
 const opusScores = {
@@ -147,6 +150,9 @@ export function getAllowedGuestTools(entry, model) {
   if (spec.models !== undefined && !(Array.isArray(spec.models) && spec.models.includes(model))) return null;
   return [...(entry.oneShotToolsOff.toolsAllowed ?? [])];
 }
+
+/** Reasoning effort pinned on Conference/council guest seats (idea-2751). */
+export const GUEST_EFFORT = "high";
 
 export const GUEST_PARSERS = Object.freeze({
   result: "claude-json", events: "codex-jsonl", chat: "ollama-chat", stream: "agy-stream-json",
@@ -328,7 +334,7 @@ const providerEntries = {
     oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "docs/PLAN_CONFERENCE_ASK2_1213.md#b0" },
     oneShotGuest: {
       kind: "cli", parserKind: GUEST_PARSERS.result,
-      args: ["-p", "--model", "{model}", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json"],
+      args: ["-p", "--model", "{model}", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json", "--effort", GUEST_EFFORT],
       authCopyFiles: [[".claude", ".credentials.json"]], envKeys: ["ANTHROPIC_API_KEY"],
     },
     oneShotAuth: { envKey: "ANTHROPIC_API_KEY", loginFiles: [".claude/.credentials.json", ".claude.json"] },
@@ -373,7 +379,7 @@ const providerEntries = {
         ...prior(82, "2026-09-22", opusScores),
         bestRoles: roles(["*", "top", "high"], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "stakes-ladder top rung (claude adapter bills its own cost)" },
       { id: "claude-sonnet-5-5", key: "CLAUDE_SONNET_MODEL", label: "Sonnet 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
-        ...prior(83, "2026-09-28", sonnetScores, { anchor: 22, score: 82, n: 277 }),
+        ...prior(83, "2026-09-28", sonnetScores, 22, { "implement|normal|mid": measured1216(82, 277) }),
         bestRoles: roles(["*", "mid", "medium"]), source: "stakes-ladder mid rung" },
       { id: "claude-haiku-5-5", key: "CLAUDE_HAIKU_MODEL", label: "Haiku 5.5", family: "claude", pool: "claude", priceRef: "plan", status: "active", retireDate: null,
         ...prior(84, "2026-10-07", {
@@ -399,7 +405,7 @@ const providerEntries = {
       kind: "cli", cli: "codex", parserKind: GUEST_PARSERS.events,
       args: ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-m", "{model}",
         "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent", "--disable", "apps",
-        "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state", "-c", "mcp_servers={}", "-"],
+        "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state", "-c", "mcp_servers={}", "-c", `model_reasoning_effort="${GUEST_EFFORT}"`, "-"],
       authCopyFiles: [[".codex", "auth.json"]],
     },
     quotaMatchers: ["chatgpt-plan-limit"],
@@ -467,7 +473,7 @@ const providerEntries = {
     oneShotToolsOff: { probedAt: "2026-12-14", transcriptRef: "conf-agy-g1/g1-transcripts.md", toolsAllowed: ["search_web"] },
     oneShotGuest: {
       kind: "cli", parserKind: GUEST_PARSERS.stream, models: ["gemini-4-neon", "gemini-4-carbon"],
-      args: ["--sandbox", "--disable-slash-commands", "--output-format", "stream-json", "--model", "{model}",
+      args: ["--sandbox", "--disable-slash-commands", "--output-format", "stream-json", "--model", "{model}", "--effort", GUEST_EFFORT,
         "--settings", JSON.stringify({ permissions: { deny: [
           "read_file(*)", "read_file(/)", "write_file(*)", "write_file(/)", "edit_file(*)", "command(*)",
           "read_url(*)", "execute_url(*)", "mcp(*)", "search_web", "search_web(*)",
@@ -543,10 +549,10 @@ const providerEntries = {
         ...prior(88, "2026-11-18", {
           lead: 79, brainstorm: 79, planner: 79, implement: 86, "work-order": 79,
           review: 73, "ux-review": 73, "pre-check": 69, "art-director": 67, "art-painter": 59,
-        }, { anchor: 21, score: 87, n: 64 }),
+        }, 21, { "implement|normal|mid": measured1216(87, 64) }),
         bestRoles: roles(["*", "top", "high"], ["*", "mid", null], ["*", "tierA-security", "high"], ["*", "tierA-invariant", "high"]), source: "N1 2026-11-21 top/mid Gemini" },
       { id: "gemini-4-carbon", key: "GEMINI_CARBON_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-carbon", status: "active", retireDate: null,
-        ...prior(89, "2026-11-10", { implement: 68 }, { anchor: 23, score: 69, n: 40 }),
+        ...prior(89, "2026-11-10", { implement: 68 }, 23, { "implement|normal|mid": measured1216(69, 40) }),
         bestRoles: roles(["implement", "normal", null]), source: "X2 exp6 carbon arm; not a ladder rung (stakes=normal Implement pick only)" },
       { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null,
         ...prior(90, "2026-11-12", {
@@ -793,13 +799,16 @@ export function spillCost(row, now = Date.now(), lookup = listPriceFor) {
   return list / (row?.goMonthlyCap ?? 1) * (band?.multiplier ?? 1);
 }
 
-// The logged tier and the requested tier must agree. A fallback onto a mid
-// rung, a static chain or an unscoped diagnostic cannot borrow this cohort.
+function validScoreCell(role, stakes, tier) {
+  return ROLE_KEYS.includes(role) && STAKES_VALUES.includes(stakes) && TIERS.includes(tier);
+}
+
+// Cross-tier fallbacks, static chains and unscoped diagnostics use the prior.
 export function effectiveRoleScore(row, role, { stakes, tier, requestedTier = tier } = {}) {
   const base = row?.roleScores?.[role];
   if (!base) return undefined;
-  const measured = role === "implement" && stakes === "normal" && tier === "mid"
-    && requestedTier === tier && row.implementNormalMid;
+  const measured = row.measuredScores && requestedTier === tier && validScoreCell(role, stakes, tier)
+    && row.measuredScores[`${role}|${stakes}|${tier}`];
   return measured ? { ...measured, scoreSource: row.scoreSource }
     : { ...base, scoreSource: row.webScoreSource ?? row.scoreSource };
 }
@@ -1869,7 +1878,8 @@ function validScore(entry) {
 }
 
 function validateScores(row, bad, files, now, warn) {
-  const scoped = Object.hasOwn(row, "implementNormalMid") || Object.hasOwn(row, "webScoreSource");
+  const scoped = Object.hasOwn(row, "measuredScores") || Object.hasOwn(row, "webScoreSource")
+    || Object.hasOwn(row, "implementNormalMid");
   if (!scoped && !Object.hasOwn(row, "roleScores") && !Object.hasOwn(row, "scoreSource")) return;
   const scores = row.roleScores;
   if (!scoreAnchorMatches(row, files)) bad.push(row.id + ": scoreSource must point to its research table row");
@@ -1878,14 +1888,26 @@ function validateScores(row, bad, files, now, warn) {
     return;
   }
   if (scoped) {
-    const entry = row.implementNormalMid;
     if (!row.webScoreSource || row.webScoreSource === row.scoreSource || !scoreAnchorMatches(row, files, row.webScoreSource)) {
       bad.push(row.id + ": webScoreSource must point to its distinct web evidence row");
     }
-    if (scores.implement?.basis !== "web" || !validScore(entry) || entry.basis !== "measured") {
-      bad.push(row.id + ": implementNormalMid requires a web Implement prior and valid measured evidence with n>=20");
-    } else if (Math.floor((now - Date.parse(entry.asOf)) / 86400000) > 30) {
-      warn(row.id + " implementNormalMid: stale research asOf " + entry.asOf);
+    const map = row.measuredScores;
+    const cells = map && typeof map === "object" && !Array.isArray(map) ? Object.entries(map) : [];
+    if (!cells.length) bad.push(row.id + ": measuredScores must be a non-empty cell map");
+    for (const [key, entry] of cells) {
+      const at = row.id + " measuredScores." + key;
+      const parts = key.split("|");
+      const [role, stakes, tier] = parts;
+      if (parts.length !== 3 || !validScoreCell(role, stakes, tier)) {
+        bad.push(at + ": expected role|stakes|tier");
+      } else if (scores[role]?.basis !== "web") {
+        bad.push(at + ": requires a web prior for this role");
+      }
+      if (!validScore(entry) || entry.basis !== "measured") {
+        bad.push(at + ": expected measured score 0..100 with n>=20 and a valid asOf date");
+      } else if (Math.floor((now - Date.parse(entry.asOf)) / 86400000) > 30) {
+        warn(at + ": stale research asOf " + entry.asOf);
+      }
     }
   }
   for (const [role, entry] of Object.entries(scores)) {

@@ -626,7 +626,12 @@ async function spawnWorkerOnce(ctx, args = {}, lease = { key: "" }) {
       // A local preview cannot authorize or audit a Review. Forward even a
       // tier/disabled refusal so the server checks authorization first, then
       // independently re-runs admission with the actual writer and caps.
-      if (!error?.spawnRefused || !stk.override || !isReviewRole(pickedProfile)) throw error;
+      // A verified agent also needs the live hook to check owner-granted
+      // coverage. Never forward an unknown lineage as a capacity shortage.
+      const deferCoverage = callerAgentId(ctx) && error?.code === "NO_ELIGIBLE_REVIEWER" &&
+        error.reason === "no-independent-reviewer" && isWriterRole(pickedProfile);
+      if (!error?.spawnRefused || !(deferCoverage || (stk.override && isReviewRole(pickedProfile)))) throw error;
+      if (deferCoverage) labels["vs.require-review-coverage"] = "1";
       hit = { profile: { name: pickedProfile, roleKey: lookupRole(pickedProfile)?.key }, spawn: {} };
     }
     if (!hit && ab?.swapped) { // fail open: the swapped-to profile is not installed, keep the requested one

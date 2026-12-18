@@ -250,6 +250,17 @@ describe("H2 restart-host: round-trip through restart-request.mjs", () => {
     assert.equal(u.json.request.urgentReason, "server wedged");
   });
 
+  test("POST mode=urgent promotes a request in cooldown", async () => {
+    resetRequests();
+    writeFileSync(reqFile(), JSON.stringify({ lastSuccessfulFinishedAt: new Date(Date.now() - 1000).toISOString() }));
+    const queued = rr.createRestartRequest(undefined, { tip: "abc1234", requestedBy: "owner" });
+    assert.equal(queued.state, "queued");
+    const response = await owner("POST", { mode: "urgent" });
+    assert.equal(response.status, 200, response.body);
+    assert.equal(response.json.request.id, queued.id);
+    assert.equal(response.json.request.state, "requested");
+  });
+
   test("DELETE cannot call back a request that is already firing (409)", async () => {
     resetRequests();
     const p = await owner("POST", {});
