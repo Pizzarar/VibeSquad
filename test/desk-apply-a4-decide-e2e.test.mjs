@@ -2,6 +2,7 @@
 // Non-hub lane (efi / main-game), 8s Undo, stale revision refused with a diff, project tab filter, 3 viewports.
 // Note: at <=600px the app swaps in the Phone cockpit (src/PhoneCockpit.tsx), which has no Decide desk, so the narrowest Decide width is 601px.
 // A Playwright/browser SKIP is not a pass: when the browser is unavailable this test FAILS unless VS_ALLOW_E2E_SKIP=1.
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
