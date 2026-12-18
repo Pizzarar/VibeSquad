@@ -280,7 +280,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   const laneRows = phoneLaneRows(view);
   const sbMissing = useStorybookMissing(view?.team.id ?? null);
   const activeMember =
-    shown === "overlord" ? zones.overlord.member : shown === "riffbot" ? zones.riffbot.member : shown === "bugs" ? bugs.member : buddy;
+    shown === "overlord" ? zones.overlord.member : shown === "riffbot" ? zones.riffbot.member : shown === "bugs" ? bugs.member : shown === "buddy" ? buddy : undefined;
   const activeProv = activeMember ? providerSpec(activeMember.agent.provider) : null;
   const phoneWhy = activeMember ? drawerSpawnWhy((activeMember.agent.labels ?? {}) as Record<string, string>, activeMember.agent.model, false) : "";
   const activeRole = activeMember?.kind;

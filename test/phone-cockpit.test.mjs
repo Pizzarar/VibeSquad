@@ -418,3 +418,9 @@ test("idea-913 RestartHost stamps local requests via the latest-key ref", () => 
   assert.match(src, /setLocal\(\{ req: r, hostKey: hostKeyRef\.current \}\)/);
   assert.doesNotMatch(src, /setLocal\(\{ req: r, hostKey \}\)/);
 });
+
+test("idea-2800 activeMember resolves the Buddy only on the Buddy surface (no provider controls on Decide)", () => {
+  const s = readFileSync(new URL("../src/PhoneCockpit.tsx", import.meta.url), "utf8");
+  assert.match(s, /shown === "bugs" \? bugs\.member : shown === "buddy" \? buddy : undefined;/);
+  assert.doesNotMatch(s, /shown === "bugs" \? bugs\.member : buddy;/);
+});
