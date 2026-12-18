@@ -745,7 +745,7 @@ test("waiver card explains the bound grant and requires confirmation after a sta
 
   assert.equal(button("Approve"), undefined);
   await button("Review waiver").props.onClick();
-  for (const text of [target.team, target.lane, target.branch, target.reason, preview.reviewerGate, "1 use · expires 7 days after approval"]) {
+  for (const text of [target.team, target.lane, target.branch, target.reason, "Skip cross-family review for Tier A", "1 use · expires 7 days after approval"]) {
     assert.ok(waiverDetails().includes(text), text);
   }
   button("Approve").props.onClick();
@@ -755,7 +755,7 @@ test("waiver card explains the bound grant and requires confirmation after a sta
   button("Approve").props.onClick();
   await button("Confirm waiver").props.onClick();
   assert.deepEqual(approvals, [{ cardId: item.id, verb: "review-waiver", previewHash: "vacant" }]);
-  assert.match(waiverDetails(), /Reserved.*0 \/ 1 uses left.*8:00 AM ET/);
+  assert.match(waiverDetails(), /in use.*0 \/ 1 uses left.*8:00 AM ET/);
   assert.match(JSON.stringify(render()), /The waiver preview changed/);
   assert.equal(button("Approve"), undefined);
   assert.equal(button("Confirm waiver"), undefined);
@@ -838,6 +838,7 @@ test("owner reviews the exact waiver before POST and can edit scope without leak
   let receipt;
   t.mock.method(globalThis, "fetch", async (url, options) => {
     requests.push([url, options.method, JSON.parse(options.body)]);
+    if (requests.length === 1) return { ok: false, status: 409, json: async () => ({ error: "Already granted" }) };
     return { ok: true, json: async () => ({ id: "grant", expires: 12345 }) };
   });
   const views = [{ team: { id: "alpha", name: "Alpha", lanes: [{ id: "desk" }] } }];
@@ -856,20 +857,20 @@ test("owner reviews the exact waiver before POST and can edit scope without leak
   change("Team", "alpha");
   change("Lane", "desk");
   change("Branch name", "feature/a");
-  assert.equal(field("Expiry").value, 168);
+  assert.equal(field("Expiry").value, 24);
   assert.equal(field("Use cap").value, 1);
   assert.equal(field("Use cap").children.length, 10);
   change("Reason (required)", "  ");
   assert.equal(button("Review waiver").disabled, true);
   change("Reason (required)", "  Families capped  ");
   button("Review waiver").onClick();
-  assert.match(preview(), /Branch · feature\/a.*1 use · expires 7 days/);
+  assert.match(preview(), /Branch · feature\/a.*1 use · expires 1 day/);
   button("Edit").onClick();
   change("Scope", "lane");
   assert.equal(field("Use cap").value, 3);
   change("Expiry", "1");
   button("Review waiver").onClick();
-  assert.match(preview(), /Lane · all branches.*3 uses · expires 1 hour/);
+  assert.match(preview(), /Lane · only branches whose writers are all in this team and lane.*3 uses · expires 1 hour/);
   grants.push({ team: "alpha", lane: "desk", scope: "lane" });
   assert.equal(button("Confirm waiver").disabled, true);
   button("Edit").onClick();
@@ -878,14 +879,21 @@ test("owner reviews the exact waiver before POST and can edit scope without leak
   change("Promise reference", "proposal:oak");
   assert.equal(field("Use cap").value, 3);
   change("Use cap", "10");
+  change("Scope", "branch");
+  assert.equal(field("Use cap").value, 10);
+  change("Scope", "promise");
+  assert.equal(field("Use cap").value, 10);
   button("Review waiver").onClick();
-  assert.match(preview(), /Promise · proposal:oak \(all matching branches\).*10 uses · expires 1 hour/);
+  assert.match(preview(), /Promise · proposal:oak · desk branches only · all writers must be in this team and lane with this promise reference.*10 uses · expires 1 hour/);
   assert.deepEqual(requests, []);
   await button("Confirm waiver").onClick();
   assert.deepEqual(requests, [["/__vibesquad/runner/review-waiver", "POST", {
     team: "alpha", lane: "desk", reason: "Families capped", scope: "promise",
     promiseRef: "proposal:oak", maxUses: 10, expiresInMs: 3600000,
   }]]);
+  assert.equal(receipt, undefined);
+  assert.match(JSON.stringify(render()), /Already granted/);
+  await button("Confirm waiver").onClick();
   assert.equal(receipt.id, "grant");
 });
 
@@ -893,5 +901,6 @@ test("listed promises keep their branches and remaining uses with Eastern expiry
   const grant = { scope: "promise", promiseRef: "proposal:oak", branches: ["a", "b"], usesLeft: 2, maxUses: 3,
     status: "pending", expires: Date.parse("2026-12-25T13:00:00Z") };
   assert.equal(waiverScope(grant), "Promise · proposal:oak (a, b)");
-  assert.match(grantStatus(grant), /Pending · 2 \/ 3 uses left · Expires .*8:00 AM ET/);
+  assert.match(grantStatus(grant, grant.expires - 6 * 86400000), /partly used · 2 \/ 3 uses left · Expires .*8:00 AM ET · in 6d/);
+  assert.match(grantStatus({ ...grant, usesLeft: 3 }), /^unused/);
 });

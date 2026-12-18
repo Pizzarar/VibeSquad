@@ -3168,6 +3168,7 @@ html[data-vibe="boring"] .boring-owner-action .boring-waiver-approve:hover:not(:
   font-weight: 700;
 }
 
+html[data-vibe="boring"] .boring-waiver-new { align-self: flex-start; justify-self: start; }
 html[data-vibe="boring"] .boring-waiver-panel summary { font-weight: 650; }
 
 html[data-vibe="boring"] .boring-waiver-grants {
