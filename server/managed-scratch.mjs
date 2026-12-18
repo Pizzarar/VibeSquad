@@ -33,6 +33,7 @@ import {
   removeTreeNoFollow,
   resolveManagedScratchRoot,
   resolveManagedWorktreeRoot,
+  sweepBases,
   worktreeDirt,
 } from "./team-worktrees.mjs";
 import { vibesquadHome } from "./teams-file.mjs";
@@ -685,7 +686,7 @@ export function scratchMergedState(rec, { git = defaultGit, cache = new Map() } 
   if (PROTECTED.has(rec.branch.toLowerCase()) || rec.branch === ctx.def.name) return { merged: null, reason: "default-branch" };
   const tip = branchTip(rec.repoRoot, rec.branch, git);
   if (!tip) return { merged: null, reason: "branch-missing" };
-  const m = mergedStatus(rec.repoRoot, tip, ctx.def.refs, { git, treeCache: ctx.treeCache });
+  const m = mergedStatus(rec.repoRoot, tip, sweepBases(ctx.def), { git, treeCache: ctx.treeCache });
   return { merged: m.merged, how: m.how, tip, reason: m.merged ? null : "unmerged", ctx };
 }
 

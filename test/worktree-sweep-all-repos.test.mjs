@@ -178,7 +178,7 @@ test("idea-978: squash merge after master moved on (tree differs) is merged by s
     assert.equal(res["unit-sq"].action, "would-remove");
     assert.equal(res["unit-part"].merged, false);
     assert.equal(res["unit-part"].reason, "unmerged");
-    assert.equal(res["unit-dirty"].merged, true);
+    assert.equal(res["unit-dirty"].merged, false);
     assert.equal(res["unit-dirty"].reason, "dirty");
   }));
 
@@ -976,4 +976,79 @@ test("R2 L tips: a skipped tick does not advance tips, so the merge is swept on 
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("idea-2792: every integration merge must land, including its resolution, against fresh origin", () =>
+  withTmp((root) => {
+    const origin = join(root, "origin");
+    const repo = join(root, "repo");
+    const sanct = join(root, "sanct");
+    initRepo(origin);
+    git(["clone", "-q", origin, repo], root);
+    git(["config", "user.email", "t@example.invalid"], repo);
+    git(["config", "user.name", "t"], repo);
+    const wt = addWorktree(repo, sanct, "repo", "integration");
+    const branch = addWorktree(repo, sanct, "repo", "topic");
+    commitFile(branch, "f", "hello\n");
+    git(["merge", "--no-ff", "-m", "trial", "topic"], wt);
+    commitFile(origin, "unrelated", "moved\n");
+    git(["fetch", "-q", repo, "topic"], origin);
+    git(["merge", "--no-ff", "-m", "landed", "FETCH_HEAD"], origin);
+    git(["fetch", "-q", "origin"], repo);
+    const ref = "refs/remotes/origin/master";
+    const sweep = (liveCwds = []) => byBranch(sweepMergedWorktrees(repo, {
+      ...OPTS, sanctuaryRoot: sanct, liveCwds, targetRefs: [ref],
+    })).integration;
+    assert.equal(git(["cherry", ref, "integration"], repo), "");
+    assert.equal(sweep().mergedBy, "merge-patch");
+    assert.equal(sweep().action, "would-remove");
+    assert.equal(sweep([wt]).reason, "live-cwd");
+    assert.equal(sweep(liveAgentCwds([{ cwd: wt, archivedAt: Date.now() - 60_000,
+      labels: { role: "worker", "vs.auto-archived": "1" } }])).reason, "live-cwd");
+    const failing = (args, cwd) => {
+      if (args[0] === "diff") throw new Error("git failed");
+      return git(args, cwd);
+    };
+    assert.equal(mergedStatus(repo, "integration", [ref], { git: failing }).merged, false);
+    const fetch = join(repo, ".git", "FETCH_HEAD");
+    utimesSync(fetch, 1, 1);
+    assert.equal(sweep().reason, "unmerged");
+    utimesSync(fetch, new Date(), new Date());
+    writeFile(wt, "f", "dirty\n");
+    assert.equal(sweep().merged, false);
+    assert.equal(sweep().reason, "dirty");
+    writeFile(wt, "f", "hello\n");
+    writeFile(wt, ".vs-keep", "");
+    assert.equal(sweep().reason, "pinned");
+    rmSync(join(wt, ".vs-keep"));
+    writeFile(wt, "resolution", "local only\n");
+    git(["add", "resolution"], wt);
+    git(["commit", "--amend", "--no-edit"], wt);
+    assert.equal(sweep().reason, "unmerged");
+    commitFile(wt, "extra", "unique\n");
+    assert.equal(sweep().reason, "unmerged");
+  }));
+
+test("idea-2792: rebased commits match, an additional unique commit keeps the unit", () =>
+  withTmp((root) => {
+    const repo = join(root, "repo");
+    initRepo(repo);
+    const unit = addWorktree(repo, join(root, "sanct"), "repo", "unit");
+    commitFile(unit, "one", "one\n");
+    commitFile(unit, "two", "two\n");
+    commitFile(repo, "moved", "moved\n");
+    const rebased = addWorktree(repo, join(root, "sanct"), "repo", "land", "unit");
+    git(["rebase", "master"], rebased);
+    git(["merge", "--ff-only", "land"], repo);
+    const check = () => mergedStatus(repo, "unit", ["refs/heads/master"]);
+    assert.equal(check().how, "cherry");
+    commitFile(unit, "unique", "unique\n");
+    assert.equal(check().merged, false);
+  }));
+
+test("idea-2792: CLI gates sweep removal before discovery and server schedules reports only", () => {
+  const cli = readFileSync(new URL("../cli/vs.mjs", import.meta.url), "utf8");
+  assert.match(cli, /if \(sub === "sweep"\) \{\s+if \(apply\) assertOwnerShell\("vs worktree sweep --apply"\)/);
+  const serve = readFileSync(new URL("../server/serve.mjs", import.meta.url), "utf8");
+  assert.match(serve, /startWorktreeAutoSweep\(\{ runner: sharedRunnerBackend\(\), apply: false \}\)/);
 });

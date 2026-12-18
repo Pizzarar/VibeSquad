@@ -4096,6 +4096,7 @@ function commandWorktree(flags) {
   }
 
   if (sub === "sweep") {
+    if (apply) assertOwnerShell("vs worktree sweep --apply");
     // W1 (PLAN_DISK_LIFECYCLE_1121): every repo with worktrees in the sanctuary, each against its own default branch
     // (--here: only the cwd's repo). Merged = ancestor | git cherry | tree match; untracked build output is not dirt.
     // Branch refs are never deleted. --apply needs the agent roster for the live-cwd guard: unreadable roster, nothing removed.
