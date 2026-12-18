@@ -225,7 +225,7 @@ function recentPlanHandoff(laneLogPath, entry) {
 // only a `done` entry keeps it, and no endpoint passes a request body's value here.
 // G2: `closes` (decision ids) is likewise only what /vs-log's resolveLogClose (server/decisions.mjs) allowed for the verified
 // caller; only a `decision` entry keeps it.
-export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, closes }, { homeDir } = {}) {
+export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric", text, refs = [], plan = "", pass = false, verdict = null, summary, decides, do: leanDo, alt, kind, action, closes, actionAudit }, { homeDir } = {}) {
   const baseHome = homeDir || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
   const safeTeam = safeSegment(teamId || "vibesquad");
   const safeLane = safeSegment(laneId || safeTeam || "vibesquad");
@@ -233,7 +233,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
   if (!rawText) throw new Error("log text cannot be empty");
   const logType = String(type || "metric");
   const pf = planLogFields(logType, rawText, plan, pass === true);
-  const ny = validateNeedsYouFields(logType, rawText, { summary, decides, do: leanDo, alt, kind });
+  const ny = validateNeedsYouFields(logType, rawText, { summary, decides, do: leanDo, alt, kind, action });
 
   const entry = {
     ts: new Date().toISOString(),
@@ -245,6 +245,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
     ...(pf.plan ? { plan: pf.plan } : {}),
     ...(pf.plan && pf.pass ? { pass: true } : {}),
     ...(ny ?? {}),
+    ...(actionAudit ? { actionAudit } : {}), // Internal owner-action runner only.
     ...(logType === "done" && verdict?.reviewer && verdict?.line
       ? { verdict: { reviewer: String(verdict.reviewer), profile: verdict.profile ? String(verdict.profile) : null, line: String(verdict.line) } }
       : {}),

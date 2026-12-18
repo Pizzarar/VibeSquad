@@ -364,6 +364,8 @@ export function parseArgs(argv) {
     "lean",
     "alt",
     "kind",
+    "verb",
+    "args",
     "closes",
     "stepTimeout",
   ]);
@@ -651,6 +653,7 @@ Usage:
   vs log --since-me [--limit <N>] [--peek]
   vs log handoff|done "<text>" --plan docs/PLAN_<x>.md [--pass]  (plan lifecycle for @usage: stored as plan=<path> on the entry; --pass only on done, when the whole plan passed; text naming a PLAN path auto-fills it)
   vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; free-text without flags still works; prints the Decision Desk id)
+  vs log needs-you "<ask>" --kind action --verb <verb> [--args '<json-object>']  (typed owner action)
   vs log decision "<why>" --closes <decision-id|last>   close a Decision Desk card that is no longer needed (last = your own newest open needs-you); the server honours it only from the card's asker or its lane's live lead or Buddy
   vs handoff [--out <path>] [--judgment-file <path> | --judgment -]  (writes the packet only — does NOT start a successor; run \`vs lead handoff\` to transfer the lane; Judgment max 40 lines; never hand-edit the packet)
   vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
@@ -820,10 +823,24 @@ async function commandLog(flags) {
   if (flags.plan !== undefined && !plan) throw new Error("--plan needs a docs/PLAN_*.md path");
   if (plan && type !== "handoff" && type !== "done") throw new Error("--plan applies to handoff and done entries only");
   if (flags.pass && type !== "done") throw new Error("--pass applies to done entries only");
-  const hasNeedsYouFlags = flags.decides !== undefined || flags.lean !== undefined || flags.alt.length > 0 || flags.kind !== undefined;
-  if (hasNeedsYouFlags && !isNeedsYouType(type)) throw new Error("--decides, --lean, --alt, and --kind apply to needs-you entries only");
+  const hasActionFlags = flags.verb !== undefined || flags.args !== undefined;
+  const hasNeedsYouFlags = flags.decides !== undefined || flags.lean !== undefined || flags.alt.length > 0 || flags.kind !== undefined || hasActionFlags;
+  if (hasNeedsYouFlags && !isNeedsYouType(type)) throw new Error("--decides, --lean, --alt, --kind, --verb and --args apply to needs-you entries only");
+  let action;
+  if (hasActionFlags) {
+    if (typeof flags.verb !== "string") throw new Error("--verb requires an owner action verb");
+    let args = {};
+    if (flags.args !== undefined) {
+      try {
+        args = JSON.parse(flags.args);
+      } catch {
+        throw new Error("--args requires a JSON object");
+      }
+    }
+    action = { verb: flags.verb, args };
+  }
   const needsYou = hasNeedsYouFlags
-    ? validateNeedsYouFields(type, text, { decides: flags.decides, do: flags.lean, alt: flags.alt.length ? flags.alt : undefined, kind: flags.kind })
+    ? validateNeedsYouFields(type, text, { decides: flags.decides, do: flags.lean, alt: flags.alt.length ? flags.alt : undefined, kind: flags.kind, action })
     : null;
   for (const w of needsYouWarnings(type, text, needsYou)) {
     process.stderr.write(`warning: ${w} (logged anyway)\n`);

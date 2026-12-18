@@ -34,6 +34,7 @@ import { updateJsonFile } from "./file-lock.mjs";
 import { linesFromEnd } from "./log-tail.mjs";
 import { isLiveAgent, isRetiredAgent, loadTeamsRegistry, normalizeRoleLabel, resolveAgentIdentity, whoCandidate } from "./identity.mjs";
 import { findLeanAltIndex, isNeedsYouType } from "./needs-you-fields.mjs";
+import { validateOwnerAction } from "./owner-actions.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL, LEGACY_USER_TYPE, loadUserSettings } from "./user-settings.mjs";
 import { createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
 import { createDecisionAssistant, mayGroup } from "./decision-assistant.mjs";
@@ -100,7 +101,9 @@ const decisionRefsOf = (e) => (Array.isArray(e?.refs) ? e.refs.map(String).filte
 
 /** Stable id of a `needs-you` log entry in Squad `squad`. */
 export function logItemId(squad, entry) {
-  return `ny-${sha(["log", String(squad).toLowerCase(), String(entry?.lane ?? "").toLowerCase(), entry?.ts, entry?.agent, entry?.text])}`;
+  const parts = ["log", String(squad).toLowerCase(), String(entry?.lane ?? "").toLowerCase(), entry?.ts, entry?.agent, entry?.text];
+  if (entry?.kind === "action") parts.push(JSON.stringify(entry.action));
+  return `ny-${sha(parts)}`;
 }
 
 /** Stable id of an agent's current `needs-you` label (a re-raise stamps a new `needs-you-at`, so it is a new item). */
@@ -164,6 +167,14 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       const text = norm(e.text);
       if (!text) continue;
       const structured = typeof e.summary === "string" && norm(e.summary) !== "";
+      let action;
+      if (e.kind === "action") {
+        try {
+          action = validateOwnerAction(e.action);
+        } catch {
+          continue;
+        }
+      }
       const messagePrefix = `message:${e.agent}/`;
       const sourceRef = Array.isArray(e.refs) && e.refs.find(ref =>
         typeof ref === "string" && ref.startsWith(messagePrefix) && Number.isFinite(Date.parse(ref.slice(messagePrefix.length))));
@@ -179,6 +190,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         lean: structured && typeof e.do === "string" ? norm(e.do) : "",
         alts: structured && Array.isArray(e.alt) ? e.alt.map(norm).filter(Boolean) : [],
         kind: structured && typeof e.kind === "string" ? norm(e.kind) : "",
+        ...(action ? { action } : {}),
         structured,
         rawText: text,
         ts: tsOf(e.ts),
@@ -455,7 +467,7 @@ export function namesOptions(text) {
 
 /** Whether a feed item gets context: every unstructured item; a structured one only when its ask names options but it has no alts. */
 export function wantsContext(item) {
-  if (!item || typeof item !== "object") return false;
+  if (!item || typeof item !== "object" || item.action) return false;
   if (!item.structured) return true;
   return !(Array.isArray(item.alts) && item.alts.length) && namesOptions(`${item.ask ?? ""} ${item.rawText ?? ""}`);
 }
@@ -1070,6 +1082,7 @@ export async function answerDecisions(answers, deps) {
     // A grouped source id answered directly (a stale client) is answered on its own, with its own cached fields.
     const item = open.get(ans.id) ?? (raw.has(ans.id) ? applyAssistCached(assistant, [raw.get(ans.id)])[0] : undefined);
     if (!item) { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "unknown or closed decision id" } }); continue; }
+    if (raw.get(ans.id)?.action) { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "use the owner action route" } }); continue; }
     if (ans.choice === "lean" && !item.lean) { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "this item has no lean; use reply" } }); continue; }
     if (ans.choice === "alt" && !(ans.altIndex < item.alts.length)) { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: `no option ${ans.altIndex} on this item (it has ${item.alts.length})` } }); continue; }
     // Source items: routing fields from each original entry; the shown (possibly inferred) fields from the item answered.

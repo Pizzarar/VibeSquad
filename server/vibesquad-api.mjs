@@ -78,7 +78,8 @@ import {
 import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
-import { handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
+import { collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
+import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
@@ -642,6 +643,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/local-image") return true; // file contents
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
   if (path === "/__vibesquad/decisions" || String(path).startsWith("/__vibesquad/decisions/")) return true; // @desk D2: owner-only feed (agent asks + owner answers)
+  if (path.startsWith("/__vibesquad/owner-actions/")) return true;
   if (String(path).startsWith("/__vibesquad/conference/")) return true;
   if (String(path).startsWith("/__vibesquad/council/")) return true; // Conference B1: owner-only seat list + ask history (every council read route)
   if (path === "/__vibesquad/schedules" || path.startsWith("/__vibesquad/schedules/")) return true; // prompts, target configs, run logs
@@ -1677,6 +1679,7 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
         do: body.do,
         alt: body.alt,
         kind: body.kind,
+        action: body.action,
         closes: close?.closed ? [close.id] : undefined,
       });
       // G2: a needs-you answer names its Decision Desk id (so the asker can close it); a close says what it did.
@@ -1688,6 +1691,75 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
   } catch (e) {
     if (sendServerFsError(res, e, "vs-log")) return; // idea-249: an fs fault names the host path; log it, answer generic
     sendJson(res, e?.status === 403 || e?.status === 409 || e?.status === 503 ? e.status : 400, { ok: false, error: String(e?.message ?? e) });
+  }
+}
+
+const ownerActionsInFlight = new Set();
+
+async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
+  // Like proposal authorization, this uses the verified caller from the common auth gate.
+  if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "owner action requires the owner" });
+  if (req.method !== (run ? "POST" : "GET")) return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  if (run && !/^application\/json\b/i.test(String(req.headers["content-type"] ?? ""))) {
+    return sendJson(res, 415, { ok: false, error: "content-type must be application/json" });
+  }
+
+  let claimedId;
+  try {
+    const input = run
+      ? validateOwnerActionApproval(await readBody(req, 4096))
+      : { cardId: new URL(req.url, "http://x").searchParams.get("cardId") };
+    const { cardId } = input;
+    if (typeof cardId !== "string" || !DECISION_ID_RE.test(cardId) || !cardId.startsWith("ny-")) {
+      return sendJson(res, 400, { ok: false, error: "expected a log decision cardId" });
+    }
+    if (run) {
+      if (ownerActionsInFlight.has(cardId)) return sendJson(res, 409, { ok: false, error: "owner action in progress" });
+      ownerActionsInFlight.add(cardId);
+      claimedId = cardId;
+    }
+    const teams = loadTeamsRegistry(rootDir);
+    const agents = await (opts.backend ?? sharedRunnerBackend()).listAgents();
+    const items = await collectOpenDecisions({ teams, agents, homeDir: opts.homeDir, maxItems: Infinity });
+    const card = items.find((item) => item.id === cardId && item.source === "log" && item.action);
+    if (!card) return sendJson(res, 404, { ok: false, error: "unknown or closed owner action card" });
+    if (run && input.verb !== card.action.verb) return sendJson(res, 400, { ok: false, error: "verb does not match the card" });
+
+    const prepared = prepareOwnerAction(card, { fixtureTargets: opts.ownerActionFixtureTargets });
+    const { preview } = prepared;
+    if (!run) return sendJson(res, 200, { ok: true, preview });
+    if (input.previewHash !== preview.previewHash) {
+      return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_STALE", error: "the live preview changed", preview });
+    }
+
+    const { verb, targets, previewHash: hash } = preview;
+    let result;
+    let succeeded = false;
+    try {
+      result = await prepared.run();
+      succeeded = true;
+    } catch (error) {
+      console.warn("[vibesquad] owner action execution failed:", error);
+      result = { error: "owner action execution failed" };
+    }
+    // A successful audit row also closes the card through the Decision Desk's existing decision ref.
+    appendVsLogEntry({
+      teamId: card.squad,
+      laneId: card.lane,
+      agent: String(loadUserSettings(opts.homeDir).userName || "you"),
+      type: succeeded ? "you" : "metric",
+      text: `Owner action ${verb} ${succeeded ? "completed" : "failed"}`,
+      refs: [`${DECISION_REF_PREFIX}${cardId}`],
+      actionAudit: { verb, targets, hash, result },
+    }, { homeDir: opts.homeDir });
+    return sendJson(res, succeeded ? 200 : 500, { ok: succeeded, result });
+  } catch (error) {
+    if (String(error.code ?? "").startsWith("OWNER_ACTION_")) {
+      return sendJson(res, error.status, { ok: false, code: error.code, error: error.message });
+    }
+    return sendCaughtError(req, res, error, "owner action", { rootDir });
+  } finally {
+    if (claimedId) ownerActionsInFlight.delete(claimedId);
   }
 }
 
@@ -3576,6 +3648,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/proposals/apply") return handleProposals(req, res, caller, rootDir, "apply", opts);
     if (path === "/__vibesquad/proposals/authorize") return handleProposals(req, res, caller, rootDir, "authorize");
     if (path === "/__vibesquad/proposals/revoke-authorization") return handleProposals(req, res, caller, rootDir, "revoke-authorization");
+    if (path === "/__vibesquad/owner-actions/preview" || path === "/__vibesquad/owner-actions/run") {
+      return handleOwnerAction(req, res, caller, rootDir, opts, path.endsWith("/run"));
+    }
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
