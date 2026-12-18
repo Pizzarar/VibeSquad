@@ -144,8 +144,8 @@ export function lookupBareName(agentId: string | undefined, cwd: string | undefi
       if (gen !== generation) return;
       retryAt.set(key, Date.now() + RETRY_MS);
       // A quiet timeline has no other trigger: wake the subscribers once the cooldown ends so the lookup is asked again.
-      const t = setTimeout(() => { timers.delete(t); if (gen === generation) notify(); }, RETRY_MS + 1) as unknown as { unref?: () => void };
-      t.unref?.();
+      const t = setTimeout(() => { timers.delete(t); if (gen === generation) notify(); }, RETRY_MS + 1);
+      (t as { unref?: () => void }).unref?.();
       timers.add(t);
     };
     fetcher(`/__vibesquad/fs/resolve?agentId=${encodeURIComponent(agentId)}&name=${encodeURIComponent(name)}`)
