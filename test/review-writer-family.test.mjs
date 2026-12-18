@@ -2138,6 +2138,24 @@ test("earned trust: ten normal Review spawns stamp Usage evidence without bindin
   } finally { h.stop?.(); }
 }));
 
+test("earned trust: Usage leaves an existing normal verdict assignment visible and unchanged", withEnv(async env => {
+  const { repo } = evFixture(env);
+  const base = evGit(repo, ["rev-parse", "HEAD"]);
+  const tip = evCommit(repo, "change.txt", EV_T0 + 40 * EV_MIN);
+  const h = harness(CODEX_CAPPED);
+  try {
+    for (const assignment of [{ "vs.review-base": base, "vs.review-tip": tip }, { "vs.review-base": base }, { "vs.review-tip": tip }]) {
+      const { labels } = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("Review", { stakes: "normal", writer: "claude", ...assignment }),
+      });
+      assert.equal(labels["vs.review-evidence"], undefined);
+      const agent = toAgent({ meta: { labels } });
+      assert.equal(agent.labels["vs.review-base"], assignment["vs.review-base"]);
+      assert.equal(agent.labels["vs.review-tip"], assignment["vs.review-tip"]);
+    }
+  } finally { h.stop?.(); }
+}));
+
 test("W3: Review elevates the whole promise, records paths, and vs verdict rechecks the individual tip and every writer", withEnv(async env => {
   const { repo, agents, geminiSha } = evFixture(env, { geminiCommits: true });
   const paths = ["tokens.ts", "provider-registry.mjs", "release-gate.ts", "profiles.json", "quota.mjs"];

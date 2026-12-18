@@ -4260,9 +4260,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           changed = true;
         }
 
-        // Record the inspected normal range after routing. Keep delta labels
-        // so Usage can exclude partial reviews. No promise or waiver duties.
+        // Direct hook callers (e.g. scheduler dispatch) can already bind a
+        // verdict range. Never overwrite it or mark it as Usage-only, since
+        // toAgent hides the entire stamp. Keep delta labels for Usage.
         const normalEvidence = risk?.stakes === "normal" && risk.tip && reviewWriter &&
+          !("vs.review-base" in reqLabels || "vs.review-tip" in reqLabels) &&
           isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
         if (normalEvidence && risk && reviewWriter) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...reviewStamp(risk, reviewWriter.families), "vs.review-evidence": "usage" };
