@@ -25,7 +25,7 @@ export function usesContextChips(teamId, laneId, teamsConfig) {
  */
 export function buildContextChips({ laneId = "", work = [], openWorkers = [], logEntries = [], maxChars = CHIPS_MAX_CHARS } = {}) {
   const workLines = [...work].sort((a, b) => cmp(String(a?.workId), String(b?.workId))).slice(0, CHIPS_MAX_WORK)
-    .map((w) => `- work ${clip(w.workId, 80)} promise=${clip(w.promiseRef, 80) || "-"} rev=${clip(w.authRevision, 40) || "-"} sha=${clip(w.verificationSha, 40) || "-"} ckpt=${clip(w.checkpointId, 60) || "-"} next=${clip(w.nextAction, 120) || "-"}`);
+    .map((w) => `- work ${clip(w.workId, 80)} promise=${clip(w.promiseRef, 80) || "-"} rev=${clip(w.authRevision, 40) || "-"} sha=${clip(w.verificationSha, 40) || "-"} ckpt=${clip(w.checkpointId, 60) || "-"} next=${clip(w.nextAction, 120) || "-"}${w.lastPlayableRef ? ` playable=${clip(w.lastPlayableRef, 60)}` : ""}${w.directionRef ? ` dir=${clip(w.directionRef, 60)}` : ""}${w.summary ? ` summary=${clip(w.summary, 160)}` : ""}`);
   const workerLines = [...openWorkers].sort((a, b) => cmp(String(a?.id), String(b?.id))).slice(0, CHIPS_MAX_WORKERS)
     .map((w) => `- worker ${clip(w.id, 80)} ${clip(w.labels?.task || w.labels?.job || w.title, 100)} [${clip(w.status || "running", 20)}]`);
   const logSorted = [...logEntries].sort((a, b) => cmp(String(a?.ts), String(b?.ts)) || cmp(String(a?.type), String(b?.type)) || cmp(String(a?.text), String(b?.text)));

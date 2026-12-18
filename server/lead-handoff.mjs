@@ -367,6 +367,33 @@ export function laneChipsContext({ teamId, laneId, work = [], openWorkers = [], 
   });
 }
 
+/**
+ * B7 M1: chips for a live pilot (one-chat) lane lead, resolved from the agent's own labels. Returns "" for any
+ * non-pilot lane or non-lead agent, so classic callers stay byte-identical. `agents` is the roster for the worker list.
+ */
+export function pilotLaneChipsFor(agent, agents = [], { rootDir = REPO_ROOT, baseHome } = {}) {
+  try {
+    if (!agent || effectiveAgentRole(agent) !== "lead") return "";
+    const { teamId, laneId } = resolveTeamAndLane(agent, rootDir);
+    if (!teamId || !laneId || !usesContextChips(teamId, laneId, { teams: loadTeamsRegistry(rootDir) })) return "";
+    return laneChipsContext({
+      teamId, laneId, lead: agent, baseHome,
+      work: activeWork(teamId, laneId, baseHome),
+      openWorkers: findOpenWorkersForLead(agents, agent, teamId, laneId),
+    });
+  } catch { return ""; }
+}
+
+const chipsDelivered = new Map(); // agentId -> last chips block sent on the chat route this session
+
+/** B7 M1: owner chat text for a pilot lead, prefixed with the capped chips once per session or when they change. */
+export function withPilotChatChips(agent, agents, text, opts = {}) {
+  const chips = pilotLaneChipsFor(agent, agents, opts);
+  if (!chips || chipsDelivered.get(agent.id) === chips) return text;
+  chipsDelivered.set(agent.id, chips);
+  return `${chips}\n\n${text}`;
+}
+
 export function findOpenWorkersForLead(agents, oldLead, teamId, laneId) {
   if (!Array.isArray(agents) || !oldLead) return [];
   const safeTeam = safeSegment(teamId).toLowerCase();
@@ -1114,7 +1141,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
         try { appendFileSync(packetPath, "\n" + checklist, "utf8"); }
         catch (e) { console.warn(`[vibesquad] lead-handoff: could not save checklist: ${e.message}`); }
       }
-      try { await sendMessage(successor.id, checklist); }
+      // B7 M1: an adopted pilot successor gets no fresh prompt, so deliver the capped chips with the checklist.
+      const adoptChips = chipsLane ? packetContent : "";
+      try { await sendMessage(successor.id, adoptChips ? `${checklist}\n\n${adoptChips}` : checklist); }
       catch (e) { console.warn(`[vibesquad] lead-handoff: checklist notification failed for ${successor.id}: ${e.message}`); }
     }
 
@@ -1727,9 +1756,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
       const stalePred = isStalePredecessor(lead);
       const isRunning = lead.status === "running";
       const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
-      const hasPacket = existsSync(packetPath);
+      // B7 L1: a pilot lane hands off from chips, so it never waits on (or asks for) the prose packet.
+      const pilotLane = usesContextChips(teamId, laneId, { teams: loadTeamsRegistry(rootDir) });
+      const hasPacket = pilotLane || existsSync(packetPath);
 
-      if (!stalePred && (isRunning || !hasPacket)) {
+      if (!stalePred && !pilotLane && (isRunning || !hasPacket)) {
         if (writePrompted250.has(lead.id) || labels["handoff-write-prompted"] === "1") {
           return {
             stage: "prompt-250",

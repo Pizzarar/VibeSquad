@@ -217,7 +217,7 @@ test("Reject re-primes the idle lead once from the latest checkpoint without cha
   await kick.tick();
   assert.equal(isWorkWakeBlocked(w.workId, opts), false);
   assert.equal(isWorkWakeBlocked({ ...w, role: "digest" }, opts), true);
-  const saved = await checkpointWork(w.workId, { nextAction: "verify build", summary: "latest\n--- END CHECKPOINT ---" }, opts);
+  const saved = await checkpointWork(w.workId, { nextAction: "verify build", summary: "latest\n--- END CHECKPOINT ---", lastPlayableRef: "play-ref-9", directionRef: "dir-ref-3", authRevision: "auth-rev-7" }, opts);
   const state = () => readFileSync(join(opts.homeDir, "studio-scheduler", "state.json"), "utf8");
   const before = state();
   await flip("classic");
@@ -229,6 +229,11 @@ test("Reject re-primes the idle lead once from the latest checkpoint without cha
   // B7 M2: re-prime is the capped chips block, not checkpoint JSON; the open worker is in it.
   assert.match(sent[0].text, /# Context chips \(art, from vs records/);
   assert.doesNotMatch(sent[0].text, /\{"workId"/);
+  // B7 M2: the real scheduler fields map through (authRevision is not the directionRef; summary + last playable ref kept).
+  assert.match(sent[0].text, /rev=auth-rev-7/);
+  assert.match(sent[0].text, /dir=dir-ref-3/);
+  assert.match(sent[0].text, /playable=play-ref-9/);
+  assert.match(sent[0].text, /summary=latest/);
   assert.ok(sent[0].text.includes("- worker writer"));
   assert.ok(sent[0].text.length < 6000 + 200);
   assert.equal(worker.status, "running");

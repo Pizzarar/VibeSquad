@@ -7,6 +7,7 @@ import { pickBugIntakeAgent, readInboxCards } from "./inbox.mjs";
 import { appendTesterThreadLine, onTesterThreadLine, testerThreadLines } from "./tester-thread.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
+import { withPilotChatChips } from "./lead-handoff.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
@@ -113,7 +114,13 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           // steerOnly (idea-169/214): join the agent's open turn or drop; never starts, resumes or revives a turn. The runner's
           // answer ({ delivered, reason? }) goes back to the caller so it learns whether the steer was dropped.
           const steerOnly = body?.steerOnly === true;
-          const r = await backend.sendAgentPrompt(id, String(body?.text ?? ""), {
+          let inputText = String(body?.text ?? "");
+          // B7 M1: the owner's chat to a pilot (one-chat) lead carries the capped chips once per session or when they change.
+          // Non-pilot agents and agent-sent steers are untouched (withPilotChatChips returns the text as is).
+          if (!agent && !steerOnly && inputText) {
+            try { inputText = withPilotChatChips(await backend.fetchAgent(id), await backend.listAgents(), inputText); } catch {}
+          }
+          const r = await backend.sendAgentPrompt(id, inputText, {
             images: Array.isArray(body?.images) ? body.images : undefined,
             activeTurnBehavior: !steerOnly && body?.activeTurnBehavior === "interrupt" ? "interrupt" : undefined,
             // Only the owner's composer is a human send; an agent's send is forwarded as that agent (the runner sets

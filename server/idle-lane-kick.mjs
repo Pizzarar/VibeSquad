@@ -250,7 +250,7 @@ function classicResumeContext(active, storage) {
     const checkpoint = w.checkpoints?.at(-1);
     const { nextAction, lastPlayableRef, directionRef, verificationSha } = checkpoint ?? w;
     context.push({ workId, promiseRef, checkpointId: checkpoint?.id, summary: defangPromptFences(checkpoint?.summary?.slice(0, 500)),
-      nextAction, lastPlayableRef, directionRef, verificationSha });
+      nextAction, lastPlayableRef, directionRef, verificationSha, authRevision: w.authRevision });
   }
   return context;
 }
@@ -373,7 +373,7 @@ export function createIdleLaneKick({
           // B7: the pilot lane re-primes from the capped chips builder (same bytes the handoff uses), not checkpoint JSON.
           const chips = laneChipsContext({
             teamId: lane.teamId, laneId: lane.laneId, lead: target, baseHome,
-            work: context.map((c) => ({ workId: c.workId, promiseRef: c.promiseRef, authRevision: c.directionRef, verificationSha: c.verificationSha, checkpointId: c.checkpointId, nextAction: c.nextAction })),
+            work: context.map((c) => ({ workId: c.workId, promiseRef: c.promiseRef, authRevision: c.authRevision, verificationSha: c.verificationSha, checkpointId: c.checkpointId, nextAction: c.nextAction, summary: c.summary, lastPlayableRef: c.lastPlayableRef, directionRef: c.directionRef })),
             openWorkers: findOpenWorkersForLead(agents, target, lane.teamId, lane.laneId),
           });
           const result = await send(target.id, "Classic control restored. Review these checkpoints and existing workers. Do not duplicate running work.\n" + chips);

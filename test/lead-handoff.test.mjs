@@ -1485,3 +1485,66 @@ test("B7 L1/M1: laneChipsContext reads records only and is capped", async () => 
   assert.ok((out.match(/^- worker /gm) ?? []).length <= 12);
   assert.ok(out.length <= 6000);
 });
+
+function pilotEnv() {
+  const env = makeTempEnv();
+  const cfgPath = join(env.dir, "teams.json");
+  const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+  cfg.teams[0].lanes = [{ id: "vibesquad", name: "VibeSquad", controller: "one-chat" }];
+  writeFileSync(cfgPath, JSON.stringify(cfg), "utf8");
+  return env;
+}
+
+test("B7 L1/Low: pilot 250k handoff with no packet file hands off from chips, no write-prompt", async () => {
+  const env = pilotEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  try {
+    const agents = new Map();
+    const messages = [];
+    const createdAgents = [];
+    const lead = { id: "lead-p", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
+    agents.set(lead.id, lead);
+    const coordinator = createLeadHandoffCoordinator({
+      rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
+      listAgents: async () => [...agents.values()], getAgent: async (id) => agents.get(id) ?? null,
+      setLabels: async (id, labels) => { const c = agents.get(id); if (c) c.labels = { ...c.labels, ...labels }; },
+      sendMessage: async (id, text) => { messages.push({ id, text }); },
+      createAgent: async (payload) => {
+        const created = { id: `spawned-${createdAgents.length + 1}`, title: payload.title, provider: payload.config.provider, model: payload.config.model, cwd: payload.cwd, status: "idle", labels: { ...payload.labels }, prompt: payload.prompt };
+        createdAgents.push(created); agents.set(created.id, created); return created;
+      },
+      deleteHeartbeat: async () => {}, appendLog: () => {},
+    });
+    const packetPath = getHandoffPacketPath("vibesquad", "vibesquad", env.vsHome);
+    assert.equal(existsSync(packetPath), false);
+    const r = await coordinator.evaluateLead(lead, { usedTokens: 255_000 });
+    assert.equal(r.stage, "auto-250");
+    assert.equal(r.triggered, true);
+    assert.equal(createdAgents.length, 1);
+    assert.match(createdAgents[0].prompt, /Context chips/);
+    assert.ok(!messages.some((m) => m.text === WRITE_HANDOFF_PROMPT), "no prose write prompt for a pilot lane");
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  }
+});
+
+test("B7 M1: pilot chat input gets chips once per change; classic lead and non-lead are untouched", async () => {
+  const env = pilotEnv();
+  try {
+    const { withPilotChatChips } = await import("../server/lead-handoff.mjs");
+    const opts = { rootDir: env.dir, baseHome: env.vsHome };
+    const pilot = { id: "lead-chat", createdAt: "2026-11-01T00:00:00.000Z", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } };
+    const first = withPilotChatChips(pilot, [], "hello", opts);
+    assert.match(first, /^# Context chips/);
+    assert.match(first, /\n\nhello$/);
+    assert.equal(withPilotChatChips(pilot, [], "again", opts), "again", "unchanged chips are not re-sent");
+    const worker = [{ id: "rn-w1", status: "running", title: "w", labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } }];
+    assert.match(withPilotChatChips(pilot, worker, "third", opts), /worker rn-w1/);
+    const classic = { id: "lead-cl", labels: { team: "site", lane: "site-polish", role: "lead" } };
+    assert.equal(withPilotChatChips(classic, [], "hi", opts), "hi");
+    assert.equal(withPilotChatChips({ ...pilot, id: "w", labels: { ...pilot.labels, role: "worker" } }, [], "hi", opts), "hi");
+  } finally { env.cleanup(); }
+});
