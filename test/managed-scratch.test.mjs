@@ -855,3 +855,61 @@ test("cli: vs scratch create (unit + branch from the worktree cwd) | list | root
     assert.equal(summary.ttlBytes, 0);
     assert.ok(existsSync(join(tmp, "scratch", "repo", "u1")) && existsSync(wt), "dry run removes nothing");
   }));
+
+test("idea-2791: review copies report only after 48h and confirmed source merge or deletion", () =>
+  withTmp((tmp) => {
+    const repo = join(tmp, "repo");
+    const root = join(tmp, "scratch");
+    const worktreeRoot = join(tmp, "wts");
+    initRepo(repo);
+    unitBranch(repo, worktreeRoot, "landed");
+    unitBranch(repo, worktreeRoot, "open", { merge: false });
+    unitBranch(repo, worktreeRoot, "deleted", { merge: false });
+    git(["branch", "-D", "deleted"], repo);
+    const make = (unit, branch = unit) =>
+      createLocalScratch({ root, project: "P", unit, branch, repoRoot: repo, now: OLD }).path;
+    const old = make("landed-ux5-review");
+    const clone = make("landed-ux-r2");
+    git(["clone", "-q", repo, clone], tmp);
+    git(["branch", "landed-ux-r2", "landed"], repo);
+    make("deleted-review");
+    make("open-ux-r6");
+    make("explicit-review", "landed");
+    make("explicit-open-review", "open");
+    const pinned = make("landed-review");
+    writeFileSync(join(pinned, SCRATCH_KEEP_MARKER), "");
+    unitBranch(repo, worktreeRoot, "landed-ux-r3");
+    make("landed-ux-r3");
+    const opts = { root, worktreeRoot, now: ttlFixtureNow(), liveCwds: [], holdersOf: () => [] };
+    const check = (extra = {}) => byUnit(sweepScratch({ ...opts, ...extra }));
+    const rows = check();
+    assert.equal(rows["landed-ux5-review"].action, "ttl-eligible");
+    assert.equal(rows["landed-ux-r2"].action, "ttl-eligible");
+    assert.equal(rows["landed-ux-r2"].reason, "review-source-merged");
+    assert.equal(rows["deleted-review"].reason, "review-source-missing");
+    assert.equal(rows["deleted-review"].action, "ttl-eligible");
+    assert.equal(rows["explicit-review"].action, "ttl-eligible");
+    assert.equal(rows["explicit-open-review"].action, "kept");
+    assert.equal(rows["open-ux-r6"].reason, "review-source-unmerged");
+    assert.equal(rows["landed-review"].reason, "pinned");
+    assert.equal(rows["landed-ux-r3"].reason, "review-branch-held");
+    assert.equal(check({ now: Date.now() + 47 * HOUR_MS })["landed-ux-r2"].action, "kept");
+    assert.equal(check({ liveCwds: [old] })["landed-ux5-review"].reason, "live-cwd");
+    assert.equal(check({ reportTtl: false })["explicit-review"].action, "kept");
+    assert.equal(check({ holdersOf: () => [123] })["landed-ux-r2"].action, "kept");
+    assert.match(formatScratchList(listLocalScratch({ root })), /review source landed, 48h report only/);
+    const fail = (args, cwd) => {
+      if (args[0] === "show-ref" && args.at(-1).endsWith("/deleted")) throw new Error("broken git");
+      return git(args, cwd);
+    };
+    assert.equal(check({ git: fail })["deleted-review"].action, "kept");
+    writeFileSync(join(clone, "README.md"), "edit");
+    assert.equal(check()["landed-ux-r2"].reason, "dirty");
+    git(["config", "user.email", "t@example.invalid"], clone);
+    git(["config", "user.name", "t"], clone);
+    commitIn(clone, "README.md", "saved");
+    assert.equal(check()["landed-ux-r2"].reason, "unpushed");
+    git(["update-ref", "refs/remotes/origin/saved", "HEAD"], clone);
+    assert.equal(check()["landed-ux-r2"].reason, "own-commit");
+    assert.ok(existsSync(clone));
+  }));
