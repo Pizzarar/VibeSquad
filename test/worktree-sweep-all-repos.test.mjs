@@ -1,6 +1,7 @@
 // W1 (docs/PLAN_DISK_LIFECYCLE_1121.md; idea-464 parts 1+2, idea-424): sweep correctness and the merge auto-sweep.
 // Merged = ancestor (merge-commit PRs, main-only repos) | git cherry (cherry-picks) | tree match (squash); untracked build
 // output is not dirt; live-cwd guard; every sanctuary repo; branch refs are never deleted; links are never followed.
+import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
