@@ -86,6 +86,12 @@ export function foldEvent(st, e) {
   if (!(Number.isSafeInteger(e.seq) && (st.lastSeq === undefined || e.seq > st.lastSeq))) st.seqMono = false;
   st.lastSeq = e.seq;
   st.lastTs = e.ts;
+  // idea-2771: the quiet detector's own marker and re-announcing the same queue
+  // position on boot are not progress. Count everything else, including raw output.
+  if (e.type !== 'turn-quiet' && !(e.type === 'status' && e.status === 'queued' && st.status === 'queued' && st.ahead === e.ahead)) {
+    st.lastActivityTs = e.ts;
+  }
+  if (e.type === 'error' && e.code === 'REVIEW_TIMEOUT' && st.lastStatus) st.lastStatus.reviewTimedOut = true;
   applyToolEvent(st.tools, e); // R4-1: oldest open tool call (byte-offset fold: each event is applied exactly once)
   if (e.type === 'status') {
     st.status = e.status;
@@ -131,7 +137,7 @@ export function foldEvent(st, e) {
 /** The fold state as plain JSON (Maps as [key, value] entries, in insertion order). Bookkeeping (stamp, stat, rec) is not state. */
 export function saveFold(st) {
   return {
-    created: st.created, lastSeq: st.lastSeq, lastTs: st.lastTs, status: st.status, ahead: st.ahead, usage: st.usage,
+    created: st.created, lastSeq: st.lastSeq, lastTs: st.lastTs, lastActivityTs: st.lastActivityTs, status: st.status, ahead: st.ahead, usage: st.usage,
     perms: [...st.perms], tools: [...st.tools], meta: st.meta, sessionId: st.sessionId, offered: st.offered,
     archivedAt: st.archivedAt, exit: st.exit, offset: st.offset,
     seqMono: st.seqMono, archived: st.archived, park: st.park, refused: st.refused, stopped: st.stopped, lastStatus: st.lastStatus, lastState: st.lastState, pending: st.pending,
@@ -149,6 +155,7 @@ export function loadFold(o) {
   st.created = o.created;
   st.lastSeq = o.lastSeq;
   st.lastTs = o.lastTs;
+  st.lastActivityTs = o.lastActivityTs;
   st.status = o.status;
   if (o.ahead !== undefined) st.ahead = o.ahead;
   st.usage = o.usage ?? null;
