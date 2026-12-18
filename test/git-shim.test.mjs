@@ -10,6 +10,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { accessSync, chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { sourceCommandRefusal } from '../runner/source-guard.mjs';
 import { agentEnv } from '../runner/runner.mjs';
 import { applyGitShim, findViolation, GIT_GLOBAL_VALUE_OPTS, GIT_SAFE_BUILTINS, GIT_SHIM_DIR, GIT_SHIM_MARKER, GIT_SHIM_NODE_ENV, GIT_WRITE_VERBS, gitArgvViolation, isGitShimDir, isSourceShimDir, SOURCE_SHIM_DIR, scratchRootsOf, splitAlias } from '../runner/git-guard.mjs';
 
@@ -284,6 +285,68 @@ test('R17: lead commits follow the effective git dir, independent of the work tr
   commitRefused(run(PLAIN, commit, leadEnv, { GIT_DIR: '../repo/.git' }));
   passed(run(MAIN, commit, leadEnv, { GIT_DIR: WT_GITDIR, GIT_WORK_TREE: WT }));
   assert.equal(head(MAIN), before);
+});
+
+test('R17: only real pending parents can pass the command, PATH and pre-commit checks', { skip: !posix }, () => {
+  const repo = path.join(root, 'merge-check');
+  git(root, 'init', '-q', '-b', 'master', repo);
+  git(repo, 'config', 'user.email', 't@example.com');
+  git(repo, 'config', 'user.name', 't');
+  git(repo, ...commit);
+  const ancestor = head(repo);
+  git(repo, ...commit);
+  const before = head(repo);
+  git(repo, 'switch', '-qc', 'topic');
+  git(repo, ...commit);
+  const parent = head(repo);
+  git(repo, 'switch', '-q', 'master');
+  git(repo, 'merge', '--no-ff', '--no-commit', 'topic');
+  const headFile = path.join(repo, '.git', 'MERGE_HEAD');
+  const msgFile = path.join(repo, '.git', 'MERGE_MSG');
+  const msg = readFileSync(msgFile);
+  const bin = path.join(root, 'merge-bin');
+  mkdirSync(bin);
+  symlinkSync(accountNode, path.join(bin, 'node'));
+  const direct = (role = 'lead') => spawnSync('git', [...hooks, 'commit', '-m', 'finish'], {
+    cwd: repo, encoding: 'utf8', env: { ...base, PATH: bin + ':' + baseNoShim, VS_AGENT_ID: 'rn-direct', VS_ROLE: role },
+  });
+  const check = () => sourceCommandRefusal('git commit --no-edit', { cwd: repo, env: leadEnv });
+  rmSync(msgFile);
+  for (const heads of [parent, before, ancestor, parent + '\n' + ancestor, 'f'.repeat(40), git(repo, 'rev-parse', 'HEAD^{tree}'), 'HEAD']) {
+    writeFileSync(headFile, heads + '\n');
+    assert.match(check(), /commit in a worktree/, heads);
+    commitRefused(run(repo, commit, leadEnv));
+    const result = direct();
+    assert.notEqual(result.status, 0, heads);
+    assert.match(result.stderr, /commit in a worktree/, heads);
+    assert.equal(head(repo), before);
+    writeFileSync(msgFile, msg);
+  }
+  writeFileSync(headFile, parent + '\n');
+  assert.equal(check(), null);
+  assert.match(direct('worker').stderr, /commit in a worktree/);
+  passed(direct());
+  assert.equal(git(repo, 'rev-parse', 'HEAD^2'), parent);
+});
+
+test('R17: commit-tree and branch update-ref follow the target repository for all agents', { skip: !posix }, () => {
+  const tree = git(WT, 'rev-parse', 'HEAD^{tree}');
+  for (const env of [leadEnv, workerEnv]) {
+    for (const args of [['commit-tree', tree, '-m', 'plumbing'], ['update-ref', '-m', 'reason', 'refs/heads/test-ref', 'HEAD']]) {
+      const cmd = 'git ' + args.join(' ');
+      assert.match(sourceCommandRefusal(cmd, { cwd: MAIN, env }), /commit in a worktree/);
+      assert.equal(sourceCommandRefusal(cmd, { cwd: WT, env }), null);
+      const deny = env === workerEnv ? refused : commitRefused;
+      deny(run(MAIN, args, env));
+      deny(run(WT, ['--git-dir', path.join(MAIN, '.git'), '--work-tree', WT, ...args], env));
+      passed(run(WT, args, env));
+    }
+  }
+  for (const cmd of ['git update-ref HEAD abc', 'git update-ref --stdin', 'git update-ref -d refs/heads/other',
+    'git update-ref refs/heads/master $(git commit-tree HEAD^{tree} -m x)']) {
+    assert.match(sourceCommandRefusal(cmd, { cwd: MAIN, env: leadEnv }), /commit in a worktree/);
+  }
+  assert.equal(sourceCommandRefusal('git update-ref refs/remotes/origin/topic HEAD', { cwd: MAIN, env: leadEnv }), null);
 });
 
 test('R17: lead can fast-forward, finish a stopped merge and push to a local bare remote', { skip: !posix }, () => {

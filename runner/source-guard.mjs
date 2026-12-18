@@ -107,9 +107,9 @@ function gitRefusal(args, cwd, env, fromPath = false) {
   const { g, label, unsafeAlias } = classifyGit(args.map(text => ({ text })), cwd,
     { workTree: env.GIT_WORK_TREE, gitDir: env.GIT_DIR },
     { lookup: (globals, sub) => gitAliasLookup(globals, sub, { cwd, env }) });
-  if (fromPath && g.sub === 'commit') {
+  if (fromPath) {
     const v = mainCommitViolation(label, g);
-    return v && !(v.root && isScratchRepo(v.root, env)) ? gitGuardRefusalText(v) : null;
+    if (v) return v.root && isScratchRepo(v.root, env) ? null : gitGuardRefusalText(v);
   }
   // A lead can merge in a clean main checkout they own. Check the rest of
   // the shell command (including redirects) independently of this exemption.

@@ -31,11 +31,11 @@
 // alias.<sub>` and judges the expansion; a `!shell` alias, or one that cannot be resolved, is refused in a main checkout.
 // What the PATH gate does NOT cover (an accident guard, not a sandbox): an absolute git path (/usr/bin/git), a PATH
 // the agent rewrites, libgit2/JGit tools that never exec git, git writes outside the classifier (apply, rm, mv,
-// update-ref, branch -f, read-tree -u, checkout-index, external git-<x> commands), and win32 (no shim yet: the Claude hook
+// non-branch update-ref, branch -f, read-tree -u, checkout-index, external git-<x> commands), and win32 (no shim yet: the Claude hook
 // still covers Claude workers there). git's own children (hooks, `pull` -> merge, an external git-<x>) get git's exec-path
 // first on PATH, so they bypass the shim; only the outer command is judged.
 import { spawnSync } from 'node:child_process';
-import { accessSync, chmodSync, closeSync, constants as fsConstants, fstatSync, openSync, readSync, statSync, realpathSync } from 'node:fs';
+import { accessSync, chmodSync, closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync, statSync, realpathSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -354,6 +354,15 @@ export function destructiveGit(sub, args, dir, { appended = false } = {}) {
       const { opts } = scanArgs(args, COMMIT_VALUES);
       return opts.includes('--dry-run') && !hasLongAbbr(opts, 'no-dry-run') ? null : 'git commit';
     }
+    case 'update-ref': {
+      // HEAD normally dereferences to the checked-out branch. Stdin transactions
+      // can change any branch without exposing the destination in argv.
+      const { opts, pos, after } = scanArgs(args, { short: 'm' });
+      const ref = pos[0] ?? after?.[0];
+      return hasLongAbbr(opts, 'stdin') || ref === 'HEAD' || ref?.startsWith('refs/heads/') ||
+        (!ref && appended) ? 'git update-ref' : null;
+    }
+    case 'commit-tree':
     case 'merge':
     case 'rebase':
     case 'pull':
@@ -367,7 +376,8 @@ export function destructiveGit(sub, args, dir, { appended = false } = {}) {
 }
 
 /** Labels that write only the repository (HEAD, refs, index), never work-tree files: judged by the git dir when one is given. */
-const REPO_ONLY = new Set(['git commit', 'git reset --soft', 'git reset <commit>']);
+const COMMIT_WRITES = new Set(['git commit', 'git commit-tree', 'git update-ref']);
+const REPO_ONLY = new Set([...COMMIT_WRITES, 'git reset --soft', 'git reset <commit>']);
 
 /** Parse `git [global opts] <sub> <args>` from argv (without the leading `git`). */
 export function parseGitArgv(argv, cwd, { workTree: envWorkTree = null, gitDir: envGitDir = null } = {}) {
@@ -430,7 +440,7 @@ export function parseGitArgv(argv, cwd, { workTree: envWorkTree = null, gitDir: 
 /** Global options that take the next word as their value (git 2.53 handle_options; --super-prefix for older gits). */
 export const GIT_GLOBAL_VALUE_OPTS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--attr-source', '--shallow-file', '--super-prefix']);
 /** The write subcommands both gates classify (destructiveGit). Keep in sync with the shim's list. */
-export const GIT_WRITE_VERBS = ['reset', 'checkout', 'switch', 'clean', 'stash', 'restore', 'commit', 'merge', 'rebase', 'pull', 'cherry-pick', 'revert', 'am'];
+export const GIT_WRITE_VERBS = ['reset', 'checkout', 'switch', 'clean', 'stash', 'restore', 'commit', 'commit-tree', 'update-ref', 'merge', 'rebase', 'pull', 'cherry-pick', 'revert', 'am'];
 /**
  * Long-standing git builtins (or git-core commands) that destructiveGit never refuses. git runs a builtin or a git-core
  * command before it looks at aliases, so no `-c alias.<x>=` / --config-env / config-file alias can turn one into a write:
@@ -518,25 +528,38 @@ export function classifyGit(words, cwd, gitEnv, { appended = false, lookup = () 
 function judgeGit(label, g) {
   const target = REPO_ONLY.has(label) && g.gitDirRepo ? g.gitDirRepo : g.forced;
   if (target) return target.kind === 'main' ? { label, dir: target.root, root: target.root, unresolved: false } : null;
-  const dir = label === 'git commit' ? g.repoDir : g.dir;
+  const dir = COMMIT_WRITES.has(label) ? g.repoDir : g.dir;
   if (dir === UNKNOWN || g.dir === UNKNOWN) return { label, dir: null, root: null, unresolved: true };
   const rk = repoKind(dir);
   return rk.kind === 'main' ? { label, dir, root: rk.root, unresolved: false } : null;
 }
 
-// A lead can finish a stopped merge. Check MERGE_HEAD in the repository
-// receiving the commit, never in the caller's cwd or an alternate work tree.
-// The existing pre-commit hook still enforces the verdict on that merge.
+// A stopped merge needs at least one new parent. Check the target repo,
+// independent of the caller's cwd, work tree and Git environment.
+function pendingMerge(root) {
+  const gd = path.join(root, '.git');
+  const file = path.join(gd, 'MERGE_HEAD');
+  try {
+    const st = statSync(file);
+    if (!st.isFile() || !st.size || st.size > 65536 || !statSync(path.join(gd, 'MERGE_MSG')).isFile()) return false;
+    const heads = readFileSync(file, 'utf8').trim().split(/\s+/);
+    return heads.every(sha => {
+      if (!/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i.test(sha)) return false;
+      // Only exit 1 means a valid non-ancestor. Missing objects, invalid
+      // parents, a missing HEAD and failed checks all deny the exception.
+      const result = spawnSync('git', ['--git-dir=' + gd, 'merge-base', '--is-ancestor', sha + '^{commit}', 'HEAD'], {
+        cwd: root, stdio: 'ignore', timeout: 5000,
+        env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, GIT_NO_REPLACE_OBJECTS: '1' },
+      });
+      return result.status === 1 && !result.error;
+    });
+  } catch { return false; }
+}
+
 export function mainCommitViolation(label, g) {
-  if (label !== 'git commit') return null;
+  if (!COMMIT_WRITES.has(label)) return null;
   const v = judgeGit(label, g);
-  if (v?.root) {
-    try {
-      const head = statSync(path.join(v.root, '.git', 'MERGE_HEAD'));
-      if (head.isFile() && head.size > 0) return null;
-    } catch { /* no confirmed merge */ }
-  }
-  return v;
+  return label === 'git commit' && v?.root && pendingMerge(v.root) ? null : v;
 }
 
 // ---- command walk ----
@@ -753,9 +776,9 @@ export function findViolation(command, { cwd = process.cwd(), env = process.env,
 
 /** Claude Code shows hook stderr on exit 2. */
 export function gitGuardRefusalText(v) {
-  if (v.label === 'git commit') {
+  if (COMMIT_WRITES.has(v.label)) {
     const where = v.unresolved ? 'the repository could not be resolved' : 'this is the shared MAIN checkout';
-    return `vs git-guard: refused \`git commit\`${v.root ? ' in ' + v.root : ''}: ${where} (R17). Please commit in a worktree: vs worktree create <unit>`;
+    return `vs git-guard: refused \`${v.label}\`${v.root ? ' in ' + v.root : ''}: ${where} (R17). Please commit in a worktree: vs worktree create <unit>`;
   }
   if (v.unresolved) {
     return `vs git-guard: refused \`${v.label}\`: workers may run it only inside their own linked worktree, and the directory it runs in ` +
@@ -929,12 +952,12 @@ export function isScratchRepo(root, _env, scratchRoots) {
  * (GIT_DIR / GIT_WORK_TREE read from it). Same classifier and main-checkout test as the hook. `git`: the real git for
  * alias lookups (the shim passes its own pick, VS_GIT_REAL). Returns null (allow) or the violation for gitGuardRefusalText.
  */
-export function gitArgvViolation(argv, { cwd = process.cwd(), env = process.env, scratchRoots, git = 'git' } = {}) {
+export function gitArgvViolation(argv, { cwd = process.cwd(), env = process.env, scratchRoots, git = 'git', allowMergeCommit = false } = {}) {
   const words = (argv ?? []).map((text) => ({ text: String(text), dynamic: false, quoted: true }));
   const at = resolveHost(cwd);
   const lookup = (globals, sub) => gitAliasLookup(globals, sub, { cwd: at, env, git });
   const { label, g } = classifyGit(words, at, { workTree: env?.GIT_WORK_TREE || null, gitDir: env?.GIT_DIR || null }, { lookup });
-  const v = label ? judgeGit(label, g) : null;
+  const v = allowMergeCommit && label === 'git commit' ? mainCommitViolation(label, g) : label && judgeGit(label, g);
   if (v?.root && isScratchRepo(v.root, env, scratchRoots)) return null;
   return v;
 }
