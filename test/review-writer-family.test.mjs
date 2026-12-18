@@ -1180,6 +1180,27 @@ test("2802 M2: an unknown co-author blocks a mixed range even with other writer 
   }
 }));
 
+test("2802 L2: ambiguous branch writers exclude a family without attesting Usage authorship", withEnv(async env => {
+  const { repo, agents } = evFixture(env);
+  // The same committing run and GPT lineage, first on an unsupported provider
+  // (Codex is an exclusion only), then on its own provider as a control.
+  for (const provider of ["opencode", "codex"]) {
+    const h = harness();
+    try {
+      await h.attachPaseo([{ ...agents[1], provider, model: "gpt-6" }]);
+      const out = await h.spawn({ provider: "antigravity-cli", cwd: repo }, {
+        labels: LABELS("Review", { stakes: "normal" }),
+      });
+      assert.match(out.labels[ROUTE_LABEL], /review-writer=branch:codex/);
+      assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "gemini");
+      assert.equal(out.labels["vs.review-writers"], provider === "codex" ? "codex" : undefined);
+      assert.equal(out.labels["vs.review-evidence"], provider === "codex" ? "usage" : undefined);
+    } finally {
+      h.stop?.();
+    }
+  }
+}));
+
 test("2802: non-merge authors and trailers only add exclusions, never a self-review", withEnv(async env => {
   const { repo } = evFixture(env);
   const base = evGit(repo, ["rev-parse", "HEAD"]);
