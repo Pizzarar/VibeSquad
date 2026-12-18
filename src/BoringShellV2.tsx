@@ -3,9 +3,10 @@
 // the station bar and the workspace. Flipping it reads and writes one localStorage key and nothing else.
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { StudioLaneStages } from "./laneStage";
+import { useShellV2Workspace } from "./shellV2Workspace";
 import {
   applyPlain, holdTargets, parseSchedulerStatus, PLAIN_EVENT, promiseTrack, readShell, SCHEDULER_STATUS_PATH,
-  SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type ShellMode,
+  SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import "./boringShellV2.css";
 
@@ -18,8 +19,8 @@ const subscribeShell = (notify: () => void) => {
   };
 };
 
-export function useShellMode(): [ShellMode, (mode: ShellMode) => void] {
-  return [useSyncExternalStore(subscribeShell, readShell, () => "classic" as const), writeShell];
+export function useShellMode(): [ShellMode, (mode: ShellMode) => void, boolean] {
+  return [useSyncExternalStore(subscribeShell, readShell, () => "classic" as const), writeShell, useShellV2Workspace()];
 }
 
 /** Keeps html[data-plain] in step with vs.plain (this tab's writes and other tabs'). @art owns the toggle UI. */
@@ -187,7 +188,7 @@ function HoldControls({ targets, resolve, onDone }: {
   );
 }
 
-export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, onOpenLane, onClassic }: {
+export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, selected, work, setSelected, onOpenLane, onClassic }: {
   project: { id: string; name: string } | null;
   /** The lane on screen, when it is a real lane (not a Desk slot). */
   laneId: string | null;
@@ -197,12 +198,13 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
   owner: boolean;
   feed: SchedulerFeed;
   stages: StudioLaneStages | null;
+  selected: string | null;
+  work: SchedulerWork | null;
+  setSelected: (id: string | null) => void;
   onOpenLane: (projectId: string, laneId: string) => void;
   onClassic: () => void;
 }) {
-  const [selected, setSelected] = useState<string | null>(null);
   const track = promiseTrack(feed.status, project?.id ?? null, stages);
-  const work = feed.status?.work.find(w => w.workId === selected && (!project || w.project.toLowerCase() === project.id.toLowerCase())) ?? null;
   const targetsFor = (status: SchedulerStatus | null) => holdTargets(status, {
     projectId: project?.id ?? null, projectName: project?.name, laneId, laneName, workId: work?.workId ?? null,
   });

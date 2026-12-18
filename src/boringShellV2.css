@@ -228,3 +228,81 @@ html[data-vibe="boring"] .station-spend-tokens::before { content: "· "; }
   html[data-vibe="boring"] .shell-v2-lift,
   html[data-vibe="boring"] .shell-v2-hold-error { inset-inline: 8px; width: auto; max-width: none; }
 }
+
+/* U4 desktop workspace */
+html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace {
+  flex: 1;
+  min-height: 0;
+  max-width: none;
+  grid-template-columns: clamp(220px, 28%, 390px) minmax(0, 1fr) clamp(190px, 22%, 320px);
+  grid-template-rows: minmax(0, 1fr);
+  gap: 10px;
+  padding: 8px 12px 12px;
+}
+html[data-vibe="boring"] .shell-v2-column {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  min-height: 0;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-1);
+}
+html[data-vibe="boring"] .shell-v2-column-header {
+  flex: 0 0 auto;
+  border-bottom: 1px solid var(--border);
+}
+html[data-vibe="boring"] .shell-v2-column-header .shell-v2-slot-chrome { display: block; }
+html[data-vibe="boring"] .shell-v2-column-header h2 { margin: 0; padding: 3px 12px 9px; font-size: var(--t-body); }
+html[data-vibe="boring"] :is(.shell-v2-attention-body, .shell-v2-selected-body) {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  padding: 10px;
+}
+html[data-vibe="boring"] .shell-v2-selected-body { overflow-wrap: anywhere; }
+html[data-vibe="boring"] .shell-v2-attention-body > .boring-decision-wrap { padding: 0; overflow: visible; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-head > span:first-child { display: none; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-you .shell-v2-slot-vignette,
+html[data-vibe="boring"] .shell-v2-workspace-empty .shell-v2-slot-vignette { display: block; margin-inline: auto; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-you:has([data-testid="boring-needs-you-empty"]) .boring-needs-head { display: none; }
+html[data-vibe="boring"] .shell-v2-workspace-empty {
+  padding: 12px;
+  color: var(--text-2);
+  text-align: center;
+}
+html[data-vibe="boring"] .shell-v2-selected-card {
+  position: relative;
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--surface-0);
+}
+html[data-vibe="boring"] .shell-v2-selected-card h3 { margin: 8px 0; font-size: var(--t-body); }
+html[data-vibe="boring"] .shell-v2-selected-card p { margin: 0 0 8px; color: var(--text-2); }
+html[data-vibe="boring"] .shell-v2-selected-card .shell-v2-card-state { padding-inline-end: 76px; text-transform: capitalize; }
+html[data-vibe="boring"] .shell-v2-selected-card .shell-v2-card-reference { font-family: var(--mono); }
+html[data-vibe="boring"] .shell-v2-card-actions,
+html[data-vibe="boring"] .shell-v2-taste-actions { display: flex; gap: 6px; flex-wrap: wrap; }
+html[data-vibe="boring"] .shell-v2-card-actions { margin-block: 12px 8px; }
+html[data-vibe="boring"] .shell-v2-card-actions button {
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text-1);
+  cursor: pointer;
+}
+html[data-vibe="boring"] .shell-v2-card-actions button:disabled { color: var(--text-2); cursor: default; }
+html[data-vibe="boring"] .shell-v2-center .drawer-shell { position: relative; }
+html[data-vibe="boring"] .shell-v2-center .drawer-shell > .boring-context-panel[data-open="true"] {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  max-width: 90%;
+  z-index: 2;
+}
+html[data-vibe="boring"] .shell-v2-center .drawer:has(.boring-context-panel[data-open="true"]) > .composer {
+  --d4-panel-w: 0px;
+  padding-inline-end: 16px;
+}

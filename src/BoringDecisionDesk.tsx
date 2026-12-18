@@ -1420,6 +1420,36 @@ type PendingSend = {
   remainingSec: number;
 };
 
+export function WorkspaceTitle({ id, children }: { id: string; children: React.ReactNode }) {
+  return (
+    <header className="shell-v2-column-header">
+      <span className="shell-v2-slot-chrome" data-weird-slot="chrome" aria-hidden="true" />
+      <h2 id={id}>{children}</h2>
+    </header>
+  );
+}
+
+export function DecisionDeskWorkspace({ attention, centerTitle, children, selected }: {
+  attention: React.ReactNode;
+  centerTitle: string;
+  children: React.ReactNode;
+  selected: React.ReactNode;
+}) {
+  return (
+    <div className="boring-decision-desk shell-v2-workspace" data-testid="shell-v2-workspace">
+      <section className="shell-v2-column" aria-labelledby="shell-v2-attention-title">
+        <WorkspaceTitle id="shell-v2-attention-title">Needs you</WorkspaceTitle>
+        <div className="shell-v2-attention-body">{attention}</div>
+      </section>
+      <section className="shell-v2-column shell-v2-center" aria-labelledby="shell-v2-center-title">
+        <WorkspaceTitle id="shell-v2-center-title">{centerTitle}</WorkspaceTitle>
+        {children}
+      </section>
+      {selected}
+    </div>
+  );
+}
+
 export function BoringDecisionDesk({
   views,
   now,
@@ -1428,6 +1458,7 @@ export function BoringDecisionDesk({
   undoMs = DECISION_UNDO_MS,
   scope,
   attention,
+  inWorkspace = false,
 }: {
   views: TeamView[];
   now: number;
@@ -1436,6 +1467,7 @@ export function BoringDecisionDesk({
   undoMs?: number;
   scope: ReturnType<typeof useDecisionScope>;
   attention?: React.ReactNode;
+  inWorkspace?: boolean;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
   const { overrides, updateOverrides, pills, visibleIds, visibleItems } = scope;
@@ -1458,7 +1490,7 @@ export function BoringDecisionDesk({
   const sweepKept = sweepFollowUp.filter((row) => row.action === "kept").length;
   // L3 idea-1160: sent details outlive the banner text; kept until the next Send replaces them.
   const [lastSent, setLastSent] = useState<SentAnswerSummary[] | null>(null);
-  const wide = useWideRail();
+  const wide = useWideRail() && !inWorkspace;
   const [quietOpen, setQuietOpen] = useState<Record<string, boolean>>({});
   const [sourceOpen, setSourceOpen] = useState<Record<string, boolean>>({});
   const [rowErrors, setRowErrors] = useState<Record<string, string>>({});
