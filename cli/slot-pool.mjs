@@ -22,7 +22,7 @@
 // order is FIFO within each class. Under reservations every take re-checks the rule against the lock files while holding
 // the claim mutex, so two racing takers cannot both use the last unreserved slot.
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { readdirSync, rmSync, statSync, utimesSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -275,6 +275,17 @@ export function tryClaimPoolSlot(paths, { max, reserve, squad = null, holdStaleM
   } finally {
     releaseLock(paths.claim, pid);
   }
+}
+
+// An unattended unit owns its checkout through both runner waits. Never
+// steal from a live process during a long review or after machine sleep.
+export async function withDispatchSlot(cwd, run, env = process.env) {
+  const pool = "dispatch-" + createHash("sha256").update(cwd).digest("hex").slice(0, 22);
+  const paths = poolPaths(pool, ensureTestLockDir(testLockDir(env)));
+  const slot = tryAcquirePoolSlot(paths, { max: 1, staleMs: Infinity, cmd: "scheduler work dispatch" });
+  if (!slot) throw Object.assign(new Error("Checkout already dispatching"), { code: "DISPATCH_BUSY" });
+  try { return await run(); }
+  finally { releasePoolSlot(slot); }
 }
 
 const ours = (slot) => {

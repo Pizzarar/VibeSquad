@@ -310,6 +310,7 @@ export function upstreamRespawnPlan(
   labels: Labels,
   { ageMs = 0, role = "", quota = false }: { ageMs?: number; role?: string; quota?: boolean } = {},
 ): { prompt: string } | { skip: string } {
+  if (labels["vs.scheduler-attempt"]) return { skip: "scheduler-owned" };
   if (labels[RESPAWN_OF_LABEL]) return { skip: "already-a-respawn" };
   if (labels[RESPAWNED_AS_LABEL]) return { skip: "already-respawned" };
   if (role !== "worker" || isDigestAgent(labels)) return { skip: `role-${role || "unknown"}` };
@@ -3821,6 +3822,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             legacyName,
             routed: Boolean(matchedProfile && profileMatch?.explicit),
           });
+          if (reqLabels["vs.scheduler-attempt"] && (!roleRoute || (spill && spill.source !== spill.chosen) ||
+              !["arm", "ladder"].includes(why))) {
+            throw Object.assign(new Error(`Scheduler dispatch refuses route substitution (${why}, ${routeText})`), {
+              code: "DISPATCH_FAILOVER", spawnRefused: true,
+            });
+          }
           // idea-87: the id does not exist yet, so the route rides the spawn's labels and agent.created logs `route-agent` with it.
           if (!reqAgentId && (request as any).labels) {
             nextReqLabels = { ...(nextReqLabels ?? reqLabels), [ROUTE_LABEL]: `${routeText} ${ROUTE_WHY_KEY}=${why}` };
@@ -4111,6 +4118,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             (admission.replaceModel && availableSpawnModel(launch.provider, finalModel, next.thinkingOptionId) === null)) {
           throw spillRefusal(requestedProfileName || "spawn", { [launch.provider]: "model-unavailable" }, "model-unavailable");
         }
+        if (reqLabels["vs.scheduler-attempt"] && admission.review &&
+            (!reviewWriter?.families.length || reviewWriter.unresolved || !finalFam ||
+              reviewWriter.families.includes(finalFam) || admission.possibleFamilies.some((f: string) => reviewWriter!.families.includes(f)))) {
+          throw Object.assign(new Error("Scheduler requires an independent reviewer"), {
+            code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true,
+          });
+        }
         if (admission.review && reviewWriter?.families.length) {
           const finalMaybeWriter = admission.possibleFamilies.filter((f: string) => reviewWriter!.families.includes(f));
           const pinned = [admission.provider, finalModel].filter(Boolean).join("/") || finalFam || "unknown";
@@ -4178,7 +4192,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           tier: admission.tier, model: finalModel || "", requestedModel: routeOverride?.model || rawCallerModel || undefined,
           team: spawnTeamId || envOrReqLabels.team, lane: crunchLane || spawnLoc?.lane,
           role, kind: kindRaw, workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID,
-          promiseRef: studioPromise,
+          promiseRef: studioPromise, dispatchAttempt: reqLabels["vs.scheduler-attempt"],
           // Scheduler state lives in home. Leave the artifact checkout to the lane registry.
           homeDir: baseDir(), rootDir: REPO_ROOT,
         });
