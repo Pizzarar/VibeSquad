@@ -156,7 +156,7 @@
     },
     {
       "id": "cheap-tier-final-pick",
-      "goal": "Replace the flash-gone workaround (cheap tier + digest + Pre-check/Scout routed to gemini-4-carbon-low, unit mod-flash-gone) with the final cheap-tier pick from routing study S4/S5 (docs/PLAN_MODEL_ROUTING_STUDY_1212.md)",
+      "goal": "idea-2824 selects gemini-helium-medium as the active cheap rung for Pre-check, Scout, digest and mechanical work. Keep gemini-4-hydrogen-low and gemini-4-neon-low as ordered Gemini fallbacks.",
       "files": [
         "server/model-ids.mjs",
         "server/hooks/agent-duties.ts",

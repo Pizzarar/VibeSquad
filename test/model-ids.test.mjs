@@ -13,7 +13,7 @@ const FIXTURE = new URL("./fixtures/profiles-v1-2026-11-17.json", import.meta.ur
 
 test("constants: Neon is the top Gemini, cheap is Hydrogen Low (flash gone from agy), saved Argon routes migrate to Neon", () => {
   assert.equal(GEMINI_TOP_MODEL, "gemini-4-neon");
-  assert.equal(GEMINI_CHEAP_MODEL, "gemini-4-hydrogen-low");
+  assert.equal(GEMINI_CHEAP_MODEL, "gemini-helium-medium");
   assert.deepEqual({ ...RETIRED_MODEL_IDS }, { "claude-fable-5-1": "claude-fable-5-2", "gpt-5.6-luna": "gpt-6.2-sol", "gemini-4-argon": "gemini-4-neon", "opencode-go/kimi-k3": "opencode-go/kimi-k3.1-pro" });
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].top.model, "gemini-4-neon");
   assert.equal(DEFAULT_TIER_LADDER["antigravity-cli"].mid.model, "gemini-4-neon");

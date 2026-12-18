@@ -76,7 +76,7 @@ function deepFreeze(o) {
  * Optional: preferredFor (roles or tiers where this wildcard fit takes precedence over other generalists),
  * key (the model-ids.mjs constant this row backs, e.g. "GEMINI_TOP_MODEL"), replacedBy (the replacement row id or key),
  * storedReplacement (replacement row id or key for saved profiles and ladders),
- * fallbackId (ACP model to use on the same provider when the requested route id is missing from its catalog),
+ * fallbackId (next exact model on the same provider), fallbackOnly (keep role fits without generating a default rung),
  * alsoIds (extra exact retired ids that migrate with it), label (a row with one is listed in the model picker).
  */
 export const MODEL_ROW_FIELDS = Object.freeze(["id", "provider", "family", "pool", "priceRef", "bestRoles", "retireDate", "status", "source"]);
@@ -111,6 +111,7 @@ const CODEX_COORDINATORS = ["lead", "brainstorm"];
 const CODEX_ADDED_ROLES = [...CODEX_COORDINATORS, "planner", "work-order", "ux-review", "pre-check", "art-director", "art-painter"];
 // MODEL_RESEARCH_1216. Keep web evidence as the context-free score, including
 // for static chains. Direct and hosted variants have distinct evidence rows.
+const geminiFlashLine = /flash|(?:-hydrogen|(?:^|\/)gemini-helium)(?:$|-|\[)/i;
 const research = line => "docs/lanes/usage/MODEL_RESEARCH_1216.md#L" + line;
 const measured1216 = (score, n) => ({ score, basis: "measured", n, asOf: "2026-12-16" });
 function webPrior(scoreSource, asOf, scores) {
@@ -219,7 +220,7 @@ export const MODEL_FAMILIES = deepFreeze({
     guestBustHue: 205,
     workflow: {
       legacyReviewerFallback: true,
-      arms: [["flash", /flash/], ["carbon", /carbon/]], overrides: { neon: "gemini" },
+      arms: [["flash", geminiFlashLine], ["carbon", /carbon/]], overrides: { neon: "gemini" },
       usageProviderAlias: /antigravity|gemini/,
       usageDirectProvider: ANTIGRAVITY_PROVIDER_ID,
     },
@@ -229,7 +230,7 @@ export const MODEL_FAMILIES = deepFreeze({
     quotaMatchers: ["gemini-quota"],
     // Carbon is an arm, not a ladder rung (like Fable); argon = the retired top line (records before N1).
     lines: ["neon", "flash", "carbon", "argon"],
-    linePatterns: [["flash", /-hydrogen(?:-|$)/]],
+    linePatterns: [["flash", geminiFlashLine]],
     reviewLines: ["neon", "flash"],
     weakest: "flash",
   },
@@ -490,7 +491,7 @@ const providerEntries = {
     implementExperiment: {
       arms: {
         neon: { profile: "Implement - Gemini (trial)" },
-        // Flash follows the cheap rung. Carbon pins its trial model and folds into Neon on legacy profile spawns.
+        // Flash follows the cheap rung and its fallbacks. Carbon pins its trial model and folds into Neon on legacy spawns.
         flash: { profile: null, tier: "cheap", optIn: true },
         carbon: { profile: null, modelKey: "GEMINI_CARBON_MODEL", legacyAs: "neon" },
       },
@@ -560,12 +561,15 @@ const providerEntries = {
       { id: "gemini-4-carbon", key: "GEMINI_CARBON_MODEL", family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-carbon", status: "active", retireDate: null,
         ...prior(89, "2026-11-10", { implement: 68 }, 23, { "implement|normal|mid": measured1216(69, 40) }),
         bestRoles: roles(["implement", "normal", null]), source: "X2 exp6 carbon arm; not a ladder rung (stakes=normal Implement pick only)" },
-      { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null,
+      { id: "gemini-helium", routeId: "gemini-helium-medium", fallbackId: "gemini-4-hydrogen-low", key: "GEMINI_CHEAP_MODEL", preferredFor: ["cheap"], family: "gemini", pool: "antigravity-cli", priceRef: "gemini-helium", status: "active", retireDate: null,
+        ...webPrior("docs/lanes/usage/MODEL_RESEARCH_1218B.md#L32", "2026-12-18", { "pre-check": 70, implement: 71, planner: 67, review: 63 }),
+        bestRoles: roles(["*", "cheap", "medium"], ["*", "mechanical", "medium"]), source: "Owner idea-2824: activate Helium as the Flash successor" },
+      { id: "gemini-4-hydrogen", routeId: "gemini-4-hydrogen-low", fallbackId: "gemini-4-neon-low", fallbackOnly: true, family: "gemini", pool: "antigravity-cli", priceRef: "gemini-4-hydrogen", status: "active", retireDate: null,
         ...prior(90, "2026-11-12", {
           lead: 66, brainstorm: 65, planner: 66, implement: 70, "work-order": 66,
           review: 62, "ux-review": 62, "pre-check": 67, "art-director": 59, "art-painter": 55,
         }),
-        bestRoles: roles(["*", "cheap", null], ["*", "mechanical", null]), source: "Routing conference 12-13, cheap Gemini" },
+        bestRoles: roles(["*", "cheap", null], ["*", "mechanical", null]), source: "Routing conference 12-13, retained as the first Helium fallback" },
       { id: "claude-opus-5-5-high", spillLast: true, key: "AGY_CLAUDE_TOP_MODEL", family: "claude", pool: AGY_CLAUDE_FAMILY, priceRef: "plan", status: "active", retireDate: null,
         ...prior(91, "2026-09-22", opusScores),
         bestRoles: roles(["*", "top", "high"]), source: "R10 agy-claude top rung (advertised id, effort suffix)" },
@@ -863,7 +867,7 @@ function routingTables(rows, custom = false) {
   const stakes = {};
   const slots = [];
   for (const row of rows) {
-    if (isRegionGated(row) || row.status !== "active") continue;
+    if (isRegionGated(row) || row.status !== "active" || row.fallbackOnly) continue;
     for (const fit of row.bestRoles) {
       const tier = TIERS.includes(fit.stakes);
       if (fit.stakes === "normal") {
@@ -925,6 +929,34 @@ export function registryRow(model) {
   return rowsById.get(id) ?? rowsById.get(id.replace(/\[[a-z]+\]$/, "")) ?? rowsById.get(id.replace(/-(?:minimal|low|medium|high|xhigh|max)$/, ""));
 }
 
+/** Ordered, same-provider alternatives for an exact registry route. */
+export function catalogFallbacks(provider, model) {
+  const models = new Set([model]);
+  let id = model;
+  while (id) {
+    const row = registryRow(id);
+    const fallback = row?.provider === provider && routeId(row) === id && row.fallbackId;
+    if (!fallback || models.has(fallback)) break;
+    models.add(fallback);
+    id = fallback;
+  }
+  models.delete(model);
+  return [...models];
+}
+
+const geminiCheapRoute = routeId(modelRowByKey("GEMINI_CHEAP_MODEL"));
+const geminiCheapModels = [geminiCheapRoute, ...catalogFallbacks(ANTIGRAVITY_PROVIDER_ID, geminiCheapRoute)];
+
+/** Exact cheap-route caps leave the rest of the Gemini pool eligible. */
+export function cheapModelCapKey(value) {
+  const id = String(value ?? "").trim().toLowerCase();
+  if (geminiCheapModels.includes(id)) return id;
+  const row = rowsById.get(id);
+  return row?.fallbackId && geminiCheapModels.includes(routeId(row)) ? routeId(row) : "";
+}
+
+export const isCheapModelCap = value => Boolean(cheapModelCapKey(value));
+
 /** Exact switches only. Model prefixes must never turn a typo into a provider-wide switch. */
 export function providerModeKey(value) {
   const id = String(value ?? "").trim().toLowerCase();
@@ -981,6 +1013,9 @@ export function isRegionGated(rowOrModelId) {
 export function resolveModelRequest(want, available = [], effort = '') {
   const ids = available.map((m) => m?.modelId ?? m?.id).filter(Boolean);
   if (ids.includes(want)) return want;
+  const row = rowsById.get(want);
+  // Some Antigravity catalogs advertise only the base Helium id and expose its effort separately.
+  if (row?.key === "GEMINI_CHEAP_MODEL" && row.routeId === want && ids.includes(row.id)) return row.id;
   const variants = ids.filter((i) => i.startsWith(`${want}-`) || i.startsWith(`${want}/`) || i.startsWith(`${want}[`));
   if (effort && variants.includes(`${want}[${effort}]`)) return `${want}[${effort}]`;
   return variants.find((i) => /medium\]?$/.test(i)) ?? variants[0] ?? null;
@@ -1738,7 +1773,7 @@ const PACK_WORKERS = [
     color: "emerald",
     modelKey: "GEMINI_CHEAP_MODEL",
     modeId: "default",
-    thinkingOptionId: "low",
+    thinkingOptionId: "medium",
     featureValues: {
       approvalPolicy: "skip",
     },
@@ -1750,7 +1785,7 @@ const PACK_WORKERS = [
     color: "emerald",
     modelKey: "GEMINI_CHEAP_MODEL",
     modeId: "plan",
-    thinkingOptionId: "low",
+    thinkingOptionId: "medium",
     featureValues: {
       approvalPolicy: "skip",
     },

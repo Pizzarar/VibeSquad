@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { GROK_SUB_POOL, OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
-import { roleSpawnProfile } from "../server/spawn-route.mjs";
+import { quotaSnapshot, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { DEFAULT_PACK_PROFILES, LEGACY_PROFILE_ALIASES } from "../server/profiles.mjs";
 import { COUNTERPART_PROFILES, ROLE_FAILOVER_CHAINS, ROLE_PROVIDER_CHAINS } from "../server/provider-failover.mjs";
 import { LEGACY_HOP_PROFILES, LEGACY_ROUTES, ROLE_TABLE, lookupRole, resolveRoute } from "../server/role-route.mjs";
@@ -234,7 +234,7 @@ test("stakes shift the tier: tierA-* -> top, mechanical -> cheap, normal -> role
   assert.equal(resolveRoute({ role: "Pre-check", stakes: "tierA-security" }).model, "gemini-4-neon");
   // Coordinator cheap rungs stay on Gemini and Claude.
   const lm = resolveRoute({ role: "lead", stakes: "mechanical" });
-  assert.deepEqual([lm.provider, lm.model, lm.effort, lm.tier], [A, "gemini-4-hydrogen-low", "medium", "cheap"]);
+  assert.deepEqual([lm.provider, lm.model, lm.effort, lm.tier], [A, "gemini-helium-medium", "medium", "cheap"]);
   const lmA = resolveRoute({ role: "lead", stakes: "mechanical", caps: [A] });
   assert.deepEqual([lmA.provider, lmA.model, lmA.effort, lmA.tier], [C, "claude-haiku-5-5", "low", "cheap"]);
 });
@@ -244,11 +244,36 @@ test("cheap text ranks each role independently of direct caps", () => {
   assert.equal(DEFAULT_TIER_LADDER.opencode, undefined);
   for (const role of ["Implement", "Pre-check", "Work Order"]) {
     const cheap = caps => resolveRoute({ role, stakes: "mechanical", caps });
-    assert.equal(cheap([O, "deepseek"]).model, role === "Pre-check" ? "opencode-go/deepseek-v4.1-flash" : "gemini-4-hydrogen-low");
-    assert.equal(cheap([go]).model, "gemini-4-hydrogen-low");
+    assert.equal(cheap([O, "deepseek"]).model, "gemini-helium-medium");
+    assert.equal(cheap([go]).model, "gemini-helium-medium");
     assert.equal(cheap([go, A, "codex"]).model, "claude-haiku-5-5");
     assert.equal(cheap([go, A, C, "codex"]).capped, true);
   }
+});
+
+test("cheap Gemini stays in its pool through model caps and catalog fallbacks", () => {
+  const helium = "gemini-helium-medium";
+  const hydrogen = "gemini-4-hydrogen-low";
+  const neon = "gemini-4-neon-low";
+  for (const [caps, available, expected] of [
+    [[], [helium, hydrogen, neon], helium],
+    [["gemini-helium"], [helium, hydrogen, neon], hydrogen],
+    [[helium, hydrogen], [helium, hydrogen, neon], neon],
+    [[], [hydrogen, neon], hydrogen],
+    [[], [neon], neon],
+  ]) {
+    const usage = caps.map(id => ({ id, status: "exhausted", usedPct: 100 }));
+    for (const role of ["Pre-check", "Implement", "Review"]) {
+      const quota = quotaSnapshot(usage, [], { stakes: "mechanical", role });
+      assert.deepEqual(quota.caps, caps);
+      const route = roleSpawnProfile(role, {
+        stakes: "mechanical", ...quota, advertisedModels: { [A]: { models: available.map(id => ({ id })) } },
+      });
+      assert.deepEqual([route.profile.provider, route.profile.model], [A, expected], role);
+    }
+  }
+  const capped = roleSpawnProfile("Pre-check", { caps: [A], advertisedModels: {} });
+  assert.equal(capped.profile.model, "opencode-go/deepseek-v4.1-flash");
 });
 
 test("role table: 10 roles, every preferred provider has a ladder and a mode; lookup order", () => {
