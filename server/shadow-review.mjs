@@ -6,6 +6,7 @@ import { isAbsolute, join } from "node:path";
 import { estimateCostUsd, priceFor } from "../runner/adapters/pricing.mjs";
 import { GUEST_ARGV_LIMIT, guestPromptRefusal, guestSeats, parseGuestOutput, runGuestSeat } from "./council-ask.mjs";
 import { createDispatchSlots } from "./dispatch-slots.mjs";
+import { earnedTrustRepositoryRoot } from "./earned-trust.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { budgetPool } from "./provider-budget.mjs";
 import { poolQuota } from "./provider-failover.mjs";
@@ -48,11 +49,12 @@ async function evidence(home, row, git) {
         if (review.verdict !== row.verdict || review.high !== row.high ||
             registryRow(model)?.family !== canonicalFamily(row.reviewerFamily)) return;
         let cwd = created.cwd;
-        // An absolute repository root from A can recover a swept worktree
-        // only when the protected runner path belongs to that repository.
-        if (isAbsolute(row.repo)) {
-          if (!await sameRepoAsRuns(row.repo, [created], git, { allowSwept: true })) return;
-          cwd = row.repo;
+        // A swept review must belong to the registered repository's sanctuary.
+        const team = created.meta.team || labels.team;
+        if (isAbsolute(row.repo) || team) {
+          const root = isAbsolute(row.repo) ? row.repo : earnedTrustRepositoryRoot(home, team, row.repo);
+          if (!root || !await sameRepoAsRuns(root, [created], git, { allowSwept: true })) return;
+          cwd = root;
         }
         const base = labels["vs.review-base"] || (await reviewScope(cwd, row.tip, "", git)).base;
         if (!fullSha(base) || (review.base && !base.startsWith(review.base))) return;

@@ -372,20 +372,43 @@ test("real replay with Tier A and unstamped normal reviews starts no trials", as
   assert.deepEqual(readShadowTrials(f.home), { version: 1, asOf: Date.parse(trust.asOf), trials: {}, events: [] });
 });
 
-test("usage refresh pairs the eleventh real replay unit without changing earned trust", async t => {
+function sweptReplay(t) {
   const f = earnedTrustFixture(t);
+  const previous = process.env.VIBESQUAD_WORKTREES_DIR;
+  process.env.VIBESQUAD_WORKTREES_DIR = join(f.home, "worktrees");
+  t.after(() => {
+    if (previous === undefined) delete process.env.VIBESQUAD_WORKTREES_DIR;
+    else process.env.VIBESQUAD_WORKTREES_DIR = previous;
+  });
+  const unit = (n, range) => f.unit(n, {
+    range, provider: "antigravity-cli", model: "gemini-4-neon", labels: { "vs.review-writers": "claude" },
+  }, { provider: "claude", model: "claude-sonnet-5-5" });
+  for (let n = 1; n <= 10; n++) unit(n);
+  return { ...f, unit };
+}
+
+test("usage refresh pairs a swept eleventh real replay unit without changing earned trust", async t => {
+  const f = sweptReplay(t);
   const { home } = f;
-  f.series(10);
-  let refreshed;
-  const observer = startShadowTrials({ home, prepare: fake,
+  let refreshed, prompt;
+  const run = async (seat, options) => {
+    prompt = options.prompt;
+    return { ok: true, text: JSON.stringify({ result: JSON.stringify({ verdict: "PASS", high: 0, medium: 0, low: 0 }) }) };
+  };
+  const observer = startShadowTrials({ home, prepare: (h, row) => prepareShadow(h, row, { run }),
     subscribe: fn => onUsageRefresh(target => { refreshed = fn(target); }) });
   t.after(observer.stop);
   await observer.ready;
   const [start] = readShadowTrials(home).events;
   assert.equal(start.type, "trial-started");
-  const reviewerId = f.unit(11);
+  const range = f.change("src/cards/list.ts");
+  const reviewerId = f.unit(11, range);
+  f.change("src/cards/list.ts"); // HEAD has advanced since the review.
+  assert.equal(existsSync(join(home, "worktrees", "Example", "unit-11")), false);
   // Refresh the reader's one-minute cache before the filtered export.
   const before = await readEarnedTrust(home, { fresh: true });
+  assert.equal(before.records[10].repo, "Example");
+  assert.equal(before.records[10].eligible, true);
   const { earnedTrust } = await getUsageExport({ home, git: () => "", now: () => Date.UTC(2026, 11, 18), since: "2026-12-17" });
   assert.deepEqual(earnedTrust.groups, before.groups);
   assert.ok(refreshed);
@@ -393,6 +416,7 @@ test("usage refresh pairs the eleventh real replay unit without changing earned 
   const { events } = readShadowTrials(home);
   assert.deepEqual(events.map(e => e.type), ["trial-started", "pair-recorded"]);
   const [, pair] = events;
+  assert.ok(prompt.endsWith(f.git("diff", range.base, range.tip, "--") + "\n"));
   assert.equal(start.triggerUnitId, before.records[9].unitId);
   assert.equal(pair.unitId, before.records[10].unitId);
   assert.equal(pair.authoritative.reviewerId, reviewerId);
@@ -400,6 +424,23 @@ test("usage refresh pairs the eleventh real replay unit without changing earned 
   const after = await readEarnedTrust(home, { fresh: true });
   assert.deepEqual(after.records, before.records);
   assert.deepEqual(after.groups, before.groups);
+});
+
+test("real replay rejects a missing worktree outside the sanctuary or an ambiguous registered root", async t => {
+  const f = sweptReplay(t);
+  f.unit(11);
+  const row = (await f.read()).records[10];
+  assert.equal(row.eligible, true);
+  process.env.VIBESQUAD_WORKTREES_DIR = join(f.home, "other");
+  assert.deepEqual(await prepareShadow(f.home, row), { reason: "review-evidence" });
+
+  process.env.VIBESQUAD_WORKTREES_DIR = join(f.home, "worktrees");
+  const other = join(f.home, "other", "Example");
+  mkdirSync(other, { recursive: true });
+  writeFileSync(join(f.home, "teams.json"), JSON.stringify({ teams: [
+    { id: "squad", paths: [join(f.home, "Example")], lanes: [{ path: other }] },
+  ] }));
+  assert.deepEqual(await prepareShadow(f.home, row), { reason: "review-evidence" });
 });
 
 function guestTrial(t, { git = async () => "+change", run } = {}) {

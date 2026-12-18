@@ -215,14 +215,27 @@ function verdictOf(agent, team, attest, reasons) {
 
 // Resolve managed worktree names against the Squad registry. Never run git in
 // an arbitrary directory supplied by a runner label, or depend on a live branch.
-function repositories(home) {
+function repositoryRoots(home, teamId) {
   const roots = new Map();
   for (const team of json(join(home, "teams.json"), { teams: [] }).teams) {
+    if (teamId !== undefined && team.id !== teamId) continue;
     const paths = [...(team.paths ?? []), ...(team.lanes ?? []).flatMap(l => [...(l.paths ?? []), l.path])];
     const candidates = unique(paths.filter(Boolean).map(p => resolveProjectPath(p, home) ||
       (process.env.VIBESQUAD_ROOT && resolveProjectPath(p, process.env.VIBESQUAD_ROOT))));
     roots.set(team.id, candidates);
   }
+  return roots;
+}
+
+// v1 exposes the basename only. Recover a unique registered root for the
+// original review's team without putting local paths into usage exports.
+export function earnedTrustRepositoryRoot(home, team, repo) {
+  const roots = repositoryRoots(home, team).get(team) ?? [];
+  return only(roots.filter(p => basename(p) === repo));
+}
+
+function repositories(home) {
+  const roots = repositoryRoots(home);
   return unit => {
     const names = unique([...unit.reviews, ...unit.writers].map(a =>
       a.cwd?.replaceAll("\\", "/").match(/\/worktrees\/([^/]+)\/[^/]+\/?$/i)?.[1]));

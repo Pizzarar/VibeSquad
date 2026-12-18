@@ -1,6 +1,6 @@
 # Earned trust shadow events v1
 
-Per10 can read `readShadowTrials(home)` from `server/shadow-trials.mjs` or the
+The @per lead can read `readShadowTrials(home)` from `server/shadow-trials.mjs` or the
 atomic snapshot at `<VS home>/shadow-trials.json`. A missing file means no events.
 The snapshot contains `{version: 1, trials, events}`. Index trials by groupId.
 Each trial retains its trialId, groupId, triggerUnitId, qualifiedAt, repo, area,
@@ -51,7 +51,7 @@ The runner backend strips caller-supplied shadow labels before the hook.
   stops the trial with `malformed-answer`. An unknown dispatch outcome stops it
   with `shadow-interrupted`. Neither causes another paid call.
 
-Per10 owns the seven-day follow-up and the Desk report. No event authorizes a
+The @per lead owns the Desk report and the seven-day follow-up. No event authorizes a
 reviewer switch.
 
 ## Integration
