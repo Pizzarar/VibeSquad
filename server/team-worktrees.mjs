@@ -950,51 +950,135 @@ function extraBaseRefs(repoRoot, git, have) {
   return refs;
 }
 
+// An unpushed local default can include the very work we are judging.
+export function sweepBases({ name, refs }) {
+  return refs.includes(`refs/remotes/origin/${name}`) ? refs.filter(r => r !== `refs/heads/${name}`) : refs;
+}
+
+// A throttled fetch attempt is not proof of success. Require the actual origin
+// tip in a recent FETCH_HEAD before crediting rewritten history (idea-2792).
+function freshOrigin(repoRoot, ref, git) {
+  try {
+    const path = resolve(repoRoot, git(["rev-parse", "--git-common-dir"], repoRoot).trim(), "FETCH_HEAD");
+    const age = Date.now() - statSync(path).mtimeMs;
+    if (age < -1000 || age >= FETCH_THROTTLE_MS) return null;
+    const tip = git(["rev-parse", "--verify", ref], repoRoot).trim();
+    if (!/^[a-f0-9]{40,64}$/.test(tip)) return null;
+    const branch = ref.slice("refs/remotes/origin/".length);
+    return readFileSync(path, "utf8").split("\n").some(line =>
+      line.startsWith(tip + "\t") && line.includes("\tbranch '" + branch + "' of ")) ? tip : null;
+  } catch {
+    return null;
+  }
+}
+
+// git cherry omits merges, including unique conflict resolutions. Index paths
+// once per upstream tip, then compare candidate first-parent patches in full.
+// NUL separates records (never part of a filename). Limit expensive comparisons
+// on hot files. Exhausting a bound or losing any probe keeps the worktree.
+function matchingPatches(repoRoot, head, tip, git, cache) {
+  const run = (args, opts) => git(args, repoRoot, opts);
+  const changes = (range, limit) => {
+    const log = run(["log", "--diff-merges=first-parent", "--no-renames", "--name-only", "--format=%x00%H", `--max-count=${limit}`, range]);
+    return log.split("\0").slice(1).map(record => {
+      const [id, ...files] = record.trimEnd().split("\n");
+      if (!/^[a-f0-9]{40,64}$/.test(id)) throw new Error("invalid commit");
+      return [id, files.join("\n")];
+    });
+  };
+  const patch = (id) => {
+    const buf = run(["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", id + "^1", id], { buffer: true });
+    // Ignore blob ids and hunk offsets, preserving modes, binary data, context,
+    // CRs, indentation and missing-newline markers (unlike patch-id alone).
+    return buf.toString("latin1").replace(/^index [a-f0-9]+\.\.[a-f0-9]+/gm, "index")
+      .replace(/^@@ -\d+(,\d+)? \+\d+(,\d+)? @@/gm, "@@ -$1 +$2 @@");
+  };
+  const mine = changes(tip + ".." + head, 101);
+  if (!mine.length || mine.length > 100) return false;
+  const key = "paths:" + tip;
+  if (!cache.has(key)) {
+    const index = new Map();
+    for (const [id, files] of changes(tip, TREE_SCAN_MAX)) {
+      if (!index.has(files)) index.set(files, []);
+      index.get(files).push(id);
+    }
+    cache.set(key, index);
+  }
+  const upstream = new Set(run(["rev-list", head + ".." + tip]).trim().split("\n"));
+  let budget = 100;
+  for (const [id, files] of mine) {
+    const want = patch(id);
+    if (!want) return false;
+    const match = cache.get(key).get(files)?.find(c => upstream.has(c) && --budget >= 0 && patch(c) === want);
+    if (!match) return false;
+    upstream.delete(match);
+  }
+  return true;
+}
+
 /**
  * Is commit `head` merged into any of `refs`? In order: ancestry (fast-forward and merge-commit PRs), a tree match (head's
  * tree equals a commit on the default branch: squash merges), then `git cherry` (every non-merge commit patch-equivalent
  * upstream: cherry-picks, rebase merges). Any git error reads as not merged (fail closed). Returns { merged, how, ref }.
  */
 export function mergedStatus(repoRoot, head, refs, { git = defaultGit, treeCache = new Map() } = {}) {
-  if (!head || !refs?.length) return { merged: false, how: null, ref: null };
+  const no = { merged: false, how: null, ref: null };
+  if (!head || !refs?.length) return no;
   for (const ref of refs) {
-    if (tryGit(git, ["merge-base", "--is-ancestor", head, ref], repoRoot) !== null) return { merged: true, how: "ancestor", ref };
+    try {
+      git(["merge-base", "--is-ancestor", head, ref], repoRoot);
+      return { merged: true, how: "ancestor", ref };
+    } catch (e) {
+      if (e?.status !== 1 || e.signal) return no;
+    }
+  }
+  const tips = new Map();
+  for (const ref of refs) {
+    const tip = ref.startsWith("refs/remotes/origin/") ? freshOrigin(repoRoot, ref, git) : ref;
+    if (tip) tips.set(ref, tip);
   }
   const tree = tryGit(git, ["rev-parse", `${head}^{tree}`], repoRoot)?.trim();
-  if (tree) {
-    for (const ref of refs) {
-      let byTree = treeCache.get(ref);
-      if (!byTree) {
-        const out = tryGit(git, ["log", "--format=%T %H", `--max-count=${TREE_SCAN_MAX}`, ref], repoRoot);
-        // A failed (or step-timed-out) scan is not cached: an empty index would hide every tree match for the rest of the
-        // repo's worktrees (Review-Gemini 1043 r1 #3). This head just gets no tree match (fail closed); the next one rescans.
-        if (out === null) continue;
-        byTree = new Map(); // tree -> commits on ref carrying it
-        for (const line of out.split(/\r?\n/)) {
-          const [t, c] = line.trim().split(" ");
-          if (t && c) byTree.set(t, [...(byTree.get(t) ?? []), c]);
-        }
-        treeCache.set(ref, byTree);
+  if (!tree) return no;
+  for (const [ref, tip] of tips) {
+    let byTree = treeCache.get(tip);
+    if (!byTree) {
+      const out = tryGit(git, ["log", "--format=%T %H", `--max-count=${TREE_SCAN_MAX}`, tip], repoRoot);
+      // A failed (or step-timed-out) scan is not cached: an empty index would hide every tree match for the rest of the
+      // repo's worktrees (Review-Gemini 1043 r1 #3). This head just gets no tree match (fail closed); the next one rescans.
+      if (out === null) return no;
+      byTree = new Map(); // tree -> commits on ref carrying it
+      for (const line of out.split(/\r?\n/)) {
+        const [t, c] = line.trim().split(" ");
+        if (t && c) byTree.set(t, [...(byTree.get(t) ?? []), c]);
       }
-      // The matching commit must not be one head already contains: an empty commit, or work reverted back to the fork
-      // point, has the base's tree but merged nothing. A merge-base error skips the commit (fail closed).
-      for (const c of (byTree.get(tree) ?? []).slice(0, 8)) {
-        const mb = tryGit(git, ["merge-base", c, head], repoRoot)?.trim();
-        if (mb && mb !== c) return { merged: true, how: "tree", ref };
-      }
+      treeCache.set(tip, byTree);
+    }
+    // The matching commit must not be one head already contains: an empty commit, or work reverted back to the fork
+    // point, has the base's tree but merged nothing. A merge-base error skips the commit (fail closed).
+    for (const c of (byTree.get(tree) ?? []).slice(0, 8)) {
+      const mb = tryGit(git, ["merge-base", c, head], repoRoot)?.trim();
+      if (!mb) return no;
+      if (mb !== c) return { merged: true, how: "tree", ref };
     }
   }
   // git cherry last: it patch-ids every upstream commit since the fork point, the slow check on old branches.
-  for (const ref of refs) {
+  for (const [ref, tip] of tips) {
     const out = tryGit(git, ["cherry", ref, head], repoRoot);
-    if (out === null) continue;
+    if (out === null) return no;
     const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    if (lines.length && lines.every((l) => l.startsWith("- "))) return { merged: true, how: "cherry", ref };
+    if (lines.some(l => !l.startsWith("- "))) continue;
+    try {
+      if (matchingPatches(repoRoot, head, tip, git, treeCache)) {
+        return { merged: true, how: lines.length ? "cherry" : "merge-patch", ref };
+      }
+    } catch {
+      return no;
+    }
   }
   // idea-978: a squash merge whose base later moved on (tree differs) and whose commits were folded into one (cherry sees
   // no equivalent per commit): compare the branch's combined fork-point diff with each base commit's patch-id. Offline.
-  for (const ref of refs) {
-    if (squashPatchMatch(repoRoot, head, ref, git, treeCache)) return { merged: true, how: "squash-patch", ref };
+  for (const [ref, tip] of tips) {
+    if (squashPatchMatch(repoRoot, head, tip, git, treeCache)) return { merged: true, how: "squash-patch", ref };
   }
   return { merged: false, how: null, ref: null };
 }
@@ -1682,7 +1766,7 @@ export function sweepMergedWorktrees(
   };
   say({ type: "start", repoRoot: repoRootAbs }); // before the (throttled, 30s-bounded) fetch in detectDefaultBranch
   const def = targetRefs ? { name: targetBranch ?? null, refs: targetRefs } : detectDefaultBranch(repoRoot, { git, preferred: targetBranch });
-  const testRefs = distinctRefs(repoRoot, def.refs, git);
+  const testRefs = distinctRefs(repoRoot, targetRefs ?? sweepBases(def), git);
   const wts = listRepoWorktrees(repoRoot, { git });
   const treeCache = new Map();
   const liveKnown = Array.isArray(liveCwds);
@@ -1714,6 +1798,14 @@ export function sweepMergedWorktrees(
       if (wt.branch && (PROTECTED_BRANCHES.has(wt.branch.toLowerCase()) || wt.branch === def.name)) return keep("default-branch");
       if (!def.refs.length) return keep("no-default-branch");
 
+      const pinned = () => {
+        try {
+          return !!lstatSync(join(wt.path, ".vs-keep"), { throwIfNoEntry: false });
+        } catch {
+          return true;
+        }
+      };
+      if (pinned()) return keep("pinned");
       // Cheap checks first; git status (worktreeDirt) runs only on a merged candidate.
       if (isFreshWorktree(wt.path, now, freshGraceMs)) return keep("fresh");
       if (liveKnown && cwdHoldsWorktree(wt.path, liveCwds)) return keep("live-cwd");
@@ -1731,7 +1823,10 @@ export function sweepMergedWorktrees(
       if (step.timedOut) return keep("step-timeout");
       r.clean = dirt.clean;
       if (dirt.buildOutput.length) r.buildOutput = dirt.buildOutput;
-      if (!dirt.clean) return keep(dirt.error ? "unreadable" : "dirty");
+      if (!dirt.clean) {
+        Object.assign(r, { merged: false, mergedBy: null });
+        return keep(dirt.error ? "unreadable" : "dirty");
+      }
       if (sizes) r.bytes = dirBytesNoFollow(wt.path);
       if (!apply) {
         r.action = "would-remove";
@@ -1763,6 +1858,7 @@ export function sweepMergedWorktrees(
         if (!Array.isArray(fresh)) return keep("hold-cwd-unknown");
         if (cwdHoldsWorktree(wt.path, fresh)) return keep("in-use-no-commits");
       }
+      if (pinned()) return keep("pinned");
       // The removal itself uses plain git (its own timeout): a `git worktree remove` killed half way would leave a half-deleted
       // tree that reads dirty forever. The build-output delete and link walk stop at the step deadline (nothing removed then).
       const res = removeSweptWorktree(repoRoot, wt.path, { git, buildOutput: dirt.buildOutput, deadline: step.deadline });

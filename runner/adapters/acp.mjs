@@ -16,7 +16,7 @@ import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, resolveModelRequest, registryRow, PROVIDERS, customProviders } from '../../server/provider-registry.mjs';
 import { physical, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
-import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
+import { usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
 import { CODEX_GATE_MARK_ENV, codexGateEnv, probeCodexHookTrust, verifyCodexHookTrust } from '../codex-hook.mjs';
@@ -327,9 +327,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env, { cwd });
       // acp-mid-turn-drain-gate: the $SHELL gate judges each command the agent hands its shell (drain veto for every role when the
       // runner has a drain file, R6 for workers). Only on a runner-built env (agentEnv copy); `env` undefined = the inherited env.
-      const sourceGuard = isLeadAgent(meta, env);
+      const sourceGuard = usesSourceGuard(meta, env);
       const worker = isWorkerAgent(meta, env);
-      if ((worker || sourceGuard) && !env?.VS_ROLE) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
+      const role = meta.role ?? meta.labels?.role;
+      if ((worker || sourceGuard) && !env?.VS_ROLE && role) env = { ...(env ?? process.env), VS_ROLE: role };
       const gate = commandHook !== 'permission' && Boolean(env) && (Boolean(drainFile) || worker || sourceGuard);
       if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate, drainFile });
       if (env && editPermissionConfig && (sourceGuard || worker)) guardEditPermissions(env, editPermissionConfig, cwd, worker);

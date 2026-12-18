@@ -10,6 +10,7 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { accessSync, chmodSync, constants, copyFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { sourceCommandRefusal } from '../runner/source-guard.mjs';
 import { agentEnv } from '../runner/runner.mjs';
 import { applyGitShim, findViolation, GIT_GLOBAL_VALUE_OPTS, GIT_SAFE_BUILTINS, GIT_SHIM_DIR, GIT_SHIM_MARKER, GIT_SHIM_NODE_ENV, GIT_WRITE_VERBS, gitArgvViolation, isGitShimDir, isSourceShimDir, SOURCE_SHIM_DIR, scratchRootsOf, splitAlias } from '../runner/git-guard.mjs';
 
@@ -231,12 +232,139 @@ test('hook (findViolation) refuses the R17 shared-branch writes too: one classif
   }
 });
 
-test('lead source shim leaves commits and clean git merges available', { skip: !posix }, () => {
+const commit = ['commit', '--allow-empty', '-m', 'idea-2793'];
+const hooks = ['-c', 'core.hooksPath=' + path.resolve(import.meta.dirname, '../.githooks')];
+function commitRefused(result) {
+  assert.equal(result.status, 77, result.stderr);
+  assert.match(result.stderr, /commit in a worktree: vs worktree create <unit>/);
+}
+
+test('R17: all non-worker agents commit in linked worktrees, the owner can commit in main', { skip: !posix }, () => {
   const before = head(MAIN);
-  passed(run(MAIN, ['commit', '--allow-empty', '-m', 'lead commit'], leadEnv));
-  passed(run(MAIN, ['merge', '--ff-only', 'HEAD'], leadEnv));
+  for (const role of ['lead', 'brainstorm', 'former-lead', undefined]) {
+    const env = agentEnv('rn-2793', { role }, base);
+    commitRefused(run(MAIN, commit, env));
+  }
+  commitRefused(run(MAIN, ['-c', 'alias.ci=commit', 'ci', '--allow-empty', '-m', 'alias'], leadEnv));
+  commitRefused(run(MAIN, ['commit', '--amend', '--no-verify', '--no-edit'], leadEnv));
+  commitRefused(run(MAIN, [...commit, '--dry-run', '--no-dry-run'], leadEnv));
+  assert.doesNotMatch(run(MAIN, ['commit', '--dry-run'], leadEnv).stderr, /git-guard/);
+  passed(run(WT, commit, leadEnv));
   assert.equal(run(MAIN, ['restore', '--', 'src/change'], leadEnv).status, 77);
+  assert.equal(head(MAIN), before);
+  const owner = { ...base, PATH: baseNoShim };
+  for (const k of Object.keys(owner)) if (/^(VS_|PASEO_)/.test(k)) delete owner[k];
+  passed(spawnSync('git', [...hooks, ...commit], { cwd: MAIN, env: owner, encoding: 'utf8' }));
   assert.notEqual(head(MAIN), before);
+});
+
+test('R17: installed pre-commit covers agents running Git without either shim', { skip: !posix }, () => {
+  const bin = path.join(root, 'hook-bin');
+  mkdirSync(bin);
+  symlinkSync(accountNode, path.join(bin, 'node'));
+  const env = { ...base, PATH: bin + ':' + baseNoShim, VS_AGENT_ID: 'rn-direct' };
+  delete env.VS_ROLE;
+  const before = head(MAIN);
+  const direct = (cwd, args) => spawnSync('git', [...hooks, ...args, ...commit], { cwd, env, encoding: 'utf8' });
+  for (const r of [direct(MAIN, []), direct(WT, ['--git-dir', path.join(MAIN, '.git'), '--work-tree', WT])]) {
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /commit in a worktree: vs worktree create <unit>/);
+  }
+  assert.equal(head(MAIN), before);
+  passed(direct(WT, []));
+});
+
+test('R17: lead commits follow the effective git dir, independent of the work tree', { skip: !posix }, () => {
+  const before = head(MAIN);
+  const gd = path.join(MAIN, '.git');
+  commitRefused(run(WT, ['-C', MAIN, ...commit], leadEnv));
+  commitRefused(run(MAIN, ['--work-tree', WT, ...commit], leadEnv));
+  commitRefused(run(MAIN, ['--git-dir=.git', `--work-tree=${WT}`, ...commit], leadEnv));
+  commitRefused(run(WT, ['--git-dir', gd, '--work-tree', WT, ...commit], leadEnv));
+  commitRefused(run(WT, commit, leadEnv, { GIT_DIR: gd, GIT_WORK_TREE: WT }));
+  commitRefused(run(PLAIN, commit, leadEnv, { GIT_DIR: '../repo/.git' }));
+  passed(run(MAIN, commit, leadEnv, { GIT_DIR: WT_GITDIR, GIT_WORK_TREE: WT }));
+  assert.equal(head(MAIN), before);
+});
+
+test('R17: only real pending parents can pass the command, PATH and pre-commit checks', { skip: !posix }, () => {
+  const repo = path.join(root, 'merge-check');
+  git(root, 'init', '-q', '-b', 'master', repo);
+  git(repo, 'config', 'user.email', 't@example.com');
+  git(repo, 'config', 'user.name', 't');
+  git(repo, ...commit);
+  const ancestor = head(repo);
+  git(repo, ...commit);
+  const before = head(repo);
+  git(repo, 'switch', '-qc', 'topic');
+  git(repo, ...commit);
+  const parent = head(repo);
+  git(repo, 'switch', '-q', 'master');
+  git(repo, 'merge', '--no-ff', '--no-commit', 'topic');
+  const headFile = path.join(repo, '.git', 'MERGE_HEAD');
+  const msgFile = path.join(repo, '.git', 'MERGE_MSG');
+  const msg = readFileSync(msgFile);
+  const bin = path.join(root, 'merge-bin');
+  mkdirSync(bin);
+  symlinkSync(accountNode, path.join(bin, 'node'));
+  const direct = (role = 'lead') => spawnSync('git', [...hooks, 'commit', '-m', 'finish'], {
+    cwd: repo, encoding: 'utf8', env: { ...base, PATH: bin + ':' + baseNoShim, VS_AGENT_ID: 'rn-direct', VS_ROLE: role },
+  });
+  const check = () => sourceCommandRefusal('git commit --no-edit', { cwd: repo, env: leadEnv });
+  rmSync(msgFile);
+  for (const heads of [parent, before, ancestor, parent + '\n' + ancestor, 'f'.repeat(40), git(repo, 'rev-parse', 'HEAD^{tree}'), 'HEAD']) {
+    writeFileSync(headFile, heads + '\n');
+    assert.match(check(), /commit in a worktree/, heads);
+    commitRefused(run(repo, commit, leadEnv));
+    const result = direct();
+    assert.notEqual(result.status, 0, heads);
+    assert.match(result.stderr, /commit in a worktree/, heads);
+    assert.equal(head(repo), before);
+    writeFileSync(msgFile, msg);
+  }
+  writeFileSync(headFile, parent + '\n');
+  assert.equal(check(), null);
+  assert.match(direct('worker').stderr, /commit in a worktree/);
+  passed(direct());
+  assert.equal(git(repo, 'rev-parse', 'HEAD^2'), parent);
+});
+
+test('R17: commit-tree and branch update-ref follow the target repository for all agents', { skip: !posix }, () => {
+  const tree = git(WT, 'rev-parse', 'HEAD^{tree}');
+  for (const env of [leadEnv, workerEnv]) {
+    for (const args of [['commit-tree', tree, '-m', 'plumbing'], ['update-ref', '-m', 'reason', 'refs/heads/test-ref', 'HEAD']]) {
+      const cmd = 'git ' + args.join(' ');
+      assert.match(sourceCommandRefusal(cmd, { cwd: MAIN, env }), /commit in a worktree/);
+      assert.equal(sourceCommandRefusal(cmd, { cwd: WT, env }), null);
+      const deny = env === workerEnv ? refused : commitRefused;
+      deny(run(MAIN, args, env));
+      deny(run(WT, ['--git-dir', path.join(MAIN, '.git'), '--work-tree', WT, ...args], env));
+      passed(run(WT, args, env));
+    }
+  }
+  for (const cmd of ['git update-ref HEAD abc', 'git update-ref --stdin', 'git update-ref -d refs/heads/other',
+    'git update-ref refs/heads/master $(git commit-tree HEAD^{tree} -m x)']) {
+    assert.match(sourceCommandRefusal(cmd, { cwd: MAIN, env: leadEnv }), /commit in a worktree/);
+  }
+  assert.equal(sourceCommandRefusal('git update-ref refs/remotes/origin/topic HEAD', { cwd: MAIN, env: leadEnv }), null);
+});
+
+test('R17: lead can fast-forward, finish a stopped merge and push to a local bare remote', { skip: !posix }, () => {
+  const remote = path.join(root, 'remote.git');
+  git(root, 'init', '--bare', remote);
+  const unit = path.join(root, 'unit-merge');
+  git(MAIN, 'worktree', 'add', '-q', '-b', 'unit-merge', unit);
+  passed(run(unit, commit, leadEnv));
+  passed(run(MAIN, ['merge', '--ff-only', 'unit-merge'], leadEnv));
+  assert.equal(head(MAIN), head(unit));
+  passed(run(unit, commit, leadEnv));
+  passed(run(MAIN, ['merge', '--no-ff', '--no-commit', 'unit-merge'], leadEnv));
+  refused(run(MAIN, ['commit', '--no-edit'], workerEnv));
+  passed(run(MAIN, ['commit', '--no-edit'], leadEnv));
+  assert.equal(git(MAIN, 'rev-parse', 'HEAD^2'), head(unit));
+  passed(run(MAIN, ['push', remote, 'HEAD:refs/heads/master'], leadEnv));
+  assert.equal(git(remote, 'rev-parse', 'master'), head(MAIN));
+  commitRefused(run(MAIN, commit, leadEnv));
 });
 
 // ---- idea-1167: every VibeSquad shim copy on the inherited PATH is dropped, not only this module's ----
@@ -301,7 +429,7 @@ test('1127T T2: isGitShimDir opens `git` once and checks that fd: dir, symlinks,
   assert.equal(isGitShimDir(unreadable), true, 'the same file once readable');
 });
 
-test('1167: a lead (any non-worker role) whose PATH carries a FOREIGN shim copy loses the worker shim and its main-checkout commit runs', { skip: !posix }, () => {
+test('1167: a FOREIGN worker shim is replaced by the non-worker guard', { skip: !posix }, () => {
   const inherited = { ...base, PATH: [foreignShim, GIT_SHIM_DIR, ...base.PATH.split(':'), foreignShim].join(':') };
   for (const meta of [{ role: 'lead' }, { role: 'brainstorm' }, {}, { labels: { role: 'lead' } }]) {
     const e = agentEnv('rn-1167', meta, inherited);
@@ -312,8 +440,8 @@ test('1167: a lead (any non-worker role) whose PATH carries a FOREIGN shim copy 
   }
   const lead = agentEnv('rn-1167-lead', { role: 'lead' }, inherited);
   const before = head(MAIN);
-  passed(run(MAIN, ['commit', '--allow-empty', '-m', 'lead commit under a foreign shim'], lead));
-  assert.notEqual(head(MAIN), before);
+  commitRefused(run(MAIN, commit, lead));
+  assert.equal(head(MAIN), before);
 });
 
 test('1167: a worker with a foreign copy on PATH gets exactly one shim, its own, first, and is still gated', { skip: !posix }, () => {

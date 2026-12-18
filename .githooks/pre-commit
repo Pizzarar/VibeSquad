@@ -1,7 +1,10 @@
 #!/bin/sh
 # VibeSquad verdict gate (idea-883): a conflicted merge's final `git commit` skips pre-merge-commit, so it is checked here.
-# Ordinary commits (no MERGE_HEAD) exit at once without starting node.
-mh=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null) || exit 0
-[ -f "$mh" ] || exit 0
+gd=$(git rev-parse --absolute-git-dir) || exit 1
 here=$(cd "$(dirname "$0")" && pwd) || exit 1
+# R17 also checks agent merge completions before the verdict gate.
+if [ -n "${VS_AGENT_ID:-}${PASEO_AGENT_ID:-}${VS_AGENT_TOKEN:-}${VS_ROLE:-}" ]; then
+  GIT_DIR="$gd" NODE_OPTIONS= node "$here/../runner/git-guard-check.mjs" --pre-commit || exit 1
+fi
+[ -f "$gd/MERGE_HEAD" ] || exit 0
 exec node "$here/../server/push-guard.mjs" pre-merge-commit

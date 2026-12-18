@@ -9,6 +9,7 @@ import { PassThrough } from "node:stream";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { SOURCE_SHIM_DIR } from "../runner/git-guard.mjs";
 import { HOOK_ONLY_SPAWN_LABELS, Runner, agentEnv, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from "../runner/runner.mjs";
 import { createServer as createRunnerServer, hubLaneReader, teamLogWriter, writeDiscovery } from "../runner/server.mjs";
 import { createClaudeAdapter } from "../runner/adapters/claude.mjs";
@@ -880,7 +881,7 @@ test("X1d R1 H1 guard: a leftover VS_AGENT_TOKEN with the id cleared, or an id w
 test("plugin-log-leak: agentEnv drops an inherited VS_PLUGIN_LOG so an agent's plugin logs to stdout like its own process", () => {
   const env = agentEnv("rn-child", { team: "sq" }, { PATH: "x", VS_PLUGIN_LOG: "stderr" }, {});
   assert.equal(env.VS_PLUGIN_LOG, undefined);
-  assert.equal(env.PATH, "x");
+  assert.equal(env.PATH, process.platform === "win32" ? "x" : `${SOURCE_SHIM_DIR}:x`);
 });
 
 // ---- idea-1214 (DESIGN_1214_ROUTE_BOUNDARY.md option b): agents spawn only via the VS server ----

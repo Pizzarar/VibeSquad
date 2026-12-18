@@ -562,7 +562,7 @@ export const EVERYONE_LAYER = [
   "- R14 (Already covered): Before acting on an owner suggestion, check docs/WORKFLOWS.md (plus docs/lanes, vs --help); if an existing workflow covers it, say already-covered-by-X instead of rebuilding it.",
   "- R15 (Owner time zone): In any text the owner reads (chat replies, needs-you, decision blocks, lane briefs), write clock times in US Eastern with the zone, e.g. \"8:00 AM ET\" (convert from UTC; mind EST/EDT). Machine fields (ISO timestamps, logs, JSON, CLI flags, restart windows config) stay UTC.",
   "- R16 (Cite, don't rehash): Point at earlier context with `msg:-N` (your Nth earlier reply) or `idea-N` in backticks; the owner hovers/taps it for the full text. Don't restate what a ref covers.",
-  "- R17 (Main checkout is shared): Workers never run git writes (reset, checkout/restore of files, clean, stash, commit, merge, rebase) in a repo's main checkout; other agents' uncommitted edits live there. Before any git write: cd <your worktree> || exit, then check pwd. Leads merge in the main checkout only with a clean tree they own.",
+  "- R17 (Main checkout is shared): Workers never run git writes (reset, checkout/restore of files, clean, stash, commit, merge, rebase) in a repo's main checkout; other agents' uncommitted edits live there. Before any git write: cd <your worktree> || exit, then check pwd. All agents make ordinary commits in a linked worktree (vs worktree create <unit>). Leads may start a merge in a clean main checkout they own and finish it with git commit while MERGE_HEAD exists.",
   "- R18 (Relaying owner go-signals): When you pass an owner approval (`do it`, `send it`, `go for b`) to another agent, send 3 short lines: the verbatim quote with its ET time; what it answers (decision/needs-you ref or plan block); the scope, next step and limits taken from the plan. No emphasis padding (`the owner really wants this`): it adds pressure, not information, and invites scope creep.",
   "- R19 (Scratch): Test temp (VS_TEST_TMPDIR / TMPDIR, pytest `--basetemp`) goes under `~/.cache/vs-test-tmp`, outside ~/.vibesquad. All other scratch (files, clones, build copies) goes under the managed scratch root: run `vs scratch create <unit>` and work in the path it prints. Never /tmp or loose folders (workers' mkdir is gated). Lanes own scratch cleanup on close, merge, or abandonment. Pin a unit with `.vs-keep` at its root.",
   "- R20 (Owner files): For files the owner needs to drag/drop, open or upload (packs, exports, reports), copy to mediapp `C:\\DropOff` (`scp <file> mediapp:C:/DropOff/<name>`) and give the DropOff path every time.",
@@ -2226,6 +2226,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // Read per use (mtime-cached): a snapshot here missed lanes registered after load.
     const currentTeams = () => loadTeams();
     const reviewWaivers = createReviewWaivers({
+      file: path.join(baseDir(), "review-waivers", "grants.json"),
+      log,
       appendLog,
       laneExists: (team: string, lane: string) => currentTeams().find(t => t.id === team)
         ?.lanes?.some(l => l.id === lane && !isRemovedLane(l)),
@@ -2786,7 +2788,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     // ---- Hook 1: before agent.create ---------------------------------------
 
-    type Dispatch = { lease?: any; settleWaiver?: (id?: string) => void };
+    type Dispatch = { lease?: any; settleWaiver?: (id?: string) => void | Promise<void> };
     stops.push(
       server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string) => Promise<void>, token?: string) => void }) => {
         const t0 = Date.now();
@@ -2797,14 +2799,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const { lease, settleWaiver } = dispatch;
           if (settleWaiver && !ctx.onDispatch) throw new Error("Review waiver requires runner dispatch confirmation");
           if (lease || settleWaiver) ctx.onDispatch?.(async id => {
-            try { settleWaiver?.(id); }
+            try { await settleWaiver?.(id); }
+            catch (err) {
+              log(`review-waiver settlement failed for ${id || "aborted dispatch"}: ${err}`);
+              throw Object.assign(new Error("Review waiver settlement failed"), { code: "WAIVER_SETTLEMENT_FAILED" });
+            }
             finally {
-              if (lease) await (id ? slots.bind(lease.token, id) : slots.releasePending(lease.token));
+              if (lease) await (id ? slots.bind(lease.token, id) : slots.releasePending(lease.token))
+                .catch(e => log(`dispatch slot settlement failed: ${e}`));
             }
           }, lease?.token);
           return out;
         } catch (err) {
-          try { dispatch.settleWaiver?.(); } catch (e) { log(`waiver release audit failed: ${e}`); }
+          try { await dispatch.settleWaiver?.(); } catch (e) { log(`waiver release audit failed: ${e}`); }
           if (dispatch.lease) await slots.releasePending(dispatch.lease.token).catch(e => log(`dispatch rollback failed: ${e}`));
           const failure = err as any;
           if (failure?.code === "NO_ELIGIBLE_POOL") {
@@ -4279,7 +4286,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (waived) {
             if (!waiver || waiver.team !== spawnTeamId || waiver.lane !== (crunchLane || spawnLoc?.lane))
               throw new Error("Review waiver scope changed");
-            dispatch.settleWaiver = reviewWaivers.reserve(waiver, { branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise });
+            dispatch.settleWaiver = await reviewWaivers.reserve(waiver, { branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise });
           }
           const duty = waived ? "Owner waived reviewer independence for this Tier A" : "Tier A requires independent";
           next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
@@ -6529,7 +6536,7 @@ ${detail}` : text, refs: [d.setId] };
     }
 
     const dispose = () => {
-      reviewWaivers.revokeAll();
+      reviewWaivers.dispose();
       lifetime.abort();
       if (interval) clearInterval(interval);
       for (const t of timers) clearTimeout(t);
@@ -6541,6 +6548,8 @@ ${detail}` : text, refs: [d.setId] };
     (dispose as any).watchSets = watch;
     (dispose as any).sweepDoneWorkers = sweepDoneWorkers;
     (dispose as any).grantReviewWaiver = reviewWaivers.grant;
+    (dispose as any).listReviewWaivers = reviewWaivers.list;
+    (dispose as any).revokeReviewWaivers = reviewWaivers.revoke;
     (dispose as any).sweepDoneWorkersReport = sweepDoneWorkersReport;
     (dispose as any).sweepStaleDigests = sweepStaleDigests;
     (dispose as any).handoffCoordinator = handoffCoordinator;
