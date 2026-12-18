@@ -1739,7 +1739,7 @@ async function r7Harness(env, sendImpl) {
     rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
     listAgents: async () => [...agents.values()], getAgent: async (id) => agents.get(id) ?? null,
     setLabels: async (id, labels) => { const c = agents.get(id); if (c) c.labels = { ...c.labels, ...labels }; },
-    sendMessage: async (id, text) => { sends.push({ id, text }); return await sendImpl(sends.length); },
+    sendMessage: async (id, text) => { sends.push({ id, text }); return await sendImpl(sends.length, id, text); },
     createAgent: async (p) => { const c = { id: `spawned-${created.length + 1}`, title: p.title, provider: p.config.provider, model: p.config.model, cwd: p.cwd, status: "idle", labels: { ...p.labels }, prompt: p.prompt }; created.push(c); agents.set(c.id, c); return c; },
     deleteHeartbeat: async () => {}, appendLog: () => {},
   });
@@ -1801,12 +1801,84 @@ test("B7 r7: after a failed adoption send the next chat turn carries the retaine
   }
 });
 
-test("B7 r7: both production send adapters surface failure as {ok:false} (source-level; callers ignore the result)", async () => {
+// B7 r8: the hook adapter swallows transport errors (and agent-duties.ts is not touched), so delivery is observed at the transport.
+async function swallowingHookSend(failFirst) {
+  const { runnerPaseoFacade } = await import("../server/backend/runner-hooks.mjs");
+  const delivered = []; let n = 0;
+  const backend = { sendAgentPrompt: async (id, text) => { n++; if (n <= failFirst) throw new Error("transport down"); delivered.push({ id, text }); } };
+  const paseo = runnerPaseoFacade(backend, {});
+  // Exactly the hook adapter's shape: log and swallow, return nothing.
+  const send = async (_n, id, text) => { await paseo.agents.ref(id).send(text).catch(() => {}); };
+  return { send, delivered };
+}
+
+async function withHome(env, fn) {
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  try { await fn(); } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  }
+}
+
+test("B7 r8: swallowing hook adapter: failure observed, rerun retries the same block, exactly once after success", async () => {
+  const env = pilotEnv();
+  await withHome(env, async () => {
+    const t = await swallowingHookSend(1);
+    const h = await r7Harness(env, t.send);
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 }); // transport rejects; adapter swallows
+    assert.equal(t.delivered.length, 0);
+    assert.equal(h.sends.filter((s) => s.id === "spawned-1").length, 1);
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(h.logPath, "");
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 }); // retry
+    const toSucc = h.sends.filter((s) => s.id === "spawned-1");
+    assert.equal(toSucc.length, 2);
+    assert.equal(toSucc[1].text, toSucc[0].text);
+    assert.match(toSucc[1].text, /R7-PRED-DECISION/);
+    assert.equal(t.delivered.length, 1);
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    assert.equal(h.sends.filter((s) => s.id === "spawned-1").length, 2, "no resend after confirmed success");
+    assert.equal(t.delivered.length, 1);
+  });
+});
+
+test("B7 r8: swallowing hook adapter: failed adoption send is carried by the next chat turn", async () => {
+  const env = pilotEnv();
+  await withHome(env, async () => {
+    const t = await swallowingHookSend(99);
+    const h = await r7Harness(env, t.send);
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    const { preparePilotChat } = await import("../server/lead-handoff.mjs");
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(h.logPath, "");
+    const p = preparePilotChat(h.agents.get("spawned-1"), [], "hi", { rootDir: env.dir, baseHome: env.vsHome });
+    assert.match(p.text, /R7-PRED-DECISION/);
+  });
+});
+
+test("B7 r8: swallowing hook adapter: a successful send is delivered exactly once and not retried", async () => {
+  const env = pilotEnv();
+  await withHome(env, async () => {
+    const t = await swallowingHookSend(0);
+    const h = await r7Harness(env, t.send);
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    assert.equal(t.delivered.filter((d) => d.id === "spawned-1").length, 1);
+  });
+});
+
+test("B7 r8: the HTTP adapter and the transport observer both surface failure; agent-duties.ts is untouched", async () => {
   const { readFileSync } = await import("node:fs");
   const http = readFileSync(new URL("../server/lead-handoff.mjs", import.meta.url), "utf8");
-  const hook = readFileSync(new URL("../server/hooks/agent-duties.ts", import.meta.url), "utf8");
   assert.match(http, /\(e\) => \(\{ ok: false, error: String\(e\?\.message \?\? e\) \}\)/);
   assert.match(http, /return \{ ok: false, error: "runner not connected" \}/);
-  assert.match(hook, /return \{ ok: false, error: String\(\(e as any\)\?\.message \?\? e\) \}/);
-  assert.match(hook, /return \{ ok: false, error: "paseo api unavailable" \}/);
+  const { observeSend, lastSendOutcome } = await import("../server/send-outcome.mjs");
+  await assert.rejects(observeSend("a", "t", async () => { throw new Error("x"); }), /x/);
+  assert.equal(lastSendOutcome("a", "t").ok, false);
+  await observeSend("a", "t", async () => {});
+  assert.equal(lastSendOutcome("a", "t").ok, true);
 });

@@ -1,3 +1,4 @@
+import { observeSend } from "../send-outcome.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -66,9 +67,10 @@ export function runnerPaseoFacade(backend, plugin, { pollMs = 1000 } = {}) {
         return {
           refresh: async () => ({ agent: await backend.getAgent(id) }),
           // raw send: no sender, so the retired-lead redirect never re-enters itself
-          send: (text, opts) => opts?.steerOnly
+          // observeSend records the outcome so a caller whose adapter swallows errors (lead-handoff adoption) can tell
+          send: (text, opts) => observeSend(id, text, () => opts?.steerOnly
             ? backend.sendAgentPrompt(id, text, { steerOnly: true })
-            : backend.sendAgentPrompt(id, text),
+            : backend.sendAgentPrompt(id, text)),
           archive: () => backend.archiveAgent(id),
           detach: async () => {}, // runner agents are independent processes, not children of the spawner
           timeline: { refetch: (opts) => tl(id, opts) },

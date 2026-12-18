@@ -1,6 +1,7 @@
 import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams, wakeState } from "./studio-scheduler.mjs";
 import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-coord.mjs";
 import { buildContextChips, usesContextChips } from "./context-chips.mjs";
+import { clearSendOutcome, lastSendOutcome } from "./send-outcome.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -876,7 +877,12 @@ export function createLeadHandoffCoordinator(deps = {}) {
   // opts.steerOnly (idea-169/214): join the target's open turn or drop; never wakes an idle agent.
   const sendMessage = async (agentId, text, opts) => {
     if (typeof deps.sendMessage === "function") {
-      return opts ? await deps.sendMessage(agentId, text, opts) : await deps.sendMessage(agentId, text);
+      clearSendOutcome(agentId, text);
+      const r = opts ? await deps.sendMessage(agentId, text, opts) : await deps.sendMessage(agentId, text);
+      if (r && r.ok === false) return r;
+      // An adapter that swallows the transport error (the hook adapter) returns nothing: the transport's recorded outcome decides.
+      const seen = lastSendOutcome(agentId, text);
+      return seen && seen.ok === false ? { ok: false, error: seen.error } : r;
     }
   };
 
