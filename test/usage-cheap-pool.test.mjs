@@ -148,3 +148,43 @@ test("L2: Markdown table header is preceded by a blank line", () => {
   const md = usageToMarkdown({ cheapPool: buildCheapPool({ ledger: [day("2026-12-15", "opencode-go")], now: NOW }) });
   assert.match(md, /\n\n\| week \|/);
 });
+
+// ---- usa-126 round 2 regressions
+test("r2 M1: plan starting mid-week covers later days of that week (per-day eligibility)", () => {
+  const ledger = [poolDay("2026-12-17", { "opencode-go": split({ costUsd: 5, totalTokens: 100 }) })];
+  const subs = new Map([["opencode-go", { pool: "opencode-go", usdPerMonth: 52, since: "2026-12-16" }]]);
+  assert.equal(buildCheapPool({ ledger, subscriptions: subs, now: NOW }).weeks[3].actualUsd, 12); // paid, not the $5 API-equivalent
+  const before = [poolDay("2026-12-15", { "opencode-go": split({ costUsd: 5, totalTokens: 100 }) })];
+  assert.equal(buildCheapPool({ ledger: before, subscriptions: subs, now: NOW }).weeks[3].actualUsd, 5); // day before the plan: metered
+});
+
+test("r2 M2: known output with zero input is priced; unsplit input stays null", () => {
+  const ledger = [poolDay("2026-12-08", { "opencode-go": split({ totalTokens: 1e6, inputTokens: 0, outputTokens: 1e6, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 }) }, { totalTokens: 1e6, outputTokens: 1e6 })];
+  const w = wk(buildCheapPool({ ledger, now: NOW }));
+  assert.equal(w.claudeEquivUsd, 15);
+  assert.equal(w.gptEquivUsd, 10);
+  const unsplit = [poolDay("2026-12-08", { "opencode-go": split({ totalTokens: 1e6, inputTokens: 1e6, outputTokens: 0 }) }, { totalTokens: 1e6, inputTokens: 1e6 })];
+  assert.equal(wk(buildCheapPool({ ledger: unsplit, now: NOW })).claudeEquivUsd, null);
+});
+
+test("r2 M3: since/until and Squad scope apply to cheapPool; out-of-squad units drop; scope disclosed", () => {
+  const u = (ts, squad, ok) => ({ ...unit(ts, ok), squad });
+  const ledger = [day("2026-12-08", "opencode-go"), day("2026-12-10", "opencode-go"), u("2026-12-08T01:00:00Z", "A", true), u("2026-12-10T01:00:00Z", "B", false)];
+  const dated = buildCheapPool({ ledger, now: NOW, since: "2026-12-09", until: "2026-12-12" });
+  assert.equal(wk(dated).tokens, 1000);
+  assert.equal(wk(dated).reviewedUnits, 1);
+  assert.equal(dated.scope.since, "2026-12-09");
+  const sq = buildCheapPool({ ledger, now: NOW, squad: "A" });
+  assert.equal(wk(sq).reviewedUnits, 1);
+  assert.equal(wk(sq).firstTryPassRate, 1);
+  assert.equal(sq.scope.activity, "all-squads");
+  assert.match(usageToMarkdown({ cheapPool: sq }), /cover all Squads; first-try PASS covers squad A only/);
+  assert.equal(buildCheapPool({ ledger, now: NOW }).scope.activity, "scoped");
+});
+
+test("r2 L1: baseline $ is order-independent (three fresh-input rows, 638 + 1 + 4361)", () => {
+  const rows = [638, 1, 4361].map((t, i) => poolDay(`2026-12-${String(8 + i).padStart(2, "0")}`, { "opencode-go": split({ totalTokens: t, inputTokens: t, outputTokens: 0, freshInputTokens: t, cacheReadTokens: 0, cacheWriteTokens: 0 }) }));
+  const a = wk(buildCheapPool({ ledger: rows, now: NOW })), b = wk(buildCheapPool({ ledger: [...rows].reverse(), now: NOW }));
+  assert.equal(a.claudeEquivUsd, b.claudeEquivUsd);
+  assert.equal(a.claudeEquivUsd, 0.02);
+});

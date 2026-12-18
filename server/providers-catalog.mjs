@@ -3675,23 +3675,26 @@ function cpPoolRatePerToken(day, pk, rates) {
   if (!src) return null;
   const fresh = n(src.freshInputTokens), read = n(src.cacheReadTokens), write = n(src.cacheWriteTokens), out = n(src.outputTokens), input = n(src.inputTokens);
   const total = hasSplit ? n(p.totalTokens) || input + out : n(src.totalTokens);
-  if (!(fresh || read || write) || total <= 0) return null;
+  if (total <= 0 || !Number.isFinite(src.outputTokens)) return null;
+  // usa-126 r2 M2: a known zero is a price, not an unknown. Input is unknown only when input tokens exist but have no fresh/cache split.
+  if (input > 0 && !(fresh || read || write)) return null;
   const unsplit = Math.max(0, input - fresh - read - write);
   return (((fresh + unsplit) * rates.freshIn + read * rates.cacheRead + write * rates.cacheWrite + out * rates.out) / 1e6) / total;
 }
 
 /** Per ISO week (last 4, current one flagged partial): cheap-pool runs/tokens, priced against Claude/GPT mid-tier at the day's token mix,
  * plus first-try review PASS rate over units those pools implemented. Unknown inputs give null, never 0. Deterministic order. */
-export function buildCheapPool({ ledger = [], subscriptions = new Map(), limits = [], now = Date.now() } = {}) {
+export function buildCheapPool({ ledger = [], subscriptions = new Map(), limits = [], now = Date.now(), since = null, until = null, squad = null } = {}) {
   const cur = cpWeekStartMs(now);
   const weeks = [];
   for (let k = 3; k >= 0; k--) {
     const from = cur - k * 7 * 86400_000, to = from + 7 * 86400_000;
     const inW = (ms) => Number.isFinite(ms) && ms >= from && ms < to;
-    const days = ledger.filter((r) => r?.kind === "day" && inW(cpDayMs(r.day)));
+    const days = ledger.filter((r) => r?.kind === "day" && inW(cpDayMs(r.day)) && (!since || r.day >= since) && (!until || r.day <= until));
     const metered = { go: 0, direct: 0 }; // integer micro-dollars: order-independent sums, rounded once (L1)
-    let runs = 0, tokens = 0, peak = 0, turns = 0, unpricedGo = false, unpricedDirect = false, claude = 0, gpt = 0, equivKnown = true, any = false, missing = 0;
+    let runs = 0, tokens = 0, peak = 0, turns = 0, unpricedGo = false, unpricedDirect = false, claude = 0, gpt = 0, planDay = false, equivKnown = true, any = false, missing = 0;
     const pools = {};
+    const sub = subscriptions.get(CHEAP_POOL_SUBSCRIPTION);
     for (const d of days) {
       if (!d.byPool || typeof d.byPool !== "object") { missing++; continue; }
       let dayRuns = 0;
@@ -3704,27 +3707,26 @@ export function buildCheapPool({ ledger = [], subscriptions = new Map(), limits 
         const agg = pools[pk] ?? (pools[pk] = { runs: 0, tokens: 0 });
         agg.runs += pr; agg.tokens += pt;
         const goPool = pk === CHEAP_POOL_SUBSCRIPTION;
-        if (Number(p.costUsd) > 0) metered[goPool ? "go" : "direct"] += Math.round(Number(p.costUsd) * 1e6);
-        else if (pt > 0) { if (goPool) unpricedGo = true; else unpricedDirect = true; } // tokens with no recorded $ = unknown actual, not free
-        if (p.unpricedTurns) { if (goPool) unpricedGo = true; else unpricedDirect = true; }
+        // usa-126 r2 M1: the plan covers Go usage on days at/after its `since` (end of that UTC day), decided per usage day; Go's own $ is API-equivalent and never stacks on it.
+        const covered = goPool && !!sub && Date.parse(sub.since) <= cpDayMs(d.day) + 86400_000 - 1;
+        if (covered) planDay = true;
+        else {
+          if (Number(p.costUsd) > 0) metered[goPool ? "go" : "direct"] += Math.round(Number(p.costUsd) * 1e6);
+          else if (pt > 0) { if (goPool) unpricedGo = true; else unpricedDirect = true; } // tokens with no recorded $ = unknown actual, not free
+          if (p.unpricedTurns) { if (goPool) unpricedGo = true; else unpricedDirect = true; }
+        }
         if (pt > 0) {
           const cr = cpPoolRatePerToken(d, pk, CHEAP_BASELINE_RATES.claude), gr = cpPoolRatePerToken(d, pk, CHEAP_BASELINE_RATES.gpt);
-          if (cr === null || gr === null) equivKnown = false; else { claude += pt * cr; gpt += pt * gr; }
+          if (cr === null || gr === null) equivKnown = false; else { claude += Math.round(pt * cr * 1e6); gpt += Math.round(pt * gr * 1e6); } // integer micro-dollars: order-independent (r2 L1)
         }
       }
       peak = Math.max(peak, dayRuns);
     }
-    // Subscription plan covers the Go pool only for weeks that start on/after its `since`; Go's own $ is API-equivalent and never stacks on the plan.
-    const sub = subscriptions.get(CHEAP_POOL_SUBSCRIPTION);
-    const subApplies = !!sub && Date.parse(sub.since) <= from;
-    const subShare = subApplies ? sub.usdPerMonth * (12 / 52) : null;
+    const subShare = planDay ? sub.usdPerMonth * (12 / 52) : 0;
     let actual = null;
-    if (any) {
-      if (subApplies) actual = unpricedDirect ? null : subShare + metered.direct / 1e6;
-      else actual = unpricedGo || unpricedDirect ? null : (metered.go + metered.direct) / 1e6;
-    }
-    const claudeEquiv = any && equivKnown ? claude : null, gptEquiv = any && equivKnown ? gpt : null;
-    const reviewed = ledger.filter((r) => r?.kind === "unit" && !r.excluded && inW(Date.parse(r.ts ?? "")) && CHEAP_POOLS.includes(spawnFamily(r.implementerProvider, String(r.implementerModel ?? "").trim().toLowerCase()) || r.implementerProvider) && (r.firstTryPass === true || r.firstTryPass === false));
+    if (any) actual = unpricedGo || unpricedDirect ? null : subShare + (metered.go + metered.direct) / 1e6;
+    const claudeEquiv = any && equivKnown ? claude / 1e6 : null, gptEquiv = any && equivKnown ? gpt / 1e6 : null;
+    const reviewed = ledger.filter((r) => r?.kind === "unit" && !r.excluded && (!squad || r.squad === squad) && (!since || String(r.ts ?? "").slice(0, 10) >= since) && (!until || String(r.ts ?? "").slice(0, 10) <= until) && inW(Date.parse(r.ts ?? "")) && CHEAP_POOLS.includes(spawnFamily(r.implementerProvider, String(r.implementerModel ?? "").trim().toLowerCase()) || r.implementerProvider) && (r.firstTryPass === true || r.firstTryPass === false));
     const n = reviewed.length;
     weeks.push({
       week: isoWeek(from), partial: k === 0 || missing > 0,
@@ -3744,6 +3746,7 @@ export function buildCheapPool({ ledger = [], subscriptions = new Map(), limits 
     .map((l) => ({ pool: l.pool ?? l.provider, window: String(l.window), usedPct: Number(l.usedPct) }))
     .sort((a, b) => (a.pool < b.pool ? -1 : a.pool > b.pool ? 1 : a.window < b.window ? -1 : a.window > b.window ? 1 : 0));
   return {
+    scope: { since: since ?? null, until: until ?? null, squad: squad ?? null, activity: squad ? "all-squads" : "scoped", passRate: squad ? `squad ${squad}` : "all-squads" },
     pools: [...CHEAP_POOLS], baseline: "API-equivalent", rates: CHEAP_BASELINE_RATES, weeks, poolLimits,
     note: "peakDailyAgents = max over days of the sum of each pool's daily distinct agents (archived day rows cannot give distinct weekly agents); runs = agent-days (sum of daily distinct agents). A week is partial when it is the current week or any ledger day lacks a pool split (coverage.daysMissingPoolSplit). Equivalent $ = pool tokens at the day's token mix priced at the baseline rates. actualUsd = amortized subscription share (+ metered) when entered, else row $, null when unpriced. n<5 reviewed units = small sample.",
   };
@@ -5656,7 +5659,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     byWorkflow,
     measuredCohorts,
     savings,
-    cheapPool: buildCheapPool({ ledger, subscriptions: usageSubscriptions(home), limits: limitRows, now: now() }),
+    cheapPool: buildCheapPool({ ledger, subscriptions: usageSubscriptions(home), limits: limitRows, now: now(), since, until, squad }),
     cohorts,
     burstCohorts,
     floor,
@@ -5861,6 +5864,8 @@ export function usageToMarkdown(u) {
     for (const w of cheap.weeks) lines.push(`| ${w.week}${w.partial ? " (partial)" : ""}${w.coverage?.daysMissingPoolSplit ? ` (${w.coverage.daysMissingPoolSplit} day(s) lack pool split)` : ""} | ${d(w.peakDailyAgents)} | ${d(w.runs)} | ${d(w.tokens)} | ${d(w.actualUsd)} | ${d(w.claudeEquivUsd)} | ${d(w.gptEquivUsd)} | ${d(w.savedUsd)} | ${d(w.firstTryPassRate)}${w.smallSample && w.n ? " (small sample)" : ""} | ${w.reviewedUnits} |`);
     if (cheap.poolLimits.length) lines.push(`- pool limits: ${cheap.poolLimits.map((l) => `${l.pool} ${l.window} ${l.usedPct}%`).join(", ")}`);
     lines.push("", cheap.note);
+    if (cheap.scope?.activity === "all-squads") lines.push(`- scope: runs/tokens/$ come from per-day ledger rows that cannot be split by Squad, so they cover all Squads; first-try PASS covers ${cheap.scope.passRate} only.`);
+    if (cheap.scope?.since || cheap.scope?.until) lines.push(`- cheap-pool range: ${cheap.scope.since ?? "start"} to ${cheap.scope.until ?? "now"} (UTC dates)`);
   }
   const f = u.floor;
   if (f) {
