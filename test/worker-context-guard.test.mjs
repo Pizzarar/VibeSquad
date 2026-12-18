@@ -198,27 +198,76 @@ test("P0: an idle (or queued) worker over the line never gets an input, even on 
   assert.deepEqual(r.sent, []);
 });
 
-test("idea-2684: a landed tip skips wrap-up and lead pings until the branch moves", async () => {
+function unitGuard(currentWorker) {
   const { rootDir, home } = makeEnv();
-  const git = workerRepo(rootDir);
+  const cwd = mkdtempSync(join(rootDir, "repo-"));
+  const git = workerRepo(cwd);
+  git("switch", "-c", "fresh", "origin/master");
   const sent = [];
+  const live = { status: "running", lastProgressAt: Date.now() - 2 * 86400_000 };
   const guard = createWorkerContextGuard({
-    rootDir, currentStatus: async () => "running", getAgent: async id => lead(id),
+    rootDir, currentWorker: currentWorker ?? (async () => live), getAgent: async id => lead(id),
     sendMessage: async (id, text) => sent.push([id, text]),
   });
-  const w = worker("rn-w", { branch: "landed" }, { cwd: rootDir, lastProgressAt: Date.now() });
-  for (const usedTokens of [WORKER_SOFT_DEFAULT, WORKER_SOFT_DEFAULT + 1, WORKER_HARD_DEFAULT]) {
-    assert.equal((await guard.evaluateWorker(w, { usedTokens })).stage, "merged");
-  }
-  assert.deepEqual(sent, []);
-  assert.deepEqual(metrics(home), []);
-  assert.equal(guard.marks[w.id], undefined);
-  git("branch", "-f", "landed", "unit");
-  const result = await guard.evaluateWorker(w, { usedTokens: WORKER_HARD_DEFAULT + 1 });
+  const w = worker("rn-w", { branch: "fresh" }, { cwd });
+  const land = () => {
+    git("commit", "--allow-empty", "-m", "unit work");
+    git("update-ref", "refs/remotes/origin/master", "HEAD");
+  };
+  return { guard, w, live, sent, git, land, home };
+}
+
+test("idea-2684: a fresh dirty branch at origin/master gets wrap-up and both lead pings at 400k", async () => {
+  const { guard, w, live, sent } = unitGuard();
+  live.lastProgressAt = Date.now();
+  writeFileSync(join(w.cwd, "work.txt"), "in progress");
+  const result = await guard.evaluateWorker(w, { usedTokens: 400_000 });
   assert.deepEqual(result.fired, ["soft", "hard"]);
   assert.deepEqual(sent[0], [w.id, WORKER_WRAP_NUDGE]);
   assert.deepEqual(sent.slice(1).map(([id]) => id), ["rn-lead", "rn-lead"]);
 });
+
+test("idea-2684: even an old clean branch needs its own commit to suppress wrap-up", async () => {
+  const { guard, w } = unitGuard();
+  assert.equal((await guard.evaluateWorker(w, { usedTokens: WORKER_SOFT_DEFAULT })).stage, "soft");
+});
+
+test("idea-2684: a turn ending during the branch check gets no nudge or lead ping", async () => {
+  let running = true;
+  const { guard, w, sent } = unitGuard(async () => {
+    const status = running ? "running" : "idle";
+    running = false;
+    return { status, lastProgressAt: Date.now() - 2 * 86400_000 };
+  });
+  assert.equal((await guard.evaluateWorker(w, { usedTokens: 400_000 })).stage, "not-running");
+  assert.deepEqual(sent, []);
+  assert.equal(guard.marks[w.id], undefined);
+});
+
+test("idea-2684: recent progress on a clean landed unit still earns a nudge", async () => {
+  const { guard, w, live, land } = unitGuard();
+  land();
+  live.lastProgressAt = Date.now();
+  assert.equal((await guard.evaluateWorker(w, { usedTokens: WORKER_SOFT_DEFAULT })).stage, "soft");
+});
+
+for (const change of ["untracked file", "staged file", "commit"]) {
+  test(`idea-2684: an old clean landed unit stays silent until a new ${change}`, async () => {
+    const { guard, w, sent, git, land, home } = unitGuard();
+    land();
+    for (const usedTokens of [WORKER_SOFT_DEFAULT, WORKER_SOFT_DEFAULT + 1, WORKER_HARD_DEFAULT]) {
+      assert.equal((await guard.evaluateWorker(w, { usedTokens })).stage, "merged");
+    }
+    assert.deepEqual(sent, []);
+    assert.deepEqual(metrics(home), []);
+    assert.equal(guard.marks[w.id], undefined);
+    writeFileSync(join(w.cwd, "work.txt"), "follow-up");
+    if (change !== "untracked file") git("add", "work.txt");
+    if (change === "commit") git("commit", "-m", "follow-up");
+    const result = await guard.evaluateWorker(w, { usedTokens: WORKER_HARD_DEFAULT + 1 });
+    assert.deepEqual(result.fired, ["soft", "hard"]);
+  });
+}
 
 test("idea-2684: unknown branch skips an old turn but a live prompt can establish recency", async () => {
   const { rootDir } = makeEnv();

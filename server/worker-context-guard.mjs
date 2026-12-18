@@ -247,17 +247,15 @@ export function createWorkerContextGuard(deps = {}) {
     // Soft: also covers a worker that jumped straight past hard (it still needs the wrap-up instruction).
     if (used >= softTokens && !marks[worker.id]?.soft) {
       pendingWip.delete(worker.id);
-      // Skip both sends without consuming the soft mark. A follow-up commit
-      // can put this same worker back ahead of origin/master.
-      const branch = await workerBranchState(worker, episode.mergeCache ??= {});
-      if (branch === "merged") return { stage: "merged", usedTokens: used };
       const live = await currentWorker(worker.id).catch(() => null);
       if (live?.status !== "running") return { stage: "not-running", usedTokens: used };
-      if (branch === "unknown") {
-        const turn = { ...worker, ...live };
-        if ((turn.lastPromptAt ?? turn.lastProgressAt ?? turn.createdAt) != null && !hasRecentWorkerTurn(turn)) {
-          return { stage: "stale", usedTokens: used };
-        }
+      const turn = { ...worker, ...live };
+      if ((turn.lastPromptAt ?? turn.lastProgressAt ?? turn.createdAt) != null && !hasRecentWorkerTurn(turn)) {
+        const branch = await workerBranchState(worker, { cache: episode.mergeCache ??= {}, requireCleanUnit: true });
+        if (branch === "merged") return { stage: "merged", usedTokens: used };
+        if (branch === "unknown") return { stage: "stale", usedTokens: used };
+        // The turn may have ended while Git was checking the unit.
+        if (!(await runningNow(worker.id))) return { stage: "not-running", usedTokens: used };
       }
       setMark(worker.id, "soft", new Date().toISOString());
       let sent;
