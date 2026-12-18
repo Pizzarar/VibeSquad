@@ -1,6 +1,6 @@
 // idea-1517 (@per PLAN_PER_REVIEW_FAMILY_1206 V1): a Review spawn never routes into its writer's provider family.
 // Claude-written + agy capped -> waits (never claude / agy-claude); Gemini-written + claude capped -> waits; writer unknown
-// -> today's chain + review-writer=unknown; pins to the writer's family -> refused; caller labels cannot hide the writer.
+// -> refused at admission; pins to the writer's family -> refused; caller labels cannot hide the writer.
 // Temp homes only: never reads or writes the host's ~/.vibesquad.
 import "./setup/hermetic.mjs";
 import { inspectSpawn, routingFixture } from "./fixtures/inspect-spawn.mjs";
@@ -343,7 +343,7 @@ test("Claude-written + agy free -> antigravity-cli (Gemini model)", () => {
   assert.equal(pref.route.provider, "antigravity-cli");
 });
 
-test("writer unknown -> today's chain exactly; routeMetricText shows review-writer=unknown", () => {
+test("ladder previews without a writer keep the chain, unresolved admission waits", () => {
   const cases = [{}, { caps: ["antigravity-cli"] }, { caps: ["antigravity-cli", "opencode"] }, { softCaps: ["antigravity-cli"] }, { stakes: "tierA-security" }];
   for (const c of cases) {
     const a = roleSpawnProfile("Review", c);
@@ -351,6 +351,7 @@ test("writer unknown -> today's chain exactly; routeMetricText shows review-writ
     assert.deepEqual(b, a, JSON.stringify(c));
     assert.equal(b.reviewWaits, undefined);
     assert.equal(b.route.writerSkip, undefined);
+    assert.equal(roleSpawnProfile("Review", { ...c, writerFamilies: [], writersUnresolved: true }).reviewWaits.kind, "unknown");
   }
   const txt = routeMetricText({ stakes: "normal", model: "gemini-4-neon", effort: "high", reason: "default", tier: "top", role: "review", reviewWriter: "unknown" });
   assert.match(txt, / review-writer=unknown$/);
@@ -470,15 +471,20 @@ const AGY_CAPPED_USAGE = [
 ];
 
 test(
-  "hook: paseoApi null -> writer unknown -> today's chain (falls over to claude) + review-writer=unknown",
-  withEnv(async () => {
+  "2802: unknown writer refuses role, legacy and pinned reviews without a usable range",
+  withEnv(async env => {
+    const { repo } = evFixture(env);
     const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
     try {
-      const out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review") });
-      // Today's failover: agy capped -> the Claude family (agy-claude on the agy runner, or direct claude).
-      assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "claude", `${out.config.provider}/${out.config.model} ${out.labels[ROUTE_LABEL]}`);
-      assert.match(out.labels[ROUTE_LABEL], / review-writer=unknown/);
-      assert.doesNotMatch(out.labels[ROUTE_LABEL], /skip-writer-family/);
+      for (const labels of [
+        LABELS("Review"), LABELS("Review - Sonnet"), LABELS("UX Review"),
+        LABELS("Review", { reviewRange: "master..HEAD" }),
+        LABELS("Review", { reviewRange: "bad..--all" }),
+        LABELS("Review", { [ROUTE_OVERRIDE_LABEL]: "provider=claude", reviewRange: "master..HEAD" }),
+      ]) {
+        await assert.rejects(() => h.spawn({ provider: "claude", cwd: repo }, { labels }),
+          e => UNKNOWN_WRITER(e) && e.spawnRefused && /Relabel the writer run/.test(e.message));
+      }
     } finally {
       h.stop?.();
     }
@@ -1117,6 +1123,10 @@ test("2802: Hub Review reads the named tip even when the cwd and writer worktree
     const out = await h.spawn({ provider: "claude", cwd: repo }, { labels: LABELS("Review", { reviewRange }) });
     assert.equal(reviewFamilyOf(out.config.provider, out.config.model), "codex");
     assert.match(out.labels[ROUTE_LABEL], /review-writer=git:claude/);
+    assert.equal(out.labels["vs.review-writers"], undefined, "credits cannot attest Usage evidence");
+    await assert.rejects(() => h.spawn({ provider: "claude", cwd: repo }, {
+      labels: LABELS("Review", { reviewRange, [ROUTE_OVERRIDE_LABEL]: "provider=claude" }),
+    }), REFUSED);
     assert.equal(out.labels[CLAUDE_CROSS_LABEL], undefined);
   } finally {
     h.stop?.();
@@ -1132,7 +1142,14 @@ test("2802: non-merge authors and trailers only add exclusions, never a self-rev
   evGit(repo, ["checkout", "-q", EV_UNIT]);
   evGit(repo, ["merge", "--no-ff", "other", "-m", "Merge", "-m", "Co-Authored-By: Gemini <bot@x>"]);
   const labels = { reviewRange: `${base}..HEAD` };
-  assert.deepEqual((await loadRangeWriterFamilies(repo, labels)).sort(), ["claude", "codex"]);
+  const got = await resolveWriterFamilies({
+    labels: { ...labels, writer: "qwen" }, cwd: repo, agents: [], perFamily: true,
+    rangeWriters: () => loadRangeWriterFamilies(repo, labels),
+  });
+  assert.deepEqual(got.families.sort(), ["claude", "codex", "qwen"]);
+  assert.equal(got.unresolved, true);
+  assert.deepEqual(got.records, []);
+  assert.deepEqual(got.writerModels, []);
   const h = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
   try {
     for (const extra of [{}, { writer: "claude" }]) {
@@ -1279,7 +1296,7 @@ test("1798 resolveWriterFamilies: writer models from the branch record; labels o
   const unk = await resolveWriterFamilies({ labels: {}, cwd: CWD, agents: [...runs("claude-sonnet-5-5"), { ...implRun("claude", ""), id: "rn-nomodel" }] });
   assert.equal(unk.writerModelsKnown, false);
   // Security: a forged label naming a Claude model on a branch with no recorded Claude writer earns no cross grant (idea-2217:
-  // at caps it is a self-review, as an unlabelled unknown writer already routes to claude).
+  // at caps an explicit family with an unknown model is a self-review).
   const forged = await resolveWriterFamilies({ labels: { writer: "claude-sonnet-5-5" }, cwd: CWD, agents: [] });
   assert.deepEqual([forged.families, forged.writerModels, forged.writerModelsKnown], [["claude"], ["sonnet"], false]);
   assert.equal(crossV(forged.writerModels, "claude-haiku-5-5", { known: forged.writerModelsKnown }).mode, "self");
@@ -1647,14 +1664,11 @@ test(
     } finally {
       h.stop?.();
     }
-    // A label naming a Claude writer model, but the branch record has no Claude writer run: never a cross grant (the
-    // model is not known). idea-2217: at caps it is a self-review, which unlocks nothing an unlabelled spawn lacks (an
-    // unknown writer already routes to claude under these caps).
+    // Explicit Claude family, unknown line: the existing label-only self-review rule still applies.
     const h2 = harness({ usage: AGY_CAPPED_USAGE, cappedProviders: AGY_CAPPED });
     try {
       await h2.attachPaseo([]);
-      const bare = await h2.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review") });
-      assert.equal(reviewFamilyOf(bare.config.provider, bare.config.model), "claude", "unlabelled unknown writer: today's chain");
+      await assert.rejects(() => h2.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review") }), UNKNOWN_WRITER);
       for (const labels of [LABELS("Review", { writer: "claude-sonnet-5-5" }), LABELS("Review", { [WRITER_FAMILY_LABEL]: "claude" })]) {
         const out = await h2.spawn({ provider: "antigravity-cli" }, { labels });
         assert.match(String(out.labels[CLAUDE_CROSS_LABEL]), / mode=self /, JSON.stringify(labels));
@@ -1970,9 +1984,7 @@ test(
         const out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review", { writer: legacy }) });
         assert.notEqual(reviewFamilyOf(out.config.provider, out.config.model), fam, legacy);
       }
-      // No writer label at all: today's chain, no refusal.
-      const out = await h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review") });
-      assert.ok(out.config.provider);
+      await assert.rejects(() => h.spawn({ provider: "antigravity-cli" }, { labels: LABELS("Review") }), UNKNOWN_WRITER);
       // A non-Review spawn ignores writer labels.
       await h.spawn({ provider: "claude", model: "claude-sonnet-5-5" }, { labels: LABELS("Implement", { writer: "mistral" }) });
     } finally {

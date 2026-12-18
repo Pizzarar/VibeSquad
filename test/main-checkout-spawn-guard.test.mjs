@@ -377,7 +377,7 @@ test("idea-1331: before(agent.create) refuses writer spawns in main checkouts (i
 
   // Read-only roles in main checkout -> ok (including Planner - Sonnet under failover).
   for (const profile of ["Review", "Pre-check", "UX Review", "Planner", "Planner - Sonnet"]) {
-    const out = await h.runBefore({ cwd: fx.repo, profile }, { labels: { role: "worker", profile } });
+    const out = await h.runBefore({ cwd: fx.repo, profile }, { labels: { role: "worker", profile, ...(/Review/.test(profile) && { writer: "claude" }) } });
     assert.ok(out.config, `${profile} allowed in main checkout`);
   }
 
