@@ -9,7 +9,7 @@ export const REVIEW_WAIVER_TTL_MS = 7 * 24 * 60 * 60_000;
 const token = x => typeof x === "string" && /^[\w.-]+$/.test(x) && x !== "." && x !== "..";
 const branchName = x => typeof x === "string" && /^[\w][\w./-]*$/.test(x) &&
   !x.startsWith("origin/") && !x.includes("..") && !x.includes("//") && !x.endsWith("/");
-// One slot per promise across all branches named by the owner.
+// Lane slots have neither a branch nor a promise. Open and listed promises share one slot.
 export const reviewWaiverSlot = ({ team, lane, branch, promiseRef }) => JSON.stringify([team, lane, promiseRef ?? branch]);
 const ownerHooks = new Map([["GET", "listReviewWaivers"], ["POST", "grantReviewWaiver"], ["DELETE", "revokeReviewWaivers"]]);
 function refuse(message, status = 400) {
@@ -32,20 +32,30 @@ export function reviewWaiverDecision(input) {
   if (!token(team) || !token(lane)) refuse("Unknown team or lane");
   if (branch !== undefined && input.branches !== undefined) refuse("Ambiguous branch list");
   const names = branch === undefined ? input.branches : [branch];
-  if (!Array.isArray(names) || !names.length || !names.every(branchName) || new Set(names).size !== names.length)
-    refuse("Name one or more distinct branches");
-  if (promiseRef === undefined ? names.length !== 1 : typeof promiseRef !== "string" || !/^proposal:[\w.-]+$/.test(promiseRef))
-    refuse("Multiple branches require a promiseRef (proposal:<id>)");
-  const { expiresInMs = REVIEW_WAIVER_TTL_MS, maxUses = promiseRef ? 3 : 1 } = input;
+  const { scope: kind = promiseRef === undefined ? "branch" : "promise" } = input;
+  if (!["branch", "lane", "promise"].includes(kind)) refuse("Unknown waiver scope");
+  if (kind === "promise") {
+    if (typeof promiseRef !== "string" || !/^proposal:[\w.-]+$/.test(promiseRef)) refuse("Give a promiseRef (proposal:<id>)");
+  } else if (promiseRef !== undefined) refuse("Unexpected promiseRef");
+  if (kind === "lane" && names !== undefined) refuse("Lane scope cannot name branches");
+  // Require an explicit scope to broaden beyond an owner-supplied list.
+  if (names !== undefined || kind === "branch" || input.scope === undefined) {
+    if (!Array.isArray(names) || !names.length || !names.every(branchName) || new Set(names).size !== names.length)
+      refuse("Name one or more distinct branches");
+    if (kind === "branch" && names.length !== 1) refuse("Multiple branches require a promiseRef (proposal:<id>)");
+  }
+  const { expiresInMs = REVIEW_WAIVER_TTL_MS, maxUses = kind === "branch" ? 1 : 3 } = input;
   if (!Number.isSafeInteger(expiresInMs) || expiresInMs < 3_600_000 || expiresInMs > REVIEW_WAIVER_TTL_MS)
     refuse("expiresInMs must be between 1 hour and 7 days");
   if (!Number.isSafeInteger(maxUses) || maxUses < 1 || maxUses > 10) refuse("maxUses must be an integer from 1 to 10");
-  const branches = Object.freeze([...names]);
-  const target = promiseRef ? `promise=${promiseRef} branches=${branches.join(",")}` : "branch=" + branches[0];
+  const branches = names && Object.freeze([...names]);
+  const target = kind === "lane" ? `lane=${lane}` : kind === "branch" ? `branch=${branch ?? branches[0]}`
+    : `promise=${promiseRef}` + (branches ? ` branches=${branches.join(",")}` : "");
   if (typeof reason !== "string" || !reason.trim() || /[\r\n]/.test(reason)) refuse("Give a single-line reason");
   const text = `review-waiver mode=waived owner=owner ${target} reason=${reason.trim()}`;
   if (text.length > 240) refuse("Waiver decision exceeds 240 characters");
-  return { text, scope: { team, lane, scope: promiseRef ? "promise" : "branch", expiresInMs, maxUses, branches, ...(promiseRef ? { promiseRef } : { branch: branches[0] }), target, reason: reason.trim() } };
+  return { text, scope: { team, lane, scope: kind, expiresInMs, maxUses, target, reason: reason.trim(),
+    ...(branches && { branches }), ...(promiseRef && { promiseRef }), ...(kind === "branch" && { branch: branches[0] }) } };
 }
 
 const uuid = x => typeof x === "string" && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(x);
@@ -58,7 +68,7 @@ function decode(raw) {
   for (const row of doc.grants) {
     const { team, lane, branches, promiseRef, reason, issued, expires, id, revision, reserved } = row;
     const { scope } = reviewWaiverDecision({ team, lane, branches, promiseRef, reason,
-      expiresInMs: legacy ? REVIEW_WAIVER_TTL_MS : row.expiresInMs, maxUses: legacy ? 1 : row.maxUses });
+      scope: legacy ? undefined : row.scope, expiresInMs: legacy ? REVIEW_WAIVER_TTL_MS : row.expiresInMs, maxUses: legacy ? 1 : row.maxUses });
     const usesLeft = legacy ? (reserved ? 0 : 1) : row.usesLeft;
     const reservations = legacy ? (reserved ? [revision] : []) : row.reservations;
     const grant = { ...scope, issued, expires, id, revision, reserved, usesLeft, reservations };
@@ -89,6 +99,18 @@ function save(file, grants, lock) {
   } finally {
     rmSync(tmp, { force: true });
   }
+}
+
+// For a standing scope every contributing writer must be covered. Neither
+// the checkout name nor the Review request can supply missing writer labels.
+function covers(grant, { branch, team, lane, promiseRef, writerLabels }) {
+  if (!branchName(branch) || (team !== undefined && team !== grant.team) || (lane !== undefined && lane !== grant.lane)) return false;
+  if (writerLabels?.some(labels => labels?.team && labels.team !== grant.team)) return false;
+  if (grant.branches) return grant.branches.includes(branch) && (!grant.promiseRef || promiseRef === grant.promiseRef);
+  if (team !== grant.team || lane !== grant.lane || !writerLabels?.length) return false;
+  if (grant.promiseRef && promiseRef !== undefined && promiseRef !== grant.promiseRef) return false;
+  return writerLabels.every(labels => labels?.team === team && labels.lane === lane &&
+    (!grant.promiseRef || labels["vs.promise-ref"] === grant.promiseRef));
 }
 
 export function createReviewWaivers({ laneExists, appendLog, now = Date.now, file = "", log = console.warn }) {
@@ -170,10 +192,20 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
   function active(scope) {
     if (closed) return null;
     refresh();
-    const grant = current(scope);
-    if (!grant?.usesLeft || grant.promiseRef !== scope.promiseRef || !grant.branches.includes(scope.branch)) return null;
-    issuedHere.add(grant);
-    return grant;
+    const { team, lane, writerLabels } = scope;
+    const ref = scope.promiseRef ?? writerLabels?.[0]?.["vs.promise-ref"];
+    const candidates = [];
+    if (writerLabels && scope.promiseRef) candidates.push(current({ team, lane, branch: scope.branch }));
+    candidates.push(current(scope));
+    if (ref && !scope.promiseRef) candidates.push(current({ team, lane, promiseRef: ref }));
+    if (writerLabels) candidates.push(current({ team, lane }));
+    for (const grant of candidates) {
+      if (grant?.usesLeft && covers(grant, scope)) {
+        issuedHere.add(grant);
+        return grant;
+      }
+    }
+    return null;
   }
   function hasPending() {
     if (closed) return false;
@@ -229,16 +261,17 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
     });
   }
 
-  function reserve(waiver, { branch, base, tip, family, promiseRef }) {
+  function reserve(waiver, request) {
+    const { branch, base, tip, family } = request;
     return update((next, audit) => {
       const live = waiver && current(waiver);
       if (closed || !issuedHere.has(waiver) || !live?.usesLeft || live.id !== waiver.id || live.revision !== waiver.revision) refuse("Expired, unknown or already used review waiver", 403);
-      if (!waiver.branches.includes(branch) || (waiver.promiseRef && promiseRef !== waiver.promiseRef))
+      if (!covers(live, request))
         refuse("Wrong review chain", 403);
       const metric = (event, reviewerId = "") => ({
         agent: "plugin", lane: waiver.lane, type: "metric",
-        text: `review-waiver ${event} mode=waived family=${family} branch=${branch}`,
-        refs: [waiver.id, base, tip, waiver.target, reviewerId],
+        text: `review-waiver ${event} mode=waived family=${family} branch=${branch}`.slice(0, 240),
+        refs: [waiver.id, base, tip, waiver.target, reviewerId, branch],
       });
       const slot = reviewWaiverSlot(waiver);
       const reservation = randomUUID();
@@ -278,12 +311,14 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
 export function waiverAudited(rows, { id, reviewerId, review, family, branch, labels, team, lane }) {
   if (!id || !reviewerId || labels.team !== team || labels.lane !== lane || branch.replace(/^origin\//, "") !== review.branch) return false;
   const records = rows.filter(r => r?.lane === lane && r.refs?.[0] === id);
+  const metric = `review-waiver used mode=waived family=${family} branch=${review.branch}`;
   const used = records.find(r => r.type === "metric" && r.agent === "plugin" && r.refs[1] === review.base && r.refs[2] === review.tip && r.refs[4] === reviewerId &&
-    r.text === `review-waiver used mode=waived family=${family} branch=${review.branch}`);
+    r.text === metric.slice(0, 240) && (r.refs[5] === review.branch || (r.refs.length === 5 && metric.length <= 240)));
   if (!used) return false;
   const target = used.refs[3];
   const covered = /^promise=proposal:[\w.-]+ branches=([\w./,-]+)$/.exec(target)?.[1].split(",");
-  if (target !== "branch=" + review.branch && !covered?.includes(review.branch)) return false;
+  const standing = target === "lane=" + lane || /^promise=proposal:[\w.-]+$/.test(target);
+  if (!standing && target !== "branch=" + review.branch && !covered?.includes(review.branch)) return false;
   return records.some(r => r.type === "decision" && r.agent === "owner" &&
     r.text?.startsWith(`review-waiver mode=waived owner=owner ${target} reason=`));
 }

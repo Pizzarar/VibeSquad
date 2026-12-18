@@ -1566,5 +1566,5 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
     if (writer.unresolved || !writer.families.length) throw new Error("Unknown Tier A writer family");
     for (const family of writer.families) families.add(family);
   }
-  return [...families].sort();
+  return { families: [...families].sort(), writerLabels: judged.runs.map(run => run.labels) };
 }

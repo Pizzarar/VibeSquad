@@ -95,6 +95,10 @@ async function describeUnexplained(cwd, commits, runs, stakes) {
 }
 
 export async function promiseWriters(cwd, labels, review, agents) {
+  return (await promiseWriterEvidence(cwd, labels, review, agents)).families;
+}
+
+export async function promiseWriterEvidence(cwd, labels, review, agents) {
   // Include side parents and merge commits. Decorations recover contributing
   // unit branch names on stacked branches, even when the review cwd differs.
   const log = await defaultGit(cwd, ["log", "--decorate=full", "--format=%H%x1f%at%x1f%ct%x1f%P%x1f%D",
@@ -117,9 +121,9 @@ export async function promiseWriters(cwd, labels, review, agents) {
   }, describeUnexplained: (unexplained, runs) => describeUnexplained(cwd, unexplained, runs, review.stakes) });
 }
 
-// Only the owner-specified branches define the scope. Mutable writer labels
-// cannot add or remove branches from a promise grant.
-export async function matchReviewWaiver(book, { reviewCaller, labels, env, cwd, review }) {
+// A prospective writer can use its own labels for admission only. Review
+// dispatch requires the runs selected by cumulative commit evidence.
+export async function matchReviewWaiver(book, { reviewCaller, labels, env, cwd, review, writerLabels = /** @type {Record<string, string>[]} */ ([]) }) {
   const { team, lane } = labels;
   if (!team || !lane || !cwd || !book.hasPending()) return null;
   if (review !== null && (!review?.elevated || !review.tip || !review.base)) return null;
@@ -131,8 +135,8 @@ export async function matchReviewWaiver(book, { reviewCaller, labels, env, cwd, 
   if (!branch) return null;
   const promiseRef = labels["vs.promise-ref"] ?? env?.VS_PROMISE_REF;
   if (env?.VS_PROMISE_REF && promiseRef !== env.VS_PROMISE_REF) return null;
-  const waiver = book.active({ team, lane, branch }) ||
-    (promiseRef && book.active({ team, lane, branch, promiseRef }));
+  const lookup = { team, lane, branch, promiseRef, writerLabels: review ? writerLabels : [labels] };
+  const waiver = book.active(lookup);
   if (!waiver) return null;
   const caller = await reviewCaller?.();
   if (!(caller?.kind === "owner" || (caller?.kind === "agent" && caller.id &&
@@ -149,7 +153,7 @@ export async function matchReviewWaiver(book, { reviewCaller, labels, env, cwd, 
     if (end !== undefined && end !== "HEAD" && end !== branch &&
         !(/^[0-9a-f]{7,64}$/.test(end) && review.tip.startsWith(end))) return null;
   }
-  return book.active({ team, lane, branch, promiseRef: waiver.promiseRef }) === waiver ? waiver : null;
+  return book.active(lookup) === waiver ? waiver : null;
 }
 
 export function reviewStamp(review, writers) {

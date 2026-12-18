@@ -134,7 +134,7 @@ import {
   supportsRequestModality,
 } from "../provider-registry.mjs";
 import { createReviewWaivers } from "../review-waiver.mjs";
-import { inspectReview, matchReviewWaiver, promiseWriters, reviewStamp } from "../review-risk.mjs";
+import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
 import { defaultGit, loadRangeWriterFamilies, loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -3021,6 +3021,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           throw reviewTierARefusal(requestedProfileName || matchedProfile?.name || "Review", model);
         };
         let waiver: ReturnType<typeof reviewWaivers.active> = null;
+        let writerLabelsForWaiver: Record<string, string>[] = [];
         let waived = false;
         const risk = reviewSpawn ? await inspectReview(cwd, { ...reqLabels, stakes: stakesRaw }) : null;
         if (risk) {
@@ -3049,16 +3050,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           let promise = null;
           if (risk?.elevated && risk.tip) {
             try {
-              const families = await promiseWriters(cwd, writerLabels, risk, await loadAgents());
+              const evidence = await promiseWriterEvidence(cwd, writerLabels, risk, await loadAgents());
+              writerLabelsForWaiver = evidence.writerLabels;
               // UX Review shares Review routing and waiver consumption, but cannot attest a code verdict.
               // Require consistent role hints so a stray UX label cannot qualify a different profile.
               const uxReview = requestedProfileName && matchedReview && (!rawRole || rawRole === "worker") &&
                 [requestedProfileName, reqLabels.profile, env?.VS_PROFILE].filter(Boolean)
                   .every(name => roleNameHit(name, spawnRoles)?.key === "ux-review");
               if (uxReview || isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name })) {
-                waiver = await matchReviewWaiver(reviewWaivers, { reviewCaller, labels: reqLabels, env, cwd, review: risk });
+                waiver = await matchReviewWaiver(reviewWaivers, {
+                  reviewCaller, labels: reqLabels, env, cwd, review: risk, writerLabels: writerLabelsForWaiver,
+                });
               }
-              promise = { families, branch: risk.branch, tip: risk.tip };
+              promise = { families: evidence.families, branch: risk.branch, tip: risk.tip };
             } catch (error) {
               logReviewerIneligible("unknown", "refused");
               throw error;
@@ -4306,7 +4310,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (waived) {
             if (!waiver || waiver.team !== spawnTeamId || waiver.lane !== (crunchLane || spawnLoc?.lane))
               throw new Error("Review waiver scope changed");
-            dispatch.settleWaiver = await reviewWaivers.reserve(waiver, { branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise });
+            dispatch.settleWaiver = await reviewWaivers.reserve(waiver, {
+              team: spawnTeamId, lane: crunchLane || spawnLoc?.lane, writerLabels: writerLabelsForWaiver,
+              branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise,
+            });
           }
           const duty = waived ? "Owner waived reviewer independence for this Tier A" : "Tier A requires independent";
           next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
