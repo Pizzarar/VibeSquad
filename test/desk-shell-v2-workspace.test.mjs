@@ -62,6 +62,11 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
           const bounds = await workspace.locator(":scope > *").evaluateAll(columns =>
             columns.map(column => ({ left: column.getBoundingClientRect().left, right: column.getBoundingClientRect().right })));
           assert.equal(bounds.length, 3);
+          const send = id("boring-decision-send-btn");
+          await send.scrollIntoViewIfNeeded();
+          const sendBounds = await send.boundingBox();
+          assert.ok(sendBounds.x >= bounds[0].left && sendBounds.x + sendBounds.width <= bounds[0].right);
+          assert.ok(await send.evaluate(button => button.scrollWidth <= button.clientWidth));
           assert.ok(bounds[0].right < bounds[1].left && bounds[1].right < bounds[2].left && bounds[2].right <= width);
         }
       }
@@ -78,6 +83,73 @@ test("Shell v2 shares its Promise selection with the desktop workspace and fits 
       }
       assert.deepEqual(writes, []);
       await context.close();
+    }
+  });
+});
+
+test("workspace Chat keeps permission actions and transcript visible at 720p", { timeout: 120_000, skip }, async t => {
+  if (screenshots) mkdirSync(screenshots, { recursive: true });
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe, serve: serveDist }, async ({ openPage, baseUrl }) => {
+    for (const theme of ["dark", "light"]) {
+      for (const [width, height, schedulerError] of [[1280, 720, true], [1280, 720, false], [1440, 900, false]]) {
+        const tag = `${width}x${height}-${theme}-${schedulerError ? "error" : "ready"}`;
+        const { page, context } = await openPage({
+          routeHandlers: [["**/__vibesquad/scheduler/status", route => schedulerError
+            ? route.fulfill({ status: 503, json: { ok: false } })
+            : route.fulfill({ json: { ok: true, work, projects: {} } })]],
+          url: baseUrl + "/?demo=1&riff=1",
+          contextOptions: { viewport: { width, height }, colorScheme: theme },
+          initScript: `localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2"); localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme":"${theme}"}))`,
+        });
+        const track = page.getByTestId("shell-v2-track");
+        if (schedulerError) {
+          await track.getByRole("button", { name: "Retry" }).waitFor();
+          assert.ok((await track.boundingBox()).height <= 55, tag);
+        } else {
+          await page.getByTestId("shell-v2-track-summary").waitFor();
+          await page.getByRole("button", { name: /^Verify workspace layout · / }).click();
+        }
+        assert.equal(await page.locator("#home-decide").count(), 0, tag);
+        await page.keyboard.press("Control+j");
+
+        const chat = page.getByTestId("shell-v2-workspace").getByRole("region", { name: "Chat", exact: true });
+        for (const action of ["perm-allow-btn", "perm-deny-btn", "perm-deny-msg-input"]) {
+          const control = chat.getByTestId(action);
+          await control.waitFor();
+          const visibleRatio = await control.evaluate(element => new Promise(resolve => {
+            const observer = new IntersectionObserver(([entry]) => {
+              observer.disconnect();
+              resolve(entry.intersectionRatio);
+            });
+            observer.observe(element);
+          }));
+          assert.equal(visibleRatio, 1, `${tag}: ${action} fully visible`);
+          assert.ok(await control.evaluate(element => {
+            const { x, y, width, height } = element.getBoundingClientRect();
+            return element.contains(document.elementFromPoint(x + width / 2, y + height / 2));
+          }), `${tag}: ${action} unobstructed`);
+        }
+
+        const transcript = await chat.locator(".timeline").boundingBox();
+        assert.ok(transcript?.height >= 150, `${tag}: transcript height ${transcript?.height}`);
+        const composer = await chat.locator(".composer").boundingBox();
+        assert.ok(composer.y + composer.height <= height, `${tag}: composer within viewport`);
+        assert.ok(composer.height <= (await chat.boundingBox()).height * 0.4, tag);
+
+        if (screenshots) await page.screenshot({ path: join(screenshots, `rework-r1-${tag}.png`), animations: "disabled" });
+
+        const modelToggle = chat.getByRole("button", { name: "Model settings" });
+        assert.equal(await modelToggle.isVisible(), height === 720, tag);
+        if (height === 720) {
+          const config = chat.getByTestId("boring-composer-cfg");
+          assert.equal(await config.isVisible(), false, tag);
+          await modelToggle.click();
+          assert.equal(await config.isVisible(), true, tag);
+          await modelToggle.click();
+          assert.equal(await config.isVisible(), false, tag);
+        }
+        await context.close();
+      }
     }
   });
 });

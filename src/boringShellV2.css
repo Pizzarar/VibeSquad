@@ -230,9 +230,46 @@ html[data-vibe="boring"] .station-spend-tokens::before { content: "· "; }
 }
 
 /* U4 desktop workspace */
+html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-track-row { align-items: center; }
+html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-track-title { padding-block-end: 0; }
+html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-track-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-block: 0;
+}
+html[data-vibe="boring"] .shell-v2-track[data-compact-error] .shell-v2-slot-vignette { display: none; }
+
+html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace) { overflow-y: auto; }
+html[data-vibe="boring"] .boring-main:has(> .shell-v2-workspace) > * { flex-shrink: 0; }
+html[data-vibe="boring"] .shell-v2-center { container: shell-v2-center / size; }
+html[data-vibe="boring"] .shell-v2-center .home-columns[data-workspace] { grid-template-columns: minmax(0, 1fr); }
+html[data-vibe="boring"] .shell-v2-center .drawer > .composer { max-height: 40cqh; overflow-y: auto; }
+html[data-vibe="boring"] .shell-v2-center .boring-convo-col > .boring-perm-stack {
+  max-height: max(0px, calc(100% - 191px));
+}
+
+@container shell-v2-center (max-height: 560px) {
+  html[data-vibe="boring"] .shell-v2-center .drawer > .composer { padding-block: 4px; }
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-row { gap: 3px; padding-block: 4px; }
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-row > textarea {
+    flex: none;
+    height: calc(1lh + 8px);
+    min-height: 0;
+    resize: none;
+  }
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-bar { padding-top: 3px; }
+  html[data-vibe="boring"] .shell-v2-center .perm-card { margin-top: 6px; padding-bottom: 8px; gap: 0; }
+  html[data-vibe="boring"] .shell-v2-center .perm-card .perm-head { margin-bottom: 0; padding-block: 6px; }
+  html[data-vibe="boring"] .shell-v2-center .perm-card .perm-deny-msg { flex: 1 1 140px; width: auto; min-width: 0; }
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-bar > .boring-composer-config-toggle { display: inline-flex; }
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-cfg:not([data-open]),
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-cfg:not([data-open]) + .btn { display: none; }
+  html[data-vibe="boring"] .shell-v2-center .boring-composer-cfg[data-open] { order: 6; flex: 1 0 100%; }
+}
 html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace {
-  flex: 1;
-  min-height: 0;
+  flex: 1 0 0;
+  min-height: 500px;
   max-width: none;
   grid-template-columns: clamp(220px, 28%, 390px) minmax(0, 1fr) clamp(190px, 22%, 320px);
   grid-template-rows: minmax(0, 1fr);
@@ -262,6 +299,9 @@ html[data-vibe="boring"] :is(.shell-v2-attention-body, .shell-v2-selected-body) 
 }
 html[data-vibe="boring"] .shell-v2-selected-body { overflow-wrap: anywhere; }
 html[data-vibe="boring"] .shell-v2-attention-body > .boring-decision-wrap { padding: 0; overflow: visible; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-decision-bar { position: static; flex-wrap: wrap; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-decision-bar-actions { flex-wrap: wrap; flex-shrink: 1; }
+html[data-vibe="boring"] .shell-v2-attention-body .boring-decision-send-btn { min-width: 0; }
 html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-head > span:first-child { display: none; }
 html[data-vibe="boring"] .shell-v2-attention-body .boring-needs-you .shell-v2-slot-vignette,
 html[data-vibe="boring"] .shell-v2-workspace-empty .shell-v2-slot-vignette { display: block; margin-inline: auto; }
@@ -293,7 +333,7 @@ html[data-vibe="boring"] .shell-v2-card-actions button {
   color: var(--text-1);
   cursor: pointer;
 }
-html[data-vibe="boring"] .shell-v2-card-actions button:disabled { color: var(--text-2); cursor: default; }
+html[data-vibe="boring"] .shell-v2-card-actions button:disabled { color: var(--text-2); cursor: default; opacity: 0.5; }
 html[data-vibe="boring"] .shell-v2-center .drawer-shell { position: relative; }
 html[data-vibe="boring"] .shell-v2-center .drawer-shell > .boring-context-panel[data-open="true"] {
   position: absolute;

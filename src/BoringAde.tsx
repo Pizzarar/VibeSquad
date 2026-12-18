@@ -1295,7 +1295,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />
       {shellV2 && <BoringShellV2 project={shellProject} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
         laneLabel={shellLaneName}
-        projectLabel={shellProjectLabel} owner={owner} feed={schedulerFeed} stages={laneStages}
+        projectLabel={shellProjectLabel} owner={owner} feed={schedulerFeed} stages={laneStages} workspace={workspace}
         selected={selectedWork?.workId ?? null} work={selectedWork} setSelected={setShellCardId}
         onClassic={() => { setShellCardId(null); setShell("classic"); }} onOpenLane={openShellLane} />}
       {ownerCanLeave && shellDialog === "leave" && <BoringLeaveSheet onClose={closeShellDialog} />}
@@ -1387,7 +1387,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         {wrapWorkspace(<>
         {!opening && homeView && (
           <div className="boring-dashboard-wrap">
-            <BoringHome decisions={decisionScope.portfolioItems} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
+            <BoringHome inWorkspace={workspace} decisions={decisionScope.portfolioItems} attention={pendingAttention} onOpenAttentionRow={openNeedsYou} key={ownerName} owner={ownerName} views={allViews} folders={folders} now={now}
               onNewProject={onNewSquad} projectModel={boringSidebarModel} onOpenLane={openHomeLane}
               onOpenAttention={() => { setDecisionProject(null); setMode("decisions"); }}
               onOpenMain={v => pickCore("_riffbot", boringSidebarModel(v, now).core.riffbot.agentId, v.team.id)}

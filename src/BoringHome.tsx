@@ -20,6 +20,7 @@ import "./boringHome.css";
 
 type Props = {
   owner: string;
+  inWorkspace?: boolean;
   decisions: DecisionItem[];
   attention: NeedsYouRow[];
   onOpenAttentionRow: (row: NeedsYouRow) => void;
@@ -39,7 +40,7 @@ type Props = {
 export const HOME_TRY_VISIBLE = 5;
 export const HOME_PROJECTS_VISIBLE = 6;
 
-export function BoringHome({ owner, decisions, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
+export function BoringHome({ owner, inWorkspace, decisions, attention, onOpenAttentionRow, views, folders, projectModel, renderDirection, now, onNewProject, onOpenDecide, onOpenProject, onOpenLane, onOpenAttention, onOpenMain }: Props) {
   const [digest, setDigest] = useState<ReturnDigest | null>(null);
   const [history, setHistory] = useState(() => readTryHistory(owner));
   const [error, setError] = useState(false);
@@ -80,8 +81,8 @@ export function BoringHome({ owner, decisions, attention, onOpenAttentionRow, vi
       {error && <p className="home-message home-load-error" role="alert">Could not load playable results or project status.{" "}
         <button type="button" className="home-action" onClick={() => setRequest(value => value + 1)}>Retry</button>
       </p>}
-      <div className="home-columns">
-        <section className="home-column" aria-labelledby="home-decide">
+      <div className="home-columns" data-workspace={inWorkspace || undefined}>
+        {!inWorkspace && <section className="home-column" aria-labelledby="home-decide">
           <div className="home-row-main"><h2 id="home-decide">Decide</h2><span className="home-badge" title="Open items">{decideRows.length}</span></div>
           {decideRows.length > 0 ? <ul className="home-list">
             {decideRows.slice(0, NEEDS_YOU_VISIBLE).map(entry => "row" in entry ? (
@@ -97,7 +98,7 @@ export function BoringHome({ owner, decisions, attention, onOpenAttentionRow, vi
             ))}
           </ul> : <p className="home-message">Nothing needs you</p>}
           {moreDecide > 0 && <button type="button" className="home-action" onClick={onOpenAttention}>▸ {moreDecide} more in Decide</button>}
-        </section>
+        </section>}
         <section className="home-column" aria-labelledby="home-try">
           <h2 id="home-try">Try</h2>
           {active.length ? <ul className="home-list" aria-label="Unopened results">{(showAllTry ? active : active.slice(0, HOME_TRY_VISIBLE)).map(row => (
