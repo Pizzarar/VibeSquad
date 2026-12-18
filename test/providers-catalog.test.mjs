@@ -1344,7 +1344,7 @@ test('usage review context: readUsageLogSignals harvests @usa/usage notes, frict
     { tool: 'send_agent_prompt', lane: 'ui-bois', count: 1 },
   ], 'mcp-alias hits after the cut survive');
 
-  assert.deepEqual(readUsageLogSignals(path.join(home, 'does-not-exist')), { notes: [], friction: [], mcpAlias: [] }, 'missing dirs -> empty');
+  assert.deepEqual(readUsageLogSignals(path.join(home, 'does-not-exist')), { notes: [], friction: [], mcpAlias: [], spawnHygiene: [], templateDrift: [] }, 'missing dirs -> empty');
 });
 
 test('usage review context: error events and error exits roll up to byProfile.errorCount and recentErrors', () => {
@@ -4877,4 +4877,39 @@ test('usa-100 r1: day rows carry costByFamily (opus line split out); sums to cos
   assert.equal(day.costByFamily['agy-claude/opus'], 2);
   assert.equal(day.costByFamily['antigravity-cli'], 4);
   assert.equal(Object.values(day.costByFamily).reduce((s, v) => s + v, 0), day.costUsd);
+});
+
+test('idea-2743: readUsageLogSignals counts team-mismatch/lane-autofix/team-label-fallback per team+lane and lists unresolved template drift; baseline 0', () => {
+  const home = tmp();
+  const t0 = Date.UTC(2026, 11, 14, 12);
+  const base = readUsageLogSignals(home, { sinceMs: null });
+  assert.deepEqual(base.spawnHygiene, []);
+  assert.deepEqual(base.templateDrift, []);
+  const m = (at, lane, text) => writeLog(home, 'teams/alpha/log.jsonl', L_ENTRY(t0 + at, 'plugin', lane, 'metric', text));
+  m(0, 'bug', 'team-mismatch: caller=beta derived=alpha lane=bug');
+  m(1000, 'bug', 'team-mismatch: caller=beta derived=alpha lane=bug');
+  m(2000, 'bug', 'lane-autofix: callerLane=(none) derivedLane=bug team=alpha cwd=/x');
+  m(3000, 'hub', 'team-label-fallback: team=alpha lane=hub');
+  m(-9 * 86400_000, 'bug', 'team-mismatch: caller=old derived=alpha lane=bug');
+  const s = readUsageLogSignals(home, { sinceMs: t0 - 86400_000 });
+  assert.deepEqual(s.spawnHygiene, [
+    { kind: 'team-mismatch', team: 'alpha', lane: 'bug', count: 2 },
+    { kind: 'lane-autofix', team: 'alpha', lane: 'bug', count: 1 },
+    { kind: 'team-label-fallback', team: 'alpha', lane: 'hub', count: 1 },
+  ]);
+  assert.deepEqual(s.friction, [], 'hygiene metrics are not friction/notes');
+  assert.deepEqual(s.notes, []);
+  // template drift: newest per team wins, resolved rules (seen file) drop out, sinceMs does not hide the state
+  const d = (at, team, rules) => writeLog(home, `teams/${team}/log.jsonl`, L_ENTRY(t0 + at, 'template-drift', 'hub', 'metric', `template-drift: ${team} differs from the new-Squad template, not auto-fixed: ${rules}`));
+  d(-5 * 86400_000, 'bare', 'no-hub-lane,no-paths');
+  d(-4 * 86400_000, 'half', 'no-hub-lane,no-paths');
+  d(-4 * 86400_000, 'clean', 'no-paths');
+  fs.writeFileSync(path.join(home, 'template-drift-seen.json'), JSON.stringify({ bare: 'no-hub-lane,no-paths', half: 'no-paths', clean: '' }));
+  const s2 = readUsageLogSignals(home, { sinceMs: t0 });
+  assert.deepEqual(s2.templateDrift.map((x) => [x.team, x.rules]), [['bare', ['no-hub-lane', 'no-paths']], ['half', ['no-paths']]]);
+  assert.equal(s2.spawnHygiene.length, 3);
+  // getUsage().routing carries both
+  clearUsageCache();
+  const r = getUsage({ home, git: noGit }).routing;
+  assert.ok(Array.isArray(r.spawnHygiene) && Array.isArray(r.templateDrift));
 });

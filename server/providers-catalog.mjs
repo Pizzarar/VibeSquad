@@ -2314,7 +2314,7 @@ const FRICTION_DECISION_RE = /\b(?:cap|queue|jam|failover|re-dispatch|archiv|tim
 const PLUGIN_METRIC_NOISE_RE = /^(?:plugin:|hook-timing\b|prompt-injection\b)/i;
 export function readUsageLogSignals(home, { sinceMs } = {}) {
   const dir = home || vibesquadHome();
-  if (isForbiddenRealHome(dir)) return { notes: [], friction: [], mcpAlias: [] };
+  if (isForbiddenRealHome(dir)) return { notes: [], friction: [], mcpAlias: [], spawnHygiene: [], templateDrift: [] };
   const files = [];
   try {
     const logs = join(dir, "logs");
@@ -2330,6 +2330,8 @@ export function readUsageLogSignals(home, { sinceMs } = {}) {
   const seen = new Set();
   const hits = []; // { lane, ts, type, text, agent, note, friction } before the 25-line cap
   const mcpCounts = new Map(); // "tool|lane" -> count
+  const hygieneCounts = new Map(); // idea-2743: "kind|team|lane" -> count (team-mismatch / lane-autofix / team-label-fallback)
+  const driftLatest = new Map(); // idea-2743: team -> { ts, rules } newest `template-drift:` line (a state, so sinceMs does not apply)
   for (const file of files) {
     let text = "";
     try { text = readFileSync(file, "utf8"); } catch { continue; }
@@ -2339,14 +2341,28 @@ export function readUsageLogSignals(home, { sinceMs } = {}) {
       try { e = JSON.parse(line); } catch { continue; }
       const t = tsMs(e.ts);
       if (t === null) continue;
-      if (sinceMs !== null && sinceMs !== undefined && t <= sinceMs) continue;
       const lane = typeof e.lane === "string" && e.lane ? e.lane : "";
       const textStr = typeof e.text === "string" ? e.text : "";
       const agent = typeof e.agent === "string" ? e.agent : "";
+      const type = e.type;
+      if (type === "metric" && textStr.startsWith("template-drift:")) {
+        const m = /^template-drift:\s*(\S+)\s.*?:\s*([\w,-]+)\s*$/.exec(textStr);
+        if (m && t >= (driftLatest.get(m[1])?.ts ?? 0)) driftLatest.set(m[1], { ts: t, rules: m[2].split(",").filter(Boolean) });
+        continue;
+      }
+      if (sinceMs !== null && sinceMs !== undefined && t <= sinceMs) continue;
       const key = `${lane}\u0000${t}\u0000${textStr.slice(0, 60)}`;
       if (seen.has(key)) continue;
       seen.add(key);
-      const type = e.type;
+      if (type === "metric") {
+        const hm = /^(team-mismatch|lane-autofix|team-label-fallback):/.exec(textStr);
+        if (hm) {
+          const team = (hm[1] === "team-mismatch" ? /\bderived=(\S+)/ : /\bteam=(\S+)/).exec(textStr)?.[1] ?? "?";
+          const k = `${hm[1]}|${team}|${lane || "-"}`;
+          hygieneCounts.set(k, (hygieneCounts.get(k) ?? 0) + 1);
+          continue; // spawn-hygiene counters, never listed as note/friction lines
+        }
+      }
       if (type === "metric" && textStr.startsWith("mcp-alias:")) {
         const m = /mcp-alias:\s*tool=(\S+)(?:\s+\S+)*\s+lane=(\S+)/.exec(textStr);
         const tool = m?.[1] ?? "?";
@@ -2371,7 +2387,18 @@ export function readUsageLogSignals(home, { sinceMs } = {}) {
     const [tool, lane] = k.split("|");
     return { tool, lane, count };
   }).sort((a, b) => b.count - a.count || a.tool.localeCompare(b.tool) || a.lane.localeCompare(b.lane));
-  return { notes: capped.filter((h) => h.note).map(strip), friction: capped.filter((h) => h.friction).map(strip), mcpAlias };
+  const spawnHygiene = [...hygieneCounts.entries()].map(([k, count]) => {
+    const [kind, team, hlane] = k.split("|");
+    return { kind, team, lane: hlane === "-" ? "" : hlane, count };
+  }).sort((a, b) => b.count - a.count || a.kind.localeCompare(b.kind) || a.team.localeCompare(b.team) || a.lane.localeCompare(b.lane));
+  // Only the rules that stay unresolved: `template-drift-seen.json` holds each Squad's current rule list (the writer logs nothing when drift clears).
+  let seenDrift = null;
+  try { seenDrift = JSON.parse(readFileSync(join(dir, "template-drift-seen.json"), "utf8").replace(/^\uFEFF/, "")); } catch { /* no seen file: trust the log */ }
+  const templateDrift = [...driftLatest.entries()].map(([team, v]) => {
+    const live = seenDrift && typeof seenDrift === "object" ? String(seenDrift[team] ?? "").split(",").filter(Boolean) : null;
+    return { team, rules: v.rules.filter((r) => (r === "no-hub-lane" || r === "no-paths") && (!live || live.includes(r))), ts: v.ts };
+  }).filter((d) => d.rules.length).sort((a, b) => a.team.localeCompare(b.team));
+  return { notes: capped.filter((h) => h.note).map(strip), friction: capped.filter((h) => h.friction).map(strip), mcpAlias, spawnHygiene, templateDrift };
 }
 
 /** Plan cycles: for each handoff ts, ms to the last merge before the next handoff (handoffs without a merge are skipped). */
@@ -3697,6 +3724,8 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
     out.push("Recent friction signals:");
     for (const f of signals.friction) out.push(`- [${f.type}]${f.lane ? ` (${f.lane})` : ""} ${clip(f.text)}`);
   }
+  if (signals.spawnHygiene.length) out.push(`Spawn hygiene (team/lane fixes): ${signals.spawnHygiene.slice(0, 12).map((h) => `${h.kind} ${h.team}${h.lane ? `/${h.lane}` : ""} x${h.count}`).join(", ")}.`);
+  if (signals.templateDrift.length) out.push(`Template drift (unresolved): ${signals.templateDrift.map((d) => `${d.team}: ${d.rules.join(",")}`).join("; ")}.`);
   if (signals.mcpAlias.length) out.push(`mcp-alias tool hits: ${signals.mcpAlias.map((m) => `${m.tool}@${m.lane || "-"} x${m.count}`).join(", ")}.`);
   const recentErrors = u.recentErrors ?? [];
   if (recentErrors.length) {
@@ -4569,6 +4598,12 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
   return { roleProvider7d, failovers, failoverTotals, reviewMatrix, reviewMatrix7d, shadowMismatch };
 }
 
+/** idea-2743: 7d spawn-hygiene counts + unresolved template drift for getUsage().routing (same 7d window as the rest of routing health). */
+function spawnHygieneOf(home, nowMs) {
+  const { spawnHygiene, templateDrift } = readUsageLogSignals(home, { sinceMs: nowMs - 7 * 86400_000 });
+  return { spawnHygiene, templateDrift };
+}
+
 function providerUsageTotals() {
   return { today: 0, week: 0, total: 0, byDay: new Map(), tokensToday: 0, tokens7d: 0, tokens: 0 };
 }
@@ -5385,7 +5420,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     cohorts,
     burstCohorts,
     floor,
-    routing: { routeChangedAt, ...buildRoutingHealth({ agents, merged, now: now(), since, until }) },
+    routing: { routeChangedAt, ...buildRoutingHealth({ agents, merged, now: now(), since, until }), ...spawnHygieneOf(home, now()) },
   };
   if (!squad) maybeScheduleUsageReview(result, home, usageReview ?? {}); // the periodic review always audits the full rollup
   return { ...result, usageReview: usageReviewState(home, result, usageReview ?? {}) };
