@@ -1749,12 +1749,15 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
     const items = await collectOpenDecisions({ teams, agents, homeDir: opts.homeDir, maxItems: Infinity });
     const card = items.find((item) => item.id === cardId && item.source === "log" && item.action);
     if (!card) return sendJson(res, 404, { ok: false, error: "unknown or closed owner action card" });
+    if (card.actionFailed) {
+      return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_FAILED", error: "Action failed. Dismiss this card and ask the lead to post a new one." });
+    }
     if (card.actionStarted) {
       return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_OUTCOME_UNKNOWN", error: "Owner action outcome unknown. Investigate the action or dismiss the card." });
     }
     if (run && input.verb !== card.action.verb) return sendJson(res, 400, { ok: false, error: "verb does not match the card" });
 
-    const prepared = prepareOwnerAction(card, { fixtureTargets: opts.ownerActionFixtureTargets, fixtureRun: opts.ownerActionFixtureRun });
+    const prepared = await prepareOwnerAction(card, { fixtureTargets: opts.ownerActionFixtureTargets, fixtureRun: opts.ownerActionFixtureRun });
     const { preview } = prepared;
     if (!run) return sendJson(res, 200, { ok: true, preview });
     const { verb, targets, previewHash: hash } = preview;
@@ -1766,6 +1769,10 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
         logOwnerActionRefusal({ ...logLocation, ...storage }, { verb, cardId, code, caller: "owner" });
       }
       return sendJson(res, 409, { ok: false, code, error: "the live preview changed", preview });
+    }
+
+    if (verb === "sweep-apply" && targets.length === 0) {
+      return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_NO_TARGETS", error: "There are no eligible paths to delete.", preview });
     }
 
     const audit = { verb, targets, hash };
@@ -1801,7 +1808,11 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
       console.warn("[vibesquad] owner action result audit failed:", error);
       auditWarning = "Could not record the owner action result. The card cannot be run again.";
     }
-    return sendJson(res, succeeded ? 200 : 500, { ok: succeeded, result, ...(auditWarning ? { auditWarning } : {}) });
+    return sendJson(res, succeeded ? 200 : 500, {
+      ok: succeeded, result,
+      ...(succeeded ? {} : { code: "OWNER_ACTION_FAILED", error: "Action failed. Dismiss this card and ask the lead to post a new one." }),
+      ...(auditWarning ? { auditWarning } : {}),
+    });
   } catch (error) {
     if (String(error?.code ?? "").startsWith("OWNER_ACTION_")) {
       return sendJson(res, error.status, { ok: false, code: error.code, error: error.message });

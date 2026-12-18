@@ -1,12 +1,16 @@
 import "./setup/hermetic.mjs";
+import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, writeFileSync } from "node:fs";
+import { execFile, execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmdirSync, symlinkSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import test, { after } from "node:test";
 import { fileURLToPath } from "node:url";
+import { listRunnerAgentsSync } from "../server/backend/runner-backend.mjs";
+import { createLocalScratch } from "../server/managed-scratch.mjs";
+import { sweepOwnerProject } from "../server/owner-action-sweep.mjs";
 import { getLocalToken } from "../server/auth.mjs";
 import { appendVsLogEntry } from "../server/brainstorm.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
@@ -200,6 +204,21 @@ test("a started audit without a result blocks preview and run", async () => {
   await request(previewPath(preview.cardId), 404);
 });
 
+test("a known execution failure is reported and cannot be approved again", async () => {
+  const preview = await makeCard("failed-execution", [{ id: "A", revision: 1 }]);
+  const before = fixtureRuns;
+  onFixtureRun = () => { throw new Error("fixture failure"); };
+  try {
+    assert.equal((await runAction(preview, 500)).code, "OWNER_ACTION_FAILED");
+    assert.equal((await request(previewPath(preview.cardId), 409)).code, "OWNER_ACTION_FAILED");
+    assert.equal((await runAction(preview, 409)).code, "OWNER_ACTION_FAILED");
+    assert.equal(fixtureRuns, before + 1);
+    assert.deepEqual(readAudit(preview.cardId).map((e) => e.actionAudit.status), ["started", "failed"]);
+  } finally {
+    onFixtureRun = undefined;
+  }
+});
+
 test("a result audit append failure returns success with a warning and leaves the run blocked", async () => {
   const preview = await makeCard("missing-result-audit", [{ id: "A", revision: 1 }]);
   const before = fixtureRuns;
@@ -281,4 +300,85 @@ test("unknown verbs and extra action fields are refused; free text never builds 
   assert.equal(JSON.stringify(postedPreview).includes(text), false);
   const plain = await request("/vs-log", 200, { headers: agent, body: { type: "needs-you", text } });
   await request(previewPath(plain.decisionId), 404);
+});
+
+test("sweep approval binds one project's exact paths and keeps live paths and symlink escapes", async () => {
+  const worktrees = join(home, "worktrees");
+  const scratch = join(home, "scratch");
+  process.env.VIBESQUAD_WORKTREES_DIR = worktrees;
+  process.env.VIBESQUAD_SCRATCH_DIR = scratch;
+  const repo = join(home, "project");
+  const git = (cwd, ...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.com", ...args], { cwd, stdio: "pipe" });
+  git(home, "init", "-q", "-b", "main", repo);
+  git(repo, "commit", "-q", "--allow-empty", "-m", "base");
+  const makeUnit = (project, unit) => {
+    const wt = join(worktrees, project, unit);
+    mkdirSync(join(worktrees, project), { recursive: true });
+    git(repo, "worktree", "add", "-q", "-b", unit, wt);
+    writeFileSync(join(wt, unit), "merged once");
+    git(wt, "add", unit);
+    git(wt, "commit", "-qm", unit);
+    git(repo, "merge", "-q", "--ff-only", unit);
+    const dir = join(scratch, project, unit);
+    createLocalScratch({ root: scratch, project, unit, branch: unit, repoRoot: repo, agentId: lead.id, now: Date.now() - 3 * 3600_000 });
+    writeFileSync(join(dir, "artifact"), unit);
+    return { wt, dir };
+  };
+  const live = makeUnit("Alpha", "live");
+  const escaped = makeUnit("Alpha", "escape");
+  const eligible = makeUnit("Alpha", "eligible");
+  const other = makeUnit("Beta", "other");
+  const trash = join(scratch, ".trash", "unapproved");
+  mkdirSync(trash, { recursive: true });
+  const writeAgent = (id, cwd) => {
+    const events = [{ type: "created", provider: "claude", cwd }, { type: "status", status: "idle" }];
+    writeFileSync(join(home, "runner", "agents", `${id}.jsonl`), events.map((event, seq) => JSON.stringify({ ...event, ts: Date.now(), seq })).join("\n") + "\n");
+  };
+  const body = (project) => ({
+    type: "needs-you", text: "Review the project sweep", kind: "action",
+    action: { verb: "sweep-apply", args: { project } },
+  });
+  await request("/vs-log", 400, { headers: agent, body: body("../Beta") });
+  const { decisionId } = await request("/vs-log", 200, { headers: agent, body: body("Alpha") });
+  const { preview: blind } = await request(previewPath(decisionId), 200);
+  assert.deepEqual(blind.liveRoster, { status: "unavailable", excluded: 0 });
+  assert.deepEqual(blind.targets, []);
+  assert.equal((await runAction(blind, 409)).code, "OWNER_ACTION_NO_TARGETS");
+  assert.deepEqual(readAudit(decisionId), []);
+
+  writeAgent("rn-274000000001", home);
+  const { preview } = await request(previewPath(decisionId), 200);
+  assert.equal(preview.project, "Alpha");
+  assert.deepEqual(preview.liveRoster, { status: "checked", excluded: 0 });
+  assert.deepEqual(new Set(preview.targets.map((t) => t.path)), new Set([live.dir, live.wt, escaped.dir, escaped.wt, eligible.dir, eligible.wt]));
+  assert.ok(preview.targets.every((t) => t.bytes > 0));
+  assert.equal(preview.targets.find((t) => t.path === eligible.dir).owner, lead.id);
+  await request("/owner-actions/run", 403, { headers: agent, body: approval(preview) });
+  assert.deepEqual(readAudit(decisionId), []);
+
+  const outside = join(home, "outside");
+  renameSync(escaped.dir, outside);
+  symlinkSync(outside, escaped.dir, "junction");
+  writeAgent("rn-274000000002", live.wt);
+  // Exercise the apply phase with changes that arrive after the route has checked the preview hash.
+  const lateTargets = preview.targets.filter(({ path }) => [escaped.dir, live.wt, live.dir].includes(path));
+  const late = sweepOwnerProject({ project: "Alpha", approved: lateTargets, readRoster: listRunnerAgentsSync });
+  assert.deepEqual(late.outcomes.map(({ action, reason }) => [action, reason]), [
+    ["kept", "target-changed"], ["kept", "live-cwd"], ["kept", "live-cwd"],
+  ]);
+
+  const stale = await runAction(preview, 409);
+  assert.equal(stale.code, "OWNER_ACTION_STALE");
+  assert.deepEqual(stale.preview.liveRoster, { status: "checked", excluded: 2 });
+  assert.deepEqual(new Set(stale.preview.targets.map((t) => t.path)), new Set([eligible.dir, eligible.wt, escaped.wt]));
+  assert.deepEqual(readAudit(decisionId), []);
+  for (const path of [eligible.dir, eligible.wt, live.wt, live.dir, outside, other.wt, other.dir, trash]) assert.ok(existsSync(path), path);
+
+  const result = await runAction(stale.preview, 200);
+  assert.deepEqual(new Set(result.result.outcomes.filter((r) => r.action === "removed").map((r) => r.path)),
+    new Set([eligible.dir, eligible.wt, escaped.wt]));
+  for (const path of [eligible.dir, eligible.wt, escaped.wt]) assert.equal(existsSync(path), false, path);
+  for (const path of [live.wt, live.dir, join(outside, "artifact"), escaped.dir, other.wt, other.dir, trash]) assert.ok(existsSync(path), path);
+  assert.deepEqual(readAudit(decisionId).map((e) => e.actionAudit.status), ["started", "completed"]);
+  await runAction(stale.preview, 404);
 });

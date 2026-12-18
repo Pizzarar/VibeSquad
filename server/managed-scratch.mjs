@@ -1001,6 +1001,9 @@ function pruneGeneratedUnit(dir, apply) {
  *   freshGraceMs    a record younger than this is kept ("fresh"), FRESH_GRACE_MS.
  *   dryRunGoneBranches  optional Set of branches whose worktree the same dry run would remove: a dry run reports their
  *                   scratch as it would be judged after that removal. Ignored on apply (the worktree must really be gone).
+ *   dryRunGonePaths     exact paths instead of branch names for a scoped preview.
+ *   purgeOldTrash      false for a scoped apply that authorizes only the selected paths.
+ *   guardRemoval      scoped sweep wrapper (row, record, remove) => result. Its dry run probes open handles too.
  * Returns { root, apply, results, remote, trashPurged }: `results` judge forge dirs (and remote records that failed a
  * forge-side check); `remote` lists remote records that passed every forge-side check, for sweepRemoteScratch.
  */
@@ -1019,6 +1022,9 @@ export function sweepScratch({
   freshGraceMs = FRESH_GRACE_MS,
   now = Date.now(),
   dryRunGoneBranches = null,
+  dryRunGonePaths = null,
+  purgeOldTrash = true,
+  guardRemoval = null,
   generatedRepos = [],
   worktreeRoot = resolveManagedWorktreeRoot(),
 } = {}) {
@@ -1031,7 +1037,7 @@ export function sweepScratch({
   const cache = new Map();
   const results = [];
   const remote = [];
-  const trashPurged = rootR && apply && liveKnown ? purgeTrash(rootR) : 0;
+  const trashPurged = rootR && apply && liveKnown && purgeOldTrash ? purgeTrash(rootR) : 0;
   const records = rootR ? readScratchRecords(rootR) : [];
   const collisions = remoteCaseCollisions(records); // over every record, before `only` narrows them
   function* candidates() {
@@ -1169,8 +1175,9 @@ export function sweepScratch({
       // H4: any worktree on the recorded branch, at the unit's sanctuary path or in a folder named for the unit keeps it,
       // whatever branch it is on; so does anything left at the sanctuary path that git does not list.
       const atUnit = (w) => w.branch === rec.branch || basename(String(w.path ?? "")) === rec.unit || (unitWt && keyOf(w.path) === keyOf(unitWt));
-      if (wts.some((w) => atUnit(w) && !(assumeGone && w.branch && assumeGone.has(w.branch)))) return keep("worktree-present");
-      const dryGone = assumeGone && wts.some((w) => unitWt && keyOf(w.path) === keyOf(unitWt) && w.branch && assumeGone.has(w.branch));
+      const goneInPreview = (w) => !apply && (dryRunGonePaths?.has(w.path) || (w.branch && assumeGone?.has(w.branch)));
+      if (wts.some((w) => atUnit(w) && !goneInPreview(w))) return keep("worktree-present");
+      const dryGone = wts.some((w) => unitWt && keyOf(w.path) === keyOf(unitWt) && goneInPreview(w));
       if (unitWt && !dryGone && existsSync(unitWt)) return keep("worktree-present");
       if (!isLocal) {
         // Pinned/dirty/open-handle and the removal itself are judged on the host (sweepRemoteScratch).
@@ -1187,8 +1194,13 @@ export function sweepScratch({
           return keep(dirt.reason);
         }
       }
+      if (guardRemoval) r.head = m.tip;
       if (!apply) {
         if (generated) return Object.assign(r, pruneGeneratedUnit(real, false));
+        if (guardRemoval) {
+          const held = holderReason(real, false);
+          if (held) return keep(held);
+        }
         r.action = "would-remove";
         if (!liveKnown) r.liveCheck = "unknown";
         return;
@@ -1233,7 +1245,11 @@ export function sweepScratch({
       } catch {
         return keep("escape");
       }
-      const res = removeLocalUnit(real, rootR, rec.project, rec.unit);
+      const remove = () => {
+        const finalPin = pinReason();
+        return finalPin ? { action: "kept", reason: finalPin } : removeLocalUnit(real, rootR, rec.project, rec.unit);
+      };
+      const res = guardRemoval ? guardRemoval(r, rec, remove) : remove();
       Object.assign(r, res);
       if (res.action !== "kept") dropRecord(rec);
     }

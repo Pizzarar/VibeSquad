@@ -20,6 +20,7 @@ import { resolveManagedWorktreeRoot } from "./team-worktrees.mjs";
 import { SCRATCH_REGISTRY_DIR, SCRATCH_TRASH_DIR } from "./managed-scratch.mjs";
 import { resolveManagedScratchRoot } from "./scratch-paths.mjs";
 import { underTestRunner } from "./test-guard.mjs";
+import { isSweepProject } from "./owner-actions.mjs";
 
 export const DISK_ALARM_TICK_MS = 10 * 60_000;
 export const DISK_LOG_EVERY_MS = 60 * 60_000;
@@ -285,7 +286,7 @@ export function createDiskAlarm({
   platform = process.platform,
   volumeKey = (p) => defaultVolumeKey(p, platform),
   now = () => Date.now(),
-  log = (type, text) => appendVsLogEntry({ teamId: OVERLORD_TEAM, laneId: OVERLORD_LANE, agent: "vibesquad-server", type, text }),
+  log = (type, text, fields) => appendVsLogEntry({ teamId: OVERLORD_TEAM, laneId: OVERLORD_LANE, agent: "vibesquad-server", type, text, ...fields }),
   // Checked after every await so a stopped alarm never issues another stat/log: an in-flight tick must not
   // keep counting after stop() (test/disk-alarm.test.mjs:116 flaked on exactly that race).
   shouldRun = () => true,
@@ -301,7 +302,7 @@ export function createDiskAlarm({
     const projects = new Map();
     const units = [];
     for (const dir of dirs) {
-      const total = projects.get(dir.project) ?? { name: `project=${dir.project}`, bytes: 0, partial: false };
+      const total = projects.get(dir.project) ?? { name: `project=${dir.project}`, project: dir.project, bytes: 0, partial: false };
       total.bytes += dir.bytes;
       total.partial ||= dir.partial;
       projects.set(dir.project, total);
@@ -333,12 +334,19 @@ export function createDiskAlarm({
         if (!present.has(key)) scratchState.delete(key);
       }
     }
-    if (over.length) {
-      const hint = ". Review with vs scratch list, clean merged units with vs worktree sweep --apply, or pin with .vs-keep.";
-      const head = formatTop("Scratch budget exceeded:", over, NEEDS_YOU_MAX - hint.length);
-      await log("needs-you", `${head ?? "Scratch budget exceeded"}${hint}`);
+    const overByProject = new Map();
+    for (const d of over) {
+      if (!overByProject.has(d.project)) overByProject.set(d.project, []);
+      overByProject.get(d.project).push(d);
+    }
+    for (const [project, exceeded] of overByProject) {
+      const text = formatTop("Scratch budget exceeded:", exceeded, NEEDS_YOU_MAX) ?? "Scratch budget exceeded";
+      const fields = isSweepProject(project)
+        ? { kind: "action", action: { verb: "sweep-apply", args: { project } } }
+        : undefined;
+      await log("needs-you", text, fields);
       if (!shouldRun()) return;
-      for (const d of over) scratchState.get(d.name).alarmed = true;
+      for (const d of exceeded) scratchState.get(d.name).alarmed = true;
     }
   }
 

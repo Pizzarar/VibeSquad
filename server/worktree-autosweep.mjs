@@ -19,6 +19,7 @@
 // time), and a sweep is not latency-critical, so ticks are every 10 min and repo discovery is refreshed hourly.
 import { execFile } from "node:child_process";
 import { Worker } from "node:worker_threads";
+import { sweepOwnerProject } from "./owner-action-sweep.mjs";
 import { gitDirsFs, resolveRefsFs } from "./git-refs-fs.mjs";
 import { defaultRunRemotePs, judgeRemoteScratch, scratchCandidateFilter, sweepRemoteScratchPhase, sweepScratch } from "./managed-scratch.mjs";
 import {
@@ -100,6 +101,7 @@ export function mergesBetween(repoRoot, prev, tip, { git = defaultGit } = {}) {
  * are plain data (structured-clone safe); `git` and `discover` are only injectable in-process (tests).
  */
 export const AUTOSWEEP_HEAVY = {
+  ownerSweep: sweepOwnerProject,
   /** idea-2040: forge re-judgement of remote scratch candidates (judgeRemoteScratch), for sweepRemoteScratchPhase. */
   scratchJudge({ root, scratchRoot, keys, liveCwds, now, git = defaultGit }) {
     return judgeRemoteScratch({ root: scratchRoot, keys, liveCwds, now, git, worktreeRoot: root });

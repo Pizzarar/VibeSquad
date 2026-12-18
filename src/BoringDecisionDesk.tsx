@@ -63,7 +63,7 @@ function useWideRail(): boolean {
 /** Undo window before batch answers are dispatched (ms). */
 export const DECISION_UNDO_MS = 5000;
 
-export type DecisionKind = "yesno" | "answer" | "offscreen" | "";
+export type DecisionKind = "yesno" | "answer" | "offscreen" | "action" | "";
 
 export type DecisionAskedBy = {
   squad: string;
@@ -85,6 +85,9 @@ export type DecisionItem = {
   alts?: string[];
   kind?: DecisionKind | string;
   structured?: boolean;
+  action?: { verb: string; args: { project?: string } };
+  actionStarted?: boolean;
+  actionFailed?: boolean;
   /** D3 Assistant pass may infer fields on unstructured needs-you entries; optional. */
   inferred?: boolean;
   /** D3 Assistant pass may group near-duplicate asks under one card; optional. */
@@ -100,7 +103,7 @@ export type DecisionItem = {
   ageMs?: number;
 };
 
-export type DecisionRowType = "yesno" | "answer" | "offscreen";
+export type DecisionRowType = "yesno" | "answer" | "offscreen" | "action";
 
 export type StagedChoice =
   | { choice: "lean"; text?: string }
@@ -161,8 +164,8 @@ export type StatusSquadGroup = {
 
 // ---- Pure helpers (unit-tested under node) ----------------------------------------------------
 
-/** Classify an item into one of the three Decision Desk row types. */
 export function classifyDecisionRow(item: Pick<DecisionItem, "kind" | "lean">): DecisionRowType {
+  if (item.kind === "action") return "action";
   if (item.kind === "offscreen") return "offscreen";
   if (item.kind === "yesno") return "yesno";
   if (item.kind === "answer") return "answer";
@@ -172,7 +175,7 @@ export function classifyDecisionRow(item: Pick<DecisionItem, "kind" | "lean">): 
 /** True when a non-offscreen card has option buttons to show alongside the reply box (C2). */
 export function hasDecisionOptions(item: Pick<DecisionItem, "kind" | "lean" | "alts">): boolean {
   const rowType = classifyDecisionRow(item);
-  if (rowType === "offscreen") return false;
+  if (rowType === "offscreen" || rowType === "action") return false;
   if (rowType === "yesno") return true;
   return Boolean(item.lean && item.lean.trim()) || (Array.isArray(item.alts) && item.alts.length > 0);
 }
@@ -875,6 +878,153 @@ export async function dispatchAnswerBatch(batch: AnswerPayloadItem[], note = "")
   return { ok: Boolean(body?.ok), results };
 }
 
+type SweepTarget = {
+  path: string;
+  kind: "worktree" | "scratch";
+  bytes: number;
+  capped: boolean;
+  owner: string | null;
+};
+
+type SweepPreview = {
+  cardId: string;
+  verb: "sweep-apply";
+  project: string;
+  previewHash: string;
+  liveRoster: { status: "checked" | "unavailable"; excluded: number };
+  targets: SweepTarget[];
+};
+
+type SweepOutcome = { path: string; action: string; reason: string | null };
+type SweepResponse = {
+  preview?: SweepPreview;
+  result?: { outcomes?: SweepOutcome[] };
+  error?: string;
+  code?: string;
+  auditWarning?: string;
+};
+
+function sweepSize(bytes: number): string {
+  let size = bytes;
+  for (const unit of ["B", "KiB", "MiB", "GiB", "TiB"]) {
+    if (size < 1024 || unit === "TiB") return `${size.toLocaleString(undefined, { maximumFractionDigits: 1 })} ${unit}`;
+    size /= 1024;
+  }
+  return `${bytes} B`;
+}
+
+function OwnerActionCard({ item, onSweep }: {
+  item: DecisionItem;
+  onSweep: (project: string, outcomes: SweepOutcome[], auditWarning?: string) => void;
+}) {
+  const [preview, setPreview] = useState<SweepPreview | null>(null);
+  const [confirm, setConfirm] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [blocked, setBlocked] = useState(false);
+  const busyRef = useRef(false);
+  const supported = item.action?.verb === "sweep-apply";
+  const failed = item.actionFailed;
+  const stopped = failed || item.actionStarted || blocked;
+
+  const submit = (mode: "preview" | "run" | "dismiss") => runExclusive(busyRef, async () => {
+    setBusy(true);
+    setMessage("");
+    setConfirm(false);
+    try {
+      if (mode === "dismiss") {
+        const { ok, results, error } = await dispatchAnswerBatch([{ id: item.id, choice: supported ? "dismiss" : "not" }]);
+        if (!ok || !results.some((row) => row.id === item.id && (row.status === "dismissed" || row.already))) {
+          throw new Error(results[0]?.error || error || "Could not dismiss the action.");
+        }
+        return;
+      }
+      const res = mode === "run" && preview
+        ? await fetch("/__vibesquad/owner-actions/run", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ cardId: item.id, verb: preview.verb, previewHash: preview.previewHash }),
+          })
+        : await fetch(`/__vibesquad/owner-actions/preview?cardId=${encodeURIComponent(item.id)}`);
+      const data: SweepResponse = await res.json();
+      if (data.preview) setPreview(data.preview);
+      if (!res.ok) {
+        if (data.code === "OWNER_ACTION_STALE") {
+          setMessage("The targets changed. Review the updated list before approving.");
+          return;
+        }
+        if (data.code === "OWNER_ACTION_OUTCOME_UNKNOWN" || data.code === "OWNER_ACTION_FAILED") setBlocked(true);
+        if (mode === "run" && !data.preview) setPreview(null);
+        throw new Error(data.error || "The sweep request failed. Refresh the preview to check the action status.");
+      }
+      if (mode === "run" && preview) {
+        setBlocked(true);
+        setPreview(null);
+        onSweep(preview.project, data.result?.outcomes ?? [], data.auditWarning);
+      }
+    } catch (error) {
+      if (mode === "run") setPreview(null);
+      setMessage(error instanceof Error ? error.message : "Could not reach the server.");
+    } finally {
+      setBusy(false);
+    }
+  });
+
+  const targets = preview?.targets ?? [];
+  const ready = !stopped && targets.length > 0 && preview?.liveRoster.status === "checked";
+  const list = (
+    <ul className="boring-owner-targets" aria-label="Directories to delete">
+      {targets.map((target) => (
+        <li key={target.path}>
+          <span>{target.path}</span>
+          <small>{target.kind === "worktree" ? "Worktree" : "Scratch"} · {target.capped ? "At least " : ""}{sweepSize(target.bytes)} · {target.owner ?? "Owner unknown"}</small>
+        </li>
+      ))}
+    </ul>
+  );
+
+  return (
+    <div className="boring-owner-action">
+      {!supported && <div className="boring-decision-decides">This action is unavailable in Decide.</div>}
+      {failed && <div className="boring-decision-row-err" role="alert">Action failed. Dismiss this card and ask the lead to post a new one.</div>}
+      {!failed && item.actionStarted && <div className="boring-decision-row-err" role="alert">The action outcome is unknown. Check the audit before dismissing.</div>}
+      {preview && !stopped && (
+        <>
+          <strong>{preview.project} · {targets.length} {targets.length === 1 ? "directory" : "directories"} · {targets.some((t) => t.capped) ? "At least " : ""}{sweepSize(targets.reduce((total, t) => total + t.bytes, 0))}</strong>
+          <span className="boring-decision-decides">
+            {preview.liveRoster.status === "checked"
+              ? `Live roster checked · ${preview.liveRoster.excluded} in-use paths kept`
+              : "Live roster unavailable. Sweep paused."}
+          </span>
+          {targets.length > 6 ? <details open={confirm || undefined}><summary>All {targets.length} paths</summary>{list}</details> : targets.length > 0 ? list : null}
+          {preview.liveRoster.status === "checked" && targets.length === 0 && <span>No eligible directories.</span>}
+        </>
+      )}
+      {message && <div className="boring-decision-row-err" role="alert">{message}</div>}
+      {confirm && ready && <strong role="status">Permanently delete {targets.length} {targets.length === 1 ? "directory" : "directories"}?</strong>}
+      <div className="boring-decision-choices">
+        {supported && !stopped && !ready && (
+          <button type="button" className="boring-decision-choice" disabled={busy} onClick={() => submit("preview")}>
+            {busy ? "Checking…" : preview ? "Refresh preview" : "Review sweep"}
+          </button>
+        )}
+        {ready && (confirm
+          ? <>
+              <button type="button" className="boring-decision-choice is-not selected staged" disabled={busy} onClick={() => submit("run")}>Confirm deletion</button>
+              <button type="button" className="boring-decision-choice" disabled={busy} onClick={() => setConfirm(false)}>Cancel</button>
+            </>
+          : <button type="button" className="boring-decision-choice" disabled={busy} onClick={() => setConfirm(true)}>{busy ? "Sweeping…" : "Approve"}</button>
+        )}
+        {!confirm && (
+          <button type="button" className="boring-decision-dismiss" disabled={busy} onClick={() => submit("dismiss")}>
+            {supported ? "Dismiss" : "Not supported"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}
+
 const DECISION_CARD_ID_PREFIX = "boring-decision-card-";
 
 function revealDecisionCard(id: string, openDeferred: () => void): HTMLElement | null {
@@ -936,6 +1086,7 @@ export function BoringDecisionDesk({
   const [progress, setProgress] = useState<{ sent: number; total: number } | null>(null);
   const [banner, setBanner] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [bannerOpen, setBannerOpen] = useState(false);
+  const [sweepResult, setSweepResult] = useState<{ project: string; outcomes: SweepOutcome[]; auditWarning?: string } | null>(null);
   // L3 idea-1160: sent details outlive the banner text; kept until the next Send replaces them.
   const [lastSent, setLastSent] = useState<SentAnswerSummary[] | null>(null);
   const wide = useWideRail();
@@ -1316,6 +1467,13 @@ export function BoringDecisionDesk({
               </div>
 
               <div className="boring-decision-ask">{item.ask}</div>
+              {rowType === "action" ? (
+                <OwnerActionCard item={item} onSweep={(project, outcomes, auditWarning) => {
+                  setSweepResult({ project, outcomes, auditWarning });
+                  setLogRev((n) => n + 1);
+                  void refreshDecisions();
+                }} />
+              ) : <>
               {item.kind === "answer" && item.asker?.live && onOpenAgent && (
                 <button type="button" className="btn ghost small" onClick={() => openAnswerContext(item)}>
                   Answer in context
@@ -1412,6 +1570,7 @@ export function BoringDecisionDesk({
                   {rowErrors[item.id]}
                 </div>
               )}
+              </>}
             </article>
           );
         })}
@@ -1540,6 +1699,26 @@ export function BoringDecisionDesk({
           <h2 className="boring-decision-section-title">Decisions</h2>
           <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
         </div>
+        {sweepResult && (
+          <div className="boring-decision-card boring-owner-action">
+            <div role="status">
+              {sweepResult.project} · {sweepResult.outcomes.filter((row) => row.action === "removed").length} deleted · {sweepResult.outcomes.filter((row) => row.action === "kept").length} kept
+            </div>
+            {sweepResult.outcomes.some((row) => row.action !== "removed") && (
+              <details>
+                <summary>Paths requiring follow-up</summary>
+                <ul className="boring-owner-targets">
+                  {sweepResult.outcomes.filter((row) => row.action !== "removed").map((row) => (
+                    <li key={row.path}>{row.path}<small>{row.reason ?? row.action}</small></li>
+                  ))}
+                </ul>
+              </details>
+            )}
+            {sweepResult.auditWarning && <div role="alert">{sweepResult.auditWarning}</div>}
+            <button type="button" className="boring-decision-dismiss" onClick={() => setSweepResult(null)}>Close</button>
+          </div>
+        )}
+
         {feedItems.length === 0 && offscreenItems.length === 0 && store.loaded && (
           <div className="boring-decision-empty" data-testid="boring-decision-empty">
             {store.items.length > 0 ? (

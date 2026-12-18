@@ -1234,7 +1234,7 @@ export function branchHasOwnCommit(repoRoot, branch, { git = defaultGit } = {}) 
 export const cwdHoldsWorktree = (wtPath, cwds) => (cwds ?? []).some((c) => c && (isInside(c, wtPath) || lexInside(c, wtPath)));
 
 /** Call before the first destructive step and hold through removal. Runner create/unarchive take the same lock. */
-export function lockUnusedWorktree(wtPath, { env = process.env } = {}) {
+export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [] } = {}) {
   const home = runnerHome(env);
   let release;
   let reason;
@@ -1250,7 +1250,7 @@ export function lockUnusedWorktree(wtPath, { env = process.env } = {}) {
       const agent = agents.find((a) => a.cwd?.trim() === invalidCwd && liveAgentCwds([a], { now }).length);
       throw new Error(`relative cwd in ${agent.id}.jsonl`);
     }
-    if (!cwdHoldsWorktree(wtPath, cwds)) return { release };
+    if (![wtPath, ...alsoHold].some((path) => cwdHoldsWorktree(path, cwds))) return { release };
     reason = "live-cwd";
   } catch (err) {
     // A partial roster can hide a run. Keep the diagnostic on one line, without echoing host paths from fs errors.
@@ -1476,12 +1476,13 @@ function buildOutputTarget(wtPath, rel) {
 export function removeSweptWorktree(
   repoRoot,
   wtPath,
-  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity, env = process.env } = {},
+  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity, env = process.env, approveRemoval = null } = {},
 ) {
   const guard = lockUnusedWorktree(wtPath, { env });
   if (guard.reason) return { removed: false, reason: guard.reason };
   try {
     try {
+      if (approveRemoval && !approveRemoval()) return { removed: false, reason: "target-changed" };
       const wtRoot = normPath(wtPath);
       // idea-1090: the root node_modules/.venv junctions first, by name (detachUntrackedLinks below would also find them).
       detachDependencyLinks(resolve(wtPath), { unlinkLink });
@@ -1734,6 +1735,8 @@ function stepGit(git, step, clock = Date.now) {
  *   stepTimeoutMs  per-worktree budget (SWEEP_STEP_TIMEOUT_MS); past it the worktree is kept ("step-timeout"). 0 = none.
  *   clock          () => ms for the step budget (default Date.now); a test seam so budget tests need no real waiting (apply=false only: removal deadlines stay on Date.now).
  *   onProgress     optional (event) => void: { type: "repo" | "worktree" | "result", ... } as the sweep goes (CLI progress).
+ *   approveRemoval optional predicate inside the runner lock, for revalidating a scoped approval.
+ *   prune          false skips repo-wide worktree metadata pruning after a scoped apply.
  * Returns { repoRoot, apply, defaultBranch, refs, results }. Branch refs are never deleted.
  */
 export function sweepMergedWorktrees(
@@ -1756,6 +1759,8 @@ export function sweepMergedWorktrees(
     stepTimeoutMs = SWEEP_STEP_TIMEOUT_MS,
     clock = Date.now,
     onProgress = null,
+    approveRemoval = null,
+    prune = true,
   } = {},
 ) {
   const repoRootAbs = resolve(repoRoot);
@@ -1861,7 +1866,10 @@ export function sweepMergedWorktrees(
       if (pinned()) return keep("pinned");
       // The removal itself uses plain git (its own timeout): a `git worktree remove` killed half way would leave a half-deleted
       // tree that reads dirty forever. The build-output delete and link walk stop at the step deadline (nothing removed then).
-      const res = removeSweptWorktree(repoRoot, wt.path, { git, buildOutput: dirt.buildOutput, deadline: step.deadline });
+      const res = removeSweptWorktree(repoRoot, wt.path, {
+        git, buildOutput: dirt.buildOutput, deadline: step.deadline,
+        approveRemoval: approveRemoval && (() => approveRemoval(wt)),
+      });
       if (res.removed) {
         r.action = "removed";
         removedAny = true;
@@ -1869,7 +1877,7 @@ export function sweepMergedWorktrees(
     }
   });
 
-  if (apply && removedAny) tryGit(git, ["worktree", "prune"], repoRoot); // best-effort
+  if (apply && removedAny && prune) tryGit(git, ["worktree", "prune"], repoRoot); // best-effort
   return { repoRoot: repoRootAbs, apply, defaultBranch: def.name, refs: def.refs, results };
 }
 
@@ -1878,7 +1886,7 @@ export function sweepMergedWorktrees(
  * there that are not worktrees (`orphans`: no `.git`; `dangling`: `.git` points at a git dir that is gone). The sweep only
  * reports orphans and dangling folders, it never deletes them (removal goes through `git worktree remove`).
  */
-export function discoverSanctuaryRepos(root = resolveManagedWorktreeRoot()) {
+export function discoverSanctuaryRepos(root = resolveManagedWorktreeRoot(), { project } = {}) {
   const repos = new Map();
   const orphans = [];
   const dangling = [];
@@ -1892,6 +1900,7 @@ export function discoverSanctuaryRepos(root = resolveManagedWorktreeRoot()) {
     }
   };
   for (const group of subdirs(root)) {
+    if (project !== undefined && basename(group) !== project) continue;
     for (const unit of subdirs(group)) {
       let st;
       try {

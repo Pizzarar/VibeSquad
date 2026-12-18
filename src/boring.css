@@ -3059,3 +3059,32 @@ html[data-vibe="boring"] .boring-proposals-waiting { display: flex; flex-directi
 html[data-vibe="boring"] .boring-proposals-waiting-group { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 html[data-vibe="boring"] .boring-proposals-waiting-squad { margin: 0; font-size: 13px; color: var(--text-2); }
 html[data-vibe="boring"] .boring-proposals-waiting-row { min-width: 0; }
+
+html[data-vibe="boring"] .boring-owner-action {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+html[data-vibe="boring"] .boring-owner-action summary {
+  cursor: pointer;
+  padding-block: 8px;
+}
+
+html[data-vibe="boring"] .boring-owner-action button {
+  min-height: 44px;
+}
+
+html[data-vibe="boring"] .boring-owner-targets {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-inline-start: 20px;
+  overflow-wrap: anywhere;
+}
+
+html[data-vibe="boring"] .boring-owner-targets small {
+  display: block;
+  color: var(--text-2);
+}

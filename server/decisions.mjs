@@ -149,6 +149,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
     const entries = [...(sq.entries ?? [])].filter((e) => e && typeof e === "object" && Number.isFinite(tsOf(e.ts))).sort((a, b) => tsOf(a.ts) - tsOf(b.ts));
     const closed = new Set();
     const startedActions = new Set();
+    const failedActions = new Set();
     const laneYou = new Map(); // lane (lowercase) -> newest owner `you` ts that is not a Decision Desk answer
     const closers = new Map(); // G2: id -> [{ agent, ts }] of `decision` entries that close it (checked per item below)
     const candidates = [];
@@ -166,6 +167,9 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       }
       if (e.type === "metric" && e.actionAudit?.status === "started") {
         for (const id of decisionRefsOf(e)) startedActions.add(id);
+      }
+      if (e.type === "metric" && e.actionAudit?.status === "failed") {
+        for (const id of decisionRefsOf(e)) failedActions.add(id);
       }
       if (!isNeedsYouType(e.type) || tsOf(e.ts) < cutoff) continue;
       const text = norm(e.text);
@@ -217,6 +221,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       if (closedByAgent(c, closers, closeCtx)) continue;
       if ((laneYou.get(c.lane.toLowerCase()) ?? 0) > c.ts) continue;
       if (c.action && startedActions.has(c.id)) c.actionStarted = true;
+      if (c.action && failedActions.has(c.id)) c.actionFailed = true;
       items.push(c);
     }
   }

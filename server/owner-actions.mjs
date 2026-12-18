@@ -1,5 +1,14 @@
 // @desk OA1: registry entries own argument validation, live previews and execution.
 import { createHash } from "node:crypto";
+import { SCRATCH_NAME_RE } from "../cli/remote.mjs";
+
+export const isSweepProject = (project) => typeof project === "string" && SCRATCH_NAME_RE.test(project)
+  && !project.includes("..") && !project.endsWith(".") && !project.endsWith("-") && !/\.git$/i.test(project);
+
+async function sweep(args) {
+  const { runHeavyInWorker } = await import("./worktree-autosweep.mjs");
+  return runHeavyInWorker("ownerSweep", { ...args, refreshRoster: true });
+}
 
 const identifier = /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/;
 const exactFields = (value, fields) => value !== null && typeof value === "object" && !Array.isArray(value)
@@ -7,6 +16,18 @@ const exactFields = (value, fields) => value !== null && typeof value === "objec
 const actionError = (status, code, message) => Object.assign(new Error(message), { status, code });
 
 const registry = new Map([
+  ["sweep-apply", {
+    validateArgs(args) {
+      if (!exactFields(args, ["project"]) || !isSweepProject(args.project)) {
+        throw actionError(400, "OWNER_ACTION_INVALID", "sweep-apply args must contain only one managed project name");
+      }
+      return { project: args.project };
+    },
+    async preview({ project }) {
+      return { project, ...await sweep({ project }) };
+    },
+    run: (targets, { project }) => sweep({ project, approved: targets }),
+  }],
   ["fixture", {
     validateArgs(args) {
       if (!exactFields(args, ["group"]) || typeof args.group !== "string" || !identifier.test(args.group)) {
@@ -17,9 +38,9 @@ const registry = new Map([
     preview({ group }, { fixtureTargets }) {
       // The fixture source is supplied by tests through middleware options.
       if (!fixtureTargets) throw actionError(404, "OWNER_ACTION_UNAVAILABLE", "fixture action is unavailable");
-      return (fixtureTargets.get(group) ?? []).map(({ id, revision }) => ({ id, revision }));
+      return { targets: (fixtureTargets.get(group) ?? []).map(({ id, revision }) => ({ id, revision })) };
     },
-    run(targets, { fixtureRun }) {
+    run(targets, args, { fixtureRun }) {
       return fixtureRun ? fixtureRun(targets) : { processed: targets.map(({ id }) => id) };
     },
   }],
@@ -48,17 +69,17 @@ export function validateOwnerActionApproval(body) {
   return body;
 }
 
-export function prepareOwnerAction(card, context) {
+export async function prepareOwnerAction(card, context) {
   const { verb, args } = validateOwnerAction(card.action);
   const definition = ownerVerb(verb);
-  const targets = definition.preview(args, context);
+  const details = await definition.preview(args, context);
   const cardId = card.id;
   const previewHash = createHash("sha256")
-    .update(JSON.stringify({ cardId, verb, args, targets }))
+    .update(JSON.stringify({ cardId, verb, args, ...details }))
     .digest("hex");
   return {
-    preview: { cardId, verb, targets, previewHash },
-    // The executor receives the snapshot that was hashed, with no lookup of the targets during run.
-    run: () => definition.run(targets, context),
+    preview: { cardId, verb, ...details, previewHash },
+    // Execution can re-check guards, but only the hashed targets are eligible.
+    run: () => definition.run(details.targets, args, { fixtureRun: context.fixtureRun }),
   };
 }
