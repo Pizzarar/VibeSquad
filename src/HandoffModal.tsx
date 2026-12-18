@@ -1,3 +1,4 @@
+import { createSuccessorSpawn, type HandoffDraft } from "./handoffDraft";
 import { coordinatorProviderId, coordinatorProviderRows, coordinatorSwitchChoices, nextProviderChoice, selectCoordinator } from "./coordinatorChoices";
 import { inheritedCoordinatorProfile } from "../server/coordinator-profiles.mjs";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -56,10 +57,11 @@ async function runHandoff(team: string, lane: string, agentId: string): Promise<
 }
 
 /** Spawn the ord+1 lead, retitle the old lead, re-parent its live lane workers, and log the handoff. */
-export function HandoffModal({ view, lead, initialProfileName, pickProvider = false, onClose, onCreated }: {
+export function HandoffModal({ view, lead, initialProfileName, draft, pickProvider = false, onClose, onCreated }: {
   view: TeamView;
   lead: Member;
   initialProfileName?: string;
+  draft?: HandoffDraft;
   pickProvider?: boolean;
   onClose: () => void;
   onCreated: (id: string, provider: string) => void;
@@ -110,6 +112,7 @@ export function HandoffModal({ view, lead, initialProfileName, pickProvider = fa
   const [packet, setPacket] = useState<Packet | null>(null);
   const [promptDraft, setPrompt, clearPrompt] = useDraft(`handoff:${lead.agent.id}:prompt`);
   const [busy, setBusy] = useState(false);
+  const [spawnOnce] = useState(createSuccessorSpawn);
   const handoffInFlight = useRef(false);
   const [step, setStep] = useState("");
   const [err, setErr] = useState("");
@@ -141,7 +144,7 @@ export function HandoffModal({ view, lead, initialProfileName, pickProvider = fa
         throw new Error("The selected Lead provider is unavailable.");
       }
       setStep("Spawning successor…");
-      const r = await spawnTeamAgent({
+      const r = await spawnOnce((prompt) => spawnTeamAgent({
         provider: profile.provider,
         model: profile.model,
         modeId: profile.modeId ?? defaults.modeId,
@@ -155,7 +158,7 @@ export function HandoffModal({ view, lead, initialProfileName, pickProvider = fa
         labels: next.labels,
         prompt,
         cwd: lead.agent.cwd,
-      });
+      }), prompt, draft);
       setStep("Retiring old lead…");
       await updateAgent(lead.agent.id, { name: oldTitle, labels: { ...labelsOf(lead), role: "former-lead", ord: String(ord) } });
       setStep(`Re-parenting ${workers.length} worker(s)…`);
@@ -186,11 +189,11 @@ export function HandoffModal({ view, lead, initialProfileName, pickProvider = fa
     <Modal
       title={pickProvider ? "Switch provider" : `SPAWN SUCCESSOR · ${laneName}`}
       className={pickProvider ? "phone-provider-dialog" : undefined}
-      onClose={() => { if (!pickProvider || !handoffInFlight.current) onClose(); }}
+      onClose={() => { if (!handoffInFlight.current) onClose(); }}
       footer={
         <>
           {err ? <span className="stat-alert small">{err}</span> : step ? <span className="muted small">{step}</span> : null}
-          <button className="btn ghost" disabled={pickProvider && busy} onClick={onClose}>
+          <button className="btn ghost" disabled={busy} onClick={onClose}>
             Cancel
           </button>
           {(!pickProvider || hasDestination) && (

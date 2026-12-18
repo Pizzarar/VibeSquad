@@ -32,6 +32,7 @@ export function readLaneLogEntries(opts: {
   sinceIso?: string;
   baseHome?: string;
 }): any[];
+export function hasRecentWorkerTurn(worker: any, now?: number): boolean;
 export function findOpenWorkersForLead(
   agents: any[],
   oldLead: any,

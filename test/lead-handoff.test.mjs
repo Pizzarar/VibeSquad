@@ -5,10 +5,10 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { AGY_CLAUDE_FAMILY, ROUTE_POOLS, registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
-import { handoffLogText, isStalePredecessor, isNonClaudeProvider, providerPreambleTokens, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudeProvider, providerPreambleTokens, resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
 import { scanLogProgress } from "../server/backend/runner-backend.mjs";
-import { isInFlightHandoffWorker } from "../server/restart-coord.mjs";
+import { workerRepo } from "./helpers/worker-branch.mjs";
 import {
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
@@ -517,6 +517,7 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
       model: "deepseek/deepseek-flash",
       cwd: env.dir,
       status: "running",
+      lastPromptAt: Date.now(),
       labels: {
         team: "site",
         lane: "site-polish",
@@ -837,6 +838,7 @@ test("HTTP handoff with a real-shaped daemon client re-points the open workers t
       model: "claude-sonnet-5-5",
       cwd: env.dir,
       status: "running",
+      lastProgressAt: Date.now(),
       labels: { team: "site", lane: "site-polish", role: "worker", job: id, "vs.parent": oldLead.id },
       ...over,
     });
@@ -1111,15 +1113,103 @@ test("HTTP self-handoff with slow createAgent returns 202 + handoffId quickly wi
   }
 });
 
-test("idea-2684: worker age uses creation time and excludes only ages over seven days", () => {
-  const now = Date.now();
-  const boundary = now - 7 * 86400_000;
-  const worker = { id: "w", status: "running", updatedAt: now };
-  assert.equal(isInFlightHandoffWorker({ ...worker, createdAt: boundary }, now), true);
-  assert.equal(isInFlightHandoffWorker({ ...worker, createdAt: new Date(boundary - 1).toISOString() }, now), false);
+test("idea-2684: recent turns include the 24h boundary, never metadata-only updates", () => {
+  const boundary = NOW - 86400_000;
+  const worker = { createdAt: boundary - 1, updatedAt: NOW, lastActivityAt: NOW };
+  assert.equal(hasRecentWorkerTurn(worker, NOW), false);
+  assert.equal(hasRecentWorkerTurn({ ...worker, lastPromptAt: boundary }, NOW), true);
+  assert.equal(hasRecentWorkerTurn({ ...worker, lastProgressAt: new Date(boundary).toISOString() }, NOW), true);
+  assert.equal(hasRecentWorkerTurn({ lastProgressAt: "bad" }, NOW), false);
 });
 
-test("idea-2684: handoff transfers only live workers, including when a pause races successor creation", async t => {
+test("idea-2684: steer recent, outstanding and unreadable workers, keep known stale units silent", async t => {
+  const env = makeTempEnv();
+  t.after(() => env.cleanup());
+  const git = workerRepo(env.dir);
+  const scope = { team: "site", lane: "site-polish" };
+  const oldLead = { id: "lead-branch", title: "★ SITE POLISH ord1", status: "idle", cwd: env.dir,
+    labels: { ...scope, role: "lead", ord: "1", profile: "Lead" } };
+  const old = Date.now() - 30 * 86400_000;
+  const worker = (id, branch, extra = {}) => ({
+    id, title: id, status: "running", createdAt: old, updatedAt: Date.now(), cwd: env.dir, ...extra,
+    labels: { ...scope, role: "worker", "vs.parent": oldLead.id, branch },
+  });
+  // Check clean units in their own checkouts so the branch, reflog and tree all agree.
+  const landed = mkdtempSync(join(env.dir, "landed-"));
+  workerRepo(landed)("update-ref", "refs/remotes/origin/master", "HEAD");
+  const landing = mkdtempSync(join(env.dir, "landing-"));
+  const landGit = workerRepo(landing);
+  // Valid ref syntax but missing object: merge-base exits with an error, not 1.
+  writeFileSync(join(env.dir, ".git/refs/heads/broken"), "a".repeat(git("rev-parse", "HEAD").length) + "\n");
+  const roster = [
+    worker("merged-old", "unit", { cwd: landed }),
+    worker("merged-recent", "unit", { cwd: landed, lastProgressAt: Date.now() }),
+    worker("outstanding"),
+    worker("missing-ref", "missing"),
+    worker("git-error", "broken"),
+    worker("no-repo", undefined, { cwd: undefined, updatedAt: old }),
+    worker("recent-detail", undefined, { cwd: undefined }),
+    worker("no-clocks", undefined, { cwd: undefined, createdAt: undefined, updatedAt: undefined }),
+    worker("read-failed", undefined, { cwd: undefined }),
+    worker("race", "unit", { cwd: landing }),
+  ];
+  const messages = [], writes = [], reads = [];
+  const coordinator = createLeadHandoffCoordinator({
+    rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
+    listAgents: async () => [oldLead, ...roster],
+    getWorkerTurn: async id => {
+      reads.push(id);
+      if (id === "read-failed") throw new Error("runner unavailable");
+      return id === "recent-detail" ? { lastPromptAt: Date.now() } : { lastProgressAt: old };
+    },
+    createAgent: async () => {
+      landGit("update-ref", "refs/remotes/origin/master", "HEAD");
+      return { id: "successor" };
+    },
+    setLabels: async (id, labels) => { if (id !== oldLead.id) writes.push([id, labels]); },
+    sendMessage: async (id, text, opts) => { if (id !== oldLead.id) messages.push([id, opts]); },
+    appendLog: () => {},
+  });
+  const result = await coordinator.spawnSuccessor({ oldLead, trigger: "manual", forceSynthesize: true });
+  assert.ok(!reads.includes("no-repo"), "old roster timestamp avoids scanning the worker log");
+  assert.equal(reads.length, new Set(reads).size, "the parent write never triggers a repeat scan");
+  assert.deepEqual(writes, roster.map(w => [w.id, { "vs.parent": "successor" }]));
+  assert.deepEqual(messages.sort(), ["merged-recent", "no-clocks", "outstanding", "read-failed", "recent-detail"].map(id => [id, { steerOnly: true }]));
+  assert.doesNotMatch(result.prompt, /merged-old|missing-ref|git-error|no-repo/);
+  assert.match(result.prompt, /outstanding/);
+  assert.match(result.prompt, /\brace\b/);
+  assert.match(result.prompt, /no-clocks/);
+  assert.match(result.prompt, /read-failed/);
+});
+
+test("idea-2684: keep and notify an old worker with uncommitted work on a fresh branch", async t => {
+  const env = makeTempEnv();
+  t.after(() => env.cleanup());
+  const cwd = mkdtempSync(join(env.dir, "worker-"));
+  const git = workerRepo(cwd);
+  git("switch", "-c", "fresh", "origin/master");
+  writeFileSync(join(cwd, "work.txt"), "in progress");
+  const scope = { team: "site", lane: "site-polish" };
+  const oldLead = { id: "lead-fresh", title: "★ SITE POLISH ord1", status: "idle", cwd: env.dir,
+    labels: { ...scope, role: "lead", ord: "1", profile: "Lead" } };
+  const old = Date.now() - 2 * 86400_000;
+  const worker = { id: "dirty-worker", title: "dirty-worker", status: "running", cwd, createdAt: old, lastProgressAt: old,
+    labels: { ...scope, role: "worker", "vs.parent": oldLead.id, branch: "fresh" } };
+  const messages = [];
+  const coordinator = createLeadHandoffCoordinator({
+    rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
+    listAgents: async () => [oldLead, worker],
+    createAgent: async () => ({ id: "successor" }),
+    setLabels: async () => {},
+    sendMessage: async (id, text, opts) => { if (id === worker.id) messages.push(opts); },
+    appendLog: () => {},
+  });
+  const result = await coordinator.spawnSuccessor({ oldLead, trigger: "manual", forceSynthesize: true });
+  assert.match(result.prompt, /dirty-worker/);
+  assert.deepEqual(messages, [{ steerOnly: true }]);
+});
+
+test("idea-2684: stale workers get only a parent update, and pauses still block transfers during spawn", async t => {
   const env = makeTempEnv();
   t.after(() => env.cleanup());
   const scope = { team: "site", lane: "site-polish" };
@@ -1170,8 +1260,8 @@ test("idea-2684: handoff transfers only live workers, including when a pause rac
     appendLog: () => {},
   });
   const result = await coordinator.spawnSuccessor({ oldLead, trigger: "manual", forceSynthesize: true });
-  assert.deepEqual(result.repointedWorkers, ["live-worker"]);
-  assert.deepEqual(writes, [["live-worker", { "vs.parent": "new-lead" }]]);
+  assert.deepEqual(result.repointedWorkers, ["live-worker", "stale-worker"]);
+  assert.deepEqual(writes, ["live-worker", "stale-worker"].map(id => [id, { "vs.parent": "new-lead" }]));
   assert.deepEqual(messages, [["live-worker", { steerOnly: true }]]);
   assert.match(result.prompt, /live-worker/);
   assert.doesNotMatch(result.prompt, /stale-worker|parked-worker|untagged-held|held-work|parked-work/);
@@ -1212,6 +1302,7 @@ test("idea-105: a 30-worker repoint writes only vs.parent per in-flight worker a
       model: "claude-sonnet-5-5",
       cwd: env.dir,
       status: i < BUSY ? "running" : "idle",
+      createdAt: Date.now(),
       labels: { team: "site", lane: "site-polish", role: "worker", ord: String(i + 2), job: `job-${i}`, "vs.parent": oldLead.id },
     });
   }

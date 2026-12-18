@@ -422,6 +422,15 @@ export function disabledFamilies(opts = {}) {
   return out;
 }
 
+/** Provider switches cover family aliases and every pool served by a disabled runner. */
+export function disabledRoutePools(opts = {}) {
+  const disabled = disabledFamilies(opts);
+  for (const [id, pool] of Object.entries(ROUTE_POOLS)) {
+    if (disabled.has(pool.runner)) disabled.add(id);
+  }
+  return disabled;
+}
+
 export function isProviderDisabled(providerId, opts = {}) {
   const fam = normalizeProviderFamily(providerId);
   if (!fam) return false;
