@@ -239,6 +239,7 @@ export function appendVsLogEntry({ teamId, laneId, agent = "you", type = "metric
     ts: new Date().toISOString(),
     agent: String(agent || "you"),
     lane: safeLane,
+    team: safeTeam, // idea-2743: owning Squad on the row; logs/<team>--<lane>.jsonl is ambiguous when a team id contains `--`
     type: logType,
     text: pf.text,
     refs: Array.isArray(refs) ? refs.map(String) : [],

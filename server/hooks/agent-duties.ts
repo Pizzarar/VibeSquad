@@ -3374,7 +3374,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 changed = true;
               }
               reqLabels.profile = fo.profile.name;
-              log(`profile-failover: ${fo.fromProfile}->${fo.toProfile} reason=${fo.reason}`);
             } else if (fo.profile) {
               matchedProfile = fo.profile;
             }
@@ -3775,7 +3774,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                   { provider: String(next.provider ?? provider), model: next.model, effort: next.thinkingOptionId },
                   { skipModel: keepModel, skipEffort: keepEffort },
                 );
-                if (shadow) log(`route-shadow: ${requestedProfileName} landed ${shadow} (resolveRoute replay disagrees; today's walk kept)`);
               }
             }
           }
