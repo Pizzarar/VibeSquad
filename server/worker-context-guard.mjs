@@ -250,7 +250,9 @@ export function createWorkerContextGuard(deps = {}) {
       const live = await currentWorker(worker.id).catch(() => null);
       if (live?.status !== "running") return { stage: "not-running", usedTokens: used };
       const turn = { ...worker, ...live };
-      if ((turn.lastPromptAt ?? turn.lastProgressAt ?? turn.createdAt) != null && !hasRecentWorkerTurn(turn)) {
+      // A status-only reader cannot tell whether a later turn followed creation.
+      const clock = turn.lastPromptAt ?? turn.lastProgressAt ?? (deps.currentWorker ? turn.createdAt : undefined);
+      if (clock != null && !hasRecentWorkerTurn(turn)) {
         const branch = await workerBranchState(worker, { cache: episode.mergeCache ??= {}, requireCleanUnit: true });
         if (branch === "merged") return { stage: "merged", usedTokens: used };
         if (branch === "unknown") return { stage: "stale", usedTokens: used };

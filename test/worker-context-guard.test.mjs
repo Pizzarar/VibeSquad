@@ -269,6 +269,18 @@ for (const change of ["untracked file", "staged file", "commit"]) {
   });
 }
 
+test("idea-2684: a status-only reader cannot establish staleness from creation alone", async () => {
+  const { rootDir } = makeEnv();
+  const sent = [];
+  const guard = createWorkerContextGuard({
+    rootDir, currentStatus: async () => "running", getAgent: async id => lead(id),
+    sendMessage: async id => sent.push(id),
+  });
+  const w = worker("rn-w", {}, { createdAt: Date.now() - 2 * 86400_000 });
+  assert.equal((await guard.evaluateWorker(w, { usedTokens: WORKER_SOFT_DEFAULT })).stage, "soft");
+  assert.deepEqual(sent, [w.id, "rn-lead"]);
+});
+
 test("idea-2684: unknown branch skips an old turn but a live prompt can establish recency", async () => {
   const { rootDir } = makeEnv();
   const sent = [];
