@@ -240,6 +240,25 @@ test("Reject re-primes the idle lead once from the latest checkpoint without cha
   assert.equal(state(), before);
 });
 
+test("B7 r4: Reject re-prime carries the pilot lead's owner reply chip (real re-prime path), and not an earlier lead's", async t => {
+  const { recordOwnerReply } = await import("../server/lead-handoff.mjs");
+  for (const [agentId, expect] of [["art", true], ["old-lead", false]]) {
+    const { opts, agents, idle, sent, flip } = setup(t);
+    const w = await createWork({ ...scope, kind: "deliver", state: "active", writerProvenance: [{ agentId: "writer" }] }, opts);
+    const kick = idle({ idleMs: 600_000, openWork: () => [] });
+    await flip("one-chat");
+    await kick.tick();
+    await checkpointWork(w.workId, { nextAction: "verify build" }, opts);
+    recordOwnerReply({ teamId: "site", laneId: "art", text: "Owner: hold the pilot flip until B8", baseHome: opts.homeDir, agentId });
+    await flip("classic");
+    await kick.tick();
+    await kick.tick();
+    assert.equal(sent.length, 1);
+    assert.equal(/## Latest owner reply/.test(sent[0].text), expect);
+    assert.equal(sent[0].text.includes("hold the pilot flip until B8"), expect);
+  }
+});
+
 test("a gated checkpoint does not starve an eligible idle kick after Reject", async t => {
   const { opts, idle, sent, flip } = setup(t);
   await createWork({ ...scope, state: "active", kind: "deliver", dependencies: ["pending"] }, opts);

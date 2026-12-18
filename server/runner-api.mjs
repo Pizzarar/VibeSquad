@@ -7,7 +7,7 @@ import { pickBugIntakeAgent, readInboxCards } from "./inbox.mjs";
 import { appendTesterThreadLine, onTesterThreadLine, testerThreadLines } from "./tester-thread.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
-import { withPilotChatChips } from "./lead-handoff.mjs";
+import { preparePilotChat } from "./lead-handoff.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
@@ -123,8 +123,9 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           let inputText = String(body?.text ?? "");
           // B7 M1: the owner's chat to a pilot (one-chat) lead carries the capped chips once per session or when they change.
           // Non-pilot agents and agent-sent steers are untouched (withPilotChatChips returns the text as is).
+          let pilotChat = null;
           if (!agent && !steerOnly && inputText) {
-            try { inputText = withPilotChatChips((await backend.fetchAgent(id))?.agent, await backend.listAgents(), inputText); } catch {}
+            try { pilotChat = preparePilotChat((await backend.fetchAgent(id))?.agent, await backend.listAgents(), inputText); inputText = pilotChat.text; } catch {}
           }
           const r = await backend.sendAgentPrompt(id, inputText, {
             images: Array.isArray(body?.images) ? body.images : undefined,
@@ -135,6 +136,8 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             ...(steerOnly ? { steerOnly: true } : {}),
             ...as,
           });
+          // The reply is stored only now that the runner accepted the input (a throw above skips this).
+          if (pilotChat && r?.delivered !== false) pilotChat.commit();
           if (steerOnly) return sendJson(res, 200, { ok: true, delivered: r?.delivered === true, ...(r?.reason ? { reason: r.reason } : {}) });
         }
         else if (action === "cancel") await backend.cancelAgent(id, as);

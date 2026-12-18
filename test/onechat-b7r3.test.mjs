@@ -50,7 +50,7 @@ test("owner reply recorded on chat is in the chips for handoff/re-prime, truncat
   const opts = { rootDir: dir, baseHome: vsHome };
   const long = "Please ship B7 now. " + "x".repeat(2000);
   withPilotChatChips({ ...pilot, id: "rn-lead2" }, [], long, opts);
-  const chips = laneChipsContext({ teamId: "vibesquad", laneId: "vibesquad", lead: pilot, baseHome: vsHome });
+  const chips = laneChipsContext({ teamId: "vibesquad", laneId: "vibesquad", lead: { ...pilot, id: "rn-lead2" }, baseHome: vsHome });
   assert.match(chips, /## Latest owner reply/);
   assert.match(chips, /Please ship B7 now\./);
   assert.ok(chips.length <= 6000);
