@@ -1097,7 +1097,7 @@ export interface InlineDigestWorker {
 
 const INLINE_STILL_RUNNING_RE = /^(?:still\s+)?(?:running|working|in\s+progress|thinking|queued|waiting|checking|investigating|reading|building|testing|exploring|looking)\b/i;
 const INLINE_PURE_HEADING_RE = /^(?:#{1,6}(?:\s+.*)?|[-=*_]{3,})$/;
-const INLINE_LEADING_VERDICT_RE = /^\s*(PASS|FAIL)(?:\s*[:—\-]\s*|\s+|$)/;
+const INLINE_LEADING_VERDICT_RE = /^\s*(PASS|FAIL|NO-VERDICT)(?:\s*[:—\-]\s*|\s+|$)/;
 const INLINE_EXPLICIT_FAIL_LINE_RE = /^\s*FAIL\s*[:—\-]\s+/;
 const INLINE_EXPLICIT_PASS_LINE_RE = /^\s*PASS\s*[:—\-]\s+/;
 const INLINE_STARTS_FAIL_OR_BLOCKED_RE = /^[*_\s]*(?:FAIL(?:ED|URE)?|BLOCKED)\b/i;
@@ -1129,6 +1129,14 @@ function hasExplicitFailureCount(text: string): boolean {
   return false;
 }
 
+// Only suppress a complete handoff acknowledgement. A qualifying clause or a
+// second sentence can carry a real failure, even after "Nothing to do".
+function isNoWorkReport(text: string): boolean {
+  const body = text.trim().replace(/^[*_]*(?:PASS|FAIL|NO-VERDICT)[*_]*\s*[:.—-]\s*/i, "")
+    .replace(/^report (?:for|to) [\w-]+ \(rn-[\w-]+\)\.\s*/i, "");
+  return /^(?:(?:i have|there(?:'s| is)|i did|i['’]ve done) )?(?:nothing(?: (?:left|further|new))?(?: for me)? to (?:do|wrap up|hand over)|no new (?:task|work|assignment)(?: came with this message)?)[.!]?$/i.test(body);
+}
+
 /**
  * Deterministic 1-line inline digest for a worker's final assistant message (SPAWN_LEAKS_1213 #5).
  * - Reviewers: copies the exact `PASS|FAIL H/M/L <sha|docs:...>` line byte-for-byte at the front
@@ -1136,12 +1144,13 @@ function hasExplicitFailureCount(text: string): boolean {
  *   capped at 200 chars), or `NO-VERDICT: <snippet>` when no verdict line exists (never `PASS`).
  * - Non-reviewers: returns null for empty/whitespace or still-running/no-final-report messages;
  *   otherwise skips pure markdown heading lines and returns a clean 1-line summary (<= 200 chars),
- *   preserving leading `PASS:` / `FAIL:` or prefixing `FAIL:` only when starting with `FAIL`/`BLOCKED`
+ *   preserving leading `PASS:` / `FAIL:` / `NO-VERDICT:` or prefixing `FAIL:` only when starting with `FAIL`/`BLOCKED`
  *   or carrying an explicit non-zero failure count (`1 failed`, `3 failing`, `fail 2`).
  */
 export function formatInlineDigest(last: string, worker?: InlineDigestWorker | null): string | null {
   const raw = String(last ?? "").trim();
   if (!raw) return null;
+  if (!isReviewerAgent(worker) && isNoWorkReport(raw) && !extractVerdictLine(raw)) return null;
   const lines = raw
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -1183,7 +1192,7 @@ export function formatInlineDigest(last: string, worker?: InlineDigestWorker | n
 
   if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(first) && bodyLines.length === 1) return null;
 
-  // Prefer an explicit leading PASS/FAIL line if present.
+  // Prefer an explicit leading verdict if present.
   if (INLINE_LEADING_VERDICT_RE.test(first)) return capDigestLine(first);
   const explicitFailLine = bodyLines.find((l) => INLINE_EXPLICIT_FAIL_LINE_RE.test(l));
   if (explicitFailLine) return capDigestLine(explicitFailLine);
@@ -2133,7 +2142,15 @@ interface AgentSnap {
   status?: string;
   resumable?: boolean;
   cwd?: string;
+  createdAt?: string;
   updatedAt?: string;
+  lastActivityAt?: string;
+  lastPromptAt?: string;
+  lastProgressAt?: string;
+  lastUserMessageAt?: string;
+  lastTurnAt?: string;
+  requiresAttention?: boolean;
+  pendingPermissions?: unknown[];
   archivedAt?: string | null;
   internal?: boolean;
   labels: Labels;
@@ -2142,6 +2159,52 @@ interface AgentSnap {
   profile?: string | null;
   role?: string | null;
   lastUsage?: { contextWindowUsedTokens?: number; inputTokens?: number } | null;
+}
+
+const WORKER_AGE_OUT_MS = 7 * 24 * 60 * 60_000;
+
+// The runner's updatedAt also moves on a label change. Prefer actual turn clocks
+// when available, and never infer inactivity from birth alone or a malformed date.
+function workerActivityAt(a: AgentSnap): number {
+  const turns = [a.lastPromptAt, a.lastProgressAt, a.lastUserMessageAt, a.lastTurnAt];
+  const clocks = turns.some((v) => v != null) ? turns : [a.updatedAt, a.lastActivityAt];
+  const times = clocks.filter((v): v is string => v != null).map((v) => Date.parse(v));
+  if (!times.length) return NaN;
+  if (a.createdAt != null) times.push(Date.parse(a.createdAt));
+  return Math.max(...times);
+}
+
+type AgeOutGit = { unit: string; keep?: "dirty" | "unmerged" | "unknown-branch" };
+
+// A local merge alone is insufficient for age-out. Check HEAD even on master
+// and detached checkouts, and include untracked files regardless of git config.
+async function ageOutGit(cwd?: string): Promise<AgeOutGit> {
+  const unknown = { unit: "", keep: "unknown-branch" } as const;
+  if (!cwd) return unknown;
+  try {
+    let dir = await fs.promises.realpath(cwd);
+    for (;;) {
+      try {
+        await fs.promises.lstat(path.join(dir, ".git"));
+        break;
+      } catch (err: any) {
+        if (err.code !== "ENOENT") return unknown;
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) return { unit: "" }; // confirmed non-repository
+      dir = parent;
+    }
+  } catch {
+    return unknown;
+  }
+  const status = await unitBranchGit(cwd, ["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--untracked-files=normal", "--ignore-submodules=none"]);
+  if (!status.ok) return unknown;
+  const unit = /^# branch\.head (.+)$/m.exec(status.out)?.[1] ?? "";
+  const tip = /^# branch\.oid ([0-9a-f]+)$/m.exec(status.out)?.[1];
+  if (/^[^#]/m.test(status.out)) return { unit, keep: "dirty" };
+  if (!unit || !tip) return unknown;
+  const merged = await unitBranchGit(cwd, ["merge-base", "--is-ancestor", tip, "refs/remotes/origin/master"]);
+  return merged.ok ? { unit } : { unit, keep: merged.code === 1 ? "unmerged" : "unknown-branch" };
 }
 
 let logStream: "stderr" | "stdout" | null = null;
@@ -5080,11 +5143,33 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       log(`worker auto-closed after done report: ${agentId}`);
     }
 
+    // Runner returns the whole roster without pageInfo. Cursor hosts need every page before
+    // any archive can change page boundaries, or a Director's Painter can be ruled out.
+    async function workerRoster(paseo: Paseo) {
+      const agents = new Map<string, AgentSnap>();
+      const cursors = new Set<string>();
+      let cursor: string | undefined;
+      const maxPages = 50;
+      for (let page = 0; page < maxPages; page++) {
+        const { entries, pageInfo } = await paseo.agents.list({
+          includeBackground: true, filter: { includeBackground: true }, page: { limit: 200, ...(cursor ? { cursor } : {}) },
+        });
+        for (const { agent } of entries) {
+          if (agent?.id) agents.set(agent.id, { ...agent, labels: agent.labels ?? {} });
+        }
+        if (!pageInfo?.hasMore) return agents;
+        const next = pageInfo.nextCursor;
+        if (!next || cursors.has(next)) throw new Error("incomplete worker roster: missing or repeated cursor");
+        cursors.add(next);
+        cursor = next;
+      }
+      throw new Error(`incomplete worker roster: exceeded ${maxPages} pages`);
+    }
+
     /** idea-783: the live Painter id an Art Director serves, null when none, "" when the roster could not be read. */
     async function liveDuetPainter(paseo: Paseo, director: AgentSnap): Promise<string | null> {
       try {
-        const res = await paseo.agents.list({ includeBackground: true, filter: { includeBackground: true }, page: { limit: 200 } });
-        return liveDuetPainterOf(director, (res.entries as any[]).map((e) => e?.agent).filter(Boolean));
+        return liveDuetPainterOf(director, [...(await workerRoster(paseo)).values()]);
       } catch {
         return "";
       }
@@ -6076,6 +6161,8 @@ ${detail}` : text, refs: [d.setId] };
       }
       const credit = (id: string, e: LogEntry) => {
         const prev = idx.get(id);
+        // Older versions wrote these as FAIL or NO-VERDICT. Keep the previous result and grace clock.
+        if (prev && isNoWorkReport(String(e.text ?? ""))) return;
         if (!prev || Date.parse(e.ts) >= Date.parse(prev.ts) || !Number.isFinite(Date.parse(prev.ts))) idx.set(id, e);
       };
       for (const line of text.split(/\r?\n/)) {
@@ -6100,12 +6187,12 @@ ${detail}` : text, refs: [d.setId] };
     /**
      * B1 (lean boot): archive finished WORKERS that the immediate close missed or that waited out their grace. Same archive
      * path as `vs archive` / closeFinishedWorker (deps.archiveAgent + the auto-archived marker, so a later send revives).
-     * Skips leads, Buddies, Overlord, digests (role must be worker), an Art Director whose Painter is live (idea-783), running/permission-blocked workers, a last report that says
-     * FAIL, and workers whose unit branch is not merged yet (fix rounds go to them). Returns the archived ids.
+     * Only explicit workers outside a live duet. Normal completion requires an idle, merged pass past grace.
+     * After seven days without a turn, even a stuck worker can retire if its work is clean and on origin/master.
      * B3: `sweepDoneWorkersReport` is the same predicate with `apply: false` (dry run: no marker, no archive) and a per-Squad/lane
      * breakdown of what it would archive and why the rest is kept; `apply: true` archives through the identical path.
      */
-    type SweepKeepReason = "fail" | "unmerged" | "unknown-branch" | "in-grace" | "not-worker" | "no-done-report" | "not-idle" | "needs-attention" | "no-squad" | "duet-partner";
+    type SweepKeepReason = "unverified-snapshot" | "dirty" | "recent-turn" | "fail" | "unmerged" | "unknown-branch" | "in-grace" | "not-worker" | "no-done-report" | "not-idle" | "needs-attention" | "no-squad" | "duet-partner";
     interface SweepItem { id: string; team: string; lane: string }
     interface SweepReport {
       dryRun: boolean;
@@ -6115,7 +6202,7 @@ ${detail}` : text, refs: [d.setId] };
       /** Per Squad (team) then lane: the ids in `archive`. */
       byLane: Record<string, Record<string, string[]>>;
       kept: Record<SweepKeepReason, SweepItem[]>;
-      /** The agent list hit the 200 cap: there may be more agents than this report covers. */
+      /** The roster could not be read completely. No archive attempted. */
       truncated?: boolean;
       /** The 5-min tick is mid-sweep: nothing was evaluated, retry. */
       busy?: boolean;
@@ -6129,15 +6216,18 @@ ${detail}` : text, refs: [d.setId] };
         archive: [],
         count: 0,
         byLane: {},
-        kept: { fail: [], unmerged: [], "unknown-branch": [], "in-grace": [], "not-worker": [], "no-done-report": [], "not-idle": [], "needs-attention": [], "no-squad": [], "duet-partner": [] },
+        kept: { "unverified-snapshot": [], dirty: [], "recent-turn": [], fail: [], unmerged: [], "unknown-branch": [], "in-grace": [], "not-worker": [], "no-done-report": [], "not-idle": [], "needs-attention": [], "no-squad": [], "duet-partner": [] },
       };
       const paseo = paseoApi;
       if (!paseo) return report;
       if (sweeping) return { ...report, busy: true };
       sweeping = true;
       try {
-        const res = await paseo.agents.list({ includeBackground: true, filter: { includeBackground: true }, page: { limit: 200 } });
-        if ((res.entries as any[]).length >= 200) report.truncated = true;
+        const roster = await workerRoster(paseo).catch((err) => {
+          report.truncated = true;
+          throw err;
+        });
+        const agents = [...roster.values()];
         const grace = deps.doneArchiveGraceMs ?? 30 * 60_000;
         const logIndex = new Map<string, DoneIndex>(); // once per team per sweep
         const kinds = new Map<string, Promise<"digest" | "manager" | "other">>(); // author id -> kind, once per sweep
@@ -6145,7 +6235,7 @@ ${detail}` : text, refs: [d.setId] };
           let k = kinds.get(id);
           if (!k) {
             k = (async () => {
-              const fromList = (res.entries as any[]).find((x) => x.agent?.id === id)?.agent;
+              const fromList = roster.get(id);
               const labels = (fromList ?? (await snap(paseo, id)))?.labels ?? {};
               if (isDigestAgent(labels)) return "digest" as const;
               const role = String(labels.role ?? "").trim().toLowerCase();
@@ -6156,9 +6246,17 @@ ${detail}` : text, refs: [d.setId] };
           return k;
         };
         const branchState = new Map<string, Promise<{ unit: string; merged: boolean }>>(); // once per cwd per sweep
-        for (const e of res.entries as any[]) {
-          const a = { ...e.agent, labels: e.agent?.labels ?? {} } as AgentSnap;
-          if (!a.id || a.archivedAt || a.internal || a.labels[AUTO_ARCHIVED_LABEL] === "1") continue;
+        const ageOutStates = new Map<string, AgeOutGit>();
+        const cutoff = now - WORKER_AGE_OUT_MS;
+        const idle = (a: AgentSnap) => ["idle", "closed"].includes(String(a.status ?? "").toLowerCase());
+        const blocked = (a: AgentSnap) => a.requiresAttention || a.pendingPermissions?.length;
+        const stillWorker = (fresh: AgentSnap | null, listed: AgentSnap): fresh is AgentSnap =>
+          !!fresh && !fresh.archivedAt && !fresh.internal &&
+          isExplicitWorker(fresh.labels) && !isDigestAgent(fresh.labels) && !liveDuetPainterOf(fresh, agents) &&
+          fresh.cwd === listed.cwd && ["team", "lane", "branch", "unit", AUTO_ARCHIVED_LABEL].every((k) => fresh.labels[k] === listed.labels[k]);
+        for (const listed of agents) {
+          let a = listed;
+          if (!a.id || a.archivedAt || a.internal) continue;
           const where = teamOf(a.labels, a.cwd);
           const item: SweepItem = { id: a.id, team: where?.team ?? "-", lane: where?.lane ?? String(a.labels.lane ?? "-") };
           const keep = (reason: SweepKeepReason) => void report.kept[reason].push(item);
@@ -6166,61 +6264,104 @@ ${detail}` : text, refs: [d.setId] };
             keep("not-worker");
             continue;
           }
-          if (liveDuetPainterOf(a, (res.entries as any[]).map((x) => x?.agent).filter(Boolean))) {
+          if (liveDuetPainterOf(a, agents)) {
             keep("duet-partner"); // idea-783: an Art Director stays while its Painter is live (same rule as closeFinishedWorker)
             continue;
           }
-          if (!["idle", "closed"].includes(String(a.status ?? "").toLowerCase())) {
-            keep("not-idle");
-            continue;
+          if (where && !logIndex.has(where.team)) logIndex.set(where.team, await indexDoneEntries(where.team, authorKind));
+          const done = where ? logIndex.get(where.team)?.get(a.id) : undefined;
+          const at = Date.parse(done?.ts ?? "");
+          // Runner lists omit turn clocks. An old worker recently re-labelled by handoff
+          // needs its single-agent clocks to distinguish that write from a real turn.
+          if (Date.parse(a.createdAt ?? "") < cutoff && workerActivityAt(a) >= cutoff &&
+              !a.lastPromptAt && !a.lastProgressAt && (!done || at < cutoff)) {
+            const detail = await snap(paseo, a.id);
+            if (!stillWorker(detail, a)) {
+              keep("unverified-snapshot");
+              continue;
+            }
+            a = detail;
           }
-          if (((a as any).pendingPermissions?.length ?? 0) > 0 || (a as any).requiresAttention) {
-            keep("needs-attention");
-            continue;
-          }
-          if (!where) {
-            keep("no-squad");
-            continue;
-          }
-          let idx = logIndex.get(where.team);
-          if (!idx) logIndex.set(where.team, (idx = await indexDoneEntries(where.team, authorKind)));
-          const done = idx.get(a.id);
-          if (!done) {
-            keep("no-done-report");
-            continue;
-          }
-          const at = Date.parse(done.ts);
-          if (!Number.isFinite(at) || now - at < grace) {
-            keep("in-grace");
-            continue;
-          }
-          if (FAIL_RE.test(done.text)) {
-            keep("fail"); // newest verdict is FAIL (incl. "UNVERIFIED (digest failed): FAIL"): the fix round goes here
-            continue;
-          }
-          const cwdKey = a.cwd ?? "";
-          let pending = branchState.get(cwdKey);
-          if (!pending) {
-            pending = Promise.resolve((deps.unitBranchState ?? gitUnitBranchState)(a.cwd)).catch(() => ({ unit: "", merged: false }));
-            branchState.set(cwdKey, pending);
-          }
-          const state = await pending;
-          if (!state.merged) {
-            keep(state.unit ? "unmerged" : "unknown-branch");
-            continue;
+          const aged = workerActivityAt(a) < cutoff && (!done || at < cutoff);
+          // The marker precedes the archive call. A failed call can leave an open worker
+          // marked forever, so only archivedAt proves an aged worker is already archived.
+          if (!aged && a.labels[AUTO_ARCHIVED_LABEL] === "1") continue;
+          let unit = "";
+          if (aged) {
+            const key = a.cwd ?? "";
+            const state = ageOutStates.get(key) ?? await ageOutGit(a.cwd);
+            ageOutStates.set(key, state);
+            if (state.keep) {
+              keep(state.keep);
+              continue;
+            }
+            // A named branch must match the checkout we inspected.
+            const named = String(a.labels.branch || a.labels.unit || "").replace(/^origin\//, "");
+            if (named && state.unit !== named) {
+              keep("unknown-branch");
+              continue;
+            }
+            unit = state.unit;
+          } else {
+            if (!where) {
+              keep("no-squad");
+              continue;
+            }
+            if (!idle(a)) {
+              keep("not-idle");
+              continue;
+            }
+            if (blocked(a)) {
+              keep("needs-attention");
+              continue;
+            }
+            if (!done) {
+              keep("no-done-report");
+              continue;
+            }
+            if (!Number.isFinite(at) || now - at < grace) {
+              keep("in-grace");
+              continue;
+            }
+            if (FAIL_RE.test(done.text)) {
+              keep("fail");
+              continue;
+            }
+            if (at < cutoff || Date.parse(a.lastPromptAt ?? "") > at) {
+              keep("recent-turn"); // a stale PASS cannot close a fresh fix round
+              continue;
+            }
+            const key = a.cwd ?? "";
+            let pending = branchState.get(key);
+            if (!pending) {
+              pending = Promise.resolve((deps.unitBranchState ?? gitUnitBranchState)(a.cwd)).catch(() => ({ unit: "", merged: false }));
+              branchState.set(key, pending);
+            }
+            const state = await pending;
+            if (!state.merged) {
+              keep(state.unit ? "unmerged" : "unknown-branch");
+              continue;
+            }
+            unit = state.unit;
           }
           if (apply) {
             // Re-read right before archiving: a fix round may have started since the list.
             const fresh = await snap(paseo, a.id);
-            if (!fresh || fresh.archivedAt || !["idle", "closed"].includes(String(fresh.status ?? "").toLowerCase())) continue;
-            await deps.setLabels(a.id, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((err: unknown) => log(`auto-archive marker failed for ${a.id}: ${err}`));
+            if (!stillWorker(fresh, a)) {
+              keep("unverified-snapshot");
+              continue;
+            }
+            if (aged ? !(workerActivityAt(fresh) < cutoff) : !idle(fresh) || blocked(fresh) || Date.parse(fresh.lastPromptAt ?? "") > at) continue;
+            if (fresh.labels[AUTO_ARCHIVED_LABEL] !== "1") {
+              await deps.setLabels(a.id, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((err: unknown) => log(`auto-archive marker failed for ${a.id}: ${err}`));
+            }
             try {
               await deps.archiveAgent(a.id);
             } catch (err) {
               log(`worker sweep archive failed for ${a.id}: ${err}`);
               continue;
             }
-            appendLog(where.team, { agent: a.id, lane: where.lane, type: "metric", text: `worker-auto-archive id=${a.id} unit=${state.unit || a.labels.unit || "-"}`, refs: [a.id] });
+            if (where) appendLog(where.team, { agent: a.id, lane: where.lane, type: "metric", text: `worker-auto-archive id=${a.id} unit=${unit || a.labels.unit || "-"}${aged ? " age-out" : ""}`, refs: [a.id] });
           }
           report.archive.push(item);
           ((report.byLane[item.team] ??= {})[item.lane] ??= []).push(item.id);
