@@ -4,7 +4,8 @@ import { messageSource } from "./contextChipLogic";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
-import { cardPayloadSummary, cardTypeLabel } from "./inboxCardType";
+import { cardTypeLabel } from "./inboxCardType";
+import { CardPayloadLine } from "./CardPayloadLine";
 import { formatAge } from "./attentionItems";
 import { splitCreativeQuestions } from "./decisionLogic";
 import { laneCode, laneDisplayName } from "./boringLocation";
@@ -1306,9 +1307,7 @@ export function BoringDecisionDesk({
                 )}
                 {item.ask}
               </div>
-              {cardPayloadSummary(item.cardType, item.payload) && (
-                <div className="boring-decision-payload" data-testid="decision-payload">{cardPayloadSummary(item.cardType, item.payload)}</div>
-              )}
+              <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
               {item.kind === "answer" && item.asker?.live && onOpenAgent && (
                 <button type="button" className="btn ghost small" onClick={() => openAnswerContext(item)}>
                   Answer in context
@@ -1598,7 +1597,13 @@ export function BoringDecisionDesk({
                       )}
                       {age && <span className="boring-decision-age">{age}</span>}
                     </div>
-                    <div className="boring-decision-ask">{item.ask}</div>
+                    <div className="boring-decision-ask">
+                      {cardTypeLabel(item.cardType) && (
+                        <span className="boring-decision-type-badge" data-testid="decision-type-badge">{cardTypeLabel(item.cardType)} </span>
+                      )}
+                      {item.ask}
+                    </div>
+                    <CardPayloadLine cardType={item.cardType} payload={item.payload} className="boring-decision-payload" testId="decision-payload" />
                     {item.decides && (
                       <div className="boring-decision-decides">
                         <span className="boring-decision-decides-label">Decides:</span> {item.decides}

@@ -2998,3 +2998,6 @@ html[data-vibe="boring"] .boring-decision-desk > .boring-needs-you .boring-needs
 
 html[data-vibe="boring"] .boring-decision-type-badge { font-size: 11px; text-transform: uppercase; color: var(--text-2); }
 html[data-vibe="boring"] .boring-decision-payload { font-size: 13px; line-height: 18px; color: var(--text-2); }
+
+html[data-vibe="boring"] .boring-decision-payload:not(.card-payload-more) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+html[data-vibe="boring"] .boring-decision-payload.card-payload-more > summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

@@ -22,6 +22,7 @@ export interface InboxCard {
   summaryNote?: string | null;
   source?: string;
   cardType?: InboxCardType;
+  mergedTyped?: { id: string; cardType: InboxCardType; payload: Record<string, unknown> }[];
   payload?: Record<string, unknown>;
   createdAt: string;
   updatedAt: string;

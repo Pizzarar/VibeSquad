@@ -10,7 +10,8 @@ import { getTeams, useTeams } from "./teams";
 import { auditCardPin, laneDisplayName, type Pin } from "./pins";
 import { isRemote } from "./remoteSession";
 import type { TeamView } from "./teams";
-import { cardPayloadSummary, cardTypeLabel } from "./inboxCardType";
+import { cardTypeLabel } from "./inboxCardType";
+import { CardPayloadLine } from "./CardPayloadLine";
 import type { InboxCard, InboxScope, TeamDef } from "./types";
 
 export function isTouchMobileLayout(): boolean {
@@ -586,11 +587,6 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
             </span>
           )}
           <strong className="inbox-card-title">{card.title}</strong>
-          {cardPayloadSummary(card.cardType, card.payload) && (
-            <span className="inbox-card-payload" data-testid="inbox-card-payload">
-              {cardPayloadSummary(card.cardType, card.payload)}
-            </span>
-          )}
           {(card as { source?: string }).source === "alpha-tester" && (
             <span className="inbox-tester-badge" data-testid="inbox-tester-badge" title="Submitted by an alpha tester device">
               ALPHA TESTER
@@ -673,6 +669,8 @@ export const IdeaInbox = memo(function IdeaInbox({ team, view, onOpenLane }: { t
             </button>
           </div>
         </div>
+
+        <CardPayloadLine cardType={card.cardType} payload={card.payload} className="inbox-card-payload" testId="inbox-card-payload" />
 
         <div className="inbox-card-text">{transfer && <SourceChatChip {...transfer} />}{transfer?.body ?? card.text}</div>
 

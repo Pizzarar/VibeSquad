@@ -73,10 +73,20 @@ test("inboxCardType helpers and UI wiring", async () => {
   assert.equal(m.cardPayloadSummary("pref", { value: "dark", key: "theme" }), "key: theme · value: dark");
   assert.equal(m.cardPayloadSummary("owner-confirm", { options: ["yes", "no"], question: "Ship?" }), "question: Ship? · options: yes / no");
   assert.ok(m.cardPayloadSummary("bug", { note: "x".repeat(500) }).length <= 160);
+  // Truncation is disclosed: the full text is available (uncapped) for the "show full" disclosure.
+  const long = { note: "x".repeat(500) };
+  assert.ok(m.cardPayloadSummary("bug", long, Infinity).length > 500);
+  assert.match(m.cardPayloadSummary("bug", long), /…$/);
+  const line = readFileSync(path.join(root, "src/CardPayloadLine.tsx"), "utf8");
+  assert.match(line, /<details/);
+  assert.match(line, /show full/);
   for (const f of ["src/IdeaInbox.tsx", "src/BoringDecisionDesk.tsx"]) {
     const s = readFileSync(path.join(root, f), "utf8");
     assert.match(s, /cardTypeLabel\(/, f);
-    assert.match(s, /cardPayloadSummary\(/, f);
+    assert.match(s, /<CardPayloadLine/, f);
   }
+  // Off-screen row shows the type badge + payload too.
+  const desk = readFileSync(path.join(root, "src/BoringDecisionDesk.tsx"), "utf8");
+  assert.ok(desk.slice(desk.indexOf("boring-decision-offscreen-main")).includes("decision-type-badge"));
   assert.match(readFileSync(path.join(root, "server/inbox.d.mts"), "utf8"), /splitDump\?: boolean;\s+cardType\?:/);
 });

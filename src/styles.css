@@ -7332,3 +7332,11 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 @media (max-width: 640px) {
   .model-mode-row { grid-template-columns: minmax(0, 1fr); }
 }
+
+/* B8: payload preview gets its own single-line slot under the card header; full text via the disclosure. */
+.inbox-card-payload { font-size: 12px; color: var(--text-2); margin: 2px 0; min-width: 0; }
+.inbox-card-payload:not(.card-payload-more) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-payload-more > summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.card-payload-toggle { text-decoration: underline; color: var(--cyan); }
+.card-payload-more[open] > summary { white-space: normal; }
+.card-payload-full { white-space: normal; overflow-wrap: anywhere; margin-top: 2px; }

@@ -181,3 +181,33 @@ test("card text is defanged so it can't forge a prompt fence", async (t) => {
   await sendInboxCard({ cardId: "c1", baseHome: base, agentClient: client }, repoRoot);
   assert.ok(!client.calls.sent[0].text.split("\n").includes("--- END INBOX CARD #c1 ---"));
 });
+
+// B8 rework: typed metadata survives Send and Merge as structured fields, not just header text.
+test("Send includes card type and payload; Merge keeps typed fields on the target", async (t) => {
+  const base = seed(t, [
+    { id: "t1", laneId: "bug-chaser", cardType: "owner-confirm", payload: { question: "Ship build 123?" } },
+    { id: "p1", laneId: "bug-chaser" },
+    { id: "t2", laneId: "bug-chaser", cardType: "pref", payload: { key: "theme", value: "dark" } },
+  ]);
+  const client = fakeClient([agent("bud-1", "brainstorm", "bug-chaser")]);
+  await sendInboxCard({ cardId: "t1", baseHome: base, agentClient: client }, repoRoot);
+  assert.match(client.calls.sent[0].text, /Card type: owner-confirm/);
+  assert.match(client.calls.sent[0].text, /Ship build 123\?/);
+
+  triageInboxCards({ action: "merge", targetId: "p1", sourceIds: ["t2"], baseHome: base }, repoRoot);
+  const p1 = readInboxCards(base).find((c) => c.id === "p1");
+  assert.equal(p1.cardType, "pref");
+  assert.deepEqual(p1.payload, { key: "theme", value: "dark" });
+
+  const base2 = seed(t, [
+    { id: "a", laneId: "bug-chaser", cardType: "bug", payload: {} },
+    { id: "b", laneId: "bug-chaser", cardType: "owner-confirm", payload: { question: "Embargo?" } },
+  ]);
+  triageInboxCards({ action: "merge", targetId: "a", sourceIds: ["b"], baseHome: base2 }, repoRoot);
+  const a = readInboxCards(base2).find((c) => c.id === "a");
+  assert.equal(a.cardType, "bug");
+  assert.deepEqual(a.mergedTyped, [{ id: "b", cardType: "owner-confirm", payload: { question: "Embargo?" } }]);
+  const c2 = fakeClient([agent("bud-1", "brainstorm", "bug-chaser")]);
+  await sendInboxCard({ cardId: "a", baseHome: base2, agentClient: c2 }, repoRoot);
+  assert.match(c2.calls.sent[0].text, /Merged owner-confirm card #b payload: .*Embargo\?/);
+});

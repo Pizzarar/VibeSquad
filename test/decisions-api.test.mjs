@@ -433,3 +433,15 @@ test("an answer card exposes its originating message and stays open until a repl
     writeLog("alpha", log);
   }
 });
+
+test("B8: typed cardType + payload on a needs-you entry reach the Desk feed; invalid types are dropped", () => {
+  const typed = ny("rn-a", "ui", 1, "Confirm ship", { cardType: "owner-confirm", payload: { question: "Ship build 123?" } });
+  const bad = ny("rn-b", "ui", 1, "bogus type", { cardType: "nope", payload: { a: 1 } });
+  const plain = ny("rn-c", "ui", 1, "plain ask");
+  const items = dec.openDecisions({ squads: [{ id: "alpha", entries: [typed, bad, plain] }], teams: TEAMS, now: NOW });
+  const by = (t) => items.find((i) => i.ask === t);
+  assert.equal(by("Confirm ship").cardType, "owner-confirm");
+  assert.deepEqual(by("Confirm ship").payload, { question: "Ship build 123?" });
+  assert.equal("cardType" in by("bogus type"), false);
+  assert.equal("cardType" in by("plain ask"), false);
+});

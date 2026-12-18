@@ -764,6 +764,20 @@ function triageInboxCardsWith(update, body, rootDir) {
         delete src.attachments;
         removeInboxMedia(src.id, baseHome);
       }
+      // B8: typed metadata survives a merge. An untyped target adopts the first typed source's type + payload; any other
+      // typed source (or a conflicting one) is kept on `mergedTyped` so no question/payload is lost with the archived card.
+      const typedSources = sources.filter((s) => s.cardType);
+      if (!target.cardType && typedSources.length) {
+        target.cardType = typedSources[0].cardType;
+        target.payload = JSON.parse(JSON.stringify(typedSources[0].payload ?? {}));
+        typedSources.shift();
+      }
+      if (typedSources.length) {
+        target.mergedTyped = [
+          ...(Array.isArray(target.mergedTyped) ? target.mergedTyped : []),
+          ...typedSources.map((s) => ({ id: s.id, cardType: s.cardType, payload: JSON.parse(JSON.stringify(s.payload ?? {})) })),
+        ];
+      }
       target.mergedFromIds = [...mergedFrom];
       if (sourceIds.includes(target.relatedCardId)) {
         target.relatedCardId = null;
@@ -961,6 +975,8 @@ function buildDeliveryText(card, { toOverlord }) {
       : `Inbox card #${card.id} for @${card.laneId}: ${card.title}`,
     ...(toOverlord ? [`Title: ${card.title}`] : []),
     `Scope: ${card.scope || "other"}${merged ? ` · merged from ${merged}` : ""}`,
+    ...(card.cardType ? [`Card type: ${card.cardType}`, defangPromptFences(`Payload: ${JSON.stringify(card.payload ?? {})}`)] : []),
+    ...(Array.isArray(card.mergedTyped) ? card.mergedTyped.map((t) => defangPromptFences(`Merged ${t.cardType} card #${t.id} payload: ${JSON.stringify(t.payload ?? {})}`)) : []),
     "",
     defangPromptFences(String(card.text || "").trim()),
     // PTO v1.2 T: a tester never sees this chat; it reads only its own lines plus replies addressed to its card.
