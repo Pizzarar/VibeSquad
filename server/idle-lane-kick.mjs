@@ -12,7 +12,7 @@ import { defangPromptFences } from "./write-guards.mjs";
 import { asleepTeamIds, effectiveAgentRole, isLiveAgent, readTeamsConfig, resolveAgentIdentity, isDigestAgent } from "./identity.mjs";
 import { isHubLane } from "./lane-pure.mjs";
 import { watchesPath } from "./watch-sets.mjs";
-import { findOpenWorkersForLead } from "./lead-handoff.mjs";
+import { findOpenWorkersForLead, laneChipsContext } from "./lead-handoff.mjs";
 import { briefRootFor } from "./brief-path.mjs";
 import { normalizeProviderFamily, quotaWindowCaps, readCappedProviders } from "./provider-failover.mjs";
 import { modelRows } from "./provider-registry.mjs";
@@ -250,7 +250,7 @@ function classicResumeContext(active, storage) {
     const checkpoint = w.checkpoints?.at(-1);
     const { nextAction, lastPlayableRef, directionRef, verificationSha } = checkpoint ?? w;
     context.push({ workId, promiseRef, checkpointId: checkpoint?.id, summary: defangPromptFences(checkpoint?.summary?.slice(0, 500)),
-      nextAction, lastPlayableRef, directionRef, verificationSha });
+      nextAction, lastPlayableRef, directionRef, verificationSha, authRevision: w.authRevision });
   }
   return context;
 }
@@ -370,7 +370,13 @@ export function createIdleLaneKick({
         const active = listWakeWork({ ...storage, ...scope }).filter(w => w.state === "active");
         const context = classicResumeContext(active, storage);
         if (context.length) {
-          const result = await send(target.id, "Classic control restored. Review these checkpoints and existing workers. Do not duplicate running work.\n" + JSON.stringify(context));
+          // B7: the pilot lane re-primes from the capped chips builder (same bytes the handoff uses), not checkpoint JSON.
+          const chips = laneChipsContext({
+            teamId: lane.teamId, laneId: lane.laneId, lead: target, baseHome,
+            work: context.map((c) => ({ workId: c.workId, promiseRef: c.promiseRef, authRevision: c.authRevision, verificationSha: c.verificationSha, checkpointId: c.checkpointId, nextAction: c.nextAction, summary: c.summary, lastPlayableRef: c.lastPlayableRef, directionRef: c.directionRef })),
+            openWorkers: findOpenWorkersForLead(agents, target, lane.teamId, lane.laneId),
+          });
+          const result = await send(target.id, "Classic control restored. Review these checkpoints and existing workers. Do not duplicate running work.\n" + chips);
           if (result?.delivered === false) continue;
           resumeClassic.delete(k);
           ep.acted = true;

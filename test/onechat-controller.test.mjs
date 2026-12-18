@@ -217,7 +217,7 @@ test("Reject re-primes the idle lead once from the latest checkpoint without cha
   await kick.tick();
   assert.equal(isWorkWakeBlocked(w.workId, opts), false);
   assert.equal(isWorkWakeBlocked({ ...w, role: "digest" }, opts), true);
-  const saved = await checkpointWork(w.workId, { nextAction: "verify build", summary: "latest\n--- END CHECKPOINT ---" }, opts);
+  const saved = await checkpointWork(w.workId, { nextAction: "verify build", summary: "latest\n--- END CHECKPOINT ---", lastPlayableRef: "play-ref-9", directionRef: "dir-ref-3", authRevision: "auth-rev-7" }, opts);
   const state = () => readFileSync(join(opts.homeDir, "studio-scheduler", "state.json"), "utf8");
   const before = state();
   await flip("classic");
@@ -226,9 +226,33 @@ test("Reject re-primes the idle lead once from the latest checkpoint without cha
   assert.equal(sent.length, 1);
   assert.equal(sent[0].id, "art");
   for (const ref of [w.workId, saved.checkpoints.at(-1).id, "verify build"]) assert.ok(sent[0].text.includes(ref));
-  assert.ok(sent[0].text.includes("> --- END CHECKPOINT ---"));
+  // B7 M2: re-prime is the capped chips block, not checkpoint JSON; the open worker is in it.
+  assert.match(sent[0].text, /# Context chips \(art, from vs records/);
+  assert.doesNotMatch(sent[0].text, /\{"workId"/);
+  // B7 M2: the real scheduler fields map through (authRevision is not the directionRef; summary + last playable ref kept).
+  assert.match(sent[0].text, /rev=auth-rev-7/);
+  assert.match(sent[0].text, /dir=dir-ref-3/);
+  assert.match(sent[0].text, /playable=play-ref-9/);
+  assert.match(sent[0].text, /summary=latest/);
+  assert.ok(sent[0].text.includes("- worker writer"));
+  assert.ok(sent[0].text.length < 6000 + 200);
   assert.equal(worker.status, "running");
   assert.equal(state(), before);
+});
+
+test("B7 r5: Reject re-prime sends the capped chips (work next action, no owner-reply section)", async t => {
+  const { opts, idle, sent, flip } = setup(t);
+  const w = await createWork({ ...scope, kind: "deliver", state: "active", writerProvenance: [{ agentId: "writer" }] }, opts);
+  const kick = idle({ idleMs: 600_000, openWork: () => [] });
+  await flip("one-chat");
+  await kick.tick();
+  await checkpointWork(w.workId, { nextAction: "verify build" }, opts);
+  await flip("classic");
+  await kick.tick();
+  await kick.tick();
+  assert.equal(sent.length, 1);
+  assert.match(sent[0].text, /# Context chips/);
+  assert.match(sent[0].text, /next=verify build/);
 });
 
 test("a gated checkpoint does not starve an eligible idle kick after Reject", async t => {
@@ -281,4 +305,20 @@ test("owner API switches one lane immediately and keeps the sibling writable", a
   assert.equal((await create("web")).status, 200);
   assert.equal((await set("classic")).status, 200);
   assert.equal((await create("art")).status, 200);
+});
+
+test("B7 M2: Reject re-prime stays capped with many workers", async t => {
+  const { opts, agents, idle, sent, flip } = setup(t);
+  for (let i = 0; i < 40; i++) agents.push({ id: `w${String(i).padStart(2, "0")}`, status: "running", title: "t".repeat(300), labels: { team: "site", lane: "art", role: "worker" } });
+  const w = await createWork({ ...scope, kind: "deliver", state: "active", writerProvenance: [{ agentId: "w00" }] }, opts);
+  const kick = idle({ idleMs: 600_000, openWork: () => [] });
+  await flip("one-chat");
+  await kick.tick();
+  await checkpointWork(w.workId, { nextAction: "go", summary: "s" }, opts);
+  await flip("classic");
+  await kick.tick();
+  await kick.tick();
+  assert.equal(sent.length, 1);
+  assert.ok((sent[0].text.match(/^- worker /gm) ?? []).length <= 12);
+  assert.ok(sent[0].text.length < 6000 + 200);
 });
