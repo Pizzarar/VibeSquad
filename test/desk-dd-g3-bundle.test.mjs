@@ -49,6 +49,7 @@ stub("contextChipLogic.mjs", "export const messageSource = () => null; export co
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
 stub("attentionItems.mjs", "export const formatAge = () => '';");
+stub("etTime.mjs", "export const etDateTime = () => '';");
 stub("teams.mjs", "export const isHubLane = () => false;");
 stub("boringLocation.mjs", "export const laneCode = () => ''; export const laneDisplayName = (_t, id) => id;");
 stub("pins.mjs", "export const isHubPin = () => false; export const isLive = () => true; export const liveBuddyId = () => null; export const pinsForSquad = () => ({ pinned: [] }); export const quickBugsChipState = () => ({ pin: null, leadRunning: false, needsYou: 0 });");
