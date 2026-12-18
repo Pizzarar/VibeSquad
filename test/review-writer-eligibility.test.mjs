@@ -13,7 +13,7 @@ import { agyHookDecision } from "../runner/agy-hook.mjs";
 
 const roles = { review: { ...ROLE_TABLE.review, providers: ["codex"] } };
 const { mid } = DEFAULT_TIER_LADDER.codex;
-const tierAReviewer = "gpt-6.3-astra";
+const tierAReviewer = "gpt-6.2-sol";
 const options = { roles, caps: [] };
 
 test("Review follows automatic modes, hard caps and the stakes ladder", () => {
