@@ -18,7 +18,7 @@ const crowd = () => [
   ...Array.from({ length: 75 }, (_, i) => card(`c${i}`, i % 3 ? "blocked" : "queued", `Card ${i}`)),
 ];
 
-async function session(t, viewport, work, body) {
+async function session(t, viewport, work, body, hooks = {}) {
   mkdirSync(screenshots, { recursive: true });
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe: findBrowser(), serve: serveDist }, async ({ openPage, baseUrl }) => {
     const status = { projects: { vibesquad: { project: "vibesquad", held: false } }, work };
@@ -28,8 +28,9 @@ async function session(t, viewport, work, body) {
         ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
         ["**/__vibesquad/scheduler/**", route => {
           const request = route.request();
-          if (request.method() === "GET") return route.fulfill({ json: { ok: true, ...status, events: [], pending: {} } });
+          if (request.method() === "GET") { hooks.onGet?.(status); return route.fulfill({ json: { ok: true, ...status, events: [], pending: {} } }); }
           const { workId } = request.postDataJSON();
+          if (hooks.onPost?.(status, workId)) { writes.push(["409", workId]); return route.fulfill({ status: 409, json: { ok: false, error: "work cannot be held" } }); }
           const path = new URL(request.url()).pathname.replace("/__vibesquad/scheduler", "");
           writes.push([path, workId]);
           const item = status.work.find(w => w.workId === workId);
@@ -87,5 +88,51 @@ test("at 700px the last of 77 cards is found in the picker, opened and held", { 
     await id("shell-v2-picker-list").waitFor();
     await page.keyboard.press("Escape");
     assert.equal(await id("shell-v2-picker-list").count(), 0);
+  });
+});
+
+test("Hold Lane carries on past a card that finished, and holds a sibling that appeared before the action read", { timeout: 90_000, skip }, async t => {
+  const lane = [card("first", "queued", "First"), card("second", "queued", "Second")];
+  const arm = { on: false };
+  await session(t, { width: 1440, height: 900 }, lane, async ({ page, writes, id }) => {
+    await page.getByRole("button", { name: "First · vibesquad · queued" }).click();
+    arm.on = true; // the next scheduler read is the Hold Lane action read
+    await id("shell-v2-hold-lane").click();
+    await page.waitForTimeout(500);
+    assert.deepEqual(writes, [["409", "first"], ["/hold", "second"], ["/hold", "sibling"]]);
+    assert.equal(await page.locator(".shell-v2-hold-error").count(), 0);
+  }, {
+    onGet: status => { if (arm.on && !status.work.some(w => w.workId === "sibling")) status.work.push(card("sibling", "queued", "Sibling")); },
+    onPost: (status, workId) => { if (workId === "first") { status.work.find(w => w.workId === "first").state = "done"; return true; } return false; },
+  });
+});
+
+test("at 700px the picker is a few key presses: open, End, Enter lands on that card's Hold; Escape returns to the trigger", { timeout: 90_000, skip }, async t => {
+  await session(t, { width: 700, height: 844 }, crowd(), async ({ page, writes, id }) => {
+    await id("shell-v2-track-summary").focus();
+    await page.keyboard.press("Tab");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "shell-v2-picker-toggle");
+    await page.keyboard.press("Enter");
+    await page.keyboard.press("End");
+    await page.keyboard.press("Enter");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "shell-v2-hold-card");
+    await page.keyboard.press("Enter");
+    await page.getByRole("button", { name: /^Lift hold: Card/ }).waitFor();
+    assert.deepEqual(writes, [["/hold", "c74"]]);
+    // Type to find, then Escape.
+    await id("shell-v2-picker-toggle").focus();
+    await page.keyboard.press("Enter");
+    await page.keyboard.type("Card 3");
+    assert.match(await page.evaluate(() => document.activeElement?.textContent ?? ""), /^Card 3/);
+    await page.keyboard.press("Escape");
+    assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-testid")), "shell-v2-picker-toggle");
+  });
+});
+
+test("on Home the selected-card caption names the project", { timeout: 90_000, skip }, async t => {
+  await session(t, { width: 1440, height: 900 }, [card("a", "queued", "Alpha")], async ({ page, id }) => {
+    await page.getByTestId("boring-station-bar").getByRole("button", { name: "Home" }).first().click();
+    await page.getByRole("button", { name: /^Alpha · / }).click();
+    assert.match(await id("shell-v2-selection").innerText(), /^Card: Alpha · .+ · .+ · queued$/);
   });
 });

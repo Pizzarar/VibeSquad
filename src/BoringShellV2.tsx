@@ -67,13 +67,26 @@ export function useSchedulerStatus(active: boolean): SchedulerFeed {
   return { ...state, refresh };
 }
 
+/** Posts every request. A 409 means the card stopped being holdable since the read: skipped, not fatal.
+ * Anything else is a genuine failure; the rest still go out and the failures are reported together. */
 async function send(requests: HoldRequest[]) {
+  const failed: string[] = [];
+  let skipped = 0;
   for (const { path, body } of requests) {
-    const response = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
-    if (!response.ok) {
-      const detail = await response.json().catch(() => null) as { error?: string } | null;
-      throw new Error(detail?.error || `request failed (${response.status})`);
+    try {
+      const response = await fetch(path, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+      if (response.status === 409) { skipped += 1; continue; }
+      if (!response.ok) {
+        const detail = await response.json().catch(() => null) as { error?: string } | null;
+        failed.push(detail?.error || `request failed (${response.status})`);
+      }
+    } catch (e) {
+      failed.push(e instanceof Error ? e.message : String(e));
     }
+  }
+  if (failed.length) {
+    const done = requests.length - failed.length - skipped;
+    throw new Error(requests.length > 1 ? `${failed.length} of ${requests.length} failed (${done} done${skipped ? `, ${skipped} no longer holdable` : ""}): ${failed[0]}` : failed[0]);
   }
 }
 
@@ -164,12 +177,13 @@ function HoldControls({ targets, resolve, onDone }: {
   );
 }
 
-export function BoringShellV2({ project, laneId, laneName, laneLabel, owner, feed, stages, onOpenLane, onClassic }: {
+export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, onOpenLane, onClassic }: {
   project: { id: string; name: string } | null;
   /** The lane on screen, when it is a real lane (not a Desk slot). */
   laneId: string | null;
   laneName: string | null;
   laneLabel: (projectId: string, laneId: string) => string;
+  projectLabel?: (projectId: string) => string;
   owner: boolean;
   feed: SchedulerFeed;
   stages: StudioLaneStages | null;
@@ -188,16 +202,59 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, owner, fee
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
   const empty = track.total === 0;
   const [pickerOpen, setPickerOpen] = useState(false);
+  const [focusAction, setFocusAction] = useState(false);
+  const pickerToggle = useRef<HTMLButtonElement | null>(null);
+  const pickerList = useRef<HTMLUListElement | null>(null);
+  const typed = useRef({ text: "", at: 0 });
+  const frame = useRef<HTMLElement | null>(null);
+  // Opening the list puts focus on the selected card (or the first one); picking a card moves focus to its actions.
+  useEffect(() => {
+    if (!pickerOpen) return;
+    const items = [...(pickerList.current?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
+    (items.find(item => item.getAttribute("aria-pressed") === "true") ?? items[0])?.focus();
+  }, [pickerOpen]);
+  useEffect(() => {
+    if (!focusAction || !work) return;
+    const target = frame.current?.querySelector<HTMLButtonElement>('[data-testid="shell-v2-hold-card"]:not(:disabled)')
+      ?? frame.current?.querySelector<HTMLButtonElement>('[data-testid="shell-v2-open-card-lane"]');
+    target?.focus();
+    setFocusAction(false);
+  }, [focusAction, work]);
+  const onPickerKey = (event: React.KeyboardEvent) => {
+    if (!pickerOpen) return;
+    if (event.key === "Escape") { event.stopPropagation(); setPickerOpen(false); pickerToggle.current?.focus(); return; }
+    const items = [...(pickerList.current?.querySelectorAll<HTMLButtonElement>("button") ?? [])];
+    const at = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (at < 0 || event.ctrlKey || event.metaKey || event.altKey) return;
+    let next = -1;
+    if (event.key === "ArrowDown") next = Math.min(items.length - 1, at + 1);
+    else if (event.key === "ArrowUp") next = Math.max(0, at - 1);
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = items.length - 1;
+    else if (event.key === "PageDown") next = Math.min(items.length - 1, at + 10);
+    else if (event.key === "PageUp") next = Math.max(0, at - 10);
+    else if (event.key.length === 1 && (event.key !== " " || Date.now() - typed.current.at < 800)) {
+      // Type to find: letters typed in quick succession extend the prefix; the search starts after the focused row.
+      const now = Date.now();
+      const text = (now - typed.current.at < 800 ? typed.current.text : "") + event.key.toLowerCase();
+      typed.current = { text, at: now };
+      const names = items.map(item => item.querySelector(".shell-v2-picker-name")?.textContent?.toLowerCase() ?? "");
+      const from = text.length > 1 ? at : at + 1;
+      next = [...names.keys()].map(i => (i + from) % names.length).find(i => names[i].startsWith(text)) ?? -1;
+    } else return;
+    event.preventDefault();
+    if (next >= 0) items[next].focus();
+  };
   const cards = (feed.status?.work ?? []).filter(w => (!project || w.project.toLowerCase() === project.id.toLowerCase()) && w.state !== "done");
   return (
-    <section className="shell-v2-frame" data-testid="shell-v2-frame" aria-label="Shell v2">
+    <section ref={frame} className="shell-v2-frame" data-testid="shell-v2-frame" aria-label="Shell v2">
       <header className="shell-v2-header">
         <span className="shell-v2-slot-mascot" data-weird-slot="mascot" aria-hidden="true" />
         <span className="shell-v2-slot-mascot-more" data-weird-slot="mascot" aria-hidden="true" />
         <div className="shell-v2-title">
           <strong data-testid="shell-v2-project" title={scope}>{project?.name ?? "All projects"}</strong>
-          <span className="shell-v2-sub" data-testid="shell-v2-selection" title={work ? `${work.nextAction?.trim() || work.workId} · ${work.lane} · ${work.state}` : undefined}>
-            {work ? `Card: ${work.nextAction?.trim() || work.workId} · ${laneLabel(work.project, work.lane)} · ${work.state}`
+          <span className="shell-v2-sub" data-testid="shell-v2-selection" title={work ? `${work.nextAction?.trim() || work.workId} · ${work.lane}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}` : undefined}>
+            {work ? `Card: ${work.nextAction?.trim() || work.workId} · ${laneLabel(work.project, work.lane)}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}`
               : laneName ? `Lane: ${laneName}` : "Shell v2 preview"}
           </span>
         </div>
@@ -228,6 +285,23 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, owner, fee
                 onClick={() => { if (track.jump) { setSelected(track.jump.workId); open(track.jump.lane); } }}>
                 {track.summary}{projectHeld && " · all held"}{feed.error && " · not refreshed"}
               </button>
+              <div className="shell-v2-picker" onKeyDown={onPickerKey}>
+                <button type="button" ref={pickerToggle} className="shell-v2-link" data-testid="shell-v2-picker-toggle" aria-expanded={pickerOpen}
+                  aria-controls="shell-v2-picker-list" onClick={() => setPickerOpen(!pickerOpen)}>Cards ({cards.length})</button>
+                {pickerOpen && (
+                  <ul id="shell-v2-picker-list" ref={pickerList} className="shell-v2-picker-list" data-testid="shell-v2-picker-list" aria-label="Unresolved Promise cards">
+                    {cards.map(w => (
+                      <li key={w.workId}>
+                        <button type="button" data-testid="shell-v2-picker-item" data-state={w.state} aria-pressed={selected === w.workId}
+                          onClick={() => { setSelected(w.workId); setPickerOpen(false); setFocusAction(true); }}>
+                          <span className="shell-v2-picker-name">{w.nextAction?.trim() || w.promiseRef || w.workId}</span>
+                          <span className="shell-v2-picker-meta">{project ? laneLabel(w.project, w.lane) : `${laneLabel(w.project, w.lane)} · ${w.project}`} · {w.state}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </div>
               <div className="shell-v2-segments" role="group" aria-label="Promise cards">
                 {track.segments.map(segment => segment.workId ? (
                   <button type="button" key={segment.key} className="shell-v2-segment" data-tone={segment.tone} data-testid="shell-v2-segment"
@@ -236,23 +310,6 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, owner, fee
                 ) : (
                   <span key={segment.key} className="shell-v2-segment shell-v2-segment-fold" data-tone="done" title={segment.title}>{segment.count} done</span>
                 ))}
-              </div>
-              <div className="shell-v2-picker" onKeyDown={event => { if (event.key === "Escape" && pickerOpen) { event.stopPropagation(); setPickerOpen(false); } }}>
-                <button type="button" className="shell-v2-link" data-testid="shell-v2-picker-toggle" aria-expanded={pickerOpen}
-                  aria-controls="shell-v2-picker-list" onClick={() => setPickerOpen(!pickerOpen)}>Cards ({cards.length})</button>
-                {pickerOpen && (
-                  <ul id="shell-v2-picker-list" className="shell-v2-picker-list" data-testid="shell-v2-picker-list" aria-label="Unresolved Promise cards">
-                    {cards.map(w => (
-                      <li key={w.workId}>
-                        <button type="button" data-testid="shell-v2-picker-item" data-state={w.state} aria-pressed={selected === w.workId}
-                          onClick={() => { setSelected(w.workId); setPickerOpen(false); }}>
-                          <span className="shell-v2-picker-name">{w.nextAction?.trim() || w.promiseRef || w.workId}</span>
-                          <span className="shell-v2-picker-meta">{project ? laneLabel(w.project, w.lane) : `${laneLabel(w.project, w.lane)} · ${w.project}`} · {w.state}</span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
               </div>
             </>
           )}

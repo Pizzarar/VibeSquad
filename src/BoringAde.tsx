@@ -1260,7 +1260,8 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         spend={shellV2 ? (owner ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : null) : undefined}
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />
       {shellV2 && <BoringShellV2 project={shellProject} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
-        laneLabel={shellLaneName} owner={owner} feed={schedulerFeed} stages={laneStages} onClassic={() => setShell("classic")}
+        laneLabel={shellLaneName}
+        projectLabel={projectId => allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase())?.team.name || projectId} owner={owner} feed={schedulerFeed} stages={laneStages} onClassic={() => setShell("classic")}
         onOpenLane={(projectId, laneId) => {
           const v = allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase());
           if (v) openHomeLane(v, laneId, boringSidebarModel(v, now));

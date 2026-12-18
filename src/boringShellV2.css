@@ -120,7 +120,8 @@ html[data-vibe="boring"] .shell-v2-track[data-empty] .shell-v2-track-title { pad
 html[data-vibe="boring"] .shell-v2-track-empty { display: grid; justify-items: start; gap: 4px; min-width: 0; padding-block: 4px; color: var(--text-2); }
 
 /* Card picker: every unresolved card by name and state, reachable even when the segments are clipped. */
-html[data-vibe="boring"] .shell-v2-picker { position: relative; flex: none; }
+html[data-vibe="boring"] .shell-v2-picker { position: relative; flex: none; order: 2; }
+html[data-vibe="boring"] .shell-v2-segments { order: 1; }
 html[data-vibe="boring"] .shell-v2-picker-list {
   position: absolute;
   z-index: 3;
