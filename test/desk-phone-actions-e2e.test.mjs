@@ -34,8 +34,12 @@ before(async () => {
 });
 after(async () => { await Promise.all([closeBrowser(browser, { force: true }), closeServer(server)]); });
 
+// Hashes must satisfy the real validator (server/owner-actions.mjs validateOwnerActionApproval: 64 lowercase hex).
+const H1 = "a".repeat(64), H2 = "b".repeat(64), H3 = "c".repeat(64);
 const sweepItem = { id: "ny-00000000000000000901", kind: "action", source: "log", ask: "Scratch budget exceeded", squad: "vibesquad", lane: "desk", ts: Date.now(), structured: true, action: { verb: "sweep-apply", args: { project: "VibeSquad" } } };
 const catchItem = { id: "ny-00000000000000000902", kind: "action", source: "log", ask: "Shared main is behind origin/master", squad: "vibesquad", lane: "desk", ts: Date.now(), structured: true, action: { verb: "catch-up-shared-main", args: {} } };
+
+const waiverItem = { id: "ny-00000000000000000903", kind: "action", source: "log", ask: "Tier A review needs a waiver", squad: "vibesquad", lane: "desk", ts: Date.now(), structured: true, action: { verb: "review-waiver", args: { team: "vibesquad", lane: "desk", branch: "desk-phone-actions", reason: "Reviewer family capped" } } };
 
 async function openPhone(theme, width, height, items, setup) {
   const context = await browser.newContext({ viewport: { width, height }, deviceScaleFactor: 2, colorScheme: theme, hasTouch: true, isMobile: true });
@@ -90,7 +94,7 @@ for (const cfg of [{ theme: "dark", width: 390, height: 844 }, { theme: "light",
     const { context, page, live } = await openPhone(cfg.theme, cfg.width, cfg.height, [sweepItem, catchItem]);
     try {
       const preview = {
-        cardId: sweepItem.id, verb: "sweep-apply", project: "VibeSquad", previewHash: "hash-fixture-1",
+        cardId: sweepItem.id, verb: "sweep-apply", project: "VibeSquad", previewHash: H1,
         targets: [{ path: "/managed/VibeSquad/scratch/a-" + "long".repeat(14), kind: "scratch", bytes: 4096, owner: "desk" }, { path: "/managed/VibeSquad/worktrees/b", kind: "worktree", bytes: 1024 }],
         liveRoster: { status: "checked", excluded: 3 },
       };
@@ -124,7 +128,7 @@ for (const cfg of [{ theme: "dark", width: 390, height: 844 }, { theme: "light",
       await page.screenshot({ path: path.join(SHOTS, `confirm-${tag}.png`) });
       await confirm.click();
       await page.getByTestId("phone-action-result").waitFor();
-      assert.deepEqual(runs, [{ cardId: sweepItem.id, verb: "sweep-apply", previewHash: "hash-fixture-1" }], "run carries cardId, verb and the previewed hash only");
+      assert.deepEqual(runs, [{ cardId: sweepItem.id, verb: "sweep-apply", previewHash: H1 }], "run carries cardId, verb and the previewed hash only");
       assert.match(await page.getByTestId("phone-action-result").textContent(), /1 deleted · 1 kept/);
     } finally { await context.close(); }
   });
@@ -135,13 +139,13 @@ test("phone Decide approves a catch-up card at 390x844 and a stale hash is not a
   const { context, page, live } = await openPhone("dark", 390, 844, [catchItem]);
   try {
     const target = { path: "/main/checkout", tip: "aaaaaaaa", targetSha: "bbbbbbbb", recoveryRef: "recovery/x", wip: [] };
-    let hash = "h1";
+    let hash = H1;
     await page.route("**/__vibesquad/owner-actions/preview?*", (route) => route.fulfill({ json: { preview: { cardId: catchItem.id, verb: "catch-up-shared-main", previewHash: hash, targets: [target], blocked: null } } }));
     let runs = 0;
     await page.route("**/__vibesquad/owner-actions/run", (route) => {
       const body = route.request().postDataJSON();
       runs++;
-      if (body.previewHash !== "h2") { hash = "h2"; return route.fulfill({ status: 409, json: { code: "OWNER_ACTION_STALE", preview: { cardId: catchItem.id, verb: "catch-up-shared-main", previewHash: "h2", targets: [target], blocked: null } } }); }
+      if (body.previewHash !== H2) { hash = H2; return route.fulfill({ status: 409, json: { code: "OWNER_ACTION_STALE", preview: { cardId: catchItem.id, verb: "catch-up-shared-main", previewHash: H2, targets: [target], blocked: null } } }); }
       live.length = 0;
       return route.fulfill({ json: { result: {} } });
     });
@@ -233,5 +237,60 @@ test("phone Decide: action cards and a proposal Apply share one list and one bad
     await page.getByTestId("phone-tab-overlord").click();
     await page.getByTestId("phone-tab-decide").click();
     await page.getByTestId(`boring-decision-card-${sweepItem.id}`).waitFor();
+  } finally { await context.close(); }
+});
+
+test("phone Decide approves a review-waiver card at 390x844 through the hash-bound route", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page, live } = await openPhone("dark", 390, 844, [waiverItem]);
+  try {
+    const target = waiverItem.action.args;
+    await page.route("**/__vibesquad/owner-actions/preview?*", (route) => route.fulfill({ json: { preview: { cardId: waiverItem.id, verb: "review-waiver", previewHash: H3, targets: [target], reviewerGate: "Tier A reviewer independence", expiresAfterMs: 3600000, existingGrants: [] } } }));
+    const runs = [];
+    await page.route("**/__vibesquad/owner-actions/run", (route) => {
+      runs.push(route.request().postDataJSON());
+      live.length = 0;
+      return route.fulfill({ json: { result: { grant: { id: "g1", expires: Date.now() + 3600000 } } } });
+    });
+    await page.getByTestId("phone-tab-decide").click();
+    const card = page.getByTestId(`boring-decision-card-${waiverItem.id}`);
+    await card.getByRole("button", { name: "Review waiver" }).click();
+    const approve = card.getByRole("button", { name: "Approve", exact: true });
+    await approve.waitFor();
+    assert.ok((await approve.boundingBox()).height >= 44, "approve is a 44px+ touch target");
+    await approve.click();
+    await card.getByRole("button", { name: "Confirm waiver" }).click();
+    await page.getByTestId("phone-action-result").waitFor();
+    assert.deepEqual(runs, [{ cardId: waiverItem.id, verb: "review-waiver", previewHash: H3 }]);
+  } finally { await context.close(); }
+});
+
+test("phone Decide stays reachable with Retry when the proposal feed fails and nothing else is pending at 390x844", { timeout: 120_000 }, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { context, page } = await openPhone("dark", 390, 844, [], async (p) => {
+    const state = { fail: true, finds: 0 };
+    await p.route("**/__vibesquad/proposals/find*", (route) => {
+      const u = new URL(route.request().url());
+      if (u.searchParams.get("pending") !== "1") return route.fulfill({ json: { ok: true } });
+      state.finds++;
+      if (state.fail) return route.fulfill({ status: 500, json: { ok: false, error: "boom" } });
+      return route.fulfill({ json: { ok: true, items: [] } });
+    });
+    return state;
+  });
+  try {
+    const st = page.__proposals;
+    const tab = page.getByTestId("phone-tab-decide");
+    await tab.waitFor({ timeout: 20_000 });
+    await tab.click();
+    const retry = page.getByTestId("boring-proposals-waiting-refresh");
+    await retry.waitFor();
+    assert.equal((await retry.textContent()).trim(), "Retry");
+    await page.getByTestId("boring-proposals-waiting-error").first().waitFor();
+    const before = st.finds;
+    st.fail = false;
+    await retry.click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="boring-proposals-waiting-error"]'));
+    assert.ok(st.finds > before, "Retry refetched the feed");
   } finally { await context.close(); }
 });

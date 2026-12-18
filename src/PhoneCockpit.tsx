@@ -3,7 +3,7 @@ import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } 
 import { useProfiles } from "./profiles";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh } from "./BoringDecisionDesk";
-import { useProposalCounts } from "./proposalCounts";
+import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
 import { normalizeProviderId, providerSwitchOptions, resolveProviderSwitchTarget } from "./DrawerHeader";
@@ -209,6 +209,8 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   useDecisionRefresh();
   const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
   const ownerActions = useOwnerActionItems().length + proposalCount;
+  // A failed proposal feed keeps Decide reachable so its error and Retry are never hidden (R3 M).
+  const feedError = useProposalStatus() === "error";
   const teamIds = useMemo(() => views.map((v) => v.team.id), [views]);
   const teamName = (id: string) => views.find((v) => v.team.id === id)?.team.name ?? id;
   const [vibe] = usePref("app.vibe");
@@ -226,7 +228,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
     sync();
     if (typeof ResizeObserver !== "function") return;
     const ro = new ResizeObserver(sync);
-    ro.observe(bar);
+    ro.observe(bar, { box: "border-box" }); // sync() reads offsetHeight (border box)
     return () => ro.disconnect();
   }, []);
   const [squadMenu, setSquadMenu] = useState(false);
@@ -596,7 +598,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}
         {tab("bugs", SURFACE_LABEL.bugs, bugs.needsYou)}
-        {(ownerActions > 0 || shown === "decide") && tab("decide", SURFACE_LABEL.decide, ownerActions)}
+        {(ownerActions > 0 || feedError || shown === "decide") && tab("decide", SURFACE_LABEL.decide, ownerActions || (feedError ? 1 : 0))}
         {buddyLane && tab("buddy", `@${buddyLane}`)}
       </nav>
     </div>
