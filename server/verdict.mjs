@@ -169,6 +169,15 @@ function scanVerdicts(text) {
   return { entries, malformedFail };
 }
 
+// Some code reviewers supply both the requested C/H/M/L verdict and a plain
+// H/M/L copy for older consumers. Only a zero critical count can be dropped
+// losslessly. Compare the remaining counts and target byte-for-byte (idea-2727).
+function passKey(entry) {
+  const line = entry.line.trim();
+  if (entry.verdict.hash.startsWith("plan:")) return line;
+  return line.replace(/^VERDICT: PASS 0\/(?=\d+\/\d+\/\d+ )/, "PASS ");
+}
+
 function effectiveVerdict(text) {
   const { entries, malformedFail } = scanVerdicts(text);
   const fail = entries.find(x => x.verdict.verdict === "FAIL");
@@ -179,8 +188,14 @@ function effectiveVerdict(text) {
   if (entries.length === 1) return entries[0];
   const [first, ...rest] = entries.filter(typedReview);
   if (!first) return null;
-  const line = first.line.trim();
-  return rest.every(entry => entry.line.trim() === line) ? first : null;
+  const key = passKey(first);
+  let selected = first;
+  for (const entry of rest) {
+    if (passKey(entry) !== key) return null;
+    // Prefer the last equivalent format, keeping the original for identical repeats.
+    if (entry.line.trim() !== selected.line.trim()) selected = entry;
+  }
+  return selected;
 }
 
 /** A typed review from the reviewer's own final. Legacy letters and path-only docs

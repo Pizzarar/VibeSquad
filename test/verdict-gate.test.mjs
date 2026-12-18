@@ -709,6 +709,52 @@ test("idea-2718: skip malformed PASS lines without losing FAIL precedence or tar
   assert.equal(gate("PASS 0/0/4 aaaaaaa (draft)\n" + pass).line, pass);
 });
 
+test("idea-2804: the final verdict can follow prose, a quoted round or an equivalent compatibility line", () => {
+  const tip = "457277ac";
+  const explicit = "VERDICT: PASS 0/0/0/1 457277ac";
+  const plain = "PASS 0/0/1 457277ac";
+  for (const [lastMessage, line] of [
+    [`Findings first.\n\n${explicit}`, explicit],
+    [`Earlier review:\n> VERDICT: FAIL 0/1/0/0 cb9332d4\n\n${explicit}\nChecks passed.`, explicit],
+    [`Notes\n\n${explicit}\n${plain}`, plain],
+    [`${plain}\r\nNotes\r\n${explicit}`, explicit],
+  ]) {
+    const gate = evaluateVerdictGate({ agent: reviewer, lastMessage, tip });
+    assert.equal(gate.code, GATE_EXIT.pass);
+    assert.equal(gate.line, line);
+    assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).verdictLine, line);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }).line, line);
+    assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage, tip }).line, line);
+    assert.equal(itemVerdict({ kind: "agent", final: lastMessage }), plain);
+  }
+  const agent = { labels: { profile: "Implement" } };
+  const lastMessage = `${explicit}\n${plain}`;
+  assert.equal(evaluateVerdictGate({ agent, lastMessage, tip }).code, GATE_EXIT.notReviewer);
+  assert.equal(attestedVerdict({ worker: agent, workerText: lastMessage }), null);
+});
+
+test("idea-2804: a tail PASS cannot override FAIL, conflicting counts or a different target", () => {
+  const tip = "457277ac";
+  const pass = "PASS 0/0/1 457277ac";
+  const fail = "VERDICT: FAIL 0/1/0/0 457277ac";
+  for (const lastMessage of [`${pass}\n${fail}`, `${fail}\n${pass}`]) {
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.fail);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }).line, fail);
+  }
+  for (const lastMessage of [
+    "All checks PASS on 457277ac", "Notes\nVERDICT: PASS 457277ac",
+    "Notes\nVERDICT: PASS 0/0/1", "Notes\nVERDICT: PASS 0/1 457277ac",
+    `VERDICT: PASS 0/0/0/2 457277ac\n${pass}`,
+    `VERDICT: PASS 0/0/0/1 cb9332d4\n${pass}`,
+    `VERDICT: PASS 0/0/0/1 cb9332d4..457277ac\n${pass}`,
+    "VERDICT: PASS 1/0/0/1 457277ac\nPASS 1/0/1 457277ac",
+  ]) {
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.noVerdict, lastMessage);
+    assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).noVerdict, true, lastMessage);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }), null, lastMessage);
+  }
+});
+
 test("idea-2727: repeated PASS lines agree across the gate, digest, watch and recorded review", () => {
   const tip = "b".repeat(40);
   for (const line of ["PASS 0/0/2 bbbbbbb", "PASS 0/0/0/2 aaaaaaa..bbbbbbb"]) {
