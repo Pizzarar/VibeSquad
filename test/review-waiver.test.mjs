@@ -1,6 +1,9 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { workerToolRefusal } from "../runner/source-guard.mjs";
 import { commandReviewWaiver, parseArgs } from "../cli/vs.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
 import { crossLineVerdict, eligibleReviewersForWriter } from "../server/review-writer.mjs";
@@ -185,4 +188,113 @@ test("idea-2739: waived capacity never substitutes for an unknown lineage or a m
   assert.equal(check("claude").waived, true);
   assert.equal(check("codex").waived, undefined);
   assert.equal(check("codex").eligible[0].family, "claude");
+});
+
+function durable() {
+  const home = mkdtempSync(join(process.env.VIBESQUAD_HOME, "waiver-"));
+  const file = join(home, "review-waivers", "grants.json");
+  const log = [], warnings = [];
+  let time = 1000;
+  const open = () => createReviewWaivers({
+    file, now: () => time, laneExists: () => true,
+    appendLog: (team, row) => log.push({ team, ...row }),
+    log: text => warnings.push(text),
+  });
+  return { home, file, open, log, warnings, advance: ms => { time += ms; } };
+}
+
+test("durable owner grant survives disposal, keeps promise scope, and is spent once across restarts", async () => {
+  const { open, home, file, log } = durable();
+  assert.match(workerToolRefusal({ name: "write", args: { path: file } }, home, { VIBESQUAD_HOME: home }), /cannot write/);
+  const first = open();
+  const promiseRef = "proposal:apply";
+  const grant = await first.grant(owner, { ...scope, promiseRef, branches: [input.branch, "other"], reason: input.reason });
+  const lookup = { ...input, promiseRef };
+  first.dispose();
+  assert.equal(first.active(lookup), null);
+  await assert.rejects(first.reserve(grant, { ...use, promiseRef }), /unknown/);
+  const second = open();
+  assert.equal(second.active(input), null);
+  assert.equal(second.active({ ...lookup, branch: "third" }), null);
+  assert.equal(second.active({ ...lookup, branch: "other" }).id, grant.id);
+  const reloaded = second.active(lookup);
+  assert.deepEqual(reloaded, grant);
+  await assert.rejects(second.reserve(grant, { ...use, promiseRef }), /unknown/);
+  const settle = await second.reserve(reloaded, { ...use, promiseRef });
+  await settle("rn-review");
+  await settle();
+  assert.equal(open().hasPending(), false);
+  assert.equal(waiverAudited(log, { ...scope, id: grant.id, labels: scope, review: use,
+    family: use.family, branch: use.branch, reviewerId: "rn-review" }), true);
+});
+
+test("crash with unknown runner outcome holds the reservation and warns, only original dispatch can release", async () => {
+  const { open, warnings } = durable();
+  const first = open(), observer = open();
+  const grant = await first.grant(owner, input);
+  const stale = observer.active(input);
+  const settle = await first.reserve(grant, use);
+  first.dispose();
+  const replacement = open();
+  assert.match(warnings.join("\n"), new RegExp(grant.id + " still reserved"));
+  assert.equal(replacement.active(input), null);
+  await assert.rejects(replacement.grant(owner, input), /pending/);
+  await settle();
+  await assert.rejects(observer.reserve(stale, use), /unknown/);
+  const restored = replacement.active(input);
+  assert.equal(restored.expires, grant.expires);
+  assert.equal(restored.id, grant.id);
+  const retry = await replacement.reserve(restored, use);
+  await retry("rn-success");
+  assert.equal(open().active(input), null);
+});
+
+test("concurrent hosts racing a single grant yield one durable winner", async () => {
+  const { open, log } = durable();
+  const a = open(), b = open();
+  const grant = await a.grant(owner, input);
+  const other = b.active(input);
+  const spend = async (book, waiver, id) => (await book.reserve(waiver, use))(id);
+  const results = await Promise.allSettled([spend(a, grant, "rn-a"), spend(b, other, "rn-b")]);
+  assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
+  assert.match(results.find(r => r.status === "rejected").reason.message, /used/);
+  assert.deepEqual(log.slice(1).map(r => r.text.split(" ")[1]), ["reserved", "used"]);
+  assert.equal(open().hasPending(), false);
+});
+
+test("reload prunes expired pending and reserved waivers without resetting fresh deadlines", async () => {
+  const { open, file, advance } = durable();
+  const first = open();
+  await first.grant(owner, input);
+  const other = { ...input, branch: "other" };
+  await first.reserve(await first.grant(owner, other), { ...use, branch: "other" });
+  advance(1);
+  const fresh = await first.grant(owner, { ...input, branch: "new" });
+  advance(7 * 86400_000 - 1);
+  const second = open();
+  assert.equal(second.active(input), null);
+  assert.deepEqual(JSON.parse(readFileSync(file)).grants, [fresh]);
+  advance(1);
+  assert.equal(second.hasPending(), false);
+});
+
+test("partial or corrupt waiver records fail closed for new and live hosts without overwriting evidence", async () => {
+  const { open, warnings, file } = durable();
+  const live = open();
+  const grant = await live.grant(owner, input);
+  const doc = JSON.parse(readFileSync(file));
+  for (const broken of ["{", "{}", { ...doc, grants: [grant, {}] }, { ...doc, grants: [grant, grant] },
+    ...[{ reason: "" }, { expires: grant.expires + 1 }, { reserved: undefined }, { branches: ["*"] }]
+      .map(change => ({ ...doc, grants: [{ ...grant, ...change }] }))]) {
+    const raw = typeof broken === "string" ? broken : JSON.stringify(broken);
+    writeFileSync(file, raw);
+    warnings.length = 0;
+    const next = open();
+    assert.match(warnings[0], /store unreadable, denying grants: .+/);
+    assert.equal(next.hasPending(), false);
+    assert.equal(live.active(input), null);
+    await assert.rejects(live.reserve(grant, use), /unavailable/);
+    await assert.rejects(next.grant(owner, input), /unavailable/);
+    assert.equal(readFileSync(file, "utf8"), raw);
+  }
 });

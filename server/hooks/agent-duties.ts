@@ -2226,6 +2226,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
     // Read per use (mtime-cached): a snapshot here missed lanes registered after load.
     const currentTeams = () => loadTeams();
     const reviewWaivers = createReviewWaivers({
+      file: path.join(baseDir(), "review-waivers", "grants.json"),
+      log,
       appendLog,
       laneExists: (team: string, lane: string) => currentTeams().find(t => t.id === team)
         ?.lanes?.some(l => l.id === lane && !isRemovedLane(l)),
@@ -2786,7 +2788,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     // ---- Hook 1: before agent.create ---------------------------------------
 
-    type Dispatch = { lease?: any; settleWaiver?: (id?: string) => void };
+    type Dispatch = { lease?: any; settleWaiver?: (id?: string) => void | Promise<void> };
     stops.push(
       server.before("agent.create", async (ctx: { request: any; onDispatch?: (settle: (id?: string) => Promise<void>, token?: string) => void }) => {
         const t0 = Date.now();
@@ -2797,14 +2799,19 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           const { lease, settleWaiver } = dispatch;
           if (settleWaiver && !ctx.onDispatch) throw new Error("Review waiver requires runner dispatch confirmation");
           if (lease || settleWaiver) ctx.onDispatch?.(async id => {
-            try { settleWaiver?.(id); }
+            try { await settleWaiver?.(id); }
+            catch (err) {
+              log(`review-waiver settlement failed for ${id || "aborted dispatch"}: ${err}`);
+              throw Object.assign(new Error("Review waiver settlement failed"), { code: "WAIVER_SETTLEMENT_FAILED" });
+            }
             finally {
-              if (lease) await (id ? slots.bind(lease.token, id) : slots.releasePending(lease.token));
+              if (lease) await (id ? slots.bind(lease.token, id) : slots.releasePending(lease.token))
+                .catch(e => log(`dispatch slot settlement failed: ${e}`));
             }
           }, lease?.token);
           return out;
         } catch (err) {
-          try { dispatch.settleWaiver?.(); } catch (e) { log(`waiver release audit failed: ${e}`); }
+          try { await dispatch.settleWaiver?.(); } catch (e) { log(`waiver release audit failed: ${e}`); }
           if (dispatch.lease) await slots.releasePending(dispatch.lease.token).catch(e => log(`dispatch rollback failed: ${e}`));
           const failure = err as any;
           if (failure?.code === "NO_ELIGIBLE_POOL") {
@@ -4279,7 +4286,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           if (waived) {
             if (!waiver || waiver.team !== spawnTeamId || waiver.lane !== (crunchLane || spawnLoc?.lane))
               throw new Error("Review waiver scope changed");
-            dispatch.settleWaiver = reviewWaivers.reserve(waiver, { branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise });
+            dispatch.settleWaiver = await reviewWaivers.reserve(waiver, { branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam, promiseRef: studioPromise });
           }
           const duty = waived ? "Owner waived reviewer independence for this Tier A" : "Tier A requires independent";
           next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
@@ -6529,7 +6536,7 @@ ${detail}` : text, refs: [d.setId] };
     }
 
     const dispose = () => {
-      reviewWaivers.revokeAll();
+      reviewWaivers.dispose();
       lifetime.abort();
       if (interval) clearInterval(interval);
       for (const t of timers) clearTimeout(t);

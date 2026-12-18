@@ -167,7 +167,8 @@ export function workerRecords(env = process.env) {
       if (env[root.env]) files.push(path.join(env[root.env], name));
     }
   }
-  return { files: files.filter(Boolean), dirs: [env.VS_RUNNER_AGENT_DIR, path.join(vs, 'runner', 'agents'), path.join(vs, 'logs')].filter(Boolean) };
+  return { files: files.filter(Boolean), dirs: [env.VS_RUNNER_AGENT_DIR, path.join(vs, 'runner', 'agents'), path.join(vs, 'logs'),
+    path.join(vs, 'review-waivers')].filter(Boolean) };
 }
 
 function recordChecker(env) {
