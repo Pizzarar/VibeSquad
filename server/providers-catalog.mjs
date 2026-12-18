@@ -17,7 +17,7 @@ import { basename, dirname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { Worker } from "node:worker_threads";
 import { ACP_PROVIDERS, CODEX_ACP_PACKAGE, PROVIDER_ALIASES, codexAcpLaunch } from "../runner/adapters/acp.mjs";
-import { PROVIDERS as REGISTRY_PROVIDERS, GROK_SUB_POOL, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun, usageWorkflowDirectProvider, usageWorkflowFamily } from "./provider-registry.mjs";
+import { PROVIDERS as REGISTRY_PROVIDERS, GROK_SUB_POOL, PROVIDER_IDS, ROLE_PROVIDER_CHAINS, TIER_PROVIDER_CHAINS, ROUTE_POOLS, MODEL_FAMILIES, customProviders, modelIdByKey, poolOfRun, usageWorkflowDirectProvider, usageWorkflowFamily, registryRow } from "./provider-registry.mjs";
 import { OPENCODE_GO_POOL } from "./model-ids.mjs";
 import { cachedModelLists, modelProbeCache } from "./model-advertisements.mjs";
 import { capKin, disabledFamilies, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
@@ -31,7 +31,7 @@ import { turnCapsFromEnv } from "../runner/runner.mjs";
 import { CODEX_LIMITS_PROVIDER } from "../runner/limits.mjs";
 import { DEFAULT_PACK_PROFILES, getProfilesPath, normalizeProfile } from "./profiles.mjs";
 import { resolveTeamsFilePath } from "./teams-file.mjs";
-import { normalizeStakes } from "./stakes-ladder.mjs";
+import { normalizeStakes, STAKES_VALUES } from "./stakes-ladder.mjs";
 import { resolveProjectPath } from "./brief-path.mjs";
 import { readEarnedTrust } from "./earned-trust.mjs";
 import { addInboxCardsAsync, readInboxCards, significantTokenOverlap, triageInboxCardsAsync } from "./inbox.mjs";
@@ -774,6 +774,16 @@ export function parseRouteFamily(route) {
   return m ? m[1] : null;
 }
 
+/** idea-2759: the stakes a label actually logs, or undefined. Explicit stakes wins; else vs.route `stakes=<s>` or a bare valid value.
+ * An invalid/absent stakes= is NOT a logged "normal" (the summary still defaults stakes to "normal" but stakesLogged stays false). */
+export function parseLoggedStakes(explicit, rawRoute) {
+  const valid = (v) => (typeof v === "string" && STAKES_VALUES.includes(v.trim()) ? v.trim() : undefined);
+  if (typeof explicit === "string" && explicit) return valid(explicit);
+  if (typeof rawRoute !== "string" || !rawRoute) return undefined;
+  const m = /\bstakes=([A-Za-z0-9_-]+)(?=\s|$|[,;|])/.exec(rawRoute);
+  return m ? valid(m[1]) : valid(rawRoute);
+}
+
 /** Role (brainstorm|lead|worker), handoff marker, title and profile ride on created.meta / meta.patch. */
 function foldIdentity(st, m) {
   if (!m) return;
@@ -793,10 +803,8 @@ function foldIdentity(st, m) {
   // usa-29: stakes (route label) + digest marker (identity.mjs isDigestAgent labels) ride the same meta.
   // vs.route is "stakes=<s> model=<m> effort=<e> reason=<r>" (agent-duties.ts); an explicit stakes/labels.stakes always wins.
   const rawRoute = typeof m.labels?.["vs.route"] === "string" ? m.labels["vs.route"] : undefined;
-  const route = rawRoute !== undefined ? (/\bstakes=([A-Za-z0-9_-]+)/.exec(rawRoute)?.[1] ?? rawRoute) : undefined;
-  const explicit = m.stakes ?? m.labels?.stakes;
-  if (typeof explicit === "string" && explicit) st.stakes = normalizeStakes(explicit);
-  else if (typeof route === "string" && route && st.stakes === undefined) st.stakes = normalizeStakes(route);
+  const parsedStakes = parseLoggedStakes(m.stakes ?? m.labels?.stakes, rawRoute);
+  if (parsedStakes && (st.stakes === undefined || (typeof (m.stakes ?? m.labels?.stakes) === "string" && (m.stakes ?? m.labels?.stakes)))) st.stakes = parsedStakes;
   // usa-65: quota family on vs.route (`family=<f>`); empty/absent leaves st.family unset, odd values kept verbatim.
   const routeFamily = parseRouteFamily(rawRoute);
   if (routeFamily) st.family = routeFamily;
@@ -1777,6 +1785,7 @@ function agentV2(st, agentId, archived = false) {
     title: st.title ?? "",
     roleOnly: !!st.roleOnly,
     stakes: normalizeStakes(st.stakes),
+    stakesLogged: st.stakes !== undefined, // idea-2759: false = no stakes label ever logged (normalizeStakes defaults to "normal")
     family: st.family ?? null,
     arm: st.arm ?? null,
     armReason: st.armReason ?? null,
@@ -2038,7 +2047,12 @@ function attributeImplementer(unit, agents, index = indexWorkers(agents)) {
 /** usa-55: `{ implementer, miss }` from ONE decision path, so the miss reason can never drift from the attribution. */
 function resolveImplementer(unit, agents, index) {
   const mergedAtMs = tsMs(unit.mergedAt);
-  const hit = (implementer) => ({ implementer, miss: null });
+  // M1 (idea-2759): several same-profile runs that did work were collapsed to the earliest; flag it so matchedCohorts excludes the unit.
+  const hit = (implementer, cands) => {
+    const impls = cands ? cands.filter(isImplementerWorker) : [];
+    const worked = impls.filter((a) => a.turns > 0);
+    return { implementer, miss: null, ...((worked.length ? worked : impls).length > 1 ? { multiRun: true } : {}) };
+  };
   const miss = (reason) => ({ implementer: null, miss: reason });
   if (!agents.some((a) => a.role === "worker" && sameSquad(unit, a))) return miss("other-repo-unmapped");
   let evidenceMiss = null;
@@ -2050,7 +2064,7 @@ function resolveImplementer(unit, agents, index) {
       const impls = cwdMatches.filter(isImplementerWorker);
       if (impls.length > 0) { // usa-44: zero-turn runs never spent anything
         const one = pickImplementer(impls);
-        return one ? hit(one) : multiProfileHit(impls); // usa-68: several profiles -> earliest + shares
+        return one ? hit(one, impls) : multiProfileHit(impls); // usa-68: several profiles -> earliest + shares
       }
     }
     // usa-44: no implementer ran in the unit's worktree. Main-checkout implementers carry the unit in their own evidence
@@ -2066,7 +2080,7 @@ function resolveImplementer(unit, agents, index) {
         return !first || first.sha === unit.sha;
       });
       const picked = pickImplementer(mine);
-      if (picked) return hit(picked);
+      if (picked) return hit(picked, mine);
       const multi = mine.length > 0 ? multiProfileHit(mine) : null; // usa-68: several profiles named this unit -> shares, not a miss
       if (multi) return multi;
       return miss(mine.length > 0 ? "ambiguous-implementers" : "evidence-claimed-by-other-merge"); // never fall back to the lane guess (R1 M2)
@@ -3008,6 +3022,108 @@ function buildByWorkflow(merged, agentById) {
       })).sort((a, b) => b.units - a.units || b.costUsd - a.costUsd || a.family.localeCompare(b.family)),
     };
   }).sort((a, b) => b.units - a.units || a.workflowMode.localeCompare(b.workflowMode));
+}
+
+/**
+ * idea-2759 r3: ONE normalizer for the cohort join and export. A model id registered for this provider (agy claude-sonnet-5-5-medium) is kept exactly;
+ * otherwise the effort suffix (-high / [medium]) strips. Pool-prefixed where the provider's pool qualifies ids (grok-sub/grok-4.5).
+ * mergedUnitV2 stamps `implementerModelId` through this, so the merge row and the run agree on the same string.
+ */
+function exportModelId(provider, m) {
+  if (!m) return "";
+  const raw = String(m).replace(/\[[^\]]*\]$/, "");
+  const reg = registryRow(raw);
+  const base = reg && String(reg.id).toLowerCase() === raw.toLowerCase() && (!reg.provider || reg.provider === provider) ? raw : baseModel(raw);
+  const prefix = ROUTE_POOLS[poolOfRun(provider, base)]?.modelPrefix ?? "";
+  return prefix && !base.toLowerCase().startsWith(prefix) ? `${prefix}${base}` : base;
+}
+
+/** idea-2759 (B0): measured cohorts for @mod role scores. Pure; one row per merged unit, joined one-to-one to its single implementer
+ * run. Cell key `<role>|<stakes>|<tier>` from the run's logged vs.route role=/stakes=/tier=. n = units with a recorded first PASS/FAIL
+ * verdict, a positive merge cost and a positive run cost, so n == firstVerdictKnown and pass <= n. Everything else lands in
+ * excluded.byReason. Deterministic: sorted, fixed rounding, asOf = newest merge in the window (never wall clock). Units are read from
+ * rows (never archived day totals). `historyAvailable:false` -> cells [] (not zero cells).
+ * Pricing: the merge row's cost IS the implementer run's own summary cost (both come from the same turn_done sums), so there is no
+ * independent per-run source to cross-check here; we only require both to be finite and > 0 and make no agreement claim.
+ * Ambiguity is excluded, never resolved by order: conflicting copies of one SHA, or one run matched by several merges, drop every
+ * involved merge (as the frozen 12-16 replay did), so output never depends on input order.
+ * Reason mapping (keys are fixed): shared = identity-only credit, or one run matched by >1 merge; multi-implementer = several
+ * implementer shares, or conflicting copies of one SHA; missing-route-role = no run with a logged route role, OR the single run
+ * fails the worktree/provider/model join (no verified run for this unit). Model identity is the registry id (pool-prefixed, e.g.
+ * grok-sub/grok-4.5) and cells key on provider too, so two providers' same-named model never merge. */
+export const MEASURED_COHORT_REASONS = ["missing-route-role", "shared", "multi-implementer", "unpriced", "no-verdict", "unknown-stakes"];
+export function matchedCohorts({ merged = [], agentById = new Map(), since = null, until = null, historyAvailable = true } = {}) {
+  const r6 = (n) => Math.round(n * 1e6) / 1e6;
+  const iso = (ms) => (Number.isFinite(ms) ? new Date(ms).toISOString() : null);
+  const dayMs = (d) => (typeof d === "string" && /^\d{4}-\d{2}-\d{2}$/.test(d) ? Date.parse(`${d}T00:00:00Z`) : null);
+  const untilStart = dayMs(until);
+  const win = { since: iso(dayMs(since)), untilExclusive: untilStart === null ? null : iso(untilStart + 86400_000) };
+  const byReason = Object.fromEntries(MEASURED_COHORT_REASONS.map((k) => [k, 0]));
+  const out = { version: 1, asOf: null, window: win, historyAvailable: !!historyAvailable, cells: [], excluded: { byReason, total: 0 } };
+  if (!historyAvailable) return out;
+  const lo = dayMs(since), hi = untilStart === null ? null : untilStart + 86400_000;
+  const stable = (u) => JSON.stringify(Object.keys(u).sort().map((k) => [k, u[k]]));
+  const copies = new Map(); // sha -> Map(stable json -> row): identical replays collapse, differing copies are ambiguous
+  for (const u of merged) {
+    if (!u || !u.sha) continue;
+    getOrSet(copies, u.sha, () => new Map()).set(stable(u), u);
+  }
+  const uniq = []; // [{ u, ambiguous }]
+  for (const variants of copies.values()) {
+    const rows = [...variants.values()];
+    if (rows.length === 1) uniq.push({ u: rows[0], ambiguous: false });
+    else uniq.push({ u: rows.slice().sort((x, y) => (Number(y.mergedAtMs) || 0) - (Number(x.mergedAtMs) || 0))[0], ambiguous: true, any: rows });
+  }
+  const placed = (ms) => Number.isFinite(ms) && !(lo !== null && ms < lo) && !(hi !== null && ms >= hi); // undated merges can never be placed in a window
+  const inWindow = uniq.filter((e) => (e.ambiguous ? e.any.some((r) => placed(r.mergedAtMs)) : placed(e.u.mergedAtMs)));
+  inWindow.sort((a, b) => (a.u.mergedAtMs - b.u.mergedAtMs) || String(a.u.sha).localeCompare(String(b.u.sha)));
+  const newest = inWindow.reduce((m, e) => Math.max(m, ...(e.ambiguous ? e.any : [e.u]).map((r) => (placed(r.mergedAtMs) ? r.mergedAtMs : -Infinity))), -Infinity);
+  if (Number.isFinite(newest)) out.asOf = iso(newest);
+  // A run matched by several (distinct-sha, non-shared) merges is ambiguous: none of them may claim it. Counted over every merge, not just the window.
+  const runMerges = new Map(); // run -> distinct merge shas; counted over every copy of every merge, before any dropping
+  for (const e of uniq) {
+    for (const u of e.ambiguous ? e.any : [e.u]) {
+      if (u.implementerShared || (Array.isArray(u.implementerShares) && u.implementerShares.length > 1) || !u.implementerAgentId) continue;
+      getOrSet(runMerges, u.implementerAgentId, () => new Set()).add(u.sha);
+    }
+  }
+  const modelId = exportModelId;
+  const cells = new Map();
+  const skip = (reason) => { byReason[reason] += 1; out.excluded.total += 1; };
+  for (const e of inWindow) {
+    const u = e.u;
+    if (e.ambiguous) { skip("multi-implementer"); continue; }
+    if (u.implementerShared) { skip("shared"); continue; }
+    if (Array.isArray(u.implementerShares) && u.implementerShares.length > 1) { skip("multi-implementer"); continue; }
+    if (u.implementerMultiRun) { skip("multi-implementer"); continue; } // several same-profile runs worked; the unit is costed with one
+    const a = u.implementerAgentId ? agentById.get(u.implementerAgentId) : null;
+    if (!a || !a.routeRole) { skip("missing-route-role"); continue; }
+    if ((runMerges.get(a.agentId)?.size ?? 0) > 1) { skip("shared"); continue; }
+    const model = modelId(a.provider, a.model);
+    const unitName = typeof u.unit === "string" ? u.unit.toLowerCase() : "";
+    const joined = a.provider && u.implementerProvider === a.provider && model && modelId(u.implementerProvider, u.implementerModelId ?? u.implementerModel) === model && unitName && unitNameOfCwd(a.cwd) === unitName;
+    if (!joined) { skip("missing-route-role"); continue; } // join mismatch: no verified run for this unit
+    if (!a.stakesLogged || !a.routeTier) { skip("unknown-stakes"); continue; }
+    if (!(Number.isFinite(u.costUsd) && r6(u.costUsd) > 0 && Number.isFinite(a.costUsd) && a.costUsd > 0)) { skip("unpriced"); continue; }
+    if (u.firstReviewVerdict !== "PASS" && u.firstReviewVerdict !== "FAIL") { skip("no-verdict"); continue; }
+    const cell = `${a.routeRole}|${a.stakes}|${a.routeTier}`;
+    const key = `${cell}\u0000${a.provider}\u0000${model}`;
+    const c = getOrSet(cells, key, () => ({ cell, role: a.routeRole, stakes: a.stakes, tier: a.routeTier, model, provider: a.provider, n: 0, pass: 0, firstVerdictKnown: 0, usd: 0, rounds: 0, fixAfterMerge: 0, newest: 0, unitIds: [] }));
+    c.n += 1; c.firstVerdictKnown += 1;
+    if (u.firstReviewVerdict === "PASS") c.pass += 1;
+    c.usd += u.costUsd;
+    c.rounds += u.reviewRounds ?? 0;
+    if (u.fixAfterMerge) c.fixAfterMerge += 1;
+    c.newest = Math.max(c.newest, u.mergedAtMs);
+    c.unitIds.push(u.unit);
+  }
+  const cmp = (x, y) => (x < y ? -1 : x > y ? 1 : 0);
+  out.cells = [...cells.values()].map((c) => ({
+    cell: c.cell, role: c.role, stakes: c.stakes, tier: c.tier, model: c.model, provider: c.provider,
+    n: c.n, pass: c.pass, firstVerdictKnown: c.firstVerdictKnown, usd: r6(c.usd), roundsAvg: r6(c.rounds / c.n),
+    fixAfterMerge: c.fixAfterMerge, newestMergeAt: iso(c.newest), unitIds: c.unitIds.sort(),
+  })).sort((x, y) => cmp(x.cell, y.cell) || cmp(x.model, y.model) || cmp(x.provider, y.provider));
+  return out;
 }
 
 function hasCompleteLoc(unit) {
@@ -4910,7 +5026,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   }
   function mergedUnitV2(u) {
     const mergedAtMs = tsMs(u.mergedAt);
-    const { implementer: found, miss: attributionMiss, shared, shareCands } = resolveImplementer(u, agents, workerIndex);
+    const { implementer: found, miss: attributionMiss, shared, shareCands, multiRun } = resolveImplementer(u, agents, workerIndex);
     const implementer = found;
     const reviewer = attributeReviewerAgent(u, implementer, workerIndex);
     const reviewerFamily = attributeReviewerFamily(u, implementer, reviewer);
@@ -4962,6 +5078,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       implementerProfile: implementer ? implementer.profile : null,
       implementerProvider: implementer ? implementer.provider : null,
       implementerModel: implementer?.model ? baseModel(implementer.model) : null,
+      implementerModelId: implementer?.model ? exportModelId(implementer.provider, implementer.model) : null, // idea-2759 r3: registry-exact id for the cohort join; implementerModel unchanged for other consumers
       implementerFamily: implementer ? (implementer.family ?? null) : null,
       implementerArm: implementer ? (implementer.arm ?? null) : null,
       implementerArmReason: implementer ? (implementer.armReason ?? null) : null,
@@ -4970,6 +5087,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
       attributionMiss: implementer ? null : attributionMiss,
       ...(implementerShares ? { implementerShares } : {}),
       reviewerAgentId: reviewer ? reviewer.agentId : null,
+      ...(multiRun && !shared ? { implementerMultiRun: true } : {}),
       implementerShared: !!shared, // usa-58: the run's primary unit owns its cost; this merge is credited identity only
       costUsd: implementer && !shared ? sumOf("costUsd") : null,
       inputTokens: implementer && !shared ? sumOf("inputTokens") : 0,
@@ -5210,6 +5328,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const byDayFinal = by("day");
   if (foldedDayRows.length) for (const d of foldedDayRows) byDayFinal.push({ day: d.day, ...addStats(zeroStats(), d) });
   const byWorkflow = buildByWorkflow(merged, agentById);
+  const measuredCohorts = matchedCohorts({ merged, agentById, since, until, historyAvailable: merged.length > 0 && agentById.size > 0 });
   // Raw and ledger units are already Squad-filtered. Share the inclusive UTC window
   // between provider families and Savings, leaving the historical merge list intact.
   const dated = !!(since || until);
@@ -5337,6 +5456,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     bootSize,
     recentErrors,
     byWorkflow,
+    measuredCohorts,
     savings,
     cohorts,
     burstCohorts,
