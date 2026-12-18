@@ -232,6 +232,7 @@ test('hook (findViolation) refuses the R17 shared-branch writes too: one classif
 });
 
 const commit = ['commit', '--allow-empty', '-m', 'idea-2793'];
+const hooks = ['-c', 'core.hooksPath=' + path.resolve(import.meta.dirname, '../.githooks')];
 function commitRefused(result) {
   assert.equal(result.status, 77, result.stderr);
   assert.match(result.stderr, /commit in a worktree: vs worktree create <unit>/);
@@ -252,8 +253,24 @@ test('R17: all non-worker agents commit in linked worktrees, the owner can commi
   assert.equal(head(MAIN), before);
   const owner = { ...base, PATH: baseNoShim };
   for (const k of Object.keys(owner)) if (/^(VS_|PASEO_)/.test(k)) delete owner[k];
-  passed(spawnSync('git', commit, { cwd: MAIN, env: owner, encoding: 'utf8' }));
+  passed(spawnSync('git', [...hooks, ...commit], { cwd: MAIN, env: owner, encoding: 'utf8' }));
   assert.notEqual(head(MAIN), before);
+});
+
+test('R17: installed pre-commit covers agents running Git without either shim', { skip: !posix }, () => {
+  const bin = path.join(root, 'hook-bin');
+  mkdirSync(bin);
+  symlinkSync(accountNode, path.join(bin, 'node'));
+  const env = { ...base, PATH: bin + ':' + baseNoShim, VS_AGENT_ID: 'rn-direct' };
+  delete env.VS_ROLE;
+  const before = head(MAIN);
+  const direct = (cwd, args) => spawnSync('git', [...hooks, ...args, ...commit], { cwd, env, encoding: 'utf8' });
+  for (const r of [direct(MAIN, []), direct(WT, ['--git-dir', path.join(MAIN, '.git'), '--work-tree', WT])]) {
+    assert.notEqual(r.status, 0);
+    assert.match(r.stderr, /commit in a worktree: vs worktree create <unit>/);
+  }
+  assert.equal(head(MAIN), before);
+  passed(direct(WT, []));
 });
 
 test('R17: lead commits follow the effective git dir, independent of the work tree', { skip: !posix }, () => {

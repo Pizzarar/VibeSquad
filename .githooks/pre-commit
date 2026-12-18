@@ -1,7 +1,12 @@
 #!/bin/sh
 # VibeSquad verdict gate (idea-883): a conflicted merge's final `git commit` skips pre-merge-commit, so it is checked here.
-# Ordinary commits (no MERGE_HEAD) exit at once without starting node.
-mh=$(git rev-parse --git-path MERGE_HEAD 2>/dev/null) || exit 0
-[ -f "$mh" ] || exit 0
+gd=$(git rev-parse --absolute-git-dir) || exit 1
+if [ ! -f "$gd/MERGE_HEAD" ]; then
+  # R17 backstop for agents calling Git directly, outside the PATH shims.
+  # Owners still skip Node. Use Git's actual target even with --work-tree.
+  [ -n "${VS_AGENT_ID:-}${PASEO_AGENT_ID:-}${VS_AGENT_TOKEN:-}${VS_ROLE:-}" ] || exit 0
+  here=$(cd "$(dirname "$0")" && pwd) || exit 1
+  GIT_DIR="$gd" NODE_OPTIONS= exec node "$here/../runner/git-guard-check.mjs" commit
+fi
 here=$(cd "$(dirname "$0")" && pwd) || exit 1
 exec node "$here/../server/push-guard.mjs" pre-merge-commit
