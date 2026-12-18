@@ -4,9 +4,10 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { StudioLaneStages } from "./laneStage";
 import {
-  applyPlain, holdTargets, parseSchedulerStatus, PLAIN_EVENT, promiseTrack, readShell, SCHEDULER_STATUS_PATH,
-  SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type ShellMode,
+  applyPlain, holdTargets, oneChatLaneIds, parseSchedulerStatus, PLAIN_EVENT, promiseTrack, readShell, revertLabel,
+  revertProjectToClassic, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type ShellMode,
 } from "./shellV2Logic";
+import { refreshTeams, snapshotTeams, TEAMS, useTeams } from "./teams";
 import "./boringShellV2.css";
 
 const subscribeShell = (notify: () => void) => {
@@ -187,6 +188,33 @@ function HoldControls({ targets, resolve, onDone }: {
   );
 }
 
+/** One Chat W2-6: one tap puts every lane of the project back to classic (server W2-1 revert-all), with a live lane count. */
+function RevertToClassic({ project }: { project: { id: string; name: string } }) {
+  useTeams();
+  const team = TEAMS.find(t => t.id === project.id);
+  const count = oneChatLaneIds(team).length;
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState<{ text: string; error: boolean } | null>(null);
+  const tap = async () => {
+    setBusy(true);
+    setNote(null);
+    const result = await revertProjectToClassic(project.id, snapshotTeams().revision);
+    if (result.ok) setNote({ text: result.reverted.length ? `${result.reverted.length} lane${result.reverted.length === 1 ? "" : "s"} back to classic` : "Already classic", error: false });
+    else setNote({ text: `Revert failed: ${result.error}`, error: true });
+    await refreshTeams();
+    setBusy(false);
+  };
+  return (
+    <div className="shell-v2-revert" data-testid="shell-v2-revert">
+      <button type="button" data-testid="shell-v2-revert-classic" data-count={count} disabled={busy || count === 0}
+        title={count === 0 ? `${project.name} has no One Chat lanes` : `Every lane of ${project.name} goes back to the classic chat`} onClick={() => void tap()}>
+        {busy ? "Reverting…" : revertLabel(count)}
+      </button>
+      {note && <span className={note.error ? "shell-v2-hold-error" : "shell-v2-revert-note"} role={note.error ? "alert" : "status"} data-testid="shell-v2-revert-note">{note.text}</span>}
+    </div>
+  );
+}
+
 export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, onOpenLane, onClassic }: {
   project: { id: string; name: string } | null;
   /** The lane on screen, when it is a real lane (not a Desk slot). */
@@ -274,6 +302,7 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, projectLab
         </div>
         {work && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
         {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} />}
+        {owner && project && <RevertToClassic key={project.id} project={project} />}
         <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>
       </header>
       <div className="shell-v2-track" data-testid="shell-v2-track" data-empty={empty || undefined}>

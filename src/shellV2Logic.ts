@@ -228,3 +228,48 @@ export function holdTargets(status: SchedulerStatus | null, o: {
     },
   };
 }
+
+// One Chat W2-6: "Project back to classic". The count mirrors the server's effective-controller rule (a lane's own
+// `controller` wins, else the Squad default, else classic) and the control calls the W2-1 revert-all endpoint:
+// PATCH /api/teams {op:"revertAllControllers", teamId, revision?} -> 200 {ok, teamId, reverted: string[], cleared: string[], revision}.
+export type ControllerKind = "classic" | "one-chat";
+export type ControllerTeam = { id: string; controller?: string; lanes?: ReadonlyArray<{ id: string; controller?: string } | null | undefined> };
+const isController = (value: unknown): value is ControllerKind => value === "classic" || value === "one-chat";
+
+/** Ids of the Squad's lanes that are effectively One Chat right now (case-colliding duplicate ids count once). */
+export function oneChatLaneIds(team: ControllerTeam | null | undefined): string[] {
+  if (!team || !Array.isArray(team.lanes)) return [];
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const lane of team.lanes) {
+    if (!lane || typeof lane.id !== "string") continue;
+    const key = lane.id.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const effective = isController(lane.controller) ? lane.controller : team.controller === "one-chat" ? "one-chat" : "classic";
+    if (effective === "one-chat") ids.push(lane.id);
+  }
+  return ids;
+}
+
+export const revertLabel = (count: number): string =>
+  `Project back to classic · ${count} One Chat ${count === 1 ? "lane" : "lanes"}`;
+
+export type RevertResult = { ok: true; reverted: string[] } | { ok: false; error: string };
+
+/** One tap: every lane of `teamId` back to classic in one server write. A stale `revision` (40-hex or "none") is a 409. */
+export async function revertProjectToClassic(teamId: string, revision?: string, fetchImpl: typeof fetch = fetch): Promise<RevertResult> {
+  const guard = revision && /^(?:[0-9a-f]{40}|none)$/i.test(revision) ? { revision } : {};
+  try {
+    const res = await fetchImpl("/api/teams", {
+      method: "PATCH", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ op: "revertAllControllers", teamId, ...guard }),
+    });
+    const body = await res.json().catch(() => null) as { error?: unknown; reverted?: unknown } | null;
+    if (res.status === 409) return { ok: false, error: "Project settings changed. Check the latest and try again." };
+    if (!res.ok) return { ok: false, error: typeof body?.error === "string" ? body.error : `HTTP ${res.status}` };
+    return { ok: true, reverted: Array.isArray(body?.reverted) ? body.reverted.filter((id): id is string => typeof id === "string") : [] };
+  } catch (e) {
+    return { ok: false, error: e instanceof Error ? e.message : String(e) };
+  }
+}

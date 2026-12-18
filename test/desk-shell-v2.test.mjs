@@ -190,3 +190,39 @@ test("Hold Lane on Home is scoped to the selected card's project (same lane id i
   // No card and no lane: nothing to hold, so a lane can never span projects.
   assert.equal(holdTargets(both, { projectId: null, laneId: null, workId: null }).lane.disabled, "Open a lane or select a card first");
 });
+
+import { oneChatLaneIds, revertLabel, revertProjectToClassic } from "../src/shellV2Logic.ts";
+
+test("One Chat W2-6: lane count follows lane override, then Squad default, and counts case-duplicate ids once", () => {
+  assert.deepEqual(oneChatLaneIds(null), []);
+  assert.deepEqual(oneChatLaneIds({ id: "p", lanes: [{ id: "a" }, { id: "b", controller: "one-chat" }] }), ["b"]);
+  assert.deepEqual(oneChatLaneIds({ id: "p", controller: "one-chat", lanes: [{ id: "a" }, { id: "b", controller: "classic" }, { id: "c", controller: "bogus" }] }), ["a", "c"]);
+  assert.deepEqual(oneChatLaneIds({ id: "p", controller: "one-chat", lanes: [{ id: "a" }, { id: "A" }] }), ["a"]);
+  assert.equal(revertLabel(1), "Project back to classic · 1 One Chat lane");
+  assert.equal(revertLabel(3), "Project back to classic · 3 One Chat lanes");
+});
+
+test("One Chat W2-6: revert posts revertAllControllers with a well-formed revision guard and maps failures", async () => {
+  const sha = "a".repeat(40);
+  const calls = [];
+  const reply = (status, body) => async (url, init) => { calls.push({ url, init }); return { ok: status < 300, status, json: async () => body }; };
+  const ok = await revertProjectToClassic("studio", sha, reply(200, { ok: true, teamId: "studio", reverted: ["a", "b"], cleared: [], revision: sha }));
+  assert.deepEqual(ok, { ok: true, reverted: ["a", "b"] });
+  assert.equal(calls[0].url, "/api/teams");
+  assert.equal(calls[0].init.method, "PATCH");
+  assert.deepEqual(JSON.parse(calls[0].init.body), { op: "revertAllControllers", teamId: "studio", revision: sha });
+  await revertProjectToClassic("studio", "unknown", reply(200, { reverted: [] }));
+  assert.deepEqual(JSON.parse(calls[1].init.body), { op: "revertAllControllers", teamId: "studio" });
+  const stale = await revertProjectToClassic("studio", sha, reply(409, { error: "teams.json changed" }));
+  assert.equal(stale.ok, false);
+  assert.match(stale.error, /changed/);
+  assert.deepEqual(await revertProjectToClassic("x", undefined, reply(404, { error: "unknown team" })), { ok: false, error: "unknown team" });
+  assert.deepEqual(await revertProjectToClassic("x", undefined, async () => { throw new Error("offline"); }), { ok: false, error: "offline" });
+});
+
+test("One Chat W2-6: the shell header wires the revert control for the owner with a selected project only", () => {
+  const src = readFileSync(new URL("../src/BoringShellV2.tsx", import.meta.url), "utf8");
+  assert.match(src, /\{owner && project && <RevertToClassic key=\{project\.id\} project=\{project\} \/>\}/);
+  assert.match(src, /data-testid="shell-v2-revert-classic"[^>]*disabled=\{busy \|\| count === 0\}/);
+  assert.match(src, /revertProjectToClassic\(project\.id, snapshotTeams\(\)\.revision\)/);
+});

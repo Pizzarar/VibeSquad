@@ -39,6 +39,11 @@ html[data-vibe="boring"] .shell-v2-frame button:disabled { color: var(--text-3);
 html[data-vibe="boring"] .shell-v2-frame .shell-v2-link { flex: none; }
 html[data-vibe="boring"] .shell-v2-frame .shell-v2-classic { flex: none; }
 
+/* One Chat W2-6: project back to classic. */
+html[data-vibe="boring"] .shell-v2-revert { display: flex; flex: none; align-items: center; gap: 6px; position: relative; }
+html[data-vibe="boring"] .shell-v2-revert-note { color: var(--text-2); font-size: var(--t-small); }
+html[data-vibe="boring"] .shell-v2-revert .shell-v2-hold-error { position: absolute; }
+
 /* One-tap Hold. */
 html[data-vibe="boring"] .shell-v2-hold { display: flex; flex: none; align-items: center; gap: 4px; position: relative; }
 html[data-vibe="boring"] .shell-v2-hold-title { color: var(--text-2); font-size: var(--t-small); font-weight: 600; }
