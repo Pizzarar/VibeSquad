@@ -155,6 +155,7 @@ export async function createRunnerHookHost(backend, { startWatcher = false, deps
     plugin,
     scanLogs: dispose.scanLogs,
     grantReviewWaiver: dispose.grantReviewWaiver,
+    listReviewWaivers: dispose.listReviewWaivers,
     sweepDoneWorkersReport: dispose.sweepDoneWorkersReport,
     dispose,
     /** Run the `before` handlers for `name` in order. For `agent.create` payload is `{ request }` and the result is the rewritten request (or undefined). */

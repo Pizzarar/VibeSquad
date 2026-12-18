@@ -298,3 +298,75 @@ test("partial or corrupt waiver records fail closed for new and live hosts witho
     assert.equal(readFileSync(file, "utf8"), raw);
   }
 });
+
+test("idea-2778: owner list is read-only, includes reservations across reloads and omits expired or spent grants", async () => {
+  const { open, file, log, advance } = durable();
+  const book = open();
+  const grant = await book.grant(owner, input);
+  const settle = await book.reserve(grant, use);
+  const promiseRef = "proposal:apply";
+  await book.grant(owner, { ...scope, promiseRef, branches: ["a", "b"], reason: "limited capacity" });
+  const before = readFileSync(file, "utf8");
+  const host = open();
+  assert.throws(() => host.list(lead), /Owner only/);
+  const url = "/__vibesquad/runner/review-waiver";
+  const get = caller => handleRunnerApi({ method: "GET", url }, {}, {
+    caller, backend: { hookHost: async () => ({ listReviewWaivers: host.list }) },
+    sendJson: (_, status, body) => ({ status, body }),
+  });
+  for (const caller of [lead, null, {}]) assert.equal((await get(caller)).status, 403);
+  const request = async (path, options) => {
+    assert.equal(path, url);
+    assert.equal(options.method, "GET");
+    assert.equal(options.body, undefined);
+    const { status, body } = await get(owner);
+    return { ok: status === 200, status, json: async () => body };
+  };
+  const list = async (...args) => {
+    const flags = parseArgs(["review-waiver", "list", ...args]);
+    flags._.shift();
+    let output = "";
+    assert.equal(await commandReviewWaiver(flags, s => { output += s; }, request), 0);
+    return output;
+  };
+  process.env.VS_AGENT_ID = "rn-agent";
+  try { await assert.rejects(list(), /owner verb/); }
+  finally { delete process.env.VS_AGENT_ID; }
+  await assert.rejects(list("--branch", input.branch), /Use vs review-waiver list/);
+  const { grants } = JSON.parse(await list("--json"));
+  assert.deepEqual(grants.map(g => g.status), ["reserved", "pending"]);
+  assert.equal(grants[0].id, grant.id);
+  assert.equal(grants[0].reason, input.reason);
+  assert.equal(grants[0].expires, grant.expires);
+  assert.equal(grants[0].revision, undefined);
+  assert.equal(grants[1].promiseRef, promiseRef);
+  assert.deepEqual(grants[1].branches, ["a", "b"]);
+  assert.match(await list(), /reserved .*vibesquad\/desk .*branch=desk-apply-a2 .* ET .*Gemini capped/);
+  assert.equal(readFileSync(file, "utf8"), before);
+  assert.equal(log.length, 3);
+  await settle("rn-review");
+  assert.deepEqual(host.list(owner).map(g => g.status), ["pending"]);
+  advance(7 * 86400_000);
+  assert.match(await list(), /No pending/);
+  writeFileSync(file, "{");
+  await assert.rejects(list(), /503.*unavailable/);
+});
+
+test("idea-2778: runner hook host exposes the same owner list after teardown and restart", async () => {
+  const { createRunnerHookHost } = await import("../server/backend/runner-hooks.mjs");
+  const home = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = mkdtempSync(join(home, "runner-hook-"));
+  let host;
+  try {
+    writeFileSync(join(process.env.VIBESQUAD_HOME, "teams.json"),
+      JSON.stringify({ teams: [{ id: scope.team, lanes: [{ id: scope.lane }] }] }));
+    host = await createRunnerHookHost({});
+    const grant = await host.grantReviewWaiver(owner, input);
+    host.dispose();
+    host = await createRunnerHookHost({});
+    assert.deepEqual(host.listReviewWaivers(owner).map(g => g.id), [grant.id]);
+  } finally {
+    host?.dispose();
+    process.env.VIBESQUAD_HOME = home;
+  }
+});

@@ -748,6 +748,7 @@ Usage:
   vs slot status [--pool <name>] [--json]   holders and waiters of a pool (default godot), with their Squads and the pool's reservations
   vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>   run a one-shot command on a configured remote Windows host (hosts from <VIBESQUAD_HOME>/remote-hosts.json or VS_REMOTE_HOSTS; none built in) over SSH (idea-1395): PowerShell EncodedCommand by default (strips CLIXML & PQ warnings), --sh raw, per-host slot lock (exit 75 busy, --wait queues, --status shows holder/idle), --timeout kills remote process tree (exit 124), --scratch uses %USERPROFILE%\vs-scratch\<agent-id>\, no env/secrets passed through
   vs stop <agent> [--background]   interrupt an agent's current turn; --background instead stops an IDLE agent's held background shells (whole process trees; it gets a notice on its next input)
+  vs review-waiver list [--json]   owner only, pending and reserved grants
   vs review-waiver --team <id> --lane <id> --branch <name> [--promise proposal:<id> [--branch <name>...]] --reason "<why>"
     Owner shell only. One same-family Tier A Review dispatch in the named lane. Expires after 7 days or on server restart.
     Use the branch checkout. With --promise, repeat --branch to list every allowed branch. The Review must name the same promise.
@@ -2622,17 +2623,34 @@ export function loadPromptInput(verb, flags, readStdin = () => fs.readFileSync(0
 
 export async function commandReviewWaiver(flags, out = s => process.stdout.write(s), request = fetchWithLocalToken) {
   assertOwnerShell("vs review-waiver");
-  const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "promise", "reason"]);
-  if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||
-      (!flags.promise && flags.branches.length !== 1))
-    throw new Error("Use --team --lane --reason --branch. Multiple branches require --promise proposal:<id>");
+  const list = flags._[0] === "list";
+  if (list) {
+    if (flags._.length !== 1 || Object.keys(flags).some(k => !["_", "ref", "alt", "json"].includes(k)))
+      throw new Error("Use vs review-waiver list [--json]");
+  } else {
+    const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "promise", "reason"]);
+    if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||
+        (!flags.promise && flags.branches.length !== 1))
+      throw new Error("Use --team --lane --reason --branch. Multiple branches require --promise proposal:<id>");
+  }
   const res = await request("/__vibesquad/runner/review-waiver", {
-    method: "POST", port: Number(process.env.VIBESQUAD_PORT || 4180), file: localTokenPath(BASE_DIR),
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason }),
+    port: Number(process.env.VIBESQUAD_PORT || 4180), file: localTokenPath(BASE_DIR),
+    ...(list ? { method: "GET" } : {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason }),
+    }),
   });
   const body = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(`review-waiver refused (${res.status}): ${body.error ?? "check the server version"}`);
+  if (list && !Array.isArray(body.grants)) throw new Error("Invalid review-waiver list response");
+  if (list && !flags.json) {
+    const et = new Intl.DateTimeFormat("en-US", { timeZone: "America/New_York", dateStyle: "medium", timeStyle: "short" });
+    if (!body.grants.length) out("No pending or reserved review waivers.\n");
+    for (const grant of body.grants) {
+      out(`${grant.status}  ${grant.team}/${grant.lane}  ${grant.target}  expires ${et.format(grant.expires)} ET  ${JSON.stringify(grant.reason)}\n`);
+    }
+    return 0;
+  }
   out(JSON.stringify(body) + "\n");
   return 0;
 }

@@ -128,6 +128,13 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
     refresh();
     return [...pending.values()].some(row => !row.reserved && current(row));
   }
+  function list(caller) {
+    if (caller?.kind !== "owner") refuse("Owner only", 403);
+    if (closed) refuse("Review hooks unavailable", 503);
+    refresh(true);
+    return [...pending.values()].filter(row => current(row)).map(({ revision, reserved, ...grant }) =>
+      ({ ...grant, status: reserved ? "reserved" : "pending" }));
+  }
   function grant(caller, input) {
     if (caller?.kind !== "owner") refuse("Only the owner can waive reviewer independence", 403);
     const { scope, text } = decision(input);
@@ -174,7 +181,7 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
       };
     });
   }
-  return { grant, active, reserve, hasPending, revokeAll: () => update(next => next.clear()), dispose: () => { closed = true; } };
+  return { grant, list, active, reserve, hasPending, revokeAll: () => update(next => next.clear()), dispose: () => { closed = true; } };
 }
 
 // A spent grant authorizes only the resulting protected Review stamp. The
