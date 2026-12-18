@@ -1640,19 +1640,17 @@ test("B7 M1: pilot chat input gets chips once per change; classic lead and non-l
   } finally { env.cleanup(); }
 });
 
-test("B7 r3: owner reply before handoff is in the successor prompt; adopted pilot successor gets chips with zero inherited decisions", async () => {
+test("B7 r3: adopted pilot successor gets chips with zero inherited decisions", async () => {
   const env = pilotEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   process.env.VIBESQUAD_HOME = env.vsHome;
   try {
-    const { withPilotChatChips } = await import("../server/lead-handoff.mjs");
     const agents = new Map();
     const messages = [];
     const createdAgents = [];
     const lead = { id: "lead-r3", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
       labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
     agents.set(lead.id, lead);
-    withPilotChatChips(lead, [], "Owner says: keep B8 parked and ship the pilot flip", { rootDir: env.dir, baseHome: env.vsHome });
     const coordinator = createLeadHandoffCoordinator({
       rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
       listAgents: async () => [...agents.values()], getAgent: async (id) => agents.get(id) ?? null,
@@ -1665,15 +1663,13 @@ test("B7 r3: owner reply before handoff is in the successor prompt; adopted pilo
       deleteHeartbeat: async () => {}, appendLog: () => {},
     });
     await coordinator.evaluateLead(lead, { usedTokens: 255_000 });
-    assert.match(createdAgents[0].prompt, /Latest owner reply/);
-    assert.match(createdAgents[0].prompt, /keep B8 parked and ship the pilot flip/);
+    assert.match(createdAgents[0].prompt, /Context chips/);
     // 300k adopts the unconfirmed successor: no new prompt, no inherited cards, still gets the chips once.
     const r = await coordinator.evaluateLead(lead, { usedTokens: 300_000 });
     assert.equal(r.successorId, "spawned-1");
     const toSucc = messages.filter((m) => m.id === "spawned-1");
     assert.equal(toSucc.length, 1);
     assert.match(toSucc[0].text, /^# Context chips/);
-    assert.match(toSucc[0].text, /keep B8 parked/);
     assert.doesNotMatch(toSucc[0].text, /Inherited needs-you/);
   } finally {
     if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
@@ -1681,40 +1677,3 @@ test("B7 r3: owner reply before handoff is in the successor prompt; adopted pilo
   }
 });
 
-test("B7 r4: a reply accepted between the snapshot and successor creation reaches the successor once; an earlier lead's reply is not carried", async () => {
-  const env = pilotEnv();
-  const prevHome = process.env.VIBESQUAD_HOME;
-  process.env.VIBESQUAD_HOME = env.vsHome;
-  try {
-    const lh = await import("../server/lead-handoff.mjs");
-    const agents = new Map();
-    const messages = [];
-    const createdAgents = [];
-    const lead = { id: "lead-r4", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
-      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
-    agents.set(lead.id, lead);
-    const scope = { teamId: "vibesquad", laneId: "vibesquad", baseHome: env.vsHome };
-    lh.recordOwnerReply({ ...scope, text: "reply before snapshot", agentId: "an-earlier-lead" }); // not this lead's: ignored
-    const coordinator = createLeadHandoffCoordinator({
-      rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
-      listAgents: async () => [...agents.values()], getAgent: async (id) => agents.get(id) ?? null,
-      setLabels: async (id, labels) => { const c = agents.get(id); if (c) c.labels = { ...c.labels, ...labels }; },
-      sendMessage: async (id, text) => { messages.push({ id, text }); },
-      createAgent: async (payload) => {
-        lh.recordOwnerReply({ ...scope, text: "reply during handoff", agentId: lead.id }); // accepted after the snapshot
-        const created = { id: `spawned-${createdAgents.length + 1}`, title: payload.title, provider: payload.config.provider, model: payload.config.model, cwd: payload.cwd, status: "idle", labels: { ...payload.labels }, prompt: payload.prompt };
-        createdAgents.push(created); agents.set(created.id, created); return created;
-      },
-      deleteHeartbeat: async () => {}, appendLog: () => {},
-    });
-    await coordinator.evaluateLead(lead, { usedTokens: 255_000 });
-    assert.doesNotMatch(createdAgents[0].prompt, /reply before snapshot/, "a reply from an earlier lead is not carried");
-    assert.doesNotMatch(createdAgents[0].prompt, /reply during handoff/);
-    const delta = messages.filter((m) => m.id === "spawned-1" && /reply during handoff/.test(m.text));
-    assert.equal(delta.length, 1, "the late reply reaches the successor once");
-    assert.equal(lh.readOwnerReply(scope).agentId, "spawned-1", "stored reply is re-stamped for the successor");
-  } finally {
-    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
-    env.cleanup();
-  }
-});

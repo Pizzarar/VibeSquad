@@ -17,7 +17,6 @@ writeFileSync(join(dir, "teams.json"), JSON.stringify({ teams: [
 process.env.VIBESQUAD_ROOT = dir;
 process.env.VIBESQUAD_HOME = vsHome;
 const { handleRunnerApi } = await import("../server/runner-api.mjs");
-const { laneChipsContext, recordOwnerReply, withPilotChatChips } = await import("../server/lead-handoff.mjs");
 
 const pilot = { id: "rn-lead", createdAt: "2026-11-01T00:00:00.000Z", status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } };
 const classic = { id: "rn-cl", status: "idle", labels: { team: "site", lane: "site-polish", role: "lead" } };
@@ -46,20 +45,16 @@ test("M1: owner chat to a pilot lead through the real route shape carries chips;
   assert.equal(b.sent[1].text, "hello classic");
 });
 
-test("owner reply recorded on chat is in the chips for handoff/re-prime, truncated, and not resent on chat", () => {
-  const opts = { rootDir: dir, baseHome: vsHome };
-  const long = "Please ship B7 now. " + "x".repeat(2000);
-  withPilotChatChips({ ...pilot, id: "rn-lead2" }, [], long, opts);
-  const chips = laneChipsContext({ teamId: "vibesquad", laneId: "vibesquad", lead: { ...pilot, id: "rn-lead2" }, baseHome: vsHome });
-  assert.match(chips, /## Latest owner reply/);
-  assert.match(chips, /Please ship B7 now\./);
-  assert.ok(chips.length <= 6000);
-  assert.ok(!chips.includes("x".repeat(700)), "reply is capped");
-  // Chat chips exclude the reply, so the next chat turn's unchanged-chip dedup still holds.
-  assert.equal(withPilotChatChips({ ...pilot, id: "rn-lead2" }, [], "again", opts), "again");
-  // Lane with no recorded reply: block has no reply section (byte-identical to before).
-  recordOwnerReply({ teamId: "vibesquad", laneId: "other", text: "x", baseHome: vsHome });
-  assert.doesNotMatch(laneChipsContext({ teamId: "vibesquad", laneId: "nolane", baseHome: vsHome }), /owner reply/);
+test("Classic send does no roster read; a pilot send does", async () => {
+  const b = fakeBackend([pilot, classic]);
+  let reads = 0;
+  const listAgents = b.listAgents;
+  b.listAgents = async (...a) => { reads += 1; return listAgents(...a); };
+  await post(b, "rn-cl", "hello classic");
+  assert.equal(reads, 0);
+  assert.equal(b.sent[0].text, "hello classic");
+  await post(b, "rn-lead", "hello pilot");
+  assert.equal(reads, 1);
 });
 
 test.after(() => rmSync(dir, { recursive: true, force: true }));

@@ -681,35 +681,6 @@ async function verifyResumed(det, d, opts, result, step, fail) {
   else step('resumed agents started after retry', { count: retried.length });
 }
 
-/**
- * B7: a resumed one-chat (pilot) lead gets the capped chips incl. the latest owner reply once, unless it already got that
- * reply. Non-pilot agents are never touched. Best effort: recorded in result.reprimed, never fails a good restart.
- * `d.pilotPrime(agent, roster)` -> { text, done() } | null is injectable; the default reads lead-handoff.
- */
-export async function reprimePilotLeads(det, d, result, step, roster) {
-  const ids = new Set(result.resumedAgents.filter((a) => a.ok).map((a) => a.id));
-  if (!ids.size) return;
-  const out = [];
-  try {
-    const prime = d.pilotPrime ?? (async (agent, all) => {
-      const m = await import('../server/lead-handoff.mjs');
-      const chips = m.pilotResumePrime(agent, all);
-      return chips ? { text: `Runtime restarted. Context restored from vs records; do not duplicate running work.\n${chips}`, done: () => m.markResumePrimed(agent) } : null;
-    });
-    for (const a of roster.filter((x) => ids.has(x.id))) {
-      try {
-        const p = await prime(a, roster);
-        if (!p) continue;
-        const r = await runnerCall(det, d, 'POST', `/agents/${encodeURIComponent(a.id)}/input`, 15000, { text: p.text });
-        const ok = r.status >= 200 && r.status < 300;
-        if (ok) p.done();
-        out.push({ id: a.id, ok, httpStatus: r.status });
-      } catch (e) { out.push({ id: a.id, ok: false, error: e.message }); }
-    }
-  } catch (e) { out.push({ ok: false, error: e.message }); }
-  if (out.length) { result.reprimed = out; step('re-primed pilot leads', { count: out.length, failed: out.filter((x) => !x.ok).length }); }
-}
-
 /** idea-604: how long `vs restart` settles unprobed-only holders before deferring: park grace (3 s) + one snapshot (20 s cap) + margin. */
 export const UNPROBED_SETTLE_MS = 30_000;
 export const UNPROBED_SETTLE_POLL_MS = 2_000;
@@ -1533,7 +1504,6 @@ export async function restartRuntime(opts, deps = {}, env = process.env, log = (
       }
       step('resumed lost agents', { count: result.resumedAgents.length, failed: result.resumedAgents.filter((x) => !x.ok).length });
       await verifyResumed(det, d, opts, result, step, fail);
-      await reprimePilotLeads(det, d, result, step, agents);
     }
     result.ok = result.errors.length === 0;
     if (result.ok) await doneBroadcast(d, outDir, result, step);
