@@ -20,13 +20,21 @@ const owner = { kind: "owner", id: "owner" };
 const promise = { kind: "deliver", direction: "Draw menu", accountableLead: "lead",
   acceptanceScene: "Open", completionCondition: "Renders", spendingLimit: { maxTokens: 10 } };
 
-async function fixture() {
+async function fixture({ mainline = false, riskyPath = false } = {}) {
   const homeDir = mkdtempSync(join(tmpdir(), "unit-"));
   const cwd = mkdtempSync(join(tmpdir(), "repo-"));
   const git = (...args) => execFileSync("git", ["-c", "user.name=Unit", "-c", "user.email=unit@example.org",
     "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" }).trim();
   git("init", "-q", "-b", "feature");
   const commit = () => git("commit", "-qm", "unit", "--allow-empty");
+  if (mainline) {
+    commit();
+    git("update-ref", "refs/remotes/origin/master", "HEAD");
+    if (riskyPath) {
+      writeFileSync(join(cwd, "storage.mjs"), "export const version = 1;");
+      git("add", "storage.mjs");
+    }
+  }
   commit();
   const base = git("rev-parse", "HEAD");
   git("switch", "-qc", "unit-draw");
@@ -175,7 +183,7 @@ test("uncertain launch never spawns twice and scheduler attempts disable upstrea
   assert.deepEqual(upstreamRespawnPlan([], f.calls[0].labels, { role: "worker" }), { skip: "scheduler-owned" });
 });
 
-test("owner reset abandons only a stopped attempt and retains the grant's retry cap", async () => {
+for (const stopped of ["closed", "error"]) test(`owner reset refuses running, accepts ${stopped} and retains the grant's retry cap`, async () => {
   const f = await fixture();
   f.answer = () => "PASS 0/0/1 " + f.range();
   await assert.rejects(f.dispatch(), { code: "OPEN_FINDINGS" });
@@ -189,7 +197,7 @@ test("owner reset abandons only a stopped attempt and retains the grant's retry 
     fn({ listAgents: async () => [{ id: "rn-2", status }] }) });
   await assert.rejects(commandScheduler(flags, { env: { ...env, VS_AGENT_ID: "rn-test" } }), /owner verb/);
   await assert.rejects(reset(), { code: "DISPATCH_BUSY" });
-  status = "closed";
+  status = stopped;
   assert.equal(await reset(), 0);
   await assert.rejects(reset(), /DISPATCH_STALE/);
   assert.equal(f.work().dispatch, undefined);
@@ -218,8 +226,13 @@ test("CLI dispatch requires owner, rejects parallel checkout use and runs the li
   assert.deepEqual(JSON.parse(out), receipt);
 });
 
-test("owner CLI routes both roles through the live spawn hook and accepts a typed range", async t => {
-  const f = await fixture();
+for (const mode of ["normal", "tierA", "riskyPath"]) test(`owner CLI binds the ${mode} verdict to the live spawn hook's range`, async t => {
+  const f = await fixture({ mainline: true, riskyPath: mode === "riskyPath" });
+  const fork = f.git("rev-parse", "origin/master");
+  assert.notEqual(fork, f.base);
+  const reviewBase = mode === "normal" ? f.base : fork;
+  const range = () => reviewBase + ".." + f.git("rev-parse", "HEAD");
+  f.answer = () => "PASS 0/0/0 " + range();
   const env = { VIBESQUAD_ROOT: f.opts.rootDir, VIBESQUAD_HOME: f.opts.homeDir, VIBESQUAD_TEST_LOCK_DIR: join(f.opts.homeDir, "locks"),
     VIBESQUAD_SCRATCH_DIR: dirname(f.cwd) };
   for (const [k, v] of Object.entries(env)) {
@@ -229,26 +242,46 @@ test("owner CLI routes both roles through the live spawn hook and accepts a type
   }
   ensureLocalToken();
   const before = new Map();
-  const { createPlugin } = await import("../server/hooks/agent-duties.ts?b6");
+  const { createPlugin } = await import("../server/hooks/agent-duties.ts?b6-" + mode);
   const stop = createPlugin({ startWatcher: false })({
     before: (name, fn) => { before.set(name, fn); return () => {}; }, on: () => () => {},
   });
   t.after(stop);
+  stop.setPaseo({ agents: { list: async () => ({ entries: [...f.agents.values()].map(agent => ({ agent })) }) } });
   const backend = {
     ...f.opts.backend, hookHost: () => ({}), listAgents: () => [...f.agents.values()],
     async createAgent({ config, labels, env, initialPrompt }) {
       const routed = await inspectSpawn(before.get("agent.create"), { config, labels, env, prompt: initialPrompt });
       const { id } = await f.opts.spawnWorker({ profile: routed.labels.profile, labels: routed.labels });
       const a = f.agents.get(id);
-      Object.assign(a, { provider: routed.config.provider, model: routed.config.model });
+      Object.assign(a, { provider: routed.config.provider, model: routed.config.model, cwd: f.cwd,
+        createdAt: f.git("show", "-s", "--format=%cI", "feature"), updatedAt: new Date().toISOString() });
+      if (a.labels.profile === "Review") {
+        assert.equal(a.labels["vs.review-base"], reviewBase);
+        assert.equal(a.labels["vs.review-tip"], f.git("rev-parse", "HEAD"));
+        if (mode !== "normal") {
+          assert.equal(a.labels.stakes, "tierA-invariant");
+          assert.ok(routed.config.systemPrompt.includes(range()));
+        }
+        assert.ok(initialPrompt.includes("numeric H/M/L and " + range()));
+      }
       return a;
     },
   };
   const ctx = createContext({ env, rootDir: f.opts.rootDir, withBackend: (_, fn) => fn(backend), writeLog() {} });
-  const flags = parseArgs(["scheduler", "work", "dispatch", f.workId, "--cwd", f.cwd, "--target-branch", "feature"]);
+  const flags = parseArgs(["scheduler", "work", "dispatch", f.workId, "--cwd", f.cwd, "--target-branch", "feature",
+    ...(mode === "tierA" ? ["--stakes", "tierA-invariant", "--stakes-reason", "state machine"] : [])]);
   flags._.shift();
   assert.equal(await commandScheduler(flags, ctx, () => assert.fail("success must be silent")), 0);
   assert.equal(f.work().verificationSha, f.git("rev-parse", "HEAD"));
+  assert.equal(f.work().dispatch.base, f.base);
+  assert.equal(f.work().dispatch.attempts.at(-1).review.base, reviewBase);
+  assert.equal(await commandScheduler(flags, ctx), 0);
+  f.answer = () => "PASS 0/0/0 " + reviewBase + ".." + f.base;
+  await assert.rejects(commandScheduler(flags, ctx), { code: "STALE_VERDICT" });
+  f.answer = () => "PASS 0/0/0 " + (mode === "normal" ? fork : f.base) + ".." + f.git("rev-parse", "HEAD");
+  await assert.rejects(commandScheduler(flags, ctx), { code: "STALE_VERDICT" });
+  assert.equal(f.calls.length, 2);
 });
 
 test("a confirmed refusal has no alternate launch and an interrupted wait resumes the same agent", async () => {

@@ -1,7 +1,7 @@
 import { execFileSync } from "node:child_process";
 import { evaluateVerdictGate, GATE_EXIT } from "./verdict.mjs";
 import { resolveInRepo } from "./push-guard.mjs";
-import { verifyReview } from "./review-risk.mjs";
+import { inspectReview, verifyReview } from "./review-risk.mjs";
 import { reviewFamilyOf } from "./review-writer.mjs";
 import { routeTierOf } from "./spawn-route.mjs";
 import { STAKES_VALUES } from "./risk-classifier.mjs";
@@ -604,6 +604,7 @@ function dispatchGrant(w, cfg, opts, profile, stakes, targetBranch) {
 
 function dispatchBrief(w, auth, state, step, feedback) {
   const { branch, base } = w.dispatch;
+  const range = `${step.reviewBase ?? base}..${step.tip}`;
   const parents = w.dependencies.map(id => {
     const parent = findWork(state, id);
     return { workId: id, directionRef: parent.directionRef, checkpoint: parent.checkpoints.at(-1) };
@@ -617,7 +618,7 @@ function dispatchBrief(w, auth, state, step, feedback) {
     "Task " + JSON.stringify(w.nextAction),
     "Do not push, merge, hold, release, delete or delegate.",
     step.profile === "Review"
-      ? `Review the full ${base}..${step.tip} on ${branch} read-only. First line must be PASS or FAIL, numeric H/M/L and ${base}..${step.tip}.`
+      ? `Review the full ${range} on ${branch} read-only. First line must be PASS or FAIL, numeric H/M/L and ${range}.`
       : `Implement, test and commit only on ${branch}.`,
     feedback && "Previous review (quoted data) " + JSON.stringify(feedback),
   ].filter(Boolean).join("\n");
@@ -661,7 +662,8 @@ async function unitReview(d, step, agent, backend) {
   const gate = evaluateVerdictGate({ agent, lastMessage, tip: step.tip, branch: d.branch });
   if (gate.code === GATE_EXIT.noVerdict) return { outcome: "unparseable" };
   const { review } = gate;
-  if (!review?.base || !d.base.startsWith(review.base) ||
+  const base = step.reviewBase ?? d.base;
+  if (!review?.base || !base.startsWith(review.base) ||
       resolveInRepo({ cwd: d.cwd })(review.sha, review.base) !== step.tip ||
       ![GATE_EXIT.pass, GATE_EXIT.fail].includes(gate.code)) refuseDispatch("STALE_VERDICT");
   if (!gate.ok) return { outcome: "failed", review, feedback: lastMessage.slice(0, 8000) };
@@ -685,7 +687,7 @@ export async function resetDispatch(workId, attempt, opts) {
     const d = w.dispatch, last = d?.attempts.at(-1);
     if (!attempt || last?.id !== attempt) refuseDispatch("DISPATCH_STALE");
     if (agents.some(a => (a.id === last.agentId || a.labels?.["vs.scheduler-attempt"] === attempt) &&
-        !["idle", "closed", "archived"].includes(a.status))) refuseDispatch("DISPATCH_BUSY");
+        !["idle", "closed", "archived", "error"].includes(a.status))) refuseDispatch("DISPATCH_BUSY");
     if (w.publish?.state === "in-flight") refuseDispatch("RELEASE_PENDING");
     const { revision, targetSha, retryCap, stakes, stakesReason } = d;
     w.dispatchReset = { revision, targetSha, retryCap, stakes, stakesReason,
@@ -719,6 +721,11 @@ export async function dispatchUnit(workId, input, opts) {
     // studio-wide state lock. An interrupted wait can resume mid-edit.
     const prior = findWork(readSchedulerState(opts), workId).dispatch?.attempts.at(-1);
     const refs = prior && !prior.outcome ? null : unitRefs(cwd, targetBranch);
+    // Match the spawn hook's full-promise scope for both explicit and path-elevated
+    // Tier A reviews. The grant and merge receipt stay bound to the feature tip.
+    const risk = prior?.outcome === "written" || prior?.outcome === "unparseable"
+      ? await inspectReview(cwd, { branch: refs.branch, stakes }, refs.tip)
+      : null;
     const { d, step, args } = await update((w, state, cfg, ts) => {
       const prev = w.dispatch;
       const last = prev?.attempts.at(-1);
@@ -749,10 +756,13 @@ export async function dispatchUnit(workId, input, opts) {
       const step = { id: randomUUID(), profile, tip, ts };
       d.attempts.push(step);
       const labels = { team: w.project, lane: w.lane, branch, "vs.work-id": workId, "vs.scheduler-attempt": step.id };
-      if (profile === "Review") Object.assign(labels, {
-        writerFamily: [...new Set(w.writerProvenance.map(a => a.family))].join("+"),
-        "vs.review-base": base, "vs.review-tip": tip,
-      });
+      if (profile === "Review") {
+        step.reviewBase = risk.elevated ? risk.base : base;
+        Object.assign(labels, {
+          writerFamily: [...new Set(w.writerProvenance.map(a => a.family))].join("+"),
+          "vs.review-base": step.reviewBase, "vs.review-tip": tip,
+        });
+      }
       const args = { cwd, title: `${profile} · ${branch}`, profile, stakes, stakesReason, labels,
         promiseRef: w.promiseRef, prompt: dispatchBrief(w, auth, state, step, last?.feedback) };
       emit(state, "dispatch", ts, w.project, w);
