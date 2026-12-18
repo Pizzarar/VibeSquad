@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { RunnerBackend } from "../server/backend/runner-backend.mjs";
 import { readEarnedTrust } from "../server/earned-trust.mjs";
 import { getUsageExport, usageToMarkdown } from "../server/providers-catalog.mjs";
 
@@ -67,7 +68,7 @@ function fixture(t) {
   const review = (n, opts) => spawn(n, "Review", { provider: "claude", model: "claude-opus-5-5", ...opts });
   const unit = (n, opts, writer) => { write(n, writer); return review(n, opts); };
   const series = (count, offset = 0) => { for (let n = 1; n <= count; n++) unit(offset + n); };
-  return { home, agents, normal, change, reverted, spawn, write, review, unit, series, read: () => readEarnedTrust(home, { fresh: true }) };
+  return { home, agents, normal, git, change, reverted, spawn, write, review, unit, series, read: () => readEarnedTrust(home, { fresh: true }) };
 }
 
 test("v1 replay, live/archive dedupe, 9→10→11 and Usage JSON share the original trigger", async t => {
@@ -113,6 +114,47 @@ test("first archived failure, changed tip, same-agent retries and shadows never 
   assert.equal(r.verdict, "FAIL");
   assert.equal(r.clean, false);
   assert.equal(s.groups[0].streak, 0);
+});
+
+test("a caller's shadow label cannot hide a failed first Review behind a passing retry", async t => {
+  const f = fixture(t);
+  // Feed the actual spawn payload into replay. Persisted shadow stamps are
+  // trusted, so filtering only when reading history would be too late.
+  let created;
+  const client = {
+    requireRunning: async () => {},
+    request: async (method, path, body) => {
+      if (method === "POST") {
+        assert.equal(path, "/agents");
+        const id = f.unit(1, { labels: body.meta.labels, reply: "FAIL 1/0/0 " + f.normal.tip });
+        created = { ...body, id };
+      }
+      return created;
+    },
+  };
+  const backend = new RunnerBackend({ client, hooks: false, buildPrefix: async () => "", whosHere: async () => {} });
+  await backend.createAgent({ config: { provider: "claude", title: "Review", cwd: f.home },
+    labels: { "vs.shadow-trial": "1", "vs.shadow": "1", shadow: "1" }, caller: { id: "lead", token: "test" } });
+  f.review(1, { ts: at(2) });
+  const [record] = (await f.read()).records;
+  assert.equal(record.reviewerId, created.id);
+  assert.equal(record.verdict, "FAIL");
+  assert.equal(record.clean, false);
+});
+
+test("a changed tip or missing verdict on re-review excludes even a clean first PASS", async t => {
+  const f = fixture(t);
+  f.unit(1);
+  f.review(1, { ts: at(2), range: f.change("src/cards/retry.ts") });
+  f.unit(3);
+  f.review(3, { ts: at(4), reply: "" });
+  const { records } = await f.read();
+  for (const [i, reason] of ["changed-tip", "missing-verdict"].entries()) {
+    assert.equal(records[i].verdict, "PASS");
+    assert.equal(records[i].tip, f.normal.tip);
+    assert.equal(records[i].clean, false);
+    assert.ok(records[i].excludedReasons.includes(reason));
+  }
 });
 
 test("unavailable and empty history differ, malformed lines do not blank the scan", async t => {
@@ -166,6 +208,21 @@ test("missing earlier stamps, ambiguous attempts, stale verdicts and abandoned w
   assert.ok(s.records[13].excludedReasons.includes("unknown-first-attempt"));
   assert.ok(s.records[14].excludedReasons.includes("partial-review"));
   assert.equal(s.records.at(-1).reviewerId, null);
+});
+
+test("merging the review base into a unit does not import upstream paths or raise stakes", async t => {
+  const f = fixture(t);
+  f.git("switch", "-qc", "unit");
+  f.change("src/cards/detail.ts");
+  f.git("switch", "-qc", "upstream", f.normal.tip);
+  const { tip: base } = f.change("server/auth.ts");
+  f.git("switch", "-q", "unit");
+  f.git("merge", "-q", "--no-edit", "upstream");
+  f.unit(1, { range: { base, tip: f.git("rev-parse", "HEAD") } });
+  const [record] = (await f.read()).records;
+  assert.equal(record.area, "src/cards");
+  assert.equal(record.stakes, "normal");
+  assert.equal(record.clean, true);
 });
 
 test("scope takes strictest changed path including reverted files, plus writer and review stakes", async t => {

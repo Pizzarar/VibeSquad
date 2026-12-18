@@ -174,8 +174,8 @@ function firstReply(agent, reasons) {
     if (e.type === "error" || e.type === "exit") break;
     if (e.type === "turn_done") {
       if (e.stopReason && !["end_turn", "success", "stop"].includes(e.stopReason)) break;
-      // Deduplicate exact verdict lines only in Usage. Distinct PASS lines
-      // stay ambiguous and the shared parser still gives FAIL precedence.
+      // Usage deduplicates all lines after trimming trailing whitespace.
+      // Distinct PASS lines stay ambiguous and FAIL still takes precedence.
       const distinct = [...new Set(text.split(/\r?\n/).map(line => line.trimEnd()))];
       const result = reviewVerdict(distinct.join("\n"));
       if (!reasons.length && result?.kind !== "code") {
@@ -229,7 +229,8 @@ function repositories(home) {
 }
 
 // Include deleted, renamed and reverted paths throughout the assigned range.
-// Separate merge diffs conservatively include both parents. No lazy fetch.
+// Match review-risk: count resolutions relative to a clean merge, falling
+// back to all parent diffs for octopus merges that Git cannot remerge.
 function changedPaths(root, labels) {
   const base = labels["vs.review-base"], tip = labels["vs.review-tip"];
   if (!root || !hash(base) || !hash(tip)) return [];
@@ -239,8 +240,11 @@ function changedPaths(root, labels) {
   });
   try {
     git("merge-base", "--is-ancestor", base, tip);
-    return unique(git("log", "--no-ext-diff", "--format=", "--name-only", "-z", "--no-renames",
-      "--diff-merges=separate", base + ".." + tip, "--").split("\0"));
+    const paths = (...flags) => git("log", "--no-ext-diff", "--format=", "--name-only", "-z", "--no-renames",
+      ...flags, base + ".." + tip, "--");
+    const changes = paths("--max-parents=2", "--remerge-diff");
+    const octopus = paths("--min-parents=3", "--diff-merges=separate");
+    return unique((changes + octopus).split("\0"));
   } catch { return []; }
 }
 
@@ -316,6 +320,8 @@ function evidence(unit, repository, attest) {
   const stampedFamilies = [];
   const results = [];
   for (const run of [...reviews, ...writers]) collectStakes(run.labels, stakesSeen, reasons);
+  // Keep the first verdict, but fail closed even after a clean PASS if a
+  // later review changes tip or lacks a valid verdict for its stamped range.
   for (const run of reviews) {
     const l = run.labels;
     const names = changedPaths(root, l);

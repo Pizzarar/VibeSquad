@@ -1210,6 +1210,35 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
   } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
 });
 
+test("idea-2746: only the spawn hook can mark a Review as a shadow", async () => {
+  const s = await squad();
+  try {
+    const home = tmp();
+    writeDiscovery(home, { port: s.port, token: ADMIN });
+    const client = new RunnerClient({ home, env: {} });
+    const caller = { id: s.ids.lead, token: s.runner.tokensById.get(s.ids.lead) };
+    const keys = ["vs.shadow-trial", "vs.shadow", "shadow"];
+    const labels = Object.fromEntries(keys.map(key => [key, "forged"]));
+    const config = { provider: "claude", cwd: process.cwd(), title: "Review" };
+    const spawn = async stamps => {
+      const hooks = { before: async (_name, { request }) => {
+        for (const key of keys) assert.equal(request.labels?.[key], undefined, key);
+        return { ...request, labels: { ...request.labels, ...stamps } };
+      } };
+      const backend = new RunnerBackend({ client, hooks, whosHere: async () => {} });
+      const agent = await backend.createAgent({ config, labels, caller });
+      return s.runner.status(agent.id).meta.labels;
+    };
+    const ordinary = await spawn({});
+    const shadow = await spawn(Object.fromEntries(keys.map(key => [key, "group-id"])));
+    for (const key of keys) {
+      assert.equal(ordinary[key], undefined, key);
+      assert.equal(shadow[key], "group-id", key);
+      assert.deepEqual(protectedMetaIn({ labels: { [key]: "1" } }), ["labels." + key]);
+    }
+  } finally { await s.stop(); }
+});
+
 test("idea-1381 L1: vs.spawn-configured is protected after spawn: an agent meta patch is 403 (backend and runner), the hook's stamp survives, admin writes still land", async () => {
   const s = await squad();
   try {
