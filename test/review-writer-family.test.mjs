@@ -1381,6 +1381,14 @@ test("2217 label, metric and spot-check card mark a self-review; old labels pars
   assert.match(claudeCrossSpotCheckText({ ...info, mode: "cross" }), /^Gemini spot-check after merge \(idea-1798 claude-cross\)/);
 });
 
+test("idea-2726: a waived spot-check avoids both the reviewer and writer families", () => {
+  const card = (family, writers) => claudeCrossSpotCheckText({ mode: "waived", family, writers });
+  assert.match(card("claude", ["claude", "codex"]), /^Gemini spot-check .*spawn Review \(Gemini\)/);
+  for (const text of [card("gemini", ["claude"]), card("claude", ["gemini", "claude"])]) {
+    assert.match(text, /^Cross-family spot-check .*spawn Review \(an independent family\)/);
+  }
+});
+
 const metricLines = (vsHome) => {
   const file = join(vsHome, "teams", "vibesquad", "log.jsonl");
   if (!existsSync(file)) return [];

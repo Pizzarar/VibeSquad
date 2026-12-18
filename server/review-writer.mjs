@@ -16,7 +16,7 @@
 export { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal } from "./review-eligibility.mjs";
 import path from "node:path";
 import { isTemporaryExclusion } from "./headroom-spill.mjs";
-import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
+import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
@@ -1168,8 +1168,14 @@ export function claudeCrossMetricText({ family = DEFAULT_REVIEW_FAMILY, reviewer
  */
 export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branch = "", tip = "", reviewerId = "", reviewer = "", mode = "cross", writers = [] } = {}) {
   if (mode === "waived") {
-    const target = family === "gemini" || writers.includes("gemini") ? "an independent family" : "Gemini";
-    return `${target === "Gemini" ? "Gemini" : "Cross-family"} spot-check after merge (owner waiver, mode=waived): branch ${branch} tip ${tip} was reviewed by ${reviewerId} (${family} ${reviewer}) on ${writers.join("+")}-written work. Once caps reset, spawn Review (${target}) on the full range ending at ${tip} and log its verdict.`;
+    // Match the spot-check pool that idle-lane-kick watches for a cap reset.
+    const spotFamily = modelRowByKey("GEMINI_TOP_MODEL").family;
+    const target = family === spotFamily || writers.includes(spotFamily) ? "" : familyLabel(spotFamily);
+    return (
+      `${target || "Cross-family"} spot-check after merge (owner waiver, mode=waived): branch ${branch} tip ${tip} was reviewed by ` +
+      `${reviewerId} (${family} ${reviewer}) on ${writers.join("+")}-written work. Once caps reset, spawn Review ` +
+      `(${target || "an independent family"}) on the full range ending at ${tip} and log its verdict.`
+    );
   }
   const self = crossMode(mode) === "self";
   const fam = crossFamily(family);
