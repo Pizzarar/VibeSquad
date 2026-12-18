@@ -26,16 +26,16 @@ export function parseLiteral(raw: string, cwd: string | undefined): LiteralPath 
       if (!p.toLowerCase().startsWith(base.toLowerCase() + "/")) return null; // drive paths are case-insensitive
       rel = p.slice(base.length + 1);
     } else if (p.startsWith("/") || /^[A-Za-z]:/.test(p)) return null;
-    else rel = p;
+    else rel = p.replace(/^(\.\/)+/, "");
   } else {
-    if (WIN_ABS.test(raw) || raw.includes("\\")) return null; // other platform's absolute / backslash is ambiguous here
+    if (WIN_ABS.test(raw)) return null; // other platform's absolute
     if (raw.startsWith("/")) {
       const base = cwd.replace(/\/+$/, "");
       if (!raw.startsWith(base + "/")) return null;
       rel = raw.slice(base.length + 1);
-    } else rel = raw;
+    } else rel = raw.replace(/^(\.\/)+/, "");
+    if (rel.includes("\\")) return null; // a backslash in the workspace-relative part: the file server would treat it as a separator
   }
-  rel = rel.replace(/^(\.\/)+/, "");
   const segs = rel.split("/");
   if (segs.some((s) => s === "" || s === "." || s === ".." || (platform === "win" && s.includes(":")))) return null; // empty / trailing slash (a folder) / dot segments / NTFS streams
   return { raw, platform, rel, name: segs[segs.length - 1] };

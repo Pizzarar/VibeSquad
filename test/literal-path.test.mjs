@@ -41,7 +41,6 @@ test("POSIX containment is exact: prefix siblings, case, dot segments and other-
   assert.equal(parseLiteral("../a.md", P), null);
   assert.equal(parseLiteral("a//b.md", P), null);
   assert.equal(parseLiteral("./docs/a.md", P).rel, "docs/a.md");
-  assert.equal(parseLiteral("/abs/a.md", "/"), parseLiteral("/abs/a.md", "/") && parseLiteral("/abs/a.md", "/")); // root cwd does not throw
   assert.equal(parseLiteral("/abs/a.md", "/").rel, "abs/a.md");
   assert.equal(parseLiteral("a\0b.md", P), null);
   assert.equal(parseLiteral("a.md", ""), null);
