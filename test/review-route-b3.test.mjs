@@ -19,7 +19,7 @@ import { DEFAULT_PACK_PROFILES, loadProfiles } from "../server/profiles.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 
 // Review-chain families (the ones a Review can run on) and every route a family runs on (claude = claude + agy-claude).
-const CHAIN = ROLE_PROVIDER_CHAINS.review;
+const CHAIN = ROLE_PROVIDER_CHAINS.review.filter(pool => DEFAULT_TIER_LADDER[pool]);
 const goFamily = reviewFamilyOf(OPENCODE_GO_POOL, DEFAULT_TIER_LADDER[OPENCODE_GO_POOL].mid.model);
 const CHAIN_FAMS = REVIEW_FAMILY_IDS.filter((f) => routesOfFamily(f).some((r) => CHAIN.includes(r)));
 const capsOf = (fams) => [...new Set(fams.flatMap(routesOfFamily))];

@@ -10,7 +10,7 @@ import path from 'node:path';
 import {
   AUTONOMY_UNITS_PER_TOUCH_NOTE,
   buildCatalog, buildLedgerSnapshot, buildUsageReviewPrompt, clearProbeCache, clearUsageCache, DEFAULT_USAGE_REVIEW_PROMPT, formatMergedCount, getModels, getProviders, getUsage, getUsageAsync, getUsageExport, handleProvidersApi, intervalMs,
-  loadRunnerSettings, loadUsageReviewPrompt, LOOP_TURN_THRESHOLD, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats,
+  loadRunnerSettings, loadUsageReviewPrompt, LOOP_TURN_THRESHOLD, normalizeRunnerSettings, oneShotReviewRun, parseReviewBullets, probeProviders, probeStats, PROVIDER_IDS,
   readBootSizes, foldBootSizes, readMergedUnits, readRouteChangedAt, readRouteChangedAtForRepo, readUsageLedger, readUsageLogSignals, readUsageReviews, resetUsageReviewPromptWarnForTest, resolveUsageReviewPromptPath,
   ROUTE_BACKOFF_MS, ROUTING_FILES, runUsageReview, saveRunnerSettings, syncUsageLedger, USAGE_REVIEW_PROMPT_REL_PATH, usageStats, usageToMarkdown, warmRouteChangedAt, withPoolAgents,
 } from '../server/providers-catalog.mjs';
@@ -49,7 +49,7 @@ test('catalog shape matches the daemon payloads the dropdowns consume', async ()
   clearProbeCache();
   const { providers } = await getProviders({ home, ...probeOpts });
   const ids = providers.map((p) => p.provider).sort();
-  assert.deepEqual(ids, ['antigravity-cli', 'claude', 'codex', 'opencode']);
+  assert.deepEqual(ids, ['antigravity-cli', 'claude', 'codex', 'grok', 'opencode']);
   const claude = providers.find((p) => p.provider === 'claude');
   assert.equal(claude.available, true);
   assert.equal(claude.version, 'claude 1.2.3');
@@ -68,11 +68,11 @@ test('probe results are cached until refresh or TTL', async () => {
   const before = probeStats().runs;
   await probeProviders({ now: 1000, ...probeOpts });
   await probeProviders({ now: 2000, ...probeOpts });
-  assert.equal(probeStats().runs - before, 4, 'second call hits the cache');
+  assert.equal(probeStats().runs - before, PROVIDER_IDS.length, 'second call hits the cache');
   await probeProviders({ now: 3000, refresh: true, ...probeOpts });
-  assert.equal(probeStats().runs - before, 8);
+  assert.equal(probeStats().runs - before, 2 * PROVIDER_IDS.length);
   await probeProviders({ now: 3000 + 11 * 60_000, ...probeOpts });
-  assert.equal(probeStats().runs - before, 12, 'expired entries reprobe');
+  assert.equal(probeStats().runs - before, 3 * PROVIDER_IDS.length, 'expired entries reprobe');
 });
 
 test('settings merge-save keeps other keys and normalises', () => {

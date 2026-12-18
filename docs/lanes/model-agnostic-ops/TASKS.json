@@ -1,13 +1,13 @@
 {
   "laneId": "model-agnostic-ops",
-  "updatedAt": "2026-12-13T12:10:01.874Z",
+  "updatedAt": "2026-12-17T17:47:28.158Z",
   "units": [
     {
       "id": "capture-chatgpt-cap-message",
       "goal": "Capture the real ChatGPT cap message on day 1 of the owner's Codex login and replace the placeholder CODEX_QUOTA_RE (server/backend/runner-backend.mjs); workaround from mod-b5-codex, idea-2233. Same login session: verify codex-acp runs its commands through $SHELL -c so the ACP shell gate reaches it (task acp-shell-gate-codex)",
       "files": [],
       "doneCheck": "",
-      "status": "todo"
+      "status": "blocked"
     },
     {
       "id": "acp-mid-turn-drain-gate",
@@ -151,7 +151,8 @@
         "runner/adapters/acp.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done",
+      "commit": "a4086d0f"
     },
     {
       "id": "cheap-tier-final-pick",
@@ -162,7 +163,7 @@
         "src/profiles.ts"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "blocked"
     },
     {
       "id": "codex-model-list-refresh",
@@ -201,14 +202,14 @@
         "server/backend/runner-backend.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "blocked"
     },
     {
       "id": "ollama-permanent-path",
       "goal": "Ollama v0.40.22 user service (~/.config/systemd/user/ollama.service, Linger=yes, CUDA ok) runs from the scratch root ~/.vibesquad/scratch/VibeSquad/ollama-local/install/bin/ollama because the dir guard refused ~/.local/ollama (rn-f48c3f78d47e). Move it to a permanent path and repoint ExecStart before any scratch sweep",
       "files": [],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done"
     },
     {
       "id": "llama-local-row-decision",
@@ -217,7 +218,7 @@
         "server/model-ids.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done"
     },
     {
       "id": "acp-session-mode-after-set",
@@ -226,7 +227,8 @@
         "runner/adapters/acp.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done",
+      "commit": "bfafee39"
     },
     {
       "id": "codex-hook-trust-canary",
@@ -236,7 +238,8 @@
         "runner/adapters/acp.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done",
+      "commit": "a1db9c6c"
     },
     {
       "id": "registry-r2-ladder-trial-check",
@@ -246,7 +249,7 @@
         "server/stakes-ladder.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done"
     },
     {
       "id": "astra-registry-gaps",
@@ -256,7 +259,7 @@
         "runner/adapters/acp.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done"
     },
     {
       "id": "registry-r3",
@@ -274,7 +277,8 @@
         "runner/adapters/acp.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done",
+      "commit": "37ebbcf4"
     },
     {
       "id": "route-log-pool",
@@ -293,7 +297,8 @@
         "runner/adapters/acp.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done",
+      "commit": "a1db9c6c"
     },
     {
       "id": "agy-schedule-gate-and-canary",
@@ -304,7 +309,8 @@
         "test/agy-hook.test.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done",
+      "commit": "7a936fb7"
     },
     {
       "id": "@model-agnostic-ops",
@@ -313,7 +319,242 @@
         "cli/vs.mjs"
       ],
       "doneCheck": "",
-      "status": "todo"
+      "status": "done"
+    },
+    {
+      "id": "go-trial-bakeoff",
+      "goal": "Bake-off Go trial models promoted by mod-research-1213b-apply (kimi-k3.1-pro, glm-5.3, glm-5.3-flash, minimax-m3): 10 off-peak normal units each vs Sol/Neon (Go pool flat-sub ~0%)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "commit": "e6bd6fe7"
+    },
+    {
+      "id": "assert-hook-host-at-boot",
+      "goal": "Production startup asserts the hook host is attached so a missing hook host fails at boot rather than per spawn (root fix for Astra H2 missing-host half from B5 r4)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done"
+    },
+    {
+      "id": "signal-only-exit-canary-failed",
+      "goal": "Include e.signal in failed-exit classification at runner-backend.mjs:611 and :2041 so bare {code:null, signal:'SIGKILL'} exits mark unknown-quota canary failed (from B5 r7 Gemini L1 / Astra r6 M1; lease already releases cleanly)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done"
+    },
+    {
+      "id": "go-rescore-1220",
+      "goal": "Re-score promoted OpenCode Go models from live routing logs after 1 week (verdict discipline, rework rounds, Go pool % vs Sol/Neon)",
+      "files": [],
+      "doneCheck": "",
+      "status": "blocked"
+    },
+    {
+      "id": "go-multimodel-rungs",
+      "goal": "Root cause replacing Option B stopgap (4929e9aa): ordered per-(pool,tier) model lists from bestRoles, pool-% order inside shared-meter pools, role-fit pick (tierA-invariant)",
+      "files": [
+        "server/provider-registry.mjs",
+        "server/stakes-ladder.mjs",
+        "server/role-route.mjs",
+        "server/headroom-spill.mjs"
+      ],
+      "doneCheck": "",
+      "status": "done",
+      "commit": "03c5ba15"
+    },
+    {
+      "id": "canonicalize-vs-model-label-stamp",
+      "goal": "Pre-existing follow-up from Astra r3 audit rn-9230d3b75695: server/hooks/agent-duties.ts:3560-3572 stamps abbreviated vs.model labels before canonicalization, causing label-only MiniMax writer lookup to return unresolved=true at server/review-writer.mjs:291-301",
+      "files": [
+        "server/hooks/agent-duties.ts",
+        "server/review-writer.mjs"
+      ],
+      "doneCheck": "",
+      "status": "done",
+      "commit": "cd34a2f8"
+    },
+    {
+      "id": "mod-modes-m1",
+      "goal": "M1 (tierA-invariant): routing modes core (active|manual-only|off) in profiles.json + failover/router/admission/council-ask gate + tests (PLAN_MODEL_MODES_UI_1214)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "branch": "mod-modes-m1",
+      "commit": "3e89ef21"
+    },
+    {
+      "id": "mod-modes-m2",
+      "goal": "M2 (normal): /__vibesquad/providers/modes API + vs provider mode CLI (PLAN_MODEL_MODES_UI_1214)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "branch": "mod-modes-m1",
+      "commit": "9824bd3c"
+    },
+    {
+      "id": "mod-modes-m3",
+      "goal": "M3 (normal): mobile-friendly ModelModesSection UI accessible remotely (PLAN_MODEL_MODES_UI_1214)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "branch": "mod-modes-m1",
+      "commit": "cca97137"
+    },
+    {
+      "id": "wf1-w1",
+      "goal": "W1 (tierA-invariant): pre-impl & post-toggle reviewer eligibility check from registry + fail closed unknown families (PLAN_WF1_OPS_GATE_1215)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "commit": "72585824"
+    },
+    {
+      "id": "wf1-w2",
+      "goal": "W2 (tierA-security): remove routine review overrides; require independent auth + recorded reason + audit metric (PLAN_WF1_OPS_GATE_1215)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "commit": "171b37d8"
+    },
+    {
+      "id": "wf1-w3",
+      "goal": "W3 (tierA-security): auto-detect elevated risk paths/capabilities + independent full-promise cumulative provenance review (PLAN_WF1_OPS_GATE_1215)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "branch": "mod-wf1-w3",
+      "commit": "171b37d8"
+    },
+    {
+      "id": "wf1-w4",
+      "goal": "W4 (tierA-invariant): transient 429 bounded backoff vs confirmed quota exhaustion + task-boundary fallback without mid-task family switch (PLAN_WF1_OPS_GATE_1215)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "commit": "e56e56b8"
+    },
+    {
+      "id": "wf1-w1-reviewer-eligibility",
+      "goal": "W1: Pre-impl & post-toggle reviewer eligibility + write-protection audit (PLAN_WF1_OPS_GATE_1215, idea-2576)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "branch": "mod-wf1-w1",
+      "commit": "72585824"
+    },
+    {
+      "id": "wf1-w2-review-override-guard",
+      "goal": "W2: Remove routine review overrides, require auth+reason+audit metric (PLAN_WF1_OPS_GATE_1215)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "branch": "mod-wf1-w2",
+      "commit": "171b37d8"
+    },
+    {
+      "id": "wf1-w3-risk-auto-elevation",
+      "goal": "W3: Risk auto-elevation & cumulative full-promise Tier A review (PLAN_WF1_OPS_GATE_1215)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "branch": "mod-wf1-w3",
+      "commit": "171b37d8"
+    },
+    {
+      "id": "wf1-w4-rate-limit-vs-quota",
+      "goal": "W4: Transient rate limit backoff vs confirmed quota exhaustion & task-boundary fallback (PLAN_WF1_OPS_GATE_1215)",
+      "files": [],
+      "doneCheck": "",
+      "status": "done",
+      "branch": "mod-wf1-w4",
+      "commit": "e56e56b8"
+    },
+    {
+      "id": "mod-ranked-routing-r1",
+      "goal": "Research-backed capability scores for eligible model routing",
+      "files": [],
+      "doneCheck": "Independent full-range Tier A PASS, typecheck, provider-literal guard, and queued full suite pass; integration tracked separately",
+      "status": "done",
+      "branch": "mod-ranked-routing-r1",
+      "commit": "2b0d568e"
+    },
+    {
+      "id": "mod-ranked-routing-r2",
+      "goal": "Expose role capability rank and document @usa proposal schema",
+      "files": [
+        "cli/vs.mjs",
+        "docs/lanes/model-agnostic-ops/SPEC.md",
+        "test/vs-profiles-roles.test.mjs"
+      ],
+      "doneCheck": "Exact-tip independent PASS and full suite; staged integration typecheck, focused CLI tests and push guard passed; Hub owns runtime integration",
+      "status": "done",
+      "branch": "mod-ranked-routing-r2",
+      "commit": "2d2c4d48"
+    },
+    {
+      "id": "mod-research-1216-apply",
+      "goal": "Apply the 97 reviewed Dec 16 role capability scores and confine the three measured effects to Implement normal/mid",
+      "files": [
+        "server/provider-registry.mjs",
+        "server/role-route.mjs",
+        "server/headroom-spill.mjs",
+        "docs/lanes/model-agnostic-ops/SPEC.md"
+      ],
+      "doneCheck": "Exact Tier A PASS 0/0/2 at 136521b4; merged suite 9368/0/31; runtime stamp 873f3b85, health and installed research anchors verified.",
+      "status": "done",
+      "branch": "mod-research-1216-apply",
+      "commit": "873f3b8533590bef611a7185c93793e869debe6b"
+    },
+    {
+      "id": "xai-pool-followups",
+      "goal": "idea-2704: code follow-ups LANDED 8f73f095 (reconcile verb, mid-turn ceiling, cost undercount, fold refusal, guest spend). Remaining: owner budget (ny-c16c3a4b438ea0aef272, lean 25 USD) -> X0 trial (xai/grok-4.7 explicit pick, normal stakes) -> X3 promote after ~20 priced runs",
+      "files": [],
+      "doneCheck": "",
+      "status": "blocked",
+      "commit": "8f73f095"
+    },
+    {
+      "id": "capture-grok-sub-limit-message",
+      "goal": "Capture real Grok Build sub cap text + reset (placeholder regex until)",
+      "files": [],
+      "doneCheck": "",
+      "status": "blocked"
+    },
+    {
+      "id": "capture-grok-sub-usage",
+      "goal": "DONE: grok usage --json (weekly|monthly usedPercent, resetsAt); Cursor login 401s xai billing endpoint",
+      "files": [],
+      "doneCheck": "",
+      "status": "done"
+    },
+    {
+      "id": "verify-grok-sub-gate-reach",
+      "goal": "Does grok ACP run commands via /bin/bash -c? sleep 45 + source-edit probe",
+      "files": [],
+      "doneCheck": "",
+      "status": "done"
+    },
+    {
+      "id": "verify-grok-sub-models",
+      "goal": "Real model ids from grok ACP session model list",
+      "files": [],
+      "doneCheck": "",
+      "status": "done"
+    },
+    {
+      "id": "verify-grok-sub-privacy",
+      "goal": "xAI/SuperGrok training/ZDR terms for E4",
+      "files": [],
+      "doneCheck": "",
+      "status": "blocked"
+    },
+    {
+      "id": "grok-sub-rescore",
+      "goal": "Re-score grok-sub reviews after 1 week live routing",
+      "files": [],
+      "doneCheck": "",
+      "status": "blocked"
     }
   ]
 }

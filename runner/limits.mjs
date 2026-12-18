@@ -12,9 +12,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawnNoShell, killTree } from './spawn.mjs';
 import { redactSecrets } from './log.mjs';
-import { CODEX_USAGE_STATE_FILE } from './usage-state-files.mjs';
+import { CODEX_USAGE_STATE_FILE, GROK_USAGE_POLL_INTERVAL_MS, grokPlan, grokUsageState } from './usage-state-files.mjs';
 import { isForbiddenRealHome, isForbiddenRealUserHome, underTestRunner } from '../server/test-guard.mjs';
-import { OPENCODE_GO_POOL, PROVIDERS, providerOfRouteName } from '../server/provider-registry.mjs';
+import { GROK_SUB_POOL, OPENCODE_GO_POOL, PROVIDERS, providerOfRouteName } from '../server/provider-registry.mjs';
 
 export const usageTableProviders = Object.entries(PROVIDERS).filter(([, provider]) => provider.usageTable);
 const defaultUsageProvider = usageTableProviders.find(([, provider]) => provider.usageTable.default)?.[1];
@@ -770,6 +770,138 @@ export function createOpencodeGoUsagePoller({
   poll.shutdown = () => { stopped = true; };
   poll.last = () => last;
   poll.failures = () => failures;
+  return poll;
+}
+
+// Grok Build owns login and refresh. Only run its usage command, never open the session file.
+export { GROK_USAGE_STATE_FILE, GROK_USAGE_POLL_INTERVAL_MS } from './usage-state-files.mjs';
+
+export function parseGrokUsage(json) {
+  let body = json;
+  if (typeof json === 'string') {
+    try { body = JSON.parse(json); } catch { return null; }
+  }
+  if (!['ok', 'active', 'success'].includes(body?.status) || (body.partialFailure != null && body.partialFailure !== false)
+      || !['weekly', 'monthly'].includes(body.period)
+      || !Number.isFinite(body.usedPercent) || body.usedPercent < 0) return null;
+  const resetsAt = normalizeResetsAt(body.resetsAt);
+  if (body.resetsAt != null && !resetsAt) return null;
+  const usedPct = Math.min(100, body.usedPercent);
+  return [{ window: body.period, usedPct, resetsAt, rateLimited: usedPct >= 100 }];
+}
+
+const GROK_AUTH_ERROR = /\b(?:401|unauthorized|not[-_ ](?:logged|signed)[-_ ]in|login required|session expired|unauthenticated)\b/i;
+const grokFailure = status => ({ status, windows: [] });
+
+/** Bounded, shell-free subprocess. Neither stream nor process errors leave this function. */
+export async function fetchGrokUsage({ env = process.env, spawnImpl, timeoutMs = 15_000 } = {}) {
+  if (!spawnImpl && underTestRunner()) return grokFailure('no-binary');
+  try {
+    const childEnv = {};
+    for (const key of ['PATH', 'Path', 'HOME', 'USERPROFILE', 'SystemRoot', 'LOCALAPPDATA', 'APPDATA', 'TMPDIR', 'TMP', 'TEMP', 'XDG_CONFIG_HOME']) {
+      if (env[key]) childEnv[key] = env[key];
+    }
+    const command = PROVIDERS.grok.cli;
+    const child = spawnNoShell(command, ['usage', '--json'], {
+      env: childEnv, ...(spawnImpl && { resolved: { file: command, args: [] } }),
+    }, spawnImpl);
+    return await new Promise(resolve => {
+      let done = false, bytes = 0, err = '';
+      const chunks = [];
+      const finish = (result, kill = false) => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (kill) killTree(child);
+        resolve(result);
+      };
+      const timer = setTimeout(() => finish(grokFailure('timeout'), true), timeoutMs);
+      child.on('error', () => finish(grokFailure('no-binary')));
+      child.stdin?.on('error', () => {}); // A CLI may exit before closing its input.
+      child.stdin?.end();
+      child.stdout.on('error', () => finish(grokFailure('bad-shape'), true));
+      child.stderr?.on('error', () => finish(grokFailure('http-error'), true));
+      child.stderr?.on('data', data => { if (err.length < 4096) err += data.toString().slice(0, 4096 - err.length); });
+      child.stdout.on('data', data => {
+        if (done) return;
+        bytes += Buffer.byteLength(data);
+        if (bytes > 64 * 1024) return finish(grokFailure('bad-shape'), true);
+        chunks.push(Buffer.from(data));
+      });
+      child.on('close', code => {
+        if (done) return;
+        const out = Buffer.concat(chunks).toString();
+        let body;
+        try { body = JSON.parse(out); } catch { /* non-JSON failure */ }
+        const authError = [err, body?.status, body?.error, body?.message, !body && out]
+          .some(value => typeof value === 'string' && GROK_AUTH_ERROR.test(value));
+        if (authError || body?.status === 401 || body?.httpStatus === 401) return finish(grokFailure('not-logged-in'));
+        if (code !== 0 || body?.status === 'error' || (typeof body?.httpStatus === 'number' && body.httpStatus >= 400)) return finish(grokFailure('http-error'));
+        const windows = parseGrokUsage(body);
+        const plan = grokPlan(body?.plan);
+        finish(windows ? { status: 'ok', windows, ...(plan && { plan }) } : grokFailure('bad-shape'));
+      });
+    });
+  } catch { return grokFailure('no-binary'); }
+}
+
+export class GrokUsageStateStore {
+  constructor(file) { this.file = file; }
+  record(doc) {
+    if (isForbiddenRealHome(this.file)) return null;
+    const rec = { provider: GROK_SUB_POOL, ...grokUsageState(doc) };
+    mkdirSync(path.dirname(this.file), { recursive: true });
+    const tmp = `${this.file}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, JSON.stringify(rec) + '\n', { mode: 0o600 });
+    renameSync(tmp, this.file);
+    return rec;
+  }
+  lastCheckedMs() {
+    if (isForbiddenRealHome(this.file)) return null;
+    try { return Date.parse(JSON.parse(readFileSync(this.file, 'utf8')).checkedAt); } catch { return null; }
+  }
+}
+
+// A run end bypasses the periodic throttle. If a sample is already underway, take one
+// more after it finishes so the run's final usage is included.
+export function createGrokUsagePoller({
+  limitStore, stateStore, minIntervalMs = GROK_USAGE_POLL_INTERVAL_MS, now = Date.now, env, spawnImpl, timeoutMs,
+} = {}) {
+  const seen = stateStore?.lastCheckedMs?.();
+  let lastAt = Number.isFinite(seen) ? Math.min(seen, now()) : -Infinity;
+  let inflight, pending = false, stopped = false, last = null;
+  async function sample() {
+    do {
+      pending = false;
+      lastAt = now();
+      const res = await fetchGrokUsage({ env, spawnImpl, timeoutMs });
+      if (stopped) break;
+      const at = now();
+      const checkedAt = new Date(at).toISOString();
+      const w = res.windows[0];
+      let doc = { status: 'unknown', reason: res.status, checkedAt };
+      if (w) {
+        try {
+          limitStore?.record({ provider: GROK_SUB_POOL, ...w, source: 'provider' }, at);
+          doc = { status: 'ok', checkedAt, ...w, plan: res.plan };
+        } catch { doc.reason = 'bad-shape'; }
+      }
+      last = grokUsageState(doc);
+      try { stateStore?.record(last); } catch { /* unmatched samples fail closed in limits-read */ }
+    } while (pending && !stopped);
+    return last;
+  }
+  const poll = ({ force = false } = {}) => {
+    if (stopped) return Promise.resolve(last);
+    if (inflight) {
+      if (force) pending = true;
+      return inflight;
+    }
+    if (!force && now() - lastAt < minIntervalMs) return Promise.resolve(last);
+    inflight = sample().finally(() => { inflight = null; });
+    return inflight;
+  };
+  poll.shutdown = () => { stopped = true; };
   return poll;
 }
 

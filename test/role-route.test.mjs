@@ -256,11 +256,17 @@ test("role table: 10 roles, every preferred provider has a ladder and a mode; lo
   for (const [k, r] of Object.entries(ROLE_TABLE)) {
     assert.ok(TIERS.includes(r.tier), k);
     for (const p of r.providers) {
+      if (p === "grok-sub") {
+        assert.equal(k, "review");
+        assert.equal(DEFAULT_TIER_LADDER[p], undefined, "trial only");
+        assert.equal(r.modes[p].modeId, "ask");
+        continue;
+      }
       assert.ok(DEFAULT_TIER_LADDER[p], `${k}/${p} ladder`);
       assert.ok(r.modes[p === "opencode-go" ? O : p]?.modeId, `${k}/${p} mode`);
     }
   }
-  assert.deepEqual(ROLE_TABLE.review.providers, [A, C, OPENCODE_GO_POOL, "codex"]);
+  assert.deepEqual(ROLE_TABLE.review.providers, [A, C, OPENCODE_GO_POOL, "codex", "grok-sub"]);
   for (const n of ["Work Order", "work-order", "WORK_ORDER", " work order "]) assert.equal(lookupRole(n)?.key, "work-order", n);
   assert.equal(lookupRole("review - gemini")?.legacy?.name, "Review - Gemini");
   assert.equal(lookupRole("Art Painter")?.key, "art-painter");
