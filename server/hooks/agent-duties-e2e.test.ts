@@ -2551,6 +2551,35 @@ test(
 );
 
 test(
+  "idea-2687: a no-work handoff reply preserves the last real report, including historical digest entries",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const agents = new Map<string, any>();
+    for (const id of ["done", "failed", "regression"]) {
+      agents.set(id, { id, title: id, cwd: CWD, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } });
+    }
+    const h = harness(agents, { briefRoot, unitBranchState: async () => ({ unit: "u", merged: true }) });
+    try {
+      const now = Date.now();
+      const line = (agent: string, text: string, min: number) =>
+        JSON.stringify({ ts: new Date(now - min * 60_000).toISOString(), agent, type: "done", lane: "vibesquad", text, refs: [agent] }) + "\n";
+      mkdirSync(join(vsHome, "teams", "vibesquad"), { recursive: true });
+      writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
+        line("done", "PASS: merged", 90) + line("failed", "FAIL: tests red", 90) + line("regression", "PASS: shipped", 90) +
+        line("done", "FAIL: Report to Bug26 (rn-123). No new task came with this message.", 5) +
+        line("failed", "PASS: Nothing to do.", 5) + line("regression", "FAIL: Nothing to do with handoff. Tests failed.", 45));
+      h.timelineByAgent.set("done", [{ item: { type: "assistant_message", text: "FAIL: Nothing left for me to do." } }]);
+      await h.onTurnEnded(agents.get("done"));
+      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done").length, 6);
+      const report = await h.sweepDoneWorkersReport({ now });
+      assert.deepEqual(report.archive.map((a: any) => a.id), ["done"]);
+      assert.deepEqual(report.kept.fail.map((a: any) => a.id), ["failed", "regression"]);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
   "idea-2687: sweep reads all pages before applying, deduplicates workers and stops on a broken cursor",
   withEnv(async ({ vsHome, briefRoot }) => {
     const agents = new Map<string, any>();

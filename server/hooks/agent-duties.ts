@@ -1129,6 +1129,15 @@ function hasExplicitFailureCount(text: string): boolean {
   return false;
 }
 
+// Handoff acknowledgements can quote old test counts. They are not a new verdict.
+// Only match the opening statement, never a review verdict or a substantive failure.
+function isNoWorkReport(text: string): boolean {
+  const body = text.trim().replace(/^[*_]*(?:PASS|FAIL|NO-VERDICT)[*_]*\s*[:.—-]\s*/i, "")
+    .replace(/^(?:report (?:for|to) [^.\n]{1,80}\.\s*|[\w-]+,\s*)/i, "");
+  return /^(?:(?:i have|there(?:'s| is)|i did|i['’]ve done)\s+)?(?:nothing(?: (?:left|further|new))?(?: for me)? to (?:do(?! with\b)|wrap up|hand over)|no new (?:task|work|assignment))\b/i.test(body)
+    && !/\b(?:fail(?:ed|ing|ure|ures)?|blocked|error)\b/i.test(body);
+}
+
 /**
  * Deterministic 1-line inline digest for a worker's final assistant message (SPAWN_LEAKS_1213 #5).
  * - Reviewers: copies the exact `PASS|FAIL H/M/L <sha|docs:...>` line byte-for-byte at the front
@@ -1142,6 +1151,7 @@ function hasExplicitFailureCount(text: string): boolean {
 export function formatInlineDigest(last: string, worker?: InlineDigestWorker | null): string | null {
   const raw = String(last ?? "").trim();
   if (!raw) return null;
+  if (!isReviewerAgent(worker) && isNoWorkReport(raw) && !extractVerdictLine(raw)) return null;
   const lines = raw
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -6096,6 +6106,8 @@ ${detail}` : text, refs: [d.setId] };
       }
       const credit = (id: string, e: LogEntry) => {
         const prev = idx.get(id);
+        // Older versions wrote these as FAIL or NO-VERDICT. Keep the previous result and grace clock.
+        if (prev && isNoWorkReport(String(e.text ?? ""))) return;
         if (!prev || Date.parse(e.ts) >= Date.parse(prev.ts) || !Number.isFinite(Date.parse(prev.ts))) idx.set(id, e);
       };
       for (const line of text.split(/\r?\n/)) {
