@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { priceFor } from "../runner/adapters/pricing.mjs";
 import {
-  DEFAULT_TIER_LADDER, ROLE_KEYS, ROLE_PROVIDER_CHAINS, compareRoleRank, effectiveRoleScore, modelRows, registryRow, validateModelRegistry,
+  DEFAULT_TIER_LADDER, GROK_SUB_PREFIX, ROLE_KEYS, ROLE_PROVIDER_CHAINS, compareRoleRank, effectiveRoleScore, modelRows, registryRow, validateModelRegistry,
 } from "../server/provider-registry.mjs";
 import { roleRungs, rankRoleWalk, rankSpill } from "../server/headroom-spill.mjs";
 import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
@@ -33,6 +33,7 @@ test("reviewed 1216 table covers every supported pair and exact primary and web 
   const activeProposals = proposals.filter(proposal => !archived(proposal));
   const pairs = modelRows().flatMap(row => {
     if (row.scoreSource?.startsWith("docs/lanes/usage/MODEL_RESEARCH_1218.md#")) return [];
+    if (row.id === GROK_SUB_PREFIX + "grok-4.7") return []; // Activated after the 1216 scorecard without a score.
     const supported = ROLE_KEYS.filter(key => row.status === "active" &&
       row.bestRoles.some(b => b.role === "*" || b.role === key));
     assert.deepEqual(Object.keys(row.roleScores ?? {}).sort(), supported.sort(), row.id);

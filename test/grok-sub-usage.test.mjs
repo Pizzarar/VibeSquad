@@ -98,11 +98,8 @@ test("atomic state and numeric samples exclude identities and reject untrusted f
   assert.equal(f.chip().limits[0].usedPct, 22.5);
 });
 
-// Inject a future test-only Review rung without changing any trial model or production ladder.
 const roles = { review: { providers: [sub, "codex"], tier: "mid" } };
-const model = "grok-sub/grok-9.9";
-const customRow = { id: model, pool: sub, status: "active", bestRoles: [{ role: "review", stakes: "mid" }] };
-const ladder = { [sub]: { mid: { model, customRow } }, codex: DEFAULT_TIER_LADDER.codex };
+const ladder = DEFAULT_TIER_LADDER;
 function reviewers(usageList, now) {
   return eligibleReviewersForWriter("claude", { caps: [], roles, ladder, usageList, now }).eligible.map(r => r.pool);
 }

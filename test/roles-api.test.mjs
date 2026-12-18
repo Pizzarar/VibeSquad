@@ -16,7 +16,7 @@ import {
 import { buildRolesFromProfiles, loadRoles } from "../server/profiles-v2.mjs";
 import { loadProfiles, saveProfiles, seedDefaultPack } from "../server/profiles.mjs";
 import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
-import { liveRoles, roleMcpExtras, roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
+import { liveRoles, quotaSnapshot, roleMcpExtras, roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { STAKES_VALUES, loadTierLadder } from "../server/stakes-ladder.mjs";
 
 const FIXTURE = new URL("./fixtures/profiles-v1-2026-11-17.json", import.meta.url);
@@ -352,8 +352,10 @@ test("C1: a saved role and ladder change the live spawn config; a v1 home routes
     assert.deepEqual(liveRoles(list, t.profiles), buildRolesFromProfiles(list).roles);
     for (const key of Object.keys(ROLE_TABLE)) {
       for (const stakes of [...STAKES_VALUES, undefined]) {
-        const got = roleSpawnConfig(key, { profiles: list, profilesPath: t.profiles, stakes });
-        const want = roleSpawnProfile(key, { stakes, caps: [], roles: buildRolesFromProfiles(list).roles });
+        const now = Date.now();
+        const got = roleSpawnConfig(key, { profiles: list, profilesPath: t.profiles, stakes, now });
+        const quota = quotaSnapshot([], [], { ignoreDiskCaps: true, profilesPath: t.profiles, role: key, stakes, now });
+        const want = roleSpawnProfile(key, { ...quota, stakes, now, roles: buildRolesFromProfiles(list).roles });
         assert.deepEqual(got.profile, want.profile, `${key} ${stakes}`);
         assert.deepEqual(got.route, want.route, `${key} ${stakes}`);
       }

@@ -22,14 +22,15 @@ const oneLine = (fam) => {
 const landedFamily = (r) => reviewFamilyOf(r.route.provider, r.profile.model);
 
 test("reviewer order per writer family = the Review chain minus the writer's family, no per-family case", () => {
-  assert.deepEqual(CHAIN_FAMS, ["gemini", "claude", goFamily, "minimax", "codex"]);
+  assert.deepEqual(CHAIN_FAMS, ["gemini", "claude", goFamily, "minimax", "codex", "grok"]);
   const want = {
-    claude: ["gemini", goFamily, "minimax", "codex"],
-    gemini: ["claude", goFamily, "minimax", "codex"],
-    deepseek: ["gemini", "claude", goFamily, "minimax", "codex"],
-    codex: ["gemini", "claude", goFamily, "minimax"],
-    [goFamily]: ["gemini", "claude", "minimax", "codex"],
-    minimax: ["gemini", "claude", goFamily, "codex"],
+    claude: ["gemini", goFamily, "minimax", "codex", "grok"],
+    gemini: ["claude", goFamily, "minimax", "codex", "grok"],
+    deepseek: ["gemini", "claude", goFamily, "minimax", "codex", "grok"],
+    codex: ["gemini", "claude", goFamily, "minimax", "grok"],
+    [goFamily]: ["gemini", "claude", "minimax", "codex", "grok"],
+    minimax: ["gemini", "claude", goFamily, "codex", "grok"],
+    grok: ["gemini", "claude", goFamily, "minimax", "codex"],
   };
   for (const [writer, reviewers] of Object.entries(want)) {
     const rule = reviewRuleFor([writer]);
@@ -44,8 +45,8 @@ test("reviewer order per writer family = the Review chain minus the writer's fam
     else assert.equal(landedFamily(r1), reviewers[1], `${writer} with ${reviewers[0]} capped`);
   }
   // Several writer families: every one is excluded.
-  assert.deepEqual(reviewRuleFor(["claude", "gemini"]).reviewers, [goFamily, "minimax", "codex"]);
-  assert.deepEqual(reviewRuleFor("claude+deepseek").reviewers, ["gemini", goFamily, "minimax", "codex"]);
+  assert.deepEqual(reviewRuleFor(["claude", "gemini"]).reviewers, [goFamily, "minimax", "codex", "grok"]);
+  assert.deepEqual(reviewRuleFor("claude+deepseek").reviewers, ["gemini", goFamily, "minimax", "codex", "grok"]);
 });
 
 test("each family self-reviews only once every other chain family is capped (roleSpawnProfile + crossLines)", () => {
@@ -134,7 +135,7 @@ test('"antigravity-cli" (and other route/provider spellings) count as their fami
 });
 
 test("baked notes describe the review rule and point to the live order", () => {
-  const eligibility = "Sol, Neon and Opus can review automatically at Tier A. Grok Build needs an active, privacy-cleared Review fit for automatic routing. Astra and Fable require an authorized model pin for Review.";
+  const eligibility = "Sol, Neon, Opus and Grok Build 4.7 can review automatically at Tier A. Astra and Fable require an authorized model pin for Review.";
   // Keep routing logic and shared ordering prose family-agnostic. The
   // rendered eligibility note names the owner-approved model choices.
   const src = readFileSync(new URL("../server/review-rule.mjs", import.meta.url), "utf8")
@@ -222,7 +223,7 @@ test("Hydrogen restores a separate cheap Gemini line for a Neon writer", () => {
   assert.deepEqual(runnableReviewLines("gemini"), ["neon", "flash"]);
   assert.deepEqual(unrunnableReviewLines("gemini"), []);
   const neon = { models: ["neon"], records: [["neon"]], modelsKnown: true };
-  const r = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: neon }, caps: capsOf(["claude", goFamily, "minimax", "codex"]) });
+  const r = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: neon }, caps: capsOf(["claude", goFamily, "minimax", "codex", "grok"]) });
   assert.equal(r.profile.model, "gemini-4-hydrogen-low");
   assert.equal(r.route.crossLine.mode, "cross");
   const rule = renderReviewRule();
@@ -232,7 +233,7 @@ test("Hydrogen restores a separate cheap Gemini line for a Neon writer", () => {
   assert.match(rule, /logged mode=self, queues a cross-family spot-check after merge/);
   assert.match(rule, /Tier A never lands on the family's weakest line/);
   // A Flash-written scope (neon free, has a rung) does run on Gemini: the text's cross case.
-  const flash = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: oneLine("gemini") }, caps: capsOf(["claude", goFamily, "minimax", "codex"]) });
+  const flash = roleSpawnProfile("Review", { writerFamilies: ["gemini"], crossLines: { gemini: oneLine("gemini") }, caps: capsOf(["claude", goFamily, "minimax", "codex", "grok"]) });
   assert.equal(flash.reviewWaits, undefined);
   assert.equal(flash.route.crossLine.mode, "cross");
 });
