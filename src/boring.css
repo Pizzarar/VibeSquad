@@ -2492,6 +2492,8 @@ html[data-vibe="boring"] .boring-decision-choices {
   gap: 8px;
   flex-wrap: wrap;
 }
+html[data-vibe="boring"] .boring-decision-choice[hidden],
+.phone-actions .boring-decision-choice[hidden] { display: none; }
 html[data-vibe="boring"] .boring-decision-choice {
   display: inline-flex;
   align-items: center;
@@ -3179,15 +3181,28 @@ html[data-vibe="boring"] .boring-waiver-grants {
   list-style: none;
 }
 
-html[data-vibe="boring"] .boring-waiver-grants li {
-  display: flex;
-  flex-wrap: wrap;
+.boring-waiver-chip {
+  display: inline-block;
+  padding: 1px 5px;
+  border: 1px solid currentColor;
+  border-radius: 5px;
+  font-size: 11px;
+  font-weight: 700;
+}
+.boring-waiver-chip[data-scope="lane"] { color: var(--st-attn, #ed9b22); }
+.phone-actions .boring-waiver-grants { padding: 0; list-style: none; }
+.boring-waiver-grants li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
-  justify-content: space-between;
   gap: 6px 12px;
   padding: 8px 0;
   border-block-start: 1px solid var(--border);
 }
+
+.boring-waiver-grants .boring-owner-confirm { grid-column: 1 / -1; }
+.phone-actions .boring-waiver-grants li { grid-template-columns: minmax(0, 1fr); }
+.phone-actions .boring-waiver-grants li > button { justify-self: end; }
 
 html[data-vibe="boring"] .boring-owner-git-refs {
   display: grid;

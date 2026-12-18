@@ -208,6 +208,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   const needsYou = view?.needsYou ?? 0;
   useDecisionRefresh();
   const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
+  const [hasWaivers, setHasWaivers] = useState(false);
   const ownerActions = useOwnerActionItems().length + proposalCount;
   // A failed proposal feed keeps Decide reachable so its error and Retry are never hidden (R3 M).
   const feedError = useProposalStatus() === "error";
@@ -589,7 +590,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
         )}
         <div className="phone-chat">
           <div key="decide" style={{ display: shown === "decide" ? "flex" : "none", flexDirection: "column" }}>
-            <PhoneOwnerActions teamIds={teamIds} nameOf={teamName} />
+            <PhoneOwnerActions views={views} onWaiverAvailability={setHasWaivers} teamIds={teamIds} nameOf={teamName} />
           </div>
           {shown !== "decide" && body}
         </div>
@@ -598,7 +599,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}
         {tab("bugs", SURFACE_LABEL.bugs, bugs.needsYou)}
-        {(ownerActions > 0 || feedError || shown === "decide") && tab("decide", SURFACE_LABEL.decide, ownerActions || (feedError ? 1 : 0))}
+        {(ownerActions > 0 || hasWaivers || feedError || shown === "decide") && tab("decide", SURFACE_LABEL.decide, ownerActions || (feedError ? 1 : 0))}
         {buddyLane && tab("buddy", `@${buddyLane}`)}
       </nav>
     </div>

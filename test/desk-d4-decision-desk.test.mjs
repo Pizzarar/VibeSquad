@@ -19,7 +19,7 @@ const stub = (name, body) => writeFileSync(join(dir, name), `import React from $
 
 const hs = (globalThis.__hs = { slots: [], i: 0 });
 globalThis.__calls = [];
-globalThis.window = { addEventListener() {}, removeEventListener() {}, setInterval: () => 0, clearInterval() {} };
+globalThis.window = { setTimeout: () => 0, clearTimeout() {}, addEventListener() {}, removeEventListener() {}, setInterval: () => 0, clearInterval() {} };
 globalThis.location = { search: "" };
 globalThis.__agents = new Map();
 globalThis.__rosterLoaded = true;
@@ -66,7 +66,7 @@ writeFileSync(join(dir, "decisionFilter.mjs"), transformSync("decisionFilter.ts"
 
 writeFileSync(join(dir, "decisionLogic.mjs"), transformSync("decisionLogic.ts", readFileSync(join(ROOT, "src", "decisionLogic.ts"), "utf8"), { lang: "ts" }).code.replace("./contextChipLogic.ts", "./contextChipLogic.mjs"));
 const ddSrc = readFileSync(join(ROOT, "src", "BoringDecisionDesk.tsx"), "utf8");
-const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc + "\nexport { NewWaiver, grantStatus, waiverScope };", { lang: "tsx", jsx: { runtime: "classic" } })
+const ddCode = transformSync("BoringDecisionDesk.tsx", ddSrc + "\nexport { NewWaiver, ReviewWaivers, grantStatus, waiverScope };", { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
   .replace(/from "react"/, `from "./react-hooks.mjs"`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
@@ -74,7 +74,7 @@ writeFileSync(join(dir, "BoringDecisionDesk.mjs"), ddCode);
 
 const {
   BoringDecisionDesk,
-  NewWaiver, grantStatus, waiverScope,
+  NewWaiver, ReviewWaivers, PhoneOwnerActions, grantStatus, waiverScope,
   useDecisionScope,
   refreshDecisions,
   resetDecisionStoreForTest,
@@ -903,4 +903,59 @@ test("listed promises keep their branches and remaining uses with Eastern expiry
   assert.equal(waiverScope(grant), "Promise · proposal:oak (a, b)");
   assert.match(grantStatus(grant, grant.expires - 6 * 86400000), /partly used · 2 \/ 3 uses left · Expires .*8:00 AM ET · in 6d/);
   assert.match(grantStatus({ ...grant, usesLeft: 3 }), /^unused/);
+});
+
+for (const phone of [false, true]) {
+  test(`${phone ? "Phone" : "Desktop"} Decide opens active waivers, shows earliest expiry and confirms revoke`, async t => {
+    hs.slots = [];
+    t.after(() => { hs.slots = []; });
+    const views = [{ team: { id: "alpha", lanes: [{ id: "desk", name: "Desk UI" }] } }];
+    const now = Date.now();
+    const grants = [
+      { team: "alpha", lane: "desk", id: "wide", scope: "lane", expires: now + 6 * 86400000 },
+      { team: "alpha", lane: "desk", id: "one", branch: "task", expires: now + 2 * 86400000 },
+    ];
+    const deleted = [];
+    let available;
+    const onWaiverAvailability = value => { available = value; };
+    t.mock.method(globalThis, "fetch", async (url, options) => {
+      if (url !== "/__vibesquad/runner/review-waiver") return { ok: true, json: async () => ({ items: [] }) };
+      if (options?.method === "DELETE") deleted.push(JSON.parse(options.body));
+      return { ok: true, json: async () => ({ grants }) };
+    });
+    const props = phone
+      ? walk(PhoneOwnerActions({ views, onWaiverAvailability }), n => n.type === ReviewWaivers)[0].props
+      : { views, result: null, onWaiversChanged() {} };
+    hs.slots = [];
+    const render = () => { hs.i = 0; return ReviewWaivers(props); };
+    const find = type => walk(render(), n => n.type === type);
+    const button = label => find("button").find(n => n.props.children === label).props;
+    assert.equal(find(NewWaiver).length, phone ? 0 : 1);
+    if (!phone) assert.equal(find(NewWaiver)[0].props.disabled, true);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(find("details")[0].props.open, true);
+    assert.match(find("summary")[0].props.children.join(""), /Standing waivers · 2 active · Next expiry .* ET · in 2d/);
+    assert.match(JSON.stringify(find("li")[0]), /LANE.*Desk UI.*writers are all/);
+    if (phone) assert.equal(available, true);
+    else assert.equal(find(NewWaiver)[0].props.disabled, false);
+    button("Revoke").onClick({ currentTarget: {} });
+    assert.equal(button("Revoke").hidden, true);
+    assert.deepEqual(deleted, []);
+    await button("Confirm revoke").onClick();
+    assert.deepEqual(deleted, [{ id: "wide" }]);
+    assert.equal(find("li").length, 1);
+    assert.match(find("summary")[0].props.children.join(""), /1 active/);
+  });
+}
+
+test("waiver list failure keeps the editor disabled and exposes retry", async t => {
+  hs.slots = [];
+  t.after(() => { hs.slots = []; });
+  t.mock.method(globalThis, "fetch", async () => ({ ok: false }));
+  const render = () => { hs.i = 0; return ReviewWaivers({ views: [], result: null }); };
+  render();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(walk(render(), n => n.type === NewWaiver)[0].props.disabled, true);
+  assert.equal(walk(render(), n => n.type === "details")[0].props.open, true);
+  assert.match(JSON.stringify(render()), /Could not load review waivers.*Refresh waivers/);
 });
