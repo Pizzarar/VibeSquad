@@ -1,0 +1,226 @@
+// idea-2764: right-clicking an assistant chat file link adds "Download" and "Attach to Conference room…" to the
+// existing message context menu. Hermetic: fixture runner roster + timeline, mocked fs/read and conference routes,
+// no real app data, no external calls. Needs the built dist (ensureDist) that includes the Timeline change.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { toTimeline } from "../server/backend/runner-backend.mjs";
+import { browserSkipReason, findBrowser, resolvePlaywright, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const SQUAD = "project";
+const CWD = "/workspace/project/worktrees/chat-lane";
+const DOC_PATH = "docs/example.md";
+const DOC_BYTES = Buffer.from("# Example\n\nBytes: café ✓\n", "utf8");
+const agents = [{
+  id: "rn-chat-lane", title: "Chat Lane", status: "idle", cwd: CWD, provider: "codex",
+  labels: { team: SQUAD, lane: "feature", role: "lead" },
+}];
+const teams = [{ id: SQUAD, name: "Project", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "feature", name: "Feature" }] }, { id: "elsewhere", name: "Elsewhere", lanes: [{ id: "hub", name: "Hub", hub: true }, { id: "feature", name: "Feature" }] }];
+const room = (id, title, extra = {}) => ({
+  id, title, squad: SQUAD, lineup: [], finalizer: 0, slate: "", slateFlagged: false, archived: false,
+  docs: [], roundCount: 1, status: "done", ...extra,
+});
+const ROOMS = [
+  room("room-idle", "Idle room"),
+  room("room-fresh", "Fresh room", { roundCount: 0, status: undefined }),
+  room("room-running", "Running room", { status: "running" }),
+  room("room-archived", "Archived room", { archived: true }),
+  room("room-other", "Other squad room", { squad: "elsewhere" }),
+];
+const ELIGIBLE = ["room-idle", "room-fresh"];
+const EXCLUDED_TITLES = ["Running room", "Archived room", "Other squad room"];
+
+function timelineEvents() {
+  const events = [];
+  const add = (type, fields) => events.push({ type, seq: events.length, ts: 1700000000000 + events.length, ...fields });
+  add("input", { text: "Where is the example?", owner: true });
+  add("output", { text: [
+    "Docs: `docs/example.md` is the example.",
+    "Source: `src/main.ts` and the folder `docs/`.",
+    "Link: [site](https://example.test/page).",
+    "Plain assistant text with no file.",
+  ].join("\n\n") });
+  add("turn_done");
+  return events;
+}
+
+const pw = resolvePlaywright();
+const exe = findBrowser();
+
+async function openChat(t, fn, { viewport = { width: 1280, height: 800 }, readStatus = 200, addDocStatus = 200, rooms = ROOMS, toolRow = false, addDocDelayMs = 0, roomGetDelayMs = 0 } = {}) {
+  const unavailable = browserSkipReason({ pw, exe });
+  if (unavailable) return t.skip(unavailable);
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
+    const state = { toolRows: toolRow ? (Array.isArray(toolRow) ? [...toolRow] : [DOC_PATH]) : [], reads: [], guards: [], addDocs: [], rounds: [], posts: [], listQueries: [], errors: [], other: [], readStatus, addDocStatus, addDocDelayMs, roomGetDelayMs };
+    const { page } = await openPage({
+      url: null,
+      contextOptions: { viewport, colorScheme: "dark", acceptDownloads: true },
+      initScript: `
+        localStorage.setItem("vs.vibePicked", "1");
+        localStorage.setItem("vs.firstRunDone", "1");
+        localStorage.setItem("vs.prefs.v1", JSON.stringify({"app.theme": "dark"}));
+        class FixtureEventSource {
+          constructor() {
+            window.emitRunner = event => this.onmessage({ data: JSON.stringify(event) });
+            setTimeout(() => {
+              this.onopen();
+              window.emitRunner({ kind: "roster", agents: ${JSON.stringify(agents)} });
+            }, 0);
+          }
+          close() {}
+        }
+        window.EventSource = FixtureEventSource;
+      `,
+      routeHandlers: [
+        ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
+        [/\/__vibesquad\/log(?:\?|$)/, (route) => route.fulfill({ json: [] })],
+        ["**/__vibesquad/first-run/status", (route) => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/health", (route) => route.fulfill({ json: { ok: true, lanEnabled: false } })],
+        ["**/__vibesquad/runner/status", (route) => route.fulfill({ json: { enabled: true } })],
+        [/\/runner\/agents\/[^/]+\/timeline\?/, (route) => route.fulfill({ json: { entries: [...toTimeline(timelineEvents()), ...(state.toolRows.map((filePath, i) => ({ timestamp: "2023-11-14T22:13:30.000Z", seqStart: 90 + i, seqEnd: 90 + i, item: { type: "tool_call", callId: `t-read-${i}`, name: "Read", status: "completed", detail: { type: "read", filePath } } })))], hasOlder: false } })],
+        [/\/__vibesquad\/fs\/read\?/, (route) => {
+          const url = new URL(route.request().url());
+          state.reads.push({ cwd: url.searchParams.get("cwd"), path: url.searchParams.get("path") });
+          state.guards.push(url.searchParams.get("guard"));
+          if (state.readStatus !== 200) return route.fulfill({ status: state.readStatus, json: { error: "boom" } });
+          return route.fulfill({ status: 200, body: DOC_BYTES, headers: { "content-type": "text/markdown", "x-vs-size": String(DOC_BYTES.length), "x-vs-modified": new Date().toISOString() } });
+        }],
+        [/\/__vibesquad\/conference\//, async (route) => {
+          const req = route.request();
+          const url = new URL(req.url());
+          if (req.method() !== "GET") state.posts.push({ method: req.method(), path: url.pathname });
+          if (req.method() === "GET" && url.pathname.endsWith("/rooms")) {
+            state.listQueries.push(url.searchParams.get("squad"));
+            // Like the real server: only the requested squad's rooms (running/archived ones still come back).
+            return route.fulfill({ json: { ok: true, rooms: rooms.filter((r) => r.squad === url.searchParams.get("squad")) } });
+          }
+          const one = /\/rooms\/([^/]+)$/.exec(url.pathname);
+          if (req.method() === "GET" && one) {
+            if (state.roomGetDelayMs) await new Promise((r) => setTimeout(r, state.roomGetDelayMs));
+            const r = rooms.find((x) => x.id === decodeURIComponent(one[1]));
+            return route.fulfill({ json: { ok: true, room: { ...r, rounds: [] } } });
+          }
+          const docs = /\/rooms\/([^/]+)\/docs$/.exec(url.pathname);
+          if (req.method() === "POST" && docs) {
+            const body = JSON.parse(req.postData() ?? "{}");
+            state.addDocs.push({ roomId: decodeURIComponent(docs[1]), ...body });
+            if (state.addDocDelayMs) await new Promise((r) => setTimeout(r, state.addDocDelayMs));
+            if (state.addDocStatus !== 200) return route.fulfill({ status: state.addDocStatus, json: { ok: false, error: "Doc limit reached" } });
+            return route.fulfill({ json: { ok: true, room: room(decodeURIComponent(docs[1]), "x"), doc: { id: "doc-1", name: body.name, chars: body.text?.length ?? 0, addedAt: new Date().toISOString(), enabled: true, pinned: false, sentInRound: null } } });
+          }
+          if (/\/round$/.test(url.pathname)) state.rounds.push(url.pathname);
+          return route.fulfill({ json: { ok: true } });
+        }],
+      ],
+    });
+    page.on("pageerror", (error) => state.errors.push(error.message));
+    // Any non-GET request that is not a conference write (e.g. a runner config / mode change) is recorded.
+    page.on("request", (rq) => { if (rq.method() !== "GET" && !/\/__vibesquad\/conference\//.test(rq.url())) state.other.push({ method: rq.method(), url: rq.url(), body: rq.postData() ?? "" }); });
+    await page.goto(`${baseUrl}/?team=${SQUAD}&agent=rn-chat-lane`);
+    const timeline = page.locator(".timeline");
+    await timeline.locator(".tl-assistant").first().waitFor();
+    const menu = page.getByTestId("custom-context-menu");
+    const docLink = timeline.locator(".tl-assistant .tl-file-link", { hasText: DOC_PATH }).first();
+    await docLink.waitFor();
+    await fn({ page, timeline, menu, docLink, state });
+    assert.deepEqual(state.errors, []);
+  });
+}
+
+const menuLabels = async (menu) => (await menu.getByRole("menuitem").allTextContents()).map((s) => s.trim());
+const dialogOf = (page) => page.getByRole("dialog", { name: /Attach to Conference room/i });
+
+
+async function attachFromLink(page, menu, link) {
+  await link.focus();
+  await page.keyboard.press("ContextMenu");
+  await menu.getByRole("menuitem", { name: /^Attach to Conference room/ }).click();
+}
+const hidePane = (page) => page.addStyleTag({ content: ".timeline-col { display: none !important; }", });
+
+test("v2-2: regrouping tool rows keeps the dialog, its error and retry; focus returns to the same pane, not <body>", { timeout: 120_000 }, async (t) => {
+  await openChat(t, async ({ page, timeline, menu, state }) => {
+    const link = timeline.getByTestId("tl-tool-row").first().locator(".bt-target .tl-file-link").first();
+    await link.waitFor();
+    const original = await link.elementHandle();
+    await attachFromLink(page, menu, link);
+    const dialog = dialogOf(page);
+    await dialog.waitFor();
+    await dialog.getByLabel("Conference room").selectOption("room-idle");
+    await dialog.getByRole("button", { name: /^Attach/ }).click();
+    await dialog.getByRole("button", { name: "Attaching…" }).waitFor();
+    state.toolRows.push("docs/other.md");
+    await page.evaluate(() => window.emitRunner({ kind: "timeline", agentId: "rn-chat-lane" }));
+    await page.waitForFunction((el) => !el.isConnected, original); // the row really was replaced by the group
+    await dialog.getByTestId("chat-file-attach-error").waitFor();
+    assert.equal(await dialog.isVisible(), true, "dialog survived the regroup");
+    state.addDocStatus = 200;
+    await dialog.getByRole("button", { name: "Attach", exact: true }).click();
+    await dialog.waitFor({ state: "detached" });
+    assert.equal(state.addDocs.length, 2);
+    await page.waitForTimeout(100);
+    const where = await page.evaluate(() => { const a = document.activeElement; return { tag: a?.tagName, inPane: !!a?.closest(".timeline-col") }; });
+    assert.notEqual(where.tag, "BODY");
+    assert.equal(where.inPane, true, "focus returned inside the source pane");
+  }, { toolRow: ["docs/tool-only.md"], addDocDelayMs: 800, addDocStatus: 400 });
+});
+
+test("v2-3: focus returns to the invoking link after Escape", { timeout: 120_000 }, async (t) => {
+  await openChat(t, async ({ page, menu, docLink }) => {
+    await docLink.focus();
+    await page.keyboard.press("ContextMenu");
+    await menu.getByRole("menuitem", { name: /^Attach to Conference room/ }).click();
+    const dialog = dialogOf(page);
+    await dialog.waitFor();
+    await page.keyboard.press("Escape");
+    await dialog.waitFor({ state: "detached" });
+    await page.waitForFunction(() => document.activeElement?.getAttribute("data-vs-file") === "docs/example.md");
+  });
+});
+
+test("v2-4: hiding the pane (CSS, still mounted) closes an open menu and an open dialog; nothing is read or written", { timeout: 120_000 }, async (t) => {
+  await openChat(t, async ({ page, menu, docLink, state }) => {
+    await docLink.click({ button: "right" });
+    await menu.waitFor();
+    await hidePane(page);
+    await menu.waitFor({ state: "detached" });
+    assert.equal(state.reads.length, 0);
+    assert.deepEqual(state.posts, []);
+  });
+  await openChat(t, async ({ page, menu, docLink, state }) => {
+    await attachFromLink(page, menu, docLink);
+    const dialog = dialogOf(page);
+    await dialog.waitFor();
+    await dialog.getByLabel("Conference room").selectOption("room-idle");
+    await hidePane(page);
+    await dialog.waitFor({ state: "detached" });
+    assert.deepEqual(state.addDocs, [], "no write after the pane was hidden");
+  });
+});
+
+test("v2-5: a pending Attach whose pane is hidden during the room GET never posts", { timeout: 120_000 }, async (t) => {
+  await openChat(t, async ({ page, menu, docLink, state }) => {
+    await attachFromLink(page, menu, docLink);
+    const dialog = dialogOf(page);
+    await dialog.waitFor();
+    await dialog.getByLabel("Conference room").selectOption("room-idle");
+    await dialog.getByRole("button", { name: /^Attach/ }).click();
+    await hidePane(page);
+    await page.waitForTimeout(1200);
+    assert.deepEqual(state.addDocs, []);
+  }, { roomGetDelayMs: 700 });
+});
+
+test("v2-6: a structured tool path with trailing whitespace downloads that exact file name", { timeout: 120_000 }, async (t) => {
+  await openChat(t, async ({ page, timeline, menu, state }) => {
+    const link = timeline.getByTestId("tl-tool-row").first().locator(".bt-target .tl-file-link").first();
+    await link.waitFor();
+    assert.equal(await link.getAttribute("data-vs-file"), "docs/notes.md ");
+    await link.focus();
+    await page.keyboard.press("ContextMenu");
+    const dl = page.waitForEvent("download");
+    await menu.getByRole("menuitem", { name: "Download" }).click();
+    await dl;
+    assert.equal(state.reads.at(-1).path, "docs/notes.md ");
+    assert.equal(state.guards.at(-1), "download");
+  }, { toolRow: [CWD + "/docs/notes.md "] });
+});
