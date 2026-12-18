@@ -762,8 +762,8 @@ test(
 
 const row = (id, usedPct) => ({ id, status: "ok", usedPct, remainingPct: 100 - usedPct });
 
-test("idea-2731: only a provider switch gives a disabled hint when Astra cannot route", withEnv(async ({ dir }) => {
-  const model = "gpt-6.3-astra";
+test("idea-2731: only a provider switch gives a disabled hint when Sol cannot route", withEnv(async ({ dir }) => {
+  const model = "gpt-6.2-sol";
   const review = (mode, disabled = []) => {
     const profilesPath = join(dir, `${mode}-${disabled.length}.json`);
     writeFileSync(profilesPath, JSON.stringify({ providers: { disabled, modelModes: { [model]: mode } } }));
@@ -786,7 +786,7 @@ test("idea-2731: only a provider switch gives a disabled hint when Astra cannot 
 }));
 
 test("idea-2731: a provider-wide restriction cannot be lifted by activating the review model", withEnv(async ({ dir }) => {
-  const manual = { "gpt-6.3-astra": "manual-only" };
+  const manual = { "gpt-6.2-sol": "manual-only" };
   for (const [mode, modelModes] of [["manual-only", {}], ["manual-only", manual], ["off", manual]]) {
     const profilesPath = join(dir, `provider-${mode}-${Object.keys(modelModes).length}.json`);
     const providers = { modes: { codex: mode }, modelModes };
@@ -820,7 +820,7 @@ test("idea-2731: runner and family aliases disable review pools and keep the re-
 }));
 
 test("idea-2731: Tier A role and legacy waits distinguish a manual-only rung from a disabled provider", withEnv(async () => {
-  const providers = { disabled: ["agy-claude"], modelModes: { "gpt-6.3-astra": "manual-only" } };
+  const providers = { disabled: ["agy-claude"], modelModes: { "gpt-6.2-sol": "manual-only" } };
   writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES, providers }));
   const h = harness({
     usage: [row("antigravity-cli", 100), row("codex", 10), row("claude", 10)],
@@ -832,7 +832,7 @@ test("idea-2731: Tier A role and legacy waits distinguish a manual-only rung fro
       await assert.rejects(h.spawn({ provider: "antigravity-cli" }, { labels }), e => {
         assert.equal(e.code, "REVIEW_WAITS_WRITER_FAMILY", e.message);
         assert.match(e.message, /antigravity-cli capped/);
-        assert.match(e.message, /codex: Tier A review rung gpt-6\.3-astra is manual-only/);
+        assert.match(e.message, /codex: Tier A review rung gpt-6\.2-sol is manual-only/);
         assert.match(e.message, /pin it with owner\/Overlord approval or set it active/);
         assert.doesNotMatch(e.message, /codex (disabled|capped)|re-enable codex/);
         return true;
@@ -1552,7 +1552,7 @@ test("2217 roleSpawnProfile: any non-Claude family uncapped -> today's routing (
     assert.equal(r.route.claudeCross, undefined, why);
   }
   const codex = route(["opus", "sonnet", "haiku"], ["antigravity-cli"]);
-  assert.deepEqual([codex.route.provider, codex.profile.model, codex.route.claudeCross], ["codex", "gpt-6.3-astra", undefined]);
+  assert.deepEqual([codex.route.provider, codex.profile.model, codex.route.claudeCross], ["codex", "gpt-6.2-sol", undefined]);
   const self = route(["opus", "sonnet", "haiku"], CLAUDE_REVIEW_CAPS);
   assert.equal(self.route.provider, "claude");
   assert.equal(self.route.claudeCross.mode, "self");

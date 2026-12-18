@@ -28,6 +28,9 @@ test("reviewed 1216 table covers every supported pair and exact primary and web 
   const lines = readFileSync(new URL("../" + path, import.meta.url), "utf8").split(/\r?\n/);
   const proposals = lines.slice(176, 273).map(cells);
   const anchors = lines.slice(276, 291).map(cells);
+  const archived = ([id, role]) => id === "gpt-6.3-astra" && role === "review";
+  assert.deepEqual(proposals.filter(archived), [["gpt-6.3-astra", "review", "73", "web", "0", "2026-12-11"]]);
+  const activeProposals = proposals.filter(proposal => !archived(proposal));
   const pairs = modelRows().flatMap(row => {
     if (row.scoreSource?.startsWith("docs/lanes/usage/MODEL_RESEARCH_1218.md#")) return [];
     const supported = ROLE_KEYS.filter(key => row.status === "active" &&
@@ -35,9 +38,9 @@ test("reviewed 1216 table covers every supported pair and exact primary and web 
     assert.deepEqual(Object.keys(row.roleScores ?? {}).sort(), supported.sort(), row.id);
     return supported.map(key => row.id + "/" + key);
   });
-  assert.equal(pairs.length, 97);
-  assert.deepEqual(proposals.map(([id, key]) => id + "/" + key).sort(), pairs.sort());
-  for (const [id, key, score, basis, n, asOf] of proposals) {
+  assert.equal(pairs.length, 96);
+  assert.deepEqual(activeProposals.map(([id, key]) => id + "/" + key).sort(), pairs.sort());
+  for (const [id, key, score, basis, n, asOf] of activeProposals) {
     const row = registryRow(id);
     const { scoreSource, ...entry } = effectiveRoleScore(row, key, normal);
     assert.deepEqual(entry, { score: Number(score), basis, n: Number(n), asOf }, id + "/" + key);
