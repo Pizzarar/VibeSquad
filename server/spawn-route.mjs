@@ -35,7 +35,7 @@ import { poolIds, roleRungs, spillRefusal } from "./headroom-spill.mjs";
 //   read-only and the server refuses legacy writes that would change a role (roles-api.mjs legacyProfilesConflict).
 import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
-import { readRoutingModes, isModelAutoDisabled, disabledFamilies, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
+import { readRoutingModes, effectiveModelMode, isModelAutoDisabled, disabledRoutePools, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
 import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue } from "./provider-registry.mjs";
 import {
@@ -88,25 +88,30 @@ export function runnerProviderOf(family) {
 }
 
 export function disabledRoutes(profilesPath) {
-  const disabled = disabledFamilies({ profilesPath });
-  for (const [id, pool] of Object.entries(ROUTE_POOLS)) {
-    if (disabled.has(pool.runner)) disabled.add(id);
-  }
-  return disabled;
+  return disabledRoutePools({ profilesPath });
 }
 
 // Cross-line review may use the writer's family only when no independent
 // automatic review route remains. A single disabled model does not close a
 // pool that still has a suitable alternative.
-export function disabledReviewRoutes(stakes, profilesPath) {
-  const disabled = disabledRoutes(profilesPath);
+export function reviewRouteAvailability(stakes, profilesPath) {
+  const unavailable = disabledRoutes(profilesPath);
   const routingModes = readRoutingModes({ profilesPath });
+  const withoutModelModes = { routingModes: { modes: routingModes.modes } };
+  const manualRungs = new Map();
   const tier = stakesTier(stakes) ?? "mid";
   for (const [pool, levels] of Object.entries(DEFAULT_TIER_LADDER)) {
+    if (unavailable.has(pool)) continue;
     const candidates = roleRungs(pool, tier, "review", levels[tier]);
-    if (candidates.length && candidates.every(c => isModelAutoDisabled(pool, c.model, { routingModes }))) disabled.add(pool);
+    if (!candidates.length || candidates.some(c => !isModelAutoDisabled(pool, c.model, { routingModes }))) continue;
+    unavailable.add(pool);
+    // Suggest activating a model only when removing modelModes would open its rung.
+    const manual = candidates.find(c => effectiveModelMode(pool, c.model, { routingModes }) === "manual-only"
+      && !isModelAutoDisabled(pool, c.model, withoutModelModes));
+    if (manual) manualRungs.set(pool, manual.model);
   }
-  return disabled;
+  // Admission needs the union. Only provider settings justify a providers.disabled hint.
+  return { unavailable, routingModes, tier, manualRungs };
 }
 
 /**
@@ -270,7 +275,8 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   // Keep disabled routes out of the walk even when every enabled route is
   // capped. Preserve the original order for the review wait explanation.
   const disabled = disabledRoutes(profilesPath);
-  const reviewDisabled = writers.length ? disabledReviewRoutes(stakes, profilesPath) : disabled;
+  const availability = writers.length ? reviewRouteAvailability(stakes, profilesPath) : undefined;
+  const reviewDisabled = availability?.unavailable ?? disabled;
   const capList = caps instanceof Set || Array.isArray(caps) ? [...caps] : Object.keys(caps ?? {}).filter((k) => caps[k]);
   const softList = softCaps instanceof Set || Array.isArray(softCaps) ? [...softCaps] : Object.keys(softCaps ?? {}).filter((k) => softCaps[k]);
   const preferCapped = Boolean(fam && (disabled.has(fam) || capList.some((c) => routeProviderFamily(c) === fam)));
@@ -347,7 +353,7 @@ export function roleSpawnProfile(hint, { action, targetBranch, callerTeam, calle
   }
   const independentReviewWait = (exclusions = {}) => {
     const blocked = order.map(routeProviderFamily).filter(pool => Object.hasOwn(exclusions, pool) || reviewDisabled.has(pool));
-    const waits = splitReviewWaits(blocked, exclusions, { disabledProviders: [...reviewDisabled] });
+    const waits = splitReviewWaits(blocked, exclusions, availability);
     let kind = "capped";
     if (!waits.waitingOn.length) {
       if (waits.reservedOn) kind = "reserved";

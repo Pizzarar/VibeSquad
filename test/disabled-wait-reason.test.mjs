@@ -10,6 +10,12 @@ test("splitDisabledWaits separates disabled from capped, order kept", () => {
   assert.deepEqual(splitDisabledWaits(["opencode"], { disabledProviders: [] }), { waitingOn: ["opencode"], disabledOn: [] });
 });
 
+test("a disabled model family covers its hosted route without disabling the runner", () => {
+  assert.deepEqual(splitDisabledWaits(["agy-claude", "antigravity-cli"], { disabledProviders: ["claude"] }), {
+    waitingOn: ["antigravity-cli"], disabledOn: ["agy-claude"],
+  });
+});
+
 test("only-disabled wait says so and says what to do", () => {
   const t = formatReviewWaits({ writer: ["gemini"], waitingOn: [], disabledOn: ["claude"] });
   assert.match(t, /claude disabled \(providers\.disabled, not a quota cap\)/);

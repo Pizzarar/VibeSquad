@@ -754,6 +754,87 @@ test(
 
 const row = (id, usedPct) => ({ id, status: "ok", usedPct, remainingPct: 100 - usedPct });
 
+test("idea-2731: only a provider switch gives a disabled hint when Astra cannot route", withEnv(async ({ dir }) => {
+  const model = "gpt-6.3-astra";
+  const review = (mode, disabled = []) => {
+    const profilesPath = join(dir, `${mode}-${disabled.length}.json`);
+    writeFileSync(profilesPath, JSON.stringify({ providers: { disabled, modelModes: { [model]: mode } } }));
+    return roleSpawnProfile("Review", { profilesPath, stakes: "tierA-security", writerFamilies: ["claude", "gemini"] });
+  };
+  assert.equal(review("active").profile.model, model);
+  for (const mode of ["manual-only", "off"]) {
+    const { profile, reviewWaits } = review(mode);
+    assert.equal(profile, null);
+    assert.equal(reviewWaits.kind, "ineligible");
+    assert.deepEqual(reviewWaits.waitingOn, []);
+    assert.equal(reviewWaits.disabledOn, undefined);
+    assert.match(reviewWaits.structuralReasons.codex, mode === "off" ? /no active rung/ : /manual-only/);
+    if (mode === "off") assert.doesNotMatch(formatReviewWaits(reviewWaits), /pin it/);
+  }
+  const { reviewWaits } = review("manual-only", ["codex"]);
+  assert.deepEqual(reviewWaits.disabledOn, ["codex"]);
+  assert.match(formatReviewWaits(reviewWaits), /codex disabled \(providers\.disabled/);
+  assert.doesNotMatch(formatReviewWaits(reviewWaits), /manual-only/);
+}));
+
+test("idea-2731: a provider-wide restriction cannot be lifted by activating the review model", withEnv(async ({ dir }) => {
+  const manual = { "gpt-6.3-astra": "manual-only" };
+  for (const [mode, modelModes] of [["manual-only", {}], ["manual-only", manual], ["off", manual]]) {
+    const profilesPath = join(dir, `provider-${mode}-${Object.keys(modelModes).length}.json`);
+    const providers = { modes: { codex: mode }, modelModes };
+    writeFileSync(profilesPath, JSON.stringify({ providers }));
+    const { profile, reviewWaits } = roleSpawnProfile("Review", {
+      profilesPath, stakes: "tierA-security", writerFamilies: ["claude", "gemini"],
+    });
+    assert.equal(profile, null);
+    assert.deepEqual(reviewWaits.waitingOn, []);
+    assert.doesNotMatch(formatReviewWaits(reviewWaits), /manual-only|pin it/);
+    if (mode === "off") assert.deepEqual(reviewWaits.disabledOn, ["codex"]);
+    else assert.match(reviewWaits.structuralReasons.codex, /no active rung/);
+  }
+}));
+
+test("idea-2731: runner and family aliases disable review pools and keep the re-enable hint", withEnv(async ({ dir }) => {
+  for (const disabled of [["opencode", "codex"], ["kimi", "openai"]]) {
+    const profilesPath = join(dir, `${disabled[0]}.json`);
+    writeFileSync(profilesPath, JSON.stringify({ providers: { disabled } }));
+    const { profile, reviewWaits } = roleSpawnProfile("Review", {
+      profilesPath, stakes: "normal", writerFamilies: ["claude", "gemini"],
+    });
+    assert.equal(profile, null);
+    assert.deepEqual(reviewWaits.waitingOn, []);
+    assert.deepEqual(reviewWaits.disabledOn, [OPENCODE_GO_POOL, "codex"]);
+    assert.equal(reviewWaits.kind, "disabled");
+    const message = formatReviewWaits(reviewWaits);
+    assert.match(message, /opencode-go disabled .*codex disabled .*re-enable opencode-go \/ codex/);
+    assert.doesNotMatch(message, /manual-only|no active rung/);
+  }
+}));
+
+test("idea-2731: Tier A role and legacy waits distinguish a manual-only rung from a disabled provider", withEnv(async () => {
+  const providers = { disabled: ["agy-claude"], modelModes: { "gpt-6.3-astra": "manual-only" } };
+  writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES, providers }));
+  const h = harness({
+    usage: [row("antigravity-cli", 100), row("codex", 10), row("claude", 10)],
+    cappedProviders: { "antigravity-cli": { capped: true } },
+  });
+  try {
+    for (const profile of ["Review", "UX Review", "Review - Gemini"]) {
+      const labels = LABELS(profile, { stakes: "tierA-invariant", [WRITER_FAMILY_LABEL]: "claude" });
+      await assert.rejects(h.spawn({ provider: "antigravity-cli" }, { labels }), e => {
+        assert.equal(e.code, "REVIEW_WAITS_WRITER_FAMILY", e.message);
+        assert.match(e.message, /antigravity-cli capped/);
+        assert.match(e.message, /codex: Tier A review rung gpt-6\.3-astra is manual-only/);
+        assert.match(e.message, /pin it with owner\/Overlord approval or set it active/);
+        assert.doesNotMatch(e.message, /codex (disabled|capped)|re-enable codex/);
+        return true;
+      }, profile);
+    }
+  } finally {
+    h.stop();
+  }
+}));
+
 test("idea-2601: role and legacy review refusals only show the binding quota reset", t => withEnv(async () => {
   t.mock.method(Date, "now", () => Date.parse("2026-12-19T22:32:05.000Z"));
   const dispatchSlots = createDispatchSlots();

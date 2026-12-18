@@ -17,7 +17,7 @@ export { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal } from ".
 import path from "node:path";
 import { isTemporaryExclusion } from "./headroom-spill.mjs";
 import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
-import { bindingQuotaWindows, isProviderDisabled, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
+import { bindingQuotaWindows, disabledRoutePools, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 import { normalizeStakes, stakesTier, reviewModelRequiresTierA } from "./stakes-ladder.mjs";
@@ -1430,7 +1430,8 @@ export function familyCapDetail(routeFamily, { usageList = [], capMap = {}, role
 export function splitDisabledWaits(families, opts = {}) {
   const waitingOn = [];
   const disabledOn = [];
-  for (const f of families ?? []) (isProviderDisabled(f, opts) ? disabledOn : waitingOn).push(f);
+  const disabled = disabledRoutePools(opts);
+  for (const f of families ?? []) (disabled.has(f) ? disabledOn : waitingOn).push(f);
   return { waitingOn, disabledOn };
 }
 
@@ -1453,9 +1454,13 @@ export function splitReviewWaits(families, exclusions = {}, opts = {}) {
   const { waitingOn: enabled, disabledOn } = splitDisabledWaits([...pools], opts);
   const waitingOn = [], reservedOn = [], structural = [];
   for (const f of enabled) {
-    const reason = exclusions[f];
-    if (reason === "disabled") disabledOn.push(f);
-    else if (isTemporaryExclusion(reason)) reservedOn.push(f);
+    // Legacy spill also uses "disabled" for model restrictions. Provider switches were split out first.
+    const manual = opts.manualRungs?.get(f);
+    const reason = opts.unavailable?.has(f) || exclusions[f] === "disabled" ? "inactive-or-role-tier" : exclusions[f];
+    if (manual) {
+      const tier = opts.tier === "top" ? "Tier A" : opts.tier;
+      structural.push([f, `${tier} review rung ${manual} is manual-only (pin it with owner/Overlord approval or set it active)`]);
+    } else if (isTemporaryExclusion(reason)) reservedOn.push(f);
     else if (STRUCTURAL_REVIEW_REASONS.has(reason)) structural.push([f, STRUCTURAL_REVIEW_REASONS.get(reason)]);
     else waitingOn.push(f);
   }
