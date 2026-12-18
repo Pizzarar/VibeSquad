@@ -452,16 +452,17 @@ const providerEntries = {
         }),
         bestRoles: roles(
         ["implement", "mid", "medium"], ["review", "normal", "medium"],
+        ...["top", "tierA-security", "tierA-invariant"].map(stakes => ["review", stakes, "high"]),
         ...CODEX_ADDED_ROLES.map(role => [role, "mid", "medium"]),
         ...CODEX_COORDINATORS.map(role => [role, "top", "high"]),
         ["pre-check", "cheap", "low"],
-      ), source: "Routing conference 12-13 and owner approval ny-3828fe3dd0452e678f16: coordinator and worker fallback" },
+      ), source: "Routing conference 12-13 and ny-3828fe3dd0452e678f16: coordinator and worker fallback. Owner 12-18: Tier A Review." },
       { id: "gpt-6.3-astra", family: "codex", pool: "codex", priceRef: "gpt-6.3-astra", status: "active", retireDate: null, lateFor: CODEX_COORDINATORS,
-        ...prior(87, "2026-12-11", { lead: 78, brainstorm: 76, implement: 86, review: 73 }),
+        ...prior(87, "2026-12-11", { lead: 78, brainstorm: 76, implement: 86 }),
         bestRoles: roles(
-        ...["implement", "review", ...CODEX_COORDINATORS].flatMap(role =>
+        ...["implement", ...CODEX_COORDINATORS].flatMap(role =>
           ["top", "tierA-security", "tierA-invariant"].map(stakes => [role, stakes, "high"])),
-      ), source: "ROLE_FIT_MAP and Astra A1/A5: Tier A Implement, Review and coordinators" },
+      ), source: "ROLE_FIT_MAP and Astra A1/A5: Tier A Implement and coordinators. Owner 12-18: manual Review." },
       { id: "gpt-6.2-astra", family: "codex", pool: "codex", priceRef: "gpt-6.2-astra", status: "off", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213: superseded by GPT-6.3 Astra" },
       { id: "gpt-6.1-terra", family: "codex", pool: "codex", priceRef: "gpt-6.1-terra", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_RESEARCH_1213: OpenAI API pricing" },
       { id: "gpt-6.1-sol", family: "codex", pool: "codex", priceRef: "gpt-6.1-sol", status: "trial", retireDate: null, bestRoles: [], source: "MODEL_CENSUS_1212 listed" },
@@ -1019,12 +1020,15 @@ function topReviewAllowed(pool, model) {
   return line !== weakest && (!reviewLines.length || reviewLines.includes(line) || tierAArms.includes(line));
 }
 
+const ASTRA_REVIEW_MODEL = /(?:^|\/)(?:gpt-[\d.]+-)?astra(?=$|-|\[)/i;
+
 // Stored orders may include retired pools. Keep custom providers and unknown user models,
 // but never let a registered model cross a role boundary or enter via an inactive row.
 export function automaticRung(pool, tier, role, model, requestedTier = tier, row = routingRow(pool, model)) {
   // A stored ladder must not turn an unlisted CLI id into an automatic
   // subscription route while all of the catalog rows are still trials.
   if (pool === GROK_SUB_POOL && (!row || !Object.hasOwn(PROVIDERS.grok.roleModes, role))) return false;
+  if (role === "review" && (isExplicitOnlyModel(model) || ASTRA_REVIEW_MODEL.test(String(model ?? "").trim()))) return false;
   if (role === "review" && (tier === "top" || requestedTier === "top") && !topReviewAllowed(pool, model)) return false;
   if (ROUTE_POOLS[pool]?.direct && (role === "lead" || role === "brainstorm")) return false;
   if (row) return !isRegionGated(row) && row.status === "active" && row.pool === pool && !!rungFit(row, tier, role, requestedTier);
