@@ -39,6 +39,12 @@ const ENV_FOR = { lane: "VS_LANE", team: "VS_TEAM", role: "VS_ROLE", profile: "V
 const CLAUDE_PERMISSION_MODES = new Set(["default", "acceptEdits", "plan", "bypassPermissions", "dontAsk", "auto"]);
 const STATUS = { starting: "initializing", queued: "initializing", running: "running", idle: "idle", parked: "idle", exited: "closed", lost: "closed", unknown: "idle" };
 
+function callerSpawnLabels(labels) {
+  const copy = { ...labels };
+  for (const key of HOOK_ONLY_SPAWN_LABELS) delete copy[key];
+  return copy;
+}
+
 // A "turn-progress" event proves a turn ran (assistant output / tool call / status running|idle / usage / turn_done /
 // permission / session / resume_fallback). Everything else is setup, lifecycle or noise: meta / stderr / raw / limit
 // (the runner's NON_PROGRESS_EVENTS) plus the events the runner appends directly (created/input/status starting|queued|parked/
@@ -1172,13 +1178,10 @@ export class RunnerBackend {
       try { await this.rc.requireRunning(); } finally { mark("req"); }
       // before("agent.create"): the plugin's prompt layering + spawn guard, in-process so every spawn path (UI, MCP, vs CLI) gets it.
       config = { ...config };
-      // idea-1205: vs.route is the spawn hook's own record of the route it took (HOOK_ONLY_SPAWN_LABELS); a caller's value
-      // (any path: MCP, vs CLI, UI, a respawn or successor copying old labels) is dropped here, before the hook stamps its own.
-      // idea-1214: so is vs.spawn-configured (set below only when the hook ran), or enforceProfileAfterSpawn would skip its backstop.
-      if (HOOK_ONLY_SPAWN_LABELS.some((k) => k in labels)) {
-        labels = { ...labels };
-        for (const k of HOOK_ONLY_SPAWN_LABELS) delete labels[k];
-      }
+      // The hook falls back to config.labels and can merge both sources. Strip
+      // caller stamps from each before the hook writes its own trusted labels.
+      labels = callerSpawnLabels(labels);
+      if (config.labels != null) config.labels = callerSpawnLabels(config.labels);
       if (PROVIDER_ALIASES[config.provider]) config.provider = PROVIDER_ALIASES[config.provider]; // the plugin's antigravity-cli guard keys on the canonical id
       let host;
       try { host = await this.hookHost(); } finally { mark("hh"); }

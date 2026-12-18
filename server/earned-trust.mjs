@@ -84,9 +84,13 @@ function* lines(file, reasons) {
 // Read just the created event for discovery, never parse prompts as evidence.
 function created(file, buffer) {
   const fd = openSync(file, "r");
+  const limit = buffer.length;
   try {
     let end = 0;
-    while (end < buffer.length) {
+    while (true) {
+      // Finish an oversized first line solely to identify its unit. Keep the
+      // shared discovery buffer small and never promote a retry in its place.
+      if (end === buffer.length) buffer = Buffer.concat([buffer], end * 2);
       const n = readSync(fd, buffer, end, Math.min(16384, buffer.length - end));
       if (!n) break;
       const newline = buffer.subarray(end, end + n).indexOf(10);
@@ -99,7 +103,7 @@ function created(file, buffer) {
       console.warn(`earned-trust: missing creation event ${basename(file)}`);
       return;
     }
-    return event;
+    return { event, oversized: end > limit };
   } finally { closeSync(fd); }
 }
 
@@ -112,10 +116,10 @@ function collectUnits(home) {
     for (const name of names.sort()) {
       if (!/^rn-[\w-]+\.jsonl$/.test(name) || seen.has(name)) continue;
       const file = join(dir, name);
-      const event = created(file, buffer);
-      if (!event) continue;
+      const opening = created(file, buffer);
+      if (!opening) continue;
       seen.add(name);
-      const { meta = {}, provider, model, cwd, ts } = event;
+      const { meta = {}, provider, model, cwd, ts } = opening.event;
       const { labels = {} } = meta;
       if (labels["vs.shadow-trial"] || labels["vs.shadow"] || labels.shadow || labels.digestFor) continue;
       const agent = { ...meta, labels, provider, model: meta.model ?? model, cwd, id: name.slice(0, -6), file, at: iso(ts) };
@@ -130,8 +134,8 @@ function collectUnits(home) {
       // Resolve explicit plan/docs targets before recording any scope or
       // lane conflicts. An absent or unclear verdict still counts as an attempt.
       if (review) {
-        agent.notes = [];
-        agent.reply = firstReply(agent, agent.notes);
+        agent.notes = opening.oversized ? ["unknown-first-attempt"] : [];
+        if (!opening.oversized) agent.reply = firstReply(agent, agent.notes);
         if (agent.reply?.kind === "non-code") continue;
       }
       const id = key("unit", team, branch.toLowerCase());

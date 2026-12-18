@@ -9,7 +9,7 @@ import { PassThrough } from "node:stream";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Runner, agentEnv, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from "../runner/runner.mjs";
+import { HOOK_ONLY_SPAWN_LABELS, Runner, agentEnv, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from "../runner/runner.mjs";
 import { createServer as createRunnerServer, hubLaneReader, teamLogWriter, writeDiscovery } from "../runner/server.mjs";
 import { createClaudeAdapter } from "../runner/adapters/claude.mjs";
 import { createAcpAdapter } from "../runner/adapters/acp.mjs";
@@ -1210,7 +1210,7 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
   } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
 });
 
-test("idea-2746: only the spawn hook can mark a Review as a shadow", async () => {
+test("idea-2746: only the spawn hook can mark a Review as a shadow, including through config.labels", async () => {
   const s = await squad();
   try {
     const home = tmp();
@@ -1218,21 +1218,29 @@ test("idea-2746: only the spawn hook can mark a Review as a shadow", async () =>
     const client = new RunnerClient({ home, env: {} });
     const caller = { id: s.ids.lead, token: s.runner.tokensById.get(s.ids.lead) };
     const keys = ["vs.shadow-trial", "vs.shadow", "shadow"];
-    const labels = Object.fromEntries(keys.map(key => [key, "forged"]));
-    const config = { provider: "claude", cwd: process.cwd(), title: "Review" };
-    const spawn = async stamps => {
+    const forged = Object.fromEntries(HOOK_ONLY_SPAWN_LABELS.map(key => [key, "forged"]));
+    const config = { provider: "claude", cwd: process.cwd(), title: "Review", labels: { profile: "Review", ...forged } };
+    const spawn = async (labels, stamps, as) => {
       const hooks = { before: async (_name, { request }) => {
-        for (const key of keys) assert.equal(request.labels?.[key], undefined, key);
-        return { ...request, labels: { ...request.labels, ...stamps } };
+        for (const key of HOOK_ONLY_SPAWN_LABELS) {
+          assert.equal(request.labels?.[key], undefined, key);
+          assert.equal(request.config.labels?.[key], undefined, key);
+        }
+        const input = request.labels ?? request.config.labels;
+        assert.equal(input.profile, "Review");
+        return { ...request, labels: { ...input, ...stamps } };
       } };
       const backend = new RunnerBackend({ client, hooks, whosHere: async () => {} });
-      const agent = await backend.createAgent({ config, labels, caller });
+      const agent = await backend.createAgent({ config, labels, caller: as });
       return s.runner.status(agent.id).meta.labels;
     };
-    const ordinary = await spawn({});
-    const shadow = await spawn(Object.fromEntries(keys.map(key => [key, "group-id"])));
+    const ordinary = await spawn({}, {}, caller);
+    const owner = await spawn({}, {});
+    const shadow = await spawn({ profile: "Review", ...forged }, Object.fromEntries(keys.map(key => [key, "group-id"])), caller);
+    for (const record of [ordinary, owner]) {
+      for (const key of HOOK_ONLY_SPAWN_LABELS) assert.equal(record[key], key === "vs.spawn-configured" ? "1" : undefined, key);
+    }
     for (const key of keys) {
-      assert.equal(ordinary[key], undefined, key);
       assert.equal(shadow[key], "group-id", key);
       assert.deepEqual(protectedMetaIn({ labels: { [key]: "1" } }), ["labels." + key]);
     }

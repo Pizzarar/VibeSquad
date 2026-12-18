@@ -52,7 +52,8 @@ function fixture(t) {
       "vs.review-base": range.base, "vs.review-writers": "codex",
     } : {};
     const events = [{ type: "created", ts, provider, model, cwd: join(home, "worktrees", "Example", branch),
-      meta: { profile, team: "squad", lane, role: "worker", labels: { stakes, ...stamped, ...labels } } }];
+      meta: { profile, team: "squad", lane, role: "worker", labels: { stakes, ...stamped, ...labels } },
+      systemPrompt: opts.systemPrompt }];
     if (opts.switchModel) events.push({ type: "meta", ts, patch: { model: opts.switchModel } });
     for (const text of [reply, ...(opts.replies ?? [])]) {
       if (!text) continue;
@@ -120,26 +121,54 @@ test("a caller's shadow label cannot hide a failed first Review behind a passing
   const f = fixture(t);
   // Feed the actual spawn payload into replay. Persisted shadow stamps are
   // trusted, so filtering only when reading history would be too late.
-  let created;
+  const created = [];
   const client = {
     requireRunning: async () => {},
     request: async (method, path, body) => {
       if (method === "POST") {
         assert.equal(path, "/agents");
-        const id = f.unit(1, { labels: body.meta.labels, reply: "FAIL 1/0/0 " + f.normal.tip });
-        created = { ...body, id };
+        const id = f.unit(created.length + 1, { labels: body.meta.labels, reply: "FAIL 1/0/0 " + f.normal.tip });
+        created.push({ ...body, id });
       }
-      return created;
+      return created.at(-1);
     },
   };
-  const backend = new RunnerBackend({ client, hooks: false, buildPrefix: async () => "", whosHere: async () => {} });
-  await backend.createAgent({ config: { provider: "claude", title: "Review", cwd: f.home },
-    labels: { "vs.shadow-trial": "1", "vs.shadow": "1", shadow: "1" }, caller: { id: "lead", token: "test" } });
-  f.review(1, { ts: at(2) });
-  const [record] = (await f.read()).records;
-  assert.equal(record.reviewerId, created.id);
-  assert.equal(record.verdict, "FAIL");
-  assert.equal(record.clean, false);
+  const backend = hooks => new RunnerBackend({ client, hooks, buildPrefix: async () => "", whosHere: async () => {} });
+  const config = { provider: "claude", title: "Review", cwd: f.home };
+  const caller = { id: "lead", token: "test" };
+  const forged = { "vs.shadow-trial": "1", "vs.shadow": "1", shadow: "1", "vs.route": "forged", "vs.claude-cross": "forged" };
+  await backend(false).createAgent({ config, labels: forged, caller });
+  // Normal Review hooks return labels from the config when top-level labels are empty.
+  const hooks = { before: async (_name, { request }) => ({ ...request,
+    labels: { ...(request.labels ?? request.config.labels), "vs.review-evidence": "usage" } }) };
+  await backend(hooks).createAgent({ config: { ...config, labels: { profile: "Review", stakes: "normal", ...forged } }, labels: {}, caller });
+  assert.equal(created[1].meta.labels["vs.review-evidence"], "usage");
+  for (const { meta } of created) {
+    for (const key of Object.keys(forged)) assert.equal(meta.labels[key], undefined, key);
+  }
+  f.review(1, { ts: at(3) });
+  f.review(2, { ts: at(4) });
+  const { records } = await f.read();
+  assert.deepEqual(records.map(r => r.reviewerId), created.map(a => a.id));
+  for (const record of records) {
+    assert.equal(record.verdict, "FAIL");
+    assert.equal(record.clean, false);
+  }
+});
+
+test("an oversized opening event excludes the first Review even when a passing retry follows", async t => {
+  const f = fixture(t);
+  f.unit(1);
+  const id = f.unit(2, { archive: true, systemPrompt: "x".repeat(2 ** 20), reply: "FAIL 1/0/0 " + f.normal.tip });
+  f.review(2, { ts: at(3) });
+  const { records, groups } = await f.read();
+  assert.equal(records.length, 2);
+  assert.equal(records[0].clean, true);
+  assert.equal(records[1].reviewerId, id);
+  assert.ok(records[1].excludedReasons.includes("unknown-first-attempt"));
+  assert.equal(records[1].eligible, false);
+  assert.equal(records[1].clean, false);
+  assert.equal(groups[0].streak, 0);
 });
 
 test("a changed tip or missing verdict on re-review excludes even a clean first PASS", async t => {
