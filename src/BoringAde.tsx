@@ -41,6 +41,9 @@ import { BoringReturnView } from "./BoringReturnView";
 import { useDeviceRole, useUserName } from "./userName";
 import { UsageDashboard } from "./UsageDashboard";
 import { BoringStationBar } from "./BoringStationBar";
+import { BoringShellV2, usePlainAttribute, useSchedulerStatus, useShellMode } from "./BoringShellV2";
+import { spendSummary } from "./shellV2Logic";
+import { useLaneStages } from "./LaneStageBadges";
 import { ContextChip } from "./ContextChip";
 import { ThinkingSpacePill } from "./ThinkingSpacePill";
 import { applyFromConversation } from "./ApplyToPromiseSheet";
@@ -540,6 +543,11 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   // P3 (idea-1000): ?lane= names a feature lane's empty card (+ ?role=lead: its Lead card); a lane the view doesn't have is its Overview.
   const [urlLane0] = useState(() => (urlKeys0?.lane && view && boringLaneKnown(view, urlKeys0.lane) ? urlKeys0.lane : null));
   const owner = useDeviceRole() === "owner";
+  const [shell, setShell] = useShellMode();
+  const shellV2 = shell === "v2";
+  usePlainAttribute();
+  const schedulerFeed = useSchedulerStatus(shellV2 && owner);
+  const laneStages = useLaneStages(shellV2);
   const ownerName = useUserName();
   const [decisionProject, setDecisionProject] = useState<string | null>(url0?.decisionProject ?? null);
   const [mode, setMode] = useState<Mode>(() => {
@@ -1221,9 +1229,17 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   const pendingAttention = portfolioAttention.filter(({ item }) => isCountedAttention(item));
   const decideCount = pendingAttention.length + decisionScope.portfolioItems.length;
   // B13b: the living sky reacts to Squad state; an asleep project is always idle.
+  // Shell v2 (U3): a frame over the same state. Flipping it only changes what is drawn around the workspace.
+  const shellProject = mode === "home" || !selView ? null : { id: selView.team.id, name: selView.team.name || selView.team.id };
+  const shellLaneId = mode === "chat" && sel.laneId && !sel.laneId.startsWith("_") ? sel.laneId : null;
+  const shellLaneName = (projectId: string, laneId: string) => {
+    const v = allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase());
+    const lane = v?.team.lanes?.find(item => item.id === laneId);
+    return lane?.name || laneId;
+  };
   const squadState: "idle" | "busy" = view && !activeAsleep && (view.running ?? 0) > 0 ? "busy" : "idle";
   return (
-    <div className="boring-app" data-testid="boring-app" data-squad-state={squadState}>
+    <div className="boring-app" data-testid="boring-app" data-squad-state={squadState} data-shell={shellV2 ? "v2" : undefined}>
       {removingPin && <RemoveTeamDialog pin={removingPin.pin} displayName={removingPin.name} noun="lane" returnTo={removingPin.returnTo} onClose={() => setRemovingPin(null)} />}
       <BoringStationBar selection={sel} crumbs={crumbs}
         projectCrumb={!opening && !!selView && (mode === "project" || mode === "chat" || mode === "usage")}
@@ -1240,7 +1256,16 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         onLane={() => {
           if (currentConv && view) openLane(view, currentConv);
           else if (selectedLaneId === "_bugs") pickBugs();
-        }} />
+        }}
+        spend={shellV2 ? (owner ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : null) : undefined}
+        onShellV2={shellV2 ? undefined : () => setShell("v2")} />
+      {shellV2 && <BoringShellV2 project={shellProject} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
+        laneLabel={shellLaneName}
+        projectLabel={projectId => allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase())?.team.name || projectId} owner={owner} feed={schedulerFeed} stages={laneStages} onClassic={() => setShell("classic")}
+        onOpenLane={(projectId, laneId) => {
+          const v = allViews.find(item => item.team.id.toLowerCase() === projectId.toLowerCase());
+          if (v) openHomeLane(v, laneId, boringSidebarModel(v, now));
+        }} />}
       {ownerCanLeave && shellDialog === "leave" && <BoringLeaveSheet onClose={closeShellDialog} />}
       {owner && shellDialog === "return" && (
         <dialog ref={returnDialog} className="boring-return-overlay" role="dialog" aria-modal="true"
