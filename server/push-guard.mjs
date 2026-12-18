@@ -28,7 +28,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
-import { entryVerdict, evaluateMergeVerdicts, formatVerdictOverrides, formatVerdictRefusal, isUnitMergeSubject, latestRecordedVerdict, newestVerdict, runnerRecordVerdict } from "./verdict.mjs";
+import { entryVerdict, evaluateMergeVerdicts, formatVerdictOverrides, formatVerdictRefusal, isUnitMergeSubject, latestRecordedVerdict, newestVerdict, reviewTurnText, runnerRecordVerdict } from "./verdict.mjs";
 
 export const GUARDED_REFS = Object.freeze(["refs/heads/master", "refs/heads/main"]);
 export const HOOKS_PATH = ".githooks";
@@ -368,7 +368,7 @@ function headLooksLikeReview(file) {
  * (server not yet restarted onto the writer) and a re-tasked reviewer's later turn that was never digested. Candidates: `ids`
  * (the digested reviewers of unattested `done` entries naming a tip, always read), plus every runner log modified since the
  * oldest tip's commit time whose created meta mentions a review. A candidate counts only when its folded record is a reviewer
- * (isReviewerAgent) of one of `squads`, and its last assistant message (the text `vs verdict` reads) has a verdict line whose
+ * (isReviewerAgent) of one of `squads`, and its final turn (the text `vs verdict` reads) has a verdict line whose
  * hash `resolve` maps to exactly the tip (verdict.mjs runnerRecordVerdict). Returns Map tip -> the newest such verdict.
  */
 export async function readRunnerVerdicts({ tips = [], home = verdictHome(), squads = [], resolve, tipTime, ids = [], env = process.env } = {}) {
@@ -382,10 +382,8 @@ export async function readRunnerVerdicts({ tips = [], home = verdictHome(), squa
   const forced = new Set((ids ?? []).map((id) => String(id ?? "").trim()).filter((id) => RUNNER_FILE_RE.test(`${id}.jsonl`)));
   if (since === null && !forced.size) return out;
   let rb;
-  let tools;
   try {
     rb = await import("./backend/runner-backend.mjs");
-    tools = await import("./mcp/tools.mjs");
   } catch (err) {
     process.stderr.write(`vs verdict gate: runner store reader unavailable (${String(err?.message ?? err).split("\n")[0]}); attested digests only\n`);
     return out;
@@ -437,7 +435,7 @@ export async function readRunnerVerdicts({ tips = [], home = verdictHome(), squa
       const agent = rb.finishFold(id, fold, runnerDir, env, null);
       const team = squadDir(agent?.labels?.team);
       if (!agent || !team || !teams.has(team)) continue;
-      const lastMessage = tools.lastAssistantText(rb.toTimeline(events), Infinity);
+      const lastMessage = reviewTurnText(rb.toTimeline(events)) ?? "";
       const low = lastMessage.toLowerCase();
       const hit = want.filter((t) => low.includes(t.slice(0, 7)));
       if (!hit.length) continue;
