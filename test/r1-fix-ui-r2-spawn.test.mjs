@@ -50,6 +50,7 @@ function harness() {
   const spawn = async (req, base = {}) => {
     const labels = { team: "vibesquad", lane: "vibesquad", role: "worker", profile: req.profile, ...base, ...req.labels };
     const config = { cwd: CWD, provider: req.provider, ...(req.model ? { model: req.model } : {}) };
+    if (/review/i.test(req.profile)) labels.writer = "glm";
     return inspectSpawn(routingFixture(before.get("agent.create")), { config, labels });
   };
   // Paseo: the hook gets only {config, env} (no labels). env = spawnEnvFor(labels), exactly what src/paseo.ts sends.
@@ -57,6 +58,7 @@ function harness() {
     const labels = { team: "vibesquad", lane: "vibesquad", role: "worker", profile: req.profile, ...base, ...req.labels };
     const config = { cwd: CWD, provider: req.provider, ...(req.model ? { model: req.model } : {}) };
     const env = { ...spawnEnvFor(labels), VS_LANE: "vibesquad", VS_TEAM: "vibesquad" };
+    if (/review/i.test(req.profile)) env.VS_WRITER_FAMILY = "glm";
     return inspectSpawn(routingFixture(before.get("agent.create")), { config, env });
   };
   return { stop, spawn, spawnEnvOnly };

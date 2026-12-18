@@ -135,7 +135,7 @@ import {
 } from "../provider-registry.mjs";
 import { createReviewWaivers } from "../review-waiver.mjs";
 import { inspectReview, matchReviewWaiver, promiseWriters, reviewStamp } from "../review-risk.mjs";
-import { loadWriterEvidence } from "../review-writer-evidence.mjs";
+import { defaultGit, loadRangeWriterFamilies, loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
@@ -2989,7 +2989,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // idea-1517 (@per V1): a Review spawn never routes into its writer's provider family. Writer families = UNION of
         // spawn_worker's stamp (vs.writer-family / VS_WRITER_FAMILY: the caller's explicit writer labels only), any explicit
         // writer label here, and the branch (label or worktree cwd) -> implementer runs in the agent list (archived too).
-        // Unknown: today's chain, and the route metric says review-writer=unknown.
+        // When runs do not explain the range, its credits only exclude families from routing.
         // Security (tierA): the stamp (label or env twin) is caller-reachable on other spawn paths, so it is never trusted
         // alone: it only ADDS families to the branch record, which is always re-read here (resolveWriterFamilies unions).
         // H2 (rn-946125579299): a Review spawn by any route: the requested name (role or old name) OR the profile the hook
@@ -3056,6 +3056,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           const got = await resolveWriterFamilies({
             labels: writerLabels, cwd, agents: loadAgents, promise,
+            rangeWriters: (explainedTip: string) => loadRangeWriterFamilies(cwd, writerLabels, risk?.tip, defaultGit, explainedTip),
             // idea-1782/1785: only runs that wrote the branch (or the reviewed range: a review-base / review-range label)
             // count, judged from git commits + the runner's own logs; unreadable evidence = every run on the branch counts.
             evidence: ({ branch, base, runs }: { branch: string; base: string; runs: any[] }) =>
@@ -3086,9 +3087,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           for (const t of [...invalidWriterTokens(reqLabels), ...invalidWriterTokensOf(env?.[WRITER_FAMILY_ENV]), ...((got as any).invalid ?? [])]) {
             if (!invalidWriter.includes(t)) invalidWriter.push(t);
           }
-          if (invalidWriter.length) {
+          // Empty exclusions would leave the whole chain open, including legacy profiles and pins.
+          if (invalidWriter.length || !got.families.length) {
             const name = requestedProfileName || matchedProfile?.name || "Review";
-            const text = formatInvalidWriterRefusal(got.families, invalidWriter);
+            const text = invalidWriter.length ? formatInvalidWriterRefusal(got.families, invalidWriter)
+              : "writer family unknown. Relabel the writer run with the reviewed branch or unit, or supply reviewRange=base..tip with author credits.";
             logProfileMetric(reqLabels, cwd, `review-writer: refused ${name} writer-family-unknown invalid=${invalidWriter.map((t) => t || "?").join("+")} writer=${got.families.join("+") || "unknown"} source=${got.source}`, []);
             throw Object.assign(new Error(`refused ${name} spawn: ${text}`), { spawnRefused: true, code: "REVIEW_WAITS_WRITER_FAMILY" });
           }
@@ -3799,11 +3802,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
             family: ROUTE_POOLS[landedRoute]?.direct ? landedRoute : skippedHostedPool ? directRoute : "",
             softReason: roleRoute?.route?.softReason || softFailoverReason || "",
             writerSkip: roleRoute?.route?.writerSkip || "",
-            reviewWriter: reviewWriter
-              ? reviewWriter.families.length
-                ? `${reviewWriter.source}:${reviewWriter.families.join("+")}`
-                : "unknown"
-              : "",
+            reviewWriter: reviewWriter ? `${reviewWriter.source}:${reviewWriter.families.join("+")}` : "",
           });
           const spill = roleRoute?.route?.spill ?? legacySpill;
           if (spill) {
@@ -4270,7 +4269,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // Direct hook callers (e.g. scheduler dispatch) can already bind a
         // verdict range. Never overwrite it or mark it as Usage-only, since
         // toAgent hides the entire stamp. Keep delta labels for Usage.
-        const normalEvidence = risk?.stakes === "normal" && risk.tip && reviewWriter &&
+        // Exclusions inferred from unverified identities are not writer attribution for Usage.
+        const normalEvidence = risk?.stakes === "normal" && risk.tip && reviewWriter && !reviewWriter.unresolved &&
           !("vs.review-base" in reqLabels || "vs.review-tip" in reqLabels) &&
           isReviewerAgent({ labels: reqLabels, title, profile: requestedProfileName || matchedProfile?.name });
         if (normalEvidence && risk && reviewWriter) {
