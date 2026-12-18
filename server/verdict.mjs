@@ -175,10 +175,12 @@ function effectiveVerdict(text) {
   if (fail) return fail;
   if (malformedFail) return null;
   // Preserve lone legacy lines for display. Among multiple PASS attempts only
-  // complete numeric lines count, and two such lines are still ambiguous.
+  // complete numeric lines count. Distinct spellings can fold to the same counts.
   if (entries.length === 1) return entries[0];
-  const passes = entries.filter(typedReview);
-  return passes.length === 1 ? passes[0] : null;
+  const [first, ...rest] = entries.filter(typedReview);
+  if (!first) return null;
+  const line = first.line.trim();
+  return rest.every(entry => entry.line.trim() === line) ? first : null;
 }
 
 /** A typed review from the reviewer's own final. Legacy letters and path-only docs

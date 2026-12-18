@@ -696,13 +696,56 @@ test("idea-2718: skip malformed PASS lines without losing FAIL precedence or tar
   assert.equal(gate("PASS 0/0/4 aaaaaaa (draft)\n" + pass).line, pass);
 });
 
+test("idea-2727: repeated PASS lines agree across the gate, digest, watch and recorded review", () => {
+  const tip = "b".repeat(40);
+  for (const line of ["PASS 0/0/2 bbbbbbb", "PASS 0/0/0/2 aaaaaaa..bbbbbbb"]) {
+    for (const lastMessage of [`${line}\nNotes\n${line}`, `${line}  \r\nNotes\r\n\t${line} \t`]) {
+      const gate = evaluateVerdictGate({ agent: reviewer, lastMessage, tip });
+      assert.equal(gate.code, GATE_EXIT.pass);
+      assert.equal(gate.line, line);
+      const digest = digestVerdictText({ workerText: lastMessage, digestText: "PASS: clean", reviewer: true });
+      assert.equal(digest.text, line + " — clean");
+      assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }).line, line);
+      assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage, tip }).line, line);
+      assert.equal(itemVerdict({ kind: "agent", final: lastMessage }), itemVerdict({ kind: "agent", final: line }));
+    }
+  }
+});
+
+test("idea-2727: matching first and last lines cannot hide a conflicting verdict", () => {
+  const tip = "b".repeat(40);
+  const pass = "PASS 0/0/2 aaaaaaa..bbbbbbb";
+  for (const other of [
+    "PASS 0/0/3 aaaaaaa..bbbbbbb", "PASS 0/0/0/2 aaaaaaa..bbbbbbb",
+    "PASS 0/0/2 ccccccc..bbbbbbb", "PASS 0/0/2 aaaaaaa..ccccccc",
+    "PASS  0/0/2 aaaaaaa..bbbbbbb",
+  ]) {
+    const lastMessage = [pass, other, pass].join("\n");
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.noVerdict, other);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }), null);
+    assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).noVerdict, true);
+  }
+  const fail = "FAIL 0/0/2 aaaaaaa..bbbbbbb";
+  const lastMessage = [pass, fail, pass].join("\n");
+  assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.fail);
+  assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).verdictLine, fail);
+});
+
+test("idea-2727: repeated PASS still requires the reviewed tip and a reviewer", () => {
+  const lastMessage = "PASS 0/0/0 bbbbbbb\nPASS 0/0/0 bbbbbbb";
+  const agent = { labels: { profile: "Implement" } };
+  assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip: "aaaaaaa" }).code, GATE_EXIT.staleHash);
+  assert.equal(evaluateVerdictGate({ agent, lastMessage, tip: "bbbbbbb" }).code, GATE_EXIT.notReviewer);
+  assert.equal(attestedVerdict({ worker: agent, workerText: lastMessage }), null);
+});
+
 test("unparseable, ambiguous or partial verdicts never yield a binding PASS", () => {
   const tip = "a".repeat(40);
   const pass = "PASS 0/0/0 aaaaaaa";
   for (const lastMessage of [
     "", "Reported R2 PASS (aaaaaaa)", "PASS 0/0 aaaaaaa", "PASS H aaaaaaa",
     "PASS 999999999999999999/0/0 aaaaaaa", pass + "..", pass + "...bbbbbbb", pass + "..HEAD",
-    pass + "-dirty", pass + "/foo", "**" + pass, pass + " FAIL", pass + "\nFAIL no counts", pass + "\n" + pass,
+    pass + "-dirty", pass + "/foo", "**" + pass, pass + " FAIL", pass + "\nFAIL no counts",
     pass + "\nPASS 0/0/1 bbbbbbb", "PASS 0/0/0 plan:" + "a".repeat(63),
   ]) {
     assert.equal(reviewVerdict(lastMessage), null, lastMessage);
