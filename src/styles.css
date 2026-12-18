@@ -7332,3 +7332,9 @@ html[data-vibe="boring"] .re-actions .btn:disabled { border: 1px solid transpare
 @media (max-width: 640px) {
   .model-mode-row { grid-template-columns: minmax(0, 1fr); }
 }
+/* Chat file actions (Attach to Conference room): native modal <dialog> shell, transparent so the existing .modal-back/.modal look is unchanged. */
+dialog.cfa-dialog { border: 0; padding: 0; margin: 0; background: transparent; color: inherit; max-width: none; max-height: none; width: 100vw; height: 100vh; inset: 0; overflow: visible; }
+dialog.cfa-dialog::backdrop { background: transparent; }
+/* Disabled Attach reads as unavailable by colour (muted text on a flat surface), never by opacity. */
+:root:root dialog.cfa-dialog .btn.ok:disabled,
+html[data-vibe="boring"] dialog.cfa-dialog .btn.ok:disabled { opacity: 1; background: color-mix(in srgb, var(--muted) 16%, var(--panel)); background-image: none; border: 1px solid color-mix(in srgb, var(--muted) 40%, transparent); color: var(--muted); box-shadow: none; text-shadow: none; cursor: not-allowed; }

@@ -3,7 +3,7 @@ import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, r
 import { stat } from "node:fs/promises";
 import { isMediaNoise } from "./media-noise.mjs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 export { isMediaNoise };
 
@@ -443,9 +443,31 @@ export function fsList(cwd, rel) {
   }
 }
 
-export function fsRead(cwd, rel, max = FS_READ_MAX) {
+const isHiddenSeg = (s) => s.startsWith(".") && s !== "." && s !== "..";
+const extOf = (p) => (/\.([^./\\]+)$/.exec(p)?.[1] ?? "").toLowerCase();
+
+/**
+ * Chat file actions (guard = "attach" | "download"): the requested path AND the symlink-resolved target (relative to the
+ * workspace) must be visible (no dot segment), and the target's extension must be allowed: attach = md/markdown/txt on
+ * both; download = the target keeps the extension of the requested link. Returns an error object or null.
+ */
+function guardRead(cwd, rel, real, guard) {
+  const target = relative(realOr(cwd), real).split(sep).filter(Boolean);
+  if (rel.split("/").some(isHiddenSeg) || target.some(isHiddenSeg)) return { error: "not found", status: 404 };
+  const want = extOf(rel);
+  const got = extOf(target.at(-1) ?? "");
+  if (guard === "attach" ? !(ATTACH_EXT.has(want) && ATTACH_EXT.has(got)) : want !== got) return { error: "file type not allowed", status: 403 };
+  return null;
+}
+const ATTACH_EXT = new Set(["md", "markdown", "txt"]);
+
+export function fsRead(cwd, rel, max = FS_READ_MAX, guard = "") {
   const r = resolveInCwd(cwd, rel);
   if (r.error) return r;
+  if (guard) {
+    const bad = guardRead(cwd, r.rel, r.real, guard);
+    if (bad) return bad;
+  }
   try {
     const st = statSync(r.real);
     if (!st.isFile()) return { error: "not a file", status: 400 };
@@ -521,8 +543,10 @@ export function handleFsRead(req, res, roots, sendJson, worktreesFor, labelFor =
     if (c.error) return sendJson(res, c.status ?? 400, { ok: false, error: c.error });
     const asked = Number(params.get("max"));
     const max = Number.isFinite(asked) && asked > 0 ? Math.min(asked, FS_READ_MAX) : FS_READ_MAX;
-    let r = fsRead(c.cwd, params.get("path") ?? "", max);
-    if (r.error && r.status === 404 && worktreesFor) {
+    // guard=attach|download: chat file actions. Cwd-only (never a sibling worktree) and symlink-target checked.
+    const guard = ["attach", "download"].includes(params.get("guard")) ? params.get("guard") : "";
+    let r = fsRead(c.cwd, params.get("path") ?? "", max, guard);
+    if (r.error && r.status === 404 && worktreesFor && !guard) {
       const alt = findInWorktrees(c.cwd, params.get("path") ?? "", worktreesFor(c.cwd));
       if (alt.ambiguous) {
         const rel = normalizeRel(params.get("path") ?? "").rel;
