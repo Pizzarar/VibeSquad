@@ -25,7 +25,7 @@ import { RefLink } from "./RefPopover";
 import { openRightDockTab } from "./RightDock";
 import { perfEndPainted, perfSendEvent } from "./perf";
 import { TIMELINE_FILTERS, adjacentPrompt, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, type SearchLocation, type TimelineFilter, type TimelinePrompt } from "./timelineFilter";
-import { BARE_NAME_RE, BARE_PATH_RE, bareNamesVersion, isAbsInlinePath, isLocalHref, localLinkTarget, literalClickTarget, lookupBareName, parseFileToken, parseInlineCodePath, subscribeBareNames } from "./fileLinks";
+import { BARE_NAME_RE, isBareNameToken, BARE_PATH_RE, bareNamesVersion, isAbsInlinePath, isLocalHref, localLinkTarget, literalClickTarget, lookupBareName, parseFileToken, parseInlineCodePath, subscribeBareNames } from "./fileLinks";
 import { toolStartsExpanded, usePref } from "./prefs";
 import { TOOL_OUTPUT_FOLD_LINES, diffStats, foldLines, formatDuration, summarizeTools, toolDurationMs, toolKind, toolTarget } from "./toolRows";
 import { groupToolRuns, isFailedTool, isRunExpanded, isSubAgentTool, toggleRunExpanded, toolRunToggleKey, type ToolRunGroup } from "./toolRuns";
@@ -317,7 +317,7 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
       const icwd = agentId ? getAgentCwd(agentId) : undefined;
       let tgt = parseInlineCodePath(m[7], icwd);
       let bareHit: string | null | undefined;
-      if (tgt && !tgt.isDir && !tgt.path.includes("/") && agentId && !isAbsInlinePath(m[7])) {
+      if (tgt && !tgt.isDir && agentId && isBareNameToken(m[7])) { // classified from the original token, never the normalised path
         const hit = lookupBareName(agentId, icwd, tgt.path);
         bareHit = hit;
         tgt = hit ? { ...tgt, path: hit } : null;
@@ -759,6 +759,7 @@ function SummaryWithLinks({ text, cwd, rawPath }: { text: string; cwd?: string; 
   // A structured tool path (the producer's own filePath) is parsed once, literally; the same value feeds the click and the file actions.
   const lit = typeof rawPath === "string" ? parseLiteral(rawPath, cwd) : null;
   if (lit) return <button className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(lit, cwd)} onClick={() => openFileTarget({ path: lit.rel, line: null, isDir: false })}>{text}</button>;
+  if (typeof rawPath === "string") return <span className="muted">{text}</span>; // a structured path that fails its literal check ends the decision: no text scan
   const links = extractFileLinks(text);
   if (!links.length) return <span className="muted">{text}</span>;
   const parts: React.ReactNode[] = [];

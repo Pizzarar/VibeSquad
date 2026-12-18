@@ -131,3 +131,20 @@ test("click target: POSIX literal backslash is refused, never rewritten to a sep
   const w = parseFileToken("docs\\a.md", { backticked: true });
   assert.equal(literalClickTarget(w, "docs\\a.md", "C:\\repo").tgt.path, "docs/a.md"); // Windows workspace: separator
 });
+
+// r5: classification comes from the ORIGINAL token; Windows directories keep backslash separators
+import { isBareNameToken } from "../src/fileLinks.ts";
+test("r5: explicit tokens are never bare names", () => {
+  for (const t of ["./Guide.md", ".\\Guide.md", "docs/Guide.md", "docs\\Guide.md", "../Guide.md"]) assert.equal(isBareNameToken(t), false, t);
+  for (const t of ["Guide.md", "Guide.md:3"]) assert.equal(isBareNameToken(t), true, t);
+  const tgt = parseInlineCodePath(".\\Guide.md", "/ws");
+  assert.equal(tgt?.path, "Guide.md"); // legacy normalised form: why the original token must decide
+  assert.deepEqual(literalClickTarget(tgt, ".\\Guide.md", "/ws"), { tgt: null, lit: null });
+});
+test("r5: Windows directory links with backslashes stay clickable, POSIX/no-workspace refuse", () => {
+  const d = parseFileToken("docs\\", { backticked: true });
+  assert.ok(d?.isDir);
+  assert.equal(literalClickTarget(d, "docs\\", "C:/workspace/project").tgt?.path, "docs");
+  assert.equal(literalClickTarget(d, "docs\\", "/workspace/project").tgt, null);
+  assert.equal(literalClickTarget(d, "docs\\", undefined).tgt, null);
+});

@@ -1,6 +1,6 @@
 // Detects repo-path tokens in chat text so they can open in the Files dock.
 // Every chat path goes through parseFileToken; nothing links without passing it.
-import { parseLiteral, parseTokenLiteral, sameWorkspace, type LiteralPath } from "./literalPath.ts";
+import { parseLiteral, parseTokenLiteral, platformOf, sameWorkspace, type LiteralPath } from "./literalPath.ts";
 export { sameWorkspace };
 
 export type FileTarget = { path: string; line: number | null; isDir: boolean };
@@ -62,7 +62,8 @@ export function parseFileToken(raw: string, opts: ParseOpts = {}): FileTarget | 
  */
 export function literalClickTarget(tgt0: FileTarget | null, raw: string, cwd: string | undefined): { tgt: FileTarget | null; lit: LiteralPath | null } {
   if (!tgt0) return { tgt: null, lit: null };
-  if (tgt0.isDir) return { tgt: raw.includes("\\") ? null : tgt0, lit: null };
+  // A directory token with backslash separators is a path only on a Windows workspace; elsewhere (or with no workspace) it is refused.
+  if (tgt0.isDir) return { tgt: raw.includes("\\") && !(cwd && platformOf(cwd) === "win") ? null : tgt0, lit: null };
   if (cwd) {
     const lit = parseTokenLiteral(raw, cwd);
     return lit ? { tgt: { path: lit.rel, line: tgt0.line, isDir: false }, lit } : { tgt: null, lit: null };
@@ -218,6 +219,12 @@ export function localPathTarget(p0: string, cwd?: string): LocalLinkTarget {
   const rel = wt ? normalizeRepoPath(`worktrees/${wt[1]}`) : null;
   return rel ? { path: rel, line: null, isDir: false } : miss(p);
 }
+
+/**
+ * A bare-name candidate is decided from the ORIGINAL token: no separator of either kind, and so no leading dot-segment
+ * (`./Guide.md`, `.\\Guide.md` are explicit paths). Only these may go to the server lookup; the normalised path never decides this.
+ */
+export const isBareNameToken = (raw: string): boolean => !/[\x5c/]/.test(raw.replace(LINE_SUFFIX, ""));
 
 const ABS_INLINE = /^(?:[A-Za-z]:[\x5c/]|\/(?!\/))/;
 /** True when an inline-code token is an absolute path: its parsed target is already repo-root-resolved, never a bare name to look up. */
