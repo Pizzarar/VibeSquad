@@ -102,15 +102,19 @@ export function visibleWhitespace(text: string): string {
     : `⟦U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟧`);
 }
 /** Zero-width, bidi and other format/control characters that render as nothing: shown as labelled marks so a changed path never looks unchanged. */
-const INVISIBLE = /[\p{Cf}\p{Cc}\u180E\u034F\u115F\u1160\u3164\uFFA0]/gu;
+const INVISIBLE = /[\p{Default_Ignorable_Code_Point}\p{Cf}\p{Cc}\u180E\u034F\u115F\u1160\u3164\uFFA0]/gu;
 const HAS_INVISIBLE = new RegExp(INVISIBLE.source, "u");
 const hex = (c: string) => `⟦U+${c.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}⟧`;
-export const labelInvisible = (t: string) => t.replace(INVISIBLE, (c) => /\s/u.test(c) ? c : hex(c));
+const labelRaw = (t: string) => t.replace(INVISIBLE, (c) => /\s/u.test(c) ? c : hex(c));
+/** User text that already looks like one of our marks gets its opening bracket doubled, so a literal "⟦U+200B⟧" never matches a real U+200B. */
+const escapeLiteral = (t: string) => t.replace(/⟦(?=U\+[0-9A-F]{4,6}⟧)/g, "⟦⟦");
+export const labelInvisible = (t: string) => labelRaw(escapeLiteral(t));
 const isBlank = (t: string) => t.trim() === "";
 /** Edge whitespace that differs between the two sides is marked, and so is any interior run other than one plain space. */
 function markMixed(before: string, after: string): [string, string] {
   const lead = (t: string) => /^\s*/.exec(t)![0];
-  const trail = (t: string) => /\s*$/.exec(t)![0];
+  // Scanned from the end: an unanchored /\s*$/ retries a long interior whitespace run from every offset (quadratic).
+  const trail = (t: string) => { let i = t.length; while (i > 0 && /\s/u.test(t[i - 1])) i--; return t.slice(i); };
   const interior = (t: string) => t.replace(/\s+/g, (run) => run === " " ? run : visibleWhitespace(run));
   const mark = (t: string, l: boolean, r: boolean) => {
     const a = lead(t), b = trail(t);
@@ -188,8 +192,8 @@ export function diffHunks(a: string, b: string): Hunk[] {
     const lead = idx > 0 && gapBefore <= GAP_MERGE ? ctxBefore(r.start, Math.floor(gapBefore / 2), prevEnd, true) : ctxBefore(r.start, CONTEXT_WORDS, prevEnd);
     const tail = idx + 1 < regions.length && gapAfter <= GAP_MERGE ? ctxAfter(r.end, Math.ceil(gapAfter / 2), nextStart, true) : ctxAfter(r.end, CONTEXT_WORDS, nextStart);
     if (isBlank(r.before) && isBlank(r.after)) return { lead, before: visibleWhitespace(r.before), after: visibleWhitespace(r.after), tail, ws: true };
-    const [mb, ma] = markMixed(r.before, r.after);
-    return { lead, before: labelInvisible(mb), after: labelInvisible(ma), tail };
+    const [mb, ma] = markMixed(escapeLiteral(r.before), escapeLiteral(r.after));
+    return { lead, before: labelRaw(mb), after: labelRaw(ma), tail };
   });
   return hunks;
 }
@@ -255,7 +259,7 @@ type Entry = { label?: string; before: string; after: string };
 function entryHunks(e: Entry): { hunks: Hunk[]; complete: boolean } {
   const hunks = diffHunks(e.before, e.after).map((h) => (e.label ? { ...h, label: e.label } : h));
   const whole = hunks.map((h) => h.lead + h.before + h.tail).join("") === e.before && hunks.map((h) => h.lead + h.after + h.tail).join("") === e.after;
-  return { hunks, complete: whole && !HAS_INVISIBLE.test(e.before + e.after) };
+  return { hunks, complete: whole && !HAS_INVISIBLE.test(e.before + e.after) && escapeLiteral(e.before + e.after) === e.before + e.after };
 }
 
 function changeOf(field: string, entries: Entry[]): FieldChange {
@@ -275,7 +279,9 @@ function listEntries(before: unknown, after: unknown): Entry[] {
     if (!x || !y) out.push({ label: `${key} (record)`, before: x ? "present" : "absent", after: y ? "present" : "absent" });
     for (const f of [...new Set([...(x?.keys() ?? []), ...(y?.keys() ?? [])])].sort()) {
       const bv = x?.get(f), av = y?.get(f);
-      if (bv !== av) out.push({ label: `${key} ${f}`, before: bv ?? "", after: av ?? "" });
+      // A field added or removed on a record that exists on both sides is a change even when its value is "".
+      if (x && y && (bv === undefined) !== (av === undefined)) out.push({ label: `${key} ${f} (field)`, before: bv === undefined ? "absent" : "present", after: av === undefined ? "absent" : "present" });
+      if ((bv ?? "") !== (av ?? "")) out.push({ label: `${key} ${f}`, before: bv ?? "", after: av ?? "" });
     }
   }
   return out;

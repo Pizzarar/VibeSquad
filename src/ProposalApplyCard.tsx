@@ -95,7 +95,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
                   </div>
                 ))}
                 {!c.complete && <details className="proposal-apply-full" data-testid="proposal-apply-full">
-                  <summary>Show full old and new text</summary>
+                  <summary>Show full {fieldLabel(c.field)} comparison</summary>
                   <p><strong>Old:</strong> <span className="proposal-apply-full-old">{c.fullBefore || "(empty)"}</span></p>
                   <p><strong>New:</strong> <span className="proposal-apply-full-new">{c.fullAfter || "(empty)"}</span></p>
                 </details>}

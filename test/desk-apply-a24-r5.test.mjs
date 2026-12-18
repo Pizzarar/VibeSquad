@@ -85,3 +85,10 @@ test("m4: full title and summary show on the card, long suffix included", () => 
   const stale = html({ item: { laneId: "l", authorizationState: "none", proposal: prop({ revision: 3, title, summary }) }, reviewed: prop() });
   assert.ok(stale.includes(title) && stale.includes(summary));
 });
+
+test("m4 (R6): each full-text disclosure names its field", () => {
+  const d = (x) => prop({ promise: { ...promise, direction: x } });
+  const a = d("Rename a.csv"), b = { ...d("Rename a\uFE0F.csv"), revision: 3 };
+  const out = html({ item: { laneId: "l", authorizationState: "none", proposal: b }, reviewed: a });
+  assert.match(out, /Show full [^<]*Direction[^<]*comparison/i);
+});
