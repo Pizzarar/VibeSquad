@@ -1,12 +1,10 @@
-// idea-2742 B. Swap this import to ./earned-trust.mjs when A lands.
-import { readEarnedTrust } from "./shadow-trust-fixture.mjs";
+import { readEarnedTrust } from "./earned-trust.mjs";
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { pidAlive } from "../runner/lock.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { prepareShadow } from "./shadow-review.mjs";
-import { STAKES_VALUES } from "./stakes-ladder.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome, writeSettingsAtomic } from "./user-settings.mjs";
 
@@ -32,7 +30,7 @@ function indexSnapshot(data) {
   for (const g of data.groups) {
     if (!id(g?.groupId) || groups.has(g.groupId) || !bool(g.eligible) || !bool(g.qualified) ||
         !count(g.streak) || !strings(g.blockedReasons) || g.qualified !== (g.eligible && g.streak >= 10)) return;
-    if (g.qualified ? (!dimensions.every(k => id(g[k])) || !STAKES_VALUES.includes(g.stakes) || !id(g.triggerUnitId) || !validTime(g.qualifiedAt) ||
+    if (g.qualified ? (!dimensions.every(k => id(g[k])) || g.stakes !== "normal" || !id(g.triggerUnitId) || !validTime(g.qualifiedAt) ||
         g.blockedReasons.length || time(g.qualifiedAt) > time(data.asOf)) : (g.triggerUnitId !== null || g.qualifiedAt !== null)) return;
     groups.set(g.groupId, { group: g, rows: [], units: new Set() });
   }

@@ -26,6 +26,9 @@ null without both costs. Pair status is `agree` or `disagree` by verdict.
 Shadow IDs use the `shadow-` prefix and carry `labels["vs.shadow-trial"]` on
 the shadow object. They identify isolated tools-off guest calls. No runner
 agent, route, team log, waiver, score, or gate verdict is created.
+If a future transport creates a runner agent, its `before("agent.create")`
+hook must stamp `vs.shadow-trial` or `vs.shadow` so earned trust skips the run.
+The runner backend strips caller-supplied shadow labels before the hook.
 
 ## Stops and retries
 
@@ -53,11 +56,12 @@ reviewer switch.
 
 ## Integration
 
-The server scans on startup and on usage export refresh. It reads the full
-snapshot separately from any export filters. Until A lands, only a test home
-with a copy of `test/fixtures/earned-trust-v1.json` can supply input. Replace
-the `./shadow-trust-fixture.mjs` import in `server/shadow-trials.mjs` with
-`./earned-trust.mjs` to enable the v1 reader.
+On startup and on usage export refresh, the server reads the full v1 snapshot
+with `readEarnedTrust(home)` from `server/earned-trust.mjs`. Export filters
+do not narrow this history. Only a qualified normal-stakes group can start
+a trial. Tier A reviews and unstamped reviews earn no credit. An unavailable
+or invalid snapshot, or one with zero qualified groups, starts no trials
+and dispatches no guests.
 
 The original reviewer log supplies the model, severity counts and turn cost.
 The shadow receives the full text diff at the original tip in a tools-off guest

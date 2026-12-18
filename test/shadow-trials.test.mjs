@@ -7,7 +7,8 @@ import { join } from "node:path";
 import { readShadowTrials, scanShadowTrials, startShadowTrials } from "../server/shadow-trials.mjs";
 import { runGuestSeat } from "../server/council-ask.mjs";
 import { prepareShadow, shadowSeat } from "../server/shadow-review.mjs";
-import { readEarnedTrust } from "../server/shadow-trust-fixture.mjs";
+import { readEarnedTrust } from "../server/earned-trust.mjs";
+import { earnedTrustFixture } from "./helpers/earned-trust.mjs";
 import { evaluateMergeVerdicts, evaluateVerdictGate, extractVerdictLine, GATE_EXIT } from "../server/verdict.mjs";
 import { recordedVerdicts } from "../server/push-guard.mjs";
 import { waiverAudited } from "../server/review-waiver.mjs";
@@ -28,11 +29,13 @@ function sample(n = 10) {
 function setup(t) {
   const home = mkdtempSync(join(tmpdir(), "trials-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
-  const put = data => writeFileSync(join(home, "earned-trust-v1.json"), JSON.stringify(data));
+  let snapshot;
+  const put = data => { snapshot = structuredClone(data); };
+  const read = () => structuredClone(snapshot);
   const state = () => readShadowTrials(home);
   const events = type => state().events.filter(ev => ev.type === type);
-  const scan = options => scanShadowTrials(home, { read: readEarnedTrust, prepare: fake, ...options });
-  return { home, put, state, scan, events, trial: () => state().trials["g-a"] };
+  const scan = options => scanShadowTrials(home, { read, prepare: fake, ...options });
+  return { home, put, read, state, scan, events, trial: () => state().trials["g-a"] };
 }
 
 const fake = async (home, row) => ({
@@ -47,13 +50,13 @@ function unqualify(data, reason) {
 }
 
 test("no start on missing, invalid, ambiguous, stale schema, ineligible or unqualified A", async t => {
-  const { home, put, scan, state } = setup(t);
+  const { put, scan, state } = setup(t);
   await scan();
-  writeFileSync(join(home, "earned-trust-v1.json"), "{");
-  await scan();
+  await scan({ read() { throw new SyntaxError("malformed snapshot"); } });
   for (const change of [
     d => d.version = 0, d => d.threshold = 9, d => d.records = [], d => d.groups.push(d.groups[0]),
     d => d.records.push(d.records[0]), d => d.records[0].area = "different", d => d.records[0].tip = "HEAD",
+    d => { for (const row of [...d.records, ...d.groups]) row.stakes = "tierA-invariant"; },
     d => d.groups[0].eligible = false, d => d.groups[0].triggerUnitId = "unit-9",
     d => d.records[9].firstAt = d.records[8].firstAt, d => d.groups[0].qualified = "true",
     d => unqualify(d, "short"), d => unqualify(d, "excluded").groups[0].eligible = false,
@@ -67,18 +70,18 @@ test("no start on missing, invalid, ambiguous, stale schema, ineligible or unqua
 });
 
 test("startup catch-up, refresh subscription and restart dedupe the same group", async t => {
-  const { home, put, events, trial } = setup(t);
+  const { home, put, read, events, trial } = setup(t);
   let refresh;
   const subscribe = fn => { refresh = fn; return () => { refresh = null; }; };
   put(sample());
-  const a = startShadowTrials({ home, subscribe, read: readEarnedTrust, prepare: fake });
+  const a = startShadowTrials({ home, subscribe, read, prepare: fake });
   await a.ready;
   assert.equal(trial().status, "open");
   put(sample(11));
   await refresh(home);
   a.stop();
   assert.equal(refresh, null);
-  const b = startShadowTrials({ home, subscribe, read: readEarnedTrust, prepare: fake });
+  const b = startShadowTrials({ home, subscribe, read, prepare: fake });
   await b.ready;
   b.stop();
   assert.equal(events("trial-started").length, 1);
@@ -264,7 +267,10 @@ test("shadow has no verdict, merge, waiver, earned trust, routing or score input
   assert.equal(evaluateMergeVerdicts({ recorded, merges }).refused[0].reason, "no-verdict");
   assert.equal(waiverAudited(state().events, { id: pair.trialId, reviewerId: shadow.reviewerId, labels: { team: "vs", lane: "mod" },
     review: { branch: "dev-11", tip }, team: "vs", lane: "mod", branch: "dev-11" }), false);
-  assert.deepEqual(await readEarnedTrust(home), data);
+  const trust = await readEarnedTrust(home, { fresh: true });
+  assert.ok(trust.asOf);
+  assert.deepEqual(trust.records, []);
+  assert.deepEqual(trust.groups, []);
   assert.deepEqual(loadRuns(dir), []);
   assert.equal(existsSync(join(home, "runner", "agents-archive")), false);
   const usage = getUsage({ home, git: () => "", usageReview: { suppressSchedule: true } });
@@ -353,19 +359,47 @@ test("restart with an orphaned dispatch stops without reissuing it", async t => 
   assert.deepEqual(trial().paired, []);
 });
 
-test("server usage refresh reads the full A snapshot independently of export filters", async t => {
-  const { home, put, trial } = setup(t);
+test("real replay with Tier A and unstamped normal reviews starts no trials", async t => {
+  const f = earnedTrustFixture(t);
+  for (let n = 1; n <= 11; n++) f.unit(n, { stakes: "tierA-invariant" });
+  f.unit(12, { noStamp: true });
+  // Even a qualifying copy of the former fixture must have no effect.
+  writeFileSync(join(f.home, "earned-trust-v1.json"), JSON.stringify(sample(11)));
+  await scanShadowTrials(f.home, { prepare: () => assert.fail("unexpected shadow") });
+  const trust = await readEarnedTrust(f.home);
+  assert.deepEqual(trust.groups.map(g => [g.stakes, g.qualified]), [["tierA-invariant", false]]);
+  assert.ok(trust.records.at(-1).excludedReasons.includes("missing-review-stamp"));
+  assert.deepEqual(readShadowTrials(f.home), { version: 1, asOf: Date.parse(trust.asOf), trials: {}, events: [] });
+});
+
+test("usage refresh pairs the eleventh real replay unit without changing earned trust", async t => {
+  const f = earnedTrustFixture(t);
+  const { home } = f;
+  f.series(10);
   let refreshed;
-  const observer = startShadowTrials({ home, prepare: fake, read: readEarnedTrust,
+  const observer = startShadowTrials({ home, prepare: fake,
     subscribe: fn => onUsageRefresh(target => { refreshed = fn(target); }) });
   t.after(observer.stop);
   await observer.ready;
-  assert.equal(trial(), undefined);
-  put(sample(11));
-  await getUsageExport({ home, git: () => "", now: () => Date.UTC(2026, 11, 18), since: "2026-12-17" });
+  const [start] = readShadowTrials(home).events;
+  assert.equal(start.type, "trial-started");
+  const reviewerId = f.unit(11);
+  // Refresh the reader's one-minute cache before the filtered export.
+  const before = await readEarnedTrust(home, { fresh: true });
+  const { earnedTrust } = await getUsageExport({ home, git: () => "", now: () => Date.UTC(2026, 11, 18), since: "2026-12-17" });
+  assert.deepEqual(earnedTrust.groups, before.groups);
   assert.ok(refreshed);
   await refreshed;
-  assert.equal(trial().paired.length, 1);
+  const { events } = readShadowTrials(home);
+  assert.deepEqual(events.map(e => e.type), ["trial-started", "pair-recorded"]);
+  const [, pair] = events;
+  assert.equal(start.triggerUnitId, before.records[9].unitId);
+  assert.equal(pair.unitId, before.records[10].unitId);
+  assert.equal(pair.authoritative.reviewerId, reviewerId);
+  assert.equal(pair.shadow.labels["vs.shadow-trial"], before.groups[0].groupId);
+  const after = await readEarnedTrust(home, { fresh: true });
+  assert.deepEqual(after.records, before.records);
+  assert.deepEqual(after.groups, before.groups);
 });
 
 function guestTrial(t, { git = async () => "+change", run } = {}) {
