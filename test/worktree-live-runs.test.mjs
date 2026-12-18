@@ -1,3 +1,4 @@
+import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";

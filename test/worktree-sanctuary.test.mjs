@@ -2,6 +2,7 @@
 // Covers resolveManagedWorktreeRoot/Path, createManagedWorktree, sweepMergedWorktrees,
 // cleanupProjectsFolder (server/team-worktrees.mjs), and the managed-path fallback in
 // server/identity.mjs (extractManagedWorktreeRepoName + matchPathInRegistry).
+import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";

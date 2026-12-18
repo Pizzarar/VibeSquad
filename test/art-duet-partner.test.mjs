@@ -121,11 +121,14 @@ test('a parked Director is resumed by its Painter\'s send across park cycles and
     assert.deepEqual(starts.slice(-3), ['sess-dir', 'sess-dir', 'sess-dir'], 'every round resumed the same session');
 
     // The incident state: the done-report close archived the parked Director. Its Painter is not its parent, lead or the
-    // Overlord, so the revive (unarchive) is refused and the send fails exactly as reported in idea-783.
+    // Overlord, so the send surfaces the runner's refusal to unarchive the Director.
     runner.park(director.id);
     await backend.updateAgent(director.id, { labels: { 'vs.auto-archived': '1' } });
     await backend.archiveAgent(director.id);
-    await assert.rejects(() => backend.sendAgentPrompt(director.id, 'gallery r4', asPainter), /not running/);
+    await assert.rejects(() => backend.sendAgentPrompt(director.id, 'gallery r4', asPainter), {
+      status: 403,
+      message: `${painter.id} may not unarchive ${director.id}`,
+    });
     assert.equal(await onRoster(), false, 'archived: off the roster');
     assert.ok((await backend.fetchAgent(director.id)).agent.archivedAt, 'archivedAt is what status must report (tools.mjs snapshot)');
     assert.equal((await backend.fetchAgent(director.id)).agent.labels['vs.parent'], lead.id);

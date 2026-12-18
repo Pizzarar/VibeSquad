@@ -1,6 +1,7 @@
 // idea-2040 block A fix round 1 (Tier A review rn-68f81b1970ea): forge dirt check at any depth (H2), unit liveness
 // regardless of branch (H4), repo resolution (M1), record validation and case collisions (L1, L3), autosweep retry (L4).
 // Rule under test: when unsure, keep the dir.
+import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";

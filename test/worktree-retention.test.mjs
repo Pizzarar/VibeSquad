@@ -2,6 +2,7 @@
 // or lost and untouched for 7 days. Dry run by default; WIP goes to refs/vs-archive/<unit> (branch never moves); restore
 // round-trips the tree byte-for-byte; links are never followed; live cwd / recent touch / merged / owner live are kept.
 // Temp repos only: nothing here touches the real sanctuary.
+import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";

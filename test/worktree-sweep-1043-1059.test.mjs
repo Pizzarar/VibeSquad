@@ -3,6 +3,7 @@
 // output (all repos; one game repo alone took 198s: a stale local main made every unmerged worktree pay a cherry + 5 MB squash
 // diff against a far-back fork point). Fixes: holdAgentCwds + worktreeHasOwnCommit, ancestor-ref dedupe, per-worktree step
 // budget, progress events and CLI progress on stderr. Temp repos only.
+import "./setup/hermetic.mjs";
 import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";

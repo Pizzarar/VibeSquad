@@ -187,7 +187,11 @@ export const AUTOSWEEP_HEAVY = {
 /** Run one AUTOSWEEP_HEAVY step in a worker thread (the server path). Rejects on a worker error. */
 export function runHeavyInWorker(name, args) {
   return new Promise((done, fail) => {
-    const w = new Worker(new URL("./worktree-autosweep-worker.mjs", import.meta.url), { workerData: { name, args } });
+    // The worker shares the caller's runner home. Preloads can reset the inherited environment.
+    const w = new Worker(new URL("./worktree-autosweep-worker.mjs", import.meta.url), {
+      workerData: { name, args },
+      execArgv: [],
+    });
     let settled = false;
     w.once("message", (m) => {
       settled = true;
