@@ -48,3 +48,13 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now }) {
   }
   return { grant, active, consume };
 }
+
+// A spent grant authorizes only the resulting protected Review stamp. The
+// verdict can be rechecked after a restart, without reviving the grant.
+export function waiverAudited(rows, { id, review, family, branch, labels, team, lane }) {
+  if (!id || labels.team !== team || labels.lane !== lane || branch.replace(/^origin\//, "") !== review.branch) return false;
+  const records = rows.filter(r => r?.lane === lane && r.refs?.[0] === id);
+  return records.some(r => r.type === "decision" && r.agent === "owner" && r.text?.startsWith("review-waiver mode=waived owner=owner ")) &&
+    records.some(r => r.type === "metric" && r.agent === "plugin" && r.refs[1] === review.base && r.refs[2] === review.tip &&
+      r.text === `review-waiver used mode=waived family=${family} branch=${review.branch}`);
+}

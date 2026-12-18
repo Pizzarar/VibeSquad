@@ -134,7 +134,7 @@ import {
   supportsRequestModality,
 } from "../provider-registry.mjs";
 import { createReviewWaivers } from "../review-waiver.mjs";
-import { inspectReview, promiseWriters, reviewStamp } from "../review-risk.mjs";
+import { inspectReview, matchReviewWaiver, promiseWriters, reviewStamp } from "../review-risk.mjs";
 import { loadWriterEvidence } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
@@ -2928,6 +2928,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const refuseTierAReviewModel = (model: string) => {
           throw reviewTierARefusal(requestedProfileName || matchedProfile?.name || "Review", model);
         };
+        let waiver: ReturnType<typeof reviewWaivers.active> = null;
+        let waived = false;
         const risk = reviewSpawn ? await inspectReview(cwd, { ...reqLabels, stakes: stakesRaw }) : null;
         if (risk) {
           stakesRaw = risk.stakes;
@@ -2955,7 +2957,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           let promise = null;
           if (risk?.elevated && risk.tip) {
             try {
-              const families = await promiseWriters(cwd, writerLabels, risk, await loadAgents());
+              let runs: any[] = [];
+              const families = await promiseWriters(cwd, writerLabels, risk, await loadAgents(), (writers: any[]) => { runs = writers; });
+              waiver = await matchReviewWaiver(reviewWaivers, {
+                caller: await reviewCaller?.(), labels: reqLabels, env, cwd, review: risk, runs,
+              });
               promise = { families, branch: risk.branch, tip: risk.tip };
             } catch (error) {
               logReviewerIneligible("unknown", "refused");
@@ -3035,7 +3041,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const crossJudge = (family: string, model: string, stakes = stakesRaw) => {
           const d = crossData(family);
           return crossLineVerdict({
-            family,
+            family, waived: Boolean(waiver),
             writers: reviewWriter!.families,
             writersUnresolved: reviewWriter!.unresolved === true,
             writerModels: d.writerModels,
@@ -3049,7 +3055,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         };
         /** roleSpawnProfile `crossLines`: { [family]: { models, records, modelsKnown } } for every writer family. */
         const crossLinesArg = () => {
-          if (!reviewWriter || risk?.elevated) return null;
+          if (!reviewWriter) return null;
+          if (risk?.elevated) return waiver
+            ? Object.fromEntries(reviewWriter.families.map(f => [f, { waived: true }])) : null;
           const out: Record<string, { models: string[]; records: string[][]; modelsKnown: boolean }> = {};
           for (const f of new Set([DEFAULT_REVIEW_FAMILY, ...Object.keys(reviewWriter.lines ?? {})])) {
             if (f === undefined) continue;
@@ -3058,7 +3066,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           return out;
         };
-        const crossOk = (family: string, model: string) => !risk?.elevated && Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model).ok;
+        const crossOk = (family: string, model: string) => (!risk?.elevated || Boolean(waiver)) && Boolean(reviewWriter) && Boolean(family) && crossJudge(family, model).ok;
         /** idea-2217: why a `family` reviewer model is refused (names the free lines for a pinned writer line); "" otherwise. */
         const crossWhy = (family: string, model: string) =>
           Boolean(family) && reviewWriter?.families.includes(family) && reviewFamilyOf(crossLineProviderOf(family), model) === family
@@ -4019,11 +4027,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         if (admission.review && reviewWriter?.families.length) {
           const finalMaybeWriter = admission.possibleFamilies.filter((f: string) => reviewWriter!.families.includes(f));
           const pinned = [admission.provider, finalModel].filter(Boolean).join("/") || finalFam || "unknown";
-          if (risk?.elevated && (!finalFam || finalMaybeWriter.length || reviewWriter.families.includes(finalFam))) {
+          const onWriter = finalFam && reviewWriter.families.includes(finalFam);
+          if (risk?.elevated && (!finalFam || (onWriter ? !waiver : finalMaybeWriter.length))) {
             logReviewerIneligible(finalFam, "refused");
             throw Object.assign(new Error(`Tier A requires an independent reviewer (writer=${reviewWriter.families.join("+")})`), { code: "REVIEW_WAITS_WRITER_FAMILY", spawnRefused: true });
           }
-          const verdict = finalFam && reviewWriter.families.includes(finalFam)
+          const verdict = onWriter
             ? crossJudge(finalFam, finalModel, admission.stakes) : null;
           if (verdict?.ok) {
             // idea-1798 claude-cross (B3: cross-line, any family): allowed. Metric line now; the spot-check is queued once the
@@ -4037,24 +4046,26 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               const out = String(r?.ok ? r.out ?? "" : "").trim();
               if (/^[0-9a-f]{40,64}$/.test(out)) tip = out;
             }
+            waived = verdict.mode === "waived";
+            if (risk?.elevated && !waived) throw new Error("Tier A requires an independent reviewer");
             const info = {
               family: finalFam,
               reviewer: verdict.reviewer,
               // idea-2217: mode=self = a binding same-model review (every review line wrote, or the writer models are unknown).
               mode: verdict.mode,
               model: finalModel,
-              writers: crossData(finalFam).writerModels,
-              scope: reviewWriter.scope ? (reviewWriter.scope.includes("range") ? "range" : reviewWriter.scope) : "branch",
+              writers: waived ? reviewWriter.families : crossData(finalFam).writerModels,
+              scope: waived ? `waiver:${waiver!.id}` : reviewWriter.scope ? (reviewWriter.scope.includes("range") ? "range" : reviewWriter.scope) : "branch",
               branch: tipBranch,
               tip,
             };
-            logProfileMetric(reqLabels, cwd, claudeCrossMetricText(info), reqAgentId ? [reqAgentId] : []);
+            if (!waived) logProfileMetric(reqLabels, cwd, claudeCrossMetricText(info), reqAgentId ? [reqAgentId] : []);
             const crossText = claudeCrossLabelText(info);
-            if ((request as any).labels) {
+            if (waived || (request as any).labels) {
               nextReqLabels = { ...(nextReqLabels ?? reqLabels), [CLAUDE_CROSS_LABEL]: crossText };
               changed = true;
             }
-            claudeCrossSpawns.set(reqAgentId || `${title}::${cwd}`, { text: crossText, at: Date.now() });
+            if (!waived) claudeCrossSpawns.set(reqAgentId || `${title}::${cwd}`, { text: crossText, at: Date.now() });
           } else if (verdict) {
             const name = requestedProfileName || matchedProfile?.name || "Review";
             const text = formatReviewWaits({ writer: reviewWriter.families, pinned, crossReason: verdict.reason, family: finalFam });
@@ -4141,7 +4152,13 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           for (const key of REVIEW_RANGE_LABEL_KEYS) delete nextReqLabels[key];
           if (risk.capabilities.length) nextReqLabels[ROUTE_LABEL] = `${nextReqLabels[ROUTE_LABEL] ?? ""} risk-elevated=${risk.capabilities.join(",")}`.trim();
           if (config.labels) next.labels = nextReqLabels;
-          next.systemPrompt = `${next.systemPrompt ?? ""}\nTier A requires independent full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
+          if (waived) {
+            if (!waiver || waiver.team !== spawnTeamId || waiver.lane !== (crunchLane || spawnLoc?.lane))
+              throw new Error("Review waiver scope changed");
+            reviewWaivers.consume(waiver, { branch: risk.branch, base: risk.base, tip: risk.tip, family: finalFam });
+          }
+          const duty = waived ? "Owner waived reviewer independence for this Tier A" : "Tier A requires independent";
+          next.systemPrompt = `${next.systemPrompt ?? ""}\n${duty} full-promise review of ${risk.range.join(" ")}. Review every commit, including earlier rounds. Report the individual tip in your verdict.`;
           nextEnv.VS_STAKES = normalizeStakes(risk.stakes);
           envChanged = changed = true;
         }
