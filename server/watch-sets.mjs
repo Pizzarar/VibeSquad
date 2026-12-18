@@ -24,7 +24,7 @@ import { withFileLock, withFileLockSync } from "./file-lock.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { isDigestAgent, isRetiredRole } from "./identity.mjs";
 import { legacyProfileRole } from "./legacy-profile-roles.mjs";
-import { VERDICT_PREFIX_SRC, extractVerdictLine, isReviewerAgent, parseVerdictLine, stripUnverifiedPrefix } from "./verdict.mjs";
+import { VERDICT_PREFIX_SRC, isReviewerAgent, reviewVerdict, stripUnverifiedPrefix } from "./verdict.mjs";
 
 export const WATCH_KINDS = Object.freeze(["agent", "suite", "restart"]);
 export const DEFAULT_STALL_MIN = 15;
@@ -345,6 +345,8 @@ function retargetSets({ from, to, reason } = {}, now) {
         item.phaseSince = iso(now);
         delete item.reason;
         delete item.report;
+        delete item.final;
+        delete item.verdictLine;
         delete item.doneAt;
         delete item.stallFiredAt;
         delete item.esc1At;
@@ -430,7 +432,14 @@ export function classifyItem(item, set, ctx) {
     // idea-352: the worker's final message is forwarded with the completion ping unless the worker filed its own report (no double delivery).
     const selfReported = reps.some((r) => r.type === "done" && r.agent === item.ref);
     const fin = !selfReported && o.finalText ? { final: String(o.finalText) } : {};
-    if (done && !busy) return { phase: o.archived ? "archived" : o.status || "idle", state: "done", report: done.text, ...fin };
+    if (done && !busy) {
+      const attested = done.verdict?.reviewer === item.ref ? done.verdict.line : undefined;
+      // A self-report suppresses duplicate delivery, not the final's verdict.
+      // Empty means a final was available but did not contain a typed verdict.
+      const verdictLine = selfReported && o.finalText ? (reviewVerdict(o.finalText)?.line ?? "") : attested;
+      return { phase: o.archived ? "archived" : o.status || "idle", state: "done", report: done.text, ...fin,
+        ...(verdictLine !== undefined && { verdictLine }) };
+    }
     // idea-631: idle but the runner holds its park on the worker's own background shell (a suite/monitor it ended its turn on):
     // that final text is not a verdict. waiting-bg until the shell ends and the runner wakes it (bg-wake), bounded by the stall clock.
     if (!busy && o.bgHeld && !o.archived && o.status !== "closed" && o.status !== "error") {
@@ -646,17 +655,17 @@ function itemLabel(item) {
 }
 
 /**
- * idea-883: an agent item's verdict, read in code from its own texts (final message + counted report), never from prose or
- * test counts. Same source and rule as `vs verdict` / the digest (extractVerdictLine: a FAIL line anywhere wins, else the first
- * PASS line). Returns the canonical `PASS|FAIL H/M/L <hash>` tag, or null when no text carries a verdict line.
+ * The agent's own final is authoritative, even when unparseable. An attested
+ * verdict takes priority over the digest's summary if the timeline is missing.
  */
 export function itemVerdict(item) {
   if (item?.kind !== "agent") return null;
   // An orphan-sweep report ("UNVERIFIED (digest failed): FAIL 1/0/3 <sha>") still carries the final's verdict line.
-  const line = extractVerdictLine(stripUnverifiedPrefix([item.final, item.report].filter(Boolean).map(String).join("\n")));
-  const v = line ? parseVerdictLine(line) : null;
+  const source = item.final ?? item.verdictLine ?? stripUnverifiedPrefix(item.report).replace(/[ \t]+reviewer=.*/g, "");
+  const v = reviewVerdict(source);
   if (!v) return null;
-  return `${v.verdict} ${v.severity ?? `${v.high}/${v.medium}/${v.low}`} ${v.hash}`;
+  const prefix = v.kind === "plan" ? "plan:" : v.base ? v.base + ".." : "";
+  return `${v.verdict} ${v.high}/${v.medium}/${v.low} ${prefix}${v.sha}`;
 }
 
 /** The verdict tag a finished agent item shows: its verdict line, `done (impl)` for known non-reviewers, or NO VERDICT (fail safe). */
@@ -852,6 +861,7 @@ export function stepSet(set, ctx) {
       if (c.state === "done" || c.state === "fail") item.doneAt = at;
     }
     if (c.report !== undefined && c.report !== item.report) item.report = c.report;
+    if (c.verdictLine !== undefined) item.verdictLine = c.verdictLine;
     if (c.final && c.final !== item.final) item.final = c.final;
     if (c.run && JSON.stringify(c.run) !== JSON.stringify(item.run)) item.run = c.run;
   }
@@ -974,9 +984,9 @@ export function createWatchEngine({
   asleep = () => false,
 } = {}) {
   const file = watchesPath({ home });
-  const isAsleep = (team, lane) => {
+  const isAsleep = (team, lane, role) => {
     try {
-      return Boolean(team) && Boolean(asleep(team, lane));
+      return Boolean(team) && Boolean(asleep(team, lane, role));
     } catch {
       return false;
     }
@@ -1313,7 +1323,9 @@ export function createWatchEngine({
     const valid = new Map();
     for (const ref of refs) {
       const list = [];
-      for (const e of reports.get(ref) ?? []) if (await reportCounts(e, ref)) list.push({ type: e.type, ts: e.ts, agent: String(e.agent ?? ""), text: String(e.text ?? "") });
+      for (const e of reports.get(ref) ?? []) if (await reportCounts(e, ref)) {
+        list.push({ type: e.type, ts: e.ts, agent: String(e.agent ?? ""), text: String(e.text ?? ""), verdict: e.verdict });
+      }
       valid.set(ref, list);
     }
     const kinds = new Set(sets.flatMap((s) => s.items.map((i) => i.kind)));
@@ -1412,9 +1424,12 @@ export function createWatchEngine({
         const key = pingKeyOf(set, ping);
         if (t - (lastOffer.get(key) ?? -Infinity) < retryMs) continue; // not offered this tick: no cancel re-check needed
         if (isCancelled(key)) break; // cancelled while an earlier offer awaited: the cache is stale
+        const merge = spawnDigest && ping.text.length > DIGEST_MERGE_MAX;
+        // A paused digest must neither claim the ping nor start its retry delay.
+        if (merge && !set.digestSpawnedAt && isAsleep(set.team, set.lane, "digest")) continue;
         lastOffer.set(key, t);
         const d = { key, setId: set.id, pingKey: ping.key, text: ping.text, ...(ping.detail ? { detail: ping.detail } : {}), ...(ping.finalRefs ? { finalRefs: ping.finalRefs } : {}), owner: set.owner, team: set.team, lane: set.lane, ...(ping.target ? { target: ping.target } : {}), set: structuredClone(set) };
-        if (spawnDigest && ping.text.length > DIGEST_MERGE_MAX) {
+        if (merge) {
           // W4: a too-long ping is merged by one Pre-check - Flash worker, which sends the digest to the owner. The one-ping
           // guarantee holds: attemptedAt is persisted BEFORE the spawn, so the ping is never offered (spawned) twice. At most
           // one Flash worker per set: any later over-long ping on the same set falls straight to the truncated raw fallback.

@@ -1,28 +1,17 @@
-// idea-170 + idea-175: reviewer verdict lines are handled in code, never paraphrased.
-// A reviewer's verdict is one line: `PASS|FAIL H/M/L <tip-hash>` (e.g. "FAIL 1/0/1 3528a4c"). The digest's team-log entry
-// starts with that line copied byte-for-byte from the worker's final message (the digest's own PASS/FAIL word never wins),
-// and `vs verdict <reviewer> --branch <b>` gates a merge on the reviewer's own first-or-last line matching the branch tip.
-
-/**
- * A reviewer's verdict line. Canonical form: `PASS|FAIL H/M/L <hash>` with numeric counts
- * (e.g. "FAIL 1/0/1 3528a4c"). Accepted variants: a single highest-severity letter instead of
- * the counts (`PASS H abc123`), an optional `VERDICT:` prefix, and markdown bold markers (`**...**`),
- * including bold around the prefix (`**VERDICT:**`) or around the verdict (`VERDICT: **…**`).
- * idea-382: the sha slot also accepts a docs target for docs-only reviews of untracked lane docs
- * (which have no commit): `docs:<repo-relative path>` (e.g. `docs:docs/lanes/perfection/EXP3.md`) or a
- * bare repo-relative path ending in `.md` (e.g. `EXP3.md`, `docs/lanes/x/SPEC.md`). Hex shas keep
- * working exactly as before.
- * idea-2408: a 4-count `PASS|FAIL C/H/M/L <hash>` (reviewers briefed with critical/high/medium/low) is accepted too and
- * normalised to H/M/L with critical folded into high (H = C + H); 2- and 5-count lines never parse.
- * `VERDICT_CORE` captures (1) PASS|FAIL, (2) `h/m/l` or `c/h/m/l` counts or the highest-severity letter, (3) the hash or docs target.
- */
+// B4: a binding code review names a tip or base..tip, a plan review names plan:<SHA-256>.
+// A digest can display older formats, but cannot supply a missing verdict or change its outcome.
+// Keep the prefix parser for historical logs and reviewer stamps. Only a complete numeric
+// line from the reviewer can authorize a PASS (see reviewVerdict below).
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
 const BOLD = "(?:\\*\\*|__)?";
 /** The bold-tolerant verdict prefix, shared with agent-duties / watch-sets: `VERDICT:`, `**VERDICT:**`, `VERDICT: **…**` (matches empty). */
 export const VERDICT_PREFIX_SRC = `${BOLD}[ \\t]*(?:VERDICT[ \\t]*:[ \\t]*${BOLD}[ \\t]*)?`;
-/** A hex sha (`[0-9a-f]{7,40}`), bounded so it is not a prefix of a longer alphanumeric run. */
-const SHA_SRC = "[0-9a-f]{7,40}(?![0-9a-zA-Z])";
+// Consume the entire target. Never read the base of a malformed range as a reviewed tip.
+const SHA_SRC = "(?:[0-9a-f]{7,40}|[0-9a-f]{64})";
+// Historical scorecard entries end the verdict sentence with a period. Look
+// past it only at a sentence boundary. COMPLETE_LINE_RE still rejects suffixes.
+const TARGET_SRC = "(?:" + SHA_SRC + "(?:\\.\\." + SHA_SRC + ")?|plan:[0-9a-f]{64})(?=$|\\s|\\*\\*|__|\\.(?=\\s|$))";
 /** A single repo-relative path segment (idea-382): starts and ends with `[A-Za-z0-9]`, with `[A-Za-z0-9._-]` in between.
  * Rejects `.`/`..` segments, a leading `/`, a drive letter or scheme (`:` is not in the class), and a trailing `_`/`.`/`-`. */
 const PATH_SEG = "[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?";
@@ -35,12 +24,14 @@ const DOCS_SRC = "(?:docs:)?" + REPO_PATH + "\\.md";
 /** The docs token must not run on into an extension (`foo.mdx`), a scheme/drive (`://`), or a path tail (`/`).
  * Bold markers (`__`/`**`) after the token are left in place, not swallowed. */
 const DOCS_BOUNDARY = "(?![A-Za-z0-9.:/])";
-const VERDICT_CORE = "(PASS|FAIL)[ \\t]+(\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?|[HhMmLl])[ \\t]+(" + DOCS_SRC + DOCS_BOUNDARY + "|" + SHA_SRC + ")";
+const VERDICT_CORE = "(PASS|FAIL)[ \\t]+(\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?|[HhMmLl])[ \\t]+(" + DOCS_SRC + DOCS_BOUNDARY + "|" + TARGET_SRC + ")";
 const VERDICT_LINE_SRC = `^[ \\t]*${VERDICT_PREFIX_SRC}${VERDICT_CORE}`;
 /** A verdict line anywhere in a message (multiline): the core at the start of a line, tolerating a `VERDICT:` prefix and bold. */
 export const VERDICT_LINE_RE = new RegExp(VERDICT_LINE_SRC, "m");
-/** The strict parse of one line. */
+/** Prefix for display, including old stamped digest lines. */
 const LINE_PARSE_RE = new RegExp(VERDICT_LINE_SRC);
+const COMPLETE_LINE_RE = new RegExp(VERDICT_LINE_SRC + BOLD + "[ \\t]*$");
+const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "FAIL\\b", "i");
 const NON_IMPLEMENTER_REVIEW_PROFILE_RE = /^Review\b/i;
 /** idea-1200: a code-review profile: `Review…` / `Reviewer…` (UX Review(er) profiles are refused before this is read). */
 const REVIEW_PROFILE_RE = /^Review(?:er)?\b/i;
@@ -93,29 +84,29 @@ function profileKind(profile) {
   return null;
 }
 
-/** The full verdict line (byte-for-byte, minus trailing whitespace) of the message's effective verdict: the first FAIL if any,
- * else the first PASS — agreeing with evaluateVerdictGate's fail-closed scan — or null when there is none. */
+/** Display the first FAIL, otherwise only an unambiguous PASS. */
 export function extractVerdictLine(text) {
-  const vs = scanVerdicts(text);
-  if (!vs.length) return null;
-  return (vs.find((x) => x.verdict.verdict === "FAIL") ?? vs[0]).line;
+  return effectiveVerdict(text)?.line ?? null;
 }
 
-/** Parses one line as a verdict: { verdict, high, medium, low, severity, hash } or null. The letter form
- * (`PASS H abc123`) leaves the counts null and sets `severity` to the highest-severity letter. `hash` is the
- * hex sha or, for a docs-only review (idea-382), a docs target (`docs:<path>` / a `*.md` path) — see isDocsTarget. */
+/** Display/log parser. For ranges, hash is always the tip. Keep plan: and legacy
+ * docs targets non-hex so a plan can never be mistaken for a Git commit. */
 export function parseVerdictLine(line) {
   const m = LINE_PARSE_RE.exec(String(line ?? ""));
   if (!m) return null;
   const verdict = m[1];
   const sev = m[2];
-  const hash = m[3];
+  const target = m[3];
+  const range = target.includes("..") && !isDocsTarget(target) ? target.split("..") : null;
+  const hash = range ? range[1] : target;
   if (sev.includes("/")) {
     const counts = sev.split("/").map(Number);
     // idea-2408: C/H/M/L folds critical into high, so every consumer (gate, digest tag) sees the canonical H/M/L shape.
     const [high, medium, low] = counts.length === 4 ? [counts[0] + counts[1], counts[2], counts[3]] : counts;
-    return { verdict, high, medium, low, severity: null, hash };
+    if (![high, medium, low].every(Number.isSafeInteger)) return null;
+    return { verdict, high, medium, low, severity: null, hash, ...(range && { base: range[0] }) };
   }
+  if (range || target.startsWith("plan:")) return null;
   return { verdict, high: null, medium: null, low: null, severity: sev.toUpperCase(), hash };
 }
 
@@ -164,15 +155,56 @@ function lastLine(text) {
   return "";
 }
 
-/** Every verdict line in `text`, in order: { line (raw, trailing whitespace stripped), verdict }. Transport noise is skipped. */
+// A malformed PASS can be corrected in the same message. Even an incomplete FAIL
+// still blocks approval, so scan the whole message before choosing a verdict.
 function scanVerdicts(text) {
-  const out = [];
+  const entries = [];
+  let malformedFail = false;
   for (const raw of String(text ?? "").split(/\r?\n/)) {
     if (!raw.trim() || TRANSPORT_NOISE_RE.test(raw)) continue;
     const verdict = parseVerdictLine(raw);
-    if (verdict) out.push({ line: raw.replace(/\s+$/, ""), verdict });
+    if (verdict) entries.push({ line: raw.trimEnd(), verdict });
+    else if (FAIL_ATTEMPT_RE.test(raw)) malformedFail = true;
   }
-  return out;
+  return { entries, malformedFail };
+}
+
+function effectiveVerdict(text) {
+  const { entries, malformedFail } = scanVerdicts(text);
+  const fail = entries.find(x => x.verdict.verdict === "FAIL");
+  if (fail) return fail;
+  if (malformedFail) return null;
+  // Preserve lone legacy lines for display. Among multiple PASS attempts only
+  // complete numeric lines count, and two such lines are still ambiguous.
+  if (entries.length === 1) return entries[0];
+  const passes = entries.filter(typedReview);
+  return passes.length === 1 ? passes[0] : null;
+}
+
+/** A typed review from the reviewer's own final. Legacy letters and path-only docs
+ * carry insufficient evidence. Keep the original line for provenance. */
+function typedReview(match) {
+  if (!match || !COMPLETE_LINE_RE.test(match.line)) return null;
+  // A dangling markdown marker may be a truncated reply.
+  const markers = match.line.match(/\*\*|__/g);
+  if (markers && (markers.length !== 2 || markers[0] !== markers[1])) return null;
+  const { verdict, hash, base = null, high, medium, low } = match.verdict;
+  if (high === null || isDocsTarget(hash)) return null;
+  const plan = hash.startsWith("plan:");
+  return { line: match.line, kind: plan ? "plan" : "code", sha: plan ? hash.slice(5) : hash, base, verdict, high, medium, low };
+}
+
+export function reviewVerdict(text) {
+  return typedReview(effectiveVerdict(text));
+}
+
+/** A reviewer stamped for a particular range cannot attest a different one. */
+function matchesStamp(agent, review) {
+  if (review.kind === "plan") return true;
+  const tip = agent.labels?.["vs.review-tip"];
+  const base = agent.labels?.["vs.review-base"];
+  return (!tip || String(tip).startsWith(review.sha)) &&
+    (!base || !review.base || String(base).startsWith(review.base));
 }
 
 /**
@@ -244,48 +276,37 @@ export function digestVerdictText({ workerText, digestText, reviewer = false, pr
   return { text: digest, verdictLine: null, mismatch: false, noVerdict: false };
 }
 
-/** Exit codes of `vs verdict`: 0 only for a PASS whose hash is a prefix of the branch tip. */
+/** Exit codes shared by the branch and plan gates. */
 export const GATE_EXIT = { pass: 0, fail: 1, noVerdict: 2, staleHash: 3, notReviewer: 4, noBranch: 5 };
 
-/**
- * The merge gate (idea-170): the reviewer's own verdict line must be `PASS H/M/L <hash>` (or the accepted variants) and
- * `hash` a prefix of `tip`. The gate fails closed: every line of `lastMessage` is scanned, and ANY `FAIL` verdict anywhere
- * fails the gate (whatever the first or last line says); otherwise the first `PASS` is checked against the tip.
- * `agent`: the reviewer's record ({ title, labels }); `lastMessage`: its last assistant message (uncapped); `tip`: the
- * full `git rev-parse <branch>`. Returns { code, ok, line, reason }.
- */
-export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "" }) {
-  const out = (code, reason, line = "") => ({ code, ok: code === GATE_EXIT.pass, line, reason });
+/** Only a typed PASS for the requested target can succeed. The CLI additionally
+ * resolves git abbreviations and checks review eligibility before returning 0. */
+export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", planSha }) {
+  const out = (code, reason, review = null) => ({ code, ok: code === GATE_EXIT.pass, line: review?.line ?? "", reason, review });
   if (!isReviewerAgent(agent)) {
     const who = `${agent?.id ?? "?"} ("${agent?.title ?? ""}"${agent?.labels?.profile ? `, profile ${agent.labels.profile}` : ""})`;
     return out(GATE_EXIT.notReviewer, `not a reviewer: ${who} has no Review profile or reviewer title`);
   }
-  const verdicts = scanVerdicts(lastMessage);
-  // Fail closed: a FAIL verdict on any line fails the gate, regardless of a PASS on the first or last line.
-  const fail = verdicts.find((x) => x.verdict.verdict === "FAIL");
-  if (fail) {
-    const counts = fail.verdict.severity ? `highest severity ${fail.verdict.severity}` : `${fail.verdict.high}/${fail.verdict.medium}/${fail.verdict.low}`;
-    return out(GATE_EXIT.fail, `FAIL: the reviewer failed ${fail.verdict.hash} (${counts})`, fail.line);
+  const review = reviewVerdict(lastMessage);
+  if (!review) return out(GATE_EXIT.noVerdict, "no verdict line: expected one PASS|FAIL H/M/L <tip|base..tip|plan:sha256> with numeric counts");
+  const plan = planSha !== undefined;
+  const target = String(plan ? planSha : tip ?? "").trim().toLowerCase();
+  if (review.kind !== (plan ? "plan" : "code") || (plan && (branch || tip))) {
+    return out(GATE_EXIT.staleHash, "stale review: wrong target kind", review);
   }
-  const pass = verdicts.find((x) => x.verdict.verdict === "PASS");
-  if (!pass) return out(GATE_EXIT.noVerdict, "no verdict line: the reviewer's message has no `PASS|FAIL H/M/L <hash>` line");
-  const v = pass.verdict;
-  // idea-382: a docs target names a file, not a commit. It only passes when nothing is being gated (no tip, no branch);
-  // when a tip/branch is supplied (a code merge), a docs target cannot gate it -> stale hash.
-  if (isDocsTarget(v.hash)) {
-    const tipText = String(tip ?? "").trim();
-    const branchText = String(branch ?? "").trim();
-    if (tipText || branchText) {
-      return out(GATE_EXIT.staleHash, `docs target can't gate a code branch: reviewed ${v.hash}, ${branchText || "branch"} needs a commit hash`, pass.line);
-    }
-    return out(GATE_EXIT.pass, `PASS on ${v.hash} (docs target: no commit to gate)`, pass.line);
+  if (plan ? !/^[0-9a-f]{64}$/.test(target) : !/^[0-9a-f]{7,64}$/.test(target)) {
+    return out(GATE_EXIT.noBranch, plan ? "could not read plan" : "branch did not resolve to a commit", review);
   }
-  const t = String(tip ?? "").trim().toLowerCase();
-  if (!/^[0-9a-f]{7,64}$/.test(t)) return out(GATE_EXIT.noBranch, `branch ${branch || "?"} did not resolve to a commit`, pass.line);
-  if (!t.startsWith(v.hash.toLowerCase())) {
-    return out(GATE_EXIT.staleHash, `hash mismatch (stale review): reviewed ${v.hash}, ${branch || "branch"} tip is ${t.slice(0, 12)}`, pass.line);
+  if (!target.startsWith(review.sha)) {
+    return out(GATE_EXIT.staleHash, `hash mismatch (stale review): reviewed ${review.sha}, expected ${target.slice(0, 12)}`, review);
   }
-  return out(GATE_EXIT.pass, `PASS on ${branch || "branch"} tip ${t.slice(0, 12)}`, pass.line);
+  if (!matchesStamp(agent, review)) {
+    return out(GATE_EXIT.staleHash, "stale review: verdict differs from the assigned review range", review);
+  }
+  if (review.verdict === "FAIL") {
+    return out(GATE_EXIT.fail, `FAIL: the reviewer failed ${review.sha} (${review.high}/${review.medium}/${review.low})`, review);
+  }
+  return out(GATE_EXIT.pass, `PASS on ${plan ? "plan" : (branch || "branch") + " tip"} ${target.slice(0, 12)}`, review);
 }
 
 // ---- idea-883: the recorded verdict gates merging / pushing a unit commit (fail closed) ----
@@ -323,10 +344,15 @@ export function stripUnverifiedPrefix(text) {
  */
 export function attestedVerdict({ worker, workerText }) {
   if (!isReviewerAgent(worker)) return null;
-  const line = extractVerdictLine(workerText);
-  if (!line || !parseVerdictLine(line)) return null;
+  const match = effectiveVerdict(workerText);
+  // Historical failures remain blocking. Only typed PASS lines can clear a failure.
+  if (!match) return null;
+  if (match.verdict.verdict === "PASS") {
+    const review = typedReview(match);
+    if (!review || !matchesStamp(worker, review)) return null;
+  }
   const profile = String(worker?.labels?.profile ?? worker?.profile ?? "").trim() || null;
-  return { reviewer: String(worker?.id ?? ""), profile, line };
+  return { reviewer: String(worker?.id ?? ""), profile, line: match.line };
 }
 
 /**
@@ -339,7 +365,9 @@ export function entryVerdict(entry) {
   const att = entry.verdict;
   if (!att || typeof att !== "object" || !String(att.reviewer ?? "").trim()) return null;
   const line = String(att.line ?? "");
+  if (/[\r\n]/.test(line)) return null;
   const v = parseVerdictLine(line);
+  if (v?.verdict === "PASS" && !typedReview({ line, verdict: v })) return null;
   return v ? { verdict: v.verdict, hash: v.hash.toLowerCase(), line, reviewer: String(att.reviewer), v } : null;
 }
 
@@ -354,14 +382,15 @@ export function latestRecordedVerdict(entries, tip, { resolve } = {}) {
   const t = String(tip ?? "").trim().toLowerCase();
   if (!/^[0-9a-f]{7,64}$/.test(t)) return null;
   const names = new Map();
-  const namesTip = (hash) => {
-    if (!names.has(hash)) names.set(hash, typeof resolve === "function" ? String(resolve(hash) ?? "").trim().toLowerCase() === t : true);
-    return names.get(hash);
+  const namesTip = (hash, base) => {
+    const key = base ? base + ".." + hash : hash;
+    if (!names.has(key)) names.set(key, typeof resolve !== "function" || String(resolve(hash, base) ?? "").trim().toLowerCase() === t);
+    return names.get(key);
   };
   let best = null;
   for (const e of entries ?? []) {
     const r = entryVerdict(e);
-    if (!r || isDocsTarget(r.hash) || !/^[0-9a-f]{7,64}$/.test(r.hash) || !t.startsWith(r.hash) || !namesTip(r.hash)) continue;
+    if (!r || !t.startsWith(r.hash) || !namesTip(r.hash, r.verdict === "PASS" ? r.v.base : undefined)) continue;
     best = { verdict: r.verdict, line: r.line, ts: e.ts ?? null, agent: e.agent ?? null, reviewer: r.reviewer };
   }
   return best;
@@ -379,19 +408,19 @@ export function latestRecordedVerdict(entries, tip, { resolve } = {}) {
 export function runnerRecordVerdict({ agent, lastMessage, tip, resolve, ts = null } = {}) {
   const t = String(tip ?? "").trim().toLowerCase();
   if (!/^[0-9a-f]{7,64}$/.test(t) || !isReviewerAgent(agent)) return null;
-  const namesTip = (hash) => {
+  const namesTip = (hash, base) => {
     const h = String(hash ?? "").toLowerCase();
     if (isDocsTarget(h) || !/^[0-9a-f]{7,64}$/.test(h) || !t.startsWith(h)) return false;
-    return typeof resolve === "function" ? String(resolve(h) ?? "").trim().toLowerCase() === t : true;
+    return typeof resolve === "function" ? String(resolve(h, base) ?? "").trim().toLowerCase() === t : true;
   };
-  const mine = scanVerdicts(lastMessage).filter((x) => namesTip(x.verdict.hash));
+  const mine = scanVerdicts(lastMessage).entries.filter((x) => namesTip(x.verdict.hash));
   if (!mine.length) return null;
   const when = ts == null || ts === "" ? null : new Date(typeof ts === "number" ? ts : Date.parse(ts));
   const out = (verdict, line) => ({ verdict, line, ts: when && !Number.isNaN(when.getTime()) ? when.toISOString() : null, agent: null, reviewer: String(agent?.id ?? ""), source: "runner" });
   const fail = mine.find((x) => x.verdict.verdict === "FAIL");
   if (fail) return out("FAIL", fail.line);
   const gate = evaluateVerdictGate({ agent, lastMessage, tip: t });
-  if (!gate.ok || !namesTip(parseVerdictLine(gate.line)?.hash)) return null;
+  if (!gate.ok || !namesTip(gate.review.sha, gate.review.base)) return null;
   return out("PASS", gate.line);
 }
 

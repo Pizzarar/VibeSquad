@@ -3,7 +3,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { existsSync, mkdirSync, renameSync, rmSync, statSync, watch as fsWatch, writeFileSync } from 'node:fs';
 import { stat as fspStat } from 'node:fs/promises';
 import { createClaudeAdapter, CLAUDE_PERMISSION_MODES, CLAUDE_EFFORTS } from './adapters/claude.mjs';
-import { createAcpAdapter, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
+import { createAcpAdapter, stripProviderEnv, acpProviderIds, PROVIDER_ALIASES, pickModel } from './adapters/acp.mjs';
 import { providerLimitKind } from './provider-limit.mjs';
 import { LogStore } from './log.mjs';
 import { LimitStore, createAgyUsagePoller, agyPollConfigFromEnv, usageTableProviders, createCodexUsagePoller, CODEX_LIMITS_PROVIDER } from './limits.mjs';
@@ -19,6 +19,7 @@ import { applyGitShim, isWorkerAgent } from './git-guard.mjs';
 import { applyShellGate } from './shell-gate.mjs';
 import { buildCacheEnv } from '../server/build-caches.mjs';
 import { LEGACY_PROFILE_ALIASES } from '../server/profile-aliases.mjs';
+import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { customProviders, PROVIDERS, providerOfRouteName } from '../server/provider-registry.mjs';
 import '../server/provider-failover.mjs'; // installs the providers.custom reader customProviders() uses
 import { foldEvent, newFold, probe, probeWith, racy, RACY_MS, readFoldIndexInfo, saveFold, seedFromEntry, serializeFoldIndex, writeFoldIndex } from './fold-index.mjs';
@@ -91,8 +92,9 @@ export function validateCreate({ model, cwd, meta = {} }) {
 // so every agent id/team/lane/role is overwritten from its own meta. The per-agent token (X1a) is set from the runner's
 // memory only, and an inherited one (the runner was started from an agent's shell) is always dropped first: a child
 // never carries another agent's token. Workers also get the provider-neutral git gate on PATH (idea-888).
-export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentDir } = {}) {
+export function agentEnv(id, meta = {}, base = process.env, { token, cwd, agentDir, provider = meta.provider } = {}) {
   const env = { ...base, VS_AGENT_ID: id, PASEO_AGENT_ID: id };
+  stripProviderEnv(provider, env);
   delete env.VS_AGENT_TOKEN;
   // --dir can put the authoritative agent logs outside the default runner home.
   if (agentDir) env.VS_RUNNER_AGENT_DIR = path.resolve(agentDir);
@@ -568,6 +570,8 @@ export class Runner {
   // drainFile: where the restart drain is mirrored for the claude PreToolUse hook (runner/drain-hook.mjs); the real server
   // passes <runner home>/drain.json. Null (tests): the drain lives in memory only and no hook is installed.
   constructor({ dir, drainFile = null, adapters = defaultAdapters({ promptsDir: path.join(path.dirname(dir), 'prompts'), drainFile }), maxLive = maxLiveFromEnv(), turnCaps = turnCapsFromEnv(), parkGraceMs = parkGraceFromEnv(), archiveKillMs = archiveKillFromEnv(), quietMs = quietFromEnv(), limitsFile = path.join(path.dirname(dir), 'limits.jsonl'), pollAgy = false, agyUsage, codexUsage = null, queueMaxAgeMs = queueMaxAgeFromEnv(), parkHoldMaxMs = parkHoldMaxFromEnv(), parkHoldYieldMs = parkHoldYieldFromEnv(), parkHoldPollMs = parkHoldPollFromEnv(), parkHoldSlowAfterMs = DEFAULT_PARK_HOLD_SLOW_AFTER_MS, parkHoldSlowPollMs = 4 * parkHoldPollMs, criticalToolHoldMaxMs = DEFAULT_CRITICAL_TOOL_HOLD_MAX_MS, bgProbe, pidAlive, killPid = killPidTree, reaper = null, reapDelayMs = 3000, onReap = null, hubLane = (team) => team, digestReserve = digestReserveFromEnv(), foldIndexFile = null, rosterWatchGuardMs = DEFAULT_ROSTER_WATCH_GUARD_MS, detachedProbe = null, detachedFile = null, detachedScanMs = 15_000, onDetached = null }) {
+    // The runner may be launched with --home independent of VIBESQUAD_HOME.
+    this.budgetHome = path.basename(path.dirname(dir)) === 'runner' ? path.dirname(path.dirname(dir)) : undefined;
     this.store = new LogStore(dir);
     this._tokenAt = new Map(); // id -> when its token was minted: nothing older can carry it (the reap's lower bound)
     this._startGen = new Map(); // id -> how many processes this runner started for it (idea-1140 review L2: a reap armed before a restart of the agent never fires)
@@ -1100,7 +1104,7 @@ export class Runner {
     };
     try {
       entry.handle = this.adapters[provider].start({
-        id, env: agentEnv(id, meta, process.env, { token: this.tokenFor(id), cwd, agentDir: this.store.dir }), model, cwd, meta, systemPrompt, emit, resume, history: () => this._primer(id),
+        id, env: agentEnv(id, meta, process.env, { provider, token: this.tokenFor(id), cwd, agentDir: this.store.dir }), model, cwd, meta, systemPrompt, emit, resume, budgetHome: this.budgetHome, history: () => this._primer(id),
         onExit: (info) => {
           if (entry.parked) return; // stopped on purpose; the log already says parked
           entry.status = 'exited';
@@ -1918,6 +1922,10 @@ export class Runner {
   // A turn the previous runner cut continues (idea-126). Otherwise, for an adapter with lazyResume (claude, idea-122), there is
   // nothing to start: it is marked parked and the next send resumes the session.
   resume(id) {
+    return this._withBudget(id, undefined, () => this._resumeAgent(id));
+  }
+
+  _resumeAgent(id) {
     if (this.live.has(id) || this.queue.some((j) => j.id === id)) return true;
     const parked = this._parkedSpec(id);
     const spec = parked ?? this._lostSpec(id);
@@ -1992,6 +2000,11 @@ export class Runner {
   // open, already idle, not live) is left alone, except a continue (idea-126) whose handshake hangs: its turn is open but
   // never ran, so the retry re-delivers the same job and the failure closes it like any stuck resume.
   unwedge(id, { retry = false, reason = '' } = {}) {
+    const run = () => this._unwedge(id, retry, reason);
+    return retry ? this._withBudget(id, undefined, run) : run();
+  }
+
+  _unwedge(id, retry, reason) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const e = this.live.get(id);
     const cont = e?.continueJob ?? null;
@@ -2003,7 +2016,7 @@ export class Runner {
     this.live.delete(id);
     try { e.handle?.kill(); } catch { /* already gone */ }
     if (retry && cont) { this._admit(this._continueJob(id, cont.spec, cont.text, cont.owner === true)); this._pump(); return { action: 'retried' }; }
-    if (retry && this.resume(id)) { this._pump(); return { action: 'retried' }; }
+    if (retry && this._resumeAgent(id)) { this._pump(); return { action: 'retried' }; }
     const message = `resume did not finish starting${reason ? `: ${reason}` : ''}`;
     this.store.append(id, 'error', { message });
     this.store.append(id, 'status', { status: 'lost', resume: true, abandoned: true, reason: message });
@@ -2349,12 +2362,28 @@ export class Runner {
   // Meta changes (rename, labels) are events too, so the log stays the single source of truth.
   updateMeta(id, patch = {}) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
-    this.store.append(id, 'meta', { patch: pickMeta(patch) });
+    const apply = () => this.store.append(id, 'meta', { patch: pickMeta(patch) });
+    return patch.model ? this._withBudget(id, patch.model, apply) : apply();
+  }
+
+  // Only metered models need an asynchronous usage fold. Keep ordinary runner
+  // operations synchronous and read live state again after that fold settles.
+  _withBudget(id, model, apply) {
+    const f = this._specFold(id);
+    if (!f?.created) return apply();
+    const target = model ?? effModel(f.created, f.meta);
+    const pool = budgetPool(adapterProvider(f.created.provider), target);
+    if (!pool) return apply();
+    return checkPoolBudget(pool, this.budgetHome, target).then(apply);
   }
 
   // ACP effort-only changes go directly to the session between prompts. Model, mode and Claude CLI settings
   // are meta patches read at process start. A running prompt keeps the settings it started with.
-  setConfig(id, { model, modeId, thinkingOptionId } = {}) {
+  setConfig(id, config = {}) {
+    return this._withBudget(id, config.model, () => this._setConfig(id, config));
+  }
+
+  _setConfig(id, { model, modeId, thinkingOptionId }) {
     if (!this.store.exists(id)) throw new Error(`no such agent ${id}`);
     const f = this._fold(id);
     const provider = f.created.provider;
@@ -2922,7 +2951,12 @@ export class Runner {
     } else { this.clearDrain(); this.clearRequestDrain(); } // the drains end with this runner (their timers and the hook's file)
     const waiting = new Set(this.queue.map((j) => j.id)); // agents with a queued, unstarted input: their log must keep ending in `queued` so the next boot re-enqueues them
     this.queue.length = 0;
-    for (const e of this.live.values()) { clearTimeout(e.parkTimer); this._clearArchive(e); }
+    for (const e of this.live.values()) {
+      clearTimeout(e.parkTimer);
+      this._clearArchive(e);
+      // keepResumable suppresses adapter events once parked, including kill().
+      try { e.handle?.interruptMeter?.(); } catch { /* unmatched meter_start still fails closed */ }
+    }
     for (const id of [...this.live.keys()]) {
       if (waiting.has(id)) { const e = this.live.get(id); if (e) e.parked = true; this.kill(id); continue; } // parked flag: onExit logs nothing
       if (keepResumable) {

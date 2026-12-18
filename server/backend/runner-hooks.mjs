@@ -66,7 +66,9 @@ export function runnerPaseoFacade(backend, plugin, { pollMs = 1000 } = {}) {
         return {
           refresh: async () => ({ agent: await backend.getAgent(id) }),
           // raw send: no sender, so the retired-lead redirect never re-enters itself
-          send: (text) => backend.sendAgentPrompt(id, text),
+          send: (text, opts) => opts?.steerOnly
+            ? backend.sendAgentPrompt(id, text, { steerOnly: true })
+            : backend.sendAgentPrompt(id, text),
           archive: () => backend.archiveAgent(id),
           detach: async () => {}, // runner agents are independent processes, not children of the spawner
           timeline: { refetch: (opts) => tl(id, opts) },
@@ -151,6 +153,7 @@ export async function createRunnerHookHost(backend, { startWatcher = false, deps
   return {
     plugin,
     scanLogs: dispose.scanLogs,
+    grantReviewWaiver: dispose.grantReviewWaiver,
     sweepDoneWorkersReport: dispose.sweepDoneWorkersReport,
     dispose,
     /** Run the `before` handlers for `name` in order. For `agent.create` payload is `{ request }` and the result is the rewritten request (or undefined). */

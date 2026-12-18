@@ -5,7 +5,7 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 import { poolIds, roleRungs, rankSpill, spillCost } from "../server/headroom-spill.mjs";
-import { createPlugin } from "../server/hooks/agent-duties.ts";
+import { createPlugin, ROUTE_LABEL } from "../server/hooks/agent-duties.ts";
 import { usageFromLimits, QUOTA_READING_MAX_AGE_MS } from "../server/limits-read.mjs";
 import { clearCustomProviders, DEFAULT_TIER_LADDER, isRegionGated, LOCAL_MODEL_ROUTES, modelRows, registerCustomProvider, ROUTE_POOLS, validateModelRegistry } from "../server/provider-registry.mjs";
 import { poolQuota, resolveProfileWithFailover } from "../server/provider-failover.mjs";
@@ -14,7 +14,8 @@ import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
 import { quotaSnapshot, roleSpawnProfile } from "../server/spawn-route.mjs";
 import { formatReviewWaits } from "../server/review-writer.mjs";
 import { resolveLeadProfile } from "../server/lead-handoff.mjs";
-import { OVERRIDE_REASON } from "../server/route-override.mjs";
+import { routingFixture } from "./fixtures/inspect-spawn.mjs";
+import { OVERRIDE_REASON, PROVIDER_PIN_ENV, ROUTE_OVERRIDE_LABEL, routeOverrideLabel } from "../server/route-override.mjs";
 import { priceFor } from "../runner/adapters/pricing.mjs";
 
 const dir = mkdtempSync(join(tmpdir(), "headroom-"));
@@ -260,6 +261,69 @@ test("spawn admission serializes unknown canaries and rolls back a failed runner
   } finally { stop(); }
 });
 
+test("a direct pin keeps the last point at dispatch, including legacy Review pins", async t => {
+  t.mock.method(Date, "now", () => afterReviewResets);
+  const pick = { provider: "claude", model: "claude-sonnet-5-5" };
+  const usage = sample(pick.provider, 98.9);
+  let create;
+  const stop = createPlugin({
+    startWatcher: false, usageProviders: [usage], cappedProviders: {}, dispatchSlots: createDispatchSlots(),
+  })({
+    before(name, fn) { if (name === "agent.create") create = routingFixture(fn); return () => {}; },
+    on() { return () => {}; },
+  });
+  t.after(stop);
+  const dispatch = async (profile, onDispatch) => {
+    const legacy = profile === "Review - Sonnet";
+    const request = {
+      config: { cwd: dir, ...pick },
+      labels: { profile, role: "worker", ...(!legacy && { [ROUTE_OVERRIDE_LABEL]: routeOverrideLabel(pick) }) },
+      env: legacy ? { [PROVIDER_PIN_ENV]: "1" } : {},
+    };
+    return (await create({ request, onDispatch })) ?? request;
+  };
+  for (const profile of ["Implement", "Review", "Review - Sonnet"]) {
+    let release;
+    const out = await dispatch(profile, fn => { release = fn; });
+    assert.equal(out.config.provider, pick.provider);
+    assert.equal(out.config.model, pick.model);
+    assert.doesNotMatch(out.labels[ROUTE_LABEL], /explicit-capped|shadow=|failover/);
+    await assert.rejects(dispatch(profile), /reserved/);
+    await release();
+  }
+  usage.usedPct = 99;
+  for (const profile of ["Review", "Review - Sonnet"]) {
+    await assert.rejects(dispatch(profile), { code: "PINNED_REVIEW_CAPPED", message: /99% >= 99%/ });
+  }
+  assert.notEqual((await dispatch("Implement")).config.provider, pick.provider);
+});
+
+test("pin headroom preserves hard failures, shared pool caps and independent Tier A review", () => {
+  const override = { provider: "codex", model: "gpt-6.3-astra" };
+  const usage = sample("codex", 96);
+  const review = (usageList, opts = {}) => roleSpawnProfile("Review", {
+    ...quotaSnapshot(usageList, [], { role: "review", now: afterReviewResets }),
+    override, stakes: "tierA-invariant", writerFamilies: ["claude"], ...opts,
+  });
+  assert.equal(review([usage]).profile.model, override.model);
+  const providerOnly = { override: { provider: override.provider } };
+  const top = review([usage], providerOnly);
+  assert.equal(top.route.tier, "top");
+  assert.deepEqual(top.profile, review([sample("codex", 10)], providerOnly).profile);
+  assert.equal(review([usage], { writerFamilies: ["codex"] }).reviewWaits.kind, "pinned");
+  for (const row of [{ status: "exhausted" }, { status: "error" }, { windows: [{ remainingPct: 1 }] }]) {
+    assert.equal(review([usage, { id: "codex", ...row }]).override.refused, true);
+  }
+  const manual = quotaSnapshot([usage], [], { cappedProviders: { codex: true } });
+  assert.equal(review([usage], manual).override.refused, true);
+  for (const pool of Object.keys(ROUTE_POOLS)) {
+    const hard = poolQuota(pool, []).hard;
+    const q = poolQuota(pool, [sample(pool, hard)], { explicitPick: true });
+    assert.equal(q.hard, hard, pool);
+    assert.equal(q.overQuota, true, pool);
+  }
+});
+
 test("Review spills past soft Claude while UX Review can still use its last four points", async () => {
   const slots = createDispatchSlots();
   const usage = [sample("claude", 91), sample("antigravity-cli", 95), sample("opencode-go", 10), sample("codex", 95)];
@@ -483,7 +547,7 @@ test("final admission rechecks shared-pool role fit after expanding a caller's a
 });
 
 test("every caller model form uses the canonical model for final admission and modality", async t => {
-  const [pool, { runner, modelPrefix }] = Object.entries(ROUTE_POOLS).find(([, pool]) => pool.modelPrefix);
+  const [pool, { runner, modelPrefix }] = Object.entries(ROUTE_POOLS).find(([id, pool]) => pool.modelPrefix && modelRows().some(row => row.pool === id && isRegionGated(row)));
   const rows = modelRows().filter(row => row.pool === pool);
   const canonical = rows.find(row => !isRegionGated(row) && row.status === "active" && row.modalities?.length === 1 && row.modalities.includes("text"));
   const gated = rows.find(isRegionGated);

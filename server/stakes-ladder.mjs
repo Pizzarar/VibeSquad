@@ -98,6 +98,7 @@ export function routeProviderFamily(raw) {
   // A normalized pool (including effort-suffixed ids) wins over a model
   // lookup, which can strip the suffix and find the direct runner instead.
   const normalized = normalizeProviderFamily(s);
+  if (PROVIDERS[normalized]?.capPool) return PROVIDERS[normalized].capPool;
   if (normalized !== s) return normalized;
   // A registered bare model may have no provider prefix (e.g. a GPT id).
   const row = registryRow(s);

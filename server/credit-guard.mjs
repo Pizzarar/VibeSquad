@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { capKin, normalizeProviderFamily, readLiveCapDoc, resolveCappedProvidersPath } from "./provider-failover.mjs";
-import { PROVIDERS, customProviders, familyLabel } from "./provider-registry.mjs";
+import { PROVIDERS, TIERS, customProviders, familyLabel, modeRow } from "./provider-registry.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { vibesquadHome } from "./user-settings.mjs";
 import { CREDIT_POLL_INTERVAL_MS, CreditStore, createCreditPoller } from "../runner/limits.mjs";
@@ -23,6 +23,29 @@ export function studioSpendCapReached(state, config, project, w, promise) {
   return reached(state.spend, config.spendingLimit) || reached(state.spend, { maxUsd: config.spendCapUsd }) ||
     reached(p?.spend, config.projectSpendingLimit) || reached(p?.spend, { maxUsd: config.projectSpendCapUsd }) ||
     reached(p?.spend, p?.spendingLimit) || reached(w?.spend, w?.spendingLimit) || reached(w?.spend, promise?.spendingLimit);
+}
+
+// Unlike cumulative counters a tier ceiling applies to a particular launch.
+// Keep slots eligible for cheaper work. TIERS is ordered most expensive first.
+export function studioMaxTier(state, config, project, w, promise) {
+  const limits = [config.spendingLimit, config.projectSpendingLimit,
+    state.projects[project?.toLowerCase()]?.spendingLimit, w?.spendingLimit, promise?.spendingLimit];
+  return TIERS.findLast(tier => limits.some(limit => limit?.maxTier === tier));
+}
+
+// An explicit pin or a spill can run a top-only model under a mid role stamp.
+// Require both the tier and the model to fit. Unknown models have no proven fit.
+export function studioTierExceeded(maxTier, { tier, model, requestedModel }) {
+  if (!maxTier) return false;
+  const allowed = TIERS.slice(TIERS.indexOf(maxTier));
+  if (tier !== undefined && !allowed.includes(tier)) return true;
+  return [requestedModel, model].some(id => {
+    if (id == null) return false;
+    const row = modeRow(id);
+    if (!row) return true;
+    // A registered model needs a proven tier only below the highest ceiling.
+    return maxTier !== "top" && !row.bestRoles?.some(fit => allowed.includes(fit.stakes === "normal" ? "mid" : fit.stakes));
+  });
 }
 
 export const DEFAULT_CREDIT_THRESHOLD_USD = 10;

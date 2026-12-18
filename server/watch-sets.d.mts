@@ -10,6 +10,8 @@ export interface WatchItem {
   phaseSince?: string;
   reason?: string;
   report?: string;
+  final?: string;
+  verdictLine?: string;
   doneAt?: string;
   stallFiredAt?: string;
   /** idea-160: idle-no-report escalation steps (owner re-ping, Overlord ping) and the one auto-nudge */
@@ -136,7 +138,7 @@ export interface WatchEngineOptions {
   log?: (msg: string) => void;
   retryMs?: number;
   /** B11a: true when the Squad is in an asleep folder; its pings and nudges wait (not marked attempted) until a wake. */
-  asleep?: (team: string) => boolean;
+  asleep?: (team: string, lane?: string, role?: "digest") => boolean;
 }
 
 export interface WatchEngine {

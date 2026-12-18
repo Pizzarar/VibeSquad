@@ -1,18 +1,19 @@
 import type { DocDiff, LessonEntry, LineDiff, ProposalBuildAuthState, ProposalRecord } from "./proposalsViewTypes";
 
 export type ProposalViewMode = "all" | "today-vs-proposed" | "open-assumptions" | "open-dissent" | "compact" | "authorized";
+export const DEFAULT_PROPOSAL_VIEW_MODE = "compact";
 export type ViewProposal = ProposalRecord & { authorizationState: ProposalBuildAuthState };
 
 export function buildEligible({ status }: Pick<ProposalRecord, "status">) {
   return status !== "rejected" && status !== "superseded";
 }
 
-export function getAuthBadgeInfo(proposal: Pick<ProposalRecord, "revision" | "buildAuthorization"> & {
+export function getAuthBadgeInfo(proposal: Pick<ProposalRecord, "revision" | "buildAuthorization" | "targetSha"> & {
   authorizationState?: ProposalBuildAuthState;
 }) {
   const auth = proposal.buildAuthorization;
   const state = proposal.authorizationState ?? (auth?.revokedAt ? "revoked" :
-    !auth ? "none" : auth.revision === proposal.revision ? "authorized" : "stale");
+    !auth ? "none" : auth.revision === proposal.revision && auth.targetSha === proposal.targetSha ? "authorized" : "stale");
   switch (state) {
     case "authorized": return { state, label: `Authorized (rev ${proposal.revision})`, tone: "ok" };
     case "stale": return { state, label: `Stale (auth rev ${auth?.revision ?? "?"} / current rev ${proposal.revision})`, tone: "stat-alert" };
@@ -41,16 +42,23 @@ export function filterProposalsForView(proposals: ViewProposal[], mode: Proposal
 }
 
 export function parsePresentationDefaults(lessons: Pick<LessonEntry, "category" | "title" | "rule">[]): ProposalViewMode {
+  // A comma starts a new clause only before an explicit directive, so a list stays in scope of its negation.
+  const negation = /\b(?:do\s+not|don't|never|avoid)\b/;
+  const preference = /(?:show|use|start\s+with|highlight)\s+(?:the\s+)?(?:all\s+proposals|authorized\s+view|compact|today\s+vs\s+proposed|comparisons?|(?:open\s+)?(?:dissents?|assumptions?))\b/;
+  const clauseBoundary = new RegExp(`[.!?;\\n]+|,\\s*(?=(?:but\\s+)?(?:${negation.source}|${preference.source}))`);
   // The API returns the shared presentation lessons newest first.
   for (const { category, title, rule } of lessons) {
     if (category !== "presentation") continue;
     const words = `${title} ${rule}`.toLowerCase().replace(/[-–—]/g, " ");
-    if (/\bcompact\b/.test(words)) return "compact";
-    if (/\btoday\s+vs\.?\s+proposed\b|\bcomparisons?\b/.test(words)) return "today-vs-proposed";
-    if (/\bdissents?\b/.test(words)) return "open-dissent";
-    if (/\bassumptions?\b/.test(words)) return "open-assumptions";
+    const affirmative = words.split(clauseBoundary).filter((clause) => !negation.test(clause)).join(". ");
+    if (/\bcompact\b/.test(affirmative)) return "compact";
+    if (/\btoday\s+vs\.?\s+proposed\b|\bcomparisons?\b/.test(affirmative)) return "today-vs-proposed";
+    if (/\bdissents?\b/.test(affirmative)) return "open-dissent";
+    if (/\bassumptions?\b/.test(affirmative)) return "open-assumptions";
+    if (/\bshow\s+all\s+proposals\b/.test(affirmative)) return "all";
+    if (/\buse\s+(?:the\s+)?authorized\s+view\b/.test(affirmative)) return "authorized";
   }
-  return "all";
+  return DEFAULT_PROPOSAL_VIEW_MODE;
 }
 
 export function formatDiffHunks(diff: LineDiff) {

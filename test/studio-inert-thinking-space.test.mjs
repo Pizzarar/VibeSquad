@@ -97,12 +97,17 @@ test("an unmanaged grant still respects project, capacity and spend limits", asy
 });
 
 // Real MCP -> RunnerBackend -> before.agent.create. Only the runner transport is fake.
-test("both MCP names and the final hook use verified seats and resolved profiles", async t => {
-  const dir = process.env.VIBESQUAD_HOME;
-  const opts = setup(dir);
-  process.env.VIBESQUAD_ROOT = dir;
-  process.env.VIBESQUAD_TEAMS_FILE = join(dir, "teams.json");
-  process.env.VIBESQUAD_PROFILES_PATH = join(dir, "profiles.json");
+test("both MCP names and the final hook use verified seats and the registered lane checkout", async t => {
+  const homeDir = process.env.VIBESQUAD_HOME;
+  const rootDir = mkdtempSync(join(tmpdir(), "studio-runtime-"));
+  const dir = mkdtempSync(join(tmpdir(), "studio-checkout-"));
+  const opts = { homeDir, rootDir, appendLog() {} };
+  process.env.VIBESQUAD_ROOT = rootDir;
+  process.env.VIBESQUAD_TEAMS_FILE = join(homeDir, "teams.json");
+  writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({
+    teams: [{ id: team, lanes: [{ id: lane, hub: true, path: dir }, { id: team }] }],
+  }));
+  process.env.VIBESQUAD_PROFILES_PATH = join(homeDir, "profiles.json");
   writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES }));
   const { createPlugin } = await import("../server/hooks/agent-duties.ts");
   const handlers = new Map(), posts = [];
@@ -155,20 +160,34 @@ test("both MCP names and the final hook use verified seats and resolved profiles
     assert.equal(posts.length, postsBeforeDirectSpawns);
     const labels = { "vs.promise-ref": promiseRef };
     if (role === "brainstorm") {
+      for (const invalid of ["p", "proposal:p/q", [promiseRef]]) {
+        await assert.rejects(spawn({ promiseRef: invalid }), { code: "INERT_THINKING_SPACE", status: 409 });
+      }
+      await assert.rejects(spawn({ profile: "Pre-check", promiseRef: "" }), /Invalid promiseRef/);
       await assert.rejects(spawn({ labels }), { code: "PROMISE_NOT_AUTHORIZED" });
+      await assert.rejects(spawn({ promiseRef }), { code: "PROMISE_NOT_AUTHORIZED", status: 409 });
       assert.equal(posts.length, 0);
       await authorize(dir);
+      await assert.rejects(spawn({ promiseRef: "proposal:missing" }), { code: "PROMISE_NOT_AUTHORIZED" });
+      await assert.rejects(spawn({ promiseRef, kind: "explore" }), { code: "PROMISE_NOT_AUTHORIZED" });
+      await assert.rejects(spawn({ promiseRef, labels: { "vs.promise-ref": "" } }), { code: "INERT_THINKING_SPACE" });
+      await spawn({ promiseRef, kind: "deliver" });
+      assert.equal(posts.at(-1).meta.labels.kind, "deliver");
     } else {
       await createWork({ ...work, promiseRef }, opts);
       await allocateSlots(opts);
+      await spawn({ labels, promiseRef: "proposal:missing" });
     }
-    await spawn({ labels });
     assert.equal(posts.at(-1).meta.labels["vs.promise-ref"], promiseRef);
     if (role === "lead") assert.ok(posts.at(-1).meta.labels["vs.work-id"]);
     await spawn({ profile: "Pre-check" });
     if (role === "lead") {
       await edit(dir, "revision after allocation");
-      await assert.rejects(spawn({ labels }), { code: "PROMISE_STALE" });
+      await assert.rejects(spawn({ promiseRef }), { code: "PROMISE_STALE", status: 409 });
+      await assert.rejects(createAgent({
+        config: { provider: "codex", cwd: dir },
+        labels: { ...labels, team, lane, profile: "Implement", role: "worker" },
+      }), { code: "PROMISE_STALE", status: 409 });
     }
   }
   assert.equal(posts.length, 4);

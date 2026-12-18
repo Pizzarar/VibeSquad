@@ -1,3 +1,4 @@
+import type { AutonomyMode } from "../server/studio-autonomy-policy.mjs";
 import type { PaseoAgent } from "./agentTypes";
 import { useSyncExternalStore } from "react";
 import { isLocallyHidden, isMarkedUnread } from "./attentionLocal.ts";
@@ -58,7 +59,7 @@ export function isHiddenLane(team: Pick<TeamDef, "id" | "lanes">, lane: Pick<Lan
 
 export type TeamReleaseFreeze = { commit: string; at: string; release?: string; items?: string[] };
 export type DirectionPriority = "push" | "maintain" | "park";
-export type DirectionAutonomy = "explore" | "build" | "health" | "leave";
+export type DirectionAutonomy = AutonomyMode;
 export type DirectionHold = { at: string; by: string };
 export type TeamDirection = {
   polishStopped?: boolean;

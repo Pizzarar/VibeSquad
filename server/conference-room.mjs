@@ -18,7 +18,11 @@ export { MAX_OUTPUT_CHARS } from "./council-ask.mjs";
 export const MAX_MESSAGE_CHARS = council.MAX_OUTPUT_CHARS;
 export const MAX_LINEUP_SEATS = 8;
 export const SEAT_TIMEOUT_MS = council.GUEST_TIMEOUT_MS;
-export const PREAMBLE = `You are a guest in a conference room relay. Answer the owner's pitch directly. No actions.\n${council.GUEST_REPLY_RULES}`;
+export const PREAMBLE = [
+  "You are a guest in a conference room relay. Answer the owner's pitch directly. No actions.",
+  council.GUEST_REPLY_RULES,
+  "- R22 (Try it big, keep it reversible): owner decides by trying; build full-size reversible Explores instead of small pilots; stage carefully only for holds, releases, master merges, deletes, money and review independence.",
+].join("\n");
 const finalize = [
   "End your reply with a fenced ```slate block (at most " + MAX_SLATE_CHARS.toLocaleString("en-US") + " characters).",
   "Merge the discussion into decisions and open questions. Do not recap each seat.",
@@ -248,7 +252,7 @@ function defaultRunGuest(args) {
 }
 
 // Race cancellation even if the runner doesn't settle on abort.
-async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer) {
+async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad) {
   const started = Date.now();
   const timeoutMs = opts.timeoutMs ?? SEAT_TIMEOUT_MS;
   const timer = new AbortController();
@@ -262,7 +266,7 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer) {
       signal.addEventListener("abort", onAbort, { once: true });
     });
     const run = opts.runGuest ?? defaultRunGuest;
-    result = await Promise.race([cancelled, run({ prompt, seat, timeoutMs, signal })]);
+    result = await Promise.race([cancelled, run({ prompt, seat, timeoutMs, signal, baseHome: opts.baseHome, capOpts: opts.capOpts, teamId: squad, laneId: squad })]);
   } catch (e) {
     result = { ok: false, error: String(e?.message ?? e) };
   } finally {
@@ -280,7 +284,7 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer) {
     ms: Number.isFinite(result?.ms) ? result.ms : Date.now() - started, usage,
   };
   if (status === "error") reply.error = String(result?.error ?? "guest run failed or returned no text").slice(0, 500);
-  return { reply, slate: block.slate };
+  return { reply, slate: block.slate, usageRecorded: result?.usageRecorded };
 }
 
 function roomById(rooms, id) {
@@ -436,7 +440,7 @@ export function createConferenceRoom(opts = {}) {
         const seat = room.lineup[i];
         const isFinalizer = i === room.finalizer;
         const prompt = buildRelayPrompt({ docs: activeDocs, slate, owner, replies: room.rounds.at(-1).replies, isFinalizer });
-        const result = await runSeat(opts, seat, i, prompt, controller.signal, isFinalizer);
+        const result = await runSeat(opts, seat, i, prompt, controller.signal, isFinalizer, room.squad);
         if (controller.signal.aborted) break;
         const { reply } = result;
         room = await write(rooms => {
@@ -461,7 +465,7 @@ export function createConferenceRoom(opts = {}) {
         });
         const latest = room.rounds.at(-1);
         if (latest.roundId !== roundId || latest.status === "stopped") break;
-        if (reply.status === "ok") {
+        if (reply.status === "ok" && !result.usageRecorded) {
           try {
             council.recordGuestUsage({ askId: `${roundId}-${i}`, teamId: room.squad, laneId: room.squad, seat, usage: reply.usage, baseHome: opts.baseHome });
           } catch (e) { console.warn("conference usage recording failed", e); }

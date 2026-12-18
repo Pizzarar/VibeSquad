@@ -126,6 +126,29 @@ html[data-vibe="boring"] .return-plan li + li { margin-top: 4px; }
 html[data-vibe="boring"] .return-plan small { text-align: center; }
 html[data-vibe="boring"] .return-plan .return-change-pass { background: color-mix(in srgb, var(--st-ok) 10%, transparent); color: var(--st-ok); }
 html[data-vibe="boring"] .return-plan .return-change-merge { background: var(--st-done-bg); color: var(--st-done); }
+html[data-vibe="boring"] .return-details > summary {
+  padding: 8px 22px;
+  color: var(--text-2);
+  font-size: 13px;
+  cursor: pointer;
+}
+html[data-vibe="boring"] .return-details > summary strong { margin-inline-end: 6px; color: var(--text-1); }
+html[data-vibe="boring"] .return-details > summary:hover { background: var(--surface-2); }
+html[data-vibe="boring"] .return-details > summary:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+html[data-vibe="boring"] .return-details[open] > summary { border-bottom: 1px solid var(--border); }
+html[data-vibe="boring"] .return-more {
+  margin-top: 8px;
+  border: 0;
+  border-radius: 4px;
+  padding: 2px 4px;
+  background: transparent;
+  color: var(--accent);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
+}
+html[data-vibe="boring"] .return-more:hover { text-decoration: underline; }
+html[data-vibe="boring"] .return-more:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 html[data-vibe="boring"] .return-card-footer {
   display: flex;
   flex-wrap: wrap;

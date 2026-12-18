@@ -19,7 +19,7 @@ import { DEFAULT_PACK_PROFILES, loadProfiles } from "../server/profiles.mjs";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 
 // Review-chain families (the ones a Review can run on) and every route a family runs on (claude = claude + agy-claude).
-const CHAIN = ROLE_PROVIDER_CHAINS.review;
+const CHAIN = ROLE_PROVIDER_CHAINS.review.filter(pool => DEFAULT_TIER_LADDER[pool]);
 const goFamily = reviewFamilyOf(OPENCODE_GO_POOL, DEFAULT_TIER_LADDER[OPENCODE_GO_POOL].mid.model);
 const CHAIN_FAMS = REVIEW_FAMILY_IDS.filter((f) => routesOfFamily(f).some((r) => CHAIN.includes(r)));
 const capsOf = (fams) => [...new Set(fams.flatMap(routesOfFamily))];
@@ -351,6 +351,21 @@ async function withHook(writer, fn) {
 }
 const GEM_NEON = { provider: "antigravity-cli", model: "gemini-4-neon" };
 const GEM_FLASH = { provider: "antigravity-cli", model: "gemini-3.8-flash" }; // historical flash-line writer: neon (the cheap tier) is the free line
+
+test("B3 hook: an unresolved GPT writer permits independent normal review, Tier A still requires verified history", async () => {
+  await withHook({ provider: "opencode", model: "gpt-6" }, async ({ create, metrics }) => {
+    const config = { provider: "antigravity-cli" };
+    const out = await create(config, { profile: "Review", stakes: "normal" });
+    assert.ifError(out.refused);
+    assert.equal(out.config.provider, GEM_NEON.provider);
+    assert.equal(out.config.model, GEM_NEON.model);
+    assert.equal(out.labels[CLAUDE_CROSS_LABEL], undefined);
+    assert.ok(metrics().some(m => m.includes("review-writer=branch:codex")));
+    // The separate cumulative history check runs before routing for Tier A.
+    const elevated = await create(config, { profile: "Review", stakes: "tierA-invariant" });
+    assert.equal(elevated.refused?.message, "Unknown Tier A writer family");
+  });
+});
 
 test("B3 hook: Gemini Flash-written + independent reviewers capped -> Gemini neon-line cross-line reviewer, family label, metric, one card", async () => {
   await withHook(GEM_FLASH, async ({ create, created, cards, metrics, repo, tip }) => {

@@ -73,15 +73,67 @@ test("focused views project comparison, unverified assumption, and open dissent 
 test("presentation defaults use the first matching lesson in API order", () => {
   const ignored = { category: "process", title: "Compact", rule: "Use compact" };
   const presentation = (rule) => ({ category: "presentation", title: "Proposal view", rule });
-  assert.equal(parsePresentationDefaults([ignored]), "all");
+  assert.equal(parsePresentationDefaults([]), "compact");
+  assert.equal(parsePresentationDefaults([ignored, presentation("Show the latest proposals")]), "compact");
   for (const [rule, mode] of [
     ["Use compact", "compact"],
     ["Use Today-vs-Proposed", "today-vs-proposed"],
     ["Start with comparisons", "today-vs-proposed"],
     ["Show open dissent", "open-dissent"],
     ["Highlight assumptions", "open-assumptions"],
+    ["Show all proposals", "all"],
+    ["Use the Authorized view", "authorized"],
   ]) {
     assert.equal(parsePresentationDefaults([ignored, presentation(rule), presentation("Use compact")]), mode);
+  }
+  assert.equal(parsePresentationDefaults([presentation("Use compact"), presentation("Show all proposals")]), "compact");
+});
+
+test("presentation defaults only accept affirmative, unambiguous All and Authorized preferences", () => {
+  const presentation = (rule) => ({ category: "presentation", title: "Proposal view", rule });
+  for (const rule of [
+    "All hands should review the proposals",
+    "Authorized builds require a promise",
+    "Don't show all proposals",
+    "Do not use the Authorized view",
+    "Never show all proposals",
+    "Avoid the Authorized view",
+  ]) {
+    assert.equal(parsePresentationDefaults([presentation(rule)]), "compact", rule);
+  }
+  assert.equal(parsePresentationDefaults([presentation("Show all proposals with comparisons")]), "today-vs-proposed");
+  assert.equal(parsePresentationDefaults([presentation("Use the Authorized view and show open dissent")]), "open-dissent");
+  for (const rule of ["Do not use compact; show all proposals", "Show all proposals. Do not use compact."]) {
+    assert.equal(parsePresentationDefaults([presentation(rule)]), "all", rule);
+  }
+  assert.equal(parsePresentationDefaults([
+    presentation("Do not use compact"), presentation("Show all proposals"),
+  ]), "all");
+});
+
+for (const rule of ["Show all proposals, do not use compact", "Do not use compact, show all proposals"]) {
+  test(`presentation defaults honor the affirmative preference in "${rule}"`, () => {
+    const lesson = { category: "presentation", title: "Proposal view", rule };
+    assert.equal(parsePresentationDefaults([lesson]), "all");
+  });
+}
+
+test("presentation defaults skip comma-separated lists of negated preferences", () => {
+  const presentation = (rule) => ({ category: "presentation", title: "Proposal view", rule });
+  for (const rule of ["Avoid compact, comparisons and dissent", "Avoid compact, assumptions, and use of comparisons"]) {
+    const negativeList = presentation(rule);
+    assert.equal(parsePresentationDefaults([negativeList]), "compact", rule);
+    assert.equal(parsePresentationDefaults([negativeList, presentation("Use the Authorized view")]), "authorized", rule);
+  }
+});
+
+test("presentation defaults retain Authorized beside a negated list in either order", () => {
+  for (const rule of [
+    "Use the Authorized view, avoid compact, comparisons and dissent",
+    "Avoid compact, comparisons and dissent, use the Authorized view",
+  ]) {
+    const lesson = { category: "presentation", title: "Proposal view", rule };
+    assert.equal(parsePresentationDefaults([lesson]), "authorized", rule);
   }
 });
 
@@ -127,6 +179,7 @@ test("proposal filters only set React state and never drive fetching or agent me
   assert.match(view, /\}, \[lane, team\]\);/);
   assert.match(view, /filterProposalsForView\(data\?\.proposals \?\? \[\], currentMode\)/);
   assert.match(view, /"lessons\?category=presentation"/);
+  assert.match(view, /useState<ProposalViewMode>\(DEFAULT_PROPOSAL_VIEW_MODE\)/);
 });
 
 test("brief saves preserve the write guard and notify only when the owner opts in", () => {

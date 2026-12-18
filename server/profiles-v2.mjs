@@ -3,6 +3,7 @@
 //
 //   roles[<role key>] = {
 //     name, tier ("top"|"mid"|"cheap"), providers: [family, ...]   // preference order walked on cap/quota
+//     providersExplicit?: true                                    // keep even an exact historical default
 //     prompt, mcpExtras?, icon?, color?, brief?                     // from the role's own profile on its first provider
 //     modes: { [family]: { modeId, effort?, featureValues?, prompt?, mcpExtras?, from? } }
 //   }
@@ -12,7 +13,7 @@
 // `profiles` list stays in the file untouched: old names keep resolving through it until P5f, and v1 readers
 // (loadProfiles, providers-catalog, agent-duties) only read `profiles`.
 //
-// This module is pure except migrateProfilesFile() / loadRoles(), which take an explicit path (tests use temp dirs).
+// File operations take an explicit path (tests use temp dirs).
 // Spawn routing (server/spawn-route.mjs liveRoles) reads the stored `roles` once the file is v2 (P5d: the Settings role
 // editor's first save migrates it) and builds them live from the v1 profiles before that.
 //
@@ -29,7 +30,7 @@ import {
   profilesFileBody,
 } from "./profiles.mjs";
 import { ROLE_TABLE, routeProviderFamily } from "./role-route.mjs";
-import { LEGACY_COORDINATOR_DEFAULTS, LEGACY_ROLE_MODE_NAMES, PRE_CODEX_ROLE_CHAINS, PRE_1216_ROLE_CHAINS, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
+import { LEGACY_COORDINATOR_DEFAULTS, LEGACY_ROLE_MODE_NAMES, PRE_CODEX_ROLE_CHAINS, PRE_1216_ROLE_CHAINS, PRE_GROK_REVIEW_CHAIN, PROVIDERS, ROUTE_POOLS } from "./provider-registry.mjs";
 import { TIERS } from "./stakes-ladder.mjs";
 import { writeSettingsAtomic } from "./user-settings.mjs";
 
@@ -187,6 +188,8 @@ export function normalizeRole(raw, fallback = null) {
   if (!providers.length) providers = fb.providers ? [...fb.providers] : [];
   if (!name || !tier || !providers.length) return null;
   const out = { name, tier, providers, prompt: typeof r.prompt === "string" ? r.prompt : "" };
+  // Preserve deliberate choices through Settings saves, even when they match a retired default.
+  if (r.providersExplicit === true) out.providersExplicit = true;
   const extras = cleanExtras(r.mcpExtras);
   if (extras?.length) out.mcpExtras = extras;
   for (const k of ["icon", "color", "brief"]) if (typeof r[k] === "string") out[k] = r[k];
@@ -200,7 +203,7 @@ export function normalizeRole(raw, fallback = null) {
   for (const fam of providers) {
     const runner = ROUTE_POOLS[fam]?.runner;
     // Inherit the runner mode at lookup time. A copied pool mode would shadow later runner edits.
-    if (runner && !modes[fam]) {
+    if (runner && !modes[fam] && !fb.modes?.[fam]) {
       modes[runner] ??= normalizeMode({}, fb.modes?.[runner]);
       continue;
     }
@@ -302,8 +305,9 @@ export function normalizeRoles(rawRoles, { profiles } = {}) {
       ? [...LEGACY_COORDINATOR_DEFAULTS] : [Object.keys(ROLE_MODE_SOURCES[key] ?? {})];
     if (PRE_CODEX_ROLE_CHAINS[key]) prior.push(PRE_CODEX_ROLE_CHAINS[key]);
     if (PRE_1216_ROLE_CHAINS[key]) prior.push(PRE_1216_ROLE_CHAINS[key]);
+    if (key === "review") prior.push(PRE_GROK_REVIEW_CHAIN);
     const stored = fill?.providers;
-    if (Array.isArray(stored) && prior.some(order => order.length === stored.length && order.every((p, i) => p === stored[i]))) {
+    if (fill?.providersExplicit !== true && Array.isArray(stored) && prior.some(order => order.length === stored.length && order.every((p, i) => p === stored[i]))) {
       fill = { ...fill, providers: def.providers };
     }
     if (fill === undefined && Array.isArray(profiles)) fill = (built ??= buildRolesFromProfiles(profiles).roles)[key];
@@ -389,8 +393,7 @@ export function migrateProfilesFile(filePath, { dryRun = false } = {}) {
   const roleCount = Object.keys(res.data.roles).length;
   const summary = { ok: true, changed: true, path, hadBom, fromVersion: res.fromVersion, roleCount, unmapped: res.unmapped, sources: res.sources };
   if (dryRun) return { ...summary, dryRun: true, backupPath: null };
-  const backupPath = pickBackupPath(path, raw);
-  if (backupPath && !existsSync(backupPath)) copyFileSync(path, backupPath);
+  const backupPath = backupProfilesFile(path, raw);
   let back;
   let check;
   try {
@@ -406,11 +409,14 @@ export function migrateProfilesFile(filePath, { dryRun = false } = {}) {
   return { ...summary, backupPath, bytes: Buffer.byteLength(back) };
 }
 
-function pickBackupPath(path, originalBytes) {
+export function backupProfilesFile(path, originalBytes) {
   const base = `${path}${PROFILES_BACKUP_SUFFIX}`;
   for (let i = 0; i < 1000; i++) {
     const cand = i === 0 ? base : `${base}.${i}`;
-    if (!existsSync(cand)) return cand;
+    if (!existsSync(cand)) {
+      copyFileSync(path, cand);
+      return cand;
+    }
     if (readFileSync(cand).equals(originalBytes)) return cand; // same original already backed up
   }
   throw new Error(`too many ${PROFILES_BACKUP_SUFFIX} backups next to ${path}`);

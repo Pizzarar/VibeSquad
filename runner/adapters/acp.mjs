@@ -1,5 +1,6 @@
 // Agent Client Protocol adapter (JSON-RPC 2.0 over stdio). Generic on purpose: every ACP agent differs only in
 // command + args (ACP_PROVIDERS) and in how its model ids are spelled (pickModel).
+import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -12,7 +13,8 @@ import { mcpServerSpec, mcpServerPath } from './mcp.mjs';
 import { estimateCostUsd } from './pricing.mjs';
 import { migrateProviderModelId } from "../../server/model-ids.mjs";
 import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
-import { localRouteOf, localRouteOpencodeConfig, resolveModelRequest, registryRow, PROVIDERS, customProviders, OPENCODE_GO_PREFIX } from '../../server/provider-registry.mjs';
+import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
+import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, resolveModelRequest, registryRow, PROVIDERS, customProviders } from '../../server/provider-registry.mjs';
 import { physical, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { isLeadAgent, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
@@ -121,6 +123,7 @@ export const compactMarker = (u) => u?._meta?.['opencode/compaction'] ?? null;
 export const CODEX_ACP_PACKAGE = '@agentclientprotocol/codex-acp';
 export const ACP_PROVIDERS = {
   opencode: { command: 'opencode', args: ['acp'] },
+  grok: { command: 'grok', args: ['agent', 'stdio'] },
   'antigravity-cli': { command: 'agy', args: ['acp'] },
   codex: { command: 'npx', args: ['-y', CODEX_ACP_PACKAGE], resolve: resolveNpx, launch: codexAcpLaunch, gracefulStdioShutdown: true, allowsUnlistedModel: true },
 };
@@ -262,9 +265,36 @@ function guardEditPermissions(env, key, cwd, worker) {
   env[key] = JSON.stringify({ ...config, permission: { ...permission, edit } });
 }
 
+// Keep login parsing runner-local. Never return credentials or surface file/JSON
+// errors (including possible snippets). Check again on each turn after rotation.
+function requireGrokLogin(env) {
+  const home = env.HOME || env.USERPROFILE;
+  const file = PROVIDERS.grok.credentialStore.grokUsage.authFile;
+  try {
+    if (home) {
+      const auth = path.join(home, file.slice(2));
+      const stat = statSync(auth);
+      if (stat.isFile() && stat.size <= 1024 * 1024) {
+        const expiry = JSON.parse(readFileSync(auth, 'utf8'))?.['cursor::session']?.expires_at;
+        if (typeof expiry === 'string' && Date.parse(expiry) > Date.now()) return;
+      }
+    }
+  } catch { /* Missing, unreadable or malformed means unavailable. */ }
+  throw new Error('Grok subscription login unavailable or expired');
+}
+
+// The runner filters its private copy and direct ACP launches must do the same.
+// Env keys are case-insensitive on Windows, including mixed-case inherited duplicates.
+export function stripProviderEnv(provider, env) {
+  const keys = PROVIDERS[provider]?.stripEnv;
+  if (keys) for (const key of Object.keys(env)) if (keys.includes(key.toUpperCase())) delete env[key];
+}
+
 export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null } = {}) {
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
+  const readOnly = PROVIDERS[id]?.readOnlyWorker;
+  const grok = def === ACP_PROVIDERS.grok;
   const { commandHook, editPermissionConfig, acpResumeConfigEnv } = PROVIDERS[id] ?? customProviders().get(id) ?? {};
   if (!def && !command) throw new Error(`no ACP definition for provider "${provider}"`);
   const launch = !command && !args && !resolved ? def?.launch?.() : undefined;
@@ -276,15 +306,31 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
     name,
     allowsUnlistedModel: def?.allowsUnlistedModel,
     canPark: true, // sessions persist agent-side: resumed with session/resume or session/load, else a new session primed from our log
-    start({ cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history }) {
+    start({ id: agentId, cwd, model, meta = {}, systemPrompt, env, emit, onExit, resume, history, budgetHome }) {
       if (resume) model = migrateProviderModelId(id, model);
+      if (readOnly) {
+        const profile = String(meta.profile ?? meta.labels?.profile ?? '').trim().toLowerCase();
+        const modes = PROVIDERS[id].roleModes;
+        if (!isWorkerAgent(meta) || !Object.hasOwn(modes, profile)) {
+          throw new Error(`${id} requires a Review or Pre-check worker`);
+        }
+        meta = { ...meta, acpMode: modes[profile] };
+        env = { ...(env ?? process.env), VS_ROLE: 'worker' };
+        stripProviderEnv(id, env);
+      }
+      if (grok) {
+        const requested = grokBuildModelId(model);
+        if (model && !requested) throw new Error('Grok Build requires a Grok model id');
+        model = requested;
+        requireGrokLogin(env);
+      }
       env = localRouteEnv(def === ACP_PROVIDERS.opencode, model, env, { cwd });
       // acp-mid-turn-drain-gate: the $SHELL gate judges each command the agent hands its shell (drain veto for every role when the
       // runner has a drain file, R6 for workers). Only on a runner-built env (agentEnv copy); `env` undefined = the inherited env.
       const sourceGuard = isLeadAgent(meta, env);
       const worker = isWorkerAgent(meta, env);
       if ((worker || sourceGuard) && !env?.VS_ROLE) env = { ...(env ?? process.env), VS_ROLE: meta.role ?? meta.labels.role };
-      const gate = Boolean(env) && (Boolean(drainFile) || worker || sourceGuard);
+      const gate = commandHook !== 'permission' && Boolean(env) && (Boolean(drainFile) || worker || sourceGuard);
       if (env) env = applyShellGate(env === process.env ? { ...env } : env, { gate, drainFile });
       if (env && editPermissionConfig && (sourceGuard || worker)) guardEditPermissions(env, editPermissionConfig, cwd, worker);
       // acp-shell-gate-codex: codex runs a literal `/bin/bash -lc` and ignores $SHELL, so the same checks reach it through its native
@@ -333,6 +379,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       });
       let sessionId = null;
       let sessionReady = false;
+      let reportedMode;
+      let wakeModeCheck;
       let promptInFlight = false;
       let imageCapable = false;
       let cancelling = false; // cancel() sent: the aborted prompt's rejection and a following exit are ours, never an upstream failure
@@ -365,6 +413,41 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let reportedCost; // agent-reported cumulative session cost (usage_update.cost), if any
       let costTotal = 0; // cumulative session cost, same convention as claude's total_cost_usd (the fold diffs it)
       let costKnown = false;
+      let meterId, allowance, estimatedInput, estimatedOutput, promptEstimate;
+      function cancel() {
+        for (const q of queue.splice(0)) if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q)); // logged, so the recap skips it too
+        if (promptInFlight) cancelling = true;
+        interruptMeter();
+        if (sessionId && !stopped) write({ method: 'session/cancel', params: { sessionId } });
+      }
+
+      // USD updates are session totals. Without them, each usage_update
+      // reports the context of one model call, not the whole tool loop.
+      function checkRunningCost(update, outputChars = 0) {
+        if (!meterId) return;
+        if (reportedCost === undefined) {
+          if (Number.isFinite(update?.used) && update.used > 0) estimatedInput += update.used;
+          estimatedOutput += outputChars / 4;
+        }
+        const { baseline, remaining } = allowance;
+        const estimate = reportedCost === undefined
+          ? estimateCostUsd(activeModel, { inputTokens: estimatedInput || promptEstimate, outputTokens: Math.ceil(estimatedOutput) })
+          : reportedCost >= baseline ? reportedCost - baseline : reportedCost;
+        if (estimate >= remaining) {
+          cancel();
+          emit('error', { reason: 'xai-budget-exhausted', message: 'xai-budget-exhausted: cancelled turn at estimated USD ' +
+            estimate + ' (remaining USD ' + remaining + '). Verify the final charge before reconciling.' });
+        }
+      }
+      // Teardown can detach the runner's event sink before the rejected RPC
+      // reaches pump(). Record the interruption synchronously, at most once.
+      function interruptMeter() {
+        if (!meterId) return;
+        const interrupted = { meterId };
+        meterId = undefined;
+        if (reportedCost !== undefined) interrupted.costUsd = reportedCost;
+        emit('meter_interrupted', interrupted);
+      }
       let modelUnavailable = null; // model selection failed: fail over this spawn without capping the provider
       let lastError = null; // latest session/prompt (or handshake) failure: the agent often exits right after it, so the exit must carry it
       let compacting = false; // a /compact prompt is in flight: its usage_update is the summarizer call's prompt, not the new context
@@ -388,11 +471,26 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (replaying) return;
           const u = m.params?.update ?? {};
           switch (u.sessionUpdate) {
+            case 'current_mode_update':
+              if (!readOnly || !sessionId || m.params.sessionId !== sessionId) break;
+              reportedMode = u.currentModeId;
+              wakeModeCheck?.();
+              if (sessionReady && !stopped && reportedMode !== meta.acpMode) {
+                stopped = true;
+                emit('error', { message: `${name} left required mode ${meta.acpMode}` });
+                killTree(child);
+              }
+              break;
             case 'config_option_update':
               if (Array.isArray(u.configOptions)) configOptions = u.configOptions;
               break;
-            case 'agent_message_chunk': if (u.content?.type === 'text') emit('output', { text: u.content.text }); break;
-            case 'agent_thought_chunk': if (u.content?.type === 'text') emit('thought', { text: u.content.text }); break;
+            case 'agent_message_chunk':
+            case 'agent_thought_chunk':
+              if (u.content?.type === 'text') {
+                emit(u.sessionUpdate === 'agent_message_chunk' ? 'output' : 'thought', { text: u.content.text });
+                if (meterId) checkRunningCost(null, u.content.text?.length);
+              }
+              break;
             case 'tool_call': {
               const rawCmd = u.kind === 'execute' ? (u.rawInput?.command ?? u.rawInput?.CommandLine ?? u.rawInput?.cmd ?? (typeof u.rawInput === 'string' ? u.rawInput : null)) : null;
               const command = typeof rawCmd === 'string' && rawCmd.trim() ? maskCommandSecrets(rawCmd).slice(0, 512) : undefined;
@@ -405,7 +503,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               if (Number.isFinite(u.used) && compacting) compactHeld = u;
               else if (Number.isFinite(u.used)) { ctxNow = u.used; emit('usage', { contextTokens: u.used, contextMax: u.size }); }
               // some agents report a cumulative session cost here; it beats our price-table estimate
-              if (Number.isFinite(u.cost?.amount) && (u.cost.currency ?? 'USD') === 'USD') reportedCost = u.cost.amount;
+              if (Number.isFinite(u.cost?.amount) && u.cost.amount >= 0 && (u.cost.currency ?? 'USD') === 'USD') reportedCost = u.cost.amount;
+              if (meterId) checkRunningCost(u);
               break;
             case 'tool_call_update': emit('tool', { phase: 'update', id: u.toolCallId, status: u.status }); break;
             case 'session_info_update': {
@@ -417,7 +516,6 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           }
         } else if (m.method && m.id !== undefined) {
           // Agent -> client request. The spike grants no permissions and no fs/terminal capabilities.
-          // Approve by default (like the claude adapter's 'auto'); only an explicit lane permissionMode 'deny' denies.
           let result = null;
           if (m.method === 'session/request_permission') {
             // Logged as request + resolved so pendingPermissions (derived from the log) is accurate for any future non-auto policy.
@@ -425,7 +523,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const rawTitle = m.params?.toolCall?.title;
             const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
             emit('permission', { phase: 'request', id: permId, toolName });
-            const why = worker ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
+            // Deny every request for read-only workers, including missing or unknown tool kinds.
+            const why = readOnly ? 'Read-only worker cannot grant ACP tool permissions'
+              : worker ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode);
             emit('permission', { phase: 'resolved', id: permId, outcome: result.outcome?.outcome });
@@ -435,8 +535,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       });
       lineReader(child.stderr, (line) => { stderrTail.push(line); if (stderrTail.length > 5) stderrTail.shift(); emit('stderr', { line }); });
       const endRequests = (error) => {
+        interruptMeter();
         clearTimeout(shutdownTimer);
         lifetime.abort(error);
+        wakeModeCheck?.();
         for (const p of pending.values()) p.reject(error);
         pending.clear();
         for (const change of effortChanges.splice(0)) change.reject(error);
@@ -485,7 +587,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           if (listing !== undefined) verifyCodexHookTrust(env, listing);
         }
         imageCapable = !!init?.agentCapabilities?.promptCapabilities?.image;
-        const sessionParams = { cwd, mcpServers: mcp ? [acpMcpServer(mcpServerSpec({ env, path: mcpPath }), env)] : [] };
+        const sessionParams = { cwd, mcpServers: mcp && !readOnly ? [acpMcpServer(mcpServerSpec({ env, path: mcpPath }), env)] : [] };
         const caps = init?.agentCapabilities ?? {};
         let s = null;
         if (resume) {
@@ -530,9 +632,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const viaConfig = !s.models && !!opt;
         let current = s.models?.currentModelId ?? opt?.currentValue;
         configOptions = s.configOptions ?? [];
-        availableModelIds = (s.models?.availableModels ?? []).map((m) => m.modelId ?? m.id).filter(Boolean);
+        const advertised = s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }));
+        let offeredIds = advertised.map(m => m.modelId ?? m.id).filter(Boolean);
+        if (grok) {
+          offeredIds = offeredIds.filter(id => grokBuildModelId(id) === id);
+          model ||= current;
+          if (!model || !offeredIds.includes(model)) throw new Error('Grok Build requires an advertised Grok model id');
+        }
+        availableModelIds = s.models ? offeredIds : [];
         if (model) {
-          const advertised = s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }));
           const candidates = pinOnResume
             ? advertised.filter((m) => modelFamily(m?.modelId ?? m?.id) === modelFamily(model))
             : advertised;
@@ -598,18 +706,42 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         }
         // The profile mode is this provider's own ACP mode (meta.acpMode); apply it only if the agent advertises it.
         const modes = (s.modes?.availableModes ?? []).map((m) => m.id);
-        let mode = s.modes?.currentModeId;
+        let mode = reportedMode ?? s.modes?.currentModeId;
+        // Never send a prompt in the default mode when a mandatory mode is absent or rejected.
+        if (readOnly && !modes.includes(meta.acpMode)) throw new Error(`${name} does not offer required mode ${meta.acpMode}`);
         if (meta.acpMode && s.modes && !modes.includes(meta.acpMode)) emit('stderr', { line: `mode "${meta.acpMode}" not offered by ${name}; using ${mode ?? 'its default'}` });
         if (meta.acpMode && modes.includes(meta.acpMode) && meta.acpMode !== mode) {
           try {
-            await request('session/set_mode', { sessionId, modeId: meta.acpMode });
+            reportedMode = undefined;
+            const state = await request('session/set_mode', { sessionId, modeId: meta.acpMode });
+            if (readOnly) {
+              // Require positive confirmation. current_mode_update can arrive
+              // on either side of an empty RPC acknowledgement.
+              const current = state?.modes?.currentModeId ?? state?.currentModeId;
+              if (!current && !reportedMode) {
+                await new Promise(resolve => {
+                  const timer = setTimeout(resolve, 1000);
+                  wakeModeCheck = () => { clearTimeout(timer); resolve(); };
+                });
+                wakeModeCheck = undefined;
+              }
+              lifetime.signal.throwIfAborted();
+              if ((reportedMode ?? current) !== meta.acpMode ||
+                  (current != null && current !== meta.acpMode) ||
+                  (state?.sessionId != null && state.sessionId !== sessionId)) {
+                throw new Error(`${name} did not confirm required mode ${meta.acpMode}`);
+              }
+            }
             mode = meta.acpMode;
-          } catch (e) { emit('stderr', { line: `set_mode ${meta.acpMode} failed: ${e.message}` }); }
+          } catch (e) {
+            if (readOnly) throw e;
+            emit('stderr', { line: `set_mode ${meta.acpMode} failed: ${e.message}` });
+          }
         }
         // modes/models the agent really offers, so the UI lists only those and a live change to anything else is refused up front
         activeModel = current ?? model;
         sessionReady = true;
-        emit('session', { sessionId, model: current, mode, modes, models: (s.models?.availableModels ?? (opt?.options ?? []).map((o) => ({ modelId: o.value }))).map((m) => m.modelId ?? m.id).filter(Boolean) });
+        emit('session', { sessionId, model: current ?? (budgetPool(provider, activeModel) ? activeModel : undefined), mode, modes: readOnly ? [mode] : modes, models: offeredIds });
       })();
       let failed = null;
       ready.catch((e) => {
@@ -665,7 +797,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         const real = queue.shift();
         const next = steers.length ? { text: [...steers.map((q) => q.text), real.text].join('\n\n'), images: [...steers.flatMap((q) => q.images ?? []), ...(real.images ?? [])] } : real;
         let text = next.text;
-        if (pendingSystem) { text = `${pendingSystem}\n\n${text}`; pendingSystem = ''; } // ACP has no system slot: lead the first turn with it
+        if (pendingSystem) text = `${pendingSystem}\n\n${text}`; // ACP has no system slot: lead the first turn with it
         if (!running) {
           running = true;
           // A fresh turn after an idle gap: a prior turn's failure must not be read as this turn's cause. A queued
@@ -687,9 +819,34 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         // K2b: where this turn's agy transcript lines start (the summarizing call's output is the fallback `after`).
         const transcriptStart = compactPrompt && synthCompact && sessionId ? fileSizeOf(agyTranscriptPath(sessionId)) : undefined;
         try {
+          // Only here is the actual selection known and every queued turn
+          // serialized behind the preceding turn_done, including on resume.
+          if (grok) requireGrokLogin(env);
+          const pool = budgetPool(provider, activeModel);
+          if (pool) {
+            allowance = await poolAllowance(pool, budgetHome, activeModel, { id: agentId, sessionId });
+            const { warning } = allowance;
+            estimatedInput = estimatedOutput = 0;
+            promptEstimate = (ctxPrev ?? 0) + Math.ceil(text.length / 4);
+            if (stopped || cancelling) throw new Error('prompt cancelled during budget check');
+            if (warning) emit('stderr', { line: warning });
+            // A previous cumulative total is not evidence of a zero-cost turn.
+            reportedCost = undefined;
+            costKnown = false;
+            lifetime.signal.throwIfAborted();
+            // An unmatched start survives even a hard runner restart. Only
+            // write it after admission, immediately before the billable RPC.
+            meterId = randomUUID();
+            emit('meter_start', { meterId });
+          }
+          pendingSystem = '';
           const ctxStart = ctxPrev;
           const r = await request('session/prompt', { sessionId, prompt });
           compacting = false;
+          if (pool && (cancelling || stopped || r?.stopReason === 'cancelled')) {
+            interruptMeter();
+            return;
+          }
           // Real per-turn tokens from PromptResponse.usage; else estimate from context-size growth (marked estimated).
           let tok = parseAcpUsage(r?.usage);
           const compacted = compactPrompt && (compactSeen || (synthCompact && r?.stopReason === 'end_turn' && BARE_COMPACT_RE.test(text)));
@@ -731,24 +888,33 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
           // A compacted turn with no measure at all emits no usage: the meter keeps its pre-compact value (compact-step: still-over).
           // `compacted: true` marks the estimate: the server's crossing tracker never re-arms on it (compact-crossing isCompactEstimate).
           if (usage) emit('usage', { contextTokens: usage.contextTokens, ...(tok ? { inputTokens: tok.inputTokens, outputTokens: tok.outputTokens, ...(tok.cachedReadTokens ? { cachedReadTokens: tok.cachedReadTokens } : {}), ...(tok.cachedWriteTokens ? { cachedWriteTokens: tok.cachedWriteTokens } : {}) } : {}), ...(usage.estimated ? { estimated: true } : {}), ...(usage.compacted ? { compacted: true } : {}) });
-          // Go uses the subscription allowance. The price table only gives its list-price equivalent.
-          if (tok && !activeModel?.toLowerCase().startsWith(OPENCODE_GO_PREFIX)) turnCost = estimateCostUsd(activeModel, tok);
+          // Plan usage draws on a subscription allowance, even when a list price exists.
+          if (tok && !isPlanBilledModel(activeModel, provider)) turnCost = estimateCostUsd(activeModel, tok);
           const done = { stopReason: r?.stopReason };
           if (reportedCost !== undefined) { costTotal = reportedCost; costKnown = true; }
           else if (turnCost !== null) { costTotal += turnCost; costKnown = true; done.costEstimated = true; } // price-table figure, not provider-billed
           if (costKnown) done.costUsd = costTotal;
           lastError = null;
+          if (meterId) done.meterId = meterId;
+          meterId = undefined;
           emit('turn_done', done);
-        } catch (e) { compacting = false; if (!cancelling && !stopped) lastError = e.message; emit('error', { message: e.message }); }
-        promptInFlight = false;
-        if (!stopped) {
-          pump();
-        } else if (running) {
-          running = false;
-          emit('status', { status: 'idle' });
+        } catch (e) {
+          interruptMeter();
+          compacting = false;
+          if (!cancelling && !stopped) lastError = e.message;
+          emit('error', { message: e.message, ...(e.reason ? { reason: e.reason } : {}) });
+        } finally {
+          promptInFlight = false;
+          if (!stopped) {
+            pump();
+          } else if (running) {
+            running = false;
+            emit('status', { status: 'idle' });
+          }
         }
       }
       return {
+        interruptMeter, // flush any partial cost before shutdown detaches the event sink
         pid: child.pid, // the runner probes this tree for background work before an after-turn park
         ready, // the session handshake: a prompt-less resume reads `starting` until it resolves
         steerable,
@@ -776,14 +942,11 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         },
         // Cancel ends the current turn AND drops prompts queued behind it (a cancelled lane must not resume on stale asks).
         // Differs from the claude adapter, whose cancel only interrupts the current turn and lets later prompts run.
-        cancel() {
-          for (const q of queue.splice(0)) if (q.steerOnly) emit('steer_dropped', steerDrop('cancelled', q)); // logged, so the recap skips it too
-          if (promptInFlight) cancelling = true;
-          if (sessionId && !stopped) write({ method: 'session/cancel', params: { sessionId } });
-        },
+        cancel,
         kill() {
           if (lifetime.signal.aborted) return;
           stopped = true;
+          interruptMeter();
           lifetime.abort(new Error('process stopped'));
           if (def?.gracefulStdioShutdown && sessionReady && !promptInFlight) {
             // codex-acp handles EOF by shutting down app-server, which releases the thread writer.
@@ -806,9 +969,9 @@ export function acpMcpServer(spec, env = {}) {
 }
 
 // Restart drain (Runner.setDrain / setRequestDrain) and R6 mid-turn: Claude Code's --settings PreToolUse hook
-// (adapters/claude.mjs drainHookSettings + runner/drain-hook.mjs) refuses before a tool runs. ACP providers have no PreToolUse
-// equivalent, and `session/request_permission` (permissionOutcome below) is sent only when the provider's own policy asks, with a
-// title rather than a guaranteed command, so it cannot veto. Instead start() points $SHELL at the shell gate
+// (adapters/claude.mjs drainHookSettings + runner/drain-hook.mjs) refuses before a tool runs. ACP only sends
+// session/request_permission when the provider asks. Grok bypasses $SHELL and auto-runs reads, so denying every
+// request cannot enforce a mid-turn drain there. For shell-aware providers start() points $SHELL at the shell gate
 // (runner/shell-gate.mjs applyShellGate, acp-mid-turn-drain-gate): each command the agent hands `$SHELL -c` is judged once, at
 // depth 0, by the hook's own checks (a self-backgrounding command during a drain; a worker's long sleep / poll loop). agy and codex
 // ignore $SHELL and get the same checks from their native PreToolUse hooks (runner/agy-hook.mjs, runner/codex-hook.mjs). A

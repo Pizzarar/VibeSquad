@@ -66,6 +66,8 @@ test("subAccountOfRun: the route prefix decides the billing account, never the m
   assert.equal(subAccountOfRun("opencode", "opencode", "opencode-go/claude-sonnet-5-5")?.id, "opencode-go");
   assert.equal(subAccountOfRun("opencode", "opencode", "opencode-go/deepseek-v4-pro")?.id, "opencode-go", "a Go-served DeepSeek id is Go, not the DeepSeek API");
   assert.equal(subAccountOfRun("opencode", "opencode", "opencode-go/qwen3-coder")?.id, "opencode-go");
+  assert.equal(subAccountOfRun("opencode", "opencode", "xai/grok-4.7")?.id, "opencode-xai");
+  assert.equal(subAccountOfRun("opencode", "opencode", "opencode-go/grok-4.7")?.id, "opencode-go");
   assert.equal(subAccountOfRun("opencode", "opencode", "qwen/qwen3-coder"), null);
   assert.equal(subAccountOfRun("claude", "claude", "opencode-go/claude-sonnet-5-5"), null, "only rows with sub-accounts split");
 });
@@ -76,7 +78,7 @@ test("getUsage: deepseek/… lands under DeepSeek API, opencode-go/… under Ope
     seedRuns(home);
     const row = oc(usage(home));
     assert.ok(Array.isArray(row.subAccounts));
-    assert.deepEqual(row.subAccounts.map((s) => s.id), ["deepseek", "opencode-go"]);
+    assert.deepEqual(row.subAccounts.map((s) => s.id), ["deepseek", "opencode-go", "opencode-xai"]);
     const ds = subOf(row, "deepseek"), go = subOf(row, "opencode-go");
     assert.equal(ds.label, "DeepSeek API");
     assert.equal(ds.billing, "api");

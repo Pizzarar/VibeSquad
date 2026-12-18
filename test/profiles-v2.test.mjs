@@ -235,7 +235,7 @@ test("migrated real-pack roles: sources, prompts, tools, and routing identical t
       const p = pool === "opencode-go" ? O : pool;
       assert.equal(r.modes[p].modeId, def.modes[p].modeId, `${key}/${p} modeId`);
       assert.equal(r.modes[p].effort, def.modes[p].effort, `${key}/${p} effort`);
-      if (p === "codex" && key !== "lead" && key !== "brainstorm") assert.equal(sources[key][p], "table");
+      if (p === "grok-sub" || (p === "codex" && key !== "lead" && key !== "brainstorm")) assert.equal(sources[key][p], "table");
       else assert.notEqual(sources[key][p], "table", `${key}/${p} copied from a profile`);
     }
   }
@@ -632,4 +632,12 @@ test("stored worker defaults pick up the Codex rung and preserve custom lists", 
   assert.deepEqual(roles.planner.providers, [A, C, "codex"]);
   assert.deepEqual(roles["pre-check"].providers, ["opencode-go", A, "codex", C]);
   assert.deepEqual(normalizeRoles({ planner: { providers: [A, C] } }).planner.providers, [A, C]);
+});
+
+test("only the implicit pre-Grok Review default gains the subscription pool", () => {
+  const providers = [A, C, "opencode-go", "codex"];
+  const migrated = normalizeRoles({ review: { providers } }).review;
+  assert.deepEqual(migrated.providers, [...providers, "grok-sub"]);
+  assert.equal(migrated.modes["grok-sub"].modeId, "ask");
+  assert.deepEqual(normalizeRoles({ review: { providers, providersExplicit: true } }).review.providers, providers);
 });

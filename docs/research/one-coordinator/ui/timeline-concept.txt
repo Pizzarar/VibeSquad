@@ -1,0 +1,363 @@
+<div style="min-height: 100vh; background: #0B0E14; color: #E6EAF2; font-family: Inter, system-ui, sans-serif; box-sizing: border-box; padding: 40px 32px 56px" data-canvas-width="1280" data-canvas-height="900" data-document-role="page" data-label="Dynamic progress timeline">
+<div style="max-width: 1216px; margin: 0 auto; display: flex; flex-direction: column; gap: 24px">
+
+<div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end; gap: 24px">
+<div style="display: flex; flex-direction: column; gap: 8px">
+<div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; letter-spacing: 0.08em; text-transform: uppercase; color: #8C96A8">VibeSquad · concept mockup<\u002Fdiv>
+<h1 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 40px; font-weight: 600; letter-spacing: -0.01em">Dynamic progress timeline<\u002Fh1>
+<p style="margin: 0; font-size: 15px; color: #A3ACBD">Desktop shell rebuild · one slot per card, filled as lanes finish work<\u002Fp>
+<\u002Fdiv>
+<div style="display: flex; flex-wrap: wrap; gap: 12px">
+<div style="background: #121722; border: 1px solid #222A3A; border-radius: 12px; padding: 14px 18px; min-width: 120px">
+<div style="font-size: 12px; color: #8C96A8">Overall<\u002Fdiv>
+<div style="font-family: 'Space Grotesk', sans-serif; font-size: 30px; font-weight: 600; color: #5EE6C8">{{overall}}%<\u002Fdiv>
+<div style="font-size: 12px; color: #8C96A8">counts partial work<\u002Fdiv>
+<\u002Fdiv>
+<div style="background: #121722; border: 1px solid #222A3A; border-radius: 12px; padding: 14px 18px; min-width: 120px">
+<div style="font-size: 12px; color: #8C96A8">Cards done<\u002Fdiv>
+<div style="font-family: 'Space Grotesk', sans-serif; font-size: 30px; font-weight: 600">{{doneN}}/{{acceptedN}}<\u002Fdiv>
+<div style="font-size: 12px; color: #8C96A8">{{activeN}} in progress<\u002Fdiv>
+<\u002Fdiv>
+<div style="background: #121722; border: 1px solid #222A3A; border-radius: 12px; padding: 14px 18px; min-width: 120px">
+<div style="font-size: 12px; color: #8C96A8">Scope<\u002Fdiv>
+<div style="font-family: 'Space Grotesk', sans-serif; font-size: 30px; font-weight: 600; color: #F5B547">{{growthBig}}<\u002Fdiv>
+<div style="font-size: 12px; color: #8C96A8">{{growthTxt}}<\u002Fdiv>
+<\u002Fdiv>
+<div style="background: #121722; border: 1px solid #222A3A; border-radius: 12px; padding: 14px 18px; min-width: 120px">
+<div style="font-size: 12px; color: #8C96A8">Agents live<\u002Fdiv>
+<div style="font-family: 'Space Grotesk', sans-serif; font-size: 30px; font-weight: 600">{{liveN}}<\u002Fdiv>
+<div style="font-size: 12px; color: #8C96A8">of {{agentN}} on the squad<\u002Fdiv>
+<\u002Fdiv>
+<\u002Fdiv>
+<\u002Fdiv>
+
+<section aria-label="Timeline" style="background: #121722; border: 1px solid #222A3A; border-radius: 16px; padding: 20px 24px 16px">
+<div style="display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 8px">
+<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 18px; font-weight: 600">Timeline<\u002Fh2>
+<div style="display: flex; flex-wrap: wrap; gap: 16px; font-size: 12px; color: #A3ACBD">
+<div style="display: flex; align-items: center; gap: 6px"><span style="width: 16px; height: 10px; border-radius: 2px; background: #5EE6C8"><\u002Fspan>Done<\u002Fdiv>
+<div style="display: flex; align-items: center; gap: 6px"><span style="width: 16px; height: 10px; border-radius: 2px; background: linear-gradient(45deg,#3FB8A0 25%,#1E6B5E 25%,#1E6B5E 50%,#3FB8A0 50%,#3FB8A0 75%,#1E6B5E 75%); background-size: 8px 8px"><\u002Fspan>In progress<\u002Fdiv>
+<div style="display: flex; align-items: center; gap: 6px"><span style="width: 16px; height: 10px; border-radius: 2px; background: #1E2535; border: 1px solid #2E3850; box-sizing: border-box"><\u002Fspan>Queued<\u002Fdiv>
+<div style="display: flex; align-items: center; gap: 6px"><span style="width: 16px; height: 10px; border-radius: 2px; border: 1.5px dashed rgba(230,234,242,0.45); box-sizing: border-box"><\u002Fspan>Proposed<\u002Fdiv>
+<div style="display: flex; align-items: center; gap: 6px"><span style="width: 0; height: 12px; border-left: 2px dashed #F5B547"><\u002Fspan>Kickoff scope<\u002Fdiv>
+<\u002Fdiv>
+<\u002Fdiv>
+<div style="overflow-x: auto; padding: 4px 0 4px">
+<div class="vs-track" style="position: relative; width: {{trackW}}px; padding-bottom: 30px">
+<div style="display: flex">
+<sc-for list="{{segs}}" as="s" hint-placeholder-count="13">
+<div style="width: {{s.unit}}px; flex: 0 0 auto; display: flex; flex-direction: column; align-items: center">
+<div style="height: 44px; display: flex; align-items: flex-end; justify-content: center; padding-bottom: 8px; box-sizing: border-box">
+<sc-for list="{{s.shown}}" as="a" hint-placeholder-count="0">
+<div title="{{a.name}}" aria-label="{{a.name}}" role="img" style="width: 28px; height: 28px; border-radius: 50%; background: {{a.color}}; color: #0B0E14; font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center; border: 2px solid #121722; margin-left: {{a.ml}}; box-sizing: content-box">{{a.initials}}<\u002Fdiv>
+<\u002Fsc-for>
+<sc-if value="{{s.hasMore}}" hint-placeholder-val="{{ false }}">
+<div title="{{s.moreNames}}" style="width: 28px; height: 28px; border-radius: 50%; background: #2A3348; color: #E6EAF2; font-size: 11px; font-weight: 600; display: flex; align-items: center; justify-content: center; border: 2px solid #121722; margin-left: -9px; box-sizing: content-box">+{{s.more}}<\u002Fdiv>
+<\u002Fsc-if>
+<\u002Fdiv>
+<button class="vs-cell" sc-camel-on-click="{{s.pick}}" aria-label="{{s.aria}}" aria-pressed="{{s.pressed}}" style="display: block; width: {{s.cellW}}; height: 30px; padding: 0; margin: 0; cursor: pointer; overflow: hidden; background: {{s.cellBg}}; border: {{s.cellBorder}}; border-radius: {{s.radius}}; box-sizing: border-box; box-shadow: {{s.ring}}">
+<span class="vs-fill" style="display: block; height: 100%; width: {{s.pctW}}%; background: {{s.fillBg}}; background-size: 16px 16px"><\u002Fspan>
+<\u002Fbutton>
+<div style="margin-top: 8px; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: {{s.labelColor}}">#{{s.id}}<\u002Fdiv>
+<\u002Fdiv>
+<\u002Fsc-for>
+<\u002Fdiv>
+<div aria-hidden="true" style="position: absolute; top: 38px; bottom: 0; left: {{markerLeft}}px; border-left: 2px dashed #F5B547"><\u002Fdiv>
+<div style="position: absolute; bottom: 0; left: {{markerLabelLeft}}px; font-family: 'JetBrains Mono', monospace; font-size: 11px; color: #F5B547; white-space: nowrap">kickoff · {{origCount}} cards<\u002Fdiv>
+<\u002Fdiv>
+<\u002Fdiv>
+<\u002Fsection>
+
+<div style="display: flex; flex-wrap: wrap; gap: 16px; align-items: stretch">
+
+<section aria-label="Controls" style="flex: 2 1 420px; background: #121722; border: 1px solid #222A3A; border-radius: 16px; padding: 20px 24px; display: flex; flex-direction: column; gap: 16px">
+<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 18px; font-weight: 600">Try it<\u002Fh2>
+<div style="display: flex; flex-wrap: wrap; gap: 8px">
+<button class="vs-btn" sc-camel-on-click="{{advance}}" style="height: 44px; padding: 0 16px; border-radius: 10px; border: none; background: #5EE6C8; color: #0B0E14; font: 600 14px Inter, sans-serif; cursor: pointer">Advance work<\u002Fbutton>
+<button class="vs-btn" sc-camel-on-click="{{completeCard}}" disabled="{{noActive}}" style="height: 44px; padding: 0 16px; border-radius: 10px; border: 1px solid #2E3850; background: #1A2130; color: #E6EAF2; font: 500 14px Inter, sans-serif; cursor: pointer">Complete card<\u002Fbutton>
+<button class="vs-btn" sc-camel-on-click="{{addCard}}" style="height: 44px; padding: 0 16px; border-radius: 10px; border: 1px solid #2E3850; background: #1A2130; color: #E6EAF2; font: 500 14px Inter, sans-serif; cursor: pointer">Add card<\u002Fbutton>
+<button class="vs-btn" sc-camel-on-click="{{acceptScope}}" disabled="{{noGhosts}}" style="height: 44px; padding: 0 16px; border-radius: 10px; border: 1px solid #2E3850; background: #1A2130; color: #E6EAF2; font: 500 14px Inter, sans-serif; cursor: pointer">Accept proposed<\u002Fbutton>
+<button class="vs-btn" sc-camel-on-click="{{swarm}}" disabled="{{noActive}}" style="height: 44px; padding: 0 16px; border-radius: 10px; border: 1px solid #2E3850; background: #1A2130; color: #E6EAF2; font: 500 14px Inter, sans-serif; cursor: pointer">Swarm one card<\u002Fbutton>
+<button class="vs-btn" sc-camel-on-click="{{toggleAuto}}" aria-pressed="{{autoPressed}}" style="height: 44px; padding: 0 16px; border-radius: 10px; border: 1px solid #2E3850; background: #1A2130; color: #E6EAF2; font: 500 14px Inter, sans-serif; cursor: pointer">{{autoLabel}}<\u002Fbutton>
+<button class="vs-btn" sc-camel-on-click="{{reset}}" style="height: 44px; padding: 0 16px; border-radius: 10px; border: 1px solid transparent; background: transparent; color: #A3ACBD; font: 500 14px Inter, sans-serif; cursor: pointer">Reset<\u002Fbutton>
+<\u002Fdiv>
+<div style="display: flex; flex-direction: column; gap: 10px">
+<div style="font-size: 13px; color: #8C96A8">Agents (tap to switch on or off)<\u002Fdiv>
+<div style="display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px">
+<sc-for list="{{roster}}" as="a" hint-placeholder-count="8">
+<button class="vs-btn" sc-camel-on-click="{{a.toggle}}" aria-pressed="{{a.pressed}}" style="display: flex; align-items: center; gap: 10px; min-height: 48px; padding: 8px 10px; border-radius: 10px; border: 1px solid {{a.border}}; background: #161C29; color: #E6EAF2; cursor: pointer; text-align: left; opacity: {{a.op}}">
+<span style="width: 28px; height: 28px; flex: 0 0 28px; border-radius: 50%; background: {{a.color}}; color: #0B0E14; font-size: 10px; font-weight: 700; display: flex; align-items: center; justify-content: center">{{a.initials}}<\u002Fspan>
+<span style="display: flex; flex-direction: column; min-width: 0">
+<span style="font: 600 13px Inter, sans-serif">{{a.name}}<\u002Fspan>
+<span style="font: 500 11px 'JetBrains Mono', monospace; color: #A3ACBD">{{a.where}}<\u002Fspan>
+<\u002Fspan>
+<\u002Fbutton>
+<\u002Fsc-for>
+<\u002Fdiv>
+<\u002Fdiv>
+<\u002Fsection>
+
+<section aria-label="Selected card" style="flex: 1 1 260px; background: #121722; border: 1px solid #222A3A; border-radius: 16px; padding: 20px 24px; display: flex; flex-direction: column; gap: 12px">
+<div style="font-family: 'JetBrains Mono', monospace; font-size: 12px; color: #8C96A8">Card #{{sel.id}}<\u002Fdiv>
+<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 22px; font-weight: 600">{{sel.title}}<\u002Fh2>
+<div style="display: flex; align-items: center; gap: 8px; font-size: 13px">
+<span style="width: 8px; height: 8px; border-radius: 50%; background: {{sel.color}}"><\u002Fspan>
+<span style="color: {{sel.color}}; font-weight: 600">{{sel.status}}<\u002Fspan>
+<span style="color: #8C96A8">· {{sel.pct}}%<\u002Fspan>
+<\u002Fdiv>
+<div style="height: 10px; border-radius: 5px; background: #1E2535; overflow: hidden">
+<div class="vs-fill" style="height: 100%; width: {{sel.pct}}%; background: {{sel.fillBg}}; background-size: 16px 16px"><\u002Fdiv>
+<\u002Fdiv>
+<div style="font-size: 13px; color: #8C96A8">Working on it<\u002Fdiv>
+<div style="font-size: 14px; color: #E6EAF2; line-height: 1.5">{{sel.agents}}<\u002Fdiv>
+<div style="font-size: 13px; color: #8C96A8; line-height: 1.5; margin-top: auto">Click any slot on the track to inspect it.<\u002Fdiv>
+<\u002Fsection>
+
+<section aria-label="Activity" style="flex: 1 1 260px; background: #121722; border: 1px solid #222A3A; border-radius: 16px; padding: 20px 24px; display: flex; flex-direction: column; gap: 12px">
+<h2 style="margin: 0; font-family: 'Space Grotesk', sans-serif; font-size: 18px; font-weight: 600">Activity<\u002Fh2>
+<div style="display: flex; flex-direction: column; gap: 10px">
+<sc-for list="{{log}}" as="e" hint-placeholder-count="5">
+<div style="display: flex; gap: 10px; align-items: baseline; font-size: 13px; line-height: 1.45">
+<span style="width: 6px; height: 6px; flex: 0 0 6px; border-radius: 50%; background: {{e.color}}; transform: translateY(-2px)"><\u002Fspan>
+<span style="color: #C9D0DC">{{e.t}}<\u002Fspan>
+<\u002Fdiv>
+<\u002Fsc-for>
+<\u002Fdiv>
+<\u002Fsection>
+
+<\u002Fdiv>
+<\u002Fdiv>
+<\u002Fdiv>
+<\u002Fx-dc>
+<script type="text/x-dc" data-dc-script="" data-props="{&quot;slotWidth&quot;:{&quot;editor&quot;:&quot;range&quot;,&quot;default&quot;:76,&quot;min&quot;:56,&quot;max&quot;:112,&quot;step&quot;:4,&quot;unit&quot;:&quot;px&quot;,&quot;section&quot;:&quot;Track&quot;},&quot;maxAvatars&quot;:{&quot;editor&quot;:&quot;int&quot;,&quot;default&quot;:3,&quot;min&quot;:1,&quot;max&quot;:5,&quot;section&quot;:&quot;Track&quot;},&quot;$preview&quot;:{&quot;width&quot;:1280,&quot;height&quot;:900}}">
+var VS_AGENTS = [
+  { id: 'vex', name: 'Vex', initials: 'VX', color: '#A78BFA' },
+  { id: 'juno', name: 'Juno', initials: 'JU', color: '#F472B6' },
+  { id: 'pike', name: 'Pike', initials: 'PK', color: '#60A5FA' },
+  { id: 'moss', name: 'Moss', initials: 'MS', color: '#34D399' },
+  { id: 'quill', name: 'Quill', initials: 'QL', color: '#FBBF24' },
+  { id: 'nyx', name: 'Nyx', initials: 'NX', color: '#22D3EE' },
+  { id: 'bram', name: 'Bram', initials: 'BR', color: '#FB923C' },
+  { id: 'echo', name: 'Echo', initials: 'EC', color: '#E879F9' }
+];
+var VS_POOL = ['Crash reporter', 'Lane presets', 'Replay mode', 'Export logs', 'Hotkeys', 'Plugin hooks', 'Global search', 'Onboarding', 'Token budget', 'Dark/light themes'];
+var VS_STRIPE = 'linear-gradient(45deg,#3FB8A0 25%,#1E6B5E 25%,#1E6B5E 50%,#3FB8A0 50%,#3FB8A0 75%,#1E6B5E 75%)';
+
+function vsInitial() {
+  var titles = ['Lane sidebar', 'Agent chat dock', 'Card schema', 'Overlord routing', 'RiffBot prompts', 'Bugs inbox', 'Diff viewer', 'Merge queue', 'Settings pane', 'Theme tokens', 'Cost meter', 'Timeline view', 'Voice notes'];
+  var cards = titles.map(function (t, i) {
+    var st = i < 5 ? 'done' : (i <= 7 ? 'active' : (i === 12 ? 'ghost' : 'queued'));
+    var pct = i < 5 ? 100 : (i === 5 ? 60 : (i === 6 ? 25 : (i === 7 ? 10 : 0)));
+    return { id: i + 1, title: t, status: st, pct: pct };
+  });
+  var assign = { vex: 6, juno: 6, pike: 7, moss: 8, quill: 8, nyx: 8, bram: 8, echo: null };
+  var agents = VS_AGENTS.map(function (a) {
+    return { id: a.id, name: a.name, initials: a.initials, color: a.color, on: a.id !== 'echo', card: assign[a.id] };
+  });
+  return {
+    cards: cards, agents: agents, origCount: 10, nextId: 14, pool: 0, selected: 8, auto: false,
+    log: [
+      { t: 'Bugs proposed #13 Voice notes', k: 'ghost' },
+      { t: 'Moss, Quill, Nyx and Bram swarmed #8 Merge queue', k: 'agent' },
+      { t: '#11 and #12 accepted into scope', k: 'scope' },
+      { t: '#5 RiffBot prompts done', k: 'done' }
+    ]
+  };
+}
+
+class Component extends DCLogic {
+  constructor(props) {
+    super(props);
+    this.state = vsInitial();
+    this.timer = null;
+  }
+  componentWillUnmount() { if (this.timer) clearInterval(this.timer); }
+
+  copy() {
+    return JSON.parse(JSON.stringify({ cards: this.state.cards, agents: this.state.agents, log: this.state.log }));
+  }
+  push(s, t, k) { s.log.unshift({ t: t, k: k }); s.log = s.log.slice(0, 7); }
+  count(s, id) { return s.agents.filter(function (a) { return a.on && a.card === id; }).length; }
+  place(s, agent) {
+    var self = this;
+    agent.card = null;
+    var active = s.cards.filter(function (c) { return c.status === 'active'; });
+    var target = active.find(function (c) { return self.count(s, c.id) < 2; });
+    if (!target) {
+      var q = s.cards.find(function (c) { return c.status === 'queued'; });
+      if (q) { q.status = 'active'; q.pct = 0; target = q; this.push(s, agent.name + ' picked up #' + q.id + ' ' + q.title, 'agent'); }
+    }
+    if (!target) target = active[0];
+    agent.card = target ? target.id : null;
+  }
+  fillIdle(s) {
+    var self = this;
+    s.agents.forEach(function (a) { if (a.on && a.card == null) self.place(s, a); });
+  }
+  finish(s, c) {
+    c.status = 'done'; c.pct = 100;
+    s.agents.forEach(function (a) { if (a.card === c.id) a.card = null; });
+    this.push(s, '#' + c.id + ' ' + c.title + ' done', 'done');
+  }
+  pickActive(s) {
+    var sel = this.state.selected;
+    var c = s.cards.find(function (x) { return x.id === sel && x.status === 'active'; });
+    return c || s.cards.find(function (x) { return x.status === 'active'; });
+  }
+
+  advance() {
+    var s = this.copy(); var self = this;
+    s.cards.forEach(function (c) {
+      if (c.status !== 'active') return;
+      var k = self.count(s, c.id);
+      if (k > 0) { c.pct = Math.min(100, c.pct + 6 + 5 * k); if (c.pct >= 100) self.finish(s, c); }
+    });
+    this.fillIdle(s);
+    this.setState(s);
+  }
+  completeCard() {
+    var s = this.copy(); var c = this.pickActive(s);
+    if (!c) return;
+    this.finish(s, c); this.fillIdle(s); this.setState(s);
+  }
+  addCard() {
+    var s = this.copy();
+    var title = VS_POOL[this.state.pool % VS_POOL.length];
+    var id = this.state.nextId;
+    s.cards.push({ id: id, title: title, status: 'ghost', pct: 0 });
+    this.push(s, 'Proposed #' + id + ' ' + title, 'ghost');
+    s.nextId = id + 1; s.pool = this.state.pool + 1; s.selected = id;
+    this.setState(s);
+  }
+  acceptScope() {
+    var s = this.copy(); var n = 0;
+    s.cards.forEach(function (c) { if (c.status === 'ghost') { c.status = 'queued'; n++; } });
+    if (!n) return;
+    this.push(s, n + (n === 1 ? ' card' : ' cards') + ' accepted into scope', 'scope');
+    this.fillIdle(s); this.setState(s);
+  }
+  swarm() {
+    var s = this.copy(); var c = this.pickActive(s);
+    if (!c) return;
+    s.agents.forEach(function (a) { if (a.on) a.card = c.id; });
+    this.push(s, 'Every live agent swarmed #' + c.id + ' ' + c.title, 'agent');
+    s.selected = c.id; this.setState(s);
+  }
+  toggleAgent(id) {
+    var s = this.copy();
+    var a = s.agents.find(function (x) { return x.id === id; });
+    a.on = !a.on;
+    if (a.on) { this.place(s, a); this.push(s, a.name + ' joined' + (a.card ? ' on #' + a.card : ''), 'agent'); }
+    else { a.card = null; this.push(s, a.name + ' signed off', 'off'); }
+    this.setState(s);
+  }
+  toggleAuto() {
+    if (this.timer) { clearInterval(this.timer); this.timer = null; this.setState({ auto: false }); return; }
+    var self = this;
+    this.timer = setInterval(function () { self.advance(); }, 900);
+    this.setState({ auto: true });
+  }
+  reset() {
+    if (this.timer) { clearInterval(this.timer); this.timer = null; }
+    this.setState(vsInitial());
+  }
+
+  renderVals() {
+    var self = this;
+    var st = this.state;
+    var U = this.props.slotWidth ?? 76;
+    var maxA = Math.max(1, this.props.maxAvatars ?? 3);
+    var cards = st.cards; var n = cards.length;
+    var live = st.agents.filter(function (a) { return a.on; });
+    var labels = { done: 'Done', active: 'In progress', queued: 'Queued', ghost: 'Proposed' };
+    var colors = { done: '#5EE6C8', active: '#3FB8A0', queued: '#A3ACBD', ghost: '#C9D0DC' };
+
+    var segs = cards.map(function (c, i) {
+      var here = live.filter(function (a) { return a.card === c.id; });
+      var keep = here.length > maxA ? maxA - 1 : here.length;
+      if (keep < 1 && here.length > 0) keep = 1;
+      var shown = here.slice(0, keep).map(function (a, j) {
+        return { name: a.name, initials: a.initials, color: a.color, ml: j === 0 ? '0px' : '-9px' };
+      });
+      var rest = here.slice(keep);
+      var ghost = c.status === 'ghost';
+      var next = cards[i + 1];
+      var prev = cards[i - 1];
+      var startsRun = i === 0 || (prev && prev.status === 'ghost');
+      var endsRun = i === n - 1 || (next && next.status === 'ghost');
+      var radius = ghost ? '6px' : (startsRun && endsRun ? '8px' : (startsRun ? '8px 0 0 8px' : (endsRun ? '0 8px 8px 0' : '0')));
+      var selected = st.selected === c.id;
+      return {
+        id: c.id, unit: U,
+        shown: shown, hasMore: rest.length > 0, more: rest.length,
+        moreNames: rest.map(function (a) { return a.name; }).join(', '),
+        cellW: ghost ? 'calc(100% - 6px)' : '100%',
+        cellBg: ghost ? 'rgba(230,234,242,0.03)' : '#1E2535',
+        cellBorder: ghost ? '1.5px dashed rgba(230,234,242,0.45)' : '1px solid #0B0E14',
+        radius: radius,
+        ring: selected ? 'inset 0 0 0 2px #E6EAF2' : 'none',
+        pctW: ghost ? 0 : c.pct,
+        fillBg: c.status === 'done' ? '#5EE6C8' : (c.status === 'active' ? VS_STRIPE : 'transparent'),
+        labelColor: selected ? '#E6EAF2' : '#8C96A8',
+        pressed: selected ? 'true' : 'false',
+        aria: 'Card ' + c.id + ', ' + c.title + ', ' + labels[c.status] + ', ' + c.pct + ' percent',
+        pick: function () { self.setState({ selected: c.id }); }
+      };
+    });
+
+    var accepted = cards.filter(function (c) { return c.status !== 'ghost'; });
+    var doneN = accepted.filter(function (c) { return c.status === 'done'; }).length;
+    var activeN = accepted.filter(function (c) { return c.status === 'active'; }).length;
+    var ghostN = n - accepted.length;
+    var sum = accepted.reduce(function (t, c) { return t + c.pct; }, 0);
+    var overall = accepted.length ? Math.round(sum / accepted.length) : 0;
+    var growth = accepted.length - st.origCount;
+    var growthBig = growth > 0 ? '+' + growth : String(growth);
+    var growthTxt = (growth === 0 ? 'no change since kickoff' : 'cards since kickoff') + (ghostN ? ', ' + ghostN + ' proposed' : '');
+
+    var sc = cards.find(function (c) { return c.id === st.selected; }) || cards[0];
+    var scAgents = live.filter(function (a) { return a.card === sc.id; }).map(function (a) { return a.name; });
+    var sel = {
+      id: sc.id, title: sc.title, status: labels[sc.status], color: colors[sc.status],
+      pct: sc.status === 'ghost' ? 0 : sc.pct,
+      fillBg: sc.status === 'done' ? '#5EE6C8' : VS_STRIPE,
+      agents: scAgents.length ? scAgents.join(', ') : (sc.status === 'ghost' ? 'Nobody until the card is accepted' : 'Nobody right now')
+    };
+
+    var roster = st.agents.map(function (a) {
+      return {
+        name: a.name, initials: a.initials, color: a.color,
+        where: !a.on ? 'off' : (a.card ? 'on #' + a.card : 'idle'),
+        pressed: a.on ? 'true' : 'false',
+        op: a.on ? 1 : 0.55,
+        border: a.on ? '#2E3850' : '#1E2535',
+        toggle: function () { self.toggleAgent(a.id); }
+      };
+    });
+    var kc = { done: '#5EE6C8', ghost: '#C9D0DC', scope: '#F5B547', agent: '#A78BFA', off: '#8C96A8' };
+    var log = st.log.map(function (e) { return { t: e.t, color: kc[e.k] || '#8C96A8' }; });
+
+    return {
+      segs: segs, trackW: n * U, markerLeft: st.origCount * U - 1, markerLabelLeft: st.origCount * U + 8,
+      origCount: st.origCount,
+      overall: overall, doneN: doneN, acceptedN: accepted.length, activeN: activeN,
+      growthBig: growthBig, growthTxt: growthTxt, liveN: live.length, agentN: st.agents.length,
+      sel: sel, roster: roster, log: log,
+      noActive: activeN === 0, noGhosts: ghostN === 0,
+      autoLabel: st.auto ? 'Pause auto-run' : 'Auto-run', autoPressed: st.auto ? 'true' : 'false',
+      advance: function () { self.advance(); },
+      completeCard: function () { self.completeCard(); },
+      addCard: function () { self.addCard(); },
+      acceptScope: function () { self.acceptScope(); },
+      swarm: function () { self.swarm(); },
+      toggleAuto: function () { self.toggleAuto(); },
+      reset: function () { self.reset(); }
+    };
+  }
+}
+<\u002Fscript>
+
+
+<\u002Fbody><\u002Fhtml>"
+  </script>
+</body>

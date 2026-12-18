@@ -29,14 +29,19 @@ export { routeProviderFamily, sharedPoolAllows };
 /** R10 agy-claude pool (registry ROUTE_POOLS): runs on `runner`, sits just before its `direct` provider in worker walks. */
 const AGY_POOL = ROUTE_POOLS[AGY_CLAUDE_FAMILY];
 
-// Modes belong to the runner, including for pools that share a runner.
+// Include runners reached through pools so their mode and effort defaults survive.
+// Adapters outside the role chains would add unsaveable modes to every role.
+const roleProviders = new Set(Object.values(ROLE_PROVIDER_CHAINS).flat()
+  .flatMap(id => ROUTE_POOLS[id] ? [id, ROUTE_POOLS[id].runner] : [id]));
 // A rung's effort takes precedence over these profile defaults.
 function roleDefinition(key, name) {
   const tier = ROLE_TIERS[key];
   const coordinator = key === "lead" || key === "brainstorm";
-  const modes = Object.fromEntries(Object.entries(PROVIDERS).map(([id, p]) => {
+  const modes = Object.fromEntries(Object.entries(PROVIDERS).filter(([id, p]) =>
+    roleProviders.has(id) && (!p.capPool || Object.hasOwn(p.roleModes, key))).map(([id, p]) => {
     const coordinatorEffort = coordinator ? p.coordinator?.effort : undefined;
-    return [id, {
+    // A dedicated account's runner and pool normalize to the same mode key.
+    return [p.capPool ?? id, {
       modeId: p.roleModes?.[key] ?? p.roleMode ?? p.modes?.[0]?.[0],
       effort: tier === "cheap" ? p.cheapEffort ?? "low" : coordinatorEffort ?? p.roleEffort ?? "medium",
     }];
@@ -266,6 +271,7 @@ const REASON_ORDER = ["provider-disabled", "model-disabled", "model-unavailable"
  * @param {string} [input.skipHostedPool] Hosted pool to leave out for a direct-route pin
  * @param {boolean} [input.directClaude] R10: never walk agy-claude (a caller's explicit Claude model/effort pins direct claude)
  * @param {object} [opts]           {roles, legacy, hops, aliases} table overrides (tests, P5b)
+ * @param {boolean} [opts.automaticPin] internal probes and automatic cross-line reviews use the automatic quota line
  * @returns {null | {provider, model, effort, modeId, tier, reason, reasons, capped, stakes, role, legacy, alias, hop}}
  *   hop = the legacy profile name the walk landed on (legacy names only, else null).
  *   null = unknown role and no explicit provider (caller keeps its request). `reason` is the primary one, in precedence
@@ -406,6 +412,9 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     disabledOverride = disabled.has(provider) && (routingModes.legacyDisabled || routingMode(provider, "", routingModes) !== "off");
     if (disabledOverride) {
       if (!order.length) reasons.push("provider-disabled");
+    } else if (!opts.automaticPin && quota?.[provider]?.autoCapOnly) {
+      // Only relax this pin's local cap set. A retry walks the original snapshot.
+      capped.delete(provider);
     } else if (capped.has(provider)) reasons.push("explicit-capped");
   }
   let spill;
@@ -501,7 +510,11 @@ export function resolveRoute({ role, lane, profilesPath, routingModes, stakes, k
     spill = { source: provider, exclusions };
     provider = model = undefined;
   }
-  if (provider && found && !sharedPoolAllows(provider, tier, found.key, model, rungs)) {
+  // Do not turn a bare metered pool into the runner's default model.
+  const meteredRow = ROUTE_POOLS[provider]?.budgetRequired && modeRow(model);
+  const invalidPin = ROUTE_POOLS[provider]?.budgetRequired && (meteredRow?.pool !== provider ||
+    (REVIEW_ROLES.has(found?.key) && meteredRow.status !== "active"));
+  if (provider && found && (invalidPin || !sharedPoolAllows(provider, tier, found.key, model, rungs))) {
     exclusions[provider] = "inactive-or-role-tier";
     reasons.unshift("inactive-or-role-tier");
     spill = { source: provider, exclusions };

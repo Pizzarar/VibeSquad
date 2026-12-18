@@ -1,7 +1,7 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
 import { defaultGit, reviewScope, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
-import { cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
+import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { reviewRisk } from "./risk-classifier.mjs";
 
 export async function inspectReview(cwd, labels, expectedTip = "") {
@@ -74,6 +74,41 @@ export async function promiseWriters(cwd, labels, review, agents) {
   } });
 }
 
+// Only the owner-specified branches define the scope. Mutable writer labels
+// cannot add or remove branches from a promise grant.
+export async function matchReviewWaiver(book, { reviewCaller, labels, env, cwd, review }) {
+  const { team, lane } = labels;
+  if (!team || !lane || !cwd || !book.hasPending()) return null;
+  if (review !== null && (!review?.elevated || !review.tip || !review.base)) return null;
+  if ((env?.VS_TEAM && env.VS_TEAM !== team) || (env?.VS_LANE && env.VS_LANE !== lane)) return null;
+  // A writer may have no diff yet. Always bind to the real checkout, even
+  // when a label names another approved branch pointing at the same commit.
+  const checkout = async () => (await defaultGit(cwd, ["branch", "--show-current"]))?.trim();
+  const branch = review ? review.branch : await checkout();
+  if (!branch) return null;
+  const promiseRef = labels["vs.promise-ref"] ?? env?.VS_PROMISE_REF;
+  if (env?.VS_PROMISE_REF && promiseRef !== env.VS_PROMISE_REF) return null;
+  const waiver = book.active({ team, lane, branch }) ||
+    (promiseRef && book.active({ team, lane, branch, promiseRef }));
+  if (!waiver) return null;
+  const caller = await reviewCaller?.();
+  if (!(caller?.kind === "owner" || (caller?.kind === "agent" && caller.id &&
+      caller.team === team && caller.lane === lane))) return null;
+  // Verify the inspected Review branch after the asynchronous caller lookup.
+  // Writers repeat this match at final admission, after acquiring a slot.
+  if (review && await checkout() !== branch) return null;
+  if ([labels.branch, labels.unit].some(name => name && String(name).replace(/^origin\//, "") !== branch)) return null;
+  for (const key of REVIEW_RANGE_LABEL_KEYS) {
+    if (!labels[key]) continue;
+    if (!review) return null;
+    const [, end, ...extra] = String(labels[key]).split("..");
+    if (extra.length) return null;
+    if (end !== undefined && end !== "HEAD" && end !== branch &&
+        !(/^[0-9a-f]{7,64}$/.test(end) && review.tip.startsWith(end))) return null;
+  }
+  return book.active({ team, lane, branch, promiseRef: waiver.promiseRef }) === waiver ? waiver : null;
+}
+
 export function reviewStamp(review, writers) {
   return {
     stakes: review.stakes,
@@ -85,7 +120,7 @@ export function reviewStamp(review, writers) {
   };
 }
 
-export async function verifyReview(cwd, tip, agent, loadAgents) {
+export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = undefined) {
   const labels = agent.labels ?? {};
   const review = await inspectReview(cwd, { ...labels, branch: labels["vs.review-branch"] }, tip);
   if (!review.elevated) return;
@@ -94,6 +129,15 @@ export async function verifyReview(cwd, tip, agent, loadAgents) {
       REVIEW_RANGE_LABEL_KEYS.some(key => labels[key])) throw new Error("Tier A requires full-promise review of this individual tip");
   const reviewer = reviewFamilyOf(agent.provider, agent.model || labels["vs.model"]);
   const writers = await promiseWriters(cwd, labels, review, await loadAgents());
+  // Both stamps are hook-only and protected against metadata edits. Recheck
+  // their scope against the CLI target and the server's audited consumption.
+  const stamp = parseClaudeCrossLabel(labels[CLAUDE_CROSS_LABEL]);
+  if (stamp?.mode === "waived") {
+    if (reviewer && stamp.family === reviewer && stamp.branch === review.branch && stamp.tip === tip &&
+        stamp.model === (agent.model || labels["vs.model"]) && stamp.scope.startsWith("waiver:") &&
+        waiverAudit?.(stamp.scope.slice("waiver:".length), review, reviewer) === true) return;
+    throw new Error("Unverified Tier A review waiver");
+  }
   if (!reviewer || writers.includes(reviewer) || String(labels["vs.review-writers"] ?? "").split("+").includes(reviewer)) {
     throw new Error(`reviewer-ineligible=${reviewer || "unknown"} Tier A requires an independent reviewer`);
   }

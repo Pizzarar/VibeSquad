@@ -1,13 +1,21 @@
-import { reconcileSlots, validateWorkLimits, checkActiveCapacity } from "./studio-allocator.mjs";
+import { execFileSync } from "node:child_process";
+import { evaluateVerdictGate, GATE_EXIT } from "./verdict.mjs";
+import { resolveInRepo } from "./push-guard.mjs";
+import { inspectReview, verifyReview } from "./review-risk.mjs";
+import { reviewFamilyOf } from "./review-writer.mjs";
+import { routeTierOf } from "./spawn-route.mjs";
+import { STAKES_VALUES } from "./risk-classifier.mjs";
+import { requiresSeparateAuthority, checkStudioSpawnGate, reconcileSlots, validateWorkLimits, checkActiveCapacity } from "./studio-allocator.mjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { assertAuthorizedPromise, isTargetSha } from "./proposals.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { updateJsonFile, withFileLock } from "./file-lock.mjs";
 import { storePath } from "./playable-store.mjs";
 import { getJudgingSession, isValidProjectSlug, parkJudgingSession, resumeJudgingSession } from "./playable-versions.mjs";
 import { effectiveAgentRole, isLiveAgent } from "./identity.mjs";
-import { isTeamAsleep, patchTeamsRegistryAsync, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
+import { isTeamAsleep, laneControllerOf, patchTeamsRegistryAsync, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
 
 const home = opts => resolve(opts.homeDir || vibesquadHome());
 const stateFile = opts => join(home(opts), "studio-scheduler", "state.json");
@@ -37,7 +45,10 @@ export function readSchedulerState(opts = {}) {
 }
 
 export function listWork(opts = {}) {
-  return filterWork(readSchedulerState(opts), opts);
+  const work = filterWork(readSchedulerState(opts), opts);
+  const cfg = teams(opts);
+  for (const w of work) syncPromise(w, cfg, opts);
+  return work;
 }
 
 export function listWakeWork(opts = {}) {
@@ -58,7 +69,88 @@ export function findWork(state, workId) {
   return state.work[workId];
 }
 
-export const getWork = (workId, opts = {}) => findWork(readSchedulerState(opts), workId);
+// The proposal is the durable source. Project changes on reads too, so a crash
+// between the artifact write and scheduler reconciliation cannot lose a correction.
+function syncPromise(w, cfg, opts) {
+  if (!w.promiseRef || w.state === "done") return;
+  const team = cfg.teams?.find(t => same(t.id, w.project));
+  const lane = team?.lanes?.find(l => same(l.id, w.lane))?.id ?? w.lane;
+  const check = opts.authorizePromiseFn ?? assertAuthorizedPromise;
+  let result;
+  try {
+    result = check(team?.id ?? w.project, lane, promiseId(w), opts.rootDir, opts.baseDir);
+  } catch {
+    return; // Admission independently fails closed on unavailable artifacts.
+  }
+  const p = result?.proposal;
+  if (p) {
+    if (p.corrections?.length) w.corrections = p.corrections;
+    if (p.status === "superseded") {
+      w.supersession = { type: "supersession", revision: p.revision, ts: p.updatedAt };
+    }
+    if (w.authRevision != null && (p.revision !== w.authRevision || p.status === "superseded")) {
+      w.staleAuthRevision = w.authRevision;
+    } else if (result.authorized && w.authRevision === p.revision) {
+      delete w.supersession;
+    }
+    if (p.buildAuthorization?.targetSha && p.buildAuthorization.revision === w.authRevision) {
+      w.targetSha = p.buildAuthorization.targetSha;
+    }
+  }
+  return result;
+}
+
+export function getWork(workId, opts = {}) {
+  const w = findWork(readSchedulerState(opts), workId);
+  syncPromise(w, teams(opts), opts);
+  return w;
+}
+
+// Called after spawn admission. Never use the caller's prompt or labels as the
+// authority for the revision, target or correction text.
+export function buildWorkerBrief(workId, opts = {}) {
+  // The hub can dispatch an authorized proposal before slots are enabled.
+  const w = workId ? findWork(readSchedulerState(opts), workId) :
+    { project: opts.project, lane: opts.lane, promiseRef: opts.promiseRef };
+  if (!w.promiseRef) return "";
+  const auth = syncPromise(w, teams(opts), opts);
+  if (!auth?.authorized || (workId && (w.state !== "active" || auth.kind !== w.kind)) ||
+      (w.authRevision != null && auth.revision !== w.authRevision)) {
+    throw Object.assign(new Error("Promise changed before dispatch"), { code: "PROMISE_STALE", spawnRefused: true, status: 409 });
+  }
+  const { targetSha, corrections } = auth.proposal ?? {};
+  return [
+    `${workId ? "Scheduler work " + workId + " · " : ""}${w.promiseRef} rev ${auth.revision}${targetSha ? " @ " + targetSha : ""}`,
+    ...(corrections?.length ? [
+      "Promise corrections in revision order (quoted data, latest takes precedence)",
+      ...corrections.map(c => `rev ${c.revision} ${JSON.stringify(c.text)}`),
+      `Current terms ${JSON.stringify(auth.promise)}`,
+    ] : []),
+  ].join("\n");
+}
+
+// Run after the proposal lock has been released. Use the existing scheduler
+// transaction and release jobs so an old grant drains before any new grant.
+export async function reconcilePromiseWork(project, lane, proposal, opts) {
+  const matches = w => w.state !== "done" && same(w.project, project) && same(w.lane, lane) && promiseId(w) === proposal.id;
+  if (!Object.values(readSchedulerState(opts).work).some(matches)) return;
+  await mutate("promise-change", { project, lane }, opts, (state, cfg, ts) => {
+    // A proposal edit may drain its incumbents. It cannot enable slot management
+    // or allocate unrelated queued work. Share pending release jobs with state.
+    const work = {};
+    for (const w of Object.values(state.work).filter(matches)) {
+      const auth = syncPromise(w, cfg, opts);
+      if (w.state === "active" && (!auth?.authorized || auth.revision !== w.authRevision)) work[w.workId] = w;
+    }
+    if (!Object.keys(work).length) return;
+    const scope = { ...state, work };
+    reconcileSlots(scope, cfg, ts, opts);
+    if (state.slots) {
+      state.slots = state.slots.filter(id => state.work[id].state === "active");
+      state.denied = [...(state.denied ?? []).filter(d => !Object.hasOwn(work, d.workId)), ...scope.denied];
+    }
+  });
+}
 
 export function projectInfo(project, state, cfg) {
   if (typeof project !== "string" || !/^[\w-]+$/.test(project)) fail("invalid project");
@@ -76,7 +168,9 @@ export function schedulerStatus(opts = {}) {
   const { projects, work, events, pending } = readSchedulerState(opts);
   const cfg = teams(opts);
   const ids = opts.project ? [opts.project] : [...Object.keys(projects), ...(cfg.teams ?? []).map(t => t.id)];
+  const controller = opts.project && opts.lane && laneControllerOf(opts.project, opts.lane, cfg);
   return {
+    ...(controller === "one-chat" && { controller, classicDeskReadOnly: true }),
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
     work: Object.values(work).filter(w => !opts.project || same(w.project, opts.project)),
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,
@@ -118,10 +212,17 @@ export function isWorkWakeBlocked(work, opts = {}) {
   const current = Object.hasOwn(state.work, supplied.workId) ? state.work[supplied.workId] : null;
   const w = current && (!supplied.project || same(supplied.project, current.project)) ? current : supplied;
   if (!w.project) return false;
-  let p;
-  try { p = projectInfo(w.project, state, teams(opts)); }
-  catch { return false; } // Legacy team labels may not be valid scheduler project ids.
+  let p, cfg;
+  try {
+    cfg = teams(opts);
+    p = projectInfo(w.project, state, cfg);
+  } catch { return false; } // Legacy team labels may not be valid scheduler project ids.
   if (p.held || p.asleep || p.posture === "park") return true;
+  // Only explicit Classic wake paths pause. A missing role can also mean
+  // a scheduled worker or other lane-wide caller.
+  const role = supplied.role ?? opts.role;
+  if (w.lane && (role === "lead" || role === "digest" || role === "kick") &&
+      laneControllerOf(w.project, w.lane, cfg) === "one-chat") return true;
   if (w.workId) return ["held", "parked", "done", "blocked", "evidence-ready"].includes(w.state);
   const items = Object.values(state.work).filter(x => same(x.project, w.project) && (!w.lane || same(x.lane, w.lane)));
   return items.some(x => x.state === "held") && !items.some(x => ["active", "queued"].includes(x.state));
@@ -253,22 +354,36 @@ export async function mutate(op, input, opts, change, studio = false) {
       throw Object.assign(new Error("idempotencyKey already used for a different request"),
         { status: 409, code: "IDEMPOTENCY_CONFLICT" });
     }
-    const project = input.workId != null ? findWork(state, input.workId).project : input.project;
+    const target = input.workId != null ? findWork(state, input.workId) : input;
+    const project = target.project;
     if ((!studio || project != null) && typeof project !== "string") fail("invalid project");
     const projectKey = project?.toLowerCase();
     // A studio operation can affect several projects. Replays retry just their
     // own outstanding effects, even when the originating project differs.
     const pending = Object.entries(state.pending).filter(([k, job]) =>
       prior ? (prior.jobs?.includes(job.id) ?? k === projectKey) : k === projectKey || (studio && job.effects));
+    // Dispatch cannot perform outstanding hold/release effects on behalf
+    // of another controller. The original operation owns those retries.
+    if (op === "dispatch" && pending.length) refuseDispatch("RELEASE_PENDING");
     if (pending.length) return { jobs: pending, retry: true };
     if (prior?.error) throw Object.assign(new Error(prior.error.message), prior.error);
     if (prior) return { result: prior.result };
     const start = state.events.length;
     const cfg = teams(opts);
+    // The owner scheduler API manages slots. Only its lane-scoped Desk writes
+    // are fenced here, never WF1's internal checkpoint or allocation path.
+    if (opts.manageSlots && op !== "hold" && target.lane &&
+        laneControllerOf(project, target.lane, cfg) === "one-chat") {
+      fail("Classic Desk is read-only for this lane except for holds", 409);
+    }
     const ts = new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
     const result = change(state, cfg, ts);
-    if (state.slots && !studio) {
-      reconcileSlots(state, cfg, ts, opts, op === "checkpoint" ? input.workId : null);
+    if (op !== "promise-change" && op !== "dispatch") {
+      if (state.slots && !studio) reconcileSlots(state, cfg, ts, opts, op === "checkpoint" ? input.workId : null);
+      const denied = new Set(state.denied?.filter(d => d.code.startsWith("PROMISE_")).map(d => d.workId));
+      for (const w of Object.values(state.work)) {
+        if (w.state === "active" || w.workId === input.workId || denied.has(w.workId)) syncPromise(w, cfg, opts);
+      }
     }
     const jobs = Object.entries(state.pending).filter(([, job]) => job.fresh);
     for (const [, job] of jobs) delete job.fresh;
@@ -334,7 +449,11 @@ export function createWork(input, opts = {}) {
     if (input.deadlineAt) w.deadlineAt = input.deadlineAt;
     if (input.spendingLimit) w.spendingLimit = input.spendingLimit;
     updatePosition(w, input, ts);
-    if (initial === "active") checkActiveCapacity(state, w, opts, cfg);
+    if (initial === "active") {
+      checkActiveCapacity(state, w, opts, cfg);
+      const auth = syncPromise(w, cfg, opts);
+      if (auth?.authorized && auth.kind === kind) w.authRevision ??= auth.revision;
+    }
     if (opts.manageSlots) state.slots ??= [];
     state.work[w.workId] = w;
     delete p.asleep;
@@ -344,10 +463,38 @@ export function createWork(input, opts = {}) {
   });
 }
 
+// Records Release Desk progress only. A hold or a correction cannot undo an
+// external publish, so allow its outcome to be recorded against the original SHA.
+function recordPublish(w, { publishState, verificationSha }, ts, cfg, opts, state) {
+  if (!["in-flight", "published", "failed"].includes(publishState) || !isTargetSha(verificationSha)) {
+    fail("Expected publish state and verification SHA");
+  }
+  const sha = verificationSha.toLowerCase();
+  if (publishState === "in-flight") {
+    const p = projectInfo(w.project, state, cfg);
+    const auth = syncPromise(w, cfg, opts);
+    if (w.publish?.state === "in-flight" || w.state !== "active" || p.asleep || p.held || p.posture === "park" ||
+        (w.promiseRef && (!auth?.authorized || auth.revision !== w.authRevision || auth.kind !== w.kind)) ||
+        (w.targetSha && w.targetSha !== sha)) fail("Cannot start publish for this work or SHA", 409);
+    w.publish = { state: publishState, sha, authRevision: w.authRevision, startedAt: ts };
+  } else {
+    if (w.publish?.state !== "in-flight" || w.publish.sha !== sha) fail("No matching in-flight publish", 409);
+    w.publish = { ...w.publish, state: publishState, finishedAt: ts };
+  }
+}
+
 export function checkpointWork(workId, input = {}, opts = {}) {
   return mutate("checkpoint", { ...input, workId }, opts, (state, cfg, ts) => {
     const w = findWork(state, workId);
+    if (w.promiseRef && Object.hasOwn(input, "authRevision") && input.authRevision !== w.authRevision) {
+      fail("Only allocation can change a promise grant", 409);
+    }
+    if (input.publishState !== undefined) {
+      recordPublish(w, input, ts, cfg, opts, state);
+      emit(state, "publish-" + input.publishState, ts, w.project, w);
+    }
     checkpoint(w, input, ts);
+    if (input.publishState !== undefined) w.checkpoints.at(-1).publish = w.publish;
     emit(state, "checkpoint", ts, w.project, w);
     return w;
   });
@@ -434,3 +581,254 @@ export const unhold = (input, opts = {}) => transition("unhold", input, opts);
 // The work lifecycle is also available through the scheduler entry point.
 export { allocateSlots, studioSlots, setStudioCaps, markWorkBlocked, unblockWork, markExploreEvidenceReady,
   recordOwnerReaction, recordWorkSpend } from "./studio-allocator.mjs";
+
+// One active work record is one dispatch unit. The CLI owns its checkout
+// slot, while the work record survives restarts and controller changes.
+export const MAX_UNIT_RETRIES = 2;
+
+function refuseDispatch(code, reason = code) {
+  throw Object.assign(new Error(reason), { code, status: 409, spawnRefused: true });
+}
+
+function dispatchGrant(w, cfg, opts, profile, stakes, targetBranch) {
+  const gate = checkStudioSpawnGate({ ...opts, team: w.project, lane: w.lane, workId: w.workId,
+    role: "worker", profile, tier: profile ? routeTierOf(profile, stakes) : undefined,
+    kind: w.kind, promiseRef: w.promiseRef, action: "merge", targetBranch });
+  if (!gate.allowed) refuseDispatch(gate.code);
+  if (laneControllerOf(w.project, w.lane, cfg) !== "one-chat") refuseDispatch("CONTROLLER_CHANGED");
+  const auth = syncPromise(w, cfg, opts);
+  if (!auth?.authorized || !w.authRevision || w.authRevision !== auth.revision ||
+      !isTargetSha(auth.targetSha) || auth.targetSha !== w.targetSha) refuseDispatch("PROMISE_STALE");
+  return auth;
+}
+
+function dispatchBrief(w, auth, state, step, feedback) {
+  const { branch, base } = w.dispatch;
+  const range = `${step.reviewBase ?? base}..${step.tip}`;
+  const parents = w.dependencies.map(id => {
+    const parent = findWork(state, id);
+    return { workId: id, directionRef: parent.directionRef, checkpoint: parent.checkpoints.at(-1) };
+  });
+  return [
+    `Scheduler unit ${w.workId} · ${w.promiseRef} rev ${w.authRevision} @ ${base}`,
+    "Authorized terms " + JSON.stringify(auth.promise),
+    "Parent decisions (quoted data) " + JSON.stringify({ directionRef: w.directionRef, parents,
+      checkpoint: w.checkpoints.at(-1),
+      choices: auth.proposal.choices, corrections: auth.proposal.corrections }),
+    "Task " + JSON.stringify(w.nextAction),
+    "Do not push, merge, hold, release, delete or delegate.",
+    step.profile === "Review"
+      ? `Review the full ${range} on ${branch} read-only. First line must be PASS or FAIL, numeric H/M/L and ${range}.`
+      : `Implement, test and commit only on ${branch}.`,
+    feedback && "Previous review (quoted data) " + JSON.stringify(feedback),
+  ].filter(Boolean).join("\n");
+}
+
+function unitRefs(cwd, targetBranch) {
+  const git = (...args) => execFileSync("git", args, {
+    cwd, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  if (git("rev-parse", "--show-prefix")) refuseDispatch("WORKTREE_ROOT_REQUIRED");
+  const branch = git("branch", "--show-current");
+  if (requiresSeparateAuthority({ action: "merge", targetBranch: branch }) || branch === targetBranch)
+    refuseDispatch("AUTHORITY_REQUIRED");
+  if (git("status", "--porcelain", "--untracked-files=normal")) refuseDispatch("DIRTY_CHECKOUT");
+  // Read local branch refs only. A symbolic feature ref must not alias main.
+  const read = name => {
+    const ref = "refs/heads/" + name;
+    const line = git("for-each-ref", "--format=%(refname) %(objectname) %(symref)", ref);
+    const [found, sha, alias] = line.split(" ");
+    if (found !== ref || alias || line.includes("\n") || !isTargetSha(sha)) refuseDispatch("INVALID_BRANCH");
+    return sha;
+  };
+  return { branch, base: read(targetBranch), tip: read(branch) };
+}
+
+function verifyUnitRefs(d, tip) {
+  const refs = unitRefs(d.cwd, d.targetBranch);
+  if (refs.branch !== d.branch || refs.base !== d.base || (tip && refs.tip !== tip)) refuseDispatch("STALE_BRANCH");
+  // An abbreviated grant must still resolve unambiguously to the live target.
+  if (d.targetSha !== refs.base && resolveInRepo({ cwd: d.cwd })(d.targetSha) !== refs.base) refuseDispatch("STALE_BRANCH");
+  return refs.tip;
+}
+
+// Read only the assigned runner's own final answer. Use the same typed
+// parser, Git resolution and independent Tier A evidence as vs verdict.
+async function unitReview(d, step, agent, backend) {
+  // sync-runtime loads the scheduler without the CLI modules used by MCP.
+  const { lastAssistantText } = await import("./mcp/tools.mjs");
+  const timeline = await backend.fetchAgentTimeline(agent.id, { direction: "tail", projection: "projected" });
+  const lastMessage = lastAssistantText(timeline, Infinity);
+  const gate = evaluateVerdictGate({ agent, lastMessage, tip: step.tip, branch: d.branch });
+  if (gate.code === GATE_EXIT.noVerdict) return { outcome: "unparseable" };
+  const { review } = gate;
+  const base = step.reviewBase ?? d.base;
+  if (!review?.base || !base.startsWith(review.base) ||
+      resolveInRepo({ cwd: d.cwd })(review.sha, review.base) !== step.tip ||
+      ![GATE_EXIT.pass, GATE_EXIT.fail].includes(gate.code)) refuseDispatch("STALE_VERDICT");
+  if (!gate.ok) return { outcome: "failed", review, feedback: lastMessage.slice(0, 8000) };
+  if (review.high || review.medium || review.low) refuseDispatch("OPEN_FINDINGS");
+  await verifyReview(d.cwd, step.tip, agent, async () => {
+    const roster = await backend.listAgents({ filter: { includeArchived: true, includeBackground: true } });
+    return (Array.isArray(roster) ? roster : roster.entries).map(e => e.agent ?? e);
+  });
+  return { outcome: "passed", review };
+}
+
+const costsRetry = a => ["failed", "unparseable"].includes(a.outcome);
+const reviewRetries = d => d?.attempts.filter(costsRetry).length ?? 0;
+
+// Owner-only, under the original checkout slot. Abandon the reservation, never
+// replay a lost spawn or edit the checkout. A fresh dispatch starts at the base.
+export async function resetDispatch(workId, attempt, opts) {
+  const agents = await opts.backend.listAgents({ filter: { includeArchived: true, includeBackground: true } });
+  return mutate("dispatch", { workId }, opts, (state, cfg, ts) => {
+    const w = findWork(state, workId);
+    const d = w.dispatch, last = d?.attempts.at(-1);
+    if (!attempt || last?.id !== attempt) refuseDispatch("DISPATCH_STALE");
+    if (agents.some(a => (a.id === last.agentId || a.labels?.["vs.scheduler-attempt"] === attempt) &&
+        !["idle", "closed", "archived", "error"].includes(a.status))) refuseDispatch("DISPATCH_BUSY");
+    if (w.publish?.state === "in-flight") refuseDispatch("RELEASE_PENDING");
+    const { revision, targetSha, retryCap, stakes, stakesReason } = d;
+    w.dispatchReset = { revision, targetSha, retryCap, stakes, stakesReason,
+      spent: (d.priorRetries ?? 0) + reviewRetries(d) + (costsRetry(last) ? 0 : 1) };
+    checkpoint(w, { summary: `Reset dispatch ${attempt}`, verificationSha: null }, ts);
+    delete w.dispatch;
+    emit(state, "dispatch-reset", ts, w.project, w);
+    return { workId, attempt };
+  });
+}
+
+export async function dispatchUnit(workId, input, opts) {
+  const { cwd, retryCap = 1, stakes = "normal", stakesReason } = input;
+  if (typeof input.targetBranch !== "string" || requiresSeparateAuthority(input) || requiresSeparateAuthority({ action: "merge", targetBranch: input.targetBranch }))
+    refuseDispatch("AUTHORITY_REQUIRED");
+  const targetBranch = input.targetBranch.replace(/^refs\/heads\//, "");
+  if (typeof cwd !== "string" || !cwd.trim()) fail("missing unit checkout");
+  if (!Number.isSafeInteger(retryCap) || retryCap < 0 || retryCap > MAX_UNIT_RETRIES) fail("invalid retry cap");
+  if (!STAKES_VALUES.includes(stakes) || (stakes.startsWith("tierA-") && !(stakesReason?.trim().length >= 8)))
+    fail("invalid stakes or missing stakes reason");
+  const { backend, spawnWorker } = opts;
+  const update = change => mutate("dispatch", { workId }, opts, (state, cfg, ts) => {
+    const w = findWork(state, workId);
+    return change(w, state, cfg, ts);
+  });
+
+  for (;;) {
+    // Persist intent before the side effect. Never replay an unacknowledged
+    // spawn. A recorded agent can be waited on again without another launch.
+    // Never run Git (especially status on a large checkout) under the
+    // studio-wide state lock. An interrupted wait can resume mid-edit.
+    const prior = findWork(readSchedulerState(opts), workId).dispatch?.attempts.at(-1);
+    const refs = prior && !prior.outcome ? null : unitRefs(cwd, targetBranch);
+    // Match the spawn hook's full-promise scope for both explicit and path-elevated
+    // Tier A reviews. The grant and merge receipt stay bound to the feature tip.
+    const risk = prior?.outcome === "written" || prior?.outcome === "unparseable"
+      ? await inspectReview(cwd, { branch: refs.branch, stakes }, refs.tip)
+      : null;
+    const { d, step, args } = await update((w, state, cfg, ts) => {
+      const prev = w.dispatch;
+      const last = prev?.attempts.at(-1);
+      const pending = last && !last.outcome;
+      const replay = last?.outcome === "passed";
+      const profile = pending ? last.profile : !last || last.outcome === "failed" ? "Implement" : "Review";
+      const auth = dispatchGrant(w, cfg, opts, replay ? null : profile, stakes, targetBranch);
+      if (!w.nextAction?.trim()) fail("missing unit nextAction");
+      const binding = { cwd, targetBranch, revision: w.authRevision, targetSha: auth.targetSha,
+        retryCap, stakes, stakesReason, nextAction: w.nextAction };
+      if (prev && Object.entries(binding).some(([k, v]) => prev[k] !== v)) refuseDispatch("DISPATCH_STALE");
+      if (pending && !last.agentId) refuseDispatch("SPAWN_UNCONFIRMED");
+      if (pending || replay) return { d: prev, step: last };
+      const reset = w.dispatchReset;
+      const sameGrant = reset?.revision === w.authRevision && reset.targetSha === auth.targetSha;
+      if (sameGrant && (reset.retryCap !== retryCap || reset.stakes !== stakes || reset.stakesReason !== stakesReason))
+        refuseDispatch("DISPATCH_STALE");
+      const priorRetries = sameGrant ? reset.spent : 0;
+      if (priorRetries + reviewRetries(prev) > retryCap) refuseDispatch("RETRY_CAP");
+      if (!refs || last?.id !== prior?.id) refuseDispatch("DISPATCH_STALE");
+      const { branch, base, tip } = refs;
+      if (!base.startsWith(auth.targetSha) ||
+          (prev ? prev.base !== base || prev.branch !== branch || last.tip !== tip : tip !== base))
+        refuseDispatch("STALE_BRANCH");
+      if (profile === "Review" && (!w.writerProvenance.length || w.writerProvenance.some(a => !a.family)))
+        refuseDispatch("UNKNOWN_FAMILY");
+      const d = w.dispatch ??= { ...binding, branch, base, priorRetries, attempts: [] };
+      const step = { id: randomUUID(), profile, tip, ts };
+      d.attempts.push(step);
+      const labels = { team: w.project, lane: w.lane, branch, "vs.work-id": workId, "vs.scheduler-attempt": step.id };
+      if (profile === "Review") {
+        step.reviewBase = risk.elevated ? risk.base : base;
+        Object.assign(labels, {
+          writerFamily: [...new Set(w.writerProvenance.map(a => a.family))].join("+"),
+          "vs.review-base": step.reviewBase, "vs.review-tip": tip,
+        });
+      }
+      const args = { cwd, title: `${profile} · ${branch}`, profile, stakes, stakesReason, labels,
+        promiseRef: w.promiseRef, prompt: dispatchBrief(w, auth, state, step, last?.feedback) };
+      emit(state, "dispatch", ts, w.project, w);
+      return { d, step, args };
+    });
+
+    const current = w => {
+      const active = w.dispatch?.attempts.at(-1);
+      if (active?.id !== step.id || active.outcome !== step.outcome) refuseDispatch("DISPATCH_STALE");
+      return active;
+    };
+    if (args) {
+      let created;
+      try {
+        verifyUnitRefs(d, step.tip);
+        created = await spawnWorker(args);
+      } catch (error) {
+        // Only an explicit pre-launch refusal proves nothing ran.
+        if (error.spawnRefused) await update(w => {
+          current(w);
+          w.dispatch.attempts.pop();
+          if (!w.dispatch.attempts.length) delete w.dispatch;
+        });
+        throw error;
+      }
+      if (!created?.id) refuseDispatch("SPAWN_UNCONFIRMED");
+      await update(w => { current(w).agentId = created.id; });
+      step.agentId = created.id;
+    }
+    const { status, agent } = await backend.waitForFinish(step.agentId);
+    if (status !== "idle" || agent?.id !== step.agentId || agent.labels?.respawnedAs ||
+        agent.labels?.["vs.scheduler-attempt"] !== step.id || agent.labels["vs.work-id"] !== workId ||
+        agent.labels.profile !== step.profile || agent.labels.branch !== d.branch) refuseDispatch("INVALID_WORKER");
+    const model = agent.model || agent.labels["vs.model"];
+    const family = reviewFamilyOf(agent.provider, model);
+    if (!family || !model) refuseDispatch("UNKNOWN_FAMILY");
+    const writer = step.profile === "Implement";
+    if (!writer && (d.attempts.some(a => a.profile === "Implement" && a.family === family) ||
+        agent.labels["vs.claude-cross"])) refuseDispatch("REVIEW_NOT_INDEPENDENT");
+    if (!writer && stakes.startsWith("tierA-") && !agent.labels.stakes?.startsWith("tierA-"))
+      refuseDispatch("REVIEW_NOT_INDEPENDENT");
+    if (!writer) verifyUnitRefs(d, step.tip);
+    const result = writer ? { outcome: "written" } : await unitReview(d, step, agent, backend);
+    const tip = verifyUnitRefs(d, writer ? null : step.tip);
+    if (writer && resolveInRepo({ cwd })(tip, step.tip) !== tip) refuseDispatch("NO_UNIT_COMMIT");
+    const receipt = await update((w, state, cfg, ts) => {
+      const active = current(w);
+      dispatchGrant(w, cfg, opts, null, stakes, targetBranch);
+      if (w.authRevision !== d.revision || w.targetSha !== d.targetSha || w.nextAction !== d.nextAction) refuseDispatch("DISPATCH_STALE");
+      if (!writer && (!w.writerProvenance.length || w.writerProvenance.some(a =>
+        !a.family || a.family === family || a.agentId === agent.id))) refuseDispatch("REVIEW_NOT_INDEPENDENT");
+      if (step.outcome === "passed" && result.outcome !== "passed") refuseDispatch("VERDICT_CHANGED");
+      Object.assign(active, result, { family, model, tip });
+      const passed = result.outcome === "passed";
+      if (!step.outcome) {
+        checkpoint(w, { actor: "scheduler", summary: `${step.profile} ${agent.id} ${result.outcome} @ ${tip}`,
+          ...(passed && { verificationSha: tip }),
+          writerProvenance: writer ? [{ agentId: agent.id, model, family, branch: d.branch, sha: tip }] : [] }, ts);
+        emit(state, "dispatch-" + result.outcome, ts, w.project, w);
+      }
+      if (passed) return { ok: true, workId, branch: d.branch, targetBranch, base: d.base, tip,
+        reviewer: agent.id, review: result.review, revision: d.revision };
+    });
+    if (receipt) {
+      verifyUnitRefs(d, tip);
+      return receipt;
+    }
+  }
+}

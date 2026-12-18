@@ -10,14 +10,16 @@
 // other fault (fs, lock) = the caller's serverError (500, logged, generic). Writes run under a file lock (handler).
 import { existsSync, readFileSync } from "node:fs";
 import { COORDINATOR_PROVIDERS } from "./coordinator-profiles.mjs";
-import { ROUTE_POOLS } from "./provider-registry.mjs";
+import { MAX_MONTHLY_USD } from "./provider-budget.mjs";
+import { ROUTE_POOLS, providerModeKey } from "./provider-registry.mjs";
+import { isRegistryOrder } from "./headroom-spill.mjs";
 import { withFileLock } from "./file-lock.mjs";
 import { readCappedProviders } from "./provider-failover.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { reviewableWriterFamilies } from "./review-eligibility.mjs";
 import { quotaSnapshot, disabledRoutes } from "./spawn-route.mjs";
-import { getProfilesPath, loadProfiles, normalizeProfile, profilesFileBody } from "./profiles.mjs";
-import { buildRolesFromProfiles, loadRoles, migrateProfilesFile, normalizeRole, normalizeRoles, roleKeyOf } from "./profiles-v2.mjs";
+import { DEFAULT_PACK_PROFILES, getProfilesPath, loadProfiles, normalizeProfile, profilesFileBody } from "./profiles.mjs";
+import { backupProfilesFile, buildRolesFromProfiles, loadRoles, migrateProfilesData, migrateProfilesFile, normalizeRole, normalizeRoles, roleKeyOf } from "./profiles-v2.mjs";
 import { ROLE_TABLE, isHiddenRole } from "./role-route.mjs";
 import { DEFAULT_TIER_LADDER, TIERS, cleanRung, loadTierLadder, routeProviderFamily, stakesLadderPath } from "./stakes-ladder.mjs";
 import { writeSettingsAtomic } from "./user-settings.mjs";
@@ -172,6 +174,85 @@ function preserveDisabledRoleFields(raw, stored, disabled) {
     };
   }
   return saved;
+}
+
+/** Preserve the raw roles, modes and unrelated settings. Zero disarms the pool. */
+export function saveProviderBudget({ pool, usdMonth }, profilesPath, lock) {
+  if (typeof pool !== "string" || !own(ROUTE_POOLS, pool) || !ROUTE_POOLS[pool].budgetRequired)
+    throw bad("Expected a metered budget pool");
+  if (!Number.isFinite(usdMonth) || usdMonth < 0 || usdMonth > MAX_MONTHLY_USD) throw bad(`Expected a monthly USD budget from 0 to ${MAX_MONTHLY_USD}`);
+  const path = getProfilesPath(profilesPath);
+  let doc;
+  try {
+    doc = existsSync(path) ? readJson(path) : {};
+  } catch {
+    throw httpError(409, "Unreadable profiles.json");
+  }
+  if (Array.isArray(doc)) doc = { profiles: doc };
+  if (!isObj(doc) || (own(doc, "providers") && !isObj(doc.providers))
+      || (own(doc.providers, "budgets") && !isObj(doc.providers.budgets)))
+    throw httpError(409, "Invalid provider settings in profiles.json");
+  const providers = doc.providers ??= {};
+  const budgets = providers.budgets ??= {};
+  const before = { [pool]: budgets[pool] ?? null };
+  budgets[pool] = { ...budgets[pool], usdMonth };
+  lock.assertOwned();
+  writeSettingsAtomic(path, doc);
+  return { before, after: { [pool]: budgets[pool] } };
+}
+
+/** Called under the same profiles lock as Settings and provider modes. Merge into the raw
+ * document so a chain edit never normalizes unrelated roles or drops unknown fields. */
+export function saveProviderChain({ roles, providers }, profilesPath, lock) {
+  if (!Array.isArray(roles) || !roles.length) throw bad("Expected at least one role");
+  if (!Array.isArray(providers) || !providers.length) throw bad("Expected at least one provider");
+  const chain = providers.map(raw => {
+    // Exact registry aliases only. routeProviderFamily alone also accepts model prefixes.
+    if (typeof raw !== "string") throw bad("Provider IDs must be strings");
+    const id = providerModeKey(raw);
+    if (!id || !isRoleProvider(id)) throw bad(`Unknown or unsupported role provider "${raw}"`);
+    return id;
+  });
+  if (new Set(chain).size !== chain.length) throw bad("Duplicate provider in chain");
+
+  const path = getProfilesPath(profilesPath);
+  const raw = existsSync(path) ? readFileSync(path) : null;
+  let original;
+  try {
+    original = raw ? JSON.parse(raw.toString("utf8").replace(/^\uFEFF/, "")) : { profiles: DEFAULT_PACK_PROFILES };
+  } catch {
+    throw httpError(409, "Invalid profiles.json. Fix or restore it before editing chains.");
+  }
+  // Provider switches alone can create a settings file before the first profile save.
+  if (isObj(original) && !own(original, "profiles")) original.profiles = [];
+  const migration = migrateProfilesData(original);
+  const wouldReplaceRoles = migration.changed && own(original, "roles")
+    && (!isObj(original.roles) || Object.keys(original.roles).length > 0);
+  if (!migration.ok || wouldReplaceRoles) {
+    throw httpError(409, "Cannot migrate profiles.json safely. Check its schema and roles before editing chains.");
+  }
+  const doc = migration.data;
+  const current = normalizeRoles(doc.roles, { profiles: doc.profiles });
+  const before = {};
+  const after = {};
+  for (const rawKey of roles) {
+    if (typeof rawKey !== "string") throw bad("Role keys must be strings");
+    const key = roleKeyOf(rawKey);
+    if (!ROLE_KEY_RE.test(key) || RESERVED_KEYS.has(key) || !own(current, key)) throw bad(`Unknown role "${rawKey}"`);
+    if (own(after, key)) throw bad(`Duplicate role "${key}"`);
+    const stored = Object.keys(doc.roles).find(k => roleKeyOf(k) === key) ?? key;
+    if (own(doc.roles, stored) && !isObj(doc.roles[stored])) throw httpError(409, `Invalid stored role "${key}"`);
+    before[key] = current[key].providers;
+    after[key] = chain;
+    const role = { ...(doc.roles[stored] ?? current[key]), providers: chain };
+    if (isRegistryOrder(key, chain)) delete role.providersExplicit;
+    else role.providersExplicit = true;
+    doc.roles[stored] = role;
+  }
+  if (raw && migration.changed) backupProfilesFile(path, raw);
+  lock.assertOwned();
+  writeSettingsAtomic(path, doc);
+  return { before, after };
 }
 
 export function saveRoles(patch, profilesPath) {

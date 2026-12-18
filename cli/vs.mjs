@@ -15,6 +15,7 @@
 // (`vs restart`, the owner turn of `vs send`) need owner proof (no agent id + a readable ~/.vibesquad/local-token).
 
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import os from "node:os";
 import { spawn, spawnSync } from "node:child_process";
@@ -37,6 +38,7 @@ export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, lastAssistantText, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
+import { waiverAudited } from "../server/review-waiver.mjs";
 import { verifyReview } from "../server/review-risk.mjs";
 import { evaluateVerdictGate, GATE_EXIT } from "../server/verdict.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
@@ -347,7 +349,7 @@ export function parseArgs(argv) {
     "title",
     "note",
     "since",
-    "source",
+    "source", "requestId",
     "revision",
     "stall",
     "owner",
@@ -365,7 +367,7 @@ export function parseArgs(argv) {
     "closes",
     "stepTimeout",
   ]);
-  const schedulerFields = new Set(["workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "summary",
+  const schedulerFields = new Set(["targetBranch", "retries", "attempt", "workId", "idempotencyKey", "nextAction", "lastPlayableRef", "directionRef", "verificationSha", "publishState", "summary",
     "deliverSlots", "exploreSlots", "maxDeliverPerProject", "spendCapUsd", "projectSpendCapUsd",
     "deadlinePreemptWindowMs", "evidenceRefs", "reaction", "usd", "tokens", "units", "minutes"]);
   const booleans = new Set([
@@ -422,9 +424,10 @@ export function parseArgs(argv) {
     const inline = eq >= 0 ? arg.slice(eq + 1) : undefined;
     const key = rawKey.replace(/-([a-z])/g, (_, c) => c.toUpperCase());
 
+    if (flags._[0] === "review-waiver" && Object.hasOwn(flags, key)) throw new Error(`duplicate option --${rawKey}`);
     const proposal = flags._[0] === "proposal";
     const pref = flags._[0] === "pref";
-    const review = ["evidence", "version", "judgment"].includes(flags._[0]);
+    const review = ["evidence", "version", "judgment", "review-waiver"].includes(flags._[0]);
     if (pref && key === "force" && inline !== undefined) throw new Error("--force takes no value");
     const commandValue = (proposal && PROPOSAL_FIELDS.has(key))
       || (flags._[0] === "scheduler" && schedulerFields.has(key))
@@ -450,7 +453,8 @@ export function parseArgs(argv) {
     if (key === "ownerGo" && (!value.trim() || (inline === undefined && value.startsWith("--")))) {
       throw new Error("--owner-go needs a non-empty approval reference");
     }
-    if (key === "ref") flags.ref.push(value);
+    if (flags._[0] === "review-waiver" && key === "branch") (flags.branches ??= []).push(value);
+    else if (key === "ref") flags.ref.push(value);
     else if (key === "alt") flags.alt.push(value);
     else flags[key] = value;
     if (key === "team") (flags.teamList ??= []).push(value); // E6c: `vs pair --team a --team b,c`
@@ -642,15 +646,16 @@ Usage:
   vs whoami [--agent <id>] [--lane <lane>] [--json]
   vs who [lead|brainstorm|buddy|workers|all] [--team <team>] [--lane <lane>] [--json]
   vs profiles [--roles] [--aliases] [--role <role>] [--name <name>] [--notes] [--json]  (no filter: roles + tier ladder; spawn by role name, stakes picks the model; --aliases also lists the old model-named profiles)
+  vs profiles chain set <role[,role...]> <provider> [<provider> ...] [--json]   replace global order for one or more role keys (owner or Overlord). Custom order overrides capability rank. Registry order restores ranking.
   vs log <type> "<text>" [--ref <ref>...]
   vs log --since-me [--limit <N>] [--peek]
   vs log handoff|done "<text>" --plan docs/PLAN_<x>.md [--pass]  (plan lifecycle for @usage: stored as plan=<path> on the entry; --pass only on done, when the whole plan passed; text naming a PLAN path auto-fills it)
   vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; free-text without flags still works; prints the Decision Desk id)
   vs log decision "<why>" --closes <decision-id|last>   close a Decision Desk card that is no longer needed (last = your own newest open needs-you); the server honours it only from the card's asker or its lane's live lead or Buddy
   vs handoff [--out <path>] [--judgment-file <path> | --judgment -]  (writes the packet only — does NOT start a successor; run \`vs lead handoff\` to transfer the lane; Judgment max 40 lines; never hand-edit the packet)
-  vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>]  (--lane bug = your Squad's Bug Runner lane)
+  vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
     Adds untriaged cards eligible for idle kicks (JSON status "parked", no parkedAt).
-  vs inbox list [--lane <lane>|bug] [--status <status>] [--json]
+  vs inbox list [--lane <lane>|bug] [--status <status>] [--request-id <id>] [--json]
     JSON includes held. The held flag is true for status "parked" with a parkedAt stamp.
   vs inbox reply <idea-N> "<text>"   answer an alpha tester on their card (the only agent text a tester sees; leads/Buddies of the card's Squad)
   vs inbox triage --accept <cardId> [--owner-go "<ref>"] | --reject <cardId>
@@ -675,10 +680,13 @@ Usage:
     summary --object <ref> | revoke <judgmentId> | scope <judgmentId> <local|broad>
   vs scheduler status [<project>] | posture <project> push|maintain|park | resume <project> [push|maintain] [--json]
   vs scheduler hold|unhold <project> [--work-id <id>] [--reason <text>] [--json]
-  vs scheduler work list [--project <p>] [--lane <l>] | work show <id> | work checkpoint <id> [--summary <text>] [--next-action <text>] [--last-playable-ref <ref>] [--direction-ref <ref>] [--verification-sha <sha>] [--json]
+  vs scheduler work list [--project <p>] [--lane <l>] | work show <id> | work checkpoint <id> [--summary <text>] [--next-action <text>] [--last-playable-ref <ref>] [--direction-ref <ref>] [--verification-sha <sha>] [--publish-state in-flight|published|failed] [--json]
   vs scheduler slots | allocate | caps [--deliver-slots N] [--explore-slots N] [--max-deliver-per-project N]
     [--spend-cap-usd N] [--project-spend-cap-usd N] [--deadline-preempt-window-ms N] [--json]
   vs scheduler caps --project <project> --spend-cap-usd N
+  vs scheduler work dispatch <id> --cwd <unit-worktree> --target-branch <feature> [--retries 0..2] [--stakes <s> --stakes-reason <text>]
+    One-chat only. Run Implement and Review, then gate the exact branch pair without moving refs. Repeat to recheck.
+  vs scheduler work reset-dispatch <id> --attempt <last-attempt-id>  Owner abandons a stalled attempt. Redispatch from a clean base.
   vs scheduler work block|unblock <id> [--reason <text>] [--next-action <text>]
   vs scheduler work evidence-ready <id> [--summary <text>] [--evidence-refs <ref,ref>]
   vs scheduler work reaction <id> --reaction <text> [--note <text>]
@@ -705,11 +713,13 @@ Usage:
   vs proposal assume <proposalId> [--id <asmId>] [--text <text>] [--status <unverified|verified|invalidated>] [--evidence <text>] [--lane <lane>] [--team <team>] [--json]
   vs proposal dissent <proposalId> [--id <disId>] [--position <text>] [--rationale <text>] [--status <open|addressed|overruled>] [--resolution <text>] [--lane <lane>] [--team <team>] [--json]
   vs provider list [<id>] | vs provider mode <id> <active|manual-only|off>   show or set routing modes for providers, pools and models
+  vs provider reconcile <pool> <additional-usd>   record missing spend for this UTC month after all turns stop (owner only)
+  vs provider budget set <pool> <usd>   monthly UTC spend limit (0 disables spending, owner or Overlord only)
   vs provider disable <id> | vs provider enable <id>   provider or pool mode aliases for off and active (writes require owner or Overlord)
   vs cap [list | add <provider> | clear <provider>]
   vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
-  vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
+  vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
     Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision from the last 15 minutes. Issue it with vs log decision "review-override-auth caller=<agent-id> lane=<lane-id>"
   vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (--profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
   vs restart [--dry-run] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
@@ -722,7 +732,8 @@ Usage:
   vs ls [--lane <lane>] [--team <team>]   list live agents in your lane
   vs logs <agent> [--limit <N>]   agent timeline entries
   vs inspect <agent>   full agent record
-  vs verdict <reviewerAgentId> --branch <branch> [--cwd <dir>]   merge gate: exit 0 only if the reviewer's own FIRST line is "PASS H/M/L <hash>" and <hash> prefixes git rev-parse <branch>; else non-zero (1 FAIL, 2 no verdict line, 3 hash mismatch/stale review, 4 not a reviewer, 5 branch unresolved)
+  vs verdict <reviewerAgentId> --branch <branch> [--cwd <dir>] [--json]   merge gate: PASS H/M/L <tip> or <base>..<tip> on the exact branch tip
+  vs verdict <reviewerAgentId> --plan <file> [--cwd <dir>] [--json]   plan gate: PASS H/M/L plan:<SHA-256 of file bytes>. Both gates require numeric counts (0 PASS, 1 FAIL, 2 unparseable, 3 stale, 4 ineligible, 5 target unresolved)
   vs push-guard check [remote] | install [--force]   shared-master push guard (idea-452): check = would pushing HEAD to <remote>/master pass (exit 1 when it carries another lane's or an untagged merge); install = core.hooksPath=.githooks (pre-push, pre-merge-commit, pre-commit) so every git push of master runs it. Override one merge: git -c vs.pushInclude=<sha> push ... Verdict gate (idea-883): a unit merge into master/main (git merge, and push) needs a reviewer's recorded PASS on the merged tip in this repo's Squad log; docs-only/lead-checked units: the lead overrides with git -c vs.verdictOverride=<tip> on the merge AND the push (each use is logged)
   vs slot run --pool <name> [--max <N>] [--timeout <sec>] [--squad <id>] -- <cmd> [args...]   run <cmd> in a machine-wide N-slot pool (idea-267): waits FIFO for a free slot ("waiting for <pool> slot (N ahead)" every ~30s; N counts only waiters that can block you), passes the exit code through; a dead or silent holder is reclaimed. Godot suites: --pool godot (3 slots; VS_SLOT_MAX_GODOT overrides). --timeout: max wait for a slot, then exit 124. Reservations (idea-578): VS_SLOT_RESERVE_<POOL>=<squad>:<n>[,<squad>:<n>] or none; godot defaults to efi:2, so Squad efi may use all 3 slots and every other Squad together at most 1 (a caller takes a slot only if the unused part of each other Squad's reservation stays free). Your Squad is your agent's team label (VS_AGENT_ID); no agent or an unknown one = shared slots only; --squad <id> sets it. FIFO within each class; a waiter the rule blocks never holds up the waiters behind it
   vs story init [--starter generic|rpg|action|empty]   initialize Studio in this worktree
@@ -737,6 +748,11 @@ Usage:
   vs slot status [--pool <name>] [--json]   holders and waiters of a pool (default godot), with their Squads and the pool's reservations
   vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>   run a one-shot command on a configured remote Windows host (hosts from <VIBESQUAD_HOME>/remote-hosts.json or VS_REMOTE_HOSTS; none built in) over SSH (idea-1395): PowerShell EncodedCommand by default (strips CLIXML & PQ warnings), --sh raw, per-host slot lock (exit 75 busy, --wait queues, --status shows holder/idle), --timeout kills remote process tree (exit 124), --scratch uses %USERPROFILE%\vs-scratch\<agent-id>\, no env/secrets passed through
   vs stop <agent> [--background]   interrupt an agent's current turn; --background instead stops an IDLE agent's held background shells (whole process trees; it gets a notice on its next input)
+  vs review-waiver --team <id> --lane <id> --branch <name> [--promise proposal:<id> [--branch <name>...]] --reason "<why>"
+    Owner shell only. One same-family Tier A Review dispatch in the named lane. Expires after 7 days or on server restart.
+    Use the branch checkout. With --promise, repeat --branch to list every allowed branch. The Review must name the same promise.
+    Keep both the owner decision and the use metric in the Squad log. A waived verdict requires both records.
+    Pins still need override authorization. A waived review queues a Gemini spot-check for after merge.
   vs archive <agent>   archive a single agent
   vs scratch create [<unit>] [--host <h>] [--branch <b>] [--project <p>] [--json] | list [--host <h>] [--json] | root   managed scratch keyed by unit (idea-2040): <scratch root>/<project>/<unit> on forge or %USERPROFILE%\\vs-scratch\\<project>\\<unit> on a remote host; the unit defaults to the managed worktree the cwd is in; swept by vs worktree sweep (and the auto-sweep) once the unit's branch merges and its worktree is gone; place .vs-keep at the unit directory root to pin it; each lane owns cleanup when its units close, merge, or are abandoned
   vs temp-ttl --catch-up [--apply] [--days N] [--sample N | --checkpoint <file> [--timeout <sec>]] [--limit N] [--json]   one-time sweep of expired VS scratch dirs (vs-<name>-XXXXXX) in the temp dir: dry run by default (count + bytes by prefix and age); --sample N estimates bytes cheaply, --checkpoint resumes a long exact scan; --apply deletes (owner shell only)
@@ -1190,9 +1206,10 @@ async function commandInbox(flags) {
       ...resolveInboxScope(flags),
       source: flags.source ? String(flags.source) : flags.fromBrainstorm ? "brainstorm-dump" : "cli",
       splitDump: Boolean(flags.splitDump),
+      requestId: flags.requestId ? String(flags.requestId) : undefined,
       baseHome,
     });
-    process.stdout.write(`added ${res.added.length} untriaged ideas → Inbox\n`);
+    process.stdout.write(`${res.replayed ? "replayed" : "added"} ${res.added.length} untriaged ideas → Inbox (request ${res.requestId})\n`);
     for (const c of res.added) {
       process.stdout.write(`${formatInboxCardLine(c)}\n`);
     }
@@ -1200,13 +1217,15 @@ async function commandInbox(flags) {
   }
 
   if (sub === "list" || sub === "ls") {
-    const listStatus = flags.status ? String(flags.status) : "open";
+    const listRequestId = flags.requestId ? String(flags.requestId) : "";
+    const listStatus = flags.status ? String(flags.status) : listRequestId ? "all" : "open";
     if (listStatus !== "all" && listStatus !== "open" && !INBOX_STATUSES.includes(listStatus)) {
       throw new Error(`inbox list --status must be one of: open, all, ${INBOX_STATUSES.join(", ")}`);
     }
     const cards = listInboxCards({
       ...resolveInboxScope(flags),
       status: listStatus,
+      requestId: listRequestId,
       baseHome,
     });
     if (flags.json) {
@@ -1664,7 +1683,25 @@ async function commandWhoami(flags) {
   return exitCode;
 }
 
+export async function commandProfileChain(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
+  const [noun, action, keys, ...ids] = flags._;
+  if (noun !== "chain" || action !== "set" || !keys || !ids.length || flags.ref?.length || flags.alt?.length
+    || Object.keys(flags).some(k => !["_", "ref", "alt", "json"].includes(k))) {
+    throw new Error("usage: vs profiles chain set <role[,role...]> <provider> [<provider> ...] [--json]");
+  }
+  const result = await postToVsServer(ctx, "/__vibesquad/providers/chain", {
+    roles: keys.split(","), providers: ids.flatMap(id => id.split(",")),
+  });
+  if (flags.json) out(JSON.stringify(result, null, 2) + "\n");
+  else {
+    for (const [role, chain] of Object.entries(result.chains)) out(`${role}: ${chain.join(" -> ")}\n`);
+    for (const w of result.reviewCoverageWarnings) out(`Warning: ${w.writerFamily} (${w.stakes}) ${w.reason}\n`);
+  }
+  return 0;
+}
+
 function commandProfiles(flags) {
+  if (flags._.length) return commandProfileChain(flags);
   const { profiles } = loadProfiles(undefined, { autoSeed: false, listBuiltins: true }); // idea-732: same set GET /api/profiles (and spawn_worker) accepts, read from the same file, so no server needed
   const rawRole = flags.role ? String(flags.role).trim().toLowerCase() : "";
   const wantRole =
@@ -2511,6 +2548,7 @@ export async function runAgentVerb(verb, flags, ctx) {
       ...(flags.provider !== undefined && String(flags.provider).trim() ? { provider: String(flags.provider).trim() } : {}),
       ...(flags.model !== undefined && String(flags.model).trim() ? { model: String(flags.model).trim() } : {}),
       ...(flags.overrideReason !== undefined ? { overrideReason: flags.overrideReason } : {}),
+      ...(flags.promise !== undefined ? { promiseRef: flags.promise } : {}),
       ...(flags.overrideAuthRef !== undefined ? { overrideAuthRef: flags.overrideAuthRef } : {}),
       ...(flags.stakesReason !== undefined ? { stakesReason: flags.stakesReason } : {}),
       ...(flags.stakes !== undefined ? { stakes: String(flags.stakes) } : {}),
@@ -2582,6 +2620,23 @@ export function loadPromptInput(verb, flags, readStdin = () => fs.readFileSync(0
   return flags;
 }
 
+export async function commandReviewWaiver(flags, out = s => process.stdout.write(s), request = fetchWithLocalToken) {
+  assertOwnerShell("vs review-waiver");
+  const allowed = new Set(["_", "ref", "alt", "team", "teamList", "lane", "branches", "promise", "reason"]);
+  if (flags._.length || Object.keys(flags).some(k => !allowed.has(k)) || !flags.branches?.length ||
+      (!flags.promise && flags.branches.length !== 1))
+    throw new Error("Use --team --lane --reason --branch. Multiple branches require --promise proposal:<id>");
+  const res = await request("/__vibesquad/runner/review-waiver", {
+    method: "POST", port: Number(process.env.VIBESQUAD_PORT || 4180), file: localTokenPath(BASE_DIR),
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({ team: flags.team, lane: flags.lane, branches: flags.branches, promiseRef: flags.promise, reason: flags.reason }),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`review-waiver refused (${res.status}): ${body.error ?? "check the server version"}`);
+  out(JSON.stringify(body) + "\n");
+  return 0;
+}
+
 // B3 (lean boot): one-time sweep of long-done workers over the running server's runner route (the hook host lives there).
 export async function requestWorkerSweep({ apply = false, port = Number(process.env.VIBESQUAD_PORT || 4180), file = localTokenPath(BASE_DIR), fetchImpl } = {}) {
   // X1 E4a L3: the listener proves it holds this install's token before the token leaves this process.
@@ -2606,7 +2661,7 @@ export async function commandAgentVerb(verb, flags, makeContext = createContext,
     const report = await requestWorkerSweep({ apply: Boolean(flags.apply) });
     out(JSON.stringify(report, null, 2) + "\n");
     if (report?.busy) process.stderr.write("Warning: the 5-min sweep is running right now; nothing was evaluated. Retry in a moment.\n");
-    else if (report?.truncated) process.stderr.write("Warning: truncated: the agent list hit the 200 cap, so more agents exist than this report covers.\n");
+    else if (report?.truncated) process.stderr.write("Warning: the agent list was incomplete. The sweep skipped all workers.\n");
     return 0;
   }
   loadPromptInput(verb, flags, readStdin);
@@ -2633,7 +2688,7 @@ export async function commandAgentVerb(verb, flags, makeContext = createContext,
     flags.watchAction = sub;
   }
   if (verb === "spawn" && (!flags.profile || !(flags.prompt ?? flags._.length))) {
-    throw new Error('usage: vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--stakes-reason <text>] [--stakes <v>] [--kind <k>]');
+    throw new Error('usage: vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <v>] [--kind <k>]');
   }
   // A role=lead profile must never be silently spawned as a worker (that leaves the lane with no lead and `vs who lead`
   // returns NONE): refuse and point at `vs lead handoff --profile <name>` instead (idea-376).
@@ -2696,15 +2751,23 @@ function gitRevParse(branch, cwd) {
   return r.status === 0 ? String(r.stdout ?? "").trim() : "";
 }
 
-/**
- * idea-170 merge gate: `vs verdict <reviewerAgentId> --branch <branch>`. Reads the reviewer's record + last assistant message
- * over the same read-only backend path as `vs inspect` / `vs logs` (it writes nothing), takes the FIRST line, and exits 0 only
- * for `PASS H/M/L <hash>` with <hash> a prefix of the branch tip. Prints the verdict line, then the reason.
- */
+/** Plan files may be untracked. Bind the review to the file bytes, independent of HEAD. */
+function planDigest(file) {
+  try {
+    if (fs.statSync(file).isFile()) return createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  } catch { /* missing or unreadable target */ }
+  return "";
+}
+
+/** Only the reviewer's final assistant message is evidence. JSON includes the gate
+ * decision separately because a typed PASS can still be stale or ineligible. */
 export async function commandVerdict(flags, makeContext = createContext, { out = (s) => process.stdout.write(s), err = (s) => process.stderr.write(s), revParse = gitRevParse } = {}) {
   const id = String(flags._[0] ?? "").trim();
   const branch = flags.branch === undefined || flags.branch === true ? "" : String(flags.branch).trim();
-  if (!id || flags._.length > 1 || !branch) throw new Error("usage: vs verdict <reviewerAgentId> --branch <branch> [--cwd <dir>]");
+  const plan = typeof flags.plan === "string" ? flags.plan.trim() : "";
+  if (!id || flags._.length > 1 || (flags.plan !== undefined ? !plan || flags.branch !== undefined : !branch)) {
+    throw new Error("usage: vs verdict <reviewerAgentId> (--branch <branch> | --plan <file>) [--cwd <dir>] [--json]");
+  }
   if (branch.startsWith("-")) throw new Error(`--branch must name a branch or commit, got "${branch}"`);
   const identity = resolveIdentity(flags);
   const ctx = makeContext({ identity: { agentId: identity.agentId, token: identity.token, team: identity.team.id, lane: identity.lane, role: identity.role } });
@@ -2724,24 +2787,38 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     return { agent: rec?.agent ?? rec, lastMessage: lastAssistantText(tl, Infinity), readId: cur };
   });
   const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
-  const tip = revParse(branch, cwd);
-  const res = evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch });
-  out(`${res.line || "(no final message)"}\n`);
-  if (res.ok) {
+  const tip = plan ? "" : revParse(branch, cwd);
+  const planSha = plan ? planDigest(path.resolve(cwd, plan)) : undefined;
+  const res = evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch, planSha });
+  const finish = (code, reason) => {
+    const ok = code === GATE_EXIT.pass;
+    if (flags.json) {
+      out(JSON.stringify({ ok, code, reason, reviewer: readId, target: planSha ?? tip, review: res.review }) + "\n");
+    } else {
+      if (ok || code === GATE_EXIT.fail) out(`${res.line}\n`);
+      if (ok) out(`vs verdict: ${reason}\n`);
+      else err(`vs verdict: REFUSED: ${reason}\n`);
+    }
+    return code;
+  };
+  if (res.ok && !plan) {
+    const { sha, base } = res.review;
+    const { resolveInRepo } = await import("../server/push-guard.mjs");
+    if (resolveInRepo({ cwd })(sha, base) !== tip) return finish(GATE_EXIT.staleHash, "stale review: ambiguous SHA or invalid base..tip range");
     try {
       await verifyReview(cwd, tip, agent, () =>
         ctx.withBackend({ id }, async b => {
           const roster = await (b.listAgents ?? b.fetchAgents).call(b, { filter: { includeArchived: true, includeBackground: true } });
           return (Array.isArray(roster) ? roster : (roster?.entries ?? [])).map(e => e?.agent ?? e);
+        }), (waiverId, review, family) => waiverAudited(readLog(identity), {
+          id: waiverId, reviewerId: readId, review, family, branch, labels: agent.labels, team: identity.team.id, lane: identity.lane,
         }));
     } catch (error) {
-      err(`vs verdict: REFUSED: ${error.message}\n`);
-      return GATE_EXIT.notReviewer;
+      return finish(GATE_EXIT.notReviewer, error.message);
     }
+    if (revParse(branch, cwd) !== tip) return finish(GATE_EXIT.staleHash, "stale review: branch moved during verification");
   }
-  if (res.ok) out(`vs verdict: ${res.reason}\n`);
-  else err(`vs verdict: REFUSED: ${res.reason}\n`);
-  return res.code;
+  return finish(res.code, res.reason);
 }
 
 // Every repo file cli/vs.mjs can reach through relative imports (static or dynamic), so the runtime copy stays complete.
@@ -3862,6 +3939,22 @@ function modeLabel(configured, effective) {
 
 export async function commandProvider(flags, ctx = createContext(), out = (s) => process.stdout.write(s)) {
   const [action = "list", rawId, rawMode] = flags._;
+  if (action === "budget" || action === "reconcile") {
+    const reconcile = action === "reconcile";
+    const [pool, amount] = flags._.slice(reconcile ? 1 : 2);
+    if ((!reconcile && flags._[1] !== "set") || flags._.length !== (reconcile ? 3 : 4) || flags.ref?.length || flags.alt?.length
+      || Object.keys(flags).some(k => !["_", "ref", "alt", "json"].includes(k))
+      || !/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(amount) || !Number.isFinite(Number(amount)))
+      throw new Error(reconcile ? "usage: vs provider reconcile <pool> <additional-usd>" : "usage: vs provider budget set <pool> <usd>");
+    if (reconcile) {
+      const result = await postToVsServer(ctx, "/__vibesquad/providers/reconcile", { pool, usd: Number(amount) });
+      out((flags.json ? JSON.stringify(result) : pool + " " + result.month + " UTC spend USD " + result.spentUsd) + "\n");
+      return 0;
+    }
+    const result = await postToVsServer(ctx, "/__vibesquad/providers/budget", { pool, usdMonth: Number(amount) });
+    out((flags.json ? JSON.stringify(result) : pool + " monthly budget USD " + result.budgets[pool].usdMonth) + "\n");
+    return 0;
+  }
   const id = String(rawId ?? "").trim().toLowerCase();
   const mode = action === "disable" ? "off" : action === "enable" ? "active" : rawMode;
   const list = action === "list";
@@ -4275,6 +4368,31 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
     result = await getFromVsServer(ctx, base + "/" + action + (query.size ? "?" + query : ""));
   } else if (action === "work" && /^wrk_[a-z0-9]+_[a-f0-9]{6}$/.test(value)) {
     const path = base + "/work/" + value;
+    if (target === "dispatch" || target === "reset-dispatch") {
+      const reset = target === "reset-dispatch";
+      if (reset ? !flags.attempt : !flags.cwd || !flags.targetBranch || (flags.retries != null && !/^[012]$/.test(flags.retries))) usage();
+      if (flags.model || flags.provider) throw new Error("scheduler dispatch does not accept routing overrides");
+      if (!await hasOwnerProof(ctx)) throw new Error("scheduler dispatch requires owner proof");
+      const { dispatchUnit, getWork, resetDispatch } = await import("../server/studio-scheduler.mjs");
+      const rootDir = ctx.rootDir ?? ctx.env.VIBESQUAD_ROOT ?? LANE_SPEC_ROOT;
+      const opts = { rootDir, homeDir: ctx.env.VIBESQUAD_HOME };
+      const d = reset && getWork(value, opts).dispatch;
+      if (reset && d?.attempts.at(-1)?.id !== flags.attempt) throw new Error("DISPATCH_STALE");
+      const cwd = reset ? d.cwd : fs.realpathSync(flags.cwd);
+      const input = { cwd, targetBranch: flags.targetBranch, action: flags.action, kind: flags.kind,
+        retryCap: Number(flags.retries ?? 1), stakes: flags.stakes, stakesReason: flags.stakesReason };
+      result = await slotPool.withDispatchSlot(cwd, () => ctx.withBackend({ requireRunner: true }, async backend => {
+        if (reset) return resetDispatch(value, flags.attempt, { ...opts, backend });
+        if (!await backend.hookHost()) throw new Error("scheduler dispatch requires runner spawn guards");
+        return dispatchUnit(value, input, {
+          ...opts, backend,
+          spawnWorker: args => callTool({ ...ctx, rootDir, identity: { team: args.labels.team, lane: args.labels.lane } },
+            "spawn_worker", args),
+        });
+      }), ctx.env);
+      if (flags.json) out(JSON.stringify(result) + "\n");
+      return 0;
+    }
     if (target === "show") result = await getFromVsServer(ctx, path);
     else if (["block", "unblock", "evidence-ready", "reaction", "spend"].includes(target)) {
       const fields = {
@@ -4285,7 +4403,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
       result = await postToVsServer(ctx, path + "/" + target, { ...fields[target], idempotencyKey });
     }
     else if (target === "checkpoint") result = await postToVsServer(ctx, path + "/checkpoint",
-      { idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha });
+      { idempotencyKey, summary, nextAction, lastPlayableRef, directionRef, verificationSha, publishState: flags.publishState });
     else usage();
   } else if (["posture", "hold", "unhold", "resume"].includes(action) && (target || workId)) {
     if ((action === "posture" && !value) || (["hold", "unhold"].includes(action) && value)) usage();
@@ -4299,7 +4417,13 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
       ...(result.slots ? [`Deliver ${work.filter(w => w.kind === "deliver").length}/${result.config.deliverSlots}  Explore ${work.filter(w => w.kind === "explore").length}/${result.config.exploreSlots}  USD ${result.spend.usd}/${result.config.spendCapUsd ?? "unlimited"}`,
         `Per project  Deliver ${result.config.maxDeliverPerProject}  USD ${result.config.projectSpendCapUsd ?? "unlimited"}`] : []),
       ...projects.map(p => [p.project, p.posture, p.held && "held", p.asleep && "asleep"].filter(Boolean).join(" ")),
-      ...work.map(w => [w.workId, w.project + "/" + w.lane, w.kind, w.state, w.nextAction].filter(Boolean).join(" ")),
+      ...work.flatMap(w => [
+        [w.workId, w.project + "/" + w.lane, w.kind, w.state, w.nextAction,
+          w.promiseRef, w.authRevision != null && "rev " + w.authRevision, w.targetSha,
+          w.staleAuthRevision != null && "stale", w.supersession && "superseded",
+          w.publish && `publish ${w.publish.state} @ ${w.publish.sha}`].filter(Boolean).join(" "),
+        ...(w.corrections ?? []).map(c => `  correction rev ${c.revision} ${JSON.stringify(c.text)}`),
+      ]),
     ];
     out((lines.join("\n") || "No scheduler work") + "\n");
   }
@@ -4336,6 +4460,7 @@ export const KNOWN_VERBS = [
   "logs",
   "inspect",
   "verdict",
+  "review-waiver",
   "stop",
   "archive",
   "mcp",
@@ -4694,6 +4819,7 @@ export function main(argv) {
     if (command === "worktree") return commandWorktree(flags);
     if (command === "lesson" || command === "lessons") return commandLesson(flags);
     if (command === "wait") return commandWait(flags);
+    if (command === "review-waiver") return commandReviewWaiver(flags);
     if (command === "verdict") return commandVerdict(flags);
     if (command === "storybook") return commandStorybook(flags);
     if (command === "push-guard") return commandPushGuard(flags);

@@ -73,6 +73,8 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await page.locator('html[data-vibe="boring"]').getAttribute("data-theme"), theme);
       await page.waitForURL("**/?view=return");
       const studio = page.getByRole("article", { name: "Studio" });
+      await studio.locator("summary").click();
+      await page.getByRole("article", { name: "Garden" }).locator("summary").click();
       const preview = studio.getByRole("link", { name: "Level preview" });
       await preview.waitFor();
       assert.equal(await preview.getAttribute("href"), "https://example.org/level");
@@ -106,6 +108,7 @@ for (const theme of ["dark", "light"]) {
       assert.equal(await page.getByTestId("boring-decision-pill-garden").getAttribute("aria-pressed"), "false");
 
       await page.goBack();
+      await studio.locator("summary").click();
       await studio.getByRole("link", { name: "Level preview" }).waitFor();
       assert.deepEqual(requests.filter(request => request.project).sort((a, b) => a.project.localeCompare(b.project)), [
         { project: "garden", since: generatedAt }, { project: "studio", since: generatedAt },

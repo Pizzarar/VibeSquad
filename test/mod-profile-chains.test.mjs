@@ -1,0 +1,289 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import { execFile } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { after, test } from "node:test";
+import { promisify } from "node:util";
+import { AGENT_ID_HEADER, AGENT_TOKEN_HEADER, getLocalToken } from "../server/auth.mjs";
+import { isRegistryOrder } from "../server/headroom-spill.mjs";
+import { resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { loadRoles } from "../server/profiles-v2.mjs";
+import { saveRoles } from "../server/roles-api.mjs";
+import { liveRoles, roleSpawnConfig, roleSpawnProfile } from "../server/spawn-route.mjs";
+import { STAKES_VALUES } from "../server/stakes-ladder.mjs";
+import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
+
+const home = process.env.VIBESQUAD_HOME;
+const profilesPath = join(home, "profiles.json");
+const read = () => readFileSync(profilesPath, "utf8");
+const seed = doc => writeFileSync(profilesPath, JSON.stringify(doc));
+const order = ["claude", "antigravity-cli", "codex"];
+const both = { roles: ["lead", "brainstorm"], providers: order };
+process.env.VIBESQUAD_TEAMS_FILE = join(home, "teams.json");
+writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({
+  teams: [{ id: "sq", name: "Squad", paths: [], lanes: [{ id: "sq", hub: true }, { id: "feature" }] }],
+}));
+const agents = {
+  worker: { role: "worker", lane: "sq" },
+  buddy: { role: "brainstorm", lane: "sq" },
+  lead: { role: "lead", lane: "feature" },
+  hub: { role: "lead", lane: "sq" },
+};
+const api = createVibesquadMiddleware(home, {
+  verifyAgent: async ({ id, token }) => token === "test-token" && agents[id] ? { id, team: "sq", ...agents[id] } : null,
+});
+const server = createServer((req, res) => api(req, res, () => res.writeHead(404).end()));
+await new Promise(resolve => server.listen(0, "127.0.0.1", resolve));
+after(() => new Promise(resolve => server.close(resolve)));
+const port = server.address().port;
+function post(body, who = "owner", route = "chain") {
+  const auth = who === "owner" ? { "x-vibesquad-token": getLocalToken() }
+    : { [AGENT_ID_HEADER]: who, [AGENT_TOKEN_HEADER]: "test-token" };
+  return fetch(`http://127.0.0.1:${port}/__vibesquad/providers/${route}`, {
+    method: "POST", headers: { ...auth, "content-type": "application/json" }, body: JSON.stringify(body),
+  });
+}
+function cli(...args) {
+  return promisify(execFile)(process.execPath, ["cli/vs.mjs", "profiles", ...args], {
+    env: { ...process.env, VIBESQUAD_PORT: String(port), VS_AGENT_ID: "hub", VS_AGENT_TOKEN: "test-token" },
+  });
+}
+
+test("CLI migrates v1 once, saves both roles as Overlord and previews custom chains without numeric rank", async () => {
+  const profiles = [{ name: "Mine", provider: "claude", notes: "retain me" }];
+  seed({ profiles, extra: 42 });
+  const original = read();
+  const pre = loadRoles(profilesPath).roles["pre-check"];
+  await assert.rejects(cli("chain", "set", "lead"), /usage/);
+  await assert.rejects(cli("chain", "set", "lead", "codex", "--dry-run"), /usage/);
+  assert.equal(read(), original);
+  const { stdout } = await cli("chain", "set", "Lead,Brainstorm", "Claude", "gemini", "openai", "--json");
+  assert.deepEqual(JSON.parse(stdout).chains, { lead: order, brainstorm: order });
+  assert.equal(readFileSync(profilesPath + ".bak-p5", "utf8"), original);
+  const doc = JSON.parse(read());
+  assert.equal(doc.schemaVersion, 2);
+  assert.deepEqual(doc.profiles, profiles);
+  assert.equal(doc.extra, 42);
+  assert.deepEqual(loadRoles(profilesPath).roles["pre-check"], pre);
+  const preview = JSON.parse((await cli("--roles", "--json")).stdout);
+  for (const key of both.roles) {
+    const role = preview.roles.find(r => r.key === key);
+    assert.deepEqual(role.providers, order);
+    assert.equal(role.capabilities.claude.rank, null);
+  }
+  assert.match(readFileSync(join(home, "logs", "sq--sq.jsonl"), "utf8"), /providers\.chain/);
+});
+
+test("forbidden and invalid requests leave even a v1 file byte-identical", async () => {
+  seed({ profiles: [] });
+  const original = read();
+  for (const who of ["worker", "buddy", "lead", "unknown"]) {
+    assert.equal((await post({ ...both, role: "lead", lane: "sq" }, who)).status, 403);
+  }
+  for (const roles of [[], "lead", ["lead", "typo"], ["constructor"], ["lead", "LEAD"], [null]]) {
+    assert.equal((await post({ roles, providers: order })).status, 400);
+  }
+  for (const providers of [[], "claude", [""], [null], [["claude"]], ["codex", "openai"], ["claude-typo"], ["missing"]]) {
+    assert.equal((await post({ roles: ["lead"], providers })).status, 400);
+  }
+  assert.equal(read(), original);
+  for (const bad of ["{", '{"schemaVersion":99,"profiles":[]}', '{"profiles":{} }']) {
+    writeFileSync(profilesPath, bad);
+    assert.ok((await post(both)).status >= 400);
+    assert.equal(read(), bad);
+  }
+});
+
+test("chain writes round-trip through Settings and reject unsupported pools atomically", async () => {
+  seed({ profiles: [] });
+  assert.equal((await post(both)).status, 200);
+  const { roles } = JSON.parse(read());
+  const patch = Object.fromEntries(both.roles.map(key => [key, { providers: roles[key].providers }]));
+  saveRoles(patch, profilesPath);
+  const saved = loadRoles(profilesPath).roles;
+  for (const key of both.roles) assert.deepEqual(saved[key].providers, order);
+
+  const original = read();
+  for (const pool of ["agy-claude", "opencode-qwen", "opencode-llama"]) {
+    const response = await post({ roles: both.roles, providers: ["codex", pool] });
+    assert.equal(response.status, 400, pool);
+    assert.equal(read(), original);
+  }
+});
+
+test("restoring registry order clears the explicit flag and resumes capability ranking", async () => {
+  seed({ profiles: [] });
+  assert.equal((await post(both)).status, 200);
+  assert.equal(JSON.parse(read()).roles.lead.providersExplicit, true);
+  assert.equal(roleSpawnConfig("lead", { profilesPath }).spawnCfg.provider, "claude");
+
+  const providers = ["antigravity-cli", "codex", "claude"];
+  assert.equal((await post({ roles: ["lead"], providers })).status, 200);
+  const { roles } = JSON.parse(read());
+  assert.equal(Object.hasOwn(roles.lead, "providersExplicit"), false);
+  assert.equal(roles.brainstorm.providersExplicit, true);
+  assert.equal(isRegistryOrder("lead", loadRoles(profilesPath).roles.lead.providers), true);
+  assert.equal(roleSpawnConfig("lead", { profilesPath }).spawnCfg.provider, "antigravity-cli");
+  const preview = JSON.parse((await cli("--roles", "--json")).stdout);
+  assert.equal(preview.roles.find(r => r.key === "lead").capabilities["antigravity-cli"].rank, 1);
+});
+
+test("Claude-only Review warns about missing independent reviewers at all four stakes", async () => {
+  seed({ profiles: [] });
+  const response = await post({ roles: ["review"], providers: ["claude"] });
+  assert.equal(response.status, 200);
+  const { reviewCoverageWarnings } = await response.json();
+  assert.equal(reviewCoverageWarnings.length, 4);
+  assert.deepEqual(reviewCoverageWarnings, STAKES_VALUES.map(stakes => ({
+    writerFamily: "claude", stakes, reason: "no-independent-reviewer",
+  })));
+});
+
+test("concurrent mode and chain writes retain raw customizations and omitted roles", async () => {
+  const doc = { schemaVersion: 2, profiles: [], extra: "retain", providerIcons: { custom: "icon" },
+    providers: { modes: { claude: "manual-only" }, custom: 1 },
+    roles: {
+      Lead: { providers: ["codex"], prompt: "mine", modes: { claude: { modeId: "custom" } }, future: 42 },
+      review: { providers: ["codex"], extra: true },
+      scout: { name: "Scout", tier: "cheap", providers: ["codex"] },
+    } };
+  seed(doc);
+  const results = await Promise.all([
+    post({ roles: ["lead"], providers: order }),
+    post({ roles: ["scout"], providers: ["opencode-go", "openai"] }, "hub"),
+    post({ target: "provider", id: "codex", mode: "off" }, "owner", "modes"),
+  ]);
+  for (const response of results) assert.equal(response.status, 200, await response.text());
+  doc.providers.modes.codex = "off";
+  doc.providers.disabled = ["codex"];
+  Object.assign(doc.roles.Lead, { providers: order, providersExplicit: true });
+  Object.assign(doc.roles.scout, { providers: ["opencode-go", "codex"], providersExplicit: true });
+  assert.deepEqual(JSON.parse(read()), doc);
+  assert.equal(roleSpawnConfig("lead", { profilesPath }).spawnCfg.provider, "antigravity-cli");
+  assert.equal(roleSpawnConfig("lead", { profilesPath, override: { provider: "claude" } }).spawnCfg.provider, "claude");
+  assert.throws(() => roleSpawnConfig("lead", { profilesPath, override: { provider: "codex" } }), /off|disabled/i);
+});
+
+test("an explicit historical order survives reload and Settings saves while old defaults still upgrade", async () => {
+  const historical = ["claude", "antigravity-cli"];
+  seed({ schemaVersion: 2, profiles: [], roles: { lead: { providers: historical } } });
+  assert.notDeepEqual(loadRoles(profilesPath).roles.lead.providers, historical);
+  const { stdout } = await cli("chain", "set", "lead", ...historical);
+  assert.match(stdout, /^lead: claude -> antigravity-cli/m);
+  assert.deepEqual(loadRoles(profilesPath).roles.lead.providers, historical);
+  saveRoles({ lead: { prompt: "keep order" } }, profilesPath);
+  assert.deepEqual(loadRoles(profilesPath).roles.lead.providers, historical);
+});
+
+test("spawn and successor role routes honor Claude first, caps, and explicit overrides", async () => {
+  seed({ profiles: [] });
+  assert.equal(roleSpawnConfig("lead", { profilesPath }).spawnCfg.provider, "antigravity-cli");
+  assert.equal((await post(both)).status, 200);
+  const roles = liveRoles([], profilesPath);
+  for (const [caps, expected] of [
+    [[], "claude"], [["antigravity-cli"], "claude"], [["claude"], "antigravity-cli"],
+    [["claude", "antigravity-cli"], "codex"],
+  ]) {
+    const usageList = caps.map(id => ({ id, status: "exhausted", usedPct: 100 }));
+    for (const key of both.roles) {
+      assert.equal(roleSpawnProfile(key, { profilesPath, roles, caps }).profile.provider, expected);
+      assert.equal(roleSpawnConfig(key, { profilesPath, usageList }).spawnCfg.provider, expected);
+    }
+    const successor = resolveLeadProfile({ labels: { profile: "lead", lane: "feature" } }, profilesPath, { cappedProviders: caps });
+    assert.equal(successor.spawnCfg.provider, expected);
+  }
+  assert.equal(roleSpawnConfig("lead", { profilesPath, override: { provider: "codex" } }).spawnCfg.provider, "codex");
+});
+
+test("manual picks beat a saved order until 99%, automatic picks still spill at 95%", async () => {
+  seed({ profiles: [] });
+  assert.equal((await post(both)).status, 200);
+  const provider = "codex", model = "gpt-6.3-astra";
+  const pinned = (usedPct, override) => roleSpawnConfig("lead", {
+    profilesPath, usageList: [{ id: provider, usedPct }], override,
+  }).spawnCfg;
+  for (const pct of [95, 96, 98.9]) {
+    assert.equal(pinned(pct).provider, "claude");
+    assert.equal(pinned(pct, { provider }).provider, provider);
+    for (const override of [{ model }, { provider, model }]) {
+      const hit = pinned(pct, override);
+      assert.deepEqual([hit.provider, hit.model], [provider, model]);
+    }
+  }
+  for (const pct of [99, 100]) assert.equal(pinned(pct, { provider, model }).provider, "claude");
+  const usageList = [{ id: "claude", usedPct: 96 }];
+  assert.equal(roleSpawnConfig("lead", { profilesPath, usageList }).spawnCfg.provider, "antigravity-cli");
+  // A capped pick returns to the normal walk, including the first pool's 95% cap.
+  const retry = roleSpawnConfig("lead", {
+    profilesPath, usageList: [...usageList, { id: provider, usedPct: 99 }], override: { provider, model },
+  });
+  assert.equal(retry.spawnCfg.provider, "antigravity-cli");
+  const mode = value => post({ target: "provider", id: provider, mode: value }, "owner", "modes");
+  assert.equal((await mode("manual-only")).status, 200);
+  assert.equal(pinned(96, { provider, model }).model, model);
+  assert.equal((await mode("off")).status, 200);
+  assert.throws(() => pinned(96, { provider, model }), /off|disabled/i);
+  seed({ profiles: [], providers: { disabled: [provider], modes: {} } });
+  assert.throws(() => pinned(96, { provider }), /off|disabled/i);
+});
+
+test("a custom Review chain still enforces Tier A and writer lineage", async () => {
+  seed({ profiles: [] });
+  assert.equal((await post({ roles: ["review"], providers: order })).status, 200);
+  const opts = { profilesPath, roles: liveRoles([], profilesPath), stakes: "tierA-invariant" };
+  const hit = roleSpawnProfile("review", { ...opts, writerFamilies: ["claude"] });
+  assert.equal(hit.route.tier, "top");
+  assert.equal(hit.route.provider, "antigravity-cli");
+  const blocked = roleSpawnProfile("review", { ...opts, writerFamilies: ["unknown-writer"] });
+  assert.equal(blocked.profile, null);
+  assert.equal(blocked.reviewWaits.kind, "unknown");
+});
+
+test("monthly budget requires owner or Overlord and shares the audited settings lock", async () => {
+  const pool = "opencode-xai";
+  const body = { pool, usdMonth: 12.5 };
+  const doc = { profiles: [], providers: { custom: true }, keep: 42 };
+  seed(doc);
+  for (const who of ["worker", "lead", "buddy"]) assert.equal((await post(body, who, "budget")).status, 403);
+  for (const invalid of [{ pool: "opencode-go" }, { usdMonth: -1 }, { usdMonth: "42" }, { usdMonth: 10001 }, { usdMonth: 1e308 }, { usdMonth: Infinity }])
+    assert.equal((await post({ ...body, ...invalid }, "owner", "budget")).status, 400);
+  assert.deepEqual(JSON.parse(read()), doc);
+  const { stdout } = await promisify(execFile)(process.execPath, ["cli/vs.mjs", "provider", "budget", "set", pool, "12.5", "--json"], {
+    env: { ...process.env, VIBESQUAD_PORT: String(port), VS_AGENT_ID: "hub", VS_AGENT_TOKEN: "test-token" },
+  });
+  const budgets = { [pool]: { usdMonth: 12.5 } };
+  assert.deepEqual(JSON.parse(stdout).budgets, budgets);
+  assert.deepEqual(JSON.parse(read()), { ...doc, providers: { custom: true, budgets } });
+  assert.match(readFileSync(join(home, "logs", "sq--sq.jsonl"), "utf8"), /providers\.budget/);
+  assert.equal((await post({ pool, usdMonth: 10000 }, "owner", "budget")).status, 200);
+  assert.equal((await post({ pool, usdMonth: 0 }, "owner", "budget")).status, 200);
+  assert.equal(JSON.parse(read()).providers.budgets[pool].usdMonth, 0);
+});
+
+test("only owner CLI can reconcile unknown charges, once and without editing limits", async () => {
+  const pool = "opencode-xai";
+  const body = { pool, usd: 0.25 };
+  seed({ profiles: [], keep: true });
+  const before = read();
+  const dir = join(home, "runner", "agents");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "rn-meter.jsonl"), [
+    { type: "created", provider: "opencode", model: "xai/grok-4.7" },
+    { type: "meter_interrupted", costUsd: 0.5 },
+  ].map(e => JSON.stringify({ ...e, ts: Date.now() }) + "\n").join(""));
+  for (const actor of ["worker", "lead", "hub"])
+    assert.equal((await post(body, actor, "reconcile")).status, 403);
+  for (const invalid of [{ pool: "opencode-go" }, { usd: null }, { usd: -1 }, { usd: "1" }, { usd: undefined }])
+    assert.equal((await post({ ...body, ...invalid }, "owner", "reconcile")).status, 400);
+  const run = (...args) => promisify(execFile)(process.execPath, ["cli/vs.mjs", "provider", "reconcile", pool, ...args], {
+    env: { ...process.env, VIBESQUAD_PORT: String(port) },
+  });
+  await assert.rejects(run(), /usage: vs provider reconcile/);
+  const { stdout } = await run(".25", "--json");
+  assert.equal(JSON.parse(stdout).spentUsd, 0.75);
+  assert.equal((await post(body, "owner", "reconcile")).status, 409);
+  assert.match(readFileSync(join(home, "logs", "sq--sq.jsonl"), "utf8"), /providers\.reconcile/);
+  assert.equal(read(), before);
+});

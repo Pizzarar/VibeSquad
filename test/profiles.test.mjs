@@ -1,3 +1,4 @@
+import { PREAMBLE } from "../server/conference-room.mjs";
 import { findProfileOrFallback } from "../server/profiles.mjs";
 import { COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias } from "../server/coordinator-profiles.mjs";
 import assert from "node:assert/strict";
@@ -7,7 +8,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS } from "../server/provider-registry.mjs";
 import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
-import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
+import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
 import {
   DEFAULT_PACK_PROFILES,
   addInboxCards,
@@ -565,7 +566,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
     ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS,
     DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL,
     renderReviewRule, reviewerDutyText, CHEAP_REASONING_TEXT,
-    MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT,
+    MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE,
   };
   const evaluated = new Function(...Object.keys(bindings), jsSlice + "\nreturn { DEFAULT_PROFILES, LEGACY_PROFILE_ALIASES };")(...Object.values(bindings));
 
@@ -885,28 +886,34 @@ test("R19 managed-scratch rule: same text in all sources, after R18 (idea-2040, 
   }
 });
 
-test("R20 and R21 follow R19 in every shared rules prefix (idea-2586)", () => {
+test("R20 through R22 follow R19 in every shared rules prefix", () => {
   const rules = [
     "- R20 (Owner files): For files the owner needs to drag/drop, open or upload (packs, exports, reports), copy to mediapp `C:\\DropOff` (`scp <file> mediapp:C:/DropOff/<name>`) and give the DropOff path every time.",
     "- R21 (Visual, low-chat): Keep owner-facing status, needs-you and plans visual and shorthand-first. Use short, scannable lines and direct controls or annotations. Skip raw file dumps and chat-heavy walls.",
+    "- R22 (Try it big, keep it reversible): owner decides by trying; build full-size reversible Explores instead of small pilots; stage carefully only for holds, releases, master merges, deletes, money and review independence.",
   ];
-  const [ownerFiles, lowChat] = rules;
-  const checkOrder = (lines, r20, r21, source) => {
+  const checkOrder = (lines, expected, source) => {
     const scratch = lines.findIndex((line) => line.includes("- R19 (Scratch):"));
     assert.ok(scratch >= 0, `${source}: missing R19`);
-    assert.deepEqual(lines.slice(scratch + 1, scratch + 3), [r20, r21], source);
+    assert.deepEqual(lines.slice(scratch + 1, scratch + 1 + expected.length), expected, source);
   };
 
-  checkOrder(SHARED_NOTE_PREFIX.split("\n"), ownerFiles, lowChat, "server prefix");
+  checkOrder(SHARED_NOTE_PREFIX.split("\n"), rules, "server prefix");
   for (const profile of PACK) {
-    checkOrder(profile.notes.split("\n"), ownerFiles, lowChat, profile.name);
+    checkOrder(profile.notes.split("\n"), rules, profile.name);
   }
 
   const root = resolve(import.meta.dirname, "..");
   for (const rel of ["src/profiles.ts", "server/hooks/agent-duties.ts"]) {
     const lines = readFileSync(join(root, rel), "utf8").split("\n");
-    checkOrder(lines, ...rules.map((rule) => `  ${JSON.stringify(rule)},`), rel);
+    checkOrder(lines, rules.map((rule) => `  ${JSON.stringify(rule)},`), rel);
   }
+
+  const exportedPack = JSON.parse(readFileSync(join(root, "docs/profiles/vibesquad-profiles-pack.json"), "utf8"));
+  for (const profile of exportedPack.profiles) {
+    checkOrder(profile.notes.split("\n"), rules, `exported ${profile.name}`);
+  }
+  assert.ok(PREAMBLE.split("\n").includes(rules.at(-1)), "Conference seat preamble");
 
   const docs = readFileSync(join(root, "docs/profiles/DEFAULT_PACK.md"), "utf8");
   const sharedDocs = docs.split("## Shared Note Prefix & Guardrails\n")[1].split("\n## ")[0];
@@ -932,6 +939,15 @@ test("coordinator profiles use a new provider's registry defaults", async () => 
   ]);
   assert.deepEqual(coordinatorProfiles(registry).map(({ name, modeId, thinkingOptionId }) => [name, modeId, thinkingOptionId]),
     [["Lead - Acme", "edit", "high"], ["Brainstorm - Acme", "edit", "high"]]);
+});
+
+test("read-only worker providers never generate Lead or Brainstorm profiles", async () => {
+  const { coordinatorProviders, coordinatorProfiles } = await import("../server/coordinator-profiles.mjs");
+  const worker = status => ({ readOnlyWorker: true, modes: [["ask"]], models: [{ id: "worker", status }] });
+  const registry = { trialWorker: worker("trial"), activeWorker: worker("active") };
+  assert.deepEqual(coordinatorProviders(registry).map(p => p.id), ["trialWorker", "activeWorker"]);
+  assert.deepEqual(coordinatorProfiles(registry), []);
+  assert.ok(!COORDINATOR_PROFILES.some(p => p.provider === "grok"));
 });
 
 test("coordinator choices exclude watch/off, allow trial explicitly and reconcile stale selections", async () => {

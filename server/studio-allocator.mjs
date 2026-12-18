@@ -1,6 +1,7 @@
-import { studioSpendCapReached as overBudget, SPEND_DIMENSIONS as dimensions } from "./credit-guard.mjs";
+import { studioSpendCapReached as overBudget, studioMaxTier, studioTierExceeded, SPEND_DIMENSIONS as dimensions } from "./credit-guard.mjs";
+import { TIERS } from "./provider-registry.mjs";
 import { randomUUID } from "node:crypto";
-import { directionOf } from "./teams-file.mjs";
+import { directionOf, laneControllerOf } from "./teams-file.mjs";
 import { findBugLane, findLaneInRegistry, isHubLane } from "./identity.mjs";
 import { isWriterRole, lookupRole } from "./role-route.mjs";
 import { assertAuthorizedPromise } from "./proposals.mjs";
@@ -26,7 +27,7 @@ const validDeadline = x => typeof x === "string" && /^\d{4}-\d\d-\d\dT\d\d:\d\d(
 export function validateWorkLimits({ spendingLimit, deadlineAt }) {
   if (deadlineAt != null && !validDeadline(deadlineAt)) fail("invalid deadlineAt");
   if (spendingLimit != null && (!record(spendingLimit) || Object.entries(spendingLimit)
-    .some(([k, v]) => !Object.values(dimensions).includes(k) || !amount(v)))) fail("invalid spendingLimit");
+    .some(([k, v]) => k === "maxTier" ? !TIERS.includes(v) : !Object.values(dimensions).includes(k) || !amount(v)))) fail("invalid spendingLimit");
 }
 
 function validateConfig(config) {
@@ -83,10 +84,12 @@ function authorization(w, opts, cfg) {
 
 // Direction lives only in the team registry. A caller-supplied kind is never
 // proof of an authorized experiment, nor can spawn labels mark maintenance.
-function projectPolicy(cfg, project) {
+function projectPolicy(cfg, project, pending) {
   const team = cfg.teams?.find(t => same(t.id, project));
   const { autonomy, hold, priority } = directionOf(team);
-  return { team, autonomy, paused: autonomy != null && (hold != null || priority === "park" || team.posture === "park") };
+  // Slots reconcile before this transaction mirrors the new posture to teams.json.
+  const posture = pending?.fresh && pending.mirror ? pending.posture : team?.posture;
+  return { team, autonomy, paused: hold != null || priority === "park" || posture === "park" };
 }
 
 function autonomyRefusal({ team, autonomy }, w, auth) {
@@ -109,17 +112,21 @@ function fits(active, w, config) {
     peers.filter(a => same(a.project, w.project)).length < config.maxDeliverPerProject);
 }
 
+function refuseSpendCap() {
+  throw Object.assign(new Error("studio spend cap"), { code: "SPEND_CAP", status: 409 });
+}
+
 export function checkActiveCapacity(state, w, opts, cfg) {
   const config = limits(state);
   const active = Object.values(state.work).filter(a => a.state === "active");
   if (!fits(active, w, config)) fail("studio capacity exhausted", 409);
-  if (overBudget(state, config, w.project, w)) fail("studio spend cap", 409);
+  if (overBudget(state, config, w.project, w)) refuseSpendCap();
   const policy = projectPolicy(cfg, w.project);
   if (policy.paused) fail("project cannot wake", 409);
   if (policy.autonomy || opts.manageSlots || state.slots || opts.authorizePromiseFn) {
     const auth = authorization(w, opts, cfg);
     const code = auth.code ?? autonomyRefusal(policy, w, auth);
-    if (overBudget(state, config, w.project, w, auth.promise)) fail("studio spend cap", 409);
+    if (overBudget(state, config, w.project, w, auth.promise)) refuseSpendCap();
     if (code) throw Object.assign(new Error(code), { code, status: 409 });
   }
 }
@@ -153,7 +160,7 @@ function stop(state, w, ts, reason, opts, summary = "", evidenceRefs = []) {
 }
 
 function eligible(state, w, cfg, config, opts, { incumbent = false, readOnly = false } = {}) {
-  const policy = projectPolicy(cfg, w.project);
+  const policy = projectPolicy(cfg, w.project, state.pending[w.project.toLowerCase()]);
   const p = projectInfo(w.project, state, cfg);
   if (policy.paused || p.asleep || p.held || p.posture === "park") return { code: "PROJECT_PAUSED" };
   const auth = authorization(w, opts, cfg);
@@ -167,6 +174,20 @@ function eligible(state, w, cfg, config, opts, { incumbent = false, readOnly = f
   if (w.dependencies.some(id => state.work[id]?.state !== "done")) return { code: "DEPENDENCY_PENDING" };
   return { ...auth, push: p.posture === "push",
     deadline: Math.min(...[auth.promise?.deadlineAt, w.deadlineAt].filter(Boolean).map(Date.parse)) };
+}
+
+// Read-only: a queue in another pool, or work that still couldn't run in
+// this slot (including the per-project Deliver cap), isn't pressure here.
+export function hasStudioSlotPressure(state, incumbent, opts = {}) {
+  const config = limits(state);
+  const work = Object.values(state.work);
+  const peers = work.filter(w => w.state === "active" && w.kind === incumbent.kind);
+  if (peers.length < config[incumbent.kind + "Slots"]) return false;
+  const remaining = peers.filter(w => w.workId !== incumbent.workId);
+  const cfg = teams(opts);
+  return work.some(w => w.state === "queued" && w.kind === incumbent.kind &&
+    !state.pending?.[w.project.toLowerCase()] && fits(remaining, w, config) &&
+    !eligible(state, w, cfg, config, opts).code);
 }
 
 // Retain all valid incumbents except the single work item checkpointing
@@ -367,17 +388,35 @@ function isWorkDispatch({ profile, targetRole, role }) {
 
 const validPromiseRef = ref => typeof ref === "string" && /^proposal:[\w.-]+$/.test(ref);
 
+// Work authorization never confers owner, Release Desk or mainline authority.
+// Leave these operations to their existing authenticated entry points. A generic
+// merge without a known feature target cannot establish that it is safe.
+export function requiresSeparateAuthority({ action, kind, targetBranch }) {
+  return [action, kind].some(value => {
+    const op = String(value ?? "").trim().toLowerCase().replace(/[-_ ]+/g, "");
+    if (op === "merge") {
+      const branch = String(targetBranch ?? "").replace(/^refs\/heads\//, "");
+      return !/^[\w-][\w.-]*(\/[\w-][\w.-]*)*$/.test(branch) || /^refs\/|(?:^|\/)(?:HEAD|master|main)$/i.test(branch);
+    }
+    return ["hold", "unhold", "release", "publish", "mastermerge", "mergemaster", "mainmerge", "mergemain", "delete"].includes(op);
+  });
+}
+
 export function checkStudioSpawnGate(opts = {}) {
   const { lane, role } = opts;
   try {
+    if (requiresSeparateAuthority(opts)) return refuse("AUTHORITY_REQUIRED");
     const readOnly = role !== "kick" && !isWorkDispatch(opts);
     const requiresPromise = studioHubCaller(opts) && !readOnly;
     if (requiresPromise && !validPromiseRef(opts.promiseRef))
       return refuse("INERT_THINKING_SPACE");
-    if (!requiresPromise && ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
+    // Handoffs and restart wakes carry the lane work ID for continuity.
+    if (readOnly && !opts.action && !opts.promiseRef &&
+        ["brainstorm", "buddy", "lead", "utility", "digest"].includes(role)) return allow;
     const cfg = teams(opts);
-    const policy = projectPolicy(cfg, opts.team || opts.callerTeam);
-    const team = policy.autonomy ? opts.team || opts.callerTeam : opts.team;
+    const team = opts.team || opts.callerTeam;
+    const policy = projectPolicy(cfg, team);
+    if (policy.paused) return refuse("PROJECT_PAUSED");
     // Legacy lanes kick by lane alone. With direction set, bind a TASKS or
     // inbox item to its own work rather than a sibling's eligible slot.
     const kickItem = role === "kick" && policy.autonomy ? opts.kickItem : null;
@@ -395,11 +434,17 @@ export function checkStudioSpawnGate(opts = {}) {
       if (!record(target) || (target.spend !== undefined && (!record(target.spend) ||
           !Object.values(target.spend).every(amount)))) return refuse("STUDIO_STATE_INVALID");
     }
+    for (const project of Object.values(state.projects)) validateWorkLimits({ spendingLimit: project.spendingLimit });
     const config = limits(state);
+    const grant = (w, promise) => {
+      const maxTier = studioMaxTier(state, config, team, w, promise);
+      if (studioTierExceeded(maxTier, opts)) return refuse("TIER_CAP");
+      return { ...allow, ...(w && { workId: w.workId }), ...(maxTier && { maxTier }) };
+    };
     if (overBudget(state, config, team)) return refuse("SPEND_CAP");
     if (team && /^[\w-]+$/.test(team)) {
       const p = projectInfo(team, state, cfg);
-      if (policy.paused || p.held || p.asleep || p.posture === "park") return refuse("PROJECT_PAUSED");
+      if (p.held || p.asleep || p.posture === "park") return refuse("PROJECT_PAUSED");
     }
     if (policy.autonomy === "leave") return refuse("AUTONOMY_LEAVE");
     const governed = policy.autonomy != null && !readOnly;
@@ -412,6 +457,20 @@ export function checkStudioSpawnGate(opts = {}) {
     const matches = w => same(w.project, team) && same(w.lane, lane) &&
       (!workId || w.workId === workId) && (!promiseRef || w.promiseRef === promiseRef) &&
       (!requestedKind || w.kind === requestedKind);
+    // Recheck the outstanding reservation in the final runner
+    // hook too, after route selection, against the live controller and grant.
+    if (opts.dispatchAttempt) {
+      const w = findWork(state, workId);
+      const d = w.dispatch;
+      const step = d?.attempts.at(-1);
+      if (!matches(w) || !w.promiseRef || !w.authRevision || d?.revision !== w.authRevision ||
+          step?.id !== opts.dispatchAttempt || step.agentId || step.outcome || w.nextAction !== d.nextAction ||
+          w.targetSha !== d.targetSha ||
+          !["Implement", "Review"].includes(step.profile) ||
+          lookupRole(opts.profile)?.key !== lookupRole(step.profile)?.key ||
+          laneControllerOf(team, lane, cfg) !== "one-chat") return refuse("DISPATCH_STALE");
+      if (requiresSeparateAuthority({ action: "merge", targetBranch: d.targetBranch })) return refuse("AUTHORITY_REQUIRED");
+    }
     const candidates = active.filter(matches);
     if (candidates.length > 1 && role !== "kick") return refuse("WORK_ID_REQUIRED");
     if (!candidates.length) {
@@ -421,6 +480,8 @@ export function checkStudioSpawnGate(opts = {}) {
       // of unregistered work. TASKS and inbox items can identify work,
       // but cannot grant maintenance status unavailable to the spawn.
       const proposal = !blocked && promiseRef && (requiresPromise || governed);
+      if (blocked && overBudget(state, config, team, blocked)) return refuse("SPEND_CAP");
+      let authorizedPromise;
       let capacityKind = requestedKind ?? "deliver";
       if (governed || proposal) {
         if (proposal && !validPromiseRef(promiseRef)) return refuse("PROMISE_NOT_AUTHORIZED");
@@ -430,23 +491,27 @@ export function checkStudioSpawnGate(opts = {}) {
         if (overBudget(state, config, team, blocked, auth.promise)) return refuse("SPEND_CAP");
         const code = autonomyRefusal(policy, work, auth);
         if (code) return refuse(code);
+        authorizedPromise = auth.promise;
         capacityKind = auth.kind ?? work.kind ?? capacityKind;
       } else if (blocked?.promiseRef && (state.slots || workId || promiseRef)) {
-        const { code } = authorization(blocked, opts, cfg);
-        if (code) return refuse(code);
+        const auth = authorization(blocked, opts, cfg);
+        if (auth.code) return refuse(auth.code);
+        if (overBudget(state, config, team, blocked, auth.promise)) return refuse("SPEND_CAP");
+        authorizedPromise = auth.promise;
       }
       if (state.slots || workId || (promiseRef && !proposal) ||
           (blocked && !(role === "kick" && blocked.state === "queued")) ||
           !fits(active, { project: team, kind: capacityKind }, config)) return refuse("NO_STUDIO_SLOT");
-      return allow;
+      return grant(undefined, authorizedPromise);
     }
     let code;
     for (const w of candidates) {
       if (w.state !== "active" || !fits(active.filter(a => a !== w), w, config)) return refuse("NO_STUDIO_SLOT");
       const job = state.pending[w.project.toLowerCase()];
       if (job?.release && (job.effects ?? [job]).some(e => !e.workId || e.workId === w.workId)) return refuse("RELEASE_PENDING");
-      ({ code } = eligible(state, w, cfg, config, opts, { readOnly }));
-      if (!code) return { ...allow, workId: w.workId };
+      const decision = eligible(state, w, cfg, config, opts, { readOnly });
+      if (!decision.code) return grant(w, decision.promise);
+      code = decision.code;
     }
     return refuse(code);
   } catch {

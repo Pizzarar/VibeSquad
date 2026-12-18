@@ -3,7 +3,7 @@ import { SourceChatChip } from "./ContextChip";
 import { useEffect, useState, type FormEvent } from "react";
 import { refreshLaneStages } from "./LaneStageBadges";
 import type { DocDiff, LaneProposals, LaneProposalStage, LessonEntry, ProposalRecord } from "./proposalsViewTypes";
-import { buildEligible, filterProposalsForView, getAuthBadgeInfo, parsePresentationDefaults, summarizeDocDiff,
+import { buildEligible, DEFAULT_PROPOSAL_VIEW_MODE, filterProposalsForView, getAuthBadgeInfo, parsePresentationDefaults, summarizeDocDiff,
   type ProposalViewMode, type ViewProposal } from "./proposalsViewLogic";
 
 type Target = { lane: string; team?: string };
@@ -146,8 +146,9 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
 }) {
   const [data, setData] = useState<ProposalResponse>();
   const [mode, setMode] = useState<ProposalViewMode | undefined>(initialMode);
-  const [defaultMode, setDefaultMode] = useState<ProposalViewMode>("all");
+  const [defaultMode, setDefaultMode] = useState<ProposalViewMode>(DEFAULT_PROPOSAL_VIEW_MODE);
   const [edit, setEdit] = useState<Edit>();
+  const [expandedCompact, setExpandedCompact] = useState<ReadonlySet<string>>(new Set());
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [generation, setGeneration] = useState(0);
@@ -162,7 +163,7 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
       .then(({ lessons }) => {
         if (!controller.signal.aborted) setDefaultMode(parsePresentationDefaults(lessons));
       })
-      .catch(() => {}); // The All view is available when lessons cannot be loaded.
+      .catch(() => {}); // Keep the current default when lessons cannot be loaded.
     return () => controller.abort();
   }, [lane, team]);
 
@@ -212,13 +213,27 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
     if (revoke) {
       await mutate("proposals/revoke-authorization", { proposalId: proposal.id });
     } else if (proposal.promise && proposal.authorizationState !== "authorized") {
-      await mutate("proposals/authorize", { proposalId: proposal.id, revision: proposal.revision });
+      if (proposal.targetSha) {
+        await mutate("proposals/authorize", { proposalId: proposal.id, revision: proposal.revision, targetSha: proposal.targetSha });
+      } else {
+        await mutate("proposals/authorize", { proposalId: proposal.id, revision: proposal.revision });
+      }
     }
   };
 
   const showAll = () => setMode("all");
   const currentMode = mode ?? defaultMode;
-  const visible = filterProposalsForView(data?.proposals ?? [], currentMode);
+  const compactDetails = currentMode === "compact" ? new Map(filterProposalsForView(
+    (data?.proposals ?? []).filter(({ id }) => expandedCompact.has(id)), "all",
+  ).map((proposal) => [proposal.id, proposal] as const)) : undefined;
+  const visible = filterProposalsForView(data?.proposals ?? [], currentMode)
+    .map((proposal) => compactDetails?.get(proposal.id) ?? proposal);
+  const toggleCompact = (id: string) => setExpandedCompact((current) => {
+    const next = new Set(current);
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    return next;
+  });
   const editButton = (label: string, kind: RecordKind, proposalId?: string, record?: { id: string } & object) =>
     <button type="button" className="btn ghost" disabled={busy || !!edit} onClick={() => startEdit(kind, proposalId, record)}>{label}</button>;
 
@@ -267,18 +282,21 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
       {owner && <SinceLastRead lane={lane} team={team} doc="proposals" generation={generation} />}
       {error && <p role="alert">{error}</p>}
       {!data && !error && <p role="status">Loading proposals…</p>}
-      {data && currentMode === "all" && editButton("Add proposal", "proposal")}
+      {data && (currentMode === "all" || currentMode === "compact") && editButton("Add proposal", "proposal")}
       {!visible.some(({ id }) => id === edit?.proposalId) && editor}
       {data && !visible.length && (currentMode === "authorized" ? (
         <p>No complete promises are authorized for build.{" "}
           <button type="button" className="btn ghost" onClick={showAll}>Show all proposals</button>
         </p>
       ) : (
-        <p className="muted">{currentMode === "all" ? "No proposals yet." : "No proposals match this view."}</p>
+        <p className="muted">{currentMode === "all" || currentMode === "compact" ? "No proposals yet." : "No proposals match this view."}</p>
       ))}
       {visible.map(({ id, title, status, revision, auth, comparisons, assumptions, dissents, details, counts }) => (
         <article key={id} style={{ borderTop: "1px solid var(--border)", paddingBlock: 8, overflowWrap: "anywhere" }}>
           <h3>{title}</h3>
+          {currentMode === "compact" && <button type="button" className="btn ghost" aria-expanded={!!details} onClick={() => toggleCompact(id)}>
+            {details ? "Hide details" : "Show details"}
+          </button>}
           <p>{status} · rev {revision} · Authorization <strong className={auth.tone}>{auth.label}</strong></p>
           {details && !details.promise && buildEligible(details) && (owner || auth.state === "authorized") && (
             <p className="muted">{owner ? "Ask this lane’s Brainstorm to fill in the promise terms." :
@@ -289,6 +307,8 @@ export function ProposalsDocView({ lane, team, owner, initialMode, onDirtyChange
           {details && (
             <>
               <p style={{ whiteSpace: "pre-wrap" }}>{details.summary}</p>
+              {details.targetSha && <p>Target <code>{details.targetSha}</code></p>}
+              {details.corrections?.map(c => <p key={c.revision}>Correction (rev {c.revision}) · {c.text}</p>)}
               {!!details.sourceRefs?.length && <details>
                 <summary>Captured notes · {details.sourceRefs.length}</summary>
                 {details.sourceRefs.map(({ sourceRef, text }, index) => (

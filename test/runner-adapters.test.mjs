@@ -1,5 +1,6 @@
 import { GEMINI_CHEAP_MODEL } from "../server/model-ids.mjs";
 import "./helpers/clean-env.mjs";
+import { writeGrokLogin } from './helpers/grok-login.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter, once } from 'node:events';
@@ -12,6 +13,7 @@ import { createClaudeAdapter } from '../runner/adapters/claude.mjs';
 import { RunnerBackend, providerFaultOf, toAgent, reduceTurn, newFoldState, feedFoldLine } from '../server/backend/runner-backend.mjs';
 import { ACP_PROVIDERS, codexAcpLaunch, createAcpAdapter, modelUnavailableMessage, pickModel, redactStderr, rpcErrorText, parseAcpUsage } from '../runner/adapters/acp.mjs';
 import { priceFor, estimateCostUsd, validateModelPrices, pickTier, MODEL_PRICES } from '../runner/adapters/pricing.mjs';
+import { checkPoolBudget } from '../server/provider-budget.mjs';
 import { resolveExecutable } from '../runner/spawn.mjs';
 
 const tmpDirs = [];
@@ -41,14 +43,19 @@ function fakeSpawn(onStdin) {
 // The fake spawn skips PATH resolution, so these tests need no CLI installed.
 const fakeAdapter = (spawnImpl, provider) => {
   const a = createAcpAdapter({ spawnImpl, provider, mcp: false, resolved: { file: '/bin/fake', args: [] } });
+  if (provider === 'grok') {
+    const home = tmp();
+    writeGrokLogin(home);
+    return { start: o => a.start({ ...o, env: { ...o.env, HOME: home, USERPROFILE: home } }) };
+  }
   return { start: (o) => a.start(o) };
 };
 
 test('every profile provider has a registered adapter (aliases included)', () => {
   const a = defaultAdapters();
-  for (const p of ['claude', 'opencode', 'antigravity-cli', 'codex', 'agy']) assert.ok(a[p]?.start, p);
+  for (const p of ['claude', 'opencode', 'antigravity-cli', 'codex', 'agy', 'grok']) assert.ok(a[p]?.start, p);
   assert.equal(a.agy, a['antigravity-cli']);
-  assert.deepEqual(Object.keys(ACP_PROVIDERS).sort(), ['antigravity-cli', 'codex', 'opencode']);
+  assert.deepEqual(Object.keys(ACP_PROVIDERS).sort(), ['antigravity-cli', 'codex', 'grok', 'opencode']);
 });
 
 test('pickModel: exact id, variant suffix (prefers medium), provider/model, unknown', () => {
@@ -61,10 +68,14 @@ test('pickModel: exact id, variant suffix (prefers medium), provider/model, unkn
 });
 
 for (const [provider, def] of Object.entries(ACP_PROVIDERS)) {
-  test(`${provider} adapter (${def.command} ${def.args.join(' ')}): model select, auto-approve, cancel`, async () => {
+  const readOnly = provider === 'grok';
+  const target = readOnly ? 'grok-4.7' : 'm-high';
+  test(`${provider} adapter (${def.command} ${def.args.join(' ')}): model select, permission policy, cancel`, async () => {
     const spawnImpl = fakeSpawn((m, child) => {
       if (m.method === 'initialize') child.push({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: 1 } });
-      if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S', models: { currentModelId: 'm-medium', availableModels: [{ modelId: 'm-medium' }, { modelId: 'm-high' }] } } });
+      if (m.method === 'session/new') child.push({ jsonrpc: '2.0', id: m.id, result: { sessionId: 'S',
+        modes: readOnly ? { currentModeId: 'ask', availableModes: [{ id: 'ask' }] } : undefined,
+        models: { currentModelId: 'm-medium', availableModels: [{ modelId: 'm-medium' }, { modelId: target }] } } });
       if (m.method === 'session/set_model') child.push({ jsonrpc: '2.0', id: m.id, result: {} });
       if (m.method === 'session/prompt') {
         child.push({ jsonrpc: '2.0', id: 99, method: 'session/request_permission', params: { options: [{ optionId: 'rej', kind: 'reject_once' }, { optionId: 'yes', kind: 'allow_once' }] } });
@@ -73,13 +84,16 @@ for (const [provider, def] of Object.entries(ACP_PROVIDERS)) {
       }
     });
     const runner = new Runner({ dir: tmp(), adapters: { [provider]: fakeAdapter(spawnImpl, provider) } });
-    const id = runner.create({ provider, model: 'm-high', cwd: '.', prompt: 'hi' });
+    const id = runner.create({ provider, model: target, cwd: '.', prompt: 'hi',
+      meta: readOnly ? { role: 'worker', profile: 'Review' } : {} });
     await tick(); await tick(); await tick();
     const child = spawnImpl.last;
     assert.deepEqual(child.written.map((m) => m.method ?? 'response'), ['initialize', 'session/new', 'session/set_model', 'session/prompt', 'response']);
-    assert.equal(child.written[2].params.modelId, 'm-high');
-    assert.deepEqual(child.written[4].result, { outcome: { outcome: 'selected', optionId: 'yes' } });
-    assert.equal(runner.timeline(id).find((e) => e.type === 'session').model, 'm-high');
+    assert.equal(child.written[2].params.modelId, target);
+    assert.deepEqual(child.written[4].result, readOnly
+      ? { outcome: { outcome: 'cancelled' } }
+      : { outcome: { outcome: 'selected', optionId: 'yes' } });
+    assert.equal(runner.timeline(id).find((e) => e.type === 'session').model, target);
     runner.cancel(id);
     await tick();
     assert.equal(child.written.at(-1).method, 'session/cancel');
@@ -545,6 +559,88 @@ function usageHarness(provider, model, promptReplies) {
   return { runner, id, spawnImpl };
 }
 const upd = (child, u) => child.push({ jsonrpc: '2.0', method: 'session/update', params: { update: u } });
+
+function meteredRunner(t, onPrompt) {
+  const home = tmp();
+  const dir = path.join(home, 'runner', 'agents');
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(path.join(home, 'profiles.json'), JSON.stringify({ providers: { budgets: { 'opencode-xai': { usdMonth: 1 } } } }));
+  const model = 'xai/grok-4.7[high]';
+  const spawnImpl = fakeSpawn((m, child) => {
+    const reply = result => child.push({ jsonrpc: '2.0', id: m.id, result });
+    if (m.method === 'initialize') reply({ protocolVersion: 1 });
+    if (m.method === 'session/new') reply({ sessionId: 'S', models: { currentModelId: model, availableModels: [{ modelId: model }] } });
+    if (m.method === 'session/prompt') onPrompt(reply, child, m);
+  });
+  const runner = new Runner({ dir, adapters: { opencode: fakeAdapter(spawnImpl, 'opencode') }, parkGraceMs: 60000 });
+  t.after(() => runner.shutdown());
+  return runner;
+}
+
+for (const action of ['reject', 'crash', 'cancel', 'kill', 'archive', 'restart', 'cancelled response']) {
+  test('metered ACP fails closed on ' + action, { timeout: 15000 }, async t => {
+    const dispatched = Promise.withResolvers();
+    const runner = meteredRunner(t, (reply, child, m) => {
+      upd(child, { sessionUpdate: 'usage_update', cost: { amount: 0.42, currency: 'USD' } });
+      dispatched.resolve({ reply, child, m });
+    });
+    const id = runner.create({ provider: 'opencode', model: 'xai/grok-4.7', cwd: '.', prompt: 'first' });
+    const { reply, child, m } = await dispatched.promise;
+    switch (action) {
+      case 'reject': child.push({ jsonrpc: '2.0', id: m.id, error: { code: -32603, message: 'upstream 500' } }); break;
+      case 'crash': child.emit('exit', 1); break;
+      case 'restart': runner.shutdown({ keepResumable: true }); break;
+      case 'cancelled response': reply({ stopReason: 'cancelled' }); break;
+      default: runner[action](id); break;
+    }
+    await assert.rejects(checkPoolBudget('opencode-xai', runner.budgetHome), { reason: 'xai-spend-unknown' });
+    const log = runner.timeline(id);
+    assert.equal(log.filter(e => e.type === 'meter_start').length, 1);
+    assert.equal(log.filter(e => e.type === 'turn_done').length, 0);
+    assert.deepEqual(log.filter(e => e.type === 'meter_interrupted').map(e => e.costUsd), [0.42]);
+  });
+}
+
+test('metered OpenCode xAI emits an estimated USD charge from token usage', { timeout: 15000 }, async t => {
+  const runner = meteredRunner(t, reply => reply({
+    stopReason: 'end_turn', usage: { inputTokens: 100000, outputTokens: 100000 },
+  }));
+  const done = Promise.withResolvers();
+  runner.subscribe((_, event) => {
+    if (event.type === 'turn_done') done.resolve(event);
+    if (event.type === 'error') done.reject(new Error(event.message));
+  });
+  runner.create({ provider: 'opencode', model: 'xai/grok-4.7', cwd: '.', prompt: 'first' });
+  const turn = await done.promise;
+  assert.equal(turn.costEstimated, true);
+  assert.equal(turn.costUsd, 0.8);
+});
+
+for (const missing of [false, true]) {
+  test('metered ACP checks queued prompts after each turn: ' + (missing ? 'missing cost' : '80% warning and 100% stop'), { timeout: 15000 }, async t => {
+    let prompts = 0;
+    const runner = meteredRunner(t, reply => {
+      prompts++;
+      const usage = prompts === 1 ? { inputTokens: 100000, outputTokens: 100000 }
+        : missing ? undefined : { inputTokens: 100000, outputTokens: 0 };
+      reply({ stopReason: 'end_turn', usage });
+    });
+    const events = new EventEmitter();
+    runner.subscribe((_, event) => { if (event.type === 'error') events.emit('refusal', event); });
+    const refused = once(events, 'refusal');
+    const id = runner.create({ provider: 'opencode', model: 'xai/grok-4.7', cwd: '.', prompt: 'first' });
+    runner.send(id, 'second');
+    runner.send(id, 'third');
+    const [error] = await refused;
+    assert.equal(error.reason, missing ? 'xai-spend-unknown' : 'xai-budget-exhausted');
+    assert.equal(prompts, 2);
+    const log = runner.timeline(id);
+    assert.equal(log.filter(e => e.type === 'meter_start').length, 2);
+    assert.equal(log.filter(e => e.type === 'meter_interrupted').length, 0);
+    assert.ok(log.some(e => e.type === 'stderr' && e.line.includes('budget-warning=80%')));
+    assert.deepEqual(log.filter(e => e.type === 'turn_done').map(e => e.costUsd), [0.8, missing ? undefined : 1]);
+  });
+}
 
 test('opencode: PromptResponse.usage -> usage + cumulative turn_done.costUsd (price table, estimated flag)', async () => {
   const { runner, id } = usageHarness('opencode', 'deepseek/deepseek-v4-pro', [
@@ -1433,3 +1529,35 @@ test('ACP model unavailable on a clean CLI exit remains a spawn failure without 
   assert.match(info.error, /model unavailable/);
   assert.equal(providerFaultOf({ type: 'exit', error: info.error, upstream: true }), null);
 });
+
+for (const source of ['reported', 'estimated']) {
+  test('metered ACP cancels mid-turn once at remaining allowance using ' + source + ' cost', { timeout: 10000 }, async t => {
+    let prompts = 0;
+    const ready = Promise.withResolvers();
+    const runner = meteredRunner(t, (reply, child) => {
+      if (++prompts === 1) {
+        upd(child, { sessionUpdate: 'usage_update', cost: { amount: 0.75 } });
+        reply({ stopReason: 'end_turn' });
+      } else ready.resolve({ child, reply });
+    });
+    const id = runner.create({ provider: 'opencode', model: 'xai/grok-4.7', cwd: '.', prompt: 'first' });
+    runner.send(id, 'second');
+    runner.send(id, 'queued');
+    const { child, reply } = await ready.promise;
+    const cancels = () => child.written.filter(m => m.method === 'session/cancel').length;
+    const update = amount => upd(child, { sessionUpdate: 'usage_update',
+      ...(source === 'reported' ? { cost: { amount, currency: 'USD' } } : { used: 70000 }) });
+    update(0.9);
+    assert.equal(cancels(), 0);
+    update(1.01);
+    update(1.02);
+    assert.equal(cancels(), 1);
+    reply({ stopReason: 'cancelled' });
+    await assert.rejects(checkPoolBudget('opencode-xai', runner.budgetHome), { reason: 'xai-spend-unknown' });
+    assert.equal(prompts, 2);
+    const events = runner.timeline(id);
+    assert.equal(events.filter(e => e.type === 'meter_interrupted').length, 1);
+    assert.equal(events.filter(e => e.type === 'turn_done').length, 1);
+    assert.ok(events.some(e => e.type === 'error' && e.reason === 'xai-budget-exhausted'));
+  });
+}

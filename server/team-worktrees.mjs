@@ -8,6 +8,7 @@ import { appendFileSync, closeSync, openSync, chmodSync, existsSync, lstatSync, 
 import { homedir, tmpdir } from "node:os";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
+import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { buildCacheEnv, resolveManagedCacheRoot } from "./build-caches.mjs";
@@ -1100,10 +1101,6 @@ export function holdAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_H
   return out;
 }
 
-/** A reflog message for a commit authored here (not a checkout, reset, branch move or fast-forward). */
-const OWN_COMMIT_MSG = /^(?:commit(?: \([^)]*\))?|cherry-pick(?: \([^)]*\))?|revert(?: \([^)]*\))?|am|rebase(?: -[im])? \((?:pick|squash|fixup|reword|edit|continue)\))(?::|$)/;
-const ownCommitEntry = (msg) => OWN_COMMIT_MSG.test(msg) || (/^(?:merge [^:]*|pull[^:]*):/.test(msg) && !/Fast-forward/i.test(msg));
-
 /**
  * idea-1043: did anyone ever commit in this worktree? Read from its HEAD reflog (`<gitdir>/logs/HEAD`): a commit, amend,
  * cherry-pick, revert, am, rebase pick or a real (non fast-forward) merge counts; checkouts, resets and fast-forwards do
@@ -1119,11 +1116,7 @@ export function worktreeHasOwnCommit(wtPath) {
   } catch {
     return null;
   }
-  for (const line of text.split(/\r?\n/)) {
-    const tab = line.indexOf("\t");
-    if (tab >= 0 && ownCommitEntry(line.slice(tab + 1).trim())) return true;
-  }
-  return false;
+  return reflogHasOwnCommit(text);
 }
 
 /**
@@ -1142,11 +1135,7 @@ export function branchHasOwnCommit(repoRoot, branch, { git = defaultGit } = {}) 
   } catch {
     return null;
   }
-  for (const line of text.split(/\r?\n/)) {
-    const tab = line.indexOf("\t");
-    if (tab >= 0 && ownCommitEntry(line.slice(tab + 1).trim())) return true;
-  }
-  return false;
+  return reflogHasOwnCommit(text);
 }
 
 /** True when some cwd in `cwds` is `wtPath` or inside it. Conservative: a cwd that cannot be resolved yet
@@ -1824,13 +1813,16 @@ export function sweepAllRepos(opts = {}) {
   }
 }
 
-/** idea-2040: { remove, bytes, kept: { reason: n } } of a scratch sweep's results (would-remove / removed / trashed count). */
+/** Summarize merged scratch removal, report-only TTL eligibility, and kept reasons. */
 export function scratchSummary(scratch) {
-  const s = { remove: 0, bytes: 0, kept: {}, remotePending: (scratch?.remote ?? []).length };
+  const s = { remove: 0, bytes: 0, ttlEligible: 0, ttlBytes: 0, kept: {}, remotePending: (scratch?.remote ?? []).length };
   for (const x of scratch?.results ?? []) {
     if (x.action === "would-remove" || x.action === "removed" || x.action === "trashed") {
       s.remove++;
       s.bytes += x.bytes ?? 0;
+    } else if (x.action === "ttl-eligible") {
+      s.ttlEligible++;
+      s.ttlBytes += x.bytes ?? 0;
     } else if (x.action === "kept") s.kept[x.reason] = (s.kept[x.reason] ?? 0) + 1;
   }
   return s;

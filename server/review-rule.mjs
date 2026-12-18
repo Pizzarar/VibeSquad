@@ -127,6 +127,9 @@ export function reviewRuleFor(writers, { chain = REVIEW_CHAIN, ladder = DEFAULT_
   const reviewers = [];
   for (const entry of Array.isArray(chain) ? chain : []) {
     const pool = routeOf(entry);
+    // A trial-only entry is visible in the chain but cannot be an independent
+    // alternative for a writer or change a no-other-family wait to ineligible.
+    if (list.length && REVIEW_CHAIN.includes(pool) && !DEFAULT_TIER_LADDER[pool] && !ladder[pool]) continue;
     const families = reviewFamiliesOfRoute(pool, ladder, undefined, role);
     const available = families.filter(f => !list.includes(f));
     if (!available.length && (families.length || own.has(pool))) continue;
@@ -159,6 +162,9 @@ export function renderReviewRule() {
     "A provider/model pin into the writer's family is refused while another eligible family is up, and a writer the server cannot resolve to a known family never gets a same-family review.",
   ].join(" ");
 }
+
+export const VERDICT_LINE_NOTE =
+  "Start with exactly one plain verdict line. Use PASS or FAIL, numeric high/medium/low finding counts, then the exact target you reviewed. Code format `PASS 0/1/2 <tip>` or `FAIL 1/0/0 <base>..<tip>` with full commit SHAs. For plan reviews (including untracked files), use `PASS 0/0/0 plan:<sha256>` or FAIL with the 64 lowercase hex digits from sha256sum on the reviewed file. Put findings on separate lines below. No markdown, suffix, or path in the verdict.";
 
 /** What a reviewer of this family reviews. */
 export function reviewerDutyText(family) {

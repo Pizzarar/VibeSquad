@@ -33,6 +33,15 @@ export function ownerGone(a) {
   return null;
 }
 
+const IN_FLIGHT = new Set(["running", "queued", "initializing", "starting", "working"]);
+
+// A stale worker can still own a real shell that blocks restart. Keep this
+// narrower handoff rule separate from ownerGone and the drain accounting.
+export function isInFlightHandoffWorker(a) {
+  if (!a?.id || ownerGone(a) || a.lost || a.held || a.parked || a.labels?.["vs.scheduler-release"]) return false;
+  return IN_FLIGHT.has(String(a.status ?? "").toLowerCase());
+}
+
 /**
  * Group held agent ids by their lane's live lead, the `vs who lead` way: the holder's Squad/lane from its labels
  * (resolveAgentIdentity), the lane's lead candidates through whoCandidate, the winner through resolveLeadWinner.
@@ -519,14 +528,19 @@ export function planUnattendedLeadReconstruction(work, {
   const age = Number(now) - (typeof last === "number" ? last : Date.parse(last));
   const minimum = Number.isFinite(warmSessionMinIdleMs) && warmSessionMinIdleMs >= 0
     ? warmSessionMinIdleMs : WARM_SESSION_MIN_IDLE_MS;
-  // Under pressure, release long-idle leads first. Unknown idle time never qualifies.
-  const releaseForPressure = slotPressure === true && Number.isFinite(age) && age >= minimum;
-  const warm = liveSession?.live === true && !releaseForPressure &&
+  const canResume = liveSession?.live === true &&
     matchesSha(work.verificationSha, verifiedTip) &&
     (!liveSession.workId || liveSession.workId === work.workId) &&
     matchesSha(liveSession.verificationSha, verifiedTip) && matchesSha(liveSession.verificationSha, work.verificationSha);
+  // E17B compares only sessions that could have stayed warm. Unknown age
+  // cannot qualify for release, and a forced rebuild is outside both arms.
+  const knownIdle = Number.isFinite(age) && age >= 0;
+  const releaseForPressure = canResume && slotPressure === true && knownIdle && age >= minimum;
+  const warm = canResume && !releaseForPressure;
+  const labels = { "vs.warm": warm ? "keep" : releaseForPressure ? "60" : "fallback" };
+  if (canResume && knownIdle) labels["vs.idle-min"] = String(Math.floor(age / 60_000));
   return {
-    mode: warm ? "warm" : "checkpoint", labels: { "vs.warm": warm ? "keep" : "60" },
+    mode: warm ? "warm" : "checkpoint", labels,
     workId: work.workId, checkpoint: work.checkpoints?.at(-1) ?? null,
   };
 }
