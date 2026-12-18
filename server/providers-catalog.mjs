@@ -5428,6 +5428,13 @@ function markdownHeadingText(text) {
   return text.replace(/\s+/g, " ").replace(/[\\`*_[\]<>&~:#|.@]/g, "\\$&");
 }
 
+// Server observers refresh against the full home, never a date/squad slice.
+const usageRefreshListeners = new Set();
+export function onUsageRefresh(listener) {
+  usageRefreshListeners.add(listener);
+  return () => usageRefreshListeners.delete(listener);
+}
+
 /** Build the benchmark payload. Date filters use inclusive UTC days. */
 export async function getUsageExport({ home, since, until, now = Date.now, usageReview, ...opts } = {}) {
   home = resolve(home || vibesquadHome());
@@ -5454,6 +5461,7 @@ export async function getUsageExport({ home, since, until, now = Date.now, usage
   });
   const scorecards = await exportScorecards({ home, since: scorecardStart, until: end, now: snapshot }, now);
   const { data } = readJsonFileWithBom(settingsPath(home), { rewriteBom: false, recordWarning: false });
+  for (const notify of usageRefreshListeners) notify(home);
   const subscriptions = new Map(normalizeUsageSubscriptions(data?.usage?.subscriptions).map((entry) => [entry.pool, entry]));
   const { weekStartDay, weekEndDay, weekEnd } = usage[EXPORT_SCOPE];
   const scope = { ...usage[EXPORT_SCOPE], label: exportSquadLabel(home, usage.squad) };
