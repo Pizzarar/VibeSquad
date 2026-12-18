@@ -27,11 +27,29 @@ Shadow IDs use the `shadow-` prefix and carry `labels["vs.shadow-trial"]` on
 the shadow object. They identify isolated tools-off guest calls. No runner
 agent, route, team log, waiver, score, or gate verdict is created.
 
-Stop reasons include `high`, `bug-link`, `qualification-lost`,
-`ambiguous-original` and `shadow-interrupted`. Missing candidate capacity
-leaves the original pending for a later refresh. An interrupted dispatch with
-unknown outcome stops the trial to prevent a second paid call. Per10 owns the
-seven-day follow-up and the Desk report. No event authorizes a reviewer switch.
+## Stops and retries
+
+- Bug links follow the original review order. A link on or before the trigger
+  unit is historical, even if added later. A link on a later unit stops the
+  trial with `bug-link`, including during catch-up. The boundary is the trigger
+  unit’s `firstAt`. An undated link or a group-only bug report stops the trial
+  when the affected unit cannot be placed before or at that boundary.
+- A new high or critical finding stops the trial with `high`. A must still
+  report the same qualified group and trigger. Losing that qualification or
+  changing a pinned original stops the trial with `qualification-lost` or
+  `ambiguous-original`, respectively.
+- A missing reviewer record or unverifiable range (`review-evidence`) and
+  an unusable diff (`diff-unavailable`) each have a three-scan limit per
+  pinned original. The first failure is saved. The next scan skips preparation
+  and Git. The third scan rechecks once and stops with the failure reason if
+  evidence or the diff remains unavailable. Restarting preserves the count.
+  Temporary seat and quota refusals leave the original pending.
+- A guest may return plain JSON or one fenced JSON object. A malformed answer
+  stops the trial with `malformed-answer`. An unknown dispatch outcome stops it
+  with `shadow-interrupted`. Neither causes another paid call.
+
+Per10 owns the seven-day follow-up and the Desk report. No event authorizes a
+reviewer switch.
 
 ## Integration
 
@@ -43,8 +61,10 @@ the `./shadow-trust-fixture.mjs` import in `server/shadow-trials.mjs` with
 
 The original reviewer log supplies the model, severity counts and turn cost.
 The shadow receives the full text diff at the original tip in a tools-off guest
-session. An unverifiable range, a binary diff or a diff over 200,000 characters
-blocks the pair. Candidate selection uses active Review lines and the registry's
+session. Binary and empty diffs block the pair. The full prompt including the
+revision and instructions must fit 96,000 UTF-8 bytes and the seat’s argument
+limit (28,000 characters after escaping on Windows for argument-based seats).
+The diff is never truncated. Candidate selection uses active Review lines and the registry's
 privacy flags, quotas and dispatch slots. Input and output list prices must
 both be lower, with no increase for cached reads. Unpriced lines and metered
 pools are excluded. A guest without reported cost uses a token-based estimate

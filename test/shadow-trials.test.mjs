@@ -1,9 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, existsSync } from "node:fs";
+import { EventEmitter } from "node:events";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readShadowTrials, scanShadowTrials, startShadowTrials } from "../server/shadow-trials.mjs";
+import { runGuestSeat } from "../server/council-ask.mjs";
 import { prepareShadow, shadowSeat } from "../server/shadow-review.mjs";
 import { readEarnedTrust } from "../server/shadow-trust-fixture.mjs";
 import { evaluateMergeVerdicts, evaluateVerdictGate, extractVerdictLine, GATE_EXIT } from "../server/verdict.mjs";
@@ -126,13 +128,13 @@ test("an unavailable candidate is surfaced once and cannot be skipped", async t 
   assert.deepEqual(events("pair-recorded").map(e => e.unitId), ["unit-11", "unit-12"]);
 });
 
-for (const reason of ["high", "bug-link"]) test(reason + " stops permanently, including a bug on an earlier unit", async t => {
+for (const reason of ["high", "bug-link"]) test(reason + " on a post-trigger unit stops permanently", async t => {
   const { put, scan, events, trial } = setup(t);
   put(sample(11));
   await scan();
   const data = unqualify(sample(12), reason);
   if (reason === "high") Object.assign(data.records[11], { high: 1, clean: false, verdict: "FAIL" });
-  else data.records[0].bugIds = ["bug-42"];
+  else data.records[10].bugIds = ["bug-42"];
   put(data);
   await scan();
   put(sample(24));
@@ -193,12 +195,8 @@ test("eligible, strictly cheaper, tools-off, cross-family and uncapped only", t 
   assert.equal(pick(["claude"]), undefined);
 });
 
-test("guest sees only the exact Git revision, never the review or verdict", async t => {
-  const { home, put, scan, events } = setup(t);
-  const data = sample(11);
-  const row = data.records[10];
+function writeReview(home, row) {
   const base = "c".repeat(40);
-  put(data);
   const dir = join(home, "runner", "agents");
   mkdirSync(dir, { recursive: true });
   const log = [
@@ -209,6 +207,15 @@ test("guest sees only the exact Git revision, never the review or verdict", asyn
     { type: "turn_done", costUsd: 0.5 },
   ];
   writeFileSync(join(dir, row.reviewerId + ".jsonl"), log.map(ev => JSON.stringify(ev)).join("\n"));
+  return base;
+}
+
+test("guest sees only the exact Git revision, never the review or verdict", async t => {
+  const { home, put, scan, events } = setup(t);
+  const data = sample(11);
+  const row = data.records[10];
+  put(data);
+  const base = writeReview(home, row);
   let request, diffArgs;
   const git = async (cwd, args) => { diffArgs = [cwd, ...args]; return "+function changed() {}"; };
   const run = async (seat, options) => {
@@ -265,16 +272,36 @@ test("shadow has no verdict, merge, waiver, earned trust, routing or score input
   assert.ok(!JSON.stringify(usage).includes(shadow.reviewerId));
 });
 
-test("a link found on a qualifying original wins even before A clears qualified", async t => {
+test("bug links use original order, ignoring units through the trigger even when annotated later", async t => {
   const { put, scan, trial, events } = setup(t);
   const data = sample(11);
-  put(sample());
+  data.records[2].bugIds = ["historical"];
+  data.groups[0].qualifiedAt = "2026-12-05T00:20:00Z";
+  put(data);
   await scan();
-  data.records[2].bugIds = ["bug-12"];
+  assert.equal(trial().status, "open");
+  assert.equal(events("pair-recorded").length, 1);
+  data.records[9].bugIds = ["trigger"];
+  data.records[1].bugIds = ["late"];
+  put(data);
+  await scan();
+  assert.equal(trial().status, "open");
+  data.records[10].bugIds = ["after-trigger"];
+  data.records.reverse();
   put(data);
   await scan();
   assert.equal(trial().reason, "bug-link");
-  assert.equal(events("trial-stopped")[0].unitId, "unit-3");
+  assert.equal(events("trial-stopped")[0].unitId, "unit-11");
+});
+
+test("group-only bug evidence stops an open trial without row-level attribution", async t => {
+  const { put, scan, trial, events } = setup(t);
+  put(sample());
+  await scan();
+  put(unqualify(sample(), "bug-link"));
+  await scan();
+  assert.equal(trial().reason, "bug-link");
+  assert.equal(events("trial-stopped")[0].unitId, null);
   assert.equal(events("pair-recorded").length, 0);
 });
 
@@ -339,4 +366,149 @@ test("server usage refresh reads the full A snapshot independently of export fil
   assert.ok(refreshed);
   await refreshed;
   assert.equal(trial().paired.length, 1);
+});
+
+function guestTrial(t, { git = async () => "+change", run } = {}) {
+  const ctx = setup(t);
+  const data = sample(11);
+  ctx.put(data);
+  writeReview(ctx.home, data.records[10]);
+  const refresh = () => ctx.scan({ log() {}, prepare: (home, row) => prepareShadow(home, row, { git, run }) });
+  return { ...ctx, refresh };
+}
+
+test("a full prompt exceeding the guest byte limit blocks before dispatch, without truncation", async t => {
+  for (const patch of ["x".repeat(95_999), "界".repeat(32_001), "+a\0b"]) {
+    let calls = 0;
+    const { home, refresh, trial, events } = guestTrial(t, {
+      git: async () => patch, run: async () => { calls++; },
+    });
+    await refresh();
+    assert.equal(calls, 0);
+    assert.equal(existsSync(join(home, "dispatch-slots.json")), false);
+    assert.equal(trial().status, "open");
+    assert.equal(events("candidate-unavailable")[0].reason, "diff-unavailable");
+    assert.equal(events("trial-stopped").length, 0);
+  }
+});
+
+test("a seat refusing its argument before launch blocks the pair, with no interruption", async t => {
+  let spawns = 0, refusal;
+  const { refresh, trial } = guestTrial(t, { run: async (_, options) => {
+    const seat = { provider: "antigravity-cli", model: "gemini-4-neon" };
+    refusal = await runGuestSeat(seat, { ...options, prompt: "x".repeat(96_001),
+      spawnImpl: () => { spawns++; throw Error("unexpected spawn"); } });
+    return refusal;
+  } });
+  await refresh();
+  assert.equal(spawns, 0);
+  assert.equal(refusal.dispatched, false);
+  assert.equal(refusal.promptRefused, true);
+  assert.equal(trial().status, "open");
+  assert.equal(trial().unavailable.reason, "diff-unavailable");
+});
+
+test("a confirmed pre-dispatch availability refusal remains retryable", async t => {
+  const { refresh, scan, trial, events } = guestTrial(t, {
+    run: (_, options) => runGuestSeat({ provider: "missing", model: "missing" }, options),
+  });
+  for (let i = 0; i < 4; i++) await refresh();
+  assert.equal(trial().status, "open");
+  assert.equal(events("candidate-unavailable").length, 1);
+  assert.equal(trial().unavailable.reason, "no-candidate");
+  await scan();
+  assert.equal(trial().paired.length, 1);
+});
+
+test("single JSON and bare Markdown fences are accepted after parsing guest output", async t => {
+  for (const language of ["json", "JSON", ""]) {
+    const answer = JSON.stringify({ verdict: "PASS", high: 0, medium: 0, low: 2 });
+    const result = "  ```" + language + "\r\n" + answer + "\r\n```\n";
+    const { refresh, events } = guestTrial(t, { run: async () => ({ ok: true, text: JSON.stringify({ result }) }) });
+    await refresh();
+    assert.equal(events("pair-recorded")[0].shadow.counts.low, 2);
+    assert.equal(events("trial-stopped").length, 0);
+  }
+});
+
+test("a malformed guest answer has its own terminal reason and is never reissued", async t => {
+  for (const text of ["bad JSON", '{"verdict":"PASS","high":1,"medium":0,"low":0}',
+    'explanation\n```json\n{"verdict":"PASS","high":0,"medium":0,"low":0}\n```']) {
+    let calls = 0;
+    const { refresh, events, trial } = guestTrial(t, { run: async () => { calls++; return { ok: true, text }; } });
+    await refresh();
+    await refresh();
+    assert.equal(calls, 1);
+    assert.equal(trial().status, "stopped");
+    assert.equal(events("trial-stopped")[0].reason, "malformed-answer");
+    assert.equal(events("pair-recorded").length, 0);
+  }
+});
+
+for (const reason of ["review-evidence", "diff-unavailable"]) {
+  test(reason + " is cached for a scan, rechecked once, then stopped durably", async t => {
+    const { put, scan, trial, events } = setup(t);
+    put(sample(12));
+    let attempts = 0;
+    const refresh = () => scan({ log() {}, prepare: async (home, row) => {
+      attempts++;
+      if (reason === "diff-unavailable") writeReview(home, row);
+      return prepareShadow(home, row, { git: async () => null });
+    } });
+    await refresh();
+    assert.equal(trial().status, "open");
+    assert.equal(trial().unavailable.reason, reason);
+    await refresh();
+    assert.equal(attempts, 1);
+    assert.equal(trial().status, "open");
+    await refresh();
+    await refresh();
+    assert.equal(attempts, 2);
+    assert.equal(events("candidate-unavailable").length, 1);
+    assert.equal(events("trial-stopped").length, 1);
+    assert.equal(events("trial-stopped")[0].reason, reason);
+    assert.equal(events("trial-stopped")[0].unitId, "unit-11");
+    assert.equal(trial().status, "stopped");
+    assert.deepEqual(trial().paired, []);
+  });
+}
+
+test("the final recheck can recover the same pinned diff without redundant Git work", async t => {
+  let reads = 0;
+  const { refresh, trial, events } = guestTrial(t, {
+    git: async () => { if (++reads === 1) throw Error("temporary Git failure"); return "+recovered"; },
+    run: async () => ({ ok: true, text: '{"verdict":"PASS","high":0,"medium":0,"low":0}' }),
+  });
+  await refresh();
+  await refresh();
+  assert.equal(reads, 1);
+  await refresh();
+  assert.equal(reads, 2);
+  assert.equal(events("pair-recorded")[0].unitId, "unit-11");
+  assert.equal(trial().blocked, undefined);
+  assert.equal(trial().status, "open");
+});
+
+test("an error after the CLI starts cannot masquerade as a safe refusal", async t => {
+  let calls = 0;
+  function spawnImpl() {
+    calls++;
+    const child = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = { end() {
+      child.emit("spawn");
+      child.stderr.emit("data", "Prompt exceeds this seat's 96,000-character CLI limit");
+      child.exitCode = 1;
+      child.emit("exit", 1);
+    } };
+    return child;
+  }
+  const { refresh, events } = guestTrial(t, {
+    run: (seat, options) => runGuestSeat(seat, { ...options, spawnImpl }),
+  });
+  await refresh();
+  await refresh();
+  assert.equal(calls, 1);
+  assert.equal(events("trial-stopped")[0].reason, "shadow-interrupted");
+  assert.equal(events("candidate-unavailable").length, 0);
 });

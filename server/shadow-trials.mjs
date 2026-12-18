@@ -20,6 +20,8 @@ const time = value => typeof value === "number" ? value : id(value) ? Date.parse
 const validTime = value => Number.isFinite(time(value)) && time(value) >= 0;
 const hash = value => typeof value === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value);
 const bool = value => typeof value === "boolean";
+const persistentBlocks = new Set(["review-evidence", "diff-unavailable"]);
+const BLOCK_SCAN_LIMIT = 3;
 
 // A owns the streak calculation. Validate its identity and ordering evidence
 // before acting. Ineligible units can legitimately lack a review or a tip.
@@ -54,7 +56,10 @@ function indexSnapshot(data) {
     const index = eligible.findIndex(r => r.unitId === group.triggerUnitId);
     if (index < 9 || eligible.length < group.streak ||
         eligible.some((r, i) => i && i >= index && time(r.firstAt) === time(eligible[i - 1].firstAt))) return;
-    entry.canStart = eligible.slice(index - 9, index + 1).every(r => r.clean && !r.high && !r.bugIds.length);
+    entry.triggerAt = eligible[index].firstAt;
+    // A owns qualification. A historical bug annotation alone cannot invalidate
+    // an otherwise qualified window or make an existing trial ambiguous.
+    entry.canStart = eligible.slice(index - 9, index + 1).every(r => !r.high && (r.clean || r.bugIds.length));
     entry.next = eligible.slice(index + 1, index + 11).map(r => ({
       groupId: r.groupId, repo: r.repo, unitId: r.unitId, tip: r.tip, reviewerId: r.reviewerId, reviewerFamily: r.reviewerFamily,
       writerFamilies: [...r.writerFamilies].sort(), stakes: r.stakes, verdict: r.verdict, high: r.high,
@@ -118,17 +123,18 @@ function stop(trial, emit, reason, unitId = null) {
   trial.status = "stopped";
   trial.reason = reason;
   delete trial.pending;
+  delete trial.blocked;
   emit(trial, "trial-stopped", { reason, unitId });
 }
 
 function reconcile(state, emit, groups, asOf) {
   if (asOf < state.asOf) return;
   state.asOf = asOf;
-  for (const { group: g, canStart, rows } of groups.values()) {
+  for (const { group: g, canStart, rows, triggerAt } of groups.values()) {
     if (!canStart || Object.hasOwn(state.trials, g.groupId)) continue;
     const { groupId, repo, area, stakes, writerLine, triggerUnitId, qualifiedAt } = g;
     const trial = { trialId: randomUUID(), groupId, repo, area, stakes, writerLine, triggerUnitId, qualifiedAt,
-      status: "open", paired: [], originals: [],
+      status: "open", triggerAt, paired: [], originals: [],
       priorHigh: rows.filter(r => r.high && time(r.firstAt) < time(qualifiedAt)).map(r => r.unitId) };
     Object.defineProperty(state.trials, groupId, { value: trial, enumerable: true });
     emit(trial, "trial-started", { qualifiedAt });
@@ -137,9 +143,14 @@ function reconcile(state, emit, groups, asOf) {
   for (const trial of Object.values(state.trials)) {
     if (trial.status !== "open") continue;
     const { group, rows = [], next, canStart } = groups.get(trial.groupId) ?? {};
-    const bug = rows.find(r => r.bugIds.length);
+    // Scope bug links to units after the tenth original, even for a late
+    // annotation or a catch-up scan. Unknown chronology fails closed.
+    const boundary = time(trial.triggerAt ?? rows.find(r => r.unitId === trial.triggerUnitId)?.firstAt ?? trial.qualifiedAt);
+    const links = rows.filter(r => r.bugIds.length);
+    const bug = links.find(r => r.unitId !== trial.triggerUnitId &&
+      (!validTime(r.firstAt) || time(r.firstAt) > boundary));
     const high = rows.find(r => r.high > 0 && !trial.priorHigh.includes(r.unitId));
-    if (bug || group?.blockedReasons.some(reason => /bug/i.test(reason))) {
+    if (bug || (!links.length && group?.blockedReasons.some(reason => /bug/i.test(reason)))) {
       stop(trial, emit, "bug-link", bug?.unitId);
     } else if (high || group?.blockedReasons.some(reason => /high|critical/i.test(reason))) {
       stop(trial, emit, "high", high?.unitId);
@@ -156,6 +167,10 @@ function reconcile(state, emit, groups, asOf) {
       if (trial.pending) {
         if (!pidAlive(trial.pending.pid) || Date.now() - trial.pending.since > 600_000)
           stop(trial, emit, "shadow-interrupted", trial.pending.unitId);
+      } else if (trial.blocked && trial.blocked.scans < BLOCK_SCAN_LIMIT - 1) {
+        // Reuse the pinned failure across restarts. Recheck once on the final
+        // scan in case the runner log or Git objects have since arrived.
+        trial.blocked.scans++;
       } else if (next.length > trial.paired.length) ready.push(next[trial.paired.length]);
     }
   }
@@ -170,6 +185,13 @@ async function pair(home, original, prepare, log) {
   const job = await prepare(home, original);
   const token = randomUUID();
   function unavailable(trial, emit, reason) {
+    if (persistentBlocks.has(reason)) {
+      if (trial.blocked?.scans >= BLOCK_SCAN_LIMIT - 1) return stop(trial, emit, reason, unitId);
+      trial.blocked ??= { unitId, reason, scans: 1 };
+    } else {
+      delete trial.blocked;
+    }
+    // One capacity notice per trial, even when a later unit is blocked.
     if (trial.unavailable) return false;
     trial.unavailable = { unitId, tip, reviewerId, reason };
     emit(trial, "candidate-unavailable", trial.unavailable);
@@ -191,9 +213,10 @@ async function pair(home, original, prepare, log) {
   const outcome = await transact(home, (state, emit) => {
     const trial = state.trials[groupId];
     if (trial.pending?.token !== token) return;
-    if (!result) return stop(trial, emit, "shadow-interrupted", unitId);
+    if (!result || result.stopReason) return stop(trial, emit, result?.stopReason ?? "shadow-interrupted", unitId);
     delete trial.pending;
     if (result.unavailable) return unavailable(trial, emit, result.unavailable);
+    delete trial.blocked;
     const authoritative = job.authoritative;
     const shadow = { ...result, reviewerId: "shadow-" + token, labels: { "vs.shadow-trial": groupId } };
     const costDelta = authoritative.cost == null || shadow.cost == null ? null : authoritative.cost - shadow.cost;
