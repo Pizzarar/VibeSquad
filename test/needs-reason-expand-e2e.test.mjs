@@ -26,7 +26,7 @@ async function serveStaticDist() {
   return { server, baseUrl: `http://127.0.0.1:${server.address().port}` };
 }
 
-for (const theme of ["dark", "light"]) for (const [w, h, dpr] of [[3200, 1800, 1], [1920, 1080, 1], [1280, 720, 1]]) {
+for (const theme of ["dark", "light"]) for (const [w, h, dpr] of [[3200, 1800, 1.2], [1920, 1080, 1], [1280, 720, 1]]) {
   test(`Needs-you reason expands in place (${theme} ${w}x${h})`, { skip, timeout: 300_000 }, async (t) => {
     await withBrowserSession({ signal: t.signal, chromium, exe, serve: serveStaticDist, stepTimeoutMs: 30_000 }, async ({ baseUrl, step, openPage }) => {
       const label = `reason-${theme}-${w}x${h}`;
@@ -57,8 +57,19 @@ for (const theme of ["dark", "light"]) for (const [w, h, dpr] of [[3200, 1800, 1
           const cs = await toggle.evaluate((b) => ({ op: getComputedStyle(b).opacity, color: getComputedStyle(b).color }));
           assert.equal(cs.op, "1", "dim by colour, not opacity");
           if (SHOTS) { mkdirSync(SHOTS, { recursive: true }); await row.screenshot({ path: path.join(SHOTS, `${label}-collapsed.png`) }); }
+          // Neighbour controls in the same grid row (Open buttons) must not move when this reason grows.
+          const sib = () => page.evaluate(() => { const li = [...document.querySelectorAll(".boring-needs-rows .boring-needs-item")]; const me = li.find((x) => x.querySelector("[data-testid=boring-needs-open-demo-aud]")); const top = me.getBoundingClientRect().top; return li.filter((x) => x !== me && Math.abs(x.getBoundingClientRect().top - top) < 2).map((x) => { const r = x.querySelector(".boring-needs-open").getBoundingClientRect(); return [r.x, r.y, r.width, r.height]; }); });
+          const sibPre = await sib();
+          // Tab path: Show more -> Allow -> Deny.
           await toggle.focus();
+          await page.keyboard.press("Tab");
+          assert.equal(await page.evaluate(() => document.activeElement?.dataset.testid), "boring-needs-allow", "Tab after Show more reaches Allow");
+          await page.keyboard.press("Tab");
+          assert.equal(await page.evaluate(() => document.activeElement?.dataset.testid), "boring-needs-deny", "then Deny");
+          await page.keyboard.press("Shift+Tab"); await page.keyboard.press("Shift+Tab");
+          assert.ok(await toggle.evaluate((b) => b === document.activeElement), "Shift+Tab returns to Show more");
           await page.keyboard.press("Enter");
+          assert.deepEqual(await sib(), sibPre, "same-row neighbours' Open buttons stay put while the reason is expanded");
           assert.equal(await toggle.getAttribute("aria-expanded"), "true");
           assert.ok(await toggle.evaluate((b) => b === document.activeElement), "focus stays on the toggle");
           const post = await row.evaluate((li) => { const r = li.querySelector(".boring-needs-reason"); return { h: li.getBoundingClientRect().height, clipped: r.scrollHeight - r.clientHeight > 1 }; });
@@ -66,8 +77,8 @@ for (const theme of ["dark", "light"]) for (const [w, h, dpr] of [[3200, 1800, 1
           assert.ok(post.h > preH, "row grows when expanded");
           assert.deepEqual(await controls(), pre, "Allow, Deny and Open keep their full bounds when the reason expands");
           if (SHOTS) await row.screenshot({ path: path.join(SHOTS, `${label}-expanded.png`) });
-          // Keyboard order: decision buttons come before the growing reason + toggle.
-          assert.ok(await row.evaluate((li) => { const k = (id) => li.querySelector(`[data-testid=${id}]`); return !!(k("boring-needs-allow").compareDocumentPosition(k("boring-needs-reason-toggle")) & Node.DOCUMENT_POSITION_FOLLOWING); }), "Allow precedes the toggle");
+          // DOM order: reason toggle precedes the (visually anchored) decision buttons.
+          assert.ok(await row.evaluate((li) => { const k = (id) => li.querySelector(`[data-testid=${id}]`); return !!(k("boring-needs-reason-toggle").compareDocumentPosition(k("boring-needs-allow")) & Node.DOCUMENT_POSITION_FOLLOWING); }), "toggle precedes Allow in DOM");
           await page.keyboard.press("Space");
           assert.equal(await toggle.getAttribute("aria-expanded"), "false");
           assert.deepEqual(await controls(), pre, "bounds identical after collapse");
@@ -88,6 +99,24 @@ for (const theme of ["dark", "light"]) for (const [w, h, dpr] of [[3200, 1800, 1
           await toggle.waitFor({ timeout: 5000 });
           assert.deepEqual(await row.locator(".boring-needs-reason").evaluate((e) => [e.clientWidth, e.clientHeight]), box0, "clamped box did not change size");
           await row.locator(".boring-needs-reason").evaluate((e) => { e.style.letterSpacing = ""; e.style.height = ""; });
+          // R3b: focused Show more, card widens until the reason fits: focus moves to Open (not body). Same via Space on Show less.
+          const MID = "Replace the slot file now and keep one copy of the old file next to it for later.";
+          const narrow = (on) => row.evaluate((li, on) => { li.style.width = on ? "170px" : ""; li.style.justifySelf = on ? "start" : ""; }, on);
+          await patch(perm(MID));
+          await narrow(true);
+          await toggle.waitFor({ timeout: 5000 });
+          await toggle.focus();
+          await narrow(false);
+          await toggle.waitFor({ state: "detached", timeout: 5000 });
+          assert.ok(await row.evaluate((li) => document.activeElement === li.querySelector(".boring-needs-open")), "widening with Show more focused moves focus to Open");
+          await narrow(true);
+          await toggle.waitFor({ timeout: 5000 });
+          await toggle.focus(); await page.keyboard.press("Space");
+          assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+          await narrow(false);
+          await page.keyboard.press("Space");
+          await toggle.waitFor({ state: "detached", timeout: 5000 });
+          assert.ok(await row.evaluate((li) => document.activeElement === li.querySelector(".boring-needs-open")), "Space on Show less after widening moves focus to Open");
           // A reason that fits: no toggle on the other rows.
           const items = page.locator(".boring-needs-rows .boring-needs-item");
           const n = await items.count();

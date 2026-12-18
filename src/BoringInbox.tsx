@@ -48,10 +48,9 @@ function NeedsReason({ text, toggle }: { text: string; toggle: boolean }) {
     if (!el || expanded) return; // measure only while collapsed; the toggle stays while expanded
     const measure = () => {
       const next = isReasonClipped(el.scrollHeight, el.clientHeight);
-      if (pendingFocus.current) {
-        pendingFocus.current = false;
-        if (!next) el.closest("li")?.querySelector<HTMLElement>(".boring-needs-open")?.focus(); // the focused toggle is about to go
-      }
+      const held = pendingFocus.current || (typeof document !== "undefined" && !!toggleRef.current && document.activeElement === toggleRef.current);
+      pendingFocus.current = false;
+      if (held && !next) el.closest("li")?.querySelector<HTMLElement>(".boring-needs-open")?.focus(); // the focused toggle is about to go
       setClipped(next);
     };
     measure();
@@ -233,15 +232,15 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
                   </button>
                   {menu(r)}
                 </div>
+                <div className="boring-needs-why" title={`${needsYouReason(item)} · ${r.project} › ${r.lane}`}>
+                  <NeedsReason text={needsYouReason(item)} toggle={!sidebarMenu} />
+                </div>
                 {quick && (
                     <span className="boring-needs-actions">
                       <button type="button" className="boring-needs-btn ok" disabled={dis} data-testid="boring-needs-allow" onClick={() => run(item.id, () => answerItem(item, "allow", deps))}>Allow</button>
                       <button type="button" className="boring-needs-btn bad" disabled={dis} data-testid="boring-needs-deny" onClick={() => run(item.id, () => answerItem(item, "deny", deps))}>Deny</button>
                     </span>
                   )}
-                <div className="boring-needs-why" title={`${needsYouReason(item)} · ${r.project} › ${r.lane}`}>
-                  <NeedsReason text={needsYouReason(item)} toggle={!sidebarMenu} />
-                </div>
               </li>
             );
           })}
