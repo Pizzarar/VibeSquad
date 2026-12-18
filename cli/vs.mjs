@@ -687,6 +687,7 @@ Usage:
   vs scheduler work dispatch <id> --cwd <unit-worktree> --target-branch <feature> [--retries 0..2] [--stakes <s> --stakes-reason <text>]
     One-chat only. Run Implement and Review, then gate the exact branch pair without moving refs. Repeat to recheck.
   vs scheduler work reset-dispatch <id> --attempt <last-attempt-id>  Owner abandons a stalled attempt. Redispatch from a clean base.
+    Find the attempt with work show <id>. Reset preserves the retry cap. Exhaustion requires a new authorized revision.
   vs scheduler work block|unblock <id> [--reason <text>] [--next-action <text>]
   vs scheduler work evidence-ready <id> [--summary <text>] [--evidence-refs <ref,ref>]
   vs scheduler work reaction <id> --reaction <text> [--note <text>]
@@ -4344,6 +4345,17 @@ function commandLesson(flags) {
 // Main
 // ---------------------------------------------------------------------------
 
+function dispatchLines(w) {
+  const { dispatch: d, dispatchReset: reset } = w;
+  if (!d) {
+    return reset && reset.revision === w.authRevision && reset.targetSha === w.targetSha && reset.spent > reset.retryCap
+      ? ["  needs-owner RETRY_CAP  Authorize a new revision before dispatch."] : [];
+  }
+  const last = d.attempts.at(-1);
+  const state = d.status ? `${d.status} ${d.reason}` : `dispatch ${last.profile} ${last.outcome ?? last.agentId ?? "unconfirmed"}`;
+  return [`  ${state}  vs scheduler work reset-dispatch ${w.workId} --attempt ${last.id}`];
+}
+
 export async function commandScheduler(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
   assertOwnerShell("vs scheduler", ctx.env);
   const [action = "status", target, value, extra] = flags._;
@@ -4383,9 +4395,14 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
       const { dispatchUnit, getWork, resetDispatch } = await import("../server/studio-scheduler.mjs");
       const rootDir = ctx.rootDir ?? ctx.env.VIBESQUAD_ROOT ?? LANE_SPEC_ROOT;
       const opts = { rootDir, homeDir: ctx.env.VIBESQUAD_HOME };
-      const d = reset && getWork(value, opts).dispatch;
+      const work = reset && getWork(value, opts);
+      const d = work && work.dispatch;
+      if (reset && !d && work.dispatchReset?.attempt === flags.attempt) {
+        if (flags.json) out(JSON.stringify({ workId: value, attempt: flags.attempt }) + "\n");
+        return 0;
+      }
       if (reset && d?.attempts.at(-1)?.id !== flags.attempt) throw new Error("DISPATCH_STALE");
-      const cwd = reset ? d.cwd : fs.realpathSync(flags.cwd);
+      const cwd = reset ? d.cwd : fs.realpathSync.native(flags.cwd);
       const input = { cwd, targetBranch: flags.targetBranch, action: flags.action, kind: flags.kind,
         retryCap: Number(flags.retries ?? 1), stakes: flags.stakes, stakesReason: flags.stakesReason };
       result = await slotPool.withDispatchSlot(cwd, () => ctx.withBackend({ requireRunner: true }, async backend => {
@@ -4429,6 +4446,7 @@ export async function commandScheduler(flags, ctx = createContext(), out = s => 
           w.promiseRef, w.authRevision != null && "rev " + w.authRevision, w.targetSha,
           w.staleAuthRevision != null && "stale", w.supersession && "superseded",
           w.publish && `publish ${w.publish.state} @ ${w.publish.sha}`].filter(Boolean).join(" "),
+        ...dispatchLines(w),
         ...(w.corrections ?? []).map(c => `  correction rev ${c.revision} ${JSON.stringify(c.text)}`),
       ]),
     ];

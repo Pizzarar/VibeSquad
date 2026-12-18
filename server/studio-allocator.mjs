@@ -463,7 +463,7 @@ export function checkStudioSpawnGate(opts = {}) {
       const w = findWork(state, workId);
       const d = w.dispatch;
       const step = d?.attempts.at(-1);
-      if (!matches(w) || !w.promiseRef || !w.authRevision || d?.revision !== w.authRevision ||
+      if (!matches(w) || !w.promiseRef || !w.authRevision || d?.revision !== w.authRevision || d.status === "needs-owner" ||
           step?.id !== opts.dispatchAttempt || step.agentId || step.outcome || w.nextAction !== d.nextAction ||
           w.targetSha !== d.targetSha ||
           !["Implement", "Review"].includes(step.profile) ||

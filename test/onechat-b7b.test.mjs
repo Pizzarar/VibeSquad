@@ -2,7 +2,7 @@ import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { once } from "node:events";
@@ -176,20 +176,23 @@ test("B7b failed adoption is claimed by chat, never re-pended by a retry", async
 });
 
 test("B7b restart CAS serializes a newer chat and never stamps its reply as primed", async t => {
-  const { lead, chat, send, sent, restart } = setup(t);
+  const { lead, successor, roster, chat, send, sent, restart } = setup(t);
+  roster.push(successor);
   await chat(lead, "A-old");
+  assert.equal(await restart(lead), undefined);
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
-  const first = restart(lead, async (...args) => {
+  const first = restart(successor, async (...args) => {
     entered.resolve(); await release.promise; return send(...args);
   });
   await entered.promise;
-  const newer = chat(lead, "B-new");
+  const newer = chat(successor, "B-new");
   release.resolve();
   await Promise.all([first, newer]);
-  await Promise.all([restart(lead), restart(lead)]);
-  assert.deepEqual(sent.map(s => s.options.pilotDelivery.seq), [1, 2, 3, 4]);
+  await Promise.all([restart(successor), restart(successor)]);
+  assert.deepEqual(sent.map(s => s.options.pilotDelivery.seq), [1, 2, 3]);
   assert.match(sent[1].text, /A-old/);
-  assert.match(sent[3].text, /B-new/);
+  assert.doesNotMatch(sent[2].text, /A-old/);
+  assert.match(sent[2].text, /B-new/);
 });
 
 test("B7b Reject re-primes the saved reply with no active work and retries only a refusal", async t => {
@@ -238,29 +241,77 @@ test("B7b actual runner admission fences stale tickets, lost response still acks
   assert.equal(await withReplyLane(scope, l => l.reply.text), "sent once");
 });
 
-for (const appended of [true, false]) {
-  test("B7b restart after sender death " + (appended ? "after runner append" : "before runner append"), async t => {
-    const { lead, chat, scope, restart, sent } = setup(t);
+for (const receipt of ["complete", "missing", "torn"]) {
+  test("B7b restart after sender death with a " + receipt + " runner receipt", async t => {
+    const { lead, successor, roster, chat, scope, restart, sent } = setup(t);
+    roster.push(successor);
     await chat(lead, "interrupted");
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", `
+      import { appendFileSync } from "node:fs";
       import { withReplyLane } from "./server/owner-replies.mjs";
       import { LogStore } from "./runner/log.mjs";
-      const agent = ${JSON.stringify(lead)};
+      const agent = ${JSON.stringify(successor)};
       const scope = ${JSON.stringify(scope)};
-      const store = new LogStore(scope.baseHome + "/runner/agents");
+      const dir = scope.baseHome + "/runner/agents";
+      const store = new LogStore(dir);
       await withReplyLane(scope, lane => lane.deliver({
         kind: "restart", agent, reply: lane.savedFor(agent), chips: "# Context chips",
         send(text, opts) {
-          if (${appended}) store.append(agent.id, "input", { text, pilotReceipt: opts.pilotDelivery.nonce });
+          const { nonce } = opts.pilotDelivery;
+          if ("${receipt}" === "complete") store.append(agent.id, "input", { text, pilotReceipt: nonce });
+          if ("${receipt}" === "torn") appendFileSync(dir + "/" + agent.id + ".jsonl",
+            '{"type":"input","pilotReceipt":"' + nonce + '","te');
           process.exit(42);
         }
       }));
     `], { encoding: "utf8", timeout: 10000 });
     assert.equal(child.status, 42, child.stderr);
-    await restart(lead);
-    await restart(lead);
-    assert.equal(sent.length, appended ? 1 : 2);
-    assert.equal(await withReplyLane(scope, l => l.targetFor(lead.id).ack), appended ? 2 : 3);
+    await restart(successor);
+    await restart(successor);
+    assert.equal(sent.length, receipt === "complete" ? 1 : 2);
+    assert.equal(await withReplyLane(scope, l => l.targetFor(successor.id).ack), receipt === "complete" ? 2 : 3);
+  });
+}
+
+for (const [kind, damaged] of [["torn JSON", '{"seq":'], ["invalid shape", '{"seq":1,"targets":[null]}']]) {
+  test("B7c quarantines a damaged store and still spawns a successor with " + kind, async t => {
+    const { lead, successor, coord, chat, scope } = setup(t);
+    await chat(lead, "before damage");
+    const dir = join(scope.baseHome, "owner-replies");
+    const name = "site.mod.json";
+    writeFileSync(join(dir, name), damaged);
+    const handoff = await coord().triggerSelfHandoff(lead);
+    assert.equal(handoff.successorId, successor.id);
+    assert.doesNotMatch(successor.prompt, /before damage/);
+    const quarantined = readdirSync(dir).filter(file => file.startsWith(name + ".corrupt-"));
+    assert.equal(quarantined.length, 1);
+    assert.equal(readFileSync(join(dir, quarantined[0]), "utf8"), damaged);
+    assert.equal((await chat(successor, "after recovery")).ok, true);
+    assert.equal(await withReplyLane(scope, lane => lane.reply.text), "after recovery");
+  });
+}
+
+for (const legacy of [false, true]) {
+  test("B7c a rebuilt store can reuse a sequence without suppressing the reply (legacy=" + legacy + ")", async t => {
+    const { lead, successor, coord, chat, scope, restart, sent } = setup(t);
+    await chat(lead, "old generation");
+    const file = join(scope.baseHome, "owner-replies", "site.mod.json");
+    if (legacy) {
+      const state = JSON.parse(readFileSync(file, "utf8"));
+      delete state.gen;
+      writeFileSync(file, JSON.stringify(state));
+    }
+    await coord().triggerSelfHandoff(lead);
+    assert.match(successor.prompt, /old generation/);
+    assert.match(successor.labels["vs.reply-seq"], legacy ? /^1$/ : /^[a-f0-9-]{36}:1$/);
+    assert.equal(await restart(successor), undefined);
+    rmSync(file);
+    assert.equal((await chat(lead, "fresh generation")).seq, 1);
+    await restart(successor);
+    await restart(successor);
+    const deliveries = sent.filter(s => s.id === successor.id);
+    assert.equal(deliveries.length, 1);
+    assert.match(deliveries[0].text, /fresh generation/);
   });
 }
 
@@ -318,10 +369,11 @@ test("B7b two fresh evaluators create one prompt while owner chat stays open", a
 });
 
 test("B7b raw restart roster resolves labels, keeps the cap and ignores a retired lead", async t => {
-  const { lead, chat, sent, opts } = setup(t);
+  const { lead, successor, chat, sent, opts } = setup(t);
   await chat(lead, "owner text " + "x".repeat(7000));
-  const raw = { id: lead.id, status: "lost", resumable: true, meta: { ...lead.labels, labels: {} } };
-  const result = { resumedAgents: [{ id: lead.id, ok: true }], resumeFailed: [] };
+  const raw = { id: successor.id, status: "lost", resumable: true,
+    meta: { ...successor.labels, labels: { "vs.handoff-from": lead.id } } };
+  const result = { resumedAgents: [{ id: successor.id, ok: true }], resumeFailed: [] };
   const det = { runner: { port: 1, token: "test" } };
   let role = "former-lead";
   const d = { httpCall: async (_, { method, body }) => {

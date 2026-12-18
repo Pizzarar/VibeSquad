@@ -429,7 +429,7 @@ export async function resumePilotLead(agent, roster, refresh, send, { rootDir = 
   return withReplyLane({ ...scope, baseHome }, async lane => {
     const fresh = await refresh(agent.id);
     if (fresh?.id !== agent.id || !liveReplyLead(fresh, scope, loadTeamsRegistry(rootDir))) return;
-    const reply = lane.savedFor(fresh);
+    const reply = lane.reply?.agentId !== agent.id ? lane.savedFor(fresh) : null;
     if (!reply && !lane.targetFor(agent.id).block) return;
     const chips = pilotLaneChipsFor(fresh, roster, { rootDir, baseHome });
     if (!chips) return;
@@ -1173,7 +1173,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       profile: profileName,
       ...(work.length === 1 ? { "vs.work-id": work[0].workId, "vs.verification-sha": work[0].verificationSha ?? "" } : {}),
       "vs.handoff-from": oldLead.id,
-      ...(snapshot ? { "vs.reply-seq": String(snapshot.seq) } : {}),
+      ...(snapshot ? { "vs.reply-seq": snapshot.sequenceLabel } : {}),
       "vs.handoff-trigger": trigger,
       ...(failoverText ? { "vs.failover": failoverText } : {}),
       ...(failover?.from && failover.from !== profileName ? { [FAILOVER_FROM_LABEL]: failover.from } : {}),

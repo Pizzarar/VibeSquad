@@ -1,13 +1,14 @@
 import { execFileSync } from "node:child_process";
 import { evaluateVerdictGate, GATE_EXIT } from "./verdict.mjs";
-import { resolveInRepo } from "./push-guard.mjs";
+import { repoRoot, resolveInRepo } from "./push-guard.mjs";
+import { laneWorkingDir } from "./brief-path.mjs";
 import { inspectReview, verifyReview } from "./review-risk.mjs";
 import { reviewFamilyOf } from "./review-writer.mjs";
 import { routeTierOf } from "./spawn-route.mjs";
 import { STAKES_VALUES } from "./risk-classifier.mjs";
 import { requiresSeparateAuthority, checkStudioSpawnGate, reconcileSlots, validateWorkLimits, checkActiveCapacity } from "./studio-allocator.mjs";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { assertAuthorizedPromise, isTargetSha } from "./proposals.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
@@ -95,6 +96,10 @@ function syncPromise(w, cfg, opts) {
     }
     if (p.buildAuthorization?.targetSha && p.buildAuthorization.revision === w.authRevision) {
       w.targetSha = p.buildAuthorization.targetSha;
+    }
+    const d = w.dispatch;
+    if (d && (p.revision !== d.revision || w.targetSha !== d.targetSha || p.status === "superseded")) {
+      needsOwner(w, "PROMISE_STALE");
     }
   }
   return result;
@@ -624,11 +629,14 @@ function dispatchBrief(w, auth, state, step, feedback) {
   ].filter(Boolean).join("\n");
 }
 
-function unitRefs(cwd, targetBranch) {
+// Compare the common repository of linked worktrees, not a path prefix or
+// commit alone. An unrelated checkout can contain exactly the same commits.
+function unitRefs(cwd, targetBranch, projectRoot) {
   const git = (...args) => execFileSync("git", args, {
     cwd, encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe"],
   }).trim();
-  if (git("rev-parse", "--show-prefix")) refuseDispatch("WORKTREE_ROOT_REQUIRED");
+  if (realpathSync.native(repoRoot({ cwd })) !== projectRoot) refuseDispatch("OUTSIDE_REPO");
+  if (realpathSync.native(git("rev-parse", "--show-toplevel")) !== cwd) refuseDispatch("WORKTREE_ROOT_REQUIRED");
   const branch = git("branch", "--show-current");
   if (requiresSeparateAuthority({ action: "merge", targetBranch: branch }) || branch === targetBranch)
     refuseDispatch("AUTHORITY_REQUIRED");
@@ -644,17 +652,19 @@ function unitRefs(cwd, targetBranch) {
   return { branch, base: read(targetBranch), tip: read(branch) };
 }
 
-function verifyUnitRefs(d, tip) {
-  const refs = unitRefs(d.cwd, d.targetBranch);
+function verifyUnitRefs(d, tip, projectRoot) {
+  const refs = unitRefs(d.cwd, d.targetBranch, projectRoot);
   if (refs.branch !== d.branch || refs.base !== d.base || (tip && refs.tip !== tip)) refuseDispatch("STALE_BRANCH");
-  // An abbreviated grant must still resolve unambiguously to the live target.
-  if (d.targetSha !== refs.base && resolveInRepo({ cwd: d.cwd })(d.targetSha) !== refs.base) refuseDispatch("STALE_BRANCH");
+  if (resolveInRepo({ cwd: d.cwd })(d.targetSha) !== refs.base) refuseDispatch("STALE_BRANCH");
   return refs.tip;
 }
 
 // Read only the assigned runner's own final answer. Use the same typed
 // parser, Git resolution and independent Tier A evidence as vs verdict.
 async function unitReview(d, step, agent, backend) {
+  const base = step.reviewBase ?? d.base;
+  if (agent.labels["vs.review-base"] !== base || agent.labels["vs.review-tip"] !== step.tip)
+    refuseDispatch("STALE_VERDICT");
   // sync-runtime loads the scheduler without the CLI modules used by MCP.
   const { lastAssistantText } = await import("./mcp/tools.mjs");
   const timeline = await backend.fetchAgentTimeline(agent.id, { direction: "tail", projection: "projected" });
@@ -662,12 +672,17 @@ async function unitReview(d, step, agent, backend) {
   const gate = evaluateVerdictGate({ agent, lastMessage, tip: step.tip, branch: d.branch });
   if (gate.code === GATE_EXIT.noVerdict) return { outcome: "unparseable" };
   const { review } = gate;
-  const base = step.reviewBase ?? d.base;
   if (!review?.base || !base.startsWith(review.base) ||
       resolveInRepo({ cwd: d.cwd })(review.sha, review.base) !== step.tip ||
-      ![GATE_EXIT.pass, GATE_EXIT.fail].includes(gate.code)) refuseDispatch("STALE_VERDICT");
+      ![GATE_EXIT.pass, GATE_EXIT.fail].includes(gate.code)) {
+    if (step.outcome || !review?.base || gate.code !== GATE_EXIT.staleHash) refuseDispatch("STALE_VERDICT");
+    return { outcome: "unparseable", reason: "STALE_VERDICT" };
+  }
   if (!gate.ok) return { outcome: "failed", review, feedback: lastMessage.slice(0, 8000) };
-  if (review.high || review.medium || review.low) refuseDispatch("OPEN_FINDINGS");
+  if (review.high || review.medium || review.low) {
+    if (step.outcome) refuseDispatch("OPEN_FINDINGS");
+    return { outcome: "failed", reason: "OPEN_FINDINGS", review, feedback: lastMessage.slice(0, 8000) };
+  }
   await verifyReview(d.cwd, step.tip, agent, async () => {
     const roster = await backend.listAgents({ filter: { includeArchived: true, includeBackground: true } });
     return (Array.isArray(roster) ? roster : roster.entries).map(e => e.agent ?? e);
@@ -677,38 +692,60 @@ async function unitReview(d, step, agent, backend) {
 
 const costsRetry = a => ["failed", "unparseable"].includes(a.outcome);
 const reviewRetries = d => d?.attempts.filter(costsRetry).length ?? 0;
+// Interrupted waits and transient admission failures may resume the recorded
+// worker. Unsafe attempts cost one retry when the owner abandons them.
+const resetRequired = new Set(["INVALID_WORKER", "UNKNOWN_FAMILY", "REVIEW_NOT_INDEPENDENT",
+  "STALE_VERDICT", "DIRTY_CHECKOUT", "NO_UNIT_COMMIT", "STALE_BRANCH", "OUTSIDE_REPO",
+  "PROMISE_STALE", "DISPATCH_STALE"]);
+
+function needsOwner(w, reason) {
+  w.dispatch.status = "needs-owner";
+  w.dispatch.reason = reason;
+  w.verificationSha = null;
+}
 
 // Owner-only, under the original checkout slot. Abandon the reservation, never
 // replay a lost spawn or edit the checkout. A fresh dispatch starts at the base.
 export async function resetDispatch(workId, attempt, opts) {
-  const agents = await opts.backend.listAgents({ filter: { includeArchived: true, includeBackground: true } });
+  const work = findWork(readSchedulerState(opts), workId);
+  if (attempt && !work.dispatch && work.dispatchReset?.attempt === attempt) return { workId, attempt };
+  const roster = await opts.backend.listAgents({ filter: { includeArchived: true, includeBackground: true } });
+  const agents = Array.isArray(roster) ? roster : roster.entries.map(e => e.agent ?? e);
   return mutate("dispatch", { workId }, opts, (state, cfg, ts) => {
     const w = findWork(state, workId);
     const d = w.dispatch, last = d?.attempts.at(-1);
+    if (attempt && !d && w.dispatchReset?.attempt === attempt) return { workId, attempt };
     if (!attempt || last?.id !== attempt) refuseDispatch("DISPATCH_STALE");
     if (agents.some(a => (a.id === last.agentId || a.labels?.["vs.scheduler-attempt"] === attempt) &&
-        !["idle", "closed", "archived", "error"].includes(a.status))) refuseDispatch("DISPATCH_BUSY");
+        !["idle", "closed", "archived", "error", "cancelled"].includes(a.status))) refuseDispatch("DISPATCH_BUSY");
     if (w.publish?.state === "in-flight") refuseDispatch("RELEASE_PENDING");
     const { revision, targetSha, retryCap, stakes, stakesReason } = d;
-    w.dispatchReset = { revision, targetSha, retryCap, stakes, stakesReason,
+    w.dispatchReset = { attempt, revision, targetSha, retryCap, stakes, stakesReason,
       spent: (d.priorRetries ?? 0) + reviewRetries(d) + (costsRetry(last) ? 0 : 1) };
     checkpoint(w, { summary: `Reset dispatch ${attempt}`, verificationSha: null }, ts);
     delete w.dispatch;
     emit(state, "dispatch-reset", ts, w.project, w);
+    state.events.at(-1).text += ` attempt=${attempt} spent=${w.dispatchReset.spent} cap=${retryCap}`;
     return { workId, attempt };
   });
 }
 
 export async function dispatchUnit(workId, input, opts) {
-  const { cwd, retryCap = 1, stakes = "normal", stakesReason } = input;
+  const { retryCap = 1, stakes = "normal", stakesReason } = input;
   if (typeof input.targetBranch !== "string" || requiresSeparateAuthority(input) || requiresSeparateAuthority({ action: "merge", targetBranch: input.targetBranch }))
     refuseDispatch("AUTHORITY_REQUIRED");
   const targetBranch = input.targetBranch.replace(/^refs\/heads\//, "");
-  if (typeof cwd !== "string" || !cwd.trim()) fail("missing unit checkout");
+  if (typeof input.cwd !== "string" || !input.cwd.trim()) fail("missing unit checkout");
   if (!Number.isSafeInteger(retryCap) || retryCap < 0 || retryCap > MAX_UNIT_RETRIES) fail("invalid retry cap");
   if (!STAKES_VALUES.includes(stakes) || (stakes.startsWith("tierA-") && !(stakesReason?.trim().length >= 8)))
     fail("invalid stakes or missing stakes reason");
   const { backend, spawnWorker } = opts;
+  const cwd = realpathSync.native(input.cwd);
+  const work = findWork(readSchedulerState(opts), workId);
+  const team = teams(opts).teams?.find(t => same(t.id, work.project));
+  const project = team && laneWorkingDir(team.id, work.lane, opts.rootDir, [team]);
+  if (!project) refuseDispatch("OUTSIDE_REPO");
+  const projectRoot = realpathSync.native(repoRoot({ cwd: project }));
   const update = change => mutate("dispatch", { workId }, opts, (state, cfg, ts) => {
     const w = findWork(state, workId);
     return change(w, state, cfg, ts);
@@ -720,7 +757,7 @@ export async function dispatchUnit(workId, input, opts) {
     // Never run Git (especially status on a large checkout) under the
     // studio-wide state lock. An interrupted wait can resume mid-edit.
     const prior = findWork(readSchedulerState(opts), workId).dispatch?.attempts.at(-1);
-    const refs = prior && !prior.outcome ? null : unitRefs(cwd, targetBranch);
+    const refs = prior && !prior.outcome ? null : unitRefs(cwd, targetBranch, projectRoot);
     // Match the spawn hook's full-promise scope for both explicit and path-elevated
     // Tier A reviews. The grant and merge receipt stay bound to the feature tip.
     const risk = prior?.outcome === "written" || prior?.outcome === "unparseable"
@@ -737,6 +774,7 @@ export async function dispatchUnit(workId, input, opts) {
       const binding = { cwd, targetBranch, revision: w.authRevision, targetSha: auth.targetSha,
         retryCap, stakes, stakesReason, nextAction: w.nextAction };
       if (prev && Object.entries(binding).some(([k, v]) => prev[k] !== v)) refuseDispatch("DISPATCH_STALE");
+      if (prev?.status === "needs-owner") refuseDispatch(prev.reason);
       if (pending && !last.agentId) refuseDispatch("SPAWN_UNCONFIRMED");
       if (pending || replay) return { d: prev, step: last };
       const reset = w.dispatchReset;
@@ -769,15 +807,36 @@ export async function dispatchUnit(workId, input, opts) {
       return { d, step, args };
     });
 
+    try {
+      const receipt = await finish(d, step, args);
+      if (receipt) return receipt;
+    } catch (error) {
+      // Only a caller that acquired this step can retire it. A concurrent
+      // observer cannot abandon an in-progress launch or a newer attempt.
+      if (!step.outcome && (!step.agentId || resetRequired.has(error.code))) {
+        await update((w, state, cfg, ts) => {
+          const last = w.dispatch?.attempts.at(-1);
+          if (last?.id !== step.id || last.outcome || last.agentId !== step.agentId ||
+              w.dispatch.status === "needs-owner") return;
+          needsOwner(w, last.agentId ? error.code : "SPAWN_UNCONFIRMED");
+          emit(state, "dispatch-needs-owner", ts, w.project, w);
+        });
+      }
+      throw error;
+    }
+  }
+
+  async function finish(d, step, args) {
     const current = w => {
       const active = w.dispatch?.attempts.at(-1);
-      if (active?.id !== step.id || active.outcome !== step.outcome) refuseDispatch("DISPATCH_STALE");
+      if (active?.id !== step.id || active.outcome !== step.outcome || w.dispatch.status === "needs-owner")
+        refuseDispatch("DISPATCH_STALE");
       return active;
     };
     if (args) {
       let created;
       try {
-        verifyUnitRefs(d, step.tip);
+        verifyUnitRefs(d, step.tip, projectRoot);
         created = await spawnWorker(args);
       } catch (error) {
         // Only an explicit pre-launch refusal proves nothing ran.
@@ -804,9 +863,9 @@ export async function dispatchUnit(workId, input, opts) {
         agent.labels["vs.claude-cross"])) refuseDispatch("REVIEW_NOT_INDEPENDENT");
     if (!writer && stakes.startsWith("tierA-") && !agent.labels.stakes?.startsWith("tierA-"))
       refuseDispatch("REVIEW_NOT_INDEPENDENT");
-    if (!writer) verifyUnitRefs(d, step.tip);
+    if (!writer) verifyUnitRefs(d, step.tip, projectRoot);
     const result = writer ? { outcome: "written" } : await unitReview(d, step, agent, backend);
-    const tip = verifyUnitRefs(d, writer ? null : step.tip);
+    const tip = verifyUnitRefs(d, writer ? null : step.tip, projectRoot);
     if (writer && resolveInRepo({ cwd })(tip, step.tip) !== tip) refuseDispatch("NO_UNIT_COMMIT");
     const receipt = await update((w, state, cfg, ts) => {
       const active = current(w);
@@ -822,12 +881,16 @@ export async function dispatchUnit(workId, input, opts) {
           ...(passed && { verificationSha: tip }),
           writerProvenance: writer ? [{ agentId: agent.id, model, family, branch: d.branch, sha: tip }] : [] }, ts);
         emit(state, "dispatch-" + result.outcome, ts, w.project, w);
+        if (costsRetry(result) && (d.priorRetries ?? 0) + reviewRetries(w.dispatch) > d.retryCap) {
+          needsOwner(w, "RETRY_CAP");
+          emit(state, "dispatch-needs-owner", ts, w.project, w);
+        }
       }
       if (passed) return { ok: true, workId, branch: d.branch, targetBranch, base: d.base, tip,
         reviewer: agent.id, review: result.review, revision: d.revision };
     });
     if (receipt) {
-      verifyUnitRefs(d, tip);
+      verifyUnitRefs(d, tip, projectRoot);
       return receipt;
     }
   }

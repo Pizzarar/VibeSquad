@@ -581,9 +581,22 @@ test("vs verdict <reviewer> --branch <b>: real runner + real git: PASS on the ti
   const pass = await run(await worker(`PASS 0/0/1 ${tip.slice(0, 7)}\nL1: nit`, { profile: "Review - Gemini" }));
   assert.equal(pass.code, 0, pass.err);
   assert.equal(pass.out.split("\n")[0], `PASS 0/0/1 ${tip.slice(0, 7)}`, "prints the verdict line");
-  const corrected = await run(await worker(`PASS ${tip} 0/0/4\nFindings below.\nPASS 0/0/4 ${tip}`, { profile: "Review - Gemini" }));
-  assert.equal(corrected.code, GATE_EXIT.pass, corrected.err);
-  assert.equal(corrected.out.split("\n")[0], `PASS 0/0/4 ${tip}`);
+  // idea-2718: only the corrected line can authorize the tip. FAIL still wins anywhere.
+  const malformed = `PASS ${tip} 0/0/4`;
+  const valid = `PASS 0/0/4 ${tip}`;
+  const failure = `FAIL 1/0/4 ${tip}`;
+  for (const [message, code, line] of [
+    [`${malformed}\nFindings below.\n${valid}`, GATE_EXIT.pass, valid],
+    [`${malformed}\nPASS 0/4 ${tip}`, GATE_EXIT.noVerdict, ""],
+    [`${malformed}\n${failure}`, GATE_EXIT.fail, failure],
+    [`${failure}\n${malformed}\n${valid}`, GATE_EXIT.fail, failure],
+    [`${malformed}\n${valid}\n${failure}`, GATE_EXIT.fail, failure],
+    [`FAIL ${tip} 1/0/4\n${valid}`, GATE_EXIT.noVerdict, ""],
+  ]) {
+    const result = await run(await worker(message, { profile: "Review - Gemini" }));
+    assert.equal(result.code, code, `${message}\n${result.err}`);
+    assert.equal(result.out.split("\n")[0], line, message);
+  }
   const fail = await run(await worker(`FAIL 1/0/0 ${tip.slice(0, 7)}\nH1: bug`, { profile: "Review - Gemini" }));
   assert.equal(fail.code, GATE_EXIT.fail);
   assert.match(fail.err, /REFUSED: FAIL/);
@@ -696,13 +709,56 @@ test("idea-2718: skip malformed PASS lines without losing FAIL precedence or tar
   assert.equal(gate("PASS 0/0/4 aaaaaaa (draft)\n" + pass).line, pass);
 });
 
+test("idea-2727: repeated PASS lines agree across the gate, digest, watch and recorded review", () => {
+  const tip = "b".repeat(40);
+  for (const line of ["PASS 0/0/2 bbbbbbb", "PASS 0/0/0/2 aaaaaaa..bbbbbbb"]) {
+    for (const lastMessage of [`${line}\nNotes\n${line}`, `${line}  \r\nNotes\r\n\t${line} \t`]) {
+      const gate = evaluateVerdictGate({ agent: reviewer, lastMessage, tip });
+      assert.equal(gate.code, GATE_EXIT.pass);
+      assert.equal(gate.line, line);
+      const digest = digestVerdictText({ workerText: lastMessage, digestText: "PASS: clean", reviewer: true });
+      assert.equal(digest.text, line + " — clean");
+      assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }).line, line);
+      assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage, tip }).line, line);
+      assert.equal(itemVerdict({ kind: "agent", final: lastMessage }), itemVerdict({ kind: "agent", final: line }));
+    }
+  }
+});
+
+test("idea-2727: matching first and last lines cannot hide a conflicting verdict", () => {
+  const tip = "b".repeat(40);
+  const pass = "PASS 0/0/2 aaaaaaa..bbbbbbb";
+  for (const other of [
+    "PASS 0/0/3 aaaaaaa..bbbbbbb", "PASS 0/0/0/2 aaaaaaa..bbbbbbb",
+    "PASS 0/0/2 ccccccc..bbbbbbb", "PASS 0/0/2 aaaaaaa..ccccccc",
+    "PASS  0/0/2 aaaaaaa..bbbbbbb",
+  ]) {
+    const lastMessage = [pass, other, pass].join("\n");
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.noVerdict, other);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }), null);
+    assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).noVerdict, true);
+  }
+  const fail = "FAIL 0/0/2 aaaaaaa..bbbbbbb";
+  const lastMessage = [pass, fail, pass].join("\n");
+  assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.fail);
+  assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).verdictLine, fail);
+});
+
+test("idea-2727: repeated PASS still requires the reviewed tip and a reviewer", () => {
+  const lastMessage = "PASS 0/0/0 bbbbbbb\nPASS 0/0/0 bbbbbbb";
+  const agent = { labels: { profile: "Implement" } };
+  assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip: "aaaaaaa" }).code, GATE_EXIT.staleHash);
+  assert.equal(evaluateVerdictGate({ agent, lastMessage, tip: "bbbbbbb" }).code, GATE_EXIT.notReviewer);
+  assert.equal(attestedVerdict({ worker: agent, workerText: lastMessage }), null);
+});
+
 test("unparseable, ambiguous or partial verdicts never yield a binding PASS", () => {
   const tip = "a".repeat(40);
   const pass = "PASS 0/0/0 aaaaaaa";
   for (const lastMessage of [
     "", "Reported R2 PASS (aaaaaaa)", "PASS 0/0 aaaaaaa", "PASS H aaaaaaa",
     "PASS 999999999999999999/0/0 aaaaaaa", pass + "..", pass + "...bbbbbbb", pass + "..HEAD",
-    pass + "-dirty", pass + "/foo", "**" + pass, pass + " FAIL", pass + "\nFAIL no counts", pass + "\n" + pass,
+    pass + "-dirty", pass + "/foo", "**" + pass, pass + " FAIL", pass + "\nFAIL no counts",
     pass + "\nPASS 0/0/1 bbbbbbb", "PASS 0/0/0 plan:" + "a".repeat(63),
   ]) {
     assert.equal(reviewVerdict(lastMessage), null, lastMessage);

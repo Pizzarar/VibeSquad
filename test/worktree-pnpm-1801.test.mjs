@@ -1,13 +1,14 @@
 // idea-1801: pnpm repos get a real (background) install in a new worktree, never a node_modules junction.
+import "./setup/worktree-runner.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync, existsSync, lstatSync, rmSync, symlinkSync } from "node:fs";
-import { homedir } from "node:os";
+import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { execFileSync } from "node:child_process";
 import { createManagedWorktree, isPnpmRepo, removeSweptWorktree } from "../server/team-worktrees.mjs";
 
-const base = join(homedir(), ".cache", "vs-test-tmp", "bug-1801");
+const base = tmpdir();
 let n = 0;
 function mkRepo(files) {
   const root = join(base, `t${process.pid}-${++n}`);
