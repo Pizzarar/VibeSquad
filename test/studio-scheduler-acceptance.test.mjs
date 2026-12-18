@@ -2,13 +2,13 @@ import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { access, mkdir, mkdtemp, readdir, rm, stat, utimes, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readdir, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { runStudioScenario } from "../scripts/studio-scheduler-scenarios.mjs";
-import { realRegistryPaths, registryFingerprints } from "../scripts/studio-scenario-guard.mjs";
+import { assertKeepDirSafe, realRegistryPaths, registryFingerprints, resolveFsAlias } from "../scripts/studio-scenario-guard.mjs";
 
 const execFileAsync = promisify(execFile);
 const soakScript = fileURLToPath(new URL("../scripts/studio-scheduler-soak.mjs", import.meta.url));
@@ -150,6 +150,67 @@ test("soak CLI refuses a --keep-dir that is the operator-configured registry's d
         { cwd: resolve(parent), env: { ...process.env, VIBESQUAD_TEAMS_FILE: join(regDir, "teams.json") } }),
       error => error.code !== 0 && /must not contain or equal a real VibeSquad/.test(error.stderr));
     await assert.rejects(access(regDir));
+  } finally {
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("keepDir refuses symlink aliases of the registry dir or its parent, including a custom registry filename", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "studio-scenario-alias-"));
+  const saved = process.env.VIBESQUAD_TEAMS_FILE;
+  try {
+    const regDir = join(parent, "reg");
+    await mkdir(regDir);
+    const links = join(parent, "links");
+    await mkdir(links);
+    const toRegDir = join(links, "to-reg");
+    const toParent = join(links, "to-parent");
+    const dangling = join(links, "to-missing");
+    await symlink(regDir, toRegDir);
+    await symlink(parent, toParent);
+    await symlink(join(regDir, "not-yet"), dangling);
+    for (const file of ["teams.json", "custom-registry.json"]) {
+      const configured = join(regDir, file);
+      process.env.VIBESQUAD_TEAMS_FILE = configured;
+      for (const keepDir of [toRegDir, toParent, join(toParent, "reg"), regDir, parent]) {
+        await assert.rejects(() => runStudioScenario("pilot", { keepDir }), /must not contain or equal a real VibeSquad/,
+          `${file} via ${keepDir}`);
+      }
+      assert.throws(() => assertKeepDirSafe(dangling, [{ VIBESQUAD_TEAMS_FILE: join(regDir, "not-yet", file) }]),
+        /must not contain or equal/);
+      assert.deepEqual(await readdir(regDir), [], `nothing written into the registry dir (${file})`);
+    }
+    // A symlinked registry path is resolved too: keep dir at the real location is refused.
+    process.env.VIBESQUAD_TEAMS_FILE = join(toRegDir, "custom-registry.json");
+    await assert.rejects(() => runStudioScenario("pilot", { keepDir: regDir }), /must not contain or equal/);
+    assert.equal(resolveFsAlias(join(toParent, "reg", "missing", "x.json")), join(resolveFsAlias(regDir), "missing", "x.json"));
+    // An unrelated symlinked keep dir still works.
+    const other = join(parent, "other");
+    await mkdir(other);
+    await symlink(other, join(links, "to-other"));
+    const result = await runStudioScenario("1h", { keepDir: join(links, "to-other") });
+    await access(join(other, "teams.json"));
+    assert.equal(result.realRegistryWrites, 0);
+  } finally {
+    if (saved === undefined) delete process.env.VIBESQUAD_TEAMS_FILE; else process.env.VIBESQUAD_TEAMS_FILE = saved;
+    await rm(parent, { recursive: true, force: true });
+  }
+});
+
+test("soak CLI refuses a symlinked --keep-dir aliasing the registry dir with a custom filename, before writing", async () => {
+  const parent = await mkdtemp(join(tmpdir(), "studio-soak-alias-"));
+  try {
+    const regDir = join(parent, "reg");
+    await mkdir(regDir);
+    const alias = join(parent, "alias");
+    await symlink(regDir, alias);
+    for (const keepDir of [alias, join(alias, "..")]) {
+      await assert.rejects(
+        () => execFileAsync(process.execPath, [soakScript, "--scenario", "pilot", "--keep-dir", keepDir, "--json"],
+          { cwd: resolve(parent), env: { ...process.env, VIBESQUAD_TEAMS_FILE: join(regDir, "custom-registry.json") } }),
+        error => error.code !== 0 && /must not contain or equal a real VibeSquad/.test(error.stderr));
+    }
+    assert.deepEqual(await readdir(regDir), []);
   } finally {
     await rm(parent, { recursive: true, force: true });
   }
