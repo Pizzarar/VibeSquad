@@ -70,7 +70,7 @@ import { diffSinceRead, markDocRead, readDocWatermark, validateDocTarget } from 
 import { readLessons } from "./lessons.mjs";
 import { readLaneSpec } from "./lane-spec.mjs";
 import {
-  OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals,
+  OWNER_ONLY_DISSENT_STATUSES, OWNER_ONLY_PROPOSAL_STATUSES, readLaneProposals, findProposals,
   applyToProposal, authorizeProposalBuild, revokeProposalBuild, proposalBuildAuthState, summarizeLaneProposalStage, laneHasAuthorizedPromise,
   PROPOSAL_ID_RE, assertAuthorizedPromise, recordProposalChoice, setProposalPromise,
   upsertAssumption, upsertComparison, upsertDissent, upsertProposal,
@@ -1349,6 +1349,51 @@ async function handlePreferences(req, res, caller, rootDir, operation) {
       return sendFor(req, res, e.statusCode, { ok: false, error: e.message, code: e.code, conflicts: e.conflicts }, rootDir);
     }
     return sendCaughtError(req, res, e, "preferences", { rootDir });
+  }
+}
+
+function handleProposalFind(req, res, caller, rootDir) {
+  if (req.method !== "GET") return sendJson(res, 405, { ok: false, error: "method not allowed" });
+  const owner = caller.kind === "owner";
+  if (!owner && (caller.kind !== "agent" || !["lead", "brainstorm"].includes(caller.role) ||
+      !caller.team || !caller.lane || testerDeviceOf(req))) {
+    return sendJson(res, 403, { ok: false, error: "forbidden" });
+  }
+  try {
+    const query = new URL(req.url, "http://x").searchParams;
+    const teamId = query.get("teamId");
+    const proposalId = query.get("proposalId");
+    // Count repetitions too. No lane, team alias or checkout override.
+    const validSelector = proposalId === null ? query.get("pending") === "1" : PROPOSAL_ID_RE.test(proposalId);
+    if (query.size !== 2 || !teamId || !/^[A-Za-z0-9_-]+$/.test(teamId) || !validSelector) {
+      return sendJson(res, 400, { ok: false, error: "Expected teamId and either proposalId or pending=1" });
+    }
+    if (!owner && caller.team !== teamId) return sendJson(res, 403, { ok: false, error: "forbidden" });
+
+    const teams = loadTeamsRegistry(rootDir, { rewriteBom: false }).filter(team => team.id === teamId);
+    if (!teams.length) return sendJson(res, 404, { ok: false, error: "Unknown Squad" });
+    if (teams.length !== 1) return sendJson(res, 409, { ok: false, error: "Ambiguous Squad" });
+    const [team] = teams;
+    const visible = (team.lanes ?? []).filter(lane => !isRemovedLane(lane) && (owner || lane.id === caller.lane));
+    if (!owner && visible.length !== 1) return sendJson(res, 403, { ok: false, error: "forbidden" });
+
+    const lanes = [];
+    for (const lane of visible) {
+      // Give the resolver only this exact lane. Never substitute the team checkout
+      // for an unavailable lane checkout, or the dev root for a configured project.
+      const hasLanePath = lane.path || lane.paths?.length;
+      const scopedTeam = { id: teamId, lanes: [lane], paths: hasLanePath ? [] : team.paths };
+      const baseDir = hasLanePath || team.paths?.length ? laneWorkingDir(teamId, lane.id, rootDir, [scopedTeam]) : rootDir;
+      if (!baseDir || typeof lane.id !== "string" || !/^[A-Za-z0-9_-]+$/.test(lane.id)) {
+        return sendJson(res, 409, { ok: false, error: "Cannot resolve proposal lane", code: "PROPOSALS_UNREADABLE" });
+      }
+      lanes.push({ laneId: lane.id, baseDir });
+    }
+    const result = findProposals(teamId, lanes, proposalId, rootDir);
+    return sendFor(req, res, 200, { ok: true, ...result }, rootDir);
+  } catch (e) {
+    if ([404, 409].includes(e?.statusCode)) return sendJson(res, e.statusCode, { ok: false, error: e.message, code: e.code });
+    return sendCaughtError(req, res, e, "proposal lookup", { rootDir });
   }
 }
 
@@ -3465,6 +3510,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
   return (req, res, next) => {
     const path = (req.url ?? "").split("?")[0];
     if (path === "/__vibesquad/proposals/stages" && req.method === "GET") useReadOnlyAuth(req);
+    if (path === "/__vibesquad/proposals/find") useReadOnlyAuth(req);
     if (path === "/api/health" || path === "/__vibesquad/health") return handleHealth(req, res, rootDir);
     if (path === "/ca.crt") return handleCaCrt(req, res);
     if (path === "/pair") return handlePairRedeem(req, res);
@@ -3524,6 +3570,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/preferences/feedback") return handlePreferences(req, res, caller, rootDir, "feedback");
     // The proposal endpoint applies its own 128 KiB limit (400) before the general size check.
     if (path === "/__vibesquad/proposals/stages") return handleProposalStages(req, res, rootDir);
+    if (path === "/__vibesquad/proposals/find") return handleProposalFind(req, res, caller, rootDir);
     if (path === "/__vibesquad/proposals") return handleProposals(req, res, caller, rootDir, undefined, opts);
     if (path === "/__vibesquad/proposals/dispatch-check") return handleProposals(req, res, caller, rootDir, "dispatch-check");
     if (path === "/__vibesquad/proposals/apply") return handleProposals(req, res, caller, rootDir, "apply", opts);

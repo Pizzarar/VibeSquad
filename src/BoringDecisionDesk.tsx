@@ -11,6 +11,8 @@ import { isHubPin, isLive, liveBuddyId, pinsForSquad, quickBugsChipState } from 
 import { skyZonesFor } from "./skyZonesLogic";
 import type { FolderDef, TeamView } from "./teams";
 import { cleanTitle } from "./ui";
+import { BoringProposalsWaiting } from "./BoringProposalsWaiting";
+import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import {
   applyActivePreset,
   applyAllPreset,
@@ -761,6 +763,7 @@ export function useDecisionRefreshError(): boolean {
 
 export function useDecisionScope(views: TeamView[], folders: FolderDef[], initialProject: string | null) {
   const items = useOpenDecisions();
+  const proposalCounts = useProposalCounts();
   const savedOverrides = useSyncExternalStore(subscribeFilterOverrides, getFilterOverrides, () => EMPTY_OVERRIDES);
   const [session, setSession] = useState<{ project: string | null; overrides: DecisionFilterOverrides } | null>(null);
   useEffect(() => { setSession(null); }, [initialProject]);
@@ -777,9 +780,9 @@ export function useDecisionScope(views: TeamView[], folders: FolderDef[], initia
     if (initialProject) setSession({ project: initialProject, overrides: next });
     else setFilterOverrides(next);
   };
-  const savedPills = useMemo(() => buildDecisionPills(views, folders, items, savedOverrides), [views, folders, items, savedOverrides]);
-  const pills = useMemo(() => initialProject ? buildDecisionPills(views, folders, items, overrides) : savedPills,
-    [views, folders, items, overrides, initialProject, savedPills]);
+  const savedPills = useMemo(() => buildDecisionPills(views, folders, items, savedOverrides, proposalCounts), [views, folders, items, savedOverrides, proposalCounts]);
+  const pills = useMemo(() => initialProject ? buildDecisionPills(views, folders, items, overrides, proposalCounts) : savedPills,
+    [views, folders, items, overrides, proposalCounts, initialProject, savedPills]);
   const visibleIds = useMemo(() => visibleSquadIds(pills.all), [pills.all]);
   const portfolioItems = useMemo(() => filterDecisionItems(items, visibleSquadIds(savedPills.all)), [items, savedPills]);
   const visibleItems = useMemo(() => initialProject ? filterDecisionItems(items, visibleIds) : portfolioItems,
@@ -988,6 +991,22 @@ export function BoringDecisionDesk({
   }, []);
 
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
+  const proposalCounts = useProposalCounts();
+  const proposalStatus = useProposalStatus();
+  const waitingProposals = [...visibleIds].reduce((n, id) => n + (proposalCounts[id] ?? 0), 0);
+  const totalProposals = Object.values(proposalCounts).reduce((n, c) => n + c, 0);
+  const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
+  const summaryText = (() => {
+    const base = visibleItems.length === 0 && store.items.length > 0 ? "0 open in selected projects" : decisionSummary(visibleItems);
+    if (totalProposals === 0 && proposalStatus === "loading" && visibleItems.length === 0) return "Checking for proposals…";
+    if (proposalStatus === "error" && visibleItems.length === 0) return `No open decisions · Couldn't check proposals`;
+    if (proposalStatus === "error" && totalProposals === 0) return `${base} · Couldn't check proposals`;
+    if (totalProposals === 0) return base;  // all-clear only when no proposal is pending anywhere, filter or not
+    const hiddenTail = hiddenProposals > 0 ? ` · ${hiddenProposals} waiting in projects hidden by the filter` : "";
+    const tail = waitingProposals > 0 ? `${waitingProposals} ${waitingProposals === 1 ? "proposal" : "proposals"} waiting` : "";
+    const lead = visibleItems.length === 0 ? "No open decisions" : base;
+    return `${lead}${tail ? ` · ${tail}` : ""}${hiddenTail}`;
+  })();
   const visibleViews = useMemo(() => views.filter((v) => visibleIds.has(v.team.id.toLowerCase())), [views, visibleIds]);
 
   const statusGroups = useMemo(() => buildStatusStrip(visibleViews, logsByTeam, now, visibleItems), [visibleViews, logsByTeam, now, visibleItems]);
@@ -1406,8 +1425,13 @@ export function BoringDecisionDesk({
       <header className="boring-decision-head">
         <span className="boring-decision-sub" title="Open decisions = shown in the feed here + off-screen items below">
           <span data-testid="boring-decision-summary">
-            {visibleItems.length === 0 && store.items.length > 0 ? "0 open in selected projects" : decisionSummary(visibleItems)}
+            {summaryText}
           </span>
+          {hiddenProposals > 0 && (
+            <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-summary-show-hidden" onClick={() => updateOverrides(applyAllPreset(pills.all))}>
+              show
+            </button>
+          )}
           {offscreenCount > 0 && (
             <button type="button" className="boring-decision-offscreen-link" data-testid="boring-decision-offscreen-link" onClick={jumpToOffscreen}>
               jump to off-screen
@@ -1505,6 +1529,11 @@ export function BoringDecisionDesk({
         </div>
       )}
 
+      {/* 0. @desk A4: open, promised, unauthorized proposals across every lane; follows the project tabs. */}
+      <BoringProposalsWaiting teamIds={views.map((v) => v.team.id)} visibleIds={visibleIds}
+        onShowHidden={() => updateOverrides(applyAllPreset(pills.all))}
+        nameOf={(id) => views.find((v) => v.team.id === id)?.team.name ?? id} />
+
       {/* 1. Decision Feed: grouped by Squad, oldest first (comes first in stacked layout < 1900px; left column in .is-wide) */}
       <section className="boring-decision-feed" data-testid="boring-decision-feed" aria-label="Decision feed">
         <div className="boring-decision-section-head">
@@ -1527,6 +1556,10 @@ export function BoringDecisionDesk({
                   Show all
                 </button>
               </>
+            ) : proposalStatus === "loading" ? (
+              <span data-testid="boring-decision-empty-checking">Checking for proposals…</span>
+            ) : proposalStatus === "error" ? (
+              <span data-testid="boring-decision-empty-unchecked">{"No open decisions, but we couldn't check proposals."}</span>
             ) : (
               "No open decisions right now. Lanes are running on their own."
             )}
