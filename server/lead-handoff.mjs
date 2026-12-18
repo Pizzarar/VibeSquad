@@ -422,17 +422,23 @@ function workerNoticeFilter(readWorker) {
   // Single-agent reads can scan an entire turn log. An old updatedAt rules
   // out a recent turn, and the parent write must not trigger another scan.
   const turns = new Map();
+  const unavailable = Symbol("worker read failed");
   return async worker => {
     if (hasRecentWorkerTurn(worker)) return true;
-    if (readWorker && worker.lastPromptAt == null && worker.lastProgressAt == null) {
+    if (worker.lastPromptAt == null && worker.lastProgressAt == null) {
       const updated = timeMs(worker.updatedAt);
-      if (!turns.has(worker.id) && (!Number.isFinite(updated) || Date.now() - updated <= TURN_WINDOW_MS)) {
-        let detail;
-        try { detail = await readWorker(worker.id); } catch {} // An unmerged tip can still establish eligibility.
-        turns.set(worker.id, detail);
+      // A legacy roster with no clocks cannot establish inactivity.
+      if (worker.createdAt == null && !Number.isFinite(updated)) return true;
+      if (readWorker && !turns.has(worker.id) && (!Number.isFinite(updated) || Date.now() - updated <= TURN_WINDOW_MS)) {
+        try {
+          turns.set(worker.id, await readWorker(worker.id));
+        } catch {
+          // A runner outage must not silence the steer-only notice.
+          turns.set(worker.id, unavailable);
+        }
       }
       const detail = turns.get(worker.id);
-      if (detail && hasRecentWorkerTurn(detail)) return true;
+      if (detail === unavailable || (detail && hasRecentWorkerTurn(detail))) return true;
     }
     return await workerBranchState(worker) === "unmerged";
   };
