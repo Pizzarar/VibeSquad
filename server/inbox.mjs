@@ -764,19 +764,24 @@ function triageInboxCardsWith(update, body, rootDir) {
         delete src.attachments;
         removeInboxMedia(src.id, baseHome);
       }
-      // B8: typed metadata survives a merge. An untyped target adopts the first typed source's type + payload; any other
-      // typed source (or a conflicting one) is kept on `mergedTyped` so no question/payload is lost with the archived card.
+      // An untyped target adopts the first typed source. Keep the other payloads, including those from earlier merges.
       const typedSources = sources.filter((s) => s.cardType);
       if (!target.cardType && typedSources.length) {
-        target.cardType = typedSources[0].cardType;
-        target.payload = JSON.parse(JSON.stringify(typedSources[0].payload ?? {}));
-        typedSources.shift();
+        const adopted = typedSources.shift();
+        target.cardType = adopted.cardType;
+        target.payload = JSON.parse(JSON.stringify(adopted.payload ?? {}));
       }
-      if (typedSources.length) {
-        target.mergedTyped = [
-          ...(Array.isArray(target.mergedTyped) ? target.mergedTyped : []),
-          ...typedSources.map((s) => ({ id: s.id, cardType: s.cardType, payload: JSON.parse(JSON.stringify(s.payload ?? {})) })),
-        ];
+      const sourcePayloads = [
+        ...typedSources.map(({ id, cardType, payload }) => ({ id, cardType, payload: payload ?? {} })),
+        ...sources.flatMap((s) => Array.isArray(s.mergedTyped) ? s.mergedTyped : []),
+      ];
+      if (sourcePayloads.length) {
+        const priorPayloads = Array.isArray(target.mergedTyped) ? target.mergedTyped : [];
+        const byId = new Map(priorPayloads.map((entry) => [entry.id, entry]));
+        for (const entry of sourcePayloads) {
+          if (!byId.has(entry.id)) byId.set(entry.id, entry);
+        }
+        target.mergedTyped = JSON.parse(JSON.stringify([...byId.values()]));
       }
       target.mergedFromIds = [...mergedFrom];
       if (sourceIds.includes(target.relatedCardId)) {
