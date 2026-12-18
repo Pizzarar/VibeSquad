@@ -1,7 +1,7 @@
 // Worker main-checkout git guard (idea-767, R12 from EFI lesson 9011cb76: a worker's `git reset` in EFI's shared main
 // checkout wiped 3 Buddies' uncommitted edits). Runs inside the claude PreToolUse hook (runner/drain-hook.mjs
 // --git-guard), which adapters/claude.mjs installs for every role=worker agent on this runner, so it covers every Squad
-// on the machine. Leads and Buddies use the separate source guard (R17).
+// on the machine. The non-worker source guard shares the commit check (R17, idea-2793).
 //
 // A worker's Bash/PowerShell call is refused when it would run a destructive git command (reset --hard, checkout of
 // paths / `checkout .` / checkout -f, switch -f, clean (not -n), stash push/pop/apply/drop/clear/branch, restore) in a
@@ -350,8 +350,10 @@ export function destructiveGit(sub, args, dir, { appended = false } = {}) {
     case 'restore':
       return 'git restore';
     // idea-888 (R17): writes that move or rewrite the shared checkout's branch, index or files.
-    case 'commit':
-      return hasLongExact(scanArgs(args, COMMIT_VALUES).opts, '--dry-run') ? null : 'git commit';
+    case 'commit': {
+      const { opts } = scanArgs(args, COMMIT_VALUES);
+      return opts.includes('--dry-run') && !hasLongAbbr(opts, 'no-dry-run') ? null : 'git commit';
+    }
     case 'merge':
     case 'rebase':
     case 'pull':
@@ -417,6 +419,8 @@ export function parseGitArgv(argv, cwd, { workTree: envWorkTree = null, gitDir: 
   }
   return {
     sub, args, dir, forced, gitDirRepo,
+    // --work-tree alone changes the files, not where git discovers the repository.
+    repoDir: gitDir !== null && !gitDirRepo ? UNKNOWN : base,
     subDynamic: !!argv[k]?.dynamic, globalWords: argv.slice(0, k), restWords: argv.slice(k + 1),
   };
 }
@@ -514,9 +518,25 @@ export function classifyGit(words, cwd, gitEnv, { appended = false, lookup = () 
 function judgeGit(label, g) {
   const target = REPO_ONLY.has(label) && g.gitDirRepo ? g.gitDirRepo : g.forced;
   if (target) return target.kind === 'main' ? { label, dir: target.root, root: target.root, unresolved: false } : null;
-  if (g.dir === UNKNOWN) return { label, dir: null, root: null, unresolved: true };
-  const rk = repoKind(g.dir);
-  return rk.kind === 'main' ? { label, dir: g.dir, root: rk.root, unresolved: false } : null;
+  const dir = label === 'git commit' ? g.repoDir : g.dir;
+  if (dir === UNKNOWN || g.dir === UNKNOWN) return { label, dir: null, root: null, unresolved: true };
+  const rk = repoKind(dir);
+  return rk.kind === 'main' ? { label, dir, root: rk.root, unresolved: false } : null;
+}
+
+// A lead can finish a stopped merge. Check MERGE_HEAD in the repository
+// receiving the commit, never in the caller's cwd or an alternate work tree.
+// The existing pre-commit hook still enforces the verdict on that merge.
+export function mainCommitViolation(label, g) {
+  if (label !== 'git commit') return null;
+  const v = judgeGit(label, g);
+  if (v?.root) {
+    try {
+      const head = statSync(path.join(v.root, '.git', 'MERGE_HEAD'));
+      if (head.isFile() && head.size > 0) return null;
+    } catch { /* no confirmed merge */ }
+  }
+  return v;
 }
 
 // ---- command walk ----
@@ -617,7 +637,7 @@ export function shellScript(ws) {
   return script;
 }
 
-export function findViolation(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, gitEnv = null } = {}) {
+export function findViolation(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, gitEnv = null, commitsOnly = false } = {}) {
   const src = String(command ?? '');
   if (depth > 4 || !/git/i.test(src)) return null;
   // Pass 1 collects literal `NAME=value` assignment statements, so pass 2 can expand `D=/x; cd $D` (approximation: the
@@ -647,7 +667,7 @@ export function findViolation(command, { cwd = process.cwd(), env = process.env,
   // GIT_DIR / GIT_WORK_TREE every git here sees: inherited from the agent's env (the hook's own env), or handed down by the
   // caller (bash -c / eval / xargs / $(...) bodies get the env their shell had), then `export`/`unset` along the line.
   const exported = gitEnv ? { ...gitEnv } : gitEnvOf(env);
-  const nested = (body, at, e) => findViolation(body, { cwd: at === UNKNOWN ? null : at, env, powershell, depth: depth + 1, gitEnv: gitEnvOf(e) });
+  const nested = (body, at, e) => findViolation(body, { cwd: at === UNKNOWN ? null : at, env, powershell, depth: depth + 1, gitEnv: gitEnvOf(e), commitsOnly });
   const stack = []; // open `( ... )` subshells ({ kind: 'sub', dir }) and `case ... esac` ({ kind: 'case' }): a case pattern's `)` closes nothing
   const dirStack = [];
   let prevOp = null;
@@ -723,7 +743,7 @@ export function findViolation(command, { cwd = process.cwd(), env = process.env,
         return gitAliasLookup(globals, sub, { cwd: segDir, env: e });
       };
       const { label, g } = classifyGit(ws.slice(1), segDir, gitEnv, { appended, lookup });
-      const v = label ? judgeGit(label, g) : null;
+      const v = commitsOnly ? mainCommitViolation(label, g) : label && judgeGit(label, g);
       if (v) return v;
     }
     endSeg();
@@ -731,8 +751,12 @@ export function findViolation(command, { cwd = process.cwd(), env = process.env,
   return null;
 }
 
-/** The text the worker sees (Claude Code shows hook stderr on exit 2). */
+/** Claude Code shows hook stderr on exit 2. */
 export function gitGuardRefusalText(v) {
+  if (v.label === 'git commit') {
+    const where = v.unresolved ? 'the repository could not be resolved' : 'this is the shared MAIN checkout';
+    return `vs git-guard: refused \`git commit\`${v.root ? ' in ' + v.root : ''}: ${where} (R17). Please commit in a worktree: vs worktree create <unit>`;
+  }
   if (v.unresolved) {
     return `vs git-guard: refused \`${v.label}\`: workers may run it only inside their own linked worktree, and the directory it runs in ` +
       'could not be resolved (a dynamic cd / -C target such as $(...) or an unset variable). ' +
@@ -761,6 +785,8 @@ export function gitGuardDecision(input, { env = process.env } = {}) {
 const agentRole = (meta, env) => String(env?.VS_ROLE ?? meta?.role ?? meta?.labels?.role ?? '').trim().toLowerCase();
 export const isWorkerAgent = (meta, env) => agentRole(meta, env) === 'worker';
 export const isLeadAgent = (meta, env) => ['lead', 'brainstorm'].includes(agentRole(meta, env));
+// agentEnv always sets VS_AGENT_ID, including for agents without a role.
+export const usesSourceGuard = (meta, env) => !isWorkerAgent(meta, env) && Boolean(agentRole(meta, env) || env?.VS_AGENT_ID);
 export const SOURCE_SHIM_DIR = fileURLToPath(new URL('./source-shim', import.meta.url));
 
 /** The dir whose shims go first on a worker's PATH: `git` (idea-888) plus the B4 rule gate `mkdir` (R19). No `sleep` shim: it ran for a worker's whole process tree and broke test child processes (R6 is hook-only). */
@@ -825,7 +851,7 @@ export function applyGitShim(env, { worker = false, platform = process.platform,
     env.PATH = [shimDir, ...rest].join(':');
     // Only a real node binary: a runner hosted in another executable (electron etc.) leaves the shim on PATH's node.
     if (/^node(\.exe)?$/i.test(path.basename(execPath ?? ''))) env[GIT_SHIM_NODE_ENV] = execPath;
-  } else if (isLeadAgent({}, env)) {
+  } else if (usesSourceGuard({}, env)) {
     ensureExecutable(path.join(SOURCE_SHIM_DIR, 'source-write'));
     env.PATH = [SOURCE_SHIM_DIR, ...rest].join(':');
     if (/^node(\.exe)?$/i.test(path.basename(execPath ?? ''))) env.VS_SOURCE_NODE = execPath;

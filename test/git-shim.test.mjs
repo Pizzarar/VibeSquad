@@ -231,12 +231,60 @@ test('hook (findViolation) refuses the R17 shared-branch writes too: one classif
   }
 });
 
-test('lead source shim leaves commits and clean git merges available', { skip: !posix }, () => {
+const commit = ['commit', '--allow-empty', '-m', 'idea-2793'];
+function commitRefused(result) {
+  assert.equal(result.status, 77, result.stderr);
+  assert.match(result.stderr, /commit in a worktree: vs worktree create <unit>/);
+}
+
+test('R17: all non-worker agents commit in linked worktrees, the owner can commit in main', { skip: !posix }, () => {
   const before = head(MAIN);
-  passed(run(MAIN, ['commit', '--allow-empty', '-m', 'lead commit'], leadEnv));
-  passed(run(MAIN, ['merge', '--ff-only', 'HEAD'], leadEnv));
+  for (const role of ['lead', 'brainstorm', 'former-lead', undefined]) {
+    const env = agentEnv('rn-2793', { role }, base);
+    commitRefused(run(MAIN, commit, env));
+  }
+  commitRefused(run(MAIN, ['-c', 'alias.ci=commit', 'ci', '--allow-empty', '-m', 'alias'], leadEnv));
+  commitRefused(run(MAIN, ['commit', '--amend', '--no-verify', '--no-edit'], leadEnv));
+  commitRefused(run(MAIN, [...commit, '--dry-run', '--no-dry-run'], leadEnv));
+  assert.doesNotMatch(run(MAIN, ['commit', '--dry-run'], leadEnv).stderr, /git-guard/);
+  passed(run(WT, commit, leadEnv));
   assert.equal(run(MAIN, ['restore', '--', 'src/change'], leadEnv).status, 77);
+  assert.equal(head(MAIN), before);
+  const owner = { ...base, PATH: baseNoShim };
+  for (const k of Object.keys(owner)) if (/^(VS_|PASEO_)/.test(k)) delete owner[k];
+  passed(spawnSync('git', commit, { cwd: MAIN, env: owner, encoding: 'utf8' }));
   assert.notEqual(head(MAIN), before);
+});
+
+test('R17: lead commits follow the effective git dir, independent of the work tree', { skip: !posix }, () => {
+  const before = head(MAIN);
+  const gd = path.join(MAIN, '.git');
+  commitRefused(run(WT, ['-C', MAIN, ...commit], leadEnv));
+  commitRefused(run(MAIN, ['--work-tree', WT, ...commit], leadEnv));
+  commitRefused(run(MAIN, ['--git-dir=.git', `--work-tree=${WT}`, ...commit], leadEnv));
+  commitRefused(run(WT, ['--git-dir', gd, '--work-tree', WT, ...commit], leadEnv));
+  commitRefused(run(WT, commit, leadEnv, { GIT_DIR: gd, GIT_WORK_TREE: WT }));
+  commitRefused(run(PLAIN, commit, leadEnv, { GIT_DIR: '../repo/.git' }));
+  passed(run(MAIN, commit, leadEnv, { GIT_DIR: WT_GITDIR, GIT_WORK_TREE: WT }));
+  assert.equal(head(MAIN), before);
+});
+
+test('R17: lead can fast-forward, finish a stopped merge and push to a local bare remote', { skip: !posix }, () => {
+  const remote = path.join(root, 'remote.git');
+  git(root, 'init', '--bare', remote);
+  const unit = path.join(root, 'unit-merge');
+  git(MAIN, 'worktree', 'add', '-q', '-b', 'unit-merge', unit);
+  passed(run(unit, commit, leadEnv));
+  passed(run(MAIN, ['merge', '--ff-only', 'unit-merge'], leadEnv));
+  assert.equal(head(MAIN), head(unit));
+  passed(run(unit, commit, leadEnv));
+  passed(run(MAIN, ['merge', '--no-ff', '--no-commit', 'unit-merge'], leadEnv));
+  refused(run(MAIN, ['commit', '--no-edit'], workerEnv));
+  passed(run(MAIN, ['commit', '--no-edit'], leadEnv));
+  assert.equal(git(MAIN, 'rev-parse', 'HEAD^2'), head(unit));
+  passed(run(MAIN, ['push', remote, 'HEAD:refs/heads/master'], leadEnv));
+  assert.equal(git(remote, 'rev-parse', 'master'), head(MAIN));
+  commitRefused(run(MAIN, commit, leadEnv));
 });
 
 // ---- idea-1167: every VibeSquad shim copy on the inherited PATH is dropped, not only this module's ----
@@ -301,7 +349,7 @@ test('1127T T2: isGitShimDir opens `git` once and checks that fd: dir, symlinks,
   assert.equal(isGitShimDir(unreadable), true, 'the same file once readable');
 });
 
-test('1167: a lead (any non-worker role) whose PATH carries a FOREIGN shim copy loses the worker shim and its main-checkout commit runs', { skip: !posix }, () => {
+test('1167: a FOREIGN worker shim is replaced by the non-worker guard', { skip: !posix }, () => {
   const inherited = { ...base, PATH: [foreignShim, GIT_SHIM_DIR, ...base.PATH.split(':'), foreignShim].join(':') };
   for (const meta of [{ role: 'lead' }, { role: 'brainstorm' }, {}, { labels: { role: 'lead' } }]) {
     const e = agentEnv('rn-1167', meta, inherited);
@@ -312,8 +360,8 @@ test('1167: a lead (any non-worker role) whose PATH carries a FOREIGN shim copy 
   }
   const lead = agentEnv('rn-1167-lead', { role: 'lead' }, inherited);
   const before = head(MAIN);
-  passed(run(MAIN, ['commit', '--allow-empty', '-m', 'lead commit under a foreign shim'], lead));
-  assert.notEqual(head(MAIN), before);
+  commitRefused(run(MAIN, commit, lead));
+  assert.equal(head(MAIN), before);
 });
 
 test('1167: a worker with a foreign copy on PATH gets exactly one shim, its own, first, and is still gated', { skip: !posix }, () => {
