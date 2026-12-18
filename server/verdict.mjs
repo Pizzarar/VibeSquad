@@ -196,13 +196,12 @@ function scanVerdicts(text) {
   return { entries, malformedFail };
 }
 
-// Some code reviewers supply both the requested C/H/M/L verdict and a plain
-// H/M/L copy for older consumers. Only a zero critical count can be dropped
-// losslessly. Compare the remaining counts and target byte-for-byte (idea-2727).
+// Reviewers may prefix either C/H/M/L or its H/M/L copy with VERDICT:.
+// Drop only a zero critical count. Compare remaining counts and target byte-for-byte.
 function passKey(entry) {
   const line = entry.line.trim();
   if (entry.verdict.hash.startsWith("plan:")) return line;
-  return line.replace(/^VERDICT: PASS 0\/(?=\d+\/\d+\/\d+ )/, "PASS ");
+  return line.replace(/^(?:VERDICT: )?PASS (?:0\/)?(?=\d+\/\d+\/\d+ )/, "PASS ");
 }
 
 function effectiveVerdict(text) {

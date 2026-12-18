@@ -295,6 +295,15 @@ test('idea-2804: a long review ending with both verdict formats logs one atteste
   }
 });
 
+test('idea-2812: inline review keeps the bare compatibility verdict after mid-turn prose', () => {
+  const reviewer = { profile: 'Review' };
+  const report = 'Now run the requested tests\nPASS 0/0/0/0 c03a33d3\n';
+  assert.equal(formatInlineDigest(report + 'PASS 0/0/0 c03a33d3', reviewer),
+    'PASS 0/0/0 c03a33d3 reviewer=Review — Now run the requested tests');
+  assert.match(formatInlineDigest(report + 'PASS 0/0/1 c03a33d3', reviewer), /^NO-VERDICT:/);
+  assert.match(formatInlineDigest(report + 'FAIL 0/1/0 c03a33d3', reviewer), /^FAIL 0\/1\/0 c03a33d3/);
+});
+
 test('idea-2804: inline attestation does not lose an earlier FAIL across a long tool tail and a later PASS', async () => {
   const workerId = 'rn-w-rev-split';
   const line = 'FAIL 1/0/0 e5548595';
