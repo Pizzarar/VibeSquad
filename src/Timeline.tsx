@@ -325,7 +325,11 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
       let ilit: ReturnType<typeof parseLiteral> = null;
       if (tgt && !tgt.isDir) {
         if (bareHit) { ilit = parseLiteral(bareHit, icwd); tgt = ilit ? { path: ilit.rel, line: tgt.line, isDir: false } : null; }
-        else { const r = literalClickTarget(tgt, m[7], icwd); ilit = r.lit; tgt = r.tgt; } // the click opens the very path the actions read
+        else {
+          const r = literalClickTarget(tgt, m[7], icwd); ilit = r.lit;
+          // An absolute token that parseInlineCodePath validated into a sibling-worktree route keeps a click-only link (no actions).
+          tgt = r.tgt ?? (isAbsInlinePath(m[7]) && tgt.path.startsWith("worktrees/") ? tgt : null); // else the click opens the very path the actions read
+        }
       } else if (tgt) tgt = literalClickTarget(tgt, m[7], icwd).tgt;
       const sha = tgt ? null : parseCommitToken(m[7]);
       const commitCwd = sha && agentId ? getAgentCwd(agentId) : undefined;
@@ -379,11 +383,11 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
     } else if (m[19] !== undefined) {
       const bcwd = agentId ? getAgentCwd(agentId) : undefined;
       const hit = lookupBareName(agentId, bcwd, m[19]);
-      const blit = hit ? parseLiteral(hit, bcwd) : null;
+      const blit = hit ? parseLiteral(hit, bcwd) : null; // no validated literal (e.g. POSIX backslash in a parent) = no link
       nodes.push(
-        hit ? (
+        blit ? (
           <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(blit, bcwd)}
-            onClick={() => openFileTarget({ path: blit ? blit.rel : hit, line: null, isDir: false })}>{m[19]}</button>
+            onClick={() => openFileTarget({ path: blit.rel, line: null, isDir: false })}>{m[19]}</button>
         ) : (
           <span key={keyIdx++}>{m[19]}</span>
         ),

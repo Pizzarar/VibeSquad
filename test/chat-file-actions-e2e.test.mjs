@@ -29,6 +29,8 @@ const ROOMS = [
 const ELIGIBLE = ["room-idle", "room-fresh"];
 const EXCLUDED_TITLES = ["Running room", "Archived room", "Other squad room"];
 
+let extraText = "";
+let resolveHits = {};
 function timelineEvents() {
   const events = [];
   const add = (type, fields) => events.push({ type, seq: events.length, ts: 1700000000000 + events.length, ...fields });
@@ -38,6 +40,7 @@ function timelineEvents() {
     "Source: `src/main.ts` and the folder `docs/`.",
     "Link: [site](https://example.test/page).",
     "Plain assistant text with no file.",
+    ...(extraText ? [extraText] : []),
   ].join("\n\n") });
   add("turn_done");
   return events;
@@ -77,6 +80,10 @@ async function openChat(t, fn, { viewport = { width: 1280, height: 800 }, readSt
         ["**/__vibesquad/health", (route) => route.fulfill({ json: { ok: true, lanEnabled: false } })],
         ["**/__vibesquad/runner/status", (route) => route.fulfill({ json: { enabled: true } })],
         [/\/runner\/agents\/[^/]+\/timeline\?/, (route) => route.fulfill({ json: { entries: [...toTimeline(timelineEvents()), ...(state.toolRows.map((filePath, i) => ({ timestamp: "2023-11-14T22:13:30.000Z", seqStart: 90 + i, seqEnd: 90 + i, item: { type: "tool_call", callId: `t-read-${i}`, name: "Read", status: "completed", detail: { type: "read", filePath } } })))], hasOlder: false } })],
+        [/\/__vibesquad\/fs\/resolve\?/, (route) => {
+          const name = new URL(route.request().url()).searchParams.get("name");
+          return route.fulfill({ json: { ok: true, cwd: CWD, path: resolveHits[name] ?? null } });
+        }],
         [/\/__vibesquad\/fs\/read\?/, (route) => {
           const url = new URL(route.request().url());
           state.reads.push({ cwd: url.searchParams.get("cwd"), path: url.searchParams.get("path") });
@@ -260,4 +267,46 @@ test("r2-4: after the source pane is torn down focus goes to the active chat nav
     assert.notEqual(at.tag, "BODY");
     assert.ok(at.current, "focus is on the active navigation control (aria-current)");
   }, { toolRow: [DOC_PATH] });
+});
+
+test("r4-1: a resolved prose bare name whose parent holds a POSIX backslash gets no link (no rewritten file)", { timeout: 120_000 }, async (t) => {
+  extraText = "See Guide.md for details.";
+  resolveHits = { "Guide.md": "docs\\notes/Guide.md" };
+  try {
+    await openChat(t, async ({ timeline, state }) => {
+      await timeline.locator(".tl-assistant").first().waitFor();
+      await timeline.getByText("See Guide.md for details.").waitFor();
+      assert.equal(await timeline.locator(".tl-file-link", { hasText: /^Guide\.md$/ }).count(), 0);
+      assert.deepEqual(state.reads, []);
+    });
+  } finally { extraText = ""; resolveHits = {}; }
+});
+
+test("r4-1b: a resolved prose bare name with a clean path still links, click reads the literal path", { timeout: 120_000 }, async (t) => {
+  extraText = "See Guide.md for details.";
+  resolveHits = { "Guide.md": "docs/notes/Guide.md" };
+  try {
+    await openChat(t, async ({ timeline, state }) => {
+      const link = timeline.locator(".tl-file-link", { hasText: /^Guide\.md$/ }).first();
+      await link.waitFor();
+      assert.equal(await link.getAttribute("data-vs-file"), "docs/notes/Guide.md");
+      assert.deepEqual(state.errors, []);
+    });
+  } finally { extraText = ""; resolveHits = {}; }
+});
+
+test("r4-2: an explicit sibling-worktree absolute inline-code path stays a click-only link (no actions)", { timeout: 120_000 }, async (t) => {
+  extraText = "Sibling: `/workspace/project/worktrees/repo/unit/docs/readme.md:3` here.";
+  try {
+    await openChat(t, async ({ page, timeline, menu }) => {
+      const link = timeline.locator(".tl-assistant .tl-file-link", { hasText: "worktrees/repo/unit/docs/readme.md:3" }).first();
+      await link.waitFor();
+      assert.equal(await link.getAttribute("data-vs-file"), null);
+      await link.focus();
+      await page.keyboard.press("ContextMenu");
+      const labels = await menuLabels(menu).catch(() => []);
+      assert.ok(!labels.includes("Download"), `no Download on a click-only link: ${labels}`);
+      assert.ok(!labels.some((l) => /^Attach to Conference room/.test(l)));
+    });
+  } finally { extraText = ""; }
 });
