@@ -272,9 +272,116 @@ test("owner HTTP PATCH and `vs controller revert-all` CLI; agents are refused", 
   assert.match(await cli("revert-all", "--team", "site"), /site: no one-chat lanes; nothing to revert/);
   await flipAll();
   assert.match(await cli("revert-all", "--team", "site"), /site: 3 lane\(s\) back to classic: art, web, ui/);
-  await assert.rejects(cli("revert-all", "--team", "site", "--revision", "stale"), /409/);
+  await assert.rejects(cli("revert-all", "--team", "site", "--revision", "0".repeat(40)), /409/);
   await assert.rejects(cli("revert-all", "--team", "nope"), /404/);
   await assert.rejects(cli("flip"), /usage: vs controller revert-all/);
   await assert.rejects(commandController({ _: ["revert-all"], team: "site" }, { env: { VS_AGENT_ID: "rn-test" } }), /owner verb/);
   await assert.rejects(commandController({ _: ["revert-all"], team: "site" }, { env: { VS_AGENT_TOKEN: "x" } }), /owner verb/);
+});
+
+// ---- W2-1 review (gpt-6.2-sol FAIL on 9face1f6) regressions ----
+
+function cliHarness(t, teams) {
+  const homeDir = mkdtempSync(join(tmpdir(), "revert-all-review-"));
+  const oldHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = homeDir;
+  t.after(() => { process.env.VIBESQUAD_HOME = oldHome; });
+  const file = join(homeDir, "teams.json");
+  writeFileSync(file, JSON.stringify({ teams }, null, 2) + "\n");
+  const bodies = [];
+  const server = createServer(async (req, res) => {
+    let raw = "";
+    for await (const c of req) raw += c;
+    const body = JSON.parse(raw);
+    bodies.push(body);
+    const r = await patchTeamsRegistryAsync(body, homeDir);
+    res.writeHead(r.status, { "content-type": "application/json" }).end(JSON.stringify(r.body));
+  });
+  server.listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  const env = { VIBESQUAD_HOME: homeDir };
+  const cli = async (...args) => {
+    if (!server.listening) await once(server, "listening");
+    env.VIBESQUAD_PORT = server.address().port;
+    const flags = parseArgs(["controller", ...args]);
+    flags._.shift();
+    let text = "";
+    assert.equal(await commandController(flags, { env }, s => { text += s; }), 0);
+    return text;
+  };
+  return { file, bodies, cli, registry: () => JSON.parse(readFileSync(file, "utf8")) };
+}
+
+test("review MEDIUM: --team matches the exact Squad id before a display name; ambiguous names error", async t => {
+  const { bodies, cli, registry } = cliHarness(t, [
+    { id: "other", name: "site", controller: "one-chat", lanes: [{ id: "art" }] },
+    { id: "site", name: "Website", controller: "one-chat", lanes: [{ id: "web" }] },
+    { id: "twin-a", name: "Twin", lanes: [] },
+    { id: "twin-b", name: "twin", lanes: [] },
+  ]);
+  const json = JSON.parse(await cli("revert-all", "--team", "site", "--json"));
+  assert.equal(json.teamId, "site");
+  assert.deepEqual(json.reverted, ["web"]);
+  assert.equal(laneControllerOf("site", "web", registry()), "classic");
+  // The Squad merely NAMED "site" is untouched.
+  assert.equal(laneControllerOf("other", "art", registry()), "one-chat");
+  // A unique display name still resolves; set-project uses the same lookup.
+  assert.match(await cli("set-project", "one-chat", "--team", "Website"), /^site: project default one-chat/);
+  assert.equal(bodies.at(-1).teamId, "site");
+  const n = bodies.length;
+  for (const verb of [["revert-all"], ["set-project", "classic"]]) {
+    await assert.rejects(cli(...verb, "--team", "twin"), /matches several Squads by name: twin-a \("Twin"\), twin-b \("twin"\)/);
+  }
+  assert.equal(bodies.length, n, "an ambiguous --team never reaches the server");
+});
+
+test("review LOW: an empty or malformed --revision is refused instead of dropping the guard", async t => {
+  const { bodies, cli } = cliHarness(t, [{ id: "site", controller: "one-chat", lanes: [{ id: "web" }] }]);
+  for (const verb of [["revert-all"], ["set-project", "classic"]]) {
+    for (const bad of ["--revision=", "--revision=   ", "--revision=12", "--revision=stale"]) {
+      await assert.rejects(cli(...verb, "--team", "site", bad), /--revision needs a teams\.json revision/, bad);
+    }
+    await assert.rejects(commandController({ _: verb, team: "site", revision: true }, { env: {} }), /--revision needs/);
+  }
+  assert.equal(bodies.length, 0);
+});
+
+test("review LOW: revert-all/set-project leave other Squads' fields byte-identical (no releaseFreeze trim)", async t => {
+  const { file } = setup(t);
+  const cur = JSON.parse(readFileSync(file, "utf8"));
+  cur.teams[0].direction.releaseFreeze = { commit: "abc1234", at: "2026-12-18T12:00:00Z", release: "  v2.0  " };
+  cur.teams[1].direction = { releaseFreeze: { commit: "abc1234", at: "2026-12-18T12:00:00Z", release: "  v1.0  " } };
+  writeFileSync(file, JSON.stringify(cur, null, 2) + "\n");
+  const otherBytes = () => JSON.stringify(JSON.parse(readFileSync(file, "utf8")).teams[1]);
+  const before = otherBytes();
+  for (const op of [
+    { op: "setProjectController", teamId: "site", controller: "one-chat" },
+    { op: "revertAllControllers", teamId: "site" },
+    { op: "setLaneController", teamId: "site", laneId: "art", controller: "one-chat" },
+  ]) {
+    const r = await patchTeamsRegistryAsync(op, process.env.VIBESQUAD_HOME);
+    assert.equal(r.status, 200, op.op);
+    assert.equal(otherBytes(), before, op.op);
+    // The target Squad's unrelated direction field is not rewritten either.
+    assert.equal(JSON.parse(readFileSync(file, "utf8")).teams[0].direction.releaseFreeze.release, "  v2.0  ", op.op);
+    assert.ok(readFileSync(file, "utf8").includes('"release": "  v1.0  "'), op.op);
+  }
+  // A write that supplies the direction still normalizes it (setDirection keeps its old behaviour).
+  const r = await patchTeamsRegistryAsync({ op: "setDirection", teamId: "other", direction: { releaseFreeze: { commit: "abc1234", at: "2026-12-18T12:00:00Z", release: " v3 " } } }, process.env.VIBESQUAD_HOME);
+  assert.equal(r.status, 200);
+  assert.equal(JSON.parse(readFileSync(file, "utf8")).teams[1].direction.releaseFreeze.release, "v3");
+});
+
+test("review LOW: a duplicated lane id is reverted and restored once", async t => {
+  const { file, restored } = setup(t);
+  const cur = JSON.parse(readFileSync(file, "utf8"));
+  cur.teams[0].lanes.push({ id: "web", controller: "one-chat" });
+  cur.teams[0].lanes.find(l => l.id === "web").controller = "one-chat";
+  writeFileSync(file, JSON.stringify(cur));
+  assert.doesNotThrow(() => validateTeamsBody(cur.teams), "existing registries with a duplicate lane id still load");
+  const r = await patchTeamsRegistryAsync({ op: "revertAllControllers", teamId: "site" }, process.env.VIBESQUAD_HOME);
+  assert.equal(r.status, 200);
+  assert.deepEqual(r.body.reverted, ["web"]);
+  assert.deepEqual(r.body.cleared, ["web", "docs"]);
+  assert.deepEqual(restored, ["site/web"]);
 });

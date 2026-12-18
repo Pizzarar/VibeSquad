@@ -35,6 +35,8 @@ export function foldersOf(data) {
 
 const lc = (v) => String(v ?? "").trim().toLowerCase();
 
+const uniq = ids => [...new Set(ids)];
+
 // A controller owns one lane, even when the team shares a direction across lanes.
 export function laneControllerOf(teamId, laneId, cfg) {
   const team = cfg?.teams?.find(t => lc(t?.id) === lc(teamId));
@@ -51,10 +53,15 @@ export function onClassicRestored(fn) {
 
 function notifyClassicRestored(file, before, after) {
   if (!classicListeners.size || !Array.isArray(before)) return;
+  const fired = new Set();
   for (const team of before) {
     if (!Array.isArray(team?.lanes)) continue;
     for (const lane of team.lanes) {
       if (lane?.controller !== "one-chat") continue;
+      // A registry may list a lane id twice (validation tolerates it): restore each team/lane once.
+      const key = `${team.id}\u0000${lane?.id}`;
+      if (fired.has(key)) continue;
+      fired.add(key);
       const current = after.find(t => t.id === team.id)?.lanes?.find(l => l.id === lane.id);
       if (!current || current.controller === "one-chat") continue;
       for (const fn of classicListeners) {
@@ -305,10 +312,10 @@ export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverr
       r = { teams: teams.map(t => t === team ? { ...t, lanes } : t), folders: foldersOf(cur) };
     } else if (op.op === "revertAllControllers") {
       if (typeof op.teamId !== "string" || !op.teamId) return { status: 400, body: { error: "teamId is required" } };
-      const team = teams.find(t => lc(t?.id) === lc(op.teamId));
+      const team = teams.find(t => t?.id === op.teamId) ?? teams.find(t => lc(t?.id) === lc(op.teamId));
       if (!team) return { status: 404, body: { error: "unknown team" } };
       const lanes = Array.isArray(team.lanes) ? team.lanes : [];
-      const reverted = lanes.filter(l => l?.controller === "one-chat").map(l => l.id);
+      const reverted = uniq(lanes.filter(l => l?.controller === "one-chat").map(l => l.id));
       if (!reverted.length) {
         // Idempotent: nothing to revert means no write, so a repeat tap never bumps the revision or re-fires listeners.
         return { status: 200, file: readPath, prevTeams: cur.teams,
@@ -446,6 +453,7 @@ function teamsRegistryWrite(parsed, rootDir) {
 
 /** Writes `cur` + the new teams (+ folders when given; else the file's own are kept) atomically under the held lock. */
 function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders }) {
+  const curById = new Map((Array.isArray(cur.teams) ? cur.teams : []).map(t => [t?.id, t]));
   const firstTeam = teams[0] ?? null;
   const leadFlagTokens =
     typeof parsed.leadFlagTokens === "number"
@@ -476,6 +484,9 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders }) {
     teams: teams.map(team => {
       const freeze = team.direction?.releaseFreeze;
       if (freeze?.release === undefined) return team;
+      // Normalize only a direction this write supplies: a PATCH that leaves a team's direction object untouched (other
+      // Squads, or a controller op on this one) keeps its bytes as they are (One Chat W2-1 review).
+      if (curById.get(team.id)?.direction === team.direction) return team;
       return { ...team, direction: { ...team.direction, releaseFreeze: { ...freeze, release: freeze.release.trim() } } };
     }),
     ...(folders !== undefined ? { folders } : {}),

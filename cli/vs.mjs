@@ -4428,12 +4428,42 @@ function dispatchLines(w) {
  * the team (default: the caller's team) goes back to classic in one registry write on the server, which re-primes each
  * idle lead. Idempotent: a repeat reverts 0 lanes and writes nothing.
  */
+/**
+ * Strict Squad lookup for owner controller verbs (live registry): exact id, then case-insensitive id, then a display-name
+ * match only when it is unique. Ambiguity throws with the candidates; no match passes the raw id through (server 404s).
+ */
+function resolveControllerTeamId(value) {
+  const raw = String(value ?? "").trim();
+  const teams = loadTeamsFile().teams.filter(t => t && typeof t.id === "string");
+  const needle = raw.toLowerCase();
+  const pick = (matches, how) => {
+    if (matches.length === 1) return matches[0].id;
+    if (matches.length > 1) {
+      throw new Error(`--team ${raw} matches several Squads by ${how}: ${matches.map(t => `${t.id}${t.name ? ` ("${t.name}")` : ""}`).join(", ")}; pass the exact Squad id`);
+    }
+    return null;
+  };
+  return teams.find(t => t.id === raw)?.id
+    ?? pick(teams.filter(t => t.id.toLowerCase() === needle), "id")
+    ?? pick(teams.filter(t => typeof t.name === "string" && t.name.trim().toLowerCase() === needle), "name")
+    ?? raw;
+}
+
 export async function commandController(flags, ctx = createContext(), out = s => process.stdout.write(s)) {
   const [action, extra] = flags._;
   if (action !== "revert-all" || extra) throw new Error("usage: vs controller revert-all [--team <id>] [--revision <rev>] [--json]");
   assertOwnerShell("vs controller revert-all", ctx.env);
-  const teamId = flags.team ? resolveTeam(flags.team).id : resolveIdentity({}).team.id;
-  const body = { op: "revertAllControllers", teamId, ...(flags.revision ? { revision: String(flags.revision) } : {}) };
+  const teamId = flags.team ? resolveControllerTeamId(flags.team) : resolveIdentity({}).team.id;
+  let revision = {};
+  if (flags.revision !== undefined) {
+    // An empty or bare `--revision` must never silently drop the stale-write guard.
+    const rev = typeof flags.revision === "string" ? flags.revision.trim() : "";
+    if (!/^(?:[0-9a-f]{40}|none)$/i.test(rev)) {
+      throw new Error(`--revision needs a teams.json revision (40-char hex sha1 or "none"), got ${JSON.stringify(flags.revision)}`);
+    }
+    revision = { revision: rev.toLowerCase() };
+  }
+  const body = { op: "revertAllControllers", teamId, ...revision };
   const result = await patchToVsServer(ctx, "/api/teams", body);
   const reverted = Array.isArray(result.reverted) ? result.reverted : [];
   if (flags.json) out(JSON.stringify({ teamId: result.teamId ?? teamId, reverted, revision: result.revision }) + "\n");
