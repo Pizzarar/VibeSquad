@@ -1143,6 +1143,11 @@ html[data-vibe="boring"] .boring-needs-open .boring-needs-proj { display: inline
 html[data-vibe="boring"] .boring-needs-open .boring-needs-who { max-width: clamp(45cqw, calc(65cqw - (100cqw - 300px) * 1000), 65cqw); }
 /* R6-3: the Needs-you reason wraps to 2 lines (full text stays in the tooltip). */
 html[data-vibe="boring"] .boring-needs-reason { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+/* idea-2777: expand a clipped reason in place; toggle sits under it (only rendered when clipped), dimmed by colour. */
+html[data-vibe="boring"] .boring-needs-why { flex-wrap: wrap; }
+html[data-vibe="boring"] .boring-needs-reason.expanded { display: block; -webkit-line-clamp: unset; line-clamp: unset; overflow: visible; }
+html[data-vibe="boring"] .boring-needs-reason-toggle { flex: none; margin: 0; padding: 0; border: 0; background: transparent; color: var(--muted); opacity: 1; font: inherit; font-size: var(--t-small); line-height: 1.3; cursor: pointer; }
+html[data-vibe="boring"] .boring-needs-reason-toggle:hover, html[data-vibe="boring"] .boring-needs-reason-toggle:focus-visible { color: var(--text); text-decoration: underline; }
 /* R7-1: neutral placeholder while a deep link waits for the roster. */
 html[data-vibe="boring"] .boring-opening { margin: auto; color: var(--muted, #888); font-size: 14px; }
 

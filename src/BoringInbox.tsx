@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { answerItem, attentionItems, clearItem, formatAge, isCountedAttention, itemSince, laterItem, type AttentionDeps, type AttentionItem } from "./attentionItems";
 import { clearUnreadLocal, dismissLocal, snoozeLocal } from "./attentionLocal";
 import type { FeedEntry } from "./demo";
@@ -10,6 +10,7 @@ import { boringLaneLabel, boringLocationLane } from "./boringLocation";
 import type { Member, TeamView } from "./teams";
 import { cleanTitle } from "./ui";
 import { fetchLog } from "./TeamFeed";
+import { isReasonClipped, showReasonToggle } from "./reasonClip";
 
 // D2 2.2 (docs/PLAN_DESK_UX_REDESIGN.md): the Normal-mode top-of-sidebar attention strip across every project.
 // Labelled NEEDS YOU, never "Inbox": "Idea Inbox" stays the parked-ideas backlog. Thanks to Antigravity by Google DeepMind.
@@ -26,6 +27,33 @@ const deps: AttentionDeps = {
   after: (ms, fn) => void setTimeout(fn, Math.min(ms, 2 ** 31 - 1)),
   refresh: bumpAgents,
 };
+
+/** idea-2777: reason clamped to 2 lines; a compact button expands it in place, only when the text is actually clipped. */
+function NeedsReason({ text, toggle }: { text: string; toggle: boolean }) {
+  const ref = useRef<HTMLSpanElement>(null);
+  const [expanded, setExpanded] = useState(false);
+  const [clipped, setClipped] = useState(false);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el || expanded) return; // measure only while collapsed; the toggle stays while expanded
+    const measure = () => setClipped(isReasonClipped(el.scrollHeight, el.clientHeight));
+    measure();
+    if (typeof ResizeObserver === "undefined") return;
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [text, expanded]);
+  return (
+    <>
+      <span ref={ref} className={`boring-needs-reason${expanded ? " expanded" : ""}`} data-testid="boring-needs-reason">{text}</span>
+      {toggle && showReasonToggle(clipped, expanded) && (
+        <button type="button" className="boring-needs-reason-toggle" data-testid="boring-needs-reason-toggle" aria-expanded={expanded} onClick={() => setExpanded((v) => !v)}>
+          {expanded ? "Show less" : "Show more"}
+        </button>
+      )}
+    </>
+  );
+}
 
 export type NeedsYouRow = { item: AttentionItem; member: Member; view: TeamView; teamId: string; project: string; lane: string; age: string; since: number; who: string };
 type DoneLog = { teamId: string; project: string; entries: FeedEntry[] };
@@ -186,7 +214,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
                   {menu(r)}
                 </div>
                 <div className="boring-needs-why" title={`${needsYouReason(item)} · ${r.project} › ${r.lane}`}>
-                  <span className="boring-needs-reason">{needsYouReason(item)}</span>
+                  <NeedsReason text={needsYouReason(item)} toggle={!sidebarMenu} />
                 </div>
                   {quick && (
                     <span className="boring-needs-actions">
