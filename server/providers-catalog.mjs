@@ -947,6 +947,9 @@ const LOG_HEAD_BYTES = 64;
 /** Parsed lines of one append-only vs log, cached by (size, mtime) and extended from the last offset; a shrunk or replaced file
  * (first bytes differ) is re-read whole. Unparsable lines and non-objects are dropped, as every reader did before. */
 function logLines(file, maxBytes = Infinity) {
+  try { return logLinesUnsafe(file, maxBytes); } catch { logLineFiles.delete(file); return []; } // an unreadable entry (a directory named x.jsonl, EACCES) is skipped, as before the cache
+}
+function logLinesUnsafe(file, maxBytes) {
   let st;
   try { st = statSync(file); } catch { logLineFiles.delete(file); return []; }
   let c = logLineFiles.get(file);
@@ -2301,6 +2304,8 @@ function logOwner(e, file, laneTeams) {
   if (typeof e.team === "string" && e.team) return e.team;
   if (typeof e.squad === "string" && e.squad) return e.squad;
   if (basename(file) === "log.jsonl" && basename(dirname(dirname(file))) === "teams") return basename(dirname(file));
+  const lf = /^(.+?)--.+\.jsonl$/.exec(basename(file)); // logs/<team>--<lane>.jsonl: the writer's mirror of the team log
+  if (lf && basename(dirname(file)) === "logs") return lf[1];
   return laneTeams?.get(e.lane) ?? null;
 }
 
@@ -2357,14 +2362,15 @@ export function readUsageLogSignals(home, { sinceMs, squad } = {}) {
         continue;
       }
       if (sinceMs !== null && sinceMs !== undefined && t <= sinceMs) continue;
-      const key = `${lane}\u0000${t}\u0000${textStr.slice(0, 60)}`;
+      const hm = type === "metric" ? /^(team-mismatch|lane-autofix|team-label-fallback):/.exec(textStr) : null;
+      const hteam = hm ? (hm[1] === "team-mismatch" ? /\bderived=(\S+)/ : /\bteam=(\S+)/).exec(textStr)?.[1] ?? "?" : "";
+      if (hm && squad && hteam !== squad) continue; // Squad scope first, so another Squad's same-ms row cannot shadow this one
+      const key = `${lane}\u0000${t}\u0000${hteam}\u0000${textStr.slice(0, 60)}`;
       if (seen.has(key)) continue;
       seen.add(key);
       if (type === "metric") {
-        const hm = /^(team-mismatch|lane-autofix|team-label-fallback):/.exec(textStr);
         if (hm) {
-          const team = (hm[1] === "team-mismatch" ? /\bderived=(\S+)/ : /\bteam=(\S+)/).exec(textStr)?.[1] ?? "?";
-          if (squad && team !== squad) continue; // Squad scope: the team the line names
+          const team = hteam;
           const k = `${hm[1]}|${team}|${lane || "-"}`;
           hygieneCounts.set(k, (hygieneCounts.get(k) ?? 0) + 1);
           continue; // spawn-hygiene counters, never listed as note/friction lines
