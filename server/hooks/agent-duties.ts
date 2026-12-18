@@ -5080,11 +5080,31 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       log(`worker auto-closed after done report: ${agentId}`);
     }
 
+    // Runner returns the whole roster without pageInfo. Cursor hosts need every page before
+    // any archive can change page boundaries, or a Director's Painter can be ruled out.
+    async function workerRoster(paseo: Paseo) {
+      const agents = new Map<string, AgentSnap>();
+      const cursors = new Set<string>();
+      let cursor: string | undefined;
+      for (;;) {
+        const { entries, pageInfo } = await paseo.agents.list({
+          includeBackground: true, filter: { includeBackground: true }, page: { limit: 200, ...(cursor ? { cursor } : {}) },
+        });
+        for (const { agent } of entries) {
+          if (agent?.id) agents.set(agent.id, { ...agent, labels: agent.labels ?? {} });
+        }
+        if (!pageInfo?.hasMore) return agents;
+        const next = pageInfo.nextCursor;
+        if (!next || cursors.has(next)) throw new Error("incomplete worker roster: missing or repeated cursor");
+        cursors.add(next);
+        cursor = next;
+      }
+    }
+
     /** idea-783: the live Painter id an Art Director serves, null when none, "" when the roster could not be read. */
     async function liveDuetPainter(paseo: Paseo, director: AgentSnap): Promise<string | null> {
       try {
-        const res = await paseo.agents.list({ includeBackground: true, filter: { includeBackground: true }, page: { limit: 200 } });
-        return liveDuetPainterOf(director, (res.entries as any[]).map((e) => e?.agent).filter(Boolean));
+        return liveDuetPainterOf(director, [...(await workerRoster(paseo)).values()]);
       } catch {
         return "";
       }
@@ -6115,7 +6135,7 @@ ${detail}` : text, refs: [d.setId] };
       /** Per Squad (team) then lane: the ids in `archive`. */
       byLane: Record<string, Record<string, string[]>>;
       kept: Record<SweepKeepReason, SweepItem[]>;
-      /** The agent list hit the 200 cap: there may be more agents than this report covers. */
+      /** The roster could not be read completely. No archive attempted. */
       truncated?: boolean;
       /** The 5-min tick is mid-sweep: nothing was evaluated, retry. */
       busy?: boolean;
@@ -6136,8 +6156,11 @@ ${detail}` : text, refs: [d.setId] };
       if (sweeping) return { ...report, busy: true };
       sweeping = true;
       try {
-        const res = await paseo.agents.list({ includeBackground: true, filter: { includeBackground: true }, page: { limit: 200 } });
-        if ((res.entries as any[]).length >= 200) report.truncated = true;
+        const roster = await workerRoster(paseo).catch((err) => {
+          report.truncated = true;
+          throw err;
+        });
+        const agents = [...roster.values()];
         const grace = deps.doneArchiveGraceMs ?? 30 * 60_000;
         const logIndex = new Map<string, DoneIndex>(); // once per team per sweep
         const kinds = new Map<string, Promise<"digest" | "manager" | "other">>(); // author id -> kind, once per sweep
@@ -6145,7 +6168,7 @@ ${detail}` : text, refs: [d.setId] };
           let k = kinds.get(id);
           if (!k) {
             k = (async () => {
-              const fromList = (res.entries as any[]).find((x) => x.agent?.id === id)?.agent;
+              const fromList = roster.get(id);
               const labels = (fromList ?? (await snap(paseo, id)))?.labels ?? {};
               if (isDigestAgent(labels)) return "digest" as const;
               const role = String(labels.role ?? "").trim().toLowerCase();
@@ -6156,8 +6179,7 @@ ${detail}` : text, refs: [d.setId] };
           return k;
         };
         const branchState = new Map<string, Promise<{ unit: string; merged: boolean }>>(); // once per cwd per sweep
-        for (const e of res.entries as any[]) {
-          const a = { ...e.agent, labels: e.agent?.labels ?? {} } as AgentSnap;
+        for (const a of agents) {
           if (!a.id || a.archivedAt || a.internal || a.labels[AUTO_ARCHIVED_LABEL] === "1") continue;
           const where = teamOf(a.labels, a.cwd);
           const item: SweepItem = { id: a.id, team: where?.team ?? "-", lane: where?.lane ?? String(a.labels.lane ?? "-") };
@@ -6166,7 +6188,7 @@ ${detail}` : text, refs: [d.setId] };
             keep("not-worker");
             continue;
           }
-          if (liveDuetPainterOf(a, (res.entries as any[]).map((x) => x?.agent).filter(Boolean))) {
+          if (liveDuetPainterOf(a, agents)) {
             keep("duet-partner"); // idea-783: an Art Director stays while its Painter is live (same rule as closeFinishedWorker)
             continue;
           }

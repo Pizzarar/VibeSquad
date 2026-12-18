@@ -2519,7 +2519,7 @@ test(
 );
 
 test(
-  "B3: report flags truncated at the 200 cap, busy while another sweep runs, and a retired lead's verdict-shaped ref never credits a worker",
+  "B3: report handles full rosters and concurrent sweeps, and a retired lead's verdict-shaped ref never credits a worker",
   withEnv(async ({ vsHome, briefRoot }) => {
     const mk = (id: string, labels: Record<string, string> = {}) => ({
       id, title: id, cwd: CWD, status: "idle", provider: "claude", model: "claude-opus-5-5", resumable: true,
@@ -2541,7 +2541,50 @@ test(
       assert.equal(second.busy, true, "a concurrent report says busy, not a silent count 0");
       assert.deepEqual(first.kept["no-done-report"].map((i: any) => i.id), ["w-x"], "former-lead is a manager: its ref is not w-x's report");
       for (let i = 0; i < 200; i++) agents.set(`pad-${i}`, mk(`pad-${i}`, { role: "lead" }));
-      assert.equal((await h.sweepDoneWorkersReport({ now })).truncated, true);
+      const full = await h.sweepDoneWorkersReport({ now });
+      assert.equal(full.truncated, undefined);
+      assert.equal(full.kept["not-worker"].length, 202);
+    } finally {
+      h.stop?.();
+    }
+  }),
+);
+
+test(
+  "idea-2687: sweep reads all pages before applying, deduplicates workers and stops on a broken cursor",
+  withEnv(async ({ vsHome, briefRoot }) => {
+    const agents = new Map<string, any>();
+    for (let i = 0; i < 371; i++) {
+      const id = `a-${i}`;
+      const role = i === 199 || i === 370 ? "worker" : "lead";
+      agents.set(id, { id, title: id, cwd: CWD, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role } });
+    }
+    const h = harness(agents, { briefRoot, unitBranchState: async () => ({ unit: "u", merged: true }) });
+    try {
+      await h.onTurnEnded(agents.get("a-0"));
+      mkdirSync(join(vsHome, "teams", "vibesquad"), { recursive: true });
+      const ts = new Date(Date.now() - 3600_000).toISOString();
+      writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"), ["a-199", "a-370"].map(
+        (agent) => JSON.stringify({ ts, agent, type: "done", text: "PASS" }) + "\n",
+      ).join(""));
+      const all = [...agents.values()].map((agent) => ({ agent }));
+      let broken = true;
+      const cursors: string[] = [];
+      h.paseo.agents.list = async ({ page }: any = {}) => {
+        cursors.push(page.cursor ?? "first");
+        return {
+          entries: page.cursor ? all.slice(199) : all.slice(0, 200),
+          pageInfo: { hasMore: !page.cursor || broken, nextCursor: "tail" },
+        };
+      };
+      assert.equal((await h.sweepDoneWorkersReport({ apply: true })).truncated, true);
+      assert.deepEqual(h.archivedIds, []);
+      broken = false;
+      const applied = await h.sweepDoneWorkersReport({ apply: true });
+      assert.equal(applied.truncated, undefined);
+      assert.deepEqual(cursors, ["first", "tail", "first", "tail"]);
+      assert.equal(applied.kept["not-worker"].length, 369);
+      assert.deepEqual(h.archivedIds, ["a-199", "a-370"]);
     } finally {
       h.stop?.();
     }
