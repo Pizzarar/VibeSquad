@@ -140,7 +140,7 @@ import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, reviewTurnText, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, reviewTurnText, VERDICT_LINE_RE, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -1145,8 +1145,7 @@ function isNoWorkReport(text: string): boolean {
  *   capped at 200 chars), or `NO-VERDICT: <snippet>` when no verdict line exists (never `PASS`).
  * - Non-reviewers: returns null for empty/whitespace or still-running/no-final-report messages;
  *   otherwise skips pure markdown heading lines and returns a clean 1-line summary (<= 200 chars),
- *   preserving leading `PASS:` / `FAIL:` / `NO-VERDICT:` or prefixing `FAIL:` only when starting with `FAIL`/`BLOCKED`
- *   or carrying an explicit non-zero failure count (`1 failed`, `3 failing`, `fail 2`).
+ *   preferring verdict lines over prose. Infer failure from test counts only for reports without a verdict.
  */
 export function formatInlineDigest(last: string, worker?: InlineDigestWorker | null): string | null {
   const raw = String(last ?? "").trim();
@@ -1193,16 +1192,22 @@ export function formatInlineDigest(last: string, worker?: InlineDigestWorker | n
 
   if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(first) && bodyLines.length === 1) return null;
 
-  // Prefer an explicit leading verdict if present.
-  if (INLINE_LEADING_VERDICT_RE.test(first)) return capDigestLine(first);
   const explicitFailLine = bodyLines.find((l) => INLINE_EXPLICIT_FAIL_LINE_RE.test(l));
   if (explicitFailLine) return capDigestLine(explicitFailLine);
-  const explicitFail = INLINE_STARTS_FAIL_OR_BLOCKED_RE.test(first) || hasExplicitFailureCount(raw);
-  if (!explicitFail) {
+  // Resolve the whole set of verdict lines before falling back to test output.
+  // A report may include "fail 2" from the run before the fix (idea-2812).
+  const startsFail = INLINE_STARTS_FAIL_OR_BLOCKED_RE.test(first);
+  const leadingVerdict = INLINE_LEADING_VERDICT_RE.exec(first)?.[1];
+  if (!startsFail && leadingVerdict !== "NO-VERDICT" && VERDICT_LINE_RE.test(raw)) {
+    return capDigestLine(extractVerdictLine(raw) ?? `NO-VERDICT: ${first}`);
+  }
+  if (leadingVerdict) return capDigestLine(first);
+  if (!startsFail) {
     const explicitPassLine = bodyLines.find((l) => INLINE_EXPLICIT_PASS_LINE_RE.test(l));
     if (explicitPassLine) return capDigestLine(explicitPassLine);
   }
 
+  const explicitFail = startsFail || hasExplicitFailureCount(raw);
   const cleanedFirst = explicitFail
     ? first.replace(/^[*_\s]*fail[*_\s]*[:—\-]\s*/i, "")
     : first.replace(/^[*_\s]*pass[*_\s]*[:—\-]\s*/i, "");
