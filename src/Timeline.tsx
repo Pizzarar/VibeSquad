@@ -25,7 +25,7 @@ import { RefLink } from "./RefPopover";
 import { openRightDockTab } from "./RightDock";
 import { perfEndPainted, perfSendEvent } from "./perf";
 import { TIMELINE_FILTERS, adjacentPrompt, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, type SearchLocation, type TimelineFilter, type TimelinePrompt } from "./timelineFilter";
-import { BARE_NAME_RE, isBareNameToken, BARE_PATH_RE, bareNamesVersion, isAbsInlinePath, isLocalHref, localLinkTarget, literalClickTarget, lookupBareName, parseFileToken, parseInlineCodePath, subscribeBareNames } from "./fileLinks";
+import { BARE_NAME_RE, bareNameOf, BARE_PATH_RE, bareNamesVersion, isAbsInlinePath, isLocalHref, localLinkTarget, literalClickTarget, lookupBareName, parseFileToken, parseInlineCodePath, subscribeBareNames } from "./fileLinks";
 import { toolStartsExpanded, usePref } from "./prefs";
 import { TOOL_OUTPUT_FOLD_LINES, diffStats, foldLines, formatDuration, summarizeTools, toolDurationMs, toolKind, toolTarget } from "./toolRows";
 import { groupToolRuns, isFailedTool, isRunExpanded, isSubAgentTool, toggleRunExpanded, toolRunToggleKey, type ToolRunGroup } from "./toolRuns";
@@ -317,8 +317,9 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
       const icwd = agentId ? getAgentCwd(agentId) : undefined;
       let tgt = parseInlineCodePath(m[7], icwd);
       let bareHit: string | null | undefined;
-      if (tgt && !tgt.isDir && agentId && isBareNameToken(m[7])) { // classified from the original token, never the normalised path
-        const hit = lookupBareName(agentId, icwd, tgt.path);
+      const bareName = bareNameOf(m[7]); // classified AND spelled from the original token, never the normalised path
+      if (tgt && !tgt.isDir && agentId && bareName && tgt.path === bareName) {
+        const hit = lookupBareName(agentId, icwd, bareName);
         bareHit = hit;
         tgt = hit ? { ...tgt, path: hit } : null;
       }

@@ -235,7 +235,7 @@ test("idea-247: a root-level absolute path resolves as the repo-root file, not a
   assert.deepEqual(parseInlineCodePath("/home/a/repo/README.md:3", "/home/a/repo"), { path: "README.md", line: 3, isDir: false });
   for (const s of [W(`${WCWD}|README.md`), "/home/a/repo/README.md", "c:/x/README.md"]) assert.equal(isAbsInlinePath(s), true, s);
   for (const s of ["README.md", "src/a.ts", "./README.md"]) assert.equal(isAbsInlinePath(s), false, s);
-  assert.ok(timeline.includes("isBareNameToken(m[7])"), "Timeline decides the bare-name lookup from the original token (absolute and explicit tokens never qualify)");
+  assert.ok(timeline.includes("bareNameOf(m[7])"), "Timeline decides the bare-name lookup from the original token (absolute and explicit tokens never qualify)");
   assert.equal(isBareNameToken("/home/a/repo/README.md"), false);
 });
 test("inline absolute negatives: no ext, outside workspace, UNC, URL, prose", () => {

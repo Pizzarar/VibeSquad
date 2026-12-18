@@ -53,7 +53,7 @@ async function openChat(t, fn, { viewport = { width: 1280, height: 800 }, readSt
   const unavailable = browserSkipReason({ pw, exe });
   if (unavailable) return t.skip(unavailable);
   await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ baseUrl, openPage }) => {
-    const state = { toolRows: toolRow ? (Array.isArray(toolRow) ? [...toolRow] : [DOC_PATH]) : [], reads: [], resolves: [], guards: [], addDocs: [], rounds: [], posts: [], listQueries: [], errors: [], other: [], readStatus, addDocStatus, addDocDelayMs, roomGetDelayMs };
+    const state = { toolRows: toolRow ? (Array.isArray(toolRow) ? [...toolRow] : [DOC_PATH]) : [], reads: [], resolves: [], resolveDone: [], guards: [], addDocs: [], rounds: [], posts: [], listQueries: [], errors: [], other: [], readStatus, addDocStatus, addDocDelayMs, roomGetDelayMs };
     const { page } = await openPage({
       url: null,
       contextOptions: { viewport, colorScheme: "dark", acceptDownloads: true },
@@ -80,10 +80,11 @@ async function openChat(t, fn, { viewport = { width: 1280, height: 800 }, readSt
         ["**/__vibesquad/health", (route) => route.fulfill({ json: { ok: true, lanEnabled: false } })],
         ["**/__vibesquad/runner/status", (route) => route.fulfill({ json: { enabled: true } })],
         [/\/runner\/agents\/[^/]+\/timeline\?/, (route) => route.fulfill({ json: { entries: [...toTimeline(timelineEvents()), ...(state.toolRows.map((filePath, i) => ({ timestamp: "2023-11-14T22:13:30.000Z", seqStart: 90 + i, seqEnd: 90 + i, item: { type: "tool_call", callId: `t-read-${i}`, name: "Read", status: "completed", detail: { type: "read", filePath } } })))], hasOlder: false } })],
-        [/\/__vibesquad\/fs\/resolve\?/, (route) => {
+        [/\/__vibesquad\/fs\/resolve\?/, async (route) => {
           const name = new URL(route.request().url()).searchParams.get("name");
           state.resolves.push(name);
-          return route.fulfill({ json: { ok: true, cwd: CWD, path: resolveHits[name] ?? null } });
+          await route.fulfill({ json: { ok: true, cwd: CWD, path: resolveHits[name] ?? null } });
+          state.resolveDone.push(name); // the response was handed to the page
         }],
         [/\/__vibesquad\/fs\/read\?/, (route) => {
           const url = new URL(route.request().url());
@@ -270,25 +271,25 @@ test("r2-4: after the source pane is torn down focus goes to the active chat nav
   }, { toolRow: [DOC_PATH] });
 });
 
-// The resolver answered AND the renderer had two frames to react (notify -> re-render), so a regressed link would be on screen by now.
-async function settled(page, state, name) {
+// Observable completion: every named resolve was answered AND a valid sibling control that shares the same resolver lifecycle
+// (asked after them, same notify/re-render) is on screen, so a regressed link for a rejected name would be visible by now.
+async function settled(page, state, names, sibling) {
+  const want = [].concat(names);
   await page.waitForFunction(() => true);
   const t0 = Date.now();
-  while (!state.resolves.includes(name) && Date.now() - t0 < 10_000) await page.waitForTimeout(25);
-  assert.ok(state.resolves.includes(name), `resolver was asked for ${name}`);
-  await page.waitForTimeout(150); // fulfil + json + .finally notify
-  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  while (!want.every((n) => state.resolveDone.includes(n)) && Date.now() - t0 < 10_000) await page.waitForTimeout(25);
+  assert.ok(want.every((n) => state.resolveDone.includes(n)), `resolver answered ${want}: ${state.resolveDone}`);
+  if (sibling) await page.locator(".tl-assistant .tl-file-link", { hasText: sibling }).first().waitFor({ timeout: 10_000 });
 }
 const captureDock = (page) => page.evaluate(() => { window.__dock = []; window.addEventListener("vs:open-right-dock", (e) => window.__dock.push(e.detail)); });
 const dockEvents = (page) => page.evaluate(() => window.__dock);
 
 test("r4-1: a resolved prose bare name whose parent holds a POSIX backslash gets no link (no rewritten file)", { timeout: 120_000 }, async (t) => {
-  extraText = "See Guide.md for details.";
-  resolveHits = { "Guide.md": "docs\\notes/Guide.md" };
+  extraText = "See Guide.md for details, then `Zed.md`.";
+  resolveHits = { "Guide.md": "docs\\notes/Guide.md", "Zed.md": "docs/z/Zed.md" };
   try {
     await openChat(t, async ({ page, timeline, state }) => {
-      await timeline.getByText("See Guide.md for details.").waitFor();
-      await settled(page, state, "Guide.md");
+            await settled(page, state, ["Guide.md", "Zed.md"], /^Zed\.md$/);
       assert.equal(await timeline.locator(".tl-file-link", { hasText: /^Guide\.md$/ }).count(), 0);
       assert.deepEqual(state.reads, []);
     });
@@ -351,7 +352,7 @@ test("r5-1: explicit POSIX `.\\Guide.md` / `./Guide.md` never become a bare-name
       const bare = timeline.locator(".tl-assistant .tl-file-link", { hasText: /^Guide\.md$/ });
       await bare.first().waitFor();
       assert.equal(await bare.first().getAttribute("data-vs-file"), "docs/notes/Guide.md");
-      await settled(page, state, "Guide.md");
+      await settled(page, state, "Guide.md", /^Guide\.md$/);
       // Backslash token: no link at all (POSIX literal refused). Explicit ./ token: links to the literal workspace file, not the index.
       assert.equal(await timeline.locator(".tl-assistant .tl-file-link", { hasText: ".\\Guide.md" }).count(), 0);
       const dot = timeline.locator(".tl-assistant .tl-file-link", { hasText: "./Guide.md" }).first();
@@ -362,6 +363,28 @@ test("r5-1: explicit POSIX `.\\Guide.md` / `./Guide.md` never become a bare-name
       while (!state.reads.length && Date.now() - t0 < 10_000) await page.waitForTimeout(50);
       assert.ok(state.reads.some((r) => r.path === "Guide.md"), JSON.stringify(state.reads));
       assert.ok(!state.reads.some((r) => r.path === "docs/notes/Guide.md"), JSON.stringify(state.reads));
+    });
+  } finally { extraText = ""; resolveHits = {}; }
+});
+
+// r6: every spelling the syntax parser would normalise stays out of the bare-name lookup (see the unit table in literal-path.test.mjs).
+test("r6-1: inline-code tokens the parser would normalise never look up or open the indexed Guide.md; legit bare names do", { timeout: 120_000 }, async (t) => {
+  const bad = [" Guide.md ", "Guide.md ", " Guide.md", "Guide .md", "\tGuide.md", "\u00a0Guide.md", "Guide.md.", "Guide.md,", "Guide.md/", "../Guide.md", "docs\\Guide.md", " Guide.md:3 "];
+  extraText = bad.map((b) => `\`${b}\``).join(" ") + " ok `guide.md` `Zed.md` `Zed.md:3`.";
+  resolveHits = { "Guide.md": "docs/notes/Guide.md", "Zed.md": "docs/z/Zed.md" };
+  try {
+    await openChat(t, async ({ page, timeline, state }) => {
+      await settled(page, state, ["Zed.md", "guide.md"], /^Zed\.md$/);
+      assert.deepEqual([...new Set(state.resolves)].sort(), ["Zed.md", "guide.md"], "only exact bare names were looked up (case kept)");
+      assert.equal(await timeline.locator(".tl-assistant [data-vs-file='docs/notes/Guide.md']").count(), 0);
+      assert.equal(await timeline.locator(".tl-assistant .tl-file-link", { hasText: /^guide\.md$/ }).count(), 0);
+      await captureDock(page);
+      await timeline.locator(".tl-assistant .tl-file-link", { hasText: /^Zed\.md:3$/ }).first().click();
+      const t0 = Date.now();
+      while (!state.reads.some((r) => r.path === "docs/z/Zed.md") && Date.now() - t0 < 10_000) await page.waitForTimeout(50);
+      assert.ok(state.reads.some((r) => r.path === "docs/z/Zed.md" && r.cwd === CWD), JSON.stringify(state.reads));
+      assert.ok(!state.reads.some((r) => /Guide/.test(r.path)), JSON.stringify(state.reads));
+      assert.equal((await dockEvents(page))[0]?.line, 3);
     });
   } finally { extraText = ""; resolveHits = {}; }
 });

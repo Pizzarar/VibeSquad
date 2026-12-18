@@ -61,7 +61,7 @@ export function parseFileToken(raw: string, opts: ParseOpts = {}): FileTarget | 
  * plain repo-path fallback (no actions without a workspace).
  */
 export function literalClickTarget(tgt0: FileTarget | null, raw: string, cwd: string | undefined): { tgt: FileTarget | null; lit: LiteralPath | null } {
-  if (!tgt0) return { tgt: null, lit: null };
+  if (!tgt0 || /\s/.test(raw)) return { tgt: null, lit: null }; // whitespace is data: never trimmed into a different path
   // A directory token with backslash separators is a path only on a Windows workspace; elsewhere (or with no workspace) it is refused.
   if (tgt0.isDir) return { tgt: raw.includes("\\") && !(cwd && platformOf(cwd) === "win") ? null : tgt0, lit: null };
   if (cwd) {
@@ -221,10 +221,15 @@ export function localPathTarget(p0: string, cwd?: string): LocalLinkTarget {
 }
 
 /**
- * A bare-name candidate is decided from the ORIGINAL token: no separator of either kind, and so no leading dot-segment
- * (`./Guide.md`, `.\\Guide.md` are explicit paths). Only these may go to the server lookup; the normalised path never decides this.
+ * The bare filename a token spells, or null. Decided from the ORIGINAL bytes minus only the recognised line suffix: any token
+ * the syntax parser would change (whitespace, separators of either kind, `./`, trailing punctuation) is NOT a bare name and goes
+ * through the literal gate. The lookup uses exactly this name (case kept), never the parser's normalised path.
  */
-export const isBareNameToken = (raw: string): boolean => !/[\x5c/]/.test(raw.replace(LINE_SUFFIX, ""));
+export function bareNameOf(raw: string): string | null {
+  const name = raw.replace(LINE_SUFFIX, "");
+  return /^\w[\w.\-]*$/.test(name) && EXT.test(name) ? name : null;
+}
+export const isBareNameToken = (raw: string): boolean => bareNameOf(raw) !== null;
 
 const ABS_INLINE = /^(?:[A-Za-z]:[\x5c/]|\/(?!\/))/;
 /** True when an inline-code token is an absolute path: its parsed target is already repo-root-resolved, never a bare name to look up. */

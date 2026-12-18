@@ -148,3 +148,32 @@ test("r5: Windows directory links with backslashes stay clickable, POSIX/no-work
   assert.equal(literalClickTarget(d, "docs\\", "/workspace/project").tgt, null);
   assert.equal(literalClickTarget(d, "docs\\", undefined).tgt, null);
 });
+
+// r6: one table closes the class. A token the syntax parser would change is never a bare name (no lookup, no wrong file);
+// the lookup name is the original spelling minus only the recognised line suffix.
+import { bareNameOf, literalClickTarget as lct, parseInlineCodePath as pic, parseFileToken as pft } from "../src/fileLinks.ts";
+test("r6: bare-name eligibility and lookup name come from the original token bytes (every normalisation class)", () => {
+  const notBare = {
+    "leading space": " Guide.md", "trailing space": "Guide.md ", "both spaces": " Guide.md ", "inner space": "Guide .md",
+    tab: "\tGuide.md", nbsp: "\u00a0Guide.md", "space after suffix": " Guide.md:3 ", "dot slash": "./Guide.md", "dot backslash": ".\\Guide.md",
+    "dotdot": "../Guide.md", backslash: "docs\\Guide.md", slash: "docs/Guide.md", "trailing slash": "Guide.md/", "trailing dot": "Guide.md.",
+    "trailing comma": "Guide.md,", "trailing paren": "Guide.md)", "suffix then junk": "Guide.md:3x",
+  };
+  for (const [k, tok] of Object.entries(notBare)) {
+    assert.equal(bareNameOf(tok), null, k);
+    for (const cwd of ["/ws", undefined]) {
+      const tgt = pic(tok, cwd);
+      const r = lct(tgt, tok, cwd);
+      assert.notEqual(r.tgt?.path, "docs/notes/Guide.md", k);
+      if (/\s/.test(tok)) assert.equal(r.tgt, null, `${k}: whitespace is data, never trimmed into a path`);
+    }
+  }
+  const legit = { "Guide.md": "Guide.md", "Guide.md:3": "Guide.md", "Guide.md:3:4": "Guide.md", "Guide.md#L3": "Guide.md", "guide.md": "guide.md", "Guide.md:3-5": "Guide.md" };
+  for (const [tok, name] of Object.entries(legit)) assert.equal(bareNameOf(tok), name, tok);
+  // Inline directory fallback: raw spelling too.
+  for (const tok of [" docs/ ", "docs/ ", " docs/", "\tdocs/"]) {
+    const d = pft(tok, { backticked: true });
+    assert.equal(lct(d, tok, "/ws").tgt, null, JSON.stringify(tok));
+  }
+  assert.equal(lct(pft("docs/", { backticked: true }), "docs/", "/ws").tgt?.path, "docs");
+});
