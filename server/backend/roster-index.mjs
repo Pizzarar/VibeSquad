@@ -239,7 +239,7 @@ function* foldOne(file, st, statAt, entry, fold) {
  * yields to the loop if its slice is used up), "agents" (every YIELD_AGENTS agents: it always yields, so even a warm scan of a
  * big roster interleaves with other loop work) or { sleep: ms } (waiting on another builder's lock). Returns [{ id, state }] in `ids` order, logs without a readable file left out.
  */
-function* scan(home, ids, fold) {
+function* scan(home, ids, fold, requireReadable = false) {
   const file = path.join(home, INDEX_FILE);
   const lockFile = path.join(home, INDEX_LOCK);
   const version = fold.version;
@@ -258,7 +258,14 @@ function* scan(home, ids, fold) {
     for (const id of ids) {
       let st;
       const at = Date.now(); // taken before the stat, so an mtime written meanwhile still counts as racy
-      try { st = fs.statSync(path.join(dir, `${id}.jsonl`)); } catch { continue; }
+      try {
+        const file = path.join(dir, `${id}.jsonl`);
+        st = fs.statSync(file);
+        if (requireReadable) {
+          if (!st.isFile()) continue;
+          fs.accessSync(file, fs.constants.R_OK);
+        }
+      } catch { continue; }
       stats.set(id, { st, at });
       pending += Math.max(0, st.size - resumeAt(index.get(id), st));
       yield "tick";
@@ -322,8 +329,8 @@ function runSync(g, { sleep = sleepSync } = {}) {
 }
 
 /** Fold states of `ids` (sync): only bytes appended since the index was written are parsed. */
-export function indexedFoldSync(home, ids, fold) {
-  return runSync(scan(home, ids, fold));
+export function indexedFoldSync(home, ids, fold, { requireReadable = false } = {}) {
+  return runSync(scan(home, ids, fold, requireReadable));
 }
 
 /**

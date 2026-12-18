@@ -25,7 +25,7 @@ import { createChildLedger, sweepOrphans } from './children.mjs';
 import { setChildLedger } from './spawn.mjs';
 import { createDevServerReaper } from './reap.mjs';
 import { DETACHED_FILE, createDetachedProbe, createLeftoverReaper, detachedSupported } from './detached.mjs';
-import { acquireRunnerLock, holdsLock, readLock, readPublished, releaseLock } from './lock.mjs';
+import { acquireRunnerLock, holdsLock, readLock, readPublished, registerWorktreeLogDir, releaseLock } from './lock.mjs';
 import { buildHealthLiveDiag, createHealthSnapshotCache } from './health-diag.mjs';
 
 export const MAX_BODY_BYTES = 1024 * 1024;
@@ -495,7 +495,8 @@ export const publishedByMe = (home, me) => {
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const arg = (n, d) => { const i = process.argv.indexOf(`--${n}`); return i > 0 ? process.argv[i + 1] : d; };
   const home = arg('home', path.join(os.homedir(), '.vibesquad', 'runner'));
-  const dir = arg('dir', path.join(home, 'agents'));
+  const agentsDir = path.join(home, 'agents');
+  const dir = arg('dir', agentsDir);
   mkdirSync(home, { recursive: true });
   const lockFile = path.join(home, 'runner.lock');
   // Boot-phase timing (ms), logged once as {boot: ...}: the P0 11-15 boot took ~3.5 min live but 8.2s offline, so the next
@@ -523,7 +524,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   setChildLedger(createChildLedger(home));
   const token = randomBytes(32).toString('hex');
   const teamLog = teamLogWriter(path.dirname(home));
-  const runner = new Runner({ dir, drainFile: path.join(home, 'drain.json'), limitsFile: path.join(home, 'limits.jsonl'), pollAgy: true, codexUsage: {}, hubLane: hubLaneReader(path.dirname(home)), foldIndexFile: path.join(home, FOLD_INDEX_FILE), reaper: reapSupported() ? createDevServerReaper({ leftovers: createLeftoverReaper() }) : null, onReap: reapReporter(teamLog), detachedProbe: detachedSupported() ? createDetachedProbe() : null, detachedFile: path.join(home, DETACHED_FILE), onDetached: detachedReporter(teamLog) });
+  registerWorktreeLogDir(agentsDir, dir);
+  const runner = new Runner({ dir, worktreeRunLockDir: agentsDir, drainFile: path.join(home, 'drain.json'), limitsFile: path.join(home, 'limits.jsonl'), pollAgy: true, codexUsage: {}, hubLane: hubLaneReader(path.dirname(home)), foldIndexFile: path.join(home, FOLD_INDEX_FILE), reaper: reapSupported() ? createDevServerReaper({ leftovers: createLeftoverReaper() }) : null, onReap: reapReporter(teamLog), detachedProbe: detachedSupported() ? createDetachedProbe() : null, detachedFile: path.join(home, DETACHED_FILE), onDetached: detachedReporter(teamLog) });
   // idea-697: /shutdown (vs restart) records the agents' detached work in the ledger first (bounded 5 s); the next runner reaps it.
   const server = createServer(runner, { token, onShutdown: () => runner.recordDetached(5000).finally(() => stop({ keepResumable: true })), teamLog });
   phase('init');

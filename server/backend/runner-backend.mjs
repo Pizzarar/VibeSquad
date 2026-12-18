@@ -13,7 +13,7 @@ import { HOOK_ONLY_SPAWN_LABELS, REVIEW_STAMPS, protectedMetaIn } from "../../ru
 import { isForbiddenRealHome, underTestRunner } from "../test-guard.mjs";
 import { joinTarget, joinInto, canExtendThought } from "../reply-coalesce.mjs";
 import { MODEL_UNAVAILABLE_RE, REGION_BLOCKED_RE } from "../../runner/provider-errors.mjs";
-import { pidAlive } from "../../runner/lock.mjs";
+import { pidAlive, worktreeLogDirs } from "../../runner/lock.mjs";
 import { applyToolEvent, oldestOpenTool, clearsOpenTools } from "../../runner/open-tools.mjs";
 import { refreshWhosHere, whosHereKey } from "../whos-here.mjs";
 
@@ -426,10 +426,10 @@ export async function readRunnerCwd(id, { env = process.env, home } = {}) {
 }
 
 /** Ids of the agent logs in a runner home, or null when it has no agents dir. */
-function runnerLogIds(home) {
+function runnerLogIds(dir) {
   let names;
   try {
-    names = fs.readdirSync(path.join(home, "agents"));
+    names = fs.readdirSync(dir);
   } catch {
     return null;
   }
@@ -442,17 +442,34 @@ function runnerLogIds(home) {
  */
 export function listRunnerAgentsSync({ env = process.env, requireComplete = false } = {}) {
   const home = runnerHome(env);
-  const ids = runnerLogIds(home);
-  if (!ids) {
-    if (requireComplete) throw new Error("runner agent directory unreadable");
-    return [];
-  }
+  const agentsDir = path.join(home, "agents");
+  const dirs = requireComplete ? worktreeLogDirs(agentsDir) : [agentsDir];
   const liveness = runnerLiveness(home); // once for the whole list, not per agent
-  const folded = indexedFoldSync(home, ids, ROSTER_FOLD);
-  if (requireComplete && (folded.length !== ids.length || folded.some(({ state }) => typeof state.created?.cwd !== "string" || !state.created.cwd.trim() || state.invalidLine))) {
-    throw new Error("runner roster incomplete");
+  const agents = [];
+  for (const dir of dirs) {
+    const ids = runnerLogIds(dir);
+    if (!ids) {
+      if (requireComplete) throw new Error("runner agent directory unreadable");
+      continue;
+    }
+    // The shared index covers the standard roster. Custom logs can have the same IDs, so fold them separately.
+    if (isForbiddenRealHome(dir) && dir !== agentsDir) throw new Error("runner agent directory unavailable to tests");
+    const folded = dir === agentsDir ? indexedFoldSync(home, ids, ROSTER_FOLD, { requireReadable: requireComplete }) : ids.map((id) => {
+      const file = path.join(dir, `${id}.jsonl`);
+      if (!fs.statSync(file).isFile()) throw new Error("runner agent log unreadable");
+      const state = newFoldState();
+      for (const line of fs.readFileSync(file, "utf8").split("\n")) feedFoldLine(state, line);
+      return { id, state };
+    });
+    if (requireComplete && (folded.length !== ids.length || folded.some(({ state }) => typeof state.created?.cwd !== "string" || !state.created.cwd.trim() || state.invalidLine))) {
+      throw new Error("runner roster incomplete");
+    }
+    for (const { id, state } of folded) {
+      const agent = finishFold(id, state, home, env, liveness);
+      if (agent) agents.push(agent);
+    }
   }
-  return folded.map(({ id, state }) => finishFold(id, state, home, env, liveness)).filter(Boolean);
+  return agents;
 }
 
 /**
@@ -475,7 +492,7 @@ export async function listRunnerAgentsLive({ env = process.env, timeoutMs = 8000
 /** The pre-index listRunnerAgentsSync: every log folded from byte 0. The parity reference for the index (tests, bench). */
 export function foldAllRunnerAgentsSync({ env = process.env } = {}) {
   const home = runnerHome(env);
-  const ids = runnerLogIds(home);
+  const ids = runnerLogIds(path.join(home, "agents"));
   if (!ids) return [];
   const liveness = runnerLiveness(home);
   return ids.map((id) => readRunnerAgentSync(id, { env, home, liveness })).filter(Boolean);

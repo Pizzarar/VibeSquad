@@ -5,6 +5,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { registerWorktreeLogDir } from "../runner/lock.mjs";
 import { Runner } from "../runner/runner.mjs";
 import { archiveWorktree, cleanupProjectsFolder, removeSweptWorktree, removeTeamWorktrees, sweepAllRepos } from "../server/team-worktrees.mjs";
 import { pruneStaleTipWorktrees, removeTempWorktree } from "../server/sync-runtime.mjs";
@@ -29,14 +30,14 @@ function fixture(t, worktreePath = ["unit"]) {
   return { root, repo, wt };
 }
 
-function recordAgent(cwd, status, { archived = false } = {}) {
+function recordAgent(cwd, status, { archived = false, file = agentFile } = {}) {
   const events = [
     { type: "created", provider: "claude", cwd },
     { type: "session", sessionId: "saved-session" },
     { type: "status", status },
   ];
   if (archived) events.push({ type: "archive" });
-  writeFileSync(agentFile, events.map((event, seq) => JSON.stringify({ ...event, seq, ts: Date.now() })).join("\n") + "\n");
+  writeFileSync(file, events.map((event, seq) => JSON.stringify({ ...event, seq, ts: Date.now() })).join("\n") + "\n");
 }
 
 test("swept worktree keeps active and resumable runs before touching build output", (t) => {
@@ -163,4 +164,19 @@ test("restart sync keeps a live tip worktree during stale-cache and current-buil
   recordAgent(wt, "parked", { archived: true });
   assert.deepEqual(pruneStaleTipWorktrees(repo, join(root, "cache")), ["tip-live"]);
   assert.equal(existsSync(wt), false);
+});
+
+test("worktree removal honors a parked run in a runner's custom log directory", (t) => {
+  const { root, repo, wt } = fixture(t);
+  const env = { ...process.env, VIBESQUAD_HOME: join(root, "custom-home") };
+  const standard = join(env.VIBESQUAD_HOME, "runner", "agents");
+  const custom = join(root, "custom-agent-dir");
+  mkdirSync(custom);
+  registerWorktreeLogDir(standard, custom);
+  const file = join(custom, agentId + ".jsonl");
+  recordAgent(wt, "parked", { file });
+  assert.deepEqual(removeSweptWorktree(repo, wt, { env }), { removed: false, reason: "live-cwd" });
+  rmSync(custom, { recursive: true });
+  assert.deepEqual(removeSweptWorktree(repo, wt, { env }), { removed: false, reason: "live-cwd-unknown" });
+  assert.ok(existsSync(wt));
 });

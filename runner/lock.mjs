@@ -1,6 +1,6 @@
 // Lockfiles that keep ONE runner per home. Shared by runner/server.mjs (runner.lock, held for the runner's life)
 // and server/backend/runner-client.mjs (starting.lock, held only while one process spawns the runner).
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, rmSync, statSync, writeSync } from 'node:fs';
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import path from 'node:path';
 
 export const STALE_START_LOCK_MS = 15000;
@@ -156,6 +156,42 @@ export function acquireStartLock(file, { staleMs = STALE_START_LOCK_MS, alive = 
 export function acquireWorktreeRunLock(agentsDir) {
   const file = path.join(agentsDir, '.worktree-run.lock');
   return acquireStartLock(file, { staleMs: Infinity }) ? () => releaseLock(file) : null;
+}
+
+const WORKTREE_LOG_DIRS_FILE = '.worktree-log-dirs.json';
+
+export function worktreeLogDirs(agentsDir) {
+  let text;
+  try {
+    text = readFileSync(path.join(agentsDir, WORKTREE_LOG_DIRS_FILE), 'utf8');
+  } catch (err) {
+    if (err?.code === 'ENOENT') return [agentsDir];
+    throw err;
+  }
+  const dirs = JSON.parse(text);
+  if (!Array.isArray(dirs) || !dirs.every((dir) => typeof dir === 'string' && path.isAbsolute(dir))) {
+    throw new Error('invalid worktree log directories');
+  }
+  return [agentsDir, ...dirs];
+}
+
+// --dir may leave resumable records behind after changing log directories or stopping the runner.
+export function registerWorktreeLogDir(agentsDir, logDir) {
+  agentsDir = path.resolve(agentsDir);
+  logDir = path.resolve(logDir);
+  if (logDir === agentsDir) return;
+  mkdirSync(agentsDir, { recursive: true });
+  const release = acquireWorktreeRunLock(agentsDir);
+  if (!release) throw new Error('worktree cleanup is in progress; retry shortly');
+  try {
+    const dirs = worktreeLogDirs(agentsDir).slice(1);
+    if (dirs.includes(logDir)) return;
+    const file = path.join(agentsDir, WORKTREE_LOG_DIRS_FILE);
+    writeFileSync(file + '.tmp', JSON.stringify([...dirs, logDir]));
+    renameSync(file + '.tmp', file);
+  } finally {
+    release();
+  }
 }
 
 const sameHolder = (a, b) => a?.pid === b?.pid && a?.startedAt === b?.startedAt;
