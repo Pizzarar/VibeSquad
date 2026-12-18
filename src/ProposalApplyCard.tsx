@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useDeviceRole } from "./userName";
 import { openBriefEditor } from "./pinActions";
 import {
-  applyControls, capsText, clip, createApplyWindow, promiseDirection, revisionDiff, APPLY_DELAY_MS,
+  applyControls, buildAuthorizeRequest, buildRevokeRequest, capsText, clip, createApplyWindow, createLatest, isStaleReview, laneMismatchNote, promiseDirection, revisionDiff, APPLY_DELAY_MS,
   type ApplyItem, type ApplyProposal,
 } from "./proposalApplyLogic";
 
@@ -23,6 +23,7 @@ export type ProposalApplyViewProps = {
   phase?: ApplyPhase;
   remainingSec?: number;
   error?: string;
+  callerLane?: string;
   /** The revision the owner reviewed, when it differs from item.proposal.revision. */
   reviewed?: ApplyProposal;
   onApply?: () => void;
@@ -41,7 +42,8 @@ const FIELD_LABEL: Record<string, string> = {
 export function ProposalApplyView(props: ProposalApplyViewProps) {
   const { item, owner, phase = "idle", remainingSec = 0, error, reviewed } = props;
   const { proposal, authorizationState: state } = item;
-  const stale = !!reviewed && reviewed.revision !== proposal.revision;
+  const laneNote = laneMismatchNote(props.callerLane, item);
+  const stale = isStaleReview(reviewed, proposal);
   const controls = applyControls({
     owner, status: proposal.status, state, hasPromise: !!proposal.promise, needsReview: stale,
   });
@@ -61,6 +63,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
         <code className="proposal-apply-id" data-testid="proposal-apply-id">{proposal.id} r{proposal.revision}</code>
       </header>
       <p className="proposal-apply-meta muted">{proposal.status} · <span data-testid="proposal-apply-state">{stateLabel}</span> · lane {item.laneId}</p>
+      {laneNote && <p className="proposal-apply-lane-note muted" data-testid="proposal-apply-lane-note">{laneNote}</p>}
       {direction && <p className="proposal-apply-direction">{direction}</p>}
       {caps.length > 0 && <p className="proposal-apply-caps" data-testid="proposal-apply-caps">Caps: {caps.join(" · ")}</p>}
       {stale && (
@@ -115,21 +118,24 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   const [error, setError] = useState("");
   const [dismissed, setDismissed] = useState(false);
   const win = useRef<ReturnType<typeof createApplyWindow>>(undefined);
-  const shown = useRef<ApplyProposal>(undefined);
+  const latest = useRef(createLatest());
 
-  const load = useCallback(async () => {
+  /** Latest-wins: a response from an older request or a previous proposal never touches the card. */
+  const load = useCallback(async (): Promise<ApplyItem | undefined> => {
+    const live = latest.current.begin();
     const query = new URLSearchParams({ teamId, proposalId });
     const value = await request<ApplyItem>(`proposals/find?${query}`);
+    if (!live()) return undefined;
     setItem(value);
     return value;
   }, [teamId, proposalId]);
 
   useEffect(() => {
     let live = true;
-    setError("");
-    load().then((v) => { if (live) { shown.current = v.proposal; setReviewed(v.proposal); } },
+    setError(""); setItem(undefined); setReviewed(undefined); setPhase("idle"); setDismissed(false);
+    load().then((v) => { if (live && v) setReviewed(v.proposal); },
       (e: Error) => { if (live) { setPhase("error"); setError(e.message); } });
-    return () => { live = false; win.current?.dispose(); };
+    return () => { live = false; latest.current.invalidate(); win.current?.dispose(); };
   }, [load]);
 
   const actionable = !item || (item.authorizationState !== "authorized" && phase !== "done");
@@ -140,16 +146,16 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     {error ? <p role="alert" className="proposal-apply-error">{clip(error, 200)}</p> : <p className="muted" role="status">Loading {proposalId}…</p>}
   </section>;
 
-  const lane = laneId ?? item.laneId;
   const apply = () => {
-    const target = reviewed ?? item.proposal;
+    const req = buildAuthorizeRequest(item, reviewed, teamId);
+    if (!req.ok) { setPhase("error"); setError(req.error); return; }
     win.current?.dispose();
     win.current = createApplyWindow({
       onTick: setRemaining,
       send: async () => {
         setPhase("sending");
         // Bound to the revision the owner reviewed; the server rejects it if the file moved on.
-        await post("proposals/authorize", { lane, team: teamId, proposalId: target.id, revision: target.revision });
+        await post(req.path, req.body);
       },
       onDone: async (result) => {
         if (result.ok) { setPhase("done"); try { await load(); } catch { /* keep the last view */ } return; }
@@ -160,17 +166,21 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     setError("");
     if (win.current.start()) setPhase("waiting");
   };
+  const revoke = async () => {
+    const req = buildRevokeRequest(item, teamId);
+    setPhase("sending");
+    try { await post(req.path, req.body); }
+    catch (e) { setPhase("error"); setError((e as Error).message); return; }
+    setPhase("idle");
+    try { await load(); } catch { /* revoked; the view refreshes on next load */ }
+  };
   return (
-    <ProposalApplyView item={item} owner={owner} phase={phase} remainingSec={remaining} error={error} reviewed={reviewed}
+    <ProposalApplyView item={item} owner={owner} phase={phase} remainingSec={remaining} error={error} reviewed={reviewed} callerLane={laneId}
       onApply={apply}
       onUndo={() => { win.current?.undo(); setPhase("idle"); }}
       onReview={() => { setReviewed(item.proposal); setPhase("idle"); setError(""); }}
-      onRevoke={async () => {
-        setPhase("sending");
-        try { await post("proposals/revoke-authorization", { lane, team: teamId, proposalId: item.proposal.id }); setPhase("idle"); await load(); }
-        catch (e) { setPhase("error"); setError((e as Error).message); }
-      }}
-      onOpen={() => openBriefEditor({ squadId: teamId, laneId: lane, initialView: "all" })}
+      onRevoke={revoke}
+      onOpen={() => openBriefEditor({ squadId: teamId, laneId: item.laneId, initialView: "all" })}
       onNotNow={() => { setDismissed(true); onDismiss?.(); }} />
   );
 }
