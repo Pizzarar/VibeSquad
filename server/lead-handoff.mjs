@@ -406,26 +406,36 @@ function handoffWorkers(agents, oldLead, teamId, laneId, opts) {
   });
 }
 
+const TURN_WINDOW_MS = 24 * 60 * 60 * 1000;
+const timeMs = value => typeof value === "number" ? value : Date.parse(value ?? "");
+
 // The runner counts creation as the initial prompt. Metadata writes (including
 // vs.parent) bump updatedAt and lastActivityAt without proving a turn ran.
 export function hasRecentWorkerTurn(worker, now = Date.now()) {
   return [worker.lastPromptAt, worker.lastProgressAt, worker.createdAt].some(value => {
-    const ts = typeof value === "number" ? value : Date.parse(value ?? "");
-    return Number.isFinite(ts) && now - ts <= 24 * 60 * 60 * 1000;
+    const ts = timeMs(value);
+    return Number.isFinite(ts) && now - ts <= TURN_WINDOW_MS;
   });
 }
 
-async function shouldNotifyWorker(worker, readWorker) {
-  if (hasRecentWorkerTurn(worker)) return true;
-  // Roster summaries can omit both turn clocks. Only pay for a single-agent
-  // read when the roster cannot establish recency.
-  if (readWorker && worker.lastPromptAt == null && worker.lastProgressAt == null) {
-    try {
-      const detail = await readWorker(worker.id);
+function workerNoticeFilter(readWorker) {
+  // Single-agent reads can scan an entire turn log. An old updatedAt rules
+  // out a recent turn, and the parent write must not trigger another scan.
+  const turns = new Map();
+  return async worker => {
+    if (hasRecentWorkerTurn(worker)) return true;
+    if (readWorker && worker.lastPromptAt == null && worker.lastProgressAt == null) {
+      const updated = timeMs(worker.updatedAt);
+      if (!turns.has(worker.id) && (!Number.isFinite(updated) || Date.now() - updated <= TURN_WINDOW_MS)) {
+        let detail;
+        try { detail = await readWorker(worker.id); } catch {} // An unmerged tip can still establish eligibility.
+        turns.set(worker.id, detail);
+      }
+      const detail = turns.get(worker.id);
       if (detail && hasRecentWorkerTurn(detail)) return true;
-    } catch {} // An unmerged tip can still establish eligibility.
-  }
-  return await workerBranchState(worker) === "unmerged";
+    }
+    return await workerBranchState(worker) === "unmerged";
+  };
 }
 
 function activeWork(teamId, laneId, baseHome) {
@@ -947,8 +957,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const { newTitle, oldTitle } = leadTitles({ laneId, laneName, nextOrd, oldOrd, oldLead, job, rootDir });
     const workerOpts = { homeDir: getBaseHome(getBase()), rootDir };
     const candidates = handoffWorkers(allAgents, oldLead, teamId, laneId, workerOpts);
-    const readWorker = deps.getWorkerTurn ?? deps.getAgent;
-    const notify = await Promise.all(candidates.map(w => shouldNotifyWorker(w, readWorker)));
+    const shouldNotifyWorker = workerNoticeFilter(deps.getWorkerTurn ?? deps.getAgent);
+    const notify = await Promise.all(candidates.map(shouldNotifyWorker));
     const openWorkers = candidates.filter((_, i) => notify[i]);
     timer.mark("fetchAgents");
 
@@ -1146,7 +1156,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
         await setLabels(w.id, { "vs.parent": successor.id }); // the one parent key (RunnerBackend.toAgent reads it; X1c dropped paseo.parent-agent-id)
         repointedWorkers.push(w.id);
         // A branch can land during successor creation or the parent write.
-        if (!inPacket.has(w.id) || !(await shouldNotifyWorker(w, readWorker))) return;
+        if (!inPacket.has(w.id) || !(await shouldNotifyWorker(w))) return;
         // idea-214: a turn may still end during the label write. Drop the
         // notice in that case to avoid replaying its report and digest.
         await sendMessage(w.id, `Report to ${successor.title} (${successor.id}).`, { steerOnly: true });

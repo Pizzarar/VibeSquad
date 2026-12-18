@@ -1143,15 +1143,19 @@ test("idea-2684: only a recent turn or an outstanding unit earns a steer, even f
     worker("outstanding"),
     worker("missing-ref", "missing"),
     worker("git-error", "broken"),
-    worker("no-repo", undefined, { cwd: undefined }),
+    worker("no-repo", undefined, { cwd: undefined, updatedAt: old }),
     worker("recent-detail", undefined, { cwd: undefined }),
     worker("race", "landing"),
   ];
-  const messages = [], writes = [];
+  const messages = [], writes = [], reads = [];
   const coordinator = createLeadHandoffCoordinator({
     rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
     listAgents: async () => [oldLead, ...roster],
-    getWorkerTurn: async id => id === "recent-detail" ? { lastPromptAt: Date.now() } : null,
+    getWorkerTurn: async id => {
+      reads.push(id);
+      if (id === "outstanding") throw new Error("runner unavailable");
+      return id === "recent-detail" ? { lastPromptAt: Date.now() } : { lastProgressAt: old };
+    },
     createAgent: async () => {
       git("branch", "-f", "landing", "landed");
       return { id: "successor" };
@@ -1161,6 +1165,8 @@ test("idea-2684: only a recent turn or an outstanding unit earns a steer, even f
     appendLog: () => {},
   });
   const result = await coordinator.spawnSuccessor({ oldLead, trigger: "manual", forceSynthesize: true });
+  assert.ok(!reads.includes("no-repo"), "old roster timestamp avoids scanning the worker log");
+  assert.equal(reads.length, new Set(reads).size, "the parent write never triggers a repeat scan");
   assert.deepEqual(writes, roster.map(w => [w.id, { "vs.parent": "successor" }]));
   assert.deepEqual(messages.sort(), ["merged-recent", "outstanding", "recent-detail"].map(id => [id, { steerOnly: true }]));
   assert.doesNotMatch(result.prompt, /merged-old|missing-ref|git-error|no-repo/);
