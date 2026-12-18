@@ -1097,7 +1097,7 @@ export interface InlineDigestWorker {
 
 const INLINE_STILL_RUNNING_RE = /^(?:still\s+)?(?:running|working|in\s+progress|thinking|queued|waiting|checking|investigating|reading|building|testing|exploring|looking)\b/i;
 const INLINE_PURE_HEADING_RE = /^(?:#{1,6}(?:\s+.*)?|[-=*_]{3,})$/;
-const INLINE_LEADING_VERDICT_RE = /^\s*(PASS|FAIL)(?:\s*[:—\-]\s*|\s+|$)/;
+const INLINE_LEADING_VERDICT_RE = /^\s*(PASS|FAIL|NO-VERDICT)(?:\s*[:—\-]\s*|\s+|$)/;
 const INLINE_EXPLICIT_FAIL_LINE_RE = /^\s*FAIL\s*[:—\-]\s+/;
 const INLINE_EXPLICIT_PASS_LINE_RE = /^\s*PASS\s*[:—\-]\s+/;
 const INLINE_STARTS_FAIL_OR_BLOCKED_RE = /^[*_\s]*(?:FAIL(?:ED|URE)?|BLOCKED)\b/i;
@@ -1129,13 +1129,12 @@ function hasExplicitFailureCount(text: string): boolean {
   return false;
 }
 
-// Handoff acknowledgements can quote old test counts. They are not a new verdict.
-// Only match the opening statement, never a review verdict or a substantive failure.
+// Only suppress a complete handoff acknowledgement. A qualifying clause or a
+// second sentence can carry a real failure, even after "Nothing to do".
 function isNoWorkReport(text: string): boolean {
   const body = text.trim().replace(/^[*_]*(?:PASS|FAIL|NO-VERDICT)[*_]*\s*[:.—-]\s*/i, "")
-    .replace(/^(?:report (?:for|to) [^.\n]{1,80}\.\s*|[\w-]+,\s*)/i, "");
-  return /^(?:(?:i have|there(?:'s| is)|i did|i['’]ve done)\s+)?(?:nothing(?: (?:left|further|new))?(?: for me)? to (?:do(?! with\b)|wrap up|hand over)|no new (?:task|work|assignment))\b/i.test(body)
-    && !/\b(?:fail(?:ed|ing|ure|ures)?|blocked|error)\b/i.test(body);
+    .replace(/^report (?:for|to) [\w-]+ \(rn-[\w-]+\)\.\s*/i, "");
+  return /^(?:(?:i have|there(?:'s| is)|i did|i['’]ve done) )?(?:nothing(?: (?:left|further|new))?(?: for me)? to (?:do|wrap up|hand over)|no new (?:task|work|assignment)(?: came with this message)?)[.!]?$/i.test(body);
 }
 
 /**
@@ -1145,7 +1144,7 @@ function isNoWorkReport(text: string): boolean {
  *   capped at 200 chars), or `NO-VERDICT: <snippet>` when no verdict line exists (never `PASS`).
  * - Non-reviewers: returns null for empty/whitespace or still-running/no-final-report messages;
  *   otherwise skips pure markdown heading lines and returns a clean 1-line summary (<= 200 chars),
- *   preserving leading `PASS:` / `FAIL:` or prefixing `FAIL:` only when starting with `FAIL`/`BLOCKED`
+ *   preserving leading `PASS:` / `FAIL:` / `NO-VERDICT:` or prefixing `FAIL:` only when starting with `FAIL`/`BLOCKED`
  *   or carrying an explicit non-zero failure count (`1 failed`, `3 failing`, `fail 2`).
  */
 export function formatInlineDigest(last: string, worker?: InlineDigestWorker | null): string | null {
@@ -1193,7 +1192,7 @@ export function formatInlineDigest(last: string, worker?: InlineDigestWorker | n
 
   if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(first) && bodyLines.length === 1) return null;
 
-  // Prefer an explicit leading PASS/FAIL line if present.
+  // Prefer an explicit leading verdict if present.
   if (INLINE_LEADING_VERDICT_RE.test(first)) return capDigestLine(first);
   const explicitFailLine = bodyLines.find((l) => INLINE_EXPLICIT_FAIL_LINE_RE.test(l));
   if (explicitFailLine) return capDigestLine(explicitFailLine);

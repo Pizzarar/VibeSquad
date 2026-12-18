@@ -8,6 +8,7 @@ import {
   createPlugin,
   getWatchAgent,
   gitUnitBranchState,
+  formatInlineDigest,
   deriveTeamForSpawn,
   isHubCwd,
   laneBriefBlock,
@@ -2658,7 +2659,15 @@ test(
   "idea-2687: a no-work handoff reply preserves the last real report, including historical digest entries",
   withEnv(async ({ vsHome, briefRoot }) => {
     const agents = new Map<string, any>();
-    for (const id of ["done", "failed", "regression"]) {
+    const reports = [
+      "FAIL: No new work landed; tests are red and the build broke.",
+      "FAIL: Nothing to do until the lead fixes the broken worktree.",
+      "NO-VERDICT: Nothing to do. Tests are red.",
+    ];
+    for (const text of reports) assert.equal(formatInlineDigest(text), text);
+    assert.equal(formatInlineDigest("PASS: Nothing to do."), null);
+    const regressions = reports.map((_, i) => `regression-${i}`);
+    for (const id of ["done", "failed", "regression", ...regressions]) {
       agents.set(id, { id, title: id, cwd: CWD, status: "idle", labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } });
     }
     const h = harness(agents, { briefRoot, unitBranchState: async () => ({ unit: "u", merged: true }) });
@@ -2670,13 +2679,14 @@ test(
       writeFileSync(join(vsHome, "teams", "vibesquad", "log.jsonl"),
         line("done", "PASS: merged", 90) + line("failed", "FAIL: tests red", 90) + line("regression", "PASS: shipped", 90) +
         line("done", "FAIL: Report to Bug26 (rn-123). No new task came with this message.", 5) +
-        line("failed", "PASS: Nothing to do.", 5) + line("regression", "FAIL: Nothing to do with handoff. Tests failed.", 45));
+        line("failed", "PASS: Nothing to do.", 5) + line("regression", "FAIL: Nothing to do with handoff. Tests failed.", 45) +
+        reports.map((text, i) => line(regressions[i], "PASS: shipped", 90) + line(regressions[i], text, 45)).join(""));
       h.timelineByAgent.set("done", [{ item: { type: "assistant_message", text: "FAIL: Nothing left for me to do." } }]);
       await h.onTurnEnded(agents.get("done"));
-      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done").length, 6);
+      assert.equal(readLogEntries(vsHome).filter((e) => e.type === "done").length, 6 + 2 * reports.length);
       const report = await h.sweepDoneWorkersReport({ now });
       assert.deepEqual(report.archive.map((a: any) => a.id), ["done"]);
-      assert.deepEqual(report.kept.fail.map((a: any) => a.id), ["failed", "regression"]);
+      assert.deepEqual(report.kept.fail.map((a: any) => a.id), ["failed", "regression", ...regressions]);
     } finally {
       h.stop?.();
     }
