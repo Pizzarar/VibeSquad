@@ -1,6 +1,7 @@
 // @desk OA1: registry entries own argument validation, live previews and execution.
 import { createHash } from "node:crypto";
 import { SCRATCH_NAME_RE } from "../cli/remote.mjs";
+import { reviewWaiverAction } from "./owner-action-waiver.mjs";
 
 export const isSweepProject = (project) => typeof project === "string" && SCRATCH_NAME_RE.test(project)
   && !project.includes("..") && !project.endsWith(".") && !project.endsWith("-") && !/\.git$/i.test(project);
@@ -34,6 +35,7 @@ const registry = new Map([
     },
     run: (targets, { project }) => sweep({ project, approved: targets }),
   }],
+  ["review-waiver", reviewWaiverAction],
   ["fixture", {
     validateArgs(args) {
       if (!exactFields(args, ["group"]) || typeof args.group !== "string" || !identifier.test(args.group)) {
@@ -86,7 +88,8 @@ export async function prepareOwnerAction(card, context) {
     .digest("hex");
   return {
     preview: { cardId, verb, ...details, previewHash },
+    assertRunnable: () => definition.assertRunnable?.(details),
     // Execution can re-check guards, but only the hashed targets are eligible.
-    run: () => definition.run(details.targets, args, { fixtureRun: context.fixtureRun }),
+    run: () => definition.run(details.targets, args, context),
   };
 }

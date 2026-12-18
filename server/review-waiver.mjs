@@ -5,17 +5,29 @@ import { readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { withFileLock } from "./file-lock.mjs";
 
-const TTL = 7 * 24 * 60 * 60_000;
+export const REVIEW_WAIVER_TTL_MS = 7 * 24 * 60 * 60_000;
 const token = x => typeof x === "string" && /^[\w.-]+$/.test(x) && x !== "." && x !== "..";
 const branchName = x => typeof x === "string" && /^[\w][\w./-]*$/.test(x) &&
   !x.startsWith("origin/") && !x.includes("..") && !x.includes("//") && !x.endsWith("/");
 // One slot per promise across all branches named by the owner.
-const key = ({ team, lane, branch, promiseRef }) => JSON.stringify([team, lane, promiseRef ?? branch]);
+export const reviewWaiverSlot = ({ team, lane, branch, promiseRef }) => JSON.stringify([team, lane, promiseRef ?? branch]);
+const ownerHooks = new Map([["GET", "listReviewWaivers"], ["POST", "grantReviewWaiver"], ["DELETE", "revokeReviewWaivers"]]);
 function refuse(message, status = 400) {
   throw Object.assign(new Error(message), { status });
 }
 
-function decision(input) {
+// The runner route and Decide both use this owner-checked hook API.
+export async function ownerReviewWaiver(method, { caller, backend, readInput }) {
+  if (caller?.kind !== "owner") refuse("Owner only", 403);
+  const hook = ownerHooks.get(method);
+  if (!hook) refuse("Method not allowed", 405);
+  const host = await backend.hookHost();
+  if (!host?.[hook]) refuse("Review hooks unavailable", 503);
+  if (method === "GET") return { grants: host[hook](caller) };
+  return host[hook](caller, await readInput());
+}
+
+export function reviewWaiverDecision(input) {
   const { team, lane, branch, promiseRef, reason } = input ?? {};
   if (!token(team) || !token(lane)) refuse("Unknown team or lane");
   if (branch !== undefined && input.branches !== undefined) refuse("Ambiguous branch list");
@@ -40,13 +52,13 @@ function decode(raw) {
   const ids = new Set();
   for (const row of doc.grants) {
     const { team, lane, branches, promiseRef, reason, issued, expires, id, revision, reserved } = row;
-    const { scope } = decision({ team, lane, branches, promiseRef, reason });
+    const { scope } = reviewWaiverDecision({ team, lane, branches, promiseRef, reason });
     if (!uuid(id) || !uuid(revision) || !Number.isSafeInteger(issued) || issued < 0 ||
-        !Number.isSafeInteger(expires) || expires !== issued + TTL || typeof reserved !== "boolean" ||
+        !Number.isSafeInteger(expires) || expires !== issued + REVIEW_WAIVER_TTL_MS || typeof reserved !== "boolean" ||
         !isDeepStrictEqual(row, { ...scope, issued, expires, id, revision, reserved }) ||
-        result.has(key(scope)) || ids.has(id)) throw new Error("invalid or duplicate grant");
+        result.has(reviewWaiverSlot(scope)) || ids.has(id)) throw new Error("invalid or duplicate grant");
     ids.add(id);
-    result.set(key(scope), Object.freeze({ ...scope, issued, expires, id, revision, reserved }));
+    result.set(reviewWaiverSlot(scope), Object.freeze({ ...scope, issued, expires, id, revision, reserved }));
   }
   return result;
 }
@@ -116,7 +128,7 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
     void update(() => {}).catch(err => log(`review-waiver expiry cleanup failed: ${err.message}`));
 
   function current(scope) {
-    const grant = pending.get(key(scope));
+    const grant = pending.get(reviewWaiverSlot(scope));
     const time = now();
     return grant && time >= grant.issued && time < grant.expires ? grant : null;
   }
@@ -140,15 +152,15 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
   }
   function grant(caller, input) {
     if (caller?.kind !== "owner") refuse("Only the owner can waive reviewer independence", 403);
-    const { scope, text } = decision(input);
+    const { scope, text } = reviewWaiverDecision(input);
     return update((next, audit) => {
       const { team, lane } = scope;
       if (closed || !laneExists(team, lane)) refuse("Unknown team or lane");
-      if (next.has(key(scope))) refuse("This chain already has a pending waiver", 409);
+      if (next.has(reviewWaiverSlot(scope))) refuse("This chain already has a pending waiver", 409);
       const issued = now();
-      const waiver = Object.freeze({ ...scope, issued, expires: issued + TTL, id: randomUUID(), revision: randomUUID(), reserved: false });
+      const waiver = Object.freeze({ ...scope, issued, expires: issued + REVIEW_WAIVER_TTL_MS, id: randomUUID(), revision: randomUUID(), reserved: false });
       audit(team, { agent: "owner", lane, type: "decision", text, refs: [waiver.id] });
-      next.set(key(waiver), waiver);
+      next.set(reviewWaiverSlot(waiver), waiver);
       return waiver;
     });
   }
@@ -188,7 +200,7 @@ export function createReviewWaivers({ laneExists, appendLog, now = Date.now, fil
         text: `review-waiver ${event} mode=waived family=${family} branch=${branch}`,
         refs: [waiver.id, base, tip, waiver.target, reviewerId],
       });
-      const slot = key(waiver);
+      const slot = reviewWaiverSlot(waiver);
       const reservation = Object.freeze({ ...waiver, reserved: true, revision: randomUUID() });
       audit(waiver.team, metric("reserved"));
       next.set(slot, reservation);

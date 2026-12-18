@@ -5,6 +5,7 @@ import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "reac
 import { DEMO } from "./demoFlag";
 import { demoLog, type FeedEntry } from "./demo";
 import { formatAge } from "./attentionItems";
+import { etDateTime } from "./etTime";
 import { splitCreativeQuestions } from "./decisionLogic";
 import { laneCode, laneDisplayName } from "./boringLocation";
 import { isHubPin, isLive, liveBuddyId, pinsForSquad, quickBugsChipState } from "./pins";
@@ -85,7 +86,7 @@ export type DecisionItem = {
   alts?: string[];
   kind?: DecisionKind | string;
   structured?: boolean;
-  action?: { verb: string; args: { project?: string } };
+  action?: { verb: string; args: Record<string, unknown> };
   actionStarted?: boolean;
   actionFailed?: boolean;
   /** D3 Assistant pass may infer fields on unstructured needs-you entries; optional. */
@@ -897,9 +898,23 @@ type SweepPreview = {
 
 type SweepOutcome = { path: string; action: string; reason: string | null };
 type SweepRetryReason = "live-cwd-unknown" | "sweep-lock-busy";
-type SweepResponse = {
-  preview?: SweepPreview;
-  result?: { outcomes?: SweepOutcome[] };
+type WaiverTarget = { team: string; lane: string; reason: string } & (
+  { branch: string; promiseRef?: never } | { promiseRef: string; branches: string[]; branch?: never }
+);
+type WaiverGrant = WaiverTarget & { id: string; expires: number; status: "pending" | "reserved" };
+type WaiverPreview = {
+  cardId: string;
+  verb: "review-waiver";
+  previewHash: string;
+  targets: [WaiverTarget];
+  reviewerGate: string;
+  expiresAfterMs: number;
+  existingGrants: WaiverGrant[];
+};
+type WaiverResult = { target: WaiverTarget; expires: number; auditWarning?: string };
+type OwnerActionResponse = {
+  preview?: SweepPreview | WaiverPreview;
+  result?: { outcomes?: SweepOutcome[]; grant?: { id: string; expires: number } };
   code?: string;
   auditWarning?: string;
   retryReason?: SweepRetryReason;
@@ -921,11 +936,44 @@ function sweepSize(bytes: number): string {
   return `${bytes} B`;
 }
 
-function OwnerActionCard({ item, onSweep }: {
+function waiverScope(target: WaiverTarget): string {
+  return target.branch ?? `${target.promiseRef} (${target.branches?.join(", ")})`;
+}
+
+function WaiverPreviewDetails({ preview }: { preview: WaiverPreview }) {
+  const [target] = preview.targets;
+  return (
+    <>
+      <dl className="boring-waiver-facts">
+        <dt>Team · Lane</dt><dd>{target.team} · {target.lane}</dd>
+        <dt>{target.promiseRef ? "Promise · Branches" : "Branch"}</dt><dd>{waiverScope(target)}</dd>
+        <dt>Reason</dt><dd>{target.reason}</dd>
+        <dt>Reviewer gate</dt><dd>{preview.reviewerGate}</dd>
+        <dt>Expiry</dt><dd>{preview.expiresAfterMs / 86_400_000} days after approval, or upon use</dd>
+      </dl>
+      {preview.existingGrants.length > 0 ? (
+        <div className="boring-owner-alert">
+          <strong>This target already has a waiver.</strong>
+          <ul className="boring-owner-targets">
+            {preview.existingGrants.map((grant) => (
+              <li key={grant.id}>
+                {grant.status === "reserved" ? "Reserved" : "Pending"} · {waiverScope(grant)}
+                <small>{grant.reason} · Expires {etDateTime(grant.expires)}</small>
+              </li>
+            ))}
+          </ul>
+        </div>
+      ) : <span className="boring-decision-decides">No pending or reserved waiver for this target.</span>}
+    </>
+  );
+}
+
+function OwnerActionCard({ item, onSweep, onWaiver }: {
   item: DecisionItem;
   onSweep: (result: SweepResult) => void;
+  onWaiver: (result: WaiverResult) => void;
 }) {
-  const [preview, setPreview] = useState<SweepPreview | null>(null);
+  const [preview, setPreview] = useState<SweepPreview | WaiverPreview | null>(null);
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState<"preview" | "run" | "dismiss" | null>(null);
   const [message, setMessage] = useState("");
@@ -936,14 +984,18 @@ function OwnerActionCard({ item, onSweep }: {
   const cancelRef = useRef<HTMLButtonElement>(null);
   const primaryRef = useRef<HTMLButtonElement>(null);
   const noticeRef = useRef<HTMLDivElement>(null);
-  const supported = item.action?.verb === "sweep-apply";
+  const isWaiver = item.action?.verb === "review-waiver";
+  const supported = isWaiver || item.action?.verb === "sweep-apply";
+  const actionName = isWaiver ? "Waiver" : "Sweep";
+  const sweep = preview?.verb === "sweep-apply" ? preview : null;
+  const waiver = preview?.verb === "review-waiver" ? preview : null;
   const canReview = supported && !state && !item.actionFailed && !item.actionStarted;
   const notice = state === "audit"
-    ? "The sweep result is missing from the audit. Ask the lead to check the squad log before dismissing."
+    ? `${actionName} result is missing from the audit. Ask the lead to check the squad log before dismissing.`
     : state === "failed" || item.actionFailed
-    ? "Sweep failed. Ask the lead to check the squad log and post a new action if needed."
+    ? `${actionName} failed. Ask the lead to check the squad log and post a new action if needed.`
     : state === "unknown" || (item.actionStarted && state !== "done")
-    ? "Sweep outcome is unknown. Ask the lead to check the squad log before dismissing."
+    ? `${actionName} outcome is unknown. Ask the lead to check the squad log before dismissing.`
     : null;
 
   useEffect(() => {
@@ -974,17 +1026,20 @@ function OwnerActionCard({ item, onSweep }: {
             body: JSON.stringify({ cardId: item.id, verb: preview.verb, previewHash: preview.previewHash }),
           })
         : await fetch(`/__vibesquad/owner-actions/preview?cardId=${encodeURIComponent(item.id)}`);
-      const data: SweepResponse = await res.json();
+      const data: OwnerActionResponse = await res.json();
       setPreview(data.preview ?? null);
       if (!res.ok) {
         if (data.code === "OWNER_ACTION_STALE" && preview && data.preview) {
-          setMessage(`The targets changed. Previous count: ${preview.targets.length}. New count: ${data.preview.targets.length}. Review the updated list before approving.`);
+          setMessage(isWaiver ? "The waiver preview changed. Review the updated details before approving."
+            : `The targets changed. Previous count: ${preview.targets.length}. New count: ${data.preview.targets.length}. Review the updated list before approving.`);
+        } else if (data.code === "OWNER_ACTION_WAIVER_EXISTS") {
+          setMessage("This target already has a waiver. Refresh the preview to see its status.");
         } else if (data.code === "OWNER_ACTION_OUTCOME_UNKNOWN") {
           setState("unknown");
         } else if (data.code === "OWNER_ACTION_FAILED") {
           setState("failed");
         } else if (data.code !== "OWNER_ACTION_NO_TARGETS") {
-          throw new Error("Sweep request failed");
+          throw new Error(`${actionName} request failed`);
         }
         return;
       }
@@ -992,25 +1047,29 @@ function OwnerActionCard({ item, onSweep }: {
         focusNext.current = false;
         setPreview(null);
         if (!data.retryReason) setState(data.auditWarning ? "audit" : "done");
-        onSweep({
-          project: preview.project, outcomes: data.result?.outcomes ?? [],
-          auditWarning: Boolean(data.auditWarning), retryReason: data.retryReason,
-        });
+        if (preview.verb === "sweep-apply") {
+          onSweep({
+            project: preview.project, outcomes: data.result?.outcomes ?? [],
+            auditWarning: Boolean(data.auditWarning), retryReason: data.retryReason,
+          });
+        } else if (data.result?.grant) {
+          onWaiver({ target: preview.targets[0], expires: data.result.grant.expires, auditWarning: data.auditWarning });
+        }
       }
     } catch {
       if (mode === "run") setPreview(null);
       setMessage(mode === "run"
-        ? "Could not verify the sweep result. Review the sweep again to check its status."
-        : mode === "preview" ? "Could not load the sweep preview. Try again."
+        ? `Could not verify the ${actionName.toLowerCase()} result. Review the action again to check its status.`
+        : mode === "preview" ? `Could not load the ${actionName.toLowerCase()} preview. Try again.`
         : "Could not dismiss the action. Try again.");
     } finally {
       setBusy(null);
     }
   });
 
-  const targets = preview?.targets ?? [];
-  const ready = canReview && targets.length > 0 && preview?.liveRoster.status === "checked";
-  const confirmationId = `sweep-confirm-${item.id}`;
+  const targets = sweep?.targets ?? [];
+  const ready = canReview && (waiver ? waiver.existingGrants.length === 0 : targets.length > 0 && sweep?.liveRoster.status === "checked");
+  const confirmationId = `owner-confirm-${item.id}`;
   const changeConfirmation = (next: boolean) => {
     focusNext.current = true;
     setConfirm(next);
@@ -1030,46 +1089,181 @@ function OwnerActionCard({ item, onSweep }: {
     <div className="boring-owner-action">
       {!supported && <div className="boring-decision-decides">This action is unavailable in Decide.</div>}
       {notice && <div className="boring-owner-alert" role="alert" tabIndex={-1} ref={noticeRef}>{notice}</div>}
-      {state === "done" && <strong>Sweep finished.</strong>}
+      {state === "done" && <strong>{isWaiver ? "Waiver granted." : "Sweep finished."}</strong>}
       {canReview && !preview && (
         <div className="boring-decision-decides">
-          <div>{item.decides || `Permanently deletes eligible directories for ${String(item.action?.args.project ?? item.squad)}.`}</div>
-          <div>Review before anything is deleted.</div>
+          <div>{item.decides || (isWaiver ? "Waives Tier A reviewer independence for one review."
+            : `Permanently deletes eligible directories for ${String(item.action?.args.project ?? item.squad)}.`)}</div>
+          {!isWaiver && <div>Review before anything is deleted.</div>}
         </div>
       )}
-      {preview && canReview && (
+      {waiver && canReview && <WaiverPreviewDetails preview={waiver} />}
+      {sweep && canReview && (
         <>
-          <strong>{preview.project} · {targets.length} {targets.length === 1 ? "directory" : "directories"} · {targets.some((t) => t.capped) ? "At least " : ""}{sweepSize(targets.reduce((total, t) => total + t.bytes, 0))}</strong>
+          <strong>{sweep.project} · {targets.length} {targets.length === 1 ? "directory" : "directories"} · {targets.some((t) => t.capped) ? "At least " : ""}{sweepSize(targets.reduce((total, t) => total + t.bytes, 0))}</strong>
           <span className="boring-decision-decides">
-            {preview.liveRoster.status === "checked"
-              ? `Live roster checked · ${preview.liveRoster.excluded} in-use paths skipped`
+            {sweep.liveRoster.status === "checked"
+              ? `Live roster checked · ${sweep.liveRoster.excluded} in-use paths skipped`
               : "Live roster unavailable. Sweep paused."}
           </span>
-          {preview.liveRoster.status === "checked" && targets.length === 0 && <span>No eligible directories. Pin with .vs-keep or merge.</span>}
+          {sweep.liveRoster.status === "checked" && targets.length === 0 && <span>No eligible directories. Pin with .vs-keep or merge.</span>}
         </>
       )}
       {message && <div className="boring-owner-alert" role="alert">{message}</div>}
-      {busy === "run" && <span className="boring-decision-decides" role="status">Keep Decide open for the sweep result.</span>}
+      {busy === "run" && <span className="boring-decision-decides" role="status">{isWaiver ? "Granting waiver…" : "Keep Decide open for the sweep result."}</span>}
       {confirm && ready ? (
         <div className="boring-owner-confirm" ref={confirmRef}>
-          <strong id={confirmationId}>Permanently delete {targets.length} {targets.length === 1 ? "directory" : "directories"}?</strong>
+          <strong id={confirmationId}>{waiver ? `Waive reviewer independence for ${waiverScope(waiver.targets[0])}?`
+            : `Permanently delete ${targets.length} ${targets.length === 1 ? "directory" : "directories"}?`}</strong>
           <div className="boring-decision-choices">
-            <button type="button" className="boring-decision-choice boring-owner-delete" aria-describedby={confirmationId} onClick={() => submit("run")}>Confirm deletion</button>
+            <button type="button" className={`boring-decision-choice ${isWaiver ? "boring-waiver-approve" : "boring-owner-delete"}`} aria-describedby={confirmationId} onClick={() => submit("run")}>{isWaiver ? "Confirm waiver" : "Confirm deletion"}</button>
             <button type="button" className="boring-decision-choice" aria-describedby={confirmationId} ref={cancelRef} onClick={() => changeConfirmation(false)}>Cancel</button>
           </div>
         </div>
       ) : state !== "done" && (
         <div className="boring-decision-choices">
           {canReview && (ready
-            ? <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => changeConfirmation(true)}>{busy === "run" ? "Sweeping…" : "Approve"}</button>
+            ? <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => changeConfirmation(true)}>{busy === "run" ? (isWaiver ? "Granting…" : "Sweeping…") : "Approve"}</button>
             : <button type="button" className="boring-decision-choice" ref={primaryRef} disabled={Boolean(busy)} onClick={() => submit("preview")}>
-                {busy === "preview" ? "Checking…" : preview ? "Refresh preview" : "Review sweep"}
+                {busy === "preview" ? "Checking…" : preview ? "Refresh preview" : isWaiver ? "Review waiver" : "Review sweep"}
               </button>
           )}
           <button type="button" className="boring-decision-dismiss" disabled={Boolean(busy)} onClick={() => submit("dismiss")}>Dismiss</button>
         </div>
       )}
       {canReview && (targets.length > 6 ? <details><summary>All {targets.length} paths</summary>{list}</details> : targets.length > 0 ? list : null)}
+    </div>
+  );
+}
+
+const WAIVER_API = "/__vibesquad/runner/review-waiver";
+
+function ReviewWaivers({ result, onRevoke }: { result: WaiverResult | null; onRevoke: () => void }) {
+  const [open, setOpen] = useState(false);
+  const [grants, setGrants] = useState<WaiverGrant[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [revision, refresh] = useState(0);
+  const [confirmId, setConfirmId] = useState<string | null>(null);
+  const [revoking, setRevoking] = useState(false);
+  const [error, setError] = useState("");
+  const [status, setStatus] = useState("");
+  const revokeLock = useRef(false);
+  const summaryRef = useRef<HTMLElement>(null);
+  const cancelRef = useRef<HTMLButtonElement>(null);
+  const revokeRef = useRef<HTMLButtonElement | null>(null);
+  const restoreRevokeFocus = useRef(false);
+  const resultRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!result) return;
+    setOpen(true);
+    resultRef.current?.focus({ preventScroll: true });
+    resultRef.current?.scrollIntoView({ block: "nearest" });
+  }, [result]);
+
+  useEffect(() => {
+    if (!open) return;
+    let live = true;
+    setError("");
+    setLoading(true);
+    void (async () => {
+      try {
+        const res = await fetch(WAIVER_API);
+        if (!res.ok) throw new Error("Waiver list unavailable");
+        const data: { grants: WaiverGrant[] } = await res.json();
+        if (live) setGrants(data.grants);
+      } catch {
+        if (live) {
+          setGrants([]);
+          setError("Could not load review waivers. Try refreshing.");
+        }
+      } finally {
+        if (live) setLoading(false);
+      }
+    })();
+    return () => { live = false; };
+  }, [open, result, revision]);
+
+  useEffect(() => {
+    if (confirmId) cancelRef.current?.focus();
+    else if (restoreRevokeFocus.current) {
+      restoreRevokeFocus.current = false;
+      revokeRef.current?.focus();
+    }
+  }, [confirmId]);
+
+  const revoke = (id: string) => runExclusive(revokeLock, async () => {
+    setRevoking(true);
+    setError("");
+    setStatus("");
+    try {
+      const res = await fetch(WAIVER_API, {
+        method: "DELETE", headers: { "content-type": "application/json" }, body: JSON.stringify({ id }),
+      });
+      if (!res.ok) throw new Error("Waiver revoke failed");
+      setGrants((rows) => rows.filter((row) => row.id !== id));
+      setStatus("Waiver revoked.");
+      onRevoke();
+    } catch {
+      setError("Could not verify revocation. Refresh the list to check the waiver.");
+    } finally {
+      setRevoking(false);
+      setConfirmId(null);
+      summaryRef.current?.focus();
+    }
+  });
+
+  return (
+    <div className="boring-decision-card boring-owner-action boring-waiver-panel">
+      {result && (
+        <div role="status" tabIndex={-1} ref={resultRef}>
+          <strong>Waiver granted</strong> · {result.target.team} · {result.target.lane} · {waiverScope(result.target)}
+          <div>Expires {etDateTime(result.expires)}</div>
+          {result.auditWarning && <div className="boring-owner-alert">{result.auditWarning}</div>}
+        </div>
+      )}
+      <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
+        <summary ref={summaryRef}>Review waivers</summary>
+        <div className="boring-owner-action">
+          {(loading || status) && <div role="status">{loading ? "Loading review waivers…" : status}</div>}
+          {error && <div className="boring-owner-alert" role="alert">{error}</div>}
+          {!loading && !error && grants.length === 0 && <div>No pending or reserved waivers.</div>}
+          {grants.length > 0 && (
+            <ul className="boring-waiver-grants" aria-label="Pending and reserved review waivers">
+              {grants.map((grant) => (
+                <li key={grant.id}>
+                  <div>
+                    <strong>{grant.team} · {grant.lane} · {waiverScope(grant)}</strong>
+                    <div>{grant.reason}</div>
+                    <small>{grant.status === "reserved" ? "Reserved" : "Pending"} · Expires {etDateTime(grant.expires)}</small>
+                  </div>
+                  {confirmId === grant.id ? (
+                    <div className="boring-owner-confirm">
+                      <strong>Revoke this waiver?</strong>
+                      <div className="boring-decision-choices">
+                        <button type="button" className="boring-decision-choice" disabled={revoking} onClick={() => revoke(grant.id)}>Confirm revoke</button>
+                        <button type="button" className="boring-decision-choice" disabled={revoking} ref={cancelRef} onClick={() => {
+                          restoreRevokeFocus.current = true;
+                          setConfirmId(null);
+                        }}>Cancel</button>
+                      </div>
+                    </div>
+                  ) : null}
+                  <button type="button" className="boring-decision-choice" hidden={confirmId === grant.id}
+                    aria-label={`Revoke waiver for ${waiverScope(grant)}`} disabled={loading || Boolean(confirmId)}
+                    onClick={(event) => { revokeRef.current = event.currentTarget; setConfirmId(grant.id); }}>Revoke</button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="boring-decision-choices">
+            <button type="button" className="boring-decision-choice" disabled={loading || Boolean(confirmId)} onClick={() => {
+              setStatus("");
+              refresh((value) => value + 1);
+            }}>Refresh waivers</button>
+          </div>
+        </div>
+      </details>
     </div>
   );
 }
@@ -1136,6 +1330,7 @@ export function BoringDecisionDesk({
   const [banner, setBanner] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [bannerOpen, setBannerOpen] = useState(false);
   const [sweepResult, setSweepResult] = useState<SweepResult | null>(null);
+  const [waiverResult, setWaiverResult] = useState<WaiverResult | null>(null);
   const sweepResultHeading = useRef<HTMLHeadingElement>(null);
   const sweepFollowUp = sweepResult?.outcomes.filter((row) => row.action !== "removed") ?? [];
   const sweepKept = sweepFollowUp.filter((row) => row.action === "kept").length;
@@ -1530,6 +1725,10 @@ export function BoringDecisionDesk({
                   setSweepResult(result);
                   setLogRev((n) => n + 1);
                   void refreshDecisions();
+                }} onWaiver={(result) => {
+                  setWaiverResult(result);
+                  setLogRev((n) => n + 1);
+                  void refreshDecisions();
                 }} />
               ) : <>
               {item.kind === "answer" && item.asker?.live && onOpenAgent && (
@@ -1757,6 +1956,7 @@ export function BoringDecisionDesk({
           <h2 className="boring-decision-section-title">Decisions</h2>
           <span className="boring-decision-section-meta">Oldest first · {prominent.length} shown · {deferred.length} deferred</span>
         </div>
+        {!DEMO && <ReviewWaivers result={waiverResult} onRevoke={() => setLogRev((n) => n + 1)} />}
         {sweepResult && (
           <div className="boring-decision-card boring-owner-action">
             <h3 className="boring-owner-result-title" tabIndex={-1} ref={sweepResultHeading}>Sweep result</h3>

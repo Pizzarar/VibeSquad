@@ -1745,7 +1745,8 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
       if (!release) return sendJson(res, 409, { ok: false, error: "owner action in progress" });
     }
     const teams = loadTeamsRegistry(rootDir);
-    const agents = await (opts.backend ?? sharedRunnerBackend()).listAgents();
+    const backend = opts.backend ?? sharedRunnerBackend();
+    const agents = await backend.listAgents();
     const items = await collectOpenDecisions({ teams, agents, homeDir: opts.homeDir, maxItems: Infinity });
     const card = items.find((item) => item.id === cardId && item.source === "log" && item.action);
     if (!card) return sendJson(res, 404, { ok: false, error: "unknown or closed owner action card" });
@@ -1757,7 +1758,9 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
     }
     if (run && input.verb !== card.action.verb) return sendJson(res, 400, { ok: false, error: "verb does not match the card" });
 
-    const prepared = await prepareOwnerAction(card, { fixtureTargets: opts.ownerActionFixtureTargets, fixtureRun: opts.ownerActionFixtureRun });
+    const prepared = await prepareOwnerAction(card, {
+      caller, backend, fixtureTargets: opts.ownerActionFixtureTargets, fixtureRun: opts.ownerActionFixtureRun,
+    });
     const { preview } = prepared;
     if (!run) return sendJson(res, 200, { ok: true, preview });
     const { verb, targets, previewHash: hash } = preview;
@@ -1774,6 +1777,7 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
     if (verb === "sweep-apply" && targets.length === 0) {
       return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_NO_TARGETS", error: "There are no eligible paths to delete.", preview });
     }
+    prepared.assertRunnable();
 
     const audit = { verb, targets, hash };
     const auditEntry = {

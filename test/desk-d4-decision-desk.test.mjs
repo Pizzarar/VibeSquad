@@ -51,6 +51,7 @@ stub("chatContext.mjs", "export const openContextAnswer = () => {};");
 stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined;");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
+writeFileSync(join(dir, "etTime.mjs"), transformSync("etTime.ts", readFileSync(join(ROOT, "src", "etTime.ts"), "utf8"), { lang: "ts" }).code);
 stub("attentionItems.mjs", `export const formatAge = (ts, now = Date.now()) => Number.isFinite(ts) ? Math.max(0, Math.round((now - ts) / 60000)) + "m" : ""; export const isCountedAttention = item => item.kind !== "finished"; export const attentionItems = () => []; export const countedItems = items => items.filter(isCountedAttention); export const stalledCount = () => 0; export const isInNeedsYou = () => false; export const glyphStatusOf = (a) => a.status;`);
 stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; export const directionHoldLabel = () => 'Held';");
 stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
@@ -692,4 +693,69 @@ test("sweep card lists the targets and requires explicit confirmation of each pr
   assert.match(markup(), /Ask the lead to check the squad log before dismissing/);
   assert.doesNotMatch(markup(), /raw backend detail/);
   assert.ok(button("Dismiss"));
+});
+
+test("waiver card explains the bound grant and requires confirmation after a stale response", async (t) => {
+  const target = { team: "alpha", lane: "desk", branch: "desk/oa4", reason: "Independent families capped" };
+  const item = {
+    id: "ny-waiver", kind: "action", ask: "Review waiver", squad: target.team, lane: target.lane, ts: Date.now(),
+    action: { verb: "review-waiver", args: target },
+  };
+  const preview = {
+    cardId: item.id, verb: "review-waiver", previewHash: "vacant", targets: [target],
+    reviewerGate: "Tier A reviewer independence", expiresAfterMs: 7 * 86_400_000, existingGrants: [],
+  };
+  const reserved = { ...target, id: "fixture-grant", expires: Date.parse("2026-12-25T13:00:00Z"), status: "reserved" };
+  const approvals = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url === "/__vibesquad/decisions") return { ok: true, json: async () => ({ items: [item] }) };
+    if (url.startsWith("/__vibesquad/owner-actions/preview")) return { ok: true, json: async () => ({ preview }) };
+    if (url === "/__vibesquad/owner-actions/run") {
+      approvals.push(JSON.parse(options.body));
+      return { ok: false, json: async () => ({
+        code: "OWNER_ACTION_STALE", preview: { ...preview, previewHash: "occupied", existingGrants: [reserved] },
+      }) };
+    }
+    return { ok: true, json: async () => [] };
+  });
+  t.after(() => {
+    for (const slot of hs.slots) slot?.cleanup?.();
+    hs.slots = [];
+    resetDecisionStoreForTest();
+  });
+  hs.i = 0;
+  hs.slots = [];
+  await refreshDecisions();
+  const views = [squad("alpha", "Alpha")];
+  const desk = BoringDecisionDesk({ views, now: item.ts, scope: useDecisionScope(views, [], null) });
+  const card = byId(desk, `boring-decision-card-${item.id}`);
+  const action = React.Children.toArray(card.props.children).find((node) => node.props?.onWaiver);
+  assert.ok(action);
+  hs.slots = [];
+  const render = () => {
+    hs.i = 0;
+    return action.type(action.props);
+  };
+  const button = (name) => walk(render(), (node) => node.type === "button" && node.props.children === name)[0];
+  const waiverDetails = () => {
+    const details = React.Children.toArray(render().props.children).find((node) => node.props?.preview?.verb === "review-waiver");
+    return JSON.stringify(details.type(details.props));
+  };
+
+  assert.equal(button("Approve"), undefined);
+  await button("Review waiver").props.onClick();
+  for (const text of [target.team, target.lane, target.branch, target.reason, preview.reviewerGate, "days after approval, or upon use"]) {
+    assert.ok(waiverDetails().includes(text), text);
+  }
+  button("Approve").props.onClick();
+  assert.deepEqual(approvals, []);
+  button("Cancel").props.onClick();
+  assert.equal(button("Confirm waiver"), undefined);
+  button("Approve").props.onClick();
+  await button("Confirm waiver").props.onClick();
+  assert.deepEqual(approvals, [{ cardId: item.id, verb: "review-waiver", previewHash: "vacant" }]);
+  assert.match(waiverDetails(), /Reserved.*8:00 AM ET/);
+  assert.match(JSON.stringify(render()), /The waiver preview changed/);
+  assert.equal(button("Approve"), undefined);
+  assert.equal(button("Confirm waiver"), undefined);
 });

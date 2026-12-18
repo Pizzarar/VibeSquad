@@ -3114,3 +3114,45 @@ html[data-vibe="boring"] .boring-owner-targets small {
   display: block;
   color: var(--text-2);
 }
+
+html[data-vibe="boring"] .boring-waiver-facts {
+  display: grid;
+  grid-template-columns: fit-content(40%) minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0;
+  padding: 10px;
+  border-inline-start: 3px solid var(--st-attn);
+  background: var(--st-attn-bg);
+}
+
+html[data-vibe="boring"] .boring-waiver-facts dt,
+html[data-vibe="boring"] .boring-waiver-grants small { color: var(--text-2); }
+html[data-vibe="boring"] .boring-waiver-facts dd { margin: 0; }
+
+html[data-vibe="boring"] .boring-owner-action .boring-waiver-approve,
+html[data-vibe="boring"] .boring-owner-action .boring-waiver-approve:hover:not(:disabled) {
+  background: var(--st-attn);
+  border-color: var(--st-attn);
+  color: var(--on-accent);
+  font-weight: 700;
+}
+
+html[data-vibe="boring"] .boring-waiver-panel summary { font-weight: 650; }
+
+html[data-vibe="boring"] .boring-waiver-grants {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+html[data-vibe="boring"] .boring-waiver-grants li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 0;
+  border-block-start: 1px solid var(--border);
+}

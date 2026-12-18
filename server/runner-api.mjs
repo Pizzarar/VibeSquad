@@ -8,6 +8,7 @@ import { appendTesterThreadLine, onTesterThreadLine, testerThreadLines } from ".
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { hasPilotLanes, isPilotLead, sendPilotChat } from "./lead-handoff.mjs";
+import { ownerReviewWaiver } from "./review-waiver.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
@@ -81,19 +82,9 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
       return sendJson(res, 200, { enabled: true, agents });
     }
     if (parts[0] === "review-waiver" && parts.length === 1 && ["GET", "POST", "DELETE"].includes(req.method)) {
-      if (caller?.kind !== "owner") return sendJson(res, 403, { error: "Owner only" });
-      const host = await backend.hookHost();
-      if (req.method === "GET") {
-        if (!host?.listReviewWaivers) return sendJson(res, 503, { error: "Review hooks unavailable" });
-        res.setHeader?.("Cache-Control", "no-store");
-        return sendJson(res, 200, { grants: host.listReviewWaivers(caller) });
-      }
-      if (req.method === "DELETE") {
-        if (!host?.revokeReviewWaivers) return sendJson(res, 503, { error: "Review hooks unavailable" });
-        return sendJson(res, 200, await host.revokeReviewWaivers(caller, await readBody(req)));
-      }
-      if (!host?.grantReviewWaiver) return sendJson(res, 503, { error: "Review hooks unavailable" });
-      return sendJson(res, 201, await host.grantReviewWaiver(caller, await readBody(req)));
+      const result = await ownerReviewWaiver(req.method, { caller, backend, readInput: () => readBody(req) });
+      if (req.method === "GET") res.setHeader?.("Cache-Control", "no-store");
+      return sendJson(res, req.method === "POST" ? 201 : 200, result);
     }
     if (parts[0] === "sweep" && parts.length === 1 && req.method === "POST") {
       // B3: the 5-min long-done worker sweep, run once over every Squad. Dry run unless the body says apply:true.
