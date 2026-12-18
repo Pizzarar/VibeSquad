@@ -16,7 +16,7 @@
 import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
-import { basename, join, relative, resolve, sep } from "node:path";
+import { basename, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { MAX_WIN_CMD_LEN, SCRATCH_MANAGED_MARKER, buildPsWrapper, encodePowerShell, scratchNameOf } from "../cli/remote.mjs";
@@ -57,6 +57,7 @@ export const LOCAL_HOST = "local";
 /** Size walk caps (list + sweep): a 300 GB cargo target/ is reported as ">= N" instead of walked to the end. */
 export const SCRATCH_SIZE_MAX_ENTRIES = 200_000;
 export const SCRATCH_SIZE_MAX_MS = 5_000;
+const SCRATCH_TTL_MS = 48 * 60 * 60_000;
 /** Remote scripts: units per `vs remote` call, and the per-call timeout. */
 export const REMOTE_SCRATCH_BATCH = 6;
 export const REMOTE_SCRATCH_TIMEOUT_SEC = 300;
@@ -456,28 +457,35 @@ export function scratchRepoRootFor({ project, cwdRepoRoot = null, sanctuaryRepos
 // ── size ─────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** Bytes under `abs` (never following links), capped by entries and time: { bytes, capped }. */
-export function scratchDirBytes(abs, { maxEntries = SCRATCH_SIZE_MAX_ENTRIES, maxMs = SCRATCH_SIZE_MAX_MS, clock = Date.now } = {}) {
+export function scratchDirBytes(abs, { maxEntries = SCRATCH_SIZE_MAX_ENTRIES, maxMs = SCRATCH_SIZE_MAX_MS, clock = Date.now, withActivity = false } = {}) {
   const t0 = clock();
   let bytes = 0;
   let seen = 0;
+  let newestActivityMs = -Infinity;
+  let readable = true;
+  const result = (capped) => ({ bytes, capped, ...(withActivity ? { newestActivityMs: readable && !capped ? newestActivityMs : null } : {}) });
   const stack = [abs];
   while (stack.length) {
-    if (++seen > maxEntries || clock() - t0 > maxMs) return { bytes, capped: true };
+    if (++seen > maxEntries || clock() - t0 > maxMs) return result(true);
     const p = stack.pop();
     let st;
     try {
       st = lstatSync(p);
     } catch {
+      readable = false;
       continue;
     }
+    if (withActivity) newestActivityMs = Math.max(newestActivityMs, st.mtimeMs, st.ctimeMs);
     if (st.isSymbolicLink()) continue;
     if (st.isDirectory()) {
       try {
         for (const name of readdirSync(p)) stack.push(join(p, name));
-      } catch {}
+      } catch {
+        readable = false;
+      }
     } else bytes += st.size;
   }
-  return { bytes, capped: false };
+  return result(false);
 }
 
 export function formatBytes(n) {
@@ -536,9 +544,9 @@ export function procHoldersOf(dir, { procRoot = "/proc" } = {}) {
 }
 
 /** Default open-handle probe: Linux /proc scan; Windows [] (the rename into .trash fails on an open handle); else null. */
-export function defaultHoldersOf(dir, { platform = process.platform } = {}) {
+export function defaultHoldersOf(dir, { platform = process.platform, reportOnly = false } = {}) {
   if (platform === "linux") return procHoldersOf(dir);
-  if (platform === "win32") return [];
+  if (platform === "win32" && !reportOnly) return [];
   return null;
 }
 
@@ -681,6 +689,31 @@ export function scratchMergedState(rec, { git = defaultGit, cache = new Map() } 
   return { merged: m.merged, how: m.how, tip, reason: m.merged ? null : "unmerged", ctx };
 }
 
+/** A missing commit tip is ambiguous. Require both exact refs to return Git's documented 'missing' status. */
+function scratchBranchMissing(rec, { git, cache }) {
+  const { repoRoot, branch } = rec;
+  if (!repoRoot || !branch || PROTECTED.has(branch.toLowerCase())) return false;
+  const ctx = repoContext(cache, repoRoot, git);
+  if (ctx.error || !ctx.def.refs.length || branch === ctx.def.name) return false;
+  try {
+    const top = git(["rev-parse", "--show-toplevel"], repoRoot)?.trim();
+    if (!top || keyOf(top) !== keyOf(repoRoot)) return false;
+    const localRef = `refs/heads/${branch}`;
+    git(["check-ref-format", localRef], repoRoot);
+    for (const ref of [localRef, `refs/remotes/origin/${branch}`]) {
+      try {
+        git(["show-ref", "--exists", ref], repoRoot);
+        return false;
+      } catch (e) {
+        if (e?.status !== 2 || e.signal) return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 // ── sweep ────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
 /** The record's age anchor: createdAt, or the later branchSince when the unit moved to another branch (fresh grace again). */
@@ -689,6 +722,41 @@ const createdAtMs = (rec) => {
   if (!Number.isFinite(Date.parse(String(rec?.createdAt ?? "")))) return NaN;
   return Math.max(...ts);
 };
+
+/** Marked projects can contain units created before their registry record was written. */
+function* markedLocalUnits(root) {
+  const dirs = (dir) => {
+    try {
+      return readdirSync(dir, { withFileTypes: true }).filter((e) => e.isDirectory() && !e.name.startsWith("."));
+    } catch {
+      return [];
+    }
+  };
+  for (const { name: project } of dirs(root)) {
+    const path = join(root, project);
+    try {
+      if (scratchNameOf(project, "project") !== project || !lstatSync(join(path, SCRATCH_MANAGED_MARKER), { throwIfNoEntry: false })?.isFile()) continue;
+    } catch {
+      continue;
+    }
+    for (const { name: unit } of dirs(path)) yield { host: LOCAL_HOST, project, unit };
+  }
+}
+
+/** The registry listing skips unreadable entries and links. Confirm absence without following those links. */
+function scratchRegistryEntry(root, { project, unit }) {
+  if (scratchNameOf(unit, "unit") !== unit) return null;
+  let parent = root;
+  for (const name of [SCRATCH_REGISTRY_DIR, LOCAL_HOST, project]) {
+    parent = join(parent, name);
+    const st = lstatSync(parent, { throwIfNoEntry: false });
+    if (!st) return false;
+    if (!st.isDirectory()) return null;
+  }
+  const entry = lstatSync(registryFile(root, LOCAL_HOST, project, unit), { throwIfNoEntry: false });
+  if (!entry) return false;
+  return entry.isFile() ? true : null;
+}
 
 /** Delete leftovers in `<root>/.trash` (each was renamed there only after passing every check). Apply only. */
 function purgeTrash(rootR) {
@@ -842,6 +910,7 @@ function pruneGeneratedUnit(dir, apply) {
  *   liveCwds        live agents' cwds; required to apply (null keeps every dir: "live-cwd-unknown").
  *   generatedRepos  repositories whose generated units are considered by the same merge filter.
  *   only            optional (record) => bool: the auto-sweep's merged-unit candidate filter.
+ *   reportTtl       report local TTL candidates independently of `only`. Defaults to true on an unfiltered sweep.
  *   refreshLiveCwds optional () => cwds | null, re-read right before each removal (null/throw keeps it). The repo's
  *                   worktree list and the unit's sanctuary path are re-checked there too, with or without it.
  *   heartbeat       optional sweep-lock beat; false before a removal keeps it ("sweep-lock-lost").
@@ -859,6 +928,7 @@ export function sweepScratch({
   liveCwds,
   git = defaultGit,
   only = null,
+  reportTtl = !only,
   refreshLiveCwds = null,
   heartbeat = null,
   holdersOf = defaultHoldersOf,
@@ -882,19 +952,66 @@ export function sweepScratch({
   const records = rootR ? readScratchRecords(rootR) : [];
   const collisions = remoteCaseCollisions(records); // over every record, before `only` narrows them
   function* candidates() {
-    for (const rec of records) yield [rec, false];
+    for (const rec of records) yield { rec };
     if (generatedRepos.length) {
-      for (const rec of generatedRecords(generatedRepos, records)) yield [rec, true];
+      for (const rec of generatedRecords(generatedRepos, records)) yield { rec, generated: true };
+    }
+    if (rootR && reportTtl) {
+      const registered = new Set(records.filter((r) => r.host === LOCAL_HOST).map((r) => `${r.project}/${r.unit}`));
+      for (const rec of markedLocalUnits(rootR)) {
+        if (!registered.has(`${rec.project}/${rec.unit}`)) yield { rec, unregistered: true };
+      }
     }
   }
-  for (const [rec, generated] of candidates()) {
-    if (only && (rec.error || !only(rec))) continue;
+  for (const { rec, generated, unregistered } of candidates()) {
+    const selected = !unregistered && (!only || (!rec.error && only(rec)));
+    const ttl = reportTtl && !generated && !rec.error && rec.host === LOCAL_HOST;
+    if (!selected && !ttl) continue;
     if (heartbeat) heartbeat();
     const r = { host: rec.host, project: rec.project, unit: rec.unit, branch: rec.branch ?? null, path: rec.path ?? null };
     if (generated) r.lane = rec.lane;
-    results.push(r);
     const keep = (reason) => Object.assign(r, { action: "kept", reason });
     judge();
+    if (selected || r.action === "ttl-eligible") results.push(r);
+
+    function holderReason(dir, reportOnly) {
+      try {
+        const holders = holdersOf(dir, { reportOnly });
+        if (!Array.isArray(holders)) return "open-handle-unknown";
+        if (!holders.length) return null;
+        if (!reportOnly) r.holders = holders.slice(0, 5);
+        return "open-handle";
+      } catch {
+        return "open-handle-unknown";
+      }
+    }
+
+    function judgeTtl(real, unitWt, recordTime) {
+      try {
+        if (!Number.isFinite(freshGraceMs) || (rec.branchSince != null && !Number.isFinite(Date.parse(rec.branchSince)))) return;
+        if (scratchRegistryEntry(rootR, rec) !== !unregistered) return;
+        const stat = lstatSync(real);
+        if (!stat.isDirectory() || now - Math.max(stat.mtimeMs, stat.ctimeMs) <= SCRATCH_TTL_MS) return;
+        if (!unregistered && !scratchBranchMissing(rec, { git, cache })) return;
+        // A rename can preserve mtime, and a file edit can leave the parent unchanged. Check both timestamps
+        // throughout the tree without following links. A partial walk cannot establish age.
+        const { bytes, capped, newestActivityMs } = scratchDirBytes(real, { withActivity: true });
+        const ageMs = now - Math.max(recordTime, newestActivityMs);
+        if (!Number.isFinite(newestActivityMs) || !Number.isFinite(ageMs) || ageMs < freshGraceMs || ageMs <= SCRATCH_TTL_MS) return;
+        if (!liveKnown || !liveCwds.every((cwd) => typeof cwd === "string" && isAbsolute(cwd))) return;
+        if (unitWt && lstatSync(unitWt, { throwIfNoEntry: false })) return;
+        if (!unregistered) {
+          const { worktrees } = repoContext(cache, rec.repoRoot, git);
+          if (!worktrees?.length) return;
+          if (worktrees.some((w) => w.branch === rec.branch || basename(w.path) === rec.unit)) return;
+        }
+        if (scratchDirt(real, { git }).dirty || holderReason(real, true)) return;
+        Object.assign(r, { action: "ttl-eligible", reason: unregistered ? "unregistered" : "branch-missing", ageMs, bytes, capped });
+      } catch {
+        // An incomplete probe cannot establish TTL eligibility.
+      }
+    }
+
     function judge() {
       if (rec.error) return keep("record-unreadable");
       const isLocal = rec.host === LOCAL_HOST;
@@ -908,7 +1025,7 @@ export function sweepScratch({
         try {
           real = assertManagedScratchPath(expect, rootR).real;
         } catch (e) {
-          if (e?.code === "ENOENT") {
+          if (e?.code === "ENOENT" && selected) {
             // The dir is gone (removed by hand): only the record is left. Dropped on apply.
             Object.assign(r, { action: "gone", reason: null });
             if (apply && liveKnown) dropRecord(rec);
@@ -917,22 +1034,35 @@ export function sweepScratch({
           return keep("escape");
         }
         r.path = real;
-        Object.assign(r, sizeOf(real));
+        if (selected) Object.assign(r, sizeOf(real));
       }
-      const pinned = () => lstatSync(join(real, SCRATCH_KEEP_MARKER), { throwIfNoEntry: false });
-      if (real && !generated && pinned()) return keep("pinned");
+      const pinReason = () => {
+        try {
+          return lstatSync(join(real, SCRATCH_KEEP_MARKER), { throwIfNoEntry: false }) ? "pinned" : null;
+        } catch {
+          return "pin-unknown";
+        }
+      };
+      const pin = real && !generated && pinReason();
+      if (pin) return keep(pin);
       if (real && liveKnown && cwdHoldsWorktree(real, liveCwds)) return keep("live-cwd");
       // idea-2040 fix H4: the unit is live while a live agent's cwd is in its sanctuary worktree path, whatever branch
       // that worktree is on now (local and remote records alike).
       const unitWt = wtRootAbs ? join(wtRootAbs, rec.project, rec.unit) : null;
       if (liveKnown && unitWt && cwdHoldsWorktree(unitWt, liveCwds)) return keep("live-cwd");
-      const t = createdAtMs(rec);
+      const t = unregistered ? -Infinity : createdAtMs(rec);
       if (!generated) {
-        if (!Number.isFinite(t)) return keep("record-unreadable");
+        if (!unregistered && !Number.isFinite(t)) return keep("record-unreadable");
         if (now - t < freshGraceMs) return keep("fresh");
       }
+      if (!selected) return judgeTtl(real, unitWt, t);
       const m = scratchMergedState(rec, { git, cache });
       Object.assign(r, { merged: m.merged, mergedBy: m.how ?? null });
+      if (ttl && m.reason === "branch-missing") {
+        // TTL augments the sweep report. A failed probe leaves the normal terminal outcome intact.
+        keep(m.reason);
+        return judgeTtl(real, unitWt, t);
+      }
       if (m.merged !== true) return keep(m.reason ?? "unmerged");
       // A branch never committed on (created at the default tip) is "merged" by ancestry alone: not done.
       if (branchHasOwnCommit(rec.repoRoot, rec.branch, { git }) !== true) return keep("no-own-commit");
@@ -951,7 +1081,8 @@ export function sweepScratch({
         remote.push({ ...rec });
         return;
       }
-      if (pinned()) return keep("pinned");
+      const latePin = pinReason();
+      if (latePin) return keep(latePin);
       if (!generated) {
         const dirt = scratchDirt(real, { git });
         if (dirt.dirty) return keep(dirt.reason);
@@ -984,21 +1115,13 @@ export function sweepScratch({
       }
       if (!Array.isArray(wtsNow)) return keep("worktrees-unknown");
       if (wtsNow.some(atUnit) || (unitWt && existsSync(unitWt))) return keep("worktree-present");
-      let holders;
-      try {
-        holders = holdersOf(real);
-      } catch {
-        holders = null;
-      }
-      if (!Array.isArray(holders)) return keep("open-handle-unknown");
-      if (holders.length) {
-        r.holders = holders.slice(0, 5);
-        return keep("open-handle");
-      }
+      const held = holderReason(real, false);
+      if (held) return keep(held);
       if (generated) {
         try {
           if (!generatedDir(real)) return keep("escape");
-          if (pinned()) return keep("pinned");
+          const finalPin = pinReason();
+          if (finalPin) return keep(finalPin);
           return Object.assign(r, pruneGeneratedUnit(real, true));
         } catch (e) {
           return keep(`prune-failed (${errCode(e)})`);
