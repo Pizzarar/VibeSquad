@@ -17,7 +17,7 @@ export { REVIEWABLE_ROLES, eligibleReviewersForWriter, reviewerRefusal } from ".
 import path from "node:path";
 import { isTemporaryExclusion } from "./headroom-spill.mjs";
 import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
-import { bindingQuotaWindows, readDisabledList, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
+import { bindingQuotaWindows, disabledRoutePools, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
 import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 import { normalizeStakes, stakesTier, reviewModelRequiresTierA } from "./stakes-ladder.mjs";
@@ -1430,7 +1430,7 @@ export function familyCapDetail(routeFamily, { usageList = [], capMap = {}, role
 export function splitDisabledWaits(families, opts = {}) {
   const waitingOn = [];
   const disabledOn = [];
-  const disabled = new Set(readDisabledList(opts));
+  const disabled = disabledRoutePools(opts);
   for (const f of families ?? []) (disabled.has(f) ? disabledOn : waitingOn).push(f);
   return { waitingOn, disabledOn };
 }

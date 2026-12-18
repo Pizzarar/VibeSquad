@@ -35,7 +35,7 @@ import { poolIds, roleRungs, spillRefusal } from "./headroom-spill.mjs";
 //   read-only and the server refuses legacy writes that would change a role (roles-api.mjs legacyProfilesConflict).
 import { buildRolesFromProfiles, loadRoles } from "./profiles-v2.mjs";
 import { legacyProfileRole } from "./profiles.mjs";
-import { readRoutingModes, effectiveModelMode, isModelAutoDisabled, disabledFamilies, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
+import { readRoutingModes, effectiveModelMode, isModelAutoDisabled, disabledRoutePools, poolQuota, isInterruptibleWork, spawnFamily } from "./provider-failover.mjs";
 import { AGY_CLAUDE_FAMILY } from "./model-ids.mjs";
 import { ROUTE_POOLS, DEFAULT_TIER_LADDER, modeRow, isRegionGated, registryRow, crossLineProviderOf, isWorkaroundOverdue } from "./provider-registry.mjs";
 import {
@@ -88,11 +88,7 @@ export function runnerProviderOf(family) {
 }
 
 export function disabledRoutes(profilesPath) {
-  const disabled = disabledFamilies({ profilesPath });
-  for (const [id, pool] of Object.entries(ROUTE_POOLS)) {
-    if (disabled.has(pool.runner)) disabled.add(id);
-  }
-  return disabled;
+  return disabledRoutePools({ profilesPath });
 }
 
 // Cross-line review may use the writer's family only when no independent

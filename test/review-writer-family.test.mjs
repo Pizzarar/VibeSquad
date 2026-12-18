@@ -777,6 +777,23 @@ test("idea-2731: only a provider switch gives a disabled hint when Astra cannot 
   assert.doesNotMatch(formatReviewWaits(reviewWaits), /manual-only/);
 }));
 
+test("idea-2731: runner and family aliases disable review pools and keep the re-enable hint", withEnv(async ({ dir }) => {
+  for (const disabled of [["opencode", "codex"], ["kimi", "openai"]]) {
+    const profilesPath = join(dir, `${disabled[0]}.json`);
+    writeFileSync(profilesPath, JSON.stringify({ providers: { disabled } }));
+    const { profile, reviewWaits } = roleSpawnProfile("Review", {
+      profilesPath, stakes: "normal", writerFamilies: ["claude", "gemini"],
+    });
+    assert.equal(profile, null);
+    assert.deepEqual(reviewWaits.waitingOn, []);
+    assert.deepEqual(reviewWaits.disabledOn, [OPENCODE_GO_POOL, "codex"]);
+    assert.equal(reviewWaits.kind, "disabled");
+    const message = formatReviewWaits(reviewWaits);
+    assert.match(message, /opencode-go disabled .*codex disabled .*re-enable opencode-go \/ codex/);
+    assert.doesNotMatch(message, /manual-only|no active rung/);
+  }
+}));
+
 test("idea-2731: Tier A role and legacy waits distinguish a manual-only rung from a disabled provider", withEnv(async () => {
   const providers = { disabled: ["agy-claude"], modelModes: { "gpt-6.3-astra": "manual-only" } };
   writeFileSync(process.env.VIBESQUAD_PROFILES_PATH, JSON.stringify({ profiles: DEFAULT_PACK_PROFILES, providers }));
