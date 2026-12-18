@@ -1,7 +1,6 @@
 import { isWorkWakeBlocked, listWakeWork, teams as schedulerTeams, wakeState } from "./studio-scheduler.mjs";
 import { isInFlightHandoffWorker, matchesWorkScope } from "./restart-coord.mjs";
 import { buildContextChips, usesContextChips } from "./context-chips.mjs";
-import { clearSendOutcome, lastSendOutcome } from "./send-outcome.mjs";
 import { workerBranchState } from "./worker-branch.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -420,6 +419,7 @@ export function hasPilotLanes({ rootDir = REPO_ROOT } = {}) {
 
 const adoptedChipsSent = new Map(); // successorId -> chips block an adoption send delivered
 const pendingAdoption = new Map(); // successorId -> exact adoption block whose send failed (retried; prepended to the next chat turn)
+const adoptionInFlight = new Set(); // agent ids with an adoption send in flight (one at a time)
 const chipsDelivered = new Map(); // agentId -> last chips block sent on the chat route this session
 
 /**
@@ -877,13 +877,24 @@ export function createLeadHandoffCoordinator(deps = {}) {
   // opts.steerOnly (idea-169/214): join the target's open turn or drop; never wakes an idle agent.
   const sendMessage = async (agentId, text, opts) => {
     if (typeof deps.sendMessage === "function") {
-      clearSendOutcome(agentId, text);
-      const r = opts ? await deps.sendMessage(agentId, text, opts) : await deps.sendMessage(agentId, text);
-      if (r && r.ok === false) return r;
-      // An adapter that swallows the transport error (the hook adapter) returns nothing: the transport's recorded outcome decides.
-      const seen = lastSendOutcome(agentId, text);
-      return seen && seen.ok === false ? { ok: false, error: seen.error } : r;
+      return opts ? await deps.sendMessage(agentId, text, opts) : await deps.sendMessage(agentId, text);
     }
+  };
+
+  // At-least-once adoption delivery: counts only on an explicit positive result tied to THIS send (the call's own {ok:true}/
+  // delivered:true, or the transport's per-call `confirm` callback). Undefined/unknown/{ok:false}/delivered:false/throw = not delivered.
+  // One send per agent at a time, so overlapping evaluations never send the same pending block concurrently.
+  const sendConfirmed = async (agentId, text) => {
+    if (adoptionInFlight.has(agentId)) return { skipped: true, delivered: false };
+    adoptionInFlight.add(agentId);
+    try {
+      let confirmed;
+      const r = await sendMessage(agentId, text, { confirm: (res) => { confirmed = res; } });
+      if (confirmed && confirmed.ok === false) return { delivered: false, error: confirmed.error };
+      if (r && (r.ok === false || r.delivered === false)) return { delivered: false, error: r.error };
+      return { delivered: confirmed?.ok === true || r?.ok === true || r?.delivered === true };
+    } catch (e) { return { delivered: false, error: String(e?.message ?? e) }; }
+    finally { adoptionInFlight.delete(agentId); }
   };
 
   const deleteHeartbeat = async (agentId) => {
@@ -932,9 +943,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
   async function retryPendingAdoption(successorId) {
     const block = pendingAdoption.get(successorId);
     if (!block) return;
-    let delivered = false;
-    try { const r = await sendMessage(successorId, block); delivered = !(r && r.ok === false); }
-    catch (e) { console.warn(`[vibesquad] lead-handoff: adoption retry failed for ${successorId}: ${e.message}`); }
+    const { delivered, error } = await sendConfirmed(successorId, block);
+    if (error) console.warn(`[vibesquad] lead-handoff: adoption retry failed for ${successorId}: ${error}`);
     if (delivered) { pendingAdoption.delete(successorId); adoptedChipsSent.set(successorId, block); markChipsDelivered(successorId, block); }
   }
 
@@ -1262,13 +1272,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
         // Retry the exact retained undelivered block (it holds the predecessor's decisions) until one send is confirmed.
         const retained = chipsLane ? pendingAdoption.get(successor.id) : undefined;
         const outMsg = retained ?? adoptMsg;
-        let delivered = false;
-        try {
-          const r = await sendMessage(successor.id, outMsg);
-          delivered = !(r && r.ok === false);
-          if (!delivered) console.warn(`[vibesquad] lead-handoff: checklist notification not delivered for ${successor.id}${r?.error ? `: ${r.error}` : ""}`);
-        } catch (e) { console.warn(`[vibesquad] lead-handoff: checklist notification failed for ${successor.id}: ${e.message}`); }
-        if (chipsLane) {
+        const { delivered, skipped, error } = await sendConfirmed(successor.id, outMsg);
+        if (!delivered && !skipped) console.warn(`[vibesquad] lead-handoff: checklist notification not confirmed for ${successor.id}${error ? `: ${error}` : ""}`);
+        if (chipsLane && !skipped) {
           if (delivered) { pendingAdoption.delete(successor.id); adoptedChipsSent.set(successor.id, adoptChips); markChipsDelivered(successor.id, adoptChips); }
           else pendingAdoption.set(successor.id, outMsg);
         }
@@ -2044,7 +2050,8 @@ export async function performLeadHandoffHttp(body = {}, rootDir = REPO_ROOT, { a
           await backend.updateAgent(agentId, { ...(name ? { name } : {}), labels });
         }
       },
-      async sendMessage(agentId, text, opts) {
+      async sendMessage(agentId, text, { confirm: _c, ...opts } = {}) {
+        if (!Object.keys(opts).length) opts = undefined;
         if (connected && client && typeof backend.sendAgentPrompt === "function") {
           return await (opts ? backend.sendAgentPrompt(agentId, text, opts) : backend.sendAgentPrompt(agentId, text)).then(() => ({ ok: true }), (e) => ({ ok: false, error: String(e?.message ?? e) }));
         }

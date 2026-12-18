@@ -1,4 +1,3 @@
-import { observeSend } from "../send-outcome.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { join } from "node:path";
 import { homedir } from "node:os";
@@ -67,10 +66,15 @@ export function runnerPaseoFacade(backend, plugin, { pollMs = 1000 } = {}) {
         return {
           refresh: async () => ({ agent: await backend.getAgent(id) }),
           // raw send: no sender, so the retired-lead redirect never re-enters itself
-          // observeSend records the outcome so a caller whose adapter swallows errors (lead-handoff adoption) can tell
-          send: (text, opts) => observeSend(id, text, () => opts?.steerOnly
-            ? backend.sendAgentPrompt(id, text, { steerOnly: true })
-            : backend.sendAgentPrompt(id, text)),
+          // opts.confirm (lead-handoff adoption) gets this call's own result, since the hook adapter swallows rejections; other callers unchanged.
+          send: async (text, opts) => {
+            const confirm = typeof opts?.confirm === "function" ? opts.confirm : null;
+            try {
+              const r = await (opts?.steerOnly ? backend.sendAgentPrompt(id, text, { steerOnly: true }) : backend.sendAgentPrompt(id, text));
+              confirm?.(r && r.delivered === false ? { ok: false, error: "not delivered" } : { ok: true });
+              return r;
+            } catch (e) { confirm?.({ ok: false, error: String(e?.message ?? e) }); throw e; }
+          },
           archive: () => backend.archiveAgent(id),
           detach: async () => {}, // runner agents are independent processes, not children of the spawner
           timeline: { refetch: (opts) => tl(id, opts) },

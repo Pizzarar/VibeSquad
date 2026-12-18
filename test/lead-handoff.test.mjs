@@ -1739,7 +1739,7 @@ async function r7Harness(env, sendImpl) {
     rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
     listAgents: async () => [...agents.values()], getAgent: async (id) => agents.get(id) ?? null,
     setLabels: async (id, labels) => { const c = agents.get(id); if (c) c.labels = { ...c.labels, ...labels }; },
-    sendMessage: async (id, text) => { sends.push({ id, text }); return await sendImpl(sends.length, id, text); },
+    sendMessage: async (id, text, opts) => { sends.push({ id, text }); return await sendImpl(sends.length, id, text, opts); },
     createAgent: async (p) => { const c = { id: `spawned-${created.length + 1}`, title: p.title, provider: p.config.provider, model: p.config.model, cwd: p.cwd, status: "idle", labels: { ...p.labels }, prompt: p.prompt }; created.push(c); agents.set(c.id, c); return c; },
     deleteHeartbeat: async () => {}, appendLog: () => {},
   });
@@ -1808,7 +1808,7 @@ async function swallowingHookSend(failFirst) {
   const backend = { sendAgentPrompt: async (id, text) => { n++; if (n <= failFirst) throw new Error("transport down"); delivered.push({ id, text }); } };
   const paseo = runnerPaseoFacade(backend, {});
   // Exactly the hook adapter's shape: log and swallow, return nothing.
-  const send = async (_n, id, text) => { await paseo.agents.ref(id).send(text).catch(() => {}); };
+  const send = async (_n, id, text, opts) => { await paseo.agents.ref(id).send(text, opts).catch(() => {}); };
   return { send, delivered };
 }
 
@@ -1871,14 +1871,70 @@ test("B7 r8: swallowing hook adapter: a successful send is delivered exactly onc
   });
 });
 
-test("B7 r8: the HTTP adapter and the transport observer both surface failure; agent-duties.ts is untouched", async () => {
-  const { readFileSync } = await import("node:fs");
+test("B7 r9: unobserved / undefined send result is NOT delivery: block kept and retried", async () => {
+  const env = pilotEnv();
+  await withHome(env, async () => {
+    const h = await r7Harness(env, async () => undefined); // adapter reports nothing
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    const toSucc = h.sends.filter((s) => s.id === "spawned-1");
+    assert.ok(toSucc.length >= 2, "retried, never marked delivered");
+    assert.equal(toSucc[1].text, toSucc[0].text);
+    const { preparePilotChat } = await import("../server/lead-handoff.mjs");
+    assert.match(preparePilotChat(h.agents.get("spawned-1"), [], "hi", { rootDir: env.dir, baseHome: env.vsHome }).text, /R7-PRED-DECISION/);
+  });
+});
+
+test("B7 r9: delivered:false (steer drop) and {ok:false} are not success", async () => {
+  for (const res of [{ delivered: false }, { ok: false, error: "x" }]) {
+    const env = pilotEnv();
+    await withHome(env, async () => {
+      const h = await r7Harness(env, async () => res);
+      await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
+      await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+      await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+      assert.ok(h.sends.filter((s) => s.id === "spawned-1").length >= 2);
+    });
+  }
+});
+
+test("B7 r9: confirmed success (explicit per-call result) sends once across reruns", async () => {
+  const env = pilotEnv();
+  await withHome(env, async () => {
+    const h = await r7Harness(env, async () => ({ ok: true }));
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    assert.equal(h.sends.filter((s) => s.id === "spawned-1").length, 1);
+  });
+});
+
+test("B7 r9: overlapping evaluations send the pending block once at a time", async () => {
+  const env = pilotEnv();
+  await withHome(env, async () => {
+    let release; const gate = new Promise((r) => { release = r; });
+    let active = 0, maxActive = 0;
+    const h = await r7Harness(env, async (_n, id, _t, opts) => {
+      if (id !== "spawned-1") return { ok: true };
+      active++; maxActive = Math.max(maxActive, active);
+      await gate; active--; opts?.confirm?.({ ok: true });
+    });
+    await h.coordinator.evaluateLead(h.lead, { usedTokens: 255_000 });
+    const a = h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    const b = h.coordinator.evaluateLead(h.lead, { usedTokens: 300_000 });
+    await new Promise((r) => setTimeout(r, 50));
+    release(); await Promise.all([a, b]);
+    assert.equal(maxActive, 1);
+    assert.equal(h.sends.filter((s) => s.id === "spawned-1").length, 1);
+  });
+});
+
+test("B7 r9: the HTTP adapter surfaces failure as {ok:false}; the send-outcome side channel is gone", async () => {
+  const { readFileSync, existsSync } = await import("node:fs");
   const http = readFileSync(new URL("../server/lead-handoff.mjs", import.meta.url), "utf8");
   assert.match(http, /\(e\) => \(\{ ok: false, error: String\(e\?\.message \?\? e\) \}\)/);
   assert.match(http, /return \{ ok: false, error: "runner not connected" \}/);
-  const { observeSend, lastSendOutcome } = await import("../server/send-outcome.mjs");
-  await assert.rejects(observeSend("a", "t", async () => { throw new Error("x"); }), /x/);
-  assert.equal(lastSendOutcome("a", "t").ok, false);
-  await observeSend("a", "t", async () => {});
-  assert.equal(lastSendOutcome("a", "t").ok, true);
+  assert.equal(existsSync(new URL("../server/send-outcome.mjs", import.meta.url)), false);
 });
