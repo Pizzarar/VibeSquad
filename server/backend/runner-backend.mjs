@@ -1316,7 +1316,10 @@ export class RunnerBackend {
       if (settleDispatch) {
         const settle = settleDispatch;
         settleDispatch = undefined;
-        await settle(id).catch(err => console.warn(`dispatch bind: ${err}`));
+        await settle(id).catch(err => {
+          if (err?.code === "WAIVER_SETTLEMENT_FAILED") throw err;
+          console.warn(`dispatch bind: ${err}`);
+        });
       }
       let agent;
       try { agent = (await this.fetchAgent(id)).agent; } finally { mark("get"); }
