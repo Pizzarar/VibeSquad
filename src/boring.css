@@ -3032,6 +3032,10 @@ html[data-vibe="boring"] .proposal-apply-terms dd { margin: 0 0 2px; white-space
 html[data-vibe="boring"] .proposal-apply-full, html[data-vibe="boring"] .proposal-apply-full summary { scroll-margin-bottom: 140px; }
 html[data-vibe="boring"] .proposal-apply-full summary { cursor: pointer; font-size: 12px; }
 html[data-vibe="boring"] .proposal-apply-full p { margin: 2px 0; white-space: pre-wrap; }
+html[data-vibe="boring"] .proposal-apply-full-old, html[data-vibe="boring"] .proposal-apply-full-new { display: block; margin-top: 2px; padding: 4px 6px; border-left: 3px solid var(--border); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+html[data-vibe="boring"] .proposal-apply-full-old { color: var(--text-2); border-left-color: var(--st-err); }
+html[data-vibe="boring"] .proposal-apply-full-new { color: var(--text-1); border-left-color: var(--st-ok, #79dfa8); }
+html[data-vibe="boring"] .proposal-apply-hunk-label { font-size: 12px; font-weight: 600; color: var(--text-2); }
 html[data-vibe="boring"] .proposal-apply-error { color: var(--st-err, #ff7f93); }
 html[data-vibe="boring"] .proposal-apply-ok { color: var(--st-ok, #79dfa8); }
 html[data-vibe="boring"] .proposal-apply-actions { display: flex; flex-wrap: wrap; gap: 6px; }
