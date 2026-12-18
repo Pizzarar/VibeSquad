@@ -125,6 +125,9 @@ test("fallback: no resolvable project dir in the installed runtime emits the met
   assert.equal(body.ok, true);
   assert.equal(body.fallback, true);
   assert.ok(fs.existsSync(join(runtime, "docs", "brainstorm", "newpin.md")));
+  const logs = fs.readdirSync(join(home, "logs")).map((f) => fs.readFileSync(join(home, "logs", f), "utf8")).join("\n");
+  assert.match(logs, /brief-fallback lane=newpin path=/);
+  assert.match(logs, /"type":"metric"/);
 });
 
 test("no fallback flag when the project folder resolves", async () => {

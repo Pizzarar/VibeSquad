@@ -6434,6 +6434,7 @@ ${detail}` : text, refs: [d.setId] };
               log(`worker sweep archive failed for ${a.id}: ${err}`);
               continue;
             }
+            if (where) appendLog(where.team, { agent: a.id, lane: where.lane, type: "metric", text: `worker-auto-archive id=${a.id} unit=${unit || a.labels.unit || "-"}${aged ? " age-out" : ""}`, refs: [a.id] });
           }
           report.archive.push(item);
           ((report.byLane[item.team] ??= {})[item.lane] ??= []).push(item.id);

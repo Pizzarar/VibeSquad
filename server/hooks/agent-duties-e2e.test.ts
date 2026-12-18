@@ -1416,6 +1416,9 @@ test(
       const archived = await h.sweepDoneWorkers(now);
       assert.deepEqual(archived.sort(), ["w-old", "w-old-idle"]);
       assert.deepEqual(h.archivedIds.sort(), ["w-old", "w-old-idle"]);
+      const metrics = readFileSync(file, "utf8").split("\n").filter((l) => l.includes("worker-auto-archive"));
+      assert.equal(metrics.length, 2);
+      assert.ok(metrics.some((l) => l.includes("worker-auto-archive id=w-old unit=unit-ok")));
       assert.deepEqual(await h.sweepDoneWorkers(now), [], "archived workers are not archived twice");
     } finally {
       h.stop?.();

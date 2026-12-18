@@ -2296,6 +2296,14 @@ function readCompactStepEvents(home, { squad, laneTeams } = {}) {
  * idea-2743: `compact-life-cap <kind> agent=<id> count=.. cap=.. before=..` metric lines (server/compact-crossing.mjs lifeCapMetric),
  * deduped on agent+ts like readCompactStepEvents. A separate reader: these are not compact-step attempts. -> [{ kind, agent }]
  */
+/** Owning Squad of a vs-log record: its own team/squad field, else the teams/<t>/log.jsonl it was read from, else the lane map (last: two Squads can share a lane id). */
+function logOwner(e, file, laneTeams) {
+  if (typeof e.team === "string" && e.team) return e.team;
+  if (typeof e.squad === "string" && e.squad) return e.squad;
+  if (basename(file) === "log.jsonl" && basename(dirname(dirname(file))) === "teams") return basename(dirname(file));
+  return laneTeams?.get(e.lane) ?? null;
+}
+
 function readCompactLifeCapEvents(home, { squad, laneTeams } = {}) {
   const dir = home || vibesquadHome();
   if (isForbiddenRealHome(dir)) return [];
@@ -2306,8 +2314,7 @@ function readCompactLifeCapEvents(home, { squad, laneTeams } = {}) {
       if (e.type !== "metric" || e.t === null) continue;
       const text = typeof e.text === "string" ? e.text : "";
       if (!text.startsWith("compact-life-cap ")) continue;
-      const own = typeof e.team === "string" && e.team ? e.team : typeof e.squad === "string" && e.squad ? e.squad : null;
-      if (squad && (own ?? laneTeams?.get(e.lane)) !== squad) continue;
+      if (squad && logOwner(e, file, laneTeams) !== squad) continue;
       const agent = /agent=(\S+)/.exec(text)?.[1] ?? "";
       const key = `${agent}\u0000${e.t}`;
       if (seen.has(key)) continue;
@@ -2327,42 +2334,26 @@ const NOTE_TYPES = new Set(["metric", "decision", "blocker", "handoff"]);
 const FRICTION_DECISION_RE = /\b(?:cap|queue|jam|failover|re-dispatch|archiv|timeout|stuck|retry)\b/i;
 // plugin-agent metric noise (hook-timing / prompt-injection) never counts as a @usa/usage note.
 const PLUGIN_METRIC_NOISE_RE = /^(?:plugin:|hook-timing\b|prompt-injection\b)/i;
-export function readUsageLogSignals(home, { sinceMs } = {}) {
+export function readUsageLogSignals(home, { sinceMs, squad } = {}) {
   const dir = home || vibesquadHome();
   if (isForbiddenRealHome(dir)) return { notes: [], friction: [], mcpAlias: [], spawnHygiene: [], templateDrift: [] };
-  const files = [];
-  try {
-    const logs = join(dir, "logs");
-    if (existsSync(logs)) for (const n of readdirSync(logs)) if (n.endsWith(".jsonl")) files.push(join(logs, n));
-  } catch { /* none */ }
-  try {
-    const teams = join(dir, "teams");
-    if (existsSync(teams)) for (const t of readdirSync(teams)) {
-      const p = join(teams, t, "log.jsonl");
-      if (existsSync(p)) files.push(p);
-    }
-  } catch { /* none */ }
+  const files = vsLogFiles(dir); // cached, sliced reader (logLines): no sync re-read/re-parse per call
   const seen = new Set();
   const hits = []; // { lane, ts, type, text, agent, note, friction } before the 25-line cap
   const mcpCounts = new Map(); // "tool|lane" -> count
   const hygieneCounts = new Map(); // idea-2743: "kind|team|lane" -> count (team-mismatch / lane-autofix / team-label-fallback)
   const driftLatest = new Map(); // idea-2743: team -> { ts, rules } newest `template-drift:` line (a state, so sinceMs does not apply)
   for (const file of files) {
-    let text = "";
-    try { text = readFileSync(file, "utf8"); } catch { continue; }
-    for (const line of text.split("\n")) {
-      if (!line.trim()) continue;
-      let e;
-      try { e = JSON.parse(line); } catch { continue; }
-      const t = tsMs(e.ts);
-      if (t === null) continue;
+    for (const e of logLines(file)) {
+      const t = e.t;
+      if (t === null || t === undefined) continue;
       const lane = typeof e.lane === "string" && e.lane ? e.lane : "";
       const textStr = typeof e.text === "string" ? e.text : "";
       const agent = typeof e.agent === "string" ? e.agent : "";
       const type = e.type;
       if (type === "metric" && textStr.startsWith("template-drift:")) {
         const m = /^template-drift:\s*(\S+)\s.*?:\s*([\w,-]+)\s*$/.exec(textStr);
-        if (m && t >= (driftLatest.get(m[1])?.ts ?? 0)) driftLatest.set(m[1], { ts: t, rules: m[2].split(",").filter(Boolean) });
+        if (m && (!squad || m[1] === squad) && t >= (driftLatest.get(m[1])?.ts ?? 0)) driftLatest.set(m[1], { ts: t, rules: m[2].split(",").filter(Boolean) });
         continue;
       }
       if (sinceMs !== null && sinceMs !== undefined && t <= sinceMs) continue;
@@ -2373,6 +2364,7 @@ export function readUsageLogSignals(home, { sinceMs } = {}) {
         const hm = /^(team-mismatch|lane-autofix|team-label-fallback):/.exec(textStr);
         if (hm) {
           const team = (hm[1] === "team-mismatch" ? /\bderived=(\S+)/ : /\bteam=(\S+)/).exec(textStr)?.[1] ?? "?";
+          if (squad && team !== squad) continue; // Squad scope: the team the line names
           const k = `${hm[1]}|${team}|${lane || "-"}`;
           hygieneCounts.set(k, (hygieneCounts.get(k) ?? 0) + 1);
           continue; // spawn-hygiene counters, never listed as note/friction lines
@@ -3843,6 +3835,8 @@ export function buildUsageReviewPrompt(usage, { home, sinceMs, previousReview, p
   }
   if (signals.spawnHygiene.length) out.push(`Spawn hygiene (team/lane fixes): ${signals.spawnHygiene.slice(0, 12).map((h) => `${h.kind} ${h.team}${h.lane ? `/${h.lane}` : ""} x${h.count}`).join(", ")}.`);
   if (signals.templateDrift.length) out.push(`Template drift (unresolved): ${signals.templateDrift.map((d) => `${d.team}: ${d.rules.join(",")}`).join("; ")}.`);
+  const lifeCapTotal = Object.values(u.compaction?.lifeCapCount ?? {}).reduce((x, y) => x + y, 0);
+  if (lifeCapTotal) out.push(`Compaction life-cap crossings (fell to handoff): ${lifeCapTotal} (${Object.entries(u.compaction.lifeCapCount).map(([k, n]) => `${k} x${n}`).join(", ")}).`);
   if (signals.mcpAlias.length) out.push(`mcp-alias tool hits: ${signals.mcpAlias.map((m) => `${m.tool}@${m.lane || "-"} x${m.count}`).join(", ")}.`);
   const recentErrors = u.recentErrors ?? [];
   if (recentErrors.length) {
@@ -4716,8 +4710,8 @@ function buildRoutingHealth({ agents, merged, now, since, until }) {
 }
 
 /** idea-2743: 7d spawn-hygiene counts + unresolved template drift for getUsage().routing (same 7d window as the rest of routing health). */
-function spawnHygieneOf(home, nowMs) {
-  const { spawnHygiene, templateDrift } = readUsageLogSignals(home, { sinceMs: nowMs - 7 * 86400_000 });
+function spawnHygieneOf(home, nowMs, squad) {
+  const { spawnHygiene, templateDrift } = readUsageLogSignals(home, { sinceMs: nowMs - 7 * 86400_000, squad });
   return { spawnHygiene, templateDrift };
 }
 
@@ -5541,7 +5535,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     cohorts,
     burstCohorts,
     floor,
-    routing: { routeChangedAt, ...buildRoutingHealth({ agents, merged, now: now(), since, until }), ...spawnHygieneOf(home, now()) },
+    routing: { routeChangedAt, ...buildRoutingHealth({ agents, merged, now: now(), since, until }), ...spawnHygieneOf(home, now(), squad) },
   };
   if (!squad) maybeScheduleUsageReview(result, home, usageReview ?? {}); // the periodic review always audits the full rollup
   return { ...result, usageReview: usageReviewState(home, result, usageReview ?? {}) };
@@ -5829,12 +5823,14 @@ export function usageToMarkdown(u) {
     for (const g of rt.byProvider) lines.push(`| ${g.provider} | ${g.count} | ${sec(g.medianFirstResponseExclQueueMs)}/${sec(g.p90FirstResponseExclQueueMs)} | ${sec(g.medianFirstResponseMs)}/${sec(g.p90FirstResponseMs)} | ${sec(g.medianReadyExclQueueMs)}/${sec(g.p90ReadyExclQueueMs)} | ${sec(g.medianQueuedMs)}/${sec(g.p90QueuedMs)} |`);
   }
   const cp = u.compaction;
-  if (cp && (cp.runs || cp.attempts || cp.handoffRuns)) {
+  const lifeCapTotal = Object.values(cp?.lifeCapCount ?? {}).reduce((x, y) => x + y, 0);
+  if (cp && (cp.runs || cp.attempts || cp.handoffRuns || lifeCapTotal)) {
     lines.push("");
     lines.push("## Compaction vs handoff");
     lines.push(`- compactions: ${cp.runs} | $${round2(cp.totalCostUsd)} total, ${cp.avgCostUsd === null ? "-" : `$${round2(cp.avgCostUsd)}`} avg | ${cp.totalTokens} tokens | saved ${cp.tokensSaved}`);
     lines.push(`- handoffs: ${cp.handoffRuns} | avg $${cp.avgHandoffCostUsd === null ? "-" : round2(cp.avgHandoffCostUsd)} | restart overhead $${round2(cp.restartOverheadCostUsd)}`);
     lines.push(`- outcomes: ${cp.attempts} attempts (${cp.okRate === null ? "-" : `${Math.round(cp.okRate * 100)}%`} ok) | ok ${cp.okCount} / failed ${cp.failedCount} / timeout ${cp.timeoutCount} / still-over ${cp.stillOverCount}`);
+    if (lifeCapTotal) lines.push(`- life-cap crossings (fell to handoff, not attempts): ${lifeCapTotal} (${Object.entries(cp.lifeCapCount).map(([k, n]) => `${k} x${n}`).join(", ")})`);
     lines.push(`- ok cost: mean $${cp.meanOkCostUsd === null ? "-" : round2(cp.meanOkCostUsd)} | failed $${round2(cp.failedCostUsd)}`);
     lines.push(`- token drop (ok): median ${cp.medianBeforeTokens ?? "-"} -> ${cp.medianAfterTokens ?? "-"}${cp.medianDropPct === null ? "" : ` (${Math.round(cp.medianDropPct * 100)}%)`}`);
     lines.push(`- successor 1st turn: $${cp.meanSuccessorFirstTurnCostUsd === null ? "-" : round2(cp.meanSuccessorFirstTurnCostUsd)} | predecessor wrap-up: $${cp.meanPredecessorWrapUpCostUsd === null ? "-" : round2(cp.meanPredecessorWrapUpCostUsd)} | handoff overhead $${cp.meanHandoffOverheadCostUsd === null ? "-" : round2(cp.meanHandoffOverheadCostUsd)}`);
