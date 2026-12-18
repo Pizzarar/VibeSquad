@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots, remoteDiskScript, parseRemoteDiskProbe, probeRemoteDisk, diskAlarmHosts, remoteProbeWiring } from "../server/disk-alarm.mjs";
+import { createDiskAlarm, startDiskAlarm, driveOf, defaultVolumeKey, biggestDirs, formatTop, managedRoots, remoteDiskScript, parseRemoteDiskProbe, probeRemoteDisk, diskAlarmHosts, remoteProbeWiring, NEEDS_YOU_MAX } from "../server/disk-alarm.mjs";
 import { buildPsWrapper, encodePowerShell, makeStartMarker, MAX_WIN_CMD_LEN } from "../cli/remote.mjs";
 
 const MIN = 60_000;
@@ -392,25 +392,30 @@ test("scratch budgets sum all units, warn with ample disk free, and re-arm below
     stat: async () => ({ total: 100 * G, free: 29 * G }),
     scanScratch: async () => { scans++; return dirs; },
     env: { VS_SCRATCH_PROJECT_WARN_GB: "23", VS_SCRATCH_UNIT_WARN_GB: "5" },
-    log: (type, text) => logs.push({ type, text }),
+    log: (type, text, fields) => logs.push({ type, text, ...fields }),
   });
-  const warnings = () => logs.filter((l) => l.type === "needs-you").map((l) => l.text);
+  const warnings = () => logs.filter((l) => l.type === "needs-you");
   await alarm.tick();
   assert.equal(scans, 1);
   assert.ok(logs.some((l) => l.text === `scratch-size project=Alpha bytes=${24 * G}`));
-  assert.match(warnings()[0], /project=Alpha 24G.*unit=Beta\/large 6\.0G.*vs scratch list.*vs worktree sweep --apply.*\.vs-keep/);
+  assert.deepEqual(warnings().map(({ kind, action }) => [kind, action]), [
+    ["action", { verb: "sweep-apply", args: { project: "Alpha" } }],
+    ["action", { verb: "sweep-apply", args: { project: "Beta" } }],
+  ]);
+  assert.match(warnings()[0].text, /project=Alpha 24G/);
+  assert.match(warnings()[1].text, /unit=Beta\/large 6\.0G/);
   dirs = [unit("Beta", "large", 4.5)];
   await alarm.tick();
   dirs = [unit("Beta", "large", 1, true)];
   await alarm.tick();
   dirs = [unit("Beta", "large", 6)];
   await alarm.tick();
-  assert.equal(warnings().length, 1);
+  assert.equal(warnings().length, 2);
   dirs = [unit("Beta", "large", 3)];
   await alarm.tick();
   dirs = [unit("Beta", "large", 6)];
   await alarm.tick();
-  assert.equal(warnings().length, 2);
+  assert.equal(warnings().length, 3);
 });
 
 test("scratch budget episodes are independent and vanished keys re-arm after a complete scan", async () => {
@@ -437,6 +442,20 @@ test("scratch budget episodes are independent and vanished keys re-arm after a c
   await alarm.tick();
   assert.equal(logs.length, 4);
   assert.match(logs[3], /project=Alpha .*unit=Alpha\/large/);
+});
+
+test("scratch budget alarms for projects without a sweep action keep manual guidance", async () => {
+  const warnings = [];
+  const alarm = createDiskAlarm({
+    targets: [], projectWarnBytes: 10 * G, unitWarnBytes: 5 * G,
+    scanScratch: async () => [{ project: "Alpha.", name: "long".repeat(90), unit: true, bytes: 12 * G }],
+    log: (type, text, fields) => { if (type === "needs-you") warnings.push({ text, fields }); },
+  });
+  await alarm.tick();
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].fields, undefined);
+  assert.match(warnings[0].text, /vs scratch list.*\.vs-keep/);
+  assert.ok(warnings[0].text.length <= NEEDS_YOU_MAX);
 });
 
 test("scratch size metrics are throttled per project unless size changes significantly", async () => {

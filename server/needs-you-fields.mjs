@@ -2,8 +2,12 @@
 // Uses the same field names as `vs:decision` (summary = ask, do = lean, alt = options), plus `decides` and `kind`.
 // Pure helpers; no heavy imports (mirrors server/plan-log.mjs).
 import { LEGACY_NEEDS_LABEL } from "./user-settings.mjs";
+import { validateOwnerAction } from "./owner-actions.mjs";
 
+// These three kinds also serve the Assistant inference and MCP report schemas.
 export const NEEDS_YOU_KINDS = ["yesno", "answer", "offscreen"];
+const logKinds = [...NEEDS_YOU_KINDS, "action"];
+const logKindSet = new Set(logKinds);
 export const NEEDS_YOU_KIND_SET = new Set(NEEDS_YOU_KINDS);
 export const NEEDS_YOU_MAX_FIELD = 240;
 export const NEEDS_YOU_MAX_ALTS = 6;
@@ -26,13 +30,15 @@ function checkStringField(name, raw) {
  * or when `type` is not `needs-you`. Rejects invalid `kind`, bad types, >6 alts, or fields >240 chars.
  */
 export function validateNeedsYouFields(type, text, raw = {}) {
+  if (raw.action !== undefined && !isNeedsYouType(type)) throw new Error("action applies to needs-you entries only");
   if (!isNeedsYouType(type)) return null;
   const hasSummary = raw.summary !== undefined;
   const hasDecides = raw.decides !== undefined;
   const hasDo = raw.do !== undefined;
   const hasAlt = raw.alt !== undefined && !(Array.isArray(raw.alt) && raw.alt.length === 0);
   const hasKind = raw.kind !== undefined;
-  if (!hasSummary && !hasDecides && !hasDo && !hasAlt && !hasKind) return null;
+  const hasAction = raw.action !== undefined;
+  if (!hasSummary && !hasDecides && !hasDo && !hasAlt && !hasKind && !hasAction) return null;
 
   const summary = hasSummary ? checkStringField("summary", raw.summary) : checkStringField("summary", String(text ?? ""));
   const decides = hasDecides ? checkStringField("decides", raw.decides) : "";
@@ -49,13 +55,15 @@ export function validateNeedsYouFields(type, text, raw = {}) {
 
   let kind = "";
   if (hasKind) {
-    if (typeof raw.kind !== "string") throw new Error(`invalid kind (expected: ${NEEDS_YOU_KINDS.join(", ")})`);
+    if (typeof raw.kind !== "string") throw new Error(`invalid kind (expected: ${logKinds.join(", ")})`);
     const k = norm(raw.kind).toLowerCase();
-    if (!NEEDS_YOU_KIND_SET.has(k)) {
-      throw new Error(`invalid kind "${raw.kind}" (expected: ${NEEDS_YOU_KINDS.join(", ")})`);
+    if (!logKindSet.has(k)) {
+      throw new Error(`invalid kind "${raw.kind}" (expected: ${logKinds.join(", ")})`);
     }
     kind = k;
   }
+  if (kind === "action" && !hasAction) throw new Error("kind action requires an action payload");
+  if (hasAction && kind !== "action") throw new Error("action requires kind action");
 
   return {
     summary,
@@ -63,6 +71,7 @@ export function validateNeedsYouFields(type, text, raw = {}) {
     ...(doVal ? { do: doVal } : {}),
     ...(alts.length ? { alt: alts } : {}),
     ...(kind ? { kind } : {}),
+    ...(hasAction ? { action: validateOwnerAction(raw.action) } : {}),
   };
 }
 

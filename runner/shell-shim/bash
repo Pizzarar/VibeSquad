@@ -9,7 +9,7 @@
 #   restart drain open (VS_SHELL_GATE_DRAIN names drain.json and it exists): a command that backgrounds itself (&, nohup,
 #     setsid, disown) is refused, every role;
 #   workers: writes to authoritative records and R6 wait checks, even without a drain.
-#   R17 (lead and brainstorm): check all -c commands for source writes, even without a drain.
+#   R17 (non-worker agents): check all -c commands for source writes and commits, even without a drain.
 # Other commands exec the real shell with no node start. A check that cannot
 # run (node missing, a crash) ALLOWS with a warning: failing closed here would refuse every command the agent runs.
 real=${VS_SHELL_REAL:-}
@@ -42,9 +42,8 @@ VS_SHELL_GATE=1
 export VS_SHELL_GATE
 if [ -z "$hasc" ] || [ -z "$found" ]; then exec "$real" "$@"; fi
 
-need=
-case ${VS_ROLE:-} in [Ll][Ee][Aa][Dd]|[Bb][Rr][Aa][Ii][Nn][Ss][Tt][Oo][Rr][Mm]) need=1 ;; esac
-case ${VS_ROLE:-} in [Ww][Oo][Rr][Kk][Ee][Rr]) need=1 ;; esac
+# The checker selects worker or source rules, including for agents without a role.
+need=${VS_ROLE:-}${VS_AGENT_ID:-}
 if [ -z "$need" ] && [ -n "${VS_SHELL_GATE_DRAIN:-}" ] && [ -f "$VS_SHELL_GATE_DRAIN" ]; then need=1; fi
 [ -z "$need" ] && exec "$real" "$@"
 

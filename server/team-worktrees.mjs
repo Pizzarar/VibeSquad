@@ -8,6 +8,10 @@ import { appendFileSync, closeSync, openSync, chmodSync, existsSync, lstatSync, 
 import { homedir, tmpdir } from "node:os";
 import { resolveManagedScratchRoot, resolveManagedWorktreeRoot } from "./scratch-paths.mjs";
 export { resolveManagedScratchRoot, resolveManagedWorktreeRoot };
+import { acquireWorktreeRunLock } from "../runner/lock.mjs";
+import { runnerHome } from "./backend/runner-client.mjs";
+import { isAutoArchivedWorker, listRunnerAgentsSync } from "./backend/runner-backend.mjs";
+import { reflogHasOwnCommit } from "./git-reflog.mjs";
 import { ensureMainNodeModules, installedLockMatches } from "./deps-sync.mjs";
 import { isForbiddenRealHome } from "./test-guard.mjs";
 import { buildCacheEnv, resolveManagedCacheRoot } from "./build-caches.mjs";
@@ -247,7 +251,7 @@ const tryGit = (git, args, cwd, opts) => {
  * Remove each worktree and its branch. `items` are { path, branch? } from the confirm dialog.
  * Returns one result per item: { path, branch, worktree: "removed" | "kept" | "missing", branchResult, reason? }.
  */
-export function removeTeamWorktrees(items, { git = defaultGit, exists = existsSync, lstat } = {}) {
+export function removeTeamWorktrees(items, { git = defaultGit, exists = existsSync, lstat, env = process.env } = {}) {
   const out = [];
   for (const raw of Array.isArray(items) ? items : []) {
     const path = String(raw?.path ?? "").trim();
@@ -283,20 +287,26 @@ export function removeTeamWorktrees(items, { git = defaultGit, exists = existsSy
       } catch {}
       r.branch = branch || null;
     }
-    // A node_modules or .venv junction (see linkNodeModules, linkVenv) must be detached, never recursed into: git/rm
-    // walking it would delete the main checkout's real node_modules or .venv. A link that will not detach keeps the worktree.
-    try {
-      detachDependencyLinks(path, lstat ? { lstat } : {}); // `lstat`: test seam only
-    } catch (e) {
-      r.reason = `dependency link not detached (${e?.code ?? "error"})`;
+    const guard = lockUnusedWorktree(path, { env });
+    if (guard.reason) {
+      r.reason = guard.reason;
       continue;
     }
     try {
+      // Detach dependency junctions before git can recurse into the main checkout's real dependencies.
+      try {
+        detachDependencyLinks(path, lstat ? { lstat } : {}); // `lstat`: test seam only
+      } catch (e) {
+        r.reason = `dependency link not detached (${e?.code ?? "error"})`;
+        continue;
+      }
       git(["worktree", "remove", path], repoRoot);
       r.worktree = "removed";
     } catch (e) {
       r.reason = gitError(e);
       continue;
+    } finally {
+      guard.release();
     }
     if (!branch) {
       r.branchResult = "none";
@@ -940,51 +950,135 @@ function extraBaseRefs(repoRoot, git, have) {
   return refs;
 }
 
+// An unpushed local default can include the very work we are judging.
+export function sweepBases({ name, refs }) {
+  return refs.includes(`refs/remotes/origin/${name}`) ? refs.filter(r => r !== `refs/heads/${name}`) : refs;
+}
+
+// A throttled fetch attempt is not proof of success. Require the actual origin
+// tip in a recent FETCH_HEAD before crediting rewritten history (idea-2792).
+function freshOrigin(repoRoot, ref, git) {
+  try {
+    const path = resolve(repoRoot, git(["rev-parse", "--git-common-dir"], repoRoot).trim(), "FETCH_HEAD");
+    const age = Date.now() - statSync(path).mtimeMs;
+    if (age < -1000 || age >= FETCH_THROTTLE_MS) return null;
+    const tip = git(["rev-parse", "--verify", ref], repoRoot).trim();
+    if (!/^[a-f0-9]{40,64}$/.test(tip)) return null;
+    const branch = ref.slice("refs/remotes/origin/".length);
+    return readFileSync(path, "utf8").split("\n").some(line =>
+      line.startsWith(tip + "\t") && line.includes("\tbranch '" + branch + "' of ")) ? tip : null;
+  } catch {
+    return null;
+  }
+}
+
+// git cherry omits merges, including unique conflict resolutions. Index paths
+// once per upstream tip, then compare candidate first-parent patches in full.
+// NUL separates records (never part of a filename). Limit expensive comparisons
+// on hot files. Exhausting a bound or losing any probe keeps the worktree.
+function matchingPatches(repoRoot, head, tip, git, cache) {
+  const run = (args, opts) => git(args, repoRoot, opts);
+  const changes = (range, limit) => {
+    const log = run(["log", "--diff-merges=first-parent", "--no-renames", "--name-only", "--format=%x00%H", `--max-count=${limit}`, range]);
+    return log.split("\0").slice(1).map(record => {
+      const [id, ...files] = record.trimEnd().split("\n");
+      if (!/^[a-f0-9]{40,64}$/.test(id)) throw new Error("invalid commit");
+      return [id, files.join("\n")];
+    });
+  };
+  const patch = (id) => {
+    const buf = run(["diff", "--binary", "--no-ext-diff", "--no-textconv", "--no-renames", id + "^1", id], { buffer: true });
+    // Ignore blob ids and hunk offsets, preserving modes, binary data, context,
+    // CRs, indentation and missing-newline markers (unlike patch-id alone).
+    return buf.toString("latin1").replace(/^index [a-f0-9]+\.\.[a-f0-9]+/gm, "index")
+      .replace(/^@@ -\d+(,\d+)? \+\d+(,\d+)? @@/gm, "@@ -$1 +$2 @@");
+  };
+  const mine = changes(tip + ".." + head, 101);
+  if (!mine.length || mine.length > 100) return false;
+  const key = "paths:" + tip;
+  if (!cache.has(key)) {
+    const index = new Map();
+    for (const [id, files] of changes(tip, TREE_SCAN_MAX)) {
+      if (!index.has(files)) index.set(files, []);
+      index.get(files).push(id);
+    }
+    cache.set(key, index);
+  }
+  const upstream = new Set(run(["rev-list", head + ".." + tip]).trim().split("\n"));
+  let budget = 100;
+  for (const [id, files] of mine) {
+    const want = patch(id);
+    if (!want) return false;
+    const match = cache.get(key).get(files)?.find(c => upstream.has(c) && --budget >= 0 && patch(c) === want);
+    if (!match) return false;
+    upstream.delete(match);
+  }
+  return true;
+}
+
 /**
  * Is commit `head` merged into any of `refs`? In order: ancestry (fast-forward and merge-commit PRs), a tree match (head's
  * tree equals a commit on the default branch: squash merges), then `git cherry` (every non-merge commit patch-equivalent
  * upstream: cherry-picks, rebase merges). Any git error reads as not merged (fail closed). Returns { merged, how, ref }.
  */
 export function mergedStatus(repoRoot, head, refs, { git = defaultGit, treeCache = new Map() } = {}) {
-  if (!head || !refs?.length) return { merged: false, how: null, ref: null };
+  const no = { merged: false, how: null, ref: null };
+  if (!head || !refs?.length) return no;
   for (const ref of refs) {
-    if (tryGit(git, ["merge-base", "--is-ancestor", head, ref], repoRoot) !== null) return { merged: true, how: "ancestor", ref };
+    try {
+      git(["merge-base", "--is-ancestor", head, ref], repoRoot);
+      return { merged: true, how: "ancestor", ref };
+    } catch (e) {
+      if (e?.status !== 1 || e.signal) return no;
+    }
+  }
+  const tips = new Map();
+  for (const ref of refs) {
+    const tip = ref.startsWith("refs/remotes/origin/") ? freshOrigin(repoRoot, ref, git) : ref;
+    if (tip) tips.set(ref, tip);
   }
   const tree = tryGit(git, ["rev-parse", `${head}^{tree}`], repoRoot)?.trim();
-  if (tree) {
-    for (const ref of refs) {
-      let byTree = treeCache.get(ref);
-      if (!byTree) {
-        const out = tryGit(git, ["log", "--format=%T %H", `--max-count=${TREE_SCAN_MAX}`, ref], repoRoot);
-        // A failed (or step-timed-out) scan is not cached: an empty index would hide every tree match for the rest of the
-        // repo's worktrees (Review-Gemini 1043 r1 #3). This head just gets no tree match (fail closed); the next one rescans.
-        if (out === null) continue;
-        byTree = new Map(); // tree -> commits on ref carrying it
-        for (const line of out.split(/\r?\n/)) {
-          const [t, c] = line.trim().split(" ");
-          if (t && c) byTree.set(t, [...(byTree.get(t) ?? []), c]);
-        }
-        treeCache.set(ref, byTree);
+  if (!tree) return no;
+  for (const [ref, tip] of tips) {
+    let byTree = treeCache.get(tip);
+    if (!byTree) {
+      const out = tryGit(git, ["log", "--format=%T %H", `--max-count=${TREE_SCAN_MAX}`, tip], repoRoot);
+      // A failed (or step-timed-out) scan is not cached: an empty index would hide every tree match for the rest of the
+      // repo's worktrees (Review-Gemini 1043 r1 #3). This head just gets no tree match (fail closed); the next one rescans.
+      if (out === null) return no;
+      byTree = new Map(); // tree -> commits on ref carrying it
+      for (const line of out.split(/\r?\n/)) {
+        const [t, c] = line.trim().split(" ");
+        if (t && c) byTree.set(t, [...(byTree.get(t) ?? []), c]);
       }
-      // The matching commit must not be one head already contains: an empty commit, or work reverted back to the fork
-      // point, has the base's tree but merged nothing. A merge-base error skips the commit (fail closed).
-      for (const c of (byTree.get(tree) ?? []).slice(0, 8)) {
-        const mb = tryGit(git, ["merge-base", c, head], repoRoot)?.trim();
-        if (mb && mb !== c) return { merged: true, how: "tree", ref };
-      }
+      treeCache.set(tip, byTree);
+    }
+    // The matching commit must not be one head already contains: an empty commit, or work reverted back to the fork
+    // point, has the base's tree but merged nothing. A merge-base error skips the commit (fail closed).
+    for (const c of (byTree.get(tree) ?? []).slice(0, 8)) {
+      const mb = tryGit(git, ["merge-base", c, head], repoRoot)?.trim();
+      if (!mb) return no;
+      if (mb !== c) return { merged: true, how: "tree", ref };
     }
   }
   // git cherry last: it patch-ids every upstream commit since the fork point, the slow check on old branches.
-  for (const ref of refs) {
+  for (const [ref, tip] of tips) {
     const out = tryGit(git, ["cherry", ref, head], repoRoot);
-    if (out === null) continue;
+    if (out === null) return no;
     const lines = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-    if (lines.length && lines.every((l) => l.startsWith("- "))) return { merged: true, how: "cherry", ref };
+    if (lines.some(l => !l.startsWith("- "))) continue;
+    try {
+      if (matchingPatches(repoRoot, head, tip, git, treeCache)) {
+        return { merged: true, how: lines.length ? "cherry" : "merge-patch", ref };
+      }
+    } catch {
+      return no;
+    }
   }
   // idea-978: a squash merge whose base later moved on (tree differs) and whose commits were folded into one (cherry sees
   // no equivalent per commit): compare the branch's combined fork-point diff with each base commit's patch-id. Offline.
-  for (const ref of refs) {
-    if (squashPatchMatch(repoRoot, head, ref, git, treeCache)) return { merged: true, how: "squash-patch", ref };
+  for (const [ref, tip] of tips) {
+    if (squashPatchMatch(repoRoot, head, tip, git, treeCache)) return { merged: true, how: "squash-patch", ref };
   }
   return { merged: false, how: null, ref: null };
 }
@@ -1062,47 +1156,41 @@ function squashPatchMatch(repoRoot, head, ref, git, cache) {
   return false;
 }
 
-/**
- * cwds of agents that may still be working: everything not archived, except a closed agent with no resumable session.
- * `lost` agents stay in (the process may still run): toAgent flattens the runner's `lost` to status "closed" + `lost: true`,
- * so the flag is checked as well as the raw status.
- */
-export function liveAgentCwds(agents) {
-  const out = [];
-  for (const a of Array.isArray(agents) ? agents : []) {
-    if (!a || a.archivedAt || a.archived) continue;
-    if (a.status === "closed" && a.resumable !== true && a.lost !== true) continue;
-    const cwd = String(a.cwd ?? a.config?.cwd ?? "").trim();
-    if (cwd) out.push(cwd);
-  }
-  return out;
-}
-
-/** How long an archived agent still holds a worktree with no commit of its own (holdAgentCwds). */
+/** How long a recently archived run can hold its checkout. */
 export const ZERO_COMMIT_HOLD_MS = 24 * 60 * 60_000;
 
+function withinArchiveHold(agent, now, holdMs) {
+  const at = typeof agent.archivedAt === "number" ? agent.archivedAt : Date.parse(String(agent.archivedAt ?? ""));
+  return !Number.isFinite(at) || now - at < holdMs;
+}
+
 /**
- * idea-1043 / idea-949: cwds that hold a worktree with no commit of its own (a read-only MEAS / probe unit). Everything
- * liveAgentCwds holds, plus agents archived less than `holdMs` ago (or at an unreadable time). A done worker is
- * auto-archived (vs.auto-archived) yet resumable: a follow-up `send` unarchives it and respawns it in the same cwd.
- * orm-w3 (11-25) was swept in that window: parked 18:45Z, auto-archived 18:47Z, tree removed, follow-up at 18:57Z failed
- * with "working directory not found". `agents` must include archived records (the roster with includeArchived).
+ * CWDs held by live or resumable agents, including auto-archived workers during their follow-up window (idea-2682).
+ * Lost agents still hold their CWD: the roster represents them as closed with `lost: true`.
  */
-export function holdAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
-  const out = liveAgentCwds(agents);
+export function liveAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
+  const out = [];
   for (const a of Array.isArray(agents) ? agents : []) {
-    if (!a || !(a.archivedAt || a.archived)) continue;
-    const at = typeof a.archivedAt === "number" ? a.archivedAt : Date.parse(String(a.archivedAt ?? ""));
-    if (Number.isFinite(at) && now - at >= holdMs) continue; // archived long ago: done
+    if (!a) continue;
+    if (a.archivedAt || a.archived) {
+      if (!isAutoArchivedWorker(a) || !withinArchiveHold(a, now, holdMs)) continue;
+    } else if (a.status === "closed" && a.resumable !== true && a.lost !== true) continue;
     const cwd = String(a.cwd ?? a.config?.cwd ?? "").trim();
     if (cwd) out.push(cwd);
   }
   return out;
 }
 
-/** A reflog message for a commit authored here (not a checkout, reset, branch move or fast-forward). */
-const OWN_COMMIT_MSG = /^(?:commit(?: \([^)]*\))?|cherry-pick(?: \([^)]*\))?|revert(?: \([^)]*\))?|am|rebase(?: -[im])? \((?:pick|squash|fixup|reword|edit|continue)\))(?::|$)/;
-const ownCommitEntry = (msg) => OWN_COMMIT_MSG.test(msg) || (/^(?:merge [^:]*|pull[^:]*):/.test(msg) && !/Fast-forward/i.test(msg));
+/** idea-1043: For worktrees with no own commit, hold CWDs for other kinds of recent archives as well. */
+export function holdAgentCwds(agents, { now = Date.now(), holdMs = ZERO_COMMIT_HOLD_MS } = {}) {
+  const out = liveAgentCwds(agents, { now, holdMs });
+  for (const a of Array.isArray(agents) ? agents : []) {
+    if (!a || !(a.archivedAt || a.archived) || isAutoArchivedWorker(a) || !withinArchiveHold(a, now, holdMs)) continue;
+    const cwd = String(a.cwd ?? a.config?.cwd ?? "").trim();
+    if (cwd) out.push(cwd);
+  }
+  return out;
+}
 
 /**
  * idea-1043: did anyone ever commit in this worktree? Read from its HEAD reflog (`<gitdir>/logs/HEAD`): a commit, amend,
@@ -1119,11 +1207,7 @@ export function worktreeHasOwnCommit(wtPath) {
   } catch {
     return null;
   }
-  for (const line of text.split(/\r?\n/)) {
-    const tab = line.indexOf("\t");
-    if (tab >= 0 && ownCommitEntry(line.slice(tab + 1).trim())) return true;
-  }
-  return false;
+  return reflogHasOwnCommit(text);
 }
 
 /**
@@ -1142,16 +1226,43 @@ export function branchHasOwnCommit(repoRoot, branch, { git = defaultGit } = {}) 
   } catch {
     return null;
   }
-  for (const line of text.split(/\r?\n/)) {
-    const tab = line.indexOf("\t");
-    if (tab >= 0 && ownCommitEntry(line.slice(tab + 1).trim())) return true;
-  }
-  return false;
+  return reflogHasOwnCommit(text);
 }
 
 /** True when some cwd in `cwds` is `wtPath` or inside it. Conservative: a cwd that cannot be resolved yet
  *  (realpath fails) but is lexically inside still holds the tree, so a live agent's worktree is never removed. */
 export const cwdHoldsWorktree = (wtPath, cwds) => (cwds ?? []).some((c) => c && (isInside(c, wtPath) || lexInside(c, wtPath)));
+
+/** Call before the first destructive step and hold through removal. Runner create/unarchive take the same lock. */
+export function lockUnusedWorktree(wtPath, { env = process.env, alsoHold = [] } = {}) {
+  const home = runnerHome(env);
+  let release;
+  let reason;
+  try {
+    if (isForbiddenRealHome(home)) throw new Error("runner home unavailable to tests");
+    release = acquireWorktreeRunLock(join(home, "agents"));
+    if (!release) return { reason: "live-cwd-busy" };
+    const agents = listRunnerAgentsSync({ env, requireComplete: true });
+    const now = Date.now();
+    const cwds = liveAgentCwds(agents, { now });
+    const invalidCwd = cwds.find((cwd) => !isAbsolute(cwd));
+    if (invalidCwd) {
+      const agent = agents.find((a) => a.cwd?.trim() === invalidCwd && liveAgentCwds([a], { now }).length);
+      throw new Error(`relative cwd in ${agent.id}.jsonl`);
+    }
+    if (![wtPath, ...alsoHold].some((path) => cwdHoldsWorktree(path, cwds))) return { release };
+    reason = "live-cwd";
+  } catch (err) {
+    // A partial roster can hide a run. Keep the diagnostic on one line, without echoing host paths from fs errors.
+    const detail = err?.code
+      ? `cannot read ${err.path ? basename(err.path) : "runner state"} (${err.code})`
+      : String(err?.message ?? err).split(/\r?\n/, 1)[0];
+    reason = `live-cwd-unknown (${detail})`;
+    console.warn(`[vibesquad] worktree cleanup kept checkout: ${reason}`);
+  }
+  release?.();
+  return { reason };
+}
 
 /**
  * `refs` minus any ref at the same commit as an earlier one (local master == origin/master: test it once) and any ref
@@ -1365,37 +1476,44 @@ function buildOutputTarget(wtPath, rel) {
 export function removeSweptWorktree(
   repoRoot,
   wtPath,
-  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity } = {},
+  { git = defaultGit, buildOutput = [], unlinkLink, force = false, onListed, onLinkWalkListed, deadline = Infinity, env = process.env, approveRemoval = null } = {},
 ) {
+  const guard = lockUnusedWorktree(wtPath, { env });
+  if (guard.reason) return { removed: false, reason: guard.reason };
   try {
-    const wtRoot = normPath(wtPath);
-    // idea-1090: the root node_modules/.venv junctions first, by name (detachUntrackedLinks below would also find them).
-    detachDependencyLinks(resolve(wtPath), { unlinkLink });
-    for (const rel of buildOutput) {
-      // Lexical containment, not realpath: a nested build-output link pointing outside must still be unlinked here,
-      // before `git worktree remove` could walk it.
-      const abs = buildOutputTarget(wtPath, rel);
-      if (abs) removeTreeNoFollow(abs, wtRoot, onListed, deadline); // `onListed`: test seam only
+    try {
+      if (approveRemoval && !approveRemoval()) return { removed: false, reason: "target-changed" };
+      const wtRoot = normPath(wtPath);
+      // idea-1090: the root node_modules/.venv junctions first, by name (detachUntrackedLinks below would also find them).
+      detachDependencyLinks(resolve(wtPath), { unlinkLink });
+      for (const rel of buildOutput) {
+        // Lexical containment, not realpath: a nested build-output link pointing outside must still be unlinked here,
+        // before `git worktree remove` could walk it.
+        const abs = buildOutputTarget(wtPath, rel);
+        if (abs) removeTreeNoFollow(abs, wtRoot, onListed, deadline); // `onListed`: test seam only
+      }
+      detachUntrackedLinks(resolve(wtPath), { git, unlinkLink, onListed: onLinkWalkListed, deadline });
+    } catch (e) {
+      return { removed: false, reason: `build output not removed (${e?.code ?? "error"})` };
     }
-    detachUntrackedLinks(resolve(wtPath), { git, unlinkLink, onListed: onLinkWalkListed, deadline });
-  } catch (e) {
-    return { removed: false, reason: `build output not removed (${e?.code ?? "error"})` };
+    try {
+      // `force` only for R1 retention, after its WIP is committed to refs/vs-archive/<unit> and re-verified.
+      // core.longpaths=true: git deletes the whole tree (deep ignored build output included) and must not bail on
+      // >260-char paths (idea-514, "Filename too long").
+      git(
+        [...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []), "worktree", "remove", ...(force ? ["--force"] : []), wtPath],
+        repoRoot,
+      );
+    } catch (e) {
+      return { removed: false, reason: gitError(e) };
+    }
+    // git may drop the worktree's metadata but leave the folder behind (a partial removal). Claim success
+    // only when the directory is actually gone; otherwise report an orphan for the next sweep.
+    if (existsSync(toLongPath(wtPath))) return { removed: false, reason: "orphan" };
+    return { removed: true };
+  } finally {
+    guard.release();
   }
-  try {
-    // `force` only for R1 retention, after its WIP is committed to refs/vs-archive/<unit> and re-verified.
-    // core.longpaths=true: git deletes the whole tree (deep ignored build output included) and must not bail on
-    // >260-char paths (idea-514, "Filename too long").
-    git(
-      [...(process.platform === "win32" ? ["-c", "core.longpaths=true"] : []), "worktree", "remove", ...(force ? ["--force"] : []), wtPath],
-      repoRoot,
-    );
-  } catch (e) {
-    return { removed: false, reason: gitError(e) };
-  }
-  // git may drop the worktree's metadata but leave the folder behind (a partial removal). Claim success
-  // only when the directory is actually gone; otherwise report an orphan for the next sweep.
-  if (existsSync(toLongPath(wtPath))) return { removed: false, reason: "orphan" };
-  return { removed: true };
 }
 
 /** Bytes under `abs`, never following links (a node_modules junction counts as 0). */
@@ -1617,6 +1735,8 @@ function stepGit(git, step, clock = Date.now) {
  *   stepTimeoutMs  per-worktree budget (SWEEP_STEP_TIMEOUT_MS); past it the worktree is kept ("step-timeout"). 0 = none.
  *   clock          () => ms for the step budget (default Date.now); a test seam so budget tests need no real waiting (apply=false only: removal deadlines stay on Date.now).
  *   onProgress     optional (event) => void: { type: "repo" | "worktree" | "result", ... } as the sweep goes (CLI progress).
+ *   approveRemoval optional predicate inside the runner lock, for revalidating a scoped approval.
+ *   prune          false skips repo-wide worktree metadata pruning after a scoped apply.
  * Returns { repoRoot, apply, defaultBranch, refs, results }. Branch refs are never deleted.
  */
 export function sweepMergedWorktrees(
@@ -1639,6 +1759,8 @@ export function sweepMergedWorktrees(
     stepTimeoutMs = SWEEP_STEP_TIMEOUT_MS,
     clock = Date.now,
     onProgress = null,
+    approveRemoval = null,
+    prune = true,
   } = {},
 ) {
   const repoRootAbs = resolve(repoRoot);
@@ -1649,7 +1771,7 @@ export function sweepMergedWorktrees(
   };
   say({ type: "start", repoRoot: repoRootAbs }); // before the (throttled, 30s-bounded) fetch in detectDefaultBranch
   const def = targetRefs ? { name: targetBranch ?? null, refs: targetRefs } : detectDefaultBranch(repoRoot, { git, preferred: targetBranch });
-  const testRefs = distinctRefs(repoRoot, def.refs, git);
+  const testRefs = distinctRefs(repoRoot, targetRefs ?? sweepBases(def), git);
   const wts = listRepoWorktrees(repoRoot, { git });
   const treeCache = new Map();
   const liveKnown = Array.isArray(liveCwds);
@@ -1681,6 +1803,14 @@ export function sweepMergedWorktrees(
       if (wt.branch && (PROTECTED_BRANCHES.has(wt.branch.toLowerCase()) || wt.branch === def.name)) return keep("default-branch");
       if (!def.refs.length) return keep("no-default-branch");
 
+      const pinned = () => {
+        try {
+          return !!lstatSync(join(wt.path, ".vs-keep"), { throwIfNoEntry: false });
+        } catch {
+          return true;
+        }
+      };
+      if (pinned()) return keep("pinned");
       // Cheap checks first; git status (worktreeDirt) runs only on a merged candidate.
       if (isFreshWorktree(wt.path, now, freshGraceMs)) return keep("fresh");
       if (liveKnown && cwdHoldsWorktree(wt.path, liveCwds)) return keep("live-cwd");
@@ -1698,7 +1828,10 @@ export function sweepMergedWorktrees(
       if (step.timedOut) return keep("step-timeout");
       r.clean = dirt.clean;
       if (dirt.buildOutput.length) r.buildOutput = dirt.buildOutput;
-      if (!dirt.clean) return keep(dirt.error ? "unreadable" : "dirty");
+      if (!dirt.clean) {
+        Object.assign(r, { merged: false, mergedBy: null });
+        return keep(dirt.error ? "unreadable" : "dirty");
+      }
       if (sizes) r.bytes = dirBytesNoFollow(wt.path);
       if (!apply) {
         r.action = "would-remove";
@@ -1730,9 +1863,13 @@ export function sweepMergedWorktrees(
         if (!Array.isArray(fresh)) return keep("hold-cwd-unknown");
         if (cwdHoldsWorktree(wt.path, fresh)) return keep("in-use-no-commits");
       }
+      if (pinned()) return keep("pinned");
       // The removal itself uses plain git (its own timeout): a `git worktree remove` killed half way would leave a half-deleted
       // tree that reads dirty forever. The build-output delete and link walk stop at the step deadline (nothing removed then).
-      const res = removeSweptWorktree(repoRoot, wt.path, { git, buildOutput: dirt.buildOutput, deadline: step.deadline });
+      const res = removeSweptWorktree(repoRoot, wt.path, {
+        git, buildOutput: dirt.buildOutput, deadline: step.deadline,
+        approveRemoval: approveRemoval && (() => approveRemoval(wt)),
+      });
       if (res.removed) {
         r.action = "removed";
         removedAny = true;
@@ -1740,7 +1877,7 @@ export function sweepMergedWorktrees(
     }
   });
 
-  if (apply && removedAny) tryGit(git, ["worktree", "prune"], repoRoot); // best-effort
+  if (apply && removedAny && prune) tryGit(git, ["worktree", "prune"], repoRoot); // best-effort
   return { repoRoot: repoRootAbs, apply, defaultBranch: def.name, refs: def.refs, results };
 }
 
@@ -1749,7 +1886,7 @@ export function sweepMergedWorktrees(
  * there that are not worktrees (`orphans`: no `.git`; `dangling`: `.git` points at a git dir that is gone). The sweep only
  * reports orphans and dangling folders, it never deletes them (removal goes through `git worktree remove`).
  */
-export function discoverSanctuaryRepos(root = resolveManagedWorktreeRoot()) {
+export function discoverSanctuaryRepos(root = resolveManagedWorktreeRoot(), { project } = {}) {
   const repos = new Map();
   const orphans = [];
   const dangling = [];
@@ -1763,6 +1900,7 @@ export function discoverSanctuaryRepos(root = resolveManagedWorktreeRoot()) {
     }
   };
   for (const group of subdirs(root)) {
+    if (project !== undefined && basename(group) !== project) continue;
     for (const unit of subdirs(group)) {
       let st;
       try {
@@ -1824,13 +1962,16 @@ export function sweepAllRepos(opts = {}) {
   }
 }
 
-/** idea-2040: { remove, bytes, kept: { reason: n } } of a scratch sweep's results (would-remove / removed / trashed count). */
+/** Summarize merged scratch removal, report-only TTL eligibility, and kept reasons. */
 export function scratchSummary(scratch) {
-  const s = { remove: 0, bytes: 0, kept: {}, remotePending: (scratch?.remote ?? []).length };
+  const s = { remove: 0, bytes: 0, ttlEligible: 0, ttlBytes: 0, kept: {}, remotePending: (scratch?.remote ?? []).length };
   for (const x of scratch?.results ?? []) {
     if (x.action === "would-remove" || x.action === "removed" || x.action === "trashed") {
       s.remove++;
       s.bytes += x.bytes ?? 0;
+    } else if (x.action === "ttl-eligible") {
+      s.ttlEligible++;
+      s.ttlBytes += x.bytes ?? 0;
     } else if (x.action === "kept") s.kept[x.reason] = (s.kept[x.reason] ?? 0) + 1;
   }
   return s;
@@ -1942,17 +2083,26 @@ export function cleanupProjectsFolder(
     const base = { path: dirPath, kind: "worktree", branch: branch || null, clean, merged };
     if (clean && merged) {
       if (apply) {
-        removeTeamWorktrees([{ path: dirPath, branch }], { git, exists });
-        items.push({ ...base, action: "removed-merged" });
+        const [result] = removeTeamWorktrees([{ path: dirPath, branch }], { git, exists, env });
+        items.push(result.worktree === "removed" ? { ...base, action: "removed-merged" } : { ...base, action: "kept", reason: result.reason });
       } else {
         items.push({ ...base, action: "would-remove-merged" });
       }
     } else {
       const targetPath = resolveManagedWorktreePath(repoRoot, basename(dirPath), env);
       if (apply && clean) {
-        mkdirSync(dirname(targetPath), { recursive: true });
-        git(["worktree", "move", dirPath, targetPath], repoRoot);
-        items.push({ ...base, action: "moved-to-sanctuary", targetPath });
+        const guard = lockUnusedWorktree(dirPath, { env });
+        if (guard.reason) {
+          items.push({ ...base, action: "kept", reason: guard.reason });
+          continue;
+        }
+        try {
+          mkdirSync(dirname(targetPath), { recursive: true });
+          git(["worktree", "move", dirPath, targetPath], repoRoot);
+          items.push({ ...base, action: "moved-to-sanctuary", targetPath });
+        } finally {
+          guard.release();
+        }
       } else {
         items.push({ ...base, action: apply ? "kept-dirty" : "would-move-to-sanctuary", targetPath });
       }
@@ -2278,12 +2428,14 @@ const archiveRef = (unit) => `${ARCHIVE_REF_PREFIX}${unit}`;
 const refExists = (git, repo, ref) => tryGit(git, ["rev-parse", "--verify", "--quiet", ref], repo) !== null;
 
 function appendLedger(root, entry) {
-  if (!root) return;
+  if (!root) return true;
   try {
     mkdirSync(root, { recursive: true });
     appendFileSync(join(root, ARCHIVE_LEDGER_FILE), JSON.stringify(entry) + "\n");
+    return true;
   } catch (e) {
     console.warn(`[vibesquad] archive ledger not written: ${e?.message ?? e}`);
+    return false;
   }
 }
 
@@ -2375,14 +2527,21 @@ export function archiveWorktree(
     tryGit(git, ["update-ref", "-d", ref, commit], repoRoot);
     return keep("changed-during-archive");
   }
-  // The re-capture walks the whole tree again (seconds on a big target/): re-check live cwd + lock right before removal.
-  const why2 = beforeRef ? beforeRef() : null;
-  if (why2) {
+  const entry = { op: "archive", unit, repo: resolve(repoRoot), path: base, branch, head: plan.head, ref, commit, at: new Date(now).toISOString() };
+  if (!appendLedger(ledgerRoot, entry)) {
     tryGit(git, ["update-ref", "-d", ref, commit], repoRoot);
-    return keep(why2);
+    return keep("archive-ledger-unwritable");
   }
-  appendLedger(ledgerRoot, { op: "archive", unit, repo: resolve(repoRoot), path: base, branch, head: plan.head, ref, commit, at: new Date(now).toISOString() });
+  const rollback = (reason) => {
+    const rolledBack = tryGit(git, ["update-ref", "-d", ref, commit], repoRoot) !== null;
+    appendLedger(ledgerRoot, { ...entry, op: "archive-rollback", rolledBack, reason });
+    return keep(reason);
+  };
+  // The re-capture walks the whole tree again. Re-check the live CWD and sweep lock before removing.
+  const why2 = beforeRef ? beforeRef() : null;
+  if (why2) return rollback(why2);
   const res = removeSweptWorktree(repoRoot, base, { git, buildOutput: sc.buildDirs ?? [], force: true });
+  if (res.reason?.startsWith("live-cwd")) return rollback(res.reason);
   if (res.removed) tryGit(git, ["worktree", "prune"], repoRoot);
   return { archived: true, ref, commit, removed: res.removed, ...(res.removed ? {} : { removeReason: res.reason }) };
 }

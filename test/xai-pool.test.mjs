@@ -6,7 +6,7 @@ import { syncBuiltinESMExports } from "node:module";
 import fsPromises from "node:fs/promises";
 import { mkdirSync, mkdtempSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { priceFor, estimateCostUsd } from "../runner/adapters/pricing.mjs";
+import { priceFor, estimateCostUsd, MODEL_PRICES } from "../runner/adapters/pricing.mjs";
 import { familyOfProviderModel, modelLineOf, modelRows, validateModelRegistry, OPENCODE_XAI_POOL as pool,
   poolOfRun, ROLE_PROVIDER_CHAINS, routingMode } from "../server/provider-registry.mjs";
 import { spawnFamily } from "../server/provider-failover.mjs";
@@ -19,8 +19,8 @@ import { handleRunnerApi } from "../server/runner-api.mjs";
 import { buildLedgerSnapshot, monthlyPoolSpend, reconcilePoolSpend } from "../server/providers-catalog.mjs";
 import { roleSpawnProfile } from "../server/spawn-route.mjs";
 
-const trial = ["4.3", "4.5", "4.6", "4.7"];
-const watch = ["4.20-0309-non-reasoning", "4.20-0309-reasoning", "4.20-multi-agent-0309"];
+const watch = ["4.3", "4.5", "4.6"];
+const legacy = ["4.20-0309-non-reasoning", "4.20-0309-reasoning", "4.20-multi-agent-0309"];
 const model = "xai/grok-4.7";
 const go = "opencode-go/grok-4.7";
 
@@ -29,16 +29,18 @@ test("Grok has a common lineage across two accounts and no automatic or trial Re
   assert.equal(Object.values(ROLE_PROVIDER_CHAINS).flat().includes(pool), false);
   const rows = modelRows().filter(r => r.pool === pool);
   assert.equal(rows.length, 7);
-  for (const v of [...watch, ...trial]) {
+  for (const v of [...legacy, ...watch, "4.7"]) {
     const id = "xai/grok-" + v;
     const row = rows.find(r => r.id === id);
-    assert.equal(row.status, watch.includes(v) ? "watch" : "trial");
+    assert.equal(row.status, watch.includes(v) ? "watch" : "off");
     assert.equal(row.zdr, false);
     assert.equal(row.training, undefined);
     assert.equal(row.privacyUnverified, true);
     assert.deepEqual(row.bestRoles, []);
+    assert.equal(row.replacedBy, undefined);
+    assert.equal(row.retireDate, null);
     assert.ok(priceFor(row.priceRef));
-    assert.equal(routingMode("opencode", id), watch.includes(v) ? "off" : "manual-only");
+    assert.equal(routingMode("opencode", id), "off");
     assert.equal(poolOfRun("opencode", id), pool);
     assert.equal(spawnFamily("opencode", id), pool);
     assert.equal(reviewFamilyOf("opencode", id), "grok");
@@ -55,13 +57,12 @@ test("Grok has a common lineage across two accounts and no automatic or trial Re
   const override = { provider: "opencode", model };
   assert.ok(roleSpawnProfile("Implement", { override: { provider: pool } }).refusal);
   const writer = roleSpawnProfile("Implement", { override, caps: {} });
-  assert.equal(writer.profile?.model, model);
+  assert.equal(writer.refusal?.reason, "model-disabled");
   assert.ok(roleSpawnProfile("Review", { override, caps: {} }).refusal);
   const reviewer = roleSpawnProfile("Review", { writerFamilies: ["grok"] }).profile;
   assert.ok(reviewer);
   assert.notEqual(reviewFamilyOf(reviewer.provider, reviewer.model), "grok");
-  assert.equal(roleSpawnProfile("Implement", { override, caps: ["opencode", "opencode-go"] }).profile.model, model);
-  assert.equal(roleSpawnProfile("Implement", { override, caps: [pool] }).explicitCapped, true);
+  assert.equal(roleSpawnProfile("Implement", { override, caps: [pool] }).refusal?.reason, "model-disabled");
 });
 
 test("UTC month combines closed ledger days and live cumulative deltas once", async () => {
@@ -91,7 +92,7 @@ test("variant prices keep the API account and Grok lines end at a digit boundary
     assert.equal(priceFor(go + suffix), null);
     assert.equal(poolOfRun("opencode", model + suffix), pool);
   }
-  for (const v of watch) {
+  for (const v of legacy) {
     const id = "xai/grok-" + v;
     assert.equal(estimateCostUsd(id, { inputTokens: 199999 }), 199999 * 1.25 / 1e6);
     assert.equal(estimateCostUsd(id, { inputTokens: 200000 }), 0.5);
@@ -100,6 +101,7 @@ test("variant prices keep the API account and Grok lines end at a digit boundary
 });
 
 test("unverified retention exception excludes active, training and unrelated rows", () => {
+  const model = "xai/grok-4.5";
   const validate = patch => validateModelRegistry({ priceFor, warn() {},
     rows: modelRows().map(row => row.id === model ? { ...row, ...patch } : row),
   }).filter(s => s.includes(model) && s.includes("non-ZDR"));
@@ -208,11 +210,21 @@ test("unpriced turns fail closed both live and after ledger archival", async () 
   await assert.rejects(checkPoolBudget(pool, fixture(1e308).home), { reason: "xai-no-budget" });
 });
 
-test("a proven guest adapter cannot start a metered seat without a budget", async () => {
+// Real xAI rows are disabled. Exercise guest accounting with a priced test-only seat.
+function guestFixture(t) {
+  const model = "xai/grok-9.9";
+  assert.equal(MODEL_PRICES[model], undefined);
+  MODEL_PRICES[model] = MODEL_PRICES["xai/grok-4.7"];
+  t.after(() => { delete MODEL_PRICES[model]; });
   const providers = { opencode: { cli: "fake", models: [{ id: model, family: "grok", status: "trial" }],
-    oneShotGuest: { kind: "cli", args: ["{model}"] },
+    oneShotGuest: { kind: "cli", args: ["{model}"], parserKind: "claude-json" },
     oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "test/fixture" },
   } };
+  return { model, providers };
+}
+
+test("a proven guest adapter cannot start a metered seat without a budget", async t => {
+  const { model, providers } = guestFixture(t);
   let launched = false;
   const result = await runGuestSeat({ provider: "opencode", model }, {
     prompt: "hello", capOpts: { providers, useDiskCaps: false }, baseHome: fixture().home,
@@ -306,12 +318,9 @@ test("budget fold relists on an archive move but refuses a genuinely missing fil
   await assert.rejects(checkPoolBudget(pool, home), { reason: "xai-usage-unavailable" });
 });
 
-test("direct guest runs reserve before dispatch and record actual, estimated or unknown spend", async () => {
+test("direct guest runs reserve before dispatch and record actual, estimated or unknown spend", async t => {
+  const { model, providers } = guestFixture(t);
   const { home } = fixture(10);
-  const providers = { opencode: { cli: "fake", models: [{ id: model, family: "grok", status: "trial" }],
-    oneShotGuest: { kind: "cli", args: ["{model}"], parserKind: "claude-json" },
-    oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "test/fixture" },
-  } };
   const run = async result => {
     const started = Promise.withResolvers();
     const response = runGuestSeat({ provider: "opencode", model }, {
@@ -340,13 +349,10 @@ test("direct guest runs reserve before dispatch and record actual, estimated or 
   await assert.rejects(checkPoolBudget(pool, home), { reason: "xai-spend-unknown" });
 });
 
-test("council and conference callers charge each guest once, including a failed answer with a price", async () => {
+test("council and conference callers charge each guest once, including a failed answer with a price", async t => {
+  const { model, providers } = guestFixture(t);
   const { home } = fixture(10);
   const seat = { provider: "opencode", model };
-  const providers = { opencode: { cli: "fake", models: [{ id: model, family: "grok", status: "trial" }],
-    oneShotGuest: { kind: "cli", args: ["{model}"], parserKind: "claude-json" },
-    oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "test/fixture" },
-  } };
   let calls = 0;
   function spawnImpl() {
     const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(),

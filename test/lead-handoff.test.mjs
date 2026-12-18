@@ -5,10 +5,10 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { AGY_CLAUDE_FAMILY, ROUTE_POOLS, registerCustomProvider, clearCustomProviders } from "../server/provider-registry.mjs";
-import { handoffLogText, isStalePredecessor, isNonClaudeProvider, providerPreambleTokens, resolveLeadProfile } from "../server/lead-handoff.mjs";
+import { hasRecentWorkerTurn, handoffLogText, isStalePredecessor, isNonClaudeProvider, providerPreambleTokens, resolveLeadProfile } from "../server/lead-handoff.mjs";
 import { addWatch, cancelWatch, listWatches } from "../server/watch-sets.mjs";
 import { scanLogProgress } from "../server/backend/runner-backend.mjs";
-import { isInFlightHandoffWorker } from "../server/restart-coord.mjs";
+import { workerRepo } from "./helpers/worker-branch.mjs";
 import {
   LEAD_AUTO_HANDOFF_DEFAULT,
   LEAD_FLAG_DEFAULT,
@@ -517,6 +517,7 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
       model: "deepseek/deepseek-flash",
       cwd: env.dir,
       status: "running",
+      lastPromptAt: Date.now(),
       labels: {
         team: "site",
         lane: "site-polish",
@@ -837,6 +838,7 @@ test("HTTP handoff with a real-shaped daemon client re-points the open workers t
       model: "claude-sonnet-5-5",
       cwd: env.dir,
       status: "running",
+      lastProgressAt: Date.now(),
       labels: { team: "site", lane: "site-polish", role: "worker", job: id, "vs.parent": oldLead.id },
       ...over,
     });
@@ -1111,15 +1113,103 @@ test("HTTP self-handoff with slow createAgent returns 202 + handoffId quickly wi
   }
 });
 
-test("idea-2684: worker age uses creation time and excludes only ages over seven days", () => {
-  const now = Date.now();
-  const boundary = now - 7 * 86400_000;
-  const worker = { id: "w", status: "running", updatedAt: now };
-  assert.equal(isInFlightHandoffWorker({ ...worker, createdAt: boundary }, now), true);
-  assert.equal(isInFlightHandoffWorker({ ...worker, createdAt: new Date(boundary - 1).toISOString() }, now), false);
+test("idea-2684: recent turns include the 24h boundary, never metadata-only updates", () => {
+  const boundary = NOW - 86400_000;
+  const worker = { createdAt: boundary - 1, updatedAt: NOW, lastActivityAt: NOW };
+  assert.equal(hasRecentWorkerTurn(worker, NOW), false);
+  assert.equal(hasRecentWorkerTurn({ ...worker, lastPromptAt: boundary }, NOW), true);
+  assert.equal(hasRecentWorkerTurn({ ...worker, lastProgressAt: new Date(boundary).toISOString() }, NOW), true);
+  assert.equal(hasRecentWorkerTurn({ lastProgressAt: "bad" }, NOW), false);
 });
 
-test("idea-2684: handoff transfers only live workers, including when a pause races successor creation", async t => {
+test("idea-2684: steer recent, outstanding and unreadable workers, keep known stale units silent", async t => {
+  const env = makeTempEnv();
+  t.after(() => env.cleanup());
+  const git = workerRepo(env.dir);
+  const scope = { team: "site", lane: "site-polish" };
+  const oldLead = { id: "lead-branch", title: "★ SITE POLISH ord1", status: "idle", cwd: env.dir,
+    labels: { ...scope, role: "lead", ord: "1", profile: "Lead" } };
+  const old = Date.now() - 30 * 86400_000;
+  const worker = (id, branch, extra = {}) => ({
+    id, title: id, status: "running", createdAt: old, updatedAt: Date.now(), cwd: env.dir, ...extra,
+    labels: { ...scope, role: "worker", "vs.parent": oldLead.id, branch },
+  });
+  // Check clean units in their own checkouts so the branch, reflog and tree all agree.
+  const landed = mkdtempSync(join(env.dir, "landed-"));
+  workerRepo(landed)("update-ref", "refs/remotes/origin/master", "HEAD");
+  const landing = mkdtempSync(join(env.dir, "landing-"));
+  const landGit = workerRepo(landing);
+  // Valid ref syntax but missing object: merge-base exits with an error, not 1.
+  writeFileSync(join(env.dir, ".git/refs/heads/broken"), "a".repeat(git("rev-parse", "HEAD").length) + "\n");
+  const roster = [
+    worker("merged-old", "unit", { cwd: landed }),
+    worker("merged-recent", "unit", { cwd: landed, lastProgressAt: Date.now() }),
+    worker("outstanding"),
+    worker("missing-ref", "missing"),
+    worker("git-error", "broken"),
+    worker("no-repo", undefined, { cwd: undefined, updatedAt: old }),
+    worker("recent-detail", undefined, { cwd: undefined }),
+    worker("no-clocks", undefined, { cwd: undefined, createdAt: undefined, updatedAt: undefined }),
+    worker("read-failed", undefined, { cwd: undefined }),
+    worker("race", "unit", { cwd: landing }),
+  ];
+  const messages = [], writes = [], reads = [];
+  const coordinator = createLeadHandoffCoordinator({
+    rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
+    listAgents: async () => [oldLead, ...roster],
+    getWorkerTurn: async id => {
+      reads.push(id);
+      if (id === "read-failed") throw new Error("runner unavailable");
+      return id === "recent-detail" ? { lastPromptAt: Date.now() } : { lastProgressAt: old };
+    },
+    createAgent: async () => {
+      landGit("update-ref", "refs/remotes/origin/master", "HEAD");
+      return { id: "successor" };
+    },
+    setLabels: async (id, labels) => { if (id !== oldLead.id) writes.push([id, labels]); },
+    sendMessage: async (id, text, opts) => { if (id !== oldLead.id) messages.push([id, opts]); },
+    appendLog: () => {},
+  });
+  const result = await coordinator.spawnSuccessor({ oldLead, trigger: "manual", forceSynthesize: true });
+  assert.ok(!reads.includes("no-repo"), "old roster timestamp avoids scanning the worker log");
+  assert.equal(reads.length, new Set(reads).size, "the parent write never triggers a repeat scan");
+  assert.deepEqual(writes, roster.map(w => [w.id, { "vs.parent": "successor" }]));
+  assert.deepEqual(messages.sort(), ["merged-recent", "no-clocks", "outstanding", "read-failed", "recent-detail"].map(id => [id, { steerOnly: true }]));
+  assert.doesNotMatch(result.prompt, /merged-old|missing-ref|git-error|no-repo/);
+  assert.match(result.prompt, /outstanding/);
+  assert.match(result.prompt, /\brace\b/);
+  assert.match(result.prompt, /no-clocks/);
+  assert.match(result.prompt, /read-failed/);
+});
+
+test("idea-2684: keep and notify an old worker with uncommitted work on a fresh branch", async t => {
+  const env = makeTempEnv();
+  t.after(() => env.cleanup());
+  const cwd = mkdtempSync(join(env.dir, "worker-"));
+  const git = workerRepo(cwd);
+  git("switch", "-c", "fresh", "origin/master");
+  writeFileSync(join(cwd, "work.txt"), "in progress");
+  const scope = { team: "site", lane: "site-polish" };
+  const oldLead = { id: "lead-fresh", title: "★ SITE POLISH ord1", status: "idle", cwd: env.dir,
+    labels: { ...scope, role: "lead", ord: "1", profile: "Lead" } };
+  const old = Date.now() - 2 * 86400_000;
+  const worker = { id: "dirty-worker", title: "dirty-worker", status: "running", cwd, createdAt: old, lastProgressAt: old,
+    labels: { ...scope, role: "worker", "vs.parent": oldLead.id, branch: "fresh" } };
+  const messages = [];
+  const coordinator = createLeadHandoffCoordinator({
+    rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
+    listAgents: async () => [oldLead, worker],
+    createAgent: async () => ({ id: "successor" }),
+    setLabels: async () => {},
+    sendMessage: async (id, text, opts) => { if (id === worker.id) messages.push(opts); },
+    appendLog: () => {},
+  });
+  const result = await coordinator.spawnSuccessor({ oldLead, trigger: "manual", forceSynthesize: true });
+  assert.match(result.prompt, /dirty-worker/);
+  assert.deepEqual(messages, [{ steerOnly: true }]);
+});
+
+test("idea-2684: stale workers get only a parent update, and pauses still block transfers during spawn", async t => {
   const env = makeTempEnv();
   t.after(() => env.cleanup());
   const scope = { team: "site", lane: "site-polish" };
@@ -1170,8 +1260,8 @@ test("idea-2684: handoff transfers only live workers, including when a pause rac
     appendLog: () => {},
   });
   const result = await coordinator.spawnSuccessor({ oldLead, trigger: "manual", forceSynthesize: true });
-  assert.deepEqual(result.repointedWorkers, ["live-worker"]);
-  assert.deepEqual(writes, [["live-worker", { "vs.parent": "new-lead" }]]);
+  assert.deepEqual(result.repointedWorkers, ["live-worker", "stale-worker"]);
+  assert.deepEqual(writes, ["live-worker", "stale-worker"].map(id => [id, { "vs.parent": "new-lead" }]));
   assert.deepEqual(messages, [["live-worker", { steerOnly: true }]]);
   assert.match(result.prompt, /live-worker/);
   assert.doesNotMatch(result.prompt, /stale-worker|parked-worker|untagged-held|held-work|parked-work/);
@@ -1212,6 +1302,7 @@ test("idea-105: a 30-worker repoint writes only vs.parent per in-flight worker a
       model: "claude-sonnet-5-5",
       cwd: env.dir,
       status: i < BUSY ? "running" : "idle",
+      createdAt: Date.now(),
       labels: { team: "site", lane: "site-polish", role: "worker", ord: String(i + 2), job: `job-${i}`, "vs.parent": oldLead.id },
     });
   }
@@ -1455,4 +1546,232 @@ test("F4b: a failed retirement leaves the predecessor responsible until a succes
   fail = false;
   assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, true);
   assert.equal((await collect())[0].askerId, successorId);
+});
+
+test("B7: classic lanes keep the prose handoff packet; chips are not used for them", async () => {
+  const { usesContextChips } = await import("../server/context-chips.mjs");
+  const cfg = { teams: [{ id: "t", lanes: [{ id: "classic-lane" }, { id: "pilot", controller: "one-chat" }] }] };
+  assert.equal(usesContextChips("t", "classic-lane", cfg), false);
+  assert.equal(usesContextChips("t", "pilot", cfg), true);
+  const { buildSuccessorPrompt } = await import("../server/lead-handoff.mjs");
+  const prompt = buildSuccessorPrompt({ laneId: "classic-lane", packetPath: "/p.md", packetContent: "PROSE PACKET BODY", summaryPath: "/s.md", summaryContent: "s" });
+  assert.match(prompt, /PROSE PACKET BODY/);
+  assert.doesNotMatch(prompt, /Context chips/);
+});
+
+test("B7 M3: chipsRoster prompt omits the uncapped worker roster; classic keeps it", async () => {
+  const { buildSuccessorPrompt } = await import("../server/lead-handoff.mjs");
+  const openWorkers = Array.from({ length: 30 }, (_, i) => ({ id: `wk${i}`, title: "x".repeat(400), status: "running" }));
+  const base = { laneId: "pilot", packetPath: "/p.md", packetContent: "CHIPS", summaryPath: "/s.md", summaryContent: "s" };
+  const pilot = buildSuccessorPrompt({ ...base, openWorkers: [], chipsRoster: true });
+  assert.doesNotMatch(pilot, /wk\d/);
+  assert.match(pilot, /context chips/);
+  assert.match(buildSuccessorPrompt({ ...base, openWorkers }), /wk29/);
+});
+
+test("B7 L1/M1: laneChipsContext reads records only and is capped", async () => {
+  const { laneChipsContext } = await import("../server/lead-handoff.mjs");
+  const openWorkers = Array.from({ length: 30 }, (_, i) => ({ id: `wk${i}`, title: "x".repeat(400), status: "running" }));
+  const out = laneChipsContext({ teamId: "t", laneId: "pilot", openWorkers, baseHome: "/nonexistent-b7" });
+  assert.ok((out.match(/^- worker /gm) ?? []).length <= 12);
+  assert.ok(out.length <= 6000);
+});
+
+function pilotEnv() {
+  const env = makeTempEnv();
+  const cfgPath = join(env.dir, "teams.json");
+  const cfg = JSON.parse(readFileSync(cfgPath, "utf8"));
+  cfg.teams[0].lanes = [{ id: "vibesquad", name: "VibeSquad", controller: "one-chat" }];
+  writeFileSync(cfgPath, JSON.stringify(cfg), "utf8");
+  return env;
+}
+
+test("B7 L1/Low: pilot 250k handoff with no packet file hands off from chips, no write-prompt", async () => {
+  const env = pilotEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  try {
+    const agents = new Map();
+    const messages = [];
+    const createdAgents = [];
+    const lead = { id: "lead-p", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
+    agents.set(lead.id, lead);
+    const coordinator = createLeadHandoffCoordinator({
+      rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
+      listAgents: async () => [...agents.values()], getAgent: async (id) => agents.get(id) ?? null,
+      setLabels: async (id, labels) => { const c = agents.get(id); if (c) c.labels = { ...c.labels, ...labels }; },
+      sendMessage: async (id, text) => { messages.push({ id, text }); },
+      createAgent: async (payload) => {
+        const created = { id: `spawned-${createdAgents.length + 1}`, title: payload.title, provider: payload.config.provider, model: payload.config.model, cwd: payload.cwd, status: "idle", labels: { ...payload.labels }, prompt: payload.prompt };
+        createdAgents.push(created); agents.set(created.id, created); return created;
+      },
+      deleteHeartbeat: async () => {}, appendLog: () => {},
+    });
+    const packetPath = getHandoffPacketPath("vibesquad", "vibesquad", env.vsHome);
+    assert.equal(existsSync(packetPath), false);
+    const r = await coordinator.evaluateLead(lead, { usedTokens: 255_000 });
+    assert.equal(r.stage, "auto-250");
+    assert.equal(r.triggered, true);
+    assert.equal(createdAgents.length, 1);
+    assert.match(createdAgents[0].prompt, /Context chips/);
+    assert.ok(!messages.some((m) => m.text === WRITE_HANDOFF_PROMPT), "no prose write prompt for a pilot lane");
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  }
+});
+
+async function acceptedChat(agent, workers, text, opts) {
+  const { isPilotLead, sendPilotChat } = await import("../server/lead-handoff.mjs");
+  if (!isPilotLead(agent, opts)) return text;
+  let sent;
+  await sendPilotChat(agent, () => [agent, ...workers], text, message => {
+    sent = message;
+    return { ok: true };
+  }, opts);
+  return sent;
+}
+
+test("B7 M1: pilot chat input gets chips once per change; classic lead and non-lead are untouched", async () => {
+  const env = pilotEnv();
+  try {
+    const opts = { rootDir: env.dir, baseHome: env.vsHome };
+    const pilot = { id: "lead-chat", createdAt: "2026-11-01T00:00:00.000Z", labels: { team: "vibesquad", lane: "vibesquad", role: "lead" } };
+    const first = await acceptedChat(pilot, [], "hello", opts);
+    assert.match(first, /^# Context chips/);
+    assert.match(first, /\n\nhello$/);
+    assert.equal(await acceptedChat(pilot, [], "again", opts), "again", "unchanged chips are not re-sent");
+    const worker = [{ id: "rn-w1", status: "running", title: "w", labels: { team: "vibesquad", lane: "vibesquad", role: "worker" } }];
+    assert.match(await acceptedChat(pilot, worker, "third", opts), /worker rn-w1/);
+    const classic = { id: "lead-cl", labels: { team: "site", lane: "site-polish", role: "lead" } };
+    assert.equal(await acceptedChat(classic, [], "hi", opts), "hi");
+    assert.equal(await acceptedChat({ ...pilot, id: "w", labels: { ...pilot.labels, role: "worker" } }, [], "hi", opts), "hi");
+  } finally { env.cleanup(); }
+});
+
+test("B7 r3: adopted pilot successor gets one plain send with zero inherited decisions", async () => {
+  const env = pilotEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  try {
+    const agents = new Map();
+    const messages = [];
+    const createdAgents = [];
+    const lead = { id: "lead-r3", title: "★ VIBESQUAD ord1", provider: "claude", model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" } };
+    agents.set(lead.id, lead);
+    const coordinator = createLeadHandoffCoordinator({
+      rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
+      listAgents: async () => [...agents.values()], getAgent: async (id) => agents.get(id) ?? null,
+      setLabels: async (id, labels) => { const c = agents.get(id); if (c) c.labels = { ...c.labels, ...labels }; },
+      sendMessage: async (...args) => { messages.push(args); return { ok: true }; },
+      createAgent: async (payload) => {
+        const created = { id: `spawned-${createdAgents.length + 1}`, title: payload.title, provider: payload.config.provider, model: payload.config.model, cwd: payload.cwd, status: "idle", labels: { ...payload.labels }, prompt: payload.prompt };
+        createdAgents.push(created); agents.set(created.id, created); return created;
+      },
+      deleteHeartbeat: async () => {}, appendLog: () => {},
+    });
+    await coordinator.evaluateLead(lead, { usedTokens: 255_000 });
+    assert.match(createdAgents[0].prompt, /Context chips/);
+    // 300k adopts the unconfirmed successor: no new prompt, no inherited cards, still gets the chips once.
+    const r = await coordinator.evaluateLead(lead, { usedTokens: 300_000 });
+    assert.equal(r.successorId, "spawned-1");
+    const rerun = await coordinator.triggerSelfHandoff(lead);
+    assert.equal(rerun.deduped, true);
+    assert.equal((await coordinator.evaluateLead(lead, { usedTokens: 300_000 })).stage, "retired");
+    const toSucc = messages.filter(([id]) => id === "spawned-1");
+    assert.equal(toSucc.length, 1);
+    assert.ok(toSucc[0][2].pilotDelivery.seq > 0);
+    assert.match(toSucc[0][1], /^# Context chips/);
+    assert.doesNotMatch(toSucc[0][1], /Inherited needs-you/);
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  }
+});
+
+
+test("B7 r6 M1: pilot chips exclude sibling-lane handoff and metric, keep shared decisions", async () => {
+  const env = pilotEnv();
+  try {
+    const { readLaneLogEntries } = await import("../server/lead-handoff.mjs");
+    const { mkdirSync, writeFileSync } = await import("node:fs");
+    const { join } = await import("node:path");
+    mkdirSync(join(env.vsHome, "teams", "vibesquad"), { recursive: true });
+    const row = (o) => JSON.stringify({ ts: "2026-11-02T00:00:00.000Z", ...o });
+    writeFileSync(join(env.vsHome, "teams", "vibesquad", "log.jsonl"), [
+      row({ lane: "other", type: "handoff", text: "SIB-HANDOFF" }),
+      row({ lane: "other", type: "metric", text: "SIB-METRIC" }),
+      row({ lane: "other", type: "decision", text: "SHARED-DECISION" }),
+      row({ lane: "vibesquad", type: "handoff", text: "OWN-HANDOFF" }),
+    ].join("\n"));
+    const args = { teamId: "vibesquad", laneId: "vibesquad", baseHome: env.vsHome };
+    const chips = readLaneLogEntries({ ...args, ownLaneHandoffOnly: true }).map((e) => e.text);
+    assert.deepEqual(chips.sort(), ["OWN-HANDOFF", "SHARED-DECISION"]);
+    assert.ok(readLaneLogEntries(args).some((e) => e.text === "SIB-HANDOFF"), "prose reader keeps the sibling handoff");
+  } finally { env.cleanup(); }
+});
+
+test("B7: a thrown adoption send waits for owner chat without replaying on handoff retry", async (t) => {
+  const env = pilotEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  try {
+    const warn = t.mock.method(console, "warn", () => {});
+    const lead = {
+      id: "lead-adoption-failure", title: "★ VIBESQUAD ord1", provider: "claude",
+      model: "claude-opus-5-5", cwd: env.dir, status: "running", createdAt: "2026-11-01T00:00:00.000Z",
+      labels: { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "1", profile: "Lead" },
+    };
+    const agents = new Map([[lead.id, lead]]);
+    const sends = [];
+    const logPath = join(env.vsHome, "teams", "vibesquad", "log.jsonl");
+    mkdirSync(dirname(logPath), { recursive: true });
+    writeFileSync(logPath, JSON.stringify({
+      ts: new Date().toISOString(), lane: "vibesquad", agent: lead.id,
+      type: "needs-you", text: "PREDECESSOR-DECISION",
+    }) + "\n");
+    const coordinator = createLeadHandoffCoordinator({
+      rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
+      listAgents: async () => [...agents.values()],
+      getAgent: async (id) => agents.get(id) ?? null,
+      setLabels: async (id, labels) => { agents.get(id).labels = labels; },
+      sendMessage: async (...args) => {
+        sends.push(args);
+        throw new Error("transport down");
+      },
+      createAgent: async (p) => {
+        const successor = { id: "adopted-after-throw", ...p, status: "idle" };
+        agents.set(successor.id, successor);
+        return successor;
+      },
+      deleteHeartbeat: async () => {},
+      appendLog: () => {},
+    });
+
+    await coordinator.evaluateLead(lead, { usedTokens: 255_000 });
+    const handoff = await coordinator.evaluateLead(lead, { usedTokens: 300_000 });
+    const successor = agents.get(handoff.successorId);
+    assert.equal(successor?.id, "adopted-after-throw");
+    assert.equal(sends.length, 1);
+    assert.equal(sends[0][0], successor.id);
+    assert.match(sends[0][1], /PREDECESSOR-DECISION/);
+    assert.ok(warn.mock.calls.some(({ arguments: [message] }) =>
+      message.includes(`checklist notification failed for ${successor.id}: transport down`)));
+
+    assert.equal((await coordinator.triggerSelfHandoff(lead)).deduped, true);
+    assert.equal((await coordinator.evaluateLead(lead, { usedTokens: 300_000 })).stage, "retired");
+    assert.equal(sends.length, 1);
+
+    writeFileSync(logPath, "");
+    const opts = { rootDir: env.dir, baseHome: env.vsHome };
+    const chat = await acceptedChat(successor, [], "hi", opts);
+    assert.match(chat, /^# Context chips/);
+    assert.match(chat, /PREDECESSOR-DECISION/);
+    assert.doesNotMatch(await acceptedChat(successor, [], "next", opts), /PREDECESSOR-DECISION/);
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  }
 });

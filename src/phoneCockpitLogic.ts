@@ -10,7 +10,7 @@ export function isPhoneShell(isAndroidUa: boolean, viewportWidth: number): boole
   return isAndroidUa || (viewportWidth > 0 && viewportWidth <= PHONE_MAX_WIDTH);
 }
 
-export type PhoneSurface = "overlord" | "riffbot" | "bugs" | "buddy";
+export type PhoneSurface = "overlord" | "riffbot" | "bugs" | "buddy" | "decide";
 
 /** Overlord is the landing tab only while something needs the owner; otherwise RiffBot (pitch ideas, spin up lanes). */
 export function defaultSurface(needsYou: number): PhoneSurface {

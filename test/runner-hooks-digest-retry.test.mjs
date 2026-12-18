@@ -273,6 +273,53 @@ test('(b) reviewer with PASS 0/0/1 abc1234 -> exact verdict line + R2 reviewer= 
   }
 });
 
+test('idea-2804: a long review ending with both verdict formats logs one attested done entry', async () => {
+  const workerId = 'rn-w-rev-tail';
+  const line = 'PASS 0/2/2 cb9332d4';
+  const f = fakeRunner([], workerId, {
+    workerTitle: 'Review',
+    workerModel: 'claude-opus-5-5',
+    workerLabels: { profile: 'Review' },
+    workerFinal: `Two follow-ups.\n\n${'Details. '.repeat(500)}\n\nVERDICT: PASS 0/0/2/2 cb9332d4\n${line}`,
+  });
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host);
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && (e.refs ?? []).includes(workerId));
+    assert.equal(entries.length, 1);
+    assert.equal(entries[0].text, `${line} reviewer=Review · claude-opus-5-5 — Two follow-ups.`);
+    assert.deepEqual(entries[0].verdict, { reviewer: workerId, profile: 'Review', line });
+  } finally {
+    host.dispose();
+  }
+});
+
+test('idea-2804: inline attestation does not lose an earlier FAIL across a long tool tail and a later PASS', async () => {
+  const workerId = 'rn-w-rev-split';
+  const line = 'FAIL 1/0/0 e5548595';
+  const f = fakeRunner([], workerId, { workerLabels: { profile: 'Review' }, workerFinal: line });
+  const fetch = f.backend.fetchAgentTimeline;
+  f.backend.fetchAgentTimeline = async (id, opts) => {
+    if (id !== workerId) return fetch(id, opts);
+    const { entries } = await fetch(id);
+    entries.push(...Array(400).fill({ item: { type: 'tool_call' } }),
+      { item: { type: 'assistant_message', text: 'PASS 0/0/0 e5548595' } });
+    return { entries: opts?.limit ? entries.slice(-opts.limit) : entries };
+  };
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host);
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && e.agent === workerId);
+    assert.equal(entries.length, 1);
+    assert.ok(entries[0].text.startsWith(line));
+    assert.equal(entries[0].verdict.line, line);
+  } finally {
+    host.dispose();
+  }
+});
+
 test('(b2) L1: formatInlineDigest and attestedVerdict share the full worker descriptor (top-level profile/role never disagree)', async () => {
   // Top-level profile='Implement' overrides reviewer-shaped title for BOTH formatInlineDigest and attestedVerdict
   const implId = 'rn-w-l1-impl';

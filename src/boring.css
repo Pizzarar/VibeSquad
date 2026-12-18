@@ -433,6 +433,10 @@ html[data-vibe="boring"] .brainstorm-ctx-track { border: 0; background: var(--pa
 html[data-vibe="boring"] .brainstorm-ctx-fill { background: var(--cyan); }
 /* :disabled repeats the fill on purpose: styles.css ":root:root :is(.btn):disabled" (0,4,0) would otherwise turn modal submits into the Psycho dashed ghost (master kept the solid fill with an important flag). */
 html[data-vibe="boring"] .btn.ok, html[data-vibe="boring"] .btn.ok:disabled { background: var(--cyan); border: 0; border-radius: 10px; color: var(--on-accent); }
+/* Fill and text stay paired in every state: the shared .btn:hover neutral fill must not pair with the accent-on text (was 1.28:1). */
+html[data-vibe="boring"]:root:root .btn.ok:not(:disabled):hover,
+html[data-vibe="boring"]:root:root .btn.ok:not(:disabled):active,
+html[data-vibe="boring"]:root:root .btn.ok:not(:disabled):focus-visible { background: var(--cyan); color: var(--on-accent); }
 html[data-vibe="boring"] .usage-crt,
 html[data-vibe="boring"] .inbox-card,
 html[data-vibe="boring"] .feed-entry,
@@ -856,7 +860,7 @@ html[data-vibe="boring"] .boring-needs-head { display: flex; align-items: center
 html[data-vibe="boring"] .boring-needs-head .boring-kbd { margin-left: auto; }
 html[data-vibe="boring"] .boring-needs-rows,
 html[data-vibe="boring"] .boring-done-rows { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
-html[data-vibe="boring"] .boring-needs-item { display: grid; gap: 1px; padding: 4px 8px; background: var(--st-attn-bg); border-left: 2px solid var(--st-attn); }
+html[data-vibe="boring"] .boring-needs-item { display: grid; align-content: start; gap: 1px; padding: 4px 8px; background: var(--st-attn-bg); border-left: 2px solid var(--st-attn); }
 html[data-vibe="boring"] .boring-needs-item.attn-error { background: var(--st-err-bg); border-left-color: var(--st-err); }
 html[data-vibe="boring"] .boring-needs-item.attn-finished { background: var(--st-done-bg); border-left-color: var(--st-done); }
 html[data-vibe="boring"] .boring-needs-open { display: flex; align-items: center; gap: 6px; min-height: 24px; padding: 0; border: 0; background: transparent; color: var(--text-1); font: inherit; font-weight: 600; text-align: left; cursor: pointer; }
@@ -1089,6 +1093,9 @@ html[data-vibe="boring"] .boring-needs-item.attn-stalled { background: var(--st-
 html[data-vibe="boring"] .boring-needs-line { display: flex; align-items: center; gap: 6px; min-width: 0; }
 html[data-vibe="boring"] .boring-needs-line .boring-needs-open { flex: 1; min-width: 0; }
 html[data-vibe="boring"] .boring-needs-actions { flex: none; }
+/* idea-2777: DOM order is line, reason(+toggle), actions (keyboard reads the reason first); Normal shows the actions right under the line so they stay put while the reason grows. Psycho never matches data-vibe="boring" and keeps the DOM order. */
+html[data-vibe="boring"] .boring-needs-item > .boring-needs-actions { order: -1; }
+html[data-vibe="boring"] .boring-needs-item > .boring-needs-line { order: -2; }
 html[data-vibe="boring"] .boring-needs-why { display: flex; align-items: baseline; gap: 8px; min-width: 0; padding-left: 14px; }
 html[data-vibe="boring"] .boring-needs-reason { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 html[data-vibe="boring"] .boring-needs-why .boring-needs-where { flex: 0 1 45%; min-width: 0; text-align: right; }
@@ -1143,6 +1150,11 @@ html[data-vibe="boring"] .boring-needs-open .boring-needs-proj { display: inline
 html[data-vibe="boring"] .boring-needs-open .boring-needs-who { max-width: clamp(45cqw, calc(65cqw - (100cqw - 300px) * 1000), 65cqw); }
 /* R6-3: the Needs-you reason wraps to 2 lines (full text stays in the tooltip). */
 html[data-vibe="boring"] .boring-needs-reason { white-space: normal; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+/* idea-2777: expand a clipped reason in place; toggle sits under it (only rendered when clipped), dimmed by colour. */
+html[data-vibe="boring"] .boring-needs-why { flex-wrap: wrap; }
+html[data-vibe="boring"] .boring-needs-reason.expanded { display: block; -webkit-line-clamp: unset; line-clamp: unset; overflow: visible; }
+html[data-vibe="boring"] .boring-needs-reason-toggle { flex: none; margin: 0; padding: 0; border: 0; background: transparent; color: var(--muted); opacity: 1; font: inherit; font-size: var(--t-small); line-height: 1.3; cursor: pointer; }
+html[data-vibe="boring"] .boring-needs-reason-toggle:hover, html[data-vibe="boring"] .boring-needs-reason-toggle:focus-visible { color: var(--text); text-decoration: underline; }
 /* R7-1: neutral placeholder while a deep link waits for the roster. */
 html[data-vibe="boring"] .boring-opening { margin: auto; color: var(--muted, #888); font-size: 14px; }
 
@@ -2114,6 +2126,8 @@ html[data-vibe="boring"] .boring-decision-nav-count {
 
 html[data-vibe="boring"] .boring-decision-wrap {
   padding-bottom: 0;
+  /* This element is the scroller; the sticky Send bar (up to ~2 wrapped rows) must never cover a focused control. */
+  scroll-padding-bottom: 140px;
 }
 html[data-vibe="boring"] .boring-decision-desk {
   width: 100%;
@@ -2123,6 +2137,7 @@ html[data-vibe="boring"] .boring-decision-desk {
   flex-direction: column;
   gap: 14px;
   padding-bottom: 16px;
+  scroll-padding-bottom: 96px;
 }
 html[data-vibe="boring"] .boring-decision-head {
   display: flex;
@@ -2754,6 +2769,7 @@ html[data-vibe="boring"] .boring-decision-desk.is-wide {
     "attention attention"
     "head head"
     "alert alert"
+    "props props"
     "feed strip"
     "off strip"
     "bar bar";
@@ -2765,6 +2781,7 @@ html[data-vibe="boring"] .is-wide > .boring-needs-you { grid-area: attention; }
 html[data-vibe="boring"] .is-wide .boring-decision-head { grid-area: head; }
 html[data-vibe="boring"] .is-wide .boring-decision-alert { grid-area: alert; }
 html[data-vibe="boring"] .is-wide .boring-decision-feed { grid-area: feed; }
+html[data-vibe="boring"] .is-wide .boring-proposals-waiting { grid-area: props; }
 html[data-vibe="boring"] .is-wide .boring-decision-offscreen { grid-area: off; }
 html[data-vibe="boring"] .is-wide .boring-decision-bar { grid-area: bar; }
 html[data-vibe="boring"] .is-wide .boring-decision-strip {
@@ -3001,3 +3018,164 @@ html[data-vibe="boring"] .boring-decision-payload { font-size: 13px; line-height
 
 html[data-vibe="boring"] .boring-decision-payload:not(.card-payload-more) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 html[data-vibe="boring"] .boring-decision-payload.card-payload-more > summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* ProposalApplyCard (@desk A2 idea-2694) */
+html[data-vibe="boring"] .proposal-apply-card { display: grid; gap: 6px; min-width: 0; padding: 10px 12px; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .proposal-apply-head { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 12px; min-width: 0; }
+html[data-vibe="boring"] .proposal-apply-title { margin: 0; font-size: 14px; min-width: 0; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .proposal-apply-summary { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .proposal-apply-id { font-size: 12px; white-space: nowrap; }
+html[data-vibe="boring"] .proposal-apply-card p { margin: 0; }
+html[data-vibe="boring"] .proposal-apply-diff { border-left: 3px solid var(--st-attn, #ffc15e); background: var(--st-attn-bg, #ffc46c1a); padding: 6px 8px; border-radius: 4px; }
+html[data-vibe="boring"] .proposal-apply-diff ul { margin: 4px 0 0; padding-left: 18px; }
+html[data-vibe="boring"] .proposal-apply-diff del { color: var(--st-err); text-decoration: line-through; }
+html[data-vibe="boring"] .proposal-apply-diff ins { color: var(--text-1); text-decoration: underline; font-weight: 600; }
+html[data-vibe="boring"] .proposal-apply-hunk { margin: 2px 0; white-space: pre-wrap; }
+html[data-vibe="boring"] .proposal-apply-ws { font-size: 12px; color: var(--text-2); }
+html[data-vibe="boring"] .proposal-apply-terms { display: grid; gap: 2px; margin: 0; font-size: 12px; }
+html[data-vibe="boring"] .proposal-apply-terms dt { color: var(--text-2); }
+html[data-vibe="boring"] .proposal-apply-terms dd { margin: 0 0 2px; white-space: pre-wrap; }
+html[data-vibe="boring"] .proposal-apply-full, html[data-vibe="boring"] .proposal-apply-full summary { scroll-margin-bottom: 140px; }
+html[data-vibe="boring"] .proposal-apply-full summary { cursor: pointer; font-size: 12px; }
+html[data-vibe="boring"] .proposal-apply-full p { margin: 2px 0; white-space: pre-wrap; }
+html[data-vibe="boring"] .proposal-apply-full-old, html[data-vibe="boring"] .proposal-apply-full-new { display: block; margin-top: 2px; padding: 4px 6px; border-left: 3px solid var(--border); border-radius: 4px; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+html[data-vibe="boring"] .proposal-apply-full-old { color: var(--text-2); border-left-color: var(--st-err); }
+html[data-vibe="boring"] .proposal-apply-full-new { color: var(--text-1); border-left-color: var(--st-ok, #79dfa8); }
+html[data-vibe="boring"] .proposal-apply-hunk-label { font-size: 12px; font-weight: 600; color: var(--text-2); }
+html[data-vibe="boring"] .proposal-apply-error { color: var(--st-err, #ff7f93); }
+html[data-vibe="boring"] .proposal-apply-ok { color: var(--st-ok, #79dfa8); }
+html[data-vibe="boring"] .proposal-apply-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+html[data-vibe="boring"] .proposal-apply-actions .btn { flex: 1 1 auto; min-height: 44px; }
+html[data-vibe="boring"] .proposal-apply-meta, html[data-vibe="boring"] .proposal-apply-lane-note, html[data-vibe="boring"] .proposal-apply-reason { font-size: 12px; }
+html[data-vibe="boring"] .proposal-apply-direction, html[data-vibe="boring"] .proposal-apply-caps { font-size: 13px; }
+/* Outranks the generic :root:root .btn.warn:not()... amber rule in styles.css (rest, hover, focus-visible). */
+html[data-vibe="boring"]:root:root .proposal-apply-actions .btn.warn.proposal-apply-undo:not(.confirm):not(.armed):not(:disabled),
+html[data-vibe="boring"]:root:root .proposal-apply-actions .btn.warn.proposal-apply-undo:not(.confirm):not(.armed):not(:disabled):hover,
+html[data-vibe="boring"]:root:root .proposal-apply-actions .btn.warn.proposal-apply-undo:not(.confirm):not(.armed):not(:disabled):focus-visible { background: var(--st-attn); color: var(--on-accent); border: 0; text-shadow: none; }
+html[data-vibe="boring"] .proposal-apply-ctx { color: var(--text-2); }
+html[data-vibe="boring"] .proposal-apply-card { scroll-margin-bottom: 96px; }
+html[data-vibe="boring"] .proposal-apply-actions .btn { scroll-margin-bottom: 96px; }
+html[data-vibe="boring"] .proposal-apply-wait { color: var(--st-attn, #ffc15e); }
+html[data-vibe="boring"] .proposal-apply-card.state-authorized { border-color: var(--st-ok, #79dfa8); }
+html[data-vibe="boring"] .proposal-apply-card.state-stale { border-color: var(--st-attn, #ffc15e); }
+html[data-vibe="boring"] .proposal-apply-card.state-revoked { border-color: var(--st-err, #ff7f93); }
+
+/* Decide: Proposals waiting for you (@desk A4 idea-2694) */
+html[data-vibe="boring"] .boring-proposals-waiting { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+html[data-vibe="boring"] .boring-proposals-waiting-group { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+html[data-vibe="boring"] .boring-proposals-waiting-squad { margin: 0; font-size: 13px; color: var(--text-2); }
+html[data-vibe="boring"] .boring-proposals-waiting-row { min-width: 0; }
+
+html[data-vibe="boring"] .boring-owner-action {
+  display: grid;
+  min-width: 0;
+  gap: 8px;
+  overflow-wrap: anywhere;
+}
+
+html[data-vibe="boring"] .boring-owner-action summary {
+  cursor: pointer;
+  padding-block: 8px;
+}
+
+html[data-vibe="boring"] .boring-owner-action button {
+  min-height: 44px;
+}
+
+html[data-vibe="boring"] .boring-owner-confirm {
+  display: grid;
+  gap: 8px;
+}
+
+html[data-vibe="boring"] .boring-owner-action .boring-owner-delete,
+html[data-vibe="boring"] .boring-owner-action .boring-owner-delete:hover:not(:disabled) {
+  background: var(--st-err);
+  border-color: var(--st-err);
+  color: var(--on-accent);
+  font-weight: 700;
+}
+
+html[data-vibe="boring"] .boring-owner-alert {
+  padding: 8px 10px;
+  border-inline-start: 3px solid var(--st-err);
+  background: var(--st-err-bg);
+}
+
+html[data-vibe="boring"] .boring-owner-result-title {
+  margin: 0;
+  font-size: 15px;
+}
+
+html[data-vibe="boring"] .boring-owner-targets {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding-inline-start: 20px;
+  overflow-wrap: anywhere;
+  max-height: 40vh;
+  overflow: auto;
+}
+
+html[data-vibe="boring"] .boring-owner-targets small {
+  display: block;
+  color: var(--text-2);
+}
+
+html[data-vibe="boring"] .boring-waiver-facts {
+  display: grid;
+  grid-template-columns: fit-content(40%) minmax(0, 1fr);
+  gap: 6px 12px;
+  margin: 0;
+  padding: 10px;
+  border-inline-start: 3px solid var(--st-attn);
+  background: var(--st-attn-bg);
+}
+
+html[data-vibe="boring"] .boring-waiver-facts dt,
+html[data-vibe="boring"] .boring-waiver-grants small { color: var(--text-2); }
+html[data-vibe="boring"] .boring-waiver-facts dd { margin: 0; }
+
+html[data-vibe="boring"] .boring-owner-action .boring-waiver-approve,
+html[data-vibe="boring"] .boring-owner-action .boring-waiver-approve:hover:not(:disabled) {
+  background: var(--st-attn);
+  border-color: var(--st-attn);
+  color: var(--on-accent);
+  font-weight: 700;
+}
+
+html[data-vibe="boring"] .boring-waiver-panel summary { font-weight: 650; }
+
+html[data-vibe="boring"] .boring-waiver-grants {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+html[data-vibe="boring"] .boring-waiver-grants li {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  padding: 8px 0;
+  border-block-start: 1px solid var(--border);
+}
+
+html[data-vibe="boring"] .boring-owner-git-refs {
+  display: grid;
+  grid-template-columns: minmax(0, auto) minmax(0, 1fr);
+  gap: 4px 12px;
+  margin: 0;
+}
+
+html[data-vibe="boring"] .boring-owner-git-refs dt {
+  color: var(--text-2);
+}
+
+html[data-vibe="boring"] .boring-owner-git-refs dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}

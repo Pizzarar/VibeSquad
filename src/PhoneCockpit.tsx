@@ -1,6 +1,9 @@
+import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
-import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh } from "./BoringDecisionDesk";
+import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
 import { normalizeProviderId, providerSwitchOptions, resolveProviderSwitchTarget } from "./DrawerHeader";
@@ -53,7 +56,7 @@ type Props = {
   onConference?: () => void;
   /** `⋯` drawer slot for "Pair Another Device / Paired Devices". E4b fills it. */
   pairSlot?: ReactNode;
-  onSuccessor: (id: string, profileName?: string) => void;
+  onSuccessor: OpenSuccessor;
   onHandoffCreated: (id: string) => void;
   onSpinUp: (pin: Pin, profile?: string) => void;
   onSpinUpOverlord: (view: TeamView, profileName?: string) => void;
@@ -61,7 +64,7 @@ type Props = {
   onSettings?: () => void;
 };
 
-const SURFACE_LABEL: Record<PhoneSurface, string> = { overlord: "Overlord", riffbot: "RiffBot", bugs: "Bugs", buddy: "Buddy" };
+const SURFACE_LABEL: Record<PhoneSurface, string> = { overlord: "Overlord", riffbot: "RiffBot", bugs: "Bugs", buddy: "Buddy", decide: "Decide" };
 
 const buddyOf = (view: TeamView | undefined, laneId: string | null): Member | null => {
   if (!view || !laneId) return null;
@@ -203,10 +206,31 @@ function useHostStatus(open: boolean): HostStatus | null {
 
 export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConference, pairSlot, onSuccessor, onHandoffCreated, onSpinUp, onSpinUpOverlord, overlordBusy = false, onSettings }: Props) {
   const needsYou = view?.needsYou ?? 0;
+  useDecisionRefresh();
+  const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
+  const ownerActions = useOwnerActionItems().length + proposalCount;
+  // A failed proposal feed keeps Decide reachable so its error and Retry are never hidden (R3 M).
+  const feedError = useProposalStatus() === "error";
+  const teamIds = useMemo(() => views.map((v) => v.team.id), [views]);
+  const teamName = (id: string) => views.find((v) => v.team.id === id)?.team.name ?? id;
   const [vibe] = usePref("app.vibe");
   const [surface, setSurface] = useState<PhoneSurface>(() => defaultSurface(needsYou));
   const [buddyLane, setBuddyLane] = useState<string | null>(null);
   const [menu, setMenu] = useState(false);
+  const cockpitRef = useRef<HTMLDivElement>(null);
+  const barRef = useRef<HTMLElement>(null);
+  // idea-2801: the squad menu and ⋯ drawer anchor to the real bottom edge of the bar, whatever its height (safe-area, wrapped bug pill).
+  useLayoutEffect(() => {
+    const bar = barRef.current;
+    const root = cockpitRef.current;
+    if (!bar || !root) return;
+    const sync = () => root.style.setProperty("--phone-bar-bottom", `${bar.offsetTop + bar.offsetHeight}px`);
+    sync();
+    if (typeof ResizeObserver !== "function") return;
+    const ro = new ResizeObserver(sync);
+    ro.observe(bar, { box: "border-box" }); // sync() reads offsetHeight (border box)
+    return () => ro.disconnect();
+  }, []);
   const [squadMenu, setSquadMenu] = useState(false);
   const profilesState = useProfiles();
   const [preferredProfile, setPreferredProfile] = useState(() => getLastBrainstormProfile(""));
@@ -256,7 +280,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   const laneRows = phoneLaneRows(view);
   const sbMissing = useStorybookMissing(view?.team.id ?? null);
   const activeMember =
-    shown === "overlord" ? zones.overlord.member : shown === "riffbot" ? zones.riffbot.member : shown === "bugs" ? bugs.member : buddy;
+    shown === "overlord" ? zones.overlord.member : shown === "riffbot" ? zones.riffbot.member : shown === "bugs" ? bugs.member : shown === "buddy" ? buddy : undefined;
   const activeProv = activeMember ? providerSpec(activeMember.agent.provider) : null;
   const phoneWhy = activeMember ? drawerSpawnWhy((activeMember.agent.labels ?? {}) as Record<string, string>, activeMember.agent.model, false) : "";
   const activeRole = activeMember?.kind;
@@ -309,29 +333,31 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   if (shown === "overlord") {
     const m = zones.overlord.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly pinDecisions onClose={() => {}} onSuccessor={(profile) => onSuccessor(m.agent.id, profile)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly pinDecisions onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
       <Empty what="No Overlord is on duty for this Squad." action="Start Overlord" busy={overlordBusy} onAction={view && overlordProfile ? () => onSpinUpOverlord(view, overlordProfile) : undefined} />
     );
   } else if (shown === "riffbot") {
     const m = zones.riffbot.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={(profile) => onSuccessor(m.agent.id, profile)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : (
       <Empty what="RiffBot isn't running yet." action="Start RiffBot" onAction={zones.hub && defaultProv ? () => onSpinUp(zones.hub!, brainstormProfile(zones.hub!.lane.id)) : undefined} />
     );
   } else if (shown === "bugs") {
     const m = bugs.member;
     body = m ? (
-      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={(profile) => onSuccessor(m.agent.id, profile)} />
+      <AgentDrawer key={m.agent.id} agent={m.agent} chatOnly onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(m.agent.id, profile, draft)} />
     ) : bugs.pin ? (
       <Empty what="Bugs isn't running yet." action="Start Bugs" onAction={defaultProv ? () => onSpinUp(bugs.pin!, brainstormProfile(bugs.pin!.lane.id)) : undefined} />
     ) : (
       <Empty what="No Bugs lane in this Squad yet." action="" />
     );
+  } else if (shown === "decide") {
+    body = null;  // mounted below in a stable host so the proposal feed and badge survive tab switches
   } else {
     body = buddy ? (
-      <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly onClose={() => {}} onSuccessor={(profile) => onSuccessor(buddy.agent.id, profile)} />
+      <AgentDrawer key={buddy.agent.id} agent={buddy.agent} chatOnly onClose={() => {}} onSuccessor={(profile, draft) => onSuccessor(buddy.agent.id, profile, draft)} />
     ) : (
       <Empty what={`@${buddyLane} Buddy isn't running.`} action="" />
     );
@@ -353,9 +379,9 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   );
 
   return (
-    <div className="phone-cockpit" data-testid="phone-cockpit" data-surface={shown} data-vibe={vibe} data-android={isAndroidUserAgent() ? "true" : undefined}>
+    <div className="phone-cockpit" ref={cockpitRef} data-testid="phone-cockpit" data-surface={shown} data-vibe={vibe} data-android={isAndroidUserAgent() ? "true" : undefined}>
       <PhoneUsageView />
-      <header className="phone-bar">
+      <header className="phone-bar" ref={barRef}>
         <button
           type="button"
           className="phone-squad-pill"
@@ -561,12 +587,18 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
             {switchError && <p role="alert" className="stat-alert small">{switchError}</p>}
           </Modal>
         )}
-        <div className="phone-chat">{body}</div>
+        <div className="phone-chat">
+          <div key="decide" style={{ display: shown === "decide" ? "flex" : "none", flexDirection: "column" }}>
+            <PhoneOwnerActions teamIds={teamIds} nameOf={teamName} />
+          </div>
+          {shown !== "decide" && body}
+        </div>
       </div>
       <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}
         {tab("bugs", SURFACE_LABEL.bugs, bugs.needsYou)}
+        {(ownerActions > 0 || feedError || shown === "decide") && tab("decide", SURFACE_LABEL.decide, ownerActions || (feedError ? 1 : 0))}
         {buddyLane && tab("buddy", `@${buddyLane}`)}
       </nav>
     </div>

@@ -7,6 +7,8 @@ import { pickBugIntakeAgent, readInboxCards } from "./inbox.mjs";
 import { appendTesterThreadLine, onTesterThreadLine, testerThreadLines } from "./tester-thread.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
+import { hasPilotLanes, isPilotLead, sendPilotChat } from "./lead-handoff.mjs";
+import { ownerReviewWaiver } from "./review-waiver.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
@@ -79,6 +81,11 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
       const agents = await backend.listAgents().catch(() => []); // runner not started yet = no agents
       return sendJson(res, 200, { enabled: true, agents });
     }
+    if (parts[0] === "review-waiver" && parts.length === 1 && ["GET", "POST", "DELETE"].includes(req.method)) {
+      const result = await ownerReviewWaiver(req.method, { caller, backend, readInput: () => readBody(req) });
+      if (req.method === "GET") res.setHeader?.("Cache-Control", "no-store");
+      return sendJson(res, req.method === "POST" ? 201 : 200, result);
+    }
     if (parts[0] === "sweep" && parts.length === 1 && req.method === "POST") {
       // B3: the 5-min long-done worker sweep, run once over every Squad. Dry run unless the body says apply:true.
       const body = await readBody(req);
@@ -113,7 +120,18 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           // steerOnly (idea-169/214): join the agent's open turn or drop; never starts, resumes or revives a turn. The runner's
           // answer ({ delivered, reason? }) goes back to the caller so it learns whether the steer was dropped.
           const steerOnly = body?.steerOnly === true;
-          const r = await backend.sendAgentPrompt(id, String(body?.text ?? ""), {
+          const inputText = String(body?.text ?? "");
+          // Only owner text directed to a pilot lead participates in reply delivery.
+          let pilot = null;
+          if (!agent && !steerOnly && inputText && hasPilotLanes()) {
+            // Local registry check first: with no one-chat lane configured a Classic send makes no runner read at all (pre-B7
+            // baseline). Pilot-ness needs the agent's lane labels, so with pilot lanes present use the backend's known-agent
+            // snapshot and fetch only on a miss; only a pilot lead pays for the roster read.
+            const target = backend.live?.known?.get?.(id) ?? (await backend.fetchAgent(id))?.agent;
+            if (isPilotLead(target)) pilot = target;
+          }
+          const send = (text, opts) => backend.sendAgentPrompt(id, text, {
+            ...opts,
             images: Array.isArray(body?.images) ? body.images : undefined,
             activeTurnBehavior: !steerOnly && body?.activeTurnBehavior === "interrupt" ? "interrupt" : undefined,
             // Only the owner's composer is a human send; an agent's send is forwarded as that agent (the runner sets
@@ -122,6 +140,8 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             ...(steerOnly ? { steerOnly: true } : {}),
             ...as,
           });
+          const r = pilot ? await sendPilotChat(pilot, () => backend.listAgents(), inputText, send) : await send(inputText);
+          if (pilot && !r.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
           if (steerOnly) return sendJson(res, 200, { ok: true, delivered: r?.delivered === true, ...(r?.reason ? { reason: r.reason } : {}) });
         }
         else if (action === "cancel") await backend.cancelAgent(id, as);

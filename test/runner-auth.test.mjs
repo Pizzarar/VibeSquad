@@ -1,15 +1,16 @@
 // PLAN_X1_IDENTITY X1a guard tests ("403 on spoof"): the per-agent token the runner mints, the admin/agent split on the
 // runner API, the scope rules for agent callers, and "the token never lands on disk or in a log".
 // Fake adapters, in-process runner + HTTP server on an ephemeral port, temp dirs only: nothing touches ~/.vibesquad.
-import "./helpers/clean-env.mjs";
+import "./setup/hermetic.mjs";
 import test, { after } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { Runner, agentEnv, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from "../runner/runner.mjs";
+import { SOURCE_SHIM_DIR } from "../runner/git-guard.mjs";
+import { HOOK_ONLY_SPAWN_LABELS, Runner, agentEnv, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from "../runner/runner.mjs";
 import { createServer as createRunnerServer, hubLaneReader, teamLogWriter, writeDiscovery } from "../runner/server.mjs";
 import { createClaudeAdapter } from "../runner/adapters/claude.mjs";
 import { createAcpAdapter } from "../runner/adapters/acp.mjs";
@@ -18,6 +19,7 @@ import { RunnerClient, RunnerHttpError, agentCallerFromEnv, authHeadersFor } fro
 import * as runnerClientModule from "../server/backend/runner-client.mjs";
 import { RunnerBackend, VS_SERVER_SPAWN_TIMEOUT_MS, spawnViaVsServer } from "../server/backend/runner-backend.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
+import { checkPoolBudget } from "../server/provider-budget.mjs";
 import http from "node:http";
 
 const dirs = [];
@@ -101,6 +103,17 @@ test("runner HTTP refuses metered model changes for a lane lead and admin before
   const unknown = await s.call("admin", "POST", "/agents", { provider: "opencode", model: "xai/grok-4.30", cwd: process.cwd() });
   assert.equal(unknown.status, 403);
   assert.match(unknown.body.error, /xai-model-unpriced/);
+});
+
+test("the metered budget guard refuses when profiles are missing or unreadable", async () => {
+  const home = tmp("vs-auth-budget-");
+  const refusal = { status: 403, reason: "xai-no-budget" };
+
+  await assert.rejects(checkPoolBudget("opencode-xai", home, "xai/grok-4.7"), refusal, "missing profiles");
+
+  // A directory at the file path forces a read failure even under elevated permissions.
+  mkdirSync(path.join(home, "profiles.json"));
+  await assert.rejects(checkPoolBudget("opencode-xai", home, "xai/grok-4.7"), refusal, "unreadable profiles");
 });
 
 test("X1a: every route refuses x-vs-agent-id with a wrong or missing token (403), whatever else the request carries", async () => {
@@ -868,7 +881,7 @@ test("X1d R1 H1 guard: a leftover VS_AGENT_TOKEN with the id cleared, or an id w
 test("plugin-log-leak: agentEnv drops an inherited VS_PLUGIN_LOG so an agent's plugin logs to stdout like its own process", () => {
   const env = agentEnv("rn-child", { team: "sq" }, { PATH: "x", VS_PLUGIN_LOG: "stderr" }, {});
   assert.equal(env.VS_PLUGIN_LOG, undefined);
-  assert.equal(env.PATH, "x");
+  assert.equal(env.PATH, process.platform === "win32" ? "x" : `${SOURCE_SHIM_DIR}:x`);
 });
 
 // ---- idea-1214 (DESIGN_1214_ROUTE_BOUNDARY.md option b): agents spawn only via the VS server ----
@@ -1177,7 +1190,7 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
     const fw = await mk(false).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "fw" }, labels: { job: "k", "vs.spawn-configured": "1" }, caller: worker });
     assert.equal(s.runner.status(fw.id).meta.labels["vs.spawn-configured"], undefined);
     assert.equal(s.runner.status(fw.id).meta.labels["vs.parent"], s.ids.worker);
-    const riskKeys = ["vs.review-base", "vs.review-tip", "vs.review-branch", "vs.review-writers", "vs.risk"];
+    const riskKeys = ["vs.review-base", "vs.review-tip", "vs.review-branch", "vs.review-writers", "vs.risk", "vs.review-evidence"];
     const riskLabels = Object.fromEntries(riskKeys.map(k => [k, "forged"]));
     const bogus = await mk(passThrough).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "bad-risk" }, labels: { ...forged, ...riskLabels } });
     for (const key of riskKeys) {
@@ -1186,6 +1199,15 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
     }
     for (const key of [...riskKeys, "stakes", "vs.min-stakes"]) {
       assert.deepEqual(protectedMetaIn({ labels: { [key]: "normal" } }), ["labels." + key]);
+    }
+    const evidence = { "vs.review-base": "a".repeat(40), "vs.review-tip": "b".repeat(40),
+      "vs.review-branch": "unit-1", "vs.review-writers": "codex", "vs.risk": "[]", "vs.review-evidence": "usage" };
+    const normalHook = { before: async (_n, { request }) => ({ ...request,
+      labels: { ...request.labels, stakes: "normal", ...evidence } }) };
+    const normal = await mk(normalHook).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "Review" } });
+    for (const key of riskKeys) {
+      assert.equal(s.runner.status(normal.id).meta.labels[key], evidence[key], "runner retains " + key);
+      assert.equal(normal.labels[key], undefined, "verdict callers do not receive " + key);
     }
     // idea-1798: vs.claude-cross (the hook's claude-cross grant) is hook-only too: a caller's copy never reaches the hook or
     // the agent; the hook's own stamp is kept.
@@ -1199,6 +1221,43 @@ test("idea-1214 #9: vs.spawn-configured from a non-hook caller is dropped in cre
     const granted = await mk(stamping).createAgent({ config: { provider: "claude", cwd: process.cwd(), title: "gx" }, labels: { job: "g" } });
     assert.equal(s.runner.status(granted.id).meta.labels["vs.claude-cross"], cross, "the hook's own stamp is kept");
   } finally { delete process.env.VIBESQUAD_HOME; await s.stop(); }
+});
+
+test("idea-2746: only the spawn hook can mark a Review as a shadow, including through config.labels", async () => {
+  const s = await squad();
+  try {
+    const home = tmp();
+    writeDiscovery(home, { port: s.port, token: ADMIN });
+    const client = new RunnerClient({ home, env: {} });
+    const caller = { id: s.ids.lead, token: s.runner.tokensById.get(s.ids.lead) };
+    const keys = ["vs.shadow-trial", "vs.shadow", "shadow"];
+    const forged = Object.fromEntries(HOOK_ONLY_SPAWN_LABELS.map(key => [key, "forged"]));
+    const config = { provider: "claude", cwd: process.cwd(), title: "Review", labels: { profile: "Review", ...forged } };
+    const spawn = async (labels, stamps, as) => {
+      const hooks = { before: async (_name, { request }) => {
+        for (const key of HOOK_ONLY_SPAWN_LABELS) {
+          assert.equal(request.labels?.[key], undefined, key);
+          assert.equal(request.config.labels?.[key], undefined, key);
+        }
+        const input = request.labels ?? request.config.labels;
+        assert.equal(input.profile, "Review");
+        return { ...request, labels: { ...input, ...stamps } };
+      } };
+      const backend = new RunnerBackend({ client, hooks, whosHere: async () => {} });
+      const agent = await backend.createAgent({ config, labels, caller: as });
+      return s.runner.status(agent.id).meta.labels;
+    };
+    const ordinary = await spawn({}, {}, caller);
+    const owner = await spawn({}, {});
+    const shadow = await spawn({ profile: "Review", ...forged }, Object.fromEntries(keys.map(key => [key, "group-id"])), caller);
+    for (const record of [ordinary, owner]) {
+      for (const key of HOOK_ONLY_SPAWN_LABELS) assert.equal(record[key], key === "vs.spawn-configured" ? "1" : undefined, key);
+    }
+    for (const key of keys) {
+      assert.equal(shadow[key], "group-id", key);
+      assert.deepEqual(protectedMetaIn({ labels: { [key]: "1" } }), ["labels." + key]);
+    }
+  } finally { await s.stop(); }
 });
 
 test("idea-1381 L1: vs.spawn-configured is protected after spawn: an agent meta patch is 403 (backend and runner), the hook's stamp survives, admin writes still land", async () => {

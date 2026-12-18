@@ -34,6 +34,7 @@ import { updateJsonFile } from "./file-lock.mjs";
 import { linesFromEnd } from "./log-tail.mjs";
 import { isLiveAgent, isRetiredAgent, loadTeamsRegistry, normalizeRoleLabel, resolveAgentIdentity, whoCandidate } from "./identity.mjs";
 import { findLeanAltIndex, isNeedsYouType } from "./needs-you-fields.mjs";
+import { validateOwnerAction } from "./owner-actions.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL, LEGACY_USER_TYPE, loadUserSettings } from "./user-settings.mjs";
 import { createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
 import { createDecisionAssistant, mayGroup } from "./decision-assistant.mjs";
@@ -100,7 +101,9 @@ const decisionRefsOf = (e) => (Array.isArray(e?.refs) ? e.refs.map(String).filte
 
 /** Stable id of a `needs-you` log entry in Squad `squad`. */
 export function logItemId(squad, entry) {
-  return `ny-${sha(["log", String(squad).toLowerCase(), String(entry?.lane ?? "").toLowerCase(), entry?.ts, entry?.agent, entry?.text])}`;
+  const parts = ["log", String(squad).toLowerCase(), String(entry?.lane ?? "").toLowerCase(), entry?.ts, entry?.agent, entry?.text];
+  if (entry?.kind === "action") parts.push(JSON.stringify(entry.action));
+  return `ny-${sha(parts)}`;
 }
 
 /** Stable id of an agent's current `needs-you` label (a re-raise stamps a new `needs-you-at`, so it is a new item). */
@@ -153,6 +156,8 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
     const squad = String(sq.id);
     const entries = [...(sq.entries ?? [])].filter((e) => e && typeof e === "object" && Number.isFinite(tsOf(e.ts))).sort((a, b) => tsOf(a.ts) - tsOf(b.ts));
     const closed = new Set();
+    const startedActions = new Set();
+    const failedActions = new Set();
     const laneYou = new Map(); // lane (lowercase) -> newest owner `you` ts that is not a Decision Desk answer
     const closers = new Map(); // G2: id -> [{ agent, ts }] of `decision` entries that close it (checked per item below)
     const candidates = [];
@@ -168,10 +173,27 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         else laneYou.set(lane, Math.max(laneYou.get(lane) ?? 0, tsOf(e.ts)));
         continue;
       }
+      if (e.type === "metric" && e.actionAudit?.status === "started") {
+        for (const id of decisionRefsOf(e)) startedActions.add(id);
+      }
+      if (e.type === "metric" && e.actionAudit?.status === "retryable") {
+        for (const id of decisionRefsOf(e)) startedActions.delete(id);
+      }
+      if (e.type === "metric" && e.actionAudit?.status === "failed") {
+        for (const id of decisionRefsOf(e)) failedActions.add(id);
+      }
       if (!isNeedsYouType(e.type) || tsOf(e.ts) < cutoff) continue;
       const text = norm(e.text);
       if (!text) continue;
       const structured = typeof e.summary === "string" && norm(e.summary) !== "";
+      let action;
+      if (e.kind === "action") {
+        try {
+          action = validateOwnerAction(e.action);
+        } catch {
+          continue;
+        }
+      }
       const messagePrefix = `message:${e.agent}/`;
       const sourceRef = Array.isArray(e.refs) && e.refs.find(ref =>
         typeof ref === "string" && ref.startsWith(messagePrefix) && Number.isFinite(Date.parse(ref.slice(messagePrefix.length))));
@@ -187,6 +209,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         lean: structured && typeof e.do === "string" ? norm(e.do) : "",
         alts: structured && Array.isArray(e.alt) ? e.alt.map(norm).filter(Boolean) : [],
         kind: structured && typeof e.kind === "string" ? norm(e.kind) : "",
+        ...(action ? { action } : {}),
         structured,
         ...typedMetaOf(e),
         rawText: text,
@@ -209,6 +232,8 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       if (closed.has(c.id) || closedIds.has(c.id)) continue;
       if (closedByAgent(c, closers, closeCtx)) continue;
       if ((laneYou.get(c.lane.toLowerCase()) ?? 0) > c.ts) continue;
+      if (c.action && startedActions.has(c.id)) c.actionStarted = true;
+      if (c.action && failedActions.has(c.id)) c.actionFailed = true;
       items.push(c);
     }
   }
@@ -303,7 +328,8 @@ export async function collectOpenDecisions({ teams, selectedTeams = teams, agent
     const id = String(t?.id ?? "");
     if (!SQUAD_ID.test(id)) continue;
     const dir = join(homeDir, "teams", id);
-    const entries = await readSquadLog(join(dir, "log.jsonl"), cutoff);
+    // The tail reader returns newest first. Preserve append order for audit events with the same timestamp.
+    const entries = (await readSquadLog(join(dir, "log.jsonl"), cutoff)).reverse();
     let owners;
     try {
       owners = checkedOwners(JSON.parse(await readFile(join(dir, "decision-owners.json"), "utf8")));
@@ -464,7 +490,7 @@ export function namesOptions(text) {
 
 /** Whether a feed item gets context: every unstructured item; a structured one only when its ask names options but it has no alts. */
 export function wantsContext(item) {
-  if (!item || typeof item !== "object") return false;
+  if (!item || typeof item !== "object" || item.action) return false;
   if (!item.structured) return true;
   return !(Array.isArray(item.alts) && item.alts.length) && namesOptions(`${item.ask ?? ""} ${item.rawText ?? ""}`);
 }
@@ -911,11 +937,16 @@ export function deliveryLogSummary(item, ans, { deliveredTo = null, via = "asker
   return out.length > maxLen ? out.slice(0, maxLen) : out;
 }
 
-// Process-wide answer state: ids being sent right now, and ids answered / dismissed by this process (a log append that
+// Process-wide answer state: ids being answered or run right now, and ids answered / dismissed by this process (a log append that
 // failed after a delivery must not reopen the item for a second send). Single server process per VIBESQUAD_HOME.
 const inFlight = new Set();
 const closedHere = new Map(); // id -> closedAt ms
 const postLimiter = createWindowLimiter({ max: DECISIONS_POSTS_PER_MIN });
+export function claimDecision(id) {
+  if (inFlight.has(id)) return null;
+  inFlight.add(id);
+  return () => inFlight.delete(id);
+}
 const pruneClosed = (now) => {
   for (const [id, at] of closedHere) if (now - at > DECISIONS_LOOKBACK_MS) closedHere.delete(id);
 };
@@ -1079,6 +1110,7 @@ export async function answerDecisions(answers, deps) {
     // A grouped source id answered directly (a stale client) is answered on its own, with its own cached fields.
     const item = open.get(ans.id) ?? (raw.has(ans.id) ? applyAssistCached(assistant, [raw.get(ans.id)])[0] : undefined);
     if (!item) { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "unknown or closed decision id" } }); continue; }
+    if (raw.get(ans.id)?.action && ans.choice !== "dismiss" && ans.choice !== "not") { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "use the owner action route" } }); continue; }
     if (ans.choice === "lean" && !item.lean) { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "this item has no lean; use reply" } }); continue; }
     if (ans.choice === "alt" && !(ans.altIndex < item.alts.length)) { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: `no option ${ans.altIndex} on this item (it has ${item.alts.length})` } }); continue; }
     // Source items: routing fields from each original entry; the shown (possibly inferred) fields from the item answered.
@@ -1115,7 +1147,7 @@ export async function answerDecisions(answers, deps) {
     for (const plan of plans) {
       if (plan.kind !== "work") continue;
       for (const unit of plan.units) {
-        if (unit.ans.choice === "dismiss") {
+        if (unit.ans.choice === "dismiss" || (unit.workItem.action && unit.ans.choice === "not")) {
           unit.outcome = { status: "dismissed" };
           continue;
         }

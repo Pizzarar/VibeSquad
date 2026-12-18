@@ -33,20 +33,13 @@ export function ownerGone(a) {
   return null;
 }
 
-const HANDOFF_WORKER_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const IN_FLIGHT = new Set(["running", "queued", "initializing", "starting", "working"]);
 
 // A stale worker can still own a real shell that blocks restart. Keep this
 // narrower handoff rule separate from ownerGone and the drain accounting.
-export function isInFlightHandoffWorker(a, now = Date.now()) {
+export function isInFlightHandoffWorker(a) {
   if (!a?.id || ownerGone(a) || a.lost || a.held || a.parked || a.labels?.["vs.scheduler-release"]) return false;
-  if (!IN_FLIGHT.has(String(a.status ?? "").toLowerCase())) return false;
-  // Metadata edits bump updatedAt. Use birth time when available, even on a
-  // recently relabelled "running" record. Legacy rosters can omit timestamps.
-  const born = a.createdAt ?? a.lastActivityAt ?? a.updatedAt;
-  if (born == null) return true;
-  const ts = typeof born === "number" ? born : Date.parse(born);
-  return Number.isFinite(ts) && now - ts <= HANDOFF_WORKER_MAX_AGE_MS;
+  return IN_FLIGHT.has(String(a.status ?? "").toLowerCase());
 }
 
 /**
@@ -436,6 +429,7 @@ export function restartDrainPending(vsHome, { now = Date.now() } = {}) {
 
 /** The refusal line for `action` ("npm test", "sync-runtime") while restartDrainPending() is non-null. */
 export function drainPendingMessage(action, pending, hint = "") {
+  if (pending.active) return `${action} refused: ${pending.active} is in progress. Hold full suites until it ends (vs restart status). ${hint} Owner override: ${DRAIN_OVERRIDE_FLAG} or ${DRAIN_OVERRIDE_ENV}=1.`;
   const who = (pending.leads ?? []).map((l) => `${l.lane} lead ${l.leadId}${l.leadTitle ? ` (${l.leadTitle})` : ""}`).join("; ");
   return `${action} refused: a VS restart is waiting on a coordinated drain (it deferred ${pending.ageMin} min ago, ` +
     `${pending.deferral?.file ?? "~/.vibesquad/restart-<ts>.json"}${who ? `; leads asked to drain: ${who}` : ""}). ` +
@@ -477,9 +471,10 @@ function runVsLog(args, env = process.env) {
  * line in the first asked lead's lane (so the leads holding their suites see who went ahead). A failed log does not undo
  * the owner's OK; the note says so and asks to tell the leads.
  */
-export function checkDrainGuard(action, { vsHome, env = process.env, override = false, now = Date.now(), hint = "", logVs = runVsLog } = {}) {
+export function checkDrainGuard(action, { vsHome, env = process.env, override = false, now = Date.now(), hint = "", active = null, logVs = runVsLog } = {}) {
   let pending = null;
   try { pending = restartDrainPending(vsHome, { now }); } catch { pending = null; } // an unreadable home leaves the entry as it was
+  if (!pending && active) pending = { active };
   if (!pending) return { ok: true };
   if (!override) return { ok: false, pending, message: drainPendingMessage(action, pending, hint) };
   if (!drainOverrideOwner(env)) {
@@ -487,7 +482,8 @@ export function checkDrainGuard(action, { vsHome, env = process.env, override = 
   }
   const lead = pending.leads?.[0];
   const file = pending.deferral?.file ? path.basename(pending.deferral.file) : "restart-<ts>.json";
-  const text = `drain-override ${action}: the owner went ahead during the coordinated drain (restart deferred ${pending.ageMin} min ago, ${file})`;
+  const reason = pending.active ?? `restart deferred ${pending.ageMin} min ago, ${file}`;
+  const text = `drain-override ${action}: the owner went ahead during the coordinated drain (${reason})`;
   const logged = logVs(["log", "restart-feedback", text, ...(lead ? ["--team", lead.team, "--lane", lead.lane] : [])], env);
   const note = logged.ok
     ? `${action}: ${DRAIN_OVERRIDE_FLAG}: going ahead during the coordinated drain (owner's per-run OK; logged restart-feedback in ${lead ? `${lead.team}/${lead.lane}` : "the log"}).`

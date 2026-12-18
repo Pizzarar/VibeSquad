@@ -1,10 +1,11 @@
 // idea-2040 block A (docs/PLAN_INBOX_1211A.md): managed scratch keyed by unit, swept after the unit's branch merges.
 // Tier A: the sweep fails closed (unmerged, merged-unknown, no own commit, worktree still there, live cwd, open handle,
 // dirty/unpushed clone, .vs-keep, path escape all keep the dir), dry run by default, links never followed.
-import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
+import "./setup/hermetic.mjs";
+import "./setup/worktree-runner.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -62,6 +63,13 @@ function unitBranch(repo, wtBase, branch, { merge = true, keepWt = false } = {})
 }
 const OLD = Date.parse("2026-01-01T00:00:00Z");
 const NOW = OLD + 7 * 24 * 3600_000;
+const HOUR_MS = 3600_000;
+// Whole seconds let the TTL fixtures compare utimes/readback exactly, even on filesystems that round timestamps.
+const ttlFixtureNow = () => Math.floor(Date.now() / 1000) * 1000 + 72 * HOUR_MS;
+const setAge = (path, hours, now) => {
+  const time = new Date(now - hours * HOUR_MS);
+  utimesSync(path, time, time);
+};
 const byUnit = (res) => Object.fromEntries(res.results.map((r) => [r.unit, r]));
 
 async function withTmp(fn) {
@@ -189,6 +197,8 @@ test("sweep: merged + worktree gone is removed; unmerged, live cwd, dirty, unpus
         assert.ok(existsSync(dirs[u]), u);
       }
       assert.equal(by["u-unmerged"].merged, false);
+      assert.equal(by["u-dirty"].merged, false);
+      assert.equal(by["u-unpushed"].merged, false);
       assert.equal(by["u-missing"].merged, null, "branch missing = merged unknown (fail closed)");
       assert.ok(!readScratchRecords(root).some((r) => r.unit === "u-done"), "the removed unit's record is dropped");
       assert.equal(readdirSync(join(root, ".trash")).length, 0, "the trash is emptied");
@@ -242,6 +252,159 @@ test("paths: .. and symlinked unit/project dirs are refused; the sweep never fol
     assert.equal(by["u-plink"].reason, "escape");
     assert.equal(readFileSync(join(outside, "precious.txt"), "utf8"), "keep me");
     assert.ok(existsSync(join(outside, "u-plink")));
+  }));
+
+test("TTL uses the newest tree activity or record time and requires both exact branch refs to be absent", () =>
+  withTmp((tmp) => {
+    const root = join(tmp, "scratch");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    const now = ttlFixtureNow();
+    const make = (unit, hours = 49, recordTime = OLD) => {
+      const { path } = createLocalScratch({ root, project: "P", unit, branch: unit, repoRoot: repo, now: recordTime });
+      const file = join(path, "nested", "output");
+      mkdirSync(join(path, "nested"));
+      writeFileSync(file, "output");
+      for (const p of [file, join(path, "nested"), path]) setAge(p, hours, now);
+      return path;
+    };
+    const old = make("old");
+    make("young", 47);
+    make("boundary", 48);
+    const recentEdit = make("recent-edit");
+    setAge(join(recentEdit, "nested", "output"), 47, now);
+    make("recent-record", 49, now - 47 * HOUR_MS);
+    make("local-ref");
+    git(["branch", "local-ref"], repo);
+    make("origin-ref");
+    git(["update-ref", "refs/remotes/origin/origin-ref", "HEAD"], repo);
+    git(["pack-refs", "--all"], repo);
+
+    const opts = { root, worktreeRoot: join(tmp, "sanct"), now, liveCwds: [], holdersOf: () => [] };
+    const res = sweepScratch(opts);
+    assert.equal(res.apply, false);
+    assert.deepEqual(res.results.filter((r) => r.action === "ttl-eligible").map((r) => r.unit), ["old"]);
+    assert.deepEqual(byUnit(res).old, {
+      host: "local", project: "P", unit: "old", branch: "old", path: old,
+      merged: null, mergedBy: null, action: "ttl-eligible", reason: "branch-missing", bytes: 6, capped: false, ageMs: 49 * HOUR_MS,
+    });
+    const exactRefs = [];
+    const trackExactRefs = (args, cwd) => {
+      if (args[0] === "show-ref" && args[1] === "--exists") exactRefs.push(args[2]);
+      return git(args, cwd);
+    };
+    const filtered = sweepScratch({ ...opts, only: () => false, reportTtl: true, git: trackExactRefs });
+    assert.deepEqual(filtered.results.map((r) => r.unit), ["old"]);
+    assert.deepEqual(exactRefs.filter((ref) => ref.endsWith("-ref")).sort(), [
+      "refs/heads/local-ref", "refs/heads/origin-ref", "refs/remotes/origin/origin-ref",
+    ]);
+    assert.equal(byUnit(sweepScratch({ ...opts, freshGraceMs: 50 * HOUR_MS })).old.reason, "branch-missing");
+    const uncertainGit = (args, cwd) => {
+      if (args[0] === "show-ref" && args.at(-1) === "refs/remotes/origin/old") throw Object.assign(new Error("lookup failed"), { status: 1 });
+      return git(args, cwd);
+    };
+    assert.equal(byUnit(sweepScratch({ ...opts, git: uncertainGit })).old.action, "kept");
+    assert.equal(byUnit(sweepScratch({ ...opts, apply: true })).old.action, "ttl-eligible");
+    assert.ok(existsSync(join(old, "nested", "output")));
+    assert.ok(readScratchRecords(root).some((r) => r.unit === "old"));
+  }));
+
+test("TTL keeps a tree just renamed into a marked project with old mtimes", () =>
+  withTmp((tmp) => {
+    const root = join(tmp, "scratch");
+    const project = join(root, "marked");
+    const source = join(tmp, "source");
+    const file = join(source, "output");
+    mkdirSync(source);
+    writeFileSync(file, "output");
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, SCRATCH_MANAGED_MARKER), "idea-2040\n");
+    const beforeMove = Date.now();
+    setAge(file, 100, beforeMove);
+    setAge(source, 100, beforeMove);
+    const moved = join(project, "moved");
+    renameSync(source, moved);
+
+    assert.ok(lstatSync(moved).mtimeMs < beforeMove - 48 * HOUR_MS);
+    const opts = { root, worktreeRoot: join(tmp, "sanct"), now: Date.now(), liveCwds: [], holdersOf: () => [] };
+    assert.deepEqual(sweepScratch(opts).results, []);
+    assert.equal(byUnit(sweepScratch({ ...opts, now: opts.now + 49 * HOUR_MS })).moved.action, "ttl-eligible");
+  }));
+
+test("TTL keeps pinned, live, held, dirty, escaped, or uncertain scratch", () =>
+  withTmp((tmp) => {
+    const root = join(tmp, "scratch");
+    const repo = join(tmp, "repo");
+    initRepo(repo);
+    const make = (unit) => createLocalScratch({ root, project: "P", unit, branch: unit, repoRoot: repo, now: OLD }).path;
+    const pinned = make("pinned");
+    writeFileSync(join(pinned, SCRATCH_KEEP_MARKER), "");
+    const live = make("live");
+    const held = make("held");
+    const unknown = make("unknown-holder");
+    make("existing-worktree");
+    const control = make("control");
+    const dirty = make("dirty");
+    git(["clone", "-q", repo, join(dirty, "clone")], tmp);
+    writeFileSync(join(dirty, "clone", "README.md"), "changed");
+    const worktreeRoot = join(tmp, "sanct");
+    mkdirSync(join(worktreeRoot, "P", "existing-worktree"), { recursive: true });
+    // Judge the freshly cloned tree 49 hours from now, including its nested .git directory.
+    const now = Date.now() + 49 * HOUR_MS;
+    const escape = join(root, "P", "escape");
+    symlinkSync(repo, escape, "junction");
+    recordScratch(root, { project: "P", unit: "escape", branch: "escape", repoRoot: repo, now: OLD });
+    const opts = { root, worktreeRoot, now, liveCwds: [live], holdersOf: (p) => {
+      if (p === unknown) throw new Error("probe unavailable");
+      return p === held ? [123] : [];
+    } };
+    const pick = { ...opts, only: (r) => r.unit !== "control", reportTtl: true };
+    const res = sweepScratch(pick);
+    assert.deepEqual(res.results.filter((r) => r.action === "ttl-eligible").map((r) => r.path), [control]);
+    assert.deepEqual(res.results.filter((r) => r.action !== "ttl-eligible"), sweepScratch({ ...pick, reportTtl: false }).results);
+    const rows = byUnit(res);
+    for (const unit of ["dirty", "existing-worktree", "held", "unknown-holder"]) {
+      assert.equal(rows[unit].action, "kept");
+      assert.equal(rows[unit].reason, "branch-missing");
+    }
+    assert.equal(rows.escape.reason, "escape");
+    assert.equal(rows.live.reason, "live-cwd");
+    assert.equal(rows.pinned.reason, "pinned");
+    const eligible = (overrides) => sweepScratch({ ...opts, ...overrides }).results.filter((r) => r.action === "ttl-eligible");
+    assert.deepEqual(eligible({ liveCwds: null }), []);
+    assert.deepEqual(eligible({ holdersOf: () => null }), []);
+  }));
+
+test("TTL reports unregistered units only in marked projects with known-empty registry slots", () =>
+  withTmp((tmp) => {
+    const root = join(tmp, "scratch");
+    const now = ttlFixtureNow();
+    const make = (project, unit) => {
+      const path = join(root, project, unit);
+      mkdirSync(path, { recursive: true });
+      setAge(path, 49, now);
+      return path;
+    };
+    const orphan = make("marked", "orphan");
+    make("marked", "bad-record");
+    make("marked", "linked-record");
+    make("unmarked", "stray");
+    make("linked-marker", "stray");
+    const marker = join(root, "marked", SCRATCH_MANAGED_MARKER);
+    writeFileSync(marker, "idea-2040\n");
+    symlinkSync(marker, join(root, "linked-marker", SCRATCH_MANAGED_MARKER), "file");
+    const registry = join(root, ".registry", "local", "marked");
+    mkdirSync(registry, { recursive: true });
+    writeFileSync(join(registry, "bad-record.json"), "bad json\n");
+    symlinkSync(join(tmp, "missing"), join(registry, "linked-record.json"), "file");
+    const opts = { root, now, liveCwds: [], worktreeRoot: join(tmp, "sanct"), holdersOf: () => [], only: () => false, reportTtl: true };
+    for (const apply of [false, true]) {
+      assert.deepEqual(sweepScratch({ ...opts, apply }).results, [{
+        host: "local", project: "marked", unit: "orphan", branch: null, path: orphan,
+        action: "ttl-eligible", reason: "unregistered", ageMs: 49 * HOUR_MS, bytes: 0, capped: false,
+      }]);
+      assert.ok(existsSync(orphan));
+    }
   }));
 
 test("list: a 300 GB unit dir (capped walk) shows biggest first with merged state; unregistered dirs of marked projects show too", () =>
@@ -361,6 +524,10 @@ test("vs worktree sweep path: sweepAllRepos runs the scratch hook in the same pa
     initRepo(repo);
     unitBranch(repo, join(sanct, "repo"), "u-a", { keepWt: true });
     createLocalScratch({ root, project: "repo", unit: "u-a", branch: "u-a", repoRoot: repo, now: OLD });
+    const { path: orphan } = createLocalScratch({ root, project: "repo", unit: "orphan", branch: "deleted", repoRoot: repo, now: OLD });
+    const output = join(orphan, "output");
+    writeFileSync(output, "output");
+    const now = Date.now() + 49 * HOUR_MS;
     let seen = null;
     const res = sweepAllRepos({
       root: sanct,
@@ -369,15 +536,20 @@ test("vs worktree sweep path: sweepAllRepos runs the scratch hook in the same pa
       scratchSweep: ({ heartbeat, report }) => {
         seen = { heartbeat, report };
         const gone = new Set(report.repos.flatMap((r) => r.results.filter((x) => x.action === "would-remove").map((x) => x.branch)));
-        return sweepScratch({ root, liveCwds: [], now: NOW, freshGraceMs: 0, dryRunGoneBranches: gone });
+        return sweepScratch({ root, worktreeRoot: sanct, liveCwds: [], now, freshGraceMs: 0, dryRunGoneBranches: gone, holdersOf: () => [] });
       },
     });
     assert.equal(seen.heartbeat, null, "dry run holds no lock");
     assert.equal(byUnit(res.scratch)["u-a"].action, "would-remove");
+    assert.equal(byUnit(res.scratch).orphan.action, "ttl-eligible");
     assert.equal(res.summary.scratch.remove, 1);
+    assert.equal(res.summary.scratch.bytes, 0);
+    assert.equal(res.summary.scratch.ttlEligible, 1);
+    assert.equal(res.summary.scratch.ttlBytes, 6);
     const applied = sweepAllRepos({ root: sanct, apply: true, liveCwds: [], freshGraceMs: 0, scratchSweep: ({ heartbeat }) => sweepScratch({ root, apply: true, liveCwds: [], now: NOW, freshGraceMs: 0, heartbeat }) });
     assert.equal(byUnit(applied.scratch)["u-a"].action, "removed", "worktree removed first, then its scratch in the same locked pass");
     assert.equal(existsSync(join(root, "repo", "u-a")), false);
+    assert.ok(existsSync(output));
     const boom = sweepAllRepos({ root: sanct, scratchSweep: () => { throw new Error("x"); } });
     assert.equal(boom.scratch.error, "x");
   }));
@@ -396,6 +568,8 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     commitIn(other, "o.txt", "o\n");
     const local = createLocalScratch({ root, project: "repo", unit: "u-auto", branch: "u-auto", repoRoot: repo, now: OLD }).path;
     const untouched = createLocalScratch({ root, project: "repo", unit: "u-other", branch: "u-other", repoRoot: repo, now: OLD }).path;
+    const orphan = createLocalScratch({ root, project: "repo", unit: "orphan", branch: "deleted", repoRoot: repo, now: OLD }).path;
+    const now = () => Date.now() + 49 * HOUR_MS;
     recordScratch(root, { host: "mediapp", project: "repo", unit: "u-auto", branch: "u-auto", repoRoot: repo, now: OLD });
     const scripts = [];
     const runPs = async (host, script) => {
@@ -406,8 +580,8 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     const agents = [{ id: "w", cwd: tmp, status: "idle" }];
     const dryLogs = [];
     const logs = [];
-    const dry = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, listAgents: async () => agents, log: (t) => dryLogs.push(t), now: () => NOW });
-    const sweep = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, apply: true, listAgents: async () => agents, readRoster: () => agents, log: (t) => logs.push(t), now: () => NOW });
+    const dry = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, listAgents: async () => agents, log: (t) => dryLogs.push(t), now });
+    const sweep = createWorktreeAutoSweep({ root: sanct, scratchRoot: root, runPs, apply: true, listAgents: async () => agents, readRoster: () => agents, log: (t) => logs.push(t), now });
     await dry.tick();
     await sweep.tick(); // baselines
     git(["merge", "-q", "--no-ff", "-m", "Merge branch 'u-auto'", "u-auto"], repo);
@@ -415,6 +589,8 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     const ds = Object.fromEntries(dres.scratch.map((r) => [`${r.host}/${r.unit}`, r]));
     assert.equal(ds["local/u-auto"].action, "would-remove", "dry run reports the scratch the worktree removal would free");
     assert.equal(ds["mediapp/u-auto"].action, "would-remove");
+    assert.equal(ds["local/orphan"], undefined);
+    assert.ok(!dryLogs.some((t) => t.includes("ttl-eligible")));
     assert.ok(existsSync(local));
     assert.ok(dryLogs.some((t) => /^scratch-autosweep would-remove host=local unit=repo\/u-auto /.test(t)), dryLogs.join("\n"));
     assert.ok(scripts.every((s) => /\$vsApply=\$false/.test(s.script)));
@@ -426,6 +602,8 @@ test("auto-sweep: a merge that moves master sweeps that unit's forge scratch aft
     assert.equal(s["mediapp/u-auto"].action, "removed");
     assert.ok(scripts.some((x) => x.host === "mediapp" && /\$vsApply=\$true/.test(x.script)));
     assert.ok(existsSync(untouched), "an unmerged unit's scratch is not a candidate");
+    assert.equal(s["local/orphan"], undefined);
+    assert.ok(existsSync(orphan));
     assert.equal(s["local/u-other"], undefined);
     assert.ok(!readScratchRecords(root).some((r) => r.unit === "u-auto"));
     assert.ok(logs.some((t) => /^scratch-autosweep removed host=mediapp unit=repo\/u-auto branch=u-auto bytes=7$/.test(t)), logs.join("\n"));
@@ -666,6 +844,9 @@ test("cli: vs scratch create (unit + branch from the worktree cwd) | list | root
     const made = JSON.parse(run(["scratch", "create", "--json"], wt));
     assert.deepEqual([made.project, made.unit, made.branch, made.path], ["repo", "u1", "u1", join(tmp, "scratch", "repo", "u1")]);
     assert.equal(run(["scratch", "create", "u2", "--project", "repo", "--branch", "feat/u2"], tmp).trim(), join(tmp, "scratch", "repo", "u2"));
+    const review = JSON.parse(run(["scratch", "create", "short-ux-r4", "--json"], wt));
+    assert.equal(review.branch, "u1");
+    assert.equal(JSON.parse(run(["scratch", "create", "short-ux-r4", "--json"], wt)).branch, "u1");
     const rf = join(tmp, "scratch", ".registry", "local", "repo", "u1.json");
     writeFileSync(rf, JSON.stringify({ ...JSON.parse(readFileSync(rf, "utf8")), createdAt: new Date(OLD).toISOString() }));
     assert.match(run(["scratch", "list"], tmp), /repo\/u1 +u1 +merged\(/);
@@ -674,5 +855,100 @@ test("cli: vs scratch create (unit + branch from the worktree cwd) | list | root
     assert.equal(out.apply, false);
     assert.equal(s.u1.action, "would-remove", JSON.stringify(out.scratch));
     assert.equal(s.u2.reason, "fresh");
+    const summary = JSON.parse(run(["worktree", "sweep", "--summary", "--quiet"], tmp)).summary.scratch;
+    assert.equal(summary.ttlEligible, 0);
+    assert.equal(summary.ttlBytes, 0);
     assert.ok(existsSync(join(tmp, "scratch", "repo", "u1")) && existsSync(wt), "dry run removes nothing");
+  }));
+
+test("idea-2791: review copies report only after 48h and confirmed source merge or deletion", () =>
+  withTmp((tmp) => {
+    const repo = join(tmp, "repo");
+    const root = join(tmp, "scratch");
+    const worktreeRoot = join(tmp, "wts");
+    initRepo(repo);
+    unitBranch(repo, worktreeRoot, "landed");
+    unitBranch(repo, worktreeRoot, "open", { merge: false });
+    unitBranch(repo, worktreeRoot, "deleted", { merge: false });
+    git(["branch", "-D", "deleted"], repo);
+    const make = (unit, branch = unit) =>
+      createLocalScratch({ root, project: "P", unit, branch, repoRoot: repo, now: OLD }).path;
+    const old = make("landed-ux5-review");
+    const clone = make("landed-ux-r2");
+    git(["clone", "-q", repo, clone], tmp);
+    git(["branch", "landed-ux-r2", "landed"], repo);
+    make("explicit-deleted-review", "deleted");
+    createLocalScratch({ root, project: "P", unit: "short-ux-r4", branch: "short-ux-r4", repoRoot: repo, agentId: "reviewer", now: OLD });
+    make("open-ux-r6");
+    make("explicit-review", "landed");
+    make("explicit-open-review", "open");
+    const pinned = make("landed-review");
+    writeFileSync(join(pinned, SCRATCH_KEEP_MARKER), "");
+    unitBranch(repo, worktreeRoot, "landed-ux-r3");
+    make("landed-ux-r3");
+    const opts = { root, worktreeRoot, now: ttlFixtureNow(), liveCwds: [], holdersOf: () => [] };
+    const check = (extra = {}) => byUnit(sweepScratch({ ...opts, ...extra }));
+    const rows = check({ creatorCwds: new Map([["reviewer", join(worktreeRoot, "P", "open", "subdir")]]) });
+    assert.equal(rows["short-ux-r4"].source, "open");
+    assert.equal(rows["short-ux-r4"].reason, "review-source-unmerged");
+    assert.equal(rows["landed-ux5-review"].action, "ttl-eligible");
+    assert.equal(rows["landed-ux-r2"].action, "ttl-eligible");
+    assert.equal(rows["landed-ux-r2"].reason, "review-source-merged");
+    assert.equal(rows["explicit-deleted-review"].reason, "review-source-missing");
+    assert.equal(rows["explicit-deleted-review"].action, "ttl-eligible");
+    assert.equal(rows["explicit-review"].action, "ttl-eligible");
+    assert.equal(rows["explicit-open-review"].action, "kept");
+    assert.equal(rows["open-ux-r6"].reason, "review-source-unmerged");
+    assert.equal(rows["landed-review"].reason, "pinned");
+    assert.equal(rows["landed-ux-r3"].reason, "review-branch-held");
+    assert.equal(check({ now: Date.now() + 47 * HOUR_MS })["landed-ux-r2"].action, "kept");
+    assert.equal(check({ liveCwds: [old] })["landed-ux5-review"].reason, "live-cwd");
+    assert.equal(check({ reportTtl: false })["explicit-review"].action, "kept");
+    assert.equal(check({ holdersOf: () => [123] })["landed-ux-r2"].action, "kept");
+    assert.match(formatScratchList(listLocalScratch({ root })), /review source landed, 48h report only/);
+    const fail = (args, cwd) => {
+      if (args[0] === "show-ref" && args.at(-1).endsWith("/deleted")) throw new Error("broken git");
+      return git(args, cwd);
+    };
+    assert.equal(check({ git: fail })["explicit-deleted-review"].action, "kept");
+    writeFileSync(join(clone, "README.md"), "edit");
+    assert.equal(check()["landed-ux-r2"].reason, "dirty");
+    git(["config", "user.email", "t@example.invalid"], clone);
+    git(["config", "user.name", "t"], clone);
+    commitIn(clone, "README.md", "saved");
+    assert.equal(check()["landed-ux-r2"].reason, "unpushed");
+    git(["update-ref", "refs/remotes/origin/saved", "HEAD"], clone);
+    assert.equal(check()["landed-ux-r2"].reason, "own-commit");
+    assert.ok(existsSync(clone));
+  }));
+
+test("idea-2791: legacy review sources require an existing creator or suffix-derived branch", () =>
+  withTmp((tmp) => {
+    const repo = join(tmp, "repo");
+    const root = join(tmp, "scratch");
+    const worktreeRoot = join(tmp, "wts");
+    initRepo(repo);
+    unitBranch(repo, worktreeRoot, "landed");
+    git(["update-ref", "refs/remotes/origin/remote", "landed"], repo);
+    const creatorCwds = new Map([
+      ["reviewer", join(worktreeRoot, "P", "unrelated-folder", "src")],
+      ["other", join(worktreeRoot, "P", "invalid ref")],
+    ]);
+    const units = ["landed-review", "landed-ux-review", "landed-ux5-review", "remote-ux-r4"];
+    for (const unit of [...units, "missing-review"]) {
+      const agentId = unit === "landed-ux-review" ? "other" : "reviewer";
+      createLocalScratch({ root, project: "P", unit, branch: unit, repoRoot: repo, agentId, now: OLD });
+    }
+    const opts = { root, worktreeRoot, creatorCwds };
+    const rows = byUnit(sweepScratch({ ...opts, now: ttlFixtureNow(), liveCwds: [], holdersOf: () => [] }));
+    const listed = Object.fromEntries(listLocalScratch(opts).map((r) => [r.unit, r]));
+    for (const unit of units) {
+      assert.equal(rows[unit].source, unit.split("-")[0]);
+      assert.equal(rows[unit].reason, "review-source-merged");
+      assert.equal(rows[unit].action, "ttl-eligible");
+      assert.equal(listed[unit].source, rows[unit].source);
+    }
+    assert.equal(rows["missing-review"].action, "kept");
+    assert.equal(rows["missing-review"].reason, "review-source-unknown");
+    assert.equal(listed["missing-review"].mergedNote, "review-source-unknown");
   }));

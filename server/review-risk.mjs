@@ -1,8 +1,8 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
 import { defaultGit, reviewScope, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
-import { cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
-import { reviewRisk } from "./risk-classifier.mjs";
+import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
+import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 
 export async function inspectReview(cwd, labels, expectedTip = "") {
   const git = (...args) => defaultGit(cwd, args);
@@ -53,25 +53,103 @@ export async function inspectReview(cwd, labels, expectedTip = "") {
   return { ...risk, base, tip, branch, range };
 }
 
+async function describeUnexplained(cwd, commits, runs, stakes) {
+  const limit = 5;
+  // A lower-stakes branch run is context only. Stakes labels do not prove
+  // who authored an unmatched commit and do not affect the admission check.
+  const lowerStakesOnly = runs.length > 0 && runs.every(run => {
+    const labels = run.labels ?? {};
+    const stakes = /(?:^|\s)stakes=(\S+)/.exec(labels["vs.route"] ?? "")?.[1] ?? labels.stakes;
+    return stakes === "normal" || stakes === "mechanical";
+  });
+  const reason = !runs.length ? "no writer history at all" : lowerStakesOnly
+    ? "no writer run recorded for this commit (recorded branch writers ran at non-Tier-A stakes)"
+    : "no writer run recorded for this commit";
+  const restore = "recover the writer run history or have a recorded writer redo the work";
+  const hint = lowerStakesOnly ? `respawn the writer at stakes=${stakes} and have them redo the work` : restore;
+  const details = await Promise.all(commits.slice(0, limit).map(async ({ sha, isMerge }) => {
+    const [names, refs] = await Promise.all([
+      defaultGit(cwd, ["show", "--format=", "--name-only", "-z", "--no-renames", "--diff-merges=separate", sha, "--"]),
+      defaultGit(cwd, ["for-each-ref", "--format=%(refname)", "--contains", sha,
+        "refs/heads/master", "refs/heads/main", "refs/remotes/origin"]),
+    ]);
+    const paths = [...new Set(classifyRisk((names ?? "").split("\0").filter(Boolean)).matches.map(m => m.path))];
+    const shownPaths = paths.slice(0, limit).map(path => JSON.stringify(path));
+    if (paths.length > limit) shownPaths.push(`and ${paths.length - limit} more paths`);
+    const refNames = refs?.split("\n") ?? [];
+    const onOrigin = refNames.some(ref => ref.startsWith("refs/remotes/origin/"));
+    const localBase = refNames.includes("refs/heads/master") || refNames.includes("refs/heads/main");
+    const unpublished = refs !== null && !onOrigin && (isMerge || localBase);
+    const why = unpublished ? `${isMerge ? "merge commit" : "local base commit"} not on origin; ${reason}` : reason;
+    const pathText = shownPaths.join(", ") || (names === null ? "Tier A paths unavailable" : "no Tier A paths");
+    return { line: `${sha.slice(0, 8)} (${pathText}) — ${why}`, unpublished };
+  }));
+  const lines = details.map(detail => detail.line);
+  if (!lines.length) lines.push(runs.length ? "No writer run could be established for this scope." : reason);
+  if (commits.length > limit) lines.push(`and ${commits.length - limit} more`);
+  const hasUnpublished = details.some(detail => detail.unpublished);
+  const pushHint = "push the intended base or integration to the upstream mainline first";
+  const next = hasUnpublished ? `${pushHint}. If the commits remain in scope, ${hint}` : hint;
+  lines.push(`Hint: ${next}, then retry the Review spawn.`);
+  return lines.join("\n");
+}
+
 export async function promiseWriters(cwd, labels, review, agents) {
   // Include side parents and merge commits. Decorations recover contributing
   // unit branch names on stacked branches, even when the review cwd differs.
-  const log = await defaultGit(cwd, ["log", "--decorate=full", "--format=%H%x1f%at%x1f%ct%x1f%D",
+  const log = await defaultGit(cwd, ["log", "--decorate=full", "--format=%H%x1f%at%x1f%ct%x1f%P%x1f%D",
     `--max-count=${MAX_BRANCH_COMMITS + 1}`, ...review.range, "--"]);
   const lines = log?.trim().split("\n") ?? [];
   if (!log || lines.length > MAX_BRANCH_COMMITS) throw new Error("Incomplete Tier A commit history");
   const branches = new Set([review.branch]);
   const commits = lines.map(line => {
-    const [sha, author, committer, refs = ""] = line.split("\x1f");
+    const [sha, author, committer, parents, refs = ""] = line.split("\x1f");
     for (const match of refs.matchAll(/refs\/heads\/([^, ]+)/g)) branches.add(match[1]);
-    return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true };
+    // Keep merges in the evidence check. The parent count is for diagnostics only.
+    return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true,
+      isMerge: parents.includes(" ") };
   });
   return cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor: async runs => {
     if (!await sameRepoAsRuns(cwd, runs, defaultGit, { allowSwept: true })) throw new Error("Cannot verify Tier A writer repositories");
     const activity = {};
     for (const run of runs) activity[run.id] = await readRunActivity(run.id);
     return activity;
-  } });
+  }, describeUnexplained: (unexplained, runs) => describeUnexplained(cwd, unexplained, runs, review.stakes) });
+}
+
+// Only the owner-specified branches define the scope. Mutable writer labels
+// cannot add or remove branches from a promise grant.
+export async function matchReviewWaiver(book, { reviewCaller, labels, env, cwd, review }) {
+  const { team, lane } = labels;
+  if (!team || !lane || !cwd || !book.hasPending()) return null;
+  if (review !== null && (!review?.elevated || !review.tip || !review.base)) return null;
+  if ((env?.VS_TEAM && env.VS_TEAM !== team) || (env?.VS_LANE && env.VS_LANE !== lane)) return null;
+  // A writer may have no diff yet. Always bind to the real checkout, even
+  // when a label names another approved branch pointing at the same commit.
+  const checkout = async () => (await defaultGit(cwd, ["branch", "--show-current"]))?.trim();
+  const branch = review ? review.branch : await checkout();
+  if (!branch) return null;
+  const promiseRef = labels["vs.promise-ref"] ?? env?.VS_PROMISE_REF;
+  if (env?.VS_PROMISE_REF && promiseRef !== env.VS_PROMISE_REF) return null;
+  const waiver = book.active({ team, lane, branch }) ||
+    (promiseRef && book.active({ team, lane, branch, promiseRef }));
+  if (!waiver) return null;
+  const caller = await reviewCaller?.();
+  if (!(caller?.kind === "owner" || (caller?.kind === "agent" && caller.id &&
+      caller.team === team && caller.lane === lane))) return null;
+  // Verify the inspected Review branch after the asynchronous caller lookup.
+  // Writers repeat this match at final admission, after acquiring a slot.
+  if (review && await checkout() !== branch) return null;
+  if ([labels.branch, labels.unit].some(name => name && String(name).replace(/^origin\//, "") !== branch)) return null;
+  for (const key of REVIEW_RANGE_LABEL_KEYS) {
+    if (!labels[key]) continue;
+    if (!review) return null;
+    const [, end, ...extra] = String(labels[key]).split("..");
+    if (extra.length) return null;
+    if (end !== undefined && end !== "HEAD" && end !== branch &&
+        !(/^[0-9a-f]{7,64}$/.test(end) && review.tip.startsWith(end))) return null;
+  }
+  return book.active({ team, lane, branch, promiseRef: waiver.promiseRef }) === waiver ? waiver : null;
 }
 
 export function reviewStamp(review, writers) {
@@ -85,7 +163,7 @@ export function reviewStamp(review, writers) {
   };
 }
 
-export async function verifyReview(cwd, tip, agent, loadAgents) {
+export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = undefined) {
   const labels = agent.labels ?? {};
   const review = await inspectReview(cwd, { ...labels, branch: labels["vs.review-branch"] }, tip);
   if (!review.elevated) return;
@@ -94,6 +172,15 @@ export async function verifyReview(cwd, tip, agent, loadAgents) {
       REVIEW_RANGE_LABEL_KEYS.some(key => labels[key])) throw new Error("Tier A requires full-promise review of this individual tip");
   const reviewer = reviewFamilyOf(agent.provider, agent.model || labels["vs.model"]);
   const writers = await promiseWriters(cwd, labels, review, await loadAgents());
+  // Both stamps are hook-only and protected against metadata edits. Recheck
+  // their scope against the CLI target and the server's audited consumption.
+  const stamp = parseClaudeCrossLabel(labels[CLAUDE_CROSS_LABEL]);
+  if (stamp?.mode === "waived") {
+    if (reviewer && stamp.family === reviewer && stamp.branch === review.branch && stamp.tip === tip &&
+        stamp.model === (agent.model || labels["vs.model"]) && stamp.scope.startsWith("waiver:") &&
+        waiverAudit?.(stamp.scope.slice("waiver:".length), review, reviewer) === true) return;
+    throw new Error("Unverified Tier A review waiver");
+  }
   if (!reviewer || writers.includes(reviewer) || String(labels["vs.review-writers"] ?? "").split("+").includes(reviewer)) {
     throw new Error(`reviewer-ineligible=${reviewer || "unknown"} Tier A requires an independent reviewer`);
   }

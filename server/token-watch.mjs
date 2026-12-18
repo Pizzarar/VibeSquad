@@ -143,6 +143,7 @@ export function startTokenWatcher({
         }),
       compactStep: runCompact,
       compactCrossing,
+      getWorkerTurn: async (id) => (await runner.fetchAgent(id))?.agent,
       listAgents: async () => [...live.values()],
       getAgent: async (id) => live.get(id) ?? (await runner.fetchAgent(id).catch((err) => { if (isAgentNotFoundError(err)) return null; throw err; }))?.agent ?? null,
       deleteHeartbeat: (id) => runner.deleteHeartbeat(id),
@@ -158,7 +159,7 @@ export function startTokenWatcher({
       getAgent: async (id) => live.get(id) ?? (await runner.fetchAgent(id).catch(() => null))?.agent ?? null,
       lastMessage: (id) => lastAssistantMessage(runner, id),
       // The runner's status now (tail of log), not the event's: a replayed usage event can read running for a turn long over.
-      currentStatus: async (id) => (await runner.fetchAgent(id))?.agent?.status ?? "",
+      currentWorker: async (id) => (await runner.fetchAgent(id))?.agent,
     });
 
   // The brief-update turn must END before /compact: an "idle" upsert can still arrive between sending the nudge and its turn starting.

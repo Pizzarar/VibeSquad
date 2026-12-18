@@ -51,8 +51,11 @@ stub("chatContext.mjs", "export const openContextAnswer = () => {};");
 stub("contextChipLogic.mjs", "export const messageSource = () => null; export const messageSourceRef = () => undefined;");
 stub("demoFlag.mjs", "export const DEMO = false;");
 stub("demo.mjs", "export const demoLog = () => [];");
+writeFileSync(join(dir, "etTime.mjs"), transformSync("etTime.ts", readFileSync(join(ROOT, "src", "etTime.ts"), "utf8"), { lang: "ts" }).code);
 stub("attentionItems.mjs", `export const formatAge = (ts, now = Date.now()) => Number.isFinite(ts) ? Math.max(0, Math.round((now - ts) / 60000)) + "m" : ""; export const isCountedAttention = item => item.kind !== "finished"; export const attentionItems = () => []; export const countedItems = items => items.filter(isCountedAttention); export const stalledCount = () => 0; export const isInNeedsYou = () => false; export const glyphStatusOf = (a) => a.status;`);
 stub("BoringDirectionMenu.mjs", "export const BoringDirectionMenu = () => null; export const directionHoldLabel = () => 'Held';");
+stub("BoringProposalsWaiting.mjs", "export const BoringProposalsWaiting = () => null;");
+stub("proposalCounts.mjs", "export const useProposalCounts = () => ({}); export const setProposalCounts = () => {}; export const useProposalStatus = () => 'ready'; export const setProposalStatus = () => {};");
 writeFileSync(join(dir, "teams.mjs"), `export const isHubLane = (team, lane) => lane.hub === true || (!team.lanes.some((l) => l.hub === true) && lane.id === team.id);\nexport const UNASSIGNED = { id: "_unassigned" };\nexport const saveTeamDirection = () => { throw new Error("Unexpected direction write"); };`);
 writeFileSync(join(dir, "boringLocation.mjs"), transformSync("boringLocation.ts", readFileSync(join(ROOT, "src", "boringLocation.ts"), "utf8"), { lang: "ts" }).code.replace("./teams.ts", "./teams.mjs"));
 stub("pins.mjs", `export const isHubPin = (p) => Boolean(p.lane.hub); export const pinsForSquad = (v) => ({ pinned: v.pins ?? [], done: [] }); export const isLive = (m) => Boolean(m) && !m.agent.archivedAt && m.agent.status !== "closed"; export const liveBuddyId = (p) => (isLive(p.brainstorm) ? p.brainstorm.agent.id : null); export const quickBugsChipState = (v) => v.bugs ?? { pin: null, leadRunning: false, needsYou: 0 }; export const perfectionPin = () => null;`);
@@ -603,4 +606,227 @@ test("Decision card IDs remain compatible with persisted pin card IDs", async ()
   const text = [decision.summary, decision.decides, decision.action, ...decision.alternatives].join("\n");
   assert.equal(decisionCardId("rn-author", decision), cardId("decision", "rn-author", "art", text));
   assert.equal(decisionCardId("rn-successor", decision), decisionCardId("rn-author", decision));
+});
+
+test("sweep card lists the targets and requires explicit confirmation of each preview", async (t) => {
+  const now = Date.now();
+  const item = {
+    id: "ny-sweep", kind: "action", ask: "Scratch budget exceeded", squad: "alpha", lane: "desk", ts: now,
+    decides: "Clears merged worktrees and scratch in Alpha",
+    action: { verb: "sweep-apply", args: { project: "Alpha" } },
+  };
+  const targets = Array.from({ length: 7 }, (_, i) => ({
+    path: `/managed/Alpha/unit-${i}`, kind: "worktree", bytes: 1024, owner: "Test owner",
+  }));
+  const preview = {
+    cardId: item.id, verb: "sweep-apply", project: "Alpha", previewHash: "first", targets,
+    liveRoster: { status: "checked", excluded: 0 },
+  };
+  const fresh = { ...preview, previewHash: "second", targets: targets.slice(1), liveRoster: { status: "checked", excluded: 1 } };
+  const approvals = [];
+  let previewResponse = { preview };
+  let previewOK = true;
+  const results = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url === "/__vibesquad/decisions") return { ok: true, json: async () => ({ items: [item] }) };
+    if (url.startsWith("/__vibesquad/owner-actions/preview")) return { ok: previewOK, json: async () => previewResponse };
+    if (url === "/__vibesquad/owner-actions/run") {
+      approvals.push(JSON.parse(options.body));
+      return approvals.length === 1
+        ? { ok: false, json: async () => ({ code: "OWNER_ACTION_STALE", preview: fresh }) }
+        : { ok: true, json: async () => ({ retryReason: "sweep-lock-busy", result: { outcomes: [] } }) };
+    }
+    return { ok: true, json: async () => [] };
+  });
+  t.after(() => {
+    for (const slot of hs.slots) slot?.cleanup?.();
+    hs.slots = [];
+    resetDecisionStoreForTest();
+  });
+  hs.i = 0;
+  hs.slots = [];
+  const views = [squad("alpha", "Alpha")];
+  await refreshDecisions();
+  const desk = BoringDecisionDesk({ views, now, scope: useDecisionScope(views, [], null) });
+  const card = byId(desk, `boring-decision-card-${item.id}`);
+  assert.equal(card.props["data-row-type"], "action");
+  assert.equal(byId(card, `boring-decision-input-${item.id}`), null);
+  const action = React.Children.toArray(card.props.children).find((node) => node.props?.onSweep);
+  assert.ok(action);
+
+  hs.slots = [];
+  const render = () => {
+    hs.i = 0;
+    return action.type({ ...action.props, onSweep: (result) => results.push(result) });
+  };
+  const button = (name) => walk(render(), (node) => node.type === "button" && node.props.children === name)[0];
+  const listed = () => walk(render(), (node) => node.type === "ul")[0].props.children.map((row) => row.key);
+  const markup = () => JSON.stringify(render());
+
+  assert.equal(button("Approve"), undefined);
+  assert.match(markup(), /Clears merged worktrees and scratch in Alpha/);
+  assert.match(markup(), /Review before anything is deleted/);
+  await button("Review sweep").props.onClick();
+  assert.deepEqual(listed(), targets.map((row) => row.path));
+  button("Approve").props.onClick();
+  assert.equal(approvals.length, 0);
+  assert.equal(walk(render(), (node) => node.type === "details")[0].props.open, undefined);
+  assert.equal(walk(render(), (node) => node.type === "ul")[0].props.tabIndex, 0);
+  assert.ok(markup().indexOf("Permanently delete") < markup().indexOf("Directories to delete"));
+  button("Cancel").props.onClick();
+  assert.ok(button("Approve"));
+  button("Approve").props.onClick();
+  await button("Confirm deletion").props.onClick();
+  assert.equal(approvals[0].previewHash, "first");
+  assert.deepEqual(listed(), fresh.targets.map((row) => row.path));
+  assert.match(markup(), /Previous count: 7\. New count: 6\./);
+  assert.equal(button("Confirm deletion"), undefined);
+  button("Approve").props.onClick();
+  await button("Confirm deletion").props.onClick();
+  assert.deepEqual(approvals[1], { cardId: item.id, verb: "sweep-apply", previewHash: "second" });
+  assert.equal(results[0].retryReason, "sweep-lock-busy");
+  assert.ok(button("Review sweep"));
+  previewResponse = { preview: { ...fresh, targets: [] } };
+  await button("Review sweep").props.onClick();
+  assert.match(markup(), /No eligible directories\. Pin with \.vs-keep or merge\./);
+  previewOK = false;
+  previewResponse = { code: "OWNER_ACTION_OUTCOME_UNKNOWN", error: "raw backend detail" };
+  await button("Refresh preview").props.onClick();
+  assert.match(markup(), /Ask the lead to check the squad log before dismissing/);
+  assert.doesNotMatch(markup(), /raw backend detail/);
+  assert.ok(button("Dismiss"));
+});
+
+test("waiver card explains the bound grant and requires confirmation after a stale response", async (t) => {
+  const target = { team: "alpha", lane: "desk", branch: "desk/oa4", reason: "Independent families capped" };
+  const item = {
+    id: "ny-waiver", kind: "action", ask: "Review waiver", squad: target.team, lane: target.lane, ts: Date.now(),
+    action: { verb: "review-waiver", args: target },
+  };
+  const preview = {
+    cardId: item.id, verb: "review-waiver", previewHash: "vacant", targets: [target],
+    reviewerGate: "Tier A reviewer independence", expiresAfterMs: 7 * 86_400_000, existingGrants: [],
+  };
+  const reserved = { ...target, id: "fixture-grant", expires: Date.parse("2026-12-25T13:00:00Z"), status: "reserved" };
+  const approvals = [];
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url === "/__vibesquad/decisions") return { ok: true, json: async () => ({ items: [item] }) };
+    if (url.startsWith("/__vibesquad/owner-actions/preview")) return { ok: true, json: async () => ({ preview }) };
+    if (url === "/__vibesquad/owner-actions/run") {
+      approvals.push(JSON.parse(options.body));
+      return { ok: false, json: async () => ({
+        code: "OWNER_ACTION_STALE", preview: { ...preview, previewHash: "occupied", existingGrants: [reserved] },
+      }) };
+    }
+    return { ok: true, json: async () => [] };
+  });
+  t.after(() => {
+    for (const slot of hs.slots) slot?.cleanup?.();
+    hs.slots = [];
+    resetDecisionStoreForTest();
+  });
+  hs.i = 0;
+  hs.slots = [];
+  await refreshDecisions();
+  const views = [squad("alpha", "Alpha")];
+  const desk = BoringDecisionDesk({ views, now: item.ts, scope: useDecisionScope(views, [], null) });
+  const card = byId(desk, `boring-decision-card-${item.id}`);
+  const action = React.Children.toArray(card.props.children).find((node) => node.props?.onWaiver);
+  assert.ok(action);
+  hs.slots = [];
+  const render = () => {
+    hs.i = 0;
+    return action.type(action.props);
+  };
+  const button = (name) => walk(render(), (node) => node.type === "button" && node.props.children === name)[0];
+  const waiverDetails = () => {
+    const details = React.Children.toArray(render().props.children).find((node) => node.props?.preview?.verb === "review-waiver");
+    return JSON.stringify(details.type(details.props));
+  };
+
+  assert.equal(button("Approve"), undefined);
+  await button("Review waiver").props.onClick();
+  for (const text of [target.team, target.lane, target.branch, target.reason, preview.reviewerGate, "days after approval, or upon use"]) {
+    assert.ok(waiverDetails().includes(text), text);
+  }
+  button("Approve").props.onClick();
+  assert.deepEqual(approvals, []);
+  button("Cancel").props.onClick();
+  assert.equal(button("Confirm waiver"), undefined);
+  button("Approve").props.onClick();
+  await button("Confirm waiver").props.onClick();
+  assert.deepEqual(approvals, [{ cardId: item.id, verb: "review-waiver", previewHash: "vacant" }]);
+  assert.match(waiverDetails(), /Reserved.*8:00 AM ET/);
+  assert.match(JSON.stringify(render()), /The waiver preview changed/);
+  assert.equal(button("Approve"), undefined);
+  assert.equal(button("Confirm waiver"), undefined);
+});
+
+test("catch-up card presents the reviewed refs and WIP and keeps a paused action retryable", async (t) => {
+  const now = Date.now();
+  const item = {
+    id: "ny-catchup", kind: "action", ask: "Catch up shared main", squad: "alpha", lane: "desk", ts: now,
+    action: { verb: "catch-up-shared-main", args: { repoPath: "/projects/Alpha" } },
+  };
+  const target = {
+    path: "/projects/Alpha", tip: "a".repeat(40), targetSha: "b".repeat(40), recoveryRef: "recovery/fixture",
+    wip: [{ status: " M", path: "draft.txt" }],
+  };
+  const preview = { cardId: item.id, verb: item.action.verb, targets: [target], previewHash: "first", blocked: null };
+  const fresh = { ...preview, previewHash: "second", targets: [{ ...target, tip: "c".repeat(40) }] };
+  const approvals = [];
+  let previewResponse = preview;
+  t.mock.method(globalThis, "fetch", async (url, options) => {
+    if (url === "/__vibesquad/decisions") return { ok: true, json: async () => ({ items: [item] }) };
+    if (url.startsWith("/__vibesquad/owner-actions/preview")) return { ok: true, json: async () => ({ preview: previewResponse }) };
+    if (url === "/__vibesquad/owner-actions/run") {
+      approvals.push(JSON.parse(options.body));
+      return approvals.length === 1
+        ? { ok: false, json: async () => ({ code: "OWNER_ACTION_STALE", preview: fresh }) }
+        : { ok: true, json: async () => ({ retryReason: "catch-up-paused", result: { message: "Resolve the conflict before retrying." } }) };
+    }
+    return { ok: true, json: async () => [] };
+  });
+  t.after(() => {
+    for (const slot of hs.slots) slot?.cleanup?.();
+    hs.slots = [];
+    resetDecisionStoreForTest();
+  });
+  hs.i = 0;
+  hs.slots = [];
+  const views = [squad("alpha", "Alpha")];
+  await refreshDecisions();
+  const desk = BoringDecisionDesk({ views, now, scope: useDecisionScope(views, [], null) });
+  const card = byId(desk, `boring-decision-card-${item.id}`);
+  const action = React.Children.toArray(card.props.children).find((node) => node.props?.onCatchUp);
+  assert.ok(action);
+  hs.slots = [];
+  function render() {
+    hs.i = 0;
+    return action.type({ ...action.props, onCatchUp: () => assert.fail("A paused catch-up must stay on its card") });
+  }
+  const button = (name) => walk(render(), (node) => node.type === "button" && node.props.children === name)[0];
+  const markup = () => JSON.stringify(render());
+
+  await button("Review catch-up").props.onClick();
+  for (const field of [target.path, target.tip, target.targetSha, target.recoveryRef, "draft.txt"]) assert.ok(markup().includes(field));
+  button("Approve").props.onClick();
+  assert.ok(markup().indexOf("Confirm catch-up") < markup().indexOf("Work in progress"));
+  assert.equal(approvals.length, 0);
+  button("Cancel").props.onClick();
+  assert.ok(button("Approve"));
+  button("Approve").props.onClick();
+  await button("Confirm catch-up").props.onClick();
+  assert.ok(markup().includes(fresh.targets[0].tip));
+  assert.match(markup(), /Review the updated preview before approving/);
+  assert.equal(button("Confirm catch-up"), undefined);
+  button("Approve").props.onClick();
+  await button("Confirm catch-up").props.onClick();
+  assert.deepEqual(approvals.map(({ previewHash }) => previewHash), ["first", "second"]);
+  assert.match(markup(), /Resolve the conflict before retrying/);
+  previewResponse = { ...fresh, blocked: "The main checkout has staged changes." };
+  await button("Review catch-up").props.onClick();
+  assert.match(markup(), /main checkout has staged changes/);
+  assert.ok(button("Refresh preview"));
+  assert.equal(button("Approve"), undefined);
 });

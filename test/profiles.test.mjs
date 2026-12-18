@@ -839,11 +839,13 @@ test("R16 cite-don't-rehash rule: same text in the shared prefix of all three so
 });
 
 test("R17 shared-main-checkout rule: same text in the shared prefix of all three sources, after R16", () => {
-  const RULE = "- R17 (Main checkout is shared): Workers never run git writes (reset, checkout/restore of files, clean, stash, commit, merge, rebase) in a repo's main checkout; other agents' uncommitted edits live there. Before any git write: cd <your worktree> || exit, then check pwd. Leads merge in the main checkout only with a clean tree they own.";
+  const RULE = "- R17 (Main checkout is shared): Workers never run git writes (reset, checkout/restore of files, clean, stash, commit, merge, rebase) in a repo's main checkout; other agents' uncommitted edits live there. Before any git write: cd <your worktree> || exit, then check pwd. All agents make ordinary commits in a linked worktree (vs worktree create <unit>). Leads may start a merge in a clean main checkout they own and finish it with git commit while MERGE_HEAD exists.";
   assert.ok(SHARED_NOTE_PREFIX.includes(RULE), "server SHARED_NOTE_PREFIX missing R17");
   assert.ok(SHARED_NOTE_PREFIX.indexOf("R16 (Cite, don't rehash)") < SHARED_NOTE_PREFIX.indexOf(RULE));
   for (const p of PACK) assert.ok(p.notes.includes(RULE), `${p.name}: note missing R17`);
   const root = resolve(import.meta.dirname, "..");
+  const exported = JSON.parse(readFileSync(join(root, "docs/profiles/vibesquad-profiles-pack.json"), "utf8"));
+  for (const p of exported.profiles) assert.ok(p.notes.includes(RULE), `${p.name}: exported note missing R17`);
   for (const rel of ["src/profiles.ts", "server/hooks/agent-duties.ts"]) {
     const src = readFileSync(join(root, rel), "utf8").replace(/\\(['"])/g, "$1");
     assert.ok(src.includes(RULE), `${rel}: missing R17`);

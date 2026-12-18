@@ -1,3 +1,4 @@
+import { type HandoffDraft, type OpenSuccessor } from "./handoffDraft";
 import { focusInboxCard, refreshInboxCards, useInboxCards } from "./IdeaInbox";
 import { ApplyToPromiseSheet } from "./ApplyToPromiseSheet";
 import { FIRST_RUN_DONE_KEY, FirstRunModal, fetchFirstRunStatus, type FirstRunStatus } from "./FirstRunModal";
@@ -1547,7 +1548,7 @@ export function App() {
     const id = setInterval(() => void loadUpdaterStatus(), 60_000);
     return () => clearInterval(id);
   }, []);
-  const [successor, setSuccessor] = useState<{ id: string; profileName?: string } | null>(null);
+  const [successor, setSuccessor] = useState<{ id: string; profileName?: string; draft?: HandoffDraft } | null>(null);
   const [teamId, setTeamId] = useState(() => parseUrlState(location.search).team ?? (getRestoreLastView() ? localStorage.getItem("vs.team") : null) ?? views[0]?.team.id ?? "efi");
   const { needsSetup: profilesNeedSetup, setupDismissed: profilesSetupDismissed } = useProfiles();
   const [collapsedTeams, setCollapsedTeams] = useState<Set<string>>(() => readCollapsedTeams());
@@ -2097,7 +2098,7 @@ export function App() {
     }
     onAgent(m.team.id, m.agent.id);
   }, [vibe, onAgent]);
-  const paneSuccessor = useCallback((id: string, profileName?: string) => setSuccessor({ id, profileName }), []);
+  const paneSuccessor = useCallback<OpenSuccessor>((id, profileName, draft) => setSuccessor({ id, profileName, draft }), []);
 
   // Entering focus with nothing open shows the team's brainstorm or lead (opens it; never spawns).
   const defaultFocusAgentId =
@@ -2204,6 +2205,7 @@ export function App() {
           view={views.find((v) => v.team.id === successorLead.team.id) ?? view!}
           lead={successorLead}
           initialProfileName={successor?.profileName}
+          draft={successor?.draft}
           onClose={() => setSuccessor(null)}
           onCreated={selectAgent}
         />

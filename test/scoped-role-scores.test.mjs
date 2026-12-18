@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { priceFor } from "../runner/adapters/pricing.mjs";
 import {
-  DEFAULT_TIER_LADDER, ROLE_KEYS, ROLE_PROVIDER_CHAINS, effectiveRoleScore, modelRows, registryRow, validateModelRegistry,
+  DEFAULT_TIER_LADDER, ROLE_KEYS, ROLE_PROVIDER_CHAINS, compareRoleRank, effectiveRoleScore, modelRows, registryRow, validateModelRegistry,
 } from "../server/provider-registry.mjs";
 import { roleRungs, rankRoleWalk, rankSpill } from "../server/headroom-spill.mjs";
 import { ROLE_TABLE, resolveRoute } from "../server/role-route.mjs";
@@ -11,6 +11,7 @@ import { normalizeRoles } from "../server/profiles-v2.mjs";
 import { effectiveWalkOrder, landingPick } from "../src/roleSpawn.ts";
 
 const normal = { stakes: "normal", tier: "mid" };
+const cell = "implement|normal|mid";
 const role = "implement";
 const gemini = "antigravity-cli";
 const go = "opencode-go";
@@ -20,13 +21,15 @@ const sonnet = "claude-sonnet-5-5";
 const carbon = "gemini-4-carbon";
 const now = Date.parse("2026-12-16T20:13:45.942Z");
 
+const cells = line => line.split("|").slice(1, -1).map(s => s.replaceAll("`", "").trim());
+
 test("reviewed 1216 table covers every supported pair and exact primary and web anchors", () => {
   const path = "docs/lanes/usage/MODEL_RESEARCH_1216.md";
   const lines = readFileSync(new URL("../" + path, import.meta.url), "utf8").split(/\r?\n/);
-  const cells = line => line.split("|").slice(1, -1).map(s => s.replaceAll("`", "").trim());
   const proposals = lines.slice(176, 273).map(cells);
   const anchors = lines.slice(276, 291).map(cells);
   const pairs = modelRows().flatMap(row => {
+    if (row.scoreSource?.startsWith("docs/lanes/usage/MODEL_RESEARCH_1218.md#")) return [];
     const supported = ROLE_KEYS.filter(key => row.status === "active" &&
       row.bestRoles.some(b => b.role === "*" || b.role === key));
     assert.deepEqual(Object.keys(row.roleScores ?? {}).sort(), supported.sort(), row.id);
@@ -53,14 +56,34 @@ test("reviewed 1216 table covers every supported pair and exact primary and web 
   }
 });
 
+test("1218 xAI web priors match exactly the ten researched cells without measured scores", () => {
+  const path = "docs/lanes/usage/MODEL_RESEARCH_1218.md";
+  const lines = readFileSync(new URL("../" + path, import.meta.url), "utf8").split(/\r?\n/);
+  const proposals = lines.slice(46, 56).map(cells);
+  const rows = modelRows().filter(row => row.id.startsWith("xai/"));
+  assert.equal(rows.flatMap(row => Object.keys(row.roleScores ?? {})).length, 10);
+  for (const [id, role, score, basis, n, asOf] of proposals) {
+    const row = registryRow(id);
+    assert.ok(["watch", "off"].includes(row.status));
+    assert.equal(row.measuredScores, undefined);
+    assert.equal(row.scoreSource, path + "#L" + (47 + proposals.findIndex(([model]) => model === id)));
+    assert.deepEqual(effectiveRoleScore(row, role, normal),
+      { score: Number(score), basis, n: Number(n), asOf, scoreSource: row.scoreSource }, id + "/" + role);
+  }
+});
+
 test("only normal/mid Implement uses the measured cohort, including through effort aliases", () => {
+  assert.deepEqual(modelRows().filter(row => row.measuredScores).map(row => row.id).sort(), [sonnet, carbon, neon]);
   for (const [id, score, n, prior, date] of [
     [neon, 87, 64, 86, "2026-11-18"], [sonnet, 82, 277, 85, "2026-09-28"], [carbon, 69, 40, 68, "2026-11-10"],
   ]) {
     const row = registryRow(id);
+    assert.deepEqual(Object.keys(row.measuredScores), [cell]);
+    assert.equal(row.implementNormalMid, row.measuredScores[cell]);
     assert.deepEqual(effectiveRoleScore(row, role, normal),
       { score, n, basis: "measured", asOf: "2026-12-16", scoreSource: row.scoreSource });
     for (const scope of [undefined, { tier: "mid" }, { stakes: "normal" }, { ...normal, requestedTier: "top" },
+      { ...normal, stakes: ["normal"] }, { ...normal, tier: ["mid"] },
       { ...normal, stakes: "mechanical" }, { ...normal, tier: "cheap" }, { ...normal, tier: "top" },
       { stakes: "tierA-security", tier: "top" }, { stakes: "tierA-invariant", tier: "top" }]) {
       assert.deepEqual(effectiveRoleScore(registryRow(id + "[high]"), role, scope),
@@ -70,6 +93,33 @@ test("only normal/mid Implement uses the measured cohort, including through effo
   assert.equal(effectiveRoleScore(registryRow(sonnet + "-medium"), role, normal).score, 85);
   assert.equal(effectiveRoleScore(registryRow("gemini-4-neon-low"), role, { stakes: "mechanical", tier: "cheap" }).score, 86);
   assert.deepEqual(roleRungs(gemini, "mid", role, { model: carbon }, normal), []);
+});
+
+test("changing the Implement measurement cannot reorder static, Tier A or mechanical comparisons", () => {
+  const rows = modelRows().filter(row => row.status === "active");
+  // Force a rank reversal in the measured cell so a leak also breaks the order outside it.
+  const order = (key, scope, score) => rows.map(row => ({
+    ...scope, row: row.id === neon
+      ? { ...row, measuredScores: { [cell]: { ...row.measuredScores[cell], score } } }
+      : row,
+  })).sort((a, b) => compareRoleRank(a, b, key)).map(c => c.row.id);
+  assert.notDeepEqual(order(role, normal, 0), order(role, normal, 100));
+  for (const scope of [{}, { stakes: "tierA-invariant", tier: "top" }, { stakes: "tierA-security", tier: "top" },
+    { stakes: "mechanical", tier: "cheap" }, { ...normal, requestedTier: "cheap" }]) {
+    assert.equal(effectiveRoleScore(registryRow(neon), role, scope).score, 86);
+    for (const key of ROLE_KEYS) assert.deepEqual(order(key, scope, 0), order(key, scope, 100), key);
+  }
+});
+
+test("a second cell in a fixture selects only its own role, stakes and requested tier", () => {
+  const row = registryRow(neon);
+  const measured = { ...row.measuredScores[cell], score: 95 };
+  const fixture = { ...row, measuredScores: { ...row.measuredScores, "review|normal|mid": measured } };
+  assert.equal(effectiveRoleScore(fixture, "review", normal).score, 95);
+  assert.equal(effectiveRoleScore(fixture, role, normal).score, 87);
+  for (const scope of [{ ...normal, stakes: "mechanical" }, { ...normal, tier: "top" }, { ...normal, requestedTier: "top" }]) {
+    assert.equal(effectiveRoleScore(fixture, "review", scope).score, row.roleScores.review.score);
+  }
 });
 
 test("rung, walk, spill and UI agree on the qualified cell and on cross-tier fallback", () => {
@@ -98,17 +148,33 @@ test("rung, walk, spill and UI agree on the qualified cell and on cross-tier fal
 
 test("scoped evidence requires a valid measurement, distinct anchor and web baseline", () => {
   const row = registryRow(neon);
+  const entry = row.measuredScores[cell];
   const check = patch => validateModelRegistry({
     priceFor, rows: [{ ...row, ...patch }], chains: {}, ladder: {}, tiers: {}, modelIdsSource: "", disabledProviders: [], now,
   });
   assert.deepEqual(check({}), []);
+  const withCell = (key, patch) => ({ measuredScores: { [key]: { ...entry, ...patch } } });
+  assert.deepEqual(check(withCell(cell, { n: 20 })), []);
+  const second = patch => ({ measuredScores: { ...row.measuredScores, "review|normal|mid": { ...entry, ...patch } } });
+  assert.deepEqual(check(second({})), []);
+  assert.match(check(second({ n: 19 })).join(), /review\|normal\|mid.*n>=20/);
   for (const patch of [{ n: 19 }, { n: 0, basis: "web" }, { score: 101 }, { asOf: "2026-02-29" }]) {
-    assert.match(check({ implementNormalMid: { ...row.implementNormalMid, ...patch } }).join(), /implementNormalMid/);
+    assert.match(check(withCell(cell, patch)).join(), /measuredScores/);
+  }
+  for (const key of ["implement|normal", cell + "|", "unknown|normal|mid", "implement|wrong|mid", "implement|normal|wrong"]) {
+    assert.match(check(withCell(key)).join(), /expected role\|stakes\|tier/);
+  }
+  for (const measuredScores of [undefined, null, [], {}]) {
+    assert.match(check({ measuredScores }).join(), /non-empty cell map/);
+  }
+  for (const scoreSource of [undefined, registryRow(sonnet).scoreSource, row.scoreSource.replace("#L21", "#L99999")]) {
+    assert.match(check({ scoreSource }).join(), /scoreSource/);
   }
   for (const webScoreSource of [undefined, row.scoreSource, registryRow(sonnet).webScoreSource]) {
     assert.match(check({ webScoreSource }).join(), /webScoreSource/);
   }
-  assert.match(check({ roleScores: { implement: row.implementNormalMid } }).join(), /implementNormalMid/);
+  assert.match(check({ roleScores: { implement: entry } }).join(), /web prior/);
+  assert.match(check({ roleScores: { review: row.roleScores.review } }).join(), /web prior/);
 });
 
 test("on load only an exact previous default adopts the new Implement order", () => {

@@ -257,24 +257,27 @@ function guestOutputBuffer() {
   };
 }
 
-async function runGuestCli(entry, model, { prompt, spawnImpl, signal }) {
+// Check the final prompt including any caller framing, before staging credentials.
+export const GUEST_ARGV_LIMIT = 96_000;
+export function guestPromptRefusal(seat, input, capOpts) {
+  const spec = guestEntry(seat, capOpts)?.oneShotGuest;
+  if (spec?.kind !== "cli" || !spec.args.includes("{prompt}")) return;
+  if (input.includes("\0")) return "This seat's CLI prompt cannot contain a NUL byte";
+  if (input.length > GUEST_ARGV_LIMIT) return "Prompt exceeds this seat's 96,000-character CLI limit";
+  if (process.platform === "win32") {
+    if (input.length + (input.match(/["\\]/g)?.length ?? 0) > 28_000)
+      return "Prompt exceeds this seat's 28,000-character Windows CLI limit after escaping";
+  } else if (Buffer.byteLength(input) > GUEST_ARGV_LIMIT) {
+    return "Prompt exceeds this seat's 96,000-byte UTF-8 CLI limit";
+  }
+}
+
+async function runGuestCli(entry, model, { prompt, spawnImpl, signal, onDispatch }) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   const spec = entry.oneShotGuest;
   const cmd = spec.cli ?? entry.cli;
   const input = String(prompt ?? "");
   const argvPrompt = spec.args.includes("{prompt}");
-  // G1 only probed argv for agy. Refuse unsafe arguments before staging credentials.
-  if (argvPrompt) {
-    if (input.includes("\0")) throw new Error("This seat's CLI prompt cannot contain a NUL byte");
-    if (input.length > 96_000) throw new Error("Prompt exceeds this seat's 96,000-character CLI limit");
-    if (process.platform === "win32") {
-      if (input.length + (input.match(/["\\]/g)?.length ?? 0) > 28_000) {
-        throw new Error("Prompt exceeds this seat's 28,000-character Windows CLI limit after escaping");
-      }
-    } else if (Buffer.byteLength(input) > 96_000) {
-      throw new Error("Prompt exceeds this seat's 96,000-byte UTF-8 CLI limit");
-    }
-  }
   const args = spec.args.map(arg => arg === "{model}" ? model : arg === "{prompt}" ? input : arg);
   const stdin = argvPrompt ? "" : input;
   const root = mkdtempSync(join(tmpdir(), "vs-guest-"));
@@ -289,6 +292,8 @@ async function runGuestCli(entry, model, { prompt, spawnImpl, signal }) {
       cwd, env: guestEnv(spec, home),
       ...(spawnImpl ? { resolved: { file: cmd, args: [] } } : {}),
     }, spawnImpl);
+    if (child.pid) onDispatch();
+    else child.once("spawn", onDispatch);
     return await new Promise((resolve, reject) => {
       const out = guestOutputBuffer();
       let err = "";
@@ -323,11 +328,12 @@ async function runGuestCli(entry, model, { prompt, spawnImpl, signal }) {
   }
 }
 
-async function runGuestHttp(entry, model, { prompt, fetchImpl, signal }) {
+async function runGuestHttp(entry, model, { prompt, fetchImpl, signal, onDispatch }) {
   if (!fetchImpl && underTestRunner()) throw new Error("refusing real guest HTTP under a test runner");
   const spec = entry.oneShotGuest;
   // Local routes may point at a compatibility endpoint. Native chat lives outside /v1.
   const base = (process.env[entry.baseUrlEnv]?.trim() || entry.defaultBaseUrl).replace(/\/+$/, "").replace(/\/v1$/, "");
+  onDispatch();
   const response = await (fetchImpl ?? globalThis.fetch)(base + spec.path, {
     method: "POST", signal, redirect: "error", headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ model: model.slice(model.indexOf("/") + 1), stream: false, messages: [{ role: "user", content: prompt }] }),
@@ -355,12 +361,16 @@ async function runGuestHttp(entry, model, { prompt, fetchImpl, signal }) {
 export async function runGuestSeat(guest, { prompt, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, capOpts, baseHome, teamId, laneId } = {}) {
   const started = Date.now();
   const seat = findSeat(guest, capOpts);
-  if (!seat?.available) return { ok: false, error: seat?.reason ?? "unknown guest seat", ms: 0 };
+  if (!seat?.available) return { ok: false, dispatched: false, error: seat?.reason ?? "unknown guest seat", ms: 0 };
+  prompt = String(prompt ?? "");
+  const refusal = guestPromptRefusal(seat, prompt, capOpts);
+  if (refusal) return { ok: false, dispatched: false, promptRefused: true, error: refusal, ms: 0 };
   const entry = guestEntry(seat, capOpts);
   const timer = new AbortController();
   const stop = signal ? AbortSignal.any([timer.signal, signal]) : timer.signal;
   const timeout = setTimeout(() => timer.abort(), timeoutMs);
-  let meter;
+  let meter, dispatched = false;
+  const onDispatch = () => { dispatched = true; };
   try {
     stop.throwIfAborted();
     const pool = budgetPool(seat.provider, seat.model);
@@ -370,7 +380,7 @@ export async function runGuestSeat(guest, { prompt, spawnImpl, fetchImpl, timeou
     // failed terminal write must leave an unknown charge in the usage fold.
     if (pool) meter = startGuestMeter({ teamId, laneId, seat, baseHome });
     const run = entry.oneShotGuest.kind === "cli" ? runGuestCli : runGuestHttp;
-    const text = await run(entry, seat.model, { prompt, spawnImpl, fetchImpl, signal: stop });
+    const text = await run(entry, seat.model, { prompt, spawnImpl, fetchImpl, signal: stop, onDispatch });
     stop.throwIfAborted();
     const parserKind = entry.oneShotGuest.parserKind;
     if (meter) {
@@ -387,7 +397,7 @@ export async function runGuestSeat(guest, { prompt, spawnImpl, fetchImpl, timeou
     try { meter?.(); } catch { /* keep the original error */ }
     const timedOut = timer.signal.aborted;
     const error = timedOut ? `timed out after ${timeoutMs}ms` : String(e?.message ?? e);
-    return { ok: false, timedOut, error, ms: Date.now() - started };
+    return { ok: false, dispatched, timedOut, error, ms: Date.now() - started };
   } finally {
     clearTimeout(timeout);
   }

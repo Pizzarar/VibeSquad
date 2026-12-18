@@ -15,6 +15,7 @@ import { gitCheckoutKind, isManagedScratchCheckout } from "../server/git-refs-fs
 import { createPlugin } from "../server/hooks/agent-duties.ts";
 import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { DEFAULT_PACK_PROFILES } from "../server/profiles.mjs";
+import { inspectReview, promiseWriters } from "../server/review-risk.mjs";
 import { ALLOW_MAIN_CHECKOUT_ENV, ALLOW_MAIN_CHECKOUT_LABEL, isWriterRole } from "../server/spawn-route.mjs";
 import { createManagedWorktree } from "../server/team-worktrees.mjs";
 import { createSchedulesStore } from "../server/schedules.mjs";
@@ -87,6 +88,44 @@ function makeToolCtx({ vsHome, cwd, identity = { agentId: "rn-lead1", team: "mer
   });
   return { ctx, creates };
 }
+
+test("idea-2781: the Tier A HTTP 500 message reaches both spawn callers", async t => {
+  const fx = makeGitFixture();
+  t.after(fx.cleanup);
+  writeFileSync(join(fx.worktree, "tokens.ts"), "// Tier A path fixture\n");
+  git(fx.worktree, "add", "tokens.ts");
+  git(fx.worktree, "commit", "-qm", "unrecorded work");
+  const sha = git(fx.worktree, "rev-parse", "HEAD").slice(0, 8);
+  const caller = { id: "rn-lead1", token: "test-token" };
+  const backend = {
+    async createAgent({ config: { cwd }, labels }) {
+      await promiseWriters(cwd, labels, await inspectReview(cwd, labels), []);
+      assert.fail("An unexplained commit must refuse the spawn");
+    },
+  };
+  const { ctx } = makeToolCtx({ vsHome: fx.root, cwd: fx.worktree });
+  ctx.exp14 = false;
+  ctx.withBackend = async (_opts, fn) => fn({
+    createAgent: body => spawnViaVsServer(body, caller, {
+      env: { VIBESQUAD_PORT: "1" },
+      fetchImpl: (_url, req) => handleRunnerApi({ url: "/__vibesquad/runner/spawn", method: req.method }, {}, {
+        backend,
+        caller: { kind: "agent", ...caller },
+        readBody: async () => JSON.parse(req.body),
+        sendJson: (_res, status, json) => Response.json(json, { status }),
+      }),
+    }),
+  });
+  const expected = `500: VS server spawn refused: Unexplained Tier A commit or missing writer history\n${sha} ("tokens.ts") — no writer history at all\nHint: recover the writer run history or have a recorded writer redo the work, then retry the Review spawn.`;
+  const mcp = await handleMessage(ctx, {
+    jsonrpc: "2.0", id: 1, method: "tools/call",
+    params: { name: "spawn_worker", arguments: { title: "Review", profile: "Review", prompt: "Review the branch" } },
+  });
+  assert.equal(mcp.result.isError, true);
+  assert.equal(mcp.result.content[0].text, expected);
+  await assert.rejects(runAgentVerb("spawn", parseArgs(["--title", "Review", "--profile", "Review", "--prompt", "Review the branch"]), ctx),
+    { message: expected });
+});
 
 function makeHookHarness({ vsHome, usage = [], cappedProviders = {} } = {}) {
   const teamsFile = join(vsHome, "teams.json");
@@ -338,7 +377,7 @@ test("idea-1331: before(agent.create) refuses writer spawns in main checkouts (i
 
   // Read-only roles in main checkout -> ok (including Planner - Sonnet under failover).
   for (const profile of ["Review", "Pre-check", "UX Review", "Planner", "Planner - Sonnet"]) {
-    const out = await h.runBefore({ cwd: fx.repo, profile }, { labels: { role: "worker", profile } });
+    const out = await h.runBefore({ cwd: fx.repo, profile }, { labels: { role: "worker", profile, ...(/Review/.test(profile) && { writer: "claude" }) } });
     assert.ok(out.config, `${profile} allowed in main checkout`);
   }
 
