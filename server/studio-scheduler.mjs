@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { evaluateVerdictGate, GATE_EXIT } from "./verdict.mjs";
+import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "./verdict.mjs";
 import { repoRoot, resolveInRepo } from "./push-guard.mjs";
 import { laneWorkingDir } from "./brief-path.mjs";
 import { inspectReview, verifyReview } from "./review-risk.mjs";
@@ -665,10 +665,8 @@ async function unitReview(d, step, agent, backend) {
   const base = step.reviewBase ?? d.base;
   if (agent.labels["vs.review-base"] !== base || agent.labels["vs.review-tip"] !== step.tip)
     refuseDispatch("STALE_VERDICT");
-  // sync-runtime loads the scheduler without the CLI modules used by MCP.
-  const { lastAssistantText } = await import("./mcp/tools.mjs");
   const timeline = await backend.fetchAgentTimeline(agent.id, { direction: "tail", projection: "projected" });
-  const lastMessage = lastAssistantText(timeline, Infinity);
+  const lastMessage = reviewTurnText(timeline) ?? "";
   const gate = evaluateVerdictGate({ agent, lastMessage, tip: step.tip, branch: d.branch });
   if (gate.code === GATE_EXIT.noVerdict) return { outcome: "unparseable" };
   const { review } = gate;

@@ -32,7 +32,7 @@ const { Runner } = await import("../runner/runner.mjs");
 const { createServer: createRunnerServer, writeDiscovery } = await import("../runner/server.mjs");
 const { RunnerClient } = await import("../server/backend/runner-client.mjs");
 const { RunnerBackend } = await import("../server/backend/runner-backend.mjs");
-const { createVibesquadMiddleware, verbatimDigestText } = await import("../server/vibesquad-api.mjs");
+const { createVibesquadMiddleware, digestLogRecord, verbatimDigestText } = await import("../server/vibesquad-api.mjs");
 const { STANDING_RULES, renderLessonsDigest } = await import("../server/lessons.mjs");
 const { classifyItem, itemVerdict, verdictBlock } = await import("../server/watch-sets.mjs");
 const { resolveInRepo } = await import("../server/push-guard.mjs");
@@ -363,6 +363,41 @@ test("idea-883 /vs-log: only a digest of a reviewer gets the server-attested `ve
   else assert.equal(r.status, 403, JSON.stringify(body));
 });
 
+test("idea-2804: digest reads only final-turn assistant rows and refetches a cut-off review before attesting", async () => {
+  const pass = "VERDICT: PASS 0/0/0/1 e5548595";
+  const fail = "FAIL 1/0/0 e5548595";
+  const assistant = text => ({ item: { type: "assistant_message", text } });
+  const prompt = { item: { type: "user_message", text: fail } };
+  const tool = { item: { type: "tool_call", text: fail } };
+  const digest = (entries, profile = "Review", truncated = false) =>
+    digestLogRecord({ digest: true, digestFor: "rn-split" }, "done", "PASS: checked", {
+      fetchAgent: async () => ({ labels: { profile } }),
+      fetchAgentTimeline: async (_id, { limit }) => ({
+        entries: limit ? entries.slice(-limit) : entries,
+        hasOlder: truncated || entries.length > limit,
+      }),
+    });
+  const split = [assistant(fail), prompt, assistant(pass), tool,
+    { item: { type: "reasoning", text: fail } }, assistant("Tests passed.")];
+  const record = await digest(split);
+  assert.equal(record.text, pass + " reviewer=Review — checked");
+  assert.equal(record.verdict.line, pass);
+  assert.equal((await digest(split, "Implement")).verdict, null);
+  const long = [prompt, assistant(fail), ...Array(400).fill(tool), assistant(pass)];
+  assert.equal((await digest(long)).verdict.line, fail);
+  assert.equal((await digest(long.slice(2), "Review", true)).verdict, null);
+  for (const entries of [
+    [assistant(pass), prompt, tool],
+    [{ ...assistant(pass), turnEnd: true }, assistant("Next turn")],
+    [{ ...assistant(pass), turnId: "a" }, { ...assistant("Next turn"), turnId: "b" }],
+    [prompt, assistant("PASS 0/0/1 e554"), tool, assistant("8595")],
+  ]) {
+    const missing = await digest(entries);
+    assert.equal(missing.verdict, null);
+    assert.match(missing.text, /^NO-VERDICT:/);
+  }
+});
+
 test("verbatimDigestText: non-digest callers and non-done types pass through; an unreadable worker report is marked UNVERIFIED", async () => {
   assert.equal(await verbatimDigestText({ id: "rn-x", role: "worker" }, "done", "PASS: x", backend), "PASS: x");
   assert.equal(await verbatimDigestText({ id: "rn-d", digest: true, digestFor: "rn-w" }, "metric", "m", backend), "m");
@@ -627,7 +662,7 @@ test("vs verdict (idea-177 L1): a verdict message buried under a long tool tail 
       fetchAgent: async () => ({ agent: { id: "rn-r", title: "Review", labels: { profile: "Review - Gemini" } } }),
       // honours `limit` like the real backend: only the newest N entries
       fetchAgentTimeline: async (_id, opts = {}) => {
-        const all = [...(msg ? [{ item: { type: "assistant_message", text: msg } }] : []), ...tail];
+        const all = Array.isArray(msg) ? msg : [...(msg ? [{ item: { type: "assistant_message", text: msg } }] : []), ...tail];
         return { entries: Number(opts.limit) > 0 ? all.slice(-Number(opts.limit)) : all };
       },
     }),
@@ -636,6 +671,13 @@ test("vs verdict (idea-177 L1): a verdict message buried under a long tool tail 
   const ok = await run(`PASS 0/0/0 ${tip.slice(0, 7)}`);
   assert.equal(ok.code, 0, ok.err);
   assert.equal((await run("")).code, GATE_EXIT.noVerdict);
+  const assistant = text => ({ item: { type: "assistant_message", text } });
+  const pass = assistant(`PASS 0/0/0 ${tip}`);
+  const fail = assistant(`FAIL 1/0/0 ${tip}`);
+  const prompt = { item: { type: "user_message", text: "New round" } };
+  assert.equal((await run([fail, prompt, pass, ...tail, assistant("All done.")])).code, GATE_EXIT.pass);
+  assert.equal((await run([prompt, fail, ...tail, pass])).code, GATE_EXIT.fail);
+  assert.equal((await run([pass, prompt, ...tail])).code, GATE_EXIT.noVerdict);
 });
 
 // idea-265: provider transport noise before the verdict line is skipped; the hash/tip rule is unchanged.

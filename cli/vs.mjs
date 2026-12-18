@@ -37,10 +37,10 @@ import { isNeedsYouType, namesLetteredOptions, needsYouWarnings, validateNeedsYo
 export { namesLetteredOptions };
 import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from "../server/brainstorm.mjs";
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
-import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, lastAssistantText, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
+import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { waiverAudited } from "../server/review-waiver.mjs";
 import { verifyReview } from "../server/review-risk.mjs";
-import { evaluateVerdictGate, GATE_EXIT } from "../server/verdict.mjs";
+import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "../server/verdict.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
 import {
@@ -2814,7 +2814,7 @@ function planDigest(file) {
   return "";
 }
 
-/** Only the reviewer's final assistant message is evidence. JSON includes the gate
+/** Only assistant messages in the reviewer's final turn are evidence. JSON includes the gate
  * decision separately because a typed PASS can still be stale or ineligible. */
 export async function commandVerdict(flags, makeContext = createContext, { out = (s) => process.stdout.write(s), err = (s) => process.stderr.write(s), revParse = gitRevParse } = {}) {
   const id = String(flags._[0] ?? "").trim();
@@ -2839,7 +2839,7 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
       rec = await (b.fetchAgent ?? b.getAgent).call(b, cur);
     }
     const tl = await (b.fetchAgentTimeline ?? b.getAgentTimeline).call(b, cur, { direction: "tail", projection: "projected" }); // no limit (as the digest path): a long tool tail must not hide the verdict message
-    return { agent: rec?.agent ?? rec, lastMessage: lastAssistantText(tl, Infinity), readId: cur };
+    return { agent: rec?.agent ?? rec, lastMessage: reviewTurnText(tl) ?? "", readId: cur };
   });
   const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
   const tip = plan ? "" : revParse(branch, cwd);

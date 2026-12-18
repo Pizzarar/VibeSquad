@@ -16,7 +16,7 @@ import { sharedRunnerBackend, isRunnerId, listRunnerAgents, readRunnerCwd, readR
 import { readDiscovery, runnerHome } from "./backend/runner-client.mjs";
 import { bootingHolder } from "../runner/lock.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
-import { attestedVerdict, digestVerdictText, isReviewerAgent, VERDICT_WRITER_CAPABILITY } from "./verdict.mjs";
+import { attestedVerdict, digestVerdictText, isReviewerAgent, reviewTurnText, VERDICT_WRITER_CAPABILITY } from "./verdict.mjs";
 import { drainedLogRefusal, isDrainedFeedback } from "./restart-coord.mjs";
 import { abortRestartRequest, createRestartRequest, formatRequestStatus, readRestartRequest, syncRepoRoot } from "./restart-request.mjs";
 import { isHubLane } from "./lane-pure.mjs";
@@ -558,10 +558,15 @@ export async function digestLogRecord(caller, type, text, backend) {
   const id = String(caller.digestFor);
   try {
     const b = backend ?? sharedRunnerBackend();
-    // idea-308: a windowed tail read (O(tail), not O(log)); only a tail with no assistant reply in it falls back to the full read.
+    // A review needs the entire turn, even when the 400-row tail already contains a PASS.
     const [rec, tail] = await Promise.all([b.fetchAgent(id), b.fetchAgentTimeline(id, { direction: "tail", limit: 400 })]);
-    const tl = tail?.hasOlder && !lastAssistantText(tail, Infinity) ? await b.fetchAgentTimeline(id, { direction: "tail" }) : tail;
     const worker = rec?.agent ?? rec;
+    const reviewer = isReviewerAgent(worker);
+    const read = (page) => reviewer ? reviewTurnText(page) : lastAssistantText(page, Infinity);
+    let workerText = read(tail);
+    if (tail?.hasOlder && (reviewer ? workerText === null : !workerText)) {
+      workerText = read(await b.fetchAgentTimeline(id, { direction: "tail" })) ?? "";
+    }
     const profile = String(worker?.labels?.profile ?? worker?.profile ?? "").trim() || null;
     // R2 (PLAN_PER_ROLES_LADDER_1125): the stamp names the model that actually reviewed (`reviewer=Review · gemini-4-pro`), so a
     // role-name reviewer is not ambiguous; it sits after the verdict prefix (the gate parser never reads it). The attested
@@ -569,8 +574,7 @@ export async function digestLogRecord(caller, type, text, backend) {
     // spawn-time `vs.model` label is only the fallback for a record that carries no model.
     const actualModel = [worker?.model, worker?.labels?.["vs.model"], worker?.labels?.model].map((v) => String(v ?? "").trim()).find(Boolean) ?? "";
     const stamp = profile && actualModel ? `${profile} · ${actualModel}` : profile;
-    const workerText = lastAssistantText(tl, Infinity);
-    const out = digestVerdictText({ workerText, digestText: text, reviewer: isReviewerAgent(worker), profile: stamp }).text;
+    const out = digestVerdictText({ workerText, digestText: text, reviewer, profile: stamp }).text;
     const verdict = attestedVerdict({ worker: { ...worker, id: worker?.id ?? id }, workerText });
     return { text: out, verdict };
   } catch {

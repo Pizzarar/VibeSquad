@@ -140,7 +140,7 @@ import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
 import { redactHostPathTokens } from "../redact-host-paths.mjs";
-import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, VERDICT_PREFIX_SRC } from "../verdict.mjs";
+import { attestedVerdict, digestVerdictText, extractVerdictLine, isReviewerAgent, reviewTurnText, VERDICT_PREFIX_SRC } from "../verdict.mjs";
 import type { WatchDelivery, WatchEngine, WatchEngineOptions, WatchSet } from "../watch-sets.mjs";
 import {
   LEGACY_NEEDS_LABEL,
@@ -4870,6 +4870,20 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       // A host (the Paseo daemon) may restrict on() event names: runner agents only.
     }
 
+    async function lastReviewTurn(paseo: Paseo, id: string, completedOnly = false): Promise<string> {
+      const timeline = paseo.agents.ref(id).timeline;
+      // The hook facade exposes entries only. A full page might cut off an earlier FAIL.
+      const limit = 400;
+      let page = await timeline.refetch({ direction: "tail", limit });
+      let text = reviewTurnText({ hasOlder: page.entries.length >= limit, ...page });
+      if (text === null) {
+        page = await timeline.refetch({ direction: "tail", limit: 0 });
+        text = reviewTurnText(page);
+      }
+      if (completedOnly && !completedTurnText(page.entries)) return "";
+      return text?.trim() ?? "";
+    }
+
     // strict (watch sets): a user_message after the last assistant message means a newer turn began, so that text is stale -> "".
     async function lastAssistantText(paseo: Paseo, id: string, strict = false, completedOnly = false): Promise<string> {
       try {
@@ -4963,7 +4977,6 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           persistDigestedTurn(workerId, null);
           return;
         }
-        const last = await lastAssistantText(paseo, workerId);
         const workerDesc: InlineDigestWorker = {
           id: workerId,
           title: fresh?.title ?? worker.title ?? null,
@@ -4972,6 +4985,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           model: fresh?.model ?? worker.model ?? null,
           labels,
         };
+        const last = isReviewerAgent(workerDesc) ? await lastReviewTurn(paseo, workerId) : await lastAssistantText(paseo, workerId);
         const text = formatInlineDigest(last, workerDesc);
         if (!text) return;
         // idea-524: the lane's live lead already received this exact final (its watch ping or a [done] relay):
@@ -5296,7 +5310,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           asleep: teamAsleep,
           ...watchOpts,
           getAgent: (id: string) => getWatchAgent(paseoApi, id),
-          lastMessage: (id: string, o?: { completedOnly?: boolean }) => (paseoApi ? lastAssistantText(paseoApi, id, true, o?.completedOnly === true) : Promise.resolve("")),
+          lastMessage: async (id, o) => {
+            if (!paseoApi) return "";
+            return o?.reviewer ? lastReviewTurn(paseoApi, id, o.completedOnly) : lastAssistantText(paseoApi, id, true, o?.completedOnly);
+          },
           deliver: (d: WatchDelivery) => deliverWatchPing(d),
           spawnDigest: (d: WatchDelivery) => spawnWatchDigest(paseoApi, d),
           nudge: (id: string, text: string) => nudgeIdleWorker(id, text),
@@ -5978,12 +5995,12 @@ ${detail}` : text, refs: [d.setId] };
       if (entry.type !== "done" || budget <= 0) return null;
       const worker = String(entry.refs?.[0] ?? "").trim();
       if (!worker || worker === entry.agent || worker === "plugin" || worker === "you") return null;
-      const text = await lastAssistantText(paseo, worker);
+      const w = await snap(paseo, worker);
+      const text = isReviewerAgent(w) ? await lastReviewTurn(paseo, worker).catch(() => "") : await lastAssistantText(paseo, worker);
       if (!text) return null;
       const hash = finalHashOf(text);
       // idea-450: this recipient already got this exact final (watch ping first, or a prior relay): never send it twice.
       if (isFinalForwarded(recipient, worker, hash)) return null;
-      const w = await snap(paseo, worker);
       const where = w ? teamOf(w.labels, w.cwd) : null;
       if (where && (await workerSentOwnReport(paseo, worker, teamIdOf(where.team, currentTeams()), Date.parse(entry.ts) || Date.now()))) return null;
       const clean = await redactReportText(text, [w?.cwd]);
@@ -6463,7 +6480,7 @@ ${detail}` : text, refs: [d.setId] };
           if (!worker || worker.archivedAt || isWorkerBusy(worker)) continue;
           const where = teamOf(worker.labels, worker.cwd);
           if (!where || doneLoggedSince(teamIdOf(where.team, currentTeams()), workerId, born)) continue;
-          const last = await lastAssistantText(paseo, workerId);
+          const last = isReviewerAgent(worker) ? await lastReviewTurn(paseo, workerId) : await lastAssistantText(paseo, workerId);
           const text = unverifiedDigestText("orphaned", last, worker);
           if (!text) continue;
           // idea-524: the lane's live lead already received this exact final: a late orphaned UNVERIFIED is a duplicate, skip it.

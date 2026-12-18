@@ -295,6 +295,31 @@ test('idea-2804: a long review ending with both verdict formats logs one atteste
   }
 });
 
+test('idea-2804: inline attestation does not lose an earlier FAIL across a long tool tail and a later PASS', async () => {
+  const workerId = 'rn-w-rev-split';
+  const line = 'FAIL 1/0/0 e5548595';
+  const f = fakeRunner([], workerId, { workerLabels: { profile: 'Review' }, workerFinal: line });
+  const fetch = f.backend.fetchAgentTimeline;
+  f.backend.fetchAgentTimeline = async (id, opts) => {
+    if (id !== workerId) return fetch(id, opts);
+    const { entries } = await fetch(id);
+    entries.push(...Array(400).fill({ item: { type: 'tool_call' } }),
+      { item: { type: 'assistant_message', text: 'PASS 0/0/0 e5548595' } });
+    return { entries: opts?.limit ? entries.slice(-opts.limit) : entries };
+  };
+  const host = await createRunnerHookHost(f.backend, { startWatcher: false, pollMs: 20 });
+  f.setHost(host);
+  try {
+    await host.emit('agent.turn_ended', { agent: await f.backend.getAgent(workerId), turnId: 't1', outcome: { kind: 'completed' } });
+    const entries = teamLog().filter((e) => e.type === 'done' && e.agent === workerId);
+    assert.equal(entries.length, 1);
+    assert.ok(entries[0].text.startsWith(line));
+    assert.equal(entries[0].verdict.line, line);
+  } finally {
+    host.dispose();
+  }
+});
+
 test('(b2) L1: formatInlineDigest and attestedVerdict share the full worker descriptor (top-level profile/role never disagree)', async () => {
   // Top-level profile='Implement' overrides reviewer-shaped title for BOTH formatInlineDigest and attestedVerdict
   const implId = 'rn-w-l1-impl';

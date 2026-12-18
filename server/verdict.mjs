@@ -4,6 +4,7 @@
 // line from the reviewer can authorize a PASS (see reviewVerdict below).
 import { LEGACY_PROFILE_ROLES, legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { LEGACY_PROFILE_ALIASES } from "./profile-aliases.mjs";
+import { coalesceReplies } from "./reply-coalesce.mjs";
 const BOLD = "(?:\\*\\*|__)?";
 /** The bold-tolerant verdict prefix, shared with agent-duties / watch-sets: `VERDICT:`, `**VERDICT:**`, `VERDICT: **…**` (matches empty). */
 export const VERDICT_PREFIX_SRC = `${BOLD}[ \\t]*(?:VERDICT[ \\t]*:[ \\t]*${BOLD}[ \\t]*)?`;
@@ -82,6 +83,30 @@ function profileKind(profile) {
   for (const f of IMPL_FAMILY_SET) if (key === f || key.startsWith(`${f}-`)) return "impl";
   if (REVIEW_PROFILE_RE.test(p)) return "review";
   return null;
+}
+
+/** Assistant evidence for just the latest review turn. A tool call separates
+ * messages, not turns. Never splice two messages into a single verdict line.
+ * A null result means the page may hide earlier evidence (including a FAIL). */
+export function reviewTurnText(timeline) {
+  const entries = Array.isArray(timeline) ? timeline : timeline?.entries ?? [];
+  let start = entries.length;
+  let turnId;
+  while (start > 0) {
+    const e = entries[start - 1];
+    if ((e?.item ?? e)?.type === "user_message") break;
+    if (start < entries.length && e?.turnEnd) break;
+    if (turnId != null && e?.turnId != null && turnId !== e.turnId) break;
+    turnId ??= e?.turnId;
+    start--;
+  }
+  if (!start && timeline?.hasOlder) return null;
+  const parts = [];
+  for (const e of coalesceReplies(entries.slice(start))) {
+    const item = e?.item ?? e;
+    if (item?.type === "assistant_message" && item.text) parts.push(item.text);
+  }
+  return parts.join("\n");
 }
 
 /** Display the first FAIL, otherwise only an unambiguous PASS. */
