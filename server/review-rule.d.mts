@@ -17,6 +17,7 @@ export function writerTokensOf(writers: unknown): unknown[];
 export function reviewRuleFor(writers: string | readonly (string | null | undefined)[] | null | undefined, opts?: { chain?: readonly string[]; ladder?: object; role?: string; routeOf?: (route: string) => string }): ReviewRule;
 export function andList(items: readonly string[]): string;
 export function renderReviewRule(): string;
+export const FINDING_CATEGORIES: readonly ["validation", "docs-scope", "ui", "weak-test", "race-state", "security", "other"];
 export const VERDICT_LINE_NOTE: string;
 export function reviewerDutyText(family: string): string;
 export function planningDocsReviewText(family: string): string;
