@@ -173,3 +173,20 @@ test("scheduler status parsing drops malformed work and rejects other bodies", (
   assert.equal(parseSchedulerStatus(null), null);
   assert.deepEqual(parseSchedulerStatus({ ok: true, work: [work("a", "l", "active"), { workId: 1 }, null] }), { projects: {}, work: [work("a", "l", "active")] });
 });
+
+test("Hold Lane on Home is scoped to the selected card's project (same lane id in two projects)", () => {
+  const HOLD = "/__vibesquad/scheduler/hold";
+  const both = { projects: {}, work: [
+    { ...work("vs-1", "main-game", "queued"), project: "vibesquad" },
+    { ...work("efi-1", "main-game", "active"), project: "efi" },
+    { ...work("efi-2", "main-game", "held"), project: "efi" },
+  ] };
+  const t = holdTargets(both, { projectId: null, laneId: null, workId: "efi-1" });
+  assert.deepEqual(t.lane.place, [{ path: HOLD, body: { workId: "efi-1", reason: "Hold lane (Shell v2)" } }]);
+  assert.deepEqual(t.lane.lift.map(r => r.body.workId), ["efi-2"]);
+  assert.equal(t.lane.label, "main-game in efi");
+  const other = holdTargets(both, { projectId: null, laneId: null, workId: "vs-1" });
+  assert.deepEqual(other.lane.place.map(r => r.body.workId), ["vs-1"]);
+  // No card and no lane: nothing to hold, so a lane can never span projects.
+  assert.equal(holdTargets(both, { projectId: null, laneId: null, workId: null }).lane.disabled, "Open a lane or select a card first");
+});

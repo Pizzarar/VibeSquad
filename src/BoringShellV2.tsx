@@ -78,19 +78,39 @@ async function send(requests: HoldRequest[]) {
 }
 
 const SCOPES: { scope: HoldScope; noun: string }[] = [
-  { scope: "card", noun: "Card" }, { scope: "lane", noun: "Lane" }, { scope: "all", noun: "All" },
+  { scope: "card", noun: "Card" }, { scope: "lane", noun: "Lane cards" }, { scope: "all", noun: "All" },
 ];
 
-function HoldControls({ targets, onDone }: { targets: Record<HoldScope, HoldTarget>; onDone: () => void }) {
+/** A fresh scheduler read, for actions that must not act on the last poll. */
+async function readStatusNow(): Promise<SchedulerStatus> {
+  const response = await fetch(SCHEDULER_STATUS_PATH);
+  const status = response.ok ? parseSchedulerStatus(await response.json().catch(() => null)) : null;
+  if (!status) throw new Error("could not re-read the scheduler");
+  return status;
+}
+
+type Lifting = { scope: HoldScope; label: string; requests: HoldRequest[]; sig: string };
+const liftSig = (t: HoldTarget) => JSON.stringify([t.held, t.label, t.lift]);
+
+function HoldControls({ targets, resolve, onDone }: {
+  targets: Record<HoldScope, HoldTarget>;
+  /** Recomputes the targets from a fresh scheduler read. */
+  resolve: (status: SchedulerStatus) => Record<HoldScope, HoldTarget>;
+  onDone: () => void;
+}) {
   const [busy, setBusy] = useState<HoldScope | null>(null);
-  const [lifting, setLifting] = useState<HoldScope | null>(null);
+  const [lifting, setLifting] = useState<Lifting | null>(null);
   const [error, setError] = useState<string | null>(null);
   const buttons = useRef<Partial<Record<HoldScope, HTMLButtonElement | null>>>({});
   const keep = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => { if (lifting) keep.current?.focus(); }, [lifting]);
+  // The confirmation is about the target it opened on. If the selection, project or held state moves, it closes.
+  useEffect(() => {
+    if (lifting && liftSig(targets[lifting.scope]) !== lifting.sig) setLifting(null);
+  }, [lifting, targets]);
   const closeLift = () => {
-    const scope = lifting;
+    const scope = lifting?.scope;
     setLifting(null);
     if (scope) buttons.current[scope]?.focus();
   };
@@ -98,7 +118,10 @@ function HoldControls({ targets, onDone }: { targets: Record<HoldScope, HoldTarg
     setBusy(scope);
     setError(null);
     try {
-      await send(requests);
+      // Hold Lane acts on the lane as the scheduler has it now, not as the last poll had it.
+      const list = scope === "lane" && verb === "Hold" ? resolve(await readStatusNow()).lane.place : requests;
+      if (!list.length) throw new Error("nothing left to hold");
+      await send(list);
     } catch (e) {
       setError(`${verb} failed: ${e instanceof Error ? e.message : String(e)}`);
     } finally {
@@ -106,30 +129,33 @@ function HoldControls({ targets, onDone }: { targets: Record<HoldScope, HoldTarg
       onDone();
     }
   };
-  const target = lifting ? targets[lifting] : null;
   return (
     <div className="shell-v2-hold" role="group" aria-label="Hold" data-testid="shell-v2-hold"
       onKeyDown={event => { if (event.key === "Escape" && lifting) { event.stopPropagation(); closeLift(); } }}>
       <span className="shell-v2-hold-title" aria-hidden="true">Hold</span>
       {SCOPES.map(({ scope, noun }) => {
         const t = targets[scope];
-        const name = t.held ? `Lift hold: ${noun}` : `Hold ${noun}`;
+        const lane = scope === "lane";
+        const name = t.held ? `Lift hold: ${noun}` : lane ? "Hold lane cards now" : `Hold ${noun}`;
         return (
           <button type="button" key={scope} ref={node => { buttons.current[scope] = node; }} className="shell-v2-hold-button"
             data-testid={`shell-v2-hold-${scope}`} data-held={t.held || undefined} aria-pressed={t.held}
-            aria-label={`${name} (${t.label})`} aria-expanded={t.held ? lifting === scope : undefined}
-            title={t.disabled ?? (t.held ? `${t.label} is held. Lifting asks first.` : `Hold ${t.label} now`)}
+            aria-label={`${name} (${t.label})`} aria-expanded={t.held ? lifting?.scope === scope : undefined}
+            title={t.disabled ?? (t.held ? `${t.label} is held. Lifting asks first.`
+              : lane ? `Holds the cards in ${t.label} that exist right now. Work queued later is not held.` : `Hold ${t.label} now`)}
             disabled={!!t.disabled || busy !== null}
-            // Placing is instant. Lifting opens the confirmation below.
-            onClick={() => (t.held ? setLifting(lifting === scope ? null : scope) : void run(scope, t.place, "Hold"))}>
+            // Placing is instant. Lifting opens the confirmation below, bound to what it shows.
+            onClick={() => (t.held
+              ? setLifting(lifting?.scope === scope ? null : { scope, label: t.label, requests: t.lift, sig: liftSig(t) })
+              : void run(scope, t.place, "Hold"))}>
             {t.held ? `${noun} held` : noun}
           </button>
         );
       })}
-      {target && lifting && (
-        <div className="shell-v2-lift" role="alertdialog" aria-label={`Lift hold on ${target.label}`} data-testid="shell-v2-lift-confirm">
-          <span>Lift the hold on {target.label}? Work can start again.</span>
-          <button type="button" data-testid="shell-v2-lift-yes" onClick={() => { const scope = lifting; closeLift(); void run(scope, target.lift, "Lift"); }}>Lift hold</button>
+      {lifting && (
+        <div className="shell-v2-lift" role="alertdialog" aria-label={`Lift hold on ${lifting.label}`} data-testid="shell-v2-lift-confirm">
+          <span>Lift the hold on {lifting.label}? Work can start again.</span>
+          <button type="button" data-testid="shell-v2-lift-yes" onClick={() => { const l = lifting; closeLift(); void run(l.scope, l.requests, "Lift"); }}>Lift hold</button>
           <button type="button" ref={keep} data-testid="shell-v2-lift-no" onClick={closeLift}>Keep held</button>
         </div>
       )}
@@ -153,13 +179,16 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, owner, fee
   const [selected, setSelected] = useState<string | null>(null);
   const track = promiseTrack(feed.status, project?.id ?? null, stages);
   const work = feed.status?.work.find(w => w.workId === selected && (!project || w.project.toLowerCase() === project.id.toLowerCase())) ?? null;
-  const targets = holdTargets(feed.status, {
+  const targetsFor = (status: SchedulerStatus | null) => holdTargets(status, {
     projectId: project?.id ?? null, projectName: project?.name, laneId, laneName, workId: work?.workId ?? null,
   });
+  const targets = targetsFor(feed.status);
   const projectHeld = targets.all.held;
   const scope = project?.name ?? "all projects";
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
   const empty = track.total === 0;
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const cards = (feed.status?.work ?? []).filter(w => (!project || w.project.toLowerCase() === project.id.toLowerCase()) && w.state !== "done");
   return (
     <section className="shell-v2-frame" data-testid="shell-v2-frame" aria-label="Shell v2">
       <header className="shell-v2-header">
@@ -173,7 +202,7 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, owner, fee
           </span>
         </div>
         {work && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
-        {owner && <HoldControls targets={targets} onDone={feed.refresh} />}
+        {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} />}
         <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>
       </header>
       <div className="shell-v2-track" data-testid="shell-v2-track" data-empty={empty || undefined}>
@@ -207,6 +236,23 @@ export function BoringShellV2({ project, laneId, laneName, laneLabel, owner, fee
                 ) : (
                   <span key={segment.key} className="shell-v2-segment shell-v2-segment-fold" data-tone="done" title={segment.title}>{segment.count} done</span>
                 ))}
+              </div>
+              <div className="shell-v2-picker" onKeyDown={event => { if (event.key === "Escape" && pickerOpen) { event.stopPropagation(); setPickerOpen(false); } }}>
+                <button type="button" className="shell-v2-link" data-testid="shell-v2-picker-toggle" aria-expanded={pickerOpen}
+                  aria-controls="shell-v2-picker-list" onClick={() => setPickerOpen(!pickerOpen)}>Cards ({cards.length})</button>
+                {pickerOpen && (
+                  <ul id="shell-v2-picker-list" className="shell-v2-picker-list" data-testid="shell-v2-picker-list" aria-label="Unresolved Promise cards">
+                    {cards.map(w => (
+                      <li key={w.workId}>
+                        <button type="button" data-testid="shell-v2-picker-item" data-state={w.state} aria-pressed={selected === w.workId}
+                          onClick={() => { setSelected(w.workId); setPickerOpen(false); }}>
+                          <span className="shell-v2-picker-name">{w.nextAction?.trim() || w.promiseRef || w.workId}</span>
+                          <span className="shell-v2-picker-meta">{project ? laneLabel(w.project, w.lane) : `${laneLabel(w.project, w.lane)} · ${w.project}`} · {w.state}</span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </div>
             </>
           )}

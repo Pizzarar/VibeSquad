@@ -119,6 +119,30 @@ html[data-vibe="boring"] .shell-v2-track[data-empty] .shell-v2-track-row { align
 html[data-vibe="boring"] .shell-v2-track[data-empty] .shell-v2-track-title { padding-block-end: 4px; }
 html[data-vibe="boring"] .shell-v2-track-empty { display: grid; justify-items: start; gap: 4px; min-width: 0; padding-block: 4px; color: var(--text-2); }
 
+/* Card picker: every unresolved card by name and state, reachable even when the segments are clipped. */
+html[data-vibe="boring"] .shell-v2-picker { position: relative; flex: none; }
+html[data-vibe="boring"] .shell-v2-picker-list {
+  position: absolute;
+  z-index: 3;
+  inset-block-start: 100%;
+  inset-inline-end: 0;
+  display: grid;
+  gap: 2px;
+  width: min(26rem, calc(100vw - 24px));
+  max-height: min(20rem, 50vh);
+  margin: 4px 0 0;
+  padding: 4px;
+  overflow-y: auto;
+  list-style: none;
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  box-shadow: 0 6px 18px #0004;
+}
+html[data-vibe="boring"] .shell-v2-picker-list button { display: grid; width: 100%; gap: 0; text-align: start; justify-items: start; }
+html[data-vibe="boring"] .shell-v2-picker-meta { color: var(--text-2); font-size: var(--t-small); }
+html[data-vibe="boring"] .shell-v2-picker-list button[aria-pressed="true"] { outline: 2px solid var(--text-1); outline-offset: -1px; }
+
 /* Weird-layer slots (contract for @art U7). Fixed boxes, left empty here. Controls never live inside one. */
 html[data-vibe="boring"] .shell-v2-frame [data-weird-slot] { display: block; flex: none; overflow: hidden; pointer-events: none; }
 html[data-vibe="boring"] .shell-v2-slot-mascot { width: 40px; height: 40px; }
@@ -189,6 +213,9 @@ html[data-vibe="boring"] .station-spend-tokens::before { content: "· "; }
   html[data-vibe="boring"] .shell-v2-hold-title { display: none; }
   html[data-vibe="boring"] .shell-v2-track-row { flex-wrap: wrap; }
   html[data-vibe="boring"] .shell-v2-segments { flex-basis: 100%; }
+  /* The picker list spans the track instead of hanging off the button (which sits at the left edge here). */
+  html[data-vibe="boring"] .shell-v2-picker { position: static; }
+  html[data-vibe="boring"] .shell-v2-picker-list { inset-inline: 12px; width: auto; }
   /* Narrow: the confirmation spans the header instead of hanging off the Hold group. */
   html[data-vibe="boring"] .shell-v2-hold { position: static; }
   html[data-vibe="boring"] .shell-v2-lift,

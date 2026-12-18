@@ -185,7 +185,8 @@ const unhold = (body: HoldRequest["body"]): HoldRequest => ({ path: "/__vibesqua
 
 /**
  * What each Hold control would do right now. Card = one work item, Lane = every holdable work item in the
- * lane (the scheduler has no lane-level hold), All = the project hold. Placing is one request per target and
+ * lane (the scheduler has no lane-level hold, so work queued later is not covered: callers re-read right before
+ * posting), All = the project hold. Placing is one request per target and
  * needs no confirmation; lifting is the caller's job to confirm.
  */
 export function holdTargets(status: SchedulerStatus | null, o: {
@@ -194,8 +195,11 @@ export function holdTargets(status: SchedulerStatus | null, o: {
   const work = workOf(status, o.projectId);
   const card = o.workId ? work.find(w => w.workId === o.workId) : undefined;
   const laneId = o.laneId ?? card?.lane ?? null;
-  const laneName = (o.laneId && o.laneName) || laneId;
-  const laneWork = laneId ? work.filter(w => same(w.lane, laneId)) : [];
+  // On Home (no project) a lane that comes from the selected card belongs to that card's project only.
+  const laneProject = o.projectId ?? card?.project ?? null;
+  const laneBase = (o.laneId && o.laneName) || laneId;
+  const laneName = laneBase && !o.projectId && laneProject ? `${laneBase} in ${laneProject}` : laneBase;
+  const laneWork = laneId ? work.filter(w => same(w.lane, laneId) && (!laneProject || same(w.project, laneProject))) : [];
   const laneOpen = laneWork.filter(w => HOLDABLE.includes(w.state));
   const laneHeld = laneWork.filter(w => w.state === "held");
   const project = o.projectId ? status?.projects[o.projectId.toLowerCase()] : undefined;
