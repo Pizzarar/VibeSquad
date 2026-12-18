@@ -136,3 +136,36 @@ export function createApplyWindow(opts: {
     dispose() { clear(); },
   };
 }
+
+/** True when the owner's reviewed snapshot no longer matches what is on screen (other revision or other proposal). */
+export function isStaleReview(reviewed: ApplyProposal | undefined, proposal: ApplyProposal): boolean {
+  return !!reviewed && (reviewed.id !== proposal.id || reviewed.revision !== proposal.revision);
+}
+
+export type AuthorizeRequest =
+  | { ok: true; path: string; body: { lane: string; team: string; proposalId: string; revision: number } }
+  | { ok: false; error: string };
+
+/** Build the authorize call from the server-verified item; the caller's lane is never used. */
+export function buildAuthorizeRequest(item: ApplyItem, reviewed: ApplyProposal | undefined, teamId: string): AuthorizeRequest {
+  if (reviewed && reviewed.id !== item.proposal.id) return { ok: false, error: "Reviewed proposal differs from the one shown. Review again." };
+  const revision = (reviewed ?? item.proposal).revision;
+  return { ok: true, path: "proposals/authorize", body: { lane: item.laneId, team: teamId, proposalId: item.proposal.id, revision } };
+}
+
+export function buildRevokeRequest(item: ApplyItem, teamId: string) {
+  return { path: "proposals/revoke-authorization", body: { lane: item.laneId, team: teamId, proposalId: item.proposal.id } };
+}
+
+export function laneMismatchNote(callerLane: string | undefined, item: ApplyItem): string {
+  return callerLane && callerLane !== item.laneId ? `Opened from lane ${callerLane}; this proposal belongs to ${item.laneId}.` : "";
+}
+
+/** Latest-wins guard: only the most recently started request may update state. */
+export function createLatest() {
+  let current = 0;
+  return {
+    begin(): () => boolean { const mine = ++current; return () => mine === current; },
+    invalidate() { current++; },
+  };
+}

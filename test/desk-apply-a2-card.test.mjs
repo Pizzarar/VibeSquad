@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { transformSync } from "rolldown/utils";
 import { renderToStaticMarkup } from "react-dom/server";
-import { applyControls, capsText, createApplyWindow, revisionDiff, APPLY_DELAY_MS } from "../src/proposalApplyLogic.ts";
+import { applyControls, buildAuthorizeRequest, buildRevokeRequest, createLatest, isStaleReview, laneMismatchNote, capsText, createApplyWindow, revisionDiff, APPLY_DELAY_MS } from "../src/proposalApplyLogic.ts";
 
 const moduleUrl = (code) => `data:text/javascript,${encodeURIComponent(code)}`;
 function componentUrl(name, imports = {}) {
@@ -154,7 +154,79 @@ test("a failed send is reported once and never retried", async () => {
 });
 
 test("the card posts only to the existing authorize route", () => {
-  const src = readFileSync(new URL("../src/ProposalApplyCard.tsx", import.meta.url), "utf8");
-  const routes = [...src.matchAll(/(?:post|request)(?:<[^>]*>)?\(\s*[`"]([^`"?]+)/g)].map((m) => m[1]);
-  assert.deepEqual([...new Set(routes)].sort(), ["proposals/authorize", "proposals/find", "proposals/revoke-authorization"]);
+  const card = readFileSync(new URL("../src/ProposalApplyCard.tsx", import.meta.url), "utf8");
+  const logic = readFileSync(new URL("../src/proposalApplyLogic.ts", import.meta.url), "utf8");
+  assert.match(card, /request<ApplyItem>\(`proposals\/find\?/);
+  assert.match(card, /post\(req\.path, req\.body\)/);
+  const routes = [...logic.matchAll(/path: "(proposals\/[^"]+)"/g)].map((m) => m[1]);
+  assert.deepEqual([...new Set(routes)].sort(), ["proposals/authorize", "proposals/revoke-authorization"]);
+});
+
+test("authorize body is {proposalId, revision} bound to the reviewed revision, lane from item.laneId", () => {
+  const it = item("none", { revision: 3 });
+  const seen = prop({ revision: 3 });
+  const req = buildAuthorizeRequest(it, seen, "team-x");
+  assert.deepEqual(req, { ok: true, path: "proposals/authorize", body: { lane: "fixture-lane", team: "team-x", proposalId: "prop-fixture1", revision: 3 } });
+  // reviewed r2, server now r3: the request carries r2 so the server rejects it
+  const old = buildAuthorizeRequest(it, prop({ revision: 2 }), "team-x");
+  assert.equal(old.body.revision, 2);
+});
+
+test("apply refuses when the reviewed id differs from the shown proposal", () => {
+  const req = buildAuthorizeRequest(item("none"), prop({ id: "prop-other" }), "t");
+  assert.equal(req.ok, false);
+  assert.match(req.error, /differs/);
+});
+
+test("revoke uses item.laneId and item.proposal.id; caller lane only warns", () => {
+  const it = item("authorized", { buildAuthorization: { revision: 2 } });
+  assert.deepEqual(buildRevokeRequest(it, "t").body, { lane: "fixture-lane", team: "t", proposalId: "prop-fixture1" });
+  assert.match(laneMismatchNote("caller-lane", it), /caller-lane.*fixture-lane/);
+  assert.equal(laneMismatchNote("fixture-lane", it), "");
+  assert.equal(laneMismatchNote(undefined, it), "");
+  assert.match(html({ item: it, callerLane: "caller-lane" }), /proposal-apply-lane-note/);
+  const card = readFileSync(new URL("../src/ProposalApplyCard.tsx", import.meta.url), "utf8");
+  assert.doesNotMatch(card, /laneId \?\? item\.laneId/);
+  assert.match(card, /laneId: item\.laneId, initialView/);
+});
+
+test("a different proposal id in the reviewed snapshot is stale and forces Review", () => {
+  const out = html({ item: item("none"), reviewed: prop({ id: "prop-other" }) });
+  assert.match(out, /proposal-apply-review/);
+  assert.doesNotMatch(out, /proposal-apply-btn/);
+  assert.equal(isStaleReview(prop({ id: "prop-other" }), prop()), true);
+  assert.equal(isStaleReview(prop(), prop()), false);
+});
+
+test("id-switch race: A's late response cannot overwrite B", async () => {
+  const latest = createLatest();
+  const shown = [];
+  const run = async (id, delay) => {
+    const live = latest.begin();
+    await new Promise((r) => setTimeout(r, delay));
+    if (live()) shown.push(id);
+  };
+  await Promise.all([run("A", 30), run("B", 5)]);
+  assert.deepEqual(shown, ["B"]);
+  const l2 = createLatest(); const live = l2.begin(); l2.invalidate();
+  assert.equal(live(), false);
+});
+
+test("card guards setItem with the latest-wins check and revoke reload failure is not a revoke error", () => {
+  const card = readFileSync(new URL("../src/ProposalApplyCard.tsx", import.meta.url), "utf8");
+  assert.match(card, /if \(!live\(\)\) return undefined;\s*setItem\(value\)/);
+  const revoke = card.slice(card.indexOf("const revoke = async"), card.indexOf("return (", card.indexOf("const revoke = async")));
+  assert.match(revoke, /catch \(e\) \{[^}]*setError[^}]*return;/);
+  assert.match(revoke, /try \{ await load\(\); \} catch/);
+});
+
+test("refused send reloads into a diff", async () => {
+  const timers = fakeTimers(); const done = []; let reloaded = 0;
+  const w = createApplyWindow({ timers, send: async () => { throw new Error("stale revision"); },
+    onDone: async (r) => { done.push(r); reloaded++; } });
+  w.start(); timers.advance(8000); await settle();
+  assert.equal(reloaded, 1);
+  assert.equal(done[0].ok, false);
+  const out = html({ item: item("none", { revision: 3, title: "Moved" }), reviewed: prop({ revision: 2 }) });
+  assert.match(out, /proposal-apply-diff/);
 });
