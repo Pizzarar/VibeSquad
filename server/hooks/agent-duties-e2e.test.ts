@@ -2571,6 +2571,7 @@ test(
     add("stuck", { status: "running" });
     add("wedged", { status: "initializing", requiresAttention: true });
     add("relabelled", { createdAt: old, updatedAt: recent });
+    add("missing-snapshot", { createdAt: old, updatedAt: recent });
     add("stranded");
     agents.get("stranded").labels["vs.auto-archived"] = "1";
     add("boundary", { updatedAt: new Date(cutoff).toISOString() });
@@ -2584,6 +2585,7 @@ test(
     const h = harness(agents, {
       briefRoot, unitBranchState: async () => ({ unit: "u", merged: true }),
       snapStatusOverride: (id) => {
+        if (id === "missing-snapshot") return null;
         if (id === "relabelled") agents.get(id).lastProgressAt = old;
         if (id === "racing") agents.get(id).lastPromptAt = recent;
         return undefined;
@@ -2599,6 +2601,7 @@ test(
       const expected = ["failed", "stuck", "wedged", "relabelled", "stranded"];
       const dry = await h.sweepDoneWorkersReport({ now });
       assert.deepEqual(dry.archive.map((a: any) => a.id), [...expected, "racing"]);
+      assert.deepEqual(dry.kept["unverified-snapshot"].map((a: any) => a.id), ["missing-snapshot"]);
       assert.deepEqual(dry.kept["unknown-branch"].map((a: any) => a.id), ["missing-report", "missing-dir", "orphan"]);
       assert.deepEqual(h.archivedIds, []);
       assert.equal(h.setLabelsCalls.length, 0);

@@ -6192,7 +6192,7 @@ ${detail}` : text, refs: [d.setId] };
      * B3: `sweepDoneWorkersReport` is the same predicate with `apply: false` (dry run: no marker, no archive) and a per-Squad/lane
      * breakdown of what it would archive and why the rest is kept; `apply: true` archives through the identical path.
      */
-    type SweepKeepReason = "dirty" | "recent-turn" | "fail" | "unmerged" | "unknown-branch" | "in-grace" | "not-worker" | "no-done-report" | "not-idle" | "needs-attention" | "no-squad" | "duet-partner";
+    type SweepKeepReason = "unverified-snapshot" | "dirty" | "recent-turn" | "fail" | "unmerged" | "unknown-branch" | "in-grace" | "not-worker" | "no-done-report" | "not-idle" | "needs-attention" | "no-squad" | "duet-partner";
     interface SweepItem { id: string; team: string; lane: string }
     interface SweepReport {
       dryRun: boolean;
@@ -6216,7 +6216,7 @@ ${detail}` : text, refs: [d.setId] };
         archive: [],
         count: 0,
         byLane: {},
-        kept: { dirty: [], "recent-turn": [], fail: [], unmerged: [], "unknown-branch": [], "in-grace": [], "not-worker": [], "no-done-report": [], "not-idle": [], "needs-attention": [], "no-squad": [], "duet-partner": [] },
+        kept: { "unverified-snapshot": [], dirty: [], "recent-turn": [], fail: [], unmerged: [], "unknown-branch": [], "in-grace": [], "not-worker": [], "no-done-report": [], "not-idle": [], "needs-attention": [], "no-squad": [], "duet-partner": [] },
       };
       const paseo = paseoApi;
       if (!paseo) return report;
@@ -6276,7 +6276,10 @@ ${detail}` : text, refs: [d.setId] };
           if (Date.parse(a.createdAt ?? "") < cutoff && workerActivityAt(a) >= cutoff &&
               !a.lastPromptAt && !a.lastProgressAt && (!done || at < cutoff)) {
             const detail = await snap(paseo, a.id);
-            if (!stillWorker(detail, a)) continue;
+            if (!stillWorker(detail, a)) {
+              keep("unverified-snapshot");
+              continue;
+            }
             a = detail;
           }
           const aged = workerActivityAt(a) < cutoff && (!done || at < cutoff);
@@ -6344,7 +6347,10 @@ ${detail}` : text, refs: [d.setId] };
           if (apply) {
             // Re-read right before archiving: a fix round may have started since the list.
             const fresh = await snap(paseo, a.id);
-            if (!stillWorker(fresh, a)) continue;
+            if (!stillWorker(fresh, a)) {
+              keep("unverified-snapshot");
+              continue;
+            }
             if (aged ? !(workerActivityAt(fresh) < cutoff) : !idle(fresh) || blocked(fresh) || Date.parse(fresh.lastPromptAt ?? "") > at) continue;
             if (fresh.labels[AUTO_ARCHIVED_LABEL] !== "1") {
               await deps.setLabels(a.id, { [AUTO_ARCHIVED_LABEL]: "1" }).catch((err: unknown) => log(`auto-archive marker failed for ${a.id}: ${err}`));
