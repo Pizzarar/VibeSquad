@@ -111,6 +111,7 @@ test("ok run: exact no-tools argv, the packet rides stdin behind the preamble, r
   const { file, args, stdin } = spawns[0];
   assert.equal(file, PROVIDERS[r.body.ask.guest.provider].cli);
   assert.deepEqual(args.slice(0, 8), ["-p", "--model", "claude-opus-5-5", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format"]);
+  assert.deepEqual(args.slice(8), ["json", "--effort", "high"], "guest effort pinned");
   assert.deepEqual(args.slice(3, 7), ["--tools", "", "--strict-mcp-config", "--no-session-persistence"]);
   assert.ok(!args.some((a) => /dangerously|sandbox|allowedTools|mcp-config/.test(a) && a !== "--strict-mcp-config"), "no extra flags");
   const preamble = stdin.split("\n\n", 1)[0];
@@ -321,7 +322,7 @@ test("agy requires only the isolated token and runs the G1 argv in an empty cwd"
   writeFileSync(path.join(authDir(source), "settings.json"), "ignore");
   behave = (child, { file, args, options: { env, cwd }, stdin }) => {
     assert.equal(file, "agy");
-    assert.deepEqual(args, ["--sandbox", "--disable-slash-commands", "--output-format", "stream-json", "--model", guest.model,
+    assert.deepEqual(args, ["--sandbox", "--disable-slash-commands", "--output-format", "stream-json", "--model", guest.model, "--effort", "high",
       "--settings", '{"permissions":{"deny":["read_file(*)","read_file(/)","write_file(*)","write_file(/)","edit_file(*)","command(*)","read_url(*)","execute_url(*)","mcp(*)","search_web","search_web(*)"]}}',
       "-p", council.buildGuestPrompt("Is the plan sound?", "Verdict?")]);
     assert.equal(stdin, "");
@@ -391,7 +392,7 @@ test("Codex runs only the probed command in an empty cwd with isolated credentia
     assert.equal(file, "codex");
     assert.deepEqual(args, ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-m", guest.model,
       "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent", "--disable", "apps",
-      "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state", "-c", "mcp_servers={}", "-"]);
+      "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state", "-c", "mcp_servers={}", "-c", 'model_reasoning_effort="high"', "-"]);
     assert.ok(stdin.includes("Is the plan sound?"));
     const { env, cwd } = options;
     assert.deepEqual(env, { PATH: process.env.PATH, HOME: env.HOME, USERPROFILE: env.HOME, TERM: "dumb" });

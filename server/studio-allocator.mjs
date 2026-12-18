@@ -1,7 +1,7 @@
 import { studioSpendCapReached as overBudget, studioMaxTier, studioTierExceeded, SPEND_DIMENSIONS as dimensions } from "./credit-guard.mjs";
 import { TIERS } from "./provider-registry.mjs";
 import { randomUUID } from "node:crypto";
-import { directionOf } from "./teams-file.mjs";
+import { directionOf, laneControllerOf } from "./teams-file.mjs";
 import { findBugLane, findLaneInRegistry, isHubLane } from "./identity.mjs";
 import { isWriterRole, lookupRole } from "./role-route.mjs";
 import { assertAuthorizedPromise } from "./proposals.mjs";
@@ -391,7 +391,7 @@ const validPromiseRef = ref => typeof ref === "string" && /^proposal:[\w.-]+$/.t
 // Work authorization never confers owner, Release Desk or mainline authority.
 // Leave these operations to their existing authenticated entry points. A generic
 // merge without a known feature target cannot establish that it is safe.
-function requiresSeparateAuthority({ action, kind, targetBranch }) {
+export function requiresSeparateAuthority({ action, kind, targetBranch }) {
   return [action, kind].some(value => {
     const op = String(value ?? "").trim().toLowerCase().replace(/[-_ ]+/g, "");
     if (op === "merge") {
@@ -457,6 +457,20 @@ export function checkStudioSpawnGate(opts = {}) {
     const matches = w => same(w.project, team) && same(w.lane, lane) &&
       (!workId || w.workId === workId) && (!promiseRef || w.promiseRef === promiseRef) &&
       (!requestedKind || w.kind === requestedKind);
+    // Recheck the outstanding reservation in the final runner
+    // hook too, after route selection, against the live controller and grant.
+    if (opts.dispatchAttempt) {
+      const w = findWork(state, workId);
+      const d = w.dispatch;
+      const step = d?.attempts.at(-1);
+      if (!matches(w) || !w.promiseRef || !w.authRevision || d?.revision !== w.authRevision ||
+          step?.id !== opts.dispatchAttempt || step.agentId || step.outcome || w.nextAction !== d.nextAction ||
+          w.targetSha !== d.targetSha ||
+          !["Implement", "Review"].includes(step.profile) ||
+          lookupRole(opts.profile)?.key !== lookupRole(step.profile)?.key ||
+          laneControllerOf(team, lane, cfg) !== "one-chat") return refuse("DISPATCH_STALE");
+      if (requiresSeparateAuthority({ action: "merge", targetBranch: d.targetBranch })) return refuse("AUTHORITY_REQUIRED");
+    }
     const candidates = active.filter(matches);
     if (candidates.length > 1 && role !== "kick") return refuse("WORK_ID_REQUIRED");
     if (!candidates.length) {

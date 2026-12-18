@@ -1185,6 +1185,14 @@ export class RunnerBackend {
       if (PROVIDER_ALIASES[config.provider]) config.provider = PROVIDER_ALIASES[config.provider]; // the plugin's antigravity-cli guard keys on the canonical id
       let host;
       try { host = await this.hookHost(); } finally { mark("hh"); }
+      // A CLI preview that found no reviewer depends on live admission.
+      // This marker can only require a check, never authorize the writer.
+      if (labels["vs.require-review-coverage"] === "1") {
+        if (!host) throw Object.assign(new Error("NO_ELIGIBLE_REVIEWER: Review hooks unavailable"),
+          { code: "NO_ELIGIBLE_REVIEWER", status: 503, spawnRefused: true });
+        labels = { ...labels };
+        delete labels["vs.require-review-coverage"];
+      }
       if (host) {
         const request = {
           config: { ...config },
