@@ -7,7 +7,7 @@ import { pickBugIntakeAgent, readInboxCards } from "./inbox.mjs";
 import { appendTesterThreadLine, onTesterThreadLine, testerThreadLines } from "./tester-thread.mjs";
 import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
-import { hasPilotLanes, isPilotLead, preparePilotChat } from "./lead-handoff.mjs";
+import { hasPilotLanes, isPilotLead, sendPilotChat } from "./lead-handoff.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
 const ID_RE = /^rn-[A-Za-z0-9_-]{1,64}$/;
@@ -120,20 +120,18 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
           // steerOnly (idea-169/214): join the agent's open turn or drop; never starts, resumes or revives a turn. The runner's
           // answer ({ delivered, reason? }) goes back to the caller so it learns whether the steer was dropped.
           const steerOnly = body?.steerOnly === true;
-          let inputText = String(body?.text ?? "");
-          // B7 M1: the owner's chat to a pilot (one-chat) lead carries the capped chips once per session or when they change.
-          // Non-pilot agents and agent-sent steers are untouched (withPilotChatChips returns the text as is).
-          let pilotChat = null;
+          const inputText = String(body?.text ?? "");
+          // Only owner text directed to a pilot lead participates in reply delivery.
+          let pilot = null;
           if (!agent && !steerOnly && inputText && hasPilotLanes()) {
             // Local registry check first: with no one-chat lane configured a Classic send makes no runner read at all (pre-B7
             // baseline). Pilot-ness needs the agent's lane labels, so with pilot lanes present use the backend's known-agent
             // snapshot and fetch only on a miss; only a pilot lead pays for the roster read.
-            try {
-              const target = backend.live?.known?.get?.(id) ?? (await backend.fetchAgent(id))?.agent;
-              if (isPilotLead(target)) { pilotChat = preparePilotChat(target, await backend.listAgents(), inputText); inputText = pilotChat.text; }
-            } catch {}
+            const target = backend.live?.known?.get?.(id) ?? (await backend.fetchAgent(id))?.agent;
+            if (isPilotLead(target)) pilot = target;
           }
-          const r = await backend.sendAgentPrompt(id, inputText, {
+          const send = (text, opts) => backend.sendAgentPrompt(id, text, {
+            ...opts,
             images: Array.isArray(body?.images) ? body.images : undefined,
             activeTurnBehavior: !steerOnly && body?.activeTurnBehavior === "interrupt" ? "interrupt" : undefined,
             // Only the owner's composer is a human send; an agent's send is forwarded as that agent (the runner sets
@@ -142,8 +140,8 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
             ...(steerOnly ? { steerOnly: true } : {}),
             ...as,
           });
-          // Chips count as delivered only once the runner accepted the input (a throw above skips this).
-          if (pilotChat && r?.delivered !== false) pilotChat.commit();
+          const r = pilot ? await sendPilotChat(pilot, () => backend.listAgents(), inputText, send) : await send(inputText);
+          if (pilot && !r.ok) return sendJson(res, 503, { error: "Pilot input was not accepted" });
           if (steerOnly) return sendJson(res, 200, { ok: true, delivered: r?.delivered === true, ...(r?.reason ? { reason: r.reason } : {}) });
         }
         else if (action === "cancel") await backend.cancelAgent(id, as);
