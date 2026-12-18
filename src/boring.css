@@ -3023,7 +3023,11 @@ html[data-vibe="boring"] .proposal-apply-actions { display: flex; flex-wrap: wra
 html[data-vibe="boring"] .proposal-apply-actions .btn { flex: 1 1 auto; min-height: 44px; }
 html[data-vibe="boring"] .proposal-apply-meta, html[data-vibe="boring"] .proposal-apply-lane-note, html[data-vibe="boring"] .proposal-apply-reason { font-size: 12px; }
 html[data-vibe="boring"] .proposal-apply-direction, html[data-vibe="boring"] .proposal-apply-caps { font-size: 13px; }
-html[data-vibe="boring"] .proposal-apply-actions .btn.warn { background: var(--st-attn); color: var(--on-accent); border: 0; text-shadow: none; }
+/* Outranks the generic :root:root .btn.warn:not()... amber rule in styles.css (rest, hover, focus-visible). */
+html[data-vibe="boring"]:root:root .proposal-apply-actions .btn.warn.proposal-apply-undo:not(.confirm):not(.armed):not(:disabled),
+html[data-vibe="boring"]:root:root .proposal-apply-actions .btn.warn.proposal-apply-undo:not(.confirm):not(.armed):not(:disabled):hover,
+html[data-vibe="boring"]:root:root .proposal-apply-actions .btn.warn.proposal-apply-undo:not(.confirm):not(.armed):not(:disabled):focus-visible { background: var(--st-attn); color: var(--on-accent); border: 0; text-shadow: none; }
+html[data-vibe="boring"] .proposal-apply-ctx { color: var(--text-2); }
 html[data-vibe="boring"] .proposal-apply-card { scroll-margin-bottom: 96px; }
 html[data-vibe="boring"] .proposal-apply-actions .btn { scroll-margin-bottom: 96px; }
 html[data-vibe="boring"] .proposal-apply-wait { color: var(--st-attn, #ffc15e); }

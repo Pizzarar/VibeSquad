@@ -73,7 +73,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
           <strong>Changed to r{proposal.revision}, review again (you saw r{reviewed!.revision}).</strong>
           {changes.length > 0 ? (
             <ul>{changes.map((c) => (
-              <li key={c.field}>{FIELD_LABEL[c.field] ?? c.field}: <del>{c.before || "(empty)"}</del> → <ins>{c.after || "(empty)"}</ins></li>
+              <li key={c.field}>{FIELD_LABEL[c.field] ?? c.field}: {c.lead && <span className="proposal-apply-ctx">{c.lead}</span>}<del>{c.before || "(empty)"}</del> → <ins>{c.after || "(empty)"}</ins>{c.tail && <span className="proposal-apply-ctx">{c.tail}</span>}</li>
             ))}</ul>
           ) : <p className="muted">Only the revision number changed.</p>}
         </div>
@@ -88,7 +88,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
       {owner && (
         <div className="proposal-apply-actions">
           {waiting ? (
-            <button type="button" className="btn warn" data-testid="proposal-apply-undo" onClick={props.onUndo}>Undo</button>
+            <button type="button" className="btn warn proposal-apply-undo" data-testid="proposal-apply-undo" onClick={props.onUndo}>Undo</button>
           ) : (
             <>
               {controls.apply && <button type="button" className="btn ok" data-testid="proposal-apply-btn" disabled={busy || cut}

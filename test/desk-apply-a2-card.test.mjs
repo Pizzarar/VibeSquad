@@ -96,7 +96,7 @@ test("changed-during-countdown revision uses the stale border state", () => {
 
 test("Undo uses an AA pair in both themes", () => {
   const css = readFileSync(new URL("../src/boring.css", import.meta.url), "utf8");
-  assert.match(css, /\.proposal-apply-actions \.btn\.warn \{[^}]*background: var\(--st-attn\); color: var\(--on-accent\)/);
+  assert.match(css, /\.proposal-apply-undo:not\(\.confirm\):not\(\.armed\):not\(:disabled\):focus-visible \{[^}]*background: var\(--st-attn\); color: var\(--on-accent\)/);
 });
 
 test("display caps clip long text and ignore unknown caps", () => {
@@ -249,4 +249,19 @@ test("refused send reloads into a diff", async () => {
   assert.equal(done[0].ok, false);
   const out = html({ item: item("none", { revision: 3, title: "Moved" }), reviewed: prop({ revision: 2 }) });
   assert.match(out, /proposal-apply-diff/);
+});
+
+test("revision diff shows the changed span after a long shared prefix", () => {
+  const shared = "Direction: keep every worker inside the lane worktree and never touch master while the review window is still open, and report every change back to the lead before moving on, ";
+  assert.ok(shared.length > 120);
+  const seen = prop({ revision: 2, summary: `${shared}then report.` });
+  const now = prop({ revision: 3, summary: `${shared}then also push to origin.` });
+  const [c] = revisionDiff(seen, now);
+  assert.equal(c.field, "summary");
+  assert.match(c.after, /also push to origin/);
+  assert.ok(!c.after.startsWith("Direction"));
+  assert.ok(c.lead.startsWith("…") && c.lead.endsWith("moving on, then "));
+  assert.notEqual(c.before, c.after);
+  const out = html({ item: item("none", { revision: 3, summary: now.summary }), reviewed: seen });
+  assert.match(out, /also push to origin/);
 });

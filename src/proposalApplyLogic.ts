@@ -72,7 +72,25 @@ export function directionTruncated(promise: ApplyProposal["promise"]): boolean {
   return rawDirection(promise).length > DIRECTION_CAP;
 }
 
-export type FieldChange = { field: string; before: string; after: string };
+/** `before`/`after` are the changed spans only; `lead`/`tail` are the unchanged text around them (ellipsised when cut). */
+export type FieldChange = { field: string; before: string; after: string; lead: string; tail: string };
+const CONTEXT = 40;
+const SPAN_CAP = 200;
+export function changedSpan(a: string, b: string): Omit<FieldChange, "field"> {
+  let p = 0;
+  const max = Math.min(a.length, b.length);
+  while (p < max && a[p] === b[p]) p++;
+  let s = 0;
+  while (s < max - p && a[a.length - 1 - s] === b[b.length - 1 - s]) s++;
+  const lead = a.slice(Math.max(0, p - CONTEXT), p);
+  const tail = a.slice(a.length - s, a.length - s + CONTEXT);
+  return {
+    lead: p > CONTEXT ? `…${lead}` : lead,
+    tail: s > CONTEXT ? `${tail}…` : tail,
+    before: clip(a.slice(p, a.length - s), SPAN_CAP),
+    after: clip(b.slice(p, b.length - s), SPAN_CAP),
+  };
+}
 function fieldsOf(p: ApplyProposal): Record<string, string> {
   return {
     title: p.title ?? "",
@@ -88,7 +106,7 @@ function fieldsOf(p: ApplyProposal): Record<string, string> {
 export function revisionDiff(before: ApplyProposal, after: ApplyProposal): FieldChange[] {
   const a = fieldsOf(before);
   const b = fieldsOf(after);
-  return Object.keys(a).flatMap((field) => a[field] === b[field] ? [] : [{ field, before: clip(a[field], 120), after: clip(b[field], 120) }]);
+  return Object.keys(a).flatMap((field) => a[field] === b[field] ? [] : [{ field, ...changedSpan(a[field], b[field]) }]);
 }
 
 type Timers = {
