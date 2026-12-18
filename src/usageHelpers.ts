@@ -1570,6 +1570,10 @@ export function boxStatus(r: Pick<ProviderRow, "status" | "limits"> & Partial<Pi
 }
 /** Why a billing sub-account has no limit bars: [short visible reason, full hover reason]. */
 const ACCOUNT_LIMIT_WHY: Record<string, [string, string]> = {
+  unknown: ["unknown", "usage has not been confirmed"],
+  stale: ["stale", "usage reading expired"],
+  "no-binary": ["CLI missing", "usage CLI not installed"],
+  "not-logged-in": ["sign in", "CLI login required"],
   "not-found": ["endpoint 404", "usage endpoint returned 404"],
   "bad-shape": ["bad response", "usage endpoint returned an unexpected shape"],
   "http-error": ["endpoint error", "usage endpoint returned an error"],

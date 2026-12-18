@@ -1,6 +1,6 @@
 import "./setup/hermetic.mjs";
 import { GEMINI_CHEAP_MODEL } from "../server/model-ids.mjs";
-import { COORDINATOR_PROFILES } from "../server/coordinator-profiles.mjs";
+import { COORDINATOR_PROFILES, COORDINATOR_PROVIDERS } from "../server/coordinator-profiles.mjs";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -12,6 +12,8 @@ import {
   COUNTERPART_PROFILES,
   QUOTA_FAILOVER_THRESHOLD,
   ROLE_FAILOVER_CHAINS,
+  activeCoordinatorProviderIds,
+  coordinatorProfileForProvider,
   counterpartProfileName,
   isProviderOverQuota,
   pickRoleProfile,
@@ -370,6 +372,15 @@ test("review Bug3 (idea-705): usageProviders entries keyed deepseek stop opencod
   assert.equal(normalizeProviderFamily("deepseek"), "deepseek", "stored keys are not rewritten");
   assert.equal(isProviderOverQuota("constructor", []).overQuota, false, "prototype keys are not families");
   assert.equal(isProviderOverQuota("toString", [], 90, { cappedProviders: ["x"] }).overQuota, false);
+});
+
+test("active providers without coordinator profiles are unavailable for handoff", t => {
+  const id = "worker-only";
+  const size = COORDINATOR_PROVIDERS.length;
+  COORDINATOR_PROVIDERS.push({ id, status: "active" });
+  t.after(() => COORDINATOR_PROVIDERS.splice(size));
+  assert.ok(!activeCoordinatorProviderIds().includes(id));
+  for (const role of ["lead", "brainstorm"]) assert.equal(coordinatorProfileForProvider(role, id), null);
 });
 
 test("Sonnet coordinator profiles fail over to their Gemini counterparts", () => {

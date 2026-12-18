@@ -40,7 +40,7 @@ test("Go mid uses capability scores for Implement and Pre-check, then independen
     const hit = roleSpawnProfile(role, { caps, tier: "mid" });
     assert.deepEqual([hit.route.provider, hit.profile.model, hit.route.spill.model], [GO, expected, expected]);
   }
-  assert.equal(REVIEW_CHAIN.at(-2), GO);
+  assert.equal(REVIEW_CHAIN.filter(pool => DEFAULT_TIER_LADDER[pool]).at(-2), GO);
   for (const [writer, expected] of [[kimi, mini], [mini, kimi], [glm, kimi], [glmFlash, kimi]]) {
     const hit = roleSpawnProfile("review", { caps, writerFamilies: [writer] });
     assert.equal(hit.reviewWaits, undefined);
