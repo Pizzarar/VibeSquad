@@ -638,7 +638,7 @@ test("a review-waiver card uses the owner API and records the grant and both run
   const grant = grants.find(({ id }) => id === result.grant.id);
   assert.deepEqual(grant, {
     ...args, branches: [args.branch], target: `branch=${args.branch}`, issued: waiverTime,
-    ...result.grant, status: "pending",
+    ...result.grant, status: "pending", scope: "branch", expiresInMs: preview.expiresAfterMs, maxUses: 1, usesLeft: 1,
   });
   const binding = { verb: "review-waiver", targets: [args], hash: preview.previewHash };
   assert.deepEqual(readAudit(preview.cardId).map((row) => [row.type, row.actionAudit]), [
