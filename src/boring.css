@@ -2492,6 +2492,7 @@ html[data-vibe="boring"] .boring-decision-choices {
   gap: 8px;
   flex-wrap: wrap;
 }
+html[data-vibe="boring"] .boring-decision-choice[hidden] { display: none; }
 html[data-vibe="boring"] .boring-decision-choice {
   display: inline-flex;
   align-items: center;
@@ -3139,6 +3140,39 @@ html[data-vibe="boring"] .boring-owner-targets small {
   color: var(--text-2);
 }
 
+html[data-vibe="boring"] .boring-waiver-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: 10px 12px;
+  align-items: end;
+}
+
+html[data-vibe="boring"] .boring-waiver-fields label {
+  display: grid;
+  gap: 4px;
+  min-width: 0;
+}
+
+html[data-vibe="boring"] .boring-waiver-fields label:last-child { grid-column: 1 / -1; }
+
+html[data-vibe="boring"] .boring-waiver-fields input,
+html[data-vibe="boring"] .boring-waiver-fields select {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+
+html[data-vibe="boring"] .boring-waiver-panel,
+html[data-vibe="boring"] .boring-waiver-panel .boring-owner-action,
+html[data-vibe="boring"] .boring-waiver-facts { overflow-wrap: break-word; word-break: normal; }
+
 html[data-vibe="boring"] .boring-waiver-facts {
   display: grid;
   grid-template-columns: fit-content(40%) minmax(0, 1fr);
@@ -3151,7 +3185,8 @@ html[data-vibe="boring"] .boring-waiver-facts {
 
 html[data-vibe="boring"] .boring-waiver-facts dt,
 html[data-vibe="boring"] .boring-waiver-grants small { color: var(--text-2); }
-html[data-vibe="boring"] .boring-waiver-facts dd { margin: 0; }
+html[data-vibe="boring"] .boring-waiver-facts dd { margin: 0; min-width: 0; }
+html[data-vibe="boring"] .boring-waiver-grants small { font-size: 12px; }
 
 html[data-vibe="boring"] .boring-owner-action .boring-waiver-approve,
 html[data-vibe="boring"] .boring-owner-action .boring-waiver-approve:hover:not(:disabled) {
@@ -3161,6 +3196,7 @@ html[data-vibe="boring"] .boring-owner-action .boring-waiver-approve:hover:not(:
   font-weight: 700;
 }
 
+html[data-vibe="boring"] .boring-waiver-new { align-self: flex-start; justify-self: start; }
 html[data-vibe="boring"] .boring-waiver-panel summary { font-weight: 650; }
 
 html[data-vibe="boring"] .boring-waiver-grants {
@@ -3169,16 +3205,6 @@ html[data-vibe="boring"] .boring-waiver-grants {
   margin: 0;
   padding: 0;
   list-style: none;
-}
-
-html[data-vibe="boring"] .boring-waiver-grants li {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px 12px;
-  padding: 8px 0;
-  border-block-start: 1px solid var(--border);
 }
 
 html[data-vibe="boring"] .boring-owner-git-refs {

@@ -1,6 +1,8 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { execFileSync } from "node:child_process";
+import { matchReviewWaiver } from "../server/review-risk.mjs";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { createServer } from "node:http";
@@ -10,7 +12,7 @@ import { commandReviewWaiver, parseArgs } from "../cli/vs.mjs";
 import { handleRunnerApi } from "../server/runner-api.mjs";
 import { withFileLock } from "../server/file-lock.mjs";
 import { singleConnectionClient } from "../server/local-token.mjs";
-import { crossLineVerdict, eligibleReviewersForWriter } from "../server/review-writer.mjs";
+import { crossLineVerdict, cumulativeWriters, eligibleReviewersForWriter } from "../server/review-writer.mjs";
 import { createReviewWaivers, waiverAudited } from "../server/review-waiver.mjs";
 
 const owner = { kind: "owner" };
@@ -130,7 +132,7 @@ test("only the owner decision and matching server consumption together can attes
 test("promise branch list is immutable and shares one use across all approved branches", () => {
   const { book, log } = fixture();
   const promiseRef = "proposal:apply";
-  const target = { ...scope, promiseRef, reason: input.reason };
+  const target = { ...scope, promiseRef, reason: input.reason, maxUses: 1 };
   for (const branches of [undefined, [], ["*"], [input.branch, input.branch], ["a", "../b"]])
     assert.throws(() => book.grant(owner, { ...target, branches }), /branches/);
   const branches = [input.branch, "desk-apply-a3"];
@@ -169,7 +171,7 @@ test("aborted creation restores the original deadline and invalidates stale rese
   retry("rn-success");
   retry();
   assert.equal(book.active(input), null);
-  assert.deepEqual(log.slice(1).map(r => r.text.split(" ")[1]), ["reserved", "released", "reserved", "used"]);
+  assert.deepEqual(log.slice(1).map(r => r.text.split(" ")[1]), ["reserved", "used", "exhausted", "released", "reserved", "used", "exhausted", "used"]);
   assert.equal(log.at(-1).refs[4], "rn-success");
 });
 
@@ -212,7 +214,7 @@ test("durable owner grant survives disposal, keeps promise scope, and is spent o
   assert.match(workerToolRefusal({ name: "write", args: { path: file } }, home, { VIBESQUAD_HOME: home }), /cannot write/);
   const first = open();
   const promiseRef = "proposal:apply";
-  const grant = await first.grant(owner, { ...scope, promiseRef, branches: [input.branch, "other"], reason: input.reason });
+  const grant = await first.grant(owner, { ...scope, promiseRef, maxUses: 1, branches: [input.branch, "other"], reason: input.reason });
   const lookup = { ...input, promiseRef };
   first.dispose();
   assert.equal(first.active(lookup), null);
@@ -335,7 +337,7 @@ test("owner can revoke an interrupted reservation and re-grant without a late re
     assert.notEqual(fresh.id, grant.id);
     await settle(reviewer);
     assert.deepEqual(open().active(input), fresh);
-    assert.equal(log.length, 4);
+    assert.equal(log.length, 6);
   }
 });
 
@@ -375,8 +377,8 @@ test("audit only describes saved state for grant, reserve, release, use and revo
   await (await book.reserve(book.active(input), use))("rn-success");
   await book.grant(owner, input);
   await book.revoke(owner, { all: true });
-  assert.deepEqual(events, [["mode=waived", false], ["reserved", true], ["released", false],
-    ["reserved", true], ["used", undefined], ["mode=waived", false], ["revoked", undefined]]);
+  assert.deepEqual(events, [["mode=waived", false], ["reserved", true], ["used", true], ["exhausted", true], ["released", false],
+    ["reserved", true], ["used", true], ["exhausted", true], ["used", undefined], ["mode=waived", false], ["revoked", undefined]]);
 
   const failed = durable();
   const broken = createReviewWaivers({
@@ -396,7 +398,7 @@ test("concurrent hosts racing a single grant yield one durable winner", async ()
   const results = await Promise.allSettled([spend(a, grant, "rn-a"), spend(b, other, "rn-b")]);
   assert.equal(results.filter(r => r.status === "fulfilled").length, 1);
   assert.match(results.find(r => r.status === "rejected").reason.message, /used/);
-  assert.deepEqual(log.slice(1).map(r => r.text.split(" ")[1]), ["reserved", "used"]);
+  assert.deepEqual(log.slice(1).map(r => r.text.split(" ")[1]), ["reserved", "used", "exhausted", "used"]);
   assert.equal(open().hasPending(), false);
 });
 
@@ -422,7 +424,7 @@ test("partial or corrupt waiver records fail closed for new and live hosts witho
   const grant = await live.grant(owner, input);
   const doc = JSON.parse(readFileSync(file));
   for (const broken of ["{", "{}", { ...doc, grants: [grant, {}] }, { ...doc, grants: [grant, grant] },
-    ...[{ reason: "" }, { expires: grant.expires + 1 }, { reserved: undefined }, { branches: ["*"] }]
+    ...[{ reason: "" }, { expires: grant.expires + 1 }, { reserved: undefined }, { usesLeft: 2 }, { usesLeft: -1 }, { reservations: ["x"] }, { branches: ["*"] }]
       .map(change => ({ ...doc, grants: [{ ...grant, ...change }] }))]) {
     const raw = typeof broken === "string" ? broken : JSON.stringify(broken);
     writeFileSync(file, raw);
@@ -481,8 +483,9 @@ test("idea-2778: owner list is read-only, includes reservations across reloads a
   assert.deepEqual(grants[1].branches, ["a", "b"]);
   assert.match(await list(), /reserved .*vibesquad\/desk .*branch=desk-apply-a2 .* ET .*Gemini capped/);
   assert.ok((await list()).includes(grant.id));
+  assert.match(await list(), /promise=proposal:apply branches=a,b  3\/3 uses left  expires/);
   assert.equal(readFileSync(file, "utf8"), before);
-  assert.equal(log.length, 3);
+  assert.equal(log.length, 5);
   await settle("rn-review");
   assert.deepEqual(host.list(owner).map(g => g.status), ["pending"]);
   advance(7 * 86400_000);
@@ -510,4 +513,146 @@ test("idea-2778: runner hook host exposes the same owner list after teardown and
     host?.dispose();
     process.env.VIBESQUAD_HOME = home;
   }
+});
+
+test("caps and deadlines validate at grant and expired grants are audited once", () => {
+  const { book, log, advance } = fixture();
+  for (const maxUses of [0, -1, 11, 1.5, "2", null]) assert.throws(() => book.grant(owner, { ...input, maxUses }), /maxUses/);
+  for (const expiresInMs of [0, 3599999, 604800001, 3600000.5, "3600000", null])
+    assert.throws(() => book.grant(owner, { ...input, expiresInMs }), /expiresInMs/);
+  const grant = book.grant(owner, { ...input, maxUses: 10, expiresInMs: 3600000 });
+  assert.equal(grant.usesLeft, 10);
+  advance(3599999);
+  assert.equal(book.active(input), grant);
+  advance(1);
+  assert.throws(() => book.reserve(grant, use), /Expired/);
+  assert.match(log.at(-1).text, /review-waiver expired/);
+  assert.equal(book.active(input), null);
+  assert.deepEqual(book.list(owner), []);
+  assert.deepEqual(log.filter(r => r.text.includes("expired")).map(r => r.refs), [[grant.id]]);
+});
+
+test("v1 grants migrate in place with original deadlines, single-use promises and held reservations", async () => {
+  const { open, file, advance } = durable();
+  const first = open();
+  const promiseRef = "proposal:old";
+  const pending = await first.grant(owner, { ...input, promiseRef });
+  await first.reserve(await first.grant(owner, input), use);
+  const grants = JSON.parse(readFileSync(file)).grants.map(({ scope, maxUses, usesLeft, reservations, expiresInMs, ...old }) => old);
+  writeFileSync(file, JSON.stringify({ version: 1, grants }));
+  advance(100);
+  const book = open();
+  const doc = JSON.parse(readFileSync(file));
+  assert.equal(doc.version, 2);
+  assert.deepEqual(doc.grants.map(g => [g.maxUses, g.usesLeft, g.expires]), [[1, 1, pending.expires], [1, 0, pending.expires]]);
+  assert.equal(book.active(input), null);
+  const lookup = { ...input, promiseRef };
+  await (await book.reserve(book.active(lookup), { ...use, promiseRef }))("rn-old");
+  assert.equal(open().active(lookup), null);
+});
+
+test("two concurrent reserves charge two uses before settlement and cannot overdraw across hosts", async () => {
+  const { open, log } = durable();
+  const a = open(), b = open();
+  const grant = await a.grant(owner, { ...input, maxUses: 2 });
+  const other = b.active(input);
+  const [first, second] = await Promise.all([a.reserve(grant, use), b.reserve(other, use)]);
+  assert.equal(open().list(owner)[0].usesLeft, 0);
+  await assert.rejects(a.reserve(grant, use), /used/);
+  const decisions = log.filter(r => r.type === "decision" && r.text.startsWith("review-waiver used"));
+  assert.deepEqual(decisions.map(r => r.text), [1, 0].map(n =>
+    `review-waiver used id=${grant.id} family=claude left=${n} a..b branch=${input.branch}`));
+  assert.equal(log.filter(r => r.text.includes("exhausted")).length, 1);
+  await second("rn-second");
+  await first("rn-first");
+  assert.deepEqual(open().list(owner), []);
+});
+
+const laneGrant = { ...scope, scope: "lane", reason: input.reason };
+const openPromise = { ...laneGrant, scope: "promise", promiseRef: "proposal:desk" };
+
+test("lane waiver follows writer evidence, never a branch prefix or the Review request", async () => {
+  const { book } = fixture();
+  const grant = book.grant(owner, laneGrant);
+  assert.equal(grant.maxUses, 3);
+  const cwd = mkdtempSync(join(process.env.VIBESQUAD_HOME, "lane-"));
+  execFileSync("git", ["init", "-q", "-b", input.branch], { cwd });
+  const review = { ...use, elevated: true };
+  const match = writerLabels => matchReviewWaiver(book, { cwd, review, labels: scope, reviewCaller: async () => owner, writerLabels });
+  for (const writerLabels of [[], [{}], [{ ...scope, lane: "other" }], [{ ...scope, team: "other" }],
+    [scope, { ...scope, lane: "other" }]]) {
+    assert.equal(await match(writerLabels), null);
+    assert.throws(() => book.reserve(grant, { ...scope, ...use, writerLabels }), /Wrong review chain/);
+  }
+  const writer = { id: "rn-writer", provider: "claude", labels: { ...scope, branch: input.branch } };
+  const evidence = await cumulativeWriters({
+    labels: scope, cwd, branches: [input.branch], agents: [writer, { ...writer, labels: { ...writer.labels, branch: "elsewhere" } }],
+    commits: [{ authorMs: 1000, inScope: true }], activityFor: async () => ({ [writer.id]: { startMs: 1, endMs: 2000 } }),
+  });
+  assert.deepEqual(evidence.writerLabels, [writer.labels]);
+  assert.equal(await match(evidence.writerLabels), grant);
+  const request = { ...scope, ...use, writerLabels: evidence.writerLabels, branch: "unrelated" };
+  assert.equal(book.active(request), grant);
+  assert.throws(() => book.reserve(grant, { ...request, team: "other" }), /Wrong review chain/);
+  book.reserve(grant, request)("rn-review");
+  assert.equal(book.active(request).usesLeft, 2);
+  book.revoke(owner, { id: grant.id });
+  assert.equal(book.active(request), null);
+  assert.throws(() => book.reserve(grant, request), /unknown/);
+});
+
+test("open promise requires matching writer labels, counts across branches and attests each exact verdict", async () => {
+  const { open, log } = durable();
+  const grant = await open().grant(owner, openPromise);
+  assert.equal(grant.maxUses, 3);
+  const book = open();
+  const promiseRef = openPromise.promiseRef;
+  const writer = { ...scope, "vs.promise-ref": promiseRef };
+  const request = { ...scope, ...use, writerLabels: [writer] };
+  const active = book.active(request);
+  assert.equal(active.id, grant.id);
+  for (const bad of [{ writerLabels: [scope] }, { writerLabels: [] }, { writerLabels: [{ ...writer, team: "x" }] },
+    { writerLabels: [{ ...writer, "vs.promise-ref": "proposal:wrong" }] }, { promiseRef: "proposal:other" }]) {
+    assert.equal(book.active({ ...request, ...bad }), null);
+    await assert.rejects(book.reserve(active, { ...request, ...bad }), /Wrong review chain/);
+  }
+  await assert.rejects(book.grant(owner, { ...openPromise, branches: ["another"] }), /pending/);
+  for (const [index, branch] of [input.branch, "b", "c".repeat(210)].entries()) {
+    const host = open();
+    const review = { ...request, branch, base: "a".repeat(40), tip: "b".repeat(40) };
+    const reviewerId = "rn-" + index;
+    const settle = await host.reserve(host.active(review), review);
+    const verify = reviewerId => waiverAudited(log, { ...scope, labels: scope, id: grant.id, reviewerId, review, branch, family: use.family });
+    assert.equal(verify(reviewerId), false);
+    await settle(reviewerId);
+    assert.equal(verify(reviewerId), true);
+    assert.equal(verify("rn-other"), false);
+  }
+  assert.ok(log.every(r => r.text.length <= 240));
+  assert.deepEqual(log.filter(r => r.type === "decision" && r.text.startsWith("review-waiver used")).at(-1).refs,
+    [grant.id, "c".repeat(210), "a".repeat(40), "b".repeat(40), use.family]);
+  assert.equal(book.active(request), null);
+  await assert.rejects(book.reserve(active, request), /used/);
+});
+
+test("scope validation never broadens an invalid branch or explicit promise list", () => {
+  const { book } = fixture();
+  for (const invalid of [{ ...input, scope: "lane" }, { ...input, scope: "unknown" },
+    { ...openPromise, scope: "branch" }, { ...openPromise, scope: "lane" }, { ...openPromise, promiseRef: "" },
+    { ...openPromise, branches: [] }, { ...openPromise, branches: null }, { ...laneGrant, scope: "branch" }])
+    assert.throws(() => book.grant(owner, invalid), { status: 400 });
+  assert.deepEqual(book.list(owner), []);
+});
+
+test("a failed settlement after runner acceptance cannot be retried as an abort", async () => {
+  const { open, file, log } = durable();
+  const book = open();
+  const settle = await book.reserve(await book.grant(owner, input), use);
+  const saved = readFileSync(file);
+  writeFileSync(file, "{");
+  await assert.rejects(settle("rn-accepted"), /unavailable/);
+  writeFileSync(file, saved);
+  await settle();
+  assert.equal(open().list(owner)[0].usesLeft, 0);
+  assert.equal(log.some(r => r.text.includes("released")), false);
 });
