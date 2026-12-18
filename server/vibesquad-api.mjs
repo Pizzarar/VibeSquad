@@ -78,7 +78,7 @@ import {
 import {
   readPreferences, resolveEffectivePreferences, setPreference, promotePreferenceToStudio, recordPreferenceFeedback,
 } from "./preferences.mjs";
-import { collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
+import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFIX, handleDecisionsAnswer, handleDecisionsList, logItemId, resolveLogClose } from "./decisions.mjs";
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
@@ -1694,45 +1694,92 @@ async function handleVsLog(req, res, opts = {}, rootDir) {
   }
 }
 
-const ownerActionsInFlight = new Set();
+const ownerActionForbiddenMetrics = createWindowLimiter({ max: 10 });
+const ownerActionStaleMetrics = createWindowLimiter({ max: 10 });
+const isOwnerActionCardId = (id) => typeof id === "string" && id.startsWith("ny-") && DECISION_ID_RE.test(id);
+
+function logOwnerActionRefusal({ teamId, laneId, homeDir }, { verb, cardId, code, caller }) {
+  try {
+    appendVsLogEntry({
+      teamId, laneId, type: "metric", agent: caller,
+      text: `Owner action refused (${code})`,
+      actionRefusal: { verb, cardId, code, caller },
+    }, { homeDir });
+  } catch (error) {
+    console.warn("[vibesquad] owner action refusal log failed:", error);
+  }
+}
 
 async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
   // Like proposal authorization, this uses the verified caller from the common auth gate.
-  if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "owner action requires the owner" });
+  if (caller.kind !== "owner") {
+    const code = "OWNER_ACTION_FORBIDDEN";
+    if (caller.kind === "agent" && ownerActionForbiddenMetrics.take()) {
+      const input = run
+        ? await readBody(req, 4096).catch(() => null)
+        : { cardId: new URL(req.url, "http://x").searchParams.get("cardId") };
+      logOwnerActionRefusal({ teamId: caller.team, laneId: caller.lane, homeDir: opts.homeDir }, {
+        verb: typeof input?.verb === "string" && /^[a-zA-Z0-9_-]{1,64}$/.test(input.verb) ? input.verb : null,
+        cardId: isOwnerActionCardId(input?.cardId) ? input.cardId : null,
+        code, caller: caller.id,
+      });
+    }
+    return sendJson(res, 403, { ok: false, code, error: "owner action requires the owner" });
+  }
   if (req.method !== (run ? "POST" : "GET")) return sendJson(res, 405, { ok: false, error: "method not allowed" });
   if (run && !/^application\/json\b/i.test(String(req.headers["content-type"] ?? ""))) {
     return sendJson(res, 415, { ok: false, error: "content-type must be application/json" });
   }
 
-  let claimedId;
+  let release;
   try {
     const input = run
       ? validateOwnerActionApproval(await readBody(req, 4096))
       : { cardId: new URL(req.url, "http://x").searchParams.get("cardId") };
     const { cardId } = input;
-    if (typeof cardId !== "string" || !DECISION_ID_RE.test(cardId) || !cardId.startsWith("ny-")) {
+    if (!isOwnerActionCardId(cardId)) {
       return sendJson(res, 400, { ok: false, error: "expected a log decision cardId" });
     }
     if (run) {
-      if (ownerActionsInFlight.has(cardId)) return sendJson(res, 409, { ok: false, error: "owner action in progress" });
-      ownerActionsInFlight.add(cardId);
-      claimedId = cardId;
+      release = claimDecision(cardId);
+      if (!release) return sendJson(res, 409, { ok: false, error: "owner action in progress" });
     }
     const teams = loadTeamsRegistry(rootDir);
     const agents = await (opts.backend ?? sharedRunnerBackend()).listAgents();
     const items = await collectOpenDecisions({ teams, agents, homeDir: opts.homeDir, maxItems: Infinity });
     const card = items.find((item) => item.id === cardId && item.source === "log" && item.action);
     if (!card) return sendJson(res, 404, { ok: false, error: "unknown or closed owner action card" });
+    if (card.actionStarted) {
+      return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_OUTCOME_UNKNOWN", error: "Owner action outcome unknown. Investigate the action or dismiss the card." });
+    }
     if (run && input.verb !== card.action.verb) return sendJson(res, 400, { ok: false, error: "verb does not match the card" });
 
-    const prepared = prepareOwnerAction(card, { fixtureTargets: opts.ownerActionFixtureTargets });
+    const prepared = prepareOwnerAction(card, { fixtureTargets: opts.ownerActionFixtureTargets, fixtureRun: opts.ownerActionFixtureRun });
     const { preview } = prepared;
     if (!run) return sendJson(res, 200, { ok: true, preview });
+    const { verb, targets, previewHash: hash } = preview;
+    const logLocation = { teamId: card.squad, laneId: card.lane };
+    const storage = { homeDir: opts.homeDir };
     if (input.previewHash !== preview.previewHash) {
-      return sendJson(res, 409, { ok: false, code: "OWNER_ACTION_STALE", error: "the live preview changed", preview });
+      const code = "OWNER_ACTION_STALE";
+      if (ownerActionStaleMetrics.take()) {
+        logOwnerActionRefusal({ ...logLocation, ...storage }, { verb, cardId, code, caller: "owner" });
+      }
+      return sendJson(res, 409, { ok: false, code, error: "the live preview changed", preview });
     }
 
-    const { verb, targets, previewHash: hash } = preview;
+    const audit = { verb, targets, hash };
+    const auditEntry = {
+      ...logLocation,
+      agent: String(loadUserSettings(opts.homeDir).userName || "you"),
+      refs: [`${DECISION_REF_PREFIX}${cardId}`],
+    };
+    try {
+      appendVsLogEntry({ ...auditEntry, type: "metric", text: `Owner action ${verb} started`, actionAudit: { ...audit, status: "started" } }, storage);
+    } catch (error) {
+      return sendServerError(res, error, "owner action start audit", { error: "Could not record the owner action start. The action did not run." });
+    }
+
     let result;
     let succeeded = false;
     try {
@@ -1742,24 +1789,26 @@ async function handleOwnerAction(req, res, caller, rootDir, opts, run) {
       console.warn("[vibesquad] owner action execution failed:", error);
       result = { error: "owner action execution failed" };
     }
-    // A successful audit row also closes the card through the Decision Desk's existing decision ref.
-    appendVsLogEntry({
-      teamId: card.squad,
-      laneId: card.lane,
-      agent: String(loadUserSettings(opts.homeDir).userName || "you"),
-      type: succeeded ? "you" : "metric",
-      text: `Owner action ${verb} ${succeeded ? "completed" : "failed"}`,
-      refs: [`${DECISION_REF_PREFIX}${cardId}`],
-      actionAudit: { verb, targets, hash, result },
-    }, { homeDir: opts.homeDir });
-    return sendJson(res, succeeded ? 200 : 500, { ok: succeeded, result });
+    const status = succeeded ? "completed" : "failed";
+    let auditWarning;
+    try {
+      // A successful result also closes the card through the Decision Desk's decision ref.
+      appendVsLogEntry({
+        ...auditEntry, type: succeeded ? "you" : "metric",
+        text: `Owner action ${verb} ${status}`, actionAudit: { ...audit, status, result },
+      }, storage);
+    } catch (error) {
+      console.warn("[vibesquad] owner action result audit failed:", error);
+      auditWarning = "Could not record the owner action result. The card cannot be run again.";
+    }
+    return sendJson(res, succeeded ? 200 : 500, { ok: succeeded, result, ...(auditWarning ? { auditWarning } : {}) });
   } catch (error) {
-    if (String(error.code ?? "").startsWith("OWNER_ACTION_")) {
+    if (String(error?.code ?? "").startsWith("OWNER_ACTION_")) {
       return sendJson(res, error.status, { ok: false, code: error.code, error: error.message });
     }
     return sendCaughtError(req, res, error, "owner action", { rootDir });
   } finally {
-    if (claimedId) ownerActionsInFlight.delete(claimedId);
+    release?.();
   }
 }
 
@@ -3622,6 +3671,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     const owner = caller.kind === "owner";
     const write = req.method !== "GET" && req.method !== "HEAD";
     if (caller.kind === "denied") return sendJson(res, caller.status, { error: caller.error });
+    const ownerActionPath = path === "/__vibesquad/owner-actions/preview" || path === "/__vibesquad/owner-actions/run";
+    // Verified agents reach the refusal logger. The handler rejects them before preparing an action.
+    if (ownerActionPath && caller.kind === "agent") return handleOwnerAction(req, res, caller, rootDir, opts, path.endsWith("/run"));
     if (path === "/__vibesquad/tester/report" || path === "/__vibesquad/tester/thread") return ownerPlaytestGated(req, res, path, caller);
     if (isApi && !owner && (write || isGatedRead(path, req.url))) {
       if (caller.kind !== "agent" && originRefusal(req)) return sendCrossSiteRefused(req, res); // X1-E4b L4 (never for an agent caller)
@@ -3648,7 +3700,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     if (path === "/__vibesquad/proposals/apply") return handleProposals(req, res, caller, rootDir, "apply", opts);
     if (path === "/__vibesquad/proposals/authorize") return handleProposals(req, res, caller, rootDir, "authorize");
     if (path === "/__vibesquad/proposals/revoke-authorization") return handleProposals(req, res, caller, rootDir, "revoke-authorization");
-    if (path === "/__vibesquad/owner-actions/preview" || path === "/__vibesquad/owner-actions/run") {
+    if (ownerActionPath) {
       return handleOwnerAction(req, res, caller, rootDir, opts, path.endsWith("/run"));
     }
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES : MAX_BODY_BYTES;

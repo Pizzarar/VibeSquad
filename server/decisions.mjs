@@ -148,6 +148,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
     const squad = String(sq.id);
     const entries = [...(sq.entries ?? [])].filter((e) => e && typeof e === "object" && Number.isFinite(tsOf(e.ts))).sort((a, b) => tsOf(a.ts) - tsOf(b.ts));
     const closed = new Set();
+    const startedActions = new Set();
     const laneYou = new Map(); // lane (lowercase) -> newest owner `you` ts that is not a Decision Desk answer
     const closers = new Map(); // G2: id -> [{ agent, ts }] of `decision` entries that close it (checked per item below)
     const candidates = [];
@@ -162,6 +163,9 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
         if (refs.length) refs.forEach((id) => closed.add(id));
         else laneYou.set(lane, Math.max(laneYou.get(lane) ?? 0, tsOf(e.ts)));
         continue;
+      }
+      if (e.type === "metric" && e.actionAudit?.status === "started") {
+        for (const id of decisionRefsOf(e)) startedActions.add(id);
       }
       if (!isNeedsYouType(e.type) || tsOf(e.ts) < cutoff) continue;
       const text = norm(e.text);
@@ -212,6 +216,7 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
       if (closed.has(c.id) || closedIds.has(c.id)) continue;
       if (closedByAgent(c, closers, closeCtx)) continue;
       if ((laneYou.get(c.lane.toLowerCase()) ?? 0) > c.ts) continue;
+      if (c.action && startedActions.has(c.id)) c.actionStarted = true;
       items.push(c);
     }
   }
@@ -914,11 +919,16 @@ export function deliveryLogSummary(item, ans, { deliveredTo = null, via = "asker
   return out.length > maxLen ? out.slice(0, maxLen) : out;
 }
 
-// Process-wide answer state: ids being sent right now, and ids answered / dismissed by this process (a log append that
+// Process-wide answer state: ids being answered or run right now, and ids answered / dismissed by this process (a log append that
 // failed after a delivery must not reopen the item for a second send). Single server process per VIBESQUAD_HOME.
 const inFlight = new Set();
 const closedHere = new Map(); // id -> closedAt ms
 const postLimiter = createWindowLimiter({ max: DECISIONS_POSTS_PER_MIN });
+export function claimDecision(id) {
+  if (inFlight.has(id)) return null;
+  inFlight.add(id);
+  return () => inFlight.delete(id);
+}
 const pruneClosed = (now) => {
   for (const [id, at] of closedHere) if (now - at > DECISIONS_LOOKBACK_MS) closedHere.delete(id);
 };
@@ -1082,7 +1092,7 @@ export async function answerDecisions(answers, deps) {
     // A grouped source id answered directly (a stale client) is answered on its own, with its own cached fields.
     const item = open.get(ans.id) ?? (raw.has(ans.id) ? applyAssistCached(assistant, [raw.get(ans.id)])[0] : undefined);
     if (!item) { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "unknown or closed decision id" } }); continue; }
-    if (raw.get(ans.id)?.action) { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "use the owner action route" } }); continue; }
+    if (raw.get(ans.id)?.action && ans.choice !== "dismiss" && ans.choice !== "not") { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "use the owner action route" } }); continue; }
     if (ans.choice === "lean" && !item.lean) { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: "this item has no lean; use reply" } }); continue; }
     if (ans.choice === "alt" && !(ans.altIndex < item.alts.length)) { plans.push({ kind: "immediate", result: { ...base, status: "rejected", error: `no option ${ans.altIndex} on this item (it has ${item.alts.length})` } }); continue; }
     // Source items: routing fields from each original entry; the shown (possibly inferred) fields from the item answered.
@@ -1119,7 +1129,7 @@ export async function answerDecisions(answers, deps) {
     for (const plan of plans) {
       if (plan.kind !== "work") continue;
       for (const unit of plan.units) {
-        if (unit.ans.choice === "dismiss") {
+        if (unit.ans.choice === "dismiss" || (unit.workItem.action && unit.ans.choice === "not")) {
           unit.outcome = { status: "dismissed" };
           continue;
         }

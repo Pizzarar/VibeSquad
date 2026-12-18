@@ -19,8 +19,8 @@ const registry = new Map([
       if (!fixtureTargets) throw actionError(404, "OWNER_ACTION_UNAVAILABLE", "fixture action is unavailable");
       return (fixtureTargets.get(group) ?? []).map(({ id, revision }) => ({ id, revision }));
     },
-    run(targets) {
-      return { processed: targets.map(({ id }) => id) };
+    run(targets, { fixtureRun }) {
+      return fixtureRun ? fixtureRun(targets) : { processed: targets.map(({ id }) => id) };
     },
   }],
 ]);
@@ -59,6 +59,6 @@ export function prepareOwnerAction(card, context) {
   return {
     preview: { cardId, verb, targets, previewHash },
     // The executor receives the snapshot that was hashed, with no lookup of the targets during run.
-    run: () => definition.run(targets),
+    run: () => definition.run(targets, context),
   };
 }

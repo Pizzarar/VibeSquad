@@ -19,7 +19,10 @@ export function appendVsLogEntry(opts: {
   alt?: string[];
   kind?: string;
   action?: { verb: string; args: Record<string, unknown> };
-  actionAudit?: { verb: string; targets: unknown[]; hash: string; result: unknown };
+  actionAudit?: { verb: string; targets: unknown[]; hash: string } & (
+    { status: "started" } | { status: "completed" | "failed"; result: unknown }
+  );
+  actionRefusal?: { verb: string | null; cardId: string | null; code: string; caller: string };
   closes?: string[];
 }, storage?: { homeDir?: string }): { entry: any; path: string; teamLogPath: string; deduped?: boolean };
 export function buildBrainstormInitialPrompt(opts: { laneId: string; laneUpper: string; summaryContent: string; latestPlan: string; pendingPrompt?: string }): string;
