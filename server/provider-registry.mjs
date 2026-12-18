@@ -90,11 +90,11 @@ const goRow = (model, family, status, details) => ({
   id: OPENCODE_GO_PREFIX + model, family, status, pool: OPENCODE_GO_POOL, priceRef: "plan",
   retireDate: null, bestRoles: [], listed: true, source: GO_RESEARCH, ...details,
 });
-const xaiRow = (model, status) => ({
+const xaiRow = (model, status, prior) => ({
   id: XAI_PREFIX + model, family: "grok", status, pool: OPENCODE_XAI_POOL, priceRef: XAI_PREFIX + model,
   // Here zdr: false means unverified. No zero-retention guarantee has been established.
   retireDate: null, bestRoles: [], listed: true, privacyUnverified: true, zdr: false,
-  source: "OpenCode models, https://docs.grok.com/developers/models/" + model,
+  source: "OpenCode models, https://docs.grok.com/developers/models/" + model, ...prior,
 });
 // Trial fits describe the shadow Review chain only. Promotion to bestRoles
 // requires verified privacy. Tier A needs a separate decision after E1-E8.
@@ -113,13 +113,18 @@ const CODEX_ADDED_ROLES = [...CODEX_COORDINATORS, "planner", "work-order", "ux-r
 // for static chains. Direct and hosted variants have distinct evidence rows.
 const research = line => "docs/lanes/usage/MODEL_RESEARCH_1216.md#L" + line;
 const measured1216 = (score, n) => ({ score, basis: "measured", n, asOf: "2026-12-16" });
-function prior(line, asOf, scores, anchor, measuredScores) {
+function webPrior(scoreSource, asOf, scores) {
   const roleScores = Object.fromEntries(Object.entries(scores)
     .map(([role, score]) => [role, { score, basis: "web", n: 0, asOf }]));
-  if (!measuredScores) return { scoreSource: research(line), roleScores };
+  return { scoreSource, roleScores };
+}
+const xaiPrior = (line, asOf, scores) => webPrior("docs/lanes/usage/MODEL_RESEARCH_1218.md#L" + line, asOf, scores);
+function prior(line, asOf, scores, anchor, measuredScores) {
+  const web = webPrior(research(line), asOf, scores);
+  if (!measuredScores) return web;
   const implementNormalMid = measuredScores["implement|normal|mid"];
   return {
-    scoreSource: research(anchor), webScoreSource: research(line), roleScores, measuredScores,
+    scoreSource: research(anchor), webScoreSource: web.scoreSource, roleScores: web.roleScores, measuredScores,
     ...(implementNormalMid && { implementNormalMid }),
   };
 }
@@ -649,13 +654,13 @@ const providerEntries = {
         bestRoles: roles(["implement", "mid", "medium"], ["review", "normal", "medium"]) }),
       goRow("kimi-k3", "kimi", "off", { goMonthlyCap: 15, replacedBy: OPENCODE_GO_PREFIX + "kimi-k3.1-pro" }),
       goRow("qwen3.8-max", "qwen", "off", { goMonthlyCap: 15 }),
-      xaiRow("grok-4.20-0309-non-reasoning", "watch"),
-      xaiRow("grok-4.20-0309-reasoning", "watch"),
-      xaiRow("grok-4.20-multi-agent-0309", "watch"),
-      xaiRow("grok-4.3", "trial"),
-      xaiRow("grok-4.5", "trial"),
-      xaiRow("grok-4.6", "trial"),
-      xaiRow("grok-4.7", "trial"),
+      xaiRow("grok-4.20-0309-non-reasoning", "off"),
+      xaiRow("grok-4.20-0309-reasoning", "off"),
+      xaiRow("grok-4.20-multi-agent-0309", "off"),
+      xaiRow("grok-4.3", "watch", xaiPrior(47, "2026-04-30", { "pre-check": 70, planner: 54 })),
+      xaiRow("grok-4.5", "watch", xaiPrior(49, "2026-07-08", { implement: 63, "pre-check": 71, review: 56 })),
+      xaiRow("grok-4.6", "watch", xaiPrior(52, "2026-08-12", { implement: 63, "pre-check": 66 })),
+      xaiRow("grok-4.7", "off", xaiPrior(54, "2026-09-16", { implement: 58, "pre-check": 56, review: 52 })),
       goRow("grok-4.7", "grok", "off", { goMonthlyCap: 15, zdr: false }),
       goRow("muse-spark-1.2-contributor", "muse", "off", GO_CONTRIBUTOR),
       goRow("muse-spark-1.3-contributor", "muse", "off", GO_CONTRIBUTOR),

@@ -1,5 +1,6 @@
 import { probeModelLists, clearModelProbeCache } from "../server/providers-catalog.mjs";
 import { routingFixture } from "./fixtures/inspect-spawn.mjs";
+import { checkPoolBudget } from "../server/provider-budget.mjs";
 import { OPENCODE_GO_POOL } from "../server/provider-registry.mjs";
 import { createDispatchSlots } from "../server/dispatch-slots.mjs";
 // P5c (docs/PLAN_PROFILES_ROLE_ONLY.md, idea-77): the spawn hook routes role names through resolveRoute and keeps
@@ -1421,10 +1422,11 @@ test("W1 admits a Codex writer while an independent Review pool has temporary he
 test("explicit xAI spawn fails closed, warns at 80%, stops at 100%", withEnv(async ({ vsHome, profilesPath }) => {
   const h = harness({ cappedProviders: {} });
   const model = "xai/grok-4.7";
-  const spawn = () => h.spawn({ provider: O, model }, { labels: LABELS("Implement", OV(O, model)) });
+  const spawn = () => h.spawn({ provider: O, model }, { labels: { role: "worker" } });
   try {
+    await assert.rejects(h.spawn({ provider: O, model }, { labels: LABELS("Implement", OV(O, model)) }),
+      { reason: "model-disabled", spawnRefused: true });
     await assert.rejects(spawn, { reason: "xai-no-budget", spawnRefused: true });
-    await assert.rejects(h.spawn({ provider: O, model }, { labels: { role: "worker" } }), { reason: "xai-no-budget" });
     await assert.rejects(h.spawn({ provider: O + "/" + model }), { reason: "xai-no-budget" });
     writeFileSync(profilesPath, JSON.stringify({ profiles: USER_PROFILES, providers: { budgets: { "opencode-xai": { usdMonth: 10 } } } }));
     await assert.rejects(h.spawn({ provider: O, model: "xai/grok-4.30" }, { labels: { role: "worker" } }),
@@ -1434,11 +1436,12 @@ test("explicit xAI spawn fails closed, warns at 80%, stops at 100%", withEnv(asy
     const run = join(dir, "fixture.jsonl");
     const turn = costUsd => JSON.stringify({ type: "turn_done", ts: Date.now(), costUsd }) + "\n";
     writeFileSync(run, JSON.stringify({ type: "created", provider: O, model }) + "\n" + turn(7));
-    const under = await spawn();
-    assert.equal(under.config.model, model);
-    assert.doesNotMatch(under.labels[ROUTE_LABEL], /budget-warning/);
+    // Budget warnings still apply to metered runs, but a budget cannot enable an off row.
+    const warning = () => checkPoolBudget("opencode-xai", vsHome, model);
+    assert.equal(await warning(), "");
+    await assert.rejects(spawn, { reason: "model-unavailable", spawnRefused: true });
     writeFileSync(run, turn(8), { flag: "a" });
-    assert.match((await spawn()).labels[ROUTE_LABEL], /budget-warning=80%/);
+    assert.match(await warning(), /budget-warning=80%/);
     writeFileSync(run, turn(10), { flag: "a" });
     await assert.rejects(spawn, { reason: "xai-budget-exhausted", spawnRefused: true });
     writeFileSync(join(vsHome, "runner", "usage-ledger.jsonl"), "{broken");
