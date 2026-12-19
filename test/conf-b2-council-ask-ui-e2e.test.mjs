@@ -75,7 +75,7 @@ const VIEWPORTS = [
 ];
 
 /** Open a page with council routes mocked. `post` decides the reply of POST /council/ask. */
-async function open(vp, extra, theme, post, agentId = "demo-hub-riff") {
+async function open(vp, extra, theme, post, agentId = "demo-hub-riff", seatList = async () => SEATS) {
   const context = await browser.newContext({ viewport: vp, colorScheme: theme, ...extra });
   await context.addInitScript(`try{ localStorage.setItem("vs.vibePicked","1"); const p=JSON.parse(localStorage.getItem("vs.prefs.v1")||"{}"); localStorage.setItem("vs.prefs.v1", JSON.stringify({...p,"app.theme":"${theme}"})); }catch{}`);
   const page = await context.newPage();
@@ -85,7 +85,7 @@ async function open(vp, extra, theme, post, agentId = "demo-hub-riff") {
     const req = route.request();
     const url = new URL(req.url());
     const json = (status, body) => route.fulfill({ status, contentType: "application/json", body: JSON.stringify(body) });
-    if (url.pathname.endsWith("/council/seats")) { calls.seats++; return json(200, { ok: true, seats: SEATS, preamble: "You are a guest reviewer. Answer the question. No actions.", limits: LIMITS }); }
+    if (url.pathname.endsWith("/council/seats")) { calls.seats++; return json(200, { ok: true, seats: await seatList(calls.seats), preamble: "You are a guest reviewer. Answer the question. No actions.", limits: LIMITS }); }
     if (url.pathname.endsWith("/council/asks")) { calls.asks++; return json(200, { ok: true, asks: stored }); }
     if (url.pathname.endsWith("/council/ask") && req.method() === "POST") {
       const body = JSON.parse(req.postData() ?? "{}");
@@ -356,4 +356,43 @@ test("the action is RiffBot-only: no 'Ask a second model' on the Overlord, no gu
     if (await tab.count()) { await tab.click(); assert.equal(await page.locator('[data-testid="composer-ask-guest-btn"]').count(), 0); }
     assert.equal(calls.asks, 0, "no ask-history fetch for a non-RiffBot");
   } finally { await context.close(); }
+});
+
+// idea-2923 round 4 M1: a pending seat (version check still running) is selectable but Send is held until the re-fetched list
+// gives it a verdict; the modal re-fetches on its own and stops once no seat is pending.
+test("council ask modal: a pending seat holds Send, then turns available on its own (desktop dark)", async () => {
+  const SOL = { provider: "codex", model: "gpt-6.2-sol", family: "codex", label: "GPT-6.2 Sol", toolsAllowed: [] };
+  const gate = Promise.withResolvers();
+  const seatList = async (n) => {
+    if (n > 1) await gate.promise;
+    return [SEATS[0], n > 1 ? { ...SOL, available: true } : { ...SOL, available: false, pending: true, reason: "unavailable: checking `codex --version`; retry in a few seconds" }];
+  };
+  const [, vp, extra] = VIEWPORTS[0];
+  const { context, page, calls, errors } = await open(vp, extra, "dark", async () => ({ status: 200, body: { ok: true, ask: rec({}) } }), "demo-hub-riff", seatList);
+  try {
+    await page.waitForSelector('[data-testid="boring-composer-ask-guest-btn"], [data-testid="composer-more-tab"]', { timeout: 20000 });
+    await openModal(page);
+    const modal = page.locator('[data-testid="council-ask-modal"]');
+    const sol = modal.locator('[data-testid="council-seat"][data-model="gpt-6.2-sol"]');
+    await sol.waitFor();
+    assert.equal(await sol.getAttribute("data-pending"), "true");
+    assert.equal(await sol.locator('[data-testid="council-seat-reason"]').innerText(), "Checking…");
+    assert.equal(await sol.isEnabled(), true, "a pending seat can be picked");
+    await sol.click();
+    const send = modal.locator('[data-testid="council-send"]');
+    assert.equal(await send.isEnabled(), false, "Send is held on a pending seat");
+    assert.match(await modal.locator('[data-testid="council-blocker"]').innerText(), /Checking seats… \(GPT-6\.2 Sol\)/);
+    const deadline = Date.now() + 5000;
+    while (calls.seats < 2 && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
+    assert.equal(calls.seats, 2, "the modal re-fetched while a seat was pending");
+    gate.resolve();
+    await modal.locator('[data-testid="council-seat"][data-model="gpt-6.2-sol"][data-available="true"]').waitFor();
+    assert.equal(await sol.getAttribute("aria-checked"), "true", "the pick survives the refresh");
+    assert.equal(await send.isEnabled(), true);
+    await new Promise(r => setTimeout(r, 1200));
+    assert.equal(calls.seats, 2, "no re-fetch once no seat is pending");
+    assert.deepEqual(errors, []);
+  } finally {
+    await context.close();
+  }
 });

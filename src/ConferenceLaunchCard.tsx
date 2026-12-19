@@ -1,17 +1,17 @@
 import { createContext, useEffect, useState, useSyncExternalStore } from "react";
 import { resolveConferenceSeats, type ConferenceLaunchSpec } from "./conferenceLaunch";
 import { conference, conferenceLaunchRooms, setPendingConferencePitch, type TraySeat } from "./conferenceRoomClient";
+import { sharedSeatLoader, watchSeats } from "./seatWatch";
 
 export const ConferenceLaunchContext = createContext<{
   squad: string;
   openConference: (roomId: string, squad: string) => void;
 } | null>(null);
 
-// Share the in-flight GET across cards and StrictMode mounts. A later visit refreshes availability.
-let seatRequest: ReturnType<typeof conference.seats> | undefined;
-function liveSeats() {
-  return seatRequest ??= conference.seats().finally(() => { seatRequest = undefined; });
-}
+// Share the in-flight GET across cards and StrictMode mounts. A later visit refreshes availability. idea-2923 round 5 M2:
+// each card's watcher gives its GET a deadline; once every card has dropped a hung GET it is aborted, so Retry seats or a
+// remount starts a fresh one.
+const liveSeats = sharedSeatLoader(signal => conference.seats(signal));
 
 // Multiple panes can show the same message. Lock synchronously, before awaiting the POST.
 const creating = new Set<string>();
@@ -34,24 +34,31 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
   const roomId = busy ? undefined : state;
   const [seats, setSeats] = useState<TraySeat[]>();
   const [loadError, setLoadError] = useState("");
+  const [gaveUp, setGaveUp] = useState(false);
   const [attempt, setAttempt] = useState(0);
   const [error, setError] = useState("");
+  const watching = state !== "dismissed" && spec.seats.length > 0;
   useEffect(() => {
-    if (state === "dismissed" || !spec.seats.length) return;
-    let active = true;
+    if (!watching) return;
     setLoadError("");
-    liveSeats().then(({ seats }) => {
-      if (active) setSeats(seats);
-    }).catch(error => { if (active) setLoadError(errorText(error)); });
-    return () => { active = false; };
-  }, [attempt, spec.seats.length, state === "dismissed"]);
+    setGaveUp(false);
+    // idea-2923 round 4 M1: re-fetch while a requested seat's availability check is pending, so a cold probe never
+    // leaves a requested seat out of the room.
+    return watchSeats(signal => liveSeats(signal), {
+      onReply: reply => setSeats(reply.seats),
+      onError: error => setLoadError(errorText(error)),
+      onGiveUp: () => setGaveUp(true),
+    });
+  }, [attempt, watching]);
 
   if (state === "dismissed") return null;
-  const { resolved, unknown, unavailable } = resolveConferenceSeats(spec.seats, seats ?? []);
+  const { resolved, unknown, unavailable, pending } = resolveConferenceSeats(spec.seats, seats ?? []);
   const loading = spec.seats.length > 0 && !seats;
+  // Hold the launch while any requested seat has no verdict yet.
+  const checking = !roomId && pending.length > 0;
 
   async function launch() {
-    if (creating.has(id)) return;
+    if (creating.has(id) || checking) return;
     const existing = conferenceLaunchRooms.get(id);
     if (existing === "dismissed") return;
     if (existing) return openConference(existing);
@@ -79,14 +86,20 @@ export function ConferenceLaunchCard({ id, spec, squad, openConference }: {
           <div>{resolved.map(seat => seat.label).join(" → ") || "Choose seats in the room"}</div>
           {!!unknown.length && <div className="launch-warning">⚠ Skipping unknown seats · {unknown.join(", ")}</div>}
           {!!unavailable.length && <div className="launch-warning">⚠ Skipping unavailable seats · {unavailable.join(", ")}</div>}
+          {checking && (
+            <div role="status" data-testid="conference-launch-checking">
+              Checking seats · {pending.join(", ")}…
+              {(gaveUp || loadError) && <> <button type="button" className="btn ghost small" onClick={() => setAttempt(n => n + 1)}>Retry seats</button></>}
+            </div>
+          )}
         </>
       )}
       {!!spec.docs.length && <div>Context · {spec.docs.join(", ")}</div>}
       {spec.pitch && <div className="launch-pitch">{spec.pitch}</div>}
       {error && <div role="alert">{error}</div>}
       <div className="launch-actions">
-        <button type="button" className="btn ok small" disabled={busy || (!roomId && (loading || !squad))} onClick={launch}>
-          {busy ? "Creating…" : roomId ? "Open room ↗" : "Launch Conference ↗"}
+        <button type="button" className="btn ok small" disabled={busy || (!roomId && (loading || checking || !squad))} onClick={launch}>
+          {busy ? "Creating…" : roomId ? "Open room ↗" : checking ? "Checking seats…" : "Launch Conference ↗"}
         </button>
         <button type="button" className="btn ghost small" disabled={busy} onClick={() => {
           conferenceLaunchRooms.set(id, "dismissed");

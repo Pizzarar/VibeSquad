@@ -788,6 +788,7 @@ Usage:
   vs slot status [--pool <name>] [--json]   holders and waiters of a pool (default godot), with their Squads and the pool's reservations
   vs remote <host> [--ps|--sh] [--timeout <s>] [--wait <s>] [--scratch] [--status] [--json] -- <cmd>   run a one-shot command on a configured remote Windows host (hosts from <VIBESQUAD_HOME>/remote-hosts.json or VS_REMOTE_HOSTS; none built in) over SSH (idea-1395): PowerShell EncodedCommand by default (strips CLIXML & PQ warnings), --sh raw, per-host slot lock (exit 75 busy, --wait queues, --status shows holder/idle), --timeout kills remote process tree (exit 124), --scratch uses %USERPROFILE%\vs-scratch\<agent-id>\, no env/secrets passed through
   vs stop <agent> [--background]   interrupt an agent's current turn; --background instead stops an IDLE agent's held background shells (whole process trees; it gets a notice on its next input)
+  vs worker-prefix-trial on|off|status   owner shell only: E4 core worker prefix for mechanical Implement spawns now (bypasses the 2027-01-02 date gate only; default off; trial label vs.worker_prefix_trial=owner, never the formal cohort labels)
   vs review-waiver list [--json]   owner only, pending and reserved grants
   vs review-waiver revoke <grant-id>   owner only, use the ID from list
   vs review-waiver revoke --all [--lane <id>]   owner only, across all teams
@@ -2689,6 +2690,23 @@ export function loadPromptInput(verb, flags, readStdin = () => fs.readFileSync(0
     flags._ = [flags._[0], text];
   }
   return flags;
+}
+
+export async function commandWorkerPrefixTrial(flags, out = s => process.stdout.write(s), request = fetchWithLocalToken) {
+  assertOwnerShell("vs worker-prefix-trial");
+  const action = String(flags._[0] ?? "");
+  if (!["on", "off", "status"].includes(action)) throw new Error("Use vs worker-prefix-trial on|off|status");
+  const write = action !== "status";
+  const data = JSON.stringify({ enabled: action === "on" });
+  const res = await request("/__vibesquad/runner/worker-prefix-trial", {
+    port: Number(process.env.VIBESQUAD_PORT || 4180), file: localTokenPath(BASE_DIR),
+    method: write ? "POST" : "GET",
+    ...(write ? { headers: { "content-type": "application/json", "content-length": String(Buffer.byteLength(data)) }, body: data } : {}),
+  });
+  const body = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`worker-prefix-trial refused (${res.status}): ${body.error ?? "check the server version"}`);
+  out(`worker prefix owner trial: ${body.enabled ? "ON (new mechanical Implement spawns get the core prefix)" : "OFF (full prompt)"}\n`);
+  return 0;
 }
 
 export async function commandReviewWaiver(flags, out = s => process.stdout.write(s), request = fetchWithLocalToken) {
@@ -4713,6 +4731,7 @@ export const KNOWN_VERBS = [
   "inspect",
   "verdict",
   "review-waiver",
+  "worker-prefix-trial",
   "stop",
   "archive",
   "mcp",
@@ -5083,6 +5102,7 @@ export function main(argv) {
     if (command === "lesson" || command === "lessons") return commandLesson(flags);
     if (command === "wait") return commandWait(flags);
     if (command === "review-waiver") return commandReviewWaiver(flags);
+    if (command === "worker-prefix-trial") return commandWorkerPrefixTrial(flags);
     if (command === "verdict") return commandVerdict(flags);
     if (command === "storybook") return commandStorybook(flags);
     if (command === "push-guard") return commandPushGuard(flags);
