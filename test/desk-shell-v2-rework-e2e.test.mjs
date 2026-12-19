@@ -118,7 +118,8 @@ test("at 700px End and Enter open the last Promise slot by keyboard", { timeout:
 
 test("on Home the selected-card caption names the project", { timeout: 90_000, skip }, async t => {
   await session(t, { width: 1440, height: 900 }, [card("a", "queued", "Alpha")], async ({ page, id }) => {
-    await id("boring-station-bar").getByRole("button", { name: "Go to Home", exact: true }).click();
+    await page.getByText("Navigate", { exact: true }).click();
+    await page.locator(".shell-v2-cockpit-menu").getByRole("button", { name: "Home", exact: true }).click();
     await id("shell-v2-track").getByRole("button", { name: "Alpha · VibeSquad · VibeSquad · Queued", exact: true }).click();
     assert.equal(await id("shell-v2-selection").innerText(), "Card: Alpha · VibeSquad · VibeSquad · queued");
   });

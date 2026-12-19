@@ -78,16 +78,14 @@ test("weird-layer slot sizes match the @art contract and plain mode hides conten
   assert.match(css, /\.shell-v2-slot-mascot-more \{ width: 24px; height: 24px; \}/);
   assert.match(css, /\.shell-v2-slot-chrome \{ position: relative; width: 100%; height: 6px; \}/);
   assert.match(css, /\.shell-v2-slot-stamp \{ position: absolute;[^}]*width: 72px; height: 20px; \}/);
-  assert.match(css, /\.shell-v2-slot-vignette \{ width: 160px; height: 120px; \}/);
+  assert.match(css, /\.shell-v2-slot-vignette \{ width: 160px; max-width: 100%; height: 120px; overflow: clip; \}/);
   // Every v2 layout rule is scoped to the v2 frame, the v2 app attribute or the v2-only pill.
   for (const rule of css.split("\n").filter(line => /^html\[data-vibe/.test(line))) {
     assert.match(rule, /shell-v2|data-shell="v2"|station-spend/, rule);
   }
   const frame = ["BoringShellV2", "ShellV2PromiseTrack"].map(name =>
     readFileSync(new URL(`../src/${name}.tsx`, import.meta.url), "utf8")).join("\n");
-  for (const slot of ["mascot", "chrome", "stamp"]) assert.ok(frame.includes(`data-weird-slot="${slot}"`), slot);
-  // Controls never live inside a slot: every slot element is an empty, self-closing span.
-  for (const tag of frame.match(/<[a-z]+[^>]*data-weird-slot[^>]*>/g)) assert.match(tag, /^<span [^>]*\/>$/, tag);
+  for (const slot of ["mascot", "chrome", "stamp"]) assert.ok(!frame.includes(`data-weird-slot="${slot}"`), slot);
 });
 
 test("spend sums the project's recorded work spend against its cap", () => {

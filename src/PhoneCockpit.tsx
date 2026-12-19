@@ -2,7 +2,7 @@ import { type OpenSuccessor } from "./handoffDraft";
 import { coordinatorProviderRows, coordinatorSwitchChoices, selectCoordinator } from "./coordinatorChoices";
 import { useProfiles } from "./profiles";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { PhoneOwnerActions, useOwnerActionItems, useDecisionRefresh } from "./BoringDecisionDesk";
+import { PhoneOwnerActions, useOwnerActionItems, useOpenDecisions, useDecisionRefresh } from "./BoringDecisionDesk";
 import { useProposalCounts, useProposalStatus } from "./proposalCounts";
 import { AgentDrawer, triggerBrainstormRestart } from "./AgentDrawer";
 import type { RunnerConn } from "./daemonOverlay";
@@ -214,6 +214,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   const proposalCount = Object.values(useProposalCounts()).reduce((a, b) => a + b, 0);
   const [hasWaivers, setHasWaivers] = useState(false);
   const ownerActions = useOwnerActionItems().length + proposalCount;
+  const cockpitDecideCount = useOpenDecisions().length + proposalCount;
   // A failed proposal feed keeps Decide reachable so its error and Retry are never hidden (R3 M).
   const feedError = useProposalStatus() === "error";
   const teamIds = useMemo(() => views.map((v) => v.team.id), [views]);
@@ -648,7 +649,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
       </div>
       {shellV2 ? <>
         <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
-        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} decideCount={ownerActions || (feedError ? 1 : 0)} />
+        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} decideCount={cockpitDecideCount} />
       </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}

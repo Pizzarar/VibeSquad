@@ -32,7 +32,6 @@ export function SelectedPromiseCard({ work, project, lane, onOpenLane }: {
 }) {
   return (
     <article className="shell-v2-selected-card" data-testid="shell-v2-selected-card" data-work-id={work.workId}>
-      <span className="shell-v2-slot-stamp" data-weird-slot="stamp" aria-hidden="true" />
       <p className="shell-v2-card-state">{work.state}</p>
       <h3>{work.nextAction?.trim() || work.promiseRef || work.workId}</h3>
       <p>{project} · {lane}</p>

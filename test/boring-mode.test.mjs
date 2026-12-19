@@ -331,7 +331,7 @@ test("H4 station actions and the three project stations remain available", () =>
   assert.deepEqual(globalThis.__calls.map(c => c[0]), ["onAddBuddy", "onSettings"]);
 });
 
-test("U10: both frames use the station bar without Classic sidebar navigation", () => {
+test("D-9: the project cockpit replaces the station bar and keeps Classic sidebar navigation out", () => {
   reset();
   const p = props(squad());
   const checkNavigation = (tree) => {
@@ -343,7 +343,9 @@ test("U10: both frames use the station bar without Classic sidebar navigation", 
   checkNavigation(classic);
   byId(classic, "boring-shell-v2-btn").props.onClick();
   const v2 = render(p);
-  checkNavigation(v2);
+  assert.equal(byId(v2, "boring-station-bar"), null);
+  assert.equal(byId(v2, "boring-sidebar"), null);
+  assert.ok(byType(v2, "BoringShellV2").props.cockpit);
   byType(v2, "BoringShellV2").props.onClassic();
   const restored = render(p);
   checkNavigation(restored);
