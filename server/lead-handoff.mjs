@@ -43,7 +43,8 @@ import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./use
 import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagItem, tokenFlagClearOps, tokenFlagClearPatch } from "./token-flag.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
-import { FAILOVER_FROM_LABEL, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
+import { FAILOVER_FROM_LABEL, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveCappedProvidersPath, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS, spawnFamily } from "./provider-failover.mjs";
+import { isForbiddenRealHome } from "./test-guard.mjs";
 import { PROVIDERS } from "./provider-registry.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { laneControllerOf, resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
@@ -58,6 +59,9 @@ import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } f
 export { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT };
 // idea-2880 (owner Dec 19): compact-first is back on for leads (f5aa5b03 had set 0 = never compact). Same life cap as Buddies.
 export const LEAD_COMPACT_LIFE_CAP = COMPACT_LIFE_CAP;
+// idea-2910: stamp of a capped lead handed to a successor (read by idle-lane-kick: no kick for a lead waiting on its failover).
+export const CAPPED_HANDOFF_LABEL = "handoff-capped";
+export const CAPPED_RETRY_MS = 10 * 60 * 1000;
 
 // A predecessor lead that has sat in "initializing"/"queued" (never got a turn going) beyond this bound is stale:
 // the handoff must not block on it — spawn+retire immediately instead of steering/waiting for its reply.
@@ -843,6 +847,38 @@ export function validateLeadProfile(requested, profilesPath) {
 }
 
 /**
+ * The usage list the lead failover walk reads: `vs cap` families (in-memory + disk) as exhausted rows FIRST (isProviderOverQuota
+ * reads the first entry per family, so a live quota row must not shadow a cap; G2), then the live quota rows.
+ * capOpts: { cappedProviders?, cappedProvidersPath?, usageProviders?, ignoreDiskCaps? (in-memory caps + quota only) }.
+ */
+export function capUsageList(capOpts = {}) {
+  const quota = Array.isArray(capOpts.usageProviders) ? capOpts.usageProviders : [];
+  return [
+    ...Object.keys(
+      readCappedProviders({
+        useDiskCaps: true,
+        ...(capOpts.ignoreDiskCaps === true ? { ignoreDiskCaps: true } : {}),
+        ...(capOpts.cappedProviders !== undefined ? { cappedProviders: capOpts.cappedProviders } : {}),
+        ...(capOpts.cappedProvidersPath ? { cappedProvidersPath: capOpts.cappedProvidersPath } : {}),
+      }),
+    ).map((id) => ({ id, status: "exhausted", usedPct: 100 })),
+    ...quota,
+  ];
+}
+
+/**
+ * idea-2910: is the lead's OWN provider pool hard-capped right now (`vs cap` / an upstream quota cap / >=95% live quota /
+ * disabled)? Same list and check resolveLeadProfile walks for the successor (the soft quota line is not a cap: a lead under
+ * it keeps running). Pool = spawnFamily(provider, model), the key upstream quota caps are written under. { capped, reason }.
+ */
+export function leadProviderCapped(lead, capOpts = {}, profilesPath) {
+  const pool = spawnFamily(lead?.provider, lead?.model);
+  if (!pool) return { capped: false, reason: null };
+  const q = isProviderOverQuota(pool, capUsageList(capOpts), undefined, { ignoreDiskCaps: true, role: "lead", ...(profilesPath ? { profilesPath } : {}) });
+  return { capped: q.overQuota === true, reason: q.reason ?? null };
+}
+
+/**
  * Arg 3: the idea-359 requested successor profile (string), or P5c cap options
  * { requestedProfile?, cappedProviders?, cappedProvidersPath?, usageProviders? }.
  * An explicit profile is validated (400 unless role=lead) and then resolved like a label: a stored name resolves to that
@@ -869,17 +905,7 @@ export function resolveLeadProfile(oldLead, profilesPath, opts = {}) {
   const storedHit = profiles.some((p) => String(p?.name ?? "").toLowerCase() === desiredKey.toLowerCase());
   // Over-quota providers (usageProviders, >=95%) are skipped like capped ones, as the spawn hook does. Capped families
   // FIRST: isProviderOverQuota reads the first entry per family, so a live quota row must not shadow a `vs cap` (G2).
-  const quota = Array.isArray(capOpts.usageProviders) ? capOpts.usageProviders : [];
-  const usageList = [
-    ...Object.keys(
-      readCappedProviders({
-        useDiskCaps: true,
-        ...(capOpts.cappedProviders !== undefined ? { cappedProviders: capOpts.cappedProviders } : {}),
-        ...(capOpts.cappedProvidersPath ? { cappedProvidersPath: capOpts.cappedProvidersPath } : {}),
-      }),
-    ).map((id) => ({ id, status: "exhausted", usedPct: 100 })),
-    ...quota,
-  ];
+  const usageList = capUsageList(capOpts);
   const roleHit = storedHit ? null : roleSpawnConfig(desiredKey, { profiles, profilesPath, lane, usageList });
   // Only the lead role: a worker/Buddy role name here ("Implement") falls back like any unknown profile.
   const roleCfg = roleHit?.profile?.role === "lead" ? roleHit : null;
@@ -975,6 +1001,37 @@ export function createLeadHandoffCoordinator(deps = {}) {
   };
 
   const getBase = () => (typeof deps.baseHome === "function" ? deps.baseHome() : deps.baseHome);
+  // Quota reports (deps.usageProviders: a list, or a function returning the live list, as the spawn hook takes it).
+  // A source that throws = no quota data = no switch (fail-open to the requested profile; `vs cap` still applies).
+  // G2 r1 (H1): no deps.usageProviders = the live quota under this vs home (the spawn hook's default), so runner
+  // handoffs (vs handoff, MCP handoff_lead, UI, token-watch) fail over too; only an explicit value overrides it.
+  const readLiveQuota = () => {
+    const quotaSource = deps.usageProviders !== undefined ? deps.usageProviders : () => liveQuotaUsage({ home: getBaseHome(getBase()) });
+    try {
+      const u = typeof quotaSource === "function" ? quotaSource() : quotaSource;
+      return Array.isArray(u) ? u : null;
+    } catch {
+      return null;
+    }
+  };
+  // idea-2910 cap options for the capped-lead check. Hermetic (test-guard): under a test runner the developer's REAL
+  // ~/.vibesquad/capped-providers.json is never its DEFAULT source (a host `vs cap` would turn ladder tests at the flag into
+  // capped handoffs; live quota is already guarded in readLimits). An explicit deps.cappedProvidersPath, the env path inside a
+  // temp home and a temp VIBESQUAD_HOME are read as usual; production (no test runner) is unchanged.
+  const capOptions = () => {
+    const realCapFile = !deps.cappedProvidersPath && isForbiddenRealHome(resolveCappedProvidersPath({}));
+    const liveQuota = readLiveQuota();
+    return {
+      ...(deps.cappedProviders !== undefined ? { cappedProviders: deps.cappedProviders } : {}),
+      ...(deps.cappedProvidersPath ? { cappedProvidersPath: deps.cappedProvidersPath } : {}),
+      ...(realCapFile ? { ignoreDiskCaps: true } : {}),
+      ...(liveQuota ? { usageProviders: liveQuota } : {}),
+    };
+  };
+  // idea-2910: capped leads already handed to a successor (in-memory twin of the handoff-capped label), and the last failed try
+  // (no lead provider available: retried after CAPPED_RETRY_MS, not on every upsert).
+  const cappedHandedOff = new Set();
+  const cappedFailedAt = new Map();
 
   const setLabels = async (agentId, labels, name) => {
     if (typeof deps.setLabels === "function") {
@@ -1291,19 +1348,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const summary = readBrainstormSummary(laneId, rootDir);
     const cwd = oldLead?.cwd || rootDir;
     const latestPlan = findLanePlanFile(cwd, rootDir, laneId, summary.content);
-    // Quota reports (deps.usageProviders: a list, or a function returning the live list, as the spawn hook takes it).
-    // A source that throws = no quota data = no switch (fail-open to the requested profile; `vs cap` still applies).
-    // G2 r1 (H1): no deps.usageProviders = the live quota under this vs home (the spawn hook's default), so runner
-    // handoffs (vs handoff, MCP handoff_lead, UI, token-watch) fail over too; only an explicit value overrides it.
-    const quotaSource = deps.usageProviders !== undefined ? deps.usageProviders : () => liveQuotaUsage({ home: getBaseHome(getBase()) });
-    const liveQuota = (() => {
-      try {
-        const u = typeof quotaSource === "function" ? quotaSource() : quotaSource;
-        return Array.isArray(u) ? u : null;
-      } catch {
-        return null;
-      }
-    })();
+    const liveQuota = readLiveQuota(); // the coordinator's quota source (readLiveQuota above)
     const { profileName, spawnCfg, failover } = resolveLeadProfile(oldLead, deps.profilesPath, {
       requestedProfile,
       lane: laneId,
@@ -2001,7 +2046,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const handoffUnderway =
       selfHandedOff.has(lead.id) || autoHandedOff250.has(lead.id) || forced300.has(lead.id) || writePrompted250.has(lead.id) ||
       inFlightBySlot.has(slotKey) || completedBySlot.has(slotKey) ||
-      labels["handoff-auto-250"] === "1" || labels["handoff-hard-300"] === "1" || labels["handoff-write-prompted"] === "1";
+      labels["handoff-auto-250"] === "1" || labels["handoff-hard-300"] === "1" || labels["handoff-write-prompted"] === "1" ||
+      cappedHandedOff.has(lead.id) || labels[CAPPED_HANDOFF_LABEL] === "1";
     // After an ok compaction / on re-arm the soft flag is stale: clear it (and its nudge stamp, so the next crossing can
     // nudge again). Its needs-you is cleared only if it is still the soft flag's (an owner-facing needs-you set since stays).
     // Returns the stamp patch to write; the needs-you goes through clearTokenFlag (compare-and-clear), never this patch.
@@ -2013,6 +2059,50 @@ export function createLeadHandoffCoordinator(deps = {}) {
       if (tokenFlagClearOps(labels).length) labels = { ...labels, ...(await clearTokenFlag(lead.id, labels, { what })) };
       return patch;
     };
+    // idea-2910: a lead past the flag whose own provider is capped can neither compact nor write its packet nor reach 250k (its
+    // turns fail on the quota wall: rn-e294498aae33 idled at 186k for days). Before the compaction gate it hands off now: the
+    // successor's packet is synthesized and resolveLeadProfile walks the same caps, so it starts on an available provider.
+    // Once per lead (handoff-capped label); a spawn that fails (no lead provider free) un-stamps and retries after CAPPED_RETRY_MS.
+    if (used >= flagTokens && rawUsed < hardCapTokens) {
+      if (cappedHandedOff.has(lead.id) || labels[CAPPED_HANDOFF_LABEL] === "1") return { stage: "capped", triggered: false, usedTokens: used };
+      const failedAt = cappedFailedAt.get(lead.id);
+      const cap = !handoffUnderway && !(failedAt && Date.now() - failedAt < CAPPED_RETRY_MS)
+        ? (typeof deps.leadCapped === "function" ? deps.leadCapped(lead) : leadProviderCapped(lead, capOptions(), deps.profilesPath))
+        : null;
+      if (cap?.capped) {
+        cappedHandedOff.add(lead.id);
+        let claimed = false;
+        await rollbackOnThrow(cappedHandedOff, lead.id, async () => {
+          claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", [CAPPED_HANDOFF_LABEL]: "1" }, { pin: stampPin(labels, CAPPED_HANDOFF_LABEL), what: "capped stamp" });
+        });
+        if (!claimed) {
+          cappedHandedOff.delete(lead.id);
+          return { stage: "changed", triggered: false, usedTokens: used };
+        }
+        try {
+          appendLog(teamId, { lane: laneId, agent: lead.id, type: "metric", text: `lead-capped-handoff agent=${lead.id} provider=${lead.provider ?? "?"} used=${used} reason=${cap.reason ?? "capped"} -> successor` });
+        } catch { /* logging never blocks the handoff */ }
+        try {
+          const spawned = await spawnSuccessor({
+            oldLead: { ...lead, labels: { ...labels, "handoff-flagged": "1", [CAPPED_HANDOFF_LABEL]: "1" } },
+            trigger: "capped",
+            retireImmediately: false,
+            forceSynthesize: true,
+          });
+          cappedFailedAt.delete(lead.id);
+          return { stage: "capped", triggered: true, usedTokens: used, reason: cap.reason, ...spawned };
+        } catch (err) {
+          cappedHandedOff.delete(lead.id);
+          cappedFailedAt.set(lead.id, Date.now());
+          await patchLeadLabels(lead, { [CAPPED_HANDOFF_LABEL]: "" }, { what: "capped un-stamp" })
+            .catch((e) => console.warn(`[vibesquad] capped un-stamp ${lead.id}: ${e?.message ?? e}`));
+          labels = { ...labels, "handoff-flagged": "1", [CAPPED_HANDOFF_LABEL]: "" };
+          console.warn(`[vibesquad] capped lead handoff ${lead.id}: ${err?.message ?? err}`);
+          // falls through to the unchanged ladder below
+        }
+      }
+    }
+
     // K2b: an errored / closed / lost lead has no turn to compact in (compact-step would answer busy at every evaluation and the
     // ladder would never run): it skips compaction and walks the ladder as before K2 (same rule as token-watch's Buddy path).
     if (typeof deps.compactStep === "function" && rawUsed < hardCapTokens && !handoffUnderway && !isDeadForCompact(lead)) {
