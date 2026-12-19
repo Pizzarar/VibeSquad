@@ -1,6 +1,6 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
+import { defaultGit, loadRunWorktrees, observeRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 
@@ -125,7 +125,10 @@ export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd
     const activity = {};
     for (const run of runs) activity[run.id] = await readRunActivity(run.id);
     return activity;
-  }, describeUnexplained: (unexplained, runs) => describeUnexplained(cwd, unexplained, runs, review.stakes) });
+  },
+  // idea-2950 A: a may-write call the run's clean, unmoved worktree shows left nothing does not make a writer.
+  observedFor: (runs, activity) => observeRunWorktrees(runs, activity, { git: defaultGit }),
+  describeUnexplained: (unexplained, runs) => describeUnexplained(cwd, unexplained, runs, review.stakes) });
 }
 
 // A prospective writer can use its own labels for admission only. Review

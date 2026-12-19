@@ -391,6 +391,12 @@ export function writerFamiliesOfRun(a) {
 //   - its runner log is missing/unreadable or it has no known lifetime (cannot tell: fail closed), or
 //   - it made a may-write tool call after its own last commit on the branch (all of them when it never committed): edits it
 //     left for someone else to commit (fail closed: any edit tool, any shell command not provably read-only).
+//     idea-2950 A (gate audit 12-19 row 19): a structured file edit (Edit / Write / apply_patch, ACP edit / delete / move) in
+//     its cwd always counts. A call that only MAY write (a shell command off the read-only allowlist, a command cut at the
+//     ACP cap, an unknown tool, a subagent) counts unless the host observed that it left nothing: its worktree is clean now
+//     (`git status`, untracked files included), its HEAD and stash reflogs did not move since the call, and no commit in
+//     the evidence is that new (evidence.observed, review-writer-evidence.mjs observeRunWorktrees). No observation (no
+//     worktree, an unreadable reflog, an old-shape activity record) = counts, as before.
 // Fallback to every candidate run (the pre-1782 rule) when the evidence is missing or a non-merge in-scope commit belongs to
 // no candidate run's lifetime (a lead commit, a cherry-pick, a rewritten date): an unexplained commit never shrinks the set.
 // Scope = the reviewed range when the Review spawn names a base (reviewRangeBaseOf) that is an ancestor of the branch tip,
@@ -412,6 +418,11 @@ export const COMMIT_SLACK_BEFORE_MS = 2 * 1000;
 export const COMMIT_SLACK_AFTER_MS = 10 * 1000;
 /** git commit times are floored to the second: the `git commit` call itself can be logged up to 1 s after its commit time. */
 const COMMIT_TIME_FLOOR_MS = 1000;
+/**
+ * idea-2950 A: a reflog move or commit this close before a may-write call (or any time after it) may hold the call's
+ * effect: the observation then clears nothing. Reflog and commit times are whole seconds; one host clock (runner + git).
+ */
+export const OBSERVED_CHANGE_SLACK_MS = 60 * 1000;
 
 /** The base commit-ish a Review spawn's range label names ("" when none). Only revision-safe characters are accepted. */
 export function reviewRangeBaseOf(labels) {
@@ -796,31 +807,52 @@ export function pathOutsideCwd(target, cwd, pathApi = path) {
  * `created` event). Unknown tools may write; a file-edit tool aimed outside the cwd does not.
  */
 export function toolCallMayWrite(e, cwd = "") {
-  if (!e || typeof e !== "object") return true;
+  return toolCallWriteEffect(e, cwd) !== "none";
+}
+
+/** ACP kinds that are a structured file change (the agent's own edit tool), not a command that might write. */
+const ACP_FILE_EDIT_KINDS = new Set(["edit", "delete", "move"]);
+/** Structured patch tools (codex / opencode apply_patch) outside an ACP kind. */
+const PATCH_TOOL_RE = /^(?:apply_patch|applypatch|patch)$/i;
+
+/**
+ * idea-2950 A: what one runner-log tool call (phase "call") did to files in `cwd`:
+ *   "write" a structured file edit in the cwd (Edit / Write / MultiEdit / NotebookEdit / apply_patch; ACP edit, delete,
+ *           move): a write whatever the worktree shows later;
+ *   "maybe" may have changed files (a shell command off the read-only allowlist, a missing or cap-cut command, an unknown
+ *           tool or ACP kind, a subagent, a non-object entry): a write unless the host observed no change after it;
+ *   "none"  provably read-only, or a file edit aimed outside the cwd.
+ */
+export function toolCallWriteEffect(e, cwd = "") {
+  if (!e || typeof e !== "object") return "maybe";
   const name = clean(e.name);
   const kind = clean(e.kind);
+  const maybe = (mayWrite) => (mayWrite ? "maybe" : "none");
   if (kind) {
     // ACP providers (agy/Gemini, opencode): the call's kind, and the command line for execute.
-    if (ACP_READ_ONLY_KINDS.has(kind)) return false;
+    if (ACP_READ_ONLY_KINDS.has(kind)) return "none";
     // rn-80f82116e662 M3: the title is not the command; no command, or one at the adapter's cap (its tail cut), may write.
-    if (kind === "execute") return typeof e.command !== "string" || e.command.length >= ACP_COMMAND_MAX_CHARS || shellMayWrite(e.command);
-    if (kind === "other") return !ACP_READ_ONLY_OTHER_RE.test(name);
+    if (kind === "execute") return maybe(typeof e.command !== "string" || e.command.length >= ACP_COMMAND_MAX_CHARS || shellMayWrite(e.command));
+    if (kind === "other") return maybe(!ACP_READ_ONLY_OTHER_RE.test(name));
     // agy titles a file edit "File <path>" (relative to the run's cwd).
-    if (kind === "edit" && /^File /.test(name) && pathOutsideCwd(name.slice(5), cwd)) return false;
-    return true; // edit, delete, move, unknown
+    if (kind === "edit" && /^File /.test(name) && pathOutsideCwd(name.slice(5), cwd)) return "none";
+    return ACP_FILE_EDIT_KINDS.has(kind) ? "write" : "maybe"; // edit, delete, move; an unknown kind
   }
-  if (CLAUDE_READ_ONLY_TOOLS.has(name)) return false;
-  if (CLAUDE_FILE_TOOLS.has(name)) return !pathOutsideCwd(e.input?.file_path ?? e.input?.notebook_path, cwd);
-  if (name === "Bash" || name === "bash" || name === "PowerShell") return shellMayWrite(e.input?.command); // missing/blank: true
-  if (name.startsWith("mcp__vibesquad__")) return false;
-  if (name.startsWith("mcp__playwright__")) return PLAYWRIGHT_WRITE_RE.test(name);
-  return true; // Edit, Write, MultiEdit, NotebookEdit, Agent/Task (subagents), anything unknown
+  if (CLAUDE_READ_ONLY_TOOLS.has(name)) return "none";
+  if (CLAUDE_FILE_TOOLS.has(name)) return pathOutsideCwd(e.input?.file_path ?? e.input?.notebook_path, cwd) ? "none" : "write";
+  if (PATCH_TOOL_RE.test(name)) return "write";
+  if (name === "Bash" || name === "bash" || name === "PowerShell") return maybe(shellMayWrite(e.input?.command)); // missing/blank: maybe
+  if (name.startsWith("mcp__vibesquad__")) return "none";
+  if (name.startsWith("mcp__playwright__")) return maybe(PLAYWRIGHT_WRITE_RE.test(name));
+  return "maybe"; // Agent/Task (subagents), anything unknown
 }
 
 const PROGRESS_TYPES = new Set(["tool", "output", "usage", "turn_done", "session", "permission"]);
 
 /**
- * A run's activity from its runner log text: { startMs, endMs, writeMs } (writeMs = times of may-write tool calls, ascending).
+ * A run's activity from its runner log text: { startMs, endMs, writeMs, effectMs, cwd } (writeMs = times of may-write tool
+ * calls, ascending; effectMs = the subset that are structured file edits, toolCallWriteEffect "write"; cwd = the `created`
+ * event's cwd, the worktree the calls were judged against).
  * startMs = the `created` event, endMs = the last turn-progress event (archive/cancel bookkeeping does not extend it).
  * null when the text has no `created` event (not a runner log, or truncated), a non-empty line is not a JSON object, or a
  * may-write tool call has no valid time: cannot tell.
@@ -830,6 +862,7 @@ export function runActivityFromLog(text) {
   let endMs = null;
   let cwd = "";
   const writeMs = [];
+  const effectMs = [];
   for (const line of String(text ?? "").split("\n")) {
     if (!line.trim()) continue;
     // rn-80f82116e662 L2: a corrupt or truncated line may be the tool call that wrote: cannot tell (null: the run counts).
@@ -847,11 +880,16 @@ export function runActivityFromLog(text) {
     }
     const progress = PROGRESS_TYPES.has(e.type) || (e.type === "status" && (e.status === "running" || e.status === "idle"));
     if (progress && (endMs === null || ts > endMs)) endMs = ts;
-    if (e.type === "tool" && e.phase === "call" && toolCallMayWrite(e, cwd)) writeMs.push(ts);
+    if (e.type === "tool" && e.phase === "call") {
+      const effect = toolCallWriteEffect(e, cwd);
+      if (effect !== "none") writeMs.push(ts);
+      if (effect === "write") effectMs.push(ts);
+    }
   }
   if (startMs === null) return null;
   writeMs.sort((a, b) => a - b);
-  return { startMs, endMs: endMs ?? startMs, writeMs };
+  effectMs.sort((a, b) => a - b);
+  return { startMs, endMs: endMs ?? startMs, writeMs, effectMs, cwd };
 }
 
 const isoMs = (v) => {
@@ -864,7 +902,9 @@ const isoMs = (v) => {
  *   commits:  [{ sha, authorMs, commitMs, merge, inScope }] for the whole branch (fork point..tip), newest first or any order;
  *             plus (idea-1782) inScope:false entries with `cwds` (pre-fork own commits from the reflogs): they only set the last
  *             own commit of a run whose cwd is listed, never scope a commit in and never count as unexplained;
- *   activity: { [runId]: { startMs, endMs, writeMs } | null } from runActivityFromLog.
+ *   activity: { [runId]: { startMs, endMs, writeMs, effectMs, cwd } | null } from runActivityFromLog;
+ *   observed (optional, idea-2950 A): { [runId]: { clean: true, lastMoveMs } | null } host observation of the run's worktree
+ *             (review-writer-evidence.mjs observeRunWorktrees); missing = none (may-write calls count, as before).
  * Returns { runs, fallback } (fallback = the evidence could not explain the scope, so every candidate counts), plus
  * `unexplained: true` when an in-scope commit falls in no candidate's lifetime (a lead's commit, a cherry-pick, a run past
  * the agent list cap): someone unrecorded wrote it (rn-e943b4657995 M1).
@@ -914,9 +954,33 @@ export function writerRunsByEvidence(runs, evidence, unexplainedCommits) {
     if (!act || !Array.isArray(act.writeMs)) return void out.push(a); // no runner log: cannot tell
     let lastOwn = -Infinity;
     for (const c of commits) for (const t of hits(c, i)) if (t > lastOwn) lastOwn = t;
-    if (act.writeMs.some((t) => t > lastOwn + COMMIT_TIME_FLOOR_MS)) out.push(a); // edits after its last commit (or with none): left for others
+    const late = act.writeMs.filter((t) => t > lastOwn + COMMIT_TIME_FLOOR_MS);
+    if (!late.length) return; // no may-write call after its last own commit
+    // idea-2950 A: edits after its last commit (or with none), left for others, unless every late call only MAY have written
+    // and the host saw no change after the first of them.
+    if (!Array.isArray(act.effectMs) || act.effectMs.some((t) => t > lastOwn + COMMIT_TIME_FLOOR_MS)) return void out.push(a);
+    if (!observedNoChangeSince(evidence.observed?.[a.id], Math.min(...late), commits)) out.push(a);
   });
   return { runs: out, fallback: false };
+}
+
+/**
+ * idea-2950 A: true only when `obs` (review-writer-evidence.mjs observeRunWorktrees: { clean: true, lastMoveMs }) shows the
+ * run's worktree clean now with no HEAD / stash reflog move, and `commits` hold no commit, at or after `sinceMs` minus
+ * OBSERVED_CHANGE_SLACK_MS: whatever the calls from `sinceMs` on did left no change git can see. Anything else (no
+ * observation, a dirty tree, an unparsed time) = false.
+ */
+export function observedNoChangeSince(obs, sinceMs, commits = []) {
+  if (!obs || typeof obs !== "object" || obs.clean !== true) return false;
+  if (!Number.isFinite(sinceMs) || typeof obs.lastMoveMs !== "number" || Number.isNaN(obs.lastMoveMs)) return false;
+  const cutoff = sinceMs - OBSERVED_CHANGE_SLACK_MS;
+  if (obs.lastMoveMs >= cutoff) return false;
+  for (const c of Array.isArray(commits) ? commits : []) {
+    // Every commit in the evidence, merges and pre-fork reflog entries included; an unparsed time cannot be placed.
+    const times = [c?.authorMs, c?.commitMs];
+    if (times.some((t) => !Number.isFinite(t) || t >= cutoff)) return false;
+  }
+  return true;
 }
 
 /**
@@ -1662,14 +1726,16 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
 // cross-line grants or label-only substitutes for missing commit evidence.
 // idea-2840: with `worktrees` (loadRunWorktrees), runs are also matched by their worktree's git branch and by where the
 // scope's commits were made (widenBranchRuns); a run whose worktree is gone and whose log cannot be read is an extra writer.
-export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null }) {
+export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null, observedFor = null }) {
   const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
   let runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents, worktrees)))];
   let extras = [];
   if (worktrees) ({ runs, extras } = await widenBranchRuns({ runs, names: [...names], agents, worktrees, commits, namesBranch }));
   const activity = await activityFor(runs);
   const unexplained = [];
-  const judged = writerRunsByEvidence(runs, { commits, activity }, unexplained);
+  // idea-2950 A: host observation of each run's worktree (none = every may-write call counts, as before).
+  const observed = observedFor ? await observedFor(runs, activity) : null;
+  const judged = writerRunsByEvidence(runs, { commits, activity, ...(observed ? { observed } : {}) }, unexplained);
   if (judged.fallback || !judged.runs.length) {
     const detail = await describeUnexplained(unexplained, runs);
     throw new Error(`Unexplained Tier A commit or missing writer history\n${detail}`);

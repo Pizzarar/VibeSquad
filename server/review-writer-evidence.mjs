@@ -456,7 +456,120 @@ export async function loadWriterEvidence({ cwd: rawCwd, branch, base = "", runs 
     const id = String(a?.id ?? "");
     if (id && !(id in activity)) activity[id] = await readRunActivity(id, { home: home ?? runnerHome() });
   }
-  return { commits, activity, range, tip };
+  const observed = await observeRunWorktrees(runs, activity, { git });
+  return { commits, activity, observed, range, tip };
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// idea-2950 A (gate audit 12-19 row 19): host-observed file changes. A run whose only late tool calls MAY have written (a
+// shell command off the read-only allowlist, a cap-cut ACP command, an unknown tool) is no writer when its worktree shows
+// nothing those calls could have left: `git status` clean (untracked files included) and no HEAD / stash reflog move since
+// (review-writer.mjs observedNoChangeSince also checks the evidence's commit times). Read-only: one `git status` per
+// worktree (fsmonitor off, no optional locks) and the reflog files. Anything unreadable = null (no observation: the calls
+// count). Known limit: a run that copies its uncommitted edits into another worktree and then discards them in its own
+// (checkout -- / rm, no reflog move) is not seen; a structured edit tool aimed outside the cwd was never counted either.
+// ---------------------------------------------------------------------------------------------------------------------
+
+/** Times (ms) of a reflog file's entries: [] for an empty file, null when absent (ENOENT), unreadable, too big or malformed. */
+async function reflogTimes(file) {
+  let text;
+  try {
+    if ((await fs.promises.stat(file)).size > MAX_HEAD_REFLOG_BYTES) return null;
+    text = await fs.promises.readFile(file, "utf8");
+  } catch {
+    return null;
+  }
+  const out = [];
+  for (const line of text.split("\n")) {
+    if (!line.trim()) continue;
+    // "<old> <new> <name> <<email>> <unix seconds> <+-hhmm>\t<message>"
+    const m = /> (\d{1,12}) [+-]\d{4}(?:\t|$)/.exec(line);
+    if (!m) return null;
+    out.push(Number(m[1]) * 1000);
+  }
+  return out;
+}
+
+const exists = async (p) => {
+  try {
+    await fs.promises.lstat(p);
+    return true;
+  } catch {
+    return false;
+  }
+};
+
+/** True when refs/stash exists in the common dir (loose or packed); null when packed-refs cannot be read. */
+async function stashRefExists(commonDir) {
+  if (await exists(path.join(commonDir, "refs", "stash"))) return true;
+  try {
+    return /^[0-9a-f]{40,64} refs\/stash$/m.test(await fs.promises.readFile(path.join(commonDir, "packed-refs"), "utf8"));
+  } catch (error) {
+    return error?.code === "ENOENT" ? false : null;
+  }
+}
+
+/** Porcelain v2 output that a real `git status` printed for a clean tree: a branch header and no entry. */
+function statusIsClean(out) {
+  if (typeof out !== "string") return null;
+  const recs = out.split("\0").filter(Boolean);
+  if (!recs.some((r) => r.startsWith("# branch.oid "))) return null; // not git status output: cannot tell
+  return recs.every((r) => r.startsWith("# "));
+}
+
+/**
+ * One worktree's observation: { clean: true, lastMoveMs } (lastMoveMs = newest HEAD / stash reflog time, -Infinity for
+ * none), { clean: false } (changes present), or null (cannot observe: no .git here, not git status output, no HEAD reflog,
+ * a stash ref without a reflog, anything unreadable). Status is read before the reflogs: a commit landing in between
+ * shows as a move.
+ */
+export async function observeWorktree(dir, git = defaultGit) {
+  try {
+    await fs.promises.lstat(path.join(dir, ".git")); // its own .git: a removed worktree must not borrow a parent repo
+  } catch {
+    return null;
+  }
+  const dirs = await gitDirsFs(dir);
+  if (!dirs) return null;
+  const clean = statusIsClean(await git(dir, ["-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-z",
+    "--untracked-files=all", "--ignore-submodules=none"]));
+  if (clean === null) return null;
+  if (!clean) return { clean: false };
+  const head = await reflogTimes(path.join(dirs.gitDir, "logs", "HEAD"));
+  if (!head) return null;
+  let stash = await reflogTimes(path.join(dirs.commonDir, "logs", "refs", "stash"));
+  if (!stash) {
+    const ref = await stashRefExists(dirs.commonDir);
+    if (ref !== false) return null; // a stash with no readable reflog, or unreadable refs: cannot time it
+    stash = [];
+  }
+  return { clean: true, lastMoveMs: Math.max(-Infinity, ...head, ...stash) };
+}
+
+/**
+ * idea-2950 A: runId -> observeWorktree of the run's worktree, for each run with a may-write call that is not a structured
+ * edit (the only calls an observation can clear). The run's cwd must be absolute and the same dir its runner log judged the
+ * calls against (activity.cwd); otherwise null. One observation per worktree.
+ * @param {any[]} runs @param {Record<string, any>} activity
+ */
+export async function observeRunWorktrees(runs, activity, { git = defaultGit } = {}) {
+  const out = {};
+  const byDir = new Map();
+  for (const a of Array.isArray(runs) ? runs : []) {
+    const id = String(a?.id ?? "");
+    if (!id || id in out) continue;
+    const act = activity?.[id];
+    out[id] = null;
+    if (!act || !Array.isArray(act.writeMs) || !Array.isArray(act.effectMs) || act.writeMs.length <= act.effectMs.length) continue;
+    const raw = typeof a.cwd === "string" ? a.cwd.trim() : "";
+    const logged = typeof act.cwd === "string" ? act.cwd.trim() : "";
+    if (!raw || !logged || !path.isAbsolute(raw) || !path.isAbsolute(logged)) continue;
+    const dir = path.resolve(raw);
+    if (dir !== path.resolve(logged)) continue;
+    if (!byDir.has(dir)) byDir.set(dir, observeWorktree(dir, git).catch(() => null));
+    out[id] = await byDir.get(dir);
+  }
+  return out;
 }
 
 export async function reviewFork(cwd, tip, git = defaultGit) {
