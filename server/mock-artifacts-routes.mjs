@@ -70,8 +70,49 @@ export function buildRiffPrompt({ spec = "", currentHtml = "", instruction = "" 
   return parts.join("\n\n");
 }
 
-// Every matcher below is linear: no nested/unbounded lookaheads, `[^<>]` stops at the next tag start.
-const looksHtml = s => /^\s*(<!doctype\s+html|<html[\s>])/i.test(s) || (/<\/?(html|body|div|main|section|head)[\s>]/i.test(s) && /<[a-z][^<>]*>/i.test(s) && /<\/[a-z]+>/i.test(s));
+// No regex runs on untrusted reply/mock text below: every matcher is an indexOf/char loop, linear in input size.
+const isAlpha = c => (c >= 97 && c <= 122) || (c >= 65 && c <= 90);
+const wsEnd = (s, i) => { while (i < s.length && isWs(s.charCodeAt(i))) i++; return i; };
+const lowerAt = (s, i, word) => s.length >= i + word.length && s.slice(i, i + word.length).toLowerCase() === word;
+/** `<!doctype\s+html` or `<html[\s>]` starting exactly at s[p] (which must be "<"). */
+function docStartAt(s, p) {
+  if (lowerAt(s, p, "<!doctype")) {
+    const k = wsEnd(s, p + 9);
+    return k > p + 9 && lowerAt(s, k, "html");
+  }
+  if (lowerAt(s, p, "<html")) {
+    const c = s.charCodeAt(p + 5);
+    return p + 5 < s.length && (c === 62 || isWs(c));
+  }
+  return false;
+}
+/** Index of the first doc-start marker, or -1. */
+function findDocStart(s) {
+  for (let p = s.indexOf("<"); p >= 0; p = s.indexOf("<", p + 1)) if (docStartAt(s, p)) return p;
+  return -1;
+}
+const BLOCK_TAGS = new Set(["html", "body", "div", "main", "section", "head"]);
+/** Single pass over "<" positions; each probe stops at the next "<" or ">" so total work is linear. */
+function looksHtml(s) {
+  if (startsDoc(s)) return true;
+  let block = false, open = false, close = false;
+  for (let p = s.indexOf("<"); p >= 0 && !(block && open && close); p = s.indexOf("<", p + 1)) {
+    let k = p + 1;
+    const slash = s[k] === "/";
+    if (slash) k++;
+    const n0 = k;
+    while (k < s.length && isAlpha(s.charCodeAt(k))) k++;
+    if (k === n0) continue;
+    const c = s.charCodeAt(k);
+    if (!block && k < s.length && (c === 62 || isWs(c)) && BLOCK_TAGS.has(s.slice(n0, k).toLowerCase())) block = true;
+    if (slash) { if (s[k] === ">") close = true; continue; }
+    if (!open) {
+      while (k < s.length && s[k] !== "<" && s[k] !== ">") k++;
+      if (s[k] === ">") open = true;
+    }
+  }
+  return block && open && close;
+}
 
 const isWs = c => c === 32 || (c >= 9 && c <= 13);
 /** True when s ends with </html> (optional whitespace before ">" and after). Reverse scan, O(trailing whitespace). */
@@ -83,9 +124,13 @@ function endsWithHtmlClose(s) {
   while (k >= 0 && isWs(s.charCodeAt(k))) k--;
   return k >= 5 && s.slice(k - 5, k + 1).toLowerCase() === "</html";
 }
-const startsDoc = s => /^\s*(<!doctype\s+html|<html[\s>])/i.test(s);
+function startsDoc(s) {
+  const p = wsEnd(s, 0);
+  return s[p] === "<" && docStartAt(s, p);
+}
 const isCompleteDoc = s => startsDoc(s) && endsWithHtmlClose(s);
 
+// Single-char class, no quantifier or alternation: cannot backtrack, linear.
 const asciiLower = s => s.replace(/[A-Z]/g, c => String.fromCharCode(c.charCodeAt(0) + 32));
 /** Index just past the last `</html\s*>`, or -1. Reverse scan over an ASCII-lowercased (length-preserving) copy. */
 function lastHtmlCloseEnd(reply) {
@@ -100,8 +145,21 @@ function lastHtmlCloseEnd(reply) {
   return -1;
 }
 
-const OPEN_RE = /^(`{3,})([A-Za-z0-9_-]*)[^`]*$/;
-const CLOSE_RE = /^(`{3,})\s*$/;
+/** Opening fence: >=3 leading backticks, [A-Za-z0-9_-]* lang, then no further backtick. Returns { len, lang } or null. */
+function parseOpen(line) {
+  let n = 0;
+  while (line.charCodeAt(n) === 96) n++;
+  if (n < 3) return null;
+  let j = n;
+  for (let c = line.charCodeAt(j); (c >= 48 && c <= 57) || isAlpha(c) || c === 95 || c === 45; c = line.charCodeAt(++j));
+  return line.indexOf("`", j) === -1 ? { len: n, lang: line.slice(n, j) } : null;
+}
+/** Closing fence: >=3 backticks then only whitespace (same set as \s). Returns backtick count or 0. */
+function parseClose(line) {
+  let n = 0;
+  while (line.charCodeAt(n) === 96) n++;
+  return n >= 3 && line.slice(n).trim() === "" ? n : 0;
+}
 
 /** Pull the HTML document out of a fenced block or a raw reply. Returns { ok, html } or { ok:false, error }. */
 export function extractHtml(reply) {
@@ -112,22 +170,23 @@ export function extractHtml(reply) {
   let html = null, frag = null, fenced = 0, open = null, openAt = 0;
   for (let i = 0; i < lines.length && html === null; i++) {
     if (open === null) {
-      const m = OPEN_RE.exec(lines[i]);
+      const m = parseOpen(lines[i]);
       if (m) { open = m; openAt = i; }
       continue;
     }
-    const c = CLOSE_RE.exec(lines[i]);
-    if (!c || c[1].length < open[1].length) continue;
-    const lang = open[2];
+    const c = parseClose(lines[i]);
+    if (c < open.len) continue;
+    const lang = open.lang;
     open = null;
-    if (lang !== "" && !/^html?$/i.test(lang)) continue;
+    const lg = lang.toLowerCase();
+    if (lg !== "" && lg !== "html" && lg !== "htm") continue;
     fenced++;
     const body = lines.slice(openAt + 1, i).join("\n");
     if (isCompleteDoc(body)) html = body;
     else if (frag === null && !startsDoc(body) && looksHtml(body)) frag = body;
   }
   if (html === null) {
-    const start = reply.search(/<!doctype\s+html|<html[\s>]/i);
+    const start = findDocStart(reply);
     const end = start >= 0 ? lastHtmlCloseEnd(reply) : -1;
     if (start >= 0 && end > start) {
       const raw = reply.slice(start, end);
@@ -137,7 +196,7 @@ export function extractHtml(reply) {
   if (html === null) {
     // fragment fallback: a fenced non-document snippet; never a truncated document
     if (frag !== null) html = frag;
-    else if (!fenced && !startsDoc(reply) && looksHtml(reply) && !/```/.test(reply)) html = reply;
+    else if (!fenced && !startsDoc(reply) && looksHtml(reply) && !reply.includes("```")) html = reply;
   }
   if (html === null) return { ok: false, error: "NOT_HTML", message: "Reply contained no complete HTML document" };
   html = html.trim();

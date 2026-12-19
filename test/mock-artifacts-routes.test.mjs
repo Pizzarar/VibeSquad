@@ -90,6 +90,11 @@ test("extractHtml/buildRiffPrompt: 512KB adversarial inputs finish fast and neve
     manyTagStarts: "<div>" + "<a ".repeat(N / 3),
     manyBacktickRuns: "` ".repeat(N / 2),
     hugeRun: "`".repeat(N),
+    longFenceLine: "```" + "a".repeat(N - 8) + "`",
+    longBacktickLine: "`".repeat(N / 2) + "x" + "`".repeat(N / 2 - 1),
+    longLangRun: "```" + "a-_9".repeat((N - 8) / 4),
+    longTrailingSpaces: "```html" + " ".repeat(N - 12) + "x",
+    longCloseSpaces: "```html\n```" + " ".repeat(N - 20) + "x",
     nestedFences: "````\n```html\n".repeat(N / 13),
   };
   for (const [name, input] of Object.entries(cases)) {
