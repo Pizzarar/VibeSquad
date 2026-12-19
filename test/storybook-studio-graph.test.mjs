@@ -9,6 +9,7 @@ import {
   dialogueRootsFor,
   EMPTY_STUDIO_GRAPH_FILTERS,
   ledgerHighlightForFlag,
+  studioSceneHighlight,
   studioDeepLink,
   studioFilterOptions,
   studioBackEdgePath,
@@ -253,6 +254,22 @@ test("flag highlight maps a choice flag-set to its visible transition", () => {
   assert.equal(highlight.edgeIds.size, 1);
   const graph = buildDialogueGraph(fixture, ["dlg.workshop"], fixtureFindings);
   assert.ok(graph.edges.some(edge => highlight.edgeIds.has(edge.id) && edge.target === "dlg.lens#start"));
+});
+
+test("ledger highlights roll dialogue-node setters/readers up to the quests the quest web shows", () => {
+  const quests = buildQuestGraph(fixture, fixtureFindings).nodes.map(node => node.id);
+  const lit = (flag, kind, visible) => [...studioSceneHighlight(fixture, ledgerHighlightForFlag(fixture, flag), kind, visible)].sort();
+  // inspected_bench is only set on dlg.workshop#start: the quest web lights quest.light_beacon (step dialogue dlg.workshop).
+  assert.ok(!quests.includes("dlg.workshop#start"));
+  assert.deepEqual(lit("beacon.inspected_bench", "quests", quests), ["quest.light_beacon"]);
+  // has_oil is read by the quest itself and by the workshop choice.
+  assert.deepEqual(lit("beacon.has_oil", "quests", quests), ["quest.light_beacon"]);
+  // Inside the drill-in the raw node lights up.
+  const workshop = buildDialogueGraph(fixture, ["dlg.workshop"], fixtureFindings).nodes.map(node => node.id);
+  assert.deepEqual(lit("beacon.inspected_bench", "dialogue", workshop), ["dlg.workshop#start"]);
+  // A flag nothing sets or reads, or no highlight at all, lights nothing.
+  assert.deepEqual(lit("beacon.tide_level", "quests", quests), []);
+  assert.equal(studioSceneHighlight(fixture, null, "quests", quests).size, 0);
 });
 
 test("desktop-only graph gate excludes phone widths and Android even on wide viewports", () => {

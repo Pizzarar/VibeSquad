@@ -10,8 +10,8 @@ import { commandStory } from "../cli/story.mjs";
 import { loadStudioIndex } from "../server/storybook/adapters/studio.mjs";
 import { runChecks } from "../server/storybook/checks/index.mjs";
 import {
-  actionsFor, applyAction, buildPathModel, describeBlocker, describeStep, findPath, flagLedger, initialState,
-  parseFlagPreset, PathError, resolveStart,
+  actionsFor, applyAction, buildPathModel, describeBlocker, describeStep, findPath, flagFindings, flagLedger, initialState,
+  ledgerSources, parseFlagPreset, PathError, resolveStart,
 } from "../server/storybook/path.mjs";
 import { studioRequest } from "../server/storybook/studio-api.mjs";
 
@@ -141,6 +141,24 @@ for (const [name, index] of Object.entries(sources)) {
       assert.throws(() => flagLedger(index, "nope"), code("unknown-flag"));
     });
 
+    test("ledger rows list setter/reader IDs and the findings on the flag or on the set/read reference", async () => {
+      const findings = await runChecks(index, { id: "studio" });
+      const rows = Object.fromEntries(flagLedger(index).map((row) => [row.id, row]));
+      const rules = (id) => flagFindings(rows[id], findings).map((finding) => `${finding.rule} ${finding.subject.id}`).sort();
+      assert.deepEqual(ledgerSources(rows["beacon.has_oil"].reads), ["dlg.workshop#start", "quest.light_beacon"]);
+      assert.deepEqual(ledgerSources(rows["beacon.has_oil"].sets), []);
+      assert.deepEqual(ledgerSources(rows["beacon.inspected_bench"].sets), ["dlg.workshop#start"]);
+      // NAR009 sits on the outcome that reads has_oil; NAR004 on the same reader node is a different choice, so it stays off.
+      assert.deepEqual(rules("beacon.has_oil"), ["NAR008 beacon.has_oil", "NAR009 quest.light_beacon#lit"]);
+      assert.deepEqual(rules("beacon.inspected_bench"), ["NAR007 beacon.inspected_bench"]);
+      assert.deepEqual(rules("beacon.tide_level"), []);
+      assert.deepEqual(flagFindings(rows["beacon.has_oil"], []), []);
+      // A finding on the reader with no location only counts when its subject is the reader itself.
+      const loose = (id) => ({ rule: "X", subject: { kind: "k", id }, location: null });
+      assert.deepEqual(flagFindings(rows["beacon.has_oil"], [loose("quest.light_beacon"), loose("quest.light_beacon#lit")]).map((f) => f.subject.id),
+        ["quest.light_beacon"]);
+    });
+
     test("the simulator shows locked choices with the missing flag and walks the found path", () => {
       const model = buildPathModel(index);
       const start = resolveStart(model);
@@ -170,6 +188,46 @@ for (const [name, index] of Object.entries(sources)) {
     });
   });
 }
+
+test("dialogue cycles terminate: the walk still finds the shortest path or refuses an unreachable node", async (t) => {
+  const repo = fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "b7-cycle-"));
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  execFileSync("git", ["init", "-q", repo]);
+  fs.cpSync(fixtureStudio, path.join(repo, "studio"), { recursive: true });
+  const dialogue = path.join(repo, "studio/narrative/dialogue");
+  // start <-> wander loops inside dlg.arrival; dlg.workshop#lit loops back to dlg.arrival#start across dialogues.
+  const arrival = path.join(dialogue, "arrival.yaml");
+  fs.writeFileSync(arrival, fs.readFileSync(arrival, "utf8").replace("    text: Mind the tide.\n",
+    "    text: Mind the tide.\n    choices:\n      - text: Back to the start.\n        to: start\n"));
+  const workshop = path.join(dialogue, "workshop.yaml");
+  fs.writeFileSync(workshop, fs.readFileSync(workshop, "utf8").replace("    text: The beacon blazes over the bay.\n    end: true\n",
+    "    text: The beacon blazes over the bay.\n    goto: dlg.arrival#start\n"));
+  const index = await loadStudioIndex({ repo, squad: "b7-cycle", localWorktree: true });
+  const model = buildPathModel(index);
+  // The loops exist in the model: wander returns to start, lit continues to arrival.
+  let state = initialState(model, resolveStart(model));
+  state = applyAction(model, state, actionsFor(model, state).find((action) => action.to === "dlg.arrival#wander"));
+  assert.deepEqual(actionsFor(model, state).filter((action) => action.kind === "choice").map((action) => action.to), ["dlg.arrival#start"]);
+  const lit = model.nodes.get("dlg.workshop#lit");
+  assert.ok(lit);
+  // Unreachable target: the search ends on its own (no limit hit) and refuses.
+  const aside = findPath(index, { to: "dlg.arrival#aside", flags: "has_oil=true" });
+  assert.equal(aside.found, false);
+  assert.equal(aside.limited, undefined);
+  assert.ok(aside.explored > 0 && aside.explored < 200, String(aside.explored));
+  // Reachable target past both loops: the shortest walk never goes round them.
+  const found = findPath(index, { to: LIT, flags: "has_oil=true" });
+  assert.equal(found.found, true);
+  assert.deepEqual(found.steps.map(describeStep), [
+    'dlg.arrival#start: choose "Take me to the workshop." → dlg.workshop#start',
+    "complete quest.light_beacon#lit",
+  ]);
+  const back = findPath(index, { to: "dlg.arrival#wander", from: "dlg.workshop#lit" });
+  assert.deepEqual(back.steps.map(describeStep), [
+    "dlg.workshop#lit: continue → dlg.arrival#start",
+    'dlg.arrival#start: choose "I\'ll look around first." → dlg.arrival#wander',
+  ]);
+});
 
 test("vs story path --json equals GET /path JSON (minus seq)", async (t) => {
   const repo = fs.mkdtempSync(path.join(process.env.VS_TEST_TMPDIR || os.tmpdir(), "b7-parity-"));

@@ -137,3 +137,6 @@ export function findPath(index: PathIndex, options: {
 export function describeStep(step: PathStep): string;
 export function describeBlocker(item: Blocker): string;
 export function flagLedger(index: PathIndex, id?: string): LedgerRow[];
+export function ledgerSources(edges: PathIndex["edges"]): string[];
+export interface LedgerFinding { subject: { kind: string; id: string }; location: { file: string; pointer: string } | null }
+export function flagFindings<F extends LedgerFinding>(row: LedgerRow, findings: F[]): F[];

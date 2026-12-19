@@ -389,6 +389,8 @@ test("path validates its query and maps model errors to 400 with the CLI code", 
     ["path?to=Quest.Bad", "invalid path target"],
     ["path?to=" + "a.".padEnd(513, "b"), "invalid path target"],
     ["path?to=quest.light_beacon&to=quest.repair_lens", "specify to at most once"],
+    ["path?to=quest.light_beacon&from=dlg.arrival&from=dlg.workshop", "specify from at most once"],
+    ["path?to=quest.light_beacon&flags=has_oil%3Dtrue&flags=tide_level%3D1", "specify flags at most once"],
     ["path?to=quest.light_beacon&from=nope", "invalid path start"],
     ["path?to=quest.light_beacon&flags=" + "x".repeat(2049), "flag preset too long (max 2048 characters)"],
   ];

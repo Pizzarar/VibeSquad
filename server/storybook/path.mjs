@@ -518,3 +518,28 @@ export function flagLedger(index, id) {
   if (id === undefined) return [...rows.values()];
   return [rows.get(resolveFlag(index, id))];
 }
+
+/** Distinct source IDs of a ledger row's setters and readers, sorted (the ledger's set-by / read-by lists). */
+export function ledgerSources(edges) {
+  return [...new Set(edges.map((edge) => edge.source.id))].sort();
+}
+
+/**
+ * Findings that belong to a ledger row: the flag's own (e.g. NAR007/NAR008), plus findings on a setter or
+ * reader whose location encloses the set/read reference (e.g. NAR009 on `quest.light_beacon#lit` at
+ * `/outcomes/0`, which holds `requires.flags.has_oil`). A reader's unrelated findings (a broken sibling
+ * choice) stay off the row.
+ */
+export function flagFindings(row, findings) {
+  const refs = [...row.sets, ...row.reads];
+  const encloses = (finding) => refs.some((edge) => {
+    const source = edge.source.id;
+    const subject = finding.subject?.id ?? "";
+    if (subject !== source && !subject.startsWith(source + "#") && !source.startsWith(subject + "#")) return false;
+    const at = finding.location;
+    if (!at) return subject === source;
+    if (at.file !== edge.location.file) return false;
+    return at.pointer === "" || edge.location.pointer === at.pointer || edge.location.pointer.startsWith(at.pointer + "/");
+  });
+  return findings.filter((finding) => finding.subject?.id === row.id || encloses(finding));
+}

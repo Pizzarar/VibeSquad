@@ -259,6 +259,30 @@ export function ledgerHighlightForFlag(index: StudioIndexData, flagId: string): 
   return { nodeIds, edgeIds };
 }
 
+/**
+ * The on-screen nodes a highlight lights up in a scene. Setters and readers are raw IDs (dialogue nodes, quest
+ * outcomes); the quest web shows top-level quests, so each one rolls up to its quest, or to every quest whose
+ * drill-in shows that dialogue (step dialogues and the dialogues they lead to). A dialogue scene shows nodes, so
+ * a node matches itself and a whole-dialogue source matches its nodes.
+ */
+export function studioSceneHighlight(index: StudioIndexData, highlight: StudioLedgerHighlight | null | undefined,
+  sceneKind: "quests" | "dialogue", visible: Iterable<string>): Set<string> {
+  const lit = new Set<string>();
+  if (!highlight?.nodeIds.size) return lit;
+  const shown = new Set(visible);
+  const sources = [...highlight.nodeIds];
+  if (sceneKind === "dialogue") {
+    for (const id of shown) if (sources.some(source => id === source || isChildOf(id, source))) lit.add(id);
+    return lit;
+  }
+  const dialogues = new Set(sources.filter(source => source.startsWith("dlg.")).map(studioBaseId));
+  for (const id of shown) {
+    if (sources.some(source => studioBaseId(source) === id)) { lit.add(id); continue; }
+    if (dialogues.size && expandDialogueRoots(index, dialogueRootsFor(index, id)).some(root => dialogues.has(root))) lit.add(id);
+  }
+  return lit;
+}
+
 export function studioGraphAllowed(width: number, userAgent: string): boolean {
   return width > 600 && !/Android/i.test(userAgent);
 }

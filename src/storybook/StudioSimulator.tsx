@@ -2,11 +2,11 @@
 // (server/storybook/path.mjs) on the index the workspace already polls, so a Jump to lists the CLI's steps.
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import {
-  actionsFor, applyAction, buildPathModel, describeBlocker, describeMissing, describeStep, findPath, flagLedger,
-  initialState, parseFlagPreset, PathError, resolveStart,
+  actionsFor, applyAction, buildPathModel, describeBlocker, describeMissing, describeStep, findPath, flagFindings, flagLedger,
+  initialState, ledgerSources, parseFlagPreset, PathError, resolveStart,
   type FlagPreset, type PathIndex, type PathModel, type PathResult, type PathStep, type WalkAction, type WalkState,
 } from "../../server/storybook/path.mjs";
-import type { StudioIndexData } from "./studioTypes";
+import type { StudioFinding, StudioIndexData } from "./studioTypes";
 
 const show = (value: unknown) => JSON.stringify(value) ?? "—";
 const messageOf = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -21,15 +21,21 @@ function actionFor(actions: WalkAction[], step: PathStep) {
 
 type StartInfo = { ok: true; label: string } | { ok: false; code: string; message: string; candidates: string[] };
 
-export function StudioSimulator({ index, seq, canOpen, onSelect, ledgerFlag, onLedgerFlag }: {
-  index: StudioIndexData; seq: string; canOpen: (id: string) => boolean; onSelect: (id: string) => void;
+/** Start picker groups: any dialogue (at its start), dialogue node or quest, the same IDs `vs story path --from` takes. */
+const START_GROUPS = [["dialogue", "Dialogues"], ["dialogue-node", "Dialogue nodes"], ["quest", "Quests"]] as const;
+
+export function StudioSimulator({ index, findings, seq, canOpen, onSelect, ledgerFlag, onLedgerFlag }: {
+  index: StudioIndexData; findings: StudioFinding[]; seq: string; canOpen: (id: string) => boolean; onSelect: (id: string) => void;
   ledgerFlag: string; onLedgerFlag: (id: string) => void;
 }) {
   const data = index as unknown as PathIndex;
   const model = useMemo<PathModel>(() => buildPathModel(data), [data]);
-  const ledger = useMemo(() => flagLedger(data), [data]);
-  const dialogues = useMemo(() => Object.values(data.symbols)
-    .filter(symbol => symbol.kind === "dialogue" && !symbol.deleted).map(symbol => symbol.id).sort(), [data]);
+  const ledger = useMemo(() => flagLedger(data).map(row => ({
+    row, setBy: ledgerSources(row.sets), readBy: ledgerSources(row.reads), findings: flagFindings(row, findings),
+  })), [data, findings]);
+  const starts = useMemo(() => START_GROUPS.map(([kind, label]) => ({
+    kind, label, ids: Object.values(data.symbols).filter(symbol => symbol.kind === kind && !symbol.deleted).map(symbol => symbol.id).sort(),
+  })).filter(group => group.ids.length), [data]);
   const targets = useMemo(() => {
     const ids = new Set<string>();
     for (const symbol of Object.values(data.symbols)) {
@@ -57,7 +63,10 @@ export function StudioSimulator({ index, seq, canOpen, onSelect, ledgerFlag, onL
       return { ok: false, code: failure?.code ?? "error", message: messageOf(error), candidates: failure?.candidates ?? [] };
     }
   }, [model]);
-  const from = startChoice || undefined;
+  // A picked start that a live edit deleted falls back to the auto start (or the explicit-pick prompt).
+  const from = startChoice && starts.some(group => group.ids.includes(startChoice)) ? startChoice : undefined;
+  const couldStart = (id: string) => !auto.ok && (auto.candidates.includes(id) ||
+    auto.candidates.includes(`${id}#${String(data.symbols[id]?.data.start)}`));
   const preset = useMemo<{ value?: FlagPreset; error?: string }>(() => {
     const entries = Object.entries(raw).filter(([, value]) => value !== "");
     try {
@@ -120,18 +129,25 @@ export function StudioSimulator({ index, seq, canOpen, onSelect, ledgerFlag, onL
   }
   const flagLocked = (action: WalkAction) => action.broken ? `Missing target ${action.ref}` : `Needs ${describeMissing(action.missing)}`;
 
+  const pick = (id: string) => canOpen(id)
+    ? <button type="button" className="sb-btn studio-ledger-id" onClick={() => onSelect(id)}>{id}</button>
+    : <span className="sb-mono">{id}</span>;
+  const ids = (list: string[]) => list.length ? <ul className="studio-ledger-ids">{list.map(id => <li key={id}>{pick(id)}</li>)}</ul> : <small>—</small>;
+
   return <section className="studio-panel studio-sim" aria-labelledby="studio-sim-title" data-testid="studio-simulator" data-seq={seq}>
     <div className="studio-sim-col">
       <h3 id="studio-sim-title">Simulator</h3>
       <div className="studio-sim-controls">
         <label>Start
-          <select data-testid="studio-sim-start" value={startChoice} onChange={event => setStartChoice(event.target.value)}
-            aria-invalid={!startChoice && !auto.ok || undefined}>
+          <select data-testid="studio-sim-start" value={from ?? ""} onChange={event => setStartChoice(event.target.value)}
+            aria-invalid={!from && !auto.ok || undefined}>
             {auto.ok ? <option value="">Game start: {auto.label}</option> : <option value="" disabled>Choose a start…</option>}
-            {dialogues.map(id => <option key={id} value={id}>{id}{!auto.ok && auto.candidates.includes(`${id}#${String(data.symbols[id]?.data.start)}`) ? " (could start)" : ""}</option>)}
+            {starts.map(group => <optgroup key={group.kind} label={group.label}>
+              {group.ids.map(id => <option key={id} value={id}>{id}{couldStart(id) ? " (could start)" : ""}</option>)}
+            </optgroup>)}
           </select>
         </label>
-        {!startChoice && !auto.ok && <p className="sb-err" role="alert" data-testid="studio-sim-start-needed">{auto.message}</p>}
+        {!from && !auto.ok && <p className="sb-err" role="alert" data-testid="studio-sim-start-needed">{auto.message}</p>}
       </div>
       {fresh.error && <p className="sb-err" role="alert">{fresh.error}</p>}
       {state && <div className="studio-sim-walk" data-testid="studio-sim-walk">
@@ -161,8 +177,11 @@ export function StudioSimulator({ index, seq, canOpen, onSelect, ledgerFlag, onL
         </div>
         {playError && <p className="sb-err" role="alert">{playError}</p>}
       </div>}
-      <form className="studio-sim-jump" onSubmit={jump}>
-        <label>Jump to
+    </div>
+    <div className="studio-sim-col">
+      <h3 id="studio-jump-title">Jump to</h3>
+      <form className="studio-sim-jump" onSubmit={jump} aria-labelledby="studio-jump-title">
+        <label>Target
           <input type="search" list="studio-sim-targets" data-testid="studio-sim-target" placeholder="quest.id#outcome or dlg.id#node"
             value={target} onChange={event => setTarget(event.target.value)} />
         </label>
@@ -183,13 +202,16 @@ export function StudioSimulator({ index, seq, canOpen, onSelect, ledgerFlag, onL
         </>}
       </div>}
     </div>
-    <div className="studio-sim-col">
+    <div className="studio-sim-col studio-sim-ledger">
       <h3 id="studio-ledger-title">Flag ledger</h3>
       {preset.error && <p className="sb-err" role="alert">{preset.error}</p>}
       {!ledger.length && <p>No flags declared.</p>}
       {ledger.length > 0 && <table className="studio-ledger" aria-labelledby="studio-ledger-title" data-testid="studio-ledger">
-        <thead><tr><th scope="col">Flag</th><th scope="col">Preset</th><th scope="col">Now</th><th scope="col">Set / read</th></tr></thead>
-        <tbody>{ledger.map(row => {
+        <thead><tr>
+          <th scope="col">Flag</th><th scope="col">Type</th><th scope="col">Default</th><th scope="col">Preset</th><th scope="col">Now</th>
+          <th scope="col">Set by</th><th scope="col">Read by</th><th scope="col">Findings</th>
+        </tr></thead>
+        <tbody>{ledger.map(({ row, setBy, readBy, findings: rowFindings }) => {
           const now = state?.flags[row.id];
           const changed = state && now !== row.default;
           const value = raw[row.id] ?? "";
@@ -198,8 +220,9 @@ export function StudioSimulator({ index, seq, canOpen, onSelect, ledgerFlag, onL
             <th scope="row">
               <button type="button" className="sb-btn studio-ledger-flag" aria-pressed={ledgerFlag === row.id}
                 title="Highlight setters and readers in the graph" onClick={() => onLedgerFlag(ledgerFlag === row.id ? "" : row.id)}>{row.id}</button>
-              <small>{row.type ?? "?"} · default {show(row.default)}</small>
             </th>
+            <td className="sb-mono" data-testid="studio-ledger-type">{row.type ?? "?"}</td>
+            <td className="sb-mono" data-testid="studio-ledger-default">{show(row.default)}</td>
             <td>{row.type === "bool"
               ? <select aria-label={`Preset ${row.id}`} value={value} onChange={event => setRaw_(event.target.value)}>
                 <option value="">default</option><option value="true">true</option><option value="false">false</option>
@@ -207,7 +230,15 @@ export function StudioSimulator({ index, seq, canOpen, onSelect, ledgerFlag, onL
               : <input aria-label={`Preset ${row.id}`} type={row.type === "int" ? "number" : "text"} step={1} placeholder="default"
                 value={value} onChange={event => setRaw_(event.target.value)} />}</td>
             <td className={`sb-mono${changed ? " is-changed" : ""}`} data-testid="studio-ledger-now">{state ? show(now) : "—"}</td>
-            <td><small>{row.sets.length} set · {row.reads.length} read</small></td>
+            <td data-testid="studio-ledger-set-by">{ids(setBy)}</td>
+            <td data-testid="studio-ledger-read-by">{ids(readBy)}</td>
+            <td data-testid="studio-ledger-findings">{rowFindings.length
+              ? <ul className="studio-ledger-findings">{rowFindings.map(finding =>
+                <li key={finding.id} className={`sb-sev-${finding.severity}`} data-rule={finding.rule} title={finding.message}>
+                  <strong>{finding.rule}</strong> <span className="sb-mono">{finding.subject.id}</span>
+                  <small>{finding.message}</small>
+                </li>)}</ul>
+              : <small>—</small>}</td>
           </tr>;
         })}</tbody>
       </table>}
