@@ -1,0 +1,65 @@
+{
+ "screen": "Phone · 4 tabs",
+ "grid": [
+  12,
+  20
+ ],
+ "boxes": [
+  {
+   "title": "Project and spend",
+   "kind": "topbar",
+   "x": 0,
+   "y": 0,
+   "w": 12,
+   "h": 2,
+   "intent": "One-hand status header.",
+   "steer": []
+  },
+  {
+   "title": "Promise strip",
+   "kind": "metrics",
+   "x": 0,
+   "y": 2,
+   "w": 12,
+   "h": 3,
+   "intent": "A colour block per card.",
+   "steer": [
+    "No scroll"
+   ]
+  },
+  {
+   "title": "Try preview",
+   "kind": "stage",
+   "x": 0,
+   "y": 5,
+   "w": 12,
+   "h": 8,
+   "intent": "Tap an element to tag a hit.",
+   "steer": [
+    "Hero focus"
+   ]
+  },
+  {
+   "title": "Decisions",
+   "kind": "cards",
+   "x": 0,
+   "y": 13,
+   "w": 12,
+   "h": 4,
+   "intent": "Big buttons in thumb reach.",
+   "steer": []
+  },
+  {
+   "title": "Tabs and slide to ship",
+   "kind": "actions",
+   "x": 0,
+   "y": 17,
+   "w": 12,
+   "h": 3,
+   "intent": "Slide to confirm so pockets can’t ship.",
+   "steer": [
+    "Sticks to bottom"
+   ]
+  }
+ ]
+}
