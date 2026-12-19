@@ -255,7 +255,7 @@ export function reviewBranchesOf(labels, cwd) {
 }
 
 /** True when an agent record is an implementer-side run for writer-family purposes (a worker that is not a reviewer). */
-function isWriterRun(a) {
+export function isWriterRun(a) {
   if (!a || typeof a !== "object") return false;
   const labels = a.labels ?? {};
   const role = clean(labels.role || a.role).toLowerCase();
@@ -268,19 +268,94 @@ function isWriterRun(a) {
   return true;
 }
 
-/** The candidate writer runs of a branch: writer runs whose worktree basename or `unit` / `branch` label is the branch. */
-export function branchWriterRuns(branch, agents) {
+/**
+ * Every branch name a writer run is matched by: its `branch` label first (idea-2840: recorded at spawn from the worktree's
+ * branch), its `unit` label, its worktree basename, and (idea-2840) with `worktrees` (review-writer-evidence.mjs
+ * loadRunWorktrees) the branches its worktree's git state shows: the HEAD branch and every branch its HEAD reflog checked
+ * out. Lowercased. The git state only widens the names; no label or name ever narrows them.
+ */
+export function runBranchNames(a, worktrees = null) {
+  const labels = a?.labels ?? {};
+  const names = [clean(labels.branch).toLowerCase(), clean(labels.unit).toLowerCase(), worktreeNameOfCwd(a?.cwd)];
+  for (const raw of [labels.branch, labels.unit]) {
+    const bare = clean(raw).replace(/^origin\//, "").toLowerCase();
+    if (bare) names.push(bare);
+  }
+  const state = worktrees?.get?.(clean(a?.cwd));
+  for (const b of state?.branches ?? []) names.push(clean(b).toLowerCase());
+  return [...new Set(names.filter(Boolean))];
+}
+
+/**
+ * The candidate writer runs of a branch: writer runs whose `branch` / `unit` label, worktree basename or (idea-2840, with
+ * `worktrees`) worktree git branch is the branch.
+ */
+export function branchWriterRuns(branch, agents, worktrees = null) {
   const want = clean(branch).toLowerCase();
   if (!want || !Array.isArray(agents)) return [];
   const out = [];
   for (const raw of agents) {
     const a = raw?.agent ?? raw;
     if (!isWriterRun(a)) continue;
-    const labels = a.labels ?? {};
-    const names = [worktreeNameOfCwd(a.cwd), clean(labels.unit).toLowerCase(), clean(labels.branch).toLowerCase()];
-    if (names.includes(want)) out.push(a);
+    if (runBranchNames(a, worktrees).includes(want)) out.push(a);
   }
   return out;
+}
+
+/** A run's lifetime window for commit matching (writerRunsByEvidence's slack), from its record; null when unknown. */
+function recordWindow(a) {
+  const start = isoMs(a?.createdAt);
+  const end = Math.max(isoMs(a?.updatedAt) || -Infinity, isoMs(a?.lastActivityAt) || -Infinity, start);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  return [start - COMMIT_SLACK_BEFORE_MS, end + COMMIT_SLACK_AFTER_MS];
+}
+
+/**
+ * idea-2840: widen a branch's candidate writer runs with the git record of where the scope's commits were made, for writers
+ * whose worktree name is not the branch and who carry no `branch` label. `commits` = the scope (writerRunsByEvidence form).
+ *   - made here: a writer run whose worktree's HEAD reflog made an in-scope commit is a candidate (the worktree may since
+ *     have switched branch);
+ *   - worktree gone or unreadable (fail closed): a writer run of this repo's sanctuary whose lifetime holds an in-scope
+ *     own commit's time (or is unknown) is a candidate when its own runner log names the branch or a worktree on it
+ *     (`namesBranch(run, names)` true), and an `extra` writer when that log cannot be read (null): it counts as a writer
+ *     but never explains a commit, so an unrecorded committer is never hidden behind it. A readable log that never names
+ *     the branch drops it (the run never touched the branch).
+ * Returns { runs: candidates (the given runs first), extras }.
+ */
+export async function widenBranchRuns({ runs = [], names = [], agents = [], worktrees = null, commits = [], namesBranch = null } = {}) {
+  const out = [...runs];
+  const extras = [];
+  if (!worktrees?.get || !Array.isArray(agents)) return { runs: out, extras };
+  const scope = (Array.isArray(commits) ? commits : []).filter((c) => c?.inScope);
+  if (!scope.length) return { runs: out, extras };
+  const shas = new Set(scope.map((c) => clean(c.sha).toLowerCase()).filter(Boolean));
+  const times = scope.filter((c) => !c.merge && !c.isMerge).flatMap((c) => [c.authorMs, c.commitMs]).filter(Number.isFinite);
+  const want = new Set(names.map((n) => clean(n).replace(/^origin\//, "").toLowerCase()).filter(Boolean));
+  // Names a gone run's log may use for the branch: the branch itself and every live worktree on it.
+  const logNames = new Set(want);
+  for (const [cwd, st] of worktrees) if (st?.branches?.some((b) => want.has(b))) logNames.add(worktreeNameOfCwd(cwd));
+  logNames.delete("");
+  for (const raw of agents) {
+    const a = raw?.agent ?? raw;
+    if (out.includes(a) || !isWriterRun(a)) continue;
+    const st = worktrees.get(clean(a.cwd));
+    if (!st) continue;
+    if (!st.unreadable) {
+      if ([...(st.made ?? [])].some((sha) => shas.has(sha))) out.push(a);
+      continue;
+    }
+    const w = recordWindow(a);
+    if (w && !times.some((t) => t >= w[0] && t <= w[1])) continue;
+    let named = null;
+    try {
+      named = typeof namesBranch === "function" ? await namesBranch(a, [...logNames]) : null;
+    } catch {
+      named = null;
+    }
+    if (named === true) out.push(a);
+    else if (named !== false) extras.push(a);
+  }
+  return { runs: out, extras };
 }
 
 const familyOfRun = (a) => reviewFamilyOf(a.provider, a.model || a.labels?.["vs.model"]);
@@ -849,8 +924,8 @@ export function writerRunsByEvidence(runs, evidence, unexplainedCommits) {
  * `branch` label) is the branch and it is a writer run. Several families wrote it -> all of them (none may review).
  * With `evidence` (writerRunsByEvidence), only the runs that wrote the scope count; without it, every candidate (pre-1782).
  */
-export function writerFamiliesFromAgents(branch, agents, evidence = null) {
-  let runs = branchWriterRuns(branch, agents);
+export function writerFamiliesFromAgents(branch, agents, evidence = null, worktrees = null) {
+  let runs = branchWriterRuns(branch, agents, worktrees);
   if (evidence) runs = writerRunsByEvidence(runs, evidence).runs;
   const out = [];
   for (const a of runs) for (const f of writerFamiliesOfRun(a).families) if (!out.includes(f)) out.push(f);
@@ -1230,7 +1305,7 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * `invalid` (r2 H2) = unknown explicit writer tokens or unresolved Co-Authored-By credits (the spawn refuses).
  * @returns {Promise<{families: string[], source: string, branch: string, tipBranch: string, scope?: string, writerModels: string[], records: string[][], writerModelsKnown: boolean, tips: Record<string, string>, lines: Record<string, {writerModels: string[], records: string[][], writerModelsKnown: boolean}>, unresolved?: boolean, invalid?: string[]}>}
  */
-export async function resolveWriterFamilies({ labels, cwd, agents, evidence, rangeWriters, perFamily = false, promise = null } = {}) {
+export async function resolveWriterFamilies({ labels, cwd, agents, evidence, rangeWriters, perFamily = false, promise = null, runWorktrees = null, namesBranch = null } = {}) {
   const fromLabel = explicitWriterFamilies(labels);
   // r2 H2: explicit label tokens naming no family survive resolution (perFamily `invalid`); the hook refuses on them.
   const invalid = invalidWriterTokens(labels);
@@ -1271,15 +1346,41 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
     } catch {
       list = [];
     }
+    if (!Array.isArray(list)) list = [];
+    // idea-2840: each writer run's worktree git state (its branch, the commits made there); unreadable = the name rule only.
+    let worktrees = null;
+    if (typeof runWorktrees === "function") {
+      try {
+        worktrees = await runWorktrees(list);
+      } catch {
+        worktrees = null;
+      }
+    }
+    const loadEvidence = async (b, runs) => {
+      try {
+        return await evidence({ branch: b, base, runs });
+      } catch {
+        return null;
+      }
+    };
     for (const b of branches) {
-      let runs = branchWriterRuns(b, Array.isArray(list) ? list : []);
-      if (typeof evidence === "function" && runs.length) {
-        let ev = null;
-        try {
-          ev = await evidence({ branch: b, base, runs });
-        } catch {
-          ev = null;
+      let runs = branchWriterRuns(b, list, worktrees);
+      let ev;
+      let extras = [];
+      // idea-2840: the branch's commits name the worktrees that made them; a gone worktree's run may be an extra writer.
+      if (worktrees && typeof evidence === "function") {
+        ev = await loadEvidence(b, runs);
+        if (ev && Array.isArray(ev.commits)) {
+          const wide = await widenBranchRuns({ runs, names: [b], agents: list, worktrees, commits: ev.commits, namesBranch });
+          extras = wide.extras;
+          if (wide.runs.length > runs.length) {
+            runs = wide.runs;
+            ev = await loadEvidence(b, runs);
+          }
         }
+      }
+      if (typeof evidence === "function" && runs.length) {
+        if (ev === undefined) ev = await loadEvidence(b, runs);
         const judged = ev ? writerRunsByEvidence(runs, ev) : { runs, fallback: true };
         if (ev && typeof ev.tip === "string" && /^[0-9a-f]{7,64}$/.test(ev.tip)) tips[b] = ev.tip;
         // No writer left (an empty range, a base at the tip): never let the scope empty the set, keep every candidate.
@@ -1291,6 +1392,12 @@ export async function resolveWriterFamilies({ labels, cwd, agents, evidence, ran
           everyBranchExplained = false;
         }
       } else everyBranchExplained = false;
+      // Extras never explain a commit; they only add writers, and their scope is not fully known (no cross-line grant).
+      if (extras.length) {
+        unresolved = true;
+        everyBranchExplained = false;
+        runs = [...runs, ...extras.filter((a) => !runs.includes(a))];
+      }
       for (const a of runs) {
         const wf = writerFamiliesOfRun(a);
         if (wf.unresolved) unresolved = true;
@@ -1551,9 +1658,13 @@ export function formatReviewWaits({ writer, independent = false, waitingOn = [],
 
 // Tier A has one cumulative record. No range filters, first-parent exclusions,
 // cross-line grants or label-only substitutes for missing commit evidence.
-export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained }) {
+// idea-2840: with `worktrees` (loadRunWorktrees), runs are also matched by their worktree's git branch and by where the
+// scope's commits were made (widenBranchRuns); a run whose worktree is gone and whose log cannot be read is an extra writer.
+export async function cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor, describeUnexplained, worktrees = null, namesBranch = null }) {
   const names = new Set([...branches, ...reviewBranchesOf(labels, cwd)]);
-  const runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents)))];
+  let runs = [...new Set([...names].flatMap(name => branchWriterRuns(name, agents, worktrees)))];
+  let extras = [];
+  if (worktrees) ({ runs, extras } = await widenBranchRuns({ runs, names: [...names], agents, worktrees, commits, namesBranch }));
   const activity = await activityFor(runs);
   const unexplained = [];
   const judged = writerRunsByEvidence(runs, { commits, activity }, unexplained);
@@ -1562,10 +1673,11 @@ export async function cumulativeWriters({ labels, cwd, branches, agents, commits
     throw new Error(`Unexplained Tier A commit or missing writer history\n${detail}`);
   }
   const families = new Set(explicitWriterFamilies(labels));
-  for (const run of judged.runs) {
+  const writers = [...judged.runs, ...extras.filter(run => !judged.runs.includes(run))];
+  for (const run of writers) {
     const writer = writerFamiliesOfRun(run);
     if (writer.unresolved || !writer.families.length) throw new Error("Unknown Tier A writer family");
     for (const family of writer.families) families.add(family);
   }
-  return { families: [...families].sort(), writerLabels: judged.runs.map(run => run.labels) };
+  return { families: [...families].sort(), writerLabels: writers.map(run => run.labels) };
 }
