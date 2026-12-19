@@ -9,7 +9,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS } from "../server/provider-registry.mjs";
 import { DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_CHEAP_MODEL, GEMINI_TOP_MODEL } from "../server/model-ids.mjs";
-import { CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
+import { GATE_JUSTIFICATION_NOTE, CHEAP_REASONING_TEXT, MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE, renderReviewRule, reviewerDutyText } from "../server/review-rule.mjs";
 import {
   DEFAULT_PACK_PROFILES,
   addInboxCards,
@@ -180,6 +180,7 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
     // shared prefix changes, so compare the role-specific notes body only.
     const stripRuleLines = (notes) =>
       String(notes)
+        .split(` ${GATE_JUSTIFICATION_NOTE}`).join("") // the gate-justification note is newer than the snapshot
         .split("\n")
         .filter((line) => !/^- R\d+/.test(line))
         .join("\n");
@@ -575,7 +576,7 @@ test("8. DEFAULT_PROFILES in src/profiles.ts has all default pack profiles match
     COORDINATOR_PROFILES, coordinatorBody, coordinatorProfileAlias,
     ANTIGRAVITY_PROVIDER_ID, modelIdByKey, PROVIDERS,
     DEEPSEEK_CHEAP_MODEL, DEEPSEEK_TOP_MODEL, GEMINI_TOP_MODEL, GEMINI_CHEAP_MODEL,
-    renderReviewRule, reviewerDutyText, CHEAP_REASONING_TEXT,
+    GATE_JUSTIFICATION_NOTE, renderReviewRule, reviewerDutyText, CHEAP_REASONING_TEXT,
     MECHANICAL_MODEL_ORDER, PRE_CHECK_ROUTING_TEXT, VERDICT_LINE_NOTE, WRITER_BLOCK, SECURITY_REVIEW_LINE,
     leadContextNote,
   };

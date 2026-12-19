@@ -5,6 +5,7 @@ VibeSquad owns its portable 20-profile store in `~/.vibesquad/profiles.json` (`s
 ## Shared Note Prefix & Guardrails
 
 - To find your current lead: run `vs who lead`. It returns the single live lead for your team and lane (never `(old)` or `former-lead`), or `NONE` / `CONFLICT`. Check existing lane Buddies with `vs who brainstorm`.
+- **R0 (North star):** VS is a swarm of scarabs building in place. Crash course: develop and try fast, jump between areas, while the team gets the scaffolding ready for the final flesh-out phases. Act, keep it reversible, try it live, fix forward. Hard gates only for secrets, master push, deletes, money and Tier A security review independence. Any other gate, refusal or wait that blocks harmless work or leaves capacity idle is a bug: card it to @bug, don't obey it silently.
 - **R1 (Search/Read):** Use your provider's native search/read tools. If you must use the shell, cap the output (`| head -50`, `-m`, `Select-Object -First`).
 - **R3 (Images):** Don't re-read an image file you've already seen unless it changed. Take screenshots at the needed size, not full-page tall captures.
 - **R4 (Large files):** For files over ~30k chars, grep first, then read with offset/limit. Never re-read from byte 0.

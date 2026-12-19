@@ -3,6 +3,7 @@
 Why: a rule that lives only in the injected prompt (`server/hooks/agent-duties.ts` EVERYONE_LAYER / WORKER_PACK / BUDDY_PACK /
 HUB_*_RULES, mirrored in `server/profiles.mjs` SHARED_NOTE_PREFIX, `src/profiles.ts`, `docs/profiles/`) is followed by Claude and
 skipped by loosely-following ACP providers (opencode, agy, codex). A rule that matters must be a gate every provider reaches.
+R0 (North star) is the first line of every rule mirror, and Review/UX Review notes carry the gate-justification check (test/r0-northstar.test.mjs asserts both).
 
 ## The three gate points (what "every provider" means)
 
