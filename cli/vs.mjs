@@ -2890,6 +2890,11 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
     const upstream = ["refs/remotes/origin/master", "refs/remotes/origin/main"].map((r) => gitRevParse(r, cwd)).find(Boolean) ?? "";
     const direct = reviewCoversTip({ reviewed, candidate: tip, base, upstream, cwd });
     if (direct.ok || tierA) return direct;
+    // idea-2946 M1: the carry-forward names a commit that is not an ancestor of the tip, so it needs a 12+ hex id (a 7-char
+    // prefix is easy to collide with an unrelated object).
+    if (!/^(?:[0-9a-f]{12,40}|[0-9a-f]{64})$/.test(String(sha).toLowerCase()) || (base && !/^(?:[0-9a-f]{12,40}|[0-9a-f]{64})$/.test(String(base).toLowerCase()))) {
+      return { ...direct, reason: `${direct.reason}; a patch-equivalent carry-forward needs a 12+ hex SHA` };
+    }
     const equivalent = reviewPatchEquivalent({ reviewed, candidate: tip, base, upstream, cwd });
     return equivalent.ok ? equivalent : { ...direct, reason: `${direct.reason}; ${equivalent.reason}` };
   };

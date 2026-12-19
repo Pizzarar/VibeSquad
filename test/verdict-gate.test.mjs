@@ -1226,6 +1226,16 @@ test("idea-2946 vs verdict: a patch-equivalent cherry-pick keeps a normal PASS; 
     const free = await run(await worker(text, { profile: "Review" }));
     assert.equal(free.code, GATE_EXIT.noVerdict, text);
   }
+  // M1 (rn-3fa14ffe113a): a ref named like hex never stands in for the commit; a short id never carries a PASS across.
+  git("branch", "abcabcabcabc", C);
+  const shadow = await run(await worker("PASS 0/0/0 abcabcabcabc", { profile: "Review" }));
+  assert.equal(shadow.code, GATE_EXIT.staleHash, shadow.reason);
+  const short = await run(await worker("PASS 0/0/0 " + R.slice(0, 8), { profile: "Review" }));
+  assert.equal(short.code, GATE_EXIT.staleHash, short.reason);
+  assert.match(short.reason, /12\+ hex SHA/);
+  assert.equal(resolveInRepo({ cwd })("abcabcabcabc"), "");
+  assert.equal(resolveInRepo({ cwd })("unit-x"), "");
+  assert.equal(resolveInRepo({ cwd })(R.slice(0, 8)), R);
   git("checkout", "-q", "-b", "unit-y", U);
   git("cherry-pick", R);
   commit("u.txt", "unit changed\n", "edit after review");
