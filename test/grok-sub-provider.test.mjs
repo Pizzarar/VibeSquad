@@ -791,6 +791,21 @@ test('reviewToolRefusal 1219C-G grok r4 H1: the read-only git path cannot be wri
     `chmod +x ${out}/notes`, `ln ${out}/notes ${out}/n2`, 'git status', 'git diff 2>/dev/null', `node --test test/x.mjs > ${out}/log`]) {
     assert.equal(refuse(command), null, command);
   }
+  // 1219C-G grok r5 H1: a command word (or eval / sh -c script) computed at run time is refused; r5 H2: xargs-appended
+  // operands and find's matches are computed operands, so a write command fed by them is refused.
+  for (const command of [`$(echo chmod) 755 ${shim}`, `\`echo rm\` -f ${shim}`, `$UNSET_CMD 755 ${shim}`, `env $(echo chmod) 755 ${shim}`,
+    `eval "$(echo chmod) 755 ${shim}"`, `sh -c "$(printf 'chmod 755 x')"`]) {
+    assert.match(refuse(command) ?? '', /vs review read-only: refused a command whose name or script is computed at run time/, command);
+  }
+  for (const command of [`echo ${shim} | xargs rm -f`, `echo ${shim} | xargs chmod 755`, `echo ${shim} | xargs -I{} cp ./x {}`,
+    `printf '%s' ${shim} | xargs -0 truncate -s0`, `find ${gen} -name git -exec chmod 755 {} \\;`, `find ${gen} -execdir rm -f {} +`,
+    `find ${gen} -delete`, `find ${gen} -exec sh -c 'rm "$1"' _ {} \\;`, `find ${gen} -ok {} \\;`]) {
+    assert.match(refuse(command) ?? '', /vs review read-only: refused a write whose target is computed at run time/, command);
+  }
+  // Reads through the same forms still run.
+  for (const command of [`echo ${shim} | xargs cat`, `find ${gen} -name git`, `find ${out} -exec grep -l x {} +`, 'git ls-files | xargs wc -l']) {
+    assert.equal(refuse(command), null, command);
+  }
   // The adapter's own call protects the loaded runner's code root (~/.vibesquad/runtime live) and node.
   const live = readOnlyProtectedPaths({ PATH: '/usr/bin' });
   assert.ok(live.includes(dirname(dirname(GIT_SHIM_DIR))));

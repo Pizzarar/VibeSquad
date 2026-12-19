@@ -264,6 +264,22 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
       if (cmd === 'mv' || (cmd === 'install' && directories)) return check(cwd, [...operands, target]);
       return check(cwd, [target ?? operands.at(-1)]);
     }
+    case 'find': {
+      // 1219C-G grok r5 H2 (read-only Review only): find's matches are computed at run time. -delete / -fprint* write them,
+      // and -exec / -execdir / -ok / -okdir run a command on each ({} = a computed operand).
+      if (!check.dynamic) return null;
+      if (args.some(a => a === '-delete' || a.startsWith('-fprint') || a.startsWith('-fls'))) return check(cwd, [DYNAMIC_TARGET]);
+      for (const [i, arg] of args.entries()) {
+        if (!['-exec', '-execdir', '-ok', '-okdir'].includes(arg)) continue;
+        const end = args.findIndex((a, j) => j > i && (a === ';' || a === '+'));
+        const sub = args.slice(i + 1, end < 0 ? undefined : end).map(a => (a.includes('{}') ? DYNAMIC_TARGET : a));
+        const name = path.basename(sub.shift() ?? '').toLowerCase().replace(/\.exe$/, '');
+        if (name === DYNAMIC_TARGET || SHELLS.includes(name) || name === 'eval') return check(cwd, [DYNAMIC_TARGET]);
+        const why = sourceArgvRefusal(name, [...sub, DYNAMIC_TARGET], { cwd, env, check });
+        if (why) return why;
+      }
+      return null;
+    }
     case 'set-content': case 'add-content': case 'out-file': case 'new-item':
       return check(cwd, [operands[0]]);
     case 'sed': case 'perl':
@@ -279,6 +295,8 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
   }
   return check(cwd, operands);
 }
+
+const SHELLS = ['bash', 'sh', 'zsh', 'dash', 'ksh'];
 
 /** Stand-in for a shell word computed at run time, for policies that set `check.dynamic` (no NUL: physical() resolves it). */
 export const DYNAMIC_TARGET = '<vs-dynamic-word>';
@@ -313,7 +331,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       continue;
     }
     if (token.op === '(') subshells.push(cwd);
-    const { ws, segDir, segEnv } = unwrapCommand(words, cwd, { env, powershell });
+    const { ws, appended, segDir, segEnv } = unwrapCommand(words, cwd, { env, powershell });
     const at = typeof segDir === 'string' ? segDir : cwd;
     // A policy with `dynamic` (reviewToolRefusal) sees a word computed at run time (`"$(command -v git)"`, `"$shim"`) as
     // DYNAMIC_TARGET, so it can refuse a write it cannot judge. git argv keeps its text (readOnlyGitWrite judges git).
@@ -322,11 +340,17 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
     words = [];
     redirect = false;
     const cmd = path.basename(args.shift() ?? '').toLowerCase().replace(/\.exe$/, '');
+    // 1219C-G grok r5 H1: a command word computed at run time (`$(echo chmod) 755 <shim>`, backticks, an unset `$x`) cannot
+    // be judged, so a read-only Review refuses it, and an eval / sh -c script built at run time too.
+    if (check.dynamic && (ws[0]?.dynamic || (cmd === 'eval' && args.includes(DYNAMIC_TARGET))
+      || (SHELLS.includes(cmd) && shellScript(ws)?.dynamic))) {
+      return 'vs review read-only: refused a command whose name or script is computed at run time ($(...), `...`, an unset $var). Spell the command out.';
+    }
     if (['cd', 'pushd', 'set-location', 'chdir'].includes(cmd)) {
       if (cmd === 'pushd') stack.push(cwd);
       cwd = path.resolve(cwd, msysToWin(args.at(-1) || env.HOME || cwd));
     } else if (cmd === 'popd') cwd = stack.pop() ?? cwd;
-    else if (cmd === 'eval' || ['bash', 'sh', 'zsh', 'dash', 'ksh'].includes(cmd)) {
+    else if (cmd === 'eval' || SHELLS.includes(cmd)) {
       const script = cmd === 'eval' ? args.slice(args[0] === '--' ? 1 : 0).join(' ') : shellScript(ws)?.text;
       const why = script && nested(script, at);
       if (why) return why;
@@ -350,7 +374,10 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       const why = check === checkSource ? gitRefusal(args, at, gitEnv) : sourceArgvRefusal(cmd, args, { cwd: at, env: gitEnv, check });
       if (why) return why;
     } else {
-      const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, args, { cwd: at, env, check });
+      // 1219C-G grok r5 H2: xargs appends stdin words (`echo <shim> | xargs rm -f`). A read-only Review judges them as a
+      // computed operand (refused for a write command); other policies judge the literal operands only, as before.
+      const argv = check.dynamic && appended ? [...args, DYNAMIC_TARGET] : args;
+      const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, argv, { cwd: at, env, check });
       if (why) return why;
     }
     if (token.op === ')') cwd = subshells.pop() ?? cwd;
