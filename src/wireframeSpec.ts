@@ -46,6 +46,8 @@ export type StatePatch = {
 export type Block = {
   id: string;
   kind: BlockKind;
+  /** Default visibility: true = not shown unless a state patch sets `hidden: false`. */
+  hidden?: boolean;
   anchor?: Anchor;
   size?: Size;
   layout?: Layout;
@@ -121,6 +123,24 @@ function checkAnchor(a: unknown, at: string, errors: string[]) {
   }
 }
 
+const ALIGN: readonly string[] = ["start", "center", "end", "stretch"];
+const JUSTIFY: readonly string[] = ["start", "center", "end", "between"];
+const OVERFLOW: readonly string[] = ["visible", "hidden", "auto"];
+
+function checkLayout(l: unknown, at: string, errors: string[]) {
+  if (!isObj(l)) { errors.push(`${at}: layout must be an object`); return; }
+  if (l.gap !== undefined && (!isNum(l.gap) || l.gap < 0)) errors.push(`${at}.gap: must be a non-negative number`);
+  if (l.padding !== undefined) {
+    const p = l.padding;
+    const okPad = (isNum(p) && p >= 0) || (Array.isArray(p) && (p.length === 2 || p.length === 4) && p.every(n => isNum(n) && n >= 0));
+    if (!okPad) errors.push(`${at}.padding: must be a number or a [v,h] / [t,e,b,s] array of non-negative numbers`);
+  }
+  if (l.align !== undefined && (typeof l.align !== "string" || !ALIGN.includes(l.align))) errors.push(`${at}.align: must be start, center, end or stretch`);
+  if (l.justify !== undefined && (typeof l.justify !== "string" || !JUSTIFY.includes(l.justify))) errors.push(`${at}.justify: must be start, center, end or between`);
+  if (l.wrap !== undefined && typeof l.wrap !== "boolean") errors.push(`${at}.wrap: must be a boolean`);
+  if (l.overflow !== undefined && (typeof l.overflow !== "string" || !OVERFLOW.includes(l.overflow))) errors.push(`${at}.overflow: must be visible, hidden or auto`);
+}
+
 function checkTokens(tokens: unknown, rawColors: unknown, at: string, errors: string[]) {
   if (!Array.isArray(tokens)) { errors.push(`${at}: tokens must be an array`); return; }
   tokens.forEach((t, i) => {
@@ -138,6 +158,11 @@ function checkPatch(p: unknown, at: string, declared: Set<string> | null, name: 
   if (p.size !== undefined) checkSize(p.size, `${at}.size`, errors);
   if (p.anchor !== undefined) checkAnchor(p.anchor, `${at}.anchor`, errors);
   if (p.tokens !== undefined) checkTokens(p.tokens, undefined, `${at}.tokens`, errors);
+  if (p.layout !== undefined) checkLayout(p.layout, `${at}.layout`, errors);
+  if (p.hidden !== undefined && typeof p.hidden !== "boolean") errors.push(`${at}.hidden: must be a boolean`);
+  for (const f of ["text", "notes"] as const) {
+    if (p[f] !== undefined && typeof p[f] !== "string") errors.push(`${at}.${f}: must be a string`);
+  }
   if (p.children !== undefined) {
     if (!Array.isArray(p.children)) errors.push(`${at}.children: must be an array`);
     else p.children.forEach((c, i) => checkBlock(c, `${at}.children[${i}]`, declared, errors, seen, stack, depth + 1));
@@ -159,7 +184,8 @@ function checkBlock(b: unknown, at: string, declared: Set<string> | null, errors
   if (b.anchor !== undefined) checkAnchor(b.anchor, `${at}.anchor`, errors);
   if (b.size !== undefined) checkSize(b.size, `${at}.size`, errors);
   if (b.tokens !== undefined) checkTokens(b.tokens, b.rawColors, `${at}.tokens`, errors);
-  if (b.layout !== undefined && !isObj(b.layout)) errors.push(`${at}.layout: must be an object`);
+  if (b.layout !== undefined) checkLayout(b.layout, `${at}.layout`, errors);
+  if (b.hidden !== undefined && typeof b.hidden !== "boolean") errors.push(`${at}.hidden: must be a boolean`);
   for (const f of ["text", "testid", "sourceFile", "selector", "notes"] as const) {
     if (b[f] !== undefined && typeof b[f] !== "string") errors.push(`${at}.${f}: must be a string`);
   }

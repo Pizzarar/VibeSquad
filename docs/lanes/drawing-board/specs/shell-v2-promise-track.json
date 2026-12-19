@@ -86,9 +86,14 @@
           "align": "center",
           "justify": "start",
           "wrap": false,
-          "padding": 0
+          "padding": [
+            0,
+            80,
+            0,
+            0
+          ]
         },
-        "notes": "Flex row, items centered, gap 8, min-width 0, min-height 32. padding-inline-end 80px reserves room for the stamp slot (72px box + 8px). Flex order: title, summary, segments(order 1), picker(order 2) -- so on screen the picker button sits to the RIGHT of the segments. In the narrow layout the row wraps and segments take 100% basis.",
+        "notes": "Flex row, items centered, gap 8, min-width 0, min-height 32. padding-inline-end 80px (layout.padding is [top,end,bottom,start] = [0,80,0,0]; end follows writing direction) reserves room for the stamp slot (72px box + 8px). Flex order: title, summary, segments(order 1), picker(order 2) -- so on screen the picker button sits to the RIGHT of the segments. In the narrow layout the row wraps and segments take 100% basis.",
         "states": {
           "empty": {
             "layout": {
@@ -220,7 +225,8 @@
                 ],
                 "notes": "Only when loadError. Calls feed.refresh. Standard frame button: min-height 32, padding 3px 10px, 1px --border, radius 4, bg --surface-2, color --text-1, white-space nowrap; hover bg --surface-3 + border --border-strong; focus-visible 2px --focus outline offset 1."
               }
-            ]
+            ],
+            "hidden": true
           },
           {
             "id": "track-summary",
@@ -308,22 +314,25 @@
                 "id": "segment-fold",
                 "kind": "segment",
                 "text": "<n> done",
-                "selector": "span.shell-v2-segment-fold",
+                "selector": "span.shell-v2-segment.shell-v2-segment-fold",
                 "attrs": {
                   "data-tone": "done",
-                  "title": "<n> finished"
+                  "title": "<n> finished",
+                  "class": "shell-v2-segment shell-v2-segment-fold"
                 },
                 "anchor": {
                   "mode": "flow"
                 },
                 "size": {
-                  "w": "hug",
-                  "h": "hug"
+                  "w": "fill",
+                  "h": 24,
+                  "minW": 10,
+                  "minH": 24
                 },
                 "layout": {
                   "padding": [
-                    2,
-                    8
+                    5,
+                    0
                   ]
                 },
                 "tokens": [
@@ -336,7 +345,8 @@
                     "hidden": false
                   }
                 },
-                "notes": "Only in the folded state (more than 24 work items and more than 1 done): a non-interactive span replacing all done segments, placed first. Flex none, 1px solid --st-done border, color --text-1, font-size --t-small, nowrap, padding 2px 8px. NOT a button, no testid. Font 12px (--t-small); no fill; 1px --st-done border; radius is the default for a span (0), it does NOT get the 3px button radius."
+                "notes": "Only in the folded state (more than 24 work items and more than 1 done): a non-interactive span replacing all done segments, placed first. NOT a button, no testid. Live node carries BOTH classes `shell-v2-segment shell-v2-segment-fold` (BoringShellV2.tsx:329). CASCADE: `.shell-v2-frame .shell-v2-segment` (2 classes) beats `.shell-v2-segment-fold` (1 class) on every property both set, so the real box is the segment box: flex 1 1 0 (NOT flex none), min-width 10, min-height 24, height 24 (NOT auto), padding 5px 0 (NOT 2px 8px), border 0 (the 1px --st-done border LOSES), border-radius 3px, transparent bg. Only properties the segment rule does not set survive from the fold rule: max-width none, color --text-1, font-size --t-small (12px), white-space nowrap. Result: a flexible 24px-tall chip that shares width with the other segments (width = free/n like them), text '<n> done' unbordered, may clip when narrow.",
+                "hidden": true
               }
             ]
           },
@@ -467,14 +477,13 @@
                         },
                         "size": {
                           "w": "fill",
-                          "h": "hug",
-                          "maxW": 9999
+                          "h": "hug"
                         },
                         "layout": {
                           "overflow": "hidden"
                         },
                         "text": "<nextAction | promiseRef | workId>",
-                        "notes": "Single line, ellipsis on overflow, max-width 100%."
+                        "notes": "Single line, ellipsis on overflow, max-width 100% (width fill)."
                       },
                       {
                         "id": "picker-item-meta",
@@ -496,7 +505,8 @@
                       }
                     ]
                   }
-                ]
+                ],
+                "hidden": true
               }
             ]
           }
@@ -575,14 +585,15 @@
       "name": "mixed",
       "project": "VibeSquad",
       "stagesExploring": 2,
-      "note": "Default fixture. Lane labels are what laneLabel() returns, shown as plain lane names. Card 2 is selected.",
+      "note": "Default fixture. Lane labels are what laneLabel() returns, shown as plain lane names. Card 2 is selected. Segment titles use the RAW lane id (laneId), not the display label (shellV2Logic.ts:157); picker items use the display label.",
       "cards": [
         {
           "workId": "w-101",
           "nextAction": "Wire promise-track picker",
           "lane": "Drawing board",
           "state": "done",
-          "tone": "done"
+          "tone": "done",
+          "laneId": "drawing-board"
         },
         {
           "workId": "w-102",
@@ -590,28 +601,32 @@
           "lane": "Drawing board",
           "state": "active",
           "tone": "run",
-          "selected": true
+          "selected": true,
+          "laneId": "drawing-board"
         },
         {
           "workId": "w-103",
           "nextAction": "Review stamp slot art",
           "lane": "Art",
           "state": "blocked",
-          "tone": "blocked"
+          "tone": "blocked",
+          "laneId": "art"
         },
         {
           "workId": "w-104",
           "nextAction": "Ship release notes",
           "lane": "Release",
           "state": "held",
-          "tone": "held"
+          "tone": "held",
+          "laneId": "release"
         },
         {
           "workId": "w-105",
           "nextAction": "Plan inbox triage",
           "lane": "Bugs",
           "state": "queued",
-          "tone": "wait"
+          "tone": "wait",
+          "laneId": "bugs"
         }
       ],
       "expect": {
@@ -626,11 +641,11 @@
           "Plan inbox triage / Bugs · queued"
         ],
         "segmentTitles": [
-          "Wire promise-track picker · Drawing board · done",
-          "Blind rebuild of Shell v2 track · Drawing board · active",
-          "Review stamp slot art · Art · blocked",
-          "Ship release notes · Release · held",
-          "Plan inbox triage · Bugs · queued"
+          "Wire promise-track picker · drawing-board · done",
+          "Blind rebuild of Shell v2 track · drawing-board · active",
+          "Review stamp slot art · art · blocked",
+          "Ship release notes · release · held",
+          "Plan inbox triage · bugs · queued"
         ]
       }
     },

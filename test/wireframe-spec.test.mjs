@@ -70,3 +70,35 @@ test("every committed spec under docs/lanes/drawing-board/specs validates", () =
     assert.deepEqual(r.errors, [], f);
   }
 });
+
+test("layout fields are type-checked on blocks and state patches", () => {
+  const s = ok(); s.root.layout = { gap: "8px", padding: "wide" };
+  assert.match(errs(s), /root\.layout\.gap/); assert.match(errs(s), /root\.layout\.padding/);
+  const t = ok(); t.states = { empty: "x" };
+  t.root.children[0].states = { empty: { hidden: "yes", layout: 3, text: 5 } };
+  const e = errs(t);
+  assert.match(e, /hidden: must be a boolean/); assert.match(e, /layout: layout must be an object/); assert.match(e, /text: must be a string/);
+  const good = ok(); good.root.hidden = true; good.root.layout = { gap: 8, padding: [0, 80, 0, 0], align: "center" };
+  assert.equal(validateWireframeSpec(good).ok, true);
+  good.root.hidden = "no";
+  assert.match(errs(good), /root\.hidden/);
+});
+
+test("spec numbers match the live CSS text (fidelity spot-check)", () => {
+  const css = readFileSync(new URL("../src/boringShellV2.css", import.meta.url), "utf8");
+  const spec = JSON.parse(readFileSync(new URL("../docs/lanes/drawing-board/specs/shell-v2-promise-track.json", import.meta.url), "utf8"));
+  const find = (b, id) => { if (b.id === id) return b; for (const c of b.children ?? []) { const r = find(c, id); if (r) return r; } };
+  const rule = (sel) => { const i = css.indexOf(sel + " {"); assert.ok(i >= 0, sel); return css.slice(i, css.indexOf("}", i)); };
+  const row = rule(".shell-v2-track-row"), seg = rule(".shell-v2-frame .shell-v2-segment"), track = rule(".shell-v2-track");
+  const r = find(spec.root, "track-row"), sg = find(spec.root, "segment"), fold = find(spec.root, "segment-fold");
+  assert.match(row, /gap: 8px/); assert.equal(r.layout.gap, 8);
+  assert.match(row, /min-height: 32px/); assert.equal(r.size.minH, 32);
+  assert.match(row, /padding-inline-end: 80px/); assert.deepEqual(r.layout.padding, [0, 80, 0, 0]);
+  assert.match(seg, /min-width: 10px/); assert.equal(sg.size.minW, 10);
+  assert.match(seg, /height: 24px/); assert.equal(sg.size.h, 24);
+  assert.match(seg, /padding: 5px 0/); assert.deepEqual(sg.layout.padding, [5, 0]);
+  assert.match(track, /padding: 0 12px 4px/); assert.deepEqual(spec.root.layout.padding, [0, 12, 4, 12]);
+  // fold chip: the segment rule wins the cascade, so it has the segment box
+  assert.deepEqual(fold.layout.padding, [5, 0]); assert.equal(fold.size.h, 24); assert.equal(fold.attrs.class, "shell-v2-segment shell-v2-segment-fold");
+  assert.match(fold.notes, /border-radius 3px/);
+});
