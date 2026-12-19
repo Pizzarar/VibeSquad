@@ -3,6 +3,7 @@ import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerMode
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
 import { usePref } from "./prefs";
+import { CheapPoolSection } from "./CheapPoolSection";
 import type { PinHandler } from "./PinGrid";
 import type { Pin } from "./pins";
 import { refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
@@ -724,6 +725,7 @@ export function UsageDashboard({ perfection }: { perfection?: UsagePerfection } 
           </div>
         )}
       </section>
+      <CheapPoolSection cp={data.cheapPool} />
       <section className="usage-panel usage-routing-sec" data-testid="usage-routing-failovers" aria-labelledby="usage-routing-fo-h">
         <div className="usage-panel-head" id="usage-routing-fo-h">Failover &amp; cap log{foTotal > 0 && <span className="small muted" data-testid="usage-routing-failover-head"> · {failoverHeaderText(foTotal, routing?.failoverTotals, foLog.rows.length)}</span>}</div>
         {foTotal > 0 && routing?.failoverTotals && routing.failoverTotals.byMove.length > 0 && <div className="small muted usage-fo-summary" data-testid="usage-routing-failover-summary">{failoverSummaryText(routing.failoverTotals, provName)}</div>}
