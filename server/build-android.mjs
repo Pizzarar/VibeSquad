@@ -1,10 +1,11 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { homedir } from "node:os";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { findBuiltApk } from "./android-apk-paths.mjs";
+import { resolveManagedScratchRoot } from "./scratch-paths.mjs";
 import { resolveSecret } from "./secrets.mjs";
 
 const KS_SECRET = { envVar: "VS_KS_PASS", target: "vibesquad/android-keystore", required: true };
@@ -320,6 +321,135 @@ export function writeApkSidecar(apkPath) {
   return hash;
 }
 
+
+/** `--target` values and the Rust triple each maps to. Release/sideload stay aarch64 only. */
+export const ANDROID_TARGETS = Object.freeze({ aarch64: "aarch64-linux-android", x86_64: "x86_64-linux-android" });
+
+/** Parses build-android argv. Pure; throws on combinations that could leak a preview into the release path. */
+export function parseBuildArgs(argv = []) {
+  const flag = (name) => argv.includes(name);
+  const value = (name) => {
+    const i = argv.findIndex((a) => a === name || a.startsWith(`${name}=`));
+    if (i === -1) return undefined;
+    if (argv[i].startsWith(`${name}=`)) return argv[i].slice(name.length + 1);
+    const v = argv[i + 1];
+    if (v === undefined || v.startsWith("--")) throw new Error(`${name} needs a value`);
+    return v;
+  };
+  const opts = {
+    pinFirst: flag("--pin-first"),
+    sideload: flag("--debug") || flag("--sideload"),
+    unsigned: flag("--unsigned"),
+    preview: flag("--preview"),
+    target: value("--target"),
+    out: value("--out"),
+  };
+  if (opts.target !== undefined && !["aarch64", "x86_64", "both"].includes(opts.target)) {
+    throw new Error(`--target must be x86_64, aarch64 or both (got ${opts.target})`);
+  }
+  if (opts.preview) {
+    if (opts.sideload) throw new Error("--preview cannot be combined with --debug/--sideload (preview never stages dist-desktop/VibeSquad.apk)");
+    if (opts.unsigned) throw new Error("--preview cannot be combined with --unsigned (previews are debug-signed)");
+    if (opts.pinFirst) throw new Error("--preview cannot be combined with --pin-first");
+    if (!opts.out) throw new Error("--preview needs --out <dir> under the managed scratch root");
+    opts.target = opts.target || "aarch64";
+  } else {
+    if (opts.out !== undefined) throw new Error("--out is only valid with --preview");
+    if (opts.target !== undefined && opts.target !== "aarch64") throw new Error(`--target ${opts.target} requires --preview (release and sideload builds are aarch64 only)`);
+  }
+  return opts;
+}
+
+/** Nearest existing ancestor's realpath + the not-yet-existing tail. */
+function realpathLoose(p) {
+  let cur = resolve(p);
+  const tail = [];
+  for (;;) {
+    try {
+      return join(realpathSync.native(cur), ...tail.reverse());
+    } catch {
+      const up = dirname(cur);
+      if (up === cur) return resolve(p);
+      tail.push(cur.slice(up.length).replace(/^[\\/]+/, ""));
+      cur = up;
+    }
+  }
+}
+
+/**
+ * A preview output dir must sit under `<managed scratch root>/<project>/<unit>/...`: never /tmp (or the OS temp dir),
+ * never `..`, never a symlink that leaves the root. Returns the resolved absolute path.
+ */
+export function assertPreviewOutDir(out, { scratchRoot = resolveManagedScratchRoot(), osTmp = tmpdir() } = {}) {
+  const raw = String(out ?? "");
+  const bad = (why) => new Error(`refused --out ${raw}: ${why}`);
+  if (!raw || !isAbsolute(raw)) throw bad("must be an absolute path");
+  if (raw.split(/[\\/]+/).includes("..")) throw bad("contains ..");
+  const abs = resolve(raw);
+  for (const t of ["/tmp", "/var/tmp", osTmp]) {
+    const rel = relative(resolve(t), abs);
+    if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+      // Only refuse when the managed root is not itself inside that temp dir (test fixtures live under the OS temp).
+      const rootRel = relative(resolve(t), resolve(scratchRoot));
+      if (rootRel.startsWith("..") || isAbsolute(rootRel)) throw bad("temp directories are not allowed (use vs scratch create)");
+    }
+  }
+  const root = realpathLoose(scratchRoot);
+  const real = realpathLoose(abs);
+  const rel = relative(root, real);
+  const segs = rel.split(sep);
+  if (!rel || rel.startsWith("..") || isAbsolute(rel) || segs.length < 2 || segs.some((s) => !s)) {
+    throw bad(`must be inside <${root}>/<project>/<unit>`);
+  }
+  return abs;
+}
+
+/**
+ * Pure build plan. `steps` are the commands buildAndroidApk runs for the Tauri build (release arg arrays are kept
+ * literally identical to the pre-preview script); `outputs` are the files the plan may write.
+ */
+export function planBuild(argv = [], { rootDir = resolve(import.meta.dirname, ".."), tauriCliJs = "<tauri-cli>/tauri.js", scratchRoot, osTmp, nodeExe = process.execPath } = {}) {
+  const opts = parseBuildArgs(argv);
+  const conf = "src-tauri/tauri.android.conf.json";
+  if (!opts.preview) {
+    const mode = opts.sideload ? "sideload" : opts.unsigned ? "unsigned" : "release";
+    return {
+      mode,
+      opts,
+      steps: [{ id: "build:aarch64", cmd: nodeExe, args: [tauriCliJs, "android", "build", "--apk", "--target", "aarch64", "--ci", "--config", conf] }],
+      outputs: [join(rootDir, "dist-desktop", "VibeSquad.apk"), join(rootDir, "dist-desktop", "VibeSquad.apk.sha256")],
+    };
+  }
+  const outDir = assertPreviewOutDir(opts.out, { scratchRoot, osTmp });
+  const abis = opts.target === "both" ? ["x86_64", "aarch64"] : [opts.target];
+  return {
+    mode: "preview",
+    opts,
+    steps: abis.map((abi) => ({ id: `build:${abi}`, abi, cmd: nodeExe, args: [tauriCliJs, "android", "build", "--apk", "--debug", "--target", abi, "--ci", "--config", conf] })),
+    outputs: abis.map((abi) => join(outDir, `VibeSquad-preview-${abi}.apk`)),
+    outDir,
+  };
+}
+
+/** Newest debug APK under gradle's outputs/apk/<flavor>/debug (preview builds), or null. */
+export function findDebugApk(rootDir) {
+  const out = join(rootDir, "src-tauri", "gen", "android", "app", "build", "outputs", "apk");
+  let flavors = [];
+  try { flavors = readdirSync(out); } catch { return null; }
+  let best = null;
+  for (const f of ["universal", ...flavors.filter((x) => x !== "universal")]) {
+    const dir = join(out, f, "debug");
+    try {
+      const apks = readdirSync(dir).filter((n) => n.endsWith(".apk") && !n.endsWith("-unsigned.apk"));
+      for (const n of apks) {
+        const m = statSync(join(dir, n)).mtimeMs;
+        if (!best || m > best.m) best = { p: join(dir, n), m };
+      }
+    } catch {}
+  }
+  return best ? best.p : null;
+}
+
 /**
  * Builds the Android APK: remote frontend → `tauri android init` (if needed) → deep-link intent-filter
  * → `tauri android build --apk` → sign (if unsigned) → copy to `dist-desktop/VibeSquad.apk`.
@@ -332,6 +462,10 @@ export function buildAndroidApk({
   debug = false,
   sideload = false,
   unsigned = false,
+  preview = false,
+  target = undefined,
+  outDir = undefined,
+  scratchRoot = undefined,
   debugKeystorePath = DEBUG_KEYSTORE_PATH,
 } = {}) {
   // --debug is an alias of --sideload: a compact (stripped arm64) release build signed with the Android debug keystore.
@@ -339,6 +473,11 @@ export function buildAndroidApk({
   if (sideload && unsigned) throw new Error("--debug/--sideload and --unsigned cannot be combined");
   const require = createRequire(import.meta.url);
   const tauriCliJs = require.resolve("@tauri-apps/cli/tauri.js");
+  // Plan first: validates preview flags/--out before any build work. Release/sideload plans carry the same args as always.
+  const plan = planBuild(
+    [...(pinFirst ? ["--pin-first"] : []), ...(sideload ? ["--sideload"] : []), ...(unsigned ? ["--unsigned"] : []), ...(preview ? ["--preview"] : []), ...(target ? ["--target", target] : []), ...(outDir ? ["--out", outDir] : [])],
+    { rootDir, tauriCliJs, scratchRoot },
+  );
   const androidEnv = resolveAndroidEnv(env);
   const run = (cmd, args, opts = {}) => exec(cmd, args, { cwd: rootDir, env: androidEnv, stdio: "inherit", ...opts });
   const runNode = (args, opts = {}) => exec(process.execPath, args, { cwd: rootDir, env: androidEnv, stdio: "inherit", ...opts });
@@ -364,13 +503,32 @@ export function buildAndroidApk({
   ensureAndroidCameraPermission(manifest);
   const activityDir = join(rootDir, "src-tauri", "gen", "android", "app", "src", "main", "java", "com", "vibesquad", "desktop");
   ensureAndroidSystemBarFit(join(activityDir, "MainActivity.kt"));
-  ensureAndroidTrustKotlin(activityDir, undefined, { webDebug: sideload });
+  ensureAndroidTrustKotlin(activityDir, undefined, { webDebug: sideload || plan.mode === "preview" });
+
+  if (plan.mode === "preview") {
+    // Preview: debug-signed by Gradle, one APK per ABI copied to the caller's scratch dir. Never touches dist-desktop/.
+    mkdirSync(plan.outDir, { recursive: true });
+    const apkRoot = join(genAndroidDir, "app", "build", "outputs", "apk");
+    const apks = [];
+    plan.steps.forEach((step, i) => {
+      console.log(`[build:android] preview ${i + 1}/${plan.steps.length} Building debug APK (${step.abi})...`);
+      for (const f of existsSync(apkRoot) ? readdirSync(apkRoot) : []) rmSync(join(apkRoot, f, "debug"), { recursive: true, force: true });
+      runNode(step.args.slice(0));
+      const built = findDebugApk(rootDir);
+      if (!built) throw new Error(`No built debug APK found under ${apkRoot} for ${step.abi}`);
+      const dest = plan.outputs[i];
+      copyFileSync(built, dest);
+      apks.push(dest);
+    });
+    console.log(`[build:android] Preview APK(s): ${apks.join(", ")}`);
+    return { apkPaths: apks, outDir: plan.outDir, preview: true };
+  }
 
   // Step 4: build the release APK.
   console.log(`[build:android] 3/6 Building release APK (tauri android build --apk)...`);
   const builtSo = join(rootDir, "src-tauri", "target", "aarch64-linux-android", "release", "libvibesquad_desktop_lib.so");
   try {
-    runNode([tauriCliJs, "android", "build", "--apk", "--target", "aarch64", "--ci", "--config", "src-tauri/tauri.android.conf.json"]);
+    runNode(plan.steps[0].args);
   } catch (err) {
     if (process.platform !== "win32" || !existsSync(builtSo)) throw err;
     console.log(`[build:android] Windows symlink fallback: copying libvibesquad_desktop_lib.so into jniLibs/arm64-v8a and running Gradle (release)...`);
@@ -433,5 +591,6 @@ export function buildAndroidApk({
 
 const isMain = process.argv[1] && resolve(process.argv[1]) === resolve(import.meta.filename);
 if (isMain) {
-  buildAndroidApk({ pinFirst: process.argv.includes("--pin-first"), sideload: process.argv.includes("--debug") || process.argv.includes("--sideload"), unsigned: process.argv.includes("--unsigned") });
+  const o = parseBuildArgs(process.argv.slice(2));
+  buildAndroidApk({ pinFirst: o.pinFirst, sideload: o.sideload, unsigned: o.unsigned, preview: o.preview, target: o.target, outDir: o.out });
 }
