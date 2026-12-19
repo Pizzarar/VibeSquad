@@ -112,8 +112,8 @@ const TABLE = (o) => [
   [['status', '--ignore-submodules=none'], 'refused'], [['status', '--ignore-sub=none'], 'refused'],
   [['diff'], 'ok'], [['diff', 'HEAD~1'], 'ok'], [['diff', '--cached'], 'ok'], [['diff', '--stat'], 'ok'], [['diff', 'HEAD~1', 'HEAD'], 'ok'],
   [['diff', '--submodule=diff'], 'refused'], [['diff', '--submodule=log'], 'ok'], [['diff', '--no-index', 'f.x', 'g.y'], 'ok'],
-  [['log'], 'ok'], [['log', '-p', '-3'], 'ok'], [['log', '--pretty=sig', '-1'], 'ok'], [['log', '--format=sig'], 'ok'],
-  [['log', '--stat', '--submodule'], 'ok'], [['log', '--format=%G?'], 'refused'], [['log', '--show-signature'], 'refused'],
+  [['log'], 'ok'], [['log', '-p', '-2'], 'ok'], [['log', '-p', '-3'], 'any'], [['log', '--pretty=sig', '-1'], 'ok'], [['log', '--format=sig'], 'ok'],
+  [['log', '--stat', '--submodule', '-2'], 'ok'], [['log', '--format=%G?'], 'refused'], [['log', '--show-signature'], 'refused'],
   [['show'], 'ok'], [['show', 'HEAD~1'], 'ok'], [['show', 'HEAD:f.x'], 'ok'], [['show', '--pretty=sig', '--stat'], 'ok'],
   [['whatchanged', '-1', '--i-still-use-this'], 'any'], [['rev-parse', 'HEAD'], 'ok'], [['rev-list', '--count', 'HEAD'], 'ok'],
   [['rev-list', '--objects', '--all'], 'any'], [['ls-files', '-m'], 'ok'], [['ls-files', '-s'], 'ok'], [['ls-files', '--recurse-submodules'], 'ok'],
@@ -195,7 +195,7 @@ test('1219C-G grok r2: controls, the same hostile setup runs helpers without the
   const o = hostileRepo(t);
   const writer = { ...o.roEnv };
   delete writer.VS_GIT_READ_ONLY;
-  for (const [args, kind] of [[['status'], /fsmonitor|clean/], [['diff'], /envdiff|external/], [['log', '-1'], /gpg/],
+  for (const [args, kind] of [[['status'], /fsmonitor|clean/], [['-c', 'filter.proc.process=', '-c', 'filter.flt.clean=', 'diff'], /envdiff|external/], [['log', '-1'], /gpg/],
     [['cat-file', '-p', o.oldBlob], /uploadpack/], [['remote', 'show', 'origin'], /uploadpack/], [['hash-object', '--path', 'f.x', 'g.y'], /clean/],
     [['diff', '--submodule=diff', '--no-ext-diff', '--no-textconv'], /textconv|clean/], [['-C', 'sub', 'status'], /fsmonitor|clean/],
     [['-c', 'diff.dcmd.textconv=', '-c', 'diff.conv.textconv=', '-c', 'filter.flt.clean=', 'status', '-vv'], /textconv|clean|fsmonitor/]]) {

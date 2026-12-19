@@ -57,48 +57,23 @@ fi
 [ "${VS_GIT_READ_ONLY:-}" = 1 ] && fast=
 [ -n "$fast" ] && exec "$real" "$@"
 
-# 1219C-G sol H3: a read-only worker's reads never run diff helpers or gpg. GIT_EXTERNAL_DIFF goes, and these options go right
-# after the subcommand (keep in sync with READ_ONLY_GIT_SAFE_OPTS in runner/git-guard.mjs; the check refuses an alias for one
-# of these subcommands, so the word seen here is the subcommand git runs). Options the worker passes come later and the
-# check refuses --ext-diff / --textconv / --show-signature, so these stay in force.
-ro_opts=
-if [ "${VS_GIT_READ_ONLY:-}" = 1 ]; then
-  unset GIT_EXTERNAL_DIFF
-  case $sub in
-    diff|diff-tree|diff-index|diff-files) ro_opts='--no-ext-diff --no-textconv' ;;
-    log|show|whatchanged) ro_opts='--no-ext-diff --no-textconv --no-show-signature' ;;
-    grep|blame|annotate) ro_opts='--no-textconv' ;;
-  esac
-fi
-
 # VS_GIT_REAL: the real git for the check's alias lookups (set here, so the caller's env cannot point it elsewhere).
-VS_GIT_REAL=$real NODE_OPTIONS= "${VS_GIT_GUARD_NODE:-node}" "${0%/*}/../git-guard-check.mjs" "$@"
-rc=$?
-if [ "$rc" -eq 0 ] && [ -n "$ro_opts" ]; then
-  # Rebuild argv with ro_opts after the subcommand word (the same parse as above). `git <sub> -h|--help` stays as typed:
-  # git only turns a --help right after the subcommand into `git help <sub>`.
-  n=$#
-  skip=
-  state=globals
-  for a in "$@"; do
-    case $state in
-      globals)
-        if [ -n "$skip" ]; then skip=
-        else
-          case $a in
-            -C|-c|--git-dir|--work-tree|--namespace|--config-env|--attr-source|--shallow-file|--super-prefix) skip=1 ;;
-            -*) ;;
-            *) state=sub ;;
-          esac
-        fi ;;
-      sub)
-        case $a in -h|--help) ;; *) set -f; set -- "$@" $ro_opts; set +f ;; esac
-        state=rest ;;
+if [ "${VS_GIT_READ_ONLY:-}" = 1 ]; then
+  # 1219C-G grok r2: a read-only worker's allowed read runs with every helper switched off. On exit 0 the check prints
+  # readOnlyGitPlan's plan: fixed sh code (unset/export env, then `set --` the argv with -c overrides and options) that names
+  # the worker's own words only as "${N}", never inline. No plan, or one that does not start as generated: refused.
+  plan=$(VS_GIT_REAL=$real NODE_OPTIONS= "${VS_GIT_GUARD_NODE:-node}" "${0%/*}/../git-guard-check.mjs" "$@")
+  rc=$?
+  if [ "$rc" -eq 0 ]; then
+    case $plan in
+      'unset '*'; set -- '*) eval "$plan" && exec "$real" "$@" ;;
     esac
-    set -- "$@" "$a"
-  done
-  [ "$state" = sub ] && { set -f; set -- "$@" $ro_opts; set +f; }
-  shift "$n"
+    echo "vs git-guard: the read-only check gave no usable plan; refusing: git $*" >&2
+    exit 128
+  fi
+else
+  VS_GIT_REAL=$real NODE_OPTIONS= "${VS_GIT_GUARD_NODE:-node}" "${0%/*}/../git-guard-check.mjs" "$@"
+  rc=$?
 fi
 [ "$rc" -eq 0 ] && exec "$real" "$@"
 if [ "$rc" -ne 77 ]; then
