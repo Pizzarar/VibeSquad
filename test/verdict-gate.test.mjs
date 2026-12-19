@@ -36,7 +36,7 @@ const { createVibesquadMiddleware, digestLogRecord, verbatimDigestText } = await
 const { STANDING_RULES, renderLessonsDigest } = await import("../server/lessons.mjs");
 const { classifyItem, itemVerdict, verdictBlock } = await import("../server/watch-sets.mjs");
 const { resolveInRepo } = await import("../server/push-guard.mjs");
-const { reviewVerdict, attestedVerdict, latestRecordedVerdict, runnerRecordVerdict, extractVerdictLine, digestVerdictText, evaluateVerdictGate, isReviewerAgent, isDocsTarget, GATE_EXIT, parseVerdictLine, IMPLEMENTER_PROFILE_FAMILIES, IMPLEMENTER_ROLE_KEYS } = await import("../server/verdict.mjs");
+const { reviewVerdict, attestedVerdict, latestRecordedVerdict, runnerRecordVerdict, extractVerdictLine, digestVerdictText, evaluateVerdictGate, isReviewerAgent, isDocsTarget, GATE_EXIT, parseVerdictLine, IMPLEMENTER_PROFILE_FAMILIES, IMPLEMENTER_ROLE_KEYS, VERDICT_LINE_RE } = await import("../server/verdict.mjs");
 const { LEGACY_PROFILE_ALIASES } = await import("../server/profile-aliases.mjs");
 const { LEGACY_PROFILE_ROLES } = await import("../server/legacy-profile-roles.mjs");
 const { commandVerdict } = await import("../cli/vs.mjs");
@@ -1245,4 +1245,45 @@ test("idea-2827 digest and attested record: the key=value line is kept byte-for-
   const entry = { type: "done", ts: "2026-12-19T00:00:00Z", verdict: att };
   assert.equal(latestRecordedVerdict([entry], "9c961780f00dfeedbeefcafe0123456789abcdef")?.verdict, "PASS");
   assert.equal(reviewVerdict(workerText)?.line, "VERDICT PASS crit=0 major=0 minor=1 9c961780");
+});
+
+// idea-2827 fix round (rn-41e0d915d4a8 M2): no verdict regex backtracks polynomially. Each whitespace run is consumed once
+// (`[ \t]*(?:**[ \t]*)?`, never `[ \t]*(?:**)?[ \t]*`), so a ~50k-char near-miss line parses in well under 100 ms on every
+// path that runs a verdict regex: the line parser, the FAIL-attempt and contradictory-PASS scans, the complete-line check, the
+// tipless NO-VERDICT reason, the shared multiline VERDICT_LINE_RE, and the digest stamp.
+test("idea-2827: ~50k-char adversarial lines parse in well under 100 ms on every verdict regex", () => {
+  const N = 50_000;
+  const W = " \t".repeat(N / 4) + " ".repeat(N / 2);
+  const tip = "9c961780f00dfeedbeefcafe0123456789abcdef";
+  const rev = { id: "rn-r", title: "Review - Haiku", labels: { profile: "Review - Haiku" } };
+  const lines = [
+    W + "x", "**" + W + "x", "__" + W + "**" + W + "x", "VERDICT" + W + "x", "VERDICT:" + W + "x", "VERDICT:" + W + "**" + W + "x",
+    "verdict" + W + "**" + W + "x", "**" + W + "VERDICT" + W + ":" + W + "**" + W + "x",
+    "VERDICT FAIL" + W + "x", "VERDICT FAIL" + W + "**" + W + "." + W + "x", "VERDICT FAIL" + W + "-" + W + "**x",
+    "VERDICT FAIL ," + W + "x", "VERDICT FAIL**" + W + "x", "VERDICT FAIL " + "a".repeat(N) + W + "x", "VERDICT FAIL " + "a".repeat(N) + "!",
+    "VERDICT FAIL " + "zz".repeat(N / 2) + W + "!", "VERDICT FAIL " + "crit".repeat(N / 4) + W + "x",
+    "PASS crit=0 major=0 minor=0" + W + "x", "PASS crit=0 major=0 minor=0" + W + "**" + W + "x",
+    "PASS crit=0" + W + "," + W + "major=0" + W + "minor=0" + W + "x", "PASS," + W + "crit=0" + W + "x",
+    "PASS crit=0 major=0 minor=" + "1".repeat(N) + "x", "PASS crit=0 major=0 minor=0 " + "a.".repeat(N / 2),
+    "PASS crit=0 major=0 minor=0 " + "a/".repeat(N / 2) + "x", "PASS crit=0 major=0 minor=0 abc1234" + W + "x",
+    "PASS crit=0 major=0 minor=0 low=0" + W + "abc1234" + W + "**" + W + "x",
+    "PASS 0/0/0" + W + "x", "PASS 0/0/0" + W + "**" + W + "x", "VERDICT: PASS 0/0/0 abc1234" + W + "**" + W + "x",
+    "PASS 0/0/0 " + "a/".repeat(N / 2) + "x", "PASS 0/0/0/" + "0".repeat(N) + "x", "FAIL " + "1/".repeat(N / 2) + "x",
+  ];
+  const slow = [];
+  const time = (label, fn) => {
+    const t0 = performance.now();
+    fn();
+    const ms = performance.now() - t0;
+    if (ms >= 100) slow.push(`${label}: ${ms.toFixed(0)} ms`);
+  };
+  for (const [i, line] of lines.entries()) {
+    assert.ok(line.length >= 40_000, `line ${i} is long`);
+    time(`parseVerdictLine #${i}`, () => parseVerdictLine(line));
+    time(`reviewVerdict #${i}`, () => reviewVerdict(`PASS 0/0/0 9c961780\n${line}`));
+    time(`evaluateVerdictGate #${i}`, () => evaluateVerdictGate({ agent: rev, lastMessage: line, tip }));
+    time(`VERDICT_LINE_RE #${i}`, () => VERDICT_LINE_RE.test(`notes\n${line}\n${line}`));
+    time(`digestVerdictText #${i}`, () => digestVerdictText({ workerText: line, digestText: line, reviewer: true, profile: "Review - Haiku" }));
+  }
+  assert.deepEqual(slow, []);
 });

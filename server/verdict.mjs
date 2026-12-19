@@ -10,7 +10,9 @@ import { coalesceReplies } from "./reply-coalesce.mjs";
 const BOLD_MARK = "(?:\\*\\*|__)";
 const BOLD = BOLD_MARK + "?";
 /** The bold-tolerant verdict prefix, shared with agent-duties / watch-sets: `VERDICT:`, `**VERDICT:**`, `VERDICT: **…**` (matches empty). */
-export const VERDICT_PREFIX_SRC = `${BOLD}[ \\t]*(?:VERDICT[ \\t]*:[ \\t]*${BOLD}[ \\t]*)?`;
+// rn-41e0d915d4a8 M2: an optional marker owns the whitespace run after it (`(?:**[ \\t]*)?`), never `[ \\t]*(?:**)?[ \\t]*`, so
+// each whitespace run is consumed once and a long near-miss line cannot backtrack polynomially. Callers put `[ \\t]*` first.
+export const VERDICT_PREFIX_SRC = `(?:${BOLD_MARK}[ \\t]*)?(?:VERDICT[ \\t]*:[ \\t]*(?:${BOLD_MARK}[ \\t]*)?)?`;
 // Consume the entire target. Never read the base of a malformed range as a reviewed tip.
 const SHA_SRC = "(?:[0-9a-f]{7,40}|[0-9a-f]{64})";
 // Historical scorecard entries end the verdict sentence with a period. Look
@@ -40,13 +42,13 @@ const COMPLETE_LINE_RE = new RegExp(VERDICT_LINE_SRC + BOLD + "[ \\t]*$");
 const ci = (word) => [...word].map((c) => `[${c.toUpperCase()}${c.toLowerCase()}]`).join("");
 const KV_SEP = "(?:[ \\t]*,[ \\t]*|[ \\t]+)";
 const KV_PAIR = `(?:${ci("crit")}|${ci("major")}|${ci("minor")}|${ci("low")})=\\d+`;
-const KV_PREFIX_SRC = `${BOLD}[ \\t]*(?:${ci("verdict")}(?:[ \\t]*:[ \\t]*|[ \\t]+)${BOLD}[ \\t]*)?`;
+const KV_PREFIX_SRC = `(?:${BOLD_MARK}[ \\t]*)?(?:${ci("verdict")}(?:[ \\t]*:[ \\t]*|[ \\t]+)(?:${BOLD_MARK}[ \\t]*)?)?`;
 const KV_HEAD_SRC = `^[ \\t]*${KV_PREFIX_SRC}(${ci("pass")}|${ci("fail")})(?:[ \\t]*[,:][ \\t]*|[ \\t]+)(${KV_PAIR}(?:${KV_SEP}${KV_PAIR}){2,3})`;
 const KV_LINE_SRC = KV_HEAD_SRC + KV_SEP + "(" + DOCS_SRC + DOCS_BOUNDARY + "|" + TARGET_SRC + ")";
 const KV_PARSE_RE = new RegExp(KV_LINE_SRC);
 const KV_COMPLETE_RE = new RegExp(KV_LINE_SRC + BOLD + "[ \\t]*$");
 /** A key=value verdict with no target (the rn-a41bb0c6fe01 shape): never a verdict, only a clearer NO-VERDICT reason. */
-const KV_TIPLESS_RE = new RegExp(KV_HEAD_SRC + "[ \\t]*" + BOLD + "[ \\t]*$");
+const KV_TIPLESS_RE = new RegExp(KV_HEAD_SRC + "[ \\t]*(?:" + BOLD_MARK + "[ \\t]*)?$");
 const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "FAIL\\b", "i");
 // idea-2827: `VERDICT FAIL ...` (no colon) is a FAIL attempt too, so a tipless or garbled key=value FAIL still blocks. Only a
 // verdict-shaped tail counts: any key=value / key: shaped token, recognized or not (`crit=`, `high=1`, `severity: major`,
@@ -58,7 +60,7 @@ const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + KV_PREFIX_SRC + ci("fail") + 
   `(?:(?:[ \\t]*[,:;(\\u2013\\u2014][ \\t]*|[ \\t]+(?:-[ \\t]*)?)(?:${BOLD_MARK})?(?:${KV_FAIL_TAIL})|[ \\t]*(?:${BOLD_MARK}[ \\t]*)?(?:[.!][ \\t]*)?$)`);
 const KV_HEAD_RE = new RegExp(KV_HEAD_SRC);
 /** A numeric verdict with no target (e.g. `PASS 0/0/1`): never a verdict, only a clearer NO-VERDICT reason. */
-const NUMERIC_TIPLESS_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "(?:PASS|FAIL)[ \\t]+\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?[ \\t]*" + BOLD + "[ \\t]*$");
+const NUMERIC_TIPLESS_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "(?:PASS|FAIL)[ \\t]+\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?[ \\t]*(?:" + BOLD_MARK + "[ \\t]*)?$");
 /** A verdict line anywhere in a message (multiline): the core at the start of a line, tolerating a `VERDICT:` prefix and bold,
  * or the idea-2827 key=value form. */
 export const VERDICT_LINE_RE = new RegExp(`(?:${VERDICT_LINE_SRC})|(?:${KV_LINE_SRC})`, "m");
@@ -168,7 +170,8 @@ export function parseVerdictLine(line) {
  * at most once, in any order; an unknown or repeated key, or an unsafe count, is not a verdict. */
 function kvCounts(pairs) {
   const counts = {};
-  for (const pair of String(pairs).split(/[ \t]*,[ \t]*|[ \t]+/)) {
+  // The head regex already checked each separator (spaces, or one comma); splitting on the run stays linear (M2).
+  for (const pair of String(pairs).split(/[ \t,]+/)) {
     const [key, value] = pair.toLowerCase().split("=");
     if (!["crit", "major", "minor", "low"].includes(key) || key in counts) return null;
     counts[key] = Number(value);
