@@ -112,7 +112,7 @@ export function killTree(child, { platform = process.platform, spawnImpl = spawn
 // posixKillTree with SIGKILL: the process group (a background shell is usually its leader), else a leaf-first /proc
 // descendant walk; never pid <= 1, this process or its ancestors ('refused' -> false). A pending SIGTERM grace on the same pid
 // escalates now. Callers pass only pids a fresh probe saw under the agent. posix holds test overrides (readTable, selfPid, ...).
-export function killPidTree(pid, { platform = process.platform, spawnImpl = spawn, killImpl = process.kill.bind(process), posix = {} } = {}) {
+export function killPidTree(pid, { platform = process.platform, spawnImpl = spawn, killImpl = process.kill.bind(process), posix = {}, onDone } = {}) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (platform !== 'win32') {
     if (pid <= 1) return false; // never kill(-1) (every process we may signal) or init
@@ -123,10 +123,39 @@ export function killPidTree(pid, { platform = process.platform, spawnImpl = spaw
       const k = spawnImpl('taskkill', ['/pid', String(pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore' });
       k.on?.('error', () => { try { killImpl(pid); } catch { /* gone */ } });
       k.unref?.();
+      if (onDone) { let called = false; const once = (code) => { if (!called) { called = true; onDone(code); } }; k.on?.('close', once); k.on?.('error', () => once(-1)); }
       return true;
     } catch { /* fall through */ }
   }
   try { killImpl(-pid, 'SIGKILL'); return true; } catch { /* not a group leader */ }
   try { killImpl(pid, 'SIGKILL'); } catch { /* already gone */ }
   return true;
+}
+
+// killPidTree, resolved once the tree kill finished, with a distinct result: 'closed' (confirmed gone), 'timeout' (not
+// confirmed within timeoutMs) or 'failed' (refused / kill or taskkill failed). Windows: taskkill exit 0 is closed; any non-zero exit
+// (including 128, leader not found: descendants unknown) is 'failed', not confirmed. POSIX: signal the group (killPidTree), then poll until the group and the leader are gone, bounded by timeoutMs.
+// posix.aliveImpl(pid) overrides the liveness probe (tests).
+export function killPidTreeWait(pid, { timeoutMs = 5000, pollMs = 25, ...opts } = {}) {
+  const win = (opts.platform ?? process.platform) === 'win32';
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
+    const timer = setTimeout(() => finish('timeout'), timeoutMs);
+    const onDone = win ? (code) => finish(code === 0 ? 'closed' : 'failed') : undefined;
+    let sync;
+    try { sync = killPidTree(pid, { ...opts, onDone }); } catch { sync = false; }
+    if (!sync) return finish('failed');
+    if (win) return;
+    const probe = opts.posix?.aliveImpl ?? ((p) => {
+      for (const target of [-p, p]) { try { process.kill(target, 0); return true; } catch (e) { if (e?.code === 'EPERM') return true; } }
+      return false;
+    });
+    const poll = () => {
+      if (settled) return;
+      if (!probe(pid)) return finish('closed');
+      setTimeout(poll, pollMs);
+    };
+    poll();
+  });
 }
