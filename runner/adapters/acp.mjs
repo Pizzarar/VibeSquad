@@ -539,12 +539,14 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             const rawTitle = m.params?.toolCall?.title;
             const toolName = typeof rawTitle === 'string' ? maskCommandSecrets(rawTitle) : rawTitle;
             emit('permission', { phase: 'request', id: permId, toolName });
-            // A strict read-only mode denies every request, including missing or unknown tool kinds.
+            // A strict read-only mode denies every request, including missing or unknown tool kinds. A read-only worker answers
+            // only requests for its own session (1219C-G sol M1): another session's tool call was never judged in this cwd.
             const why = strictMode ? 'Read-only worker cannot grant ACP tool permissions'
+              : readOnly && (!sessionId || m.params?.sessionId !== sessionId) ? 'Read-only worker refused a permission request for another session'
               : readOnly ? reviewToolRefusal(m.params?.toolCall, cwd, env)
               : worker ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
-            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode);
+            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: Boolean(readOnly) });
             emit('permission', { phase: 'resolved', id: permId, outcome: result.outcome?.outcome });
           }
           write({ id: m.id, result });
@@ -996,8 +998,11 @@ export function acpMcpServer(spec, env = {}) {
 // (docs/lanes/model-agnostic-ops/SPEC.md, Workarounds).
 // Auto-approve unless the lane explicitly asks to deny (meta.permissionMode === 'deny'); a profile's own mode
 // (e.g. "default") never denies, it is the provider's ACP mode.
-function permissionOutcome(params, mode) {
+// onceOnly (a read-only worker, 1219C-G sol M1): only allow_once. allow_always would let the provider run later calls
+// of that kind without asking, past reviewToolRefusal; a request with no allow_once option is cancelled.
+function permissionOutcome(params, mode, { onceOnly = false } = {}) {
   if (mode === 'deny') return { outcome: { outcome: 'cancelled' } };
-  const opt = (params?.options ?? []).find((o) => o.kind === 'allow_once') ?? (params?.options ?? []).find((o) => String(o.kind).startsWith('allow'));
+  const options = Array.isArray(params?.options) ? params.options : [];
+  const opt = options.find((o) => o?.kind === 'allow_once') ?? (onceOnly ? null : options.find((o) => String(o?.kind).startsWith('allow')));
   return opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } };
 }
