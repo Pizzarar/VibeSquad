@@ -47,14 +47,14 @@ test("D-1 uses zoom slots and the existing revision guard, and fits on desktop a
     await page.locator("#station-projects-list").getByRole("button", { name: "VibeSquad", exact: true }).click();
     const track = page.getByRole("complementary", { name: "Promise track" });
     const active = track.getByRole("button", { name: /^Active card/ });
-    await active.click();
+    await track.locator('[data-open] button[aria-label^="Active card"]').waitFor();
     assert.equal(await active.getAttribute("aria-expanded"), "true");
     assert.equal(await track.getByText("reviewer-91").count(), 1);
     assert.equal(await track.getByText("Wave —").count(), 1);
     assert.equal(await track.getByText("Per-agent spend unavailable").count(), 1);
     const bounds = await track.boundingBox();
     assert.equal(bounds.width, 304);
-    assert.ok(bounds.x + bounds.width <= (await page.getByTestId("boring-main").boundingBox()).x);
+    assert.ok(bounds.x + bounds.width <= (await page.locator(".shell-v2-cockpit-center").boundingBox()).x);
     const proposed = track.getByRole("button", { name: /^Proposed card/ });
     await proposed.click();
     assert.equal(await active.getAttribute("aria-expanded"), "false");

@@ -131,7 +131,7 @@ function PlanTab({ entries }: { entries: Entry[] }) {
   );
 }
 
-function FeedTab({ teamId, laneId }: { teamId: string; laneId: string }) {
+export function FeedTab({ teamId, laneId }: { teamId: string; laneId: string }) {
   const [entries, setEntries] = useState<FeedEntry[]>([]);
   const [error, setError] = useState("");
   useEffect(() => {

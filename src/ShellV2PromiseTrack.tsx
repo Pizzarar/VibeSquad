@@ -6,7 +6,7 @@ import { capsText, type ApplyItem } from "./proposalApplyLogic";
 import type { WaitingRow } from "./proposalsWaiting";
 import { cockpitTrack, formatUsd, promiseTrack, type CockpitSlot, type ProposedSlot } from "./shellV2Logic";
 
-function usePendingPromises(projectIds: readonly string[]) {
+export function usePendingPromises(projectIds: readonly string[]) {
   const scope = projectIds.join("|");
   const [result, setResult] = useState({ scope, rows: [] as WaitingRow[], error: false });
   const [tick, setTick] = useState(0);
@@ -92,7 +92,7 @@ function moveSlotFocus(event: KeyboardEvent<HTMLOListElement>) {
   slots[Math.max(0, Math.min(slots.length - 1, next))]?.focus();
 }
 
-function ApprovalDialog({ slot, close, refresh }: { slot: ProposedSlot; close: () => void; refresh: () => void }) {
+export function ApprovalDialog({ slot, close, refresh }: { slot: ProposedSlot; close: () => void; refresh: () => void }) {
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   useEffect(() => { dialog.current?.showModal(); }, []);
@@ -104,10 +104,10 @@ function ApprovalDialog({ slot, close, refresh }: { slot: ProposedSlot; close: (
   </dialog>;
 }
 
-export function ShellV2PromiseTrack({ owner, project, projectIds, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld }: {
+export function ShellV2PromiseTrack({ owner, project, pending, feed, stages, workspace, selected, setSelected, laneLabel, projectLabel, projectHeld }: {
   owner: boolean;
   project: { id: string; name: string } | null;
-  projectIds: readonly string[];
+  pending: ReturnType<typeof usePendingPromises>;
   feed: SchedulerFeed;
   stages: StudioLaneStages | null;
   workspace: boolean;
@@ -117,7 +117,6 @@ export function ShellV2PromiseTrack({ owner, project, projectIds, feed, stages, 
   projectLabel?: (projectId: string) => string;
   projectHeld: boolean;
 }) {
-  const pending = usePendingPromises(owner ? project ? [project.id] : projectIds : []);
   const [proposalKey, setProposalKey] = useState<string | null>(null);
   const [approval, setApproval] = useState<ProposedSlot | null>(null);
   const track = cockpitTrack(owner ? feed.status : null, project?.id ?? null, owner ? pending.rows : []);
@@ -129,10 +128,8 @@ export function ShellV2PromiseTrack({ owner, project, projectIds, feed, stages, 
   const titleId = useId();
   return <aside className="shell-v2-track" data-testid="shell-v2-track" aria-labelledby={titleId}
     data-empty={empty || undefined} data-compact-error={(workspace && loadError && empty) || undefined}>
-    <span className="shell-v2-slot-chrome" data-weird-slot="chrome" aria-hidden="true" />
     <div className="shell-v2-track-heading">
       <h2 id={titleId}>Promise track</h2>
-      <span className="shell-v2-slot-stamp" data-weird-slot="stamp" aria-hidden="true" />
       <span title={track.wave === null ? "Wave number unavailable" : undefined}>{track.wave === null ? "Wave —" : `Wave ${track.wave}`}</span>
     </div>
     {owner && feed.status && !empty && <div className="shell-v2-tiles">

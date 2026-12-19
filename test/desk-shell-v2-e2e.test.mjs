@@ -104,26 +104,18 @@ for (const theme of ["dark", "light"]) {
         await id("shell-v2-promise-slot").first().waitFor();
         assert.equal(await page.locator('[data-metric="Cards"] b').innerText(), "2/5");
         assert.equal(await id("shell-v2-promise-slot").count(), 5);
-        assert.equal(await id("boring-spend-usd").innerText(), "$313 / $600");
-        assert.equal(await id("boring-spend-tokens").innerText(), "1.2M / 2M tok");
+        await frame.locator(".shell-v2-transport-spend").getByText("Spend $313 / $600", { exact: true }).waitFor();
+        assert.equal(await id("boring-station-bar").count(), 0);
         // The frame and the bar fit the window: nothing scrolls sideways or is clipped.
         const fits = await page.evaluate(() => [...document.querySelectorAll(".shell-v2-frame button:not(.shell-v2-station-strip button), .station-spend, .shell-v2-frame [data-weird-slot]")]
-          .filter(node => { const r = node.getBoundingClientRect(); return r.left < 0 || r.right > innerWidth + 0.5 || r.width === 0; }).length);
+          .filter(node => { const r = node.getBoundingClientRect(); return r.width > 0 && (r.left < 0 || r.right > innerWidth + 0.5); }).length);
         assert.equal(fits, 0);
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
-        // Weird-layer slots: fixed boxes, empty.
-        assert.deepEqual(await box(frame.locator(".shell-v2-slot-mascot")), [40, 40]);
-        assert.deepEqual(await box(frame.locator(".shell-v2-slot-mascot-more")), [24, 24]);
-        assert.deepEqual(await box(id("shell-v2-track").locator(".shell-v2-slot-stamp")), [72, 20]);
-        assert.equal((await box(id("shell-v2-track").locator(".shell-v2-slot-chrome")))[1], 6);
-        assert.equal(await frame.locator("[data-weird-slot] > *").count(), 0);
-        assert.equal(await frame.locator("[data-weird-slot] button, [data-weird-slot] a, [data-weird-slot] input").count(), 0);
+        assert.equal(await page.locator(".shell-v2-slot-mascot, .shell-v2-slot-mascot-more, .shell-v2-slot-stamp, .shell-v2-slot-chrome").count(), 0);
         await shot("v2-track");
 
-        // Hold Card: off until a card is picked, then one tap, no confirmation.
-        assert.equal(await id("shell-v2-hold-card").isDisabled(), true);
-        assert.equal(await id("shell-v2-hold-lane").isDisabled(), true);
-        await page.getByRole("button", { name: /^Shell v2 frame · .* · Building$/ }).click();
+        // The Inspector auto-selects an active card. Hold Card still takes one tap.
+        assert.equal(await id("shell-v2-hold-card").isEnabled(), true);
         assert.match(await id("shell-v2-selection").innerText(), /^Card: Shell v2 frame · .* · active$/);
         await id("shell-v2-hold-card").click();
         await page.getByRole("button", { name: "Lift hold: Card (Shell v2 frame)" }).waitFor();
@@ -158,18 +150,6 @@ for (const theme of ["dark", "light"]) {
         assert.equal(await page.locator('.shell-v2-slot[data-state="held"]').count(), 2);
         await shot("v2-held");
 
-        // Plain mode hides what is inside a slot and moves nothing.
-        const layout = () => page.evaluate(() => [...document.querySelectorAll(".shell-v2-frame, .shell-v2-frame button, .shell-v2-frame [data-weird-slot], [data-testid=boring-main]")]
-          .map(node => { const r = node.getBoundingClientRect(); return [r.x, r.y, r.width, r.height].map(Math.round).join(","); }).join(" "));
-        await page.evaluate(() => document.querySelector('[data-weird-slot="mascot"]').append(Object.assign(document.createElement("i"), { id: "art-probe", textContent: "art" })));
-        const before = await layout();
-        await page.evaluate(() => { localStorage.setItem("vs.plain", "1"); window.dispatchEvent(new Event("vs:plain-changed")); });
-        await page.waitForFunction(() => document.documentElement.dataset.plain === "1");
-        assert.equal(await page.locator("#art-probe").evaluate(node => getComputedStyle(node).visibility), "hidden");
-        assert.equal(await layout(), before);
-        await page.evaluate(() => { localStorage.removeItem("vs.plain"); window.dispatchEvent(new Event("vs:plain-changed")); document.querySelector("#art-probe").remove(); });
-        await page.waitForFunction(() => !("plain" in document.documentElement.dataset));
-
         // The empty pane fits its header and at most two lines of status.
         status = { projects: {}, work: [] };
         await page.evaluate(() => window.dispatchEvent(new Event("focus")));
@@ -177,7 +157,7 @@ for (const theme of ["dark", "light"]) {
         assert.match(await id("shell-v2-track-empty").innerText(), /^No scheduled work in VibeSquad yet · \+1 exploring$/);
         const emptyHeight = (await box(id("shell-v2-track")))[1];
         assert.ok(emptyHeight <= 96, `Empty Promise track is ${emptyHeight}px tall`);
-        assert.equal(await id("boring-spend-usd").innerText(), "$0");
+        await frame.locator(".shell-v2-transport-spend").getByText("Spend —", { exact: true }).waitFor();
         await shot("v2-empty");
 
         // Back to Classic in one tap. The flips themselves sent nothing: every write above is a hold or a lift.

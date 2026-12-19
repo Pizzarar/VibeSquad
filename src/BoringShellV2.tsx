@@ -1,16 +1,17 @@
 // Shell v2 frame (PLAN_DESK_SHELL_V2 U3). A frame over the same data and routes as Classic: it renders a
 // header (mascot slot, project, one-tap Hold, Back to Classic) and the Promise track beside the workspace.
 // Flipping it reads and writes one localStorage key.
-import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore, type ReactNode, type Ref } from "react";
 import { ShellV2StationStrip } from "./ShellV2StationStrip";
 import type { StudioLaneStages } from "./laneStage";
-import { ShellV2PromiseTrack } from "./ShellV2PromiseTrack";
+import { ShellV2CockpitGrid } from "./ShellV2CockpitGrid";
+import { ShellV2PromiseTrack, usePendingPromises } from "./ShellV2PromiseTrack";
 import { useShellV2Workspace } from "./shellV2Workspace";
 import { ShellV2TryMonitor } from "./ShellV2TryMonitor";
 import { ShellV2TransportBar } from "./ShellV2TransportBar";
 import { ShellV2Decide } from "./ShellV2DecideSheet";
 import {
-  applyPlain, holdTargets, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
+  applyPlain, cockpitTrack, holdTargets, parseSchedulerStatus, PLAIN_EVENT, readShell, revertConfirmText, revertLabel, revertNote,
   revertProjectToClassic, revertState, SCHEDULER_STATUS_PATH, SHELL_EVENT, writeShell, type HoldRequest, type HoldScope, type HoldTarget, type SchedulerStatus, type SchedulerWork, type ShellMode,
 } from "./shellV2Logic";
 import { applyControllerRevert, refreshTeams, snapshotTeams, TEAMS, useTeams } from "./teams";
@@ -284,7 +285,7 @@ function RevertToClassic({ project }: { project: { id: string; name: string } })
   );
 }
 
-export function BoringShellV2({ project, projectIds, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic }: {
+export function BoringShellV2({ project, projectIds, laneId, laneName, laneLabel, projectLabel, owner, feed, stages, workspace, selected, work, setSelected, onOpenLane, onClassic, cockpit, onCockpit }: {
   project: { id: string; name: string } | null;
   projectIds: readonly string[];
   /** The lane on screen, when it is a real lane (not a Desk slot). */
@@ -301,7 +302,18 @@ export function BoringShellV2({ project, projectIds, laneId, laneName, laneLabel
   setSelected: (id: string | null) => void;
   onOpenLane: (projectId: string, laneId: string) => void;
   onClassic: () => void;
+  onCockpit?: () => void;
+  cockpit?: {
+    mainRef: Ref<HTMLElement>;
+    banners: ReactNode;
+    lanes: readonly { id: string; name: string }[];
+    navigation: ReactNode;
+  };
 }) {
+  const pending = usePendingPromises(owner ? project ? [project.id] : projectIds : []);
+  const proposal = cockpit && project
+    ? cockpitTrack(feed.status, project.id, pending.rows).slots.find(slot => slot.state === "proposed")
+    : undefined;
   const targetsFor = (status: SchedulerStatus | null) => holdTargets(status, {
     projectId: project?.id ?? null, projectName: project?.name, laneId, laneName, workId: work?.workId ?? null,
   });
@@ -309,11 +321,13 @@ export function BoringShellV2({ project, projectIds, laneId, laneName, laneLabel
   const projectHeld = targets.all.held;
   const scope = project?.name ?? "all projects";
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
+  const track = <ShellV2PromiseTrack key={project?.id ?? ""} owner={owner} project={project} pending={pending}
+    feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
+    laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld} />;
+  const right = <ShellV2RightStack key={project?.id} projectId={project?.id ?? null} onOpenLane={onOpenLane} />;
   return (<>
     <section className="shell-v2-frame" data-testid="shell-v2-frame" aria-label="Shell v2">
       <header className="shell-v2-header">
-        <span className="shell-v2-slot-mascot" data-weird-slot="mascot" aria-hidden="true" />
-        <span className="shell-v2-slot-mascot-more" data-weird-slot="mascot" aria-hidden="true" />
         <div className="shell-v2-title">
           <strong data-testid="shell-v2-project" title={scope}>{project?.name ?? "All projects"}</strong>
           <span className="shell-v2-sub" data-testid="shell-v2-selection" title={work ? `${work.nextAction?.trim() || work.workId} · ${work.lane}${project ? "" : ` · ${projectLabel?.(work.project) ?? work.project}`} · ${work.state}` : undefined}>
@@ -321,21 +335,25 @@ export function BoringShellV2({ project, projectIds, laneId, laneName, laneLabel
               : laneName ? `Lane: ${laneName}` : "Shell v2 preview"}
           </span>
         </div>
-        {work && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
+        {work && !cockpit && <button type="button" className="shell-v2-link" data-testid="shell-v2-open-card-lane" onClick={() => open(work.lane, work.project)}>Open lane</button>}
         {owner && <ShellV2Decide />}
         {/* Revert sits before Hold so the Hold group keeps its place next to Back to Classic, and its lift prompt stays clear of the track. */}
         {owner && project && <RevertToClassic key={project.id} project={project} />}
         <ShellV2TransportBar key={`transport:${project?.id ?? ""}`} project={project} status={feed.status} error={feed.error} owner={owner}>
           {owner && <HoldControls targets={targets} resolve={targetsFor} onDone={feed.refresh} />}
         </ShellV2TransportBar>
-        {owner && <ShellV2TryMonitor key={`try-monitor:${project?.id ?? ""}`} projectId={project?.id ?? null} />}
+        {owner && (!cockpit || !workspace) && <ShellV2TryMonitor key={`try-monitor:${project?.id ?? ""}`} projectId={project?.id ?? null} />}
+        {cockpit?.navigation}
+        {onCockpit && <button type="button" onClick={onCockpit}>Back to Cockpit</button>}
         <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>
       </header>
-      <ShellV2StationStrip project={project} owner={owner} />
+      <ShellV2StationStrip project={project} owner={owner} compact={!!cockpit} />
     </section>
-    <ShellV2PromiseTrack key={project?.id ?? ""} owner={owner} project={project} projectIds={projectIds}
-      feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
-      laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld} />
-    <ShellV2RightStack key={project?.id} projectId={project?.id ?? null} onOpenLane={onOpenLane} />
+    {cockpit && project ? <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
+      {cockpit.banners}
+      <ShellV2CockpitGrid key={project.id} projectId={project.id} owner={owner} track={track} right={right}
+        status={feed.status} work={work} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal}
+        onRefresh={() => { pending.refresh(); feed.refresh(); }} />
+    </main> : <>{track}{right}</>}
   </>);
 }
