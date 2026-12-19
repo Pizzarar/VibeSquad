@@ -116,8 +116,11 @@ verdict: ZERO tool definitions sent.
   file's `--version` is read asynchronously (isolated temp HOME, allowlisted env, 4 s hard deadline that SIGKILLs the probe's
   process tree, one probe in flight per file identity) and any other version makes every codex seat unavailable:
   "unavailable: <version> is not the tools-off-probed version (codex-cli 0.177.3); re-probe it (<this file>)".
-  While a cold probe runs the seat list does not wait: the seat reads "unavailable: checking `codex --version`; retry in a few
-  seconds" (a dispatch waits for the bounded probe instead). The verdict is cached 10 min per realpath AND file identity
+  While a cold probe runs, GET /council/seats waits up to 1.5 s (GUEST_SEAT_LIST_WAIT_MS) for it. A seat still unverified
+  after that wait comes back pending: true (reason "unavailable: checking `codex --version`; retry in a few seconds"). That is
+  not a verdict: the launch card, Seat Tray and Council Ask hold the seat and re-fetch with backoff until it resolves. A
+  dispatch waits for the bounded probe instead, inside the run's own deadline (a probe slower than the deadline is a
+  timeout with no spawn). The verdict is cached 10 min per realpath AND file identity
   (dev, inode, size, mtime, ctime); every check re-stats the file, so an in-place upgrade or a symlink retarget invalidates
   the cached verdict immediately and is re-probed before the next run. A dispatch launches that verified realpath (no second
   PATH lookup) after re-checking its identity immediately before the spawn.
