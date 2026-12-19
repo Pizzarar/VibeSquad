@@ -554,11 +554,22 @@ export function toTimeline(events) {
   const entries = [];
   const toolIdx = new Map();
   let turnOwner;
+  const queued = []; // inputs logged behind an open turn ({ seq, who }): they own their turn only when inputs-consumed delivers them
+  const whoOf = (e) => (e.owner === true ? "owner" : e.senderId || e.origin || "owner");
   for (const e of events) {
     // idea-2837: once the owner has spoken in a turn the whole turn is theirs. A later agent relay / steer must not take it over,
     // or the reply to the owner folds into the backstage group. Fail open: only a turn with no owner input stays agent-owned.
-    if (e.type === "input" && turnOwner !== "owner") turnOwner = e.owner === true ? "owner" : e.senderId || e.origin || "owner";
-    const base = { timestamp: iso(e.ts), seqStart: e.seq, seqEnd: e.seq, ...(turnOwner ? { turnOwner } : {}) };
+    // An input tagged ownTurn waits for a turn of its own: it is owned at delivery (inputs-consumed), not at log time.
+    let rowOwner;
+    if (e.type === "input") {
+      if (e.ownTurn === true && turnOwner !== undefined) { queued.push({ seq: e.seq, who: whoOf(e) }); rowOwner = whoOf(e); }
+      else if (turnOwner !== "owner") turnOwner = whoOf(e);
+    } else if (e.type === "inputs-consumed") {
+      const done = queued.filter((q) => !Number.isSafeInteger(e.upTo) || q.seq <= e.upTo);
+      for (const q of done) { queued.splice(queued.indexOf(q), 1); if (turnOwner !== "owner") turnOwner = q.who; }
+    } else if (e.type === "exit" || (e.type === "status" && e.status === "lost")) { turnOwner = undefined; queued.length = 0; } // a runner/process boundary cut the turn
+    const own = rowOwner ?? turnOwner;
+    const base = { timestamp: iso(e.ts), seqStart: e.seq, seqEnd: e.seq, ...(own ? { turnOwner: own } : {}) };
     const last = entries[entries.length - 1];
     switch (e.type) {
       case "input":
@@ -1602,9 +1613,11 @@ export class RunnerBackend {
       // joins across a barrier, so the cut-off head of the window cannot change them.
       const b = entries.findIndex((e) => e.item.type !== "assistant_message" && e.item.type !== "reasoning");
       if (b < 0) continue;
-      // The first input or turn_done establishes ownership for the rest of the window.
-      const boundary = r.events.find((e) => e.type === "input" || e.type === "turn_done");
+      // Only a turn_done resets ownership, so it is the one boundary a window can trust: a first input may be an agent relay inside
+      // an owner turn that began before the window. A queued owner input consumed after it but logged before the window is unknown too.
+      const boundary = r.events.find((e) => e.type === "turn_done");
       if (!boundary) continue;
+      if (r.events.some((e) => e.type === "inputs-consumed" && e.seq > boundary.seq && Number.isSafeInteger(e.upTo) && e.upTo < from)) continue;
       const cand = entries.slice(b).filter((e) => e.seqStart >= boundary.seq && (before == null || e.seqStart < before));
       if (cand.length <= limit) continue; // may still have older rows (hasOlder / startCursor need one more)
       // A tool result whose call sits before the window still counts toward lastSeq.
