@@ -171,7 +171,7 @@ writeFileSync(join(dir, "BoringStationBar.mjs"), `import React from ${JSON.strin
   + transformSync("BoringStationBar.tsx", stationSource, { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/from "react"/, 'from "./react-hooks.mjs"').replace('from "./shellV2Logic"', 'from "./shellV2Logic.mjs"'));
 stub("BoringLeaveSheet.mjs", `export function BoringLeaveSheet() { return null; }`);
-stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export const useShellMode = () => ["classic", () => {}]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`); // Shell v2 (U3): Classic here
+stub("BoringShellV2.mjs", `export function BoringShellV2() { return null; } export const useShellMode = () => [globalThis.__shellMode, mode => { globalThis.__shellMode = mode; }]; export const usePlainAttribute = () => {}; export const useSchedulerStatus = () => ({ status: null, error: false, refresh() {} });`);
 stub("LaneStageBadges.mjs", `export const useLaneStages = () => null;`);
 stub("shellV2Logic.mjs", `export const spendSummary = () => null; export const spendPillText = () => ({ usd: "", tokens: "", label: "" });`);
 stub("ContextChip.mjs", "export function ContextChip() { return null; }");
@@ -233,6 +233,7 @@ const squad = (over = {}) => {
 
 const reset = () => {
   hs.slots = [];
+  globalThis.__shellMode = "classic";
   globalThis.__calls = [];
   globalThis.__agents = new Map();
   globalThis.__rosterLoaded = undefined;
@@ -327,6 +328,28 @@ test("H4 station actions and the three project stations remain available", () =>
   byId(t, "boring-overview-new-lane-btn").props.onClick();
   byId(t, "boring-settings-btn").props.onClick();
   assert.deepEqual(globalThis.__calls.map(c => c[0]), ["onAddBuddy", "onSettings"]);
+});
+
+test("U10: both frames use the station bar without Classic sidebar navigation", () => {
+  reset();
+  const p = props(squad());
+  const checkNavigation = (tree) => {
+    assert.ok(byId(tree, "boring-station-bar"));
+    assert.equal(byId(tree, "boring-sidebar"), null);
+  };
+
+  const classic = render(p);
+  checkNavigation(classic);
+  byId(classic, "boring-shell-v2-btn").props.onClick();
+  const v2 = render(p);
+  checkNavigation(v2);
+  byType(v2, "BoringShellV2").props.onClassic();
+  const restored = render(p);
+  checkNavigation(restored);
+  assert.equal(byType(restored, "BoringShellV2"), null);
+
+  const css = readFileSync(new URL("../src/boring.css", import.meta.url), "utf8");
+  assert.doesNotMatch(css, /\.boring-(?:search-trigger|icon-btn)\b/);
 });
 
 test("B9: Normal has no Switch to Psycho button; Psycho keeps its 1-click Normal mode toolbar button", () => {
