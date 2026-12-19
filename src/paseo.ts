@@ -484,9 +484,9 @@ if (!DEMO && typeof window !== "undefined") {
         ...(up ? { error: undefined } : {}),
       });
       if (up) {
-        invalidateBareNameMisses(); // reconnect: unresolved bare-name lookups may have raced a restart
         void refetchProviderUsage();
         void refreshTeams();
+        invalidateBareNameMisses(); // reconnect: unresolved bare-name lookups may have raced a restart
       }
     },
   );

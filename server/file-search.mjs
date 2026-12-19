@@ -84,8 +84,10 @@ const clip = (text) => {
   const t = text.replace(/\r$/, "");
   return t.length > SEARCH_MAX_LINE ? `${t.slice(0, SEARCH_MAX_LINE)}…` : t;
 };
-// Backslash is a separator only on Windows; on POSIX it is a literal file-name character (rewriting it invents paths).
-const slash = (p) => (process.platform === "win32" ? p.replace(/\\/g, "/") : p).replace(/^\.\//, "");
+// grep/rg output: Windows-origin paths use backslashes, normalise to "/" (platform-independent, as before).
+const slash = (p) => p.replace(/\\/g, "/").replace(/^\.\//, "");
+// File list (git ls-files): backslash is a separator only on Windows; on POSIX it is a literal file-name character (rewriting it invents paths).
+const slashFile = (p) => (process.platform === "win32" ? p.replace(/\\/g, "/") : p).replace(/^\.\//, "");
 
 /** One `git grep -z --column` line: file\0line\0col\0text. */
 export function parseGitGrepLine(line) {
@@ -217,7 +219,7 @@ export function parseLsFiles(out, max = FILES_MAX, accepts = () => true) {
   for (const p of out.split("\0")) {
     if (!p || seen.has(p) || !accepts(p)) continue;
     seen.add(p);
-    files.push(slash(p));
+    files.push(slashFile(p));
     if (files.length >= max) return { files, truncated: true };
   }
   return { files, truncated: false };
@@ -285,7 +287,7 @@ async function readMediaTimes(cwd, files) {
 export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), media = false, includeNoise = false, timestamps = false } = {}) {
   const cwd = realOr(rawCwd);
   const key = media ? `media:${includeNoise}:${timestamps}:${cwd}` : cwd;
-  const accepts = media ? (path) => isMediaPath(path) && (includeNoise || !isMediaNoise(slash(path))) : undefined;
+  const accepts = media ? (path) => isMediaPath(path) && (includeNoise || !isMediaNoise(slashFile(path))) : undefined;
   const hit = fileCache.get(key);
   if (hit && !refresh && now - hit.at < FILES_TTL_MS) return Promise.resolve(hit.value);
   const inflight = fileInflight.get(key);
