@@ -139,3 +139,33 @@ test('JSON export exposes lifecyclePerDay; review prompt carries the table and t
   const bare = buildUsageReviewPrompt({ totals: { turns: 1 } }, { home: h, promptPath: path.join(h, 'missing.md'), warn: () => {} });
   assert.match(bare, /Lifecycle counts missing/); // no table in the payload -> says so instead of inventing one
 });
+
+// ---- usa-132 (idea-2917): only real Squads count; fixture teams and vs-test-tmp refs are excluded
+const fixtureHome = (withRegistry) => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'logs'), { recursive: true });
+  const iso = (ms) => new Date(ms).toISOString();
+  const mk = (n, extra = {}) => Array.from({ length: n }, (_, i) => ({ ts: iso(at(1, i + 1)), agent: `a${i}`, lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['rn-a'], ...extra }));
+  const same = mk(4);
+  fs.mkdirSync(path.join(h, 'teams', 'realteam'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'teams', 't'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'teams', 'zz-walk'), { recursive: true });
+  fs.writeFileSync(path.join(h, 'teams', 'realteam', 'log.jsonl'), same.map(line).join(''));
+  fs.writeFileSync(path.join(h, 'teams', 't', 'log.jsonl'), same.map((e) => ({ ...e, agent: 'f' + e.agent })).map(line).join('')); // identical entries in a test team
+  fs.writeFileSync(path.join(h, 'teams', 'zz-walk', 'log.jsonl'), same.map((e) => ({ ...e, agent: 'z' + e.agent })).map(line).join(''));
+  // a row inside the real team whose refs point into vs-test-tmp
+  fs.appendFileSync(path.join(h, 'teams', 'realteam', 'log.jsonl'), line({ ts: iso(at(1, 9)), agent: 'tmpref', lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['/home/x/.cache/vs-test-tmp/foo/packet.md'] }));
+  fs.writeFileSync(path.join(h, 'logs', 't--l.jsonl'), same.map((e) => ({ ...e, agent: 'm' + e.agent })).map(line).join(''));
+  if (withRegistry) fs.writeFileSync(path.join(h, 'teams.json'), JSON.stringify({ teams: [{ id: 'realteam', lanes: [{ id: 'l' }] }] }));
+  return h;
+};
+for (const withRegistry of [true, false]) {
+  test(`usa-132: fixture teams + vs-test-tmp refs are not counted (registry=${withRegistry})`, () => {
+    const h = fixtureHome(withRegistry);
+    clearUsageCache();
+    const u = getUsage({ home: h, git: () => '', usageReview: { suppressSchedule: true }, now: () => NOW });
+    const total = u.lifecyclePerDay.rows.reduce((n, r) => n + r.leadHandoffs, 0);
+    assert.equal(total, 4); // only realteam's 4; t / zz-walk / t-- mirror and the vs-test-tmp-ref row are excluded
+  });
+}

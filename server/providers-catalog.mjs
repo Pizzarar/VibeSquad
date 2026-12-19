@@ -982,7 +982,7 @@ function logLinesUnsafe(file, maxBytes) {
       let e;
       try { e = JSON.parse(line); } catch { continue; }
       if (!e || typeof e !== "object") continue;
-      c.recs.push({ ts: e.ts, t: tsMs(e.ts), lane: e.lane, type: e.type, text: e.text, team: e.team, squad: e.squad, agent: e.agent, role: e.role, plan: e.plan, pass: e.pass, ...(e.type === "done" && e.verdict && typeof e.verdict === "object" ? { verdict: e.verdict } : {}), ...(e.type === "done" && typeof e.text === "string" && /^(UNVERIFIED \([^)]*\): )?NO-VERDICT:/.test(e.text) && Array.isArray(e.refs) ? { refs: e.refs } : {}) }); // t = tsMs(ts), parsed once; usa-60: the server-attested done.verdict rides along
+      c.recs.push({ ts: e.ts, t: tsMs(e.ts), lane: e.lane, type: e.type, text: e.text, team: e.team, squad: e.squad, agent: e.agent, role: e.role, plan: e.plan, pass: e.pass, ...(e.type === "done" && e.verdict && typeof e.verdict === "object" ? { verdict: e.verdict } : {}), ...(e.type === "done" && typeof e.text === "string" && /^(UNVERIFIED \([^)]*\): )?NO-VERDICT:/.test(e.text) && Array.isArray(e.refs) ? { refs: e.refs } : {}), ...(Array.isArray(e.refs) && e.refs.some((r) => typeof r === "string" && r.includes("vs-test-tmp")) ? { testRef: true } : {}) }); // t = tsMs(ts), parsed once; usa-60: the server-attested done.verdict rides along
     }
     c.offset += lastNl + 1; // a trailing partial line is re-read next time
   }
@@ -2336,15 +2336,35 @@ function readCompactStepEvents(home, { squad, laneTeams } = {}) {
  * usa-131 (idea-2881): per-day lifecycle table over the SAME cached logLines the compaction readers use (no new scan). Records are deduped on
  * agent+ts+type (an entry lands in both logs/*.jsonl and teams/<t>/log.jsonl). sources[m] is false only when no vs log file exists at all.
  */
+/**
+ * usa-132 (idea-2917): only real Squads count toward lifecycle metrics. Test/fixture teams (teams/t, sq, squad, x, zz-*, spill-tests, quickstart ...)
+ * leave rows in ~/.vibesquad/teams/<t>/log.jsonl that inflated handoffs/day ~8x. Real set = team ids in <home>/teams.json; with no registry
+ * in the home, fall back to a fixture-name deny-list. Rows whose refs point into vs-test-tmp are fixture rows whatever the team.
+ */
+const FIXTURE_TEAM_RE = /^(t|sq|squad|x|y|z|test|tmp|spill-tests|quickstart|_unassigned|pinned|plugins|zz-.*|team-zz-.*)$/;
+function readRealTeamIds(dir) {
+  try {
+    const t = JSON.parse(readFileSync(join(dir, "teams.json"), "utf8").replace(/^﻿/, ""));
+    const ids = (t.teams ?? []).map((x) => (x?.id ? String(x.id) : "")).filter(Boolean);
+    return ids.length ? new Set(ids) : null;
+  } catch { return null; }
+}
+const hasTestTmpRef = (e) => e.testRef === true; // set by logLinesUnsafe when any ref contains vs-test-tmp
+
 function readLifecyclePerDay(home, nowMs, { squad, laneTeams } = {}) {
   const dir = home || vibesquadHome();
   if (isForbiddenRealHome(dir)) return buildLifecyclePerDay([], { nowMs, sources: Object.fromEntries(LIFECYCLE_METRICS.map((m) => [m, false])) });
   const files = vsLogFiles(dir);
+  const realTeams = readRealTeamIds(dir);
   const seen = new Set();
   const recs = [];
   for (const file of files) {
+    const fileOwner = basename(dirname(dirname(file))) === "teams" ? basename(dirname(file)) : null; // teams/<t>/log.jsonl
+    if (fileOwner && (realTeams ? !realTeams.has(fileOwner) : FIXTURE_TEAM_RE.test(fileOwner))) continue;
     for (const e of logLines(file)) {
-      if (e.t === null || !lifecycleMetricOf(e)) continue;
+      if (e.t === null || !lifecycleMetricOf(e) || hasTestTmpRef(e)) continue;
+      const rowOwner = logOwner(e, file, laneTeams);
+      if (rowOwner && (realTeams ? !realTeams.has(rowOwner) : FIXTURE_TEAM_RE.test(rowOwner))) continue;
       const own = typeof e.team === "string" && e.team ? e.team : typeof e.squad === "string" && e.squad ? e.squad : null;
       if (squad && (own ?? laneTeams?.get(e.lane)) !== squad) continue;
       const key = `${e.agent ?? ""}\u0000${e.t}\u0000${e.type}`;
