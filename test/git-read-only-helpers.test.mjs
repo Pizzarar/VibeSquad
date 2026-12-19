@@ -13,7 +13,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { applyGitShim, applyReadOnlyGitShim, readOnlyGitShimDir, readOnlyGitWrite } from '../runner/git-guard.mjs';
+import { applyGitShim, applyReadOnlyGitShim, readOnlyGitPlan, readOnlyGitShimDir, readOnlyGitWrite } from '../runner/git-guard.mjs';
 import { reviewToolRefusal } from '../runner/source-guard.mjs';
 
 const ID = { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
@@ -189,9 +189,29 @@ test('1219C-G grok r2: config and exec env injection is refused or neutralized',
   const o = hostileRepo(t);
   const hostile = join(o.home, 'hostile.cfg');
   writeFileSync(hostile, `[core]\n\tfsmonitor = ${o.m.fsmonitor}\n`);
+  // idea-2913: git's env-carried config (Grok's agent shell can hand every command an ambient set) is unset by the plan, so
+  // plain reads run and the injected helper never does.
   for (const extra of [
     { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: o.m.fsmonitor },
-    { GIT_CONFIG_PARAMETERS: `'core.fsmonitor'='${o.m.fsmonitor}'` }, { GIT_CONFIG_GLOBAL: hostile }, { GIT_CONFIG_SYSTEM: hostile },
+    { GIT_CONFIG_COUNT: '2', GIT_CONFIG_KEY_0: 'core.pager', GIT_CONFIG_VALUE_0: o.m.fsmonitor, GIT_CONFIG_KEY_1: 'core.fsmonitor', GIT_CONFIG_VALUE_1: o.m.fsmonitor },
+    { GIT_CONFIG_PARAMETERS: `'core.fsmonitor'='${o.m.fsmonitor}'` },
+    { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'alias.status', GIT_CONFIG_VALUE_0: `!${o.m.fsmonitor}`, GIT_CONFIG_PARAMETERS: `'core.fsmonitor'='${o.m.fsmonitor}'` }]) {
+    for (const args of [['status'], ['log', '-1', '--oneline'], ['diff', 'HEAD~1'], ['show', '--stat']]) {
+      const before = o.hitCount();
+      const r = run(o.wt, args, { ...o.roEnv, ...extra });
+      assert.equal(r.status, 0, `${Object.keys(extra).join(',')} git ${args.join(' ')}: ${r.stderr}`);
+      assert.doesNotMatch(r.stderr, /vs review read-only|vs git-guard/);
+      assert.equal(o.hitCount(), before, `${Object.keys(extra).join(',')} git ${args.join(' ')} ran the injected helper`);
+    }
+    // A write is still refused with the ambient set present.
+    const w = run(o.wt, ['commit', '--allow-empty', '-m', 'x'], { ...o.roEnv, ...extra });
+    assert.equal(w.status, 128, w.stderr);
+    assert.match(w.stderr, /vs review read-only: refused `git commit/);
+  }
+  const plan = readOnlyGitPlan(['status'], { cwd: o.wt, env: { ...o.roEnv, GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_VALUE_0: 'c', GIT_CONFIG_PARAMETERS: 'x' }, configNames: [] }).plan;
+  for (const k of ['GIT_CONFIG_COUNT', 'GIT_CONFIG_KEY_0', 'GIT_CONFIG_VALUE_0', 'GIT_CONFIG_PARAMETERS']) assert.match(plan.split(';')[0], new RegExp(`\\b${k}\\b`), k);
+  // File-based config env and other GIT_* stay refused.
+  for (const extra of [{ GIT_CONFIG_GLOBAL: hostile }, { GIT_CONFIG_SYSTEM: hostile },
     { GIT_CONFIG: hostile }, { GIT_EXEC_PATH: o.home }, { GIT_TRACE: join(o.home, 'trace') }, { GIT_INDEX_FILE: join(o.home, 'ix') },
     { GIT_SOMETHING_NEW: '1' }]) {
     const before = o.hitCount();
