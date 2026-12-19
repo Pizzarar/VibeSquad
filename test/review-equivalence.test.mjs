@@ -120,6 +120,27 @@ test("replay mod-grok-review-row2 (rn-86f0bec596e2 58b79666 -> 9fcf45f3): the Hu
   assert.equal(covers(R, tip, upstream).ok, true);
 });
 
+test("git < 2.40 (no merge-tree --merge-base) reads the clean-upstream-merge path as stale, never as covered", () => {
+  const { R, C, U, cwd } = grokRowShape();
+  const real = (args, dir) => {
+    const r = spawnSync("git", args, { cwd: dir, env: ENV, encoding: "utf8" });
+    if (r.status !== 0) throw new Error(r.stderr);
+    return r.stdout;
+  };
+  // What an older git does with `merge-tree --write-tree --merge-base`: usage error, exit 129.
+  const oldGit = (args, dir) => {
+    if (args[0] === "merge-tree") throw new Error("error: unknown option `merge-base'\nusage: git merge-tree [--write-tree] ...");
+    return real(args, dir);
+  };
+  assert.equal(reviewCoversTip({ reviewed: R, candidate: C, upstream: U, cwd, git: real }).ok, true, "control: the same shape covers on a real git");
+  const res = reviewCoversTip({ reviewed: R, candidate: C, upstream: U, cwd, git: oldGit });
+  assert.equal(res.ok, false);
+  assert.match(res.reason, /does not replay cleanly/);
+  // A pre-2.38 git that silently accepts the args but prints no tree is stale too.
+  const noTree = (args, dir) => (args[0] === "merge-tree" ? "" : real(args, dir));
+  assert.equal(reviewCoversTip({ reviewed: R, candidate: C, upstream: U, cwd, git: noTree }).ok, false);
+});
+
 test("push-guard recorded(tip): a recorded PASS on the reviewed commit passes the merged tip without an override", () => {
   for (const shape of [onechatShape, grokRowShape]) {
     const { cwd, R, C, U } = shape();

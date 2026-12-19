@@ -742,6 +742,60 @@ describe("push-guard: idea-883 verdict gate on real git", () => {
   });
 });
 
+describe("push-guard: idea-2834 a PASS survives a clean catch-up merge through the real hooks", () => {
+  /** A unit commit R with a recorded PASS; upstream then moves (another reviewed unit merges); master is merged into the
+   * unit branch (the catch-up merge C). `extra` adds an unreviewed unit commit after C. Returns { R, C, before }. */
+  function caughtUp(work, branch, { extra = false } = {}) {
+    ok(work, ["checkout", "-q", "-b", branch, "master"]);
+    writeFileSync(join(work, `${branch}.txt`), `${branch}\n`);
+    ok(work, ["add", "."]);
+    ok(work, ["commit", "-q", "-m", `work on ${branch}`]);
+    const R = ok(work, ["rev-parse", "HEAD"]);
+    recordVerdict(`PASS 0/0/1 ${R.slice(0, 10)} reviewer=Review - Gemini: ok`);
+    ok(work, ["checkout", "-q", "master"]);
+    merge(work, `${branch}-up`, `Merge ${branch}-up: upstream moves (@alp idea-1)`);
+    ok(work, ["checkout", "-q", branch]);
+    ok(work, ["merge", "-q", "--no-ff", "-m", `Merge master into ${branch}`, "master"]);
+    if (extra) {
+      writeFileSync(join(work, `${branch}.txt`), `${branch}\nunreviewed\n`);
+      ok(work, ["commit", "-q", "-am", "unreviewed follow-up"]);
+    }
+    const C = ok(work, ["rev-parse", "HEAD"]);
+    ok(work, ["checkout", "-q", "master"]);
+    return { R, C, before: ok(work, ["rev-parse", "HEAD"]) };
+  }
+
+  test("PASS on R, master merged into the unit, --no-ff into master: the merge hook and the push both pass", () => {
+    const { work, origin } = freshRepo();
+    const { C } = caughtUp(work, "unit-cu-ok");
+    const m = run(work, ["merge", "-q", "--no-ff", "-m", "Merge unit-cu-ok: caught up (@alp idea-2834)", "unit-cu-ok"]);
+    assert.equal(m.code, 0, m.err);
+    const tip = ok(work, ["rev-parse", "HEAD"]);
+    assert.equal(ok(work, ["rev-parse", "HEAD^2"]), C);
+    const p = run(work, ["push", "origin", "master"], lane("lane-alpha"));
+    assert.equal(p.code, 0, p.err);
+    assert.equal(remoteTip(origin), tip);
+  });
+
+  test("an unreviewed unit commit after the catch-up merge: merge hook and push both refuse (no recorded verdict)", () => {
+    const { work, origin } = freshRepo();
+    const pushedBefore = remoteTip(origin);
+    const { C, before } = caughtUp(work, "unit-cu-extra", { extra: true });
+    const m = run(work, ["merge", "-q", "--no-ff", "-m", "Merge unit-cu-extra: caught up (@alp idea-2834)", "unit-cu-extra"]);
+    assert.notEqual(m.code, 0);
+    assert.match(m.err, new RegExp(`tip ${C.slice(0, 8)}: no recorded verdict`));
+    assert.equal(ok(work, ["rev-parse", "HEAD"]), before);
+    ok(work, ["merge", "--abort"]);
+    // The same merge made past the hook is still refused at push.
+    ok(work, ["merge", "-q", "--no-ff", "--no-verify", "-m", "Merge unit-cu-extra: caught up (@alp idea-2834)", "unit-cu-extra"]);
+    const p = run(work, ["push", "origin", "master"], lane("lane-alpha"));
+    assert.notEqual(p.code, 0);
+    assert.match(p.err, /vs verdict gate: refusing to push/);
+    assert.match(p.err, /no recorded verdict/);
+    assert.equal(remoteTip(origin), pushedBefore);
+  });
+});
+
 // ---- idea-883 runner-attested fallback: the reviewer's own last message from the on-disk runner store (<home>/runner/agents).
 // Covers a digest `done` written before the server ran the attested-verdict writer (deploy skew) and a re-tasked reviewer's
 // later turn that was never digested. Trust comes from the reviewer's runner record, never from a log entry's text.
