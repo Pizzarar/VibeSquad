@@ -58,8 +58,12 @@ const WRAPPERS = {
   timeout: { short: 'sk', long: ['signal', 'kill-after'], positional: 1 },
   exec: { short: 'a', long: [] },
   nohup: {},
+  // 1219C-G grok r6 L1: `stdbuf -oL chmod 755 <file>` (each of -i/-o/-e takes a buffering mode).
+  stdbuf: { short: 'ioe', long: ['input', 'output', 'error'] },
   // xargs appends stdin words as operands (`echo . | xargs git checkout --`); optional-value flags (-i/-e/-l) only attach.
-  xargs: { short: 'ILnPdEsa', long: ['max-args', 'max-procs', 'delimiter', 'max-chars', 'arg-file', 'process-slot-var'], appends: true },
+  // `optional` = flags whose value only attaches (`-icat`), `replace` = the replace-string flags (-I R, -i[R], --replace[=R]).
+  xargs: { short: 'ILnPdEsa', long: ['max-args', 'max-procs', 'delimiter', 'max-chars', 'arg-file', 'process-slot-var'], appends: true,
+    optional: 'iel', replace: ['-I', '-i', '--replace'] },
   command: {},
   builtin: {},
 };
@@ -611,6 +615,7 @@ const resolveDir = (base, w) => {
 export function unwrapCommand(words, dir, { env, exported = gitEnvOf(env), vars = {}, powershell, onEsac } = {}) {
   let ws = words;
   let appended = false;
+  const replace = []; // xargs replace strings: a command word holding one is computed at run time
   let segDir = dir; // env -C / sudo -D move only the wrapped command
   const segEnv = { ...exported };
   // Strip leading NAME=value prefixes, compound-command keywords and wrappers (with their option values), in any order.
@@ -631,7 +636,8 @@ export function unwrapCommand(words, dir, { env, exported = gitEnvOf(env), vars 
     ws = ws.slice(1);
     if (spec.appends) appended = true;
     const apply = (flag, value) => {
-      if (spec.chdir?.includes(flag)) segDir = resolveDir(segDir, value);
+      if (spec.replace?.includes(flag)) replace.push(value === UNKNOWN || value.dynamic ? '' : value.text);
+      else if (spec.chdir?.includes(flag)) segDir = resolveDir(segDir, value);
       else if (spec.unset?.includes(flag) && value && value !== UNKNOWN) delete segEnv[value.text];
       else if (spec.split?.includes(flag) && value && value !== UNKNOWN) {
         ws = [...tokenize(value.text, { env, vars, powershell }).tokens.filter((t) => t.type === 'word'), ...ws];
@@ -650,6 +656,11 @@ export function unwrapCommand(words, dir, { env, exported = gitEnvOf(env), vars 
       if (a.startsWith('--')) {
         const eq = a.indexOf('=');
         const name = eq < 0 ? a.slice(2) : a.slice(2, eq);
+        // `--replace[=R]` (getopt takes any unambiguous prefix, `--re=R`); bare means `{}`.
+        if (spec.replace && name && 'replace'.startsWith(name)) {
+          apply('--replace', eq < 0 ? { text: '{}' } : { text: a.slice(eq + 1), dynamic: flagWord.dynamic });
+          continue;
+        }
         if (!(spec.long ?? []).includes(name)) continue;
         let value;
         if (eq >= 0) value = { text: a.slice(eq + 1), dynamic: flagWord.dynamic };
@@ -658,6 +669,10 @@ export function unwrapCommand(words, dir, { env, exported = gitEnvOf(env), vars 
         continue;
       }
       for (let j = 1; j < a.length; j++) {
+        if ((spec.optional ?? '').includes(a[j])) { // the rest of the cluster is its value
+          apply(`-${a[j]}`, { text: a.slice(j + 1) || '{}', dynamic: flagWord.dynamic });
+          break;
+        }
         if (!(spec.short ?? '').includes(a[j])) continue;
         const rest = a.slice(j + 1);
         let value;
@@ -669,7 +684,7 @@ export function unwrapCommand(words, dir, { env, exported = gitEnvOf(env), vars 
     }
     ws = ws.slice(spec.positional ?? 0);
   }
-  return { ws, appended, segDir, segEnv };
+  return { ws, appended, replace, segDir, segEnv };
 }
 
 export function shellScript(ws) {

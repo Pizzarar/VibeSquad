@@ -272,9 +272,12 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
       for (const [i, arg] of args.entries()) {
         if (!['-exec', '-execdir', '-ok', '-okdir'].includes(arg)) continue;
         const end = args.findIndex((a, j) => j > i && (a === ';' || a === '+'));
-        const sub = args.slice(i + 1, end < 0 ? undefined : end).map(a => (a.includes('{}') ? DYNAMIC_TARGET : a));
-        const name = path.basename(sub.shift() ?? '').toLowerCase().replace(/\.exe$/, '');
-        if (name === DYNAMIC_TARGET || SHELLS.includes(name) || name === 'eval') return check(cwd, [DYNAMIC_TARGET]);
+        const word = args[i + 1] ?? '';
+        // 1219C-G grok r6 H1: only a read command may run on the matches (a `{}` in the command word is computed too).
+        const refused = wrappedReadRefusal(word, ['{}']);
+        if (refused) return refused;
+        const sub = args.slice(i + 2, end < 0 ? undefined : end).map(a => (a.includes('{}') ? DYNAMIC_TARGET : a));
+        const name = path.basename(word).toLowerCase().replace(/\.exe$/, '');
         const why = sourceArgvRefusal(name, [...sub, DYNAMIC_TARGET], { cwd, env, check });
         if (why) return why;
       }
@@ -297,6 +300,25 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
 }
 
 const SHELLS = ['bash', 'sh', 'zsh', 'dash', 'ksh'];
+
+/**
+ * 1219C-G grok r6 H1 (read-only Review only): xargs and find -exec feed a command operands computed at run time, and
+ * judging each write form under them never converged (sh -c / eval scripts, dd's of=, sort -o, find -delete). So the
+ * wrapped command must be on this read allowlist: no write, output-file or exec option in any of them. git is judged by
+ * the read-only git path (readOnlyGitWrite here, the generated shim at run time). '' = bare xargs (runs echo).
+ * `parallel` is not unwrapped (a documented residual, docs/lanes/model-agnostic-ops/SPEC.md).
+ */
+export const WRAPPED_READ_COMMANDS = Object.freeze(['', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'ls', 'stat', 'diff', 'cmp',
+  'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'basename', 'dirname', 'realpath', 'readlink', 'echo', 'true', 'false', 'git']);
+
+// The refusal for a command xargs or find -exec would run, or null when it is a read. A path must be a system bin dir
+// (a same-named script elsewhere could do anything), and a word holding a replace string is computed at run time.
+function wrappedReadRefusal(word, replace = []) {
+  const name = path.basename(word).toLowerCase().replace(/\.exe$/, '');
+  const ok = WRAPPED_READ_COMMANDS.includes(name) && !replace.some(r => !r || word.includes(r))
+    && (!word.includes('/') || /^\/(?:usr\/(?:local\/)?)?bin\/[^/]+$/.test(word));
+  return ok ? null : `vs review read-only: xargs and find -exec may only run read commands (${WRAPPED_READ_COMMANDS.filter(Boolean).join(', ')}); refused \`${word.slice(0, 40)}\`. Run it on literal paths instead.`;
+}
 
 /** Stand-in for a shell word computed at run time, for policies that set `check.dynamic` (no NUL: physical() resolves it). */
 export const DYNAMIC_TARGET = '<vs-dynamic-word>';
@@ -331,7 +353,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       continue;
     }
     if (token.op === '(') subshells.push(cwd);
-    const { ws, appended, segDir, segEnv } = unwrapCommand(words, cwd, { env, powershell });
+    const { ws, appended, replace, segDir, segEnv } = unwrapCommand(words, cwd, { env, powershell });
     const at = typeof segDir === 'string' ? segDir : cwd;
     // A policy with `dynamic` (reviewToolRefusal) sees a word computed at run time (`"$(command -v git)"`, `"$shim"`) as
     // DYNAMIC_TARGET, so it can refuse a write it cannot judge. git argv keeps its text (readOnlyGitWrite judges git).
@@ -345,6 +367,10 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
     if (check.dynamic && (ws[0]?.dynamic || (cmd === 'eval' && args.includes(DYNAMIC_TARGET))
       || (SHELLS.includes(cmd) && shellScript(ws)?.dynamic))) {
       return 'vs review read-only: refused a command whose name or script is computed at run time ($(...), `...`, an unset $var). Spell the command out.';
+    }
+    if (check.dynamic && appended) {
+      const why = wrappedReadRefusal(ws[0]?.text ?? '', replace);
+      if (why) return why;
     }
     if (['cd', 'pushd', 'set-location', 'chdir'].includes(cmd)) {
       if (cmd === 'pushd') stack.push(cwd);
@@ -374,8 +400,8 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       const why = check === checkSource ? gitRefusal(args, at, gitEnv) : sourceArgvRefusal(cmd, args, { cwd: at, env: gitEnv, check });
       if (why) return why;
     } else {
-      // 1219C-G grok r5 H2: xargs appends stdin words (`echo <shim> | xargs rm -f`). A read-only Review judges them as a
-      // computed operand (refused for a write command); other policies judge the literal operands only, as before.
+      // 1219C-G grok r5 H2: xargs appends stdin words (`echo <shim> | xargs rm -f`). A read-only Review runs only the read
+      // allowlist under xargs (above); other policies judge the literal operands only, as before.
       const argv = check.dynamic && appended ? [...args, DYNAMIC_TARGET] : args;
       const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, argv, { cwd: at, env, check });
       if (why) return why;

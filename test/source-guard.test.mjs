@@ -252,13 +252,15 @@ test('1219C-G grok r5 L1: Implement and Lead keep chmod/ln/link and computed or 
     for (const command of ['chmod +x src/a.sh', 'chmod -R u+w src', 'ln src/a src/b', 'ln -sf ../a src/c', 'link src/a src/d', 'cp -l src/a src/e',
       // The r5 forms a read-only Review refuses stay allowed for literal targets in the worker's own tree.
       '$(echo chmod) +x src/a.sh', 'echo src/a | xargs rm -f', 'echo src/a | xargs chmod +x', 'find src -name "*.sh" -exec chmod +x {} \\;',
-      'find src -name "*.tmp" -delete', 'eval "$(echo chmod) +x src/a.sh"']) {
+      'find src -name "*.tmp" -delete', 'eval "$(echo chmod) +x src/a.sh"',
+      // r6: the read allowlist for xargs / find -exec and the stdbuf unwrap are Review-only too.
+      'echo src/a.sh | xargs -I{} sh -c "chmod +x {}"', 'echo of=src/a | xargs dd', 'find src -exec my-tool {} +', 'stdbuf -oL chmod +x src/a.sh']) {
       assert.equal(implement(command, cwd), null, `implement ${cwd}: ${command}`);
       assert.equal(lead(command, cwd), null, `lead ${cwd}: ${command}`);
     }
   }
   // The Lead's R17 guard still refuses the literal forms in the main checkout.
-  for (const command of ['chmod +x src/a.sh', 'ln src/a src/b', 'link src/a src/d']) assert.match(lead(command, main) ?? '', /R17/, command);
+  for (const command of ['chmod +x src/a.sh', 'ln src/a src/b', 'link src/a src/d', 'stdbuf -oL chmod +x src/a.sh']) assert.match(lead(command, main) ?? '', /R17/, command);
 });
 
 for (const name of ['write_file', 'edit_file']) test('H1 agy ' + name, () => {

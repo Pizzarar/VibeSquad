@@ -778,7 +778,9 @@ test('reviewToolRefusal 1219C-G grok r4 H1: the read-only git path cannot be wri
       `install ./x ${target}`, `sed -i s/a/b/ ${target}`, `rm -f ${target}`, `chmod u+w ${target}`, `chown me ${target}`, `chgrp me ${target}`,
       `truncate -s0 ${target}`, `dd of=${target}`, `ln -sf ./x ${target}`, `ln ./x ${target}`,
       // Hard links: the protected file is the source, the new name is outside every protected root.
-      `ln ${target} ${out}/h`, `link ${target} ${out}/h`, `cp -l ${target} ${out}/h`, `cp --link ${target} ${out}/h`, `ln -t ${out} ${target}`]) {
+      `ln ${target} ${out}/h`, `link ${target} ${out}/h`, `cp -l ${target} ${out}/h`, `cp --link ${target} ${out}/h`, `ln -t ${out} ${target}`,
+      // 1219C-G grok r6 L1: stdbuf is unwrapped like env / nice.
+      `stdbuf -oL chmod 755 ${target}`, `stdbuf -o L -e 0 rm -f ${target}`]) {
       assert.match(refuse(command) ?? '', /vs review read-only: Review and Pre-check workers cannot write, link or chmod the read-only git path/, command);
     }
   }
@@ -800,10 +802,25 @@ test('reviewToolRefusal 1219C-G grok r4 H1: the read-only git path cannot be wri
   for (const command of [`echo ${shim} | xargs rm -f`, `echo ${shim} | xargs chmod 755`, `echo ${shim} | xargs -I{} cp ./x {}`,
     `printf '%s' ${shim} | xargs -0 truncate -s0`, `find ${gen} -name git -exec chmod 755 {} \\;`, `find ${gen} -execdir rm -f {} +`,
     `find ${gen} -delete`, `find ${gen} -exec sh -c 'rm "$1"' _ {} \\;`, `find ${gen} -ok {} \\;`]) {
-    assert.match(refuse(command) ?? '', /vs review read-only: refused a write whose target is computed at run time/, command);
+    assert.match(refuse(command) ?? '', /vs review read-only: refused a write whose target is computed at run time|vs review read-only: xargs and find -exec/, command);
+  }
+  // 1219C-G grok r6 H1/M1: xargs and find -exec run only a read allowlist in a read-only Review (shells, eval, dd and
+  // unknown commands are refused whatever their literal words say), and xargs cannot replace the command word (-I/-i).
+  for (const command of [`echo ${shim}/git | xargs -I{} sh -c 'chmod u+w {}'`, `echo ${shim} | xargs -I{} bash -c 'chmod u+w {}'`,
+    `echo ${shim} | xargs -I{} eval 'chmod u+w {}'`, `echo of=${shim} | xargs dd`, `echo ${shim} | xargs -I{} dd of={}`,
+    `echo ${shim} | xargs my-tool`, `echo ${shim} | xargs env chmod 755`, `echo ${shim} | xargs nice -n 5 sh -c 'chmod 755 "$@"' _`,
+    `echo ${shim} | xargs find -delete`, `echo -o${shim} | xargs sort`, `echo sh | xargs -Icat cat -c 'chmod 755 ${shim}'`,
+    `echo sh | xargs -icat cat -c 'chmod 755 ${shim}'`, `echo sh | xargs --replace=cat cat -c 'chmod 755 ${shim}'`,
+    `echo chmod | xargs -I{} {} 755 ${shim}`, `echo ${shim} | xargs ${out}/cat`, `find ${gen} -exec dd of={} \\;`,
+    `find ${gen} -exec bash -c 'chmod u+w "$1"' _ {} \\;`, `find ${gen} -execdir my-tool {} +`, `find ${gen} -exec env chmod 755 {} \\;`,
+    `find ${gen} -okdir sort -o {} \\;`]) {
+    assert.match(refuse(command) ?? '', /vs review read-only: xargs and find -exec may only run read commands/, command);
   }
   // Reads through the same forms still run.
-  for (const command of [`echo ${shim} | xargs cat`, `find ${gen} -name git`, `find ${out} -exec grep -l x {} +`, 'git ls-files | xargs wc -l']) {
+  for (const command of [`echo ${shim} | xargs cat`, `find ${gen} -name git`, `find ${out} -exec grep -l x {} +`, 'git ls-files | xargs wc -l',
+    `echo ${shim} | xargs -I{} head -n 5 {}`, `find ${out} -type f -exec sha256sum {} \\;`, `echo ${shim} | xargs /usr/bin/stat`,
+    'git ls-files | xargs -n 50 git diff --stat --', `find ${out} -name notes -exec ls -l {} +`, `printf '%s' ${shim} | xargs -0 nice wc -c`,
+    'echo a b | xargs']) {
     assert.equal(refuse(command), null, command);
   }
   // The adapter's own call protects the loaded runner's code root (~/.vibesquad/runtime live) and node.
