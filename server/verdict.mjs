@@ -410,7 +410,8 @@ export function isReviewerAgent(agent) {
   return NON_IMPLEMENTER_REVIEW_PROFILE_RE.test(title) || REVIEWER_TITLE_RE.test(title);
 }
 
-const LEAD_WORD_RE = /^\s*(PASS|FAIL)\b\s*:?\s*/;
+// idea-2856: the digest's lead word may sit in markdown (`**PASS.**`, `` `FAIL`: ``) and end in `.` / `!` / `:`.
+const LEAD_WORD_RE = /^\s*[*_`]*(PASS|FAIL)\b[*_`]*\s*[:.!]?[*_`]*\s*/;
 
 /**
  * The team-log text for a digest's `done` entry, with the verdict taken from the worker's own message in code:

@@ -1102,13 +1102,32 @@ export interface InlineDigestWorker {
 
 const INLINE_STILL_RUNNING_RE = /^(?:still\s+)?(?:running|working|in\s+progress|thinking|queued|waiting|checking|investigating|reading|building|testing|exploring|looking)\b/i;
 const INLINE_PURE_HEADING_RE = /^(?:#{1,6}(?:\s+.*)?|[-=*_]{3,})$/;
-const INLINE_LEADING_VERDICT_RE = /^\s*(PASS|FAIL|NO-VERDICT)(?:\s*[:—\-]\s*|\s+|$)/;
+// idea-2856: `PASS.` / `PASS!` lead too (trailing punctuation), not only `PASS:` / `PASS —`.
+const INLINE_LEADING_VERDICT_RE = /^\s*(PASS|FAIL|NO-VERDICT)(?:\s*[:.!—\-]\s*|\s+|$)/;
+/** idea-2856: a leading verdict word wrapped in markdown emphasis or code (`**PASS.**`, `__PASS__:`, `*PASS*.`, `` `FAIL` ``,
+ * `**PASS: x**`). Groups: opening marker, word, marker after the word, marker after the punctuation. */
+const INLINE_MD_LEAD_RE = /^\s*([*_`]+)\s*(PASS|FAIL|NO-VERDICT)(?![A-Za-z0-9-])\s*([*_`]*)\s*[.:!—\-]?\s*([*_`]*)\s*/;
 const INLINE_EXPLICIT_FAIL_LINE_RE = /^\s*FAIL\s*[:—\-]\s+/;
 const INLINE_EXPLICIT_PASS_LINE_RE = /^\s*PASS\s*[:—\-]\s+/;
 const INLINE_STARTS_FAIL_OR_BLOCKED_RE = /^[*_\s]*(?:FAIL(?:ED|URE)?|BLOCKED)\b/i;
 const INLINE_COUNT_BEFORE_FAIL_RE = /(?<![\w.-])[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/gi;
 const INLINE_FIXED_PREFIX_RE = /\b(?:fixed|resolved|repaired)\s+(?:the\s+)?$/i;
 const INLINE_FAIL_BEFORE_COUNT_RE = /\b(?:fail(?:ed|ing|ures?)?)\s*:?\s*[1-9]\d*(?![\w.-])/i;
+
+/**
+ * idea-2856: the verdict word of a line that leads with it inside markdown, and the line's plain `WORD: rest` form, or null.
+ * A writer's `**PASS.**` is its self-reported PASS: a display label on its done line, never a reviewer verdict (the gate reads
+ * only a reviewer's typed `PASS|FAIL H/M/L <tip>` line, evaluateVerdictGate).
+ */
+function markdownVerdictLead(line: string): { word: string; plain: string } | null {
+  const m = INLINE_MD_LEAD_RE.exec(line);
+  if (!m) return null;
+  const [head, open, word, afterWord, afterPunct] = m;
+  let rest = line.slice(head.length).trimEnd();
+  // `**PASS: x**`: the opening marker closes at the end of the line.
+  if (!afterWord && !afterPunct && rest.endsWith(open) && !rest.slice(0, -open.length).includes(open)) rest = rest.slice(0, -open.length).trimEnd();
+  return { word, plain: rest ? `${word}: ${rest}` : word };
+}
 
 function capDigestLine(s: string, max = INLINE_DIGEST_MAX): string {
   const clean = s.replace(/\s+/g, " ").trim();
@@ -1205,19 +1224,23 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null): str
 
   if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(first) && bodyLines.length === 1) return null;
 
-  const explicitFailLine = bodyLines.find((l) => INLINE_EXPLICIT_FAIL_LINE_RE.test(l));
-  if (explicitFailLine) return capDigestLine(explicitFailLine);
+  // idea-2856: a verdict word inside markdown (`**PASS.**`, `` `FAIL` ``) is that word, never prose for the count heuristic
+  // below (which labelled a writer's "**PASS.** M1 fixed" over "2 failing before" as "FAIL: **PASS.** ...").
+  const mdLeads = bodyLines.map(markdownVerdictLead);
+  // A FAIL line keeps its raw text under a FAIL label (failureDigestLabel); a PASS / NO-VERDICT line shows its plain form.
+  const failIdx = bodyLines.findIndex((l, i) => INLINE_EXPLICIT_FAIL_LINE_RE.test(l) || mdLeads[i]?.word === "FAIL");
+  if (failIdx >= 0) return capDigestLine(failureDigestLabel(bodyLines[failIdx]));
   // Resolve the whole set of verdict lines before falling back to test output.
   // A report may include "fail 2" from the run before the fix (idea-2812).
   const startsFail = INLINE_STARTS_FAIL_OR_BLOCKED_RE.test(first);
-  const leadingVerdict = INLINE_LEADING_VERDICT_RE.exec(first)?.[1];
+  const leadingVerdict = INLINE_LEADING_VERDICT_RE.exec(first)?.[1] ?? mdLeads[0]?.word;
   if (!startsFail && leadingVerdict !== "NO-VERDICT" && VERDICT_LINE_RE.test(raw)) {
     return capDigestLine(extractVerdictLine(raw) ?? `NO-VERDICT: ${first}`);
   }
-  if (leadingVerdict) return capDigestLine(first);
+  if (leadingVerdict) return capDigestLine(mdLeads[0]?.plain ?? first);
   if (!startsFail) {
-    const explicitPassLine = bodyLines.find((l) => INLINE_EXPLICIT_PASS_LINE_RE.test(l));
-    if (explicitPassLine) return capDigestLine(explicitPassLine);
+    const passIdx = bodyLines.findIndex((l, i) => INLINE_EXPLICIT_PASS_LINE_RE.test(l) || mdLeads[i]?.word === "PASS");
+    if (passIdx >= 0) return capDigestLine(mdLeads[passIdx]?.plain ?? bodyLines[passIdx]);
   }
 
   const explicitFail = startsFail || hasExplicitFailureCount(raw);
