@@ -26,6 +26,7 @@ import { writeFileAtomic } from "./brief-write.mjs";
 import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
 import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, localRouteOf } from "./provider-registry.mjs";
 import { runGuestAcp } from "./guest-acp.mjs";
+import { liveQuotaUsage } from "./limits-read.mjs";
 import { isModelHardDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
 
 export const MAX_PACKET_CHARS = 16_000; // ~4k tokens
@@ -66,12 +67,14 @@ export function guestSeats(capOpts = {}) {
       const seat = { provider, model: row.id, family: row.family, label: row.label || row.id, available: false };
       const route = guestEntry(seat, opts);
       const tools = getAllowedGuestTools(route, row.id);
+      // An acp seat reads live quota (the Review row / failover source) unless the caller injects readings.
+      const acp = route.oneShotGuest?.kind === "acp";
       seat.toolsAllowed = tools ?? [];
       seat.pricing = priceFor(row.id);
       seat.priceKind = seat.pricing ? (seat.pricing.input || seat.pricing.output ? "priced" : "free") : "unknown";
       if (isModelHardDisabled(provider, row.id, opts)) seat.reason = "disabled";
       // The owner's pick is explicit, so an unread grok-sub usage meter does not block; a cap, a disable or a known-full pool does.
-      else if (isProviderOverQuota(spawnFamily(provider, row.id), opts.usageProviders ?? [], undefined, route.oneShotGuest?.kind === "acp" ? { ...opts, explicitPick: true } : opts).overQuota) seat.reason = "capped";
+      else if (isProviderOverQuota(spawnFamily(provider, row.id), opts.usageProviders ?? (acp ? liveQuotaUsage({ home: opts.baseHome }) : []), undefined, acp ? { ...opts, explicitPick: true } : opts).overQuota) seat.reason = "capped";
       else if (tools === null) {
         seat.reason = route.oneShotGuestReason ?? NO_TOOLS_REASON;
       } else seat.available = true;
@@ -362,7 +365,7 @@ async function runGuestHttp(entry, model, { prompt, fetchImpl, signal, onDispatc
  * Success returns raw text and its parserKind for parseGuestOutput. */
 export async function runGuestSeat(guest, { prompt, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, capOpts, baseHome, teamId, laneId } = {}) {
   const started = Date.now();
-  const seat = findSeat(guest, capOpts);
+  const seat = findSeat(guest, baseHome && !capOpts?.baseHome ? { ...capOpts, baseHome } : capOpts);
   if (!seat?.available) return { ok: false, dispatched: false, error: seat?.reason ?? "unknown guest seat", ms: 0 };
   prompt = String(prompt ?? "");
   const refusal = guestPromptRefusal(seat, prompt, capOpts);
@@ -376,15 +379,16 @@ export async function runGuestSeat(guest, { prompt, spawnImpl, fetchImpl, timeou
   try {
     stop.throwIfAborted();
     const pool = budgetPool(seat.provider, seat.model);
+    const kind = entry.oneShotGuest.kind;
     await checkPoolBudget(pool, home(baseHome), seat.model);
     stop.throwIfAborted();
     // Persist before dispatch even for direct callers. A timeout, crash or
     // failed terminal write must leave an unknown charge in the usage fold.
-    if (pool) meter = startGuestMeter({ teamId, laneId, seat, baseHome });
-    const kind = entry.oneShotGuest.kind;
+    // Usage recording is separate from dollar-budget enforcement: an acp (sub pool) run is always metered, with no dollar charge.
+    if (pool || kind === "acp") meter = startGuestMeter({ teamId, laneId, seat, baseHome });
     const run = kind === "acp" ? runGuestAcp : kind === "cli" ? runGuestCli : runGuestHttp;
     const text = await run(entry, seat.model, { prompt, spawnImpl, fetchImpl, signal: stop, onDispatch,
-      ...(kind === "acp" && { log: (ev, data) => console.warn("[vibesquad] guest acp", seat.model, ev, JSON.stringify(data)) }) });
+      ...(kind === "acp" && { maxRawBytes: MAX_RAW_OUTPUT_BYTES, log: (ev, data) => console.warn("[vibesquad] guest acp", seat.model, ev, JSON.stringify(data)) }) });
     stop.throwIfAborted();
     const parserKind = entry.oneShotGuest.parserKind;
     if (meter) {

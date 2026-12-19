@@ -8,12 +8,37 @@
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { killTree, spawnNoShell } from "../runner/spawn.mjs";
-import { lineReader } from "../runner/adapters/lines.mjs";
+import { killPidTree, killTree, spawnNoShell } from "../runner/spawn.mjs";
 import { grokBuildModelId } from "./provider-registry.mjs";
 import { underTestRunner } from "./test-guard.mjs";
 
 const REQUEST_TIMEOUT_MS = 60_000;
+const MODE_CONFIRM_MS = 1000;
+const CLOSE_WAIT_MS = 5000;
+export const GUEST_ACP_MAX_RAW_BYTES = 16 * 1024 * 1024;
+
+// Kill the whole process tree (even after the leader exited: descendants outlive it in its group) and wait for it to close.
+async function reapChild(child) {
+  if (!child) return;
+  if (child.pid) killPidTree(child.pid); else killTree(child);
+  if (child.exitCode !== null && child.exitCode !== undefined || child.signalCode) return;
+  await new Promise((resolve) => {
+    const timer = setTimeout(resolve, CLOSE_WAIT_MS);
+    timer.unref?.();
+    child.once("close", () => { clearTimeout(timer); resolve(); });
+    child.once("exit", () => { clearTimeout(timer); resolve(); });
+  });
+}
+
+async function removeRoot(root, log) {
+  for (let attempt = 0; attempt < 4; attempt++) {
+    try { rmSync(root, { recursive: true, force: true }); return; }
+    catch (e) {
+      if (attempt === 3) { try { log("cleanup-failed", { dir: root, error: String(e?.message ?? e).slice(0, 200) }); } catch { /* logging only */ } return; }
+      await new Promise((r) => setTimeout(r, 100 * (attempt + 1)));
+    }
+  }
+}
 
 // Only what the CLI needs to find its own login. Provider keys never pass (the seat uses the plan login).
 function acpGuestEnv(extra = {}) {
@@ -25,7 +50,7 @@ function acpGuestEnv(extra = {}) {
 }
 
 /** spec = registry oneShotGuest ({ kind: "acp", cli, args, mode }); log(event, data) records every denied request / tool call. */
-export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onDispatch, log = () => {}, env, tmpRoot } = {}) {
+export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onDispatch, log = () => {}, env, tmpRoot, maxRawBytes = GUEST_ACP_MAX_RAW_BYTES } = {}) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   const spec = entry.oneShotGuest;
   const modelId = grokBuildModelId(model);
@@ -42,7 +67,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
     if (child.pid) onDispatch?.();
     else child.once("spawn", () => onDispatch?.());
     return await new Promise((resolve, reject) => {
-      let nextId = 1, text = "", stderrTail = "", done = false;
+      let nextId = 1, text = "", stderrTail = "", done = false, reportedMode, wakeMode;
       const pending = new Map();
       const fail = (e) => { if (!done) { done = true; reject(e); } };
       abort = () => { fail(signal.reason ?? new Error("aborted")); killTree(child); };
@@ -55,7 +80,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
         pending.set(id, { res: (v) => { clearTimeout(timer); res(v); }, rej: (e) => { clearTimeout(timer); rej(e); } });
         write({ id, method, params });
       });
-      lineReader(child.stdout, (line) => {
+      const onLine = (line) => {
         let m; try { m = JSON.parse(line); } catch { return; }
         if (m.method && m.id !== undefined) {
           // Agent -> client request: nothing is granted. Every permission is cancelled, every other method unsupported.
@@ -68,11 +93,26 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
           }
         } else if (m.method === "session/update") {
           const u = m.params?.update;
-          if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") text += u.content.text ?? "";
+          if (u?.sessionUpdate === "current_mode_update") { reportedMode = u.currentModeId; wakeMode?.(); }
+          else if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") text += u.content.text ?? "";
           else if (u?.sessionUpdate === "tool_call") log("tool-call", { id: String(u.toolCallId ?? ""), tool: typeof u.title === "string" ? u.title.slice(0, 200) : null, kind: u.kind ?? null });
         } else if (m.id !== undefined && pending.has(m.id)) {
           const p = pending.get(m.id); pending.delete(m.id);
           if (m.error) p.rej(new Error(String(m.error.message ?? "ACP error"))); else p.res(m.result ?? {});
+        }
+      };
+      // Bounded line reader: the byte limit is checked before a chunk is buffered or parsed.
+      let rawBytes = 0, buf = "";
+      child.stdout.setEncoding?.("utf8");
+      child.stdout.on("data", (chunk) => {
+        if (done) return;
+        rawBytes += Buffer.byteLength(chunk);
+        if (rawBytes > maxRawBytes) { buf = ""; fail(new Error(`guest output exceeded ${maxRawBytes} bytes`)); killTree(child); return; }
+        buf += chunk;
+        let i;
+        while ((i = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, i).replace(/\r$/, ""); buf = buf.slice(i + 1);
+          if (line) onLine(line);
         }
       });
       child.stderr?.on("data", (d) => { stderrTail = (stderrTail + d).slice(-2000); });
@@ -90,7 +130,19 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
         if (!sessionId) throw new Error("ACP session/new returned no sessionId");
         const mode = spec.mode ?? "ask";
         if (!(s.modes?.availableModes ?? []).some((x) => x.id === mode)) throw new Error(`guest ACP does not offer mode ${mode}`);
-        await request("session/set_mode", { sessionId, modeId: mode });
+        // Positive confirmation only (runner/adapters/acp.mjs readOnlyWorker): the reply or a current_mode_update must name `mode`.
+        if ((reportedMode ?? s.modes?.currentModeId) !== mode) {
+          reportedMode = undefined;
+          const state = await request("session/set_mode", { sessionId, modeId: mode });
+          let current = state?.modes?.currentModeId ?? state?.currentModeId;
+          if (!current && !reportedMode) {
+            await new Promise((resolve) => { const t = setTimeout(resolve, MODE_CONFIRM_MS); t.unref?.(); wakeMode = () => { clearTimeout(t); resolve(); }; });
+            wakeMode = undefined;
+          }
+          if (done) return;
+          current = reportedMode ?? current;
+          if (current !== mode || (state?.sessionId != null && state.sessionId !== sessionId)) throw new Error(`guest ACP did not confirm mode ${mode}`);
+        }
         if (s.models?.currentModelId !== modelId) {
           if (!(s.models?.availableModels ?? []).some((x) => x.modelId === modelId)) throw new Error(`guest ACP model ${modelId} unavailable`);
           await request("session/set_model", { sessionId, modelId });
@@ -101,12 +153,9 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
         if (!done) { done = true; resolve(text); }
       })().catch(fail);
     });
-  } catch (e) {
-    if (child && !signal?.aborted && child.exitCode === null) killTree(child);
-    throw e;
   } finally {
     if (abort) signal?.removeEventListener("abort", abort);
-    if (child && child.exitCode === null) killTree(child);
-    try { rmSync(root, { recursive: true, force: true, maxRetries: 3 }); } catch { /* best effort; the dir is empty scratch */ }
+    await reapChild(child);
+    await removeRoot(root, log);
   }
 }

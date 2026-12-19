@@ -1,5 +1,6 @@
-// Fake `grok agent stdio` for test/guest-acp.test.mjs. FAKE_MODE: ok | perm | hang. FAKE_OUT: file the agent writes its facts to.
+// Fake `grok agent stdio` for test/guest-acp.test.mjs. FAKE_MODE: ok | perm | hang | nomode | wrongmode | json | big | tree | treeexit. FAKE_OUT: file the agent writes its facts to.
 import { appendFileSync } from "node:fs";
+import { spawn } from "node:child_process";
 import readline from "node:readline";
 const mode = process.env.FAKE_MODE || "ok";
 const out = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...o }) + "\n");
@@ -11,9 +12,27 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   else if (m.method === "session/new") {
     note({ cwd: process.cwd(), paramsCwd: m.params.cwd, mcpServers: m.params.mcpServers });
     out({ id: m.id, result: { sessionId, modes: { availableModes: [{ id: "default" }, { id: "ask" }] }, models: { currentModelId: "grok-4.7", availableModels: [{ modelId: "grok-4.7" }] } } });
-  } else if (m.method === "session/set_mode") { note({ mode: m.params.modeId }); out({ id: m.id, result: {} }); }
+  } else if (m.method === "session/set_mode") {
+    note({ mode: m.params.modeId });
+    if (mode === "wrongmode") out({ id: m.id, result: { modes: { currentModeId: "default" } } });
+    else if (mode === "nomode") out({ id: m.id, result: {} });
+    else { out({ id: m.id, result: {} }); out({ method: "session/update", params: { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: m.params.modeId } } }); }
+  }
   else if (m.method === "session/prompt") {
     promptId = m.id;
+    note({ prompted: true });
+    if (mode === "tree" || mode === "treeexit") {
+      const d = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
+      note({ descendant: d.pid });
+      if (mode === "treeexit") { setTimeout(() => process.exit(1), 100); }
+      continue;
+    }
+    if (mode === "big") { out({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "x".repeat(Number(process.env.FAKE_BIG || 4096)) } } } }); continue; }
+    if (mode === "json") {
+      out({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: '{"result":"x"}' } } } });
+      out({ id: promptId, result: { stopReason: "end_turn" } });
+      continue;
+    }
     if (mode === "hang") { note({ hung: process.pid }); continue; }
     if (mode === "perm") {
       out({ method: "session/update", params: { sessionId, update: { sessionUpdate: "tool_call", toolCallId: "t1", title: "write /etc/x", kind: "edit" } } });

@@ -97,3 +97,88 @@ test("unavailable seat never spawns", async () => {
   const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: () => { spawned = true; }, capOpts: { ...base, cappedProviders: ["grok-sub"] } });
   assert.equal(r.ok, false); assert.equal(r.dispatched, false); assert.equal(spawned, false);
 });
+
+// ---- review rn-b4e788efaf1c fixes (M1-M5 + plain parser) ----
+const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
+const waitDead = async (pid) => { for (let i = 0; i < 60 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50)); return !alive(pid); };
+
+test("M1: an unconfirmed or wrong mode refuses the run; no prompt is sent", async () => {
+  for (const mode of ["nomode", "wrongmode"]) {
+    const out = path.join(work, `m1-${mode}.jsonl`);
+    const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn(mode, out), capOpts: base, timeoutMs: 8000 });
+    assert.equal(r.ok, false, mode);
+    assert.match(r.error, /did not confirm mode ask/, mode);
+    assert.equal(facts(out).some((f) => f.prompted), false, `${mode}: prompt must not be sent`);
+  }
+});
+
+test("M5: an oversized raw stream is refused before buffering and kills the guest", async () => {
+  const out = path.join(work, "big.jsonl");
+  const spawned = [];
+  const { runGuestAcp } = await import("../server/guest-acp.mjs");
+  await assert.rejects(runGuestAcp(PROVIDERS.grok, "grok-sub/grok-4.7", {
+    prompt: "hi", maxRawBytes: 2048, signal: AbortSignal.timeout(8000),
+    spawnImpl: (file, args, opts) => fakeSpawn("big", out, spawned)(file, args, { ...opts, env: { ...opts.env, FAKE_BIG: "100000" } }),
+  }), /exceeded 2048 bytes/);
+  const child = spawned[0];
+  await new Promise((res) => (child.exitCode !== null || child.signalCode ? res() : child.once("exit", res)));
+});
+
+test("parser: plain JSON answers are not rewritten (explicit plain-text parser kind)", async () => {
+  const out = path.join(work, "json.jsonl");
+  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("json", out), capOpts: base, timeoutMs: 5000 });
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.parserKind, "plain-text");
+  assert.equal(council.parseGuestOutput(r.text, r.parserKind).text, '{"result":"x"}');
+});
+
+test("M4: timeout kills the whole tree and the dir is removed only after it closes", async () => {
+  const out = path.join(work, "tree.jsonl");
+  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("tree", out), capOpts: base, timeoutMs: 1500 });
+  assert.equal(r.timedOut, true);
+  const f = facts(out);
+  const pid = f.find((x) => x.descendant).descendant;
+  assert.equal(await waitDead(pid), true, "descendant killed");
+  assert.equal(existsSync(f.find((x) => x.paramsCwd).paramsCwd), false);
+});
+
+test("M4: a CLI error exit still kills descendants and removes the dir", async () => {
+  const out = path.join(work, "treeexit.jsonl");
+  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("treeexit", out), capOpts: base, timeoutMs: 8000 });
+  assert.equal(r.ok, false);
+  const f = facts(out);
+  assert.equal(await waitDead(f.find((x) => x.descendant).descendant), true, "descendant killed after leader exit");
+  assert.equal(existsSync(f.find((x) => x.paramsCwd).paramsCwd), false);
+});
+
+test("M2: on-disk 100% usage makes the seat unavailable, listing and dispatch", async () => {
+  const home = mkdtempSync(path.join(work, "home-"));
+  const { LimitStore, GrokUsageStateStore, GROK_USAGE_STATE_FILE } = await import("../runner/limits.mjs");
+  const dir = path.join(home, "runner");
+  const at = Date.now();
+  const w = { window: "weekly", usedPct: 100, resetsAt: new Date(at + 86400000).toISOString() };
+  new LimitStore(path.join(dir, "limits.jsonl")).record({ provider: "grok-sub", ...w, source: "provider" }, at);
+  new GrokUsageStateStore(path.join(dir, GROK_USAGE_STATE_FILE)).record({ status: "ok", checkedAt: new Date(at).toISOString(), ...w });
+  const cap = { ...base, baseHome: home };
+  assert.equal(council.findSeat(SEAT, cap).available, false);
+  let spawned = false;
+  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: () => { spawned = true; }, capOpts: base, baseHome: home });
+  assert.equal(r.ok, false); assert.equal(r.dispatched, false); assert.equal(spawned, false);
+});
+
+test("M3: an acp run always writes a usage meter; an interrupted run leaves meter_interrupted", async () => {
+  const fs = await import("node:fs");
+  const home = mkdtempSync(path.join(work, "meter-"));
+  const ok = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("ok", path.join(work, "m3a.jsonl")), capOpts: base, baseHome: home, timeoutMs: 5000 });
+  assert.equal(ok.usageRecorded, true);
+  const dir = path.join(home, "runner", "agents-archive");
+  const evs = (f) => fs.readFileSync(path.join(dir, f), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  let files = fs.readdirSync(dir);
+  assert.equal(files.length, 1);
+  assert.ok(evs(files[0]).some((e) => e.type === "meter_start") && evs(files[0]).some((e) => e.type === "turn_done" && e.costUsd === undefined));
+  const hang = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("hang", path.join(work, "m3b.jsonl")), capOpts: base, baseHome: home, timeoutMs: 500 });
+  assert.equal(hang.ok, false);
+  files = fs.readdirSync(dir);
+  assert.equal(files.length, 2);
+  assert.ok(files.some((f) => evs(f).some((e) => e.type === "meter_interrupted")));
+});

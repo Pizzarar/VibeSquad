@@ -171,7 +171,7 @@ export function getAllowedGuestTools(entry, model) {
 export const GUEST_EFFORT = "high";
 
 export const GUEST_PARSERS = Object.freeze({
-  result: "claude-json", events: "codex-jsonl", chat: "ollama-chat", stream: "agy-stream-json",
+  result: "claude-json", events: "codex-jsonl", chat: "ollama-chat", stream: "agy-stream-json", plain: "plain-text",
 });
 
 /**
@@ -737,7 +737,7 @@ const providerEntries = {
       probedAt: "2026-12-18T04:03:47.910Z", toolsAllowed: ["read_file"], transcriptRef: "docs/lanes/model-agnostic-ops/GROK_GUEST_PROBE_1218.md",
       summary: "ask mode + every permission cancelled; read scope unconfined, write/shell model restraint only; owner-accepted 12-18",
     },
-    oneShotGuest: { kind: "acp", cli: "grok", args: ["agent", "stdio"], mode: "ask", models: [GROK_SUB_PREFIX + "grok-4.7"] },
+    oneShotGuest: { kind: "acp", cli: "grok", args: ["agent", "stdio"], mode: "ask", parserKind: GUEST_PARSERS.plain, models: [GROK_SUB_PREFIX + "grok-4.7"] },
     models: [
       grokSubRow("grok-4.7", "active", {
         privacyDecision: "Owner, Dec 18, 2026, 4:05 PM ET (idea-2815, via Hub34). Approved automatic Grok Build Review with unverified privacy and no ZDR guarantee.",
