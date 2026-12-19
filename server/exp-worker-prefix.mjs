@@ -28,6 +28,7 @@ export function decideWorkerPrefix(mode, unit, agents) {
   if ((!isArm(mode) && mode !== "alternate") || !unit) return "";
   for (const agent of agents) {
     const labels = agent.labels ?? {};
+    if (labels[WORKER_PREFIX_TRIAL_LABEL] !== undefined) continue; // owner trial units never influence the formal cohort
     if (labels[WORKER_PREFIX_UNIT_LABEL] === unit && isArm(labels[WORKER_PREFIX_LABEL])) {
       return labels[WORKER_PREFIX_LABEL];
     }
@@ -49,6 +50,10 @@ export function coreWorkerRules(layer) {
 // mechanical-stakes Implement workers only; everything else keeps the full prompt.
 // Owner command (owner shell only, refused from any agent shell and by the server for non-owner callers):
 //   vs worker-prefix-trial on|off|status
+// Switching OFF affects NEW spawns only: the trial is decided for fresh spawns (prompt not yet composed by the hook).
+// A carried / re-entered / retried request is hands-off for the trial path (no relabel, restore or re-stamp), and a unit
+// already started in trial keeps its core prompt and sticky trial labels for its lifetime (until respawn). Trial-labelled
+// requests and roster records are ignored by formal assignment, so a trial unit never enters the formal cohort.
 // State lives in <VIBESQUAD_HOME>/worker-prefix-trial.json, written only by the owner-checked runner route.
 export const WORKER_PREFIX_TRIAL_LABEL = "vs.worker_prefix_trial";
 export const WORKER_PREFIX_TRIAL_UNIT_LABEL = "vs.worker_prefix_trial_unit";
