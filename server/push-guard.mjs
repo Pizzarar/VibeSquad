@@ -28,6 +28,7 @@ import fs from "node:fs";
 import os from "node:os";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
+import { checkPushedSyntax, checkStagedSyntax, failClosed, formatSyntaxRefusal } from "./syntax-guard.mjs";
 import { entryVerdict, evaluateMergeVerdicts, formatVerdictOverrides, formatVerdictRefusal, isUnitMergeSubject, latestRecordedVerdict, newestVerdict, reviewTurnText, runnerRecordVerdict } from "./verdict.mjs";
 
 export const GUARDED_REFS = Object.freeze(["refs/heads/master", "refs/heads/main"]);
@@ -511,9 +512,9 @@ export async function checkPush({ updates, remote = SHARED_REMOTE, url = "", cwd
   let squads = null; // idea-883: this repo's Squads, resolved once on the first unit merge
   for (const u of guarded) {
     const branch = u.remoteRef.replace("refs/heads/", "");
-    let listed;
+    let listed, base;
     try {
-      const base = pushBase({ remoteSha: u.remoteSha, remote, shared, branch, cwd, git });
+      base = pushBase({ remoteSha: u.remoteSha, remote, shared, branch, cwd, git });
       listed = listPushMerges({ localSha: u.localSha, exclude: base.exclude, cwd, git });
     } catch (err) {
       message += `vs push-guard: cannot read ${remote} ${u.remoteRef}..${u.localSha.slice(0, 8)} (${String(err?.message ?? err).split("\n")[0]}). Run \`git fetch ${remote}\`, read \`git log ${SHARED_REMOTE}/${branch}..HEAD\`, then push again.\n`;
@@ -529,11 +530,14 @@ export async function checkPush({ updates, remote = SHARED_REMOTE, url = "", cwd
       ? await recordedVerdicts({ tips: unit.map((m) => m.tip), home: verdictHome({ home, env }), squads, resolve: resolveInRepo({ cwd, git }), tipTime: commitTimeInRepo({ cwd, git }), env })
       : () => null;
     const verdict = evaluateMergeVerdicts({ merges: unit, recorded, overrides: verdictOverrides({ env, cwd, git }) });
-    results.push({ ref: u.remoteRef, result, direct: listed.direct, verdict });
+    // idea-2854: every changed .mjs/.js/.cjs in the pushed commit must pass `node --check` (server/syntax-guard.mjs).
+    const syntax = await failClosed(() => checkPushedSyntax({ localSha: u.localSha, exclude: base.exclude, cwd, git }), "syntax gate");
+    results.push({ ref: u.remoteRef, result, direct: listed.direct, verdict, syntax });
     message += formatRefusal(result, { ref: u.remoteRef });
     message += formatVerdictRefusal(verdict, { action: "push", squads: squads ?? [] });
+    message += formatSyntaxRefusal(syntax, { action: "push", ref: u.remoteRef });
   }
-  const ok = results.every((r) => r.result?.ok && (r.verdict?.ok ?? true));
+  const ok = results.every((r) => r.result?.ok && (r.verdict?.ok ?? true) && (r.syntax?.ok ?? true));
   return { ok, message, results, squads: squads ?? [] };
 }
 
@@ -656,6 +660,19 @@ export async function checkMergeCommit({ cwd = process.cwd(), env = process.env,
   return { ok: verdict.ok, message: formatVerdictRefusal(verdict, { action: "merge", squads }), verdict, squads };
 }
 
+/** idea-2854: a merge into master/main (pre-merge-commit; pre-commit while MERGE_HEAD exists) whose staged JS fails `node --check`. */
+export async function checkMergeSyntax({ cwd = process.cwd(), git = defaultGit } = {}) {
+  let ref = "";
+  try {
+    ref = git(["symbolic-ref", "-q", "HEAD"], cwd).trim();
+  } catch {
+    return { ok: true, message: "" }; // detached HEAD: not a shared-branch merge
+  }
+  if (!GUARDED_REFS.includes(ref)) return { ok: true, message: "" };
+  const syntax = await failClosed(() => checkStagedSyntax({ branch: ref.slice("refs/heads/".length), remote: SHARED_REMOTE, cwd, git }), "syntax gate");
+  return { ok: syntax.ok, message: formatSyntaxRefusal(syntax, { action: "merge into", ref }), syntax };
+}
+
 /** `vs push-guard check`: what the hook would decide for pushing HEAD to <remote>/<branch> now. */
 export async function checkHead({ remote = SHARED_REMOTE, branch = "master", cwd = process.cwd(), env = process.env, git = defaultGit, registry, home } = {}) {
   const localSha = git(["rev-parse", "HEAD"], cwd).trim();
@@ -744,8 +761,9 @@ export async function main(argv = process.argv.slice(2)) {
   }
   if (mode === "pre-merge-commit") {
     const res = await checkMergeCommit();
-    if (!res.ok) {
-      process.stderr.write(res.message);
+    const syntax = await checkMergeSyntax();
+    if (!res.ok || !syntax.ok) {
+      process.stderr.write(res.message + syntax.message);
       return 1;
     }
     if (res.verdict?.overridden?.length) {
