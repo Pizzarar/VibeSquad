@@ -1078,5 +1078,34 @@ test("G1: writer block is in every Implement body verbatim; security line only i
   for (const n of ["Review - Sonnet", "Review - Gemini"]) {
     assert.ok(byName(n).includes(SECURITY_REVIEW_LINE), n);
     assert.ok(!byName(n).includes(WRITER_BLOCK), n);
+
+// idea-2834 (1219A-C3): lows-only is a PASS, and an install carrying the older hand-worded verdict line upgrades to it.
+test("Review notes state that lows-only is PASS and keep the H/M/L verdict line", () => {
+  for (const name of ["Review - Sonnet", "Review - Gemini"]) {
+    const note = PACK.find((p) => p.name === name).notes;
+    assert.match(note, /PASS when you have no critical or high findings/, name);
+    assert.match(note, /FAIL only for any critical or high finding, or a medium you judge must block/, name);
+    assert.match(note, /Never FAIL for lows only/, name);
+    assert.match(note, /`PASS\|FAIL H\/M\/L <tip>`/, name);
+  }
+  assert.match(VERDICT_LINE_NOTE, /PASS 0\/0\/2/);
+});
+
+test("a stored Review note with the older hand-worded verdict line upgrades to the lows-only note on load", () => {
+  const env = makeTempEnv();
+  try {
+    const OLD = readFileSync(resolve(import.meta.dirname, "fixtures", "stale-review-sonnet-note-handworded.txt"), "utf8");
+    assert.match(OLD, /end with exactly one line `PASS\|FAIL H\/M\/L <sha>`/);
+    assert.equal(isKnownDefaultNote(OLD), true);
+    const sonnet = PACK.find((p) => p.name === "Review - Sonnet");
+    mkdirSync(join(env.dir, ".vibesquad"), { recursive: true });
+    writeFileSync(env.profilesPath, JSON.stringify({ version: 1, profiles: [{ ...sonnet, notes: OLD }] }), "utf8");
+    const res = loadProfilesDirect(env.profilesPath, { paseoProfiles: [], autoSeed: false });
+    const got = res.profiles.find((p) => p.name === "Review - Sonnet").notes;
+    assert.equal(got, sonnet.notes);
+    assert.match(got, /Never FAIL for lows only/);
+    assert.match(JSON.parse(readFileSync(env.profilesPath, "utf8")).profiles.find((p) => p.name === "Review - Sonnet").notes, /Never FAIL for lows only/);
+  } finally {
+    env.cleanup();
   }
 });
