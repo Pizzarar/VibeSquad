@@ -178,6 +178,12 @@ export function getAllowedGuestTools(entry, model) {
   return [...(entry.oneShotToolsOff.toolsAllowed ?? [])];
 }
 
+/** Fail closed: taskkill /T cannot find descendants once the grok guest leader exited, so teardown is unprovable on win32. Platform is injected, never read from a mutated global. */
+export function guestPlatformBlocked(entry, platform = process.platform) {
+  const spec = entry?.oneShotGuest;
+  return spec?.kind === "acp" && spec.cli === "grok" && platform === "win32";
+}
+
 /** Reasoning effort pinned on Conference/council guest seats (idea-2751). */
 export const GUEST_EFFORT = "high";
 

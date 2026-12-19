@@ -24,7 +24,7 @@ import { updateJsonFile } from "./file-lock.mjs";
 import { effectiveAgentRole, findTeamInRegistry, isHubLane, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity } from "./identity.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
-import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, localRouteOf } from "./provider-registry.mjs";
+import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, guestPlatformBlocked, localRouteOf } from "./provider-registry.mjs";
 import { runGuestAcp } from "./guest-acp.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { isModelHardDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
@@ -87,7 +87,7 @@ export function guestSeats(capOpts = {}) {
       // The owner's pick is explicit, so an unread grok-sub usage meter does not block; a cap, a disable or a known-full pool does.
       else if (seatCapped(spawnFamily(provider, row.id), acp, opts)) seat.reason = "capped";
       // Fail closed: taskkill /T cannot find descendants once the guest leader exited (exit 128), so the throwaway-cwd teardown is unprovable on win32.
-      else if (acp && route.oneShotGuest?.cli === "grok" && (opts.platform ?? process.platform) === "win32") seat.reason = GROK_WIN32_REASON;
+      else if (guestPlatformBlocked(route, opts.platform ?? process.platform)) seat.reason = GROK_WIN32_REASON;
       else if (tools === null) {
         seat.reason = route.oneShotGuestReason ?? NO_TOOLS_REASON;
       } else seat.available = true;

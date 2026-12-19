@@ -21,7 +21,7 @@ const { PROVIDERS, getAllowedGuestTools } = await import("../server/provider-reg
 
 const FAKE = fileURLToPath(new URL("./fixtures/fake-acp-guest.mjs", import.meta.url));
 const SEAT = { provider: "grok", model: "grok-sub/grok-4.7" };
-const base = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true };
+const base = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true, platform: "linux" };
 const work = mkdtempSync(path.join(os.tmpdir(), "vs-guest-acp-test-"));
 test.after(() => rmSync(work, { recursive: true, force: true }));
 
@@ -407,7 +407,17 @@ test("win32: the grok guest seat is unavailable (fail closed, platform injected,
   assert.equal(win.reason, council.GROK_WIN32_REASON);
   assert.match(win.reason, /POSIX-only/);
   assert.equal(find({ ...base, platform: "linux" }).available, true);
-  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: () => { throw new Error("must not spawn"); }, capOpts: { ...base, platform: "win32" }, timeoutMs: 3000 });
+  let spawns = 0;
+  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: () => { spawns++; throw new Error("must not spawn"); }, capOpts: { ...base, platform: "win32" }, timeoutMs: 3000 });
   assert.equal(r.ok, false);
   assert.equal(r.dispatched, false);
+  assert.equal(spawns, 0, "no spawn attempt on win32");
+});
+
+test("win32: the provider view's guestCapable follows the same platform rule", async () => {
+  const { providerModesView } = await import("../server/profiles.mjs");
+  const settings = { modes: {}, modelModes: {} };
+  const flat = (v) => v.providers.flatMap((p) => p.models).find((m) => m.id === SEAT.model);
+  assert.equal(flat(providerModesView(settings, { platform: "linux" })).guestCapable, true);
+  assert.equal(flat(providerModesView(settings, { platform: "win32" })).guestCapable, false);
 });
