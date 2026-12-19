@@ -21,12 +21,12 @@ export const sanitizeBucket = (v) => (RIFF_BUCKETS.includes(v) ? v : undefined);
 export const sanitizeBuildId = (v) => (typeof v === "string" && BUILD_ID.test(v.trim()) ? v.trim() : undefined);
 
 /** versionId -> { commit, branch } from the playable-versions store (the U1 lookup's data), or null. */
-export async function versionCommit(home, project, versionId) {
-  if (!PROJECT_SLUG.test(project ?? "") || !VERSION_ID.test(versionId ?? "")) return null;
+export async function versionCommit(home, project, versionId, { anyStatus = false } = {}) {
+  if (typeof project !== "string" || typeof versionId !== "string" || !PROJECT_SLUG.test(project) || !VERSION_ID.test(versionId)) return null;
   try {
     const data = JSON.parse(await readFile(join(home, "playable-versions", project, "versions.json"), "utf8"));
     const v = Array.isArray(data?.versions) ? data.versions.find((x) => x?.versionId === versionId) : null;
-    return v && v.status === "ready" && typeof v.commit === "string" && SHA.test(v.commit) ? { commit: v.commit, branch: typeof v.branch === "string" ? v.branch : null } : null;
+    return v && (anyStatus || v.status === "ready") && typeof v.commit === "string" && SHA.test(v.commit) ? { commit: v.commit, branch: typeof v.branch === "string" ? v.branch : null } : null;
   } catch {
     return null;
   }
@@ -39,7 +39,7 @@ export function buildHitMeta({ reportId, tel, screenshotRef = null }) {
   const meta = { origin: "tester-report" };
   const put = (k, v) => { if (v !== undefined) meta[k] = v; };
   put("reportId", s(reportId, 64));
-  put("versionId", VERSION_ID.test(tel.versionId ?? "") ? tel.versionId : undefined);
+  put("versionId", typeof tel.versionId === "string" && VERSION_ID.test(tel.versionId) ? tel.versionId : undefined);
   put("scene", s(tel.scene, 300));
   if (Array.isArray(tel.recentActions) && tel.recentActions.length) {
     meta.recentActions = tel.recentActions.slice(-10).map((a) => `${String(a.action).slice(0, 64)}@${a.t}`);
@@ -59,11 +59,11 @@ export function buildHitMeta({ reportId, tel, screenshotRef = null }) {
  */
 export async function fileRiffHit({ home, project, text, tel, card, shot, submittedVersionId = null }) {
   try {
-    const found = tel.versionId ? await versionCommit(home, project, tel.versionId) : null;
-    const hasHash = SHA.test(tel.buildHash ?? "");
+    const found = typeof tel.versionId === "string" ? await versionCommit(home, project, tel.versionId) : null;
+    const hasHash = typeof tel.buildHash === "string" && SHA.test(tel.buildHash);
     const agree = (c) => c.toLowerCase().startsWith(tel.buildHash.toLowerCase()) || tel.buildHash.toLowerCase().startsWith(c.toLowerCase());
     // A submitted version (even one the resolver dropped for disagreeing) whose commit conflicts with buildHash suppresses the hit.
-    const submitted = submittedVersionId && submittedVersionId !== tel.versionId ? await versionCommit(home, project, submittedVersionId) : null;
+    const submitted = typeof submittedVersionId === "string" && submittedVersionId !== tel.versionId ? await versionCommit(home, project, submittedVersionId, { anyStatus: true }) : null;
     if (submitted && hasHash && !agree(submitted.commit)) return { skipped: "sha-mismatch" };
     // A submitted version whose commit disagrees with the report's buildHash would attribute the hit to another build.
     if (found && hasHash && !agree(found.commit)) return { skipped: "sha-mismatch" };

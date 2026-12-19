@@ -127,6 +127,23 @@ describe("R1: review fixes", () => {
     assert.equal(await riff.versionCommit(HOME, "efi", "pv_notready1"), null);
   });
 
+  test("fix2 M1: a pruned submitted version's commit conflicting with buildHash suppresses the hit", async () => {
+    calls.length = 0; spy();
+    writeFileSync(join(HOME, "playable-versions", "efi", "versions.json"), JSON.stringify({ schemaVersion: 1, versions: [
+      { versionId: VID, status: "ready", commit: "abc1234def5678", branch: "feat/riff", createdAt: "2026-12-19T00:00:00Z" },
+      { versionId: "pv_pruned001", status: "pruned", commit: "abc1234def5678", branch: "x", createdAt: "2026-12-19T01:00:00Z" }] }));
+    const r = await report({ versionId: "pv_pruned001", buildHash: "0123456789", scene: "s" });
+    assert.equal(r.status, 200, r.body); assert.equal(calls.length, 0);
+  });
+
+  test("fix2 L1: non-string versionId/buildHash never throws; fallback hash still hits", async () => {
+    calls.length = 0; spy();
+    const r = await report({ versionId: { toString: null }, buildHash: "0123456789", scene: "s" });
+    assert.equal(r.status, 200, r.body); assert.equal(calls.length, 1);
+    assert.equal(calls[0].sha, "0123456789");
+    assert.equal(await riff.versionCommit(HOME, "efi", { toString: null }), null);
+  });
+
   test("M3: encounterId is an identifier or dropped", () => {
     const m = (encounterId) => riff.buildHitMeta({ reportId: "c1", tel: { scene: "s", encounterId } }).bookmark;
     assert.deepEqual(m("door-1_a"), { scene: "s", encounterId: "door-1_a" });
