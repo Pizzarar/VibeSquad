@@ -223,3 +223,27 @@ test('usa-132 r4: vs-test-tmp excluded only as a whole path segment', () => {
     mk('doc', 'docs/PLAN_vs-test-tmp-migration.md') + mk('fx', '/home/x/.cache/vs-test-tmp/x') + mk('win', 'C:\\u\\vs-test-tmp\\x'));
   assert.equal(sumHandoffs(h), 1); // only the doc-name ref survives
 });
+
+test('usa-132 r5: mirror file owner is the filename, not the row team stamp (fixture t: pooled=0, site=0)', () => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'teams', 't'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'logs'), { recursive: true });
+  const row = line({ ts: new Date(at(1, 1)).toISOString(), agent: 'same', lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['rn-a'], team: 'site' });
+  fs.writeFileSync(path.join(h, 'teams', 't', 'log.jsonl'), row);
+  fs.writeFileSync(path.join(h, 'logs', 't--l.jsonl'), row);
+  assert.equal(sumHandoffs(h), 0);
+  assert.equal(sumHandoffs(h, { squad: 'site' }), 0);
+  assert.equal(sumHandoffs(h, { squad: 't' }), 0);
+});
+
+test('usa-132 r5: site handoff stamped t in a site mirror counts only under site when t is registered', () => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'logs'), { recursive: true });
+  fs.writeFileSync(path.join(h, 'teams.json'), JSON.stringify({ teams: [{ id: 't' }, { id: 'site' }] }));
+  fs.writeFileSync(path.join(h, 'logs', 'site--l.jsonl'), line({ ts: new Date(at(1, 1)).toISOString(), agent: 's1', lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['rn-a'], team: 't' }));
+  assert.equal(sumHandoffs(h), 1);
+  assert.equal(sumHandoffs(h, { squad: 'site' }), 1);
+  assert.equal(sumHandoffs(h, { squad: 't' }), 0);
+});

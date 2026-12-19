@@ -2344,6 +2344,17 @@ function readCompactStepEvents(home, { squad, laneTeams } = {}) {
 const FIXTURE_TEAM_RE = /^(t|sq|squad|x|y|z|test|tmp|spill-tests|quickstart|_unassigned|zz-.*|team-zz-.*)$/;
 const hasTestTmpRef = (e) => e.testRef === true; // set by logLinesUnsafe when any ref contains vs-test-tmp
 
+/** logs/<team>--<lane>.jsonl mirror: owner is the filename prefix (never the row's team stamp). Peel the row's lane off the end, else the last `--`. null = no owner in the name. */
+function mirrorFileOwner(e, file) {
+  if (basename(dirname(file)) !== "logs") return null;
+  const base = basename(file);
+  if (!base.endsWith(".jsonl")) return null;
+  const stem = base.slice(0, -".jsonl".length);
+  if (typeof e.lane === "string" && e.lane && stem.endsWith(`--${e.lane}`) && stem.length > e.lane.length + 2) return stem.slice(0, -(e.lane.length + 2));
+  const i = stem.lastIndexOf("--");
+  return i > 0 ? stem.slice(0, i) : null;
+}
+
 function readLifecyclePerDay(home, nowMs, { squad, laneTeams } = {}) {
   const dir = home || vibesquadHome();
   if (isForbiddenRealHome(dir)) return buildLifecyclePerDay([], { nowMs, sources: Object.fromEntries(LIFECYCLE_METRICS.map((m) => [m, false])) });
@@ -2357,7 +2368,7 @@ function readLifecyclePerDay(home, nowMs, { squad, laneTeams } = {}) {
     if (isFixtureOwner(fileOwner)) continue;
     for (const e of logLines(file)) {
       if (e.t === null || !lifecycleMetricOf(e) || hasTestTmpRef(e)) continue;
-      const owner = fileOwner ?? logOwner(e, file, laneTeams); // ONE owner: team logs = directory, mirrors = logOwner; used for exclusion AND squad scoping
+      const owner = fileOwner ?? mirrorFileOwner(e, file) ?? logOwner(e, file, laneTeams); // ONE owner: team logs = directory, mirrors = filename prefix first, stamp only when the name has none; used for exclusion AND squad scoping
       if (isFixtureOwner(owner)) continue;
       if (squad && owner !== squad) continue;
       const key = `${e.agent ?? ""}\u0000${e.t}\u0000${e.type}`;
