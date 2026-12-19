@@ -811,6 +811,8 @@ test("rn-8226a3cc77fe: git has no global flags and a few read-only subcommands; 
     "git cat-file --filters HEAD:a",
     "git log --output=x",
     "git log --outp=x",
+    "git log -p --textc", // idea-2897 L1: abbreviations of the shared list
+    "git cat-file --filt HEAD:a",
     "git branch new",
     "git branch -D x",
     "git branch -- x",
@@ -833,6 +835,8 @@ test("rn-8226a3cc77fe: git has no global flags and a few read-only subcommands; 
     "git status --short",
     "git log --oneline -5 -- --output=x", // after `--`: a pathspec
     "git diff --no-ext-diff --no-textconv --stat HEAD~1",
+    "git diff --text HEAD~1", // exact --text (-a), not an abbreviation of --textconv
+    "git rev-list --filter=blob:none HEAD", // exact --filter, not --filters
     "git show HEAD:a.ts",
     "git branch",
     "git branch -a --contains abc",

@@ -461,7 +461,14 @@ test('readOnlyGitWrite is a fail-closed allowlist: writes, fetch and plumbing re
     ['log', '--output=x'], ['diff', '--output', 'x'], ['grep', '-O', 'x'], ['grep', '--open-files-in-pager=vi', 'x'],
     ['-c', 'core.pager=touch x', 'log'], ['-c', 'diff.external=sh', 'diff'], ['-c', 'core.fsmonitor=x', 'status'],
     ['-c', 'alias.st=status', 'st'], ['--config-env=core.pager=X', 'log'], ['--exec-path=/x', 'status'],
-    ['some-external-tool'], ['lfs', 'push']]) {
+    ['some-external-tool'], ['lfs', 'push'],
+    // idea-2897 L1: helper-running options on allowlisted reads, `=value` forms and abbreviations git expands.
+    ['diff', '--ext-diff'], ['diff', '--ext'], ['diff', '--ext-diff=1', 'HEAD'], ['log', '-p', '--ext-diff'],
+    ['show', '--textconv', 'HEAD:a'], ['show', '--textc', 'HEAD:a'], ['log', '-p', '--textconv=1'],
+    ['cat-file', '--filters', 'HEAD:a'], ['cat-file', '--filt', 'HEAD:a'], ['cat-file', '--filters=1', 'HEAD:a'],
+    ['grep', '--textconv', 'x'], ['blame', '--textconv', 'f'], ['diff-tree', '-p', '--ext-diff', 'HEAD'],
+    ['range-diff', '--ext-diff', 'a...b'], ['log', '--outp=x'], ['-c', 'diff.external=sh', 'log', '-p'],
+    ['-c', 'diff.x.textconv=sh', 'show'], ['-c', 'filter.x.smudge=sh', 'cat-file', '--filters', 'HEAD:a']]) {
     assert.ok(label(argv), argv.join(' '));
   }
   for (const argv of [['status'], ['log', '-3'], ['diff', 'a..b'], ['show', 'HEAD'], ['branch'], ['branch', '-a'],
@@ -474,9 +481,14 @@ test('readOnlyGitWrite is a fail-closed allowlist: writes, fetch and plumbing re
     ['shortlog', '-sn'], ['for-each-ref'], ['show-ref'], ['name-rev', 'HEAD'], ['rev-list', '--count', 'HEAD'],
     ['diff-tree', '-r', 'HEAD'], ['log', '--oneline', '--output-indicator-new=+'], ['-C', 'sub', 'status'],
     ['--git-dir=/x/.git', 'log'], ['-c', 'color.ui=never', 'log'], ['-c', 'core.quotepath=false', 'ls-files'],
-    ['--no-pager', 'diff'], ['--version'], []]) {
+    ['--no-pager', 'diff'], ['--version'], [],
+    // idea-2897 L1: plain reads, --no-* forms, exact --text / --filter, and options after `--` (pathspecs) still pass.
+    ['diff'], ['log', '-p'], ['log', '-p', '--stat', '-3'], ['diff', '--no-ext-diff', '--no-textconv'], ['diff', '--text'],
+    ['rev-list', '--filter=blob:none', 'HEAD'], ['log', '--', '--ext-diff'], ['show', '--stat', 'HEAD']]) {
     assert.equal(label(argv), null, argv.join(' '));
   }
+  assert.equal(label(['show', '--textc=1', 'HEAD:a']), 'git show --textc');
+  assert.equal(label(['diff', '--output', 'x']), 'git diff --output');
   // GIT_DIR in the env does not change the verdict; aliases resolve as git does.
   assert.equal(label(['status'], { env: { GIT_DIR: '/x/.git' } }), null);
   assert.ok(label(['commit'], { env: { GIT_DIR: '/x/.git' } }));

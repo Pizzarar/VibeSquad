@@ -258,6 +258,22 @@ const longIs = (a, name) => {
   const n = a.slice(2).split('=')[0];
   return n.length > 0 && name.startsWith(n);
 };
+// Long options that write a file or run a helper command on read subcommands (diff/log/show/cat-file/grep ...): --output
+// writes a file, --ext-diff / --textconv / --filters run diff drivers and filters, --open-files-in-pager a pager, --exec /
+// --upload-pack / --receive-pack a program. git accepts any unambiguous prefix (`--ext`, `--textc=x`), so a prefix counts.
+// One list, shared with the review-writer gate (server/review-writer.mjs gitArgMayWrite, idea-2897 L1).
+export const GIT_WRITE_LONG_OPTIONS = Object.freeze(['output', 'ext-diff', 'textconv', 'filters', 'open-files-in-pager', 'exec',
+  'upload-pack', 'receive-pack']);
+// Real read options that are a prefix of a listed name: git takes an exact match over an abbreviation (`--text` is -a,
+// `--filter=<spec>` an object filter), so these exact names pass.
+const GIT_EXACT_READ_LONG = new Set(['text', 'filter']);
+/** True for one argv word that is a GIT_WRITE_LONG_OPTIONS option or an abbreviation git would expand to one. */
+export function isGitWriteLongOption(a) {
+  if (typeof a !== 'string' || !a.startsWith('--') || a.length < 3) return false;
+  const n = a.slice(2).split('=')[0];
+  if (!n || GIT_EXACT_READ_LONG.has(n)) return false;
+  return GIT_WRITE_LONG_OPTIONS.some((name) => name.startsWith(n));
+}
 const hasLongAbbr = (args, ...names) => args.some((a) => names.some((n) => longIs(a, n)));
 const hasLongExact = (opts, ...names) => opts.some((a) => names.some((n) => a === n || a.startsWith(`${n}=`)));
 
@@ -874,8 +890,11 @@ export function readOnlyGitWrite(argv, { cwd = process.cwd(), env = process.env,
   const { sub, args } = g;
   if (!sub) return null; // `git --version`, `git -C x`: no subcommand runs
   if (args[0] === '-h' || (args[0] === '--help' && args.length === 1)) return null;
-  // --output=<file> (diff/log/show family) writes a file wherever it names.
-  if (args.some((a) => longIs(a, 'output'))) return `git ${sub} --output`;
+  // --output=<file> writes a file; --ext-diff / --textconv / --filters (and abbreviations) run helper commands (idea-2897 L1).
+  // Options only: after `--` come pathspecs.
+  const dd = args.indexOf('--');
+  const helperOpt = (dd < 0 ? args : args.slice(0, dd)).find(isGitWriteLongOption);
+  if (helperOpt) return `git ${sub} ${helperOpt.split('=')[0]}`;
   if (READ_SUB_SET.has(sub)) {
     // grep -O / --open-files-in-pager runs a command on the matches.
     if (sub === 'grep' && args.some((a) => (/^-[A-Za-z]+$/.test(a) && a.includes('O')) || a.startsWith('-O') || longIs(a, 'open-files-in-pager'))) return 'git grep -O';

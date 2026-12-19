@@ -19,6 +19,7 @@ import { isTemporaryExclusion } from "./headroom-spill.mjs";
 import { MODEL_FAMILIES, OPENCODE_GO_PREFIX, PROVIDER_IDS, DEFAULT_REVIEW_FAMILY, REVIEW_FAMILY_IDS, isKnownProvider, providerOfAlias, ROUTE_POOLS, CAP_KIN_TABLE, canonicalFamily, capAliasRoute, familyLabel, familyLines, familyOfProviderModel, lineageOfModel, modelLineOf, modelRowByKey, routesOfFamily, servedFamilies } from "./provider-registry.mjs";
 import { bindingQuotaWindows, disabledRoutePools, normalizeProviderFamily, quotaHardLine, spawnFamily, usageEntryStatus, usageEntryWindows, usageOverLine } from "./provider-failover.mjs";
 import { isReviewerAgent } from "./verdict.mjs";
+import { isGitWriteLongOption } from "../runner/git-guard.mjs";
 import { crossCapFamilies as ruleCrossCapFamilies, reviewRuleFor, writerTokensOf } from "./review-rule.mjs";
 import { normalizeStakes, stakesTier, reviewModelRequiresTierA } from "./stakes-ladder.mjs";
 
@@ -591,17 +592,14 @@ const GIT_READ_ONLY = new Set([
   "status", "log", "show", "diff", "rev-parse", "rev-list", "merge-base", "ls-files", "ls-tree", "cat-file", "blame",
   "describe", "shortlog",
 ]);
-// Long options that write a file or run a command; git accepts any unambiguous prefix (`--outp=x` is --output).
-const GIT_WRITE_LONG = ["output", "ext-diff", "textconv", "filters", "open-files-in-pager", "exec", "upload-pack", "receive-pack"];
 const BRANCH_READ_FLAG_RE = /^(?:-a|-r|-v|-vv|--all|--remotes|--show-current|--sort=.*|--format=.*|--color(?:=.*)?|--no-color|--verbose|--no-abbrev|--abbrev=.*)$/;
 const BRANCH_LIST_FLAG_RE = /^(?:--list|-l|--contains|--no-contains|--merged|--no-merged|--points-at)$/;
 
 /** One git option that writes a file or runs a command (--output and its prefixes, --ext-diff, -O<pager> ...). */
 function gitArgMayWrite(a) {
   if (/^-[^-]*O/.test(a) || a === "-o") return true; // grep -O[<pager>] runs it (diff's -O<orderfile> is over-counted)
-  if (!a.startsWith("--")) return false;
-  const name = a.slice(2).split("=")[0];
-  return GIT_WRITE_LONG.some((d) => d.startsWith(name));
+  // Long options that write a file or run a command, prefixes included: one list with the read-only git gate.
+  return isGitWriteLongOption(a);
 }
 
 function gitMayWrite(args) {
