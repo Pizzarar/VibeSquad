@@ -36,7 +36,7 @@ import { listDaemonAgents } from "./detach-children.mjs";
 import { getBackend, isRunnerId, readRunnerAgentSync } from "./backend/index.mjs";
 import { sharedSchedules } from "./schedules.mjs";
 import { reownWatchesAsync } from "./watch-sets.mjs";
-import { compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
+import { COMPACT_LIFE_CAP, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
@@ -54,7 +54,8 @@ import { defangPromptFences } from "./write-guards.mjs";
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
 export const LEAD_FLAG_DEFAULT = 100_000;
-export const LEAD_COMPACT_LIFE_CAP = 0;
+// idea-2880 (owner Dec 19): compact-first is back on for leads (f5aa5b03 had set 0 = never compact). Same life cap as Buddies.
+export const LEAD_COMPACT_LIFE_CAP = COMPACT_LIFE_CAP;
 export const LEAD_AUTO_HANDOFF_DEFAULT = 250_000;
 export const LEAD_HARD_CAP_DEFAULT = 300_000;
 
@@ -1987,9 +1988,13 @@ export function createLeadHandoffCoordinator(deps = {}) {
       return { stage: "compact-deferred", triggered: false, usedTokens: used };
     }
 
-    // An injected tracker can enable one compaction attempt per soft stage per crossing.
-    // Busy defers to the next idle upsert. A failed attempt falls through to the handoff ladder.
-    // The hard cap runs immediately, and a handoff already under way skips compaction.
+    // K2c / idea-2880: compaction is the default path. Before each soft stage (flag nudge, 250k packet) a lead whose provider can
+    // compact (compact-step COMPACT_PROVIDERS; others skip as no-compact and walk the ladder) gets one compaction attempt per
+    // crossing (server/compact-crossing.mjs: re-armed once the meter is back under min(90% of the lowest stage, 75% of the stage
+    // tried), at most LEAD_COMPACT_LIFE_CAP per life). Busy = defer to the next idle upsert. Anything else but a clean "ok" under
+    // the stage threshold (failed, timed out, no boundary, still over, life cap spent) falls through to the unchanged ladder, and
+    // that crossing is not tried again. The hard cap (raw meter) is never delayed by an attempt, and a handoff already under way
+    // is not compacted.
     // A self handoff through ANY coordinator (MCP handoff_lead / vs handoff use the HTTP route's) shows in the shared slot maps
     // (key as in triggerSelfHandoff) until the old lead is retired.
     const slotKey = `${deps.sharedSlots ? `${rootDir}:` : ""}${teamId}:${laneId}:ord${parseLeadOrd(lead)}`;
