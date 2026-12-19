@@ -627,7 +627,10 @@ test("vs verdict <reviewer> --branch <b>: real runner + real git: PASS on the ti
   git("init", "-q", "-b", "unit-x");
   git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "c1");
   const old = git("rev-parse", "HEAD");
-  git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "c2");
+  // idea-2834: c2 changes content, so a review of c1 does not cover it (an empty commit on the same tree would).
+  writeFileSync(path.join(repo, "f.txt"), "c2\n");
+  git("add", "f.txt");
+  git("-c", "user.email=t@t", "-c", "user.name=t", "commit", "-q", "-m", "c2");
   const tip = git("rev-parse", "HEAD");
   const makeContext = () => ({ withBackend: (_opts, fn) => fn(backend) });
   const run = async (id, branch = "unit-x") => {
@@ -1063,7 +1066,15 @@ test("vs verdict --branch --json validates the reviewed range and rejects a move
   assert.match(moved.reason, /moved during verification/);
   assert.equal((await run(await review("PASS 0/0/0 " + tip + ".." + tip))).code, GATE_EXIT.staleHash);
   assert.equal((await run(await review("PASS 0/0/0 " + tip + "..bad"))).code, GATE_EXIT.noVerdict);
+  // idea-2834: an empty commit keeps the reviewed tree, so the review still covers it; a content change is stale.
+  const empty = commit("empty");
+  const same = await run(id);
+  assert.equal(same.code, GATE_EXIT.pass, same.reason);
+  assert.match(same.reason, /covers it: tree/);
+  writeFileSync(path.join(cwd, "next.txt"), "next\n");
+  git("add", "next.txt");
   const next = commit("next");
+  assert.notEqual(next, empty);
   assert.equal((await run(id)).code, GATE_EXIT.staleHash);
   const resolve = resolveInRepo({ cwd });
   const valid = { type: "done", verdict: { reviewer: id, line: result.review.line } };

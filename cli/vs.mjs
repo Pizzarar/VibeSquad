@@ -41,6 +41,7 @@ import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof,
 import { waiverAudited } from "../server/review-waiver.mjs";
 import { verifyReview } from "../server/review-risk.mjs";
 import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "../server/verdict.mjs";
+import { reviewCoversTip } from "../server/review-equivalence.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
 import {
@@ -2847,7 +2848,18 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
   const cwd = flags.cwd ? path.resolve(String(flags.cwd)) : process.cwd();
   const tip = plan ? "" : revParse(branch, cwd);
   const planSha = plan ? planDigest(path.resolve(cwd, plan)) : undefined;
-  const res = evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch, planSha });
+  // idea-2834: a review of an earlier commit still covers the tip after a fast-forward or a clean upstream merge, by the same
+  // rule as the hooks (server/review-equivalence.mjs reviewCoversTip). Upstream is origin's master/main only (already gated),
+  // never a flag, the verdict or the local master.
+  const { resolveInRepo } = await import("../server/push-guard.mjs");
+  const covers = (sha, base) => {
+    if (!tip) return { ok: false, reason: "" };
+    const reviewed = resolveInRepo({ cwd })(sha, base || undefined);
+    if (!reviewed) return { ok: false, reason: "ambiguous SHA or invalid base..tip range" };
+    const upstream = ["refs/remotes/origin/master", "refs/remotes/origin/main"].map((r) => gitRevParse(r, cwd)).find(Boolean) ?? "";
+    return reviewCoversTip({ reviewed, candidate: tip, base, upstream, cwd });
+  };
+  const res = evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch, planSha, covers });
   const finish = (code, reason) => {
     const ok = code === GATE_EXIT.pass;
     if (flags.json) {
@@ -2861,8 +2873,8 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
   };
   if (res.ok && !plan) {
     const { sha, base } = res.review;
-    const { resolveInRepo } = await import("../server/push-guard.mjs");
-    if (resolveInRepo({ cwd })(sha, base) !== tip) return finish(GATE_EXIT.staleHash, "stale review: ambiguous SHA or invalid base..tip range");
+    const reviewed = resolveInRepo({ cwd })(sha, base);
+    if (!reviewed || (reviewed !== tip && !res.covered)) return finish(GATE_EXIT.staleHash, "stale review: ambiguous SHA or invalid base..tip range");
     try {
       await verifyReview(cwd, tip, agent, () =>
         ctx.withBackend({ id }, async b => {

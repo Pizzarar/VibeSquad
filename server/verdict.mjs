@@ -469,9 +469,13 @@ export function digestVerdictText({ workerText, digestText, reviewer = false, pr
 export const GATE_EXIT = { pass: 0, fail: 1, noVerdict: 2, staleHash: 3, notReviewer: 4, noBranch: 5 };
 
 /** Only a typed PASS for the requested target can succeed. The CLI additionally
- * resolves git abbreviations and checks review eligibility before returning 0. */
-export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", planSha }) {
-  const out = (code, reason, review = null) => ({ code, ok: code === GATE_EXIT.pass, line: review?.line ?? "", reason, review });
+ * resolves git abbreviations and checks review eligibility before returning 0.
+ * idea-2834: `covers(sha, base)` (CLI: server/review-equivalence.mjs reviewCoversTip) may accept a code review of another
+ * commit when that review still covers the tip (fast-forward, or a clean upstream merge with the same unit diff); it returns
+ * { ok, path, reason }, and the result is on `covered`. Without it, or when it says no, a different hash is stale as before. */
+export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", planSha, covers }) {
+  let covered = null;
+  const out = (code, reason, review = null) => ({ code, ok: code === GATE_EXIT.pass, line: review?.line ?? "", reason, review, covered });
   if (!isReviewerAgent(agent)) {
     const who = `${agent?.id ?? "?"} ("${agent?.title ?? ""}"${agent?.labels?.profile ? `, profile ${agent.labels.profile}` : ""})`;
     return out(GATE_EXIT.notReviewer, `not a reviewer: ${who} has no Review profile or reviewer title`);
@@ -491,7 +495,9 @@ export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", plan
     return out(GATE_EXIT.noBranch, plan ? "could not read plan" : "branch did not resolve to a commit", review);
   }
   if (!target.startsWith(review.sha)) {
-    return out(GATE_EXIT.staleHash, `hash mismatch (stale review): reviewed ${review.sha}, expected ${target.slice(0, 12)}`, review);
+    const eq = !plan && typeof covers === "function" ? covers(review.sha, review.base ?? "") : null;
+    if (!eq?.ok) return out(GATE_EXIT.staleHash, `hash mismatch (stale review): reviewed ${review.sha}, expected ${target.slice(0, 12)}${eq?.reason ? ` (${eq.reason})` : ""}`, review);
+    covered = { sha: review.sha, path: eq.path ?? null };
   }
   if (!matchesStamp(agent, review)) {
     return out(GATE_EXIT.staleHash, "stale review: verdict differs from the assigned review range", review);
@@ -499,7 +505,7 @@ export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", plan
   if (review.verdict === "FAIL") {
     return out(GATE_EXIT.fail, `FAIL: the reviewer failed ${review.sha} (${review.high}/${review.medium}/${review.low})`, review);
   }
-  return out(GATE_EXIT.pass, `PASS on ${plan ? "plan" : (branch || "branch") + " tip"} ${target.slice(0, 12)}`, review);
+  return out(GATE_EXIT.pass, `PASS on ${plan ? "plan" : (branch || "branch") + " tip"} ${target.slice(0, 12)}${covered ? ` (review of ${covered.sha} covers it: ${covered.path})` : ""}`, review);
 }
 
 // ---- idea-883: the recorded verdict gates merging / pushing a unit commit (fail closed) ----
@@ -691,7 +697,7 @@ export function evaluateMergeVerdicts({ merges = [], recorded = () => null, over
       continue;
     }
     const r = tip ? recorded(tip) : null;
-    if (r?.verdict === "PASS") passed.push({ ...entry, line: r.line, ...(r.source ? { source: r.source, reviewer: r.reviewer } : {}) });
+    if (r?.verdict === "PASS") passed.push({ ...entry, line: r.line, ...(r.source ? { source: r.source, reviewer: r.reviewer } : {}), ...(r.coveredFrom ? { coveredFrom: r.coveredFrom } : {}) });
     else refused.push({ ...entry, reason: r ? "fail" : "no-verdict", line: r?.line ?? "" });
   }
   return { ok: refused.length === 0, passed, overridden, refused };
