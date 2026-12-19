@@ -402,6 +402,10 @@ async function plainRtc(page, ice) {
   return { r, packets: udpPackets.length, tcp: tcpConns.length };
 }
 
+// UDP packets the control run delivered to the shared fake STUN socket (udpPackets). The protected test refuses to run
+// on an unvalidated capture: zero packets there only means something once this same capture has seen the leak.
+let controlPackets = 0;
+
 test("WebRTC control (no desktop args): srcdoc child-frame bypass leaks STUN past CSP webrtc 'block'", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { ctx, page } = await openParent();
@@ -411,13 +415,16 @@ test("WebRTC control (no desktop args): srcdoc child-frame bypass leaks STUN pas
     const version = browser.version();
     console.log("# rtc bypass control:", JSON.stringify(r), "udp packets:", packets, "chromium:", version, "webrtc directive unrecognized:", unrecognized);
     assert.deepEqual(hits, [], "no HTTP request either way");
-    // POSITIVE control, no escape hatch: without the desktop args the same bypass must visibly leak (a candidate or a
-    // UDP packet), else the policy test below proves nothing. If a future browser starts enforcing CSP webrtc 'block',
-    // this fails on purpose: rebuild the control (e.g. a frame without the mock CSP) rather than passing on silence.
+    // POSITIVE control, no escape hatch: without the desktop args the same bypass must deliver STUN packets to the same
+    // UDP capture the protected runs read. A host candidate alone is not enough: it proves gathering ran, not that the
+    // capture works, and a broken capture would make the protected zero-packet result vacuous. If this environment cannot
+    // produce UDP (or a future browser enforces CSP webrtc 'block'), this FAILS on purpose: rebuild the control rather
+    // than passing on silence.
     assert.equal(r.err, undefined, `control probe errored: ${JSON.stringify(r)}`);
     assert.equal(r.ctor, "ok");
-    const candidates = r.candidates?.length ?? 0;
-    assert.ok(packets > 0 || candidates > 0, `control must leak (got ${packets} UDP packets, ${candidates} candidates, ${JSON.stringify(r)})`);
+    assert.ok(packets > 0, `control must deliver STUN packets to the capture (got ${packets} UDP packets, ${JSON.stringify(r)})`);
+    assert.ok((r.candidates?.length ?? 0) > 0, `control must gather at least one candidate, got ${JSON.stringify(r)}`);
+    controlPackets = packets;
   } finally {
     await ctx.close().catch(() => {});
   }
@@ -426,6 +433,7 @@ test("WebRTC control (no desktop args): srcdoc child-frame bypass leaks STUN pas
 test("WebRTC desktop policy (tauri.conf.json args): bypass mock and plain page gather no candidate and send no UDP", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   assert.ok(DESKTOP_ARGS.includes(DESKTOP_WEBRTC_ARG));
+  assert.ok(controlPackets > 0, "the WebRTC control must first show this UDP capture receiving the leak (run the whole file)");
   const { ctx, page } = await openParent(policyBrowser);
   try {
     for (const [name, ice] of [["stun", stunIce()], ["turn-udp", turnUdpIce()]]) {
