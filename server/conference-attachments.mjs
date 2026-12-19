@@ -75,8 +75,11 @@ export function createAttachmentStore(root) {
   const reapTemps = dir => {
     for (const name of readdirSync(dir)) if (TEMP.test(name)) unlinkEntry(join(dir, name));
   };
-  /** The root as sweep may use it: a real directory (not a symlink) holding this store's marker file. */
-  const sweepRoot = () => {
+  /**
+   * The root as every op may use it: a real directory (not a symlink) holding this store's marker file.
+   * save/read/remove/removeRoom/sweep all pin through here, so a root swapped for a link is refused, never followed.
+   */
+  const ownedRoot = () => {
     const stat = lstatOrNull(root);
     if (!stat?.isDirectory()) return null;
     const realRoot = realOrNull(root);
@@ -87,13 +90,13 @@ export function createAttachmentStore(root) {
   /** Write bytes tmp-then-rename under a pinned room dir. Returns the metadata record. */
   function save(roomId, { mime, name, bytes }) {
     if (!isAttachmentId(roomId)) throw new AttachmentError(400, "invalid room id");
-    mkdirSync(root, { recursive: true });
-    const realRoot = realpathSync(root);
-    // Only a root this store owns outright gets the marker (never the target of a symlinked root).
-    if (lstatSync(root).isDirectory()) {
-      try { writeFileSync(join(realRoot, ROOT_MARKER), "", { flag: "wx", mode: 0o600 }); }
-      catch (e) { if (e.code !== "EEXIST") throw e; }
-    }
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    // Only a root this store owns outright gets the marker, and nothing is ever written through a symlinked root.
+    if (!lstatSync(root).isDirectory()) throw new AttachmentError(500, "attachment store root is not a real directory");
+    try { writeFileSync(join(realpathSync(root), ROOT_MARKER), "", { flag: "wx", mode: 0o600 }); }
+    catch (e) { if (e.code !== "EEXIST") throw e; }
+    const realRoot = ownedRoot();
+    if (!realRoot) throw new AttachmentError(500, "attachment store root is not a real directory");
     try { mkdirSync(join(realRoot, roomId), { mode: 0o700 }); }
     catch (e) { if (e.code !== "EEXIST") throw e; }
     const dir = pinnedRoomDir(realRoot, roomId);
@@ -115,12 +118,15 @@ export function createAttachmentStore(root) {
     return record;
   }
 
-  /** Read one stored image; the resolved path must stay inside <root>/<roomId>/. */
+  /**
+   * Read one stored image; the resolved path must stay inside <root>/<roomId>/.
+   * The bytes are served only if they still sniff as the recorded type and hash to the recorded sha256.
+   */
   function read(roomId, image) {
     let fd;
     try {
       if (!isAttachmentId(roomId)) throw new AttachmentError(400, "invalid room id");
-      const dir = pinnedRoomDir(realOrNull(root), roomId);
+      const dir = pinnedRoomDir(ownedRoot(), roomId);
       if (!dir) throw new AttachmentError(404, "image not found");
       fd = openSync(join(dir, fileName(image)), constants.O_RDONLY | constants.O_NOFOLLOW);
       const stat = fstatSync(fd);
@@ -132,7 +138,10 @@ export function createAttachmentStore(root) {
         if (!count) break;
         used += count;
       }
-      return bytes.subarray(0, used);
+      const data = bytes.subarray(0, used);
+      if (sniffImage(data) !== image.mime || typeof image.sha256 !== "string"
+        || createHash("sha256").update(data).digest("hex") !== image.sha256) throw new AttachmentError(404, "image not found");
+      return data;
     } catch (e) {
       if (e instanceof AttachmentError) throw e;
       throw new AttachmentError(404, "image not found");
@@ -141,9 +150,9 @@ export function createAttachmentStore(root) {
     }
   }
 
-  /** Unlink these images' files (never following a link) from a real room dir. A symlinked room dir is left alone. */
+  /** Unlink these images' files (never following a link) from a real room dir. A symlinked root or room dir is left alone. */
   function remove(roomId, images) {
-    const dir = pinnedRoomDir(realOrNull(root), roomId);
+    const dir = pinnedRoomDir(ownedRoot(), roomId);
     if (!dir) return;
     for (const image of images ?? []) {
       try { unlinkEntry(join(dir, fileName(image))); }
@@ -164,7 +173,7 @@ export function createAttachmentStore(root) {
   }
 
   function removeRoom(roomId) {
-    removeEntry(realOrNull(root), roomId);
+    removeEntry(ownedRoot(), roomId);
   }
 
   /**
@@ -173,7 +182,7 @@ export function createAttachmentStore(root) {
    */
   function sweep(liveRoomIds) {
     if (!Array.isArray(liveRoomIds)) return [];
-    const realRoot = sweepRoot();
+    const realRoot = ownedRoot();
     if (!realRoot) return [];
     const live = new Set(liveRoomIds);
     const removed = [];

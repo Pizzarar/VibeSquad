@@ -24,8 +24,11 @@ export function discardBody(req, budget) {
 /** A body refused before any of it was read (declared Content-Length over `limit`). */
 export const refuseBody = (req, limit) => discardBody(req, limit + slack(limit));
 
-/** Raw body as a Buffer, at most `limit` bytes. Past the cap it rejects (status 413) and discards with a bounded budget. */
-export function readRawBody(req, limit) {
+/**
+ * Raw body as a Buffer, at most `limit` bytes. Past the cap it rejects (status 413, the caller's `tooLarge` message or a
+ * generic one) and discards with a bounded budget.
+ */
+export function readRawBody(req, limit, tooLarge = "payload too large") {
   return new Promise((ok, fail) => {
     const chunks = [];
     let size = 0;
@@ -34,7 +37,7 @@ export function readRawBody(req, limit) {
       if (size <= limit) return void chunks.push(c);
       req.removeListener("data", onData);
       chunks.length = 0;
-      fail(Object.assign(new Error("attachment too large (8 MB max)"), { status: 413 }));
+      fail(Object.assign(new Error(tooLarge), { status: 413 }));
       discardBody(req, limit + slack(limit) - size);
     };
     req.on("data", onData);

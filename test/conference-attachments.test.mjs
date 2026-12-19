@@ -265,27 +265,107 @@ async function withFsFault(name, shouldFail, fn) {
   finally { m.mock.restore(); syncBuiltinESMExports(); }
 }
 
-test("a symlinked store root is never swept: nothing outside it is deleted", async () => {
+/** Every path under dir with its bytes (files) or kind (dirs/links), so a changed byte anywhere shows up. */
+const snapshotTree = dir => tree(dir).map(n => {
+  const p = join(dir, n), st = lstatSync(p);
+  return [n, st.isSymbolicLink() ? "link" : st.isDirectory() ? "dir" : readFileSync(p).toString("hex")];
+});
+
+test("a symlinked store root is refused by every op: nothing outside it is read, written or deleted", async () => {
   const victim = victimHome();
   const before = tree(victim);
   symlinkSync(victim, root);
   const store = createAttachmentStore(root);
   assert.deepEqual(store.sweep([]), []);
-  // Saving through the link works, but never blesses the target with the sweep marker.
+  // Saving through the link is refused and never blesses the target with the marker.
   const roomId = randomUUID();
-  store.save(roomId, { mime: "image/png", name: "x.png", bytes: PNG() });
+  assert.throws(() => store.save(roomId, { mime: "image/png", name: "x.png", bytes: PNG() }), e => e.status === 500 && /not a real directory/.test(e.message));
   assert.equal(existsSync(join(victim, ROOT_MARKER)), false);
-  assert.deepEqual(store.sweep([roomId]), []);
-  assert.deepEqual(store.sweep([]), []);
-  assert.deepEqual(tree(victim).filter(n => !n.startsWith(roomId)), before);
-  // Same through the service: an upload's sweep deletes nothing in the link target.
+  assert.deepEqual(tree(victim), before);
+  // Same through the service: the upload fails and writes nothing into the link target.
   const { id } = await service.create(spec);
-  assert.equal((await upload(id, PNG(), "image/png")).status, 200);
-  assert.deepEqual(tree(victim).filter(n => !n.startsWith(roomId) && !n.startsWith(id)), before);
-  // Even a marker planted in the target does not make a symlinked root sweepable.
+  assert.equal((await upload(id, PNG(), "image/png")).status, 500);
+  assert.deepEqual(tree(victim), before);
+  // Even a marker planted in the target does not make a symlinked root usable.
   writeFileSync(join(victim, ROOT_MARKER), "");
   assert.deepEqual(store.sweep([]), []);
+  assert.throws(() => store.save(roomId, { mime: "image/png", name: "x.png", bytes: PNG() }), /not a real directory/);
   assert.ok(before.every(n => existsSync(join(victim, n))));
+});
+
+test("a marked root swapped for a symlink: read, remove, DELETE, removeRoom, eviction, save and sweep all refuse", async () => {
+  const first = await service.create(spec);
+  const { image } = await upload(first.id, PNG(), "image/png");
+  // The link target is a copy of the real root (marker, room dir and same-named image included) plus a dead uuid dir.
+  const victim = mkdtempSync(join(tmpdir(), "conference-victim-"));
+  renameSync(root, join(victim, "real"));
+  for (const n of readdirSync(join(victim, "real"))) renameSync(join(victim, "real", n), join(victim, n));
+  rmSync(join(victim, "real"), { recursive: true });
+  mkdirSync(join(victim, randomUUID()));
+  writeFileSync(join(victim, "local-token"), "secret");
+  symlinkSync(victim, root);
+  const before = snapshotTree(victim);
+  assert.ok(before.some(([n]) => n === `${first.id}/${image.id}.png`));
+  const store = createAttachmentStore(root);
+  // read: the same-named file in the target is never served.
+  assert.throws(() => store.read(first.id, image), e => e.status === 404);
+  assert.equal((await call("GET", `rooms/${first.id}/attachments/${image.id}`)).status, 404);
+  // remove / removeRoom / sweep / save leave the target alone.
+  store.remove(first.id, [image]);
+  store.removeRoom(first.id);
+  assert.deepEqual(store.sweep([]), []);
+  assert.throws(() => store.save(first.id, { mime: "image/png", name: "x", bytes: PNG() }), /not a real directory/);
+  assert.deepEqual(snapshotTree(victim), before);
+  // DELETE updates the record only.
+  const del = await call("DELETE", `rooms/${first.id}/attachments/${image.id}`);
+  assert.equal(del.status, 200);
+  assert.deepEqual(del.room.pendingImages, []);
+  assert.deepEqual(snapshotTree(victim), before);
+  // Eviction of the oldest room (removeRoom on a full list) deletes nothing in the target.
+  for (let i = 2; i <= CONFERENCE_ROOMS_KEEP + 1; i++) await service.create({ ...spec, title: String(i) });
+  assert.equal(stored().some(r => r.id === first.id), false, "the first room was evicted");
+  assert.deepEqual(snapshotTree(victim), before);
+  assert.ok(lstatSync(root).isSymbolicLink(), "the link itself is left in place");
+});
+
+test("read re-sniffs and re-hashes: tampered, retyped or unhashed files are never served", async () => {
+  const { id } = await service.create(spec);
+  const { image } = await upload(id, PNG(200), "image/png");
+  const file = join(root, id, `${image.id}.png`);
+  const store = createAttachmentStore(root);
+  assert.equal(store.read(id, image).length, 200);
+  assert.equal((await call("GET", `rooms/${id}/attachments/${image.id}`)).status, 200);
+  // Same type, different bytes: the sha256 no longer matches.
+  writeFileSync(file, PNG(201));
+  assert.throws(() => store.read(id, image), e => e.status === 404);
+  assert.equal((await call("GET", `rooms/${id}/attachments/${image.id}`)).status, 404);
+  // Bytes of another type under the png name.
+  writeFileSync(file, JPEG());
+  assert.throws(() => store.read(id, image), e => e.status === 404);
+  writeFileSync(file, SVG());
+  assert.throws(() => store.read(id, image), e => e.status === 404);
+  // Original bytes back: served again; a record without a hash (or a wrong one) is refused.
+  writeFileSync(file, PNG(200));
+  assert.equal(store.read(id, image).length, 200);
+  assert.throws(() => store.read(id, { ...image, sha256: undefined }), e => e.status === 404);
+  assert.throws(() => store.read(id, { ...image, sha256: "0".repeat(64) }), e => e.status === 404);
+  assert.throws(() => store.read(id, { ...image, mime: "image/webp" }), e => e.status === 404);
+});
+
+test("readRawBody's 413 carries the caller's message, else a generic one", async () => {
+  const { PassThrough } = await import("node:stream");
+  const { readRawBody } = await import("../server/request-body.mjs");
+  for (const [args, message] of [[[], "payload too large"], [["image too large (3.75 MiB max)"], "image too large (3.75 MiB max)"]]) {
+    const req = new PassThrough();
+    const read = readRawBody(req, 4, ...args);
+    req.write(Buffer.alloc(8));
+    await assert.rejects(read, e => e.status === 413 && e.message === message);
+    req.destroy();
+  }
+  const req = new PassThrough();
+  const read = readRawBody(req, 4);
+  req.end(Buffer.alloc(4));
+  assert.equal((await read).length, 4);
 });
 
 test("a real root without the marker is never swept; the first save writes the marker", () => {

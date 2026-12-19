@@ -2342,7 +2342,7 @@ async function handleInboxAttachment(req, res) {
   try {
     const mime = String(req.headers["content-type"] || "");
     const cardId = new URL(req.url, "http://x").searchParams.get("cardId") || "";
-    const bytes = await readRawBody(req, INBOX_MEDIA_MAX_BYTES);
+    const bytes = await readRawBody(req, INBOX_MEDIA_MAX_BYTES, "attachment too large (8 MB max)");
     return sendJson(res, 200, await attachInboxMedia({ cardId, mime, bytes }));
   } catch (e) {
     if (sendServerFsError(res, e, "inbox attachment", INBOX_BUSY)) return;
@@ -3609,7 +3609,7 @@ async function handleTesterInboxAttachment(req, res, { caller }) {
   try {
     const card = ownTesterCard(caller, new URL(req.url, "http://x").searchParams.get("cardId"));
     const mime = String(req.headers["content-type"] || "");
-    const bytes = await readRawBody(req, INBOX_MEDIA_MAX_BYTES);
+    const bytes = await readRawBody(req, INBOX_MEDIA_MAX_BYTES, "attachment too large (8 MB max)");
     const r = await attachInboxMedia({ cardId: card.id, mime, bytes });
     return sendJson(res, 200, { ok: true, cardId: card.id, attachment: { mime: r?.attachment?.mime ?? null, bytes: r?.attachment?.bytes ?? bytes.length } });
   } catch (e) {
