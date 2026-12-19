@@ -35,7 +35,8 @@ let serial=null; if(a[0]==="-s"){ serial=a[1]; a=a.slice(2); }
 const s=JSON.parse(fs.readFileSync(st,"utf8"));
 if(a[0]==="start-server"){ if(fs.existsSync(${JSON.stringify(join(root, "serverhang"))})) { setTimeout(()=>{},4000); return; } listen(P, mode("servermode","loop")); }
 else if(a[0]==="kill-server"){ if(fs.existsSync(${JSON.stringify(join(root, "killfail"))})){process.stderr.write("cannot kill\\n");process.exit(1);}
-  for(const f of ["tcp","tcp6"]){ const t=fs.readFileSync(pd+"/"+f,"utf8").split("\\n"); fs.writeFileSync(pd+"/"+f, t[0]+"\\n"); } }
+  for(const f of ["tcp","tcp6"]){ const t=fs.readFileSync(pd+"/"+f,"utf8").split("\\n"); fs.writeFileSync(pd+"/"+f, t[0]+"\\n"); }
+  if(fs.existsSync(${JSON.stringify(join(root, "killexit1"))})){process.stderr.write("kill-server exit 1\\n");process.exit(1);} }
 else if(a[0]==="devices"){ process.stdout.write("* daemon started successfully\\nList of devices attached\\n"+s.devices); }
 else if(a[0]==="shell"&&a[1]==="echoargs"){ process.stdout.write(JSON.stringify(a.slice(2))); }
 else if(a[0]==="shell"&&a[1]==="hang"){ fs.writeFileSync(${JSON.stringify(join(root, "hang.pid"))}, String(process.pid)); setInterval(()=>{},1000); }
@@ -48,7 +49,8 @@ else if(a[0]==="forward"){
   const flag=${JSON.stringify(join(root, "fwdfail"))}, rm=${JSON.stringify(join(root, "rmfail"))};
   if(a[1]==="--remove"){ if(fs.existsSync(rm)){process.stderr.write("cannot remove\\n");process.exit(1);} }
   else if(fs.existsSync(${JSON.stringify(join(root, "fwdsyntax"))})){ process.stderr.write("adb: error: unknown host service\\n"); process.exit(1); }
-  else if(fs.existsSync(flag)){ const n=Number(fs.readFileSync(flag,"utf8")); if(n>0){ fs.writeFileSync(flag,String(n-1)); process.stderr.write("cannot bind listener: Address already in use\\n"); process.exit(1);} listen(a[2].replace("tcp:",""), mode("fwdmode","loop")); }
+  else if(fs.existsSync(${JSON.stringify(join(root, "fwdlost"))})){ listen(a[2].replace("tcp:",""), mode("fwdmode","loop")); setInterval(()=>{},1000); }
+  else if(fs.existsSync(flag)){ const n=Number(fs.readFileSync(flag,"utf8")); if(n>0){ fs.writeFileSync(flag,String(n-1)); if(fs.existsSync(${JSON.stringify(join(root, "flipafter"))})) listen(P,"wild"); process.stderr.write("cannot bind listener: Address already in use\\n"); process.exit(1);} listen(a[2].replace("tcp:",""), mode("fwdmode","loop")); }
   else { listen(a[2].replace("tcp:",""), mode("fwdmode","loop")); }
 }
 else if(a[0]==="install"){ process.stderr.write("Failure to install on "+serial+" 10.1.2.3:5555\\n"); process.exit(1); }
@@ -465,6 +467,59 @@ test("L: big-endian host refuses listener verification instead of mis-decoding",
   const f = fakeSdk("be", { devices: "R1\tdevice\n" });
   await assert.rejects(hostFor(f.root, { endianness: "BE" }).listDevices(), { code: "UNSUPPORTED_ENDIANNESS" });
   assert.equal((await hostFor(f.root, { endianness: "LE" }).listDevices()).length, 1);
+});
+
+test("R6.1: a lost forward response (timeout) is rolled back: verify, remove, kill-server, poison", async () => {
+  const quiet = () => { const o = console.error; console.error = () => {}; return () => { console.error = o; }; };
+  const setup = (name) => { const f = fakeSdk(name, { devices: "R1\tdevice\n" }); writeFileSync(join(f.root, "fwdlost"), "1"); return { f, h: hostFor(f.root, { forwardTimeoutMs: 400 }) }; };
+  const lastRemove = (f) => f.ports().filter((e) => e.a.includes("--remove")).at(-1)?.a;
+  // a) listener left live (loopback but untracked): removed, host stays usable
+  { const { f, h } = setup("lost-a"); const [d] = await h.listDevices(); const un = quiet();
+    try { await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ETIMEDOUT" }); } finally { un(); }
+    assert.ok(lastRemove(f), "remove issued for the random port"); assert.equal(h.poisoned, false);
+    assert.ok(!f.ports().some((e) => e.a[0] === "kill-server")); }
+  // b) remove fails, kill-server works and the port is gone: not poisoned
+  { const { f, h } = setup("lost-b"); const [d] = await h.listDevices(); writeFileSync(join(f.root, "rmfail"), "1"); writeFileSync(join(f.root, "fwdmode"), "wild"); const un = quiet();
+    try { await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ETIMEDOUT" }); } finally { un(); }
+    assert.ok(f.ports().some((e) => e.a[0] === "kill-server")); assert.equal(h.poisoned, false); }
+  // c) remove fails and kill-server fails: poisoned
+  { const { f, h } = setup("lost-c"); const [d] = await h.listDevices(); writeFileSync(join(f.root, "rmfail"), "1"); writeFileSync(join(f.root, "killfail"), "1"); writeFileSync(join(f.root, "fwdmode"), "wild"); const un = quiet();
+    try { await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ETIMEDOUT" }); } finally { un(); }
+    assert.equal(h.poisoned, true); await assert.rejects(h.listDevices(), { code: "HOST_POISONED" }); }
+  // d) the forward was never applied (no listener): best-effort remove only, no kill-server, not poisoned
+  { const { f, h } = setup("lost-d"); const [d] = await h.listDevices(); writeFileSync(join(f.root, "fwdmode"), "none"); const un = quiet();
+    try { await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ETIMEDOUT" }); } finally { un(); }
+    assert.equal(h.poisoned, false); assert.ok(!f.ports().some((e) => e.a[0] === "kill-server")); }
+});
+
+test("R6.2: kill-server must exit 0 AND the port check pass; otherwise poison and keep handles", async () => {
+  const f = fakeSdk("killexit", { devices: "R1\tdevice\n" });
+  const h = hostFor(f.root);
+  const [d] = await h.listDevices();
+  const { localPort } = await h.forward(d.id, "localabstract:ok"); // a tracked, healthy forward
+  writeFileSync(join(f.root, "fwdmode"), "wild"); writeFileSync(join(f.root, "rmfail"), "1");
+  writeFileSync(join(f.root, "killexit1"), "1"); // kill-server wipes the listeners but exits 1
+  const o = console.error; console.error = () => {};
+  try { await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ADB_NONLOOPBACK" }); } finally { console.error = o; }
+  assert.equal(h.poisoned, true, "nonzero kill-server exit poisons even though the port looks clean");
+  assert.ok(!f.ports().some((e, i, arr) => e.a[0] === "start-server" && i > arr.findIndex((x) => x.a[0] === "kill-server") && arr.findIndex((x) => x.a[0] === "kill-server") >= 0), "no restart: handles kept");
+  assert.ok(localPort > 0);
+});
+
+test("R6.3: server wildcard preflight runs inside every retry attempt", async () => {
+  const f = fakeSdk("retrypre", { devices: "R1\tdevice\n" });
+  const h = hostFor(f.root);
+  const [d] = await h.listDevices();
+  writeFileSync(join(f.root, "fwdfail"), "3"); writeFileSync(join(f.root, "flipafter"), "1"); // the first collision flips the server to wildcard
+  await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ADB_NONLOOPBACK" });
+  assert.equal(f.ports().filter((e) => e.a.includes("--no-rebind")).length, 1, "second attempt never reached adb");
+});
+
+test("R6.4: PowerShell listener script only treats the specific no-such-LocalPort error as empty", () => {
+  const sc = Buffer.from(buildListenerCommand(5137).split(" ").pop(), "base64").toString("utf16le");
+  assert.match(sc, /ObjectNotFound' -and \$_\.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound_LocalPort\*'\) \{ exit 0 \}/);
+  assert.equal((sc.match(/exit 0/g) ?? []).length, 1);
+  assert.match(sc, /else \{[^}]*exit 1/);
 });
 
 const LIS_SSH = `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write((_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})&&Number((_sc.match(/LocalPort (\\d+)/)||[])[1])!==5137)?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } `;

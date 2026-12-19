@@ -131,8 +131,8 @@ export function buildRemoteCommand(exe, args, { adbServerPort } = {}) {
 function listenerScript(port) {
   const n = Number(port);
   if (!Number.isInteger(n) || n < 1 || n > 65535) throw new DeviceHostError("BAD_ARGS", "bad port");
-  // Fail closed: any query error is a nonzero exit. Only "no matching listener" (ObjectNotFound) is an empty, successful answer.
-  return `try { Get-NetTCPConnection -State Listen -LocalPort ${n} -ErrorAction Stop | ForEach-Object { $_.LocalAddress } } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { exit 0 } else { [Console]::Error.WriteLine($_.Exception.Message); exit 1 } }`;
+  // Fail closed: any query error is a nonzero exit. Only the specific "no connection with that LocalPort" error (ObjectNotFound AND FullyQualifiedErrorId CmdletizationQuery_NotFound_LocalPort*) is an empty, successful answer; every other error, ObjectNotFound included, exits 1.
+  return `try { Get-NetTCPConnection -State Listen -LocalPort ${n} -ErrorAction Stop | ForEach-Object { $_.LocalAddress } } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound' -and $_.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound_LocalPort*') { exit 0 } else { [Console]::Error.WriteLine($_.Exception.Message); exit 1 } }`;
 }
 export function buildListenerCommand(port) { return encodeScript(listenerScript(port)); }
 
@@ -185,7 +185,8 @@ class BaseHost {
   #children = new Map(); // id -> emulator child we started
   #forwards = new Map(); // id -> Set of local ports we created
   /** `t` is the private transport: { run(file,args,opts), spawn(file,args), stage(localPath, fn), sdkPaths({timeoutMs}), portFree(p) }. */
-  constructor(targetKey, t, serverPort = DEFAULT_ADB_SERVER_PORT) { this.targetKey = targetKey; this.#t = t; this.#state = stateFor(targetKey); this.#serverPort = serverPort; }
+  constructor(targetKey, t, serverPort = DEFAULT_ADB_SERVER_PORT, { forwardTimeoutMs = DEFAULT_ADB_TIMEOUT_MS } = {}) { this.targetKey = targetKey; this.#t = t; this.#state = stateFor(targetKey); this.#serverPort = serverPort; this.#fwdTimeout = forwardTimeoutMs; }
+  #fwdTimeout;
   #serverPort; #serverP = null; #poisoned = false;
   get poisoned() { return this.#poisoned; }
   #guard() { if (this.#poisoned) throw new DeviceHostError("HOST_POISONED", `device host ${this.targetKey} was poisoned after a failed loopback rollback; recreate it`); }
@@ -281,12 +282,19 @@ class BaseHost {
     if (typeof deviceSpec !== "string" || !DEVICE_SPEC_RE.test(deviceSpec)) throw new DeviceHostError("BAD_ARGS", "forward device spec must be localabstract:<name>");
     const serial = this.#serialOf(id);
     let last = "";
-    // Never cached: our server's bind is re-verified right before every forward (it may have been restarted with -a by
-    // something else since start), and the forward's own listener is verified right after.
-    await this.#assertLoopbackListener(this.#serverPort, "adb server");
     for (let attempt = 0; attempt < 8; attempt++) {
+      // Never cached, and inside EVERY attempt: our server's bind is re-verified right before each forward command (it may have
+      // been restarted with -a since start, or between a collision and its retry).
+      await this.#assertLoopbackListener(this.#serverPort, "adb server");
       const port = FORWARD_PORT_MIN + randomInt(FORWARD_PORT_MAX - FORWARD_PORT_MIN);
-      const r = await this.#adbRedacted(["-s", serial, "forward", "--no-rebind", `tcp:${port}`, deviceSpec], {});
+      let r;
+      try {
+        r = await this.#adbRedacted(["-s", serial, "forward", "--no-rebind", `tcp:${port}`, deviceSpec], { timeoutMs: this.#fwdTimeout });
+      } catch (e) {
+        // Timeout / transport loss: adb may have applied the forward even though we never saw the answer.
+        await this.#rollbackForward(serial, port, e, { ambiguous: true });
+        throw e;
+      }
       if (r.code !== 0) {
         last = r.stderr.trim();
         if (/already in use|cannot rebind existing socket|EADDRINUSE/i.test(last)) continue; // collision only
@@ -304,21 +312,32 @@ class BaseHost {
     }
     throw new DeviceHostError("FORWARD_FAILED", last || "adb forward collided 8 times");
   }
-  /** Must not fail open: remove the forward; if that fails, kill OUR adb server (drops every forward); if the port still listens or cannot be checked, poison the host. */
-  async #rollbackForward(serial, port, cause) {
+  /**
+   * Must not fail open. Remove the forward; if that fails, kill OUR adb server (drops every forward) and confirm BOTH that
+   * kill-server exited 0 AND that the port is no longer listening. Anything else poisons the host and keeps all handles.
+   * `ambiguous` = we never saw adb's answer (timeout, ssh drop): first look at the port; no listener means nothing to undo.
+   */
+  async #rollbackForward(serial, port, cause, { ambiguous = false } = {}) {
     console.error(`[device-host] REFUSED forward on port ${port}: ${cause.message}`);
+    if (ambiguous) {
+      let listening = true; // unknown counts as listening
+      try { listening = (await this.#t.listeners(port, { timeoutMs: 10_000 })).length > 0; } catch { /* unknown */ }
+      if (!listening) { try { await this.#adbRedacted(["-s", serial, "forward", "--remove", `tcp:${port}`], { timeoutMs: 10_000 }); } catch {} return; } // best-effort cleanup
+    }
     let removed = false;
-    try { removed = (await this.#adbRedacted(["-s", serial, "forward", "--remove", `tcp:${port}`], {})).code === 0; } catch { /* below */ }
+    try { removed = (await this.#adbRedacted(["-s", serial, "forward", "--remove", `tcp:${port}`], { timeoutMs: 15_000 })).code === 0; } catch { /* below */ }
     if (removed) return;
     console.error(`[device-host] forward --remove failed for port ${port}; killing our adb server to drop all its forwards`);
     let safe = false;
     try {
-      await this.#adb(["kill-server"], { timeoutMs: 15_000 });
-      this.#serverP = null; this.#forwards.clear(); // the next call restarts and re-verifies the server
-      safe = (await this.#t.listeners(port, { timeoutMs: 10_000 })).length === 0;
+      const k = await this.#adb(["kill-server"], { timeoutMs: 15_000 });
+      if (k.code === 0 && (await this.#t.listeners(port, { timeoutMs: 10_000 })).length === 0) {
+        safe = true;
+        this.#serverP = null; this.#forwards.clear(); // only now: the next call restarts and re-verifies the server
+      }
     } catch { /* safe stays false */ }
     if (!safe) {
-      this.#poisoned = true;
+      this.#poisoned = true; // handles are kept
       console.error(`[device-host] POISONED ${this.targetKey}: port ${port} may still be listening on a non-loopback address; all further calls refuse until the host is recreated`);
     }
   }
@@ -555,7 +574,7 @@ function sshTransport(alias, config, stageRoot, serverPort) {
 
 export class LocalDeviceHost extends BaseHost {
   kind = "local";
-  constructor(config = {}) { const port = resolveServerPort(config); super("local", localTransport(config, port), port); }
+  constructor(config = {}) { const port = resolveServerPort(config); super("local", localTransport(config, port), port, { forwardTimeoutMs: config.forwardTimeoutMs }); }
 }
 
 export class SshDeviceHost extends BaseHost {
@@ -568,7 +587,7 @@ export class SshDeviceHost extends BaseHost {
       if (!STAGE_RE.test(stage) || stage.split("\\").includes("..")) throw new DeviceHostError("BAD_STAGE", "VS_DEVICE_REMOTE_STAGE must be an absolute Windows path like C:\\VsStage (letters, digits, . _ - only, no spaces)");
     }
     const port = resolveServerPort(config);
-    super(`ssh:${alias}`, sshTransport(alias, config, stage, port), port);
+    super(`ssh:${alias}`, sshTransport(alias, config, stage, port), port, { forwardTimeoutMs: config.forwardTimeoutMs });
     this.alias = alias;
   }
 }
