@@ -107,6 +107,7 @@ writeFileSync(
   join(hdrDir, "BoringAgentHeader.mjs"),
   transformSync("BoringAgentHeader.tsx", readSrc("BoringAgentHeader.tsx"), { lang: "tsx", jsx: { runtime: "classic" } })
     .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
+    .replace(/from "\.\.\/server\/([\w-]+\.mjs)"/g, (_m, f) => `from ${JSON.stringify(pathToFileURL(resolve(import.meta.dirname, "..", "server", f)).href)}`)
     .replace(/from "react"/g, `from ${JSON.stringify(reactUrl)}`)
     .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`),
 );

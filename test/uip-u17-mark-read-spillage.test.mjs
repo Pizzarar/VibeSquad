@@ -35,11 +35,8 @@ describe("U17: markAgentRead in src/paseo.ts & local attention state transitions
       block,
       /if \(agent\.status === "error" \|\| agent\.requiresAttention\)[\s\S]*?dismissLocal\(agent\.id, agent\.status === "error" \? \(agent\.lastError \?\? "error"\) : \(agent\.attentionReason \?\? "attention"\)\)/,
     );
-    assert.match(
-      block,
-      /\(agent\.labels\?\.\["needs-you"\] && agent\.labels\["needs-you"\] !== "cleared"\) \|\|\s*\(agent\.labels\?\.\[LEGACY_NEEDS_LABEL\] && agent\.labels\[LEGACY_NEEDS_LABEL\] !== "cleared"\)/,
-    );
-    assert.match(block, /await clearNeedsYou\(agent, \{ optimistic: true \}\)/);
+    // idea-2821 r9: the owner needs-you check is the shared reader (current + legacy key, never a lead token flag).
+    assert.match(block, /if \(ownerNeedsYouOf\(agent\)\) await clearNeedsYou\(agent, \{ optimistic: true \}\)/);
     assert.match(block, /await clearAgentAttention\(agent\.id\)/);
     assert.doesNotMatch(block, /clearWorkspaceIfQuiet/);
   });

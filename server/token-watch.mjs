@@ -132,6 +132,8 @@ export function startTokenWatcher({
       profilesPath,
       sharedSlots: true,
       setLabels: (id, labels, name) => runner.updateAgent(id, { ...(name ? { name } : {}), labels }),
+      // idea-2821 labels-if (token-flag clears + key-only lead stamp writes), only when this runner client has it (as runner-hooks).
+      ...(typeof runner.updateLabelsIf === "function" ? { clearLabelsIf: (id, op) => runner.updateLabelsIf(id, op) } : {}),
       sendMessage: (id, text, opts) =>
         text === SOFT_FLAG_NUDGE && !opts ? sendLeadNotice(id, text) : opts ? runner.sendAgentPrompt(id, text, opts) : runner.sendAgentPrompt(id, text),
       createAgent: (p) =>
