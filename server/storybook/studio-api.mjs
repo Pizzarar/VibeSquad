@@ -281,7 +281,8 @@ export async function studioRequest({ key, action, query, resolve, read, signal 
   const root = path.join(repo, "studio");
   if (action === "path") return { project: key, supported: false, steps: [] };
 
-  const { seq, changed } = await gitWatch(root, since, { signature, signal });
+  // No debounce: the scoped poll bumps at most once per completed scan, so there is no event burst to coalesce.
+  const { seq, changed } = await gitWatch(root, since, { signature, signal, debounceMs: 0 });
   if (signal.aborted) return;
   if (fs.lstatSync(root, { throwIfNoEntry: false })?.isSymbolicLink()) fail(409, "unsafe studio directory");
   if (since && !changed) return { seq, changed };

@@ -24,6 +24,15 @@ for (let i = 0; i < DIRS; i++) fs.mkdirSync(path.join(studio, "assets", "d" + i)
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 
 const { studioRequest, clearStudioCache } = await import("../server/storybook/studio-api.mjs");
+const { _gitWatchWaiterCount } = await import("../server/git-watch.mjs");
+// Write only once the long poll is parked on the watch entry, so a pass proves the cursor bump woke it (not file presence).
+const attached = async () => {
+  const until = performance.now() + 10_000;
+  while (_gitWatchWaiterCount() !== 1) {
+    assert.ok(performance.now() < until, "long poll never attached");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+};
 const request = (action, since) => studioRequest({
   key: "bench", action, query: new URLSearchParams(since ? { since } : {}), resolve: async () => ({ repoPath: repo }),
   read: async () => ({}), signal: new AbortController().signal,
@@ -40,7 +49,7 @@ test("16,000-directory Studio: cold load and warm edits refresh within 3 seconds
   const times = [];
   for (const [edit, title] of [[source.replace("Sea Glass", "SEA GLASS"), "Collect SEA GLASS"], [source, "Collect Sea Glass"], [source.replace("Sea Glass", "SEA GLASS"), "Collect SEA GLASS"]]) {
     const waiting = request("index", seq);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await attached();
     const start = performance.now();
     fs.writeFileSync(quest, edit);
     const update = await waiting;
@@ -53,14 +62,16 @@ test("16,000-directory Studio: cold load and warm edits refresh within 3 seconds
   // Cold edit: first edit right after the watch started is covered above; also a creation after clearing the cache.
   clearStudioCache();
   const waiting = request("index", seq);
+  await attached();
   const coldEdit = performance.now();
   fs.writeFileSync(path.join(studio, "assets", "d7", "added.txt"), "x");
   const update = await waiting;
   times.push(Math.round(performance.now() - coldEdit));
+  assert.equal(update.changed, true);
   assert.ok(update.index.files.includes("studio/assets/d7/added.txt"));
   seq = update.seq;
   const removing = request("index", seq);
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await attached();
   const removed = performance.now();
   fs.rmSync(path.join(studio, "assets", "d7", "added.txt"));
   const gone = await removing;
