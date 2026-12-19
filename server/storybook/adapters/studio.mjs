@@ -686,12 +686,14 @@ async function writeCache(index, home, studioRoot) {
  * symbols and flags resolve to the first valid declaration in file order.
  * Edges preserve the source pointer and authored target even if resolution fails.
  */
-export async function loadStudioIndex({ repo, squad, studioDir = "studio", localWorktree = false,
+export async function loadStudioIndex({ repo, squad, studioDir = "studio", localWorktree = false, mainResolved = false,
   home = process.env.VIBESQUAD_HOME || path.join(os.homedir(), ".vibesquad") }) {
   if (typeof squad !== "string" || !/^[a-z0-9_-]{1,128}$/i.test(squad)) throw new Error("Invalid Storybook Squad ID");
-  const [main] = localWorktree ? [] : listRepoWorktrees(repo);
-  if (!localWorktree && (!main || main.bare)) throw new Error("Storybook Studio requires a main checkout");
-  const checkout = await fs.realpath(localWorktree ? repo : main.path);
+  // `mainResolved`: the caller already holds the main checkout path, so no git runs here.
+  const direct = localWorktree || mainResolved;
+  const [main] = direct ? [] : listRepoWorktrees(repo);
+  if (!direct && (!main || main.bare)) throw new Error("Storybook Studio requires a main checkout");
+  const checkout = await fs.realpath(direct ? repo : main.path);
   if (typeof studioDir !== "string" || path.win32.isAbsolute(studioDir) ||
       /^[a-z]:/i.test(studioDir) || studioDir.split(/[\\/]/).includes("..")) {
     throw new Error("Studio folder must be inside the main checkout");

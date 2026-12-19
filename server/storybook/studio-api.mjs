@@ -1,8 +1,7 @@
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { gitWatch } from "../git-watch.mjs";
-import { listRepoWorktrees } from "../team-worktrees.mjs";
 import { MAX_ENTRIES, studioAdapter } from "./adapters/studio.mjs";
 import { runChecks } from "./checks/index.mjs";
 
@@ -11,7 +10,6 @@ const snapshots = new Map();
 const MAX_SNAPSHOTS = 8;
 // Allow both loader inventories (story and dismissals) plus the root.
 const MAX_WATCH_ENTRIES = 2 * MAX_ENTRIES + 1;
-export const clearStudioCache = () => snapshots.clear();
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
 
 // Git's numstat misses same-length edits to dirty files. Sample metadata only,
@@ -23,43 +21,63 @@ const SIGNATURE_IO = 32;
 // Scans and the loader share the filesystem threadpool; a scan during a build
 // slows the build several times over. Hold the last value while a build for the
 // root runs: a mid-build edit differs from it, so the next scan still reports it.
+// A scan already in flight when a build starts stops at its next filesystem call.
 const building = new Map();
 const lastSignature = new Map();
+const held = (root) => building.get(root) > 0 && lastSignature.has(root);
+export const clearStudioCache = () => { snapshots.clear(); building.clear(); lastSignature.clear(); };
+// Test hooks: the signature walk, its scan budget, and the hold state.
+export const studioWatchInternals = { signature: (root, limit) => scan(root, limit), signatureHeld: signature, building, lastSignature };
+const STOP = Symbol("studio-scan-held");
 const digest = (value) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 async function signature(root) {
-  if (building.get(root) && lastSignature.has(root)) return lastSignature.get(root);
-  const value = await scan(root);
+  if (held(root)) return lastSignature.get(root);
+  let value;
+  try { value = await scan(root); } catch (error) {
+    if (error !== STOP) throw error;
+    return lastSignature.get(root);
+  }
   lastSignature.set(root, value);
   if (lastSignature.size > 64) lastSignature.delete(lastSignature.keys().next().value);
   return value;
 }
 
-async function scan(root) {
-  let remaining = MAX_WATCH_ENTRIES;
+async function scan(root, limit = MAX_WATCH_ENTRIES) {
+  let remaining = limit;
   let active = 0;
   const queue = [];
   const slot = async (task) => {
     while (active >= SIGNATURE_IO) await new Promise((resolve) => queue.push(resolve));
     active++;
-    try { return await task(); } finally { active--; queue.shift()?.(); }
+    try {
+      if (held(root)) throw STOP;
+      return await task();
+    } finally { active--; queue.shift()?.(); }
   };
   const take = () => { if (--remaining < 0) fail(413, "studio watch limit exceeded"); };
-  async function visit(file, depth) {
+  // Stream the listing: each entry is charged as it arrives, so a directory far
+  // larger than the budget stops at the budget rather than being buffered first.
+  const list = (file) => slot(async () => {
+    const dir = await fs.promises.opendir(file);
+    const found = [];
+    try {
+      for await (const entry of dir) { take(); found.push({ name: entry.name, link: entry.isSymbolicLink() }); }
+    } finally { await dir.close().catch(() => {}); }
+    return found;
+  });
+  async function visit(file, depth, link = false) {
     if (depth > 32) fail(413, "studio watch limit exceeded");
     try {
       const stat = await slot(() => fs.promises.lstat(file, { bigint: true }));
       const self = [file, String(stat.ino), String(stat.ctimeNs), String(stat.mtimeNs), String(stat.size)];
-      if (!stat.isDirectory()) return digest(self);
-      // One readdir is far cheaper than opendir+iterate+close per directory. At most
-      // SIGNATURE_IO listings are buffered at once, and the entry budget is charged
-      // before any child is visited.
-      const names = await slot(() => fs.promises.readdir(file));
-      for (let i = 0; i < names.length; i++) take();
-      names.sort();
+      // Symlinks and Windows junctions are leaves: their own metadata only, never the target.
+      if (link || stat.isSymbolicLink() || !stat.isDirectory()) return digest(self);
+      const entries = await list(file);
+      entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
       const children = [];
       // Chunks keep pending promises bounded for very wide directories.
-      for (let i = 0; i < names.length; i += 256) {
-        children.push(...await Promise.all(names.slice(i, i + 256).map((name) => visit(path.join(file, name), depth + 1))));
+      for (let i = 0; i < entries.length; i += 256) {
+        children.push(...await Promise.all(entries.slice(i, i + 256).map((e) => visit(path.join(file, e.name), depth + 1, e.link))));
       }
       return digest([self, children]);
     } catch (error) {
@@ -95,7 +113,7 @@ async function snapshot(repo, key, seq) {
   building.set(root, (building.get(root) ?? 0) + 1);
   const promise = (async () => {
     try {
-      const index = await studioAdapter.load({ repo, squad: key });
+      const index = await studioAdapter.load({ repo, squad: key, mainResolved: true });
       const findings = await runChecks(index, studioAdapter);
       return { index, findings };
     } finally {
@@ -150,13 +168,26 @@ function writeDismissal(repo, id, reason) {
     for (const ext of [".yaml", ".yml"]) {
       if (fs.lstatSync(path.join(dir, id + ext), { throwIfNoEntry: false })) fail(409, "dismissal already exists");
     }
-    // JSON is YAML 1.2. Exclusive creation also refuses hard links, dangling
-    // symlinks and a concurrent dismissal without touching the existing file.
-    fs.writeFileSync(path.join(dir, id + ".yaml"), JSON.stringify({ schemaVersion: 1, ...dismissed }) + "\n", { flag: "wx" });
+    // JSON is YAML 1.2. Write a complete private file, then publish it with a hard
+    // link: link() refuses an existing name (including links and dangling symlinks)
+    // without touching it, and readers never see a partial record. A concurrent
+    // request that loses the race gets 409 and the winner's file is intact.
+    const body = JSON.stringify({ schemaVersion: 1, ...dismissed }) + "\n";
+    const final = path.join(dir, id + ".yaml");
+    const temp = path.join(dir, "." + id + "." + process.pid + "." + randomBytes(6).toString("hex") + ".tmp");
+    fs.writeFileSync(temp, body, { flag: "wx" });
+    try {
+      try { fs.linkSync(temp, final); } catch (error) {
+        if (error.code === "EEXIST") fail(409, "dismissal already exists");
+        // Filesystems without hard links: exclusive create still never overwrites.
+        if (!["EPERM", "ENOTSUP", "EOPNOTSUPP", "EXDEV", "ENOSYS"].includes(error.code)) throw error;
+        fs.writeFileSync(final, body, { flag: "wx" });
+      }
+    } finally { fs.rmSync(temp, { force: true }); }
     return { id, dismissed };
   } catch (error) {
     if (error.status) throw error;
-    fail(409, "cannot create dismissal");
+    fail(409, error.code === "EEXIST" ? "dismissal already exists" : "cannot create dismissal");
   } finally {
     for (const fd of descriptors) fs.closeSync(fd);
   }
@@ -176,6 +207,20 @@ function questFindingNode(index, finding) {
   return { ...subject, recordKind: "quest", parent, data, location, deleted: quest.deleted };
 }
 
+// The main checkout from filesystem pointers alone: a request never spawns git.
+// `.git` is a directory (main), or a file `gitdir: <dir>` whose optional
+// `commondir` names the shared git dir; the main checkout holds that directory.
+async function mainCheckout(repoPath) {
+  const dot = path.join(repoPath, ".git");
+  if ((await fs.promises.lstat(dot)).isDirectory()) return repoPath;
+  const pointer = /^gitdir:\s*(.+?)\s*$/m.exec(await fs.promises.readFile(dot, "utf8"))?.[1];
+  if (!pointer) return;
+  const gitdir = path.resolve(repoPath, pointer);
+  const common = await fs.promises.readFile(path.join(gitdir, "commondir"), "utf8")
+    .then((text) => path.resolve(gitdir, text.trim()), () => gitdir);
+  return path.basename(common) === ".git" ? path.dirname(common) : undefined;
+}
+
 export async function studioRequest({ key, action, query, resolve, read, signal }) {
   const since = query.get("since");
   if (since !== null && (action !== "index" || !/^[a-z0-9]{1,48}:\d{1,16}$/.test(since))) fail(400, "invalid cursor");
@@ -186,8 +231,7 @@ export async function studioRequest({ key, action, query, resolve, read, signal 
   const project = await resolve();
   if (!project) fail(404, "unknown studio project");
   const { repoPath } = project;
-  const main = fs.lstatSync(path.join(repoPath, ".git")).isDirectory()
-    ? repoPath : listRepoWorktrees(repoPath)[0]?.path;
+  const main = await mainCheckout(repoPath);
   if (!main) fail(404, "missing main checkout");
   const repo = await fs.promises.realpath(main);
   const root = path.join(repo, "studio");
