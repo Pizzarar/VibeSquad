@@ -311,7 +311,7 @@ const SHELLS = ['bash', 'sh', 'zsh', 'dash', 'ksh'];
  * (runs echo). r7 H1: git is not on it (stdin words can be its subcommand or --output=; readOnlyGitWrite judges literal
  * words only); a Review runs git directly. r7 L1: grep's -O / --open-files-in-pager runs a pager, so it is refused, and
  * under xargs (stdin words could be options) grep needs a literal `--` first.
- * `parallel` is not unwrapped (a documented residual, docs/lanes/model-agnostic-ops/SPEC.md).
+ * `parallel` is not unwrapped: it is off REVIEW_COMMANDS, so a Review refuses it as unlisted (r11 L1).
  */
 export const WRAPPED_READ_COMMANDS = Object.freeze(['', 'cat', 'head', 'tail', 'wc', 'grep', 'egrep', 'fgrep', 'ls', 'stat', 'diff', 'cmp',
   'md5sum', 'sha1sum', 'sha256sum', 'sha512sum', 'basename', 'dirname', 'realpath', 'readlink', 'echo', 'true', 'false']);
@@ -444,6 +444,10 @@ function nodeTestRefused(args) {
 }
 const NPM_QUIET = ['-s', '--silent', '-q', '--quiet'];
 
+// Marks a bare-assignment refusal: sourceCommandRefusal returns it after the rest of the command, so a later statement's
+// more specific refusal (a write into the git path) is the one reported.
+const BARE_ASSIGN = '\u0000bare:';
+
 // The refusal for a read-only Review command off the allowlist (or with a write/exec option), or null.
 function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns, segEnv }, check, at, env) {
   const listed = `not on the read-only Review allowlist (${REVIEW_COMMANDS.join(', ')}; no exec wrappers but xargs). Ask your lead if you need it.`;
@@ -462,7 +466,7 @@ function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns, segEnv }, check,
   }
   // r11: a bare NAME=value (no command) stays set for the rest of the shell, so a later $NAME (or IFS splitting, PATH
   // lookup) is no longer what this scan read from env: refused. Keywords alone (`then`, `{`) run nothing.
-  if (!ws.length) return assigns.length ? `vs review read-only: refused a bare \`${assigns[0]}=\` assignment (it changes later commands this check reads from env). Spell the value out in each command.` : null;
+  if (!ws.length) return assigns.length ? `${BARE_ASSIGN}vs review read-only: refused a bare \`${assigns[0]}=\` assignment (it changes later commands this check reads from env). Spell the value out in each command.` : null;
   const word = ws[0].text;
   if (!REVIEW_COMMANDS.includes(cmd) || (word.includes('/') && !SYSTEM_BIN.test(word))) return `vs review read-only: \`${word.slice(0, 40) || '""'}\` is ${listed}`;
   const end = args.indexOf('--');
@@ -537,6 +541,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
   const subshells = [];
   let words = [];
   let redirect = false;
+  let bare = null; // r11: a bare NAME=value refusal, returned when nothing more specific is found
   for (const token of [...tokens, { type: 'op' }]) {
     if (check.dynamic && !['word', 'output', 'op'].includes(token.type)) return 'vs review read-only: refused a shell form this check cannot parse.';
     // idea-2900: a read-only Review skips `2>&1` / `>&-` (a descriptor, not a file); other policies judge it as before.
@@ -613,11 +618,12 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
     // idea-2900: past the write checks (their messages are more specific), a read-only Review runs only REVIEW_COMMANDS.
     if (check.dynamic) {
       const why = reviewAllowRefusal(cmd, args, ws, unwrapped, check, at, env);
-      if (why) return why;
+      if (why?.startsWith(BARE_ASSIGN)) bare ??= why.slice(BARE_ASSIGN.length);
+      else if (why) return why;
     }
     if (token.op === ')') cwd = subshells.pop() ?? cwd;
   }
-  return null;
+  return bare;
 }
 
 // Normalize native edit tools and ACP permission requests for both policies.

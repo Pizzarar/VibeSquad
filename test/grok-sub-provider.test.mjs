@@ -974,6 +974,8 @@ test('reviewToolRefusal idea-2897 (1219C-G grok r11): dynamic git words, the nes
     'IFS=-; cat a', 'x=-v; test $x a', 'X=1', 'for HOME in --pre=sh; do rg $HOME x; done', 'for PATH in ./b; do cat a; done',
     // a dynamic word reaching a literal-only check, a dynamic wrapper option
     "test $UNSET_X 'a[$(cat a)]'", '[ $UNSET_X a ]', 'xargs -n$UNSET_X cat', 'echo a | xargs -I$UNSET_X cat',
+    // L1: parallel is unlisted
+    'parallel cat ::: a', 'echo a | parallel cat',
   ];
   for (const command of sweep) assert.match(refuse(command) ?? '', /vs review read-only/, command);
   // Normal reviewer forms still run.
