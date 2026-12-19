@@ -29,7 +29,7 @@ import { StorybookGuide } from "./StorybookGuide";
 import { setGuideDismissed, shouldAutoOpenGuide, type GuideStep } from "./storybookGuideLogic";
 import { hasSessionError } from "./storybookMarksLogic";
 import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
-import { TEAMS, teamsSettledNow, useTeams } from "./teams";
+import { TEAMS, subscribeTeams, teamsSettledNow, useTeams } from "./teams";
 import { StudioWorkspace } from "./storybook/StudioWorkspace";
 import { storybookProjectFromSearch, storybookUrlWithProject } from "./storybook/studioGraphModel";
 import "./storybook.css";
@@ -135,8 +135,25 @@ const PROBE_REPROBE_MS = 5000;
 const probeSubs = new Set<() => void>();
 const subscribeProbe = (cb: () => void) => { probeSubs.add(cb); return () => { probeSubs.delete(cb); }; };
 const probeEmit = () => probeSubs.forEach((f) => f());
+// Until the registry settles a Studio Squad can look like an EFI one; probing then would HEAD the EFI route and cache its 404.
+// Probes requested before that wait here and run once the registry settles (Studio Squads then skip the probe).
+const deferredProbes = new Set<string>();
+let stopDeferredProbes: (() => void) | null = null;
+function deferProbe(projectId: string): void {
+  deferredProbes.add(projectId);
+  stopDeferredProbes ??= subscribeTeams(() => {
+    if (!teamsSettledNow()) return;
+    stopDeferredProbes?.();
+    stopDeferredProbes = null;
+    const ids = [...deferredProbes];
+    deferredProbes.clear();
+    for (const id of ids) probeStorybook(id);
+    probeEmit();
+  });
+}
 /** Known-missing probe (UX R18 m6): true once a project is known to have no Storybook (404), so the ⋯ menu can hide. */
 export function probeStorybook(projectId: string): boolean {
+  if (!teamsSettledNow()) { deferProbe(projectId); return false; }
   if (studioEnabledFor(projectId)) return false;
   if (!probe.has(projectId)) {
     probe.set(projectId, "unknown");

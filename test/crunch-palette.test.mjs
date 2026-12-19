@@ -58,7 +58,7 @@ test("M2: Storybook target wins over the cockpit Squad, except on a bug-tester d
 test("n2: Settings jump focuses the Crunch checkbox inside the flashed row", () => {
   const log = [];
   const box = { focus: (o) => log.push(["focus", o]) };
-  const row = { getAttribute: () => null, setAttribute: (k) => log.push(["set", k]), removeAttribute() {}, click() {}, scrollIntoView: () => log.push(["scroll"]), querySelector: (s) => (s === "[data-crunch-check]" ? box : null) };
+  const row = { getAttribute: () => null, setAttribute: (k) => log.push(["set", k]), removeAttribute() {}, click() {}, scrollIntoView: () => log.push(["scroll"]), querySelector: (s) => (s === "[data-setting-focus]" ? box : null) };
   assert.equal(flashSettingTarget({ querySelector: () => row }, "crunch-mode", 1), true);
   assert.deepEqual(log.map((l) => l[0]), ["scroll", "focus", "set"]);
   // a row without the checkbox (every other setting) is untouched

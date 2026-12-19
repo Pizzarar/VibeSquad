@@ -109,6 +109,18 @@ test("Init names starter collisions instead of calling them already initialized"
   assert.equal((await call("init", 409, owner, {})).error, "Studio is already initialized.");
 });
 
+test("a directory named studio.yaml is not initialized and Init names it", async () => {
+  const { call, studio } = fixture("initdir");
+  fs.rmSync(studio, { recursive: true });
+  fs.mkdirSync(path.join(studio, "studio.yaml"), { recursive: true });
+  assert.equal((await call("index")).initialized, false);
+  const blocked = await call("init", 409, owner, {});
+  assert.equal(blocked.error, "Could not create Studio: studio/studio.yaml is not a regular file. Move it aside, then retry.");
+  fs.rmSync(path.join(studio, "studio.yaml"), { recursive: true });
+  await call("init", 200, owner, {});
+  assert.equal((await call("index")).initialized, true);
+});
+
 test("Init keeps unexpected failures generic and permission failures specific", async () => {
   const { initError } = await import("../server/storybook/studio-api.mjs");
   const fresh = () => ({ present: true, initialized: false });

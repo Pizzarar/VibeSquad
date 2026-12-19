@@ -5,7 +5,6 @@ import {
   dialogueRootsFor,
   EMPTY_STUDIO_GRAPH_FILTERS,
   studioDeepLink,
-  studioFilterOptions,
   studioGraphAllowed,
   studioNodeMatchesFilters,
   storybookProjectFromSearch,
@@ -31,6 +30,7 @@ type Props = {
 const label = (key: string) => key.replace(/([a-z])([A-Z])/g, "$1 $2").replace(/[-_]+/g, " ").trim().replace(/^./, c => c.toUpperCase());
 const SEVERITY_RANK: Record<string, number> = { error: 0, warn: 1, info: 2 };
 const bySeverity = (a: StudioFinding, b: StudioFinding) => (SEVERITY_RANK[a.severity] ?? 3) - (SEVERITY_RANK[b.severity] ?? 3);
+// Dialogue nodes often carry only `text`; show it rather than the internal node key (e.g. "start").
 const titleOf = (node: StudioNode) => String(node.data.title || node.data.name || node.data.text || node.id.split("#").at(-1));
 // First retry after an index error, doubling to the cap while errors continue.
 const STUDIO_POLL_RETRY_MS = 2_000;
@@ -56,7 +56,22 @@ const category = (node: StudioNode) =>
   node.kind === "quest" ? String(node.data.act || "Quests") :
   node.kind === "dialogue" ? "Dialogues" : node.kind === "flag" ? "Flags" : "Entities";
 
-type OutlineEntry = { id: string; title: string; search: string; children: { id: string; title: string }[] };
+// PR22 outline filters (PLAN_V1 "Left: outline"): act, faction, area, speaker.
+const FACETS = ["act", "faction", "area", "speaker"] as const;
+type Facet = typeof FACETS[number];
+type Facets = Record<Facet, string[]>;
+const FACET_LABEL: Record<Facet, [string, string]> = {
+  act: ["Act", "All acts"], faction: ["Faction", "All factions"], area: ["Area", "All areas"], speaker: ["Speaker", "All speakers"],
+};
+const scalar = (value: unknown) => typeof value === "string" || typeof value === "number" ? [String(value)] : [];
+function facetsOf(node: StudioNode, children: StudioNode[]): Facets {
+  const dialogueSpeakers = node.kind === "dialogue" ? children.flatMap(child => scalar(child.data.speaker)) : [];
+  return {
+    act: scalar(node.data.act), faction: scalar(node.data.faction), area: scalar(node.data.area),
+    speaker: [...new Set([...scalar(node.data.speaker), ...dialogueSpeakers])],
+  };
+}
+type OutlineEntry = { id: string; title: string; search: string; facets: Facets; children: { id: string; title: string }[] };
 const outlineTitles = (groups: Map<string, OutlineEntry[]>) => {
   const titles = new Map<string, string>();
   for (const entries of groups.values()) for (const entry of entries) {
@@ -86,7 +101,7 @@ function buildOutline(items: Record<string, StudioNode>, flags: Record<string, S
       }
     }
     groups.get(group)?.push({
-      id: node.id, title: titleOf(node),
+      id: node.id, title: titleOf(node), facets: facetsOf(node, children.get(node.id) ?? []),
       search: [node.id, titleOf(node), group, node.data.area, node.data.faction, node.data.speaker,
         ...nested.flatMap(child => [child.id, child.title])].join(" ").toLowerCase(),
       children: nested,
@@ -99,10 +114,11 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
   const [index, setIndex] = useState<StudioIndex | null>(null);
   const [refresh, setRefresh] = useState(0);
   const [indexError, setIndexError] = useState("");
+  // A deep link's ?node= is applied by the deep-link effect below once the index can open it.
   const [selected, setSelected] = useState("");
   const [search, setSearch] = useState("");
   const [brokenOnly, setBrokenOnly] = useState(false);
-  const [facets, setFacets] = useState({ act: "", faction: "", area: "", speaker: "" });
+  const [facets, setFacets] = useState<Record<Facet, string>>({ act: "", faction: "", area: "", speaker: "" });
   const [scene, setScene] = useState<StudioGraphScene>({ kind: "quests" });
   const [filtersOpen, setFiltersOpen] = useState(() => !isPhone());
   const [graphRequest, setGraphRequest] = useState<StudioGraphRequest | null>(null);
@@ -132,8 +148,10 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
     const controller = new AbortController();
     // Abortable backoff so a transient error keeps polling instead of waiting for a manual Retry.
     const pause = (ms: number) => new Promise<void>(resolve => {
-      const timer = setTimeout(resolve, ms);
-      controller.signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      const onAbort = () => { clearTimeout(timer); resolve(); };
+      // Drop the abort listener when the timer fires so repeated backoffs do not pile listeners on the signal.
+      const timer = setTimeout(() => { controller.signal.removeEventListener("abort", onAbort); resolve(); }, ms);
+      controller.signal.addEventListener("abort", onAbort, { once: true });
     });
     const poll = async () => {
       let seq = "";
@@ -198,26 +216,36 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
   const graphFilters = useMemo<StudioGraphFilters>(() => ({
     ...EMPTY_STUDIO_GRAPH_FILTERS, query: search, brokenOnly, ...facets,
   }), [search, brokenOnly, facets]);
-  const filterOptions = useMemo(() => index ? {
-    act: studioFilterOptions(index.index, "act"),
-    faction: studioFilterOptions(index.index, "faction"),
-    area: studioFilterOptions(index.index, "area"),
-    speaker: studioFilterOptions(index.index, "speaker"),
-  } : { act: [], faction: [], area: [], speaker: [] }, [index]);
   const activeFacets = Object.values(facets).filter(Boolean).length;
   const scoped = scope === "selection" && activeId
     ? findings.filter(finding => finding.subject.id === activeId || isChildOf(finding.subject.id, activeId))
     : findings;
   const query = search.trim().toLowerCase();
+  const facetOptions = useMemo(() => {
+    const options = Object.fromEntries(FACETS.map(facet => [facet, new Set<string>()])) as Record<Facet, Set<string>>;
+    for (const entries of groups.values()) for (const entry of entries) for (const facet of FACETS) {
+      for (const value of entry.facets[facet]) options[facet].add(value);
+    }
+    return Object.fromEntries(FACETS.map(facet => [facet, [...options[facet]].sort((a, b) =>
+      a.localeCompare(b, undefined, { numeric: true }))])) as Facets;
+  }, [groups]);
+  const facetActive = activeFacets > 0;
+  const facetMatch = (entry: OutlineEntry) => FACETS.every(facet => !facets[facet] || entry.facets[facet].includes(facets[facet]));
   const visibleGroups = [...groups].map(([group, entries]) => ({
     group, entries: entries.filter(entry => {
       if (!entry.search.includes(query)) return false;
       // The open card's row stays listed even when "With findings" or a facet would hide it.
       if (entry.id === activeId || isChildOf(activeId, entry.id)) return true;
+      // Facets come from the outline entry so a speaker on a single node counts for its dialogue.
+      if (!facetMatch(entry)) return false;
       const node = index?.index.symbols[entry.id] ?? index?.index.flags[entry.id];
-      return !node || studioNodeMatchesFilters(node, { ...graphFilters, query: "" }, findings);
+      return !node || studioNodeMatchesFilters(node, { ...EMPTY_STUDIO_GRAPH_FILTERS, brokenOnly }, findings);
     }),
   })).filter(({ entries }) => entries.length);
+  const facetText = (value: string) => {
+    const entity = index?.index.symbols[value];
+    return entity ? titleOf(entity) : value;
+  };
   useEffect(() => {
     // Reveal the active row inside the outline's own scroll box only; on phone the list is not capped and the page scroll
     // belongs to the card (an outline tap brings the card into view).
@@ -406,12 +434,12 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
               <details className="studio-filters" open={filtersOpen} onToggle={event => setFiltersOpen(event.currentTarget.open)}>
               <summary>Filters{activeFacets > 0 && <span className="sb-count">{activeFacets}</span>}</summary>
               <div className="studio-filter-grid">
-                {(["act", "faction", "area", "speaker"] as const).map(key => <label key={key}>
-                  <span>{label(key)}</span>
-                  <select aria-label={`Filter by ${label(key)}`} value={facets[key]} onChange={event =>
-                    setFacets(current => ({ ...current, [key]: event.target.value }))}>
-                    <option value="">All</option>
-                    {filterOptions[key].map(value => <option key={value} value={value}>{value}</option>)}
+                {FACETS.map(facet => <label key={facet}>
+                  <span>{FACET_LABEL[facet][0]}</span>
+                  <select value={facets[facet]} disabled={!facetOptions[facet].length && !facets[facet]} onChange={event =>
+                    setFacets(current => ({ ...current, [facet]: event.target.value }))}>
+                    <option value="">{FACET_LABEL[facet][1]}</option>
+                    {facetOptions[facet].map(value => <option key={value} value={value}>{facetText(value)}</option>)}
                   </select>
                 </label>)}
               </div>
@@ -434,13 +462,13 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
                         </li>)}</ul>}
                     </li>)}</ul></section>,
                 )}
-                {unreadable.length > 0 && !query && <section><h4>Unreadable files</h4><ul>{unreadable.map(finding =>
+                {unreadable.length > 0 && !query && !facetActive && <section><h4>Unreadable files</h4><ul>{unreadable.map(finding =>
                   <li key={finding.location!.file}>
                     <button className="studio-outline-button studio-unreadable" onClick={() => { setScope("project"); setDrawer(true); }}>
                       <span className="sb-err">NAR010</span> {finding.location!.file}
                     </button>
                   </li>)}</ul></section>}
-                {groups.size > 0 && !visibleGroups.length && !unreadable.length && <p>No matching items.</p>}
+                {groups.size > 0 && !visibleGroups.length && (!unreadable.length || query || facetActive) && <p>No matching items.</p>}
               </div>
             </aside>
             {graphEnabled && !index.truncated && <Suspense fallback={<section className="studio-panel studio-graph-panel" role="status">Loading graph…</section>}>
@@ -511,7 +539,7 @@ function StudioCard({ projectId, id, seq, canOpen, onSelect, title, findings }: 
   title?: string; findings: StudioFinding[];
 }) {
   const [result, setResult] = useState<{ id: string; card?: StudioCard; error?: string } | null>(null);
-  const [copyStatus, setCopyStatus] = useState("");
+  const [copyStatus, setCopyStatus] = useState<"" | "copied" | "failed">("");
   useEffect(() => setCopyStatus(""), [id]);
   useEffect(() => {
     const controller = new AbortController();
@@ -535,15 +563,18 @@ function StudioCard({ projectId, id, seq, canOpen, onSelect, title, findings }: 
       <a className="sb-btn studio-deep-link" data-testid="studio-deep-link" href={deepLink}>Deep link</a>
       <button className="sb-btn" type="button" onClick={async () => {
         try {
+          // Clipboard is unavailable on plain-http LAN pages; the link is then shown for manual copy.
           if (!navigator.clipboard) throw new Error("Clipboard unavailable");
           await navigator.clipboard.writeText(deepLink);
-          setCopyStatus("Copied");
+          setCopyStatus("copied");
         } catch {
-          setCopyStatus("Copy unavailable — use the link");
+          setCopyStatus("failed");
         }
       }}>Copy deep link</button>
-      {copyStatus && <span className="studio-copy-status" role="status">{copyStatus}</span>}
+      <span className="studio-copy-status" role="status">{copyStatus === "copied" ? "✓ Copied" : ""}</span>
     </div>
+    {copyStatus === "failed" && <label className="studio-link">Couldn’t copy. Select the link:
+      <input readOnly value={deepLink} onFocus={event => event.currentTarget.select()} autoFocus /></label>}
     {typeof node.data.text === "string" && <blockquote className="sb-quote">{node.data.text}</blockquote>}
     {fields.length > 0 && <dl className="studio-fields">{fields.map(([key, value]) =>
       <div key={key}><dt>{label(key)}</dt><dd><FieldValue value={value} /></dd></div>,

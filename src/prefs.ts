@@ -531,7 +531,7 @@ export function flashSettingTarget(root: { querySelector(sel: string): unknown }
   if (!el) return false;
   if (el.getAttribute("role") === "tab" && el.getAttribute("aria-selected") !== "true") el.click();
   el.scrollIntoView?.({ block: "center" });
-  (el as FlashEl & { querySelector?: (s: string) => { focus?: (o?: { preventScroll?: boolean }) => void } | null }).querySelector?.("[data-crunch-check]")?.focus?.({ preventScroll: true }); // UX R26c n2: Crunch row focuses its checkbox
+  (el as FlashEl & { querySelector?: (s: string) => { focus?: (o?: { preventScroll?: boolean }) => void } | null }).querySelector?.("[data-setting-focus]")?.focus?.({ preventScroll: true }); // UX R26c n2: rows with a checkbox (Crunch, Studio) focus it
   el.setAttribute("data-flash", "");
   setTimeout(() => el.removeAttribute("data-flash"), ms);
   return true;

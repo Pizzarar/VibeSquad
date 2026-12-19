@@ -191,15 +191,22 @@ export async function studioRequest({ key, action, query, resolve, read, signal 
     const directory = fs.lstatSync(root, { throwIfNoEntry: false });
     if (directory && !directory.isDirectory()) fail(409, "unsafe studio directory");
     const present = Boolean(directory);
+    // Only a regular config file counts: the loader cannot read a directory or link named studio.yaml.
+    const configs = present ? ["studio.yaml", "studio.yml"].map(name =>
+      ({ name, entry: fs.lstatSync(path.join(root, name), { throwIfNoEntry: false }) })).filter(({ entry }) => entry) : [];
     return {
       present,
-      initialized: present && ["studio.yaml", "studio.yml"].some(name =>
-        fs.lstatSync(path.join(root, name), { throwIfNoEntry: false })),
+      initialized: configs.some(({ entry }) => entry.isFile()),
+      blockedConfig: configs.find(({ entry }) => !entry.isFile())?.name ?? null,
     };
   };
   if (action === "status") return { present: directoryStatus().present };
   if (action === "init") {
-    if (directoryStatus().initialized) fail(409, "Studio is already initialized.");
+    const status = directoryStatus();
+    if (status.initialized) fail(409, "Studio is already initialized.");
+    if (status.blockedConfig) {
+      throw exposed(409, `Could not create Studio: studio/${status.blockedConfig} is not a regular file. Move it aside, then retry.`);
+    }
     if (signal.aborted) return;
     try {
       return await initStudio(repo);
