@@ -142,12 +142,6 @@ export function decisionFromEntries(
 export const approvalText = (d: Pick<Decision, "action">): string => `Approved: ${d.action}. Go ahead.`;
 export const alternativeText = (alt: string): string => `Not the recommended fix. Do this instead: ${alt}`;
 
-/** True while the agent still carries an un-cleared needs-you label, current or legacy key. */
-export function hasActiveNeedsYou(labels: Record<string, string> | undefined, legacyKey: string): boolean {
-  const live = (k: string) => !!labels?.[k] && labels[k] !== "cleared";
-  return live("needs-you") || live(legacyKey);
-}
-
 /** Cap explicit and legacy answer questions among the open cards in the current feed. */
 export function splitCreativeQuestions<T extends { squad: string; kind?: string; lean?: string; ts: number }>(
   items: readonly T[],

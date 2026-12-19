@@ -10,7 +10,7 @@ import { runnerReloadTimeline } from "./runnerBridge";
 import { AgentTitleEdit } from "./QuickWinsUi";
 import { isImeComposing, shouldComposerSubmit } from "./IdeaInbox";
 import { ConfirmButton, ago, shortPath, useTick } from "./ui";
-import { LEGACY_NEEDS_LABEL } from "./userName";
+import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 import { AGENT_TYPE_LABEL, TEAMS, isHubLaneId, kindOf } from "./teams";
 import { findLaneInRegistry, formatDisplayTitle, isRetiredAgent } from "./identity";
 import type { AgentType } from "./teams";
@@ -136,9 +136,7 @@ function BoringAgentHeaderBody({ p, cfg }: { p: BoringAgentHeaderProps; cfg: Ret
     };
   }, [menuOpen]);
 
-  const needsYouFlagged =
-    (!!labels["needs-you"] && labels["needs-you"] !== "cleared") ||
-    (!!labels[LEGACY_NEEDS_LABEL] && labels[LEGACY_NEEDS_LABEL] !== "cleared");
+  const needsYouFlagged = !!ownerNeedsYouOf(labels); // idea-2821: shared reader, never a lead token flag
   const isUnreadOrAttention =
     isMarkedUnread(agent.id) ||
     needsYouFlagged ||

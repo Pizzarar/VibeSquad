@@ -1240,6 +1240,7 @@ writeFileSync(
 );
 const hdrCode = transformSync("BoringAgentHeader.tsx", d3src("BoringAgentHeader.tsx"), { lang: "tsx", jsx: { runtime: "classic" } })
   .code.replace(/^/, `import React from ${JSON.stringify(reactUrl)};\n`)
+  .replace(/from "\.\.\/server\/([\w-]+\.mjs)"/g, (_m, f) => `from ${JSON.stringify(serverUrl(f))}`)
   .replace(/from "react"/g, `from ${JSON.stringify(reactUrl)}`)
   .replace(/from "\.\/(\w+)"/g, (_m, n) => `from "./${n}.mjs"`);
 writeFileSync(join(hdrDir, "BoringAgentHeader.mjs"), hdrCode);

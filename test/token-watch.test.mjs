@@ -36,8 +36,18 @@ function makeRunner() {
     async updateAgent(id, { name, labels }) {
       const a = agents.get(id);
       if (!a) return;
-      if (labels) a.labels = { ...labels };
+      if (labels) a.labels = { ...a.labels, ...labels }; // the runner merges a labels patch per key (runner/fold-index.mjs)
       if (name) a.title = name;
+    },
+    // idea-2821: Runner.updateLabelsIf semantics (compare-and-set in one step).
+    async updateLabelsIf(id, { labels, ifLabels }) {
+      const a = agents.get(id);
+      if (!a) throw new Error(`no such agent ${id}`);
+      for (const [k, allowed] of Object.entries(ifLabels)) {
+        if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
+      }
+      a.labels = { ...a.labels, ...labels };
+      return { applied: true };
     },
     async sendAgentPrompt(id, text, opts) {
       sent.push({ id, text, ...(opts?.steerOnly ? { steerOnly: true } : {}) });
@@ -73,7 +83,7 @@ const lead = (id) => ({ id, title: "★ L1", status: "idle", cwd: "/x", labels: 
 const buddy = (id) => ({ id, title: "Buddy", status: "idle", labels: { role: "brainstorm", team: "t", lane: "l" } });
 const worker = (id) => ({ id, title: "w", status: "idle", labels: { role: "worker", team: "t", lane: "l" } });
 
-test("lead: one soft nudge + needs-you at 100k without compacting, none again after restart", async () => {
+test("lead: one soft nudge (no owner needs-you, idea-2821) at 100k without compacting, none again after restart", async () => {
   const rootDir = makeRoot();
   const r = makeRunner();
   const attempts = [];
@@ -90,7 +100,8 @@ test("lead: one soft nudge + needs-you at 100k without compacting, none again af
   assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
   assert.equal(r.sent[0].steerOnly, true, "idea-353: the 100k wrap-up first tries a steer (joins an open turn, no new turn)");
   assert.equal(r.agents.get("rn-lead").labels["handoff-flagged"], "1");
-  assert.equal(r.agents.get("rn-lead").labels["needs-you"], "Lead at 100k+ tokens: wrap up and hand off at a good stopping point");
+  assert.equal(r.agents.get("rn-lead").labels["needs-you"], undefined, "idea-2821: the flag is a lead nudge, never an owner needs-you card");
+  assert.equal(r.agents.get("rn-lead").labels["needs-you-reason"], undefined);
   // server restart: new watcher over the same labels, roster replay + more usage
   w.stop();
   w = startTokenWatcher({ runner: r, rootDir, compactor });
@@ -222,6 +233,9 @@ test("Root cause: a lead whose handoff-flagged/needs-you were pre-set by the bro
   await tick();
   assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
   assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
+  // idea-2821 rn-08e4ba642d0b: an unstamped flag (no needs-you-at) on a live lead is left for the retire / sweep clear (a
+  // re-raise would look identical); the Desk never shows it meanwhile.
+  assert.equal(r.agents.get("rn-lead").labels["needs-you"], "Lead at 150k+ tokens: wrap up and hand off at a good stopping point");
   w.stop();
 });
 

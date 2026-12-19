@@ -43,16 +43,28 @@ function makeRunner(mode = "ok") {
   const sent = [];
   const created = [];
   const labelWrites = [];
+  const labelIfWrites = [];
   const listeners = new Set();
   let seq = 0;
   const runner = {
-    mode, okAfter: 40_000, agents, sent, created, labelWrites,
+    mode, okAfter: 40_000, agents, sent, created, labelWrites, labelIfWrites,
     subscribeEvents(l) { listeners.add(l); return () => listeners.delete(l); },
     emit(ev) { for (const l of listeners) l(ev); },
     async updateAgent(id, { labels }) {
       const a = agents.get(id);
       labelWrites.push({ id, labels: { ...labels } });
       if (a && labels) a.labels = { ...a.labels, ...labels };
+    },
+    // idea-2821: Runner.updateLabelsIf semantics (compare-and-set in one step); applied writes go to labelIfWrites.
+    async updateLabelsIf(id, { labels, ifLabels }) {
+      const a = agents.get(id);
+      if (!a) throw new Error(`no such agent ${id}`);
+      for (const [k, allowed] of Object.entries(ifLabels)) {
+        if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
+      }
+      a.labels = { ...a.labels, ...labels };
+      labelIfWrites.push({ id, labels: { ...labels }, ifLabels });
+      return { applied: true };
     },
     async sendAgentPrompt(id, text) {
       sent.push({ id, text });
@@ -423,8 +435,9 @@ test("tracker: re-arm needs a real drop -- 25% under the tried stage as well as 
 test("lead: an ok compaction clears the stale 100k soft flag (needs-you trio, handoff-nudged/-flagged, flagged150); the next crossing nudges again", async () => {
   const { r, w, compactLogs } = setup("over");
   r.agents.set("rn-l", lead("rn-l"));
-  await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l")); // still over -> nudge + needs-you
-  assert.equal(r.agents.get("rn-l").labels["needs-you"], SOFT_FLAG_REASON);
+  await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l")); // still over -> nudge (idea-2821: no needs-you)
+  assert.equal(r.agents.get("rn-l").labels["needs-you"], undefined);
+  r.agents.set("rn-l", { ...r.agents.get("rn-l"), labels: { ...r.agents.get("rn-l").labels, "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" } }); // an older build's flag
   r.mode = "ok";
   await step(r, "rn-l", AUTO + 5, () => compactLogs() >= 2 && r.agents.get("rn-l").labels["handoff-nudged"] === "" && !compactPending.has("rn-l")); // 250k stage compacts ok
   let l = r.agents.get("rn-l").labels;
@@ -439,14 +452,18 @@ test("lead: an ok compaction clears the stale 100k soft flag (needs-you trio, ha
 
 test("lead: re-arm clears the soft flag too, but never an owner-facing needs-you that is not the soft flag's", async () => {
   const { r, w } = setup("ok");
-  r.agents.set("rn-l", lead("rn-l", { [COMPACT_STAGE_LABEL]: String(FLAG), [COMPACT_COUNT_LABEL]: "1", "handoff-nudged": "1", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON }));
+  r.agents.set("rn-l", lead("rn-l", { [COMPACT_STAGE_LABEL]: String(FLAG), [COMPACT_COUNT_LABEL]: "1", "handoff-nudged": "1", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" }));
   r.agents.set("rn-m", lead("rn-m", { [COMPACT_STAGE_LABEL]: String(FLAG), [COMPACT_COUNT_LABEL]: "1", "handoff-nudged": "1", "needs-you": "pick a schema", ord: "2" }));
   await step(r, "rn-l", 40_000, () => r.agents.get("rn-l").labels["handoff-nudged"] === "");
   await step(r, "rn-m", 40_000, () => r.agents.get("rn-m").labels["handoff-nudged"] === "");
   assert.deepEqual([r.agents.get("rn-l").labels["needs-you"], r.agents.get("rn-l").labels["handoff-nudged"]], ["", ""]);
   assert.deepEqual([r.agents.get("rn-m").labels["needs-you"], r.agents.get("rn-m").labels["handoff-nudged"]], ["pick a schema", ""]);
-  const rearm = r.labelWrites.find((x) => x.id === "rn-m").labels;
-  assert.equal(COMPACT_COUNT_LABEL in rearm, false); // a patch: the count is never written back from a snapshot
+  // The lead re-arm patch goes through labels-if, pinned on the role read (rn-1a3f39c65dcf: never a snapshot, never a role).
+  const rearm = r.labelIfWrites.find((x) => x.id === "rn-m" && COMPACT_STAGE_LABEL in x.labels);
+  assert.equal(COMPACT_COUNT_LABEL in rearm.labels, false); // a patch: the count is never written back from a snapshot
+  assert.equal("role" in rearm.labels, false);
+  assert.deepEqual(rearm.ifLabels.role, ["lead"]);
+  assert.equal(r.labelWrites.some((x) => x.id === "rn-m" && "role" in x.labels), false);
   w.stop();
 });
 

@@ -1,5 +1,5 @@
 import { createContext, useContext, useEffect, useRef, useState, useSyncExternalStore } from "react";
-import { alternativeText, approvalText, decisionFromEntries, hasActiveNeedsYou, type DecisionOffer } from "./decisionLogic";
+import { alternativeText, approvalText, decisionFromEntries, type DecisionOffer } from "./decisionLogic";
 import { dismissDecision, dismissedVersion, isDecisionDismissed, subscribeDismissed } from "./pinActions";
 import { clearNeedsYou, getPaseoState, sendMessage } from "./paseo";
 import { AgentContextChip } from "./ContextChip";
@@ -7,7 +7,8 @@ import { openContextAnswer } from "./chatContext";
 import { messageSource } from "./contextChipLogic";
 import { openBuddy } from "./phoneCockpitLogic";
 import { createSendLock, tryAcquire } from "./sendGuard";
-import { LEGACY_NEEDS_LABEL, useDeviceRole, useLocalReadOnly } from "./userName";
+import { useDeviceRole, useLocalReadOnly } from "./userName";
+import { ownerNeedsYouOf } from "../server/token-flag-text.mjs";
 
 // E2: one-tap Overlord escalation. "pin" sits above the Overlord chat on the phone; "inline" replaces the raw fence in the Timeline.
 // Both share one dismissal id, so acting on either hides both (and on every device, via the dismissed-cards store).
@@ -19,7 +20,8 @@ export const ChatDecisionContext = createContext<{ hasHeader: boolean; pinnedAns
 async function sendAndClear(agentId: string, text: string): Promise<void> {
   await sendMessage(agentId, text);
   const agent = getPaseoState().agents.get(agentId);
-  if (agent && hasActiveNeedsYou(agent.labels as Record<string, string> | undefined, LEGACY_NEEDS_LABEL)) await clearNeedsYou(agent, { optimistic: true }).catch(() => undefined);
+  // idea-2821: shared owner needs-you reader (snoozed included); a lead token flag is never cleared by this unpinned write.
+  if (agent && ownerNeedsYouOf(agent)) await clearNeedsYou(agent, { optimistic: true }).catch(() => undefined);
 }
 
 export function DecisionCard({ agentId, offer, variant = "pin", answered = false }: Props) {

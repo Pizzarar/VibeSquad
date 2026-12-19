@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { sharedRunnerBackend } from "./backend/index.mjs";
 import { LEGACY_NEEDS_LABEL, clearConfigWarning, loadUserSettings, readJsonFileWithBom } from "./user-settings.mjs";
+import { ownerNeedsYouOf } from "./token-flag-text.mjs";
 
 const REPO_ROOT = resolve(import.meta.dirname, "..");
 
@@ -444,10 +445,11 @@ export function evaluateAgentTransition(prev, next, dedupeSet) {
     }
   }
 
-  // 2. labels["needs-you"] transitions (legacy alias still read)
-  const needsYou = String(labels["needs-you"] ?? labels[LEGACY_NEEDS_LABEL] ?? "").trim();
-  const prevNeedsYou = String(prevLabels["needs-you"] ?? prevLabels[LEGACY_NEEDS_LABEL] ?? "").trim();
-  if (needsYou && needsYou !== "cleared" && needsYou !== prevNeedsYou) {
+  // 2. owner needs-you label transitions (legacy alias still read). idea-2821: the shared reader (ownerNeedsYouOf), so an older
+  // build's lead token flag never pages the owner, even on an unseeded upsert.
+  const needsYou = ownerNeedsYouOf(labels)?.value ?? "";
+  const prevNeedsYou = ownerNeedsYouOf(prevLabels)?.value ?? "";
+  if (needsYou && needsYou !== prevNeedsYou) {
     const userName = loadUserSettings().userName;
     emitOnce(`needs-you:${needsYou}`, {
       title: `VibeSquad · Needs ${userName}`,
@@ -488,8 +490,8 @@ export function watchRunnerTransitions(runner, { dedupeSet = new Set(), notify =
   const seed = (agent) => {
     agentsById.set(agent.id, agent);
     for (const p of Array.isArray(agent.pendingPermissions) ? agent.pendingPermissions : []) dedupeSet.add(`${agent.id}::perm:${String(p?.id ?? p?.toolName ?? "perm")}`);
-    const needsYou = String(agent.labels?.["needs-you"] ?? agent.labels?.[LEGACY_NEEDS_LABEL] ?? "").trim();
-    if (needsYou && needsYou !== "cleared") dedupeSet.add(`${agent.id}::needs-you:${needsYou}`);
+    const needsYou = ownerNeedsYouOf(agent)?.value;
+    if (needsYou) dedupeSet.add(`${agent.id}::needs-you:${needsYou}`);
   };
   return runner.subscribeEvents((ev) => {
     if (ev.kind === "roster") {
