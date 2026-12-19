@@ -21,6 +21,8 @@ func _ready() -> void:
 	var path: String = str(ProjectSettings.get_setting(SETTING_PATH, DEFAULT_PATH))
 	if FileAccess.file_exists(path):
 		load_file(path)
+	else:
+		_fail("story file not found: %s (run `vs story build`)" % path)
 
 
 ## Loads a compiled story file. Returns true on success; on failure keeps the prior data and sets last_error.
@@ -38,6 +40,10 @@ func load_json(text: String) -> bool:
 	var data: Dictionary = parsed
 	if int(data.get("schemaVersion", 0)) != SUPPORTED_SCHEMA:
 		return _fail("unsupported schemaVersion %s" % str(data.get("schemaVersion")))
+	# Validate every table before assigning any, so a bad file never leaves half-loaded state.
+	for key in ["quests", "dialogues", "entities", "flags"]:
+		if typeof(data.get(key, {})) != TYPE_DICTIONARY:
+			return _fail("story JSON field '%s' is not an object" % key)
 	quests = data.get("quests", {})
 	dialogues = data.get("dialogues", {})
 	entities = data.get("entities", {})

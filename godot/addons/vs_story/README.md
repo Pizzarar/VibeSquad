@@ -7,3 +7,5 @@
 3. `StoryDB` reads `res://story.json` at startup (override with the project setting `vs_story/story_path`, or call `StoryDB.load_file(path)`).
 
 API: `get_quest(id)`, `get_dialogue(id)`, `get_dialogue_node("dlg.x#node")`, `get_entity(id)`, `entities_of_type(type)`, `get_flag(id)`, `flag_default(id)`, plus `has_*` and `last_error`.
+
+Godot generates the `.gd.uid` files on first open; they are not committed here.

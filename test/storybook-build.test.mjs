@@ -70,4 +70,9 @@ test("vs_story addon ships a plugin and an autoload script exposing the lookups"
   for (const fn of ["load_file", "get_quest", "get_dialogue", "get_dialogue_node", "get_entity", "get_flag"]) {
     assert.match(db, new RegExp(`func ${fn}\\(`));
   }
+  const load = db.slice(db.indexOf("func load_json"), db.indexOf("func has_quest"));
+  assert.match(load, /for key in \["quests", "dialogues", "entities", "flags"\]/);
+  assert.match(load, /TYPE_DICTIONARY/);
+  assert.ok(load.indexOf("is not an object\" % key") < load.indexOf("quests = data.get"), "tables validated before assignment");
+  assert.match(db.slice(db.indexOf("func _ready"), db.indexOf("func load_file")), /else:\n\t\t_fail\(/);
 });
