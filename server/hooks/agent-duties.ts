@@ -1768,6 +1768,36 @@ export function composeSpawnPromptParts(prefix: string, profileNotes: string, ra
   return parts;
 }
 
+const GIT_STATE_LINE = /^Starting git state \(snapshot at spawn/;
+
+/**
+ * idea-2895: the git snapshot line changes on every spawn, so it rides after the lane artifact,
+ * direction and lessons blocks (and the Buddy brief): the stable bytes before it form a longer
+ * cacheable prefix. Pure reorder: the line and the blank separator it was joined with move to the
+ * end; nothing else changes. Re-composed prompts (resume, handoff, a caller prompt that already
+ * carries the line) keep exactly one git line: duplicates collapse to the first one. With no git
+ * line the prompt is returned as-is.
+ */
+export function placeGitStateLast(sys: string): string {
+  const lines = sys.split("\n");
+  const hits = lines.reduce<number[]>((acc, l, i) => (GIT_STATE_LINE.test(l) ? [...acc, i] : acc), []);
+  if (!hits.length) return sys;
+  if (hits.length === 1 && lines.slice(hits[0] + 1).every((l) => l.trim() === "")) return sys;
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!GIT_STATE_LINE.test(lines[i])) {
+      kept.push(lines[i]);
+      continue;
+    }
+    // Drop the "\n\n" separator that joined the line as its own part (the one before it, or after it at the top).
+    const nextBlank = i + 1 >= lines.length || lines[i + 1] === "";
+    if (nextBlank && kept.length && kept[kept.length - 1] === "") kept.pop();
+    else if (!kept.length && lines[i + 1] === "") i++;
+  }
+  const body = kept.join("\n").replace(/\n+$/, "");
+  return body ? `${body}\n\n${lines[hits[0]]}` : lines[hits[0]];
+}
+
 /**
  * idea-327 (EXP5): split a first prompt into the char counts of the blocks VS itself injects, so
  * the `first=` boot-size total can be attributed to what actually rides along. Each block is measured
@@ -4162,6 +4192,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
               next.systemPrompt = after;
               changed = true;
             }
+          }
+        }
+
+        // idea-2895: volatile git snapshot after the stable blocks above (prefix cache).
+        {
+          const sys = String(next.systemPrompt ?? rawSysPrompt ?? "");
+          const placed = placeGitStateLast(sys);
+          if (placed !== sys) {
+            next.systemPrompt = placed;
+            changed = true;
           }
         }
 
