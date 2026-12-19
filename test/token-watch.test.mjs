@@ -805,3 +805,85 @@ test("idea-2910 r2: removing a capped lead's successor re-evaluates the lead and
   await tick();
   assert.equal(r.agents.get("rn-lead").labels["handoff-capped"], "", "no successor left: the orphaned stamp is cleared on the spot");
 });
+
+// ---- idea-2910 / 2911 r3 (Grok Tier A on 691c1412) ----
+
+/** A claude cap in a temp capped-providers.json (the coordinator's default cap source), removed after the test. */
+function capClaude(t) {
+  const file = join(mkTmp(), "capped-providers.json");
+  writeFileSync(file, JSON.stringify({ capped: { claude: { reason: "test cap", updatedAt: new Date().toISOString() } } }));
+  const prev = process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH;
+  process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = file;
+  t.after(() => { if (prev === undefined) delete process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH; else process.env.VIBESQUAD_CAPPED_PROVIDERS_PATH = prev; });
+}
+const cappedLead = (id, extra = {}) => ({ ...lead(id), provider: "claude", lastUsage: { contextWindowUsedTokens: LEAD_FLAG_DEFAULT + 10, inputTokens: LEAD_FLAG_DEFAULT + 10 },
+  labels: { ...lead(id).labels, "handoff-flagged": "1", "handoff-capped": "1", ...extra } });
+const runnerSucc = (from) => ({ id: "rn-succ", title: "★ L2", provider: "codex", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "2", "vs.handoff-from": from } });
+
+// M1: the successor is in the runner (not yet upserted into `live`); L2: a restart roster lists the capped lead before its
+// successor. Neither may un-stamp the lead or mint a second successor. The control (no successor anywhere) proves the harness does
+// spawn a capped successor, so the zero counts above it are not vacuous.
+for (const [what, setupCase, expectCreated] of [
+  ["M1: the successor is only in the runner roster (runner.listAgents), not in live", "runner", 0],
+  ["L2: a restart roster lists the capped lead before its successor", "roster", 0],
+  ["control: no successor anywhere -> one capped successor", "none", 1],
+]) {
+  test(`idea-2910 r3: ${what}`, async (t) => {
+    capClaude(t);
+    const rootDir = makeRoot();
+    const r = makeRunner();
+    r.listAgents = async () => [...r.agents.values()];
+    r.agents.set("rn-lead", cappedLead("rn-lead"));
+    if (setupCase !== "none") r.agents.set("rn-succ", runnerSucc("rn-lead"));
+    const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => [] });
+    t.after(() => w.stop());
+    const evaluate = t.mock.method(w.coordinator, "evaluateLead");
+    if (setupCase === "roster") r.emit({ kind: "roster", agents: [{ ...r.agents.get("rn-lead") }, { ...r.agents.get("rn-succ") }] });
+    else r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
+    for (const c of evaluate.mock.calls) await c.result;
+    await tick();
+    assert.equal(r.created.length, expectCreated);
+    assert.equal(r.agents.get("rn-lead").labels["handoff-capped"], "1");
+    if (expectCreated) assert.equal(r.created[0].labels["vs.handoff-trigger"], "capped");
+  });
+}
+
+// H1 (another process / a restart): a stamp claimed a moment ago by a spawn this process did not run is kept, and the lead (which
+// sends no upserts of its own) is re-evaluated once the claim window is up, so a stamp whose spawn really died is recovered.
+test("idea-2910 r3: a fresh stamp claimed elsewhere is kept, then re-checked by token-watch when the claim window ends", async (t) => {
+  capClaude(t);
+  const rootDir = makeRoot();
+  const r = makeRunner();
+  r.listAgents = async () => [...r.agents.values()];
+  r.agents.set("rn-lead", cappedLead("rn-lead", { "handoff-capped-at": new Date(Date.now() - (10 * 60_000 - 300)).toISOString() }));
+  const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => [] });
+  t.after(() => w.stop());
+  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
+  await tick();
+  assert.equal(r.created.length, 0, "inside the claim window: the other spawn may still create");
+  assert.equal(r.agents.get("rn-lead").labels["handoff-capped"], "1");
+  await new Promise((res) => setTimeout(res, 1600)); // recheckInMs = window left (~0.3 s) + 1 s
+  await tick();
+  assert.equal(r.created.length, 1, "re-checked past the window: orphaned stamp recovered with one successor");
+  assert.equal(r.created[0].labels["vs.handoff-trigger"], "capped");
+});
+
+// idea-2911 r3 (L3): the timeline event names the drop's log seq; a tail that does not hold that line yet is re-read once before
+// "no drop to read" counts as the nudge's. Here the line lands late and drops another steer: no duplicate nudge.
+test("idea-2911 r3: a steer_dropped whose log line lands late is re-read; a drop of another steer leaves the nudge stamp", async (t) => {
+  const rootDir = makeRoot();
+  const r = makeRunner();
+  r.agents.set("rn-lead", lead("rn-lead"));
+  const log = [];
+  const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => log, dropLogWaitMs: 60 });
+  t.after(() => w.stop());
+  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
+  await tick();
+  assert.equal(r.sent.length, 1);
+  log.push({ seq: 5, type: "input", text: SOFT_FLAG_NUDGE, steerOnly: true }, { seq: 7, type: "input", text: "other", steerOnly: true });
+  r.emit({ kind: "timeline", agentId: "rn-lead", seq: 8, type: "steer_dropped" });
+  setTimeout(() => log.push({ seq: 8, type: "steer_dropped", reason: "turn-ended", input: 7 }), 20);
+  await new Promise((res) => setTimeout(res, 150));
+  assert.equal(r.sent.length, 1, "no duplicate nudge: the late line names another steer");
+  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
+});

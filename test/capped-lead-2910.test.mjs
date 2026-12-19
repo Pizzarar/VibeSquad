@@ -51,7 +51,7 @@ function harness(t, extraDeps = {}) {
   const created = [];
   const compactCalls = [];
   const state = { createFails: false, listFails: false };
-  const coordinator = createLeadHandoffCoordinator({
+  const makeCoordinator = (more = {}) => createLeadHandoffCoordinator({
     rootDir: dir,
     baseHome: vsHome,
     profilesPath,
@@ -74,13 +74,15 @@ function harness(t, extraDeps = {}) {
     getAgent: async (id) => agents.get(id) ?? null,
     deleteHeartbeat: async () => {},
     ...extraDeps,
+    ...more,
   });
+  const coordinator = makeCoordinator();
   const addLead = (id, provider = "claude") => {
     const a = { id, provider, title: "★ VIBESQUAD ord1", status: "idle", cwd: dir, labels: { role: "lead", team: "vibesquad", lane: "vibesquad", ord: "1" } };
     agents.set(id, a);
     return a;
   };
-  return { coordinator, agents, messages, created, compactCalls, state, addLead, dir };
+  return { coordinator, makeCoordinator, agents, messages, created, compactCalls, state, addLead, dir };
 }
 
 test("idea-2910: a capped lead on the flag hands off once (trigger=capped), with no /compact and no repeat", async (t) => {
@@ -368,5 +370,91 @@ for (const [name, real] of [["the real home (ignored under a test runner)", true
       assert.equal(res.stage, "capped");
       assert.equal(h.created.length, 1);
     }
+  });
+}
+
+// ---- r3 (Grok Tier A on 691c1412) ----
+
+// r3 H1: token-watch's coordinator and an HTTP route coordinator (both sharedSlots, same process) evaluate the same capped lead.
+// A stamps and is inside spawnSuccessor (its roster read not back yet, so no slot is held); B reads the stamp. B must see the
+// spawn in flight: exactly one successor, and the stamp is never cleared under A.
+for (const sharedSlots of [true, false]) test(`idea-2910 r3: two coordinators (sharedSlots=${sharedSlots}) evaluating one stamped lead during its capped spawn -> exactly one successor`, async (t) => {
+  const h = harness(t, { cappedProviders: ["claude"], sharedSlots });
+  let release;
+  const gate = new Promise((r) => { release = r; });
+  let gated = false;
+  const a = h.makeCoordinator({
+    listAgents: async () => {
+      if (!gated && h.agents.get("lead-race")?.labels?.[STAMP] === "1") { gated = true; await gate; }
+      return [...h.agents.values()];
+    },
+  });
+  const b = h.makeCoordinator();
+  const lead = h.addLead("lead-race");
+  const first = a.evaluateLead(lead, { usedTokens: AT_FLAG });
+  for (let i = 0; i < 50 && !gated; i++) await new Promise((r) => setTimeout(r, 2));
+  assert.equal(gated, true, "A is inside spawnSuccessor with the stamp written");
+  const stampsSeen = [];
+  const second = await b.evaluateLead({ ...h.agents.get("lead-race") }, { usedTokens: AT_FLAG + 5 });
+  stampsSeen.push(h.agents.get("lead-race").labels[STAMP]);
+  release();
+  const res = await first;
+  assert.deepEqual({ b: second.triggered, stampAfterB: stampsSeen[0], created: h.created.length },
+    { b: false, stampAfterB: "1", created: 1 }, "B stands down (no un-stamp, no spawn) while A's spawn is in flight");
+  assert.equal(res.triggered, true, "A's spawn is the one that created the successor");
+  assert.equal(h.created.length, 1, "still one successor once A's spawn is done");
+  // After A settles, B still finds A's successor (no third spawn).
+  const later = await b.evaluateLead({ ...h.agents.get("lead-race") }, { usedTokens: AT_FLAG + 9 });
+  assert.equal(later.triggered, false);
+  assert.equal(h.created.length, 1);
+});
+
+// r3 H1 (another process / a restart): a FRESH stamp (claimed seconds ago) with no successor yet and no spawn in this process may
+// still be creating elsewhere: kept (claimPending, a re-check time), never un-stamped. Once the claim window is up it is
+// orphaned and recovered with one successor.
+test("idea-2910 r3: a fresh stamp claimed elsewhere is kept until its claim window ends, then recovered", async (t) => {
+  const realNow = Date.now;
+  let skew = 0;
+  Date.now = () => realNow() + skew;
+  t.after(() => { Date.now = realNow; });
+  const h = harness(t, { cappedProviders: ["claude"] });
+  const lead = h.addLead("lead-elsewhere");
+  lead.labels[STAMP] = "1";
+  lead.labels["handoff-capped-at"] = new Date(Date.now() - 30_000).toISOString();
+  const kept = await h.coordinator.evaluateLead(lead, { usedTokens: AT_FLAG });
+  assert.equal(kept.stage, "capped");
+  assert.equal(kept.triggered, false);
+  assert.equal(kept.claimPending, true);
+  assert.ok(kept.recheckInMs > 0 && kept.recheckInMs <= RETRY_MS + 1000, `recheckInMs=${kept.recheckInMs}`);
+  assert.equal(h.created.length, 0, "no second successor while the other spawn may still create");
+  assert.equal(h.agents.get("lead-elsewhere").labels[STAMP], "1");
+  skew = RETRY_MS;
+  const recovered = await h.coordinator.evaluateLead(h.agents.get("lead-elsewhere"), { usedTokens: AT_FLAG + 5 });
+  assert.equal(recovered.triggered, true, "past the claim window the stamp is orphaned and recovered");
+  assert.equal(h.created.length, 1);
+});
+
+// r3 M1: the caller's roster is a cache (token-watch's `live`) that does not hold the successor yet; the runner roster does.
+for (const [what, stamped] of [["a stamped lead keeps its stamp", true], ["a fresh capped spawn adopts it", false]]) {
+  test(`idea-2910 r3: a successor only in the runner roster (not the cache): ${what}, no second successor`, async (t) => {
+    const runnerRoster = [];
+    const h = harness(t, { cappedProviders: ["claude"] });
+    const cacheIds = new Set(["lead-m1"]);
+    const c = h.makeCoordinator({
+      listAgents: async () => [...h.agents.values()].filter((a) => cacheIds.has(a.id)),
+      getAgent: async (id) => (cacheIds.has(id) ? h.agents.get(id) : null),
+      listRosterAgents: async () => runnerRoster,
+    });
+    const lead = h.addLead("lead-m1");
+    if (stamped) lead.labels[STAMP] = "1";
+    const succ = { id: "succ-runner", provider: "codex", status: "idle", cwd: h.dir,
+      labels: { role: "lead", team: "vibesquad", lane: "vibesquad", ord: "2", "vs.handoff-from": "lead-m1" } };
+    h.agents.set(succ.id, succ);
+    runnerRoster.push(...h.agents.values());
+    const res = await c.evaluateLead(lead, { usedTokens: AT_FLAG });
+    assert.equal(res.stage, "capped");
+    assert.equal(h.created.length, 0, "the runner's successor is found, never minted twice");
+    assert.equal(res.successorId, "succ-runner");
+    assert.equal(h.agents.get("lead-m1").labels[STAMP], "1");
   });
 }

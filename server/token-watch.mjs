@@ -60,6 +60,8 @@ export function startTokenWatcher({
   profilesPath,
   // idea-2911: parsed runner-log events of an agent (oldest first), to tell which steer a steer_dropped event dropped.
   readEvents = readAgentLogTail,
+  // idea-2911 r3 (L3): how long to wait before one re-read when the log does not hold the steer_dropped the timeline event names yet.
+  dropLogWaitMs = 250,
   noticeRecheckMs = 15_000,
   // B11a: true when the agent's Squad is in an asleep folder. Cheap when nothing sleeps (mtime-cached config, empty set).
   isAsleep = (agent) => {
@@ -150,6 +152,8 @@ export function startTokenWatcher({
       compactCrossing,
       getWorkerTurn: async (id) => (await runner.fetchAgent(id))?.agent,
       listAgents: async () => [...live.values()],
+      // idea-2910 r3 (M1): `live` is a cache of upserts; successor lookups (capped stamp, adoption) also read the runner's roster.
+      ...(typeof runner.listAgents === "function" ? { listRosterAgents: () => runner.listAgents() } : {}),
       getAgent: async (id) => live.get(id) ?? (await runner.fetchAgent(id).catch((err) => { if (isAgentNotFoundError(err)) return null; throw err; }))?.agent ?? null,
       deleteHeartbeat: (id) => runner.deleteHeartbeat(id),
     });
@@ -280,7 +284,13 @@ export function startTokenWatcher({
     // event after a wake evaluates it as usual.
     if (isAsleep(agent)) return { role: "skip", asleep: true };
     const role = effectiveAgentRole(agent);
-    if (role === "lead") return { role, result: await coord.evaluateLead(agent) };
+    if (role === "lead") {
+      const result = await coord.evaluateLead(agent);
+      // idea-2910 r3 (H1): a capped stamp claimed elsewhere (another process, or this one before a restart) is kept while its spawn
+      // may still create. A capped lead sends no upserts of its own, so it is re-checked once that claim window is up.
+      if (result?.claimPending && Number.isFinite(result.recheckInMs)) armClaimTimer(agent.id, result.recheckInMs);
+      return { role, result };
+    }
     if (role === "brainstorm") return { role, result: await evaluateBuddy(agent) };
     if (role === "worker" || role === "digest") {
       return { role, result: source === "roster" ? workers.observeWorker(agent) : await workers.evaluateWorker(agent) };
@@ -312,10 +322,17 @@ export function startTokenWatcher({
   // stamp's time is the latest nudge input in the log: only drops after it are read (when the log has no nudge input, all drops
   // are). Dropped = any of them names the nudge, names no input, or names an input the log does not hold. No drop to read, or a
   // log that cannot be read, cannot prove the nudge landed: dropped.
-  function droppedNudge(id) {
+  // r3 (L3): the timeline event names the drop's own log seq. The runner writes the log line before it emits the event
+  // (runner/log.mjs append: appendFileSync, then the listeners), so the line is normally there; a tail that does not hold it yet
+  // (a lagging copy, a replay) is re-read once after dropLogWaitMs before "no drop to read" counts as dropped.
+  async function droppedNudge(id, dropSeq) {
     let events;
-    try { events = readEvents(id) ?? []; } catch { return true; }
-    if (!Array.isArray(events)) return true;
+    for (let tries = 0; ; tries++) {
+      try { events = readEvents(id) ?? []; } catch { return true; }
+      if (!Array.isArray(events)) return true;
+      if (!Number.isInteger(dropSeq) || tries >= 1 || events.some((e) => e?.type === "steer_dropped" && e.seq === dropSeq)) break;
+      await new Promise((r) => { const t = setTimeout(r, dropLogWaitMs); t.unref?.(); });
+    }
     const at = events.findLastIndex((e) => e?.type === "input" && String(e.text ?? "") === SOFT_FLAG_NUDGE);
     const drops = events.slice(at + 1).filter((e) => e?.type === "steer_dropped");
     if (!drops.length) return true;
@@ -325,14 +342,14 @@ export function startTokenWatcher({
       return !input || String(input.text ?? "") === SOFT_FLAG_NUDGE;
     });
   }
-  async function onSteerDropped(id) {
+  async function onSteerDropped(id, dropSeq) {
     const seen = live.get(id);
     if (!seen || effectiveAgentRole(seen) !== "lead") return;
     // The runner's labels now: the stamp is written after the snapshot that triggered the nudge.
     const fresh = typeof runner.fetchAgent === "function" ? (await runner.fetchAgent(id).catch(() => null))?.agent : null;
     const agent = fresh ?? seen;
     if (agent.labels?.["handoff-nudged"] !== "1") return;
-    if (!droppedNudge(id)) return;
+    if (!(await droppedNudge(id, dropSeq))) return;
     const clear = { "handoff-nudged": "" };
     if (typeof runner.updateLabelsIf === "function") {
       const r = await runner.updateLabelsIf(id, { labels: clear, ifLabels: { "handoff-nudged": ["1"] } });
@@ -361,6 +378,19 @@ export function startTokenWatcher({
     if (!pred || pred.archivedAt || effectiveAgentRole(pred) !== "lead" || pred.labels?.[CAPPED_HANDOFF_LABEL] !== "1") return;
     if (busy.has(fromId)) { recheck.add(fromId); leadRecheck.add(fromId); return; }
     runEvaluate(pred, "agent");
+  }
+  // idea-2910 r3 (H1): re-evaluate a capped lead whose stamp was claimed elsewhere once the claim window is up.
+  const claimTimers = new Map();
+  function armClaimTimer(id, ms) {
+    if (claimTimers.has(id)) return;
+    const t = setTimeout(() => {
+      claimTimers.delete(id);
+      const a = live.get(id);
+      if (!a || a.archivedAt) return;
+      if (busy.has(id)) { recheck.add(id); leadRecheck.add(id); } else runEvaluate(a, "agent");
+    }, Math.max(1000, ms));
+    t.unref?.();
+    claimTimers.set(id, t);
   }
   // The brief turn may never come (nudge dropped, Buddy parked): re-check once briefWaitMs is up.
   const briefTimers = new Map();
@@ -393,7 +423,7 @@ export function startTokenWatcher({
       if (gone) reviveCappedPredecessor(gone, true);
     }
     if (ev.kind === "timeline" && ev.type === "steer_dropped" && ev.agentId) {
-      onSteerDropped(ev.agentId).catch((e) => console.warn(`[vibesquad] dropped nudge ${ev.agentId}: ${e?.message ?? e}`));
+      onSteerDropped(ev.agentId, ev.seq).catch((e) => console.warn(`[vibesquad] dropped nudge ${ev.agentId}: ${e?.message ?? e}`));
     }
     if (ev.kind === "turn_ended" && ev.agentId) {
       briefPending.delete(ev.agentId);
@@ -417,6 +447,8 @@ export function startTokenWatcher({
     }
   });
   const stopAll = () => {
+    for (const t of claimTimers.values()) clearTimeout(t);
+    claimTimers.clear();
     for (const t of noticeTimers.values()) clearTimeout(t);
     noticeTimers.clear();
     for (const t of briefTimers.values()) clearTimeout(t);

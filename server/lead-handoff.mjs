@@ -62,6 +62,11 @@ export const LEAD_COMPACT_LIFE_CAP = COMPACT_LIFE_CAP;
 // idea-2910: stamp of a capped lead handed to a successor (read by idle-lane-kick: no kick for a lead waiting on its failover).
 export const CAPPED_HANDOFF_LABEL = "handoff-capped";
 export const CAPPED_RETRY_MS = 10 * 60 * 1000;
+// idea-2910 r3 (H1): when the stamp was claimed (ISO, written in the same compare-and-set as the stamp). A stamp younger than
+// CAPPED_CLAIM_TTL_MS whose spawn this process did not run to the end may still be creating its successor somewhere else (another
+// process, or this one before a restart): it is never un-stamped as orphaned inside that window.
+export const CAPPED_HANDOFF_AT_LABEL = "handoff-capped-at";
+export const CAPPED_CLAIM_TTL_MS = CAPPED_RETRY_MS;
 
 // A predecessor lead that has sat in "initializing"/"queued" (never got a turn going) beyond this bound is stale:
 // the handoff must not block on it — spawn+retire immediately instead of steering/waiting for its reply.
@@ -965,6 +970,12 @@ export function failoverLabelText(failover) {
 const sharedHttpInFlightBySlot = new Map();
 const sharedHttpCompletedBySlot = new Map();
 const sharedHttpEvictedSuccessors = new Set();
+// idea-2910 r3 (H1): process-wide, for EVERY coordinator (token-watch's, each HTTP request's, tests'): lead id -> claim token of a
+// capped spawn running now (set synchronously before the stamp write, released when spawnSuccessor settles), and lead id -> the
+// handoff-capped-at value of the last capped spawn this process ran to the end (success or failure: that stamp's spawn can no
+// longer create here). Lead ids are runner ids, unique across lanes and roots.
+const sharedCappedClaims = new Map();
+const sharedCappedSettled = new Map();
 
 /** True only for a definite "agent does not exist" error; any other fetch failure is transient and must not read as dead. */
 export function isAgentNotFoundError(err) {
@@ -975,6 +986,8 @@ export function resetLeadHandoffState() {
   sharedHttpEvictedSuccessors.clear();
   sharedHttpInFlightBySlot.clear();
   sharedHttpCompletedBySlot.clear();
+  sharedCappedClaims.clear();
+  sharedCappedSettled.clear();
 }
 
 export function createLeadHandoffCoordinator(deps = {}) {
@@ -1032,24 +1045,31 @@ export function createLeadHandoffCoordinator(deps = {}) {
   // (no lead provider available: retried after CAPPED_RETRY_MS, not on every upsert).
   const cappedHandedOff = new Set();
   const cappedFailedAt = new Map();
-  const cappedSpawning = new Set(); // idea-2910 r2: capped spawns running in this coordinator (before spawnSuccessor holds the slot)
-  // idea-2910 r2: what a capped (or write-prompted) lead was handed to. { inFlight } while a spawn for it runs, { successor } for a
-  // live lead stamped vs.handoff-from=<lead> (spawnSuccessor's adoption rule: never an evicted dead one), null for none,
-  // undefined when the roster cannot be read (unknown: callers keep what they have).
+  // idea-2910 r2/r3: what a capped (or write-prompted) lead was handed to. { inFlight } while a capped spawn for it runs in this
+  // process (sharedCappedClaims, any coordinator) or a spawn holds its slot, { successor } for a live lead stamped
+  // vs.handoff-from=<lead> (spawnSuccessor's adoption rule: never an evicted dead one), null for none, undefined when the roster
+  // cannot be read (unknown: callers keep what they have).
+  // r3 (M1): a caller roster that is a cache (token-watch's `live`: a successor created a moment ago, or by another process, may
+  // not have upserted yet) is backed by the runner's own roster (deps.listRosterAgents), as getAgent backs `live` with fetchAgent.
+  const isLiveSuccessorOf = (lead) => (a) => a?.id && a.id !== lead.id && !a.archivedAt && !a.internal && !evictedSuccessors.has(a.id)
+    && effectiveAgentRole(a) === "lead" && !isRetiredAgent(a) && a.labels?.["vs.handoff-from"] === lead.id;
+  const rosterSuccessorOf = async (lead) => {
+    const match = isLiveSuccessorOf(lead);
+    const found = (await listAgents()).map((x) => x?.agent ?? x).find(match);
+    if (found || typeof deps.listRosterAgents !== "function") return found ?? null;
+    return ((await deps.listRosterAgents()) ?? []).map((x) => x?.agent ?? x).find(match) ?? null;
+  };
   const cappedSuccessorOf = async (lead, slotKey) => {
-    if (cappedSpawning.has(lead.id) || inFlightBySlot.has(slotKey)) return { inFlight: true };
-    const isLiveSuccessor = (a) => a?.id && a.id !== lead.id && !a.archivedAt && !a.internal && !evictedSuccessors.has(a.id)
-      && effectiveAgentRole(a) === "lead" && !isRetiredAgent(a);
+    if (sharedCappedClaims.has(lead.id) || inFlightBySlot.has(slotKey)) return { inFlight: true };
     // This coordinator's own finished handoff first: a successor created a moment ago can still be missing from a lagging roster.
     const done = completedBySlot.get(slotKey);
     if (done?.oldLeadId === lead.id && done.successorId) {
       let succ;
       try { succ = await getAgent(done.successorId); } catch { return undefined; }
-      if (isLiveSuccessor(succ)) return { successor: succ };
+      if (isLiveSuccessorOf(lead)({ ...succ, labels: { ...(succ?.labels ?? {}), "vs.handoff-from": lead.id } })) return { successor: succ };
     }
-    let roster;
-    try { roster = await listAgents(); } catch { return undefined; }
-    const successor = (roster ?? []).map((x) => x?.agent ?? x).find((a) => isLiveSuccessor(a) && a.labels?.["vs.handoff-from"] === lead.id);
+    let successor;
+    try { successor = await rosterSuccessorOf(lead); } catch { return undefined; }
     return successor ? { successor } : null;
   };
 
@@ -1273,7 +1293,19 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     const timer = createSpawnTimer("lead-handoff");
     if (typeof deps.connectMs === "number") timer.add("connect", deps.connectMs);
-    let allAgents = await listAgents();
+    // idea-2910 r3 (M1): a caller roster that is a cache (token-watch's `live`) can miss a successor that exists in the runner (just
+    // created, or created by another process, with no upsert yet). Every roster read here also asks the runner's own roster for a
+    // live lead stamped vs.handoff-from=<this lead> and adds it, so it is adopted, never minted twice. A runner read that fails
+    // keeps the caller's roster (the slot maps and the label stamps still dedupe).
+    const readRoster = async () => {
+      const all = await listAgents();
+      if (typeof deps.listRosterAgents !== "function") return all;
+      const fromRunner = await Promise.resolve().then(() => deps.listRosterAgents()).then((r) => (r ?? []).map((x) => x?.agent ?? x), () => []);
+      const missed = fromRunner.filter((a) => a?.id && a.id !== oldLead?.id && a.labels?.["vs.handoff-from"] === oldLead?.id
+        && !all.some((x) => (x?.agent ?? x)?.id === a.id));
+      return missed.length ? [...all, ...missed] : all;
+    };
+    let allAgents = await readRoster();
     const rawOldOrd = parseLeadOrd(oldLead);
     // Idempotent over retries and server restarts: a live lead already stamped vs.handoff-from=<this lead> is the successor of an
     // earlier attempt (createAgent timed out but the agent exists, or the in-memory slots were lost). Adopt it, never mint a second.
@@ -1303,7 +1335,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
     }
     // A dedupe eviction means the roster read above is stale (it may still show the dead successor as adoptable): re-plan on a fresh one.
     if (evictedSuccessors.size > evictedBefore) {
-      allAgents = await listAgents();
+      allAgents = await readRoster();
       planOrds();
     }
 
@@ -1617,7 +1649,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       ? withPilotSpawn({ teamId, laneId, baseHome: getBase() }, async () => {
           // Independent evaluators may both have planned a fresh create.
           // Re-read inside the lock before putting a reply in a new prompt.
-          allAgents = await listAgents();
+          allAgents = await readRoster();
           planOrds();
           return runSpawn();
         })
@@ -2089,17 +2121,30 @@ export function createLeadHandoffCoordinator(deps = {}) {
       // live successor (server restart before createAgent, successor archived before confirmTakeover, an un-stamp that lost its
       // write) is orphaned: compare-and-clear it and take the capped path again (spawnSuccessor adopts or creates; a dead pending
       // successor is evicted by its dedupe). A roster that cannot be read keeps the stamp (no second successor on a guess).
+      // r3 (H1): "no spawn in flight" covers every coordinator. In this process: sharedCappedClaims (held from before the stamp is
+      // written until spawnSuccessor settles, whichever coordinator runs it). Elsewhere (another process, e.g. the dev vite server's
+      // HTTP route, or this one before a restart): the stamp's handoff-capped-at. A stamp claimed less than CAPPED_CLAIM_TTL_MS ago
+      // whose spawn did not end in this process (sharedCappedSettled) may still be creating: it is kept, and the caller re-checks
+      // after recheckInMs. A legacy stamp with no claim time reads as old (orphaned, as in r2).
       if (cappedHandedOff.has(lead.id) || labels[CAPPED_HANDOFF_LABEL] === "1") {
         const found = await cappedSuccessorOf(lead, slotKey);
         if (found !== null) {
-          return { stage: "capped", triggered: false, usedTokens: used, ...(found?.successor ? { successorId: found.successor.id } : {}) };
+          return { stage: "capped", triggered: false, usedTokens: used, ...(found?.successor ? { successorId: found.successor.id } : {}), ...(found?.inFlight ? { inFlight: true } : {}) };
+        }
+        const stampAt = String(labels[CAPPED_HANDOFF_AT_LABEL] ?? "").trim();
+        const age = Date.now() - Date.parse(stampAt);
+        const claimOpen = labels[CAPPED_HANDOFF_LABEL] === "1" && Number.isFinite(age) && Math.abs(age) < CAPPED_CLAIM_TTL_MS &&
+          sharedCappedSettled.get(lead.id) !== stampAt;
+        if (claimOpen) {
+          return { stage: "capped", triggered: false, usedTokens: used, claimPending: true, recheckInMs: Math.min(CAPPED_CLAIM_TTL_MS, CAPPED_CLAIM_TTL_MS - age) + 1000 };
         }
         cappedHandedOff.delete(lead.id);
         if (labels[CAPPED_HANDOFF_LABEL] === "1") {
-          const cleared = await patchLeadLabels(lead, { [CAPPED_HANDOFF_LABEL]: "" }, { pin: { [CAPPED_HANDOFF_LABEL]: ["1"] }, what: "capped orphan un-stamp" })
-            .catch((e) => { console.warn(`[vibesquad] capped orphan un-stamp ${lead.id}: ${e?.message ?? e}`); return false; });
+          const cleared = await patchLeadLabels(lead, { [CAPPED_HANDOFF_LABEL]: "", [CAPPED_HANDOFF_AT_LABEL]: "" }, {
+            pin: { [CAPPED_HANDOFF_LABEL]: ["1"], [CAPPED_HANDOFF_AT_LABEL]: [stampAt] }, what: "capped orphan un-stamp",
+          }).catch((e) => { console.warn(`[vibesquad] capped orphan un-stamp ${lead.id}: ${e?.message ?? e}`); return false; });
           if (!cleared) return { stage: "changed", triggered: false, usedTokens: used };
-          labels = { ...labels, [CAPPED_HANDOFF_LABEL]: "" };
+          labels = { ...labels, [CAPPED_HANDOFF_LABEL]: "", [CAPPED_HANDOFF_AT_LABEL]: "" };
         }
         try {
           appendLog(teamId, { lane: laneId, agent: lead.id, type: "metric", text: `lead-capped-orphan agent=${lead.id} -> handoff-capped cleared, no live successor` });
@@ -2117,13 +2162,20 @@ export function createLeadHandoffCoordinator(deps = {}) {
         ? (typeof deps.leadCapped === "function" ? deps.leadCapped(lead) : leadProviderCapped(lead, capOptions(), deps.profilesPath))
         : null;
       if (cap?.capped && (!handoffAsked || (await cappedSuccessorOf(lead, slotKey)) === null)) {
+        // r3 (H1): the process-wide claim, taken synchronously (no await since the checks above) and before the stamp is visible:
+        // a second coordinator that reads the stamp, or races this one to it, sees a spawn in flight and stands down.
+        if (sharedCappedClaims.has(lead.id)) return { stage: "capped", triggered: false, usedTokens: used, inFlight: true };
+        const claim = {};
+        sharedCappedClaims.set(lead.id, claim);
+        const claimAt = new Date(Date.now()).toISOString();
+        let stamped = false;
         cappedHandedOff.add(lead.id);
-        cappedSpawning.add(lead.id);
         try {
           let claimed = false;
           await rollbackOnThrow(cappedHandedOff, lead.id, async () => {
-            claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", [CAPPED_HANDOFF_LABEL]: "1" }, { pin: stampPin(labels, CAPPED_HANDOFF_LABEL), what: "capped stamp" });
+            claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", [CAPPED_HANDOFF_LABEL]: "1", [CAPPED_HANDOFF_AT_LABEL]: claimAt }, { pin: stampPin(labels, CAPPED_HANDOFF_LABEL), what: "capped stamp" });
           });
+          stamped = claimed;
           if (!claimed) {
             cappedHandedOff.delete(lead.id);
             return { stage: "changed", triggered: false, usedTokens: used };
@@ -2133,7 +2185,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
           } catch { /* logging never blocks the handoff */ }
           try {
             const spawned = await spawnSuccessor({
-              oldLead: { ...lead, labels: { ...labels, "handoff-flagged": "1", [CAPPED_HANDOFF_LABEL]: "1" } },
+              oldLead: { ...lead, labels: { ...labels, "handoff-flagged": "1", [CAPPED_HANDOFF_LABEL]: "1", [CAPPED_HANDOFF_AT_LABEL]: claimAt } },
               trigger: "capped",
               retireImmediately: false,
               forceSynthesize: true,
@@ -2145,14 +2197,17 @@ export function createLeadHandoffCoordinator(deps = {}) {
             cappedFailedAt.set(lead.id, Date.now());
             // M1: compare-and-clear on the stamp this evaluation wrote. A write that fails or loses the compare leaves the stamp:
             // the next evaluation finds it with no successor (above), clears it and retries once CAPPED_RETRY_MS is up.
-            const unstamped = await patchLeadLabels(lead, { [CAPPED_HANDOFF_LABEL]: "" }, { pin: { [CAPPED_HANDOFF_LABEL]: ["1"] }, what: "capped un-stamp" })
-              .catch((e) => { console.warn(`[vibesquad] capped un-stamp ${lead.id}: ${e?.message ?? e}`); return false; });
-            labels = { ...labels, "handoff-flagged": "1", [CAPPED_HANDOFF_LABEL]: unstamped ? "" : "1" };
+            const unstamped = await patchLeadLabels(lead, { [CAPPED_HANDOFF_LABEL]: "", [CAPPED_HANDOFF_AT_LABEL]: "" }, {
+              pin: { [CAPPED_HANDOFF_LABEL]: ["1"], [CAPPED_HANDOFF_AT_LABEL]: [claimAt] }, what: "capped un-stamp",
+            }).catch((e) => { console.warn(`[vibesquad] capped un-stamp ${lead.id}: ${e?.message ?? e}`); return false; });
+            labels = { ...labels, "handoff-flagged": "1", [CAPPED_HANDOFF_LABEL]: unstamped ? "" : "1", [CAPPED_HANDOFF_AT_LABEL]: unstamped ? "" : claimAt };
             console.warn(`[vibesquad] capped lead handoff ${lead.id}: ${err?.message ?? err}${unstamped ? "" : " (stamp left: recovered on the next evaluation)"}`);
             // falls through to the unchanged ladder below
           }
         } finally {
-          cappedSpawning.delete(lead.id);
+          // This stamp's spawn has settled here: it can no longer create, so a later evaluation may read the stamp as orphaned.
+          if (stamped) sharedCappedSettled.set(lead.id, claimAt);
+          if (sharedCappedClaims.get(lead.id) === claim) sharedCappedClaims.delete(lead.id);
         }
       }
     }
