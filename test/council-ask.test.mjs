@@ -732,9 +732,7 @@ test("I2 text-only seats spawn the identical old argv and stdin and parse claude
 
 test("I2 images spawn the stream-json argv with exactly one stdin JSON line and no image bytes in argv", async () => {
   behave = c => { c.stdout.emit("data", streamOut("I see Q")); c.emit("exit", 0); };
-  const dir = tmp("vs-council-img-");
-  writeFileSync(path.join(dir, "b.jpg"), JPEG);
-  const images = [{ mime: "image/png", data: PNG }, { mime: "image/jpeg", path: path.join(dir, "b.jpg") }, { mime: "image/webp", data: new Uint8Array(WEBP) }];
+  const images = [{ mime: "image/png", data: PNG }, { mime: "image/jpeg", data: JPEG }, { mime: "image/webp", data: new Uint8Array(WEBP) }];
   const result = await council.runGuestSeat(OPUS, { capOpts, spawnImpl: fakeSpawn, prompt: "look", images });
   assert.equal(result.ok, true, result.error);
   assert.equal(result.parserKind, "claude-stream-json");
@@ -818,11 +816,15 @@ test("I2 image proof: a spec without its own valid proof, or with other tools, m
 });
 
 test("I2 off-contract images are refused before spawn", async () => {
+  // A readable, valid PNG on disk is still refused by path: runs take in-memory bytes only.
+  const pngFile = path.join(tmp("vs-council-img-"), "a.png");
+  writeFileSync(pngFile, PNG);
   const big = Buffer.concat([PNG, Buffer.alloc(council.MAX_GUEST_IMAGE_BYTES)]);
   for (const images of ["x", {}, [null], [{ mime: "image/gif", data: Buffer.from("GIF89a") }], [{ mime: "image/svg+xml", data: Buffer.from("<svg/>") }],
     [{ mime: "image/png", data: JPEG }], [{ mime: "image/jpeg", data: Buffer.from("text renamed") }], [{ mime: "image/webp", data: PNG }],
     [{ mime: "image/png", data: Buffer.alloc(0) }], [{ mime: "image/png", data: big }], [{ mime: "image/png", data: "base64text" }],
-    [{ mime: "image/png", path: "/nonexistent/vs-no-such.png" }], Array(5).fill({ mime: "image/png", data: PNG })]) {
+    [{ mime: "image/png", path: "/nonexistent/vs-no-such.png" }], [{ mime: "image/png", path: pngFile }], [{ mime: "image/png", data: PNG, path: pngFile }],
+    Array(5).fill({ mime: "image/png", data: PNG })]) {
     spawns = [];
     const r = await council.runGuestSeat(OPUS, { capOpts, spawnImpl: fakeSpawn, prompt: "x", images });
     assert.equal(r.ok, false, JSON.stringify(images).slice(0, 80));

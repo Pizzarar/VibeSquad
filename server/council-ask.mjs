@@ -254,7 +254,11 @@ function parseResultStream(s, n) {
   };
 }
 
-/** Validate run images ({ mime, data } or { mime, path }) and load them as Buffers. Throws on anything off-contract. */
+/**
+ * Validate run images ({ mime, data } with in-memory bytes) as Buffers. Throws on anything off-contract.
+ * There is no { path } form: callers read stored attachments through the attachment store (UUID names, O_NOFOLLOW,
+ * sniff + sha256), so this runner never opens an arbitrary file for a guest.
+ */
 export function loadGuestImages(images) {
   if (!Array.isArray(images)) throw new Error("images must be an array");
   if (images.length > MAX_GUEST_IMAGES) throw new Error(`at most ${MAX_GUEST_IMAGES} images per run`);
@@ -262,7 +266,8 @@ export function loadGuestImages(images) {
     const mime = img?.mime;
     const magic = IMAGE_MAGIC[mime];
     if (!magic) throw new Error(`image ${i + 1}: unsupported type`);
-    const raw = typeof img.path === "string" && img.data === undefined ? readFileSync(img.path) : img.data;
+    if (img.path !== undefined) throw new Error(`image ${i + 1}: path images are not accepted (send bytes)`);
+    const raw = img.data;
     if (!(raw instanceof Uint8Array)) throw new Error(`image ${i + 1}: no data`);
     const data = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
     if (!data.length || data.length > MAX_GUEST_IMAGE_BYTES) throw new Error(`image ${i + 1}: size out of range`);

@@ -1,6 +1,7 @@
 # idea-2700 I2 live re-probe: Claude image guest transport (stdin stream-json)
 # probed 2026-12-19 (02:49-02:52 UTC) on the owner machine, 2.1.345 (Claude Code)
-# Driver: council-ask.mjs runGuestSeat({ images: [{ mime: 'image/png', path }] }) outside any test runner, so the argv
+# Driver: council-ask.mjs runGuestSeat({ images: [{ mime: 'image/png', path }] }) outside any test runner (the { path } form
+# was removed in review; the driver now reads the file itself and passes { mime, data }), so the argv
 # below is the registry's PROVIDERS.claude.oneShotGuest.images.args with {model} substituted (GUEST_EFFORT = high).
 # Image: 160x160 white PNG with one black letter "Q" (3099 bytes, sha256 967f829dccb7918604c050b4bd86d4972b217c670e6ec36ed350ad012d9783c2).
 # Redactions: base64 (image data, thinking signatures) -> <base64 redacted: N chars>; system/commands_changed lines
