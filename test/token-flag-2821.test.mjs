@@ -451,7 +451,7 @@ test("rn-a6a3155179e6 M: softFlagClear on re-arm: an owner ask set after the sna
   runner.updateMeta("rn-lead", { labels: OWNER_ASK });
   await coord.evaluateLead(snap, { usedTokens: 40_000, thresholds: THRESHOLDS });
   const l = labelsOf("rn-lead");
-  assert.deepEqual(cas, [false, false], "leftover clear and softFlagClear each compared (and lost) against the live ask");
+  assert.deepEqual(cas, [false, false, true], "leftover clear and softFlagClear each compared (and lost) against the live ask; the re-arm stamp patch (role-pinned) applied");
   assert.deepEqual([l[COMPACT_STAGE_LABEL], l["handoff-nudged"], l["handoff-flagged"]], ["", "", ""], "re-arm still wrote its stamps");
   assert.deepEqual(askOf(l), askOf(OWNER_ASK));
 });
@@ -472,7 +472,7 @@ test("rn-a6a3155179e6 M: softFlagClear after an ok compaction: an owner ask set 
   const r = await coord.evaluateLead(snap, { usedTokens: 260_000, thresholds: THRESHOLDS });
   assert.equal(compacted, 1);
   assert.equal(r.stage, "compact");
-  assert.deepEqual(cas, [false, false], "leftover clear and the post-compaction softFlagClear both compared against the live ask");
+  assert.deepEqual(cas, [false, false, true], "leftover clear and the post-compaction softFlagClear both compared against the live ask; the stamp patch applied");
   const l = labelsOf("rn-lead");
   assert.deepEqual([l["handoff-nudged"], l["handoff-flagged"]], ["", ""]);
   assert.deepEqual(askOf(l), askOf(OWNER_ASK));
@@ -836,7 +836,8 @@ test("rn-08e4ba642d0b L: an unstamped flag gets a snapshot op only with a retire
 // ---- rn-1a3f39c65dcf round 8 ----
 
 test("rn-1a3f39c65dcf M: a lead retired during the leftover clear is never resurrected by the evaluation's stage write; no nudge", async (t) => {
-  const { runner, labelsOf } = realRunnerMeta(t, { "rn-lead": { role: "lead", labels: { ...LEAD_LABELS } } });
+  const { role: _nested, ...seed } = LEAD_LABELS; // the role lives in meta.role only (the normal write path)
+  const { runner, labelsOf } = realRunnerMeta(t, { "rn-lead": { role: "lead", labels: seed } });
   const roles = [];
   const { coord, sent } = raceCoordinator(t, runner, {
     // The retire lands while the evaluation awaits its legacy-flag cleanup (the normal retire write: meta.role).

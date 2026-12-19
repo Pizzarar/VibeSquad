@@ -43,10 +43,11 @@ function makeRunner(mode = "ok") {
   const sent = [];
   const created = [];
   const labelWrites = [];
+  const labelIfWrites = [];
   const listeners = new Set();
   let seq = 0;
   const runner = {
-    mode, okAfter: 40_000, agents, sent, created, labelWrites,
+    mode, okAfter: 40_000, agents, sent, created, labelWrites, labelIfWrites,
     subscribeEvents(l) { listeners.add(l); return () => listeners.delete(l); },
     emit(ev) { for (const l of listeners) l(ev); },
     async updateAgent(id, { labels }) {
@@ -54,7 +55,7 @@ function makeRunner(mode = "ok") {
       labelWrites.push({ id, labels: { ...labels } });
       if (a && labels) a.labels = { ...a.labels, ...labels };
     },
-    // idea-2821: Runner.updateLabelsIf semantics (compare-and-set in one step); not recorded in labelWrites.
+    // idea-2821: Runner.updateLabelsIf semantics (compare-and-set in one step); applied writes go to labelIfWrites.
     async updateLabelsIf(id, { labels, ifLabels }) {
       const a = agents.get(id);
       if (!a) throw new Error(`no such agent ${id}`);
@@ -62,6 +63,7 @@ function makeRunner(mode = "ok") {
         if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
       }
       a.labels = { ...a.labels, ...labels };
+      labelIfWrites.push({ id, labels: { ...labels }, ifLabels });
       return { applied: true };
     },
     async sendAgentPrompt(id, text) {
@@ -456,8 +458,12 @@ test("lead: re-arm clears the soft flag too, but never an owner-facing needs-you
   await step(r, "rn-m", 40_000, () => r.agents.get("rn-m").labels["handoff-nudged"] === "");
   assert.deepEqual([r.agents.get("rn-l").labels["needs-you"], r.agents.get("rn-l").labels["handoff-nudged"]], ["", ""]);
   assert.deepEqual([r.agents.get("rn-m").labels["needs-you"], r.agents.get("rn-m").labels["handoff-nudged"]], ["pick a schema", ""]);
-  const rearm = r.labelWrites.find((x) => x.id === "rn-m").labels;
-  assert.equal(COMPACT_COUNT_LABEL in rearm, false); // a patch: the count is never written back from a snapshot
+  // The lead re-arm patch goes through labels-if, pinned on the role read (rn-1a3f39c65dcf: never a snapshot, never a role).
+  const rearm = r.labelIfWrites.find((x) => x.id === "rn-m" && COMPACT_STAGE_LABEL in x.labels);
+  assert.equal(COMPACT_COUNT_LABEL in rearm.labels, false); // a patch: the count is never written back from a snapshot
+  assert.equal("role" in rearm.labels, false);
+  assert.deepEqual(rearm.ifLabels.role, ["lead"]);
+  assert.equal(r.labelWrites.some((x) => x.id === "rn-m" && "role" in x.labels), false);
   w.stop();
 });
 

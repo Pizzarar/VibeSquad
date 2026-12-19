@@ -1948,7 +1948,8 @@ test("B7: a thrown adoption send waits for owner chat without replaying on hando
       rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath,
       listAgents: async () => [...agents.values()],
       getAgent: async (id) => agents.get(id) ?? null,
-      setLabels: async (id, labels) => { agents.get(id).labels = labels; },
+      // Labels merge per key, as in the runner (lead-evaluation and retire writes send only their own keys).
+      setLabels: async (id, labels) => { agents.get(id).labels = { ...agents.get(id).labels, ...labels }; },
       sendMessage: async (...args) => {
         sends.push(args);
         throw new Error("transport down");
