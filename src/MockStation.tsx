@@ -1,14 +1,19 @@
 // @Dra M3b1: container for MockArtifactPane. Holds artifact state and wires the pane to /__vibesquad/mock-artifacts.
 // @Dra M3b2: pasted HTML is stored as-is (fallback); any other text goes to a seat (spec -> v1, instruction -> next version).
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import MockArtifactPane from "./MockArtifactPane";
 import { resolveSelected, type MockVersion } from "./mockArtifactView";
 import { addMockVersion, createMock, createMockFromSpec, getMock, listMockVersions, pinMock, riffMock } from "./mockApi";
-import { approveRun, looksLikeHtml, scriptsAllowed } from "./mockStationLogic";
+import { approveRun, looksLikeHtml, mergeLoadedVersion, scriptsAllowed, startMockMountLoad } from "./mockStationLogic";
 import { pinMockAsSpec } from "./mockPin";
 
-export default function MockStation({ project }: { project: string }) {
-  const [artifactId, setArtifactId] = useState<string | null>(null);
+export type MockStationProps = {
+  project: string;
+  artifactId?: string;
+};
+
+export default function MockStation({ project, artifactId: initialArtifactId }: MockStationProps) {
+  const [artifactId, setArtifactId] = useState<string | null>(initialArtifactId ?? null);
   const [versions, setVersions] = useState<MockVersion[]>([]);
   const [selected, setSelected] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
@@ -26,9 +31,28 @@ export default function MockStation({ project }: { project: string }) {
   // Refresh the version list and fetch html for the newly added one (list rows carry no html).
   const load = useCallback(async (id: string, pick: number) => {
     const [list, full] = await Promise.all([listMockVersions(project, id), getMock(project, id, pick)]);
-    setVersions(list.map(v => (v.version === pick ? { ...v, html: full.html } : v)));
+    setVersions(mergeLoadedVersion(list, pick, full.html));
     setArtifactId(id); setSelected(pick);
   }, [project]);
+
+  useEffect(() => {
+    if (!initialArtifactId) return;
+    return startMockMountLoad(project, initialArtifactId, { list: listMockVersions, get: getMock }, {
+      onStart: () => { setBusy(true); setError(null); setNote(null); },
+      onLoaded: (res) => {
+        setArtifactId(res.artifactId);
+        setVersions(res.versions);
+        setSelected(res.selectedVersion);
+      },
+      onError: (id, message) => {
+        setArtifactId(id);
+        setVersions([]);
+        setSelected(null);
+        setError(message);
+      },
+      onDone: () => setBusy(false),
+    });
+  }, [project, initialArtifactId]);
 
   const onCreate = (text: string) => run(async () => {
     const pasted = looksLikeHtml(text);

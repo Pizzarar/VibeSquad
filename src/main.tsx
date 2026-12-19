@@ -8,7 +8,7 @@ import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import MockStation from "./MockStation";
-import { mockProjectFromSearch } from "./mockStationLogic";
+import { mockArtifactFromSearch, mockProjectFromSearch } from "./mockStationLogic";
 import { wireframeStation } from "./stations/wireframe";
 import { wireframeProjectFromSearch, wireframeScreenFromSearch } from "./wireframeStationLogic";
 import { RootErrorBoundary } from "./RootErrorBoundary";
@@ -313,7 +313,7 @@ createRoot(document.getElementById("root")!).render(
     ) : remote ? (
       <RemoteRoot />
     ) : mock ? (
-      <MockStation project={mockProjectFromSearch(location.search)} />
+      <MockStation project={mockProjectFromSearch(location.search)} artifactId={mockArtifactFromSearch(location.search) ?? undefined} />
     ) : wireframe ? (
       <div style={{ height: "100vh", display: "flex", flexDirection: "column" }}><wireframeStation.Body project={wireframeProjectFromSearch(location.search)} screenId={wireframeScreenFromSearch(location.search)} /></div>
     ) : five ? (
