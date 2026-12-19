@@ -832,17 +832,50 @@ export const READ_ONLY_GIT_SUBS = Object.freeze(['status', 'diff', 'log', 'show'
   'ls-files', 'ls-tree', 'cat-file', 'blame', 'annotate', 'grep', 'merge-base', 'describe', 'shortlog', 'for-each-ref',
   'show-ref', 'name-rev', 'diff-tree', 'diff-index', 'diff-files', 'show-branch', 'cherry', 'count-objects',
   'check-ignore', 'check-attr', 'check-ref-format', 'var', 'version']);
-// 1219C-G sol H3: diff drivers' textconv and diff.external run by default in some reads. The worker git shim (runner/git-shim/git)
-// adds these options right after the subcommand under VS_GIT_READ_ONLY (keep the two lists in sync); `range-diff` is off the
-// allowlist because its inner log runs textconv even with --no-textconv (git 2.53). An alias for one of these subcommands is
-// refused below: the shim only sees the alias name, so it could not add them.
-export const READ_ONLY_GIT_SAFE_OPTS = Object.freeze({
-  diff: ['--no-ext-diff', '--no-textconv'], 'diff-tree': ['--no-ext-diff', '--no-textconv'],
-  'diff-index': ['--no-ext-diff', '--no-textconv'], 'diff-files': ['--no-ext-diff', '--no-textconv'],
-  log: ['--no-ext-diff', '--no-textconv', '--no-show-signature'], show: ['--no-ext-diff', '--no-textconv', '--no-show-signature'],
-  whatchanged: ['--no-ext-diff', '--no-textconv', '--no-show-signature'],
+// 1219C-G grok r2 (rn-b4e6ed9ea871 H1/H2): a read-only worker's git never runs a repo-configured program, for every
+// allowlisted subcommand. The worker git shim runs each allowed call with readOnlyGitPlan's plan: READ_ONLY_GIT_ENV_UNSET
+// unset, READ_ONLY_GIT_ENV_SET exported, then after the worker's own global options (so these win over its allowed `-c`):
+// --no-pager, READ_ONLY_GIT_CONFIG, and every configured driver/helper name in the effective config neutralized by name
+// (READ_ONLY_NAMED_CONFIG: filter.<x>.clean/smudge/process, diff.<x>.textconv/command, merge.<x>.driver,
+// protocol.<x>.allow, pager.<x>, gpg.<x>.program, credential.<x>.helper), then READ_ONLY_GIT_SUB_OPTS right after the
+// subcommand (or its verb). test/git-read-only-helpers.test.mjs runs every form against hostile config. `range-diff` is off
+// the allowlist: its inner log runs textconv even with --no-textconv (git 2.53).
+const NO_PROGRAM = '/dev/null/vs-read-only'; // a program path that cannot exist: a helper set to it fails without running
+export const READ_ONLY_GIT_CONFIG = Object.freeze([
+  'core.fsmonitor=false', 'core.hooksPath=/dev/null', 'core.pager=cat', `diff.external=${NO_PROGRAM}`,
+  // A submodule's child git (status, diff --submodule=diff, status.submoduleSummary) reads the submodule's own config,
+  // whose driver names the superproject's list misses: never look inside submodule work trees.
+  'diff.ignoreSubmodules=dirty', 'diff.submodule=short', 'status.submoduleSummary=false', 'submodule.recurse=false',
+  // gpg: log.showSignature, %G?/%GS in --format, pretty.<name> and format.pretty all verify through gpg.<fmt>.program.
+  'log.showSignature=false', `gpg.program=${NO_PROGRAM}`, `gpg.openpgp.program=${NO_PROGRAM}`, `gpg.x509.program=${NO_PROGRAM}`,
+  `gpg.ssh.program=${NO_PROGRAM}`,
+  // No transport at all: remote show, a partial clone's lazy fetch (remote.<x>.uploadpack, core.sshCommand, credentials).
+  'protocol.allow=never', 'credential.helper=',
+]);
+const READ_ONLY_NAMED_CONFIG = [
+  [/^filter\..+\.(clean|smudge|process)$/, ''], [/^filter\..+\.required$/, 'false'], [/^diff\..+\.(textconv|command)$/, ''],
+  [/^merge\..+\.driver$/, ''], [/^protocol\..+\.allow$/, 'never'], [/^pager\..+$/, 'false'], [/^gpg\..+\.program$/, NO_PROGRAM],
+  [/^credential\..+\.helper$/, ''],
+];
+const NO_DIFF_HELPERS = ['--no-ext-diff', '--no-textconv'];
+const DIFF_OPTS = [...NO_DIFF_HELPERS, '--ignore-submodules=dirty'];
+const LOG_OPTS = [...NO_DIFF_HELPERS, '--no-show-signature'];
+export const READ_ONLY_GIT_SUB_OPTS = Object.freeze({
+  diff: DIFF_OPTS, 'diff-tree': DIFF_OPTS, 'diff-index': DIFF_OPTS, 'diff-files': DIFF_OPTS, status: ['--ignore-submodules=dirty'],
+  log: LOG_OPTS, show: LOG_OPTS, whatchanged: LOG_OPTS, 'stash list': LOG_OPTS, 'reflog show': LOG_OPTS, 'stash show': NO_DIFF_HELPERS,
   grep: ['--no-textconv'], blame: ['--no-textconv'], annotate: ['--no-textconv'],
 });
+// Env a read never needs that only names a program: unset (an agent shell or the runner may carry GIT_EDITOR / GIT_PAGER).
+export const READ_ONLY_GIT_ENV_UNSET = Object.freeze(['GIT_EXTERNAL_DIFF', 'GIT_PAGER', 'GIT_EDITOR', 'GIT_SEQUENCE_EDITOR',
+  'GIT_ASKPASS', 'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_SSH_VARIANT', 'GIT_PROXY_COMMAND']);
+export const READ_ONLY_GIT_ENV_SET = Object.freeze({ GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' });
+// GIT_* env a read-only git may carry. Any other GIT_* is refused (fail closed): GIT_CONFIG_COUNT/KEY_<n>/VALUE_<n>,
+// GIT_CONFIG_PARAMETERS, GIT_CONFIG(_GLOBAL/_SYSTEM) inject config; GIT_EXEC_PATH, GIT_TRACE*, GIT_INDEX_FILE, unknown ones.
+const READ_ONLY_GIT_ENV_OK = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_TERMINAL_PROMPT', 'GIT_OPTIONAL_LOCKS', 'GIT_NO_LAZY_FETCH',
+  'GIT_CONFIG_NOSYSTEM', 'GIT_AUTHOR_NAME', 'GIT_AUTHOR_EMAIL', 'GIT_AUTHOR_DATE', 'GIT_COMMITTER_NAME', 'GIT_COMMITTER_EMAIL',
+  'GIT_COMMITTER_DATE', 'GIT_FLUSH', 'GIT_LITERAL_PATHSPECS', 'GIT_GLOB_PATHSPECS', 'GIT_NOGLOB_PATHSPECS', 'GIT_ICASE_PATHSPECS',
+  'GIT_NO_REPLACE_OBJECTS', 'GIT_CEILING_DIRECTORIES', 'GIT_DISCOVERY_ACROSS_FILESYSTEM', 'GIT_DEFAULT_HASH', 'GIT_ADVICE',
+  'GIT_ATTR_NOSYSTEM', 'GIT_ATTR_SOURCE', 'GIT_PAGER_IN_USE', 'GIT_REFLOG_ACTION', ...READ_ONLY_GIT_ENV_UNSET]);
 const READ_SUB_SET = new Set(READ_ONLY_GIT_SUBS);
 export const READ_ONLY_GIT_FORMS = Object.freeze(['branch (list forms)', 'tag (list forms)', 'worktree list',
   'config --get/--get-all/--get-regexp/--list/get/list/<key>', 'stash list/show', 'reflog [show|exists]',
@@ -891,15 +924,65 @@ const READ_FORMS = {
   'hash-object': (args) => !args.some((a) => (/^-[A-Za-z]+$/.test(a) && a.includes('w')) || longIs(a, 'write')),
 };
 
-/** The -c / --config-env / --exec-path global option a read-only worker may not pass, as a label, else null. */
+// Global options a read-only worker may pass (git 2.53 handle_options), all else refused: -c only with a key on
+// READ_ONLY_CONFIG_KEY and spaced (git has no attached `-ckey=value`; refused anyway), no --config-env, no --exec-path=,
+// no -p/--paginate (the pager), no --help (`git --help <cmd>` is `git help <cmd>`: help.format=web / man.<tool>.cmd viewers).
+const READ_ONLY_GLOBAL_FLAGS = new Set(['--no-pager', '-P', '--bare', '--literal-pathspecs', '--glob-pathspecs', '--noglob-pathspecs',
+  '--icase-pathspecs', '--no-optional-locks', '--no-replace-objects', '--no-lazy-fetch', '--no-advice', '--version', '-v', '-h',
+  '--html-path', '--man-path', '--info-path', '--exec-path']);
+const READ_ONLY_GLOBAL_VALUE = new Set(['-C', '--git-dir', '--work-tree', '--namespace', '--attr-source']);
+
+/** The global option a read-only worker may not pass, as a label, else null. */
 function readOnlyGlobalRefusal(globalWords) {
   for (let k = 0; k < globalWords.length; k++) {
     const { text, dynamic } = globalWords[k];
-    if (text === '--config-env' || text.startsWith('--config-env=') || text.startsWith('--exec-path=')) return `git ${text.split('=')[0]}`;
-    if (text !== '-c') continue;
-    const next = globalWords[++k];
-    const key = next && !next.dynamic ? next.text.split('=')[0] : '';
-    if (dynamic || !READ_ONLY_CONFIG_KEY.test(key)) return `git -c ${key || '<dynamic>'}`;
+    if (text === '-c') {
+      const next = globalWords[++k];
+      const key = next && !next.dynamic ? next.text.split('=')[0] : '';
+      if (!READ_ONLY_CONFIG_KEY.test(key)) return `git -c ${key || '<dynamic>'}`;
+      continue;
+    }
+    if (dynamic) return 'git <dynamic global option>';
+    if (READ_ONLY_GLOBAL_VALUE.has(text)) { k++; continue; }
+    const name = text.split('=')[0];
+    if (READ_ONLY_GLOBAL_FLAGS.has(text) || (name !== text && name.startsWith('--') && READ_ONLY_GLOBAL_VALUE.has(name))) continue;
+    return `git ${name}`;
+  }
+  return null;
+}
+
+/** The GIT_* env var a read-only git may not run with, as a label, else null. */
+function readOnlyEnvRefusal(env) {
+  for (const [k, v] of Object.entries(env ?? {})) {
+    if (v === undefined || !k.toUpperCase().startsWith('GIT_') || READ_ONLY_GIT_ENV_OK.has(k)) continue;
+    return `${k} (git config or program env)`;
+  }
+  return null;
+}
+
+// `--name[=value]` or an abbreviation git would expand (at least `min` chars of the name): its value, else undefined.
+const longValue = (a, name, min, bare) => {
+  if (!a.startsWith('--')) return undefined;
+  const n = a.slice(2).split('=')[0];
+  if (n.length < min || !name.startsWith(n)) return undefined;
+  return a.includes('=') ? a.slice(a.indexOf('=') + 1) : bare;
+};
+
+/** A read form whose child git or diff path would run a helper the plan cannot switch off, as a label, else null. */
+function readOnlyArgRefusal(sub, args) {
+  for (const a of args) {
+    if (a === '--help' || a.startsWith('--help=')) return `git ${sub} --help (help viewers are config programs: use -h)`;
+    // --ignore-submodules=none|untracked and --submodule=diff run a child git inside each submodule, with its own config.
+    const ignore = longValue(a, 'ignore-submodules', 'ignore-su'.length, 'all');
+    if (ignore !== undefined && !['dirty', 'all'].includes(ignore)) return `git ${sub} --ignore-submodules=${ignore}`;
+    const submodule = longValue(a, 'submodule', 'sub'.length, 'log');
+    if (submodule !== undefined && !['short', 'log'].includes(submodule)) return `git ${sub} --submodule=${submodule}`;
+  }
+  // status -v/-vv shows diffs with textconv (git 2.53) and takes no --no-textconv: use git diff / git diff --cached.
+  if (sub === 'status' && args.some((a) => longIs(a, 'verbose') || (/^-[A-Za-z]/.test(a) && /^-[^u]*v/.test(a)))) return 'git status -v';
+  // describe --dirty/--broken refresh the index and check every submodule work tree through a child git.
+  if (sub === 'describe' && args.some((a) => longValue(a, 'dirty', 1, '') !== undefined || longValue(a, 'broken', 1, '') !== undefined)) {
+    return 'git describe --dirty';
   }
   return null;
 }
@@ -907,9 +990,12 @@ function readOnlyGlobalRefusal(globalWords) {
 /**
  * A read-only worker's git classifier: a short label unless `git <argv>` is on the read-only allowlist above, else null.
  * Holds in every repo, linked worktrees included. Aliases resolve as git does (classifyGit: -C, -c alias.x=, --git-dir,
- * GIT_DIR, config files); an unresolved or !shell alias, a dynamic subcommand and anything off the list are refused.
+ * GIT_DIR, config files) and every alias is refused (the plan adds its options after the subcommand word git runs); a
+ * dynamic subcommand, config/exec env, and anything off the list are refused.
  */
 export function readOnlyGitWrite(argv, { cwd = process.cwd(), env = process.env, git = 'git', lookup } = {}) {
+  const envRefusal = readOnlyEnvRefusal(env);
+  if (envRefusal) return envRefusal;
   const words = (argv ?? []).map((w) => (typeof w === 'object' ? w : { text: String(w), dynamic: false, quoted: true }));
   const at = resolveHost(cwd);
   lookup ??= (globals, sub) => gitAliasLookup(globals, sub, { cwd: at, env, git });
@@ -921,16 +1007,17 @@ export function readOnlyGitWrite(argv, { cwd = process.cwd(), env = process.env,
   if (globalRefusal) return globalRefusal;
   const { sub, args } = g;
   if (!sub) return null; // `git --version`, `git -C x`: no subcommand runs
-  if (args[0] === '-h' || (args[0] === '--help' && args.length === 1)) return null;
-  // The shim adds READ_ONLY_GIT_SAFE_OPTS after the subcommand word it sees: an alias name gets none (1219C-G sol H3).
   const typed = parseGitArgv(words, at, gitEnv).sub;
-  if (typed !== sub && Object.hasOwn(READ_ONLY_GIT_SAFE_OPTS, sub)) return `git ${typed} (an alias for git ${sub}: run git ${sub} directly)`;
+  if (typed !== sub) return `git ${typed} (an alias for git ${sub}: run git ${sub} directly)`;
+  if (args[0] === '-h') return null;
   // --output=<file> writes a file; --ext-diff / --textconv / --filters / --show-signature (and abbreviations) run helper
   // commands (idea-2897 L1). Every word, `--` included (1219C-G sol H2): git may read a `--` as an option's value and keep
   // parsing options after it, so a pathspec spelled like one of these is refused too.
   const helperOpt = args.find((a) => isGitWriteLongOption(a, sub));
   if (helperOpt) return `git ${sub} ${helperOpt.split('=')[0]}`;
   if (args.some((a) => GIT_SIGNATURE_FORMAT_RE.test(a))) return `git ${sub} %G (a signature check runs gpg)`;
+  const argRefusal = readOnlyArgRefusal(sub, args);
+  if (argRefusal) return argRefusal;
   if (READ_SUB_SET.has(sub)) {
     // grep -O / --open-files-in-pager runs a command on the matches.
     if (sub === 'grep' && args.some((a) => (/^-[A-Za-z]+$/.test(a) && a.includes('O')) || a.startsWith('-O') || longIs(a, 'open-files-in-pager'))) return 'git grep -O';
@@ -938,6 +1025,71 @@ export function readOnlyGitWrite(argv, { cwd = process.cwd(), env = process.env,
   }
   if (Object.hasOwn(READ_FORMS, sub) && READ_FORMS[sub](args)) return null;
   return `git ${sub}${args[0] && !args[0].startsWith('-') ? ` ${args[0]}` : ''}`;
+}
+
+const shQuote = (s) => `'${String(s).replaceAll("'", "'\\''")}'`;
+// Global options the config listing needs to read the same config git will (where the repo is, which -c keys).
+const CONFIG_SCOPE_GLOBALS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--bare']);
+
+/**
+ * The worker git shim's plan for a read-only git call (1219C-G grok r2): { label } when refused, else { plan }, sh code the
+ * shim evals right before `exec git "$@"`: unset/export READ_ONLY_GIT_ENV_*, then `set --` the argv with --no-pager, the
+ * READ_ONLY_GIT_CONFIG `-c` overrides plus every configured driver/helper name neutralized (from `git config --name-only
+ * --list` in the same cwd, env and scope), and READ_ONLY_GIT_SUB_OPTS. The worker's own words are referenced as "${i}", so
+ * the argv git gets keeps their exact bytes. `configNames` (tests) skips the listing.
+ */
+export function readOnlyGitPlan(argv, { cwd = process.cwd(), env = process.env, git = 'git', lookup, configNames } = {}) {
+  const words = (argv ?? []).map(String);
+  const label = readOnlyGitWrite(words, { cwd, env, git, lookup });
+  if (label) return { label };
+  const runEnv = { ...env };
+  for (const k of READ_ONLY_GIT_ENV_UNSET) delete runEnv[k];
+  Object.assign(runEnv, READ_ONLY_GIT_ENV_SET);
+  const envPlan = `unset ${READ_ONLY_GIT_ENV_UNSET.join(' ')}; export ${Object.entries(READ_ONLY_GIT_ENV_SET).map(([k, v]) => `${k}=${v}`).join(' ')}`;
+  const at = resolveHost(cwd);
+  const g = parseGitArgv(words.map((text) => ({ text, dynamic: false, quoted: true })), at,
+    { workTree: env?.GIT_WORK_TREE || null, gitDir: env?.GIT_DIR || null });
+  if (!g.sub) return { plan: `${envPlan}; set -- "$@"` };
+  let names = configNames;
+  if (!names) {
+    const scope = [];
+    for (let k = 0; k < g.globalWords.length; k++) {
+      const w = g.globalWords[k].text;
+      const name = w.split('=')[0];
+      if (CONFIG_SCOPE_GLOBALS.has(w) && w !== '--bare') { scope.push(w, g.globalWords[++k].text); continue; }
+      if (w === '--bare' || (name !== w && CONFIG_SCOPE_GLOBALS.has(name))) scope.push(w);
+      else if (READ_ONLY_GLOBAL_VALUE.has(w)) k++;
+    }
+    let r;
+    try {
+      r = spawnSync(git, [...scope, 'config', '--name-only', '--list', '-z'], { cwd: at, env: runEnv, timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (err) { r = { error: err }; }
+    // Exit 1 with no output: no config file at all.
+    if (r.error || !(r.status === 0 || (r.status === 1 && !r.stdout?.length))) return { label: 'git config (could not list it to switch helpers off)' };
+    try { names = new TextDecoder('utf-8', { fatal: true }).decode(r.stdout).split('\0').filter(Boolean); } catch {
+      return { label: 'git config (a name that is not UTF-8)' };
+    }
+  }
+  const overrides = [...READ_ONLY_GIT_CONFIG];
+  for (const n of names) {
+    const hit = READ_ONLY_NAMED_CONFIG.find(([re]) => re.test(n));
+    if (!hit) continue;
+    // `-c <name>=<value>` splits at the first '=': a driver name with '=' or a newline cannot be switched off.
+    if (/[=\n]/.test(n)) return { label: `git config ${n.split('=')[0]}= (a helper name -c cannot override)` };
+    overrides.push(`${n}=${hit[1]}`);
+  }
+  const k = g.globalWords.length; // argv index of the subcommand word (aliases are refused, so it is the one git runs)
+  const verbKey = `${g.sub} ${g.args[0]}`;
+  const after = Object.hasOwn(READ_ONLY_GIT_SUB_OPTS, verbKey) ? k + 1 : k;
+  const subOpts = READ_ONLY_GIT_SUB_OPTS[Object.hasOwn(READ_ONLY_GIT_SUB_OPTS, verbKey) ? verbKey : g.sub] ?? [];
+  const ref = (i) => `"\${${i + 1}}"`;
+  const out = [];
+  for (let i = 0; i < k; i++) out.push(ref(i));
+  out.push('--no-pager', ...[...new Set(overrides)].flatMap((o) => ['-c', shQuote(o)]));
+  for (let i = k; i <= after; i++) out.push(ref(i));
+  out.push(...subOpts.map(shQuote));
+  for (let i = after + 1; i < words.length; i++) out.push(ref(i));
+  return { plan: `${envPlan}; set -- ${out.join(' ')}` };
 }
 
 /** Refusal text for a read-only worker's git write (`label` from readOnlyGitWrite). */
