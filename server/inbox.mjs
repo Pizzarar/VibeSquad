@@ -1065,7 +1065,7 @@ export const INBOX_MEDIA_MAX_BYTES = 8 * 1024 * 1024;
 export const INBOX_MEDIA_MAX_PER_CARD = 4;
 const MEDIA_TYPES = { "image/png": "png", "image/jpeg": "jpg", "image/webp": "webp" };
 /** The bytes must actually be the image type the client claims (no relying on the Content-Type header alone). */
-function sniffImage(b) {
+export function sniffImage(b) {
   if (b.length > 8 && b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
   if (b.length > 3 && b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return "image/jpeg";
   if (b.length > 12 && b.toString("latin1", 0, 4) === "RIFF" && b.toString("latin1", 8, 12) === "WEBP") return "image/webp";
