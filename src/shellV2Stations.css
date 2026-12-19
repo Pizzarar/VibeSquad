@@ -120,11 +120,6 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
 }
 .shell-v2-station-hit input { flex: 1 1 160px; min-width: 0; }
 
-/* The station row uses space that was previously part of the workspace. */
-html[data-vibe="boring"] .boring-app:has(.shell-v2-station-strip) .boring-decision-desk.shell-v2-workspace {
-  min-height: 480px;
-}
-
 @media (max-height: 780px) {
   html[data-vibe="boring"] .boring-app[data-shell="v2"] > .boring-main:has(> .shell-v2-workspace) > .boring-topbar {
     min-height: 36px;

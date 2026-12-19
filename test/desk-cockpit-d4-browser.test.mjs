@@ -30,7 +30,7 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     const url = baseUrl + "/?demo=1&riff=1&team=vibesquad&agent=demo-lead-vs&focus=needs-you";
     const initScript = 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
     const { page } = await openPage({ routeHandlers, url, initScript, contextOptions: { viewport: { width: 1920, height: 1080 } } });
-    const openTry = page.getByTestId("shell-v2-frame").getByRole("button", { name: "Try", exact: true });
+    const openTry = page.locator(".shell-v2-header").getByRole("button", { name: "Try", exact: true });
     await openTry.click();
     const monitor = page.getByTestId("shell-v2-try-monitor");
     const preview = monitor.frameLocator("iframe");

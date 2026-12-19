@@ -360,6 +360,18 @@ html[data-vibe="boring"] .shell-v2-center .boring-convo-col > .boring-perm-stack
   max-height: max(0px, calc(100% - 191px));
 }
 
+html[data-vibe="boring"] .shell-v2-center .perm-card {
+  width: calc(100% - 24px);
+  margin-top: 6px;
+  padding-inline: 8px;
+  padding-bottom: 8px;
+  gap: 0;
+}
+html[data-vibe="boring"] .shell-v2-center .perm-card .perm-actions { gap: 4px; }
+html[data-vibe="boring"] .shell-v2-center .perm-card .perm-actions > .btn { padding-inline: 8px; }
+html[data-vibe="boring"] .shell-v2-center .perm-card .perm-head { margin-bottom: 0; padding-block: 6px; }
+html[data-vibe="boring"] .shell-v2-center .perm-card .perm-deny-msg { flex: 1 1 140px; width: auto; min-width: 0; }
+
 @container shell-v2-center (max-height: 560px) {
   html[data-vibe="boring"] .shell-v2-center .drawer > .composer { padding-block: 4px; }
   html[data-vibe="boring"] .shell-v2-center .boring-composer-row { gap: 3px; padding-block: 4px; }
@@ -370,17 +382,6 @@ html[data-vibe="boring"] .shell-v2-center .boring-convo-col > .boring-perm-stack
     resize: none;
   }
   html[data-vibe="boring"] .shell-v2-center .boring-composer-bar { padding-top: 3px; }
-  html[data-vibe="boring"] .shell-v2-center .perm-card {
-    width: calc(100% - 24px);
-    margin-top: 6px;
-    padding-inline: 8px;
-    padding-bottom: 8px;
-    gap: 0;
-  }
-  html[data-vibe="boring"] .shell-v2-center .perm-card .perm-actions { gap: 4px; }
-  html[data-vibe="boring"] .shell-v2-center .perm-card .perm-actions > .btn { padding-inline: 8px; }
-  html[data-vibe="boring"] .shell-v2-center .perm-card .perm-head { margin-bottom: 0; padding-block: 6px; }
-  html[data-vibe="boring"] .shell-v2-center .perm-card .perm-deny-msg { flex: 1 1 140px; width: auto; min-width: 0; }
   html[data-vibe="boring"] .shell-v2-center .boring-composer-bar > .boring-composer-config-toggle { display: inline-flex; }
   html[data-vibe="boring"] .shell-v2-center .boring-composer-cfg:not([data-open]),
   html[data-vibe="boring"] .shell-v2-center .boring-composer-cfg:not([data-open]) + .btn { display: none; }
