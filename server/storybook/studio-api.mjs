@@ -14,6 +14,28 @@ const MAX_SNAPSHOTS = 8;
 const MAX_WATCH_ENTRIES = 2 * MAX_ENTRIES + 1;
 export const clearStudioCache = () => snapshots.clear();
 const fail = (status, message) => { throw Object.assign(new Error(message), { status }); };
+const exposed = (status, message) => Object.assign(new Error(message), { status, expose: true });
+const INIT_WRITE_REASONS = { EACCES: "permission denied", EPERM: "permission denied", EROFS: "the checkout is read-only", ENOSPC: "the disk is full" };
+
+// Map the Init failures we can name to accurate messages; anything else stays generic (no host paths) and is logged.
+export function initError(error, directoryStatus) {
+  if (error?.status) return error; // already an API error (e.g. an unsafe studio/ entry)
+  let initialized = false;
+  try { initialized = directoryStatus().initialized; } catch {}
+  // Only a studio.yaml/yml that now exists means a concurrent Init won; a starter-file collision does not.
+  if (initialized) return exposed(409, "Studio is already initialized.");
+  const collision = /^Expected a directory at (studio(?:[\\/][\w.-]+)*)\.$/.exec(error?.message ?? "")?.[1];
+  if (collision) {
+    return exposed(409, `Could not create Studio: ${collision.replaceAll("\\", "/")} is a file, not a folder. Move it aside, then retry.`);
+  }
+  if (error?.code === "EEXIST" || error?.code === "ENOTDIR") {
+    return exposed(409, "Could not create Studio: a starter path inside studio/ is taken by something that is not a file. Move it aside, then retry.");
+  }
+  const reason = INIT_WRITE_REASONS[error?.code];
+  if (reason) return exposed(500, `Could not create studio/ in this Squad's main checkout: ${reason}. Check that the folder is writable, then retry.`);
+  console.error("[storybook] studio init failed:", error);
+  return exposed(500, "Could not create studio/ in this Squad's main checkout. Retry; if it keeps failing, check the VibeSquad server log.");
+}
 
 // Git's numstat misses same-length edits to dirty files. Sample metadata only,
 // including untracked files, replacements and creation of the studio directory.
@@ -182,14 +204,7 @@ export async function studioRequest({ key, action, query, resolve, read, signal 
     try {
       return await initStudio(repo);
     } catch (error) {
-      if (error.code === "EEXIST" || error.message === "Studio is already initialized.") {
-        fail(409, "Studio is already initialized.");
-      }
-      const reasons = { EACCES: "permission denied", EPERM: "permission denied", EROFS: "the checkout is read-only", ENOSPC: "the disk is full" };
-      const safe = new Error(`Could not create studio/ in this Squad's main checkout${reasons[error.code] ? `: ${reasons[error.code]}` : ""}. Check that the folder is writable, then retry.`);
-      safe.status = 500;
-      safe.expose = true;
-      throw safe;
+      throw initError(error, directoryStatus);
     }
   }
   if (action === "path") return { project: key, supported: false, steps: [] };

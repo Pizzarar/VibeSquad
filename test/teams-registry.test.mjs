@@ -251,3 +251,32 @@ test(
     });
   }),
 );
+
+test(
+  "studioEnabled round-trips true and false through PUT /api/teams and rejects a non-boolean with 400",
+  withEnv(async ({ repo, vsHome }) => {
+    const homeFile = join(vsHome, "teams.json");
+    writeJson(homeFile, { teams: [{ id: "vibesquad", name: "VibeSquad", lanes: [], paths: [] }] });
+    await withServer(repo, async (base) => {
+      const get = async () => (await fetch(`${base}/api/teams`)).json();
+      const put = (team, revision) => fetch(`${base}/api/teams`, {
+        method: "PUT", headers: ownerHeaders({ "content-type": "application/json" }), body: JSON.stringify({ teams: [team], revision }),
+      });
+      let got = await get();
+      assert.equal(got.teams[0].studioEnabled, undefined);
+      for (const value of [true, false]) {
+        const res = await put({ ...got.teams[0], studioEnabled: value }, got.revision);
+        assert.equal(res.status, 200, await res.clone().text());
+        assert.equal(readJson(homeFile).teams[0].studioEnabled, value);
+        got = await get();
+        assert.equal(got.teams[0].studioEnabled, value);
+      }
+      const before = readFileSync(homeFile, "utf8");
+      const bad = await put({ ...got.teams[0], studioEnabled: "yes" }, got.revision);
+      assert.equal(bad.status, 400);
+      assert.match(await bad.text(), /bad studioEnabled/);
+      assert.equal(readFileSync(homeFile, "utf8"), before);
+      assert.equal((await get()).teams[0].studioEnabled, false);
+    });
+  }),
+);

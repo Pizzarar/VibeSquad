@@ -148,6 +148,8 @@ test("search finds settings by label across sections, including rehoused ones", 
   assert.ok(P.searchSettings("profile").some((h) => h.id === "newAgent.profile"));
   assert.ok(P.searchSettings("update channel").some((h) => h.section === "about"));
   assert.ok(P.searchSettings("SCALE").some((h) => h.id === "ui-scale"));
+  // B5: the per-Squad Studio toggle is findable by name and by the EFI view it replaces.
+  for (const q of ["storybook studio", "studio", "efi"]) assert.ok(P.searchSettings(q).some((h) => h.id === "storybook-studio" && h.section === "team"), q);
   assert.deepEqual(P.searchSettings("   "), []);
   assert.deepEqual(P.searchSettings("zzzz"), []);
 });

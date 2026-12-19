@@ -478,6 +478,7 @@ export const EXTRA_SETTINGS: { id: string; section: HomeSection; label: string; 
   { id: "teams", section: "team", label: "Teams and lanes" },
   { id: "path-matchers", section: "team", label: "Path matchers" },
   { id: "crunch-mode", section: "team", label: "Crunch all lanes (per-Squad auto-pilot)", keywords: ["crunch", "vibe", "auto", "lean", "autopilot", "lanes"] },
+  { id: "storybook-studio", section: "team", label: "Storybook Studio (per-Squad, replaces the EFI view)", keywords: ["storybook", "studio", "story", "narrative", "efi", "quest", "dialogue"] },
   { id: "token-thresholds", section: "team", label: "Token thresholds" },
   { id: "runner-providers", section: "runner", label: "Models & Providers", keywords: ["runner", "routing", "manual", "off"] },
   { id: "profiles", section: "profiles", label: "Agent profiles" },
