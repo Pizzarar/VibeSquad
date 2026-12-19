@@ -241,3 +241,36 @@ test("M1 runner HTTP: an agent POST /agents or /meta with the seat markers is 40
   assert.throws(() => spawnMetaForAgent({ id: ids.worker, role: "worker", team: "sq", lane: "art" }, { labels: { "vs.tools": "none" } }), { status: 403 });
   assert.equal(runner.status(ids.seat).meta?.labels?.mockSeat ?? runner.status(ids.seat).labels?.mockSeat, "1");
 });
+
+// ---- L1: request close aborts the riff
+test("L1: caller abort cancels the dispatch, returns 499, saves no version, releases the lock", async () => {
+  const home = tmp();
+  const opts = { homeDir: home };
+  const doc = (x) => `<!doctype html><html><body><p>${x}</p></body></html>`;
+  const created = await createMockHandler("demo", { html: doc("v1") }, opts);
+  const id = created.body.artifactId;
+  const before = listMockVersions("demo", id, opts).length;
+  const ctl = new AbortController();
+  let dispatchSignal, settled = false;
+  const dispatch = (_p, o) => { dispatchSignal = o.signal; return new Promise((_, rej) => o.signal.addEventListener("abort", () => setTimeout(() => { settled = true; rej(new Error("cancelled")); }, 10))); };
+  const p = riffHandler("demo", id, { instruction: "x" }, { ...opts, dispatch, signal: ctl.signal });
+  await new Promise((r) => setTimeout(r, 20));
+  ctl.abort();
+  const r = await p;
+  assert.equal(r.status, 499);
+  assert.equal(dispatchSignal.aborted, true, "dispatcher told to cancel (seat cancelled + archived there)");
+  assert.equal(settled, true, "handler waited for the cancel to settle");
+  assert.equal(listMockVersions("demo", id, opts).length, before, "no version saved after abort");
+  // a reply racing the abort is dropped
+  const ctl2 = new AbortController();
+  const r2 = await riffHandler("demo", id, { instruction: "x" }, { ...opts, signal: ctl2.signal, dispatch: async () => { ctl2.abort(); return "```html\n" + doc("late") + "\n```"; } });
+  assert.equal(r2.status, 499);
+  assert.equal(listMockVersions("demo", id, opts).length, before);
+  // already-aborted never dispatches; null path: no signal still saves
+  const ctl3 = new AbortController(); ctl3.abort();
+  let called = false;
+  assert.equal((await riffHandler("demo", id, { instruction: "x" }, { ...opts, signal: ctl3.signal, dispatch: async () => { called = true; return ""; } })).status, 499);
+  assert.equal(called, false);
+  assert.equal((await riffHandler("demo", id, { instruction: "x" }, { ...opts, dispatch: async () => "```html\n" + doc("ok") + "\n```" })).status, 201);
+  assert.equal((await createFromSpecHandler("demo", { spec: "s" }, { ...opts, signal: ctl3.signal, dispatch: async () => "" })).status, 499);
+});

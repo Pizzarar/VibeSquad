@@ -2124,7 +2124,13 @@ async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
     if (!playable.isValidProjectSlug(project)) return sendJson(res, 400, { ok: false, error: "INVALID_PROJECT", message: "Invalid project slug" });
     const o = { homeDir: opts.homeDir };
     const meta = { title: body.title, createdBy: "owner" };
-    const seat = { ...o, dispatch: opts.mockDispatch ?? (mockSeatDispatch ??= createSeatDispatch({ home: opts.homeDir || vsHome() })) };
+    // @Dra M3b fix2 L1: the owner closing the request (tab closed, fetch aborted) cancels the riff: the seat is cancelled and
+    // archived, and nothing is saved. `close` on the response before it ended = the connection went away.
+    const ctl = new AbortController();
+    const onClose = () => { if (!res.writableEnded) ctl.abort(); };
+    res.once("close", onClose);
+    req.once("aborted", onClose);
+    const seat = { ...o, signal: ctl.signal, dispatch: opts.mockDispatch ?? (mockSeatDispatch ??= createSeatDispatch({ home: opts.homeDir || vsHome() })) };
     if (route === "/from-spec" && !read) return send(await mockRoutes.createFromSpecHandler(project, { spec: body.spec, title: body.title }, seat));
     if (!route && !read) return send(await mockRoutes.createMockHandler(project, { ...meta, html: body.html }, o));
     if (!m) return sendJson(res, 404, { ok: false, error: "not found" });

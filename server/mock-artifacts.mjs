@@ -158,6 +158,12 @@ export function writeMockPin(project, id, version, spec, options) {
   // @Dra M3b fix L3: never write through the pin path. Exclusive-create a temp file in the verified dir ("wx" fails on any
   // existing entry, a planted symlink included), then rename it over the pin: rename replaces a symlink swapped in after the
   // check instead of following it, so the write cannot land outside the store.
+  // @Dra M3b fix2 L2, accepted residual (review rn-f617906de6c8 L2, not fixed): refuseSymlinks([dir]) and the writeFileSync /
+  // renameSync below each resolve `dir` by PATH, not by an open directory handle. A local process running as the same uid
+  // with write access to the store's parent directories (<scratch>/<project>/mock-artifacts/<id>, see artifactPaths) can
+  // swap `dir` (or a parent) for a symlink between the check and the write, so the temp file and the pin land wherever that
+  // link points. Node has no openat/renameat, and such a process can already write any file this uid owns (same-user is
+  // the accepted limit, SECURITY.md), so the race adds no new capability. The final filename itself is covered: "wx" + rename never follows a link.
   refuseSymlinks([dir]);
   const tmp = path.join(dir, `.pin-v${version}.${randomBytes(6).toString("hex")}.tmp`);
   try {

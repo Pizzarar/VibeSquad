@@ -191,3 +191,47 @@ test("L4: route timeout aborts the dispatch signal; lock released only after the
   assert.equal(r2.status, 504); assert.equal(s2.aborted, true);
   assert.equal((await riffHandler("demo", c.body.artifactId, { instruction: "x" }, { ...opts, dispatch: async () => fence("ok") })).status, 201);
 });
+
+// @Dra M3b fix4 L1: the owner closing the HTTP request mid-riff goes through handleMockArtifacts' res close / req aborted
+// wiring and the real seat dispatcher: 499, no new version, the seat cancelled and archived.
+test("HTTP: owner request closed mid-riff answers 499, saves nothing, cancels + archives the seat", async () => {
+  let started;
+  const seatStarted = new Promise(r => { started = r; });
+  const calls = [];
+  const backend = {
+    createAgent: async a => { calls.push(["create", a.labels?.mockSeat]); started(); return { id: "rn-seatL1" }; },
+    waitForFinish: () => new Promise(() => {}), // the seat never answers: only the close can end the riff
+    fetchAgentTimeline: async () => { calls.push(["timeline"]); return { entries: [] }; },
+    cancelAgent: async id => { calls.push(["cancel", id]); },
+    archiveAgent: async id => { calls.push(["archive", id]); },
+  };
+  const seatHome = mkdtempSync(path.join(tmpRoot, "mock-riff-l1-"));
+  after(() => rmSync(seatHome, { recursive: true, force: true }));
+  const api2 = createVibesquadMiddleware(home, { verifyAgent, homeDir: home, mockDispatch: createSeatDispatch({ backend, home: seatHome }) });
+  let answered, finished;
+  const done = new Promise(r => { finished = r; });
+  const srv = createServer((req, res) => {
+    // sendJson sets res.statusCode then ends; on a closed socket the status is only visible server-side.
+    Promise.resolve(api2(req, res, () => res.writeHead(404).end())).finally(() => { if (req.url.endsWith("/riff")) { answered = res.statusCode; finished(); } });
+  });
+  srv.listen(0, "127.0.0.1");
+  await once(srv, "listening");
+  after(() => new Promise(d => { srv.closeAllConnections?.(); srv.close(d); }));
+  const url = `http://127.0.0.1:${srv.address().port}/__vibesquad/mock-artifacts`;
+  const c = await createMockHandler("game", { html: doc("l1") }, opts);
+  const id = c.body.artifactId;
+  const before = listMockVersions("game", id, opts).length;
+  const ctl = new AbortController();
+  const req = fetch(`${url}/${id}/riff`, { method: "POST", signal: ctl.signal, headers: { ...owner, "content-type": "application/json" }, body: JSON.stringify({ project: "game", instruction: "x" }) });
+  req.catch(() => {});
+  await seatStarted;
+  ctl.abort();
+  await assert.rejects(req, { name: "AbortError" });
+  await done;
+  assert.equal(answered, 499);
+  assert.deepEqual(calls.filter(([k]) => k !== "create"), [["cancel", "rn-seatL1"], ["archive", "rn-seatL1"]], "seat cancelled then archived, reply never read");
+  assert.equal(calls[0][1], "1", "the riff ran on a mock seat");
+  assert.equal(listMockVersions("game", id, opts).length, before, "no version saved");
+  // lock released: the next riff on the same artifact runs
+  assert.equal((await post(owner, `/${id}/riff`, { project: "game", instruction: "again" })).status, 201);
+});

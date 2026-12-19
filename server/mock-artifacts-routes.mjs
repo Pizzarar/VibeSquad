@@ -216,16 +216,21 @@ export const pinMockHandler = (project, id, { version, spec } = {}, options) =>
 
 // ---- @Dra M3b2: riff loop. dispatch(prompt, {label}) => reply text (a fake in tests, a real seat in production).
 const inflight = new Set();
-export const RIFF_STATUS = { SEAT_BUSY: 409, SEAT_TIMEOUT: 504, SEAT_UNAVAILABLE: 503, SEAT_FAILED: 502 };
+// SEAT_CANCELLED (@Dra M3b fix2 L1): the caller went away (HTTP request closed); nobody reads the answer, 499 is for the log.
+export const RIFF_STATUS = { SEAT_BUSY: 409, SEAT_TIMEOUT: 504, SEAT_UNAVAILABLE: 503, SEAT_FAILED: 502, SEAT_CANCELLED: 499 };
 const MAX_TEXT = 64 * 1024;
 const CANCEL_GRACE_MS = 10_000;
 const text = v => (typeof v === "string" ? v : "");
 
-async function runSeat(key, dispatch, project, id, { spec, currentHtml, instruction, title }, options, timeoutMs = 5 * 60 * 1000 + 15000) {
+// `signal` (@Dra M3b fix2 L1): the caller's abort (the API aborts it when the HTTP request closes before the answer). It
+// aborts the dispatch exactly like the outer timeout (the seat dispatcher cancels + archives its agent) and nothing is saved.
+async function runSeat(key, dispatch, project, id, { spec, currentHtml, instruction, title }, { signal, ...options } = {}, timeoutMs = 5 * 60 * 1000 + 15000) {
   if (typeof dispatch !== "function") return { status: 503, body: { error: "SEAT_UNAVAILABLE", message: "No seat dispatcher configured" } };
   if (text(spec).length > MAX_TEXT || text(instruction).length > MAX_TEXT) return err(new MockArtifactError("INVALID_CONTENT", "Spec or instruction too long"));
+  if (signal?.aborted) return { status: 499, body: { error: "SEAT_CANCELLED", message: "Request closed before the seat started" } };
   if (inflight.has(key)) return { status: 409, body: { error: "SEAT_BUSY", message: "A riff is already running for this mock" } };
   inflight.add(key);
+  let onCallerAbort;
   try {
     let reply;
     let timer;
@@ -233,6 +238,11 @@ async function runSeat(key, dispatch, project, id, { spec, currentHtml, instruct
     // held until the dispatch settles after that cancel request, bounded by a grace so a dispatcher that ignores the
     // signal cannot hold it forever.
     const ctl = new AbortController();
+    const cancelled = new Promise((_, rej) => {
+      onCallerAbort = () => rej(Object.assign(new Error("Request closed; seat cancelled"), { code: "SEAT_CANCELLED" }));
+      signal?.addEventListener("abort", onCallerAbort, { once: true });
+    });
+    cancelled.catch(() => {});
     const run = Promise.resolve().then(() => dispatch(buildRiffPrompt({ spec: text(spec), currentHtml, instruction: text(instruction) }), { label: key, signal: ctl.signal }));
     run.catch(() => {});
     try {
@@ -240,9 +250,9 @@ async function runSeat(key, dispatch, project, id, { spec, currentHtml, instruct
         timer = setTimeout(() => rej(Object.assign(new Error("Seat timed out"), { code: "SEAT_TIMEOUT" })), timeoutMs);
         timer.unref?.();
       });
-      reply = await Promise.race([run, expire]);
+      reply = await Promise.race([run, cancelled, expire]);
     } catch (e) {
-      if (e?.code === "SEAT_TIMEOUT" && !ctl.signal.aborted) {
+      if ((e?.code === "SEAT_TIMEOUT" || e?.code === "SEAT_CANCELLED") && !ctl.signal.aborted) {
         ctl.abort();
         let grace;
         await Promise.race([run.catch(() => {}), new Promise(r => { grace = setTimeout(r, Math.min(CANCEL_GRACE_MS, timeoutMs)); grace.unref?.(); })]);
@@ -250,13 +260,18 @@ async function runSeat(key, dispatch, project, id, { spec, currentHtml, instruct
       }
       return { status: RIFF_STATUS[e?.code] ?? 502, body: { error: e?.code ?? "SEAT_FAILED", message: String(e?.message ?? e) } };
     } finally { clearTimeout(timer); }
+    // A reply that raced the caller's abort is dropped: a closed request never saves a version.
+    if (signal?.aborted || ctl.signal.aborted) return { status: 499, body: { error: "SEAT_CANCELLED", message: "Request closed; nothing saved" } };
     const x = extractHtml(reply);
     if (!x.ok) return { status: x.error === "MOCK_TOO_LARGE" ? 413 : 422, body: { error: x.error, message: x.message } };
     const meta = { title: title ?? null, createdBy: "seat" };
     return id === null
       ? ok(await createMock(project, x.html, meta, options), 201)
       : ok(await addMockVersion(project, id, x.html, meta, options), 201);
-  } finally { inflight.delete(key); }
+  } finally {
+    if (onCallerAbort) signal?.removeEventListener("abort", onCallerAbort);
+    inflight.delete(key);
+  }
 }
 
 /** Owner pastes a spec: the seat writes the first version of a new artifact. One in-flight per project. */
