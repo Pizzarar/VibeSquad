@@ -14,6 +14,7 @@ import { callTool, createContext } from "../server/mcp/tools.mjs";
 import { resolveLeadWinner, whoCandidate } from "../server/identity.mjs";
 import { commandAgentVerb, resolveIdentity } from "../cli/vs.mjs";
 import { tokenFor, verifiedIdentity } from "./helpers/agent-token.mjs";
+import { LEAD_FLAG_DEFAULT } from "../server/lead-thresholds.mjs";
 
 process.env.VS_DEFAULT_BACKEND = "paseo";
 delete process.env.VS_BACKEND;
@@ -571,9 +572,9 @@ test("L2r2: evaluateLead releases its once-only claim when setLabels fails, so t
     const old = lead(w);
     let fail = true;
     const c = coordinator(w, { setLabels: async (id, labels, name) => { if (fail) throw new Error("label boom"); return w.updateAgent(id, { name, labels }); } });
-    await assert.rejects(c.evaluateLead(old, { usedTokens: 100_000 }), /label boom/);
+    await assert.rejects(c.evaluateLead(old, { usedTokens: LEAD_FLAG_DEFAULT }), /label boom/);
     fail = false;
-    const r = await c.evaluateLead(w.agents.get("rn-lead1"), { usedTokens: 100_000 });
+    const r = await c.evaluateLead(w.agents.get("rn-lead1"), { usedTokens: LEAD_FLAG_DEFAULT });
     assert.equal(r.stage, "flag-150");
     assert.equal(r.triggered, true, "retried instead of being stuck as already-flagged");
   } finally { w.cleanup(); }

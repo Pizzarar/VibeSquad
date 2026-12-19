@@ -336,7 +336,7 @@ for (const [label, extra] of [["errored", { status: "error" }], ["lost", { statu
     assert.equal(compacts(r).length, 0);
     const l = r.agents.get("rn-le").labels;
     assert.equal(l["vs.compacted-at"], undefined);
-    assert.equal(l["handoff-nudged"] ?? l["handoff-flagged"], "1", "the 100k soft stage ran");
+    assert.equal(l["handoff-nudged"] ?? l["handoff-flagged"], "1", "the flag soft stage ran");
     w.stop();
   });
 }

@@ -238,7 +238,7 @@ test("huge prompt line: scan finds the prompt — queued 5s not stale, past thre
   }
 });
 
-test("Done-when #1: simulated lead stepping 100k -> 250k -> 300k triggers flag, auto-handoff, and forced handoff each at most once", async () => {
+test("Done-when #1: simulated lead stepping flag -> 250k -> 300k triggers flag, auto-handoff, and forced handoff each at most once", async () => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;
   process.env.VIBESQUAD_HOME = env.vsHome;
@@ -275,6 +275,7 @@ test("Done-when #1: simulated lead stepping 100k -> 250k -> 300k triggers flag, 
       lastUsage: { contextWindowUsedTokens: 120_000 },
     };
     agents.set(lead.id, lead);
+    assert.equal(LEAD_FLAG_DEFAULT, 150_000, "idea-2880: code default matches the installed registry flag");
 
     const coordinator = createLeadHandoffCoordinator({
       rootDir: env.dir,
@@ -318,26 +319,26 @@ test("Done-when #1: simulated lead stepping 100k -> 250k -> 300k triggers flag, 
       },
     });
 
-    // Below 100k -> nothing fires
-    const belowFlag = await coordinator.evaluateLead(lead, { usedTokens: 99_999 });
+    // Below the flag -> nothing fires
+    const belowFlag = await coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT - 1 });
     assert.equal(belowFlag.triggered, false);
     assert.equal(belowFlag.stage, "none");
 
-    // Step 1: 100k -> Soft flag + nudge fires ONCE
-    const firstFlag = await coordinator.evaluateLead(lead, { usedTokens: 100_000 });
+    // Step 1: the flag -> Soft flag + nudge fires ONCE
+    const firstFlag = await coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT });
     assert.equal(firstFlag.triggered, true);
     assert.equal(firstFlag.stage, "flag-150");
     assert.equal(lead.labels["handoff-flagged"], "1");
-    assert.equal(lead.labels["needs-you"], undefined, "idea-2821: the 100k flag never raises an owner needs-you");
+    assert.equal(lead.labels["needs-you"], undefined, "idea-2821: the flag never raises an owner needs-you");
     assert.equal(messages.length, 1);
     assert.equal(messages[0].id, lead.id);
     assert.equal(messages[0].text, SOFT_FLAG_NUDGE);
     // idea-214: a plain send. It asks the lead to start its handoff and fires once (handoff-nudged), so a drop would lose it.
-    assert.equal(messages[0].steerOnly, undefined, "the 100k nudge may wake an idle lead");
+    assert.equal(messages[0].steerOnly, undefined, "the flag nudge may wake an idle lead");
 
-    // Repeated evaluation at 100k / 180k -> does NOT fire again
-    const repeatedFlag = await coordinator.evaluateLead(lead, { usedTokens: 100_000 });
-    const r180 = await coordinator.evaluateLead(lead, { usedTokens: 180_000 });
+    // Repeated evaluation at the flag / 200k -> does NOT fire again
+    const repeatedFlag = await coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT });
+    const r180 = await coordinator.evaluateLead(lead, { usedTokens: 200_000 });
     assert.equal(repeatedFlag.triggered, false);
     assert.equal(r180.triggered, false);
     assert.equal(messages.length, 1);
@@ -1578,7 +1579,7 @@ for (const retireImmediately of [false, true]) {
     const { logItemId } = await import("../server/decisions.mjs");
     const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
     const { coordinator, agents, old, owners, collect } = await decisionTakeoverFixture(t);
-    // A live lead from an older build still carries the 100k token flag as a needs-you label.
+    // A live lead from an older build still carries the token flag as a needs-you label.
     Object.assign(old.labels, { "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": new Date(Date.now() - 60_000).toISOString() });
     const ask = { ts: new Date().toISOString(), lane: old.labels.lane, agent: old.id, type: "needs-you", text: "pick a schema" };
     writeFileSync(join(dirname(owners), "log.jsonl"), JSON.stringify(ask) + "\n");
@@ -1588,7 +1589,7 @@ for (const retireImmediately of [false, true]) {
     assert.equal(old.labels["needs-you"], SOFT_FLAG_REASON);
     const res = await coordinator.triggerSelfHandoff(old, { retireImmediately });
     const successorId = res.successorId;
-    assert.doesNotMatch(agents.get(successorId).prompt, /Lead at 100k\+ tokens/, "the successor is not handed the token flag");
+    assert.equal(agents.get(successorId).prompt.includes(SOFT_FLAG_REASON), false, "the successor is not handed the token flag");
     if (!retireImmediately) assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, true);
     assert.equal(old.labels.role, "former-lead");
     assert.equal(old.labels["needs-you"], "", "the retired lead's own token flag is cleared");

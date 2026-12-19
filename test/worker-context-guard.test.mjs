@@ -55,7 +55,7 @@ function makeRunner() {
     async updateAgent(id, { name, labels }) {
       const a = agents.get(id);
       if (!a) return;
-      if (labels) a.labels = { ...labels };
+      if (labels) a.labels = { ...a.labels, ...labels }; // merge per key, as the runner does (a replace dropped the lead's role)
       if (name) a.title = name;
     },
     async sendAgentPrompt(id, text, opts = {}) {
@@ -782,7 +782,9 @@ test("idea-1069: WIP nudge never fires for lead or brainstorm (Buddy) roles at 1
   await tick();
   w.stop();
   assert.ok(!r.sent.some((s) => s.text === WORKER_WIP_NUDGE), "neither lead nor Buddy ever gets WORKER_WIP_NUDGE");
-  assert.deepEqual(to(r, "rn-lead").map((s) => s.text), [SOFT_FLAG_NUDGE], "lead gets its own soft nudge");
+  // idea-2880: 130k is below the lead flag (150k), so the lead gets nothing here; at its flag it gets its own soft nudge.
+  assert.equal(LEAD_FLAG_DEFAULT > 130_000, true);
+  assert.deepEqual(to(r, "rn-lead").map((s) => s.text), [], "lead below its flag: no nudge of any kind");
   assert.deepEqual(to(r, "rn-buddy").map((s) => s.text), [BRAINSTORM_WARN_NUDGE], "Buddy keeps its own warn nudge");
   assert.equal(existsSync(workerGuardMarksPath(home)), false);
 });
