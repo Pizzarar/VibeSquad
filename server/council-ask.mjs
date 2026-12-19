@@ -87,10 +87,11 @@ export function guestSeats(capOpts = {}) {
       // The owner's pick is explicit, so an unread grok-sub usage meter does not block; a cap, a disable or a known-full pool does.
       else if (seatCapped(spawnFamily(provider, row.id), acp, opts)) seat.reason = "capped";
       // Fail closed: taskkill /T cannot find descendants once the guest leader exited (exit 128), so the throwaway-cwd teardown is unprovable on win32.
-      else if (guestPlatformBlocked(route, opts.platform ?? process.platform)) seat.reason = GROK_WIN32_REASON;
+      // Model eligibility first: an out-of-scope model keeps its own reason; the platform reason is only for eligible seats.
       else if (tools === null) {
         seat.reason = route.oneShotGuestReason ?? NO_TOOLS_REASON;
-      } else seat.available = true;
+      } else if (guestPlatformBlocked(route, opts.platform ?? process.platform)) seat.reason = GROK_WIN32_REASON;
+      else seat.available = true;
       out.push(seat);
     }
   }

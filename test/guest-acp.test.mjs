@@ -139,7 +139,7 @@ test("parser: plain JSON answers are not rewritten (explicit plain-text parser k
   assert.equal(council.parseGuestOutput(r.text, r.parserKind).text, '{"result":"x"}');
 });
 
-test("M4: timeout kills the whole tree and the dir is removed only after it closes", async () => {
+test("M4: timeout kills the whole tree and the dir is removed only after it closes", { skip: process.platform === "win32" && "POSIX process-tree teardown" }, async () => {
   const out = path.join(work, "tree.jsonl");
   const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("tree", out), capOpts: base, timeoutMs: 1500 });
   assert.equal(r.timedOut, true);
@@ -149,7 +149,7 @@ test("M4: timeout kills the whole tree and the dir is removed only after it clos
   assert.equal(existsSync(f.find((x) => x.paramsCwd).paramsCwd), false);
 });
 
-test("M4: a CLI error exit still kills descendants and removes the dir", async () => {
+test("M4: a CLI error exit still kills descendants and removes the dir", { skip: process.platform === "win32" && "POSIX process-tree teardown" }, async () => {
   const out = path.join(work, "treeexit.jsonl");
   const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("treeexit", out), capOpts: base, timeoutMs: 8000 });
   assert.equal(r.ok, false);
@@ -407,6 +407,8 @@ test("win32: the grok guest seat is unavailable (fail closed, platform injected,
   assert.equal(win.reason, council.GROK_WIN32_REASON);
   assert.match(win.reason, /POSIX-only/);
   assert.equal(find({ ...base, platform: "linux" }).available, true);
+  const ineligible = council.guestSeats({ ...base, platform: "win32" }).filter((x) => x.provider === SEAT.provider && x.model !== SEAT.model && x.reason);
+  for (const x of ineligible) if (getAllowedGuestTools(PROVIDERS.grok, x.model) === null) assert.notEqual(x.reason, council.GROK_WIN32_REASON, x.model + " keeps its own unavailable reason");
   let spawns = 0;
   const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: () => { spawns++; throw new Error("must not spawn"); }, capOpts: { ...base, platform: "win32" }, timeoutMs: 3000 });
   assert.equal(r.ok, false);
