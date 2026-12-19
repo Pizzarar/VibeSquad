@@ -141,7 +141,7 @@ test('JSON export exposes lifecyclePerDay; review prompt carries the table and t
 });
 
 // ---- usa-132 (idea-2917): only real Squads count; fixture teams and vs-test-tmp refs are excluded
-const fixtureHome = (withRegistry) => {
+const fixtureHome = (registry) => {
   const h = tmp();
   fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
   fs.mkdirSync(path.join(h, 'logs'), { recursive: true });
@@ -157,12 +157,13 @@ const fixtureHome = (withRegistry) => {
   // a row inside the real team whose refs point into vs-test-tmp
   fs.appendFileSync(path.join(h, 'teams', 'realteam', 'log.jsonl'), line({ ts: iso(at(1, 9)), agent: 'tmpref', lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['/home/x/.cache/vs-test-tmp/foo/packet.md'] }));
   fs.writeFileSync(path.join(h, 'logs', 't--l.jsonl'), same.map((e) => ({ ...e, agent: 'm' + e.agent })).map(line).join(''));
-  if (withRegistry) fs.writeFileSync(path.join(h, 'teams.json'), JSON.stringify({ teams: [{ id: 'realteam', lanes: [{ id: 'l' }] }] }));
+  if (registry !== null) fs.writeFileSync(path.join(h, 'teams.json'), registry); // registry is never an allowlist: any content, same counts
   return h;
 };
-for (const withRegistry of [true, false]) {
-  test(`usa-132: fixture teams + vs-test-tmp refs are not counted (registry=${withRegistry})`, () => {
-    const h = fixtureHome(withRegistry);
+const registries = { none: null, 'lists other team (realteam deleted/renamed)': JSON.stringify({ teams: [{ id: 'other' }] }), empty: JSON.stringify({ teams: [] }), 'bare array': '[]', malformed: '{nope' };
+for (const [name, registry] of Object.entries(registries)) {
+  test(`usa-132: fixture teams + vs-test-tmp refs are not counted (registry: ${name})`, () => {
+    const h = fixtureHome(registry);
     clearUsageCache();
     const u = getUsage({ home: h, git: () => '', usageReview: { suppressSchedule: true }, now: () => NOW });
     const total = u.lifecyclePerDay.rows.reduce((n, r) => n + r.leadHandoffs, 0);

@@ -2338,33 +2338,25 @@ function readCompactStepEvents(home, { squad, laneTeams } = {}) {
  */
 /**
  * usa-132 (idea-2917): only real Squads count toward lifecycle metrics. Test/fixture teams (teams/t, sq, squad, x, zz-*, spill-tests, quickstart ...)
- * leave rows in ~/.vibesquad/teams/<t>/log.jsonl that inflated handoffs/day ~8x. Real set = team ids in <home>/teams.json; with no registry
- * in the home, fall back to a fixture-name deny-list. Rows whose refs point into vs-test-tmp are fixture rows whatever the team.
+ * leave rows in ~/.vibesquad/teams/<t>/log.jsonl that inflated handoffs/day ~8x. Exclusion is by fixture-name deny-list only (no registry
+ * allowlist: deleted/renamed Squads keep their history). Rows whose refs point into vs-test-tmp are fixture rows whatever the team.
  */
 const FIXTURE_TEAM_RE = /^(t|sq|squad|x|y|z|test|tmp|spill-tests|quickstart|_unassigned|pinned|plugins|zz-.*|team-zz-.*)$/;
-function readRealTeamIds(dir) {
-  try {
-    const t = JSON.parse(readFileSync(join(dir, "teams.json"), "utf8").replace(/^﻿/, ""));
-    const ids = (t.teams ?? []).map((x) => (x?.id ? String(x.id) : "")).filter(Boolean);
-    return ids.length ? new Set(ids) : null;
-  } catch { return null; }
-}
 const hasTestTmpRef = (e) => e.testRef === true; // set by logLinesUnsafe when any ref contains vs-test-tmp
 
 function readLifecyclePerDay(home, nowMs, { squad, laneTeams } = {}) {
   const dir = home || vibesquadHome();
   if (isForbiddenRealHome(dir)) return buildLifecyclePerDay([], { nowMs, sources: Object.fromEntries(LIFECYCLE_METRICS.map((m) => [m, false])) });
   const files = vsLogFiles(dir);
-  const realTeams = readRealTeamIds(dir);
   const seen = new Set();
   const recs = [];
   for (const file of files) {
     const fileOwner = basename(dirname(dirname(file))) === "teams" ? basename(dirname(file)) : null; // teams/<t>/log.jsonl
-    if (fileOwner && (realTeams ? !realTeams.has(fileOwner) : FIXTURE_TEAM_RE.test(fileOwner))) continue;
+    if (fileOwner && FIXTURE_TEAM_RE.test(fileOwner)) continue;
     for (const e of logLines(file)) {
       if (e.t === null || !lifecycleMetricOf(e) || hasTestTmpRef(e)) continue;
       const rowOwner = logOwner(e, file, laneTeams);
-      if (rowOwner && (realTeams ? !realTeams.has(rowOwner) : FIXTURE_TEAM_RE.test(rowOwner))) continue;
+      if (rowOwner && FIXTURE_TEAM_RE.test(rowOwner)) continue;
       const own = typeof e.team === "string" && e.team ? e.team : typeof e.squad === "string" && e.squad ? e.squad : null;
       if (squad && (own ?? laneTeams?.get(e.lane)) !== squad) continue;
       const key = `${e.agent ?? ""}\u0000${e.t}\u0000${e.type}`;
