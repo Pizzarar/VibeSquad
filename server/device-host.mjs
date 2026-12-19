@@ -7,6 +7,7 @@
 //  - the adb server is never started with -a and never bound off loopback: -a / non-loopback -H / -L are refused.
 //  - callers get opaque ids; raw serials stay inside the host's id<->serial map.
 import { spawn } from "node:child_process";
+import net from "node:net";
 import { randomBytes } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -25,24 +26,38 @@ export class DeviceHostError extends Error {
   constructor(code, message) { super(message); this.name = "DeviceHostError"; this.code = code; }
 }
 
-/** Throws when adb args would start the server with -a or bind/talk to a non-loopback address. Exported for tests. */
+const ADB_SUBCOMMANDS = new Set(["devices", "shell", "install", "push", "pull", "emu", "forward", "reverse", "connect", "disconnect", "pair", "wait-for-device", "get-state", "start-server", "kill-server", "version"]);
+const FWD_SPEC_RE = /^(?:tcp:\d{1,5}|localabstract:[A-Za-z0-9_.-]+)$/;
+const FWD_FLAGS = new Set(["--list", "--remove", "--remove-all", "--no-rebind"]);
+
+/**
+ * Allowlist, not blocklist: adb(args) must START with a known subcommand. Every adb global option (-s -t -H -P -L -a -d -e,
+ * attached forms like -H10.0.0.5, and the `server`/`nodaemon` modifiers that adb skips while scanning) is therefore refused
+ * at position 0; the host injects `-s <serial>` itself via {id}. After the subcommand, host-side option letters that would
+ * re-bind the server (-a -H -L -P, attached or not) are refused for everything except `shell` (whose args run on the device).
+ * forward/reverse accept only tcp:<port> (adb binds it on loopback) and localabstract:<name>; emu accepts only `kill`.
+ * Exported for tests.
+ */
 export function assertLoopbackAdbArgs(args) {
-  if (!Array.isArray(args) || args.some((a) => typeof a !== "string" || a.includes("\0"))) {
-    throw new DeviceHostError("BAD_ARGS", "adb args must be an array of strings");
+  if (!Array.isArray(args) || args.length === 0 || args.some((a) => typeof a !== "string" || a.includes("\0"))) {
+    throw new DeviceHostError("BAD_ARGS", "adb args must be a non-empty array of strings");
   }
-  // Global options come before the subcommand; scan until the first non-option token (or a -s/-t value pair).
-  for (let i = 0; i < args.length; i++) {
-    const a = args[i];
-    if (a === "-a") throw new DeviceHostError("ADB_NONLOOPBACK", "adb -a (listen on all interfaces) is never allowed");
-    if (a === "-H" || a === "-L") {
-      const v = String(args[i + 1] ?? "");
-      const host = a === "-H" ? v : (v.match(/^tcp:(\[[^\]]*\]|[^:]*)(?::\d+)?$/)?.[1] ?? "");
-      if (!LOOPBACK.has(host.toLowerCase())) throw new DeviceHostError("ADB_NONLOOPBACK", `adb ${a} must be loopback, got "${v}"`);
-      i++; continue;
+  const sub = args[0];
+  if (!ADB_SUBCOMMANDS.has(sub)) {
+    throw new DeviceHostError(sub.startsWith("-") || sub === "server" || sub === "nodaemon" ? "ADB_NONLOOPBACK" : "ADB_SUBCOMMAND", `adb subcommand "${sub.slice(0, 40)}" is not allowed (global options and unknown subcommands are refused)`);
+  }
+  const rest = args.slice(1);
+  if (sub !== "shell") {
+    for (const a of rest) {
+      if (/^-[aHLP]/.test(a)) throw new DeviceHostError("ADB_NONLOOPBACK", `adb option "${a.slice(0, 40)}" is never allowed (server must stay loopback)`);
     }
-    if (a === "-s" || a === "-t" || a === "-P") { i++; continue; }
-    if (a.startsWith("-")) continue;
-    break;
+  }
+  if (sub === "emu" && (rest.length !== 1 || rest[0] !== "kill")) throw new DeviceHostError("ADB_SUBCOMMAND", "adb emu only allows `kill`");
+  if (sub === "forward" || sub === "reverse") {
+    for (const a of rest) {
+      if (FWD_FLAGS.has(a)) continue;
+      if (!FWD_SPEC_RE.test(a)) throw new DeviceHostError("ADB_NONLOOPBACK", `adb ${sub} spec "${a.slice(0, 40)}" not allowed (only tcp:<port> and localabstract:<name>)`);
+    }
   }
 }
 
@@ -89,21 +104,33 @@ export function spawnArgv(file, args, { env = scrubbedDeviceEnv(), stdio = ["ign
   return child;
 }
 
+// ssh arg charset (M1). Windows PowerShell 5.1 re-splits native-exe args on embedded `"` and mangles trailing `\`, so over
+// ssh every arg must fit this set: letters, digits and . _ : / \ @ = , + -   (no spaces, quotes, shell metachars, %, newlines),
+// be non-empty, and not end in a backslash. Android paths, package names, activity names, ports and host:port all fit.
+const SSH_ARG_RE = /^[A-Za-z0-9._:/\\@=,+-]+$/;
+const ENV_CLEAR = "Remove-Item -ErrorAction SilentlyContinue Env:ADB_SERVER_SOCKET,Env:ANDROID_ADB_SERVER_ADDRESS,Env:ANDROID_ADB_SERVER_PORT;";
+
 /**
- * ssh quoting choice. The remote login shell is Windows (cmd.exe or PowerShell, we cannot know which), and their quoting
- * rules differ and are both hostile (%VAR%, ^, &, backtick, $, embedded quotes). So we never quote: the argv is JSON,
- * base64-encoded, and sent inside `powershell -EncodedCommand <base64 UTF-16LE script>`. The only characters on the remote
- * command line are [A-Za-z0-9+/=] plus fixed literals, which mean the same in cmd and PowerShell. The script decodes the
- * JSON array and calls the exe with it (`& $exe @args`), so every arg stays data. Exported for tests.
+ * ssh quoting choice. The remote shell is Windows (cmd or PowerShell, unknown), and their quoting rules are both hostile. So
+ * nothing is quoted: argv is JSON, base64-encoded, sent inside `powershell -EncodedCommand <base64 UTF-16LE script>`; the
+ * script decodes it and runs `& $exe @args`. The remote command line holds only [A-Za-z0-9+/=] plus fixed literals. The
+ * script first clears the adb server redirection env vars (M2) so the remote adb is always the loopback default.
+ * Args outside SSH_ARG_RE are refused (M1). Exported for tests.
  */
 export function buildRemoteCommand(exe, args) {
+  for (const a of args) {
+    if (typeof a !== "string" || !SSH_ARG_RE.test(a) || a.endsWith("\\")) throw new DeviceHostError("ARGS_UNSAFE", `arg not allowed over ssh (allowed: A-Za-z0-9 . _ : / \\ @ = , + -, no trailing backslash): "${String(a).slice(0, 40)}"`);
+  }
   const payload = Buffer.from(JSON.stringify({ exe, args }), "utf8").toString("base64");
-  const script = `$p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json; $a = @($p.args); & $p.exe @a; exit $LASTEXITCODE`;
+  const script = `${ENV_CLEAR} $p = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('${payload}')) | ConvertFrom-Json; $a = @($p.args); & $p.exe @a; exit $LASTEXITCODE`;
   const enc = Buffer.from(script, "utf16le").toString("base64");
   const cmd = `powershell -NoProfile -NonInteractive -EncodedCommand ${enc}`;
   if (cmd.length > 7500) throw new DeviceHostError("ARGS_TOO_LONG", "remote command would exceed the Windows command-line limit");
   return cmd;
 }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const EMU_PORT_MIN = 5554, EMU_PORT_MAX = 5680; // even console ports; adb serial is emulator-<port>
 
 class BaseHost {
   constructor(config = {}) {
@@ -111,6 +138,8 @@ class BaseHost {
     this._byId = new Map();     // id -> serial (never leaves this object)
     this._bySerial = new Map(); // serial -> id
     this._children = new Map(); // id -> emulator child we started
+    this._ports = new Set();    // console ports we handed out and still own
+    this._bootChain = Promise.resolve(); // boots are serialized per host
   }
   _idFor(serial) {
     let id = this._bySerial.get(serial);
@@ -122,14 +151,29 @@ class BaseHost {
     if (!s) throw new DeviceHostError("UNKNOWN_DEVICE", "unknown device id");
     return s;
   }
-  async adb(args, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS } = {}) {
-    assertLoopbackAdbArgs(args);
-    const { adb } = await this.sdkPaths();
-    return this._run(adb, args, { timeoutMs });
+  /** M3: raw serials never leave the host in text: known serials -> opaque ids, plus generic emulator-NNNN and IP:port patterns. */
+  _redact(text) {
+    let t = String(text ?? "");
+    for (const [serial, id] of [...this._bySerial].sort((a, b) => b[0].length - a[0].length)) t = t.split(serial).join(id);
+    return t.replace(/emulator-\d+/g, "emulator-<redacted>").replace(/\b\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}\b/g, "<addr>");
   }
-  async listDevices() {
-    const r = await this.adb(["devices"]);
-    if (r.code !== 0) throw new DeviceHostError("ADB_FAILED", `adb devices failed: ${r.stderr.trim() || r.code}`);
+  /** Unredacted adb run for the host's own parsing. `id` makes the host inject `-s <serial>` itself. */
+  async _raw(args, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS, id } = {}) {
+    assertLoopbackAdbArgs(args);
+    const full = id ? ["-s", this._serialOf(id), ...args] : args;
+    if (id) assertSerial(full[1]);
+    const { adb } = await this.sdkPaths();
+    return this._run(adb, full, { timeoutMs });
+  }
+  /** Public: args start with an allowlisted subcommand; pass {id} to target a device. Output is serial-redacted. */
+  async adb(args, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS, id } = {}) {
+    let r;
+    try { r = await this._raw(args, { timeoutMs, id }); } catch (e) { if (e instanceof DeviceHostError) e.message = this._redact(e.message); throw e; }
+    return { code: r.code, stdout: this._redact(r.stdout), stderr: this._redact(r.stderr) };
+  }
+  async listDevices({ timeoutMs } = {}) {
+    const r = await this._raw(["devices"], { timeoutMs });
+    if (r.code !== 0) throw new DeviceHostError("ADB_FAILED", `adb devices failed: ${this._redact(r.stderr).trim() || r.code}`);
     const out = [], seen = new Set();
     for (const line of r.stdout.split(/\r?\n/)) {
       const m = line.match(/^(\S+)\s+(device|offline|unauthorized|authorizing|connecting|no permissions)\b/);
@@ -141,54 +185,83 @@ class BaseHost {
     for (const [s, id] of [...this._bySerial]) if (!seen.has(s) && !this._children.has(id)) { this._bySerial.delete(s); this._byId.delete(id); }
     return out;
   }
-  async _getprop(serial, prop) {
-    const r = await this.adb(["-s", serial, "shell", "getprop", prop], { timeoutMs: 10_000 });
-    return r.code === 0 ? r.stdout.trim() : "";
+  async _freePort(taken) {
+    for (let p = EMU_PORT_MIN; p <= EMU_PORT_MAX; p += 2) {
+      if (this._ports.has(p) || taken.has(p)) continue;
+      if (await this._portFree(p)) return p;
+    }
+    throw new DeviceHostError("NO_FREE_PORT", "no free emulator console port");
   }
-  async bootEmulator(avdName, { timeoutMs = DEFAULT_BOOT_TIMEOUT_MS, pollMs = 1000, gpu = "swiftshader_indirect" } = {}) {
+  async _portFree() { return true; } // remote hosts: adb's own device list is the only signal
+  bootEmulator(avdName, opts = {}) {
+    const run = this._bootChain.then(() => this._boot(avdName, opts));
+    this._bootChain = run.catch(() => {});
+    return run;
+  }
+  async _boot(avdName, { timeoutMs = DEFAULT_BOOT_TIMEOUT_MS, pollMs = 1000, gpu = "swiftshader_indirect" } = {}) {
     if (typeof avdName !== "string" || !AVD_RE.test(avdName)) throw new DeviceHostError("BAD_AVD", "unsafe AVD name");
     if (!["swiftshader_indirect", "host", "auto", "angle_indirect"].includes(gpu)) throw new DeviceHostError("BAD_ARGS", "unsupported gpu mode");
+    const deadline = Date.now() + timeoutMs;
+    const left = () => deadline - Date.now();
+    const timeout = () => new DeviceHostError("BOOT_TIMEOUT", `emulator ${avdName} did not finish booting within ${timeoutMs}ms`);
     const { emulator } = await this.sdkPaths();
     if (!emulator) throw new DeviceHostError("SDK_NOT_INSTALLED", "Android SDK emulator is not installed");
-    const before = new Set((await this.listDevices()).filter((d) => d.kind === "emulator").map((d) => d.id));
-    const child = this._spawn(emulator, ["-avd", avdName, "-no-window", "-no-audio", "-no-boot-anim", "-gpu", gpu]);
-    const deadline = Date.now() + timeoutMs;
-    const stop = () => killTree(child.pid, { sync: true });
+    await this.listDevices({ timeoutMs: Math.max(1, Math.min(10_000, left())) }); // refreshes the serial map
+    const taken = new Set([...this._bySerial.keys()].map((x) => Number(/^emulator-(\d+)$/.exec(x)?.[1])).filter(Boolean));
+    const port = await this._freePort(taken);
+    this._ports.add(port);
+    const serial = `emulator-${port}`;
+    // Fixed -port makes the serial deterministic (no guessing "the new emulator"); -no-snapshot-save avoids shared-snapshot writes.
+    const child = this._spawn(emulator, ["-avd", avdName, "-port", String(port), "-no-window", "-no-audio", "-no-boot-anim", "-no-snapshot-save", "-gpu", gpu]);
     let id = null;
     try {
-      while (Date.now() < deadline) {
+      while (true) {
+        if (left() <= 0) throw timeout();
         if (child.exitCode !== null) throw new DeviceHostError("EMULATOR_EXITED", `emulator exited with code ${child.exitCode} before boot`);
-        if (!id) {
-          const fresh = (await this.listDevices()).find((d) => d.kind === "emulator" && !before.has(d.id) && d.state === "device");
-          if (fresh) { id = fresh.id; this._children.set(id, child); }
+        try {
+          if (!id) {
+            const fresh = (await this.listDevices({ timeoutMs: Math.max(1, Math.min(10_000, left())) })).find((d) => this._byId.get(d.id) === serial && d.state === "device");
+            if (fresh) { id = fresh.id; this._children.set(id, child); }
+          }
+          if (id) {
+            const r = await this._raw(["shell", "getprop", "sys.boot_completed"], { id, timeoutMs: Math.max(1, Math.min(10_000, left())) });
+            if (left() <= 0) throw timeout(); // a result that lands after the deadline is a timeout
+            if (r.code === 0 && r.stdout.trim() === "1") return { id };
+          }
+        } catch (e) {
+          if (e?.code === "ETIMEDOUT" && left() <= 0) throw timeout(); // the poll was cut by the deadline
+          if (e?.code !== "ETIMEDOUT") throw e;
         }
-        if (id && (await this._getprop(this._serialOf(id), "sys.boot_completed")) === "1") return { id };
-        await new Promise((r) => setTimeout(r, pollMs));
+        await sleep(Math.max(0, Math.min(pollMs, left())));
       }
-      throw new DeviceHostError("BOOT_TIMEOUT", `emulator ${avdName} did not finish booting within ${timeoutMs}ms`);
     } catch (e) {
-      stop(); if (id) this._children.delete(id);
+      killTree(child.pid, { sync: true });
+      // Remote emulators survive losing the ssh client: ask this port's emulator to exit too (best effort, short).
+      try { await this._run((await this.sdkPaths()).adb, ["-s", serial, "emu", "kill"], { timeoutMs: 5000 }); } catch {}
+      if (id) this._children.delete(id);
+      this._ports.delete(port);
       throw e;
     }
   }
   async stopEmulator(id) {
     const serial = this._serialOf(id);
     if (!serial.startsWith("emulator-")) throw new DeviceHostError("NOT_EMULATOR", "device is not an emulator");
-    try { await this.adb(["-s", serial, "emu", "kill"], { timeoutMs: 15_000 }); } catch { /* fall through to the tree kill */ }
+    try { await this._raw(["emu", "kill"], { id, timeoutMs: 15_000 }); } catch { /* fall through to the tree kill */ }
     const child = this._children.get(id);
-    if (child) { await new Promise((r) => setTimeout(r, 500)); if (child.exitCode === null) killTree(child.pid, { sync: true }); this._children.delete(id); }
+    if (child) { await sleep(500); if (child.exitCode === null) killTree(child.pid, { sync: true }); this._children.delete(id); }
+    this._ports.delete(Number(serial.slice("emulator-".length)));
   }
   async install(id, apkPath) {
-    const serial = this._serialOf(id);
+    this._serialOf(id);
     if (typeof apkPath !== "string" || !/\.apk$/i.test(apkPath)) throw new DeviceHostError("BAD_ARGS", "install needs a .apk path");
-    const r = await this._stageLocal(apkPath, (p) => this.adb(["-s", serial, "install", "-r", p], { timeoutMs: 300_000 }));
+    const r = await this._stageLocal(apkPath, (p) => this.adb(["install", "-r", p], { id, timeoutMs: 300_000 }));
     if (r.code !== 0) throw new DeviceHostError("INSTALL_FAILED", r.stderr.trim() || r.stdout.trim());
     return r;
   }
   async pushFile(id, localPath, remotePath) {
-    const serial = this._serialOf(id);
+    this._serialOf(id);
     if (typeof remotePath !== "string" || !remotePath.startsWith("/") || /[\0\r\n]/.test(remotePath)) throw new DeviceHostError("BAD_ARGS", "remotePath must be an absolute device path");
-    const r = await this._stageLocal(localPath, (p) => this.adb(["-s", serial, "push", p, remotePath], { timeoutMs: 300_000 }));
+    const r = await this._stageLocal(localPath, (p) => this.adb(["push", p, remotePath], { id, timeoutMs: 300_000 }));
     if (r.code !== 0) throw new DeviceHostError("PUSH_FAILED", r.stderr.trim() || r.stdout.trim());
     return r;
   }
@@ -203,6 +276,11 @@ export class LocalDeviceHost extends BaseHost {
   kind = "local";
   _run(file, args, opts) { return runArgv(file, args, { ...opts, env: scrubbedDeviceEnv(this.config.env ?? process.env) }); }
   _spawn(file, args) { return spawnArgv(file, args, { env: scrubbedDeviceEnv(this.config.env ?? process.env) }); }
+  _portFree(p) {
+    // The console port and the adb port (p+1) must both be bindable on loopback.
+    const probe = (port) => new Promise((res) => { const sv = net.createServer(); sv.once("error", () => res(false)); sv.listen(port, "127.0.0.1", () => sv.close(() => res(true))); });
+    return Promise.all([probe(p), probe(p + 1)]).then(([a, b]) => a && b);
+  }
   async _stageLocal(localPath, fn) {
     if (typeof localPath !== "string" || !isAbsolute(localPath) || !existsSync(localPath)) throw new DeviceHostError("BAD_ARGS", "localPath must be an existing absolute file");
     return fn(localPath);
@@ -219,12 +297,21 @@ export class LocalDeviceHost extends BaseHost {
   }
 }
 
+// M6: the ssh staging dir the OWNER configures (VS_DEVICE_REMOTE_STAGE): absolute Windows path, letters/digits . _ - only
+// (no spaces, no shell metachars), no `..`. Each upload gets its own random subdir, removed afterwards (L1).
+const STAGE_RE = /^[A-Za-z]:\\(?:[A-Za-z0-9._-]+\\)*[A-Za-z0-9._-]+$/;
+
 export class SshDeviceHost extends BaseHost {
   kind = "ssh";
   constructor(alias, config = {}) {
     super(config);
     if (typeof alias !== "string" || !ALIAS_RE.test(alias)) throw new DeviceHostError("BAD_ALIAS", "unsafe ssh alias");
     this.alias = alias;
+    if (config.remoteStage) {
+      const st = String(config.remoteStage).replace(/[\\/]+$/, "").replace(/\//g, "\\");
+      if (!STAGE_RE.test(st) || st.split("\\").includes("..")) throw new DeviceHostError("BAD_STAGE", "VS_DEVICE_REMOTE_STAGE must be an absolute Windows path like C:\\VsStage (letters, digits, . _ - only, no spaces)");
+      this._stage = st;
+    }
   }
   _ssh(file, args) {
     // `--` ends ssh option parsing, so the alias can never be read as an option. BatchMode: never prompt, never hang.
@@ -233,15 +320,21 @@ export class SshDeviceHost extends BaseHost {
   _run(file, args, opts) { return runArgv(this.config.sshBin ?? "ssh", this._ssh(file, args), { ...opts, env: scrubbedDeviceEnv(this.config.env ?? process.env) }); }
   _spawn(file, args) { return spawnArgv(this.config.sshBin ?? "ssh", this._ssh(file, args), { env: scrubbedDeviceEnv(this.config.env ?? process.env) }); }
   async _stageLocal(localPath, fn) {
-    // Files must exist on the remote box: scp over the same ssh alias (no new port), then run adb on the staged copy.
-    const stage = this.config.remoteStage;
-    if (!stage) throw new DeviceHostError("NO_REMOTE_STAGE", "set VS_DEVICE_REMOTE_STAGE (a remote dir) to push or install over ssh");
+    // Files must exist on the remote box: scp over the same ssh alias (no new port) into a random per-upload subdir, run adb
+    // on the staged copy, then remove the subdir whether adb succeeded or not.
+    if (!this._stage) throw new DeviceHostError("NO_REMOTE_STAGE", "set VS_DEVICE_REMOTE_STAGE (an absolute Windows dir, e.g. C:\\VsStage, created by the owner) to push or install over ssh");
     if (typeof localPath !== "string" || !isAbsolute(localPath) || !existsSync(localPath)) throw new DeviceHostError("BAD_ARGS", "localPath must be an existing absolute file");
-    const name = `vs-${randomBytes(6).toString("hex")}-${localPath.split(/[\\/]/).pop().replace(/[^A-Za-z0-9._-]/g, "_")}`;
-    const remote = `${stage.replace(/[\\/]+$/, "")}/${name}`;
-    const r = await runArgv(this.config.scpBin ?? "scp", ["-o", "BatchMode=yes", "--", localPath, `${this.alias}:${remote}`], { timeoutMs: 300_000, env: scrubbedDeviceEnv(this.config.env ?? process.env) });
-    if (r.code !== 0) throw new DeviceHostError("SCP_FAILED", r.stderr.trim());
-    return fn(remote.replace(/\//g, "\\"));
+    const name = localPath.split(/[\\/]/).pop().replace(/[^A-Za-z0-9._-]/g, "_") || "file";
+    const dir = `${this._stage}\\vs-${randomBytes(8).toString("hex")}`;
+    const remote = `${dir}\\${name}`;
+    const cleanup = () => this._run("cmd.exe", ["/c", "rmdir", "/s", "/q", dir], { timeoutMs: 20_000 }).catch(() => {});
+    try {
+      const mk = await this._run("cmd.exe", ["/c", "mkdir", dir], { timeoutMs: 20_000 });
+      if (mk.code !== 0) throw new DeviceHostError("STAGE_FAILED", `cannot create staging dir on ${this.alias}: ${mk.stderr.trim().slice(0, 200)}`);
+      const r = await runArgv(this.config.scpBin ?? "scp", ["-o", "BatchMode=yes", "--", localPath, `${this.alias}:${remote.replace(/\\/g, "/")}`], { timeoutMs: 300_000, env: scrubbedDeviceEnv(this.config.env ?? process.env) });
+      if (r.code !== 0) throw new DeviceHostError("SCP_FAILED", r.stderr.trim());
+      return await fn(remote);
+    } finally { await cleanup(); }
   }
   async sdkPaths() {
     const root = this.config.sdkRoot;

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import {
@@ -13,27 +13,39 @@ const tmp = mkdtempSync(join(base, "dh-"));
 
 function script(path, body) { writeFileSync(path, `#!${process.execPath}\n${body}\n`); chmodSync(path, 0o755); }
 
-// Fake SDK: adb reads a state file for behaviour; emulator just idles.
-function fakeSdk(name, { devices = "", bootAfter = 0 } = {}) {
+// Fake SDK: adb reads state.json; the fake emulator registers itself as emulator-<port> (from -port) like the real one.
+function fakeSdk(name, { devices = "", bootAfter = 0, slowPollMs = 0 } = {}) {
   const root = join(tmp, name);
   mkdirSync(join(root, "platform-tools"), { recursive: true });
   mkdirSync(join(root, "emulator"), { recursive: true });
   const state = join(root, "state.json");
-  writeFileSync(state, JSON.stringify({ devices, bootAfter, polls: 0 }));
+  writeFileSync(state, JSON.stringify({ devices, bootAfter, slowPollMs, polls: {} }));
   script(join(root, "platform-tools", "adb"), `
-const fs=require("fs"); const a=process.argv.slice(2); const st=${JSON.stringify(state)};
-const s=JSON.parse(fs.readFileSync(st,"utf8")); fs.appendFileSync(${JSON.stringify(join(root, "calls.log"))}, JSON.stringify(a)+"\\n");
+const fs=require("fs"); let a=process.argv.slice(2); const st=${JSON.stringify(state)};
+fs.appendFileSync(${JSON.stringify(join(root, "calls.log"))}, JSON.stringify(a)+"\\n");
+let serial=null; if(a[0]==="-s"){ serial=a[1]; a=a.slice(2); }
+const s=JSON.parse(fs.readFileSync(st,"utf8"));
 if(a[0]==="devices"){ process.stdout.write("* daemon started successfully\\nList of devices attached\\n"+s.devices); }
-else if(a[0]==="echoargs"){ process.stdout.write(JSON.stringify(a.slice(1))); }
-else if(a[0]==="hang"){ require("child_process").spawn(process.execPath,["-e","setInterval(()=>{},1000)"],{stdio:"ignore"}).on("spawn",()=>{}); fs.writeFileSync(${JSON.stringify(join(root, "hang.pid"))}, String(process.pid)); setInterval(()=>{},1000); }
-else if(a.includes("getprop")){ s.polls++; fs.writeFileSync(st,JSON.stringify(s)); process.stdout.write(s.polls>s.bootAfter?"1\\n":"0\\n"); }
-else if(a.includes("emu")){ process.stdout.write("OK\\n"); }
+else if(a[0]==="shell"&&a[1]==="echoargs"){ process.stdout.write(JSON.stringify(a.slice(2))); }
+else if(a[0]==="shell"&&a[1]==="hang"){ fs.writeFileSync(${JSON.stringify(join(root, "hang.pid"))}, String(process.pid)); setInterval(()=>{},1000); }
+else if(a[0]==="shell"&&a[1]==="getprop"){
+  s.polls[serial]=(s.polls[serial]||0)+1; fs.writeFileSync(st,JSON.stringify(s));
+  const out=s.polls[serial]>s.bootAfter?"1\\n":"0\\n";
+  if(s.slowPollMs) setTimeout(()=>process.stdout.write(out), s.slowPollMs); else process.stdout.write(out);
+}
+else if(a[0]==="install"){ process.stderr.write("Failure to install on "+serial+" 10.1.2.3:5555\\n"); process.exit(1); }
+else if(a[0]==="emu"){ process.stdout.write("OK\\n"); }
 else { process.stdout.write("ok\\n"); }`);
-  script(join(root, "emulator", "emulator"), `setInterval(()=>{},1000);`);
-  return { root, state };
+  script(join(root, "emulator", "emulator"), `
+const fs=require("fs"); const a=process.argv.slice(2); const port=a[a.indexOf("-port")+1];
+const st=${JSON.stringify(state)}; const s=JSON.parse(fs.readFileSync(st,"utf8"));
+setTimeout(()=>{ const s=JSON.parse(fs.readFileSync(st,"utf8")); s.devices+="emulator-"+port+"\\tdevice\\n"; fs.writeFileSync(st,JSON.stringify(s)); }, 100);
+fs.writeFileSync(${JSON.stringify(join(root, "emu-"))}+port+".pid", String(process.pid));
+setInterval(()=>{},1000);`);
+  return { root, state, calls: () => readFileSync(join(root, "calls.log"), "utf8") };
 }
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-const hostFor = (root) => new LocalDeviceHost({ sdkRoot: root, env: { PATH: process.env.PATH, HOME: tmp } });
+const hostFor = (root, extra = {}) => new LocalDeviceHost({ sdkRoot: root, env: { PATH: process.env.PATH, HOME: tmp }, ...extra });
 
 test("listDevices: opaque ids, kinds, no raw serials, junk lines ignored", async () => {
   const { root } = fakeSdk("list", { devices: "emulator-5554\tdevice\nR58M123ABC\tunauthorized\n\n" });
@@ -51,33 +63,70 @@ test("listDevices: opaque ids, kinds, no raw serials, junk lines ignored", async
   await assert.rejects(h.install("dev_nope", "/x.apk"), { code: "UNKNOWN_DEVICE" });
 });
 
-test("bootEmulator resolves once sys.boot_completed == 1", async () => {
-  const { root } = fakeSdk("boot", { devices: "emulator-5554\tdevice\n", bootAfter: 2 });
+test("M3: raw serials and addresses are redacted from adb output and errors", async () => {
+  const { root } = fakeSdk("redact", { devices: "R58M123ABC\tdevice\n" });
   const h = hostFor(root);
-  // the emulator is already "listed" before boot would add it; make the fake list empty first, then appear
-  const st = join(root, "state.json");
-  const s0 = JSON.parse(readFileSync(st, "utf8")); s0.devices = ""; writeFileSync(st, JSON.stringify(s0));
-  setTimeout(() => { const s = JSON.parse(readFileSync(st, "utf8")); s.devices = "emulator-5554\tdevice\n"; writeFileSync(st, JSON.stringify(s)); }, 300);
+  const [d] = await h.listDevices();
+  const apk = join(tmp, "a.apk"); writeFileSync(apk, "x");
+  const raw = await h.adb(["devices"]);
+  assert.ok(!raw.stdout.includes("R58M123ABC") && raw.stdout.includes(d.id));
+  await assert.rejects(h.install(d.id, apk), (e) => e.code === "INSTALL_FAILED" && !/R58M123ABC|10\.1\.2\.3|emulator-\d/.test(e.message) && e.message.includes(d.id));
+  assert.ok(!h._redact("boom emulator-5556 on 192.168.1.20:5555").match(/emulator-5556|192\.168/));
+});
+
+test("bootEmulator resolves once sys.boot_completed == 1 on a deterministic emulator-<port>", async () => {
+  const { root, state, calls } = fakeSdk("boot", { bootAfter: 2 });
+  const h = hostFor(root);
   const { id } = await h.bootEmulator("vs_pixel_x86_64", { timeoutMs: 15000, pollMs: 100 });
   assert.match(id, /^dev_/);
-  assert.ok(JSON.parse(readFileSync(st, "utf8")).polls >= 3);
+  const polls = Object.values(JSON.parse(readFileSync(state, "utf8")).polls)[0];
+  assert.ok(polls >= 3);
+  assert.match(calls(), /"-s","emulator-\d+","shell","getprop","sys.boot_completed"/);
   await h.stopEmulator(id);
-  const calls = readFileSync(join(root, "calls.log"), "utf8");
-  assert.match(calls, /"-s","emulator-5554","emu","kill"/);
+  assert.match(calls(), /"-s","emulator-\d+","emu","kill"/);
+});
+
+test("M4: two parallel boots are serialized and get distinct ids and ports", async () => {
+  const { root, state } = fakeSdk("boot2", { bootAfter: 0 });
+  const h = hostFor(root);
+  const [a, b] = await Promise.all([h.bootEmulator("avd_a", { timeoutMs: 15000, pollMs: 50 }), h.bootEmulator("avd_b", { timeoutMs: 15000, pollMs: 50 })]);
+  assert.notEqual(a.id, b.id);
+  const devs = JSON.parse(readFileSync(state, "utf8")).devices.trim().split("\n");
+  assert.equal(new Set(devs).size, 2);
+  for (const d of devs) assert.match(d, /^emulator-\d*[02468]\tdevice$/, "even console port");
+  assert.equal(h._ports.size, 2);
+  await h.stopEmulator(a.id); await h.stopEmulator(b.id);
 });
 
 test("bootEmulator rejects on timeout and kills the emulator", async () => {
-  const { root } = fakeSdk("boot-timeout", { devices: "", bootAfter: 99 });
+  const { root, calls } = fakeSdk("boot-timeout", { bootAfter: 99 });
   const h = hostFor(root);
-  await assert.rejects(h.bootEmulator("vs_pixel_x86_64", { timeoutMs: 600, pollMs: 100 }), { code: "BOOT_TIMEOUT" });
+  await assert.rejects(h.bootEmulator("vs_pixel_x86_64", { timeoutMs: 1200, pollMs: 100 }), { code: "BOOT_TIMEOUT" });
+  const pidFile = readdirSync(root).find((f) => f.startsWith("emu-"));
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(alive(Number(readFileSync(join(root, pidFile), "utf8"))), false);
+  assert.match(calls(), /"emu","kill"/);
   await assert.rejects(h.bootEmulator("bad name; rm -rf", { timeoutMs: 100 }), { code: "BAD_AVD" });
 });
 
-test("adb timeout kills the child and its group", async () => {
-  const { root } = fakeSdk("timeout");
+test("M5: deadline bounds an in-flight poll; emulator killed mid-poll", async () => {
+  const { root, calls } = fakeSdk("boot-midpoll", { bootAfter: 0, slowPollMs: 6000 });
   const h = hostFor(root);
   const t0 = Date.now();
-  await assert.rejects(h.adb(["hang"], { timeoutMs: 400 }), { code: "ETIMEDOUT" });
+  await assert.rejects(h.bootEmulator("vs_pixel_x86_64", { timeoutMs: 1500, pollMs: 50 }), { code: "BOOT_TIMEOUT" });
+  assert.ok(Date.now() - t0 < 5000, `took ${Date.now() - t0}ms`);
+  const pidFile = readdirSync(root).find((f) => f.startsWith("emu-"));
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(alive(Number(readFileSync(join(root, pidFile), "utf8"))), false);
+  assert.match(calls(), /"emu","kill"/);
+});
+
+test("adb timeout kills the child and its group", async () => {
+  const { root } = fakeSdk("timeout", { devices: "R1\tdevice\n" });
+  const h = hostFor(root);
+  const [d] = await h.listDevices();
+  const t0 = Date.now();
+  await assert.rejects(h.adb(["shell", "hang"], { id: d.id, timeoutMs: 400 }), { code: "ETIMEDOUT" });
   assert.ok(Date.now() - t0 < 5000);
   const pid = Number(readFileSync(join(root, "hang.pid"), "utf8"));
   await new Promise((r) => setTimeout(r, 200));
@@ -85,21 +134,28 @@ test("adb timeout kills the child and its group", async () => {
 });
 
 test("argv never passes through a shell", async () => {
-  const { root } = fakeSdk("argv");
+  const { root } = fakeSdk("argv", { devices: "R1\tdevice\n" });
   const h = hostFor(root);
+  const [d] = await h.listDevices();
   const marker = join(tmp, "pwned");
   const hostile = ["has space", `it's "quoted"`, "a;b", `$(touch ${marker})`, "`touch " + marker + "`", "x && touch " + marker, "%PATH%", "*"];
-  const r = await h.adb(["echoargs", ...hostile]);
+  const r = await h.adb(["shell", "echoargs", ...hostile], { id: d.id });
   assert.deepEqual(JSON.parse(r.stdout), hostile);
   assert.equal(existsSync(marker), false);
 });
 
-test("adb server stays loopback: -a and non-loopback -H/-L refused", async () => {
-  assert.throws(() => assertLoopbackAdbArgs(["-a", "start-server"]), { code: "ADB_NONLOOPBACK" });
-  assert.throws(() => assertLoopbackAdbArgs(["-H", "10.0.0.5", "devices"]), { code: "ADB_NONLOOPBACK" });
-  assert.throws(() => assertLoopbackAdbArgs(["-L", "tcp:0.0.0.0:5037", "fork-server", "server"]), { code: "ADB_NONLOOPBACK" });
-  assertLoopbackAdbArgs(["-H", "127.0.0.1", "-P", "5037", "devices"]);
-  assertLoopbackAdbArgs(["-s", "emulator-5554", "shell", "echo", "-a"]); // -a after the subcommand is the device's, not adb's
+test("H1: allowlist refuses global options, modifiers, attached forms; -a after a subcommand", async () => {
+  const bad = [
+    ["-a", "start-server"], ["-H", "10.0.0.5", "devices"], ["-H10.0.0.5", "devices"], ["-L", "tcp:0.0.0.0:5037", "fork-server", "server"],
+    ["-P5038", "devices"], ["-s", "x", "devices"], ["server", "nodaemon"], ["nodaemon", "server", "-a"], ["fork-server", "server"],
+    ["devices", "-a"], ["start-server", "-a"], ["start-server", "-H10.0.0.5"], ["install", "-L", "tcp:0.0.0.0:1"], ["kill-server", "-P1"],
+    ["forward", "tcp:1", "tcp:0.0.0.0:2"], ["forward", "tcp:1", "localfilesystem:/x"], ["reverse", "jdwp:1", "tcp:2"], ["emu", "console"], [], [""],
+  ];
+  for (const args of bad) assert.throws(() => assertLoopbackAdbArgs(args), DeviceHostError, JSON.stringify(args));
+  assert.throws(() => assertLoopbackAdbArgs(["-a"]), { code: "ADB_NONLOOPBACK" });
+  for (const ok of [["devices"], ["devices", "-l"], ["start-server"], ["shell", "echo", "-a"], ["shell", "ls", "-H"], ["forward", "tcp:8000", "localabstract:scrcpy"], ["reverse", "--remove-all"], ["emu", "kill"], ["connect", "192.168.1.5:5555"]]) {
+    assertLoopbackAdbArgs(ok);
+  }
   const { root } = fakeSdk("lb");
   await assert.rejects(hostFor(root).adb(["-a", "start-server"]), { code: "ADB_NONLOOPBACK" });
 });
@@ -112,16 +168,25 @@ test("missing SDK gives a clear error", async () => {
   assert.ok(ok.adb.endsWith("adb") && ok.emulator.endsWith("emulator"));
 });
 
-test("ssh: hostile args are encoded, never reach the remote shell as text", async () => {
-  const hostile = [`a"b`, "c d", "x&calc", "%COMSPEC%", "^&|<>", "`$(x)`", "'; rm -rf /; '", "line\nbreak"];
-  const cmd = buildRemoteCommand("C:\\sdk\\platform-tools\\adb.exe", ["shell", ...hostile]);
+test("M1: ssh refuses args outside the safe set; safe args round-trip", async () => {
+  const hostile = [`a"b`, "c d", "x&calc", "%COMSPEC%", "^&|<>", "`$(x)`", "'; rm -rf /; '", "line\nbreak", "trail\\", "", "C:\\dir\\"];
+  for (const h of hostile) assert.throws(() => buildRemoteCommand("C:\\sdk\\adb.exe", ["shell", h]), { code: "ARGS_UNSAFE" }, JSON.stringify(h));
+  const good = ["shell", "am", "start", "-n", "com.vibesquad.app/.MainActivity", "/sdcard/a_b-c.apk", "C:\\VsStage\\vs-ab\\x.apk", "127.0.0.1:5555", "tcp:8000"];
+  const cmd = buildRemoteCommand("C:\\sdk\\platform-tools\\adb.exe", good);
   assert.match(cmd, /^powershell -NoProfile -NonInteractive -EncodedCommand [A-Za-z0-9+/=]+$/);
   const script = Buffer.from(cmd.split(" ").pop(), "base64").toString("utf16le");
-  const b64 = script.match(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/)[1];
-  const back = JSON.parse(Buffer.from(b64, "base64").toString("utf8"));
-  assert.deepEqual(back.args, ["shell", ...hostile]);
+  const back = JSON.parse(Buffer.from(script.match(/FromBase64String\('([A-Za-z0-9+/=]+)'\)/)[1], "base64").toString("utf8"));
+  assert.deepEqual(back.args, good);
   assert.equal(back.exe, "C:\\sdk\\platform-tools\\adb.exe");
   assert.throws(() => buildRemoteCommand("adb", ["x".repeat(9000)]), { code: "ARGS_TOO_LONG" });
+});
+
+test("M2: remote script clears adb server env vars before running adb", () => {
+  const cmd = buildRemoteCommand("adb.exe", ["devices"]);
+  const script = Buffer.from(cmd.split(" ").pop(), "base64").toString("utf16le");
+  const clear = script.indexOf("Remove-Item");
+  assert.ok(clear >= 0 && clear < script.indexOf("& $p.exe"));
+  for (const v of ["ADB_SERVER_SOCKET", "ANDROID_ADB_SERVER_ADDRESS", "ANDROID_ADB_SERVER_PORT"]) assert.ok(script.includes(`Env:${v}`) || script.includes(`,Env:${v}`), v);
 });
 
 test("ssh host runs `ssh -o BatchMode=yes -- alias <encoded>`; alias validated", async () => {
@@ -130,7 +195,7 @@ test("ssh host runs `ssh -o BatchMode=yes -- alias <encoded>`; alias validated",
   script(bin, `require("fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2))+"\\n"); process.stdout.write("List of devices attached\\n");`);
   const h = createDeviceHost({ host: "ssh:mediapp", sdkRoot: "C:\\Android\\Sdk", sshBin: bin, env: { PATH: process.env.PATH } });
   assert.ok(h instanceof SshDeviceHost);
-  const r = await h.adb(["devices", "evil; calc"]);
+  const r = await h.adb(["devices", "-l"]);
   assert.equal(r.code, 0);
   const calls = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
   const argv = calls.at(-1);
@@ -141,6 +206,26 @@ test("ssh host runs `ssh -o BatchMode=yes -- alias <encoded>`; alias validated",
   assert.throws(() => createDeviceHost({ host: "ssh:a b" }), { code: "BAD_ALIAS" });
   assert.throws(() => createDeviceHost({ host: "telnet:x" }), { code: "BAD_HOST" });
   await assert.rejects(createDeviceHost({ host: "ssh:mediapp", env: {} }).sdkPaths(), { code: "SDK_NOT_INSTALLED" });
+});
+
+test("M6/L1: ssh stage dir validated; install uses a random subdir and removes it, success or failure", async () => {
+  for (const bad of ["C:\\Stage Dir", "C:\\a;b", "relative\\x", "C:\\a\\..\\b", "C:\\a&b", "\\\\srv\\share"]) {
+    assert.throws(() => createDeviceHost({ host: "ssh:mediapp", remoteStage: bad, env: {} }), { code: "BAD_STAGE" }, bad);
+  }
+  const log = join(tmp, "ssh2.log"), scpLog = join(tmp, "scp2.log");
+  const bin = join(tmp, "fakessh2"), scp = join(tmp, "fakescp2");
+  script(bin, `require("fs").appendFileSync(${JSON.stringify(log)}, process.argv.slice(-1)[0]+"\\n"); const c=process.argv.slice(-1)[0]; const sc=Buffer.from(c.split(" ").pop(),"base64").toString("utf16le"); const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString()); if(j.args.includes("install")){process.stderr.write("fail");process.exit(1);} process.stdout.write("List of devices attached\\nR1\\tdevice\\n");`);
+  script(scp, `require("fs").appendFileSync(${JSON.stringify(scpLog)}, JSON.stringify(process.argv.slice(2))+"\\n");`);
+  const h = createDeviceHost({ host: "ssh:mediapp", sdkRoot: "C:\\Sdk", remoteStage: "C:\\VsStage\\", sshBin: bin, scpBin: scp, env: { PATH: process.env.PATH } });
+  const [d] = await h.listDevices();
+  const apk = join(tmp, "app.apk"); writeFileSync(apk, "x");
+  await assert.rejects(h.install(d.id, apk), { code: "INSTALL_FAILED" });
+  const dec = (c) => { const sc = Buffer.from(c.split(" ").pop(), "base64").toString("utf16le"); return JSON.parse(Buffer.from(sc.match(/FromBase64String\('([^']+)'\)/)[1], "base64").toString()); };
+  const cmds = readFileSync(log, "utf8").trim().split("\n").map(dec);
+  const mk = cmds.find((c) => c.args.includes("mkdir")), rm = cmds.find((c) => c.args.includes("rmdir"));
+  assert.ok(mk && rm && mk.args.at(-1) === rm.args.at(-1));
+  assert.match(mk.args.at(-1), /^C:\\VsStage\\vs-[0-9a-f]{16}$/);
+  assert.match(readFileSync(scpLog, "utf8"), /mediapp:C:\/VsStage\/vs-[0-9a-f]{16}\/app\.apk/);
 });
 
 test("createDeviceHost defaults to local and reads VS_DEVICE_HOST", () => {
