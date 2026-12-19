@@ -328,7 +328,7 @@ export async function writeTeamsRegistryAsync(parsed, rootDir = REPO_ROOT) {
 /**
  * B11a: one direction or folder edit applied to the CURRENT registry inside the lock, so it never clobbers a concurrent write.
  * `op`: createFolder {name, asleep?} | renameFolder {name, newName} | deleteFolder {name} | setFolderAsleep {name, asleep}
- * | setTeamPosture {teamId, posture} | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}
+ * | setTeamFolder {teamId, folder|null} | setDirection {teamId, direction}
  * | setLaneController {teamId, laneId, controller} | setProjectController {teamId, controller}
  * | revertAllControllers {teamId}; optional `revision` is checked like a PUT.
  * Returns `{ status, file, prevTeams, body }` (400 bad op or malformed revision, 404 unknown folder/team, 409 duplicate
@@ -491,14 +491,6 @@ export function applyFolderOp(op, teams, folders) {
       if (typeof op.asleep !== "boolean") return bad(400, "asleep must be a boolean");
       if (!has(name)) return bad(404, `no folder ${name}`);
       return { teams, folders: folders.map((f) => (f.name === name ? { ...f, asleep: op.asleep } : f)) };
-    }
-    case "setTeamPosture": {
-      if (typeof op.teamId !== "string" || !op.teamId) return bad(400, "teamId is required");
-      if (!["push", "maintain", "park"].includes(op.posture)) return bad(400, "invalid posture");
-      const hit = resolveTeam(teams, op.teamId);
-      if (hit.kind === "ambiguous") return ambiguous(hit);
-      if (hit.kind !== "found") return bad(404, "unknown team");
-      return { teams: teams.map(t => (t === hit.team ? { ...t, posture: op.posture } : t)), folders };
     }
     case "setTeamFolder": {
       const teamId = typeof op.teamId === "string" ? op.teamId : "";

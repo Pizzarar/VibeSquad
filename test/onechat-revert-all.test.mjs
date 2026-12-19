@@ -123,7 +123,7 @@ test("bad and unknown teams are refused without a write", async t => {
   assert.equal((await patch({ op: "revertAllControllers", teamId: "" })).status, 400);
   assert.equal((await patch({ op: "revertAllControllers", teamId: "nope" })).status, 404);
   assert.equal(renames.length, 0);
-  // Team ids match case-insensitively, like setTeamPosture.
+  // Team ids match case-insensitively, like every registry op.
   assert.deepEqual((await patch({ op: "revertAllControllers", teamId: "SITE" })).body.reverted, ONE_CHAT);
 });
 

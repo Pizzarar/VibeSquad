@@ -89,7 +89,9 @@ test("block transfers immediately past dependent work, replays a failed release 
     assert.deepEqual(ids(opts), [c.workId]);
     if (!calls++) throw Error("retry");
   };
-  await assert.rejects(markWorkBlocked(a.workId, body, opts), /retry/);
+  // I2: the block commits; the failed release stays pending (never a throw) and the replay retries it.
+  assert.equal((await markWorkBlocked(a.workId, body, opts)).state, "blocked");
+  assert.equal(readSchedulerState(opts).pending.a.release, true);
   const blocked = await markWorkBlocked(a.workId, body, opts);
   assert.equal(blocked.checkpoints.length, 1);
   assert.equal(blocked.checkpoints[0].lastPlayableRef, "pv");
@@ -246,7 +248,8 @@ test("multi-work release retries only unfinished effects, while another project 
     if (calls.length === 2) throw Error("runner offline");
   };
   const caps = { project: "a", spendCapUsd: 0, idempotencyKey: "stop-pair" };
-  await assert.rejects(setStudioCaps(caps, opts), /offline/);
+  await setStudioCaps(caps, opts); // commits; the failed second effect stays pending for the replay
+  assert.equal(readSchedulerState(opts).pending.a.effects.length, 1);
   await setStudioCaps(caps, opts);
   assert.deepEqual(calls, [a.workId, b.workId, b.workId]);
   assert.deepEqual(readSchedulerState(opts).pending, {});

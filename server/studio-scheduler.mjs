@@ -181,8 +181,31 @@ export function projectInfo(project, state, cfg) {
   };
 }
 
+/**
+ * The ONE pause rule (W2-2 R5, rebuild note §2). `{ paused, reasons[] }`, reasons in: "direction-hold" (owner direction
+ * hold), "direction-park" (direction priority park), "held" (scheduler hold), "posture-park" (scheduler posture park;
+ * a legacy teams.json `posture` is a read-only seed only while state.json has none for the project) and "asleep" (the
+ * Squad's folder sleeps). Every reader (allocation, spawn gate, wake paths, restart queue, return digest, createWork,
+ * publish start) asks this instead of re-deriving it. Pure: no I/O.
+ */
+export function projectPause(state, reg, project) {
+  const hit = resolveTeam(reg ?? {}, project);
+  const team = hit.kind === "found" ? hit.team : null;
+  const key = typeof project === "string" ? project.toLowerCase() : "";
+  const projects = state?.projects ?? {};
+  const saved = key && Object.hasOwn(projects, key) && projects[key] && typeof projects[key] === "object" ? projects[key] : {};
+  const { hold, priority } = directionOf(team);
+  const reasons = [];
+  if (hold != null) reasons.push("direction-hold");
+  if (priority === "park") reasons.push("direction-park");
+  if (saved.held === true) reasons.push("held");
+  if ((saved.posture ?? team?.posture) === "park") reasons.push("posture-park");
+  if (team && isTeamAsleep(team, reg ?? {})) reasons.push("asleep");
+  return { paused: reasons.length > 0, reasons };
+}
+
 export function schedulerStatus(opts = {}) {
-  const { projects, work, events, pending } = readSchedulerState(opts);
+  const { projects, work, events, pending, ownerChecks = [] } = readSchedulerState(opts);
   const cfg = teams(opts);
   const ids = opts.project ? [opts.project] : [...Object.keys(projects), ...(cfg.teams ?? []).map(t => t.id)];
   const controller = opts.project && opts.lane && laneControllerOf(opts.project, opts.lane, cfg);
@@ -191,6 +214,8 @@ export function schedulerStatus(opts = {}) {
     projects: Object.fromEntries(ids.map(id => [id.toLowerCase(), projectInfo(id, { projects }, cfg)])),
     work: Object.values(work).filter(w => !opts.project || same(w.project, opts.project)),
     events: events.filter(e => !opts.project || same(e.project, opts.project)), pending,
+    // Effects that need the owner (e.g. a legacy release with no frozen scope): one card each on status/Desk.
+    ownerChecks: ownerChecks.filter(c => !opts.project || same(c.project, opts.project)),
   };
 }
 
@@ -229,12 +254,12 @@ export function isWorkWakeBlocked(work, opts = {}) {
   const current = Object.hasOwn(state.work, supplied.workId) ? state.work[supplied.workId] : null;
   const w = current && (!supplied.project || same(supplied.project, current.project)) ? current : supplied;
   if (!w.project) return false;
-  let p, cfg;
+  let paused, cfg;
   try {
-    cfg = teams(opts);
-    p = projectInfo(w.project, state, cfg);
-  } catch { return false; } // Legacy team labels may not be valid scheduler project ids.
-  if (p.held || p.asleep || p.posture === "park") return true;
+    cfg = loadRegistry(teams(opts));
+    paused = projectPause(state, cfg, w.project).paused;
+  } catch { return false; } // An unreadable registry never blocks a wake here.
+  if (paused) return true;
   // Only explicit Classic wake paths pause. A missing role can also mean
   // a scheduled worker or other lane-wide caller.
   const role = supplied.role ?? opts.role;
@@ -274,13 +299,45 @@ export function checkpoint(w, input, ts) {
   });
 }
 
-async function releaseWorkers({ project, workId, event }, backend, work) {
+// W2-2 release scope (frozen at commit, docs/lanes/studio-scheduler/W2_2_REBUILD.md §2 + I3):
+// - Project hold/park/resume/unhold (no workId) cover EVERY lane of the project, whatever each lane's controller. They
+//   never name a lane (400): a lane-bearing project request would pass the Desk fence for that one lane while acting on
+//   all of them. Lane-scoped writes go through a workId and stay fenced per lane (holds exempt).
+// - The project release job carries `lanes` (the project's lanes) and `workIds` (the records the op checkpointed) and
+//   cancels a worker only when its lane label is in `lanes` and it has work provenance there: its vs.work-id is one of
+//   `workIds` in that lane, or (no vs.work-id) it is a recorded writer of one of them in that lane. Records that are done
+//   by the time the effect runs are skipped. Lane-less, unlabelled and non-work workers keep running.
+function releaseScope(project, job, works) {
+  const scoped = (Array.isArray(job.workIds) ? job.workIds : [])
+    .map(id => Object.hasOwn(works, id) ? works[id] : null)
+    .filter(w => w && w.state !== "done" && same(w.project, project) && w.lane);
+  const lanes = (Array.isArray(job.lanes) ? job.lanes : scoped.map(w => w.lane)).map(l => String(l).toLowerCase());
+  return { lanes: new Set(lanes), scoped };
+}
+
+// A release job with no frozen scope (written before W2-2: no workId, workIds or effects) cannot be replayed safely.
+const scopeUnknown = job => job.release && !job.workId && !Array.isArray(job.workIds) && !Array.isArray(job.effects);
+
+async function releaseWorkers({ project, workId, event, ...job }, backend, works) {
+  const work = workId && Object.hasOwn(works, workId) ? works[workId] : null;
+  if (workId && (!work || work.state === "done")) return;
+  const scope = workId ? null : releaseScope(project, job, works);
+  if (scope && !scope.scoped.length) return;
   for (const a of await backend.listAgents()) {
     const l = a.labels ?? {};
     if (!same(l.team, project) || !isLiveAgent(a) || effectiveAgentRole(a) !== "worker") continue;
-    // A work-level hold cannot cancel a sibling's workers in the same lane.
-    if (workId && l["vs.work-id"] !== workId) {
-      if (l["vs.work-id"] || !same(l.lane, work.lane) || !work.writerProvenance.some(w => w.agentId === a.id)) continue;
+    if (scope) {
+      if (!l.lane || !scope.lanes.has(String(l.lane).toLowerCase())) continue;
+      const own = scope.scoped.filter(w => same(w.lane, l.lane));
+      if (!(l["vs.work-id"] ? own.some(w => w.workId === l["vs.work-id"])
+        : own.some(w => w.writerProvenance?.some(p => p.agentId === a.id)))) continue;
+    } else {
+      // Work-targeted: a matching vs.work-id alone never proves ownership. A lane-labelled worker must sit in the work's
+      // own lane; a lane-less worker is released only when the work's writer provenance names it. A work-level hold
+      // cannot cancel a sibling's workers in the same lane.
+      const writer = Array.isArray(work.writerProvenance) && work.writerProvenance.some(w => w.agentId === a.id);
+      if (l.lane ? !work.lane || !same(l.lane, work.lane) : !writer) continue;
+      if (l["vs.work-id"] ? l["vs.work-id"] !== workId : !writer) continue;
     }
     await backend.cancelAgent(a.id);
     await backend.updateAgent(a.id, { labels: { "vs.scheduler-release": event } });
@@ -296,59 +353,77 @@ async function syncJudging({ project, event, judging }, opts) {
   return parkJudgingSession(project, { ...judging, contextRefs: [...contextRefs, ...judging.contextRefs] }, opts);
 }
 
-// Serialize retries per project, never across projects. A concurrent caller may
-// have already drained this job and committed another before we take the lock.
+const BAD_JUDGING_INPUT = new Set(["INVALID_REVIEW_POSITION", "INVALID_VERSION_ID", "VERSION_NOT_FOUND", "VERSION_NOT_READY"]);
+const errorInfo = err => ({ code: err?.code ?? null, message: String(err?.message ?? err), status: err?.status ?? null });
+
+// Runs the effects of one committed job (W2-2 R4). Never throws: the op that wrote the job is already on disk, so an
+// effect failure is an outcome, not the op failing. Returns `[{ project, effect, status: done|failed|dropped|owner-check,
+// error? }]`. A failed effect stays pending and is retried (idempotently) by the project's next op.
+// Serialize retries per project, never across projects. A concurrent caller may have already drained this job and
+// committed another before we take the lock.
 async function finishPending(file, projectKey, jobId, opts) {
-  await withFileLock(file + "." + projectKey, async lock => {
-    const state = readSchedulerState(opts);
-    const job = state.pending[projectKey];
-    if (!job || job.id !== jobId) return;
-    const markCompleted = (effect, error = null) => updateJsonFile(file, current => {
-      lock.assertOwned();
-      const pending = current.pending[projectKey];
-      if (!pending || pending.id !== jobId) return;
-      if (error) {
-        const entry = Object.values(current.opLog).find(op => op.jobs?.includes(jobId));
-        if (entry) entry.error = { code: error.code, message: error.message, status: error.status };
-      }
-      delete pending[effect];
-      if (!pending.mirror && !pending.release && !pending.judging) delete current.pending[projectKey];
-    });
-    if (job.mirror) {
-      const result = await patchTeamsRegistryAsync({ op: "setTeamPosture", teamId: job.project, posture: job.posture },
-        opts.rootDir, privateTeamsFile(opts));
-      // A project may be scheduled before it has a team entry. Never invent a registry row.
-      if (result.status !== 200 && result.status !== 404) fail(result.body.error, result.status);
-      await markCompleted("mirror");
-    }
-    if (job.release) {
-      for (const effect of job.effects ?? [job]) {
-        if (opts.releaseWorkersFn) await opts.releaseWorkersFn(effect);
-        else if (opts.backend) await releaseWorkers(effect, opts.backend, state.work[effect.workId]);
-        else fail("worker release unavailable", 503);
-        if (job.effects) await updateJsonFile(file, current => {
-          lock.assertOwned();
-          const pending = current.pending[projectKey];
-          if (pending?.id === jobId) pending.effects.shift();
+  const outcomes = [];
+  try {
+    await withFileLock(file + "." + projectKey, async lock => {
+      const state = readSchedulerState(opts);
+      const job = state.pending[projectKey];
+      if (!job || job.id !== jobId) return;
+      const project = job.project;
+      const settle = fn => updateJsonFile(file, current => {
+        lock.assertOwned();
+        const pending = current.pending?.[projectKey];
+        if (!pending || pending.id !== jobId) return;
+        fn(current, pending);
+        if (!pending.release && !pending.judging) delete current.pending[projectKey];
+      });
+      if (job.release && scopeUnknown(job)) {
+        // Fail closed: cancel nothing and surface an owner card; the project's later ops are not blocked by it.
+        const ts = new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
+        await settle((current, pending) => {
+          (current.ownerChecks ??= []).push({ id: job.id, project, event: job.event ?? null, ts, code: "RELEASE_SCOPE_UNKNOWN",
+            message: `legacy ${job.event ?? "release"} job for ${project} has no frozen scope; no worker cancelled, check the project's workers by hand` });
+          current.ownerChecks = current.ownerChecks.slice(-64);
+          delete pending.release;
         });
-      }
-      await markCompleted("release");
-    }
-    if (job.judging) {
-      try {
-        await syncJudging(job, opts);
-      } catch (err) {
-        // A bad cursor or version cannot be fixed by replaying the same input.
-        // Leave transient store failures pending, but allow a corrected park.
-        if (["INVALID_REVIEW_POSITION", "INVALID_VERSION_ID", "VERSION_NOT_FOUND", "VERSION_NOT_READY"].includes(err.code)) {
-          err.status = 400;
-          await markCompleted("judging", err);
+        outcomes.push({ project, effect: "release", status: "owner-check" });
+      } else if (job.release) {
+        try {
+          for (const effect of job.effects ?? [job]) {
+            if (opts.releaseWorkersFn) await opts.releaseWorkersFn(effect);
+            else if (opts.backend) await releaseWorkers(effect, opts.backend, state.work);
+            else fail("worker release unavailable", 503);
+            if (job.effects) await settle((_, pending) => { pending.effects.shift(); });
+          }
+          await settle((_, pending) => { delete pending.release; delete pending.effects; });
+          outcomes.push({ project, effect: "release", status: "done" });
+        } catch (err) {
+          outcomes.push({ project, effect: "release", status: "failed", error: errorInfo(err) });
         }
-        throw err;
       }
-      await markCompleted("judging");
-    }
-  }, { staleMs: Infinity }); // Runner calls can exceed the stale timeout. Dead owners are still reaped.
+      if (job.judging) {
+        try {
+          await syncJudging(job, opts);
+          await settle((_, pending) => { delete pending.judging; });
+          outcomes.push({ project, effect: "judging", status: "done" });
+        } catch (err) {
+          // A bad cursor or version cannot be fixed by replaying the same input: drop it and record why on the op.
+          // Transient store failures stay pending.
+          if (BAD_JUDGING_INPUT.has(err?.code)) {
+            const error = { ...errorInfo(err), status: 400 };
+            await settle((current, pending) => {
+              const entry = Object.values(current.opLog ?? {}).find(op => op.jobs?.includes(jobId));
+              if (entry) (entry.effectErrors ??= []).push({ effect: "judging", ...error });
+              delete pending.judging;
+            });
+            outcomes.push({ project, effect: "judging", status: "dropped", error });
+          } else outcomes.push({ project, effect: "judging", status: "failed", error: errorInfo(err) });
+        }
+      }
+    }, { staleMs: Infinity }); // Runner calls can exceed the stale timeout. Dead owners are still reaped.
+  } catch (err) {
+    outcomes.push({ project: projectKey, effect: "pending", status: "failed", error: errorInfo(err) });
+  }
+  return outcomes;
 }
 
 function requestFingerprint(op, { idempotencyKey, ...args }) {
@@ -358,47 +433,78 @@ function requestFingerprint(op, { idempotencyKey, ...args }) {
   return createHash("sha256").update(canonical).digest("hex");
 }
 
+const LIFECYCLE_OPS = new Set(["posture", "resume", "hold", "unhold"]);
+const MAX_DRAINS = 8;
+const effectsPending = (project, outcomes) => Object.assign(
+  new Error(`earlier effects for ${project ?? "the studio"} are still pending; retry later`),
+  { status: 409, code: "EFFECTS_PENDING", pending: outcomes });
+
+// One scheduler write (W2-2 R4, rebuild note §2 commit ordering):
+// 1. Under the state lock, the registry fault check runs first (409 REGISTRY_AMBIGUOUS), before any other logic.
+// 2. A replay returns its stored result (plus the outcome of any of its effects still pending); it never throws.
+// 3. A job still pending on the project is drained first. The op's input is validated (a dry run of `change` on a copy)
+//    before that drain, and if the drain leaves a failed effect the op is refused (409 EFFECTS_PENDING) uncommitted.
+// 4. `change` builds the next state on the freshly read copy; one atomic write carries it plus its pending effects.
+// 5. Effects run after the lock is released. Their failures are outcomes, never a throw: lifecycle ops return
+//    `{ ...result, ok: true, pending: [non-done outcomes] }`; the failed effect stays pending for the next op.
 export async function mutate(op, input, opts, change, studio = false) {
   const key = input.idempotencyKey;
   if (key != null && (typeof key !== "string" || !key.trim() || key.length > 256)) fail("invalid idempotencyKey");
   const fingerprint = key && requestFingerprint(op, input);
   const appendLog = opts.appendLog ?? (await import("./brainstorm.mjs")).appendVsLogEntry;
   const file = stateFile(opts);
-  function commit(lock) {
+  const lifecycle = LIFECYCLE_OPS.has(op);
+  const now = () => new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
+  function commit(lock, drained) {
+    const cfg = loadRegistry(teams(opts));
+    const fault = registryFault(cfg);
+    if (fault) throw Object.assign(new Error(fault.error), fault);
     const state = readSchedulerState(opts);
     const prior = key && Object.hasOwn(state.opLog, key) ? state.opLog[key] : null;
     if (prior && (prior.op !== op || prior.fingerprint !== fingerprint)) {
       throw Object.assign(new Error("idempotencyKey already used for a different request"),
         { status: 409, code: "IDEMPOTENCY_CONFLICT" });
     }
+    if (prior) {
+      // Retry only this op's own outstanding effects, even when the originating project differs.
+      const own = Object.entries(state.pending).filter(([, job]) => prior.jobs?.includes(job.id));
+      return { replay: prior, jobs: own };
+    }
     const target = input.workId != null ? findWork(state, input.workId) : input;
     const project = target.project;
     if ((!studio || project != null) && typeof project !== "string") fail("invalid project");
     const projectKey = project?.toLowerCase();
-    // A studio operation can affect several projects. Replays retry just their
-    // own outstanding effects, even when the originating project differs.
+    // A studio operation can affect several projects; it drains the batch jobs it may share.
     const pending = Object.entries(state.pending).filter(([k, job]) =>
-      prior ? (prior.jobs?.includes(job.id) ?? k === projectKey) : k === projectKey || (studio && job.effects));
+      k === projectKey || (studio && Array.isArray(job.effects)));
     // Dispatch cannot perform outstanding hold/release effects on behalf
     // of another controller. The original operation owns those retries.
     if (op === "dispatch" && pending.length) refuseDispatch("RELEASE_PENDING");
-    if (pending.length) return { jobs: pending, retry: true };
-    if (prior?.error) throw Object.assign(new Error(prior.error.message), prior.error);
-    if (prior) return { result: prior.result };
-    const start = state.events.length;
-    const cfg = teams(opts);
     // The owner scheduler API manages slots. Only its lane-scoped Desk writes
     // are fenced here, never WF1's internal checkpoint or allocation path.
     if (opts.manageSlots && op !== "hold" && target.lane &&
         laneControllerOf(project, target.lane, cfg) === "one-chat") {
       fail("Classic Desk is read-only for this lane except for holds", 409);
     }
-    const ts = new Date(typeof opts.now === "function" ? opts.now() : opts.now ?? Date.now()).toISOString();
+    if (pending.length) {
+      if (drained) throw effectsPending(project, drained);
+      change(structuredClone(state), cfg, now()); // validate the input before any effect runs on its behalf
+      return { drain: pending };
+    }
+    const start = state.events.length;
+    const ts = now();
+    // Slots held before the op ran: a scoped lifecycle op may hand another Squad only the slots it vacated.
+    const activeAtStart = Object.values(state.work).filter(w => w.state === "active").map(w => w.workId);
     const result = change(state, cfg, ts);
     if (op !== "promise-change" && op !== "dispatch") {
-      if (state.slots && !studio) reconcileSlots(state, cfg, ts, opts, op === "checkpoint" ? input.workId : null);
+      // A hold/park/resume/unhold reconciles only its own Squad's work; other Squads are untouched (I8), except another
+      // Squad's queued work this op just granted, which is synced like any grant.
+      const scope = lifecycle ? project : null;
+      const activeBefore = new Set(Object.values(state.work).filter(w => w.state === "active").map(w => w.workId));
+      if (state.slots && !studio) reconcileSlots(state, cfg, ts, opts, op === "checkpoint" ? input.workId : null, scope, activeAtStart);
       const denied = new Set(state.denied?.filter(d => d.code.startsWith("PROMISE_")).map(d => d.workId));
       for (const w of Object.values(state.work)) {
+        if (scope != null && !same(w.project, scope) && (w.state !== "active" || activeBefore.has(w.workId))) continue;
         if (w.state === "active" || w.workId === input.workId || denied.has(w.workId)) syncPromise(w, cfg, opts);
       }
     }
@@ -418,19 +524,38 @@ export async function mutate(op, input, opts, change, studio = false) {
     return { result, events, jobs };
   }
 
-  // Drain an earlier failed job before applying a new mutation to the same project.
-  // Re-read under the state lock after every drain so unrelated writes are preserved.
-  for (;;) {
-    const { result, events, jobs, retry } = await withFileLock(file, commit);
-    for (const e of events ?? []) {
+  const run = async jobs => (await Promise.all((jobs ?? []).map(([k, job]) => finishPending(file, k, job.id, opts)))).flat();
+  const unsettled = outcomes => outcomes.filter(o => o.status !== "done");
+  let drained = null;
+  for (let attempt = 0; ; attempt++) {
+    const out = await withFileLock(file, lock => commit(lock, drained));
+    if (out.drain) {
+      // Drain the project's earlier job before applying this op. Re-read under the lock after every drain so
+      // unrelated writes are preserved; a drain that still fails refuses the op before it commits.
+      const outcomes = await run(out.drain);
+      drained = outcomes.some(o => o.status === "failed") ? outcomes : null;
+      if (attempt + 1 >= MAX_DRAINS) throw effectsPending(input.project, outcomes);
+      continue;
+    }
+    if (out.replay) {
+      const outcomes = await run(out.jobs);
+      // A dropped effect (bad judging input) replays as the same outcome; `error` is the pre-W2-2 opLog shape.
+      const dropped = [...(out.replay.error ? [{ effect: "judging", ...out.replay.error }] : []), ...(out.replay.effectErrors ?? [])]
+        .map(({ effect, ...error }) => ({ project: input.project ?? null, effect, status: "dropped", error }));
+      const legacy = dropped;
+      const result = out.replay.result;
+      return lifecycle ? { ...result, ok: true, pending: [...legacy, ...unsettled(outcomes)] } : result;
+    }
+    for (const e of out.events ?? []) {
       try {
         appendLog({ type: "metric", teamId: e.project, laneId: e.lane, agent: "scheduler", text: e.text }, { homeDir: home(opts) });
       } catch (err) { console.warn("scheduler metric failed", err.message); }
     }
-    const completed = await Promise.allSettled((jobs ?? []).map(([k, job]) => finishPending(file, k, job.id, opts)));
-    const failure = completed.find(r => r.status === "rejected");
-    if (failure) throw failure.reason;
-    if (!retry) return result;
+    const outcomes = await run(out.jobs);
+    for (const o of unsettled(outcomes)) {
+      if (o.status === "failed") console.warn(`scheduler ${op}: ${o.effect} effect for ${o.project} pending: ${o.error?.message}`);
+    }
+    return lifecycle ? { ...out.result, ok: true, pending: unsettled(outcomes) } : out.result;
   }
 }
 
@@ -452,7 +577,7 @@ export function createWork(input, opts = {}) {
     if (promiseRef !== null && (typeof promiseRef !== "string" || !/^proposal:[\w.-]+$/.test(promiseRef))) fail("invalid promiseRef");
     if (!Array.isArray(dependencies) || dependencies.some(d => typeof d !== "string")) fail("invalid dependencies");
     if (!["queued", "active", "blocked", "held", "parked", "evidence-ready", "done"].includes(initial)) fail("invalid state");
-    if (initial === "active" && (p.asleep || p.held || p.posture === "park")) fail("project cannot wake", 409);
+    if (initial === "active" && projectPause(state, cfg, project).paused) fail("project cannot wake", 409);
     if (input.workId != null) fail("workId is server assigned");
     let workId = createWorkId();
     while (Object.hasOwn(state.work, workId)) workId = createWorkId();
@@ -488,9 +613,8 @@ function recordPublish(w, { publishState, verificationSha }, ts, cfg, opts, stat
   }
   const sha = verificationSha.toLowerCase();
   if (publishState === "in-flight") {
-    const p = projectInfo(w.project, state, cfg);
     const auth = syncPromise(w, cfg, opts);
-    if (w.publish?.state === "in-flight" || w.state !== "active" || p.asleep || p.held || p.posture === "park" ||
+    if (w.publish?.state === "in-flight" || w.state !== "active" || projectPause(state, cfg, w.project).paused ||
         (w.promiseRef && (!auth?.authorized || auth.revision !== w.authRevision || auth.kind !== w.kind)) ||
         (w.targetSha && w.targetSha !== sha)) fail("Cannot start publish for this work or SHA", 409);
     w.publish = { state: publishState, sha, authRevision: w.authRevision, startedAt: ts };
@@ -524,12 +648,15 @@ function transition(action, input, opts) {
       fail("invalid work target");
     }
     if (input.reason != null && typeof input.reason !== "string") fail("invalid reason");
+    // A project action covers every lane; naming one would dodge that lane's Desk fence (see releaseScope).
+    if (!target && input.lane != null) fail("project actions cover every lane; hold one lane's work by workId");
     const p = projectInfo(target?.project ?? input.project, state, cfg);
     const project = p.project;
     const posture = action === "resume" ? (input.posture ?? "maintain") : input.posture;
-    const mirror = action === "posture" || action === "resume";
+    const setsPosture = action === "posture" || action === "resume";
     let event = action;
-    if (mirror) {
+    // Park/posture is written only here, in state.json (W2-2 R3): teams.json is never written by the scheduler.
+    if (setsPosture) {
       if (!["push", "maintain", "park"].includes(posture) || (action === "resume" && posture === "park")) fail("invalid posture");
       if (posture === "park") {
         event = "park";
@@ -575,18 +702,29 @@ function transition(action, input, opts) {
     if (!items.length) emit(state, event, ts, project);
     delete p.asleep;
     state.projects[project.toLowerCase()] = p;
-    if (mirror || (release && (opts.backend || opts.releaseWorkersFn))) {
-      const judging = event === "park" ? {
-        contextRefs: Object.values(state.work)
-          .filter(w => same(w.project, project) && w.state === "parked")
-          .flatMap(w => [`work:${w.workId}`, w.promiseRef].filter(Boolean)),
-        reviewPosition: input.reviewPosition, extraVersionIds: input.extraVersionIds,
-      } : event === "resume" ? {} : undefined;
-      state.pending[project.toLowerCase()] = { judging, fresh: true, id: randomUUID(), event, project, posture: p.posture, workId: target?.workId ?? null,
-        mirror, release: release && Boolean(opts.backend || opts.releaseWorkersFn) };
+    // Effects ride in the same write, scope frozen now. A job exists only when there is something to run.
+    const releases = release && Boolean(opts.backend || opts.releaseWorkersFn);
+    const judging = event === "park" ? {
+      contextRefs: Object.values(state.work)
+        .filter(w => same(w.project, project) && w.state === "parked")
+        .flatMap(w => [`work:${w.workId}`, w.promiseRef].filter(Boolean)),
+      reviewPosition: input.reviewPosition, extraVersionIds: input.extraVersionIds,
+    } : event === "resume" ? {} : undefined;
+    if (releases || judging) {
+      state.pending[project.toLowerCase()] = { judging, fresh: true, id: randomUUID(), event, project,
+        workId: target?.workId ?? null, release: releases,
+        ...(!target && releases && { lanes: projectLanes(project, state, cfg), workIds: items.map(w => w.workId) }) };
     }
     return target ?? p;
   });
+}
+
+// Every lane of the project: the registry's lanes plus any lane a work record names (lower-cased, sorted).
+function projectLanes(project, state, cfg) {
+  const hit = resolveTeam(cfg, project);
+  const lanes = [...(hit.kind === "found" && Array.isArray(hit.team.lanes) ? hit.team.lanes.map(l => l?.id) : []),
+    ...Object.values(state.work).filter(w => same(w.project, project)).map(w => w.lane)];
+  return [...new Set(lanes.filter(l => typeof l === "string" && l).map(l => l.toLowerCase()))].sort();
 }
 
 export const setProjectPosture = (input, opts = {}) => transition("posture", input, opts);

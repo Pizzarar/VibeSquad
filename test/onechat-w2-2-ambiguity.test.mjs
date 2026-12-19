@@ -88,7 +88,6 @@ test("I4 whole-registry fault: every PATCH op (any Squad, clean ones too) is 409
     { op: "revertAllControllers", teamId: "SITE" },
     { op: "setDirection", teamId: "game", direction: { autonomy: "build" } },
     { op: "setTeamFolder", teamId: "game", folder: null },
-    { op: "setTeamPosture", teamId: "game", posture: "park" },
     { op: "createFolder", name: "New" },
     { op: "renameFolder", name: "Zz", newName: "Yy" },
     { op: "setFolderAsleep", name: "Zz", asleep: true },
