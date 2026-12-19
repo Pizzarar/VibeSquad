@@ -180,7 +180,7 @@ test("H1: raw adb is private; public surface is typed methods only", async () =>
   const pub = [...names].filter((n) => !n.startsWith("_") && n !== "constructor").sort();
   assert.deepEqual(pub, ["alias", "bootEmulator", "forward", "install", "kind", "listDevices", "poisoned", "pushFile", "removeForward", "sdkPaths", "shell", "shutdown", "spawnScrcpyServer", "stopEmulator", "targetKey"].filter((n) => n !== "alias").sort());
   for (const n of ["adb", "_raw", "run", "reverse", "waitForDevice", "connect", "pair", "tcpip"]) assert.equal(h[n], undefined, n);
-  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildDetachedStartCommand", "buildListenerCommand", "buildRemoteCommand", "createDeviceHost", "resetDeviceHostRegistry"]);
+  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildAdbProcessCommand", "buildDetachedStartCommand", "buildListenerCommand", "buildRemoteCommand", "createDeviceHost", "resetDeviceHostRegistry"]);
   // wait-for-device <cmd> style smuggling has no entry point: shell argv always follows `-s <serial> shell`
   const [d] = await h.listDevices();
   await h.shell(d.id, ["wait-for-device", "-a", "-H10.0.0.5"]);
@@ -465,7 +465,7 @@ test("M2: start-server and the bind probe run under the boot deadline -> BOOT_TI
   const t1 = Date.now();
   await assert.rejects(h.bootEmulator("avd_a", { timeoutMs: 900, pollMs: 50 }), { code: "BOOT_TIMEOUT" });
   // BOOT_TIMEOUT, then the failed-startup cleanup (kill-server + port re-check, 2 tries x 4s) runs past the deadline by its own bounded steps
-  assert.ok(Date.now() - t1 < 15000, `took ${Date.now() - t1}ms`);
+  assert.ok(Date.now() - t1 < 26000, `took ${Date.now() - t1}ms`);
 });
 
 test("L: big-endian host refuses listener verification instead of mis-decoding", async () => {
@@ -758,8 +758,9 @@ const srv=d+"/server", fw=d+"/fwd.log", log=d+"/calls.log";
 if(sc.includes("Get-NetTCPConnection")){ const port=(sc.match(/LocalPort (\\d+)/)||[])[1]; fs.appendFileSync(log, JSON.stringify({listen:port})+"\\n");
   if(port==="5137"){ if(fs.existsSync(srv)) process.stdout.write(${JSON.stringify(wild)}?"0.0.0.0\\n":"127.0.0.1\\n"); }
   else if(fs.existsSync(fw) && fs.readFileSync(fw,"utf8").split("\\n").includes(port)) process.stdout.write(fs.existsSync(d+"/fwdwild")?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); }
+if(sc.includes("Win32_Process -Filter")){ fs.appendFileSync(log, JSON.stringify({procs:1})+"\\n"); if(fs.existsSync(d+"/launching")||fs.existsSync(srv)) process.stdout.write("999\\n"); process.exit(0); }
 const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString());
-if(sc.includes("Invoke-CimMethod")){ fs.appendFileSync(log, JSON.stringify({cim:j.args})+"\\n"); if(!${JSON.stringify(neverStart)}){ if(fs.existsSync(d+"/srvdelay")) require("child_process").spawn(process.execPath,["-e","setTimeout(()=>require('fs').writeFileSync("+JSON.stringify(srv)+",'1'),"+fs.readFileSync(d+"/srvdelay","utf8")+")"],{detached:true,stdio:"ignore"}).unref(); else fs.writeFileSync(srv,"1"); } process.exit(0); }
+if(sc.includes("Invoke-CimMethod")){ fs.appendFileSync(log, JSON.stringify({cim:j.args})+"\\n"); if(!${JSON.stringify(neverStart)}){ if(fs.existsSync(d+"/srvdelay")){ fs.writeFileSync(d+"/launching","1"); require("child_process").spawn(process.execPath,["-e","setTimeout(()=>{const f=require('fs');f.writeFileSync("+JSON.stringify(srv)+",'1');f.rmSync("+JSON.stringify(d+"/launching")+",{force:true})},"+fs.readFileSync(d+"/srvdelay","utf8")+")"],{detached:true,stdio:"ignore"}).unref(); } else fs.writeFileSync(srv,"1"); } process.exit(0); }
 fs.appendFileSync(log, JSON.stringify({adb:j.args})+"\\n");
 const a=j.args[0]==="-P"?j.args.slice(2):j.args;
 if(a[0]==="kill-server"){ if(fs.existsSync(d+"/killfail")) process.exit(1); fs.rmSync(srv,{force:true}); fs.rmSync(fw,{force:true}); process.exit(0); }
@@ -877,4 +878,70 @@ test("P1b/M1: a failed startup (wildcard listener) stops the server and confirms
     assert.equal(h2.poisoned, true, "kill-server failed: cannot confirm, so poisoned");
     assert.ok(errs.some((e) => /POISONED/.test(e)));
   } finally { console.error = orig; }
+});
+
+test("P1b/R2-M1: a start queued during shutdown survives it; a second shutdown stops that start too; a queued start after poison is refused", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det9");
+  const h = detachedHost(f);
+  await h.listDevices();
+  assert.ok(f.listening());
+  const a = h.shutdown();                                   // A: takes ~1 s (stable-empty proof)
+  const queued = h.listDevices().then(() => "ok", (e) => e.code); // queued behind A: must start a fresh server after A
+  await new Promise((r) => setTimeout(r, 150));              // let the start reach the queue (A is still proving empty)
+  const b = h.shutdown();                                   // B: queued behind the start; must stop it
+  assert.deepEqual(await a, { stopped: true });
+  assert.deepEqual(await b, { stopped: true });
+  await queued;
+  assert.equal(f.calls().filter((x) => x.cim).length, 2, "the queued start ran (its record was not dropped)");
+  assert.equal(f.listening(), false, "shutdown B left no listener behind the queued start");
+  await new Promise((r) => setTimeout(r, 800));
+  assert.equal(f.listening(), false);
+  // poison recheck after the wait: shutdown fails to prove empty -> the queued start must not proceed
+  resetDeviceHostRegistry();
+  const g = detachedSsh("det10");
+  const h2 = detachedHost(g);
+  await h2.listDevices();
+  g.flag("killfail");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  try {
+    const s1 = h2.shutdown().then(() => "ok", (e) => e.code);
+    const st = h2.listDevices().then(() => "ok", (e) => e.code);
+    assert.equal(await s1, "SHUTDOWN_UNCONFIRMED");
+    assert.equal(await st, "HOST_POISONED");
+    assert.equal(g.calls().filter((x) => x.cim).length, 1, "no new launch after poison");
+  } finally { console.error = orig; }
+});
+
+test("P1b/R2-M2: a delayed detached launch after a failed start is tracked to completion (kill-server exit 0 before bind is not proof)", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("det11");
+  writeFileSync(join(f.dir, "srvdelay"), "1800"); // CIM returns at once; the server binds 1.8 s later
+  const h = detachedHost(f);
+  await assert.rejects(h.listDevices({ timeoutMs: 700 }), { code: "VERIFY_FAILED" }); // start gives up before the bind
+  assert.equal(h.poisoned, false);
+  assert.equal(f.listening(), false, "the late server was killed, not left untracked");
+  assert.ok(f.calls().filter((x) => x.adb?.join(" ") === "-P 5137 kill-server").length >= 2, "killed again when the launch landed");
+  assert.ok(f.calls().some((x) => x.procs), "adb process query used as launch tracking");
+  await new Promise((r) => setTimeout(r, 1200));
+  assert.equal(f.listening(), false);
+});
+
+test("P1b/R2-M3: stopEmulator of an emulator we booted still works after the host is poisoned", async () => {
+  resetDeviceHostRegistry();
+  const f = fakeSdk("pois-emu", { bootAfter: 0 });
+  const h = hostFor(f.root);
+  const { id } = await h.bootEmulator("vs_x", { timeoutMs: 15000, pollMs: 100 });
+  const epid = Number(readFileSync(join(f.root, readdirSync(f.root).find((n) => /^emu-\d+\.pid$/.test(n))), "utf8"));
+  assert.equal(alive(epid), true);
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  try {
+    writeFileSync(join(f.root, "fwdmode"), "wild"); writeFileSync(join(f.root, "rmfail"), "1"); writeFileSync(join(f.root, "killfail"), "1");
+    await assert.rejects(h.forward(id, "localabstract:x"), { code: "ADB_NONLOOPBACK" });
+    assert.equal(h.poisoned, true);
+    await assert.rejects(h.listDevices(), { code: "HOST_POISONED" });
+    await h.stopEmulator(id); // must not throw HOST_POISONED
+  } finally { console.error = orig; }
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(alive(epid), false, "owned emulator cleaned up despite the poison");
 });

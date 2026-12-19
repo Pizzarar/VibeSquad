@@ -313,3 +313,40 @@ test("L1: scrcpy version output with a nonzero exit is not 'already installed' a
   await assert.rejects(installScrcpy(sshCtx({ scrcpyExit: 1, calls })), (e) => e.code === "SCRCPY_VERIFY_FAILED"); // installed, but the check exits 1
   assert.ok(calls.some((c) => c.includes("Invoke-WebRequest")), "pinned text with exit 1 did not count as already installed");
 });
+
+test("R2-M4: a symlinked ~/.vibesquad that resolves outside the profile is not a trusted root", async () => {
+  const home = join(tmp, "r2home"); const outside = join(tmp, "r2-outside-root");
+  mkdirSync(home, { recursive: true }); mkdirSync(outside, { recursive: true });
+  symlinkSync(outside, join(home, ".vibesquad"));
+  let downloads = 0;
+  const ctx = createSetupContext({ host: "local", env: {}, home, platform: "linux", arch: "x64", exists: async () => false, runner: async () => ok(), download: async () => { downloads++; } });
+  await assert.rejects(installScrcpy(ctx), (e) => e.code === "PATH_OUTSIDE_VSHOME");
+  assert.equal(downloads, 0);
+  assert.deepEqual(readdirSync(outside), [], "nothing written into the link target");
+});
+
+test("R2-M4: avdmanager/sdkmanager children get AVD and user homes under ~/.vibesquad; inherited ANDROID_* overrides are replaced", async () => {
+  const home = join(tmp, "r2avd");
+  const t = toolPaths(createSetupContext({ host: "local", env: {}, home }));
+  const files = new Set([join(t.jdkHome, "bin", "java"), t.sdkmanager, t.adb, t.emulator, join(t.sdkRoot, "system-images", "android-35", "google_apis", "x86_64", "system.img")]);
+  const envs = [];
+  const evil = { ANDROID_AVD_HOME: "/etc/evil-avd", ANDROID_USER_HOME: "/etc/evil-user", ANDROID_SDK_HOME: "/etc/evil-sdk", ANDROID_EMULATOR_HOME: "/etc/evil-emu", PATH: "/usr/bin" };
+  const ctx = createSetupContext({ host: "local", env: evil, home, platform: "linux", arch: "x64", exists: async (p) => files.has(p),
+    runner: async (file, args, o) => { envs.push({ file, env: o?.env }); return file === t.emulator ? ok("") : ok(); } });
+  const r = await installLocalSdk(ctx);
+  assert.ok(r.done.includes(`avd:${PINS.avdName}`));
+  const avdCall = envs.find((e) => e.file === t.avdmanager);
+  assert.equal(avdCall.env.ANDROID_AVD_HOME, join(home, ".vibesquad", "android-user", "avd"));
+  assert.equal(avdCall.env.ANDROID_USER_HOME, join(home, ".vibesquad", "android-user"));
+  for (const k of ["ANDROID_SDK_HOME", "ANDROID_EMULATOR_HOME"]) assert.equal(avdCall.env[k], undefined, k);
+  for (const e of envs.filter((x) => x.env)) assert.ok(!JSON.stringify(e.env).includes("/etc/evil"), `${e.file} env must not carry the inherited overrides`);
+  assert.ok(existsSync(join(home, ".vibesquad", "android-user", "avd")));
+});
+
+test("R2-L1: matchesPin is false when the pinned-version binary exits nonzero", async () => {
+  const ctx = createSetupContext({ host: "local", env: {}, home: join(tmp, "r2l1"), platform: "linux", arch: "x64", exists: async () => true,
+    runner: async (file) => (/scrcpy/.test(file) ? ok("scrcpy 5.1 x", "", 2) : ok("Android Debug Bridge version 1.0.41\n")) });
+  const r = await probe(ctx);
+  assert.equal(r.scrcpy.version, "5.1");
+  assert.equal(r.scrcpy.matchesPin, false);
+});

@@ -199,7 +199,7 @@ export async function probe(ctx) {
   const res = {
     host: ctx.target, sdkRoot: t.sdkRoot, sdkPresent: adb.found,
     adb, emulator,
-    scrcpy: { ...scrcpy, pinned, matchesPin: scrcpy.version === pinned },
+    scrcpy: { ...scrcpy, pinned, matchesPin: scrcpy.version === pinned && scrcpy.code === 0 },
     avds: [], accel: { checked: false, usable: false, kind: null, code: null, detail: "emulator not installed" },
   };
   if (emulator.found) {
@@ -235,6 +235,9 @@ function realpathThroughMissing(p) {
 export function assertWithinVsHome(ctx, dest, what = "destination") {
   mkdirSync(ctx.vsHome, { recursive: true });
   const root = realpathSync(ctx.vsHome);
+  // A symlinked ~/.vibesquad must not become the trusted root: it has to resolve inside the (real) profile directory.
+  const profile = realpathSync(ctx.home);
+  if (root !== profile && !root.startsWith(profile + PSEP)) throw new SetupError("PATH_OUTSIDE_VSHOME", `${ctx.vsHome} resolves to ${root}, outside the profile ${profile}; refusing to treat it as the install root`);
   const real = realpathThroughMissing(dest);
   if (real !== root && !real.startsWith(root + PSEP)) throw new SetupError("PATH_OUTSIDE_VSHOME", `${what} ${dest} resolves to ${real}, outside ${root}; refusing to write there`);
 }
@@ -320,7 +323,14 @@ export async function installLocalSdk(ctx) {
   assertWithinVsHome(ctx, t.sdkRoot, "SDK root (VS_DEVICE_SDK_ROOT / ANDROID_SDK_ROOT / ANDROID_HOME)");
   const toolsRoot = join(ctx.vsHome, "tools");
   if (!(await ctx.exists(join(t.jdkHome, "bin", "java")))) { await _fetchPinnedLocal(ctx, PINS.jdk17, toolsRoot, "tgz"); done.push("jdk17"); }
-  const env = { ...ctx.env, JAVA_HOME: t.jdkHome, ANDROID_SDK_ROOT: t.sdkRoot, PATH: `${join(t.jdkHome, "bin")}:${ctx.env.PATH ?? ""}` };
+  // AVDs and the emulator/adb user state are created under ~/.vibesquad only: inherited ANDROID_AVD_HOME / ANDROID_USER_HOME /
+  // ANDROID_SDK_HOME / ANDROID_EMULATOR_HOME could point avdmanager anywhere, so the child gets our own (and the others are dropped).
+  const userHome = join(ctx.vsHome, "android-user"), avdHome = join(userHome, "avd");
+  assertWithinVsHome(ctx, avdHome, "AVD home");
+  mkdirSync(avdHome, { recursive: true });
+  assertWithinVsHome(ctx, avdHome, "AVD home");
+  const env = { ...ctx.env, JAVA_HOME: t.jdkHome, ANDROID_SDK_ROOT: t.sdkRoot, ANDROID_USER_HOME: userHome, ANDROID_AVD_HOME: avdHome, PATH: `${join(t.jdkHome, "bin")}:${ctx.env.PATH ?? ""}` };
+  delete env.ANDROID_SDK_HOME; delete env.ANDROID_EMULATOR_HOME; delete env.ANDROID_HOME;
   if (!(await ctx.exists(t.sdkmanager))) {
     const parent = join(t.sdkRoot, "cmdline-tools");
     assertWithinVsHome(ctx, parent, "cmdline-tools dir");

@@ -101,7 +101,7 @@ if (emu) {
     const afterFwd = await listeners(port);
     log(`listener on :${port} 4s after killing the ssh client mid-forward:`, JSON.stringify(afterFwd));
     log("(a forward the adb SERVER holds is expected to survive a killed client if it completed; it must be loopback-only and removable)");
-    check("mid-forward ssh kill leaves no non-loopback listener", afterFwd.addrs.every((a) => /^127\./.test(a) || a === "::1"), afterFwd.addrs.join(",") || "no listener");
+    check("mid-forward ssh kill leaves no non-loopback listener (query succeeded)", afterFwd.code === 0 && afterFwd.addrs.every((a) => /^127\./.test(a) || a === "::1"), afterFwd.addrs.join(",") || "no listener");
     if (afterFwd.addrs.length) { const rm = await adbRaw(adb, ["-s", serial, "forward", "--remove", `tcp:${port}`]).done; log("cleanup forward --remove:", rm.code); { const lp = await listeners(port); check("leftover forward removed by cleanup (query succeeded)", lp.code === 0 && lp.addrs.length === 0); } }
   }
 }
