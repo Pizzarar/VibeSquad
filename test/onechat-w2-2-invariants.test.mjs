@@ -7,11 +7,12 @@
 // revert-all), asserted ONLY through the public surfaces of studio-scheduler, studio-allocator and teams-file.
 //
 // Knobs (all optional):
-//   VS_INV_SEED=<n>        base seed (default below; printed with every failure)
-//   VS_INV_CASES=<n>       cases per property invariant (default 500; lower only for local iteration)
-//   VS_INV_CASE=<i>        run one case only (repro)
-//   VS_INV_ONLY=I1,I3      run only these invariants;  VS_INV_SKIP=I5  skip these
-//   VS_INV_FORCE=1         run the block-gated invariants against code that lacks the block (diagnostics; they will fail)
+//   VS_TEST_INV_SEED=<n>        base seed (default below; printed with every failure)
+//   VS_TEST_INV_CASES=<n>       cases per property invariant (default 500; lower only for local iteration)
+//   VS_TEST_INV_CASE=<i>        run one case only (repro)
+//   VS_TEST_INV_ONLY=I1,I3      run only these invariants;  VS_TEST_INV_SKIP=I5  skip these
+//   VS_TEST_INV_ALL=1           print the first line of every violation (triage)
+//   VS_TEST_INV_FORCE=1         run the block-gated invariants against code that lacks the block (diagnostics; they will fail)
 // Gated invariants (I4, I6, I9a) auto-enable when server/registry-resolve.mjs / projectPause exist. Until then they are
 // reported as `SKIPPED-UNTIL-BLOCK <block>` (a visible TAP skip with the reason), never a silent pass.
 import "./setup/hermetic.mjs";
@@ -27,13 +28,14 @@ import * as allocator from "../server/studio-allocator.mjs";
 import * as teamsFile from "../server/teams-file.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
-const SEED = Number(process.env.VS_INV_SEED ?? 0x5eed1218) >>> 0;
-const ONE = process.env.VS_INV_CASE != null ? Number(process.env.VS_INV_CASE) : null;
-const CASES = Number(process.env.VS_INV_CASES ?? 500); // default 500 per property invariant (spec: >= 500)
-const FORCE = process.env.VS_INV_FORCE === "1";
+const SEED = Number(process.env.VS_TEST_INV_SEED ?? 0x5eed1218) >>> 0;
+const ONE = process.env.VS_TEST_INV_CASE != null ? Number(process.env.VS_TEST_INV_CASE) : null;
+const CASES = Number(process.env.VS_TEST_INV_CASES ?? 500); // default 500 per property invariant (spec: >= 500)
+const FORCE = process.env.VS_TEST_INV_FORCE === "1";
+const ALL = process.env.VS_TEST_INV_ALL === "1"; // print the first line of every violation (triage)
 const ids = v => new Set(String(v ?? "").split(",").map(s => s.trim().toUpperCase()).filter(Boolean));
-const ONLY = ids(process.env.VS_INV_ONLY);
-const SKIP = ids(process.env.VS_INV_SKIP);
+const ONLY = ids(process.env.VS_TEST_INV_ONLY);
+const SKIP = ids(process.env.VS_TEST_INV_SKIP);
 const FILE = "test/onechat-w2-2-invariants.test.mjs";
 
 // ---- block detection (never guesses: a missing block is a visible skip) ----
@@ -51,9 +53,9 @@ function selected(id) {
   if (ONLY.size && !ONLY.has(key) && !ONLY.has(base)) return false;
   return !SKIP.has(key) && !SKIP.has(base);
 }
-const opt = id => selected(id) ? {} : { skip: `${id} deselected by VS_INV_ONLY/VS_INV_SKIP` };
+const opt = id => selected(id) ? {} : { skip: `${id} deselected by VS_TEST_INV_ONLY/VS_TEST_INV_SKIP` };
 
-/** Gate: returns true (and records a visible skip) when `ready` is false and VS_INV_FORCE is off. */
+/** Gate: returns true (and records a visible skip) when `ready` is false and VS_TEST_INV_FORCE is off. */
 function gated(t, id, ready, block, diag = "") {
   if (ready || FORCE) return false;
   const msg = `SKIPPED-UNTIL-BLOCK ${block}${diag ? ` (${diag})` : ""}`;
@@ -114,9 +116,10 @@ async function property(id, salt, body, cases = CASES) {
     }
   }
   console.log(`# ${id}: seed=${SEED} cases=${range.length} checked=${ran} violations=${violations.length}`);
+  if (ALL) for (const v of violations) console.log(`# ${id} case ${v.i}: ${v.message.split("\n")[0].slice(0, 400)}`);
   if (violations.length) {
     const first = violations.slice(0, 3).map(v =>
-      `  case ${v.i}: VS_INV_SEED=${SEED} VS_INV_CASE=${v.i} node --test --test-name-pattern="^${id} " ${FILE}\n    ${v.message.replace(/\n/g, "\n    ")}`);
+      `  case ${v.i}: VS_TEST_INV_SEED=${SEED} VS_TEST_INV_CASE=${v.i} node --test --test-name-pattern="^${id} " ${FILE}\n    ${v.message.replace(/\n/g, "\n    ")}`);
     assert.fail(`${id} violated in ${violations.length}/${range.length} cases (seed=${SEED})\n${first.join("\n")}`);
   }
 }
@@ -476,7 +479,8 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
         if (k === "posture") assert.equal(p?.posture, t.op.posture, `${where(t)}: ok posture not on disk`);
         if (k === "resume") assert.ok(p && p.posture !== "park" && !p.held, `${where(t)}: ok resume not on disk`);
         if (k === "work-hold") assert.equal(w?.state, "held", `${where(t)}: ok work hold not on disk`);
-        if (k === "work-unhold") assert.ok(["queued", "blocked"].includes(w?.state), `${where(t)}: ok work unhold not on disk`);
+        // R7 triage: the unheld item may be granted a free slot in the same commit (queued -> active).
+        if (k === "work-unhold") assert.ok(["queued", "blocked", "active"].includes(w?.state), `${where(t)}: ok work unhold not on disk (${w?.state})`);
         if (k === "release") assert.equal(w?.state, "blocked", `${where(t)}: ok release not on disk`);
       }
       assert.deepEqual(world.log.violations, [], "release cancelled a worker twice or after it stopped");
@@ -518,6 +522,8 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
           assert.ok(same(a.labels.lane, w.lane), `${where(t)}: cancelled ${c.id} in lane ${a.labels.lane}, work ${w.workId} is in ${w.lane}`);
         }
       }
+      // checked = cases where some worker was actually cancelled (a case with no cancel proves nothing here).
+      return trace.some(t => t.cancels.length) ? undefined : "vacuous";
     });
   });
 
@@ -573,7 +579,7 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
       const home = fs.mkdtempSync(path.join(tmpdir(), "w2inv5-"));
       const file = path.join(home, "teams.json");
       const reg = genRegistry(g, { fault: g.chance(0.1) });
-      const { text } = formatRegistry(g, reg, { allowDupKey: true });
+      const { text, style } = formatRegistry(g, reg, { allowDupKey: true });
       realWrite(file, text);
       const team = g.pick(reg.teams);
       const op = g.pick([
@@ -586,6 +592,7 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
       ]);
       const r = await teamsFile.patchTeamsRegistryAsync(op, home, file);
       const out = readText(file);
+      if (process.env.VS_TEST_INV_DEBUG === "1") console.log(`# I5 debug ${JSON.stringify({ op, status: r.status, text, out })}`);
       if (r.status !== 200 || out === text) {
         assert.equal(out, text, `${op.op} -> ${r.status}: refused or no-op PATCH changed bytes`);
         return r.status === 400 && /unknown op/.test(r.body?.error ?? "") ? "vacuous" : undefined;
@@ -599,8 +606,11 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
       const a = rowSpans(text), b = rowSpans(out);
       if (a && b && a.length === b.length && a.length === planned.teams.length) {
         a.forEach((span, k) => {
-          const untouched = JSON.stringify(cur.teams[k]) === JSON.stringify(planned.teams[k]);
-          if (untouched) assert.equal(out.slice(...b[k]), text.slice(...span), `${op.op}: untouched row ${k} (${cur.teams[k].id}) changed bytes`);
+          // R7 triage: the row the op addresses is "touched" even when its value comes out equal (a setLaneController to
+          // the value it already has, setTeamFolder null on a folderless row): the splicer may re-serialize it.
+          const addressed = typeof op.teamId === "string" && same(cur.teams[k]?.id, op.teamId);
+          const untouched = !addressed && JSON.stringify(cur.teams[k]) === JSON.stringify(planned.teams[k]);
+          if (untouched) assert.equal(out.slice(...b[k]), text.slice(...span), `${JSON.stringify(op)}: untouched row ${k} (${cur.teams[k].id}) changed bytes [${style}] ${JSON.stringify(text.slice(...span)).slice(0, 160)} -> ${JSON.stringify(out.slice(...b[k])).slice(0, 160)}`);
         });
       } else {
         assert.equal(out, JSON.stringify(next, null, 2) + "\n", `${op.op}: non-splice output is not canonical`);
@@ -608,52 +618,68 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
     });
   });
 
-  it("I6 one pause rule: eligible, spawn gate, isWorkWakeBlocked, restart-request and return-digest agree with projectPause", opt("I6"), async t => {
-    if (gated(t, "I6", !!projectPause, "R5 projectPause()")) return;
-    // Static half: the rule is not re-written in the restart loop or the digest.
-    for (const f of ["restart-request.mjs", "return-digest.mjs"]) {
-      const src = realRead(path.join(ROOT, "server", f), "utf8").split("\n").filter(l => !/^\s*(\/\/|\*)/.test(l)).join("\n");
-      assert.doesNotMatch(src, /posture\s*===\s*["']park["']/, `server/${f} re-derives the pause rule`);
-    }
-    await property("I6", "I6", async (g, i) => {
-      const world = makeWorld(g);
-      const state = JSON.parse(readText(world.statePath));
-      state.pending = {}; // a pending job hides a project from allocation; pause agreement is judged without one
-      realWrite(world.statePath, JSON.stringify(state) + "\n");
-      const cfg = { teams: world.reg.teams, folders: world.reg.folders ?? teamsFile.foldersOf({}) };
-      const reg = resolver?.loadRegistry ? resolver.loadRegistry(cfg) : cfg;
-      const projects = [...new Set([...world.reg.teams.map(x => g.variant(x.id)), ...Object.keys(state.projects)])];
-      for (const project of projects) {
-        const want = projectPause(state, reg, project).paused;
-        const opts = { ...world.opts, teamsConfig: cfg };
-        // eligible: a queued item of the project, unscoped allocation on a clone
-        const clone = structuredClone(state);
-        const probe = `wrk_probe_${project}`;
-        clone.work[probe] = { ...Object.values(state.work)[0], workId: probe, project, lane: "art", kind: "explore", state: "queued", dependencies: [], checkpoints: [], writerProvenance: [], createdAt: ISO(T0) };
-        clone.projects[project.toLowerCase()] ??= { project, held: false };
-        try { allocator.reconcileSlots(clone, cfg, ISO(T0), opts); } catch {}
-        const denied = (clone.denied ?? []).find(d => d.workId === probe)?.code === "PROJECT_PAUSED";
-        assert.equal(denied, want, `eligible disagrees for ${project}`);
-        const gate = allocator.checkStudioSpawnGate({ ...world.opts, team: project, lane: "art", role: "worker", profile: "Implement" });
-        assert.equal(gate.code === "PROJECT_PAUSED", want, `spawn gate disagrees for ${project}: ${gate.code}`);
-        const items = Object.values(state.work).filter(w => same(w.project, project));
-        if (!items.some(w => w.state === "held")) {
-          assert.equal(scheduler.isWorkWakeBlocked({ project }, { ...world.opts, state }), want, `isWorkWakeBlocked disagrees for ${project}`);
-        }
-        if (i % 25 === 0 && world.reg.teams.some(x => same(x.id, project))) {
-          const { buildReturnDigest } = await import("../server/return-digest.mjs");
-          const prev = process.env.VIBESQUAD_TEAMS_FILE;
-          process.env.VIBESQUAD_TEAMS_FILE = world.teamsPath;
-          try {
-            const digest = await buildReturnDigest({ project, rootDir: world.home, homeDir: world.home, backend: { listAgents: async () => [] }, now: T0 });
-            const s = digest.projects[0].status;
-            const shown = s.paused ?? (s.posture === "park" || s.held || s.asleep);
-            if (s.paused !== undefined || !items.some(w => w.state === "held")) assert.equal(Boolean(shown), want, `return-digest disagrees for ${project}`);
-          } finally {
-            if (prev === undefined) delete process.env.VIBESQUAD_TEAMS_FILE; else process.env.VIBESQUAD_TEAMS_FILE = prev;
+  describe("I6 one pause rule", () => {
+    it("I6 static: restart-request and return-digest do not re-derive the pause rule", opt("I6"), t => {
+      const hits = [];
+      for (const f of ["restart-request.mjs", "return-digest.mjs"]) {
+        realRead(path.join(ROOT, "server", f), "utf8").split("\n").forEach((line, n) => {
+          if (!/^\s*(\/\/|\*)/.test(line) && /posture\s*===\s*["']park["']/.test(line)) hits.push(`server/${f}:${n + 1}: ${line.trim().slice(0, 100)}`);
+        });
+      }
+      if (gated(t, "I6 static", !!projectPause, "R5 projectPause()", `${hits.length} re-derivations today`)) return;
+      assert.deepEqual(hits, [], "the pause rule is re-derived outside projectPause");
+    });
+
+    it("I6 agree: eligible, spawn gate, isWorkWakeBlocked and return-digest agree with projectPause", opt("I6"), async t => {
+      if (gated(t, "I6 agree", !!projectPause, "R5 projectPause()")) return;
+      // VS_TEST_INV_FORCE on code without projectPause judges the readers against the §2 model (diagnostics).
+      const pause = projectPause ?? modelProjectPause;
+      await property("I6", "I6", async (g, i) => {
+        const world = makeWorld(g);
+        const state = JSON.parse(readText(world.statePath));
+        state.pending = {}; // a pending job hides a project from allocation; pause agreement is judged without one
+        realWrite(world.statePath, JSON.stringify(state) + "\n");
+        const cfg = { teams: world.reg.teams, folders: world.reg.folders ?? teamsFile.foldersOf({}) };
+        const reg = resolver?.loadRegistry ? resolver.loadRegistry(cfg) : cfg;
+        const projects = [...new Set([...world.reg.teams.map(x => g.variant(x.id)), ...Object.keys(state.projects)])];
+        for (const project of projects) {
+          const { paused: want, reasons } = pause(state, reg, project);
+          const row = world.reg.teams.find(x => same(x.id, project));
+          const facts = JSON.stringify({ direction: row?.direction, teamPosture: row?.posture, folder: row?.folder,
+            saved: state.projects[project.toLowerCase()] && (({ posture, held }) => ({ posture, held }))(state.projects[project.toLowerCase()]) });
+          const why = `${project} (projectPause ${want}${reasons?.length ? ` ${reasons.join("+")}` : ""}) ${facts}`;
+          // R7 triage: every reader gets the generated registry (teamsConfig); world.opts alone reads no teams file.
+          const opts = { ...world.opts, teamsConfig: cfg };
+          // eligible: a queued item of the project, unscoped allocation on a clone
+          const clone = structuredClone(state);
+          const probe = `wrk_probe_${project}`;
+          clone.work[probe] = { ...Object.values(state.work)[0], workId: probe, project, lane: "art", kind: "explore", state: "queued", dependencies: [], checkpoints: [], writerProvenance: [], createdAt: ISO(T0) };
+          clone.projects[project.toLowerCase()] ??= { project, held: false };
+          let error = null;
+          try { allocator.reconcileSlots(clone, cfg, ISO(T0), opts); } catch (e) { error = e; }
+          const code = (clone.denied ?? []).find(d => d.workId === probe)?.code;
+          assert.equal(code === "PROJECT_PAUSED", want, `eligible disagrees for ${why}: ${code ?? (error ? `threw ${error.message}` : "granted")}`);
+          const gate = allocator.checkStudioSpawnGate({ ...opts, team: project, lane: "art", role: "worker", profile: "Implement" });
+          assert.equal(gate.code === "PROJECT_PAUSED", want, `spawn gate disagrees for ${why}: ${gate.code ?? "allowed"}`);
+          const items = Object.values(state.work).filter(w => same(w.project, project));
+          if (!items.some(w => w.state === "held")) {
+            assert.equal(scheduler.isWorkWakeBlocked({ project }, { ...opts, state }), want, `isWorkWakeBlocked disagrees for ${why}`);
+          }
+          if (i % 25 === 0 && world.reg.teams.some(x => same(x.id, project))) {
+            const { buildReturnDigest } = await import("../server/return-digest.mjs");
+            const prev = process.env.VIBESQUAD_TEAMS_FILE;
+            process.env.VIBESQUAD_TEAMS_FILE = world.teamsPath;
+            try {
+              const digest = await buildReturnDigest({ project, rootDir: world.home, homeDir: world.home, backend: { listAgents: async () => [] }, now: T0 });
+              const s = digest.projects[0].status;
+              const shown = s.paused ?? (s.posture === "park" || s.held || s.asleep);
+              if (s.paused !== undefined || !items.some(w => w.state === "held")) assert.equal(Boolean(shown), want, `return-digest disagrees for ${why}: ${JSON.stringify(s)}`);
+            } finally {
+              if (prev === undefined) delete process.env.VIBESQUAD_TEAMS_FILE; else process.env.VIBESQUAD_TEAMS_FILE = prev;
+            }
           }
         }
-      }
+      });
     });
   });
 
@@ -684,7 +710,9 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
   it("I8 scoped ops stay in scope: other Squads' work byte-identical except grants within A's net vacated slots", opt("I8"), async () => {
     await property("I8", "I8", async (_g, i) => {
       const { trace } = await sim(i);
-      for (const t of trace.filter(isLifecycle)) {
+      // R7 triage: `release` (allocator markWorkBlocked) is a work op with an UNSCOPED reconcile by design (like
+      // allocateSlots: it re-judges every Squad), not one of the scoped lifecycle ops (§2: hold/unhold/park/posture/resume).
+      for (const t of trace.filter(t => isLifecycle(t) && t.op.kind !== "release")) {
         if (!t.before.state || !t.after.state) continue;
         const A = opProject(t, t.before.state);
         if (!A) continue;
@@ -717,17 +745,18 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
   describe("I9 controller derived", () => {
     it("I9a laneControllerOf === effectiveLaneController(resolveLane(...)), case variants and faulted registries", opt("I9"), async t => {
       if (gated(t, "I9a", resolverReady && HAS_PROJECT_CONTROLLER, "R1 server/registry-resolve.mjs loadRegistry/resolveTeam/resolveLane")) return;
+      const res = resolverReady ? resolver : modelResolver; // model = VS_TEST_INV_FORCE diagnostics on code without R1
       await property("I9", "I9a", async g => {
         const cfg = genRegistry(g, { fault: g.chance(0.25) });
-        const reg = resolver.loadRegistry(cfg);
+        const reg = res.loadRegistry(cfg);
         if (faulted(cfg)) assert.ok(reg.faults?.length > 0, "a case-colliding registry loaded without faults");
         for (let k = 0; k < 6; k++) {
           const team = g.pick(cfg.teams);
           const teamId = g.chance(0.9) ? g.variant(team.id) : "nosuch";
           const laneId = team.lanes?.length && g.chance(0.85) ? g.variant(g.pick(team.lanes).id) : "nolane";
-          const r = resolver.resolveLane(reg, teamId, laneId);
+          const r = res.resolveLane(reg, teamId, laneId);
           const want = faulted(cfg) || r.kind !== "found" ? "classic" : teamsFile.effectiveLaneController(r.team, r.lane);
-          assert.equal(teamsFile.laneControllerOf(teamId, laneId, cfg), want, `laneControllerOf(${teamId}, ${laneId}) ${JSON.stringify(r.kind)}`);
+          assert.equal(teamsFile.laneControllerOf(teamId, laneId, cfg), want, `laneControllerOf(${teamId}, ${laneId}) ${JSON.stringify(r.kind)} registryFaulted=${faulted(cfg)}`);
         }
       });
     });
@@ -761,6 +790,35 @@ describe("One Chat W2-2 invariants (seeded property harness)", () => {
 });
 
 // ---- helpers used above ----
+/** §2 pause predicate, written from the note (used only under VS_TEST_INV_FORCE when the code has no projectPause). */
+function modelProjectPause(state, cfg, project) {
+  const rows = (cfg.teams ?? []).filter(t => same(t?.id, project));
+  const team = rows.length === 1 ? rows[0] : null;
+  const key = project.toLowerCase();
+  const saved = Object.hasOwn(state.projects ?? {}, key) ? state.projects[key] : {};
+  const dir = teamsFile.directionOf(team);
+  const reasons = [];
+  if (dir.hold != null) reasons.push("direction-hold");
+  if (dir.priority === "park") reasons.push("direction-park");
+  if (saved.held) reasons.push("held");
+  if ((saved.posture ?? team?.posture) === "park") reasons.push("posture-park"); // legacy team.posture = read-only seed
+  if (team && teamsFile.isTeamAsleep(team, cfg)) reasons.push("asleep");
+  return { paused: reasons.length > 0, reasons };
+}
+
+/** §2 resolver, written from the note (used only under VS_TEST_INV_FORCE when server/registry-resolve.mjs is absent). */
+const modelResolver = {
+  loadRegistry: cfg => ({ ...cfg, faults: faulted(cfg) ? [{ scope: "model" }] : [] }),
+  resolveLane(reg, teamId, laneId) {
+    const one = (rows, id) => { const m = (rows ?? []).filter(r => same(r?.id, id)); return m.length > 1 ? "ambiguous" : m[0] ?? null; };
+    const team = one(reg.teams, teamId);
+    if (team === "ambiguous") return { kind: "ambiguous" };
+    const lane = team && one(team.lanes, laneId);
+    if (lane === "ambiguous") return { kind: "ambiguous" };
+    return lane ? { kind: "found", team, lane } : { kind: "missing" };
+  },
+};
+
 async function invokePatch(world, op) {
   const r = await teamsFile.patchTeamsRegistryAsync(op, world.home, world.teamsPath);
   if (r.status !== 200) throw Object.assign(new Error(r.body?.error ?? "refused"), { status: r.status, body: r.body, code: r.body?.code });
