@@ -1,5 +1,5 @@
 // Server-side context watcher for runner agents (PLAN_PLUGIN_DUTIES_PORT T1). The same duty the Paseo plugin ran in
-// server/hooks/agent-duties.ts (lead 100k nudge / 300k successor, Buddy warn / hard-limit retire), now driven by the runner's
+// server/hooks/agent-duties.ts (lead compact-first at the flag, then the wrap-up nudge and 250k/300k successor, Buddy warn / hard-limit retire), now driven by the runner's
 // usage-bearing "agent" upserts. Idempotent through labels, so a server restart or an event replay never repeats a send.
 import { isWorkWakeBlocked } from "./studio-scheduler.mjs";
 import { effectiveAgentRole } from "./identity.mjs";
@@ -70,7 +70,7 @@ export function startTokenWatcher({
   const busy = new Set();
   const warned = new Set();
   const restarted = new Set();
-  // idea-353: the 100k wrap-up needs no decision. A running lead takes it as a steer (no new turn); an idle lead with an armed watch is
+  // idea-353: the flag wrap-up nudge (sent only when compact-first did not run or did not help, idea-2880) needs no decision. A running lead takes it as a steer (no new turn); an idle lead with an armed watch is
   // woken by that watch anyway, so the notice is held and re-tried (it steers into that turn); an idle lead with nothing armed is woken once.
   const heldNotices = new Map(); // lead id -> notice text
   const noticeTimers = new Map();
@@ -82,7 +82,7 @@ export function startTokenWatcher({
     }
   };
   // Idle + nothing armed: wait one re-check for a wake we cannot see (a queued log wake starts a turn we can steer into); only if the lead
-  // is STILL idle with nothing armed is it woken, once (otherwise it would never see the 100k notice).
+  // is STILL idle with nothing armed is it woken, once (otherwise it would never see the flag notice).
   const idleUnarmedSeen = new Set();
   async function sendLeadNotice(id, text) {
     heldNotices.delete(id);

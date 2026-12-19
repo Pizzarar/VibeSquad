@@ -1,5 +1,6 @@
 import fs from "node:fs";
 import path from "node:path";
+import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } from "./lead-thresholds.mjs";
 import { freezeLaneCodes, isHubLane, seedStandingLane } from "./lane-pure.mjs";
 import { resolveTeamsFilePath, teamsRevision, vibesquadHome, writeTeamsRegistryAsync } from "./teams-file.mjs";
 import { readJsonFileWithBom } from "./user-settings.mjs";
@@ -12,9 +13,9 @@ export const TEMPLATE_DEFAULTS = {
   color: "#00f0ff",
   brainstormWarnTokens: 80_000,
   brainstormRestartTokens: 150_000,
-  leadFlagTokens: 100_000,
-  leadAutoHandoffTokens: 250_000,
-  leadHardCapTokens: 300_000,
+  leadFlagTokens: LEAD_FLAG_DEFAULT,
+  leadAutoHandoffTokens: LEAD_AUTO_HANDOFF_DEFAULT,
+  leadHardCapTokens: LEAD_HARD_CAP_DEFAULT,
 };
 
 export { seedStandingLane };

@@ -116,9 +116,9 @@ export function isTeamAsleep(
 export const BRAINSTORM_WARN_DEFAULT = 80_000;
 export const BRAINSTORM_RESTART_DEFAULT = 150_000;
 
-export const LEAD_FLAG_DEFAULT = 100_000;
-export const LEAD_AUTO_HANDOFF_DEFAULT = 250_000;
-export const LEAD_HARD_CAP_DEFAULT = 300_000;
+// idea-2880: one source for the lead thresholds (server/lead-thresholds.mjs, shared with the server and the lead notes).
+import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } from "../server/lead-thresholds.mjs";
+export { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT };
 
 export function getBrainstormThresholds(
   team?: { brainstormWarnTokens?: number; brainstormRestartTokens?: number } | null,
@@ -1347,7 +1347,7 @@ export function ordOf(a: PaseoAgent): number {
   return identityOrdOf({ labels: labelsOf(a) });
 }
 
-/** Lead is due a successor: >=flagTokens (100k) context or flagged handoff-flagged / handoff-ready. */
+/** Lead is due a successor: >=flagTokens (the lead flag, leadFlagTokens) context or flagged handoff-flagged / handoff-ready. */
 export const successorDue = (m: Member): boolean =>
   m.kind === "lead" &&
   !m.agent.archivedAt &&
