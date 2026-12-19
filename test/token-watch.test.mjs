@@ -688,3 +688,120 @@ for (const [what, droppedText, renudged] of [["the flag nudge", SOFT_FLAG_NUDGE,
     assert.equal(r.sent.length, renudged ? 2 : 1);
   });
 }
+
+// idea-2911 r2 (M2 / L2): every drop since the nudge counts, not only the latest one.
+test("idea-2911 r2: a dropped nudge followed by an unrelated drop still clears handoff-nudged and re-nudges", async (t) => {
+  const rootDir = makeRoot();
+  const r = makeRunner();
+  r.agents.set("rn-lead", lead("rn-lead"));
+  const log = [];
+  const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => log });
+  t.after(() => w.stop());
+  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
+  await tick();
+  assert.equal(r.sent.length, 1);
+  const other = "Report to ★ L2 (rn-x).";
+  log.push(
+    { seq: 5, type: "input", text: SOFT_FLAG_NUDGE, steerOnly: true },
+    { seq: 6, type: "steer_dropped", reason: "turn-ended", chars: SOFT_FLAG_NUDGE.length, input: 5 },
+    { seq: 7, type: "input", text: other, steerOnly: true },
+    { seq: 8, type: "steer_dropped", reason: "turn-ended", chars: other.length, input: 7 },
+  );
+  r.emit({ kind: "timeline", agentId: "rn-lead", seq: 8, type: "steer_dropped" });
+  await tick();
+  await tick();
+  assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE, SOFT_FLAG_NUDGE], "the earlier dropped nudge is not hidden by the later drop");
+  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
+});
+
+test("idea-2911 r2: a drop of an older nudge before the latest (delivered) nudge leaves the stamp", async (t) => {
+  const rootDir = makeRoot();
+  const r = makeRunner();
+  r.agents.set("rn-lead", lead("rn-lead"));
+  const log = [];
+  const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => log });
+  t.after(() => w.stop());
+  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
+  await tick();
+  log.push(
+    { seq: 2, type: "input", text: SOFT_FLAG_NUDGE, steerOnly: true },
+    { seq: 3, type: "steer_dropped", reason: "turn-ended", input: 2 },
+    { seq: 5, type: "input", text: SOFT_FLAG_NUDGE, steerOnly: true },
+    { seq: 7, type: "input", text: "other", steerOnly: true },
+    { seq: 8, type: "steer_dropped", reason: "turn-ended", input: 7 },
+  );
+  r.emit({ kind: "timeline", agentId: "rn-lead", seq: 8, type: "steer_dropped" });
+  await tick();
+  await tick();
+  assert.equal(r.sent.length, 1, "the stamp's nudge (seq 5) was not dropped");
+  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
+});
+
+test("idea-2911 r2: a nudge dropped while a /compact evaluation is in flight re-nudges once that evaluation ends", async (t) => {
+  const rootDir = makeRoot();
+  const r = makeRunner();
+  r.agents.set("rn-lead", { ...lead("rn-lead"), provider: "claude", labels: { ...lead("rn-lead").labels, "handoff-flagged": "1", "handoff-nudged": "1" } });
+  let release;
+  const gate = new Promise((res) => { release = res; });
+  const compactor = {
+    run: async (agent, opts) => {
+      await r.updateAgent(agent.id, { labels: { ...opts.labels, "vs.compacted-at": new Date().toISOString() } });
+      await gate;
+      return { outcome: "failed", reason: "no-boundary" };
+    },
+  };
+  const log = [];
+  const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), compactor, readEvents: () => log });
+  t.after(() => w.stop());
+  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
+  await tick();
+  log.push({ seq: 5, type: "input", text: SOFT_FLAG_NUDGE, steerOnly: true }, { seq: 6, type: "steer_dropped", reason: "turn-ended", input: 5 });
+  r.emit({ kind: "timeline", agentId: "rn-lead", seq: 6, type: "steer_dropped" });
+  await tick();
+  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "", "the dropped nudge's stamp is cleared");
+  assert.equal(r.sent.length, 0, "nothing on top of the /compact in flight");
+  release();
+  await tick();
+  await tick();
+  assert.deepEqual(r.sent.map((s) => s.text), [SOFT_FLAG_NUDGE], "re-nudged exactly once after the failed compaction");
+  assert.equal(r.agents.get("rn-lead").labels["handoff-nudged"], "1");
+});
+
+test("idea-2911 r2: a nudge dropped during a capped handoff (live successor) sends no nudge and no second successor", async (t) => {
+  const rootDir = makeRoot();
+  const r = makeRunner();
+  r.agents.set("rn-lead", { ...lead("rn-lead"), labels: { ...lead("rn-lead").labels, "handoff-flagged": "1", "handoff-nudged": "1", "handoff-capped": "1" } });
+  r.agents.set("rn-succ", { id: "rn-succ", title: "★ L2", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "2", "vs.handoff-from": "rn-lead" } });
+  const log = [];
+  const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => log });
+  t.after(() => w.stop());
+  r.emit({ kind: "roster", agents: [{ ...r.agents.get("rn-lead") }, { ...r.agents.get("rn-succ") }] });
+  await tick();
+  log.push({ seq: 5, type: "input", text: SOFT_FLAG_NUDGE, steerOnly: true }, { seq: 6, type: "steer_dropped", reason: "turn-ended", input: 5 });
+  r.emit({ kind: "timeline", agentId: "rn-lead", seq: 6, type: "steer_dropped" });
+  r.usage("rn-lead", LEAD_FLAG_DEFAULT + 10);
+  await tick();
+  await tick();
+  assert.deepEqual(r.sent, [], "a lead handed to a live capped successor gets no wrap-up nudge");
+  assert.equal(r.created.length, 0);
+  assert.equal(r.agents.get("rn-lead").labels["handoff-capped"], "1");
+});
+
+// idea-2910 r2 (H1): a capped lead sends no upserts of its own; losing its successor re-evaluates it (orphaned stamp cleared).
+test("idea-2910 r2: removing a capped lead's successor re-evaluates the lead and clears the orphaned stamp", async (t) => {
+  const rootDir = makeRoot();
+  const r = makeRunner();
+  r.agents.set("rn-lead", { ...lead("rn-lead"), lastUsage: { contextWindowUsedTokens: LEAD_FLAG_DEFAULT + 10, inputTokens: LEAD_FLAG_DEFAULT + 10 },
+    labels: { ...lead("rn-lead").labels, "handoff-flagged": "1", "handoff-nudged": "1", "handoff-capped": "1" } });
+  r.agents.set("rn-succ", { id: "rn-succ", title: "★ L2", status: "idle", cwd: "/x", labels: { role: "lead", team: "t", lane: "l", ord: "2", "vs.handoff-from": "rn-lead" } });
+  const w = startTokenWatcher({ runner: r, rootDir, baseHome: join(rootDir, "home"), readEvents: () => [] });
+  t.after(() => w.stop());
+  r.emit({ kind: "roster", agents: [{ ...r.agents.get("rn-lead") }, { ...r.agents.get("rn-succ") }] });
+  await tick();
+  assert.equal(r.agents.get("rn-lead").labels["handoff-capped"], "1", "live successor: the stamp stands");
+  r.agents.delete("rn-succ");
+  r.emit({ kind: "remove", agentId: "rn-succ" });
+  await tick();
+  await tick();
+  assert.equal(r.agents.get("rn-lead").labels["handoff-capped"], "", "no successor left: the orphaned stamp is cleared on the spot");
+});
