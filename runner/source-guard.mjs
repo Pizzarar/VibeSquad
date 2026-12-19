@@ -5,7 +5,7 @@ import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'n
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { PROVIDERS } from '../server/provider-registry.mjs';
-import { classifyGit, findViolation, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, readOnlyGitRefusalText, readOnlyGitWrite, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
+import { classifyGit, findViolation, GIT_SHIM_DIR, READ_ONLY_SHIM_ROOT, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, readOnlyGitRefusalText, readOnlyGitWrite, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
 export const SOURCE_DIRS = ['src', 'server', 'runner'];
 
@@ -175,6 +175,25 @@ export function workerRecords(env = process.env) {
     path.join(vs, 'review-waivers')].filter(Boolean) };
 }
 
+// True when `dest` is `p` or inside it.
+function under(p, dest) {
+  const rel = path.relative(p, dest);
+  return !rel || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep));
+}
+
+/**
+ * 1219C-G grok r4 H1: what a read-only worker's git runs through, so replacing any of it would turn the helper-off plan
+ * off with PATH unchanged. The code root the runner loaded from (runner/ with git-shim/, the generated .read-only-git/
+ * shims and git-guard-check.mjs, and server/ that the check imports: ~/.vibesquad/runtime live, a checkout in dev), the
+ * node that runs the check, and the `git` file in every PATH dir (the main shim's real-git pick). Literal and real paths.
+ */
+export function readOnlyProtectedPaths(env = process.env, { execPath = process.execPath, shimDir = GIT_SHIM_DIR } = {}) {
+  const codeRoot = path.dirname(path.dirname(shimDir));
+  const pathGits = String(env?.PATH ?? '').split(path.delimiter).filter(d => d && path.isAbsolute(d)).map(d => path.join(d, 'git'));
+  return [codeRoot, READ_ONLY_SHIM_ROOT, execPath, ...pathGits].filter(p => typeof p === 'string' && p && path.isAbsolute(p))
+    .flatMap(p => [path.resolve(p), physical(path.resolve(p))]);
+}
+
 function recordChecker(env) {
   let protectedPaths;
   return (cwd, targets) => {
@@ -187,10 +206,7 @@ function recordChecker(env) {
       const name = msysToWin(target);
       const raw = path.isAbsolute(name) ? name : cwd + path.sep + name;
       for (const dest of [path.resolve(raw), physical(raw)]) {
-        if (protectedPaths.some(p => {
-          const rel = path.relative(p, dest);
-          return !rel || (!path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep));
-        })) return 'vs rule-gate: workers cannot write routing, provenance or credential records.';
+        if (protectedPaths.some(p => under(p, dest))) return 'vs rule-gate: workers cannot write routing, provenance or credential records.';
       }
     }
     return null;
@@ -217,6 +233,13 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
       return check(typeof g.dir === 'string' ? g.dir : cwd, targets);
     }
     case 'cp': case 'install': case 'ln': case 'mv': case 'copy-item': case 'copy': {
+      // 1219C-G grok r4 H1: a hard link shares the inode, so a later write through it edits its source. A policy with
+      // `sources` (reviewToolRefusal) judges every operand of a hard-link `ln` / `cp -l` as a write target too.
+      if (check.sources && ((cmd === 'ln' && !args.some(a => a === '--symbolic' || /^-[a-zA-Z]*s/.test(a)))
+        || (cmd === 'cp' && args.some(a => a === '--link' || /^-[a-zA-Z]*l/.test(a))))) {
+        const why = check.sources(cwd, operands);
+        if (why) return why;
+      }
       let target;
       let directories = false;
       for (const [i, arg] of args.entries()) {
@@ -249,12 +272,16 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
     case 'dd': return check(cwd, args.filter(a => a.startsWith('of=')).map(a => a.slice(3)));
     case 'touch': case 'tee': case 'rm': case 'mkdir': case 'rmdir':
     case 'truncate': case 'unlink': case 'vim': case 'vi': case 'nano':
+    case 'link': case 'chmod': case 'chown': case 'chgrp': case 'shred':
     case 'remove-item': case 'move-item': case 'clear-content': case 'tee-object':
       break;
     default: return null;
   }
   return check(cwd, operands);
 }
+
+/** Stand-in for a shell word computed at run time, for policies that set `check.dynamic` (no NUL: physical() resolves it). */
+export const DYNAMIC_TARGET = '<vs-dynamic-word>';
 
 export function sourceCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, check = checkSource } = {}) {
   if (depth > 8 || typeof command !== 'string') return null;
@@ -279,7 +306,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
         if (why) return why;
       }
       if (redirect) {
-        const why = check(cwd, [token.text]);
+        const why = check(cwd, [check.dynamic && token.dynamic ? DYNAMIC_TARGET : token.text]);
         if (why) return why;
         redirect = false;
       } else words.push(token);
@@ -288,7 +315,10 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
     if (token.op === '(') subshells.push(cwd);
     const { ws, segDir, segEnv } = unwrapCommand(words, cwd, { env, powershell });
     const at = typeof segDir === 'string' ? segDir : cwd;
-    const args = ws.map(w => w.text);
+    // A policy with `dynamic` (reviewToolRefusal) sees a word computed at run time (`"$(command -v git)"`, `"$shim"`) as
+    // DYNAMIC_TARGET, so it can refuse a write it cannot judge. git argv keeps its text (readOnlyGitWrite judges git).
+    const cmd0 = path.basename(ws[0]?.text ?? '').toLowerCase().replace(/\.exe$/, '');
+    const args = ws.map(w => (check.dynamic && w.dynamic && cmd0 !== 'git' ? DYNAMIC_TARGET : w.text));
     words = [];
     redirect = false;
     const cmd = path.basename(args.shift() ?? '').toLowerCase().replace(/\.exe$/, '');
@@ -370,7 +400,8 @@ export const REVIEW_TOOL_KINDS = Object.freeze(['read', 'search', 'execute']);
 // tools, shell writes into any git checkout (redirects, rm, mv, sed -i ...) and any git off the read-only allowlist are
 // denied, on top of the worker record guard. Writes outside a checkout (test temp under ~/.cache, /dev/null) stay allowed.
 // Only what reaches session/request_permission is judged: the read-only git shim (applyReadOnlyGitShim) covers git run without asking.
-export function reviewToolRefusal(tool, cwd = process.cwd(), env = process.env) {
+// `protect` (tests): readOnlyProtectedPaths options ({ execPath, shimDir }); the adapter uses the loaded runner's own.
+export function reviewToolRefusal(tool, cwd = process.cwd(), env = process.env, protect = {}) {
   const kind = tool && typeof tool === 'object' ? (tool.kind ?? tool.tool_name ?? tool.name) : undefined;
   if (!REVIEW_TOOL_KINDS.includes(kind)) {
     return `vs review read-only: refused a \`${typeof kind === 'string' && kind ? kind.slice(0, 40) : 'missing'}\` tool request. Review and Pre-check workers may only read, search and run commands.`;
@@ -392,10 +423,29 @@ export function reviewToolRefusal(tool, cwd = process.cwd(), env = process.env) 
     return 'vs review read-only: Review and Pre-check workers cannot edit files. Put the finding in your report instead.';
   }
   const inRecords = recordChecker(env);
-  const check = (at, targets) => inRecords(at, targets) ?? (targets.some((target) => {
+  // 1219C-G grok r4 H1: the read-only git path (shims, runner code, the check's node, PATH gits) is refused outside a
+  // checkout too, so `printf ... > "$(command -v git)"` cannot swap in an unguarded git.
+  let guarded;
+  const inGitPath = (at, targets) => {
+    guarded ??= readOnlyProtectedPaths(env, protect);
+    for (const target of targets) {
+      if (typeof target !== 'string' || !target) continue;
+      const name = msysToWin(target);
+      const raw = path.isAbsolute(name) ? name : msysToWin(at) + path.sep + name;
+      if ([path.resolve(raw), physical(raw)].some(dest => guarded.some(p => under(p, dest)))) {
+        return 'vs review read-only: Review and Pre-check workers cannot write, link or chmod the read-only git path (git shims, runner code, node, PATH git).';
+      }
+    }
+    return null;
+  };
+  const check = (at, targets) => (targets.some(t => typeof t === 'string' && (t.includes(DYNAMIC_TARGET) || String(at).includes(DYNAMIC_TARGET)))
+    ? 'vs review read-only: refused a write whose target is computed at run time ($(...), `...`, an unset $var). Use a literal path.'
+    : null) ?? inRecords(at, targets) ?? inGitPath(at, targets) ?? (targets.some((target) => {
     if (typeof target !== 'string' || !target || target === '/dev/null') return false;
     return repoKind(physical(path.resolve(msysToWin(at), msysToWin(target)))).kind !== 'none';
   }) ? 'vs review read-only: Review and Pre-check workers cannot write inside a checkout. Put the finding in your report instead.' : null);
   check.gitWrite = true;
+  check.sources = check;
+  check.dynamic = true;
   return sourceToolRefusal(tool, cwd, env, check);
 }

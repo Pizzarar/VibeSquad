@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
 import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -12,7 +12,7 @@ import { budgetPool } from '../server/provider-budget.mjs';
 import { ROLE_TABLE } from '../server/role-route.mjs';
 import { agentEnv } from '../runner/runner.mjs';
 import { matchProviderProcess } from '../runner/health-diag.mjs';
-import { reviewToolRefusal, workerRecords } from '../runner/source-guard.mjs';
+import { readOnlyProtectedPaths, reviewToolRefusal, workerRecords } from '../runner/source-guard.mjs';
 import { applyGitShim, applyReadOnlyGitShim, GIT_SHIM_DIR, isGitShimDir, READ_ONLY_SHIM_ROOT, readOnlyGitPlan, readOnlyGitShimDir, readOnlyGitShimText, readOnlyGitWrite } from '../runner/git-guard.mjs';
 import { writeGrokLogin } from './helpers/grok-login.mjs';
 import {
@@ -707,10 +707,15 @@ test('applyReadOnlyGitShim 1219C-G grok r3: generated shim fixes the flag and no
   assert.match(text, /^VS_GIT_READ_ONLY=1 VS_GIT_GUARD_NODE='/m);
   assert.ok(text.includes(`exec '${join(GIT_SHIM_DIR, 'git')}' "$@"`));
   assert.ok(isGitShimDir(dir), 'carries the marker: applyGitShim strips it for leads');
-  // A shim edited on disk is rewritten.
-  writeFileSync(join(dir, 'git'), '#!/bin/sh\nexec /usr/bin/git "$@"\n');
+  // 1219C-G grok r4 H1: no write bit (a plain redirect into it fails before layer 1 judges it).
+  assert.equal(statSync(join(dir, 'git')).mode & 0o777, 0o555);
+  assert.throws(() => writeFileSync(join(dir, 'git'), 'x'), { code: 'EACCES' });
+  // A shim edited on disk (after a chmod) is rewritten, read-only again.
+  rmSync(join(dir, 'git'));
+  writeFileSync(join(dir, 'git'), '#!/bin/sh\nexec /usr/bin/git "$@"\n', { mode: 0o755 });
   readOnlyGitShimDir({ root, execPath: node });
   assert.equal(readFileSync(join(dir, 'git'), 'utf8'), text);
+  assert.equal(statSync(join(dir, 'git')).mode & 0o777, 0o555);
   // A quote in a path stays one sh word.
   assert.match(readOnlyGitShimText({ execPath: "/opt/it's/node" }), /VS_GIT_GUARD_NODE='\/opt\/it'\\''s\/node'/);
   const env = applyReadOnlyGitShim({ PATH: `/usr/bin:${dir}` }, { root, execPath: node });
@@ -736,4 +741,60 @@ test('reviewToolRefusal 1219C-G grok r3: a command naming the read-only gate env
     assert.equal(refuse('env -i PATH="$PATH" git status'), null, 'env -i reaches the generated shim, which runs the plan');
     assert.equal(refuse('git status'), null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('reviewToolRefusal 1219C-G grok r4 H1: the read-only git path cannot be written, linked or chmodded, even outside a checkout', (t) => {
+  // A runner code root laid out like ~/.vibesquad/runtime (no .git): runner/git-shim/git, runner/git-guard-check.mjs,
+  // server/ (the check imports it), the generated shim under runner/.read-only-git, and the check's node.
+  const tmp = mkdtempSync(join(tmpdir(), 'vs-ro-protect-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const rt = join(tmp, 'runtime');
+  const shimDir = join(rt, 'runner', 'git-shim');
+  mkdirSync(shimDir, { recursive: true });
+  mkdirSync(join(rt, 'server'));
+  writeFileSync(join(shimDir, 'git'), '#!/bin/sh\n');
+  writeFileSync(join(rt, 'runner', 'git-guard-check.mjs'), '');
+  writeFileSync(join(rt, 'server', 'scratch-paths.mjs'), '');
+  const node = join(tmp, 'bin', 'node');
+  mkdirSync(dirname(node));
+  writeFileSync(node, '');
+  const gen = readOnlyGitShimDir({ root: join(rt, 'runner', '.read-only-git'), shimDir, execPath: process.execPath });
+  const out = join(tmp, 'out');
+  mkdirSync(out);
+  writeFileSync(join(out, 'notes'), '');
+  symlinkSync(join(gen, 'git'), join(out, 'to-shim'));
+  const env = { VS_ROLE: 'worker', VS_GIT_READ_ONLY: '1', HOME: out, PATH: `${gen}:/usr/bin:/bin` };
+  const refuse = (command, cwd = out) => reviewToolRefusal({ kind: 'execute', rawInput: { command } }, cwd, env, { shimDir, execPath: node });
+  const shim = join(gen, 'git');
+  const targets = [shim, join(shimDir, 'git'), join(rt, 'runner', 'git-guard-check.mjs'), join(rt, 'server', 'scratch-paths.mjs'), node, '/usr/bin/git'];
+  // The rn-7012e4a8e5fe repro first: the target is computed at run time, so layer 1 cannot judge it and refuses.
+  for (const command of [`printf '%s\\n' '#!/bin/sh' 'exec /usr/bin/git "$@"' > "$(command -v git)"`,
+    'shim=$(command -v git); printf x > "$shim"', 'printf x > `which git`', 'cp ./x "$(command -v git)"', 'ln -f ./x "$S"',
+    'cd "$(dirname "$(command -v git)")" && printf x > git']) {
+    assert.match(refuse(command) ?? '', /vs review read-only: refused a write whose target is computed at run time/, command);
+  }
+  for (const target of targets) {
+    for (const command of [`printf x > ${target}`, `printf x >> ${target}`, `tee ${target}`, `cp ./x ${target}`, `mv ./x ${target}`,
+      `install ./x ${target}`, `sed -i s/a/b/ ${target}`, `rm -f ${target}`, `chmod u+w ${target}`, `chown me ${target}`, `chgrp me ${target}`,
+      `truncate -s0 ${target}`, `dd of=${target}`, `ln -sf ./x ${target}`, `ln ./x ${target}`,
+      // Hard links: the protected file is the source, the new name is outside every protected root.
+      `ln ${target} ${out}/h`, `link ${target} ${out}/h`, `cp -l ${target} ${out}/h`, `cp --link ${target} ${out}/h`, `ln -t ${out} ${target}`]) {
+      assert.match(refuse(command) ?? '', /vs review read-only: Review and Pre-check workers cannot write, link or chmod the read-only git path/, command);
+    }
+  }
+  // Whole dirs too, and a write through a symlink that resolves into one.
+  for (const command of [`rm -rf ${gen}`, `mv ${join(rt, 'runner')} ${out}/r`, `printf x > ${out}/to-shim`, `printf x > ${join(rt, 'runner', 'new.mjs')}`]) {
+    assert.match(refuse(command) ?? '', /read-only git path/, command);
+  }
+  // Still allowed: reads, copies out, symlinks (a write through one is judged at its real path), and writes elsewhere.
+  for (const command of [`cat ${shim}`, `cp ${shim} ${out}/copy`, `ln -s ${shim} ${out}/s`, `printf x > ${out}/notes`, 'printf x > "$HOME/notes"',
+    `chmod +x ${out}/notes`, `ln ${out}/notes ${out}/n2`, 'git status', 'git diff 2>/dev/null', `node --test test/x.mjs > ${out}/log`]) {
+    assert.equal(refuse(command), null, command);
+  }
+  // The adapter's own call protects the loaded runner's code root (~/.vibesquad/runtime live) and node.
+  const live = readOnlyProtectedPaths({ PATH: '/usr/bin' });
+  assert.ok(live.includes(dirname(dirname(GIT_SHIM_DIR))));
+  assert.ok(live.includes(READ_ONLY_SHIM_ROOT));
+  assert.ok(live.includes(process.execPath));
+  assert.ok(live.includes('/usr/bin/git'));
 });

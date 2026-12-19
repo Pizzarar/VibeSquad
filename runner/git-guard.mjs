@@ -1230,8 +1230,8 @@ export function readOnlyGitShimText({ execPath = process.execPath, shimDir = GIT
 }
 
 /**
- * Write (once per content) and return the read-only shim dir: `<root>/<sha>/git-shim` holding readOnlyGitShimText as an
- * executable `git`. The dir is named git-shim so the main shim's real-git lookup and applyGitShim's strip both skip it.
+ * Write (once per content; rewritten when its bytes differ) and return the read-only shim dir: `<root>/<sha>/git-shim`
+ * holding readOnlyGitShimText as a read-only (0555) executable `git`. The dir is named git-shim so the main shim's real-git lookup and applyGitShim's strip both skip it.
  * Throws when it cannot write: the adapter then refuses to start the read-only worker (fail closed).
  */
 export function readOnlyGitShimDir({ execPath = process.execPath, shimDir = GIT_SHIM_DIR, root = READ_ONLY_SHIM_ROOT } = {}) {
@@ -1243,10 +1243,12 @@ export function readOnlyGitShimDir({ execPath = process.execPath, shimDir = GIT_
   if (!same) {
     mkdirSync(dir, { recursive: true });
     const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    writeFileSync(tmp, text, { mode: 0o755 });
+    writeFileSync(tmp, text, { mode: 0o555 });
     renameSync(tmp, file);
   }
-  chmodSync(file, 0o755);
+  // 1219C-G grok r4 H1: no write bit, so a plain `> "$(command -v git)"` fails even before layer 1 (which refuses
+  // writes, links and chmod on it: source-guard.mjs readOnlyProtectedPaths). Bytes are re-checked on every adapter start.
+  chmodSync(file, 0o555);
   accessSync(file, fsConstants.X_OK);
   return dir;
 }
