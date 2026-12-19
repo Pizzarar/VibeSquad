@@ -73,7 +73,7 @@ for (const theme of ["dark", "light"]) {
         const id = name => page.getByTestId(name);
         const shot = name => page.screenshot({ path: join(screenshots, `${name}-${tag}.png`), animations: "disabled" });
         const stored = key => page.evaluate(k => localStorage.getItem(k), key);
-        // Below 76rem the More group is a popover behind "More stations".
+        // At 87rem and below, secondary actions live behind "More stations".
         const enterV2 = async () => {
           const more = station.getByRole("button", { name: "More stations", exact: true });
           if (await more.isVisible()) await more.click();
