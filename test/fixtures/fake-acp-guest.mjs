@@ -11,6 +11,13 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
   if (m.method === "initialize") out({ id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
   else if (m.method === "session/new") {
     note({ cwd: process.cwd(), paramsCwd: m.params.cwd, mcpServers: m.params.mcpServers });
+    if (mode === "junk") process.stdout.write('null\n42\n"x"\n[]\ntrue\n');
+    const upd = (id) => JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: id } } }) + "\n";
+    if (mode === "samechunk-ask" || mode === "samechunk-default") {
+      const first = mode === "samechunk-ask" ? "default" : "ask", then = mode === "samechunk-ask" ? "ask" : "default";
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { sessionId, modes: { currentModeId: first, availableModes: [{ id: "default" }, { id: "ask" }] }, models: { currentModelId: "grok-4.7", availableModels: [{ modelId: "grok-4.7" }] } } }) + "\n" + upd(then));
+      continue;
+    }
     out({ id: m.id, result: { sessionId, modes: { availableModes: [{ id: "default" }, { id: "ask" }] }, models: { currentModelId: mode === "modeflip" || mode === "modeorder" ? "other" : "grok-4.7", availableModels: [{ modelId: "grok-4.7" }, { modelId: "other" }] } } });
   } else if (m.method === "session/set_mode") {
     note({ mode: m.params.modeId });
@@ -37,6 +44,11 @@ for await (const line of readline.createInterface({ input: process.stdin })) {
     if (mode === "json") {
       out({ method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: '{"result":"x"}' } } } });
       out({ id: promptId, result: { stopReason: "end_turn" } });
+      continue;
+    }
+    if (mode === "midturn") {
+      note({ hung: process.pid });
+      out({ method: "session/update", params: { sessionId, update: { sessionUpdate: "current_mode_update", currentModeId: "default" } } });
       continue;
     }
     if (mode === "hang") { note({ hung: process.pid }); continue; }

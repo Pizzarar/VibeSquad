@@ -9,6 +9,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { modeConfirmed, replyMode } from "../runner/acp-mode-confirm.mjs";
+import { requireGrokLogin } from "../runner/adapters/acp.mjs";
 import { killPidTreeWait, killTree, spawnNoShell } from "../runner/spawn.mjs";
 import { grokBuildModelId } from "./provider-registry.mjs";
 import { underTestRunner } from "./test-guard.mjs";
@@ -20,12 +21,22 @@ export const GUEST_ACP_MAX_RAW_BYTES = 16 * 1024 * 1024;
 
 // Kill the whole process tree (even after the leader exited: descendants outlive it in its group) and wait for it to close.
 // Returns true only when the child is confirmed closed; false = the bounded wait expired (caller must not delete the dir).
+function treeAlive(pid, treeOpts) {
+  const probe = treeOpts?.posix?.aliveImpl;
+  if (probe) return !!probe(pid);
+  if ((treeOpts?.platform ?? process.platform) === "win32") return false;
+  for (const target of [-pid, pid]) { try { process.kill(target, 0); return true; } catch (e) { if (e?.code === "EPERM") return true; } }
+  return false;
+}
+
 export async function reapChild(child, { closeWaitMs = CLOSE_WAIT_MS, treeOpts } = {}) {
   if (!child) return true;
   if (child.pid) {
     // Leader exit is not tree closure: only a confirmed-closed kill result (closed | timeout | failed) lets the caller delete the dir.
     const status = await killPidTreeWait(child.pid, { timeoutMs: closeWaitMs, ...(treeOpts ?? {}) });
-    if (status !== "closed") return false;
+    // A prior kill (abort) may already have taken the leader and group: "failed" with nothing left alive is closed, not unconfirmed.
+    if (status === "failed") { if (treeAlive(child.pid, treeOpts)) return false; }
+    else if (status !== "closed") return false;
   } else killTree(child);
   if (child.exitCode !== null && child.exitCode !== undefined || child.signalCode) return true;
   return await new Promise((resolve) => {
@@ -56,11 +67,12 @@ function acpGuestEnv(extra = {}) {
 }
 
 /** spec = registry oneShotGuest ({ kind: "acp", cli, args, mode }); log(event, data) records every denied request / tool call. */
-export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onDispatch, log = () => {}, env, tmpRoot, closeWaitMs, treeOpts, maxRawBytes = GUEST_ACP_MAX_RAW_BYTES } = {}) {
+export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onDispatch, log = () => {}, env, tmpRoot, closeWaitMs, treeOpts, maxRawBytes = GUEST_ACP_MAX_RAW_BYTES, loginCheck = requireGrokLogin } = {}) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   const spec = entry.oneShotGuest;
   const modelId = grokBuildModelId(model);
   if (!modelId) throw new Error("guest ACP seat requires a concrete model id");
+  loginCheck(acpGuestEnv(env)); // subscription login required before anything is spawned or prompted (same guard as the Review adapter)
   const root = mkdtempSync(join(tmpRoot ?? tmpdir(), "vs-guest-acp-"));
   const cwd = join(root, "cwd");
   let child, abort;
@@ -73,21 +85,22 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
     if (child.pid) onDispatch?.();
     else child.once("spawn", () => onDispatch?.());
     return await new Promise((resolve, reject) => {
-      let sessionId, nextId = 1, text = "", stderrTail = "", done = false, reportedMode, wakeMode, latestMode, modeSeq = 0;
+      let sessionId, armed = false, nextId = 1, text = "", stderrTail = "", done = false, reportedMode, wakeMode, latestMode, modeSeq = 0;
       const pending = new Map();
       const fail = (e) => { if (!done) { done = true; reject(e); } };
       abort = () => { fail(signal.reason ?? new Error("aborted")); killTree(child); };
       signal?.addEventListener("abort", abort, { once: true });
       const write = (obj) => { try { child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\n"); } catch (e) { fail(e); } };
-      const request = (method, params, ms = REQUEST_TIMEOUT_MS) => new Promise((res, rej) => {
+      const request = (method, params, ms = REQUEST_TIMEOUT_MS, onResult) => new Promise((res, rej) => {
         const id = nextId++;
         const timer = setTimeout(() => { pending.delete(id); rej(new Error(`${method} timed out`)); }, ms);
         timer.unref?.();
-        pending.set(id, { seq: modeSeq, res: (v) => { clearTimeout(timer); res(v); }, rej: (e) => { clearTimeout(timer); rej(e); } });
+        pending.set(id, { seq: modeSeq, onResult, res: (v) => { clearTimeout(timer); res(v); }, rej: (e) => { clearTimeout(timer); rej(e); } });
         write({ id, method, params });
       });
       const onLine = (line) => {
         let m; try { m = JSON.parse(line); } catch { return; }
+        if (!m || typeof m !== "object" || Array.isArray(m)) return;
         if (m.method && m.id !== undefined) {
           // Agent -> client request: nothing is granted. Every permission is cancelled, every other method unsupported.
           if (m.method === "session/request_permission") {
@@ -100,12 +113,18 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
         } else if (m.method === "session/update") {
           const u = m.params?.update;
           if (u?.sessionUpdate === "current_mode_update") {
-            if (!sessionId || m.params?.sessionId !== sessionId) return; reportedMode = u.currentModeId; latestMode = u.currentModeId; modeSeq++; wakeMode?.(); }
+            if (!sessionId || m.params?.sessionId !== sessionId) return;
+            reportedMode = u.currentModeId; latestMode = u.currentModeId; modeSeq++; wakeMode?.();
+            // Mid-turn (also after prompt dispatch): leaving the required mode ends the run and kills the tree (runner/adapters/acp.mjs).
+            if (armed && !done && u.currentModeId !== (spec.mode ?? "ask")) { fail(new Error(`guest ACP left required mode ${spec.mode ?? "ask"} (now ${u.currentModeId ?? "unknown"})`)); killTree(child); }
+          }
           else if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") text += u.content.text ?? "";
           else if (u?.sessionUpdate === "tool_call") log("tool-call", { id: String(u.toolCallId ?? ""), tool: typeof u.title === "string" ? u.title.slice(0, 200) : null, kind: u.kind ?? null });
         } else if (m.id !== undefined && pending.has(m.id)) {
           const p = pending.get(m.id); pending.delete(m.id);
           // Mode state is updated strictly in stdout receive order (replies and notifications alike), with a sequence number.
+          // session/new: latch the session id the moment its reply is read, so a mode update later in the same chunk counts.
+          if (!m.error) { try { p.onResult?.(m.result); } catch { /* handled by the caller's checks */ } }
           const rm = m.error ? undefined : replyMode(m.result);
           // A reply issued before a newer mode notification is stale: it can't overwrite that notification (a reply's mode only counts if no notification arrived since its request was sent).
           if (rm && (m.result?.sessionId == null || m.result.sessionId === sessionId) && (p.seq === modeSeq || rm !== (spec.mode ?? "ask"))) { latestMode = rm; modeSeq++; }
@@ -123,7 +142,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
         let i;
         while ((i = buf.indexOf("\n")) >= 0) {
           const line = buf.slice(0, i).replace(/\r$/, ""); buf = buf.slice(i + 1);
-          if (line) onLine(line);
+          if (line) { try { onLine(line); } catch (e) { fail(e); killTree(child); return; } }
         }
       });
       child.stderr?.on("data", (d) => { stderrTail = (stderrTail + d).slice(-2000); });
@@ -136,14 +155,12 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
       child.stdin.on?.("error", fail);
       (async () => {
         await request("initialize", { protocolVersion: 1, clientCapabilities: {} });
-        const s = await request("session/new", { cwd, mcpServers: [] });
-        sessionId = s?.sessionId;
+        const s = await request("session/new", { cwd, mcpServers: [] }, REQUEST_TIMEOUT_MS, (r) => { if (typeof r?.sessionId === "string" && r.sessionId) sessionId = r.sessionId; });
         if (!sessionId) throw new Error("ACP session/new returned no sessionId");
         const mode = spec.mode ?? "ask";
-        latestMode = s.modes?.currentModeId;
         if (!(s.modes?.availableModes ?? []).some((x) => x.id === mode)) throw new Error(`guest ACP does not offer mode ${mode}`);
         // Positive confirmation only (runner/adapters/acp.mjs readOnlyWorker): the reply or a current_mode_update must name `mode`.
-        if ((reportedMode ?? s.modes?.currentModeId) !== mode) {
+        if (latestMode !== mode) {
           reportedMode = undefined;
           const state = await request("session/set_mode", { sessionId, modeId: mode });
           const current = replyMode(state);
@@ -154,6 +171,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
           if (done) return;
           if (!modeConfirmed({ mode, reported: reportedMode, state, sessionId })) throw new Error(`guest ACP did not confirm mode ${mode}`);
         }
+        armed = true;
         if (s.models?.currentModelId !== modelId) {
           if (!(s.models?.availableModels ?? []).some((x) => x.modelId === modelId)) throw new Error(`guest ACP model ${modelId} unavailable`);
           await request("session/set_model", { sessionId, modelId });

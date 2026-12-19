@@ -4,11 +4,17 @@ import "./setup/hermetic.mjs";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { existsSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+// Subscription login guard (same as the Review adapter): a valid unexpired grok auth file under HOME.
+const fakeHome = mkdtempSync(path.join(os.tmpdir(), "vs-guest-home-"));
+const authFile = path.join(fakeHome, ".grok", "auth.json");
+const writeAuth = (expires) => { mkdirSync(path.dirname(authFile), { recursive: true }); writeFileSync(authFile, JSON.stringify({ "cursor::session": { expires_at: expires } })); };
+writeAuth(new Date(Date.now() + 3600e3).toISOString());
+process.env.HOME = fakeHome; delete process.env.USERPROFILE;
 const council = await import("../server/council-ask.mjs");
 const { PROVIDERS, getAllowedGuestTools } = await import("../server/provider-registry.mjs");
 
@@ -244,7 +250,7 @@ test("M1d: default notification then a set_model reply still saying ask => no pr
   const out = path.join(work, "m1d.jsonl");
   const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("modeorder", out), capOpts: base, timeoutMs: 8000 });
   assert.equal(r.ok, false);
-  assert.match(r.error, /before prompt, not ask/);
+  assert.match(r.error, /before prompt, not ask|left required mode ask/);
   assert.equal(facts(out).some((f) => f.prompted), false);
 });
 
@@ -293,3 +299,74 @@ test("M4c: leader exited but tree not closed => dir kept and logged; confirmed c
     assert.equal(logs.includes("cleanup-deferred"), !expectGone);
   }
 });
+
+
+// ---- review fixes idea-2831 (mid-turn mode exit, same-chunk update, canary binding, login, junk frames, cleanup) ----
+test("mid-turn: a mode update away from ask after prompt dispatch kills the guest and fails the ask", async () => {
+  const out = path.join(work, "midturn.jsonl");
+  const spawned = [];
+  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("midturn", out, spawned), capOpts: base, timeoutMs: 8000 });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /left required mode ask/);
+  assert.ok(!r.timedOut);
+  assert.ok(facts(out).some((f) => f.prompted));
+  const child = spawned[0];
+  await new Promise((res) => (child.exitCode !== null || child.signalCode ? res() : child.once("exit", res)));
+});
+
+test("same-chunk: a mode update right behind the session/new reply is not dropped", async () => {
+  // reply says default, update (same chunk) says ask => no set_mode needed, prompt proceeds
+  const a = path.join(work, "sc-ask.jsonl");
+  const ra = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("samechunk-ask", a), capOpts: base, timeoutMs: 8000 });
+  assert.equal(ra.ok, true, ra.error);
+  assert.equal(facts(a).some((f) => f.mode), false, "set_mode skipped: newest update already says ask");
+  // reply says ask, update (same chunk) says default => set_mode must still be sent
+  const b = path.join(work, "sc-default.jsonl");
+  const rb = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("samechunk-default", b), capOpts: base, timeoutMs: 8000 });
+  assert.equal(rb.ok, true, rb.error);
+  assert.equal(facts(b).some((f) => f.mode === "ask"), true, "set_mode ask sent because the newest update said default");
+});
+
+test("canary is bound to the ask mode and launch command", () => {
+  const e = PROVIDERS.grok;
+  assert.deepEqual(getAllowedGuestTools(e, "grok-sub/grok-4.7"), ["read_file"]);
+  const withSpec = (patch) => ({ ...e, oneShotGuest: { ...e.oneShotGuest, ...patch } });
+  assert.equal(getAllowedGuestTools(withSpec({ mode: "default" }), "grok-sub/grok-4.7"), null);
+  assert.equal(getAllowedGuestTools(withSpec({ args: ["agent", "stdio", "--yolo"] }), "grok-sub/grok-4.7"), null);
+  assert.equal(getAllowedGuestTools(withSpec({ cli: "other" }), "grok-sub/grok-4.7"), null);
+  assert.equal(getAllowedGuestTools({ ...e, guestCanary: { ...e.guestCanary, mode: undefined } }, "grok-sub/grok-4.7"), null);
+  assert.equal(getAllowedGuestTools({ ...e, guestCanary: { ...e.guestCanary, command: "x" } }, "grok-sub/grok-4.7"), null);
+  assert.equal(getAllowedGuestTools({ ...e, guestCanary: { probedAt: "a", transcriptRef: "b", summary: "c" } }, "grok-sub/grok-4.7"), null);
+});
+
+test("login: a missing or expired Grok subscription login refuses before spawn", async () => {
+  for (const expires of [null, new Date(Date.now() - 1000).toISOString()]) {
+    if (expires) writeAuth(expires); else rmSync(authFile, { force: true });
+    let spawned = false;
+    const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: () => { spawned = true; }, capOpts: base, timeoutMs: 3000 });
+    assert.equal(r.ok, false);
+    assert.match(r.error, /Grok subscription login unavailable or expired/);
+    assert.equal(r.dispatched, false);
+    assert.equal(spawned, false);
+  }
+  writeAuth(new Date(Date.now() + 3600e3).toISOString());
+});
+
+test("junk frames: non-object JSON lines are ignored, the run still completes", async () => {
+  const out = path.join(work, "junk.jsonl");
+  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("junk", out), capOpts: base, timeoutMs: 8000 });
+  assert.equal(r.ok, true, r.error);
+  assert.equal(r.text, "hello owner");
+});
+
+test("cleanup: abort kill already took the tree (tree-kill reports failed, nothing alive) => dir still removed", async () => {
+  const { reapChild } = await import("../server/guest-acp.mjs");
+  const child = { pid: 2 ** 22 - 9, exitCode: 0, signalCode: null };
+  const gone = { platform: "linux", killImpl: () => { const e = new Error("gone"); e.code = "ESRCH"; throw e; }, posix: { aliveImpl: () => false, readTable: () => [], selfPid: 1 } };
+  assert.equal(await reapChild(child, { closeWaitMs: 300, treeOpts: gone }), true);
+  // still alive after a failed kill => not confirmed
+  const stuck = { platform: "win32", spawnImpl: () => { const k = new (require_events())(); k.unref = () => {}; setTimeout(() => k.emit("close", 1), 5); return k; }, posix: { aliveImpl: () => true } };
+  assert.equal(await reapChild(child, { closeWaitMs: 300, treeOpts: stuck }), false);
+});
+import { EventEmitter } from "node:events";
+function require_events() { return EventEmitter; }

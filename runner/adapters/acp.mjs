@@ -268,7 +268,7 @@ function guardEditPermissions(env, key, cwd, worker) {
 
 // Keep login parsing runner-local. Never return credentials or surface file/JSON
 // errors (including possible snippets). Check again on each turn after rotation.
-function requireGrokLogin(env) {
+export function requireGrokLogin(env) {
   const home = env.HOME || env.USERPROFILE;
   const file = PROVIDERS.grok.credentialStore.grokUsage.authFile;
   try {
