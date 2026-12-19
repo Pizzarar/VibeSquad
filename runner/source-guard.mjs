@@ -213,13 +213,16 @@ function recordChecker(env) {
   };
 }
 
-export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = process.env, check = checkSource } = {}) {
+export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = process.env, check = checkSource, words } = {}) {
   const operands = args.filter(a => !a.startsWith('-'));
   switch (cmd) {
     case 'git': {
       if (check === checkSource) return gitRefusal(args, msysToWin(cwd), env, true);
+      // idea-2897 r11 H1 (read-only Review): a git word computed at run time is refused (readOnlyGitWrite judges literal
+      // words only; `$(echo commit)` / `$(true)` reached it as an empty, non-dynamic subcommand). `words` = the word objects.
+      if (check.dynamic && args.includes(DYNAMIC_TARGET)) return readOnlyGitRefusalText('git <dynamic word>');
       if (check.gitWrite) {
-        const label = readOnlyGitWrite(args, { cwd, env });
+        const label = readOnlyGitWrite(check.dynamic && words?.length === args.length ? words : args, { cwd, env });
         if (label) return readOnlyGitRefusalText(label);
       }
       // R17 guards checkouts. Explicit file targets can point outside one.
@@ -442,8 +445,10 @@ function nodeTestRefused(args) {
 const NPM_QUIET = ['-s', '--silent', '-q', '--quiet'];
 
 // The refusal for a read-only Review command off the allowlist (or with a write/exec option), or null.
-function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns, segEnv }, check, at) {
+function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns, segEnv }, check, at, env) {
   const listed = `not on the read-only Review allowlist (${REVIEW_COMMANDS.join(', ')}; no exec wrappers but xargs). Ask your lead if you need it.`;
+  // r11: a wrapper option or value computed at run time (`xargs -n$x ...`) can carry more words or the command itself.
+  if (wrappers.some(w => w.dynamic)) return 'vs review read-only: refused a command wrapper option computed at run time. Spell it out.';
   // `command -v` / `-V` only looks a name up; xargs runs the read allowlist (wrappedReadRefusal). Every other wrapper is refused.
   const lookup = wrappers.length === 1 && wrappers[0].name === 'command' && wrappers[0].flags.some(f => /^-[a-zA-Z]*[vV]/.test(f));
   if (lookup) return null;
@@ -455,7 +460,9 @@ function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns, segEnv }, check,
     const why = check(at, [typeof segEnv[n] === 'string' ? segEnv[n] : DYNAMIC_TARGET]);
     if (why) return `${why} (${n}= is where the command writes its temp, cache or log files)`;
   }
-  if (!ws.length) return null;
+  // r11: a bare NAME=value (no command) stays set for the rest of the shell, so a later $NAME (or IFS splitting, PATH
+  // lookup) is no longer what this scan read from env: refused. Keywords alone (`then`, `{`) run nothing.
+  if (!ws.length) return assigns.length ? `vs review read-only: refused a bare \`${assigns[0]}=\` assignment (it changes later commands this check reads from env). Spell the value out in each command.` : null;
   const word = ws[0].text;
   if (!REVIEW_COMMANDS.includes(cmd) || (word.includes('/') && !SYSTEM_BIN.test(word))) return `vs review read-only: \`${word.slice(0, 40) || '""'}\` is ${listed}`;
   const end = args.indexOf('--');
@@ -469,9 +476,15 @@ function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns, segEnv }, check,
     case 'test': case '[': case '[[':
       // bash evaluates an array subscript in `-v name` / `-R name`, and [[ ]] evaluates -eq/-lt/... operands as arithmetic:
       // `[[ 'a[$(cmd)]' -eq 0 ]]` and `test -v 'a[$(cmd)]'` run cmd (r10 audit, bash 5.3).
-      return args.some(a => a === '-v' || a === '-R' || (cmd === '[[' && /^-(?:eq|ne|lt|le|gt|ge)$/.test(a))) ? refused : null;
+      // r11: a word computed at run time can be -v / -R too (`test $x 'a[$(cmd)]'`), so it is refused here.
+      return args.some(a => a === DYNAMIC_TARGET || a === '-v' || a === '-R' || (cmd === '[[' && /^-(?:eq|ne|lt|le|gt|ge)$/.test(a))) ? refused : null;
     case 'rg':
       return opts.some(a => a === DYNAMIC_TARGET || /^--(?:pre|hostname-bin|search-zip)/.test(a) || /^-[^-]*z/.test(a)) ? refused : null;
+    case 'for':
+      // r11: a loop variable named like an env var shadows the value this scan read from env (`for HOME in --pre=x; do rg
+      // $HOME; done`), and IFS / PATH change how later words split or which program runs: refused. Lowercase names run.
+      return typeof args[0] !== 'string' || args[0] === DYNAMIC_TARGET || Object.hasOwn(env, args[0]) || /^[A-Z_][A-Z0-9_]*$/.test(args[0])
+        ? `vs review read-only: \`for ${String(args[0]).slice(0, 40)}\` would shadow an env or shell variable this check reads; use a lowercase loop name.` : null;
     case 'printf': return args[0] === DYNAMIC_TARGET || /^-v/.test(args[0] ?? '') ? refused : null;
     case 'find': return args.includes(DYNAMIC_TARGET) ? refused : null;
     case 'node': return nodeTestRefused(args) ? refused : null;
@@ -497,7 +510,10 @@ function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns, segEnv }, check,
 }
 
 export function sourceCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false, depth = 0, check = checkSource } = {}) {
-  if (depth > 8 || typeof command !== 'string') return null;
+  // idea-2897 r11 H2: past the nesting cap (or with no text) nothing is judged, so a read-only Review refuses it.
+  if (depth > 8 || typeof command !== 'string') {
+    return check.dynamic ? 'vs review read-only: refused a command nested deeper than this check reads ($(...) / eval / sh -c, 8 levels). Run the inner command directly.' : null;
+  }
   cwd = msysToWin(cwd);
   // Use the git guard's full shell walk for commits. It preserves dynamic
   // directories, exports and nested environments that flattening argv loses.
@@ -505,18 +521,24 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
     const v = findViolation(command, { cwd, env, powershell, commitsOnly: true });
     if (v) return gitGuardRefusalText(v);
   }
-  const { tokens, heredocExpands, heredocOdd } = tokenize(command, { env, powershell, redirects: true });
+  const { tokens, heredocExpands, heredocOdd, unterminated, heredocOpen, comment } = tokenize(command, { env, powershell, redirects: true, strict: !!check.dynamic && !powershell });
   // idea-2900 r10 (read-only Review only): shell expansions this scan cannot judge run commands: an unquoted heredoc body's
   // $(...) / ${...}, a heredoc delimiter it cut short, a ${...} with an operator (`${x:-$(cmd)}`), and arithmetic (`$((x))`,
   // `((x))`, `$[x]`, `${a[x]}`), where x='a[$(cmd)]' runs cmd. Implement and Lead keep the older scan.
   const unjudged = 'vs review read-only: refused a shell expansion this check cannot judge (an unquoted heredoc with $(...) or ${...}, ${var<op>...}, $((...)), ((...)), $[...]): bash can run a command inside it. Quote the heredoc delimiter, or spell the value out.';
   if (check.dynamic && !powershell && (heredocExpands || heredocOdd)) return unjudged;
+  // r11 sweep: an open quote / backtick / $( / ${ or heredoc, and a # comment inside a $(...) / eval body (readBalanced does
+  // not know comments, so the body may have been cut short), mean this scan's words are not bash's.
+  if (check.dynamic && !powershell && (unterminated || heredocOpen || (depth > 0 && comment))) {
+    return 'vs review read-only: refused a command this check cannot parse (an unterminated quote, backtick, $(, ${ or heredoc, or a # comment inside $(...)). Close it, or run the inner command directly.';
+  }
   const nested = (text, at = cwd) => sourceCommandRefusal(text, { cwd: at, env, powershell, depth: depth + 1, check });
   const stack = [];
   const subshells = [];
   let words = [];
   let redirect = false;
   for (const token of [...tokens, { type: 'op' }]) {
+    if (check.dynamic && !['word', 'output', 'op'].includes(token.type)) return 'vs review read-only: refused a shell form this check cannot parse.';
     // idea-2900: a read-only Review skips `2>&1` / `>&-` (a descriptor, not a file); other policies judge it as before.
     if (token.type === 'output') { redirect = check.dynamic && token.dup ? 'dup' : true; continue; }
     if (check.dynamic && !powershell && (token.arith || token.paramOp)) return unjudged;
@@ -530,7 +552,8 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
         const why = check(cwd, [check.dynamic && token.dynamic ? DYNAMIC_TARGET : token.text]);
         if (why) return why;
         redirect = false;
-      } else words.push(token);
+      } else if (!(check.dynamic && !token.quoted && !token.dynamic && token.text === '')) words.push(token);
+      // r11: bash drops an unquoted word that expands to nothing (`git $EMPTY commit` runs `git commit`); so does a Review.
       continue;
     }
     if (token.op === '(') subshells.push(cwd);
@@ -538,9 +561,8 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
     const { ws, appended, replace, segDir, segEnv } = unwrapped;
     const at = typeof segDir === 'string' ? segDir : cwd;
     // A policy with `dynamic` (reviewToolRefusal) sees a word computed at run time (`"$(command -v git)"`, `"$shim"`) as
-    // DYNAMIC_TARGET, so it can refuse a write it cannot judge. git argv keeps its text (readOnlyGitWrite judges git).
-    const cmd0 = path.basename(ws[0]?.text ?? '').toLowerCase().replace(/\.exe$/, '');
-    const args = ws.map(w => (check.dynamic && w.dynamic && cmd0 !== 'git' ? DYNAMIC_TARGET : w.text));
+    // DYNAMIC_TARGET, so it can refuse a write it cannot judge. r11 H1: git's words too (a dynamic git word is refused).
+    const args = ws.map(w => (check.dynamic && w.dynamic ? DYNAMIC_TARGET : w.text));
     words = [];
     redirect = false;
     const cmd = path.basename(args.shift() ?? '').toLowerCase().replace(/\.exe$/, '');
@@ -579,7 +601,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
           if (key.toUpperCase().startsWith('GIT_') && !['GIT_WORK_TREE', 'GIT_DIR'].includes(key)) gitEnv[key] = typeof value === 'string' ? value : '<dynamic>';
         }
       }
-      const why = check === checkSource ? gitRefusal(args, at, gitEnv) : sourceArgvRefusal(cmd, args, { cwd: at, env: gitEnv, check });
+      const why = check === checkSource ? gitRefusal(args, at, gitEnv) : sourceArgvRefusal(cmd, args, { cwd: at, env: gitEnv, check, words: ws.slice(1) });
       if (why) return why;
     } else {
       // 1219C-G grok r5 H2: xargs appends stdin words (`echo <shim> | xargs rm -f`). A read-only Review runs only the read
@@ -590,7 +612,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
     }
     // idea-2900: past the write checks (their messages are more specific), a read-only Review runs only REVIEW_COMMANDS.
     if (check.dynamic) {
-      const why = reviewAllowRefusal(cmd, args, ws, unwrapped, check, at);
+      const why = reviewAllowRefusal(cmd, args, ws, unwrapped, check, at, env);
       if (why) return why;
     }
     if (token.op === ')') cwd = subshells.pop() ?? cwd;

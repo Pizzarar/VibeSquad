@@ -934,3 +934,60 @@ test('reviewToolRefusal idea-2897 (1219C-G grok r10): diff pager/output, git -h,
     'npx tsc --noEmit -p tsconfig.server.json', 'tsc --noEmit --pretty false'];
   for (const command of ok) assert.equal(refuse(command), null, command);
 });
+
+test('reviewToolRefusal idea-2897 (1219C-G grok r11): dynamic git words, the nesting cap and the fail-closed parse sweep', (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'vs-ro-r11-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const repo = join(tmp, 'repo');
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  assert.equal(git(repo, ['init', '-q']).status, 0);
+  const out = join(tmp, 'out');
+  mkdirSync(out, { recursive: true });
+  const env = { VS_ROLE: 'worker', VS_GIT_READ_ONLY: '1', HOME: out, PATH: '/usr/bin:/bin', EMPTY: '', _: '/usr/bin/node', SPLIT: 'x --pre=sh' };
+  const refuse = (command, cwd = repo) => reviewToolRefusal({ kind: 'execute', rawInput: { command } }, cwd, env);
+  // rn-32eb173bfefb H1: a git word computed at run time (an empty $(...) was a non-dynamic empty subcommand: `if (!sub)`).
+  const h1 = ['/usr/bin/git $(echo commit)', '/usr/bin/git $(true) commit', 'git diff $(echo --output=src/x)', 'git $(true) commit -m x',
+    'git diff "$(echo --output=src/x)"', 'git -C . $(echo commit)', 'git diff `echo --output=src/x`', 'git diff $UNSET_X'];
+  for (const command of h1) assert.match(refuse(command) ?? '', /refused `git <dynamic word>`/, command);
+  // H2: past 8 nested $(...) the body was not judged at all.
+  let nest = 'touch src/x';
+  for (let i = 0; i < 9; i++) nest = `echo "$(${nest})"`;
+  assert.match(refuse(nest) ?? '', /nested deeper than this check reads/);
+  let shallow = 'cat a';
+  for (let i = 0; i < 3; i++) shallow = `echo "$(${shallow})"`;
+  assert.equal(refuse(shallow), null, 'a few nested reads still run');
+  // Sweep: every allow-by-default parse branch in the Review path refuses.
+  const sweep = [
+    // dropped empty word: bash removes an unquoted empty expansion, so this is `git commit`
+    'git $EMPTY commit',
+    // strict tokenizer: $'...', brace expansion, special parameters ($_ = the last word of the previous command), $PWD, split values
+    "rg $'\\x2d\\x2dpre=sh' x", 'git diff {--output=src/x,HEAD}', 'rg {--pre=sh,x}', 'echo --output=src/x; git diff $_', 'git diff $1', 'git diff "$@"',
+    'cd /; rg $PWD x', 'rg $SPLIT', 'grep $SPLIT f',
+    // heredocs: a lenient-only delimiter match, an unparsed delimiter form, one left open
+    "cat <<'EOF'\nEOF \necho '\nEOF\ntouch src/x\n'", "cat <<'EOF'\n\tEOF\necho '\nEOF\ntouch src/x\n'", "cat <<\\EOF\n'\nEOF\ntouch src/x", 'cat <<EOF',
+    'echo "$(cat <<EOF\n)\nEOF\n)"',
+    // unterminated quote / backtick / $( / ${
+    "echo 'abc", 'echo "abc', 'echo `ls', 'echo $(ls', 'echo ${x',
+    // a # comment inside $(...): readBalanced does not know it
+    'echo $(cat a # )\n)',
+    // shadowing what the scan read from env: bare assignments, env-named loop variables
+    'IFS=-; cat a', 'x=-v; test $x a', 'X=1', 'for HOME in --pre=sh; do rg $HOME x; done', 'for PATH in ./b; do cat a; done',
+    // a dynamic word reaching a literal-only check, a dynamic wrapper option
+    "test $UNSET_X 'a[$(cat a)]'", '[ $UNSET_X a ]', 'xargs -n$UNSET_X cat', 'echo a | xargs -I$UNSET_X cat',
+  ];
+  for (const command of sweep) assert.match(refuse(command) ?? '', /vs review read-only/, command);
+  // Normal reviewer forms still run.
+  const ok = ['git status', 'git log --oneline -5', 'echo "$(git rev-parse HEAD)"', 'for f in a b; do cat $f; done', "cat <<'EOF'\nx\nEOF",
+    "cat <<-'EOF'\n\tx\n\tEOF", 'git log --format="%h {a,b}"', 'find . -exec grep -l x {} +', 'git log -1 # note', 'echo $?', 'ls src/{a,b}',
+    'git show HEAD@{1}', 'echo "$HOME"', 'cat "$SPLIT"', 'git diff -- "*.mjs"'];
+  for (const command of ok) assert.equal(refuse(command), null, command);
+});
+
+test('readOnlyGitWrite idea-2897 r11 H1: a dynamic word object or an empty subcommand word is refused', () => {
+  const label = (argv) => readOnlyGitWrite(argv, { cwd: tmpdir(), env: {}, lookup: () => null });
+  assert.equal(label([{ text: '', dynamic: true }, 'commit']), 'git <dynamic word>');
+  assert.equal(label(['diff', { text: '', dynamic: true }]), 'git <dynamic word>');
+  assert.equal(label(['', 'commit']), 'git <empty subcommand>');
+  assert.equal(label(['--version']), null);
+  assert.equal(label(['status']), null);
+});

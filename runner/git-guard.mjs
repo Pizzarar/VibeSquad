@@ -88,7 +88,7 @@ const resolveHost = (...ps) => path.resolve(...ps.map((p) => msysToWin(p)));
 // ---- shell tokenizer ----
 
 function readBalanced(s, i, open, close) {
-  // s[i] is just past `open`; returns [inner, indexAfterClose]
+  // s[i] is just past `open`; returns [inner, indexAfterClose, closed] (closed: false when the input ends first)
   let depth = 1;
   let q = '';
   const start = i;
@@ -98,38 +98,65 @@ function readBalanced(s, i, open, close) {
     if (c === "'" || c === '"') q = c;
     else if (c === '\\') i++;
     else if (c === open) depth++;
-    else if (c === close && --depth === 0) return [s.slice(start, i), i + 1];
+    else if (c === close && --depth === 0) return [s.slice(start, i), i + 1, true];
   }
-  return [s.slice(start), s.length];
+  return [s.slice(start), s.length, false];
 }
 
 /**
  * Split a command line into words and operators. Words: { text, dynamic } (dynamic = holds a substitution or an
  * unresolvable variable). Each word's `subs` holds its $(...) / `...` bodies, checked as commands in the dir the shell is
  * in when that word is expanded; the top-level `subs` lists them all.
+ *
+ * `strict` (idea-2897 r11, the read-only Review only; other callers keep the older scan): fail closed on what this scan
+ * cannot judge. A word is `dynamic` when bash would compute it at run time beyond a plain env lookup: $'...' (ANSI-C
+ * escapes), brace expansion (`{a,b}`, `{a..b}`), special parameters ($1 $@ $* $# $? $- $$ $! $0 $_), $PWD / $OLDPWD (cd
+ * changes them), and an unquoted value holding IFS whitespace or glob characters (it splits or globs). It also reports
+ * `unterminated` (an open quote, backtick, $( or ${), `heredocOpen` (a heredoc still open at the end), `comment` (a # comment:
+ * readBalanced does not know them, so a $(...) body with one may have been cut short) and sets heredocOdd for a `<<` form
+ * this scan does not parse and a delimiter line only the lenient match took (`EOF ` or a tab before EOF without `<<-`).
  */
-export function tokenize(src, { env = process.env, vars = {}, powershell = false, redirects = false } = {}) {
+export function tokenize(src, { env = process.env, vars = {}, powershell = false, redirects = false, strict = false } = {}) {
   const s = String(src ?? '');
   const out = [];
   const subs = [];
   let word = null;
-  const start = () => { if (!word) word = { text: '', dynamic: false, quoted: false, subs: [] }; };
-  const addSub = (body) => { start(); subs.push(body); word.subs.push(body); word.dynamic = true; };
-  const flush = () => { if (word) out.push({ type: 'word', ...word }); word = null; };
+  let unterminated = false;
+  let comment = false;
+  // `unq`: the word's unquoted literal characters, '\0' for any other part (quotes, expansions), for the brace check.
+  const start = () => { if (!word) word = { text: '', dynamic: false, quoted: false, subs: [], unq: '' }; };
+  const addSub = (body) => { start(); subs.push(body); word.subs.push(body); word.dynamic = true; word.unq += '\0'; };
+  const BRACE = /\{[^{}]*(?:,|\.\.)[^{}]*\}/;
+  const flush = () => {
+    if (!word) return;
+    const { unq, ...w } = word;
+    if (strict && BRACE.test(unq)) w.dynamic = true;
+    out.push({ type: 'word', ...w });
+    word = null;
+  };
   const lookup = (name) => (Object.hasOwn(vars, name) ? vars[name] : env?.[name]);
-  const expandVar = (i) => {
+  const STRICT_DYNAMIC = new Set(['_', 'PWD', 'OLDPWD']);
+  const expandVar = (i, inQuotes = false) => {
     // s[i] === '$'; returns index after the reference
+    if (strict && (/^[0-9@*#?$!-]$/.test(s[i + 1] ?? '') || (s[i + 1] === "'" && !inQuotes))) {
+      // A special parameter or $'...': computed by bash. `$'` leaves the quote to the caller (its text is kept, marked dynamic).
+      start(); word.dynamic = true; word.unq += '\0';
+      return s[i + 1] === "'" ? i + 1 : i + 2;
+    }
     if (s[i + 1] === '(') {
-      const [inner, next] = readBalanced(s, i + 2, '(', ')');
+      const [inner, next, closed] = readBalanced(s, i + 2, '(', ')');
+      if (!closed) unterminated = true;
       addSub(inner);
       if (inner.startsWith('(')) word.arith = true; // $((...)): arithmetic (idea-2900 r10)
       return next;
     }
     if (s[i + 1] === '{') {
-      const [inner, next] = readBalanced(s, i + 2, '{', '}');
-      const v = /^[A-Za-z_][A-Za-z0-9_]*$/.test(inner) ? lookup(inner) : undefined;
-      start();
+      const [inner, next, closed] = readBalanced(s, i + 2, '{', '}');
+      if (!closed) unterminated = true;
+      const v = /^[A-Za-z_][A-Za-z0-9_]*$/.test(inner) && !(strict && STRICT_DYNAMIC.has(inner)) ? lookup(inner) : undefined;
+      start(); word.unq += '\0';
       if (v === undefined) word.dynamic = true; else word.text += v;
+      if (strict && v !== undefined && !inQuotes && /[\s*?[]/.test(v)) word.dynamic = true;
       // idea-2900 r10: a ${...} with an operator. Its body is not tokenized (`${x:-$(cmd)}` runs cmd unseen), and an
       // offset or subscript is arithmetic (`${a[x]}`, `${p:x}` with x='a[$(cmd)]' run cmd). A `${NAME:-literal}` default is not.
       if (v === undefined && !/^[A-Za-z_][A-Za-z0-9_]*(?::?[-+?=][^$`]*)?$/.test(inner)) word.paramOp = true;
@@ -137,10 +164,11 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
     }
     if (s[i + 1] === '[') { start(); word.arith = true; } // $[...]: old arithmetic syntax
     const m = /^(?:env:)?([A-Za-z_][A-Za-z0-9_]*)/i.exec(s.slice(i + 1));
-    if (!m) { start(); word.text += '$'; return i + 1; }
-    const v = lookup(m[1]);
-    start();
+    if (!m) { start(); word.text += '$'; word.unq += '\0'; return i + 1; }
+    const v = strict && STRICT_DYNAMIC.has(m[1]) ? undefined : lookup(m[1]);
+    start(); word.unq += '\0';
     if (v === undefined) word.dynamic = true; else word.text += v;
+    if (strict && v !== undefined && !inQuotes && /[\s*?[]/.test(v)) word.dynamic = true;
     return i + 1 + m[0].length;
   };
   const heredocs = []; // delimiters whose bodies start after the next newline (bodies are data, not commands)
@@ -149,6 +177,7 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
   let heredocExpands = false;
   let heredocOdd = false;
   const quotedDelims = [];
+  const dashDelims = []; // `<<-` strips leading tabs from body lines; `<<` matches the delimiter line exactly
   let i = 0;
   while (i < s.length) {
     const c = s[i];
@@ -158,10 +187,12 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
         flush();
         heredocs.push(m[2]);
         quotedDelims.push(Boolean(m[1]));
+        dashDelims.push(m[0].startsWith('<<-'));
         i += m[0].length;
         if (i < s.length && !/[\s;&|<>()]/.test(s[i])) heredocOdd = true;
         continue;
       }
+      if (strict) heredocOdd = true; // `<<\EOF`, `<<"$x"`, `<<'E F'`: a delimiter form this scan does not parse
     }
     if (c === '\n' && heredocs.length) {
       flush();
@@ -171,20 +202,24 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
         const nl = s.indexOf('\n', i);
         const line = s.slice(i, nl < 0 ? s.length : nl);
         i = nl < 0 ? s.length : nl + 1;
-        if (line.replace(/^\t+/, '').trimEnd() === heredocs[0]) { heredocs.shift(); quotedDelims.shift(); }
-        else if (!quotedDelims[0] && /\$[({[]|`/.test(line)) heredocExpands = true;
+        if (line.replace(/^\t+/, '').trimEnd() === heredocs[0]) {
+          // bash ends the body only on the exact line (leading tabs stripped for `<<-`): a lenient-only match ends it elsewhere.
+          if (strict && (dashDelims[0] ? line.replace(/^\t+/, '') : line) !== heredocs[0]) heredocOdd = true;
+          heredocs.shift(); quotedDelims.shift(); dashDelims.shift();
+        } else if (!quotedDelims[0] && /\$[({[]|`/.test(line)) heredocExpands = true;
       }
       continue;
     }
     if (c === "'") {
       const end = s.indexOf("'", i + 1);
-      start(); word.quoted = true;
+      if (end < 0) unterminated = true;
+      start(); word.quoted = true; word.unq += '\0';
       word.text += s.slice(i + 1, end < 0 ? s.length : end);
       i = end < 0 ? s.length : end + 1;
       continue;
     }
     if (c === '"') {
-      start(); word.quoted = true;
+      start(); word.quoted = true; word.unq += '\0';
       i++;
       while (i < s.length && s[i] !== '"') {
         // In "...", bash keeps a backslash unless it escapes $ ` " \ or a newline: `cd "C:\Users\x\repo"` (Git Bash) is
@@ -194,30 +229,34 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
           i += 2;
           continue;
         }
-        if (s[i] === '$') { i = expandVar(i); continue; }
+        if (s[i] === '$') { i = expandVar(i, true); continue; }
         if (s[i] === '`' && !powershell) {
           const end = s.indexOf('`', i + 1);
+          if (end < 0) unterminated = true;
           addSub(s.slice(i + 1, end < 0 ? s.length : end));
           i = end < 0 ? s.length : end + 1;
           continue;
         }
         word.text += s[i++];
       }
+      if (i >= s.length) unterminated = true;
       i++;
       continue;
     }
     if (c === '\\' && !powershell) {
       if (s[i + 1] === '\n') { i += 2; continue; }
-      start(); word.text += s[i + 1] ?? ''; i += 2; continue;
+      start(); word.text += s[i + 1] ?? ''; word.unq += '\0'; i += 2; continue;
     }
     if (c === '`' && !powershell) {
       const end = s.indexOf('`', i + 1);
+      if (end < 0) unterminated = true;
       addSub(s.slice(i + 1, end < 0 ? s.length : end));
       i = end < 0 ? s.length : end + 1;
       continue;
     }
     if (c === '$') { i = expandVar(i); continue; }
     if (c === '#' && !word) { // comment to end of line
+      comment = true;
       const nl = s.indexOf('\n', i);
       i = nl < 0 ? s.length : nl;
       continue;
@@ -243,12 +282,12 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
       continue;
     }
     if (c === '~' && !word && (s[i + 1] === '/' || s[i + 1] === undefined || /[\s;&|)]/.test(s[i + 1]))) {
-      start(); word.text += env?.HOME || os.homedir(); i++; continue;
+      start(); word.text += env?.HOME || os.homedir(); word.unq += '\0'; i++; continue;
     }
-    start(); word.text += c; i++;
+    start(); word.text += c; word.unq += c; i++;
   }
   flush();
-  return { tokens: out, subs, heredocExpands, heredocOdd };
+  return { tokens: out, subs, heredocExpands, heredocOdd, unterminated, comment, heredocOpen: heredocs.length > 0 };
 }
 
 // ---- repo kind ----
@@ -661,6 +700,7 @@ export function unwrapCommand(words, dir, { env, exported = gitEnvOf(env), vars 
     ws = ws.slice(1);
     if (spec.appends) appended = true;
     const apply = (flag, value) => {
+      if (value === UNKNOWN || value?.dynamic) entry.dynamic = true; // r11: a wrapper option computed at run time (Review refuses it)
       if (spec.replace?.includes(flag)) replace.push(value === UNKNOWN || value.dynamic ? '' : value.text);
       else if (spec.chdir?.includes(flag)) segDir = resolveDir(segDir, value);
       else if (spec.unset?.includes(flag) && value && value !== UNKNOWN) delete segEnv[value.text];
@@ -674,6 +714,7 @@ export function unwrapCommand(words, dir, { env, exported = gitEnvOf(env), vars 
       if (!a.startsWith('-') || a === '-') break;
       const flagWord = ws[0];
       entry.flags.push(a);
+      if (flagWord.dynamic) entry.dynamic = true;
       ws = ws.slice(1);
       const iAt = /^-[A-Za-z]+$/.test(a) ? a.indexOf('i') : -1; // `-i` or a cluster with i before any value flag (`-iC dir`)
       if (spec.clear?.includes(a) || (spec.clear && iAt > 0 && !/[uCS]/.test(a.slice(1, iAt)))) {
@@ -1060,6 +1101,9 @@ export function readOnlyGitWrite(argv, { cwd = process.cwd(), env = process.env,
   const envRefusal = readOnlyEnvRefusal(env);
   if (envRefusal) return envRefusal;
   const words = (argv ?? []).map((w) => (typeof w === 'object' ? w : { text: String(w), dynamic: false, quoted: true }));
+  // idea-2897 r11 H1: a word computed at run time can be the subcommand or an option (`git $(echo commit)`, `git $(true)
+  // commit`, `git diff $(echo --output=x)`), and every check below reads literal text: refused wherever it is.
+  if (words.some((w) => w.dynamic)) return 'git <dynamic word>';
   const at = resolveHost(cwd);
   // The alias lookup is a git run of its own: trace2 off there too (1219C-G grok r3 M1; a global config may name a target).
   lookup ??= (globals, sub) => gitAliasLookup(globals, sub, { cwd: at, env: { ...env, ...READ_ONLY_GIT_ENV_SET }, git });
@@ -1070,7 +1114,8 @@ export function readOnlyGitWrite(argv, { cwd = process.cwd(), env = process.env,
   const globalRefusal = readOnlyGlobalRefusal(g.globalWords);
   if (globalRefusal) return globalRefusal;
   const { sub, args } = g;
-  if (!sub) return null; // `git --version`, `git -C x`: no subcommand runs
+  // `git --version`, `git -C x`: no subcommand runs. r11: an empty subcommand word is not that (refused, fail closed).
+  if (!sub) return g.globalWords.length < words.length ? 'git <empty subcommand>' : null;
   const typed = parseGitArgv(words, at, gitEnv).sub;
   if (typed !== sub) return `git ${typed} (an alias for git ${sub}: run git ${sub} directly)`;
   // 1219C-G grok r10 H2: `-h` is help only as the sole word after a builtin (parse-options' usage). Elsewhere it is an option
