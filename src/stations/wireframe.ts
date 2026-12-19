@@ -1,12 +1,7 @@
 // Wireframe station descriptor (@Dra U2). Body only: the common frame (header, for line, hit bar) is D-6's.
-import type { ComponentType } from "react";
 import WireframeStation from "../WireframeStation";
 
-// Local copy of D-6's StationDescriptor (src/stations/types.ts). Same shape; swap to the import once D-6 is on origin.
-export type StationDescriptor = {
-  id: string; n: number; label: string; forLine: string;
-  Body: ComponentType<{ project: string; screenId?: string; artifactId?: string }>;
-};
+import type { StationDescriptor } from "./types";
 
 export const wireframeStation: StationDescriptor = {
   id: "wireframe", n: 5, label: "Wireframe",

@@ -357,3 +357,12 @@ test("M3b: duplicate/unsafe stored version ids are dropped and allocation stays 
   const s = L.reduce(L.initState(d), { type: "save" });
   assert.deepEqual(s.data.versions.map((v) => v.v), [1, 7, 8]);
 });
+test("wireframe station uses D-6's shared StationDescriptor type and is registered in builtins (@Dra U2 register)", () => {
+  const wf = readFileSync(new URL("../src/stations/wireframe.ts", import.meta.url), "utf8");
+  const builtins = readFileSync(new URL("../src/stations/builtins.ts", import.meta.url), "utf8");
+  assert.match(wf, /import type \{ StationDescriptor \} from "\.\/types";/);
+  assert.doesNotMatch(wf, /export type StationDescriptor/);
+  assert.match(builtins, /import \{ wireframeStation \} from "\.\/wireframe";/);
+  assert.match(builtins, /\.forEach\(registerStation\)/); assert.match(builtins.split("forEach")[0], /\bwireframeStation\b/);
+  const d = Desc.wireframeStation; assert.equal(d.id, "wireframe"); assert.equal(d.n, 5);
+});
