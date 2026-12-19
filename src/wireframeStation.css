@@ -124,3 +124,6 @@
   .wf-view em { display: none; }
   .wf-note { -webkit-line-clamp: 2; }
 }
+.wf-insb .wf-in { flex: none; }
+.wf-insb .wf-sel { height: 28px; }
+.wf-brief .wf-rw { flex-wrap: wrap; }
