@@ -229,7 +229,7 @@ export function holdTargets(status: SchedulerStatus | null, o: {
   };
 }
 
-// One Chat W2-6: "Project back to classic". The count mirrors the server's effective-controller rule (a lane's own
+// One Chat W2-6: "Revert project controller…". The count mirrors the server's effective-controller rule (a lane's own
 // `controller` wins, else the Squad default, else classic) and the control calls the W2-1 revert-all endpoint:
 // PATCH /api/teams {op:"revertAllControllers", teamId, revision?} -> 200 {ok, teamId, reverted: string[], cleared: string[], revision}.
 export type ControllerKind = "classic" | "one-chat";
@@ -253,22 +253,70 @@ export function oneChatLaneIds(team: ControllerTeam | null | undefined): string[
 }
 
 export const revertLabel = (count: number): string =>
-  `Project back to classic · ${count} One Chat ${count === 1 ? "lane" : "lanes"}`;
+  `Revert project controller… · ${count} One Chat ${count === 1 ? "lane" : "lanes"}`;
 
-export type RevertResult = { ok: true; reverted: string[] } | { ok: false; error: string };
+/** What the revert control offers: enabled whenever the server has something to clear (a lane override or a one-chat default). */
+export function revertState(team: ControllerTeam | null | undefined, name: string): { count: number; enabled: boolean; title: string } {
+  const count = oneChatLaneIds(team).length;
+  const overrides = Array.isArray(team?.lanes) ? team.lanes.filter(l => l && l.controller !== undefined).length : 0;
+  const enabled = count > 0 || overrides > 0 || team?.controller === "one-chat";
+  const title = count > 0
+    ? `Puts ${name} back on the classic controller: ${count} One Chat ${count === 1 ? "lane goes" : "lanes go"} classic. Asks first.`
+    : enabled ? `${name} has no One Chat lanes, but its project default or lane overrides still name a controller. Reverting clears them. Asks first.`
+      : `${name} is already on the classic controller`;
+  return { count, enabled, title };
+}
 
-/** One tap: every lane of `teamId` back to classic in one server write. A stale `revision` (40-hex or "none") is a 409. */
-export async function revertProjectToClassic(teamId: string, revision?: string, fetchImpl: typeof fetch = fetch): Promise<RevertResult> {
-  const guard = revision && /^(?:[0-9a-f]{40}|none)$/i.test(revision) ? { revision } : {};
+/** The confirmation text: count and effect, so the owner sees what one tap changes. */
+export const revertConfirmText = (name: string, count: number): string =>
+  `Revert ${name} to the classic controller? ${count} One Chat ${count === 1 ? "lane goes" : "lanes go"} back to classic: the project default becomes classic and every lane override is cleared.`;
+
+export type RevertResult = { ok: true; reverted: string[]; cleared: string[]; revision: string | null } | { ok: false; error: string };
+
+/** Success copy from the server's answer: `reverted` lanes changed controller, `cleared` overrides were removed. */
+export function revertNote(result: { reverted: string[]; cleared: string[] }): string {
+  const n = (k: number, one: string, many: string) => `${k} ${k === 1 ? one : many}`;
+  if (result.reverted.length) {
+    const extra = result.cleared.length ? `; ${n(result.cleared.length, "lane override", "lane overrides")} cleared` : "";
+    return `${n(result.reverted.length, "lane", "lanes")} back to classic${extra}`;
+  }
+  if (result.cleared.length) return `${n(result.cleared.length, "lane override", "lane overrides")} cleared; all lanes classic`;
+  return "Already classic";
+}
+
+const isRevision = (revision: unknown): revision is string => typeof revision === "string" && /^(?:[0-9a-f]{40}|none)$/i.test(revision);
+
+export type RevertDeps = {
+  /** The registry revision this UI last saw. */
+  revision: () => string | undefined;
+  /** Re-read the registry (refreshTeams) so `revision()` is the server's. */
+  refresh: () => Promise<unknown>;
+  fetchImpl?: typeof fetch;
+};
+
+/**
+ * One tap: every lane of `teamId` back to classic in one server write. The write always carries the revision guard:
+ * an unusable revision (e.g. "unknown" before the first GET) refreshes first, and a still-unusable one sends nothing.
+ * A stale revision is a 409.
+ */
+export async function revertProjectToClassic(teamId: string, deps: RevertDeps): Promise<RevertResult> {
+  const fetchImpl = deps.fetchImpl ?? fetch;
+  let revision = deps.revision();
+  if (!isRevision(revision)) {
+    try { await deps.refresh(); } catch { /* fall through to the check below */ }
+    revision = deps.revision();
+  }
+  if (!isRevision(revision)) return { ok: false, error: "Couldn't read the current project settings, so nothing was changed. Try again in a moment." };
   try {
     const res = await fetchImpl("/api/teams", {
       method: "PATCH", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ op: "revertAllControllers", teamId, ...guard }),
+      body: JSON.stringify({ op: "revertAllControllers", teamId, revision }),
     });
-    const body = await res.json().catch(() => null) as { error?: unknown; reverted?: unknown } | null;
+    const body = await res.json().catch(() => null) as { error?: unknown; reverted?: unknown; cleared?: unknown; revision?: unknown } | null;
     if (res.status === 409) return { ok: false, error: "Project settings changed. Check the latest and try again." };
     if (!res.ok) return { ok: false, error: typeof body?.error === "string" ? body.error : `HTTP ${res.status}` };
-    return { ok: true, reverted: Array.isArray(body?.reverted) ? body.reverted.filter((id): id is string => typeof id === "string") : [] };
+    const ids = (v: unknown) => Array.isArray(v) ? v.filter((id): id is string => typeof id === "string") : [];
+    return { ok: true, reverted: ids(body?.reverted), cleared: ids(body?.cleared), revision: isRevision(body?.revision) ? body.revision : null };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }

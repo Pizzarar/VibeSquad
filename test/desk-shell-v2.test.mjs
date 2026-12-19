@@ -191,38 +191,93 @@ test("Hold Lane on Home is scoped to the selected card's project (same lane id i
   assert.equal(holdTargets(both, { projectId: null, laneId: null, workId: null }).lane.disabled, "Open a lane or select a card first");
 });
 
-import { oneChatLaneIds, revertLabel, revertProjectToClassic } from "../src/shellV2Logic.ts";
+import { oneChatLaneIds, revertConfirmText, revertLabel, revertNote, revertProjectToClassic, revertState } from "../src/shellV2Logic.ts";
 
 test("One Chat W2-6: lane count follows lane override, then Squad default, and counts case-duplicate ids once", () => {
   assert.deepEqual(oneChatLaneIds(null), []);
   assert.deepEqual(oneChatLaneIds({ id: "p", lanes: [{ id: "a" }, { id: "b", controller: "one-chat" }] }), ["b"]);
   assert.deepEqual(oneChatLaneIds({ id: "p", controller: "one-chat", lanes: [{ id: "a" }, { id: "b", controller: "classic" }, { id: "c", controller: "bogus" }] }), ["a", "c"]);
   assert.deepEqual(oneChatLaneIds({ id: "p", controller: "one-chat", lanes: [{ id: "a" }, { id: "A" }] }), ["a"]);
-  assert.equal(revertLabel(1), "Project back to classic · 1 One Chat lane");
-  assert.equal(revertLabel(3), "Project back to classic · 3 One Chat lanes");
+  // The label is the project-settings action, never the shell toggle "Back to Classic".
+  assert.equal(revertLabel(1), "Revert project controller… · 1 One Chat lane");
+  assert.equal(revertLabel(3), "Revert project controller… · 3 One Chat lanes");
+  assert.doesNotMatch(revertLabel(3), /back to classic/i);
 });
 
-test("One Chat W2-6: revert posts revertAllControllers with a well-formed revision guard and maps failures", async () => {
+test("One Chat W2-6: the control is enabled whenever the server has something to clear, with a matching title", () => {
+  assert.deepEqual(revertState({ id: "p", lanes: [{ id: "a" }] }, "P").enabled, false);
+  assert.match(revertState({ id: "p", lanes: [{ id: "a" }] }, "P").title, /already on the classic controller/);
+  assert.equal(revertState(undefined, "P").enabled, false);
+  // Count 0 but the project default is still one-chat (every lane pinned classic): the server clears it, so enabled.
+  const pinned = revertState({ id: "p", controller: "one-chat", lanes: [{ id: "a", controller: "classic" }] }, "P");
+  assert.deepEqual([pinned.count, pinned.enabled], [0, true]);
+  assert.match(pinned.title, /no One Chat lanes, but .*clears them/);
+  // Count 0, default classic, but a stale classic override: still something to clear.
+  assert.equal(revertState({ id: "p", lanes: [{ id: "a", controller: "classic" }] }, "P").enabled, true);
+  const live = revertState({ id: "p", lanes: [{ id: "a", controller: "one-chat" }, { id: "b", controller: "one-chat" }] }, "P");
+  assert.deepEqual([live.count, live.enabled], [2, true]);
+  assert.match(live.title, /2 One Chat lanes go classic\. Asks first\./);
+  assert.equal(revertConfirmText("Studio", 2),
+    "Revert Studio to the classic controller? 2 One Chat lanes go back to classic: the project default becomes classic and every lane override is cleared.");
+  assert.match(revertConfirmText("Studio", 1), /1 One Chat lane goes back/);
+});
+
+test("One Chat W2-6: success copy follows the server's reverted and cleared lists", () => {
+  assert.equal(revertNote({ reverted: ["a", "b"], cleared: [] }), "2 lanes back to classic");
+  assert.equal(revertNote({ reverted: ["a"], cleared: ["a", "b"] }), "1 lane back to classic; 2 lane overrides cleared");
+  // Overrides cleared but no lane changed controller: never "Already classic".
+  assert.equal(revertNote({ reverted: [], cleared: ["b"] }), "1 lane override cleared; all lanes classic");
+  assert.equal(revertNote({ reverted: [], cleared: [] }), "Already classic");
+});
+
+test("One Chat W2-6: revert always sends the revision guard and maps failures", async () => {
   const sha = "a".repeat(40);
+  const sha2 = "b".repeat(40);
   const calls = [];
   const reply = (status, body) => async (url, init) => { calls.push({ url, init }); return { ok: status < 300, status, json: async () => body }; };
-  const ok = await revertProjectToClassic("studio", sha, reply(200, { ok: true, teamId: "studio", reverted: ["a", "b"], cleared: [], revision: sha }));
-  assert.deepEqual(ok, { ok: true, reverted: ["a", "b"] });
+  const deps = (revision, fetchImpl, refresh = async () => {}) => ({ revision: () => revision, refresh, fetchImpl });
+  const ok = await revertProjectToClassic("studio", deps(sha, reply(200, { ok: true, teamId: "studio", reverted: ["a", "b"], cleared: ["b"], revision: sha2 })));
+  assert.deepEqual(ok, { ok: true, reverted: ["a", "b"], cleared: ["b"], revision: sha2 });
   assert.equal(calls[0].url, "/api/teams");
   assert.equal(calls[0].init.method, "PATCH");
   assert.deepEqual(JSON.parse(calls[0].init.body), { op: "revertAllControllers", teamId: "studio", revision: sha });
-  await revertProjectToClassic("studio", "unknown", reply(200, { reverted: [] }));
-  assert.deepEqual(JSON.parse(calls[1].init.body), { op: "revertAllControllers", teamId: "studio" });
-  const stale = await revertProjectToClassic("studio", sha, reply(409, { error: "teams.json changed" }));
+  const stale = await revertProjectToClassic("studio", deps(sha, reply(409, { error: "teams.json changed" })));
   assert.equal(stale.ok, false);
   assert.match(stale.error, /changed/);
-  assert.deepEqual(await revertProjectToClassic("x", undefined, reply(404, { error: "unknown team" })), { ok: false, error: "unknown team" });
-  assert.deepEqual(await revertProjectToClassic("x", undefined, async () => { throw new Error("offline"); }), { ok: false, error: "offline" });
+  assert.deepEqual(await revertProjectToClassic("x", deps("none", reply(404, { error: "unknown team" }))), { ok: false, error: "unknown team" });
+  assert.deepEqual(await revertProjectToClassic("x", deps(sha, async () => { throw new Error("offline"); })), { ok: false, error: "offline" });
+  // A response without a usable revision is still a success; the caller just has nothing to adopt.
+  assert.deepEqual(await revertProjectToClassic("x", deps(sha, reply(200, { reverted: [], cleared: [] }))), { ok: true, reverted: [], cleared: [], revision: null });
 });
 
-test("One Chat W2-6: the shell header wires the revert control for the owner with a selected project only", () => {
+test("One Chat W2-6: an unusable revision refreshes first and never sends an unguarded write", async () => {
+  const sha = "c".repeat(40);
+  const sent = [];
+  const fetchImpl = async (url, init) => { sent.push(JSON.parse(init.body)); return { ok: true, status: 200, json: async () => ({ reverted: [], cleared: [], revision: sha }) }; };
+  // "unknown" (before the first GET) -> refresh lands a real revision -> the write carries it.
+  let revision = "unknown";
+  let refreshes = 0;
+  const fixed = await revertProjectToClassic("studio", { revision: () => revision, refresh: async () => { refreshes++; revision = sha; }, fetchImpl });
+  assert.equal(fixed.ok, true);
+  assert.equal(refreshes, 1);
+  assert.deepEqual(sent, [{ op: "revertAllControllers", teamId: "studio", revision: sha }]);
+  // Still unusable after the refresh (or the refresh throws): blocked with a clear message, nothing sent.
+  for (const refresh of [async () => {}, async () => { throw new Error("offline"); }]) {
+    const blocked = await revertProjectToClassic("studio", { revision: () => "unknown", refresh, fetchImpl });
+    assert.equal(blocked.ok, false);
+    assert.match(blocked.error, /nothing was changed/);
+  }
+  assert.equal(sent.length, 1);
+});
+
+test("One Chat W2-6: the shell header wires a confirmed, focus-safe revert for the owner with a selected project only", () => {
   const src = readFileSync(new URL("../src/BoringShellV2.tsx", import.meta.url), "utf8");
   assert.match(src, /\{owner && project && <RevertToClassic key=\{project\.id\} project=\{project\} \/>\}/);
-  assert.match(src, /data-testid="shell-v2-revert-classic"[^>]*disabled=\{busy \|\| count === 0\}/);
-  assert.match(src, /revertProjectToClassic\(project\.id, snapshotTeams\(\)\.revision\)/);
+  assert.match(src, /data-testid="shell-v2-revert-classic"[^>]*\n?[^>]*disabled=\{busy \|\| !enabled\}/);
+  // The trigger only opens the confirm; only the confirm's yes button writes.
+  assert.match(src, /role="alertdialog"[^>]*data-testid="shell-v2-revert-confirm"/);
+  assert.match(src, /data-testid="shell-v2-revert-yes" onClick=\{\(\) => void run\(\)\}/);
+  assert.match(src, /aria-busy=\{busy \|\| undefined\}/);
+  assert.match(src, /revertProjectToClassic\(project\.id, \{ revision: \(\) => snapshotTeams\(\)\.revision, refresh: refreshTeams \}\)/);
+  assert.match(src, /applyControllerRevert\(project\.id, result\.revision\)/);
 });

@@ -213,6 +213,32 @@ export const snapshotTeams = (): TeamsSnapshot => ({ teams: TEAMS, revision: tea
 export type TeamsUpdater = (cur: TeamDef[]) => TeamDef[];
 
 /**
+ * One Chat W2-6: the server committed revertAllControllers for `teamId` at `revision`. Mirror that write locally (team
+ * default -> classic, lane overrides dropped) and adopt the revision, so the next write is guarded against the file
+ * we just wrote even if the follow-up refreshTeams fails. The revision is only adopted together with the matching
+ * teams, never alone: a fresh revision over stale teams would let a later PUT write the old controllers back.
+ */
+export function applyControllerRevert(teamId: string, revision: string): void {
+  const key = teamId.toLowerCase();
+  const revert = (teams: TeamDef[]): TeamDef[] => teams.map((team) => {
+    if (team.id.toLowerCase() !== key) return team;
+    const lanes = Array.isArray(team.lanes)
+      ? team.lanes.map((lane) => {
+        if (!lane || lane.controller === undefined) return lane;
+        const { controller: _drop, ...rest } = lane;
+        return rest as LaneDef;
+      })
+      : team.lanes;
+    return { ...team, controller: "classic", lanes };
+  });
+  // An in-flight refresh started before the write carries the old file: it must not land over this.
+  saveSeq++;
+  registryFile = { ...registryFile, teams: revert(registryFile.teams), revision };
+  teamsRevision = revision;
+  applyLocal(revert(TEAMS));
+}
+
+/**
  * Save locally and to the shared teams registry (the same file the CLI and plugin read). Pass an updater to
  * have it re-run on the fresh file if someone else wrote it first. A plain array is merged onto the fresh
  * file (only the teams and lanes this edit touched win); its base is the live TEAMS unless the caller edited
