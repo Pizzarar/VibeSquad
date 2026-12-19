@@ -99,7 +99,7 @@ test('unified Grok login discovery checks presence without decoding the CLI sess
 });
 
 // Scripted ACP peer using a private fake home, without CLI resolution or network access.
-function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7', roleModes = ASK, tools = FIXTURE_TOOLS, env: extraEnv = {} } = {}) {
+function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7', roleModes = ASK, tools = FIXTURE_TOOLS, env: extraEnv = {}, platform = 'linux' } = {}) {
   const home = mkdtempSync(join(tmpdir(), 'vs-grok-peer-'));
   t.after(() => rmSync(home, { recursive: true, force: true }));
   const file = writeGrokLogin(home);
@@ -148,7 +148,7 @@ function fixture(t, { mode = 'ask', confirmation = 'update', current = 'grok-4.7
     });
     return child;
   };
-  const adapter = createAcpAdapter({ provider: 'grok', spawnImpl, resolved: { file: 'grok', args: [] }, roleModes });
+  const adapter = createAcpAdapter({ provider: 'grok', spawnImpl, resolved: { file: 'grok', args: [] }, roleModes, platform });
   const start = (meta, model) => adapter.start({
     cwd: home, env: { ...base, HOME: home, USERPROFILE: home, ...extraEnv }, meta, model,
     emit(type, data) { events.push({ type, ...data }); }, onExit() {},
@@ -340,8 +340,27 @@ test('Grok Review in default mode allows reads and tests, denies edits, checkout
     { kind: 'execute', title: 'run_terminal_command', rawInput: { command: 'rm -rf server' } },
     { kind: 'edit', title: 'ApplyPatchInput' },
     { kind: 'write', title: 'write_file', rawInput: { path: 'x.js' } },
+    // 1219C-G review M1: only read/search/execute kinds are granted; a missing tool call or an unknown kind is denied.
+    undefined, {}, { kind: 'unknown', title: 'future_tool' }, { kind: 'fetch', title: 'web' }, { kind: 'other', title: 'x' },
+    { title: 'run_terminal_command', rawInput: { command: 'git status' } },
+    // L2: every command shape the tool-call log reads is judged; an execute with no readable command is denied.
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { CommandLine: 'git commit -am x' } },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { cmd: 'echo x > out.txt' } },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: 'git reset --hard' },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { command: ['git', 'checkout', '-b', 'x'] } },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: {} },
+    { kind: 'execute', title: 'run_terminal_command' },
+    { kind: 'execute', name: 'read_file', title: 'run_terminal_command', rawInput: { command: 'git fetch origin' } },
+    { kind: 'read', title: 'write_file', rawInput: { path: 'x.js' } },
   ];
-  const allowed = 4;
+  // Reads also allowed in the other command shapes (listed after the denials so the split stays a prefix check).
+  tools.unshift(
+    { kind: 'search', title: 'grep', rawInput: { pattern: 'x' } },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { CommandLine: 'git log -3' } },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: 'git diff HEAD' },
+    { kind: 'execute', title: 'run_terminal_command', rawInput: { command: ['git', 'show', 'HEAD:a b'] } },
+  );
+  const allowed = 8;
   const { start, messages, events, home } = fixture(t, { roleModes: null, tools });
   assert.equal(git(home, ['init', '-q']).status, 0);
   const handle = start(review);
@@ -357,6 +376,31 @@ test('Grok Review in default mode allows reads and tests, denies edits, checkout
   assert.ok(warnings.some(w => /refused `git commit`/.test(w)), warnings.join('\n'));
   assert.ok(warnings.some(w => /cannot edit files/.test(w)));
   assert.ok(warnings.some(w => /cannot write inside a checkout/.test(w)));
+  assert.ok(warnings.some(w => /refused a `missing` tool request/.test(w)), warnings.join('\n'));
+  assert.ok(warnings.some(w => /refused a `unknown` tool request/.test(w)));
+  assert.ok(warnings.some(w => /no readable command/.test(w)));
+  for (const label of ['git reset', 'git checkout', 'git fetch']) assert.ok(warnings.some(w => w.includes(`refused \`${label}`)), label);
+});
+
+test('Grok Review on win32 stays in the strict ask path (no git shim there)', async t => {
+  const { start, messages, events } = fixture(t, { roleModes: null, platform: 'win32' });
+  const handle = start(review);
+  t.after(() => handle.kill());
+  handle.send('review');
+  await handle.ready;
+  await new Promise(resolve => setTimeout(resolve, 50));
+  assert.equal(messages.find(m => m.method === 'session/set_mode')?.params.modeId, 'ask');
+  const answers = messages.filter(m => !m.method && m.result?.outcome).map(m => m.result.outcome);
+  assert.equal(answers.length, FIXTURE_TOOLS.length);
+  assert.ok(answers.every(a => a.outcome === 'cancelled'));
+  assert.ok(events.some(e => e.type === 'warning' && /cannot grant ACP tool permissions/.test(e.message)));
+  // Control: the same fixture on linux runs default mode and sends no set_mode.
+  const linux = fixture(t, { roleModes: null, tools: [] });
+  const other = linux.start(review);
+  t.after(() => other.kill());
+  other.send('review');
+  await other.ready;
+  assert.ok(!linux.messages.some(m => m.method === 'session/set_mode'));
 });
 
 test('a git commit from Grok Review is refused by the worker git shim, even in a linked worktree', async t => {
@@ -376,35 +420,68 @@ test('a git commit from Grok Review is refused by the worker git shim, even in a
   const commit = git(wt, ['commit', '--allow-empty', '-m', 'review edit'], env);
   assert.equal(commit.status, 128);
   assert.match(commit.stderr, /vs review read-only: refused `git commit`/);
-  for (const args of [['add', '-A'], ['branch', 'x'], ['tag', 'v1'], ['stash'], ['push', 'origin', 'HEAD']]) {
+  for (const args of [['add', '-A'], ['branch', 'x'], ['tag', 'v1'], ['stash'], ['push', 'origin', 'HEAD'], ['reset'],
+    ['reset', 'HEAD'], ['checkout', '-b', 'feat'], ['switch', '-c', 'feat2'], ['update-ref', 'refs/tags/x', 'HEAD'],
+    ['fetch', 'origin'], ['-c', 'core.pager=touch /x', 'log']]) {
     const r = git(wt, args, env);
     assert.equal(r.status, 128, args.join(' '));
     assert.match(r.stderr, /vs review read-only/, args.join(' '));
   }
-  for (const args of [['status', '--short'], ['log', '--oneline'], ['branch', '--show-current'], ['diff', 'HEAD'], ['config', 'user.name']]) {
+  for (const args of [['status', '--short'], ['log', '--oneline'], ['branch', '--show-current'], ['diff', 'HEAD'], ['config', 'user.name'],
+    ['rev-parse', 'HEAD'], ['-C', '.', 'ls-files'], ['-c', 'color.ui=never', 'show', '--stat']]) {
     assert.ok([0, 1].includes(git(wt, args, env).status), args.join(' '));
     assert.doesNotMatch(git(wt, args, env).stderr, /vs review read-only/, args.join(' '));
   }
   assert.equal(git(wt, ['log', '--oneline'], env).stdout.trim().split('\n').length, 1);
+  assert.equal(git(wt, ['for-each-ref', '--format=%(refname)', 'refs/tags'], env).stdout, '', 'no tag was written');
+  assert.equal(git(wt, ['rev-parse', '--abbrev-ref', 'HEAD'], env).stdout.trim(), 'wt', 'HEAD did not move');
   // Control: the same worker without the read-only flag may commit in its linked worktree (R17 only guards main).
   const writer = { ...env };
   delete writer.VS_GIT_READ_ONLY;
   assert.equal(git(wt, ['commit', '-q', '--allow-empty', '-m', 'writer'], writer).status, 0);
 });
 
-test('readOnlyGitWrite labels git writes and passes reads', () => {
+test('readOnlyGitWrite is a fail-closed allowlist: writes, fetch and plumbing refused, reads pass', () => {
   const lookup = () => null;
-  const label = argv => readOnlyGitWrite(argv, { cwd: tmpdir(), env: {}, lookup });
+  const label = (argv, opts = {}) => readOnlyGitWrite(argv, { cwd: tmpdir(), env: {}, lookup, ...opts });
   for (const argv of [['commit', '-m', 'x'], ['add', '.'], ['push'], ['reset', '--hard'], ['stash'], ['branch', 'new'],
     ['branch', '-D', 'old'], ['tag', 'v1'], ['tag', '-d', 'v1'], ['config', 'user.name', 'x'], ['config', '--unset', 'x'],
     ['worktree', 'add', 'x'], ['remote', 'add', 'o', 'u'], ['notes', 'add'], ['symbolic-ref', 'HEAD', 'refs/heads/x'],
-    ['hash-object', '-w', 'f'], ['-C', 'x', 'merge', 'y'], ['rebase', 'main'], ['cherry-pick', 'a']]) {
+    ['hash-object', '-w', 'f'], ['-C', 'x', 'merge', 'y'], ['rebase', 'main'], ['cherry-pick', 'a'],
+    // 1219C-G review H1/L1: the R17 leftovers and plumbing.
+    ['reset'], ['reset', 'HEAD'], ['reset', '--', 'a'], ['checkout', '-b', 'feat'], ['checkout', 'master'], ['checkout', '--', 'a'],
+    ['switch', 'master'], ['switch', '-c', 'x'], ['update-ref', 'refs/tags/x', 'abc'], ['update-ref', 'refs/notes/x', 'abc'],
+    ['fetch'], ['fetch', 'origin'], ['pull'], ['commit-tree', 'abc', '-m', 'x'], ['hash-object', '-tw', 'f'],
+    ['update-index', '--add', 'f'], ['read-tree', 'HEAD'], ['write-tree'], ['notes', 'list'], ['replace', 'a', 'b'], ['gc'],
+    ['prune'], ['restore', 'a'], ['clean', '-n'], ['am'], ['apply', 'p'], ['init'], ['clone', 'u'], ['fsck', '--lost-found'],
+    ['format-patch', '-1'], ['archive', '-o', 'x.zip', 'HEAD'], ['ls-remote', '--upload-pack=touch x', 'o'], ['submodule', 'update'],
+    ['worktree', 'remove', 'x'], ['stash', 'drop'], ['stash', 'pop'], ['reflog', 'expire', '--all'], ['reflog', 'delete', 'x'],
+    ['remote', '-v', 'add', 'o', 'u'], ['remote', 'set-url', 'o', 'u'], ['config', 'edit'], ['config', '-e'], ['config', 'set', 'a.b', 'c'],
+    ['config', '--add', 'a.b', 'c'], ['config', 'unset', 'a.b'], ['symbolic-ref', '-d', 'HEAD'], ['bisect', 'start'],
+    ['log', '--output=x'], ['diff', '--output', 'x'], ['grep', '-O', 'x'], ['grep', '--open-files-in-pager=vi', 'x'],
+    ['-c', 'core.pager=touch x', 'log'], ['-c', 'diff.external=sh', 'diff'], ['-c', 'core.fsmonitor=x', 'status'],
+    ['-c', 'alias.st=status', 'st'], ['--config-env=core.pager=X', 'log'], ['--exec-path=/x', 'status'],
+    ['some-external-tool'], ['lfs', 'push']]) {
     assert.ok(label(argv), argv.join(' '));
   }
   for (const argv of [['status'], ['log', '-3'], ['diff', 'a..b'], ['show', 'HEAD'], ['branch'], ['branch', '-a'],
-    ['branch', '--contains', 'abc'], ['branch', '--show-current'], ['tag', '-l', 'v*'], ['tag'], ['config', 'user.name'],
-    ['config', '--get', 'x'], ['worktree', 'list'], ['remote', '-v'], ['stash', 'list'], ['fetch', 'origin'],
-    ['merge-base', 'a', 'b'], ['rev-parse', 'HEAD'], ['commit', '--help'], ['symbolic-ref', 'HEAD']]) {
+    ['branch', '--contains', 'abc'], ['branch', '--show-current'], ['branch', '-vv'], ['tag', '-l', 'v*'], ['tag'],
+    ['config', 'user.name'], ['config', '--get', 'x.y'], ['config', '--list'], ['config', '-l'], ['config', 'get', 'a.b'],
+    ['worktree', 'list'], ['remote'], ['remote', '-v'], ['remote', 'get-url', 'origin'], ['stash', 'list'], ['stash', 'show'],
+    ['reflog'], ['reflog', 'show', 'HEAD'], ['merge-base', 'a', 'b'], ['rev-parse', 'HEAD'], ['commit', '--help'],
+    ['reset', '-h'], ['symbolic-ref', 'HEAD'], ['symbolic-ref', '--short', 'HEAD'], ['hash-object', 'f'], ['ls-files'],
+    ['ls-tree', 'HEAD'], ['cat-file', '-p', 'HEAD'], ['blame', 'f'], ['grep', '-n', 'x'], ['describe', '--tags'],
+    ['shortlog', '-sn'], ['for-each-ref'], ['show-ref'], ['name-rev', 'HEAD'], ['rev-list', '--count', 'HEAD'],
+    ['diff-tree', '-r', 'HEAD'], ['log', '--oneline', '--output-indicator-new=+'], ['-C', 'sub', 'status'],
+    ['--git-dir=/x/.git', 'log'], ['-c', 'color.ui=never', 'log'], ['-c', 'core.quotepath=false', 'ls-files'],
+    ['--no-pager', 'diff'], ['--version'], []]) {
     assert.equal(label(argv), null, argv.join(' '));
   }
+  // GIT_DIR in the env does not change the verdict; aliases resolve as git does.
+  assert.equal(label(['status'], { env: { GIT_DIR: '/x/.git' } }), null);
+  assert.ok(label(['commit'], { env: { GIT_DIR: '/x/.git' } }));
+  const aliases = { st: 'status -s', ci: 'commit', co: 'checkout', rr: '-c core.pager=x log', sh: '!touch x', up: 'fetch --all' };
+  const aliasLookup = (globals, sub) => aliases[sub] ?? null;
+  assert.equal(label(['st'], { lookup: aliasLookup }), null);
+  for (const sub of ['ci', 'co', 'rr', 'sh', 'up']) assert.ok(label([sub], { lookup: aliasLookup }), sub);
 });

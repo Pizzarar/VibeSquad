@@ -304,13 +304,13 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       const i = args.findIndex(a => ['-c', '-e', '--eval'].includes(a));
       const why = check(at, scriptTargets(i < 0 ? command : args[i + 1] ?? ''));
       if (why) return why;
-    } else if (cmd === 'git' && check === checkSource) {
+    } else if (cmd === 'git' && (check === checkSource || check.gitWrite)) {
       const gitEnv = { ...env };
       for (const key of ['GIT_WORK_TREE', 'GIT_DIR']) {
         if (typeof segEnv[key] === 'string') gitEnv[key] = segEnv[key];
         else delete gitEnv[key];
       }
-      const why = gitRefusal(args, at, gitEnv);
+      const why = check === checkSource ? gitRefusal(args, at, gitEnv) : sourceArgvRefusal(cmd, args, { cwd: at, env: gitEnv, check });
       if (why) return why;
     } else {
       const why = cmd === 'apply_patch' ? check(at, patchPaths(command)) : sourceArgvRefusal(cmd, args, { cwd: at, env, check });
@@ -322,11 +322,23 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
 }
 
 // Normalize native edit tools and ACP permission requests for both policies.
+// The shell command of an execute/Bash tool call in every shape the ACP tool-call log reads (runner/adapters/acp.mjs
+// tool_call: command, CommandLine, cmd, a bare string rawInput); an argv array is shell-quoted. null when none is readable.
+export function toolCommandText(tool) {
+  const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput;
+  if (typeof input === 'string') return input.trim() ? input : null;
+  const raw = input?.command ?? input?.CommandLine ?? input?.cmd;
+  if (Array.isArray(raw) && raw.length && raw.every((w) => typeof w === 'string')) {
+    return raw.map((w) => (/^[\w@%+=:,./-]+$/.test(w) ? w : `'${w.replaceAll("'", "'\\''")}'`)).join(' ');
+  }
+  return typeof raw === 'string' && raw.trim() ? raw : null;
+}
+
 export function sourceToolRefusal(tool, cwd = process.cwd(), env = process.env, check = checkSource) {
   const input = tool?.tool_input ?? tool?.args ?? tool?.rawInput ?? {};
   const name = tool?.tool_name ?? tool?.name ?? tool?.kind;
   if (name === 'Bash' || name === 'PowerShell' || name === 'execute') {
-    return sourceCommandRefusal(input.command, { cwd, env, powershell: name === 'PowerShell', check });
+    return sourceCommandRefusal(toolCommandText(tool), { cwd, env, powershell: name === 'PowerShell', check });
   }
   if (!/^(write|edit|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|delete|move)$/i.test(name)) return null;
   return check(cwd, [input.file_path, input.notebook_path, input.path, input.Path, input.filePath, input.TargetFile,
@@ -341,16 +353,28 @@ export function workerToolRefusal(tool, cwd = process.cwd(), env = process.env) 
 
 const REVIEW_WRITE_TOOL = /^(edit|delete|move|write|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|search_replace|str_replace|create_file|delete_file)$/i;
 
-// idea-2839: the ACP permission answer for a readOnlyWorker run (Grok Review/Pre-check in default mode). Shell reads and
-// tests run; file edit tools, shell writes into any git checkout (redirects, rm, mv, sed -i ...) and every git write are
+/** ACP tool kinds a readOnlyWorker may be granted (1219C-G review M1). Any other kind, or none, is denied. */
+export const REVIEW_TOOL_KINDS = Object.freeze(['read', 'search', 'execute']);
+
+// idea-2839: the ACP permission answer for a readOnlyWorker run (Grok Review/Pre-check in default mode). Fails closed: only
+// the REVIEW_TOOL_KINDS are granted (a missing tool call or an unknown kind is denied). Shell reads and tests run; file edit
+// tools, shell writes into any git checkout (redirects, rm, mv, sed -i ...) and any git off the read-only allowlist are
 // denied, on top of the worker record guard. Writes outside a checkout (test temp under ~/.cache, /dev/null) stay allowed.
 // Only what reaches session/request_permission is judged: the VS_GIT_READ_ONLY git shim covers git run without asking.
 export function reviewToolRefusal(tool, cwd = process.cwd(), env = process.env) {
+  const kind = tool && typeof tool === 'object' ? (tool.kind ?? tool.tool_name ?? tool.name) : undefined;
+  if (!REVIEW_TOOL_KINDS.includes(kind)) {
+    return `vs review read-only: refused a \`${typeof kind === 'string' && kind ? kind.slice(0, 40) : 'missing'}\` tool request. Review and Pre-check workers may only read, search and run commands.`;
+  }
+  if (kind === 'execute' && !toolCommandText(tool)) {
+    return 'vs review read-only: refused a shell request with no readable command.';
+  }
+  // Judge it as the kind it declares: a tool_name/name beside the kind cannot steer it off the execute check.
+  tool = { ...tool, tool_name: kind };
   const records = workerToolRefusal(tool, cwd, env);
   if (records) return records;
-  const name = tool?.tool_name ?? tool?.name ?? tool?.kind;
-  const title = typeof tool?.title === 'string' ? tool.title : '';
-  if (REVIEW_WRITE_TOOL.test(String(name ?? '')) || REVIEW_WRITE_TOOL.test(title)) {
+  const title = typeof tool.title === 'string' ? tool.title : '';
+  if (REVIEW_WRITE_TOOL.test(title)) {
     return 'vs review read-only: Review and Pre-check workers cannot edit files. Put the finding in your report instead.';
   }
   const inRecords = recordChecker(env);

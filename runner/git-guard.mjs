@@ -796,14 +796,21 @@ export function gitGuardRefusalText(v) {
 
 /** Env flag the ACP adapter sets for readOnlyWorker runs (Grok Review/Pre-check): the PATH shim then refuses every git write. */
 export const GIT_READ_ONLY_ENV = 'VS_GIT_READ_ONLY';
-// Writes classifyGit's destructive labels do not cover. Subcommands with read forms are judged by readOnlyGitWrite below.
-const READ_ONLY_GIT_WRITES = new Set(['add', 'rm', 'mv', 'push', 'apply', 'init', 'clone', 'gc', 'prune', 'repack',
-  'pack-refs', 'update-index', 'read-tree', 'write-tree', 'checkout-index', 'replace', 'filter-branch', 'merge-file',
-  'mergetool', 'submodule', 'bisect', 'fast-import', 'maintenance', 'sparse-checkout', 'lfs']);
-const READ_ONLY_GIT_FORMS = {
-  worktree: ['list'], remote: ['', 'show', 'get-url', '-v', '--verbose'], notes: ['', 'list', 'show'],
-  reflog: ['', 'show', 'exists'], stash: ['list', 'show'],
-};
+/**
+ * Fail closed (1219C-G review H1): the only git a read-only worker runs. READ_ONLY_GIT_SUBS have no form that writes the
+ * index, refs, HEAD, config, objects or work tree (`--output` aside, refused below). READ_ONLY_GIT_FORMS take only the listed
+ * read forms. Everything else is refused: fetch, reset, checkout, switch, update-ref, plumbing, an external git-<x>.
+ */
+export const READ_ONLY_GIT_SUBS = Object.freeze(['status', 'diff', 'log', 'show', 'whatchanged', 'rev-parse', 'rev-list',
+  'ls-files', 'ls-tree', 'cat-file', 'blame', 'annotate', 'grep', 'merge-base', 'describe', 'shortlog', 'for-each-ref',
+  'show-ref', 'name-rev', 'diff-tree', 'diff-index', 'diff-files', 'range-diff', 'show-branch', 'cherry', 'count-objects',
+  'check-ignore', 'check-attr', 'check-ref-format', 'var', 'version']);
+const READ_SUB_SET = new Set(READ_ONLY_GIT_SUBS);
+export const READ_ONLY_GIT_FORMS = Object.freeze(['branch (list forms)', 'tag (list forms)', 'worktree list',
+  'config --get/--get-all/--get-regexp/--list/get/list/<key>', 'stash list/show', 'reflog [show|exists]',
+  'remote [-v]/show/get-url', 'symbolic-ref <name>', 'hash-object (no -w)']);
+// -c keys that never name a command or a write target (core.pager, diff.external, core.fsmonitor, alias.* ... are refused).
+const READ_ONLY_CONFIG_KEY = /^(color(\..+)?|column\..+|core\.(quotepath|abbrev)|log\.[a-z]+|grep\.[a-z]+|i18n\.[a-z]+|advice\.[a-z]+|safe\.directory|diff\.(noprefix|mnemonicprefix|renames|renamelimit|algorithm|context|interhunkcontext|relative|indentheuristic|colormoved|statgraphwidth))$/i;
 const LISTING_VALUE_OPTS = new Set(['--contains', '--no-contains', '--merged', '--no-merged', '--points-at', '--sort', '--format', '--color', '--abbrev', '--column']);
 function listsOnly(args, { mutate, list }) {
   if (args.some((a) => (/^-[A-Za-z]+$/.test(a) && [...a.slice(1)].some((c) => mutate.short.includes(c))) ||
@@ -816,34 +823,66 @@ function listsOnly(args, { mutate, list }) {
   }
   return !pos.length || args.some((a) => list.includes(a.split('=')[0]));
 }
+const READ_FORMS = {
+  branch: (args) => listsOnly(args, { mutate: { short: 'dDmMcCfu', long: ['delete', 'move', 'copy', 'force', 'set-upstream-to', 'unset-upstream', 'edit-description', 'track', 'create-reflog', 'recurse-submodules'] },
+    list: ['-l', '--list', '-a', '--all', '-r', '--remotes', '--show-current', ...LISTING_VALUE_OPTS] }),
+  tag: (args) => listsOnly(args, { mutate: { short: 'dasuFmfe', long: ['delete', 'annotate', 'sign', 'local-user', 'force', 'message', 'file', 'edit', 'create-reflog', 'trailer'] },
+    list: ['-l', '--list', '-v', '--verify', ...LISTING_VALUE_OPTS] }),
+  worktree: (args) => args[0] === 'list',
+  stash: (args) => ['list', 'show'].includes(args[0]),
+  reflog: (args) => !args.length || ['show', 'exists'].includes(args[0]),
+  remote: (args) => ['show', 'get-url'].includes(args[0]) || args.every((a) => a === '-v' || a === '--verbose'),
+  config: (args) => {
+    if (args.some((a) => (/^-[A-Za-z]+$/.test(a) && a.includes('e')) ||
+      ['unset', 'unset-all', 'add', 'replace-all', 'rename-section', 'remove-section', 'edit'].some((n) => longIs(a, n)))) return false;
+    if (['get', 'list'].includes(args[0])) return true;
+    if (args.some((a) => /^--(get|get-all|get-regexp|get-urlmatch|get-color|get-colorbool|list)$/.test(a) || /^-[A-Za-z]*l[A-Za-z]*$/.test(a))) return true;
+    return args.length === 1 && !args[0].startsWith('-') && args[0].includes('.'); // `git config user.name`: a get
+  },
+  'symbolic-ref': (args) => !args.some((a) => /^-[A-Za-z]*d/.test(a) || longIs(a, 'delete') || a === '-m' || longIs(a, 'message')) &&
+    args.filter((a) => !a.startsWith('-')).length === 1,
+  'hash-object': (args) => !args.some((a) => (/^-[A-Za-z]+$/.test(a) && a.includes('w')) || longIs(a, 'write')),
+};
+
+/** The -c / --config-env / --exec-path global option a read-only worker may not pass, as a label, else null. */
+function readOnlyGlobalRefusal(globalWords) {
+  for (let k = 0; k < globalWords.length; k++) {
+    const { text, dynamic } = globalWords[k];
+    if (text === '--config-env' || text.startsWith('--config-env=') || text.startsWith('--exec-path=')) return `git ${text.split('=')[0]}`;
+    if (text !== '-c') continue;
+    const next = globalWords[++k];
+    const key = next && !next.dynamic ? next.text.split('=')[0] : '';
+    if (dynamic || !READ_ONLY_CONFIG_KEY.test(key)) return `git -c ${key || '<dynamic>'}`;
+  }
+  return null;
+}
 
 /**
- * A read-only worker's git classifier: a short label when `git <argv>` may write anything (work tree, index, refs, config,
- * remotes), else null. Unlike the R17 gate this holds in every repo, linked worktrees included. Aliases resolve as git does.
+ * A read-only worker's git classifier: a short label unless `git <argv>` is on the read-only allowlist above, else null.
+ * Holds in every repo, linked worktrees included. Aliases resolve as git does (classifyGit: -C, -c alias.x=, --git-dir,
+ * GIT_DIR, config files); an unresolved or !shell alias, a dynamic subcommand and anything off the list are refused.
  */
 export function readOnlyGitWrite(argv, { cwd = process.cwd(), env = process.env, git = 'git', lookup } = {}) {
   const words = (argv ?? []).map((w) => (typeof w === 'object' ? w : { text: String(w), dynamic: false, quoted: true }));
   const at = resolveHost(cwd);
   lookup ??= (globals, sub) => gitAliasLookup(globals, sub, { cwd: at, env, git });
   const { label, g, unsafeAlias } = classifyGit(words, at, { workTree: env?.GIT_WORK_TREE || null, gitDir: env?.GIT_DIR || null }, { lookup });
-  if (label || unsafeAlias) return label || `git ${g.sub}`;
+  if (unsafeAlias) return label;
   if (g.subDynamic) return 'git <dynamic subcommand>';
+  const globalRefusal = readOnlyGlobalRefusal(g.globalWords);
+  if (globalRefusal) return globalRefusal;
   const { sub, args } = g;
-  if (args[0] === '-h' || args[0] === '--help') return null;
-  if (READ_ONLY_GIT_WRITES.has(sub)) return `git ${sub}`;
-  if (Object.hasOwn(READ_ONLY_GIT_FORMS, sub)) return READ_ONLY_GIT_FORMS[sub].includes(args[0] ?? '') ? null : `git ${sub} ${args[0] ?? ''}`.trim();
-  const ok = {
-    branch: () => listsOnly(args, { mutate: { short: 'dDmMcCfu', long: ['delete', 'move', 'copy', 'force', 'set-upstream-to', 'unset-upstream', 'edit-description', 'track', 'create-reflog'] },
-      list: ['-l', '--list', '-a', '--all', '-r', '--remotes', '--show-current', ...LISTING_VALUE_OPTS] }),
-    tag: () => listsOnly(args, { mutate: { short: 'dasuFmfe', long: ['delete', 'annotate', 'sign', 'local-user', 'force', 'message', 'file', 'edit'] },
-      list: ['-l', '--list', '-v', '--verify', ...LISTING_VALUE_OPTS] }),
-    config: () => !args.some((a) => /^--(unset|unset-all|add|replace-all|rename-section|remove-section|edit)$/.test(a) || a === '-e') &&
-      (args.some((a) => /^--(get|get-all|get-regexp|get-urlmatch|list)$/.test(a) || a === '-l') ||
-      ['get', 'list'].includes(args[0]) || args.filter((a) => !a.startsWith('-')).length === 1),
-    'symbolic-ref': () => !args.some((a) => a === '-d' || longIs(a, 'delete')) && args.filter((a) => !a.startsWith('-')).length < 2,
-    'hash-object': () => !args.includes('-w'),
-  }[sub];
-  return ok && !ok() ? `git ${sub}` : null;
+  if (!sub) return null; // `git --version`, `git -C x`: no subcommand runs
+  if (args[0] === '-h' || (args[0] === '--help' && args.length === 1)) return null;
+  // --output=<file> (diff/log/show family) writes a file wherever it names.
+  if (args.some((a) => longIs(a, 'output'))) return `git ${sub} --output`;
+  if (READ_SUB_SET.has(sub)) {
+    // grep -O / --open-files-in-pager runs a command on the matches.
+    if (sub === 'grep' && args.some((a) => (/^-[A-Za-z]+$/.test(a) && a.includes('O')) || a.startsWith('-O') || longIs(a, 'open-files-in-pager'))) return 'git grep -O';
+    return null;
+  }
+  if (Object.hasOwn(READ_FORMS, sub) && READ_FORMS[sub](args)) return null;
+  return `git ${sub}${args[0] && !args[0].startsWith('-') ? ` ${args[0]}` : ''}`;
 }
 
 /** Refusal text for a read-only worker's git write (`label` from readOnlyGitWrite). */

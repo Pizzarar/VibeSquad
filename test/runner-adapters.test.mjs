@@ -107,8 +107,10 @@ for (const [provider, def] of Object.entries(ACP_PROVIDERS)) {
     const probe = provider === 'codex' && process.platform !== 'win32' ? ['_codex/hooks/list'] : [];
     assert.deepEqual(child.written.map((m) => m.method ?? 'response'), ['initialize', ...probe, 'session/new', 'session/set_model', 'session/prompt', 'response']);
     assert.equal(child.written.at(-3).params.modelId, target);
-    // Grok Review runs default mode (idea-2839): a request with no write in it is answered like any worker's.
-    assert.deepEqual(child.written.at(-1).result, { outcome: { outcome: 'selected', optionId: 'yes' } });
+    // Grok Review runs default mode (idea-2839) but fails closed (1219C-G review M1): a request with no toolCall is denied.
+    assert.deepEqual(child.written.at(-1).result, readOnly
+      ? { outcome: { outcome: 'cancelled' } }
+      : { outcome: { outcome: 'selected', optionId: 'yes' } });
     assert.equal(runner.timeline(id).find((e) => e.type === 'session').model, target);
     runner.cancel(id);
     await tick();

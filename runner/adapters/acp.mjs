@@ -292,7 +292,8 @@ export function stripProviderEnv(provider, env) {
 }
 
 // roleModes: a readOnlyWorker's per-role modes (default PROVIDERS[id].roleModes); tests pin a readOnlyModes role with it.
-export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null } = {}) {
+// platform: tests pin win32, where a readOnlyWorker always runs its strict readOnlyModes mode (no git shim there).
+export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, command, args, mcp = true, mcpPath = mcpServerPath(), resolved, drainFile = null, roleModes = null, platform = process.platform } = {}) {
   const id = PROVIDER_ALIASES[provider] ?? provider;
   const def = ACP_PROVIDERS[id];
   const readOnly = PROVIDERS[id]?.readOnlyWorker;
@@ -320,9 +321,15 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         if (!isWorkerAgent(meta) || !Object.hasOwn(modes, profile)) {
           throw new Error(`${id} requires a Review or Pre-check worker`);
         }
-        meta = { ...meta, acpMode: modes[profile] };
-        strictMode = (PROVIDERS[id].readOnlyModes ?? []).includes(meta.acpMode);
-        env = { ...(env ?? process.env), VS_ROLE: 'worker', [GIT_READ_ONLY_ENV]: '1' };
+        const strictModes = PROVIDERS[id].readOnlyModes ?? [];
+        // win32 (1219C-G review M2): applyGitShim is a no-op there, so the VS_GIT_READ_ONLY layer is absent. Until a
+        // Windows shim exists a readOnlyWorker keeps the strict path (first readOnlyModes mode: no shell permission).
+        if (platform === 'win32' && !strictModes.length) throw new Error(`${id} has no strict read-only mode for Windows`);
+        const winStrict = platform === 'win32' && !strictModes.includes(modes[profile]);
+        meta = { ...meta, acpMode: winStrict ? strictModes[0] : modes[profile] };
+        strictMode = strictModes.includes(meta.acpMode);
+        // GIT_OPTIONAL_LOCKS=0: git status / describe never refresh (rewrite) the index for a read-only worker.
+        env = { ...(env ?? process.env), VS_ROLE: 'worker', [GIT_READ_ONLY_ENV]: '1', GIT_OPTIONAL_LOCKS: '0' };
         stripProviderEnv(id, env);
       }
       if (grok) {
