@@ -178,6 +178,7 @@ export const SECURITY_REVIEW_LINE = "On Tier A work that touches auth, credentia
 export const FINDING_CATEGORIES = Object.freeze(["validation", "docs-scope", "ui", "weak-test", "race-state", "security", "other"]);
 export const VERDICT_LINE_NOTE =
   "Start with exactly one plain verdict line in this exact form: `PASS|FAIL H/M/L <tip>` or `PASS|FAIL H/M/L <base>..<tip>`, where H/M/L are your numeric high/medium/low finding counts (count critical as high) and the target is the full commit SHA you reviewed. Example: `PASS 0/1/2 9c961780f00dfeedbeefcafe0123456789abcdef`. Never omit the target and never replace the counts with words or key=value pairs (no `crit=0 major=0 minor=1`). For plan reviews (including untracked files), use `PASS 0/0/0 plan:<sha256>` or FAIL with the 64 lowercase hex digits from sha256sum on the reviewed file. Put findings on separate lines below. No markdown, suffix, or path in the verdict. " +
+  "Verdict rule: PASS when you have no critical or high findings (H=0); list mediums and lows as follow-ups, they do not fail a review. FAIL only for any critical or high finding, or a medium you judge must block the merge. Never FAIL for lows only (e.g. `FAIL 0/0/2` is wrong: write `PASS 0/0/2`). " +
   "Start each high or medium finding with its number and one category, e.g. `H1 [validation]` or `M1 [race-state]`. Choose from " + FINDING_CATEGORIES.join(" | ") + ".";
 
 /** What a reviewer of this family reviews. */
