@@ -1294,6 +1294,12 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
       {content}
     </DecisionDesk.DecisionDeskWorkspace>
   );
+  const asleepBar = view && activeAsleep && !homeView && (
+    <div className="boring-asleep-bar" data-testid="boring-asleep-bar" role="status">
+      <span>Asleep · Automated wake-ups paused</span>
+      <button type="button" className="boring-asleep-wake" data-testid="boring-asleep-wake-btn" title={`Move ${view.team.name} out of ${view.team.folder ?? "its folder"} to Active (other projects in ${view.team.folder ?? "it"} stay asleep)`} onClick={() => { const prev = view.team.folder; void folderOp({ op: "setTeamFolder", teamId: view.team.id, folder: null }).then((ok) => { if (ok) setLastFolder(view.team.id, prev ?? null); }); }}>Wake project</button>
+    </div>
+  );
   const squadState: "idle" | "busy" = view && !activeAsleep && (view.running ?? 0) > 0 ? "busy" : "idle";
   return (
     <div className="boring-app" data-testid="boring-app" data-squad-state={squadState} data-shell={shellV2 ? "v2" : undefined} data-cockpit={cockpit || undefined}>
@@ -1325,7 +1331,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         projectLabel={shellProjectLabel} owner={owner} feed={schedulerFeed} stages={laneStages} workspace={workspace}
         selected={selectedWork?.workId ?? null} work={selectedWork} setSelected={setShellCardId}
         cockpit={cockpit ? {
-          mainRef, banners,
+          mainRef, banners: <>{banners}{asleepBar}</>,
           lanes: selView?.team.lanes?.map(lane => ({ id: lane.id, name: lane.name || lane.id })) ?? [],
           navigation: <details className="shell-v2-cockpit-menu" onKeyDown={event => {
             if (event.key !== "Escape" || !event.currentTarget.open) return;
@@ -1441,12 +1447,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
             {view && <CrunchToggle key={view.team.id} teamId={view.team.id} variant="boring" showSquad={mode === "decisions" || mode === "usage"} />}
           </div>
         </header>
-        {view && activeAsleep && !homeView && (
-          <div className="boring-asleep-bar" data-testid="boring-asleep-bar" role="status">
-            <span>Asleep · Automated wake-ups paused</span>
-            <button type="button" className="boring-asleep-wake" data-testid="boring-asleep-wake-btn" title={`Move ${view.team.name} out of ${view.team.folder ?? "its folder"} to Active (other projects in ${view.team.folder ?? "it"} stay asleep)`} onClick={() => { const prev = view.team.folder; void folderOp({ op: "setTeamFolder", teamId: view.team.id, folder: null }).then((ok) => { if (ok) setLastFolder(view.team.id, prev ?? null); }); }}>Wake project</button>
-          </div>
-        )}
+        {asleepBar}
         {opening && (
           <div className="boring-opening" data-testid="boring-opening" role="status">Opening agent…</div>
         )}

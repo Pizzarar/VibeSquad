@@ -23,7 +23,7 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
       ask: `Decide item ${n}`, kind: "answer", ts: new Date().toISOString(),
     }));
     const { page } = await openPage({
-      url: baseUrl + "/?demo=1&riff=1&focus=usage",
+      url: baseUrl + "/?demo=1&riff=1&team=vibesquad",
       contextOptions: { viewport: { width: 1920, height: 1080 } },
       initScript: 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2")',
       routeHandlers: [
@@ -31,10 +31,10 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
         ["**/__vibesquad/decisions", route => route.fulfill({ json: { items } })],
       ],
     });
-    const rail = page.getByRole("navigation", { name: "Projects", exact: true });
+    const grid = page.getByTestId("shell-v2-cockpit-grid");
+    const rail = grid.locator(".shell-v2-rail-slot").getByRole("navigation", { name: "Projects", exact: true });
     const slime = rail.getByRole("button", { name: /^SlimeDrift, 2 need you/ });
     const site = rail.getByRole("button", { name: /^Studio site, 0 need you, asleep$/ });
-    await page.getByTestId("usage-review").waitFor();
     await slime.waitFor();
     await site.waitFor();
     assert.equal(await slime.locator(".shell-v2-rail-badge").textContent(), "2");
@@ -43,7 +43,8 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
 
     // Use the real project route and keep the roving focus independent from selection.
     await slime.click();
-    assert.equal(await slime.getAttribute("aria-current"), "true");
+    await page.waitForFunction(() => document.querySelector(".shell-v2-project-rail button[aria-current=true]")?.getAttribute("aria-label")?.startsWith("SlimeDrift"));
+    assert.equal(await slime.evaluate(el => el === document.activeElement), true);
     await slime.press("ArrowDown");
     assert.equal(await site.evaluate(el => el === document.activeElement), true);
     assert.equal(await site.getAttribute("tabindex"), "0");
@@ -52,20 +53,21 @@ test("D-8 rail follows project selection, Decide counts, sleep state and the pho
     await site.press("ArrowUp");
     assert.equal(await slime.evaluate(el => el === document.activeElement), true);
     await site.click();
-    assert.equal(await site.getAttribute("aria-current"), "true");
+    await page.waitForFunction(() => document.querySelector(".shell-v2-project-rail button[aria-current=true]")?.getAttribute("aria-label")?.startsWith("Studio site"));
     assert.equal(await slime.getAttribute("aria-current"), null);
     assert.equal(await page.getByTestId("shell-v2-project").textContent(), "Studio site");
     await page.getByTestId("boring-asleep-bar").waitFor();
 
-    for (const viewport of [{ width: 1920, height: 1080 }, { width: 700, height: 844 }]) {
+    for (const viewport of [{ width: 1920, height: 1080 }, { width: 1280, height: 800 }]) {
       await page.setViewportSize(viewport);
       const railBounds = await rail.boundingBox();
-      const main = await page.getByTestId("boring-main").boundingBox();
-      assert.ok(railBounds.x + railBounds.width <= main.x);
-      assert.ok(main.x + main.width <= viewport.width);
+      const track = await grid.locator(":scope > .shell-v2-track").boundingBox();
+      assert.ok(railBounds.x + railBounds.width <= track.x);
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
       assert.match(await rail.evaluate(el => getComputedStyle(el).paddingBottom), /^8px$/);
     }
+    await page.setViewportSize({ width: 700, height: 844 });
+    assert.equal(await rail.isVisible(), false);
     await page.setViewportSize({ width: 320, height: 844 });
     await page.getByTestId("phone-cockpit").waitFor();
     assert.equal(await page.locator(".shell-v2-project-rail").count(), 0);

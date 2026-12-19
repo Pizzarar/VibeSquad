@@ -326,10 +326,10 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
   const projectHeld = targets.all.held;
   const scope = project?.name ?? "all projects";
   const open = (lane: string, projectId = project?.id) => { if (projectId) onOpenLane(projectId, lane); };
-  const track = <ShellV2PromiseTrack key={project?.id ?? ""} owner={owner} project={project} pending={pending}
+  const track = <ShellV2PromiseTrack key={`track:${project?.id ?? ""}`} owner={owner} project={project} pending={pending}
     feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}
     laneLabel={laneLabel} projectLabel={projectLabel} projectHeld={projectHeld} />;
-  const right = <ShellV2RightStack key={project?.id} projectId={project?.id ?? null} onOpenLane={onOpenLane} />;
+  const right = <ShellV2RightStack key={`right:${project?.id ?? ""}`} projectId={project?.id ?? null} onOpenLane={onOpenLane} />;
   return (<>
     <section className="shell-v2-frame" data-testid="shell-v2-frame" aria-label="Shell v2">
       <header className="shell-v2-header">
@@ -356,7 +356,7 @@ export function BoringShellV2({ project, projectViews, projectFolders, needsProj
     </section>
     {cockpit && project ? <main ref={cockpit.mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
       {cockpit.banners}
-      <ShellV2CockpitGrid key={project.id} projectId={project.id} owner={owner} track={track} right={right}
+      <ShellV2CockpitGrid projectId={project.id} owner={owner} track={track} right={right}
         rail={<ShellV2ProjectRail projects={projectRailItems(projectViews, projectFolders, needsProjectIds, feed.status)} activeId={project?.id ?? null} onProject={onProject} />}
         status={feed.status} work={work} lanes={cockpit.lanes} onOpenLane={onOpenLane} proposal={proposal}
         onRefresh={() => { pending.refresh(); feed.refresh(); }} />

@@ -54,6 +54,21 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     });
     const grid = page.getByTestId("shell-v2-cockpit-grid");
     const inspector = grid.getByTestId("shell-v2-inspector");
+    const stack = grid.getByTestId("shell-v2-right-stack");
+    async function checkComposer(viewportWidth) {
+      const toggle = stack.getByRole("button", { name: "Needs you, Bugs and Overlord" });
+      if (await toggle.isVisible() && await toggle.getAttribute("aria-expanded") === "false") await toggle.click();
+      const chat = stack.getByRole("region", { name: "Overlord chat" });
+      const draft = chat.getByPlaceholder(/^Message /);
+      await draft.waitFor();
+      const textarea = await draft.boundingBox();
+      const bounds = await stack.boundingBox();
+      const queue = await chat.getByRole("button", { name: "Queue", exact: true }).boundingBox();
+      assert.ok(textarea.width >= .75 * bounds.width, `${viewportWidth}px viewport: ${textarea.width}px draft in ${bounds.width}px stack`);
+      assert.ok(queue.x >= bounds.x && queue.x + queue.width <= bounds.x + bounds.width);
+      assert.ok(await stack.evaluate(node => node.scrollWidth <= node.clientWidth));
+      t.diagnostic(`${viewportWidth}px viewport: ${Math.round(textarea.width)}px draft / ${Math.round(bounds.width)}px right column`);
+    }
     const stage = grid.getByTestId("shell-v2-try-monitor");
     const selected = inspector.getByTestId("shell-v2-selected-card");
     await selected.waitFor();
@@ -69,6 +84,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
     await stage.frameLocator("iframe").getByRole("button", { name: "Undo" }).waitFor();
     await stage.getByRole("button", { name: "Approve", exact: true }).waitFor();
     await stage.getByText("Your hits (1)").waitFor();
+    await checkComposer(1920);
     const shots = process.env.VS_TEST_D9_SHOTS;
     if (shots) {
       const dismissLan = page.getByTestId("dismiss-lan-banner-btn");
@@ -85,6 +101,7 @@ test("D-9 project cockpit embeds Try above the Inspector and fits desktop, table
       await page.setViewportSize({ width, height });
       await page.addStyleTag({ content: ".shell-v2-cockpit-grid { padding-inline: 12px; }" });
       await stage.frameLocator("iframe").getByRole("button", { name: "Undo" }).waitFor();
+      if (width === 1280) await checkComposer(width);
       assert.ok(await grid.evaluate(node => node.scrollWidth <= node.clientWidth));
       assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     }
