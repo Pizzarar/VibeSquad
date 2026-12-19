@@ -5,8 +5,18 @@ import { readFileSync } from "node:fs";
 /** Chromium switch that turns off non-proxied UDP for WebRTC: no host/srflx candidates, no STUN, no TURN-over-UDP. */
 export const DESKTOP_WEBRTC_ARG = "--webrtc-ip-handling-policy=disable_non_proxied_udp";
 
-/** wry 0.57.1 default (src/webview2/mod.rs), dropped by wry as soon as additionalBrowserArgs is set. */
-export const WRY_DEFAULT_WEBVIEW2_ARGS = ["--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection"];
+/**
+ * The COMPLETE set of args wry 0.57.1 builds when additionalBrowserArgs is unset (src/webview2/mod.rs:308-336), all of
+ * which it drops once we set our own:
+ *   - "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection": always.
+ *   - "--autoplay-policy=no-user-gesture-required": when attributes.autoplay, which wry defaults to true (lib.rs:881) and
+ *     tauri-runtime-wry 2.12.3 never changes (no with_autoplay call). The alert chime (src/App.tsx) plays without a gesture.
+ *   - "--proxy-server=<scheme>://host:port": only with a window proxyUrl. The config sets none (asserted in the config test).
+ */
+export const WRY_DEFAULT_WEBVIEW2_ARGS = [
+  "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection",
+  "--autoplay-policy=no-user-gesture-required",
+];
 
 const CONF_URL = new URL("../../src-tauri/tauri.conf.json", import.meta.url);
 

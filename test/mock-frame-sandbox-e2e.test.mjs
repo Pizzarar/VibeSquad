@@ -411,13 +411,13 @@ test("WebRTC control (no desktop args): srcdoc child-frame bypass leaks STUN pas
     const version = browser.version();
     console.log("# rtc bypass control:", JSON.stringify(r), "udp packets:", packets, "chromium:", version, "webrtc directive unrecognized:", unrecognized);
     assert.deepEqual(hits, [], "no HTTP request either way");
-    if (packets === 0 && !unrecognized) {
-      console.log(`# ${version} enforces CSP webrtc 'block' itself: control no longer leaks`);
-      return;
-    }
-    // The leak the desktop args must close. Without it, the policy test below would prove nothing.
-    assert.ok(packets > 0, `control should leak STUN (got ${packets} packets, ${JSON.stringify(r)}); a quiet control makes the policy test meaningless`);
+    // POSITIVE control, no escape hatch: without the desktop args the same bypass must visibly leak (a candidate or a
+    // UDP packet), else the policy test below proves nothing. If a future browser starts enforcing CSP webrtc 'block',
+    // this fails on purpose: rebuild the control (e.g. a frame without the mock CSP) rather than passing on silence.
+    assert.equal(r.err, undefined, `control probe errored: ${JSON.stringify(r)}`);
     assert.equal(r.ctor, "ok");
+    const candidates = r.candidates?.length ?? 0;
+    assert.ok(packets > 0 || candidates > 0, `control must leak (got ${packets} UDP packets, ${candidates} candidates, ${JSON.stringify(r)})`);
   } finally {
     await ctx.close().catch(() => {});
   }
@@ -434,6 +434,10 @@ test("WebRTC desktop policy (tauri.conf.json args): bypass mock and plain page g
       console.log(`# rtc bypass + desktop args (${name}):`, JSON.stringify(r), "udp packets:", packets);
       // The child realm still constructs a peer connection: the browser policy, not the JS speed bump, stops it.
       assert.equal(r.ctor, "ok", `${name}: probe must actually reach RTCPeerConnection, got ${JSON.stringify(r)}`);
+      // The whole offer/gather path must run clean: an error after construction (offer, setLocalDescription) would
+      // also yield zero candidates and zero packets without proving the policy.
+      assert.equal(r.err, undefined, `${name}: probe errored after construction: ${JSON.stringify(r)}`);
+      assert.equal(r.state, "complete", `${name}: ICE gathering must finish (with nothing to gather), got ${JSON.stringify(r)}`);
       assert.deepEqual(r.candidates, [], `${name}: no host/srflx/relay candidate may be gathered`);
       assert.equal(packets, 0, `${name}: no UDP packet may reach the fake STUN/TURN server`);
       assert.deepEqual(hits, []);
@@ -442,6 +446,8 @@ test("WebRTC desktop policy (tauri.conf.json args): bypass mock and plain page g
       const { r, packets } = await plainRtc(page, ice);
       console.log(`# rtc plain page + desktop args (${name}):`, JSON.stringify(r), "udp packets:", packets);
       assert.equal(r.ctor, "ok");
+      assert.equal(r.err, undefined, `${name}: plain probe errored: ${JSON.stringify(r)}`);
+      assert.equal(r.state, "complete", `${name}: plain page ICE gathering must finish, got ${JSON.stringify(r)}`);
       assert.deepEqual(r.candidates, [], `${name}: plain page gathers no candidate either`);
       assert.equal(packets, 0);
     }
@@ -462,7 +468,7 @@ test("WebRTC KNOWN GAP under the desktop policy: TURN over TCP still opens a dir
     assert.equal(packets, 0, "still no UDP");
     assert.deepEqual(hits, []);
     if (tcp === 0) return; // closed (browser enforces CSP webrtc, or Chromium dropped direct TURN/TCP)
-    t.todo(`KNOWN GAP (not a pass): ${policyBrowser.version()} with ${DESKTOP_WEBRTC_ARG} still made ${tcp} direct TCP connection(s) to a TURN-over-TCP server named by the mock.`);
+    t.todo(`KNOWN GAP (not a pass; recorded residual accepted by Dra2): ${policyBrowser.version()} with ${DESKTOP_WEBRTC_ARG} still made ${tcp} direct TCP connection(s) to a TURN-over-TCP server named by the mock.`);
   } finally {
     await ctx.close().catch(() => {});
   }
