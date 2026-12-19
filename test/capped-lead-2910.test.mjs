@@ -10,6 +10,7 @@ import test from "node:test";
 import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, createLeadHandoffCoordinator, seedDefaultPack } from "../server/vibesquad-api.mjs";
 import { createIdleLaneKick, kickText } from "../server/idle-lane-kick.mjs";
 import { isProviderOverQuota } from "../server/provider-failover.mjs";
+import { performLeadHandoffHttp, resetLeadHandoffState } from "../server/lead-handoff.mjs";
 
 process.env.VS_DEFAULT_BACKEND = "paseo";
 delete process.env.VS_BACKEND;
@@ -31,6 +32,9 @@ const casLabelsOn = (agentOf) => async (id, { labels, ifLabels }) => {
 };
 
 function harness(t, extraDeps = {}) {
+  // idea-2915 L2: sharedCappedClaims / sharedCappedSettled (and the shared HTTP slots) are process-wide: no test inherits another's.
+  resetLeadHandoffState();
+  t.after(() => resetLeadHandoffState());
   const dir = mkdtempSync(join(tmpdir(), "vs-capped-2910-"));
   const vsHome = join(dir, ".vibesquad");
   const profilesPath = join(vsHome, "profiles.json");
@@ -456,5 +460,52 @@ for (const [what, stamped] of [["a stamped lead keeps its stamp", true], ["a fre
     assert.equal(h.created.length, 0, "the runner's successor is found, never minted twice");
     assert.equal(res.successorId, "succ-runner");
     assert.equal(h.agents.get("lead-m1").labels[STAMP], "1");
+  });
+}
+
+// ---- idea-2915 (Grok rn-afde3e6f2ec2 on 527926ce) ----
+
+// L1: the HTTP route's listAgents (listDaemonAgents) reads a failed daemon read as []. An HTTP evaluateLead on an untimed (legacy)
+// stamp must not read that as "no successor": the successor exists, the roster just could not be read. Kept stamp, no spawn,
+// as token-watch does when its runner roster throws. The control (roster reads, no successor) proves the HTTP path does recover.
+for (const [what, rosterFails, withSucc, expectCreated] of [
+  ["a roster read that fails keeps the stamp and spawns nothing", true, true, 0],
+  ["control: a roster that reads with no successor recovers with one capped successor", false, false, 1],
+]) {
+  test(`idea-2915 L1: HTTP evaluateLead on a stamped capped lead: ${what}`, async (t) => {
+    const h = harness(t);
+    const vsHome = join(h.dir, ".vibesquad");
+    writeFileSync(join(vsHome, "capped-providers.json"), JSON.stringify({ capped: { claude: { reason: "test cap", updatedAt: new Date().toISOString() } } }));
+    const lead = h.addLead("rn-http-lead");
+    lead.labels[STAMP] = "1"; // legacy stamp: no handoff-capped-at, so it reads as old (no open claim window)
+    if (withSucc) {
+      h.agents.set("rn-http-succ", { id: "rn-http-succ", provider: "codex", status: "idle", cwd: h.dir,
+        labels: { role: "lead", team: "vibesquad", lane: "vibesquad", ord: "2", "vs.handoff-from": "rn-http-lead" } });
+    }
+    const created = [];
+    const backend = {
+      async fetchAgents() {
+        if (rosterFails) throw new Error("daemon roster read failed");
+        return { entries: [...h.agents.values()].map((agent) => ({ agent })), pageInfo: { hasMore: false } };
+      },
+      async fetchAgent(id) { return { agent: h.agents.get(id) ?? null }; },
+      async updateAgent(id, { labels }) { const a = h.agents.get(id); if (a) a.labels = { ...a.labels, ...labels }; },
+      async updateLabelsIf(id, op) { return casLabelsOn((x) => h.agents.get(x))(id, op); },
+      async sendAgentPrompt() {},
+      async createAgent(p) {
+        const id = `rn-http-new-${created.length}`;
+        const a = { id, title: p.config?.title, status: "running", cwd: h.dir, labels: { ...p.labels } };
+        created.push(a);
+        h.agents.set(id, a);
+        return a;
+      },
+      async deleteHeartbeat() {},
+    };
+    const res = await performLeadHandoffHttp({ trigger: "auto", agentId: "rn-http-lead", usedTokens: AT_FLAG, agentClient: backend,
+      baseHome: vsHome, profilesPath: join(vsHome, "profiles.json") }, h.dir);
+    assert.equal(res.stage, "capped");
+    assert.equal(created.length, expectCreated, rosterFails ? "an unread roster is unknown, never 'no successor'" : "orphaned stamp recovered");
+    assert.equal(h.agents.get("rn-http-lead").labels[STAMP], "1");
+    if (rosterFails) assert.equal(res.triggered, false);
   });
 }

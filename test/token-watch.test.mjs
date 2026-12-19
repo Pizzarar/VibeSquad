@@ -2,13 +2,18 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import test, { afterEach, beforeEach } from "node:test";
 import { createWork } from "../server/studio-scheduler.mjs";
 import { addWatch, cancelWatch } from "../server/watch-sets.mjs";
 import { startTokenWatcher, BRAINSTORM_WARN_NUDGE, WARN_LABEL } from "../server/token-watch.mjs";
-import { SOFT_FLAG_NUDGE, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt } from "../server/lead-handoff.mjs";
+import { SOFT_FLAG_NUDGE, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT, PROVIDER_PREAMBLE_TOKENS, NON_CLAUDE_LEAD_CAP_RULES, buildSuccessorPrompt, resetLeadHandoffState } from "../server/lead-handoff.mjs";
 
 process.env.VIBESQUAD_IGNORE_HOME_TEAMS = "1";
+
+// idea-2915 L2: lead-handoff keeps process-wide capped claims and shared HTTP slots keyed by lead id; many tests here reuse
+// "rn-lead", so every test starts and ends with that state cleared.
+beforeEach(() => resetLeadHandoffState());
+afterEach(() => resetLeadHandoffState());
 
 const tick = () => new Promise((r) => setTimeout(r, 15));
 
