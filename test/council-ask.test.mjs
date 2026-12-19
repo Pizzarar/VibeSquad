@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { EventEmitter } from "node:events";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, statSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, statSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 
@@ -963,11 +964,25 @@ test("M3: codex-jsonl needs recognized Codex events and a completed turn; anythi
     ["claude-json result", jsonOut("Looks fine.")],
     ["turn.failed after a message", msg + '\n{"type":"turn.failed","error":{"message":"x"}}'],
     ["error event", msg + '\n{"type":"error","message":"x"}\n' + done],
+    // idea-2923 re-review M3: exactly one turn.completed, last, after the reply items.
+    ["turn.completed before the answer", done + "\n" + msg],
+    ["double turn.completed", msg + "\n" + done + "\n" + done],
+    ["a reasoning event after turn.completed", msg + "\n" + done + "\n" + JSON.stringify({ type: "item.completed", item: { type: "reasoning", text: "x" } })],
+    ["a turn.started after turn.completed", msg + "\n" + done + '\n{"type":"turn.started"}'],
+    ["completed with no agent_message", JSON.stringify({ type: "turn.started" }) + "\n" + done],
   ]) {
     const out = council.parseGuestOutput(raw, "codex-jsonl");
     assert.equal(out.text, "", name);
     assert.equal(out.isError, true, name);
   }
+  // A rejected order still meters every completed turn.
+  const twice = council.parseGuestOutput(done + "\n" + msg + "\n" + done, "codex-jsonl");
+  assert.deepEqual({ text: twice.text, isError: twice.isError, inputTokens: twice.inputTokens, outputTokens: twice.outputTokens }, { text: "", isError: true, inputTokens: 10, outputTokens: 4 });
+  // End to end: a turn.completed before the answer is stored as an error with no reply text.
+  behave = (c) => { c.stdout.emit("data", done + "\n" + msg + "\n"); c.emit("exit", 0); };
+  const early = await post({ guest: { provider: "codex", model: "gpt-6.2-sol" } });
+  assert.equal(early.body.ask.status, "error");
+  assert.equal(early.body.ask.text, "");
   // End to end: a codex seat whose stdout is plain text is stored as an error, never as the reply.
   behave = (c) => { c.stdout.emit("data", "I ran a tool and here is the secret file"); c.emit("exit", 0); };
   const r = await post({ guest: { provider: "codex", model: "gpt-6.2-sol" } });
@@ -1008,17 +1023,153 @@ test("M4: the codex seat runs only on the CLI version the proof records (stub bi
   // Other providers' seats are not version-gated.
   assert.equal(council.guestSeats(base).find(s => s.model === OPUS.model).available, true);
   assert.equal(spawns.length, 0);
-  // Read once per resolved binary and TTL, with no shell; a failed read is retried sooner.
   council.clearGuestCliVersionCache();
-  const calls = [];
-  const execImpl = (file, args, options) => { calls.push({ file, args, options }); return probed + "\nextra\n"; };
-  const env = { PATH: stub("ignored") };
-  assert.equal(council.readGuestCliVersion("codex", { env, now: 1000, execImpl }), probed);
-  assert.equal(council.readGuestCliVersion("codex", { env, now: 1000 + council.GUEST_CLI_VERSION_TTL_MS - 1, execImpl }), probed);
-  assert.equal(calls.length, 1);
-  assert.deepEqual(calls[0].args, ["--version"]);
-  assert.equal(calls[0].options.shell, false);
-  assert.equal(council.readGuestCliVersion("codex", { env, now: 1000 + council.GUEST_CLI_VERSION_TTL_MS, execImpl }), probed);
-  assert.equal(calls.length, 2);
+});
+
+// idea-2923 re-review M1/M2: one resolve to a realpath, a probe of that exact file, an identity-keyed cache, and a dispatch
+// that launches the verified realpath (no second PATH lookup).
+const posixOnly = { skip: process.platform === "win32" && "POSIX stub scripts and symlinks" };
+const PROBED = "codex-cli 0.177.3";
+const stubScript = (dir, name, version, extra = "") => {
+  const file = path.join(dir, name);
+  writeFileSync(file, `#!/bin/sh\n[ "$1" = "--version" ] || exit 9\n${extra}echo '${version}'\n`, { mode: 0o755 });
+  return file;
+};
+
+test("M1: the version verdict is keyed on realpath + file identity; an in-place update or a symlink retarget re-probes", posixOnly, async () => {
+  council.clearGuestCliVersionCache();
+  const dir = tmp("vs-codex-id-");
+  const a = stubScript(dir, "codex-a", PROBED);
+  const b = stubScript(dir, "codex-b", "codex-cli 0.178.0");
+  const bin = tmp("vs-codex-bin-");
+  symlinkSync(a, path.join(bin, "codex"));
+  const env = { PATH: bin };
+  let execs = 0;
+  const execImpl = (...args) => { execs++; return execFileSync(...args); };
+  const first = council.verifyGuestCli("codex", { env, allowScript: true, execImpl, now: 1000 });
+  assert.equal(first.version, PROBED);
+  assert.equal(first.file, realpathSync(a));
+  assert.equal(council.verifyGuestCli("codex", { env, allowScript: true, execImpl, now: 2000 }).version, PROBED);
+  assert.equal(execs, 1, "an unchanged file is read once per TTL");
+  // Retarget the symlink: a different realpath, probed fresh.
+  rmSync(path.join(bin, "codex"));
+  symlinkSync(b, path.join(bin, "codex"));
+  const retargeted = council.verifyGuestCli("codex", { env, allowScript: true, execImpl, now: 3000 });
+  assert.deepEqual({ file: retargeted.file, version: retargeted.version }, { file: realpathSync(b), version: "codex-cli 0.178.0" });
+  assert.equal(execs, 2);
+  // Update the probed file in place (same path, new content and size): the cached verdict is dropped.
+  rmSync(path.join(bin, "codex"));
+  symlinkSync(a, path.join(bin, "codex"));
+  assert.equal(council.verifyGuestCli("codex", { env, allowScript: true, execImpl, now: 4000 }).version, PROBED);
+  const execsBefore = execs;
+  stubScript(dir, "codex-a", "codex-cli 0.177.30");
+  assert.equal(council.verifyGuestCli("codex", { env, allowScript: true, execImpl, now: 5000 }).version, "codex-cli 0.177.30");
+  assert.equal(execs, execsBefore + 1);
+  // A file that changes while it is probed is never cached or trusted.
+  const racy = tmp("vs-codex-racy-");
+  const self = stubScript(racy, "codex", PROBED, `printf '\\n# touched\\n' >> "$0"\n`);
+  assert.equal(council.verifyGuestCli("codex", { env: { PATH: racy }, allowScript: true }).reason, "changed");
+  assert.match(readFileSync(self, "utf8"), /# touched/);
+  // TTL expiry re-probes even an unchanged file.
+  const before = execs;
+  council.verifyGuestCli("codex", { env, allowScript: true, execImpl, now: 5000 + council.GUEST_CLI_VERSION_TTL_MS });
+  assert.equal(execs, before + 1);
+  council.clearGuestCliVersionCache();
+});
+
+test("M1: a launcher script or shim is refused in production; only a native file may be verified", posixOnly, () => {
+  council.clearGuestCliVersionCache();
+  const dir = tmp("vs-codex-launcher-");
+  stubScript(dir, "codex", PROBED);
+  let execs = 0;
+  const execImpl = () => { execs++; return PROBED; };
+  assert.deepEqual(council.verifyGuestCli("codex", { env: { PATH: dir }, execImpl }), { reason: "launcher" });
+  // A Windows .cmd shim that resolves to node + a script is refused as well.
+  const win = tmp("vs-codex-win-");
+  writeFileSync(path.join(win, "codex.cmd"), '@"%dp0%\\node_modules\\codex\\bin\\codex.js" %*\r\n');
+  // parseCmdShim joins the shim's backslash path; on this POSIX host that is one file name.
+  writeFileSync(path.join(win, "node_modules\\codex\\bin\\codex.js"), "");
+  assert.deepEqual(council.verifyGuestCli("codex", { env: { PATH: win }, platform: "win32", execImpl }), { reason: "launcher" });
+  assert.equal(execs, 0, "a refused launcher is never executed");
+  // The reason the seat shows is fixed text.
+  const seat = council.guestSeats({ disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true, guestCliVersion: () => null }).find(s => s.model === "gpt-6.2-sol");
+  assert.match(seat.reason, /^unavailable: could not read `codex --version` \(the tools-off proof covers codex-cli 0\.177\.3\)$/);
+  council.clearGuestCliVersionCache();
+});
+
+test("M1: dispatch launches the verified realpath, and a retarget between the seat check and dispatch refuses", posixOnly, async () => {
+  council.clearGuestCliVersionCache();
+  const dir = tmp("vs-codex-dispatch-");
+  const a = stubScript(dir, "codex-a", PROBED);
+  const b = stubScript(dir, "codex-b", "codex-cli 0.178.0");
+  const bin = tmp("vs-codex-dbin-");
+  const link = path.join(bin, "codex");
+  symlinkSync(a, link);
+  const codex = { provider: "codex", model: "gpt-6.2-sol" };
+  const base = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true, guestCliEnv: { PATH: bin } };
+  const done = JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Answer" } }) + "\n" + JSON.stringify({ type: "turn.completed", usage: {} }) + "\n";
+  behave = (c) => { c.stdout.emit("data", done); c.emit("exit", 0); };
+  spawns = [];
+  const ok = await council.runGuestSeat(codex, { capOpts: base, spawnImpl: fakeSpawn, prompt: "x", baseHome: HOME });
+  assert.equal(ok.ok, true, ok.error);
+  assert.equal(spawns.length, 1);
+  assert.equal(spawns[0].file, realpathSync(a), "the verified realpath runs, not a PATH lookup of `codex`");
+  // Retarget after findSeat has verified (and cached) the old target, before runGuestCli dispatches. capOpts.localRoutes is
+  // read once by findSeat's spread and again by runGuestSeat's own registry lookup; the swap fires on the second read.
+  let reads = 0;
+  const swapping = { ...base, get localRoutes() { if (++reads === 2) { rmSync(link); symlinkSync(b, link); } return undefined; } };
+  spawns = [];
+  const refused = await council.runGuestSeat(codex, { capOpts: swapping, spawnImpl: fakeSpawn, prompt: "x" });
+  assert.ok(reads >= 2, "the swap fired between the seat check and dispatch");
+  assert.equal(refused.ok, false);
+  assert.equal(refused.dispatched, false);
+  assert.equal(refused.error, "unavailable: codex-cli 0.178.0 is not the tools-off-probed version (codex-cli 0.177.3); re-probe it (docs/conf-2700-probe/codex-tools-off.txt)");
+  assert.equal(spawns.length, 0, "the swapped executable never got the prompt");
+  // Swap back to a probed-version target with a new identity: dispatch re-verifies and runs the new realpath.
+  rmSync(link);
+  const c = stubScript(dir, "codex-c", PROBED);
+  symlinkSync(c, link);
+  const rerun = await council.runGuestSeat(codex, { capOpts: base, spawnImpl: fakeSpawn, prompt: "x" });
+  assert.equal(rerun.ok, true, rerun.error);
+  assert.equal(spawns[0].file, realpathSync(c));
+  council.clearGuestCliVersionCache();
+});
+
+test("M2: the version probe runs in an isolated home with an allowlisted env and never surfaces raw output", posixOnly, () => {
+  council.clearGuestCliVersionCache();
+  const prevSecret = process.env.VS_TEST_SECRET_TOKEN;
+  process.env.VS_TEST_SECRET_TOKEN = "sk-live-SECRET";
+  try {
+    const dir = tmp("vs-codex-env-");
+    const out = path.join(tmp("vs-codex-envout-"), "env.txt");
+    const file = path.join(dir, "codex");
+    writeFileSync(file, `#!/bin/sh\nenv > '${out}'\npwd >> '${out}'\necho '${PROBED}'\n`, { mode: 0o755 });
+    const env = { PATH: `${dir}:/usr/bin:/bin`, VS_TEST_SECRET_TOKEN: "sk-live-SECRET", OPENAI_API_KEY: "sk-openai", HOME: os.homedir() };
+    const v = council.verifyGuestCli("codex", { env, allowScript: true, spec: PROVIDERS.codex.oneShotGuest });
+    assert.equal(v.version, PROBED);
+    const seen = readFileSync(out, "utf8");
+    assert.doesNotMatch(seen, /SECRET|sk-openai/);
+    const homeLine = seen.split("\n").find(l => l.startsWith("HOME="));
+    assert.match(homeLine, /vs-guest-ver-/);
+    assert.notEqual(homeLine, `HOME=${os.homedir()}`);
+    assert.equal(existsSync(homeLine.slice(5)), false, "the probe home is removed");
+    const keys = seen.split("\n").filter(l => /^[A-Z_][A-Z0-9_]*=/.test(l)).map(l => l.split("=")[0]);
+    for (const k of keys) assert.match(k, /^(?:PATH|HOME|USERPROFILE|TERM|PWD|SHLVL|_|OLDPWD)$/, `unexpected env ${k}`);
+  } finally {
+    if (prevSecret === undefined) delete process.env.VS_TEST_SECRET_TOKEN; else process.env.VS_TEST_SECRET_TOKEN = prevSecret;
+  }
+  // Synthetic sensitive stdout never reaches a seat reason: only a fixed reason or a validated version token.
+  const base = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true };
+  for (const line of ["token=sk-live-SECRET at /home/someone/.codex/auth.json", "codex-cli 0.177.3 sk-live-SECRET", "Error: /root/.codex/config.toml: permission denied"]) {
+    council.clearGuestCliVersionCache();
+    const d = tmp("vs-codex-leak-");
+    writeFileSync(path.join(d, "codex"), `#!/bin/sh\necho '${line}'\necho 'stderr sk-live-SECRET' >&2\n`, { mode: 0o755 });
+    const seat = council.guestSeats({ ...base, guestCliEnv: { PATH: d } }).find(s => s.model === "gpt-6.2-sol");
+    assert.equal(seat.available, false);
+    assert.equal(seat.reason, "unavailable: `codex --version` printed no recognizable version (the tools-off proof covers codex-cli 0.177.3)");
+  }
+  assert.equal(council.guestCliVersionToken("codex-cli 0.177.3\nextra"), "codex-cli 0.177.3");
+  assert.equal(council.guestCliVersionToken("codex-cli 0.178.0-alpha.2"), "codex-cli 0.178.0-alpha.2");
+  for (const bad of ["", "sk-live-SECRET", "codex-cli 0.177.3 /home/x", "a".repeat(40) + " 1.2"]) assert.equal(council.guestCliVersionToken(bad), null, bad);
   council.clearGuestCliVersionCache();
 });

@@ -53,9 +53,10 @@ describe("repo hygiene", () => {
   // /var/home/). JSON-escaped and mixed-slashed forms are caught; a placeholder is skipped only
   // when it ends the username (so "alice.smith" is a real path), and CI/shared OS names (runner,
   // shared, public, ...) plus exact 1-letter placeholders (u, x) and the literal prose token
-  // "env/home/fs" (scripts/ui-overlap/env.mjs:59) are allowed. Only the codex guest's relative
-  // "../home/.codex/" (a sibling temp dir of the guest cwd, idea-2923) is exempt: any other dot-dir is still flagged.
-  const hardcodedHomePath = /(?:[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)|\/Users\/|(?!(?<=env)\/home\/fs(?![A-Za-z0-9._-]))(?!(?<=\.\.)\/home\/\.codex\/)\/home\/)(?!(?:you|user|alice|example|runner|runneradmin|shared|public|u|x)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+/i;
+  // "env/home/fs" (scripts/ui-overlap/env.mjs:59) are allowed. Only the codex guest's exact relative catalog path
+  // "../home/.codex/vs-guest-models.json" (a sibling temp dir of the guest cwd, idea-2923) is exempt: any other path
+  // under ../home/.codex/ (or any other dot-dir) is still flagged.
+  const hardcodedHomePath = /(?:[A-Za-z]:(?:\\{1,2}|\/)Users(?:\\{1,2}|\/)|\/Users\/|(?!(?<=env)\/home\/fs(?![A-Za-z0-9._-]))(?!(?<=\.\.)\/home\/\.codex\/vs-guest-models\.json(?![A-Za-z0-9._\/-]))\/home\/)(?!(?:you|user|alice|example|runner|runneradmin|shared|public|u|x)(?![A-Za-z0-9._-])|<)[A-Za-z0-9._-]+/i;
 
   const parts = [["fu", "gma"], ["au", "bross"], ["gma", "il"], ["escape-from", "-idle"], ["rosser", "logic"], ["192[.]168[.]", "50[.]"], ["100[.]", "83[.]"], ["[.]", "nord"]];
   const personal = new RegExp(parts.map((p) => p.join("")).join("|"), "i");
@@ -135,7 +136,7 @@ describe("repo hygiene", () => {
     assert.doesNotMatch(`env/home/fs`, hardcodedHomePath);
     assert.doesNotMatch(`model_catalog_json="../home/.codex/vs-guest-models.json"`, hardcodedHomePath); // the guest's relative catalog path
     // Only that exact relative path is exempt: an absolute or other dot-dir under /home/ is still flagged.
-    for (const p of [`/home/.codex/auth.json`, `x/home/.codex/y`, `../home/.ssh/id_rsa`, `../home/.codexx/y`, `../home/.codex`, `./home/.codex/y`]) assert.match(p, hardcodedHomePath, p);
+    for (const p of [`/home/.codex/auth.json`, `../home/.codex/auth.json`, `../home/.codex/y`, `../home/.codex/vs-guest-models.json.bak`, `../home/.codex/vs-guest-models.json/x`, `../home/.codex/vs-guest-models.jsonx`, `x/home/.codex/y`, `../home/.ssh/id_rsa`, `../home/.codexx/y`, `../home/.codex`, `./home/.codex/y`]) assert.match(p, hardcodedHomePath, p);
     assert.match(`/home/${realUser}/.codex/auth.json`, hardcodedHomePath); // a real user before the dot-dir still counts
     assert.match(`/home/${realUser}.x/`, hardcodedHomePath);
     assert.doesNotMatch(`/home/x/proj`, hardcodedHomePath);
