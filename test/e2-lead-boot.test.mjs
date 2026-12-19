@@ -241,3 +241,25 @@ test("no validated boundary (missing, stale, invalid): clipped prompt equals the
     assert.equal(count(c, "LONG-BRIEF-TAIL"), 1);
   }
 });
+
+test("binding: offset-only edit to a duplicate heading/body inside a worker title is rejected (full packet and brief)", () => {
+  const brief = "DUP-BODY line\nsecond";
+  const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "e2-bind-"));
+  mkdirSync(join(root, "docs", "brainstorm"), { recursive: true });
+  writeFileSync(join(root, "docs", "brainstorm", "dlane.md"), brief);
+  const o = { lead: { id: "rn-x", title: "Lead" }, teamId: "t", teamName: "T", laneId: "dlane", laneName: "D", rootDir: root };
+  const first = synthesizeHandoffPacket({ ...o, baseHome: mkdtempSync(join(process.env.TMPDIR || tmpdir(), "e2-home-")) });
+  const heading = first.content.match(/## Lane Brainstorm Summary \([^\n]*\)/)[0];
+  const r = synthesizeHandoffPacket({ ...o, baseHome: mkdtempSync(join(process.env.TMPDIR || tmpdir(), "e2-home-")),
+    openWorkers: [{ id: "w1", title: `${heading}\n\n${brief}`, status: "running" }] });
+  const s = r.summarySection;
+  const dupStart = r.content.indexOf(brief);
+  assert.ok(dupStart > 0 && dupStart < s.start, "duplicate occurs earlier in the packet");
+  const moved = { ...s, start: dupStart, end: dupStart + brief.length };
+  const full = render(r.content, "full", "x".repeat(5000));
+  assert.equal(render(r.content, "clipped", "x".repeat(5000), moved), full);
+  assert.ok(!render(r.content, "clipped", undefined, moved).includes("full text omitted here"));
+  assert.ok(render(r.content, "clipped", undefined, s).includes("full text omitted here"));
+  // Recomputing nothing else but swapping the nonce also fails.
+  assert.equal(render(r.content, "clipped", "x".repeat(5000), { ...s, rev: "other" }), full);
+});
