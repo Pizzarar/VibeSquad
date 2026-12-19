@@ -1,3 +1,9 @@
+// E4 (@per, PLAN_PER_E2_E4_ARMS_1219): worker prompt arm `vs.worker_prefix=full|core`.
+// After the start date, only mechanical Implement spawns qualify. Archived and live roster
+// labels persist assignment per work ID or branch. The hook may scan up to 10,000 roster entries.
+// VS_WORKER_PREFIX_ARM accepts full, core, or alternate. A roster assignment takes precedence
+// over full or core. Unset or unknown values disable the experiment and render the full prompt.
+
 import { createHash } from "node:crypto";
 import { legacyProfileRole } from "./legacy-profile-roles.mjs";
 import { normalizeStakes } from "./stakes-ladder.mjs";
@@ -28,7 +34,7 @@ export function decideWorkerPrefix(mode, unit, agents) {
   return createHash("sha256").update(unit).digest()[0] % 2 ? "core" : "full";
 }
 
-const CORE_RULE = /^- R(?:1|4|6|10|11|12|13|17|19)\b/;
+const CORE_RULE = /^- (?:R(?:1|2\/R7|4|6|8|10|11|12|13|17|19)\b|Attribution \(Community Accolades\):)/;
 
 export function coreWorkerRules(layer) {
   return layer.split("\n").filter((line, index) => index === 0 || CORE_RULE.test(line)).join("\n");

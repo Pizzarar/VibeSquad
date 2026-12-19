@@ -573,6 +573,8 @@ export const EVERYONE_LAYER = [
   "- Attribution (Community Accolades): Whenever designing, committing, or releasing parity/plugin-inspired features, record the original plugin/project name and publisher in plans, commits, `CREDITS.md`, and release notes using: \"Implemented <feature> — Thanks to <Plugin/Project> by <Author>\".",
 ].join("\n");
 
+const CORE_WORKER_RULES = coreWorkerRules(EVERYONE_LAYER);
+
 export const WORKER_PACK = [
   "Role: worker.",
   "- Never run `vs log` writes. Put your result (PASS/FAIL, what changed, refs) in your final message; a digest agent logs it for the lead.",
@@ -1760,7 +1762,7 @@ const STORYBOOK_DUTIES = "Storybook duties: Put story content under `studio/narr
 
 export function injectedPrefix(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false, studioEnabled = false, workerPrefixArm = ""): string {
   return [
-    role === "worker" && workerPrefixArm === "core" ? coreWorkerRules(EVERYONE_LAYER) : EVERYONE_LAYER,
+    role === "worker" && workerPrefixArm === "core" ? CORE_WORKER_RULES : EVERYONE_LAYER,
     rolePack(role, cwd, vibeMode, isHub, fromLane),
     studioEnabled && STORYBOOK_DUTIES,
   ].filter(Boolean).join("\n\n");
@@ -4096,8 +4098,10 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           team: spawnTeamId, lane: crunchLane,
           workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID, branch: reqLabels.unit || reqLabels.branch,
         });
-        let workerPrefixArm = "";
-        if (prefixUnit && paseoApi && !rawSysPrompt.includes(EVERYONE_LAYER)) {
+        const renderedArm = rawSysPrompt.includes(EVERYONE_LAYER) ? "full"
+          : rawSysPrompt.includes(CORE_WORKER_RULES) ? "core" : "";
+        let workerPrefixArm = prefixUnit ? renderedArm : "";
+        if (prefixUnit && paseoApi && !renderedArm) {
           try {
             const roster = await workerRoster(paseoApi, true);
             workerPrefixArm = decideWorkerPrefix(workerPrefixMode, prefixUnit, roster.values());
@@ -4106,7 +4110,8 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
         // Re-evaluate carried labels on retries, including when the experiment is disabled.
-        if (!workerPrefixArm && (reqLabels[WORKER_PREFIX_LABEL] || config.labels?.[WORKER_PREFIX_LABEL])) {
+        if (!workerPrefixArm && [WORKER_PREFIX_LABEL, WORKER_PREFIX_UNIT_LABEL]
+          .some((label) => reqLabels[label] !== undefined || config.labels?.[label] !== undefined)) {
           nextReqLabels = { ...(nextReqLabels ?? reqLabels) };
           delete nextReqLabels[WORKER_PREFIX_LABEL];
           delete nextReqLabels[WORKER_PREFIX_UNIT_LABEL];
@@ -4130,7 +4135,11 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         let bootPluginChars = 0;
         let bootBriefChars = 0;
         let bootArtifactChars = 0;
-        if (prefix && !rawSysPrompt.includes(EVERYONE_LAYER)) {
+        if (renderedArm === "core" && !workerPrefixArm) {
+          next.systemPrompt = rawSysPrompt.replace(CORE_WORKER_RULES, () => EVERYONE_LAYER);
+          changed = true;
+        }
+        if (prefix && !renderedArm) {
           bootPluginChars = prefix.length;
           // idea-562: the git snapshot is only injected here, so it is only taken here.
           const gitState = await inspectGitSpawnState(cwd, { timeoutMs: deps.gitSpawnTimeoutMs });
@@ -4529,7 +4538,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return changed
           ? {
               ...request,
-              ...(nextReqLabels && ((request as any).labels || normalEvidence || spawnKeyStamped || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
+              ...(nextReqLabels && ((request as any).labels || workerPrefixArm || normalEvidence || spawnKeyStamped || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
               config: next,
               ...(envChanged ? { env: nextEnv } : {}),
             }

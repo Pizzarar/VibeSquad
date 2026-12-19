@@ -293,8 +293,14 @@ function harness(
     sweepStaleDigests: (stop as any).sweepStaleDigests as (now?: number) => Promise<string[]>,
     sweepDoneWorkers: (stop as any).sweepDoneWorkers as (now?: number) => Promise<string[]>,
     sweepDoneWorkersReport: (stop as any).sweepDoneWorkersReport as (o?: { apply?: boolean; now?: number }) => Promise<any>,
-    async beforeCreate(req: any) {
-      return (await before.get("agent.create")!({ request: req })) ?? req;
+    async beforeCreate(req: any, abortDispatch = false) {
+      const settlements: Array<() => Promise<void>> = [];
+      const context = abortDispatch
+        ? { onDispatch: (settle: () => Promise<void>) => settlements.push(settle) }
+        : {};
+      const result = await before.get("agent.create")!({ request: req, ...context });
+      for (const settle of settlements) await settle();
+      return result ?? req;
     },
     beforeSend(payload: any) {
       return before.get("send_agent_prompt")!(payload);
@@ -2893,3 +2899,79 @@ test(
 async function agentsBusy(agents: Map<string, any>, id: string, status: string) {
   agents.get(id).status = status;
 }
+
+
+test("E4 worker prefix labels and prompt survive re-entry and roster rework", (t) =>
+  withEnv(async ({ briefRoot }) => {
+    const agents = new Map<string, any>();
+    const h = harness(agents, { briefRoot });
+    const spawn = (req: any) => h.beforeCreate(req, true);
+    const oldMode = process.env.VS_WORKER_PREFIX_ARM;
+    t.mock.method(Date, "now", () => Date.parse("2027-01-02T00:00:00Z"));
+    const arm = "vs.worker_prefix";
+    const unit = "vs.worker_prefix_unit";
+    const request = {
+      config: { cwd: CWD, provider: "antigravity-cli", profile: "Implement - Sonnet", systemPrompt: "Unit brief", labels: { branch: "e4" } },
+      env: { VS_ROLE: "worker", VS_LANE: "feat-alpha", VS_STAKES: "mechanical" },
+    };
+    const assertUnarmed = (out: any) => {
+      for (const labels of [out.labels, out.config.labels]) {
+        assert.equal(labels?.[arm], undefined);
+        assert.equal(labels?.[unit], undefined);
+      }
+      assert.ok(out.config.systemPrompt.includes(EVERYONE_LAYER));
+    };
+
+    try {
+      (h.stop as any).setPaseo({
+        agents: { list: async () => ({ entries: [...agents.values()].map((agent) => ({ agent })) }) },
+      });
+      process.env.VS_WORKER_PREFIX_ARM = "core";
+      const core = await spawn(request);
+      assert.equal(core.labels?.[arm], "core");
+      assert.equal(core.labels[unit], JSON.stringify(["vibesquad", "feat-alpha", "branch", "e4"]));
+      assert.equal(core.config.labels[arm], core.labels[arm]);
+      assert.equal(core.config.labels[unit], core.labels[unit]);
+      assert.ok(core.config.systemPrompt.includes("- R2/R7 (Git state)"));
+      assert.ok(core.config.systemPrompt.includes("- R8 (Worktrees & Lanes)"));
+      assert.ok(!core.config.systemPrompt.includes(EVERYONE_LAYER));
+      const reentry = await spawn(core);
+      assert.equal(reentry.labels[arm], "core");
+      assert.equal(reentry.config.systemPrompt, core.config.systemPrompt);
+
+      agents.set("prior", { id: "prior", archivedAt: "2027-01-01", labels: core.labels });
+      process.env.VS_WORKER_PREFIX_ARM = "full";
+      const rework = await spawn(request);
+      assert.equal(rework.labels[arm], "core");
+      assert.equal(rework.labels[unit], core.labels[unit]);
+      assert.ok(!rework.config.systemPrompt.includes(EVERYONE_LAYER));
+
+      const full = await spawn({ ...request, config: { ...request.config, labels: { branch: "e4-full" } } });
+      assert.equal(full.labels[arm], "full");
+      assert.ok(full.config.systemPrompt.includes(EVERYONE_LAYER));
+      const fullReentry = await spawn(full);
+      assert.equal(fullReentry.labels[arm], "full");
+      assert.equal(fullReentry.config.systemPrompt, full.config.systemPrompt);
+
+      const carried = () => ({
+        ...request,
+        labels: { branch: "e4", [arm]: "core", [unit]: core.labels[unit] },
+        config: { ...request.config, labels: { [arm]: "core", [unit]: core.labels[unit] } },
+      });
+      const review = carried();
+      assertUnarmed(await spawn({
+        ...review,
+        config: { ...review.config, profile: "Review", provider: undefined },
+        env: { ...request.env, VS_WRITER_FAMILY: "claude" },
+      }));
+      assertUnarmed(await spawn({ ...carried(), env: { ...request.env, VS_STAKES: "normal" } }));
+      delete process.env.VS_WORKER_PREFIX_ARM;
+      assertUnarmed(await spawn(carried()));
+      assertUnarmed(await spawn(core));
+    } finally {
+      if (oldMode === undefined) delete process.env.VS_WORKER_PREFIX_ARM;
+      else process.env.VS_WORKER_PREFIX_ARM = oldMode;
+      h.stop?.();
+    }
+  })(),
+);

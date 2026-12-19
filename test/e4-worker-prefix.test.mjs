@@ -58,9 +58,9 @@ test("core changes only mechanical Implement prompts across the matrix", (t) => 
             continue;
           }
           assert.ok(actual.length < full.length, profile.name);
-          for (const id of [1, 4, 6, 10, 11, 12, 13, 17, 19]) {
-            const rule = EVERYONE_LAYER.split("\n").find((line) => line.startsWith(`- R${id} `));
-            assert.ok(rule && actual.split("\n").includes(rule), `R${id}`);
+          for (const name of ["R1", "R2/R7", "R4", "R6", "R8", "R10", "R11", "R12", "R13", "R17", "R19", "Attribution"]) {
+            const rule = EVERYONE_LAYER.split("\n").find((line) => line.startsWith(`- ${name} `));
+            assert.ok(rule && actual.split("\n").includes(rule), name);
           }
           const g1 = String(profile.notes).split("\n").find((line) => line.includes("Spawn Review by role name"));
           if (/^Implement\b/.test(profile.name)) assert.ok(g1 && actual.includes(g1), profile.name);
