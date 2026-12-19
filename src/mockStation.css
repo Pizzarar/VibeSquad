@@ -4,3 +4,4 @@
 .mock-artifact-frame { flex: 1 1 auto; min-height: 240px; width: 100%; border: 1px solid var(--line); background: var(--well); }
 .mock-artifact-riff { display: flex; flex-direction: row; gap: 8px; align-items: stretch; }
 .mock-artifact-riff textarea, .mock-artifact-riff input { flex: 1 1 auto; min-width: 0; }
+.mock-station { display: flex; flex-direction: column; height: 100%; min-height: 0; gap: 8px; }

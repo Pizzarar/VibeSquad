@@ -143,3 +143,18 @@ export function getMock(project, id, version, options) {
   refuseSymlinks([file]);
   return { ...found, html: readFileSync(file, "utf8") };
 }
+
+export const MAX_PIN_BYTES = 64 * 1024;
+/** M3b1: write a pinned layout-spec stub next to the versions as pin-v<N>.json. Returns { file, version }. */
+export function writeMockPin(project, id, version, spec, options) {
+  const dir = artifactDir(project, id, options);
+  if (!Number.isInteger(version) || version < 1) fail("INVALID_VERSION", "Version must be a positive integer");
+  if (!versionsOf(project, id, options).some(v => v.version === version)) fail("MOCK_NOT_FOUND", "Unknown mock artifact or version");
+  if (!spec || typeof spec !== "object" || Array.isArray(spec)) fail("INVALID_CONTENT", "Pin spec must be an object");
+  const text = JSON.stringify(spec, null, 2);
+  if (Buffer.byteLength(text, "utf8") > MAX_PIN_BYTES) fail("MOCK_TOO_LARGE", "Pin spec too large");
+  const file = path.join(dir, `pin-v${version}.json`);
+  refuseSymlinks([file]);
+  writeFileSync(file, text, "utf8");
+  return { file, version };
+}
