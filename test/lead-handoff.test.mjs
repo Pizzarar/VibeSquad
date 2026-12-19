@@ -2053,7 +2053,7 @@ for (const [kind, res] of [
   ["failed", { outcome: "failed", reason: "turn-failed" }],
   ["timed out", { outcome: "timeout", reason: "turn" }],
   ["no-boundary", { outcome: "failed", reason: "no-boundary" }],
-  ["still over", { outcome: "over", after: LEAD_FLAG_DEFAULT + 5 }],
+  ["still over", { outcome: "still-over", after: LEAD_FLAG_DEFAULT + 5 }],
   ["thrown", null],
 ]) {
   test(`idea-2880: a ${kind} lead compaction falls through to the unchanged flag nudge (once per crossing)`, async () => {

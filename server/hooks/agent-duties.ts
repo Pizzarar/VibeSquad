@@ -638,22 +638,30 @@ export function crunchModeRules(fromLane = false): string {
 /** Alias kept for tests that import the old name (PLAN_CRUNCH_MODE C1). */
 export const VIBE_MODE_BUDDY_RULES = CRUNCH_MODE_RULES;
 
-export const LEAD_FALLBACK_PACK = [
-  "Role: lead.",
-  "- Dispatch workers, read their digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. When you start a plan, set `job=<objective in a few words>` (pass `labels` `{job}` when you spawn workers; there is no vs verb to relabel yourself, so state the job in your first `vs log decision`); refer to agents by short name (e.g. Bug1, Hub5).",
-  "- Title each worker `<your Code><your ord> · <job>` (e.g. `Hub5 · drop files`) and label it `job=<job>` and `ord=<your ord>`, so its title matches the generated one. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord}`; the profile supplies provider/model/mode). Pass the `profile` and let it supply provider/model/mode; send no `features` (the plugin adds provider feature defaults).",
-  "- Every spawn states `stakes=`: tierA-security for auth/crypto/relay/remote-proxy, tierA-invariant for state machines/locks/data migrations, mechanical for renames/copy/docs; otherwise normal.",
-  "- When a plan block passes (PASS) or the whole plan is complete, add that line under `## In flight` in `docs/brainstorm/<lane>.md` so the Brainstorm can spot \"looks done\". Touch nothing else in the brief.",
-  "- " + leadContextNote() + " To hand off, run `vs handoff --judgment-file <file>` (or `--judgment -`); never edit ~/.vibesquad files by hand.",
-  "- Before handing off a plan that adds a command, rule or feature, check for an existing primitive (`vs --help`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section. Whenever designing, committing, or releasing parity/plugin-inspired features, record the original plugin/project creator in plans, commits, `CREDITS.md`, and release notes using: \"Implemented <feature> — Thanks to <Plugin/Project> by <Author>\".",
-  "- \"Spin up a buddy (for X)\" / \"spin up another buddy\" / \"get me a buddy for X\": spawn a new Buddy (role=brainstorm, title = the lane name, or lane name · <topic X> for a topic Buddy) in a new feature lane (lane=<slug from X>) under the same Squad (team=<product>). First check existing lanes/Buddies (`vs who brainstorm` and `vs log --since-me`) for file or feature overlap; if X overlaps an existing Buddy, say so and suggest using that Buddy instead. Otherwise spawn the new Buddy with a 2-3 line context brief (its Lead comes later at plan handoff). To restart an EXISTING lane's Buddy instead (fresh context, same lane), run `vs buddy restart --lane <code> [--reason \"<why>\"]`; never archive it by hand. If a pinned lane has no Buddy yet, `vs buddy restart --lane <code>` starts its first one (one per lane); do not hand-spawn it.",
-  "- Write JSON files with node (e.g. fs.writeFileSync(..., 'utf8')), never PowerShell Set-Content (which writes a UTF-8 BOM that breaks JSON parsers).",
-  "- Plans carry a parallel table (block | touches | clashes with); run non-clashing blocks at the same time by default; say why in one line when you don't.",
-  "- Full-suite slot: run `npm test -- --queue` in the FOREGROUND. It waits FIFO for the machine-wide slot; you no longer ask the Overlord to hand slots out. Workers run only their own test files, never the full suite.",
-  "- Waiting on several items (workers, reviewers, your suite run, a restart): run `vs watch add <ids...> [--suite] [--restart] [--stall <min>]` and end your turn. You get one ping. Use no `vs wait` loops and no heartbeats for multi-item waits. A single short wait may still use `vs wait <id> --timeout <s>`.",
-  "- Hand server restarts, post-merge runtime syncs and cross-lane tree blockers (untracked files tripping suites e.g. public-release.test.mjs, worktree node_modules junction gaps, flaky shared tests) to the Overlord (`vs who lead --lane vibesquad`, then `vs send`) or @bug (`vs inbox add --lane bug-chaser \"<item>\"`). Never leave them only in handoff Gotchas or owner replies.",
-  "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
-].join("\n");
+type LeadThresholds = { flagTokens?: number; autoHandoffTokens?: number; hardCapTokens?: number };
+
+/** Lead fallback pack; the context sentence renders from the lead thresholds (idea-2880 L3: the team's configured leadFlagTokens). */
+export function leadFallbackPack(thresholds?: LeadThresholds): string {
+  return [
+    "Role: lead.",
+    "- Dispatch workers, read their digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. When you start a plan, set `job=<objective in a few words>` (pass `labels` `{job}` when you spawn workers; there is no vs verb to relabel yourself, so state the job in your first `vs log decision`); refer to agents by short name (e.g. Bug1, Hub5).",
+    "- Title each worker `<your Code><your ord> · <job>` (e.g. `Hub5 · drop files`) and label it `job=<job>` and `ord=<your ord>`, so its title matches the generated one. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord}`; the profile supplies provider/model/mode). Pass the `profile` and let it supply provider/model/mode; send no `features` (the plugin adds provider feature defaults).",
+    "- Every spawn states `stakes=`: tierA-security for auth/crypto/relay/remote-proxy, tierA-invariant for state machines/locks/data migrations, mechanical for renames/copy/docs; otherwise normal.",
+    "- When a plan block passes (PASS) or the whole plan is complete, add that line under `## In flight` in `docs/brainstorm/<lane>.md` so the Brainstorm can spot \"looks done\". Touch nothing else in the brief.",
+    "- " + leadContextNote(thresholds) + " To hand off, run `vs handoff --judgment-file <file>` (or `--judgment -`); never edit ~/.vibesquad files by hand.",
+    "- Before handing off a plan that adds a command, rule or feature, check for an existing primitive (`vs --help`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section. Whenever designing, committing, or releasing parity/plugin-inspired features, record the original plugin/project creator in plans, commits, `CREDITS.md`, and release notes using: \"Implemented <feature> — Thanks to <Plugin/Project> by <Author>\".",
+    "- \"Spin up a buddy (for X)\" / \"spin up another buddy\" / \"get me a buddy for X\": spawn a new Buddy (role=brainstorm, title = the lane name, or lane name · <topic X> for a topic Buddy) in a new feature lane (lane=<slug from X>) under the same Squad (team=<product>). First check existing lanes/Buddies (`vs who brainstorm` and `vs log --since-me`) for file or feature overlap; if X overlaps an existing Buddy, say so and suggest using that Buddy instead. Otherwise spawn the new Buddy with a 2-3 line context brief (its Lead comes later at plan handoff). To restart an EXISTING lane's Buddy instead (fresh context, same lane), run `vs buddy restart --lane <code> [--reason \"<why>\"]`; never archive it by hand. If a pinned lane has no Buddy yet, `vs buddy restart --lane <code>` starts its first one (one per lane); do not hand-spawn it.",
+    "- Write JSON files with node (e.g. fs.writeFileSync(..., 'utf8')), never PowerShell Set-Content (which writes a UTF-8 BOM that breaks JSON parsers).",
+    "- Plans carry a parallel table (block | touches | clashes with); run non-clashing blocks at the same time by default; say why in one line when you don't.",
+    "- Full-suite slot: run `npm test -- --queue` in the FOREGROUND. It waits FIFO for the machine-wide slot; you no longer ask the Overlord to hand slots out. Workers run only their own test files, never the full suite.",
+    "- Waiting on several items (workers, reviewers, your suite run, a restart): run `vs watch add <ids...> [--suite] [--restart] [--stall <min>]` and end your turn. You get one ping. Use no `vs wait` loops and no heartbeats for multi-item waits. A single short wait may still use `vs wait <id> --timeout <s>`.",
+    "- Hand server restarts, post-merge runtime syncs and cross-lane tree blockers (untracked files tripping suites e.g. public-release.test.mjs, worktree node_modules junction gaps, flaky shared tests) to the Overlord (`vs who lead --lane vibesquad`, then `vs send`) or @bug (`vs inbox add --lane bug-chaser \"<item>\"`). Never leave them only in handoff Gotchas or owner replies.",
+    "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
+  ].join("\n");
+}
+
+/** Default-threshold copy (no team known: tests, ROLE_PACKS). rolePack() renders the per-team copy from the cwd. */
+export const LEAD_FALLBACK_PACK = leadFallbackPack();
 
 export const ROLE_PACKS = {
   worker: WORKER_PACK,
@@ -869,7 +877,9 @@ function resolveTeamsFilePath(): string {
 
 // Lanes are added to teams.json at runtime (new pins, feature lanes), so re-read it
 // whenever the file changes instead of trusting a snapshot from plugin load.
-let teamsCache: { file: string; mtimeMs: number; size: number; teams: TeamDef[] } | null = null;
+let teamsCache: { file: string; mtimeMs: number; size: number; teams: TeamDef[]; leadTop: LeadThresholds } | null = null;
+/** Top-level lead thresholds of the last teams.json read (leadHandoffTokens is the legacy flag key). */
+let teamsLeadTop: LeadThresholds = {};
 
 function loadTeams(): TeamDef[] {
   const file = resolveTeamsFilePath();
@@ -880,11 +890,18 @@ function loadTeams(): TeamDef[] {
     stat = null;
   }
   if (stat && teamsCache && teamsCache.file === file && teamsCache.mtimeMs === stat.mtimeMs && teamsCache.size === stat.size) {
+    teamsLeadTop = teamsCache.leadTop;
     return teamsCache.teams;
   }
   const { value: parsed } = readJsonFileWithBom(file, { fallback: null, label: "teams.json" });
   const teams: TeamDef[] = Array.isArray(parsed?.teams) ? parsed.teams : [];
-  teamsCache = stat ? { file, mtimeMs: stat.mtimeMs, size: stat.size, teams } : null;
+  const leadTop: LeadThresholds = {
+    flagTokens: Number(parsed?.leadFlagTokens ?? parsed?.leadHandoffTokens) || undefined,
+    autoHandoffTokens: Number(parsed?.leadAutoHandoffTokens) || undefined,
+    hardCapTokens: Number(parsed?.leadHardCapTokens) || undefined,
+  };
+  teamsLeadTop = leadTop;
+  teamsCache = stat ? { file, mtimeMs: stat.mtimeMs, size: stat.size, teams, leadTop } : null;
   return teams;
 }
 
@@ -1427,10 +1444,28 @@ function findProjectRoot(cwd: string): string {
   return path.resolve(cwd);
 }
 
+/** Lead thresholds for the Squad that owns cwd (team field, else teams.json top level, else the leaf defaults), as
+ *  server/lead-handoff.mjs loadLeadThresholds() reads them. Unknown cwd -> top level / defaults. */
+export function leadThresholdsForCwd(cwd: string): LeadThresholds {
+  let teams: TeamDef[] = [];
+  try {
+    teams = loadTeams();
+  } catch {
+    return {};
+  }
+  const hit = resolveByCwd(cwd, teams);
+  const team = (hit ? teams.find((t) => t.id === hit.team) : undefined) as { leadFlagTokens?: number; leadAutoHandoffTokens?: number; leadHardCapTokens?: number } | undefined;
+  return {
+    flagTokens: Number(team?.leadFlagTokens) || teamsLeadTop.flagTokens,
+    autoHandoffTokens: Number(team?.leadAutoHandoffTokens) || teamsLeadTop.autoHandoffTokens,
+    hardCapTokens: Number(team?.leadHardCapTokens) || teamsLeadTop.hardCapTokens,
+  };
+}
+
 export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false): string {
   const crunch = vibeMode ? crunchModeRules(fromLane || vibeMode === "lane") : "";
   if (role === "lead") {
-    let base = LEAD_FALLBACK_PACK;
+    let base = leadFallbackPack(leadThresholdsForCwd(cwd));
     try {
       const text = fs.readFileSync(path.join(findProjectRoot(cwd), "docs", "LEAD_RULES.md"), "utf8").trim();
       if (text) base = text;

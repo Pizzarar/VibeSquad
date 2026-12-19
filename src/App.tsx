@@ -28,7 +28,7 @@ import {
   successorDue,
   topicOfBrainstorm,
   usedTokens,
-  LEAD_BUDGET,
+  getLeadThresholds,
   TEAMS,
   UNASSIGNED,
   assignAgentToLane,
@@ -706,7 +706,7 @@ const Card = memo(function Card({ label, m, onPick, onSuccessor }: CardProps) {
         <DiagBadges m={m} />
         {onSuccessor && successorDue(m) && (
           <button
-            className={`btn successor ${usedTokens(m) >= LEAD_BUDGET ? "hot" : "warn"}`}
+            className={`btn successor ${usedTokens(m) >= getLeadThresholds(m.team).autoHandoffTokens ? "hot" : "warn"}`}
             onClick={(e) => {
               e.stopPropagation();
               onSuccessor(m);
