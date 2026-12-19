@@ -2763,7 +2763,8 @@ html[data-vibe="boring"] .boring-decision-quiet-btn {
 html[data-vibe="boring"] .boring-decision-quiet-btn:hover { background: var(--surface-2); color: var(--text-1); }
 /* .is-wide is set from matchMedia(DECISION_RAIL_QUERY): viewport >= 1900px == a main area of ~1600px (the sidebar takes 16vw). boring.css carries no media queries (B4). */
 html[data-vibe="boring"] .boring-decision-wrap:has(.boring-decision-desk.is-wide) { max-width: min(2200px, 100%); }
-html[data-vibe="boring"] .boring-decision-desk:is(.is-wide, .shell-v2-workspace) { display: grid; }
+html[data-vibe="boring"] .boring-decision-desk.is-wide,
+html[data-vibe="boring"] .boring-decision-desk.shell-v2-workspace { display: grid; }
 html[data-vibe="boring"] .boring-decision-desk.is-wide {
   max-width: 2000px;
   grid-template-columns: minmax(0, 1fr) clamp(520px, 44%, 920px);

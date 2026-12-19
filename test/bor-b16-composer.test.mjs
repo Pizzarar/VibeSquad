@@ -16,7 +16,7 @@ const root = resolve(import.meta.dirname, "..");
 const read = (...p) => readFileSync(join(root, ...p), "utf8");
 const dir = mkdtempSync(join(tmpdir(), "vs-b16-"));
 after(() => rmSync(dir, { recursive: true, force: true }));
-const code = transformSync("BoringComposerBar.tsx", read("src", "BoringComposerBar.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/^import type .*$/gm, "");
+const code = transformSync("BoringComposerBar.tsx", read("src", "BoringComposerBar.tsx"), { lang: "tsx", jsx: { runtime: "classic" } }).code.replace(/^import type .*$/gm, "").replace(/from "react"/, `from ${JSON.stringify(import.meta.resolve("react"))}`);
 writeFileSync(join(dir, "Bar.mjs"), `import React from ${JSON.stringify(import.meta.resolve("react"))};\n` + code);
 const { BoringComposerBar } = await import(pathToFileURL(join(dir, "Bar.mjs")).href);
 
