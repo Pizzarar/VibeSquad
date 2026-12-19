@@ -1184,6 +1184,56 @@ test("vs verdict --branch --json validates the reviewed range and rejects a move
   assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage: invalid.verdict.line, tip, resolve }), null);
 });
 
+// idea-2946 (gate audit 12-19 row 11): below Tier A a PASS on a reviewed tip holds for the same change cherry-picked onto a
+// newer origin/master (new SHA, not a descendant); a tierA-* reviewer, a changed change and a free-text PASS still refuse.
+test("idea-2946 vs verdict: a patch-equivalent cherry-pick keeps a normal PASS; Tier A, non-equivalent, free-text refuse", async () => {
+  const cwd = tmp("vs-verdict-cherry-");
+  const git = (...args) => {
+    const r = spawnSync("git", ["-c", "user.email=t@t", "-c", "user.name=t", "-c", "commit.gpgsign=false", ...args], { cwd, encoding: "utf8" });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout.trim();
+  };
+  const commit = (file, text, msg) => {
+    writeFileSync(path.join(cwd, file), text);
+    git("add", file);
+    git("commit", "-q", "-m", msg);
+    return git("rev-parse", "HEAD");
+  };
+  git("init", "-q", "-b", "master");
+  const base = commit("a.txt", "a\n", "base");
+  git("checkout", "-q", "-b", "unit-old");
+  const R = commit("u.txt", "unit\n", "unit");
+  git("checkout", "-q", "master");
+  const U = commit("up.txt", "up\n", "upstream");
+  git("update-ref", "refs/remotes/origin/master", U);
+  git("checkout", "-q", "-b", "unit-x");
+  git("cherry-pick", R);
+  const C = git("rev-parse", "HEAD");
+  assert.notEqual(C, R);
+  const run = id => jsonVerdict(id, cwd, { branch: "unit-x" });
+  const line = "PASS 0/0/0 " + R.slice(0, 12);
+  const normal = await run(await worker(line, { profile: "Review" }));
+  assert.equal(normal.code, GATE_EXIT.pass, normal.reason);
+  assert.equal(normal.target, C);
+  assert.match(normal.reason, new RegExp(`via patch-equivalent of ${R.slice(0, 12)}`));
+  const ranged = await run(await worker("PASS 0/0/0 " + base + ".." + R, { profile: "Review" }));
+  assert.equal(ranged.code, GATE_EXIT.pass, ranged.reason);
+  const tierA = await run(await worker(line, { profile: "Review", labels: { stakes: "tierA-invariant" } }));
+  assert.equal(tierA.code, GATE_EXIT.staleHash);
+  assert.match(tierA.reason, /hash mismatch/);
+  assert.doesNotMatch(tierA.reason, /patch-equivalent/);
+  for (const text of [`PASS — looks good, cherry-picked from ${R.slice(0, 12)}`, "LGTM, PASS"]) {
+    const free = await run(await worker(text, { profile: "Review" }));
+    assert.equal(free.code, GATE_EXIT.noVerdict, text);
+  }
+  git("checkout", "-q", "-b", "unit-y", U);
+  git("cherry-pick", R);
+  commit("u.txt", "unit changed\n", "edit after review");
+  const changed = await jsonVerdict(await worker(line, { profile: "Review" }), cwd, { branch: "unit-y" });
+  assert.equal(changed.code, GATE_EXIT.staleHash);
+  assert.match(changed.reason, /not patch-equivalent/);
+});
+
 // idea-2827: a Haiku Review (rn-a41bb0c6fe01) ended `VERDICT PASS crit=0 major=0 minor=1` and the gate read NO-VERDICT. The
 // key=value form maps by key name onto C/H/M/L (crit=C, major=H, minor=M, low=L, absent low = 0) and folds like the 4-count
 // form, so `crit=0 major=0 minor=1 low=0` == `0/0/1/0` == `0/1/0`. Every fail-closed rule of the numeric form still applies.
