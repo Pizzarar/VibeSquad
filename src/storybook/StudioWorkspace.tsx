@@ -459,7 +459,7 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
           <div className={`studio-columns${graphEnabled && !index.truncated ? " has-graph" : ""}`}>
             <aside className="studio-panel studio-outline" aria-labelledby="studio-outline-title">
               <h3 id="studio-outline-title">Outline</h3>
-              <input type="search" aria-label="Search outline" placeholder="Search outline and graph" value={search} onChange={event => setSearch(event.target.value)} />
+              <input type="search" aria-label="Search outline" placeholder={isPhone() ? "Search outline" : "Search outline and graph"} value={search} onChange={event => setSearch(event.target.value)} />
               <label className="studio-check"><input type="checkbox" checked={brokenOnly} onChange={event => setBrokenOnly(event.target.checked)} /> With findings</label>
               <details className="studio-filters" open={filtersOpen} onToggle={event => setFiltersOpen(event.currentTarget.open)}>
               <summary>Filters{activeFacets > 0 && <span className="sb-count">{activeFacets}</span>}</summary>

@@ -247,13 +247,17 @@
   .studio-head .sb-title h2 { white-space: normal; overflow: visible; }
   .studio-head .sb-head-right { order: 1; }
   .studio-head.sb-head .project-tabs { order: 3; flex: 1 0 100%; }
-  .studio-head .sb-needs-txt { display: inline; }
+  /* UX M1: count-only 44px needs pill (storybook.css hides .sb-needs-txt at phone width); do not override it here. */
+  /* UX L1: Back stays in view (sticky, not a scroll box) after the jump bar moves the page; jump targets clear it. */
+  .studio-head.sb-head { position: sticky; top: 0; z-index: 20; }
+  .sb-root .studio-head.sb-head .project-tabs .boring-switch-pill, .studio-head.sb-head .sb-btn { min-height: 44px; }
+  .studio-filters > summary { min-height: 44px; }
   .studio-panel { padding: 12px; }
   .studio-drawer { padding: 0; }
   .studio-findings { padding: 10px 12px 12px; }
   .studio-workspace :is(input[type="search"], select, textarea) { font-size: 16px; }
   .studio-filter-grid select { min-height: 40px; }
-  .studio-card { scroll-margin-top: 8px; }
+  .studio-card, .studio-drawer { scroll-margin-top: 120px; }
 }
 
 /* PR22 B7: Simulator + Flag ledger (desktop only; phone keeps outline, card and findings). */

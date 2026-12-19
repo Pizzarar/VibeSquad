@@ -164,7 +164,12 @@ test("390 px: no overflow, outline not height-capped or clipping, card brought i
   const title = await page.locator(".sb-title h2").evaluate((el) => ({ full: el.scrollWidth <= el.clientWidth, text: el.textContent }));
   assert.ok(title.full && title.text.includes("Coastline"), JSON.stringify(title));
   const needs = page.locator(".sb-needs");
-  if (await needs.count()) assert.match(await needs.innerText(), /need/);
+  // B9 UX M1: count-only 44px pill inside the viewport (the text label is hidden like the EFI desk); the name stays in aria-label.
+  if (await needs.count()) {
+    assert.match(await needs.getAttribute("aria-label"), /need/);
+    const box = await needs.boundingBox();
+    assert.ok(box.x >= 0 && box.x + box.width <= 390 && box.width >= 44 && box.height >= 44, JSON.stringify(box));
+  }
   await noOverflow(page, 390);
   await ctx.close();
 });
