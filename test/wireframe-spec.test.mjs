@@ -87,22 +87,33 @@ test("layout fields are type-checked on blocks and state patches", () => {
 test("spec numbers match the live CSS text (fidelity spot-check)", () => {
   const css = readFileSync(new URL("../src/boringShellV2.css", import.meta.url), "utf8");
   const spec = JSON.parse(readFileSync(new URL("../docs/lanes/drawing-board/specs/shell-v2-promise-track.json", import.meta.url), "utf8"));
-  const find = (b, id) => { if (b.id === id) return b; for (const c of b.children ?? []) { const r = find(c, id); if (r) return r; } };
-  const rule = (sel) => { const i = css.indexOf(sel + " {"); assert.ok(i >= 0, sel); return css.slice(i, css.indexOf("}", i)); };
-  const row = rule(".shell-v2-track-row"), seg = rule(".shell-v2-frame .shell-v2-segment"), track = rule(".shell-v2-track");
-  // the live U1 band is kept (hidden) under u1-live-track; the mock pane is the new root
-  const u1 = find(spec.root, "u1-live-track");
-  const r = find(u1, "track-row"), sg = find(u1, "segment"), fold = find(u1, "segment-fold");
-  assert.match(row, /gap: 8px/); assert.equal(r.layout.gap, 8);
-  assert.match(row, /min-height: 32px/); assert.equal(r.size.minH, 32);
-  assert.match(row, /padding-inline-end: 80px/); assert.deepEqual(r.layout.padding, [0, 80, 0, 0]);
-  assert.match(seg, /min-width: 10px/); assert.equal(sg.size.minW, 10);
-  assert.match(seg, /height: 24px/); assert.equal(sg.size.h, 24);
-  assert.match(seg, /padding: 5px 0/); assert.deepEqual(sg.layout.padding, [5, 0]);
-  assert.match(track, /padding: 0 12px 4px/); assert.deepEqual(u1.layout.padding, [0, 12, 4, 12]);
-  // fold chip: the segment rule wins the cascade, so it has the segment box
-  assert.deepEqual(fold.layout.padding, [5, 0]); assert.equal(fold.size.h, 24); assert.equal(fold.attrs.class, "shell-v2-segment shell-v2-segment-fold");
-  assert.match(fold.notes, /border-radius 3px/);
+  const rule = (selector) => {
+    const start = css.indexOf(`\nhtml[data-vibe="boring"] ${selector} {\n`);
+    assert.ok(start >= 0, selector);
+    return css.slice(start, css.indexOf("}", start));
+  };
+  const px = (values) => values.map(value => value === 0 ? "0" : `${value}px`).join(" ");
+  const expect = (block, property, value) => assert.ok(block.includes(`\n  ${property}: ${value};`), `${property}: ${value} in ${block}`);
+  const { root } = spec;
+  const header = root.children.find(node => node.id === "track-header");
+  const tiles = root.children.find(node => node.id === "tiles");
+  const slots = root.children.find(node => node.id === "slots");
+  const spend = root.children.find(node => node.id === "spend");
+  const track = rule(".shell-v2-track");
+  const grid = rule('.boring-app[data-shell="v2"]');
+  const columnWidth = Number(grid.match(/grid-template-columns: (\d+)px/)?.[1]);
+  const trackInset = Number(track.match(/margin: 6px 0 6px (\d+)px;/)?.[1]);
+  assert.equal(columnWidth - trackInset, root.size.w);
+  const heading = rule(".shell-v2-track-heading");
+  expect(heading, "min-height", px([header.size.h]));
+  expect(heading, "gap", px([header.layout.gap]));
+  expect(heading, "padding-inline", px([header.layout.padding[1]]));
+  for (const [node, selector] of [[tiles, ".shell-v2-tiles"], [slots, ".shell-v2-slots"], [spend, ".shell-v2-track-spend"]]) {
+    const block = rule(selector);
+    const [top, right, bottom] = node.layout.padding;
+    expect(block, "gap", px([node.layout.gap]));
+    expect(block, "padding", px([top, right, bottom]));
+  }
 });
 
 test("attrs must be an object of string values", () => {

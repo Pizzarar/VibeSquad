@@ -140,6 +140,7 @@ html[data-vibe="boring"] .shell-v2-track-heading {
   flex: none;
   align-items: center;
   min-height: 32px;
+  gap: 8px;
   padding-inline: 8px;
   border-bottom: 1px solid var(--border);
   background: linear-gradient(var(--surface-2), transparent);
@@ -182,7 +183,7 @@ html[data-vibe="boring"] .shell-v2-slots {
   flex-direction: column;
   gap: 4px;
   margin: 0;
-  padding: 2px 8px 8px;
+  padding: 1px 8px 8px;
   list-style: none;
 }
 html[data-vibe="boring"] .shell-v2-slot {
@@ -250,8 +251,10 @@ html[data-vibe="boring"] .shell-v2-agent-now { display: flex; flex-wrap: wrap; g
 html[data-vibe="boring"] .shell-v2-kickoff { display: flex; align-items: center; gap: 5px; color: var(--st-attn); }
 html[data-vibe="boring"] .shell-v2-kickoff::before { content: ""; flex: 1; border-top: 1px dashed currentColor; }
 html[data-vibe="boring"] .shell-v2-track-spend {
+  display: grid;
   flex: none;
-  padding: 8px;
+  gap: 2px;
+  padding: 8px 10px 9px;
   border-top: 1px solid var(--border);
   color: var(--text-2);
 }
