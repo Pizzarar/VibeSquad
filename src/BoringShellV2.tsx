@@ -2,6 +2,7 @@
 // header (mascot slot, project, one-tap Hold, Back to Classic) and the Promise track beside the workspace.
 // Flipping it reads and writes one localStorage key.
 import { useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from "react";
+import { ShellV2StationStrip } from "./ShellV2StationStrip";
 import type { StudioLaneStages } from "./laneStage";
 import { ShellV2PromiseTrack } from "./ShellV2PromiseTrack";
 import { useShellV2Workspace } from "./shellV2Workspace";
@@ -328,6 +329,7 @@ export function BoringShellV2({ project, projectIds, laneId, laneName, laneLabel
         {owner && <ShellV2TryMonitor key={`try-monitor:${project?.id ?? ""}`} projectId={project?.id ?? null} />}
         <button type="button" className="shell-v2-classic" data-testid="shell-v2-back-classic" onClick={onClassic}>Back to Classic</button>
       </header>
+      <ShellV2StationStrip project={project} owner={owner} />
     </section>
     <ShellV2PromiseTrack key={project?.id ?? ""} owner={owner} project={project} projectIds={projectIds}
       feed={feed} stages={stages} workspace={workspace} selected={selected} setSelected={setSelected}

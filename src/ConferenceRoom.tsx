@@ -28,7 +28,7 @@ export function ConferenceRoom({ squad, squads, roomId, onSquad, onExit }: {
   );
 }
 
-function SquadRooms({ squad, roomId }: { squad: string; roomId?: string | null }) {
+export function SquadRooms({ squad, roomId }: { squad: string; roomId?: string | null }) {
   const [rooms, setRooms] = useState<{ id: string; title: string }[] | null>(null);
   const [selected, setSelected] = useState("");
   const [title, setTitle] = useState("");
