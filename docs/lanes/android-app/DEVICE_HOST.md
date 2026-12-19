@@ -39,6 +39,7 @@ Errors are `DeviceHostError` with a stable `.code`.
 **Out of scope** (documented, not defended):
 - A hostile process running as the same OS user: it already has every privilege adb would give it and can race ports or impersonate an adb server.
 - Big-endian hosts: listener decoding refuses (`UNSUPPORTED_ENDIANNESS`) rather than mis-decode.
+- A remote adb client that outlives its lost ssh connection: after a dropped link (exit 255) a delayed `adb forward` could still run on the remote box *after* our `kill-server` and recreate a forward. That is a remote process outliving its transport; deferred to the P1b live smoke (see Known gaps).
 - Residuals owned by later blocks: the USB-claim conflict between two adb servers (P6, below) and the ssh `emu kill` port-reuse race (Boot section).
 
 ## VS owns its adb server (Option B)
@@ -57,3 +58,4 @@ The remote shell is Windows (cmd or PowerShell, unknown), and their quoting rule
 
 ## Known gaps
 - **Shared timeout budget (deferred to P1b):** several multi-step paths (e.g. boot's SDK probe + `start-server` + bind probe, or a forward's preflight + command + verify) give each step its own timeout instead of drawing from one shared budget, so a call can exceed its nominal bound by the sum of the steps. The boot deadline already caps the boot path's polls; a single shared budget for the rest is P1b work.
+- **Remote adb client outliving a lost ssh connection (deferred to P1b):** a delayed remote `adb` client may run after our `kill-server` and re-create a forward we already rolled back. P1b's live smoke must check whether sshd tears down the remote adb client when the connection drops (kill the ssh client mid-`forward` and confirm no listener appears afterwards); if it does not, P1b needs a remote-side guard.
