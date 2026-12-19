@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import { commandStory } from "../cli/story.mjs";
-import { importEfi } from "../server/storybook/import/efi.mjs";
+import { buildStudioFiles, importEfi } from "../server/storybook/import/efi.mjs";
 import { git, makeFakeRepo } from "./storybook-fake-repo.mjs";
 
 function setup(t) {
@@ -83,7 +83,7 @@ test("import refuses the main checkout, protected branches, foreign repos and a 
   await assert.rejects(importEfi({ repo: clone, ref, out: clone }), /main checkout/);
   const master = path.join(root, "master-wt");
   git(clone, "worktree", "add", "-q", "-b", "master", master, "origin/main");
-  await assert.rejects(importEfi({ repo: clone, ref, out: master }), /master checked out/);
+  await assert.rejects(importEfi({ repo: clone, ref, out: master }), /not a dedicated storybook\/studio-import-\* branch/);
   const detached = path.join(root, "detached-wt");
   git(clone, "worktree", "add", "-q", "--detach", detached, "origin/main");
   await assert.rejects(importEfi({ repo: clone, ref, out: detached }), /detached/);
@@ -110,4 +110,88 @@ test("usage errors", async t => {
   const { clone } = setup(t);
   assert.equal((await story(clone, "import", "efi")).status, 2);
   assert.equal((await story(clone, "import", "other", "--repo", clone)).status, 2);
+});
+
+test("import requires a dedicated import branch even when the default branch has a custom name", async t => {
+  const { clone, root, ref } = setup(t);
+  git(clone, "branch", "trunk", "origin/main");
+  git(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+  const trunk = path.join(root, "trunk-wt");
+  git(clone, "worktree", "add", "-q", trunk, "trunk");
+  await assert.rejects(importEfi({ repo: clone, ref, out: trunk }), /not a dedicated/);
+  const feature = path.join(root, "feature-wt");
+  git(clone, "worktree", "add", "-q", "-b", "feature/x", feature, "origin/main");
+  await assert.rejects(importEfi({ repo: clone, ref, out: feature }), /not a dedicated/);
+  // origin/HEAD absent: still no fallback trust in a branch name
+  git(clone, "update-ref", "-d", "refs/remotes/origin/HEAD");
+  await assert.rejects(importEfi({ repo: clone, ref, out: trunk }), /not a dedicated/);
+});
+
+test("import never writes through symlinks", async t => {
+  const { clone, out, root, ref } = setup(t);
+  const elsewhere = path.join(root, "elsewhere");
+  fs.mkdirSync(elsewhere);
+  fs.symlinkSync(elsewhere, path.join(out, "studio"));
+  await assert.rejects(importEfi({ repo: clone, ref, out }), /symlink/);
+  await assert.rejects(importEfi({ repo: clone, ref, out, dryRun: true }), /symlink/);
+  assert.deepEqual(fs.readdirSync(elsewhere), []);
+  fs.unlinkSync(path.join(out, "studio"));
+
+  // a symlinked subdirectory
+  fs.mkdirSync(path.join(out, "studio/entities"), { recursive: true });
+  fs.symlinkSync(elsewhere, path.join(out, "studio/entities/npc"));
+  await assert.rejects(importEfi({ repo: clone, ref, out }), /symlink/);
+  assert.deepEqual(fs.readdirSync(elsewhere), []);
+  assert.equal(fs.existsSync(path.join(out, "studio/studio.yaml")), false, "nothing is written when any destination is rejected");
+  fs.unlinkSync(path.join(out, "studio/entities/npc"));
+
+  // a symlinked file pointing at a file in another directory
+  fs.mkdirSync(path.join(out, "studio"), { recursive: true });
+  const victim = path.join(elsewhere, "victim.txt");
+  fs.writeFileSync(victim, "keep");
+  fs.symlinkSync(victim, path.join(out, "studio/studio.yaml"));
+  await assert.rejects(importEfi({ repo: clone, ref, out }), /symlink/);
+  assert.equal(fs.readFileSync(victim, "utf8"), "keep");
+});
+
+const ent = (kind, id, extra = {}, data = {}) => ({ id, kind, display: extra.display ?? id, links: [], data });
+
+test("slug collisions are deterministic, order independent, and reported", () => {
+  const list = [ent("item", "a.b"), ent("item", "a_b"), ent("item", "a b"), ent("item", "plain")];
+  const one = buildStudioFiles(list);
+  const two = buildStudioFiles([...list].reverse());
+  assert.deepEqual([...one.files], [...two.files]);
+  const items = [...one.files.keys()].filter(f => f.startsWith("studio/entities/item/"));
+  assert.equal(items.length, 4, "no silent overwrite");
+  assert.ok(items.includes("studio/entities/item/a_b.yaml"), "the id that is already a slug keeps it");
+  assert.ok(items.includes("studio/entities/item/plain.yaml"));
+  assert.equal(items.filter(f => /a_b_[0-9a-f]{6}\.yaml$/.test(f)).length, 2);
+  assert.ok(one.warnings.some(w => /a\.b/.test(w) && /a_b/.test(w)));
+  // adding another colliding id does not rename the existing ones
+  const three = buildStudioFiles([...list, ent("item", "a:b")]);
+  for (const f of items) assert.ok(three.files.has(f), f);
+});
+
+test("quest steps carry EFI story prose; ui rows never become dialogues", () => {
+  const line = (id, rowClass, speakerKind = "trader") => ({ id, kind: "line", display: id, links: [], data: {
+    text: `text ${id}`, origin: "csv", file: "data/trader_relations.json", data_path: JSON.stringify(["traders", "popper", "lines", id]), line: "1",
+    speakerKind, speakerId: "popper", rowClass } });
+  const { files, counts } = buildStudioFiles([
+    ent("trader", "popper", { display: "Popper" }),
+    { ...ent("quest_step", "popper_1", { display: "STORY-TODO: Spent Brass" }, { trader: "popper", index: 1,
+      story: "STORY-TODO: Bring thirty casings.", task: { type: "deliver", item_id: "brass", qty: 30 } }) },
+    line("wary", "story"), line("button", "ui"), line("flav", "flavor"), line("uisys", "ui", "squad"),
+  ]);
+  const quest = files.get("studio/narrative/quests/popper_questline.yaml");
+  assert.match(quest, /Bring thirty casings\./);
+  assert.doesNotMatch(quest, /STORY-TODO/);
+  const dialogues = [...files.keys()].filter(f => f.includes("/dialogue/"));
+  assert.equal(counts.dialogues, 2);
+  assert.deepEqual(dialogues.map(f => path.basename(f)).sort(), ["popper_lines_flav.yaml", "popper_lines_wary.yaml"]);
+});
+
+test("the report says a re-import does not delete stale files", async t => {
+  const { clone, out, ref } = setup(t);
+  const result = await importEfi({ repo: clone, ref, out, dryRun: true });
+  assert.match(result.note, /never deletes/);
 });

@@ -783,7 +783,7 @@ Usage:
   vs story flags [<flag>]                           show flag declarations, reads and writes
   vs story path --to <id> [--from <id>] [--flags k=v,...]  shortest walk to a node/quest/outcome
   vs story build [--out <file.json>]                compile narrative for Godot
-  vs story import efi --repo <path> [--ref <ref>] [--out <worktree>] [--dry-run]  one-way EFI data import into Studio files (linked worktree, never main/master)
+  vs story import efi --repo <path> [--ref <ref>] [--out <worktree>] [--dry-run]  one-way EFI data import into Studio files (--out must be a linked worktree on a storybook/studio-import-* branch; re-import never deletes stale files)
   Every vs story command accepts --json.
   vs storybook check <project> [--json]   report-only Storybook consistency check of a project (Squad id, e.g. efi) at origin/<default>: prints [STORYBOOK] sha=<short> #<check>=<n> ... total=<n> (--json: the snapshot); never gates, exit 0
   vs slot status [--pool <name>] [--json]   holders and waiters of a pool (default godot), with their Squads and the pool's reservations

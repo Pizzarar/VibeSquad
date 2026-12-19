@@ -307,6 +307,7 @@ export async function commandStory(argv, {
           return groups;
         }, {})).map(([key, count]) => `  ${key}: ${count}`),
         ...result.warnings.map(warning => `warning: ${warning}`),
+        `note: ${result.note}`,
       ]);
       return 0;
     } catch (error) {
