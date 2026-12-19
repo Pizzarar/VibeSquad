@@ -92,6 +92,26 @@ html[data-vibe="boring"] .shell-v2-right-stack {
   width: 100%;
   min-width: 0;
 }
+/* Keep the chat-only composer controls from competing with the draft for width. */
+html[data-vibe="boring"] .shell-v2-right-chat .composer {
+  padding-inline: 8px;
+}
+html[data-vibe="boring"] .shell-v2-right-chat .composer-row {
+  flex-wrap: wrap;
+  align-items: center;
+  padding-inline: 8px;
+}
+.shell-v2-right-chat .composer-row > textarea {
+  flex: 1 1 100%;
+  min-width: 0;
+  box-sizing: border-box;
+}
+.shell-v2-right-chat .composer-row > .composer-more-tab {
+  align-self: center;
+  min-width: 32px;
+  min-height: 40px;
+  margin-inline-end: auto;
+}
 @media (max-width: 64rem) {
   html[data-vibe="boring"] .boring-app[data-shell="v2"]:has(> .shell-v2-right-stack) {
     grid-template-rows: auto auto auto minmax(0, 1fr) auto;
