@@ -68,6 +68,7 @@ const imageNames = images => images.map(image => stripDocTags(String(image.name 
 export const IMAGE_SKIP_REASONS = {
   unsupported: "this seat cannot read images",
   unavailable: "the image files could not be read",
+  "seat-unavailable": "this seat is unavailable right now",
 };
 /** One line inside the packet telling a seat what the owner attached and whether it got the images. */
 export function imageMarker(images, skipReason) {
@@ -268,10 +269,22 @@ function defaultRunGuest(args) {
   return run(args);
 }
 
-/** True only when the registry proves an image transport for this seat right now (findSeat derives images from getGuestImageSpec). */
-function liveImageSeat(seat, opts) {
+/** Null only when the registry proves this seat is available and has an image transport right now
+ * (findSeat derives both from guestSeats / getGuestImageSpec on every call); otherwise the skip reason. */
+function liveImageSkip(seat, opts) {
   const capOpts = opts.baseHome && !opts.capOpts?.baseHome ? { ...opts.capOpts, baseHome: opts.baseHome } : opts.capOpts;
-  return council.findSeat(seat, capOpts)?.images === true;
+  const live = council.findSeat(seat, capOpts);
+  return live?.available !== true ? "seat-unavailable" : live.images === true ? null : "unsupported";
+}
+const liveImageSeat = (seat, opts) => liveImageSkip(seat, opts) === null;
+
+/** What the relay stores for a seat that was handed images: sent only when the runner really dispatched them. */
+function replyImages(result, count) {
+  if (Number.isInteger(result?.images?.sent)) return { sent: result.images.sent };
+  // runGuestSeat reports dispatched: true once the image stdin went to a spawned guest, even if the run later failed.
+  if (result?.dispatched === true) return { sent: count };
+  // A timeout cannot prove dispatch either way; it is never recorded as sent.
+  return { sent: 0, skipped: count, reason: result?.imagesRefused ? "refused" : result?.timedOut ? "timeout" : "not-dispatched" };
 }
 
 // Race cancellation even if the runner doesn't settle on abort.
@@ -310,10 +323,7 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad, 
     ms: Number.isFinite(result?.ms) ? result.ms : Date.now() - started, usage,
   };
   if (status === "error") reply.error = String(result?.error ?? "guest run failed or returned no text").slice(0, 500);
-  if (images) {
-    reply.images = result?.imagesRefused ? { sent: 0, skipped: images.length, reason: "refused" }
-      : { sent: Number.isInteger(result?.images?.sent) ? result.images.sent : images.length };
-  }
+  if (images) reply.images = replyImages(result, images.length);
   return { reply, slate: block.slate, usageRecorded: result?.usageRecorded };
 }
 
@@ -487,8 +497,8 @@ export function createConferenceRoom(opts = {}) {
       const slate = room.slate; // fixed for this round even when the finalizer goes first
       const activeDocs = room.docs.filter(d => d.enabled && (d.pinned || d.sentInRound == null));
       // This round's images are read once, as in-memory bytes through the pinned attachment store (never a path).
-      // They are sent only in this round, only to seats the registry marks image-capable (seat.images is re-derived
-      // by validateLineup at round start, and runSeat re-checks getGuestImageSpec before the run). Other seats get a marker.
+      // They are sent only in this round, only to seats the live registry marks available and image-capable (checked per
+      // seat before its packet is built, and again in runSeat before the run). Other seats get a marker.
       let payload = null;
       if (images.length) {
         try { payload = images.map(image => ({ mime: image.mime, data: attachments.read(id, image) })); }
@@ -497,7 +507,9 @@ export function createConferenceRoom(opts = {}) {
       for (let i = 0; i < room.lineup.length && !controller.signal.aborted; i++) {
         const seat = room.lineup[i];
         const isFinalizer = i === room.finalizer;
-        const imageSkip = !images.length ? null : !payload ? "unavailable" : seat.images === true ? null : "unsupported";
+        // Recompute from the live registry spec right before the packet is built, so the prompt never tells a seat the
+        // images are attached when runSeat would refuse them. runSeat re-checks once more (refused, never a silent drop).
+        const imageSkip = !images.length ? null : !payload ? "unavailable" : liveImageSkip(seat, opts);
         const prompt = buildRelayPrompt({ docs: activeDocs, slate, owner, replies: room.rounds.at(-1).replies, isFinalizer, images, imageSkip });
         const result = await runSeat(opts, seat, i, prompt, controller.signal, isFinalizer, room.squad, !images.length || imageSkip ? null : payload);
         if (controller.signal.aborted) break;
