@@ -369,3 +369,12 @@ test("wireframe station uses D-6's shared StationDescriptor type and is register
   assert.match(builtins, /\.forEach\(registerStation\)/); assert.match(builtins.split("forEach")[0], /\bwireframeStation\b/);
   const d = Desc.wireframeStation; assert.equal(d.id, "wireframe"); assert.equal(d.n, 5);
 });
+
+test("@Dra U3 fixes: Canvas with a populated diffs map shows .dif and wf-diff-note", () => {
+  const props = { cols: 24, rows: 16, boxes: [box("a", 0, 0, 6, 4), box("b", 8, 8, 6, 4)], selId: null, readOnly: false, overlaps: new Set(), pockets: [], diffs: new Map([["a", "Build shows a list, not a form"]]), onSelect() {}, onDelete() {}, onRect() {}, onDraw() {}, onDrop() {}, onFill() {}, onPull() {} };
+  const h = renderToStaticMarkup(React.createElement(Canvas, props));
+  assert.equal((h.match(/class="wf-box[^"]*\bdif\b/g) || []).length, 1);
+  assert.match(h, /data-testid="wf-diff-note"[^>]*>≠ Build shows a list, not a form/);
+  const none = renderToStaticMarkup(React.createElement(Canvas, { ...props, diffs: undefined }));
+  assert.doesNotMatch(none, /wf-diff-note| dif/);
+});

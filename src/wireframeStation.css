@@ -80,7 +80,7 @@
 .wf-box.ovl { border-color: var(--wf-coral); border-left-color: var(--wf-coral); }
 .wf-box.dif { border-color: var(--wf-coral); }
 .wf-btn.danger { border-color: var(--wf-coral); color: var(--wf-coral); }
-.wf-diff { position: absolute; right: 4px; bottom: 4px; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 3px; background: var(--wf-coral); color: var(--bg, #111); max-width: calc(100% - 8px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.wf-diff { position: absolute; right: 18px; bottom: 4px; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 3px; background: var(--wf-coral); color: var(--bg, #111); max-width: calc(100% - 24px); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .wf-box.live { z-index: 4; opacity: .92; }
 .wf-bh { display: flex; align-items: center; gap: 5px; min-height: 22px; padding: 2px 4px 2px 3px; font-size: 12px; flex: none; background: linear-gradient(var(--wf-p3), transparent); }
 .wf-bh b { flex: 1 1 auto; font-weight: 650; }
@@ -119,6 +119,8 @@
 
 .wf-toast { position: absolute; left: 50%; bottom: 14px; transform: translateX(-50%); z-index: 20; display: flex; align-items: center; gap: 10px; max-width: calc(100% - 24px); padding: 7px 12px; border-radius: 5px; border: 1px solid var(--wf-line); background: var(--wf-p3); box-shadow: var(--hard); font-size: 12.5px; }
 .wf-toast.top { bottom: auto; top: 44px; }
+/* Diff note: an in-flow banner under the toolbar, so it never covers the toolbar buttons or the other toast. */
+.wf-toast.flow { position: static; transform: none; flex: none; align-self: center; margin: 4px 12px; }
 
 @container wfst (max-width: 760px) {
   .wf-main { grid-template-columns: minmax(0, 1fr) 170px; grid-template-rows: auto minmax(0, 1fr); grid-template-areas: "stamps stamps" "can ins"; }

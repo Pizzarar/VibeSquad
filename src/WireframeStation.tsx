@@ -55,6 +55,8 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
   const built = useMemo(() => (diff.on ? builtLayoutFor(screenId, d.boxes, d.cols, d.rows) : null), [diff.on, screenId, d.boxes, d.cols, d.rows]);
   const mism = useMemo<Mismatch[] | null>(() => (built ? diffLayouts(d.boxes, built) : null), [built, d.boxes]);
   const diffs = useMemo(() => (mism && yours ? new Map(mism.map((m) => [m.boxId, m.note])) : undefined), [mism, yours]);
+  // The box carrying the screenId can be deleted while diff is on: built goes null, so drop the diff state rather than leave the button pressed.
+  useEffect(() => { if (diff.on && !built) setDiff({ on: false, note: null }); }, [diff.on, built]);
   const toggleDiff = () => {
     if (diff.on) { setDiff({ on: false, note: null }); return; }
     const m = (() => { const b = builtLayoutFor(screenId, d.boxes, d.cols, d.rows); return b ? diffLayouts(d.boxes, b) : null; })();
@@ -110,6 +112,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
         <button type="button" className="wf-btn sm primary" onClick={() => dispatch({ type: "pin" })}>{d.pinned ? "Unpin" : "Pin as layout"}</button>
       </div>
 
+      {diff.note ? <div className="wf-toast flow" role="status" data-testid="wf-diff-toast"><span>{diff.note}</span><button type="button" className="wf-lnk" onClick={() => setDiff({ on: diff.on, note: null })}>Dismiss</button></div> : null}
       <div className="wf-main">
         <section className="wf-panel wf-stamps">
           <div className="wf-ph">Boxes<span className="wf-grow" /><span className="wf-xs dim">click or drag in</span></div>
@@ -204,7 +207,6 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
         </section>
       </div>
 
-      {diff.note ? <div className="wf-toast top" role="status" data-testid="wf-diff-toast"><span>{diff.note}</span><button type="button" className="wf-lnk" onClick={() => setDiff({ on: diff.on, note: null })}>Dismiss</button></div> : null}
       {st.toast ? (
         <div className={`wf-toast${showBrief ? " top" : ""}`} role="status" data-testid="wf-toast" key={st.toast.n}>
           <span>{st.toast.msg}</span>

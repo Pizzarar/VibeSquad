@@ -64,3 +64,29 @@ test("builtLayoutFor: unregistered screen is null; registered via screen or box 
   assert.equal(builtLayoutFor("settings", [{ screenId: "promise-track" }], 24, 16).boxes.length, 1);
   clearBuiltSpecs();
 });
+
+// ---- @Dra U3 fixes: hostile inputs (Neon M1/M2) ----
+test("builtLayoutFromSpec: NaN/Infinity/negative viewport, grid or dims mean unknown (null)", () => {
+  const one = (size, vp, c = 24, r = 16) => builtLayoutFromSpec(spec({ id: "r", kind: "column", children: [{ id: "a", kind: "text", size }] }, vp), c, r);
+  const ok = { w: "fill", h: 40 };
+  assert.notEqual(one(ok, { width: 240, height: 160 }), null);
+  for (const vp of [{ width: NaN, height: 160 }, { width: 240, height: Infinity }, { width: -240, height: 160 }, { width: 240, height: 0 }]) assert.equal(one(ok, vp), null);
+  for (const [c, r] of [[0, 16], [24, 0], [NaN, 16], [24, Infinity], [-1, 16]]) assert.equal(one(ok, { width: 240, height: 160 }, c, r), null);
+  for (const s of [{ w: "fill", h: NaN }, { w: "fill", h: Infinity }, { w: "fill", h: -5 }, { w: -1, h: 10 }]) assert.equal(one(s, { width: 240, height: 160 }), null);
+});
+test("prototype-key kinds and ids do not leak Object.prototype members", () => {
+  const r = diffLayouts([B("a", "A", "constructor", 0, 0, 2, 2)], built([B("a", "A", "toString", 0, 0, 2, 2)]));
+  assert.equal(r[0].note, "Build shows toString, not constructor");
+  const l = builtLayoutFromSpec(spec({ id: "r", kind: "column", children: [{ id: "a", kind: "toString", size: { w: "fill", h: 40 } }] }), 24, 16);
+  assert.equal(l.boxes[0].kind, "rough");
+});
+test("empty or punctuation-only titles never pair; ids win over titles across all built boxes", () => {
+  const r = diffLayouts([B("a", "", "list", 0, 0, 2, 2), B("b", "!!", "list", 0, 0, 2, 2)], built([B("x", "", "list", 0, 0, 2, 2), B("y", "??", "list", 0, 0, 2, 2)]));
+  assert.deepEqual(r.map((m) => m.boxId), ["a", "b", "built:x", "built:y"]);
+  // box a (title Chat) comes first but built "c" is box b's exact id; a must not steal it by title
+  const s = diffLayouts([B("a", "Chat", "chat", 0, 0, 4, 4), B("c", "Other", "chat", 0, 0, 4, 4)], built([B("c", "Chat", "chat", 0, 0, 4, 4), B("z", "Chat", "chat", 0, 0, 4, 4)]));
+  assert.deepEqual(s, []); // c pairs with c by id, a pairs with z by title: no leftovers
+  const t = diffLayouts([B("a", "Chat", "chat", 0, 0, 4, 4), B("c", "Other", "chat", 0, 0, 4, 4)], built([B("c", "Chat", "chat", 0, 0, 4, 4)]));
+  assert.deepEqual(t.map((m) => m.boxId), ["a"]); // a may not steal c's id partner; c keeps it
+  assert.equal(t[0].note, "Not in the build yet");
+});

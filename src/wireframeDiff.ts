@@ -11,16 +11,23 @@ export type Mismatch = { boxId: string; note: string };
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
 const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 const KIND_WORD: Record<string, string> = { nav: "a nav", tabs: "tabs", topbar: "a top bar", list: "a list", cards: "cards", form: "a form", chat: "a chat", actions: "buttons", metrics: "metrics", cmd: "a command bar", stage: "a stage", rough: "a rough area" };
-const kindWord = (k: string) => KIND_WORD[k] ?? k;
+const kindWord = (k: string) => (Object.hasOwn(KIND_WORD, k) ? KIND_WORD[k] : k);
 
 /** Matching rule: a user box pairs with the built box that has the same id, else the same title (case and punctuation ignored). Each built box pairs at most once. */
 export function diffLayouts(mine: readonly DiffBox[], built: BuiltLayout): Mismatch[] {
   const out: Mismatch[] = [], used = new Set<string>();
-  const pick = (b: DiffBox) => built.boxes.find((c) => !used.has(c.id) && (c.id === b.id || norm(c.title) === norm(b.title)));
+  // Two passes: every exact id pairing first (so a title match can never steal another box's id partner), then normalized non-empty titles.
+  const pair = new Map<DiffBox, DiffBox>();
+  for (const b of mine) { const c = built.boxes.find((x) => !used.has(x.id) && x.id === b.id); if (c) { used.add(c.id); pair.set(b, c); } }
   for (const b of mine) {
-    const c = pick(b);
+    if (pair.has(b)) continue;
+    const t = norm(b.title);
+    const c = t ? built.boxes.find((x) => !used.has(x.id) && norm(x.title) === t) : undefined;
+    if (c) { used.add(c.id); pair.set(b, c); }
+  }
+  for (const b of mine) {
+    const c = pair.get(b);
     if (!c) { out.push({ boxId: b.id, note: "Not in the build yet" }); continue; }
-    used.add(c.id);
     const notes: string[] = [];
     if (c.kind !== b.kind) notes.push(`Build shows ${kindWord(c.kind)}, not ${kindWord(b.kind)}`);
     const dw = c.w - b.w, dh = c.h - b.h;
@@ -54,15 +61,16 @@ export function diffToast(screen: string, mismatches: readonly Mismatch[] | null
 const BLOCK_KIND: Partial<Record<Block["kind"], string>> = { row: "tabs", text: "rough", button: "actions", grid: "cards", column: "list" };
 
 export function builtLayoutFromSpec(spec: WireframeSpec, cols: number, rows: number): BuiltLayout | null {
+  const pos0 = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n > 0;
   const vw = spec.viewport?.width, vh = spec.viewport?.height;
-  if (typeof vw !== "number" || typeof vh !== "number" || vw <= 0 || vh <= 0) return null;
+  if (!pos0(vw) || !pos0(vh) || !pos0(cols) || !pos0(rows)) return null;
   const kids = (spec.root.children ?? []).filter((c) => !c.hidden);
   if (!kids.length) return null;
   const horiz = spec.root.kind === "row";
   const along = (c: Block): Dim | undefined => (horiz ? c.size?.w : c.size?.h), across = (c: Block): Dim | undefined => (horiz ? c.size?.h : c.size?.w);
   for (const c of kids) {
     if (c.anchor && c.anchor.mode !== "flow") return null;
-    for (const d of [along(c), across(c)]) if (typeof d !== "number" && d !== "fill") return null;
+    for (const d of [along(c), across(c)]) if (d !== "fill" && !(typeof d === "number" && Number.isFinite(d) && d >= 0)) return null;
   }
   const total = horiz ? vw : vh, fixed = kids.reduce((t, c) => t + (typeof along(c) === "number" ? (along(c) as number) : 0), 0);
   const fills = kids.filter((c) => along(c) === "fill").length, share = fills ? Math.max(0, total - fixed) / fills : 0;
@@ -74,7 +82,7 @@ export function builtLayoutFromSpec(spec: WireframeSpec, cols: number, rows: num
     pos += a;
     const x0 = Math.min(cols - 1, Math.max(0, Math.round(px / cw))), y0 = Math.min(rows - 1, Math.max(0, Math.round(py / ch)));
     const x1 = Math.min(cols, Math.max(x0 + 1, Math.round((px + pw) / cw))), y1 = Math.min(rows, Math.max(y0 + 1, Math.round((py + ph) / ch)));
-    boxes.push({ id: c.id, title: c.id.replace(/-/g, " "), kind: BLOCK_KIND[c.kind] ?? "rough", x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    boxes.push({ id: c.id, title: c.id.replace(/-/g, " "), kind: Object.hasOwn(BLOCK_KIND, c.kind) ? (BLOCK_KIND[c.kind] as string) : "rough", x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
   }
   return { cols, rows, boxes };
 }
