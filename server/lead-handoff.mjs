@@ -5,7 +5,7 @@ import { buildContextChips, usesContextChips, withSavedReply } from "./context-c
 import { workerBranchState } from "./worker-branch.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PLAN_PATH_RE } from "./plan-log.mjs";
@@ -740,7 +740,7 @@ export function synthesizeHandoffPacket({
   // E2: the brief's boundaries are synthesis-owned metadata for THIS packet revision (offsets + hash of the exact text). Never
   // markers inside the packet text, so manual/legacy/edited packets stay opaque and the default render is untouched.
   const summarySection = content.slice(briefStart, briefStart + briefBody.length) === briefBody
-    ? { v: 1, sha256: packetSha(content), sectionSha256: packetSha(briefBody), start: briefStart, end: briefStart + briefBody.length }
+    ? sealSummarySection({ v: 1, sha256: packetSha(content), sectionSha256: packetSha(briefBody), start: briefStart, end: briefStart + briefBody.length, rev: randomUUID() })
     : null;
   try { writeFileSync(summarySidecarPath(packetPath), JSON.stringify(summarySection ?? {}), "utf8"); } catch { /* opaque packet: full arm behaviour */ }
 
@@ -778,6 +778,9 @@ export const isNonClaudeProvider = (provider) => {
 
 const SUMMARY_OMITTED = "(full text omitted here: see the clipped BRAINSTORM SUMMARY block below)";
 const packetSha = (text) => createHash("sha256").update(String(text), "utf8").digest("hex");
+// Binds the exact range to this synthesis revision: an offset-only edit (e.g. to a duplicate heading/body inside a worker title) breaks it.
+const bindSummary = (r) => packetSha([r.rev, r.sha256, r.sectionSha256, r.start, r.end].join("\n"));
+const sealSummarySection = (r) => ({ ...r, bind: bindSummary(r) });
 const summarySidecarPath = (packetPath) => `${packetPath}.summary.json`;
 
 /** Sidecar written by synthesizeHandoffPacket for the packet at packetPath; null when absent/unreadable. Caller must still match the hash. */
@@ -791,13 +794,20 @@ export function readSummarySection(packetPath) {
  * metadata whose hash matches the exact packet text is trusted; any other packet (legacy, manual, edited) is opaque and returned whole.
  */
 function validSummaryBoundary(packet, sec) {
+  try { return validSummaryBoundaryUnsafe(packet, sec); } catch { return null; }
+}
+
+function validSummaryBoundaryUnsafe(packet, sec) {
   if (!sec || typeof sec !== "object" || Array.isArray(sec)) return null;
   const keys = Object.keys(sec).sort().join(",");
-  if (keys !== "end,sectionSha256,sha256,start,v" || sec.v !== 1) return null;
+  if (keys !== "bind,end,rev,sectionSha256,sha256,start,v" || sec.v !== 1) return null;
   const { start, end } = sec;
+  if (typeof sec.rev !== "string" || !sec.rev || typeof sec.bind !== "string") return null;
+  if (typeof sec.sha256 !== "string" || typeof sec.sectionSha256 !== "string") return null;
   if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > packet.length) return null;
-  if (typeof sec.sha256 !== "string" || sec.sha256 !== packetSha(packet)) return null;
-  if (typeof sec.sectionSha256 !== "string" || sec.sectionSha256 !== packetSha(packet.slice(start, end))) return null;
+  if (sec.bind !== bindSummary(sec)) return null;
+  if (sec.sha256 !== packetSha(packet)) return null;
+  if (sec.sectionSha256 !== packetSha(packet.slice(start, end))) return null;
   // Structural boundaries synthesis wrote: the summary heading right before the section, a line break (or the end) right after.
   if (!/(^|\n)## Lane Brainstorm Summary \([^\n]*\)\n\n$/.test(packet.slice(0, start))) return null;
   if (end < packet.length && packet[end] !== "\n") return null;
