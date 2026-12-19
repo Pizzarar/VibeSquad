@@ -330,17 +330,34 @@ export function failureDigestLabel(line) {
 }
 
 // Reviewers may prefix either C/H/M/L or its H/M/L copy with VERDICT:.
-// Drop only a zero critical count. Compare remaining counts and target byte-for-byte.
+// Drop only a zero critical count. Compare remaining counts and the rest of the line byte-for-byte; the target compares by
+// sha prefix (sameTarget, idea-2883).
 // Commit tips and plan: targets fold alike (rn-41e0d915d4a8 L1): `VERDICT: PASS 0/0/0/0 plan:<sha>`, `PASS 0/0/0 plan:<sha>`
 // and `PASS crit=0 major=0 minor=0 plan:<sha>` agree.
 function passKey(entry) {
   const line = entry.line.trim();
-  // idea-2827: a key=value line keys on its folded counts and exact target, so it agrees with the numeric line it equals.
+  // idea-2827: a key=value line keys on its folded counts (same `<head> \0` shape as below), so it agrees with the numeric line
+  // it equals.
   if (KV_PARSE_RE.test(line)) {
     const { verdict, high, medium, low, hash, base } = entry.verdict;
-    return `${verdict} ${high}/${medium}/${low} ${base ? `${base}..` : ""}${hash}`;
+    return { key: `${verdict} ${high}/${medium}/${low} \u0000`, target: `${base ? `${base}..` : ""}${hash}` };
   }
-  return line.replace(/^(?:VERDICT: )?PASS (?:0\/)?(?=\d+\/\d+\/\d+ )/, "PASS ");
+  const norm = line.replace(/^(?:VERDICT: )?PASS (?:0\/)?(?=\d+\/\d+\/\d+ )/, "PASS ");
+  // idea-2883: split the target out of the line (the parse match ends with it), so the full and short sha forms of one tip
+  // can agree while every other byte (counts, spacing, trailing bold) still has to match.
+  const m = LINE_PARSE_RE.exec(norm);
+  if (!m) return { key: norm, target: "" };
+  return { key: `${norm.slice(0, m[0].length - m[3].length)}\u0000${norm.slice(m[0].length)}`, target: m[3] };
+}
+
+/** idea-2883: two verdict targets name the same commit(s): the same shape (bare tip, base..tip, or plan:) with each sha equal
+ * to or a prefix of the other's (`04ebd8b8` and `04ebd8b80d1b…`). A plan hash is always the full 64 hex, so it stays exact. */
+function sameTarget(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.startsWith("plan:") || b.startsWith("plan:")) return false;
+  const pa = a.split("..");
+  const pb = b.split("..");
+  return pa.length === pb.length && pa.every((x, i) => x.startsWith(pb[i]) || pb[i].startsWith(x));
 }
 
 function effectiveVerdict(text) {
@@ -353,11 +370,18 @@ function effectiveVerdict(text) {
   if (entries.length === 1) return entries[0];
   const [first, ...rest] = entries.filter(typedReview);
   if (!first) return null;
-  const key = passKey(first);
+  const { key } = passKey(first);
   let selected = first;
+  // idea-2883: the most specific target seen so far. Every earlier target is a prefix-twin of it, so checking each new target
+  // against it alone keeps all of them pairwise compatible (`04ebd8b8aa` and `04ebd8b8bb` never both pass via `04ebd8b8`).
+  let target = passKey(first).target;
   for (const entry of rest) {
-    if (passKey(entry) !== key) return null;
-    // Prefer the last equivalent format, keeping the original for identical repeats.
+    const k = passKey(entry);
+    if (k.key !== key || !sameTarget(k.target, target)) return null;
+    // Prefer the last equivalent format, keeping the original for identical repeats; never trade a full sha for its short
+    // prefix, so the gate checks the tip against the most specific sha the reviewer wrote.
+    if (k.target.length < target.length) continue;
+    target = k.target;
     if (entry.line.trim() !== selected.line.trim()) selected = entry;
   }
   return selected;

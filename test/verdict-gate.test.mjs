@@ -938,6 +938,71 @@ test("idea-2727: matching first and last lines cannot hide a conflicting verdict
   assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).verdictLine, fail);
 });
 
+// idea-2883: rn-e3429d1c1342's real final (trimmed prose): the verdict once with H/M/L + the full tip, once with C/H/M/L + the
+// 8-char tip. Same verdict, so it counts once; the more specific (full-sha) line is the one the gate checks against the tip.
+const RN_E342_TIP = "04ebd8b80d1bbc5e5c454542bef446943c9bed51";
+const RN_E342_FIRST = `PASS 0/0/2 ${RN_E342_TIP}`;
+const RN_E342_LAST = "PASS 0/0/0/2 04ebd8b8";
+const RN_E342_FINAL = [
+  "Shell is blocked in Ask mode, so I’ll reconstruct the merge from the worktree files and git metadata I can read.",
+  RN_E342_FIRST, "",
+  `Tip \`${RN_E342_TIP}\` is the merge of unit \`0bb293d4763a68ac832ae79c5580d11a96510b77\` with origin/master \`627db4b4f3ff2ee2ee51969d11127623aaf37d63\`.`,
+  "L1 [docs-scope] `server/push-guard.mjs:769` — if post-merge undo fails while `MERGE_HEAD` exists, the printed recovery is `git reset --keep <orig>`.",
+  "L2 [docs-scope] `docs/WORKFLOWS.md:45` — the syntax-gate row still says a failed post-merge is undone with `git reset --keep ORIG_HEAD` only.",
+  "Tests: not run (Ask mode blocked the shell).", "",
+  RN_E342_LAST,
+].join("\n");
+
+test("idea-2883: H/M/L + full sha and C/H/M/L + short sha prefix count as one verdict (rn-e3429d1c1342)", () => {
+  const tip = RN_E342_TIP;
+  for (const lastMessage of [RN_E342_FINAL, `${RN_E342_LAST}\nNotes\n${RN_E342_FIRST}`, `VERDICT: ${RN_E342_FIRST}\n${RN_E342_LAST}`,
+    `${RN_E342_FIRST}\nVERDICT PASS crit=0 major=0 minor=0 low=2 04ebd8b8`]) {
+    const gate = evaluateVerdictGate({ agent: reviewer, lastMessage, tip });
+    assert.equal(gate.code, GATE_EXIT.pass, gate.reason);
+    assert.ok(gate.line.endsWith(RN_E342_TIP), gate.line); // the full-sha line wins over its short twin
+    assert.equal(reviewVerdict(lastMessage).sha, RN_E342_TIP);
+    assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).verdictLine, gate.line);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }).line, gate.line);
+    assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage, tip }).line, gate.line);
+    assert.equal(itemVerdict({ kind: "agent", final: lastMessage }), gate.line.replace(/^VERDICT: /, ""));
+  }
+  // The full sha stays binding: a tip sharing only the 8-char prefix is a stale review, not a PASS.
+  const other = "04ebd8b8" + "f".repeat(32);
+  assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage: RN_E342_FINAL, tip: other }).code, GATE_EXIT.staleHash);
+  // Ranges fold per end: a full base..tip and its short twin agree.
+  const base = "627db4b4f3ff2ee2ee51969d11127623aaf37d63";
+  const range = `PASS 0/0/2 ${base}..${tip}\nPASS 0/0/0/2 627db4b4..04ebd8b8`;
+  assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage: range, tip }).code, GATE_EXIT.pass);
+});
+
+test("idea-2883: a short/full sha pair still refuses a different outcome, counts or sha", () => {
+  const tip = RN_E342_TIP;
+  // PASS vs FAIL: the FAIL wins, never folded into the PASS.
+  for (const lastMessage of [`${RN_E342_FIRST}\nFAIL 0/0/1/2 04ebd8b8`, `FAIL 0/1/2 ${tip}\n${RN_E342_LAST}`]) {
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.fail, lastMessage);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }).line.startsWith("FAIL"), true);
+  }
+  for (const lastMessage of [
+    `${RN_E342_FIRST}\nPASS 0/0/0/3 04ebd8b8`, // count mismatch
+    `${RN_E342_FIRST}\nPASS 0/0/1/2 04ebd8b8`, // medium count mismatch
+    `PASS 0/0/3 ${tip}\n${RN_E342_LAST}`,
+    `${RN_E342_FIRST}\nPASS 0/0/0/2 04ebd8b9`, // short sha is not a prefix of the full one
+    `${RN_E342_FIRST}\nPASS 0/0/0/2 ${"04ebd8b8" + "0".repeat(32)}`, // two different full shas
+    `${RN_E342_LAST}\nPASS 0/0/2 04ebd8b8aa\nPASS 0/0/2 04ebd8b8bb`, // each extends the short one, not each other
+    `${RN_E342_FIRST}\nPASS 0/0/0/2 627db4b4..04ebd8b8`, // a range is not the bare tip
+    `PASS 0/0/2 627db4b4..${tip}\nPASS 0/0/0/2 627db4b5..04ebd8b8`, // bases disagree
+    `${RN_E342_FIRST}\nPASS  0/0/0/2 04ebd8b8`, // spelling still compares byte-for-byte outside the sha
+  ]) {
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.noVerdict, lastMessage);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }), null, lastMessage);
+    assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).noVerdict, true, lastMessage);
+    assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage, tip }), null, lastMessage);
+  }
+  // Plan targets stay exact (a plan hash is always the full 64 hex).
+  const plan = "a".repeat(64);
+  assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage: `PASS 0/0/2 plan:${plan}\nPASS 0/0/0/2 plan:${plan}`, planSha: plan }).code, GATE_EXIT.pass);
+});
+
 test("idea-2727: repeated PASS still requires the reviewed tip and a reviewer", () => {
   const lastMessage = "PASS 0/0/0 bbbbbbb\nPASS 0/0/0 bbbbbbb";
   const agent = { labels: { profile: "Implement" } };
@@ -1186,6 +1251,8 @@ test("idea-2827: repeats count once, equal numeric lines agree, and different co
     [`${kv}\nNotes\nPASS 0/1/0 bbbbbbb`, "PASS 0/1/0 bbbbbbb"],
     [`PASS 0/0/1/0 bbbbbbb\n${kv}`, kv],
     [`VERDICT: PASS 0/1/0 bbbbbbb\nPASS crit=0, major=0, minor=1, low=0 bbbbbbb`, "PASS crit=0, major=0, minor=1, low=0 bbbbbbb"],
+    // idea-2883: a longer prefix of the same tip is the same target (was a conflict under byte-for-byte targets).
+    [`${kv}\nPASS crit=0 major=0 minor=1 bbbbbbbb`, "PASS crit=0 major=0 minor=1 bbbbbbbb"],
   ]) {
     const gate = evaluateVerdictGate({ agent: reviewer, lastMessage, tip });
     assert.equal(gate.code, GATE_EXIT.pass, lastMessage);
@@ -1197,7 +1264,7 @@ test("idea-2827: repeats count once, equal numeric lines agree, and different co
   for (const other of [
     "PASS 0/0/1 bbbbbbb", // 3-count H/M/L: low=1, not minor=1
     "PASS crit=0 major=0 minor=2 bbbbbbb", "PASS crit=0 major=0 minor=1 low=1 bbbbbbb",
-    "PASS crit=0 major=0 minor=1 aaaaaaa..bbbbbbb", "PASS crit=0 major=0 minor=1 bbbbbbbb",
+    "PASS crit=0 major=0 minor=1 aaaaaaa..bbbbbbb", "PASS crit=0 major=0 minor=1 cbbbbbb",
   ]) {
     const lastMessage = [kv, other, kv].join("\n");
     assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.noVerdict, other);
