@@ -3486,6 +3486,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     const home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
     const versionId = await resolveVersionIdByCommit(home, String(team.id).toLowerCase(), telemetry.buildHash, submittedTelemetry.versionId);
     if (versionId) telemetry.versionId = versionId;
+    else delete telemetry.versionId; // only a server-resolved ready version may supply the hit sha
     if (!clientReportId) return sendJson(res, 200, await fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient }));
     // Idempotent resend: scoped to (caller.id, teamId, clientReportId), so one tester can never probe another's ids.
     // PTO-B1: the owner's key has another shape (4 items), so it can never collide with a tester device's key; PTO-B1b: it
@@ -3518,8 +3519,6 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
 async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient = null, clientReportId = null }) {
   const card = await parkTesterCard(caller, team, laneId, testerReportMarkdown(caller, text, telemetry), rootDir, telemetry, clientReportId);
   const out = { ok: true, cardId: card.id, laneId, intent: card.intent };
-  // Riff-and-Return R1: also an open preview hit (sha from versionId->commit, else buildHash; none when unknown). Never fails the report.
-  await fileRiffHit({ home: process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"), project: String(team.id).toLowerCase(), text, tel: telemetry, card, shot });
   if (shot) {
     try {
       await attachInboxMedia({ cardId: card.id, mime: shot.mime, bytes: shot.bytes });
@@ -3529,6 +3528,9 @@ async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, r
       out.screenshotError = redactTester(e?.message ?? e);
     }
   }
+  // Riff-and-Return R1: also an open preview hit (sha from versionId->commit, else buildHash; none when unknown). Never fails the
+  // report; the screenshot is referenced only once its attachment succeeded.
+  await fileRiffHit({ home: process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"), project: String(team.id).toLowerCase(), text, tel: telemetry, card, shot: out.screenshotAttached ? shot : null });
   if (card.intent === "note") {
     await appendTesterNote(caller, card);
     return { ...out, delivered: false, threadAgentId: null };

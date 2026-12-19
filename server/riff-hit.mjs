@@ -10,6 +10,7 @@ const SHA = /^[0-9a-f]{7,40}$/i;
 const VERSION_ID = /^pv_[a-z0-9_-]{6,32}$/;
 const PROJECT_SLUG = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 export const RIFF_BUCKETS = Object.freeze(["keep", "change", "next"]);
+const ENCOUNTER_ID = /^[a-z0-9_-]{1,120}$/i;
 const BUILD_ID = /^[A-Za-z0-9._-]{1,64}$/;
 
 let addHitImpl = addHit;
@@ -25,7 +26,7 @@ export async function versionCommit(home, project, versionId) {
   try {
     const data = JSON.parse(await readFile(join(home, "playable-versions", project, "versions.json"), "utf8"));
     const v = Array.isArray(data?.versions) ? data.versions.find((x) => x?.versionId === versionId) : null;
-    return v && typeof v.commit === "string" && SHA.test(v.commit) ? { commit: v.commit, branch: typeof v.branch === "string" ? v.branch : null } : null;
+    return v && v.status === "ready" && typeof v.commit === "string" && SHA.test(v.commit) ? { commit: v.commit, branch: typeof v.branch === "string" ? v.branch : null } : null;
   } catch {
     return null;
   }
@@ -47,7 +48,8 @@ export function buildHitMeta({ reportId, tel, screenshotRef = null }) {
   put("intent", tel.intent === "note" || tel.intent === "apply" ? tel.intent : undefined);
   put("buildId", sanitizeBuildId(tel.buildId));
   put("bucket", sanitizeBucket(tel.bucket));
-  if (meta.scene) meta.bookmark = { scene: meta.scene, ...(s(tel.encounterId, 120) ? { encounterId: s(tel.encounterId, 120) } : {}) };
+  const enc = typeof tel.encounterId === "string" && ENCOUNTER_ID.test(tel.encounterId) ? tel.encounterId : undefined;
+  if (meta.scene) meta.bookmark = { scene: meta.scene, ...(enc ? { encounterId: enc } : {}) };
   return meta;
 }
 
