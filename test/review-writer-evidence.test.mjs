@@ -5,21 +5,25 @@
 import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path, { join } from "node:path";
 import test from "node:test";
 import { inspectReview, promiseWriters, reviewStamp, verifyReview } from "../server/review-risk.mjs";
-import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
+import { MAX_BRANCH_COMMITS, MAX_RUN_LOG_BYTES, defaultGit, loadWriterEvidence, readRunActivity } from "../server/review-writer-evidence.mjs";
 import {
   COMMIT_SLACK_AFTER_MS,
+  cumulativeWriters,
   resolveWriterFamilies,
   reviewRangeBaseOf,
   runActivityFromLog,
   pathOutsideCwd,
   READ_ONLY_PROGRAMS,
+  observedNoChangeSince,
+  OBSERVED_CHANGE_SLACK_MS,
   shellMayWrite,
   toolCallMayWrite,
+  toolCallWriteEffect,
   writerFamiliesFromAgents,
   writerRunsByEvidence,
 } from "../server/review-writer.mjs";
@@ -43,6 +47,8 @@ const CLAUDE = run("rn-claude1", "claude", "claude-opus-5-5");
 const GEMINI = run("rn-gemini1", "antigravity-cli", "gemini-4-neon");
 const commit = (sha, ms, extra = {}) => ({ sha, authorMs: ms, commitMs: ms, merge: false, inScope: true, ...extra });
 const act = (startMs, endMs, writeMs = []) => ({ startMs, endMs, writeMs });
+/** idea-2950 A: activity whose may-write calls are `maybeMs` (uncertain) plus `effectMs` (structured edits). */
+const act2 = (startMs, endMs, maybeMs = [], effectMs = []) => ({ startMs, endMs, writeMs: [...maybeMs, ...effectMs].sort((a, b) => a - b), effectMs, cwd: CWD });
 const ids = (r) => r.runs.map((a) => a.id).sort();
 /** resolveWriterFamilies' family fields only (idea-1798 adds writerModels / writerModelsKnown / tips, asserted separately). */
 const core = ({ writerModels, records, writerModelsKnown, tips, tipBranch, ...rest }) => rest;
@@ -481,14 +487,14 @@ test("rn-80f82116e662 M3: a shell call with a missing, empty or truncated comman
 test("rn-80f82116e662 L2: a corrupt runner-log line, or a tool call with no valid time, reads as no log (null: the run counts)", () => {
   const head = JSON.stringify({ ts: T0, type: "created", cwd: "/w/unit-x" });
   const done = JSON.stringify({ ts: T0 + 1000, type: "turn_done" });
-  assert.deepEqual(runActivityFromLog(`${head}\n${done}\n`), { startMs: T0, endMs: T0 + 1000, writeMs: [] });
+  assert.deepEqual(runActivityFromLog(`${head}\n${done}\n`), { startMs: T0, endMs: T0 + 1000, writeMs: [], effectMs: [], cwd: "/w/unit-x" });
   assert.equal(runActivityFromLog(`${head}\nnot json\n${done}`), null);
   assert.equal(runActivityFromLog(`${head}\n{"ts":${T0 + 500},"type":"tool","phase":"call","name":"Ed`), null);
   assert.equal(runActivityFromLog(`${head}\n${JSON.stringify({ ts: "bad", type: "tool", phase: "call", name: "Edit" })}\n${done}`), null);
   assert.equal(runActivityFromLog(`${head}\n${JSON.stringify({ type: "tool", phase: "call", name: "Edit" })}\n${done}`), null);
   // A read-only call or a non-tool event without a time is not a lost write.
-  assert.deepEqual(runActivityFromLog(`${head}\n${JSON.stringify({ ts: "bad", type: "tool", phase: "call", name: "Read" })}\n${done}`), { startMs: T0, endMs: T0 + 1000, writeMs: [] });
-  assert.deepEqual(runActivityFromLog(`${head}\n${JSON.stringify({ type: "output", text: "x" })}\n${done}\n\n`), { startMs: T0, endMs: T0 + 1000, writeMs: [] });
+  assert.deepEqual(runActivityFromLog(`${head}\n${JSON.stringify({ ts: "bad", type: "tool", phase: "call", name: "Read" })}\n${done}`), { startMs: T0, endMs: T0 + 1000, writeMs: [], effectMs: [], cwd: "/w/unit-x" });
+  assert.deepEqual(runActivityFromLog(`${head}\n${JSON.stringify({ type: "output", text: "x" })}\n${done}\n\n`), { startMs: T0, endMs: T0 + 1000, writeMs: [], effectMs: [], cwd: "/w/unit-x" });
 });
 
 // ---- rn-8226a3cc77fe: the read-only surface shrinks to programs whose arguments cannot write or run anything. Reviewer
@@ -974,10 +980,10 @@ test("runActivityFromLog: lifetime from created .. last progress event; may-writ
     { seq: 8, ts: T0 + 9 * MIN, type: "archived" }, // bookkeeping: does not extend the lifetime
   ];
   const text = `${lines.map((l) => JSON.stringify(l)).join("\n")}\n`;
-  assert.deepEqual(runActivityFromLog(text), { startMs: T0, endMs: T0 + 5000, writeMs: [T0 + 3000, T0 + 4000] });
+  assert.deepEqual(runActivityFromLog(text), { startMs: T0, endMs: T0 + 5000, writeMs: [T0 + 3000, T0 + 4000], effectMs: [T0 + 3000], cwd });
   assert.equal(runActivityFromLog(lines.slice(1).map((l) => JSON.stringify(l)).join("\n")), null);
   assert.equal(runActivityFromLog(""), null);
-  assert.deepEqual(runActivityFromLog(JSON.stringify(lines[0])), { startMs: T0, endMs: T0, writeMs: [] });
+  assert.deepEqual(runActivityFromLog(JSON.stringify(lines[0])), { startMs: T0, endMs: T0, writeMs: [], effectMs: [], cwd });
 });
 
 // ---- loadWriterEvidence on temp git repos + runner logs
@@ -1401,8 +1407,8 @@ test(
     writeFileSync(join(home, "agents-archive", "rn-old1.jsonl"), log(repo, T0 + MIN));
     const runs = [{ id: "rn-live1", cwd: repo }, { id: "rn-old1", cwd: repo }, { id: "rn-gone1", cwd: repo }, { id: "../etc/passwd", cwd: repo }, { id: "rn-live1", cwd: repo }];
     const ev = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs, home });
-    assert.deepEqual(ev.activity["rn-live1"], { startMs: T0, endMs: T0 + 2000, writeMs: [T0 + 1000] });
-    assert.deepEqual(ev.activity["rn-old1"], { startMs: T0 + MIN, endMs: T0 + MIN + 2000, writeMs: [T0 + MIN + 1000] });
+    assert.deepEqual(ev.activity["rn-live1"], { startMs: T0, endMs: T0 + 2000, writeMs: [T0 + 1000], effectMs: [T0 + 1000], cwd: repo });
+    assert.deepEqual(ev.activity["rn-old1"], { startMs: T0 + MIN, endMs: T0 + MIN + 2000, writeMs: [T0 + MIN + 1000], effectMs: [T0 + MIN + 1000], cwd: repo });
     assert.equal(ev.activity["rn-gone1"], null);
     assert.equal(ev.activity["../etc/passwd"], null);
     assert.equal(await readRunActivity("rn-gone1", { home }), null);
@@ -1416,7 +1422,7 @@ test(
     mkdirSync(join(home, "agents"), { recursive: true });
     const lines = [{ ts: T0, type: "created", cwd: repo }, { ts: T0 + 1000, type: "turn_done" }].map((l) => JSON.stringify(l)).join("\n");
     writeFileSync(join(home, "agents", "rn-big1.jsonl"), lines);
-    assert.deepEqual(await readRunActivity("rn-big1", { home }), { startMs: T0, endMs: T0 + 1000, writeMs: [] });
+    assert.deepEqual(await readRunActivity("rn-big1", { home }), { startMs: T0, endMs: T0 + 1000, writeMs: [], effectMs: [], cwd: repo });
     assert.equal(await readRunActivity("rn-big1", { home, maxBytes: 10 }), null);
     assert.ok(MAX_RUN_LOG_BYTES >= 16 * 1024 * 1024 && MAX_RUN_LOG_BYTES <= 64 * 1024 * 1024, "real logs reach 7+ MB");
     // origin/HEAD, origin/master and master all at one sha: one merge-base, one count.
@@ -1772,4 +1778,381 @@ test("1219C-G sol H1/H2/H4: cat-file --text is --textconv, options after `--` st
   ]) {
     assert.equal(shellMayWrite(cmd), false, cmd);
   }
+});
+
+
+// ---- idea-2950 A: writer attribution from observed effects
+
+test("idea-2950 A: toolCallWriteEffect splits structured edits (write) from calls that only may write (maybe)", () => {
+  const cwd = "/home/u/.vibesquad/worktrees/VibeSquad/unit-x";
+  const claude = (name, input = {}) => ({ type: "tool", phase: "call", name, input });
+  const acp = (kind, name, command) => ({ type: "tool", phase: "call", kind, name, ...(command ? { command } : {}) });
+  assert.equal(toolCallWriteEffect(claude("Edit", { file_path: `${cwd}/a.ts` }), cwd), "write");
+  assert.equal(toolCallWriteEffect(claude("Write", { file_path: "src/a.ts" }), cwd), "write");
+  assert.equal(toolCallWriteEffect(claude("NotebookEdit", { notebook_path: `${cwd}/n.ipynb` }), cwd), "write");
+  assert.equal(toolCallWriteEffect(claude("apply_patch"), cwd), "write");
+  assert.equal(toolCallWriteEffect(claude("Edit", { file_path: "../other-unit/a.ts" }), cwd), "none");
+  assert.equal(toolCallWriteEffect(acp("edit", "File src/a.ts"), cwd), "write");
+  assert.equal(toolCallWriteEffect(acp("delete", "File a.ts"), cwd), "write");
+  assert.equal(toolCallWriteEffect(acp("move", "Move a b"), cwd), "write");
+  // Read-only reads stay "none".
+  assert.equal(toolCallWriteEffect(claude("Bash", { command: "git log --oneline -5" }), cwd), "none");
+  assert.equal(toolCallWriteEffect(acp("execute", "git diff", "git diff --stat"), cwd), "none");
+  assert.equal(toolCallWriteEffect(acp("read", "File a.ts"), cwd), "none");
+  // Uncertain: test runners, cap-cut ACP commands, missing commands, unknown tools / kinds, subagents, null entries.
+  assert.equal(toolCallWriteEffect(claude("Bash", { command: "npm test" }), cwd), "maybe");
+  assert.equal(toolCallWriteEffect(claude("Bash", {}), cwd), "maybe");
+  assert.equal(toolCallWriteEffect(acp("execute", "long", `git log ${"x".repeat(600)}`), cwd), "maybe");
+  assert.equal(toolCallWriteEffect(acp("execute", "no command"), cwd), "maybe");
+  assert.equal(toolCallWriteEffect(acp("other", "Run schedule"), cwd), "maybe");
+  assert.equal(toolCallWriteEffect(acp("brand_new_kind", "x"), cwd), "maybe");
+  assert.equal(toolCallWriteEffect(claude("Agent", { prompt: "go" }), cwd), "maybe");
+  assert.equal(toolCallWriteEffect(claude("SomeNewTool"), cwd), "maybe");
+  assert.equal(toolCallWriteEffect(null, cwd), "maybe");
+  // toolCallMayWrite is unchanged: anything but "none".
+  assert.equal(toolCallMayWrite(claude("Bash", { command: "npm test" }), cwd), true);
+  assert.equal(toolCallMayWrite(claude("apply_patch"), cwd), true);
+});
+
+test("idea-2950 A: runActivityFromLog records structured-edit times (effectMs) and the judged cwd", () => {
+  const cwd = "/w/unit-x";
+  const lines = [
+    { ts: T0, type: "created", cwd },
+    { ts: T0 + 1000, type: "tool", phase: "call", kind: "execute", name: "npm test", command: "npm test" },
+    { ts: T0 + 2000, type: "tool", phase: "call", kind: "edit", name: "File src/a.ts" },
+    { ts: T0 + 3000, type: "tool", phase: "call", kind: "execute", name: "git log", command: "git log --oneline" },
+    { ts: T0 + 4000, type: "turn_done" },
+  ].map((l) => JSON.stringify(l)).join("\n");
+  assert.deepEqual(runActivityFromLog(lines), { startMs: T0, endMs: T0 + 4000, writeMs: [T0 + 1000, T0 + 2000], effectMs: [T0 + 2000], cwd });
+});
+
+test("idea-2950 A: a read-only (maybe-only) run is no writer when observed unchanged; missing telemetry stays a writer", () => {
+  const commits = [commit("c1", T0 + 5 * MIN)];
+  const claudeAct = act2(T0, T0 + 10 * MIN, [], [T0 + 4 * MIN]);
+  const gem = { ...GEMINI, status: "closed" };
+  const gemAct = act2(T0 + 20 * MIN, T0 + 25 * MIN, [T0 + 21 * MIN, T0 + 22 * MIN]); // long ACP command, npm test ...
+  const clean = { clean: true, lastMoveMs: T0 + 5 * MIN }; // last reflog move = the claude commit
+  const judge = (activity, observed) => ids(writerRunsByEvidence([CLAUDE, gem], { commits, activity, ...(observed === undefined ? {} : { observed }) }));
+  const activity = { "rn-claude1": claudeAct, "rn-gemini1": gemAct };
+  // Observed: clean tree, no move since its calls -> read-only activity does not make a writer.
+  assert.deepEqual(judge(activity, { "rn-gemini1": clean }), ["rn-claude1"]);
+  // Missing telemetry (no observed map, a null entry, an old-shape activity record) -> conservative: still a writer.
+  assert.deepEqual(judge(activity), ["rn-claude1", "rn-gemini1"]);
+  assert.deepEqual(judge(activity, { "rn-gemini1": null }), ["rn-claude1", "rn-gemini1"]);
+  assert.deepEqual(judge({ ...activity, "rn-gemini1": act(T0 + 20 * MIN, T0 + 25 * MIN, [T0 + 21 * MIN]) }, { "rn-gemini1": clean }), ["rn-claude1", "rn-gemini1"]);
+  // Observed file change: a dirty tree, or a HEAD / stash move after (or just before) its first may-write call -> writer.
+  assert.deepEqual(judge(activity, { "rn-gemini1": { clean: false } }), ["rn-claude1", "rn-gemini1"]);
+  assert.deepEqual(judge(activity, { "rn-gemini1": { clean: true, lastMoveMs: T0 + 30 * MIN } }), ["rn-claude1", "rn-gemini1"]);
+  assert.deepEqual(judge(activity, { "rn-gemini1": { clean: true, lastMoveMs: T0 + 21 * MIN - OBSERVED_CHANGE_SLACK_MS } }), ["rn-claude1", "rn-gemini1"]);
+  assert.deepEqual(judge(activity, { "rn-gemini1": { clean: true, lastMoveMs: NaN } }), ["rn-claude1", "rn-gemini1"]);
+  // A structured edit (Edit / ACP edit) is a write whatever the worktree shows.
+  assert.deepEqual(judge({ ...activity, "rn-gemini1": act2(T0 + 20 * MIN, T0 + 25 * MIN, [T0 + 21 * MIN], [T0 + 22 * MIN]) }, { "rn-gemini1": clean }), ["rn-claude1", "rn-gemini1"]);
+});
+
+test("idea-2950 A r4 (rn-acbb721d8c86 M1): 300k late may-write calls, no observation -> writer, no stack overflow", () => {
+  const commits = [commit("c1", T0 + 5 * MIN)];
+  const gem = { ...GEMINI, status: "closed" };
+  const writeMs = Array.from({ length: 300_000 }, (_, i) => T0 + 21 * MIN + (i % 60_000));
+  const activity = { "rn-claude1": act2(T0, T0 + 10 * MIN, [], [T0 + 4 * MIN]), "rn-gemini1": { startMs: T0 + 20 * MIN, endMs: T0 + 25 * MIN, writeMs, effectMs: [], cwd: CWD } };
+  assert.throws(() => Math.min(...writeMs), RangeError); // the old spread
+  const judge = (observed) => ids(writerRunsByEvidence([CLAUDE, gem], { commits, activity, ...(observed === undefined ? {} : { observed }) }));
+  assert.deepEqual(judge(), ["rn-claude1", "rn-gemini1"]); // production default: observation off
+  assert.deepEqual(judge({}), ["rn-claude1", "rn-gemini1"]);
+  assert.deepEqual(judge({ "rn-gemini1": null }), ["rn-claude1", "rn-gemini1"]);
+  // With an observation the earliest call is still found (loop): clean before it clears, a move after it does not.
+  assert.deepEqual(judge({ "rn-gemini1": { clean: true, lastMoveMs: T0 + 5 * MIN } }), ["rn-claude1"]);
+  assert.deepEqual(judge({ "rn-gemini1": { clean: true, lastMoveMs: T0 + 21 * MIN + 1 } }), ["rn-claude1", "rn-gemini1"]);
+});
+
+test("idea-2950 A: commit-authored runs stay writers; a commit at or after the call voids the observation", () => {
+  // Gemini looked around first (maybe-only), Claude committed later: the commit may hold Gemini's edits -> both count.
+  const commits = [commit("c1", T0 + 30 * MIN)];
+  const activity = { "rn-gemini1": act2(T0, T0 + 10 * MIN, [T0 + 5 * MIN]), "rn-claude1": act2(T0 + 20 * MIN, T0 + 35 * MIN, [], [T0 + 25 * MIN]) };
+  const observed = { "rn-gemini1": { clean: true, lastMoveMs: -Infinity }, "rn-claude1": { clean: true, lastMoveMs: -Infinity } };
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, { ...GEMINI, status: "closed" }], { commits, activity, observed })), ["rn-claude1", "rn-gemini1"]);
+  // A run whose commit falls in its lifetime is a writer even with a clean, unmoved observation and no edit call logged.
+  const own = { "rn-claude1": act2(T0 + 20 * MIN, T0 + 35 * MIN, [T0 + 30 * MIN]), "rn-gemini1": act2(T0, T0 + 10 * MIN) };
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, { ...GEMINI, status: "closed" }], { commits, activity: own, observed })), ["rn-claude1"]);
+  // observedNoChangeSince: every commit time (author or committer) is checked; an unparsed one cannot be placed.
+  const obs = { clean: true, lastMoveMs: T0 };
+  assert.equal(observedNoChangeSince(obs, T0 + 10 * MIN, [commit("a", T0 + MIN)]), true);
+  assert.equal(observedNoChangeSince(obs, T0 + 10 * MIN, [commit("a", T0 + MIN, { commitMs: T0 + 11 * MIN })]), false);
+  assert.equal(observedNoChangeSince(obs, T0 + 10 * MIN, [commit("a", T0 + MIN, { authorMs: NaN })]), false);
+  assert.equal(observedNoChangeSince(obs, NaN, []), false);
+  assert.equal(observedNoChangeSince(null, T0 + 10 * MIN, []), false);
+  assert.equal(observedNoChangeSince({ clean: "yes", lastMoveMs: T0 }, T0 + 10 * MIN, []), false);
+});
+
+/** idea-2950 A r2: set the ref / reflog file mtimes the observation reads (kernel clock) to `ms`, as if nothing moved since. */
+function ageRefs(repo, ms) {
+  const g = join(repo, ".git");
+  for (const f of ["HEAD", "logs/HEAD", `refs/heads/${UNIT}`, `logs/refs/heads/${UNIT}`, "refs/stash", "logs/refs/stash", "packed-refs", "refs", "logs/refs"]) {
+    try {
+      utimesSync(join(g, f), ms / 1000, ms / 1000);
+    } catch {}
+  }
+}
+
+test(
+  "idea-2950 A: loadWriterEvidence observes the run's worktree: clean = not a writer; an untracked file, a HEAD move or no reflog = writer",
+  withRepo(async ({ dir, repo }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT], T0 - 30 * MIN);
+    commitFile(repo, "a.txt", T0 + 5 * MIN);
+    const home = join(dir, "runner");
+    mkdirSync(join(home, "agents"), { recursive: true });
+    const write = (id, lines) => writeFileSync(join(home, "agents", `${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join("\n"));
+    write("rn-claude1", [
+      { ts: T0, type: "created", cwd: repo },
+      { ts: T0 + 4 * MIN, type: "tool", phase: "call", name: "Edit", input: { file_path: `${repo}/a.txt` } },
+      { ts: T0 + 5 * MIN, type: "tool", phase: "call", name: "Bash", input: { command: "git commit -m a" } },
+      { ts: T0 + 6 * MIN, type: "turn_done" },
+    ]);
+    // A read-only ACP run after the commit: a cap-cut command, a test runner, a git read.
+    write("rn-gemini1", [
+      { ts: T0 + 20 * MIN, type: "created", cwd: repo },
+      { ts: T0 + 21 * MIN, type: "tool", phase: "call", kind: "execute", name: "long", command: `git log ${"x".repeat(600)}` },
+      { ts: T0 + 22 * MIN, type: "tool", phase: "call", kind: "execute", name: "npm test", command: "npm test" },
+      { ts: T0 + 23 * MIN, type: "tool", phase: "call", kind: "execute", name: "git diff", command: "git diff --stat" },
+      { ts: T0 + 25 * MIN, type: "turn_done" },
+    ]);
+    const runs = [{ ...CLAUDE, cwd: repo }, { ...GEMINI, cwd: repo, status: "closed" }];
+    const judge = async () => {
+      const ev = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs, home, observe: true });
+      return { ev, writers: ids(writerRunsByEvidence(runs, ev)) };
+    };
+    // Refs last touched (kernel clock) right after the claude commit.
+    ageRefs(repo, T0 + 5 * MIN);
+    // rn-4fffb33a146e H1: observation is opt-in. The default call (every loader caller in this branch, Tier A admission's
+    // elevated / no-tip path included) runs no observer (no ls-files / status) and keeps the strict rule: both write.
+    const seen = [];
+    const counting = async (cwd, args) => {
+      seen.push(args.join(" "));
+      return defaultGit(cwd, args);
+    };
+    const strict = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs, home, git: counting });
+    assert.deepEqual(strict.observed, {});
+    assert.ok(seen.length > 0);
+    assert.equal(seen.filter((a) => /\b(ls-files|status)\b/.test(a)).length, 0, seen.join("\n"));
+    assert.deepEqual(ids(writerRunsByEvidence(runs, strict)), ["rn-claude1", "rn-gemini1"]);
+    assert.deepEqual(writerFamiliesFromAgents(UNIT, runs, strict), ["claude", "gemini"]);
+    const notTrue = await loadWriterEvidence({ cwd: repo, branch: UNIT, runs, home, observe: "yes" });
+    assert.deepEqual(notTrue.observed, {});
+    let { ev, writers } = await judge();
+    assert.equal(ev.observed["rn-gemini1"]?.clean, true);
+    assert.equal(ev.observed["rn-claude1"]?.clean, true); // observed too (its `git commit` call), but its commit makes it a writer
+    assert.deepEqual(writers, ["rn-claude1"]);
+    assert.deepEqual(writerFamiliesFromAgents(UNIT, runs, ev), ["claude"]);
+    // Observed file change: an untracked file left in the worktree.
+    writeFileSync(join(repo, "left.txt"), "x\n");
+    ({ ev, writers } = await judge());
+    assert.deepEqual(ev.observed["rn-gemini1"], { clean: false });
+    assert.deepEqual(writers, ["rn-claude1", "rn-gemini1"]);
+    rmSync(join(repo, "left.txt"));
+    // A modified tracked file.
+    writeFileSync(join(repo, "a.txt"), "changed\n");
+    assert.deepEqual((await judge()).writers, ["rn-claude1", "rn-gemini1"]);
+    git(repo, ["checkout", "-q", "--", "a.txt"]);
+    assert.deepEqual((await judge()).writers, ["rn-claude1"]);
+    // rn-1db3cb58c13a H1: a later commit backdated (git dates T0+1 min, inside claude's lifetime, before gemini's calls) is
+    // still a move: the ref files' kernel mtimes are now, after gemini's calls.
+    const before = git(repo, ["rev-parse", "HEAD"]);
+    commitFile(repo, "b.txt", T0 + MIN);
+    ({ ev, writers } = await judge());
+    assert.ok(ev.observed["rn-gemini1"]?.lastMoveMs > T0 + 25 * MIN);
+    assert.deepEqual(writers, ["rn-claude1", "rn-gemini1"]);
+    git(repo, ["reset", "-q", "--hard", before], T0 + 5 * MIN);
+    ageRefs(repo, T0 + 5 * MIN);
+    // A HEAD move after its calls (a reset someone ran, its reflog entry dated after the calls): writer.
+    git(repo, ["reset", "-q", "HEAD"], T0 + 24 * MIN);
+    ageRefs(repo, T0 + 5 * MIN);
+    assert.deepEqual((await judge()).writers, ["rn-claude1", "rn-gemini1"]);
+    // Missing telemetry: no HEAD reflog -> no observation -> conservative.
+    rmSync(join(repo, ".git", "logs", "HEAD"));
+    ({ ev, writers } = await judge());
+    assert.equal(ev.observed["rn-gemini1"], null);
+    assert.deepEqual(writers, ["rn-claude1", "rn-gemini1"]);
+  }),
+);
+
+test(
+  "idea-2950 A: observation needs the run's cwd to be the logged cwd, the reviewed branch, a real git status, and a timed stash",
+  withRepo(async ({ dir, repo }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT], T0 - 30 * MIN);
+    const gemAct = { startMs: T0, endMs: T0 + MIN, writeMs: [T0 + 1000], effectMs: [], cwd: repo };
+    const run1 = { id: "rn-gemini1", cwd: repo };
+    const { observeRunWorktrees } = await import("../server/review-writer-evidence.mjs");
+    const observe = (opts = {}, runs = [run1]) => observeRunWorktrees(runs, { "rn-gemini1": gemAct }, { branch: UNIT, ...opts }).then((o) => o["rn-gemini1"]);
+    ageRefs(repo, T0 - 30 * MIN);
+    assert.equal((await observe())?.clean, true);
+    // No branch, or another branch than the worktree's: not the reviewed branch's worktree -> null.
+    assert.equal(await observe({ branch: "" }), null);
+    assert.equal(await observe({ branch: "master" }), null);
+    // The agent-list cwd and the runner log's cwd disagree -> null.
+    assert.equal(await observe({}, [{ ...run1, cwd: dir }]), null);
+    // A git that prints nothing (not ls-files / status output) -> null, never "clean".
+    assert.equal(await observe({ git: async () => "" }), null);
+    assert.equal(await observe({ git: async () => null }), null);
+    // A stash ref with no reflog cannot be timed -> null.
+    writeFileSync(join(repo, ".git", "refs", "stash"), `${git(repo, ["rev-parse", "HEAD"])}\n`);
+    assert.equal(await observe(), null);
+  }),
+);
+
+test(
+  "idea-2950 A r2 (rn-1db3cb58c13a H2): missing, empty, malformed or unreadable history is no observation",
+  withRepo(async ({ repo }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT], T0 - 30 * MIN);
+    commitFile(repo, "a.txt", T0 - 20 * MIN);
+    const gemAct = { startMs: T0, endMs: T0 + MIN, writeMs: [T0 + 1000], effectMs: [], cwd: repo };
+    const { observeRunWorktrees } = await import("../server/review-writer-evidence.mjs");
+    const observe = async () => {
+      ageRefs(repo, T0 - 20 * MIN);
+      return (await observeRunWorktrees([{ id: "rn-gemini1", cwd: repo }], { "rn-gemini1": gemAct }, { branch: UNIT }))["rn-gemini1"];
+    };
+    const g = (...p) => join(repo, ".git", ...p);
+    const keep = (file, fn) => async () => {
+      const text = readFileSync(file, "utf8");
+      try {
+        await fn(text);
+      } finally {
+        writeFileSync(file, text);
+      }
+    };
+    assert.equal((await observe())?.clean, true);
+    // HEAD reflog: empty, malformed, or ending away from HEAD (a ref file written directly: no reflog entry).
+    await keep(g("logs", "HEAD"), async (text) => {
+      writeFileSync(g("logs", "HEAD"), "");
+      assert.equal(await observe(), null, "empty HEAD reflog");
+      writeFileSync(g("logs", "HEAD"), `${text}garbage line\n`);
+      assert.equal(await observe(), null, "malformed HEAD reflog");
+      // rn-4fffb33a146e M1: ids must be the repo's object id length (40 here); 41 or 64 hex is malformed even when the
+      // entry ends at HEAD's value.
+      const head = git(repo, ["rev-parse", "HEAD"]);
+      for (const len of [41, 64]) {
+        writeFileSync(g("logs", "HEAD"), `${text}${"0".repeat(len)} ${head} t <t@t> ${Math.floor(T0 / 1000)} +0000\tforged\n`);
+        assert.equal(await observe(), null, `${len}-hex old id in a sha1 repo`);
+      }
+      writeFileSync(g("logs", "HEAD"), `${text}${"0".repeat(40)} ${head} t <t@t> ${Math.floor(T0 / 1000)} +0000\tok\n`);
+      assert.equal((await observe())?.clean, true, "40-hex entry");
+    })();
+    assert.equal((await observe())?.clean, true);
+    const head = git(repo, ["rev-parse", "HEAD"]);
+    writeFileSync(g("refs", "heads", UNIT), `${git(repo, ["rev-parse", "HEAD~1"])}\n`);
+    git(repo, ["reset", "-q", "--hard"]); // tree back in line with the moved ref
+    assert.equal(git(repo, ["status", "--porcelain"]), "");
+    assert.equal(await observe(), null, "unlogged HEAD / branch move");
+    writeFileSync(g("refs", "heads", UNIT), `${head}\n`);
+    git(repo, ["reset", "-q", "--hard"]);
+    assert.equal((await observe())?.clean, true);
+    // Branch reflog missing or empty.
+    await keep(g("logs", "refs", "heads", UNIT), async () => {
+      writeFileSync(g("logs", "refs", "heads", UNIT), "");
+      assert.equal(await observe(), null, "empty branch reflog");
+      rmSync(g("logs", "refs", "heads", UNIT));
+      assert.equal(await observe(), null, "missing branch reflog");
+    })();
+    assert.equal((await observe())?.clean, true);
+    // Stash: a reflog with no ref, a malformed / unreadable reflog for a ref.
+    writeFileSync(g("logs", "refs", "stash"), "");
+    assert.equal(await observe(), null, "stash reflog without a stash ref");
+    rmSync(g("logs", "refs", "stash"));
+    writeFileSync(join(repo, "a.txt"), "stashed\n");
+    git(repo, ["stash", "push", "-q", "-m", "t"], T0 - 19 * MIN);
+    assert.equal((await observe())?.clean, true, "a timed stash older than the calls");
+    await keep(g("logs", "refs", "stash"), async (text) => {
+      writeFileSync(g("logs", "refs", "stash"), `${text}not a reflog line\n`);
+      assert.equal(await observe(), null, "malformed stash reflog");
+      writeFileSync(g("logs", "refs", "stash"), "");
+      assert.equal(await observe(), null, "empty stash reflog");
+    })();
+    if (process.getuid?.() !== 0) {
+      const { chmodSync } = await import("node:fs");
+      chmodSync(g("logs", "refs", "stash"), 0);
+      try {
+        assert.equal(await observe(), null, "unreadable stash reflog");
+      } finally {
+        chmodSync(g("logs", "refs", "stash"), 0o644);
+      }
+    }
+    // A stash created and cleared after the calls (ref + reflog gone again): the refs/ dir mtimes moved.
+    git(repo, ["stash", "clear"]);
+    ageRefs(repo, T0 - 20 * MIN);
+    const obs = (await observeRunWorktrees([{ id: "rn-gemini1", cwd: repo }], { "rn-gemini1": gemAct }, { branch: UNIT }))["rn-gemini1"];
+    assert.equal(obs?.clean, true);
+    writeFileSync(join(repo, "a.txt"), "stashed again\n");
+    git(repo, ["stash", "push", "-q", "-m", "t2"], T0 - 19 * MIN);
+    git(repo, ["stash", "clear"]);
+    const after = (await observeRunWorktrees([{ id: "rn-gemini1", cwd: repo }], { "rn-gemini1": gemAct }, { branch: UNIT }))["rn-gemini1"];
+    assert.ok(after === null || after.lastMoveMs > T0 + MIN, "a cleared stash is still a move");
+    assert.equal(observedNoChangeSince(after, T0 + 1000), false);
+  }),
+);
+
+test(
+  "idea-2950 A r2 (rn-1db3cb58c13a H3): an assume-unchanged or skip-worktree entry hides edits: no observation",
+  withRepo(async ({ repo }) => {
+    git(repo, ["checkout", "-q", "-b", UNIT], T0 - 30 * MIN);
+    commitFile(repo, "a.txt", T0 - 20 * MIN);
+    const gemAct = { startMs: T0, endMs: T0 + MIN, writeMs: [T0 + 1000], effectMs: [], cwd: repo };
+    const { observeRunWorktrees } = await import("../server/review-writer-evidence.mjs");
+    const observe = async () => {
+      ageRefs(repo, T0 - 20 * MIN);
+      return (await observeRunWorktrees([{ id: "rn-gemini1", cwd: repo }], { "rn-gemini1": gemAct }, { branch: UNIT }))["rn-gemini1"];
+    };
+    assert.equal((await observe())?.clean, true);
+    for (const flag of ["assume-unchanged", "skip-worktree"]) {
+      git(repo, ["update-index", `--${flag}`, "a.txt"]);
+      writeFileSync(join(repo, "a.txt"), "hidden edit\n");
+      assert.equal(git(repo, ["status", "--porcelain"]), "", `${flag}: git status hides the edit`);
+      assert.equal(await observe(), null, flag);
+      git(repo, ["update-index", `--no-${flag}`, "a.txt"]);
+      git(repo, ["checkout", "-q", "--", "a.txt"]);
+      assert.equal((await observe())?.clean, true);
+    }
+    // rn-4fffb33a146e M2: the flag read and `git status` must see one index. A flag set (plus a hidden edit) after
+    // ls-files but before status: status reads clean, the index stamp moved -> no observation.
+    const race = (flag) => async (cwd, args) => {
+      if (args.includes("status")) {
+        git(repo, ["update-index", `--${flag}`, "a.txt"]);
+        writeFileSync(join(repo, "a.txt"), "raced edit\n");
+      }
+      return defaultGit(cwd, args);
+    };
+    const passthrough = async (cwd, args) => defaultGit(cwd, args);
+    const observeWith = async (gitFn) => {
+      ageRefs(repo, T0 - 20 * MIN);
+      return (await observeRunWorktrees([{ id: "rn-gemini1", cwd: repo }], { "rn-gemini1": gemAct }, { branch: UNIT, git: gitFn }))["rn-gemini1"];
+    };
+    assert.equal((await observeWith(passthrough))?.clean, true, "untouched index keeps its stamp");
+    for (const flag of ["assume-unchanged", "skip-worktree"]) {
+      assert.equal(await observeWith(race(flag)), null, `${flag} set between the reads`);
+      git(repo, ["update-index", `--no-${flag}`, "a.txt"]);
+      git(repo, ["checkout", "-q", "--", "a.txt"]);
+      assert.equal((await observeWith(passthrough))?.clean, true);
+    }
+    // No index file: cannot stamp -> no observation.
+    rmSync(join(repo, ".git", "index"));
+    assert.equal(await observeWith(passthrough), null, "missing index");
+    git(repo, ["reset", "-q"]);
+  }),
+);
+
+test("idea-2950 A r2 (rn-1db3cb58c13a): Tier A (cumulativeWriters) ignores host observation: a maybe-only run still writes", async () => {
+  // Claude committed; Gemini only ran a test runner afterwards (a "maybe" call). Below Tier A a clean observation clears it;
+  // the Tier A cumulative record never takes one, even when a caller hands an observer in.
+  const commits = [commit("c1", T0 + 5 * MIN)];
+  const gem = { ...GEMINI, status: "closed" };
+  const activity = { "rn-claude1": act2(T0, T0 + 10 * MIN, [], [T0 + 4 * MIN]), "rn-gemini1": act2(T0 + 20 * MIN, T0 + 25 * MIN, [T0 + 21 * MIN]) };
+  const observed = { "rn-gemini1": { clean: true, lastMoveMs: -Infinity }, "rn-claude1": { clean: true, lastMoveMs: -Infinity } };
+  assert.deepEqual(ids(writerRunsByEvidence([CLAUDE, gem], { commits, activity, observed })), ["rn-claude1"]); // non-Tier-A path
+  let asked = 0;
+  const tierA = await cumulativeWriters({
+    labels: {}, cwd: CWD, branches: [UNIT], agents: [CLAUDE, gem], commits, activityFor: async () => activity,
+    observedFor: async () => { asked++; return observed; }, describeUnexplained: async () => "",
+  });
+  assert.deepEqual(tierA.families, ["claude", "gemini"]);
+  assert.equal(asked, 0);
+  // review-risk.mjs (Review admission + vs verdict at Tier A) wires no observation in.
+  const risk = readFileSync(new URL("../server/review-risk.mjs", import.meta.url), "utf8");
+  assert.doesNotMatch(risk, /observe|observedFor/);
 });
