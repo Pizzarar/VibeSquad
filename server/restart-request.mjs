@@ -562,6 +562,18 @@ export function heldByLead(held, agents, teams = loadTeamsRegistry()) {
   };
 }
 
+/**
+ * idea-2945: the agent ids the runner holds live background work for, from a heldByLead() result: every holder grouped
+ * under a live lead plus every unresolved one (no owner record, no lane: unknown counts as held), minus the requester's own
+ * (vs restart never waits on it, idea-695) and minus shells whose owner is archived/exited (`gone`, idea-475). null when
+ * the held list is unknown.
+ */
+export function liveHolderIds(held, requester = null) {
+  if (!held || typeof held !== "object" || !held.byLead || typeof held.byLead !== "object") return null;
+  const ids = [...Object.values(held.byLead).flat(), ...(Array.isArray(held.unresolved) ? held.unresolved : [])].map((h) => String(h?.agentId ?? h ?? ""));
+  return [...new Set(ids)].filter((id) => id && id !== String(requester ?? ""));
+}
+
 /** Tip `token` from a drained line matches the request's tip: equal, or one a >= 7-char prefix of the other (short/long hash). */
 export function tipMatches(token, tip) {
   const a = String(token ?? "").toLowerCase();
@@ -852,7 +864,24 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
     // Bug36 L1: per lead, not just "some verdicts": an auto drain whose lead has no ok verdict on this tick (unknown, or a
     // holder laneHolders counts but heldByLead does not, e.g. a vs.parent child) does not let the request fire.
     const autoStale = Object.entries(req.asked).some(([id, a]) => a.auto && req.drained[id] && !req.gone[id] && !v?.[id]?.ok);
-    if (!pend.length && !autoStale) {
+    // idea-2945: readiness follows the actual holders, not the leads' bookkeeping. With THIS tick's held list and lead list,
+    // a runner that holds no live background work (outside the requester's own) is ready now, whether or not every asked
+    // lead logged 'drained'. Running turns are the fire's own gate (vs restart waits for runner idle and goes the moment
+    // they end); a live full suite returned above. Unknown held list: the lead rule and the deadline stand (fail closed).
+    // r2 M1 (rn-f73e1d98d4db): a KNOWN live holder (this tick's held list) blocks both readiness paths before the deadline,
+    // the lead rule too: an unresolved/unowned holder has no lead to drain, so "every asked lead drained" says nothing about it.
+    const known = held ? liveHolderIds(req.held, req.requestedBy) : null;
+    const holders = leads ? known : null;
+    if (holders && !holders.length) {
+      // r2 L1: checked first, so a tick whose leads all auto-drained on an empty held list reads holders-drained too.
+      req.state = "ready";
+      req.readyAt = at;
+      req.readyReason = "holders-drained";
+      const idle = pend.map((l) => leadName(l)).join("; ");
+      const rest = pend.length ? `not waiting on ${pend.length} idle lead(s)${idle ? `: ${idle}` : ""}` : "every asked lead drained or gone";
+      event(req, at, `ready: the runner holds no live background work; ${rest}`);
+      actions.push({ kind: "log", text: `restart-request ${req.id} ready: the runner holds no live background work (${pend.length} lead(s) not drained hold nothing); firing vs restart for ${req.tip}` });
+    } else if (!pend.length && !autoStale && !known?.length) {
       req.state = "ready";
       req.readyAt = at;
       req.readyReason = "all-drained";
@@ -864,7 +893,7 @@ export function stepRequest(req, { now = Date.now(), leads = null, drained = nul
       req.readyAt = at;
       req.readyReason = "deadline";
       req.laggards = pend.map(({ leadId, team, lane, title, reason }) => ({ leadId, team, lane, title, reason }));
-      const who = req.laggards.map((l) => `${leadName(l)} [${l.reason}]`).join("; ") || "none (auto-drains unconfirmed)";
+      const who = req.laggards.map((l) => `${leadName(l)} [${l.reason}]`).join("; ") || (known?.length ? `none; live holder(s): ${known.join(", ")}` : "none (auto-drains unconfirmed)");
       event(req, at, `deadline passed; not drained: ${who}`);
       actions.push({ kind: "log", text: `restart-request ${req.id} deadline passed; firing vs restart for ${req.tip} anyway (restart-runtime still waits for idle and defers rather than kill); not drained: ${who}` });
     }
