@@ -124,6 +124,11 @@
   .wf-view em { display: none; }
   .wf-note { -webkit-line-clamp: 2; }
 }
+@container wfst (max-width: 480px) {
+  .wf-station { overflow-y: auto; }
+  .wf-main { flex: none; grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(260px, 56vh) auto; grid-template-areas: "stamps" "can" "ins"; }
+  .wf-ins { min-height: 220px; }
+}
 .wf-insb .wf-in { flex: none; }
 .wf-insb .wf-sel { height: 28px; }
 .wf-brief .wf-rw { flex-wrap: wrap; }
