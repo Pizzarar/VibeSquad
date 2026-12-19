@@ -77,6 +77,14 @@ async function openPhone(width, height, ua) {
 }
 async function shot(page, name) { if (SHOTS) { fs.mkdirSync(SHOTS, { recursive: true }); await page.screenshot({ path: path.join(SHOTS, name) }); } }
 
+// UX L1: after a jump the page has scrolled, yet Back is still on screen and the target clears the sticky header.
+async function assertBackInView(page) {
+  // The page (window or a scrolling ancestor of Back's target) has moved, yet Back is still on screen.
+  assert.ok(await page.evaluate(() => window.scrollY > 0 || [...document.querySelectorAll("*")].some((el) => el.scrollTop > 0)));
+  const back = await page.getByTestId("sb-back").boundingBox();
+  assert.ok(back && back.y >= 0 && back.y + back.height <= 844, JSON.stringify(back));
+}
+
 for (const [label, ua] of [["390 narrow viewport", undefined], ["390 Android UA (PWA/APK shell)", ANDROID]]) {
   test(`${label}: phone menu opens Studio outline, card and findings; no graph/simulator/ledger; Back returns`, { ...T, skip: unavailable }, async () => {
     const { ctx, page, errors } = await openPhone(390, 844, ua);
@@ -102,14 +110,26 @@ for (const [label, ua] of [["390 narrow viewport", undefined], ["390 Android UA 
       return /(auto|scroll)/.test(s.overflowY) && el.scrollHeight > el.clientHeight + 1;
     }).map((el) => el.className));
     assert.deepEqual(boxes, []);
+    // UX M1: the needs-you pill (count only, 44px) sits inside the viewport; L2 placeholder; L3 44px targets.
+    const pillBox = await page.locator(".studio-head .sb-needs").boundingBox();
+    if (pillBox) { assert.ok(pillBox.x >= 0 && pillBox.x + pillBox.width <= 390, JSON.stringify(pillBox)); assert.ok(pillBox.width >= 44 && pillBox.height >= 44, JSON.stringify(pillBox)); }
+    assert.equal(await page.locator(".studio-head .sb-needs-txt").evaluate((el) => getComputedStyle(el).display), "none");
+    assert.equal(await page.getByLabel("Search outline").getAttribute("placeholder"), "Search outline");
+    for (const loc of [page.locator(".studio-head .project-tabs .boring-switch-pill").first(), page.locator(".studio-filters > summary")]) {
+      const lb = await loc.boundingBox(); assert.ok(lb.height >= 43.5, await loc.evaluate((el) => el.className + " " + el.tagName) + " " + JSON.stringify(lb));
+    }
     await shot(page, "phone-studio-outline.png");
     // B7 jump bar still works; findings render.
     const jump = page.getByTestId("studio-phone-jump");
     await jump.getByRole("button", { name: /^Go to findings \(\d+\)$/ }).click();
     await page.locator(".studio-finding").first().waitFor();
+    await assertBackInView(page);
     await shot(page, "phone-studio-findings.png");
     await jump.getByRole("button", { name: "Go to story card" }).click();
     await page.waitForFunction(() => { const box = document.querySelector("#studio-card-title").getBoundingClientRect(); return box.top >= 0 && box.bottom <= 844; });
+    await assertBackInView(page);
+    const headBottom = (await page.locator(".studio-head").boundingBox()).y + (await page.locator(".studio-head").boundingBox()).height;
+    assert.ok((await page.locator("#studio-card-title").boundingBox()).y >= headBottom - 1, "card heading hidden under the sticky header");
     await shot(page, "phone-studio-card.png");
     // Back returns to the phone cockpit.
     await page.getByTestId("sb-back").click();
