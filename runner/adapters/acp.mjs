@@ -1,5 +1,6 @@
 // Agent Client Protocol adapter (JSON-RPC 2.0 over stdio). Generic on purpose: every ACP agent differs only in
 // command + args (ACP_PROVIDERS) and in how its model ids are spelled (pickModel).
+import { modeConfirmed, replyMode } from '../acp-mode-confirm.mjs';
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
 import os from 'node:os';
@@ -268,7 +269,7 @@ function guardEditPermissions(env, key, cwd, worker) {
 
 // Keep login parsing runner-local. Never return credentials or surface file/JSON
 // errors (including possible snippets). Check again on each turn after rotation.
-function requireGrokLogin(env) {
+export function requireGrokLogin(env) {
   const home = env.HOME || env.USERPROFILE;
   const file = PROVIDERS.grok.credentialStore.grokUsage.authFile;
   try {
@@ -720,7 +721,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
             if (readOnly) {
               // Require positive confirmation. current_mode_update can arrive
               // on either side of an empty RPC acknowledgement.
-              const current = state?.modes?.currentModeId ?? state?.currentModeId;
+              const current = replyMode(state);
               if (!current && !reportedMode) {
                 await new Promise(resolve => {
                   const timer = setTimeout(resolve, 1000);
@@ -729,9 +730,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
                 wakeModeCheck = undefined;
               }
               lifetime.signal.throwIfAborted();
-              if ((reportedMode ?? current) !== meta.acpMode ||
-                  (current != null && current !== meta.acpMode) ||
-                  (state?.sessionId != null && state.sessionId !== sessionId)) {
+              if (!modeConfirmed({ mode: meta.acpMode, reported: reportedMode, state, sessionId })) {
                 throw new Error(`${name} did not confirm required mode ${meta.acpMode}`);
               }
             }

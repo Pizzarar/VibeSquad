@@ -102,7 +102,7 @@ export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { age
                     onClick={() => setSeatSel(seatKey(s))}
                   >
                     <span className="council-seat-name">{s.label}</span>
-                    <span className="council-seat-meta">{hasWebSearch(s.toolsAllowed) ? WEB_SEARCH_LABEL : "No tools"}</span>
+                    <span className="council-seat-meta">{hasWebSearch(s.toolsAllowed) ? WEB_SEARCH_LABEL : s.toolsAllowed?.includes("read_file") ? "Read-only (ask mode)" : "No tools"}</span>
                     <span className="council-seat-meta">{s.available ? s.provider : <span data-testid="council-seat-reason">{s.reason ?? "unavailable"}</span>}</span>
                   </button>
                 );
