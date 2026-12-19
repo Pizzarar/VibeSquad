@@ -4,6 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { readJsonFileWithBom } from "./user-settings.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath } from "./teams-file.mjs";
+import { loadRegistry, resolveTeam as resolveRegistryTeam } from "./registry-resolve.mjs";
 export { DEFAULT_FOLDERS, foldersOf, isTeamAsleep, readTeamsConfig, asleepTeamIds } from "./teams-file.mjs";
 import { isHubLane, BUG_LANE_FALLBACK_IDS, AUDIT_LANE_FALLBACK_IDS, laneKindOf, findBugLane, findAuditLane, isHiddenLane, cleanLaneCode, laneCodeCandidates, laneCodesForTeam, freezeLaneCodes } from "./lane-pure.mjs";
 export { isHubLane, BUG_LANE_FALLBACK_IDS, AUDIT_LANE_FALLBACK_IDS, laneKindOf, findBugLane, findAuditLane, isHiddenLane, cleanLaneCode, laneCodeCandidates, laneCodesForTeam, freezeLaneCodes };
@@ -239,9 +240,14 @@ export function findLaneInRegistry(laneQuery, teams = loadTeamsRegistry(), prefe
   return res && !res.ambiguous ? { team: res.team, lane: res.lane } : null;
 }
 
-/** Resolve a verified runner identity to its Squad's hub lead (vs restart and global provider settings). */
+/**
+ * Resolve a verified runner identity to its Squad's hub lead (vs restart and global provider settings). Fail closed:
+ * a faulted registry (case-colliding ids, registry-resolve.mjs) or an unknown/ambiguous Squad grants no seat.
+ */
 export function hubLeadSeat({ role, team: teamId, lane: laneId }, teams) {
-  const team = teams.find((t) => String(t.id).toLowerCase() === String(teamId ?? "").toLowerCase());
+  const reg = loadRegistry(teams);
+  const hit = reg.faulted ? null : resolveRegistryTeam(reg, teamId);
+  const team = hit?.kind === "found" ? hit.team : null;
   const lane = team ? findLaneInRegistry(laneId, [team], team.id)?.lane : null;
   return role === "lead" && team && lane && !isRemovedLane(lane) && isHubLane(team, lane) ? { team, lane } : null;
 }

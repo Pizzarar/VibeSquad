@@ -85,10 +85,12 @@ test("hold, unhold, park and resume preserve position and emit O1/O3 once per op
   assert.ok(item.heldAt && item.parkedAt && item.resumedAt);
   assert.equal(item.checkpoints.length, 2);
   for (const cp of [...item.checkpoints, item]) for (const [key, value] of Object.entries(position)) assert.equal(cp[key], value);
+  // I1: park/resume never write teams.json; posture lives in state.json only.
   const cfg = JSON.parse(readFileSync(join(opts.homeDir, "teams.json")));
-  assert.equal(cfg.teams[0].posture, "push");
+  assert.equal(cfg.teams[0].posture, undefined);
   assert.equal(cfg.teams[0].folder, "Studio");
-  assert.equal(applyFolderOp({ op: "setTeamPosture", teamId: "site", posture: "bad" }, cfg.teams, []).status, 400);
+  assert.equal(scheduler.readSchedulerState(opts).projects.site.posture, "push");
+  assert.equal(applyFolderOp({ op: "setTeamPosture", teamId: "site", posture: "park" }, cfg.teams, []).status, 400);
   cfg.folders[0].asleep = true;
   writeFileSync(join(opts.homeDir, "teams.json"), JSON.stringify(cfg));
   assert.equal(scheduler.isWorkWakeBlocked(w, opts), true);
@@ -134,8 +136,13 @@ test("invalid judging input replays its error without blocking a corrected park"
   const work = await scheduler.createWork(input, opts);
   const version = await registerVersion({ project, commit: "abcdef0", kind: "ref" }, opts);
   const bad = { project, extraVersionIds: ["pv_missing"], idempotencyKey: "bad" };
+  // I2: the park commits; the bad judging input is an effect outcome (dropped, 400), never a throw, and replays the same.
   for (let i = 0; i < 2; i++) {
-    await assert.rejects(scheduler.parkProject(bad, opts), { code: "VERSION_NOT_FOUND", status: 400 });
+    const parked = await scheduler.parkProject(bad, opts);
+    assert.equal(parked.ok, true);
+    assert.equal(parked.posture, "park");
+    assert.deepEqual(parked.pending.map(o => [o.effect, o.status, o.error.code, o.error.status]),
+      [["judging", "dropped", "VERSION_NOT_FOUND", 400]]);
   }
   assert.deepEqual(scheduler.readSchedulerState(opts).pending, {});
   await scheduler.parkProject({ project, extraVersionIds: [version.versionId] }, opts);
@@ -151,14 +158,18 @@ test("work hold releases only its own worker, stays held across project resume, 
   const calls = [];
   opts.backend = {
     listAgents: async () => ["worker", "lead", "worker"].map((role, id) => ({
-      id, labels: { team: "site", role, "vs.work-id": id === 2 ? other.workId : w.workId },
+      // Dispatched workers carry their lane (studio-scheduler dispatch labels); a lane-less one needs writer provenance.
+      id, labels: { team: "site", lane: "art", role, "vs.work-id": id === 2 ? other.workId : w.workId },
     })),
     cancelAgent: async id => calls.push(["cancel", id]),
     updateAgent: async id => calls.push(["update", id]),
     archiveAgent: async id => calls.push(["archive", id]),
   };
   const params = { workId: w.workId, idempotencyKey: "hold" };
-  await assert.rejects(scheduler.holdHere(params, { ...opts, releaseWorkersFn: () => { throw new Error("offline"); } }), /offline/);
+  const first = await scheduler.holdHere(params, { ...opts, releaseWorkersFn: () => { throw new Error("offline"); } });
+  assert.equal(first.ok, true);
+  assert.equal(first.state, "held");
+  assert.deepEqual(first.pending.map(o => [o.effect, o.status, o.error.message]), [["release", "failed", "offline"]]);
   await scheduler.createWork({ ...input, project: "separate" }, opts);
   assert.deepEqual(calls, [], "a mutation in another project must not retry the failed release");
   const held = await scheduler.holdHere(params, opts);
@@ -347,11 +358,15 @@ test("a failed park retries only the unfinished release", async () => {
   const opts = setup();
   const params = { project: "site", idempotencyKey: "park" };
   const offline = () => { throw new Error("offline"); };
-  await assert.rejects(scheduler.parkProject(params, { ...opts, releaseWorkersFn: offline }), /offline/);
+  const first = await scheduler.parkProject(params, { ...opts, releaseWorkersFn: offline });
+  assert.equal(first.ok, true);
+  assert.deepEqual(first.pending.map(o => [o.effect, o.status]), [["release", "failed"]]);
+  assert.equal(scheduler.readSchedulerState(opts).projects.site.posture, "park");
   const { site } = scheduler.readSchedulerState(opts).pending;
   assert.equal(site.mirror, undefined);
   assert.equal(site.release, true);
-  await scheduler.parkProject(params, { ...opts, releaseWorkersFn: () => {} });
+  const retried = await scheduler.parkProject(params, { ...opts, releaseWorkersFn: () => {} });
+  assert.deepEqual(retried.pending, []);
   assert.deepEqual(scheduler.readSchedulerState(opts).pending, {});
 });
 

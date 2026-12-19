@@ -204,7 +204,7 @@ test(
       assert.equal("folder" in body.teams[0], false, "teams in a deleted folder are unfoldered");
       assert.deepEqual(body.folders, [{ name: "Backlog", asleep: true }]);
 
-      assert.equal((await patch({ op: "createFolder", name: "Z", revision: "stale" })).status, 409, "stale revision");
+      assert.equal((await patch({ op: "createFolder", name: "Z", revision: "0".repeat(40) })).status, 409, "stale revision");
 
       const before = readFileSync(teamsFile, "utf8");
       const anon = await patch({ op: "createFolder", name: "Sneaky" }, { "content-type": "application/json" });

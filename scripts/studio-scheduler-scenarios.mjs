@@ -16,6 +16,7 @@ import { assertAuthorizedPromise, authorizeProposalBuild, upsertProposal } from 
 import { withFileLock } from "../server/file-lock.mjs";
 import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
 import { laneControllerOf, patchTeamsRegistryAsync } from "../server/teams-file.mjs";
+import { routingRun } from "./studio-routing-scenario.mjs";
 import { assertKeepDirSafe, realRegistryPaths, registryFingerprints } from "./studio-scenario-guard.mjs";
 import { createLeadHandoffCoordinator } from "../server/lead-handoff.mjs";
 import { seedDefaultPack } from "../server/vibesquad-api.mjs";
@@ -34,7 +35,7 @@ const owner = { kind: "owner", id: "owner-1" };
 const iso = ms => new Date(ms).toISOString();
 
 async function fixture(homeDir, scenario, duration, liveMs) {
-  const pilot = scenario === "pilot";
+  const pilot = scenario === "pilot" || scenario === "routing";
   const fixtureLane = pilot ? modLane : lane;
   const laneId = fixtureLane;
   const projects = scenario === "3h" ? ["a", "b", "c", "d", "e"] : pilot ? [pilotProject] : ["a", "b"];
@@ -636,13 +637,14 @@ const scenarios = {
   "3h": { duration: 180, run: threeHours },
   lifecycle: { duration: 60, run: lifecycle },
   pilot: { duration: 60, run: pilotRun },
+  routing: { duration: 60, run: routingRun },
 };
 export const scenarioNames = Object.keys(scenarios);
 
 // Run scenarios sequentially. Registry consumers without a home override use this process-wide path.
 // realEnv/realBefore: a caller that replaced the env (soak CLI -> hermetic.mjs) passes the original env and the
 // fingerprints it took before any setup, so the guard covers the registries the operator actually configured.
-export async function runStudioScenario(name, { liveMs, keepDir, realEnv, realBefore: callerBefore = {} } = {}) {
+export async function runStudioScenario(name, { liveMs, keepDir, realEnv, realBefore: callerBefore = {}, sabotage } = {}) {
   const { duration, run } = scenarios[name];
   // Armed before any fixture setup (including --keep-dir creation): every configured real registry path.
   const envs = realEnv ? [realEnv, process.env] : [process.env];
@@ -663,6 +665,9 @@ export async function runStudioScenario(name, { liveMs, keepDir, realEnv, realBe
   process.env.VIBESQUAD_TEAMS_FILE = join(homeDir, "teams.json");
   try {
     const f = await fixture(homeDir, name, duration, liveMs);
+    f.sabotage = sabotage; // routing only: test hook that feeds a check's negative control a good input
+    f.realRegistries = realRegistries;
+    f.realBefore = realBefore;
     const result = await run(f);
     const realAfter = await registryFingerprints(realRegistries);
     const touched = realRegistries.filter(p => realAfter[p] !== realBefore[p]);

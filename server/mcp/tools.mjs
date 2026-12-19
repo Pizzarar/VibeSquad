@@ -216,6 +216,10 @@ export async function postToVsServer(ctx, route, body, { timeoutMs = 20_000 } = 
   return readVsServerJson(await postAsCaller(ctx, route, JSON.stringify(body ?? {}), timeoutMs));
 }
 
+export async function patchToVsServer(ctx, route, body, { timeoutMs = 20_000 } = {}) {
+  return readVsServerJson(await requestAsCaller(ctx, route, { method: "PATCH", body: JSON.stringify(body ?? {}), timeoutMs }));
+}
+
 export async function getFromVsServer(ctx, route, { timeoutMs = 20_000 } = {}) {
   return readVsServerJson(await requestAsCaller(ctx, route, { method: "GET", timeoutMs }));
 }

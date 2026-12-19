@@ -1123,6 +1123,60 @@ test("idea-2652: criss-cross review excludes both upstream parents but requires 
   }),
 );
 
+// idea-2834 L1 (Grok rn-373191488017): after a clean catch-up merge the hash gate accepts a review of R for the new tip C;
+// the Tier A check must then accept the stamp naming R while still checking stakes and writer evidence on C.
+test("idea-2834 L1: Tier A verdict on a covered tip accepts the reviewed commit's stamp; writers are still checked on the tip",
+  async () => {
+    const dir = mkdtempSync(join(tmpdir(), "vs-rw-covered-"));
+    const wt = join(dir, "worktrees", "unit-covered");
+    mkdirSync(wt, { recursive: true });
+    try {
+      git(wt, ["init", "-q", "-b", "master"]);
+      commitFile(wt, "root.txt", T0 - 60 * MIN);
+      git(wt, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+      git(wt, ["checkout", "-q", "-b", "unit-covered"]);
+      commitFile(wt, "storage.ts", T0 + 5 * MIN);
+      const R = commitFile(wt, "storage.test.mjs", T0 + 6 * MIN);
+      const span = { createdAt: new Date(T0).toISOString(), updatedAt: new Date(T0 + 10 * MIN).toISOString() };
+      const writer = { ...CLAUDE, cwd: wt, labels: { ...CLAUDE.labels, stakes: "tierA-security" }, ...span };
+      const agents = [writer];
+      const labels = { branch: "unit-covered" };
+      const review = await inspectReview(wt, labels);
+      assert.equal(review.elevated, true);
+      const reviewer = { ...GEMINI, cwd: wt, labels: reviewStamp(review, await promiseWriters(wt, labels, review, agents)) };
+      await verifyReview(wt, R, reviewer, async () => agents); // control: the exact tip
+
+      // Upstream moves; the writer merges it in (a clean catch-up merge C inside its run).
+      git(wt, ["checkout", "-q", "-b", "upstream", "master"]);
+      commitFile(wt, "up.txt", T0 + 7 * MIN);
+      git(wt, ["update-ref", "refs/remotes/origin/master", "HEAD"]);
+      git(wt, ["checkout", "-q", "unit-covered"]);
+      git(wt, ["merge", "-q", "--no-ff", "--no-edit", "upstream"], T0 + 8 * MIN);
+      const C = git(wt, ["rev-parse", "HEAD"]).trim();
+
+      // Before L1: the stamp names R, so the covered tip C refused.
+      await assert.rejects(verifyReview(wt, C, reviewer, async () => agents), /full-promise review of this individual tip/);
+      await verifyReview(wt, C, reviewer, async () => agents, undefined, { reviewed: R });
+
+      // Fail closed: writer evidence is read on C (a run that ended before the merge leaves it unexplained) ...
+      const tooEarly = [{ ...writer, updatedAt: new Date(T0 + 7 * MIN).toISOString() }];
+      await assert.rejects(verifyReview(wt, C, reviewer, async () => tooEarly, undefined, { reviewed: R }),
+        error => error.message.startsWith("Unexplained Tier A") && error.message.includes(C.slice(0, 8)));
+      // ... a `reviewed` that is not an ancestor of the tip, or that the stamp does not name, refuses.
+      const up = git(wt, ["rev-parse", "upstream"]).trim();
+      git(wt, ["checkout", "-q", "-b", "other", "master"]);
+      const stray = commitFile(wt, "stray.txt", T0 + 9 * MIN);
+      git(wt, ["checkout", "-q", "unit-covered"]);
+      for (const bad of [stray, "", "nothex", up]) {
+        await assert.rejects(verifyReview(wt, C, reviewer, async () => agents, undefined, { reviewed: bad }),
+          /Tier A requires (?:full-promise review of this individual tip|a verifiable full branch base)/, bad);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+);
+
 // Replay of Hub34 12-18 (bug-2812): branch bug-2812-r2 lived in worktree bug-2812-lost-verdict, so only that worktree name
 // found the writer run. `vs verdict` from the merge worktree refused "no writer history"; --cwd <writer worktree> passed.
 test("idea-2834/2817: Tier A verdict finds writers from the reviewed unit in any linked worktree; missing history still refuses",

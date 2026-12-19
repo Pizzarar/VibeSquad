@@ -36,7 +36,14 @@ export type ReturnProject = {
   };
 };
 
-export type ReturnDigest = { since: string; generatedAt: string; studioBudget: string | null; projects: ReturnProject[] };
+export type ReturnRegistryFault = { kind: "registry-fault"; code: string; collisions: string[]; title: string; text: string };
+
+export type ReturnDigest = {
+  since: string; generatedAt: string; studioBudget: string | null;
+  /** One card for a whole-registry fault (case-colliding Squad/lane ids); null when the registry is clean. */
+  registryFault?: ReturnRegistryFault | null;
+  projects: ReturnProject[];
+};
 
 export async function fetchReturnDigest({ since, project, portfolio, signal }: {
   since?: string | null;

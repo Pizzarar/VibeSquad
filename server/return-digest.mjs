@@ -9,8 +9,9 @@ import { PLAN_PATH_RE, planPathInText } from "./plan-log.mjs";
 import { getJudgingSession, isValidProjectSlug, listVersions } from "./playable-versions.mjs";
 import { probeProject } from "./storybook/api.mjs";
 import { inQuietWindow, readQuietHoursConfig } from "./quiet-hours.mjs";
-import { readSchedulerState } from "./studio-scheduler.mjs";
-import { directionOf, isTeamAsleep, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
+import { loadRegistry, registryFault } from "./registry-resolve.mjs";
+import { projectPause, readSchedulerState } from "./studio-scheduler.mjs";
+import { directionOf, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
 
 const DAY_MS = 24 * 60 * 60_000;
 const ISO_TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/i;
@@ -137,6 +138,7 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
   if (project != null && selected.length === 0) throw Object.assign(new Error("Unknown project"), { status: 404 });
   const options = { rootDir, homeDir };
   const scheduler = readSchedulerState(options);
+  const registry = loadRegistry(config);
   const noteCounts = portfolio ? playtestNoteCounts(homeDir) : null;
   let agents = [];
   try {
@@ -154,6 +156,7 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
       playableResults(team, portfolio ? -Infinity : cutoff, options, teams, noteCounts),
     ]);
     const direction = directionOf(team);
+    const pause = projectPause(scheduler, registry, id);
     const projectState = Object.hasOwn(scheduler.projects ?? {}, key) ? scheduler.projects[key] : null;
     const work = Object.values(scheduler.work ?? {}).filter(item => item.project.toLowerCase() === key);
     const budget = projectBudget(scheduler, id, { env });
@@ -167,9 +170,12 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
       decisions: { openCount: open.length, recentCount: open.filter(item => item.ts > cutoff).length },
       status: {
         keptBuildingOvernight: keptBuildingOvernight(quiet, key, entries, cutoff, now),
-        posture: direction.priority ?? projectState?.posture ?? team.posture ?? null,
-        asleep: isTeamAsleep(team, config),
-        held: Boolean(direction.hold || projectState?.held || work.some(item => item.state === "held")),
+        // The pause rule is projectPause's alone (W2-2 I6); posture/held/asleep are display badges read off its reasons.
+        paused: pause.paused, pauseReasons: pause.reasons,
+        posture: pause.reasons.some(r => r === "direction-park" || r === "posture-park") ? "park"
+          : direction.priority ?? projectState?.posture ?? team.posture ?? null,
+        asleep: pause.reasons.includes("asleep"),
+        held: pause.reasons.some(r => r === "direction-hold" || r === "held") || work.some(item => item.state === "held"),
         ...(portfolio && { running: work.some(item => item.state === "active") }),
         blockedCount: blocked,
         budgetTracked, budget: budget.label || "not tracked yet",
@@ -177,5 +183,22 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
       },
     };
   }));
-  return { since: new Date(cutoff).toISOString(), generatedAt: new Date(now).toISOString(), studioBudget: studioBudgetLabel(scheduler, { env }), projects: cards };
+  return {
+    since: new Date(cutoff).toISOString(), generatedAt: new Date(now).toISOString(),
+    studioBudget: studioBudgetLabel(scheduler, { env }), registryFault: registryFaultCard(registry), projects: cards,
+  };
+}
+
+// A whole-registry fault (W2-2 rebuild note §2) freezes allocation for every Squad, so it is ONE loud card for the
+// whole digest, never one per project. The project cards still render; a colliding Squad's pause can't be read.
+export function registryFaultCard(registry) {
+  const fault = registryFault(registry);
+  if (!fault) return null;
+  const names = fault.collisions.join("; ");
+  return {
+    kind: "registry-fault", code: fault.code, collisions: fault.collisions,
+    title: "New work is stopped for every project",
+    text: `The Squad list (teams.json) has names that differ only by capital letters: ${names}. ` +
+      "No new work starts anywhere until one of each pair is renamed. Work already running keeps going.",
+  };
 }
