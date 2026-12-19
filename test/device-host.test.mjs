@@ -47,7 +47,10 @@ else if(a[0]==="shell"&&a[1]==="getprop"){
 }
 else if(a[0]==="forward"){
   const flag=${JSON.stringify(join(root, "fwdfail"))}, rm=${JSON.stringify(join(root, "rmfail"))};
-  if(a[1]==="--remove"){ if(fs.existsSync(rm)){process.stderr.write("cannot remove\\n");process.exit(1);} }
+  if(a[1]==="--remove"){ if(fs.existsSync(rm)){process.stderr.write("cannot remove\\n");process.exit(1);}
+    const hx=":"+Number(a[2].replace("tcp:","")).toString(16).toUpperCase().padStart(4,"0")+" "; for(const f of ["tcp","tcp6"]){ const t=fs.readFileSync(pd+"/"+f,"utf8").split("\\n"); fs.writeFileSync(pd+"/"+f, t.filter((l,i)=>i===0||!l.includes(hx)).join("\\n")); } }
+  else if(fs.existsSync(${JSON.stringify(join(root, "fwdlate"))})){ const hx=Number(a[2].replace("tcp:","")).toString(16).toUpperCase().padStart(4,"0"); const line="   0: 0100007F:"+hx+" 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 1\\n";
+    require("child_process").spawn(process.execPath,["-e","setTimeout(()=>require('fs').appendFileSync("+JSON.stringify(pd+"/tcp")+","+JSON.stringify(line)+"),600)"],{detached:true,stdio:"ignore"}).unref(); setInterval(()=>{},1000); }
   else if(fs.existsSync(${JSON.stringify(join(root, "fwdsyntax"))})){ process.stderr.write("adb: error: unknown host service\\n"); process.exit(1); }
   else if(fs.existsSync(${JSON.stringify(join(root, "fwdlost"))})){ listen(a[2].replace("tcp:",""), mode("fwdmode","loop")); setInterval(()=>{},1000); }
   else if(fs.existsSync(flag)){ const n=Number(fs.readFileSync(flag,"utf8")); if(n>0){ fs.writeFileSync(flag,String(n-1)); if(fs.existsSync(${JSON.stringify(join(root, "flipafter"))})) listen(P,"wild"); process.stderr.write("cannot bind listener: Address already in use\\n"); process.exit(1);} listen(a[2].replace("tcp:",""), mode("fwdmode","loop")); }
@@ -520,6 +523,62 @@ test("R6.4: PowerShell listener script only treats the specific no-such-LocalPor
   assert.match(sc, /ObjectNotFound' -and \$_\.FullyQualifiedErrorId -like 'CmdletizationQuery_NotFound_LocalPort\*'\) \{ exit 0 \}/);
   assert.equal((sc.match(/exit 0/g) ?? []).length, 1);
   assert.match(sc, /else \{[^}]*exit 1/);
+});
+
+test("R7.1: ssh exit 255 after the forward was applied is ambiguous and rolls back", async () => {
+  resetDeviceHostRegistry();
+  const applied = join(tmp, "r7-applied"), lossy = join(tmp, "r7-lossy"), log = join(tmp, "r7.log");
+  for (const f of [applied, lossy, log]) rmSync(f, { force: true });
+  const bin = join(tmp, "fakessh10");
+  script(bin, `const fs=require("fs"); const sc=Buffer.from(process.argv.slice(-1)[0].split(" ").pop(),"base64").toString("utf16le");
+if(sc.includes("Get-NetTCPConnection")){ const p=Number(sc.match(/LocalPort (\\d+)/)[1]); if(p===5137||fs.existsSync(${JSON.stringify(applied)})) process.stdout.write("127.0.0.1\\n"); process.exit(0); }
+const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString()); fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(j.args)+"\\n");
+if(fs.existsSync(${JSON.stringify(lossy)})) process.exit(255);
+if(j.args.includes("--no-rebind")){ fs.writeFileSync(${JSON.stringify(applied)},"1"); process.exit(255); } // applied, then the connection drops
+if(j.args.includes("--remove")) fs.rmSync(${JSON.stringify(applied)},{force:true});
+if(j.args.includes("devices")) process.stdout.write("List of devices attached\\nR1\\tdevice\\n");`);
+  const mk = () => new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: bin, env: { PATH: process.env.PATH } });
+  const quiet = () => { const o = console.error; console.error = () => {}; return () => { console.error = o; }; };
+  let h = mk(); const [d] = await h.listDevices();
+  let un = quiet();
+  try { await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "TRANSPORT_LOST" }); } finally { un(); }
+  const calls = readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(calls.some((c) => c.includes("--remove")), "rollback ran: forward --remove issued");
+  assert.equal(existsSync(applied), false); assert.equal(h.poisoned, false);
+  // the connection stays down: remove and kill-server also come back 255 while the listener persists -> poisoned
+  rmSync(applied, { force: true }); resetDeviceHostRegistry();
+  h = mk(); const [d2] = await h.listDevices(); rmSync(log, { force: true });
+  writeFileSync(applied, "1"); writeFileSync(lossy, "1"); un = quiet();
+  try { await assert.rejects(h.forward(d2.id, "localabstract:s1"), { code: "TRANSPORT_LOST" }); } finally { un(); }
+  assert.equal(h.poisoned, true);
+});
+
+test("R7.1b: a local signal/killed exit is also ambiguous (TRANSPORT_LOST)", async () => {
+  const f = fakeSdk("sigkill", { devices: "R1\tdevice\n" });
+  const h = hostFor(f.root);
+  const [d] = await h.listDevices();
+  const adb = join(f.root, "platform-tools", "adb");
+  const orig = readFileSync(adb, "utf8");
+  writeFileSync(adb, orig.replace('if(a[0]==="start-server")', 'if(a[0]==="shell"&&a[1]==="selfkill"){ process.kill(process.pid,"SIGKILL"); }\nif(a[0]==="start-server")'));
+  await assert.rejects(h.shell(d.id, ["selfkill"]), { code: "TRANSPORT_LOST" });
+});
+
+test("R7.2: a forward that lands after the first snapshot is still caught (settle + re-check -> kill-server -> poison)", async () => {
+  const quiet = () => { const o = console.error; console.error = () => {}; return () => { console.error = o; }; };
+  const run = async (name, extra) => {
+    const f = fakeSdk(name, { devices: "R1\tdevice\n" });
+    writeFileSync(join(f.root, "fwdlate"), "1"); // forward command hangs; its listener appears ~600ms later, after the timeout
+    for (const [k, v] of Object.entries(extra)) writeFileSync(join(f.root, k), v);
+    const h = hostFor(f.root, { forwardTimeoutMs: 400 }); const [d] = await h.listDevices(); const un = quiet();
+    try { await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ETIMEDOUT" }); } finally { un(); }
+    return { f, h };
+  };
+  let r = await run("late-a", { killfail: "1" });
+  assert.equal(r.h.poisoned, true, "late listener + failed kill-server ends poisoned");
+  r = await run("late-b", {});
+  assert.ok(r.f.ports().some((e) => e.a[0] === "kill-server"), "late listener led to kill-server");
+  assert.equal(r.h.poisoned, false, "kill-server removed it and the port check confirmed");
+  assert.ok(r.f.ports().filter((e) => e.a.includes("--remove")).length >= 1, "remove is always tried first");
 });
 
 const LIS_SSH = `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write((_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})&&Number((_sc.match(/LocalPort (\\d+)/)||[])[1])!==5137)?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } `;

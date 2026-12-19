@@ -85,9 +85,9 @@ function runArgv(file, args, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS, env = scrubbe
     const timer = setTimeout(() => { timedOut = true; killTree(child.pid, { sync: true }); }, timeoutMs);
     const finish = (fn, v) => { if (done) return; done = true; clearTimeout(timer); fn(v); };
     child.on("error", (e) => finish(reject, new DeviceHostError("ESPAWN", `cannot start ${file}: ${e.message}`)));
-    child.on("close", (code) => {
+    child.on("close", (code, signal) => {
       if (timedOut) finish(reject, new DeviceHostError("ETIMEDOUT", `${file} timed out after ${timeoutMs}ms (process tree killed)`));
-      else finish(resolve, { code: code ?? 1, stdout, stderr });
+      else finish(resolve, { code: code ?? 1, signal: signal ?? null, stdout, stderr });
     });
   });
 }
@@ -161,6 +161,16 @@ function parseProcNetListeners(text, port, v6) {
 
 // A child killed by a signal has exitCode null but signalCode set: both mean "gone".
 const alive = (c) => c.exitCode === null && c.signalCode === null;
+/**
+ * A command whose outcome we cannot know is thrown (TRANSPORT_LOST), exactly like a timeout, so callers that must roll back
+ * treat it as ambiguous instead of as a plain nonzero status: OpenSSH exits 255 when the connection drops, and a signal/killed
+ * exit means the process was cut off. (A remote command that itself exits 255 is indistinguishable and treated the same.)
+ */
+function lostCheck(r, viaSsh, what) {
+  if (r.signal || (viaSsh && r.code === 255)) throw new DeviceHostError("TRANSPORT_LOST", `connection to ${what} lost (${r.signal ? `signal ${r.signal}` : "exit 255"}); the command's outcome is unknown`);
+  return r;
+}
+const FORWARD_SETTLE_MS = 300; // a forward whose answer we never saw may still land; re-check after this long
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const EMU_PORT_MIN = 5554, EMU_PORT_MAX = 5680; // even console ports; adb serial is emulator-<port>
 const FORWARD_PORT_MIN = 20000, FORWARD_PORT_MAX = 60000;
@@ -319,14 +329,16 @@ class BaseHost {
    */
   async #rollbackForward(serial, port, cause, { ambiguous = false } = {}) {
     console.error(`[device-host] REFUSED forward on port ${port}: ${cause.message}`);
-    if (ambiguous) {
-      let listening = true; // unknown counts as listening
-      try { listening = (await this.#t.listeners(port, { timeoutMs: 10_000 })).length > 0; } catch { /* unknown */ }
-      if (!listening) { try { await this.#adbRedacted(["-s", serial, "forward", "--remove", `tcp:${port}`], { timeoutMs: 10_000 }); } catch {} return; } // best-effort cleanup
-    }
     let removed = false;
     try { removed = (await this.#adbRedacted(["-s", serial, "forward", "--remove", `tcp:${port}`], { timeoutMs: 15_000 })).code === 0; } catch { /* below */ }
-    if (removed) return;
+    if (ambiguous) {
+      // Never end on a first empty snapshot: the forward may land after our remove (or the remove may have hit "no such
+      // forward"). Settle, then re-check; a listener, or a check that cannot tell, goes on to kill-server and then poison.
+      await sleep(FORWARD_SETTLE_MS);
+      let listening = true; // unknown counts as listening
+      try { listening = (await this.#t.listeners(port, { timeoutMs: 10_000 })).length > 0; } catch { /* unknown */ }
+      if (!listening) return;
+    } else if (removed) return;
     console.error(`[device-host] forward --remove failed for port ${port}; killing our adb server to drop all its forwards`);
     let safe = false;
     try {
@@ -490,7 +502,7 @@ function localTransport(config, serverPort) {
       }
       throw new DeviceHostError("VERIFY_UNAVAILABLE", `cannot verify adb listener binds on ${process.platform}; refusing`);
     },
-    run: (file, args, opts) => runArgv(file, args, { ...opts, env: envOf() }),
+    run: async (file, args, opts) => lostCheck(await runArgv(file, args, { ...opts, env: envOf() }), false, file),
     spawn: (file, args) => spawnArgv(file, args, { env: envOf() }),
     portFree: (p) => {
       // The console port and the adb port (p+1) must both be bindable on loopback.
@@ -523,7 +535,7 @@ function sshTransport(alias, config, stageRoot, serverPort) {
   const envOf = () => scrubbedDeviceEnv(config.env ?? process.env);
   // Our options come FIRST: ssh takes the first value for an option, so caller sshArgs cannot turn forwarding back on.
   const sshArgv = (file, args) => ["-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", ...(config.sshArgs ?? []), "--", alias, buildRemoteCommand(file, args, { adbServerPort: serverPort })];
-  const run = (file, args, opts) => runArgv(config.sshBin ?? "ssh", sshArgv(file, args), { ...opts, env: envOf() });
+  const run = async (file, args, opts) => lostCheck(await runArgv(config.sshBin ?? "ssh", sshArgv(file, args), { ...opts, env: envOf() }), true, alias);
   let sdkChecked = false;
   return {
     remote: true,
