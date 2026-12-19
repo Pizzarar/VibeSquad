@@ -2,8 +2,8 @@
 // <root>/<roomId>/<uuid>.<ext>; the room record holds only metadata.
 // Every name on disk is server-generated. The owner's file name is display-only.
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, constants, fstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readSync, readdirSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { INBOX_MEDIA_MAX_PER_CARD, sniffImage } from "./inbox.mjs";
 
 /** 3.75 MiB raw is at most 5 MB as base64 (the Claude per-image limit). */
@@ -35,39 +35,81 @@ export function validateImage(contentType, bytes) {
   return mime;
 }
 
-function inside(parent, child) {
-  const rel = relative(parent, child);
-  return Boolean(rel) && rel !== ".." && !rel.startsWith(".." + sep) && !isAbsolute(rel);
+/** Written into the store root on first save. No marker, no sweep: an orphan sweep never runs in a dir it did not make. */
+export const ROOT_MARKER = ".conference-attachments-root";
+const TEMP = /\.tmp-[0-9a-f-]{36}$/i;
+
+const lstatOrNull = path => {
+  try { return lstatSync(path); }
+  catch (e) { if (e.code === "ENOENT" || e.code === "ENOTDIR") return null; throw e; }
+};
+const realOrNull = path => {
+  try { return realpathSync(path); }
+  catch (e) { if (e.code === "ENOENT" || e.code === "ENOTDIR") return null; throw e; }
+};
+/** Unlink one entry without following it. A directory is never touched here. */
+function unlinkEntry(path) {
+  const stat = lstatOrNull(path);
+  if (!stat || stat.isDirectory()) return false;
+  try { unlinkSync(path); return true; }
+  catch (e) { if (e.code === "ENOENT") return false; throw e; }
 }
 
 export function createAttachmentStore(root) {
-  const roomDir = roomId => {
-    if (!isAttachmentId(roomId)) throw new AttachmentError(400, "invalid room id");
-    return join(root, roomId);
-  };
   const fileName = image => {
     if (!isAttachmentId(image?.id) || !EXT[image?.mime]) throw new AttachmentError(404, "image not found");
     return `${image.id}.${EXT[image.mime]}`;
   };
+  /**
+   * <realRoot>/<roomId> only if it is a real directory (not a symlink) whose realpath is exactly that path.
+   * realRoot is pinned by the caller once per operation.
+   */
+  const pinnedRoomDir = (realRoot, roomId) => {
+    if (!realRoot || !isAttachmentId(roomId)) return null;
+    const dir = join(realRoot, roomId);
+    const stat = lstatOrNull(dir);
+    if (!stat?.isDirectory() || realOrNull(dir) !== dir) return null;
+    return dir;
+  };
+  /** Stray temps from a crash between write and rename. Saves are synchronous, so no live temp can exist here. */
+  const reapTemps = dir => {
+    for (const name of readdirSync(dir)) if (TEMP.test(name)) unlinkEntry(join(dir, name));
+  };
+  /** The root as sweep may use it: a real directory (not a symlink) holding this store's marker file. */
+  const sweepRoot = () => {
+    const stat = lstatOrNull(root);
+    if (!stat?.isDirectory()) return null;
+    const realRoot = realOrNull(root);
+    if (!realRoot || !lstatOrNull(join(realRoot, ROOT_MARKER))?.isFile()) return null;
+    return realRoot;
+  };
 
-  /** Write bytes tmp-then-rename under a realpath-checked room dir. Returns the metadata record. */
+  /** Write bytes tmp-then-rename under a pinned room dir. Returns the metadata record. */
   function save(roomId, { mime, name, bytes }) {
-    const dir = roomDir(roomId);
-    mkdirSync(dir, { recursive: true });
+    if (!isAttachmentId(roomId)) throw new AttachmentError(400, "invalid room id");
+    mkdirSync(root, { recursive: true });
     const realRoot = realpathSync(root);
-    const realDir = realpathSync(dir);
-    if (!inside(realRoot, realDir) || relative(realRoot, realDir) !== roomId) throw new AttachmentError(400, "invalid attachment dir");
+    // Only a root this store owns outright gets the marker (never the target of a symlinked root).
+    if (lstatSync(root).isDirectory()) {
+      try { writeFileSync(join(realRoot, ROOT_MARKER), "", { flag: "wx", mode: 0o600 }); }
+      catch (e) { if (e.code !== "EEXIST") throw e; }
+    }
+    try { mkdirSync(join(realRoot, roomId), { mode: 0o700 }); }
+    catch (e) { if (e.code !== "EEXIST") throw e; }
+    const dir = pinnedRoomDir(realRoot, roomId);
+    if (!dir) throw new AttachmentError(400, "invalid attachment dir");
+    reapTemps(dir);
     const record = {
       id: randomUUID(), name: imageName(name, mime), mime, bytes: bytes.length,
       sha256: createHash("sha256").update(bytes).digest("hex"),
     };
-    const file = join(realDir, fileName(record));
+    const file = join(dir, fileName(record));
     const tmp = `${file}.tmp-${randomUUID()}`;
     try {
       writeFileSync(tmp, bytes, { flag: "wx", mode: 0o600 });
       renameSync(tmp, file);
     } catch (e) {
-      rmSync(tmp, { force: true });
+      unlinkEntry(tmp);
       throw e;
     }
     return record;
@@ -75,15 +117,12 @@ export function createAttachmentStore(root) {
 
   /** Read one stored image; the resolved path must stay inside <root>/<roomId>/. */
   function read(roomId, image) {
-    const dir = roomDir(roomId);
     let fd;
     try {
-      const realDir = realpathSync(dir);
-      const target = realpathSync(join(dir, fileName(image)));
-      if (!inside(realpathSync(root), realDir) || !inside(realDir, target) || relative(realDir, target) !== fileName(image)) {
-        throw new AttachmentError(404, "image not found");
-      }
-      fd = openSync(target, constants.O_RDONLY | constants.O_NOFOLLOW);
+      if (!isAttachmentId(roomId)) throw new AttachmentError(400, "invalid room id");
+      const dir = pinnedRoomDir(realOrNull(root), roomId);
+      if (!dir) throw new AttachmentError(404, "image not found");
+      fd = openSync(join(dir, fileName(image)), constants.O_RDONLY | constants.O_NOFOLLOW);
       const stat = fstatSync(fd);
       if (!stat.isFile() || stat.size > CONFERENCE_IMAGE_MAX_BYTES) throw new AttachmentError(404, "image not found");
       const bytes = Buffer.alloc(stat.size);
@@ -102,26 +141,49 @@ export function createAttachmentStore(root) {
     }
   }
 
+  /** Unlink these images' files (never following a link) from a real room dir. A symlinked room dir is left alone. */
   function remove(roomId, images) {
-    if (!isAttachmentId(roomId)) return;
+    const dir = pinnedRoomDir(realOrNull(root), roomId);
+    if (!dir) return;
     for (const image of images ?? []) {
-      try { rmSync(join(roomDir(roomId), fileName(image)), { force: true }); }
+      try { unlinkEntry(join(dir, fileName(image))); }
       catch (e) { if (!(e instanceof AttachmentError)) console.warn("conference attachment cleanup failed", e); }
     }
   }
 
-  function removeRoom(roomId) {
-    if (isAttachmentId(roomId)) rmSync(roomDir(roomId), { recursive: true, force: true });
+  /** Remove one room's entry: a symlink is unlinked itself, only a real room dir is removed recursively. */
+  function removeEntry(realRoot, name) {
+    if (!realRoot || !isAttachmentId(name)) return false;
+    const path = join(realRoot, name);
+    const stat = lstatOrNull(path);
+    if (!stat) return false;
+    if (!stat.isDirectory()) return unlinkEntry(path);
+    if (realOrNull(path) !== path) return false;
+    rmSync(path, { recursive: true, force: true }); // rm never follows links inside the tree
+    return true;
   }
 
-  /** Delete every entry under the root whose room id is gone. Synchronous on purpose: no upload can interleave. */
+  function removeRoom(roomId) {
+    removeEntry(realOrNull(root), roomId);
+  }
+
+  /**
+   * Delete every room entry under the root whose room id is gone; reap stray temps in live rooms.
+   * Only uuid names are ever touched, and only in a real root carrying the marker. Synchronous: no upload can interleave.
+   */
   function sweep(liveRoomIds) {
+    if (!Array.isArray(liveRoomIds)) return [];
+    const realRoot = sweepRoot();
+    if (!realRoot) return [];
     const live = new Set(liveRoomIds);
-    let entries;
-    try { entries = readdirSync(root); }
-    catch (e) { if (e.code === "ENOENT") return []; throw e; }
-    const removed = entries.filter(name => !live.has(name));
-    for (const name of removed) rmSync(join(root, name), { recursive: true, force: true });
+    const removed = [];
+    for (const name of readdirSync(realRoot)) {
+      if (!isAttachmentId(name)) continue;
+      if (live.has(name)) {
+        const dir = pinnedRoomDir(realRoot, name);
+        if (dir) reapTemps(dir);
+      } else if (removeEntry(realRoot, name)) removed.push(name);
+    }
     return removed;
   }
 

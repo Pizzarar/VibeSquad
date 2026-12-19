@@ -7,6 +7,7 @@ import { isAbsolute, join, relative, sep, win32 } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import * as council from "./council-ask.mjs";
+import { refuseBody } from "./request-body.mjs";
 import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, createAttachmentStore, validateImage } from "./conference-attachments.mjs";
 
 export const CONFERENCE_ROOMS_KEEP = 100;
@@ -520,10 +521,13 @@ export function createConferenceRoom(opts = {}) {
       attachments.remove(id, [image]);
       throw error;
     }
-    // Orphan sweep. Skip it if the fresh list lacks the room just written: never sweep from a bad read.
+    // Orphan sweep. Skip it unless the fresh list is a well-formed room array holding the room just written:
+    // never sweep from a missing, truncated or malformed read.
     try {
-      const live = read().map(r => r.id);
-      if (live.includes(id)) attachments.sweep(live);
+      const rooms = read();
+      if (Array.isArray(rooms) && rooms.every(r => typeof r?.id === "string") && rooms.some(r => r.id === id)) {
+        attachments.sweep(rooms.map(r => r.id));
+      }
     }
     catch (e) { console.warn("conference attachment sweep failed", e); }
     return { room, image };
@@ -629,8 +633,8 @@ async function handleImages(req, res, ctx, service, roomId, imageId, searchParam
   if (!imageId) {
     if (req.method !== "POST") return ctx.sendJson(res, 405, { ok: false, error: "method not allowed" });
     if (Number(req.headers["content-length"]) > CONFERENCE_IMAGE_MAX_BYTES) {
-      req.resume();
-      return ctx.sendJson(res, 413, { ok: false, error: "image too large (3.75 MiB max)" });
+      ctx.sendJson(res, 413, { ok: false, error: "image too large (3.75 MiB max)" });
+      return refuseBody(req, CONFERENCE_IMAGE_MAX_BYTES);
     }
     if (typeof ctx.readRawBody !== "function") return ctx.sendJson(res, 500, { ok: false, error: "raw body reader unavailable" });
     let bytes;

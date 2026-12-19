@@ -82,6 +82,7 @@ import { claimDecision, collectOpenDecisions, DECISION_ID_RE, DECISION_REF_PREFI
 import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions.mjs";
 import { handleConference } from "./conference-room.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
+import { readRawBody, refuseBody } from "./request-body.mjs";
 import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
 import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
@@ -2333,26 +2334,6 @@ async function handleInboxSend(req, res, rootDir) {
   }
 }
 
-function readRawBody(req, limit) {
-  return new Promise((ok, fail) => {
-    const chunks = [];
-    let size = 0;
-    let done = false;
-    req.on("data", (c) => {
-      if (done) return;
-      size += c.length;
-      if (size > limit) {
-        done = true;
-        fail(Object.assign(new Error("attachment too large (8 MB max)"), { status: 413 }));
-        return;
-      }
-      chunks.push(c);
-    });
-    req.on("end", () => !done && ok(Buffer.concat(chunks)));
-    req.on("error", fail);
-  });
-}
-
 async function handleInboxAttachment(req, res) {
   if (req.method !== "POST") {
     res.statusCode = 405;
@@ -3741,7 +3722,10 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
     }
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES
       : CONFERENCE_ATTACHMENT_RE.test(path) ? CONFERENCE_IMAGE_MAX_BYTES : MAX_BODY_BYTES;
-    if (Number(req.headers["content-length"] ?? 0) > bodyLimit) return sendJson(res, 413, { error: "payload too large" });
+    if (Number(req.headers["content-length"] ?? 0) > bodyLimit) {
+      sendJson(res, 413, { error: "payload too large" });
+      return refuseBody(req, bodyLimit); // bounded: never read a declared-oversize body to its end
+    }
     if (path === "/api/auth/status" || path === "/__vibesquad/auth/status") return handleAuthStatus(req, res, rootDir);
     if (isSchedulerPath(path)) return handleScheduler(req, res, path, caller, rootDir, opts);
     if (path === "/__vibesquad/leave") {
