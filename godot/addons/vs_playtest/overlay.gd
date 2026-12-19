@@ -3,6 +3,7 @@ extends Control
 ## begin_pick() -> emits pick_done(ok, point); begin_note() -> emits note_done(ok, text).
 
 signal intent_selected(mode: String)
+signal bucket_selected(bucket: String)
 signal pick_done(ok: bool, point: Vector2)
 signal note_done(ok: bool, text: String)
 signal draft_changed(text: String)
@@ -19,6 +20,8 @@ var _note_panel: PanelContainer
 var _note: LineEdit
 const IntentToggle := preload("res://addons/vs_playtest/intent_toggle.gd")
 var _intent_toggle := IntentToggle.new()
+const BucketToggle := preload("res://addons/vs_playtest/bucket_toggle.gd")
+var _bucket_toggle := BucketToggle.new()
 var _marker: Variant = null # Vector2 marked while the note prompt is up
 
 
@@ -40,6 +43,8 @@ func _init() -> void:
 	col.add_child(row)
 	_intent_toggle.selected.connect(_on_intent_selected)
 	row.add_child(_intent_toggle)
+	_bucket_toggle.selected.connect(_on_bucket_selected)
+	col.add_child(_bucket_toggle)
 	var instructions := Label.new()
 	instructions.text = "Enter: file   ·   Esc: cancel"
 	col.add_child(instructions)
@@ -57,6 +62,16 @@ func _on_intent_selected(intent: String) -> void:
 	_note.grab_focus()
 	_note.edit()
 	intent_selected.emit(intent)
+
+
+func _on_bucket_selected(bucket: String) -> void:
+	_note.grab_focus()
+	_note.edit()
+	bucket_selected.emit(bucket)
+
+
+func set_bucket_display(bucket: String) -> void:
+	_bucket_toggle.display(bucket)
 
 
 func apply_scale(s: float) -> void:

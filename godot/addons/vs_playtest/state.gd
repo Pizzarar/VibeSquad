@@ -48,6 +48,7 @@ static func sanitize(source: Dictionary) -> Dictionary:
 	return {
 		"schemaVersion": SCHEMA_VERSION,
 		"mode": "note" if source.get("mode") == "note" else "apply",
+		"bucket": source.get("bucket") if source.get("bucket") in ["keep", "change", "next"] else "change",
 		"draft": _text(source.get("draft"), DRAFT_MAX),
 		"threadAfter": _text(source.get("threadAfter"), REF_MAX),
 		"reviewPosition": position,
