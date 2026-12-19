@@ -214,17 +214,16 @@ for (const [i, name] of ["", "findings", "findings/dismissed", "file"].entries()
   });
 }
 
-test("index long poll delivers graph and lint within 3 seconds after a burst of edits", async () => {
+// Timing for this path is enforced by the isolated 16k benchmark (npm run test:studio-watch); here only the result.
+test("index long poll delivers graph and lint after a burst of edits", async () => {
   const { call, studio } = fixture("live");
   const { seq, findings } = await call("index");
   const waiting = call("index?since=" + seq);
   const quest = path.join(studio, "narrative/quests/collect_shells.yaml");
   const source = fs.readFileSync(quest, "utf8");
-  const start = performance.now();
   fs.writeFileSync(quest, source.replace("Collect Sea Glass", "Collect the shells"));
   fs.writeFileSync(quest, source.replace("Collect Sea Glass", "New title\ngiver: npc.ada"));
   const update = await waiting;
-  assert.ok(performance.now() - start < 3000);
   assert.equal(update.changed, true);
   assert.notEqual(update.seq, seq);
   assert.equal(update.index.symbols["quest.collect_shells"].data.title, "New title");
@@ -283,9 +282,249 @@ test("the watch accepts Studio inventories beyond 8192 entries", async () => {
   assert.ok(index.files.includes("studio/assets/8191.txt"));
 });
 
+// Wall-clock proof at 16,000 directories lives in storybook-studio-watch.bench.mjs, which runs
+// alone. These tests stay deterministic under suite concurrency: no elapsed-time assertion.
+test("a wide directory Studio refreshes same-size edits and new files", async () => {
+  const { call, studio } = fixture("wide");
+  const assets = path.join(studio, "assets");
+  fs.mkdirSync(assets);
+  for (let i = 0; i < 1200; i++) fs.mkdirSync(path.join(assets, "d" + i));
+  let { seq, truncated } = await call("index");
+  assert.equal(truncated, false);
+  const quest = path.join(studio, "narrative/quests/collect_shells.yaml");
+  const source = fs.readFileSync(quest, "utf8");
+  for (const [edit, title] of [[source.replace("Sea Glass", "SEA GLASS"), "Collect SEA GLASS"], [source, "Collect Sea Glass"]]) {
+    const waiting = call("index?since=" + seq);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    fs.writeFileSync(quest, edit);
+    const update = await waiting;
+    assert.equal(update.changed, true);
+    assert.notEqual(update.seq, seq);
+    assert.equal(update.index.symbols["quest.collect_shells"].data.title, title);
+    seq = update.seq;
+  }
+  const waiting = call("index?since=" + seq);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  fs.writeFileSync(path.join(assets, "d7", "added.txt"), "x");
+  const update = await waiting;
+  assert.ok(update.index.files.includes("studio/assets/d7/added.txt"));
+  assert.notEqual(update.seq, seq);
+});
+
+const { studioWatchInternals: watchState, clearStudioCache } = await import("../server/storybook/studio-api.mjs");
+
+test("the watch signature streams directory entries and stops at the budget", async () => {
+  const { studio } = fixture("stream");
+  const wide = path.join(studio, "wide");
+  fs.mkdirSync(wide);
+  for (let i = 0; i < 3000; i++) fs.writeFileSync(path.join(wide, i + ".txt"), "");
+  const real = fs.promises.opendir;
+  let read = 0;
+  fs.promises.opendir = async (...args) => {
+    const dir = await real(...args);
+    if (args[0] !== wide) return dir;
+    return { close: () => dir.close(), async *[Symbol.asyncIterator]() { for await (const e of dir) { read++; yield e; } } };
+  };
+  try {
+    await assert.rejects(watchState.signature(studio, 100), { status: 413 });
+  } finally { fs.promises.opendir = real; }
+  assert.ok(read <= 101, "read " + read + " entries for a budget of 100");
+  assert.equal(typeof await watchState.signature(studio), "string");
+});
+
+test("the watch treats symlinks and junctions as leaves", async t => {
+  const { studio } = fixture("leaf");
+  const outside = path.join(root, "leaf-outside");
+  fs.mkdirSync(path.join(outside, "sub"), { recursive: true });
+  fs.writeFileSync(path.join(outside, "sub", "a.txt"), "a");
+  try {
+    fs.symlinkSync(outside, path.join(studio, "linked"), process.platform === "win32" ? "junction" : "dir");
+  } catch (error) { return t.skip("link creation unavailable: " + error.code); }
+  const before = await watchState.signature(studio);
+  fs.writeFileSync(path.join(outside, "sub", "a.txt"), "b");
+  fs.writeFileSync(path.join(outside, "sub", "new.txt"), "n");
+  assert.equal(await watchState.signature(studio), before);
+  fs.writeFileSync(path.join(studio, "inside.txt"), "x");
+  assert.notEqual(await watchState.signature(studio), before);
+});
+
+test("a scan in flight yields the held signature once a build starts", async () => {
+  const { studio } = fixture("yield");
+  const wide = path.join(studio, "wide");
+  fs.mkdirSync(wide);
+  for (let i = 0; i < 500; i++) fs.writeFileSync(path.join(wide, i + ".txt"), "");
+  const first = await watchState.signatureHeld(studio);
+  fs.writeFileSync(path.join(wide, "0.txt"), "changed");
+  const scanning = watchState.signatureHeld(studio);
+  watchState.building.set(studio, 1);
+  try {
+    assert.equal(await scanning, first);
+    assert.equal(await watchState.signatureHeld(studio), first);
+  } finally { watchState.building.delete(studio); }
+  assert.notEqual(await watchState.signatureHeld(studio), first);
+});
+
+test("clearing the Studio cache drops build holds and held signatures", async () => {
+  const { studio } = fixture("clear");
+  await watchState.signatureHeld(studio);
+  watchState.building.set(studio, 2);
+  assert.ok(watchState.lastSignature.has(studio));
+  clearStudioCache();
+  assert.equal(watchState.building.size, 0);
+  assert.equal(watchState.lastSignature.size, 0);
+});
+
+test("concurrent dismissals keep every record and publish no partial or temporary file", async () => {
+  const { call, studio } = fixture("race");
+  const dismissed = path.join(studio, "findings/dismissed");
+  const ids = (await call("findings")).findings.filter(f => !f.dismissed).map(f => f.id);
+  assert.ok(ids.length >= 4);
+  const before = fs.readdirSync(dismissed);
+  await call("dismiss", 200, owner, { id: ids[0], reason: "first" });
+  const sameId = ids[1];
+  const results = await Promise.all([
+    ...[2, 3].map(i => call("dismiss", 200, owner, { id: ids[i], reason: "r" + i })),
+    ...Array.from({ length: 4 }, () => fetch("http://127.0.0.1:" + server.address().port + "/api/storybook/race/dismiss", {
+      method: "POST", headers: { ...owner, "content-type": "application/json" }, body: JSON.stringify({ id: sameId, reason: "same" }),
+    }).then(res => res.status)),
+  ]);
+  assert.deepEqual(results.slice(2).sort(), [200, 409, 409, 409]);
+  const names = fs.readdirSync(dismissed).sort();
+  assert.deepEqual(names, [...before, ids[0], ids[1], ids[2], ids[3]].map(id => id.replace(/\.yaml$/, "") + ".yaml").sort());
+  for (const name of names) assert.equal(parse(fs.readFileSync(path.join(dismissed, name), "utf8")).schemaVersion, 1);
+  assert.equal(parse(fs.readFileSync(path.join(dismissed, ids[0] + ".yaml"), "utf8")).reason, "first");
+});
+
+test("Studio requests spawn no git and still surface working-tree edits", async () => {
+  const { call, repo, studio } = fixture("nogit");
+  // A linked worktree: `.git` file -> <main>/.git/worktrees/wt with a commondir pointer.
+  const linked = path.join(root, "nogit-linked");
+  const meta = path.join(repo, ".git", "worktrees", "wt");
+  fs.mkdirSync(meta, { recursive: true });
+  fs.writeFileSync(path.join(meta, "commondir"), "../..\n");
+  fs.mkdirSync(linked);
+  fs.writeFileSync(path.join(linked, ".git"), "gitdir: " + meta + "\n");
+  teams.find(team => team.id === "nogit").paths = [linked];
+  const path_ = process.env.PATH;
+  process.env.PATH = path.join(root, "no-such-bin");
+  try {
+    const { seq, findings } = await call("index");
+    const waiting = call("index?since=" + seq);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    const quest = path.join(studio, "narrative/quests/collect_shells.yaml");
+    fs.writeFileSync(quest, fs.readFileSync(quest, "utf8").replace("Sea Glass", "SEA GLASS"));
+    const update = await waiting;
+    assert.equal(update.index.symbols["quest.collect_shells"].data.title, "Collect SEA GLASS");
+    await call("dismiss", 200, owner, { id: findings.find(f => f.rule === "NAR002").id, reason: "x" });
+    await call("index", 200);
+  } finally { process.env.PATH = path_; }
+  assert.ok(!fs.existsSync(path.join(linked, "studio")));
+});
+
 test("watch refuses excessive nesting before invoking the loader", async () => {
   const { call, studio } = fixture("depth");
   fs.mkdirSync(path.join(studio, "nested/".repeat(35)), { recursive: true });
   await call("index", 413);
   assert.ok(!fs.existsSync(path.join(process.env.VIBESQUAD_HOME, "cache/depth/story-index.json")));
+});
+
+// Wraps fs.promises.opendir for directories under `scope`: counts entries handed out and listings in flight.
+function spyOpendir(scope, onEntry = () => {}) {
+  const real = fs.promises.opendir;
+  const stats = { opened: [], entries: 0, inFlight: 0, maxInFlight: 0 };
+  fs.promises.opendir = async (...args) => {
+    const dir = await real(...args);
+    if (!String(args[0]).startsWith(scope)) return dir;
+    stats.opened.push(path.relative(scope, String(args[0])));
+    stats.maxInFlight = Math.max(stats.maxInFlight, ++stats.inFlight);
+    let open = true;
+    const done = () => { if (open) { open = false; stats.inFlight--; } };
+    return {
+      close: () => { done(); return dir.close(); },
+      async *[Symbol.asyncIterator]() {
+        try {
+          for await (const e of dir) { stats.entries++; onEntry(args[0], stats); yield e; }
+        } finally { done(); }
+      },
+    };
+  };
+  return { stats, restore: () => { fs.promises.opendir = real; } };
+}
+
+test("a build that starts mid-listing stops the scan at the next directory entry", async () => {
+  const { studio } = fixture("hold-entry");
+  const wide = path.join(studio, "wide");
+  fs.mkdirSync(wide);
+  for (let i = 0; i < 2000; i++) fs.writeFileSync(path.join(wide, i + ".txt"), "");
+  const first = await watchState.signatureHeld(studio);
+  fs.writeFileSync(path.join(wide, "0.txt"), "changed");
+  watchState.listings?.delete(studio);
+  let after = 0;
+  const spy = spyOpendir(wide, (_dir, stats) => {
+    if (stats.entries === 10) watchState.building.set(studio, 1);
+    if (stats.entries > 10) after++;
+  });
+  try {
+    assert.equal(await watchState.signatureHeld(studio), first);
+  } finally { spy.restore(); watchState.building.delete(studio); }
+  // Node's directory reader batches 32 entries; the scan must not walk the rest of the 2,000.
+  assert.ok(after <= 1, after + " entries read after the hold");
+  assert.notEqual(await watchState.signatureHeld(studio), first);
+});
+
+test("reused watch listings still see created and removed entries, and the loader sees them too", async () => {
+  const { call, studio } = fixture("reuse");
+  const assets = path.join(studio, "assets");
+  for (let i = 0; i < 40; i++) fs.mkdirSync(path.join(assets, "d" + i), { recursive: true });
+  // Listings are reused only once a directory's last change is older than the settle window (1 s).
+  await new Promise(resolve => setTimeout(resolve, 1100));
+  clearStudioCache();
+  const base = await watchState.signatureHeld(studio);
+  assert.ok(watchState.listings.get(studio).has(path.join(assets, "d5")), "settled listings are kept");
+  const spy = spyOpendir(studio);
+  try {
+    assert.equal(await watchState.signatureHeld(studio), base);
+    assert.deepEqual(spy.stats.opened, [], "an unchanged tree is not relisted");
+  } finally { spy.restore(); }
+  fs.writeFileSync(path.join(assets, "d5", "new.txt"), "n");
+  const created = await watchState.signatureHeld(studio);
+  assert.notEqual(created, base);
+  let { seq, index } = await call("index");
+  assert.ok(index.files.includes("studio/assets/d5/new.txt"));
+  const waiting = call("index?since=" + seq);
+  await new Promise(resolve => setTimeout(resolve, 25));
+  fs.rmSync(path.join(assets, "d5", "new.txt"));
+  ({ index } = await waiting);
+  assert.ok(!index.files.includes("studio/assets/d5/new.txt"));
+  assert.notEqual(await watchState.signatureHeld(studio), created);
+});
+
+const { studioAdapter } = await import("../server/storybook/adapters/studio.mjs");
+
+test("the loader reads listings ahead with bounded concurrency and matches a supplied listing", async () => {
+  const { repo, studio } = fixture("readahead");
+  const assets = path.join(studio, "assets");
+  for (let i = 0; i < 300; i++) {
+    fs.mkdirSync(path.join(assets, "d" + i, "inner"), { recursive: true });
+    if (i % 50 === 0) fs.writeFileSync(path.join(assets, "d" + i, "inner", "f.txt"), "");
+  }
+  const load = (extra) => studioAdapter.load({ repo, squad: "readahead", mainResolved: true, ...extra });
+  const spy = spyOpendir(studio);
+  let plain;
+  try { plain = await load(); } finally { spy.restore(); }
+  assert.ok(spy.stats.maxInFlight > 1, "listings overlap");
+  assert.ok(spy.stats.maxInFlight <= 17, "at most 16 read-ahead listings plus the walk: " + spy.stats.maxInFlight);
+  assert.equal(new Set(spy.stats.opened).size, spy.stats.opened.length, "each directory is listed once");
+  assert.equal(plain.truncated, false);
+  assert.ok(plain.files.includes("studio/assets/d250/inner/f.txt"));
+  // A supplied listing (the watch's) replaces the directory read and gives the same index.
+  const supplied = new Map([[assets, fs.readdirSync(assets, { withFileTypes: true })
+    .map(e => ({ name: e.name, type: e.isDirectory() ? "d" : e.isFile() ? "f" : "o" }))]]);
+  const again = spyOpendir(studio);
+  let reused;
+  try { reused = await load({ listed: (dir) => supplied.get(dir) }); } finally { again.restore(); }
+  assert.ok(!again.stats.opened.includes("assets"));
+  assert.deepEqual(reused.files, plain.files);
+  assert.deepEqual(reused.records, plain.records);
+  assert.deepEqual(reused.errors, plain.errors);
 });
