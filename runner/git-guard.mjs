@@ -115,6 +115,8 @@ function readBalanced(s, i, open, close) {
  * `unterminated` (an open quote, backtick, $( or ${), `heredocOpen` (a heredoc still open at the end), `comment` (a # comment:
  * readBalanced does not know them, so a $(...) body with one may have been cut short) and sets heredocOdd for a `<<` form
  * this scan does not parse and a delimiter line only the lenient match took (`EOF ` or a tab before EOF without `<<-`).
+ * r12: bash also expands an unquoted `~/` right after an unquoted `NAME=` (`TMPDIR=~/x`), so strict does too, and a word
+ * starting with any other tilde form (`~-` = $OLDPWD, `~+` = $PWD, `~2` the dir stack, `~user`) is `dynamic`.
  */
 export function tokenize(src, { env = process.env, vars = {}, powershell = false, redirects = false, strict = false } = {}) {
   const s = String(src ?? '');
@@ -281,9 +283,11 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
       i += op.length;
       continue;
     }
-    if (c === '~' && !word && (s[i + 1] === '/' || s[i + 1] === undefined || /[\s;&|)]/.test(s[i + 1]))) {
+    const tildeEnd = s[i + 1] === '/' || s[i + 1] === undefined || /[\s;&|)]/.test(s[i + 1]);
+    if (c === '~' && tildeEnd && (!word || (strict && word.unq === word.text && /^[A-Za-z_][A-Za-z0-9_]*=$/.test(word.text)))) {
       start(); word.text += env?.HOME || os.homedir(); word.unq += '\0'; i++; continue;
     }
+    if (strict && c === '~' && !word && !tildeEnd) { start(); word.dynamic = true; word.text += c; word.unq += '\0'; i++; continue; }
     start(); word.text += c; word.unq += c; i++;
   }
   flush();

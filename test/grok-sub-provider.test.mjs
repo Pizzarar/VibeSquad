@@ -791,13 +791,17 @@ test('reviewToolRefusal 1219C-G grok r4 H1: the read-only git path cannot be wri
   }
   // Still allowed: reads and redirects elsewhere. idea-2900: cp / ln / chmod outside the protected roots were allowed
   // too; they are off the read-only Review allowlist now.
-  for (const command of [`cat ${shim}`, `printf x > ${out}/notes`, 'printf x > "$HOME/notes"', 'git status', 'git diff 2>/dev/null',
-    `node --test test/x.mjs > ${out}/log`]) {
+  // idea-2897 r12: only under the test temp root ($HOME/.cache/vs-test-tmp), the managed scratch root or /dev/null etc.
+  for (const command of [`cat ${shim}`, `printf x > ${out}/.cache/vs-test-tmp/u/notes`, 'printf x > "$HOME/.cache/vs-test-tmp/u/notes"',
+    'git status', 'git diff 2>/dev/null', `node --test test/x.mjs > ${out}/.cache/vs-test-tmp/u/log`]) {
     assert.equal(refuse(command), null, command);
+  }
+  for (const command of [`printf x > ${out}/notes`, 'printf x > "$HOME/notes"', `node --test test/x.mjs > ${out}/log`]) {
+    assert.match(refuse(command) ?? '', /write only to a literal absolute path/, command);
   }
   for (const command of [`cp ${shim} ${out}/copy`, `ln -s ${shim} ${out}/s`, `chmod +x ${out}/notes`, `ln ${out}/notes ${out}/n2`,
     `printf '%s' ${shim} | xargs -0 nice wc -c`]) {
-    assert.match(refuse(command) ?? '', /not on the read-only Review allowlist/, command);
+    assert.match(refuse(command) ?? '', /not on the read-only Review allowlist|write only to a literal absolute path/, command);
   }
   // 1219C-G grok r5 H1: a command word (or eval / sh -c script) computed at run time is refused; r5 H2: xargs-appended
   // operands and find's matches are computed operands, so a write command fed by them is refused.
@@ -888,7 +892,7 @@ test('reviewToolRefusal idea-2900 (1219C-G grok r9): a read-only Review shell ru
     '[[ -f a ]]', 'which git', 'type git', 'command -v git', 'node --test test/x.test.mjs', 'node --test', 'npm test', 'npm test -- test/x.test.mjs',
     'npm test -- --queue', 'npm t', 'npm run typecheck', 'npm run-script typecheck', 'npx tsc --noEmit', 'npx tsc --noEmit -p tsconfig.json',
     'git diff --stat | head -5', 'git log --oneline | grep fix | wc -l', 'cat a | grep -n x', 'GIT_PAGER=cat git log -1', 'FOO=1 cat a',
-    'git ls-files | xargs grep -n TODO --', 'git ls-files | xargs wc -l', '/usr/bin/cat a', 'npm test 2>&1 | tail -20', `npm test > ${out}/log 2>&1`,
+    'git ls-files | xargs grep -n TODO --', 'git ls-files | xargs wc -l', '/usr/bin/cat a', 'npm test 2>&1 | tail -20', `npm test > ${out}/.cache/vs-test-tmp/u/log 2>&1`,
     'for f in a b; do cat $f; done', 'if test -f a; then cat a; fi', 'ls src; echo done', 'echo "$(git rev-parse HEAD)"', 'cat a 2>/dev/null || true'];
   for (const command of ok) assert.equal(refuse(command), null, command);
 });
@@ -982,6 +986,62 @@ test('reviewToolRefusal idea-2897 (1219C-G grok r11): dynamic git words, the nes
   const ok = ['git status', 'git log --oneline -5', 'echo "$(git rev-parse HEAD)"', 'for f in a b; do cat $f; done', "cat <<'EOF'\nx\nEOF",
     "cat <<-'EOF'\n\tx\n\tEOF", 'git log --format="%h {a,b}"', 'find . -exec grep -l x {} +', 'git log -1 # note', 'echo $?', 'ls src/{a,b}',
     'git show HEAD@{1}', 'echo "$HOME"', 'cat "$SPLIT"', 'git diff -- "*.mjs"'];
+  for (const command of ok) assert.equal(refuse(command), null, command);
+});
+
+test('reviewToolRefusal idea-2897 (1219C-G grok r12): Review writes only to allowlisted absolute paths; cd forms it cannot follow make the cwd unknown', (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'vs-ro-r12-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const repo = join(tmp, 'repo');
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  assert.equal(git(repo, ['init', '-q']).status, 0);
+  const out = join(tmp, 'out');
+  const cache = join(out, '.cache', 'vs-test-tmp', 'u');
+  mkdirSync(cache, { recursive: true });
+  const scratch = join(out, 'scratch');
+  mkdirSync(join(scratch, 'p', 'u'), { recursive: true });
+  // Inside the test temp root, but resolving into the checkout (a symlink) or a checkout of its own: refused.
+  symlinkSync(join(repo, 'src'), join(cache, 'to-src'));
+  mkdirSync(join(cache, 'clone'));
+  assert.equal(git(join(cache, 'clone'), ['init', '-q']).status, 0);
+  const env = { VS_ROLE: 'worker', VS_GIT_READ_ONLY: '1', HOME: out, PATH: '/usr/bin:/bin', VIBESQUAD_SCRATCH_DIR: scratch };
+  const refuse = (command, cwd = repo, e = env) => reviewToolRefusal({ kind: 'execute', rawInput: { command } }, cwd, e);
+  // rn-9f67cfd3ff34 H1/H2: the reviewer's repros, then every cd form this scan cannot follow, with a relative and an
+  // allowlisted absolute target (an unknown cwd refuses both).
+  const repros = ['cd /tmp && cd - && echo pwned > src/review-cd-dash', 'pushd /tmp && pushd && echo pwned > src/review-pushd-swap',
+    'cd /tmp; CDPATH=$(pwd) cd src; echo pwned > review-cdpath'];
+  const unknown = ['cd /tmp && cd -', 'pushd /tmp && pushd', 'pushd /tmp && pushd +1', 'pushd /tmp && pushd -1', 'pushd -n /tmp', 'popd',
+    'pushd /tmp && popd +1', 'pushd /tmp && popd -n', 'pushd /tmp && popd && popd', 'cd', 'cd /tmp ..', 'cd "$(echo /tmp)"', 'cd $UNSET_X',
+    'cd ~-', 'cd ~+', 'cd -L -', 'cd -- -', 'eval "cd -" ; cd -'];
+  const cdForms = unknown.flatMap(c => [`${c} && echo pwned > src/f`, `${c} && echo x > /dev/null`, `${c}; npm test > ${cache}/log`]);
+  // H2 and the env that changes where cd / ~ lead: refused as a prefix (a bare assignment is refused already).
+  const envForms = ['CDPATH=/tmp cd src', 'CDPATH= cd src', 'HOME=/tmp cd', 'OLDPWD=/tmp cd -', 'PWD=/tmp cat a', 'HOME=src npm test', 'CDPATH=/tmp; cd src',
+    'export CDPATH=/tmp'];
+  // Relative targets after any cd (or none), and absolute ones off the allowlist.
+  const relative = ['echo x > f', 'echo x > ./f', 'echo x >> src/f', 'echo x 2> f', 'echo x &> f', 'echo x &>> f', 'cat a >| f', 'echo x 3> f', 'cat a <> f',
+    'cd /tmp && echo x > out', `cd ${out} && echo x > f`, 'cd .. && echo x > f', `cd ${cache} && echo x > f`, '(cd /tmp; echo x > f)',
+    'eval "cd /tmp"; echo x > src/f', 'cd /tmp; eval "echo x > f"', 'echo $(cd /tmp; echo x > f)', 'echo x > ~-/f', 'echo x > ~+/f', 'echo x > ~root/f',
+    `echo x > ${out}/f`, 'echo x > /tmp/f', `echo x > ${repo}/src/f`, `echo x > ${cache}/to-src/f`, `echo x > ${cache}/clone/f`,
+    `echo x > ${cache}/../../f`, 'echo x > /dev/tty', 'echo x > /dev/shm/f', 'TMPDIR=/tmp npm test', 'TMPDIR=src npm test', "TMPDIR='~/.cache/vs-test-tmp/u' npm test",
+    `TMPDIR=${out} npm test`, 'git diff > d.patch', 'npm test > log 2>&1'];
+  for (const command of [...repros, ...cdForms, ...envForms, ...relative]) assert.match(refuse(command) ?? '', /vs review read-only/, command);
+  for (const command of repros.slice(0, 2)) assert.match(refuse(command) ?? '', /after a cd this check cannot follow/, command);
+  assert.match(refuse(repros[2]) ?? '', /CDPATH= prefix changes where cd and ~ lead/);
+  for (const command of ['echo x > f', 'echo x > /tmp/f', `echo x > ${cache}/to-src/f`]) {
+    assert.match(refuse(command) ?? '', /write only to a literal absolute path/, command);
+  }
+  // A CDPATH in the runner's env makes a relative cd unknown; an absolute one is still followed.
+  const cdpath = { ...env, CDPATH: '/tmp' };
+  assert.match(refuse('cd src && echo x > /dev/null', repo, cdpath) ?? '', /after a cd this check cannot follow/);
+  assert.equal(refuse(`cd ${repo} && echo x > /dev/null`, repo, cdpath), null);
+  // Allowed: the devices, descriptor dups, and literal absolute paths under the test temp root and the managed scratch root.
+  const ok = ['echo x > /dev/null', 'git diff 2>/dev/null', 'npm test 2>&1 | tail -5', 'echo x >&2', 'echo x 1>&2', 'echo x > /dev/stderr',
+    'echo x > /dev/stdout', 'cat a 2>&1 >/dev/null', `npm test > ${cache}/log 2>&1`, `echo x >> ${cache}/new/log`, 'echo x > ~/.cache/vs-test-tmp/u/log',
+    'echo x > "$HOME/.cache/vs-test-tmp/u/log"', 'TMPDIR=~/.cache/vs-test-tmp/u npm test', `TMPDIR=${cache} node --test test/x.test.mjs`,
+    `echo x > ${scratch}/p/u/notes`, `VS_TEST_TMPDIR=${cache} npm test`,
+    // cd forms that write nothing, or that this scan follows (a literal dir, a matched pushd/popd, a later absolute cd).
+    'cd src && grep -rn x . 2>/dev/null', `cd /tmp && npm test > ${cache}/log 2>&1`, 'pushd src && popd && cat a > /dev/null', 'cd - && git status',
+    `cd - ; cd ${repo} && echo x > /dev/null`, 'cd -P src && ls > /dev/null', 'cd -- src && ls', 'pushd /tmp && ls', 'cd ~ && ls'];
   for (const command of ok) assert.equal(refuse(command), null, command);
 });
 

@@ -263,6 +263,23 @@ test('1219C-G grok r5 L1: Implement and Lead keep chmod/ln/link and computed or 
   for (const command of ['chmod +x src/a.sh', 'ln src/a src/b', 'link src/a src/d', 'stdbuf -oL chmod +x src/a.sh']) assert.match(lead(command, main) ?? '', /R17/, command);
 });
 
+test('idea-2897 r12: Implement and Lead keep cwd tracking and relative writes; the Review write allowlist is Review-only', () => {
+  const scratch = join(root, 'scratch-unit');
+  mkdirSync(scratch, { recursive: true });
+  const implement = (command, cwd) => workerToolRefusal({ kind: 'execute', rawInput: { command } }, cwd, { ...base, VS_ROLE: 'worker' });
+  const lead = (command, cwd) => sourceCommandRefusal(command, { cwd, env: { ...base, VS_ROLE: 'lead' } });
+  for (const cwd of [linked, scratch]) {
+    for (const command of ['echo x > out.txt', 'cd src && echo x > a', 'cd /tmp && cd - && echo x > src/a', 'pushd src && pushd && echo x > a',
+      'pushd src && popd +1', 'CDPATH=/tmp cd src && echo x > a', 'HOME=/tmp npm test', 'TMPDIR=/tmp npm test', 'echo x > ~-/a', 'echo x > /tmp/vs-r12']) {
+      assert.equal(implement(command, cwd), null, `implement ${cwd}: ${command}`);
+      assert.equal(lead(command, cwd), null, `lead ${cwd}: ${command}`);
+    }
+  }
+  // The Lead's R17 guard still follows a literal cd into the main checkout.
+  assert.match(lead('cd src && echo x > a', main) ?? '', /R17/);
+  assert.match(lead(`cd ${main} && echo x > server/x`, linked) ?? '', /R17/);
+});
+
 for (const name of ['write_file', 'edit_file']) test('H1 agy ' + name, () => {
   const toolCall = { name, args: { Path: 'src/new.js' } };
   const env = { VS_ROLE: 'brainstorm' };

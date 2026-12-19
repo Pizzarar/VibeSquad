@@ -5,6 +5,7 @@ import { lstatSync, readlinkSync, readFileSync, realpathSync, statSync } from 'n
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { PROVIDERS } from '../server/provider-registry.mjs';
+import { resolveManagedScratchRoot, testTempRoot } from '../server/scratch-paths.mjs';
 import { classifyGit, findViolation, GIT_SHIM_DIR, READ_ONLY_SHIM_ROOT, gitAliasLookup, gitGuardRefusalText, isScratchRepo, mainCommitViolation, msysToWin, readOnlyGitRefusalText, readOnlyGitWrite, repoKind, scanArgs, shellScript, tokenize, unwrapCommand } from './git-guard.mjs';
 
 export const SOURCE_DIRS = ['src', 'server', 'runner'];
@@ -255,6 +256,12 @@ export function sourceArgvRefusal(cmd, args, { cwd = process.cwd(), env = proces
           if (match) target = match[1] || args[i + 1];
         }
       }
+      // idea-2897 r12 (read-only Review): mv removes its sources, so a protected source is named before its new name's
+      // allowlist refusal (the joined names below would be judged first otherwise).
+      if (check.dynamic && cmd === 'mv') {
+        const why = check(cwd, [...operands, target]);
+        if (why) return why;
+      }
       // A directory destination implicitly appends each source basename.
       if (check !== checkSource) {
         const dest = target ?? operands.at(-1);
@@ -383,10 +390,35 @@ export const REVIEW_COMMANDS = Object.freeze([...WRAPPED_READ_COMMANDS.filter(Bo
 // NAME=value prefixes that load code into any command (LD_PRELOAD, BASH_ENV) or a runner's config (rg, npm, node).
 // r10: PATH picks which program a name runs (egrep/fgrep exec `grep` by PATH); NODE_* covers NODE_V8_COVERAGE /
 // NODE_REDIRECT_WARNINGS / NODE_COMPILE_CACHE (write a file or dir) and NODE_PATH (loads modules from elsewhere).
-const REVIEW_ENV_REFUSED = /^(?:LD_\w*|DYLD_\w*|BASH_ENV|ENV|PATH|RIPGREP_CONFIG_PATH|NODE_\w*|npm_config_\w*)$/i;
+// r12 H2: CDPATH / HOME / PWD / OLDPWD change where cd (bare cd, cd -, a relative cd) and ~ lead, so they are refused too.
+const REVIEW_ENV_REFUSED = /^(?:LD_\w*|DYLD_\w*|BASH_ENV|ENV|PATH|RIPGREP_CONFIG_PATH|NODE_\w*|npm_config_\w*|CDPATH|HOME|PWD|OLDPWD)$/i;
 // r10: where a command writes its temp, cache and log files (npm logs under $HOME/.npm, tests under TMPDIR): judged as a
 // write target, so `TMPDIR=~/.cache/vs-test-tmp/x npm test` runs and `TMPDIR=src npm test` does not.
-const REVIEW_ENV_WRITE_DIR = /^(?:HOME|TMPDIR|TMP|TEMP|VS_TEST_TMPDIR|XDG_\w+)$/i;
+const REVIEW_ENV_CWD = /^(?:CDPATH|HOME|PWD|OLDPWD)$/i;
+const REVIEW_ENV_WRITE_DIR = /^(?:TMPDIR|TMP|TEMP|VS_TEST_TMPDIR|XDG_\w+)$/i;
+
+/** idea-2897 r12: the devices a read-only Review may redirect to, by this exact path. */
+export const REVIEW_WRITE_DEVICES = Object.freeze(['/dev/null', '/dev/stdout', '/dev/stderr']);
+
+// idea-2897 r12 H1/H2 (read-only Review): where a cd / pushd / popd leaves the shell, or DYNAMIC_TARGET when this scan
+// cannot know it: cd - / bare cd ($OLDPWD / $HOME), bare pushd (a stack swap), pushd / popd with any option or +N / -N, a
+// popd past what this command pushed, a dynamic or option-like dir, more than one dir, and a relative dir while CDPATH
+// is set. Write targets no longer depend on it (only allowlisted absolute paths are written); an unknown cwd refuses
+// every write target on top (even an allowlisted one) until a cd to a literal absolute dir.
+function reviewCwd(cmd, args, cwd, stack, env) {
+  if (cmd === 'popd') return args.length ? DYNAMIC_TARGET : stack.pop() ?? DYNAMIC_TARGET;
+  let i = 0;
+  if (cmd !== 'pushd') while (/^-[LPe@]+$/.test(args[i] ?? '')) i++;
+  if (args[i] === '--') i++;
+  const rest = args.slice(i);
+  if (cmd === 'pushd') stack.push(cwd);
+  const dir = rest[0];
+  if (rest.length !== 1 || !dir || dir === DYNAMIC_TARGET || /^[-+]/.test(dir)) return DYNAMIC_TARGET;
+  const name = msysToWin(dir);
+  if (env.CDPATH && !path.isAbsolute(name)) return DYNAMIC_TARGET;
+  if (path.isAbsolute(name)) return path.resolve(name);
+  return String(cwd).includes(DYNAMIC_TARGET) ? DYNAMIC_TARGET : path.resolve(cwd, name);
+}
 const SYSTEM_BIN = /^\/(?:usr\/(?:local\/)?)?bin\/[^/]+$/;
 
 // 1219C-G grok r10 audit, tsc: an option allowlist. Off it: --init (writes tsconfig.json), -b/--build, -w/--watch,
@@ -459,6 +491,7 @@ function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns, segEnv }, check,
   const wrapper = wrappers.find((w, i) => !(w.name === 'xargs' && i === 0));
   if (wrapper) return `vs review read-only: \`${wrapper.name}\` is ${listed}`;
   const bad = assigns.find(n => REVIEW_ENV_REFUSED.test(n));
+  if (bad && REVIEW_ENV_CWD.test(bad)) return `vs review read-only: the ${bad}= prefix changes where cd and ~ lead, so it is refused in a read-only Review.`;
   if (bad) return `vs review read-only: the ${bad}= prefix picks or loads the code a command runs, so it is refused in a read-only Review.`;
   for (const n of assigns.filter(k => REVIEW_ENV_WRITE_DIR.test(k))) {
     const why = check(at, [typeof segEnv[n] === 'string' ? segEnv[n] : DYNAMIC_TARGET]);
@@ -581,7 +614,8 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
       const why = wrappedReadRefusal(ws[0]?.text ?? '', replace, args, true);
       if (why) return why;
     }
-    if (['cd', 'pushd', 'set-location', 'chdir'].includes(cmd)) {
+    if (check.dynamic && ['cd', 'pushd', 'popd', 'set-location', 'chdir'].includes(cmd)) cwd = reviewCwd(cmd, args, cwd, stack, env);
+    else if (['cd', 'pushd', 'set-location', 'chdir'].includes(cmd)) {
       if (cmd === 'pushd') stack.push(cwd);
       cwd = path.resolve(cwd, msysToWin(args.at(-1) || env.HOME || cwd));
     } else if (cmd === 'popd') cwd = stack.pop() ?? cwd;
@@ -706,12 +740,27 @@ export function reviewToolRefusal(tool, cwd = process.cwd(), env = process.env, 
     }
     return null;
   };
+  // idea-2897 r12 (the class behind r12 H1/H2: cd -, pushd swaps, CDPATH, eval 'cd ..' or a persistent shell all left the
+  // tracked cwd wrong): a write target is allowed only as a literal absolute path that is one of REVIEW_WRITE_DEVICES, or
+  // that sits (as typed and as resolved through symlinks) under the test temp root ($HOME/.cache/vs-test-tmp) or the
+  // managed scratch root, outside any checkout. A relative target is refused whatever the cwd, so no cwd tracking matters.
+  const home = env.HOME || env.USERPROFILE || homedir();
+  let roots;
+  const allowed = (target) => {
+    const name = msysToWin(target);
+    if (REVIEW_WRITE_DEVICES.includes(name)) return true;
+    if (!path.isAbsolute(name)) return false;
+    roots ??= [testTempRoot(home), resolveManagedScratchRoot(env, home)].flatMap(r => [r, physical(r)]);
+    const dest = path.resolve(name);
+    const real = physical(dest);
+    return [dest, real].every(d => roots.some(r => under(r, d))) && repoKind(real).kind === 'none';
+  };
   const check = (at, targets) => (targets.some(t => typeof t === 'string' && (t.includes(DYNAMIC_TARGET) || String(at).includes(DYNAMIC_TARGET)))
-    ? 'vs review read-only: refused a write whose target is computed at run time ($(...), `...`, an unset $var). Use a literal path.'
-    : null) ?? inRecords(at, targets) ?? inGitPath(at, targets) ?? (targets.some((target) => {
-    if (typeof target !== 'string' || !target || target === '/dev/null') return false;
-    return repoKind(physical(path.resolve(msysToWin(at), msysToWin(target)))).kind !== 'none';
-  }) ? 'vs review read-only: Review and Pre-check workers cannot write inside a checkout. Put the finding in your report instead.' : null);
+    ? 'vs review read-only: refused a write whose target is computed at run time ($(...), `...`, an unset $var), or made after a cd this check cannot follow (cd -, a bare cd, pushd or popd, +N/-N, CDPATH). Use a literal absolute path.'
+    : null) ?? inRecords(at, targets) ?? inGitPath(at, targets) ?? (() => {
+    const bad = targets.find(t => typeof t === 'string' && t && !allowed(t));
+    return bad === undefined ? null : `vs review read-only: Review and Pre-check workers cannot write inside a checkout, and write only to a literal absolute path: ${REVIEW_WRITE_DEVICES.join(', ')}, or under ~/.cache/vs-test-tmp/ or the managed scratch root (refused \`${bad.slice(0, 80)}\`). Put the finding in your report instead.`;
+  })();
   check.gitWrite = true;
   check.sources = check;
   check.dynamic = true;
