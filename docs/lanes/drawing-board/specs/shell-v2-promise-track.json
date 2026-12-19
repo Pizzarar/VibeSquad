@@ -1078,7 +1078,7 @@
               "role": "button",
               "aria-pressed": "false"
             },
-            "notes": "Later: moved to next wave (in the mock only produced by Ship-wave, which defers card 7). Background transparent. Excluded from Cards/Built maths. Box: 1px border --line (solid), radius 4, min-height 30, flex column, gap 6, justify center, cursor pointer; padding 0 8px 0 10px. 3px left accent bar (::before, radius 3px 0 0 3px) = --tx3. Hover: background --p3.",
+            "notes": "Later: moved to next wave (in the mock only produced by decide() for need n3 \"Yes, ship\", which defers card 7 and sets ship; the Ship-wave toggle only flips p.ship). Background transparent. Excluded from Cards/Built maths. Box: 1px border --line (solid), radius 4, min-height 30, flex column, gap 6, justify center, cursor pointer; padding 0 8px 0 10px. 3px left accent bar (::before, radius 3px 0 0 3px) = --tx3. Hover: background --p3.",
             "children": [
               {
                 "id": "sl-l-line",
@@ -2274,7 +2274,7 @@
             },
             "layout": {
               "justify": "between",
-              "align": "center",
+              "align": "baseline",
               "padding": [
                 0,
                 0,
@@ -2532,7 +2532,7 @@
             },
             "layout": {
               "justify": "between",
-              "align": "center",
+              "align": "baseline",
               "padding": [
                 0,
                 0,
@@ -3426,7 +3426,6 @@
             "num": 6,
             "title": "Undo toast 8s",
             "state": "hit",
-            "right": "2 face(s) + mini strip of 4 segs",
             "chip": "Hit 72%",
             "nowLines": [
               "Hub38: Fixing your hit on segment 3",
@@ -3468,7 +3467,7 @@
     },
     {
       "name": "vibesquad-ship-held",
-      "note": "After \"Ship wave 3\": card 7 status later (moves to wave 4); ship toggle on. Card 7 renders as later; selection falls to 6 if it was 7. Accepted count drops to 8, so Scope = +1.",
+      "note": "After need n3 answered \"Yes, ship\" (decide()): card 7 status later (moves to wave 4); ship on (the Ship-wave toggle alone only flips ship and never sets later). Card 7 renders as later; selection falls to 6 if it was 7. Accepted count drops to 8, so Scope = +1.",
       "selected": 6,
       "expect": {
         "tiles": {
@@ -3562,7 +3561,6 @@
             "num": 1,
             "title": "Hero and headline",
             "state": "landed",
-            "right": "mini strip: 1 landed block",
             "chip": "Landed"
           },
           {
@@ -3798,8 +3796,8 @@
     },
     {
       "id": "later-trigger",
-      "ask": "What moves a card to \"later\" besides Ship-wave?",
-      "detail": "In the mock only the Ship-wave toggle sets card 7 to later; no other path."
+      "ask": "What moves a card to \"later\" besides the n3 \"Yes, ship\" answer?",
+      "detail": "In the mock only decide() for need n3 \"Yes, ship\" sets card 7 to later; the Ship-wave toggle does not; no other path."
     }
   ]
 }

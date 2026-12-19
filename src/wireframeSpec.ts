@@ -123,7 +123,7 @@ function checkAnchor(a: unknown, at: string, errors: string[]) {
   }
 }
 
-const ALIGN: readonly string[] = ["start", "center", "end", "stretch"];
+const ALIGN: readonly string[] = ["start", "center", "end", "stretch", "baseline"];
 const JUSTIFY: readonly string[] = ["start", "center", "end", "between"];
 const OVERFLOW: readonly string[] = ["visible", "hidden", "auto"];
 
@@ -135,7 +135,7 @@ function checkLayout(l: unknown, at: string, errors: string[]) {
     const okPad = (isNum(p) && p >= 0) || (Array.isArray(p) && (p.length === 2 || p.length === 4) && p.every(n => isNum(n) && n >= 0));
     if (!okPad) errors.push(`${at}.padding: must be a number or a [v,h] / [t,e,b,s] array of non-negative numbers`);
   }
-  if (l.align !== undefined && (typeof l.align !== "string" || !ALIGN.includes(l.align))) errors.push(`${at}.align: must be start, center, end or stretch`);
+  if (l.align !== undefined && (typeof l.align !== "string" || !ALIGN.includes(l.align))) errors.push(`${at}.align: must be start, center, end, stretch or baseline`);
   if (l.justify !== undefined && (typeof l.justify !== "string" || !JUSTIFY.includes(l.justify))) errors.push(`${at}.justify: must be start, center, end or between`);
   if (l.wrap !== undefined && typeof l.wrap !== "boolean") errors.push(`${at}.wrap: must be a boolean`);
   if (l.overflow !== undefined && (typeof l.overflow !== "string" || !OVERFLOW.includes(l.overflow))) errors.push(`${at}.overflow: must be visible, hidden or auto`);
