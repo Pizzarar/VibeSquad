@@ -236,16 +236,17 @@ async function buildStory(repo, index, output) {
   const target = path.join(repo, relative);
   const info = await fileInfo(target);
   if (info && !info.isFile()) throw new Error("Build output must be a regular file.");
-  const story = { schemaVersion: 1, quests: {}, dialogues: {}, flags: {} };
+  const story = { schemaVersion: 1, quests: {}, dialogues: {}, entities: {}, flags: {} };
   for (const { kind, id, data, valid } of index.records) {
     if (!valid || data.deleted) continue;
     if (kind === "quest") story.quests[id] = data;
     if (kind === "dialogue") story.dialogues[id] = data;
+    if (kind === "entity") story.entities[id] = data;
   }
   story.flags = Object.fromEntries(Object.values(index.flags).map(({ id, data }) => [id, data]));
   await writeAtomic(target, JSON.stringify(story, null, 2) + "\n", Boolean(info));
   return { file: relative, schemaVersion: story.schemaVersion, quests: Object.keys(story.quests).length,
-    dialogues: Object.keys(story.dialogues).length, flags: Object.keys(story.flags).length };
+    dialogues: Object.keys(story.dialogues).length, entities: Object.keys(story.entities).length, flags: Object.keys(story.flags).length };
 }
 
 const showEdge = edge => `${edge.source.id} ${edge.relation} ${edge.target?.id ?? edge.ref} (${edge.status}, ${edge.location.file}${edge.location.pointer})`;
