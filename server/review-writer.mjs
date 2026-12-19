@@ -963,7 +963,13 @@ export function writerRunsByEvidence(runs, evidence, unexplainedCommits) {
     // idea-2950 A: edits after its last commit (or with none), left for others, unless every late call only MAY have written
     // and the host saw no change after the first of them.
     if (!Array.isArray(act.effectMs) || act.effectMs.some((t) => t > lastOwn + COMMIT_TIME_FLOOR_MS)) return void out.push(a);
-    if (!observedNoChangeSince(evidence.observed?.[a.id], Math.min(...late), commits)) out.push(a);
+    // rn-acbb721d8c86 M1: no observation = writer before any work on `late`; earliest call by a loop (a spread of a
+    // multi-MB log's call times overflows the stack).
+    const obs = evidence.observed?.[a.id];
+    if (!obs) return void out.push(a);
+    let first = Infinity;
+    for (const t of late) if (t < first) first = t;
+    if (!observedNoChangeSince(obs, first, commits)) out.push(a);
   });
   return { runs: out, fallback: false };
 }

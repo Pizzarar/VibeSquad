@@ -615,7 +615,9 @@ export async function observeWorktree(dir, git = defaultGit, { branch = "" } = {
     if (t !== ABSENT) times.push(t);
   }
   if (!times.every(Number.isFinite)) return null;
-  return { clean: true, lastMoveMs: Math.max(...times) };
+  let lastMoveMs = -Infinity;
+  for (const t of times) if (t > lastMoveMs) lastMoveMs = t; // no spread: a long reflog must not overflow the stack
+  return { clean: true, lastMoveMs };
 }
 
 /**

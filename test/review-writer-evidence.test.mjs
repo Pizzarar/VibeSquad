@@ -1849,6 +1849,21 @@ test("idea-2950 A: a read-only (maybe-only) run is no writer when observed uncha
   assert.deepEqual(judge({ ...activity, "rn-gemini1": act2(T0 + 20 * MIN, T0 + 25 * MIN, [T0 + 21 * MIN], [T0 + 22 * MIN]) }, { "rn-gemini1": clean }), ["rn-claude1", "rn-gemini1"]);
 });
 
+test("idea-2950 A r4 (rn-acbb721d8c86 M1): 300k late may-write calls, no observation -> writer, no stack overflow", () => {
+  const commits = [commit("c1", T0 + 5 * MIN)];
+  const gem = { ...GEMINI, status: "closed" };
+  const writeMs = Array.from({ length: 300_000 }, (_, i) => T0 + 21 * MIN + (i % 60_000));
+  const activity = { "rn-claude1": act2(T0, T0 + 10 * MIN, [], [T0 + 4 * MIN]), "rn-gemini1": { startMs: T0 + 20 * MIN, endMs: T0 + 25 * MIN, writeMs, effectMs: [], cwd: CWD } };
+  assert.throws(() => Math.min(...writeMs), RangeError); // the old spread
+  const judge = (observed) => ids(writerRunsByEvidence([CLAUDE, gem], { commits, activity, ...(observed === undefined ? {} : { observed }) }));
+  assert.deepEqual(judge(), ["rn-claude1", "rn-gemini1"]); // production default: observation off
+  assert.deepEqual(judge({}), ["rn-claude1", "rn-gemini1"]);
+  assert.deepEqual(judge({ "rn-gemini1": null }), ["rn-claude1", "rn-gemini1"]);
+  // With an observation the earliest call is still found (loop): clean before it clears, a move after it does not.
+  assert.deepEqual(judge({ "rn-gemini1": { clean: true, lastMoveMs: T0 + 5 * MIN } }), ["rn-claude1"]);
+  assert.deepEqual(judge({ "rn-gemini1": { clean: true, lastMoveMs: T0 + 21 * MIN + 1 } }), ["rn-claude1", "rn-gemini1"]);
+});
+
 test("idea-2950 A: commit-authored runs stay writers; a commit at or after the call voids the observation", () => {
   // Gemini looked around first (maybe-only), Claude committed later: the commit may hold Gemini's edits -> both count.
   const commits = [commit("c1", T0 + 30 * MIN)];
