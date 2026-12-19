@@ -4,7 +4,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { estimateCostUsd, priceFor } from "../runner/adapters/pricing.mjs";
-import { GUEST_ARGV_LIMIT, guestPromptRefusal, guestSeats, parseGuestOutput, runGuestSeat } from "./council-ask.mjs";
+import { GUEST_ARGV_LIMIT, guestPromptRefusal, guestSeats, parseGuestOutput, runGuestSeat, warmGuestSeats } from "./council-ask.mjs";
 import { createDispatchSlots } from "./dispatch-slots.mjs";
 import { earnedTrustRepositoryRoot } from "./earned-trust.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
@@ -144,6 +144,7 @@ export async function prepareShadow(home, row, { run = runGuestSeat, git = defau
   // Use the guest CLI byte budget for the entire shadow request. Some seats
   // also have stricter argument escaping limits. Never truncate a review.
   if (Buffer.byteLength(prompt) > GUEST_ARGV_LIMIT) return { reason: "diff-unavailable" };
+  await warmGuestSeats(extra);
   const seat = shadowSeat(home, row, authoritative.model, extra);
   if (!seat) return { reason: "no-candidate" };
   if (guestPromptRefusal(seat, prompt)) return { reason: "diff-unavailable" };

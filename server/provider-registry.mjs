@@ -499,6 +499,8 @@ const providerEntries = {
     oneShotToolsOff: {
       probedAt: "2026-12-19", transcriptRef: "docs/conf-2700-probe/codex-tools-off.txt", toolsAllowed: [],
       // Only these slugs were request-captured, on this CLI version (`codex --version`). Another slug or version => re-probe.
+      // The version is read from the resolved realpath and re-checked by file identity right before spawn; the remaining
+      // check-to-exec race is an accepted residual (a swapper already runs as the owner; see the transcript's RESIDUAL RISKS).
       models: ["gpt-6.2-sol", "gpt-6.3-astra"], cliVersions: ["codex-cli 0.177.3"],
       args: ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-m", "{model}",
         "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent", "--disable", "apps",

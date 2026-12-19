@@ -112,10 +112,17 @@ verdict: ZERO tool definitions sent.
   them (no shell, no exec, no read tool), so they are inert text; a future CLI that adds a skill-read tool would change that.
 - A Codex CLI update may add new tools, features or catalog fields that the pinned catalog does not switch off. Since the
   Tier A review fix (M4) the proof is also bound to the CLI version: oneShotToolsOff.cliVersions = ["codex-cli 0.177.3"]
-  (the exact first line of `codex --version`). guestSeats reads `codex --version` of the binary the guest would launch
-  (resolved on PATH, no shell, cached 10 min per resolved binary) and any other version makes every codex seat unavailable:
+  (the exact first line of `codex --version`). The guest command is resolved once on PATH (no shell) to its realpath; that
+  file's `--version` is read asynchronously (isolated temp HOME, allowlisted env, 4 s hard deadline that SIGKILLs the probe's
+  process tree, one probe in flight per file identity) and any other version makes every codex seat unavailable:
   "unavailable: <version> is not the tools-off-probed version (codex-cli 0.177.3); re-probe it (<this file>)".
-  Residual: an in-place upgrade of the same binary is seen at the next cache refresh (<= 10 min).
+  While a cold probe runs the seat list does not wait: the seat reads "unavailable: checking `codex --version`; retry in a few
+  seconds" (a dispatch waits for the bounded probe instead). The verdict is cached 10 min per realpath AND file identity
+  (dev, inode, size, mtime, ctime); every check re-stats the file, so an in-place upgrade or a symlink retarget invalidates
+  the cached verdict immediately and is re-probed before the next run. A dispatch launches that verified realpath (no second
+  PATH lookup) after re-checking its identity immediately before the spawn.
+  Residual (accepted): the OS opens the executable a moment after that last identity check. A process able to replace the
+  owner's installed codex binary inside that window already runs as the owner, so no immutable copy of the binary is made.
 - Slugs (M1): only gpt-6.2-sol and gpt-6.3-astra were request-captured. oneShotToolsOff.models and oneShotGuest.models hold
   exactly those slugs; every other codex row (gpt-5.4, gpt-6.1-terra, gpt-6.1-sol, gpt-6-astra, gpt-6-sol, ...) is refused
   before spawn ("unavailable: this model was not covered by the tools-off probe (re-probe to add it)").

@@ -13,12 +13,12 @@
 // the fixed instruction). It goes through the existing agent-prompt send path (RunnerBackend.sendAgentPrompt, no owner flag, no
 // log / handoff / inbox / pin write) and never starts another guest round. createCouncilAsk({ onAskFinished(record, ctx) }) is
 // an extra hook that runs after it (never throws out). Inject opts.sendToAgent(agentId, text) for tests.
-import { execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
+import { killPidTree, killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
 import { estimateCostUsd, priceFor } from "../runner/adapters/pricing.mjs";
 import { isForbiddenRealUserHome, underTestRunner } from "./test-guard.mjs";
 import { updateJsonFile } from "./file-lock.mjs";
@@ -68,17 +68,28 @@ const AGENT_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
 // idea-2923 M4: a bound proof holds only on the CLI version it was probed on. The guest command is resolved ONCE per check
 // (like spawnNoShell, no shell) to its realpath; that exact file is version-probed and that exact file is what a dispatch
 // launches (no second PATH lookup). The verdict is cached per realpath for the provider-probe TTL (providers-catalog
-// PROBE_TTL_MS) and only while the file identity (dev, ino, size, mtimeMs, ctimeMs) is unchanged: an in-place update or a
-// symlink retarget re-probes. A launcher (shebang script, Windows .cmd/.bat shim) is refused: the code it finally runs is
-// not the file we verified. The probe runs in a throwaway home with the guest's allowlisted env, and only a fixed reason
-// or a version token matching GUEST_CLI_VERSION_RE ever leaves it (never raw stdout/stderr). Tests inject
-// capOpts.guestCliVersion(cmd) or a stub PATH (capOpts.guestCliEnv, where stub scripts are allowed); under a test runner
-// nothing else is probed and the seat stays unverified.
+// PROBE_TTL_MS) and only while the file identity (dev, ino, size, mtimeMs, ctimeMs) is unchanged: every check re-stats the
+// file, so an in-place update or a symlink retarget invalidates the cached verdict immediately and re-probes. A launcher
+// (shebang script, Windows .cmd/.bat shim) is refused: the code it finally runs is not the file we verified. The probe runs
+// in a throwaway home with the guest's allowlisted env, and only a fixed reason or a version token matching
+// GUEST_CLI_VERSION_RE ever leaves it (never raw stdout/stderr). Tests inject capOpts.guestCliVersion(cmd) or a stub PATH
+// (capOpts.guestCliEnv, where stub scripts are allowed); under a test runner nothing else is probed and the seat stays unverified.
+// idea-2923 round 3 M2: the probe is asynchronous (it never blocks the API event loop), deduplicated per file identity, and
+// has a hard deadline: at GUEST_CLI_PROBE_TIMEOUT_MS its whole process tree is SIGKILLed (a CLI that ignores SIGTERM or a
+// descendant holding the pipe open cannot stall it) and it resolves as unreadable. Sync callers (the seat list, findSeat)
+// never wait: a cold or expired verdict reads "pending" while the probe runs. Dispatch paths await it (warmGuestSeat,
+// guestCliVerdictAsync).
+// Residual (accepted, idea-2923 round 3 M1): the final identity re-check runs immediately before the spawn, but the OS opens
+// the executable a moment later; a process that swaps the user's own installed CLI inside that window already runs as the
+// owner, so no immutable-exec copy is made.
 export const GUEST_CLI_VERSION_TTL_MS = 10 * 60_000;
+export const GUEST_CLI_PROBE_TIMEOUT_MS = 4000;
 const GUEST_CLI_VERSION_RETRY_MS = 30_000;
+const GUEST_CLI_PROBE_MAX_BYTES = 64 * 1024;
 export const GUEST_CLI_VERSION_RE = /^[A-Za-z][A-Za-z0-9_-]{0,31} v?\d{1,4}(?:\.\d{1,6}){1,3}(?:-[0-9A-Za-z.]{1,32})?$/;
 const guestCliVersionCache = new Map(); // realpath -> { at, id, version, reason }
-export const clearGuestCliVersionCache = () => guestCliVersionCache.clear();
+const guestCliProbes = new Map(); // realpath + identity -> Promise of the verdict (one probe in flight per file identity)
+export const clearGuestCliVersionCache = () => { guestCliVersionCache.clear(); guestCliProbes.clear(); };
 
 function fileIdentity(file) {
   const st = statSync(file);
@@ -86,6 +97,7 @@ function fileIdentity(file) {
   return { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
 }
 const sameIdentity = (a, b) => !!a && !!b && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+const identityKey = (file, id) => `${file}\0${id.dev}:${id.ino}:${id.size}:${id.mtimeMs}:${id.ctimeMs}`;
 /** True when `file` still has identity `id` (re-checked right before a dispatch spawns it). */
 export function guestCliUnchanged(file, id) {
   try { return sameIdentity(fileIdentity(file), id); } catch { return false; }
@@ -106,43 +118,102 @@ export function guestCliVersionToken(out) {
 }
 
 /**
- * Resolve `cmd` once, to a realpath, and read `<realpath> --version` in an isolated home with the guest's allowlisted env.
- * Returns { file, id, version } (version: a GUEST_CLI_VERSION_RE token) or { reason } with reason one of
- * "missing" | "launcher" | "unreadable" | "unrecognized" | "changed". `spec` is the guest transport spec (envKeys).
+ * Run `<file> <args>` without a shell and resolve its stdout (at most 64 KiB), or reject. stdin/stderr are ignored. A hard
+ * deadline SIGKILLs the whole process tree (POSIX: the probe leads its own process group) and rejects, so a CLI that ignores
+ * SIGTERM, hangs, or leaves a descendant holding stdout open can never hold the probe past `timeoutMs`.
  */
-export function verifyGuestCli(cmd, { env = process.env, spec = {}, now = Date.now(), execImpl = execFileSync, allowScript = false, platform = process.platform } = {}) {
+export function guestCliVersionProbe(file, args, { cwd, env, timeoutMs = GUEST_CLI_PROBE_TIMEOUT_MS, platform = process.platform } = {}) {
+  return new Promise((resolve, reject) => {
+    let child, timer, settled = false, bytes = 0;
+    const chunks = [];
+    const settle = (err, out) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err); else resolve(out);
+    };
+    // Only a still-running probe is killed (by its live pid), never a pid that already closed and may be reused.
+    const abandon = err => { if (settled) return; if (child?.pid) killPidTree(child.pid, { platform }); settle(err); };
+    try {
+      child = spawn(file, args, { cwd, env, shell: false, windowsHide: true, detached: platform !== "win32", stdio: ["ignore", "pipe", "ignore"] });
+    } catch (e) { return settle(e); }
+    timer = setTimeout(() => abandon(new Error("version probe timed out")), timeoutMs);
+    child.once("error", e => settle(e));
+    child.stdout.on("data", d => {
+      bytes += d.length;
+      if (bytes > GUEST_CLI_PROBE_MAX_BYTES) return abandon(new Error("version probe output too large"));
+      chunks.push(d);
+    });
+    child.once("close", (code, sig) => settle(code === 0 ? null : new Error(`version probe exited ${code ?? sig}`), Buffer.concat(chunks).toString("utf8")));
+  });
+}
+
+/** Resolve `cmd` once to a realpath and its identity: { file, id } or { reason: "missing" | "launcher" }. Cheap stats only. */
+function resolveGuestCli(cmd, { env = process.env, allowScript = false, platform = process.platform } = {}) {
   let r;
   try { r = resolveExecutable(cmd, { env, platform }); } catch { return { reason: "missing" }; }
   if (r.args.length || /\.(?:cmd|bat|ps1)$/i.test(r.file)) return { reason: "launcher" };
-  let file, id;
   try {
-    file = realpathSync(r.file);
-    id = fileIdentity(file);
+    const file = realpathSync(r.file);
+    const id = fileIdentity(file);
     if (!id) return { reason: "missing" };
     if (!allowScript && startsWithShebang(file)) return { reason: "launcher" };
+    return { file, id };
   } catch { return { reason: "missing" }; }
+}
+
+function cachedGuestCli(file, id, now) {
   const hit = guestCliVersionCache.get(file);
-  if (hit && sameIdentity(hit.id, id) && now - hit.at < (hit.version ? GUEST_CLI_VERSION_TTL_MS : GUEST_CLI_VERSION_RETRY_MS)) {
-    return hit.version ? { file, id, version: hit.version } : { reason: hit.reason };
-  }
-  let version = null, reason = "unreadable";
-  let root;
-  try {
-    root = mkdtempSync(join(tmpdir(), "vs-guest-ver-"));
-    const probeHome = join(root, "home");
-    mkdirSync(probeHome, { mode: 0o700 });
-    const out = execImpl(file, ["--version"], {
-      cwd: root, env: guestEnv(spec, probeHome, env), shell: false, windowsHide: true, timeout: 4000, encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 * 1024,
-    });
-    version = guestCliVersionToken(out);
-    if (!version) reason = "unrecognized";
-  } catch { /* unreadable: the seat stays unverified */ }
-  finally { if (root) try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } }
-  // The file changed while it was probed: the answer belongs to neither version. Never cache it.
-  if (!guestCliUnchanged(file, id)) return { reason: "changed" };
-  guestCliVersionCache.set(file, { at: now, id, version, reason: version ? undefined : reason });
-  return version ? { file, id, version } : { reason };
+  if (!hit || !sameIdentity(hit.id, id) || now - hit.at >= (hit.version ? GUEST_CLI_VERSION_TTL_MS : GUEST_CLI_VERSION_RETRY_MS)) return null;
+  return hit.version ? { file, id, version: hit.version } : { reason: hit.reason };
+}
+
+/** The one in-flight probe of this exact file identity (started if none). Never rejects. */
+function probeGuestCli(file, id, { env = process.env, spec = {}, now = Date.now(), execImpl = guestCliVersionProbe, timeoutMs = GUEST_CLI_PROBE_TIMEOUT_MS } = {}) {
+  const key = identityKey(file, id);
+  const running = guestCliProbes.get(key);
+  if (running) return running;
+  const probe = (async () => {
+    let version = null, reason = "unreadable", root;
+    try {
+      root = mkdtempSync(join(tmpdir(), "vs-guest-ver-"));
+      const probeHome = join(root, "home");
+      mkdirSync(probeHome, { mode: 0o700 });
+      const out = await execImpl(file, ["--version"], { cwd: root, env: guestEnv(spec, probeHome, env), timeoutMs });
+      version = guestCliVersionToken(out);
+      if (!version) reason = "unrecognized";
+    } catch { /* unreadable: the seat stays unverified */ }
+    finally { if (root) try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } }
+    // The file changed while it was probed: the answer belongs to neither version. Never cache it.
+    if (!guestCliUnchanged(file, id)) return { reason: "changed" };
+    guestCliVersionCache.set(file, { at: now, id, version, reason: version ? undefined : reason });
+    return version ? { file, id, version } : { reason };
+  })();
+  guestCliProbes.set(key, probe);
+  probe.finally(() => { if (guestCliProbes.get(key) === probe) guestCliProbes.delete(key); });
+  return probe;
+}
+
+/**
+ * Resolve `cmd` once, to a realpath, and read `<realpath> --version` in an isolated home with the guest's allowlisted env
+ * (asynchronous, deduplicated, hard deadline). Resolves { file, id, version } (version: a GUEST_CLI_VERSION_RE token) or
+ * { reason } with reason one of "missing" | "launcher" | "unreadable" | "unrecognized" | "changed". `spec` is the guest
+ * transport spec (envKeys). execImpl(file, args, { cwd, env, timeoutMs }) returns the stdout (or a promise of it).
+ */
+export async function verifyGuestCli(cmd, opts = {}) {
+  const r = resolveGuestCli(cmd, opts);
+  if (r.reason) return r;
+  return cachedGuestCli(r.file, r.id, opts.now ?? Date.now()) ?? probeGuestCli(r.file, r.id, opts);
+}
+
+/** verifyGuestCli without waiting: the cached verdict, else { reason: "pending" } while a (deduplicated) probe runs. */
+export function peekGuestCli(cmd, opts = {}) {
+  const r = resolveGuestCli(cmd, opts);
+  if (r.reason) return r;
+  const hit = cachedGuestCli(r.file, r.id, opts.now ?? Date.now());
+  if (hit) return hit;
+  probeGuestCli(r.file, r.id, opts);
+  return { reason: "pending" };
 }
 
 const GUEST_CLI_FAIL_REASONS = {
@@ -151,28 +222,65 @@ const GUEST_CLI_FAIL_REASONS = {
   unrecognized: cmd => `unavailable: \`${cmd} --version\` printed no recognizable version`,
   launcher: cmd => `unavailable: \`${cmd}\` resolves to a launcher script or shim, not the probed executable`,
   changed: cmd => `unavailable: \`${cmd}\` changed while its version was read; retry`,
+  pending: cmd => `unavailable: checking \`${cmd} --version\`; retry in a few seconds`,
 };
 
-/**
- * The version gate for a version-bound guest route: { versions: null } when the route is not bound, else
- * { reason } (refuse) or { file, id } (file: the verified realpath to launch, null when a test injected the version).
- */
-export function guestCliVerdict(route, opts = {}) {
+function guestCliCheck(route, opts, verify) {
   const versions = guestCliVersions(route);
   if (!versions) return { versions: null };
   const spec = route.oneShotGuest;
   const cmd = spec.cli ?? route.cli;
-  const proofRef = route.oneShotToolsOff.transcriptRef;
-  let v;
+  const finish = v => {
+    const head = (GUEST_CLI_FAIL_REASONS[v.reason] ?? GUEST_CLI_FAIL_REASONS.unreadable)(cmd);
+    if (v.reason) return { versions, reason: `${head} (the tools-off proof covers ${versions.join(", ")})` };
+    if (!versions.includes(v.version)) return { versions, reason: `unavailable: ${v.version} is not the tools-off-probed version (${versions.join(", ")}); re-probe it (${route.oneShotToolsOff.transcriptRef})` };
+    return { versions, file: v.file, id: v.id };
+  };
   if (typeof opts.guestCliVersion === "function") {
     const version = opts.guestCliVersion(cmd);
-    v = typeof version === "string" && version ? { file: null, version } : { reason: "unreadable" };
-  } else if (opts.guestCliEnv) v = verifyGuestCli(cmd, { env: opts.guestCliEnv, spec, allowScript: true });
-  else v = underTestRunner() ? { reason: "unreadable" } : verifyGuestCli(cmd, { spec });
-  const head = (GUEST_CLI_FAIL_REASONS[v.reason] ?? GUEST_CLI_FAIL_REASONS.unreadable)(cmd);
-  if (v.reason) return { versions, reason: `${head} (the tools-off proof covers ${versions.join(", ")})` };
-  if (!versions.includes(v.version)) return { versions, reason: `unavailable: ${v.version} is not the tools-off-probed version (${versions.join(", ")}); re-probe it (${proofRef})` };
-  return { versions, file: v.file, id: v.id };
+    return finish(typeof version === "string" && version ? { file: null, version } : { reason: "unreadable" });
+  }
+  const probeOpts = { spec, ...(opts.guestCliProbeTimeoutMs && { timeoutMs: opts.guestCliProbeTimeoutMs }) };
+  if (opts.guestCliEnv) return verify(cmd, { ...probeOpts, env: opts.guestCliEnv, allowScript: true }, finish);
+  if (underTestRunner()) return finish({ reason: "unreadable" });
+  return verify(cmd, probeOpts, finish);
+}
+
+/**
+ * The version gate for a version-bound guest route, without waiting: { versions: null } when the route is not bound, else
+ * { reason } (refuse; "checking" while a cold probe runs) or { file, id } (file: the verified realpath to launch, null when
+ * a test injected the version).
+ */
+export const guestCliVerdict = (route, opts = {}) => guestCliCheck(route, opts, (cmd, o, finish) => finish(peekGuestCli(cmd, o)));
+/** guestCliVerdict that waits for the (bounded) probe: what a dispatch uses. */
+export const guestCliVerdictAsync = async (route, opts = {}) =>
+  guestCliCheck(route, opts, async (cmd, o, finish) => finish(await verifyGuestCli(cmd, o)));
+
+/** Await the version probes every version-bound seat needs (one per route), so a following guestSeats/findSeat is fresh. */
+export async function warmGuestSeats(capOpts = {}) {
+  const routes = new Set();
+  try {
+    for (const [provider, entry] of Object.entries(capOpts.providers ?? PROVIDERS)) {
+      for (const row of entry.models) {
+        if (row.status !== "active" && row.status !== "trial") continue;
+        const route = guestEntry({ provider, model: row.id }, capOpts);
+        if (guestCliVersions(route)) routes.add(route);
+      }
+    }
+    await Promise.all([...routes].map(route => guestCliVerdictAsync(route, capOpts)));
+  } catch { /* the sync check that follows reports the reason */ }
+}
+
+/** Await the version probe a guest seat needs, so a following findSeat reads a fresh verdict. Never throws. */
+export async function warmGuestSeat(guest, capOpts = {}) {
+  try {
+    const provider = typeof guest?.provider === "string" ? guest.provider.trim().toLowerCase() : "";
+    const model = typeof guest?.model === "string" ? guest.model.trim().toLowerCase() : "";
+    const providers = capOpts.providers ?? PROVIDERS;
+    if (!provider || !model || !Object.hasOwn(providers, provider)) return;
+    const row = providers[provider].models.find(m => m.id.toLowerCase() === model);
+    if (row) await guestCliVerdictAsync(guestEntry({ provider, model: row.id }, capOpts), capOpts);
+  } catch { /* the sync check that follows reports the reason */ }
 }
 
 const guestCliVersionReason = (route, opts) => guestCliVerdict(route, opts).reason;
@@ -536,7 +644,7 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   // idea-2923 M1: a version-bound route is resolved and verified here, per dispatch, before anything is staged; the
   // verified realpath is what spawns (re-checked unchanged right before the spawn), never a fresh PATH lookup.
-  const gate = guestCliVerdict(entry, capOpts ?? {});
+  const gate = await guestCliVerdictAsync(entry, capOpts ?? {});
   if (gate.reason) throw new Error(gate.reason);
   const base = entry.oneShotGuest;
   // Only the proven image spec swaps argv; command, auth files and env stay the text transport's.
@@ -631,6 +739,7 @@ async function runGuestHttp(entry, model, { prompt, fetchImpl, signal, onDispatc
  * Success returns raw text and its parserKind for parseGuestOutput. */
 export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, capOpts, baseHome, teamId, laneId } = {}) {
   const started = Date.now();
+  await warmGuestSeat(guest, capOpts);
   const seat = findSeat(guest, baseHome && !capOpts?.baseHome ? { ...capOpts, baseHome } : capOpts);
   if (!seat?.available) return { ok: false, dispatched: false, error: seat?.reason ?? "unknown guest seat", ms: 0 };
   prompt = String(prompt ?? "");
@@ -781,6 +890,7 @@ export function createCouncilAsk(opts = {}) {
     const bot = riffBotOf(agents.find((a) => a?.id === agentId), teams);
     if (!bot) return fail(403, "council ask: agentId is not this Squad's RiffBot");
     if (typeof input?.packet !== "string" || !input.packet.trim()) return fail(400, "packet (string) is required");
+    await warmGuestSeat(input?.guest, opts.capOpts);
     const seat = findSeat(input?.guest, opts.capOpts);
     if (!seat) return fail(400, "council ask: unknown guest seat (not in the provider registry)");
     if (!seat.available) return fail(403, `council ask: ${seat.provider}/${seat.model} is not available (${seat.reason})`);
