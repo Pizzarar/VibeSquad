@@ -195,6 +195,8 @@ export type Action =
 
 export const freshId = (boxes: readonly Box[]): string => { const used = new Set(boxes.map((b) => b.id)); let n = boxes.length + 1; while (used.has(`u${n}`)) n++; return `u${n}`; };
 
+/** Stored version ids at or above this are dropped on load, leaving headroom for new ids. */
+export const VERSION_ID_MAX = Number.MAX_SAFE_INTEGER - 1000;
 export function reduce(s: State, a: Action): State {
   if (a.type === "select") return s.sel === a.id ? s : { ...s, sel: a.id };
   if (a.type === "dismissToast") return s.toast ? { ...s, toast: null } : s;
@@ -205,7 +207,8 @@ export function reduce(s: State, a: Action): State {
   }
   const d = clone(s.data); let sel = s.sel; let msg = "";
   const box = (id: string) => d.boxes.find((b) => b.id === id);
-  const nextV = () => Math.max(0, ...d.versions.map((h) => h.v)) + 1; // loader guarantees safe, unique ids below MAX_SAFE_INTEGER
+  const nextV = () => Math.max(0, ...d.versions.map((h) => h.v)) + 1; // loader keeps ids below VERSION_ID_MAX; the guard below stops allocation at MAX_SAFE_INTEGER
+  if ((a.type === "save" || a.type === "adopt" || a.type === "import") && Math.max(0, ...d.versions.map((h) => h.v)) + 1 >= Number.MAX_SAFE_INTEGER) return s;
   switch (a.type) {
     case "add": {
       const ar = archOf(a.kind); let r: Rect;
@@ -250,7 +253,7 @@ export function reduce(s: State, a: Action): State {
     case "save": { const v = nextV(); d.versions.push({ v, label: "Saved by you", boxes: clone(d.boxes), name: d.name, cols: d.cols, rows: d.rows }); d.ver = v; msg = "Saved this layout as a version."; break; }
     case "version": {
       const h = d.versions.find((x) => x.v === a.v); if (!h) return s;
-      d.boxes = clone(h.boxes); d.name = h.name; d.cols = h.cols; d.rows = h.rows; if (h.riffs) d.riffs = clone(h.riffs); d.ver = h.v; if (!d.boxes.some((b) => b.id === sel)) sel = null; msg = `Flipped back to v${h.v}: ${h.label}.`; break;
+      d.boxes = clone(h.boxes); d.name = h.name; if (h.cols !== d.cols || h.rows !== d.rows) { d.cols = h.cols; d.rows = h.rows; d.riffs = clone(h.riffs ?? []); } else if (h.riffs) d.riffs = clone(h.riffs); d.ver = h.v; if (!d.boxes.some((b) => b.id === sel)) sel = null; msg = `Flipped back to v${h.v}: ${h.label}.`; break;
     }
     case "adopt": {
       const r = d.riffs.find((x) => x.id === a.riffId); if (!r) return s;
@@ -323,7 +326,7 @@ function parseStoredUnsafe(text: string | null): ScreenData | null {
   for (const h of d.versions) {
     if (!isObj(h) || typeof h.label !== "string") return null;
     // Unsafe, non-positive or duplicate ids cannot be addressed or allocated past safely: drop that snapshot only.
-    if (!Number.isSafeInteger(h.v) || (h.v as number) < 1 || (h.v as number) >= Number.MAX_SAFE_INTEGER || seenV.has(h.v as number)) continue;
+    if (!Number.isSafeInteger(h.v) || (h.v as number) < 1 || (h.v as number) >= VERSION_ID_MAX || seenV.has(h.v as number)) continue;
     const legacy = h.cols === undefined && h.rows === undefined;
     const vn = h.name === undefined ? d.name : h.name;
     if (typeof vn !== "string" || !vn.trim()) return null;
