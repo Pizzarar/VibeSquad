@@ -131,13 +131,23 @@ test("clip pointer reports the true omitted count; unknown mode drops an inherit
 
 test("clipped arm drops a reused packet's OLD summary section even when the brief changed since synthesis; trend line kept", () => {
   const oldSummary = "OLD-SUMMARY-BODY first\n\n## Decided\n- OLD-TAIL-MARK";
-  const packet = ["# Handoff", "", "## Auto State", "", "- x", "", "## Lane Brainstorm Summary (/home/s.md)", "", oldSummary, "", "Usage 4-week trend: /u/latest.md", ""].join("\n");
+  const packet = ["# Handoff", "", "## Auto State", "", "- x", "", "## Lane Brainstorm Summary (/home/s.md)", "", oldSummary, "", "Usage 4-week trend: /h/runner/usage-weekly/latest.md", ""].join("\n");
   const newBrief = "NEW-BRIEF-HEAD\n" + "n".repeat(100);
   const p = buildSuccessorPrompt({ ...BASE, packetContent: packet, summaryContent: newBrief, leadBoot: "clipped" });
   assert.equal(count(p, "OLD-TAIL-MARK"), 0);
   assert.equal(count(p, "OLD-SUMMARY-BODY"), 0);
   assert.equal(count(p, "NEW-BRIEF-HEAD"), 1);
-  assert.ok(p.includes("## Auto State") && p.includes("Usage 4-week trend: /u/latest.md"));
+  assert.ok(p.includes("## Auto State") && p.includes("Usage 4-week trend: /h/runner/usage-weekly/latest.md"));
   const full = buildSuccessorPrompt({ ...BASE, packetContent: packet, summaryContent: newBrief, leadBoot: "full" });
   assert.equal(count(full, "OLD-TAIL-MARK"), 1);
+});
+
+test("clipped arm: a footer-like line inside the brief of a footerless packet is not the footer (old tail dropped, one clipped head)", () => {
+  const oldSummary = "OLD-SUMMARY-BODY\n\nUsage 4-week trend: /x/y.md\n\n## Decided\n- OLD-TAIL-MARK";
+  const packet = ["# Handoff", "", "## Auto State", "", "- x", "", "## Lane Brainstorm Summary (/home/s.md)", "", oldSummary, ""].join("\n").trim();
+  const newBrief = "NEW-BRIEF-HEAD\n" + "n".repeat(100);
+  const p = buildSuccessorPrompt({ ...BASE, packetContent: packet, summaryContent: newBrief, leadBoot: "clipped" });
+  assert.equal(count(p, "OLD-TAIL-MARK"), 0);
+  assert.equal(count(p, "OLD-SUMMARY-BODY"), 0);
+  assert.equal(count(p, "NEW-BRIEF-HEAD"), 1);
 });

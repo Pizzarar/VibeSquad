@@ -767,8 +767,10 @@ function dropPacketSummary(packet) {
   const m = /^## Lane Brainstorm Summary \(.*\)\n\n/m.exec(packet);
   if (!m) return packet;
   const bodyStart = m.index + m[0].length;
-  const trend = packet.lastIndexOf("\nUsage 4-week trend: ");
-  const bodyEnd = trend >= bodyStart ? trend + 1 : packet.length;
+  // The generated footer is only ever the last block (blank line, then the usage-weekly path). Anchor to the end so a footer-like
+  // line inside the brief never counts.
+  const footer = /\n\nUsage 4-week trend: [^\n]*usage-weekly[\\/]latest\.md\s*$/.exec(packet);
+  const bodyEnd = footer && footer.index + 2 >= bodyStart ? footer.index + 2 : packet.length;
   return packet.slice(0, bodyStart) + "(full text omitted here: see the clipped BRAINSTORM SUMMARY block below)\n\n" + packet.slice(bodyEnd);
 }
 
