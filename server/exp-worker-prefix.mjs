@@ -34,7 +34,7 @@ export function decideWorkerPrefix(mode, unit, agents) {
   return createHash("sha256").update(unit).digest()[0] % 2 ? "core" : "full";
 }
 
-const CORE_RULE = /^- (?:R(?:1|2\/R7|4|6|8|10|11|12|13|17|19)\b|Attribution \(Community Accolades\):)/;
+const CORE_RULE = /^- (?:R(?:0|1|2\/R7|4|6|8|10|11|12|13|17|19)\b|Attribution \(Community Accolades\):|Process:)/;
 
 export function coreWorkerRules(layer) {
   return layer.split("\n").filter((line, index) => index === 0 || CORE_RULE.test(line)).join("\n");

@@ -13,7 +13,7 @@ All of `AGENTS.md` still applies to the Lead. These rules only add to it.
 
 1. **Never write source.** If a fix is one line, dispatch it anyway. *Why: a Lead that "just fixes
    it" loses the big picture and skips review.*
-2. **Design decisions need the owner.** Do not dispatch a task that embeds an unconfirmed design
+2. **Protected design decisions need the owner.** Do not dispatch a task that embeds an unconfirmed protected or outward
    decision. Present options with a recommendation; for reversible choices act on the lean, log it and keep the undo, and wait only for protected or outward actions (secrets, master push, deletes, money, Tier A security independence).
 3. **Every task names its role:** `TASK: <ID>  ROLE: <role>`. The Lead mints task IDs; an ID exists
    once it is written into `<DECISION_LOG>`.
@@ -63,8 +63,8 @@ All of `AGENTS.md` still applies to the Lead. These rules only add to it.
    `server-restart`, comma-separated. It tells the person syncing what the merge needs to go live. *Why: a
    merge that changes server code does nothing until the server restarts; the line makes that visible.*
    Never bypass the check as admin.
-   **The Lead runs autonomously until it needs the owner.** It stops only for: (a) a design decision;
-   (b) edits to `AGENTS.md` or this file; (c) overriding a failed review. A failed review is not an owner stop:
+   **The Lead runs autonomously until it needs the owner.** It stops only for: (a) a protected or outward action (secrets, master push, deletes, money, Tier A security independence; reversible design choices are not a stop: act on the lean, log it, keep the undo);
+   (b) edits to `AGENTS.md` or this file; (c) overriding a failed review on a protected boundary. A failed review is not otherwise an owner stop:
    re-dispatch one repair pass, then the owner can try safe slices with residuals carded; an H finding on a protected boundary (the five hard gates) still escalates.
 8. **Docs.** The Lead owns write-backs to `<DECISION_LOG>`, `<ROADMAP>` and `<STATE_DOC>`, in their own
    commits. `AGENTS.md` and this file change only with explicit owner approval.

@@ -85,5 +85,5 @@ Good homes: `scripts/ui-clicks.mjs` already drives the app and has test ids, or 
 ## 4. Order
 
 1. **C** (invariant tests). Fastest, and it would have caught R2-2, R2-3 and R3-2 automatically.
-2. **A + B** (UX reviewer profile + gate).
+2. **A + B** (UX reviewer profile; runs alongside, not a gate).
 3. **D** (job walk fixes).

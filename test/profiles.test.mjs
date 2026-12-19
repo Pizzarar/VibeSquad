@@ -182,7 +182,7 @@ test("3. Spawning each role (lead, brainstorm, worker, restart, topic) matches P
       String(notes)
         .split(` ${GATE_JUSTIFICATION_NOTE}`).join("") // the gate-justification note is newer than the snapshot
         .split("\n")
-        .filter((line) => !/^- R\d+/.test(line))
+        .filter((line) => !/^- (R\d+|Process:)/.test(line))
         .join("\n");
     for (const paseoProf of rawFixture.profiles) {
       const vsSpawn = toPaseoSpawnConfig(paseoProf.name, {}, profiles);
