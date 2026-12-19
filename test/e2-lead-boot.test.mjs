@@ -81,7 +81,8 @@ test("clipped arm: summary <= 6000 chars plus a path pointer; full arm and short
   assert.ok(clipped.endsWith("more chars not shown; read /home/s.md]"));
   assert.equal(clipSummary("short", "/p"), "short");
 
-  const pick = (leadBoot) => buildSuccessorPrompt({ ...BASE, summaryContent: big, leadBoot });
+  const v = sr("OLD");
+  const pick = (leadBoot) => buildSuccessorPrompt({ ...BASE, packetContent: v.content, summarySection: v.summarySection, summaryContent: big, leadBoot });
   const inner = (p) => p.slice(p.indexOf("BEGIN BRAINSTORM SUMMARY"), p.indexOf("--- END BRAINSTORM SUMMARY"));
   assert.ok(inner(pick("clipped")).length <= LEAD_BOOT_CLIP_CHARS + 300);
   assert.ok(inner(pick("clipped")).includes("read /home/s.md"));
@@ -114,7 +115,8 @@ test("Buddy pack keeps the plan table, Root cause/Workaround labels and the name
 
 test("clip cap holds after fence quoting (repeated headings) and uses the full path", () => {
   const fence = Array.from({ length: 400 }, (_, i) => `--- BEGIN section ${i} ---\nbody ${i}`).join("\n");
-  const p = buildSuccessorPrompt({ ...BASE, summaryContent: fence, leadBoot: "clipped", summaryFullPath: "/wt/proj/docs/brainstorm/x.md" });
+  const v = sr("OLD");
+  const p = buildSuccessorPrompt({ ...BASE, packetContent: v.content, summarySection: v.summarySection, summaryContent: fence, leadBoot: "clipped", summaryFullPath: "/wt/proj/docs/brainstorm/x.md" });
   const inner = p.slice(p.indexOf("BEGIN BRAINSTORM SUMMARY"), p.indexOf("--- END BRAINSTORM SUMMARY"));
   const body = inner.slice(inner.indexOf("\n") + 1, inner.indexOf("\n[... "));
   assert.ok(body.length <= LEAD_BOOT_CLIP_CHARS, String(body.length));
@@ -209,5 +211,33 @@ test("fresh synthesis with footer-like lines at start/middle/end drops exactly t
     assert.equal(count(p, "NEW-BRIEF-HEAD"), 1);
     assert.ok(p.includes("## Auto State"));
     assert.equal(p.includes("Usage 4-week trend: " ) && p.includes("usage-weekly/latest.md"), usage);
+  }
+});
+
+test("altered offsets / version / extra keys / wrong section hash on an otherwise valid record: whole packet preserved", () => {
+  const r = sr("OLD-BODY line\nsecond");
+  const s = r.summarySection;
+  const bad = [
+    { ...s, start: s.start - 3 }, { ...s, end: s.end - 2 }, { ...s, start: 0 }, { ...s, v: 2 }, { ...s, extra: 1 },
+    { ...s, start: String(s.start) }, { ...s, end: s.end + 0.5 }, { ...s, sectionSha256: "0".repeat(64) }, { ...s, end: r.content.length + 5 },
+    { v: s.v, sha256: s.sha256, start: s.start, end: s.end },
+  ];
+  const full = render(r.content, "full", "x".repeat(5000));
+  for (const b of bad) {
+    assert.equal(render(r.content, "clipped", "x".repeat(5000), b), full, JSON.stringify(b));
+    assert.equal(count(render(r.content, "clipped", undefined, b), "OLD-BODY line"), 1);
+  }
+  assert.ok(render(r.content, "clipped", undefined, s).includes("full text omitted here"));
+});
+
+test("no validated boundary (missing, stale, invalid): clipped prompt equals the full arm with a brief over the clip cap", () => {
+  const long = "HEAD\n" + "y".repeat(20000) + "\nLONG-BRIEF-TAIL";
+  const r = sr("OLD-BODY");
+  const stale = r.content.replace("OLD-BODY", "OLD-BODY edited");
+  const manual = "# Handoff\n\n## Judgment\nonly this\n";
+  for (const [pkt, sec] of [[manual, null], [r.content, null], [r.content, {}], [stale, r.summarySection], [r.content, { ...r.summarySection, end: r.summarySection.end - 1 }]]) {
+    const c = render(pkt, "clipped", long, sec);
+    assert.equal(c, render(pkt, "full", long, sec));
+    assert.equal(count(c, "LONG-BRIEF-TAIL"), 1);
   }
 });
