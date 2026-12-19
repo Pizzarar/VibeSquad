@@ -4,6 +4,7 @@ import { studioCall } from "./studioApi";
 import {
   dialogueRootsFor,
   EMPTY_STUDIO_GRAPH_FILTERS,
+  ledgerHighlightForFlag,
   studioDeepLink,
   studioFacetValue,
   studioGraphAllowed,
@@ -13,6 +14,7 @@ import {
   type StudioLedgerHighlight,
 } from "./studioGraphModel";
 import type { StudioGraphRequest, StudioGraphScene } from "./StudioGraph";
+import { StudioSimulator } from "./StudioSimulator";
 import type { StudioCard, StudioEdge, StudioFinding, StudioIndex, StudioNode } from "./studioTypes";
 import "./studio.css";
 
@@ -133,6 +135,16 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
   const [writeError, setWriteError] = useState("");
   const [dismissId, setDismissId] = useState("");
   const [reason, setReason] = useState("");
+  // B7 flag ledger: the selected row's setters and readers light up in the graph.
+  const [ledgerFlag, setLedgerFlag] = useState("");
+  // A ledger click scrolls the graph (above the simulator) into view and pans to the highlighted nodes.
+  const [ledgerReveal, setLedgerReveal] = useState(0);
+  const pickLedgerFlag = useCallback((id: string) => {
+    setLedgerFlag(id);
+    if (!id) return;
+    setLedgerReveal(n => n + 1);
+    mainRef.current?.querySelector('[data-testid="studio-graph-panel"]')?.scrollIntoView({ block: "nearest" });
+  }, []);
   const cardHeading = useRef<HTMLHeadingElement>(null);
   const handledDeepLink = useRef("");
   const mainRef = useRef<HTMLElement>(null);
@@ -220,6 +232,8 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
     ...EMPTY_STUDIO_GRAPH_FILTERS, query: search, brokenOnly, ...facets,
   }), [search, brokenOnly, facets]);
   const activeFacets = Object.values(facets).filter(Boolean).length;
+  const ledgerHighlight = useMemo(() => index && ledgerFlag && Object.hasOwn(index.index.flags, ledgerFlag)
+    ? ledgerHighlightForFlag(index.index, ledgerFlag) : null, [index, ledgerFlag]);
   const scoped = scope === "selection" && activeId
     ? findings.filter(finding => finding.subject.id === activeId || isChildOf(finding.subject.id, activeId))
     : findings;
@@ -351,6 +365,7 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
 
   useEffect(() => {
     handledDeepLink.current = "";
+    setLedgerFlag("");
     setSelected("");
     setScene({ kind: "quests" });
   }, [projectId]);
@@ -428,6 +443,18 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
             <button className="sb-btn studio-primary" disabled={busy} onClick={() => void write("init")}>{busy ? "Initializing…" : "Init"}</button>
             {!dismissId && writeError && <p role="alert" className="sb-err">{writeError}</p>}
           </section>}
+        {/* Phone: the outline fills the first screen (no nested scroll, B5), so card and findings get a shortcut above it. */}
+        {index && (index.initialized || index.truncated) &&
+          <nav className="studio-phone-jump" aria-label="Studio sections" data-testid="studio-phone-jump">
+            <button type="button" className="sb-btn" aria-label="Go to story card" onClick={focusCard}>Story card ↓</button>
+            <button type="button" className="sb-btn" aria-label={`Go to findings (${findings.length})`} onClick={() => {
+              // An already-open project drawer re-renders nothing, so scroll it here; otherwise the drawer effect does.
+              if (drawer && scope === "project") drawerRef.current?.scrollIntoView?.({ block: "start" });
+              else { setScope("project"); setDrawer(true); pendingDrawer.current = true; }
+            }}>
+              Findings <span className="sb-count">{findings.length}</span> ↓
+            </button>
+          </nav>}
         {index && (index.initialized || index.truncated) &&
           <div className={`studio-columns${graphEnabled && !index.truncated ? " has-graph" : ""}`}>
             <aside className="studio-panel studio-outline" aria-labelledby="studio-outline-title">
@@ -481,7 +508,8 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
                 scene={scene}
                 filters={graphFilters}
                 selectedId={activeId}
-                highlight={graphHighlight}
+                highlight={ledgerHighlight ?? graphHighlight}
+                reveal={ledgerFlag ? ledgerReveal : 0}
                 request={graphRequest}
                 canOpen={canOpen}
                 onSelect={selectFromGraph}
@@ -500,6 +528,10 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
                 : <p>{index.truncated ? "Card unavailable while the index is truncated." : "Select an item from the outline."}</p>}
             </section>
           </div>}
+        {/* Simulator and flag ledger are desktop features (hidden at 600 px and below); phone keeps outline, card and findings. */}
+        {index && index.initialized && !index.truncated && graphEnabled &&
+          <StudioSimulator index={index.index} findings={findings} seq={index.seq} canOpen={canOpen} onSelect={select}
+            ledgerFlag={ledgerFlag} onLedgerFlag={pickLedgerFlag} />}
         {index && (index.initialized || index.truncated || index.index.errors.some(error => error.message !== "Missing studio.yaml")) &&
           <section className="studio-panel studio-drawer" ref={drawerRef}>
             <button type="button" className="studio-drawer-toggle" ref={toggleRef} aria-expanded={drawer} aria-controls="studio-findings" onClick={() => setDrawer(!drawer)}>

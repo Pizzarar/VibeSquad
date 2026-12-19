@@ -6,6 +6,7 @@ import { parseArgs } from "node:util";
 import { parseDocument, stringify } from "yaml";
 import { studioAdapter } from "../server/storybook/adapters/studio.mjs";
 import { runChecks } from "../server/storybook/checks/index.mjs";
+import { describeBlocker, describeStep, findPath, flagLedger, PathError } from "../server/storybook/path.mjs";
 
 const commands = {
   init: { args: "[--starter generic|rpg|action|empty]", min: 0, max: 0, options: ["starter"] },
@@ -14,7 +15,7 @@ const commands = {
   query: { args: "<id>", min: 1, max: 1, options: [] },
   refs: { args: "<id>", min: 1, max: 1, options: [] },
   find: { args: "<text>", min: 1, max: Infinity, options: [] },
-  path: { args: "--to <id> [--flags k=v,...]", min: 0, max: 0, options: ["to", "flags"] },
+  path: { args: "--to <id> [--from <id>] [--flags k=v,...]", min: 0, max: 0, options: ["to", "from", "flags"] },
   flags: { args: "[<flag>]", min: 0, max: 1, options: [] },
   build: { args: "[--out <file.json>]", min: 0, max: 0, options: ["out"] },
 };
@@ -222,21 +223,6 @@ function findText(index, text) {
   return matches;
 }
 
-function flagLedger(index, id) {
-  const flags = new Map(Object.values(index.flags).map(flag => [flag.id, {
-    id: flag.id, ...flag.data, location: flag.location, reads: [], sets: [],
-  }]));
-  for (const edge of index.edges) {
-    if (!edge.target || !["flag-read", "flag-set"].includes(edge.relation)) continue;
-    const flag = flags.get(edge.target.id);
-    flag[edge.relation === "flag-read" ? "reads" : "sets"].push(edge);
-  }
-  if (id === undefined) return [...flags.values()];
-  const flag = flags.get(flagId(index, id));
-  if (!flag) throw new Error(`Unknown flag ${id}.`);
-  return [flag];
-}
-
 async function buildStory(repo, index, output) {
   const config = studioConfig(index);
   const relative = path.relative(repo, output === undefined
@@ -274,7 +260,7 @@ export async function commandStory(argv, {
   const command = Object.hasOwn(commands, name) ? commands[name] : null;
   const print = (value, lines) => out((json ? JSON.stringify(value, null, 2) : lines.join("\n")) + "\n");
   function fail(error, code) {
-    if (json) print({ error: error.message, ...(error.truncated ? { truncated: true } : {}) }, []);
+    if (json) print({ error: error.message, ...(error.truncated ? { truncated: true } : {}), ...(error instanceof PathError ? { code: error.code } : {}) }, []);
     else err(`vs story: ${error.message}\n`);
     return code;
   }
@@ -303,10 +289,6 @@ export async function commandStory(argv, {
   try {
     const repo = checkoutRoot(cwd);
     const project = path.basename(repo).toLowerCase().replace(/[^a-z0-9_-]/g, "-").slice(0, 128) || "local";
-    if (name === "path") {
-      print({ project, supported: false, steps: [] }, ["Path simulation is unavailable."]);
-      return 0;
-    }
     if (name === "init") {
       const result = await initStudio(repo, values.starter);
       print(result, result.files.map(file => `Created ${file}`));
@@ -347,11 +329,20 @@ export async function commandStory(argv, {
         print({ node, inbound, outbound }, [`${id} (${node.location.file}${node.location.pointer})`,
           JSON.stringify(node.data, null, 2), ...[...inbound, ...outbound].map(showEdge)]);
       }
+    } else if (name === "path") {
+      // The same model backs /api/storybook/:project/path and the Studio simulator's Jump to.
+      const result = { project, ...findPath(index, { to: values.to, from: values.from, flags: values.flags }) };
+      const head = `${result.start.node ?? result.start.id} (${result.start.source}) → ${result.target.id}`;
+      const needs = Object.entries(result.needs ?? {}).map(([id, value]) => `${id}=${JSON.stringify(value)}`);
+      print(result, result.found
+        ? [head, ...result.steps.map((step, i) => `${i + 1}. ${describeStep(step)}`), `Needs: ${needs.join(", ") || "no flags"}`]
+        : [`${head}: no path${result.limited ? " within the search limit" : ""}.`, ...result.blockers.map(item => `- ${describeBlocker(item)}`)]);
+      return result.found ? 0 : 1;
     } else if (name === "find") {
       const matches = findText(index, positionals.join(" "));
       print({ matches }, matches.length ? matches.map(match => `${match.id} ${match.text}`) : ["No matches."]);
     } else {
-      const flags = flagLedger(index, first);
+      const flags = flagLedger(index, first).filter(Boolean);
       print({ flags }, flags.length ? flags.flatMap(flag => [
         `${flag.id} (${flag.type}, default ${JSON.stringify(flag.default)})`,
         ...[...flag.sets, ...flag.reads].map(showEdge),

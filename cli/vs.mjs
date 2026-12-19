@@ -777,7 +777,7 @@ Usage:
   vs story lint [--rule NAR001]                     check narrative and fail on errors
   vs story query <id> | refs <id> | find <text>      inspect content and references
   vs story flags [<flag>]                           show flag declarations, reads and writes
-  vs story path --to <id> [--flags k=v,...]          report path simulator availability
+  vs story path --to <id> [--from <id>] [--flags k=v,...]  shortest walk to a node/quest/outcome
   vs story build [--out <file.json>]                compile narrative for Godot
   Every vs story command accepts --json.
   vs storybook check <project> [--json]   report-only Storybook consistency check of a project (Squad id, e.g. efi) at origin/<default>: prints [STORYBOOK] sha=<short> #<check>=<n> ... total=<n> (--json: the snapshot); never gates, exit 0

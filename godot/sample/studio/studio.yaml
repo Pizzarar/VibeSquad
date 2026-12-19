@@ -1,3 +1,4 @@
 schemaVersion: 1
 godotRoot: ../..
 packs: [narrative]
+gameStart: dlg.arrival#start

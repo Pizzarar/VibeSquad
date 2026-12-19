@@ -23,6 +23,7 @@ import {
   STUDIO_GRAPH_NODE_WIDTH,
   studioBackEdgePath,
   studioIsBackEdge,
+  studioSceneHighlight,
   type StudioGraphFilters,
   type StudioGraphItem,
   type StudioLedgerHighlight,
@@ -123,9 +124,10 @@ function GraphInternals({ nodeIds, revision }: { nodeIds: string[]; revision: un
   return null;
 }
 
-function SceneViewport({ sceneKey, focus, fit, request, nodes, canvas }: {
+function SceneViewport({ sceneKey, focus, fit, request, nodes, canvas, reveal, lit }: {
   sceneKey: string; focus: { x: number; y: number }; fit: boolean;
   request?: StudioGraphRequest | null; nodes: StudioGraphItem[]; canvas: RefObject<HTMLDivElement | null>;
+  reveal: number; lit: ReadonlySet<string>;
 }) {
   const { fitView, getViewport, setViewport, setCenter } = useReactFlow();
   const initialized = useNodesInitialized();
@@ -161,6 +163,19 @@ function SceneViewport({ sceneKey, focus, fit, request, nodes, canvas }: {
     });
     return () => cancelAnimationFrame(frame);
   }, [request, nodes, initialized, canvas, getViewport, setCenter]);
+  // A ledger row click (reveal bumps) pans the highlighted nodes into view when any is off-screen. Plain
+  // highlight changes (index polls, outside highlights) still never move the viewport.
+  const handledReveal = useRef(0);
+  useEffect(() => {
+    if (!initialized || !reveal || handledReveal.current === reveal) return;
+    handledReveal.current = reveal;
+    const items = nodes.filter(node => lit.has(node.id));
+    const box = canvas.current?.getBoundingClientRect();
+    if (!items.length || !box) return;
+    const viewport = getViewport();
+    if (items.every(item => studioNodeInView(item.position, viewport, box))) return;
+    void fitView({ nodes: items.map(item => ({ id: item.id })), padding: 0.2, maxZoom: Math.max(viewport.zoom, 0.75), minZoom: STUDIO_GRAPH_MIN_ZOOM });
+  }, [reveal, lit, nodes, initialized, canvas, getViewport, fitView]);
   return null;
 }
 
@@ -171,13 +186,15 @@ function studioNodeInView(position: { x: number; y: number }, viewport: { x: num
     top + STUDIO_GRAPH_NODE_HEIGHT * viewport.zoom <= box.height;
 }
 
-export default function StudioGraph({ index, findings, scene, filters, selectedId, highlight, request, canOpen, onSelect, onDrill, onBadge, onBack, onSkip }: {
+export default function StudioGraph({ index, findings, scene, filters, selectedId, highlight, reveal = 0, request, canOpen, onSelect, onDrill, onBadge, onBack, onSkip }: {
   index: StudioIndexData;
   findings: StudioFinding[];
   scene: StudioGraphScene;
   filters: StudioGraphFilters;
   selectedId: string;
   highlight?: StudioLedgerHighlight | null;
+  /** Bumped by a ledger row click: pan the highlighted nodes into view. */
+  reveal?: number;
   request?: StudioGraphRequest | null;
   canOpen: (id: string) => boolean;
   onSelect: (id: string) => void;
@@ -191,6 +208,9 @@ export default function StudioGraph({ index, findings, scene, filters, selectedI
   const model = useMemo(() => layoutStudioGraph(scene.kind === "quests"
     ? buildQuestGraph(index, findings, filters)
     : buildDialogueGraph(index, scene.roots, findings, filters), scene.kind === "quests" ? "LR" : "TB"), [index, findings, scene, filters]);
+  // Raw setter/reader IDs roll up to what this scene shows (quest web: the owning quests).
+  const lit = useMemo(() => studioSceneHighlight(index, highlight, scene.kind, model.nodes.map(node => node.id)),
+    [index, highlight, scene.kind, model]);
   const nodes = useMemo<StoryFlowNode[]>(() => model.nodes.map(item => ({
     id: item.id,
     type: "studio",
@@ -203,12 +223,12 @@ export default function StudioGraph({ index, findings, scene, filters, selectedI
     connectable: false,
     data: {
       item,
-      highlighted: Boolean(highlight?.nodeIds.has(item.id)),
+      highlighted: lit.has(item.id),
       vertical: scene.kind === "dialogue",
       onDrill,
       onBadge,
     },
-  })), [model, selectedId, highlight, onDrill, onBadge, scene.kind]);
+  })), [model, selectedId, lit, onDrill, onBadge, scene.kind]);
   const edges = useMemo<Edge[]>(() => {
     const at = new Map(model.nodes.map(node => [node.id, node.position]));
     const rankdir = scene.kind === "quests" ? "LR" : "TB";
@@ -261,7 +281,8 @@ export default function StudioGraph({ index, findings, scene, filters, selectedI
         }}
       >
         <GraphInternals nodeIds={model.nodes.map(node => node.id)} revision={index} />
-        <SceneViewport sceneKey={sceneKey} focus={focus} fit={model.nodes.length <= 24} request={request} nodes={model.nodes} canvas={canvas} />
+        <SceneViewport sceneKey={sceneKey} focus={focus} fit={model.nodes.length <= 24} request={request} nodes={model.nodes} canvas={canvas}
+          reveal={reveal} lit={lit} />
         <Background gap={28} size={1.5} />
         <Controls showInteractive={false} position="bottom-right" />
       </ReactFlow>

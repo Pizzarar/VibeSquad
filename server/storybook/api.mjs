@@ -318,7 +318,8 @@ export function handleStorybookRoute(req, res, deps = {}) {
     }).catch(error => {
       if (abort.signal.aborted) return;
       const status = error.status ?? 500;
-      sendJson(res, status, { error: status >= 500 && !error.expose ? "studio unavailable" : error.message });
+      // Path model errors carry the same code as `vs story path --json` (ambiguous-start, missing-target, ...).
+      sendJson(res, status, { error: status >= 500 && !error.expose ? "studio unavailable" : error.message, ...(error.pathCode ? { code: error.pathCode } : {}) });
     });
     return true;
   }
