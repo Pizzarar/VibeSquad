@@ -47,8 +47,12 @@ const KV_COMPLETE_RE = new RegExp(KV_LINE_SRC + BOLD + "[ \\t]*$");
 /** A key=value verdict with no target (the rn-a41bb0c6fe01 shape): never a verdict, only a clearer NO-VERDICT reason. */
 const KV_TIPLESS_RE = new RegExp(KV_HEAD_SRC + "[ \\t]*" + BOLD + "[ \\t]*$");
 const FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "FAIL\\b", "i");
-// idea-2827: `VERDICT FAIL ...` (no colon) is a FAIL attempt too, so a tipless or garbled key=value FAIL still blocks.
-const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + KV_PREFIX_SRC + ci("fail") + "\\b");
+// idea-2827: `VERDICT FAIL ...` (no colon) is a FAIL attempt too, so a tipless or garbled key=value FAIL still blocks. Only a
+// verdict-shaped tail counts: a count key (`crit=`, `major:`, `minor 1`), a number, a letter severity before a sha, a sha or
+// plan: target, or nothing at all. Prose such as `Verdict FAIL is not warranted` or `verdict fail-closed` is not an attempt.
+const KV_FAIL_TAIL = `(?:${ci("crit")}|${ci("major")}|${ci("minor")}|${ci("low")})[ \\t]*[=:\\d]|\\d|[HhMmLl][ \\t]+[0-9a-f]{7}|[0-9a-f]{7,}\\b|plan:`;
+const KV_FAIL_ATTEMPT_RE = new RegExp("^[ \\t]*" + KV_PREFIX_SRC + ci("fail") +
+  `(?:(?:[ \\t]*[,:][ \\t]*|[ \\t]+)(?:${KV_FAIL_TAIL})|[ \\t]*${BOLD}[ \\t]*[.!]?[ \\t]*$)`);
 const KV_HEAD_RE = new RegExp(KV_HEAD_SRC);
 /** A numeric verdict with no target (e.g. `PASS 0/0/1`): never a verdict, only a clearer NO-VERDICT reason. */
 const NUMERIC_TIPLESS_RE = new RegExp("^[ \\t]*" + VERDICT_PREFIX_SRC + "(?:PASS|FAIL)[ \\t]+\\d+\\/\\d+\\/\\d+(?:\\/\\d+)?[ \\t]*" + BOLD + "[ \\t]*$");
@@ -262,12 +266,13 @@ function scanVerdicts(text) {
 // Drop only a zero critical count. Compare remaining counts and target byte-for-byte.
 function passKey(entry) {
   const line = entry.line.trim();
-  if (entry.verdict.hash.startsWith("plan:")) return line;
   // idea-2827: a key=value line keys on its folded counts and exact target, so it agrees with the numeric line it equals.
+  // Fold before the plan: return, so `PASS crit=0 major=0 minor=0 plan:<sha>` agrees with `PASS 0/0/0 plan:<sha>`.
   if (KV_PARSE_RE.test(line)) {
     const { verdict, high, medium, low, hash, base } = entry.verdict;
     return `${verdict} ${high}/${medium}/${low} ${base ? `${base}..` : ""}${hash}`;
   }
+  if (entry.verdict.hash.startsWith("plan:")) return line;
   return line.replace(/^(?:VERDICT: )?PASS (?:0\/)?(?=\d+\/\d+\/\d+ )/, "PASS ");
 }
 

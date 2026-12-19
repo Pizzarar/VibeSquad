@@ -1171,6 +1171,40 @@ test("idea-2827: repeats count once, equal numeric lines agree, and different co
   }
 });
 
+// idea-2827 fix round (rn-75f2ed0cadc1 M1): only a verdict-shaped `VERDICT FAIL ...` tail blocks; prose that starts with
+// "Verdict FAIL"/"verdict fail" beside a clean PASS line does not, while a garbled or tipless key=value FAIL still does.
+test("idea-2827: prose starting with 'Verdict FAIL' is not a FAIL attempt; garbled key=value FAILs still block", () => {
+  const tip = "9c961780f00dfeedbeefcafe0123456789abcdef";
+  const rev = { id: "rn-r", title: "Review - Haiku", labels: { profile: "Review - Haiku" } };
+  const gate = (msg) => evaluateVerdictGate({ agent: rev, lastMessage: msg, tip });
+  for (const prose of ["Verdict FAIL is not warranted here.", "verdict fail-closed is the right default for the gate"]) {
+    const r = gate(`PASS 0/0/0 9c961780\n${prose}`);
+    assert.equal(r.code, GATE_EXIT.pass, prose);
+    assert.equal(r.line, "PASS 0/0/0 9c961780");
+    assert.equal(reviewVerdict(`${prose}\nPASS crit=0 major=0 minor=0 9c961780`)?.verdict, "PASS", prose);
+  }
+  for (const garbled of [
+    "VERDICT FAIL crit=1 major=x minor=0 9c961780", "verdict fail: crit=1, major=0", "Verdict FAIL major: 1 minor: 0",
+    "VERDICT FAIL 0/1", "VERDICT FAIL 9c961780", "VERDICT FAIL H 9c961780", "**VERDICT FAIL**", "verdict fail.",
+  ]) assert.equal(gate(`PASS 0/0/0 9c961780\n${garbled}`).code, GATE_EXIT.noVerdict, garbled);
+});
+
+// idea-2827 fix round (rn-75f2ed0cadc1 M2): a key=value plan verdict folds before the plan: key, so it agrees with the equal
+// numeric plan line exactly as it does on a commit tip; different counts or plan hashes still conflict.
+test("idea-2827: key=value and numeric plan: verdicts with equal counts agree; different ones conflict", () => {
+  const plan = "plan:" + "d".repeat(64);
+  const kv = `PASS crit=0 major=0 minor=0 ${plan}`;
+  for (const [msg, line] of [[`PASS 0/0/0 ${plan}\n${kv}`, kv], [`${kv}\nNotes\nPASS 0/0/0 ${plan}`, `PASS 0/0/0 ${plan}`]]) {
+    const r = reviewVerdict(msg);
+    assert.equal(r?.kind, "plan", msg);
+    assert.equal(r.line, line);
+    assert.equal(digestVerdictText({ workerText: msg, reviewer: true }).verdictLine, line);
+  }
+  for (const other of [`PASS 0/1/0 ${plan}`, `PASS crit=0 major=0 minor=1 ${plan}`, `PASS 0/0/0 plan:${"e".repeat(64)}`]) {
+    assert.equal(reviewVerdict(`${kv}\n${other}`), null, other);
+  }
+});
+
 test("idea-2827 digest and attested record: the key=value line is kept byte-for-byte, stamped, and re-parses", () => {
   const workerText = "VERDICT PASS crit=0 major=0 minor=1 9c961780\n\n- Minor: meta overflows.";
   const r = digestVerdictText({ workerText, digestText: "PASS: one minor", reviewer: true, profile: "Review - Haiku" });
