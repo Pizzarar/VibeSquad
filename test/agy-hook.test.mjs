@@ -50,6 +50,9 @@ test("refuse: a worker's sleep 45 and while/until sleep poll loops; a bg command
     assert.equal(d?.decision, "deny", cmd);
     assert.match(d.reason, re);
   }
+  // idea-2949: bounded foreground waits pass, unbounded heartbeats still refuse.
+  for (const cmd of ["timeout 120 bash -c 'until test -f x; do sleep 5; done'", "for i in {1..20}; do sleep 5; done", "npm test; sleep 60"]) assert.equal(decide(cmd), null, cmd);
+  assert.equal(decide("npm test; while true; do sleep 10; done")?.decision, "deny");
   // The drain env (VS_SHELL_GATE_DRAIN) comes from applyShellGate, which returns early on win32 by design (runner/shell-gate.mjs:53: the
   // shell gate is POSIX-only, and so is the agy hook, runner/agy-hook.mjs:65), so these drain asserts only make sense off win32.
   if (posix) {

@@ -71,10 +71,17 @@ test("R19 scratch: a loose dir is refused for the claude hook and the ACP PATH g
   mkdirSync(join(home, "app"), { recursive: true });
   writeFileSync(join(home, "app", "package.json"), "{}");
   acpAllows(`mkdir -p ${join(home, "app", "node_modules", "x")}`);
-  // the Claude hook stays strict: no XDG / node_modules allowance.
-  claudeRefuses(`mkdir -p ${join(home, ".cache", "myclone")}`, /outside the managed roots/);
-  claudeRefuses(`git clone https://x/y.git ${join(home, ".cache", "myclone")}`, /outside the managed roots/);
-  claudeRefuses(`cp -r src ${join(tmp, "node_modules", "copy")}`, /outside the managed roots/);
+  // idea-2949: ONE root decision for every handler: the Claude hook now takes the same tool-state dirs as the ACP shim.
+  claudeAllows(`mkdir -p ${join(home, ".cache", "myclone")}`);
+  claudeAllows(`mkdir -p ${join(home, ".config", "tool2")}`);
+  claudeRefuses(`mkdir -p ${join(home, ".localx", "y")}`, /outside the managed roots/);
+  claudeRefuses(`cp -r src ${join(tmp, "node_modules", "copy")}`, /outside the managed roots/); // no package.json beside it
+  // lane scratch root and test temp need no prior `vs scratch create`, for either handler; /tmp-style loose dirs stay refused.
+  const scratchUnit = join(root, "base", "scratch", "proj", "unit-new", "deep");
+  const tt = join(home, ".cache", "vs-test-tmp", "bug-2949", "x");
+  for (const d of [scratchUnit, tt]) { claudeAllows(`mkdir -p ${d}`); acpAllows(`mkdir -p ${d}`); }
+  claudeRefuses("mkdir -p /tmp/vs-gate-2949-loose", /outside the managed roots/);
+  acpRefuses("mkdir -p /tmp/vs-gate-2949-loose2", /outside the managed roots/);
   assert.equal(acp(`test -e ${loose2}`).status, 1);
 });
 
@@ -93,7 +100,18 @@ test("R6 waiting: a long sleep or a poll loop is refused for the claude hook; th
   assert.equal(acp("command -v sleep").stdout.includes("git-shim"), false, "no sleep shim on the worker PATH");
   claudeAllows("for i in 1 2 3; do echo $i; done; sleep 5");
   claudeAllows("while read l; do echo $l; done < f; sleep 10");
-  claudeRefuses("for i in 1 2; do sleep 5; done; echo ok", /poll loop/);
+  claudeRefuses("for i in $(cat list); do sleep 5; done; echo ok", /poll loop/); // unknown iteration count
+  claudeRefuses("while true; do sleep 5; done", /poll loop/);
+  claudeRefuses("for i in {1..100}; do sleep 5; done", /poll loop/); // 500s total
+  claudeRefuses("timeout 900 bash -c 'sleep 600'", /R6/); // wrapper bound over 300s
+  // idea-2949: bounded foreground waits and test runs pass.
+  claudeAllows("for i in 1 2; do sleep 5; done; echo ok");
+  claudeAllows("for i in {1..20}; do curl -s localhost:1 && break; sleep 5; done");
+  claudeAllows("timeout 120 bash -c 'until curl -s localhost:1; do sleep 5; done'");
+  claudeAllows("timeout 60 sleep 45");
+  claudeAllows("npm test -- --queue; sleep 120");
+  claudeAllows("npx playwright test e2e/x.spec.ts; until [ -f out ]; do sleep 10; done");
+  claudeRefuses("npm test; while true; do sleep 10; done", /poll loop/);
   // nested loops opened after do/then/else
   claudeRefuses("while true; do for i in 1 2; do echo; done; sleep 5; done", /poll loop/);
   claudeRefuses("while x; do while y; do echo; done; sleep 5; done", /poll loop/);

@@ -154,9 +154,19 @@ export function isToolStateDir(target, { env = process.env } = {}) {
   return false;
 }
 
+/**
+ * THE root decision for a worker's new dir, shared by every handler (Claude hook, ACP PATH shim, $SHELL gate callers): the managed
+ * roots (worktrees, scratch, cache, ~/.cache/vs-test-tmp and a $TMPDIR under it, so no prior `vs scratch create` is needed), a
+ * non-temp git checkout, the VS temp area, and tool state dirs. idea-2949: the hook used to skip the tool-state allowance, so the same
+ * mkdir passed on ACP and was refused on Claude.
+ */
+export function isWorkerAllowedDir(target, { env = process.env } = {}) {
+  return isManagedDir(target, { env }) || isToolStateDir(target, { env });
+}
+
 /** The refusal text for a command that would create `dir` outside the managed roots (R19). */
 export function dirGuardRefusal(dir) {
   return `vs dir-guard: refused: this creates ${dir} outside the managed roots. ` +
-    'Scratch, clones and copies belong under the path `vs scratch create <unit>` prints (team rule R19), where they are swept after the merge; ' +
+    'Scratch, clones and copies belong under the managed scratch root (`vs scratch create <unit>` prints a unit path; any new dir under the root is allowed too, team rule R19), where they are swept after the merge; ' +
     'test temp (TMPDIR) belongs under ~/.cache/vs-test-tmp. Never /tmp or loose folders.';
 }
