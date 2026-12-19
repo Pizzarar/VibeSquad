@@ -3487,7 +3487,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     const versionId = await resolveVersionIdByCommit(home, String(team.id).toLowerCase(), telemetry.buildHash, submittedTelemetry.versionId);
     if (versionId) telemetry.versionId = versionId;
     else delete telemetry.versionId; // only a server-resolved ready version may supply the hit sha
-    if (!clientReportId) return sendJson(res, 200, await fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient }));
+    if (!clientReportId) return sendJson(res, 200, await fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient, submittedVersionId: submittedTelemetry.versionId }));
     // Idempotent resend: scoped to (caller.id, teamId, clientReportId), so one tester can never probe another's ids.
     // PTO-B1: the owner's key has another shape (4 items), so it can never collide with a tester device's key; PTO-B1b: it
     // carries the owner principal, so the local owner and each owner device dedupe only their own retries.
@@ -3495,6 +3495,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     for (let pending = testerReportsInFlight.get(key); pending; pending = testerReportsInFlight.get(key)) await pending.catch(() => {});
     const prior = findTesterReport(caller, team.id, clientReportId);
     if (prior) {
+      // resend reconcile deferred until @sch TS7b persists meta.reportId
       if (prior.intent === "note") {
         // Reconcile a retry if the card was persisted before its thread append completed.
         await appendTesterNote(caller, prior);
@@ -3503,7 +3504,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
       const threadAgentId = prior.deliveredTo ?? (await testerIntakeAgentFor(backend, team))?.id ?? null;
       return sendJson(res, 200, { ok: true, cardId: prior.id, delivered: Boolean(prior.deliveredAt), intent: "apply", laneId: prior.laneId ?? laneId, threadAgentId, deduplicated: true });
     }
-    const run = fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient, clientReportId });
+    const run = fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient, clientReportId, submittedVersionId: submittedTelemetry.versionId });
     testerReportsInFlight.set(key, run);
     try {
       return sendJson(res, 200, await run);
@@ -3516,7 +3517,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
 }
 
 /** Park, attach and deliver one validated tester report; resolves to the POST /tester/report answer body. */
-async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient = null, clientReportId = null }) {
+async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient = null, clientReportId = null, submittedVersionId = null }) {
   const card = await parkTesterCard(caller, team, laneId, testerReportMarkdown(caller, text, telemetry), rootDir, telemetry, clientReportId);
   const out = { ok: true, cardId: card.id, laneId, intent: card.intent };
   if (shot) {
@@ -3530,7 +3531,7 @@ async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, r
   }
   // Riff-and-Return R1: also an open preview hit (sha from versionId->commit, else buildHash; none when unknown). Never fails the
   // report; the screenshot is referenced only once its attachment succeeded.
-  await fileRiffHit({ home: process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"), project: String(team.id).toLowerCase(), text, tel: telemetry, card, shot: out.screenshotAttached ? shot : null });
+  await fileRiffHit({ home: process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"), project: String(team.id).toLowerCase(), text, tel: telemetry, card, shot: out.screenshotAttached ? shot : null, submittedVersionId });
   if (card.intent === "note") {
     await appendTesterNote(caller, card);
     return { ...out, delivered: false, threadAgentId: null };

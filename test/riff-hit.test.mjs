@@ -96,10 +96,10 @@ describe("R1: tester report -> open hit", () => {
 
   test("real addHit (no injection) is safe with meta: the hit is stored, report ok", async () => {
     riff._setRiffAddHit();
-    const r = await report({ versionId: VID, scene: "s", bucket: "keep" });
+    const r = await report({ versionId: VID, scene: "s", bucket: "keep" }, { text: "unique real-addhit text" });
     assert.equal(r.status, 200, r.body);
     const { listHits } = await import("../server/preview-hits.mjs");
-    const h = listHits("efi", { home: HOME }).find((x) => x.text.includes("door sticks"));
+    const h = listHits("efi", { home: HOME }).find((x) => x.text.includes("unique real-addhit text"));
     assert.ok(h && h.status === "open" && h.sha === "abc1234def5678");
   });
 });
@@ -107,9 +107,12 @@ describe("R1: tester report -> open hit", () => {
 describe("R1: review fixes", () => {
   test("M1: real store persists meta (pending TS7b: skipped while the store drops it)", async (t) => {
     riff._setRiffAddHit();
-    const r = await report({ versionId: VID, scene: "s-m1", bucket: "keep" });
+    const r = await report({ versionId: VID, scene: "s-m1", bucket: "keep" }, { text: "unique m1 persistence text" });
     const { listHits } = await import("../server/preview-hits.mjs");
-    const h = listHits("efi", { home: HOME }).find((x) => x.meta?.reportId === r.json().cardId || (x.text.includes("door sticks") && x.meta));
+    const all = listHits("efi", { home: HOME });
+    const stored = all.find((x) => x.text.includes("unique m1 persistence text") && x.sha === "abc1234def5678");
+    assert.ok(stored, "the hit must exist before the meta check");
+    const h = all.find((x) => x.meta?.reportId === r.json().cardId);
     if (!h) return t.skip("PENDING TS7b (@sch): preview-hits addHit does not persist meta yet; the injected-addHit test pins the exact shape");
     assert.deepEqual(h.meta, { origin: "tester-report", reportId: r.json().cardId, versionId: VID, scene: "s-m1", bucket: "keep", bookmark: { scene: "s-m1" } });
   });
@@ -124,20 +127,58 @@ describe("R1: review fixes", () => {
     assert.equal(await riff.versionCommit(HOME, "efi", "pv_notready1"), null);
   });
 
+  test("fix2 M1: a pruned submitted version's commit conflicting with buildHash suppresses the hit", async () => {
+    calls.length = 0; spy();
+    writeFileSync(join(HOME, "playable-versions", "efi", "versions.json"), JSON.stringify({ schemaVersion: 1, versions: [
+      { versionId: VID, status: "ready", commit: "abc1234def5678", branch: "feat/riff", createdAt: "2026-12-19T00:00:00Z" },
+      { versionId: "pv_pruned001", status: "pruned", commit: "abc1234def5678", branch: "x", createdAt: "2026-12-19T01:00:00Z" }] }));
+    const r = await report({ versionId: "pv_pruned001", buildHash: "0123456789", scene: "s" });
+    assert.equal(r.status, 200, r.body); assert.equal(calls.length, 0);
+  });
+
+  test("fix2 L1: non-string versionId/buildHash never throws; fallback hash still hits", async () => {
+    calls.length = 0; spy();
+    const r = await report({ versionId: { toString: null }, buildHash: "0123456789", scene: "s" });
+    assert.equal(r.status, 200, r.body); assert.equal(calls.length, 1);
+    assert.equal(calls[0].sha, "0123456789");
+    assert.equal(await riff.versionCommit(HOME, "efi", { toString: null }), null);
+  });
+
   test("M3: encounterId is an identifier or dropped", () => {
     const m = (encounterId) => riff.buildHitMeta({ reportId: "c1", tel: { scene: "s", encounterId } }).bookmark;
     assert.deepEqual(m("door-1_a"), { scene: "s", encounterId: "door-1_a" });
     for (const bad of ["a\nb", "ghp_abc def", "x".repeat(121), "a/b", "tok=1;", 5]) assert.deepEqual(m(bad), { scene: "s" }, String(bad));
   });
 
-  test("L1: screenshotRef only after a successful attachment", async () => {
+  test("L2: screenshotRef only after a successful attachment (valid + storage failure)", async () => {
+    const PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
     calls.length = 0; spy();
-    const r = await report({ versionId: VID, scene: "s-l1" }, { screenshotBase64: "not-valid-image", screenshotMime: "image/png" });
-    if (r.status === 200) {
-      const attached = r.json().screenshotAttached;
-      assert.equal(calls[0].meta.screenshotRef !== undefined, attached === true);
-    }
+    const ok = await report({ versionId: VID, scene: "s-l1ok" }, { screenshotBase64: PNG, screenshotMime: "image/png" });
+    assert.equal(ok.status, 200, ok.body);
+    assert.equal(ok.json().screenshotAttached, true, ok.body);
+    assert.equal(calls[0].meta.screenshotRef, `inbox:${ok.json().cardId}`);
+    // storage failure: the inbox media dir is blocked by a plain file, so attachInboxMedia's mkdir throws
+    const dir = inbox.getInboxMediaDir();
+    rmSync(dir, { recursive: true, force: true }); writeFileSync(dir, "blocked");
+    try {
+      const bad = await report({ versionId: VID, scene: "s-l1bad" }, { screenshotBase64: PNG, screenshotMime: "image/png" });
+      assert.equal(bad.status, 200, bad.body);
+      assert.equal(bad.json().screenshotAttached, false, bad.body);
+      assert.equal(calls.length, 2);
+      assert.equal(calls[1].meta.screenshotRef, undefined);
+    } finally { rmSync(dir, { force: true }); }
   });
+
+  test("M1b: hash that matches no build + a submitted version with another commit -> no attribution to that version", async () => {
+    calls.length = 0; spy();
+    const r = await report({ versionId: VID, buildHash: "0123456789", scene: "s-m1b" });
+    assert.equal(r.status, 200, r.body);
+    assert.equal(calls.length, 0, "a versionId/buildHash conflict suppresses the hit (no buildHash fallback)");
+    assert.ok(inbox.readInboxCards().some((c) => c.id === r.json().cardId), "the report still files");
+    assert.equal(await (await import("../server/playtest-version-lookup.mjs")).resolveVersionIdByCommit(HOME, "efi", "0123456789", VID), null);
+    assert.equal(await (await import("../server/playtest-version-lookup.mjs")).resolveVersionIdByCommit(HOME, "efi", "abc1234", VID), VID);
+  });
+
 });
 
 describe("R1: bucket / buildId telemetry", () => {
