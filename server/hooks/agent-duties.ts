@@ -1,3 +1,4 @@
+import { WORKER_PREFIX_LABEL, WORKER_PREFIX_UNIT_LABEL, coreWorkerRules, decideWorkerPrefix, workerPrefixUnit } from "../exp-worker-prefix.mjs";
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
 import { coordinatorProfileAlias, defaultClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
@@ -1757,9 +1758,9 @@ export function firstDispatchMetricText(
 
 const STORYBOOK_DUTIES = "Storybook duties: Put story content under `studio/narrative/`. Scaffold it with `vs story new`. Run `vs story lint` before reporting done. Keep the work open if it introduces new `error` findings. Use the CLI to query story data when needed.";
 
-export function injectedPrefix(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false, studioEnabled = false): string {
+export function injectedPrefix(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false, studioEnabled = false, workerPrefixArm = ""): string {
   return [
-    EVERYONE_LAYER,
+    role === "worker" && workerPrefixArm === "core" ? coreWorkerRules(EVERYONE_LAYER) : EVERYONE_LAYER,
     rolePack(role, cwd, vibeMode, isHub, fromLane),
     studioEnabled && STORYBOOK_DUTIES,
   ].filter(Boolean).join("\n\n");
@@ -4089,8 +4090,41 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const isHubLead = role === "lead" && Boolean(explicitLane) && isHubCwd(spawnTeam, explicitLane);
         st.team = spawnTeamId;
         st.lane = explicitLane;
+        const workerPrefixMode = process.env.VS_WORKER_PREFIX_ARM;
+        const prefixUnit = workerPrefixUnit({
+          mode: workerPrefixMode, role, profile: reviewSpawn ? "" : writerTarget, stakes: stakesRaw,
+          team: spawnTeamId, lane: crunchLane,
+          workId: reqLabels["vs.work-id"] || env?.VS_WORK_ID, branch: reqLabels.unit || reqLabels.branch,
+        });
+        let workerPrefixArm = "";
+        if (prefixUnit && paseoApi && !rawSysPrompt.includes(EVERYONE_LAYER)) {
+          try {
+            const roster = await workerRoster(paseoApi, true);
+            workerPrefixArm = decideWorkerPrefix(workerPrefixMode, prefixUnit, roster.values());
+          } catch (err) {
+            log(`worker prefix roster unavailable: ${err}`);
+          }
+        }
+        // Re-evaluate carried labels on retries, including when the experiment is disabled.
+        if (!workerPrefixArm && (reqLabels[WORKER_PREFIX_LABEL] || config.labels?.[WORKER_PREFIX_LABEL])) {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels) };
+          delete nextReqLabels[WORKER_PREFIX_LABEL];
+          delete nextReqLabels[WORKER_PREFIX_UNIT_LABEL];
+          if (config.labels) {
+            next.labels = { ...(next.labels ?? config.labels) };
+            delete next.labels[WORKER_PREFIX_LABEL];
+            delete next.labels[WORKER_PREFIX_UNIT_LABEL];
+          }
+          changed = true;
+        }
+        if (workerPrefixArm) {
+          const armLabels = { [WORKER_PREFIX_LABEL]: workerPrefixArm, [WORKER_PREFIX_UNIT_LABEL]: prefixUnit };
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), ...armLabels };
+          if (config.labels) next.labels = { ...(next.labels ?? config.labels), ...armLabels };
+          changed = true;
+        }
         const prefix = injectedPrefix(
-          role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch, spawnTeam?.studioEnabled === true,
+          role, cwd, vibeMode, isHubBuddy || isHubLead, fromLaneCrunch, spawnTeam?.studioEnabled === true, workerPrefixArm,
         );
         const profileNotes = isHubBuddy ? "" : dedupeNotesAgainst((matchedProfile?.notes ?? "").trim(), prefix);
         let bootPluginChars = 0;
@@ -5416,14 +5450,14 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
 
     // Runner returns the whole roster without pageInfo. Cursor hosts need every page before
     // any archive can change page boundaries, or a Director's Painter can be ruled out.
-    async function workerRoster(paseo: Paseo) {
+    async function workerRoster(paseo: Paseo, includeArchived = false) {
       const agents = new Map<string, AgentSnap>();
       const cursors = new Set<string>();
       let cursor: string | undefined;
       const maxPages = 50;
       for (let page = 0; page < maxPages; page++) {
         const { entries, pageInfo } = await paseo.agents.list({
-          includeBackground: true, filter: { includeBackground: true }, page: { limit: 200, ...(cursor ? { cursor } : {}) },
+          includeBackground: true, filter: { includeBackground: true, ...(includeArchived ? { includeArchived } : {}) }, page: { limit: 200, ...(cursor ? { cursor } : {}) },
         });
         for (const { agent } of entries) {
           if (agent?.id) agents.set(agent.id, { ...agent, labels: agent.labels ?? {} });
