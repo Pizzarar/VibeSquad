@@ -160,9 +160,9 @@ export function probeStorybook(projectId: string): boolean {
   if (studioEnabledFor(projectId)) return false;
   if (!probe.has(projectId)) {
     probe.set(projectId, "unknown");
-    // Only a definite 404 means "no Storybook"; a 2xx means present; network errors / 5xx are forgotten so the next read retries.
-    void fetch(api(projectId), { method: "HEAD" }).then((r) => {
-      if (r.status === 404) { probe.set(projectId, "missing"); probeEmit(); }
+    // An empty probe (204) or a legacy 404 means missing; transient errors let the next read retry.
+    void fetch(`${api(projectId)}?probe=1`, { method: "HEAD" }).then((r) => {
+      if (r.status === 204 || r.status === 404) { probe.set(projectId, "missing"); probeEmit(); }
       else if (r.ok) { probe.set(projectId, "present"); probeEmit(); }
       else { probeFailed.add(projectId); probeReprobeAt.set(projectId, Date.now()); probe.delete(projectId); probeEmit(); }
       if (probe.has(projectId)) { probeFailed.delete(projectId); probeReprobeAt.delete(projectId); }

@@ -337,8 +337,12 @@ export function handleStorybookRoute(req, res, deps = {}) {
   };
   const isRefresh = Boolean(m[2]);
   if (req.method === "HEAD" && !isRefresh) { // probe: status only (Node drops the body for HEAD)
+    const quiet = new URL(req.url, "http://local").searchParams.get("probe") === "1";
     probeProject(m[1], deps).then(() => send(200, {}), (e) => {
-      if (e instanceof StorybookError) return send(e.status, { error: e.message });
+      if (e instanceof StorybookError) {
+        if (quiet && e.status === 404) return send(204, null);
+        return send(e.status, { error: e.message });
+      }
       console.warn(`[storybook] ${m[1]}: ${e?.message ?? e}`);
       send(500, { error: "storybook probe failed; see the server log" });
     });

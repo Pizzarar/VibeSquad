@@ -70,7 +70,7 @@ export function ShellV2PhoneTry({ project }: { project: string | undefined }) {
         {shown?.error ? "Retry" : "Refresh"}
       </button>
     </div>
-    {!shown ? <p role="status">Loading playable results…</p> : shown.error ? <p role="alert">Could not load playable results.</p> :
+    {!shown ? <p role="status">Loading playable results…</p> : shown.error ? <p role="alert">Playable results are unavailable. Tap Retry to try again.</p> :
       playable.length === 0 ? <p>No playable results yet.</p> : <ul>
         {playable.map(item => <li key={item.kind === "version" ? item.versionId : item.href}>
           <a href={item.href!} target="_blank" rel="noopener noreferrer">{item.label}</a>

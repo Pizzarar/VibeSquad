@@ -16,6 +16,30 @@ export function ShellV2StationStrip({ project, owner, compact = false }: {
   compact?: boolean;
 }) {
   const strip = useRef<HTMLDivElement>(null);
+  const [edges, setEdges] = useState({ left: false, right: false });
+  const updateEdges = useCallback(() => {
+    const node = strip.current;
+    if (!node) return;
+    const left = node.scrollLeft > 1;
+    const right = node.scrollWidth - node.clientWidth - node.scrollLeft > 1;
+    setEdges(current => current.left === left && current.right === right ? current : { left, right });
+  }, []);
+
+  useLayoutEffect(() => {
+    const node = strip.current;
+    if (!node) return;
+    updateEdges();
+    const observer = new ResizeObserver(updateEdges);
+    observer.observe(node);
+    for (const station of node.children) observer.observe(station);
+    return () => observer.disconnect();
+  }, [updateEdges]);
+
+  const scrollStations = (direction: number) => {
+    const node = strip.current;
+    if (node) node.scrollBy({ left: direction * node.clientWidth });
+  };
+
   const routeId = useSyncExternalStore(subscribePanes, readActiveTab, () => null);
   const route = resolveTabKind(routeId);
   const [selection, setSelection] = useState<{ id: string; routeId: string | null }>();
@@ -58,34 +82,40 @@ export function ShellV2StationStrip({ project, owner, compact = false }: {
     return () => window.removeEventListener("keydown", onKey, true);
   }, [open, routeId, focusTab, compact]);
 
-  const controls = <div ref={strip} className="shell-v2-station-strip" role="group" aria-label="Cockpit stations" data-testid="shell-v2-station-strip"
-      onKeyDown={event => {
-        const index = stationTabs.findIndex(item => `station-tab-${item.id}` === (event.target as HTMLElement).id);
-        if (index < 0) return;
-        const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
-        const count = stationTabs.length;
-        const next = step ? (index + step + count) % count : event.key === "Home" ? 0 : event.key === "End" ? count - 1 : -1;
-        if (next < 0) return;
-        event.preventDefault();
-        focusTab(stationTabs[next].id);
-      }}>
-      {stationTabs.map(item => {
-        const next = item.id !== "try" && !stations.some(entry => entry.id === item.id);
-        return <button type="button" key={item.id} id={`station-tab-${item.id}`} aria-pressed={tab.id === item.id}
-          aria-label={next ? `${item.label}, Next` : undefined} title={item.forLine}
-          onClick={event => {
-            setSelection({ id: item.id, routeId });
-            const disclosure = event.currentTarget.closest("details");
-            if (compact && disclosure) {
-              disclosure.querySelector("summary")?.focus();
-              disclosure.open = false;
-            }
-          }}>
-          <img src={bustUrl(item.role)} alt="" width={20} height={20} />
-          {item.label}
-          {next && <i aria-hidden="true" />}
-        </button>;
-      })}
+  const controls = <div className="shell-v2-station-scroll">
+      <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations left"
+        disabled={!edges.left} onClick={() => scrollStations(-1)}>‹</button>
+      <div ref={strip} onScroll={updateEdges} className="shell-v2-station-strip" role="group" aria-label="Cockpit stations" data-testid="shell-v2-station-strip"
+        onKeyDown={event => {
+          const index = stationTabs.findIndex(item => `station-tab-${item.id}` === (event.target as HTMLElement).id);
+          if (index < 0) return;
+          const step = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+          const count = stationTabs.length;
+          const next = step ? (index + step + count) % count : event.key === "Home" ? 0 : event.key === "End" ? count - 1 : -1;
+          if (next < 0) return;
+          event.preventDefault();
+          focusTab(stationTabs[next].id);
+        }}>
+        {stationTabs.map(item => {
+          const next = item.id !== "try" && !stations.some(entry => entry.id === item.id);
+          return <button type="button" key={item.id} id={`station-tab-${item.id}`} aria-pressed={tab.id === item.id}
+            aria-label={next ? `${item.label}, Next` : undefined} title={item.forLine}
+            onClick={event => {
+              setSelection({ id: item.id, routeId });
+              const disclosure = event.currentTarget.closest("details");
+              if (compact && disclosure) {
+                disclosure.querySelector("summary")?.focus();
+                disclosure.open = false;
+              }
+            }}>
+            <img src={bustUrl(item.role)} alt="" width={20} height={20} />
+            {item.label}
+            {next && <i aria-hidden="true" />}
+          </button>;
+        })}
+      </div>
+      <button type="button" className="shell-v2-station-scroll-button" aria-label="Scroll stations right"
+        disabled={!edges.right} onClick={() => scrollStations(1)}>›</button>
     </div>;
   return <>
     {compact ? <details className="shell-v2-cockpit-stations"><summary>Stations</summary>{controls}</details> : controls}

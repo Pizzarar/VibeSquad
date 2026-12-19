@@ -1,0 +1,113 @@
+import "./setup/hermetic.mjs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { browserSkipReason, findBrowser, resolvePlaywright, TEAMS_REGISTRY, withBrowserSession } from "../scripts/ui-overlap/env.mjs";
+
+const pw = resolvePlaywright({ npx: false });
+const exe = findBrowser();
+const skip = browserSkipReason({ pw, exe });
+const teams = ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })];
+const live = 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
+
+test("the setup checklist tolerates missing and malformed Git results", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    let git;
+    const { page } = await openPage({
+      url: baseUrl + "/",
+      initScript: live,
+      routeHandlers: [teams, ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git } })]],
+    });
+    const row = page.getByTestId("checklist-row-git");
+    await row.getByText("Status unavailable").waitFor({ timeout: 5000 });
+    git = { installed: "yes", version: { invalid: true } };
+    const checkAgain = page.getByTestId("first-run-check-again-btn");
+    const malformed = page.waitForResponse(response => response.url().endsWith("/first-run/status"));
+    await checkAgain.click();
+    await malformed;
+    await row.getByText("Status unavailable").waitFor();
+    git = { installed: true, version: "2.47" };
+    await checkAgain.click();
+    await row.getByText("Installed (2.47)", { exact: false }).waitFor();
+    assert.equal(await page.getByTestId("first-run-continue-btn").isEnabled(), true);
+  });
+});
+
+test("Done recently ignores malformed log payloads and renders valid entries", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const entry = { type: "done", text: "UX audit verified", ts: "2026-12-19T22:00:00Z", agent: "worker" };
+    const { page } = await openPage({
+      url: baseUrl + "/?focus=1",
+      initScript: live + 'localStorage.setItem("vs.firstRunDone", "1");',
+      routeHandlers: [
+        ["**/api/teams", route => route.fulfill({ json: { ...TEAMS_REGISTRY, teams: [
+          ...TEAMS_REGISTRY.teams, { ...TEAMS_REGISTRY.teams[0], id: "other", name: "Other", lanes: [] },
+        ] } })],
+        ["**/__vibesquad/first-run/status", route => route.fulfill({ json: { ready: true, providers: [], git: { installed: true } } })],
+        ["**/__vibesquad/log?*", route => route.fulfill({ json: new URL(route.request().url()).searchParams.get("team") === "vibesquad" ? [entry] : { ok: false } })],
+      ],
+    });
+    const done = page.getByTestId("boring-recent-done-toggle");
+    await done.click({ timeout: 5000 });
+    await page.getByText(entry.text, { exact: true }).waitFor();
+    assert.equal(await page.getByTestId("root-error").count(), 0);
+  });
+});
+
+test("station strip offers scroll controls at 1280 and 700px", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&focus=1",
+      initScript: live,
+      routeHandlers: [teams],
+      contextOptions: { viewport: { width: 1280, height: 800 } },
+    });
+    const strip = page.getByTestId("shell-v2-station-strip");
+    const next = page.getByRole("button", { name: "Scroll stations right" });
+    const previous = page.getByRole("button", { name: "Scroll stations left" });
+    for (const width of [1280, 700]) {
+      await page.setViewportSize({ width, height: 800 });
+      await strip.evaluate(node => { node.scrollLeft = 0; });
+      await next.click({ timeout: 5000 });
+      assert.ok(await strip.evaluate(node => node.scrollLeft > 0 && node.getBoundingClientRect().right <= innerWidth));
+      await previous.click();
+      assert.equal(await strip.evaluate(node => node.scrollLeft), 0);
+      await strip.getByRole("button").first().focus();
+      await page.keyboard.press("End");
+      const last = strip.getByRole("button").last();
+      assert.equal(await last.evaluate(node => document.activeElement === node), true);
+      assert.ok(await strip.evaluate(node => node.scrollLeft > 0));
+    }
+  });
+});
+
+test("phone Decide matches desktop and Try retries into an empty state", { timeout: 60_000, skip }, async t => {
+  await withBrowserSession({ signal: t.signal, chromium: pw.chromium, exe }, async ({ openPage, baseUrl }) => {
+    let digestFails = true;
+    const { page } = await openPage({
+      url: baseUrl + "/?demo=1&riff=1&focus=1&squad=vibesquad",
+      initScript: live,
+      routeHandlers: [
+        teams,
+        ["**/__vibesquad/decisions", route => route.fulfill({ status: 503 })],
+        ["**/__vibesquad/return?*", route => digestFails
+          ? route.fulfill({ status: 503 })
+          : route.fulfill({ json: { projects: [] } })],
+      ],
+      defaultTimeout: 8_000,
+      contextOptions: { viewport: { width: 1920, height: 1080 } },
+    });
+    const desktop = page.getByTestId("shell-v2-frame").locator(".shell-v2-decide-count");
+    await desktop.waitFor();
+    const count = await desktop.textContent();
+    await page.setViewportSize({ width: 320, height: 780 });
+    const phone = page.getByTestId("phone-cockpit");
+    const decide = phone.getByRole("tab", { name: /Decide/ });
+    assert.equal(await decide.locator(".shell-v2-decide-count").textContent(), count);
+    await phone.getByRole("tab", { name: "Try", exact: true }).click();
+    await phone.getByText("Playable results are unavailable.", { exact: false }).waitFor();
+    digestFails = false;
+    await phone.getByRole("button", { name: "Retry", exact: true }).click();
+    await phone.getByText("No playable results yet.").waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+  });
+});

@@ -6272,6 +6272,7 @@ body, :root[data-theme="light"] body { background-color: var(--bg); background-i
   padding-block: 0 !important; min-height: calc(var(--u3-px) * 9); line-height: calc(var(--u3-px) * 9); gap: var(--sp-2);
 }
 .exposed-network-banner button, .read-only-banner button, .config-warning-banner button, .update-available-banner button { line-height: 1; padding-block: 0; }
+.exposed-network-banner button { min-height: 24px; }
 /* Context bar: the readout and actions start below the painted cap, not across its edge (DrawerHeader.tsx no longer sets inline padding). */
 .brainstorm-ctx-bar { padding: calc(var(--u3-px) * 6 + var(--sp-1)) var(--sp-2) var(--sp-1); }
 /* Worker chips in the top bar (C3): the name ellipsizes inside the chip so bare text cannot be cut. */
