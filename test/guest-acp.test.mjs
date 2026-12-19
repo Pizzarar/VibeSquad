@@ -105,6 +105,29 @@ test("unavailable seat never spawns", async () => {
   assert.equal(r.ok, false); assert.equal(r.dispatched, false); assert.equal(spawned, false);
 });
 
+// ---- idea-2700 merge (@conference): the Grok guest seat has no proven image transport ----
+test("idea-2700: the grok seat reports images false and refuses images before spawn; empty images keep the text path", async () => {
+  const { getGuestImageSpec, GUEST_PARSERS } = await import("../server/provider-registry.mjs");
+  assert.equal(PROVIDERS.grok.oneShotGuest.images, undefined);
+  assert.equal(getGuestImageSpec(PROVIDERS.grok, SEAT.model), null);
+  const seat = council.findSeat(SEAT, base);
+  assert.equal(seat.available, true);
+  assert.equal(seat.images, false);
+  // Even a grafted image spec cannot pass: no oneShotToolsOff.images proof, and acp is not an image-capable kind.
+  const grafted = { ...PROVIDERS.grok, oneShotGuest: { ...PROVIDERS.grok.oneShotGuest, images: { mode: "stdin-stream-json", args: ["agent", "stdio"], parserKind: GUEST_PARSERS.plain } } };
+  assert.equal(getGuestImageSpec(grafted, SEAT.model), null);
+  let spawned = false;
+  const PNG = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("x")]);
+  const r = await council.runGuestSeat(SEAT, { prompt: "look", images: [{ mime: "image/png", data: PNG }], spawnImpl: () => { spawned = true; }, capOpts: base });
+  assert.deepEqual([r.ok, r.dispatched, r.imagesRefused, r.error, spawned], [false, false, true, council.NO_IMAGES_REASON, false]);
+  const out = path.join(work, "img-empty.jsonl");
+  const ok = await council.runGuestSeat(SEAT, { prompt: "hi", images: [], spawnImpl: fakeSpawn("ok", out), capOpts: base, timeoutMs: 5000 });
+  assert.equal(ok.ok, true, ok.error);
+  assert.equal(ok.text, "hello owner");
+  assert.equal(ok.parserKind, GUEST_PARSERS.plain);
+  assert.equal(ok.images, undefined);
+});
+
 // ---- review rn-b4e788efaf1c fixes (M1-M5 + plain parser) ----
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const waitDead = async (pid) => { for (let i = 0; i < 60 && alive(pid); i++) await new Promise((r) => setTimeout(r, 50)); return !alive(pid); };
