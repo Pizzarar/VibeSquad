@@ -451,3 +451,36 @@ test("idea-2946: upstream whitespace in the hunk context: patch-id path accepts;
     assert.equal(r.ok, ok, `${text}: ${r.reason}`);
   }
 });
+
+// M2 (rn-3fa14ffe113a): the final-tree checks alone let history-only content ride along. Fail closed: a net-empty reviewed
+// change, a merge among the candidate's commits, or an extra commit (an add + its revert) never carries the PASS.
+test("idea-2946 M2: empty net diff, a merge in the candidate, an extra add+revert pair are not patch-equivalent", () => {
+  const f = cherryShape();
+  // A reviewed series that cancels itself (add then remove), replayed onto upstream commit for commit.
+  f.git("checkout", "-q", "-b", "cancel", `${f.R}~2`);
+  f.write("evil.txt", "evil\n");
+  f.commit("add");
+  f.git("rm", "-q", "evil.txt");
+  const R0 = f.commit("remove");
+  f.git("checkout", "-q", "-b", "cancel-redo", f.U);
+  f.git("cherry-pick", `${R0}~2..${R0}`);
+  assert.match(f.eq(R0, f.git("rev-parse", "HEAD")).reason, /empty net diff/);
+  // The reviewed commits replayed, plus a merged side branch that adds and removes a file (same net diff and tree).
+  f.git("checkout", "-q", "-b", "merged", f.U);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  f.git("checkout", "-q", "-b", "side");
+  f.write("evil.txt", "evil\n");
+  f.commit("side add");
+  f.git("rm", "-q", "evil.txt");
+  f.commit("side remove");
+  f.git("checkout", "-q", "merged");
+  const M = f.mergeIn("side", "merge side");
+  assert.match(f.eq(f.R, M).reason, /include a merge/);
+  // The reviewed commits replayed, plus an extra commit and its revert on the same line.
+  f.git("checkout", "-q", "-b", "reverted", f.U);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  f.write("evil.txt", "evil\n");
+  const X = f.commit("extra");
+  f.git("revert", "--no-edit", X);
+  assert.match(f.eq(f.R, f.git("rev-parse", "HEAD")).reason, /not patch-equivalent/);
+});
