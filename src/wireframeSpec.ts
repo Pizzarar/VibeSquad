@@ -70,6 +70,10 @@ export type WireframeSpec = {
   viewport?: { width?: number; height?: number; label?: string; container?: string };
   /** Named states the screen can be in, with what triggers each. */
   states?: Record<string, string>;
+  /** Resolved values for the tokens the spec names (informational; not validated). */
+  tokenValues?: Record<string, unknown>;
+  /** Example data sets a rebuild can render (informational; not validated). */
+  fixtures?: unknown[];
   root: Block;
 };
 
