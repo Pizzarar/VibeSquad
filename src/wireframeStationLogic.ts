@@ -7,7 +7,7 @@ export type Box = { id: string; title: string; kind: GridKind; x: number; y: num
 export type Rect = { x: number; y: number; w: number; h: number };
 export type Riff = { id: string; model: string; name: string; note: string; boxes: Box[] };
 /** A saved layout. name/cols/rows ride with the boxes so an import into another grid size restores whole. */
-export type Version = { v: number; label: string; boxes: Box[]; name: string; cols: number; rows: number };
+export type Version = { v: number; label: string; boxes: Box[]; name: string; cols: number; rows: number; riffs?: Riff[] };
 export type ScreenData = { name: string; cols: number; rows: number; boxes: Box[]; versions: Version[]; riffs: Riff[]; pinned: boolean; ver: number | null };
 
 /** Box kinds as the stamp palette: [kind, label, default w, default h, colour token]. Mock ARCH order. */
@@ -205,7 +205,7 @@ export function reduce(s: State, a: Action): State {
   }
   const d = clone(s.data); let sel = s.sel; let msg = "";
   const box = (id: string) => d.boxes.find((b) => b.id === id);
-  const nextV = () => Math.max(0, ...d.versions.map((h) => h.v)) + 1;
+  const nextV = () => Math.max(0, ...d.versions.map((h) => h.v)) + 1; // loader guarantees safe, unique ids below MAX_SAFE_INTEGER
   switch (a.type) {
     case "add": {
       const ar = archOf(a.kind); let r: Rect;
@@ -250,7 +250,7 @@ export function reduce(s: State, a: Action): State {
     case "save": { const v = nextV(); d.versions.push({ v, label: "Saved by you", boxes: clone(d.boxes), name: d.name, cols: d.cols, rows: d.rows }); d.ver = v; msg = "Saved this layout as a version."; break; }
     case "version": {
       const h = d.versions.find((x) => x.v === a.v); if (!h) return s;
-      d.boxes = clone(h.boxes); d.name = h.name; d.cols = h.cols; d.rows = h.rows; d.ver = h.v; if (!d.boxes.some((b) => b.id === sel)) sel = null; msg = `Flipped back to v${h.v}: ${h.label}.`; break;
+      d.boxes = clone(h.boxes); d.name = h.name; d.cols = h.cols; d.rows = h.rows; if (h.riffs) d.riffs = clone(h.riffs); d.ver = h.v; if (!d.boxes.some((b) => b.id === sel)) sel = null; msg = `Flipped back to v${h.v}: ${h.label}.`; break;
     }
     case "adopt": {
       const r = d.riffs.find((x) => x.id === a.riffId); if (!r) return s;
@@ -258,8 +258,8 @@ export function reduce(s: State, a: Action): State {
       d.boxes = clone(r.boxes); d.ver = v; sel = d.boxes[0]?.id ?? null; msg = `Using ${r.model}’s layout. Your old one is in Versions.`; break;
     }
     case "import": {
-      const v = nextV(); d.versions.push({ v, label: "Before import", boxes: clone(d.boxes), name: d.name, cols: d.cols, rows: d.rows });
-      if (a.cols !== d.cols || a.rows !== d.rows) d.riffs = []; // riffs are drawn on the old grid
+      const v = nextV(); d.versions.push({ v, label: "Before import", boxes: clone(d.boxes), name: d.name, cols: d.cols, rows: d.rows, riffs: clone(d.riffs) });
+      if (a.cols !== d.cols || a.rows !== d.rows) d.riffs = []; // riffs are drawn on the old grid; the snapshot above keeps them for restore
       d.name = a.name; d.cols = a.cols; d.rows = a.rows; d.boxes = clone(a.boxes); d.ver = v; sel = d.boxes[0]?.id ?? null; msg = `Imported ${boxesLabel(a.boxes.length)}. Your old layout is in Versions.`; break;
     }
     case "pin": d.pinned = !d.pinned; msg = d.pinned ? `Pinned ${d.name} as the layout. Agents build to these boxes now.` : "Layout unpinned."; break;
@@ -289,6 +289,20 @@ function cleanBoxes(v: unknown, cols: number, rows: number): Box[] | null {
   return out;
 }
 
+function cleanRiffs(v: unknown, cols: number, rows: number): Riff[] | null {
+  if (!Array.isArray(v)) return null;
+  const out: Riff[] = [];
+  for (const r of v) {
+    if (!isObj(r) || typeof r.id !== "string" || typeof r.model !== "string" || typeof r.name !== "string" || typeof r.note !== "string") return null;
+    const rb = cleanBoxes(r.boxes, cols, rows); if (!rb) return null;
+    out.push({ id: r.id, model: r.model, name: r.name, note: r.note, boxes: rb });
+  }
+  return out;
+}
+
+/** True when a keyboard event target sits inside the station root (so document-level box keys ignore foreign controls). */
+export const inStation = (root: { contains(n: unknown): boolean } | null | undefined, t: unknown): boolean => !!root && !!t && root.contains(t);
+
 /** Parse stored text. Anything not exactly the v1 shape returns null (caller falls back to the sample). Never throws. */
 export function parseStored(text: string | null): ScreenData | null {
   try { return parseStoredUnsafe(text); } catch { return null; }
@@ -305,21 +319,32 @@ function parseStoredUnsafe(text: string | null): ScreenData | null {
   const boxes = cleanBoxes(d.boxes, cols, rows); if (!boxes) return null;
   if (!Array.isArray(d.versions) || !Array.isArray(d.riffs) || typeof d.pinned !== "boolean") return null;
   const versions: Version[] = [];
+  const seenV = new Set<number>();
   for (const h of d.versions) {
-    if (!isObj(h) || !Number.isInteger(h.v) || typeof h.label !== "string") return null;
-    // Older saves have no per-version name/dims: they were taken on this screen's grid.
-    const vn = h.name === undefined ? d.name : h.name, vc = h.cols === undefined ? cols : h.cols, vr = h.rows === undefined ? rows : h.rows;
-    if (typeof vn !== "string" || !vn.trim() || !Number.isInteger(vc) || !Number.isInteger(vr) || !knownSize(vc as number, vr as number)) return null;
-    const hb = cleanBoxes(h.boxes, vc as number, vr as number); if (!hb) return null;
-    versions.push({ v: h.v as number, label: h.label, boxes: hb, name: vn, cols: vc as number, rows: vr as number });
+    if (!isObj(h) || typeof h.label !== "string") return null;
+    // Unsafe, non-positive or duplicate ids cannot be addressed or allocated past safely: drop that snapshot only.
+    if (!Number.isSafeInteger(h.v) || (h.v as number) < 1 || (h.v as number) >= Number.MAX_SAFE_INTEGER || seenV.has(h.v as number)) continue;
+    const legacy = h.cols === undefined && h.rows === undefined;
+    const vn = h.name === undefined ? d.name : h.name;
+    if (typeof vn !== "string" || !vn.trim()) return null;
+    let vc: number, vr: number, hb: Box[] | null;
+    if (legacy) {
+      // The old writer stored no dims; the snapshot may be from the other known grid (cross-grid import). Try the active grid, then the other.
+      const cands: [number, number][] = [[cols, rows], ...([[24, 16], [12, 20]] as [number, number][]).filter(([c, r]) => c !== cols || r !== rows)];
+      const hit = cands.map(([c, r]) => ({ c, r, b: cleanBoxes(h.boxes, c, r) })).find((x) => x.b);
+      if (!hit) continue; // unrecoverable snapshot: drop it, keep the record
+      vc = hit.c; vr = hit.r; hb = hit.b;
+    } else {
+      if (!Number.isInteger(h.cols) || !Number.isInteger(h.rows) || !knownSize(h.cols as number, h.rows as number)) return null;
+      vc = h.cols as number; vr = h.rows as number; hb = cleanBoxes(h.boxes, vc, vr); if (!hb) return null;
+    }
+    let vrf: Riff[] | undefined;
+    if (h.riffs !== undefined) { const r = cleanRiffs(h.riffs, vc, vr); if (!r) return null; vrf = r; }
+    seenV.add(h.v as number);
+    versions.push({ v: h.v as number, label: h.label, boxes: hb as Box[], name: vn, cols: vc, rows: vr, ...(vrf ? { riffs: vrf } : null) });
   }
-  const riffs: Riff[] = [];
-  for (const r of d.riffs) {
-    if (!isObj(r) || typeof r.id !== "string" || typeof r.model !== "string" || typeof r.name !== "string" || typeof r.note !== "string") return null;
-    const rb = cleanBoxes(r.boxes, cols, rows); if (!rb) return null;
-    riffs.push({ id: r.id, model: r.model, name: r.name, note: r.note, boxes: rb });
-  }
-  const ver = d.ver === null ? null : Number.isInteger(d.ver) ? (d.ver as number) : undefined;
+  const riffs = cleanRiffs(d.riffs, cols, rows); if (!riffs) return null;
+  const ver = d.ver === null ? null : Number.isSafeInteger(d.ver) ? (d.ver as number) : undefined;
   if (ver === undefined) return null;
   return { name: d.name, cols, rows, boxes, versions, riffs, pinned: d.pinned, ver };
 }

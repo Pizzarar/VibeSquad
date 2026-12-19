@@ -320,3 +320,40 @@ test("UX: plural label, stamp labels ellipsis-safe, brief panel renders valid fo
   const h = html({ screenId: "my-empty" }); assert.match(h, /<em>0 boxes<\/em>/);
   assert.match(html({ screenId: "settings" }), /<span class="wf-ell">Form, toggles<\/span>/);
 });
+
+// ---- @Dra U2 fix 2: Sol re-review (H1 legacy cross-grid, M1 containment, M2 riffs in snapshot, M3 version ids) ----
+const legacyRecord = (versions, extra = {}) => JSON.stringify({ v: 1, data: { name: "Phone", cols: 12, rows: 20, boxes: L.sampleData("settings").boxes.length ? [box("a", 0, 0, 12, 4)] : [], versions, riffs: [], pinned: false, ver: 1, ...extra } });
+test("H1b: legacy mixed-grid record (12x20 screen, dimless 24-col 'Before import' snapshot) recovers, not the sample", () => {
+  const desk = L.sampleData("settings").boxes; // 24x16 layout, includes a 24-column row
+  assert.ok(desk.some((b) => b.w === 24) || desk.some((b) => b.x + b.w > 12), "fixture really is wider than 12 columns");
+  const store = mem();
+  store.setItem(L.storageKey("p", "x"), legacyRecord([{ v: 1, label: "Before import", boxes: desk }, { v: 2, label: "Junk", boxes: [{ id: "z" }] }]));
+  const d = L.loadScreen("p", "x", store);
+  assert.equal(d.name, "Phone", "whole record kept");
+  assert.equal(d.versions.length, 1, "only the unrecoverable snapshot is dropped");
+  assert.deepEqual([d.versions[0].cols, d.versions[0].rows, d.versions[0].boxes.length], [24, 16, desk.length]);
+});
+test("M1b: inStation only accepts targets inside the station root", () => {
+  const inside = {}, root = { contains: (n) => n === inside };
+  assert.equal(L.inStation(root, inside), true);
+  assert.equal(L.inStation(root, {}), false); assert.equal(L.inStation(root, null), false); assert.equal(L.inStation(null, inside), false);
+});
+test("M2b: 'Before import' keeps riffs across a cross-grid import and restore, including after reload", () => {
+  const base = L.sampleData("settings"); base.riffs = [{ id: "r1", model: "M", name: "n", note: "", boxes: [box("a", 0, 0, 3, 3)] }];
+  let s = L.reduce(L.initState(base), { type: "import", name: "P", cols: 12, rows: 20, boxes: [box("a", 0, 0, 12, 4)] });
+  assert.equal(s.data.riffs.length, 0);
+  const store = mem(); L.saveScreen("p", "x", s.data, store);
+  const back = L.loadScreen("p", "settings", { getItem: () => store.getItem(L.storageKey("p", "x")) });
+  const old = back.versions.find((v) => v.label === "Before import");
+  const r = L.reduce(L.initState(back), { type: "version", v: old.v });
+  assert.deepEqual([r.data.cols, r.data.riffs.length], [24, 1]);
+});
+test("M3b: duplicate/unsafe stored version ids are dropped and allocation stays safe", () => {
+  const b = [box("a", 0, 0, 12, 4)], mk = (v) => ({ v, label: "L", boxes: b, name: "Phone", cols: 12, rows: 20 });
+  const store = mem();
+  store.setItem(L.storageKey("p", "x"), legacyRecord([mk(1), mk(1), mk(2 ** 53), mk(Number.MAX_SAFE_INTEGER), mk(0), mk(-3), mk(7)], { ver: null }));
+  const d = L.loadScreen("p", "x", store);
+  assert.deepEqual(d.versions.map((v) => v.v), [1, 7]);
+  const s = L.reduce(L.initState(d), { type: "save" });
+  assert.deepEqual(s.data.versions.map((v) => v.v), [1, 7, 8]);
+});

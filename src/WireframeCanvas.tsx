@@ -2,7 +2,7 @@
 // All geometry lives in wireframeStationLogic; this file only maps pointer/keyboard events onto it.
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as RKey, type PointerEvent as RPtr, type ReactNode } from "react";
 import type { GridKind } from "./wireframeGrid";
-import { archOf, cellAt, dragRect, drawOk, fitSize, innerRect, keyEdit, stampKind, type Box, type DragMode, type Rect } from "./wireframeStationLogic";
+import { archOf, inStation, cellAt, dragRect, drawOk, fitSize, innerRect, keyEdit, stampKind, type Box, type DragMode, type Rect } from "./wireframeStationLogic";
 
 const L = (w: number, c?: string) => <i style={{ width: `${w}%`, ...(c ? { background: `var(--wf-${c})` } : null) }} />;
 
@@ -95,6 +95,7 @@ export default function WireframeCanvas(p: CanvasProps) {
     const h = (e: KeyboardEvent) => {
       const q = selRef.current, t = e.target as HTMLElement | null;
       if (e.defaultPrevented || q.readOnly || !q.selId || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (!inStation(wrapRef.current?.closest(".wf-station"), t)) return; // keys in controls outside the station keep their default behaviour
       if (t?.closest?.("input,textarea,select,[contenteditable],[data-box],.wf-stamp,.wf-btn,.wf-segc")) return;
       const b = q.boxes.find((x) => x.id === q.selId); if (!b) return;
       const k = keyEdit(e.key, e.shiftKey, b, q.cols, q.rows); if (!k) return;
