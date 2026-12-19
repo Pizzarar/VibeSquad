@@ -1,14 +1,14 @@
 // Single-file HTML mock artifacts: versioned, stored in a per-artifact scratch dir,
 // each version registered through the evidence API (server/evidence.mjs).
 import { createHash, randomBytes } from "node:crypto";
-import { mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
-import { homedir } from "node:os";
+import { lstatSync, mkdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
-import { getEvidence, listEvidence, registerEvidence } from "./evidence.mjs";
+import { listEvidence, registerEvidence } from "./evidence.mjs";
+import { isValidProjectSlug } from "./playable-store.mjs";
+import { resolveManagedScratchRoot } from "./scratch-paths.mjs";
 
 export const MAX_MOCK_BYTES = 512 * 1024;
 const ID_RE = /^mock_[a-z0-9]{6,12}_[a-f0-9]{6}$/;
-const PROJECT_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 
 export class MockArtifactError extends Error {
   constructor(code, message) { super(message); this.code = code; this.name = "MockArtifactError"; }
@@ -17,16 +17,30 @@ const fail = (code, msg) => { throw new MockArtifactError(code, msg); };
 
 export const isValidMockId = id => typeof id === "string" && ID_RE.test(id);
 
-function homeOf(options) {
-  return path.resolve(options?.homeDir || options?.baseDir || process.env.VIBESQUAD_HOME || path.join(homedir(), ".vibesquad"));
+// Managed scratch root (R19): <scratch>/<project>/mock-artifacts/<id>/vN.html
+function scratchRoot(options) {
+  if (options?.scratchDir) return path.resolve(options.scratchDir);
+  const home = options?.homeDir || options?.baseDir;
+  return home ? path.resolve(home, "scratch") : resolveManagedScratchRoot();
 }
-// Managed scratch root (R19): <home>/scratch/<project>/mock-artifacts/<id>/
-function artifactDir(project, id, options) {
-  if (typeof project !== "string" || !PROJECT_RE.test(project) || project.includes("..")) fail("INVALID_PROJECT", "Invalid project slug");
+function artifactPaths(project, id, options) {
+  if (!isValidProjectSlug(project)) fail("INVALID_PROJECT", "Invalid project slug");
   if (!isValidMockId(id)) fail("INVALID_MOCK_ID", "Invalid mock artifact id");
-  const base = path.resolve(options?.scratchDir || path.join(homeOf(options), "scratch", project, "mock-artifacts"));
+  const projectDir = path.resolve(scratchRoot(options), project);
+  const base = path.join(projectDir, "mock-artifacts");
   const dir = path.resolve(base, id);
   if (path.dirname(dir) !== base) fail("INVALID_MOCK_ID", "Artifact escapes scratch root");
+  return { projectDir, base, dir };
+}
+const versionFile = (dir, version) => path.join(dir, `v${version}.html`);
+function refuseSymlinks(entries) {
+  for (const entry of entries) {
+    if (lstatSync(entry, { throwIfNoEntry: false })?.isSymbolicLink()) fail("INVALID_STORE_PATH", "Unexpected symlink in mock store");
+  }
+}
+function artifactDir(project, id, options) {
+  const { projectDir, base, dir } = artifactPaths(project, id, options);
+  refuseSymlinks([projectDir, base, dir]);
   return dir;
 }
 
@@ -44,9 +58,14 @@ const toSummary = e => ({
   sha256: e.meta.sha256, title: e.meta.title ?? null, createdAt: e.createdAt, file: e.uri,
 });
 
+// Only rows whose uri is exactly the computed <artifactDir>/vN.html are trusted.
 function versionsOf(project, id, options) {
+  const dir = artifactDir(project, id, options);
   return listEvidence(project, { objectRef: `mock:${id}` }, options)
-    .filter(e => e.meta?.mockArtifact === true).map(toSummary).sort((a, b) => a.version - b.version);
+    .filter(e => e.meta?.mockArtifact === true && e.meta.artifactId === id
+      && Number.isInteger(e.meta.version) && e.meta.version >= 1
+      && typeof e.uri === "string" && e.uri === versionFile(dir, e.meta.version))
+    .map(toSummary).sort((a, b) => a.version - b.version);
 }
 
 const chains = new Map();
@@ -62,10 +81,24 @@ async function addVersion(project, id, html, { title = null, createdBy = null } 
   const dir = artifactDir(project, id, options);
   return serialize(`${project}/${id}`, async () => {
     const existing = versionsOf(project, id, options);
-    const version = (existing.at(-1)?.version ?? 0) + 1;
+    let version = (existing.at(-1)?.version ?? 0) + 1;
+    const dirExisted = lstatSync(dir, { throwIfNoEntry: false }) !== undefined;
     mkdirSync(dir, { recursive: true });
-    const file = path.join(dir, `v${version}.html`);
-    writeFileSync(file, html, { encoding: "utf8", flag: "wx" });
+    refuseSymlinks([dir]);
+    const cleanupDir = () => { if (!dirExisted) { try { rmdirSync(dir); } catch { /* not empty or gone */ } } };
+    let file;
+    for (;;) {
+      file = versionFile(dir, version);
+      refuseSymlinks([file]);
+      try {
+        writeFileSync(file, html, { encoding: "utf8", flag: "wx" });
+        break;
+      } catch (err) {
+        if (err.code === "EEXIST") { version += 1; continue; } // leftover with no evidence row: take next free
+        cleanupDir();
+        throw err;
+      }
+    }
     const sha256 = createHash("sha256").update(html).digest("hex");
     try {
       const rec = await registerEvidence({
@@ -76,6 +109,7 @@ async function addVersion(project, id, html, { title = null, createdBy = null } 
       return toSummary(rec);
     } catch (err) {
       rmSync(file, { force: true });
+      cleanupDir();
       throw err;
     }
   });
@@ -105,6 +139,7 @@ export function getMock(project, id, version, options) {
   const found = version === undefined || version === null ? all.at(-1) : all.find(v => v.version === version);
   if (version !== undefined && version !== null && !Number.isInteger(version)) fail("INVALID_VERSION", "Version must be an integer");
   if (!found) return null;
-  const evidence = getEvidence(project, found.evidenceId, options);
-  return { ...found, html: readFileSync(evidence.uri, "utf8") };
+  const file = versionFile(artifactDir(project, id, options), found.version);
+  refuseSymlinks([file]);
+  return { ...found, html: readFileSync(file, "utf8") };
 }

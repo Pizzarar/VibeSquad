@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readdirSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, symlinkSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { getEvidence } from "../server/evidence.mjs";
+import { getEvidence, registerEvidence } from "../server/evidence.mjs";
 import {
   MAX_MOCK_BYTES, addMockVersion, createMock, getMock, isValidMockId, listMockVersions,
 } from "../server/mock-artifacts.mjs";
@@ -74,4 +74,65 @@ test("bad ids and path traversal rejected", async () => {
   await rejects(addMockVersion(project, "mock_abc123_aaaaaa", "<p>", {}, opts), "MOCK_NOT_FOUND");
   const made = await createMock(project, "<p>", {}, opts);
   assert.throws(() => getMock(project, made.artifactId, 1.5, opts), e => e.code === "INVALID_VERSION");
+});
+
+test("addMockVersion rejects binary, empty, non-string content and bad title", async () => {
+  const { project, opts } = setup();
+  const v1 = await createMock(project, "<p>a</p>", {}, opts);
+  await rejects(addMockVersion(project, v1.artifactId, "<p>\0</p>", {}, opts), "BINARY_CONTENT");
+  await rejects(addMockVersion(project, v1.artifactId, "", {}, opts), "INVALID_CONTENT");
+  await rejects(addMockVersion(project, v1.artifactId, Buffer.from("x"), {}, opts), "INVALID_CONTENT");
+  await rejects(addMockVersion(project, v1.artifactId, "<p>", { title: 5 }, opts), "INVALID_TITLE");
+  await rejects(addMockVersion(project, v1.artifactId, "<p>", { title: "t".repeat(201) }, opts), "INVALID_TITLE");
+  assert.equal(listMockVersions(project, v1.artifactId, opts).length, 1);
+});
+
+test("trailing-dot project rejected; failed create leaves no empty dir", async () => {
+  const { project, opts, homeDir } = setup();
+  await rejects(createMock("demo.", "<p>", {}, opts), "INVALID_PROJECT");
+  await rejects(createMock(project, "<p>", { title: 5 }, opts), "INVALID_TITLE");
+  assert.ok(!existsSync(path.join(homeDir, "scratch", project, "mock-artifacts")) ||
+    readdirSync(path.join(homeDir, "scratch", project, "mock-artifacts")).length === 0);
+});
+
+test("forged evidence row with ../ uri is ignored on get/list", async () => {
+  const { project, opts, homeDir } = setup();
+  const v1 = await createMock(project, "<p>real</p>", {}, opts);
+  const secret = path.join(homeDir, "secret.html");
+  writeFileSync(secret, "SECRET");
+  const evil = path.join(homeDir, "scratch", project, "mock-artifacts", v1.artifactId, "..", "..", "..", "..", "secret.html");
+  await registerEvidence({
+    project, kind: "playable", domain: "interaction", objectRef: `mock:${v1.artifactId}`, uri: evil,
+    summary: "forged", meta: { mockArtifact: true, artifactId: v1.artifactId, version: 2, bytes: 6, sha256: "x", title: null },
+  }, opts);
+  assert.deepEqual(listMockVersions(project, v1.artifactId, opts).map(v => v.version), [1]);
+  assert.equal(getMock(project, v1.artifactId, 2, opts), null);
+  assert.equal(getMock(project, v1.artifactId, undefined, opts).html, "<p>real</p>");
+});
+
+test("symlinked store paths are refused", async () => {
+  const { project, opts, homeDir } = setup();
+  const outside = mkdtempSync(path.join(tmpRoot, "mock-outside-"));
+  mkdirSync(path.join(homeDir, "scratch", project), { recursive: true });
+  symlinkSync(outside, path.join(homeDir, "scratch", project, "mock-artifacts"));
+  await rejects(createMock(project, "<p>", {}, opts), "INVALID_STORE_PATH");
+  assert.deepEqual(readdirSync(outside), []);
+  // symlinked version file
+  const s2 = setup();
+  const v1 = await createMock(s2.project, "<p>a</p>", {}, s2.opts);
+  const f = path.join(s2.homeDir, "scratch", s2.project, "mock-artifacts", v1.artifactId, "v1.html");
+  const target = path.join(outside, "t.html");
+  writeFileSync(target, "OUT");
+  const { rmSync } = await import("node:fs");
+  rmSync(f); symlinkSync(target, f);
+  assert.throws(() => getMock(s2.project, v1.artifactId, 1, s2.opts), e => e.code === "INVALID_STORE_PATH");
+});
+
+test("leftover vN.html with no evidence row is skipped to next free version", async () => {
+  const { project, opts, homeDir } = setup();
+  const v1 = await createMock(project, "<p>a</p>", {}, opts);
+  writeFileSync(path.join(homeDir, "scratch", project, "mock-artifacts", v1.artifactId, "v2.html"), "orphan");
+  const v = await addMockVersion(project, v1.artifactId, "<p>b</p>", {}, opts);
+  assert.equal(v.version, 3);
+  assert.equal(getMock(project, v1.artifactId, 3, opts).html, "<p>b</p>");
 });
