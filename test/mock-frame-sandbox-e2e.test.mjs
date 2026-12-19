@@ -8,6 +8,7 @@ import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createSocket } from "node:dgram";
+import { createServer as createTcpServer } from "node:net";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -18,10 +19,14 @@ import { transformSync } from "rolldown/utils";
 import { withStepTimeout, closeBrowser, closeServer, DEFAULT_LAUNCH_TIMEOUT_MS, findBrowser, resolvePlaywright, browserSkipReason } from "../scripts/ui-overlap/env.mjs";
 import { getMockFrameProps, MOCK_CSP } from "../src/mockFrameDoc.ts";
 import { HOSTILE_SHAPES } from "./fixtures/mock-hostile-shapes.mjs";
+import { DESKTOP_WEBRTC_ARG, desktopBrowserArgs } from "./fixtures/desktop-browser-args.mjs";
 
 let pw, exe, server, base, browser, launched, unavailable, udp, udpPort, tearingDown = false;
+let policyBrowser, policyLaunched, tcp, tcpPort; // idea-2938: Chromium with the desktop shell's WebView2 args
 const hits = [];
 const udpPackets = []; // datagrams received by the fake STUN server (any = WebRTC reached the network)
+const tcpConns = []; // connections to the fake TURN-over-TCP server
+const DESKTOP_ARGS = desktopBrowserArgs(); // exactly src-tauri/tauri.conf.json app.windows[0].additionalBrowserArgs
 
 // L3: compile the real MockFrame.tsx (same pattern as bor-b18-visual) so mount() renders the component, not a hand copy.
 const mfSrc = fileURLToPath(new URL("../src/MockFrame.tsx", import.meta.url));
@@ -59,6 +64,12 @@ before(async () => {
   udp.on("message", (msg, rinfo) => udpPackets.push({ from: rinfo.port, bytes: msg.length }));
   await new Promise((r) => udp.bind(0, "127.0.0.1", r));
   udpPort = udp.address().port;
+  tcp = createTcpServer((s) => { tcpConns.push(Date.now()); s.on("error", () => {}); s.resume(); });
+  await new Promise((r) => tcp.listen(0, "127.0.0.1", r));
+  tcpPort = tcp.address().port;
+  const policyLaunching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox", ...DESKTOP_ARGS], timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
+  policyLaunching.then((b) => { policyLaunched = b; if (tearingDown) void closeBrowser(b, { force: true }); }, () => {});
+  policyBrowser = await withStepTimeout("chromium.launch (desktop args)", policyLaunching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000);
   const launching = pw.chromium.launch({ executablePath: exe, headless: true, args: ["--no-sandbox"], timeout: DEFAULT_LAUNCH_TIMEOUT_MS });
   launching.then((b) => { launched = b; if (tearingDown) void closeBrowser(b, { force: true }); }, () => {});
   browser = await withStepTimeout("chromium.launch", launching, DEFAULT_LAUNCH_TIMEOUT_MS + 5_000);
@@ -67,8 +78,10 @@ before(async () => {
 after(async () => {
   tearingDown = true;
   await closeBrowser(browser ?? launched, { force: !browser });
+  await closeBrowser(policyBrowser ?? policyLaunched, { force: !policyBrowser });
   await closeServer(server);
   if (udp) await new Promise((r) => udp.close(r));
+  if (tcp) await new Promise((r) => tcp.close(r));
 });
 
 // L2: a skipped run must not look green. Fails when the browser is missing unless VS_ALLOW_E2E_SKIP=1 (then skips).
@@ -77,8 +90,8 @@ test("skip guard: Playwright + Chromium must be available (a SKIP is not a pass)
   if (unavailable) t.skip(unavailable);
 });
 
-async function openParent() {
-  const ctx = await withStepTimeout("newContext", () => browser.newContext(), 15_000);
+async function openParent(b = browser) {
+  const ctx = await withStepTimeout("newContext", () => b.newContext(), 15_000);
   ctx.setDefaultTimeout(20_000);
   const page = await withStepTimeout("newPage", () => ctx.newPage(), 15_000);
   await page.goto(`${base}/parent`, { waitUntil: "load" });
@@ -301,12 +314,15 @@ test("positive: the mock still renders and is clickable (its scripts run inside 
 
 // M2 WebRTC: ICE/STUN traffic is outside default-src/connect-src. The fake STUN server is a local UDP socket; Chromium
 // sends binding requests to it from a plain frame (measured 4 packets), so 0 packets below means WebRTC was stopped.
-const rtcProbe = (getCtor) => `<script>
+const stunIce = () => ({ urls: `stun:127.0.0.1:${udpPort}` });
+const turnUdpIce = () => ({ urls: `turn:127.0.0.1:${udpPort}?transport=udp`, username: "u", credential: "c" });
+const turnTcpIce = () => ({ urls: `turn:127.0.0.1:${tcpPort}?transport=tcp`, username: "u", credential: "c" });
+const rtcProbe = (getCtor, ice = stunIce()) => `<script>
 (async () => {
   const r = { k: "rtc" };
   try {
     const Ctor = ${getCtor};
-    const pc = new Ctor({ iceServers: [{ urls: "stun:127.0.0.1:${udpPort}" }] });
+    const pc = new Ctor({ iceServers: [${JSON.stringify(ice)}] });
     r.ctor = "ok";
     r.candidates = [];
     pc.onicecandidate = (e) => { if (e.candidate) r.candidates.push(e.candidate.candidate.slice(0, 60)); };
@@ -322,6 +338,7 @@ const rtcProbe = (getCtor) => `<script>
 
 async function runRtc(page, html, id) {
   udpPackets.length = 0;
+  tcpConns.length = 0;
   hits.length = 0;
   const consoleMsgs = [];
   page.on("console", (m) => consoleMsgs.push(m.text()));
@@ -329,7 +346,7 @@ async function runRtc(page, html, id) {
   await waitMsg(page, () => window.__msgs.some((m) => m && m.k === "rtc"));
   await page.waitForTimeout(1_000); // late STUN retransmits
   const r = await page.evaluate(() => window.__msgs.find((m) => m && m.k === "rtc"));
-  return { r, packets: udpPackets.length, consoleMsgs };
+  return { r, packets: udpPackets.length, tcp: tcpConns.length, consoleMsgs };
 }
 
 test("WebRTC: a mock calling RTCPeerConnection gets no constructor and sends no STUN packet", T, async (t) => {
@@ -355,25 +372,97 @@ test("WebRTC: a mock calling RTCPeerConnection gets no constructor and sends no 
   }
 });
 
-test("WebRTC KNOWN GAP: srcdoc child-frame bypass leaks STUN until the browser enforces CSP webrtc 'block'", T, async (t) => {
+// A deliberately hostile mock creates a srcdoc child frame: it inherits the CSP and sandbox but gets a fresh realm without
+// the prologue's speed bump, so its own script has RTCPeerConnection. (Measured on Chromium 159: the about:blank
+// contentWindow route, data:/blob: children, workers and redefinition are all blocked; this one is not.)
+const bypassMock = (ice) => {
+  const child = `<body>${rtcProbe("RTCPeerConnection", ice)}</body>`;
+  return `<body><script>const f=document.createElement("iframe");f.srcdoc=${JSON.stringify(child).replace(/<\//g, "<\\/")};document.body.appendChild(f)</script></body>`;
+};
+
+// Same probe, run in the parent page itself (no mock, no CSP, no sandbox): shows the switch is browser-wide.
+async function plainRtc(page, ice) {
+  udpPackets.length = 0;
+  tcpConns.length = 0;
+  const r = await page.evaluate(async (ice) => {
+    const r = { candidates: [] };
+    try {
+      const pc = new RTCPeerConnection({ iceServers: [ice] });
+      r.ctor = "ok";
+      pc.onicecandidate = (e) => { if (e.candidate) r.candidates.push(e.candidate.candidate.slice(0, 60)); };
+      pc.createDataChannel("x");
+      await pc.setLocalDescription(await pc.createOffer());
+      await new Promise((z) => setTimeout(z, 2500));
+      r.state = pc.iceGatheringState;
+      pc.close();
+    } catch (e) { r.err = String(e && e.message || e); }
+    return r;
+  }, ice);
+  await page.waitForTimeout(1_000);
+  return { r, packets: udpPackets.length, tcp: tcpConns.length };
+}
+
+test("WebRTC control (no desktop args): srcdoc child-frame bypass leaks STUN past CSP webrtc 'block'", T, async (t) => {
   if (unavailable) return t.skip(unavailable);
   const { ctx, page } = await openParent();
   try {
-    // A deliberately hostile mock creates a srcdoc child frame: it inherits the CSP and sandbox but gets a fresh realm
-    // without the prologue's speed bump, so its own script has RTCPeerConnection. (Measured on Chromium 159: the
-    // about:blank contentWindow route, data:/blob: children, workers and redefinition are all blocked; this one is not.)
-    const child = `<body>${rtcProbe("RTCPeerConnection")}</body>`;
-    const { r, packets, consoleMsgs } = await runRtc(page,
-      `<body><script>const f=document.createElement("iframe");f.srcdoc=${JSON.stringify(child).replace(/<\//g, "<\\/")};document.body.appendChild(f)</script></body>`,
-      "rtc-bypass");
+    const { r, packets, consoleMsgs } = await runRtc(page, bypassMock(stunIce()), "rtc-bypass-control");
     const unrecognized = consoleMsgs.some((m) => /Unrecognized Content-Security-Policy directive 'webrtc'/.test(m));
     const version = browser.version();
-    console.log("# rtc bypass:", JSON.stringify(r), "udp packets:", packets, "chromium:", version, "webrtc directive unrecognized:", unrecognized);
+    console.log("# rtc bypass control:", JSON.stringify(r), "udp packets:", packets, "chromium:", version, "webrtc directive unrecognized:", unrecognized);
     assert.deepEqual(hits, [], "no HTTP request either way");
-    if (packets === 0 && !r.candidates?.some((c) => / typ (srflx|relay) /.test(c))) return; // closed: directive enforced (or WebRTC otherwise stopped)
-    // Still open: only acceptable while this browser ignores the directive. If it recognises webrtc and still leaks, fail.
-    assert.ok(unrecognized, `webrtc directive is recognised by ${version} yet STUN still leaked (${packets} packets): real regression`);
-    t.todo(`KNOWN GAP (not a pass): ${version} ignores CSP webrtc 'block' and the child-realm bypass sent ${packets} STUN packets. Needs browser-level policy (e.g. WebView2/Chromium --force-webrtc-ip-handling-policy) or a browser that enforces the directive.`);
+    if (packets === 0 && !unrecognized) {
+      console.log(`# ${version} enforces CSP webrtc 'block' itself: control no longer leaks`);
+      return;
+    }
+    // The leak the desktop args must close. Without it, the policy test below would prove nothing.
+    assert.ok(packets > 0, `control should leak STUN (got ${packets} packets, ${JSON.stringify(r)}); a quiet control makes the policy test meaningless`);
+    assert.equal(r.ctor, "ok");
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+});
+
+test("WebRTC desktop policy (tauri.conf.json args): bypass mock and plain page gather no candidate and send no UDP", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  assert.ok(DESKTOP_ARGS.includes(DESKTOP_WEBRTC_ARG));
+  const { ctx, page } = await openParent(policyBrowser);
+  try {
+    for (const [name, ice] of [["stun", stunIce()], ["turn-udp", turnUdpIce()]]) {
+      await page.evaluate(() => { window.__msgs.length = 0; });
+      const { r, packets } = await runRtc(page, bypassMock(ice), `rtc-policy-${name}`);
+      console.log(`# rtc bypass + desktop args (${name}):`, JSON.stringify(r), "udp packets:", packets);
+      // The child realm still constructs a peer connection: the browser policy, not the JS speed bump, stops it.
+      assert.equal(r.ctor, "ok", `${name}: probe must actually reach RTCPeerConnection, got ${JSON.stringify(r)}`);
+      assert.deepEqual(r.candidates, [], `${name}: no host/srflx/relay candidate may be gathered`);
+      assert.equal(packets, 0, `${name}: no UDP packet may reach the fake STUN/TURN server`);
+      assert.deepEqual(hits, []);
+    }
+    for (const [name, ice] of [["stun", stunIce()], ["turn-udp", turnUdpIce()]]) {
+      const { r, packets } = await plainRtc(page, ice);
+      console.log(`# rtc plain page + desktop args (${name}):`, JSON.stringify(r), "udp packets:", packets);
+      assert.equal(r.ctor, "ok");
+      assert.deepEqual(r.candidates, [], `${name}: plain page gathers no candidate either`);
+      assert.equal(packets, 0);
+    }
+  } finally {
+    await ctx.close().catch(() => {});
+  }
+});
+
+// disable_non_proxied_udp only removes UDP. TURN over TCP/TLS goes through Chromium's proxy resolution and, with no
+// proxy configured, connects DIRECTLY to whatever host:port the ICE server names. No Chromium 159 switch or field trial
+// turns that off (CSP webrtc 'block' would, once enforced). Measured, not hidden: a todo, never a pass.
+test("WebRTC KNOWN GAP under the desktop policy: TURN over TCP still opens a direct TCP connection", T, async (t) => {
+  if (unavailable) return t.skip(unavailable);
+  const { ctx, page } = await openParent(policyBrowser);
+  try {
+    const { r, packets, tcp } = await runRtc(page, bypassMock(turnTcpIce()), "rtc-policy-turn-tcp");
+    console.log("# rtc bypass + desktop args (turn-tcp):", JSON.stringify(r), "udp packets:", packets, "tcp connections:", tcp);
+    assert.equal(packets, 0, "still no UDP");
+    assert.deepEqual(hits, []);
+    if (tcp === 0) return; // closed (browser enforces CSP webrtc, or Chromium dropped direct TURN/TCP)
+    t.todo(`KNOWN GAP (not a pass): ${policyBrowser.version()} with ${DESKTOP_WEBRTC_ARG} still made ${tcp} direct TCP connection(s) to a TURN-over-TCP server named by the mock.`);
   } finally {
     await ctx.close().catch(() => {});
   }
