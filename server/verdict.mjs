@@ -368,22 +368,29 @@ function effectiveVerdict(text) {
   // Preserve lone legacy lines for display. Among multiple PASS attempts only
   // complete typed lines (numeric or key=value) count. Distinct spellings can fold to the same counts.
   if (entries.length === 1) return entries[0];
-  const [first, ...rest] = entries.filter(typedReview);
-  if (!first) return null;
-  const { key } = passKey(first);
-  let selected = first;
-  // idea-2883: the most specific target seen so far. Every earlier target is a prefix-twin of it, so checking each new target
-  // against it alone keeps all of them pairwise compatible (`04ebd8b8aa` and `04ebd8b8bb` never both pass via `04ebd8b8`).
-  let target = passKey(first).target;
-  for (const entry of rest) {
-    const k = passKey(entry);
-    if (k.key !== key || !sameTarget(k.target, target)) return null;
-    // Prefer the last equivalent format, keeping the original for identical repeats; never trade a full sha for its short
-    // prefix, so the gate checks the tip against the most specific sha the reviewer wrote.
-    if (k.target.length < target.length) continue;
-    target = k.target;
-    if (entry.line.trim() !== selected.line.trim()) selected = entry;
+  const typed = entries.filter(typedReview);
+  if (!typed.length) return null;
+  const keys = typed.map(passKey);
+  const { key } = keys[0];
+  // idea-2883: the most specific sha seen so far per range end (bare tip: one end; base..tip: two). Every earlier target is a
+  // prefix-twin of it end by end, so checking each new target against it alone keeps all of them pairwise compatible
+  // (`04ebd8b8aa` and `04ebd8b8bb` never both pass via `04ebd8b8`).
+  let ends = keys[0].target.split("..");
+  for (const k of keys.slice(1)) {
+    if (k.key !== key || !sameTarget(k.target, ends.join(".."))) return null;
+    const shas = k.target.split("..");
+    ends = ends.map((x, i) => (shas[i].length > x.length ? shas[i] : x));
   }
+  // rn-207d3b427405 H1: one written line must carry the most specific sha at every end, so the gate checks the tip (and base)
+  // against the most specific shas the reviewer wrote. A mixed pair (`<full base>..04ebd8b8` + `627db4b..<full tip>`) has no
+  // such line and refuses rather than gating on a short tip. Among those lines prefer the last distinct format, keeping the
+  // original for identical repeats.
+  const most = ends.join("..");
+  let selected = null;
+  typed.forEach((entry, i) => {
+    if (keys[i].target !== most) return;
+    if (!selected || entry.line.trim() !== selected.line.trim()) selected = entry;
+  });
   return selected;
 }
 

@@ -973,6 +973,41 @@ test("idea-2883: H/M/L + full sha and C/H/M/L + short sha prefix count as one ve
   const base = "627db4b4f3ff2ee2ee51969d11127623aaf37d63";
   const range = `PASS 0/0/2 ${base}..${tip}\nPASS 0/0/0/2 627db4b4..04ebd8b8`;
   assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage: range, tip }).code, GATE_EXIT.pass);
+  assert.equal(reviewVerdict(range).sha, tip);
+  assert.equal(reviewVerdict(range).base, base);
+});
+
+test("idea-2883 rn-207d3b427405 H1: mixed base/tip abbreviations never gate on a short tip", () => {
+  const tip = RN_E342_TIP;
+  const base = "627db4b4f3ff2ee2ee51969d11127623aaf37d63";
+  const fullTip = `PASS 0/0/2 627db4b..${tip}`; // 49 chars of target: full tip
+  const fullBase = `PASS 0/0/2 ${base}..04ebd8b8`; // 50 chars of target: 8-char tip
+  const eqA = `PASS 0/0/2 627db4b4..04ebd8b80d`; // equal length: longer tip
+  const eqB = `PASS 0/0/2 627db4b4f3..04ebd8b8`; // equal length: longer base, short tip
+  const colliding = "04ebd8b8" + "f".repeat(32);
+  for (const lastMessage of [`${fullTip}\n${fullBase}`, `${fullBase}\n${fullTip}`, `${eqA}\n${eqB}`, `${eqB}\n${eqA}`]) {
+    // No single written line carries both most-specific ends: refuse, as before idea-2883.
+    assert.equal(reviewVerdict(lastMessage), null, lastMessage);
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.noVerdict, lastMessage);
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip: colliding }).code, GATE_EXIT.noVerdict, lastMessage);
+    assert.equal(attestedVerdict({ worker: reviewer, workerText: lastMessage }), null, lastMessage);
+    assert.equal(digestVerdictText({ workerText: lastMessage, reviewer: true }).noVerdict, true, lastMessage);
+    assert.equal(runnerRecordVerdict({ agent: reviewer, lastMessage, tip }), null, lastMessage);
+  }
+  // A third line carrying both full ends settles it, in any position; the gate then binds the full tip.
+  const full = `PASS 0/0/0/2 ${base}..${tip}`;
+  for (const lastMessage of [`${fullTip}\n${fullBase}\n${full}`, `${full}\n${fullBase}\n${fullTip}`, `${fullBase}\n${full}\n${fullTip}`]) {
+    const review = reviewVerdict(lastMessage);
+    assert.equal(review.sha, tip, lastMessage);
+    assert.equal(review.base, base, lastMessage);
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip }).code, GATE_EXIT.pass, lastMessage);
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip: colliding }).code, GATE_EXIT.staleHash, lastMessage);
+  }
+  // Dominated twins still fold: the short pair under a full-full line, the line with both longer ends wins regardless of order.
+  for (const lastMessage of [`PASS 0/0/2 627db4b..04ebd8b8\n${full}`, `${full}\nPASS 0/0/2 627db4b..04ebd8b8`]) {
+    assert.equal(reviewVerdict(lastMessage).sha, tip, lastMessage);
+    assert.equal(evaluateVerdictGate({ agent: reviewer, lastMessage, tip: colliding }).code, GATE_EXIT.staleHash, lastMessage);
+  }
 });
 
 test("idea-2883: a short/full sha pair still refuses a different outcome, counts or sha", () => {
