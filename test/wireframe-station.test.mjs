@@ -238,3 +238,85 @@ test("Canvas: read-only drops edit affordances; pockets overlay and overlap flag
   const ro = renderToStaticMarkup(React.createElement(Canvas, { ...props, readOnly: true, pockets: [] }));
   assert.match(ro, /wf-grid ro/); assert.doesNotMatch(ro, /wf-rh|class="wf-x"|role="button"|Delete a/);
 });
+
+// ---- @Dra U2 fix: regressions for the Sol review (H1, M1-M5, L1, L2) and the UX pass ----
+test("H1: a phone-grid import into Settings survives save + reload (versions carry name and dims)", () => {
+  const store = mem();
+  let s = L.initState(L.loadScreen("p", "settings", store));
+  const imp = L.parseImport(fixture("phone")); assert.equal(imp.ok, true);
+  s = L.reduce(s, { type: "import", name: imp.name, cols: imp.cols, rows: imp.rows, boxes: imp.boxes });
+  assert.equal(L.saveScreen("p", "settings", s.data, store), true);
+  const back = L.loadScreen("p", "settings", store);
+  assert.deepEqual(back, s.data, "reload restores the imported phone layout, not the sample");
+  assert.equal(back.cols, 12);
+  const old = back.versions.find((v) => v.label === "Before import");
+  assert.deepEqual([old.name, old.cols, old.rows], ["Settings", 24, 16]);
+  const r = L.reduce(L.initState(back), { type: "version", v: old.v });
+  assert.deepEqual([r.data.name, r.data.cols, r.data.rows, r.data.boxes.length], ["Settings", 24, 16, 7], "flipping back restores the old grid");
+  // older saves (no per-version dims) still load, taking the screen's grid
+  const legacy = JSON.parse(store.getItem(L.storageKey("p", "settings")));
+  for (const v of legacy.data.versions) { delete v.name; delete v.cols; delete v.rows; }
+  legacy.data.cols = 24; legacy.data.rows = 16; legacy.data.boxes = L.sampleData("settings").boxes; legacy.data.versions[0].boxes = L.sampleData("settings").boxes;
+  assert.notEqual(L.parseStored(JSON.stringify(legacy)), null);
+});
+test("M1: spec JSON copy is gated by the validator (zero boxes is invalid)", () => {
+  assert.deepEqual(L.specErrors("Settings", 24, 16, L.sampleData("settings").boxes), []);
+  const e = L.specErrors("Blank", 24, 16, []); assert.ok(e.some((m) => /must not be empty/.test(m)), e.join());
+  assert.deepEqual(L.specErrors("", 24, 16, [box("a", 0, 0, 3, 3)]), [], "an empty name exports as Screen");
+  assert.ok(L.specErrors("x", 24, 16, [box("a", 0, 0, 30, 3)]).length > 0, "off-grid boxes are caught");
+});
+test("M2: only ARCH kinds are accepted as dropped stamps", () => {
+  assert.equal(L.stampKind("stamp:chat"), "chat"); assert.equal(L.stampKind("stamp:evil"), null); assert.equal(L.stampKind("stamp:"), null); assert.equal(L.stampKind("chat"), null);
+  assert.equal(L.stampKind("stamp:__proto__"), null);
+});
+test("M3: deep or hostile values never throw the validator or the loader", () => {
+  let deep = "x"; for (let i = 0; i < 200000; i++) deep = [deep];
+  const g = { screen: "s", grid: [24, 16], boxes: [{ title: "a", kind: deep, x: 0, y: 0, w: 3, h: 3, intent: "", steer: [deep] }] };
+  let r; assert.doesNotThrow(() => { r = G.validateWireframeGrid(g); }); assert.equal(r.ok, false);
+  const cyc = { title: "a", kind: "rough", x: 0, y: 0, w: 3, h: 3, intent: "", steer: [] }; cyc.kind = cyc;
+  assert.doesNotThrow(() => G.validateWireframeGrid({ screen: "s", grid: [24, 16], boxes: [cyc] }));
+  const store = mem(); store.setItem(L.storageKey("p", "settings"), JSON.stringify({ v: 1, data: { name: "S", cols: 24, rows: 16, boxes: [{ id: "a", title: "a", kind: "nope".repeat(10), x: 0, y: 0, w: 3, h: 3, intent: "", steer: [] }], versions: [], riffs: [], pinned: false, ver: null } }));
+  let d; assert.doesNotThrow(() => { d = L.loadScreen("p", "settings", store); }); assert.equal(d.boxes.length, 7, "falls back to the sample");
+  const throwing = { getItem() { throw new Error("denied"); }, setItem() {} };
+  assert.doesNotThrow(() => L.loadScreen("p", "settings", throwing));
+});
+test("M4: a box screenId survives import, persist and export", () => {
+  const g = fixture("settings"); g.boxes[0].screenId = "my-detail";
+  const r = L.parseImport(g); assert.equal(r.ok, true); assert.equal(r.boxes[0].screenId, "my-detail");
+  assert.equal(JSON.parse(L.exportJSON(r.name, r.cols, r.rows, r.boxes)).boxes[0].screenId, "my-detail");
+  assert.equal("screenId" in JSON.parse(L.exportJSON(r.name, r.cols, r.rows, r.boxes)).boxes[1], false, "absent stays absent");
+  const store = mem(); L.saveScreen("p", "x", { name: "S", cols: r.cols, rows: r.rows, boxes: r.boxes, versions: [], riffs: [], pinned: false, ver: null }, store);
+  assert.equal(L.loadScreen("p", "x", store).boxes[0].screenId, "my-detail");
+  assert.equal(L.parseImport({ ...g, boxes: [{ ...g.boxes[0], screenId: "Bad Id" }] }).ok, false);
+});
+test("M5: resizing a one-cell box on the right/bottom edge never moves its origin", () => {
+  const o = R(23, 15, 1, 1);
+  const dr = L.dragRect("size", o, [0, 0], [1, 1], 24, 16); assert.deepEqual(dr, R(23, 15, 1, 1));
+  let s = L.initState({ ...L.sampleData("blank"), boxes: [box("e", 23, 15, 1, 1)] });
+  s = L.reduce(s, { type: "setRect", id: "e", rect: R(23, 15, 2, 2), verb: "Resized" });
+  assert.deepEqual([s.data.boxes[0].x, s.data.boxes[0].y, s.data.boxes[0].w, s.data.boxes[0].h], [23, 15, 1, 1]);
+  const k = L.keyEdit("ArrowRight", true, o, 24, 16); assert.deepEqual(k.rect, R(23, 15, 1, 1));
+  s = L.reduce(s, { type: "setRect", id: "e", rect: R(30, 30, 1, 1), verb: "Moved" }); assert.equal(s.data.boxes[0].x, 23);
+});
+test("L1: pointer snapping uses the border-excluded rect", () => {
+  const ir = L.innerRect({ left: 100, top: 50, width: 134, height: 234 }, { clientLeft: 7, clientTop: 7, clientWidth: 120, clientHeight: 220 });
+  assert.deepEqual(ir, { left: 107, top: 57, width: 120, height: 220 });
+  assert.deepEqual(L.cellAt(107, 57, ir, 12, 20), [0, 0], "first inner pixel is cell 0,0");
+  assert.deepEqual(L.cellAt(106, 56, ir, 12, 20), [0, 0], "border pixel clamps");
+  assert.deepEqual(L.cellAt(107 + 10, 57 + 11, ir, 12, 20), [1, 1]);
+  assert.deepEqual(L.innerRect({ left: 1, top: 2, width: 30, height: 40 }, { clientLeft: 0, clientTop: 0, clientWidth: 0, clientHeight: 0 }), { left: 1, top: 2, width: 30, height: 40 });
+});
+test("L2 + UX CSS: .dim is station-scoped; import textarea does not collapse; rail is wide enough; short boxes hide notes", () => {
+  const css = readFileSync(new URL("../src/wireframeStation.css", import.meta.url), "utf8");
+  assert.doesNotMatch(css, /(^|[,\n])\s*\.dim\b/, "no unscoped .dim");
+  assert.match(css, /\.wf-station \.dim/);
+  assert.match(css, /\.wf-import textarea\s*\{[^}]*flex:\s*none/);
+  assert.match(css, /grid-template-columns:\s*150px/);
+  assert.match(css, /@container wfbox \(max-height: \d+px\)\s*\{[^}]*\.wf-note/);
+  assert.match(css, /\.wf-toast\.top/);
+});
+test("UX: plural label, stamp labels ellipsis-safe, brief panel renders valid for samples", () => {
+  assert.equal(L.boxesLabel(1), "1 box"); assert.equal(L.boxesLabel(0), "0 boxes"); assert.equal(L.boxesLabel(7), "7 boxes");
+  const h = html({ screenId: "my-empty" }); assert.match(h, /<em>0 boxes<\/em>/);
+  assert.match(html({ screenId: "settings" }), /<span class="wf-ell">Form, toggles<\/span>/);
+});

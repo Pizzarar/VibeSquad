@@ -3,10 +3,11 @@
 import { GRID_STEER, validateWireframeGrid, type GridKind, type GridSteer, type WireframeGrid } from "./wireframeGrid";
 import { WIREFRAME_SAMPLES, sampleById } from "./wireframeSamples";
 
-export type Box = { id: string; title: string; kind: GridKind; x: number; y: number; w: number; h: number; intent: string; steer: GridSteer[] };
+export type Box = { id: string; title: string; kind: GridKind; x: number; y: number; w: number; h: number; intent: string; steer: GridSteer[]; /** Kebab-case screen of a block-tree spec that refines this box (wireframeGrid GridBox.screenId). */ screenId?: string };
 export type Rect = { x: number; y: number; w: number; h: number };
 export type Riff = { id: string; model: string; name: string; note: string; boxes: Box[] };
-export type Version = { v: number; label: string; boxes: Box[] };
+/** A saved layout. name/cols/rows ride with the boxes so an import into another grid size restores whole. */
+export type Version = { v: number; label: string; boxes: Box[]; name: string; cols: number; rows: number };
 export type ScreenData = { name: string; cols: number; rows: number; boxes: Box[]; versions: Version[]; riffs: Riff[]; pinned: boolean; ver: number | null };
 
 /** Box kinds as the stamp palette: [kind, label, default w, default h, colour token]. Mock ARCH order. */
@@ -46,7 +47,10 @@ export type DragMode = "move" | "size" | "draw";
 export function dragRect(mode: DragMode, o: Rect, c0: readonly [number, number], c: readonly [number, number], cols: number, rows: number): Rect {
   const dx = c[0] - c0[0], dy = c[1] - c0[1];
   if (mode === "move") return { x: clamp(o.x + dx, 0, cols - o.w), y: clamp(o.y + dy, 0, rows - o.h), w: o.w, h: o.h };
-  if (mode === "size") return { x: o.x, y: o.y, w: clamp(o.w + dx, MIN_SIZE, Math.max(MIN_SIZE, cols - o.x)), h: clamp(o.h + dy, MIN_SIZE, Math.max(MIN_SIZE, rows - o.y)) };
+  if (mode === "size") {
+    const wMax = Math.max(1, cols - o.x), hMax = Math.max(1, rows - o.y); // never past the edge from the existing origin
+    return { x: o.x, y: o.y, w: clamp(o.w + dx, Math.min(MIN_SIZE, wMax), wMax), h: clamp(o.h + dy, Math.min(MIN_SIZE, hMax), hMax) };
+  }
   return { x: Math.min(c[0], c0[0]), y: Math.min(c[1], c0[1]), w: Math.abs(dx) + 1, h: Math.abs(dy) + 1 };
 }
 export const drawOk = (r: Rect) => r.w >= MIN_SIZE && r.h >= MIN_SIZE;
@@ -60,6 +64,16 @@ export function keyEdit(key: string, shift: boolean, o: Rect, cols: number, rows
   const z: readonly [number, number] = [0, 0];
   return { type: "rect", rect: dragRect(shift ? "size" : "move", o, z, v, cols, rows) };
 }
+
+/** The pointer-snap rect: the grid's inner box, border excluded (the phone frame has a 7px border; boxes are placed inside it). */
+export function innerRect(r: { left: number; top: number; width: number; height: number }, el: { clientLeft: number; clientTop: number; clientWidth: number; clientHeight: number }) {
+  return { left: r.left + el.clientLeft, top: r.top + el.clientTop, width: el.clientWidth || r.width, height: el.clientHeight || r.height };
+}
+/** A dragged stamp's kind, or null when the dropped text is not one of ours. */
+export const stampKind = (text: string): GridKind | null => (text.startsWith("stamp:") ? ARCH.find((a) => a[0] === text.slice(6))?.[0] ?? null : null);
+/** What Copy of the spec JSON is allowed to ship: the export of these boxes, run through the validator. */
+export const specErrors = (name: string, cols: number, rows: number, boxes: readonly Box[]): string[] => validateWireframeGrid(toGrid(name, cols, rows, boxes)).errors;
+export const boxesLabel = (n: number) => `${n} box${n === 1 ? "" : "es"}`;
 
 export const overlapIds = (bs: readonly Box[]): Set<string> => {
   const s = new Set<string>();
@@ -116,7 +130,7 @@ export function pullInto(boxes: Box[], p: Rect): Box | null {
 // ---------- export / import ----------
 
 export function toGrid(name: string, cols: number, rows: number, boxes: readonly Box[]): WireframeGrid {
-  return { screen: name || "Screen", grid: [cols, rows], boxes: boxes.map((b) => ({ title: b.title.trim() || "Box", kind: b.kind, x: b.x, y: b.y, w: b.w, h: b.h, intent: b.intent, steer: [...b.steer] })) };
+  return { screen: name || "Screen", grid: [cols, rows], boxes: boxes.map((b) => ({ title: b.title.trim() || "Box", kind: b.kind, x: b.x, y: b.y, w: b.w, h: b.h, intent: b.intent, steer: [...b.steer], ...(b.screenId ? { screenId: b.screenId } : null) })) };
 }
 /** Spec JSON, exactly the mock's wfJSON (1-space indent). Passes validateWireframeGrid when the screen has at least one box. */
 export const exportJSON = (name: string, cols: number, rows: number, boxes: readonly Box[]) => JSON.stringify(toGrid(name, cols, rows, boxes), null, 1);
@@ -131,7 +145,7 @@ export function exportBrief(name: string, cols: number, rows: number, boxes: rea
 }
 
 function withIds(g: WireframeGrid): Box[] {
-  return g.boxes.map((b, i) => ({ id: `b${i + 1}`, title: b.title, kind: b.kind, x: b.x, y: b.y, w: b.w, h: b.h, intent: b.intent, steer: [...b.steer] }));
+  return g.boxes.map((b, i) => ({ id: `b${i + 1}`, title: b.title, kind: b.kind, x: b.x, y: b.y, w: b.w, h: b.h, intent: b.intent, steer: [...b.steer], ...(b.screenId ? { screenId: b.screenId } : null) }));
 }
 
 export type ImportResult = { ok: true; name: string; cols: number; rows: number; boxes: Box[] } | { ok: false; errors: string[] };
@@ -206,7 +220,9 @@ export function reduce(s: State, a: Action): State {
     case "setRect": {
       const b = box(a.id); if (!b) return s;
       const r = a.rect;
-      const w = clamp(r.w, 1, d.cols), h = clamp(r.h, 1, d.rows), x = clamp(r.x, 0, d.cols - w), y = clamp(r.y, 0, d.rows - h);
+      let x: number, y: number, w: number, h: number;
+      if (a.verb === "Resized") { x = clamp(r.x, 0, d.cols - 1); y = clamp(r.y, 0, d.rows - 1); w = clamp(r.w, 1, d.cols - x); h = clamp(r.h, 1, d.rows - y); } // resize keeps the origin
+      else { w = clamp(r.w, 1, d.cols); h = clamp(r.h, 1, d.rows); x = clamp(r.x, 0, d.cols - w); y = clamp(r.y, 0, d.rows - h); }
       if (b.x === x && b.y === y && b.w === w && b.h === h) return { ...s, sel: a.id };
       Object.assign(b, { x, y, w, h }); sel = a.id; msg = `${a.verb} “${b.title}” to ${b.w}×${b.h} at ${b.x + 1},${b.y + 1}.`; break;
     }
@@ -231,19 +247,20 @@ export function reduce(s: State, a: Action): State {
       const t = pullInto(d.boxes, p); if (!t) return { ...s, toast: { n: (s.toast?.n ?? 0) + 1, msg: "No box lines up with that space. Use + Box here instead." } };
       sel = t.id; msg = `Stretched “${t.title}” into the empty space.`; break;
     }
-    case "save": { const v = nextV(); d.versions.push({ v, label: "Saved by you", boxes: clone(d.boxes) }); d.ver = v; msg = "Saved this layout as a version."; break; }
+    case "save": { const v = nextV(); d.versions.push({ v, label: "Saved by you", boxes: clone(d.boxes), name: d.name, cols: d.cols, rows: d.rows }); d.ver = v; msg = "Saved this layout as a version."; break; }
     case "version": {
       const h = d.versions.find((x) => x.v === a.v); if (!h) return s;
-      d.boxes = clone(h.boxes); d.ver = h.v; if (!d.boxes.some((b) => b.id === sel)) sel = null; msg = `Flipped back to v${h.v}: ${h.label}.`; break;
+      d.boxes = clone(h.boxes); d.name = h.name; d.cols = h.cols; d.rows = h.rows; d.ver = h.v; if (!d.boxes.some((b) => b.id === sel)) sel = null; msg = `Flipped back to v${h.v}: ${h.label}.`; break;
     }
     case "adopt": {
       const r = d.riffs.find((x) => x.id === a.riffId); if (!r) return s;
-      const v = nextV(); d.versions.push({ v, label: `Before ${r.model}’s riff`, boxes: clone(d.boxes) });
+      const v = nextV(); d.versions.push({ v, label: `Before ${r.model}’s riff`, boxes: clone(d.boxes), name: d.name, cols: d.cols, rows: d.rows });
       d.boxes = clone(r.boxes); d.ver = v; sel = d.boxes[0]?.id ?? null; msg = `Using ${r.model}’s layout. Your old one is in Versions.`; break;
     }
     case "import": {
-      const v = nextV(); d.versions.push({ v, label: "Before import", boxes: clone(d.boxes) });
-      d.name = a.name; d.cols = a.cols; d.rows = a.rows; d.boxes = clone(a.boxes); d.ver = v; sel = d.boxes[0]?.id ?? null; msg = `Imported ${a.boxes.length} boxes. Your old layout is in Versions.`; break;
+      const v = nextV(); d.versions.push({ v, label: "Before import", boxes: clone(d.boxes), name: d.name, cols: d.cols, rows: d.rows });
+      if (a.cols !== d.cols || a.rows !== d.rows) d.riffs = []; // riffs are drawn on the old grid
+      d.name = a.name; d.cols = a.cols; d.rows = a.rows; d.boxes = clone(a.boxes); d.ver = v; sel = d.boxes[0]?.id ?? null; msg = `Imported ${boxesLabel(a.boxes.length)}. Your old layout is in Versions.`; break;
     }
     case "pin": d.pinned = !d.pinned; msg = d.pinned ? `Pinned ${d.name} as the layout. Agents build to these boxes now.` : "Layout unpinned."; break;
   }
@@ -263,7 +280,7 @@ function cleanBoxes(v: unknown, cols: number, rows: number): Box[] | null {
   for (const b of v) {
     if (!isObj(b) || typeof b.id !== "string" || !b.id || ids.has(b.id)) return null;
     ids.add(b.id);
-    out.push({ id: b.id, title: b.title as string, kind: b.kind as GridKind, x: b.x as number, y: b.y as number, w: b.w as number, h: b.h as number, intent: b.intent as string, steer: b.steer as GridSteer[] });
+    out.push({ id: b.id, title: b.title as string, kind: b.kind as GridKind, x: b.x as number, y: b.y as number, w: b.w as number, h: b.h as number, intent: b.intent as string, steer: b.steer as GridSteer[], ...(b.screenId === undefined ? null : { screenId: b.screenId as string }) });
   }
   if (out.length) {
     const g = { screen: "x", grid: [cols, rows], boxes: out.map(({ id: _id, ...rest }) => rest) };
@@ -274,20 +291,27 @@ function cleanBoxes(v: unknown, cols: number, rows: number): Box[] | null {
 
 /** Parse stored text. Anything not exactly the v1 shape returns null (caller falls back to the sample). Never throws. */
 export function parseStored(text: string | null): ScreenData | null {
+  try { return parseStoredUnsafe(text); } catch { return null; }
+}
+const knownSize = (c: number, r: number) => (c === 24 && r === 16) || (c === 12 && r === 20);
+function parseStoredUnsafe(text: string | null): ScreenData | null {
   if (!text) return null;
   let j: unknown; try { j = JSON.parse(text); } catch { return null; }
   if (!isObj(j) || j.v !== STORAGE_VERSION || !isObj(j.data)) return null;
   const d = j.data;
   if (typeof d.name !== "string" || !d.name.trim() || !Number.isInteger(d.cols) || !Number.isInteger(d.rows)) return null;
   const cols = d.cols as number, rows = d.rows as number;
-  if (!((cols === 24 && rows === 16) || (cols === 12 && rows === 20))) return null;
+  if (!knownSize(cols, rows)) return null;
   const boxes = cleanBoxes(d.boxes, cols, rows); if (!boxes) return null;
   if (!Array.isArray(d.versions) || !Array.isArray(d.riffs) || typeof d.pinned !== "boolean") return null;
   const versions: Version[] = [];
   for (const h of d.versions) {
     if (!isObj(h) || !Number.isInteger(h.v) || typeof h.label !== "string") return null;
-    const hb = cleanBoxes(h.boxes, cols, rows); if (!hb) return null;
-    versions.push({ v: h.v as number, label: h.label, boxes: hb });
+    // Older saves have no per-version name/dims: they were taken on this screen's grid.
+    const vn = h.name === undefined ? d.name : h.name, vc = h.cols === undefined ? cols : h.cols, vr = h.rows === undefined ? rows : h.rows;
+    if (typeof vn !== "string" || !vn.trim() || !Number.isInteger(vc) || !Number.isInteger(vr) || !knownSize(vc as number, vr as number)) return null;
+    const hb = cleanBoxes(h.boxes, vc as number, vr as number); if (!hb) return null;
+    versions.push({ v: h.v as number, label: h.label, boxes: hb, name: vn, cols: vc as number, rows: vr as number });
   }
   const riffs: Riff[] = [];
   for (const r of d.riffs) {

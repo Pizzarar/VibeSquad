@@ -1,10 +1,10 @@
 // Wireframe station BODY (@Dra U2): STR_WF from the stations mock. Header, for line and hit bar belong to the common frame (D-6).
 // Persistence is localStorage v1 per project+screen (wireframeStationLogic); a server store is a later unit.
-import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type KeyboardEvent as RKey } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import WireframeCanvas from "./WireframeCanvas";
 import "./wireframeStation.css";
 import {
-  ARCH, STEER, archOf, exportBrief, exportJSON, freshId, initState, loadScreen, overlapIds, parseImport, pockets, reduce, sampleIds, saveScreen, screenLabel, usedPct,
+  ARCH, STEER, archOf, exportBrief, exportJSON, freshId, initState, loadScreen, boxesLabel, overlapIds, parseImport, pockets, reduce, sampleIds, saveScreen, screenLabel, specErrors as specErrorsOf, usedPct,
   type Box, type Rect,
 } from "./wireframeStationLogic";
 import type { GridKind } from "./wireframeGrid";
@@ -33,6 +33,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
   const [importErr, setImportErr] = useState<string[]>([]);
   const [copied, setCopied] = useState<string | null>(null);
   const d = st.data;
+  const rootRef = useRef<HTMLDivElement>(null), titleFocus = useRef(false);
 
   useEffect(() => { if (d !== first.current) saveScreen(project, screenId, d); }, [d, project, screenId]);
   useEffect(() => { if (!st.toast) return; const t = setTimeout(() => dispatch({ type: "dismissToast" }), 8000); return () => clearTimeout(t); }, [st.toast]);
@@ -46,6 +47,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
   const pct = usedPct(d.cols, d.rows, shown);
   const name = d.name;
   const isText = briefMode === "text";
+  const specErrors = useMemo(() => (showBrief && briefMode === "json" ? specErrorsOf(name, d.cols, d.rows, shown) : []), [showBrief, briefMode, name, d.cols, d.rows, shown]);
   const briefText = showBrief ? (briefMode === "json" ? exportJSON(name, d.cols, d.rows, shown) : exportBrief(name, d.cols, d.rows, shown)) : "";
 
   const add = useCallback((kind: GridKind, at?: [number, number]) => { if (yours) dispatch({ type: "add", kind, id: freshId(d.boxes), at }); }, [yours, d.boxes]);
@@ -54,6 +56,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
   const del = useCallback((id: string) => dispatch({ type: "delete", id }), []);
 
   const copy = async () => {
+    if (specErrors.length) return;
     try { await navigator.clipboard.writeText(briefText); setCopied("Copied the agent brief."); } catch { setCopied("Your viewer blocked copying. Select the text instead."); }
   };
   const applyImport = () => {
@@ -62,14 +65,27 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
     dispatch({ type: "import", name: r.name, cols: r.cols, rows: r.rows, boxes: r.boxes });
     setView("yours"); setImporting(false); setImportText(""); setImportErr([]);
   };
-  const onKey = (e: RKey<HTMLDivElement>) => {
-    if ((e.ctrlKey || e.metaKey) && !e.shiftKey && e.key.toLowerCase() === "z" && !(e.target as HTMLElement).closest("input,textarea,select")) { e.preventDefault(); dispatch({ type: "undo" }); }
-  };
+  // Undo is a document-level key so it still works when focus fell to the body after a mouse gesture.
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      if (!(e.ctrlKey || e.metaKey) || e.shiftKey || e.key.toLowerCase() !== "z" || e.defaultPrevented) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest?.("input,textarea,select,[contenteditable]")) return;
+      if (t && t !== document.body && !rootRef.current?.contains(t)) return;
+      e.preventDefault(); dispatch({ type: "undo" });
+    };
+    document.addEventListener("keydown", h); return () => document.removeEventListener("keydown", h);
+  }, []);
+  // A freshly drawn box lands with its Title field focused and selected, ready to name.
+  useEffect(() => {
+    if (!titleFocus.current || !st.sel) return; titleFocus.current = false;
+    const el = rootRef.current?.querySelector<HTMLInputElement>("input.wf-title"); el?.focus(); el?.select();
+  }, [st.sel, d.boxes]);
 
   const screens = sampleIds().includes(screenId) ? sampleIds() : [...sampleIds(), screenId];
 
   return (
-    <div className="wf-station" data-testid="wireframe-station" data-project={project} data-screen={screenId} data-artifact={artifactId || undefined} onKeyDown={onKey}>
+    <div className="wf-station" data-testid="wireframe-station" data-project={project} data-screen={screenId} data-artifact={artifactId || undefined} ref={rootRef}>
       <div className="wf-bar">
         <select className="wf-in wf-sel" aria-label="Screen" value={screenId} onChange={(e) => onScreen(e.target.value)}>
           {screens.map((s) => <option key={s} value={s}>{screenLabel(s)}</option>)}
@@ -90,7 +106,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
             {ARCH.map((a) => (
               <button key={a[0]} type="button" className="wf-stamp" draggable disabled={!yours} style={{ ["--kc" as string]: `var(--wf-${a[4]})` }} title={`${a[1]}: ${a[2]} × ${a[3]}`}
                 onDragStart={(e) => { e.dataTransfer.setData("text/plain", `stamp:${a[0]}`); e.dataTransfer.effectAllowed = "copy"; }} onClick={() => add(a[0])}>
-                <i />{a[1]}
+                <i /><span className="wf-ell">{a[1]}</span>
               </button>
             ))}
           </div>
@@ -99,7 +115,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
         <section className="wf-panel wf-can">
           <div className="wf-rw wf-riffs" role="group" aria-label="Views">
             <button type="button" className={`wf-view${yours ? " on" : ""}`} aria-pressed={yours} onClick={() => setView("yours")}>
-              <Mini cols={d.cols} rows={d.rows} boxes={d.boxes} h={30} /><span><b>Yours</b><em>{d.boxes.length} boxes</em></span>
+              <Mini cols={d.cols} rows={d.rows} boxes={d.boxes} h={30} /><span><b>Yours</b><em>{boxesLabel(d.boxes.length)}</em></span>
             </button>
             {d.riffs.map((r) => (
               <button key={r.id} type="button" className={`wf-view${view === r.id ? " on" : ""}`} aria-pressed={view === r.id} title={`${r.model} riff: ${r.name}`} onClick={() => setView(r.id)}>
@@ -117,7 +133,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
           ) : null}
           <WireframeCanvas
             cols={d.cols} rows={d.rows} boxes={shown} selId={sel?.id ?? null} readOnly={!yours} overlaps={ov} pockets={pk}
-            onSelect={select} onDelete={del} onRect={rect} onDraw={(r) => dispatch({ type: "draw", id: freshId(d.boxes), rect: r })}
+            onSelect={select} onDelete={del} onRect={rect} onDraw={(r) => { titleFocus.current = true; dispatch({ type: "draw", id: freshId(d.boxes), rect: r }); }}
             onDrop={(k, x, y) => add(k, [x, y])} onFill={(i) => dispatch({ type: "fill", index: i, id: freshId(d.boxes) })} onPull={(i) => dispatch({ type: "pull", index: i })}
           />
           {showBrief ? (
@@ -130,9 +146,10 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
                 </span>
                 <span className="wf-grow" />
                 <button type="button" className="wf-btn sm" onClick={() => setImporting(!importing)} aria-pressed={importing}>Import JSON</button>
-                <button type="button" className="wf-btn sm" onClick={copy}>Copy</button>
+                <button type="button" className="wf-btn sm" onClick={copy} disabled={specErrors.length > 0} title={specErrors.length ? "Fix the spec first" : undefined}>Copy</button>
                 <button type="button" className="wf-btn sm go" disabled title="Sending to a lane comes in a later unit">Send to lane</button>
               </div>
+              {specErrors.length ? <ul className="wf-err" role="alert" data-testid="wf-spec-errors"><li>This spec is not valid yet, so it cannot be copied:</li>{specErrors.slice(0, 5).map((m) => <li key={m}>{m}</li>)}</ul> : null}
               {copied ? <span className="wf-xs dim" role="status">{copied}</span> : null}
               {importing ? (
                 <div className="wf-import">
@@ -168,7 +185,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
             <div className="wf-rw wrap">
               {d.versions.length ? d.versions.map((h) => (
                 <button key={h.v} type="button" className={`wf-ver${h.v === d.ver ? " on" : ""}`} title={`v${h.v}: ${h.label}`} onClick={() => { dispatch({ type: "version", v: h.v }); setView("yours"); }}>
-                  <Mini cols={d.cols} rows={d.rows} boxes={h.boxes} h={34} /><span>v{h.v}</span>
+                  <Mini cols={h.cols} rows={h.rows} boxes={h.boxes} h={34} /><span>v{h.v}</span>
                 </button>
               )) : <span className="wf-dim wf-xs">None saved yet.</span>}
             </div>
@@ -177,7 +194,7 @@ function Editor({ project, screenId, artifactId, onScreen }: { project: string; 
       </div>
 
       {st.toast ? (
-        <div className="wf-toast" role="status" data-testid="wf-toast" key={st.toast.n}>
+        <div className={`wf-toast${showBrief ? " top" : ""}`} role="status" data-testid="wf-toast" key={st.toast.n}>
           <span>{st.toast.msg}</span>
           {st.past.length ? <button type="button" className="wf-lnk" onClick={() => dispatch({ type: "undo" })}>Undo</button> : null}
         </div>

@@ -2,7 +2,7 @@
 // All geometry lives in wireframeStationLogic; this file only maps pointer/keyboard events onto it.
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type KeyboardEvent as RKey, type PointerEvent as RPtr, type ReactNode } from "react";
 import type { GridKind } from "./wireframeGrid";
-import { archOf, cellAt, dragRect, drawOk, fitSize, keyEdit, type Box, type DragMode, type Rect } from "./wireframeStationLogic";
+import { archOf, cellAt, dragRect, drawOk, fitSize, innerRect, keyEdit, stampKind, type Box, type DragMode, type Rect } from "./wireframeStationLogic";
 
 const L = (w: number, c?: string) => <i style={{ width: `${w}%`, ...(c ? { background: `var(--wf-${c})` } : null) }} />;
 
@@ -50,7 +50,11 @@ export default function WireframeCanvas(p: CanvasProps) {
   }, [cols, rows]);
   useEffect(() => { setDrag(null); }, [cols, rows, readOnly]);
 
-  const cell = (e: { clientX: number; clientY: number }): [number, number] => cellAt(e.clientX, e.clientY, gridRef.current!.getBoundingClientRect(), cols, rows);
+  // Snap against the inner (border-excluded) rect: the phone frame has a 7px border, and boxes are placed inside it.
+  const cell = (e: { clientX: number; clientY: number }): [number, number] => {
+    const g = gridRef.current!;
+    return cellAt(e.clientX, e.clientY, innerRect(g.getBoundingClientRect(), g), cols, rows);
+  };
 
   const down = (e: RPtr<HTMLDivElement>) => {
     if (readOnly || e.button) return;
@@ -61,6 +65,7 @@ export default function WireframeCanvas(p: CanvasProps) {
       const b = boxes.find((x) => x.id === bx.dataset.box); if (!b) return;
       const o = { x: b.x, y: b.y, w: b.w, h: b.h };
       setDrag({ mode: t.closest(".wf-rh") ? "size" : "move", id: b.id, c0: c, o, now: o });
+      bx.focus({ preventScroll: true }); // keep keyboard shortcuts (arrows, Delete, undo) live after a mouse gesture
     } else setDrag({ mode: "draw", c0: c, o: { x: c[0], y: c[1], w: 1, h: 1 }, now: { x: c[0], y: c[1], w: 1, h: 1 } });
     gridRef.current?.setPointerCapture?.(e.pointerId); e.preventDefault();
   };
@@ -84,6 +89,21 @@ export default function WireframeCanvas(p: CanvasProps) {
     if (k.type === "delete") p.onDelete(b.id); else p.onRect(b.id, k.rect, e.shiftKey ? "Resized" : "Moved");
   };
 
+  // Box keys also work when focus is not on a box (after a click on the canvas, or on the page body).
+  const selRef = useRef(p); selRef.current = p;
+  useEffect(() => {
+    const h = (e: KeyboardEvent) => {
+      const q = selRef.current, t = e.target as HTMLElement | null;
+      if (e.defaultPrevented || q.readOnly || !q.selId || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (t?.closest?.("input,textarea,select,[contenteditable],[data-box],.wf-stamp,.wf-btn,.wf-segc")) return;
+      const b = q.boxes.find((x) => x.id === q.selId); if (!b) return;
+      const k = keyEdit(e.key, e.shiftKey, b, q.cols, q.rows); if (!k) return;
+      e.preventDefault();
+      if (k.type === "delete") q.onDelete(b.id); else q.onRect(b.id, k.rect, e.shiftKey ? "Resized" : "Moved");
+    };
+    document.addEventListener("keydown", h); return () => document.removeEventListener("keydown", h);
+  }, []);
+
   const gridStyle = { "--cols": cols, "--rows": rows, ...(size ? size : { width: "100%", aspectRatio: `${cols}/${rows}` }) } as unknown as CSSProperties;
   return (
     <div className="wf-wrap" ref={wrapRef}>
@@ -94,8 +114,8 @@ export default function WireframeCanvas(p: CanvasProps) {
         onDragOver={(e) => { if (readOnly) return; e.preventDefault(); setDrop(true); }} onDragLeave={() => setDrop(false)}
         onDrop={(e) => {
           e.preventDefault(); setDrop(false); if (readOnly) return;
-          const t = e.dataTransfer.getData("text/plain"); if (!t.startsWith("stamp:")) return;
-          const [x, y] = cell(e); p.onDrop(t.slice(6) as GridKind, x, y);
+          const kind = stampKind(e.dataTransfer.getData("text/plain")); if (!kind) return;
+          const [x, y] = cell(e); p.onDrop(kind, x, y);
         }}
       >
         {p.pockets.map((k, i) => (
