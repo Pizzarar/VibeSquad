@@ -41,6 +41,10 @@ import { cleanTitle } from "./ui";
 import { Modal } from "./TeamActions";
 import { HandoffModal } from "./HandoffModal";
 import { NO_ACTIVE_PROVIDERS, PhoneProviderList } from "./PhoneProviderList";
+import { PhoneActionConfirmation } from "./PhoneActionConfirmation";
+import { PhoneProposalApprovalContext } from "./ProposalApplyCard";
+import { ShellV2PhoneProjects, ShellV2PhoneTabs, ShellV2PhoneTry, type ShellV2PhoneTab } from "./ShellV2PhoneTabs";
+import { readShell, writeShell } from "./shellV2Logic";
 
 // E1 (docs/PLAN_ANDROID_END_STATE.md): the whole phone UI. The Trinity (Overlord, RiffBot, Bugs; idea-463) plus an opened Buddy, one chat each, no desktop chrome and no way back to it.
 // Chats are the existing AgentDrawer in chatOnly mode, so Timeline, composer and needs-you handling are reused, not forked.
@@ -215,6 +219,9 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   const teamIds = useMemo(() => views.map((v) => v.team.id), [views]);
   const teamName = (id: string) => views.find((v) => v.team.id === id)?.team.name ?? id;
   const [vibe] = usePref("app.vibe");
+  const shellV2 = vibe === "boring" && readShell() === "v2";
+  const [utilityTab, setUtilityTab] = useState<"Try" | "Projects" | null>(null);
+  const [undoHost, setUndoHost] = useState<HTMLDivElement | null>(null);
   const [surface, setSurface] = useState<PhoneSurface>(() => defaultSurface(needsYou));
   const [buddyLane, setBuddyLane] = useState<string | null>(null);
   const [menu, setMenu] = useState(false);
@@ -258,6 +265,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   const bugs = phoneBugsSurface(view);
   useEffect(() => {
     if (!req) return;
+    setUtilityTab(null);
     // idea-463: the Bugs lane is a Trinity tab; never open it as a duplicate @<lane> Buddy tab.
     if (isBugsLane(bugs, req.laneId)) {
       setSurface("bugs");
@@ -281,6 +289,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   }, [hasWaivers, ownerActions, feedError, surface, needsYou]);
 
   const shown = effectiveSurface(surface, buddyLane);
+  const activeTab = (shellV2 && utilityTab) || (shown === "decide" ? "Decide" : "Chat");
   const zones = skyZonesFor(view);
   const overlordProfile = selectCoordinator(
     coordinatorSwitchChoices(profilesState, "lead", zones.hub?.lane.id ?? ""), undefined, defaultProv,
@@ -335,9 +344,19 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
   };
 
   const pick = (s: PhoneSurface) => {
+    setUtilityTab(null);
     setSurface(s);
     setMenu(false);
     setSquadMenu(false);
+  };
+  const pickShellTab = (next: ShellV2PhoneTab) => {
+    if (next === "Decide") pick("decide");
+    else if (next === "Chat") pick(shown === "decide" ? "overlord" : shown);
+    else {
+      setUtilityTab(next);
+      setMenu(false);
+      setSquadMenu(false);
+    }
   };
 
   let body: ReactNode;
@@ -471,6 +490,11 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
             Usage · quota &amp; stats
           </button>
           {onConference && <button type="button" className="btn ghost phone-usage-btn" onClick={() => { setMenu(false); onConference(); }}>Conference</button>}
+          {vibe === "boring" && <button type="button" className="btn ghost phone-usage-btn" onClick={() => {
+            writeShell(shellV2 ? "classic" : "v2");
+            setUtilityTab(null);
+            setMenu(false);
+          }}>{shellV2 ? "Back to Classic" : "Try Shell v2"}</button>}
           <div className="phone-provider-list" data-testid="phone-provider-toggle" role="group" aria-label="Default provider">
             <span className="phone-lanes-head">DEFAULT PROVIDER</span>
             {providerChoices.length === 0 && <p className="muted small">{NO_ACTIVE_PROVIDERS}</p>}
@@ -524,7 +548,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
         </aside>
       )}
       <div className="phone-body">
-        {shown === "buddy" && (
+        {activeTab === "Chat" && shown === "buddy" && (
           <div className="phone-buddy-head">
             <button type="button" className="phone-back-pill" data-testid="phone-back-overlord" onClick={() => pick("overlord")}>
               ← Back to Overlord
@@ -532,7 +556,7 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
             <span className="phone-buddy-name">@{buddyLane}{buddy ? ` · ${cleanTitle(buddy.agent.title)}` : ""}</span>
           </div>
         )}
-        {activeMember && activeProv && (
+        {activeTab === "Chat" && activeMember && activeProv && (
           <div className="phone-provider-bar" data-testid="phone-provider-bar">
             {/* R2 (UX m4b): same as the drawer chip: the provider · model part ellipsizes first, the reason never shrinks. */}
             <span className="phone-active-provider" data-testid="phone-active-provider">
@@ -598,20 +622,40 @@ export function PhoneCockpit({ views, view, onSquad, runnerConn, bugSlot, onConf
             {switchError && <p role="alert" className="stat-alert small">{switchError}</p>}
           </Modal>
         )}
-        <div className="phone-chat">
-          <div key="decide" style={{ display: shown === "decide" ? "flex" : "none", flexDirection: "column" }}>
-            <PhoneOwnerActions slideConfirm={vibe === "boring"} views={views} onWaiverAvailability={setHasWaivers} teamIds={teamIds} nameOf={teamName} />
-          </div>
-          {shown !== "decide" && body}
+        {shellV2 && activeTab === "Chat" && <nav className="phone-tabs shell-v2-phone-chat-tabs" role="tablist" aria-label="Chats">
+          {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
+          {tab("riffbot", SURFACE_LABEL.riffbot)}
+          {tab("bugs", SURFACE_LABEL.bugs, bugs.needsYou)}
+          {buddyLane && tab("buddy", `@${buddyLane}`)}
+        </nav>}
+        <div className="phone-chat" id={shellV2 ? "shell-v2-phone-panel" : undefined} role={shellV2 ? "tabpanel" : undefined}
+          aria-labelledby={shellV2 ? `shell-v2-phone-tab-${activeTab.toLowerCase()}` : undefined}>
+          <PhoneProposalApprovalContext.Provider value={shellV2 ? {
+            undoHost,
+            renderConfirm: (label, onApply, onCancel) => <PhoneActionConfirmation title={`Approve ${label}`} label="Confirm approval"
+              disabled={false} onConfirm={onApply} onCancel={onCancel} cancelRef={null} children={null} />,
+          } : null}>
+            <div key="decide" style={{ display: activeTab === "Decide" ? "flex" : "none", flexDirection: "column" }}>
+              <PhoneOwnerActions slideConfirm={vibe === "boring"} views={views} onWaiverAvailability={setHasWaivers} teamIds={teamIds} nameOf={teamName} />
+            </div>
+            {shellV2 && <div className="shell-v2-phone-chat-content" hidden={activeTab !== "Chat"}>{body}</div>}
+            {!shellV2 && shown !== "decide" && body}
+          </PhoneProposalApprovalContext.Provider>
+          {shellV2 && activeTab === "Try" && <ShellV2PhoneTry key={view?.team.id} project={view?.team.id} />}
+          {shellV2 && activeTab === "Projects" && <ShellV2PhoneProjects views={orderViews(views)} current={view?.team.id}
+            onOpen={id => { onSquad(id); pick("overlord"); }} />}
         </div>
       </div>
-      <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
+      {shellV2 ? <>
+        <div ref={setUndoHost} className="shell-v2-phone-undo-host" />
+        <ShellV2PhoneTabs active={activeTab} onPick={pickShellTab} decideCount={ownerActions || (feedError ? 1 : 0)} />
+      </> : <nav className="phone-tabs" role="tablist" aria-label="Cockpit surfaces">
         {tab("overlord", SURFACE_LABEL.overlord, needsYou)}
         {tab("riffbot", SURFACE_LABEL.riffbot)}
         {tab("bugs", SURFACE_LABEL.bugs, bugs.needsYou)}
         {(ownerActions > 0 || hasWaivers || feedError || shown === "decide") && tab("decide", SURFACE_LABEL.decide, ownerActions || (feedError ? 1 : 0))}
         {buddyLane && tab("buddy", `@${buddyLane}`)}
-      </nav>
+      </nav>}
     </div>
   );
 }

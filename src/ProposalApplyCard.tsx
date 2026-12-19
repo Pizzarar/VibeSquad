@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { useDeviceRole } from "./userName";
 import { openBriefEditor } from "./pinActions";
 import {
@@ -17,6 +18,13 @@ const post = <T,>(path: string, body: object) =>
 
 export type ApplyPhase = "idle" | "waiting" | "sending" | "done" | "error";
 
+type PhoneApproval = {
+  undoHost: HTMLElement | null;
+  renderConfirm: (label: string, onApply: () => void, onCancel: () => void) => ReactNode;
+};
+
+export const PhoneProposalApprovalContext = createContext<PhoneApproval | null>(null);
+
 export type ProposalApplyViewProps = {
   item: ApplyItem;
   owner: boolean;
@@ -24,6 +32,7 @@ export type ProposalApplyViewProps = {
   remainingSec?: number;
   error?: string;
   callerLane?: string;
+  phoneApproval?: PhoneApproval | null;
   /** The revision the owner reviewed, when it differs from item.proposal.revision. */
   reviewed?: ApplyProposal;
   onApply?: () => void;
@@ -44,7 +53,7 @@ const fieldLabel = (f: string) => f.startsWith("cap:") ? `Cap ${f.slice(4)}` : F
 
 /** Presentational card: all states render from props so they can be tested with fixtures. */
 export function ProposalApplyView(props: ProposalApplyViewProps) {
-  const { item, owner, phase = "idle", remainingSec = 0, error, reviewed } = props;
+  const { item, owner, phase = "idle", remainingSec = 0, error, reviewed, phoneApproval } = props;
   const { proposal, authorizationState: state } = item;
   const laneNote = laneMismatchNote(props.callerLane, item);
   const stale = isStaleReview(reviewed, proposal);
@@ -58,6 +67,12 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
   const changes = stale && reviewed ? revisionDiff(reviewed, proposal) : [];
   const waiting = phase === "waiting";
   const busy = phase === "waiting" || phase === "sending";
+  const phoneConfirm = phoneApproval && controls.apply && !busy && !cut;
+  const undo = <button type="button" className="btn warn proposal-apply-undo" data-testid="proposal-apply-undo" onClick={props.onUndo}>Undo</button>;
+  const undoStatus = <p role="status" className="proposal-apply-wait" data-testid="proposal-apply-wait">
+    Authorizing {proposal.id} r{proposal.revision} in {remainingSec}s. Undo, or closing this tab, sends nothing.
+  </p>;
+  const toastHost = owner && waiting ? phoneApproval?.undoHost : null;
   const stateLabel = state === "authorized" ? `Authorized r${proposal.buildAuthorization?.revision ?? proposal.revision} ✓`
     : state === "stale" ? `Authorized r${proposal.buildAuthorization?.revision ?? "?"}, now r${proposal.revision}`
     : state === "revoked" ? "Revoked" : "Not authorized";
@@ -105,19 +120,24 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
         </div>
       )}
       {controls.reason && <p className="proposal-apply-reason muted" data-testid="proposal-apply-reason">{controls.reason}</p>}
-      {waiting && <p role="status" className="proposal-apply-wait" data-testid="proposal-apply-wait">
-        Authorizing {proposal.id} r{proposal.revision} in {remainingSec}s. Undo, or closing this tab, sends nothing.
-      </p>}
+      {waiting && !toastHost && undoStatus}
+      {toastHost && createPortal(
+        <div className="shell-v2-phone-undo" style={{ "--shell-v2-undo-duration": `${APPLY_DELAY_MS}ms` } as CSSProperties}>
+          {undoStatus}{undo}
+        </div>, toastHost)}
       {phase === "sending" && <p role="status" className="muted">Sending…</p>}
       {phase === "done" && <p role="status" className="proposal-apply-ok">Authorized r{proposal.revision} ✓</p>}
       {phase === "error" && error && <p role="alert" className="proposal-apply-error">{clip(error, 200)}</p>}
       {owner && (
         <div className="proposal-apply-actions">
-          {waiting ? (
-            <button type="button" className="btn warn proposal-apply-undo" data-testid="proposal-apply-undo" onClick={props.onUndo}>Undo</button>
-          ) : (
+          {waiting ? (!toastHost && undo) : (
             <>
-              {controls.apply && <button type="button" className="btn ok" data-testid="proposal-apply-btn" disabled={busy || cut}
+              {phoneConfirm && props.onApply && props.onNotNow && (
+                <div key={`${proposal.id}:${proposal.revision}:${proposal.targetSha ?? ""}`} tabIndex={-1} data-testid="proposal-apply-btn" className="shell-v2-phone-approval">
+                  {phoneApproval.renderConfirm(`${proposal.id} r${proposal.revision}`, props.onApply, props.onNotNow)}
+                </div>
+              )}
+              {!phoneApproval && controls.apply && <button type="button" className="btn ok" data-testid="proposal-apply-btn" disabled={busy || cut}
                 onClick={props.onApply}>Apply · {proposal.id} r{proposal.revision}</button>}
               {controls.review && <button type="button" className="btn ok" data-testid="proposal-apply-review"
                 onClick={props.onReview}>Review r{proposal.revision}</button>}
@@ -126,7 +146,7 @@ export function ProposalApplyView(props: ProposalApplyViewProps) {
             </>
           )}
           {!waiting && <button type="button" className="btn ghost" data-testid="proposal-apply-open" onClick={props.onOpen}>Open in Proposals</button>}
-          {!waiting && controls.apply && <button type="button" className="btn ghost" data-testid="proposal-apply-notnow" onClick={props.onNotNow}>Not now</button>}
+          {!waiting && controls.apply && !phoneConfirm && <button type="button" className="btn ghost" data-testid="proposal-apply-notnow" onClick={props.onNotNow}>Not now</button>}
         </div>
       )}
     </section>
@@ -139,6 +159,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   onActionable?: (actionable: boolean) => void;
 }) {
   const owner = useDeviceRole() === "owner";
+  const phoneApproval = useContext(PhoneProposalApprovalContext);
   const [item, setItem] = useState<ApplyItem>();
   const [reviewed, setReviewed] = useState<ApplyProposal>();
   const [phase, setPhase] = useState<ApplyPhase>("idle");
@@ -175,6 +196,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   </section>;
 
   const apply = () => {
+    if (!owner || phase === "sending" || win.current?.active) return;
     const req = buildAuthorizeRequest(item, reviewed, teamId);
     if (!req.ok) { setPhase("error"); setError(req.error); return; }
     win.current?.dispose();
@@ -203,9 +225,9 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
     try { await load(); } catch { /* revoked; the view refreshes on next load */ }
   };
   return (
-    <ProposalApplyView item={item} owner={owner} phase={phase} remainingSec={remaining} error={error} reviewed={reviewed} callerLane={laneId}
+    <ProposalApplyView item={item} owner={owner} phase={phase} remainingSec={remaining} error={error} reviewed={reviewed} callerLane={laneId} phoneApproval={phoneApproval}
       onApply={apply}
-      onUndo={() => { win.current?.undo(); setPhase("idle"); }}
+      onUndo={() => { if (win.current?.undo()) setPhase("idle"); }}
       onReview={() => { setReviewed(item.proposal); setPhase("idle"); setError(""); }}
       onRevoke={revoke}
       onOpen={() => openBriefEditor({ squadId: teamId, laneId: item.laneId, initialView: "all" })}
