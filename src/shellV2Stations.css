@@ -1,10 +1,23 @@
+.shell-v2-station-scroll {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  min-width: 0;
+  padding-inline: max(4px, env(safe-area-inset-left)) max(4px, env(safe-area-inset-right));
+  border-top: 1px solid var(--border);
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-station-scroll-button {
+  min-width: 24px;
+  min-height: 24px;
+  padding: 0 4px;
+}
+.shell-v2-station-scroll-button:disabled { visibility: hidden; }
 .shell-v2-station-strip {
   display: flex;
   gap: 4px;
   min-width: 0;
   overflow-x: auto;
-  padding: 2px max(8px, env(safe-area-inset-right)) 2px max(8px, env(safe-area-inset-left));
-  border-top: 1px solid var(--border);
+  padding: 4px;
   scrollbar-width: thin;
 }
 .shell-v2-frame .shell-v2-station-strip button {

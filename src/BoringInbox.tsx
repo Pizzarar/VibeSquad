@@ -144,7 +144,14 @@ export type DoneRow = { entry: FeedEntry; project: string; teamId: string };
 /** Newest `done` entries across every Squad. */
 export function recentDone(logs: DoneLog[], limit = 12): DoneRow[] {
   const out: DoneRow[] = [];
-  for (const l of logs) for (const entry of l.entries) if (entry.type === "done") out.push({ entry, project: l.project, teamId: l.teamId });
+  for (const l of logs) {
+    if (!Array.isArray(l?.entries)) continue;
+    for (const entry of l.entries) {
+      if (entry?.type === "done" && typeof entry.ts === "string" && typeof entry.text === "string") {
+        out.push({ entry, project: l.project, teamId: l.teamId });
+      }
+    }
+  }
   return out.sort((a, b) => b.entry.ts.localeCompare(a.entry.ts)).slice(0, limit);
 }
 

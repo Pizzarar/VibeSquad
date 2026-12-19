@@ -62,7 +62,7 @@
   padding: 0;
   text-align: start;
 }
-.home-row-link { font-weight: 600; }
+.home-row-link { min-height: 24px; font-weight: 600; }
 .home-project-link { display: block; margin-top: 4px; color: var(--text-3); }
 .home-row-link:hover, .home-project-link:hover {
   text-decoration: underline;

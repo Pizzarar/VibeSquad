@@ -102,7 +102,7 @@ test("workspace Chat keeps permission actions and transcript visible at 720p", {
         });
         const track = page.getByTestId("shell-v2-track");
         if (schedulerError) {
-          await track.getByRole("button", { name: "Retry" }).waitFor();
+          await track.getByRole("button", { name: "Retry", exact: true }).waitFor();
           assert.equal(await track.getAttribute("data-compact-error"), "true", tag);
           assert.equal(await track.locator(".shell-v2-slot-vignette").isVisible(), false, tag);
         } else {

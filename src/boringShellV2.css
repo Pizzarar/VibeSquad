@@ -307,7 +307,7 @@ html[data-vibe="boring"] .shell-v2-slot-mascot-more { width: 24px; height: 24px;
 html[data-vibe="boring"] .shell-v2-slot-chrome { position: relative; width: 100%; height: 6px; }
 html[data-vibe="boring"] .shell-v2-slot-chrome::before { content: ""; position: absolute; inset: 0 0 auto; height: 1px; background: var(--surface-sunken); }
 html[data-vibe="boring"] .shell-v2-slot-stamp { position: absolute; inset-block-start: 12px; inset-inline-end: 12px; width: 72px; height: 20px; }
-html[data-vibe="boring"] .shell-v2-slot-vignette { width: 160px; height: 120px; }
+html[data-vibe="boring"] .shell-v2-slot-vignette { width: 160px; max-width: 100%; height: 120px; overflow: clip; }
 /* Plain mode hides what is inside a slot. The box keeps its size, so nothing moves. */
 html[data-plain="1"] [data-weird-slot] > * { visibility: hidden; }
 

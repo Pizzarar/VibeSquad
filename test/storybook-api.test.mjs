@@ -171,6 +171,8 @@ test("HEAD probe: 200 for a real project, 404 unknown/adapter-less, no snapshot 
   assert.equal(ok.body, "");
   assert.equal((await call("HEAD", "/api/storybook/nope")).status, 404);
   assert.equal((await call("HEAD", "/api/storybook/other")).status, 404);
+  assert.equal((await call("HEAD", "/api/storybook/other?probe=1")).status, 204);
+  assert.equal((await call("HEAD", "/api/storybook/efi?probe=1")).status, 200);
   assert.equal(httpChecks.calls, before, "probe must not build a snapshot or run checks");
   const g = await call("GET", "/api/storybook/efi"); // the first real GET builds (checks run once)
   assert.equal(g.status, 200);
