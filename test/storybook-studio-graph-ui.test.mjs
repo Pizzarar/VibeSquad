@@ -110,6 +110,9 @@ test("1440: double-click and Shift+Enter drill, Escape/Back/button return with f
   const { ctx, page, errors } = await open(1440, 900, "/?demo=1&sb=coast");
   await node(page, "quest.light_beacon").waitFor();
   await shot(page, "studio-1440-quests.png");
+  const handleSides = () => page.evaluate(() => [...new Set([...document.querySelectorAll(".react-flow__node .react-flow__handle")]
+    .map(handle => `${handle.classList.contains("source") ? "source" : "target"}:${handle.dataset.handlepos}`))].sort());
+  assert.deepEqual(await handleSides(), ["source:right", "target:left"], "quest web (LR) keeps left/right handles");
 
   // Double-click on a node that cannot drill: React Flow must not zoom.
   const before = await transform(page);
@@ -124,6 +127,8 @@ test("1440: double-click and Shift+Enter drill, Escape/Back/button return with f
   assert.equal(await sceneTitle(page), "Dialogue");
   await page.waitForFunction(() => document.activeElement?.closest(".react-flow__node")?.getAttribute("data-id")?.startsWith("dlg.workshop"));
   await shot(page, "studio-1440-dialogue.png");
+  // The dialogue drill-down lays out top-to-bottom, so edges enter at the top and leave at the bottom.
+  assert.deepEqual(await handleSides(), ["source:bottom", "target:top"], "dialogue (TB) uses top/bottom handles");
 
   // Escape returns to the quest web (not out of Studio) and restores focus to the originating quest node.
   await page.keyboard.press("Escape");

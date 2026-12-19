@@ -290,6 +290,11 @@ test("round 3: dialogue text titles, outline filters, deep link round trip and c
   await outline.getByRole("combobox", { name: "Speaker" }).selectOption("npc.keeper");
   const rows = () => outline.locator(".studio-outline-list > section > ul > li > .studio-outline-button").allInnerTexts();
   assert.deepEqual(await rows(), ["dlg.log"]);
+  // Quests name their NPC as `giver` (giver: npc.ada); Speaker npc.ada keeps them, the giver-less quest drops.
+  await outline.getByRole("combobox", { name: "Speaker" }).selectOption("npc.ada");
+  const adaRows = await rows();
+  for (const quest of ["Light the Beacon", "Calibrate the Lens", "Repair the Lens"]) assert.ok(adaRows.includes(quest), adaRows.join());
+  assert.ok(!adaRows.includes("Collect Sea Glass"), adaRows.join());
   await outline.getByRole("combobox", { name: "Speaker" }).selectOption("");
   const all = await rows();
   await outline.getByRole("combobox", { name: "Speaker" }).selectOption("npc.keeper");

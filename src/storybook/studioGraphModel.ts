@@ -45,6 +45,13 @@ export function studioEdgeKey(edge: StudioEdge): string {
   return [edge.source.id, edge.target?.id ?? edge.ref, edge.relation, edge.location?.pointer ?? ""].join("::");
 }
 
+export type StudioFacet = "act" | "faction" | "area" | "speaker";
+/** A facet value; quests name their NPC as `giver`, which counts as the quest's speaker. */
+export function studioFacetValue(node: StudioNode | undefined, key: StudioFacet): unknown {
+  if (!node) return undefined;
+  return node.data[key] ?? (key === "speaker" && node.kind === "quest" ? node.data.giver : undefined);
+}
+
 function searchable(node: StudioNode): string {
   return `${node.id} ${JSON.stringify(node.data)}`.toLowerCase();
 }
@@ -60,7 +67,7 @@ export function studioNodeMatchesFilters(
   if (filters.brokenOnly && !findings.some(finding =>
     finding.subject.id === node.id || isChildOf(finding.subject.id, node.id))) return false;
   for (const key of ["act", "faction", "area", "speaker"] as const) {
-    if (filters[key] && String(node.data[key] ?? inherited?.data[key] ?? "") !== filters[key]) return false;
+    if (filters[key] && String(studioFacetValue(node, key) ?? studioFacetValue(inherited, key) ?? "") !== filters[key]) return false;
   }
   return true;
 }
@@ -209,11 +216,11 @@ export function buildDialogueGraph(
   return finalize([...items.values()], edges);
 }
 
-export function studioFilterOptions(index: StudioIndexData, key: "act" | "faction" | "area" | "speaker"): string[] {
+export function studioFilterOptions(index: StudioIndexData, key: StudioFacet): string[] {
   const values = new Set<string>();
   for (const node of Object.values(index.symbols)) {
     if (node.deleted || (node.kind !== "quest" && node.kind !== "dialogue")) continue;
-    const value = node.data[key];
+    const value = studioFacetValue(node, key);
     if (value !== undefined && value !== null && String(value)) values.add(String(value));
   }
   return [...values].sort();
@@ -277,13 +284,25 @@ export function studioIsBackEdge(source: { x: number; y: number } | undefined, t
 }
 
 /**
- * Back-edge route between a source's right handle and a target's left handle: out to the right, up into the gap above
- * the higher of the two nodes, across, then down into the target. It never crosses either node's body or title.
+ * Back-edge route that never crosses either node's body or title.
+ * LR (source right handle → target left handle): out to the right, up into the gap above the higher of the two nodes,
+ * across, then down into the target. TB (source bottom handle → target top handle): down, out past the right edge of
+ * both nodes, up into the gap above the target, across, then down into the target's top.
  */
 export function studioBackEdgePath(
   { sourceX, sourceY, targetX, targetY }: { sourceX: number; sourceY: number; targetX: number; targetY: number },
-  nodeHeight: number, clearance = 18,
+  nodeHeight: number, clearance = 18, rankdir: "LR" | "TB" = "LR", nodeWidth = STUDIO_GRAPH_NODE_WIDTH,
 ): { path: string; labelX: number; labelY: number } {
+  if (rankdir === "TB") {
+    const below = sourceY + clearance;
+    const above = targetY - clearance;
+    const side = Math.max(sourceX, targetX) + nodeWidth / 2 + clearance;
+    return {
+      path: `M ${sourceX} ${sourceY} V ${below} H ${side} V ${above} H ${targetX} V ${targetY}`,
+      labelX: side,
+      labelY: (below + above) / 2,
+    };
+  }
   const top = Math.min(sourceY, targetY) - nodeHeight / 2 - clearance;
   const out = sourceX + clearance;
   const into = targetX - clearance;

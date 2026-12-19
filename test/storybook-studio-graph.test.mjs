@@ -11,7 +11,9 @@ import {
   ledgerHighlightForFlag,
   studioDeepLink,
   studioFilterOptions,
+  studioBackEdgePath,
   studioGraphAllowed,
+  studioNodeMatchesFilters,
   storybookProjectFromSearch,
   storybookUrlWithProject,
 } from "../src/storybook/studioGraphModel.ts";
@@ -118,6 +120,22 @@ describe("Studio quest and dialogue graph model", () => {
     assert.deepEqual(search.nodes.map(node => node.id), ["quest.light_beacon"]);
   });
 
+  test("a quest's giver counts as its speaker (godot/sample quests carry giver: npc.ada)", () => {
+    const sampleQuests = Object.values(fixture.symbols)
+      .filter(node => node.kind === "quest" && !node.parent && !node.deleted && node.data.giver === "npc.ada")
+      .map(node => node.id).sort();
+    assert.deepEqual(sampleQuests, ["quest.calibrate_lens", "quest.light_beacon", "quest.repair_lens"]);
+    assert.ok(sampleQuests.every(id => fixture.symbols[id].data.speaker === undefined), "sample quests have no speaker field");
+    assert.ok(studioFilterOptions(fixture, "speaker").includes("npc.ada"));
+    const ada = buildQuestGraph(fixture, fixtureFindings, { ...EMPTY_STUDIO_GRAPH_FILTERS, speaker: "npc.ada" });
+    const shown = ada.nodes.filter(node => !node.missing).map(node => node.id).sort();
+    assert.deepEqual(shown, sampleQuests);
+    for (const id of sampleQuests) {
+      assert.equal(studioNodeMatchesFilters(fixture.symbols[id], { ...EMPTY_STUDIO_GRAPH_FILTERS, speaker: "npc.ada" }, fixtureFindings), true, id);
+      assert.equal(studioNodeMatchesFilters(fixture.symbols[id], { ...EMPTY_STUDIO_GRAPH_FILTERS, speaker: "npc.keeper" }, fixtureFindings), false, id);
+    }
+  });
+
   test("facet options and filters are deterministic", () => {
     const { index, findings } = syntheticIndex();
     assert.deepEqual(studioFilterOptions(index, "act"), ["1", "2", "3"]);
@@ -175,6 +193,15 @@ describe("Studio fixed-size Dagre layout", () => {
     assert.ok(highlight.nodeIds.has("quest.s046"));
     assert.ok(!highlight.nodeIds.has("quest.s047"));
   });
+});
+
+test("TB back-edge leaves the source bottom, passes right of both nodes and enters the target top", () => {
+  // Dialogue drill (TB): source below target, handles at bottom/top centres.
+  const { path, labelX } = studioBackEdgePath({ sourceX: 300, sourceY: 400, targetX: 200, targetY: 100 }, 96, 18, "TB", 220);
+  assert.equal(path, "M 300 400 V 418 H 428 V 82 H 200 V 100");
+  assert.ok(labelX > 300 + 110, "the route stays clear of both node bodies");
+  const lr = studioBackEdgePath({ sourceX: 300, sourceY: 100, targetX: 100, targetY: 100 }, 96);
+  assert.equal(lr.path, "M 300 100 H 318 V 34 H 82 V 100 H 100", "LR route unchanged");
 });
 
 test("flag highlight maps a choice flag-set to its visible transition", () => {

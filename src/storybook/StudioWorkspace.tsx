@@ -5,6 +5,7 @@ import {
   dialogueRootsFor,
   EMPTY_STUDIO_GRAPH_FILTERS,
   studioDeepLink,
+  studioFacetValue,
   studioGraphAllowed,
   studioNodeMatchesFilters,
   storybookProjectFromSearch,
@@ -68,7 +69,7 @@ function facetsOf(node: StudioNode, children: StudioNode[]): Facets {
   const dialogueSpeakers = node.kind === "dialogue" ? children.flatMap(child => scalar(child.data.speaker)) : [];
   return {
     act: scalar(node.data.act), faction: scalar(node.data.faction), area: scalar(node.data.area),
-    speaker: [...new Set([...scalar(node.data.speaker), ...dialogueSpeakers])],
+    speaker: [...new Set([...scalar(studioFacetValue(node, "speaker")), ...dialogueSpeakers])],
   };
 }
 type OutlineEntry = { id: string; title: string; search: string; facets: Facets; children: { id: string; title: string }[] };
@@ -102,7 +103,7 @@ function buildOutline(items: Record<string, StudioNode>, flags: Record<string, S
     }
     groups.get(group)?.push({
       id: node.id, title: titleOf(node), facets: facetsOf(node, children.get(node.id) ?? []),
-      search: [node.id, titleOf(node), group, node.data.area, node.data.faction, node.data.speaker,
+      search: [node.id, titleOf(node), group, node.data.area, node.data.faction, studioFacetValue(node, "speaker"),
         ...nested.flatMap(child => [child.id, child.title])].join(" ").toLowerCase(),
       children: nested,
     });

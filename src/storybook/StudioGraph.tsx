@@ -36,13 +36,15 @@ export type StudioGraphRequest = { id: string; n: number; focus: boolean };
 type StoryFlowData = Record<string, unknown> & {
   item: StudioGraphItem;
   highlighted: boolean;
+  /** Dialogue drill-down lays out top-to-bottom, so edges enter at the top and leave at the bottom. */
+  vertical: boolean;
   onDrill: (id: string) => void;
   onBadge: (id: string) => void;
 };
 type StoryFlowNode = Node<StoryFlowData, "studio">;
 
 function StoryNode({ data, selected }: NodeProps<StoryFlowNode>) {
-  const { item, highlighted, onDrill, onBadge } = data;
+  const { item, highlighted, vertical, onDrill, onBadge } = data;
   const drill = () => { if (item.canDrill) onDrill(item.id); };
   return <div
     className={`studio-flow-node${selected ? " is-selected" : ""}${item.missing ? " is-missing" : ""}${highlighted ? " is-highlighted" : ""}`}
@@ -50,7 +52,7 @@ function StoryNode({ data, selected }: NodeProps<StoryFlowNode>) {
     data-subject-id={item.id}
     data-highlighted={highlighted || undefined}
   >
-    <Handle type="target" position={Position.Left} isConnectable={false} />
+    <Handle type="target" position={vertical ? Position.Top : Position.Left} isConnectable={false} />
     {/* The one tab stop for this node (React Flow's wrapper is not focusable): F opens its findings, Shift+Enter drills in. */}
     <button
       type="button"
@@ -88,15 +90,16 @@ function StoryNode({ data, selected }: NodeProps<StoryFlowNode>) {
       onClick={event => { event.stopPropagation(); onBadge(item.id); }}
       onDoubleClick={event => event.stopPropagation()}
     >{item.findingCount}</button>}
-    <Handle type="source" position={Position.Right} isConnectable={false} />
+    <Handle type="source" position={vertical ? Position.Bottom : Position.Right} isConnectable={false} />
   </div>;
 }
 
 const nodeTypes = { studio: StoryNode };
 
 /** A cycle's back-edge loops over the gap above both nodes instead of running through their titles. */
-function BackEdge({ sourceX, sourceY, targetX, targetY, markerEnd, label, style }: EdgeProps) {
-  const { path, labelX, labelY } = studioBackEdgePath({ sourceX, sourceY, targetX, targetY }, STUDIO_GRAPH_NODE_HEIGHT);
+function BackEdge({ sourceX, sourceY, targetX, targetY, sourcePosition, markerEnd, label, style }: EdgeProps) {
+  const { path, labelX, labelY } = studioBackEdgePath({ sourceX, sourceY, targetX, targetY }, STUDIO_GRAPH_NODE_HEIGHT, 18,
+    sourcePosition === Position.Bottom ? "TB" : "LR");
   return <BaseEdge path={path} markerEnd={markerEnd} label={label} labelX={labelX} labelY={labelY} style={style} />;
 }
 const edgeTypes = { studioBack: BackEdge };
@@ -201,10 +204,11 @@ export default function StudioGraph({ index, findings, scene, filters, selectedI
     data: {
       item,
       highlighted: Boolean(highlight?.nodeIds.has(item.id)),
+      vertical: scene.kind === "dialogue",
       onDrill,
       onBadge,
     },
-  })), [model, selectedId, highlight, onDrill, onBadge]);
+  })), [model, selectedId, highlight, onDrill, onBadge, scene.kind]);
   const edges = useMemo<Edge[]>(() => {
     const at = new Map(model.nodes.map(node => [node.id, node.position]));
     const rankdir = scene.kind === "quests" ? "LR" : "TB";
