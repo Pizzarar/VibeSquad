@@ -1401,3 +1401,81 @@ test("round 5 M1: a tiny timeoutMs with a slow cold probe times out and never sp
   assert.equal(spawns.length, 1);
   council.clearGuestCliVersionCache();
 });
+
+// idea-2923 round 6 M1: a timeout or cancel during a cold probe returns promptly, never after the probe's own deadline.
+// Both waits are raced against the deadline and the stop signal: Council Ask's warm-up and the dispatch re-probe.
+test("round 6 M1: Council Ask's warm-up returns at its deadline or stop, not after a slow probe, and never spawns", posixOnly, async () => {
+  const done = JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Answer" } }) + "\n" + JSON.stringify({ type: "turn.completed", usage: {} }) + "\n";
+  behave = (c) => { c.stdout.emit("data", done); c.emit("exit", 0); };
+  const dir = tmp("vs-codex-r6a-");
+  stubScript(dir, "codex", PROBED, `${sleepBin4()} 1.5\n`);
+  const opts = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true, guestCliEnv: { PATH: dir }, guestCliProbeTimeoutMs: 4000 };
+  const sol = { provider: "codex", model: "gpt-6.2-sol" };
+
+  // Deadline: the ask ends at about timeoutMs with a timeout record, while the probe is still running.
+  council.clearGuestCliVersionCache();
+  spawns = [];
+  let t0 = performance.now();
+  const svc = council.createCouncilAsk({ spawnImpl: fakeSpawn, timeoutMs: 100, capOpts: opts, baseHome: HOME });
+  const asked = await svc.ask({ agentId: "rn-riffbot", guest: sol, packet: "p" }, { agents: AGENTS, teams: TEAMS });
+  assert.ok(performance.now() - t0 < 700, `the ask returned at its deadline (${Math.round(performance.now() - t0)}ms)`);
+  assert.equal(asked.body.ask.status, "timeout");
+  assert.equal(council.guestSeats(opts).find(s => s.model === sol.model).pending, true, "the probe was still running");
+  await council.warmGuestSeat(sol, opts); // the late probe result still fills the cache
+  assert.equal(council.guestSeats(opts).find(s => s.model === sol.model).available, true);
+  assert.equal(spawns.length, 0, "the timed-out ask never spawned the guest");
+
+  // Stop: the ask ends at about the abort, recorded as a stop (error), not a timeout.
+  council.clearGuestCliVersionCache();
+  const stop = new AbortController();
+  setTimeout(() => stop.abort(), 50);
+  t0 = performance.now();
+  const stopSvc = council.createCouncilAsk({ spawnImpl: fakeSpawn, timeoutMs: 5000, capOpts: opts, baseHome: HOME, signal: stop.signal });
+  const stopped = await stopSvc.ask({ agentId: "rn-riffbot", guest: sol, packet: "p" }, { agents: AGENTS, teams: TEAMS });
+  assert.ok(performance.now() - t0 < 700, `the ask returned at the stop (${Math.round(performance.now() - t0)}ms)`);
+  assert.equal(stopped.body.ask.status, "error");
+  await council.warmGuestSeat(sol, opts);
+  assert.equal(spawns.length, 0, "the stopped ask never spawned the guest");
+
+  // An unavailable (not pending) seat is still refused with 403 even with a deadline already spent.
+  const off = council.createCouncilAsk({ spawnImpl: fakeSpawn, timeoutMs: 0, capOpts: { ...opts, disabledProviders: ["codex"] }, baseHome: HOME });
+  const refused = await off.ask({ agentId: "rn-riffbot", guest: sol, packet: "p" }, { agents: AGENTS, teams: TEAMS });
+  assert.equal(refused.status, 403);
+  assert.equal(spawns.length, 0);
+  council.clearGuestCliVersionCache();
+});
+
+test("round 6 M1: cancel or deadline during the dispatch re-probe returns promptly and never spawns", posixOnly, async () => {
+  for (const mode of ["cancel", "deadline"]) {
+    council.clearGuestCliVersionCache();
+    const dir = tmp("vs-codex-r6b-");
+    const fast = stubScript(dir, "codex-fast", PROBED);
+    const slow = stubScript(dir, "codex-slow", PROBED, `${sleepBin4()} 1.5\n`);
+    const bin = tmp("vs-codex-r6bbin-");
+    const link = path.join(bin, "codex");
+    symlinkSync(fast, link);
+    const base = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true, guestCliEnv: { PATH: bin }, guestCliProbeTimeoutMs: 4000 };
+    const done = JSON.stringify({ type: "item.completed", item: { type: "agent_message", text: "Answer" } }) + "\n" + JSON.stringify({ type: "turn.completed", usage: {} }) + "\n";
+    behave = (c) => { c.stdout.emit("data", done); c.emit("exit", 0); };
+    const stop = new AbortController();
+    // As in the round 4 M2 test: retarget to a slow CLI after the seat check, so runGuestCli awaits a fresh probe.
+    let reads = 0, swappedAt = 0;
+    const swapping = { ...base, get localRoutes() {
+      if (++reads === 3) { rmSync(link); symlinkSync(slow, link); swappedAt = performance.now(); if (mode === "cancel") setTimeout(() => stop.abort(), 100); }
+      return undefined;
+    } };
+    spawns = [];
+    const r = await council.runGuestSeat({ provider: "codex", model: "gpt-6.2-sol" },
+      { capOpts: swapping, spawnImpl: fakeSpawn, prompt: "x", signal: stop.signal, timeoutMs: mode === "deadline" ? 300 : 5000 });
+    const sinceSwap = performance.now() - swappedAt;
+    assert.ok(reads >= 3 && swappedAt > 0, `${mode}: the swap fired`);
+    assert.ok(sinceSwap < 700, `${mode}: returned promptly, not after the 1.5s probe (${Math.round(sinceSwap)}ms)`);
+    assert.deepEqual({ ok: r.ok, dispatched: r.dispatched, timedOut: r.timedOut }, { ok: false, dispatched: false, timedOut: mode === "deadline" }, mode);
+    assert.equal(spawns.length, 0, `${mode}: the guest never spawned`);
+    // The late probe still completes and fills the cache; still nothing spawned.
+    const late = await council.verifyGuestCli("codex", { env: { PATH: bin }, allowScript: true });
+    assert.equal(late.version, PROBED);
+    assert.equal(spawns.length, 0);
+  }
+  council.clearGuestCliVersionCache();
+});

@@ -680,7 +680,9 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   // idea-2923 M1: a version-bound route is resolved and verified here, per dispatch, before anything is staged; the
   // verified realpath is what spawns (re-checked unchanged right before the spawn), never a fresh PATH lookup.
-  const gate = await guestCliVerdictAsync(entry, capOpts ?? {});
+  // Round 6 M1: the wait is raced against the stop/deadline signal, so a cancel or timeout returns at once instead of
+  // after the probe's own deadline (the deduplicated probe keeps running and may still fill the cache).
+  const gate = await raceAbort(guestCliVerdictAsync(entry, capOpts ?? {}), signal);
   // Round 4 M2: a stop or the run deadline can fire while the probe is awaited. An abort listener added later never fires
   // for an already-aborted signal, so re-check here and again right before the spawn: a cancelled run never launches.
   signal.throwIfAborted();
@@ -782,6 +784,14 @@ function untilAborted(promise, signal) {
   let onAbort;
   const aborted = new Promise(resolve => { onAbort = resolve; signal.addEventListener("abort", onAbort, { once: true }); });
   return Promise.race([Promise.resolve(promise).catch(() => {}), aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
+/** `promise`'s value, or a rejection with `signal.reason` as soon as `signal` aborts (the listener is always removed). */
+function raceAbort(promise, signal) {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  let onAbort;
+  const aborted = new Promise((_, reject) => { onAbort = () => reject(signal.reason); signal.addEventListener("abort", onAbort, { once: true }); });
+  return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
 }
 
 /** Revalidate a seat before every run. Only registry data can select a transport, argv or URL.
@@ -947,10 +957,20 @@ export function createCouncilAsk(opts = {}) {
     if (!bot) return fail(403, "council ask: agentId is not this Squad's RiffBot");
     if (typeof input?.packet !== "string" || !input.packet.trim()) return fail(400, "packet (string) is required");
     const askStartedAt = Date.now(); // the guest deadline (runGuestSeat startedAt) covers this warm-up too
-    await warmGuestSeat(input?.guest, opts.capOpts);
+    const timeoutMs = opts.timeoutMs ?? GUEST_TIMEOUT_MS;
+    // idea-2923 round 6 M1: one deadline starts before the warm-up, and the warm-up is raced against it and the stop
+    // signal, so a timeout or cancel returns promptly instead of after the probe's own deadline. The timer is always
+    // cleared; the deduplicated probe keeps running in the background and may still fill the cache.
+    const deadline = new AbortController();
+    const warmStop = opts.signal ? AbortSignal.any([deadline.signal, opts.signal]) : deadline.signal;
+    const deadlineTimer = setTimeout(() => deadline.abort(), timeoutMs);
+    try { await untilAborted(warmGuestSeat(input?.guest, opts.capOpts), warmStop); }
+    finally { clearTimeout(deadlineTimer); }
     const seat = findSeat(input?.guest, opts.capOpts);
     if (!seat) return fail(400, "council ask: unknown guest seat (not in the provider registry)");
-    if (!seat.available) return fail(403, `council ask: ${seat.provider}/${seat.model} is not available (${seat.reason})`);
+    // Cut short while the probe still runs: the run below ends at once (its own deadline/stop has fired) and is recorded
+    // as a timeout or a stop, never spawned. Any other unavailable seat is refused as before.
+    if (!seat.available && !(seat.pending && warmStop.aborted)) return fail(403, `council ask: ${seat.provider}/${seat.model} is not available (${seat.reason})`);
     if (inFlight.has(agentId)) return fail(409, "council ask: an ask is already in flight for this RiffBot");
     inFlight.add(agentId);
     try {
@@ -964,7 +984,7 @@ export function createCouncilAsk(opts = {}) {
         const run = opts.runGuest ?? guestRunFor(seat);
         res = await run({
           prompt: buildGuestPrompt(packet, question), spawnImpl: opts.spawnImpl, fetchImpl: opts.fetchImpl,
-          timeoutMs: opts.timeoutMs ?? GUEST_TIMEOUT_MS, startedAt: askStartedAt, capOpts: opts.capOpts, signal: opts.signal, baseHome: opts.baseHome, teamId: bot.teamId, laneId: bot.laneId,
+          timeoutMs, startedAt: askStartedAt, capOpts: opts.capOpts, signal: opts.signal, baseHome: opts.baseHome, teamId: bot.teamId, laneId: bot.laneId,
         });
       } catch (e) {
         res = { ok: false, error: String(e?.message ?? e) };
