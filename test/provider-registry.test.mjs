@@ -226,3 +226,40 @@ test("the owner privacy decision applies only to the active Grok Build 4.7 Revie
     assert.match(validate(row).join(), /training or non-ZDR rows must be off/, row.id);
   }
 });
+
+test("idea-2700 I2: Claude image transport spec, its own proof, and the claude-stream-json parser id", async () => {
+  const { GUEST_EFFORT, GUEST_IMAGE_MODES, GUEST_PARSERS, PROVIDERS: REG, getGuestImageSpec, hasValidToolsOffProof } = await import("../server/provider-registry.mjs");
+  assert.deepEqual({ ...GUEST_PARSERS }, { result: "claude-json", resultStream: "claude-stream-json", events: "codex-jsonl", chat: "ollama-chat", stream: "agy-stream-json", plain: "plain-text" });
+  assert.equal(new Set(Object.values(GUEST_PARSERS)).size, 6, "parser ids stay distinct");
+  assert.deepEqual([...GUEST_IMAGE_MODES], ["stdin-stream-json"]);
+  const claude = REG.claude;
+  // Text transport is unchanged byte for byte.
+  assert.deepEqual(claude.oneShotGuest.args, ["-p", "--model", "{model}", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json", "--effort", GUEST_EFFORT]);
+  assert.equal(claude.oneShotGuest.parserKind, GUEST_PARSERS.result);
+  // The image argv is the exact one recorded in docs/conf-2700-probe/claude-images.txt (re-probe rule).
+  const spec = getGuestImageSpec(claude, "claude-opus-5-5");
+  assert.deepEqual(spec, {
+    mode: "stdin-stream-json", parserKind: "claude-stream-json",
+    args: ["-p", "--model", "{model}", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
+      "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--effort", "high"],
+  });
+  assert.ok(!spec.args.includes("--output-format") || spec.args[spec.args.indexOf("--output-format") + 1] === "stream-json");
+  spec.args.push("--x");
+  assert.equal(getGuestImageSpec(claude, "claude-opus-5-5").args.includes("--x"), false, "returns a copy");
+  assert.equal(hasValidToolsOffProof(claude), true);
+  assert.equal(hasValidToolsOffProof(claude, "images"), true);
+  assert.deepEqual(claude.oneShotToolsOff.images, { probedAt: "2026-12-19", transcriptRef: "docs/conf-2700-probe/claude-images.txt" });
+  const { readFileSync } = await import("node:fs");
+  const transcript = readFileSync(new URL(`../${claude.oneShotToolsOff.images.transcriptRef}`, import.meta.url), "utf8");
+  for (const model of ["claude-sonnet-5-5", "claude-haiku-5-5"]) {
+    const argv = getGuestImageSpec(claude, model).args.map(a => a === "{model}" ? model : a);
+    assert.ok(transcript.includes(`argv: claude ${JSON.stringify(argv)}`), `transcript records the registry argv for ${model}`);
+  }
+  assert.match(transcript, /"subtype":"init"[^\n]*"tools":\[\]/);
+  assert.doesNotMatch(transcript, /[A-Za-z0-9+/=]{200,}/, "no base64 in the transcript");
+  // Other transports declare no image spec, and an image proof alone proves nothing.
+  for (const [id, entry] of Object.entries(REG)) if (id !== "claude") assert.equal(getGuestImageSpec(entry, entry.models[0]?.id), null, id);
+  const bare = { oneShotGuest: { ...claude.oneShotGuest }, oneShotToolsOff: { images: claude.oneShotToolsOff.images } };
+  assert.equal(hasValidToolsOffProof(bare, "images"), false);
+  assert.equal(getGuestImageSpec(bare, "claude-opus-5-5"), null);
+});

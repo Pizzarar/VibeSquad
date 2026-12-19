@@ -7,6 +7,8 @@ import { isAbsolute, join, relative, sep, win32 } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
 import { loadTeamsRegistry } from "./identity.mjs";
 import * as council from "./council-ask.mjs";
+import { refuseBody } from "./request-body.mjs";
+import { AttachmentError, CONFERENCE_IMAGE_MAX_BYTES, CONFERENCE_IMAGES_MAX, createAttachmentStore, validateImage } from "./conference-attachments.mjs";
 
 export const CONFERENCE_ROOMS_KEEP = 100;
 export const CONFERENCE_ROUNDS_KEEP = 50;
@@ -291,8 +293,11 @@ function roomById(rooms, id) {
   const room = rooms.find(r => r.id === id);
   if (!room) throw new RoomError(404, "room not found");
   room.docs ??= [];
+  room.pendingImages ??= [];
   return room;
 }
+const findImage = (room, imageId) => (room.pendingImages ?? []).find(i => i.id === imageId)
+  ?? room.rounds.flatMap(r => r.images ?? []).find(i => i.id === imageId);
 const running = room => room.rounds.at(-1)?.status === "running";
 const controllers = new Map(); // keyed by server-generated round UUID
 
@@ -315,7 +320,9 @@ export function formatGraduateMessage(room) {
 }
 
 export function createConferenceRoom(opts = {}) {
-  const file = join(opts.baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"), "conference-rooms.json");
+  const home = opts.baseHome || process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
+  const file = join(home, "conference-rooms.json");
+  const attachments = createAttachmentStore(opts.attachmentsRoot || join(home, "conference-attachments"));
   function read() {
     try { return JSON.parse(readFileSync(file, "utf8")).rooms; }
     catch (e) { if (e.code === "ENOENT") return []; throw e; }
@@ -328,22 +335,29 @@ export function createConferenceRoom(opts = {}) {
     }, { fallback: { rooms: [] } });
     return room;
   }
-  function create(input) {
+  async function create(input) {
     const room = {
       id: randomUUID(), squad: required(input.squad, "squad", 128), title: "Conference",
-      archived: false, slate: "", slateFlagged: false, rounds: [], docs: [], createdAt: timestamp(),
+      archived: false, slate: "", slateFlagged: false, rounds: [], docs: [], pendingImages: [], createdAt: timestamp(),
     };
     edit(room, input, opts.capOpts);
     room.docs = launchDocs(input, room.squad, opts.resolveSquadRoot);
-    return write(rooms => {
+    let evicted;
+    const created = await write(rooms => {
       if (rooms.length >= CONFERENCE_ROOMS_KEEP) {
         const oldest = rooms.findIndex(r => !running(r));
         if (oldest < 0) throw new RoomError(409, "all rooms are running");
-        rooms.splice(oldest, 1);
+        [evicted] = rooms.splice(oldest, 1);
       }
       rooms.push(room);
       return room;
     });
+    // Eviction is the only way a room leaves, so its files go with it.
+    if (evicted) {
+      try { attachments.removeRoom(evicted.id); }
+      catch (e) { console.warn("conference attachment cleanup failed", e); }
+    }
+    return created;
   }
   function patch(id, input) {
     return write(rooms => {
@@ -402,16 +416,21 @@ export function createConferenceRoom(opts = {}) {
     const controller = new AbortController();
     controllers.set(roundId, controller);
     let room;
+    let dropped = [];
     try {
       room = await write(rooms => {
         const current = roomById(rooms, id);
         if (running(current)) throw new RoomError(409, "round in progress");
         current.lineup = validateLineup(current.lineup, opts.capOpts);
         const ts = timestamp();
+        // Staged images belong to this pitch only: move them onto the round.
+        const images = current.pendingImages;
+        current.pendingImages = [];
         current.rounds.push({
           roundId, ts, seatStartedAt: ts, owner, status: "running", replies: [],
-          slateAfter: current.slate, slateParseOk: false,
+          slateAfter: current.slate, slateParseOk: false, ...(images.length ? { images } : {}),
         });
+        dropped = current.rounds.slice(0, -CONFERENCE_ROUNDS_KEEP);
         current.rounds = current.rounds.slice(-CONFERENCE_ROUNDS_KEEP);
         return current;
       });
@@ -419,6 +438,7 @@ export function createConferenceRoom(opts = {}) {
       controllers.delete(roundId);
       throw error;
     }
+    attachments.remove(id, dropped.flatMap(r => r.images ?? []));
     const done = relay(room, controller);
     // HTTP callers detach here. Observe even a failure to persist the stop.
     done.catch(error => console.warn("conference relay cleanup failed", error));
@@ -482,6 +502,59 @@ export function createConferenceRoom(opts = {}) {
     }
     return { room, round: room.rounds.find(r => r.roundId === roundId) };
   }
+  /** Stage one owner image for the next pitch. Bytes are validated before anything touches disk. */
+  async function addImage(id, { mime: contentType, name, bytes }) {
+    const mime = validateImage(contentType, bytes);
+    const before = roomById(read(), id);
+    if (before.pendingImages.length >= CONFERENCE_IMAGES_MAX) throw new RoomError(400, `at most ${CONFERENCE_IMAGES_MAX} images per pitch`);
+    const image = attachments.save(id, { mime, name, bytes });
+    let room;
+    try {
+      room = await write(rooms => {
+        // Re-check under the lock: the room may have been evicted or filled while the file was written.
+        const current = roomById(rooms, id);
+        if (current.pendingImages.length >= CONFERENCE_IMAGES_MAX) throw new RoomError(400, `at most ${CONFERENCE_IMAGES_MAX} images per pitch`);
+        current.pendingImages.push(image);
+        return current;
+      });
+    } catch (error) {
+      attachments.remove(id, [image]);
+      throw error;
+    }
+    // Orphan sweep. Skip it unless the fresh list is a well-formed room array holding the room just written:
+    // never sweep from a missing, truncated or malformed read.
+    try {
+      const rooms = read();
+      if (Array.isArray(rooms) && rooms.every(r => typeof r?.id === "string") && rooms.some(r => r.id === id)) {
+        attachments.sweep(rooms.map(r => r.id));
+      }
+    }
+    catch (e) { console.warn("conference attachment sweep failed", e); }
+    return { room, image };
+  }
+
+  async function removeImage(id, imageId) {
+    let image;
+    const room = await write(rooms => {
+      const current = roomById(rooms, id);
+      const index = current.pendingImages.findIndex(i => i.id === imageId);
+      if (index < 0) {
+        if (findImage(current, imageId)) throw new RoomError(409, "image was already sent with a pitch");
+        throw new RoomError(404, "image not found");
+      }
+      [image] = current.pendingImages.splice(index, 1);
+      return current;
+    });
+    attachments.remove(id, [image]);
+    return { room };
+  }
+
+  function readImage(id, imageId) {
+    const image = findImage(roomById(read(), id), imageId);
+    if (!image) throw new RoomError(404, "image not found");
+    return { image, bytes: attachments.read(id, image) };
+  }
+
   function graduationRoom(id) {
     const room = roomById(read(), id);
     if (running(room)) throw new RoomError(409, "round in progress");
@@ -511,7 +584,7 @@ export function createConferenceRoom(opts = {}) {
         roundCount: rounds.length, status: rounds.at(-1)?.status,
       }));
   }
-  return { changeDoc, create, graduate, get: id => roomById(read(), id), list, patch, round, startRound, stop };
+  return { addImage, changeDoc, create, graduate, get: id => roomById(read(), id), list, patch, readImage, removeImage, round, startRound, stop };
 }
 
 export async function handleConference(req, res, ctx) {
@@ -523,10 +596,12 @@ export async function handleConference(req, res, ctx) {
   const detail = /^rooms\/([\w-]+)$/.exec(path);
   const docs = /^rooms\/([\w-]+)\/docs(?:\/([\w-]+))?$/.exec(path);
   const graduate = /^rooms\/([\w-]+)\/graduate$/.exec(path);
+  const images = /^rooms\/([\w-]+)\/attachments(?:\/([\w-]+))?$/.exec(path);
   const action = /^(?:rooms\/)?([\w-]+)\/(round|stop)$/.exec(path);
-  if (path !== "rooms" && !detail && !docs && !action && !graduate) return fail(404, "unknown conference route");
+  if (path !== "rooms" && !detail && !docs && !action && !graduate && !images) return fail(404, "unknown conference route");
   const service = ctx.service ?? createConferenceRoom({ capOpts: ctx.capOpts, resolveSquadRoot: ctx.resolveSquadRoot });
   try {
+    if (images) return await handleImages(req, res, ctx, service, images[1], images[2], searchParams);
     if (req.method === "GET" && path === "rooms") {
       return ok({ rooms: service.list({ squad: searchParams.get("squad"), includeArchived: searchParams.get("includeArchived") === "1" }) });
     }
@@ -547,8 +622,40 @@ export async function handleConference(req, res, ctx) {
     }
     return ok({ room: detail ? await service.patch(detail[1], body) : await service.create(body) });
   } catch (e) {
-    if (e instanceof RoomError) return fail(e.status, e.message);
+    if (e instanceof RoomError || e instanceof AttachmentError) return fail(e.status, e.message);
     console.warn("conference request failed", e);
     return fail(500, "conference request failed");
   }
+}
+
+// POST rooms/:id/attachments?name=<n> (raw body), GET/DELETE rooms/:id/attachments/:imageId.
+async function handleImages(req, res, ctx, service, roomId, imageId, searchParams) {
+  if (!imageId) {
+    if (req.method !== "POST") return ctx.sendJson(res, 405, { ok: false, error: "method not allowed" });
+    if (Number(req.headers["content-length"]) > CONFERENCE_IMAGE_MAX_BYTES) {
+      ctx.sendJson(res, 413, { ok: false, error: "image too large (3.75 MiB max)" });
+      return refuseBody(req, CONFERENCE_IMAGE_MAX_BYTES);
+    }
+    if (typeof ctx.readRawBody !== "function") return ctx.sendJson(res, 500, { ok: false, error: "raw body reader unavailable" });
+    let bytes;
+    try { bytes = await ctx.readRawBody(req, CONFERENCE_IMAGE_MAX_BYTES); }
+    catch (e) {
+      return e?.status === 413 ? ctx.sendJson(res, 413, { ok: false, error: "image too large (3.75 MiB max)" })
+        : ctx.sendJson(res, 400, { ok: false, error: "could not read image body" });
+    }
+    const added = await service.addImage(roomId, { mime: req.headers["content-type"], name: searchParams.get("name"), bytes });
+    return ctx.sendJson(res, 200, { ok: true, ...added });
+  }
+  if (req.method === "DELETE") return ctx.sendJson(res, 200, { ok: true, ...await service.removeImage(roomId, imageId) });
+  if (req.method !== "GET") return ctx.sendJson(res, 405, { ok: false, error: "method not allowed" });
+  const { image, bytes } = service.readImage(roomId, imageId);
+  res.writeHead(200, {
+    "Content-Type": image.mime,
+    "Content-Length": bytes.length,
+    "X-Content-Type-Options": "nosniff",
+    "Content-Disposition": `inline; filename="${image.id}"`,
+    "Content-Security-Policy": "default-src 'none'; sandbox",
+    "Cache-Control": "private, no-cache",
+  });
+  res.end(bytes);
 }
