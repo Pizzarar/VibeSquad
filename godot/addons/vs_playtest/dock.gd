@@ -2,6 +2,7 @@ extends PanelContainer
 ## F4 chat and review. Plain and readable first (18 px base font x ui_scale); the only flourish is the header gradient + bug button.
 ## The owner of this node (vs_playtest.gd) drives polling; the dock only renders and emits.
 
+signal bucket_changed(bucket: String)
 signal intent_changed(mode: String, label: String, color: Color)
 signal bug_pressed
 signal reply_submitted(text: String)
@@ -44,6 +45,9 @@ var _send: Button
 const IntentToggle := preload("res://addons/vs_playtest/intent_toggle.gd")
 var _intent_toggle := IntentToggle.new()
 var intent := "apply"
+const BucketToggle := preload("res://addons/vs_playtest/bucket_toggle.gd")
+var _bucket_toggle := BucketToggle.new()
+var bucket := "change"
 var _header: PanelContainer
 var _pair_row: HBoxContainer
 var _pair_code: LineEdit
@@ -149,6 +153,9 @@ func _init() -> void:
 	_intent_toggle.selected.connect(set_intent)
 	chat.add_child(_intent_toggle)
 	_update_intent_toggle()
+	_bucket_toggle.selected.connect(set_bucket)
+	chat.add_child(_bucket_toggle)
+	_bucket_toggle.display(bucket)
 
 	var row := HBoxContainer.new()
 	chat.add_child(row)
@@ -175,6 +182,12 @@ func set_intent(mode: String) -> void:
 	intent = mode
 	_update_intent_toggle()
 	intent_changed.emit(intent, intent_label(), intent_color())
+
+
+func set_bucket(value: String) -> void:
+	bucket = BucketToggle.normalize(value)
+	_bucket_toggle.display(bucket)
+	bucket_changed.emit(bucket)
 
 
 func intent_label() -> String:

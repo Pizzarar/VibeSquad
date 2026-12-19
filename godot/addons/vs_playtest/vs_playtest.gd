@@ -113,6 +113,9 @@ func _ready() -> void:
 	_dock.intent_changed.connect(_overlay.set_intent_display)
 	_overlay.intent_selected.connect(_dock.set_intent)
 	_dock.intent_changed.connect(_on_intent_changed)
+	_dock.bucket_changed.connect(_overlay.set_bucket_display)
+	_overlay.bucket_selected.connect(_dock.set_bucket)
+	_dock.bucket_changed.connect(_on_bucket_changed)
 	_dock.draft_changed.connect(_on_dock_draft_changed)
 	_overlay.draft_changed.connect(_on_overlay_draft_changed)
 	_load_dock_state()
@@ -252,6 +255,7 @@ func _review_action(action: String, encounter: Dictionary) -> void:
 	if action == "flag":
 		var body := Payload.build(_team_id, "Flag %s · %s" % [ref, encounter["label"]], Payload.new_uuid(), {}, _telemetry("", null), _dock.intent)
 		body["telemetry"]["reviewPosition"] = _dock_state["reviewPosition"].duplicate()
+		body["telemetry"]["bucket"] = _dock.bucket
 		if not version.is_empty():
 			body["telemetry"]["versionId"] = version
 		result = await _client.send_report(body)
@@ -348,6 +352,7 @@ func start_capture() -> void:
 func _capture_flow() -> void:
 	var generation := _team_generation
 	_overlay.set_intent_display(_dock.intent, _dock.intent_label(), _dock.intent_color())
+	_overlay.set_bucket_display(_dock.bucket)
 	_overlay.begin_pick()
 	var pick: Array = await _overlay.pick_done
 	if generation != _team_generation or not bool(pick[0]):
@@ -378,6 +383,7 @@ func _capture_flow() -> void:
 	var team_id := _team_id
 	var draft: String = _dock_state["draft"]
 	var body := Payload.build(team_id, str(note[1]), Payload.new_uuid(), shot, tel, _dock.intent)
+	body["telemetry"]["bucket"] = _dock.bucket # read at send time: it can change while the note is typed
 	var position: Dictionary = {}
 	for key: String in _dock_state["reviewPosition"]:
 		var ref: String = _dock_state["reviewPosition"][key]
@@ -413,12 +419,19 @@ func _load_dock_state() -> void:
 	_dock_state = dock_state_store.load_state(_team_id)
 	_cursor = _dock_state["threadAfter"]
 	_dock.set_intent(_dock_state["mode"])
+	_dock.set_bucket(_dock_state["bucket"])
 	_dock.set_draft(_dock_state["draft"])
 
 
 func _save_dock_state() -> void:
 	if _dock != null and not _team_id.is_empty():
 		dock_state_store.save_state(_team_id, _dock_state)
+
+
+func _on_bucket_changed(value: String) -> void:
+	if _dock_state["bucket"] != value:
+		_dock_state["bucket"] = value
+		_save_dock_state()
 
 
 func _on_intent_changed(_mode: String, _label: String, _color: Color) -> void:
@@ -487,6 +500,7 @@ func _telemetry(cursor_node: String, point: Variant) -> Dictionary:
 		"seed": _adapter.get_seed() if _adapter != null else "",
 		"adapter": info,
 		"buildHash": _build_hash(),
+		"buildId": OS.get_environment("VS_BUILD_ID").strip_edges(),
 		"engine": Engine.get_version_info().get("string", ""),
 		"platform": OS.get_name(),
 		"logLines": _logs.last_lines(Payload.LOG_LINES_MAX),
