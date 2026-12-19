@@ -56,7 +56,7 @@ const gitFor = (merges) => (args) => {
   }
   return '';
 };
-const usage = (h, merges) => { clearUsageCache(); return getUsage({ home: h, git: gitFor(merges), laneCodes: { usa: 'usage' }, usageReview: { suppressSchedule: true } }); };
+const usage = (h, merges, now) => { clearUsageCache(); return getUsage({ home: h, git: gitFor(merges), laneCodes: { usa: 'usage' }, usageReview: { suppressSchedule: true }, ...(now ? { now: () => now } : {}) }); };
 const pass = (c) => `PASS 0/0/0 ${SHA(c).slice(0, 8)}`;
 const fail = (c) => `FAIL 1/0/0 ${SHA(c).slice(0, 8)}`;
 const cd = (n) => `cd /home/x/.vibesquad/worktrees/EFI/${n} && git status`;
@@ -194,4 +194,42 @@ test('usa-128 r2: split-inexact tokens are reported, not clamped away', () => {
   assert.equal(si.ok, true);
   assert.equal(si.splitInexactInputTokens, 50);
   assert.equal(si.splitInexactPct, 33.33);
+});
+
+// usa-128 r3: real on-disk worktree dirs (liveWorktree uses existsSync) and the lane-proximity guard.
+const realWt = (h, n) => { const d = path.join(h, 'worktrees', 'EFI', n); fs.mkdirSync(d, { recursive: true }); return d; };
+const withExit = (text) => text + JSON.stringify({ seq: 99, ts: T0 + 5 * MIN, type: 'exit', code: 0 }) + '\n';
+
+test('usa-128 r3 H1: exited unmerged run in a lingering real worktree is abandoned once stale; recent stays inFlight', () => {
+  const h = tmp();
+  const wt = realWt(h, 'unit-live');
+  const dir = path.join(h, 'runner', 'agents');
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, 'old-exited.jsonl'), withExit(run({ ts: T0 + 20 * MIN, cwd: wt, usage: [9, 0, 0, 1] })));
+  const m = [{ m: 'a', b: 'b', unit: 'unit-z', ms: T0 }]; // oldest merge precedes the run, so it is not outsideWindow
+  const stale = usage(h, m, T0 + 10 * 86400_000).acceptedUnitAccounting.attempts.buckets;
+  assert.equal(stale.abandoned.roles.implement.runs, 1);
+  assert.ok(!stale.inFlight || !stale.inFlight.roles?.implement?.runs);
+  const fresh = usage(h, m, T0 + 21 * MIN + 3600_000).acceptedUnitAccounting.attempts.buckets;
+  assert.equal(fresh.inFlight.roles.implement.runs, 1);
+  assert.ok(!fresh.abandoned || !fresh.abandoned.roles?.implement?.runs);
+});
+
+test('usa-128 r3 M1/M2: main-checkout worker is never credited by lane proximity without squad evidence; ambiguity stays unassigned', () => {
+  const h = home({
+    // squad-less main-checkout implementer finishing right before the lane's merge: old rule credited it to unit-p
+    'p-impl': run({ ts: T0, cwd: MAIN, usage: [50, 0, 0, 5] }),
+    // tagged team but two merges in its 12h window (lane-steal risk): unassigned
+    'q-impl': run({ ts: T0 + 3 * 3600_000, cwd: MAIN, labels: { team: 'sq' }, usage: [70, 0, 0, 7] }),
+  });
+  const m = [
+    { m: 'e', b: 'f', unit: 'unit-q2', ms: T0 + 5 * 3600_000 },
+    { m: 'c', b: 'd', unit: 'unit-q1', ms: T0 + 4 * 3600_000 },
+    { m: 'a', b: 'b', unit: 'unit-p', ms: T0 + 60 * MIN },
+  ];
+  const acc = usage(h, m, T0 + 86400_000).acceptedUnitAccounting;
+  for (const r of acc.unitRows) assert.ok(!r.claimBasis['lane-proximity'], `${r.unit} must not carry a proximity claim`);
+  for (const n of ['unit-q1', 'unit-q2']) assert.equal(acc.unitRows.find((r) => r.unit === n).roles.implement?.runs ?? 0, 0); // two merges in window: no steal
+  assert.equal(acc.reconcile.ok, true);
+  assert.ok(acc.coverage.windowed.unassignedTokens >= 77);
 });

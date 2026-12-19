@@ -3581,12 +3581,6 @@ function tipPassOf(branchShas, verdicts, subject = "") {
   return { tip, tipPass: false, gated, reason: verdicts.length ? "verdict-not-on-tip" : "no-verdict" };
 }
 
-/** usa-128 r2: the unit's worktree dir no longer exists although its parent (the repo's worktree root) does. `vs worktree sweep` only removes
- * merged worktrees, so this marks a merge without a visible merge commit (squash / plain commit). Unknown (false) when the root is not on this machine. */
-function worktreeSwept(cwd) {
-  try { const p = String(cwd ?? ""); const root = dirname(p); return !!p && root !== p && existsSync(root) && !existsSync(p); } catch { return false; }
-}
-
 /** usa-128 E1: claims joining agent runs to merged units, then the pure accounting (usage-accounting.mjs). Reads only the per-request
  * indexes; every run can win at most one claim there, so no usage event is counted twice. */
 function buildAcceptedUnitAccountingFor({ merged, agents, workerIndex, acctExtras, rows, aggAgents, scoped, nowMs, logTokens, ledgerNames }) {
@@ -3641,9 +3635,10 @@ function buildAcceptedUnitAccountingFor({ merged, agents, workerIndex, acctExtra
     if (a.role !== "worker" || claimed.has(a.agentId) || isWorktreeCwd(a.cwd) || a.createdAt === null || a.createdAt === undefined || !a.lane) continue;
     const role = a.jobKind === "implementer" ? "implement" : a.jobKind === "reviewer" ? "review" : a.jobKind === "digest" ? "digest" : null;
     if (!role) continue;
-    const l = lanesU.get(`${a.team ?? ""}|${a.lane}`) ?? lanesU.get(`|${a.lane}`);
-    const hit = l?.find((m) => m.ms >= a.createdAt);
-    if (hit && hit.ms - a.createdAt <= PROXIMITY_MS) add(hit.sha, { agentId: a.agentId, role, basis: "lane-proximity" });
+    if (!a.team) continue; // usa-128 r3: no squad evidence -> never guessed (lane ids repeat across Squads)
+    const l = lanesU.get(`${a.team}|${a.lane}`);
+    const inWin = (l ?? []).filter((m) => m.ms >= a.createdAt && m.ms - a.createdAt <= PROXIMITY_MS);
+    if (inWin.length === 1) add(inWin[0].sha, { agentId: a.agentId, role, basis: "lane-proximity" }); // same squad + a unique merge in the window; ambiguity stays unassigned
   }
   // worker runs in a worktree whose unit name never merged: explained buckets. Only `abandoned` is numerator.
   const oldestBySquad = new Map();
@@ -3675,7 +3670,8 @@ function buildAcceptedUnitAccountingFor({ merged, agents, workerIndex, acctExtra
     const floorMs = oldestBySquad.get(a.team ?? "") ?? oldestAny;
     const bare = name.replace(/^unit-/, "");
     let bucket = "abandoned";
-    if (((a.lastTs ?? start ?? 0) >= nowMs - IN_FLIGHT_MS && !a.exited) || liveWorktree(a.cwd)) bucket = "inFlight"; // active, or its worktree still exists on disk (an open unit, not swept)
+    const recent = (a.lastTs ?? start ?? 0) >= nowMs - IN_FLIGHT_MS;
+    if (recent && (!a.exited || liveWorktree(a.cwd))) bucket = "inFlight"; // usa-128 r3: active within 48h, or exited recently with its worktree still on disk; an old exited run is abandoned even if the dir lingers
     else if (ledgerNames?.has(name) || ledgerNames?.has(bare) || ledgerNames?.has(`unit-${bare}`)) bucket = "outsideWindow"; // merged per the durable ledger, its merge rolled off the git log
     else if (DOCS_PLAIN_RE.test(name) || logTokens?.has(name) || logTokens?.has(bare) || logTokens?.has(`unit-${bare}`) || (bare.length >= 8 && hasPrefixToken(`${bare}-`))) bucket = "plainCommit"; // docs / plain-commit / merged under another or an integration name: the log names it
     else if (start === null || start < floorMs || !Number.isFinite(floorMs)) bucket = "outsideWindow"; // started before the git log's oldest merge: the merge may be out of window
