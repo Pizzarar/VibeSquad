@@ -9,6 +9,7 @@ import { loopLagStats } from "../runner/loop-lag.mjs";
 import { fetchTesterTimeline, handleRunnerApi, sanitizeTesterInput, sendTesterInput, stampTesterText, testerTeamRecords } from "./runner-api.mjs";
 import { appendTesterThreadLine, isOwnerPlaytestCard, isTesterCard, OWNER_PLAYTEST_SOURCE, readTesterThread, testerThreadLines } from "./tester-thread.mjs";
 import { resolveVersionIdByCommit } from "./playtest-version-lookup.mjs";
+import { fileRiffHit, sanitizeBucket, sanitizeBuildId } from "./riff-hit.mjs";
 import { forceRestartRunner, unstick } from "./unstick.mjs";
 import { tailLines } from "./log-tail.mjs";
 import { handleSchedulesApi } from "./schedules.mjs";
@@ -3191,7 +3192,7 @@ export const TESTER_TELEMETRY_MAX_BYTES = 65536;
 export const TESTER_LOG_LINES_MAX = 200;
 const TESTER_TELEMETRY_MAX_DEPTH = 16;
 const TESTER_RESERVED_KEYS = new Set(["__proto__", "constructor", "prototype"]);
-const TESTER_TELEMETRY_KNOWN = new Set(["clickedPoint", "cursorNode", "scene", "state", "buildHash", "versionId", "logLines", "seed", "adapter", "viewport", "engine", "platform", "intent", "recentActions", "lastFocusedNode"]);
+const TESTER_TELEMETRY_KNOWN = new Set(["clickedPoint", "cursorNode", "scene", "state", "buildHash", "versionId", "logLines", "seed", "adapter", "viewport", "engine", "platform", "intent", "recentActions", "lastFocusedNode", "bucket", "buildId"]);
 
 /** A forward-compat telemetry value as clean JSON: prototype keys dropped at every depth, control chars out, no non-finite numbers. */
 function cleanTelemetryJson(v, depth = 0) {
@@ -3252,6 +3253,10 @@ export function sanitizeTesterTelemetry(src, { keepUnknown = false } = {}) {
     if (lines.length) out.logLines = lines;
   }
   if (t.intent === "note" || t.intent === "apply") out.intent = t.intent;
+  const bucket = sanitizeBucket(t.bucket);
+  if (bucket) out.bucket = bucket;
+  const buildId = sanitizeBuildId(t.buildId);
+  if (buildId) out.buildId = buildId;
   if (str(t.lastFocusedNode)) {
     const path = clipTelemetry(t.lastFocusedNode, 300).slice(0, 300);
     if (path) out.lastFocusedNode = path;
@@ -3286,6 +3291,8 @@ function testerReportMarkdown(caller, text, tel) {
   if (tel.state) facts.push(`- State: ${tel.state}`);
   if (tel.buildHash) facts.push(`- Build: ${tel.buildHash}`);
   if (tel.versionId) facts.push(`- Version: ${tel.versionId}`);
+  if (tel.bucket) facts.push(`- Bucket: ${tel.bucket}`);
+  if (tel.buildId) facts.push(`- BuildId: ${tel.buildId}`);
   if (tel.seed) facts.push(`- Seed: ${tel.seed}`);
   if (tel.engine) facts.push(`- Engine: ${tel.engine}`);
   if (tel.platform) facts.push(`- Platform: ${tel.platform}`);
@@ -3479,6 +3486,7 @@ async function handleTesterReport(req, res, { rootDir, caller, backend, delivery
     const home = process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad");
     const versionId = await resolveVersionIdByCommit(home, String(team.id).toLowerCase(), telemetry.buildHash, submittedTelemetry.versionId);
     if (versionId) telemetry.versionId = versionId;
+    else delete telemetry.versionId; // only a server-resolved ready version may supply the hit sha
     if (!clientReportId) return sendJson(res, 200, await fileTesterReport({ caller, team, laneId, text, telemetry, shot, rootDir, backend, deliveryClient }));
     // Idempotent resend: scoped to (caller.id, teamId, clientReportId), so one tester can never probe another's ids.
     // PTO-B1: the owner's key has another shape (4 items), so it can never collide with a tester device's key; PTO-B1b: it
@@ -3520,6 +3528,9 @@ async function fileTesterReport({ caller, team, laneId, text, telemetry, shot, r
       out.screenshotError = redactTester(e?.message ?? e);
     }
   }
+  // Riff-and-Return R1: also an open preview hit (sha from versionId->commit, else buildHash; none when unknown). Never fails the
+  // report; the screenshot is referenced only once its attachment succeeded.
+  await fileRiffHit({ home: process.env.VIBESQUAD_HOME || join(homedir(), ".vibesquad"), project: String(team.id).toLowerCase(), text, tel: telemetry, card, shot: out.screenshotAttached ? shot : null });
   if (card.intent === "note") {
     await appendTesterNote(caller, card);
     return { ...out, delivered: false, threadAgentId: null };
