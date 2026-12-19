@@ -356,7 +356,8 @@ test("lead: a handoff already under way (packet prompted) is not compacted", asy
 });
 
 test("lead: the stage write after a failed attempt keeps the attempt labels (runner merges labels; no stale clear)", async () => {
-  const { r, w } = setup("fail");
+  // idea-2912: a timed-out attempt stays counted (the /compact turn may still land); a send failure is rolled back (next test).
+  const { r, w } = setup("timeout", { timeoutMs: 150 });
   r.agents.set("rn-l", lead("rn-l", { [COMPACTED_AT]: "", [COMPACT_STAGE_LABEL]: "", [COMPACT_COUNT_LABEL]: "2" }));
   await step(r, "rn-l", FLAG + 5, () => r.agents.get("rn-l").labels["handoff-nudged"] === "1" && !compactPending.has("rn-l"));
   const l = r.agents.get("rn-l").labels;
@@ -364,6 +365,19 @@ test("lead: the stage write after a failed attempt keeps the attempt labels (run
   assert.equal(l[COMPACT_STAGE_LABEL], String(FLAG));
   assert.equal(l[COMPACT_COUNT_LABEL], "3");
   assert.equal(l["handoff-nudged"], "1");
+  w.stop();
+});
+
+test("idea-2912: a lead compaction that never ran (send failed) keeps the crossing's stage but not the count or compacted stamp", async () => {
+  const { r, w } = setup("fail");
+  r.agents.set("rn-l", lead("rn-l", { [COMPACTED_AT]: "", [COMPACT_STAGE_LABEL]: "", [COMPACT_COUNT_LABEL]: "2" }));
+  await step(r, "rn-l", FLAG + 5, () => r.agents.get("rn-l").labels["handoff-nudged"] === "1" && !compactPending.has("rn-l"));
+  const l = r.agents.get("rn-l").labels;
+  assert.equal(l[COMPACTED_AT], "", "no compacted stamp for an attempt that never ran");
+  assert.equal(l[COMPACT_STAGE_LABEL], String(FLAG), "loop guard kept: this crossing is not retried");
+  assert.equal(l[COMPACT_COUNT_LABEL], "2", "the failed attempt is not counted toward the life cap");
+  await step(r, "rn-l", FLAG + 9);
+  assert.equal(compacts(r).length, 1);
   w.stop();
 });
 
