@@ -2,6 +2,7 @@
 // A real node child running test/fixtures/fake-acp-guest.mjs stands in for `grok agent stdio` (never the real CLI).
 import "./setup/hermetic.mjs";
 import test from "node:test";
+import { EventEmitter } from "node:events";
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
@@ -210,7 +211,6 @@ test("M2b: a healthy usage reading does not override a persistent manual cap; us
 
 test("M4b: the throwaway dir survives until the child closes; an expired wait leaves it and logs", async () => {
   const { runGuestAcp } = await import("../server/guest-acp.mjs");
-  const { EventEmitter } = await import("node:events");
   const { PassThrough } = await import("node:stream");
   const entry = PROVIDERS.grok;
   const mk = (closeAfterMs) => () => {
@@ -327,6 +327,13 @@ test("same-chunk: a mode update right behind the session/new reply is not droppe
   assert.equal(facts(b).some((f) => f.mode === "ask"), true, "set_mode ask sent because the newest update said default");
 });
 
+test("mode evidence from initialize does not count: session/new omits mode => set_mode is sent", async () => {
+  const out = path.join(work, "initmode.jsonl");
+  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("initmode", out), capOpts: base, timeoutMs: 8000 });
+  assert.equal(r.ok, true, r.error);
+  assert.equal(facts(out).some((f) => f.mode === "ask"), true, "set_mode ask sent");
+});
+
 test("canary is bound to the ask mode and launch command", () => {
   const e = PROVIDERS.grok;
   assert.deepEqual(getAllowedGuestTools(e, "grok-sub/grok-4.7"), ["read_file"]);
@@ -335,7 +342,11 @@ test("canary is bound to the ask mode and launch command", () => {
   assert.equal(getAllowedGuestTools(withSpec({ args: ["agent", "stdio", "--yolo"] }), "grok-sub/grok-4.7"), null);
   assert.equal(getAllowedGuestTools(withSpec({ cli: "other" }), "grok-sub/grok-4.7"), null);
   assert.equal(getAllowedGuestTools({ ...e, guestCanary: { ...e.guestCanary, mode: undefined } }, "grok-sub/grok-4.7"), null);
-  assert.equal(getAllowedGuestTools({ ...e, guestCanary: { ...e.guestCanary, command: "x" } }, "grok-sub/grok-4.7"), null);
+  assert.equal(getAllowedGuestTools({ ...e, guestCanary: { ...e.guestCanary, executable: "x" } }, "grok-sub/grok-4.7"), null);
+  // argument boundaries: ["agent stdio"] must not match the canary for ["agent","stdio"]
+  assert.equal(getAllowedGuestTools(withSpec({ args: ["agent stdio"] }), "grok-sub/grok-4.7"), null);
+  assert.equal(getAllowedGuestTools(withSpec({ args: ["stdio", "agent"] }), "grok-sub/grok-4.7"), null);
+  assert.equal(getAllowedGuestTools({ ...e, guestCanary: { ...e.guestCanary, args: ["agent stdio"] } }, "grok-sub/grok-4.7"), null);
   assert.equal(getAllowedGuestTools({ ...e, guestCanary: { probedAt: "a", transcriptRef: "b", summary: "c" } }, "grok-sub/grok-4.7"), null);
 });
 
@@ -365,8 +376,26 @@ test("cleanup: abort kill already took the tree (tree-kill reports failed, nothi
   const gone = { platform: "linux", killImpl: () => { const e = new Error("gone"); e.code = "ESRCH"; throw e; }, posix: { aliveImpl: () => false, readTable: () => [], selfPid: 1 } };
   assert.equal(await reapChild(child, { closeWaitMs: 300, treeOpts: gone }), true);
   // still alive after a failed kill => not confirmed
-  const stuck = { platform: "win32", spawnImpl: () => { const k = new (require_events())(); k.unref = () => {}; setTimeout(() => k.emit("close", 1), 5); return k; }, posix: { aliveImpl: () => true } };
+  const stuck = { platform: "win32", spawnImpl: () => { const k = new (EventEmitter)(); k.unref = () => {}; setTimeout(() => k.emit("close", 1), 5); return k; }, posix: { aliveImpl: () => true } };
   assert.equal(await reapChild(child, { closeWaitMs: 300, treeOpts: stuck }), false);
+  // win32, leader exited: taskkill exit 5 (denied) and 128 (leader not found) are never confirmation
+  for (const code of [5, 128]) {
+    const w = { platform: "win32", spawnImpl: () => { const k = new EventEmitter(); k.unref = () => {}; setTimeout(() => k.emit("close", code), 5); return k; } };
+    assert.equal(await reapChild(child, { closeWaitMs: 300, treeOpts: w }), false, `taskkill ${code}`);
+  }
 });
-import { EventEmitter } from "node:events";
-function require_events() { return EventEmitter; }
+
+test("cleanup: abort + teardown share ONE tree kill; unconfirmed kill leaves the scratch dir", async () => {
+  const kills = [];
+  const treeOpts = { platform: "win32", spawnImpl: (...a) => { kills.push(a); const k = new EventEmitter(); k.unref = () => {}; setTimeout(() => k.emit("close", 128), 5); return k; } };
+  const { runGuestAcp } = await import("../server/guest-acp.mjs");
+  const root = path.join(work, "one-teardown"); mkdirSync(root, { recursive: true });
+  const ac = new AbortController(); setTimeout(() => ac.abort(new Error("stop")), 100);
+  const logs = [];
+  const spawnImpl = () => { const c = new EventEmitter(); c.pid = 4242; c.exitCode = 0; c.stdin = { write() {}, on() {} }; c.stdout = new EventEmitter(); c.stderr = new EventEmitter(); return c; };
+  await assert.rejects(runGuestAcp(PROVIDERS.grok, "grok-sub/grok-4.7", { prompt: "x", spawnImpl, signal: ac.signal, tmpRoot: root, treeOpts, closeWaitMs: 300, log: (e) => logs.push(e), loginCheck: () => {} }), /stop/);
+  assert.equal(kills.length, 1, "one taskkill, not abort + teardown");
+  assert.ok(logs.includes("cleanup-deferred"));
+  assert.ok(readdirSync(root).some((d) => d.startsWith("vs-guest-acp-")), "dir left in place");
+});
+

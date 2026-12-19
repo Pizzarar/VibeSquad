@@ -8,7 +8,7 @@ const note = (o) => process.env.FAKE_OUT && appendFileSync(process.env.FAKE_OUT,
 let sessionId = "s1", permId = null, promptId = null;
 for await (const line of readline.createInterface({ input: process.stdin })) {
   const m = JSON.parse(line);
-  if (m.method === "initialize") out({ id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  if (m.method === "initialize") out({ id: m.id, result: { protocolVersion: 1, agentCapabilities: {}, ...(mode === "initmode" ? { modes: { currentModeId: "ask" } } : {}) } });
   else if (m.method === "session/new") {
     note({ cwd: process.cwd(), paramsCwd: m.params.cwd, mcpServers: m.params.mcpServers });
     if (mode === "junk") process.stdout.write('null\n42\n"x"\n[]\ntrue\n');

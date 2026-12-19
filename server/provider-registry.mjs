@@ -148,19 +148,22 @@ export function hasValidToolsOffProof(entry) {
   return Array.isArray(tools) && (tools.length === 0 || (tools.length === 1 && tools[0] === "search_web"));
 }
 
-export function guestLaunchCommand(entry) {
+/** Launch identity as separate fields: argument boundaries are kept (["agent","stdio"] != ["agent stdio"]). */
+export function guestLaunch(entry) {
   const spec = entry?.oneShotGuest;
-  return [spec?.cli ?? entry?.cli, ...(spec?.args ?? [])].join(" ");
+  return { executable: spec?.cli ?? entry?.cli, args: [...(spec?.args ?? [])] };
 }
 
 /** An ACP guest (kind "acp") is not tools-off: it runs read-only (ask mode, every permission denied) and its record is a
  * canary, not a tools-off proof. Read scope is unconfined; the owner accepted that for read-only roles (12-18). */
 export function hasValidGuestCanary(entry) {
   const c = entry?.guestCanary;
-  if (!c || typeof c !== "object" || !["probedAt", "transcriptRef", "summary", "mode", "command"].every(k => typeof c[k] === "string" && c[k].trim())) return false;
+  if (!c || typeof c !== "object" || !["probedAt", "transcriptRef", "summary", "mode", "executable"].every(k => typeof c[k] === "string" && c[k].trim())) return false;
   // Bound to the probed setup: a changed ask mode or launch command invalidates the canary until it is re-probed.
   const spec = entry?.oneShotGuest;
-  return spec?.kind !== "acp" || (c.mode === spec.mode && c.command === guestLaunchCommand(entry));
+  if (spec?.kind !== "acp") return true;
+  const l = guestLaunch(entry);
+  return c.mode === spec.mode && c.executable === l.executable && Array.isArray(c.args) && c.args.length === l.args.length && c.args.every((a, i) => a === l.args[i]);
 }
 
 /** null means unproven. A provider may host models outside its canary's scope. */
@@ -742,7 +745,7 @@ const providerEntries = {
     // read_file runs with no permission request; write / shell are model restraint only; web_fetch is blocked only by our deny
     // handler. Owner accepted this for read-only roles, 2026-12-18 (Hub36). No tools-off claim is made.
     guestCanary: {
-      mode: "ask", command: "grok agent stdio",
+      mode: "ask", executable: "grok", args: ["agent", "stdio"],
       probedAt: "2026-12-18T04:03:47.910Z", toolsAllowed: ["read_file"], transcriptRef: "docs/lanes/model-agnostic-ops/GROK_GUEST_PROBE_1218.md",
       summary: "ask mode + every permission cancelled; read scope unconfined, write/shell model restraint only; owner-accepted 12-18",
     },

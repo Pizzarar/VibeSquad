@@ -35,7 +35,8 @@ export async function reapChild(child, { closeWaitMs = CLOSE_WAIT_MS, treeOpts }
     // Leader exit is not tree closure: only a confirmed-closed kill result (closed | timeout | failed) lets the caller delete the dir.
     const status = await killPidTreeWait(child.pid, { timeoutMs: closeWaitMs, ...(treeOpts ?? {}) });
     // A prior kill (abort) may already have taken the leader and group: "failed" with nothing left alive is closed, not unconfirmed.
-    if (status === "failed") { if (treeAlive(child.pid, treeOpts)) return false; }
+    // win32: a failed taskkill (exit 5 denied, 128 leader gone with descendants unknown) is never confirmation.
+    if (status === "failed") { if ((treeOpts?.platform ?? process.platform) === "win32" || treeAlive(child.pid, treeOpts)) return false; }
     else if (status !== "closed") return false;
   } else killTree(child);
   if (child.exitCode !== null && child.exitCode !== undefined || child.signalCode) return true;
@@ -75,7 +76,9 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
   loginCheck(acpGuestEnv(env)); // subscription login required before anything is spawned or prompted (same guard as the Review adapter)
   const root = mkdtempSync(join(tmpRoot ?? tmpdir(), "vs-guest-acp-"));
   const cwd = join(root, "cwd");
-  let child, abort;
+  let child, abort, reaping;
+  // ONE teardown operation per run: abort, fail paths and cleanup all share it, and its confirmed result decides dir removal.
+  const teardown = () => (reaping ??= reapChild(child, { closeWaitMs: closeWaitMs ?? CLOSE_WAIT_MS, treeOpts }));
   try {
     mkdirSync(cwd);
     child = spawnNoShell(spec.cli ?? entry.cli, spec.args, {
@@ -88,14 +91,14 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
       let sessionId, armed = false, nextId = 1, text = "", stderrTail = "", done = false, reportedMode, wakeMode, latestMode, modeSeq = 0;
       const pending = new Map();
       const fail = (e) => { if (!done) { done = true; reject(e); } };
-      abort = () => { fail(signal.reason ?? new Error("aborted")); killTree(child); };
+      abort = () => { fail(signal.reason ?? new Error("aborted")); void teardown(); };
       signal?.addEventListener("abort", abort, { once: true });
       const write = (obj) => { try { child.stdin.write(JSON.stringify({ jsonrpc: "2.0", ...obj }) + "\n"); } catch (e) { fail(e); } };
       const request = (method, params, ms = REQUEST_TIMEOUT_MS, onResult) => new Promise((res, rej) => {
         const id = nextId++;
         const timer = setTimeout(() => { pending.delete(id); rej(new Error(`${method} timed out`)); }, ms);
         timer.unref?.();
-        pending.set(id, { seq: modeSeq, onResult, res: (v) => { clearTimeout(timer); res(v); }, rej: (e) => { clearTimeout(timer); rej(e); } });
+        pending.set(id, { method, seq: modeSeq, onResult, res: (v) => { clearTimeout(timer); res(v); }, rej: (e) => { clearTimeout(timer); rej(e); } });
         write({ id, method, params });
       });
       const onLine = (line) => {
@@ -116,7 +119,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
             if (!sessionId || m.params?.sessionId !== sessionId) return;
             reportedMode = u.currentModeId; latestMode = u.currentModeId; modeSeq++; wakeMode?.();
             // Mid-turn (also after prompt dispatch): leaving the required mode ends the run and kills the tree (runner/adapters/acp.mjs).
-            if (armed && !done && u.currentModeId !== (spec.mode ?? "ask")) { fail(new Error(`guest ACP left required mode ${spec.mode ?? "ask"} (now ${u.currentModeId ?? "unknown"})`)); killTree(child); }
+            if (armed && !done && u.currentModeId !== (spec.mode ?? "ask")) { fail(new Error(`guest ACP left required mode ${spec.mode ?? "ask"} (now ${u.currentModeId ?? "unknown"})`)); void teardown(); }
           }
           else if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") text += u.content.text ?? "";
           else if (u?.sessionUpdate === "tool_call") log("tool-call", { id: String(u.toolCallId ?? ""), tool: typeof u.title === "string" ? u.title.slice(0, 200) : null, kind: u.kind ?? null });
@@ -127,7 +130,9 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
           if (!m.error) { try { p.onResult?.(m.result); } catch { /* handled by the caller's checks */ } }
           const rm = m.error ? undefined : replyMode(m.result);
           // A reply issued before a newer mode notification is stale: it can't overwrite that notification (a reply's mode only counts if no notification arrived since its request was sent).
-          if (rm && (m.result?.sessionId == null || m.result.sessionId === sessionId) && (p.seq === modeSeq || rm !== (spec.mode ?? "ask"))) { latestMode = rm; modeSeq++; }
+          // Mode evidence scope: only the session/new result (our session id) and set_mode / set_model replies; never initialize or other replies.
+          const scoped = (p.method === "session/new" && m.result?.sessionId === sessionId) || ((p.method === "session/set_mode" || p.method === "session/set_model") && (m.result?.sessionId == null || m.result.sessionId === sessionId));
+          if (rm && scoped && (p.seq === modeSeq || rm !== (spec.mode ?? "ask"))) { latestMode = rm; modeSeq++; }
           if (m.error) p.rej(new Error(String(m.error.message ?? "ACP error"))); else p.res(m.result ?? {});
         }
       };
@@ -137,12 +142,12 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
       child.stdout.on("data", (chunk) => {
         if (done) return;
         rawBytes += Buffer.byteLength(chunk);
-        if (rawBytes > maxRawBytes) { buf = ""; fail(new Error(`guest output exceeded ${maxRawBytes} bytes`)); killTree(child); return; }
+        if (rawBytes > maxRawBytes) { buf = ""; fail(new Error(`guest output exceeded ${maxRawBytes} bytes`)); void teardown(); return; }
         buf += chunk;
         let i;
         while ((i = buf.indexOf("\n")) >= 0) {
           const line = buf.slice(0, i).replace(/\r$/, ""); buf = buf.slice(i + 1);
-          if (line) { try { onLine(line); } catch (e) { fail(e); killTree(child); return; } }
+          if (line) { try { onLine(line); } catch (e) { fail(e); void teardown(); return; } }
         }
       });
       child.stderr?.on("data", (d) => { stderrTail = (stderrTail + d).slice(-2000); });
@@ -187,7 +192,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
     });
   } finally {
     if (abort) signal?.removeEventListener("abort", abort);
-    const closed = await reapChild(child, { closeWaitMs: closeWaitMs ?? CLOSE_WAIT_MS, treeOpts });
+    const closed = await teardown();
     if (closed) await removeRoot(root, log);
     else { try { log("cleanup-deferred", { dir: root, reason: "guest process tree not confirmed closed; dir left in place for retry" }); } catch { /* logging only */ } console.error(`guest-acp: process tree not confirmed closed, leaving ${root} in place`); }
   }
