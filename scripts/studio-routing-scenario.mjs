@@ -12,7 +12,7 @@ import { allocateSlots, checkStudioSpawnGate, recordWorkSpend, setStudioCaps } f
 import { checkpointWork, createWork, dispatchUnit, getWork, isWorkWakeBlocked, readSchedulerState } from "../server/studio-scheduler.mjs";
 import { authorizeProposalBuild, recordProposalChoice, upsertProposal } from "../server/proposals.mjs";
 import { createIdleLaneKick } from "../server/idle-lane-kick.mjs";
-import { laneControllerOf, onClassicRestored, patchTeamsRegistryAsync, writeTeamsRegistryAsync } from "../server/teams-file.mjs";
+import { laneControllerOf, onClassicRestored, patchTeamsRegistryAsync } from "../server/teams-file.mjs";
 import { evaluateMergeVerdicts, isReviewerAgent, runnerRecordVerdict } from "../server/verdict.mjs";
 import { resolveInRepo } from "../server/push-guard.mjs";
 import { registryFingerprints } from "./studio-scenario-guard.mjs";
@@ -182,54 +182,72 @@ export async function routingRun(f) {
     }
   });
 
-  // 5. Forced revert-all: both configs one-chat, work in flight, one registry write, nothing lost, leads re-primed once.
-  await row("5", "forced revert-all, nothing lost", async () => {
-    await writeTeams();
-    for (const l of lanes) assert.equal(laneControllerOf(project, l.id, await registry()), "one-chat");
-    const inflight = [];
-    for (const l of lanes) {
-      const u = await unit(l.id);
-      inflight.push({ id: `wf-${u.name}`, status: "running", labels: { team: project, lane: l.id, role: "worker", "vs.work-id": u.workId } });
-      await checkpointWork(u.workId, { nextAction: "in flight " + l.id }, opts);
-    }
-    await writeTeams();
-    const sent = [];
-    const leads = lanes.map(l => ({ id: l.id, status: "idle", labels: { team: project, lane: l.id, role: "lead" } }));
-    const kick = createIdleLaneKick({ rootDir: homeDir, baseHome: homeDir, idleMs: 0, listAgents: () => [...leads, ...inflight],
-      openWork: () => [], armedOwners: () => new Set(), openNeedsYou: () => false,
-      send: (id, text) => sent.push({ id, text }), log() {}, now: opts.now });
-    await kick.tick();
-    assert.equal(sent.length, 0, "re-primed before the revert");
-    const snap = () => ({ workers: structuredClone(inflight), work: structuredClone(readSchedulerState(opts).work), state: JSON.stringify(readSchedulerState(opts)) });
-    const before = snap();
-    let notified = 0, writes = 0;
-    const off = onClassicRestored(() => notified++);
-    // Stand-in: no revertAllControllers op exists in server/teams-file.mjs, so the single write is one full-registry
-    // write (writeTeamsRegistryAsync) that flips every one-chat lane to classic at once.
-    try {
-      const cur = await registry();
-      writes++;
-      const result = await writeTeamsRegistryAsync({ teams: cur.teams.map(t => ({ ...t, lanes: t.lanes.map(l => ({ ...l, controller: "classic" })) })) }, homeDir);
+  // 5. Forced revert-all through the REAL revertAllControllers op, once per fixture (@mod lane override; VibeSquad project
+  // default + pinned lanes): work in flight, one registry write, nothing lost, each lead re-primed once.
+  await row("5", "forced revert-all (real op), nothing lost", async () => {
+    const fixtures = [
+      ["mod", { lanes: [{ id: project, hub: true }, { id: modLane, controller: "one-chat" }] }, [modLane], [modLane]],
+      ["vibesquad", { controller: "one-chat", lanes: [{ id: project, hub: true }, { id: modLane, controller: "one-chat" },
+        { id: "pinned-classic", controller: "classic" }] }, [project, modLane], [modLane, "pinned-classic"]],
+    ];
+    const file = join(homeDir, "teams.json");
+    const patch = op => patchTeamsRegistryAsync({ op: "revertAllControllers", teamId: project, ...op }, homeDir);
+    for (const [cfg, shape, expectReverted, expectCleared] of fixtures) {
+      const inflight = [];
+      for (const l of lanes) {
+        const u = await unit(l.id);
+        inflight.push({ id: `wf-${cfg}-${u.name}`, status: "running", labels: { team: project, lane: l.id, role: "worker", "vs.work-id": u.workId } });
+        await checkpointWork(u.workId, { nextAction: `in flight ${cfg} ${l.id}` }, opts);
+      }
+      await writeFile(file, JSON.stringify({ teams: [{ id: project, posture: "maintain", ...shape }] }));
+      for (const id of expectReverted) assert.equal(laneControllerOf(project, id, await registry()), "one-chat", `${cfg}: ${id} not one-chat`);
+      const sent = [];
+      const leads = lanes.map(l => ({ id: `${cfg}-${l.id}`, status: "idle", labels: { team: project, lane: l.id, role: "lead" } }));
+      const kick = createIdleLaneKick({ rootDir: homeDir, baseHome: homeDir, idleMs: 0, listAgents: () => [...leads, ...inflight],
+        openWork: () => [], armedOwners: () => new Set(), openNeedsYou: () => false,
+        send: (id, text) => sent.push({ id, text }), log() {}, now: opts.now });
+      await kick.tick();
+      assert.equal(sent.length, 0, `${cfg}: re-primed before the revert`);
+      const snap = () => ({ workers: structuredClone(inflight), work: structuredClone(readSchedulerState(opts).work), state: JSON.stringify(readSchedulerState(opts)) });
+      const bytes = () => readFile(file, "utf8");
+      const rev = (await import("../server/teams-file.mjs")).teamsRevision;
+      const before = snap(), registryBefore = await bytes(), revBefore = rev(file);
+      // Negative control: a stale revision is a 409 and changes nothing. (Sabotage sends the live revision instead.)
+      const stale = await patch({ revision: sab("5") ? revBefore : "0".repeat(40) });
+      assert.equal(stale.status, 409, `${cfg}: stale revision not refused (got ${stale.status})`);
+      assert.equal(await bytes(), registryBefore, `${cfg}: stale revert changed the registry`);
+      // The real op: one write. Count renames of teams.json on the directory (an atomic commit is exactly one rename).
+      let renames = 0, notified = 0;
+      const watcher = (await import("node:fs")).watch(homeDir, (ev, name) => { if (name === "teams.json" && ev === "rename") renames++; });
+      const off = onClassicRestored(() => notified++);
+      let result;
+      try {
+        result = await patch({ revision: rev(file) });
+        await new Promise(r => setTimeout(r, 150));
+      } finally { off(); watcher.close(); }
       assert.equal(result.status, 200, JSON.stringify(result.body));
-      assert.equal(writes, 1);
-      for (const l of lanes) assert.equal(laneControllerOf(project, l.id, await registry()), "classic", `${l.id} not reverted`);
-      assert.equal(notified, lanes.length, "one write must restore every lane");
-    } finally { off(); }
-    await kick.tick();
-    await kick.tick();
-    assert.deepEqual(sent.map(s => s.id).sort(), lanes.map(l => l.id).sort(), `re-primes: ${sent.map(s => s.id)}`);
-    const after = snap();
-    assert.deepEqual(after.workers, before.workers, "workers changed by revert-all");
-    assert.deepEqual(after.work, before.work, "work records changed by revert-all");
-    assert.equal(after.state, before.state, "scheduler state disturbed by revert-all");
-    for (const l of lanes) assert.equal(isWorkWakeBlocked({ project, lane: l.id, role: "lead" }, opts), false);
-    // Control: a single-lane patch must NOT revert the other lane (so "all lanes classic" above is not vacuous).
-    const control = join(homeDir, "control-teams.json");
-    await writeFile(control, JSON.stringify({ teams: [{ id: project, lanes: lanes.map(l => ({ ...l, controller: "one-chat" })) }] }));
-    const patchLane = laneId => patchTeamsRegistryAsync({ op: "setLaneController", teamId: project, laneId, controller: "classic" }, homeDir, control);
-    if (sab("5")) await patchLane(project);
-    const one = await patchLane(modLane);
-    assert.equal(laneControllerOf(project, project, one.body), "one-chat", "partial patch reverted the other lane");
+      assert.equal(renames, 1, `${cfg}: revert-all took ${renames} registry writes`);
+      assert.equal(notified, expectReverted.length, `${cfg}: listener fired ${notified}x`);
+      assert.deepEqual([...result.body.reverted].sort(), [...expectReverted].sort(), `${cfg}: reverted`);
+      assert.deepEqual([...result.body.cleared].sort(), [...expectCleared].sort(), `${cfg}: cleared`);
+      const after = JSON.parse(await bytes());
+      const team = after.teams[0];
+      assert.equal(team.controller, "classic", `${cfg}: project default not classic`);
+      assert.ok(team.lanes.every(l => l.controller === undefined), `${cfg}: lane overrides not cleared`);
+      for (const l of team.lanes) assert.equal(laneControllerOf(project, l.id, after), "classic");
+      // Repeat tap: nothing to revert, so no second write.
+      const again = await patch({});
+      assert.equal(again.status, 200);
+      assert.deepEqual(again.body.reverted, [], `${cfg}: repeat revert reported work`);
+      await kick.tick();
+      await kick.tick();
+      assert.deepEqual(sent.map(s => s.id).sort(), expectReverted.map(id => `${cfg}-${id}`).sort(), `${cfg}: re-primes ${sent.map(s => s.id)}`);
+      const end = snap();
+      assert.deepEqual(end.workers, before.workers, `${cfg}: workers changed by revert-all`);
+      assert.deepEqual(end.work, before.work, `${cfg}: work records changed by revert-all`);
+      assert.equal(end.state, before.state, `${cfg}: scheduler state disturbed by revert-all`);
+      for (const l of lanes) assert.equal(isWorkWakeBlocked({ project, lane: l.id, role: "lead" }, opts), false);
+    }
   });
 
   // Hard limit: the real registry is never written (hash and mtime), on pass and fail paths alike.
