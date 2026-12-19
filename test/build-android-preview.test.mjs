@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, describe, test } from "node:test";
@@ -128,6 +128,22 @@ describe("findDebugApk", () => {
     put(join(apkRootOf(r), "universal", "debug", "app-universal-debug.apk"));
     assert.equal(findDebugApk(r), join(apkRootOf(r), "universal", "debug", "app-universal-debug.apk"));
   });
+  test("newest mtime wins across flavors and within one dir, regardless of directory or name order", () => {
+    const r = fakeRoot("fd1b");
+    const at = (p, sec) => { put(p); utimesSync(p, sec, sec); };
+    const a = join(apkRootOf(r), "universal", "debug", "a-old.apk");
+    const z = join(apkRootOf(r), "x86_64", "debug", "z-mid.apk");
+    const m = join(apkRootOf(r), "arm64", "debug", "m-new.apk");
+    at(a, 1_000_000); at(z, 2_000_000); at(m, 3_000_000);
+    assert.equal(findDebugApk(r), m); // the "universal"-first scan order does not beat a newer file elsewhere
+    utimesSync(a, 4_000_000, 4_000_000);
+    assert.equal(findDebugApk(r), a);
+    const b = join(apkRootOf(r), "universal", "debug", "b-newest.apk");
+    at(b, 5_000_000);
+    assert.equal(findDebugApk(r), b);
+    at(join(apkRootOf(r), "universal", "debug", "c-newest-unsigned.apk"), 9_000_000); // newer but -unsigned: skipped
+    assert.equal(findDebugApk(r), b);
+  });
 });
 
 describe("buildAndroidApk preview (stubbed exec)", () => {
@@ -173,6 +189,32 @@ describe("buildAndroidApk preview (stubbed exec)", () => {
     assert.ok(calls.some(([c, a]) => c === "cmd.exe" && a[3].includes("assembleX86_64Debug")));
     assert.equal(readFileSync(res.apkPaths[0], "utf8"), "gradle");
     assert.equal(existsSync(join(r, "dist-desktop")), false);
+  });
+  test("per-ABI stub dirs: the stale debug dir of every flavor is deleted before each ABI; release dirs survive", () => {
+    const r = fakeRoot("fd5");
+    const flavorOf = { x86_64: "x86_64", aarch64: "arm64" };
+    put(join(apkRootOf(r), "universal", "release", "keep.apk"), "release");
+    put(join(apkRootOf(r), "x86_64", "release", "keep2.apk"), "release2");
+    // A stale debug APK from an earlier build, with a FUTURE mtime so only the delete (not mtime order) can keep it from winning.
+    const stale = join(apkRootOf(r), "arm64", "debug", "stale-arm64-debug.apk");
+    put(stale, "stale");
+    utimesSync(stale, 4_000_000_000, 4_000_000_000);
+    const seenBefore = [];
+    const exec = (cmd, args) => {
+      const i = args.indexOf("--target");
+      if (!(args.includes("build") && i > -1)) return;
+      const abi = args[i + 1];
+      seenBefore.push([abi, ["x86_64", "arm64", "universal"].filter((f) => existsSync(join(apkRootOf(r), f, "debug")))]);
+      put(join(apkRootOf(r), flavorOf[abi], "debug", `app-${abi}-debug.apk`), `apk-${abi}`);
+    };
+    const out = join(OUT, "dd");
+    const res = buildAndroidApk({ rootDir: r, exec, preview: true, target: "both", outDir: out, scratchRoot, env: {} });
+    assert.deepEqual(seenBefore, [["x86_64", []], ["aarch64", []]]); // nothing debug left standing when each ABI starts, the second ABI sees no x86_64 leftovers
+    assert.equal(readFileSync(res.apkPaths[0], "utf8"), "apk-x86_64");
+    assert.equal(readFileSync(res.apkPaths[1], "utf8"), "apk-aarch64");
+    assert.equal(existsSync(stale), false);
+    assert.equal(readFileSync(join(apkRootOf(r), "universal", "release", "keep.apk"), "utf8"), "release");
+    assert.equal(readFileSync(join(apkRootOf(r), "x86_64", "release", "keep2.apk"), "utf8"), "release2");
   });
   test("out dir that escapes via symlink is refused before any write", () => {
     const r = fakeRoot("fd4");

@@ -1,0 +1,259 @@
+import assert from "node:assert/strict";
+import test, { after } from "node:test";
+import { execFileSync } from "node:child_process";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { PINS, SetupError, _fetchPinnedLocal, createSetupContext, installLocalSdk, installScrcpy, parseAccelCheck, parseAdbVersion, parseAvdList, parseEmulatorVersion, parseScrcpyVersion, probe, setup, toolPaths } from "../server/device-sdk-setup.mjs";
+
+const base = process.env.TMPDIR || join(homedir(), ".cache", "vs-test-tmp", "unit-and-phone-p1b");
+mkdirSync(base, { recursive: true });
+const tmp = mkdtempSync(join(base, "sdks-"));
+after(() => rmSync(tmp, { recursive: true, force: true }));
+
+const ok = (stdout = "", stderr = "", code = 0) => ({ code, stdout, stderr });
+const ACCEL_OK = "accel:\n0\nWHPX(10.0.26300) is installed and usable.\naccel\n";
+const ACCEL_NO = "accel:\n1\nWHPX is not installed or not enabled.\naccel\n";
+
+test("pins: https, 64-hex sha256, avd name", () => {
+  for (const p of [PINS.scrcpy.win64, PINS.scrcpy.linux, PINS.jdk17, PINS.cmdlineTools]) {
+    assert.match(p.url, /^https:\/\//);
+    assert.match(p.sha256, /^[0-9a-f]{64}$/);
+  }
+  assert.match(PINS.scrcpy.version, /^v\d+\.\d+/);
+  assert.match(PINS.avdName, /^[A-Za-z0-9_.-]+$/);
+  assert.throws(() => { PINS.scrcpy.version = "x"; });
+});
+
+test("parsers", () => {
+  assert.deepEqual(parseAvdList("INFO    | x\nPixel_10a\r\nWear_OS_Large_Round\n\nbad name\n"), ["Pixel_10a", "Wear_OS_Large_Round"].filter(Boolean));
+  assert.equal(parseAdbVersion("Android Debug Bridge version 1.0.41\nVersion 37.0.3"), "1.0.41");
+  assert.equal(parseAdbVersion("nope"), null);
+  assert.equal(parseEmulatorVersion("Android emulator version 37.3.10.0 (build_id 1)"), "37.3.10.0");
+  assert.equal(parseScrcpyVersion("scrcpy 5.1 <https://github.com/Genymobile/scrcpy>\n    dependencies"), "5.1");
+  assert.equal(parseScrcpyVersion(""), null);
+});
+
+test("accel-check: usable, unusable, missing markers, ssh banner noise, nonzero exit", () => {
+  assert.deepEqual(parseAccelCheck(ACCEL_OK), { usable: true, kind: "WHPX", code: 0, detail: "WHPX(10.0.26300) is installed and usable." });
+  const no = parseAccelCheck(ACCEL_NO);
+  assert.equal(no.usable, false); assert.equal(no.code, 1);
+  assert.equal(parseAccelCheck("KVM (version 12) is installed and usable.").usable, false); // no accel: markers => unknown, not usable
+  const noisy = parseAccelCheck(`** WARNING: connection is not using a post-quantum key exchange algorithm.\n${ACCEL_OK}#< CLIXML <Objs`);
+  assert.equal(noisy.usable, true);
+  assert.equal(noisy.detail, "WHPX(10.0.26300) is installed and usable.");
+  assert.equal(parseAccelCheck("accel:\n0\nKVM (version 12) is not usable.\naccel\n").usable, false);
+  assert.equal(parseAccelCheck(ACCEL_OK, 3).usable, false);
+  assert.equal(parseAccelCheck(undefined).usable, false);
+});
+
+test("context: host validation and sdk root", () => {
+  assert.throws(() => createSetupContext({ host: "bogus" }), (e) => e.code === "BAD_HOST");
+  assert.throws(() => createSetupContext({ host: "ssh:-oProxyCommand=x" }), (e) => e.code === "BAD_ALIAS");
+  const l = createSetupContext({ host: "local", env: {}, home: "/h" });
+  assert.equal(l.sdkRoot, "/h/.vibesquad/android-sdk");
+  assert.equal(toolPaths(l).scrcpy, `/h/.vibesquad/tools/scrcpy/${PINS.scrcpy.linux.dir}/scrcpy`);
+  assert.equal(createSetupContext({ host: "local", env: { ANDROID_HOME: "/a" }, home: "/h" }).sdkRoot, "/a");
+  assert.equal(createSetupContext({ host: "local", env: { VS_DEVICE_SDK_ROOT: "/v", ANDROID_HOME: "/a" }, home: "/h" }).sdkRoot, "/v");
+  const s = createSetupContext({ host: "ssh:mediapp", env: {} });
+  assert.equal(s.kind, "ssh"); assert.equal(s.os, "win"); assert.equal(s.sdkRoot, null);
+});
+
+function localCtx({ files = new Set(), runs = {}, calls = [], platform = "linux", arch = "x64" } = {}) {
+  return createSetupContext({
+    host: "local", env: {}, home: "/h", platform, arch,
+    exists: async (p) => files.has(p),
+    runner: async (file, args) => { calls.push([file, ...args]); const r = runs[file]?.(args); if (!r) throw new SetupError("NOPE", `unexpected run ${file}`); return r; },
+  });
+}
+
+test("probe: found tools, avds, accel usable (local, fakes)", async () => {
+  const c = localCtx({});
+  const t = toolPaths(c);
+  const files = new Set([t.adb, t.emulator, t.scrcpy]);
+  const ctx = localCtx({ files, runs: {
+    [t.adb]: () => ok("Android Debug Bridge version 1.0.41\n"),
+    [t.emulator]: (a) => (a[0] === "-version" ? ok("Android emulator version 37.3.10.0\n") : a[0] === "-list-avds" ? ok("Pixel_10a\n") : ok(ACCEL_OK)),
+    [t.scrcpy]: () => ok("scrcpy 5.1 <x>\n"),
+  } });
+  const r = await probe(ctx);
+  assert.equal(r.sdkPresent, true);
+  assert.equal(r.adb.version, "1.0.41");
+  assert.equal(r.emulator.version, "37.3.10.0");
+  assert.deepEqual(r.avds, ["Pixel_10a"]);
+  assert.equal(r.accel.usable, true);
+  assert.equal(r.scrcpy.matchesPin, true);
+});
+
+test("probe: nothing installed reports found:false and never throws; accel failure and unusable accel are data", async () => {
+  const empty = await probe(localCtx({}));
+  assert.equal(empty.sdkPresent, false);
+  assert.equal(empty.adb.found, false);
+  assert.equal(empty.accel.checked, false);
+  assert.deepEqual(empty.avds, []);
+  const t = toolPaths(localCtx({}));
+  const mk = (accel) => localCtx({ files: new Set([t.adb, t.emulator]), runs: {
+    [t.adb]: () => ok("Android Debug Bridge version 1.0.41"),
+    [t.emulator]: (a) => (a[0] === "-version" ? ok("Android emulator version 1.2.3") : a[0] === "-list-avds" ? ok("a\n") : accel()),
+  } });
+  const un = await probe(mk(() => ok(ACCEL_NO, "", 1)));
+  assert.equal(un.accel.checked, true); assert.equal(un.accel.usable, false);
+  const boom = await probe(mk(() => { throw new SetupError("ETIMEDOUT", "timed out"); }));
+  assert.equal(boom.accel.checked, false); assert.match(boom.accel.detail, /timed out/);
+  assert.equal(boom.avds[0], "a");
+});
+
+// --- download / verify / extract with a real tiny tarball, no network ---
+function makeTarball(dir, top) {
+  mkdirSync(join(dir, "src", top), { recursive: true });
+  writeFileSync(join(dir, "src", top, "scrcpy"), "#!/bin/sh\necho 'scrcpy 5.1 fake'\n", { mode: 0o755 });
+  const tgz = join(dir, "fixture.tgz");
+  execFileSync("tar", ["-czf", tgz, "-C", join(dir, "src"), top]);
+  return tgz;
+}
+
+test("verified download unpacks; sha mismatch refuses and leaves nothing; staging is cleaned", async () => {
+  const dir = join(tmp, "dl");
+  mkdirSync(dir, { recursive: true });
+  const tgz = makeTarball(dir, "pkg-1");
+  const goodSha = (await import("node:crypto")).createHash("sha256").update((await import("node:fs")).readFileSync(tgz)).digest("hex");
+  const ctx = createSetupContext({ host: "local", env: {}, home: tmp, download: async (_u, dest) => copyFileSync(tgz, dest) });
+  const root = join(dir, "root");
+  const final = await _fetchPinnedLocal(ctx, { url: "https://github.com/x", sha256: goodSha, dir: "pkg-final" }, root, "tgz");
+  assert.ok(existsSync(join(final, "scrcpy")));
+  assert.deepEqual(readdirSync(root), ["pkg-final"]);
+  const root2 = join(dir, "root2");
+  await assert.rejects(_fetchPinnedLocal(ctx, { url: "https://github.com/x", sha256: "0".repeat(64), dir: "pkg-final" }, root2, "tgz"), (e) => e.code === "SHA256_MISMATCH");
+  assert.deepEqual(readdirSync(root2), []); // nothing unpacked, stage removed
+  await assert.rejects(_fetchPinnedLocal(ctx, { url: "u", sha256: "short", dir: "d" }, root2, "tgz"), (e) => e.code === "BAD_PIN");
+});
+
+test("download failure surfaces and cleans staging", async () => {
+  const root = join(tmp, "dlfail");
+  const ctx = createSetupContext({ host: "local", env: {}, home: tmp, download: async () => { throw new SetupError("DOWNLOAD_FAILED", "404"); } });
+  await assert.rejects(_fetchPinnedLocal(ctx, { url: "https://github.com/x", sha256: "a".repeat(64), dir: "d" }, root, "tgz"), (e) => e.code === "DOWNLOAD_FAILED");
+  assert.deepEqual(readdirSync(root), []);
+});
+
+test("installScrcpy local: idempotent when pinned version already runs (no download)", async () => {
+  const t = toolPaths(localCtx({}));
+  let downloads = 0;
+  const ctx = createSetupContext({ host: "local", env: {}, home: "/h", platform: "linux", arch: "x64", exists: async (p) => p === t.scrcpy, runner: async () => ok("scrcpy 5.1 x"), download: async () => { downloads++; } });
+  const r = await installScrcpy(ctx);
+  assert.deepEqual(r, { changed: false, path: t.scrcpy, version: "5.1" });
+  assert.equal(downloads, 0);
+});
+
+test("installScrcpy local: unsupported platforms refuse before any download", async () => {
+  let downloads = 0;
+  for (const [platform, arch] of [["darwin", "arm64"], ["linux", "arm64"], ["win32", "x64"]]) {
+    const ctx = createSetupContext({ host: "local", env: {}, home: "/h", platform, arch, exists: async () => false, runner: async () => ok(), download: async () => { downloads++; } });
+    await assert.rejects(installScrcpy(ctx), (e) => e.code === "UNSUPPORTED_PLATFORM");
+  }
+  assert.equal(downloads, 0);
+});
+
+test("installLocalSdk: refuses over ssh and on non-linux", async () => {
+  await assert.rejects(installLocalSdk(createSetupContext({ host: "ssh:mediapp", env: {} })), (e) => e.code === "SDK_REUSE_ONLY");
+  await assert.rejects(installLocalSdk(localCtx({ platform: "darwin" })), (e) => e.code === "UNSUPPORTED_PLATFORM");
+});
+
+test("installLocalSdk: everything present is a no-op (no sdkmanager call)", async () => {
+  const t = toolPaths(localCtx({}));
+  const files = new Set([join(t.jdkHome, "bin", "java"), t.sdkmanager, t.adb, t.emulator, join(t.sdkRoot, "system-images", "android-35", "google_apis", "x86_64", "system.img")]);
+  const calls = [];
+  const ctx = localCtx({ files, calls, runs: { [t.emulator]: () => ok(`${PINS.avdName}\n`) } });
+  const r = await installLocalSdk(ctx);
+  assert.deepEqual(r, { changed: false, done: [] });
+  assert.deepEqual(calls.map((c) => c[0]), [t.emulator]);
+});
+
+test("installLocalSdk: missing packages -> licenses then sdkmanager with --sdk_root, then avd create; failure codes", async () => {
+  const t = toolPaths(localCtx({}));
+  const files = new Set([join(t.jdkHome, "bin", "java"), t.sdkmanager]);
+  const calls = [];
+  const ctx = localCtx({ files, calls, runs: {
+    [t.sdkmanager]: () => ok(),
+    [t.emulator]: () => ok(""),
+    [t.avdmanager]: () => ok(),
+  } });
+  const r = await installLocalSdk(ctx);
+  assert.deepEqual(r.done, ["platform-tools", "emulator", PINS.systemImage, `avd:${PINS.avdName}`]);
+  assert.deepEqual(calls[0], [t.sdkmanager, `--sdk_root=${t.sdkRoot}`, "--licenses"]);
+  assert.deepEqual(calls[1].slice(0, 2), [t.sdkmanager, `--sdk_root=${t.sdkRoot}`]);
+  assert.ok(calls[1].includes("platform-tools") && calls[1].includes(PINS.systemImage));
+  const bad = localCtx({ files, runs: { [t.sdkmanager]: (a) => (a.includes("--licenses") ? ok() : ok("", "boom", 1)) } });
+  await assert.rejects(installLocalSdk(bad), (e) => e.code === "SDKMANAGER_FAILED");
+});
+
+// --- ssh (mediapp) with a fake powershell channel ---
+const decodeScript = (b64) => Buffer.from(b64, "base64").toString("utf16le");
+function sshCtx({ scrcpyInstalled = false, hashFail = false, calls = [] } = {}) {
+  let installed = scrcpyInstalled;
+  const tools = (p) => p.endsWith("scrcpy.exe") ? installed : true;
+  const ps = async (script) => {
+    calls.push(script);
+    if (script.includes("$env:USERPROFILE")) return ok("C:\\Users\\Fugma\n\nC:\\Users\\Fugma\\AppData\\Local\\Android\\Sdk\n");
+    if (script.startsWith("Test-Path")) return ok(tools(/'(.*)'/.exec(script)[1]) ? "True\n" : "False\n");
+    if (script.includes("Invoke-WebRequest")) {
+      if (hashFail) return ok("", "SHA256_MISMATCH got deadbeef", 1);
+      installed = true; return ok("INSTALL_OK\n");
+    }
+    const payload = JSON.parse(Buffer.from(/FromBase64String\('([^']+)'\)/.exec(script)[1], "base64").toString("utf8"));
+    if (payload.exe.endsWith("scrcpy.exe")) return ok("scrcpy 5.1 <x>\n");
+    if (payload.exe.endsWith("adb.exe")) return ok("Android Debug Bridge version 1.0.41\n");
+    if (payload.args[0] === "-version") return ok("Android emulator version 37.3.10.0\n");
+    if (payload.args[0] === "-list-avds") return ok("Pixel_10a\nPixel_10_Pro_XL\n");
+    return ok(ACCEL_OK);
+  };
+  return createSetupContext({ host: "ssh:mediapp", env: {}, ps });
+}
+
+test("ssh: probe resolves profile + Android Studio SDK, reports typed data", async () => {
+  const r = await probe(sshCtx({ scrcpyInstalled: true }));
+  assert.equal(r.host, "ssh:mediapp");
+  assert.equal(r.sdkRoot, "C:\\Users\\Fugma\\AppData\\Local\\Android\\Sdk");
+  assert.deepEqual(r.avds, ["Pixel_10a", "Pixel_10_Pro_XL"]);
+  assert.equal(r.accel.usable, true);
+  assert.equal(r.scrcpy.path, "C:\\Users\\Fugma\\.vibesquad\\tools\\scrcpy\\scrcpy-win64-v5.1\\scrcpy.exe");
+});
+
+test("ssh: installScrcpy script pins url + sha256, checks hash before extracting, cleans up; then reports installed", async () => {
+  const calls = [];
+  const r = await setup(sshCtx({ calls }));
+  assert.equal(r.steps.scrcpy.changed, true);
+  assert.equal(r.steps.sdk, undefined); // ssh never installs an SDK
+  const script = calls.find((s) => s.includes("Invoke-WebRequest"));
+  assert.ok(script.includes(PINS.scrcpy.win64.url) && script.includes(PINS.scrcpy.win64.sha256));
+  assert.ok(script.indexOf("Get-FileHash") < script.indexOf("Expand-Archive"));
+  assert.ok(script.includes("finally{Remove-Item"));
+  assert.ok(script.includes("C:\\Users\\Fugma\\.vibesquad\\tools\\scrcpy"));
+  assert.ok(!/\/tmp|\$env:TEMP/i.test(script));
+  assert.equal(r.probe.scrcpy.matchesPin, true);
+  // second run: already pinned -> no download
+  const again = await installScrcpy(sshCtx({ scrcpyInstalled: true, calls: (calls.length = 0, calls) }));
+  assert.equal(again.changed, false);
+  assert.ok(!calls.some((s) => s.includes("Invoke-WebRequest")));
+});
+
+test("ssh: remote hash mismatch is SHA256_MISMATCH", async () => {
+  await assert.rejects(installScrcpy(sshCtx({ hashFail: true })), (e) => e.code === "SHA256_MISMATCH");
+});
+
+test("ssh: unsafe profile path (spaces) refused; unsafe args refused before any ssh", async () => {
+  const sp = createSetupContext({ host: "ssh:mediapp", env: {}, ps: async () => ok("C:\\Users\\Bad Name\nC:\\x\n") });
+  await assert.rejects(probe(sp), (e) => e.code === "REMOTE_PROFILE");
+  let sent = 0;
+  const ctx = createSetupContext({ host: "ssh:mediapp", env: {}, ps: async () => { sent++; return ok(); } });
+  await assert.rejects(ctx.run("adb.exe", ["a b"]), (e) => e.code === "ARGS_UNSAFE");
+  await assert.rejects(ctx.run("adb.exe", ["x;y\"z"]), (e) => e.code === "ARGS_UNSAFE");
+  await assert.rejects(ctx.run("C:\\a b\\adb.exe", []), (e) => e.code === "ARGS_UNSAFE");
+  await assert.rejects(ctx.exists("C:\\a'; calc; '"), (e) => e.code === "ARGS_UNSAFE");
+  assert.equal(sent, 0);
+});
+
+test("only pinned https hosts are fetched by the default downloader", async () => {
+  const ctx = createSetupContext({ host: "local", env: {}, home: tmp });
+  await assert.rejects(ctx.download("http://evil.example/x", join(tmp, "x")), (e) => e.code === "BAD_URL");
+  await assert.rejects(ctx.download("https://evil.example/x", join(tmp, "x")), (e) => e.code === "BAD_URL");
+});
