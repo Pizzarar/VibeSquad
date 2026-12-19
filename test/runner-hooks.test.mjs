@@ -27,7 +27,7 @@ const CWD = path.join(tmp(), 'VibeSquad');
 mkdirSync(CWD, { recursive: true });
 writeFileSync(
   path.join(VS_HOME, 'teams.json'),
-  JSON.stringify({ teams: [{ id: 'vibesquad', name: 'VibeSquad', lanes: [{ id: 'bug-chaser', paths: ['VibeSquad'] }], paths: ['VibeSquad'] }] }),
+  JSON.stringify({ teams: [{ id: 'vibesquad', name: 'VibeSquad', studioEnabled: true, lanes: [{ id: 'bug-chaser', paths: ['VibeSquad'] }], paths: ['VibeSquad'] }] }),
 );
 
 const { Runner } = await import('../runner/runner.mjs');
@@ -121,6 +121,7 @@ test('created: layered prompt applies before start; team/ord labels and parent a
     const sys = b.starts.at(-1).systemPrompt;
     assert.match(sys, /^Team rules \(VibeSquad\):/);
     assert.ok(sys.includes('Role: lead.') || sys.includes('lead'), 'lead role pack layered');
+    assert.match(sys, /Storybook duties:.*studio\/narrative\/.*vs story new.*vs story lint.*new `error` findings/);
     assert.equal(b.starts.at(-1).meta.team, 'vibesquad', 'team resolved before the agent starts (env/labels)');
     // agent.created: ord assigned by the plugin through RunnerBackend.updateAgent
     const labels = await until(async () => {

@@ -14,7 +14,8 @@ The VibeSquad server plugin (`server/hooks/agent-duties.ts`) adds a small, fixed
    | `worker` | built-in: never `vs log` write; report PASS/FAIL and refs in the final message (the digest logs it); never call built-in `SendMessage`/`ListAgents` (A11) |
    | `brainstorm` (Buddy) | built-in: mascot name **Buddy**; may `vs log decision` / `vs log needs-you`; checks for existing primitives (`vs --help`, the VS MCP tool list, skills) before handing off a plan that adds a command, rule or feature; hands build work to a lead; handles `"Spin up a buddy (for X)"` / `"spin up another buddy"` / `"get me a buddy for X"` with overlap check (`vs who brainstorm` and `vs log --since-me`) before spawning a new Buddy in a new feature lane (`lane=<slug from X>`) under the same Squad (`team=<product>`) |
 
-4. **The caller's brief** (the agent's own prompt).
+4. **Storybook duties** for Squads with `studioEnabled: true` on their team record in `teams.json`. Put story content under `studio/narrative/`, scaffold with `vs story new`, and run `vs story lint` before reporting done. Keep work open if it introduces new `error` findings. Use the CLI to query story data when needed.
+5. **The caller's brief** (the agent's own prompt).
 
 Lead rules never reach workers or brainstorms; brainstorm rules never reach other roles.
 

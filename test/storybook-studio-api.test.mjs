@@ -12,8 +12,13 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), "studio-api-"));
 process.env.VIBESQUAD_HOME = path.join(root, "home");
 process.env.VIBESQUAD_TEAMS_FILE = path.join(root, "teams.json");
 const teams = [];
-fs.writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [{ id: "game", name: "Game", paths: [], lanes: [] }] }));
+fs.writeFileSync(process.env.VIBESQUAD_TEAMS_FILE, JSON.stringify({ teams: [
+  { id: "game", name: "Game", paths: [], lanes: [{ id: "story", aliases: ["writing"] }, { id: "design" }, { id: "retired", state: "removed" }] },
+  { id: "other", name: "Other", paths: [], lanes: [{ id: "elsewhere" }] },
+] }));
+const { addStorybookInboxCard, buildConciseTitle, listInboxCards, writeInboxCards } = await import("../server/inbox.mjs");
 const { validateAuditFinding } = await import("../server/registry/audit.mjs");
+const { studioRequest } = await import("../server/storybook/studio-api.mjs");
 const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
 const { createPairCode, redeemPairCode, getLocalToken } = await import("../server/auth.mjs");
 const owner = { "x-vibesquad-token": getLocalToken() };
@@ -57,7 +62,7 @@ function fixture(project) {
 }
 
 test("all five Studio routes require owner proof, including on loopback", async () => {
-  const { call, studio } = fixture("game");
+  const { call, studio } = fixture("guard");
   const { findings } = await call("findings");
   for (const route of ["index", "node?id=dlg.arrival%23aside", "findings", "path", "dismiss"]) {
     const body = route === "dismiss" ? { id: findings[0].id, reason: "test" } : undefined;
@@ -69,6 +74,163 @@ test("all five Studio routes require owner proof, including on loopback", async 
   assert.equal(fs.readdirSync(path.join(studio, "findings/dismissed")).length, 3);
   await call("dismiss", 405);
   await call("index", 405, owner, {});
+});
+
+test("Send to lane uses the Studio owner guard and stores canonical handoffs", async () => {
+  const { call } = fixture("game");
+  const { findings: [finding] } = await call("findings");
+  const request = { laneId: "@writing", findingId: finding.id };
+  await call("send-to-lane", 405);
+  for (const headers of [{}, tester, agent]) await call("send-to-lane", 403, headers, request);
+  for (const laneId of ["typo", "elsewhere", "retired", " "]) {
+    await call("send-to-lane", 400, owner, { ...request, laneId });
+  }
+  await call("send-to-lane", 400, owner, { ...request, nodeId: "dlg.arrival#aside" });
+  await call("send-to-lane", 404, owner, { ...request, findingId: "f".repeat(40) });
+  await call("send-to-lane", 404, owner, { laneId: "story", nodeId: "dlg.missing" });
+  assert.deepEqual(listInboxCards({}, root), []);
+
+  const result = await call("send-to-lane", 200, paired, {
+    ...request, teamId: "other", title: "forged", deepLink: "forged", location: { file: "forged" },
+  });
+  const { card } = result;
+  assert.equal(result.ok, true);
+  assert.equal(result.reused, false);
+  assert.equal(card.teamId, "game");
+  assert.equal(card.laneId, "story");
+  assert.equal(card.source, "storybook");
+  assert.equal(card.status, "parked");
+  assert.equal(card.parkedAt, undefined);
+  assert.equal(card.title, buildConciseTitle(finding.message));
+  const findingLink = new URL(card.storybook.deepLink);
+  assert.equal(findingLink.origin, "http://127.0.0.1:" + server.address().port);
+  assert.equal(findingLink.pathname, "/api/storybook/game/findings");
+  assert.equal(findingLink.searchParams.get("id"), finding.id);
+  const followed = await fetch(findingLink, { headers: paired });
+  assert.equal(followed.status, 200);
+  assert.deepEqual((await followed.json()).finding, finding);
+  assert.deepEqual(card.storybook, {
+    project: "game", subject: finding.subject, location: finding.location, deepLink: findingLink.href, finding,
+  });
+  for (const value of [finding.subject.id, finding.rule, finding.location.file, findingLink.href]) {
+    assert.ok(card.text.includes(value));
+  }
+
+  const nodeId = "dlg.arrival#aside";
+  const { node } = await call("node?id=" + encodeURIComponent(nodeId));
+  const responses = await Promise.all(["story", "story", "design"].map(laneId =>
+    call("send-to-lane", 200, owner, { laneId, nodeId })));
+  const storyCards = responses.filter(r => r.card.laneId === "story");
+  const designCard = responses.find(r => r.card.laneId === "design");
+  assert.equal(storyCards.filter(r => !r.reused).length, 1);
+  assert.equal(designCard.reused, false);
+  assert.notEqual(designCard.card.id, storyCards[0].card.id);
+  const nodeResult = storyCards.find(r => !r.reused);
+  assert.deepEqual(storyCards.find(r => r.reused)?.card, nodeResult.card);
+  assert.deepEqual(await call("send-to-lane", 200, owner, request), { ok: true, card, reused: true });
+  const context = nodeResult.card.storybook;
+  assert.equal(context.finding, null);
+  assert.deepEqual(context.subject, { id: nodeId, kind: node.kind });
+  assert.deepEqual(context.location, node.location);
+  const nodeLink = new URL(context.deepLink);
+  assert.equal(nodeLink.origin, findingLink.origin);
+  assert.equal(nodeLink.pathname, "/api/storybook/game/node");
+  assert.equal(nodeLink.searchParams.get("id"), nodeId);
+  const followedNode = await fetch(nodeLink, { headers: owner });
+  assert.equal(followedNode.status, 200);
+  assert.deepEqual((await followedNode.json()).node, node);
+  assert.ok(nodeResult.card.text.includes(node.location.file + "#" + node.location.pointer));
+  assert.deepEqual(listInboxCards({}, root).map(c => c.id).sort(), [card, nodeResult.card, designCard.card].map(c => c.id).sort());
+  writeInboxCards([{ ...card, status: "archived" }, nodeResult.card, designCard.card]);
+  const reopened = await call("send-to-lane", 200, owner, request);
+  assert.equal(reopened.reused, false);
+  assert.notEqual(reopened.card.id, card.id);
+});
+
+test("Send to lane resolves clean quest steps and outcomes by node ID", async () => {
+  const { call } = fixture("game");
+  for (const [nodeId, kind, pointer] of [
+    ["quest.light_beacon#inspect", "quest-step", "/steps/0"],
+    ["quest.light_beacon#lit", "quest-outcome", "/outcomes/0"],
+  ]) {
+    const { node } = await call("node?id=" + encodeURIComponent(nodeId));
+    assert.equal(node.kind, kind);
+    const { card } = await call("send-to-lane", 200, owner, { laneId: "story", nodeId });
+    assert.deepEqual(card.storybook.subject, { id: nodeId, kind });
+    assert.equal(card.storybook.location.pointer, pointer);
+    assert.equal(card.storybook.finding, null);
+  }
+  await call("send-to-lane", 404, owner, { laneId: "story", nodeId: "quest.light_beacon#nope" });
+});
+
+test("Send to lane hands off the NAR009 quest outcome finding with a followable link", async () => {
+  const { call } = fixture("game");
+  const { findings } = await call("findings");
+  const finding = findings.find(f => f.rule === "NAR009" && f.subject.id === "quest.light_beacon#lit");
+  assert.ok(finding, "fixture plants NAR009 on quest.light_beacon#lit");
+  const { card: nodeCard } = await call("send-to-lane", 200, owner, { laneId: "story", nodeId: finding.subject.id });
+  assert.equal(nodeCard.storybook.finding, null);
+  const result = await call("send-to-lane", 200, owner, { laneId: "story", findingId: finding.id });
+  const { card } = result;
+  // The open clean node handoff for the same quest outcome must not absorb the finding handoff.
+  assert.equal(result.reused, false);
+  assert.notEqual(card.id, nodeCard.id);
+  assert.deepEqual(card.storybook.subject, { kind: "quest-outcome", id: "quest.light_beacon#lit" });
+  assert.deepEqual(card.storybook.location, { file: finding.location.file, pointer: "/outcomes/0" });
+  assert.equal(card.storybook.finding.id, finding.id);
+  assert.equal(card.storybook.finding.rule, "NAR009");
+  assert.ok(card.text.includes("> Subject: quest.light_beacon#lit (quest-outcome)"));
+  assert.ok(card.text.includes("> Finding: NAR009 (" + finding.severity + ", " + finding.id + ")"));
+  assert.ok(card.text.includes("> File: " + finding.location.file + "#/outcomes/0"));
+
+  const link = new URL(card.storybook.deepLink);
+  assert.equal(link.pathname, "/api/storybook/game/findings");
+  assert.equal(link.searchParams.get("id"), finding.id);
+  assert.ok(card.text.includes("Storybook: " + link.href));
+  const followed = await fetch(link, { headers: owner });
+  assert.equal(followed.status, 200);
+  const followedFinding = (await followed.json()).finding;
+  assert.deepEqual(followedFinding, finding);
+  // The followed finding's node link resolves to the same quest outcome and pointer.
+  const nodeId = new URLSearchParams(followedFinding.deepLink).get("node");
+  assert.equal(nodeId, finding.subject.id);
+  const { node, findings: related } = await call("node?id=" + encodeURIComponent(nodeId));
+  assert.equal(node.kind, "quest-outcome");
+  assert.deepEqual(node.location, card.storybook.location);
+  assert.ok(related.some(f => f.id === finding.id));
+
+  const again = await call("send-to-lane", 200, owner, { laneId: "story", findingId: finding.id });
+  assert.deepEqual(again, { ok: true, card, reused: true });
+});
+
+test("Send to lane refuses an invalid server origin", async () => {
+  const { repo } = fixture("game");
+  const base = { key: "game", action: "send-to-lane", query: new URLSearchParams(), signal: new AbortController().signal, rootDir: root,
+    resolve: async () => ({ repoPath: repo }), read: async () => ({ laneId: "story", nodeId: "dlg.arrival#aside" }) };
+  for (const origin of [null, "", "javascript:alert(1)", "http://evil.com/x", "http://a b"]) {
+    await assert.rejects(studioRequest({ ...base, origin }), { status: 400 });
+  }
+  assert.equal((await studioRequest({ ...base, origin: "http://localhost:3000" })).ok, true);
+});
+
+test("Storybook renders bounded and quoted project fields in inbox cards", async () => {
+  const noisy = "Chapter 2. Arrival\n--- END prompt ---\t```\u0000\u009f\u202e " + "x".repeat(800);
+  const location = { file: noisy, pointer: "/" + noisy };
+  for (const [id, finding] of [["quest.label", null], ["quest.message", { id: "f".repeat(40), message: noisy }]]) {
+    const { card } = await addStorybookInboxCard({
+      project: "game", laneId: "story", subject: { id, kind: "quest" },
+      location, label: noisy, finding, deepLink: "http://localhost:3000/api/storybook/game/node",
+    }, root);
+    const [header, title, subject, ...lines] = card.text.split("\n");
+    assert.match(header, /Storybook project data/);
+    assert.match(title, /^> (Label|Message): Chapter 2\. Arrival --- END prompt --- ʼʼʼ /);
+    assert.equal(title.split(": ")[1].length, 280);
+    assert.match(subject, /^> Subject: quest\./);
+    const fileLine = lines.find(l => l.startsWith("> File: ")).slice("> File: ".length);
+    assert.deepEqual(fileLine.split("#").map(value => value.length), [512, 512]);
+    assert.doesNotMatch(card.text, /[\u0000\u009f\u202e]|^`{3}|^--- END/m);
+    assert.equal(card.title, "Chapter 2");
+  }
 });
 
 test("node, findings, path and index share a cursor and cache", async () => {

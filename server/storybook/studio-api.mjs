@@ -1,11 +1,12 @@
 import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { addStorybookInboxCard } from "../inbox.mjs";
 import { gitWatch } from "../git-watch.mjs";
 import { MAX_ENTRIES, studioAdapter } from "./adapters/studio.mjs";
 import { runChecks } from "./checks/index.mjs";
 
-export const STUDIO_ROUTE = /^\/api\/storybook\/([a-zA-Z0-9_-]{1,64})\/(index|node|findings|path|dismiss)\/?$/;
+export const STUDIO_ROUTE = /^\/api\/storybook\/([a-zA-Z0-9_-]{1,64})\/(index|node|findings|path|dismiss|send-to-lane)\/?$/;
 const snapshots = new Map();
 const MAX_SNAPSHOTS = 8;
 // Allow both loader inventories (story and dismissals) plus the root.
@@ -177,9 +178,25 @@ async function snapshot(repo, key, seq) {
   }
 }
 
+const FINDING_ID = /^[0-9a-f]{40}$/;
+const NODE_ID = /^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*(?:#[a-z][a-z0-9_-]*)?$/;
+
+function handoff(body) {
+  const { laneId, nodeId, findingId } = body ?? {};
+  if (typeof laneId !== "string" || !laneId.trim() || laneId.length > 256) fail(400, "laneId required");
+  if (findingId !== undefined) {
+    if (nodeId !== undefined || typeof findingId !== "string" || !FINDING_ID.test(findingId)) {
+      fail(400, "specify exactly one valid nodeId or findingId");
+    }
+  } else if (typeof nodeId !== "string" || nodeId.length > 512 || !NODE_ID.test(nodeId)) {
+    fail(400, "specify exactly one valid nodeId or findingId");
+  }
+  return { laneId, nodeId, findingId };
+}
+
 function dismissal(body) {
   const { id, reason } = body ?? {};
-  if (typeof id !== "string" || !/^[0-9a-f]{40}$/.test(id)) fail(400, "invalid finding id");
+  if (typeof id !== "string" || !FINDING_ID.test(id)) fail(400, "invalid finding id");
   if (typeof reason !== "string" || !reason.trim() || reason.length > 2000) fail(400, "reason required (max 2000 characters)");
   return { id, reason: reason.trim() };
 }
@@ -237,18 +254,18 @@ function writeDismissal(repo, id, reason) {
   }
 }
 
-// NAR009 links to a step or outcome. These live inside the quest record,
-// while the graph stores their edges on the quest with a JSON Pointer.
-function questFindingNode(index, finding) {
-  if (!finding || !["quest-step", "quest-outcome"].includes(finding.subject.kind)) return;
-  const { subject, location } = finding;
-  const [parent, slug] = subject.id.split("#");
+// Quest steps and outcomes live inside the quest record, while the graph
+// stores their edges on the quest with a JSON Pointer. Resolve them by node ID.
+function questNode(index, nodeId) {
+  const [parent, slug, ...rest] = String(nodeId ?? "").split("#");
   const quest = index.symbols[parent];
-  const match = /^\/(steps|outcomes)\/(\d+)$/.exec(location?.pointer);
-  if (!match || quest?.kind !== "quest" || quest.location.file !== location.file) return;
-  const data = quest.data[match[1]]?.[match[2]];
-  if (data?.id !== slug) return;
-  return { ...subject, recordKind: "quest", parent, data, location, deleted: quest.deleted };
+  if (!slug || rest.length || quest?.kind !== "quest") return;
+  for (const [group, kind] of [["steps", "quest-step"], ["outcomes", "quest-outcome"]]) {
+    const i = quest.data?.[group]?.findIndex?.(item => item?.id === slug);
+    if (i === undefined || i < 0) continue;
+    const location = { file: quest.location.file, pointer: `/${group}/${i}` };
+    return { id: nodeId, kind, recordKind: "quest", parent, data: quest.data[group][i], location, deleted: quest.deleted };
+  }
 }
 
 // The main checkout from filesystem pointers alone: a request never spawns git.
@@ -265,13 +282,17 @@ async function mainCheckout(repoPath) {
   return path.basename(common) === ".git" ? path.dirname(common) : undefined;
 }
 
-export async function studioRequest({ key, action, query, resolve, read, signal }) {
+export async function studioRequest({ key, action, query, resolve, read, signal, rootDir, origin }) {
   const since = query.get("since");
   if (since !== null && (action !== "index" || !/^[a-z0-9]{1,48}:\d{1,16}$/.test(since))) fail(400, "invalid cursor");
   const id = query.get("id");
   if (action === "node" && (query.getAll("id").length !== 1 || id.length > 512 ||
-      !/^[a-z][a-z0-9_-]*\.[a-z][a-z0-9_-]*(?:#[a-z][a-z0-9_-]*)?$/.test(id))) fail(400, "invalid node id");
+      !NODE_ID.test(id))) fail(400, "invalid node id");
+  if (action === "findings" && id !== null && (query.getAll("id").length !== 1 || !FINDING_ID.test(id))) {
+    fail(400, "invalid finding id");
+  }
   const input = action === "dismiss" ? dismissal(await read()) : null;
+  const send = action === "send-to-lane" ? handoff(await read()) : null;
   const project = await resolve();
   if (!project) fail(404, "unknown studio project");
   const { repoPath } = project;
@@ -289,13 +310,44 @@ export async function studioRequest({ key, action, query, resolve, read, signal 
   const { index, findings } = await snapshot(repo, key, seq);
   const { truncated } = index;
   if (action === "index") return { seq, changed, truncated, index, findings };
-  if (action === "findings") return { seq, truncated, findings };
+  if (action === "findings") {
+    if (id === null) return { seq, truncated, findings };
+    const finding = findings.find(f => f.id === id);
+    if (!finding) fail(404, "unknown finding");
+    return { seq, truncated, finding };
+  }
   // A partial load retains diagnostics and records but has no reference graph.
   // Neither lookups nor dismissals can rely on the resulting finding set.
   if (truncated) fail(409, index.errors[0].message);
+  if (send) {
+    const finding = send.findingId ? findings.find(f => f.id === send.findingId) : null;
+    if (send.findingId && !finding) fail(404, "unknown finding");
+    const nodeId = send.nodeId;
+    const node = nodeId && (index.symbols[nodeId] ?? index.flags[nodeId] ?? questNode(index, nodeId));
+    if (nodeId && !node) fail(404, "unknown node");
+    const subject = finding?.subject ?? { id: node.id, kind: node.kind };
+    const location = finding ? finding.location : node.location;
+    // Use the exact Studio read endpoint so this URL works before a UI consumer is available.
+    if (!/^https?:\/\/(?:[a-z0-9.-]+|\[[a-f0-9:.]+\])(?::[0-9]{1,5})?$/.test(origin ?? "")) {
+      fail(400, "invalid Storybook server origin");
+    }
+    let deepLink;
+    try {
+      const url = new URL(`/api/storybook/${key}/${finding ? "findings" : "node"}`, origin);
+      url.searchParams.set("id", finding?.id ?? subject.id);
+      deepLink = url.href;
+    } catch {
+      fail(400, "invalid Storybook server origin");
+    }
+    const handoff = await addStorybookInboxCard({
+      project: key, laneId: send.laneId, subject, location, deepLink, finding: finding ?? null,
+      label: node?.data?.title || node?.data?.name || subject.id,
+    }, rootDir);
+    return { ok: true, ...handoff };
+  }
   if (action === "node") {
     const related = findings.filter(f => f.subject.id === id);
-    const node = index.symbols[id] ?? index.flags[id] ?? questFindingNode(index, related[0]);
+    const node = index.symbols[id] ?? index.flags[id] ?? questNode(index, id);
     if (!node) fail(404, "unknown node");
     const outbound = node.recordKind === "quest" && node.parent
       ? index.edges.filter(e => e.source.id === node.parent && e.location.pointer.startsWith(node.location.pointer + "/"))

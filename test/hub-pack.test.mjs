@@ -21,6 +21,20 @@ test("topic Buddy pack has no hub rules; hub Buddy pack appends them", () => {
   console.log(`hub pack char delta: +${hub.length - BRAINSTORM_PACK.length}`);
 });
 
+test("the default prompt omits Storybook duties", () => {
+  for (const role of ["worker", "lead", "brainstorm"]) {
+    assert.doesNotMatch(injectedPrefix(role, ""), /vs story lint/);
+  }
+});
+
+test("studio-enabled Squads get Storybook duties on every role, once", () => {
+  for (const role of ["worker", "lead", "brainstorm"]) {
+    const prefix = injectedPrefix(role, "", false, false, false, true);
+    assert.match(prefix, /Storybook duties:.*vs story new.*vs story lint/);
+    assert.equal(prefix.split("Storybook duties:").length, 2);
+  }
+});
+
 test("hub rules come after crunch rules; other roles ignore isHub", () => {
   assert.equal(rolePack("brainstorm", "", true, true), `${BRAINSTORM_PACK}\n${CRUNCH_MODE_RULES}\n${HUB_BUDDY_RULES}`);
   assert.equal(rolePack("worker", "", false, true), rolePack("worker", ""));
