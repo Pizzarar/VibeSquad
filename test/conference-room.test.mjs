@@ -2,6 +2,7 @@ import "./setup/hermetic.mjs";
 import test, { after, beforeEach } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,7 +14,8 @@ import { buildRelayPrompt, createConferenceRoom, handleConference, MAX_PACKET_CH
 import { getLocalToken } from "../server/auth.mjs";
 import { createVibesquadMiddleware } from "../server/vibesquad-api.mjs";
 
-const caps = () => ({ disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true });
+// The codex seat needs its probed CLI version (idea-2923 M4); tests never run the real binary.
+const caps = () => ({ disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true, guestCliVersion: () => "codex-cli 0.177.3" });
 const seats = guestSeats(caps());
 const guest = seats.find(s => s.available);
 const lineup = n => Array.from({ length: n }, () => ({ ...guest, label: "forged" }));
@@ -1019,4 +1021,31 @@ test("without a proven image spec at round start a cli seat gets the marker, not
   assert.deepEqual(calls.map(c => c.hasImages), [false]);
   assert.ok(calls[0].prompt.includes(marker(1, "x.png")));
   assert.deepEqual(round.replies[0].images, { sent: 0, skipped: 1, reason: "unsupported" });
+});
+
+test("idea-2923 M2: a seat's nonzero exit stores a safe error in the Conference record, never its stderr", async () => {
+  const secret = "fatal: /home/alice/.codex/auth.json refresh_token=sk-live-SECRET123 account acct_42";
+  const spawnImpl = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.pid = 999999999;
+    child.exitCode = null;
+    child.stdin = { on() {}, end() { process.nextTick(() => { child.stderr.emit("data", secret); child.emit("exit", 1); }); } };
+    return child;
+  };
+  opts.runGuest = args => runGuestSeat(args.seat, { ...args, spawnImpl });
+  const warn = console.warn;
+  const warned = [];
+  console.warn = (...a) => warned.push(a.join(" "));
+  let round;
+  try {
+    const { id } = await service.create({ ...spec, lineup: [vision, codex] });
+    ({ round } = await service.round(id, { message: "go" }));
+  } finally {
+    console.warn = warn;
+  }
+  assert.deepEqual(round.replies.map(r => [r.status, r.error]), [["error", "guest CLI exited with code 1"], ["error", "guest CLI exited with code 1"]]);
+  const raw = readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8");
+  for (const text of [raw, JSON.stringify(sends), ...warned]) assert.doesNotMatch(text, /SECRET123|alice|auth\.json|acct_42/);
 });

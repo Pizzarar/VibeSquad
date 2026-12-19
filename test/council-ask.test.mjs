@@ -62,8 +62,10 @@ const answers = (text, extra) => (c) => { c.stdout.emit("data", jsonOut(text, ex
 
 let service;
 let capOpts;
+const CODEX_PROBED_VERSION = PROVIDERS.codex.oneShotToolsOff.cliVersions[0];
 const mount = (extra = {}) => {
-  capOpts = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true, ...extra };
+  // The codex seat needs its probed CLI version (idea-2923 M4); tests never run the real binary.
+  capOpts = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true, guestCliVersion: () => CODEX_PROBED_VERSION, ...extra };
   service = council.createCouncilAsk({ spawnImpl: fakeSpawn, timeoutMs: 2000, capOpts, baseHome: HOME });
 };
 mount();
@@ -154,7 +156,7 @@ test("error: a non-zero exit and a spawn error are stored as error and release t
   let r = await post();
   assert.equal(r.status, 200);
   assert.equal(r.body.ask.status, "error");
-  assert.match(r.body.ask.error, /boom: quota/);
+  assert.equal(r.body.ask.error, "guest CLI exited with code 1");
   assert.equal(service.inFlight("rn-riffbot"), false);
   behave = (c) => c.emit("error", new Error("spawn claude ENOENT"));
   r = await post();
@@ -386,7 +388,7 @@ test("Codex runs only the probed command in an empty cwd with isolated credentia
   mkdirSync(path.join(source, ".codex"));
   writeFileSync(path.join(source, ".codex", "auth.json"), "fixture");
   writeFileSync(path.join(source, ".codex", "config.toml"), "ignore");
-  const guest = council.guestSeats(capOpts).find(s => s.provider === "codex");
+  const guest = council.guestSeats(capOpts).find(s => s.provider === "codex" && s.available);
   assert.equal(guest.available, true);
   behave = (child, { file, args, options, stdin }) => {
     assert.equal(file, "codex");
@@ -446,7 +448,7 @@ test("Codex runs only the probed command in an empty cwd with isolated credentia
       assert.equal(out.isError, true, `${phase} ${item.type}`);
     }
   }
-  for (const kind of ["codex-jsonl", "claude-json", "ollama-chat"]) assert.equal(council.parseGuestOutput("plain", kind).text, "plain");
+  for (const kind of ["claude-json", "ollama-chat"]) assert.equal(council.parseGuestOutput("plain", kind).text, "plain");
 });
 
 test("idea-2923: writeGuestModelCatalog writes only a valid registry catalog, once, inside the guest home", () => {
@@ -523,7 +525,7 @@ test("Codex collects all assistant events and agy uses the complete terminal res
   const last = "B".repeat(20_000);
   const codex = [first, last].map(text => JSON.stringify({
     type: "item.completed", item: { type: "agent_message", text },
-  })).join("\n");
+  })).concat(JSON.stringify({ type: "turn.completed", usage: {} })).join("\n");
   assert.equal(council.parseGuestOutput(codex, GUEST_PARSERS.events).text, first + "\n" + last);
   const agy = [first, last].map(text_delta => ({
     event: "step_update", step_update: { step_type: "agent_response", text_delta },
@@ -882,10 +884,141 @@ test("I2 off-contract images are refused before spawn", async () => {
   const ok = await council.runGuestSeat(OPUS, { capOpts, spawnImpl: fakeSpawn, prompt: "x", images: Array(4).fill({ mime: "image/png", data: PNG }) });
   assert.equal(ok.ok, true);
   assert.deepEqual(ok.images, { sent: 4 });
-  const codex = council.guestSeats(capOpts).find(s => s.provider === "codex");
+  const codex = council.guestSeats(capOpts).find(s => s.provider === "codex" && s.available);
   assert.equal(codex.images, false);
   spawns = [];
   const refused = await council.runGuestSeat(codex, { capOpts, spawnImpl: fakeSpawn, prompt: "x", images: [{ mime: "image/png", data: PNG }] });
   assert.equal(refused.imagesRefused, true);
   assert.equal(spawns.length, 0);
+});
+
+// ---- idea-2923 Tier A review fixes (M1-M4) ----
+const PROBED_CODEX = ["gpt-6.2-sol", "gpt-6.3-astra"];
+
+test("M1: only the probed Codex slugs are tools-off seats; every other active/trial slug is refused before spawn", async () => {
+  const seats = council.guestSeats(capOpts).filter(s => s.provider === "codex");
+  const listed = PROVIDERS.codex.models.filter(r => r.status === "active" || r.status === "trial").map(r => r.id);
+  assert.ok(listed.length > PROBED_CODEX.length, "the registry lists unprobed codex rows");
+  assert.deepEqual(seats.filter(s => s.available).map(s => s.model).sort(), [...PROBED_CODEX].sort());
+  const unprobed = seats.filter(s => !PROBED_CODEX.includes(s.model));
+  assert.deepEqual(unprobed.map(s => s.model).sort(), listed.filter(id => !PROBED_CODEX.includes(id)).sort());
+  for (const seat of unprobed) {
+    assert.equal(seat.available, false, seat.model);
+    assert.equal(seat.reason, council.UNPROBED_MODEL_REASON, seat.model);
+    assert.deepEqual(seat.toolsAllowed, []);
+    const direct = await council.runGuestSeat(seat, { capOpts, spawnImpl: fakeSpawn, prompt: "x" });
+    assert.deepEqual({ ok: direct.ok, dispatched: direct.dispatched, error: direct.error }, { ok: false, dispatched: false, error: council.UNPROBED_MODEL_REASON });
+    const r = await post({ guest: { provider: "codex", model: seat.model } });
+    assert.equal(r.status, 403);
+    assert.match(r.body.error, /not covered by the tools-off probe/);
+  }
+  assert.equal(spawns.length, 0);
+});
+
+test("M2: a nonzero exit never puts the guest's stderr in the Council Ask record, response or chair handoff", async () => {
+  const secret = "Error: /home/alice/.codex/auth.json refresh_token=sk-live-SECRET123 account acct_42";
+  const sent = [];
+  const svc = council.createCouncilAsk({ spawnImpl: fakeSpawn, timeoutMs: 2000, capOpts, baseHome: HOME, sendToAgent: (_id, text) => sent.push(text) });
+  const warn = console.warn;
+  const warned = [];
+  console.warn = (...a) => warned.push(a.join(" "));
+  try {
+    for (const guest of [OPUS, { provider: "codex", model: "gpt-6.2-sol" }]) {
+      behave = (c) => { c.stderr.emit("data", secret); c.emit("exit", 2); };
+      const r = await svc.ask({ agentId: "rn-riffbot", guest, packet: "p" }, { agents: AGENTS, teams: TEAMS });
+      assert.equal(r.body.ask.status, "error");
+      assert.equal(r.body.ask.error, "guest CLI exited with code 2");
+    }
+    behave = (c) => { c.stderr.emit("data", secret); c.emit("exit", null); };
+    assert.equal((await svc.ask({ agentId: "rn-riffbot", guest: OPUS, packet: "p" }, { agents: AGENTS, teams: TEAMS })).body.ask.error,
+      "guest CLI exited with code unknown (signal)");
+    // A system error (spawn/auth copy) names local paths: only its code is kept.
+    behave = (c) => c.emit("error", Object.assign(new Error("spawn /home/alice/bin/claude EACCES"), { code: "EACCES", syscall: "spawn /home/alice/bin/claude" }));
+    assert.equal((await svc.ask({ agentId: "rn-riffbot", guest: OPUS, packet: "p" }, { agents: AGENTS, teams: TEAMS })).body.ask.error,
+      "guest run failed (EACCES)");
+  } finally {
+    console.warn = warn;
+  }
+  const raw = readFileSync(path.join(HOME, "council-asks.json"), "utf8");
+  for (const text of [raw, ...sent, ...warned]) assert.doesNotMatch(text, /SECRET123|alice|auth\.json|acct_42/);
+  assert.equal(store().length, 4);
+});
+
+test("M3: codex-jsonl needs recognized Codex events and a completed turn; anything else is an error with empty text", async () => {
+  const msg = JSON.stringify({ type: "item.completed", item: { id: "i1", type: "agent_message", text: "Answer" } });
+  const done = JSON.stringify({ type: "turn.completed", usage: { input_tokens: 5, output_tokens: 2 } });
+  const ok = council.parseGuestOutput([JSON.stringify({ type: "thread.started", thread_id: "t" }), JSON.stringify({ type: "turn.started" }), msg, done].join("\n"), "codex-jsonl");
+  assert.deepEqual({ text: ok.text, isError: ok.isError, outputTokens: ok.outputTokens }, { text: "Answer", isError: false, outputTokens: 2 });
+  assert.equal(council.parseGuestOutput(msg + "\r\n" + done + "\r\n", "codex-jsonl").text, "Answer", "CRLF framing");
+  for (const [name, raw] of [
+    ["plain text", "Sure, here is my answer."],
+    ["empty", ""],
+    ["unframed line before the events", "warning: something\n" + msg + "\n" + done],
+    ["unframed line after the turn", msg + "\n" + done + "\nextra text"],
+    ["no turn.completed", msg],
+    ["unknown event type", msg + "\n" + JSON.stringify({ type: "turn.mystery" }) + "\n" + done],
+    ["JSON without a type", msg + '\n{"text":"x"}\n' + done],
+    ["a JSON array line", msg + "\n[1,2]\n" + done],
+    ["agent_message without text", JSON.stringify({ type: "item.completed", item: { type: "agent_message" } }) + "\n" + done],
+    ["claude-json result", jsonOut("Looks fine.")],
+    ["turn.failed after a message", msg + '\n{"type":"turn.failed","error":{"message":"x"}}'],
+    ["error event", msg + '\n{"type":"error","message":"x"}\n' + done],
+  ]) {
+    const out = council.parseGuestOutput(raw, "codex-jsonl");
+    assert.equal(out.text, "", name);
+    assert.equal(out.isError, true, name);
+  }
+  // End to end: a codex seat whose stdout is plain text is stored as an error, never as the reply.
+  behave = (c) => { c.stdout.emit("data", "I ran a tool and here is the secret file"); c.emit("exit", 0); };
+  const r = await post({ guest: { provider: "codex", model: "gpt-6.2-sol" } });
+  assert.equal(r.body.ask.status, "error");
+  assert.equal(r.body.ask.text, "");
+  assert.equal(r.body.ask.error, "guest reported an error");
+});
+
+test("M4: the codex seat runs only on the CLI version the proof records (stub binary, no shell)", { skip: process.platform === "win32" && "POSIX stub script" }, async () => {
+  const [probed] = PROVIDERS.codex.oneShotToolsOff.cliVersions;
+  assert.equal(probed, "codex-cli 0.177.3");
+  const stub = (version) => {
+    const dir = tmp("vs-codex-stub-");
+    const file = path.join(dir, "codex");
+    writeFileSync(file, `#!/bin/sh\n[ "$1" = "--version" ] || exit 9\necho '${version}'\n`, { mode: 0o755 });
+    return dir;
+  };
+  council.clearGuestCliVersionCache();
+  const base = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true };
+  const codexSeat = opts => council.guestSeats(opts).find(s => s.model === "gpt-6.2-sol");
+  // The probed version: available.
+  assert.equal(codexSeat({ ...base, guestCliEnv: { PATH: stub(probed) } }).available, true);
+  // Another version (a CLI bump): unavailable, the reason tells the owner to re-probe, and a direct run never spawns.
+  const bumped = { ...base, guestCliEnv: { PATH: stub("codex-cli 0.178.0") } };
+  const seat = codexSeat(bumped);
+  assert.equal(seat.available, false);
+  assert.equal(seat.reason, "unavailable: codex-cli 0.178.0 is not the tools-off-probed version (codex-cli 0.177.3); re-probe it (docs/conf-2700-probe/codex-tools-off.txt)");
+  const direct = await council.runGuestSeat({ provider: "codex", model: "gpt-6.2-sol" }, { capOpts: bumped, spawnImpl: fakeSpawn, prompt: "x" });
+  assert.deepEqual({ ok: direct.ok, dispatched: direct.dispatched, error: direct.error }, { ok: false, dispatched: false, error: seat.reason });
+  // No binary on PATH, a failing binary, or the real-binary default under a test runner: unverified, never available.
+  const failing = tmp("vs-codex-fail-");
+  writeFileSync(path.join(failing, "codex"), "#!/bin/sh\nexit 3\n", { mode: 0o755 });
+  for (const opts of [{ ...base, guestCliEnv: { PATH: tmp("vs-codex-none-") } }, { ...base, guestCliEnv: { PATH: failing } }, base, { ...base, guestCliVersion: () => null }]) {
+    const s = codexSeat(opts);
+    assert.equal(s.available, false);
+    assert.match(s.reason, /^unavailable: could not read `codex --version`/);
+  }
+  // Other providers' seats are not version-gated.
+  assert.equal(council.guestSeats(base).find(s => s.model === OPUS.model).available, true);
+  assert.equal(spawns.length, 0);
+  // Read once per resolved binary and TTL, with no shell; a failed read is retried sooner.
+  council.clearGuestCliVersionCache();
+  const calls = [];
+  const execImpl = (file, args, options) => { calls.push({ file, args, options }); return probed + "\nextra\n"; };
+  const env = { PATH: stub("ignored") };
+  assert.equal(council.readGuestCliVersion("codex", { env, now: 1000, execImpl }), probed);
+  assert.equal(council.readGuestCliVersion("codex", { env, now: 1000 + council.GUEST_CLI_VERSION_TTL_MS - 1, execImpl }), probed);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args, ["--version"]);
+  assert.equal(calls[0].options.shell, false);
+  assert.equal(council.readGuestCliVersion("codex", { env, now: 1000 + council.GUEST_CLI_VERSION_TTL_MS, execImpl }), probed);
+  assert.equal(calls.length, 2);
+  council.clearGuestCliVersionCache();
 });

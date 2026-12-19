@@ -144,22 +144,39 @@ const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stak
  * A proof that records `args` (and `modelCatalog`) is bound to them: any drift in the transport's argv or generated model
  * catalog voids the proof until it is re-probed. A transport that writes a model catalog must carry such a bound proof. */
 export function hasValidToolsOffProof(entry, transport) {
-  if (transport === "images") return hasValidToolsOffProof(entry) && isValidProof(entry.oneShotToolsOff.images, entry.oneShotGuest?.images);
-  return isValidProof(entry?.oneShotToolsOff, entry?.oneShotGuest);
+  if (transport === "images") return hasValidToolsOffProof(entry) && isValidProof(entry.oneShotToolsOff.images, entry.oneShotGuest?.images, entry.oneShotGuest?.models);
+  return isValidProof(entry?.oneShotToolsOff, entry?.oneShotGuest, entry?.oneShotGuest?.models);
 }
 
 const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const nonEmptyStrings = a => Array.isArray(a) && a.length > 0 && a.every(x => typeof x === "string" && x.trim());
 
-function isValidProof(proof, spec) {
+function isValidProof(proof, spec, models) {
   if (!proof || typeof proof !== "object" || Array.isArray(proof)) return false;
   if (!["probedAt", "transcriptRef"].every(key => typeof proof[key] === "string" && proof[key].trim())) return false;
   if ("args" in proof || spec?.modelCatalog !== undefined) {
     if (!Array.isArray(proof.args) || !Array.isArray(spec?.args) || !sameJson(proof.args, spec.args)) return false;
     if (!sameJson(proof.modelCatalog ?? null, spec.modelCatalog ?? null)) return false;
+    // idea-2923 M1/M4: a bound proof also names the model slugs and CLI versions it was probed on. The transport's model
+    // list must equal the probed slugs (every other slug is refused), and guestSeats checks the CLI version before a run.
+    if (!nonEmptyStrings(proof.models) || !sameJson(proof.models, models)) return false;
+    if (!nonEmptyStrings(proof.cliVersions)) return false;
   }
   if (!("toolsAllowed" in proof)) return true; // Legacy canaries proved zero tools.
   const tools = proof.toolsAllowed;
   return Array.isArray(tools) && (tools.length === 0 || (tools.length === 1 && tools[0] === "search_web"));
+}
+
+/** idea-2923 M4: the `<cli> --version` lines a bound tools-off proof was probed on, or null (no version binding). */
+export function guestCliVersions(entry) {
+  const proof = entry?.oneShotToolsOff;
+  return entry?.oneShotGuest?.kind === "cli" && hasValidToolsOffProof(entry) && Array.isArray(proof.cliVersions) ? [...proof.cliVersions] : null;
+}
+
+/** idea-2923 M1: true when the proof binds its model slugs and `model` is not one of them (the seat is out of the proof's scope). */
+export function guestModelUnprobed(entry, model) {
+  const probed = entry?.oneShotToolsOff?.models;
+  return Array.isArray(probed) && !probed.includes(model);
 }
 
 /** Launch identity as separate fields: argument boundaries are kept (["agent","stdio"] != ["agent stdio"]). */
@@ -481,6 +498,8 @@ const providerEntries = {
     // the session log and the captured Responses request carried no tool definitions. Change either one => re-probe.
     oneShotToolsOff: {
       probedAt: "2026-12-19", transcriptRef: "docs/conf-2700-probe/codex-tools-off.txt", toolsAllowed: [],
+      // Only these slugs were request-captured, on this CLI version (`codex --version`). Another slug or version => re-probe.
+      models: ["gpt-6.2-sol", "gpt-6.3-astra"], cliVersions: ["codex-cli 0.177.3"],
       args: ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-m", "{model}",
         "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent", "--disable", "apps",
         "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state",
@@ -501,7 +520,7 @@ const providerEntries = {
       },
     },
     oneShotGuest: {
-      kind: "cli", cli: "codex", parserKind: GUEST_PARSERS.events,
+      kind: "cli", cli: "codex", parserKind: GUEST_PARSERS.events, models: ["gpt-6.2-sol", "gpt-6.3-astra"],
       // The server model catalog makes GPT-6 models code-mode-only with multi-agent v2 tools, which no --disable removes.
       // modelCatalog: runGuestCli writes { models: [{ slug: <model>, ...entry }] } into the guest home, and
       // model_catalog_json (resolved from the guest cwd, a sibling of home) replaces the server catalog: no tool_mode,

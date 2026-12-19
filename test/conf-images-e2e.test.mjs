@@ -12,7 +12,8 @@ import { guestSeats } from "../server/council-ask.mjs";
 import { TEAMS_REGISTRY, browserSkipReason, closeServer, ensureDist, findBrowser, resolvePlaywright, serveDist } from "../scripts/ui-overlap/env.mjs";
 
 // idea-2700 I5: paste / drop / pick images in the pitch composer. Set CONF_IMAGES_SCREENSHOTS=<dir> to keep screenshots.
-const caps = { disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true };
+// The codex seat needs its probed CLI version (idea-2923 M4); tests never run the real binary.
+const caps = { disabledProviders: [], cappedProviders: [], ignoreDiskCaps: true, guestCliVersion: () => "codex-cli 0.177.3" };
 // Real registry flags (no forged images): Sonnet has a proven image transport; Sol (codex) and Grok do not.
 const seats = guestSeats(caps).filter(s => s.available);
 const lineup = ["claude-sonnet-5-5", "gpt-6.2-sol", "grok-sub/grok-4.7"].map(model => seats.find(s => s.model === model));

@@ -110,8 +110,30 @@ verdict: ZERO tool definitions sent.
   the evidence. The evidence is the captured request body (G1/G2: tools [], no additional_tools) and the F1 rollout (no tool items).
 - Skills: the request still carries a <skills_instructions> TEXT list (bundled .system skills). No tool is offered to open
   them (no shell, no exec, no read tool), so they are inert text; a future CLI that adds a skill-read tool would change that.
-- A Codex CLI update may add new tools, features or catalog fields that the pinned catalog does not switch off. The proof
-  is bound to the argv + catalog, not to the CLI version: re-probe (request capture for every model) on any codex-cli
-  version change. Tested: codex-cli 0.177.3.
+- A Codex CLI update may add new tools, features or catalog fields that the pinned catalog does not switch off. Since the
+  Tier A review fix (M4) the proof is also bound to the CLI version: oneShotToolsOff.cliVersions = ["codex-cli 0.177.3"]
+  (the exact first line of `codex --version`). guestSeats reads `codex --version` of the binary the guest would launch
+  (resolved on PATH, no shell, cached 10 min per resolved binary) and any other version makes every codex seat unavailable:
+  "unavailable: <version> is not the tools-off-probed version (codex-cli 0.177.3); re-probe it (<this file>)".
+  Residual: an in-place upgrade of the same binary is seen at the next cache refresh (<= 10 min).
+- Slugs (M1): only gpt-6.2-sol and gpt-6.3-astra were request-captured. oneShotToolsOff.models and oneShotGuest.models hold
+  exactly those slugs; every other codex row (gpt-5.4, gpt-6.1-terra, gpt-6.1-sol, gpt-6-astra, gpt-6-sol, ...) is refused
+  before spawn ("unavailable: this model was not covered by the tools-off probe (re-probe to add it)").
 - The parser is the backstop: any stdout item other than agent_message / reasoning / error fails the reply closed. Code-mode
   calls are not printed on stdout, which is why the hardening removes the tool definitions instead of relying on the parser.
+  Since M3 the codex-jsonl parser also requires every non-empty stdout line to be a known Codex event and a turn.completed;
+  plain or unframed stdout is an error with empty text. A nonzero exit records only "guest CLI exited with code N" (M2):
+  stderr is never stored.
+
+=== HOW TO RE-PROBE (codex-cli version bump, or to add a slug) ===
+1. `codex --version` on the owner machine; note the exact first line (e.g. "codex-cli 0.178.0").
+2. For EVERY slug to admit: run the bound argv above ({model} = the slug) in a runGuestCli-shaped sandbox (empty temp cwd,
+   temp HOME with only .codex/auth.json + the generated .codex/vs-guest-models.json, env limited to PATH, HOME, USERPROFILE and TERM),
+   once as-is (E-run: a plain answer, cwd stays empty) and once with -c chatgpt_base_url / openai_base_url pointed at a local
+   capture stub before the final "-" (G-run). Pass = the captured POST /v1/responses body has "tools": [] and no
+   additional_tools input item. Also run one without --ephemeral (F-run) and check the rollout has no tool call/output items.
+3. Append the runs to this file (scrubbed as in the header), then in server/provider-registry.mjs update codex
+   oneShotToolsOff.probedAt, cliVersions (add or replace the version line), models (and oneShotGuest.models, kept equal),
+   and args / modelCatalog if the argv or catalog had to change (proof and spec must stay identical).
+4. Run test/provider-registry.test.mjs and test/council-ask.test.mjs (they pin the version, slugs and transcript entries).
+   A failed G-run (any tool definition) means the seat stays off: do not add the slug or version.

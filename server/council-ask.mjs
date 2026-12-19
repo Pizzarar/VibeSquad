@@ -13,18 +13,19 @@
 // the fixed instruction). It goes through the existing agent-prompt send path (RunnerBackend.sendAgentPrompt, no owner flag, no
 // log / handoff / inbox / pin write) and never starts another guest round. createCouncilAsk({ onAskFinished(record, ctx) }) is
 // an extra hook that runs after it (never throws out). Inject opts.sendToAgent(agentId, text) for tests.
+import { execFileSync } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { killTree, spawnNoShell } from "../runner/spawn.mjs";
+import { killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
 import { estimateCostUsd, priceFor } from "../runner/adapters/pricing.mjs";
 import { isForbiddenRealUserHome, underTestRunner } from "./test-guard.mjs";
 import { updateJsonFile } from "./file-lock.mjs";
 import { effectiveAgentRole, findTeamInRegistry, isHubLane, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity } from "./identity.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
-import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, getGuestImageSpec, guestPlatformBlocked, localRouteOf } from "./provider-registry.mjs";
+import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, getGuestImageSpec, guestCliVersions, guestModelUnprobed, guestPlatformBlocked, localRouteOf } from "./provider-registry.mjs";
 import { runGuestAcp } from "./guest-acp.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { isModelHardDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
@@ -46,6 +47,7 @@ export const GUEST_REPLY_RULES = [
 ].join("\n");
 export const GUEST_PREAMBLE = `You are a guest reviewer. Answer the owner's question directly. No actions.\n${GUEST_REPLY_RULES}`;
 export const NO_TOOLS_REASON = "unavailable: no tools-off mode";
+export const UNPROBED_MODEL_REASON = "unavailable: this model was not covered by the tools-off probe (re-probe to add it)";
 export const GROK_WIN32_REASON = "unavailable: this guest seat is POSIX-only until Windows process-tree tracking exists";
 // idea-2700: images per run. Same caps as the attachment store (≤ 5 MB as base64, the Claude per-image limit).
 export const MAX_GUEST_IMAGES = 4;
@@ -62,6 +64,45 @@ const home = (baseHome) => baseHome || process.env.VIBESQUAD_HOME || join(homedi
 export const getCouncilAsksPath = (baseHome) => join(home(baseHome), "council-asks.json");
 const sha256 = (s) => createHash("sha256").update(String(s)).digest("hex");
 const AGENT_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
+
+// idea-2923 M4: a bound proof holds only on the CLI version it was probed on. `<cli> --version` of the binary the guest
+// would launch (resolved like spawnNoShell, no shell) is read once and cached per resolved file for the provider-probe TTL
+// (providers-catalog PROBE_TTL_MS); a failed read is retried sooner. Tests inject capOpts.guestCliVersion(cmd) or a stub
+// PATH (capOpts.guestCliEnv); under a test runner nothing else is probed and the seat stays unverified.
+export const GUEST_CLI_VERSION_TTL_MS = 10 * 60_000;
+const GUEST_CLI_VERSION_RETRY_MS = 30_000;
+const guestCliVersionCache = new Map(); // resolved file + args -> { at, version }
+export const clearGuestCliVersionCache = () => guestCliVersionCache.clear();
+
+/** First line of `<cmd> --version` (printable ASCII, ≤ 80 chars), or null when it cannot be resolved or read. */
+export function readGuestCliVersion(cmd, { env = process.env, now = Date.now(), execImpl = execFileSync } = {}) {
+  let r;
+  try { r = resolveExecutable(cmd, { env }); } catch { return null; }
+  const key = [r.file, ...r.args].join("\0");
+  const hit = guestCliVersionCache.get(key);
+  if (hit && now - hit.at < (hit.version ? GUEST_CLI_VERSION_TTL_MS : GUEST_CLI_VERSION_RETRY_MS)) return hit.version;
+  let version = null;
+  try {
+    const out = execImpl(r.file, [...r.args, "--version"], {
+      env, shell: false, windowsHide: true, timeout: 4000, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], maxBuffer: 64 * 1024,
+    });
+    version = String(out).trim().split(/\r?\n/)[0].replace(/[^\x20-\x7e]/g, "").trim().slice(0, 80) || null;
+  } catch { /* unreadable: the seat stays unverified */ }
+  guestCliVersionCache.set(key, { at: now, version });
+  return version;
+}
+
+function guestCliVersionReason(route, opts) {
+  const versions = guestCliVersions(route);
+  if (!versions) return;
+  const cmd = route.oneShotGuest.cli ?? route.cli;
+  const version = typeof opts.guestCliVersion === "function" ? opts.guestCliVersion(cmd)
+    : opts.guestCliEnv ? readGuestCliVersion(cmd, { env: opts.guestCliEnv })
+      : underTestRunner() ? null : readGuestCliVersion(cmd);
+  const proofRef = route.oneShotToolsOff.transcriptRef;
+  if (typeof version !== "string" || !version) return `unavailable: could not read \`${cmd} --version\` (the tools-off proof covers ${versions.join(", ")})`;
+  if (!versions.includes(version)) return `unavailable: ${version} is not the tools-off-probed version (${versions.join(", ")}); re-probe it (${proofRef})`;
+}
 
 // A persistent/manual cap outranks any usage reading (a healthy 5% sample must not hide it); only acp seats take
 // live usage (explicit opts.usageProviders, else the live quota); legacy CLI/HTTP seats always get an empty list.
@@ -83,6 +124,7 @@ export function guestSeats(capOpts = {}) {
       const seat = { provider, model: row.id, family: row.family, label: row.label || row.id, available: false };
       const route = guestEntry(seat, opts);
       const tools = getAllowedGuestTools(route, row.id);
+      let versionReason;
       // An acp seat reads live quota (the Review row / failover source) unless the caller injects readings.
       const acp = route.oneShotGuest?.kind === "acp";
       seat.toolsAllowed = tools ?? [];
@@ -95,8 +137,9 @@ export function guestSeats(capOpts = {}) {
       // Fail closed: taskkill /T cannot find descendants once the guest leader exited (exit 128), so the throwaway-cwd teardown is unprovable on win32.
       // Model eligibility first: an out-of-scope model keeps its own reason; the platform reason is only for eligible seats.
       else if (tools === null) {
-        seat.reason = route.oneShotGuestReason ?? NO_TOOLS_REASON;
-      } else if (guestPlatformBlocked(route, opts.platform ?? process.platform)) seat.reason = GROK_WIN32_REASON;
+        seat.reason = route.oneShotGuestReason ?? (guestModelUnprobed(route, row.id) ? UNPROBED_MODEL_REASON : NO_TOOLS_REASON);
+      } else if ((versionReason = guestCliVersionReason(route, opts))) seat.reason = versionReason;
+      else if (guestPlatformBlocked(route, opts.platform ?? process.platform)) seat.reason = GROK_WIN32_REASON;
       else seat.available = true;
       out.push(seat);
     }
@@ -161,6 +204,7 @@ export function enforceGuestOutputCeiling(text) {
 }
 
 const CODEX_TEXT_ITEMS = new Set(["agent_message", "reasoning", "error"]);
+const CODEX_EVENT_TYPES = new Set(["thread.started", "turn.started", "item.started", "item.updated", "item.completed", "turn.completed", "turn.failed", "error"]);
 
 /** Normalize transport output. The one-argument form also accepts raw relay results. */
 export function parseGuestOutput(raw, parserKind) {
@@ -168,6 +212,7 @@ export function parseGuestOutput(raw, parserKind) {
   const plain = { text: s, costUsd: null, inputTokens: 0, outputTokens: 0, isError: false };
   const n = v => Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0;
   if (parserKind === GUEST_PARSERS.resultStream) return parseResultStream(s, n);
+  if (parserKind === GUEST_PARSERS.events) return parseCodexEvents(s, n);
   let j;
   try { j = JSON.parse(s); } catch { /* event stream or plain text */ }
   if ((!parserKind || parserKind === GUEST_PARSERS.result) && j && typeof j === "object" && "result" in j && j.event !== "result") {
@@ -191,7 +236,7 @@ export function parseGuestOutput(raw, parserKind) {
       outputTokens: n(j.eval_count), isError: !!j.error,
     };
   }
-  if (!parserKind || parserKind === GUEST_PARSERS.events || parserKind === GUEST_PARSERS.stream) {
+  if (!parserKind || parserKind === GUEST_PARSERS.stream) {
     let result, stream = parserKind === GUEST_PARSERS.stream;
     const messages = [];
     let usage, failed = false, events = false, toolItem = false;
@@ -205,9 +250,7 @@ export function parseGuestOutput(raw, parserKind) {
       if (!event?.type) continue;
       events = true;
       if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") messages.push(event.item.text);
-      // idea-2923: a tools-off codex guest emits only messages, reasoning and notices (an "error" item, e.g. "code-mode host
-      // is disabled", is a notice: never shown, never fatal). Any other item (collab_tool_call, command_execution, ...)
-      // means a tool ran: fail closed and drop the reply.
+      // idea-2923: the one-argument (relay) form; codex-jsonl runs use parseCodexEvents. A non-text item fails closed.
       if (/^item\./.test(event.type) && !CODEX_TEXT_ITEMS.has(event.item?.type)) toolItem = true;
       if (event.type === "turn.completed") usage = event.usage;
       if (event.type === "turn.failed" || event.type === "error") failed = true;
@@ -233,6 +276,39 @@ export function parseGuestOutput(raw, parserKind) {
     }
   }
   return plain;
+}
+
+// codex-jsonl (idea-2923 M3): every non-empty stdout line must be a known Codex event, and the turn must complete. Unframed
+// or malformed stdout, an unknown event, a tool item, a failed turn or a missing turn.completed is an error with empty
+// text (usage is still read for metering). A tools-off guest emits only messages, reasoning and notices (an "error" item,
+// e.g. "code-mode host is disabled", is a notice: never shown, never fatal). Any other item (collab_tool_call,
+// command_execution, ...) means a tool ran: fail closed and drop the reply.
+function parseCodexEvents(s, n) {
+  const messages = [];
+  let usage, completed = false, bad = false;
+  for (const line of s.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    let event;
+    try { event = JSON.parse(line); } catch { bad = true; continue; }
+    if (!event || typeof event !== "object" || Array.isArray(event) || !CODEX_EVENT_TYPES.has(event.type)) { bad = true; continue; }
+    if (event.type.startsWith("item.")) {
+      const type = event.item?.type;
+      if (!CODEX_TEXT_ITEMS.has(type)) bad = true;
+      else if (event.type === "item.completed" && type === "agent_message") {
+        if (typeof event.item.text === "string") messages.push(event.item.text);
+        else bad = true;
+      }
+    }
+    if (event.type === "turn.completed") { completed = true; usage = event.usage; }
+    if (event.type === "turn.failed" || event.type === "error") bad = true;
+  }
+  const isError = bad || !completed;
+  const inputTokens = n(usage?.input_tokens);
+  const cacheReadTokens = Math.min(inputTokens, n(usage?.cached_input_tokens));
+  return {
+    text: isError ? "" : messages.join("\n"), costUsd: null, inputTokens, cacheReadTokens,
+    freshInputTokens: inputTokens - cacheReadTokens, outputTokens: n(usage?.output_tokens), isError,
+  };
 }
 
 // claude-stream-json (idea-2700): JSONL; the last type:"result" event, mapped like claude-json. No result, an empty
@@ -373,6 +449,9 @@ export function guestPromptRefusal(seat, input, capOpts) {
   }
 }
 
+/** The only text a failed guest CLI run puts in a record: the exit code, never its stderr (idea-2923 M2). */
+export const guestExitError = code => `guest CLI exited with code ${Number.isInteger(code) ? code : "unknown (signal)"}`;
+
 async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl, signal, onDispatch }) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   const base = entry.oneShotGuest;
@@ -400,18 +479,21 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
     else child.once("spawn", onDispatch);
     return await new Promise((resolve, reject) => {
       const out = guestOutputBuffer();
-      let err = "";
+      let stderrBytes = 0;
       abort = () => { reject(signal.reason); killTree(child); };
       signal.addEventListener("abort", abort, { once: true });
       child.stdout?.on("data", chunk => {
         if (!out.append(chunk)) reject(new Error(RAW_OUTPUT_LIMIT_ERROR));
       });
-      child.stderr?.on("data", d => { err = (err + d).slice(-2000); });
+      // idea-2923 M2: stderr is drained and counted, never kept: it can hold local paths or credential metadata, and the
+      // error below reaches the Council Ask and Conference records and the UI.
+      child.stderr?.on("data", d => { stderrBytes += Buffer.byteLength(d); });
       child.once("error", reject);
       // Wait for stdout to drain on real processes. Test doubles can emit just exit.
       child.once(child.stdout?.readable === undefined ? "exit" : "close", code => {
-        if (code === 0) resolve(out.text());
-        else reject(new Error(err || `exit ${code}`));
+        if (code === 0) return resolve(out.text());
+        console.warn(`[vibesquad] guest ${cmd} exited with code ${code} (${stderrBytes} stderr bytes withheld)`);
+        reject(new Error(guestExitError(code)));
       });
       child.stdin.on?.("error", reject);
       child.stdin.end(stdin);
@@ -513,7 +595,8 @@ export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl
     // itself failed, the unmatched start still prevents further spending.
     try { meter?.(); } catch { /* keep the original error */ }
     const timedOut = timer.signal.aborted;
-    const error = timedOut ? `timed out after ${timeoutMs}ms` : String(e?.message ?? e);
+    // A system error (spawn ENOENT/EACCES, auth copy) names local paths: keep only its code.
+    const error = timedOut ? `timed out after ${timeoutMs}ms` : e?.syscall ? `guest run failed (${String(e.code ?? "system error")})` : String(e?.message ?? e);
     return { ok: false, dispatched, timedOut, error, ms: Date.now() - started };
   } finally {
     clearTimeout(timeout);

@@ -331,3 +331,37 @@ test("idea-2923: the Codex tools-off proof is bound to the exact guest argv and 
   assert.equal(getGuestImageSpec(codex, "gpt-6.2-sol"), null);
   assert.equal(hasValidToolsOffProof(codex, "images"), false);
 });
+
+test("idea-2923 M1/M4: the Codex proof is bound to its probed slugs and CLI version", async () => {
+  const { PROVIDERS: REG, getAllowedGuestTools, guestCliVersions, guestModelUnprobed, hasValidToolsOffProof } = await import("../server/provider-registry.mjs");
+  const codex = REG.codex;
+  const probed = ["gpt-6.2-sol", "gpt-6.3-astra"];
+  assert.deepEqual(codex.oneShotToolsOff.models, probed);
+  assert.deepEqual(codex.oneShotGuest.models, probed);
+  assert.deepEqual(guestCliVersions(codex), ["codex-cli 0.177.3"]);
+  for (const row of codex.models.filter(r => r.status === "active" || r.status === "trial")) {
+    const inScope = probed.includes(row.id);
+    assert.deepEqual(getAllowedGuestTools(codex, row.id), inScope ? [] : null, row.id);
+    assert.equal(guestModelUnprobed(codex, row.id), !inScope, row.id);
+  }
+  // Providers without a slug-bound proof are never reported as "unprobed" and carry no version binding.
+  assert.equal(guestModelUnprobed(REG.claude, "claude-opus-5-5"), false);
+  assert.equal(guestCliVersions(REG.claude), null);
+
+  const clone = () => structuredClone({ ...codex, badge: undefined });
+  for (const mutate of [
+    e => { e.oneShotGuest.models = [...probed, "gpt-6-sol"]; }, // a slug added to the transport, not the proof
+    e => { delete e.oneShotGuest.models; }, // an unscoped transport admits every slug
+    e => { e.oneShotToolsOff.models = ["gpt-6.2-sol"]; },
+    e => { delete e.oneShotToolsOff.models; },
+    e => { e.oneShotToolsOff.models = []; },
+    e => { delete e.oneShotToolsOff.cliVersions; },
+    e => { e.oneShotToolsOff.cliVersions = []; },
+    e => { e.oneShotToolsOff.cliVersions = [""]; },
+  ]) {
+    const e = clone(); mutate(e);
+    assert.equal(hasValidToolsOffProof(e), false, String(mutate));
+    assert.equal(getAllowedGuestTools(e, "gpt-6.2-sol"), null, String(mutate));
+    assert.equal(guestCliVersions(e), null, String(mutate));
+  }
+});
