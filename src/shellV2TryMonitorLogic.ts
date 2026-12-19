@@ -50,6 +50,7 @@ export async function sendTryHit({ projectId, build, text, tag, clientReportId }
   if (response.status === 401 || response.status === 403) {
     throw new TryHitError("Hit intake is unavailable in this session. Open the local owner cockpit to send.");
   }
+  if (response.status === 409) throw new TryHitError("This project has no Bugs intake lane.");
   const result = await response.json().catch(() => null);
   if (!response.ok || result?.ok !== true || typeof result.cardId !== "string" || !result.cardId) {
     throw new TryHitError("Could not confirm the hit. Send again to retry.");
