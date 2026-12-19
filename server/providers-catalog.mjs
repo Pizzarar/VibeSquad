@@ -3648,8 +3648,10 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
 
 // ---- usa-126 (idea-2818): cheap-pool savings tracker. Reads only ledger day rows (byPool) and unit rows; no new collector.
 // API-equivalent baselines ($ per million tokens). Assumed list mid-tier rates, labelled in the export (`rates`).
-const CHEAP_POOLS = Object.freeze(["opencode-go", "opencode"]); // Go sub-account + legacy direct DeepSeek key
-const CHEAP_POOL_SUBSCRIPTION = "opencode-go";
+const CHEAP_POOL_SUBSCRIPTION = OPENCODE_GO_POOL;
+const CHEAP_POOLS = Object.freeze([OPENCODE_GO_POOL, usageWorkflowDirectProvider("dsp")]); // Go sub-account + legacy direct DeepSeek key (registry-derived ids)
+const CHEAP_CLAUDE_MODEL = "claude-sonnet-5-5";
+const CHEAP_CLAUDE_KEY = registryRow(CHEAP_CLAUDE_MODEL)?.family; // rates key in the export (registry family id)
 const CHEAP_POOL_SMALL_N = 5;
 const CHEAP_GPT_BASELINE_MODEL = "gpt-6.2-sol"; // repo mid-tier implementer (M4); rates come from the list-price table
 function cpGptBaseline() {
@@ -3657,7 +3659,7 @@ function cpGptBaseline() {
   return Object.freeze({ model: CHEAP_GPT_BASELINE_MODEL, freshIn: p.input, cacheRead: p.cachedRead ?? p.input, cacheWrite: p.input, out: p.output });
 }
 const CHEAP_BASELINE_RATES = Object.freeze({
-  claude: Object.freeze({ model: "claude-sonnet-5-5", freshIn: 3, cacheRead: 0.3, cacheWrite: 3.75, out: 15 }),
+  [CHEAP_CLAUDE_KEY]: Object.freeze({ model: CHEAP_CLAUDE_MODEL, freshIn: 3, cacheRead: 0.3, cacheWrite: 3.75, out: 15 }),
   gpt: cpGptBaseline(),
 });
 const cpDayMs = (d) => Date.parse(`${String(d ?? "").slice(0, 10)}T00:00:00Z`);
@@ -3720,12 +3722,12 @@ export function buildCheapPool({ ledger = [], runnerDays = [], subscriptions = n
           if (p.unpricedTurns) { if (goPool) unpricedGo = true; else unpricedDirect = true; }
         }
         if (pt > 0) {
-          let cr = cpPoolRatePerToken(d, pk, CHEAP_BASELINE_RATES.claude), gr = cpPoolRatePerToken(d, pk, CHEAP_BASELINE_RATES.gpt);
+          let cr = cpPoolRatePerToken(d, pk, CHEAP_BASELINE_RATES[CHEAP_CLAUDE_KEY]), gr = cpPoolRatePerToken(d, pk, CHEAP_BASELINE_RATES.gpt);
           if (cr === null || gr === null) {
             const rp = runnerByDay.get(d.day)?.byPool?.[pk];
             if (rp && Number(rp.totalTokens) === pt) { // reconciled: same day/pool total, so the runner split prices the ledger's count (never added on top)
               const rd = { byPool: { [pk]: { ...rp, totalTokens: pt } } };
-              const cr2 = cpPoolRatePerToken(rd, pk, CHEAP_BASELINE_RATES.claude), gr2 = cpPoolRatePerToken(rd, pk, CHEAP_BASELINE_RATES.gpt);
+              const cr2 = cpPoolRatePerToken(rd, pk, CHEAP_BASELINE_RATES[CHEAP_CLAUDE_KEY]), gr2 = cpPoolRatePerToken(rd, pk, CHEAP_BASELINE_RATES.gpt);
               if (cr2 !== null && gr2 !== null) { cr = cr2; gr = gr2; filled++; filledDays.add(d.day); }
             }
           }
