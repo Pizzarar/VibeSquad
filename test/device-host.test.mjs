@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { homedir } from "node:os";
 import net from "node:net";
 import * as mod from "../server/device-host.mjs";
-const { buildRemoteCommand, createDeviceHost, DeviceHostError, LocalDeviceHost, SshDeviceHost, resetDeviceHostRegistry } = mod;
+const { buildListenerCommand, buildRemoteCommand, createDeviceHost, DeviceHostError, LocalDeviceHost, SshDeviceHost, resetDeviceHostRegistry } = mod;
 
 const base = process.env.TMPDIR || join(homedir(), ".cache", "vs-test-tmp", "unit-and-phone-p1a");
 mkdirSync(base, { recursive: true });
@@ -33,7 +33,9 @@ function listen(port,m){ if(m==="none")return; const v6=m.startsWith("v6"); cons
   fs.appendFileSync(pd+(v6?"/tcp6":"/tcp"), "   0: "+addr+":"+Number(port).toString(16).toUpperCase().padStart(4,"0")+" 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 1\\n"); }
 let serial=null; if(a[0]==="-s"){ serial=a[1]; a=a.slice(2); }
 const s=JSON.parse(fs.readFileSync(st,"utf8"));
-if(a[0]==="start-server"){ listen(P, mode("servermode","loop")); }
+if(a[0]==="start-server"){ if(fs.existsSync(${JSON.stringify(join(root, "serverhang"))})) { setTimeout(()=>{},4000); return; } listen(P, mode("servermode","loop")); }
+else if(a[0]==="kill-server"){ if(fs.existsSync(${JSON.stringify(join(root, "killfail"))})){process.stderr.write("cannot kill\\n");process.exit(1);}
+  for(const f of ["tcp","tcp6"]){ const t=fs.readFileSync(pd+"/"+f,"utf8").split("\\n"); fs.writeFileSync(pd+"/"+f, t[0]+"\\n"); } }
 else if(a[0]==="devices"){ process.stdout.write("* daemon started successfully\\nList of devices attached\\n"+s.devices); }
 else if(a[0]==="shell"&&a[1]==="echoargs"){ process.stdout.write(JSON.stringify(a.slice(2))); }
 else if(a[0]==="shell"&&a[1]==="hang"){ fs.writeFileSync(${JSON.stringify(join(root, "hang.pid"))}, String(process.pid)); setInterval(()=>{},1000); }
@@ -170,7 +172,7 @@ test("H1: raw adb is private; public surface is typed methods only", async () =>
   const names = new Set();
   for (let o = h; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) for (const n of Object.getOwnPropertyNames(o)) names.add(n);
   const pub = [...names].filter((n) => !n.startsWith("_") && n !== "constructor").sort();
-  assert.deepEqual(pub, ["alias", "bootEmulator", "forward", "install", "kind", "listDevices", "pushFile", "removeForward", "sdkPaths", "shell", "spawnScrcpyServer", "stopEmulator", "targetKey"].filter((n) => n !== "alias").sort());
+  assert.deepEqual(pub, ["alias", "bootEmulator", "forward", "install", "kind", "listDevices", "poisoned", "pushFile", "removeForward", "sdkPaths", "shell", "spawnScrcpyServer", "stopEmulator", "targetKey"].filter((n) => n !== "alias").sort());
   for (const n of ["adb", "_raw", "run", "reverse", "waitForDevice", "connect", "pair", "tcpip"]) assert.equal(h[n], undefined, n);
   assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildListenerCommand", "buildRemoteCommand", "createDeviceHost", "resetDeviceHostRegistry"]);
   // wait-for-device <cmd> style smuggling has no entry point: shell argv always follows `-s <serial> shell`
@@ -300,7 +302,7 @@ test("ssh host runs `ssh -o BatchMode=yes -- alias <encoded>`; alias validated",
   resetDeviceHostRegistry();
   const log = join(tmp, "ssh.log");
   const bin = join(tmp, "fakessh");
-  script(bin, `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write(_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } require("fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2))+"\\n"); process.stdout.write("List of devices attached\\n");`);
+  script(bin, `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write((_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})&&Number((_sc.match(/LocalPort (\\d+)/)||[])[1])!==5137)?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } require("fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(process.argv.slice(2))+"\\n"); process.stdout.write("List of devices attached\\n");`);
   const h = createDeviceHost({ host: "ssh:mediapp", sdkRoot: "C:\\Android\\Sdk", sshBin: bin, env: { PATH: process.env.PATH } });
   assert.ok(h instanceof SshDeviceHost);
   const r = await h.listDevices();
@@ -324,7 +326,7 @@ test("M6/L1: ssh stage dir validated; install uses a random subdir and removes i
   }
   const log = join(tmp, "ssh2.log"), scpLog = join(tmp, "scp2.log");
   const bin = join(tmp, "fakessh2"), scp = join(tmp, "fakescp2");
-  script(bin, `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write(_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } require("fs").appendFileSync(${JSON.stringify(log)}, process.argv.slice(-1)[0]+"\\n"); const c=process.argv.slice(-1)[0]; const sc=Buffer.from(c.split(" ").pop(),"base64").toString("utf16le"); const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString()); if(j.args.includes("install")){process.stderr.write("fail");process.exit(1);} process.stdout.write("List of devices attached\\nR1\\tdevice\\n");`);
+  script(bin, `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write((_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})&&Number((_sc.match(/LocalPort (\\d+)/)||[])[1])!==5137)?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } require("fs").appendFileSync(${JSON.stringify(log)}, process.argv.slice(-1)[0]+"\\n"); const c=process.argv.slice(-1)[0]; const sc=Buffer.from(c.split(" ").pop(),"base64").toString("utf16le"); const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString()); if(j.args.includes("install")){process.stderr.write("fail");process.exit(1);} process.stdout.write("List of devices attached\\nR1\\tdevice\\n");`);
   script(scp, `require("fs").appendFileSync(${JSON.stringify(scpLog)}, JSON.stringify(process.argv.slice(2))+"\\n");`);
   const h = createDeviceHost({ host: "ssh:mediapp", sdkRoot: "C:\\Sdk", remoteStage: "C:\\VsStage\\", sshBin: bin, scpBin: scp, env: { PATH: process.env.PATH } });
   const [d] = await h.listDevices();
@@ -351,7 +353,7 @@ test("M5: boot timeout during the SDK probe is BOOT_TIMEOUT", async () => {
 test("L1: install returns stageCleanup ok/failed and warns on failure", async () => {
   resetDeviceHostRegistry();
   const bin = join(tmp, "fakessh3"), scp = join(tmp, "fakescp3");
-  script(bin, `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write(_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } const c=process.argv.slice(-1)[0]; const sc=Buffer.from(c.split(" ").pop(),"base64").toString("utf16le"); const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString()); if(j.args.includes("rmdir")&&require("fs").existsSync(${JSON.stringify(join(tmp, "rmfail"))})) process.exit(1); process.stdout.write("List of devices attached\\nR1\\tdevice\\n");`);
+  script(bin, `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write((_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})&&Number((_sc.match(/LocalPort (\\d+)/)||[])[1])!==5137)?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } const c=process.argv.slice(-1)[0]; const sc=Buffer.from(c.split(" ").pop(),"base64").toString("utf16le"); const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString()); if(j.args.includes("rmdir")&&require("fs").existsSync(${JSON.stringify(join(tmp, "rmfail"))})) process.exit(1); process.stdout.write("List of devices attached\\nR1\\tdevice\\n");`);
   script(scp, `process.exit(0);`);
   const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", remoteStage: "C:\\VsStage", sshBin: bin, scpBin: scp, env: { PATH: process.env.PATH } });
   const [d] = await h.listDevices();
@@ -366,7 +368,7 @@ test("L1: install returns stageCleanup ok/failed and warns on failure", async ()
 test("L: cleanup warning is logged on the thrown (install failed) path too", async () => {
   resetDeviceHostRegistry();
   const bin = join(tmp, "fakessh4"), scp = join(tmp, "fakescp4");
-  script(bin, `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write(_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } const c=process.argv.slice(-1)[0]; const sc=Buffer.from(c.split(" ").pop(),"base64").toString("utf16le"); const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString()); if(j.args.includes("rmdir")) process.exit(1); if(j.args.includes("install")){process.stderr.write("INSTALL_FAILED_X");process.exit(1);} process.stdout.write("List of devices attached\\nR1\\tdevice\\n");`);
+  script(bin, `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write((_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})&&Number((_sc.match(/LocalPort (\\d+)/)||[])[1])!==5137)?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } const c=process.argv.slice(-1)[0]; const sc=Buffer.from(c.split(" ").pop(),"base64").toString("utf16le"); const j=JSON.parse(Buffer.from(sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString()); if(j.args.includes("rmdir")) process.exit(1); if(j.args.includes("install")){process.stderr.write("INSTALL_FAILED_X");process.exit(1);} process.stdout.write("List of devices attached\\nR1\\tdevice\\n");`);
   script(scp, `process.exit(0);`);
   const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", remoteStage: "C:\\VsStage", sshBin: bin, scpBin: scp, env: { PATH: process.env.PATH } });
   const [d] = await h.listDevices();
@@ -376,7 +378,96 @@ test("L: cleanup warning is logged on the thrown (install failed) path too", asy
   assert.equal(warns.length, 1);
 });
 
-const LIS_SSH = `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write(_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } `;
+test("H1: our server port flipping to wildcard between calls is caught before the next forward", async () => {
+  const f = fakeSdk("flip", { devices: "R1\tdevice\n" });
+  const h = hostFor(f.root);
+  const [d] = await h.listDevices();
+  await h.forward(d.id, "localabstract:s1"); // fine while the server is loopback
+  const hex = (5137).toString(16).toUpperCase().padStart(4, "0");
+  writeFileSync(join(f.root, "procnet", "tcp"), "  sl  local_address rem_address   st\n   0: 00000000:" + hex + " 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 1\n");
+  const before = f.ports().length;
+  await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ADB_NONLOOPBACK" });
+  assert.equal(f.ports().length, before, "no adb forward call was made against the exposed server");
+});
+
+test("H2: failed forward --remove -> kill-server; kill fails -> host poisoned (and replaced by createDeviceHost)", async () => {
+  resetDeviceHostRegistry();
+  const f = fakeSdk("rollback", { devices: "R1\tdevice\n" });
+  const h = hostFor(f.root);
+  const [d] = await h.listDevices();
+  const errs = []; const orig = console.error; console.error = (...a) => errs.push(a.join(" "));
+  try {
+    writeFileSync(join(f.root, "fwdmode"), "wild");
+    writeFileSync(join(f.root, "rmfail"), "1"); // forward --remove fails
+    await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ADB_NONLOOPBACK" });
+    assert.ok(f.ports().some((e) => e.a[0] === "kill-server" && e.P === "5137"), "kill-server issued");
+    assert.equal(h.poisoned, false, "kill-server dropped the listener, so not poisoned");
+    assert.ok(errs.length >= 2);
+    rmSync(join(f.root, "fwdmode")); // back to loopback; the next call restarts our server and re-verifies it
+    assert.equal((await h.listDevices()).length, 1);
+    // now kill-server also fails and the wildcard listener stays up
+    writeFileSync(join(f.root, "fwdmode"), "wild");
+    writeFileSync(join(f.root, "killfail"), "1");
+    await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ADB_NONLOOPBACK" });
+    assert.equal(h.poisoned, true);
+    for (const call of [() => h.listDevices(), () => h.shell(d.id, ["id"]), () => h.forward(d.id, "localabstract:s1"), () => h.sdkPaths(), () => h.bootEmulator("a")]) {
+      await assert.rejects(call(), { code: "HOST_POISONED" });
+    }
+    assert.ok(errs.some((e) => /POISONED/.test(e)));
+  } finally { console.error = orig; }
+  const reg = createDeviceHost({ host: "local", sdkRoot: f.root, procNetDir: join(f.root, "procnet"), env: { PATH: process.env.PATH } });
+  assert.equal(reg.poisoned, false);
+  resetDeviceHostRegistry();
+});
+
+test("M1: unreadable /proc/net/tcp or tcp6 fails closed; absent tcp6 (no IPv6) is fine", async () => {
+  const f = fakeSdk("failclosed", { devices: "R1\tdevice\n" });
+  const alt = (name, build) => { const d = join(f.root, name); mkdirSync(d, { recursive: true }); build(d); return d; };
+  const hdr = "  sl  local_address rem_address   st\n";
+  const loop5137 = hdr + "   0: 0100007F:" + (5137).toString(16).toUpperCase() + " 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 1\n";
+  const badTcp6 = alt("p1", (d) => { writeFileSync(join(d, "tcp"), loop5137); mkdirSync(join(d, "tcp6")); }); // EISDIR
+  await assert.rejects(hostFor(f.root, { procNetDir: badTcp6 }).listDevices(), { code: "VERIFY_FAILED", message: /tcp6/ });
+  const badTcp = alt("p2", (d) => { mkdirSync(join(d, "tcp")); writeFileSync(join(d, "tcp6"), hdr); });
+  await assert.rejects(hostFor(f.root, { procNetDir: badTcp }).listDevices(), { code: "VERIFY_FAILED", message: /\/tcp:/ });
+  const noV6 = alt("p3", (d) => writeFileSync(join(d, "tcp"), loop5137)); // tcp6 ENOENT: no IPv6 stack
+  assert.equal((await hostFor(f.root, { procNetDir: noV6 }).listDevices()).length, 1);
+  const noTcp = alt("p4", () => {}); // tcp ENOENT is NOT fine
+  await assert.rejects(hostFor(f.root, { procNetDir: noTcp }).listDevices(), { code: "VERIFY_FAILED" });
+});
+
+test("M1: PowerShell listener query failing (nonzero) fails closed; script has no SilentlyContinue", async () => {
+  resetDeviceHostRegistry();
+  const bin = join(tmp, "fakessh8");
+  script(bin, `const sc=Buffer.from(process.argv.slice(-1)[0].split(" ").pop(),"base64").toString("utf16le"); if(sc.includes("Get-NetTCPConnection")){ process.stderr.write("access denied"); process.exit(1);} process.stdout.write("List of devices attached\\n");`);
+  const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: bin, env: { PATH: process.env.PATH } });
+  await assert.rejects(h.listDevices(), { code: "VERIFY_FAILED" });
+  const sc = Buffer.from(buildListenerCommand(5137).split(" ").pop(), "base64").toString("utf16le");
+  assert.ok(!/SilentlyContinue/.test(sc) && /-ErrorAction Stop/.test(sc) && /exit 1/.test(sc));
+});
+
+test("M2: start-server and the bind probe run under the boot deadline -> BOOT_TIMEOUT", async () => {
+  const f = fakeSdk("m2", { bootAfter: 0 });
+  writeFileSync(join(f.root, "serverhang"), "1");
+  const t0 = Date.now();
+  await assert.rejects(hostFor(f.root).bootEmulator("avd_a", { timeoutMs: 600, pollMs: 50 }), { code: "BOOT_TIMEOUT" });
+  assert.ok(Date.now() - t0 < 3500, `took ${Date.now() - t0}ms`);
+  // ssh: the Get-NetTCPConnection probe hangs
+  resetDeviceHostRegistry();
+  const bin = join(tmp, "fakessh9");
+  script(bin, `const sc=Buffer.from(process.argv.slice(-1)[0].split(" ").pop(),"base64").toString("utf16le"); if(sc.includes("Get-NetTCPConnection")){ setInterval(()=>{},1000); } else process.stdout.write("List of devices attached\\n");`);
+  const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: bin, env: { PATH: process.env.PATH } });
+  const t1 = Date.now();
+  await assert.rejects(h.bootEmulator("avd_a", { timeoutMs: 900, pollMs: 50 }), { code: "BOOT_TIMEOUT" });
+  assert.ok(Date.now() - t1 < 5000, `took ${Date.now() - t1}ms`);
+});
+
+test("L: big-endian host refuses listener verification instead of mis-decoding", async () => {
+  const f = fakeSdk("be", { devices: "R1\tdevice\n" });
+  await assert.rejects(hostFor(f.root, { endianness: "BE" }).listDevices(), { code: "UNSUPPORTED_ENDIANNESS" });
+  assert.equal((await hostFor(f.root, { endianness: "LE" }).listDevices()).length, 1);
+});
+
+const LIS_SSH = `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write((_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})&&Number((_sc.match(/LocalPort (\\d+)/)||[])[1])!==5137)?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } `;
 
 test("B: VS owns its adb server: -P/ANDROID_ADB_SERVER_PORT on every call, start-server first and once, never -a", async () => {
   const { root, ports } = fakeSdk("serverport", { devices: "R1\tdevice\n" });
@@ -414,7 +505,7 @@ test("B: forward verifies the listener; wildcard bind is removed, logged and ref
     writeFileSync(join(f.root, "fwdmode"), m);
     assert.ok((await h.forward(d.id, "localabstract:s1")).localPort >= 20000, m);
   }
-  const warns = []; const orig = console.warn; console.warn = (...a) => warns.push(a.join(" "));
+  const warns = []; const orig = console.error; console.error = (...a) => warns.push(a.join(" "));
   try {
     for (const m of ["wild", "v6wild"]) {
       writeFileSync(join(f.root, "fwdmode"), m);
@@ -426,7 +517,7 @@ test("B: forward verifies the listener; wildcard bind is removed, logged and ref
     }
     writeFileSync(join(f.root, "fwdmode"), "none");
     await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "VERIFY_FAILED" });
-  } finally { console.warn = orig; }
+  } finally { console.error = orig; }
   assert.equal(warns.length, 3);
 });
 

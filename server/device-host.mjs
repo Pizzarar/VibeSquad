@@ -12,7 +12,7 @@ import { spawn } from "node:child_process";
 import net from "node:net";
 import { randomBytes, randomInt } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { homedir } from "node:os";
+import { endianness, homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
 import { killTree } from "./proc-tree.mjs"; // process-group (POSIX) / taskkill /T (win32) tree kill, reused
 
@@ -33,7 +33,7 @@ function assertAdbArgs(args) {
   const ok = Array.isArray(args) && args.every((a) => typeof a === "string" && a && !a.includes("\0"));
   if (!ok) throw new DeviceHostError("BAD_ARGS", "bad adb argv");
   const [a0, a1, a2] = args;
-  if (args.length === 1 && (a0 === "devices" || a0 === "version" || a0 === "start-server")) return;
+  if (args.length === 1 && (a0 === "devices" || a0 === "version" || a0 === "start-server" || a0 === "kill-server")) return;
   if (a0 !== "-s") throw new DeviceHostError("ADB_SUBCOMMAND", "adb is only run as `-s <serial> <subcommand>` (or devices/version)");
   assertSerial(a1);
   const rest = args.slice(3);
@@ -131,7 +131,8 @@ export function buildRemoteCommand(exe, args, { adbServerPort } = {}) {
 function listenerScript(port) {
   const n = Number(port);
   if (!Number.isInteger(n) || n < 1 || n > 65535) throw new DeviceHostError("BAD_ARGS", "bad port");
-  return `Get-NetTCPConnection -State Listen -LocalPort ${n} -ErrorAction SilentlyContinue | ForEach-Object { $_.LocalAddress }`;
+  // Fail closed: any query error is a nonzero exit. Only "no matching listener" (ObjectNotFound) is an empty, successful answer.
+  return `try { Get-NetTCPConnection -State Listen -LocalPort ${n} -ErrorAction Stop | ForEach-Object { $_.LocalAddress } } catch { if ($_.CategoryInfo.Category -eq 'ObjectNotFound') { exit 0 } else { [Console]::Error.WriteLine($_.Exception.Message); exit 1 } }`;
 }
 export function buildListenerCommand(port) { return encodeScript(listenerScript(port)); }
 
@@ -185,7 +186,9 @@ class BaseHost {
   #forwards = new Map(); // id -> Set of local ports we created
   /** `t` is the private transport: { run(file,args,opts), spawn(file,args), stage(localPath, fn), sdkPaths({timeoutMs}), portFree(p) }. */
   constructor(targetKey, t, serverPort = DEFAULT_ADB_SERVER_PORT) { this.targetKey = targetKey; this.#t = t; this.#state = stateFor(targetKey); this.#serverPort = serverPort; }
-  #serverPort; #serverP = null;
+  #serverPort; #serverP = null; #poisoned = false;
+  get poisoned() { return this.#poisoned; }
+  #guard() { if (this.#poisoned) throw new DeviceHostError("HOST_POISONED", `device host ${this.targetKey} was poisoned after a failed loopback rollback; recreate it`); }
 
   #idFor(serial) {
     let id = this.#bySerial.get(serial);
@@ -211,7 +214,7 @@ class BaseHost {
   async #adb(args, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS, sdkTimeoutMs } = {}) {
     assertAdbArgs(args);
     const { adb } = await this.#t.sdkPaths({ timeoutMs: sdkTimeoutMs ?? timeoutMs });
-    if (args[0] !== "version") await this.#ensureServer(adb, timeoutMs);
+    if (args[0] !== "version" && args[0] !== "kill-server" && args[0] !== "start-server") await this.#ensureServer(adb, timeoutMs);
     return this.#t.run(adb, ["-P", String(this.#serverPort), ...args], { timeoutMs });
   }
   /** Start OUR adb server (own port, never -a) once, and verify its listener is loopback-only. A foreign wildcard server on our port is refused, not reused. */
@@ -220,15 +223,15 @@ class BaseHost {
       this.#serverP = (async () => {
         const r = await this.#t.run(adb, ["-P", String(this.#serverPort), "start-server"], { timeoutMs });
         if (r.code !== 0) throw new DeviceHostError("ADB_FAILED", `adb start-server failed: ${this.#redact(r.stderr).trim().slice(0, 200) || r.code}`);
-        await this.#assertLoopbackListener(this.#serverPort, "adb server");
+        await this.#assertLoopbackListener(this.#serverPort, "adb server", timeoutMs);
       })();
       this.#serverP.catch(() => { this.#serverP = null; });
     }
     return this.#serverP;
   }
   /** Fail closed: every listener on `port` must be loopback; no visible listener is also a refusal (cannot confirm). */
-  async #assertLoopbackListener(port, what) {
-    const addrs = await this.#t.listeners(port);
+  async #assertLoopbackListener(port, what, timeoutMs) {
+    const addrs = await this.#t.listeners(port, { timeoutMs });
     if (addrs.length === 0) throw new DeviceHostError("VERIFY_FAILED", `cannot confirm ${what} on port ${port} is listening on loopback`);
     const bad = addrs.filter((a) => !isLoopbackAddr(a));
     if (bad.length) throw new DeviceHostError("ADB_NONLOOPBACK", `${what} on port ${port} is bound to a non-loopback address (${bad.join(", ")})`);
@@ -240,9 +243,10 @@ class BaseHost {
     } catch (e) { if (e instanceof DeviceHostError) e.message = this.#redact(e.message); throw e; }
   }
 
-  async sdkPaths() { return this.#t.sdkPaths({}); }
+  async sdkPaths() { this.#guard(); return this.#t.sdkPaths({}); }
 
   async listDevices({ timeoutMs } = {}) {
+    this.#guard();
     const r = await this.#adb(["devices"], { timeoutMs });
     if (r.code !== 0) throw new DeviceHostError("ADB_FAILED", `adb devices failed: ${this.#redact(r.stderr).trim() || r.code}`);
     const out = [], seen = new Set();
@@ -259,6 +263,7 @@ class BaseHost {
 
   /** argv goes to the DEVICE's shell parser (after `adb -s <serial> shell`). Output is serial-redacted. */
   async shell(id, argv, { timeoutMs = DEFAULT_ADB_TIMEOUT_MS } = {}) {
+    this.#guard();
     if (!Array.isArray(argv) || argv.length === 0) throw new DeviceHostError("BAD_ARGS", "shell needs a non-empty argv");
     return this.#adbRedacted(["-s", this.#serialOf(id), "shell", ...argv], { timeoutMs });
   }
@@ -272,9 +277,13 @@ class BaseHost {
    * --no-rebind makes a collision an error. Retries happen only for address-in-use / existing-forward errors.
    */
   async forward(id, deviceSpec) {
+    this.#guard();
     if (typeof deviceSpec !== "string" || !DEVICE_SPEC_RE.test(deviceSpec)) throw new DeviceHostError("BAD_ARGS", "forward device spec must be localabstract:<name>");
     const serial = this.#serialOf(id);
     let last = "";
+    // Never cached: our server's bind is re-verified right before every forward (it may have been restarted with -a by
+    // something else since start), and the forward's own listener is verified right after.
+    await this.#assertLoopbackListener(this.#serverPort, "adb server");
     for (let attempt = 0; attempt < 8; attempt++) {
       const port = FORWARD_PORT_MIN + randomInt(FORWARD_PORT_MAX - FORWARD_PORT_MIN);
       const r = await this.#adbRedacted(["-s", serial, "forward", "--no-rebind", `tcp:${port}`, deviceSpec], {});
@@ -286,8 +295,7 @@ class BaseHost {
       try {
         await this.#assertLoopbackListener(port, "forward listener");
       } catch (e) {
-        try { await this.#adbRedacted(["-s", serial, "forward", "--remove", `tcp:${port}`], {}); } catch {}
-        console.warn(`[device-host] refused forward on port ${port}: ${e.message}`);
+        await this.#rollbackForward(serial, port, e);
         throw e;
       }
       if (!this.#forwards.has(id)) this.#forwards.set(id, new Set());
@@ -296,7 +304,26 @@ class BaseHost {
     }
     throw new DeviceHostError("FORWARD_FAILED", last || "adb forward collided 8 times");
   }
+  /** Must not fail open: remove the forward; if that fails, kill OUR adb server (drops every forward); if the port still listens or cannot be checked, poison the host. */
+  async #rollbackForward(serial, port, cause) {
+    console.error(`[device-host] REFUSED forward on port ${port}: ${cause.message}`);
+    let removed = false;
+    try { removed = (await this.#adbRedacted(["-s", serial, "forward", "--remove", `tcp:${port}`], {})).code === 0; } catch { /* below */ }
+    if (removed) return;
+    console.error(`[device-host] forward --remove failed for port ${port}; killing our adb server to drop all its forwards`);
+    let safe = false;
+    try {
+      await this.#adb(["kill-server"], { timeoutMs: 15_000 });
+      this.#serverP = null; this.#forwards.clear(); // the next call restarts and re-verifies the server
+      safe = (await this.#t.listeners(port, { timeoutMs: 10_000 })).length === 0;
+    } catch { /* safe stays false */ }
+    if (!safe) {
+      this.#poisoned = true;
+      console.error(`[device-host] POISONED ${this.targetKey}: port ${port} may still be listening on a non-loopback address; all further calls refuse until the host is recreated`);
+    }
+  }
   async removeForward(id, localPort) {
+    this.#guard();
     const set = this.#forwards.get(id);
     if (!Number.isInteger(localPort) || !set?.has(localPort)) throw new DeviceHostError("BAD_ARGS", "not a forward this host created for that device");
     const r = await this.#adbRedacted(["-s", this.#serialOf(id), "forward", "--remove", `tcp:${localPort}`], {}); // the same plain name adb stored
@@ -306,6 +333,7 @@ class BaseHost {
   }
 
   bootEmulator(avdName, opts = {}) {
+    try { this.#guard(); } catch (e) { return Promise.reject(e); } // always async
     const run = this.#state.chain.then(() => this.#boot(avdName, opts));
     this.#state.chain = run.catch(() => {});
     return run;
@@ -324,6 +352,7 @@ class BaseHost {
       if (left() <= 0) throw timeout();
       const { emulator } = await this.#t.sdkPaths({ timeoutMs: slice(20_000) });
       if (!emulator) throw new DeviceHostError("SDK_NOT_INSTALLED", "Android SDK emulator is not installed");
+      await this.#ensureServer((await this.#t.sdkPaths({ timeoutMs: slice(20_000) })).adb, slice()); // start-server + bind probe, under the deadline
       await this.listDevices({ timeoutMs: slice() }); // refreshes the serial map
       const taken = new Set([...this.#bySerial.keys()].map((x) => Number(/^emulator-(\d+)$/.exec(x)?.[1])).filter(Boolean));
       for (let p = EMU_PORT_MIN; p <= EMU_PORT_MAX && port === null; p += 2) {
@@ -368,6 +397,7 @@ class BaseHost {
     }
   }
   async stopEmulator(id) {
+    this.#guard();
     const serial = this.#serialOf(id);
     if (!serial.startsWith("emulator-")) throw new DeviceHostError("NOT_EMULATOR", "device is not an emulator");
     const child = this.#children.get(id);
@@ -392,11 +422,13 @@ class BaseHost {
 
   /** -> {ok:true, stageCleanup:'ok'|'failed'}; throws INSTALL_FAILED (with .stageCleanup). */
   async install(id, apkPath) {
+    this.#guard();
     const serial = this.#serialOf(id);
     if (typeof apkPath !== "string" || !/\.apk$/i.test(apkPath)) throw new DeviceHostError("BAD_ARGS", "install needs a .apk path");
     return this.#transfer(apkPath, (p) => this.#adbRedacted(["-s", serial, "install", "-r", p], { timeoutMs: 300_000 }), "INSTALL_FAILED");
   }
   async pushFile(id, localPath, remotePath) {
+    this.#guard();
     const serial = this.#serialOf(id);
     if (typeof remotePath !== "string" || !remotePath.startsWith("/") || /[\0\r\n]/.test(remotePath)) throw new DeviceHostError("BAD_ARGS", "remotePath must be an absolute device path");
     return this.#transfer(localPath, (p) => this.#adbRedacted(["-s", serial, "push", p, remotePath], { timeoutMs: 300_000 }), "PUSH_FAILED");
@@ -409,6 +441,7 @@ class BaseHost {
   }
   /** P3 fills this in. Signature fixed now: returns the child handle of the device-side scrcpy server (tunnel_forward=true). */
   async spawnScrcpyServer(id, _opts = {}) {
+    this.#guard();
     this.#serialOf(id);
     throw new DeviceHostError("NOT_IMPLEMENTED", "spawnScrcpyServer lands in P3");
   }
@@ -418,14 +451,22 @@ function localTransport(config, serverPort) {
   const envOf = () => scrubbedDeviceEnv(config.env ?? process.env, { ANDROID_ADB_SERVER_PORT: String(serverPort) });
   return {
     remote: false,
-    async listeners(port) {
+    async listeners(port, { timeoutMs = 15_000 } = {}) {
       if (process.platform === "linux") {
+        // Little-endian hex decoding below; refuse rather than mis-decode on a big-endian host.
+        if ((config.endianness ?? endianness()) !== "LE") throw new DeviceHostError("UNSUPPORTED_ENDIANNESS", "listener verification decodes /proc/net/tcp as little-endian; refusing on this host");
         const dir = config.procNetDir ?? "/proc/net";
-        const read = (f) => { try { return readFileSync(join(dir, f), "utf8"); } catch { return ""; } };
-        return [...parseProcNetListeners(read("tcp"), port, false), ...parseProcNetListeners(read("tcp6"), port, true)];
+        const read = (f, optional) => {
+          try { return readFileSync(join(dir, f), "utf8"); } catch (e) {
+            if (optional && e?.code === "ENOENT") return ""; // no IPv6 stack at all => no v6 listeners
+            throw new DeviceHostError("VERIFY_FAILED", `cannot read ${dir}/${f}: ${e?.code ?? e?.message}; refusing (fail closed)`);
+          }
+        };
+        return [...parseProcNetListeners(read("tcp", false), port, false), ...parseProcNetListeners(read("tcp6", true), port, true)];
       }
       if (process.platform === "win32") {
-        const r = await runArgv("powershell", ["-NoProfile", "-NonInteractive", "-Command", listenerScript(port)], { timeoutMs: 15_000, env: envOf() });
+        const r = await runArgv("powershell", ["-NoProfile", "-NonInteractive", "-Command", listenerScript(port)], { timeoutMs, env: envOf() });
+        if (r.code !== 0) throw new DeviceHostError("VERIFY_FAILED", `listener query failed: ${r.stderr.trim().slice(0, 160)}`);
         return r.stdout.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
       }
       throw new DeviceHostError("VERIFY_UNAVAILABLE", `cannot verify adb listener binds on ${process.platform}; refusing`);
@@ -468,8 +509,8 @@ function sshTransport(alias, config, stageRoot, serverPort) {
   return {
     remote: true,
     run,
-    async listeners(port) {
-      const r = await runArgv(config.sshBin ?? "ssh", ["-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", ...(config.sshArgs ?? []), "--", alias, buildListenerCommand(port)], { timeoutMs: 20_000, env: envOf() });
+    async listeners(port, { timeoutMs = 20_000 } = {}) {
+      const r = await runArgv(config.sshBin ?? "ssh", ["-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", ...(config.sshArgs ?? []), "--", alias, buildListenerCommand(port)], { timeoutMs, env: envOf() });
       if (r.code !== 0) throw new DeviceHostError("VERIFY_FAILED", `cannot list listeners on ${alias}: ${r.stderr.trim().slice(0, 160)}`);
       return r.stdout.split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
     },
@@ -542,7 +583,7 @@ export function createDeviceHost(config = {}) {
   const spec = String(config.host ?? env.VS_DEVICE_HOST ?? "local").trim() || "local";
   const cfg = { ...config, sdkRoot: config.sdkRoot ?? env.VS_DEVICE_SDK_ROOT ?? undefined, remoteStage: config.remoteStage ?? env.VS_DEVICE_REMOTE_STAGE ?? undefined };
   let host = hostRegistry.get(spec);
-  if (host) return host;
+  if (host && !host.poisoned) return host; // a poisoned host is replaced by a fresh one
   if (spec === "local") host = new LocalDeviceHost(cfg);
   else if (spec.startsWith("ssh:")) host = new SshDeviceHost(spec.slice(4), cfg);
   else throw new DeviceHostError("BAD_HOST", `VS_DEVICE_HOST must be local or ssh:<alias>, got "${spec}"`);
