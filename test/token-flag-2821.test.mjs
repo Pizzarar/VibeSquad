@@ -391,3 +391,118 @@ test("openDecisions drops a token-flag label on a closed resumable lead, keeps i
   assert.deepEqual(items.map((i) => [i.askerId, i.ask]), [["rn-lead-d", "pick a schema"]]);
   assert.deepEqual(resumable.labels, before, "the resumable lead's labels are left untouched");
 });
+
+// ---- rn-a6a3155179e6 M: evaluateLead's leftover clear and softFlagClear go through the runner's compare-and-clear ----
+
+const OWNER_ASK = { "needs-you": "pick a schema", "needs-you-reason": "pick a schema", "needs-you-at": "2026-12-19T00:00:00Z" };
+const askOf = (l) => [l["needs-you"], l["needs-you-reason"], l["needs-you-at"]];
+const LEAD_LABELS = { team: "vibesquad", lane: "vibesquad", role: "lead", ord: "3", "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00Z" };
+const THRESHOLDS = { flagTokens: 100_000, autoHandoffTokens: 250_000, hardCapTokens: 300_000 };
+
+/** A coordinator over a real Runner (labels merge per key; labels-if compares in one step) and a dir with no teams file. */
+function raceCoordinator(t, runner, extra = {}) {
+  const dir = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "tf2821-race-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const sent = [];
+  const cas = [];
+  const coord = createLeadHandoffCoordinator({
+    rootDir: dir, baseHome: dir,
+    setLabels: async (id, labels) => runner.updateMeta(id, { labels }),
+    clearLabelsIf: async (id, op) => { const r = runner.updateLabelsIf(id, op); cas.push(r.applied); return r; },
+    sendMessage: async (id, text) => { sent.push({ id, text }); },
+    createAgent: async () => { throw new Error("no successor expected"); },
+    listAgents: async () => [], getAgent: async () => null, deleteHeartbeat: async () => {}, appendLog: () => {},
+    ...extra,
+  });
+  return { coord, sent, cas };
+}
+const leadSnapshot = (labelsOf) => ({ id: "rn-lead", status: "idle", provider: "claude", model: "claude-opus-5-5", labels: { ...labelsOf("rn-lead") } });
+
+test("rn-a6a3155179e6 M: evaluateLead's leftover clear: an owner ask set after the snapshot survives the clear and the 100k nudge write", async (t) => {
+  const { runner, labelsOf } = realRunner(t, { "rn-lead": LEAD_LABELS });
+  const { coord, sent } = raceCoordinator(t, runner);
+  const snap = leadSnapshot(labelsOf); // read with the token flag ...
+  runner.updateMeta("rn-lead", { labels: OWNER_ASK }); // ... then the owner asks before the evaluation writes
+  const r = await coord.evaluateLead(snap, { usedTokens: 120_000, thresholds: THRESHOLDS });
+  assert.equal(r.stage, "flag-150");
+  assert.deepEqual(sent.map((s) => s.text), [SOFT_FLAG_NUDGE]);
+  assert.equal(labelsOf("rn-lead")["handoff-nudged"], "1");
+  assert.deepEqual(askOf(labelsOf("rn-lead")), askOf(OWNER_ASK), "neither the clear nor the stage write (from the snapshot) touched the ask");
+  // No race: the same evaluation clears the flag.
+  const { runner: r2, labelsOf: l2 } = realRunner(t, { "rn-lead": LEAD_LABELS });
+  const { coord: c2 } = raceCoordinator(t, r2);
+  await c2.evaluateLead(leadSnapshot(l2), { usedTokens: 50_000, thresholds: THRESHOLDS });
+  assert.deepEqual(askOf(l2("rn-lead")), ["", "", ""]);
+});
+
+test("rn-a6a3155179e6 M: softFlagClear on re-arm: an owner ask set after the snapshot survives; the nudge stamps still reset", async (t) => {
+  const { COMPACT_STAGE_LABEL, COMPACT_COUNT_LABEL, createCrossingTracker } = await import("../server/compact-crossing.mjs");
+  const armed = { ...LEAD_LABELS, [COMPACT_STAGE_LABEL]: "100000", [COMPACT_COUNT_LABEL]: "1", "handoff-nudged": "1", "handoff-flagged": "1" };
+  const { runner, labelsOf } = realRunner(t, { "rn-lead": armed });
+  const { coord, cas } = raceCoordinator(t, runner, { compactStep: async () => { throw new Error("no compaction on re-arm"); }, compactCrossing: createCrossingTracker() });
+  const snap = leadSnapshot(labelsOf);
+  runner.updateMeta("rn-lead", { labels: OWNER_ASK });
+  await coord.evaluateLead(snap, { usedTokens: 40_000, thresholds: THRESHOLDS });
+  const l = labelsOf("rn-lead");
+  assert.deepEqual(cas, [false, false], "leftover clear and softFlagClear each compared (and lost) against the live ask");
+  assert.deepEqual([l[COMPACT_STAGE_LABEL], l["handoff-nudged"], l["handoff-flagged"]], ["", "", ""], "re-arm still wrote its stamps");
+  assert.deepEqual(askOf(l), askOf(OWNER_ASK));
+});
+
+test("rn-a6a3155179e6 M: softFlagClear after an ok compaction: an owner ask set after the snapshot survives", async (t) => {
+  const { createCrossingTracker } = await import("../server/compact-crossing.mjs");
+  const { runner, labelsOf } = realRunner(t, { "rn-lead": { ...LEAD_LABELS, "handoff-nudged": "1", "handoff-flagged": "1" } });
+  let compacted = 0;
+  const { coord, cas } = raceCoordinator(t, runner, {
+    compactCrossing: createCrossingTracker(),
+    compactStep: async () => {
+      compacted += 1;
+      return { outcome: "ok", after: 40_000 };
+    },
+  });
+  const snap = leadSnapshot(labelsOf); // read with the token flag ...
+  runner.updateMeta("rn-lead", { labels: OWNER_ASK }); // ... then the owner asks before the evaluation writes
+  const r = await coord.evaluateLead(snap, { usedTokens: 260_000, thresholds: THRESHOLDS });
+  assert.equal(compacted, 1);
+  assert.equal(r.stage, "compact");
+  assert.deepEqual(cas, [false, false], "leftover clear and the post-compaction softFlagClear both compared against the live ask");
+  const l = labelsOf("rn-lead");
+  assert.deepEqual([l["handoff-nudged"], l["handoff-flagged"]], ["", ""]);
+  assert.deepEqual(askOf(l), askOf(OWNER_ASK));
+});
+
+// ---- rn-a6a3155179e6 L: a runner without the labels-if route (a real 404) clears nothing and the archive completes ----
+
+test("archive against a real runner HTTP server that 404s labels-if: nothing cleared, archive completes", async (t) => {
+  const { createServer, writeDiscovery } = await import("../runner/server.mjs");
+  const { RunnerClient } = await import("../server/backend/runner-client.mjs");
+  const { runner, labelsOf } = realRunner(t, { "rn-old": { ...FLAG_LABELS, role: "former-lead" } });
+  const srv = createServer(runner, { token: "t" });
+  // An older runner: no labels-if route, so the request falls through to its 404 'not found'.
+  const handle = srv.listeners("request")[0];
+  srv.removeAllListeners("request");
+  const seen = [];
+  srv.on("request", (req, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    if (req.url.endsWith("/labels-if")) { res.writeHead(404, { "content-type": "application/json" }); return res.end(JSON.stringify({ error: "not found" })); }
+    return handle(req, res);
+  });
+  await new Promise((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise((r) => srv.close(r)));
+  const home = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "tf2821-home-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  writeDiscovery(home, { port: srv.address().port, token: "t" });
+  const backend = new RunnerBackend({ client: new RunnerClient({ home, env: {} }), hooks: false, buildPrefix: async () => "", whosHere: async () => {} });
+  const warns = t.mock.method(console, "warn", () => {});
+  const out = await backend.archiveAgent("rn-old");
+  assert.ok(out.archivedAt);
+  assert.ok(seen.includes("POST /agents/rn-old/archive"));
+  assert.ok(seen.includes("POST /agents/rn-old/labels-if"), "the clear was attempted");
+  assert.ok(runner._fold("rn-old").meta.archivedAt ?? runner.status("rn-old")?.archivedAt, "archived on the runner");
+  assert.deepEqual(askOf(labelsOf("rn-old")), askOf(FLAG_LABELS), "nothing cleared");
+  assert.ok(warns.mock.calls.some((c) => /archive token-flag clear rn-old: .*404|not found/.test(String(c.arguments[0]))));
+  // The current runner answers a missing id with 404 too (rn-a6a3155179e6 L): updateLabelsIf rejects with that status.
+  srv.removeAllListeners("request");
+  srv.on("request", handle);
+  await assert.rejects(backend.updateLabelsIf("rn-nope", tokenFlagClearOps(FLAG_LABELS)[0]), (e) => e.status === 404);
+});

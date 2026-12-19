@@ -1600,6 +1600,101 @@ for (const retireImmediately of [false, true]) {
   });
 }
 
+// ---- rn-a6a3155179e6 M: an owner ask set on the outgoing lead between a handoff's read and its retire write survives ----
+
+const OWNER_ASK = { "needs-you": "pick a schema", "needs-you-reason": "pick a schema", "needs-you-at": "2026-12-19T00:00:00.000Z" };
+const askOf = (labels) => [labels["needs-you"], labels["needs-you-reason"], labels["needs-you-at"]];
+
+/** The decision fixture with the old lead carrying a token flag, a roster that lists snapshots (copies), and a race hook. */
+async function tokenFlagRaceFixture(t, { onList, onCreate, onGet } = {}) {
+  const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
+  const ref = {};
+  const fx = await decisionTakeoverFixture(t, {
+    // A roster listing is a snapshot: the coordinator never sees later writes to the live agent through it.
+    listAgents: async () => {
+      const snap = [...ref.agents.values()].map((a) => ({ ...a, labels: { ...a.labels } }));
+      await onList?.(ref);
+      return snap;
+    },
+    getAgent: async (id) => {
+      const a = ref.agents.get(id);
+      const snap = a ? { ...a, labels: { ...a.labels } } : null;
+      await onGet?.(ref, id);
+      return snap;
+    },
+    createAgent: async ({ labels, prompt }) => {
+      await onCreate?.(ref);
+      const agent = { id: "rn-next-" + ref.agents.size, status: "idle", labels, prompt };
+      ref.agents.set(agent.id, agent);
+      return agent;
+    },
+  });
+  ref.agents = fx.agents;
+  ref.old = fx.old;
+  ref.ownerAsk = () => Object.assign(fx.old.labels, OWNER_ASK); // the owner (or the lead itself) sets a real ask on the live lead
+  Object.assign(fx.old.labels, { "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": "2026-12-01T00:00:00.000Z" });
+  return { ...fx, ref, snapshot: () => ({ ...fx.old, labels: { ...fx.old.labels } }) };
+}
+
+test("rn-a6a3155179e6 M: handoff with immediate retire: an owner ask set while the successor spawns survives the retire write", async (t) => {
+  const { coordinator, old, snapshot } = await tokenFlagRaceFixture(t, { onCreate: (ref) => ref.ownerAsk() });
+  const res = await coordinator.triggerSelfHandoff(snapshot(), { retireImmediately: true });
+  assert.equal(res.retiredImmediately, true, JSON.stringify(res.error ?? ""));
+  assert.equal(old.labels.role, "former-lead");
+  assert.deepEqual(askOf(old.labels), askOf(OWNER_ASK), "neither the stale snapshot's flag text nor the clear overwrote the ask");
+});
+
+test("rn-a6a3155179e6 M: confirmTakeover: an owner ask set after its re-read (while predecessor cards load) survives the retire write", async (t) => {
+  let armed = false;
+  const { coordinator, old, snapshot, collect } = await tokenFlagRaceFixture(t, { onList: (ref) => { if (armed) { armed = false; ref.ownerAsk(); } } });
+  const { successorId } = await coordinator.triggerSelfHandoff(snapshot());
+  assert.equal(old.labels.role, "lead");
+  armed = true;
+  assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, true);
+  assert.equal(armed, false, "the ask landed inside confirmTakeover");
+  assert.equal(old.labels.role, "former-lead");
+  assert.deepEqual(askOf(old.labels), askOf(OWNER_ASK));
+  // The real owner card still goes to the successor (behaviour unchanged): the logged ask the fixture wrote.
+  assert.ok((await collect()).some((i) => i.ask === "Carry me?" && i.askerId === successorId));
+});
+
+test("rn-a6a3155179e6 M: without a race the same retire still clears the token flag (compare-and-clear applied)", async (t) => {
+  const { coordinator, old, snapshot } = await tokenFlagRaceFixture(t);
+  const res = await coordinator.triggerSelfHandoff(snapshot(), { retireImmediately: true });
+  assert.equal(res.retiredImmediately, true);
+  assert.deepEqual(askOf(old.labels), ["", "", ""]);
+});
+
+test("rn-a6a3155179e6 M: a force retire (retireLeadRecord) from a listed snapshot never overwrites an owner ask set after the listing", async (t) => {
+  let armed = true;
+  const { coordinator, old } = await tokenFlagRaceFixture(t, { onList: (ref) => { if (armed) { armed = false; ref.ownerAsk(); } } });
+  const res = await coordinator.retireStaleLeads({ teamId: "site", laneId: "site-polish", force: true });
+  assert.deepEqual(res.retired.map((r) => r.id), [old.id]);
+  assert.equal(old.labels.role, "former-lead");
+  assert.deepEqual(askOf(old.labels), askOf(OWNER_ASK));
+});
+
+for (const race of [false, true]) {
+  test(`rn-a6a3155179e6 M: a dead pending successor's eviction writes only role keys (owner ask set after its fetch survives: ${race})`, async (t) => {
+    const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
+    let armedFor = null;
+    const { coordinator, agents, old, snapshot } = await tokenFlagRaceFixture(t, {
+      onGet: (ref, id) => { if (id === armedFor) { armedFor = null; Object.assign(ref.agents.get(id).labels, OWNER_ASK); } },
+    });
+    const first = await coordinator.triggerSelfHandoff(snapshot());
+    const succ = agents.get(first.successorId);
+    succ.status = "closed";
+    Object.assign(succ.labels, { "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON });
+    if (race) armedFor = succ.id;
+    const retry = await coordinator.triggerSelfHandoff(snapshot());
+    assert.notEqual(retry.successorId, first.successorId);
+    assert.equal(armedFor, null);
+    assert.equal(succ.labels.role, "former-lead");
+    assert.deepEqual(askOf(succ.labels), race ? askOf(OWNER_ASK) : ["", "", ""]);
+    assert.equal(old.labels.role, "lead", "the old lead stays pending on the new successor");
+  });
+}
+
 test("B7: classic lanes keep the prose handoff packet; chips are not used for them", async () => {
   const { usesContextChips } = await import("../server/context-chips.mjs");
   const cfg = { teams: [{ id: "t", lanes: [{ id: "classic-lane" }, { id: "pilot", controller: "one-chat" }] }] };

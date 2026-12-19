@@ -36,8 +36,18 @@ function makeRunner() {
     async updateAgent(id, { name, labels }) {
       const a = agents.get(id);
       if (!a) return;
-      if (labels) a.labels = { ...labels };
+      if (labels) a.labels = { ...a.labels, ...labels }; // the runner merges a labels patch per key (runner/fold-index.mjs)
       if (name) a.title = name;
+    },
+    // idea-2821: Runner.updateLabelsIf semantics (compare-and-set in one step).
+    async updateLabelsIf(id, { labels, ifLabels }) {
+      const a = agents.get(id);
+      if (!a) throw new Error(`no such agent ${id}`);
+      for (const [k, allowed] of Object.entries(ifLabels)) {
+        if (!allowed.includes(String(a.labels?.[k] ?? "").trim())) return { applied: false };
+      }
+      a.labels = { ...a.labels, ...labels };
+      return { applied: true };
     },
     async sendAgentPrompt(id, text, opts) {
       sent.push({ id, text, ...(opts?.steerOnly ? { steerOnly: true } : {}) });
