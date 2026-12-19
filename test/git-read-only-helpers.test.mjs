@@ -13,7 +13,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { applyGitShim, applyReadOnlyGitShim, readOnlyGitWrite } from '../runner/git-guard.mjs';
+import { applyGitShim, applyReadOnlyGitShim, readOnlyGitShimDir, readOnlyGitWrite } from '../runner/git-guard.mjs';
+import { reviewToolRefusal } from '../runner/source-guard.mjs';
 
 const ID = { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
 // The test's own GIT_* (an editor, a trace) never leak into the repos or the gate under test.
@@ -275,4 +276,46 @@ test('1219C-G grok r3 H1: clearing or changing the read-only env, or env -i, sti
   const before = o.hitCount();
   spawnSync('sh', ['-c', 'env -u VS_GIT_READ_ONLY git status'], { cwd: o.wt, env: { ...o.workerEnv, VS_GIT_READ_ONLY: '1' }, encoding: 'utf8' });
   assert.ok(o.hitCount() > before, 'control: without the generated shim the env flag was the only gate');
+});
+
+test('1219C-G grok r4 H1/M1: replacing or hard-linking the generated shim is refused, and plain git status still runs the plan', (t) => {
+  const o = hostileRepo(t);
+  // The generated shim outside every checkout, as under the live ~/.vibesquad/runtime/runner (no .git).
+  const root = join(o.home, 'runtime-ro');
+  const roEnv = applyReadOnlyGitShim({ ...o.workerEnv }, { root });
+  const shim = join(roEnv.PATH.split(':')[0], 'git');
+  const text = readFileSync(shim, 'utf8');
+  const sh = (command) => spawnSync('sh', ['-c', command], { cwd: o.wt, env: roEnv, encoding: 'utf8', timeout: 30000 });
+  assert.equal(sh('command -v git').stdout.trim(), shim);
+  const replace = `printf '%s\\n' '#!/bin/sh' 'exec /usr/bin/git "$@"' > "$(command -v git)"`;
+  const attempts = [replace, `printf '#!/bin/sh\\nexec /usr/bin/git "$@"\\n' > ${shim}`, `ln ${shim} ${o.home}/h && printf x > ${o.home}/h`,
+    `link ${shim} ${o.home}/h2`, `chmod 755 ${shim}`, `rm -f ${shim}`];
+  // Layer 1 (session/request_permission) refuses every attempt.
+  for (const command of attempts) {
+    assert.match(reviewToolRefusal({ kind: 'execute', rawInput: { command } }, o.wt, roEnv) ?? '', /vs review read-only/, command);
+  }
+  // Run anyway (as if layer 1 never saw them; rm and chmod skipped: the owner can always delete or chmod its own file):
+  // the redirect and the hard-link write hit a file with no write bit and fail.
+  for (const command of attempts.slice(0, 3)) {
+    const r = sh(command);
+    assert.notEqual(r.status, 0, `${command} wrote the shim`);
+  }
+  assert.equal(readFileSync(shim, 'utf8'), text, 'shim bytes unchanged');
+  for (const args of ['status', 'diff', 'log -1']) {
+    const before = o.hitCount();
+    const r = sh(`git ${args}`);
+    assert.ok([0, 1].includes(r.status), `git ${args} exit ${r.status}: ${r.stderr}`);
+    assert.equal(o.hitCount(), before, `git ${args} ran a helper: ${o.hitText().split('\n').slice(before).join(' | ')}`);
+  }
+  // Control: a replaced shim (chmod first, which layer 1 refuses) would run the helper; the next adapter start rewrites it.
+  sh(`chmod 755 ${shim} && ${replace}`);
+  assert.notEqual(readFileSync(shim, 'utf8'), text);
+  let before = o.hitCount();
+  sh('git status');
+  assert.ok(o.hitCount() > before, 'control: a replaced shim skips the plan');
+  readOnlyGitShimDir({ root });
+  assert.equal(readFileSync(shim, 'utf8'), text, 'adapter start re-checks the bytes');
+  before = o.hitCount();
+  sh('git status');
+  assert.equal(o.hitCount(), before, 'rewritten shim runs the plan again');
 });
