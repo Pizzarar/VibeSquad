@@ -157,7 +157,8 @@ export function reviewAliases({ tip, upstream, cwd = process.cwd(), git = defaul
  *      no merge commit, and either the `git patch-id --stable` sequence of the non-merge commits in B..R equals that of
  *      N..C (commit-for-commit cherry-pick/rebase) or N..C is one commit whose canonical diff equals B..R's (a squash);
  *   4. replaying B..R onto N (`merge-tree --write-tree --merge-base B N R`) is clean and gives C's tree exactly, which pins
- *      every hunk to its place and refuses a whitespace-only drift patch-id would ignore.
+ *      every hunk to its place and refuses a whitespace-only drift patch-id would ignore; commit for commit, each prefix
+ *      B..r_i replayed onto N must also give the i-th candidate commit's tree (no unreviewed intermediate tree).
  * Returns { ok, path: "patch-equivalent"|null, reason }.
  */
 export function reviewPatchEquivalent({ reviewed, candidate, base = "", upstream = "", cwd = process.cwd(), git = defaultGit } = {}) {
@@ -212,21 +213,33 @@ export function reviewPatchEquivalent({ reviewed, candidate, base = "", upstream
     const ids = (from, to) => {
       const shas = run(["rev-list", "--reverse", "--no-merges", `--max-count=${MAX_TRANSITION_COMMITS + 1}`, to, `^${from}`]).split("\n").filter(Boolean);
       if (shas.length > MAX_TRANSITION_COMMITS) return null;
-      return shas.map((sha) => run(["patch-id", "--stable"], run([...PATCH_ARGS, `${sha}^`, sha])).trim().split(/\s+/)[0] ?? "");
+      return shas.map((sha) => ({ sha, id: run(["patch-id", "--stable"], run([...PATCH_ARGS, `${sha}^`, sha])).trim().split(/\s+/)[0] ?? "" }));
     };
     const a = ids(B, R);
     const b = ids(N, C);
-    if (!a?.length || !b?.length || [...a, ...b].some((x) => !x)) return stale("the candidate's change is not patch-equivalent to the reviewed change");
-    const commitForCommit = a.join(",") === b.join(",");
+    if (!a?.length || !b?.length || [...a, ...b].some((x) => !x.id)) return stale("the candidate's change is not patch-equivalent to the reviewed change");
+    const commitForCommit = a.map((x) => x.id).join(",") === b.map((x) => x.id).join(",");
     const squash = b.length === 1 && reviewedDiff === canonicalUnitDiff(run([...PATCH_ARGS, N, C]));
     if (!commitForCommit && !squash) return stale("the candidate's change is not patch-equivalent to the reviewed change");
-    let replay = "";
-    try {
-      replay = run(["merge-tree", "--write-tree", "--no-messages", "--merge-base", B, N, R]).split("\n")[0].trim();
-    } catch {
-      return stale("the reviewed change does not replay cleanly onto the candidate's base");
+    const replayOnto = (rev) => {
+      try {
+        return run(["merge-tree", "--write-tree", "--no-messages", "--merge-base", B, N, rev]).split("\n")[0].trim();
+      } catch {
+        return "";
+      }
+    };
+    // Round 3 M1 (rn-1d1c1e0171f7): patch-id ignores whitespace and hunk positions, so equal ids plus an equal final tree
+    // still let an unreviewed intermediate tree through. Commit for commit, each candidate commit's tree must be the
+    // reviewed prefix B..r_i replayed onto N; any conflict or mismatch refuses.
+    if (commitForCommit && b.length > 1) {
+      for (const [i, r] of a.entries()) {
+        const t = replayOnto(r.sha);
+        if (!t || t !== run(["rev-parse", `${b[i].sha}^{tree}`]).trim()) return stale(`candidate commit ${b[i].sha.slice(0, 8)} is not reviewed commit ${r.sha.slice(0, 8)} on the candidate's base`);
+      }
     }
-    if (!replay || replay !== run(["rev-parse", `${C}^{tree}`]).trim()) return stale("the candidate tree is not the reviewed change on its base");
+    const replay = replayOnto(R);
+    if (!replay) return stale("the reviewed change does not replay cleanly onto the candidate's base");
+    if (replay !== run(["rev-parse", `${C}^{tree}`]).trim()) return stale("the candidate tree is not the reviewed change on its base");
     return { ok: true, path: "patch-equivalent", reason: "" };
   } catch (err) {
     return stale(`git: ${String(err?.message ?? err).split("\n")[0]}`);

@@ -484,3 +484,55 @@ test("idea-2946 M2: empty net diff, a merge in the candidate, an extra add+rever
   f.git("revert", "--no-edit", X);
   assert.match(f.eq(f.R, f.git("rev-parse", "HEAD")).reason, /not patch-equivalent/);
 });
+
+// Round 3 M1 (rn-1d1c1e0171f7): patch-id ignores whitespace and hunk positions and only the final tree was replayed, so an
+// unreviewed intermediate tree could inherit the PASS. Each candidate commit's tree must be the reviewed prefix on its base.
+test("idea-2946 r3 M1: an intermediate tree that differs by whitespace or hunk position is not patch-equivalent", () => {
+  const f = cherryShape();
+  const block = ["p", "q", "r", "s", "t", "u", "v"];
+  const plain = [...block, ...block, ...block];
+  const withX = (at, x = "X") => [...plain.slice(0, at), x, ...plain.slice(at)];
+  // Reviewed series: add r.txt, insert X in block 1, drop it again, add w.txt (non-empty net diff, same final tree).
+  const series = (insert) => {
+    f.write("r.txt", plain);
+    f.commit("add r");
+    f.write("r.txt", insert);
+    f.commit("insert X");
+    f.write("r.txt", plain);
+    f.commit("drop X");
+    f.write("w.txt", "w\n");
+    return f.commit("add w");
+  };
+  f.git("checkout", "-q", "-b", "rev3", f.R);
+  const R = series(withX(4));
+  for (const [label, insert] of [["hunk position (block 2)", withX(11)], ["whitespace", withX(4, "X ")]]) {
+    f.git("checkout", "-q", "-B", "cand3", f.U);
+    f.git("cherry-pick", `${f.R}~2..${f.R}`);
+    const C = series(insert);
+    assert.equal(f.git("diff", "--name-only", `${C}~4`, C), "r.txt\nw.txt", `${label}: same final change`);
+    const r = f.eq(R, C);
+    assert.equal(r.ok, false, `${label} must refuse`);
+    assert.match(r.reason, /is not reviewed commit .* on the candidate's base/, label);
+  }
+  // Same series replayed faithfully (cherry-pick) still carries.
+  f.git("checkout", "-q", "-B", "cand3", f.U);
+  f.git("cherry-pick", `${f.R}~2..${R}`);
+  assert.deepEqual(f.eq(R, f.git("rev-parse", "HEAD")), { ok: true, path: "patch-equivalent", reason: "" });
+});
+
+test("idea-2946 r3 M1: a clean multi-commit rebase onto upstream that edits the same file still carries", () => {
+  const f = cherryShape();
+  f.git("checkout", "-q", "-b", "rev3", f.R);
+  f.edit("a.txt", 15, "line 15 unit");
+  f.commit("unit 3");
+  f.edit("a.txt", 30, "line 30 unit again");
+  const R = f.commit("unit 4");
+  f.git("checkout", "-q", "-b", "up3", f.U);
+  f.edit("a.txt", 5, "line 5 up");
+  const U2 = f.commit("upstream 2");
+  f.git("checkout", "-q", "-b", "rebased", R);
+  f.git("rebase", "-q", U2);
+  const C = f.git("rev-parse", "HEAD");
+  assert.notEqual(C, R);
+  assert.deepEqual(f.eq(R, C, U2), { ok: true, path: "patch-equivalent", reason: "" });
+});
