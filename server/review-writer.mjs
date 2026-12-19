@@ -1289,7 +1289,9 @@ export function claudeCrossSpotCheckText({ family = DEFAULT_REVIEW_FAMILY, branc
  * runner-log record of who wrote the branch (or the range from `base`, reviewRangeBaseOf). With it, a candidate run counts
  * only when writerRunsByEvidence says it wrote the scope, and the result carries `scope` per branch
  * ("range" | "branch" | "fallback"). A loader that throws or returns null = every candidate counts (pre-1782).
- * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: (explainedTip: string) => Promise<{families: string[], unknownCoauthor: boolean} | null>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string} | null}} [opts]
+ * @param {{labels?: Record<string, any>, cwd?: string, agents?: any[] | (() => any[] | Promise<any[]>), evidence?: Function, rangeWriters?: (explainedTip: string) => Promise<{families: string[], unknownCoauthor: boolean} | null>, perFamily?: boolean, promise?: {families: string[], branch: string, tip: string} | null, runWorktrees?: ((runs: any[]) => Promise<Map<string, {branches: string[], made: Set<string>, unreadable: boolean}>>) | null, namesBranch?: ((run: any, names: string[]) => Promise<boolean | null>) | null}} [opts]
+ * idea-2840: `runWorktrees` (loadRunWorktrees) widens a branch's runs by worktree git state; `namesBranch` (runLogNamesBranch)
+ * judges a run whose worktree is gone.
  * idea-1798: also `writerModels` (Claude model lines: branch record UNION labels), `writerModelsKnown` (EVERY branch looked up
  * records Claude writer runs, and every one's model line is known) and `tips` (branch -> tip sha, from the evidence).
  * rn-e943b4657995 M1: known also needs the evidence to have explained every branch's scope. No loader, a loader that throws or

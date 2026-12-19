@@ -47,8 +47,11 @@ test("idea-2834/2817: vs verdict gives the same Tier A verdict from the writer w
   async () => {
     const dir = mkdtempSync(join(tmpdir(), "vs-verdict-lookup-"));
     const main = join(dir, "VibeSquad");
-    const writerWt = join(dir, "worktrees", "unit-lost-verdict");
-    const mergeWt = join(dir, "worktrees", "unit-merge");
+    // idea-2840: the worktrees live in the managed sanctuary namespace, so a gone writer worktree fails closed.
+    const prevRoot = process.env.VIBESQUAD_WORKTREES_DIR;
+    process.env.VIBESQUAD_WORKTREES_DIR = join(dir, "worktrees");
+    const writerWt = join(dir, "worktrees", "VibeSquad", "unit-lost-verdict");
+    const mergeWt = join(dir, "worktrees", "VibeSquad", "unit-merge");
     mkdirSync(main, { recursive: true });
     try {
       git(main, ["init", "-q"]);
@@ -87,11 +90,28 @@ test("idea-2834/2817: vs verdict gives the same Tier A verdict from the writer w
         assert.equal(res.code, GATE_EXIT.notReviewer, res.err);
         assert.match(res.err, /REFUSED: Unexplained Tier A commit or missing writer history[\s\S]*no writer history at all/);
       }
-      // A review run whose own cwd does not name the unit gets no writer from the caller's worktree either.
-      const res = await verdict(writerWt, { ...reviewer, cwd: mergeWt }, [writer], message);
-      assert.equal(res.code, GATE_EXIT.notReviewer, res.err);
-      assert.match(res.err, /no writer history at all/);
+      // idea-2840: a review run whose own cwd is the merge worktree still finds the writer, by the writer worktree's git
+      // branch (unit-r2), from every caller checkout.
+      for (const cwd of [writerWt, mergeWt, main]) {
+        const res = await verdict(cwd, { ...reviewer, cwd: mergeWt }, [writer], message);
+        assert.equal(res.code, GATE_EXIT.pass, `${cwd}\n${res.err}`);
+      }
+      // C1: the caller's cwd never steers the lookup. Once the writer worktree is gone (swept) and its run left no runner
+      // log, only the review run's own recorded cwd decides: the writer's former worktree still names the unit (a swept run
+      // explains its commits by its record), while the merge worktree names nothing and the commits stay unexplained (the
+      // gone run is an extra writer that never explains a commit), whichever checkout the caller runs from.
+      git(main, ["worktree", "remove", "--force", writerWt]);
+      for (const cwd of [mergeWt, main]) {
+        const named = await verdict(cwd, reviewer, [writer], message);
+        assert.equal(named.code, GATE_EXIT.pass, `${cwd}\n${named.err}`);
+        const res = await verdict(cwd, { ...reviewer, cwd: mergeWt }, [writer], message);
+        assert.equal(res.code, GATE_EXIT.notReviewer, `${cwd}\n${res.err}`);
+        assert.match(res.err, /REFUSED: Unexplained Tier A commit or missing writer history/);
+        assert.ok(res.err.includes(tip.slice(0, 8)), res.err);
+      }
     } finally {
+      if (prevRoot === undefined) delete process.env.VIBESQUAD_WORKTREES_DIR;
+      else process.env.VIBESQUAD_WORKTREES_DIR = prevRoot;
       rmSync(dir, { recursive: true, force: true });
     }
   },

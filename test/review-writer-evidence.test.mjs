@@ -1164,7 +1164,9 @@ test("idea-2834/2817: Tier A verdict finds writers from the reviewed unit in any
       const tooEarly = [{ ...writer, updatedAt: new Date(T0 + 5 * MIN + 30_000).toISOString() }];
       for (const cwd of [writerWt, mergeWt]) {
         await verifyReview(cwd, tip, elsewhere, async () => agents); // idea-2840: found by git branch
-        await assert.rejects(verifyReview(cwd, tip, noCwd, async () => agents), /no writer history at all/);
+        // idea-2840: no recorded reviewer cwd still resolves, from the reviewed branch's git state (unit-r2 is checked out
+        // in the writer worktree); the caller's cwd never steers it, and the refusals below still hold.
+        await verifyReview(cwd, tip, noCwd, async () => agents);
         await assert.rejects(verifyReview(cwd, tip, reviewer, async () => []), /no writer history at all/);
         await assert.rejects(verifyReview(cwd, tip, reviewer, async () => tooEarly), error =>
           error.message.startsWith("Unexplained Tier A") && error.message.includes(tip.slice(0, 8)));
