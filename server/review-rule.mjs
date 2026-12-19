@@ -173,7 +173,7 @@ export const WRITER_BLOCK = [
   "If mutating state: check double-submit, remount, failed-save rollback, and TOCTOU.",
   "Run affected suites green, check git diff --stat matches scope, and record the failing->passing test command in done.",
 ].join("\n");
-export const SECURITY_REVIEW_LINE = "At stakes=tierA-security: check fail-closed routes, no default-allow branch, path/symlink traversal, and HTTP origin/topic binding.";
+export const SECURITY_REVIEW_LINE = "On Tier A work that touches auth, crypto, relay, remote-proxy, file paths or HTTP endpoints: check fail-closed routes, no default-allow branch, path/symlink traversal, and HTTP origin/topic binding.";
 
 export const FINDING_CATEGORIES = Object.freeze(["validation", "docs-scope", "ui", "weak-test", "race-state", "security", "other"]);
 export const VERDICT_LINE_NOTE =
