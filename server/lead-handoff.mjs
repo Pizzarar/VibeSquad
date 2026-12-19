@@ -5,7 +5,7 @@ import { buildContextChips, usesContextChips, withSavedReply } from "./context-c
 import { workerBranchState } from "./worker-branch.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PLAN_PATH_RE } from "./plan-log.mjs";
@@ -718,10 +718,9 @@ export function synthesizeHandoffPacket({
   lines.push("");
   lines.push(`## Lane Brainstorm Summary (${summary.path})`);
   lines.push("");
-  const sid = randomBytes(6).toString("hex");
-  lines.push(`<!-- vs:summary-begin id=${sid} -->`);
-  lines.push(neutralizeSummaryMarkers(summary.content.trim()));
-  lines.push(`<!-- vs:summary-end id=${sid} -->`);
+  const briefBody = summary.content.trim();
+  const briefStart = lines.join("\n").length + 1;
+  lines.push(briefBody);
   lines.push("");
   const usageTrend = join(getBaseHome(baseHome), "runner", "usage-weekly", "latest.md");
   if (existsSync(usageTrend)) lines.push(`Usage 4-week trend: ${usageTrend}`, "");
@@ -729,6 +728,12 @@ export function synthesizeHandoffPacket({
   const content = lines.join("\n");
   mkdirSync(dirname(packetPath), { recursive: true });
   writeFileSync(packetPath, content, "utf8");
+  // E2: the brief's boundaries are synthesis-owned metadata for THIS packet revision (offsets + hash of the exact text). Never
+  // markers inside the packet text, so manual/legacy/edited packets stay opaque and the default render is untouched.
+  const summarySection = content.slice(briefStart, briefStart + briefBody.length) === briefBody
+    ? { v: 1, sha256: packetSha(content), start: briefStart, end: briefStart + briefBody.length }
+    : null;
+  try { writeFileSync(summarySidecarPath(packetPath), JSON.stringify(summarySection ?? {}), "utf8"); } catch { /* opaque packet: full arm behaviour */ }
 
   const snapshotPath = join(
     dirname(packetPath),
@@ -746,6 +751,7 @@ export function synthesizeHandoffPacket({
     logEntries,
     summaryPath: summary.path,
     summaryContent: summary.content,
+    summarySection,
     openWorkers,
   };
 }
@@ -761,46 +767,24 @@ export const isNonClaudeProvider = (provider) => {
   return p !== "" && (PROVIDERS[p]?.needsToolOutputBudget ?? true);
 };
 
+const SUMMARY_OMITTED = "(full text omitted here: see the clipped BRAINSTORM SUMMARY block below)";
+const packetSha = (text) => createHash("sha256").update(String(text), "utf8").digest("hex");
+const summarySidecarPath = (packetPath) => `${packetPath}.summary.json`;
+
+/** Sidecar written by synthesizeHandoffPacket for the packet at packetPath; null when absent/unreadable. Caller must still match the hash. */
+export function readSummarySection(packetPath) {
+  try { return JSON.parse(readFileSync(summarySidecarPath(packetPath), "utf8")); } catch { return null; }
+}
+
 /**
  * E2: a synthesized packet inlines the full Brainstorm summary. In the clipped arm the summary reaches the successor once, clipped,
- * in its own block, so the packet copy in the prompt is replaced by a marker (the stored packet file is never touched).
+ * in its own block, so the packet copy is replaced by a marker (the stored packet file is never touched). Only synthesis-owned
+ * metadata whose hash matches the exact packet text is trusted; any other packet (legacy, manual, edited) is opaque and returned whole.
  */
-function dropPacketSummary(packet) {
-  const sec = findSummarySection(packet);
-  if (sec) return packet.slice(0, sec.start) + SUMMARY_OMITTED + packet.slice(sec.end);
-  // LEGACY packets only (written before the delimiters existed): locate the section by structure, end-anchored. Packets that carry
-  // delimiters never reach this path.
-  const m = /^## Lane Brainstorm Summary \(.*\)\n\n/m.exec(packet);
-  if (!m) return packet;
-  const bodyStart = m.index + m[0].length;
-  const footer = /\n\nUsage 4-week trend: [^\n]*usage-weekly[\/]latest\.md\s*$/.exec(packet);
-  const bodyEnd = footer && footer.index + 2 >= bodyStart ? footer.index + 2 : packet.length;
-  return packet.slice(0, bodyStart) + SUMMARY_OMITTED + "\n\n" + packet.slice(bodyEnd);
-}
-
-const SUMMARY_OMITTED = "(full text omitted here: see the clipped BRAINSTORM SUMMARY block below)";
-
-/** Synthesis writes the brief between a begin/end marker pair that shares a random id; brief text can never carry that id. */
-function neutralizeSummaryMarkers(text) {
-  return text.replace(/vs:summary-(begin|end)/g, "vs:summary\u200b-$1");
-}
-
-/** Marker lines of the section, matched by id pair only. Returns { start, end, bodyStart, bodyEnd } or null (legacy packet). */
-function findSummarySection(packet) {
-  const re = /^<!-- vs:summary-begin id=([0-9a-f]{12}) -->\n/gm;
-  for (let m; (m = re.exec(packet)); ) {
-    const endMarker = `\n<!-- vs:summary-end id=${m[1]} -->`;
-    const at = packet.indexOf(endMarker, m.index + m[0].length - 1);
-    if (at < 0) continue;
-    return { start: m.index, end: at + endMarker.length, bodyStart: m.index + m[0].length, bodyEnd: at };
-  }
-  return null;
-}
-
-/** Full arm: the markers are invisible, so the rendered prompt matches the pre-delimiter render byte for byte. */
-function stripSummaryMarkers(packet) {
-  const sec = findSummarySection(packet);
-  return sec ? packet.slice(0, sec.start) + packet.slice(sec.bodyStart, sec.bodyEnd) + packet.slice(sec.end) : packet;
+function dropPacketSummary(packet, sec) {
+  if (!sec || typeof sec !== "object" || !Number.isInteger(sec.start) || !Number.isInteger(sec.end)) return packet;
+  if (sec.start < 0 || sec.end < sec.start || sec.end > packet.length || sec.sha256 !== packetSha(packet)) return packet;
+  return packet.slice(0, sec.start) + SUMMARY_OMITTED + packet.slice(sec.end);
 }
 
 export function buildSuccessorPrompt({
@@ -825,6 +809,7 @@ export function buildSuccessorPrompt({
   provider = "",
   chipsRoster = false,
   leadBoot = "",
+  summarySection = null,
 }) {
   const laneUpper = (laneName || laneId).toUpperCase();
   const workerLines = chipsRoster
@@ -853,7 +838,7 @@ export function buildSuccessorPrompt({
     ...workerLines,
     "",
     `--- BEGIN HANDOFF PACKET (${packetPath}) ---`,
-    defangPromptFences(leadBoot === "clipped" ? dropPacketSummary(String(packetContent ?? "").trim()) : stripSummaryMarkers(String(packetContent ?? "").trim())),
+    defangPromptFences((leadBoot === "clipped" ? dropPacketSummary(String(packetContent ?? ""), summarySection) : String(packetContent ?? "")).trim()),
     `--- END HANDOFF PACKET ---`,
     "",
     `--- BEGIN BRAINSTORM SUMMARY (${summaryPath}) ---`,
@@ -1294,6 +1279,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
     let packetContent = "";
+    let summarySection = null; // E2: synthesis-owned boundaries of the inlined brief (hash-checked in buildSuccessorPrompt)
     let synthesized = false;
 
     // B7: a one-chat pilot lane re-primes from capped, deterministic records, never the prose packet (no read, no write,
@@ -1334,9 +1320,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
           work,
         });
         packetContent = syn.content;
+        summarySection = syn.summarySection;
         synthesized = true;
       } else {
         packetContent = readFileSync(packetPath, "utf8");
+        summarySection = readSummarySection(packetPath);
       }
     }
 
@@ -1396,6 +1384,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       trigger,
       packetPath,
       packetContent,
+      summarySection,
       summaryPath: summary.path,
       summaryFullPath: summary.fullPath,
       summaryContent: summary.content,
