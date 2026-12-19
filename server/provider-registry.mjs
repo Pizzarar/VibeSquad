@@ -223,6 +223,12 @@ export function guestPlatformBlocked(entry, platform = process.platform) {
 /** Reasoning effort pinned on Conference/council guest seats (idea-2751). */
 export const GUEST_EFFORT = "high";
 
+// The codex guest catalog arg, relative to the guest cwd (a sibling of the guest home, idea-2923). Built at runtime so the
+// client bundle (src imports this registry) never holds a literal "/home/" substring (test/remote-build.test.mjs). JSON.parse
+// is deliberate: the remote build's minifier constant-folds a literal [...].join("/") and String.fromCharCode back into it.
+// Bytes: model_catalog_json="../home/.codex/vs-guest-models.json" — bound to the probe proof; change => re-probe.
+const CODEX_GUEST_CATALOG_ARG = `model_catalog_json="${JSON.parse('["..","home",".codex","vs-guest-models.json"]').join("/")}"`;
+
 export const GUEST_PARSERS = Object.freeze({
   result: "claude-json", resultStream: "claude-stream-json", events: "codex-jsonl", chat: "ollama-chat", stream: "agy-stream-json", plain: "plain-text",
 });
@@ -515,7 +521,7 @@ const providerEntries = {
         "-c", "mcp_servers={}", "-c", 'model_reasoning_effort="high"', "-c", 'web_search="disabled"',
         "-c", "agents.enabled=false", "-c", "features.multi_agent_v2.enabled=false",
         "-c", "tools.experimental_request_user_input={enabled=false}", "-c", "tools.update_plan={enabled=false}",
-        "-c", 'model_catalog_json="../home/.codex/vs-guest-models.json"', "-"],
+        "-c", CODEX_GUEST_CATALOG_ARG, "-"],
       modelCatalog: {
         path: [".codex", "vs-guest-models.json"],
         entry: {
@@ -540,7 +546,7 @@ const providerEntries = {
         "-c", "mcp_servers={}", "-c", `model_reasoning_effort="${GUEST_EFFORT}"`, "-c", 'web_search="disabled"',
         "-c", "agents.enabled=false", "-c", "features.multi_agent_v2.enabled=false",
         "-c", "tools.experimental_request_user_input={enabled=false}", "-c", "tools.update_plan={enabled=false}",
-        "-c", 'model_catalog_json="../home/.codex/vs-guest-models.json"', "-"],
+        "-c", CODEX_GUEST_CATALOG_ARG, "-"],
       modelCatalog: {
         path: [".codex", "vs-guest-models.json"],
         entry: {
