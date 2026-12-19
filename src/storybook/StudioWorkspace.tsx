@@ -8,10 +8,11 @@ import {
   studioFilterOptions,
   studioGraphAllowed,
   studioNodeMatchesFilters,
+  storybookProjectFromSearch,
   type StudioGraphFilters,
   type StudioLedgerHighlight,
 } from "./studioGraphModel";
-import type { StudioGraphScene } from "./StudioGraph";
+import type { StudioGraphRequest, StudioGraphScene } from "./StudioGraph";
 import type { StudioCard, StudioEdge, StudioFinding, StudioIndex, StudioNode } from "./studioTypes";
 import "./studio.css";
 
@@ -33,6 +34,20 @@ const bySeverity = (a: StudioFinding, b: StudioFinding) => (SEVERITY_RANK[a.seve
 const titleOf = (node: StudioNode) => String(node.data.title || node.data.name || node.data.text || node.id.split("#").at(-1));
 const messageOf = (error: unknown) => error instanceof Error ? error.message : "Request failed.";
 const isChildOf = (id: string, parent: string) => id.startsWith(parent + "#");
+const isPhone = () => typeof window !== "undefined" && window.innerWidth <= 600;
+/** Studio scene changes are history entries (Back returns to the quest web); sbNav.depth lets closeStorybook rewind past them. */
+type SceneHistoryState = { studioScene?: StudioGraphScene | null; sbNav?: { depth?: number } } & Record<string, unknown>;
+const historyState = (): SceneHistoryState => (typeof history !== "undefined" && history.state && typeof history.state === "object" ? history.state : {});
+const historyDepth = () => {
+  const depth = historyState().sbNav?.depth;
+  return typeof depth === "number" && Number.isFinite(depth) && depth >= 0 ? depth : 0;
+};
+function sceneFromHistory(state: SceneHistoryState): StudioGraphScene {
+  const scene = state.studioScene;
+  return scene?.kind === "dialogue" && Array.isArray(scene.roots) && scene.roots.every(root => typeof root === "string")
+    ? { kind: "dialogue", roots: scene.roots, backId: typeof scene.backId === "string" ? scene.backId : "" }
+    : { kind: "quests" };
+}
 const rank = (node: StudioNode) => node.kind === "quest" ? 0 : node.kind === "dialogue" ? 1 : 2;
 const category = (node: StudioNode) =>
   node.kind === "quest" ? String(node.data.act || "Quests") :
@@ -86,6 +101,8 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
   const [brokenOnly, setBrokenOnly] = useState(false);
   const [facets, setFacets] = useState({ act: "", faction: "", area: "", speaker: "" });
   const [scene, setScene] = useState<StudioGraphScene>({ kind: "quests" });
+  const [filtersOpen, setFiltersOpen] = useState(() => !isPhone());
+  const [graphRequest, setGraphRequest] = useState<StudioGraphRequest | null>(null);
   const [graphEnabled, setGraphEnabled] = useState(() => typeof window !== "undefined" &&
     studioGraphAllowed(window.innerWidth, window.navigator.userAgent));
   const [drawer, setDrawer] = useState(false);
@@ -100,6 +117,13 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
   const toggleRef = useRef<HTMLButtonElement>(null);
   const outlineRef = useRef<HTMLDivElement>(null);
   const pendingFocus = useRef<"card" | "">("");
+  const pendingDrawer = useRef(false);
+  const drawerRef = useRef<HTMLElement>(null);
+  const cardRef = useRef<HTMLElement>(null);
+  const requestSeq = useRef(0);
+  const sceneRef = useRef(scene);
+  sceneRef.current = scene;
+  const requestGraph = useCallback((id: string, focus: boolean) => setGraphRequest({ id, n: ++requestSeq.current, focus }), []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -140,12 +164,14 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
         (event.target instanceof HTMLElement && (event.target.isContentEditable || event.target.matches("input, textarea, select"))) ||
         document.querySelector(".modal-back, [role='dialog']")) return;
       event.preventDefault();
+      // Innermost layer first: the drawer, then the dialogue scene, then Studio itself.
       if (drawer) setDrawer(false);
+      else if (scene.kind === "dialogue") backToQuestsRef.current();
       else onClose();
     }
     window.addEventListener("keydown", back, true);
     return () => window.removeEventListener("keydown", back, true);
-  }, [drawer, onClose]);
+  }, [drawer, scene.kind, onClose]);
 
   const groups = useMemo(() => index ? buildOutline(index.index.symbols, index.index.flags) : new Map<string, OutlineEntry[]>(), [index]);
   const first = groups.values().next().value?.[0]?.id ?? "";
@@ -165,6 +191,7 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
     area: studioFilterOptions(index.index, "area"),
     speaker: studioFilterOptions(index.index, "speaker"),
   } : { act: [], faction: [], area: [], speaker: [] }, [index]);
+  const activeFacets = Object.values(facets).filter(Boolean).length;
   const scoped = scope === "selection" && activeId
     ? findings.filter(finding => finding.subject.id === activeId || isChildOf(finding.subject.id, activeId))
     : findings;
@@ -179,7 +206,15 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
     }),
   })).filter(({ entries }) => entries.length);
   useEffect(() => {
-    outlineRef.current?.querySelector('[aria-current="true"]')?.scrollIntoView?.({ block: "nearest" });
+    // Reveal the active row inside the outline's own scroll box only; on phone the list is not capped and the page scroll
+    // belongs to the card (an outline tap brings the card into view).
+    const list = outlineRef.current;
+    const row = list?.querySelector('[aria-current="true"]');
+    if (!list || !row || list.scrollHeight <= list.clientHeight) return;
+    const outer = list.getBoundingClientRect();
+    const inner = row.getBoundingClientRect();
+    if (inner.top < outer.top) list.scrollTop -= outer.top - inner.top;
+    else if (inner.bottom > outer.bottom) list.scrollTop += inner.bottom - outer.bottom;
   }, [activeId, index?.seq]);
   useEffect(() => {
     if (pendingFocus.current === "card" && index?.initialized) {
@@ -190,36 +225,85 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
   const canOpen = useCallback((id: string) => Boolean(index && !index.truncated &&
     (Object.hasOwn(index.index.symbols, id) || Object.hasOwn(index.index.flags, id) ||
       (id.includes("#") && index.index.symbols[id.split("#")[0]]?.kind === "quest"))), [index]);
-  const select = useCallback((id: string, focus = true) => {
+  const focusCard = useCallback(() => {
+    // Phone stacks the card under the outline and filters: bring it into view rather than leaving it at the fold.
+    if (isPhone()) cardRef.current?.scrollIntoView?.({ block: "start" });
+    cardHeading.current?.focus({ preventScroll: isPhone() });
+  }, []);
+  /** reveal: outside selections (outline, drawer, card references) center an off-screen graph node; graph clicks keep the viewport. */
+  const select = useCallback((id: string, focus = true, reveal = true) => {
     setSelected(id);
+    handledDeepLink.current = `${projectId}:${id}`; // our own URL write is not a new deep link for the next index update
     if (typeof window !== "undefined") {
       window.history.replaceState(window.history.state, "", studioDeepLink(window.location.href, projectId, id));
     }
-    if (focus) cardHeading.current?.focus();
-  }, [projectId]);
-  const selectFromGraph = useCallback((id: string) => select(id, false), [select]);
+    if (reveal) requestGraph(id, false);
+    if (focus) focusCard();
+  }, [projectId, requestGraph, focusCard]);
+  const selectFromGraph = useCallback((id: string) => select(id, false, false), [select]);
   const openFindings = useCallback((id: string) => {
-    select(id, false);
+    select(id, false, false);
     setScope("selection");
     setDrawer(true);
+    pendingDrawer.current = true;
   }, [select]);
   const openDialogue = useCallback((id: string) => {
     if (!index) return;
     const roots = dialogueRootsFor(index.index, id);
     if (!roots.length) return;
-    const backId = scene.kind === "dialogue" ? scene.backId : id.startsWith("quest.") ? id : first;
-    setScene({ kind: "dialogue", roots, backId });
+    const backId = scene.kind === "dialogue" ? scene.backId : id.startsWith("quest.") ? id : activeId || first;
+    const next: StudioGraphScene = { kind: "dialogue", roots, backId };
     const root = roots[0];
     const start = index.index.symbols[root]?.data.start;
     const startId = typeof start === "string" ? `${root}#${start}` : root;
-    select(canOpen(startId) ? startId : root, false);
-  }, [index, scene, first, select, canOpen]);
+    const target = canOpen(startId) ? startId : root;
+    setScene(next);
+    setSelected(target);
+    handledDeepLink.current = `${projectId}:${target}`;
+    // One history entry per scene change: browser Back returns to the quest web instead of leaving Studio.
+    window.history.pushState({ ...historyState(), studioScene: next, sbNav: { ...historyState().sbNav, depth: historyDepth() + 1 } }, "",
+      studioDeepLink(window.location.href, projectId, target));
+    requestGraph(target, true);
+  }, [index, scene, activeId, first, canOpen, projectId, requestGraph]);
   const backToQuests = useCallback(() => {
     if (scene.kind !== "dialogue") return;
-    const backId = scene.backId;
+    // Our own drill entry: step Back so history and screen agree (popstate restores the quest web and its focus).
+    if (historyState().studioScene?.kind === "dialogue" && historyDepth() > 0) {
+      window.history.back();
+      return;
+    }
+    // A cold dialogue link has no quest-web entry beneath it: switch in place.
+    const backId = scene.backId || first;
     setScene({ kind: "quests" });
-    select(backId, false);
-  }, [scene, select]);
+    window.history.replaceState({ ...historyState(), studioScene: null }, "", window.location.href);
+    select(backId, false, false);
+    requestGraph(backId, true);
+  }, [scene, first, select, requestGraph]);
+  const backToQuestsRef = useRef(backToQuests);
+  backToQuestsRef.current = backToQuests;
+  useEffect(() => {
+    function onPop() {
+      if (!storybookProjectFromSearch(window.location.search)) return; // Studio itself is closing
+      const next = sceneFromHistory(historyState());
+      const previous = sceneRef.current;
+      const id = new URLSearchParams(window.location.search).get("node") ?? "";
+      handledDeepLink.current = `${projectId}:${id}`;
+      setScene(next);
+      if (id) setSelected(id);
+      const sceneChanged = previous.kind !== next.kind ||
+        (previous.kind === "dialogue" && next.kind === "dialogue" && previous.roots.join() !== next.roots.join());
+      if (sceneChanged) requestGraph(id || (previous.kind === "dialogue" ? previous.backId : ""), true);
+    }
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, [projectId, requestGraph]);
+  useEffect(() => {
+    if (!pendingDrawer.current || !drawer) return;
+    pendingDrawer.current = false;
+    // The drawer sits under the columns: bring it on screen and put focus on its first finding.
+    drawerRef.current?.scrollIntoView?.({ block: "start" });
+    drawerRef.current?.querySelector<HTMLElement>(".studio-finding")?.focus({ preventScroll: true });
+  }, [drawer, scope, activeId]);
 
   useEffect(() => {
     handledDeepLink.current = "";
@@ -230,13 +314,16 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
     if (!index) return;
     const id = new URLSearchParams(window.location.search).get("node") ?? "";
     const marker = `${projectId}:${id}`;
-    if (!id || handledDeepLink.current === marker) return;
+    // Mark the link handled only once its node can open: a first (partial) index must not swallow it.
+    if (!id || handledDeepLink.current === marker || !canOpen(id)) return;
     handledDeepLink.current = marker;
-    if (!canOpen(id)) return;
     setSelected(id);
+    const restored = sceneFromHistory(historyState()); // a reload of a drill entry keeps its own Back target
     const roots = dialogueRootsFor(index.index, id);
-    if (id.startsWith("dlg.") && roots.length) setScene({ kind: "dialogue", roots, backId: first });
-  }, [index, projectId, first, canOpen]);
+    if (restored.kind === "dialogue") setScene(restored);
+    else if (id.startsWith("dlg.") && roots.length) setScene({ kind: "dialogue", roots, backId: first });
+    requestGraph(id, false);
+  }, [index, projectId, first, canOpen, requestGraph]);
 
   const reload = () => {
     setIndexError("");
@@ -303,6 +390,8 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
               <h3 id="studio-outline-title">Outline</h3>
               <input type="search" aria-label="Search outline" placeholder="Search outline and graph" value={search} onChange={event => setSearch(event.target.value)} />
               <label className="studio-check"><input type="checkbox" checked={brokenOnly} onChange={event => setBrokenOnly(event.target.checked)} /> With findings</label>
+              <details className="studio-filters" open={filtersOpen} onToggle={event => setFiltersOpen(event.currentTarget.open)}>
+              <summary>Filters{activeFacets > 0 && <span className="sb-count">{activeFacets}</span>}</summary>
               <div className="studio-filter-grid">
                 {(["act", "faction", "area", "speaker"] as const).map(key => <label key={key}>
                   <span>{label(key)}</span>
@@ -313,6 +402,7 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
                   </select>
                 </label>)}
               </div>
+              </details>
               <div className="studio-outline-list" ref={outlineRef}>
                 {!groups.size && <p>{index.truncated ? "Outline unavailable." : "No story content yet. Add a quest or dialogue with vs story new."}</p>}
                 {visibleGroups.map(({ group, entries }) =>
@@ -348,14 +438,16 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
                 filters={graphFilters}
                 selectedId={activeId}
                 highlight={graphHighlight}
+                request={graphRequest}
                 canOpen={canOpen}
                 onSelect={selectFromGraph}
                 onDrill={openDialogue}
                 onBadge={openFindings}
                 onBack={backToQuests}
+                onSkip={focusCard}
               />
             </Suspense>}
-            <section className="studio-panel studio-card" aria-labelledby="studio-card-title">
+            <section className="studio-panel studio-card" aria-labelledby="studio-card-title" ref={cardRef}>
               <h3 id="studio-card-title" tabIndex={-1} ref={cardHeading}>Story card</h3>
               {activeId && !index.truncated
                 ? <StudioCard projectId={projectId} id={activeId} seq={index.seq} canOpen={canOpen} onSelect={select}
@@ -365,7 +457,7 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
             </section>
           </div>}
         {index && (index.initialized || index.truncated || index.index.errors.some(error => error.message !== "Missing studio.yaml")) &&
-          <section className="studio-panel studio-drawer">
+          <section className="studio-panel studio-drawer" ref={drawerRef}>
             <button type="button" className="studio-drawer-toggle" ref={toggleRef} aria-expanded={drawer} aria-controls="studio-findings" onClick={() => setDrawer(!drawer)}>
               <span>Findings <span className="sb-count">{scoped.length}</span></span><span aria-hidden="true">{drawer ? "▴" : "▾"}</span>
             </button>
@@ -375,7 +467,7 @@ export function StudioWorkspace({ projectId, name, onClose, needsYou = 0, onNeed
               </select></label>
               {!scoped.length && <p>No open findings.</p>}
               <ul>{scoped.map(finding =>
-                <li className={`studio-finding sb-sev-${finding.severity}`} key={finding.id} data-finding-subject={finding.subject.id}>
+                <li className={`studio-finding sb-sev-${finding.severity}`} key={finding.id} data-finding-subject={finding.subject.id} tabIndex={-1}>
                   <strong>{label(finding.severity)} · {finding.rule}</strong>
                   <p>{finding.message}</p>
                   {finding.location && <small className="sb-mono">{finding.location.file}{finding.location.pointer && "#" + finding.location.pointer}</small>}

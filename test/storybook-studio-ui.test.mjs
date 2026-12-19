@@ -143,7 +143,7 @@ test("real mount at 1440: outline, card findings, step title, labels, severity o
   await ctx.close();
 });
 
-test("390 px: no overflow, outline not height-capped, active row visible, header keeps name and needs-you text", { ...T, skip: unavailable }, async () => {
+test("390 px: no overflow, outline not height-capped or clipping, card brought into view, header keeps name and needs-you text", { ...T, skip: unavailable }, async () => {
   const ctx = await context(390);
   const page = await ctx.newPage();
   await page.goto(origin + "/?demo=1&sb=suggested");
@@ -155,9 +155,12 @@ test("390 px: no overflow, outline not height-capped, active row visible, header
   assert.equal(await page.locator(".studio-outline-list").evaluate((el) => getComputedStyle(el).maxHeight), "none");
   await page.getByRole("button", { name: "Collect Sea Glass", exact: true }).click();
   await page.getByRole("button", { name: "Search the beach." }).click();
+  // B5: no nested scroll box can hide the active row (the page scrolls). B6: the tap brings the card into view instead.
   const row = page.locator('.studio-outline-button[aria-current="true"]');
-  const box = await row.boundingBox();
-  assert.ok(box.y >= 0 && box.y + box.height <= 844, JSON.stringify(box));
+  await row.waitFor();
+  assert.ok(await row.evaluate((el) => { const list = el.closest(".studio-outline-list"); return list.scrollHeight <= list.clientHeight; }), "outline list does not clip");
+  const card = await page.locator("#studio-card-title").boundingBox();
+  assert.ok(card.y >= 0 && card.y + card.height <= 844, JSON.stringify(card));
   const title = await page.locator(".sb-title h2").evaluate((el) => ({ full: el.scrollWidth <= el.clientWidth, text: el.textContent }));
   assert.ok(title.full && title.text.includes("Coastline"), JSON.stringify(title));
   const needs = page.locator(".sb-needs");

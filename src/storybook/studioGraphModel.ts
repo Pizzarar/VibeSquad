@@ -268,3 +268,28 @@ export function storybookUrlWithProject(current: string, projectId: string | nul
   const query = url.searchParams.toString();
   return `${url.pathname}${query ? `?${query}` : ""}${url.hash}`;
 }
+
+/** A back-edge points against the layout direction (or at itself): it would run back through the nodes it joins. */
+export function studioIsBackEdge(source: { x: number; y: number } | undefined, target: { x: number; y: number } | undefined,
+  rankdir: "LR" | "TB"): boolean {
+  if (!source || !target) return false;
+  return rankdir === "LR" ? target.x <= source.x : target.y <= source.y;
+}
+
+/**
+ * Back-edge route between a source's right handle and a target's left handle: out to the right, up into the gap above
+ * the higher of the two nodes, across, then down into the target. It never crosses either node's body or title.
+ */
+export function studioBackEdgePath(
+  { sourceX, sourceY, targetX, targetY }: { sourceX: number; sourceY: number; targetX: number; targetY: number },
+  nodeHeight: number, clearance = 18,
+): { path: string; labelX: number; labelY: number } {
+  const top = Math.min(sourceY, targetY) - nodeHeight / 2 - clearance;
+  const out = sourceX + clearance;
+  const into = targetX - clearance;
+  return {
+    path: `M ${sourceX} ${sourceY} H ${out} V ${top} H ${into} V ${targetY} H ${targetX}`,
+    labelX: (out + into) / 2,
+    labelY: top,
+  };
+}

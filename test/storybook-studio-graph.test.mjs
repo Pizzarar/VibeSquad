@@ -1,3 +1,4 @@
+import "./setup/hermetic.mjs";
 import assert from "node:assert/strict";
 import { describe, test } from "node:test";
 import { loadStudioIndex } from "../server/storybook/adapters/studio.mjs";

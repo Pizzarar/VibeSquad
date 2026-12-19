@@ -61,6 +61,7 @@ import { deskLandingAtLoad, deskLandingGate, urlSyncAgent, urlSyncDecision, urlS
 import { DarkroomHost } from "./DarkroomView";
 import { closeDarkroom, darkroomBackInFlight, getDarkroomTarget, takeDarkroomReplace, useDarkroomTarget } from "./darkroomNavigation";
 import { readDarkroomProject } from "./darkroomLogic";
+import { storybookProjectFromSearch } from "./storybook/studioGraphModel";
 import { StorybookHost, closeStorybook, getStorybookTarget, probeStorybook, storybookBackInFlight, takeStorybookReplace, useStorybookTarget } from "./StorybookView";
 import { PhoneCockpit, usePhoneShell } from "./PhoneCockpit";
 import { isPhoneShell } from "./phoneCockpitLogic";
@@ -1952,7 +1953,8 @@ export function App() {
     const k = `${activeTeamId}|${sbNavAgent}`;
     if (sbNav.current === k) return;
     sbNav.current = k;
-    if (popActive.current && (new URLSearchParams(location.search).get("sb") || readDarkroomProject(location.search))) return;
+    // A cold Studio finding link (?squad=…&ws=storybook&node=…) is a Storybook entry too: parse it like StorybookView does.
+    if (popActive.current && (storybookProjectFromSearch(location.search) || readDarkroomProject(location.search))) return;
     closeDarkroom("replace");
     closeStorybook("replace");
   }, [activeTeamId, sbNavAgent]);
