@@ -290,6 +290,7 @@ export const takeDarkroomReplace = () => false;`,
 
   writeFileSync(join(dir, "studio.mjs"), `export const TEAMS = [{ id: "studio", studioEnabled: true }];
 export const useTeams = () => 0;
+export const teamsSettledNow = () => true;
 export const StudioWorkspace = () => null;`);
 
   const sbCode = transformSync("StorybookView.tsx", readFileSync(new URL("../src/StorybookView.tsx", import.meta.url), "utf8"), { lang: "tsx", jsx: { runtime: "classic" } })

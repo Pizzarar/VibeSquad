@@ -29,7 +29,7 @@ import { StorybookGuide } from "./StorybookGuide";
 import { setGuideDismissed, shouldAutoOpenGuide, type GuideStep } from "./storybookGuideLogic";
 import { hasSessionError } from "./storybookMarksLogic";
 import { buildAdoptMark, matchSuggestions, prepareAdoptGroup, type FlaggedCardItem, type MatchedSuggestion, type SbSuggestionsPayload } from "./storybookSuggestionsLogic";
-import { TEAMS, useTeams } from "./teams";
+import { TEAMS, teamsSettledNow, useTeams } from "./teams";
 import { StudioWorkspace } from "./storybook/StudioWorkspace";
 import "./storybook.css";
 
@@ -591,6 +591,8 @@ type StorybookViewProps = {
 
 export function StorybookView(props: StorybookViewProps) {
   useTeams();
+  // Cold load: the Squad's mode is unknown until the registry settles; mounting EFI first fires 404 requests.
+  if (!teamsSettledNow()) return <div className="sb-root" data-testid="storybook-view"><p role="status" className="sb-notice">Loading Storybook…</p></div>;
   return studioEnabledFor(props.projectId)
     ? <StudioWorkspace key={props.projectId} {...props} />
     : <EfiStorybookView {...props} />;
