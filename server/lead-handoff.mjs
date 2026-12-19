@@ -39,7 +39,7 @@ import { compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createC
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
-import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, tokenFlagClearPatch } from "./token-flag.mjs";
+import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagItem, tokenFlagClearPatch } from "./token-flag.mjs";
 import { DEFAULT_PACK_PROFILES, findProfile, loadProfiles, readCappedProviders, toPaseoSpawnConfig } from "./profiles.mjs";
 import { roleSpawnConfig } from "./spawn-route.mjs";
 import { FAILOVER_FROM_LABEL, defaultCoordinatorProfile, customCoordinatorProfiles, isProfileDisabled, isProviderOverQuota, resolveProfileWithFailover, ROLE_PROVIDER_CHAINS } from "./provider-failover.mjs";
@@ -67,9 +67,11 @@ export const SOFT_FLAG_NUDGE =
   "Wrap up: stop dispatching new blocks, let in-flight workers finish, run `vs handoff --judgment-file <file>` (or `--judgment -`) with your Judgment (max 40 lines; never edit ~/.vibesquad files by hand), then run handoff_lead.";
 /**
  * idea-2821 one-shot (idempotent) sweep: clear token-flag needs-you labels on retired or archived agents. Never touches a live
- * agent or another needs-you. deps: { listAgents (must include archived), setLabels(id, patch), log(text) }. Returns { cleared, ids, failed }.
+ * agent or another needs-you. deps: { listAgents (must include archived), setLabels(id, patch), log(text), dropTransfers? }.
+ * dropTransfers (decisions.mjs dropTokenFlagTransfers) removes token-flag snapshots older builds moved into decision-owners.json.
+ * Returns { cleared, ids, failed, dropped, droppedIds }; `failed` counts label writes and transfer-file writes that failed.
  */
-export async function sweepStaleTokenFlags({ listAgents, setLabels, log } = {}) {
+export async function sweepStaleTokenFlags({ listAgents, setLabels, log, dropTransfers } = {}) {
   const all = (await listAgents()) ?? [];
   const ids = [];
   let failed = 0;
@@ -86,9 +88,55 @@ export async function sweepStaleTokenFlags({ listAgents, setLabels, log } = {}) 
       console.warn(`[vibesquad] token-flag sweep ${a.id}: ${e?.message ?? e}`);
     }
   }
-  const text = `token-flag sweep: cleared ${ids.length} stale token-flag needs-you label(s) on retired/archived agents${failed ? `, ${failed} failed` : ""}`;
+  let dropped = 0;
+  let droppedIds = [];
+  let invalid = 0;
+  if (dropTransfers) {
+    try {
+      const t = (await dropTransfers()) ?? {};
+      dropped = Number(t.dropped) || 0;
+      droppedIds = Array.isArray(t.ids) ? t.ids : [];
+      invalid = Number(t.invalid) || 0;
+      failed += Number(t.failed) || 0;
+    } catch (e) {
+      failed += 1;
+      console.warn(`[vibesquad] token-flag sweep transfers: ${e?.message ?? e}`);
+    }
+  }
+  const text = `token-flag sweep: cleared ${ids.length} stale token-flag needs-you label(s) on retired/archived agents` +
+    (dropTransfers ? `, dropped ${dropped} transferred token-flag card(s)` : "") +
+    (invalid ? `, ${invalid} invalid decision-owners file(s) left alone` : "") +
+    (failed ? `, ${failed} failed` : "");
   try { (log ?? console.info)(text); } catch { /* logging never blocks the sweep */ }
-  return { cleared: ids.length, ids, failed };
+  return { cleared: ids.length, ids, failed, dropped, droppedIds };
+}
+
+/**
+ * idea-2821: run the boot sweep after `firstDelayMs`, retrying every `retryDelayMs` (up to `maxTries` attempts in all) while it
+ * throws OR reports a partial failure (`failed > 0`). Resolves { ok, tries, result?, error? } when it succeeds or gives up.
+ */
+export function scheduleTokenFlagSweep(runSweep, {
+  maxTries = 5,
+  firstDelayMs = 20_000,
+  retryDelayMs = 60_000,
+  setTimer = (fn, ms) => setTimeout(fn, ms).unref?.(),
+  warn = (text) => console.warn(text),
+} = {}) {
+  return new Promise((done) => {
+    let tries = 0;
+    const attempt = async () => {
+      tries += 1;
+      let result;
+      let error;
+      try { result = await runSweep(); } catch (e) { error = e; }
+      const failed = error ? 0 : Number(result?.failed) || 0;
+      if (!error && failed === 0) return done({ ok: true, tries, result });
+      if (tries < maxTries) return void setTimer(attempt, retryDelayMs);
+      warn(`token-flag sweep gave up after ${tries} tries: ${error ? error?.message ?? error : `${failed} failed`}`);
+      done({ ok: false, tries, result, error });
+    };
+    setTimer(attempt, firstDelayMs);
+  });
 }
 
 export const WRITE_HANDOFF_PROMPT =
@@ -998,7 +1046,8 @@ export function createLeadHandoffCoordinator(deps = {}) {
     const agents = roster.map((a) => a?.agent ?? a).filter((a) => a?.id !== oldLead.id);
     agents.push(oldLead);
     const open = await laneDecisions({ teamId, laneId, homeDir: getBaseHome(getBase()), teams, agents });
-    return open.filter((i) => i.askerId === oldLead.id);
+    // idea-2821: the token flag is the old lead's own nudge, never a card the successor inherits (it would replay for 14 days).
+    return open.filter((i) => i.askerId === oldLead.id && !isTokenFlagItem(i));
   }
 
   async function retireAndTransfer(rec, labels, items) {

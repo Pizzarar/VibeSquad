@@ -1560,6 +1560,31 @@ test("F4b: a failed retirement leaves the predecessor responsible until a succes
   assert.equal((await collect())[0].askerId, successorId);
 });
 
+for (const retireImmediately of [false, true]) {
+  test(`idea-2821: handoff never moves the old lead's token-flag card to the successor; an owner card still transfers (retireImmediately=${retireImmediately})`, async (t) => {
+    const { logItemId } = await import("../server/decisions.mjs");
+    const { SOFT_FLAG_REASON } = await import("../server/token-flag.mjs");
+    const { coordinator, agents, old, owners, collect } = await decisionTakeoverFixture(t);
+    // A live lead from an older build still carries the 100k token flag as a needs-you label.
+    Object.assign(old.labels, { "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON, "needs-you-at": new Date(Date.now() - 60_000).toISOString() });
+    const ask = { ts: new Date().toISOString(), lane: old.labels.lane, agent: old.id, type: "needs-you", text: "pick a schema" };
+    writeFileSync(join(dirname(owners), "log.jsonl"), JSON.stringify(ask) + "\n");
+    const before = await collect();
+    assert.deepEqual(before.map((i) => i.ask).sort(), [SOFT_FLAG_REASON, "pick a schema"].sort(), "both cards open on the live lead");
+    const res = await coordinator.triggerSelfHandoff(old, { retireImmediately });
+    const successorId = res.successorId;
+    assert.doesNotMatch(agents.get(successorId).prompt, /Lead at 100k\+ tokens/, "the successor is not handed the token flag");
+    if (!retireImmediately) assert.equal((await coordinator.confirmTakeover(successorId)).confirmed, true);
+    assert.equal(old.labels.role, "former-lead");
+    assert.equal(old.labels["needs-you"], "", "the retired lead's own token flag is cleared");
+    const stored = JSON.parse(readFileSync(owners, "utf8"));
+    assert.deepEqual(Object.keys(stored), [logItemId("site", ask)], "only the owner card moved");
+    assert.equal(stored[logItemId("site", ask)].askerId, successorId);
+    const after = await collect();
+    assert.deepEqual(after.map((i) => [i.ask, i.askerId]), [["pick a schema", successorId]]);
+  });
+}
+
 test("B7: classic lanes keep the prose handoff packet; chips are not used for them", async () => {
   const { usesContextChips } = await import("../server/context-chips.mjs");
   const cfg = { teams: [{ id: "t", lanes: [{ id: "classic-lane" }, { id: "pilot", controller: "one-chat" }] }] };

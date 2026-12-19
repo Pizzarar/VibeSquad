@@ -27,7 +27,7 @@
 // and `you` log entries stay one per item. A failed bundle leaves all of its items open.
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { updateJsonFile } from "./file-lock.mjs";
@@ -38,6 +38,7 @@ import { validateOwnerAction } from "./owner-actions.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL, LEGACY_USER_TYPE, loadUserSettings } from "./user-settings.mjs";
 import { createWindowLimiter, defangPromptFences } from "./write-guards.mjs";
 import { createDecisionAssistant, mayGroup } from "./decision-assistant.mjs";
+import { isTokenFlagItem } from "./token-flag.mjs";
 import { lastAssistantText } from "./mcp/tools.mjs";
 
 export const DECISION_ID_RE = /^n[yl]-[0-9a-f]{20}$/;
@@ -222,7 +223,8 @@ export function openDecisions({ squads = [], agents = [], teams = [], now = Date
     // with the original id so owner answers and explicit closes still apply.
     const owners = sq.owners ?? {};
     for (const [id, transfer] of Object.entries(owners)) {
-      if (transfer.label && transfer.transferredAt >= cutoff) {
+      // idea-2821: a token-flag snapshot an older build transferred is never replayed (the flag is a lead nudge, not an owner card).
+      if (transfer.label && transfer.transferredAt >= cutoff && !isTokenFlagItem(transfer.label)) {
         candidates.push({ ...transfer.label, id, squad, lane: transfer.lane, source: "label" });
       }
     }
@@ -360,6 +362,7 @@ export async function transferDecisions({ teamId, laneId, homeDir = vsHome(), it
       if (owner.transferredAt < now - DECISIONS_LOOKBACK_MS) delete owners[id];
     }
     for (const item of items) {
+      if (isTokenFlagItem(item)) continue; // idea-2821: the lead token flag never moves to a successor's Desk
       if (!sameText(item.squad, teamId) || !sameText(item.lane, laneId) || !DECISION_ID_RE.test(item.id)) {
         throw new Error("Decision outside transfer scope");
       }
@@ -376,6 +379,59 @@ export async function transferDecisions({ teamId, laneId, homeDir = vsHome(), it
       owners[item.id] = record;
     }
   });
+}
+
+/**
+ * idea-2821 boot one-shot (idempotent): drop token-flag label snapshots that older builds transferred into each Squad's
+ * decision-owners.json. Exact token-flag text only (isTokenFlagItem); every other entry is kept byte-for-byte in meaning.
+ * Files that fail validation are left alone and reported as `invalid` (a retry cannot fix them); a failed read/write of a valid
+ * file counts as `failed` so the caller can retry. Returns { dropped, ids, files, invalid, failed }.
+ */
+export async function dropTokenFlagTransfers({ homeDir = vsHome() } = {}) {
+  const out = { dropped: 0, ids: [], files: 0, invalid: 0, failed: 0 };
+  let squads;
+  try {
+    squads = await readdir(join(homeDir, "teams"), { withFileTypes: true });
+  } catch (e) {
+    if (e.code === "ENOENT") return out;
+    throw e;
+  }
+  const isTokenSnapshot = (id, owner) => id.startsWith("nl-") && owner?.label && isTokenFlagItem(owner.label);
+  for (const d of squads) {
+    if (!d.isDirectory() || !SQUAD_ID.test(d.name)) continue;
+    const file = join(homeDir, "teams", d.name, "decision-owners.json");
+    let owners;
+    try {
+      owners = checkedOwners(JSON.parse(await readFile(file, "utf8")));
+    } catch (e) {
+      if (e.code === "ENOENT") continue;
+      if (e instanceof SyntaxError || /Invalid decision-owners/.test(e.message)) {
+        out.invalid += 1;
+        console.warn(`[vibesquad] token-flag sweep: leaving unreadable ${file} alone: ${e.message}`);
+      } else {
+        out.failed += 1;
+        console.warn(`[vibesquad] token-flag sweep: ${file}: ${e.message}`);
+      }
+      continue;
+    }
+    if (!Object.entries(owners).some(([id, owner]) => isTokenSnapshot(id, owner))) continue;
+    try {
+      const ids = [];
+      await updateJsonFile(file, (cur) => {
+        checkedOwners(cur);
+        for (const [id, owner] of Object.entries(cur)) {
+          if (isTokenSnapshot(id, owner)) { delete cur[id]; ids.push(id); }
+        }
+      });
+      out.files += 1;
+      out.dropped += ids.length;
+      out.ids.push(...ids);
+    } catch (e) {
+      out.failed += 1;
+      console.warn(`[vibesquad] token-flag sweep: ${file}: ${e.message}`);
+    }
+  }
+  return out;
 }
 
 export async function sweepRetiredDecisions({ teams, agents, teamId, laneId, homeDir, now, apply = false }) {

@@ -10,7 +10,19 @@ export const TOKEN_FLAG_REASONS = Object.freeze([
   "Lead at 150k+ tokens: wrap up and hand off at a good stopping point",
 ]);
 const TOKEN_FLAG_REASON_SET = new Set(TOKEN_FLAG_REASONS);
-const isTokenFlagText = (v) => TOKEN_FLAG_REASON_SET.has(String(v ?? "").trim());
+// Exact match on the whole reason. The only normalization is the edge .trim() the Decision Desk itself applies when it reads a
+// needs-you label (decisions.mjs labelNeedsYou / norm), so the matcher and the card the owner sees agree on what "the same text" is.
+export const isTokenFlagText = (v) => TOKEN_FLAG_REASON_SET.has(String(v ?? "").trim());
+
+/**
+ * A Decision Desk item (or a decision-owners.json transfer snapshot, `{ ask, rawText }`) that is a token-flag needs-you label.
+ * Label items only (`source` absent on a snapshot): a logged `vs log needs-you` entry is an agent's own ask and is never matched.
+ */
+export function isTokenFlagItem(item) {
+  if (!item || typeof item !== "object") return false;
+  if (item.source !== undefined && item.source !== "label") return false;
+  return isTokenFlagText(item.ask) || isTokenFlagText(item.rawText);
+}
 
 /**
  * Label patch that clears a token-flag needs-you (current and legacy keys), or null when the agent carries none. Only an exact
