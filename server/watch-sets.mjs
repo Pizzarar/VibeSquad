@@ -418,7 +418,9 @@ export function classifyItem(item, set, ctx) {
     // after an older report is not done yet).
     // idea-2860: an archived agent never starts another turn, so a done digest filed before the watch was armed (or before
     // the stall ping) is still its report: only the agent's own latest turn start bounds it, not the registration time.
-    const floor = Math.max(o?.archived ? 0 : created, o?.turnStartedAt ?? 0);
+    // The relaxed floor needs proof the last turn COMPLETED (finalText comes from completedTurnText for an archived agent):
+    // otherwise a previous turn's digest would mark an archive that died mid-way through a later turn as done.
+    const floor = Math.max(o?.archived && o.finalText ? 0 : created, o?.turnStartedAt ?? 0);
     const reps = (ctx.reports.get(item.ref) ?? []).filter((r) => timeOf(r.ts) >= floor);
     const done = reps.filter((r) => r.type === "done").at(-1);
     const doneAt = done ? timeOf(done.ts) : -Infinity;

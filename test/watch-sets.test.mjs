@@ -3712,7 +3712,7 @@ test("idea-1126 stepSet: agentRole re-resolves each observation (null clears sta
 
 // ---- idea-2860: an archived agent with an existing done digest is done, not STALLED (archived) ----
 
-async function archivedLogRun(logEntries) {
+async function archivedLogRun(logEntries, finalMsg = "closing report") {
   const sb = mkdtempSync(join(tmpdir(), "vs-watch-2860-"));
   try {
     const clock = { t: Date.now() };
@@ -3721,7 +3721,7 @@ async function archivedLogRun(logEntries) {
     writeFileSync(join(sb, "teams", "t", "log.jsonl"), logEntries.map((e) => JSON.stringify({ ts: new Date(clock.t - 60_000).toISOString(), ...e })).join("\n") + "\n");
     const { id } = addWatch({ owner: "lead-1", team: "t", lane: "l", items: [{ kind: "agent", ref: "rn-rev" }], stallMin: 30 }, { home: sb, now: clock.t });
     const snap = { id: "rn-rev", status: "closed", archivedAt: new Date(clock.t).toISOString() };
-    const eng = createWatchEngine({ home: sb, now: () => clock.t, getAgent: async () => snap, lastMessage: async () => "", deliver: () => true, retryMs: 0 });
+    const eng = createWatchEngine({ home: sb, now: () => clock.t, getAgent: async () => snap, lastMessage: async () => finalMsg, deliver: () => true, retryMs: 0 });
     await eng.tick();
     clock.t += 61_000;
     await eng.tick();
@@ -3742,6 +3742,13 @@ test("idea-2860: an archived reviewer whose done digest predates the watch is do
 
 test("idea-2860: an archived agent with no digest anywhere is still reported stalled (archived)", async () => {
   const r = await archivedLogRun([{ type: "done", agent: "rn-other", text: "PASS 0/0/0 zzz" }]);
+  assert.equal(r.item.state, "stalled", JSON.stringify(r.item));
+  assert.equal(r.item.reason, "archived");
+});
+
+test("idea-2860 review H1: a previous turn's digest does not finish an archive whose last turn never completed", async () => {
+  // completedOnly lastMessage returns "" when the archive died mid-turn (tool call after the last message).
+  const r = await archivedLogRun([{ type: "done", agent: "rn-rev", text: "PASS 0/1/3 oldturn" }], "");
   assert.equal(r.item.state, "stalled", JSON.stringify(r.item));
   assert.equal(r.item.reason, "archived");
 });
