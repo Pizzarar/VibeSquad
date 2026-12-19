@@ -95,9 +95,10 @@ describe("Studio quest and dialogue graph model", () => {
   test("dialogue drill includes linked trees, broken targets and node badges", () => {
     const graph = buildDialogueGraph(fixture, ["dlg.workshop"], fixtureFindings);
     assert.deepEqual(graph.nodes.map(node => node.id).sort(), [
-      "dlg.lens#start", "dlg.log#missing", "dlg.log#start", "dlg.workshop#start",
+      "dlg.lens#start", "dlg.log#missing", "dlg.log#start", "dlg.workshop#lit", "dlg.workshop#start",
     ]);
-    assert.equal(graph.edges.length, 3);
+    // B7 added the oil-gated "Light the beacon." choice (dlg.workshop#start -> dlg.workshop#lit).
+    assert.equal(graph.edges.length, 4);
     assert.equal(graph.nodes.find(node => node.id === "dlg.log#missing").missing, true);
     assert.equal(graph.nodes.find(node => node.id === "dlg.workshop#start").findingCount, 1);
     assert.equal(graph.nodes.find(node => node.id === "dlg.log#start").findingCount, 1);
@@ -155,7 +156,7 @@ describe("Studio quest and dialogue graph model", () => {
     assert.deepEqual(roots, ["dlg.workshop"]);
     const ada = buildDialogueGraph(fixture, roots, fixtureFindings, { ...EMPTY_STUDIO_GRAPH_FILTERS, speaker: "npc.ada" });
     assert.deepEqual(ada.nodes.map(node => node.id + (node.missing ? " (missing)" : "")).sort(),
-      ["dlg.lens#start", "dlg.log#missing (missing)", "dlg.workshop#start"]);
+      ["dlg.lens#start", "dlg.log#missing (missing)", "dlg.workshop#lit", "dlg.workshop#start"]);
     assert.ok(ada.edges.some(edge => edge.source === "dlg.workshop#start" && edge.target === "dlg.log#missing" && edge.unresolved));
     // dlg.log#start speaks as npc.keeper on its own, so the ada drill drops it; keeper keeps it but not workshop's placeholder.
     const keeper = buildDialogueGraph(fixture, roots, fixtureFindings, { ...EMPTY_STUDIO_GRAPH_FILTERS, speaker: "npc.keeper" });

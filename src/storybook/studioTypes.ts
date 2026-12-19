@@ -39,6 +39,8 @@ export type StudioIndexData = {
   flags: Record<string, StudioNode>;
   edges: StudioEdge[];
   errors: { message: string }[];
+  /** Loaded YAML records (studio.yaml's gameStart lives here); the B7 path model reads them. */
+  records?: { kind: string; valid?: boolean; data?: Record<string, unknown> | null }[];
 };
 export type StudioIndex = {
   seq: string;
