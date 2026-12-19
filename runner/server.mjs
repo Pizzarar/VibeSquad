@@ -21,7 +21,7 @@ import { fileURLToPath } from 'node:url';
 import { admitPilotInput, liveReplyLead } from '../server/owner-replies.mjs';
 import { loadTeamsRegistry } from '../server/identity.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
-import { Runner, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from './runner.mjs';
+import { Runner, identityOf, sanitizeSource, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from './runner.mjs';
 import { FOLD_INDEX_FILE } from './fold-index.mjs';
 import { createChildLedger, sweepOrphans } from './children.mjs';
 import { setChildLedger } from './spawn.mjs';
@@ -85,6 +85,18 @@ export function tokenMatches(header, token) {
   const a = Buffer.from(m[1]);
   const b = Buffer.from(token);
   return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// idea-2850: one metric line when a Buddy/lead's thinking effort is changed after spawn, naming the source. Never throws.
+export function configChangeMetric(runner, teamLog, id, body, source) {
+  try {
+    if (body?.thinkingOptionId === undefined) return;
+    const rec = runner.status(id);
+    const m = identityOf(rec?.meta);
+    if (m.role !== 'lead' && m.role !== 'brainstorm') return;
+    if (!m.team) return;
+    teamLog({ team: m.team, lane: m.lane, agent: 'runner', type: 'metric', text: `effort change post-spawn: ${id} (${m.role}) thinkingOptionId -> ${body.thinkingOptionId ?? 'default'} source=${source}`, refs: [id] });
+  } catch (err) { console.error('effort-change metric failed', err); }
 }
 
 // teamLog(entry): appends { team, lane, agent, type, text, refs } to the VS team log (teamLogWriter); a no-op when not wired (tests).
@@ -379,7 +391,11 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         if (isAgent && caller.role === 'worker' && b?.model !== undefined) {
           return forbid(res, 'a worker may not rewrite the recorded model');
         }
-        return json(res, 202, { ok: true, ...await runner.setConfig(id, b) });
+        // idea-2850: an agent caller's source is its verified id; an owner/API call may name itself (ui-picker, profile-enforce), else 'unknown'.
+        const source = isAgent ? caller.id : sanitizeSource(b?.source);
+        const r = await runner.setConfig(id, { ...b, source });
+        configChangeMetric(runner, teamLog, id, b, source);
+        return json(res, 202, { ok: true, ...r });
       }
       if (parts[2] === 'archive' && req.method === 'POST') {
         if (!scoped(res, caller, 'archive', id)) return;
