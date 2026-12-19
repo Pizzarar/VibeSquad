@@ -330,17 +330,34 @@ export function failureDigestLabel(line) {
 }
 
 // Reviewers may prefix either C/H/M/L or its H/M/L copy with VERDICT:.
-// Drop only a zero critical count. Compare remaining counts and target byte-for-byte.
+// Drop only a zero critical count. Compare remaining counts and the rest of the line byte-for-byte; the target compares by
+// sha prefix (sameTarget, idea-2883).
 // Commit tips and plan: targets fold alike (rn-41e0d915d4a8 L1): `VERDICT: PASS 0/0/0/0 plan:<sha>`, `PASS 0/0/0 plan:<sha>`
 // and `PASS crit=0 major=0 minor=0 plan:<sha>` agree.
 function passKey(entry) {
   const line = entry.line.trim();
-  // idea-2827: a key=value line keys on its folded counts and exact target, so it agrees with the numeric line it equals.
+  // idea-2827: a key=value line keys on its folded counts (same `<head> \0` shape as below), so it agrees with the numeric line
+  // it equals.
   if (KV_PARSE_RE.test(line)) {
     const { verdict, high, medium, low, hash, base } = entry.verdict;
-    return `${verdict} ${high}/${medium}/${low} ${base ? `${base}..` : ""}${hash}`;
+    return { key: `${verdict} ${high}/${medium}/${low} \u0000`, target: `${base ? `${base}..` : ""}${hash}` };
   }
-  return line.replace(/^(?:VERDICT: )?PASS (?:0\/)?(?=\d+\/\d+\/\d+ )/, "PASS ");
+  const norm = line.replace(/^(?:VERDICT: )?PASS (?:0\/)?(?=\d+\/\d+\/\d+ )/, "PASS ");
+  // idea-2883: split the target out of the line (the parse match ends with it), so the full and short sha forms of one tip
+  // can agree while every other byte (counts, spacing, trailing bold) still has to match.
+  const m = LINE_PARSE_RE.exec(norm);
+  if (!m) return { key: norm, target: "" };
+  return { key: `${norm.slice(0, m[0].length - m[3].length)}\u0000${norm.slice(m[0].length)}`, target: m[3] };
+}
+
+/** idea-2883: two verdict targets name the same commit(s): the same shape (bare tip, base..tip, or plan:) with each sha equal
+ * to or a prefix of the other's (`04ebd8b8` and `04ebd8b80d1b…`). A plan hash is always the full 64 hex, so it stays exact. */
+function sameTarget(a, b) {
+  if (a === b) return true;
+  if (!a || !b || a.startsWith("plan:") || b.startsWith("plan:")) return false;
+  const pa = a.split("..");
+  const pb = b.split("..");
+  return pa.length === pb.length && pa.every((x, i) => x.startsWith(pb[i]) || pb[i].startsWith(x));
 }
 
 function effectiveVerdict(text) {
@@ -351,15 +368,29 @@ function effectiveVerdict(text) {
   // Preserve lone legacy lines for display. Among multiple PASS attempts only
   // complete typed lines (numeric or key=value) count. Distinct spellings can fold to the same counts.
   if (entries.length === 1) return entries[0];
-  const [first, ...rest] = entries.filter(typedReview);
-  if (!first) return null;
-  const key = passKey(first);
-  let selected = first;
-  for (const entry of rest) {
-    if (passKey(entry) !== key) return null;
-    // Prefer the last equivalent format, keeping the original for identical repeats.
-    if (entry.line.trim() !== selected.line.trim()) selected = entry;
+  const typed = entries.filter(typedReview);
+  if (!typed.length) return null;
+  const keys = typed.map(passKey);
+  const { key } = keys[0];
+  // idea-2883: the most specific sha seen so far per range end (bare tip: one end; base..tip: two). Every earlier target is a
+  // prefix-twin of it end by end, so checking each new target against it alone keeps all of them pairwise compatible
+  // (`04ebd8b8aa` and `04ebd8b8bb` never both pass via `04ebd8b8`).
+  let ends = keys[0].target.split("..");
+  for (const k of keys.slice(1)) {
+    if (k.key !== key || !sameTarget(k.target, ends.join(".."))) return null;
+    const shas = k.target.split("..");
+    ends = ends.map((x, i) => (shas[i].length > x.length ? shas[i] : x));
   }
+  // rn-207d3b427405 H1: one written line must carry the most specific sha at every end, so the gate checks the tip (and base)
+  // against the most specific shas the reviewer wrote. A mixed pair (`<full base>..04ebd8b8` + `627db4b..<full tip>`) has no
+  // such line and refuses rather than gating on a short tip. Among those lines prefer the last distinct format, keeping the
+  // original for identical repeats.
+  const most = ends.join("..");
+  let selected = null;
+  typed.forEach((entry, i) => {
+    if (keys[i].target !== most) return;
+    if (!selected || entry.line.trim() !== selected.line.trim()) selected = entry;
+  });
   return selected;
 }
 
@@ -423,7 +454,8 @@ export function isReviewerAgent(agent) {
   return NON_IMPLEMENTER_REVIEW_PROFILE_RE.test(title) || REVIEWER_TITLE_RE.test(title);
 }
 
-const LEAD_WORD_RE = /^\s*(PASS|FAIL)\b\s*:?\s*/;
+// idea-2856: the digest's lead word may sit in markdown (`**PASS.**`, `` `FAIL`: ``) and end in `.` / `!` / `:`.
+const LEAD_WORD_RE = /^\s*[*_`]*(PASS|FAIL)\b[*_`]*\s*[:.!]?[*_`]*\s*/;
 
 /**
  * The team-log text for a digest's `done` entry, with the verdict taken from the worker's own message in code:

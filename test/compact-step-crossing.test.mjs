@@ -20,6 +20,7 @@ import { budget, until } from "./helpers/load-budget.mjs";
 import {
   createLeadHandoffCoordinator,
   LEAD_AUTO_HANDOFF_DEFAULT,
+  LEAD_COMPACT_LIFE_CAP,
   LEAD_FLAG_DEFAULT,
   LEAD_HARD_CAP_DEFAULT,
   resetLeadHandoffState,
@@ -32,12 +33,13 @@ const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 const FLAG = LEAD_FLAG_DEFAULT;
 const AUTO = LEAD_AUTO_HANDOFF_DEFAULT;
 const BUDDY_CAP = 150_000; // BRAINSTORM_RESTART_DEFAULT
-const REARM_LINE = 90_000; // 90% of 100k
+const REARM_LINE = FLAG * 0.9; // 90% of the lowest stage (the flag)
+const IN_BAND = FLAG - 10_000; // under the flag, above both re-arm lines (hysteresis band)
 
 const tmpDirs = [];
 test.after(() => { for (const d of tmpDirs) { try { rmSync(d, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }); } catch {} } });
 
-/** Fake runner. r.mode decides what the next `/compact` turn does: ok (-> r.okAfter) | over | timeout | fail. Labels merge (runner fold). */
+/** Fake runner. r.mode decides what the next `/compact` turn does: ok (-> r.okAfter) | over | timeout | no-boundary | fail. Labels merge (runner fold). */
 function makeRunner(mode = "ok") {
   const agents = new Map();
   const sent = [];
@@ -71,6 +73,10 @@ function makeRunner(mode = "ok") {
       if (!text.startsWith("/compact")) return;
       if (runner.mode === "fail") throw new Error("runner down");
       if (runner.mode === "timeout") return;
+      if (runner.mode === "no-boundary") { // the /compact turn ends with no compaction boundary event
+        setTimeout(() => runner.emit({ kind: "turn_ended", agentId: id, outcome: { kind: "completed" } }), 5);
+        return;
+      }
       const a = agents.get(id);
       const after = runner.mode === "ok" ? runner.okAfter : a.lastUsage.contextWindowUsedTokens;
       setTimeout(() => {
@@ -95,7 +101,7 @@ function makeRunner(mode = "ok") {
   return runner;
 }
 
-function setup(mode = "ok", { compactor } = {}) {
+function setup(mode = "ok", { compactor, timeoutMs = budget(2000) } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "vs-compact-crossing-")); tmpDirs.push(dir);
   mkdirSync(join(dir, "docs", "brainstorm"), { recursive: true });
   writeFileSync(join(dir, "teams.json"), JSON.stringify({ teams: [{ id: "t", name: "T", lanes: [{ id: "l", name: "L" }] }] }));
@@ -104,14 +110,15 @@ function setup(mode = "ok", { compactor } = {}) {
   const r = makeRunner(mode);
   let compactLogCount = 0;
   const c = compactor ?? createCompactor({
-    runner: r, timeoutMs: budget(2000), settleMs: 20,
+    runner: r, timeoutMs, settleMs: 20,
     log: ({ agent, text, teamId, laneId }) => {
       compactLogCount += 1;
       return appendVsLogEntry({ teamId, laneId, agent, type: "metric", text });
     },
   });
   const restarts = [];
-  const w = startTokenWatcher({ runner: r, rootDir: dir, baseHome: join(dir, "home"), compactor: c, compactCrossing: createCrossingTracker(), restartBuddy: async (b) => { restarts.push(b); } });
+  // idea-2880: no injected lead tracker. The lead coordinator's own default (LEAD_COMPACT_LIFE_CAP) is what these tests run.
+  const w = startTokenWatcher({ runner: r, rootDir: dir, baseHome: join(dir, "home"), compactor: c, restartBuddy: async (b) => { restarts.push(b); } });
   const laneLog = () => { const p = join(dir, "home", "logs", "t--l.jsonl"); return existsSync(p) ? readFileSync(p, "utf8") : ""; };
   return { r, w, restarts, laneLog, compactLogs: () => compactLogCount };
 }
@@ -143,7 +150,7 @@ test("tracker: armed -> compact; same stage again -> none; higher stage -> compa
   assert.deepEqual(p1.labels, { [COMPACT_STAGE_LABEL]: String(FLAG), [COMPACT_COUNT_LABEL]: "1" }); // a patch: compact-step adds vs.compacted-at
   t.record("x", p1.cap, p1.count);
   assert.equal(t.decide(a, FLAG + 9, [FLAG, AUTO]).action, "none"); // mem covers a snapshot without the label yet
-  assert.equal(t.decide(a, 90_000, [FLAG, AUTO]).action, "none"); // inside the hysteresis band
+  assert.equal(t.decide(a, IN_BAND, [FLAG, AUTO]).action, "none"); // inside the hysteresis band
   const p2 = t.decide(a, AUTO + 1, [FLAG, AUTO]);
   assert.deepEqual([p2.action, p2.cap, p2.count], ["compact", AUTO, 2]);
   t.record("x", p2.cap, p2.count);
@@ -176,6 +183,53 @@ test("tracker: pre-K2c label (vs.compacted-at only) reads as one attempt at the 
 
 // ---- lead ladder ----
 
+// idea-2880 (owner Dec 19): compact-first is back on for leads; f5aa5b03 had set the lead life cap to 0 (never compact).
+test("idea-2880: the lead tracker uses the default compact life cap (5), not 0", () => {
+  assert.equal(LEAD_COMPACT_LIFE_CAP, COMPACT_LIFE_CAP);
+  assert.equal(LEAD_COMPACT_LIFE_CAP, 5);
+});
+
+test("idea-2880: a Claude lead at the flag compacts in place first: no nudge, no successor, same id, logged outcome=ok", async () => {
+  const { r, w, laneLog, compactLogs } = setup("ok");
+  r.agents.set("rn-l", lead("rn-l"));
+  await step(r, "rn-l", FLAG - 1);
+  assert.equal(r.sent.length, 0, "under the flag: nothing");
+  await step(r, "rn-l", FLAG, () => compactLogs() >= 1 && !compactPending.has("rn-l"));
+  await step(r, "rn-l", r.okAfter);
+  assert.deepEqual(texts(r), ["/compact"]);
+  assert.equal(r.created.length, 0);
+  const l = r.agents.get("rn-l").labels;
+  assert.equal(l.role, "lead");
+  assert.equal(l["handoff-nudged"], undefined);
+  assert.match(laneLog(), /compact-step lead agent=rn-l outcome=ok/);
+  w.stop();
+});
+
+for (const [mode, outcome, reason] of [["timeout", "timeout", "turn"], ["no-boundary", "failed", "no-boundary"], ["fail", "failed", "send"]]) {
+  test(`idea-2880: a lead compaction that ends ${mode} falls through to the unchanged flag nudge; not retried this crossing`, async () => {
+    const { r, w, laneLog } = setup(mode, { timeoutMs: 150 });
+    r.agents.set("rn-l", lead("rn-l"));
+    await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l"));
+    assert.deepEqual(texts(r), ["/compact", "nudge"]);
+    assert.match(laneLog(), new RegExp(`compact-step lead agent=rn-l outcome=${outcome} .*reason=${reason}.*falling through to handoff`));
+    await step(r, "rn-l", FLAG + 9);
+    assert.equal(compacts(r).length, 1);
+    assert.equal(r.agents.get("rn-l").labels["handoff-nudged"], "1");
+    w.stop();
+  });
+}
+
+test("idea-2880: a non-Claude lead with no compact path (gemini) hands off at the flag as before: nudge, no /compact", async () => {
+  const { r, w, laneLog } = setup("ok");
+  r.agents.set("rn-g", { ...lead("rn-g"), provider: "gemini" });
+  await step(r, "rn-g", FLAG + 5, () => texts(r).includes("nudge"));
+  assert.deepEqual(texts(r), ["nudge"]);
+  assert.equal(r.agents.get("rn-g").labels[COMPACT_COUNT_LABEL], undefined, "no attempt counted");
+  assert.doesNotMatch(laneLog(), /compact-step lead/);
+  w.stop();
+});
+
+
 test("lead: re-armed after the meter drops; the second crossing compacts again (no nudge, same id)", async () => {
   const { r, w, compactLogs } = setup("ok");
   r.agents.set("rn-l", lead("rn-l"));
@@ -194,16 +248,16 @@ test("lead: re-armed after the meter drops; the second crossing compacts again (
 
 test("lead: a compaction that lands inside the hysteresis band is not re-armed: the next crossing nudges", async () => {
   const { r, w, compactLogs } = setup("ok");
-  r.okAfter = 90_000;
+  r.okAfter = IN_BAND;
   r.agents.set("rn-l", lead("rn-l"));
   await step(r, "rn-l", FLAG + 5, () => compactLogs() >= 1 && !compactPending.has("rn-l"));
-  await step(r, "rn-l", 90_000);
+  await step(r, "rn-l", IN_BAND);
   await step(r, "rn-l", FLAG + 7, () => texts(r).at(-1) === "nudge");
   assert.deepEqual(texts(r), ["/compact", "nudge"]);
   w.stop();
 });
 
-test("lead: a compaction attempt comes before each soft stage (100k nudge, 250k packet); each stage tried once per crossing", async () => {
+test("lead: a compaction attempt comes before each soft stage (flag nudge, 250k packet); each stage tried once per crossing", async () => {
   const { r, w } = setup("over");
   r.agents.set("rn-l", lead("rn-l"));
   await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l"));
@@ -425,14 +479,14 @@ test("tracker: re-arm needs a real drop -- 25% under the tried stage as well as 
   const t = createCrossingTracker();
   const a = { id: "x", labels: {} };
   t.record("x", FLAG, 1);
-  assert.equal(t.decide(a, 80_000, [FLAG, AUTO]).action, "none"); // under 90k, but less than a 25% drop from 100k
-  assert.equal(t.decide(a, 75_000, [FLAG, AUTO]).action, "none");
-  assert.equal(t.decide(a, 74_999, [FLAG, AUTO]).action, "rearm");
+  assert.equal(t.decide(a, FLAG * 0.8, [FLAG, AUTO]).action, "none"); // under 90% of the flag, but less than a 25% drop from it
+  assert.equal(t.decide(a, FLAG * 0.75, [FLAG, AUTO]).action, "none");
+  assert.equal(t.decide(a, FLAG * 0.75 - 1, [FLAG, AUTO]).action, "rearm");
   t.record("y", AUTO, 2);
-  assert.equal(t.decide({ id: "y", labels: {} }, 89_999, [FLAG, AUTO]).action, "rearm"); // 250k stage: the 90k line binds
+  assert.equal(t.decide({ id: "y", labels: {} }, REARM_LINE - 1, [FLAG, AUTO]).action, "rearm"); // 250k stage: the 90%-of-flag line binds
 });
 
-test("lead: an ok compaction clears the stale 100k soft flag (needs-you trio, handoff-nudged/-flagged, flagged150); the next crossing nudges again", async () => {
+test("lead: an ok compaction clears the stale soft flag (needs-you trio, handoff-nudged/-flagged, flagged150); the next crossing nudges again", async () => {
   const { r, w, compactLogs } = setup("over");
   r.agents.set("rn-l", lead("rn-l"));
   await step(r, "rn-l", FLAG + 5, () => texts(r).includes("nudge") && !compactPending.has("rn-l")); // still over -> nudge (idea-2821: no needs-you)

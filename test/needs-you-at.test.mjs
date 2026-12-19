@@ -63,7 +63,7 @@ test("setNeedsYou extra labels survive even when state.agents lacks them (handof
   assert.equal(calls[0]["needs-you"], "why");
 });
 
-test("App.tsx no longer pre-sets handoff-flagged (server/token-watch.mjs owns the 100k flag + nudge)", () => {
+test("App.tsx no longer pre-sets handoff-flagged (server/token-watch.mjs owns the lead flag + nudge)", () => {
   const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
   assert.doesNotMatch(app, /"handoff-flagged": "1"/);
 });

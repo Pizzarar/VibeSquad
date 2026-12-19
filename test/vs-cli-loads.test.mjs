@@ -1,20 +1,25 @@
-import "./setup/hermetic.mjs";
+// idea-2854: the suite fails fast if cli/vs.mjs (or the server entry it imports) stops parsing or loading.
+// TS2 63a39fff reached the Hub stack with cli/vs.mjs failing `node --check`; this is the full-suite half of the syntax gate
+// (the hook half: server/syntax-guard.mjs).
+import "./setup/hermetic.mjs"; // hermetic env for a direct `node --test <file>` run (run-tests.mjs preloads this)
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { join, resolve } from "node:path";
+import { test } from "node:test";
 
-const cli = fileURLToPath(new URL("../cli/vs.mjs", import.meta.url));
+const ROOT = resolve(import.meta.dirname, "..");
+const VS = join(ROOT, "cli", "vs.mjs");
 
-test("vs CLI passes Node's syntax check", () => {
-  const result = spawnSync(process.execPath, ["--check", cli], { encoding: "utf8" });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr);
+test("cli/vs.mjs passes node --check", () => {
+  const r = spawnSync(process.execPath, ["--check", VS], { encoding: "utf8", timeout: 30000 });
+  assert.ifError(r.error);
+  assert.equal(r.status, 0, r.stderr);
 });
 
-test("vs --help exits successfully and documents branch previews", () => {
-  const result = spawnSync(process.execPath, [cli, "--help"], { encoding: "utf8" });
-  assert.ifError(result.error);
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /^    preview <branch> .*pinned preview.*Hit repros are limited to node <script in the branch> or npm test\|run <script>$/m);
+test("vs --help loads, exits 0 and documents branch previews", () => {
+  const r = spawnSync(process.execPath, [VS, "--help"], { encoding: "utf8", timeout: 30000 });
+  assert.ifError(r.error);
+  assert.equal(r.status, 0, r.stdout + r.stderr);
+  assert.match(r.stdout, /\bvs\b/);
+  assert.match(r.stdout, /^    preview <branch> .*pinned preview.*Hit repros are limited to node <script in the branch> or npm test\|run <script>$/m);
 });

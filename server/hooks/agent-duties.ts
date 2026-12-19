@@ -1,13 +1,14 @@
 import { createDispatchSlots } from "../dispatch-slots.mjs";
 import { isTemporaryExclusion, spillRefusal } from "../headroom-spill.mjs";
 import { coordinatorProfileAlias, defaultClaudeCoordinatorProfile } from "../coordinator-profiles.mjs";
+import { leadContextNote } from "../lead-thresholds.mjs";
 // VibeSquad agent duties: the hook closure the VS server hosts for runner agents (server/backend/runner-hooks.mjs).
 //
 //   1. before("agent.create")  fixed-order, cache-stable prompt layering + A1 spawn guard
 //      agent.created           team/lane auto-labelling + first-dispatch context metric
 //   2. agent.turn_ended        worker digest via Pre-check - Flash (direct-write fallback)
 //   3. log.jsonl watcher       event-driven lead wakeups (replaces heartbeats / A2 nudge)
-//   4. agent.turn_ended        100k handoff prompt, 130k handoff-ready label, A4 retry
+//   4. agent.turn_ended        A4 retry (the lead context check, compact-first at the flag, lives in server/token-watch.mjs)
 //
 // Note: the before("agent.create") request carries no labels or parent (only
 // config + env), so role comes from env VS_ROLE or the title convention and
@@ -637,22 +638,30 @@ export function crunchModeRules(fromLane = false): string {
 /** Alias kept for tests that import the old name (PLAN_CRUNCH_MODE C1). */
 export const VIBE_MODE_BUDDY_RULES = CRUNCH_MODE_RULES;
 
-export const LEAD_FALLBACK_PACK = [
-  "Role: lead.",
-  "- Dispatch workers, read their digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. When you start a plan, set `job=<objective in a few words>` (pass `labels` `{job}` when you spawn workers; there is no vs verb to relabel yourself, so state the job in your first `vs log decision`); refer to agents by short name (e.g. Bug1, Hub5).",
-  "- Title each worker `<your Code><your ord> · <job>` (e.g. `Hub5 · drop files`) and label it `job=<job>` and `ord=<your ord>`, so its title matches the generated one. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord}`; the profile supplies provider/model/mode). Pass the `profile` and let it supply provider/model/mode; send no `features` (the plugin adds provider feature defaults).",
-  "- Every spawn states `stakes=`: tierA-security for auth/crypto/relay/remote-proxy, tierA-invariant for state machines/locks/data migrations, mechanical for renames/copy/docs; otherwise normal.",
-  "- When a plan block passes (PASS) or the whole plan is complete, add that line under `## In flight` in `docs/brainstorm/<lane>.md` so the Brainstorm can spot \"looks done\". Touch nothing else in the brief.",
-  "- Context management: at ~100k stop dispatching and write a handoff at the next good stopping point; VS auto-hands off at 250k, hard cap 300k. Run `vs handoff --judgment-file <file>` (or `--judgment -`); never edit ~/.vibesquad files by hand.",
-  "- Before handing off a plan that adds a command, rule or feature, check for an existing primitive (`vs --help`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section. Whenever designing, committing, or releasing parity/plugin-inspired features, record the original plugin/project creator in plans, commits, `CREDITS.md`, and release notes using: \"Implemented <feature> — Thanks to <Plugin/Project> by <Author>\".",
-  "- \"Spin up a buddy (for X)\" / \"spin up another buddy\" / \"get me a buddy for X\": spawn a new Buddy (role=brainstorm, title = the lane name, or lane name · <topic X> for a topic Buddy) in a new feature lane (lane=<slug from X>) under the same Squad (team=<product>). First check existing lanes/Buddies (`vs who brainstorm` and `vs log --since-me`) for file or feature overlap; if X overlaps an existing Buddy, say so and suggest using that Buddy instead. Otherwise spawn the new Buddy with a 2-3 line context brief (its Lead comes later at plan handoff). To restart an EXISTING lane's Buddy instead (fresh context, same lane), run `vs buddy restart --lane <code> [--reason \"<why>\"]`; never archive it by hand. If a pinned lane has no Buddy yet, `vs buddy restart --lane <code>` starts its first one (one per lane); do not hand-spawn it.",
-  "- Write JSON files with node (e.g. fs.writeFileSync(..., 'utf8')), never PowerShell Set-Content (which writes a UTF-8 BOM that breaks JSON parsers).",
-  "- Plans carry a parallel table (block | touches | clashes with); run non-clashing blocks at the same time by default; say why in one line when you don't.",
-  "- Full-suite slot: run `npm test -- --queue` in the FOREGROUND. It waits FIFO for the machine-wide slot; you no longer ask the Overlord to hand slots out. Workers run only their own test files, never the full suite.",
-  "- Waiting on several items (workers, reviewers, your suite run, a restart): run `vs watch add <ids...> [--suite] [--restart] [--stall <min>]` and end your turn. You get one ping. Use no `vs wait` loops and no heartbeats for multi-item waits. A single short wait may still use `vs wait <id> --timeout <s>`.",
-  "- Hand server restarts, post-merge runtime syncs and cross-lane tree blockers (untracked files tripping suites e.g. public-release.test.mjs, worktree node_modules junction gaps, flaky shared tests) to the Overlord (`vs who lead --lane vibesquad`, then `vs send`) or @bug (`vs inbox add --lane bug-chaser \"<item>\"`). Never leave them only in handoff Gotchas or owner replies.",
-  "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
-].join("\n");
+type LeadThresholds = { flagTokens?: number; autoHandoffTokens?: number; hardCapTokens?: number };
+
+/** Lead fallback pack; the context sentence renders from the lead thresholds (idea-2880 L3: the team's configured leadFlagTokens). */
+export function leadFallbackPack(thresholds?: LeadThresholds): string {
+  return [
+    "Role: lead.",
+    "- Dispatch workers, read their digests via `vs log --since-me` (never raw transcripts), log decisions/blockers with `vs log`. When you start a plan, set `job=<objective in a few words>` (pass `labels` `{job}` when you spawn workers; there is no vs verb to relabel yourself, so state the job in your first `vs log decision`); refer to agents by short name (e.g. Bug1, Hub5).",
+    "- Title each worker `<your Code><your ord> · <job>` (e.g. `Hub5 · drop files`) and label it `job=<job>` and `ord=<your ord>`, so its title matches the generated one. Spawn workers with `spawn_worker` (VS MCP: `title`, `profile`, `prompt`, `cwd`, `labels` `{job, ord}`; the profile supplies provider/model/mode). Pass the `profile` and let it supply provider/model/mode; send no `features` (the plugin adds provider feature defaults).",
+    "- Every spawn states `stakes=`: tierA-security for auth/crypto/relay/remote-proxy, tierA-invariant for state machines/locks/data migrations, mechanical for renames/copy/docs; otherwise normal.",
+    "- When a plan block passes (PASS) or the whole plan is complete, add that line under `## In flight` in `docs/brainstorm/<lane>.md` so the Brainstorm can spot \"looks done\". Touch nothing else in the brief.",
+    "- " + leadContextNote(thresholds) + " To hand off, run `vs handoff --judgment-file <file>` (or `--judgment -`); never edit ~/.vibesquad files by hand.",
+    "- Before handing off a plan that adds a command, rule or feature, check for an existing primitive (`vs --help`, the VS MCP tool list, skills). Name what you checked in the plan's Decided section. Whenever designing, committing, or releasing parity/plugin-inspired features, record the original plugin/project creator in plans, commits, `CREDITS.md`, and release notes using: \"Implemented <feature> — Thanks to <Plugin/Project> by <Author>\".",
+    "- \"Spin up a buddy (for X)\" / \"spin up another buddy\" / \"get me a buddy for X\": spawn a new Buddy (role=brainstorm, title = the lane name, or lane name · <topic X> for a topic Buddy) in a new feature lane (lane=<slug from X>) under the same Squad (team=<product>). First check existing lanes/Buddies (`vs who brainstorm` and `vs log --since-me`) for file or feature overlap; if X overlaps an existing Buddy, say so and suggest using that Buddy instead. Otherwise spawn the new Buddy with a 2-3 line context brief (its Lead comes later at plan handoff). To restart an EXISTING lane's Buddy instead (fresh context, same lane), run `vs buddy restart --lane <code> [--reason \"<why>\"]`; never archive it by hand. If a pinned lane has no Buddy yet, `vs buddy restart --lane <code>` starts its first one (one per lane); do not hand-spawn it.",
+    "- Write JSON files with node (e.g. fs.writeFileSync(..., 'utf8')), never PowerShell Set-Content (which writes a UTF-8 BOM that breaks JSON parsers).",
+    "- Plans carry a parallel table (block | touches | clashes with); run non-clashing blocks at the same time by default; say why in one line when you don't.",
+    "- Full-suite slot: run `npm test -- --queue` in the FOREGROUND. It waits FIFO for the machine-wide slot; you no longer ask the Overlord to hand slots out. Workers run only their own test files, never the full suite.",
+    "- Waiting on several items (workers, reviewers, your suite run, a restart): run `vs watch add <ids...> [--suite] [--restart] [--stall <min>]` and end your turn. You get one ping. Use no `vs wait` loops and no heartbeats for multi-item waits. A single short wait may still use `vs wait <id> --timeout <s>`.",
+    "- Hand server restarts, post-merge runtime syncs and cross-lane tree blockers (untracked files tripping suites e.g. public-release.test.mjs, worktree node_modules junction gaps, flaky shared tests) to the Overlord (`vs who lead --lane vibesquad`, then `vs send`) or @bug (`vs inbox add --lane bug-chaser \"<item>\"`). Never leave them only in handoff Gotchas or owner replies.",
+    "- New visual work adds light surrealism in the Hypnospace vibe (see docs/lanes/art-direction/SPEC.md), but chrome readability is still the gate.",
+  ].join("\n");
+}
+
+/** Default-threshold copy (no team known: tests, ROLE_PACKS). rolePack() renders the per-team copy from the cwd. */
+export const LEAD_FALLBACK_PACK = leadFallbackPack();
 
 export const ROLE_PACKS = {
   worker: WORKER_PACK,
@@ -869,7 +878,9 @@ function resolveTeamsFilePath(): string {
 
 // Lanes are added to teams.json at runtime (new pins, feature lanes), so re-read it
 // whenever the file changes instead of trusting a snapshot from plugin load.
-let teamsCache: { file: string; mtimeMs: number; size: number; teams: TeamDef[] } | null = null;
+let teamsCache: { file: string; mtimeMs: number; size: number; teams: TeamDef[]; leadTop: LeadThresholds } | null = null;
+/** Top-level lead thresholds of the last teams.json read (leadHandoffTokens is the legacy flag key). */
+let teamsLeadTop: LeadThresholds = {};
 
 function loadTeams(): TeamDef[] {
   const file = resolveTeamsFilePath();
@@ -880,11 +891,18 @@ function loadTeams(): TeamDef[] {
     stat = null;
   }
   if (stat && teamsCache && teamsCache.file === file && teamsCache.mtimeMs === stat.mtimeMs && teamsCache.size === stat.size) {
+    teamsLeadTop = teamsCache.leadTop;
     return teamsCache.teams;
   }
   const { value: parsed } = readJsonFileWithBom(file, { fallback: null, label: "teams.json" });
   const teams: TeamDef[] = Array.isArray(parsed?.teams) ? parsed.teams : [];
-  teamsCache = stat ? { file, mtimeMs: stat.mtimeMs, size: stat.size, teams } : null;
+  const leadTop: LeadThresholds = {
+    flagTokens: Number(parsed?.leadFlagTokens ?? parsed?.leadHandoffTokens) || undefined,
+    autoHandoffTokens: Number(parsed?.leadAutoHandoffTokens) || undefined,
+    hardCapTokens: Number(parsed?.leadHardCapTokens) || undefined,
+  };
+  teamsLeadTop = leadTop;
+  teamsCache = stat ? { file, mtimeMs: stat.mtimeMs, size: stat.size, teams, leadTop } : null;
   return teams;
 }
 
@@ -1103,13 +1121,32 @@ export interface InlineDigestWorker {
 
 const INLINE_STILL_RUNNING_RE = /^(?:still\s+)?(?:running|working|in\s+progress|thinking|queued|waiting|checking|investigating|reading|building|testing|exploring|looking)\b/i;
 const INLINE_PURE_HEADING_RE = /^(?:#{1,6}(?:\s+.*)?|[-=*_]{3,})$/;
-const INLINE_LEADING_VERDICT_RE = /^\s*(PASS|FAIL|NO-VERDICT)(?:\s*[:—\-]\s*|\s+|$)/;
+// idea-2856: `PASS.` / `PASS!` lead too (trailing punctuation), not only `PASS:` / `PASS —`.
+const INLINE_LEADING_VERDICT_RE = /^\s*(PASS|FAIL|NO-VERDICT)(?:\s*[:.!—\-]\s*|\s+|$)/;
+/** idea-2856: a leading verdict word wrapped in markdown emphasis or code (`**PASS.**`, `__PASS__:`, `*PASS*.`, `` `FAIL` ``,
+ * `**PASS: x**`). Groups: opening marker, word, marker after the word, marker after the punctuation. */
+const INLINE_MD_LEAD_RE = /^\s*([*_`]+)\s*(PASS|FAIL|NO-VERDICT)(?![A-Za-z0-9-])\s*([*_`]*)\s*[.:!—\-]?\s*([*_`]*)\s*/;
 const INLINE_EXPLICIT_FAIL_LINE_RE = /^\s*FAIL\s*[:—\-]\s+/;
 const INLINE_EXPLICIT_PASS_LINE_RE = /^\s*PASS\s*[:—\-]\s+/;
 const INLINE_STARTS_FAIL_OR_BLOCKED_RE = /^[*_\s]*(?:FAIL(?:ED|URE)?|BLOCKED)\b/i;
 const INLINE_COUNT_BEFORE_FAIL_RE = /(?<![\w.-])[1-9]\d*\s+(?:tests?\s+)?(?:failed|failing|failures?)\b/gi;
 const INLINE_FIXED_PREFIX_RE = /\b(?:fixed|resolved|repaired)\s+(?:the\s+)?$/i;
 const INLINE_FAIL_BEFORE_COUNT_RE = /\b(?:fail(?:ed|ing|ures?)?)\s*:?\s*[1-9]\d*(?![\w.-])/i;
+
+/**
+ * idea-2856: the verdict word of a line that leads with it inside markdown, and the line's plain `WORD: rest` form, or null.
+ * A writer's `**PASS.**` is its self-reported PASS: a display label on its done line, never a reviewer verdict (the gate reads
+ * only a reviewer's typed `PASS|FAIL H/M/L <tip>` line, evaluateVerdictGate).
+ */
+function markdownVerdictLead(line: string): { word: string; plain: string } | null {
+  const m = INLINE_MD_LEAD_RE.exec(line);
+  if (!m) return null;
+  const [head, open, word, afterWord, afterPunct] = m;
+  let rest = line.slice(head.length).trimEnd();
+  // `**PASS: x**`: the opening marker closes at the end of the line.
+  if (!afterWord && !afterPunct && rest.endsWith(open) && !rest.slice(0, -open.length).includes(open)) rest = rest.slice(0, -open.length).trimEnd();
+  return { word, plain: rest ? `${word}: ${rest}` : word };
+}
 
 function capDigestLine(s: string, max = INLINE_DIGEST_MAX): string {
   const clean = s.replace(/\s+/g, " ").trim();
@@ -1206,19 +1243,23 @@ function inlineDigestText(last: string, worker?: InlineDigestWorker | null): str
 
   if (!statesVerdict(raw) && INLINE_STILL_RUNNING_RE.test(first) && bodyLines.length === 1) return null;
 
-  const explicitFailLine = bodyLines.find((l) => INLINE_EXPLICIT_FAIL_LINE_RE.test(l));
-  if (explicitFailLine) return capDigestLine(explicitFailLine);
+  // idea-2856: a verdict word inside markdown (`**PASS.**`, `` `FAIL` ``) is that word, never prose for the count heuristic
+  // below (which labelled a writer's "**PASS.** M1 fixed" over "2 failing before" as "FAIL: **PASS.** ...").
+  const mdLeads = bodyLines.map(markdownVerdictLead);
+  // A FAIL line keeps its raw text under a FAIL label (failureDigestLabel); a PASS / NO-VERDICT line shows its plain form.
+  const failIdx = bodyLines.findIndex((l, i) => INLINE_EXPLICIT_FAIL_LINE_RE.test(l) || mdLeads[i]?.word === "FAIL");
+  if (failIdx >= 0) return capDigestLine(failureDigestLabel(bodyLines[failIdx]));
   // Resolve the whole set of verdict lines before falling back to test output.
   // A report may include "fail 2" from the run before the fix (idea-2812).
   const startsFail = INLINE_STARTS_FAIL_OR_BLOCKED_RE.test(first);
-  const leadingVerdict = INLINE_LEADING_VERDICT_RE.exec(first)?.[1];
+  const leadingVerdict = INLINE_LEADING_VERDICT_RE.exec(first)?.[1] ?? mdLeads[0]?.word;
   if (!startsFail && leadingVerdict !== "NO-VERDICT" && VERDICT_LINE_RE.test(raw)) {
     return capDigestLine(extractVerdictLine(raw) ?? `NO-VERDICT: ${first}`);
   }
-  if (leadingVerdict) return capDigestLine(first);
+  if (leadingVerdict) return capDigestLine(mdLeads[0]?.plain ?? first);
   if (!startsFail) {
-    const explicitPassLine = bodyLines.find((l) => INLINE_EXPLICIT_PASS_LINE_RE.test(l));
-    if (explicitPassLine) return capDigestLine(explicitPassLine);
+    const passIdx = bodyLines.findIndex((l, i) => INLINE_EXPLICIT_PASS_LINE_RE.test(l) || mdLeads[i]?.word === "PASS");
+    if (passIdx >= 0) return capDigestLine(mdLeads[passIdx]?.plain ?? bodyLines[passIdx]);
   }
 
   const explicitFail = startsFail || hasExplicitFailureCount(raw);
@@ -1427,10 +1468,28 @@ function findProjectRoot(cwd: string): string {
   return path.resolve(cwd);
 }
 
+/** Lead thresholds for the Squad that owns cwd (team field, else teams.json top level, else the leaf defaults), as
+ *  server/lead-handoff.mjs loadLeadThresholds() reads them. Unknown cwd -> top level / defaults. */
+export function leadThresholdsForCwd(cwd: string): LeadThresholds {
+  let teams: TeamDef[] = [];
+  try {
+    teams = loadTeams();
+  } catch {
+    return {};
+  }
+  const hit = resolveByCwd(cwd, teams);
+  const team = (hit ? teams.find((t) => t.id === hit.team) : undefined) as { leadFlagTokens?: number; leadAutoHandoffTokens?: number; leadHardCapTokens?: number } | undefined;
+  return {
+    flagTokens: Number(team?.leadFlagTokens) || teamsLeadTop.flagTokens,
+    autoHandoffTokens: Number(team?.leadAutoHandoffTokens) || teamsLeadTop.autoHandoffTokens,
+    hardCapTokens: Number(team?.leadHardCapTokens) || teamsLeadTop.hardCapTokens,
+  };
+}
+
 export function rolePack(role: string, cwd: string, vibeMode: boolean | "lane" = false, isHub = false, fromLane = false): string {
   const crunch = vibeMode ? crunchModeRules(fromLane || vibeMode === "lane") : "";
   if (role === "lead") {
-    let base = LEAD_FALLBACK_PACK;
+    let base = leadFallbackPack(leadThresholdsForCwd(cwd));
     try {
       const text = fs.readFileSync(path.join(findProjectRoot(cwd), "docs", "LEAD_RULES.md"), "utf8").trim();
       if (text) base = text;
@@ -1714,6 +1773,36 @@ export function composeSpawnPromptParts(prefix: string, profileNotes: string, ra
   if (existing) parts.push(existing);
   if (gitState && !existing.includes("Starting git state (snapshot at spawn")) parts.push(gitState);
   return parts;
+}
+
+const GIT_STATE_LINE = /^Starting git state \(snapshot at spawn/;
+
+/**
+ * idea-2895: the git snapshot line changes on every spawn, so it rides after the lane artifact,
+ * direction and lessons blocks (and the Buddy brief): the stable bytes before it form a longer
+ * cacheable prefix. Pure reorder: the line and the blank separator it was joined with move to the
+ * end; nothing else changes. Re-composed prompts (resume, handoff, a caller prompt that already
+ * carries the line) keep exactly one git line: duplicates collapse to the first one. With no git
+ * line the prompt is returned as-is.
+ */
+export function placeGitStateLast(sys: string): string {
+  const lines = sys.split("\n");
+  const hits = lines.reduce<number[]>((acc, l, i) => (GIT_STATE_LINE.test(l) ? [...acc, i] : acc), []);
+  if (!hits.length) return sys;
+  if (hits.length === 1 && lines.slice(hits[0] + 1).every((l) => l.trim() === "")) return sys;
+  const kept: string[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    if (!GIT_STATE_LINE.test(lines[i])) {
+      kept.push(lines[i]);
+      continue;
+    }
+    // Drop the "\n\n" separator that joined the line as its own part (the one before it, or after it at the top).
+    const nextBlank = i + 1 >= lines.length || lines[i + 1] === "";
+    if (nextBlank && kept.length && kept[kept.length - 1] === "") kept.pop();
+    else if (!kept.length && lines[i + 1] === "") i++;
+  }
+  const body = kept.join("\n").replace(/\n+$/, "");
+  return body ? `${body}\n\n${lines[hits[0]]}` : lines[hits[0]];
 }
 
 /**
@@ -4118,6 +4207,16 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
         }
 
+        // idea-2895: volatile git snapshot after the stable blocks above (prefix cache).
+        {
+          const sys = String(next.systemPrompt ?? rawSysPrompt ?? "");
+          const placed = placeGitStateLast(sys);
+          if (placed !== sys) {
+            next.systemPrompt = placed;
+            changed = true;
+          }
+        }
+
         st.mark("lessons-digest");
         // B2: one `boot-size` metric per boot, measured on the final assembled prompt (prefix + notes + brief + artifacts).
         // A VS Buddy restart already logged its own boot-size in brainstorm.mjs: log once per boot.
@@ -5104,7 +5203,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
       }
     }
 
-    // The lead context check (100k nudge, 250k/300k handoff) moved to server/token-watch.mjs (one owner: it fires mid-turn on usage,
+    // The lead context check (compact-first at the flag, then the nudge and 250k/300k handoff ladder) moved to server/token-watch.mjs (one owner: it fires mid-turn on usage,
     // not only at turn_ended). confirmTakeover above stays here.
 
     // A4: transient network error retry with exponential backoff.

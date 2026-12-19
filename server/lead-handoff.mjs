@@ -36,7 +36,7 @@ import { listDaemonAgents } from "./detach-children.mjs";
 import { getBackend, isRunnerId, readRunnerAgentSync } from "./backend/index.mjs";
 import { sharedSchedules } from "./schedules.mjs";
 import { reownWatchesAsync } from "./watch-sets.mjs";
-import { compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
+import { COMPACT_LIFE_CAP, compactBusy, compactNotAttempted, COMPACTED_AT, compactPending, createCrossingTracker, isDeadForCompact, lifeCapMetric } from "./compact-crossing.mjs";
 // Re-exported: the HTTP handoff used `backend.listAgents`, which DaemonClient lacks, so workers were never re-pointed.
 export { listDaemonAgents };
 import { LEGACY_NEEDS_LABEL, LEGACY_USER_TYPE, readJsonFileWithBom } from "./user-settings.mjs";
@@ -53,10 +53,11 @@ import { defangPromptFences } from "./write-guards.mjs";
 // import.meta.dirname is undefined when bundled into the Paseo plugin; fall back like server/hooks/agent-duties.ts.
 const REPO_ROOT = resolve(process.env.VIBESQUAD_ROOT || (typeof import.meta.dirname === "string" ? join(import.meta.dirname, "..") : join(homedir(), "projects", "VibeSquad")));
 
-export const LEAD_FLAG_DEFAULT = 100_000;
-export const LEAD_COMPACT_LIFE_CAP = 0;
-export const LEAD_AUTO_HANDOFF_DEFAULT = 250_000;
-export const LEAD_HARD_CAP_DEFAULT = 300_000;
+import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } from "./lead-thresholds.mjs";
+// idea-2880: one source for the lead thresholds (server/lead-thresholds.mjs; flag 150k = the installed registry).
+export { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT };
+// idea-2880 (owner Dec 19): compact-first is back on for leads (f5aa5b03 had set 0 = never compact). Same life cap as Buddies.
+export const LEAD_COMPACT_LIFE_CAP = COMPACT_LIFE_CAP;
 
 // A predecessor lead that has sat in "initializing"/"queued" (never got a turn going) beyond this bound is stale:
 // the handoff must not block on it — spawn+retire immediately instead of steering/waiting for its reply.
@@ -1975,9 +1976,9 @@ export function createLeadHandoffCoordinator(deps = {}) {
         : loadLeadThresholds(teamDef || teamId, rootDir));
 
     // G2: working tokens (meter minus the provider's fixed preamble) so an agy lead is not handed off for a cost it cannot shed.
-    // Idle seam: the 100k nudge is steerOnly, the 250k stage writes the packet and waits for idle, only the 300k hard cap
+    // Idle seam: the flag nudge is steerOnly, the 250k stage writes the packet and waits for idle, only the 300k hard cap
     // (used >= hardCapTokens) may act on a running lead, unchanged.
-    // The hard cap is a safety net on the RAW meter: the subtraction applies to the soft stages (compact, 100k, 250k) only.
+    // The hard cap is a safety net on the RAW meter: the subtraction applies to the soft stages (compact, flag, 250k) only.
     const used = leadWorkingTokens(lead, options.usedTokens);
     let rawUsed = leadUsedTokens(lead, options.usedTokens);
     const { flagTokens, autoHandoffTokens, hardCapTokens } = thresholds;
@@ -1987,9 +1988,13 @@ export function createLeadHandoffCoordinator(deps = {}) {
       return { stage: "compact-deferred", triggered: false, usedTokens: used };
     }
 
-    // An injected tracker can enable one compaction attempt per soft stage per crossing.
-    // Busy defers to the next idle upsert. A failed attempt falls through to the handoff ladder.
-    // The hard cap runs immediately, and a handoff already under way skips compaction.
+    // K2c / idea-2880: compaction is the default path. Before each soft stage (flag nudge, 250k packet) a lead whose provider can
+    // compact (compact-step COMPACT_PROVIDERS; others skip as no-compact and walk the ladder) gets one compaction attempt per
+    // crossing (server/compact-crossing.mjs: re-armed once the meter is back under min(90% of the lowest stage, 75% of the stage
+    // tried), at most LEAD_COMPACT_LIFE_CAP per life). Busy = defer to the next idle upsert. Anything else but a clean "ok" under
+    // the stage threshold (failed, timed out, no boundary, still over, life cap spent) falls through to the unchanged ladder, and
+    // that crossing is not tried again. The hard cap (raw meter) is never delayed by an attempt, and a handoff already under way
+    // is not compacted.
     // A self handoff through ANY coordinator (MCP handoff_lead / vs handoff use the HTTP route's) shows in the shared slot maps
     // (key as in triggerSelfHandoff) until the old lead is retired.
     const slotKey = `${deps.sharedSlots ? `${rootDir}:` : ""}${teamId}:${laneId}:ord${parseLeadOrd(lead)}`;
@@ -1997,7 +2002,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       selfHandedOff.has(lead.id) || autoHandedOff250.has(lead.id) || forced300.has(lead.id) || writePrompted250.has(lead.id) ||
       inFlightBySlot.has(slotKey) || completedBySlot.has(slotKey) ||
       labels["handoff-auto-250"] === "1" || labels["handoff-hard-300"] === "1" || labels["handoff-write-prompted"] === "1";
-    // After an ok compaction / on re-arm the 100k soft flag is stale: clear it (and its nudge stamp, so the next crossing can
+    // After an ok compaction / on re-arm the soft flag is stale: clear it (and its nudge stamp, so the next crossing can
     // nudge again). Its needs-you is cleared only if it is still the soft flag's (an owner-facing needs-you set since stays).
     // Returns the stamp patch to write; the needs-you goes through clearTokenFlag (compare-and-clear), never this patch.
     const softFlagClear = async (what) => {
@@ -2144,7 +2149,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       return { stage: "auto-250", triggered: true, usedTokens: used, ...spawned };
     }
 
-    // Stage 1: >= flagTokens (100k by default), once per lead. The result retains the legacy stage ID.
+    // Stage 1: >= flagTokens (LEAD_FLAG_DEFAULT unless configured), after this crossing's compaction fell through; once per lead. The result retains the legacy stage ID.
     // idea-2821: the flag is a nudge to the lead only (SOFT_FLAG_NUDGE). It never sets needs-you: the owner has nothing to decide,
     // the 250k auto-handoff follows on its own.
     if (used >= flagTokens) {
@@ -2158,7 +2163,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       // nudged by another coordinator) gets no write and no nudge.
       let claimed = false;
       await rollbackOnThrow(flagged150, lead.id, async () => {
-        claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", "handoff-nudged": "1" }, { pin: stampPin(labels, "handoff-nudged"), what: "100k nudge stamp" });
+        claimed = await patchLeadLabels(lead, { "handoff-flagged": "1", "handoff-nudged": "1" }, { pin: stampPin(labels, "handoff-nudged"), what: "flag nudge stamp" });
         if (claimed) await sendMessage(lead.id, SOFT_FLAG_NUDGE);
       });
       if (!claimed) {

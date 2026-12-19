@@ -1734,8 +1734,9 @@ export class RunnerBackend {
    * Resolves { appliesFrom: "next-turn", busy } (busy = a turn is running now and keeps its old settings); the runner
    * rejects values the provider cannot take (400 -> thrown here with its message).
    */
-  async setAgentConfig(id, { model, modeId, thinkingOptionId } = {}, opts = {}) {
+  async setAgentConfig(id, { model, modeId, thinkingOptionId, source } = {}, opts = {}) {
     const body = {};
+    if (typeof source === "string" && source) body.source = source; // idea-2850: who asked; the runner defaults it to "unknown"
     if (model !== undefined) body.model = model;
     if (modeId !== undefined) body.modeId = modeId;
     if (thinkingOptionId !== undefined) body.thinkingOptionId = thinkingOptionId;

@@ -3,6 +3,7 @@ import test from "node:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { execFileSync } from "node:child_process";
 import { checkStampAgainstTip, computeStale, getStale, packagedStamp, readBuildStamp, readRefSha, resetStaleCache, staleWarning } from "../server/stale-runtime.mjs";
 
 const tmpDirs = [];
@@ -41,12 +42,14 @@ test("packaged stamp has no repo path; a repo-less stamp reads fine and is never
   assert.equal(computeStale({ rootDir, git: () => { throw new Error("must not run git"); }, exists: () => true }), null);
 });
 
-test("computeStale compares against refs/heads/master, not HEAD (idea-377 M1)", () => {
+test("computeStale compares against origin/master (falling back to master), not HEAD (idea-377 M1, idea-2851)", () => {
   const rootDir = runtimeWith({ commit: "aaaaaaa1111", repo: "/r" });
   const calls = [];
   const git = (_repo, args) => { calls.push(args); return args[0] === "rev-parse" ? "bbbbbbb2222" : "46"; };
   assert.deepEqual(computeStale({ rootDir, git, exists: () => true }), { built: "aaaaaaa", head: "bbbbbbb", behind: 46 });
-  assert.deepEqual(calls[0], ["rev-parse", "master"]);
+  assert.deepEqual(calls[0], ["rev-parse", "--verify", "-q", "origin/master"]);
+  assert.deepEqual(calls[1].slice(0, 3), ["rev-list", "--count", "aaaaaaa1111..bbbbbbb2222"]);
+  assert.ok(calls[1].includes(":(exclude)docs"));
 });
 
 test("getStale caches for a minute and staleWarning reads the published file", () => {
@@ -184,4 +187,61 @@ test("idea-1406: checkStampAgainstTip compares short/full shas and branch refs a
   writeFileSync(join(repo, ".git", "refs", "heads", "master"), `${full}\n`);
   assert.deepEqual(checkStampAgainstTip({ commit: old, repo: join(repo, ".git") }, "master"), { checked: true, match: false, stampCommit: old, tipCommit: full });
   assert.deepEqual(checkStampAgainstTip({ commit: full, repo: join(repo, ".git") }, "master"), { checked: true, match: true, stampCommit: full, tipCommit: full });
+});
+
+// idea-2851: real-git cases. The stamp repo is a git dir (git-common-dir), as in build-stamp.json.
+const sh = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+function fixture() {
+  const work = tmp();
+  sh(work, "init", "-q", "-b", "master");
+  sh(work, "config", "user.email", "t@t"); sh(work, "config", "user.name", "t"); sh(work, "config", "commit.gpgsign", "false");
+  const commit = (file, msg) => { mkdirSync(join(work, file, ".."), { recursive: true }); writeFileSync(join(work, file), msg + Math.random()); sh(work, "add", "-A"); sh(work, "commit", "-qm", msg); return sh(work, "rev-parse", "HEAD"); };
+  return { work, commit, gitDir: join(work, ".git") };
+}
+
+test("idea-2851: an unpushed docs-only commit on local master is not behind", () => {
+  const { work, commit, gitDir } = fixture();
+  const built = commit("server/a.mjs", "code");
+  sh(work, "update-ref", "refs/remotes/origin/master", built);
+  commit("docs/x.md", "docs only"); // local master ahead of origin/master
+  assert.equal(computeStale({ rootDir: runtimeWith({ commit: built, repo: gitDir }) }), null);
+});
+
+test("idea-2851: docs/artifacts-only commits on origin/master are not behind", () => {
+  const { work, commit, gitDir } = fixture();
+  const built = commit("server/a.mjs", "code");
+  commit("docs/x.md", "docs"); commit("artifacts/y.json", "art");
+  sh(work, "update-ref", "refs/remotes/origin/master", "HEAD");
+  assert.equal(computeStale({ rootDir: runtimeWith({ commit: built, repo: gitDir }) }), null);
+});
+
+test("idea-2851: a real code commit on origin/master missing from the stamp warns", () => {
+  const { work, commit, gitDir } = fixture();
+  const built = commit("server/a.mjs", "code");
+  commit("docs/x.md", "docs");
+  const tip = commit("server/b.mjs", "more code");
+  sh(work, "update-ref", "refs/remotes/origin/master", tip);
+  const r = computeStale({ rootDir: runtimeWith({ commit: built, repo: gitDir }) });
+  assert.equal(r.behind, 1);
+  assert.equal(r.head, tip.slice(0, 7));
+});
+
+test("idea-2851: main checkout master behind origin/master (runtime current with origin) is not behind", () => {
+  const { work, commit, gitDir } = fixture();
+  commit("server/a.mjs", "code");
+  const tip = commit("server/b.mjs", "more code");
+  sh(work, "update-ref", "refs/remotes/origin/master", tip);
+  sh(work, "reset", "-q", "--hard", "HEAD~1"); // local master trails origin
+  assert.equal(computeStale({ rootDir: runtimeWith({ commit: tip, repo: gitDir }) }), null);
+});
+
+test("idea-2851: a stamp ahead of / diverged from the tracked ref never claims behind; no origin falls back to master", () => {
+  const { work, commit, gitDir } = fixture();
+  const base = commit("server/a.mjs", "code");
+  const built = commit("server/b.mjs", "runtime-only code");
+  sh(work, "update-ref", "refs/remotes/origin/master", base); // origin trails the stamp
+  assert.equal(computeStale({ rootDir: runtimeWith({ commit: built, repo: gitDir }) }), null);
+  sh(work, "update-ref", "-d", "refs/remotes/origin/master");
+  const r = computeStale({ rootDir: runtimeWith({ commit: base, repo: gitDir }) });
+  assert.equal(r.behind, 1); // fallback to local master
 });

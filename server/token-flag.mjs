@@ -1,4 +1,4 @@
-// idea-2821: the lead token flag (100k; older builds said 150k) is a nudge to the lead only, never an owner needs-you card.
+// idea-2821: the lead token flag (leadFlagTokens; older builds' text said 100k or 150k) is a nudge to the lead only, never an owner needs-you card.
 // Leaf module (no server imports beyond user-settings and token-flag-text) so the runner backend's archive path can clear it without an import cycle.
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON, LEGACY_NEEDS_UNTIL } from "./user-settings.mjs";
 import { SOFT_FLAG_REASON, TOKEN_FLAG_REASONS, isTokenFlagText } from "./token-flag-text.mjs";

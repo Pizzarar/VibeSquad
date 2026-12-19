@@ -2,7 +2,7 @@
 // (it was once per agent life: 65 of 70 long former-lead runs compacted once, then handed off later anyway; EXP7b).
 //
 // A crossing is the soft meter going over a stage threshold. Each stage gets one compaction attempt per crossing, before that
-// stage's handoff step (lead: the 100k nudge and the 250k packet stage; Buddy: its restart cap). The attempt re-arms when the
+// stage's handoff step (lead: the leadFlagTokens nudge and the 250k packet stage; Buddy: its restart cap). The attempt re-arms when the
 // meter is back under min(REARM_RATIO x the lowest stage, (1 - REARM_MIN_DROP) x the stage tried) (90% / 75%): a compaction
 // that lands just under the cap (150k -> 130k) does not re-arm and burn the life cap at the next turns (hysteresis). After COMPACT_LIFE_CAP attempts in one agent life the agent hands off instead (summaries of summaries
 // degrade). The caller falls through to its unchanged handoff on a failed / still-over attempt, and that crossing is not tried
@@ -91,7 +91,7 @@ export function createCrossingTracker({ lifeCap = COMPACT_LIFE_CAP, rearmRatio =
 
   function decide(agent, used, stages) {
     const st = state(agent, stages);
-    // A disabled tracker skips re-arming and life-cap bookkeeping.
+    // A disabled tracker (lifeCap 0, an injected test tracker) skips re-arming and life-cap bookkeeping.
     if (lifeCap === 0) return { action: "none", count: st.count };
     // K2b: only a real meter reading re-arms. The ACP adapter's post-compact estimate (the summary size) would re-arm before the
     // next turn's reading shows whether the compaction shrank the session; a failed one would then burn the life cap.

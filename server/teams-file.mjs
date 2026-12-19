@@ -7,6 +7,7 @@ import { canonicalRegistryText, spliceTeamRows } from "./json-splice.mjs";
 import { loadRegistry, registryFault, registryIdCollisions, resolveLane, resolveTeam } from "./registry-resolve.mjs";
 import { AUTONOMY_MODES } from "./studio-autonomy-policy.mjs";
 import { isForbiddenRealHome, isForbiddenRepoTeams } from "./test-guard.mjs";
+import { LEAD_AUTO_HANDOFF_DEFAULT, LEAD_FLAG_DEFAULT, LEAD_HARD_CAP_DEFAULT } from "./lead-thresholds.mjs";
 import { clearConfigWarning, readJsonFileWithBom } from "./user-settings.mjs";
 
 const REPO_ROOT = path.resolve(import.meta.dirname, "..");
@@ -15,9 +16,6 @@ const MAX_TEAMS = 200;
 const MAX_LANES = 500;
 const MAX_PATHS = 64;
 const MAX_PATH_LEN = 1024;
-const LEAD_FLAG_DEFAULT = 100_000;
-const LEAD_AUTO_HANDOFF_DEFAULT = 250_000;
-const LEAD_HARD_CAP_DEFAULT = 300_000;
 const MAX_FOLDERS = 64;
 const MAX_FOLDER_NAME = 64;
 let teamsTmpSeq = 0;

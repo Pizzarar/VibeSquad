@@ -1,4 +1,4 @@
-// idea-2821: the 100k lead token flag is a nudge to the lead only, never an owner needs-you / Decision Desk card.
+// idea-2821: the lead token flag is a nudge to the lead only, never an owner needs-you / Decision Desk card.
 // Covers the clear-patch matcher, the retired/archived sweep, the archive-path clear and the live lead's nudge.
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -12,6 +12,7 @@ import { SOFT_FLAG_NUDGE, SOFT_FLAG_REASON, createLeadHandoffCoordinator, schedu
 import { RunnerBackend, toAgent } from "../server/backend/runner-backend.mjs";
 import { LEGACY_NEEDS_LABEL, LEGACY_NEEDS_REASON } from "../server/user-settings.mjs";
 
+const LEGACY_100K = "Lead at 100k+ tokens: wrap up and hand off at a good stopping point";
 const LEGACY_150K = "Lead at 150k+ tokens: wrap up and hand off at a good stopping point";
 const CLEAR = { "needs-you": "", "needs-you-reason": "", "needs-you-at": "" };
 
@@ -30,8 +31,10 @@ function casLabels(agents, writes = []) {
   };
 }
 
-test("tokenFlagClearPatch matches only exact token-flag reasons (current, legacy 150k, legacy key)", () => {
-  assert.deepEqual(TOKEN_FLAG_REASONS, [SOFT_FLAG_REASON, LEGACY_150K]);
+test("tokenFlagClearPatch matches only exact token-flag reasons (current, legacy 100k/150k, legacy key)", () => {
+  assert.deepEqual(TOKEN_FLAG_REASONS, [SOFT_FLAG_REASON, LEGACY_100K, LEGACY_150K]);
+  assert.doesNotMatch(SOFT_FLAG_REASON, /\d/, "idea-2880: the current reason carries no number");
+  assert.deepEqual(tokenFlagClearPatch({ "needs-you": LEGACY_100K, "needs-you-reason": LEGACY_100K }), CLEAR, "legacy 100k text still clears");
   assert.deepEqual(tokenFlagClearPatch({ "needs-you": SOFT_FLAG_REASON, "needs-you-reason": SOFT_FLAG_REASON }), CLEAR);
   assert.deepEqual(tokenFlagClearPatch({ labels: { "needs-you": LEGACY_150K } }), CLEAR, "agent shape, reason unset");
   assert.deepEqual(tokenFlagClearPatch({ [LEGACY_NEEDS_LABEL]: LEGACY_150K, [LEGACY_NEEDS_REASON]: LEGACY_150K }), { [LEGACY_NEEDS_LABEL]: "", [LEGACY_NEEDS_REASON]: "" });

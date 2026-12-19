@@ -123,16 +123,39 @@ export function readRefSha(root, ref) {
   }
 }
 
-/** `{built, head, behind}` when the stamped build trails the repo's master, else null. Any git/stamp failure means not stale. */
+// idea-2851: the runtime tracks origin/master (what leads push and sync pulls), not the shared main checkout's local master,
+// which can carry unpushed docs commits or trail origin. Local refs only (no fetch); local master is the no-remote fallback.
+const TRACKED_REFS = ["refs/remotes/origin/master", "refs/heads/master"];
+// Paths sync never copies into the runtime (sync-runtime DIRT_IGNORED_DIRS): commits touching only these are not "behind".
+const NON_RUNTIME_PATHSPEC = ["--", ":(exclude)docs", ":(exclude)artifacts"];
+const countArgs = (stamp, head) => ["rev-list", "--count", `${stamp}..${head}`, ...NON_RUNTIME_PATHSPEC];
+const staleOf = (stamp, head, behindRaw) => {
+  const behind = Number.parseInt(behindRaw, 10);
+  if (!Number.isFinite(behind) || behind <= 0) return null;
+  return { built: stamp.commit.slice(0, 7), head: head.slice(0, 7), behind };
+};
+
+/** Sha the runtime should track (origin/master, else local master) read spawn-free from .git; null when unreadable. */
+export function trackedRefSha(repo) {
+  for (const ref of TRACKED_REFS) {
+    const sha = readRefSha(repo, ref);
+    if (sha) return sha;
+  }
+  return null;
+}
+
+/** `{built, head, behind}` when the stamped build trails origin/master in runtime paths, else null. Any git/stamp failure means not stale. */
 export function computeStale({ rootDir, git = defaultGit, exists = existsSync } = {}) {
   try {
     const stamp = readBuildStamp(rootDir);
     if (!stamp?.repo || !exists(stamp.repo)) return null;
-    const head = git(stamp.repo, ["rev-parse", "master"]);
+    let head = "";
+    for (const ref of ["origin/master", "master"]) {
+      try { head = git(stamp.repo, ["rev-parse", "--verify", "-q", ref]); } catch { head = ""; }
+      if (head) break;
+    }
     if (!head || head === stamp.commit) return null;
-    const behind = Number.parseInt(git(stamp.repo, ["rev-list", "--count", `${stamp.commit}..${head}`]), 10);
-    if (!Number.isFinite(behind) || behind <= 0) return null;
-    return { built: stamp.commit.slice(0, 7), head: head.slice(0, 7), behind };
+    return staleOf(stamp, head, git(stamp.repo, countArgs(stamp.commit, head)));
   } catch {
     return null;
   }
@@ -143,11 +166,13 @@ export async function computeStaleAsync({ rootDir, git = defaultGitAsync, exists
   try {
     const stamp = readBuildStamp(rootDir);
     if (!stamp?.repo || !exists(stamp.repo)) return null;
-    const head = await git(stamp.repo, ["rev-parse", "master"]);
+    let head = "";
+    for (const ref of ["origin/master", "master"]) {
+      try { head = await git(stamp.repo, ["rev-parse", "--verify", "-q", ref]); } catch { head = ""; }
+      if (head) break;
+    }
     if (!head || head === stamp.commit) return null;
-    const behind = Number.parseInt(await git(stamp.repo, ["rev-list", "--count", `${stamp.commit}..${head}`]), 10);
-    if (!Number.isFinite(behind) || behind <= 0) return null;
-    return { built: stamp.commit.slice(0, 7), head: head.slice(0, 7), behind };
+    return staleOf(stamp, head, await git(stamp.repo, countArgs(stamp.commit, head)));
   } catch {
     return null;
   }
@@ -159,7 +184,7 @@ let cached = { at: 0, value: null, stampCommit: null, master: null };
 
 // idea-595: the cache is also keyed on refs/heads/master (a spawn-free .git read), so a reset/commit on master drops it at once
 // instead of /health showing a reset-away head for up to CACHE_MS.
-const masterOf = (stamp) => (stamp?.repo ? readRefSha(stamp.repo, "refs/heads/master") : null);
+const masterOf = (stamp) => (stamp?.repo ? trackedRefSha(stamp.repo) : null);
 const cacheFresh = (now, curStampCommit, master) => cached.at && now - cached.at < CACHE_MS && curStampCommit === cached.stampCommit && master === cached.master;
 
 /** Cached `computeStale` (60s) that also mirrors the result (plus the master it read) to stale.json for the CLI. */
@@ -235,7 +260,7 @@ export function staleWarning(env = process.env) {
     const stale = s?.stale;
     if (!stale || !(stale.behind > 0)) return null;
     if (typeof s.repo === "string" && typeof s.master === "string") {
-      const cur = readRefSha(s.repo, "refs/heads/master");
+      const cur = trackedRefSha(s.repo);
       if (cur && cur !== s.master) return null; // master moved since this was computed: don't name a dropped commit
     }
     return `vs: running an older build: ${stale.behind} commit${stale.behind === 1 ? "" : "s"} behind (${stale.built} vs ${stale.head}). Rebuild.`;

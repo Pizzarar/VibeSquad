@@ -10,7 +10,7 @@ The VibeSquad server plugin (`server/hooks/agent-duties.ts`) adds a small, fixed
 
    | Role | Source |
    |---|---|
-   | `lead` | `<projectRoot>/docs/LEAD_RULES.md`; falls back to a built-in compact pack if the file is missing (includes prior-art check rule, `"Spin up a buddy (for X)"` trigger + overlap check via `vs who brainstorm`, and 100k/250k/300k handoff ladder: at ~100k stop dispatching and write a handoff at the next good stopping point; VS auto-hands off at 250k, hard cap 300k) |
+   | `lead` | `<projectRoot>/docs/LEAD_RULES.md`; falls back to a built-in compact pack if the file is missing (includes prior-art check rule, `"Spin up a buddy (for X)"` trigger + overlap check via `vs who brainstorm`, and the lead context rule: compact-first at the lead flag (`leadFlagTokens`, default 150k), hand off only when VS asks or work is wedged; VS auto-hands off at 250k, hard cap 300k; text rendered by `leadContextNote()` in `server/lead-thresholds.mjs`) |
    | `worker` | built-in: never `vs log` write; report PASS/FAIL and refs in the final message (the digest logs it); never call built-in `SendMessage`/`ListAgents` (A11) |
    | `brainstorm` (Buddy) | built-in: mascot name **Buddy**; may `vs log decision` / `vs log needs-you`; checks for existing primitives (`vs --help`, the VS MCP tool list, skills) before handing off a plan that adds a command, rule or feature; hands build work to a lead; handles `"Spin up a buddy (for X)"` / `"spin up another buddy"` / `"get me a buddy for X"` with overlap check (`vs who brainstorm` and `vs log --since-me`) before spawning a new Buddy in a new feature lane (`lane=<slug from X>`) under the same Squad (`team=<product>`) |
 

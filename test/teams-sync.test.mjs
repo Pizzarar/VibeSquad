@@ -7,6 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { commandPin, commandPinMerge } from "../cli/vs.mjs";
 import { teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
+import { LEAD_FLAG_DEFAULT } from "../server/lead-thresholds.mjs";
 
 const teams = readFileSync(new URL("../src/teams.ts", import.meta.url), "utf8");
 const paseo = readFileSync(new URL("../src/paseo.ts", import.meta.url), "utf8");
@@ -112,7 +113,7 @@ test(
     serverEdit[0].lanes.push({ id: "audio", name: "Audio", code: "Aud", state: "pinned" });
     const srvRes = writeTeamsRegistry({ teams: serverEdit, revision: rev1 }, root);
     assert.equal(srvRes.status, 200);
-    assert.equal(JSON.parse(readFileSync(teamsFile, "utf8")).leadFlagTokens, 100_000);
+    assert.equal(JSON.parse(readFileSync(teamsFile, "utf8")).leadFlagTokens, LEAD_FLAG_DEFAULT, "a server write fills the lead flag default (idea-2880: 150k)");
     const rev2 = teamsRevision(teamsFile);
     assert.notEqual(rev2, rev1);
     const snapshotAfterServer = readFileSync(teamsFile, "utf8");
