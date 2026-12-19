@@ -797,7 +797,9 @@ export function useDecisionScope(views: TeamView[], folders: FolderDef[], initia
   const portfolioItems = useMemo(() => filterDecisionItems(items, visibleSquadIds(savedPills.all)), [items, savedPills]);
   const visibleItems = useMemo(() => initialProject ? filterDecisionItems(items, visibleIds) : portfolioItems,
     [items, visibleIds, initialProject, portfolioItems]);
-  return { overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems };
+  const waitingProposals = [...visibleIds].reduce((n, id) => n + (proposalCounts[id] ?? 0), 0);
+  const totalProposals = Object.values(proposalCounts).reduce((n, count) => n + count, 0);
+  return { overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems, waitingProposals, totalProposals };
 }
 
 export function useDecisionRefresh(): void {
@@ -1710,7 +1712,7 @@ export function BoringDecisionDesk({
   inWorkspace?: boolean;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
-  const { overrides, updateOverrides, pills, visibleIds, visibleItems } = scope;
+  const { overrides, updateOverrides, pills, visibleIds, visibleItems, waitingProposals, totalProposals } = scope;
   const [deferredOpen, setDeferredOpen] = useState(false);
   const [staged, setStaged] = useState<Record<string, StagedChoice>>({});
   const [note, setNote] = useState("");
@@ -1789,10 +1791,7 @@ export function BoringDecisionDesk({
   }, []);
 
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
-  const proposalCounts = useProposalCounts();
   const proposalStatus = useProposalStatus();
-  const waitingProposals = [...visibleIds].reduce((n, id) => n + (proposalCounts[id] ?? 0), 0);
-  const totalProposals = Object.values(proposalCounts).reduce((n, c) => n + c, 0);
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
   const summaryText = (() => {
     const base = visibleItems.length === 0 && store.items.length > 0 ? "0 open in selected projects" : decisionSummary(visibleItems);

@@ -33,7 +33,7 @@ const openPill = (element) => element.props.children[0].props.onOpenPromises();
 test("an authorized capture without terms shows the project empty state and opens All proposals", () => {
   const element = status({});
   const html = renderToStaticMarkup(element);
-  assert.match(html, /Thinking space · nothing builds until you authorize a promise/);
+  assert.match(html, /Chat · view promises/);
   assert.match(html, /title="View this lane’s promises"/);
   assert.match(html, /<button[^>]+>No authorized work in Studio · View Desk proposals<\/button>/);
   assert.deepEqual(openPill(element), { squadId: "empty", laneId: "hub", laneName: "Desk", initialView: "all" });
@@ -78,7 +78,7 @@ test("hub chat keeps promise controls in the header and opens captured proposals
       });
       try {
         const header = page.getByTestId("boring-agent-header");
-        const pill = header.getByRole("button", { name: /Thinking space · nothing builds until you authorize a promise/ });
+        const pill = header.getByRole("button", { name: /Chat · view promises/ });
         await pill.waitFor();
         assert.equal(await pill.evaluate((node) => getComputedStyle(node).borderRadius), "999px");
         await header.getByRole("button", { name: /No authorized work in/ }).waitFor();
