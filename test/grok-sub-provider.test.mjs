@@ -892,3 +892,45 @@ test('reviewToolRefusal idea-2900 (1219C-G grok r9): a read-only Review shell ru
     'for f in a b; do cat $f; done', 'if test -f a; then cat a; fi', 'ls src; echo done', 'echo "$(git rev-parse HEAD)"', 'cat a 2>/dev/null || true'];
   for (const command of ok) assert.equal(refuse(command), null, command);
 });
+
+test('reviewToolRefusal idea-2897 (1219C-G grok r10): diff pager/output, git -h, run-time shell expansions, env prefixes, runner options', (t) => {
+  const tmp = mkdtempSync(join(tmpdir(), 'vs-ro-r10-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const repo = join(tmp, 'repo');
+  mkdirSync(join(repo, 'src'), { recursive: true });
+  assert.equal(git(repo, ['init', '-q']).status, 0);
+  const out = join(tmp, 'out');
+  const cache = join(out, '.cache', 'vs-test-tmp', 'u');
+  mkdirSync(cache, { recursive: true });
+  const env = { VS_ROLE: 'worker', VS_GIT_READ_ONLY: '1', HOME: out, PATH: '/usr/bin:/bin' };
+  const refuse = (command, cwd = repo) => reviewToolRefusal({ kind: 'execute', rawInput: { command } }, cwd, env);
+  // H1: diff -l / --paginate runs pr; --output writes (abbreviations and bundles too), direct, absolute, xargs, find -exec.
+  const diffForms = ['diff -l a b', 'diff --paginate a b', 'diff --pag a b', 'diff -ul a b', 'diff --output=src/x a b', 'diff --outp=src/x a b',
+    'diff --output src/x a b', '/usr/bin/diff -l a b', 'echo a b | xargs diff -l', 'echo a b | xargs diff -u', 'find . -exec diff -l a {} \;',
+    'find . -exec diff --output=src/x a {} \;'];
+  // H2: git -h is the help shortcut only when alone after a builtin; `git -h <cmd>` opens the man viewer.
+  const gitForms = ['git -h log', 'git grep -h -O/bin/sh pat', 'git grep -h --textconv pat f', 'git log --remerge-diff', 'git log --diff-merges r',
+    'git log --diff-merges=remerge'];
+  // Audit: shell forms that run a command the old checks never saw.
+  const shellForms = ['echo ${x:-$(touch src/p)}', 'cat <<EOF\n$(touch src/p)\nEOF', 'echo $((cat))', '((cat))', 'echo $[cat]', 'echo ${a[x]}',
+    'echo ${PATH:x:1}', "[[ 'a[$(touch src/p)]' -eq 0 ]]", "test -v 'a[$(touch src/p)]'", "[ -v 'a[$(touch src/p)]' ]", 'for ((i=0;i<1;i++)); do cat a; done'];
+  // Audit: env prefixes that pick the program or write elsewhere.
+  const envForms = ['PATH=./bin egrep pat f', 'NODE_V8_COVERAGE=src node --test', 'NODE_PATH=./x node --test', 'HOME=src npm test', 'TMPDIR=src npm test',
+    'VS_TEST_TMPDIR=src npm test', 'XDG_CACHE_HOME=src npm test', 'TMPDIR=$(mktemp -d) npm test'];
+  // Audit: node --test / npm / tsc option allowlists.
+  const runnerForms = ['node --test --test-reporter-destination=src/x', 'node --test --test-reporter=./rep.mjs', 'node --test --import data:text/javascript,1',
+    'node --test -r ./x.cjs', 'node --test --watch', 'node --test --test-update-snapshots', 'node --test --cpu-prof', 'node --test --redirect-warnings=src/w',
+    'npm test -- --test-reporter-destination=src/x', 'npm test -- --watch', 'npm test --foo', 'npm run typecheck -- --init', 'npm run typecheck x',
+    'npx tsc --noEmit --init', 'npx tsc --noEmit -b', 'npx tsc --noEmit -w', 'npx tsc --noEmit --incremental', 'npx tsc --noEmit --tsBuildInfoFile x',
+    'npx tsc --noEmit false', 'npx tsc --noEmit @opts', 'npx tsc --noEmit -p', 'tsc --noEmit --outDir src/o'];
+  for (const command of [...diffForms, ...gitForms, ...shellForms, ...envForms, ...runnerForms]) {
+    assert.match(refuse(command) ?? '', /vs review read-only/, command);
+  }
+  // Normal reviewer forms of the same commands still run.
+  const ok = ['git grep -h pat', 'git reset -h', 'git log -m --oneline', 'diff -u a b', "diff -x '*.l' -r a b", 'echo a b | xargs diff -u --',
+    'grep --file=p f', "cat <<'EOF'\n$(x)\nEOF", 'cat <<EOF\nplain\nEOF', 'echo ${HOME}', 'echo ${TMPDIR:-/tmp}', '[[ -f a ]]', '[[ a == b ]]',
+    'node --test --test-reporter=spec --import ./test/setup/hermetic.mjs test/x.test.mjs', 'node --test --test-name-pattern=r10 test/x.test.mjs',
+    `TMPDIR=${cache} npm test -- test/x.test.mjs`, `VS_TEST_TMPDIR=${cache} npm test`, 'npm test -s', 'npm test -- --queue',
+    'npx tsc --noEmit -p tsconfig.server.json', 'tsc --noEmit --pretty false'];
+  for (const command of ok) assert.equal(refuse(command), null, command);
+});
