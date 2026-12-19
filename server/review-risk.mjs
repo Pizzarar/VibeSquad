@@ -1,6 +1,6 @@
 // Shared by Review admission and vs verdict. Never use a caller's delta base to
 // discover risk. Resolve refs once and use the immutable pair for all git reads.
-import { defaultGit, reviewScope, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
+import { defaultGit, loadRunWorktrees, reviewScope, runLogNamesBranch, sameRepoAsRuns, readRunActivity, MAX_BRANCH_COMMITS } from "./review-writer-evidence.mjs";
 import { CLAUDE_CROSS_LABEL, parseClaudeCrossLabel, cumulativeWriters, reviewFamilyOf, REVIEW_RANGE_LABEL_KEYS, reviewRangeBaseOf, worktreeNameOfCwd } from "./review-writer.mjs";
 import { classifyRisk, reviewRisk } from "./risk-classifier.mjs";
 
@@ -94,11 +94,14 @@ async function describeUnexplained(cwd, commits, runs, stakes) {
   return lines.join("\n");
 }
 
-export async function promiseWriters(cwd, labels, review, agents) {
-  return (await promiseWriterEvidence(cwd, labels, review, agents)).families;
+export async function promiseWriters(cwd, labels, review, agents, unitCwd = cwd) {
+  return (await promiseWriterEvidence(cwd, labels, review, agents, unitCwd)).families;
 }
 
-export async function promiseWriterEvidence(cwd, labels, review, agents) {
+// `cwd` is only the git context (linked worktrees share one object store and
+// ref namespace). `unitCwd` is the reviewed unit's own spawn directory: its
+// worktree name is one of the branch names writer runs are looked up by.
+export async function promiseWriterEvidence(cwd, labels, review, agents, unitCwd = cwd) {
   // Include side parents and merge commits. Decorations recover contributing
   // unit branch names on stacked branches, even when the review cwd differs.
   const log = await defaultGit(cwd, ["log", "--decorate=full", "--format=%H%x1f%at%x1f%ct%x1f%P%x1f%D",
@@ -113,7 +116,11 @@ export async function promiseWriterEvidence(cwd, labels, review, agents) {
     return { sha, authorMs: Number(author) * 1000, commitMs: Number(committer) * 1000, inScope: true,
       isMerge: parents.includes(" ") };
   });
-  return cumulativeWriters({ labels, cwd, branches, agents, commits, activityFor: async runs => {
+  // idea-2840: writer runs are matched by their worktree's git branch and by where the commits were made, not only by the
+  // worktree's name (w2-2-a committed to onechat-w2-2-a).
+  const worktrees = await loadRunWorktrees(cwd, agents);
+  return cumulativeWriters({ labels, cwd: unitCwd, branches, agents, commits, worktrees,
+    namesBranch: (run, names) => runLogNamesBranch(run.id, names), activityFor: async runs => {
     if (!await sameRepoAsRuns(cwd, runs, defaultGit, { allowSwept: true })) throw new Error("Cannot verify Tier A writer repositories");
     const activity = {};
     for (const run of runs) activity[run.id] = await readRunActivity(run.id);
@@ -175,7 +182,11 @@ export async function verifyReview(cwd, tip, agent, loadAgents, waiverAudit = un
   if (labels["vs.review-tip"] !== tip || labels["vs.review-base"] !== review.base ||
       REVIEW_RANGE_LABEL_KEYS.some(key => labels[key])) throw new Error("Tier A requires full-promise review of this individual tip");
   const reviewer = reviewFamilyOf(agent.provider, agent.model || labels["vs.model"]);
-  const writers = await promiseWriters(cwd, labels, review, await loadAgents());
+  // idea-2834/2817: look writers up from the reviewed unit, never the caller.
+  // Admission ran in the review run's recorded cwd, so its worktree name (not
+  // the merge worktree or main checkout this check runs in) names the unit.
+  const unitCwd = typeof agent.cwd === "string" ? agent.cwd.trim() : "";
+  const writers = await promiseWriters(cwd, labels, review, await loadAgents(), unitCwd);
   // Both stamps are hook-only and protected against metadata edits. Recheck
   // their scope against the CLI target and the server's audited consumption.
   const stamp = parseClaudeCrossLabel(labels[CLAUDE_CROSS_LABEL]);

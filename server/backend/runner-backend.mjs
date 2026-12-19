@@ -30,6 +30,7 @@ import { noteGoRunEnded } from "../go-usage-guard.mjs";
 import { effectiveAgentRole } from "../identity.mjs";
 import { noteLaneSpawnOutcome } from "../spawn-streak.mjs";
 import { CLAUDE_PERMISSION_MODES as CLAUDE_MODE_IDS, CLAUDE_EFFORTS } from "../../runner/adapters/claude.mjs";
+import { spawnBranchLabel } from "../review-writer-evidence.mjs";
 
 const REPO_ROOT = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 // Log event types that change the roster row (everything else is timeline-only).
@@ -1274,6 +1275,12 @@ export class RunnerBackend {
         labels = { ...labels, "vs.spawn-configured": "1" };
       }
       if (dispatchToken) labels = { ...labels, "vs.dispatch-lease": dispatchToken };
+      // idea-2840: a writer spawn records the branch of the worktree it runs in, so the Review writer guard finds it even when
+      // the worktree's name is not the branch (w2-2-a on onechat-w2-2-a). Never overrides a caller's branch label.
+      try {
+        const branch = await spawnBranchLabel(labels, { cwd: config.cwd, title: config.title });
+        if (branch) labels = { ...labels, branch };
+      } catch { /* unreadable worktree: no label, the guard reads git state */ }
       const meta = { title: config.title, labels: {} };
       if (config.thinkingOptionId) meta.thinkingOptionId = String(config.thinkingOptionId);
       if (config.featureValues && typeof config.featureValues === "object") meta.featureValues = config.featureValues;

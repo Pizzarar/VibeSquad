@@ -136,7 +136,7 @@ import {
 } from "../provider-registry.mjs";
 import { createReviewWaivers } from "../review-waiver.mjs";
 import { inspectReview, matchReviewWaiver, promiseWriterEvidence, reviewStamp } from "../review-risk.mjs";
-import { defaultGit, loadRangeWriterFamilies, loadWriterEvidence } from "../review-writer-evidence.mjs";
+import { defaultGit, loadRangeWriterFamilies, loadRunWorktrees, loadWriterEvidence, runLogNamesBranch } from "../review-writer-evidence.mjs";
 import { addInboxCardsAsync } from "../inbox.mjs";
 import { leanApplies, leanProviderOptions } from "../lean-tools.mjs";
 import { completedTurnText, createWatchEngine, finalsTextFor, maskVerdictWords, verdictBlock } from "../watch-sets.mjs";
@@ -3070,6 +3070,9 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
           }
           const got = await resolveWriterFamilies({
             labels: writerLabels, cwd, agents: loadAgents, promise,
+            // idea-2840: runs match by their worktree's git branch too (worktree w2-2-a committed to onechat-w2-2-a).
+            runWorktrees: (list: any[]) => loadRunWorktrees(cwd, list),
+            namesBranch: (run: any, names: string[]) => runLogNamesBranch(run?.id, names),
             rangeWriters: (explainedTip: string) => loadRangeWriterFamilies(cwd, writerLabels, risk?.tip, defaultGit, explainedTip),
             // idea-1782/1785: only runs that wrote the branch (or the reviewed range: a review-base / review-range label)
             // count, judged from git commits + the runner's own logs; unreadable evidence = every run on the branch counts.
