@@ -1,8 +1,9 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, shadowSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerUsageText, providerBoxes, boxCreditLines, boxSubCapLines, boxPlanStatusLines, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, providersWithPricingGaps, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, cheapPoolRows, cheapPoolLimitsText, cheapPoolSummary, usageOpenKey, type CheapPool, type UsageData, type UsageReview } from "./usageHelpers";
+import { takePendingUsageScroll, sortProviderLimits, sortProviders, providerModels, type ProfileRow, providerLimitText, roleProviderGrid, gridCellDetail, failoverLogRows, failoverMoveText, failoverHeaderText, failoverSeams, failoverSummaryText, shadowSummaryText, familyLabel, stormsRecent, FAILOVER_WHY_LABEL, reviewMatrixModel, providerUsageText, providerBoxes, boxCreditLines, boxSubCapLines, boxPlanStatusLines, overviewMeter, type BoxBar, type BoxSub, type ProviderBox, providerRoles7dText, spendSparkline, resolveUsageProvider, usageProviderUrl, USAGE_PROVIDER_KEY, USAGE_PROVIDER_PARAM, type ProviderRow, USAGE_TABS, USAGE_TAB_KEY, USAGE_TAB_PARAM, rolesPanelSummary, resolveUsageTab, parseUsageTab, usageTabUrl, nextUsageTab, type UsageTab, costCellText, filterProfilesByKind, parseProfileKind, PROFILE_KIND_FILTERS, PROFILE_KIND_KEY, type ProfileKindFilter, profileModelLabel, profileKindLabel, mergedCoverageNote, medP90Text, readyPillText, readyTimeSummary, readyTimeTiles, autonomySummary, autonomyTiles, squadLabel, USAGE_SQUAD_KEY, usageExportMdUrl, usageUrl, validSquad, efficiencySummary, planScoreText, plansSummary, bugInboxCards, buildProfiles, buildQualityByModel, buildQualitySummary, QUALITY_MIN_N, buildRows, COHORT_METRICS, cohortValueText, deltaText, deltaTrend, dur, capEtaBeforeReset, filterInbox, formatCreditBalance, formatCreditThreshold, formatFamilySuffix, providerLabel, successText, successTooltip, floorSegments, inboxBucket, inboxCounts, inboxIdLabel, inboxFrom, inboxStatusLabel, INBOX_FILTERS, laneSummary, boxLimitStale, limitSampledText, limitTooltip, lowCostCoverage, providersWithPricingGaps, profileSummary, sortWorkflows, speedupText, tokText, usdText, foldRoles, pctText, relTime, sortProfiles, sortRows, stormText, leadLongTurnRows, laneRoleRows, burstCellText, type BurstCohorts, planStatusLabel, shortLead, usageReviewStatus, USAGE_REVIEW_INTERVALS, USAGE_REVIEW_LABELS, withUsageReview, workflowSummary, workIdlePct, type CreditRow, type InboxFilter, type LimitRow, type SortKey, type UsageData, type UsageReview } from "./usageHelpers";
 import { AngelBezel } from "./AngelBezel";
 import { navigateUsageTab, isPhoneUsageOpen } from "./phoneUsageStore";
 import { usePref } from "./prefs";
+import { CheapPoolSection } from "./CheapPoolSection";
 import type { PinHandler } from "./PinGrid";
 import type { Pin } from "./pins";
 import { refreshInboxCards, triageInbox, useInboxCards } from "./IdeaInbox";
@@ -52,41 +53,6 @@ type TriageCrtProps = {
 };
 
 /** CRT mail terminal: perfection / inbox triage cards and usage-review bullets with 1-click Accept / Reject. */
-/** usa-127: collapsed-by-default cheap-pool weekly savings (Routing tab, Normal mode only). Values are API-equivalent, not billed. */
-function CheapPoolSection({ cp }: { cp: CheapPool | null | undefined }) {
-  const [vibe] = usePref("app.vibe");
-  const key = usageOpenKey("cheap-pool");
-  const [open, setOpen] = useState<boolean>(() => { try { return localStorage.getItem(key) === "1"; } catch { return false; } });
-  if (vibe !== "boring" || !cp) return null;
-  const rows = cheapPoolRows(cp);
-  const limits = cheapPoolLimitsText(cp);
-  return (
-    <details className="usage-panel usage-routing-sec usage-cheap-pool" data-testid="usage-cheap-pool" open={open} onToggle={(e) => { const o = (e.currentTarget as HTMLDetailsElement).open; setOpen(o); try { localStorage.setItem(key, o ? "1" : "0"); } catch { /* storage unavailable */ } }}>
-      <summary className="usage-panel-head" data-testid="usage-cheap-pool-summary">Cheap-pool weekly savings <span className="small muted">· {cheapPoolSummary(cp)} · API-equivalent</span></summary>
-      {rows.length === 0 ? <div className="usage-empty muted small">No cheap-pool weeks recorded yet.</div> : (
-        <div className="usage-table-wrap">
-          <table className="usage-table usage-cheap-pool-table" data-testid="usage-cheap-pool-table">
-            <caption className="usage-sr">Cheap-pool usage per ISO week; dollar values are API-equivalent, not billed</caption>
-            <thead><tr><th scope="col">Week</th><th scope="col" className="num">Runs</th><th scope="col" className="num">Tokens</th><th scope="col" className="num">Claude-equiv</th><th scope="col" className="num">GPT-equiv</th><th scope="col" className="num">1st-try PASS</th><th scope="col">Pricing</th></tr></thead>
-            <tbody>
-              {rows.map((r) => (
-                <tr key={r.week} data-testid="usage-cheap-pool-row" data-week={r.week} data-partial={r.partial ? "1" : "0"}>
-                  <th scope="row">{r.week}{r.partial && <span className="small muted" data-testid="usage-cheap-pool-partial"> (partial)</span>}</th>
-                  <td className="num">{r.runs}</td><td className="num">{r.tokens}</td><td className="num">{r.claudeEquiv}</td><td className="num">{r.gptEquiv}</td>
-                  <td className="num">{r.passRate}{r.smallSample && <span className="small muted"> (small sample)</span>}</td>
-                  <td><span className="small muted" data-testid="usage-cheap-pool-pricing">{r.pricing}</span></td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
-      {limits && <div className="small muted" data-testid="usage-cheap-pool-limits">Pool limits: {limits}</div>}
-      {cp.scope?.activity === "all-squads" && <div className="small muted">Runs/tokens/$ cover all Squads; PASS covers {cp.scope.passRate}.</div>}
-    </details>
-  );
-}
-
 function TriageCrt({ now, review, running, status, error, onInterval, onRun }: TriageCrtProps) {
   const [vibe] = usePref("app.vibe");
   const plain = vibe === "boring"; // D1 copy pass: Normal mode drops the MAIL:// / [ALL] terminal flavour
