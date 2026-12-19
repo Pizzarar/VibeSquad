@@ -1145,18 +1145,21 @@ export function worktreeLabel(dir, sanctuary = resolveManagedWorktreeRoot()) {
   return basename(d);
 }
 
-/** Agent id -> cwd, server-side only: runner record (on-disk log, then the live API), then the repo root. */
-export async function agentCwdFor(agentId, rootDir, { runner } = {}) {
+/** STRICT source resolver: the agent's own cwd, or null (invalid/unknown id, no cwd, lookup failure). Never the repo root. */
+export async function agentCwdStrict(agentId, { runner } = {}) {
   const id = String(agentId ?? "");
-  if (!AGENT_ID_STRICT.test(id)) return rootDir;
-  if (isRunnerId(id)) {
-    try { const cwd = await readRunnerCwd(id); if (cwd) return cwd; } catch {} // on-disk record: no HTTP round trip
-    try {
-      const cwd = (await (runner ?? sharedRunnerBackend()).fetchAgent(id)).agent?.cwd;
-      if (cwd) return cwd;
-    } catch {}
-  }
-  return rootDir;
+  if (!AGENT_ID_STRICT.test(id) || !isRunnerId(id)) return null;
+  try { const cwd = await readRunnerCwd(id); if (cwd) return cwd; } catch {} // on-disk record: no HTTP round trip
+  try {
+    const cwd = (await (runner ?? sharedRunnerBackend()).fetchAgent(id)).agent?.cwd;
+    if (cwd) return cwd;
+  } catch {}
+  return null;
+}
+
+/** Agent id -> cwd, server-side only: runner record (on-disk log, then the live API), then the repo root (generic Files reads only). */
+export async function agentCwdFor(agentId, rootDir, opts = {}) {
+  return (await agentCwdStrict(agentId, opts)) ?? rootDir;
 }
 
 function isSensitiveSource(real) {
@@ -3952,11 +3955,11 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       case "/__vibesquad/fs/list":
         return handleFsList(req, res, navRoots(rootDir, opts), sendJson);
       case "/__vibesquad/fs/resolve":
-        return handleFsResolve(req, res, (id) => agentCwdFor(id, rootDir), sendJson, navRoots(rootDir, opts));
+        return handleFsResolve(req, res, (id) => agentCwdStrict(id), sendJson, navRoots(rootDir, opts));
       case "/__vibesquad/fs/read": {
         const roots = navRoots(rootDir, opts);
         // Cross-worktree lookup is an owner read like the rest of fs/*; a read-only caller gets the plain cwd-only answer.
-        return handleFsRead(req, res, roots, sendJson, isOwner(req) ? (cwd) => laneWorktreeCandidates(cwd, roots) : undefined, worktreeLabel);
+        return handleFsRead(req, res, roots, sendJson, isOwner(req) ? (cwd) => laneWorktreeCandidates(cwd, roots) : undefined, worktreeLabel, (id) => agentCwdStrict(id));
       }
       case "/__vibesquad/fs/write":
       case "/__vibesquad/fs/create":

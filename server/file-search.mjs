@@ -3,7 +3,7 @@ import { copyFileSync, cpSync, existsSync, lstatSync, mkdirSync, readFileSync, r
 import { stat } from "node:fs/promises";
 import { isMediaNoise } from "./media-noise.mjs";
 import { homedir } from "node:os";
-import { basename, delimiter, dirname, isAbsolute, join, parse, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
 
 export { isMediaNoise };
 
@@ -84,7 +84,10 @@ const clip = (text) => {
   const t = text.replace(/\r$/, "");
   return t.length > SEARCH_MAX_LINE ? `${t.slice(0, SEARCH_MAX_LINE)}…` : t;
 };
+// grep/rg output: Windows-origin paths use backslashes, normalise to "/" (platform-independent, as before).
 const slash = (p) => p.replace(/\\/g, "/").replace(/^\.\//, "");
+// File list (git ls-files): backslash is a separator only on Windows; on POSIX it is a literal file-name character (rewriting it invents paths).
+const slashFile = (p) => (process.platform === "win32" ? p.replace(/\\/g, "/") : p).replace(/^\.\//, "");
 
 /** One `git grep -z --column` line: file\0line\0col\0text. */
 export function parseGitGrepLine(line) {
@@ -216,7 +219,7 @@ export function parseLsFiles(out, max = FILES_MAX, accepts = () => true) {
   for (const p of out.split("\0")) {
     if (!p || seen.has(p) || !accepts(p)) continue;
     seen.add(p);
-    files.push(slash(p));
+    files.push(slashFile(p));
     if (files.length >= max) return { files, truncated: true };
   }
   return { files, truncated: false };
@@ -284,7 +287,7 @@ async function readMediaTimes(cwd, files) {
 export function listFilesAsync(rawCwd, { refresh = false, now = Date.now(), media = false, includeNoise = false, timestamps = false } = {}) {
   const cwd = realOr(rawCwd);
   const key = media ? `media:${includeNoise}:${timestamps}:${cwd}` : cwd;
-  const accepts = media ? (path) => isMediaPath(path) && (includeNoise || !isMediaNoise(slash(path))) : undefined;
+  const accepts = media ? (path) => isMediaPath(path) && (includeNoise || !isMediaNoise(slashFile(path))) : undefined;
   const hit = fileCache.get(key);
   if (hit && !refresh && now - hit.at < FILES_TTL_MS) return Promise.resolve(hit.value);
   const inflight = fileInflight.get(key);
@@ -443,9 +446,35 @@ export function fsList(cwd, rel) {
   }
 }
 
-export function fsRead(cwd, rel, max = FS_READ_MAX) {
+const isHiddenSeg = (s) => s.startsWith(".") && s !== "." && s !== "..";
+const extOf = (p) => (/\.([^./\\]+)$/.exec(p)?.[1] ?? "").toLowerCase();
+
+/**
+ * Chat file actions (guard = "attach" | "download"): the requested path AND the symlink-resolved target (relative to the
+ * workspace) must be visible (no dot segment), and the target's extension must be allowed: attach = md/markdown/txt on
+ * both; download = the target keeps the extension of the requested link. Returns an error object or null.
+ */
+function guardRead(cwd, rel, real, guard) {
+  const target = relative(realOr(cwd), real).split(sep).filter(Boolean);
+  if (rel.split("/").some(isHiddenSeg) || target.some(isHiddenSeg)) return { error: "not found", status: 404 };
+  const want = extOf(rel);
+  const got = extOf(target.at(-1) ?? "");
+  if (guard === "attach" ? !(ATTACH_EXT.has(want) && ATTACH_EXT.has(got)) : want !== got) return { error: "file type not allowed", status: 403 };
+  return null;
+}
+const ATTACH_EXT = new Set(["md", "markdown", "txt"]);
+
+/** Guarded reads on POSIX: a backslash is a literal filename char, never a separator, so normalizeRel's rewrite would open a different file. */
+export const guardedBackslashRefused = (rel, platform = process.platform) => platform !== "win32" && String(rel ?? "").includes("\\");
+
+export function fsRead(cwd, rel, max = FS_READ_MAX, guard = "", platform = process.platform) {
+  if (guard && guardedBackslashRefused(rel, platform)) return { error: "not found", status: 404 };
   const r = resolveInCwd(cwd, rel);
   if (r.error) return r;
+  if (guard) {
+    const bad = guardRead(cwd, r.rel, r.real, guard);
+    if (bad) return bad;
+  }
   try {
     const st = statSync(r.real);
     if (!st.isFile()) return { error: "not a file", status: 400 };
@@ -514,15 +543,29 @@ export function setFileReadHeaders(res, { mime, modifiedAt, size }) {
 }
 
 /** `worktreesFor(cwd)` (optional) lists the lane's other worktrees to try when the file is missing under cwd. */
-export function handleFsRead(req, res, roots, sendJson, worktreesFor, labelFor = (d) => basename(d)) {
+export function handleFsRead(req, res, roots, sendJson, worktreesFor, labelFor = (d) => basename(d), cwdFor) {
   if (req.method !== "GET") return sendJson(res, 405, { error: "method not allowed" });
   const params = new URL(req.url, "http://x").searchParams;
-  return confined(params.get("cwd") ?? "", roots, (c) => {
+  const guard0 = ["attach", "download"].includes(params.get("guard"));
+  return confined(params.get("cwd") ?? "", roots, async (c) => {
     if (c.error) return sendJson(res, c.status ?? 400, { ok: false, error: c.error });
+    // Chat file actions are bound to their SOURCE AGENT: the server's own cwd for that agent must be the cwd the browser expects.
+    if (guard0 && cwdFor) {
+      if (!params.get("agentId")) return sendJson(res, 400, { ok: false, error: "agentId is required for a guarded read" });
+      try {
+        const raw = await cwdFor(params.get("agentId"));
+        const auth = raw ? await confineReq(raw, roots) : { error: "unknown agent" };
+        if (auth.error || auth.cwd !== c.cwd) return sendJson(res, 409, { ok: false, error: auth.error ? `source agent workspace unavailable: ${auth.error}` : "source agent workspace changed" });
+      } catch (e) {
+        return sendJson(res, 500, { ok: false, error: String(e?.message ?? e) });
+      }
+    }
     const asked = Number(params.get("max"));
     const max = Number.isFinite(asked) && asked > 0 ? Math.min(asked, FS_READ_MAX) : FS_READ_MAX;
-    let r = fsRead(c.cwd, params.get("path") ?? "", max);
-    if (r.error && r.status === 404 && worktreesFor) {
+    // guard=attach|download: chat file actions. Cwd-only (never a sibling worktree) and symlink-target checked.
+    const guard = ["attach", "download"].includes(params.get("guard")) ? params.get("guard") : "";
+    let r = fsRead(c.cwd, params.get("path") ?? "", max, guard);
+    if (r.error && r.status === 404 && worktreesFor && !guard) {
       const alt = findInWorktrees(c.cwd, params.get("path") ?? "", worktreesFor(c.cwd));
       if (alt.ambiguous) {
         const rel = normalizeRel(params.get("path") ?? "").rel;
@@ -785,7 +828,7 @@ export function handleFsWatch(req, res, roots, sendJson) {
 /** Repo paths whose basename equals `name`; only an unambiguous single hit resolves. */
 export function resolveBareName(files, name) {
   const want = String(name ?? "");
-  if (!want || /[\/]/.test(want)) return { path: null, count: 0 };
+  if (!want || /[\/]/.test(want) || (process.platform === "win32" && want.includes("\\"))) return { path: null, count: 0 };
   const hits = files.filter((f) => f === want || f.endsWith(`/${want}`));
   return { path: hits.length === 1 ? hits[0] : null, count: hits.length };
 }
@@ -799,7 +842,8 @@ export async function handleFsResolve(req, res, cwdFor, sendJson, roots) {
     if (!raw) return sendJson(res, 404, { ok: false, error: "unknown agent" });
     const c = await confineReq(raw, roots ?? []); // same realpath + roots check as list/read
     if (c.error) return sendJson(res, c.status ?? 400, { ok: false, error: c.error });
-    return sendJson(res, 200, { ok: true, ...resolveBareName((await listFilesAsync(c.cwd)).files, params.get("name") ?? "") });
+    // `cwd` = the workspace this answer was resolved in; the browser rejects an answer for any other one.
+    return sendJson(res, 200, { ok: true, cwd: raw, ...resolveBareName((await listFilesAsync(c.cwd)).files, params.get("name") ?? "") });
   } catch (e) {
     return sendJson(res, 500, { ok: false, error: String(e?.message ?? e) });
   }

@@ -211,7 +211,7 @@ test("localLinkTarget: %23/%3F survive in filenames, bad escapes and real ?# are
 });
 
 // ── inline-code absolute paths (idea-245) ───────────────────────────────────────
-import { parseInlineCodePath, isAbsInlinePath } from "../src/fileLinks.ts";
+import { parseInlineCodePath, isAbsInlinePath, isBareNameToken } from "../src/fileLinks.ts";
 const W = (s) => s.replaceAll("|", BS);
 const WCWD = W("C:|Users|dev|projects|Repo");
 test("inline Windows abs path inside cwd + :line:col", () => {
@@ -235,7 +235,8 @@ test("idea-247: a root-level absolute path resolves as the repo-root file, not a
   assert.deepEqual(parseInlineCodePath("/home/a/repo/README.md:3", "/home/a/repo"), { path: "README.md", line: 3, isDir: false });
   for (const s of [W(`${WCWD}|README.md`), "/home/a/repo/README.md", "c:/x/README.md"]) assert.equal(isAbsInlinePath(s), true, s);
   for (const s of ["README.md", "src/a.ts", "./README.md"]) assert.equal(isAbsInlinePath(s), false, s);
-  assert.ok(timeline.includes("!isAbsInlinePath(m[7])"), "Timeline skips the bare-name lookup for absolute tokens");
+  assert.ok(timeline.includes("bareNameOf(m[7])"), "Timeline decides the bare-name lookup from the original token (absolute and explicit tokens never qualify)");
+  assert.equal(isBareNameToken("/home/a/repo/README.md"), false);
 });
 test("inline absolute negatives: no ext, outside workspace, UNC, URL, prose", () => {
   for (const s of ["C:|Windows", "/usr/bin", "C:|Other|place|x.ts:1", "||host|share|a.ts", "https://a.com/x.ts", "const x = 1", "/foo bar/a.ts", "C:|Users|dev|projects|Repo|..|x.ts"]) {
