@@ -265,17 +265,36 @@ test("a bark's dialogue ID does not change when a sibling is inserted above it o
   assert.equal(ids([wary, { ...wary, id: "csv:other:1:y" }]).length, 2);
 });
 
-test("a directory renamed between temp creation and rename leaves no temp file behind", async t => {
-  const { clone, out, root, ref } = setup(t);
-  let moved = null;
-  testHooks.afterTemp = parent => {
-    moved = parent + "-moved";
-    fs.renameSync(parent, moved);
-  };
-  t.after(() => { testHooks.afterTemp = null; });
-  await assert.rejects(importEfi({ repo: clone, ref, out }));
-  testHooks.afterTemp = null;
-  assert.ok(moved, "hook ran");
-  const strays = walk(root).filter(f => f.endsWith(".tmp"));
-  assert.deepEqual(strays, []);
+for (const noProcfs of [false, true]) {
+  test(`a directory renamed between temp creation and rename leaves no temp file behind (procfs ${noProcfs ? "disabled" : "enabled"})`, async t => {
+    const { clone, out, root, ref } = setup(t);
+    let moved = null;
+    testHooks.noProcfs = noProcfs;
+    testHooks.afterTemp = parent => {
+      moved = parent + "-moved";
+      fs.renameSync(parent, moved);
+    };
+    t.after(() => { testHooks.afterTemp = null; testHooks.noProcfs = false; });
+    await assert.rejects(importEfi({ repo: clone, ref, out }));
+    testHooks.afterTemp = null;
+    assert.ok(moved, "hook ran");
+    assert.deepEqual(walk(root).filter(f => f.endsWith(".tmp")), []);
+  });
+}
+
+test("bark IDs ignore line numbers and punctuation edits", () => {
+  const row = (n, dataPath, text) => ({ id: `csv:data/x.json:${n}:${dataPath}`, kind: "line", display: text, links: [], data: {
+    text, origin: "csv", file: "data/x.json", data_path: dataPath, line: String(n), csv_line: n,
+    speakerKind: "trader", speakerId: "popper", rowClass: "story" } });
+  const names = (list) => [...buildStudioFiles([ent("trader", "popper"), ...list]).files.keys()].filter(f => f.includes("/dialogue/")).sort();
+  // empty data_path: shifting the source line keeps the name
+  assert.deepEqual(names([row(7, "", "Popper grunts at you.")]), names([row(42, "", "Popper grunts at you.")]));
+  assert.match(path.basename(names([row(7, "", "Popper grunts at you.")])[0]), /^popper_popper_grunts_at_you_[0-9a-f]{6}\.yaml$/);
+  // empty data_path: punctuation/case does not matter (normalized text key)
+  assert.deepEqual(names([row(7, "", "Popper grunts at you.")]), names([row(8, "", "popper grunts, at you!")]));
+  // with a data_path, a text edit keeps the ID
+  const dp = JSON.stringify(["traders", "popper", "lines", "wary"]);
+  assert.deepEqual(names([row(7, dp, "He frowns.")]), names([row(9, dp, "He frowns, hard.")]));
+  // exact duplicates stay distinct
+  assert.equal(names([row(1, "", "Same."), row(2, "", "Same.")]).length, 2);
 });

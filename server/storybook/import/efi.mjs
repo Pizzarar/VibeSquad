@@ -160,14 +160,16 @@ function dialogueFiles(entities, files, idMap, warnings) {
     }
     const speaker = idMap.get(`${d.speakerKind}:${d.speakerId}`) ?? idMap.get(`trader:${d.speakerId}`);
     if (!speaker) { warnings.push(`bark ${l.id}: speaker ${d.speakerId} has no entity, skipped`); continue; }
-    const parts = d.origin === "csv" ? parsePath(d.data_path).slice(1).filter((p) => p !== d.speakerId) : l.id.split(":");
-    const base = d.origin === "csv"
-      ? [d.speakerId, ...(parts.length ? parts : [path.basename(d.file ?? "bark", path.extname(d.file ?? "")), d.line])]
-      : parts;
+    const normText = String(d.text).toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    const dataPath = d.origin === "csv" ? parsePath(d.data_path) : [];
+    const parts = d.origin === "csv" ? dataPath.slice(1).filter((p) => p !== d.speakerId) : l.id.split(":");
+    // Names and keys never contain the CSV/source line number. With a data_path the key is speaker + path (a text edit keeps
+    // the ID); without one it is the normalized text. Exact duplicates get an occurrence index below.
+    const base = d.origin !== "csv" ? parts
+      : parts.length ? [d.speakerId, ...parts] : [d.speakerId, normText.replace(/ /g, "_").slice(0, 40) || "bark"];
     const joined = base.join("_");
-    // Stable key without the CSV line number, so inserting a row above never renames this bark. Exact duplicates get an index.
     const key = d.origin === "csv"
-      ? [d.speakerKind, d.speakerId, d.file ?? "", d.data_path ?? "", createHash("sha1").update(String(d.text)).digest("hex").slice(0, 12)].join("|")
+      ? [d.speakerKind, d.speakerId, dataPath.length ? JSON.stringify(dataPath) : `text:${normText}`].join("|")
       : l.id;
     const seen = keyCount.get(key) ?? 0;
     keyCount.set(key, seen + 1);
@@ -284,12 +286,13 @@ function writeContained(root, rel, content) {
   // re-checked immediately before each, but a concurrent local process with write access to the import worktree that swaps
   // a directory for a symlink in that gap can still redirect one write. Out of scope; do not run imports into shared trees.
   const temp = path.join(parent, `.studio-import-${randomBytes(8).toString("hex")}.tmp`);
-  let tempStat = null, dirFd = null;
+  let tempStat = null, dirFd = null, dirStat = null;
   const parentReal = fs.realpathSync(parent);
   try {
     checkParent();
     const fd = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o644);
     try { tempStat = fs.fstatSync(fd); fs.writeFileSync(fd, content); } finally { fs.closeSync(fd); }
+    dirStat = fs.lstatSync(parent);
     // Hold the parent open: if the directory is renamed after this point the temp file moves with it, and the held handle
     // (not the original path string) is how cleanup still finds it.
     try { dirFd = fs.openSync(parent, fs.constants.O_RDONLY | fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW); } catch { /* cleanup falls back to the recorded realpath */ }
@@ -299,27 +302,46 @@ function writeContained(root, rel, content) {
     tempStat = null;
   } finally {
     try {
-      if (tempStat) removeTemp(path.basename(temp), tempStat, dirFd, parentReal);
+      if (tempStat) removeTemp(path.basename(temp), tempStat, dirFd, parentReal, dirStat, root);
     } finally {
       if (dirFd !== null) fs.closeSync(dirFd);
     }
   }
 }
 
-/** Remove our temp file by name through the held directory handle (Linux /proc), else the recorded parent realpath; only if dev/ino match. */
-function removeTemp(name, stat, dirFd, parentReal) {
-  const bases = [...(dirFd !== null ? [`/proc/self/fd/${dirFd}`] : []), parentReal];
-  for (const base of bases) {
-    const file = path.join(base, name);
+/**
+ * Remove our temp file by name: through the held directory handle (Linux /proc), else the parent realpath recorded at temp
+ * creation, else (the directory was renamed and /proc is unavailable) by finding the directory again under `root` via its
+ * recorded dev/ino. A file is only unlinked when its dev/ino match the temp file we created.
+ */
+function removeTemp(name, stat, dirFd, parentReal, dirStat, root) {
+  const tryDir = (dir) => {
+    const file = path.join(dir, name);
     try {
       const st = fs.lstatSync(file);
-      if (st.dev === stat.dev && st.ino === stat.ino) { fs.unlinkSync(file); return; }
-    } catch (e) { if (e.code !== "ENOENT") throw e; }
-  }
+      if (st.dev === stat.dev && st.ino === stat.ino) { fs.unlinkSync(file); return true; }
+    } catch (e) { if (e.code !== "ENOENT" && e.code !== "ENOTDIR") throw e; }
+    return false;
+  };
+  if (dirFd !== null && !testHooks.noProcfs && tryDir(`/proc/self/fd/${dirFd}`)) return;
+  if (tryDir(parentReal)) return;
+  const find = (dir) => {
+    let entries;
+    try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return false; }
+    for (const e of entries) {
+      if (!e.isDirectory() || e.isSymbolicLink() || e.name === ".git") continue;
+      const sub = path.join(dir, e.name);
+      const st = fs.lstatSync(sub);
+      if (st.dev === dirStat.dev && st.ino === dirStat.ino && tryDir(sub)) return true;
+      if (find(sub)) return true;
+    }
+    return false;
+  };
+  find(root);
 }
 
 /** Test seam: lets a test move the parent directory between temp creation and rename. */
-export const testHooks = { afterTemp: null };
+export const testHooks = { afterTemp: null, noProcfs: false };
 
 export const STALE_NOTE = "Re-import never deletes files: anything EFI removed stays in studio/ until deleted by hand.";
 
