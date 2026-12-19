@@ -506,3 +506,48 @@ test("archive against a real runner HTTP server that 404s labels-if: nothing cle
   srv.on("request", handle);
   await assert.rejects(backend.updateLabelsIf("rn-nope", tokenFlagClearOps(FLAG_LABELS)[0]), (e) => e.status === 404);
 });
+
+// ---- live plugin path: the runner hook host's coordinator (server/hooks/agent-duties.ts) gets clearLabelsIf from the backend ----
+
+async function pluginHost(t, runner, backendExtra = {}) {
+  const { createRunnerHookHost } = await import("../server/backend/runner-hooks.mjs");
+  const home = process.env.VIBESQUAD_HOME;
+  const dir = mkdtempSync(join(process.env.VS_TEST_TMPDIR || tmpdir(), "tf2821-host-"));
+  process.env.VIBESQUAD_HOME = dir;
+  const writes = [];
+  const cas = [];
+  const host = await createRunnerHookHost({
+    updateAgent: async (id, { labels }) => { writes.push(labels); runner.updateMeta(id, { labels }); },
+    updateLabelsIf: async (id, op) => { const r = runner.updateLabelsIf(id, op); cas.push(r.applied); return r; },
+    deleteHeartbeat: async () => {},
+    ...backendExtra,
+  });
+  t.after(() => { host.dispose(); process.env.VIBESQUAD_HOME = home; rmSync(dir, { recursive: true, force: true }); });
+  return { coord: host.dispose.handoffCoordinator, writes, cas };
+}
+
+test("idea-2821 plugin: the hook host's coordinator clears a live lead's token flag via labels-if, and a newer owner ask survives", async (t) => {
+  const { runner, labelsOf } = realRunner(t, { "rn-lead": LEAD_LABELS });
+  const { coord, cas } = await pluginHost(t, runner);
+  await coord.evaluateLead(leadSnapshot(labelsOf), { usedTokens: 50_000, thresholds: THRESHOLDS });
+  assert.deepEqual(cas, [true], "the clear went through the runner compare-and-clear");
+  assert.deepEqual(askOf(labelsOf("rn-lead")), ["", "", ""]);
+  assert.equal(labelsOf("rn-lead").role, "lead", "other labels untouched");
+
+  const { runner: r2, labelsOf: l2 } = realRunner(t, { "rn-lead": LEAD_LABELS });
+  const { coord: c2, cas: cas2, writes } = await pluginHost(t, r2);
+  const snap = leadSnapshot(l2); // read with the token flag ...
+  r2.updateMeta("rn-lead", { labels: OWNER_ASK }); // ... then the owner asks before the evaluation writes
+  await c2.evaluateLead(snap, { usedTokens: 50_000, thresholds: THRESHOLDS });
+  assert.deepEqual(cas2, [false], "compared against the live ask and lost");
+  assert.deepEqual(askOf(l2("rn-lead")), askOf(OWNER_ASK));
+  assert.ok(writes.every((w) => !("needs-you" in w)), "no unconditional label write of the needs-you keys");
+});
+
+test("idea-2821 plugin: a backend without labels-if skips the clear (logged), never an unconditional write", async (t) => {
+  const { runner, labelsOf } = realRunner(t, { "rn-lead": LEAD_LABELS });
+  const { coord, writes } = await pluginHost(t, runner, { updateLabelsIf: undefined });
+  await coord.evaluateLead(leadSnapshot(labelsOf), { usedTokens: 50_000, thresholds: THRESHOLDS });
+  assert.deepEqual(askOf(labelsOf("rn-lead")), askOf(LEAD_LABELS), "flag left for the archive path / boot sweep");
+  assert.ok(writes.every((w) => !("needs-you" in w) && !("needs-you-reason" in w)));
+});
