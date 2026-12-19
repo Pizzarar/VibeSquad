@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { withFileLock, withFileLockSync } from "./file-lock.mjs";
+import { canonicalRegistryText, spliceTeamRows } from "./json-splice.mjs";
 import { AUTONOMY_MODES } from "./studio-autonomy-policy.mjs";
 import { isForbiddenRealHome, isForbiddenRepoTeams } from "./test-guard.mjs";
 import { clearConfigWarning, readJsonFileWithBom } from "./user-settings.mjs";
@@ -315,7 +316,10 @@ export async function patchTeamsRegistryAsync(op, rootDir = REPO_ROOT, fileOverr
     } catch (e) {
       return { status: 400, file: readPath, prevTeams: cur.teams, body: { error: String(e?.message ?? e) } };
     }
-    return commitRegistry(lock, { rootDir, file, parsed: {}, cur, teams: r.teams, folders: r.folders });
+    // W2-2 R6 (I5): a PATCH keeps the exact bytes of every row it does not touch (server/json-splice.mjs contract).
+    let raw;
+    try { raw = path.resolve(readPath) === path.resolve(file) ? fs.readFileSync(readPath, "utf8") : undefined; } catch { raw = undefined; }
+    return commitRegistry(lock, { rootDir, file, parsed: {}, cur, teams: r.teams, folders: r.folders, raw });
   });
 }
 
@@ -428,7 +432,7 @@ function teamsRegistryWrite(parsed, rootDir) {
 }
 
 /** Writes `cur` + the new teams (+ folders when given; else the file's own are kept) atomically under the held lock. */
-function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders }) {
+function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders, raw }) {
   const firstTeam = teams[0] ?? null;
   const leadFlagTokens =
     typeof parsed.leadFlagTokens === "number"
@@ -463,7 +467,7 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders }) {
     }),
     ...(folders !== undefined ? { folders } : {}),
   };
-  writeRegistryAtomic(lock, file, next);
+  writeRegistryAtomic(lock, file, next, raw === undefined ? undefined : spliceTeamRows(raw, Array.isArray(cur.teams) ? cur.teams : [], next));
   notifyClassicRestored(file, cur.teams, next.teams);
   return {
     status: 200,
@@ -481,12 +485,13 @@ function commitRegistry(lock, { rootDir, file, parsed, cur, teams, folders }) {
   };
 }
 
-function writeRegistryAtomic(lock, file, next) {
+function writeRegistryAtomic(lock, file, next, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   // Unique per write, so two PUTs in this process never share a temp file.
   const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${++teamsTmpSeq}`;
   try {
-    fs.writeFileSync(tmp, JSON.stringify(next, null, 2) + "\n", "utf8");
+    // PUT: canonical whole file. PATCH passes `text` (json-splice) so untouched rows keep their bytes.
+    fs.writeFileSync(tmp, text ?? canonicalRegistryText(next), "utf8");
     // idea-234 (L4 parity with file-lock updateJsonFile): a holder reaped as stale must not rename its stale view over
     // the newer writer's teams.json. Checked last, right before the rename; the catch below drops the temp file.
     lock.assertOwned();
