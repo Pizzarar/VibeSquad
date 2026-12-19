@@ -84,7 +84,7 @@ import { prepareOwnerAction, validateOwnerActionApproval } from "./owner-actions
 import { handleConference } from "./conference-room.mjs";
 import { CONFERENCE_IMAGE_MAX_BYTES } from "./conference-attachments.mjs";
 import { readRawBody, refuseBody } from "./request-body.mjs";
-import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats } from "./council-ask.mjs";
+import { handleCouncilAsk, handleCouncilAsks, handleCouncilSeats, warmGuestSeats } from "./council-ask.mjs";
 import { handleRemoteGui } from "./remote-gui-approvals.mjs";
 import { authenticate, playtestCaller, callerFromRequest, callerOf, getAuthStatus, handleCaCrt, handleDevices, handleLocalLogin, handleLocalLoginNonce, handleLocalProof, extractDeviceToken, handleEnter, handlePairApprove, handlePairPending, handlePairRedeem, handlePairStart, handlePairStatus, handleRevoke, hasAgentHeaders, hasDistIndex, hasLocalTokenHeader, isLocal, isLocalBrowserSafe, isLocalOwner, isOwnerDevice, netConfig, OWNER_PLAYTEST_ROLE, originRefusal, ownerProof, READ_ONLY_ERROR, resolveNonAgentCaller, sendCrossSiteRefused, setRelayStatusProvider, useReadOnlyAuth } from "./auth.mjs";
 import {
@@ -3678,6 +3678,9 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
   };
   const verifyAgent = opts.verifyAgent ?? ((c) => (opts.backend ?? sharedRunnerBackend()).verifyAgent(c));
   refreshRunnerRoster(); // background scan so the first file request already knows the runner worktrees
+  // idea-2923 round 4 M1: start the guest CLI version probes now (async, bounded, never throws), so the first seat list
+  // already has a verdict instead of `pending` seats.
+  void warmGuestSeats(opts.councilCapOpts ?? {});
   return (req, res, next) => {
     const path = (req.url ?? "").split("?")[0];
     if (path === "/__vibesquad/proposals/stages" && req.method === "GET") useReadOnlyAuth(req);

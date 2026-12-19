@@ -46,6 +46,17 @@ test("seat matching keeps live objects and repeats, flags unavailable and unknow
   const b = { label: "Carbon", model: "c-2", available: false };
   const c = { label: "Astra", model: "a-3", available: true };
   const match = resolveConferenceSeats(["a-3", "CARBON", " fAbLe ", "Ghost", "Astra"], [a, b, c]);
-  assert.deepEqual(match, { resolved: [c, a, c], unknown: ["Ghost"], unavailable: ["CARBON"] });
+  assert.deepEqual(match, { resolved: [c, a, c], unknown: ["Ghost"], unavailable: ["CARBON"], pending: [] });
   assert.equal(match.resolved[1], a);
+});
+
+test("idea-2923 round 4 M1: a pending seat is held apart from resolved and unavailable seats", () => {
+  const a = { label: "Fable", model: "f-1", available: true };
+  const codex = { label: "GPT-6.2 Sol", model: "gpt-6.2-sol", available: false, pending: true, reason: "unavailable: checking" };
+  const off = { label: "Carbon", model: "c-2", available: false };
+  assert.deepEqual(resolveConferenceSeats(["Fable", "gpt-6.2-sol", "Carbon"], [a, codex, off]),
+    { resolved: [a], unknown: [], unavailable: ["Carbon"], pending: ["gpt-6.2-sol"] });
+  // Once the probe answers, the same request resolves the seat in order.
+  const ready = { ...codex, available: true, pending: undefined };
+  assert.deepEqual(resolveConferenceSeats(["Fable", "gpt-6.2-sol"], [a, ready]).resolved, [a, ready]);
 });

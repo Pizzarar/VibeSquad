@@ -3,6 +3,7 @@ import { useEffect, useId, useLayoutEffect, useRef, useState, type ClipboardEven
 import { GuestFace, GuestMarkdown } from "./CouncilGuestCard";
 import { providerIcons } from "./profiles";
 import { conference, consumePendingConferencePitch, imageRefusal, imageSkipText, looksLikeImage, MAX_LINEUP, MAX_ROOM_IMAGES, roomImageUrl, summarizeUsage, type Reply, type Room, type RoomDoc, type RoomImage, type RoomEdit, type Round, type Seat, type TraySeat } from "./conferenceRoomClient";
+import { watchSeats } from "./seatWatch";
 import "./ConferenceRoom.css";
 
 type Squad = { id: string; name: string };
@@ -401,12 +402,12 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
   const running = latest?.status === "running";
   const poll = running;
 
-  useEffect(() => {
-    const abort = new AbortController();
-    conference.seats(abort.signal).then(({ seats }) => setSeats(seats))
-      .catch(error => { if (!abort.signal.aborted) setSeatsError(errorText(error)); });
-    return () => abort.abort();
-  }, []);
+  // idea-2923 round 4 M1: re-fetch while a seat's availability check is pending, so it turns into a verdict on its own.
+  useEffect(() => watchSeats(signal => conference.seats(signal), {
+    onReply: ({ seats }) => { setSeats(seats); setSeatsError(""); },
+    onError: error => setSeatsError(errorText(error)),
+    onGiveUp: () => setSeatsError("Some seats are still being checked: reopen the room to retry"),
+  }), []);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -731,13 +732,14 @@ function RoomWorkspace({ id, onEdit }: { id: string; onEdit: (room: Room) => voi
             const icon = providerIcons(seat.provider);
             const enabled = seat.available && !locked && lineup.length < MAX_LINEUP;
             return (
-              <div className="conf-seat" data-testid="conf-seat" data-available={seat.available} key={`${seat.provider}/${seat.model}`} draggable={enabled}
+              <div className="conf-seat" data-testid="conf-seat" data-available={seat.available} data-pending={seat.pending ? "true" : undefined} key={`${seat.provider}/${seat.model}`} draggable={enabled}
                 onDragStart={e => { e.dataTransfer.effectAllowed = "copy"; e.dataTransfer.setData(trayDrag, String(index)); }}>
                 <span className="conf-provider" title={icon.name} aria-label={icon.name}>{icon.symbol}</span>
                 <GuestFace family={seat.family} size={32} />
                 <div className="conf-seat-label"><strong>{seat.label}</strong>
                   <SearchBadge toolsAllowed={seat.toolsAllowed} />
-                  {!seat.available && <small data-testid="conf-seat-reason">{seat.reason || "Unavailable"}</small>}
+                  {seat.pending ? <small data-testid="conf-seat-reason" role="status">Checking…</small>
+                    : !seat.available && <small data-testid="conf-seat-reason">{seat.reason || "Unavailable"}</small>}
                 </div>
                 <button disabled={!enabled} aria-label={`Add ${seat.label}`} onClick={() => changeLineup(indices, seat)}>+ Add</button>
               </div>

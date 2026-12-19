@@ -46,7 +46,8 @@ const fakeSpawn = (file, args) => {
 };
 const answers = (text) => (c) => { c.stdout.emit("data", JSON.stringify({ type: "result", is_error: false, result: text, total_cost_usd: 0.01, usage: { input_tokens: 10, output_tokens: 5 } })); c.emit("exit", 0); };
 
-const capOpts = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true };
+// The codex seat needs its probed CLI version (idea-2923 M4); tests never run the real binary.
+const capOpts = { disabledProviders: [], cappedProviders: {}, ignoreDiskCaps: true, guestCliVersion: () => "codex-cli 0.177.3" };
 let service;
 const mount = (extra = {}) => { service = council.createCouncilAsk({ spawnImpl: fakeSpawn, timeoutMs: 2000, capOpts, baseHome: HOME, ...extra }); };
 mount();
@@ -107,7 +108,7 @@ test("ok: exactly one fenced, labelled chair message; guest text acts on nothing
 });
 
 test("the chair receives only the guest answer from the event stream", async () => {
-  const guest = council.guestSeats(capOpts).find(s => s.provider === "codex");
+  const guest = council.guestSeats(capOpts).find(s => s.provider === "codex" && s.available);
   behave = child => {
     for (const event of [
       { type: "item.completed", item: { type: "reasoning", text: "internal" } },

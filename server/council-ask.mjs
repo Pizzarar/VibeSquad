@@ -1,6 +1,8 @@
 // Conference Ask2 B1 (docs/PLAN_CONFERENCE_ASK2_1213.md, tierA-security): the owner asks ONE guest model a question from the
 // Squad's RiffBot. One read-only run, only proven tools, no persistent session; the guest's text is untrusted model output.
-//   GET  /__vibesquad/council/seats               seat list: { provider, model, family, label, available, toolsAllowed, reason? }
+//   GET  /__vibesquad/council/seats               seat list: { provider, model, family, label, available, toolsAllowed, reason?, pending? }
+//                                                 (pending: true = the seat's CLI version check is still running, not a verdict;
+//                                                 clients re-fetch until no seat is pending)
 //   GET  /__vibesquad/council/asks?agentId=<id>   stored ask records of that RiffBot (newest last)
 //   POST /__vibesquad/council/ask                 { agentId, guest: { provider, model }, packet, question?, lane? }
 // Owner-only (the handlers re-check ctx.owner; the routes are a gated read / a non-allow-listed write in vibesquad-api.mjs, so
@@ -13,18 +15,19 @@
 // the fixed instruction). It goes through the existing agent-prompt send path (RunnerBackend.sendAgentPrompt, no owner flag, no
 // log / handoff / inbox / pin write) and never starts another guest round. createCouncilAsk({ onAskFinished(record, ctx) }) is
 // an extra hook that runs after it (never throws out). Inject opts.sendToAgent(agentId, text) for tests.
+import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { killTree, spawnNoShell } from "../runner/spawn.mjs";
+import { killPidTree, killTree, resolveExecutable, spawnNoShell } from "../runner/spawn.mjs";
 import { estimateCostUsd, priceFor } from "../runner/adapters/pricing.mjs";
 import { isForbiddenRealUserHome, underTestRunner } from "./test-guard.mjs";
 import { updateJsonFile } from "./file-lock.mjs";
 import { effectiveAgentRole, findTeamInRegistry, isHubLane, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity } from "./identity.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
-import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, getGuestImageSpec, guestPlatformBlocked, localRouteOf } from "./provider-registry.mjs";
+import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, getGuestImageSpec, guestCliVersions, guestModelUnprobed, guestPlatformBlocked, localRouteOf } from "./provider-registry.mjs";
 import { runGuestAcp } from "./guest-acp.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { isModelHardDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
@@ -46,7 +49,9 @@ export const GUEST_REPLY_RULES = [
 ].join("\n");
 export const GUEST_PREAMBLE = `You are a guest reviewer. Answer the owner's question directly. No actions.\n${GUEST_REPLY_RULES}`;
 export const NO_TOOLS_REASON = "unavailable: no tools-off mode";
+export const UNPROBED_MODEL_REASON = "unavailable: this model was not covered by the tools-off probe (re-probe to add it)";
 export const GROK_WIN32_REASON = "unavailable: this guest seat is POSIX-only until Windows process-tree tracking exists";
+export const CLI_PROBE_WIN32_REASON = "unavailable: on Windows the CLI version probe cannot guarantee its process tree is torn down, so this tools-off seat runs on Linux/macOS only";
 // idea-2700: images per run. Same caps as the attachment store (≤ 5 MB as base64, the Claude per-image limit).
 export const MAX_GUEST_IMAGES = 4;
 export const MAX_GUEST_IMAGE_BYTES = 3.75 * 1024 * 1024;
@@ -62,6 +67,238 @@ const home = (baseHome) => baseHome || process.env.VIBESQUAD_HOME || join(homedi
 export const getCouncilAsksPath = (baseHome) => join(home(baseHome), "council-asks.json");
 const sha256 = (s) => createHash("sha256").update(String(s)).digest("hex");
 const AGENT_ID_RE = /^[A-Za-z0-9._:-]{1,200}$/;
+
+// idea-2923 M4: a bound proof holds only on the CLI version it was probed on. The guest command is resolved ONCE per check
+// (like spawnNoShell, no shell) to its realpath; that exact file is version-probed and that exact file is what a dispatch
+// launches (no second PATH lookup). The verdict is cached per realpath for the provider-probe TTL (providers-catalog
+// PROBE_TTL_MS) and only while the file identity (dev, ino, size, mtimeMs, ctimeMs) is unchanged: every check re-stats the
+// file, so an in-place update or a symlink retarget invalidates the cached verdict immediately and re-probes. A launcher
+// (shebang script, Windows .cmd/.bat shim) is refused: the code it finally runs is not the file we verified. The probe runs
+// in a throwaway home with the guest's allowlisted env, and only a fixed reason or a version token matching
+// GUEST_CLI_VERSION_RE ever leaves it (never raw stdout/stderr). Tests inject capOpts.guestCliVersion(cmd) or a stub PATH
+// (capOpts.guestCliEnv, where stub scripts are allowed); under a test runner nothing else is probed and the seat stays unverified.
+// idea-2923 round 3 M2: the probe is asynchronous (it never blocks the API event loop), deduplicated per file identity, and
+// has a hard deadline: at GUEST_CLI_PROBE_TIMEOUT_MS its whole process tree is SIGKILLed (a CLI that ignores SIGTERM or a
+// descendant holding the pipe open cannot stall it) and it resolves as unreadable. Sync callers (the seat list, findSeat)
+// never wait: a cold or expired verdict reads "pending" while the probe runs. Dispatch paths await it (warmGuestSeat,
+// guestCliVerdictAsync).
+// idea-2923 round 4 M1: "pending" is its own state in the seat list (seat.pending, never a verdict). The server warms the
+// probes at start and the seat-list handler waits briefly for them, so pending is short; the clients re-fetch while any
+// seat is pending and hold a launch or send on a pending seat. M3: on win32 a version-bound CLI seat stays unavailable
+// (guestPlatformBlocked): taskkill cannot prove the probe's process tree is gone, so it is never probed there.
+// Residual (accepted, idea-2923 round 3 M1): the final identity re-check runs immediately before the spawn, but the OS opens
+// the executable a moment later; a process that swaps the user's own installed CLI inside that window already runs as the
+// owner, so no immutable-exec copy is made.
+export const GUEST_CLI_VERSION_TTL_MS = 10 * 60_000;
+export const GUEST_CLI_PROBE_TIMEOUT_MS = 4000;
+const GUEST_CLI_VERSION_RETRY_MS = 30_000;
+const GUEST_CLI_PROBE_MAX_BYTES = 64 * 1024;
+export const GUEST_CLI_VERSION_RE = /^[A-Za-z][A-Za-z0-9_-]{0,31} v?\d{1,4}(?:\.\d{1,6}){1,3}(?:-[0-9A-Za-z.]{1,32})?$/;
+const guestCliVersionCache = new Map(); // realpath -> { at, id, version, reason }
+const guestCliProbes = new Map(); // realpath + identity -> Promise of the verdict (one probe in flight per file identity)
+export const clearGuestCliVersionCache = () => { guestCliVersionCache.clear(); guestCliProbes.clear(); };
+
+function fileIdentity(file) {
+  const st = statSync(file);
+  if (!st.isFile()) return null;
+  return { dev: st.dev, ino: st.ino, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs };
+}
+const sameIdentity = (a, b) => !!a && !!b && a.dev === b.dev && a.ino === b.ino && a.size === b.size && a.mtimeMs === b.mtimeMs && a.ctimeMs === b.ctimeMs;
+const identityKey = (file, id) => `${file}\0${id.dev}:${id.ino}:${id.size}:${id.mtimeMs}:${id.ctimeMs}`;
+/** True when `file` still has identity `id` (re-checked right before a dispatch spawns it). */
+export function guestCliUnchanged(file, id) {
+  try { return sameIdentity(fileIdentity(file), id); } catch { return false; }
+}
+
+function startsWithShebang(file) {
+  const fd = openSync(file, "r");
+  try {
+    const head = Buffer.alloc(2);
+    return readSync(fd, head, 0, 2, 0) === 2 && head.toString("latin1") === "#!";
+  } finally { closeSync(fd); }
+}
+
+/** The validated version token in `out` (first line, trimmed), or null. Raw output never leaves this function. */
+export function guestCliVersionToken(out) {
+  const line = String(out ?? "").split(/\r?\n/)[0].trim();
+  return GUEST_CLI_VERSION_RE.test(line) ? line : null;
+}
+
+/**
+ * Run `<file> <args>` without a shell and resolve its stdout (at most 64 KiB), or reject. stdin/stderr are ignored. A hard
+ * deadline SIGKILLs the whole process tree (POSIX: the probe leads its own process group), destroys the probe's pipes and
+ * rejects, so a CLI that ignores SIGTERM, hangs, or leaves a descendant holding stdout open can never hold the probe past
+ * `timeoutMs`. spawnImpl: tests only.
+ */
+export function guestCliVersionProbe(file, args, { cwd, env, timeoutMs = GUEST_CLI_PROBE_TIMEOUT_MS, platform = process.platform, spawnImpl = spawn } = {}) {
+  return new Promise((resolve, reject) => {
+    let child, timer, settled = false, bytes = 0;
+    const chunks = [];
+    const settle = (err, out) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err); else resolve(out);
+    };
+    // Only a still-running probe is killed (by its live pid), never a pid that already closed and may be reused. Its pipes
+    // are destroyed too (round 4 M3): a descendant that escaped the kill cannot keep our end open.
+    const abandon = err => {
+      if (settled) return;
+      if (child?.pid) killPidTree(child.pid, { platform });
+      for (const pipe of [child?.stdout, child?.stderr]) try { pipe?.destroy(); } catch { /* already closed */ }
+      settle(err);
+    };
+    try {
+      child = spawnImpl(file, args, { cwd, env, shell: false, windowsHide: true, detached: platform !== "win32", stdio: ["ignore", "pipe", "ignore"] });
+    } catch (e) { return settle(e); }
+    timer = setTimeout(() => abandon(new Error("version probe timed out")), timeoutMs);
+    child.once("error", e => settle(e));
+    child.stdout.on("data", d => {
+      bytes += d.length;
+      if (bytes > GUEST_CLI_PROBE_MAX_BYTES) return abandon(new Error("version probe output too large"));
+      chunks.push(d);
+    });
+    child.once("close", (code, sig) => settle(code === 0 ? null : new Error(`version probe exited ${code ?? sig}`), Buffer.concat(chunks).toString("utf8")));
+  });
+}
+
+/** Resolve `cmd` once to a realpath and its identity: { file, id } or { reason: "missing" | "launcher" }. Cheap stats only. */
+function resolveGuestCli(cmd, { env = process.env, allowScript = false, platform = process.platform } = {}) {
+  let r;
+  try { r = resolveExecutable(cmd, { env, platform }); } catch { return { reason: "missing" }; }
+  if (r.args.length || /\.(?:cmd|bat|ps1)$/i.test(r.file)) return { reason: "launcher" };
+  try {
+    const file = realpathSync(r.file);
+    const id = fileIdentity(file);
+    if (!id) return { reason: "missing" };
+    if (!allowScript && startsWithShebang(file)) return { reason: "launcher" };
+    return { file, id };
+  } catch { return { reason: "missing" }; }
+}
+
+function cachedGuestCli(file, id, now) {
+  const hit = guestCliVersionCache.get(file);
+  if (!hit || !sameIdentity(hit.id, id) || now - hit.at >= (hit.version ? GUEST_CLI_VERSION_TTL_MS : GUEST_CLI_VERSION_RETRY_MS)) return null;
+  return hit.version ? { file, id, version: hit.version } : { reason: hit.reason };
+}
+
+/** The one in-flight probe of this exact file identity (started if none). Never rejects. */
+function probeGuestCli(file, id, { env = process.env, spec = {}, now = Date.now(), execImpl = guestCliVersionProbe, timeoutMs = GUEST_CLI_PROBE_TIMEOUT_MS } = {}) {
+  const key = identityKey(file, id);
+  const running = guestCliProbes.get(key);
+  if (running) return running;
+  const probe = (async () => {
+    let version = null, reason = "unreadable", root;
+    try {
+      root = mkdtempSync(join(tmpdir(), "vs-guest-ver-"));
+      const probeHome = join(root, "home");
+      mkdirSync(probeHome, { mode: 0o700 });
+      const out = await execImpl(file, ["--version"], { cwd: root, env: guestEnv(spec, probeHome, env), timeoutMs });
+      version = guestCliVersionToken(out);
+      if (!version) reason = "unrecognized";
+    } catch { /* unreadable: the seat stays unverified */ }
+    finally { if (root) try { rmSync(root, { recursive: true, force: true }); } catch { /* best effort */ } }
+    // The file changed while it was probed: the answer belongs to neither version. Never cache it.
+    if (!guestCliUnchanged(file, id)) return { reason: "changed" };
+    guestCliVersionCache.set(file, { at: now, id, version, reason: version ? undefined : reason });
+    return version ? { file, id, version } : { reason };
+  })();
+  guestCliProbes.set(key, probe);
+  probe.finally(() => { if (guestCliProbes.get(key) === probe) guestCliProbes.delete(key); });
+  return probe;
+}
+
+/**
+ * Resolve `cmd` once, to a realpath, and read `<realpath> --version` in an isolated home with the guest's allowlisted env
+ * (asynchronous, deduplicated, hard deadline). Resolves { file, id, version } (version: a GUEST_CLI_VERSION_RE token) or
+ * { reason } with reason one of "missing" | "launcher" | "unreadable" | "unrecognized" | "changed". `spec` is the guest
+ * transport spec (envKeys). execImpl(file, args, { cwd, env, timeoutMs }) returns the stdout (or a promise of it).
+ */
+export async function verifyGuestCli(cmd, opts = {}) {
+  const r = resolveGuestCli(cmd, opts);
+  if (r.reason) return r;
+  return cachedGuestCli(r.file, r.id, opts.now ?? Date.now()) ?? probeGuestCli(r.file, r.id, opts);
+}
+
+/** verifyGuestCli without waiting: the cached verdict, else { reason: "pending" } while a (deduplicated) probe runs. */
+export function peekGuestCli(cmd, opts = {}) {
+  const r = resolveGuestCli(cmd, opts);
+  if (r.reason) return r;
+  const hit = cachedGuestCli(r.file, r.id, opts.now ?? Date.now());
+  if (hit) return hit;
+  probeGuestCli(r.file, r.id, opts);
+  return { reason: "pending" };
+}
+
+const GUEST_CLI_FAIL_REASONS = {
+  missing: cmd => `unavailable: could not read \`${cmd} --version\``,
+  unreadable: cmd => `unavailable: could not read \`${cmd} --version\``,
+  unrecognized: cmd => `unavailable: \`${cmd} --version\` printed no recognizable version`,
+  launcher: cmd => `unavailable: \`${cmd}\` resolves to a launcher script or shim, not the probed executable`,
+  changed: cmd => `unavailable: \`${cmd}\` changed while its version was read; retry`,
+  pending: cmd => `unavailable: checking \`${cmd} --version\`; retry in a few seconds`,
+};
+
+function guestCliCheck(route, opts, verify) {
+  const versions = guestCliVersions(route);
+  if (!versions) return { versions: null };
+  const spec = route.oneShotGuest;
+  const cmd = spec.cli ?? route.cli;
+  const finish = v => {
+    const head = (GUEST_CLI_FAIL_REASONS[v.reason] ?? GUEST_CLI_FAIL_REASONS.unreadable)(cmd);
+    if (v.reason) return { versions, reason: `${head} (the tools-off proof covers ${versions.join(", ")})`, ...(v.reason === "pending" && { pending: true }) };
+    if (!versions.includes(v.version)) return { versions, reason: `unavailable: ${v.version} is not the tools-off-probed version (${versions.join(", ")}); re-probe it (${route.oneShotToolsOff.transcriptRef})` };
+    return { versions, file: v.file, id: v.id };
+  };
+  if (typeof opts.guestCliVersion === "function") {
+    const version = opts.guestCliVersion(cmd);
+    return finish(typeof version === "string" && version ? { file: null, version } : { reason: "unreadable" });
+  }
+  const probeOpts = { spec, ...(opts.guestCliProbeTimeoutMs && { timeoutMs: opts.guestCliProbeTimeoutMs }) };
+  if (opts.guestCliEnv) return verify(cmd, { ...probeOpts, env: opts.guestCliEnv, allowScript: true }, finish);
+  if (underTestRunner()) return finish({ reason: "unreadable" });
+  return verify(cmd, probeOpts, finish);
+}
+
+/**
+ * The version gate for a version-bound guest route, without waiting: { versions: null } when the route is not bound, else
+ * { reason } (refuse; "checking" while a cold probe runs) or { file, id } (file: the verified realpath to launch, null when
+ * a test injected the version).
+ */
+export const guestCliVerdict = (route, opts = {}) => guestCliCheck(route, opts, (cmd, o, finish) => finish(peekGuestCli(cmd, o)));
+/** guestCliVerdict that waits for the (bounded) probe: what a dispatch uses. */
+export const guestCliVerdictAsync = async (route, opts = {}) =>
+  guestCliCheck(route, opts, async (cmd, o, finish) => finish(await verifyGuestCli(cmd, o)));
+
+/** Await the version probes every version-bound seat needs (one per route), so a following guestSeats/findSeat is fresh.
+ * A route blocked on this platform is never probed (round 4 M3). */
+export async function warmGuestSeats(capOpts = {}) {
+  const routes = new Set();
+  try {
+    for (const [provider, entry] of Object.entries(capOpts.providers ?? PROVIDERS)) {
+      for (const row of entry.models) {
+        if (row.status !== "active" && row.status !== "trial") continue;
+        const route = guestEntry({ provider, model: row.id }, capOpts);
+        if (guestCliVersions(route) && !guestPlatformBlocked(route, capOpts.platform ?? process.platform)) routes.add(route);
+      }
+    }
+    await Promise.all([...routes].map(route => guestCliVerdictAsync(route, capOpts)));
+  } catch { /* the sync check that follows reports the reason */ }
+}
+
+/** Await the version probe a guest seat needs, so a following findSeat reads a fresh verdict. Never throws. */
+export async function warmGuestSeat(guest, capOpts = {}) {
+  try {
+    const provider = typeof guest?.provider === "string" ? guest.provider.trim().toLowerCase() : "";
+    const model = typeof guest?.model === "string" ? guest.model.trim().toLowerCase() : "";
+    const providers = capOpts.providers ?? PROVIDERS;
+    if (!provider || !model || !Object.hasOwn(providers, provider)) return;
+    const row = providers[provider].models.find(m => m.id.toLowerCase() === model);
+    if (!row) return;
+    const route = guestEntry({ provider, model: row.id }, capOpts);
+    if (!guestPlatformBlocked(route, capOpts.platform ?? process.platform)) await guestCliVerdictAsync(route, capOpts);
+  } catch { /* the sync check that follows reports the reason */ }
+}
 
 // A persistent/manual cap outranks any usage reading (a healthy 5% sample must not hide it); only acp seats take
 // live usage (explicit opts.usageProviders, else the live quota); legacy CLI/HTTP seats always get an empty list.
@@ -83,6 +320,7 @@ export function guestSeats(capOpts = {}) {
       const seat = { provider, model: row.id, family: row.family, label: row.label || row.id, available: false };
       const route = guestEntry(seat, opts);
       const tools = getAllowedGuestTools(route, row.id);
+      let version;
       // An acp seat reads live quota (the Review row / failover source) unless the caller injects readings.
       const acp = route.oneShotGuest?.kind === "acp";
       seat.toolsAllowed = tools ?? [];
@@ -95,13 +333,35 @@ export function guestSeats(capOpts = {}) {
       // Fail closed: taskkill /T cannot find descendants once the guest leader exited (exit 128), so the throwaway-cwd teardown is unprovable on win32.
       // Model eligibility first: an out-of-scope model keeps its own reason; the platform reason is only for eligible seats.
       else if (tools === null) {
-        seat.reason = route.oneShotGuestReason ?? NO_TOOLS_REASON;
-      } else if (guestPlatformBlocked(route, opts.platform ?? process.platform)) seat.reason = GROK_WIN32_REASON;
-      else seat.available = true;
+        seat.reason = route.oneShotGuestReason ?? (guestModelUnprobed(route, row.id) ? UNPROBED_MODEL_REASON : NO_TOOLS_REASON);
+      } else if (guestPlatformBlocked(route, opts.platform ?? process.platform)) {
+        // Before the version check: a seat blocked on this platform never starts a probe (round 4 M3).
+        seat.reason = route.oneShotGuest?.kind === "acp" ? GROK_WIN32_REASON : CLI_PROBE_WIN32_REASON;
+      } else if ((version = guestCliVerdict(route, opts)).reason) {
+        seat.reason = version.reason;
+        // Not a verdict yet: the probe is running. Clients re-fetch and hold launch/send while any requested seat is pending.
+        if (version.pending) seat.pending = true;
+      } else seat.available = true;
       out.push(seat);
     }
   }
   return out;
+}
+
+/** How long the seat list waits for running version probes before it answers with `pending` seats (round 4 M1). */
+export const GUEST_SEAT_LIST_WAIT_MS = 1500;
+
+/**
+ * The seat list for the API: guestSeats, but when a seat is pending (its version probe is running) wait up to `waitMs` for
+ * the probes, then list again. A seat still pending after that stays `pending: true`; the client re-fetches.
+ */
+export async function listGuestSeats(capOpts = {}, { waitMs = GUEST_SEAT_LIST_WAIT_MS } = {}) {
+  const seats = guestSeats(capOpts);
+  if (!seats.some(s => s.pending) || !(waitMs > 0)) return seats;
+  let timer;
+  await Promise.race([warmGuestSeats(capOpts), new Promise(r => { timer = setTimeout(r, waitMs); timer.unref?.(); })]);
+  clearTimeout(timer);
+  return guestSeats(capOpts);
 }
 
 /** The seat exactly matching `guest` ({ provider, model }) from the registry, or null (arbitrary model strings never run). */
@@ -160,12 +420,16 @@ export function enforceGuestOutputCeiling(text) {
   return text.slice(0, MAX_OUTPUT_CHARS).replace(/[\uD800-\uDBFF]$/, "");
 }
 
+const CODEX_TEXT_ITEMS = new Set(["agent_message", "reasoning", "error"]);
+const CODEX_EVENT_TYPES = new Set(["thread.started", "turn.started", "item.started", "item.updated", "item.completed", "turn.completed", "turn.failed", "error"]);
+
 /** Normalize transport output. The one-argument form also accepts raw relay results. */
 export function parseGuestOutput(raw, parserKind) {
   const s = String(raw ?? "");
   const plain = { text: s, costUsd: null, inputTokens: 0, outputTokens: 0, isError: false };
   const n = v => Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0;
   if (parserKind === GUEST_PARSERS.resultStream) return parseResultStream(s, n);
+  if (parserKind === GUEST_PARSERS.events) return parseCodexEvents(s, n);
   let j;
   try { j = JSON.parse(s); } catch { /* event stream or plain text */ }
   if ((!parserKind || parserKind === GUEST_PARSERS.result) && j && typeof j === "object" && "result" in j && j.event !== "result") {
@@ -189,10 +453,10 @@ export function parseGuestOutput(raw, parserKind) {
       outputTokens: n(j.eval_count), isError: !!j.error,
     };
   }
-  if (!parserKind || parserKind === GUEST_PARSERS.events || parserKind === GUEST_PARSERS.stream) {
+  if (!parserKind || parserKind === GUEST_PARSERS.stream) {
     let result, stream = parserKind === GUEST_PARSERS.stream;
     const messages = [];
-    let usage, failed = false, events = false;
+    let usage, failed = false, events = false, toolItem = false;
     for (const line of s.split("\n")) {
       let event;
       try { event = JSON.parse(line); } catch { continue; }
@@ -203,6 +467,8 @@ export function parseGuestOutput(raw, parserKind) {
       if (!event?.type) continue;
       events = true;
       if (event.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") messages.push(event.item.text);
+      // idea-2923: the one-argument (relay) form; codex-jsonl runs use parseCodexEvents. A non-text item fails closed.
+      if (/^item\./.test(event.type) && !CODEX_TEXT_ITEMS.has(event.item?.type)) toolItem = true;
       if (event.type === "turn.completed") usage = event.usage;
       if (event.type === "turn.failed" || event.type === "error") failed = true;
     }
@@ -221,12 +487,52 @@ export function parseGuestOutput(raw, parserKind) {
       const inputTokens = n(usage?.input_tokens);
       const cacheReadTokens = Math.min(inputTokens, n(usage?.cached_input_tokens));
       return {
-        text: messages.join("\n"), costUsd: null, inputTokens, cacheReadTokens,
-        freshInputTokens: inputTokens - cacheReadTokens, outputTokens: n(usage?.output_tokens), isError: failed,
+        text: toolItem ? "" : messages.join("\n"), costUsd: null, inputTokens, cacheReadTokens,
+        freshInputTokens: inputTokens - cacheReadTokens, outputTokens: n(usage?.output_tokens), isError: failed || toolItem,
       };
     }
   }
   return plain;
+}
+
+// codex-jsonl (idea-2923 M3): every non-empty stdout line must be a known Codex event, at least one agent_message must
+// complete, and exactly one turn.completed must end the stream after the reply items: a turn.completed before the answer,
+// a second one, or any event after it is an error. Unframed or malformed stdout, an unknown event, a tool item, a failed
+// turn or a missing turn.completed is an error with empty text (usage is still read for metering). A tools-off guest
+// emits only messages, reasoning and notices (an "error" item, e.g. "code-mode host is disabled", is a notice: never
+// shown, never fatal). Any other item (collab_tool_call, command_execution, ...) means a tool ran: fail closed.
+function parseCodexEvents(s, n) {
+  const messages = [];
+  let usage, completed = false, bad = false;
+  for (const line of s.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    // Nothing may follow the terminal turn.completed (not even a second one). Keep reading for usage only.
+    if (completed) bad = true;
+    let event;
+    try { event = JSON.parse(line); } catch { bad = true; continue; }
+    if (!event || typeof event !== "object" || Array.isArray(event) || !CODEX_EVENT_TYPES.has(event.type)) { bad = true; continue; }
+    if (event.type.startsWith("item.")) {
+      const type = event.item?.type;
+      if (!CODEX_TEXT_ITEMS.has(type)) bad = true;
+      else if (event.type === "item.completed" && type === "agent_message") {
+        if (typeof event.item.text === "string") messages.push(event.item.text);
+        else bad = true;
+      }
+    }
+    if (event.type === "turn.completed") {
+      completed = true;
+      // Meter every completed turn, even on a stream rejected for its order.
+      usage = { input: (usage?.input ?? 0) + n(event.usage?.input_tokens), cached: (usage?.cached ?? 0) + n(event.usage?.cached_input_tokens), output: (usage?.output ?? 0) + n(event.usage?.output_tokens) };
+    }
+    if (event.type === "turn.failed" || event.type === "error") bad = true;
+  }
+  const isError = bad || !completed || !messages.length;
+  const inputTokens = usage?.input ?? 0;
+  const cacheReadTokens = Math.min(inputTokens, usage?.cached ?? 0);
+  return {
+    text: isError ? "" : messages.join("\n"), costUsd: null, inputTokens, cacheReadTokens,
+    freshInputTokens: inputTokens - cacheReadTokens, outputTokens: usage?.output ?? 0, isError,
+  };
 }
 
 // claude-stream-json (idea-2700): JSONL; the last type:"result" event, mapped like claude-json. No result, an empty
@@ -283,11 +589,11 @@ export function guestImageStdin(prompt, images) {
   return JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n";
 }
 
-function guestEnv(spec, home) {
-  const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home, TERM: "dumb" };
+function guestEnv(spec, home, base = process.env) {
+  const env = { PATH: base.PATH, HOME: home, USERPROFILE: home, TERM: "dumb" };
   for (const key of spec.envKeys ?? []) {
     if (/^(?:VIBESQUAD_|VS_|MCP_|HOME$|USERPROFILE$|PATH$|TERM$)/i.test(key)) continue;
-    if (process.env[key] !== undefined) env[key] = process.env[key];
+    if (base[key] !== undefined) env[key] = base[key];
   }
   return env;
 }
@@ -312,6 +618,21 @@ function copyGuestAuth(spec, home) {
     mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
     writeFileSync(dest, data, { mode: 0o600, flag: "wx" });
   }
+}
+
+// idea-2923: a transport that pins its own model catalog (codex: no code mode, sub-agents or experimental tools) gets it
+// written into the fresh guest home before spawn. The entry comes from the registry; only the slug is the run's model.
+export function writeGuestModelCatalog(spec, home, model) {
+  const catalog = spec.modelCatalog;
+  if (catalog === undefined) return;
+  const parts = catalog?.path;
+  if (!Array.isArray(parts) || !parts.length || !parts.every(p => typeof p === "string" && p && p !== "." && p !== ".." && !/[\\/\0]/.test(p))
+    || !catalog.entry || typeof catalog.entry !== "object" || typeof model !== "string" || !model) {
+    throw new Error("invalid guest model catalog");
+  }
+  const dest = join(home, ...parts);
+  mkdirSync(dirname(dest), { recursive: true, mode: 0o700 });
+  writeFileSync(dest, JSON.stringify({ models: [{ ...catalog.entry, slug: model }] }), { mode: 0o600, flag: "wx" });
 }
 
 function guestOutputBuffer() {
@@ -352,8 +673,20 @@ export function guestPromptRefusal(seat, input, capOpts) {
   }
 }
 
-async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl, signal, onDispatch }) {
+/** The only text a failed guest CLI run puts in a record: the exit code, never its stderr (idea-2923 M2). */
+export const guestExitError = code => `guest CLI exited with code ${Number.isInteger(code) ? code : "unknown (signal)"}`;
+
+async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl, signal, onDispatch, capOpts }) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
+  // idea-2923 M1: a version-bound route is resolved and verified here, per dispatch, before anything is staged; the
+  // verified realpath is what spawns (re-checked unchanged right before the spawn), never a fresh PATH lookup.
+  // Round 6 M1: the wait is raced against the stop/deadline signal, so a cancel or timeout returns at once instead of
+  // after the probe's own deadline (the deduplicated probe keeps running and may still fill the cache).
+  const gate = await raceAbort(guestCliVerdictAsync(entry, capOpts ?? {}), signal);
+  // Round 4 M2: a stop or the run deadline can fire while the probe is awaited. An abort listener added later never fires
+  // for an already-aborted signal, so re-check here and again right before the spawn: a cancelled run never launches.
+  signal.throwIfAborted();
+  if (gate.reason) throw new Error(gate.reason);
   const base = entry.oneShotGuest;
   // Only the proven image spec swaps argv; command, auth files and env stay the text transport's.
   const spec = images ? { ...base, args: imageSpec.args } : base;
@@ -370,26 +703,33 @@ async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl,
     mkdirSync(cwd);
     mkdirSync(home, { mode: 0o700 });
     copyGuestAuth(spec, home);
+    writeGuestModelCatalog(spec, home, model);
+    if (gate.file && !guestCliUnchanged(gate.file, gate.id)) throw new Error(`unavailable: \`${cmd}\` changed after its version was verified; retry`);
+    signal.throwIfAborted();
     child = spawnNoShell(cmd, args, {
       cwd, env: guestEnv(spec, home),
-      ...(spawnImpl ? { resolved: { file: cmd, args: [] } } : {}),
+      ...(gate.file ? { resolved: { file: gate.file, args: [] } } : spawnImpl ? { resolved: { file: cmd, args: [] } } : {}),
     }, spawnImpl);
     if (child.pid) onDispatch();
     else child.once("spawn", onDispatch);
     return await new Promise((resolve, reject) => {
       const out = guestOutputBuffer();
-      let err = "";
+      let stderrBytes = 0;
       abort = () => { reject(signal.reason); killTree(child); };
       signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) return abort(); // never wait on a run whose stop already fired
       child.stdout?.on("data", chunk => {
         if (!out.append(chunk)) reject(new Error(RAW_OUTPUT_LIMIT_ERROR));
       });
-      child.stderr?.on("data", d => { err = (err + d).slice(-2000); });
+      // idea-2923 M2: stderr is drained and counted, never kept: it can hold local paths or credential metadata, and the
+      // error below reaches the Council Ask and Conference records and the UI.
+      child.stderr?.on("data", d => { stderrBytes += Buffer.byteLength(d); });
       child.once("error", reject);
       // Wait for stdout to drain on real processes. Test doubles can emit just exit.
       child.once(child.stdout?.readable === undefined ? "exit" : "close", code => {
-        if (code === 0) resolve(out.text());
-        else reject(new Error(err || `exit ${code}`));
+        if (code === 0) return resolve(out.text());
+        console.warn(`[vibesquad] guest ${cmd} exited with code ${code} (${stderrBytes} stderr bytes withheld)`);
+        reject(new Error(guestExitError(code)));
       });
       child.stdin.on?.("error", reject);
       child.stdin.end(stdin);
@@ -438,30 +778,54 @@ async function runGuestHttp(entry, model, { prompt, fetchImpl, signal, onDispatc
   }
 }
 
+/** Wait for `promise` or for `signal` to abort, whichever is first. Never rejects (the caller re-checks the signal). */
+function untilAborted(promise, signal) {
+  if (signal.aborted) return Promise.resolve();
+  let onAbort;
+  const aborted = new Promise(resolve => { onAbort = resolve; signal.addEventListener("abort", onAbort, { once: true }); });
+  return Promise.race([Promise.resolve(promise).catch(() => {}), aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
+/** `promise`'s value, or a rejection with `signal.reason` as soon as `signal` aborts (the listener is always removed). */
+function raceAbort(promise, signal) {
+  if (signal.aborted) return Promise.reject(signal.reason);
+  let onAbort;
+  const aborted = new Promise((_, reject) => { onAbort = () => reject(signal.reason); signal.addEventListener("abort", onAbort, { once: true }); });
+  return Promise.race([promise, aborted]).finally(() => signal.removeEventListener("abort", onAbort));
+}
+
 /** Revalidate a seat before every run. Only registry data can select a transport, argv or URL.
  * Success returns raw text and its parserKind for parseGuestOutput. */
-export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, capOpts, baseHome, teamId, laneId } = {}) {
+export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, capOpts, baseHome, teamId, laneId, startedAt } = {}) {
   const started = Date.now();
-  const seat = findSeat(guest, baseHome && !capOpts?.baseHome ? { ...capOpts, baseHome } : capOpts);
-  if (!seat?.available) return { ok: false, dispatched: false, error: seat?.reason ?? "unknown guest seat", ms: 0 };
-  prompt = String(prompt ?? "");
-  const entry = guestEntry(seat, capOpts);
-  // idea-2700: images run only on the seat's proven image transport. Never drop them silently.
-  let imageSpec = null;
-  if (images != null && !(Array.isArray(images) && images.length === 0)) {
-    imageSpec = getGuestImageSpec(entry, seat.model);
-    if (!imageSpec) return { ok: false, dispatched: false, imagesRefused: true, error: NO_IMAGES_REASON, ms: 0 };
-    try { images = loadGuestImages(images); }
-    catch (e) { return { ok: false, dispatched: false, imagesRefused: true, error: e.message, ms: 0 }; }
-  } else images = null;
-  const refusal = imageSpec ? null : guestPromptRefusal(seat, prompt, capOpts);
-  if (refusal) return { ok: false, dispatched: false, promptRefused: true, error: refusal, ms: 0 };
+  // idea-2923 round 5 M1: the deadline covers the cold version probe too. It starts before the seat is warmed (at
+  // `startedAt` when a caller already waited on its own warm-up), and a stop or deadline during the warm-up returns
+  // before images are read or the guest is staged.
   const timer = new AbortController();
   const stop = signal ? AbortSignal.any([timer.signal, signal]) : timer.signal;
-  const timeout = setTimeout(() => timer.abort(), timeoutMs);
+  const left = (Number.isFinite(startedAt) ? startedAt : started) + timeoutMs - started;
+  let timeout;
+  if (left > 0) timeout = setTimeout(() => timer.abort(), left);
+  else timer.abort();
   let meter, dispatched = false;
   const onDispatch = () => { dispatched = true; };
   try {
+    await untilAborted(warmGuestSeat(guest, capOpts), stop);
+    stop.throwIfAborted();
+    const seat = findSeat(guest, baseHome && !capOpts?.baseHome ? { ...capOpts, baseHome } : capOpts);
+    if (!seat?.available) return { ok: false, dispatched: false, error: seat?.reason ?? "unknown guest seat", ms: 0 };
+    prompt = String(prompt ?? "");
+    const entry = guestEntry(seat, capOpts);
+    // idea-2700: images run only on the seat's proven image transport. Never drop them silently.
+    let imageSpec = null;
+    if (images != null && !(Array.isArray(images) && images.length === 0)) {
+      imageSpec = getGuestImageSpec(entry, seat.model);
+      if (!imageSpec) return { ok: false, dispatched: false, imagesRefused: true, error: NO_IMAGES_REASON, ms: 0 };
+      try { images = loadGuestImages(images); }
+      catch (e) { return { ok: false, dispatched: false, imagesRefused: true, error: e.message, ms: 0 }; }
+    } else images = null;
+    const refusal = imageSpec ? null : guestPromptRefusal(seat, prompt, capOpts);
+    if (refusal) return { ok: false, dispatched: false, promptRefused: true, error: refusal, ms: 0 };
     stop.throwIfAborted();
     const pool = budgetPool(seat.provider, seat.model);
     const kind = entry.oneShotGuest.kind;
@@ -474,7 +838,7 @@ export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl
     const run = kind === "acp" ? runGuestAcp : kind === "cli" ? runGuestCli : runGuestHttp;
     // images/imageSpec are only ever set for a cli seat (getGuestImageSpec requires kind "cli"); acp and http never get them.
     const text = await run(entry, seat.model, { prompt, spawnImpl, fetchImpl, signal: stop, onDispatch,
-      ...(kind === "cli" && { images, imageSpec }),
+      ...(kind === "cli" && { images, imageSpec, capOpts }),
       ...(kind === "acp" && { maxRawBytes: MAX_RAW_OUTPUT_BYTES, log: (ev, data) => console.warn("[vibesquad] guest acp", seat.model, ev, JSON.stringify(data)) }) });
     stop.throwIfAborted();
     const parserKind = imageSpec ? imageSpec.parserKind : entry.oneShotGuest.parserKind;
@@ -491,7 +855,8 @@ export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl
     // itself failed, the unmatched start still prevents further spending.
     try { meter?.(); } catch { /* keep the original error */ }
     const timedOut = timer.signal.aborted;
-    const error = timedOut ? `timed out after ${timeoutMs}ms` : String(e?.message ?? e);
+    // A system error (spawn ENOENT/EACCES, auth copy) names local paths: keep only its code.
+    const error = timedOut ? `timed out after ${timeoutMs}ms` : e?.syscall ? `guest run failed (${String(e.code ?? "system error")})` : String(e?.message ?? e);
     return { ok: false, dispatched, timedOut, error, ms: Date.now() - started };
   } finally {
     clearTimeout(timeout);
@@ -591,9 +956,21 @@ export function createCouncilAsk(opts = {}) {
     const bot = riffBotOf(agents.find((a) => a?.id === agentId), teams);
     if (!bot) return fail(403, "council ask: agentId is not this Squad's RiffBot");
     if (typeof input?.packet !== "string" || !input.packet.trim()) return fail(400, "packet (string) is required");
+    const askStartedAt = Date.now(); // the guest deadline (runGuestSeat startedAt) covers this warm-up too
+    const timeoutMs = opts.timeoutMs ?? GUEST_TIMEOUT_MS;
+    // idea-2923 round 6 M1: one deadline starts before the warm-up, and the warm-up is raced against it and the stop
+    // signal, so a timeout or cancel returns promptly instead of after the probe's own deadline. The timer is always
+    // cleared; the deduplicated probe keeps running in the background and may still fill the cache.
+    const deadline = new AbortController();
+    const warmStop = opts.signal ? AbortSignal.any([deadline.signal, opts.signal]) : deadline.signal;
+    const deadlineTimer = setTimeout(() => deadline.abort(), timeoutMs);
+    try { await untilAborted(warmGuestSeat(input?.guest, opts.capOpts), warmStop); }
+    finally { clearTimeout(deadlineTimer); }
     const seat = findSeat(input?.guest, opts.capOpts);
     if (!seat) return fail(400, "council ask: unknown guest seat (not in the provider registry)");
-    if (!seat.available) return fail(403, `council ask: ${seat.provider}/${seat.model} is not available (${seat.reason})`);
+    // Cut short while the probe still runs: the run below ends at once (its own deadline/stop has fired) and is recorded
+    // as a timeout or a stop, never spawned. Any other unavailable seat is refused as before.
+    if (!seat.available && !(seat.pending && warmStop.aborted)) return fail(403, `council ask: ${seat.provider}/${seat.model} is not available (${seat.reason})`);
     if (inFlight.has(agentId)) return fail(409, "council ask: an ask is already in flight for this RiffBot");
     inFlight.add(agentId);
     try {
@@ -607,7 +984,7 @@ export function createCouncilAsk(opts = {}) {
         const run = opts.runGuest ?? guestRunFor(seat);
         res = await run({
           prompt: buildGuestPrompt(packet, question), spawnImpl: opts.spawnImpl, fetchImpl: opts.fetchImpl,
-          timeoutMs: opts.timeoutMs ?? GUEST_TIMEOUT_MS, capOpts: opts.capOpts, signal: opts.signal, baseHome: opts.baseHome, teamId: bot.teamId, laneId: bot.laneId,
+          timeoutMs, startedAt: askStartedAt, capOpts: opts.capOpts, signal: opts.signal, baseHome: opts.baseHome, teamId: bot.teamId, laneId: bot.laneId,
         });
       } catch (e) {
         res = { ok: false, error: String(e?.message ?? e) };
@@ -662,7 +1039,8 @@ const forbidden = (ctx, res) => ctx.sendJson(res, 403, { ok: false, error: "forb
 export async function handleCouncilSeats(req, res, ctx) {
   if (!ctx.owner) return forbidden(ctx, res);
   if (req.method !== "GET") return ctx.sendJson(res, 405, { ok: false, error: "method not allowed" });
-  return ctx.sendJson(res, 200, { ok: true, seats: guestSeats(ctx.capOpts), preamble: GUEST_PREAMBLE, limits: { maxPacketChars: MAX_PACKET_CHARS, maxOutputChars: MAX_OUTPUT_CHARS } });
+  const seats = await listGuestSeats(ctx.capOpts, { waitMs: ctx.seatWaitMs });
+  return ctx.sendJson(res, 200, { ok: true, seats, preamble: GUEST_PREAMBLE, limits: { maxPacketChars: MAX_PACKET_CHARS, maxOutputChars: MAX_OUTPUT_CHARS } });
 }
 
 export async function handleCouncilAsks(req, res, ctx) {

@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { readShadowTrials, scanShadowTrials, startShadowTrials } from "../server/shadow-trials.mjs";
 import { runGuestSeat } from "../server/council-ask.mjs";
 import { prepareShadow, shadowSeat } from "../server/shadow-review.mjs";
+// The codex seat needs its probed CLI version (idea-2923 M4); tests never run the real binary.
+const CODEX_CAPS = { guestCliVersion: () => "codex-cli 0.177.3" };
 import { readEarnedTrust } from "../server/earned-trust.mjs";
 import { earnedTrustFixture } from "./helpers/earned-trust.mjs";
 import { evaluateMergeVerdicts, evaluateVerdictGate, extractVerdictLine, GATE_EXIT } from "../server/verdict.mjs";
@@ -188,7 +190,7 @@ test("corrupt durable state is never reset to a fresh trial", async t => {
 test("eligible, strictly cheaper, tools-off, cross-family and uncapped only", t => {
   const { home } = setup(t);
   const row = sample(11).records[10];
-  const pick = (writers, model = "gemini-4-neon") => shadowSeat(home, { ...row, writerFamilies: writers }, model);
+  const pick = (writers, model = "gemini-4-neon") => shadowSeat(home, { ...row, writerFamilies: writers }, model, CODEX_CAPS);
   assert.equal(pick(["claude"]).model, "gpt-6.2-sol");
   assert.equal(pick(["claude", "codex"]), undefined);
   assert.equal(pick(["unknown"]), undefined);
@@ -226,7 +228,7 @@ test("guest sees only the exact Git revision, never the review or verdict", asyn
     return { ok: true, text: JSON.stringify({ result: JSON.stringify({ verdict: "FAIL", high: 1, medium: 0, low: 0 }),
       total_cost_usd: 0.1 }) };
   };
-  await scan({ prepare: (h, r) => prepareShadow(h, r, { git, run }) });
+  await scan({ prepare: (h, r) => prepareShadow(h, r, { git, run, capOpts: CODEX_CAPS }) });
   assert.deepEqual(diffArgs.slice(-3), [base, row.tip, "--"]);
   assert.equal(diffArgs[0], home);
   assert.deepEqual(request.seat.toolsAllowed, []);
@@ -243,7 +245,7 @@ test("guest sees only the exact Git revision, never the review or verdict", asyn
   assert.equal(pair.shadow.labels["vs.shadow-trial"], row.groupId);
   assert.doesNotMatch(JSON.stringify(pair), /PRIVATE/);
   // A manual cap between preparation and admission must prevent the launch.
-  const job = await prepareShadow(home, row, { git, run });
+  const job = await prepareShadow(home, row, { git, run, capOpts: CODEX_CAPS });
   request = null;
   writeFileSync(join(home, "capped-providers.json"), JSON.stringify({ capped: { codex: { reason: "manual" } } }));
   assert.ok((await job.run(() => true)).unavailable);
@@ -395,7 +397,7 @@ test("usage refresh pairs a swept eleventh real replay unit without changing ear
     prompt = options.prompt;
     return { ok: true, text: JSON.stringify({ result: JSON.stringify({ verdict: "PASS", high: 0, medium: 0, low: 0 }) }) };
   };
-  const observer = startShadowTrials({ home, prepare: (h, row) => prepareShadow(h, row, { run }),
+  const observer = startShadowTrials({ home, prepare: (h, row) => prepareShadow(h, row, { run, capOpts: CODEX_CAPS }),
     subscribe: fn => onUsageRefresh(target => { refreshed = fn(target); }) });
   t.after(observer.stop);
   await observer.ready;
@@ -448,7 +450,7 @@ function guestTrial(t, { git = async () => "+change", run } = {}) {
   const data = sample(11);
   ctx.put(data);
   writeReview(ctx.home, data.records[10]);
-  const refresh = () => ctx.scan({ log() {}, prepare: (home, row) => prepareShadow(home, row, { git, run }) });
+  const refresh = () => ctx.scan({ log() {}, prepare: (home, row) => prepareShadow(home, row, { git, run, capOpts: CODEX_CAPS }) });
   return { ...ctx, refresh };
 }
 

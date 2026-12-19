@@ -7,6 +7,7 @@ import {
   COUNCIL_ASK_EVENT, buildPacket, fetchCouncilSeats, lastOwnerMessage, packetMeter, postCouncilAsk, sendBlocker, hasWebSearch, WEB_SEARCH_LABEL,
   type ContextMsg, type CouncilSeatsReply,
 } from "./councilAsk";
+import { watchSeats } from "./seatWatch";
 
 const seatKey = (s: { provider: string; model: string }) => `${s.provider}/${s.model}`;
 const clip = (s: string, n = 140) => (s.length > n ? `${s.slice(0, n)}…` : s);
@@ -23,18 +24,16 @@ export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { age
   const mounted = useRef(true);
   useEffect(() => () => { mounted.current = false; }, []);
 
-  useEffect(() => {
-    let live = true;
-    fetchCouncilSeats().then(
-      (r) => {
-        if (!live) return;
-        setReply(r);
-        setSeatSel((cur) => cur ?? (r.seats.find((s) => s.available) ? seatKey(r.seats.find((s) => s.available)!) : null));
-      },
-      (e) => live && setLoadErr(e instanceof Error ? e.message : String(e)),
-    );
-    return () => { live = false; };
-  }, []);
+  // idea-2923 round 4 M1: re-fetch while a seat's availability check is pending; Send stays held on a pending seat.
+  useEffect(() => watchSeats((signal) => fetchCouncilSeats(signal), {
+    onReply: (r) => {
+      setReply(r);
+      setLoadErr(null);
+      setSeatSel((cur) => cur ?? (r.seats.find((s) => s.available) ? seatKey(r.seats.find((s) => s.available)!) : null));
+    },
+    onError: (e) => setLoadErr(e instanceof Error ? e.message : String(e)),
+    onGiveUp: () => setLoadErr("Some guest seats are still being checked: close and reopen to retry"),
+  }), []);
 
   useEffect(() => {
     const esc = (e: KeyboardEvent) => { if (e.key === "Escape" && !busy) { e.stopPropagation(); onClose(); } };
@@ -92,18 +91,19 @@ export function CouncilAskModal({ agentId, laneLabel, messages, onClose }: { age
                     type="button"
                     role="radio"
                     aria-checked={on}
-                    disabled={!s.available || busy}
+                    disabled={(!s.available && !s.pending) || busy}
                     className={`council-seat${on ? " on" : ""}${s.available ? "" : " off"}`}
                     data-testid="council-seat"
                     data-provider={s.provider}
                     data-model={s.model}
                     data-available={s.available ? "true" : "false"}
-                    title={s.available ? `${s.label} (${s.provider})` : `${s.label}: ${s.reason ?? "unavailable"}`}
+                    data-pending={s.pending ? "true" : undefined}
+                    title={s.available ? `${s.label} (${s.provider})` : s.pending ? `${s.label}: checking…` : `${s.label}: ${s.reason ?? "unavailable"}`}
                     onClick={() => setSeatSel(seatKey(s))}
                   >
                     <span className="council-seat-name">{s.label}</span>
                     <span className="council-seat-meta">{hasWebSearch(s.toolsAllowed) ? WEB_SEARCH_LABEL : s.toolsAllowed?.includes("read_file") ? "Read-only (ask mode)" : "No tools"}</span>
-                    <span className="council-seat-meta">{s.available ? s.provider : <span data-testid="council-seat-reason">{s.reason ?? "unavailable"}</span>}</span>
+                    <span className="council-seat-meta">{s.available ? s.provider : s.pending ? <span data-testid="council-seat-reason" role="status">Checking…</span> : <span data-testid="council-seat-reason">{s.reason ?? "unavailable"}</span>}</span>
                   </button>
                 );
               })}
