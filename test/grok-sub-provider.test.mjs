@@ -441,6 +441,48 @@ test('a git commit from Grok Review is refused by the worker git shim, even in a
   assert.equal(git(wt, ['commit', '-q', '--allow-empty', '-m', 'writer'], writer).status, 0);
 });
 
+test('1219C-G sol H3: the read-only git shim turns off textconv, diff.external, GIT_EXTERNAL_DIFF and signature checks', t => {
+  const home = mkdtempSync(join(tmpdir(), 'vs-grok-textconv-'));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const main = join(home, 'repo');
+  const wt = join(home, 'wt');
+  const hits = join(home, 'hits');
+  const helper = join(home, 'helper.sh');
+  writeFileSync(helper, `#!/bin/sh\necho "$0 $#" >> '${hits}'\ncat "$1" 2>/dev/null\nexit 0\n`, { mode: 0o755 });
+  const setup = { ...process.env, ...GIT_ID };
+  for (const args of [['init', '-q', main], ['-C', main, 'config', 'diff.conv.textconv', helper],
+    ['-C', main, 'config', 'diff.external', helper], ['-C', main, 'config', 'log.showSignature', 'true'],
+    ['-C', main, 'config', 'gpg.program', helper]]) assert.equal(git(home, args, setup).status, 0, args.join(' '));
+  writeFileSync(join(main, '.gitattributes'), '*.x diff=conv\n');
+  writeFileSync(join(main, 'f.x'), 'a\n');
+  for (const args of [['add', '.'], ['commit', '-q', '-m', 'one']]) assert.equal(git(main, args, setup).status, 0);
+  writeFileSync(join(main, 'f.x'), 'b\n');
+  assert.equal(git(main, ['commit', '-q', '-am', 'two'], setup).status, 0);
+  assert.equal(git(main, ['worktree', 'add', '-q', wt], setup).status, 0);
+  writeFileSync(join(wt, 'f.x'), 'c\n');
+  const reads = [['diff'], ['diff', 'HEAD~1'], ['log', '-p', '-1'], ['show', 'HEAD'], ['show', 'HEAD:f.x'], ['blame', 'f.x'],
+    ['annotate', 'f.x'], ['-C', '.', '-c', 'color.ui=never', 'log', '-p', '-2', '--', 'f.x'], ['diff', '--text', 'HEAD']];
+  const env = applyGitShim({ ...process.env, ...GIT_ID, VS_ROLE: 'worker', VS_GIT_READ_ONLY: '1', GIT_EXTERNAL_DIFF: helper }, { worker: true });
+  const hitCount = () => { try { return readFileSync(hits, 'utf8').split('\n').filter(Boolean).length; } catch { return 0; } };
+  for (const args of reads) {
+    const before = hitCount();
+    const r = git(wt, args, env);
+    assert.equal(r.status, 0, `${args.join(' ')}: ${r.stderr}`);
+    assert.equal(hitCount(), before, `no helper ran for git ${args.join(' ')}`);
+  }
+  assert.match(git(wt, ['show', 'HEAD:f.x'], env).stdout, /^b$/m, 'raw blob, no textconv');
+  // Help still works: git only turns --help right after the subcommand into `git help`.
+  assert.equal(git(wt, ['diff', '-h'], env).status, 129);
+  // Control: without the read-only flag the same reads run the helpers.
+  const writer = { ...env };
+  delete writer.VS_GIT_READ_ONLY;
+  for (const args of [['diff'], ['log', '-p', '-1'], ['blame', 'f.x']]) {
+    const before = hitCount();
+    git(wt, args, writer);
+    assert.ok(hitCount() > before, `control: a helper runs for git ${args.join(' ')}`);
+  }
+});
+
 test('readOnlyGitWrite is a fail-closed allowlist: writes, fetch and plumbing refused, reads pass', () => {
   const lookup = () => null;
   const label = (argv, opts = {}) => readOnlyGitWrite(argv, { cwd: tmpdir(), env: {}, lookup, ...opts });
@@ -482,13 +524,58 @@ test('readOnlyGitWrite is a fail-closed allowlist: writes, fetch and plumbing re
     ['diff-tree', '-r', 'HEAD'], ['log', '--oneline', '--output-indicator-new=+'], ['-C', 'sub', 'status'],
     ['--git-dir=/x/.git', 'log'], ['-c', 'color.ui=never', 'log'], ['-c', 'core.quotepath=false', 'ls-files'],
     ['--no-pager', 'diff'], ['--version'], [],
-    // idea-2897 L1: plain reads, --no-* forms, exact --text / --filter, and options after `--` (pathspecs) still pass.
+    // idea-2897 L1: plain reads, --no-* forms and exact --text / --filter still pass (1219C-G sol H2: an option-shaped word
+    // after `--` no longer does).
     ['diff'], ['log', '-p'], ['log', '-p', '--stat', '-3'], ['diff', '--no-ext-diff', '--no-textconv'], ['diff', '--text'],
-    ['rev-list', '--filter=blob:none', 'HEAD'], ['log', '--', '--ext-diff'], ['show', '--stat', 'HEAD']]) {
+    ['rev-list', '--filter=blob:none', 'HEAD'], ['log', '--', 'src/a.js'], ['show', '--stat', 'HEAD']]) {
     assert.equal(label(argv), null, argv.join(' '));
   }
   assert.equal(label(['show', '--textc=1', 'HEAD:a']), 'git show --textc');
   assert.equal(label(['diff', '--output', 'x']), 'git diff --output');
+});
+
+// rn-8e0f5a3b7e11 (1219C-G sol): Codex gpt-6.2-sol Tier A review of 7ccc91dc..9bdaae7b.
+test('readOnlyGitWrite 1219C-G sol: scoped exact reads, whole-argv scan, gpg, list-mode operands, helper aliases', () => {
+  const lookup = () => null;
+  const label = (argv, opts = {}) => readOnlyGitWrite(argv, { cwd: tmpdir(), env: {}, lookup, ...opts });
+  for (const argv of [
+    // H1: cat-file has no exact --text (git resolves it to --textconv); an older cat-file has no --filter (-> --filters).
+    ['cat-file', '--text', 'HEAD:a'], ['cat-file', '--text=1', 'HEAD:a'], ['cat-file', '--filter=blob:none', 'HEAD:a'],
+    ['ls-tree', '--filter', 'HEAD'], ['diff', '--filter=x'],
+    // H2: `--` may be an option's value (log --grep --, diff --no-index), so options after it still count.
+    ['log', '--grep', '--', '--output=x'], ['log', '--', '--ext-diff'], ['diff', '--no-index', '--', '--textconv', 'a', 'b'],
+    ['show', 'HEAD', '--', '--output=/x'], ['grep', 'x', '--', '-Ovi'],
+    // H3: gpg runs for --show-signature (and abbreviations), tag -v, and %G / %(signature) format placeholders.
+    ['log', '--show-signature'], ['show', '--show-sig', 'HEAD'], ['log', '--format=%G?'], ['log', '--pretty=format:%GS'],
+    ['for-each-ref', '--format=%(signature)'], ['tag', '-v', 'v1'], ['tag', '--verify', 'v1'],
+    // H3: range-diff runs textconv even with --no-textconv.
+    ['range-diff', 'a...b'], ['range-diff', '--no-textconv', 'a', 'b', 'c'],
+    // H4: a formatting option is no list mode: these create a ref.
+    ['branch', '--format=x', 'new'], ['branch', '--sort=x', 'new'], ['branch', '--sort', 'x', 'new'], ['branch', '--color', 'new'],
+    ['branch', '--color=always', 'new'], ['branch', '-v', 'new'], ['branch', '-vv', 'new'], ['branch', '--no-color', 'new'],
+    ['branch', '--column', 'new'], ['branch', '--abbrev=4', 'new'], ['branch', '--no-abbrev', 'new'], ['branch', '-i', 'new'],
+    ['branch', '--omit-empty', 'new'], ['branch', '--show-current', 'new'], ['branch', '--format', 'x', 'new'],
+    ['tag', '--sort=x', 'new'], ['tag', '--format=x', 'new'], ['tag', '--color', 'new'], ['tag', '--column', 'new'],
+    ['tag', '-i', 'new'], ['tag', '--sort', 'x', 'new'], ['branch', '--li', 'new']]) {
+    assert.ok(label(argv), argv.join(' '));
+  }
+  for (const argv of [
+    ['diff', '--text'], ['log', '-p', '--text'], ['show', '--text', 'HEAD'], ['grep', '--text', 'x'], ['blame', '--text', 'f'],
+    ['diff-tree', '--text', '-p', 'HEAD'], ['rev-list', '--filter=blob:none', '--objects', 'HEAD'], ['log', '--filter=blob:none'],
+    ['log', '--format=%H %s'], ['for-each-ref', '--format=%(refname)'], ['log', '--', 'src'],
+    ['branch', '--list', 'feat*'], ['branch', '-l', 'feat*'], ['branch', '--format=%(refname)', '--list', 'x*'],
+    ['branch', '--contains', 'HEAD'], ['branch', '--contains', 'HEAD', 'feat*'], ['branch', '--merged', 'HEAD', 'x*'],
+    ['branch', '--points-at', 'HEAD'], ['branch', '--sort', 'refname'], ['branch', '--sort=-committerdate', '-v'],
+    ['branch', '-a'], ['branch', '-r', '-v'], ['branch', '-a', 'x'], ['branch', '--color'], ['branch', '--format=%(refname)'],
+    ['tag', '-l', 'v*'], ['tag', '-n', 'v*'], ['tag', '-n3', 'v*'], ['tag', '--contains', 'HEAD', 'v*'], ['tag', '--sort=v:refname'],
+    ['tag', '--points-at', 'HEAD'], ['tag', '--list', '--format=%(refname)', 'v*']]) {
+    assert.equal(label(argv), null, argv.join(' '));
+  }
+  // H3: the shim adds --no-textconv etc. after the subcommand word it sees, so an alias for a diff/log reader is refused.
+  const helperAliases = { lg: 'log -p', d: 'diff', st: 'status -s', l: '-c color.ui=never log' };
+  const helperLookup = (globals, sub) => helperAliases[sub] ?? null;
+  for (const sub of ['lg', 'd', 'l']) assert.match(label([sub], { lookup: helperLookup }), /an alias for git (log|diff)/, sub);
+  assert.equal(label(['st'], { lookup: helperLookup }), null);
   // GIT_DIR in the env does not change the verdict; aliases resolve as git does.
   assert.equal(label(['status'], { env: { GIT_DIR: '/x/.git' } }), null);
   assert.ok(label(['commit'], { env: { GIT_DIR: '/x/.git' } }));

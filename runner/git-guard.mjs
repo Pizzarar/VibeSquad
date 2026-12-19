@@ -260,20 +260,31 @@ const longIs = (a, name) => {
 };
 // Long options that write a file or run a helper command on read subcommands (diff/log/show/cat-file/grep ...): --output
 // writes a file, --ext-diff / --textconv / --filters run diff drivers and filters, --open-files-in-pager a pager, --exec /
-// --upload-pack / --receive-pack a program. git accepts any unambiguous prefix (`--ext`, `--textc=x`), so a prefix counts.
-// One list, shared with the review-writer gate (server/review-writer.mjs gitArgMayWrite, idea-2897 L1).
+// --upload-pack / --receive-pack a program, --show-signature gpg (1219C-G sol H3). git accepts any unambiguous prefix (`--ext`,
+// `--textc=x`), so a prefix counts. One list, shared with the review-writer gate (server/review-writer.mjs gitArgMayWrite,
+// idea-2897 L1).
 export const GIT_WRITE_LONG_OPTIONS = Object.freeze(['output', 'ext-diff', 'textconv', 'filters', 'open-files-in-pager', 'exec',
-  'upload-pack', 'receive-pack']);
-// Real read options that are a prefix of a listed name: git takes an exact match over an abbreviation (`--text` is -a,
-// `--filter=<spec>` an object filter), so these exact names pass.
-const GIT_EXACT_READ_LONG = new Set(['text', 'filter']);
-/** True for one argv word that is a GIT_WRITE_LONG_OPTIONS option or an abbreviation git would expand to one. */
-export function isGitWriteLongOption(a) {
+  'upload-pack', 'receive-pack', 'show-signature']);
+// Real read options that are a prefix of a listed name, and the only subcommands where that exact option exists (git takes
+// an exact match over an abbreviation there). Elsewhere the word is an abbreviation (1219C-G sol H1): `cat-file --text` is
+// --textconv, and a git whose cat-file has no --filter reads `--filter` as --filters.
+const GIT_EXACT_READ_LONG = Object.freeze({
+  text: new Set(['diff', 'diff-tree', 'diff-index', 'diff-files', 'log', 'show', 'whatchanged', 'rev-list', 'shortlog', 'grep',
+    'blame', 'annotate']),
+  filter: new Set(['rev-list', 'log', 'show', 'whatchanged']),
+});
+/**
+ * True for one argv word that is a GIT_WRITE_LONG_OPTIONS option or an abbreviation git would expand to one. `sub`: the
+ * subcommand the word belongs to; without it no exact-read exemption applies (fail closed).
+ */
+export function isGitWriteLongOption(a, sub = '') {
   if (typeof a !== 'string' || !a.startsWith('--') || a.length < 3) return false;
   const n = a.slice(2).split('=')[0];
-  if (!n || GIT_EXACT_READ_LONG.has(n)) return false;
+  if (!n || (Object.hasOwn(GIT_EXACT_READ_LONG, n) && GIT_EXACT_READ_LONG[n].has(sub))) return false;
   return GIT_WRITE_LONG_OPTIONS.some((name) => name.startsWith(n));
 }
+// Pretty-format placeholders that verify a signature (gpg): %G?, %GS, %GK ... and for-each-ref's %(signature...).
+export const GIT_SIGNATURE_FORMAT_RE = /%G|%\(signature/;
 const hasLongAbbr = (args, ...names) => args.some((a) => names.some((n) => longIs(a, n)));
 const hasLongExact = (opts, ...names) => opts.some((a) => names.some((n) => a === n || a.startsWith(`${n}=`)));
 
@@ -819,15 +830,32 @@ export const GIT_READ_ONLY_ENV = 'VS_GIT_READ_ONLY';
  */
 export const READ_ONLY_GIT_SUBS = Object.freeze(['status', 'diff', 'log', 'show', 'whatchanged', 'rev-parse', 'rev-list',
   'ls-files', 'ls-tree', 'cat-file', 'blame', 'annotate', 'grep', 'merge-base', 'describe', 'shortlog', 'for-each-ref',
-  'show-ref', 'name-rev', 'diff-tree', 'diff-index', 'diff-files', 'range-diff', 'show-branch', 'cherry', 'count-objects',
+  'show-ref', 'name-rev', 'diff-tree', 'diff-index', 'diff-files', 'show-branch', 'cherry', 'count-objects',
   'check-ignore', 'check-attr', 'check-ref-format', 'var', 'version']);
+// 1219C-G sol H3: diff drivers' textconv and diff.external run by default in some reads. The worker git shim (runner/git-shim/git)
+// adds these options right after the subcommand under VS_GIT_READ_ONLY (keep the two lists in sync); `range-diff` is off the
+// allowlist because its inner log runs textconv even with --no-textconv (git 2.53). An alias for one of these subcommands is
+// refused below: the shim only sees the alias name, so it could not add them.
+export const READ_ONLY_GIT_SAFE_OPTS = Object.freeze({
+  diff: ['--no-ext-diff', '--no-textconv'], 'diff-tree': ['--no-ext-diff', '--no-textconv'],
+  'diff-index': ['--no-ext-diff', '--no-textconv'], 'diff-files': ['--no-ext-diff', '--no-textconv'],
+  log: ['--no-ext-diff', '--no-textconv', '--no-show-signature'], show: ['--no-ext-diff', '--no-textconv', '--no-show-signature'],
+  whatchanged: ['--no-ext-diff', '--no-textconv', '--no-show-signature'],
+  grep: ['--no-textconv'], blame: ['--no-textconv'], annotate: ['--no-textconv'],
+});
 const READ_SUB_SET = new Set(READ_ONLY_GIT_SUBS);
 export const READ_ONLY_GIT_FORMS = Object.freeze(['branch (list forms)', 'tag (list forms)', 'worktree list',
   'config --get/--get-all/--get-regexp/--list/get/list/<key>', 'stash list/show', 'reflog [show|exists]',
   'remote [-v]/show/get-url', 'symbolic-ref <name>', 'hash-object (no -w)']);
 // -c keys that never name a command or a write target (core.pager, diff.external, core.fsmonitor, alias.* ... are refused).
 const READ_ONLY_CONFIG_KEY = /^(color(\..+)?|column\..+|core\.(quotepath|abbrev)|log\.[a-z]+|grep\.[a-z]+|i18n\.[a-z]+|advice\.[a-z]+|safe\.directory|diff\.(noprefix|mnemonicprefix|renames|renamelimit|algorithm|context|interhunkcontext|relative|indentheuristic|colormoved|statgraphwidth))$/i;
-const LISTING_VALUE_OPTS = new Set(['--contains', '--no-contains', '--merged', '--no-merged', '--points-at', '--sort', '--format', '--color', '--abbrev', '--column']);
+// branch/tag options whose value is the next word (`--sort refname`); --color / --abbrev / --column take only `=value`.
+const LISTING_VALUE_OPTS = new Set(['--contains', '--no-contains', '--merged', '--no-merged', '--points-at', '--sort', '--format']);
+/**
+ * branch/tag with no mutating option, and operands only in an explicit list mode (1219C-G sol H4): `git branch --format=x new`,
+ * `branch -v new` and `tag --sort=x new` create a ref, so a formatting option is not a list mode. `list` = the exact words
+ * (or `word=value`) that switch on list mode; abbreviations of them do not count (fail closed).
+ */
 function listsOnly(args, { mutate, list }) {
   if (args.some((a) => (/^-[A-Za-z]+$/.test(a) && [...a.slice(1)].some((c) => mutate.short.includes(c))) ||
     mutate.long.some((n) => longIs(a, n)))) return false;
@@ -837,13 +865,16 @@ function listsOnly(args, { mutate, list }) {
     if (LISTING_VALUE_OPTS.has(args[k])) { k++; continue; }
     if (!args[k].startsWith('-')) pos.push(args[k]);
   }
-  return !pos.length || args.some((a) => list.includes(a.split('=')[0]));
+  return !pos.length || args.some((a) => list.some((l) => (l instanceof RegExp ? l.test(a) : a.split('=')[0] === l)));
 }
+const LIST_MODE_OPTS = ['--list', '--contains', '--no-contains', '--merged', '--no-merged', '--points-at'];
 const READ_FORMS = {
+  // -a / -r with a name: git refuses ("do not take a branch name"), so they count as list mode.
   branch: (args) => listsOnly(args, { mutate: { short: 'dDmMcCfu', long: ['delete', 'move', 'copy', 'force', 'set-upstream-to', 'unset-upstream', 'edit-description', 'track', 'create-reflog', 'recurse-submodules'] },
-    list: ['-l', '--list', '-a', '--all', '-r', '--remotes', '--show-current', ...LISTING_VALUE_OPTS] }),
-  tag: (args) => listsOnly(args, { mutate: { short: 'dasuFmfe', long: ['delete', 'annotate', 'sign', 'local-user', 'force', 'message', 'file', 'edit', 'create-reflog', 'trailer'] },
-    list: ['-l', '--list', '-v', '--verify', ...LISTING_VALUE_OPTS] }),
+    list: ['-l', '-a', '--all', '-r', '--remotes', ...LIST_MODE_OPTS] }),
+  // tag -v / --verify runs gpg: refused. -n[<num>] is list mode.
+  tag: (args) => listsOnly(args, { mutate: { short: 'dasuFmfev', long: ['delete', 'annotate', 'sign', 'local-user', 'force', 'message', 'file', 'edit', 'create-reflog', 'trailer', 'verify'] },
+    list: ['-l', /^-n\d*$/, ...LIST_MODE_OPTS] }),
   worktree: (args) => args[0] === 'list',
   stash: (args) => ['list', 'show'].includes(args[0]),
   reflog: (args) => !args.length || ['show', 'exists'].includes(args[0]),
@@ -882,7 +913,8 @@ export function readOnlyGitWrite(argv, { cwd = process.cwd(), env = process.env,
   const words = (argv ?? []).map((w) => (typeof w === 'object' ? w : { text: String(w), dynamic: false, quoted: true }));
   const at = resolveHost(cwd);
   lookup ??= (globals, sub) => gitAliasLookup(globals, sub, { cwd: at, env, git });
-  const { label, g, unsafeAlias } = classifyGit(words, at, { workTree: env?.GIT_WORK_TREE || null, gitDir: env?.GIT_DIR || null }, { lookup });
+  const gitEnv = { workTree: env?.GIT_WORK_TREE || null, gitDir: env?.GIT_DIR || null };
+  const { label, g, unsafeAlias } = classifyGit(words, at, gitEnv, { lookup });
   if (unsafeAlias) return label;
   if (g.subDynamic) return 'git <dynamic subcommand>';
   const globalRefusal = readOnlyGlobalRefusal(g.globalWords);
@@ -890,11 +922,15 @@ export function readOnlyGitWrite(argv, { cwd = process.cwd(), env = process.env,
   const { sub, args } = g;
   if (!sub) return null; // `git --version`, `git -C x`: no subcommand runs
   if (args[0] === '-h' || (args[0] === '--help' && args.length === 1)) return null;
-  // --output=<file> writes a file; --ext-diff / --textconv / --filters (and abbreviations) run helper commands (idea-2897 L1).
-  // Options only: after `--` come pathspecs.
-  const dd = args.indexOf('--');
-  const helperOpt = (dd < 0 ? args : args.slice(0, dd)).find(isGitWriteLongOption);
+  // The shim adds READ_ONLY_GIT_SAFE_OPTS after the subcommand word it sees: an alias name gets none (1219C-G sol H3).
+  const typed = parseGitArgv(words, at, gitEnv).sub;
+  if (typed !== sub && Object.hasOwn(READ_ONLY_GIT_SAFE_OPTS, sub)) return `git ${typed} (an alias for git ${sub}: run git ${sub} directly)`;
+  // --output=<file> writes a file; --ext-diff / --textconv / --filters / --show-signature (and abbreviations) run helper
+  // commands (idea-2897 L1). Every word, `--` included (1219C-G sol H2): git may read a `--` as an option's value and keep
+  // parsing options after it, so a pathspec spelled like one of these is refused too.
+  const helperOpt = args.find((a) => isGitWriteLongOption(a, sub));
   if (helperOpt) return `git ${sub} ${helperOpt.split('=')[0]}`;
+  if (args.some((a) => GIT_SIGNATURE_FORMAT_RE.test(a))) return `git ${sub} %G (a signature check runs gpg)`;
   if (READ_SUB_SET.has(sub)) {
     // grep -O / --open-files-in-pager runs a command on the matches.
     if (sub === 'grep' && args.some((a) => (/^-[A-Za-z]+$/.test(a) && a.includes('O')) || a.startsWith('-O') || longIs(a, 'open-files-in-pager'))) return 'git grep -O';
