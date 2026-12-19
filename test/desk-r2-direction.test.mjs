@@ -58,7 +58,7 @@ test("Direction rejects extra keys, wrong types, blank fields and invalid timest
 
 test("Direction PUT cannot overwrite a newer revision or create a missing team", async t => {
   const { base } = await directionServer(t);
-  assert.equal((await put(base, endpoint, direction, ownerHeaders({ "if-match": "stale" }))).status, 409);
+  assert.equal((await put(base, endpoint, direction, ownerHeaders({ "if-match": "0".repeat(40) }))).status, 409);
   assert.equal((await fetch(base + endpoint.replace("studio", "missing"), {
     method: "PUT", headers: ownerHeaders(), body: JSON.stringify(direction),
   })).status, 404);
