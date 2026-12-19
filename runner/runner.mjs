@@ -1995,12 +1995,14 @@ export class Runner {
     lap('pass');
     this._foldsWarm = true;
     if (shouldAdmit && !shouldAdmit()) return [];
+    const seats = this._recoverSeats(); // before tokens and plans: a seat is never replayed, re-tokened or resumed by a restart
     this.mintBootTokens(); // from the same pass: every agent that may still act verifies from the first request after a restart
     lap('tokens');
     for (const id of this.store.ids()) {
       let plan = null;
       try {
         // Before the generic age cutoff or a fresh slot can hide an expired wait.
+        if (seats.has(id)) continue;
         if (this.folds.get(id)?.lastState === 'queued' && this._timeoutReview(id, Date.now())) continue;
         plan = this._unstartedPlan(id);
       } catch (err) { console.error('queue recovery failed', id, err); }
@@ -2024,6 +2026,24 @@ export class Runner {
     }
     lap('admit');
     return plans.map((p) => p.id);
+  }
+
+  // @Dra seat fix4 M2: a mock seat (runner/seat-transcript.mjs) is one owner request: the VS server's dispatch for it died with
+  // the previous runner (its waitForFinish failed or will), and its scrub may arrive late or never. Replaying its queued prompt
+  // here would start Claude on an abandoned request, after which a delayed server scrub races the turn. So the boot pass never
+  // replays a seat: every unarchived seat is archived (= its queue and pending inputs dropped, its log scrubbed and sealed) and
+  // every archived one re-sealed (later appends scrubbed at write time). Returns the ids of every seat (the plan loop skips them).
+  _recoverSeats() {
+    const seats = new Set();
+    for (const id of this.store.ids()) {
+      let f = null;
+      try { f = this.folds.get(id) ?? this._fold(id); } catch { continue; }
+      if (!f?.created || !isSeatTranscript(f.meta)) continue;
+      seats.add(id);
+      if (f.archived) { this._sealedSeats.add(id); continue; }
+      try { this.archive(id); } catch (err) { console.error('seat recovery: archive failed', id, err?.message ?? err); }
+    }
+    return seats;
   }
 
   // Brings a parked or lost agent back in place (same id, same log), sending nothing but a cut turn's continue. False if it can't be resumed.
@@ -2607,6 +2627,9 @@ export class Runner {
     this.folds.delete(id);
     this._foldClean.delete(id);
     this._foldPins?.delete?.(id);
+    // M1: fold-index.json never holds a seat this runner folded; one an older runner indexed is rewritten out now (deferred past
+    // a boot pass that archives it: the post-listen save of runner/server.mjs then shares this save).
+    if (this._indexedSeats?.delete(id)) setImmediate(() => { this.saveFoldIndex().catch(() => {}); });
     return n;
   }
 
@@ -2894,6 +2917,10 @@ export class Runner {
     // resumed <= entries and trusted + resumed + full = the logs folded (idea-337: the 11-18 line read entries=5457 next to
     // trusted=5600, its 189 cold entries counted in trusted but not in entries).
     const saved = seed.size;
+    // @Dra seat fix4 M1: seat entries an older runner saved (this one never writes one, _foldEntry): the next save drops them;
+    // archiving one of them saves at once (scrubSeatTranscript) so its content leaves the file with the log's.
+    this._indexedSeats = new Set();
+    for (const [id, e] of seed) { try { if (isSeatTranscript(e?.state?.meta)) this._indexedSeats.add(id); } catch { /* not an entry */ } }
     if (pre) for (const [id, e] of pre.entries) if (!seed.has(id)) seed.set(id, e);
     this.foldIndexStats = { entries: seed.size, saved, trusted: 0, resumed: 0, full: 0, bytes: 0, loadMs: pre ? pre.loadMs : Date.now() - t0 };
     if (info.discardReason) { // the file gave nothing: say why, so a full fold explains itself (idea-328)
@@ -2968,6 +2995,10 @@ export class Runner {
   // with noIo, no probe pinned yet at the fold's offset).
   _foldEntry(id, st, noIo = false) {
     if (!st?.stat || !st.created || !(st.offset > 0) || st.stat.size < st.offset) return null;
+    // @Dra seat fix4 M1: a mock seat's fold holds its owner-only content (pending prompt text, exit details): it is never written
+    // to fold-index.json, so the index has nothing to scrub at archive. A seat log is one short turn, folded from byte 0 at boot.
+    // An entry an older runner saved for one is dropped by the next save (every save writes the whole index from these entries).
+    if (isSeatTranscript(st.meta)) return null;
     let pin = this._foldPins.get(id);
     if (!pin || pin.offset !== st.offset) {
       if (noIo) return null;
@@ -3084,6 +3115,7 @@ export class Runner {
       }
       const { entries, racyPending } = r.value;
       const result = this._shutDown ? 'shutdown' : writeFoldIndex(this.foldIndexFile, serializeFoldIndex(entries));
+      if (result === 'written') this._indexedSeats?.clear(); // no seat entry is ever written (_foldEntry)
       // Entries saved racy whose logs have not settled yet (written within the last seconds, e.g. every agent parked by the
       // previous shutdown): nothing else would save again, so look again once the window has passed. A log still being written
       // stays racy, hence the bounded rounds.

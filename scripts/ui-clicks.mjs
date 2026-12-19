@@ -75,17 +75,32 @@ const mockArtifactsRoute = async (route) => {
   if (u.pathname.endsWith("/versions")) return json({ versions: [v1] });
   return json({ ...v1, html: MOCK_SEAT_HTML });
 };
+// @Dra seat fix4 L1: the mock document's own text (inner frame), polled (srcdoc reloads on Run it). A wrong text throws, so the setup
+// fails and the surface is a SKIP (which FAILs the run): a "Run it" that does not actually run the mock's script is caught.
+const mockFrameText = async (p, want, timeoutMs = 4000) => {
+  // MockFrame's srcdoc is a fixed CSP shell; the mock itself is the nested sandboxed frame (mockFrameDoc.ts buildMockShell).
+  const h1 = p.frameLocator(tidq("mock-frame")).frameLocator("iframe").locator("#m");
+  const until = Date.now() + timeoutMs;
+  let got;
+  for (;;) {
+    got = await h1.textContent({ timeout: 1000 }).catch(() => null);
+    if (got === want || Date.now() > until) break;
+    await sleep(150);
+  }
+  if (got !== want) throw new Error(`mock frame text: want "${want}", got ${JSON.stringify(got)}`);
+};
 const toMockSeat = async (p) => {
   await p.route("**/__vibesquad/mock-artifacts**", mockArtifactsRoute);
   await p.goto(`${baseUrlRef.v}/?mock=vibesquad`, { waitUntil: "domcontentloaded", timeout: 30000 });
   await p.locator(tidq("mock-spec-input")).fill("A login card with a big Go button");
   await p.locator(tidq("mock-create")).click({ timeout: 4000 });
   await p.locator(tidq("mock-run-scripts")).waitFor({ timeout: 8000 });
+  await mockFrameText(p, "Seat mock"); // script-less preview: the mock's <script> did not run
   await sleep(500);
 };
 const MOCK_SURFACES = [
   { id: "mock-station-seat", setup: toMockSeat },
-  { id: "mock-station-run", setup: async (p) => { await toMockSeat(p); await p.locator(tidq("mock-run-scripts")).click({ timeout: 4000 }); await p.locator('[data-testid="mock-frame"][data-scripts="on"]').waitFor({ timeout: 4000 }); await sleep(500); } },
+  { id: "mock-station-run", setup: async (p) => { await toMockSeat(p); await p.locator(tidq("mock-run-scripts")).click({ timeout: 4000 }); await p.locator('[data-testid="mock-frame"][data-scripts="on"]').waitFor({ timeout: 4000 }); await mockFrameText(p, "SCRIPT RAN"); await sleep(500); } },
 ];
 
 // Surfaces whose setup deliberately leaves a non-modal layer open: that layer (only) may cover the page controls behind it.

@@ -1240,7 +1240,7 @@ export class RunnerBackend {
     return (underTestRunner() ? null : agentCallerFromEnv(process.env)) ?? own ?? null;
   }
 
-  async createAgent({ config = {}, initialPrompt, prompt, seatPrompt, onCreated, labels = {}, env = {}, caller } = {}) {
+  async createAgent({ config = {}, initialPrompt, prompt, seatPrompt, onCreated, labels = {}, env = {}, caller, signal } = {}) {
     // @Dra seat fix H1: a mock seat (server/mock-seat.mjs) passes its prompt as `seatPrompt`. It is admitted only on a runner
     // that advertises the seat security capability (runner/seat-transcript.mjs SEAT_SECURITY): checked on /health first, then
     // on the create answer of the runner that actually took the prompt (a stale runner never sees it: older code does not
@@ -1360,14 +1360,19 @@ export class RunnerBackend {
       let id;
       let created;
       try {
-        created = await retryWorktreeCleanup(() => this.rc.request("POST", "/agents", {
+        // @Dra seat fix4 M4: `signal` (the mock seat's request) is rechecked right before every POST attempt: a riff cancelled
+        // during setup (hooks, prefix, a retry) never sends the request that would start Claude.
+        created = await retryWorktreeCleanup(() => {
+          if (signal?.aborted) throw Object.assign(new Error("create cancelled before the runner request"), { code: "SPAWN_CANCELLED", status: 499 });
+          return this.rc.request("POST", "/agents", {
           provider: config.provider,
           model: config.model,
           cwd: config.cwd,
           ...(seat ? { [SEAT_PROMPT_FIELD]: seatPrompt } : { prompt: initialPrompt || prompt || undefined }),
           systemPrompt,
           meta,
-        }, as));
+          }, as);
+        });
         id = created?.id;
       } finally { mark("post"); }
       // @Dra seat fix M2: the caller learns the id before any follow-up read can fail, so it can always archive what it started.

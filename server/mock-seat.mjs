@@ -53,6 +53,9 @@ const abortError = () => new SeatError("SEAT_TIMEOUT", "Seat was cancelled");
 // it runs before every dispatch and once at server start (serve.mjs).
 const inFlight = new Set(); // seat ids a dispatch of this process still owns
 let creating = 0; // creates whose id is not known yet: the roster sweep waits for them
+// @Dra seat fix4 M3: bumped when a create starts. The roster sweep reads it before and after its listAgents() await: a create
+// that began meanwhile can be on the roster it got back before its id reached inFlight, so that roster decides nothing.
+let createGen = 0;
 const ledgerFile = (home) => path.join(home, "mock-seats", "pending-scrub.json");
 export function readSeatLedger(home) {
   try {
@@ -88,8 +91,14 @@ async function recoveryPass({ backend, home } = {}) {
     const b = backend ?? (await import("./backend/index.mjs")).sharedRunnerBackend();
     for (const id of readSeatLedger(home)) if (!inFlight.has(id) && (await scrubSeat(b, home, id))) done.push(id);
     if (creating === 0 && typeof b.listAgents === "function") {
+      const gen = createGen;
       let agents = [];
       try { agents = (await b.listAgents()) ?? []; listed = true; } catch { /* runner down: the ledger pass above is all we can do */ }
+      // M3: admission moved while the roster was read (a create started, finished or is still waiting on its id): an unheld seat
+      // on it may be that live riff, so this pass archives nothing from it (the ledger keeps what is really stranded, and the
+      // next pass / dispatch sweeps again). No create can start between this check and the archive decisions below without
+      // bumping createGen first, and a seat it creates is not on this roster.
+      if (creating !== 0 || createGen !== gen) { agents = []; listed = false; }
       for (const a of agents) {
         if (!a?.id || a.archivedAt || inFlight.has(a.id) || !isSeatTranscript(a) || done.includes(a.id)) continue;
         try { ledgerAdd(home, a.id); } catch { /* still archive it now */ }
@@ -135,11 +144,15 @@ export function scheduleSeatRecovery({
 /** Default dispatcher over a runner backend. `backend` is lazy so importing this module stays light. */
 export function createSeatDispatch({ backend, home, timeoutMs = SEAT_TIMEOUT_MS, providerOptions = {} } = {}) {
   return async function dispatch(prompt, { label = "mock", signal } = {}) {
+    // @Dra seat fix4 M4: the signal is carried through admission: checked at every setup step, passed to createAgent (rechecked
+    // there right before the POST that starts Claude), and the abort handler is installed before the create, so an abort while
+    // the create is in flight cancels and scrubs the seat as soon as its id is known.
     if (signal?.aborted) throw abortError();
     const b = backend ?? (await import("./backend/index.mjs")).sharedRunnerBackend();
     const config = seatSpawnConfig(providerOptions);
     if (!config) throw new SeatError("SEAT_UNAVAILABLE", "No enabled Claude Implement rung for a text-only mock seat");
     await recoverStrandedSeats({ backend: b, home });
+    if (signal?.aborted) throw abortError();
     // Scratch cwd: the seat has no tools, so it never touches it; the CLI still needs a working directory.
     const cwd = path.join(home, "mock-seats", String(label).replace(/[^a-z0-9_-]/gi, "_").slice(0, 64));
     mkdirSync(cwd, { recursive: true });
@@ -150,26 +163,30 @@ export function createSeatDispatch({ backend, home, timeoutMs = SEAT_TIMEOUT_MS,
       inFlight.add(sid);
       try { ledgerAdd(home, sid); } catch (e) { console.warn(`[vibesquad] mock seat ${sid}: ledger write failed (${e?.code ?? "error"})`); }
     };
+    // L4: the route's outer timeout aborts `signal`; that cancels the seat (once its id is known) and the finally archives it.
+    let onAbort;
+    const aborted = new Promise((_, rej) => {
+      onAbort = () => rej(abortError());
+      if (signal?.aborted) onAbort(); else signal?.addEventListener("abort", onAbort, { once: true });
+    });
+    aborted.catch(() => {});
     let agent;
     creating += 1;
+    createGen += 1;
     try {
+      if (signal?.aborted) throw abortError();
       // H1: the prompt rides in seatPrompt, admitted only by a runner with the seat security capability (RunnerBackend.createAgent).
-      agent = await b.createAgent({ config: { ...config, cwd, title: "Mock seat" }, seatPrompt: prompt, onCreated: admit, labels: { ...SEAT_LABELS } });
+      agent = await b.createAgent({ config: { ...config, cwd, title: "Mock seat" }, seatPrompt: prompt, onCreated: admit, labels: { ...SEAT_LABELS }, signal });
       admit(agent?.id);
     } catch (e) {
-      if (id) { await scrubSeat(b, home, id); inFlight.delete(id); } // started, then a follow-up read failed: archive it now
+      signal?.removeEventListener("abort", onAbort);
+      if (id) { await scrubSeat(b, home, id); inFlight.delete(id); } // started, then a follow-up read failed or was cancelled: archive (the runner's archive cancels an open turn)
+      if (signal?.aborted) throw abortError();
       throw new SeatError("SEAT_UNAVAILABLE", `Seat could not start: ${e?.message ?? e}`);
     } finally { creating -= 1; }
-    if (!id) throw new SeatError("SEAT_UNAVAILABLE", "Seat did not return an id");
+    if (!id) { signal?.removeEventListener("abort", onAbort); throw new SeatError("SEAT_UNAVAILABLE", "Seat did not return an id"); }
     const cancel = async () => { try { await b.cancelAgent?.(id); } catch { /* archive below still stops it */ } };
-    let onAbort;
     try {
-      // L4: the route's outer timeout aborts `signal`; that cancels the seat here and the finally archives it.
-      const aborted = new Promise((_, rej) => {
-        onAbort = () => rej(abortError());
-        if (signal?.aborted) onAbort(); else signal?.addEventListener("abort", onAbort, { once: true });
-      });
-      aborted.catch(() => {});
       let done;
       try { done = await Promise.race([b.waitForFinish(id, timeoutMs), aborted]); }
       catch (e) { await cancel(); throw e; }
