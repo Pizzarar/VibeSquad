@@ -1,4 +1,5 @@
 // E2 (@per, PLAN_PER_E2_E4_ARMS_1219): lead boot diet + vs.lead_boot arm. Designs thanks to Carbon (Gemini app pass).
+import "./setup/hermetic.mjs"; // owner name etc. render from the home: same env as `npm test` (fixture hashes depend on it)
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -126,4 +127,17 @@ test("clip pointer reports the true omitted count; unknown mode drops an inherit
   const inh = { labels: { [LEAD_BOOT_LABEL]: "clipped" } };
   assert.equal(decideLeadBoot({ mode: "bogus", oldLead: inh, agents: [], lane: "l" }), "");
   assert.equal(decideLeadBoot({ mode: "alternate", oldLead: inh, agents: [], lane: "l" }), "clipped");
+});
+
+test("clipped arm drops a reused packet's OLD summary section even when the brief changed since synthesis; trend line kept", () => {
+  const oldSummary = "OLD-SUMMARY-BODY first\n\n## Decided\n- OLD-TAIL-MARK";
+  const packet = ["# Handoff", "", "## Auto State", "", "- x", "", "## Lane Brainstorm Summary (/home/s.md)", "", oldSummary, "", "Usage 4-week trend: /u/latest.md", ""].join("\n");
+  const newBrief = "NEW-BRIEF-HEAD\n" + "n".repeat(100);
+  const p = buildSuccessorPrompt({ ...BASE, packetContent: packet, summaryContent: newBrief, leadBoot: "clipped" });
+  assert.equal(count(p, "OLD-TAIL-MARK"), 0);
+  assert.equal(count(p, "OLD-SUMMARY-BODY"), 0);
+  assert.equal(count(p, "NEW-BRIEF-HEAD"), 1);
+  assert.ok(p.includes("## Auto State") && p.includes("Usage 4-week trend: /u/latest.md"));
+  const full = buildSuccessorPrompt({ ...BASE, packetContent: packet, summaryContent: newBrief, leadBoot: "full" });
+  assert.equal(count(full, "OLD-TAIL-MARK"), 1);
 });

@@ -761,10 +761,15 @@ export const isNonClaudeProvider = (provider) => {
  * E2: a synthesized packet inlines the full Brainstorm summary. In the clipped arm the summary reaches the successor once, clipped,
  * in its own block, so the packet copy in the prompt is replaced by a marker (the stored packet file is never touched).
  */
-function dropPacketSummary(packet, summaryContent) {
-  const body = String(summaryContent ?? "").trim();
-  if (!body || !packet.includes(body)) return packet;
-  return packet.replace(body, () => "(full text omitted here: see the clipped BRAINSTORM SUMMARY block below)");
+function dropPacketSummary(packet) {
+  // Locate the section the synthesizer wrote by structure, not by the current brief text (a retry may reuse a packet synthesized
+  // from an older brief): heading line, body, then an optional trailing "Usage 4-week trend:" line.
+  const m = /^## Lane Brainstorm Summary \(.*\)\n\n/m.exec(packet);
+  if (!m) return packet;
+  const bodyStart = m.index + m[0].length;
+  const trend = packet.lastIndexOf("\nUsage 4-week trend: ");
+  const bodyEnd = trend >= bodyStart ? trend + 1 : packet.length;
+  return packet.slice(0, bodyStart) + "(full text omitted here: see the clipped BRAINSTORM SUMMARY block below)\n\n" + packet.slice(bodyEnd);
 }
 
 export function buildSuccessorPrompt({
@@ -817,7 +822,7 @@ export function buildSuccessorPrompt({
     ...workerLines,
     "",
     `--- BEGIN HANDOFF PACKET (${packetPath}) ---`,
-    defangPromptFences(leadBoot === "clipped" ? dropPacketSummary(String(packetContent ?? "").trim(), summaryContent) : String(packetContent ?? "").trim()),
+    defangPromptFences(leadBoot === "clipped" ? dropPacketSummary(String(packetContent ?? "").trim()) : String(packetContent ?? "").trim()),
     `--- END HANDOFF PACKET ---`,
     "",
     `--- BEGIN BRAINSTORM SUMMARY (${summaryPath}) ---`,
