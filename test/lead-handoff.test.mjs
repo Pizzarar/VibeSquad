@@ -684,6 +684,59 @@ test("Done-when #2 (250k auto-handoff & 300k forced synthesis): successor has sa
   }
 });
 
+test("E2: synthesized handoff - clipped arm drops the omitted summary tail from the WHOLE prompt; default arm and stored packet unchanged", async () => {
+  const head = "# Brainstorm Summary · LONG\n\n## Decided\n" + Array.from({ length: 120 }, (_, i) => `- head decision ${i} ${"h".repeat(30)}`).join("\n");
+  const tail = "\n\n## Tail\n" + Array.from({ length: 120 }, (_, i) => `- TAILMARK-${i} ${"t".repeat(30)}`).join("\n") + "\n";
+  const summary = head + tail;
+  assert.ok(summary.length > 8000);
+  const run = async (leadBootMode) => {
+    const env = makeTempEnv();
+    const prevHome = process.env.VIBESQUAD_HOME;
+    process.env.VIBESQUAD_HOME = env.vsHome;
+    try {
+      writeBrainstormSummary("site-polish", summary, env.dir);
+      const oldLead = { id: "3b0c88b7", title: "★ SITE POLISH ord18", provider: "antigravity-cli", model: "gemini-4-argon", cwd: env.dir, status: "idle", createdAt: "2026-10-31T00:00:00.000Z",
+        labels: { team: "site", lane: "site-polish", role: "lead", ord: "18", profile: "Lead - Gemini" }, lastUsage: { contextWindowUsedTokens: 305_000 } };
+      const agents = new Map([[oldLead.id, oldLead]]);
+      const created = [];
+      const coordinator = createLeadHandoffCoordinator({
+        rootDir: env.dir, baseHome: env.vsHome, profilesPath: env.profilesPath, leadBootMode,
+        listAgents: async () => [...agents.values()],
+        getAgent: async (id) => agents.get(id) ?? null,
+        setLabels: async () => {},
+        clearLabelsIf: casLabelsOn((id) => agents.get(id)),
+        sendMessage: async () => {},
+        createAgent: async (payload) => { const a = { id: "succ-ord19", labels: { ...payload.labels }, status: "running", prompt: payload.prompt }; created.push(a); agents.set(a.id, a); return a; },
+        deleteHeartbeat: async () => {},
+        appendLog: () => {},
+      });
+      const res = await coordinator.evaluateLead(oldLead, { usedTokens: 305_000 });
+      assert.equal(res.synthesizedPacket, true);
+      const packetFile = readFileSync(getHandoffPacketPath("site", "site-polish", env.vsHome), "utf8");
+      return { prompt: created[0].prompt, packetFile, labels: created[0].labels };
+    } finally {
+      if (prevHome === undefined) delete process.env.VIBESQUAD_HOME;
+      else process.env.VIBESQUAD_HOME = prevHome;
+      env.cleanup();
+    }
+  };
+  const count = (t, n) => t.split(n).length - 1;
+  const full = await run("");
+  const clipped = await run("clipped");
+  // Default: the summary appears in the packet and the dedicated block, as before E2; no arm label.
+  assert.equal(count(full.prompt, "TAILMARK-119"), 2);
+  assert.equal(full.labels["vs.lead_boot"], undefined);
+  // Clipped: the omitted tail is absent from the entire prompt, the head appears once, the pointer is present.
+  assert.equal(count(clipped.prompt, "TAILMARK-119"), 0);
+  assert.equal(count(clipped.prompt, "head decision 0 "), 1);
+  assert.match(clipped.prompt, /more chars not shown; read /);
+  assert.equal(clipped.labels["vs.lead_boot"], "clipped");
+  assert.ok(clipped.prompt.length < full.prompt.length - 8000);
+  // The stored packet file keeps the full summary in both arms.
+  assert.equal(count(clipped.packetFile, "TAILMARK-119"), 1);
+  assert.equal(count(full.packetFile, "TAILMARK-119"), 1);
+});
+
 test("Plugin integration: successor turn_ended automatically confirms takeover and retires predecessor lead", async () => {
   const env = makeTempEnv();
   const prevHome = process.env.VIBESQUAD_HOME;

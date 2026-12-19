@@ -757,6 +757,16 @@ export const isNonClaudeProvider = (provider) => {
   return p !== "" && (PROVIDERS[p]?.needsToolOutputBudget ?? true);
 };
 
+/**
+ * E2: a synthesized packet inlines the full Brainstorm summary. In the clipped arm the summary reaches the successor once, clipped,
+ * in its own block, so the packet copy in the prompt is replaced by a marker (the stored packet file is never touched).
+ */
+function dropPacketSummary(packet, summaryContent) {
+  const body = String(summaryContent ?? "").trim();
+  if (!body || !packet.includes(body)) return packet;
+  return packet.replace(body, () => "(full text omitted here: see the clipped BRAINSTORM SUMMARY block below)");
+}
+
 export function buildSuccessorPrompt({
   laneId,
   laneName,
@@ -807,7 +817,7 @@ export function buildSuccessorPrompt({
     ...workerLines,
     "",
     `--- BEGIN HANDOFF PACKET (${packetPath}) ---`,
-    defangPromptFences(String(packetContent ?? "").trim()),
+    defangPromptFences(leadBoot === "clipped" ? dropPacketSummary(String(packetContent ?? "").trim(), summaryContent) : String(packetContent ?? "").trim()),
     `--- END HANDOFF PACKET ---`,
     "",
     `--- BEGIN BRAINSTORM SUMMARY (${summaryPath}) ---`,
