@@ -72,6 +72,18 @@ async function openChat(t, fn, { viewport = { width: 1280, height: 800 }, readSt
           close() {}
         }
         window.EventSource = FixtureEventSource;
+        // Per-name marker: set once THAT name's own response body has been parsed by the app's fetch chain (after Response.json()).
+        window.__resolvedNames = [];
+        const realFetch = window.fetch.bind(window);
+        window.fetch = async (input, init) => {
+          const res = await realFetch(input, init);
+          const u = String(typeof input === "string" ? input : input?.url ?? input);
+          if (!u.includes("/__vibesquad/fs/resolve?")) return res;
+          const name = new URL(u, location.href).searchParams.get("name");
+          const json = res.json.bind(res);
+          res.json = async () => { const v = await json(); queueMicrotask(() => window.__resolvedNames.push(name)); return v; };
+          return res;
+        };
       `,
       routeHandlers: [
         ["**/api/teams", (route) => route.fulfill({ json: { teams, folders: [] } })],
@@ -275,10 +287,12 @@ test("r2-4: after the source pane is torn down focus goes to the active chat nav
 // (asked after them, same notify/re-render) is on screen, so a regressed link for a rejected name would be visible by now.
 async function settled(page, state, names, sibling) {
   const want = [].concat(names);
-  await page.waitForFunction(() => true);
   const t0 = Date.now();
   while (!want.every((n) => state.resolveDone.includes(n)) && Date.now() - t0 < 10_000) await page.waitForTimeout(25);
   assert.ok(want.every((n) => state.resolveDone.includes(n)), `resolver answered ${want}: ${state.resolveDone}`);
+  // Each name's OWN body was parsed by the page (not just fulfilled by the route), then two frames let its notify/re-render land.
+  await page.waitForFunction((w) => w.every((n) => window.__resolvedNames.includes(n)), want, { timeout: 10_000 });
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
   if (sibling) await page.locator(".tl-assistant .tl-file-link", { hasText: sibling }).first().waitFor({ timeout: 10_000 });
 }
 const captureDock = (page) => page.evaluate(() => { window.__dock = []; window.addEventListener("vs:open-right-dock", (e) => window.__dock.push(e.detail)); });
@@ -385,6 +399,24 @@ test("r6-1: inline-code tokens the parser would normalise never look up or open 
       assert.ok(state.reads.some((r) => r.path === "docs/z/Zed.md" && r.cwd === CWD), JSON.stringify(state.reads));
       assert.ok(!state.reads.some((r) => /Guide/.test(r.path)), JSON.stringify(state.reads));
       assert.equal((await dockEvents(page))[0]?.line, 3);
+    });
+  } finally { extraText = ""; resolveHits = {}; }
+});
+
+// r7: a leading hyphen or dot is part of a single filename: it goes to the index like any other bare name (./ and ../ stay explicit literals).
+test("r7-1: `-Guide.md` and `.hidden.md` are looked up; hit links to the nested file, miss and ambiguous stay plain", { timeout: 120_000 }, async (t) => {
+  extraText = "Try `-Guide.md` and `.hidden.md` and `-Miss.md` and `-Amb.md` and `Zed.md` end.";
+  resolveHits = { "-Guide.md": "docs/notes/-Guide.md", ".hidden.md": "docs/.hidden.md", "Zed.md": "docs/z/Zed.md" }; // -Miss.md: null; -Amb.md: null (server answers null for ambiguity)
+  try {
+    await openChat(t, async ({ page, timeline, state }) => {
+      await settled(page, state, ["-Guide.md", ".hidden.md", "-Miss.md", "-Amb.md", "Zed.md"], /^Zed\.md$/);
+      assert.deepEqual([...new Set(state.resolves)].sort(), ["-Amb.md", "-Guide.md", "-Miss.md", ".hidden.md", "Zed.md"]);
+      const link = (n) => timeline.locator(".tl-assistant .tl-file-link", { hasText: n });
+      assert.equal(await link(/^-Guide\.md$/).first().getAttribute("data-vs-file"), "docs/notes/-Guide.md");
+      assert.equal(await link(/^\.hidden\.md$/).first().getAttribute("data-vs-file"), "docs/.hidden.md");
+      assert.equal(await link(/^-Miss\.md$/).count(), 0);
+      assert.equal(await link(/^-Amb\.md$/).count(), 0);
+      assert.equal(await timeline.locator(".tl-assistant [data-vs-file='-Guide.md']").count(), 0);
     });
   } finally { extraText = ""; resolveHits = {}; }
 });

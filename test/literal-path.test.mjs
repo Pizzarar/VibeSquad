@@ -177,3 +177,27 @@ test("r6: bare-name eligibility and lookup name come from the original token byt
   }
   assert.equal(lct(pft("docs/", { backticked: true }), "docs/", "/ws").tgt?.path, "docs");
 });
+
+// r7: a leading hyphen or dot is a single filename (indexed); ./ ../ and separators stay explicit; whitespace still refuses.
+import { bareNameOf as bn7, lookupBareName as look7, _resetBareNames as reset7, invalidateBareNameMisses as inv7 } from "../src/fileLinks.ts";
+test("r7: leading hyphen/dot names are bare names; classes from r6 stay refused", () => {
+  const yes = { "-Guide.md": "-Guide.md", "-Guide.md:3": "-Guide.md", ".hidden.md": ".hidden.md", ".env.md#L2": ".env.md", "a-b.md": "a-b.md" };
+  for (const [tok, name] of Object.entries(yes)) {
+    assert.equal(bn7(tok), name, tok);
+    assert.equal(pic(tok, "/ws")?.path, name, `parser leaves ${tok} unchanged`);
+  }
+  for (const tok of ["./-Guide.md", "../.hidden.md", " -Guide.md", "-Guide .md", "docs/-Guide.md", "-Guide.md,", ".\\-Guide.md"]) assert.equal(bn7(tok), null, tok);
+});
+test("r7: -Guide.md lookup: hit, miss and ambiguous answers (null) are applied through the index, not a root literal", async () => {
+  const answers = { "-Hit.md": "docs/notes/-Hit.md", "-Miss.md": null, "-Amb.md": null };
+  const seen = [];
+  const fetcher = async (u) => { const n = new URL(u, "http://x").searchParams.get("name"); seen.push(n); return { json: async () => ({ ok: true, cwd: "/ws", path: answers[n] }) }; };
+  reset7();
+  for (const n of Object.keys(answers)) look7("a1", "/ws", n, fetcher);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(seen.sort(), ["-Amb.md", "-Hit.md", "-Miss.md"]);
+  assert.equal(look7("a1", "/ws", "-Hit.md", fetcher), "docs/notes/-Hit.md");
+  assert.equal(look7("a1", "/ws", "-Miss.md", fetcher), null);
+  assert.equal(look7("a1", "/ws", "-Amb.md", fetcher), null);
+  reset7(); void inv7;
+});

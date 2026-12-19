@@ -227,7 +227,9 @@ export function localPathTarget(p0: string, cwd?: string): LocalLinkTarget {
  */
 export function bareNameOf(raw: string): string | null {
   const name = raw.replace(LINE_SUFFIX, "");
-  return /^\w[\w.\-]*$/.test(name) && EXT.test(name) ? name : null;
+  // One filename: no whitespace, no separator of either kind (so no ./ ../ prefix). A leading hyphen or dot is fine (`-Guide.md`, `.hidden.md`
+  // go to the index like any other single filename); the caller additionally requires the parser to leave the token unchanged.
+  return /^[^\s\x5c/]+$/.test(name) && EXT.test(name) ? name : null;
 }
 export const isBareNameToken = (raw: string): boolean => bareNameOf(raw) !== null;
 
