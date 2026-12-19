@@ -185,7 +185,11 @@ export async function studioRequest({ key, action, query, resolve, read, signal 
       if (error.code === "EEXIST" || error.message === "Studio is already initialized.") {
         fail(409, "Studio is already initialized.");
       }
-      throw error;
+      const reasons = { EACCES: "permission denied", EPERM: "permission denied", EROFS: "the checkout is read-only", ENOSPC: "the disk is full" };
+      const safe = new Error(`Could not create studio/ in this Squad's main checkout${reasons[error.code] ? `: ${reasons[error.code]}` : ""}. Check that the folder is writable, then retry.`);
+      safe.status = 500;
+      safe.expose = true;
+      throw safe;
     }
   }
   if (action === "path") return { project: key, supported: false, steps: [] };

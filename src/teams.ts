@@ -171,6 +171,13 @@ function loadTeams(): TeamDef[] {
 
 // Live binding: importers see the new array after saveTeams(). Components re-render via useTeams().
 export let TEAMS: TeamDef[] = loadTeams();
+// True once TEAMS reflects a revisioned registry (a revisioned cache, or the first GET answering either way).
+// Mode-specific views (Storybook Studio vs EFI) wait for it so a cold load never mounts the wrong one.
+let teamsSettled = (() => {
+  try { const p = JSON.parse(localStorage.getItem("vibesquad.teams") ?? "null");
+    return Boolean(p && !Array.isArray(p) && typeof p.revision === "string" && p.revision !== "unknown" && Array.isArray(p.teams)); } catch { return false; }
+})();
+export const teamsSettledNow = (): boolean => teamsSettled || isRemote() || typeof window === "undefined";
 let teamsVersion = 0;
 const teamListeners = new Set<() => void>();
 const notifyTeams = () => {
@@ -283,25 +290,29 @@ export async function saveTeamDirection(teamId: string, direction: TeamDirection
 /** Pull the registry from the server; the file wins over the localStorage cache. Returns true if TEAMS changed. */
 export async function refreshTeams(): Promise<boolean> {
   const seq = saveSeq;
+  const settle = () => { if (!teamsSettled) { teamsSettled = true; notifyTeams(); } };
   try {
     const r = await fetch("/api/teams", { cache: "no-store" });
-    if (!r.ok) return false;
+    if (!r.ok) { settle(); return false; }
     const data = await r.json();
-    if (!Array.isArray(data?.teams) || seq !== saveSeq) return false;
+    if (!Array.isArray(data?.teams) || seq !== saveSeq) { settle(); return false; }
     const foldersChanged = JSON.stringify(foldersOf(registryFile as { folders?: unknown })) !== JSON.stringify(foldersOf(data));
     registryFile = data;
     if (typeof data.revision === "string") teamsRevision = data.revision;
     if (JSON.stringify(data.teams) === JSON.stringify(TEAMS)) {
       cacheTeams(TEAMS);
+      settle();
       // B11b: a folder-only change (rename, Active/Asleep) still has to repaint the sidebar.
       if (foldersChanged) notifyTeams();
       return foldersChanged;
     }
     TEAMS = data.teams;
     cacheTeams(TEAMS);
+    teamsSettled = true;
     notifyTeams();
     return true;
   } catch {
+    settle();
     return false;
   }
 }

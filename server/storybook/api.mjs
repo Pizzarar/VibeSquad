@@ -317,7 +317,7 @@ export function handleStorybookRoute(req, res, deps = {}) {
     }).catch(error => {
       if (abort.signal.aborted) return;
       const status = error.status ?? 500;
-      sendJson(res, status, { error: status >= 500 ? "studio unavailable" : error.message });
+      sendJson(res, status, { error: status >= 500 && !error.expose ? "studio unavailable" : error.message });
     });
     return true;
   }

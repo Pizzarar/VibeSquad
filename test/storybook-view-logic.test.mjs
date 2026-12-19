@@ -290,6 +290,7 @@ export const takeDarkroomReplace = () => false;`,
 
   writeFileSync(join(dir, "studio.mjs"), `export const TEAMS = [{ id: "studio", studioEnabled: true }];
 export const useTeams = () => 0;
+export const teamsSettledNow = () => true;
 export const StudioWorkspace = () => null;
 export const storybookProjectFromSearch = (search) => new URLSearchParams(search).get("sb") || null;
 export const storybookUrlWithProject = () => "/";`);
