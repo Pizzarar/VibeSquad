@@ -268,6 +268,12 @@ function defaultRunGuest(args) {
   return run(args);
 }
 
+/** True only when the registry proves an image transport for this seat right now (findSeat derives images from getGuestImageSpec). */
+function liveImageSeat(seat, opts) {
+  const capOpts = opts.baseHome && !opts.capOpts?.baseHome ? { ...opts.capOpts, baseHome: opts.baseHome } : opts.capOpts;
+  return council.findSeat(seat, capOpts)?.images === true;
+}
+
 // Race cancellation even if the runner doesn't settle on abort.
 async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad, images = null) {
   const started = Date.now();
@@ -283,7 +289,10 @@ async function runSeat(opts, seat, seatIndex, prompt, stop, isFinalizer, squad, 
       signal.addEventListener("abort", onAbort, { once: true });
     });
     const run = opts.runGuest ?? defaultRunGuest;
-    result = await Promise.race([cancelled, run({ prompt, seat, timeoutMs, signal, baseHome: opts.baseHome, capOpts: opts.capOpts, teamId: squad, laneId: squad, ...(images && { images }) })]);
+    // L2: images go only to a seat the registry still proves image-capable (getGuestImageSpec, re-read now).
+    // Anything else (Grok/acp, http, a cli seat without an image canary) is refused here, before any spawn.
+    if (images && !liveImageSeat(seat, opts)) result = { ok: false, dispatched: false, imagesRefused: true, error: council.NO_IMAGES_REASON, ms: 0 };
+    else result = await Promise.race([cancelled, run({ prompt, seat, timeoutMs, signal, baseHome: opts.baseHome, capOpts: opts.capOpts, teamId: squad, laneId: squad, ...(images && { images }) })]);
   } catch (e) {
     result = { ok: false, error: String(e?.message ?? e) };
   } finally {
@@ -477,8 +486,9 @@ export function createConferenceRoom(opts = {}) {
     try {
       const slate = room.slate; // fixed for this round even when the finalizer goes first
       const activeDocs = room.docs.filter(d => d.enabled && (d.pinned || d.sentInRound == null));
-      // This round's images are read once. They are sent only in this round, only to seats
-      // the registry marks image-capable (seat.images is re-derived by validateLineup at round start).
+      // This round's images are read once, as in-memory bytes through the pinned attachment store (never a path).
+      // They are sent only in this round, only to seats the registry marks image-capable (seat.images is re-derived
+      // by validateLineup at round start, and runSeat re-checks getGuestImageSpec before the run). Other seats get a marker.
       let payload = null;
       if (images.length) {
         try { payload = images.map(image => ({ mime: image.mime, data: attachments.read(id, image) })); }

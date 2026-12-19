@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { updateJsonFile } from "../server/file-lock.mjs";
 import { spawnFamily } from "../server/provider-failover.mjs";
-import { GUEST_PARSERS } from "../server/provider-registry.mjs";
+import { GUEST_PARSERS, PROVIDERS } from "../server/provider-registry.mjs";
 import { guestSeats, runGuestSeat } from "../server/council-ask.mjs";
 import { buildRelayPrompt, createConferenceRoom, handleConference, MAX_PACKET_CHARS, PREAMBLE } from "../server/conference-room.mjs";
 import { getLocalToken } from "../server/auth.mjs";
@@ -902,4 +902,68 @@ test("stop or restart mid-round keeps round.images and re-sends nothing", { time
   assert.ok(fresh.readImage(id, before.images[0].id).bytes.equals(PNG(3)));
   await old.done; // the stale relay sees the stop and ends without another seat
   assert.equal(calls.length, 2);
+});
+
+// L2: the image gate is the registry's getGuestImageSpec, read at round start and again right before the run.
+const grok = seatOf("grok-sub/grok-4.7");
+const withoutClaudeImages = () => {
+  const claude = structuredClone(PROVIDERS.claude);
+  delete claude.oneShotGuest.images;
+  return { ...PROVIDERS, claude };
+};
+
+test("forged image flags are ignored: Grok and other text seats get a marker and never the bytes", async () => {
+  assert.equal(grok.available, true);
+  assert.equal(grok.images, false);
+  const { id } = await service.create({ ...spec, lineup: [{ ...grok, images: true }, { ...codex, images: true }, vision] });
+  assert.deepEqual(service.get(id).lineup.map(s => s.images), [false, false, true]);
+  const bytes = PNG(7);
+  await service.addImage(id, { mime: "image/png", name: "shot.png", bytes });
+  const calls = [];
+  // The first seat echoes a reply; later seats see it as text only.
+  opts.runGuest = recordRuns(calls, ({ seat }) => seat.model === vision.model ? final("saw it") : answer(`text from ${seat.model}`));
+  const { round } = await service.round(id, { message: "look" });
+  assert.deepEqual(calls.map(c => [c.model, c.hasImages]), [[grok.model, false], [codex.model, false], [vision.model, true]]);
+  assert.ok(calls[2].images[0].data.equals(bytes));
+  for (const { prompt } of calls.slice(0, 2)) assert.ok(prompt.includes(marker(1, "shot.png")));
+  // Image bytes never enter any seat's text packet or the stored room.
+  const b64 = bytes.toString("base64");
+  for (const { prompt } of calls) {
+    assert.ok(!prompt.includes(b64) && !prompt.includes(bytes.toString("hex")) && !prompt.includes(bytes.toString("latin1")));
+  }
+  const raw = readFileSync(join(opts.baseHome, "conference-rooms.json"), "utf8");
+  assert.ok(!raw.includes(b64) && !raw.includes(bytes.toString("hex")));
+  assert.deepEqual(round.replies.map(r => r.images), [
+    { sent: 0, skipped: 1, reason: "unsupported" }, { sent: 0, skipped: 1, reason: "unsupported" }, { sent: 1 },
+  ]);
+});
+
+test("a seat that loses its image transport mid-round is refused before its runner is called", async () => {
+  const { id } = await service.create({ ...spec, lineup: [codex, vision] });
+  await service.addImage(id, { mime: "image/png", name: "late.png", bytes: PNG(5) });
+  const calls = [];
+  opts.runGuest = recordRuns(calls, ({ seat }) => {
+    // While seat 1 runs, the registry drops Claude's image canary: seat 2 must not get the bytes.
+    if (seat.model === codex.model) opts.capOpts = { ...opts.capOpts, providers: withoutClaudeImages() };
+    return final();
+  });
+  const { round } = await service.round(id, { message: "pitch" });
+  assert.deepEqual(calls.map(c => c.model), [codex.model]);
+  assert.equal(round.replies[1].status, "error");
+  assert.equal(round.replies[1].error, "this seat cannot read images");
+  assert.deepEqual(round.replies[1].images, { sent: 0, skipped: 1, reason: "refused" });
+  assert.equal(round.status, "done");
+});
+
+test("without a proven image spec at round start a cli seat gets the marker, not the images", async () => {
+  opts.capOpts = { ...caps(), providers: withoutClaudeImages() };
+  const { id } = await service.create({ ...spec, lineup: [vision] });
+  assert.deepEqual(service.get(id).lineup.map(s => s.images), [false]);
+  await service.addImage(id, { mime: "image/png", name: "x.png", bytes: PNG() });
+  const calls = [];
+  opts.runGuest = recordRuns(calls);
+  const { round } = await service.round(id, { message: "pitch" });
+  assert.deepEqual(calls.map(c => c.hasImages), [false]);
+  assert.ok(calls[0].prompt.includes(marker(1, "x.png")));
+  assert.deepEqual(round.replies[0].images, { sent: 0, skipped: 1, reason: "unsupported" });
 });
