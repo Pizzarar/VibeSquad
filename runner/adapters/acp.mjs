@@ -17,7 +17,7 @@ import { MODEL_UNAVAILABLE_RE } from "../provider-errors.mjs";
 import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, resolveModelRequest, catalogFallbacks, PROVIDERS, customProviders, isCheapModelCap } from '../../server/provider-registry.mjs';
-import { physical, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
+import { physical, REVIEW_COMMANDS, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
 import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
@@ -407,6 +407,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       let stopped = false; // set by kill(): pump() must not start another turn after the child is being torn down
       const queue = [];
       let pendingSystem = systemPrompt || '';
+      // idea-2913: a refused shell request comes back to the model as the provider's own "user rejected" text, so the
+      // read-only worker learns up front that a rejection is the allowlist, not a person, and keeps reviewing.
+      if (readOnly && !strictMode) pendingSystem = `${pendingSystem ? `${pendingSystem}\n\n` : ''}${READ_ONLY_DENY_NOTE}`;
       let replaying = false; // session/load replays the old transcript as session/update; our log already has it
       let activeModel = model;
       let configOptions = [];
@@ -550,8 +553,9 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               : readOnly ? reviewToolRefusal(m.params?.toolCall, cwd, env)
               : worker ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
-            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: Boolean(readOnly) });
-            emit('permission', { phase: 'resolved', id: permId, outcome: result.outcome?.outcome });
+            result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: Boolean(readOnly), why });
+            const denied = Boolean(why) || meta.permissionMode === 'deny';
+            emit('permission', { phase: 'resolved', id: permId, outcome: denied && result.outcome?.outcome === 'selected' ? 'rejected' : result.outcome?.outcome });
           }
           write({ id: m.id, result });
         }
@@ -990,6 +994,14 @@ export function acpMcpServer(spec, env = {}) {
   return { name: spec.name, command: spec.command, args: spec.args, env: list };
 }
 
+// idea-2913: first-turn note for a read-only worker that keeps its shell (Grok Review/Pre-check default mode). The runner
+// answers each refused request with reject_once, which Grok reports to the model as "The user rejected this action; stop
+// and ask": this says the rejection is the allowlist, so the reviewer continues instead of ending its turn.
+export const READ_ONLY_DENY_NOTE = `[VibeSquad read-only worker] The runner, not a person, answers your tool permission requests. `
+  + `File edits, writes inside a checkout, git writes and any shell command off the read-only allowlist (${REVIEW_COMMANDS.join(', ')}; `
+  + `no exec wrappers but xargs; no vs, unset, export or env) are rejected. A rejected call did not run: do not stop or ask about it; `
+  + `carry on with allowlisted commands and finish your report with its verdict.`;
+
 // Restart drain (Runner.setDrain / setRequestDrain) and R6 mid-turn: Claude Code's --settings PreToolUse hook
 // (adapters/claude.mjs drainHookSettings + runner/drain-hook.mjs) refuses before a tool runs. ACP only sends
 // session/request_permission when the provider asks. Grok bypasses $SHELL and auto-runs reads, so denying every
@@ -1004,9 +1016,18 @@ export function acpMcpServer(spec, env = {}) {
 // (e.g. "default") never denies, it is the provider's ACP mode.
 // onceOnly (a read-only worker, 1219C-G sol M1): only allow_once. allow_always would let the provider run later calls
 // of that kind without asking, past reviewToolRefusal; a request with no allow_once option is cancelled.
-function permissionOutcome(params, mode, { onceOnly = false } = {}) {
-  if (mode === 'deny') return { outcome: { outcome: 'cancelled' } };
+// idea-2913: a deny picks the request's reject_once option. ACP "cancelled" means the prompt turn was cancelled, so Grok
+// ended the whole Review turn (stopReason cancelled, NO-VERDICT) on one off-allowlist command; reject_once refuses only
+// this call and the turn goes on. reject_always is never picked (Grok saves it as a project rule); a request with no
+// reject_once option is still cancelled. `why` rides in _meta (ACP's extension slot); the model-readable reason is the
+// first-turn READ_ONLY_DENY_NOTE, since Grok shows the model its own fixed reject text.
+function permissionOutcome(params, mode, { onceOnly = false, why } = {}) {
   const options = Array.isArray(params?.options) ? params.options : [];
+  if (mode === 'deny') {
+    const reject = options.find((o) => o?.kind === 'reject_once' && o.optionId != null);
+    if (!reject) return { outcome: { outcome: 'cancelled' } };
+    return { outcome: { outcome: 'selected', optionId: reject.optionId }, ...(why ? { _meta: { 'vibesquad/denyReason': String(why) } } : {}) };
+  }
   const opt = options.find((o) => o?.kind === 'allow_once') ?? (onceOnly ? null : options.find((o) => String(o?.kind).startsWith('allow')));
   return opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } };
 }
