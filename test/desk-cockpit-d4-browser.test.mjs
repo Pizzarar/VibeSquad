@@ -14,16 +14,23 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     let onSubmission;
     const nextSubmission = () => new Promise(resolve => { onSubmission = resolve; });
     let buildAvailable = true;
+    const cards = [];
     const routeHandlers = [
       ["**/api/teams", route => route.fulfill({ json: TEAMS_REGISTRY })],
       ["**/__vibesquad/return?*", route => route.fulfill({ json: { projects: [{ projectId: "vibesquad",
         playable: buildAvailable ? [{ kind: "version", versionId: "pv_d4test", label: "D-4 build", status: "ready",
           href: baseUrl + "/d4-test-preview" }] : [],
       }] } })],
+      ["**/__vibesquad/inbox?teamId=vibesquad", route => route.fulfill({ json: { ok: true, cards } })],
       ["**/d4-test-preview", route => route.fulfill({ contentType: "text/html", body: "<button>Real frame control</button>" })],
       ["**/__vibesquad/tester/report", async route => {
         submissions.push(route.request().postDataJSON());
         const status = await new Promise(resolve => { answer = resolve; onSubmission(); });
+        if (status === 200) cards.push({
+          id: "ib-test", teamId: "vibesquad", source: "owner-playtest", intent: "apply",
+          text: "[Owner playtest]\nButton jumps\n\n**Telemetry**", createdAt: "2026-12-19T22:00:00Z",
+          telemetry: { versionId: submissions.at(-1).telemetry.versionId },
+        });
         await route.fulfill({ status, json: status === 200 ? { ok: true, cardId: "ib-test", delivered: false } : { ok: false } });
       }],
     ];
@@ -31,6 +38,8 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     const initScript = 'localStorage.setItem("vs.vibePicked", "1"); localStorage.setItem("vs.shell", "v2");';
     const { page } = await openPage({ routeHandlers, url, initScript, contextOptions: { viewport: { width: 1920, height: 1080 } } });
     const openTry = page.locator(".shell-v2-header").getByRole("button", { name: "Try", exact: true });
+    const hits = page.getByRole("region", { name: "Bugs hits" });
+    await hits.getByText("No preview hits available.").waitFor();
     await openTry.click();
     const monitor = page.getByTestId("shell-v2-try-monitor");
     const preview = monitor.frameLocator("iframe");
@@ -78,10 +87,19 @@ test("Try monitor tags a playable build and retries a failed send without duplic
     await monitor.getByRole("button", { name: "Close Try" }).click();
     await monitor.waitFor({ state: "hidden" });
     assert.equal(await openTry.evaluate(node => node === document.activeElement), true);
+    const hit = hits.getByRole("listitem");
+    await hit.getByText("Button jumps").waitFor();
+    assert.equal(await hit.getByText("5:00 PM ET").getAttribute("datetime"), "2026-12-19T22:00:00Z");
+    assert.equal(await hit.getByText("pv_d4test").count(), 1);
     await openTry.click();
     await monitor.getByText("No registered web preview for this project.").waitFor();
     assert.equal(await monitor.locator("iframe").count(), 0);
     assert.equal(submissions.length, 2);
+    await monitor.getByRole("button", { name: "Close Try" }).click();
+    await page.setViewportSize({ width: 700, height: 844 });
+    const toggle = page.getByRole("button", { name: "Needs you, Bugs and Overlord" });
+    await toggle.click();
+    await hit.getByText("Button jumps").waitFor();
 
     const { page: phone } = await openPage({ routeHandlers, url, initScript, contextOptions: { viewport: { width: 320, height: 844 } } });
     await phone.getByTestId("phone-cockpit").waitFor();

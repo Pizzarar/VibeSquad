@@ -111,3 +111,22 @@ html[data-vibe="boring"] .shell-v2-right-stack {
     display: none;
   }
 }
+
+.shell-v2-right-hit {
+  padding: 6px 8px;
+}
+.shell-v2-right-hit + .shell-v2-right-hit {
+  border-top: 1px solid var(--border);
+}
+.shell-v2-right-hit-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.shell-v2-right-hit-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 8px;
+  color: var(--muted);
+  font-size: 0.85em;
+}

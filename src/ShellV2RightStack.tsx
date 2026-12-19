@@ -6,8 +6,10 @@ import {
   type DecisionItem, type StagedChoice,
 } from "./BoringDecisionDesk";
 import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
+import { etClock, etDateTime } from "./etTime";
 import { quickBugsPinForSquad } from "./pins";
 import { applyProposalIn } from "./proposalChatLogic";
+import { fetchBugsHits, subscribeBugsHits, type BugsHits } from "./shellV2BugsHits";
 import { rightStackAnswerError, rightStackDecisions } from "./shellV2RightStackLogic";
 import { skyZonesFor } from "./skyZonesLogic";
 import { derived, subscribeTree } from "./ui";
@@ -73,6 +75,52 @@ function DecisionRow({ item }: { item: DecisionItem }) {
   );
 }
 
+function BugsHitRows({ projectId }: { projectId: string }) {
+  const [data, setData] = useState<BugsHits | null>(null);
+  const [failed, setFailed] = useState(false);
+
+  useEffect(() => {
+    let controller: AbortController;
+    function refresh() {
+      controller?.abort();
+      controller = new AbortController();
+      const { signal } = controller;
+      void fetchBugsHits(projectId, signal).then(result => {
+        if (signal.aborted) return;
+        setData(result);
+        setFailed(false);
+      }).catch(() => {
+        if (!signal.aborted) setFailed(true);
+      });
+    }
+    const unsubscribe = subscribeBugsHits(projectId, refresh);
+    refresh();
+    return () => {
+      unsubscribe();
+      controller.abort();
+    };
+  }, [projectId]);
+
+  if (!data?.hits.length) {
+    return <p>{failed ? "Could not load preview hits." : data ? "No preview hits available." : "Loading preview hits…"}</p>;
+  }
+  return <>
+    <ul aria-label="Recent preview hits">
+      {data.hits.map(hit => (
+        <li className="shell-v2-right-hit" key={hit.id}>
+          <div className="shell-v2-right-hit-title" title={hit.title}>{hit.title}</div>
+          <div className="shell-v2-right-hit-meta">
+            <time dateTime={hit.createdAt} title={etDateTime(hit.createdAt)}>{etClock(hit.createdAt)}</time>
+            <span title={hit.buildTag}>{hit.buildTag}</span>
+          </div>
+        </li>
+      ))}
+    </ul>
+    {data.more > 0 && <p>{data.more} more</p>}
+    {failed && <p>Could not refresh preview hits.</p>}
+  </>;
+}
+
 const readViews = () => derived().views;
 const wideStack = "(min-width: 1600px)";
 const readWideStack = () => window.matchMedia(wideStack).matches;
@@ -128,7 +176,7 @@ export function ShellV2RightStack({ projectId, onOpenLane }: {
             <h2>Bugs hits</h2>
             {bugs && view && <button type="button" onClick={() => onOpenLane(view.team.id, "_bugs")}>Open Bugs</button>}
           </header>
-          <p>No preview hits available.</p>
+          {projectId ? <BugsHitRows key={projectId} projectId={projectId} /> : <p>No preview hits available.</p>}
         </section>
         <section aria-label="Overlord chat">
           <header>
