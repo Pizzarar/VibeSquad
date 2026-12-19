@@ -254,22 +254,28 @@ describe("syntax-guard review fixes", () => {
     ok(work, ["commit", "-q", "-m", "bulk assets"]);
     const listing = execFileSync("git", ["ls-tree", "-r", "-z", "HEAD"], { cwd: work, maxBuffer: 64 * 1024 * 1024 });
     assert.ok(listing.length > 1024 * 1024, `fixture listing must pass 1 MiB (got ${listing.length})`);
-    write(work, "cli/vs.mjs", GOOD);
-    const good = commitAll(work, "good change");
+    // The bulk entries exist only in the index, so stage just the one file (`add -A` would delete them).
+    const commitOne = (rel, text, msg) => {
+      write(work, rel, text);
+      ok(work, ["add", "--", rel]);
+      ok(work, ["commit", "-q", "-m", msg]);
+      assert.ok(execFileSync("git", ["ls-tree", "-r", "-z", "HEAD"], { cwd: work, maxBuffer: 64 * 1024 * 1024 }).length > 1024 * 1024, "tip tree stays > 1 MiB");
+      return ok(work, ["rev-parse", "HEAD"]);
+    };
+    const good = commitOne("cli/vs.mjs", GOOD, "good change");
     const r = run(work, ["push", "origin", "master"]);
     assert.equal(r.code, 0, r.err);
-    assert.doesNotMatch(r.err, /maxBuffer|fail closed/);
+    assert.doesNotMatch(r.err, /ENOBUFS|maxBuffer|fail closed/);
     assert.equal(tipOf(origin), good);
-    write(work, "cli/vs.mjs", BROKEN);
-    commitAll(work, "broken change");
+    commitOne("cli/vs.mjs", BROKEN, "broken change");
     const r2 = run(work, ["push", "origin", "master"]);
     assert.notEqual(r2.code, 0);
     assert.match(r2.err, /cli\/vs\.mjs:2 {2}SyntaxError/);
     // the staged (merge) listing too: ls-files -s of the same tree
-    ok(work, ["reset", "-q", "--hard", "HEAD~1"]);
+    ok(work, ["reset", "-q", "--soft", "HEAD~1"]);
+    ok(work, ["reset", "-q", "HEAD", "--", "cli/vs.mjs"]);
     ok(work, ["checkout", "-q", "-b", "feat-big"]);
-    write(work, "server/z.mjs", BROKEN);
-    commitAll(work, "bad");
+    commitOne("server/z.mjs", BROKEN, "bad");
     ok(work, ["checkout", "-q", "master"]);
     ok(work, ["merge", "--no-ff", "--no-commit", "--no-verify", "feat-big"]);
     const m = await checkMergeSyntax({ cwd: work });
