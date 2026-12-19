@@ -35,6 +35,7 @@ let serial=null; if(a[0]==="-s"){ serial=a[1]; a=a.slice(2); }
 const s=JSON.parse(fs.readFileSync(st,"utf8"));
 if(a[0]==="start-server"){ if(fs.existsSync(${JSON.stringify(join(root, "serverhang"))})) { setTimeout(()=>{},4000); return; } listen(P, mode("servermode","loop")); }
 else if(a[0]==="kill-server"){ if(fs.existsSync(${JSON.stringify(join(root, "killfail"))})){process.stderr.write("cannot kill\\n");process.exit(1);}
+  try{ process.kill(Number(fs.readFileSync(${JSON.stringify(join(root, "late.pid"))},"utf8")),"SIGKILL"); }catch{}
   for(const f of ["tcp","tcp6"]){ const t=fs.readFileSync(pd+"/"+f,"utf8").split("\\n"); fs.writeFileSync(pd+"/"+f, t[0]+"\\n"); }
   if(fs.existsSync(${JSON.stringify(join(root, "killexit1"))})){process.stderr.write("kill-server exit 1\\n");process.exit(1);} }
 else if(a[0]==="devices"){ process.stdout.write("* daemon started successfully\\nList of devices attached\\n"+s.devices); }
@@ -50,7 +51,7 @@ else if(a[0]==="forward"){
   if(a[1]==="--remove"){ if(fs.existsSync(rm)){process.stderr.write("cannot remove\\n");process.exit(1);}
     const hx=":"+Number(a[2].replace("tcp:","")).toString(16).toUpperCase().padStart(4,"0")+" "; for(const f of ["tcp","tcp6"]){ const t=fs.readFileSync(pd+"/"+f,"utf8").split("\\n"); fs.writeFileSync(pd+"/"+f, t.filter((l,i)=>i===0||!l.includes(hx)).join("\\n")); } }
   else if(fs.existsSync(${JSON.stringify(join(root, "fwdlate"))})){ const hx=Number(a[2].replace("tcp:","")).toString(16).toUpperCase().padStart(4,"0"); const line="   0: 0100007F:"+hx+" 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 1 1 1\\n";
-    require("child_process").spawn(process.execPath,["-e","setTimeout(()=>require('fs').appendFileSync("+JSON.stringify(pd+"/tcp")+","+JSON.stringify(line)+"),600)"],{detached:true,stdio:"ignore"}).unref(); setInterval(()=>{},1000); }
+    const delay=Number(mode("fwdlate","600")); const c=require("child_process").spawn(process.execPath,["-e","setTimeout(()=>require('fs').appendFileSync("+JSON.stringify(pd+"/tcp")+","+JSON.stringify(line)+"),"+delay+")"],{detached:true,stdio:"ignore"}); fs.writeFileSync(${JSON.stringify(join(root, "late.pid"))}, String(c.pid)); c.unref(); setInterval(()=>{},1000); }
   else if(fs.existsSync(${JSON.stringify(join(root, "fwdsyntax"))})){ process.stderr.write("adb: error: unknown host service\\n"); process.exit(1); }
   else if(fs.existsSync(${JSON.stringify(join(root, "fwdlost"))})){ listen(a[2].replace("tcp:",""), mode("fwdmode","loop")); setInterval(()=>{},1000); }
   else if(fs.existsSync(flag)){ const n=Number(fs.readFileSync(flag,"utf8")); if(n>0){ fs.writeFileSync(flag,String(n-1)); if(fs.existsSync(${JSON.stringify(join(root, "flipafter"))})) listen(P,"wild"); process.stderr.write("cannot bind listener: Address already in use\\n"); process.exit(1);} listen(a[2].replace("tcp:",""), mode("fwdmode","loop")); }
@@ -567,7 +568,7 @@ test("R7.2: a forward that lands after the first snapshot is still caught (settl
   const quiet = () => { const o = console.error; console.error = () => {}; return () => { console.error = o; }; };
   const run = async (name, extra) => {
     const f = fakeSdk(name, { devices: "R1\tdevice\n" });
-    writeFileSync(join(f.root, "fwdlate"), "1"); // forward command hangs; its listener appears ~600ms later, after the timeout
+    writeFileSync(join(f.root, "fwdlate"), "600"); // forward command hangs; its listener appears ~600ms later, after the timeout
     for (const [k, v] of Object.entries(extra)) writeFileSync(join(f.root, k), v);
     const h = hostFor(f.root, { forwardTimeoutMs: 400 }); const [d] = await h.listDevices(); const un = quiet();
     try { await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ETIMEDOUT" }); } finally { un(); }
@@ -579,6 +580,28 @@ test("R7.2: a forward that lands after the first snapshot is still caught (settl
   assert.ok(r.f.ports().some((e) => e.a[0] === "kill-server"), "late listener led to kill-server");
   assert.equal(r.h.poisoned, false, "kill-server removed it and the port check confirmed");
   assert.ok(r.f.ports().filter((e) => e.a.includes("--remove")).length >= 1, "remove is always tried first");
+});
+
+test("R8: removal fails + empty first snapshot + forward lands later -> kill-server runs; gone or poisoned", async () => {
+  const run = async (name, extra) => {
+    const f = fakeSdk(name, { devices: "R1\tdevice\n" });
+    writeFileSync(join(f.root, "fwdlate"), "1500"); // listener appears 1.5 s after the forward command, well after the settle re-check
+    writeFileSync(join(f.root, "rmfail"), "1");      // forward --remove fails
+    for (const [k, v] of Object.entries(extra)) writeFileSync(join(f.root, k), v);
+    const h = hostFor(f.root, { forwardTimeoutMs: 400 }); const [d] = await h.listDevices();
+    const o = console.error; console.error = () => {};
+    try { await assert.rejects(h.forward(d.id, "localabstract:s1"), { code: "ETIMEDOUT" }); } finally { console.error = o; }
+    return { f, h };
+  };
+  let r = await run("r8-ok", {});
+  assert.ok(r.f.ports().some((e) => e.a[0] === "kill-server"), "kill-server ran despite an empty snapshot");
+  assert.equal(r.h.poisoned, false);
+  await new Promise((res) => setTimeout(res, 1500));
+  const lines = readFileSync(join(r.f.root, "procnet", "tcp"), "utf8").trim().split("\n").slice(1);
+  assert.deepEqual(lines.filter((l) => !l.includes(":1411 ")), [], "the late forward is gone (only our server's own listener may remain)");
+  r = await run("r8-poison", { killfail: "1" });
+  assert.ok(r.f.ports().some((e) => e.a[0] === "kill-server"));
+  assert.equal(r.h.poisoned, true, "kill-server failed -> poisoned");
 });
 
 const LIS_SSH = `const _fs=require("fs"); const _c=process.argv.slice(-1)[0]; const _sc=Buffer.from(_c.split(" ").pop(),"base64").toString("utf16le"); if(_sc.includes("Get-NetTCPConnection")){ _fs.appendFileSync(${JSON.stringify(join(tmp, "listener.log"))}, _sc+"\\n"); process.stdout.write((_fs.existsSync(${JSON.stringify(join(tmp, "sshwild"))})&&Number((_sc.match(/LocalPort (\\d+)/)||[])[1])!==5137)?"0.0.0.0\\n":"127.0.0.1\\n"); process.exit(0); } `;

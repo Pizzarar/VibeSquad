@@ -332,12 +332,13 @@ class BaseHost {
     let removed = false;
     try { removed = (await this.#adbRedacted(["-s", serial, "forward", "--remove", `tcp:${port}`], { timeoutMs: 15_000 })).code === 0; } catch { /* below */ }
     if (ambiguous) {
-      // Never end on a first empty snapshot: the forward may land after our remove (or the remove may have hit "no such
-      // forward"). Settle, then re-check; a listener, or a check that cannot tell, goes on to kill-server and then poison.
+      // Settle, then re-check; a listener, a check that cannot tell, or a remove that did not succeed goes on to kill-server and then poison.
       await sleep(FORWARD_SETTLE_MS);
       let listening = true; // unknown counts as listening
       try { listening = (await this.#t.listeners(port, { timeoutMs: 10_000 })).length > 0; } catch { /* unknown */ }
-      if (!listening) return;
+      // Only a SUCCESSFUL remove plus an empty port ends the rollback usable; an empty snapshot after a failed/errored remove
+      // proves nothing (the forward may land later, and any fixed delay can be outlasted), so go on to kill-server.
+      if (removed && !listening) return;
     } else if (removed) return;
     console.error(`[device-host] forward --remove failed for port ${port}; killing our adb server to drop all its forwards`);
     let safe = false;
