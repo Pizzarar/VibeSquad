@@ -5,7 +5,7 @@ import { lstatSync, mkdirSync, readFileSync, rmSync, rmdirSync, writeFileSync } 
 import path from "node:path";
 import { listEvidence, registerEvidence } from "./evidence.mjs";
 import { isValidProjectSlug } from "./playable-store.mjs";
-import { validateWireframeSpec } from "../src/wireframeSpec.ts";
+import { validateWireframeSpec } from "./wireframe-spec.ts";
 import { resolveManagedScratchRoot } from "./scratch-paths.mjs";
 
 export const MAX_MOCK_BYTES = 512 * 1024;
@@ -152,10 +152,11 @@ export function writeMockPin(project, id, version, spec, options) {
   if (!Number.isInteger(version) || version < 1) fail("INVALID_VERSION", "Version must be a positive integer");
   if (!versionsOf(project, id, options).some(v => v.version === version)) fail("MOCK_NOT_FOUND", "Unknown mock artifact or version");
   if (!spec || typeof spec !== "object" || Array.isArray(spec)) fail("INVALID_CONTENT", "Pin spec must be an object");
-  const check = validateWireframeSpec(spec);
-  if (!check.ok) fail("INVALID_SPEC", `Pin spec is not a valid wireframeSpec: ${check.errors.slice(0, 5).join("; ")}`);
+  // Size cap first: never walk an oversized object with the validator.
   const text = JSON.stringify(spec, null, 2);
   if (Buffer.byteLength(text, "utf8") > MAX_PIN_BYTES) fail("MOCK_TOO_LARGE", "Pin spec too large");
+  const check = validateWireframeSpec(spec);
+  if (!check.ok) fail("INVALID_SPEC", `Pin spec is not a valid wireframeSpec: ${check.errors.slice(0, 5).join("; ")}`);
   const file = path.join(dir, `pin-v${version}.json`);
   refuseSymlinks([file]);
   writeFileSync(file, text, "utf8");

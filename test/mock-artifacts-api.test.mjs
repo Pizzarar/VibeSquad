@@ -88,3 +88,12 @@ test("pin rejects an invalid wireframe spec with 422 INVALID_SPEC", async () => 
   const ok = await req(owner, `/${id}/pin`, { project: "game", version: 1, spec: pinMockAsSpec({ artifactId: id, version: 1, title: "Login" }) });
   assert.equal(ok.status, 201);
 });
+test("title containing NUL is rejected at HTTP level", async () => {
+  assert.equal((await req(owner, "", { project: "game", html: html("n"), title: "bad\u0000title" })).status, 400);
+});
+test("pin: oversized spec is refused 413 (size check precedes validation)", async () => {
+  const c = await req(owner, "", { project: "game", html: html("big") });
+  const spec = { ...pinMockAsSpec({ artifactId: c.data.artifactId, version: 1, title: "B" }), pad: "x".repeat(70 * 1024) };
+  const r = await req(owner, `/${c.data.artifactId}/pin`, { project: "game", version: 1, spec });
+  assert.equal(r.status, 413); assert.equal(r.data.error, "MOCK_TOO_LARGE");
+});
