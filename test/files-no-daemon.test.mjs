@@ -408,3 +408,27 @@ test("server: POSIX backslash in a git path is a literal name, not a separator (
   assert.deepEqual(resolveBareName(["docs\\a.md"], "a.md"), { path: null, count: 0 });
   assert.equal(resolveBareName(["docs/a.md"], "a.md").path, "docs/a.md");
 });
+
+test("r10: guarded reads refuse backslash paths on POSIX (no wrong-file mapping); win32 keeps separator; unguarded unchanged", async () => {
+  const { guardedBackslashRefused } = await import("../server/file-search.mjs");
+  const d = realpathSync(mkdtempSync(join(tmpdir(), "vs-bs-"))); tmpDirs.push(d);
+  mkdirSync(join(d, "docs"));
+  writeFileSync(join(d, "docs/Guide.md"), "guide");
+  writeFileSync(join(d, "secret.md"), "secret");
+  for (const g of ["download", "attach"]) {
+    const a = fsRead(d, "docs\\Guide.md", undefined, g, "linux");
+    assert.equal(a.status, 404); assert.ok(!a.bytes);
+    assert.equal(fsRead(d, ".\\secret.md", undefined, g, "linux").status, 404);
+    assert.equal(fsRead(d, "docs/Guide.md", undefined, g, "linux").bytes.toString(), "guide");
+    // win32: backslash is a separator, so the guarded read maps to docs/Guide.md
+    assert.equal(fsRead(d, "docs\\Guide.md", undefined, g, "win32").bytes?.toString(), "guide");
+  }
+  if (process.platform !== "win32") {
+    assert.equal(fsRead(d, "docs\\Guide.md", undefined, "download").status, 404);
+    assert.equal(fsRead(d, "docs\\Guide.md").bytes.toString(), "guide"); // unguarded Files read unchanged
+    assert.equal(fsRead(d, ".\\secret.md").bytes.toString(), "secret");
+  }
+  assert.equal(guardedBackslashRefused("a\\b", "linux"), true);
+  assert.equal(guardedBackslashRefused("a\\b", "win32"), false);
+  assert.equal(guardedBackslashRefused("a/b", "linux"), false);
+});

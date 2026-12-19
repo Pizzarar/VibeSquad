@@ -464,7 +464,11 @@ function guardRead(cwd, rel, real, guard) {
 }
 const ATTACH_EXT = new Set(["md", "markdown", "txt"]);
 
-export function fsRead(cwd, rel, max = FS_READ_MAX, guard = "") {
+/** Guarded reads on POSIX: a backslash is a literal filename char, never a separator, so normalizeRel's rewrite would open a different file. */
+export const guardedBackslashRefused = (rel, platform = process.platform) => platform !== "win32" && String(rel ?? "").includes("\\");
+
+export function fsRead(cwd, rel, max = FS_READ_MAX, guard = "", platform = process.platform) {
+  if (guard && guardedBackslashRefused(rel, platform)) return { error: "not found", status: 404 };
   const r = resolveInCwd(cwd, rel);
   if (r.error) return r;
   if (guard) {
