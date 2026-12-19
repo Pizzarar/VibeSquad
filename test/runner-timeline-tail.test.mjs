@@ -150,3 +150,18 @@ test('random logs: tail and before pages equal the full read (bounded windows, t
     assert.deepEqual(got, full(ev, limit, cur), `it ${it} limit ${limit} cursor ${cur?.seq}`);
   }
 });
+
+test('idea-2837: an agent relay mid-turn after an owner input does not take the turn over (reply stays visible)', () => {
+  const ev = []; const add = (type, d = {}) => ev.push({ seq: ev.length, ts: 1700000000000 + ev.length, type, ...d });
+  add('input', { text: 'owner q', owner: true });
+  add('input', { text: 'relay', senderId: 'hub36', steerOnly: true });
+  add('output', { text: 'answer to owner' });
+  add('turn_done');
+  add('input', { text: 'ping', senderId: 'hub36' });
+  add('output', { text: 'ack' });
+  add('turn_done');
+  const t = toTimeline(ev);
+  assert.deepEqual(t.filter((e) => e.item.type !== 'user_message').map((e) => e.turnOwner), ['owner', 'hub36']);
+  assert.equal(t.find((e) => e.item.text === 'relay').turnOwner, 'owner');
+  assert.equal(t.find((e) => e.item.text === 'ping').turnOwner, 'hub36'); // a pure agent turn still folds
+});

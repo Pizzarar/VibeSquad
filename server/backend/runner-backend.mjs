@@ -555,7 +555,9 @@ export function toTimeline(events) {
   const toolIdx = new Map();
   let turnOwner;
   for (const e of events) {
-    if (e.type === "input") turnOwner = e.owner === true ? "owner" : e.senderId || e.origin || "owner";
+    // idea-2837: once the owner has spoken in a turn the whole turn is theirs. A later agent relay / steer must not take it over,
+    // or the reply to the owner folds into the backstage group. Fail open: only a turn with no owner input stays agent-owned.
+    if (e.type === "input" && turnOwner !== "owner") turnOwner = e.owner === true ? "owner" : e.senderId || e.origin || "owner";
     const base = { timestamp: iso(e.ts), seqStart: e.seq, seqEnd: e.seq, ...(turnOwner ? { turnOwner } : {}) };
     const last = entries[entries.length - 1];
     switch (e.type) {
