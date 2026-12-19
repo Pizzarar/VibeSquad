@@ -12,3 +12,9 @@ nodes:
         sets: { inspected_bench: true }
       - text: Check the log.
         to: dlg.log#missing
+      - text: Light the beacon.
+        requires: { flags: { has_oil: true } }
+        to: lit
+  lit:
+    text: The beacon blazes over the bay.
+    end: true
