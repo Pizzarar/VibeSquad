@@ -184,3 +184,42 @@ test('usa-132 r3: real teams named pinned/plugins count; team-log rows use file 
   const u = getUsage({ home: h, git: () => '', usageReview: { suppressSchedule: true }, now: () => NOW });
   assert.equal(u.lifecyclePerDay.rows.reduce((n, r) => n + r.leadHandoffs, 0), 3);
 });
+
+const sumHandoffs = (h, opts = {}) => {
+  clearUsageCache();
+  const u = getUsage({ home: h, git: () => '', usageReview: { suppressSchedule: true }, now: () => NOW, ...opts });
+  return u.lifecyclePerDay.rows.reduce((n, r) => n + r.leadHandoffs, 0);
+};
+
+test('usa-132 r4: registered quickstart counts; unregistered t excluded; pinned/plugins count', () => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  const iso = (ms) => new Date(ms).toISOString();
+  const mk = (agent) => ({ ts: iso(at(1, 1)), agent, lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['rn-a'] });
+  for (const t of ['quickstart', 't', 'pinned', 'plugins']) {
+    fs.mkdirSync(path.join(h, 'teams', t), { recursive: true });
+    fs.writeFileSync(path.join(h, 'teams', t, 'log.jsonl'), line(mk('a-' + t)));
+  }
+  fs.writeFileSync(path.join(h, 'teams.json'), JSON.stringify({ teams: [{ id: 'quickstart' }] }));
+  assert.equal(sumHandoffs(h), 3); // quickstart (registered) + pinned + plugins; t excluded
+});
+
+test('usa-132 r4: team-log row stamped team:t is owned by its directory (pooled=1, site=1, t=0)', () => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'teams', 'site'), { recursive: true });
+  fs.writeFileSync(path.join(h, 'teams', 'site', 'log.jsonl'), line({ ts: new Date(at(1, 1)).toISOString(), agent: 's1', lane: 'l', type: 'handoff', text: 'lead a -> b', refs: ['rn-a'], team: 't' }));
+  assert.equal(sumHandoffs(h), 1);
+  assert.equal(sumHandoffs(h, { squad: 'site' }), 1);
+  assert.equal(sumHandoffs(h, { squad: 't' }), 0);
+});
+
+test('usa-132 r4: vs-test-tmp excluded only as a whole path segment', () => {
+  const h = tmp();
+  fs.mkdirSync(path.join(h, 'runner', 'agents'), { recursive: true });
+  fs.mkdirSync(path.join(h, 'teams', 'real'), { recursive: true });
+  const mk = (agent, ref) => line({ ts: new Date(at(1, 1)).toISOString(), agent, lane: 'l', type: 'handoff', text: 'lead a -> b', refs: [ref] });
+  fs.writeFileSync(path.join(h, 'teams', 'real', 'log.jsonl'),
+    mk('doc', 'docs/PLAN_vs-test-tmp-migration.md') + mk('fx', '/home/x/.cache/vs-test-tmp/x') + mk('win', 'C:\\u\\vs-test-tmp\\x'));
+  assert.equal(sumHandoffs(h), 1); // only the doc-name ref survives
+});
