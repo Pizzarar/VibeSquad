@@ -797,7 +797,9 @@ export function useDecisionScope(views: TeamView[], folders: FolderDef[], initia
   const portfolioItems = useMemo(() => filterDecisionItems(items, visibleSquadIds(savedPills.all)), [items, savedPills]);
   const visibleItems = useMemo(() => initialProject ? filterDecisionItems(items, visibleIds) : portfolioItems,
     [items, visibleIds, initialProject, portfolioItems]);
-  return { overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems };
+  const waitingProposals = [...visibleIds].reduce((n, id) => n + (proposalCounts[id] ?? 0), 0);
+  const totalProposals = Object.values(proposalCounts).reduce((n, count) => n + count, 0);
+  return { overrides, updateOverrides, pills, visibleIds, visibleItems, portfolioItems, waitingProposals, totalProposals };
 }
 
 export function useDecisionRefresh(): void {
@@ -1669,23 +1671,28 @@ export function WorkspaceTitle({ id, children }: { id: string; children: React.R
   );
 }
 
-export function DecisionDeskWorkspace({ attention, centerTitle, children, selected }: {
+export function DecisionDeskWorkspace({ active, attention, centerTitle, children, selected }: {
+  active: boolean;
   attention: React.ReactNode;
   centerTitle: string;
   children: React.ReactNode;
   selected: React.ReactNode;
 }) {
   return (
-    <div className="boring-decision-desk shell-v2-workspace" data-testid="shell-v2-workspace">
-      <section className="shell-v2-column" aria-labelledby="shell-v2-attention-title">
-        <WorkspaceTitle id="shell-v2-attention-title">Needs you</WorkspaceTitle>
-        <div className="shell-v2-attention-body">{attention}</div>
+    // Keep the workspace subtree mounted as the frame adds or removes its columns.
+    <div className={active ? "boring-decision-desk shell-v2-workspace" : "boring-frame-content"}
+      data-testid={active ? "shell-v2-workspace" : undefined}>
+      <section className={active ? "shell-v2-column" : "boring-frame-content"}
+        aria-labelledby={active ? "shell-v2-attention-title" : undefined}>
+        {active && <WorkspaceTitle id="shell-v2-attention-title">Needs you</WorkspaceTitle>}
+        <div className={active ? "shell-v2-attention-body" : "boring-frame-content"}>{attention}</div>
       </section>
-      <section className="shell-v2-column shell-v2-center" aria-labelledby="shell-v2-center-title">
-        <WorkspaceTitle id="shell-v2-center-title">{centerTitle}</WorkspaceTitle>
+      <section className={active ? "shell-v2-column shell-v2-center" : "boring-frame-content"}
+        aria-labelledby={active ? "shell-v2-center-title" : undefined}>
+        {active && <WorkspaceTitle id="shell-v2-center-title">{centerTitle}</WorkspaceTitle>}
         {children}
       </section>
-      {selected}
+      {active && selected}
     </div>
   );
 }
@@ -1710,7 +1717,7 @@ export function BoringDecisionDesk({
   inWorkspace?: boolean;
 }) {
   const store = useSyncExternalStore(subscribeStore, () => storeState, () => storeState);
-  const { overrides, updateOverrides, pills, visibleIds, visibleItems } = scope;
+  const { overrides, updateOverrides, pills, visibleIds, visibleItems, waitingProposals, totalProposals } = scope;
   const [deferredOpen, setDeferredOpen] = useState(false);
   const [staged, setStaged] = useState<Record<string, StagedChoice>>({});
   const [note, setNote] = useState("");
@@ -1789,10 +1796,7 @@ export function BoringDecisionDesk({
   }, []);
 
   const presetState = useMemo(() => decisionFilterPresetState(pills.all), [pills.all]);
-  const proposalCounts = useProposalCounts();
   const proposalStatus = useProposalStatus();
-  const waitingProposals = [...visibleIds].reduce((n, id) => n + (proposalCounts[id] ?? 0), 0);
-  const totalProposals = Object.values(proposalCounts).reduce((n, c) => n + c, 0);
   const hiddenProposals = Math.max(0, totalProposals - waitingProposals);
   const summaryText = (() => {
     const base = visibleItems.length === 0 && store.items.length > 0 ? "0 open in selected projects" : decisionSummary(visibleItems);

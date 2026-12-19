@@ -161,7 +161,7 @@ export function doneRecently(finished: NeedsYouRow[], logs: DoneLog[], limit = R
  * `sidebarMenu` (Psycho left sidebar, default false = Normal markup unchanged): the hover `⋯` menu drops role="menu"/"menuitem", because the
  * always-mounted hidden menu would match SKY_ESC_POPOVER_SELECTOR (`[role='menu']`) and make an open sky takeover ignore Esc.
  */
-export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean }) {
+export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: injected, sidebarMenu = false, showEveryRow = false, showVignette = false, decisionCount }: { views: TeamView[]; onOpen: (row: NeedsYouRow) => void; now: number; rows?: NeedsYouRow[]; logs?: DoneLog[]; sidebarMenu?: boolean; showEveryRow?: boolean; showVignette?: boolean; decisionCount?: number }) {
   const [busy, setBusy] = useState<string | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
@@ -179,6 +179,7 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
   const all = suppliedRows ?? needsYouRows(views, now);
   // Finished work is not a request: it lists under Done recently, so the count always equals the rows above it.
   const rows = all.filter((r) => isCountedAttention(r.item));
+  const count = rows.length + (decisionCount ?? 0);
   const finished = all.filter((r) => r.item.kind === "finished");
   const shown = showEveryRow || showAll ? rows : rows.slice(0, NEEDS_YOU_VISIBLE);
   const done = doneRecently(finished, injected ?? fetched, RECENT_DONE_VISIBLE, now, views);
@@ -206,14 +207,14 @@ export function BoringInbox({ views, onOpen, now, rows: suppliedRows, logs: inje
   return (
     <section className="boring-needs-you" data-testid="boring-needs-you" aria-label="Needs you">
       <div className="boring-section-label boring-needs-head">
-        <span title="Permissions, errors and stalls. Decisions live in Decisions.">Needs you</span>
-        {rows.length > 0 && <span className="badge boring-badge" data-testid="boring-needs-you-count">{rows.length}</span>}
+        <span title={decisionCount === undefined ? "Permissions, errors and stalls. Decisions live in Decisions." : "Permissions, errors, stalls and decisions."}>Needs you</span>
+        {count > 0 && <span className="badge boring-badge" data-testid="boring-needs-you-count">{count}</span>}
         <kbd className="boring-kbd" title="Open the top NEEDS YOU agent">Ctrl+J</kbd>
       </div>
       {err && <div className="boring-needs-err" role="alert">{err}</div>}
-      {rows.length === 0 ? (
+      {count === 0 ? (
         <>{showVignette && <span className="shell-v2-slot-vignette" data-weird-slot="vignette" aria-hidden="true" />}<p className="boring-muted" data-testid="boring-needs-you-empty">All clear. Nobody needs you.</p></>
-      ) : (
+      ) : rows.length > 0 && (
         <ul className="boring-needs-rows">
           {shown.map((r) => {
             const { item } = r;

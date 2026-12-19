@@ -23,6 +23,8 @@ import { loadTeamsRegistry } from '../server/identity.mjs';
 import { budgetPool, checkPoolBudget } from '../server/provider-budget.mjs';
 import { Runner, identityOf, sanitizeSource, agentMay, crossSquadInput, protectedMetaIn, spawnMetaForAgent } from './runner.mjs';
 import { FOLD_INDEX_FILE } from './fold-index.mjs';
+import { SEAT_PROMPT_FIELD, SEAT_SECURITY, isSeatTranscript, redactSeatEvent } from './seat-transcript.mjs';
+import { isTextOnlyAgent } from './adapters/claude.mjs';
 import { createChildLedger, sweepOrphans } from './children.mjs';
 import { setChildLedger } from './spawn.mjs';
 import { createDevServerReaper } from './reap.mjs';
@@ -32,6 +34,9 @@ import { buildHealthLiveDiag, createHealthSnapshotCache } from './health-diag.mj
 
 export const MAX_BODY_BYTES = 1024 * 1024;
 export const MAX_INPUT_BYTES = 24 * 1024 * 1024; // /input carries base64 image attachments
+// @Dra M3b fix5 L1: a seat's status record as an agent caller sees it: the exit event (a failed run's `error` string) is
+// scrubbed like a log event; meta/usage/status carry no transcript text.
+const seatStatusFor = (s) => (s && isSeatTranscript(s) && s.exit && typeof s.exit === 'object' ? { ...s, exit: redactSeatEvent(s.exit) } : s);
 const SSE_SKIP = new Set(['stderr', 'raw']); // noisy, never rendered
 const SSE_HEARTBEAT_MS = 15000;
 // idea-870: live entry statuses POST /restart-gate counts as busy beside an open turn (the VS server's runnerBusy RUNNING set).
@@ -181,7 +186,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         const procs = await getHealthProcs();
         const diag = buildHealthLiveDiag(runner, { heldAgents, heldWork, procs });
         // drain: { since, until, reason } while a `vs restart` refuses new background work (ideas 198 + 186), else null.
-        return json(res, 200, { ok: true, live: runner.live.size, running, quiet, held: heldAgents.length, heldAgents, heldWork, critical, ...diag, drain: runner.drainState?.() ?? null, bootFoldMs: runner.bootFoldReport?.() ?? null, pid: process.pid, hash, ...loopLagStats() });
+        return json(res, 200, { ok: true, live: runner.live.size, running, quiet, held: heldAgents.length, heldAgents, heldWork, critical, ...diag, drain: runner.drainState?.() ?? null, bootFoldMs: runner.bootFoldReport?.() ?? null, pid: process.pid, hash, seatSecurity: SEAT_SECURITY, ...loopLagStats() });
       }
       if (req.method === 'GET' && parts[0] === 'write-seq' && parts.length === 1) return json(res, 200, { boot: writes.boot, seq: writes.seq });
       if (parts[0] === 'drain' && parts.length === 1 && (req.method === 'POST' || req.method === 'DELETE')) {
@@ -274,18 +279,30 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
             return forbid(res, `${caller.id}: spawn via the VS server (POST /__vibesquad/runner/spawn); the runner refuses an agent-only POST /agents`);
           }
           const b = await readBody(req);
+          // @Dra seat fix H1: a mock seat's prompt arrives as `seatPrompt` (seat-transcript.mjs SEAT_SECURITY). Taken only for a
+          // text-only seat record from the admin (never an agent caller, never next to a plain prompt); the answer echoes the
+          // capability so the server knows this runner, not a stale one, holds the prompt.
+          let seat = false;
+          if (b && Object.prototype.hasOwnProperty.call(b, SEAT_PROMPT_FIELD)) {
+            if (isAgent || typeof b[SEAT_PROMPT_FIELD] !== 'string' || !b[SEAT_PROMPT_FIELD] || b.prompt
+              || !isSeatTranscript(b.meta) || !isTextOnlyAgent(b.meta ?? {})) return json(res, 400, { error: 'seatPrompt needs an admin text-only seat create with no prompt' });
+            b.prompt = b[SEAT_PROMPT_FIELD];
+            delete b[SEAT_PROMPT_FIELD];
+            seat = true;
+          }
           // An agent spawn gets the caller's team + parent stamped and its role checked (never silently downgraded): see spawnMetaForAgent.
           if (isAgent) b.meta = spawnMetaForAgent(caller, b.meta ?? {}, { laneHasLiveLead: (team, lane) => runner.laneHasLiveLead(team, lane) });
           const model = b.meta?.model ?? b.model;
           const pool = budgetPool(b.provider, model);
           if (pool) await checkPoolBudget(pool, runner.budgetHome, model);
           const nid = runner.create(b);
-          return json(res, 201, { id: nid, ...runner.queuePosition(nid) }); // over a turn cap it queues and answers at once
+          return json(res, 201, { id: nid, ...runner.queuePosition(nid), ...(seat ? { seatSecurity: SEAT_SECURITY } : {}) }); // over a turn cap it queues and answers at once
         }
         if (req.method === 'GET') {
           if (url.searchParams.get('full') !== '1') return json(res, 200, { ids: runner.list() });
           const writeSeq = { boot: writes.boot, seq: writes.seq }; // taken before the scan: every write it counts is in the answer
-          const all = await runner.statusAllAsync(); // async: yields between slices so a full scan never stalls POST /agents
+          const scanned = await runner.statusAllAsync(); // async: yields between slices so a full scan never stalls POST /agents
+          const all = isAgent ? { ...scanned, agents: scanned.agents.map(seatStatusFor) } : scanned; // @Dra M3b fix5 L1
           // archived=0: leave archived records out (most of a long-lived roster). Serialising them here and parsing them in the
           // VS server on every roster read stalled the server's event loop (unit-loop-stall). `ids` stays complete.
           return json(res, 200, url.searchParams.get('archived') === '0' ? { ids: all.ids, agents: all.agents.filter((a) => !a.archivedAt), writeSeq } : { ...all, writeSeq });
@@ -294,7 +311,7 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
       const id = parts[1];
       if (parts.length === 2 && req.method === 'GET') {
         const s = runner.status(id);
-        return s ? json(res, 200, s) : json(res, 404, { error: 'no such agent' });
+        return s ? json(res, 200, isAgent ? seatStatusFor(s) : s) : json(res, 404, { error: 'no such agent' });
       }
       if (parts[2] === 'timeline' && req.method === 'GET') {
         if (!runner.store.exists(id)) return json(res, 404, { error: 'no such agent' });
@@ -308,7 +325,16 @@ export function createServer(runner, { token, maxBodyBytes = MAX_BODY_BYTES, max
         const events = types
           ? await runner.store.readAsync(id, after, Infinity, undefined, (e) => e.type === types && e.seq < until)
           : await runner.timelineAsync(id, after, Number.isFinite(until) ? Math.min(limit, Math.max(0, until - after)) : limit);
-        return json(res, 200, { events, from: after, total, next: events.length ? events[events.length - 1].seq + 1 : after });
+        // @Dra M3b fix2 H1: a mock seat's transcript is owner-only; a verified agent caller reads a scrubbed stub (the VS
+        // server, admin, applies the owner check for its own callers: server/runner-api.mjs).
+        // @Dra M3b fix5 H1: every caller (admin included) is told the log is a seat's (`seat: true`), so the VS server's
+        // RunnerBackend.fetchAgentTimeline stubs it for every non-owner reader without a second record read. An unreadable
+        // fold reads as a seat (fail closed).
+        let seat = true;
+        try { seat = isSeatTranscript(runner.status(id)); } catch { /* fail closed */ }
+        const next = events.length ? events[events.length - 1].seq + 1 : after;
+        if (isAgent && seat) return json(res, 200, { events: events.map(redactSeatEvent), from: after, total, next, redacted: true, seat: true });
+        return json(res, 200, { events, from: after, total, next, ...(seat ? { seat: true } : {}) });
       }
       if (parts[2] === 'input' && req.method === 'POST') {
         const b = await readBody(req, maxInputBytes);

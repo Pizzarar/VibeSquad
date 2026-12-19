@@ -132,6 +132,38 @@ const paneIn = (s: PanesState, id: string): Pane | null =>
 
 export const paneOfAgent = (id: string): Pane => paneIn(state, id) ?? state.activePane;
 
+// Virtual tabs share the pane routing vocabulary with agents. Match the longest
+// prefix first so a nested route can reserve its own payload.
+type TabKind = {
+  kind: string;
+  prefix: string;
+  field: "screenId" | "artifactId" | "stationId";
+};
+
+const tabKinds = new Map<string, TabKind>();
+export function registerTabKind(route: TabKind) {
+  tabKinds.set(route.prefix, route);
+}
+
+export function resolveTabKind(id: string | null) {
+  if (!id) return null;
+  const route = [...tabKinds.values()]
+    .sort((a, b) => b.prefix.length - a.prefix.length)
+    .find(({ prefix }) => id.startsWith(prefix));
+  if (!route || id.length === route.prefix.length) return null;
+  return { kind: route.kind, [route.field]: id.slice(route.prefix.length) } as {
+    kind: string; screenId?: string; artifactId?: string; stationId?: string;
+  };
+}
+
+registerTabKind({ kind: "station", prefix: "station:", field: "stationId" });
+registerTabKind({ kind: "wireframe", prefix: "wireframe:", field: "screenId" });
+registerTabKind({ kind: "wireframe", prefix: "wireframe:mock:", field: "artifactId" });
+
+export function activeTabId(panes: PanesState) {
+  return panes[panes.activePane === "right" && panes.split ? "rightActiveId" : "leftActiveId"];
+}
+
 let state: PanesState = load();
 const listeners = new Set<() => void>();
 
@@ -162,7 +194,7 @@ function commit(next: PanesState, touched: (string | null)[] = []) {
 /** After a restore, drop tabs whose agent is gone or archived so no pane sits on a ghost. */
 export function pruneRestoredTabs(live: (id: string) => boolean) {
   const { leftTabs, rightTabs, leftActiveId, rightActiveId, split, activePane } = state;
-  const pruned = pruneView({ leftTabs, rightTabs, leftActiveId, rightActiveId, split, activePane }, (id) => !restoredIds.has(id) || live(id));
+  const pruned = pruneView({ leftTabs, rightTabs, leftActiveId, rightActiveId, split, activePane }, (id) => !restoredIds.has(id) || !!resolveTabKind(id) || live(id));
   // Nothing shown (R5-4: ?team= beat the saved pane) stays nothing shown: pruning never promotes a leftover tab.
   const p = {
     ...pruned,

@@ -13,7 +13,7 @@ process.env.VIBESQUAD_TEAMS_FILE = join(home, "teams.json");
 for (const key of ["VS_AGENT_ID", "VS_AGENT_TOKEN", "PASEO_AGENT_ID", "VS_TEAM", "VS_LANE", "VS_ROLE", "VIBESQUAD_IGNORE_HOME_TEAMS"]) delete process.env[key];
 writeFileSync(join(home, "teams.json"), JSON.stringify({ teams: [{ id: "game", name: "Game", paths: [], lanes: [] }] }));
 
-const { createVibesquadMiddleware } = await import("../server/vibesquad-api.mjs");
+const { createVibesquadMiddleware, isGatedRead } = await import("../server/vibesquad-api.mjs");
 const { getLocalToken } = await import("../server/auth.mjs");
 const owner = { "x-vibesquad-token": getLocalToken() };
 const agent = { "x-vs-agent-id": "lead1", "x-vs-agent-token": "token-lead1" };
@@ -69,6 +69,31 @@ test("non-owner (verified lead agent, no credentials) is refused", async () => {
   assert.equal((await req(agent, "", { project: "game", html: html("x") })).status, 403);
   assert.equal((await req(agent, "/mock_zzzzzz_aaaaaa?project=game")).status, 403);
   assert.ok([401, 403].includes((await req({}, "", { project: "game", html: html("x") })).status));
+});
+
+test("L1: mock-artifacts GETs are gated reads (unknown callers never reach the handler)", async () => {
+  for (const p of ["/__vibesquad/mock-artifacts", "/__vibesquad/mock-artifacts/mock_abc123_aabbcc", "/__vibesquad/mock-artifacts/mock_abc123_aabbcc/versions"]) {
+    assert.equal(isGatedRead(p, p + "?project=game"), true, p);
+  }
+  assert.equal(isGatedRead("/__vibesquad/mock-artifactsx", "/__vibesquad/mock-artifactsx"), false);
+  const r = await req({}, "/mock_zzzzzz_aaaaaa?project=game");
+  assert.equal(r.status, 403); assert.equal(r.data.readOnly, true, JSON.stringify(r.data));
+});
+test("L2: a declared Content-Length over 600 KiB is 413 before the body is read", async () => {
+  const { request } = await import("node:http");
+  const port = server.address().port;
+  for (const route of ["", "/from-spec", "/mock_abc123_aabbcc/riff"]) {
+    const status = await new Promise((resolve, reject) => {
+      const r = request({ host: "127.0.0.1", port, method: "POST", path: "/__vibesquad/mock-artifacts" + route,
+        headers: { ...owner, "content-type": "application/json", "content-length": String(600 * 1024 + 1) } }, res => { res.resume(); resolve(res.statusCode); });
+      r.on("error", e => (e.code === "ECONNRESET" || e.code === "EPIPE" ? null : reject(e)));
+      r.write("{"); // never send the declared body
+    });
+    assert.equal(status, 413, route);
+  }
+  // a normal-size owner post still passes the pre-check
+  const ok = await req(owner, "", { project: "game", html: html("fits") });
+  assert.equal(ok.status, 201);
 });
 test("create/list/get keep the title (not stripped as an internal body key)", async () => {
   const c = await req(owner, "", { project: "game", html: html("t"), title: "Settings" });

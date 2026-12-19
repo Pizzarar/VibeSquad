@@ -1,0 +1,373 @@
+// Wireframe station logic (@Dra U2): pure grid math, snap, pockets, export/import, reducer with undo, persistence.
+// No DOM, no React. Ports STR_WF from the stations mock (ARCH, STEER, pockets, firstFit, pullInto, wfBrief, wfJSON).
+import { GRID_STEER, validateWireframeGrid, type GridKind, type GridSteer, type WireframeGrid } from "./wireframeGrid";
+import { WIREFRAME_SAMPLES, sampleById } from "./wireframeSamples";
+
+export type Box = { id: string; title: string; kind: GridKind; x: number; y: number; w: number; h: number; intent: string; steer: GridSteer[]; /** Kebab-case screen of a block-tree spec that refines this box (wireframeGrid GridBox.screenId). */ screenId?: string };
+export type Rect = { x: number; y: number; w: number; h: number };
+export type Riff = { id: string; model: string; name: string; note: string; boxes: Box[] };
+/** A saved layout. name/cols/rows ride with the boxes so an import into another grid size restores whole. */
+export type Version = { v: number; label: string; boxes: Box[]; name: string; cols: number; rows: number; riffs?: Riff[] };
+export type ScreenData = { name: string; cols: number; rows: number; boxes: Box[]; versions: Version[]; riffs: Riff[]; pinned: boolean; ver: number | null };
+
+/** Box kinds as the stamp palette: [kind, label, default w, default h, colour token]. Mock ARCH order. */
+export const ARCH: readonly (readonly [GridKind, string, number, number, string])[] = [
+  ["nav", "Nav rail", 4, 10, "violet"], ["tabs", "Tabs", 12, 2, "violet"], ["topbar", "Top bar", 24, 2, "violet"], ["list", "List", 6, 8, "cyan"],
+  ["cards", "Cards", 8, 5, "cyan"], ["form", "Form, toggles", 8, 5, "mint"], ["chat", "Chat", 6, 7, "mint"], ["actions", "Action bar", 10, 2, "mint"],
+  ["metrics", "Metrics", 8, 4, "amber"], ["cmd", "Command strip", 10, 2, "amber"], ["stage", "Stage", 10, 8, "coral"], ["rough", "Rough idea", 6, 4, "muted"],
+];
+export const archOf = (k: string) => ARCH.find((a) => a[0] === k) ?? ARCH[ARCH.length - 1];
+export const STEER: readonly GridSteer[] = GRID_STEER;
+export const MIN_SIZE = 2;
+export const POCKET_MIN_W = 3;
+export const POCKET_MIN_H = 2;
+export const POCKET_MAX = 4;
+
+const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
+
+// ---------- grid math ----------
+
+/** Grid cell under a pointer, clamped inside the grid. Cell = snap unit. */
+export function cellAt(clientX: number, clientY: number, rect: { left: number; top: number; width: number; height: number }, cols: number, rows: number): [number, number] {
+  if (rect.width <= 0 || rect.height <= 0) return [0, 0];
+  return [clamp(Math.floor(((clientX - rect.left) / rect.width) * cols), 0, cols - 1), clamp(Math.floor(((clientY - rect.top) / rect.height) * rows), 0, rows - 1)];
+}
+
+/** Fit a cols:rows grid into a wrapper (after padding), keeping the aspect ratio. Mock wfSize. */
+export function fitSize(wrapW: number, wrapH: number, cols: number, rows: number): { width: number; height: number } {
+  const W = wrapW - 16, H = wrapH - 16, r = cols / rows;
+  let wd = W, ht = W / r;
+  if (ht > H) { ht = H; wd = H * r; }
+  return { width: Math.max(120, Math.floor(wd)), height: Math.max(80, Math.floor(ht)) };
+}
+
+export type DragMode = "move" | "size" | "draw";
+/** The rect a drag produces. move/size use the box's origin rect `o`; draw uses the two corner cells. Snapped and clamped. */
+export function dragRect(mode: DragMode, o: Rect, c0: readonly [number, number], c: readonly [number, number], cols: number, rows: number): Rect {
+  const dx = c[0] - c0[0], dy = c[1] - c0[1];
+  if (mode === "move") return { x: clamp(o.x + dx, 0, cols - o.w), y: clamp(o.y + dy, 0, rows - o.h), w: o.w, h: o.h };
+  if (mode === "size") {
+    const wMax = Math.max(1, cols - o.x), hMax = Math.max(1, rows - o.y); // never past the edge from the existing origin
+    return { x: o.x, y: o.y, w: clamp(o.w + dx, Math.min(MIN_SIZE, wMax), wMax), h: clamp(o.h + dy, Math.min(MIN_SIZE, hMax), hMax) };
+  }
+  return { x: Math.min(c[0], c0[0]), y: Math.min(c[1], c0[1]), w: Math.abs(dx) + 1, h: Math.abs(dy) + 1 };
+}
+export const drawOk = (r: Rect) => r.w >= MIN_SIZE && r.h >= MIN_SIZE;
+
+/** Keyboard on a focused box: arrows move one cell, shift+arrows resize, Delete/Backspace deletes. Null if not ours. */
+export type KeyEdit = { type: "rect"; rect: Rect } | { type: "delete" };
+export function keyEdit(key: string, shift: boolean, o: Rect, cols: number, rows: number): KeyEdit | null {
+  if (key === "Delete" || key === "Backspace") return { type: "delete" };
+  const d: Record<string, [number, number]> = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+  const v = d[key]; if (!v) return null;
+  const z: readonly [number, number] = [0, 0];
+  return { type: "rect", rect: dragRect(shift ? "size" : "move", o, z, v, cols, rows) };
+}
+
+/** The pointer-snap rect: the grid's inner box, border excluded (the phone frame has a 7px border; boxes are placed inside it). */
+export function innerRect(r: { left: number; top: number; width: number; height: number }, el: { clientLeft: number; clientTop: number; clientWidth: number; clientHeight: number }) {
+  return { left: r.left + el.clientLeft, top: r.top + el.clientTop, width: el.clientWidth || r.width, height: el.clientHeight || r.height };
+}
+/** A dragged stamp's kind, or null when the dropped text is not one of ours. */
+export const stampKind = (text: string): GridKind | null => (text.startsWith("stamp:") ? ARCH.find((a) => a[0] === text.slice(6))?.[0] ?? null : null);
+/** What Copy of the spec JSON is allowed to ship: the export of these boxes, run through the validator. */
+export const specErrors = (name: string, cols: number, rows: number, boxes: readonly Box[]): string[] => validateWireframeGrid(toGrid(name, cols, rows, boxes)).errors;
+export const boxesLabel = (n: number) => `${n} box${n === 1 ? "" : "es"}`;
+
+export const overlapIds = (bs: readonly Box[]): Set<string> => {
+  const s = new Set<string>();
+  bs.forEach((a, i) => bs.forEach((b, j) => { if (i < j && a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h) { s.add(a.id); s.add(b.id); } }));
+  return s;
+};
+
+function occ(cols: number, rows: number, boxes: readonly Rect[]): number[][] {
+  const g = Array.from({ length: rows }, () => Array<number>(cols).fill(0));
+  boxes.forEach((b) => { for (let y = Math.max(0, b.y); y < Math.min(rows, b.y + b.h); y++) for (let x = Math.max(0, b.x); x < Math.min(cols, b.x + b.w); x++) g[y][x]++; });
+  return g;
+}
+
+/** Empty rectangles at least 3x2, largest-first scan order as the mock (row-major), capped at 4. */
+export function pockets(cols: number, rows: number, boxes: readonly Rect[]): Rect[] {
+  const g = occ(cols, rows, boxes), seen = g.map((r) => r.map(() => false)), out: Rect[] = [];
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+    if (g[y][x] || seen[y][x]) continue;
+    let w = 0; while (x + w < cols && !g[y][x + w] && !seen[y][x + w]) w++;
+    let h = 1; while (y + h < rows && Array.from({ length: w }, (_, i) => i).every((i) => !g[y + h][x + i] && !seen[y + h][x + i])) h++;
+    for (let yy = y; yy < y + h; yy++) for (let xx = x; xx < x + w; xx++) seen[yy][xx] = true;
+    if (w >= POCKET_MIN_W && h >= POCKET_MIN_H) out.push({ x, y, w, h });
+  }
+  return out.slice(0, POCKET_MAX);
+}
+
+/** Percent of the grid the boxes use (overlap double counts, like the mock). */
+export const usedPct = (cols: number, rows: number, boxes: readonly Rect[]) => Math.min(100, Math.round(boxes.reduce((t, b) => t + b.w * b.h, 0) / (cols * rows) * 100));
+
+/** First empty spot for a w×h box (row-major), else the first pocket, else the origin. */
+export function firstFit(cols: number, rows: number, boxes: readonly Rect[], w: number, h: number): Rect {
+  w = Math.min(w, cols); h = Math.min(h, rows);
+  const g = occ(cols, rows, boxes);
+  for (let y = 0; y + h <= rows; y++) for (let x = 0; x + w <= cols; x++) {
+    let ok = true;
+    for (let yy = y; yy < y + h && ok; yy++) for (let xx = x; xx < x + w; xx++) if (g[yy][xx]) { ok = false; break; }
+    if (ok) return { x, y, w, h };
+  }
+  const p = pockets(cols, rows, boxes)[0];
+  return p ?? { x: 0, y: 0, w, h };
+}
+
+/** Stretch the box that touches a pocket into it. Mutates the box in `boxes`; returns it, or null if none lines up. */
+export function pullInto(boxes: Box[], p: Rect): Box | null {
+  const cand = boxes.find((b) => b.x + b.w === p.x && b.y <= p.y && b.y + b.h >= p.y + p.h) || boxes.find((b) => b.y + b.h === p.y && b.x <= p.x && b.x + b.w >= p.x + p.w)
+    || boxes.find((b) => b.x === p.x + p.w && b.y <= p.y && b.y + b.h >= p.y + p.h) || boxes.find((b) => b.y === p.y + p.h && b.x <= p.x && b.x + b.w >= p.x + p.w)
+    || boxes.find((b) => (b.x + b.w === p.x || b.x === p.x + p.w) && b.y < p.y + p.h && p.y < b.y + b.h) || boxes.find((b) => (b.y + b.h === p.y || b.y === p.y + p.h) && b.x < p.x + p.w && p.x < b.x + b.w);
+  if (!cand) return null;
+  if (cand.x + cand.w === p.x) cand.w += p.w; else if (cand.x === p.x + p.w) { cand.x = p.x; cand.w += p.w; }
+  else if (cand.y + cand.h === p.y) cand.h += p.h; else { cand.y = p.y; cand.h += p.h; }
+  return cand;
+}
+
+// ---------- export / import ----------
+
+export function toGrid(name: string, cols: number, rows: number, boxes: readonly Box[]): WireframeGrid {
+  return { screen: name || "Screen", grid: [cols, rows], boxes: boxes.map((b) => ({ title: b.title.trim() || "Box", kind: b.kind, x: b.x, y: b.y, w: b.w, h: b.h, intent: b.intent, steer: [...b.steer], ...(b.screenId ? { screenId: b.screenId } : null) })) };
+}
+/** Spec JSON, exactly the mock's wfJSON (1-space indent). Passes validateWireframeGrid when the screen has at least one box. */
+export const exportJSON = (name: string, cols: number, rows: number, boxes: readonly Box[]) => JSON.stringify(toGrid(name, cols, rows, boxes), null, 1);
+
+/** Agent brief text, the mock's wfBrief. */
+export function exportBrief(name: string, cols: number, rows: number, boxes: readonly Box[]): string {
+  const lines = boxes.slice().sort((a, b) => a.y - b.y || a.x - b.x).map((b, i) =>
+    `${i + 1}. ${b.title} (${archOf(b.kind)[1].toLowerCase()}): columns ${b.x + 1}–${b.x + b.w}, rows ${b.y + 1}–${b.y + b.h}.${b.intent ? " " + b.intent : ""}${b.steer.length ? " Steer: " + b.steer.join(", ").toLowerCase() + "." : ""}`);
+  const pk = pockets(cols, rows, boxes);
+  return `Screen: ${name} (${cols === 12 ? "phone" : "desktop"}, ${cols} × ${rows} grid). This is the direction, not a pixel spec. Keep the boxes where they are and fill them with the cockpit’s parts.\n` + lines.join("\n") +
+    (pk.length ? `\nEmpty space to use or explain: ${pk.map((p) => `columns ${p.x + 1}–${p.x + p.w}, rows ${p.y + 1}–${p.y + p.h}`).join("; ")}.` : "\nNo empty space left.");
+}
+
+function withIds(g: WireframeGrid): Box[] {
+  return g.boxes.map((b, i) => ({ id: `b${i + 1}`, title: b.title, kind: b.kind, x: b.x, y: b.y, w: b.w, h: b.h, intent: b.intent, steer: [...b.steer], ...(b.screenId ? { screenId: b.screenId } : null) }));
+}
+
+export type ImportResult = { ok: true; name: string; cols: number; rows: number; boxes: Box[] } | { ok: false; errors: string[] };
+/** Import path: JSON text (or object) in the export shape. Validated with validateWireframeGrid; nothing is applied on failure. */
+export function parseImport(input: unknown): ImportResult {
+  let g = input;
+  if (typeof input === "string") { try { g = JSON.parse(input); } catch (e) { return { ok: false, errors: [`invalid JSON: ${(e as Error).message}`] }; } }
+  const v = validateWireframeGrid(g);
+  if (!v.ok) return { ok: false, errors: v.errors };
+  const w = g as WireframeGrid;
+  return { ok: true, name: w.screen, cols: w.grid[0], rows: w.grid[1], boxes: withIds(w) };
+}
+
+// ---------- state, reducer, undo ----------
+
+export function sampleData(id: string): ScreenData {
+  const s = sampleById(id);
+  if (!s) return { name: id, cols: 24, rows: 16, boxes: [], versions: [], riffs: [], pinned: false, ver: null };
+  return { name: s.label, cols: s.grid.grid[0], rows: s.grid.grid[1], boxes: withIds(s.grid), versions: [], riffs: [], pinned: false, ver: null };
+}
+export const screenLabel = (id: string) => sampleById(id)?.label ?? id;
+export const sampleIds = () => WIREFRAME_SAMPLES.map((s) => s.id);
+
+export type State = { data: ScreenData; sel: string | null; past: ScreenData[]; toast: { n: number; msg: string } | null };
+export const initState = (data: ScreenData): State => ({ data, sel: data.boxes[0]?.id ?? null, past: [], toast: null });
+const HIST_MAX = 50;
+
+export type Action =
+  | { type: "select"; id: string | null }
+  | { type: "add"; kind: GridKind; id: string; at?: [number, number] }
+  | { type: "draw"; id: string; rect: Rect }
+  | { type: "setRect"; id: string; rect: Rect; verb: "Moved" | "Resized" }
+  | { type: "delete"; id: string }
+  | { type: "title"; id: string; value: string }
+  | { type: "kind"; id: string; value: GridKind }
+  | { type: "intent"; id: string; value: string }
+  | { type: "tag"; id: string; tag: GridSteer }
+  | { type: "fill"; index: number; id: string }
+  | { type: "pull"; index: number }
+  | { type: "save" }
+  | { type: "version"; v: number }
+  | { type: "adopt"; riffId: string }
+  | { type: "import"; name: string; cols: number; rows: number; boxes: Box[] }
+  | { type: "pin" }
+  | { type: "undo" }
+  | { type: "dismissToast" };
+
+export const freshId = (boxes: readonly Box[]): string => { const used = new Set(boxes.map((b) => b.id)); let n = boxes.length + 1; while (used.has(`u${n}`)) n++; return `u${n}`; };
+
+export function reduce(s: State, a: Action): State {
+  if (a.type === "select") return s.sel === a.id ? s : { ...s, sel: a.id };
+  if (a.type === "dismissToast") return s.toast ? { ...s, toast: null } : s;
+  if (a.type === "undo") {
+    if (!s.past.length) return s;
+    const data = s.past[s.past.length - 1];
+    return { data, past: s.past.slice(0, -1), sel: data.boxes.some((b) => b.id === s.sel) ? s.sel : null, toast: { n: (s.toast?.n ?? 0) + 1, msg: "Undone." } };
+  }
+  const d = clone(s.data); let sel = s.sel; let msg = "";
+  const box = (id: string) => d.boxes.find((b) => b.id === id);
+  const nextV = () => Math.max(0, ...d.versions.map((h) => h.v)) + 1; // loader guarantees safe, unique ids below MAX_SAFE_INTEGER
+  switch (a.type) {
+    case "add": {
+      const ar = archOf(a.kind); let r: Rect;
+      if (a.at) r = { x: Math.min(a.at[0], d.cols - Math.min(ar[2], d.cols)), y: Math.min(a.at[1], d.rows - Math.min(ar[3], d.rows)), w: Math.min(ar[2], d.cols), h: Math.min(ar[3], d.rows) };
+      else r = firstFit(d.cols, d.rows, d.boxes, ar[2], ar[3]);
+      d.boxes.push({ id: a.id, title: ar[1], kind: a.kind, ...r, intent: "", steer: [] }); sel = a.id; msg = `Added a ${ar[1].toLowerCase()} box.`; break;
+    }
+    case "draw": {
+      if (!drawOk(a.rect)) return s;
+      d.boxes.push({ id: a.id, title: "New box", kind: "rough", ...a.rect, intent: "", steer: [] }); sel = a.id; msg = `Drew a ${a.rect.w}×${a.rect.h} box. Name it and say what goes there.`; break;
+    }
+    case "setRect": {
+      const b = box(a.id); if (!b) return s;
+      const r = a.rect;
+      let x: number, y: number, w: number, h: number;
+      if (a.verb === "Resized") { x = clamp(r.x, 0, d.cols - 1); y = clamp(r.y, 0, d.rows - 1); w = clamp(r.w, 1, d.cols - x); h = clamp(r.h, 1, d.rows - y); } // resize keeps the origin
+      else { w = clamp(r.w, 1, d.cols); h = clamp(r.h, 1, d.rows); x = clamp(r.x, 0, d.cols - w); y = clamp(r.y, 0, d.rows - h); }
+      if (b.x === x && b.y === y && b.w === w && b.h === h) return { ...s, sel: a.id };
+      Object.assign(b, { x, y, w, h }); sel = a.id; msg = `${a.verb} “${b.title}” to ${b.w}×${b.h} at ${b.x + 1},${b.y + 1}.`; break;
+    }
+    case "delete": {
+      const b = box(a.id); if (!b) return s;
+      d.boxes.splice(d.boxes.indexOf(b), 1); if (sel === a.id) sel = null; msg = `Deleted “${b.title}”.`; break;
+    }
+    case "title": { const b = box(a.id); if (!b || b.title === a.value) return s; b.title = a.value; msg = `Renamed the box to “${a.value}”.`; if (!a.value) b.title = "Box"; break; }
+    case "kind": { const b = box(a.id); if (!b || b.kind === a.value) return s; b.kind = a.value; msg = `Box is now a ${archOf(a.value)[1].toLowerCase()}.`; break; }
+    case "intent": { const b = box(a.id); if (!b || b.intent === a.value) return s; b.intent = a.value; msg = "Intent saved on the box."; break; }
+    case "tag": {
+      const b = box(a.id); if (!b) return s; const on = b.steer.includes(a.tag);
+      b.steer = on ? b.steer.filter((t) => t !== a.tag) : [...b.steer, a.tag];
+      msg = on ? `Removed “${a.tag}”.` : `Tagged “${b.title}”: ${a.tag.toLowerCase()}.`; break;
+    }
+    case "fill": {
+      const p = pockets(d.cols, d.rows, d.boxes)[a.index]; if (!p) return s;
+      d.boxes.push({ id: a.id, title: "New box", kind: "rough", ...p, intent: "", steer: [] }); sel = a.id; msg = `Added a box in the ${p.w}×${p.h} empty space.`; break;
+    }
+    case "pull": {
+      const p = pockets(d.cols, d.rows, d.boxes)[a.index]; if (!p) return s;
+      const t = pullInto(d.boxes, p); if (!t) return { ...s, toast: { n: (s.toast?.n ?? 0) + 1, msg: "No box lines up with that space. Use + Box here instead." } };
+      sel = t.id; msg = `Stretched “${t.title}” into the empty space.`; break;
+    }
+    case "save": { const v = nextV(); d.versions.push({ v, label: "Saved by you", boxes: clone(d.boxes), name: d.name, cols: d.cols, rows: d.rows }); d.ver = v; msg = "Saved this layout as a version."; break; }
+    case "version": {
+      const h = d.versions.find((x) => x.v === a.v); if (!h) return s;
+      d.boxes = clone(h.boxes); d.name = h.name; d.cols = h.cols; d.rows = h.rows; if (h.riffs) d.riffs = clone(h.riffs); d.ver = h.v; if (!d.boxes.some((b) => b.id === sel)) sel = null; msg = `Flipped back to v${h.v}: ${h.label}.`; break;
+    }
+    case "adopt": {
+      const r = d.riffs.find((x) => x.id === a.riffId); if (!r) return s;
+      const v = nextV(); d.versions.push({ v, label: `Before ${r.model}’s riff`, boxes: clone(d.boxes), name: d.name, cols: d.cols, rows: d.rows });
+      d.boxes = clone(r.boxes); d.ver = v; sel = d.boxes[0]?.id ?? null; msg = `Using ${r.model}’s layout. Your old one is in Versions.`; break;
+    }
+    case "import": {
+      const v = nextV(); d.versions.push({ v, label: "Before import", boxes: clone(d.boxes), name: d.name, cols: d.cols, rows: d.rows, riffs: clone(d.riffs) });
+      if (a.cols !== d.cols || a.rows !== d.rows) d.riffs = []; // riffs are drawn on the old grid; the snapshot above keeps them for restore
+      d.name = a.name; d.cols = a.cols; d.rows = a.rows; d.boxes = clone(a.boxes); d.ver = v; sel = d.boxes[0]?.id ?? null; msg = `Imported ${boxesLabel(a.boxes.length)}. Your old layout is in Versions.`; break;
+    }
+    case "pin": d.pinned = !d.pinned; msg = d.pinned ? `Pinned ${d.name} as the layout. Agents build to these boxes now.` : "Layout unpinned."; break;
+  }
+  return { data: d, sel, past: [...s.past, s.data].slice(-HIST_MAX), toast: { n: (s.toast?.n ?? 0) + 1, msg } };
+}
+
+// ---------- persistence (localStorage v1; a server store is a later unit) ----------
+
+export const STORAGE_VERSION = 1;
+export const storageKey = (project: string, screenId: string) => `vibesquad.wireframe.v${STORAGE_VERSION}:${project}:${screenId}`;
+
+const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
+
+function cleanBoxes(v: unknown, cols: number, rows: number): Box[] | null {
+  if (!Array.isArray(v)) return null;
+  const ids = new Set<string>(); const out: Box[] = [];
+  for (const b of v) {
+    if (!isObj(b) || typeof b.id !== "string" || !b.id || ids.has(b.id)) return null;
+    ids.add(b.id);
+    out.push({ id: b.id, title: b.title as string, kind: b.kind as GridKind, x: b.x as number, y: b.y as number, w: b.w as number, h: b.h as number, intent: b.intent as string, steer: b.steer as GridSteer[], ...(b.screenId === undefined ? null : { screenId: b.screenId as string }) });
+  }
+  if (out.length) {
+    const g = { screen: "x", grid: [cols, rows], boxes: out.map(({ id: _id, ...rest }) => rest) };
+    if (!validateWireframeGrid(g).ok) return null;
+  }
+  return out;
+}
+
+function cleanRiffs(v: unknown, cols: number, rows: number): Riff[] | null {
+  if (!Array.isArray(v)) return null;
+  const out: Riff[] = [];
+  for (const r of v) {
+    if (!isObj(r) || typeof r.id !== "string" || typeof r.model !== "string" || typeof r.name !== "string" || typeof r.note !== "string") return null;
+    const rb = cleanBoxes(r.boxes, cols, rows); if (!rb) return null;
+    out.push({ id: r.id, model: r.model, name: r.name, note: r.note, boxes: rb });
+  }
+  return out;
+}
+
+/** True when a keyboard event target sits inside the station root (so document-level box keys ignore foreign controls). */
+export const inStation = (root: { contains(n: unknown): boolean } | null | undefined, t: unknown): boolean => !!root && !!t && root.contains(t);
+
+/** Parse stored text. Anything not exactly the v1 shape returns null (caller falls back to the sample). Never throws. */
+export function parseStored(text: string | null): ScreenData | null {
+  try { return parseStoredUnsafe(text); } catch { return null; }
+}
+const knownSize = (c: number, r: number) => (c === 24 && r === 16) || (c === 12 && r === 20);
+function parseStoredUnsafe(text: string | null): ScreenData | null {
+  if (!text) return null;
+  let j: unknown; try { j = JSON.parse(text); } catch { return null; }
+  if (!isObj(j) || j.v !== STORAGE_VERSION || !isObj(j.data)) return null;
+  const d = j.data;
+  if (typeof d.name !== "string" || !d.name.trim() || !Number.isInteger(d.cols) || !Number.isInteger(d.rows)) return null;
+  const cols = d.cols as number, rows = d.rows as number;
+  if (!knownSize(cols, rows)) return null;
+  const boxes = cleanBoxes(d.boxes, cols, rows); if (!boxes) return null;
+  if (!Array.isArray(d.versions) || !Array.isArray(d.riffs) || typeof d.pinned !== "boolean") return null;
+  const versions: Version[] = [];
+  const seenV = new Set<number>();
+  for (const h of d.versions) {
+    if (!isObj(h) || typeof h.label !== "string") return null;
+    // Unsafe, non-positive or duplicate ids cannot be addressed or allocated past safely: drop that snapshot only.
+    if (!Number.isSafeInteger(h.v) || (h.v as number) < 1 || (h.v as number) >= Number.MAX_SAFE_INTEGER || seenV.has(h.v as number)) continue;
+    const legacy = h.cols === undefined && h.rows === undefined;
+    const vn = h.name === undefined ? d.name : h.name;
+    if (typeof vn !== "string" || !vn.trim()) return null;
+    let vc: number, vr: number, hb: Box[] | null;
+    if (legacy) {
+      // The old writer stored no dims; the snapshot may be from the other known grid (cross-grid import). Try the active grid, then the other.
+      const cands: [number, number][] = [[cols, rows], ...([[24, 16], [12, 20]] as [number, number][]).filter(([c, r]) => c !== cols || r !== rows)];
+      const hit = cands.map(([c, r]) => ({ c, r, b: cleanBoxes(h.boxes, c, r) })).find((x) => x.b);
+      if (!hit) continue; // unrecoverable snapshot: drop it, keep the record
+      vc = hit.c; vr = hit.r; hb = hit.b;
+    } else {
+      if (!Number.isInteger(h.cols) || !Number.isInteger(h.rows) || !knownSize(h.cols as number, h.rows as number)) return null;
+      vc = h.cols as number; vr = h.rows as number; hb = cleanBoxes(h.boxes, vc, vr); if (!hb) return null;
+    }
+    let vrf: Riff[] | undefined;
+    if (h.riffs !== undefined) { const r = cleanRiffs(h.riffs, vc, vr); if (!r) return null; vrf = r; }
+    seenV.add(h.v as number);
+    versions.push({ v: h.v as number, label: h.label, boxes: hb as Box[], name: vn, cols: vc, rows: vr, ...(vrf ? { riffs: vrf } : null) });
+  }
+  const riffs = cleanRiffs(d.riffs, cols, rows); if (!riffs) return null;
+  const ver = d.ver === null ? null : Number.isSafeInteger(d.ver) ? (d.ver as number) : undefined;
+  if (ver === undefined) return null;
+  return { name: d.name, cols, rows, boxes, versions, riffs, pinned: d.pinned, ver };
+}
+
+type Store = Pick<Storage, "getItem" | "setItem">;
+const defaultStore = (): Store | null => { try { return typeof localStorage === "undefined" ? null : localStorage; } catch { return null; } };
+
+export function loadScreen(project: string, screenId: string, store: Store | null = defaultStore()): ScreenData {
+  let raw: string | null = null;
+  try { raw = store ? store.getItem(storageKey(project, screenId)) : null; } catch { raw = null; }
+  return parseStored(raw) ?? sampleData(screenId);
+}
+export function saveScreen(project: string, screenId: string, data: ScreenData, store: Store | null = defaultStore()): boolean {
+  try { if (!store) return false; store.setItem(storageKey(project, screenId), JSON.stringify({ v: STORAGE_VERSION, data })); return true; } catch { return false; }
+}
+
+
+/** Dev seam helpers for `?wireframe[=<project>][&screen=<id>]` (deleted with the seam when D-6 registers the descriptor). */
+export function wireframeProjectFromSearch(search: string, fallback = "vibesquad"): string {
+  const v = new URLSearchParams(search).get("wireframe");
+  return v && /^[a-z0-9][a-z0-9_-]{0,63}$/i.test(v) ? v : fallback;
+}
+export function wireframeScreenFromSearch(search: string): string | undefined {
+  const v = new URLSearchParams(search).get("screen");
+  return v && /^[a-z][a-z0-9-]{0,63}$/.test(v) ? v : undefined;
+}

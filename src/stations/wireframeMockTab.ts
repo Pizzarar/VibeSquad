@@ -1,6 +1,6 @@
 // @Dra mock-mount: tab-id helpers for wireframe mock tabs (pure, no DOM).
+import { ARTIFACT_ID_RE } from "../mockStationLogic.ts";
 export const WIREFRAME_MOCK_TAB_PREFIX = "wireframe:mock:";
-const ARTIFACT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/i;
 
 /** Build the tab id for a wireframe mock artifact tab: `wireframe:mock:<artifactId>`. */
 export function wireframeMockTabId(artifactId: string): string {

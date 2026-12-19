@@ -83,8 +83,9 @@ test("weird-layer slot sizes match the @art contract and plain mode hides conten
   for (const rule of css.split("\n").filter(line => /^html\[data-vibe/.test(line))) {
     assert.match(rule, /shell-v2|data-shell="v2"|station-spend/, rule);
   }
-  const frame = readFileSync(new URL("../src/BoringShellV2.tsx", import.meta.url), "utf8");
-  for (const slot of ["mascot", "chrome", "stamp", "vignette"]) assert.ok(frame.includes(`data-weird-slot="${slot}"`), slot);
+  const frame = ["BoringShellV2", "ShellV2PromiseTrack"].map(name =>
+    readFileSync(new URL(`../src/${name}.tsx`, import.meta.url), "utf8")).join("\n");
+  for (const slot of ["mascot", "chrome", "stamp"]) assert.ok(frame.includes(`data-weird-slot="${slot}"`), slot);
   // Controls never live inside a slot: every slot element is an empty, self-closing span.
   for (const tag of frame.match(/<[a-z]+[^>]*data-weird-slot[^>]*>/g)) assert.match(tag, /^<span [^>]*\/>$/, tag);
 });

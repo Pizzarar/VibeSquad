@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
+  ARTIFACT_ID_RE,
   latestVersionNumber,
   loadMockLatest,
   looksLikeHtml,
   mergeLoadedVersion,
   mockArtifactFromSearch,
   mockProjectFromSearch,
+  startMockMountLoad,
 } from "../src/mockStationLogic.ts";
 import { addMockVersion, createMock, getMock, listMockVersions, pinMock } from "../src/mockApi.ts";
 
@@ -96,4 +98,109 @@ test("api client: urls, bodies, error mapping", async () => {
   await assert.rejects(getMock("game", "mock_x", 1, bad), /Unknown mock artifact/);
   const html = async () => ({ ok: false, status: 502, json: async () => { throw new Error("x"); } });
   await assert.rejects(getMock("game", "mock_x", 1, html), /Request failed \(502\)/);
+});
+
+// @Dra seat fix H2: per-version script gate (MockStation state).
+import { approveRun, scriptsAllowed, versionKey } from "../src/mockStationLogic.ts";
+test("H2: owner versions run; seat/unknown versions wait for Run it on that exact version", () => {
+  const none = new Set();
+  assert.equal(scriptsAllowed({ version: 1, createdBy: "owner" }, "mock_a", none), true, "pasted: unchanged behaviour");
+  assert.equal(scriptsAllowed({ version: 2, createdBy: "seat" }, "mock_a", none), false);
+  assert.equal(scriptsAllowed({ version: 3 }, "mock_a", none), false, "missing createdBy fails closed");
+  assert.equal(scriptsAllowed({ version: 3, createdBy: null }, "mock_a", none), false);
+  assert.equal(scriptsAllowed(null, "mock_a", none), false);
+  assert.equal(scriptsAllowed({ version: 1, createdBy: "owner" }, null, none), false);
+  const ok2 = approveRun(none, "mock_a", 2);
+  assert.equal(none.size, 0, "approveRun never mutates the old set");
+  assert.equal(scriptsAllowed({ version: 2, createdBy: "seat" }, "mock_a", ok2), true);
+  assert.equal(scriptsAllowed({ version: 4, createdBy: "seat" }, "mock_a", ok2), false, "approving v2 never runs v4");
+  assert.equal(scriptsAllowed({ version: 2, createdBy: "seat" }, "mock_b", ok2), false, "per artifact");
+  assert.equal(versionKey("mock_a", 2), "mock_a:v2");
+});
+test("H2: MockStation wires the gate into the pane", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/MockStation.tsx", import.meta.url), "utf8");
+  assert.match(src, /scriptsAllowed=\{allowed\}/); assert.match(src, /onRunScripts=\{onRunScripts\}/);
+  assert.match(src, /scriptsAllowed\(current, artifactId, approved\)/);
+});
+
+// L1: stale-response / unmount guard in the mount effect.
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+const flushMicrotasks = () => new Promise(r => setImmediate(r));
+
+test("L1: startMockMountLoad suppresses stale resolve/reject after cancel", async () => {
+  // 1) Normal resolve delivers loaded result and calls onDone.
+  const ok = deferred();
+  const eventsOk = [];
+  startMockMountLoad("game", "mock_ok", {
+    list: () => ok.promise,
+    get: async (_p, _id, version) => ({ version, html: "<p>v2</p>" }),
+  }, {
+    onStart: () => eventsOk.push("start"),
+    onLoaded: (res) => eventsOk.push(["loaded", res.artifactId, res.selectedVersion]),
+    onError: (id, msg) => eventsOk.push(["error", id, msg]),
+    onDone: () => eventsOk.push("done"),
+  });
+  assert.deepEqual(eventsOk, ["start"]);
+  ok.resolve([{ version: 2, title: "v2" }]);
+  await flushMicrotasks();
+  assert.deepEqual(eventsOk, ["start", ["loaded", "mock_ok", 2], "done"]);
+
+  // 2) Cancel before resolve (unmount or artifact switch) suppresses onLoaded and onDone.
+  const staleOk = deferred();
+  const eventsStaleOk = [];
+  const cancelOk = startMockMountLoad("game", "mock_old", {
+    list: () => staleOk.promise,
+    get: async (_p, _id, version) => ({ version, html: "<p>old</p>" }),
+  }, {
+    onStart: () => eventsStaleOk.push("start"),
+    onLoaded: (res) => eventsStaleOk.push(["loaded", res.artifactId]),
+    onError: (id, msg) => eventsStaleOk.push(["error", id, msg]),
+    onDone: () => eventsStaleOk.push("done"),
+  });
+  cancelOk();
+  staleOk.resolve([{ version: 1, title: "old" }]);
+  await flushMicrotasks();
+  assert.deepEqual(eventsStaleOk, ["start"]);
+
+  // 3) Cancel before reject suppresses onError and onDone.
+  const staleErr = deferred();
+  const eventsStaleErr = [];
+  const cancelErr = startMockMountLoad("game", "mock_err", {
+    list: () => staleErr.promise,
+    get: async () => ({ version: 1, html: "" }),
+  }, {
+    onStart: () => eventsStaleErr.push("start"),
+    onLoaded: (res) => eventsStaleErr.push(["loaded", res.artifactId]),
+    onError: (id, msg) => eventsStaleErr.push(["error", id, msg]),
+    onDone: () => eventsStaleErr.push("done"),
+  });
+  cancelErr();
+  staleErr.reject(new Error("late failure"));
+  await flushMicrotasks();
+  assert.deepEqual(eventsStaleErr, ["start"]);
+
+  // 4) Normal reject delivers error message and calls onDone.
+  const err = deferred();
+  const eventsErr = [];
+  startMockMountLoad("game", "mock_missing", {
+    list: () => err.promise,
+    get: async () => ({ version: 1, html: "" }),
+  }, {
+    onStart: () => eventsErr.push("start"),
+    onLoaded: (res) => eventsErr.push(["loaded", res.artifactId]),
+    onError: (id, msg) => eventsErr.push(["error", id, msg]),
+    onDone: () => eventsErr.push("done"),
+  });
+  err.reject(new Error("Unknown mock artifact"));
+  await flushMicrotasks();
+  assert.deepEqual(eventsErr, ["start", ["error", "mock_missing", "Unknown mock artifact"], "done"]);
+
+  // 5) Shared ARTIFACT_ID_RE exported for wireframeMockTab (L3).
+  assert.equal(ARTIFACT_ID_RE.test("mock_abc123_0f1e2d"), true);
+  assert.equal(ARTIFACT_ID_RE.test("../bad"), false);
 });

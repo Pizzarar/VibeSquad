@@ -547,6 +547,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
   const owner = useDeviceRole() === "owner";
   const [shell, setShell, workspaceFits] = useShellMode();
   const shellV2 = shell === "v2";
+  const mainRef = useRef<HTMLElement>(null);
   const [shellCardId, setShellCardId] = useState<string | null>(null);
 
   usePlainAttribute();
@@ -1256,13 +1257,14 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
     <div className="boring-dashboard-wrap boring-decision-wrap" data-testid="boring-decisions-view">
       <BoringDecisionDesk views={allViews} scope={decisionScope} key={decisionProject ?? ""}
         attention={<BoringInbox views={awakeViews} rows={shownDecisionProject ? withoutDecisionAskers(decisionScope.visibleItems) : portfolioAttention}
-          onOpen={openNeedsYou} now={now} showEveryRow showVignette={workspace} />}
+          onOpen={openNeedsYou} now={now} showEveryRow showVignette={workspace} decisionCount={workspace ? decisionScope.visibleItems.length + decisionScope.waitingProposals : undefined} />}
         inWorkspace={workspace} now={now} onOpenAgent={openAgentIn} onOpenProject={id => { onSelectSquad(id); setMode("project"); }} />
     </div>
   );
-  const wrapWorkspace = (content: ReactNode) => workspace ? (
-    <DecisionDesk.DecisionDeskWorkspace attention={mode === "decisions" || mode === "chat" ? decisionDesk
-      : <BoringInbox views={awakeViews} rows={attentionRows} onOpen={openNeedsYou} now={now} showEveryRow showVignette />}
+  const wrapWorkspace = (content: ReactNode) => (
+    <DecisionDesk.DecisionDeskWorkspace active={workspace}
+      attention={!opening && (mode === "decisions" || (workspace && mode === "chat")) ? decisionDesk
+        : workspace && <BoringInbox views={awakeViews} rows={attentionRows} onOpen={openNeedsYou} now={now} showEveryRow showVignette />}
       centerTitle={homeView ? "Home" : mode === "project" ? "Project" : "Chat"}
       selected={<ContextPanels.BoringSelectedContextPanel work={selectedWork}
         project={selectedWork ? shellProjectLabel(selectedWork.project) : ""}
@@ -1270,7 +1272,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         onOpenLane={() => { if (selectedWork) openShellLane(selectedWork.project, selectedWork.lane); }} />}>
       {content}
     </DecisionDesk.DecisionDeskWorkspace>
-  ) : content;
+  );
   const squadState: "idle" | "busy" = view && !activeAsleep && (view.running ?? 0) > 0 ? "busy" : "idle";
   return (
     <div className="boring-app" data-testid="boring-app" data-squad-state={squadState} data-shell={shellV2 ? "v2" : undefined}>
@@ -1293,11 +1295,15 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
         }}
         spend={shellV2 ? (owner ? spendSummary(schedulerFeed.status, shellProject?.id ?? null) : null) : undefined}
         onShellV2={shellV2 ? undefined : () => setShell("v2")} />
-      {shellV2 && <BoringShellV2 project={shellProject} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
+      {shellV2 && <BoringShellV2 project={shellProject} projectIds={allViews.map(({ team }) => team.id)} laneId={shellLaneId} laneName={shellLaneId && shellProject ? shellLaneName(shellProject.id, shellLaneId) : null}
         laneLabel={shellLaneName}
         projectLabel={shellProjectLabel} owner={owner} feed={schedulerFeed} stages={laneStages} workspace={workspace}
         selected={selectedWork?.workId ?? null} work={selectedWork} setSelected={setShellCardId}
-        onClassic={() => { setShellCardId(null); setShell("classic"); }} onOpenLane={openShellLane} />}
+        onClassic={() => {
+          setShellCardId(null);
+          mainRef.current?.focus({ preventScroll: true });
+          setShell("classic");
+        }} onOpenLane={openShellLane} />}
       {ownerCanLeave && shellDialog === "leave" && <BoringLeaveSheet onClose={closeShellDialog} />}
       {owner && shellDialog === "return" && (
         <dialog ref={returnDialog} className="boring-return-overlay" role="dialog" aria-modal="true"
@@ -1312,7 +1318,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
           </div>
         </dialog>
       )}
-      <main className="boring-main" data-testid="boring-main">
+      <main ref={mainRef} tabIndex={-1} className="boring-main" data-testid="boring-main">
         <div className="boring-sky" data-testid="boring-sky" aria-hidden="true">
           <i className="boring-sky-dusk" />
           <i className="boring-sky-glow" />
@@ -1402,8 +1408,7 @@ export function BoringApp({ views, folders = [], ownerCanEdit = false, ownerCanL
               onOpenDecide={(id) => { setDecisionProject(id); setMode("decisions"); }} onOpenProject={openProject} />
           </div>
         )}
-        {!opening && mode === "decisions" && (workspace
-          ? <ContextPanels.WorkspaceEmpty>Open a lane to chat.</ContextPanels.WorkspaceEmpty> : decisionDesk)}
+        {workspace && mode === "decisions" && <ContextPanels.WorkspaceEmpty>Open a lane to chat.</ContextPanels.WorkspaceEmpty>}
         {!opening && mode === "usage" && (
           <div className="boring-dashboard-wrap boring-usage-wrap" data-testid="boring-usage-view">
             <UsageDashboard perfection={{ pin: perfectionPin(views), onOpen: (p) => { setMode("chat"); setSelectedLaneId(p.lane.id); return onOpenPin(p); } }} />

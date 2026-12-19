@@ -1,7 +1,7 @@
 import "./thinkingSpacePill.css";
 
 export function ThinkingSpacePill({ onOpenPromises }: { onOpenPromises?: () => void }) {
-  const label = "Thinking space · nothing builds until you authorize a promise";
+  const label = "Chat · view promises";
   return onOpenPromises ? (
     <button type="button" className="thinking-space-pill" title="View this lane’s promises"
       aria-description="Opens this lane’s promises" onClick={onOpenPromises}>

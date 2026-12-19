@@ -1,10 +1,10 @@
 // @Dra M3b1: container for MockArtifactPane. Holds artifact state and wires the pane to /__vibesquad/mock-artifacts.
-// No seat dispatch yet (M3b2): create/riff accept pasted HTML only.
+// @Dra M3b2: pasted HTML is stored as-is (fallback); any other text goes to a seat (spec -> v1, instruction -> next version).
 import { useCallback, useEffect, useState } from "react";
 import MockArtifactPane from "./MockArtifactPane";
-import type { MockVersion } from "./mockArtifactView";
-import { addMockVersion, createMock, getMock, listMockVersions, pinMock } from "./mockApi";
-import { loadMockLatest, looksLikeHtml, mergeLoadedVersion, SEAT_NOT_READY } from "./mockStationLogic";
+import { resolveSelected, type MockVersion } from "./mockArtifactView";
+import { addMockVersion, createMock, createMockFromSpec, getMock, listMockVersions, pinMock, riffMock } from "./mockApi";
+import { approveRun, looksLikeHtml, mergeLoadedVersion, scriptsAllowed, startMockMountLoad } from "./mockStationLogic";
 import { pinMockAsSpec } from "./mockPin";
 
 export type MockStationProps = {
@@ -18,7 +18,10 @@ export default function MockStation({ project, artifactId: initialArtifactId }: 
   const [selected, setSelected] = useState<number | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [spec, setSpec] = useState<string>("");
   const [note, setNote] = useState<string | null>(null);
+  // @Dra seat fix H2: versions the owner chose to run ("Run it"). Seat versions render script-less until approved here.
+  const [approved, setApproved] = useState<ReadonlySet<string>>(() => new Set());
 
   const run = useCallback(async (fn: () => Promise<void>) => {
     setBusy(true); setError(null); setNote(null);
@@ -34,35 +37,34 @@ export default function MockStation({ project, artifactId: initialArtifactId }: 
 
   useEffect(() => {
     if (!initialArtifactId) return;
-    let cancelled = false;
-    setBusy(true); setError(null); setNote(null);
-    loadMockLatest(project, initialArtifactId, { list: listMockVersions, get: getMock })
-      .then(res => {
-        if (cancelled) return;
+    return startMockMountLoad(project, initialArtifactId, { list: listMockVersions, get: getMock }, {
+      onStart: () => { setBusy(true); setError(null); setNote(null); },
+      onLoaded: (res) => {
         setArtifactId(res.artifactId);
         setVersions(res.versions);
         setSelected(res.selectedVersion);
-      })
-      .catch(e => {
-        if (cancelled) return;
-        setArtifactId(initialArtifactId);
+      },
+      onError: (id, message) => {
+        setArtifactId(id);
         setVersions([]);
         setSelected(null);
-        setError(e instanceof Error ? e.message : String(e));
-      })
-      .finally(() => { if (!cancelled) setBusy(false); });
-    return () => { cancelled = true; };
+        setError(message);
+      },
+      onDone: () => setBusy(false),
+    });
   }, [project, initialArtifactId]);
 
-  const onCreate = (spec: string) => run(async () => {
-    if (!looksLikeHtml(spec)) throw new Error(SEAT_NOT_READY);
-    const made = await createMock(project, spec);
+  const onCreate = (text: string) => run(async () => {
+    const pasted = looksLikeHtml(text);
+    const made = pasted ? await createMock(project, text) : await createMockFromSpec(project, text);
+    setSpec(pasted ? "" : text);
     await load(made.artifactId, made.version);
   });
   const onRiff = (text: string) => run(async () => {
     if (!artifactId) return;
-    if (!looksLikeHtml(text)) throw new Error(SEAT_NOT_READY);
-    const added = await addMockVersion(project, artifactId, text);
+    const added = looksLikeHtml(text)
+      ? await addMockVersion(project, artifactId, text)
+      : await riffMock(project, artifactId, text, spec || undefined, selected ?? undefined);
     await load(artifactId, added.version);
   });
   const onSelect = (version: number) => run(async () => {
@@ -81,11 +83,16 @@ export default function MockStation({ project, artifactId: initialArtifactId }: 
     setNote(`Pinned v${version} as layout spec: ${r.file}`);
   });
 
+  const current = resolveSelected(versions, selected); // the version the pane shows
+  const allowed = scriptsAllowed(current, artifactId, approved);
+  const onRunScripts = (version: number) => { if (artifactId) setApproved(a => approveRun(a, artifactId, version)); };
+
   return (
     <div className="mock-station" data-testid="mock-station" style={{ padding: 12 }}>
       <h2>Mock station <small>({project})</small></h2>
       <MockArtifactPane versions={versions} selectedVersion={selected} busy={busy} error={error}
-        onCreate={onCreate} onRiff={onRiff} onPin={onPin} onSelect={onSelect} />
+        onCreate={onCreate} onRiff={onRiff} onPin={onPin} onSelect={onSelect}
+        scriptsAllowed={allowed} onRunScripts={onRunScripts} />
       {note ? <div role="status" data-testid="mock-note">{note}</div> : null}
     </div>
   );

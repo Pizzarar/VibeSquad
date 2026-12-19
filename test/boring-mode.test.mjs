@@ -128,7 +128,7 @@ stub("BoringReturnView.mjs", `export function BoringReturnView() { return null; 
 stub("BoringHome.mjs", `export function BoringHome() { return null; }`);
 stub("homePortfolio.mjs", `export const isHomeLandingEnabled = () => false;`);
 stub("userName.mjs", `export const useDeviceRole = () => "owner"; export const useUserName = () => "Owner";`);
-stub("BoringDecisionDesk.mjs", `export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionRefresh = () => {}; export const useDecisionScope = (views) => ({ visibleItems: globalThis.__visibleDecisions ?? [], portfolioItems: globalThis.__visibleDecisions ?? [], visibleIds: new Set(views.map(v => v.team.id.toLowerCase())) }); export const useDecisionRefreshError = () => false;`);
+stub("BoringDecisionDesk.mjs", `export function DecisionDeskWorkspace() { return null; } export function BoringDecisionDesk() { return null; } export const DECISION_DESK_DEFAULT_LANDING = false; export const useDecisionRefresh = () => {}; export const useDecisionScope = (views) => ({ visibleItems: globalThis.__visibleDecisions ?? [], portfolioItems: globalThis.__visibleDecisions ?? [], visibleIds: new Set(views.map(v => v.team.id.toLowerCase())) }); export const useDecisionRefreshError = () => false;`);
 stub("Timeline.mjs", `export function TimelineErrorBoundary(p) { return p.children; }`);
 stub("CommandPalette.mjs", `export const openOverlay = ${rec("openOverlay")}; export const teamCtxItems = (v) => ["team", v.team.id]; export const laneCtxItems = (v, p, o) => { globalThis.__laneRemove = o?.onRemove; return ["lane", v.team.id, p.lane.id, Boolean(o?.onRemove), o?.displayName]; }; export const openContextMenu = (e, items) => { globalThis.__calls.push(["openContextMenu", items]); }; export const parseUrlState = (search) => { const p = new URLSearchParams(search); return { team: p.get("team") || null, agent: p.get("agent") || null }; };`);
 stub("boringFolders.mjs", `export const folderSlug = (n) => n.toLowerCase(); export const isViewAsleep = () => false; export const filterAwakeViews = (v) => v; export const partitionViews = (views) => ({ activeViews: views, folderGroups: [] }); export const patchTeamsFolder = async () => ({ ok: true }); export const setLastFolder = () => {}; export const getLastFolder = () => undefined; export const migrateLastFolder = () => {};`);
@@ -263,7 +263,8 @@ const props = (view, extra = {}) => ({
 const stationOf = tree => byType(tree, "BoringStationBar");
 const openDecide = p => {
   byId(render(p), "boring-decisions-nav").props.onClick();
-  return byType(render(p), "BoringDecisionDesk").props.attention;
+  const { attention } = byType(render(p), "DecisionDeskWorkspace").props;
+  return byType(attention, "BoringDecisionDesk").props.attention;
 };
 const render = (p) => ((hs.i = 0), BoringApp(p));
 const laneBtn = (t, lane) => walk(byId(t, `boring-lane-row-${lane}`), (n) => n.props?.className === "boring-lane-cell")[0];

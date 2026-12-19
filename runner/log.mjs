@@ -46,6 +46,8 @@ export class LogStore {
     // Internal per-append hook, fn(id), set by the Runner (fold-cache invalidation). Kept out of `listeners`: those are the
     // live-tail subscribers (SSE), and their count is what tells whether anyone is still tailing.
     this.onWrite = null;
+    // @Dra M3b fix2 H1: (id, ev) -> ev, run on every event before it is written or tailed (the Runner seals scrubbed mock seats).
+    this.transform = null;
     this.fs.mkdirSync(dir, { recursive: true });
   }
 
@@ -103,7 +105,8 @@ export class LogStore {
     const ix = this.exists(id) ? this._index(id) : null;
     const seq = ix ? ix.count : 0;
     const secrets = this.secrets ? [...this.secrets()] : null; // before the line is built: file and listeners both see the clean event
-    const ev = { seq, ts: Date.now(), type, ...(secrets?.length ? redactSecrets(data, secrets) : data) };
+    let ev = { seq, ts: Date.now(), type, ...(secrets?.length ? redactSecrets(data, secrets) : data) };
+    if (this.transform) { try { ev = this.transform(id, ev) ?? ev; } catch { /* a bad transform must not break logging */ } }
     const line = JSON.stringify(ev) + '\n';
     const before = ix ? ix.size : 0;
     this.fs.appendFileSync(this.file(id), line);
@@ -115,6 +118,26 @@ export class LogStore {
     try { this.onWrite?.(id); } catch { /* a bad hook must not break logging */ }
     for (const fn of [...this.listeners]) { try { fn(id, ev); } catch { /* a bad listener must not break logging */ } }
     return ev;
+  }
+
+  // @Dra M3b fix2 H1: rewrites one agent's log through fn(ev) (seq and order kept; an unparseable line is dropped, never
+  // copied). Exclusive temp file + rename, so a reader sees the old or the new file, never a half-written one. Sync, so no
+  // append of this process interleaves. The index is rebuilt on the next read.
+  rewrite(id, fn) {
+    const file = this.file(id);
+    if (!this.fs.existsSync(file)) return 0;
+    const events = this.read(id, 0);
+    const tmp = `${file}.${process.pid}.${Date.now()}.rewrite`;
+    try {
+      this.fs.writeFileSync(tmp, events.map((e) => JSON.stringify(fn(e)) + '\n').join(''), { flag: 'wx' });
+      this.fs.renameSync(tmp, file);
+    } catch (err) {
+      try { this.fs.rmSync(tmp, { force: true }); } catch { /* best effort */ }
+      throw err;
+    }
+    this.idx.delete(id);
+    try { this.onWrite?.(id); } catch { /* a bad hook must not break logging */ }
+    return events.length;
   }
 
   // Live tail of every append (the SSE stream). Returns the unsubscribe.
