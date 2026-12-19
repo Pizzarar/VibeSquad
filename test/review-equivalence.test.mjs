@@ -158,6 +158,27 @@ test("push-guard recorded(tip): a recorded PASS on the reviewed commit passes th
   }
 });
 
+test("review M1: a newer FAIL on any alias counts whatever range its line names; an older PASS never outranks it", () => {
+  const { cwd, R, C, U } = onechatShape();
+  const aliases = coverAliases({ upstreams: new Map([[C, U]]), cwd });
+  const [, , unit] = reviewAliases({ tip: C, upstream: U, cwd });
+  const parent = spawnSync("git", ["rev-parse", `${R}^1`], { cwd, encoding: "utf8" }).stdout.trim();
+  assert.equal(parent, unit, "R's first parent is the unit commit");
+  const pass = { ts: "2026-12-18T10:00:00.000Z", type: "done", verdict: { reviewer: "rn-a", line: `PASS 0/0/0 ${unit.slice(0, 8)}` } };
+  // `<parent>..<merge>`: the range's base is not under R's merge base with upstream, so covers(base) alone says no.
+  const fail = { ts: "2026-12-18T11:00:00.000Z", type: "done", verdict: { reviewer: "rn-b", line: `FAIL 1/0/0 ${parent.slice(0, 8)}..${R.slice(0, 8)}` } };
+  assert.equal(aliases.get(C).find((a) => a.alias === R).covers(parent.slice(0, 8)), false, "precondition: the range does not cover");
+  const byTip = (failOn) => new Map([[C, []], ...reviewAliases({ tip: C, upstream: U, cwd }).map((a) => [a, [...(a === unit ? [pass] : []), ...(a === failOn ? [fail] : [])]])]);
+  const control = readRecordedVerdicts({ tips: [C], byTip: byTip(null), aliases })(C);
+  assert.equal(control.verdict, "PASS", "control: the PASS on the unit commit covers C");
+  const r = readRecordedVerdicts({ tips: [C], byTip: byTip(R), aliases })(C);
+  assert.equal(r.verdict, "FAIL");
+  assert.equal(r.coveredFrom, R);
+  const res = evaluateMergeVerdicts({ merges: [{ sha: "", subject: "Merge unit-x (@bug)", tip: C }], recorded: readRecordedVerdicts({ tips: [C], byTip: byTip(R), aliases }) });
+  assert.equal(res.ok, false);
+  assert.equal(res.refused[0].reason, "fail");
+});
+
 test("path tree: a fast-forward to an empty commit keeps the reviewed tree and needs no upstream", () => {
   const f = repo();
   const R = f.commit("unit");

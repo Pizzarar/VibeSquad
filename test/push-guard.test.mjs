@@ -794,6 +794,32 @@ describe("push-guard: idea-2834 a PASS survives a clean catch-up merge through t
     assert.match(p.err, /no recorded verdict/);
     assert.equal(remoteTip(origin), pushedBefore);
   });
+
+  test("review M1: a later ranged FAIL (<parent>..<merge>) on a catch-up merge that covers the tip refuses over the older PASS", () => {
+    const { work, origin } = freshRepo();
+    const pushedBefore = remoteTip(origin);
+    const { R, C: M } = caughtUp(work, "unit-cu-fail");
+    // Upstream moves again and is merged in: the tip C2 is two clean catch-up merges above R; M is an alias that covers it.
+    merge(work, "unit-cu-fail-up2", "Merge unit-cu-fail-up2: upstream moves again (@alp idea-1)");
+    ok(work, ["checkout", "-q", "unit-cu-fail"]);
+    ok(work, ["merge", "-q", "--no-ff", "-m", "Merge master into unit-cu-fail", "master"]);
+    const C2 = ok(work, ["rev-parse", "HEAD"]);
+    ok(work, ["checkout", "-q", "master"]);
+    const before = ok(work, ["rev-parse", "HEAD"]);
+    // A reviewer later FAILs the merge M as the range R..M. Its own base R is not under M's merge base with upstream, so the
+    // range alone does not "cover the whole unit"; the FAIL must still refuse.
+    recordVerdict(`FAIL 1/0/0 ${R.slice(0, 10)}..${M.slice(0, 10)} reviewer=Review - Gemini: no`, { ts: new Date(Date.now() + 60_000).toISOString() });
+    const m = run(work, ["merge", "-q", "--no-ff", "-m", "Merge unit-cu-fail: caught up (@alp idea-2834)", "unit-cu-fail"]);
+    assert.notEqual(m.code, 0, "the newer FAIL on a covering alias must refuse the merge");
+    assert.match(m.err, new RegExp(`tip ${C2.slice(0, 8)}`));
+    assert.equal(ok(work, ["rev-parse", "HEAD"]), before);
+    ok(work, ["merge", "--abort"]);
+    ok(work, ["merge", "-q", "--no-ff", "--no-verify", "-m", "Merge unit-cu-fail: caught up (@alp idea-2834)", "unit-cu-fail"]);
+    const p = run(work, ["push", "origin", "master"], lane("lane-alpha"));
+    assert.notEqual(p.code, 0, "and the push");
+    assert.match(p.err, /vs verdict gate: refusing to push/);
+    assert.equal(remoteTip(origin), pushedBefore);
+  });
 });
 
 // ---- idea-883 runner-attested fallback: the reviewer's own last message from the on-disk runner store (<home>/runner/agents).

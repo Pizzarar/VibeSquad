@@ -327,10 +327,14 @@ export function readRecordedVerdicts({ tips = [], home = verdictHome(), squads =
   const direct = (t) => newestVerdict(latestRecordedVerdict(logs.get(t) ?? [], t, { resolve }), runner?.get(t) ?? null);
   return (tip) => {
     const t = String(tip ?? "").toLowerCase();
-    // idea-2834: the newest verdict on each earlier commit counts only when its review covers the tip (`covers(base)`).
+    // idea-2834: the newest PASS on each earlier commit counts only when its review covers the tip (`covers(base)`). Fail
+    // closed: the newest non-PASS (FAIL) on any alias always counts, whatever range its line names or whether the alias
+    // provably covers the tip, so a later FAIL can never be dropped in favour of an older PASS (review M1, rn-373191488017).
     const via = (aliases?.get(t) ?? []).map(({ alias, covers }) => {
       const v = direct(alias);
-      return v && covers(parseVerdictLine(v.line)?.base ?? "") ? { ...v, coveredFrom: alias } : null;
+      if (!v) return null;
+      if (v.verdict !== "PASS") return { ...v, coveredFrom: alias };
+      return covers(parseVerdictLine(v.line)?.base ?? "") ? { ...v, coveredFrom: alias } : null;
     });
     return newestVerdict(direct(t), ...via);
   };
