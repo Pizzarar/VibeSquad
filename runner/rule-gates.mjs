@@ -12,7 +12,7 @@
 //   R10     -> the release scripts call releaseRefusal themselves, so no agent path (hook, shim or none) can skip it.
 // R10 (release scripts) is server/release-gate.mjs, re-exported here.
 // Each function returns the refusal text, or null to allow. Not a sandbox (see the header of runner/git-guard.mjs).
-import { dirGuardRefusal, dirsCreatedBy, isManagedDir, isToolStateDir } from './dir-guard.mjs';
+import { dirGuardRefusal, dirsCreatedBy, isWorkerAllowedDir } from './dir-guard.mjs';
 import { usesSourceGuard } from './git-guard.mjs';
 import { workerToolRefusal, sourceArgvRefusal, sourceCommandRefusal } from './source-guard.mjs';
 import { activeDrain, drainHookDecision } from './drain-hook.mjs';
@@ -21,6 +21,8 @@ import { activeDrain, drainHookDecision } from './drain-hook.mjs';
 export const WAIT_SLEEP_MAX_S = 30;
 /** R6: a sleep this long inside a while/until/for loop is a poll loop. Shorter ones (retry-until-up in a test) pass. */
 export const POLL_LOOP_SLEEP_MIN_S = 3;
+/** R6 (idea-2949): a simple command that starts with `timeout N` (N at most this many seconds) is a bounded foreground check, not a heartbeat. */
+export const BOUNDED_WAIT_MAX_S = 300;
 const UNIT = { s: 1, m: 60, h: 3600, d: 86400 };
 
 /** Seconds named by a GNU sleep operand (`5`, `0.5`, `2m`, `1h`, `inf`), or null when it is not a duration (a variable, a flag). */
@@ -33,7 +35,7 @@ export function sleepSeconds(arg) {
 
 export function pollRefusalText(why) {
   return `vs rule-gate R6: refused (${why}). Waiting is not done with sleep: use \`vs wait <id> --timeout <s>\` (workers) or ` +
-    '`vs watch add <ids...>` and end the turn (leads/Buddies); run tests and builds in the foreground with a larger timeout.';
+    '`vs watch add <ids...>` and end the turn (leads/Buddies). A command that starts with `timeout <=300 ...` or an `npm test` / `node --test` / `npx playwright` run passes.';
 }
 
 const STRIP = /\\[\s\S]|'[^']*'|"(?:[^"\\]|\\[\s\S])*"/g;
@@ -53,11 +55,41 @@ function loopSpans(src) {
   if (depth > 0) spans.push([start, src.length]);
   return spans;
 }
+// idea-2949 (narrow cut): only a simple command that STARTS with `timeout <=300 ...` or a foreground test runner is exempt. No loop or
+// sleep arithmetic: anything else is judged as before, and an ambiguous line is left to the nudge text.
+const TIMEOUT_HEAD = /^timeout\s+(?:-[-\w=]+\s+)*(\d+(?:\.\d+)?[smhd]?)(?=\s)/;
+const TEST_HEAD = /^(?:npm\s+(?:run\s+)?(?:test|e2e)\b|npx\s+(?:--\S+\s+)*playwright\b|playwright\s+test\b|node\s+(?:\S+\s+)*--test\b|pytest\b)/;
+const LEAD_WORDS = /^(?:(?:do|then|else|elif|time|!|\{)\s+|[A-Za-z_]\w*=\S*\s+)+/;
 const SLEEP_CALL = /(?:^|[;&|({`\s])(?:sleep|Start-Sleep)\s+((?:-\w+\s+)?[^\s;&|)}]+)/gi;
+
+/** True when the simple command `seg` starts with a timeout wrapper capped at BOUNDED_WAIT_MAX_S, or with a foreground test run. */
+function isBoundedCommand(seg) {
+  const c = seg.trim().replace(LEAD_WORDS, '');
+  const m = TIMEOUT_HEAD.exec(c);
+  if (m) { const s = sleepSeconds(m[1]); return s !== null && s > 0 && s <= BOUNDED_WAIT_MAX_S; }
+  return TEST_HEAD.test(c);
+}
+/** `t` with every bounded simple command (split quote-aware on ; & | ( ) { } backtick newline) blanked out. */
+function withoutBoundedCommands(t) {
+  let out = '';
+  let seg = '';
+  let q = '';
+  const flush = () => { out += isBoundedCommand(seg) ? ' '.repeat(seg.length) : seg; seg = ''; };
+  for (let i = 0; i < t.length; i++) {
+    const ch = t[i];
+    if (q) { seg += ch; if (ch === '\\' && q === '"') seg += t[++i] ?? ''; else if (ch === q) q = ''; continue; }
+    if (ch === '\\') { seg += ch + (t[++i] ?? ''); continue; }
+    if (ch === "'" || ch === '"') { q = ch; seg += ch; continue; }
+    if (';&|(){}`\n'.includes(ch)) { flush(); out += ch; continue; }
+    seg += ch;
+  }
+  flush();
+  return out;
+}
 
 /** R6 for a whole shell command line (the Claude hook): a long sleep anywhere, or a sleep of POLL_LOOP_SLEEP_MIN_S+ in a loop. */
 export function pollCommandRefusal(command) {
-  const t = String(command ?? '').replace(HEREDOC, '<<_$3\n').replace(COMMENT, '$1');
+  const t = withoutBoundedCommands(String(command ?? '').replace(HEREDOC, '<<_$3\n').replace(COMMENT, '$1'));
   const src = t.replace(STRIP, (s) => (/^["']/.test(s) ? ' _ ' : s)); // quoted text is data; bash -c bodies are rescanned below
   const spans = loopSpans(src);
   for (const m of src.matchAll(SLEEP_CALL)) {
@@ -78,14 +110,14 @@ export function pollCommandRefusal(command) {
 /** R19 for the PATH gate: `mkdir <args>` run in `cwd` must stay inside the managed roots / a checkout. */
 export function mkdirArgvRefusal(args, { cwd = process.cwd(), env = process.env } = {}) {
   const quoted = (args ?? []).map((a) => `'${String(a).replace(/'/g, `'\\''`)}'`).join(' ');
-  const bad = dirsCreatedBy(`mkdir ${quoted}`, { cwd, env }).find((p) => !isManagedDir(p, { env }) && !isToolStateDir(p, { env }));
+  const bad = dirsCreatedBy(`mkdir ${quoted}`, { cwd, env }).find((p) => !isWorkerAllowedDir(p, { env }));
   return bad ? dirGuardRefusal(bad) : null;
 }
 
 /** R19 for the Claude hook: any mkdir / git clone / cp -r in the command that creates a dir outside the managed roots. */
 export function scratchCommandRefusal(command, { cwd = process.cwd(), env = process.env, powershell = false } = {}) {
   if (!/\b(mkdir|md|clone|cp|copy-item|new-item)\b/i.test(String(command ?? ''))) return null;
-  const bad = dirsCreatedBy(command, { cwd, env, powershell }).find((p) => !isManagedDir(p, { env }));
+  const bad = dirsCreatedBy(command, { cwd, env, powershell }).find((p) => !isWorkerAllowedDir(p, { env }));
   return bad ? dirGuardRefusal(bad) : null;
 }
 

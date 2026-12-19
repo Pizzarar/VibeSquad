@@ -91,3 +91,16 @@ test("hook: a worker is refused (exit 2); without --git-guard nothing is said", 
     assert.match(r.stderr, /hooked.*outside the managed roots/s);
   }
 });
+
+test("idea-2949 M4: `..` after a symlink is resolved through the link, not collapsed first; XDG roots must sit under $HOME", { skip: process.platform === "win32" }, () => {
+  const wt = join(root, "base", "worktrees", "P");
+  mkdirSync(wt, { recursive: true });
+  const link = join(wt, "lnk-up");
+  symlinkSync(join(root, "loose-target", "sub"), link);
+  mkdirSync(join(root, "loose-target", "sub"), { recursive: true });
+  // lexically `<wt>/lnk-up/../x` is `<wt>/x` (managed); through the link it is `<root>/loose-target/x` (loose).
+  assert.equal(isManagedDir(`${wt}/lnk-up/../x`, { env }), false);
+  assert.equal(isManagedDir(`${wt}/plain/../x`, { env }), true);
+  assert.deepEqual(made(`cd ${fw(wt)}/lnk-up/.. && mkdir x`).length, 1);
+  assert.equal(isManagedDir(made(`cd ${fw(wt)}/lnk-up/.. && mkdir x`)[0], { env }), false);
+});
