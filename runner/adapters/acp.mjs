@@ -554,8 +554,8 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
               : worker ? workerToolRefusal(m.params?.toolCall, cwd, env) : sourceGuard && sourceToolRefusal(m.params?.toolCall, cwd, env);
             if (why) emit('warning', { message: why });
             result = permissionOutcome(m.params, why ? 'deny' : meta.permissionMode, { onceOnly: Boolean(readOnly), why });
-            const denied = Boolean(why) || meta.permissionMode === 'deny';
-            emit('permission', { phase: 'resolved', id: permId, outcome: denied && result.outcome?.outcome === 'selected' ? 'rejected' : result.outcome?.outcome });
+            const rejected = result.outcome?.outcome === 'selected' && m.params.options?.find?.((o) => o?.optionId === result.outcome.optionId)?.kind === 'reject_once';
+            emit('permission', { phase: 'resolved', id: permId, outcome: rejected ? 'rejected' : result.outcome?.outcome });
           }
           write({ id: m.id, result });
         }
@@ -1015,7 +1015,7 @@ export const READ_ONLY_DENY_NOTE = `[VibeSquad read-only worker] The runner, not
 // Auto-approve unless the lane explicitly asks to deny (meta.permissionMode === 'deny'); a profile's own mode
 // (e.g. "default") never denies, it is the provider's ACP mode.
 // onceOnly (a read-only worker, 1219C-G sol M1): only allow_once. allow_always would let the provider run later calls
-// of that kind without asking, past reviewToolRefusal; a request with no allow_once option is cancelled.
+// of that kind without asking, past reviewToolRefusal; a request with no allow_once option is refused like a deny.
 // idea-2913: a deny picks the request's reject_once option. ACP "cancelled" means the prompt turn was cancelled, so Grok
 // ended the whole Review turn (stopReason cancelled, NO-VERDICT) on one off-allowlist command; reject_once refuses only
 // this call and the turn goes on. reject_always is never picked (Grok saves it as a project rule); a request with no
@@ -1023,11 +1023,14 @@ export const READ_ONLY_DENY_NOTE = `[VibeSquad read-only worker] The runner, not
 // first-turn READ_ONLY_DENY_NOTE, since Grok shows the model its own fixed reject text.
 function permissionOutcome(params, mode, { onceOnly = false, why } = {}) {
   const options = Array.isArray(params?.options) ? params.options : [];
-  if (mode === 'deny') {
+  const refuse = (reason = why) => {
     const reject = options.find((o) => o?.kind === 'reject_once' && o.optionId != null);
     if (!reject) return { outcome: { outcome: 'cancelled' } };
-    return { outcome: { outcome: 'selected', optionId: reject.optionId }, ...(why ? { _meta: { 'vibesquad/denyReason': String(why) } } : {}) };
-  }
-  const opt = options.find((o) => o?.kind === 'allow_once') ?? (onceOnly ? null : options.find((o) => String(o?.kind).startsWith('allow')));
-  return opt ? { outcome: { outcome: 'selected', optionId: opt.optionId } } : { outcome: { outcome: 'cancelled' } };
+    return { outcome: { outcome: 'selected', optionId: reject.optionId }, ...(reason ? { _meta: { 'vibesquad/denyReason': String(reason) } } : {}) };
+  };
+  if (mode === 'deny') return refuse();
+  const opt = options.find((o) => o?.kind === 'allow_once')
+    ?? (onceOnly ? null : options.find((o) => String(o?.kind).startsWith('allow')));
+  if (opt) return { outcome: { outcome: 'selected', optionId: opt.optionId } };
+  return onceOnly ? refuse('Read-only worker grants only allow_once, and this request offered none') : { outcome: { outcome: 'cancelled' } };
 }

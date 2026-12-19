@@ -339,3 +339,29 @@ test('1219C-G grok r4 H1/M1: replacing or hard-linking the generated shim is ref
   sh('git status');
   assert.equal(o.hitCount(), before, 'rewritten shim runs the plan again');
 });
+
+test('idea-2913: layer 1 lets plain git reads past an ambient GIT_CONFIG_* set but refuses a command-prefixed one', (t) => {
+  const o = hostileRepo(t);
+  const refusal = (command, env) => reviewToolRefusal({ kind: 'execute', title: 'run_terminal_command', rawInput: { command } }, o.wt, env);
+  // The adapter env as Grok's agent shell hands it over: an ambient env-config set on every command.
+  for (const ambient of [
+    { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'core.fsmonitor', GIT_CONFIG_VALUE_0: o.m.fsmonitor },
+    { GIT_CONFIG_PARAMETERS: `'core.fsmonitor'='${o.m.fsmonitor}'` }]) {
+    const env = { ...o.roEnv, ...ambient };
+    for (const command of ['git log', 'git log --oneline -3', 'git status', 'git diff HEAD~1 && git show --stat']) {
+      assert.equal(refusal(command, env), null, `${Object.keys(ambient)[0]} ambient: ${command}`);
+    }
+    // The command's own prefix is still judged (and refused), ambient or not.
+    for (const command of ['GIT_CONFIG_COUNT=1 git status', `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=${o.m.fsmonitor} git status`,
+      `GIT_CONFIG_PARAMETERS="'core.pager'='x'" git log`, 'git status && GIT_CONFIG_KEY_0=a.b git log']) {
+      assert.match(refusal(command, env) ?? '', /vs review read-only: refused `GIT_CONFIG_/, command);
+      assert.match(refusal(command, o.roEnv) ?? '', /vs review read-only: refused `GIT_CONFIG_/, `no ambient: ${command}`);
+    }
+    // Unsetting it from the agent shell is off the allowlist (the shim's plan does it).
+    assert.ok(refusal('unset GIT_CONFIG_COUNT; git log', env), 'unset is refused');
+    // Writes stay refused with the ambient set present.
+    assert.match(refusal('git commit -am x', env) ?? '', /refused `git commit/);
+  }
+  // Control: the same reads with no ambient set.
+  assert.equal(refusal('git log', o.roEnv), null);
+});
