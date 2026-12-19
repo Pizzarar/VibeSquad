@@ -3997,13 +3997,15 @@ async function commandVersion(flags) {
       const repoRoot = resolveMainCheckout(ctx.cwd);
       let line;
       if (flags.stop) { result = await bp.stopPreview({ project, ref: id, repoRoot }); line = result.stopped ? `stopped (port ${result.port} freed)` : "no preview running for that branch"; }
-      else if (flags.status) { result = bp.previewStatus({ project, ref: id }); line = result ? `pinned ${result.pinnedSha.slice(0, 8)}  tip ${result.tipSha.slice(0, 8)}  ${result.behind} commits behind, ${result.resolved} hits resolved  (${result.open} open)` : "no preview for that branch"; }
+      else if (flags.status) { result = bp.previewStatus({ project, ref: id }); line = result ? `pinned ${result.pinnedSha.slice(0, 8)}  tip ${(result.tipSha ?? "?").slice(0, 8)}  ${result.behind ?? "?"} commits behind, ${result.resolved} hits resolved${result.running ? "" : "  (not running)"}` : "no preview for that branch"; }
       else if (flags.hit !== undefined) {
         let repro = null;
         if (flags.reproJson !== undefined) { try { repro = JSON.parse(flags.reproJson); } catch { throw new Error("--repro-json must be a JSON array of strings"); } }
-        result = ph.addHit({ project, ref: id, text: flags.hit, repro });
+        const pv = bp.readPreview(project, id);
+        if (!pv) throw new Error("no preview for that branch: start it first (vs version preview <branch>)");
+        result = await ph.addHit({ project, ref: id, sha: pv.pinnedSha, text: flags.hit, repro });
         line = `hit ${result.id} at ${result.sha.slice(0, 8)} (${result.status})`;
-      } else if (flags.verify) { result = await ph.verifyHits({ project, ref: id, repoRoot }); line = result.map((r) => `${r.id} ${r.outcome}`).join("\n") || "no open hits"; }
+      } else if (flags.verify) { result = await ph.verifyOpenHits({ project, ref: id, repoRoot }); line = result.map((r) => `${r.id} ${r.status}${r.lastVerify?.timedOut ? " (timeout)" : ""}`).join("\n") || "no open hits"; }
       else { result = await bp.startPreview({ project, ref: id, repoRoot, refresh: !!flags.refresh, createdBy: ctx.identity?.agentId ?? null }); line = `${result.url}  pinned ${result.sha.slice(0, 8)}  ${result.versionId}${result.reused ? "  (already running)" : ""}`; }
       process.stdout.write((flags.json ? JSON.stringify(result) : line) + "\n");
       return 0;

@@ -43,7 +43,7 @@ const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8",
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 
 export function readPreview(project, ref, { home } = {}) {
-  try { return JSON.parse(readFileSync(stateFile(project, ref, home), "utf8")); } catch { return null; }
+  try { const r = JSON.parse(readFileSync(stateFile(project, ref, home), "utf8")); return { ...r, pinnedSha: r.pinnedSha ?? r.sha }; } catch { return null; }
 }
 
 export function listPreviews(project, { home } = {}) {
@@ -87,7 +87,7 @@ export async function startPreview({ project, ref, repoRoot, refresh = false, ro
   checkRef(ref);
   const tip = tipOf(repoRoot, ref);
   const prior = readPreview(project, ref, { home });
-  const sha = prior && !refresh ? prior.pinnedSha : tip;
+  const sha = prior && !refresh ? (prior.pinnedSha ?? prior.sha) : tip;
   if (prior && alive(prior.pid)) {
     if (prior.pinnedSha === sha) return { ...prior, reused: true, ...previewBadge({ project, ref, repoRoot, pinnedSha: sha, home }) };
     await stopPreview({ project, ref, home, root, keepRecord: true });
