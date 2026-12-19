@@ -347,6 +347,26 @@ describe("syntax-guard review fixes", () => {
     assert.match(r.message, /ORIG_HEAD unreadable, could NOT undo/);
   });
 
+  // ---- review2 rn-44ec1d12a74b ----
+  test("review2 M: a fast-forward of master onto an existing merge commit is still checked and undone", () => {
+    const { work } = freshRepo();
+    const head = ok(work, ["rev-parse", "HEAD"]);
+    ok(work, ["checkout", "-q", "-b", "other-bad"]);
+    write(work, "server/x.mjs", BROKEN);
+    commitAll(work, "bad");
+    ok(work, ["checkout", "-q", "-b", "feat-merged", head]);
+    // The unit's first move is a --no-ff merge (not on master: no gate), so its tip M has parents (head, other-bad).
+    ok(work, ["merge", "-q", "--no-ff", "-m", "Merge other-bad", "other-bad"]);
+    const m = ok(work, ["rev-parse", "HEAD"]);
+    assert.equal(ok(work, ["rev-parse", "HEAD^1"]), head);
+    ok(work, ["checkout", "-q", "master"]);
+    const r = run(work, ["merge", "--ff-only", "feat-merged"]);
+    assert.match(r.err, /refusing to fast-forward refs\/heads\/master/);
+    assert.match(r.err, /server\/x\.mjs:2 {2}SyntaxError/);
+    assert.match(r.err, /fast-forward undone/);
+    assert.equal(ok(work, ["rev-parse", "HEAD"]), head, `master must not stay on ${m}`);
+  });
+
   test("M2: a .js under a package.json with no \"type\" must parse as CommonJS; ESM syntax there is refused with a hint", async () => {
     const { work } = freshRepo({ hooks: false });
     const base = ok(work, ["rev-parse", "HEAD"]);

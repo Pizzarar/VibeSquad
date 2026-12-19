@@ -678,9 +678,20 @@ export async function checkMergeSyntax({ cwd = process.cwd(), git = defaultGit }
  * idea-2854 review M1: .githooks/post-merge. git runs no pre-merge hook for a fast-forward, so `git merge <unit>` could move
  * master/main onto an unparseable .mjs. After a fast-forward of master/main, the changed JS in ORIG_HEAD..HEAD (blobs
  * origin/<branch> already has skipped, so a `git pull` is never blocked) must pass `node --check`; on failure (or any git
- * error: fail closed) the fast-forward is undone with `git reset --keep ORIG_HEAD`. A merge commit (first parent ORIG_HEAD)
- * was already gated by pre-merge-commit and is left alone, so `git merge --no-ff --no-verify` stays the one bypass.
+ * error: fail closed) the fast-forward is undone with `git reset --keep ORIG_HEAD`. A merge commit this command made (first parent
+ * ORIG_HEAD and reflog "Merge made by"; a fast-forward onto an older merge commit is still checked) was already gated by
+ * pre-merge-commit and is left alone, so `git merge --no-ff --no-verify` stays the one bypass.
  */
+/** review2 M: did the last update of <ref> (reflog, to <head>) create a merge commit? Unreadable reflog = no (so: checked). */
+function madeMergeCommit({ ref, head, cwd, git }) {
+  try {
+    const [sha = "", subject = ""] = git(["log", "-g", "-1", "--format=%H%x00%gs", ref, "--"], cwd).trim().split("\0");
+    return sha === head && /: Merge made by /.test(subject);
+  } catch {
+    return false;
+  }
+}
+
 export async function checkFastForwardSyntax({ squash = "0", cwd = process.cwd(), git = defaultGit } = {}) {
   if (String(squash) === "1") return { ok: true, message: "" }; // --squash: HEAD did not move
   let ref = "";
@@ -697,7 +708,9 @@ export async function checkFastForwardSyntax({ squash = "0", cwd = process.cwd()
     head = git(["rev-parse", "--verify", "-q", "HEAD^{commit}"], cwd).trim();
     if (orig === head) return { ok: true, checked: 0, failures: [] };
     const parents = git(["rev-list", "--parents", "-n", "1", head], cwd).trim().split(/\s+/).slice(1);
-    if (parents.length >= 2 && parents[0] === orig) return { ok: true, checked: 0, failures: [], mergeCommit: true };
+    // review2 M: a fast-forward onto an existing merge commit (unit branch made with `git merge --no-ff` first) has the same
+    // parent shape, so only a merge commit THIS command made (reflog "...: Merge made by ...") skips; anything else is checked.
+    if (parents.length >= 2 && parents[0] === orig && madeMergeCommit({ ref, head, cwd, git })) return { ok: true, checked: 0, failures: [], mergeCommit: true };
     return checkPushedSyntax({ localSha: head, exclude: [orig], sharedRef: `refs/remotes/${SHARED_REMOTE}/${ref.slice("refs/heads/".length)}`, cwd, git });
   }, "syntax gate");
   if (syntax.ok) return { ok: true, message: "", syntax };
