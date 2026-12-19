@@ -3,11 +3,13 @@
   gap: 4px;
   min-width: 0;
   overflow-x: auto;
-  padding: 4px max(8px, env(safe-area-inset-right)) 5px max(8px, env(safe-area-inset-left));
+  padding: 2px max(8px, env(safe-area-inset-right)) 2px max(8px, env(safe-area-inset-left));
   border-top: 1px solid var(--border);
   scrollbar-width: thin;
 }
-.shell-v2-station-strip button {
+.shell-v2-frame .shell-v2-station-strip button {
+  min-height: 26px;
+  padding-block: 1px;
   display: inline-flex;
   align-items: center;
   flex: none;
@@ -117,3 +119,20 @@ html[data-vibe="boring"] .shell-v2-workspace:has(> .shell-v2-station-panel) > :i
   color: var(--st-err);
 }
 .shell-v2-station-hit input { flex: 1 1 160px; min-width: 0; }
+
+/* The station row uses space that was previously part of the workspace. */
+html[data-vibe="boring"] .boring-app:has(.shell-v2-station-strip) .boring-decision-desk.shell-v2-workspace {
+  min-height: 480px;
+}
+
+@media (max-height: 780px) {
+  html[data-vibe="boring"] .boring-app[data-shell="v2"] > .boring-main:has(> .shell-v2-workspace) > .boring-topbar {
+    min-height: 36px;
+    padding-block: 2px;
+    row-gap: 2px;
+  }
+  html[data-vibe="boring"] .shell-v2-frame:has(.shell-v2-station-strip) .shell-v2-header {
+    min-height: 42px;
+    padding-block: 2px;
+  }
+}

@@ -2,12 +2,12 @@ import { useRef, useState } from "react";
 import { bustUrl } from "./boringBusts";
 import { DEMO } from "./demoFlag";
 import { isLive, pinsForSquad, quickBugsPinForSquad } from "./pins";
-import { runnerSend } from "./runnerBridge";
+import { getPaseoState, sendMessage } from "./paseo";
 import { skyZonesFor } from "./skyZonesLogic";
 import type { StationTab } from "./stations/catalog";
 import { useStationProject } from "./stations/project";
 import type { StationDescriptor } from "./stations/types";
-import { getLocalReadOnly, useLocalReadOnly } from "./userName";
+import { getDeviceRole, getLocalReadOnly, useLocalReadOnly } from "./userName";
 
 const pending = new Set<string>();
 
@@ -50,12 +50,17 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
   async function send(agentId: string, text: string, success: string, clearNote = false) {
     const message = `Project: ${projectName}\nStation: ${label}\nLooking at: ${lookingAt}\n\n${text}`;
     const key = JSON.stringify([agentId, message]);
-    if (!canSend || getLocalReadOnly() || pending.has(key)) return;
+    if (!canSend || getDeviceRole() !== "owner" || getLocalReadOnly() || pending.has(key)) return;
+    const target = getPaseoState().agents.get(agentId);
+    if (!target || target.archivedAt || target.status === "closed") {
+      setResult({ text: "This agent is no longer available.", error: true });
+      return;
+    }
     pending.add(key);
     setSending(true);
     setResult(undefined);
     try {
-      await runnerSend(agentId, message);
+      await sendMessage(agentId, message);
       if (clearNote) setNote("");
       setResult({ text: success });
     } catch (error) {
@@ -92,7 +97,7 @@ export function ShellV2StationFrame({ tab, station, project, projectName, screen
         {lanes.map(({ id, label: lane, agent }) =>
           <button key={id} type="button" disabled={unavailable} onClick={() => {
             setMenu(false);
-            void send(agent.id, "Review this part of the station.", `Sent to ${lane}.`);
+            void send(agent.id, "Review this part of the station and draft a Promise for owner approval before building.", `Sent to ${lane}.`);
           }}>{lane}</button>)}
       </div>}
       {pin && <div className="shell-v2-station-for">Click what looks wrong, then tell Bugs below.</div>}

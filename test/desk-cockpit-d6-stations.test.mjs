@@ -50,11 +50,17 @@ test("station takeover preserves the track and attention, renders Live and Next,
     await usage.click();
     await panel.getByText("Live", { exact: true }).waitFor();
     assert.equal(await page.getByTestId("shell-v2-track").isVisible(), true);
-    if (await attention.count()) assert.equal(await attention.isVisible(), true);
-    if (await monitor.count()) assert.equal(await monitor.isVisible(), false);
+    assert.equal(await attention.isVisible(), true);
+    assert.equal(await monitor.isVisible(), false);
     const wireframe = strip.getByRole("button", { name: "Wireframe, Next" });
     await wireframe.click();
-    await panel.getByText("This station is coming next.").waitFor();
+    const stub = panel.getByText("This station is coming next.");
+    await stub.waitFor();
+    await panel.getByRole("button", { name: "Pin a hit" }).click();
+    await stub.click();
+    await panel.getByText("Looking at This station is coming next.").waitFor();
+    await panel.getByRole("button", { name: "Looks wrong" }).click();
+    assert.equal(await panel.getByRole("textbox").inputValue(), "Looks wrong");
     assert.equal(await panel.getByRole("button", { name: "Send hit" }).isDisabled(), true);
     await page.keyboard.press("Escape");
     await panel.waitFor({ state: "detached" });
@@ -68,6 +74,15 @@ test("station takeover preserves the track and attention, renders Live and Next,
     await squad.click();
     await panel.getByText("Live", { exact: true }).waitFor();
     assert.equal(await strip.evaluate(node => node.scrollWidth > node.clientWidth && node.scrollLeft > 0), true);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+    await page.goto(baseUrl + "/?demo=1&riff=1&focus=1&agent=wireframe%3Amock%3Aartifact-1");
+    await panel.getByText("Looking at Mock artifact-1").waitFor();
+    await page.keyboard.press("Escape");
+    await panel.waitFor({ state: "detached" });
+
+    await page.setViewportSize({ width: 320, height: 780 });
+    await page.getByTestId("phone-cockpit").waitFor();
+    assert.equal(await strip.count(), 0);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
   });
 });
