@@ -39,6 +39,7 @@ import { createAgentClient, readBrainstormSummary, writeBrainstormSummary } from
 import { getBackend, isRunnerId, listRunnerAgentsLive, listRunnerAgentsSync, readRunnerAgentSync, sharedRunnerBackend } from "../server/backend/index.mjs";
 import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof, patchToVsServer, postToVsServer, renderUnitArtGallery, verifyCaller } from "../server/mcp/tools.mjs";
 import { waiverAudited } from "../server/review-waiver.mjs";
+import { formatReviewOverrideAuth } from "../server/route-override.mjs";
 import { verifyReview } from "../server/review-risk.mjs";
 import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "../server/verdict.mjs";
 import { reviewCoversTip } from "../server/review-equivalence.mjs";
@@ -355,6 +356,8 @@ export function parseArgs(argv) {
     "stakesReason",
     "overrideReason",
     "overrideAuthRef",
+    "overrideCaller",
+    "overrideLane",
     "cwd",
     "prompt",
     "promptFile",
@@ -680,6 +683,7 @@ Usage:
   vs log needs-you "<ask>" [--decides "<what it changes>"] [--lean "<option>"] [--alt "<opt>"...] [--kind yesno|answer|offscreen]  (structured needs-you fields; free-text without flags still works; prints the Decision Desk id)
   vs log needs-you "<ask>" --kind action --verb <verb> [--args '<json-object>']  (typed owner action)
   vs log decision "<why>" --closes <decision-id|last>   close a Decision Desk card that is no longer needed (last = your own newest open needs-you); the server honours it only from the card's asker or its lane's live lead or Buddy
+  vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>   issue a Review-pin authorization record (owner or Squad Overlord): logs "review-override-auth caller=<id> lane=<id>[; <note>]" and prints the --override-auth-ref timestamp (valid 15 minutes)
   vs handoff [--out <path>] [--judgment-file <path> | --judgment -]  (writes the packet only — does NOT start a successor; run \`vs lead handoff\` to transfer the lane; Judgment max 40 lines; never hand-edit the packet)
   vs inbox add "<idea 1>" ["<idea 2>" ...] [--lane <lane>|bug] [--from-brainstorm] [--source <tag>] [--request-id <id>] [--card-type bug|pref|owner-confirm --payload <json>]  (retry with the same id is a no-op; --lane bug = your Squad's Bug Runner lane)
     Adds untriaged cards eligible for idle kicks (JSON status "parked", no parkedAt).
@@ -756,7 +760,7 @@ Usage:
   vs lesson add "<title>" "<rule>" [--category <cat>] [--cause <c>] | list [query] | retire <title|id> [--reason "<why>"]   retire keeps the line in lessons.jsonl (audit trail) but drops it from the boot "Recent lessons" digest
   vs art gallery <unit> <sprite...> [--out <path> | --out-dir <dir>]   render a 2x gallery of 1–3 PNGs, up to 1024px wide
   vs spawn --title "<t>" --profile "<profile>" --prompt "<text>" | --prompt-file <path|-> [--cwd <dir>] [--provider <p>] [--model <m>] [--override-reason <text>] [--override-auth-ref <decision ISO timestamp>] [--promise proposal:<id>] [--stakes-reason <text>] [--stakes <tierA-security|tierA-invariant|normal|mechanical>] [--kind <docs|audit|spike|pre-check|...>]   start a worker in your lane (long brief: --prompt-file <path>, or "-" for stdin)
-    Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision from the last 15 minutes. Issue it with vs log decision "review-override-auth caller=<agent-id> lane=<lane-id>"
+    Review pins require --override-reason. Callers without owner or Overlord authority also need --override-auth-ref with the ISO timestamp of a Squad owner or Overlord decision from the last 15 minutes. Issue it with vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>, or by hand as vs log decision "review-override-auth caller=<agent-id> lane=<lane-id>[; <note>]" (text after the first ";", " -- " or newline is an annotation, ignored for matching)
   vs lead handoff [--lane <code>] [--steer "<note>"] [--profile "<Lead profile>"] | vs lead retire [--lane <code>] [--force]   hand the lane's lead to a successor (--profile: a role=lead profile, see \`vs profiles --role lead\`; default inherits the old lead's), or retire stale predecessor leads to former-lead (owner/Overlord/lane lead/Buddy; --force also retires the live lead: Overlord on another lane or owner only, logged as a decision)
   vs restart [--dry-run] [--timeout <sec>] [--no-force] [--kill-background]   OWNER/Overlord only, never from a worker: restart the runner + VS server detached, once idle (waits for running:0 and no held background work, default 600s). Background work still running defers it and names the holders' leads with a ready-to-send drain ask; no timer retries: within 30 min it refuses until each named lead logged restart-feedback 'drained restart', and a successful restart sends them 'restart-done'. --kill-background: the owner's shell only (per-run OK). Result in ~/.vibesquad/restart-<ts>.json
   vs restart request <tip> [--deadline <min, default 30>] [--needs <Live-Needs tokens>] [--team-only] [--window] [--reason "<why>"] [--urgent] | vs restart status [--json] | vs restart abort [--reason "<why>"] | vs restart extend <min>   request/abort/extend: OWNER/Overlord only. extend (idea-673) pushes an open request's drain deadline out, or a vs restart still waiting for runner idle (its wait deadline and drain); abort while vs restart waits stops it before anything is stopped. Requests drain immediately after a quiet period. A successful restart queues normal requests for 15 minutes from its finish. --urgent bypasses the cooldown. Later tips join the current drain or chain after a ready/firing restart succeeds. Abort or failure cancels the chain.
@@ -824,7 +828,16 @@ async function commandLog(flags) {
 
   if (!flags._.length) throw new Error(`log needs a type. Types: ${LOG_TYPES.join(", ")}`);
   const rawType = flags._[0];
-  const textRaw = flags._.slice(1).join(" ");
+  let textRaw = flags._.slice(1).join(" ");
+  // idea-2947: emit the typed Review-pin authorization record; the positional text becomes its annotation.
+  const overrideAuth = flags.overrideCaller !== undefined || flags.overrideLane !== undefined;
+  if (overrideAuth) {
+    if (rawType !== "decision") throw new Error("--override-caller/--override-lane apply to decision entries only");
+    if (typeof flags.overrideCaller !== "string" || typeof flags.overrideLane !== "string") {
+      throw new Error('usage: vs log decision ["<note>"] --override-caller <agent-id> --override-lane <lane-id>');
+    }
+    textRaw = formatReviewOverrideAuth({ caller: flags.overrideCaller, lane: flags.overrideLane, note: textRaw });
+  }
 
   if (!LOG_TYPE_SET.has(rawType)) {
     throw new Error(`unknown log type "${rawType}". Allowed: ${LOG_TYPES.join(", ")}`);
@@ -892,6 +905,7 @@ async function commandLog(flags) {
     ...(closes ? { closes } : {}),
   });
   process.stdout.write(JSON.stringify(entry) + "\n");
+  if (overrideAuth && entry?.ts) process.stderr.write(`override-auth-ref: ${entry.ts} (the caller passes --override-auth-ref ${entry.ts} within 15 minutes)\n`);
   if (entry?.decisionId) process.stderr.write(`decision id: ${entry.decisionId} (no longer needed? vs log decision "<why>" --closes ${entry.decisionId})\n`);
   if (entry?.close) {
     const c = entry.close;
