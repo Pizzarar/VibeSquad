@@ -242,6 +242,24 @@ export function demoTimeline(agentId: string): { item: unknown; seqStart: number
     { type: "assistant_message", text: "That's `idea-729`; `idea-999` is gone." },
     { type: "assistant_message", text: "`msg:-20` predates the loaded history." },
   ];
+  // @desk A3 fixtures (`?demo&a3fixture`): fake prop ids only, never a real proposal.
+  if (typeof location !== "undefined" && new URLSearchParams(location.search).has("a3fixture")) {
+    const f = (lang: string, body: string) => "```" + lang + "\n" + body + "\n```";
+    items.push(
+      { type: "assistant_message", text: `Ready for you.\n\n${f("vs:promise", "proposal: prop-a3000001\nlane: studio-scheduler")}` },
+      { type: "assistant_message", text: "Please approve prop-a3000002 when you can, and also prop-a3000004." },
+      { type: "assistant_message", text: "Second mention of prop-a3000002. Don’t apply prop-a300000c." },
+      { type: "assistant_message", text: `Next step.\n\n${f("vs:decision", "summary: prop-a3000003 is waiting on you.\ndo: Hold the merge\nalt: Apply prop-a3000003\nalt: Don't apply prop-a3000006 yet")}` },
+      { type: "assistant_message", text: `Lane check.\n\n${f("vs:promise", "proposal: prop-a3000005\nlane: some-other-lane")}\n\n${f("vs:promise", "proposal: prop-a3000005")}` },
+      // Rework 3: a second decision whose other option names a different proposal (no slot for it), and a question card.
+      { type: "assistant_message", text: `Then this.\n\n${f("vs:decision", "summary: Second fixture choice.\ndo: Keep waiting\nalt: Apply prop-a3000007\nalt: Apply prop-a3000008 instead\nalt: Don\u2019t apply prop-a3000009 yet")}` },
+      { type: "assistant_message", text: `One question.\n\n${f("vs:decision", "kind: answer\nsummary: Which fixture colour do you want?")}` },
+      // Rework 4: a decision and a vs:promise fence for the SAME proposal in one message. The fence holds the card; the option must still reach it.
+      { type: "assistant_message", text: `Repeated fence.\n\n${f("vs:promise", "proposal: prop-a3000001")}` },
+      // Newest message, so it is also the pinned decision above the chat. prop-a300000b has no card anywhere.
+      { type: "assistant_message", text: `Both at once.\n\n${f("vs:decision", "summary: Fence and decision fixture.\ndo: Keep the old plan\nalt: Apply prop-a300000a\nalt: Skip review and apply prop-a300000b\nalt: Don’t apply prop-a300000b")}\n\n${f("vs:promise", "proposal: prop-a300000a")}` },
+    );
+  }
   return agentId ? items.map((item, i) => ({ item, seqStart: i, timestamp: new Date(Date.now() - (items.length - i) * 7 * 60_000).toISOString() })) : [];
 }
 

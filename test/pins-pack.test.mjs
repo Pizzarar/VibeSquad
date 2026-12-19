@@ -33,6 +33,9 @@ test("(a) packs carry the new rules", () => {
   }
   assert.ok(LEAD_FALLBACK_PACK.includes("## In flight"));
   assert.ok(LEAD_FALLBACK_PACK.includes("PASS"));
+  for (const pack of [BRAINSTORM_PACK, LEAD_FALLBACK_PACK]) {
+    assert.match(pack, /```vs:promise.*proposal: prop-83bab5ab.*optional `lane:`/);
+  }
   const prompt = buildBrainstormInitialPrompt({ laneId: "pinned", laneUpper: "PINNED", summaryContent: "x", latestPlan: "docs/PLAN_X.md" });
   assert.ok(prompt.includes("vs:looks-done") && prompt.includes("Who's here") && prompt.includes("Done when"));
   assert.ok(readBrainstormSummary("no-such-lane-xyz").content.includes("no brief yet"));

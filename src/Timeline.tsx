@@ -1,6 +1,6 @@
 import { ConferenceLaunchCard, ConferenceLaunchContext } from "./ConferenceLaunchCard";
 import { parseConferenceLaunch } from "./conferenceLaunch";
-import { Component, Fragment, useContext, type ReactNode, useCallback, useSyncExternalStore, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { Component, createContext, Fragment, useContext, type ReactNode, useCallback, useSyncExternalStore, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PaseoAgentTimelineEvent } from "./agentTypes";
 import { messageCtxItems, openContextMenu, selectionWithin, type CtxItem } from "./CommandPalette";
 import { fileActionItems, usePaneGuard } from "./ChatFileActions";
@@ -35,7 +35,7 @@ import { SubagentList } from "./SubagentList";
 import { Spinner, Stamp, TimelineSkeleton, useDelayedBusy } from "./QuickWinsUi";
 import { MermaidView } from "./MermaidView";
 import { noteTimelineOffers, useLooksDoneId } from "./PinGrid";
-import { refreshDismissedCards } from "./pinActions";
+import { isDecisionDismissed, refreshDismissedCards, dismissedVersion, subscribeDismissed } from "./pinActions";
 import { CouncilGuestCard } from "./CouncilGuestCard";
 import { placeGuests, type CouncilAsk } from "./councilAsk";
 import { decodeChatTransfer, findContextEntry, logDecisionCommand, messageSourceRef } from "./contextChipLogic";
@@ -47,6 +47,8 @@ import { useDeviceRole, useLocalReadOnly } from "./userName";
 import { SpinOffCard, SendToCard, findPinForAgent, showPinToast, useSendTo } from "./PinIdeas";
 import { LooksDoneCard } from "./PinDone";
 import { DecisionCard } from "./DecisionCard";
+import { ChatProposalApplyCard, focusApplyControl, useProposalOwners } from "./ChatProposalApplyCard";
+import { decisionApplyProposal, negatedApplyIds, negatedProseApplyIds, parsePromiseFence, proposalIdsIn, type PromiseRef } from "./proposalChatLogic";
 import { decisionCardId, parseDecision } from "./decisionLogic";
 import { cardId, hasLooksDone, isHubPin, parseSendTo, parseSpinOff, sendToCardId, sendToLegacyId, spinOffCardId } from "./pins";
 import { etClock } from "./etTime";
@@ -441,6 +443,89 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
 
 // ─── Markdown renderer ────────────────────────────────────────────────────────
 
+type ProposalSlot = { entry?: Entry; index: number; fence: boolean };
+
+const ProposalTimelineContext = createContext<{
+  slots: ReadonlyMap<string, ProposalSlot>;
+  openChips: ReadonlyMap<string, string>;
+  setChip: (message: string, id?: string) => void;
+} | null>(null);
+
+function proposalSlots(tokens: Token[], agentId: string, entry?: Entry) {
+  const slots: [string, ProposalSlot][] = [];
+  tokens.forEach((tok, index) => {
+    if (tok.type !== "code_block") return;
+    const lang = tok.lang.trim().toLowerCase();
+    if (lang === "vs:promise") {
+      const ref = parsePromiseFence(tok.code);
+      if (ref) slots.push([ref.proposalId, { entry, index, fence: true }]);
+    } else if (lang === "vs:decision") {
+      const decision = parseDecision(tok.code);
+      const id = decision && decision.kind !== "answer" ? decisionApplyProposal(decision) : null;
+      if (decision && id && !isDecisionDismissed(decisionCardId(agentId, decision, messageSourceRef(agentId, entry)))) {
+        slots.push([id, { entry, index, fence: false }]);
+      }
+    }
+  });
+  return slots;
+}
+
+function indexProposalSlots(slots: [string, ProposalSlot][]) {
+  const owners = new Map<string, ProposalSlot>();
+  for (const [id, slot] of slots) {
+    const owner = owners.get(id);
+    if (!owner || (slot.fence && !owner.fence)) owners.set(id, slot);
+  }
+  return owners;
+}
+
+function ProposalFence({ teamId, proposal }: { teamId: string; proposal: PromiseRef }) {
+  const host = useRef<HTMLDivElement>(null);
+  const [dismissed, setDismissed] = useState(false);
+  useEffect(() => {
+    if (!dismissed) return;
+    const node = host.current;
+    const reopen = () => setDismissed(false);
+    node?.addEventListener("vs:reopen-apply", reopen);
+    return () => node?.removeEventListener("vs:reopen-apply", reopen);
+  }, [dismissed]);
+  return <div ref={host} className="tl-promise-block" data-testid="tl-promise-block" data-proposal-id={proposal.proposalId} data-reopen-apply={dismissed || undefined}>
+    {!dismissed && <ChatProposalApplyCard teamId={teamId} laneId={proposal.laneId} proposalId={proposal.proposalId} onDismiss={() => setDismissed(true)} />}
+  </div>;
+}
+
+function ProposalChips({ teamId, message, ids, slots }: { teamId: string; message?: string; ids: string[]; slots: ReadonlyMap<string, ProposalSlot> }) {
+  const timeline = useContext(ProposalTimelineContext);
+  const [localOpen, setLocalOpen] = useState<string>();
+  const open = timeline && message ? ids.find(id => timeline.openChips.get(id) === message && !slots.has(id)) : localOpen;
+  const owners = useProposalOwners();
+  const pendingFocus = useRef<(() => void) | null>(null);
+  useEffect(() => () => pendingFocus.current?.(), []);
+  const setOpen = (id?: string) => {
+    if (timeline && message) timeline.setChip(message, id);
+    else setLocalOpen(id);
+  };
+  return (
+    <div className="tl-proposal-chips" data-testid="tl-proposal-chips">
+      <div className="tl-proposal-chip-row">
+        {ids.map(id => {
+          const linked = slots.has(id) || (owners.has(id) && open !== id);
+          return <button key={id} type="button" className="btn ghost small tl-proposal-chip"
+            data-testid={linked ? undefined : `tl-proposal-chip-${id}`}
+            aria-expanded={linked ? undefined : open === id}
+            onClick={() => {
+              pendingFocus.current?.();
+              if (open === id) { setOpen(); return; }
+              pendingFocus.current = focusApplyControl(id);
+              if (!pendingFocus.current && !linked) setOpen(id);
+            }}>{linked ? "View" : "Apply"} {id}</button>;
+        })}
+      </div>
+      {open && <ChatProposalApplyCard key={open} teamId={teamId} proposalId={open} onDismiss={() => setOpen()} />}
+    </div>
+  );
+}
+
 export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, entries, citing, hasMore }: { text: string; agentId?: string; doc?: boolean; messageLegacyId?: string; entries?: Entry[]; citing?: Entry; hasMore?: boolean }) {
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
   const launch = useContext(ConferenceLaunchContext);
@@ -448,6 +533,26 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
   const newestOffer = useSendTo(agentId ?? null); // only for its pre-D1 ids
   useSyncExternalStore(subscribeBareNames, bareNamesVersion); // re-render when a bare filename resolves
   const tokens = tokenizeMarkdown(text, doc);
+  useSyncExternalStore(subscribeDismissed, dismissedVersion);
+  const timeline = useContext(ProposalTimelineContext);
+  const teamId = !doc && agentId ? findPinForAgent(agentId)?.squad.id : undefined;
+  const localSlots = teamId && agentId ? proposalSlots(tokens, agentId, citing) : [];
+  const slots = timeline && citing ? timeline.slots : indexProposalSlots(localSlots);
+  const ownsSlot = (id: string, index: number) => {
+    const slot = slots.get(id);
+    return slot?.entry === citing && slot?.index === index;
+  };
+  const noChip = new Set(localSlots.map(([id]) => id));
+  if (teamId && citing) {
+    for (const tok of tokens) {
+      if ("text" in tok) negatedProseApplyIds(tok.text).forEach(id => noChip.add(id));
+      if ("items" in tok) tok.items.flatMap(negatedProseApplyIds).forEach(id => noChip.add(id));
+      if (tok.type !== "code_block" || tok.lang.trim().toLowerCase() !== "vs:decision") continue;
+      const d = parseDecision(tok.code);
+      if (d && d.kind !== "answer") negatedApplyIds(d).forEach(id => noChip.add(id));
+    }
+  }
+  const chipIds = teamId && citing ? proposalIdsIn(text, noChip) : [];
 
   const renderInlineWithImages = (t: string) => {
     // Replace local images separately so they can get lightbox
@@ -513,6 +618,15 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
             );
           }
         }
+        if (lang === "vs:promise" && agentId && !doc) {
+          const ref = parsePromiseFence(tok.code);
+          if (ref && teamId) {
+            if (ownsSlot(ref.proposalId, i)) {
+              return <ProposalFence key={`${i}:${ref.proposalId}`} teamId={teamId} proposal={ref} />;
+            }
+            return <ProposalChips key={i} teamId={teamId} ids={[ref.proposalId]} slots={slots} />;
+          }
+        }
         if (lang === "vs:decision" && agentId) {
           const d = parseDecision(tok.code);
           if (d) {
@@ -521,7 +635,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
             const answered = d.kind === "answer" && after >= 0 &&
               entries?.some((entry, index) => index > after && entry.item?.type === "user_message" &&
                 (entry.sourceAgentId ?? agentId) === (citing?.sourceAgentId ?? agentId));
-            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id: decisionCardId(agentId, d, sourceRef), sourceRef }} variant="inline" answered={answered} />;
+            return <DecisionCard key={i} agentId={agentId} offer={{ ...d, id: decisionCardId(agentId, d, sourceRef), sourceRef }} variant="inline" answered={answered} applyCard={ownsSlot(decisionApplyProposal(d) ?? "", i)} />;
           }
         }
         if (lang.startsWith("vs:send-to") || /^\s*vs:send-to\s+[A-Za-z0-9_-]+/m.test(tok.code)) {
@@ -589,6 +703,7 @@ export function MarkdownRenderer({ text, agentId, doc = false, messageLegacyId, 
   return (
     <>
       <div className="tl-md">{tokens.map((tok, i) => renderToken(tok, i))}</div>
+      {chipIds.length > 0 && teamId && <ProposalChips teamId={teamId} message={messageLegacyId} ids={chipIds} slots={slots} />}
       {lightboxSrc && (
         <div className="img-lightbox" onClick={() => setLightboxSrc(null)}>
           <img src={lightboxSrc} alt="full size" />
@@ -1528,7 +1643,7 @@ export function Timeline({
   const [pendingJump, setPendingJump] = useState<{ seq: number } | null>(null);
   const [collapseTools] = usePref("chat.collapseToolCalls");
   const base = cut ? truncateAfter(entries, cut) : entries;
-  const filtered = filterEntries(base, filter);
+  const filtered = useMemo(() => filterEntries(base, filter), [base, filter]);
   const backstage = useMemo(() => backstageEnabled ? backstageRuns(base) : null, [backstageEnabled, base]);
   const shown = useMemo(() => groupToolRuns(filtered, collapseTools, undefined,
     backstage ? (a, b) => backstage.get(a) === backstage.get(b) : undefined,
@@ -1540,6 +1655,23 @@ export function Timeline({
     const rows = backstageRows.get(run);
     if (rows) rows.last = index;
     else backstageRows.set(run, { first: index, last: index });
+  });
+  const dismissed = useSyncExternalStore(subscribeDismissed, dismissedVersion);
+  const proposalTeam = findPinForAgent(agentId)?.squad.id;
+  const slots = useMemo(() => indexProposalSlots(proposalTeam ? shown.flatMap(row => {
+    if (row.kind !== "entry" || row.entry.item?.type !== "assistant_message" || typeof row.entry.item.text !== "string") return [];
+    const run = backstage?.get(row.entry);
+    if (run && !expandedBackstage.has(run.key)) return [];
+    const { text } = row.entry.item;
+    if (!text.includes("prop-")) return [];
+    return proposalSlots(tokenizeMarkdown(text), agentId, row.entry);
+  }) : []), [proposalTeam, shown, backstage, expandedBackstage, agentId, dismissed]);
+  const [openChips, setOpenChips] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const setChip = (message: string, id?: string) => setOpenChips(previous => {
+    const next = new Map(previous);
+    for (const [key, owner] of next) if (owner === message) next.delete(key);
+    if (id) next.set(id, message);
+    return next;
   });
   const blips = useMemo(() => recoveredBlips(base, agentStatus, formatToolError), [base, agentStatus]);
   const guestSlots = useMemo(
@@ -1913,7 +2045,9 @@ export function Timeline({
           </div>
         )
       )}
-      {shown.map((e, i) => (renderShownRow(e, i)))}
+      <ProposalTimelineContext.Provider value={{ slots, openChips, setChip }}>
+        {shown.map((e, i) => (renderShownRow(e, i)))}
+      </ProposalTimelineContext.Provider>
       {guestSlots.tail.map((a) => <CouncilGuestCard key={a.askId} ask={a} />)}
       {queuedAhead !== undefined && (
         <div className="tl tl-note info" data-testid="tl-queued">

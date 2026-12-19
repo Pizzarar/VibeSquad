@@ -170,7 +170,7 @@ export function ProposalApplyCard({ teamId, laneId, proposalId, onDismiss, onAct
   useEffect(() => { onActionable?.(actionable); }, [actionable]);  // eslint-disable-line react-hooks/exhaustive-deps
 
   if (dismissed) return null;
-  if (!item) return <section className="proposal-apply-card" data-testid="proposal-apply-card" aria-busy={!error}>
+  if (!item) return <section className="proposal-apply-card" data-testid="proposal-apply-card" data-proposal-id={proposalId} aria-busy={!error}>
     {error ? <p role="alert" className="proposal-apply-error">{clip(error, 200)}</p> : <p className="muted" role="status">Loading {proposalId}…</p>}
   </section>;
 

@@ -510,6 +510,11 @@ html[data-vibe="boring"] .usage-panel-head { font-size: 13px; text-transform: no
 html[data-vibe="boring"] .decision-card { border: 0; border-radius: 14px; background: var(--panel); box-shadow: none; padding: 14px 16px; }
 html[data-vibe="boring"] .decision-card .btn { border: 0; border-radius: 10px; background: var(--panel-hi); color: var(--text); box-shadow: none; }
 html[data-vibe="boring"] .decision-card .btn:hover { filter: brightness(1.08); }
+/* UX R6 M1: the real Apply inside a decision keeps its accent fill (the rule above flattens every .btn). */
+html[data-vibe="boring"] .decision-card .proposal-apply-card .btn.ok,
+html[data-vibe="boring"]:root:root .decision-card .proposal-apply-card .btn.ok:not(:disabled):hover,
+html[data-vibe="boring"]:root:root .decision-card .proposal-apply-card .btn.ok:not(:disabled):active,
+html[data-vibe="boring"]:root:root .decision-card .proposal-apply-card .btn.ok:not(:disabled):focus-visible { background: var(--accent); color: var(--on-accent); font-weight: 600; }
 
 /* ===== B5f: 4K type scale, wide Overview, segmented tabs, round dots, calm chat header. ===== */
 html[data-vibe="boring"] .boring-card-line,
@@ -3067,6 +3072,13 @@ html[data-vibe="boring"] .proposal-apply-error { color: var(--st-err, #ff7f93); 
 html[data-vibe="boring"] .proposal-apply-ok { color: var(--st-ok, #79dfa8); }
 html[data-vibe="boring"] .proposal-apply-actions { display: flex; flex-wrap: wrap; gap: 6px; }
 html[data-vibe="boring"] .proposal-apply-actions .btn { flex: 1 1 auto; min-height: 44px; }
+
+/* A3 (idea-2697): chat chips + inline cards for a named proposal. */
+html[data-vibe="boring"] .tl-proposal-chips { display: grid; gap: 6px; margin-top: 6px; min-width: 0; }
+html[data-vibe="boring"] .tl-proposal-chip-row { display: flex; flex-wrap: wrap; gap: 6px; min-width: 0; }
+html[data-vibe="boring"] .tl-proposal-chip { max-width: 100%; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .tl-promise-block { margin: 6px 0; min-width: 0; }
+html[data-vibe="boring"] .decision-apply-slot .proposal-apply-card { margin-top: 8px; }
 html[data-vibe="boring"] .proposal-apply-meta, html[data-vibe="boring"] .proposal-apply-lane-note, html[data-vibe="boring"] .proposal-apply-reason { font-size: 12px; }
 html[data-vibe="boring"] .proposal-apply-direction, html[data-vibe="boring"] .proposal-apply-caps { font-size: 13px; }
 /* Outranks the generic :root:root .btn.warn:not()... amber rule in styles.css (rest, hover, focus-visible). */

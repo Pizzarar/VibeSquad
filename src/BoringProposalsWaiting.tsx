@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ProposalApplyCard } from "./ProposalApplyCard";
+import { ChatProposalApplyCard } from "./ChatProposalApplyCard";
 import { groupWaiting, isWaiting, mergeWaiting, visibleWaiting, waitingKey, type WaitingRow } from "./proposalsWaiting";
 import { setProposalCounts, setProposalStatus } from "./proposalCounts";
 import type { ApplyItem } from "./proposalApplyLogic";
@@ -67,8 +67,12 @@ export function BoringProposalsWaiting({ teamIds, visibleIds, nameOf, onShowHidd
   useEffect(() => () => { setProposalCounts({}); setProposalStatus("loading"); }, []);
   const card = (r: WaitingRow) => (
     <div key={waitingKey(r)} className="boring-proposals-waiting-row" data-testid={needs(r) ? "boring-proposals-waiting-row" : "boring-proposals-authorized-row"}
-      data-squad={r.teamId} onClickCapture={() => touched.current.add(waitingKey(r))}>
-      <ProposalApplyCard teamId={r.teamId} laneId={r.laneId} proposalId={r.proposal.id}
+      data-squad={r.teamId} onClickCapture={(event) => {
+        if (event.target instanceof Element && event.target.closest('[data-testid="proposal-apply-card"]')) {
+          touched.current.add(waitingKey(r));
+        }
+      }}>
+      <ChatProposalApplyCard teamId={r.teamId} laneId={r.laneId} proposalId={r.proposal.id}
         onActionable={(a) => setDone((d) => { const k = waitingKey(r); if (a === !d.has(k)) return d; const n = new Set(d); if (a) n.delete(k); else n.add(k); return n; })}
         onDismiss={() => setDismissed((d) => new Set(d).add(waitingKey(r)))} />
     </div>
