@@ -46,7 +46,7 @@ export const GUEST_REPLY_RULES = [
 ].join("\n");
 export const GUEST_PREAMBLE = `You are a guest reviewer. Answer the owner's question directly. No actions.\n${GUEST_REPLY_RULES}`;
 export const NO_TOOLS_REASON = "unavailable: no tools-off mode";
-export const GROK_WIN32_REASON = "unavailable: grok guest seat is POSIX-only until Windows process-tree tracking exists";
+export const GROK_WIN32_REASON = "unavailable: this guest seat is POSIX-only until Windows process-tree tracking exists";
 
 // A local model's own transport and proof take precedence over its hosting provider.
 function guestEntry({ provider, model }, { providers = PROVIDERS, localRoutes } = {}) {
