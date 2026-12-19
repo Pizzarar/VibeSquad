@@ -1011,7 +1011,8 @@ export function readOnlyGitWrite(argv, { cwd = process.cwd(), env = process.env,
   if (envRefusal) return envRefusal;
   const words = (argv ?? []).map((w) => (typeof w === 'object' ? w : { text: String(w), dynamic: false, quoted: true }));
   const at = resolveHost(cwd);
-  lookup ??= (globals, sub) => gitAliasLookup(globals, sub, { cwd: at, env, git });
+  // The alias lookup is a git run of its own: trace2 off there too (1219C-G grok r3 M1; a global config may name a target).
+  lookup ??= (globals, sub) => gitAliasLookup(globals, sub, { cwd: at, env: { ...env, ...READ_ONLY_GIT_ENV_SET }, git });
   const gitEnv = { workTree: env?.GIT_WORK_TREE || null, gitDir: env?.GIT_DIR || null };
   const { label, g, unsafeAlias } = classifyGit(words, at, gitEnv, { lookup });
   if (unsafeAlias) return label;

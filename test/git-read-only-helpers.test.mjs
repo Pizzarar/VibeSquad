@@ -1,13 +1,19 @@
 // 1219C-G grok r2 (rn-b4e6ed9ea871 H1/H2/M1/L1): a read-only worker's git never runs a repo-configured program. Every
 // allowlisted read runs through the worker git shim against a repo whose config, attributes, hooks, submodule and env all
-// point every helper git knows at a marker script; no marker may appear. Controls prove the same config is live.
+// point every helper git knows at a marker script; no marker may appear. Controls prove the same config is live: one per
+// planted helper (1219C-G grok r3 M2). Not planted, because no non-interactive git run can fire them, so a marker would
+// prove nothing: the web help browser (help.format=web needs installed HTML docs), gpg.ssh.program (needs a real SSH
+// signature) and merge drivers (only merges run them, and every merge form is off the allowlist). The plan still switches
+// those keys off (READ_ONLY_GIT_CONFIG, READ_ONLY_NAMED_CONFIG; plan shape in test/grok-sub-provider.test.mjs). The pager
+// fires here only through `grep -O` (git starts no pager when stdout is a pipe), which is its control.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
-import { applyGitShim, readOnlyGitWrite } from '../runner/git-guard.mjs';
+import { existsSync } from 'node:fs';
+import { applyGitShim, applyReadOnlyGitShim, readOnlyGitWrite } from '../runner/git-guard.mjs';
 
 const ID = { GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@example.invalid', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@example.invalid' };
 // The test's own GIT_* (an editor, a trace) never leak into the repos or the gate under test.
@@ -28,8 +34,8 @@ function hostileRepo(t) {
     return f;
   };
   const m = {};
-  for (const k of ['fsmonitor', 'external', 'textconv', 'command', 'gpg', 'gpgssh', 'pager', 'uploadpack', 'credential', 'ssh',
-    'browser', 'man', 'askpass', 'merge', 'envdiff', 'process']) m[k] = marker(k, k === 'process' ? 'exit 1' : 'exit 0');
+  for (const k of ['fsmonitor', 'external', 'textconv', 'command', 'gpg', 'pager', 'uploadpack', 'credential', 'ssh', 'man',
+    'askpass', 'envdiff', 'process', 'editor']) m[k] = marker(k, k === 'process' ? 'exit 1' : 'exit 0');
   m.clean = marker('clean', 'exec cat');
   m.smudge = marker('smudge', 'exec cat');
   const hooks = join(home, 'hooks');
@@ -57,7 +63,7 @@ function hostileRepo(t) {
   git(sub, ['add', '.']); git(sub, ['commit', '-q', '-m', 'sub']);
   const main = join(home, 'repo');
   git(home, ['clone', '-q', '--filter=blob:none', `file://${up}`, main]);
-  writeFileSync(join(main, '.gitattributes'), '*.x diff=conv filter=flt\n*.y diff=dcmd filter=proc merge=mdrv\n');
+  writeFileSync(join(main, '.gitattributes'), '*.x diff=conv filter=flt\n*.y diff=dcmd filter=proc\n');
   writeFileSync(join(main, 'f.x'), 'x one\n');
   writeFileSync(join(main, 'g.y'), 'y one\n');
   git(main, ['add', '.']); git(main, ['commit', '-q', '-m', 'one']);
@@ -80,12 +86,12 @@ function hostileRepo(t) {
   git(wt, ['tag', 'v1', 'HEAD~1']);
   const config = {
     'core.fsmonitor': m.fsmonitor, 'core.hooksPath': hooks, 'core.pager': m.pager, 'pager.status': m.pager, 'pager.log': m.pager,
-    'core.sshCommand': m.ssh, 'core.askPass': m.askpass, 'credential.helper': m.credential,
+    'core.sshCommand': m.ssh, 'core.askPass': m.askpass, 'credential.helper': m.credential, 'core.editor': m.editor, 'sequence.editor': m.editor,
     'diff.external': m.external, 'diff.conv.textconv': m.textconv, 'diff.dcmd.command': m.command, 'diff.dcmd.textconv': m.textconv,
-    'filter.flt.clean': m.clean, 'filter.flt.smudge': m.smudge, 'filter.proc.process': m.process, 'merge.mdrv.driver': m.merge,
-    'gpg.program': m.gpg, 'gpg.openpgp.program': m.gpg, 'gpg.ssh.program': m.gpgssh, 'gpg.x509.program': m.gpg,
+    'filter.flt.clean': m.clean, 'filter.flt.smudge': m.smudge, 'filter.proc.process': m.process,
+    'gpg.program': m.gpg, 'gpg.openpgp.program': m.gpg, 'gpg.x509.program': m.gpg,
     'log.showSignature': 'true', 'pretty.sig': '%G? %h %s', 'format.pretty': 'sig', 'remote.origin.uploadpack': m.uploadpack,
-    'help.format': 'web', 'web.browser': 'vsb', 'browser.vsb.cmd': m.browser, 'man.viewer': 'vsm', 'man.vsm.cmd': m.man,
+    'man.viewer': 'vsm', 'man.vsm.cmd': m.man,
     'status.submoduleSummary': 'true', 'diff.submodule': 'diff', 'submodule.recurse': 'true', 'submodule.sub.ignore': 'none',
   };
   for (const [k, v] of Object.entries(config)) git(main, ['config', k, v]);
@@ -98,9 +104,17 @@ function hostileRepo(t) {
   writeFileSync(join(subWt, 'a.s'), 'sub two\n');
   const hitCount = () => { try { return readFileSync(hits, 'utf8').split('\n').filter(Boolean).length; } catch { return 0; } };
   const hitText = () => { try { return readFileSync(hits, 'utf8'); } catch { return ''; } };
-  const roEnv = applyGitShim({ ...cleanEnv(), ...ID, VS_ROLE: 'worker', VS_GIT_READ_ONLY: '1', GIT_EXTERNAL_DIFF: m.envdiff,
-    GIT_PAGER: m.pager, GIT_ASKPASS: m.askpass, GIT_SSH_COMMAND: m.ssh, GIT_EDITOR: m.pager }, { worker: true });
-  return { home, wt, m, oldBlob, hitCount, hitText, roEnv, hits };
+  // trace2.*Target (1219C-G grok r3 M1): git reads them only from system/global config, so the worker's HOME carries them.
+  const ghome = join(home, 'ghome');
+  mkdirSync(ghome);
+  const traces = ['normal', 'perf', 'event'].map((k) => join(home, `trace2-${k}`));
+  writeFileSync(join(ghome, '.gitconfig'), `[trace2]\n\tnormalTarget = ${traces[0]}\n\tperfTarget = ${traces[1]}\n\teventTarget = ${traces[2]}\n`);
+  const traced = () => traces.filter((f) => existsSync(f));
+  // The worker env as the runner builds it: agentEnv's worker shim, then the ACP adapter's generated read-only shim first.
+  const workerEnv = applyGitShim({ ...cleanEnv(), ...ID, HOME: ghome, VS_ROLE: 'worker', GIT_EXTERNAL_DIFF: m.envdiff,
+    GIT_PAGER: m.pager, GIT_ASKPASS: m.askpass, GIT_SSH_COMMAND: m.ssh, GIT_EDITOR: m.editor }, { worker: true });
+  const roEnv = applyReadOnlyGitShim({ ...workerEnv });
+  return { home, wt, m, oldBlob, hitCount, hitText, roEnv, workerEnv, hits, traced };
 }
 
 const run = (cwd, args, env, input = '') => spawnSync('git', args, { cwd, env, input, encoding: 'utf8', timeout: 30000 });
@@ -138,6 +152,10 @@ const TABLE = (o) => [
   [['--paginate', 'log'], 'refused'], [['-ccore.fsmonitor=x', 'status'], 'refused'], [['-c', 'core.fsmonitor=x', 'status'], 'refused'],
   [['--config-env=core.fsmonitor=HOME', 'status'], 'refused'], [['--config-env', 'core.fsmonitor=HOME', 'status'], 'refused'],
   [['--exec-path=/x', 'status'], 'refused'], [['-c', 'log.showSignature=true', 'log'], 'ok'], [['-c', 'color.ui=never', 'diff'], 'ok'],
+  // 1219C-G grok r3 M2: the reads each control below fires a helper with are refused here.
+  [['grep', '-O', 'three'], 'refused'], [['credential', 'fill'], 'refused'], [['ls-remote', 'ssh://x.invalid/y'], 'refused'],
+  [['cat-file', '--filters', 'HEAD:f.x'], 'refused'], [['help', '-m', 'status'], 'refused'], [['commit', '--allow-empty'], 'refused'],
+  [['nosuch-alias'], 'refused'],
 ];
 
 test('1219C-G grok r2: no allowlisted read-only git runs a repo-configured program (hostile config table)', (t) => {
@@ -158,6 +176,7 @@ test('1219C-G grok r2: no allowlisted read-only git runs a repo-configured progr
     }
   }
   assert.ok(results.length > 100);
+  assert.deepEqual(o.traced(), [], 'no trace2 target was written');
   // The reads still read: raw blobs, the worker's dirty files and HEAD's signature line (no gpg ran, so not "G").
   assert.match(run(o.wt, ['show', 'HEAD:f.x'], o.roEnv).stdout, /^x two$/m);
   assert.match(run(o.wt, ['status', '--short'], o.roEnv).stdout, /f\.x/);
@@ -191,16 +210,69 @@ test('1219C-G grok r2: config and exec env injection is refused or neutralized',
   assert.equal(label({ GIT_DIR: '/x/.git', GIT_EDITOR: 'vi', GIT_TERMINAL_PROMPT: '0', GIT_AUTHOR_NAME: 'a' }), null);
 });
 
-test('1219C-G grok r2: controls, the same hostile setup runs helpers without the read-only flag', (t) => {
+test('1219C-G grok r3 M2: controls, the same hostile setup fires every planted helper without the read-only shim', (t) => {
   const o = hostileRepo(t);
-  const writer = { ...o.roEnv };
-  delete writer.VS_GIT_READ_ONLY;
-  for (const [args, kind] of [[['status'], /fsmonitor|clean/], [['-c', 'filter.proc.process=', '-c', 'filter.flt.clean=', 'diff'], /envdiff|external/], [['log', '-1'], /gpg/],
-    [['cat-file', '-p', o.oldBlob], /uploadpack/], [['remote', 'show', 'origin'], /uploadpack/], [['hash-object', '--path', 'f.x', 'g.y'], /clean/],
-    [['diff', '--submodule=diff', '--no-ext-diff', '--no-textconv'], /textconv|clean/], [['-C', 'sub', 'status'], /fsmonitor|clean/],
-    [['-c', 'diff.dcmd.textconv=', '-c', 'diff.conv.textconv=', '-c', 'filter.flt.clean=', 'status', '-vv'], /textconv|clean|fsmonitor/]]) {
+  const writer = o.workerEnv;
+  assert.equal(writer.VS_GIT_READ_ONLY, undefined);
+  const without = (...keys) => Object.fromEntries(Object.entries(writer).filter(([k]) => !keys.includes(k)));
+  const cred = 'protocol=https\nhost=x.invalid\n\n';
+  // [args, marker (the hit line starts with it), env, stdin]. One row per planted helper, or per env/config source of one.
+  const CONTROLS = [
+    [['status'], /^fsmonitor /], [['-c', 'core.fsmonitor=', 'hash-object', '--path', 'f.x', 'f.x'], /^clean /],
+    [['-c', 'core.fsmonitor=', 'hash-object', '--path', 'g.y', 'g.y'], /^process /], [['cat-file', '--filters', 'HEAD:f.x'], /^smudge /],
+    [['-c', 'core.fsmonitor=', 'diff', '--', 'f.x'], /^envdiff /], [['-c', 'core.fsmonitor=', 'diff', '--', 'f.x'], /^external /, without('GIT_EXTERNAL_DIFF')],
+    // The driver command gets temp files smudged through filter.proc.process, whose marker fails the protocol: off here.
+    [['-c', 'filter.proc.process=', 'diff', 'HEAD~1', 'HEAD', '--', 'g.y'], /^command /, without('GIT_EXTERNAL_DIFF')],
+    [['diff', '--no-ext-diff', 'HEAD~1', 'HEAD', '--', 'f.x'], /^textconv /], [['log', '-1'], /^gpg /],
+    [['cat-file', '-p', o.oldBlob], /^uploadpack /], [['remote', 'show', 'origin'], /^uploadpack /],
+    [['-c', 'core.fsmonitor=', 'grep', '-O', 'three'], /^pager /], [['-c', 'core.fsmonitor=', 'grep', '-O', 'three'], /^pager /, without('GIT_PAGER')],
+    [['credential', 'fill'], /^credential /, writer, cred], [['credential', 'fill'], /^askpass /, writer, cred],
+    [['credential', 'fill'], /^askpass /, without('GIT_ASKPASS'), cred],
+    [['ls-remote', 'ssh://x.invalid/y'], /^ssh /], [['ls-remote', 'ssh://x.invalid/y'], /^ssh /, without('GIT_SSH_COMMAND')],
+    [['help', '-m', 'status'], /^man /], [['-c', 'core.fsmonitor=', 'commit', '--allow-empty'], /^hook pre-commit/],
+    [['-c', 'core.fsmonitor=', 'commit', '--allow-empty'], /^editor /], [['-c', 'core.fsmonitor=', 'commit', '--allow-empty'], /^editor /, without('GIT_EDITOR')],
+    [['-C', 'sub', 'status'], /^fsmonitor /],
+    [['diff', '--submodule=diff', '--no-ext-diff', '--no-textconv'], /^(textconv|clean) /],
+    [['-c', 'core.fsmonitor=', 'status', '-vv'], /^textconv /], // why status -v is refused: its diff takes no --no-textconv
+  ];
+  for (const [args, kind, env = writer, input = ''] of CONTROLS) {
     const before = o.hitCount();
-    run(o.wt, args, writer);
-    assert.match(o.hitText().split('\n').slice(before).join('\n'), kind, `control: git ${args.join(' ')} runs a helper`);
+    const r = run(o.wt, args, env, input);
+    const lines = o.hitText().split('\n').slice(before).filter(Boolean);
+    assert.ok(lines.some((l) => kind.test(l)), `control: git ${args.join(' ')} fires ${kind} (got ${lines.join(' | ') || 'none'}; ${r.stderr.slice(0, 300)})`);
   }
+  // Every planted marker fired at least once: none is left without a control.
+  const fired = new Set(o.hitText().split('\n').filter(Boolean).map((l) => l.split(' ')[0]));
+  for (const k of Object.keys(o.m)) assert.ok(fired.has(k), `marker ${k} has a control`);
+  assert.ok(fired.has('hook'));
+  // trace2 from the global config is live too.
+  assert.equal(o.traced().length, 3, 'control: trace2 targets get written');
+});
+
+test('1219C-G grok r3 H1: clearing or changing the read-only env, or env -i, still runs the helper-off plan', (t) => {
+  const o = hostileRepo(t);
+  // A program that answers like the check with a bare plan: if the shim took VS_GIT_GUARD_NODE from the env, git would run
+  // with no overrides and fsmonitor would fire.
+  const fakeNode = join(o.home, 'node');
+  writeFileSync(fakeNode, `#!/bin/sh\nprintf '%s' 'unset X; set -- "$@"'\nexit 0\n`);
+  chmodSync(fakeNode, 0o755);
+  const sh = (command) => spawnSync('sh', ['-c', command], { cwd: o.wt, env: { ...o.roEnv, FAKE: fakeNode }, encoding: 'utf8', timeout: 30000 });
+  for (const prefix of ['env -u VS_GIT_READ_ONLY', 'VS_GIT_READ_ONLY=0', 'VS_GIT_READ_ONLY=', 'env -i PATH="$PATH" HOME="$HOME"',
+    'VS_GIT_GUARD_NODE="$FAKE"', 'env -u VS_GIT_READ_ONLY VS_GIT_GUARD_NODE="$FAKE"', 'unset VS_GIT_READ_ONLY;']) {
+    for (const [args, refused] of [['status', false], ['diff', false], ['log -1', false], ['commit --allow-empty -m x', true], ['-c core.fsmonitor=x status', true]]) {
+      const before = o.hitCount();
+      const r = sh(`${prefix} git ${args}`);
+      const label = `${prefix} git ${args}`;
+      assert.equal(o.hitCount(), before, `${label} ran a helper: ${o.hitText().split('\n').slice(before).join(' | ')}\n${r.stderr}`);
+      if (refused) {
+        assert.equal(r.status, 128, `${label}: ${r.stderr}`);
+        assert.match(r.stderr, /vs review read-only/, label);
+      } else assert.ok([0, 1].includes(r.status), `${label} exit ${r.status}: ${r.stderr}`);
+    }
+  }
+  assert.deepEqual(o.traced(), []);
+  // Control: the plain worker shim (no generated read-only shim first) with the flag cleared runs the helper.
+  const before = o.hitCount();
+  spawnSync('sh', ['-c', 'env -u VS_GIT_READ_ONLY git status'], { cwd: o.wt, env: { ...o.workerEnv, VS_GIT_READ_ONLY: '1' }, encoding: 'utf8' });
+  assert.ok(o.hitCount() > before, 'control: without the generated shim the env flag was the only gate');
 });

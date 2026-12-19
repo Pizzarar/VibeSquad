@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { PassThrough } from 'node:stream';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { spawnSync } from 'node:child_process';
 import { ACP_PROVIDERS, createAcpAdapter } from '../runner/adapters/acp.mjs';
@@ -13,7 +13,7 @@ import { ROLE_TABLE } from '../server/role-route.mjs';
 import { agentEnv } from '../runner/runner.mjs';
 import { matchProviderProcess } from '../runner/health-diag.mjs';
 import { reviewToolRefusal, workerRecords } from '../runner/source-guard.mjs';
-import { applyGitShim, readOnlyGitPlan, readOnlyGitWrite } from '../runner/git-guard.mjs';
+import { applyGitShim, applyReadOnlyGitShim, GIT_SHIM_DIR, isGitShimDir, READ_ONLY_SHIM_ROOT, readOnlyGitPlan, readOnlyGitShimDir, readOnlyGitShimText, readOnlyGitWrite } from '../runner/git-guard.mjs';
 import { writeGrokLogin } from './helpers/grok-login.mjs';
 import {
   GROK_SUB_POOL, GROK_SUB_PREFIX, PROVIDERS, ROUTE_POOLS, ROLE_PROVIDER_CHAINS,
@@ -328,6 +328,10 @@ test('Grok Review and Pre-check resolve to default mode with no ask lock', async
     assert.deepEqual(messages[1].params.mcpServers, []);
     assert.equal(calls[0].opts.env.VS_GIT_READ_ONLY, '1');
     assert.equal(calls[0].opts.env.VS_ROLE, 'worker');
+    // 1219C-G grok r3 H1: the generated read-only shim is first on PATH, whatever the env flag says later.
+    const first = calls[0].opts.env.PATH.split(':')[0];
+    assert.equal(dirname(dirname(first)), READ_ONLY_SHIM_ROOT);
+    assert.ok(isGitShimDir(first));
   }
 });
 
@@ -439,12 +443,18 @@ test('a git commit from Grok Review is refused by the worker git shim, even in a
     const r = git(home, args, { ...process.env, ...GIT_ID });
     assert.equal(r.status, 0, r.stderr);
   }
-  // The runner's agentEnv puts the worker shim first on PATH; the adapter adds VS_GIT_READ_ONLY for Review.
+  // The adapter puts the generated read-only git shim first on PATH (1219C-G grok r3): the env it hands the agent is the gate.
   const handle = start(review);
   t.after(() => handle.kill());
   await handle.ready;
-  const env = { ...applyGitShim({ ...calls[0].opts.env }, { worker: true }), ...GIT_ID };
+  const env = { ...calls[0].opts.env, ...GIT_ID };
   assert.equal(env.VS_GIT_READ_ONLY, '1');
+  // The worker's shell cannot switch it off: clearing or changing the flag, env -i, or its own VS_GIT_GUARD_NODE.
+  for (const prefix of ['env -u VS_GIT_READ_ONLY', 'VS_GIT_READ_ONLY=0', 'env -i PATH="$PATH"', 'VS_GIT_GUARD_NODE=/bin/true', 'unset VS_GIT_READ_ONLY;']) {
+    const r = spawnSync('sh', ['-c', `${prefix} git commit --allow-empty -m bypass`], { cwd: wt, env, encoding: 'utf8' });
+    assert.equal(r.status, 128, `${prefix}: ${r.stderr}`);
+    assert.match(r.stderr, /vs review read-only: refused `git commit`/, prefix);
+  }
   const commit = git(wt, ['commit', '--allow-empty', '-m', 'review edit'], env);
   assert.equal(commit.status, 128);
   assert.match(commit.stderr, /vs review read-only: refused `git commit`/);
@@ -463,9 +473,10 @@ test('a git commit from Grok Review is refused by the worker git shim, even in a
   assert.equal(git(wt, ['log', '--oneline'], env).stdout.trim().split('\n').length, 1);
   assert.equal(git(wt, ['for-each-ref', '--format=%(refname)', 'refs/tags'], env).stdout, '', 'no tag was written');
   assert.equal(git(wt, ['rev-parse', '--abbrev-ref', 'HEAD'], env).stdout.trim(), 'wt', 'HEAD did not move');
-  // Control: the same worker without the read-only flag may commit in its linked worktree (R17 only guards main).
-  const writer = { ...env };
+  // Control: the same worker without the read-only shim may commit in its linked worktree (R17 only guards main).
+  const writer = applyGitShim({ ...env }, { worker: true });
   delete writer.VS_GIT_READ_ONLY;
+  assert.ok(!writer.PATH.includes(READ_ONLY_SHIM_ROOT), 'applyGitShim strips the read-only shim like any shim copy');
   assert.equal(git(wt, ['commit', '-q', '--allow-empty', '-m', 'writer'], writer).status, 0);
 });
 
@@ -490,7 +501,8 @@ test('1219C-G sol H3: the read-only git shim turns off textconv, diff.external, 
   writeFileSync(join(wt, 'f.x'), 'c\n');
   const reads = [['diff'], ['diff', 'HEAD~1'], ['log', '-p', '-1'], ['show', 'HEAD'], ['show', 'HEAD:f.x'], ['blame', 'f.x'],
     ['annotate', 'f.x'], ['-C', '.', '-c', 'color.ui=never', 'log', '-p', '-2', '--', 'f.x'], ['diff', '--text', 'HEAD']];
-  const env = applyGitShim({ ...process.env, ...GIT_ID, VS_ROLE: 'worker', VS_GIT_READ_ONLY: '1', GIT_EXTERNAL_DIFF: helper }, { worker: true });
+  const workerEnv = applyGitShim({ ...process.env, ...GIT_ID, VS_ROLE: 'worker', GIT_EXTERNAL_DIFF: helper }, { worker: true });
+  const env = applyReadOnlyGitShim({ ...workerEnv });
   const hitCount = () => { try { return readFileSync(hits, 'utf8').split('\n').filter(Boolean).length; } catch { return 0; } };
   for (const args of reads) {
     const before = hitCount();
@@ -501,9 +513,8 @@ test('1219C-G sol H3: the read-only git shim turns off textconv, diff.external, 
   assert.match(git(wt, ['show', 'HEAD:f.x'], env).stdout, /^b$/m, 'raw blob, no textconv');
   // Help still works: git only turns --help right after the subcommand into `git help`.
   assert.equal(git(wt, ['diff', '-h'], env).status, 129);
-  // Control: without the read-only flag the same reads run the helpers.
-  const writer = { ...env };
-  delete writer.VS_GIT_READ_ONLY;
+  // Control: without the read-only shim the same reads run the helpers.
+  const writer = workerEnv;
   for (const args of [['diff'], ['log', '-p', '-1'], ['blame', 'f.x']]) {
     const before = hitCount();
     git(wt, args, writer);
@@ -649,7 +660,7 @@ test('readOnlyGitPlan 1219C-G grok r2: the worker words stay "${N}" references, 
   const hostile = ["$(touch /x)", "`id`", "'; rm -rf / #", '"${HOME}"', 'a\nb', '--', '*'];
   const words = ['-C', 'sub', 'log', '-p', ...hostile];
   const { plan: p } = plan(words, ["filter.it's.clean", 'diff.x.textconv', 'user.name', 'pager.log']);
-  assert.match(p, /^unset GIT_EXTERNAL_DIFF .*; export GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0; set -- /);
+  assert.match(p, /^unset GIT_EXTERNAL_DIFF .*; export GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 GIT_TRACE2=0 GIT_TRACE2_PERF=0 GIT_TRACE2_EVENT=0; set -- /);
   for (const w of hostile.filter((x) => x !== '--')) assert.ok(!p.includes(w), `plan inlines ${JSON.stringify(w)}`);
   const out = evalArgv(p, words);
   assert.deepEqual(out.slice(0, 2), ['-C', 'sub']);
@@ -658,7 +669,8 @@ test('readOnlyGitPlan 1219C-G grok r2: the worker words stay "${N}" references, 
   const cfg = out.slice(3, logAt).filter((w, i) => i % 2 === 1);
   assert.ok(out.slice(3, logAt).every((w, i) => i % 2 === 1 || w === '-c'));
   for (const c of ['core.fsmonitor=false', 'core.hooksPath=/dev/null', "filter.it's.clean=", 'diff.x.textconv=', 'pager.log=false',
-    'protocol.allow=never', 'gpg.program=/dev/null/vs-read-only']) assert.ok(cfg.includes(c), c);
+    'protocol.allow=never', 'gpg.program=/dev/null/vs-read-only', 'core.sshCommand=/dev/null/vs-read-only',
+    'core.askPass=/dev/null/vs-read-only', 'core.editor=/dev/null/vs-read-only', 'sequence.editor=/dev/null/vs-read-only', 'gc.auto=0']) assert.ok(cfg.includes(c), c);
   assert.ok(!cfg.some((c) => c.startsWith('user.name')));
   assert.deepEqual(out.slice(logAt), ['log', '--no-ext-diff', '--no-textconv', '--no-show-signature', '-p', ...hostile]);
   // Verb forms get their options after the verb; no-subcommand calls keep the argv as typed.
@@ -679,6 +691,49 @@ test('reviewToolRefusal 1219C-G grok r2: a GIT_* command prefix reaches the read
       assert.match(refuse(command) ?? '', /vs review read-only: refused `GIT_/, command);
     }
     assert.equal(refuse('GIT_PAGER=cat git log -1'), null);
+    assert.equal(refuse('git status'), null);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('applyReadOnlyGitShim 1219C-G grok r3: generated shim fixes the flag and node, is a shim copy, fails closed', (t) => {
+  const root = mkdtempSync(join(tmpdir(), 'vs-ro-shim-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const node = process.execPath;
+  const dir = readOnlyGitShimDir({ root, execPath: node });
+  assert.equal(readOnlyGitShimDir({ root, execPath: node }), dir, 'same content, same dir');
+  assert.equal(basename(dir), 'git-shim');
+  const text = readFileSync(join(dir, 'git'), 'utf8');
+  assert.equal(text, readOnlyGitShimText({ execPath: node }));
+  assert.match(text, /^VS_GIT_READ_ONLY=1 VS_GIT_GUARD_NODE='/m);
+  assert.ok(text.includes(`exec '${join(GIT_SHIM_DIR, 'git')}' "$@"`));
+  assert.ok(isGitShimDir(dir), 'carries the marker: applyGitShim strips it for leads');
+  // A shim edited on disk is rewritten.
+  writeFileSync(join(dir, 'git'), '#!/bin/sh\nexec /usr/bin/git "$@"\n');
+  readOnlyGitShimDir({ root, execPath: node });
+  assert.equal(readFileSync(join(dir, 'git'), 'utf8'), text);
+  // A quote in a path stays one sh word.
+  assert.match(readOnlyGitShimText({ execPath: "/opt/it's/node" }), /VS_GIT_GUARD_NODE='\/opt\/it'\\''s\/node'/);
+  const env = applyReadOnlyGitShim({ PATH: `/usr/bin:${dir}` }, { root, execPath: node });
+  assert.deepEqual(env.PATH.split(':'), [dir, '/usr/bin']);
+  assert.equal(env.VS_GIT_READ_ONLY, '1');
+  assert.deepEqual(applyReadOnlyGitShim({ PATH: 'C:\\x' }, { platform: 'win32', root }), { PATH: 'C:\\x' });
+  // Fail closed: no node binary, a relative path, or an unwritable root throws (the adapter then refuses to start).
+  assert.throws(() => readOnlyGitShimDir({ root, execPath: '/opt/app/electron' }), /node binary/);
+  assert.throws(() => readOnlyGitShimDir({ root, execPath: 'node' }), /node binary/);
+  writeFileSync(join(root, 'file'), '');
+  assert.throws(() => readOnlyGitShimDir({ root: join(root, 'file', 'sub'), execPath: node }));
+});
+
+test('reviewToolRefusal 1219C-G grok r3: a command naming the read-only gate env is refused', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'vs-ro-gate-env-'));
+  try {
+    const env = { VS_ROLE: 'worker', VS_GIT_READ_ONLY: '1' };
+    const refuse = (command) => reviewToolRefusal({ kind: 'execute', rawInput: { command } }, dir, env);
+    for (const command of ['env -u VS_GIT_READ_ONLY git status', 'VS_GIT_READ_ONLY=0 git status', 'VS_GIT_READ_ONLY= git log',
+      'unset VS_GIT_READ_ONLY; git status', 'VS_GIT_GUARD_NODE=./x git status', 'env --unset=VS_GIT_READ_ONLY git diff', 'echo $vs_git_read_only']) {
+      assert.match(refuse(command) ?? '', /changes the read-only git gate env/, command);
+    }
+    assert.equal(refuse('env -i PATH="$PATH" git status'), null, 'env -i reaches the generated shim, which runs the plan');
     assert.equal(refuse('git status'), null);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });
