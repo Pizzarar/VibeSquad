@@ -102,3 +102,14 @@ test("spec numbers match the live CSS text (fidelity spot-check)", () => {
   assert.deepEqual(fold.layout.padding, [5, 0]); assert.equal(fold.size.h, 24); assert.equal(fold.attrs.class, "shell-v2-segment shell-v2-segment-fold");
   assert.match(fold.notes, /border-radius 3px/);
 });
+
+test("attrs must be an object of string values", () => {
+  const s = ok(); s.root.children[0].attrs = { "data-x": "1" };
+  assert.equal(validateWireframeSpec(s).ok, true);
+  s.root.children[0].attrs = { "data-x": 1 };
+  assert.match(errs(s), /attrs\.data-x: must be a string/);
+  s.root.children[0].attrs = "nope";
+  assert.match(errs(s), /attrs: must be an object/);
+  s.root.children[0].attrs = ["x"];
+  assert.match(errs(s), /attrs: must be an object/);
+});

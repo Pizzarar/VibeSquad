@@ -185,6 +185,10 @@ function checkBlock(b: unknown, at: string, declared: Set<string> | null, errors
   if (b.size !== undefined) checkSize(b.size, `${at}.size`, errors);
   if (b.tokens !== undefined) checkTokens(b.tokens, b.rawColors, `${at}.tokens`, errors);
   if (b.layout !== undefined) checkLayout(b.layout, `${at}.layout`, errors);
+  if (b.attrs !== undefined) {
+    if (!isObj(b.attrs) || Array.isArray(b.attrs)) errors.push(`${at}.attrs: must be an object of string values`);
+    else for (const [k, v] of Object.entries(b.attrs)) if (typeof v !== "string") errors.push(`${at}.attrs.${k}: must be a string`);
+  }
   if (b.hidden !== undefined && typeof b.hidden !== "boolean") errors.push(`${at}.hidden: must be a boolean`);
   for (const f of ["text", "testid", "sourceFile", "selector", "notes"] as const) {
     if (b[f] !== undefined && typeof b[f] !== "string") errors.push(`${at}.${f}: must be a string`);
