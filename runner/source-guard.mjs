@@ -360,6 +360,8 @@ export function workerToolRefusal(tool, cwd = process.cwd(), env = process.env) 
 
 const REVIEW_WRITE_TOOL = /^(edit|delete|move|write|multiedit|notebookedit|apply_patch|write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|search_replace|str_replace|create_file|delete_file)$/i;
 
+const READ_ONLY_GATE_ENV = /VS_GIT_(READ_ONLY|GUARD_NODE)/i;
+
 /** ACP tool kinds a readOnlyWorker may be granted (1219C-G review M1). Any other kind, or none, is denied. */
 export const REVIEW_TOOL_KINDS = Object.freeze(['read', 'search', 'execute']);
 
@@ -375,6 +377,11 @@ export function reviewToolRefusal(tool, cwd = process.cwd(), env = process.env) 
   }
   if (kind === 'execute' && !toolCommandText(tool)) {
     return 'vs review read-only: refused a shell request with no readable command.';
+  }
+  // 1219C-G grok r3 H1 (belt and braces: the generated read-only git shim sets both itself): a command that names the
+  // read-only flag or the check's node (`env -u VS_GIT_READ_ONLY`, `VS_GIT_READ_ONLY=0`, `VS_GIT_GUARD_NODE=x`) is refused.
+  if (kind === 'execute' && READ_ONLY_GATE_ENV.test(toolCommandText(tool))) {
+    return 'vs review read-only: refused a command that changes the read-only git gate env (VS_GIT_READ_ONLY, VS_GIT_GUARD_NODE).';
   }
   // Judge it as the kind it declares: a tool_name/name beside the kind cannot steer it off the execute check.
   tool = { ...tool, tool_name: kind };

@@ -54,6 +54,8 @@ if [ -n "$fast" ]; then
 fi
 # idea-2839: read-only workers (VS_GIT_READ_ONLY=1) have no fast path: every git call goes to the check, which allows only
 # its read-only allowlist (readOnlyGitWrite, fail closed: fetch, reset, checkout, plumbing and unknown subcommands refused).
+# 1219C-G grok r3: their flag and node come from the generated read-only shim first on PATH (runner/git-guard.mjs
+# applyReadOnlyGitShim), which sets both on every call and execs this file, so the worker's env cannot switch this off.
 [ "${VS_GIT_READ_ONLY:-}" = 1 ] && fast=
 [ -n "$fast" ] && exec "$real" "$@"
 

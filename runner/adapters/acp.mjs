@@ -18,7 +18,7 @@ import { budgetPool, poolAllowance } from '../../server/provider-budget.mjs';
 import { readCappedProviders } from '../../server/provider-failover.mjs';
 import { grokBuildModelId, isPlanBilledModel, localRouteOf, localRouteOpencodeConfig, resolveModelRequest, catalogFallbacks, PROVIDERS, customProviders, isCheapModelCap } from '../../server/provider-registry.mjs';
 import { physical, reviewToolRefusal, SOURCE_DIRS, sourceToolRefusal, workerToolRefusal, workerRecords } from '../source-guard.mjs';
-import { GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
+import { applyReadOnlyGitShim, GIT_READ_ONLY_ENV, usesSourceGuard, isWorkerAgent, msysToWin, repoKind } from '../git-guard.mjs';
 import { applyShellGate } from '../shell-gate.mjs';
 import { agyGateArgs } from '../agy-hook.mjs';
 import { CODEX_GATE_MARK_ENV, codexGateEnv, probeCodexHookTrust, verifyCodexHookTrust } from '../codex-hook.mjs';
@@ -314,7 +314,7 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
       if (resume) model = migrateProviderModelId(id, model);
       // strictMode: a readOnlyModes mode (grok ask) is confirmed before any prompt and denies every ACP permission.
       // Other readOnlyWorker modes (grok default for Review/Pre-check, idea-2839) keep the shell; reviewToolRefusal and
-      // the VS_GIT_READ_ONLY git shim deny file and git writes.
+      // the read-only git shim (applyReadOnlyGitShim) deny file and git writes.
       let strictMode = false;
       if (readOnly) {
         const profile = String(meta.profile ?? meta.labels?.profile ?? '').trim().toLowerCase();
@@ -331,6 +331,10 @@ export function createAcpAdapter({ spawnImpl, provider = 'opencode', name, comma
         strictMode = strictModes.includes(meta.acpMode);
         // GIT_OPTIONAL_LOCKS=0: git status / describe never refresh (rewrite) the index for a read-only worker.
         env = { ...(env ?? process.env), VS_ROLE: 'worker', [GIT_READ_ONLY_ENV]: '1', GIT_OPTIONAL_LOCKS: '0' };
+        // 1219C-G grok r3 H1: read-only by construction. The generated shim first on PATH fixes the flag and the check's node
+        // itself, so the worker's `env -u VS_GIT_READ_ONLY git ...` still runs the helper-off plan. Throws (no start) if it
+        // cannot be written. win32 runs the strict mode above instead.
+        if (platform !== 'win32') applyReadOnlyGitShim(env, { platform });
         stripProviderEnv(id, env);
       }
       if (grok) {

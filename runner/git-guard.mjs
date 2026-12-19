@@ -35,7 +35,8 @@
 // still covers Claude workers there). git's own children (hooks, `pull` -> merge, an external git-<x>) get git's exec-path
 // first on PATH, so they bypass the shim; only the outer command is judged.
 import { spawnSync } from 'node:child_process';
-import { accessSync, chmodSync, closeSync, constants as fsConstants, fstatSync, openSync, readFileSync, readSync, statSync, realpathSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { accessSync, chmodSync, closeSync, constants as fsConstants, fstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, statSync, realpathSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -821,7 +822,11 @@ export function gitGuardRefusalText(v) {
 
 // ---- read-only workers (idea-2839) ----
 
-/** Env flag the ACP adapter sets for readOnlyWorker runs (Grok Review/Pre-check): the PATH shim then refuses every git write. */
+/**
+ * Env flag for readOnlyWorker runs (Grok Review/Pre-check). The worker may clear or change it, so it is not what makes git
+ * read-only (1219C-G grok r3 H1): the ACP adapter's applyReadOnlyGitShim puts a generated shim first on PATH that sets it
+ * itself on every call. git-guard-check.mjs and the main shim read it only as that shim's signal.
+ */
 export const GIT_READ_ONLY_ENV = 'VS_GIT_READ_ONLY';
 /**
  * Fail closed (1219C-G review H1): the only git a read-only worker runs. READ_ONLY_GIT_SUBS have no form that writes the
@@ -850,7 +855,12 @@ export const READ_ONLY_GIT_CONFIG = Object.freeze([
   'log.showSignature=false', `gpg.program=${NO_PROGRAM}`, `gpg.openpgp.program=${NO_PROGRAM}`, `gpg.x509.program=${NO_PROGRAM}`,
   `gpg.ssh.program=${NO_PROGRAM}`,
   // No transport at all: remote show, a partial clone's lazy fetch (remote.<x>.uploadpack, core.sshCommand, credentials).
-  'protocol.allow=never', 'credential.helper=',
+  'protocol.allow=never', 'credential.helper=', `core.sshCommand=${NO_PROGRAM}`, `core.askPass=${NO_PROGRAM}`,
+  // 1219C-G grok r3 (rn-f6e1c81de107 M1): every other key that names a program a git command may start. A read starts none
+  // of them today; switched off anyway so a git that grows one stays helper-off. trace2.*Target (an output file) is not
+  // here: git reads trace2 only from system/global config and ignores -c, so READ_ONLY_GIT_ENV_SET turns it off by env.
+  `core.editor=${NO_PROGRAM}`, `sequence.editor=${NO_PROGRAM}`, `core.alternateRefsCommand=${NO_PROGRAM}`,
+  `gpg.ssh.defaultKeyCommand=${NO_PROGRAM}`, 'gc.auto=0', 'maintenance.auto=false',
 ]);
 const READ_ONLY_NAMED_CONFIG = [
   [/^filter\..+\.(clean|smudge|process)$/, ''], [/^filter\..+\.required$/, 'false'], [/^diff\..+\.(textconv|command)$/, ''],
@@ -868,7 +878,10 @@ export const READ_ONLY_GIT_SUB_OPTS = Object.freeze({
 // Env a read never needs that only names a program: unset (an agent shell or the runner may carry GIT_EDITOR / GIT_PAGER).
 export const READ_ONLY_GIT_ENV_UNSET = Object.freeze(['GIT_EXTERNAL_DIFF', 'GIT_PAGER', 'GIT_EDITOR', 'GIT_SEQUENCE_EDITOR',
   'GIT_ASKPASS', 'GIT_SSH', 'GIT_SSH_COMMAND', 'GIT_SSH_VARIANT', 'GIT_PROXY_COMMAND']);
-export const READ_ONLY_GIT_ENV_SET = Object.freeze({ GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0' });
+// GIT_TRACE2*=0 (1219C-G grok r3 M1): git takes trace2.normalTarget/perfTarget/eventTarget from system or global config
+// (HOME, XDG_CONFIG_HOME) and never from -c; the env vars win over that config, so a read writes no trace file.
+export const READ_ONLY_GIT_ENV_SET = Object.freeze({ GIT_NO_LAZY_FETCH: '1', GIT_OPTIONAL_LOCKS: '0', GIT_TERMINAL_PROMPT: '0',
+  GIT_TRACE2: '0', GIT_TRACE2_PERF: '0', GIT_TRACE2_EVENT: '0' });
 // GIT_* env a read-only git may carry. Any other GIT_* is refused (fail closed): GIT_CONFIG_COUNT/KEY_<n>/VALUE_<n>,
 // GIT_CONFIG_PARAMETERS, GIT_CONFIG(_GLOBAL/_SYSTEM) inject config; GIT_EXEC_PATH, GIT_TRACE*, GIT_INDEX_FILE, unknown ones.
 const READ_ONLY_GIT_ENV_OK = new Set(['GIT_DIR', 'GIT_WORK_TREE', 'GIT_TERMINAL_PROMPT', 'GIT_OPTIONAL_LOCKS', 'GIT_NO_LAZY_FETCH',
@@ -1187,6 +1200,63 @@ export function applyGitShim(env, { worker = false, platform = process.platform,
   } else if (env.PATH !== undefined) {
     env.PATH = rest.join(':');
   }
+  return env;
+}
+
+// ---- read-only workers by construction (1219C-G grok r3, rn-f6e1c81de107 H1) ----
+// A flag in the worker's env made git read-only, and the worker's shell could clear it (`env -u VS_GIT_READ_ONLY git status`,
+// `VS_GIT_READ_ONLY=0 git ...`, `env -i PATH="$PATH" git ...`) or point VS_GIT_GUARD_NODE at a program that prints a bare
+// plan. Now the ACP adapter puts a generated `git-shim` dir first on a read-only worker's PATH. Its `git` sets the flag and
+// the runner's own node itself, then execs the main shim by absolute path, so nothing in the env can turn the plan off.
+// Not a sandbox: an absolute git (/usr/bin/git, or runner/git-shim/git itself), a rewritten PATH and other programs that
+// read git config skip it (docs/lanes/model-agnostic-ops/SPEC.md Grok row residuals).
+/** Root of the generated read-only shim dirs (gitignored): one `<hash>/git-shim` per (node, main shim) pair. */
+export const READ_ONLY_SHIM_ROOT = path.join(path.dirname(GIT_SHIM_DIR), '.read-only-git');
+
+/** The read-only `git` file text: GIT_SHIM_MARKER first (applyGitShim strips it like any shim copy), fixed flag and node. */
+export function readOnlyGitShimText({ execPath = process.execPath, shimDir = GIT_SHIM_DIR } = {}) {
+  if (!path.isAbsolute(execPath ?? '') || !/^node(\.exe)?$/i.test(path.basename(execPath))) {
+    throw new Error(`read-only git shim: the runner must run on a node binary (got ${execPath})`);
+  }
+  if (!path.isAbsolute(shimDir)) throw new Error(`read-only git shim: shimDir must be absolute (got ${shimDir})`);
+  return '#!/bin/sh\n' +
+    `# ${GIT_SHIM_MARKER}, read-only (idea-2839, 1219C-G grok r3). Generated by runner/git-guard.mjs readOnlyGitShimDir: do not edit.\n` +
+    '# The read-only flag and the check\'s node are fixed here, not read from the env: clearing or changing VS_GIT_READ_ONLY or\n' +
+    '# VS_GIT_GUARD_NODE, or `env -i PATH="$PATH"`, still runs every git through readOnlyGitPlan in the main shim.\n' +
+    `${GIT_READ_ONLY_ENV}=1 ${GIT_SHIM_NODE_ENV}=${shQuote(execPath)}\n` +
+    `export ${GIT_READ_ONLY_ENV} ${GIT_SHIM_NODE_ENV}\n` +
+    `exec ${shQuote(path.join(shimDir, 'git'))} "$@"\n`;
+}
+
+/**
+ * Write (once per content) and return the read-only shim dir: `<root>/<sha>/git-shim` holding readOnlyGitShimText as an
+ * executable `git`. The dir is named git-shim so the main shim's real-git lookup and applyGitShim's strip both skip it.
+ * Throws when it cannot write: the adapter then refuses to start the read-only worker (fail closed).
+ */
+export function readOnlyGitShimDir({ execPath = process.execPath, shimDir = GIT_SHIM_DIR, root = READ_ONLY_SHIM_ROOT } = {}) {
+  const text = readOnlyGitShimText({ execPath, shimDir });
+  const dir = path.join(root, createHash('sha256').update(text).digest('hex').slice(0, 16), 'git-shim');
+  const file = path.join(dir, 'git');
+  let same = false;
+  try { same = readFileSync(file, 'utf8') === text; } catch { /* missing: write it */ }
+  if (!same) {
+    mkdirSync(dir, { recursive: true });
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmp, text, { mode: 0o755 });
+    renameSync(tmp, file);
+  }
+  chmodSync(file, 0o755);
+  accessSync(file, fsConstants.X_OK);
+  return dir;
+}
+
+/** Put the read-only shim first on `env.PATH` (in place) and set the flag for layer-1 checks. win32: no-op. Returns `env`. */
+export function applyReadOnlyGitShim(env, { platform = process.platform, ...opts } = {}) {
+  if (platform === 'win32' || !env) return env;
+  const dir = readOnlyGitShimDir(opts);
+  const rest = String(env.PATH ?? '').split(':').filter((d) => d && path.resolve(d) !== dir);
+  env.PATH = [dir, ...rest].join(':');
+  env[GIT_READ_ONLY_ENV] = '1';
   return env;
 }
 
