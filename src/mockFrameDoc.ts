@@ -24,6 +24,9 @@ export const MOCK_CSP =
 
 /** Sandbox tokens. Only allow-scripts: adding allow-same-origin here would let the mock reach the parent. */
 export const MOCK_SANDBOX = "allow-scripts" as const;
+/** @Dra seat fix H2: script-less preview (every sandbox restriction, no scripts) for a model-written version not yet run. */
+export const MOCK_SANDBOX_INERT = "" as const;
+export type MockSandbox = typeof MOCK_SANDBOX | typeof MOCK_SANDBOX_INERT;
 
 /** Tokens that must never appear on the mock iframe (checked by tests and by assertSafeSandbox). */
 export const FORBIDDEN_SANDBOX_TOKENS = [
@@ -102,7 +105,7 @@ export function assertSafeSandbox(sandbox: string): void {
 }
 
 export type MockFrameProps = {
-  sandbox: typeof MOCK_SANDBOX;
+  sandbox: MockSandbox;
   /** Shell document (buildMockShell) wrapping the mock's own srcdoc (buildMockSrcdoc). */
   srcDoc: string;
   /** The mock's own document (prologue + mock), for tests and diagnostics; it is embedded in srcDoc. */
@@ -114,17 +117,18 @@ export type MockFrameProps = {
 };
 
 /** Props spread onto the <iframe>. Returns null with a reason when the mock is refused (too large, empty, not text). */
-export function getMockFrameProps(html: unknown, title = "Mock"):
+export function getMockFrameProps(html: unknown, title = "Mock", { scripts = true }: { scripts?: boolean } = {}):
   | { ok: true; props: MockFrameProps }
   | { ok: false; reason: string; message: string } {
   const doc = buildMockSrcdoc(html);
   if (!doc.ok) return { ok: false, reason: doc.reason, message: doc.message };
-  assertSafeSandbox(MOCK_SANDBOX);
+  const sandbox: MockSandbox = scripts ? MOCK_SANDBOX : MOCK_SANDBOX_INERT;
+  assertSafeSandbox(sandbox);
   return {
     ok: true,
     props: {
-      sandbox: MOCK_SANDBOX,
-      srcDoc: buildMockShell(doc.srcdoc, title),
+      sandbox,
+      srcDoc: buildMockShell(doc.srcdoc, title, sandbox),
       mockDoc: doc.srcdoc,
       title,
       referrerPolicy: "no-referrer",
@@ -152,10 +156,11 @@ export const SHELL_PROLOGUE =
   `<!DOCTYPE html><html><head>${CSP_META}<meta charset="utf-8"><meta name="referrer" content="no-referrer">` +
   `<style>html,body{margin:0;height:100%;overflow:hidden}iframe{display:block;border:0;width:100%;height:100%}</style></head><body>`;
 
-export function buildMockShell(innerSrcdoc: string, title = "Mock"): string {
+export function buildMockShell(innerSrcdoc: string, title = "Mock", sandbox: MockSandbox = MOCK_SANDBOX): string {
+  assertSafeSandbox(sandbox);
   return (
     SHELL_PROLOGUE +
-    `<iframe sandbox="${MOCK_SANDBOX}" csp="${escapeAttr(MOCK_CSP)}" referrerpolicy="no-referrer" title="${escapeAttr(title)}" ` +
+    `<iframe sandbox="${sandbox}" csp="${escapeAttr(MOCK_CSP)}" referrerpolicy="no-referrer" title="${escapeAttr(title)}" ` +
     `srcdoc="${escapeAttr(innerSrcdoc)}"></iframe></body></html>`
   );
 }

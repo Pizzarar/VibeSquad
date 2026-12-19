@@ -44,6 +44,8 @@ import * as evidence from "./evidence.mjs";
 import * as judgments from "./judgments.mjs";
 import * as playable from "./playable-versions.mjs";
 import * as mockRoutes from "./mock-artifacts-routes.mjs";
+import { createSeatDispatch } from "./mock-seat.mjs";
+import { vsHome } from "./schedules.mjs";
 import { readLeaveDigest } from "./leave-digest.mjs";
 import * as scheduler from "./studio-scheduler.mjs";
 import * as allocator from "./studio-allocator.mjs";
@@ -650,6 +652,7 @@ export function isGatedRead(pathOrMethod, urlOrPath = "") {
   if (path === "/__vibesquad/preferences" || path === "/__vibesquad/proposals/stages") return true;
   if (path === "/__vibesquad/doc-diff" || path === "/__vibesquad/doc-diff/mark-read" || path === "/__vibesquad/lessons") return true;
   if (path === "/__vibesquad/local-image") return true; // file contents
+  if (path === "/__vibesquad/mock-artifacts" || String(path).startsWith("/__vibesquad/mock-artifacts/")) return true; // @Dra M3b fix L1: owner-only mock HTML
   if (path === "/__vibesquad/restart-host") return true; // H2 (idea-74): restart request state is owner-only, GET included
   if (path === "/__vibesquad/decisions" || String(path).startsWith("/__vibesquad/decisions/")) return true; // @desk D2: owner-only feed (agent asks + owner answers)
   if (path.startsWith("/__vibesquad/owner-actions/")) return true;
@@ -2105,12 +2108,13 @@ async function handleJudgments(req, res, path, caller, rootDir, opts, principal 
 }
 
 // M3b1 (@Dra): owner-only mock artifact routes over server/mock-artifacts-routes.mjs. Body capped at ~600KB (512KB mock + JSON slack).
+let mockSeatDispatch = null;
 const MOCK_ARTIFACTS_PATH = "/__vibesquad/mock-artifacts";
 const MOCK_BODY_BYTES = 600 * 1024;
 async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
   if (caller.kind !== "owner") return sendJson(res, 403, { ok: false, error: "mock artifacts require the owner" });
   const route = path.slice(MOCK_ARTIFACTS_PATH.length);
-  const m = /^\/([^/]+)(?:\/(versions|pin))?$/.exec(route);
+  const m = /^\/([^/]+)(?:\/(versions|pin|riff))?$/.exec(route);
   const read = req.method === "GET";
   if (!read && req.method !== "POST") return sendJson(res, 405, { ok: false, error: "method not allowed" });
   const send = r => sendJson(res, r.status, r.status < 400 ? { ok: true, ...r.body } : { ok: false, ...r.body });
@@ -2123,9 +2127,18 @@ async function handleMockArtifacts(req, res, path, caller, rootDir, opts) {
     const o = { homeDir: opts.homeDir };
     // sanitizeBody strips `title` (an internal lane key), so take the mock title from the raw body; addVersion validates it.
     const meta = { title: raw?.title, createdBy: "owner" };
+    // @Dra M3b fix2 L1: the owner closing the request (tab closed, fetch aborted) cancels the riff: the seat is cancelled and
+    // archived, and nothing is saved. `close` on the response before it ended = the connection went away.
+    const ctl = new AbortController();
+    const onClose = () => { if (!res.writableEnded) ctl.abort(); };
+    res.once("close", onClose);
+    req.once("aborted", onClose);
+    const seat = { ...o, signal: ctl.signal, dispatch: opts.mockDispatch ?? (mockSeatDispatch ??= createSeatDispatch({ home: opts.homeDir || vsHome() })) };
+    if (route === "/from-spec" && !read) return send(await mockRoutes.createFromSpecHandler(project, { spec: body.spec, title: raw?.title }, seat));
     if (!route && !read) return send(await mockRoutes.createMockHandler(project, { ...meta, html: body.html }, o));
     if (!m) return sendJson(res, 404, { ok: false, error: "not found" });
     const id = decodeURIComponent(m[1]);
+    if (m[2] === "riff" && !read) return send(await mockRoutes.riffHandler(project, id, { instruction: body.instruction, spec: body.spec, version: body.version }, seat));
     if (m[2] === "versions" && !read) return send(await mockRoutes.addVersionHandler(project, id, { ...meta, html: body.html }, o));
     if (m[2] === "versions") return send(await mockRoutes.listVersionsHandler(project, id, o));
     if (m[2] === "pin" && !read) return send(await mockRoutes.pinMockHandler(project, id, { version: body.version, spec: body.spec }, o));
@@ -3769,7 +3782,8 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleOwnerAction(req, res, caller, rootDir, opts, path.endsWith("/run"));
     }
     const bodyLimit = RUNNER_INPUT_RE.test(path) ? MAX_RUNNER_INPUT_BYTES : path === "/__vibesquad/inbox/attachment" ? INBOX_MEDIA_MAX_BYTES
-      : CONFERENCE_ATTACHMENT_RE.test(path) ? CONFERENCE_IMAGE_MAX_BYTES : MAX_BODY_BYTES;
+      : CONFERENCE_ATTACHMENT_RE.test(path) ? CONFERENCE_IMAGE_MAX_BYTES
+      : path === MOCK_ARTIFACTS_PATH || path.startsWith(MOCK_ARTIFACTS_PATH + "/") ? MOCK_BODY_BYTES : MAX_BODY_BYTES; // @Dra M3b fix L2
     if (Number(req.headers["content-length"] ?? 0) > bodyLimit) {
       sendJson(res, 413, { error: "payload too large" });
       return refuseBody(req, bodyLimit); // bounded: never read a declared-oversize body to its end
@@ -3797,7 +3811,7 @@ export function createVibesquadMiddleware(rootDir = REPO_ROOT, opts = {}) {
       return handleVersions(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
     }
     if (path === MOCK_ARTIFACTS_PATH || path.startsWith(MOCK_ARTIFACTS_PATH + "/")) {
-      return handleMockArtifacts(req, res, path, caller, rootDir, { homeDir: opts.homeDir });
+      return handleMockArtifacts(req, res, path, caller, rootDir, { homeDir: opts.homeDir, mockDispatch: opts.mockDispatch });
     }
     if (path === "/__vibesquad/doc-diff") return handleDocDiff(req, res, caller, rootDir, false);
     if (path === "/__vibesquad/doc-diff/mark-read") return handleDocDiff(req, res, caller, rootDir, true);

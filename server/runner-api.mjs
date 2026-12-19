@@ -9,6 +9,7 @@ import { redactHostPathTokens } from "./redact-host-paths.mjs";
 import { defangPromptFences } from "./write-guards.mjs";
 import { hasPilotLanes, isPilotLead, sendPilotChat } from "./lead-handoff.mjs";
 import { ownerReviewWaiver } from "./review-waiver.mjs";
+import { SEAT_OWNER_READ, isSeatTranscript, redactSeatStreamEvent, redactSeatTimeline, seatOfStreamEvent } from "../runner/seat-transcript.mjs";
 import { ownerWorkerPrefixTrial } from "./exp-worker-prefix.mjs";
 
 const PREFIX = "/__vibesquad/runner/";
@@ -72,7 +73,12 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
     if (parts[0] === "status") return sendJson(res, 200, await status());
     if (parts[0] === "events" && parts.length === 1 && req.method === "GET") {
       // Connect-only: the VS server's supervisor owns the runner; the stream retries until it is up.
-      return streamEvents(req, res, backend);
+      // @Dra M3b fix4 H1: only the owner sees a mock seat's lifecycle text (a failed turn's error can be the next mock).
+      if (caller?.kind === "owner") return streamEvents(req, res, backend);
+      // @Dra M3b fix5 M1: an unlabelled ev.agent (snapshotFor placeholder) falls through to the known record; neither labelled
+      // = a seat for turn_ended / upstream_exit (seatOfStreamEvent fails closed).
+      const seatOf = (ev) => seatOfStreamEvent(ev, backend.live?.known?.get?.(ev.agentId));
+      return streamEvents(req, res, backend, HEARTBEAT_MS, (ev) => [redactSeatStreamEvent(ev, seatOf)]);
     }
     if (parts[0] === "agents" && parts.length === 1 && req.method === "GET") {
       if (url.searchParams.get("archived") === "1") {
@@ -117,7 +123,13 @@ export async function handleRunnerApi(req, res, { readBody, sendJson, backend = 
         const limit = Number(url.searchParams.get("limit") ?? 0) || undefined;
         const before = url.searchParams.get("direction") === "before" ? Number(url.searchParams.get("cursor")) : NaN;
         const opts = Number.isFinite(before) ? { limit, direction: "before", cursor: { epoch: "runner", seq: before } } : { limit };
-        return sendJson(res, 200, await backend.fetchAgentTimeline(id, opts));
+        // @Dra M3b fix5 H1: the backend stubs a seat for everyone; only the owner's own read carries the owner capability.
+        if (caller?.kind === "owner") opts.seatOwner = SEAT_OWNER_READ;
+        const page = await backend.fetchAgentTimeline(id, opts);
+        // @Dra M3b fix2 H1: a mock seat's transcript (owner HTML / spec in, next mock out) is owner-only. Any other caller
+        // (read-only loopback, verified agent) gets the redacted stub. Only non-owners pay the record read.
+        if (caller?.kind !== "owner" && isSeatTranscript(backend.live?.known?.get?.(id) ?? (await backend.fetchAgent(id))?.agent)) return sendJson(res, 200, redactSeatTimeline(page));
+        return sendJson(res, 200, page);
       }
       if (req.method === "GET" && !action) return sendJson(res, 200, await backend.fetchAgent(id));
       if (req.method === "POST") {

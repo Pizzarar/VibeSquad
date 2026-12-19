@@ -33,3 +33,27 @@ test("api client: urls, bodies, error mapping", async () => {
   const html = async () => ({ ok: false, status: 502, json: async () => { throw new Error("x"); } });
   await assert.rejects(getMock("game", "mock_x", 1, html), /Request failed \(502\)/);
 });
+
+// @Dra seat fix H2: per-version script gate (MockStation state).
+import { approveRun, scriptsAllowed, versionKey } from "../src/mockStationLogic.ts";
+test("H2: owner versions run; seat/unknown versions wait for Run it on that exact version", () => {
+  const none = new Set();
+  assert.equal(scriptsAllowed({ version: 1, createdBy: "owner" }, "mock_a", none), true, "pasted: unchanged behaviour");
+  assert.equal(scriptsAllowed({ version: 2, createdBy: "seat" }, "mock_a", none), false);
+  assert.equal(scriptsAllowed({ version: 3 }, "mock_a", none), false, "missing createdBy fails closed");
+  assert.equal(scriptsAllowed({ version: 3, createdBy: null }, "mock_a", none), false);
+  assert.equal(scriptsAllowed(null, "mock_a", none), false);
+  assert.equal(scriptsAllowed({ version: 1, createdBy: "owner" }, null, none), false);
+  const ok2 = approveRun(none, "mock_a", 2);
+  assert.equal(none.size, 0, "approveRun never mutates the old set");
+  assert.equal(scriptsAllowed({ version: 2, createdBy: "seat" }, "mock_a", ok2), true);
+  assert.equal(scriptsAllowed({ version: 4, createdBy: "seat" }, "mock_a", ok2), false, "approving v2 never runs v4");
+  assert.equal(scriptsAllowed({ version: 2, createdBy: "seat" }, "mock_b", ok2), false, "per artifact");
+  assert.equal(versionKey("mock_a", 2), "mock_a:v2");
+});
+test("H2: MockStation wires the gate into the pane", async () => {
+  const { readFileSync } = await import("node:fs");
+  const src = readFileSync(new URL("../src/MockStation.tsx", import.meta.url), "utf8");
+  assert.match(src, /scriptsAllowed=\{allowed\}/); assert.match(src, /onRunScripts=\{onRunScripts\}/);
+  assert.match(src, /scriptsAllowed\(current, artifactId, approved\)/);
+});

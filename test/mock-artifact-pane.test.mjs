@@ -49,3 +49,13 @@ test("busy disables send/pin; error shown", () => {
   assert.match(render({ ...v, busy: true }), /data-testid="mock-riff-send"[^>]*disabled/);
   assert.doesNotMatch(render({ ...v, busy: false }), /data-testid="mock-riff-send"[^>]*disabled/);
 });
+// @Dra seat fix H2: a model-written version renders script-less until the owner runs it (the station decides per version).
+test("H2: scriptsAllowed=false renders a script-less frame and a Run it button; true runs scripts; default fails closed", () => {
+  const versions = [{ version: 1, html: "<p>s</p><script>x()</script>", createdBy: "seat" }];
+  const off = render({ versions, selectedVersion: 1, scriptsAllowed: false, onRunScripts: noop });
+  assert.match(off, /data-scripts="off"/); assert.match(off, /data-testid="mock-run-scripts"/);
+  assert.match(off, /<iframe[^>]*sandbox=""/); assert.doesNotMatch(off, /allow-scripts/);
+  const on = render({ versions, selectedVersion: 1, scriptsAllowed: true, onRunScripts: noop });
+  assert.match(on, /data-scripts="on"/); assert.doesNotMatch(on, /mock-run-scripts/); assert.match(on, /sandbox="allow-scripts"/);
+  assert.match(render({ versions, selectedVersion: 1 }), /data-scripts="off"/, "no prop: fail closed");
+});
