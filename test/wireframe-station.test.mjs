@@ -14,12 +14,12 @@ mkdirSync(tmpRoot, { recursive: true });
 const dir = mkdtempSync(path.join(tmpRoot, "wf-station-"));
 const src = (n) => fileURLToPath(new URL(`../src/${n}`, import.meta.url));
 const reactUrl = JSON.stringify(import.meta.resolve("react"));
-const NAMES = ["wireframeGrid", "wireframeSamples", "wireframeStationLogic", "WireframeCanvas", "WireframeStation", "stations/wireframe"];
+const NAMES = ["wireframeGrid", "wireframeSamples", "wireframeStationLogic", "WireframeCanvas", "WireframeStation", "stations/wireframe", "mockStationLogic", "stations/wireframeMockTab"];
 const compile = (rel) => {
   const ext = ["WireframeCanvas", "WireframeStation"].includes(rel) ? "tsx" : "ts";
   let code = transformSync(`${rel}.${ext}`, readFileSync(src(`${rel}.${ext}`), "utf8"), { lang: ext, jsx: { runtime: "classic" } }).code;
   code = `import React from ${reactUrl};\n` + code.replace(/import "\.\/wireframeStation\.css";\n?/, "").replace(/from "react"/g, `from ${reactUrl}`);
-  for (const n of NAMES) code = code.replace(new RegExp(`from "(\\.\\.?/)${n.split("/").pop()}"`, "g"), `from "./${n.split("/").pop()}.mjs"`);
+  for (const n of NAMES) code = code.replace(new RegExp(`from "(\\.\\.?/)${n.split("/").pop()}(?:\\.ts)?"`, "g"), `from "./${n.split("/").pop()}.mjs"`);
   code = code.replace(/from "\.\/WireframeBody"/g, 'from "./WireframeBody.mjs"'); // descriptor Body wrapper (mock routing is covered by wireframe-body-route)
   writeFileSync(path.join(dir, `${rel.split("/").pop()}.mjs`), code);
 };
