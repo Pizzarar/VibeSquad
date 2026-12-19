@@ -277,7 +277,7 @@ test('idea-2897 r12: Implement and Lead keep cwd tracking and relative writes; t
   }
   // The Lead's R17 guard still follows a literal cd into the main checkout.
   assert.match(lead('cd src && echo x > a', main) ?? '', /R17/);
-  assert.match(lead(`cd ${main} && echo x > server/x`, linked) ?? '', /R17/);
+  assert.match(lead(`cd "${main}" && echo x > server/x`, linked) ?? '', /R17/);
 });
 
 for (const name of ['write_file', 'edit_file']) test('H1 agy ' + name, () => {
