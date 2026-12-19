@@ -3,7 +3,7 @@
 # Driver: a scratch script that builds argv from PROVIDERS.codex.oneShotGuest.args ({model} substituted, GUEST_EFFORT high),
 # inserts one --image=<rel> per image right before the trailing "-", and runs with a runGuestCli-shaped sandbox: a temp
 # cwd holding only the staged images (generated names img-1.png, img-2.jpg), HOME = temp home with only .codex/auth.json,
-# env PATH/HOME/USERPROFILE/TERM. Prompt on stdin.
+# env PATH, HOME, USERPROFILE, TERM. Prompt on stdin.
 # Images: 160x160 white, one black letter. img-1.png "K" (2172 bytes, sha256 28f1daebd10f84913364b8b3c502ddc7f3c7e4e103930d12bf3b5da6ab7a57f7),
 # img-2.jpg "W" (3208 bytes, sha256 ed7fff42ac90734a00ec0d4d42ccd9928658c22efc1b2a5898806f0a50df2d3e).
 # Redactions: scratch root -> <scratch>, home -> /home/USER, encrypted payloads -> <encrypted redacted: N chars>; long

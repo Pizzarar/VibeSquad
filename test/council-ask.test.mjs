@@ -392,7 +392,13 @@ test("Codex runs only the probed command in an empty cwd with isolated credentia
     assert.equal(file, "codex");
     assert.deepEqual(args, ["exec", "--ephemeral", "--sandbox", "read-only", "--skip-git-repo-check", "--json", "-m", guest.model,
       "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent", "--disable", "apps",
-      "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state", "-c", "mcp_servers={}", "-c", 'model_reasoning_effort="high"', "-"]);
+      "--disable", "browser_use", "--disable", "sleep_tool", "--disable", "command_sessions_world_state",
+      "--disable", "code_mode_host", "--disable", "goals", "--disable", "image_generation", "--disable", "computer_use",
+      "--disable", "plugins", "--disable", "view_image", "--disable", "default_mode_request_user_input",
+      "-c", "mcp_servers={}", "-c", 'model_reasoning_effort="high"', "-c", 'web_search="disabled"',
+      "-c", "agents.enabled=false", "-c", "features.multi_agent_v2.enabled=false",
+      "-c", "tools.experimental_request_user_input={enabled=false}", "-c", "tools.update_plan={enabled=false}",
+      "-c", 'model_catalog_json="../home/.codex/vs-guest-models.json"', "-"]);
     assert.ok(stdin.includes("Is the plan sound?"));
     const { env, cwd } = options;
     assert.deepEqual(env, { PATH: process.env.PATH, HOME: env.HOME, USERPROFILE: env.HOME, TERM: "dumb" });
@@ -400,10 +406,21 @@ test("Codex runs only the probed command in an empty cwd with isolated credentia
     assert.deepEqual(readdirSync(cwd), []);
     assert.deepEqual(readdirSync(env.HOME), [".codex"]);
     const dir = path.join(env.HOME, ".codex");
-    assert.deepEqual(readdirSync(dir), ["auth.json"]);
+    assert.deepEqual(readdirSync(dir).sort(), ["auth.json", "vs-guest-models.json"]);
     const auth = path.join(dir, "auth.json");
     assert.equal(readFileSync(auth, "utf8"), "fixture");
     if (process.platform !== "win32") assert.equal(statSync(auth).mode & 0o777, 0o600);
+    // idea-2923: the pinned model catalog (no code mode, sub-agents or experimental tools) is resolved from cwd as ../home/.codex/...
+    const catalogPath = path.join(dir, "vs-guest-models.json");
+    assert.equal(path.resolve(cwd, "../home/.codex/vs-guest-models.json"), catalogPath);
+    const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
+    assert.deepEqual(catalog, { models: [{ ...PROVIDERS.codex.oneShotGuest.modelCatalog.entry, slug: guest.model }] });
+    const [model] = catalog.models;
+    assert.equal(model.shell_type, "disabled");
+    assert.deepEqual(model.experimental_supported_tools, []);
+    for (const key of ["tool_mode", "multi_agent_version", "apply_patch_tool_type", "web_search_tool_type"]) assert.equal(key in model, false, key);
+    assert.deepEqual(model.supported_reasoning_levels.map(l => l.effort), ["high"]);
+    if (process.platform !== "win32") assert.equal(statSync(catalogPath).mode & 0o777, 0o600);
     child.stdout.emit("data", codexEvents);
     child.emit("exit", 0);
   };
@@ -416,7 +433,37 @@ test("Codex runs only the probed command in an empty cwd with isolated credentia
   assert.deepEqual(parsed, { text: "Answer", inputTokens: 110, freshInputTokens: 70, cacheReadTokens: 40, outputTokens: 12, costUsd: null, isError: false });
   assert.deepEqual(council.parseGuestOutput(codexEvents), parsed);
   assert.equal(council.parseGuestOutput('{"type":"turn.failed"}', "codex-jsonl").isError, true);
+  // idea-2923: a stdout "error" item is a notice (code-mode host disabled, WebSocket fallback): tolerated, never shown.
+  const notice = JSON.stringify({ type: "item.completed", item: { id: "item_0", type: "error", message: "Code Mode is unavailable because code-mode host is disabled. NOTICE-LEAK" } });
+  const withNotice = council.parseGuestOutput(notice + "\n" + codexEvents, "codex-jsonl");
+  assert.deepEqual(withNotice, parsed);
+  assert.doesNotMatch(withNotice.text, /NOTICE-LEAK|code-mode/);
+  // Any tool item (sub-agent, shell, ...) means a tool ran: fail closed with empty text, also when only started.
+  for (const item of [{ type: "collab_tool_call", tool: "spawn_agent" }, { type: "command_execution", command: "ls" }]) {
+    for (const phase of ["item.started", "item.completed"]) {
+      const out = council.parseGuestOutput(JSON.stringify({ type: phase, item: { id: "item_9", ...item } }) + "\n" + codexEvents, "codex-jsonl");
+      assert.equal(out.text, "", `${phase} ${item.type}`);
+      assert.equal(out.isError, true, `${phase} ${item.type}`);
+    }
+  }
   for (const kind of ["codex-jsonl", "claude-json", "ollama-chat"]) assert.equal(council.parseGuestOutput("plain", kind).text, "plain");
+});
+
+test("idea-2923: writeGuestModelCatalog writes only a valid registry catalog, once, inside the guest home", () => {
+  const spec = PROVIDERS.codex.oneShotGuest;
+  const home = tmp("vs-catalog-home-");
+  council.writeGuestModelCatalog({ ...spec, modelCatalog: undefined }, home, "gpt-6.2-sol");
+  assert.deepEqual(readdirSync(home), [], "no catalog declared: no-op");
+  council.writeGuestModelCatalog(spec, home, "gpt-6.3-astra");
+  const file = path.join(home, ".codex", "vs-guest-models.json");
+  assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).models.map(m => m.slug), ["gpt-6.3-astra"]);
+  assert.throws(() => council.writeGuestModelCatalog(spec, home, "gpt-6.3-astra"), /EEXIST/, "never overwrites");
+  for (const [catalog, model] of [
+    [null, "m"], [{ ...spec.modelCatalog, path: [] }, "m"], [{ ...spec.modelCatalog, path: ["..", "x.json"] }, "m"],
+    [{ ...spec.modelCatalog, path: ["a/b.json"] }, "m"], [{ ...spec.modelCatalog, entry: null }, "m"], [spec.modelCatalog, ""],
+  ]) {
+    assert.throws(() => council.writeGuestModelCatalog({ ...spec, modelCatalog: catalog }, tmp("vs-catalog-bad-"), model), /invalid guest model catalog/);
+  }
 });
 
 test("Ollama uses the local native chat route without tools or a CLI and records zero cost", async () => {

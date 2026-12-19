@@ -263,3 +263,71 @@ test("idea-2700 I2: Claude image transport spec, its own proof, and the claude-s
   assert.equal(hasValidToolsOffProof(bare, "images"), false);
   assert.equal(getGuestImageSpec(bare, "claude-opus-5-5"), null);
 });
+
+test("idea-2923: the Codex tools-off proof is bound to the exact guest argv and generated model catalog", async () => {
+  const { PROVIDERS: REG, getGuestImageSpec, getAllowedGuestTools, hasValidToolsOffProof } = await import("../server/provider-registry.mjs");
+  const codex = REG.codex;
+  const proof = codex.oneShotToolsOff, spec = codex.oneShotGuest;
+  assert.deepEqual(proof.args, spec.args);
+  assert.deepEqual(proof.modelCatalog, spec.modelCatalog);
+  assert.deepEqual(proof.toolsAllowed, []);
+  assert.equal(proof.transcriptRef, "docs/conf-2700-probe/codex-tools-off.txt");
+  assert.equal(hasValidToolsOffProof(codex), true);
+  assert.deepEqual(getAllowedGuestTools(codex, "gpt-6.2-sol"), []);
+  assert.ok(spec.args.includes("--ephemeral") && spec.args.at(-1) === "-");
+  assert.equal(spec.args[spec.args.indexOf("-m") + 1], "{model}");
+
+  const clone = () => structuredClone({ ...codex, badge: undefined });
+  // Drift in one argv element voids the proof (changed, dropped or added arg).
+  for (const mutate of [
+    e => { e.oneShotGuest.args[e.oneShotGuest.args.indexOf("code_mode_host")] = "goals"; },
+    e => { e.oneShotGuest.args.splice(e.oneShotGuest.args.indexOf("--ephemeral"), 1); },
+    e => { e.oneShotGuest.args.splice(-1, 0, "--image=x.png"); },
+    e => { e.oneShotToolsOff.args = e.oneShotToolsOff.args.slice(0, -1); },
+    e => { e.oneShotToolsOff.args = "exec"; },
+  ]) {
+    const e = clone(); mutate(e);
+    assert.equal(hasValidToolsOffProof(e), false, String(mutate));
+    assert.equal(getAllowedGuestTools(e, "gpt-6.2-sol"), null, String(mutate));
+  }
+  // Drift in one catalog field voids it too (spec side or proof side).
+  for (const mutate of [
+    e => { e.oneShotGuest.modelCatalog.entry.shell_type = "unified_exec"; },
+    e => { e.oneShotGuest.modelCatalog.entry.experimental_supported_tools = ["apply_patch"]; },
+    e => { e.oneShotGuest.modelCatalog.entry.tool_mode = "code"; },
+    e => { e.oneShotGuest.modelCatalog.path = [".codex", "other.json"]; },
+    e => { e.oneShotToolsOff.modelCatalog.entry.base_instructions += " "; },
+    e => { delete e.oneShotGuest.modelCatalog; },
+  ]) {
+    const e = clone(); mutate(e);
+    assert.equal(hasValidToolsOffProof(e), false, String(mutate));
+  }
+  // A transport that writes a catalog must carry a bound proof: a legacy (unbound) proof is not enough.
+  const legacy = clone();
+  legacy.oneShotToolsOff = { probedAt: "2026-12-13", transcriptRef: "conf-u0-probe/transcript-codex-final.txt" };
+  assert.equal(hasValidToolsOffProof(legacy), false);
+  const noCatalogInProof = clone();
+  delete noCatalogInProof.oneShotToolsOff.modelCatalog;
+  assert.equal(hasValidToolsOffProof(noCatalogInProof), false);
+  // Unbound legacy proofs on transports without a catalog keep working.
+  const plain = clone();
+  delete plain.oneShotGuest.modelCatalog;
+  plain.oneShotToolsOff = { probedAt: "2026-12-13", transcriptRef: "x" };
+  assert.equal(hasValidToolsOffProof(plain), true);
+
+  // The transcript records the bound argv for every probed model, the catalog, and the request-capture result.
+  const { readFileSync } = await import("node:fs");
+  const transcript = readFileSync(new URL(`../${proof.transcriptRef}`, import.meta.url), "utf8");
+  for (const model of ["gpt-6.2-sol", "gpt-6.3-astra"]) {
+    const argv = spec.args.map(a => a === "{model}" ? model : a);
+    assert.ok(transcript.includes(`argv: codex ${JSON.stringify(argv)}\n`), `transcript records the registry argv for ${model}`);
+  }
+  assert.ok(transcript.includes(`catalog: ${JSON.stringify({ models: [{ ...spec.modelCatalog.entry, slug: "gpt-6.2-sol" }] })}\n`));
+  assert.match(transcript, /"tools": \[\]/);
+  assert.match(transcript, /NO additional_tools item/);
+  assert.match(transcript, /codex-cli 0\.177\.3/);
+  assert.doesNotMatch(transcript, /chatgpt-account-id:|account_id|"session_meta"/i);
+  // Codex still declares no image transport.
+  assert.equal(getGuestImageSpec(codex, "gpt-6.2-sol"), null);
+  assert.equal(hasValidToolsOffProof(codex, "images"), false);
+});
