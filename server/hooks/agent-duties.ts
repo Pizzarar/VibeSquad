@@ -1802,6 +1802,8 @@ export function bootSizeMetric(
     firstArtifact?: number;
     firstBrief?: number;
     firstPlan?: number;
+    /** usa-128 E1: pre-spawn correlation key, also stamped as label vs.spawn-key so the log line joins to the run's meta. Key only: never in a prompt. */
+    spawnKey?: string;
   },
 ): string {
   if (!parts) return `boot-size role=${role} chars=${chars}`;
@@ -1810,7 +1812,8 @@ export function bootSizeMetric(
   return (
     `boot-size role=${role} provider=${parts.provider || "unknown"} lane=${parts.lane || "-"} chars=${chars} total=${total}` +
     ` sys=${parts.sys} plugin=${parts.plugin} artifact=${parts.artifact} brief=${parts.brief} first=${parts.first} estTok=${Math.ceil(total / 4)}` +
-    ` firstPacket=${parts.firstPacket ?? 0} firstArtifact=${parts.firstArtifact ?? 0} firstBrief=${parts.firstBrief ?? 0} firstPlan=${parts.firstPlan ?? 0}`
+    ` firstPacket=${parts.firstPacket ?? 0} firstArtifact=${parts.firstArtifact ?? 0} firstBrief=${parts.firstBrief ?? 0} firstPlan=${parts.firstPlan ?? 0}` +
+    (parts.spawnKey ? ` key=${parts.spawnKey}` : "")
   );
 }
 
@@ -4110,6 +4113,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         // B2: one `boot-size` metric per boot, measured on the final assembled prompt (prefix + notes + brief + artifacts).
         // A VS Buddy restart already logged its own boot-size in brainstorm.mjs: log once per boot.
         const bootLoggedByVs = role === "brainstorm" && (Boolean(reqLabels["vs.restarted-from"]) || env?.VS_BRIEF_INLINE === "1");
+        // usa-128 E1: one pre-spawn correlation key per boot (metadata only: a label + the boot-size line, never prompt text).
+        const spawnKey = `sk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        if (config.labels && !(config.labels as Record<string, unknown>)["vs.spawn-key"]) {
+          next.labels = { ...(next.labels ?? config.labels), "vs.spawn-key": spawnKey };
+          changed = true;
+        }
         if (!bootLoggedByVs && (next.systemPrompt || rawSysPrompt)) {
           const where = teamOf(envOrReqLabels, cwd);
           if (where) {
@@ -4124,6 +4133,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 brief: bootBriefChars,
                 first: firstPromptText.length,
                 ...measureFirstPromptParts(firstPromptText),
+                spawnKey: String((next.labels as Record<string, unknown> | undefined)?.["vs.spawn-key"] ?? spawnKey),
               }) });
             } catch (err) {
               log(`boot-size metric write failed: ${err}`);

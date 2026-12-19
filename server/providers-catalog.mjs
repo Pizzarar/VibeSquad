@@ -21,6 +21,7 @@ import { PROVIDERS as REGISTRY_PROVIDERS, GROK_SUB_POOL, PROVIDER_IDS, ROLE_PROV
 import { listPriceFor } from "../runner/adapters/list-prices.mjs";
 import { OPENCODE_GO_POOL } from "./model-ids.mjs";
 import { cachedModelLists, modelProbeCache } from "./model-advertisements.mjs";
+import { buildAcceptedUnitAccounting, ACCOUNTING_VERSION } from "./usage-accounting.mjs";
 import { capKin, disabledFamilies, isProviderDisabled, normalizeProviderFamily, spawnFamily } from "./provider-failover.mjs";
 import { QUOTA_READING_MAX_AGE_MS, QUOTA_WINDOW_MS } from "./limits-read.mjs";
 import { routeWhy } from "./spawn-reason.mjs";
@@ -41,7 +42,7 @@ import { gitExecOffLoop } from "./git-spawn.mjs";
 import { isForbiddenRealHome, underTestRunner } from "./test-guard.mjs";
 import { normalizeUsageSubscriptions, readJsonFileWithBom, SUBSCRIPTION_POOL_IDS, vibesquadHome, writeSettingsAtomic } from "./user-settings.mjs";
 import { normalizeWfLabel } from "./wf-label.mjs";
-import { entryVerdict, isDocsTarget, parseVerdictLine } from "./verdict.mjs"; // usa-60: read-only reuse of the idea-883 verdict parsers
+import { entryVerdict, isDocsTarget, isUnitMergeSubject, parseVerdictLine } from "./verdict.mjs"; // usa-60: read-only reuse of the idea-883 verdict parsers
 import { SOFT_FLAG_NUDGE, WRITE_HANDOFF_PROMPT } from "./lead-handoff.mjs";
 import { BRAINSTORM_WARN_NUDGE } from "./token-watch.mjs";
 import { DONE_TEXT } from "./restart-coord.mjs";
@@ -658,9 +659,17 @@ function foldEvent(st, ev) {
       const write = tokenCount(cacheWrite);
       // ACP totals include cache reads and writes. Only infer fresh input when the event supplies a cache split.
       const fresh = cacheRead != null || cacheWrite != null ? Math.max(0, inT - read - write) : 0;
-      b.freshInputTokens += tokenCount(ev.freshInputTokens ?? fresh);
+      const freshAdd = tokenCount(ev.freshInputTokens ?? fresh);
+      b.freshInputTokens += freshAdd;
       b.cacheReadTokens += read;
       b.cacheWriteTokens += write;
+      // usa-128 r2: fresh + cacheRead + cacheWrite == input holds only for events whose split is supplied AND adds up. Everything else
+      // (no split: context-size/compact events, ACP; clamped: read+write > input) is split-inexact and reported separately, never hidden.
+      if (inT > 0) {
+        const supplied = cacheRead != null || cacheWrite != null || ev.freshInputTokens != null;
+        if (supplied && freshAdd + read + write === inT) b.splitExactInputTokens = (b.splitExactInputTokens ?? 0) + inT;
+        else { b.splitInexactInputTokens = (b.splitInexactInputTokens ?? 0) + inT; b.splitInexactSplitSum = (b.splitInexactSplitSum ?? 0) + freshAdd + read + write; }
+      }
     }
     // real claude /compact emits no usage before `compacted`; the turn's usage is the adapter's post_tokens one right after it
     if (st.compactPending) { st.compactPending.inputTokens += inT; st.compactPending.outputTokens += outT; }
@@ -1375,7 +1384,23 @@ function* mergedUnitsSteps(head, raw, numstatRaw) {
   }
   // A unit's sha is never excluded (mainline and side are disjoint), so the two sets never overlap.
   units.excluded = excluded;
+  units.logTokens = logSubjectTokens(commits.values()); // usa-128 r2: every name the log's subjects mention (merged-under-another-name / plain-commit evidence)
   return units;
+}
+
+/** usa-128 r2: lowercase name-like tokens of commit subjects ([a-z0-9._-]), plus each token with a `-vN`/`-rN`/`-fupN` suffix stripped. */
+function logSubjectTokens(commitList) {
+  const out = new Set();
+  for (const c of commitList) {
+    for (const raw of String(c.subject ?? "").toLowerCase().split(/[^a-z0-9._-]+/)) {
+      const t = raw.replace(/^[._-]+|[._:,;-]+$/g, "");
+      if (t.length < 4) continue;
+      out.add(t);
+      const base = t.replace(/-(?:v\d+|r\d+|fup\d*|follow-?up|merge)$/, "");
+      if (base !== t) out.add(base);
+    }
+  }
+  return out;
 }
 
 // ---- usa-20: pool merged units across every Squad repo (teams.json team/lane paths), not just gitRepoRoot().
@@ -1485,6 +1510,7 @@ function readPooledMergedUnits(home, laneOf, now = Date.now, { spawn = true } = 
     for (const [sha, why] of hc?.units?.excluded ?? []) excluded.set(sha, why);
   }
   out.excluded = excluded; // usa-54: non-unit merges across every repo, for the ledger re-fold
+  out.logTokens = new Set(); for (const r of readSquadRepos(home, now)) for (const t of repoHeadCheck.get(normRepoKey(r.root))?.units?.logTokens ?? []) out.logTokens.add(t);
   return out;
 }
 
@@ -1777,7 +1803,8 @@ export function readLaneCodes(home) {
 /** Per-agent whole-log summary for the v2 rollups (not day-filtered). */
 function agentV2(st, agentId, archived = false) {
   const stats = zeroStats();
-  for (const b of st.buckets.values()) addStats(stats, b);
+  let splitInexactInputTokens = 0, splitInexactSplitSum = 0;
+  for (const b of st.buckets.values()) { addStats(stats, b); splitInexactInputTokens += b.splitInexactInputTokens ?? 0; splitInexactSplitSum += b.splitInexactSplitSum ?? 0; }
   let workingMs = st.workingMs;
   if (st.runningSince !== undefined && st.lastTs !== undefined) workingMs += Math.max(0, st.lastTs - st.runningSince);
   const spanMs = st.firstTs !== undefined && st.lastTs !== undefined ? Math.max(0, st.lastTs - st.firstTs) : 0;
@@ -1814,6 +1841,10 @@ function agentV2(st, agentId, archived = false) {
     costUsd: stats.costUsd,
     inputTokens: stats.inputTokens,
     outputTokens: stats.outputTokens,
+    freshInputTokens: stats.freshInputTokens, // usa-128 E1: native cache split per run (additive)
+    cacheReadTokens: stats.cacheReadTokens,
+    cacheWriteTokens: stats.cacheWriteTokens,
+    splitInexactInputTokens, splitInexactSplitSum, // usa-128 r2
     pass: !!st.pass,
     blocked: !st.pass && (st.msgVerdict === "BLOCKED" || (st.msgVerdict === null && !!st.priorBlocked)),
     workingMs,
@@ -2160,7 +2191,7 @@ function buildReviewVerdictIndex(home, reviewerRuns) {
           if (e.type !== "done" || !e.verdict) continue;
           const v = entryVerdict({ type: "done", verdict: e.verdict });
           if (!v || isDocsTarget(v.hash) || !/^[0-9a-f]{7,40}$/.test(v.hash)) continue;
-          add({ verdict: v.verdict, hash: v.hash, tsMs: e.t ?? null, reviewer: v.reviewer, origin: "attested" });
+          add({ verdict: v.verdict, hash: v.hash, tsMs: e.t ?? null, atMs: tsMs(e.ts), reviewer: v.reviewer, origin: "attested" }); // usa-128 r2: team-log entries stamp `ts` (ISO), not `t`: tsMs stays as legacy, atMs is the real order key for the tip verdict
         }
       }
     } catch { /* no team logs */ }
@@ -3537,6 +3568,146 @@ export function syncUsageLedger(home, snapshot, now = Date.now, { excluded = nul
   return lines.length;
 }
 
+/** usa-128 E1: the merged tip is the merge's 2nd-parent head = first walked side commit (branchShas[0] is the merge itself). Qualifying
+ * PASS = the LATEST recorded verdict naming that tip is PASS (same "latest recorded wins" rule as verdict.mjs evaluateMergeVerdicts, read-only).
+ * tipPass: true = PASS on tip, false = merged without one (override / unreviewed), null = tip unknown (log truncated). */
+function tipPassOf(branchShas, verdicts, subject = "") {
+  const gated = isUnitMergeSubject(subject); // the push gate only binds `Merge unit-*` / `Merge branch 'unit-*'` merges (verdict.mjs UNIT_MERGE_RE)
+  const tip = Array.isArray(branchShas) && branchShas.length > 1 ? String(branchShas[1]).toLowerCase() : null;
+  if (!tip) return { tip: null, tipPass: null, gated, reason: "tip-unknown" };
+  const onTip = verdicts.filter((v) => tip.startsWith(String(v.hash ?? "").toLowerCase()))
+    .sort((a, b) => ((a.atMs ?? a.tsMs ?? 0) - (b.atMs ?? b.tsMs ?? 0)) || (a.verdict === b.verdict ? 0 : a.verdict === "FAIL" ? 1 : -1)); // tie: FAIL last = wins (fail closed)
+  if (onTip.length) { const last = onTip[onTip.length - 1].verdict; return { tip, tipPass: last === "PASS", gated, reason: last === "PASS" ? "pass-on-tip" : "latest-verdict-fail" }; }
+  return { tip, tipPass: false, gated, reason: verdicts.length ? "verdict-not-on-tip" : "no-verdict" };
+}
+
+/** usa-128 r2: the unit's worktree dir no longer exists although its parent (the repo's worktree root) does. `vs worktree sweep` only removes
+ * merged worktrees, so this marks a merge without a visible merge commit (squash / plain commit). Unknown (false) when the root is not on this machine. */
+function worktreeSwept(cwd) {
+  try { const p = String(cwd ?? ""); const root = dirname(p); return !!p && root !== p && existsSync(root) && !existsSync(p); } catch { return false; }
+}
+
+/** usa-128 E1: claims joining agent runs to merged units, then the pure accounting (usage-accounting.mjs). Reads only the per-request
+ * indexes; every run can win at most one claim there, so no usage event is counted twice. */
+function buildAcceptedUnitAccountingFor({ merged, agents, workerIndex, acctExtras, rows, aggAgents, scoped, nowMs, logTokens, ledgerNames }) {
+  const agentById = new Map(agents.map((a) => [a.agentId, a]));
+  const claims = new Map();
+  const add = (sha, c) => getOrSet(claims, sha, () => []).push(c);
+  const units = [];
+  for (const u of merged) {
+    const x = acctExtras.get(u.sha);
+    if (!x || u.fromLedger) continue; // ledger-archived units have no run evidence left
+    units.push({ sha: u.sha, unit: u.unit, lane: u.lane, squad: u.squad, tipPass: x.tipPass, gated: x.gated, reason: x.reason, mergedAtMs: tsMs(u.mergedAt) });
+    const mergedAtMs = tsMs(u.mergedAt);
+    const firstFailMs = x.verdicts.find((v) => v.verdict === "FAIL" && v.tsMs !== null)?.tsMs ?? null;
+    const implRole = (a) => (firstFailMs !== null && a.createdAt !== null && a.createdAt !== undefined && a.createdAt > firstFailMs ? "fix" : "implement");
+    const want = typeof u.unit === "string" && u.unit ? u.unit.toLowerCase() : "";
+    for (const a of want ? workersOfUnit(workerIndex, want).filter((w) => sameSquad(u, w)) : []) {
+      if (a.jobKind === "implementer") add(u.sha, { agentId: a.agentId, role: implRole(a), basis: "worktree" });
+      else if (a.jobKind === "reviewer") add(u.sha, { agentId: a.agentId, role: "review", basis: "worktree" });
+      else if (a.jobKind === "digest") add(u.sha, { agentId: a.agentId, role: "digest", basis: "worktree" });
+    }
+    if (u.implementerAgentId && !u.implementerShared) {
+      const a = agentById.get(u.implementerAgentId);
+      if (a) add(u.sha, { agentId: a.agentId, role: implRole(a), basis: "attribution" });
+    }
+    for (const sh of u.implementerShares ?? []) if (agentById.has(sh.agentId)) add(u.sha, { agentId: sh.agentId, role: implRole(agentById.get(sh.agentId)), basis: "attribution" });
+    for (const f of u.fixSpawns ?? []) if (agentById.has(f.agentId)) add(u.sha, { agentId: f.agentId, role: "fix", basis: "attribution" });
+    for (const v of x.verdicts) {
+      const a = agentById.get(v.reviewer);
+      if (a && a.jobKind === "reviewer") add(u.sha, { agentId: a.agentId, role: "review", basis: "verdict" });
+    }
+    const implCreated = (u.implementerAgentId ? agentById.get(u.implementerAgentId)?.createdAt : null) ?? null;
+    const winStart = implCreated ?? (u.firstBranchCtMs ?? null);
+    if (u.lane && mergedAtMs !== null && winStart !== null) {
+      for (const a of workerIndex.byLane.get(u.lane) ?? []) {
+        if (a.jobKind === "reviewer" && sameSquad(u, a) && !unitNameOfCwd(a.cwd) && a.createdAt !== null && a.createdAt !== undefined && a.createdAt >= winStart && a.createdAt <= mergedAtMs) add(u.sha, { agentId: a.agentId, role: "review", basis: "lane-window" });
+      }
+    }
+  }
+  // lane + time proximity (weakest claim): a worker run outside any unit worktree that finished/ran in a lane is credited to the lane's
+  // first merged unit within PROXIMITY_MS after it started. Runs in a worktree are never guessed (they have their own name evidence).
+  const PROXIMITY_MS = 12 * 3600_000;
+  const lanesU = new Map();
+  for (const u of merged) {
+    const ms = tsMs(u.mergedAt);
+    if (!acctExtras.has(u.sha) || u.fromLedger || !u.lane || ms === null) continue;
+    getOrSet(lanesU, `${u.squad ?? ""}|${u.lane}`, () => []).push({ sha: u.sha, ms });
+  }
+  for (const l of lanesU.values()) l.sort((x, y) => x.ms - y.ms);
+  const claimed = new Set();
+  for (const list of claims.values()) for (const c of list) claimed.add(c.agentId);
+  for (const a of agents) {
+    if (a.role !== "worker" || claimed.has(a.agentId) || isWorktreeCwd(a.cwd) || a.createdAt === null || a.createdAt === undefined || !a.lane) continue;
+    const role = a.jobKind === "implementer" ? "implement" : a.jobKind === "reviewer" ? "review" : a.jobKind === "digest" ? "digest" : null;
+    if (!role) continue;
+    const l = lanesU.get(`${a.team ?? ""}|${a.lane}`) ?? lanesU.get(`|${a.lane}`);
+    const hit = l?.find((m) => m.ms >= a.createdAt);
+    if (hit && hit.ms - a.createdAt <= PROXIMITY_MS) add(hit.sha, { agentId: a.agentId, role, basis: "lane-proximity" });
+  }
+  // worker runs in a worktree whose unit name never merged: explained buckets. Only `abandoned` is numerator.
+  const oldestBySquad = new Map();
+  let oldestAny = Infinity;
+  for (const u of merged) { const ms = tsMs(u.mergedAt); if (ms === null || u.fromLedger) continue; oldestAny = Math.min(oldestAny, ms); const k = u.squad ?? ""; oldestBySquad.set(k, Math.min(oldestBySquad.get(k) ?? Infinity, ms)); }
+  const IN_FLIGHT_MS = 48 * 3600_000;
+  const wtLive = new Map();
+  const liveWorktree = (cwd) => { // a still-present unit worktree: the unit is open (or awaiting sweep), not abandoned
+    if (typeof cwd !== "string" || !cwd) return false;
+    let v = wtLive.get(cwd);
+    if (v === undefined) { try { v = existsSync(cwd); } catch { v = false; } wtLive.set(cwd, v); }
+    return v;
+  };
+  const sortedTokens = [...(logTokens ?? [])].sort();
+  const hasPrefixToken = (pre) => { // some log token starts with `pre` (e.g. worktree `art-raid-aim` -> PR branch `art-raid-aim-a1`)
+    let lo = 0, hi = sortedTokens.length;
+    while (lo < hi) { const m = (lo + hi) >> 1; if (sortedTokens[m] < pre) lo = m + 1; else hi = m; }
+    return lo < sortedTokens.length && sortedTokens[lo].startsWith(pre);
+  };
+  const DOCS_PLAIN_RE = /^(?:unit-)?(?:docs?|plans?|research|notes?|spec|brief)(?:-|$)/i; // docs units are committed plainly, no merge commit to find
+  const attempts = new Map();
+  for (const a of agents) {
+    if (a.role !== "worker" || !isWorktreeCwd(a.cwd)) continue;
+    const name = unitNameOfCwd(a.cwd);
+    if (!name || workerIndex.mergedNames?.has(name) || workerIndex.mergedNames?.has(`unit-${name}`)) continue;
+    const role = a.jobKind === "implementer" ? "implement" : a.jobKind === "reviewer" ? "review" : a.jobKind === "digest" ? "digest" : null;
+    if (!role) continue;
+    const start = a.createdAt ?? a.firstTs ?? null;
+    const floorMs = oldestBySquad.get(a.team ?? "") ?? oldestAny;
+    const bare = name.replace(/^unit-/, "");
+    let bucket = "abandoned";
+    if (((a.lastTs ?? start ?? 0) >= nowMs - IN_FLIGHT_MS && !a.exited) || liveWorktree(a.cwd)) bucket = "inFlight"; // active, or its worktree still exists on disk (an open unit, not swept)
+    else if (ledgerNames?.has(name) || ledgerNames?.has(bare) || ledgerNames?.has(`unit-${bare}`)) bucket = "outsideWindow"; // merged per the durable ledger, its merge rolled off the git log
+    else if (DOCS_PLAIN_RE.test(name) || logTokens?.has(name) || logTokens?.has(bare) || logTokens?.has(`unit-${bare}`) || (bare.length >= 8 && hasPrefixToken(`${bare}-`))) bucket = "plainCommit"; // docs / plain-commit / merged under another or an integration name: the log names it
+    else if (start === null || start < floorMs || !Number.isFinite(floorMs)) bucket = "outsideWindow"; // started before the git log's oldest merge: the merge may be out of window
+    attempts.set(a.agentId, { role, bucket, name: `${a.team ?? ""}/${name}` });
+  }
+  let rowsTotals = null;
+  if (!scoped) {
+    const days = buildLedgerSnapshot([], rows, aggAgents).filter((r) => r.kind === "day");
+    const tot = { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, turns: 0 };
+    const byPool = {};
+    for (const d of days) {
+      for (const k of Object.keys(tot)) tot[k] += d[k] ?? 0;
+      for (const [pk, p] of Object.entries(d.byPool ?? {})) {
+        const t = byPool[pk] ??= { inputTokens: 0, outputTokens: 0, freshInputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, turns: 0 };
+        for (const k of Object.keys(t)) t[k] += p[k] ?? 0;
+      }
+    }
+    rowsTotals = { totals: tot, byPool };
+  }
+  return buildAcceptedUnitAccounting({
+    agents, units, claims, attempts, rowsTotals, windowFromMs: nowMs - 7 * 86400_000,
+    poolOf: (a) => spawnFamily(a.provider, String(a.model ?? "").trim().toLowerCase()) || a.provider,
+    reasonOf: (a) => {
+      const k = a.jobKind ?? "unknown";
+      if (a.role !== "worker") return k;
+      if (isWorktreeCwd(a.cwd)) return `${k}: worktree of a unit with no claim (squad mismatch / no merge match)`;
+      if (!a.lane || a.lane === "unknown") return `${k}: no lane label`;
+      return `${k}: lane run with no merged unit within 12h`;
+    },
+  });
+}
+
 /** Build the ledger snapshot: one "unit" record per merged unit and one "day" record per day (aggregated from rows). */
 export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
   const units = merged.map((u) => ({
@@ -3579,6 +3750,7 @@ export function buildLedgerSnapshot(merged, rows, agentIdsByRow = null) {
     ...(!hasCompleteLoc(u) && { locIncomplete: true }),
     filesChanged: u.filesChanged ?? 0,
     fixedAfterMerge: !!u.fixAfterMerge,
+    ...(u.acct ? { acct: u.acct } : {}), // usa-128 E1: versioned native-token role breakdown (new rows only; the ledger never rewrites a row)
   }));
   const byDay = new Map();
   const poolAgentIds = new Map(); // day|pool -> Set of agent ids
@@ -5246,6 +5418,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   };
   const merged = [];
   const fixUnits = new Set();
+  const acctExtras = new Map(); // usa-128 E1: sha -> { tip, verdicts, tipPass } (branchShas is stripped from the enriched unit)
   for (const u of mergedRaw) {
     if (merged.length % 200 === 199) yield;
     merged.push(mergedUnitV2(u));
@@ -5289,6 +5462,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
         share: total > 0 ? (a.costUsd ?? 0) / total : 1 / shareRuns.length,
       }));
     }
+    acctExtras.set(u.sha, { verdicts, ...tipPassOf(u.branchShas, verdicts, u.subject) });
     const sumOf = (k) => (implementerShares ? shareRuns.reduce((n, a) => n + (a[k] ?? 0), 0) : implementer?.[k]);
     const { lane: unitLane, laneSource } = backfillLane(u, implementer);
     return {
@@ -5515,6 +5689,12 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     .map((a) => ({ agentId: a.agentId, profile: a.profile, provider: a.provider, role: a.role, lane: a.lane, message: a.lastError ?? "", errors: a.errors }));
 
   yield;
+  const acceptedUnitAccounting = buildAcceptedUnitAccountingFor({ merged, agents, workerIndex, acctExtras, rows, aggAgents, scoped: !!(since || until || squad), nowMs: now(), logTokens: (mergedSrc ?? mergedRawAll).logTokens ?? new Set(), ledgerNames: new Set(readUsageLedger(homeDir).filter((r) => r.kind === "unit" && typeof r.unit === "string" && r.unit).map((r) => r.unit.toLowerCase())) });
+  const acctBySha = new Map(acceptedUnitAccounting.units.map((r) => [r.sha, r]));
+  for (const u of merged) { // per-unit breakdown rides the unit row (legacy fields untouched)
+    const r = acctBySha.get(u.sha);
+    if (r) u.acct = { v: ACCOUNTING_VERSION, status: r.status, roles: Object.fromEntries(Object.entries(r.roles).map(([k, t]) => [k, { runs: t.runs, turns: t.turns, inputTokens: t.inputTokens, outputTokens: t.outputTokens, freshInputTokens: t.freshInputTokens, cacheReadTokens: t.cacheReadTokens, cacheWriteTokens: t.cacheWriteTokens, unknownRuns: t.unknownRuns }])) };
+  }
   // ---- usa-10: durable ledger sync + fold archived entries (units/days absent from raw), then benchmark rollups.
   // Exports only read the ledger. A squad view would archive partial data.
   if (!squad && !forExport) syncUsageLedger(homeDir, buildLedgerSnapshot(merged, rows, aggAgents), now, { excluded: mergedExcluded });
@@ -5671,6 +5851,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
     coordination: split(lrRows),
     merged: { units: merged, perLane },
     attributionCoverage,
+    acceptedUnitAccounting: (({ units: unitRows, ...rest }) => ({ ...rest, unitRows }))(acceptedUnitAccounting), // usa-128 E1
     loops: { threshold: LOOP_TURN_THRESHOLD, flagged: loops.sort((a, b) => b.turns - a.turns) },
     byProfile,
     spawnStorms,
