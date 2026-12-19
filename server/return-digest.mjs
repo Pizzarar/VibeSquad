@@ -9,8 +9,9 @@ import { PLAN_PATH_RE, planPathInText } from "./plan-log.mjs";
 import { getJudgingSession, isValidProjectSlug, listVersions } from "./playable-versions.mjs";
 import { probeProject } from "./storybook/api.mjs";
 import { inQuietWindow, readQuietHoursConfig } from "./quiet-hours.mjs";
-import { readSchedulerState } from "./studio-scheduler.mjs";
-import { directionOf, isTeamAsleep, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
+import { loadRegistry } from "./registry-resolve.mjs";
+import { projectPause, readSchedulerState } from "./studio-scheduler.mjs";
+import { directionOf, readTeamsConfig, vibesquadHome } from "./teams-file.mjs";
 
 const DAY_MS = 24 * 60 * 60_000;
 const ISO_TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:\d\d)$/i;
@@ -137,6 +138,7 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
   if (project != null && selected.length === 0) throw Object.assign(new Error("Unknown project"), { status: 404 });
   const options = { rootDir, homeDir };
   const scheduler = readSchedulerState(options);
+  const registry = loadRegistry(config);
   const noteCounts = portfolio ? playtestNoteCounts(homeDir) : null;
   let agents = [];
   try {
@@ -154,6 +156,7 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
       playableResults(team, portfolio ? -Infinity : cutoff, options, teams, noteCounts),
     ]);
     const direction = directionOf(team);
+    const pause = projectPause(scheduler, registry, id);
     const projectState = Object.hasOwn(scheduler.projects ?? {}, key) ? scheduler.projects[key] : null;
     const work = Object.values(scheduler.work ?? {}).filter(item => item.project.toLowerCase() === key);
     const budget = projectBudget(scheduler, id, { env });
@@ -167,9 +170,12 @@ export async function buildReturnDigest({ since, project, portfolio = false, roo
       decisions: { openCount: open.length, recentCount: open.filter(item => item.ts > cutoff).length },
       status: {
         keptBuildingOvernight: keptBuildingOvernight(quiet, key, entries, cutoff, now),
-        posture: direction.priority ?? projectState?.posture ?? team.posture ?? null,
-        asleep: isTeamAsleep(team, config),
-        held: Boolean(direction.hold || projectState?.held || work.some(item => item.state === "held")),
+        // The pause rule is projectPause's alone (W2-2 I6); posture/held/asleep are display badges read off its reasons.
+        paused: pause.paused, pauseReasons: pause.reasons,
+        posture: pause.reasons.some(r => r === "direction-park" || r === "posture-park") ? "park"
+          : direction.priority ?? projectState?.posture ?? team.posture ?? null,
+        asleep: pause.reasons.includes("asleep"),
+        held: pause.reasons.some(r => r === "direction-hold" || r === "held") || work.some(item => item.state === "held"),
         ...(portfolio && { running: work.some(item => item.state === "active") }),
         blockedCount: blocked,
         budgetTracked, budget: budget.label || "not tracked yet",
