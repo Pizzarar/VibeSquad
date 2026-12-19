@@ -504,7 +504,9 @@ export const GATE_EXIT = { pass: 0, fail: 1, noVerdict: 2, staleHash: 3, notRevi
  * resolves git abbreviations and checks review eligibility before returning 0.
  * idea-2834: `covers(sha, base)` (CLI: server/review-equivalence.mjs reviewCoversTip) may accept a code review of another
  * commit when that review still covers the tip (fast-forward, or a clean upstream merge with the same unit diff); it returns
- * { ok, path, reason }, and the result is on `covered`. Without it, or when it says no, a different hash is stale as before. */
+ * { ok, path, reason }, and the result is on `covered`. Without it, or when it says no, a different hash is stale as before.
+ * idea-2946: below Tier A the CLI's `covers` also accepts a patch-equivalent cherry-pick/rebase (path "patch-equivalent",
+ * server/review-equivalence.mjs reviewPatchEquivalent); the reason then reads "PASS ... via patch-equivalent of <sha>". */
 export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", planSha, covers }) {
   let covered = null;
   const out = (code, reason, review = null) => ({ code, ok: code === GATE_EXIT.pass, line: review?.line ?? "", reason, review, covered });
@@ -537,7 +539,8 @@ export function evaluateVerdictGate({ agent, lastMessage, tip, branch = "", plan
   if (review.verdict === "FAIL") {
     return out(GATE_EXIT.fail, `FAIL: the reviewer failed ${review.sha} (${review.high}/${review.medium}/${review.low})`, review);
   }
-  return out(GATE_EXIT.pass, `PASS on ${plan ? "plan" : (branch || "branch") + " tip"} ${target.slice(0, 12)}${covered ? ` (review of ${covered.sha} covers it: ${covered.path})` : ""}`, review);
+  const via = !covered ? "" : covered.path === "patch-equivalent" ? ` via patch-equivalent of ${covered.sha}` : ` (review of ${covered.sha} covers it: ${covered.path})`;
+  return out(GATE_EXIT.pass, `PASS on ${plan ? "plan" : (branch || "branch") + " tip"} ${target.slice(0, 12)}${via}`, review);
 }
 
 // ---- idea-883: the recorded verdict gates merging / pushing a unit commit (fail closed) ----

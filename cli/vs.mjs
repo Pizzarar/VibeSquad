@@ -41,7 +41,7 @@ import { agentCallerOf, callTool, createContext, getFromVsServer, hasOwnerProof,
 import { waiverAudited } from "../server/review-waiver.mjs";
 import { verifyReview } from "../server/review-risk.mjs";
 import { evaluateVerdictGate, GATE_EXIT, reviewTurnText } from "../server/verdict.mjs";
-import { reviewCoversTip } from "../server/review-equivalence.mjs";
+import { reviewCoversTip, reviewPatchEquivalent } from "../server/review-equivalence.mjs";
 import { bestOverlap, newPinBrief, slugLaneId, takenLaneIds, uniqueLaneId } from "../server/pin-ideas.mjs";
 import { resolveTeamsFilePath as resolveSharedTeamsFilePath, teamsRevision, writeTeamsRegistry } from "../server/teams-file.mjs";
 import { resolveTeam as resolveRegistryTeam } from "../server/registry-resolve.mjs";
@@ -2879,13 +2879,19 @@ export async function commandVerdict(flags, makeContext = createContext, { out =
   // idea-2834: a review of an earlier commit still covers the tip after a fast-forward or a clean upstream merge, by the same
   // rule as the hooks (server/review-equivalence.mjs reviewCoversTip). Upstream is origin's master/main only (already gated),
   // never a flag, the verdict or the local master.
+  // idea-2946: below Tier A, a review also holds for a cherry-pick/rebase of the reviewed change onto a newer base
+  // (reviewPatchEquivalent). A tierA-* reviewer never takes that path, and verifyReview refuses it for an elevated tip.
   const { resolveInRepo } = await import("../server/push-guard.mjs");
+  const tierA = String(agent?.labels?.stakes ?? "").startsWith("tierA-");
   const covers = (sha, base) => {
     if (!tip) return { ok: false, reason: "" };
     const reviewed = resolveInRepo({ cwd })(sha, base || undefined);
     if (!reviewed) return { ok: false, reason: "ambiguous SHA or invalid base..tip range" };
     const upstream = ["refs/remotes/origin/master", "refs/remotes/origin/main"].map((r) => gitRevParse(r, cwd)).find(Boolean) ?? "";
-    return reviewCoversTip({ reviewed, candidate: tip, base, upstream, cwd });
+    const direct = reviewCoversTip({ reviewed, candidate: tip, base, upstream, cwd });
+    if (direct.ok || tierA) return direct;
+    const equivalent = reviewPatchEquivalent({ reviewed, candidate: tip, base, upstream, cwd });
+    return equivalent.ok ? equivalent : { ...direct, reason: `${direct.reason}; ${equivalent.reason}` };
   };
   const res = evaluateVerdictGate({ agent: { id: readId, ...(agent ?? {}) }, lastMessage, tip, branch, planSha, covers });
   const finish = (code, reason) => {

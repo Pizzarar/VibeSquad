@@ -7,7 +7,7 @@ import { spawnSync } from "node:child_process";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { canonicalUnitDiff, reviewAliases, reviewCoversTip } from "../server/review-equivalence.mjs";
+import { canonicalUnitDiff, reviewAliases, reviewCoversTip, reviewPatchEquivalent } from "../server/review-equivalence.mjs";
 import { coverAliases, readRecordedVerdicts } from "../server/push-guard.mjs";
 import { evaluateMergeVerdicts } from "../server/verdict.mjs";
 
@@ -370,4 +370,84 @@ test("canonicalUnitDiff drops only hunk positions and text blob ids", () => {
   assert.match(out, /^index 3333333\.\.4444444 100644$/m, "binary keeps its blob ids");
   assert.equal(canonicalUnitDiff(patch.replace("-12,3 +12,4", "-40,3 +41,4")), out);
   assert.notEqual(canonicalUnitDiff(patch.replace("+b", "+B")), out);
+});
+
+// idea-2946 (gate audit 12-19 row 11): below Tier A, a reviewed change cherry-picked or rebased onto a newer upstream (a new,
+// non-descendant SHA) keeps its review when the change is patch-equivalent and the new base contains the reviewed base.
+function cherryShape() {
+  const f = repo();
+  f.git("checkout", "-q", "-b", "unit");
+  f.edit("a.txt", 30, "line 30 unit");
+  f.commit("unit 1");
+  f.write("u.txt", "u\n");
+  const R = f.commit("unit 2");
+  f.git("checkout", "-q", "master");
+  f.edit("a.txt", 2, "line 2 up");
+  const U = f.commit("upstream");
+  const eq = (reviewed, candidate, upstream = U, base = "") => reviewPatchEquivalent({ reviewed, candidate, upstream, base, cwd: f.cwd });
+  return { ...f, R, U, eq };
+}
+
+test("idea-2946: a commit-for-commit cherry-pick and a squashed rebase onto newer upstream are patch-equivalent", () => {
+  const f = cherryShape();
+  f.git("checkout", "-q", "-b", "redo", f.U);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  const C = f.git("rev-parse", "HEAD");
+  assert.equal(f.covers(f.R, C, f.U).ok, false, "reviewCoversTip itself stays ancestor-bound");
+  assert.deepEqual(f.eq(f.R, C), { ok: true, path: "patch-equivalent", reason: "" });
+  assert.equal(f.eq(f.R, C, f.U, f.git("rev-parse", `${f.R}~2`)).ok, true, "a range verdict naming the unit's base");
+  f.git("checkout", "-q", "-b", "squash", f.U);
+  f.git("merge", "-q", "--squash", f.R);
+  const S = f.commit("squashed");
+  assert.equal(f.eq(f.R, S).ok, true);
+  // Same base, new commit metadata only (an amended message): N == B.
+  f.git("checkout", "-q", "-b", "amend", `${f.R}~2`);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  f.git("commit", "-q", "--amend", "-m", "unit 2 reworded");
+  assert.equal(f.eq(f.R, f.git("rev-parse", "HEAD")).ok, true);
+});
+
+test("idea-2946: a changed change, an older base, a narrow range or no upstream is not patch-equivalent", () => {
+  const f = cherryShape();
+  f.git("checkout", "-q", "-b", "redo", f.U);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  f.write("extra.txt", "extra\n");
+  const extra = f.commit("extra unit commit");
+  assert.match(f.eq(f.R, extra).reason, /not patch-equivalent/);
+  f.git("checkout", "-q", "-b", "ws", f.U);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  f.write("u.txt", "u \n"); // whitespace drift patch-id would ignore
+  f.git("add", "-A");
+  f.git("commit", "-q", "--amend", "--no-edit");
+  const ws = f.git("rev-parse", "HEAD");
+  assert.equal(f.eq(f.R, ws).ok, false);
+  // The candidate sits on an older base than the review (rebased backwards).
+  f.git("checkout", "-q", "-b", "newer", f.U);
+  f.write("up2.txt", "up2\n");
+  const U2 = f.commit("upstream 2");
+  f.git("checkout", "-q", "-b", "reviewed2", U2);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  const R2 = f.git("rev-parse", "HEAD");
+  f.git("checkout", "-q", "-b", "older", f.U);
+  f.git("cherry-pick", `${f.R}~2..${f.R}`);
+  const older = f.git("rev-parse", "HEAD");
+  assert.match(f.eq(R2, older, U2).reason, /does not contain the reviewed base|already upstream|no unique/);
+  const ok = f.git("rev-parse", "redo~1");
+  assert.match(f.eq(f.R, ok, f.U, f.git("rev-parse", `${f.R}~1`)).reason, /does not cover the whole unit/);
+  assert.match(f.eq(f.R, ok, "").reason, /no verified upstream/);
+  assert.match(f.eq(f.R, f.R).reason, /same commit|already upstream/);
+});
+
+test("idea-2946: upstream whitespace in the hunk context: patch-id path accepts; a real context edit refuses", () => {
+  const f = cherryShape();
+  for (const [text, ok] of [["line 28 ", true], ["line 28 changed", false]]) {
+    f.git("checkout", "-q", "-B", "up", f.U);
+    f.edit("a.txt", 28, text);
+    const U2 = f.commit(`upstream ctx ${ok}`);
+    f.git("checkout", "-q", "-B", "redo", U2);
+    f.git("cherry-pick", `${f.R}~2..${f.R}`);
+    const C = f.git("rev-parse", "HEAD");
+    const r = f.eq(f.R, C, U2);
+    assert.equal(r.ok, ok, `${text}: ${r.reason}`);
+  }
 });

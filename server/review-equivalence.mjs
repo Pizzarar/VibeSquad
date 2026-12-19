@@ -22,8 +22,8 @@ import { execFileSync } from "node:child_process";
 export const MAX_TRANSITION_COMMITS = 64;
 const FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 
-function defaultGit(args, cwd) {
-  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 256 * 1024 * 1024 });
+function defaultGit(args, cwd, input) {
+  return execFileSync("git", args, { cwd, encoding: "utf8", ...(input === undefined ? { stdio: ["ignore", "pipe", "pipe"] } : { input, stdio: ["pipe", "pipe", "pipe"] }), maxBuffer: 256 * 1024 * 1024 });
 }
 
 /** Plumbing patch flags, fixed so user config (renames, algorithm, prefixes, color) cannot change the canonical form. */
@@ -144,4 +144,85 @@ export function reviewAliases({ tip, upstream, cwd = process.cwd(), git = defaul
     if (i > 0 && parents.length < 2) break;
   }
   return out.slice(0, max);
+}
+
+/**
+ * idea-2946 (gate audit 12-19 row 11): does a review of `reviewed` (full sha; optional range `base`) still hold for `candidate`
+ * when the reviewed commits were cherry-picked or rebased onto a newer upstream (a different SHA, not a descendant)? Callers
+ * use it only at ordinary stakes: Tier A stays bound to the exact SHA (or reviewCoversTip). Fail closed, in order:
+ *   1. reviewed base B = the unique merge-base(R, upstream), B != R; a range verdict's own base must be B or below it;
+ *   2. candidate base N = the unique merge-base(C, upstream), N != C, and B is an ancestor of N (the new base contains the
+ *      reviewed base);
+ *   3. the unit change is the same: the canonical diff B..R equals N..C byte for byte, or the `git patch-id --stable`
+ *      sequence of the non-merge commits in B..R equals that of N..C (commit-for-commit cherry-pick);
+ *   4. replaying B..R onto N (`merge-tree --write-tree --merge-base B N R`) is clean and gives C's tree exactly, which pins
+ *      every hunk to its place and refuses a whitespace-only drift patch-id would ignore.
+ * Returns { ok, path: "patch-equivalent"|null, reason }.
+ */
+export function reviewPatchEquivalent({ reviewed, candidate, base = "", upstream = "", cwd = process.cwd(), git = defaultGit } = {}) {
+  const stale = (reason) => ({ ok: false, path: null, reason });
+  const run = (args, input) => git(args, cwd, input);
+  const ok = (args) => {
+    try {
+      run(args);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+  const commit = (rev) => {
+    try {
+      return run(["rev-parse", "--verify", "--quiet", `${rev}^{commit}`]).trim().toLowerCase();
+    } catch {
+      return "";
+    }
+  };
+  const onlyBase = (a, b) => {
+    try {
+      const all = run(["merge-base", "--all", a, b]).trim().split(/\s+/).filter(Boolean);
+      return all.length === 1 ? all[0].toLowerCase() : "";
+    } catch {
+      return "";
+    }
+  };
+  const R = String(reviewed ?? "").trim().toLowerCase();
+  const C = String(candidate ?? "").trim().toLowerCase();
+  const U = String(upstream ?? "").trim().toLowerCase();
+  if (!FULL_SHA_RE.test(R) || !FULL_SHA_RE.test(C) || commit(R) !== R || commit(C) !== C) return stale("reviewed or candidate commit does not resolve");
+  if (R === C) return stale("same commit");
+  if (!FULL_SHA_RE.test(U) || commit(U) !== U) return stale("no verified upstream to compare bases against");
+  try {
+    const B = onlyBase(R, U);
+    const N = onlyBase(C, U);
+    if (!B || !N) return stale("no unique merge base with upstream");
+    if (B === R || N === C) return stale("the reviewed or candidate commit is already upstream");
+    const b0 = String(base ?? "").trim().toLowerCase();
+    if (b0) {
+      const from = commit(b0);
+      if (!from || !from.startsWith(b0) || !ok(["merge-base", "--is-ancestor", from, B])) return stale("the reviewed range does not cover the whole unit");
+    }
+    if (!ok(["merge-base", "--is-ancestor", B, N])) return stale("the candidate's base does not contain the reviewed base");
+    const reviewedDiff = canonicalUnitDiff(run([...PATCH_ARGS, B, R]));
+    const sameDiff = Boolean(reviewedDiff) && reviewedDiff === canonicalUnitDiff(run([...PATCH_ARGS, N, C]));
+    if (!sameDiff) {
+      const ids = (from, to) => {
+        const shas = run(["rev-list", "--reverse", "--no-merges", `--max-count=${MAX_TRANSITION_COMMITS + 1}`, to, `^${from}`]).split("\n").filter(Boolean);
+        if (shas.length > MAX_TRANSITION_COMMITS) return null;
+        return shas.map((sha) => run(["patch-id", "--stable"], run([...PATCH_ARGS, `${sha}^`, sha])).trim().split(/\s+/)[0] ?? "");
+      };
+      const a = ids(B, R);
+      const b = ids(N, C);
+      if (!a?.length || !b || a.some((x) => !x) || a.join(",") !== b.join(",")) return stale("the candidate's change is not patch-equivalent to the reviewed change");
+    }
+    let replay = "";
+    try {
+      replay = run(["merge-tree", "--write-tree", "--no-messages", "--merge-base", B, N, R]).split("\n")[0].trim();
+    } catch {
+      return stale("the reviewed change does not replay cleanly onto the candidate's base");
+    }
+    if (!replay || replay !== run(["rev-parse", `${C}^{tree}`]).trim()) return stale("the candidate tree is not the reviewed change on its base");
+    return { ok: true, path: "patch-equivalent", reason: "" };
+  } catch (err) {
+    return stale(`git: ${String(err?.message ?? err).split("\n")[0]}`);
+  }
 }
