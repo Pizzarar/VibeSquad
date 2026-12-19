@@ -123,7 +123,7 @@ export function killPidTree(pid, { platform = process.platform, spawnImpl = spaw
       const k = spawnImpl('taskkill', ['/pid', String(pid), '/T', '/F'], { shell: false, windowsHide: true, stdio: 'ignore' });
       k.on?.('error', () => { try { killImpl(pid); } catch { /* gone */ } });
       k.unref?.();
-      if (onDone) { let called = false; const once = () => { if (!called) { called = true; onDone(); } }; k.on?.('close', once); k.on?.('error', once); }
+      if (onDone) { let called = false; const once = (code) => { if (!called) { called = true; onDone(code); } }; k.on?.('close', once); k.on?.('error', () => once(-1)); }
       return true;
     } catch { /* fall through */ }
   }
@@ -132,13 +132,30 @@ export function killPidTree(pid, { platform = process.platform, spawnImpl = spaw
   return true;
 }
 
-// killPidTree, resolved once the tree kill finished (Windows: taskkill exited, bounded by timeoutMs; POSIX kills are synchronous).
-export function killPidTreeWait(pid, { timeoutMs = 5000, ...opts } = {}) {
+// killPidTree, resolved once the tree kill finished, with a distinct result: 'closed' (confirmed gone), 'timeout' (not
+// confirmed within timeoutMs) or 'failed' (refused / kill or taskkill failed). Windows: taskkill exit 0 (or 128 = already gone)
+// is closed. POSIX: signal the group (killPidTree), then poll until the group and the leader are gone, bounded by timeoutMs.
+// posix.aliveImpl(pid) overrides the liveness probe (tests).
+export function killPidTreeWait(pid, { timeoutMs = 5000, pollMs = 25, ...opts } = {}) {
+  const win = (opts.platform ?? process.platform) === 'win32';
   return new Promise((resolve) => {
-    const timer = setTimeout(resolve, timeoutMs);
-    timer.unref?.();
-    const done = () => { clearTimeout(timer); resolve(); };
-    const sync = killPidTree(pid, { ...opts, onDone: done });
-    if (!sync || (opts.platform ?? process.platform) !== 'win32') done();
+    let settled = false;
+    const finish = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
+    const timer = setTimeout(() => finish('timeout'), timeoutMs);
+    const onDone = win ? (code) => finish(code === 0 || code === 128 ? 'closed' : 'failed') : undefined;
+    let sync;
+    try { sync = killPidTree(pid, { ...opts, onDone }); } catch { sync = false; }
+    if (!sync) return finish('failed');
+    if (win) return;
+    const probe = opts.posix?.aliveImpl ?? ((p) => {
+      for (const target of [-p, p]) { try { process.kill(target, 0); return true; } catch (e) { if (e?.code === 'EPERM') return true; } }
+      return false;
+    });
+    const poll = () => {
+      if (settled) return;
+      if (!probe(pid)) return finish('closed');
+      setTimeout(poll, pollMs);
+    };
+    poll();
   });
 }

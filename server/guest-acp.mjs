@@ -20,9 +20,13 @@ export const GUEST_ACP_MAX_RAW_BYTES = 16 * 1024 * 1024;
 
 // Kill the whole process tree (even after the leader exited: descendants outlive it in its group) and wait for it to close.
 // Returns true only when the child is confirmed closed; false = the bounded wait expired (caller must not delete the dir).
-export async function reapChild(child, { closeWaitMs = CLOSE_WAIT_MS } = {}) {
+export async function reapChild(child, { closeWaitMs = CLOSE_WAIT_MS, treeOpts } = {}) {
   if (!child) return true;
-  if (child.pid) await killPidTreeWait(child.pid); else killTree(child);
+  if (child.pid) {
+    // Leader exit is not tree closure: only a confirmed-closed kill result (closed | timeout | failed) lets the caller delete the dir.
+    const status = await killPidTreeWait(child.pid, { timeoutMs: closeWaitMs, ...(treeOpts ?? {}) });
+    if (status !== "closed") return false;
+  } else killTree(child);
   if (child.exitCode !== null && child.exitCode !== undefined || child.signalCode) return true;
   return await new Promise((resolve) => {
     const timer = setTimeout(() => resolve(false), closeWaitMs);
@@ -52,7 +56,7 @@ function acpGuestEnv(extra = {}) {
 }
 
 /** spec = registry oneShotGuest ({ kind: "acp", cli, args, mode }); log(event, data) records every denied request / tool call. */
-export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onDispatch, log = () => {}, env, tmpRoot, closeWaitMs, maxRawBytes = GUEST_ACP_MAX_RAW_BYTES } = {}) {
+export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onDispatch, log = () => {}, env, tmpRoot, closeWaitMs, treeOpts, maxRawBytes = GUEST_ACP_MAX_RAW_BYTES } = {}) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
   const spec = entry.oneShotGuest;
   const modelId = grokBuildModelId(model);
@@ -69,7 +73,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
     if (child.pid) onDispatch?.();
     else child.once("spawn", () => onDispatch?.());
     return await new Promise((resolve, reject) => {
-      let sessionId, nextId = 1, text = "", stderrTail = "", done = false, reportedMode, wakeMode;
+      let sessionId, nextId = 1, text = "", stderrTail = "", done = false, reportedMode, wakeMode, latestMode;
       const pending = new Map();
       const fail = (e) => { if (!done) { done = true; reject(e); } };
       abort = () => { fail(signal.reason ?? new Error("aborted")); killTree(child); };
@@ -96,7 +100,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
         } else if (m.method === "session/update") {
           const u = m.params?.update;
           if (u?.sessionUpdate === "current_mode_update") {
-            if (!sessionId || m.params?.sessionId !== sessionId) return; reportedMode = u.currentModeId; wakeMode?.(); }
+            if (!sessionId || m.params?.sessionId !== sessionId) return; reportedMode = u.currentModeId; latestMode = u.currentModeId; wakeMode?.(); }
           else if (u?.sessionUpdate === "agent_message_chunk" && u.content?.type === "text") text += u.content.text ?? "";
           else if (u?.sessionUpdate === "tool_call") log("tool-call", { id: String(u.toolCallId ?? ""), tool: typeof u.title === "string" ? u.title.slice(0, 200) : null, kind: u.kind ?? null });
         } else if (m.id !== undefined && pending.has(m.id)) {
@@ -132,6 +136,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
         sessionId = s?.sessionId;
         if (!sessionId) throw new Error("ACP session/new returned no sessionId");
         const mode = spec.mode ?? "ask";
+        latestMode = s.modes?.currentModeId;
         if (!(s.modes?.availableModes ?? []).some((x) => x.id === mode)) throw new Error(`guest ACP does not offer mode ${mode}`);
         // Positive confirmation only (runner/adapters/acp.mjs readOnlyWorker): the reply or a current_mode_update must name `mode`.
         if ((reportedMode ?? s.modes?.currentModeId) !== mode) {
@@ -144,11 +149,17 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
           }
           if (done) return;
           if (!modeConfirmed({ mode, reported: reportedMode, state, sessionId })) throw new Error(`guest ACP did not confirm mode ${mode}`);
+          latestMode = mode;
         }
         if (s.models?.currentModelId !== modelId) {
           if (!(s.models?.availableModels ?? []).some((x) => x.modelId === modelId)) throw new Error(`guest ACP model ${modelId} unavailable`);
-          await request("session/set_model", { sessionId, modelId });
+          const sm = await request("session/set_model", { sessionId, modelId });
+          const smMode = replyMode(sm);
+          if (smMode) latestMode = smMode;
         }
+        // Last step before the prompt: the latest mode known for our session (any update or reply) must still be `mode`.
+        if (done) return;
+        if (latestMode !== mode) throw new Error(`guest ACP mode is ${latestMode ?? "unknown"} before prompt, not ${mode}; prompt refused`);
         // The prompt is the only open-ended wait: the hard timeout (abort) is its bound.
         const r = await request("session/prompt", { sessionId, prompt: [{ type: "text", text: String(prompt ?? "") }] }, 2_147_000_000);
         if (r?.stopReason === "cancelled") throw new Error("guest turn cancelled");
@@ -157,7 +168,7 @@ export async function runGuestAcp(entry, model, { prompt, spawnImpl, signal, onD
     });
   } finally {
     if (abort) signal?.removeEventListener("abort", abort);
-    const closed = await reapChild(child, { closeWaitMs: closeWaitMs ?? CLOSE_WAIT_MS });
+    const closed = await reapChild(child, { closeWaitMs: closeWaitMs ?? CLOSE_WAIT_MS, treeOpts });
     if (closed) await removeRoot(root, log);
     else { try { log("cleanup-deferred", { dir: root, reason: "guest process tree not confirmed closed; dir left in place for retry" }); } catch { /* logging only */ } console.error(`guest-acp: process tree not confirmed closed, leaving ${root} in place`); }
   }

@@ -230,3 +230,57 @@ test("M4b: the throwaway dir survives until the child closes; an expired wait le
     assert.equal(logs.includes("cleanup-deferred"), !expectGone);
   }
 });
+
+// ---- review rn-c8082eb89a42 fixes (M1 re-verify before prompt, M4 distinct kill result) ----
+test("M1c: ask confirmed, then set_model reports default => no prompt is sent", async () => {
+  const out = path.join(work, "m1c.jsonl");
+  const r = await council.runGuestSeat(SEAT, { prompt: "hi", spawnImpl: fakeSpawn("modeflip", out), capOpts: base, timeoutMs: 8000 });
+  assert.equal(r.ok, false);
+  assert.match(r.error, /before prompt, not ask/);
+  assert.equal(facts(out).some((f) => f.prompted), false, "prompt must not be sent");
+});
+
+test("M4c: killPidTreeWait reports closed | timeout | failed (posix poll + win32 taskkill)", async () => {
+  const { killPidTreeWait } = await import("../runner/spawn.mjs");
+  const { EventEmitter } = await import("node:events");
+  const sleeper = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { detached: true, stdio: "ignore" });
+  const t0 = Date.now();
+  // group signalled, but the probe still sees it alive for 300 ms => closed only after that
+  const r1 = await killPidTreeWait(sleeper.pid, { timeoutMs: 3000, pollMs: 20, posix: { aliveImpl: () => Date.now() - t0 < 300 } });
+  assert.equal(r1, "closed");
+  assert.ok(Date.now() - t0 >= 280, "waited for the probe");
+  assert.equal(await waitDead(sleeper.pid), true);
+  assert.equal(await killPidTreeWait(2 ** 30, { timeoutMs: 200, pollMs: 20, posix: { aliveImpl: () => true } }), "timeout");
+  const tk = (code, err) => () => { const k = new EventEmitter(); k.unref = () => {}; setTimeout(() => err ? k.emit("error", new Error("x")) : k.emit("close", code), 10); return k; };
+  assert.equal(await killPidTreeWait(4242, { platform: "win32", spawnImpl: tk(0) }), "closed");
+  assert.equal(await killPidTreeWait(4242, { platform: "win32", spawnImpl: tk(1) }), "failed");
+  assert.equal(await killPidTreeWait(4242, { platform: "win32", spawnImpl: tk(0, true), killImpl: () => {} }), "failed");
+  assert.equal(await killPidTreeWait(4242, { platform: "win32", timeoutMs: 100, spawnImpl: () => { const k = new EventEmitter(); k.unref = () => {}; return k; } }), "timeout");
+});
+
+test("M4c: leader exited but tree not closed => dir kept and logged; confirmed closed => removed", async () => {
+  const { reapChild, runGuestAcp } = await import("../server/guest-acp.mjs");
+  const { EventEmitter } = await import("node:events");
+  const { PassThrough } = await import("node:stream");
+  const entry = PROVIDERS.grok;
+  for (const [treeAliveMs, expectGone] of [[400, true], [Infinity, false]]) {
+    const root = mkdtempSync(path.join(work, "tree-"));
+    const logs = [];
+    const mk = () => () => {
+      const c = new EventEmitter();
+      c.stdin = new PassThrough(); c.stdout = new PassThrough(); c.stderr = new PassThrough();
+      c.pid = 2 ** 22 - 7; c.exitCode = 0; c.signalCode = null; c.kill = () => true; // leader already exited
+      return c;
+    };
+    const ac = new AbortController();
+    setTimeout(() => ac.abort(new Error("stop")), 100);
+    const t0 = Date.now();
+    const p = runGuestAcp(entry, "grok-sub/grok-4.7", { prompt: "x", spawnImpl: mk(), signal: ac.signal, tmpRoot: root, closeWaitMs: 800, treeOpts: { platform: "linux", killImpl: () => {}, posix: { aliveImpl: () => Date.now() - t0 < treeAliveMs, readTable: () => [], selfPid: 1 } }, log: (e) => logs.push(e) }).catch((e) => e);
+    await new Promise((r) => setTimeout(r, 250));
+    const dirs = () => readdirSync(root).filter((n) => n.startsWith("vs-guest-acp-"));
+    assert.equal(dirs().length, 1, "dir exists while the tree is alive (leader already exited)");
+    await p;
+    assert.equal(dirs().length, expectGone ? 0 : 1);
+    assert.equal(logs.includes("cleanup-deferred"), !expectGone);
+  }
+});
