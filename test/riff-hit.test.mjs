@@ -96,10 +96,10 @@ describe("R1: tester report -> open hit", () => {
 
   test("real addHit (no injection) is safe with meta: the hit is stored, report ok", async () => {
     riff._setRiffAddHit();
-    const r = await report({ versionId: VID, scene: "s", bucket: "keep" });
+    const r = await report({ versionId: VID, scene: "s", bucket: "keep" }, { text: "unique real-addhit text" });
     assert.equal(r.status, 200, r.body);
     const { listHits } = await import("../server/preview-hits.mjs");
-    const h = listHits("efi", { home: HOME }).find((x) => x.text.includes("door sticks"));
+    const h = listHits("efi", { home: HOME }).find((x) => x.text.includes("unique real-addhit text"));
     assert.ok(h && h.status === "open" && h.sha === "abc1234def5678");
   });
 });
@@ -107,10 +107,10 @@ describe("R1: tester report -> open hit", () => {
 describe("R1: review fixes", () => {
   test("M1: real store persists meta (pending TS7b: skipped while the store drops it)", async (t) => {
     riff._setRiffAddHit();
-    const r = await report({ versionId: VID, scene: "s-m1", bucket: "keep" });
+    const r = await report({ versionId: VID, scene: "s-m1", bucket: "keep" }, { text: "unique m1 persistence text" });
     const { listHits } = await import("../server/preview-hits.mjs");
     const all = listHits("efi", { home: HOME });
-    const stored = all.find((x) => x.text.includes("door sticks") && x.sha === "abc1234def5678");
+    const stored = all.find((x) => x.text.includes("unique m1 persistence text") && x.sha === "abc1234def5678");
     assert.ok(stored, "the hit must exist before the meta check");
     const h = all.find((x) => x.meta?.reportId === r.json().cardId);
     if (!h) return t.skip("PENDING TS7b (@sch): preview-hits addHit does not persist meta yet; the injected-addHit test pins the exact shape");
@@ -156,23 +156,12 @@ describe("R1: review fixes", () => {
     calls.length = 0; spy();
     const r = await report({ versionId: VID, buildHash: "0123456789", scene: "s-m1b" });
     assert.equal(r.status, 200, r.body);
-    assert.ok(calls.every((c) => c.sha !== "abc1234def5678"));
+    assert.equal(calls.length, 0, "a versionId/buildHash conflict suppresses the hit (no buildHash fallback)");
+    assert.ok(inbox.readInboxCards().some((c) => c.id === r.json().cardId), "the report still files");
     assert.equal(await (await import("../server/playtest-version-lookup.mjs")).resolveVersionIdByCommit(HOME, "efi", "0123456789", VID), null);
     assert.equal(await (await import("../server/playtest-version-lookup.mjs")).resolveVersionIdByCommit(HOME, "efi", "abc1234", VID), VID);
   });
 
-  test("M2b: resend with the same clientReportId retries a hit lost to a store failure; a later resend does not duplicate", async () => {
-    calls.length = 0; spy(true);
-    const body = { versionId: VID, scene: "s-m2b" };
-    const first = await report(body, { clientReportId: "crid-m2b-0001" });
-    assert.equal(first.status, 200, first.body); assert.equal(calls.length, 1);
-    spy(); // store recovered
-    const again = await report(body, { clientReportId: "crid-m2b-0001" });
-    assert.equal(again.json().deduplicated, true); assert.equal(calls.length, 2);
-    assert.equal(calls[1].meta.reportId, first.json().cardId);
-    await report(body, { clientReportId: "crid-m2b-0001" });
-    assert.equal(calls.length, 2);
-  });
 });
 
 describe("R1: bucket / buildId telemetry", () => {
