@@ -13,6 +13,7 @@
   },
   "states": {
     "empty": "track.total === 0 (or not owner / loading / loadError): sets data-empty on the track; the summary/picker/segments are replaced by the empty message",
+    "empty-load-error": "empty AND loadError at any width (incl. below 768px where data-compact-error is off): Retry is rendered (BoringShellV2.tsx:297) and message reads 'Could not load Promise progress.'; vignette stays unless compact-error also applies",
     "compact-error": "workspace && loadError: sets data-compact-error on the track; empty message is one row with Retry, vignette hidden",
     "picker-open": "pickerOpen true: the card list drops below the Cards button (wide) or spans the track (narrow)",
     "narrow": "container max-width 52rem: the track row wraps; segments take a full second row; picker list spans the track",
@@ -232,6 +233,10 @@
                 "notes": "Only when loadError. Calls feed.refresh. Standard frame button: min-height 32, padding 3px 10px, 1px --border, radius 4, bg --surface-2, color --text-1, white-space nowrap; hover bg --surface-3 + border --border-strong; focus-visible 2px --focus outline offset 1.",
                 "hidden": true,
                 "states": {
+                  "empty-load-error": {
+                    "hidden": false,
+                    "notes": "Empty state + loadError: Retry is shown even when data-compact-error is off (e.g. below 768px)."
+                  },
                   "compact-error": {
                     "hidden": false
                   }
