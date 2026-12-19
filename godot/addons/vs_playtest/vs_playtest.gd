@@ -255,6 +255,7 @@ func _review_action(action: String, encounter: Dictionary) -> void:
 	if action == "flag":
 		var body := Payload.build(_team_id, "Flag %s · %s" % [ref, encounter["label"]], Payload.new_uuid(), {}, _telemetry("", null), _dock.intent)
 		body["telemetry"]["reviewPosition"] = _dock_state["reviewPosition"].duplicate()
+		body["telemetry"]["bucket"] = _dock.bucket
 		if not version.is_empty():
 			body["telemetry"]["versionId"] = version
 		result = await _client.send_report(body)

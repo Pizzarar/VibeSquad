@@ -557,6 +557,14 @@ func _test_capture_flow() -> void:
 	var saved: Dictionary = on.dock_state_store.load_state("sample")
 	check(saved["draft"] == "" and saved["recentEvidenceCardIds"] == ["idea-77"], "capture: successful note clears its draft and records its card")
 	check(_describe_freed(on), "capture: _describe_node(null / non-Node) is safe and empty")
+	root.size = Vector2i(960, 540)
+	on._overlay.apply_scale(1.0)
+	on._overlay.begin_note(null, "")
+	await process_frame
+	await process_frame
+	var note_bottom: float = on._overlay._note.get_global_rect().end.y
+	check(note_bottom <= 540.0, "composer: note field bottom %s within 960x540 viewport" % note_bottom)
+	on._overlay.hide_all()
 	on.queue_free()
 	await process_frame
 	DirAccess.remove_absolute(dir.path_join("state_sample.json"))

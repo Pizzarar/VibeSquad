@@ -120,7 +120,9 @@ func begin_note(point: Variant, draft: String = "") -> void:
 	_note_panel.visible = true
 	var vp := get_viewport_rect().size
 	_note_panel.reset_size()
-	_note_panel.position = Vector2((vp.x - _note_panel.custom_minimum_size.x) / 2.0, vp.y - 140 * ui_scale)
+	var h := maxf(_note_panel.size.y, _note_panel.get_combined_minimum_size().y)
+	var y := minf(vp.y - 140 * ui_scale, vp.y - h - 8 * ui_scale) # measured height: the bucket row made the panel taller
+	_note_panel.position = Vector2((vp.x - _note_panel.custom_minimum_size.x) / 2.0, maxf(y, 0.0))
 	visible = true
 	_note.grab_focus()
 	queue_redraw()
