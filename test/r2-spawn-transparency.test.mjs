@@ -439,3 +439,21 @@ test(
     assert.equal(c.spawned, "Implement · gemini-4-neon · ladder");
   }),
 );
+
+test(
+  "usa-128 r4: a labeled spawn's run record carries vs.spawn-key (request labels, same carrier as vs.route)",
+  withEnv(async () => {
+    const { go, creates, stop } = rig();
+    try {
+      await go({ profile: "Implement", stakes: "normal", labels: { ab: "on" } });
+      const key = last(creates).agent.labels["vs.spawn-key"];
+      assert.match(key, /^sk-[a-z0-9]+-[a-z0-9]+$/, "spawn key is on the created run's labels");
+      await go({ profile: "Implement", stakes: "normal" });
+      const key2 = last(creates).agent.labels["vs.spawn-key"];
+      assert.match(key2, /^sk-/);
+      assert.notEqual(key2, key, "one key per boot");
+    } finally {
+      stop?.();
+    }
+  }),
+);
