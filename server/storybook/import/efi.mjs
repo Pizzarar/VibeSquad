@@ -2,7 +2,7 @@
 // Characters/places/items/enemies/skills become entities, each trader questline one quest, trader/squad barks single-node
 // dialogues. No flags, no choices, no UI text. Output is byte-deterministic; re-running is a no-op.
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { stringify } from "yaml";
@@ -27,22 +27,25 @@ const clean = (t) => String(t ?? "").replace(/^STORY-TODO:\s*/, "").trim();
 const sorted = (list) => [...list].sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
 /**
- * Stable slugs from source ids, independent of input order. A source id that is already a valid slug keeps it; any other id
- * whose slug is shared gets `_<hash of its source id>`, so adding or removing a sibling never renames the rest.
- * items: [{ id, base }]. Returns Map<id, slug>; collisions are reported in warnings.
+ * Stable slugs from source ids. A record's slug never depends on how many siblings share it: when the slug is a lossless
+ * function of the source id (`exact`) it is used as is, otherwise it always carries `_<6-hex hash of the source id>`.
+ * items: [{ id, base, exact }]. Returns Map<id, slug>. Two different exact ids with the same base (derived names only)
+ * all get the hash suffix and are reported; that is the only case where a sibling can change a slug.
  */
 function assignSlugs(items, warnings, label) {
-  const groups = new Map();
-  for (const { id, base } of items) groups.set(base, [...(groups.get(base) ?? []), id]);
-  const out = new Map(), taken = new Set();
-  for (const [base, ids] of [...groups].sort(([x], [y]) => (x < y ? -1 : 1))) {
-    for (const id of [...new Set(ids)].sort()) {
-      const slug = ids.length === 1 || id === base ? base : `${base}_${createHash("sha1").update(String(id)).digest("hex").slice(0, 6)}`;
-      if (taken.has(slug)) throw new Error(`${label}: slug ${slug} is produced twice (source id ${id}).`);
-      taken.add(slug);
-      out.set(id, slug);
-    }
-    if (new Set(ids).size > 1) warnings.push(`${label}: ids ${[...new Set(ids)].sort().join(", ")} all map to slug '${base}'; non-canonical ones got a hash suffix.`);
+  const hash = (id) => createHash("sha1").update(String(id)).digest("hex").slice(0, 6);
+  const exactGroups = new Map();
+  for (const { id, base, exact } of items) if (exact) exactGroups.set(base, new Set([...(exactGroups.get(base) ?? []), id]));
+  const out = new Map(), taken = new Map();
+  for (const { id, base, exact } of [...items].sort((x, y) => (x.id < y.id ? -1 : x.id > y.id ? 1 : 0))) {
+    if (out.has(id)) continue;
+    const tie = exact && exactGroups.get(base).size > 1;
+    const slug = exact && !tie ? base : `${base}_${hash(id)}`;
+    if (taken.has(slug) && taken.get(slug) !== id) throw new Error(`${label}: slug ${slug} is produced twice (source ids ${taken.get(slug)}, ${id}).`);
+    taken.set(slug, id);
+    out.set(id, slug);
+    if (!exact) warnings.push(`${label}: id '${id}' is not a plain slug; imported as '${slug}'.`);
+    else if (tie) warnings.push(`${label}: ids ${[...exactGroups.get(base)].sort().join(", ")} share name '${base}'; hash suffixes added.`);
   }
   return out;
 }
@@ -50,7 +53,7 @@ function assignSlugs(items, warnings, label) {
 function entityFiles(entities, files, warnings, idMap) {
   const slugs = {};
   for (const type of new Set(Object.values(TYPE_BY_KIND))) {
-    const ids = entities.filter((x) => TYPE_BY_KIND[x.kind] === type).map((x) => ({ id: x.id, base: slugify(x.id) }));
+    const ids = entities.filter((x) => TYPE_BY_KIND[x.kind] === type).map((x) => ({ id: x.id, base: slugify(x.id), exact: slugify(x.id) === x.id }));
     slugs[type] = assignSlugs(ids, warnings, `${type} entities`);
   }
   const byId = new Map(); // `${type}.${efiId}` -> studio entity data (squad+trader share one npc)
@@ -114,13 +117,13 @@ function questFiles(entities, files, idMap, warnings) {
     byTrader.get(t).push(s);
   }
   let count = 0;
-  const questSlugs = assignSlugs([...byTrader.keys()].map((t) => ({ id: t, base: slugify(`${t}_questline`) })), warnings, "questlines");
+  const questSlugs = assignSlugs([...byTrader.keys()].map((t) => ({ id: t, base: slugify(`${t}_questline`), exact: slugify(t) === t })), warnings, "questlines");
   for (const trader of [...byTrader.keys()].sort()) {
     const giver = idMap.get(`trader:${trader}`);
     if (!giver) { warnings.push(`questline ${trader}: no trader entity, skipped`); continue; }
     const steps = byTrader.get(trader).sort((a, b) => (a.data.index - b.data.index) || (a.id < b.id ? -1 : 1));
     const slug = questSlugs.get(trader);
-    const stepSlugs = assignSlugs(steps.map((s) => ({ id: s.id, base: slugify(s.id) })), warnings, `quest ${slug} steps`);
+    const stepSlugs = assignSlugs(steps.map((s) => ({ id: s.id, base: slugify(s.id), exact: slugify(s.id) === s.id })), warnings, `quest ${slug} steps`);
     const quest = {
       schemaVersion: 1, id: `quest.${slug}`, title: `${name("trader", trader)} questline`, giver,
       steps: steps.map((s) => {
@@ -160,7 +163,8 @@ function dialogueFiles(entities, files, idMap, warnings) {
     const base = d.origin === "csv"
       ? [d.speakerId, ...(parts.length ? parts : [path.basename(d.file ?? "bark", path.extname(d.file ?? "")), d.line])]
       : parts;
-    barks.push({ id: l.id, base: slugify(base.join("_")), speaker, text: String(d.text) });
+    const joined = base.join("_");
+    barks.push({ id: l.id, base: slugify(joined), exact: slugify(joined) === joined, speaker, text: String(d.text) });
   }
   const slugs = assignSlugs(barks, warnings, "dialogues");
   for (const b of barks) {
@@ -199,7 +203,17 @@ export function buildStudioFiles(entities) {
 
 const git = (cwd, ...args) => execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
 
+const PROTECTED_BRANCHES = ["main", "master", "trunk"];
 export const IMPORT_BRANCH = /^storybook\/studio-import-[A-Za-z0-9._-]+$/;
+
+/** origin/HEAD's branch name (same rule as git-read.defaultBranch), falling back to main. */
+function defaultBranchSync(repo) {
+  try {
+    const m = /^origin\/(.+)$/.exec(git(repo, "rev-parse", "--abbrev-ref", "origin/HEAD"));
+    if (m && m[1] !== "HEAD") return m[1];
+  } catch { /* no origin/HEAD */ }
+  return "main";
+}
 
 /**
  * Accept only a linked worktree of --repo that has a dedicated `storybook/studio-import-*` branch checked out. The main
@@ -218,6 +232,7 @@ export function assertSafeOut(repo, out) {
   if (common !== repoCommon) fail("not a worktree of --repo.");
   if (gitDir === common) fail("this is the main checkout; use a linked worktree on a new branch.");
   try { branch = git(root, "symbolic-ref", "--short", "HEAD"); } catch { fail("detached HEAD."); }
+  if (PROTECTED_BRANCHES.includes(branch) || branch === defaultBranchSync(repo)) fail(`${branch} is the default or a protected branch.`);
   if (!IMPORT_BRANCH.test(branch)) fail(`branch ${branch} is not a dedicated storybook/studio-import-* branch.`);
   return { root, branch };
 }
@@ -231,6 +246,7 @@ function resolveDest(root, rel) {
     let st;
     try { st = fs.lstatSync(next); } catch (e) { if (e.code === "ENOENT") return { file: path.join(root, rel), exists: false }; throw e; }
     if (st.isSymbolicLink()) throw new Error(`Refusing to write through symlink ${path.relative(root, next)}.`);
+    if (i === parts.length - 1 && st.isFile() && st.nlink > 1) throw new Error(`Refusing to overwrite hard-linked file ${rel}.`);
     if (i < parts.length - 1 ? !st.isDirectory() : !st.isFile()) throw new Error(`Unexpected non-${i < parts.length - 1 ? "directory" : "file"} at ${path.relative(root, next)}.`);
     cur = next;
   }
@@ -248,9 +264,22 @@ function writeContained(root, rel, content) {
     const st = fs.lstatSync(cur);
     if (st.isSymbolicLink() || !st.isDirectory()) throw new Error(`Refusing to write through ${path.relative(root, cur)}.`);
   }
-  const { file } = resolveDest(root, rel);
-  const fd = fs.openSync(file, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | fs.constants.O_NOFOLLOW, 0o644);
-  try { fs.writeFileSync(fd, content); } finally { fs.closeSync(fd); }
+  const target = resolveDest(root, rel).file; // symlink / hard-link / non-regular checks on the final component
+  const parent = path.dirname(target);
+  // Never open the target for truncation: write a fresh temp file beside it, then rename over it.
+  const temp = path.join(parent, `.studio-import-${randomBytes(8).toString("hex")}.tmp`);
+  const fd = fs.openSync(temp, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_NOFOLLOW, 0o644);
+  try {
+    try { fs.writeFileSync(fd, content); } finally { fs.closeSync(fd); }
+    const st = fs.lstatSync(parent); // re-check the parent right before the rename
+    if (st.isSymbolicLink() || !st.isDirectory() || !(fs.realpathSync(parent) + path.sep).startsWith(root + path.sep)) {
+      throw new Error(`Refusing to write through ${path.relative(root, parent)}.`);
+    }
+    fs.renameSync(temp, target);
+  } catch (e) {
+    fs.rmSync(temp, { force: true });
+    throw e;
+  }
 }
 
 export const STALE_NOTE = "Re-import never deletes files: anything EFI removed stays in studio/ until deleted by hand.";

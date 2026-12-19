@@ -83,7 +83,7 @@ test("import refuses the main checkout, protected branches, foreign repos and a 
   await assert.rejects(importEfi({ repo: clone, ref, out: clone }), /main checkout/);
   const master = path.join(root, "master-wt");
   git(clone, "worktree", "add", "-q", "-b", "master", master, "origin/main");
-  await assert.rejects(importEfi({ repo: clone, ref, out: master }), /not a dedicated storybook\/studio-import-\* branch/);
+  await assert.rejects(importEfi({ repo: clone, ref, out: master }), /default or a protected branch/);
   const detached = path.join(root, "detached-wt");
   git(clone, "worktree", "add", "-q", "--detach", detached, "origin/main");
   await assert.rejects(importEfi({ repo: clone, ref, out: detached }), /detached/);
@@ -118,13 +118,13 @@ test("import requires a dedicated import branch even when the default branch has
   git(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
   const trunk = path.join(root, "trunk-wt");
   git(clone, "worktree", "add", "-q", trunk, "trunk");
-  await assert.rejects(importEfi({ repo: clone, ref, out: trunk }), /not a dedicated/);
+  await assert.rejects(importEfi({ repo: clone, ref, out: trunk }), /default or a protected branch/);
   const feature = path.join(root, "feature-wt");
   git(clone, "worktree", "add", "-q", "-b", "feature/x", feature, "origin/main");
   await assert.rejects(importEfi({ repo: clone, ref, out: feature }), /not a dedicated/);
   // origin/HEAD absent: still no fallback trust in a branch name
   git(clone, "update-ref", "-d", "refs/remotes/origin/HEAD");
-  await assert.rejects(importEfi({ repo: clone, ref, out: trunk }), /not a dedicated/);
+  await assert.rejects(importEfi({ repo: clone, ref, out: trunk }), /default or a protected branch/);
 });
 
 test("import never writes through symlinks", async t => {
@@ -194,4 +194,54 @@ test("the report says a re-import does not delete stale files", async t => {
   const { clone, out, ref } = setup(t);
   const result = await importEfi({ repo: clone, ref, out, dryRun: true });
   assert.match(result.note, /never deletes/);
+});
+
+test("a record's ID does not depend on whether a sibling shares its slug", () => {
+  const lossy = (list) => [...buildStudioFiles(list).files.keys()].filter(f => /a_b_[0-9a-f]{6}\.yaml$/.test(f)).sort();
+  const alone = lossy([ent("item", "a.b")]);
+  assert.equal(alone.length, 1, "a lossy id always carries a hash");
+  assert.deepEqual(lossy([ent("item", "a.b"), ent("item", "a_b")]), alone);
+  assert.deepEqual(lossy([ent("item", "a_b"), ent("item", "a.b"), ent("item", "a:b")]).filter(f => alone.includes(f)), alone);
+  const canon = buildStudioFiles([ent("item", "a_b")]);
+  assert.ok(canon.files.has("studio/entities/item/a_b.yaml"));
+  assert.ok(buildStudioFiles([ent("item", "a_b"), ent("item", "a.b")]).files.has("studio/entities/item/a_b.yaml"));
+  // quest ids and step ids follow the same rule
+  const step = (id) => ent("quest_step", id, {}, { trader: "popper", index: 1, task: { type: "deliver", item_id: "x", qty: 1 } });
+  const questText = (steps) => buildStudioFiles([ent("trader", "popper"), ...steps]).files.get("studio/narrative/quests/popper_questline.yaml");
+  assert.match(questText([step("Pop.1")]), /id: pop_1_[0-9a-f]{6}/);
+  const withSibling = questText([step("Pop.1"), step("pop_1")]);
+  assert.ok(questText([step("Pop.1")]).match(/id: (pop_1_[0-9a-f]{6})/)[1] === withSibling.match(/id: (pop_1_[0-9a-f]{6})/)[1]);
+});
+
+test("import refuses a hard-linked destination and leaves the other file untouched", async t => {
+  const { clone, out, root, ref } = setup(t);
+  fs.mkdirSync(path.join(out, "studio"), { recursive: true });
+  const outside = path.join(root, "outside.txt");
+  fs.writeFileSync(outside, "keep");
+  fs.linkSync(outside, path.join(out, "studio/studio.yaml"));
+  await assert.rejects(importEfi({ repo: clone, ref, out }), /hard-linked/);
+  await assert.rejects(importEfi({ repo: clone, ref, out, dryRun: true }), /hard-linked/);
+  assert.equal(fs.readFileSync(outside, "utf8"), "keep");
+  assert.equal(fs.existsSync(path.join(out, "studio/.gdignore")), false, "nothing written when a destination is rejected");
+});
+
+test("changed files are replaced by rename, never truncated in place, and no temp files stay", async t => {
+  const { clone, out, ref } = setup(t);
+  await importEfi({ repo: clone, ref, out });
+  const file = path.join(out, "studio/studio.yaml");
+  fs.writeFileSync(file, "stale\n");
+  const inode = fs.statSync(file).ino;
+  const result = await importEfi({ repo: clone, ref, out });
+  assert.equal(result.files.find(f => f.path === "studio/studio.yaml").status, "changed");
+  assert.notEqual(fs.statSync(file).ino, inode);
+  assert.deepEqual(walk(path.join(out, "studio")).filter(f => f.endsWith(".tmp")), []);
+});
+
+test("a remote default branch named like an import branch is refused", async t => {
+  const { clone, out, ref } = setup(t);
+  git(clone, "update-ref", "refs/remotes/origin/storybook/studio-import-test", "origin/main");
+  git(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/storybook/studio-import-test");
+  await assert.rejects(importEfi({ repo: clone, ref, out }), /default or a protected branch/);
+  git(clone, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main");
+  await importEfi({ repo: clone, ref, out });
 });
