@@ -832,7 +832,7 @@ test('reviewToolRefusal 1219C-G grok r4 H1: the read-only git path cannot be wri
     `find . -exec fgrep --open /tmp/pager pat {} \\;`, `find . -exec /usr/bin/grep pat -O/tmp/pager {} +`,
     `echo f | xargs grep -O/tmp/pager pat`, `printf '%s\\n' -O/tmp/pager | xargs grep pat`, `x=-O/tmp/p; find . -exec grep $x pat {} +`,
     `echo -O/tmp/pager | xargs -I{} grep {} pat -- f`]) {
-    assert.match(refuse(command) ?? '', /vs review read-only: grep under xargs or find -exec/, command);
+    assert.match(refuse(command) ?? '', /vs review read-only: [ef]?grep under xargs or find -exec/, command);
   }
   // Reads through the same forms still run.
   for (const command of [`echo ${shim} | xargs cat`, `find ${gen} -name git`, `find ${out} -exec grep -l x {} +`, 'git ls-files | xargs wc -l',

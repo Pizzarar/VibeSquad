@@ -122,6 +122,7 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
     if (s[i + 1] === '(') {
       const [inner, next] = readBalanced(s, i + 2, '(', ')');
       addSub(inner);
+      if (inner.startsWith('(')) word.arith = true; // $((...)): arithmetic (idea-2900 r10)
       return next;
     }
     if (s[i + 1] === '{') {
@@ -129,8 +130,12 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
       const v = /^[A-Za-z_][A-Za-z0-9_]*$/.test(inner) ? lookup(inner) : undefined;
       start();
       if (v === undefined) word.dynamic = true; else word.text += v;
+      // idea-2900 r10: a ${...} with an operator. Its body is not tokenized (`${x:-$(cmd)}` runs cmd unseen), and an
+      // offset or subscript is arithmetic (`${a[x]}`, `${p:x}` with x='a[$(cmd)]' run cmd). A `${NAME:-literal}` default is not.
+      if (v === undefined && !/^[A-Za-z_][A-Za-z0-9_]*(?::?[-+?=][^$`]*)?$/.test(inner)) word.paramOp = true;
       return next;
     }
+    if (s[i + 1] === '[') { start(); word.arith = true; } // $[...]: old arithmetic syntax
     const m = /^(?:env:)?([A-Za-z_][A-Za-z0-9_]*)/i.exec(s.slice(i + 1));
     if (!m) { start(); word.text += '$'; return i + 1; }
     const v = lookup(m[1]);
@@ -139,12 +144,24 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
     return i + 1 + m[0].length;
   };
   const heredocs = []; // delimiters whose bodies start after the next newline (bodies are data, not commands)
+  // idea-2900 r10: an unquoted delimiter's body still expands $(...) / `...` / ${...} / $((...)) (heredocExpands), and a
+  // delimiter word this scan cut short (`<<E"OF"`) ends somewhere else in bash (heredocOdd).
+  let heredocExpands = false;
+  let heredocOdd = false;
+  const quotedDelims = [];
   let i = 0;
   while (i < s.length) {
     const c = s[i];
     if (c === '<' && s[i + 1] === '<' && s[i + 2] !== '<' && !powershell) {
       const m = /^<<-?[ \t]*(['"]?)([A-Za-z0-9_.-]+)\1/.exec(s.slice(i));
-      if (m) { flush(); heredocs.push(m[2]); i += m[0].length; continue; }
+      if (m) {
+        flush();
+        heredocs.push(m[2]);
+        quotedDelims.push(Boolean(m[1]));
+        i += m[0].length;
+        if (i < s.length && !/[\s;&|<>()]/.test(s[i])) heredocOdd = true;
+        continue;
+      }
     }
     if (c === '\n' && heredocs.length) {
       flush();
@@ -154,7 +171,8 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
         const nl = s.indexOf('\n', i);
         const line = s.slice(i, nl < 0 ? s.length : nl);
         i = nl < 0 ? s.length : nl + 1;
-        if (line.replace(/^\t+/, '').trimEnd() === heredocs[0]) heredocs.shift();
+        if (line.replace(/^\t+/, '').trimEnd() === heredocs[0]) { heredocs.shift(); quotedDelims.shift(); }
+        else if (!quotedDelims[0] && /\$[({[]|`/.test(line)) heredocExpands = true;
       }
       continue;
     }
@@ -219,7 +237,8 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
       // redirections like 2>&1 / &> are not separators
       if (op === '&' && (s[i - 1] === '>' || s[i + 1] === '>')) { start(); word.text += c; i++; continue; }
       flush();
-      out.push({ type: 'op', op });
+      // `((` opens an arithmetic command (`((x))`, `for ((...))`), not two subshells (idea-2900 r10).
+      out.push(op === '(' && s[i + 1] === '(' ? { type: 'op', op, arith: true } : { type: 'op', op });
       i += op.length;
       continue;
     }
@@ -229,7 +248,7 @@ export function tokenize(src, { env = process.env, vars = {}, powershell = false
     start(); word.text += c; i++;
   }
   flush();
-  return { tokens: out, subs };
+  return { tokens: out, subs, heredocExpands, heredocOdd };
 }
 
 // ---- repo kind ----
@@ -883,6 +902,8 @@ export const READ_ONLY_GIT_CONFIG = Object.freeze([
   // here: git reads trace2 only from system/global config and ignores -c, so READ_ONLY_GIT_ENV_SET turns it off by env.
   `core.editor=${NO_PROGRAM}`, `sequence.editor=${NO_PROGRAM}`, `core.alternateRefsCommand=${NO_PROGRAM}`,
   `gpg.ssh.defaultKeyCommand=${NO_PROGRAM}`, 'gc.auto=0', 'maintenance.auto=false',
+  // 1219C-G grok r10 audit: a repo's log.diffMerges=remerge would turn `log -m` into --remerge-diff (refused above).
+  'log.diffMerges=separate',
 ]);
 const READ_ONLY_NAMED_CONFIG = [
   [/^filter\..+\.(clean|smudge|process)$/, ''], [/^filter\..+\.required$/, 'false'], [/^diff\..+\.(textconv|command)$/, ''],
@@ -1012,6 +1033,13 @@ function readOnlyArgRefusal(sub, args) {
     if (ignore !== undefined && !['dirty', 'all'].includes(ignore)) return `git ${sub} --ignore-submodules=${ignore}`;
     const submodule = longValue(a, 'submodule', 'sub'.length, 'log');
     if (submodule !== undefined && !['short', 'log'].includes(submodule)) return `git ${sub} --submodule=${submodule}`;
+    // 1219C-G grok r10 audit: --remerge-diff (log/show) redoes each merge through a temporary object dir in .git/objects.
+    if (longIs(a, 'remerge-diff')) return `git ${sub} --remerge-diff`;
+  }
+  const merges = args.findIndex((a) => longValue(a, 'diff-merges', 'diff-m'.length, '') !== undefined);
+  if (merges >= 0) {
+    const value = args[merges].includes('=') ? longValue(args[merges], 'diff-merges', 'diff-m'.length, '') : args[merges + 1];
+    if (['remerge', 'r'].includes(value)) return `git ${sub} --diff-merges=remerge`;
   }
   // status -v/-vv shows diffs with textconv (git 2.53) and takes no --no-textconv: use git diff / git diff --cached.
   if (sub === 'status' && args.some((a) => longIs(a, 'verbose') || (/^-[A-Za-z]/.test(a) && /^-[^u]*v/.test(a)))) return 'git status -v';
@@ -1045,7 +1073,11 @@ export function readOnlyGitWrite(argv, { cwd = process.cwd(), env = process.env,
   if (!sub) return null; // `git --version`, `git -C x`: no subcommand runs
   const typed = parseGitArgv(words, at, gitEnv).sub;
   if (typed !== sub) return `git ${typed} (an alias for git ${sub}: run git ${sub} directly)`;
-  if (args[0] === '-h') return null;
+  // 1219C-G grok r10 H2: `-h` is help only as the sole word after a builtin (parse-options' usage). Elsewhere it is an option
+  // (`git grep -h` = --no-filename), so the scans below still run; a read with -h then passes them like any other read.
+  if (args.length === 1 && args[0] === '-h' && BUILTIN.has(sub)) return null;
+  // `git -h <cmd>` is `git help <cmd>`: help viewers are config programs (like --help).
+  if (g.globalWords.some((w) => w.text === '-h')) return `git -h ${sub} (git help: help viewers are config programs)`;
   // --output=<file> writes a file; --ext-diff / --textconv / --filters / --show-signature (and abbreviations) run helper
   // commands (idea-2897 L1). Every word, `--` included (1219C-G sol H2): git may read a `--` as an option's value and keep
   // parsing options after it, so a pathspec spelled like one of these is refused too.

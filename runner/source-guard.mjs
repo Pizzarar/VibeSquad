@@ -315,6 +315,38 @@ export const WRAPPED_READ_COMMANDS = Object.freeze(['', 'cat', 'head', 'tail', '
 
 const GREPS = ['grep', 'egrep', 'fgrep'];
 
+// 1219C-G grok r10: getopt takes a unique prefix of a long option (`--outp=x` is --output=x), so a word whose name is a
+// prefix of a refused name counts (an ambiguous prefix only errors). `exact` = real options that are such a prefix.
+const longPrefixOf = (a, names, exact = []) => {
+  if (!a.startsWith('--') || a.length < 3) return false;
+  const n = a.slice(2).split('=')[0];
+  return !exact.includes(n) && names.some(name => name.startsWith(n));
+};
+// grep: -O / --open-files-in-pager runs a pager (git grep, ugrep); ugrep's --filter / --pager / --view run a program,
+// --save-config writes .ugrep, --config / `---` load one (GNU grep 3.12 has none of them: refused in case grep is ugrep).
+const GREP_REFUSED_LONG = ['open-files-in-pager', 'filter', 'pager', 'view', 'save-config', 'config'];
+// diff: --output=FILE writes (diffutils builds that have it), -l / --paginate runs pr. GNU diff's short options with a value.
+const DIFF_REFUSED_LONG = ['output', 'paginate'];
+// A short bundle holding -l before any of GNU diff's short options that take a value (-C -U -W -F -x -X -S -I -D: the rest is it).
+const DIFF_SHORT_L = /^-[^-CUWFxXSID]*l/;
+
+/**
+ * 1219C-G grok r10 H1: true when a WRAPPED_READ_COMMANDS command's options (the words before a literal `--`) hold one that
+ * writes a file or runs a program, or an option computed at run time. The others on the list have none (audit:
+ * docs/lanes/model-agnostic-ops/SPEC.md Grok row).
+ */
+function readOptionRefused(name, opts) {
+  if (opts.includes(DYNAMIC_TARGET)) return true;
+  if (GREPS.includes(name)) {
+    return opts.some(a => /^-[^-]*O/.test(a) || a.startsWith('---') || longPrefixOf(a, GREP_REFUSED_LONG, ['file']));
+  }
+  if (name === 'diff') {
+    return opts.some(a => longPrefixOf(a, DIFF_REFUSED_LONG) || DIFF_SHORT_L.test(a));
+  }
+  return false;
+}
+const OPTION_CHECKED = [...GREPS, 'diff'];
+
 // The refusal for a command xargs or find -exec would run, or null when it is a read. A path must be a system bin dir
 // (a same-named script elsewhere could do anything), and a word holding a replace string is computed at run time.
 // `args` are the literal words after the command word; `stdin` = xargs (it appends stdin words, or substitutes them).
@@ -323,12 +355,11 @@ function wrappedReadRefusal(word, replace = [], args = [], stdin = false) {
   const ok = WRAPPED_READ_COMMANDS.includes(name) && !replace.some(r => !r || word.includes(r))
     && (!word.includes('/') || /^\/(?:usr\/(?:local\/)?)?bin\/[^/]+$/.test(word));
   if (!ok) return `vs review read-only: xargs and find -exec may only run read commands (${WRAPPED_READ_COMMANDS.filter(Boolean).join(', ')}); refused \`${word.slice(0, 40)}\`. Run it on literal paths instead.`;
-  if (!GREPS.includes(name)) return null;
+  if (!OPTION_CHECKED.includes(name)) return null;
   const end = args.indexOf('--');
   const opts = end < 0 ? args : args.slice(0, end);
-  if (opts.some(a => a === DYNAMIC_TARGET || /^-[^-]*O/.test(a) || a.startsWith('--op') || (stdin && replace.some(r => r && a.includes(r))))
-    || (stdin && end < 0)) {
-    return 'vs review read-only: grep under xargs or find -exec may not take -O / --open-files-in-pager or an option computed at run time; under xargs put a literal `--` before the stdin words (`xargs grep -n pat --`).';
+  if (readOptionRefused(name, opts) || (stdin && opts.some(a => replace.some(r => r && a.includes(r)))) || (stdin && end < 0)) {
+    return `vs review read-only: ${name} under xargs or find -exec may not take an option that runs a program or writes a file (grep -O / --open-files-in-pager, diff -l / --paginate / --output) or one computed at run time; under xargs put a literal \`--\` before the stdin words (\`xargs ${name} -n pat --\`).`;
   }
   return null;
 }
@@ -347,31 +378,83 @@ export const REVIEW_COMMANDS = Object.freeze([...WRAPPED_READ_COMMANDS.filter(Bo
   'which', 'type', 'for', 'git', 'find', 'rg', 'node', 'npm', 'npx', 'tsc']);
 
 // NAME=value prefixes that load code into any command (LD_PRELOAD, BASH_ENV) or a runner's config (rg, npm, node).
-const REVIEW_ENV_REFUSED = /^(?:LD_\w*|DYLD_\w*|BASH_ENV|ENV|RIPGREP_CONFIG_PATH|NODE_OPTIONS|npm_config_\w*)$/i;
+// r10: PATH picks which program a name runs (egrep/fgrep exec `grep` by PATH); NODE_* covers NODE_V8_COVERAGE /
+// NODE_REDIRECT_WARNINGS / NODE_COMPILE_CACHE (write a file or dir) and NODE_PATH (loads modules from elsewhere).
+const REVIEW_ENV_REFUSED = /^(?:LD_\w*|DYLD_\w*|BASH_ENV|ENV|PATH|RIPGREP_CONFIG_PATH|NODE_\w*|npm_config_\w*)$/i;
+// r10: where a command writes its temp, cache and log files (npm logs under $HOME/.npm, tests under TMPDIR): judged as a
+// write target, so `TMPDIR=~/.cache/vs-test-tmp/x npm test` runs and `TMPDIR=src npm test` does not.
+const REVIEW_ENV_WRITE_DIR = /^(?:HOME|TMPDIR|TMP|TEMP|VS_TEST_TMPDIR|XDG_\w+)$/i;
 const SYSTEM_BIN = /^\/(?:usr\/(?:local\/)?)?bin\/[^/]+$/;
-const TSC_REFUSED = new Set(['b', 'build', 'w', 'watch', 'incremental', 'tsbuildinfofile', 'generatetrace', 'generatecpuprofile']);
 
-// grep's -O / --open-files-in-pager runs a pager; a computed option word could be it.
-function grepOptionRefused(opts) {
-  return opts.some(a => a === DYNAMIC_TARGET || /^-[^-]*O/.test(a) || a.startsWith('--op'));
-}
-
+// 1219C-G grok r10 audit, tsc: an option allowlist. Off it: --init (writes tsconfig.json), -b/--build, -w/--watch,
+// --incremental/--tsBuildInfoFile (write .tsbuildinfo even with --noEmit), --generateTrace/--generateCpuProfile (write),
+// every emit option, and `@file` (a response file of more options). tsc lowercases option names.
+const TSC_FLAGS = new Set(['noemit', 'pretty', 'listfiles', 'listfilesonly', 'extendeddiagnostics', 'diagnostics', 'explainfiles',
+  'traceresolution', 'noerrortruncation', 'skiplibcheck', 'showconfig', 'version', 'v', 'help', 'h', 'all']);
 function tscRefused(args) {
-  const i = args.findIndex(a => a.toLowerCase() === '--noemit');
-  return i < 0 || args[i + 1] === 'false' || args.some(a => a === DYNAMIC_TARGET || a.toLowerCase().startsWith('--noemit=')
-    || (a.startsWith('-') && TSC_REFUSED.has(a.replace(/^--?/, '').split('=')[0].toLowerCase())));
+  if (!args.some(a => /^--?noemit$/i.test(a))) return true;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === DYNAMIC_TARGET || a.startsWith('@')) return true;
+    if (!a.startsWith('-')) continue; // a file to check
+    const name = a.replace(/^--?/, '').toLowerCase();
+    if (name === 'p' || name === 'project') {
+      if (args[i + 1] === undefined || args[i + 1] === DYNAMIC_TARGET || args[i + 1].startsWith('@')) return true;
+      i++;
+      continue;
+    }
+    if (!TSC_FLAGS.has(name)) return true;
+    // A boolean flag may take an explicit value: `--noEmit false` turns emit back on.
+    if (['true', 'false'].includes(args[i + 1]?.toLowerCase())) {
+      if (name === 'noemit' && args[i + 1].toLowerCase() === 'false') return true;
+      i++;
+    }
+  }
+  return false;
 }
+
+// 1219C-G grok r10 audit, node --test: an option allowlist (node takes no abbreviations). Off it: --test-reporter-destination
+// (writes a file), a --test-reporter module path (loads code), --import data:/file: URLs, -r/--require/--loader, --watch,
+// --test-update-snapshots (writes), --cpu-prof/--heap-prof/--prof/--redirect-warnings/--report-* (write files),
+// --experimental-test-coverage and the -e/-p eval forms. A test file runs repo code: the interpreter residual.
+const NODE_TEST_FLAGS = new Set(['--test', '--test-only', '--test-force-exit', '--no-warnings', '--trace-warnings',
+  '--enable-source-maps', '--experimental-test-module-mocks']);
+const NODE_TEST_VALUE = new Set(['--test-name-pattern', '--test-skip-pattern', '--test-concurrency', '--test-timeout', '--test-shard',
+  '--test-reporter', '--import', '--experimental-test-isolation']);
+const NODE_REPORTERS = new Set(['spec', 'tap', 'dot', 'junit', 'lcov']);
+function nodeTestRefused(args) {
+  if (!args.includes('--test')) return true;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === DYNAMIC_TARGET) return true;
+    if (!a.startsWith('-')) continue; // a test file or glob
+    if (NODE_TEST_FLAGS.has(a)) continue;
+    const eq = a.indexOf('=');
+    const name = eq < 0 ? a : a.slice(0, eq);
+    if (!NODE_TEST_VALUE.has(name)) return true;
+    const value = eq < 0 ? args[++i] : a.slice(eq + 1);
+    if (value === undefined || value === DYNAMIC_TARGET) return true;
+    if (name === '--test-reporter' && !NODE_REPORTERS.has(value)) return true;
+    if (name === '--import' && value.includes(':')) return true;
+  }
+  return false;
+}
+const NPM_QUIET = ['-s', '--silent', '-q', '--quiet'];
 
 // The refusal for a read-only Review command off the allowlist (or with a write/exec option), or null.
-function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns }) {
+function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns, segEnv }, check, at) {
   const listed = `not on the read-only Review allowlist (${REVIEW_COMMANDS.join(', ')}; no exec wrappers but xargs). Ask your lead if you need it.`;
-  const bad = assigns.find(n => REVIEW_ENV_REFUSED.test(n));
-  if (bad) return `vs review read-only: the ${bad}= prefix loads code into the command, so it is refused in a read-only Review.`;
   // `command -v` / `-V` only looks a name up; xargs runs the read allowlist (wrappedReadRefusal). Every other wrapper is refused.
   const lookup = wrappers.length === 1 && wrappers[0].name === 'command' && wrappers[0].flags.some(f => /^-[a-zA-Z]*[vV]/.test(f));
   if (lookup) return null;
   const wrapper = wrappers.find((w, i) => !(w.name === 'xargs' && i === 0));
   if (wrapper) return `vs review read-only: \`${wrapper.name}\` is ${listed}`;
+  const bad = assigns.find(n => REVIEW_ENV_REFUSED.test(n));
+  if (bad) return `vs review read-only: the ${bad}= prefix picks or loads the code a command runs, so it is refused in a read-only Review.`;
+  for (const n of assigns.filter(k => REVIEW_ENV_WRITE_DIR.test(k))) {
+    const why = check(at, [typeof segEnv[n] === 'string' ? segEnv[n] : DYNAMIC_TARGET]);
+    if (why) return `${why} (${n}= is where the command writes its temp, cache or log files)`;
+  }
   if (!ws.length) return null;
   const word = ws[0].text;
   if (!REVIEW_COMMANDS.includes(cmd) || (word.includes('/') && !SYSTEM_BIN.test(word))) return `vs review read-only: \`${word.slice(0, 40) || '""'}\` is ${listed}`;
@@ -379,21 +462,33 @@ function reviewAllowRefusal(cmd, args, ws, { wrappers, assigns }) {
   const opts = end < 0 ? args : args.slice(0, end);
   const refused = `vs review read-only: \`${cmd}\` with these options is refused in a read-only Review (it can run a program or write a file, or an option is computed at run time). Ask your lead if you need it.`;
   switch (cmd) {
-    case 'grep': case 'egrep': case 'fgrep':
-      return grepOptionRefused(opts)
-        ? 'vs review read-only: grep may not take -O / --open-files-in-pager (it runs a pager) or an option computed at run time; put a literal `--` before a computed pattern.'
+    case 'grep': case 'egrep': case 'fgrep': case 'diff':
+      return readOptionRefused(cmd, opts)
+        ? `vs review read-only: ${cmd} may not take an option that runs a program or writes a file (grep -O / --open-files-in-pager, ugrep --filter/--pager/--view/--config; diff -l / --paginate / --output) or one computed at run time; put a literal \`--\` before a computed pattern.`
         : null;
+    case 'test': case '[': case '[[':
+      // bash evaluates an array subscript in `-v name` / `-R name`, and [[ ]] evaluates -eq/-lt/... operands as arithmetic:
+      // `[[ 'a[$(cmd)]' -eq 0 ]]` and `test -v 'a[$(cmd)]'` run cmd (r10 audit, bash 5.3).
+      return args.some(a => a === '-v' || a === '-R' || (cmd === '[[' && /^-(?:eq|ne|lt|le|gt|ge)$/.test(a))) ? refused : null;
     case 'rg':
       return opts.some(a => a === DYNAMIC_TARGET || /^--(?:pre|hostname-bin|search-zip)/.test(a) || /^-[^-]*z/.test(a)) ? refused : null;
     case 'printf': return args[0] === DYNAMIC_TARGET || /^-v/.test(args[0] ?? '') ? refused : null;
     case 'find': return args.includes(DYNAMIC_TARGET) ? refused : null;
-    case 'node':
-      return !args.includes('--test') || args.some(a => a === DYNAMIC_TARGET || /^(?:-[a-zA-Z]*[ep]|--eval|--print)/.test(a)) ? refused : null;
+    case 'node': return nodeTestRefused(args) ? refused : null;
     case 'npm': {
-      const [sub, ...rest] = opts;
-      const script = ['run', 'run-script'].includes(sub) ? rest.shift() : sub;
-      if (!['test', 't', 'tst', 'typecheck'].includes(script) || (script === 'typecheck') !== ['run', 'run-script'].includes(sub)) return refused;
-      return rest.some(a => a === DYNAMIC_TARGET || (a.startsWith('-') && !['-s', '--silent', '-q', '--quiet'].includes(a))) ? refused : null;
+      // r10: every word, `--` and after included (they reach the script: run-tests.mjs passes all but --queue to node --test).
+      const [sub, ...rest] = args;
+      const run = ['run', 'run-script'].includes(sub);
+      const script = run ? rest.shift() : sub;
+      if (!['test', 't', 'tst', 'typecheck'].includes(script) || (script === 'typecheck') !== run) return refused;
+      const dash = rest.indexOf('--');
+      const npmOpts = dash < 0 ? rest : rest.slice(0, dash);
+      const passed = dash < 0 ? [] : rest.slice(dash + 1);
+      if (npmOpts.some(a => a === DYNAMIC_TARGET || (a.startsWith('-') && !NPM_QUIET.includes(a)))) return refused;
+      // typecheck's tsc takes no extra word (`-- --init` writes tsconfig.json, `@file` loads options); tests take files and --queue.
+      if (script === 'typecheck') return rest.some(a => !NPM_QUIET.includes(a)) ? refused : null;
+      return [...npmOpts, ...passed].some(a => a === DYNAMIC_TARGET || a.startsWith('@') || (a.startsWith('-') && !NPM_QUIET.includes(a) && a !== '--queue'))
+        ? refused : null;
     }
     case 'npx': return args[0] !== 'tsc' || tscRefused(args.slice(1)) ? refused : null;
     case 'tsc': return tscRefused(args) ? refused : null;
@@ -410,7 +505,12 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
     const v = findViolation(command, { cwd, env, powershell, commitsOnly: true });
     if (v) return gitGuardRefusalText(v);
   }
-  const { tokens } = tokenize(command, { env, powershell, redirects: true });
+  const { tokens, heredocExpands, heredocOdd } = tokenize(command, { env, powershell, redirects: true });
+  // idea-2900 r10 (read-only Review only): shell expansions this scan cannot judge run commands: an unquoted heredoc body's
+  // $(...) / ${...}, a heredoc delimiter it cut short, a ${...} with an operator (`${x:-$(cmd)}`), and arithmetic (`$((x))`,
+  // `((x))`, `$[x]`, `${a[x]}`), where x='a[$(cmd)]' runs cmd. Implement and Lead keep the older scan.
+  const unjudged = 'vs review read-only: refused a shell expansion this check cannot judge (an unquoted heredoc with $(...) or ${...}, ${var<op>...}, $((...)), ((...)), $[...]): bash can run a command inside it. Quote the heredoc delimiter, or spell the value out.';
+  if (check.dynamic && !powershell && (heredocExpands || heredocOdd)) return unjudged;
   const nested = (text, at = cwd) => sourceCommandRefusal(text, { cwd: at, env, powershell, depth: depth + 1, check });
   const stack = [];
   const subshells = [];
@@ -419,6 +519,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
   for (const token of [...tokens, { type: 'op' }]) {
     // idea-2900: a read-only Review skips `2>&1` / `>&-` (a descriptor, not a file); other policies judge it as before.
     if (token.type === 'output') { redirect = check.dynamic && token.dup ? 'dup' : true; continue; }
+    if (check.dynamic && !powershell && (token.arith || token.paramOp)) return unjudged;
     if (token.type === 'word') {
       for (const sub of token.subs) {
         const why = nested(sub);
@@ -489,7 +590,7 @@ export function sourceCommandRefusal(command, { cwd = process.cwd(), env = proce
     }
     // idea-2900: past the write checks (their messages are more specific), a read-only Review runs only REVIEW_COMMANDS.
     if (check.dynamic) {
-      const why = reviewAllowRefusal(cmd, args, ws, unwrapped);
+      const why = reviewAllowRefusal(cmd, args, ws, unwrapped, check, at);
       if (why) return why;
     }
     if (token.op === ')') cwd = subshells.pop() ?? cwd;
