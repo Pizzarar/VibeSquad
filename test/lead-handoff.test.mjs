@@ -1988,3 +1988,127 @@ test("B7: a thrown adoption send waits for owner chat without replaying on hando
     env.cleanup();
   }
 });
+
+// ---- idea-2880 (owner Dec 19): compact-first back on for leads; the handoff ladder is the fallback ----
+import { LEAD_COMPACT_LIFE_CAP } from "../server/lead-handoff.mjs";
+import { COMPACT_COUNT_LABEL, COMPACT_LIFE_CAP } from "../server/compact-crossing.mjs";
+
+function compactFirstCoordinator(env, compactStep) {
+  const agents = new Map();
+  const messages = [];
+  const created = [];
+  const coordinator = createLeadHandoffCoordinator({
+    rootDir: env.dir,
+    baseHome: env.vsHome,
+    profilesPath: env.profilesPath,
+    usageProviders: () => [],
+    // No compactCrossing injected: the coordinator's own default tracker (LEAD_COMPACT_LIFE_CAP) is under test.
+    compactStep,
+    getThresholds: () => ({ flagTokens: LEAD_FLAG_DEFAULT, autoHandoffTokens: LEAD_AUTO_HANDOFF_DEFAULT, hardCapTokens: LEAD_HARD_CAP_DEFAULT }),
+    setLabels: async (id, labels) => { const a = agents.get(id); if (a) a.labels = { ...a.labels, ...labels }; },
+    clearLabelsIf: casLabelsOn((id) => agents.get(id)),
+    sendMessage: async (id, text) => { messages.push({ id, text }); },
+    createAgent: async (p) => { const id = `succ-${created.length}`; created.push({ id, ...p }); return { id, labels: p.labels, status: "idle" }; },
+    listAgents: async () => [...agents.values()],
+    getAgent: async (id) => agents.get(id) ?? null,
+    deleteHeartbeat: async () => {},
+  });
+  const addLead = (id, extra = {}, provider = "claude") => {
+    const a = { id, provider, title: "★ VIBESQUAD ord1", status: "idle", cwd: env.dir, labels: { role: "lead", team: "vibesquad", lane: "vibesquad", ord: "1", ...extra } };
+    agents.set(id, a);
+    return a;
+  };
+  return { coordinator, agents, messages, created, addLead };
+}
+
+test("idea-2880: lead coordinator default tracker is on (life cap 5): compact-first at the flag, no nudge on ok", async () => {
+  assert.equal(LEAD_COMPACT_LIFE_CAP, COMPACT_LIFE_CAP);
+  assert.equal(LEAD_COMPACT_LIFE_CAP, 5);
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  try {
+    const calls = [];
+    const h = compactFirstCoordinator(env, async (lead, opts) => { calls.push(opts); return { outcome: "ok", before: LEAD_FLAG_DEFAULT, after: 40_000 }; });
+    const lead = h.addLead("lead-cf");
+    const below = await h.coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT - 1 });
+    assert.equal(below.stage, "none");
+    assert.equal(calls.length, 0);
+    const res = await h.coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT });
+    assert.equal(res.stage, "compact");
+    assert.equal(calls.length, 1);
+    assert.equal(calls[0].kind, "lead");
+    assert.equal(calls[0].cap, LEAD_FLAG_DEFAULT);
+    assert.equal(calls[0].armed, true);
+    assert.deepEqual(h.messages, [], "no wrap-up nudge after an ok compaction");
+    assert.equal(h.created.length, 0, "the lead keeps its id: no successor");
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  }
+});
+
+for (const [kind, res] of [
+  ["failed", { outcome: "failed", reason: "turn-failed" }],
+  ["timed out", { outcome: "timeout", reason: "turn" }],
+  ["no-boundary", { outcome: "failed", reason: "no-boundary" }],
+  ["still over", { outcome: "over", after: LEAD_FLAG_DEFAULT + 5 }],
+  ["thrown", null],
+]) {
+  test(`idea-2880: a ${kind} lead compaction falls through to the unchanged flag nudge (once per crossing)`, async () => {
+    const env = makeTempEnv();
+    const prevHome = process.env.VIBESQUAD_HOME;
+    process.env.VIBESQUAD_HOME = env.vsHome;
+    try {
+      let calls = 0;
+      const h = compactFirstCoordinator(env, async () => { calls += 1; if (!res) throw new Error("compact-step crashed"); return res; });
+      const lead = h.addLead("lead-ft");
+      const first = await h.coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 5 });
+      assert.equal(first.stage, "flag-150");
+      assert.equal(first.triggered, true);
+      assert.deepEqual(h.messages.map((m) => m.text), [SOFT_FLAG_NUDGE]);
+      const again = await h.coordinator.evaluateLead(h.agents.get("lead-ft"), { usedTokens: LEAD_FLAG_DEFAULT + 9 });
+      assert.equal(again.triggered, false);
+      assert.equal(calls, 1, "the crossing is not tried again");
+      assert.equal(h.created.length, 0);
+    } finally {
+      if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+      env.cleanup();
+    }
+  });
+}
+
+test("idea-2880: a lead past the compact life cap hands off instead (nudge), with no 6th attempt", async () => {
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  try {
+    let calls = 0;
+    const h = compactFirstCoordinator(env, async () => { calls += 1; return { outcome: "ok", after: 40_000 }; });
+    const lead = h.addLead("lead-cap", { [COMPACT_COUNT_LABEL]: String(LEAD_COMPACT_LIFE_CAP) });
+    const res = await h.coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 5 });
+    assert.equal(calls, 0);
+    assert.equal(res.stage, "flag-150");
+    assert.deepEqual(h.messages.map((m) => m.text), [SOFT_FLAG_NUDGE]);
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  }
+});
+
+test("idea-2880: a non-Claude lead with no compact path (no-compact skip) still hands off at the flag", async () => {
+  const env = makeTempEnv();
+  const prevHome = process.env.VIBESQUAD_HOME;
+  process.env.VIBESQUAD_HOME = env.vsHome;
+  try {
+    const h = compactFirstCoordinator(env, async () => ({ outcome: "skipped", reason: "no-compact" }));
+    const lead = h.addLead("lead-gem", {}, "gemini");
+    const res = await h.coordinator.evaluateLead(lead, { usedTokens: LEAD_FLAG_DEFAULT + 5 });
+    assert.equal(res.stage, "flag-150");
+    assert.deepEqual(h.messages.map((m) => m.text), [SOFT_FLAG_NUDGE]);
+    assert.equal(h.agents.get("lead-gem").labels[COMPACT_COUNT_LABEL], undefined, "no attempt counted");
+  } finally {
+    if (prevHome === undefined) delete process.env.VIBESQUAD_HOME; else process.env.VIBESQUAD_HOME = prevHome;
+    env.cleanup();
+  }
+});
