@@ -10,7 +10,7 @@
 //  - callers get opaque ids; raw serials stay inside the host's id<->serial map and are redacted from all output.
 import { spawn } from "node:child_process";
 import net from "node:net";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
@@ -43,8 +43,8 @@ function assertAdbArgs(args) {
   if (kind === "push" && rest.length === 2) return;
   if (kind === "emu" && rest.length === 1 && rest[0] === "kill") return;
   if (kind === "forward") {
-    if (rest.length === 2 && rest[0] === "tcp:0" && /^localabstract:[A-Za-z0-9_.-]+$/.test(rest[1])) return;
-    if (rest.length === 2 && rest[0] === "--remove" && /^tcp:\d{1,5}$/.test(rest[1])) return;
+    if (rest.length === 3 && rest[0] === "--no-rebind" && /^tcp:localhost:\d{1,5}$/.test(rest[1]) && /^localabstract:[A-Za-z0-9_.-]+$/.test(rest[2])) return;
+    if (rest.length === 2 && rest[0] === "--remove" && /^tcp:localhost:\d{1,5}$/.test(rest[1])) return;
   }
   throw new DeviceHostError("ADB_SUBCOMMAND", "adb command shape not allowed");
 }
@@ -117,8 +117,11 @@ export function buildRemoteCommand(exe, args) {
   return cmd;
 }
 
+// A child killed by a signal has exitCode null but signalCode set: both mean "gone".
+const alive = (c) => c.exitCode === null && c.signalCode === null;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const EMU_PORT_MIN = 5554, EMU_PORT_MAX = 5680; // even console ports; adb serial is emulator-<port>
+const FORWARD_PORT_MIN = 20000, FORWARD_PORT_MAX = 60000;
 const DEVICE_SPEC_RE = /^localabstract:[A-Za-z0-9_.-]+$/;
 
 // Per-machine state shared by every host object for the same target ("local" / "ssh:<alias>"): the boot queue and the
@@ -155,7 +158,11 @@ class BaseHost {
   /** Raw serials never leave the host in text: known serials -> opaque ids, plus generic emulator-NNNN and IP:port patterns. */
   #redact(text) {
     let t = String(text ?? "");
-    for (const [serial, id] of [...this.#bySerial].sort((a, b) => b[0].length - a[0].length)) t = t.split(serial).join(id);
+    // Whole tokens only: a serial like "1234" must not corrupt a port or number that merely contains it.
+    const tok = "[A-Za-z0-9._:-]";
+    for (const [serial, id] of [...this.#bySerial].sort((a, b) => b[0].length - a[0].length)) {
+      t = t.replace(new RegExp(`(?<!${tok})${serial.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?!${tok})`, "g"), id);
+    }
     return t.replace(/emulator-\d+/g, "emulator-<redacted>").replace(/\b\d{1,3}(?:\.\d{1,3}){3}:\d{2,5}\b/g, "<addr>");
   }
   /** The ONE place adb runs. Private; unredacted. `serial` is added here, never by callers. */
@@ -195,24 +202,37 @@ class BaseHost {
   }
 
   /**
-   * adb forward tcp:0 localabstract:<name>. The host side is ALWAYS `tcp:0`, which adb binds on loopback and assigns a free
-   * port. The device side may only be a localabstract socket (scrcpy must run with tunnel_forward=true, see DEVICE_HOST.md).
+   * Host-qualified loopback forward: `adb forward --no-rebind tcp:localhost:<port> localabstract:<name>`.
+   * AOSP socket_spec.cpp (packages/modules/adb, socket_spec_listen) binds a hostless `tcp:<port>` on ALL interfaces when
+   * the adb server was started with -a (`hostname.empty() && gListenAll` -> network_inaddr_any_server), but a spec whose
+   * hostname is "localhost" always goes to network_loopback_server (`tcp_host_is_local`), whatever flags the running
+   * server has. So we never use the hostless form. `tcp:localhost:0` is not parseable (ParseNetAddress rejects port 0,
+   * see the FIXME in parse_tcp_socket_spec), so we pick a random high port and retry on collision (--no-rebind makes a
+   * collision an error instead of hijacking someone's forward). The device side may only be localabstract:<name>.
    */
   async forward(id, deviceSpec) {
     if (typeof deviceSpec !== "string" || !DEVICE_SPEC_RE.test(deviceSpec)) throw new DeviceHostError("BAD_ARGS", "forward device spec must be localabstract:<name>");
-    const r = await this.#adbRedacted(["-s", this.#serialOf(id), "forward", "tcp:0", deviceSpec], {});
-    const port = Number(r.stdout.trim());
-    if (r.code !== 0 || !Number.isInteger(port) || port < 1 || port > 65535) throw new DeviceHostError("FORWARD_FAILED", r.stderr.trim() || "adb forward gave no port");
-    if (!this.#forwards.has(id)) this.#forwards.set(id, new Set());
-    this.#forwards.get(id).add(port);
-    return { localPort: port };
+    const serial = this.#serialOf(id);
+    let last = "";
+    for (let attempt = 0; attempt < 8; attempt++) {
+      const port = FORWARD_PORT_MIN + randomInt(FORWARD_PORT_MAX - FORWARD_PORT_MIN);
+      const r = await this.#adbRedacted(["-s", serial, "forward", "--no-rebind", `tcp:localhost:${port}`, deviceSpec], {});
+      if (r.code === 0) {
+        if (!this.#forwards.has(id)) this.#forwards.set(id, new Set());
+        this.#forwards.get(id).add(port);
+        return { localPort: port };
+      }
+      last = r.stderr.trim();
+    }
+    throw new DeviceHostError("FORWARD_FAILED", last || "adb forward failed");
   }
   async removeForward(id, localPort) {
     const set = this.#forwards.get(id);
     if (!Number.isInteger(localPort) || !set?.has(localPort)) throw new DeviceHostError("BAD_ARGS", "not a forward this host created for that device");
-    const r = await this.#adbRedacted(["-s", this.#serialOf(id), "forward", "--remove", `tcp:${localPort}`], {});
+    const r = await this.#adbRedacted(["-s", this.#serialOf(id), "forward", "--remove", `tcp:localhost:${localPort}`], {});
+    if (r.code !== 0) throw new DeviceHostError("FORWARD_REMOVE_FAILED", r.stderr.trim() || "adb forward --remove failed"); // stays tracked: retry works
     set.delete(localPort);
-    return { ok: r.code === 0 };
+    return { ok: true };
   }
 
   bootEmulator(avdName, opts = {}) {
@@ -241,15 +261,16 @@ class BaseHost {
       }
       if (port === null) throw new DeviceHostError("NO_FREE_PORT", "no free emulator console port");
       this.#state.ports.add(port);
+      if (left() <= 0) throw timeout(); // re-check after the (possibly slow) port probe, before spawning anything
       // Fixed -port makes the serial deterministic; -no-snapshot-save avoids shared-snapshot writes.
       child = this.#t.spawn(emulator, ["-avd", avdName, "-port", String(port), "-no-window", "-no-audio", "-no-boot-anim", "-no-snapshot-save", "-gpu", gpu]);
       while (true) {
         if (left() <= 0) throw timeout();
-        if (child.exitCode !== null) throw new DeviceHostError("EMULATOR_EXITED", `emulator exited with code ${child.exitCode} before boot`);
+        if (!alive(child)) throw new DeviceHostError("EMULATOR_EXITED", `emulator exited (${child.exitCode ?? child.signalCode}) before boot`);
         try {
           if (!id) {
             const fresh = (await this.listDevices({ timeoutMs: slice() })).find((d) => this.#byId.get(d.id) === serialFor() && d.state === "device");
-            if (fresh && child.exitCode === null) { id = fresh.id; registered = true; this.#children.set(id, child); }
+            if (fresh && alive(child)) { id = fresh.id; registered = true; this.#children.set(id, child); }
           }
           if (id) {
             const r = await this.#adb(["-s", serialFor(), "shell", "getprop", "sys.boot_completed"], { timeoutMs: slice() });
@@ -264,7 +285,7 @@ class BaseHost {
     } catch (e) {
       // Cleanup may run past the deadline by at most its own bounded steps (killTree is sync; emu kill <= 5s).
       if (child) {
-        const stillOurs = child.exitCode === null;
+        const stillOurs = alive(child);
         killTree(child.pid, { sync: true }); // only OUR child handle
         // `emu kill` only for a port where we saw OUR emulator register while OUR child was alive: never a stranger's emulator.
         if (registered && stillOurs) { try { await this.#adb(["-s", serialFor(), "emu", "kill"], { timeoutMs: 5000 }); } catch {} }
@@ -280,9 +301,15 @@ class BaseHost {
     if (!serial.startsWith("emulator-")) throw new DeviceHostError("NOT_EMULATOR", "device is not an emulator");
     const child = this.#children.get(id);
     if (!child) throw new DeviceHostError("NOT_OURS", "this host did not boot that emulator");
+    const port = Number(serial.slice("emulator-".length));
+    if (!alive(child)) {
+      // Our child is gone: the port may now belong to someone else's emulator. Drop the record and send nothing.
+      this.#children.delete(id); this.#state.ports.delete(port);
+      return;
+    }
     try { await this.#adb(["-s", serial, "emu", "kill"], { timeoutMs: 15_000 }); } catch { /* fall through to the tree kill */ }
     await sleep(500);
-    if (child.exitCode === null) killTree(child.pid, { sync: true });
+    if (alive(child)) killTree(child.pid, { sync: true });
     this.#children.delete(id);
     this.#state.ports.delete(Number(serial.slice("emulator-".length)));
   }
@@ -299,8 +326,8 @@ class BaseHost {
     return this.#transfer(localPath, (p) => this.#adbRedacted(["-s", serial, "push", p, remotePath], { timeoutMs: 300_000 }), "PUSH_FAILED");
   }
   async #transfer(localPath, fn, failCode) {
-    const { value, cleanup } = await this.#t.stage(localPath, fn);
-    if (cleanup !== "ok") console.warn(`[device-host] staged file cleanup failed on ${this.targetKey}`);
+    const onCleanup = (c) => { if (c !== "ok") console.warn(`[device-host] staged file cleanup failed on ${this.targetKey}`); };
+    const { value, cleanup } = await this.#t.stage(localPath, fn, onCleanup);
     if (value.code !== 0) { const e = new DeviceHostError(failCode, value.stderr.trim() || value.stdout.trim()); e.stageCleanup = cleanup; throw e; }
     return { ok: true, stageCleanup: cleanup };
   }
@@ -345,14 +372,14 @@ const STAGE_RE = /^[A-Za-z]:\\(?:[A-Za-z0-9._-]+\\)*[A-Za-z0-9._-]+$/;
 
 function sshTransport(alias, config, stageRoot) {
   const envOf = () => scrubbedDeviceEnv(config.env ?? process.env);
-  const sshArgv = (file, args) => [...(config.sshArgs ?? []), "-o", "BatchMode=yes", "--", alias, buildRemoteCommand(file, args)];
+  const sshArgv = (file, args) => [...(config.sshArgs ?? []), "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "--", alias, buildRemoteCommand(file, args)];
   const run = (file, args, opts) => runArgv(config.sshBin ?? "ssh", sshArgv(file, args), { ...opts, env: envOf() });
   let sdkChecked = false;
   return {
     run,
     spawn: (file, args) => spawnArgv(config.sshBin ?? "ssh", sshArgv(file, args), { env: envOf() }),
     portFree: async () => true, // remote hosts: adb's own device list is the only signal
-    async stage(localPath, fn) {
+    async stage(localPath, fn, onCleanup = () => {}) {
       // scp over the same ssh alias (no new port) into a random per-upload subdir; run adb on it; remove it, success or failure.
       if (!stageRoot) throw new DeviceHostError("NO_REMOTE_STAGE", "set VS_DEVICE_REMOTE_STAGE (an absolute Windows dir, e.g. C:\\VsStage, created by the owner) to push or install over ssh");
       if (typeof localPath !== "string" || !isAbsolute(localPath) || !existsSync(localPath)) throw new DeviceHostError("BAD_ARGS", "localPath must be an existing absolute file");
@@ -366,11 +393,13 @@ function sshTransport(alias, config, stageRoot) {
       try {
         const mk = await run("cmd.exe", ["/c", "mkdir", dir], { timeoutMs: 20_000 });
         if (mk.code !== 0) throw new DeviceHostError("STAGE_FAILED", `cannot create staging dir on ${alias}: ${mk.stderr.trim().slice(0, 200)}`);
-        const r = await runArgv(config.scpBin ?? "scp", ["-o", "BatchMode=yes", "--", localPath, `${alias}:${remote.replace(/\\/g, "/")}`], { timeoutMs: 300_000, env: envOf() });
+        const r = await runArgv(config.scpBin ?? "scp", ["-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "--", localPath, `${alias}:${remote.replace(/\\/g, "/")}`], { timeoutMs: 300_000, env: envOf() });
         if (r.code !== 0) throw new DeviceHostError("SCP_FAILED", r.stderr.trim());
         value = await fn(remote);
-      } catch (e) { e.stageCleanup = await cleanup(); throw e; }
-      return { value, cleanup: await cleanup() };
+      } catch (e) { e.stageCleanup = await cleanup(); onCleanup(e.stageCleanup); throw e; }
+      const done = await cleanup();
+      onCleanup(done);
+      return { value, cleanup: done };
     },
     async sdkPaths({ timeoutMs = 20_000 } = {}) {
       const root = config.sdkRoot;
