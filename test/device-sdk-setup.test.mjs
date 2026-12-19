@@ -420,3 +420,42 @@ test("R3-M6: install verifies each package landed (sdkmanager success alone is n
   const ctx = localCtx({ files, runs: { [t.sdkmanager]: () => ok(), [t.emulator]: () => ok(""), [t.avdmanager]: () => ok() } }); // sdkmanager "succeeds" but installs nothing
   await assert.rejects(installLocalSdk(ctx), (e) => e.code === "SDKMANAGER_VERIFY_FAILED");
 });
+
+test("P1b/final-M4: a symlinked FILE inside <sdkRoot>/licenses is refused before sdkmanager --licenses runs (outside link and in-tree link)", async () => {
+  for (const [name, mkTarget] of [["out", (home, outside) => join(outside, "android-sdk-license")], ["in", (home) => join(home, ".vibesquad", "elsewhere-file")]]) {
+    const home = join(tmp, `m4f-${name}`); const outside = join(tmp, `m4f-${name}-out`);
+    mkdirSync(outside, { recursive: true });
+    const t = toolPaths(createSetupContext({ host: "local", env: {}, home }));
+    mkdirSync(join(t.sdkRoot, "licenses"), { recursive: true });
+    const target = mkTarget(home, outside); writeFileSync(target, "original\n");
+    symlinkSync(target, join(t.sdkRoot, "licenses", "android-sdk-license"));
+    const calls = [];
+    const files = new Set([join(t.jdkHome, "bin", "java"), t.sdkmanager]); // packages missing -> the licenses step would run
+    const ctx = createSetupContext({ host: "local", env: {}, home, platform: "linux", arch: "x64", exists: async (p) => files.has(p), runner: async (f, a) => { calls.push([f, ...a]); return ok(); } });
+    await assert.rejects(installLocalSdk(ctx), (e) => e.code === "PATH_OUTSIDE_VSHOME", name);
+    assert.ok(!calls.some((c) => c.includes("--licenses")), `sdkmanager --licenses never ran (${name})`);
+    assert.equal(readFileSync(target, "utf8"), "original\n");
+  }
+  // a regular license file is fine (the step proceeds to sdkmanager)
+  const home = join(tmp, "m4f-ok"); const t = toolPaths(createSetupContext({ host: "local", env: {}, home }));
+  mkdirSync(join(t.sdkRoot, "licenses"), { recursive: true }); writeFileSync(join(t.sdkRoot, "licenses", "android-sdk-license"), "x");
+  const calls = [];
+  const files = new Set([join(t.jdkHome, "bin", "java"), t.sdkmanager]);
+  const ctx = createSetupContext({ host: "local", env: {}, home, platform: "linux", arch: "x64", exists: async (p) => files.has(p), runner: async (f, a) => { calls.push([f, ...a]); return ok(); } });
+  await installLocalSdk(ctx).catch(() => {}); // later steps may fail on the fakes; only the licenses gate matters here
+  assert.ok(calls.some((c) => c.includes("--licenses")), "a regular license file does not block sdkmanager");
+});
+
+test("P1b/final-M5: probe passes the shared AVD env when ~/.vibesquad is a link to a strict child of the profile and the SDK path is the real one", async () => {
+  const home = join(tmp, "m5probe"); mkdirSync(join(home, "data", "vs", "android-sdk"), { recursive: true });
+  symlinkSync(join(home, "data", "vs"), join(home, ".vibesquad"));
+  const sdkRoot = join(home, "data", "vs", "android-sdk");
+  const envs = [];
+  const t = toolPaths(createSetupContext({ host: "local", env: {}, home, sdkRoot }));
+  const files = new Set([t.adb, t.emulator]);
+  const ctx = createSetupContext({ host: "local", env: {}, home, sdkRoot, platform: "linux", arch: "x64", exists: async (p) => files.has(p), runner: async (f, a, o) => { if (f === t.emulator) envs.push(o?.env); return f === t.emulator ? (a[0] === "-version" ? ok("Android emulator version 1.2.3\n") : a[0] === "-list-avds" ? ok("A\n") : ok(ACCEL_OK)) : ok("Android Debug Bridge version 1.0.41\n"); } });
+  await probe(ctx);
+  const avd = envs.filter((e) => e?.ANDROID_AVD_HOME);
+  assert.ok(avd.length >= 2, "list-avds and accel-check ran with the VS AVD env");
+  assert.equal(avd[0].ANDROID_AVD_HOME, join(home, ".vibesquad", "android-user", "avd"));
+});

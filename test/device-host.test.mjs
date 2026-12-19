@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { rmSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { rmSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir } from "node:os";
 import net from "node:net";
@@ -178,9 +178,9 @@ test("H1: raw adb is private; public surface is typed methods only", async () =>
   const names = new Set();
   for (let o = h; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) for (const n of Object.getOwnPropertyNames(o)) names.add(n);
   const pub = [...names].filter((n) => !n.startsWith("_") && n !== "constructor").sort();
-  assert.deepEqual(pub, ["alias", "bootEmulator", "forward", "install", "kind", "listDevices", "poisoned", "pushFile", "removeForward", "sdkPaths", "shell", "shutdown", "spawnScrcpyServer", "stopEmulator", "targetKey"].filter((n) => n !== "alias").sort());
+  assert.deepEqual(pub, ["alias", "bootEmulator", "forward", "install", "kind", "listDevices", "poisoned", "pushFile", "removeForward", "sdkPaths", "shell", "shutdown", "spawnScrcpyServer", "stopEmulator", "targetKey", "verifyRecovery"].filter((n) => n !== "alias").sort());
   for (const n of ["adb", "_raw", "run", "reverse", "waitForDevice", "connect", "pair", "tcpip"]) assert.equal(h[n], undefined, n);
-  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildAdbProcessCommand", "buildDetachedStartCommand", "buildListenerCommand", "buildRemoteCommand", "createDeviceHost", "isVsLayout", "resetDeviceHostRegistry", "vsAvdEnv"]);
+  assert.deepEqual(Object.keys(mod).sort(), ["DeviceHostError", "LocalDeviceHost", "SshDeviceHost", "buildAdbProcessCommand", "buildDetachedStartCommand", "buildListenerCommand", "buildRemoteCommand", "createDeviceHost", "isUnderVsRoot", "isVsLayout", "realpathThroughMissing", "resetDeviceHostRegistry", "resolveVsRoot", "vsAvdEnv"]);
   // wait-for-device <cmd> style smuggling has no entry point: shell argv always follows `-s <serial> shell`
   const [d] = await h.listDevices();
   await h.shell(d.id, ["wait-for-device", "-a", "-H10.0.0.5"]);
@@ -396,10 +396,10 @@ test("H1: our server port flipping to wildcard between calls is caught before th
   assert.equal(f.ports().length, before, "no adb forward call was made against the exposed server");
 });
 
-test("H2: failed forward --remove -> kill-server; kill fails -> host poisoned (and replaced by createDeviceHost)", async () => {
+test("H2: failed forward --remove -> kill-server; kill fails -> host poisoned (and NOT replaced by createDeviceHost until verifyRecovery succeeds)", async () => {
   resetDeviceHostRegistry();
   const f = fakeSdk("rollback", { devices: "R1\tdevice\n" });
-  const h = hostFor(f.root);
+  const h = createDeviceHost({ host: "local", sdkRoot: f.root, procNetDir: join(f.root, "procnet"), env: { PATH: process.env.PATH, HOME: tmp } }); // the registered instance
   const [d] = await h.listDevices();
   const errs = []; const orig = console.error; console.error = (...a) => errs.push(a.join(" "));
   try {
@@ -421,8 +421,16 @@ test("H2: failed forward --remove -> kill-server; kill fails -> host poisoned (a
     }
     assert.ok(errs.some((e) => /POISONED/.test(e)));
   } finally { console.error = orig; }
-  const reg = createDeviceHost({ host: "local", sdkRoot: f.root, procNetDir: join(f.root, "procnet"), env: { PATH: process.env.PATH } });
-  assert.equal(reg.poisoned, false);
+  const cfg = { host: "local", sdkRoot: f.root, procNetDir: join(f.root, "procnet"), env: { PATH: process.env.PATH } };
+  assert.equal(createDeviceHost(cfg), h, "P1b/final-M2: a poisoned host is not swapped for a fresh one");
+  assert.equal(createDeviceHost(cfg).poisoned, true);
+  // recovery is only through a successful verify: it fails while kill-server still fails, and succeeds (same instance, now trusted) once it works
+  await assert.rejects(h.verifyRecovery(), { code: "RECOVERY_UNCONFIRMED" });
+  assert.equal(h.poisoned, true);
+  rmSync(join(f.root, "killfail"));
+  assert.deepEqual(await h.verifyRecovery(), { recovered: true });
+  assert.equal(h.poisoned, false);
+  assert.equal(createDeviceHost(cfg), h);
   resetDeviceHostRegistry();
 });
 
@@ -697,6 +705,7 @@ test("B/ssh: timeout emu-kills the remote emulator by OUR registered port (resid
   script(bin, `${LIS_SSH}
 const fs=require("fs"); const j=JSON.parse(Buffer.from(_sc.match(/FromBase64String\\('([^']+)'\\)/)[1],"base64").toString()); fs.appendFileSync(${JSON.stringify(log)}, JSON.stringify(j.args)+"\\n");
 const flag=${JSON.stringify(join(tmp, "emuflag"))};
+if(j.args.includes("emu")) fs.rmSync(flag,{force:true}); // emu kill: the emulator leaves adb devices
 if(j.args.includes("devices")) process.stdout.write("List of devices attached\\n"+(fs.existsSync(flag)?"emulator-5554\\tdevice\\n":""));
 if(j.args.includes("getprop")) process.stdout.write("0\\n");
 if(j.exe.endsWith("emulator.exe")) { fs.writeFileSync(flag,"1"); setInterval(()=>{},1000); }`);
@@ -765,8 +774,8 @@ if(!${JSON.stringify(neverStart)}){ if(fs.existsSync(d+"/srvdelay")){ fs.writeFi
 fs.appendFileSync(log, JSON.stringify({adb:j.args})+"\\n");
 const a=j.args[0]==="-P"?j.args.slice(2):j.args;
 if(j.exe.endsWith("emulator.exe")){ fs.writeFileSync(d+"/emuup","1"); setInterval(()=>{},1000); return; }
-if(a[0]==="-s"&&a[2]==="shell"&&a[3]==="getprop"){ process.stdout.write("1\\n"); process.exit(0); }
-if(a[0]==="-s"&&a[2]==="emu"){ fs.appendFileSync(log, JSON.stringify({emu:a})+"\\n"); if(fs.existsSync(d+"/emufail")){ process.stderr.write("emu kill failed\\n"); process.exit(1); } fs.rmSync(d+"/emuup",{force:true}); process.stdout.write("OK\\n"); process.exit(0); }
+if(a[0]==="-s"&&a[2]==="shell"&&a[3]==="getprop"){ process.stdout.write(fs.existsSync(d+"/bootstuck")?"0\\n":"1\\n"); process.exit(0); }
+if(a[0]==="-s"&&a[2]==="emu"){ fs.appendFileSync(log, JSON.stringify({emu:a})+"\\n"); if(fs.existsSync(d+"/emufail")){ process.stderr.write("emu kill failed\\n"); process.exit(1); } if(!fs.existsSync(d+"/emustuck")) fs.rmSync(d+"/emuup",{force:true}); process.stdout.write("OK\\n"); process.exit(0); }
 if(a[0]==="kill-server"){ if(fs.existsSync(d+"/killfail")) process.exit(1); fs.rmSync(srv,{force:true}); fs.rmSync(fw,{force:true}); process.exit(0); }
 if(a[0]==="start-server"){ process.exit(0); } // plain start over ssh: dies with the session, no listener
 if(!fs.existsSync(srv) && a[0]!=="version") { process.stderr.write("server not running\\n"); process.exit(1); }
@@ -994,4 +1003,91 @@ test("P1b/R3-M3: a failed remote emulator stop is surfaced and the ownership rec
   assert.equal(f.calls().filter((x) => x.emu).length, 2, "two emu kill attempts: the first failure did not discard ownership");
   assert.equal(existsSync(join(f.dir, "emuup")), false);
   await assert.rejects(h.stopEmulator(id), { code: "NOT_OURS" });
+});
+
+// ---- P1b final round (owner option A): M2 persisted unresolved launch, M3 confirmed emulator exit, M5 canonical layout ----
+const sshHostFor = (f, extra = {}) => ({ host: "ssh:mediapp", sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, ...extra });
+
+test("P1b/final-M2: a lost detached launch is persisted per target: shutdown() does not report stopped, createDeviceHost keeps the instance, only verifyRecovery() clears it", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("fin-m2");
+  f.flag("cimdrop");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  try {
+    const h = createDeviceHost(sshHostFor(f));
+    await assert.rejects(h.listDevices(), { code: "TRANSPORT_LOST" });
+    assert.equal(h.poisoned, true);
+    await new Promise((r) => setTimeout(r, 2000)); // the late server shows up
+    // same-snapshot shutdown: kill-server works and the port is stably empty, yet the lost launch is still unresolved
+    await assert.rejects(h.shutdown(), { code: "SHUTDOWN_UNCONFIRMED" });
+    assert.equal(f.listening(), false, "the late server WAS stopped (cleanup still runs)");
+    assert.equal(h.poisoned, true);
+    assert.equal(createDeviceHost(sshHostFor(f)), h, "the unresolved instance is not replaced");
+    // the flag is per target, not per object: a second object for the same machine is fenced too
+    await assert.rejects(new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH } }).listDevices(), { code: "HOST_POISONED" });
+    rmSync(join(f.dir, "cimdrop"));
+    assert.deepEqual(await h.verifyRecovery(), { recovered: true });
+    assert.equal(h.poisoned, false);
+    assert.equal(createDeviceHost(sshHostFor(f)), h);
+    assert.equal((await h.listDevices()).length, 1, "trusted again: starts a fresh detached server");
+    assert.deepEqual(await h.shutdown(), { stopped: true });
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
+});
+
+test("P1b/final-M3a: `emu kill` exiting 0 is not enough: stopEmulator confirms the emulator left `adb devices`, else keeps ownership (and the ssh client)", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("fin-m3a");
+  const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+  const { id } = await h.bootEmulator("vs_x", { timeoutMs: 20000, pollMs: 100 });
+  f.flag("emustuck"); // the console accepts the connection, exits 0, but the emulator keeps running
+  await assert.rejects(h.stopEmulator(id), (e) => e.code === "EMU_STOP_FAILED" && /still listed/.test(e.message));
+  assert.equal(existsSync(join(f.dir, "emuup")), true, "remote emulator still running");
+  rmSync(join(f.dir, "emustuck"));
+  await h.stopEmulator(id); // ownership was kept, so the retry reaches emu kill and now it really exits
+  assert.equal(existsSync(join(f.dir, "emuup")), false);
+  await assert.rejects(h.stopEmulator(id), { code: "NOT_OURS" });
+});
+
+test("P1b/final-M3b: a failed boot whose remote stop is unconfirmed keeps ownership and poisons; stopEmulator + verifyRecovery then recover", async () => {
+  resetDeviceHostRegistry();
+  const f = detachedSsh("fin-m3b");
+  f.flag("bootstuck"); f.flag("emustuck");
+  const errs = []; const orig = console.error; console.error = (...x) => errs.push(x.join(" "));
+  const h = new SshDeviceHost("mediapp", { sdkRoot: "C:\\Sdk", sshBin: f.bin, env: { PATH: process.env.PATH }, emuExitBudgetMs: 1500 });
+  try {
+    const err = await h.bootEmulator("vs_x", { timeoutMs: 3000, pollMs: 100 }).then(() => null, (e) => e);
+    assert.equal(err?.code, "BOOT_TIMEOUT");
+    assert.equal(h.poisoned, true, "stop unconfirmed: the host is poisoned, not silently clean");
+    assert.match(err.ownedEmulatorId ?? "", /^dev_/);
+    assert.ok(errs.some((e) => /boot failed and the remote emulator stop is unconfirmed/.test(e)));
+    assert.equal(existsSync(join(f.dir, "emuup")), true);
+    await assert.rejects(h.verifyRecovery(), { code: "RECOVERY_UNCONFIRMED" }); // the emulator is still there
+    rmSync(join(f.dir, "emustuck"));
+    await h.stopEmulator(err.ownedEmulatorId); // owner-side cleanup path stays reachable while poisoned
+    assert.equal(existsSync(join(f.dir, "emuup")), false);
+    assert.deepEqual(await h.verifyRecovery(), { recovered: true });
+    assert.equal(h.poisoned, false);
+  } finally { console.error = orig; resetDeviceHostRegistry(); }
+});
+
+test("P1b/final-M5: isVsLayout uses the installer's canonical comparison (a .vibesquad link to a strict child of the profile counts; links that leave it do not)", () => {
+  const mk = (n) => { const home = join(tmp, n); mkdirSync(home, { recursive: true }); return home; };
+  // .vibesquad is a link to a strict child of the profile: the real sdk path under the link target IS the VS layout
+  const h1 = mk("m5a"); mkdirSync(join(h1, "data", "vs", "android-sdk"), { recursive: true });
+  symlinkSync(join(h1, "data", "vs"), join(h1, ".vibesquad"));
+  assert.equal(mod.isVsLayout(join(h1, "data", "vs", "android-sdk"), h1), true, "real path through the link");
+  assert.equal(mod.isVsLayout(join(h1, ".vibesquad", "android-sdk"), h1), true, "path through the link");
+  // sdk root is itself a link out of .vibesquad: not the VS layout
+  const h2 = mk("m5b"); const out2 = join(tmp, "m5b-out"); mkdirSync(out2, { recursive: true }); mkdirSync(join(h2, ".vibesquad"), { recursive: true });
+  symlinkSync(out2, join(h2, ".vibesquad", "android-sdk"));
+  assert.equal(mod.isVsLayout(join(h2, ".vibesquad", "android-sdk"), h2), false);
+  // .vibesquad itself links outside the profile: not a trusted root (installer refuses it too)
+  const h3 = mk("m5c"); const out3 = join(tmp, "m5c-out"); mkdirSync(join(out3, "android-sdk"), { recursive: true });
+  symlinkSync(out3, join(h3, ".vibesquad"));
+  assert.equal(mod.isVsLayout(join(h3, ".vibesquad", "android-sdk"), h3), false);
+  assert.equal(mod.isVsLayout(join(out3, "android-sdk"), h3), false);
+  // plain layout still fine; unrelated path still not
+  const h4 = mk("m5d");
+  assert.equal(mod.isVsLayout(join(h4, ".vibesquad", "android-sdk"), h4), true);
+  assert.equal(mod.isVsLayout("/opt/android-sdk", h4), false);
 });

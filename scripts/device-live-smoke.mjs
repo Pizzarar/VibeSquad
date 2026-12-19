@@ -60,7 +60,7 @@ if (!process.argv.includes("--no-boot") && pr.accel.usable) {
     const secs = ((Date.now() - tb) / 1000).toFixed(1);
     const bc = await host.shell(emu.id, ["getprop", "sys.boot_completed"]);
     log(`BOOT ${avd}: sys.boot_completed=${bc.stdout.trim()} boot_seconds=${secs}`);
-    check(`boot ${avd} headless (-no-window -no-audio) to sys.boot_completed=1`, bc.stdout.trim() === "1", `${secs}s`);
+    check(`boot ${avd} headless (-no-window -no-audio) to sys.boot_completed=1 (query exit 0)`, bc.code === 0 && bc.stdout.trim() === "1", `${secs}s code=${bc.code}`);
   } catch (e) { check(`boot ${avd}`, false, `${e.code}: ${e.message}`); }
 } else {
   log(pr.accel.usable ? "boot skipped (--no-boot)" : `boot smoke pending WHPX (accel-check: ${JSON.stringify(pr.accel)})`);
@@ -116,12 +116,11 @@ finally {
     log("remote emulator/qemu processes after stop:\n" + (emuProcs || "(none)"));
     check("emulator stopped (query succeeded, no qemu/emulator process left)", q.code === 0 && emuProcs === "", q.code === 0 ? "" : `process query failed (code ${q.code}): ${String(q.stderr).slice(0, 120)}`);
   }
-  // kill OUR adb server (port 5137 only), then prove the port is empty.
-  const k = await adbRaw(adb, ["kill-server"]).done;
-  check("adb kill-server exited 0", k.code === 0 && !k.sig, `code=${k.code} sig=${k.sig ?? ""}`);
-  await sleep(1500);
+  // Stop OUR adb server (port 5137 only) through the host's own lifecycle (host.shutdown(): kill-server + stable-empty proof), then re-prove the port is empty independently.
+  try { const sd = await host.shutdown(); check("host.shutdown() confirmed the adb server stopped", sd?.stopped === true); }
+  catch (e) { check("host.shutdown() confirmed the adb server stopped", false, `${e.code}: ${e.message}`); }
   const end = await listeners(PORT);
-  log(`after kill-server, listeners on :${PORT}:`, JSON.stringify(end));
+  log(`after host.shutdown(), listeners on :${PORT}:`, JSON.stringify(end));
   check(`no listener left on ${PORT} (query succeeded)`, end.code === 0 && end.addrs.length === 0, end.code === 0 ? "" : `listener query failed (code ${end.code})`);
   const rem = await adbProcs().catch(() => null);
   check("no adb.exe process left (query succeeded)", rem !== null && rem === "", rem === null ? "process query failed" : rem);

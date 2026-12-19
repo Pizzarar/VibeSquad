@@ -9,13 +9,13 @@
 // Implemented phone pane device host — Thanks to scrcpy by Genymobile (Romain Vimont).
 import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
-import { createReadStream, createWriteStream, existsSync, lstatSync, readFileSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync } from "node:fs";
+import { createReadStream, createWriteStream, existsSync, lstatSync, readFileSync, mkdirSync, readdirSync, renameSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve, sep as PSEP } from "node:path";
+import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 import { killTree } from "./proc-tree.mjs";
-import { isVsLayout, vsAvdEnv } from "./device-host.mjs"; // ONE AVD env shared by install, probe and the local DeviceHost
+import { DeviceHostError, isUnderVsRoot, isVsLayout, realpathThroughMissing as hostRealpathThroughMissing, resolveVsRoot, vsAvdEnv } from "./device-host.mjs"; // ONE AVD env and ONE canonical-path comparison shared by install, probe and the local DeviceHost
 
 const SCRCPY_VER = "v5.1";
 const GH = "https://github.com";
@@ -219,30 +219,27 @@ export async function probe(ctx) {
 }
 
 // ---------- install ----------
-/** Real path of `p`: realpath of its longest existing ancestor plus the not-yet-existing tail. A dangling link is refused (mkdir would write through it). */
-function realpathThroughMissing(p) {
-  let cur = resolve(p); const rest = [];
-  for (;;) {
-    try { const r = realpathSync(cur); return rest.length ? join(r, ...rest.reverse()) : r; }
-    catch (e) {
-      if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") throw new SetupError("PATH_UNRESOLVABLE", `cannot resolve ${cur}: ${e?.code ?? e?.message}`);
-      let isLink = false; try { isLink = lstatSync(cur).isSymbolicLink(); } catch { /* absent */ }
-      if (isLink) throw new SetupError("PATH_OUTSIDE_VSHOME", `${cur} is a dangling symlink; refusing to write through it`);
-      const par = dirname(cur);
-      if (par === cur) return cur;
-      rest.push(basename(cur)); cur = par;
-    }
-  }
-}
+/** The installer, probe and local DeviceHost share ONE canonical comparison (device-host.mjs: resolveVsRoot / realpathThroughMissing / isUnderVsRoot); its errors are re-thrown as SetupError with the same code. */
+const asSetupError = (fn) => { try { return fn(); } catch (e) { if (e instanceof DeviceHostError) throw new SetupError(e.code, e.message); throw e; } };
+const realpathThroughMissing = (p) => asSetupError(() => hostRealpathThroughMissing(p));
 /** Local writes must land under the real ~/.vibesquad: every existing ancestor is realpath'd, so a symlink that leaves the root (or an env override outside it) is refused BEFORE anything is written. */
 export function assertWithinVsHome(ctx, dest, what = "destination") {
   mkdirSync(ctx.vsHome, { recursive: true });
-  const root = realpathSync(ctx.vsHome);
-  // A symlinked ~/.vibesquad must not become the trusted root: it has to resolve inside the (real) profile directory.
-  const profile = realpathSync(ctx.home);
-  if (!root.startsWith(profile + PSEP)) throw new SetupError("PATH_OUTSIDE_VSHOME", `${ctx.vsHome} resolves to ${root}, not a strict child of the profile ${profile}; refusing to treat it as the install root`);
+  // A symlinked ~/.vibesquad must not become the trusted root: it has to resolve to a strict child of the (real) profile directory.
+  const { root } = asSetupError(() => resolveVsRoot(ctx.home));
   const real = realpathThroughMissing(dest);
-  if (real !== root && !real.startsWith(root + PSEP)) throw new SetupError("PATH_OUTSIDE_VSHOME", `${what} ${dest} resolves to ${real}, outside ${root}; refusing to write there`);
+  if (!isUnderVsRoot(real, root)) throw new SetupError("PATH_OUTSIDE_VSHOME", `${what} ${dest} resolves to ${real}, outside ${root}; refusing to write there`);
+}
+/** `sdkmanager --licenses` writes into <sdkRoot>/licenses: the dir AND every existing entry in it must be a real file/dir under ~/.vibesquad (no symlinks, nothing resolving outside), else it would write through the link. */
+export function assertLicensesSafe(ctx, dir) {
+  assertWithinVsHome(ctx, dir, "SDK licenses dir");
+  let names = [];
+  try { names = readdirSync(dir); } catch (e) { if (e?.code === "ENOENT") return; throw new SetupError("PATH_UNRESOLVABLE", `cannot read ${dir}: ${e?.code ?? e?.message}`); }
+  for (const n of names) {
+    const f = join(dir, n);
+    if (lstatSync(f).isSymbolicLink()) throw new SetupError("PATH_OUTSIDE_VSHOME", `${f} is a symlink inside the SDK licenses dir; refusing to run sdkmanager --licenses (it would write through it)`);
+    assertWithinVsHome(ctx, f, "SDK license file");
+  }
 }
 const tmpName = (p) => `${p}-${randomBytes(4).toString("hex")}`;
 
@@ -355,7 +352,7 @@ export async function installLocalSdk(ctx) {
   if (!(await ctx.exists(t.emulator))) needPkgs.push("emulator");
   if (!(await ctx.exists(join(t.sdkRoot, ...PINS.systemImage.split(";"), "system.img")))) needPkgs.push(PINS.systemImage);
   if (needPkgs.length) {
-    assertWithinVsHome(ctx, join(t.sdkRoot, "licenses"), "SDK licenses dir"); // sdkmanager --licenses writes here; a symlink out is refused
+    assertLicensesSafe(ctx, join(t.sdkRoot, "licenses")); // sdkmanager --licenses writes here; a symlinked dir or license file is refused
     const lic = await sm(["--licenses"], { input: "y\n".repeat(40), timeoutMs: 120_000 });
     if (lic.code !== 0) throw new SetupError("LICENSE_FAILED", `sdkmanager --licenses failed: ${lic.stderr.trim().slice(0, 200)}`);
     const r = await sm(needPkgs);

@@ -11,9 +11,9 @@
 import { spawn } from "node:child_process";
 import net from "node:net";
 import { randomBytes, randomInt } from "node:crypto";
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { endianness, homedir } from "node:os";
-import { isAbsolute, join, resolve as resolvePath, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve as resolvePath, sep } from "node:path";
 import { killTree } from "./proc-tree.mjs"; // process-group (POSIX) / taskkill /T (win32) tree kill, reused
 
 const OUT_CAP = 4 * 1024 * 1024;
@@ -69,10 +69,33 @@ export function vsAvdEnv(home = homedir()) {
   const userHome = join(home, ".vibesquad", "android-user");
   return { ANDROID_USER_HOME: userHome, ANDROID_AVD_HOME: join(userHome, "avd") };
 }
-/** True when `sdkRoot` is inside <home>/.vibesquad (the VS-managed layout, as opposed to e.g. Android Studio's SDK). */
+/** Real path of `p`: realpath of its longest existing ancestor plus the not-yet-existing tail. A dangling link is refused (a write would go through it). */
+export function realpathThroughMissing(p) {
+  let cur = resolvePath(p); const rest = [];
+  for (;;) {
+    try { const r = realpathSync(cur); return rest.length ? join(r, ...rest.reverse()) : r; }
+    catch (e) {
+      if (e?.code !== "ENOENT" && e?.code !== "ENOTDIR") throw new DeviceHostError("PATH_UNRESOLVABLE", `cannot resolve ${cur}: ${e?.code ?? e?.message}`);
+      let isLink = false; try { isLink = lstatSync(cur).isSymbolicLink(); } catch { /* absent */ }
+      if (isLink) throw new DeviceHostError("PATH_OUTSIDE_VSHOME", `${cur} is a dangling symlink; refusing to write through it`);
+      const par = dirname(cur);
+      if (par === cur) return cur;
+      rest.push(basename(cur)); cur = par;
+    }
+  }
+}
+/** The canonical trusted root: the real <home>/.vibesquad, which must be a STRICT child of the real profile directory. Shared by the installer and isVsLayout. */
+export function resolveVsRoot(home = homedir()) {
+  const profile = realpathThroughMissing(home);
+  const root = realpathThroughMissing(join(home, ".vibesquad"));
+  if (!root.startsWith(profile + sep)) throw new DeviceHostError("PATH_OUTSIDE_VSHOME", `${join(home, ".vibesquad")} resolves to ${root}, not a strict child of the profile ${profile}; refusing to treat it as the install root`);
+  return { profile, root };
+}
+export const isUnderVsRoot = (real, root) => real === root || real.startsWith(root + sep);
+/** True when `sdkRoot` really lives inside the VS-managed ~/.vibesquad: the same canonical (realpath) comparison the installer enforces, so a `.vibesquad` link to a strict child of the profile is recognized and an sdkRoot symlinked out of it is not. */
 export function isVsLayout(sdkRoot, home = homedir()) {
-  const root = join(home, ".vibesquad") + sep;
-  return typeof sdkRoot === "string" && (resolvePath(sdkRoot) + sep).startsWith(root);
+  if (typeof sdkRoot !== "string") return false;
+  try { return isUnderVsRoot(realpathThroughMissing(sdkRoot), resolveVsRoot(home).root); } catch { return false; }
 }
 function scrubbedDeviceEnv(base = process.env, extra = {}) {
   const keep = ["PATH", "HOME", "USER", "LANG", "TMPDIR", "TEMP", "TMP", "SystemRoot", "USERPROFILE", "ANDROID_SDK_ROOT", "ANDROID_HOME", "ANDROID_AVD_HOME", "ANDROID_USER_HOME", "JAVA_HOME", "DISPLAY"];
@@ -204,6 +227,7 @@ function lostCheck(r, viaSsh, what) {
   if (r.signal || (viaSsh && r.code === 255)) throw new DeviceHostError("TRANSPORT_LOST", `connection to ${what} lost (${r.signal ? `signal ${r.signal}` : "exit 255"}); the command's outcome is unknown`);
   return r;
 }
+const EMU_EXIT_POLL_MS = 500, EMU_EXIT_BUDGET_MS = 10_000; // after `emu kill` exits 0, the emulator must actually leave `adb devices` within this long
 const STOP_POLL_MS = 300, STOP_STABLE = 3, STOP_BUDGET_MS = 14_000; // failed-start / shutdown: port + launch must stay empty this long
 const FORWARD_SETTLE_MS = 300; // a forward whose answer we never saw may still land; re-check after this long
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -212,11 +236,11 @@ const FORWARD_PORT_MIN = 20000, FORWARD_PORT_MAX = 60000;
 const DEVICE_SPEC_RE = /^localabstract:[A-Za-z0-9_.-]+$/;
 
 // Per-machine state shared by every host object for the same target ("local" / "ssh:<alias>"): the boot queue and the
-// console ports we handed out. A second object for the same machine therefore cannot race the first.
+// console ports we handed out, plus `unresolved` (a detached adb launch whose outcome was lost: stays set until verifyRecovery succeeds). A second object for the same machine therefore cannot race the first.
 const targetStates = new Map();
 function stateFor(key) {
   let st = targetStates.get(key);
-  if (!st) { st = { chain: Promise.resolve(), ports: new Set() }; targetStates.set(key, st); }
+  if (!st) { st = { chain: Promise.resolve(), ports: new Set(), unresolved: false }; targetStates.set(key, st); }
   return st;
 }
 const hostRegistry = new Map();
@@ -230,11 +254,13 @@ class BaseHost {
   #children = new Map(); // id -> emulator child we started
   #forwards = new Map(); // id -> Set of local ports we created
   /** `t` is the private transport: { run(file,args,opts), spawn(file,args), stage(localPath, fn), sdkPaths({timeoutMs}), portFree(p) }. */
-  constructor(targetKey, t, serverPort = DEFAULT_ADB_SERVER_PORT, { forwardTimeoutMs = DEFAULT_ADB_TIMEOUT_MS } = {}) { this.targetKey = targetKey; this.#t = t; this.#state = stateFor(targetKey); this.#serverPort = serverPort; this.#fwdTimeout = forwardTimeoutMs; }
-  #fwdTimeout;
+  constructor(targetKey, t, serverPort = DEFAULT_ADB_SERVER_PORT, { forwardTimeoutMs = DEFAULT_ADB_TIMEOUT_MS, emuExitBudgetMs = EMU_EXIT_BUDGET_MS } = {}) { this.targetKey = targetKey; this.#t = t; this.#state = stateFor(targetKey); this.#serverPort = serverPort; this.#fwdTimeout = forwardTimeoutMs; this.#emuExitBudget = emuExitBudgetMs; }
+  #fwdTimeout; #emuExitBudget;
+  #unconfirmedEmus = new Set(); // ids whose remote stop could not be confirmed after a failed boot: ownership is kept
   #serverPort; #running = false; #stopping = 0; #startP = null; #chain = Promise.resolve(); #ops = 0; #poisoned = false;
-  get poisoned() { return this.#poisoned; }
-  #guard() { if (this.#poisoned) throw new DeviceHostError("HOST_POISONED", `device host ${this.targetKey} was poisoned after a failed loopback rollback; recreate it`); }
+  /** Poisoned, or a lost detached launch is still unresolved for this target: both need verifyRecovery() before the host is trusted (or replaced) again. */
+  get poisoned() { return this.#poisoned || this.#state.unresolved; }
+  #guard() { if (this.poisoned) throw new DeviceHostError("HOST_POISONED", `device host ${this.targetKey} was poisoned after a failed loopback rollback; recreate it`); }
 
   #idFor(serial) {
     let id = this.#bySerial.get(serial);
@@ -312,12 +338,13 @@ class BaseHost {
     } catch (e) {
       // A failed or aborted startup may still have launched (or may yet launch) a server that outlives us: stop it and
       // prove the port stably empty BEFORE this op finishes, else poison. Port 5137 is VS-reserved, so a wildcard server found there is stopped too.
+      if (launchUnknown) this.#state.unresolved = true; // persisted on the host (per target): survives this op, shutdown() and createDeviceHost()
       const confirmed = await this.#stopAndConfirm(adb, "failed adb server startup");
       if (launchUnknown && confirmed) {
         // We never learned whether the detached launch happened (ssh dropped / timed out mid-request); an empty port now proves
         // nothing about a launch that may still land, so the outcome is UNPROVEN: poison until the owner verifies the box.
         this.#poisoned = true;
-        console.error(`[device-host] POISONED ${this.targetKey}: the detached adb launch's outcome is unknown (connection lost mid-request); run adb -P ${this.#serverPort} kill-server on the device host, then recreate the host`);
+        console.error(`[device-host] POISONED ${this.targetKey}: the detached adb launch's outcome is unknown (connection lost mid-request); run adb -P ${this.#serverPort} kill-server on the device host, then call verifyRecovery()`);
       }
       throw e;
     }
@@ -360,11 +387,64 @@ class BaseHost {
     });
   }
   async #shutdownOp() {
-    {
-      const adb = (await this.#t.sdkPaths({ timeoutMs: 20_000 })).adb;
-      if (await this.#stopAndConfirm(adb, "shutdown")) { this.#running = false; this.#forwards.clear(); return { stopped: true }; }
-      throw new DeviceHostError("SHUTDOWN_UNCONFIRMED", `could not confirm the adb server on port ${this.#serverPort} stopped`);
+    const adb = (await this.#t.sdkPaths({ timeoutMs: 20_000 })).adb;
+    if (await this.#stopAndConfirm(adb, "shutdown")) {
+      this.#running = false; this.#forwards.clear();
+      // An empty port right after a lost launch proves nothing (the launch may still land): same snapshots, same non-answer.
+      if (this.#state.unresolved) throw new DeviceHostError("SHUTDOWN_UNCONFIRMED", `a detached adb launch on ${this.targetKey} has an unknown outcome; the port is empty now but that does not prove it stays stopped. Verify/kill on the device host, then call verifyRecovery()`);
+      return { stopped: true };
     }
+    throw new DeviceHostError("SHUTDOWN_UNCONFIRMED", `could not confirm the adb server on port ${this.#serverPort} stopped`);
+  }
+  /**
+   * The only way out of poisoned / unresolved-launch: a fresh kill-server + stable-empty proof (same as shutdown) AND every
+   * emulator whose remote stop was unconfirmed is gone from `adb devices`. Meant to be called AFTER the owner has verified or killed
+   * on the device host; success clears the poison and the persisted unresolved flag on this host, failure keeps both.
+   */
+  verifyRecovery() {
+    this.#stopping++;
+    return this.#enqueue(async () => {
+      try {
+        const adb = (await this.#t.sdkPaths({ timeoutMs: 20_000 })).adb;
+        for (const id of [...this.#unconfirmedEmus]) {
+          const serial = this.#byId.get(id);
+          if (!serial || !(await this.#emuGone(adb, serial))) throw new DeviceHostError("RECOVERY_UNCONFIRMED", `emulator ${id} (booted by this host) is still present or cannot be queried; stop it on the device host first`);
+        }
+        if (!(await this.#stopAndConfirm(adb, "recovery verify"))) throw new DeviceHostError("RECOVERY_UNCONFIRMED", `could not confirm the adb server on port ${this.#serverPort} stopped; host stays poisoned`);
+        for (const id of this.#unconfirmedEmus) { const c = this.#children.get(id); if (c && alive(c)) killTree(c.pid, { sync: true }); this.#children.delete(id); const sr = this.#byId.get(id); if (sr) this.#state.ports.delete(Number(sr.slice("emulator-".length))); }
+        this.#unconfirmedEmus.clear();
+        this.#poisoned = false; this.#state.unresolved = false; this.#running = false; this.#forwards.clear();
+        return { recovered: true };
+      } finally { this.#stopping--; }
+    });
+  }
+  /** True once `serial` has stayed out of `adb devices` for two consecutive reads within the exit budget (raw read on OUR port; never throws). */
+  async #emuGone(adb, serial) {
+    const until = Date.now() + this.#emuExitBudget;
+    let absent = 0;
+    for (;;) {
+      try {
+        const r = await this.#t.run(adb, ["-P", String(this.#serverPort), "devices"], { timeoutMs: 10_000 });
+        if (r.code === 0 && !r.stdout.split(/\r?\n/).some((l) => l.trim().split(/\s+/)[0] === serial)) { if (++absent >= 2) return true; }
+        else absent = 0;
+      } catch { absent = 0; }
+      if (Date.now() >= until) return false;
+      await sleep(Math.min(EMU_EXIT_POLL_MS, Math.max(1, until - Date.now())));
+    }
+  }
+  /** Ask the remote emulator on `serial` to exit and CONFIRM it left `adb devices` (the console can exit 0 while rejecting the command). -> {ok, cause} */
+  async #remoteStop(serial, timeoutMs) {
+    let r = null, cause = "";
+    try {
+      // A poisoned host must not start/ensure a server: talk straight to whatever is on our port.
+      const adb = (await this.#t.sdkPaths({ timeoutMs: 15_000 })).adb;
+      if (this.#stopping > 0) throw new DeviceHostError("HOST_SHUTTING_DOWN", "a shutdown is pending");
+      if (this.poisoned) r = await this.#t.run(adb, ["-P", String(this.#serverPort), "-s", serial, "emu", "kill"], { timeoutMs });
+      else r = await this.#adb(["-s", serial, "emu", "kill"], { timeoutMs });
+      if (r.code === 0 && !(await this.#emuGone(adb, serial))) cause = "the emulator is still listed after emu kill exited 0 (the console may have rejected it)";
+      else if (r.code !== 0) cause = `exit ${r.code}`;
+    } catch (e) { cause = `${e?.code ?? "ERROR"}: ${this.#redact(e?.message)}`; }
+    return { ok: !cause, cause };
   }
   /** Fail closed: every listener on `port` must be loopback; no visible listener is also a refusal (cannot confirm). */
   async #assertLoopbackListener(port, what, timeoutMs) {
@@ -541,16 +621,28 @@ class BaseHost {
         await sleep(Math.max(0, Math.min(pollMs, left())));
       }
     } catch (e) {
-      // Cleanup may run past the deadline by at most its own bounded steps (killTree is sync; emu kill <= 5s).
+      // Cleanup may run past the deadline by at most its own bounded steps (killTree is sync; emu kill <= 5s, plus the bounded exit poll).
+      let keepOwnership = false;
       if (child) {
         const stillOurs = alive(child);
-        killTree(child.pid, { sync: true }); // only OUR child handle
-        // Local: killing our own child process (above) is the stop. Over ssh the local child is only the ssh client, so ask the
-        // remote emulator on our port to exit, but only if we saw OUR emulator register there while OUR child was alive.
-        if (this.#t.remote && registered && stillOurs) { try { await this.#adb(["-s", serialFor(), "emu", "kill"], { timeoutMs: 5000 }); } catch {} }
+        // Local: killing our own child process is the stop. Over ssh the local child is only the ssh client, so ask the remote
+        // emulator on our port to exit, but only if we saw OUR emulator register there while OUR child was alive, and CONFIRM it
+        // left `adb devices`. An unconfirmed stop keeps the ssh client, the ownership record and the console port reserved, and poisons the host.
+        if (this.#t.remote && registered && stillOurs) {
+          const stop = await this.#remoteStop(serialFor(), 5000);
+          if (!stop.ok) {
+            keepOwnership = true;
+            this.#poisoned = true; this.#unconfirmedEmus.add(id);
+            console.error(`[device-host] POISONED ${this.targetKey}: boot failed and the remote emulator stop is unconfirmed (${stop.cause}); stop it on the device host, then call verifyRecovery()`);
+            if (e && typeof e === "object") e.ownedEmulatorId = id; // stopEmulator(id) can retry
+          }
+        }
+        if (!keepOwnership) killTree(child.pid, { sync: true }); // only OUR child handle
       }
-      if (id) this.#children.delete(id);
-      if (port !== null) this.#state.ports.delete(port);
+      if (!keepOwnership) {
+        if (id) this.#children.delete(id);
+        if (port !== null) this.#state.ports.delete(port);
+      }
       if (e instanceof DeviceHostError && e.code === "ETIMEDOUT") throw timeout(); // any inner timeout is a boot timeout
       throw e;
     }
@@ -572,17 +664,11 @@ class BaseHost {
       // have exited and another emulator could have taken the port; the window is a few ms and only the owner's own emulators
       // run on that box. A failed console kill is NOT success: the ownership record and our ssh client are kept (killing the
       // ssh client would not stop the remote emulator and would orphan it) and the error is surfaced; a retry can still work.
-      let r = null, cause = "";
-      try {
-        // A poisoned host must not start/ensure a server: talk straight to whatever is on our port.
-        if (this.#poisoned) r = await this.#t.run((await this.#t.sdkPaths({ timeoutMs: 15_000 })).adb, ["-P", String(this.#serverPort), "-s", serial, "emu", "kill"], { timeoutMs: 15_000 });
-        else r = await this.#adb(["-s", serial, "emu", "kill"], { timeoutMs: 15_000 });
-      } catch (e) { cause = `${e?.code ?? "ERROR"}: ${this.#redact(e?.message)}`; }
-      if (!r || r.code !== 0) throw new DeviceHostError("EMU_STOP_FAILED", `remote emulator stop not confirmed (${cause || `exit ${r?.code}`}); ownership kept, retry stopEmulator or stop it on the device host`);
-      await sleep(500);
+      const stop = await this.#remoteStop(serial, 15_000);
+      if (!stop.ok) throw new DeviceHostError("EMU_STOP_FAILED", `remote emulator stop not confirmed (${stop.cause}); ownership kept, retry stopEmulator or stop it on the device host`);
     }
     if (alive(child)) killTree(child.pid, { sync: true });
-    this.#children.delete(id);
+    this.#children.delete(id); this.#unconfirmedEmus.delete(id);
     this.#state.ports.delete(Number(serial.slice("emulator-".length)));
   }
 
@@ -733,7 +819,7 @@ function sshTransport(alias, config, stageRoot, serverPort) {
 
 export class LocalDeviceHost extends BaseHost {
   kind = "local";
-  constructor(config = {}) { const port = resolveServerPort(config); super("local", localTransport(config, port), port, { forwardTimeoutMs: config.forwardTimeoutMs }); }
+  constructor(config = {}) { const port = resolveServerPort(config); super("local", localTransport(config, port), port, { forwardTimeoutMs: config.forwardTimeoutMs, emuExitBudgetMs: config.emuExitBudgetMs }); }
 }
 
 export class SshDeviceHost extends BaseHost {
@@ -746,7 +832,7 @@ export class SshDeviceHost extends BaseHost {
       if (!STAGE_RE.test(stage) || stage.split("\\").includes("..")) throw new DeviceHostError("BAD_STAGE", "VS_DEVICE_REMOTE_STAGE must be an absolute Windows path like C:\\VsStage (letters, digits, . _ - only, no spaces)");
     }
     const port = resolveServerPort(config);
-    super(`ssh:${alias}`, sshTransport(alias, config, stage, port), port, { forwardTimeoutMs: config.forwardTimeoutMs });
+    super(`ssh:${alias}`, sshTransport(alias, config, stage, port), port, { forwardTimeoutMs: config.forwardTimeoutMs, emuExitBudgetMs: config.emuExitBudgetMs });
     this.alias = alias;
   }
 }
@@ -761,7 +847,7 @@ export function createDeviceHost(config = {}) {
   const spec = String(config.host ?? env.VS_DEVICE_HOST ?? "local").trim() || "local";
   const cfg = { ...config, sdkRoot: config.sdkRoot ?? env.VS_DEVICE_SDK_ROOT ?? undefined, remoteStage: config.remoteStage ?? env.VS_DEVICE_REMOTE_STAGE ?? undefined };
   let host = hostRegistry.get(spec);
-  if (host && !host.poisoned) return host; // a poisoned host is replaced by a fresh one
+  if (host) return host; // a poisoned / unresolved host is NOT replaced: only a successful host.verifyRecovery() makes it trusted again
   if (spec === "local") host = new LocalDeviceHost(cfg);
   else if (spec.startsWith("ssh:")) host = new SshDeviceHost(spec.slice(4), cfg);
   else throw new DeviceHostError("BAD_HOST", `VS_DEVICE_HOST must be local or ssh:<alias>, got "${spec}"`);
