@@ -813,14 +813,26 @@ test('reviewToolRefusal 1219C-G grok r4 H1: the read-only git path cannot be wri
     `echo sh | xargs -icat cat -c 'chmod 755 ${shim}'`, `echo sh | xargs --replace=cat cat -c 'chmod 755 ${shim}'`,
     `echo chmod | xargs -I{} {} 755 ${shim}`, `echo ${shim} | xargs ${out}/cat`, `find ${gen} -exec dd of={} \\;`,
     `find ${gen} -exec bash -c 'chmod u+w "$1"' _ {} \\;`, `find ${gen} -execdir my-tool {} +`, `find ${gen} -exec env chmod 755 {} \\;`,
-    `find ${gen} -okdir sort -o {} \\;`]) {
+    `find ${gen} -okdir sort -o {} \\;`,
+    // r7 H1/M1: stdin words can be git's subcommand or --output= (readOnlyGitWrite sees literal words only), so git is off
+    // the wrapper allowlist, absolute or not; a Review runs git directly.
+    `printf '%s\\n' commit | xargs /usr/bin/git`, `printf '%s\\n' --output=${shim} | xargs /usr/bin/git diff`,
+    `printf '%s\\n' commit | xargs git`, 'git ls-files | xargs -n 50 git diff --stat --', `find ${out} -exec git diff --output={} \\;`]) {
     assert.match(refuse(command) ?? '', /vs review read-only: xargs and find -exec may only run read commands/, command);
+  }
+  // r7 L1: grep -O / --open-files-in-pager runs a pager; under xargs a stdin word could be that option unless `--` comes first.
+  for (const command of [`find . -exec grep -O/tmp/pager pat {} +`, `find . -exec grep -O /tmp/pager pat {} +`,
+    `find . -exec grep -nO /tmp/pager pat {} +`, `find . -exec egrep --open-files-in-pager=/tmp/pager pat {} +`,
+    `find . -exec fgrep --open /tmp/pager pat {} \\;`, `find . -exec /usr/bin/grep pat -O/tmp/pager {} +`,
+    `echo f | xargs grep -O/tmp/pager pat`, `printf '%s\\n' -O/tmp/pager | xargs grep pat`, `x=-O/tmp/p; find . -exec grep $x pat {} +`,
+    `echo -O/tmp/pager | xargs -I{} grep {} pat -- f`]) {
+    assert.match(refuse(command) ?? '', /vs review read-only: grep under xargs or find -exec/, command);
   }
   // Reads through the same forms still run.
   for (const command of [`echo ${shim} | xargs cat`, `find ${gen} -name git`, `find ${out} -exec grep -l x {} +`, 'git ls-files | xargs wc -l',
     `echo ${shim} | xargs -I{} head -n 5 {}`, `find ${out} -type f -exec sha256sum {} \\;`, `echo ${shim} | xargs /usr/bin/stat`,
-    'git ls-files | xargs -n 50 git diff --stat --', `find ${out} -name notes -exec ls -l {} +`, `printf '%s' ${shim} | xargs -0 nice wc -c`,
-    'echo a b | xargs']) {
+    `find ${out} -name notes -exec ls -l {} +`, `printf '%s' ${shim} | xargs -0 nice wc -c`,
+    'echo a b | xargs', 'git ls-files | xargs grep -n TODO --', `echo ${shim} | xargs -I{} grep -c x -- {}`, 'git diff --stat --']) {
     assert.equal(refuse(command), null, command);
   }
   // The adapter's own call protects the loaded runner's code root (~/.vibesquad/runtime live) and node.
