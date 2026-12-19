@@ -17,6 +17,7 @@ after(() => { for (const d of tmpDirs) fs.rmSync(d, { recursive: true, force: tr
 const T0 = Date.UTC(2026, 10, 24, 12);
 const MIN = 60_000;
 const MAIN = '/home/x/projects/EFI';
+const MISSING_WT = (n) => path.join(base, 'missing-root', 'worktrees', 'EFI', n); // real path that never exists on disk
 const WT = (n) => `/home/x/.vibesquad/worktrees/EFI/${n}`;
 const ev = (evs) => evs.map((e, i) => JSON.stringify({ seq: i, ...e }) + '\n').join('');
 const L = (sha, parents, ct, subject) => [sha, parents, ct, subject].join('\x1f');
@@ -26,6 +27,8 @@ const bash = (ts, command) => ({ ts, type: 'tool', phase: 'call', id: `t${ts}`, 
 // native usage: input = fresh + read + write
 const U = (ts, fresh, read, write, out) => ({ ts, type: 'usage', inputTokens: fresh + read + write, cacheReadTokens: read, cacheWriteTokens: write, outputTokens: out });
 
+const withExit = (text) => text + JSON.stringify({ seq: 99, ts: T0 + 5 * MIN, type: 'exit', code: 0 }) + '\n';
+const NOW = T0 + 5 * 86400_000;
 const run = ({ ts, cwd, profile = 'Implement - Sonnet', provider = 'claude', model = 'claude-sonnet-5-5', lane = 'usage', role = 'worker', labels = {}, input = 'do the thing', usage, tools = [], text }) => ev([
   { ts, type: 'created', provider, model, cwd, meta: { lane, role, profile, labels } },
   { ts: ts + 1000, type: 'input', text: input },
@@ -74,7 +77,7 @@ const logs = {
   'shared': run({ ts: T0 + 40 * MIN, cwd: MAIN, input: 'work order: `vs worktree create unit-s`', tools: [...Array(20).fill(cd('unit-s')), ...Array(6).fill(cd('unit-t'))], usage: [60, 0, 0, 6] }),
   's-r': reviewer({ ts: T0 + 50 * MIN, cwd: MAIN, usage: [10, 0, 0, 1], text: `${pass('d')}\n${pass('e')}` }),
   'd-impl': run({ ts: T0 + 70 * MIN, cwd: WT('unit-d'), usage: [7, 0, 0, 3] }), // override merge: no verdict at all
-  'x-impl': run({ ts: T0 + 80 * MIN, cwd: WT('unit-x'), usage: [11, 0, 0, 2] }), // abandoned, never merges
+  'x-impl': withExit(run({ ts: T0 + 80 * MIN, cwd: MISSING_WT('unit-x'), usage: [11, 0, 0, 2] })), // exited, worktree gone, never merges = abandoned
   'lead': run({ ts: T0, cwd: MAIN, role: 'lead', profile: 'Lead - Claude', usage: [1000, 0, 0, 100] }),
   'nousage': run({ ts: T0 + 90 * MIN, cwd: WT('unit-d') }), // turn with no native counts = unknown, never estimated
 };
@@ -88,7 +91,7 @@ const merges = [
 logs['s-r'] = reviewer({ ts: T0 + 50 * MIN, cwd: MAIN, usage: [10, 0, 0, 1], text: `${pass('c')}\n${pass('d')}` });
 
 test('usa-128 E1: fixture reconciles; accepted vs override vs abandoned; each usage event once', () => {
-  const u = usage(home(logs), merges);
+  const u = usage(home(logs), merges, NOW);
   const acc = u.acceptedUnitAccounting;
   assert.equal(acc.version, 1);
   const row = (name) => acc.unitRows.find((r) => r.unit === name);
@@ -106,6 +109,18 @@ test('usa-128 E1: fixture reconciles; accepted vs override vs abandoned; each us
   // shared implementer: counted once, with its primary unit, never twice
   const st = row('unit-s').roles.implement.runs + row('unit-t').roles.implement.runs;
   assert.equal(st, 1);
+  // L2: the primary unit (first worktree the run touched, unit-s) owns all of its tokens; unit-t holds none
+  assert.equal(row('unit-s').roles.implement.runs, 1);
+  assert.equal(row('unit-s').roles.implement.inputTokens, 60);
+  assert.equal(row('unit-t').roles.implement.runs, 0);
+  assert.equal(row('unit-t').roles.implement.inputTokens, 0);
+  // M2: one main-checkout reviewer verdicts both tips (unit-s, unit-t): its tokens count once, the other unit is not "missing"
+  const rs = row('unit-s'), rt = row('unit-t');
+  assert.equal(rs.roles.review.runs + rt.roles.review.runs, 1);
+  assert.equal(rs.roles.review.inputTokens + rt.roles.review.inputTokens, 10);
+  assert.equal(rs.reviewTokensMissing, false);
+  assert.equal(rt.reviewTokensMissing, false);
+  assert.equal(rs.reviewShared + rt.reviewShared, 1);
   // abandoned attempt stays in the numerator, outside the denominator
   assert.equal(acc.attempts.buckets.abandoned.roles.implement.runs, 1);
   assert.equal(acc.attempts.buckets.abandoned.roles.implement.inputTokens, 11);
@@ -136,7 +151,7 @@ test('usa-128 E1: fixture reconciles; accepted vs override vs abandoned; each us
 
 test('usa-128 E1: ledger unit rows carry the versioned role breakdown', () => {
   const h = home(logs);
-  usage(h, merges);
+  usage(h, merges, NOW);
   const rows = fs.readFileSync(path.join(h, 'runner', 'usage-ledger.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l)).filter((r) => r.kind === 'unit');
   const a = rows.find((r) => r.unit === 'unit-a');
   assert.equal(a.acct.v, 1);
@@ -198,7 +213,6 @@ test('usa-128 r2: split-inexact tokens are reported, not clamped away', () => {
 
 // usa-128 r3: real on-disk worktree dirs (liveWorktree uses existsSync) and the lane-proximity guard.
 const realWt = (h, n) => { const d = path.join(h, 'worktrees', 'EFI', n); fs.mkdirSync(d, { recursive: true }); return d; };
-const withExit = (text) => text + JSON.stringify({ seq: 99, ts: T0 + 5 * MIN, type: 'exit', code: 0 }) + '\n';
 
 test('usa-128 r3 H1: exited unmerged run in a lingering real worktree is abandoned once stale; recent stays inFlight', () => {
   const h = tmp();
@@ -232,4 +246,27 @@ test('usa-128 r3 M1/M2: main-checkout worker is never credited by lane proximity
   for (const n of ['unit-q1', 'unit-q2']) assert.equal(acc.unitRows.find((r) => r.unit === n).roles.implement?.runs ?? 0, 0); // two merges in window: no steal
   assert.equal(acc.reconcile.ok, true);
   assert.ok(acc.coverage.windowed.unassignedTokens >= 77);
+});
+
+// usa-128 r4 M1: units carry a squad (home/teams.json -> primary repo), so the lane-proximity claim path really runs.
+const REPO_ROOT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
+const squadHome = (logs) => { const h = home(logs); fs.writeFileSync(path.join(h, 'teams.json'), JSON.stringify({ teams: [{ id: 'sq', lanes: [{ id: 'usage', paths: [REPO_ROOT] }] }] })); return h; };
+
+test('usa-128 r4 M1: same squad + exactly one merge in 12h = lane-proximity claim; two merges = unassigned', () => {
+  // a reviewer: implementers also get the (stronger) lane attribution claim, which would pre-empt the proximity path
+  const logsQ = { 'q-impl': run({ ts: T0 + 30 * MIN, cwd: MAIN, labels: { team: 'sq' }, usage: [5, 0, 0, 1] }), 'q-rev': reviewer({ ts: T0, cwd: MAIN, labels: { team: 'sq' }, usage: [70, 0, 0, 7] }) };
+  const one = usage(squadHome(logsQ), [{ m: 'a', b: 'b', unit: 'unit-p', ms: T0 + 60 * MIN }], T0 + 86400_000).acceptedUnitAccounting;
+  const p = one.unitRows.find((r) => r.unit === 'unit-p');
+  assert.equal(p.squad, 'sq');
+  assert.equal(p.claimBasis['lane-proximity'], 1);
+  assert.equal(p.roles.review.inputTokens, 70);
+  const two = usage(squadHome(logsQ), [
+    { m: 'c', b: 'd', unit: 'unit-p2', ms: T0 + 120 * MIN },
+    { m: 'a', b: 'b', unit: 'unit-p', ms: T0 + 60 * MIN },
+  ], T0 + 86400_000).acceptedUnitAccounting;
+  for (const r of two.unitRows) assert.ok(!r.claimBasis['lane-proximity'], `${r.unit} must not claim when two merges are in the window`);
+  assert.ok(two.coverage.windowed.unassignedTokens >= 77);
+  // other squad's worker never crosses over
+  const other = usage(squadHome({ 'o-rev': reviewer({ ts: T0, cwd: MAIN, labels: { team: 'zz' }, usage: [70, 0, 0, 7] }) }), [{ m: 'a', b: 'b', unit: 'unit-p', ms: T0 + 60 * MIN }], T0 + 86400_000).acceptedUnitAccounting;
+  assert.ok(!other.unitRows.find((r) => r.unit === 'unit-p').claimBasis['lane-proximity']);
 });

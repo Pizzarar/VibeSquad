@@ -5364,7 +5364,7 @@ function* usageSteps({ home, since, until, git, laneCodes, usageReview, squad: s
   const mergedSrc = git ? readMergedUnits(git) : null;
   const cachedMerged = git ? mergedCache.get(git) : null;
   const routeChangedAt = git ? readRouteChangedAt(git, { head: cachedMerged?.units === mergedSrc ? cachedMerged?.head : undefined }) : readRouteChangedAtForRepo(now, { spawn: !noSyncGit });
-  const mergedRawAll = mergedSrc ? mergedSrc.map((u) => ({ ...u, lane: laneOf(u), repo: null, squad: null })) : readPooledMergedUnits(home, laneOf, now, { spawn: !noSyncGit });
+  const mergedRawAll = mergedSrc ? mergedSrc.map((u) => { const lane = laneOf(u); return { ...u, lane, repo: null, squad: (lane && laneTeams.get(lane)) || null }; }) : readPooledMergedUnits(home, laneOf, now, { spawn: !noSyncGit });
   const mergedExcluded = (mergedSrc ?? mergedRawAll).excluded ?? new Map(); // usa-54: sha -> reason, for the ledger re-fold
   const unitSquad = (u) => u.squad ?? laneTeams.get(u.lane) ?? null;
   const mergedRaw = squad ? mergedRawAll.filter((u) => unitSquad(u) === squad) : mergedRawAll;

@@ -85,6 +85,13 @@ export function buildAcceptedUnitAccounting({ agents = [], units = [], claims = 
   all.sort((x, y) => rank(x.basis) - rank(y.basis) || unitIdx.get(x.sha) - unitIdx.get(y.sha));
   const owner = new Map(); // each agent (= its usage events) goes to exactly one (unit, role)
   for (const c of all) if (!owner.has(c.agentId)) owner.set(c.agentId, c);
+  // A review run that verdicts several units' tips is counted once (owner above); the other units record it as shared coverage
+  // (reviewShared) so their review is not reported missing, without double counting its tokens.
+  const sharedReview = new Map(); // sha -> count of review runs owned by another unit
+  for (const c of all) {
+    const o = owner.get(c.agentId);
+    if (c.role === "review" && o && o.role === "review" && o.sha !== c.sha && c.basis !== "lane-window") sharedReview.set(c.sha, (sharedReview.get(c.sha) ?? 0) + 1);
+  }
 
   const statusOf = (u) => (u.tipPass === true ? "accepted" : u.tipPass === false ? (u.gated === false ? "ungated" : "override") : "unknown");
   const rows = new Map(units.map((u) => [u.sha, {
@@ -134,7 +141,7 @@ export function buildAcceptedUnitAccounting({ agents = [], units = [], claims = 
   const unitRows = [...rows.values()].map((r) => {
     const direct = zeroTok();
     for (const role of ACCOUNTING_ROLES) sumTok(direct, r.roles[role]);
-    return { ...r, roles: Object.fromEntries(ACCOUNTING_ROLES.map((k) => [k, withTotal(r.roles[k])])), direct: withTotal(direct), reviewTokensMissing: r.roles.review.runs === 0 || r.roles.review.runs === r.roles.review.unknownRuns };
+    return { ...r, roles: Object.fromEntries(ACCOUNTING_ROLES.map((k) => [k, withTotal(r.roles[k])])), direct: withTotal(direct), reviewShared: sharedReview.get(r.sha) ?? 0, reviewTokensMissing: (r.roles.review.runs === 0 || r.roles.review.runs === r.roles.review.unknownRuns) && !sharedReview.get(r.sha) };
   });
   const cohort = (pred) => {
     const sel = unitRows.filter(pred);

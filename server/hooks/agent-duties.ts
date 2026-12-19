@@ -4115,6 +4115,12 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         const bootLoggedByVs = role === "brainstorm" && (Boolean(reqLabels["vs.restarted-from"]) || env?.VS_BRIEF_INLINE === "1");
         // usa-128 E1: one pre-spawn correlation key per boot (metadata only: a label + the boot-size line, never prompt text).
         const spawnKey = `sk-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+        // Same carrier as vs.route / vs.work-id: request labels (VS create puts labels there, config.labels may be absent).
+        let spawnKeyStamped = false;
+        if (!(nextReqLabels ?? reqLabels)["vs.spawn-key"]) {
+          nextReqLabels = { ...(nextReqLabels ?? reqLabels), "vs.spawn-key": spawnKey };
+          spawnKeyStamped = changed = true;
+        }
         if (config.labels && !(config.labels as Record<string, unknown>)["vs.spawn-key"]) {
           next.labels = { ...(next.labels ?? config.labels), "vs.spawn-key": spawnKey };
           changed = true;
@@ -4133,7 +4139,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
                 brief: bootBriefChars,
                 first: firstPromptText.length,
                 ...measureFirstPromptParts(firstPromptText),
-                spawnKey: String((next.labels as Record<string, unknown> | undefined)?.["vs.spawn-key"] ?? spawnKey),
+                spawnKey: String((nextReqLabels ?? reqLabels)["vs.spawn-key"] ?? (next.labels as Record<string, unknown> | undefined)?.["vs.spawn-key"] ?? spawnKey),
               }) });
             } catch (err) {
               log(`boot-size metric write failed: ${err}`);
@@ -4375,7 +4381,7 @@ export function createPlugin(overrides: Partial<Deps> = {}) {
         return changed
           ? {
               ...request,
-              ...(nextReqLabels && ((request as any).labels || normalEvidence || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
+              ...(nextReqLabels && ((request as any).labels || normalEvidence || spawnKeyStamped || risk?.elevated && risk.tip) ? { labels: nextReqLabels } : {}),
               config: next,
               ...(envChanged ? { env: nextEnv } : {}),
             }
