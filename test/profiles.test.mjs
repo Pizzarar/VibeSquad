@@ -1068,6 +1068,7 @@ test("G1: security review line covers every tierA-security risk category (creden
     assert.ok(SECURITY_REVIEW_LINE.includes(word), word);
   }
 });
+
 test("G1: writer block is in every Implement body verbatim; security line only in Review bodies", () => {
   const byName = (n) => DEFAULT_PACK_PROFILES.find((p) => p.name === n).notes;
   assert.equal(WRITER_BLOCK.split("\n").length, 6);
@@ -1078,6 +1079,8 @@ test("G1: writer block is in every Implement body verbatim; security line only i
   for (const n of ["Review - Sonnet", "Review - Gemini"]) {
     assert.ok(byName(n).includes(SECURITY_REVIEW_LINE), n);
     assert.ok(!byName(n).includes(WRITER_BLOCK), n);
+  }
+});
 
 // idea-2834 (1219A-C3): lows-only is a PASS, and an install carrying the older hand-worded verdict line upgrades to it.
 test("Review notes state that lows-only is PASS and keep the H/M/L verdict line", () => {
