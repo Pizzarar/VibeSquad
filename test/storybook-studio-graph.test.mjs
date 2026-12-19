@@ -136,6 +136,48 @@ describe("Studio quest and dialogue graph model", () => {
     }
   });
 
+  test("delta M1: text search on a dialogue node also matches its parent dialogue (godot/sample dlg.log#start under ada's dlg.log)", () => {
+    const own = fixture.symbols["dlg.log#start"];
+    assert.equal(own.data.speaker, "npc.keeper");
+    assert.ok(!JSON.stringify(own.data).includes("npc.ada") && !own.id.includes("npc.ada"), "the child itself never names npc.ada");
+    assert.equal(fixture.symbols["dlg.log"].data.speaker, "npc.ada");
+    const query = { ...EMPTY_STUDIO_GRAPH_FILTERS, query: "npc.ada" };
+    assert.equal(studioNodeMatchesFilters(own, query, fixtureFindings), false, "no parent: no match");
+    assert.equal(studioNodeMatchesFilters(own, query, fixtureFindings, fixture.symbols["dlg.log"]), true, "parent dialogue text matches");
+    const graph = buildDialogueGraph(fixture, dialogueRootsFor(fixture, "quest.light_beacon"), fixtureFindings, query);
+    assert.ok(graph.nodes.some(node => node.id === "dlg.log#start"), graph.nodes.map(node => node.id).join());
+    const none = buildDialogueGraph(fixture, ["dlg.workshop"], fixtureFindings, { ...EMPTY_STUDIO_GRAPH_FILTERS, query: "no-such-text" });
+    assert.equal(none.nodes.length, 0, "a query nothing in the chain carries still filters everything (placeholders too)");
+  });
+
+  test("delta M2: Speaker npc.ada drill of quest.light_beacon keeps dlg.log#missing and its edge", () => {
+    const roots = dialogueRootsFor(fixture, "quest.light_beacon");
+    assert.deepEqual(roots, ["dlg.workshop"]);
+    const ada = buildDialogueGraph(fixture, roots, fixtureFindings, { ...EMPTY_STUDIO_GRAPH_FILTERS, speaker: "npc.ada" });
+    assert.deepEqual(ada.nodes.map(node => node.id + (node.missing ? " (missing)" : "")).sort(),
+      ["dlg.lens#start", "dlg.log#missing (missing)", "dlg.workshop#start"]);
+    assert.ok(ada.edges.some(edge => edge.source === "dlg.workshop#start" && edge.target === "dlg.log#missing" && edge.unresolved));
+    // dlg.log#start speaks as npc.keeper on its own, so the ada drill drops it; keeper keeps it but not workshop's placeholder.
+    const keeper = buildDialogueGraph(fixture, roots, fixtureFindings, { ...EMPTY_STUDIO_GRAPH_FILTERS, speaker: "npc.keeper" });
+    assert.deepEqual(keeper.nodes.map(node => node.id), ["dlg.log#start"]);
+  });
+
+  test("delta M2: a missing quest ref inherits its source quest's facets (godot/sample + injected unresolved refs)", () => {
+    const unresolved = (source, ref) => ({
+      source: { kind: "quest", id: source }, target: null, ref, relation: "requires-quest", status: "unresolved",
+      location: { file: `studio/narrative/quests/${source}.yaml`, pointer: "/requires/quests/9" },
+    });
+    const index = { ...fixture, edges: [...fixture.edges, unresolved("quest.light_beacon", "quest.gone"), unresolved("quest.collect_shells", "quest.lost")] };
+    const ada = buildQuestGraph(index, fixtureFindings, { ...EMPTY_STUDIO_GRAPH_FILTERS, speaker: "npc.ada" });
+    const missing = ada.nodes.filter(node => node.missing).map(node => node.id);
+    assert.deepEqual(missing, ["quest.gone"], "the giver-less collect_shells (hidden) does not leak its ref");
+    assert.ok(ada.edges.some(edge => edge.source === "quest.light_beacon" && edge.target === "quest.gone" && edge.unresolved));
+    const search = buildQuestGraph(index, fixtureFindings, { ...EMPTY_STUDIO_GRAPH_FILTERS, query: "Inspect the beacon" });
+    assert.deepEqual(search.nodes.map(node => node.id).sort(), ["quest.gone", "quest.light_beacon"]);
+    const area = buildQuestGraph(index, fixtureFindings, { ...EMPTY_STUDIO_GRAPH_FILTERS, area: "loc.cove" });
+    assert.equal(area.nodes.length, 0, "a facet the source lacks still hides its placeholder");
+  });
+
   test("facet options and filters are deterministic", () => {
     const { index, findings } = syntheticIndex();
     assert.deepEqual(studioFilterOptions(index, "act"), ["1", "2", "3"]);

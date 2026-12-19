@@ -16,6 +16,7 @@ import {
   topicOf as identityTopicOf,
 } from "./identity.ts";
 import type { PinFields } from "./pins.ts";
+import { DEMO } from "./demoFlag.ts";
 import { isRemote } from "./remoteSession.ts";
 import { mergeTeams } from "./teamsMerge.ts";
 
@@ -298,6 +299,9 @@ export async function refreshTeams(): Promise<boolean> {
   const unsettled = () => { if (!teamsSettled) scheduleSettleRetry(); return false; };
   try {
     const r = await fetch("/api/teams", { cache: "no-store" });
+    // ?demo may be served with no registry route at all (a static dist answers 404): the bundled teams are its registry.
+    // A 5xx / network error still keeps the gate and retries, in ?demo too.
+    if (DEMO && r.status === 404) { settle(); return false; }
     if (!r.ok) return unsettled();
     const data = await r.json();
     if (!Array.isArray(data?.teams)) return unsettled();
@@ -332,6 +336,8 @@ function scheduleSettleRetry(): void {
     settleRetry = null;
     if (!teamsSettled) void refreshTeams();
   }, SETTLE_RETRY_MS);
+  // Node (tests with a faked window) must not be kept alive by a retry loop; browsers have no unref.
+  (settleRetry as unknown as { unref?: () => void }).unref?.();
 }
 
 /** Drop the localStorage cache and go back to the last registry file the server sent. */

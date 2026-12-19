@@ -605,10 +605,32 @@ type StorybookViewProps = {
 export function StorybookView(props: StorybookViewProps) {
   useTeams();
   // Cold load: the Squad's mode is unknown until the registry settles; mounting EFI first fires 404 requests.
-  if (!teamsSettledNow()) return <div className="sb-root" data-testid="storybook-view"><p role="status" className="sb-notice">Loading Storybook…</p></div>;
+  if (!teamsSettledNow()) return <StorybookLoading onClose={props.onClose} />;
   return studioEnabledFor(props.projectId)
     ? <StudioWorkspace key={props.projectId} {...props} />
     : <EfiStorybookView {...props} />;
+}
+
+/** Registry not settled yet (slow or unreachable server): still a takeover you can leave with Back or Esc. */
+function StorybookLoading({ onClose }: { onClose: () => void }) {
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
+      if (document.querySelector(".modal-back, [role='dialog']")) return;
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [onClose]);
+  return (
+    <div className="sb-root" data-testid="storybook-view">
+      <header className="sb-head">
+        <button type="button" className="sb-btn sb-back" data-testid="sb-back" aria-label="Back" onClick={() => onClose()}><span className="sb-back-arrow" aria-hidden="true">←</span><span className="sb-back-text" aria-hidden="true"> Back</span></button>
+      </header>
+      <p role="status" className="sb-notice">Loading Storybook…</p>
+    </div>
+  );
 }
 
 function EfiStorybookView({ projectId, name, onClose, initial, needsYou = 0, onNeedsYou }: StorybookViewProps) {

@@ -224,6 +224,22 @@ test("a failed first registry read keeps the loading gate (no EFI requests) and 
   await ctx.close();
 });
 
+test("a registry that stays down never traps the user: Esc and Back leave the Loading takeover", { ...T, skip: unavailable }, async () => {
+  const ctx = await context(1440, { cached: false });
+  const page = await ctx.newPage();
+  await page.route((url) => url.pathname === "/api/teams", (route) =>
+    route.request().method() === "GET" ? route.fulfill({ status: 503, body: "down" }) : route.fallback());
+  for (const leave of ["Escape", "Back"]) {
+    await page.goto(origin + "/?demo=1&sb=coast");
+    await page.getByText("Loading Storybook…", { exact: true }).waitFor();
+    if (leave === "Escape") await page.keyboard.press("Escape");
+    else await page.getByTestId("sb-back").click();
+    await page.getByTestId("storybook-view").waitFor({ state: "detached", timeout: 5_000 });
+    assert.equal(new URL(page.url()).searchParams.get("sb"), null, leave);
+  }
+  await ctx.close();
+});
+
 test("the index poll resumes after a transient error without a manual Retry", { ...T, skip: unavailable }, async () => {
   const ctx = await context(1440);
   const page = await ctx.newPage();
@@ -277,6 +293,15 @@ test("round 3: dialogue text titles, outline filters, deep link round trip and c
   await page.goto(origin + "/?demo=1&sb=coast");
   const outline = page.locator(".studio-outline");
   await outline.getByRole("heading", { name: "Outline" }).waitFor();
+
+  // Delta L1: outline search matches a dialogue's child-node speakers (dlg.log is ada's; only its start node speaks as npc.keeper).
+  const topRows = () => outline.locator(".studio-outline-list > section > ul > li > .studio-outline-button").allInnerTexts();
+  const searchBox = page.getByRole("searchbox", { name: "Search outline" });
+  await searchBox.fill("npc.keeper");
+  assert.deepEqual(await topRows(), ["dlg.log"]);
+  await searchBox.fill("npc.nobody");
+  assert.deepEqual(await topRows(), []);
+  await searchBox.fill("");
 
   // A dialogue node with only `text` is titled by its text, not its key ("start").
   await outline.getByRole("button", { name: "dlg.log", exact: true }).click();

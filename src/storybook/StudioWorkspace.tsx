@@ -101,9 +101,11 @@ function buildOutline(items: Record<string, StudioNode>, flags: Record<string, S
         nested.push({ id: node.id + "#" + step.id, title: step.title || step.text || step.id });
       }
     }
+    const facets = facetsOf(node, children.get(node.id) ?? []);
     groups.get(group)?.push({
-      id: node.id, title: titleOf(node), facets: facetsOf(node, children.get(node.id) ?? []),
-      search: [node.id, titleOf(node), group, node.data.area, node.data.faction, studioFacetValue(node, "speaker"),
+      id: node.id, title: titleOf(node), facets,
+      // Speakers include a dialogue's child-node speakers (search "npc.keeper" keeps dlg.log), like the Speaker facet.
+      search: [node.id, titleOf(node), group, node.data.area, node.data.faction, ...facets.speaker,
         ...nested.flatMap(child => [child.id, child.title])].join(" ").toLowerCase(),
       children: nested,
     });

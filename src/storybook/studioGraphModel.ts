@@ -56,18 +56,27 @@ function searchable(node: StudioNode): string {
   return `${node.id} ${JSON.stringify(node.data)}`.toLowerCase();
 }
 
+/**
+ * `inherited` are the nodes a node takes context from, nearest first: a dialogue node's parent dialogue, or a missing
+ * placeholder's source quest / source dialogue node + its dialogue. A facet is the first one set along that chain;
+ * the text search matches the node or any of them.
+ */
 export function studioNodeMatchesFilters(
   node: StudioNode,
   filters: StudioGraphFilters,
   findings: StudioFinding[],
-  inherited?: StudioNode,
+  inherited?: StudioNode | readonly (StudioNode | undefined)[],
 ): boolean {
+  const chain = [node, ...(Array.isArray(inherited) ? inherited : [inherited])]
+    .filter((item): item is StudioNode => item != null);
   const query = filters.query.trim().toLowerCase();
-  if (query && !searchable(node).includes(query)) return false;
+  if (query && !chain.some(item => searchable(item).includes(query))) return false;
   if (filters.brokenOnly && !findings.some(finding =>
     finding.subject.id === node.id || isChildOf(finding.subject.id, node.id))) return false;
   for (const key of ["act", "faction", "area", "speaker"] as const) {
-    if (filters[key] && String(studioFacetValue(node, key) ?? studioFacetValue(inherited, key) ?? "") !== filters[key]) return false;
+    if (!filters[key]) continue;
+    const value = chain.map(item => studioFacetValue(item, key)).find(v => v !== undefined && v !== null);
+    if (String(value ?? "") !== filters[key]) return false;
   }
   return true;
 }
@@ -181,7 +190,8 @@ export function buildQuestGraph(
     const targetId = edge.target?.id ?? edge.ref;
     if (!edge.target && visible.has(edge.source.id)) {
       const missing = placeholder(targetId, "quest");
-      if (studioNodeMatchesFilters(missing, { ...filters, brokenOnly: false }, findings)) {
+      // The placeholder has no facets of its own: it inherits its source quest's (Speaker npc.ada keeps a ref of an ada quest).
+      if (studioNodeMatchesFilters(missing, { ...filters, brokenOnly: false }, findings, [index.symbols[edge.source.id]])) {
         items.set(targetId, makeItem(missing, index, findings, true));
       }
     }
@@ -209,7 +219,10 @@ export function buildDialogueGraph(
     if (!items.has(edge.source.id) || edge.target) continue;
     if (!roots.has(studioBaseId(edge.source.id))) continue;
     const missing = placeholder(edge.ref, "dialogue-node");
-    if (studioNodeMatchesFilters(missing, { ...filters, brokenOnly: false }, findings)) {
+    // Inherit from the source node, then its dialogue: Speaker npc.ada keeps dlg.workshop's dangling dlg.log#missing.
+    const source = index.symbols[edge.source.id];
+    const inherited = [source, source?.parent ? index.symbols[source.parent] : undefined];
+    if (studioNodeMatchesFilters(missing, { ...filters, brokenOnly: false }, findings, inherited)) {
       items.set(missing.id, makeItem(missing, index, findings, true));
     }
   }
