@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { bustUrl, type BustRole } from "../boringBusts";
 import { useTheme } from "../useBotFace";
+import "./gallery.css";
 import type { StationDescriptor } from "./types";
 
 type BustManifestRole = {
@@ -12,6 +13,8 @@ type BustManifestRole = {
   note?: string;
   guest?: boolean;
   family?: string;
+  color?: string;
+  face?: PixelFaceId;
 };
 
 type BustManifest = {
@@ -22,14 +25,35 @@ type BustManifest = {
   roles?: BustManifestRole[];
 };
 
-const CORE_ROLES: { id: BustRole; label: string }[] = [
-  { id: "overlord", label: "Overlord" },
-  { id: "riffbot", label: "RiffBot" },
-  { id: "bugs", label: "Bugs" },
-  { id: "buddy", label: "Buddy" },
-  { id: "lead", label: "Lead" },
-  { id: "worker", label: "Worker" },
+type PixelFaceId = "frog" | "star" | "bot" | "blob" | "ant" | "tall";
+
+type ProposedMascot = {
+  id: string;
+  name: string;
+  color: string;
+  face: PixelFaceId;
+  role: string;
+};
+
+const CORE_ROLES: { id: BustRole; label: string; note: string; color: string }[] = [
+  { id: "overlord", label: "Overlord", note: "Coordinator", color: "#5fe3c0" },
+  { id: "riffbot", label: "RiffBot", note: "Ideas and riffs", color: "#b9a2ff" },
+  { id: "bugs", label: "Bugs", note: "Hit catcher", color: "#ff8a9f" },
+  { id: "buddy", label: "Buddy", note: "Lane brainstorm", color: "#6cc4ff" },
+  { id: "lead", label: "Lead", note: "Lane lead", color: "#f5d76e" },
+  { id: "worker", label: "Worker", note: "Builder", color: "#9be0d0" },
 ];
+
+const ROLE_META: Record<string, { note: string; color: string }> = {
+  overlord: { note: "Coordinator", color: "#5fe3c0" },
+  riffbot: { note: "Ideas and riffs", color: "#b9a2ff" },
+  bugs: { note: "Hit catcher", color: "#ff8a9f" },
+  buddy: { note: "Lane brainstorm", color: "#6cc4ff" },
+  lead: { note: "Lane lead", color: "#f5d76e" },
+  worker: { note: "Builder", color: "#9be0d0" },
+  "guest-claude": { note: "Council guest", color: "#f5d76e" },
+  "guest-other": { note: "Council guest", color: "#b9a2ff" },
+};
 
 const FALLBACK_MANIFEST: BustManifest = {
   cell: "64x64",
@@ -38,13 +62,83 @@ const FALLBACK_MANIFEST: BustManifest = {
     dark: "art/palette/pc98-dark.gpl",
     light: "art/palette/pc98-light.gpl",
   },
-  roles: CORE_ROLES.map(({ id, label }) => ({
+  roles: CORE_ROLES.map(({ id, label, note, color }) => ({
     id,
     label,
+    note,
+    color,
     src: bustUrl(id, "dark"),
     light: bustUrl(id, "light"),
   })),
 };
+
+const PALETTES: Record<"Dark" | "Light", readonly [string, string][]> = {
+  Dark: [
+    ["bg", "#0e0f1d"],
+    ["panel", "#171a2c"],
+    ["mint", "#5fe3c0"],
+    ["lilac", "#b9a2ff"],
+    ["sky", "#6cc4ff"],
+    ["coral", "#ff8a9f"],
+    ["amber", "#f5d76e"],
+  ],
+  Light: [
+    ["bg", "#e4e1f1"],
+    ["panel", "#f7f6fc"],
+    ["mint", "#0a7a63"],
+    ["lilac", "#5b3fc4"],
+    ["sky", "#0b6aa8"],
+    ["coral", "#b8234a"],
+    ["amber", "#8a5a00"],
+  ],
+};
+
+const ART_RULES = [
+  "8 × 8 grid, one agent colour, white and dark for eyes.",
+  "The face must read at 16 px on the dark and light themes.",
+  "No outlines. The dark pixel only marks eyes and mouths.",
+  "A mascot’s colour is its lane’s colour everywhere.",
+] as const;
+
+const INITIAL_PROPOSED: ProposedMascot[] = [
+  { id: "p1", name: "Moth", color: "#ffd27a", face: "frog", role: "Night builds" },
+  { id: "p2", name: "Quill", color: "#9be0d0", face: "star", role: "Docs lane" },
+  { id: "p3", name: "Brick", color: "#ff9a7a", face: "bot", role: "Refactors" },
+];
+
+const RIFF_POOL: Omit<ProposedMascot, "id">[] = [
+  { name: "Echo", color: "#a8e6ff", face: "blob", role: "Triage lane" },
+  { name: "Bolt", color: "#ffd1a8", face: "ant", role: "Fast lane" },
+  { name: "Moss", color: "#c9ffa8", face: "tall", role: "Perf lane" },
+  { name: "Pip", color: "#b9a2ff", face: "star", role: "Smoke tests" },
+  { name: "Cinder", color: "#ff8a9f", face: "bot", role: "Release checks" },
+  { name: "Fern", color: "#5fe3c0", face: "frog", role: "Cleanup" },
+];
+
+// 8x8 pixel bitmaps: '.' transparent, '#' mascot colour, 'w' white, 'd' dark eyes/mouth
+const PIXEL_FACES: Record<PixelFaceId, readonly string[]> = {
+  frog: ["..#..#..", ".######.", "#w####w#", "#d####d#", "########", "#dddddd#", ".######.", "..####.."],
+  star: ["...##...", "..####..", ".######.", "#w####w#", "#d####d#", ".##dd##.", "..####..", ".#....#."],
+  bot: [".######.", "#w####w#", "#d####d#", "########", "#dddddd#", "########", ".######.", "..#..#.."],
+  blob: ["..####..", ".######.", "#w####w#", "#d####d#", "########", "##dddd##", ".######.", "..####.."],
+  ant: [".#....#.", "..####..", ".#w##w#.", ".#d##d#.", "########", ".##dd##.", "..####..", ".#....#."],
+  tall: ["..####..", "..####..", ".#w##w#.", ".#d##d#.", ".######.", ".##dd##.", ".######.", "..####.."],
+};
+
+function PixelMascot({ face, color, size }: { face: PixelFaceId; color: string; size: number }) {
+  const rows = PIXEL_FACES[face];
+  return (
+    <svg viewBox="0 0 8 8" width={size} height={size} className="sg-img" aria-hidden="true">
+      {rows.map((row, y) =>
+        Array.from(row).map((ch, x) => {
+          if (ch === ".") return null;
+          const fill = ch === "#" ? color : ch === "w" ? "#ffffff" : "#111322";
+          return <rect key={`${x}-${y}`} x={x} y={y} width={1} height={1} fill={fill} />;
+        }),
+      )}
+    </svg>
+  );
+}
 
 function isValidRole(value: unknown): value is BustManifestRole {
   if (!value || typeof value !== "object") return false;
@@ -57,6 +151,11 @@ export function GalleryStationBody(_props: { project: string; screenId?: string;
   const appTheme = useTheme();
   const [overrideTheme, setOverrideTheme] = useState<"dark" | "light" | null>(null);
   const theme = overrideTheme ?? appTheme;
+
+  const [defaults, setDefaults] = useState<Record<string, boolean>>({});
+  const [proposed, setProposed] = useState<ProposedMascot[]>(INITIAL_PROPOSED);
+  const [joined, setJoined] = useState<BustManifestRole[]>([]);
+  const [riffBatch, setRiffBatch] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -74,19 +173,61 @@ export function GalleryStationBody(_props: { project: string; screenId?: string;
     return () => controller.abort();
   }, []);
 
-  const roles = manifest.roles ?? FALLBACK_MANIFEST.roles ?? [];
-  const paletteEntries = Object.entries(manifest.palettes ?? {}).filter(([, value]) => Boolean(value));
+  const baseRoles = manifest.roles ?? FALLBACK_MANIFEST.roles ?? [];
+  const roles = [...baseRoles, ...joined];
+
+  const toggleDefault = (id: string) => {
+    setDefaults((prev) => ({ ...prev, [id]: !prev[id] }));
+  };
+
+  const approveProposed = (mascot: ProposedMascot) => {
+    setProposed((prev) => prev.filter((item) => item.id !== mascot.id));
+    setJoined((prev) => [
+      ...prev,
+      {
+        id: mascot.id,
+        label: mascot.name,
+        note: mascot.role,
+        color: mascot.color,
+        face: mascot.face,
+      },
+    ]);
+  };
+
+  const rejectProposed = (id: string) => {
+    setProposed((prev) => prev.filter((item) => item.id !== id));
+  };
+
+  const riffMore = () => {
+    const nextBatch = riffBatch + 1;
+    setRiffBatch(nextBatch);
+    const items: ProposedMascot[] = [0, 1, 2].map((offset) => {
+      const tpl = RIFF_POOL[(riffBatch * 3 + offset) % RIFF_POOL.length];
+      return {
+        id: `riff-${nextBatch}-${offset}`,
+        name: tpl.name,
+        color: tpl.color,
+        face: tpl.face,
+        role: tpl.role,
+      };
+    });
+    setProposed((prev) => [...prev, ...items]);
+  };
 
   return (
-    <div className="station-gallery" data-testid="station-gallery-body">
-      <div className="station-gallery-toolbar">
-        <strong>Mascot cast ({roles.length})</strong>
-        <div className="station-gallery-themes" role="group" aria-label="Gallery bust theme">
+    <div className="sg-root" data-testid="station-gallery-body">
+      <div className="sg-toolbar">
+        <div className="sg-toolbar-left">
+          <strong>Mascot cast ({roles.length})</strong>
+          <span className="sg-chip sg-chip-mint">{roles.length} in the cast</span>
+          <span className="sg-chip sg-chip-wait">{proposed.length} proposed</span>
+        </div>
+        <div className="sg-themes" role="group" aria-label="Gallery bust theme">
           {(["dark", "light"] as const).map((option) => (
             <button
               key={option}
               type="button"
-              className="station-gallery-theme-btn"
+              className="sg-btn"
               aria-pressed={theme === option}
               onClick={() => setOverrideTheme(option)}
             >
@@ -96,48 +237,142 @@ export function GalleryStationBody(_props: { project: string; screenId?: string;
         </div>
       </div>
 
-      <div className="station-gallery-grid" role="list" aria-label="Agent mascot cast">
-        {roles.map((role) => {
-          const imgSrc = theme === "light"
-            ? (role.light ?? bustUrl(role.id as BustRole, "light"))
-            : (role.src ?? bustUrl(role.id as BustRole, "dark"));
-          return (
-            <article key={role.id} className="station-gallery-card" role="listitem" data-tag={`Mascot ${role.label}`}>
-              <div className="station-gallery-swatch" data-preview-theme={theme}>
-                <img className="station-gallery-img" src={imgSrc} alt={role.label} width={64} height={64} />
-              </div>
-              <div className="station-gallery-meta">
-                <strong>{role.label}</strong>
-                <code className="station-gallery-code">{role.id}</code>
-              </div>
-              {role.note && <span className="station-gallery-note">{role.note}</span>}
-              {role.source && <code className="station-gallery-source">{role.source}</code>}
-            </article>
-          );
-        })}
-      </div>
+      <div className="sg-gag">
+        <section className="sg-box sg-cast" aria-label="Agent mascot cast">
+          <div className="sg-bh">Mascots · front and bust</div>
+          <div className="sg-bb sg-scr sg-cast-grid" role="list" aria-label="Agent mascot cast">
+            {roles.map((role) => {
+              const meta = ROLE_META[role.id];
+              const subtitle = role.note ?? meta?.note ?? role.id;
+              const accentColor = role.color ?? meta?.color ?? "#b9a2ff";
+              const isDefault = Boolean(defaults[role.id]);
+              const imgSrc = theme === "light"
+                ? (role.light ?? bustUrl(role.id as BustRole, "light"))
+                : (role.src ?? bustUrl(role.id as BustRole, "dark"));
 
-      <section className="station-gallery-rules" aria-label="Palettes and art rules">
-        <div>
-          <strong>Palettes</strong>
-          <ul className="station-gallery-list">
-            {paletteEntries.map(([name, file]) => (
-              <li key={name}>
-                <span>{name}: </span>
-                <code>{file}</code>
-              </li>
+              return (
+                <article
+                  key={role.id}
+                  className="sg-item"
+                  role="listitem"
+                  data-tag={`Mascot: ${role.label}`}
+                >
+                  <div className="sg-rw">
+                    <span className="sg-av" data-preview-theme={theme}>
+                      {role.face ? (
+                        <PixelMascot face={role.face} color={accentColor} size={32} />
+                      ) : (
+                        <img className="sg-img" src={imgSrc} alt={role.label} width={36} height={36} />
+                      )}
+                    </span>
+                    <span
+                      className="sg-bust"
+                      data-preview-theme={theme}
+                      style={{ ["--bc" as string]: accentColor }}
+                    >
+                      {role.face ? (
+                        <PixelMascot face={role.face} color={accentColor} size={24} />
+                      ) : (
+                        <span
+                          className="sg-bust-img"
+                          aria-hidden="true"
+                          style={{ backgroundImage: `url(${imgSrc})` }}
+                        />
+                      )}
+                    </span>
+                    <span className="sg-meta">
+                      <b className="sg-ell">{role.label}</b>
+                      <span className="sg-xs sg-dim sg-ell">{subtitle}</span>
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className={`sg-btn ${isDefault ? "sg-btn-go" : ""}`}
+                    aria-pressed={isDefault}
+                    onClick={() => toggleDefault(role.id)}
+                  >
+                    {isDefault ? "Role default ✓" : "Set as role default"}
+                  </button>
+                </article>
+              );
+            })}
+          </div>
+        </section>
+
+        <aside className="sg-box sg-side" aria-label="Palettes and art rules">
+          <div className="sg-bh">Palettes</div>
+          <div className="sg-bb sg-side-pal">
+            {(Object.entries(PALETTES) as ["Dark" | "Light", readonly [string, string][]][]).map(([group, swatches]) => (
+              <div key={group} style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                <div className="sg-lab">
+                  <span>{group} theme</span>
+                </div>
+                <div className="sg-rw sg-rw-wrap">
+                  {swatches.map(([name, hex]) => (
+                    <span key={`${group}-${name}`} className="sg-swatch-item" title={`${name} ${hex}`}>
+                      <span className="sg-sw2" style={{ background: hex }} />
+                      <span className="sg-xs sg-dim">{name}</span>
+                    </span>
+                  ))}
+                </div>
+              </div>
             ))}
-          </ul>
-        </div>
-        <div>
-          <strong>Art rules</strong>
-          <ul className="station-gallery-list">
-            {manifest.cell && <li>Cell size: <code>{manifest.cell}</code></li>}
-            {manifest.format && <li>{manifest.format}</li>}
-            {manifest.build && <li>Build: <code>{manifest.build}</code></li>}
-          </ul>
-        </div>
-      </section>
+          </div>
+
+          <div className="sg-bh sg-bh-sub">Art rules</div>
+          <div className="sg-bb">
+            {ART_RULES.map((rule, index) => (
+              <div key={index} className="sg-rule">
+                <span className="sg-nb sg-nb-lilac">{index + 1}</span>
+                <span>{rule}</span>
+              </div>
+            ))}
+          </div>
+        </aside>
+
+        <section className="sg-box sg-prop" aria-label="Proposed by RiffBot">
+          <div className="sg-bh">
+            <span>Proposed by RiffBot</span>
+            <span className="sg-nb">{proposed.length}</span>
+            <span className="sg-grow" />
+            <button type="button" className="sg-btn sg-btn-go" onClick={riffMore}>
+              Riff 3 more like this
+            </button>
+          </div>
+          <div className="sg-bb sg-scr sg-prop-strip">
+            {proposed.length > 0 ? (
+              proposed.map((mascot) => (
+                <div key={mascot.id} className="sg-prop-card" data-tag={`Proposed mascot: ${mascot.name}`}>
+                  <span className="sg-av sg-prop-av" data-preview-theme={theme}>
+                    <PixelMascot face={mascot.face} color={mascot.color} size={30} />
+                  </span>
+                  <span className="sg-meta">
+                    <b className="sg-ell">{mascot.name}</b>
+                    <span className="sg-xs sg-dim sg-ell">{mascot.role}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="sg-btn sg-btn-primary"
+                    onClick={() => approveProposed(mascot)}
+                  >
+                    Approve
+                  </button>
+                  <button
+                    type="button"
+                    className="sg-btn"
+                    aria-label={`Reject ${mascot.name}`}
+                    onClick={() => rejectProposed(mascot.id)}
+                  >
+                    ✕
+                  </button>
+                </div>
+              ))
+            ) : (
+              <div className="sg-empty">Nothing waiting. Riff 3 more if you want options.</div>
+            )}
+          </div>
+        </section>
+      </div>
     </div>
   );
 }
