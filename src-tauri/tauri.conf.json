@@ -20,7 +20,8 @@
         "resizable": true,
         "dragDropEnabled": false,
         "fullscreen": false,
-        "backgroundColor": "#0c0b14"
+        "backgroundColor": "#0c0b14",
+        "additionalBrowserArgs": "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --webrtc-ip-handling-policy=disable_non_proxied_udp"
       }
     ],
     "security": {
