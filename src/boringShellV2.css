@@ -39,6 +39,45 @@ html[data-vibe="boring"] .shell-v2-frame button:disabled { color: var(--text-3);
 html[data-vibe="boring"] .shell-v2-frame .shell-v2-link { flex: none; }
 html[data-vibe="boring"] .shell-v2-frame .shell-v2-classic { flex: none; }
 
+/* One Chat W2-6: revert project controller. The control may shrink and its label wrap; the confirm and the result are
+   callouts under the header row. They are positioned against the header (the revert group is not a containing block)
+   and capped at the header's own width, so at no container width can they hang past the app's left edge
+   (.boring-app is overflow:hidden). They stay right-aligned and only grow to 40rem where that fits. */
+html[data-vibe="boring"] .shell-v2-revert { display: flex; flex: 0 1 auto; min-width: 0; align-items: center; position: static; }
+html[data-vibe="boring"] .shell-v2-revert > .shell-v2-lift,
+html[data-vibe="boring"] .shell-v2-revert > .shell-v2-revert-note {
+  inset-inline-start: auto;
+  inset-inline-end: 8px;
+  width: max-content;
+  max-width: min(40rem, calc(100% - 16px));
+  box-sizing: border-box;
+}
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-revert-button { min-width: 0; max-width: 100%; white-space: normal; text-align: start; overflow-wrap: anywhere; }
+html[data-vibe="boring"] .shell-v2-revert[aria-busy="true"] .shell-v2-revert-button { cursor: progress; }
+html[data-vibe="boring"] .shell-v2-revert-note {
+  position: absolute;
+  z-index: 2;
+  inset-block-start: calc(100% + 4px);
+  inset-inline-end: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: max-content;
+  max-width: min(40rem, 90vw);
+  padding: 6px 8px;
+  background: var(--surface-1);
+  border: 1px solid var(--border-strong);
+  border-radius: 4px;
+  box-shadow: 0 6px 18px #0004;
+  color: var(--text-2);
+  font-size: var(--t-small);
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+html[data-vibe="boring"] .shell-v2-revert-note > span { min-width: 0; }
+html[data-vibe="boring"] .shell-v2-revert-error { color: var(--st-err); }
+html[data-vibe="boring"] .shell-v2-frame .shell-v2-revert-dismiss { flex: none; min-height: 24px; padding: 0 6px; }
+
 /* One-tap Hold. */
 html[data-vibe="boring"] .shell-v2-hold { display: flex; flex: none; align-items: center; gap: 4px; position: relative; }
 html[data-vibe="boring"] .shell-v2-hold-title { color: var(--text-2); font-size: var(--t-small); font-weight: 600; }
@@ -226,7 +265,9 @@ html[data-vibe="boring"] .station-spend-tokens::before { content: "· "; }
   /* Narrow: the confirmation spans the header instead of hanging off the Hold group. */
   html[data-vibe="boring"] .shell-v2-hold { position: static; }
   html[data-vibe="boring"] .shell-v2-lift,
-  html[data-vibe="boring"] .shell-v2-hold-error { inset-inline: 8px; width: auto; max-width: none; }
+  html[data-vibe="boring"] .shell-v2-hold-error,
+  html[data-vibe="boring"] .shell-v2-revert > .shell-v2-lift,
+  html[data-vibe="boring"] .shell-v2-revert > .shell-v2-revert-note { inset-inline: 8px; width: auto; max-width: none; }
 }
 
 /* U4 desktop workspace */

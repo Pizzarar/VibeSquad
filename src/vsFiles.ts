@@ -37,8 +37,10 @@ export async function vsListDirectory(cwd: string, path: string): Promise<{ entr
   return { entries: j.entries ?? [] };
 }
 
-export async function vsReadFile(cwd: string, path: string, maxBytes?: number, signal?: AbortSignal): Promise<VsRead> {
-  const r = await call("read", cwd, path, maxBytes ? `&max=${maxBytes}` : "", signal);
+/** `guard` (chat file actions): the server reads from `cwd` only (no sibling-worktree fallback) and checks the symlink target's visibility + extension. */
+export async function vsReadFile(cwd: string, path: string, maxBytes?: number, signal?: AbortSignal, guard?: "attach" | "download", source?: { agentId: string }): Promise<VsRead> {
+  // A guarded read names its source agent: the server resolves that agent's own workspace and refuses unless it equals `cwd`.
+  const r = await call("read", cwd, path, (maxBytes ? `&max=${maxBytes}` : "") + (guard ? `&guard=${guard}` : "") + (guard && source ? `&agentId=${encodeURIComponent(source.agentId)}` : ""), signal);
   const bytes = new Uint8Array(await r.arrayBuffer());
   return {
     bytes,

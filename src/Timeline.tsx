@@ -2,7 +2,9 @@ import { ConferenceLaunchCard, ConferenceLaunchContext } from "./ConferenceLaunc
 import { parseConferenceLaunch } from "./conferenceLaunch";
 import { Component, Fragment, useContext, type ReactNode, useCallback, useSyncExternalStore, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { PaseoAgentTimelineEvent } from "./agentTypes";
-import { messageCtxItems, openContextMenu, selectionWithin } from "./CommandPalette";
+import { messageCtxItems, openContextMenu, selectionWithin, type CtxItem } from "./CommandPalette";
+import { fileActionItems, usePaneGuard } from "./ChatFileActions";
+import { actionAttrs, parseHrefLiteral, parseLiteral, parseTokenLiteral } from "./literalPath";
 import { retrySend } from "./paseo";
 import { DEMO } from "./demoFlag";
 import { isRunnerId, runnerFetchTimeline, runnerHandle } from "./runnerBridge";
@@ -23,7 +25,7 @@ import { RefLink } from "./RefPopover";
 import { openRightDockTab } from "./RightDock";
 import { perfEndPainted, perfSendEvent } from "./perf";
 import { TIMELINE_FILTERS, adjacentPrompt, entryIndexForSeq, filterEntries, coalesceReplies, hasMoreOf, joinPages, markTurnBoundary, matchesFilter, localPrompts, localSearch, mergeLiveItem, maxEntrySeq, syncNeeded, latestReasoningIndex, reasoningText, sortedHits, stepIndex, type SearchLocation, type TimelineFilter, type TimelinePrompt } from "./timelineFilter";
-import { BARE_NAME_RE, BARE_PATH_RE, bareNamesVersion, isAbsInlinePath, isLocalHref, localLinkTarget, lookupBareName, parseFileToken, parseInlineCodePath, subscribeBareNames } from "./fileLinks";
+import { BARE_NAME_RE, bareNameOf, BARE_PATH_RE, bareNamesVersion, isAbsInlinePath, isLocalHref, localLinkTarget, literalClickTarget, lookupBareName, parseFileToken, parseInlineCodePath, subscribeBareNames } from "./fileLinks";
 import { toolStartsExpanded, usePref } from "./prefs";
 import { TOOL_OUTPUT_FOLD_LINES, diffStats, foldLines, formatDuration, summarizeTools, toolDurationMs, toolKind, toolTarget } from "./toolRows";
 import { groupToolRuns, isFailedTool, isRunExpanded, isSubAgentTool, toggleRunExpanded, toolRunToggleKey, type ToolRunGroup } from "./toolRuns";
@@ -312,18 +314,31 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
       nodes.push(<strong key={keyIdx++}>{m[5]}</strong>);
     } else if (m[6] !== undefined) {
       // inline code
-      let tgt = parseInlineCodePath(m[7], agentId ? getAgentCwd(agentId) : undefined);
-      if (tgt && !tgt.isDir && !tgt.path.includes("/") && agentId && !isAbsInlinePath(m[7])) {
-        const hit = lookupBareName(agentId, tgt.path);
+      const icwd = agentId ? getAgentCwd(agentId) : undefined;
+      let tgt = parseInlineCodePath(m[7], icwd);
+      let bareHit: string | null | undefined;
+      const bareName = bareNameOf(m[7]); // classified AND spelled from the original token, never the normalised path
+      if (tgt && !tgt.isDir && agentId && bareName && tgt.path === bareName) {
+        const hit = lookupBareName(agentId, icwd, bareName);
+        bareHit = hit;
         tgt = hit ? { ...tgt, path: hit } : null;
       }
+      let ilit: ReturnType<typeof parseLiteral> = null;
+      if (tgt && !tgt.isDir) {
+        if (bareHit) { ilit = parseLiteral(bareHit, icwd); tgt = ilit ? { path: ilit.rel, line: tgt.line, isDir: false } : null; }
+        else {
+          const r = literalClickTarget(tgt, m[7], icwd); ilit = r.lit;
+          // An absolute token that parseInlineCodePath validated into a sibling-worktree route keeps a click-only link (no actions).
+          tgt = r.tgt ?? (isAbsInlinePath(m[7]) && tgt.path.startsWith("worktrees/") ? tgt : null); // else the click opens the very path the actions read
+        }
+      } else if (tgt) tgt = literalClickTarget(tgt, m[7], icwd).tgt;
       const sha = tgt ? null : parseCommitToken(m[7]);
       const commitCwd = sha && agentId ? getAgentCwd(agentId) : undefined;
       const ref = !tgt && !sha && citing ? parseContextRef(m[7]) : null;
       nodes.push(
         tgt ? (
           <code key={keyIdx++} className="tl-icode tl-file-link" role="button" tabIndex={0}
-            data-testid="tl-file-link" onClick={() => openFileTarget(tgt)}
+            data-testid="tl-file-link" {...actionAttrs(ilit, icwd)} onClick={() => openFileTarget(tgt)}
             onKeyDown={(e) => { if (e.key === "Enter") openFileTarget(tgt); }}>{m[7]}</code>
         ) : sha && commitCwd ? (
           <code key={keyIdx++} className="tl-icode tl-file-link" role="button" tabIndex={0}
@@ -338,10 +353,12 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
     } else if (m[8] !== undefined) {
       // link; a file:// or drive-path href can't open from an http origin, so route it to the Files dock
       if (isLocalHref(m[10])) {
-        const lt = localLinkTarget(m[10], agentId ? getAgentCwd(agentId) : undefined);
+        const hcwd = agentId ? getAgentCwd(agentId) : undefined;
+        const hlit = parseHrefLiteral(m[10], hcwd);
+        const lt = hlit ? { path: hlit.rel, line: null, isDir: false as const } : localLinkTarget(m[10], hcwd);
         const open = () => (lt.path !== null ? openFileTarget(lt) : showPinToast(`Can't open ${lt.name}: outside the workspace`));
         nodes.push(
-          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" title={m[10]}
+          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" title={m[10]} {...actionAttrs(hlit, hcwd)}
             onClick={open}>{m[9]}</button>,
         );
         last = m.index + m[0].length;
@@ -353,31 +370,37 @@ function renderInline(text: string, agentId?: string, entries?: Entry[], citing?
     } else if (m[11] !== undefined || m[14] !== undefined) {
       // path:line / path#L12 (incl. :200-213); gated by parseFileToken like every other chat path
       const raw = (m[11] ?? m[14]) as string;
-      const tgt = parseFileToken(raw);
+      const tgt0 = parseFileToken(raw);
+      const pcwd = agentId ? getAgentCwd(agentId) : undefined;
+      const { tgt, lit: plit } = literalClickTarget(tgt0, raw, pcwd); // line is metadata; the path is the literal
       nodes.push(
         tgt ? (
-          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link"
+          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(plit, pcwd)}
             onClick={() => openFileTarget(tgt)}>{raw}</button>
         ) : (
           <span key={keyIdx++}>{raw}</span>
         ),
       );
     } else if (m[19] !== undefined) {
-      const hit = lookupBareName(agentId, m[19]);
+      const bcwd = agentId ? getAgentCwd(agentId) : undefined;
+      const hit = lookupBareName(agentId, bcwd, m[19]);
+      const blit = hit ? parseLiteral(hit, bcwd) : null; // no validated literal (e.g. POSIX backslash in a parent) = no link
       nodes.push(
-        hit ? (
-          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link"
-            onClick={() => openFileTarget({ path: hit, line: null, isDir: false })}>{m[19]}</button>
+        blit ? (
+          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(blit, bcwd)}
+            onClick={() => openFileTarget({ path: blit.rel, line: null, isDir: false })}>{m[19]}</button>
         ) : (
           <span key={keyIdx++}>{m[19]}</span>
         ),
       );
     } else if (m[17] !== undefined) {
       // bare repo path
-      const tgt = parseFileToken(m[17]);
+      const tgt0 = parseFileToken(m[17]);
+      const qcwd = agentId ? getAgentCwd(agentId) : undefined;
+      const { tgt, lit: qlit } = literalClickTarget(tgt0, m[17], qcwd);
       nodes.push(
         tgt ? (
-          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link"
+          <button key={keyIdx++} className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(qlit, qcwd)}
             onClick={() => openFileTarget(tgt)}>{m[17]}</button>
         ) : (
           <span key={keyIdx++}>{m[17]}</span>
@@ -733,7 +756,11 @@ function CopyMsgButton({ text }: { text: string }) {
 
 // ─── Inline file-link renderer for tool summaries ─────────────────────────────
 
-function SummaryWithLinks({ text }: { text: string }) {
+function SummaryWithLinks({ text, cwd, rawPath }: { text: string; cwd?: string; rawPath?: unknown }) {
+  // A structured tool path (the producer's own filePath) is parsed once, literally; the same value feeds the click and the file actions.
+  const lit = typeof rawPath === "string" ? parseLiteral(rawPath, cwd) : null;
+  if (lit) return <button className="tl-file-link" data-testid="tl-file-link" {...actionAttrs(lit, cwd)} onClick={() => openFileTarget({ path: lit.rel, line: null, isDir: false })}>{text}</button>;
+  if (typeof rawPath === "string") return <span className="muted">{text}</span>; // a structured path that fails its literal check ends the decision: no text scan
   const links = extractFileLinks(text);
   if (!links.length) return <span className="muted">{text}</span>;
   const parts: React.ReactNode[] = [];
@@ -743,7 +770,7 @@ function SummaryWithLinks({ text }: { text: string }) {
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
     if (m.index > last) parts.push(<span key={ki++} className="muted">{text.slice(last, m.index)}</span>);
-    const tgt = parseFileToken(m[0]);
+    const { tgt } = literalClickTarget(parseFileToken(m[0]), m[0], cwd);
     parts.push(
       tgt ? (
         <button key={ki++} className="tl-file-link" data-testid="tl-file-link"
@@ -806,6 +833,7 @@ export function TimelineItem({
   blip?: { raw: string; line: string } | null;
 }) {
   const it = e.item;
+  const msgId = String(e.seqStart ?? e.timestamp ?? it?.callId ?? "");
   // null = not toggled yet: tool rows follow Settings › Chat › Collapse successful tool calls.
   const [expandedState, setExpanded] = useState<boolean | null>(null);
   const expanded = expandedState ?? false;
@@ -830,7 +858,7 @@ export function TimelineItem({
       const transfer = decodeChatTransfer(clean);
       const sent = parseSentAttachments(transfer?.body ?? clean);
       return (
-        <div className={`tl tl-user${selected ? " tl-selected" : ""}`} data-selected={selected ? "true" : undefined} onClick={(ev) => onMessageClick(ev, onSelect)} onContextMenu={(ev) => openContextMenu(ev, messageCtxItems(clean, agentId, onParkText, selectionWithin(ev.currentTarget)))}>
+        <div className={`tl tl-user${selected ? " tl-selected" : ""}`} data-vs-msg={msgId} data-selected={selected ? "true" : undefined} onClick={(ev) => onMessageClick(ev, onSelect)} onContextMenu={(ev) => openContextMenu(ev, [...messageCtxItems(clean, agentId, onParkText, selectionWithin(ev.currentTarget)), ...fileActionItems(agentId, ev.target as Element)])}>
           {urls.length > 0 && (
             <div className="tl-images">
               {urls.map((u, i) => (
@@ -845,7 +873,7 @@ export function TimelineItem({
             <div className="tl-file-chips">
               {sent.chips.map((c, i) =>
                 c.path && repoPathFor(agentId, c.path) ? (
-                  <button key={i} className="chip file-chip" data-testid="tl-file-chip" title={c.path} onClick={(ev) => { ev.stopPropagation(); openFileTarget({ path: repoPathFor(agentId, c.path!)!, line: null, isDir: false }); }}>
+                  <button key={i} className="chip file-chip" data-testid="tl-file-chip" {...actionAttrs(parseLiteral(c.path, getAgentCwd(agentId)), getAgentCwd(agentId))} title={c.path} onClick={(ev) => { ev.stopPropagation(); openFileTarget({ path: repoPathFor(agentId, c.path!)!, line: null, isDir: false }); }}>
                     📄 {c.name}
                   </button>
                 ) : (
@@ -870,7 +898,7 @@ export function TimelineItem({
       const timestamp = e.timestamp;
       const canApply = !!applyTarget && !!timestamp && typeof it.text === "string" && !!it.text.trim();
       return (
-        <div className={`tl tl-assistant${selected ? " tl-selected" : ""}`} data-selected={selected ? "true" : undefined} onClick={(ev) => onMessageClick(ev, onSelect)} onContextMenu={(ev) => openContextMenu(ev, messageCtxItems(it.text ?? "", agentId, onParkText, selectionWithin(ev.currentTarget)))}>
+        <div className={`tl tl-assistant${selected ? " tl-selected" : ""}`} data-vs-msg={msgId} data-selected={selected ? "true" : undefined} onClick={(ev) => onMessageClick(ev, onSelect)} onContextMenu={(ev) => openContextMenu(ev, [...messageCtxItems(it.text ?? "", agentId, onParkText, selectionWithin(ev.currentTarget)), ...fileActionItems(agentId, ev.target as Element)])}>
           {typeof it.text === "string" ? <MarkdownRenderer text={it.text} agentId={agentId} messageLegacyId={sendToLegacyId(agentId, e)} entries={entries} citing={e} hasMore={hasMore} /> : it.text}
           <Stamp iso={e.timestamp} />
           {(selected || canApply) && <div className={canApply ? "tl-actions promise-actions" : "tl-actions"}>
@@ -947,15 +975,25 @@ export function TimelineItem({
         const running = !failed && it.status != null && !["completed", "done", "success", ""].includes(String(it.status).trim());
         return (
           <div
-            data-testid="tl-tool-row"
+            data-testid="tl-tool-row" data-vs-msg={msgId}
             className={`tl tl-tool ${it.status ?? ""}${failed ? " failed" : ""}`}
             onClick={() => setExpanded(!open)}
+            onContextMenu={(ev) => {
+              // File links only; any other right-click keeps the browser's own menu and selection untouched.
+              const fileItems = fileActionItems(agentId, ev.target as Element);
+              if (!fileItems.length) return;
+              const sel = selectionWithin(ev.currentTarget);
+              const copy: CtxItem[] = sel.trim() ? [{ label: "Copy", run: () => void navigator.clipboard?.writeText(sel) }] : [];
+              openContextMenu(ev, [...copy, ...fileItems.map((x, i) => (i === 0 && !copy.length ? { ...x, separatorBefore: false } : x))]);
+            }}
           >
             <div className="boring-toolrow" data-testid="boring-toolrow" data-kind={kind} data-state={failed ? "failed" : running ? "running" : "ok"}>
               <span className="bt-chev" aria-hidden="true">{open ? "▾" : "▸"}</span>
               <span className="bt-glyph" aria-hidden="true">{KIND_GLYPH[kind]}</span>
               <span className="tool-name">{it.name}</span>
-              <span className="bt-target" title={toolTarget(it, d)}>{formatToolError(toolTarget(it, d)).slice(0, 160)}</span>
+              <span className="bt-target" title={toolTarget(it, d)} onClick={(ev) => { if ((ev.target as Element).closest?.("button")) ev.stopPropagation(); }}>{d.type !== "shell" && typeof d.filePath === "string" && parseLiteral(d.filePath, agentId ? getAgentCwd(agentId) : undefined)
+                ? <SummaryWithLinks text={formatToolError(toolTarget(it, d)).slice(0, 160)} cwd={getAgentCwd(agentId)} rawPath={d.filePath} />
+                : formatToolError(toolTarget(it, d)).slice(0, 160)}</span>
               <span className="bt-diff">{stats && (stats.add > 0 || stats.del > 0) && <><span className="bt-add">+{stats.add}</span> <span className="bt-del">−{stats.del}</span></>}</span>
               <span className="bt-dur">{ms != null ? formatDuration(ms) : ""}</span>
               <span className="bt-status" aria-label={failed ? "failed" : running ? "running" : "ok"}>{failed ? "✕" : running ? <span className="bt-spin" /> : "✓"}</span>
@@ -970,14 +1008,22 @@ export function TimelineItem({
       const summaryStr = formatToolError(rawSummary).slice(0, 160);
       return (
         <div
-          data-testid="tl-tool-row"
+          data-testid="tl-tool-row" data-vs-msg={msgId}
           className={`tl tl-tool ${it.status ?? ""}${failed ? " failed" : ""}`}
           style={failed ? { borderLeft: "3px solid #ff4d6d" } : undefined}
           onClick={() => setExpanded(!open)}
+          onContextMenu={(ev) => {
+            // File links only; any other right-click keeps the browser's own menu and selection untouched.
+            const fileItems = fileActionItems(agentId, ev.target as Element);
+            if (!fileItems.length) return;
+            const sel = selectionWithin(ev.currentTarget);
+            const copy: CtxItem[] = sel.trim() ? [{ label: "Copy", run: () => void navigator.clipboard?.writeText(sel) }] : [];
+            openContextMenu(ev, [...copy, ...fileItems.map((x, i) => (i === 0 && !copy.length ? { ...x, separatorBefore: false } : x))]);
+          }}
         >
           <span className="tl-cursor">{open ? "▾" : "▸"}</span>{" "}
           <span className="tool-name">{it.name}</span>{" "}
-          <SummaryWithLinks text={summaryStr} />
+          <SummaryWithLinks text={summaryStr} cwd={agentId ? getAgentCwd(agentId) : undefined} rawPath={d.type === "shell" ? undefined : d.filePath} />
           {failed && errText && <span className="tl-tool-err">{errText}</span>}
           {open && <ToolDetail it={it} d={d} />}
         </div>
@@ -1311,6 +1357,7 @@ function ToolRunRow({
       {!expanded && <i hidden data-tl-seq={firstSeq} />}
       <div
         data-testid="tl-tool-run"
+        data-vs-run={run.entries.map((x) => String(x.seqStart ?? x.timestamp ?? x.item?.callId ?? "").replace(/\s/g, "")).join(" ")}
         role="button"
         tabIndex={0}
         aria-expanded={expanded}
@@ -1450,6 +1497,8 @@ export function Timeline({
   backstageEnabled = false,
 }: TimelineProps) {
   const timelineRef = useRef<HTMLDivElement>(null);
+  const colRef = useRef<HTMLDivElement>(null);
+  usePaneGuard(colRef); // file-action menus/dialogs die with this pane, including CSS-hidden split drawers
   const pinned = useRef(true);
   const [isPinned, setIsPinned] = useState(true);
   const [cut, setCut] = useState<Entry | null>(null);
@@ -1774,7 +1823,7 @@ export function Timeline({
   };
 
   return (
-    <div className="timeline-col">
+    <div className="timeline-col" ref={colRef}>
       {contextAnswer && loaded && !loadingMore && (!hasMore || error) && !findContextEntry(entries, agentId, contextAnswer) && (
         <div className="tl-head" role="status">Original message unavailable in this chat.</div>
       )}

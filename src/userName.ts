@@ -170,6 +170,9 @@ export function useDeviceName(): string | null {
   );
 }
 
+/** Non-hook read of the live local read-only flag (same value useLocalReadOnly yields). */
+export const getLocalReadOnly = (): boolean => (isRemote() ? false : localReadOnly);
+
 export function useLocalReadOnly() {
   return useSyncExternalStore(
     (cb) => {
