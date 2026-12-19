@@ -5,6 +5,7 @@ import { buildContextChips, usesContextChips, withSavedReply } from "./context-c
 import { workerBranchState } from "./worker-branch.mjs";
 import { inheritedCoordinatorProfile } from "./coordinator-profiles.mjs";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { PLAN_PATH_RE } from "./plan-log.mjs";
@@ -726,7 +727,9 @@ export function synthesizeHandoffPacket({
   lines.push("");
   lines.push(`## Lane Brainstorm Summary (${summary.path})`);
   lines.push("");
-  lines.push(summary.content.trim());
+  const briefBody = summary.content.trim();
+  const briefStart = lines.join("\n").length + 1;
+  lines.push(briefBody);
   lines.push("");
   const usageTrend = join(getBaseHome(baseHome), "runner", "usage-weekly", "latest.md");
   if (existsSync(usageTrend)) lines.push(`Usage 4-week trend: ${usageTrend}`, "");
@@ -734,6 +737,12 @@ export function synthesizeHandoffPacket({
   const content = lines.join("\n");
   mkdirSync(dirname(packetPath), { recursive: true });
   writeFileSync(packetPath, content, "utf8");
+  // E2: the brief's boundaries are synthesis-owned metadata for THIS packet revision (offsets + hash of the exact text). Never
+  // markers inside the packet text, so manual/legacy/edited packets stay opaque and the default render is untouched.
+  const summarySection = content.slice(briefStart, briefStart + briefBody.length) === briefBody
+    ? { v: 1, sha256: packetSha(content), sectionSha256: packetSha(briefBody), start: briefStart, end: briefStart + briefBody.length }
+    : null;
+  try { writeFileSync(summarySidecarPath(packetPath), JSON.stringify(summarySection ?? {}), "utf8"); } catch { /* opaque packet: full arm behaviour */ }
 
   const snapshotPath = join(
     dirname(packetPath),
@@ -751,6 +760,7 @@ export function synthesizeHandoffPacket({
     logEntries,
     summaryPath: summary.path,
     summaryContent: summary.content,
+    summarySection,
     openWorkers,
   };
 }
@@ -766,21 +776,36 @@ export const isNonClaudeProvider = (provider) => {
   return p !== "" && (PROVIDERS[p]?.needsToolOutputBudget ?? true);
 };
 
+const SUMMARY_OMITTED = "(full text omitted here: see the clipped BRAINSTORM SUMMARY block below)";
+const packetSha = (text) => createHash("sha256").update(String(text), "utf8").digest("hex");
+const summarySidecarPath = (packetPath) => `${packetPath}.summary.json`;
+
+/** Sidecar written by synthesizeHandoffPacket for the packet at packetPath; null when absent/unreadable. Caller must still match the hash. */
+export function readSummarySection(packetPath) {
+  try { return JSON.parse(readFileSync(summarySidecarPath(packetPath), "utf8")); } catch { return null; }
+}
+
 /**
  * E2: a synthesized packet inlines the full Brainstorm summary. In the clipped arm the summary reaches the successor once, clipped,
- * in its own block, so the packet copy in the prompt is replaced by a marker (the stored packet file is never touched).
+ * in its own block, so the packet copy is replaced by a marker (the stored packet file is never touched). Only synthesis-owned
+ * metadata whose hash matches the exact packet text is trusted; any other packet (legacy, manual, edited) is opaque and returned whole.
  */
-function dropPacketSummary(packet) {
-  // Locate the section the synthesizer wrote by structure, not by the current brief text (a retry may reuse a packet synthesized
-  // from an older brief): heading line, body, then an optional trailing "Usage 4-week trend:" line.
-  const m = /^## Lane Brainstorm Summary \(.*\)\n\n/m.exec(packet);
-  if (!m) return packet;
-  const bodyStart = m.index + m[0].length;
-  // The generated footer is only ever the last block (blank line, then the usage-weekly path). Anchor to the end so a footer-like
-  // line inside the brief never counts.
-  const footer = /\n\nUsage 4-week trend: [^\n]*usage-weekly[\\/]latest\.md\s*$/.exec(packet);
-  const bodyEnd = footer && footer.index + 2 >= bodyStart ? footer.index + 2 : packet.length;
-  return packet.slice(0, bodyStart) + "(full text omitted here: see the clipped BRAINSTORM SUMMARY block below)\n\n" + packet.slice(bodyEnd);
+function validSummaryBoundary(packet, sec) {
+  if (!sec || typeof sec !== "object" || Array.isArray(sec)) return null;
+  const keys = Object.keys(sec).sort().join(",");
+  if (keys !== "end,sectionSha256,sha256,start,v" || sec.v !== 1) return null;
+  const { start, end } = sec;
+  if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end < start || end > packet.length) return null;
+  if (typeof sec.sha256 !== "string" || sec.sha256 !== packetSha(packet)) return null;
+  if (typeof sec.sectionSha256 !== "string" || sec.sectionSha256 !== packetSha(packet.slice(start, end))) return null;
+  // Structural boundaries synthesis wrote: the summary heading right before the section, a line break (or the end) right after.
+  if (!/(^|\n)## Lane Brainstorm Summary \([^\n]*\)\n\n$/.test(packet.slice(0, start))) return null;
+  if (end < packet.length && packet[end] !== "\n") return null;
+  return { start, end };
+}
+
+function dropPacketSummary(packet, b) {
+  return packet.slice(0, b.start) + SUMMARY_OMITTED + packet.slice(b.end);
 }
 
 export function buildSuccessorPrompt({
@@ -805,8 +830,12 @@ export function buildSuccessorPrompt({
   provider = "",
   chipsRoster = false,
   leadBoot = "",
+  summarySection = null,
 }) {
   const laneUpper = (laneName || laneId).toUpperCase();
+  // E2: resolve the effective arm once. Clipped needs a validated boundary; without one both blocks render in full (full arm).
+  const bounds = leadBoot === "clipped" ? validSummaryBoundary(String(packetContent ?? ""), summarySection) : null;
+  const clipped = bounds !== null;
   const workerLines = chipsRoster
     ? ["- see \"Open workers\" in the context chips below (capped; all workers are still re-pointed to you)"]
     : openWorkers.length
@@ -833,12 +862,12 @@ export function buildSuccessorPrompt({
     ...workerLines,
     "",
     `--- BEGIN HANDOFF PACKET (${packetPath}) ---`,
-    defangPromptFences(leadBoot === "clipped" ? dropPacketSummary(String(packetContent ?? "").trim()) : String(packetContent ?? "").trim()),
+    defangPromptFences((clipped ? dropPacketSummary(String(packetContent ?? ""), bounds) : String(packetContent ?? "")).trim()),
     `--- END HANDOFF PACKET ---`,
     "",
     `--- BEGIN BRAINSTORM SUMMARY (${summaryPath}) ---`,
     // E2: quote fences first, then clip, so the quoting cannot push the clipped text past the cap.
-    leadBoot === "clipped"
+    clipped
       ? clipSummary(defangPromptFences(String(summaryContent ?? "").trim()), summaryFullPath || summaryPath)
       : defangPromptFences(String(summaryContent ?? "").trim()),
     `--- END BRAINSTORM SUMMARY ---`,
@@ -1374,6 +1403,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
 
     const packetPath = getHandoffPacketPath(teamId, laneId, getBase());
     let packetContent = "";
+    let summarySection = null; // E2: synthesis-owned boundaries of the inlined brief (hash-checked in buildSuccessorPrompt)
     let synthesized = false;
 
     // B7: a one-chat pilot lane re-primes from capped, deterministic records, never the prose packet (no read, no write,
@@ -1414,9 +1444,11 @@ export function createLeadHandoffCoordinator(deps = {}) {
           work,
         });
         packetContent = syn.content;
+        summarySection = syn.summarySection;
         synthesized = true;
       } else {
         packetContent = readFileSync(packetPath, "utf8");
+        summarySection = readSummarySection(packetPath);
       }
     }
 
@@ -1464,6 +1496,7 @@ export function createLeadHandoffCoordinator(deps = {}) {
       trigger,
       packetPath,
       packetContent,
+      summarySection,
       summaryPath: summary.path,
       summaryFullPath: summary.fullPath,
       summaryContent: summary.content,

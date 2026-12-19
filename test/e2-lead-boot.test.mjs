@@ -1,12 +1,14 @@
 // E2 (@per, PLAN_PER_E2_E4_ARMS_1219): lead boot diet + vs.lead_boot arm. Designs thanks to Carbon (Gemini app pass).
 import "./setup/hermetic.mjs"; // owner name etc. render from the home: same env as `npm test` (fixture hashes depend on it)
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { BRAINSTORM_PACK, EVERYONE_LAYER, LEAD_FALLBACK_PACK, dedupeNotesAgainst, injectedPrefix } from "../server/hooks/agent-duties.ts";
 import { DEFAULT_PACK_PROFILES, JSON_WRITE_RULE, PRIOR_ART_CHECK_RULE, SPIN_UP_BUDDY_RULE, STAKES_RULE, deriveRole } from "../server/profiles.mjs";
-import { buildSuccessorPrompt } from "../server/lead-handoff.mjs";
+import { buildSuccessorPrompt, synthesizeHandoffPacket } from "../server/lead-handoff.mjs";
 import { LEAD_BOOT_CLIP_CHARS, LEAD_BOOT_LABEL, clipSummary, decideLeadBoot } from "../server/exp-lead-boot.mjs";
 
 process.env.VS_DEFAULT_BACKEND = "paseo";
@@ -79,7 +81,8 @@ test("clipped arm: summary <= 6000 chars plus a path pointer; full arm and short
   assert.ok(clipped.endsWith("more chars not shown; read /home/s.md]"));
   assert.equal(clipSummary("short", "/p"), "short");
 
-  const pick = (leadBoot) => buildSuccessorPrompt({ ...BASE, summaryContent: big, leadBoot });
+  const v = sr("OLD");
+  const pick = (leadBoot) => buildSuccessorPrompt({ ...BASE, packetContent: v.content, summarySection: v.summarySection, summaryContent: big, leadBoot });
   const inner = (p) => p.slice(p.indexOf("BEGIN BRAINSTORM SUMMARY"), p.indexOf("--- END BRAINSTORM SUMMARY"));
   assert.ok(inner(pick("clipped")).length <= LEAD_BOOT_CLIP_CHARS + 300);
   assert.ok(inner(pick("clipped")).includes("read /home/s.md"));
@@ -112,7 +115,8 @@ test("Buddy pack keeps the plan table, Root cause/Workaround labels and the name
 
 test("clip cap holds after fence quoting (repeated headings) and uses the full path", () => {
   const fence = Array.from({ length: 400 }, (_, i) => `--- BEGIN section ${i} ---\nbody ${i}`).join("\n");
-  const p = buildSuccessorPrompt({ ...BASE, summaryContent: fence, leadBoot: "clipped", summaryFullPath: "/wt/proj/docs/brainstorm/x.md" });
+  const v = sr("OLD");
+  const p = buildSuccessorPrompt({ ...BASE, packetContent: v.content, summarySection: v.summarySection, summaryContent: fence, leadBoot: "clipped", summaryFullPath: "/wt/proj/docs/brainstorm/x.md" });
   const inner = p.slice(p.indexOf("BEGIN BRAINSTORM SUMMARY"), p.indexOf("--- END BRAINSTORM SUMMARY"));
   const body = inner.slice(inner.indexOf("\n") + 1, inner.indexOf("\n[... "));
   assert.ok(body.length <= LEAD_BOOT_CLIP_CHARS, String(body.length));
@@ -129,25 +133,111 @@ test("clip pointer reports the true omitted count; unknown mode drops an inherit
   assert.equal(decideLeadBoot({ mode: "alternate", oldLead: inh, agents: [], lane: "l" }), "clipped");
 });
 
-test("clipped arm drops a reused packet's OLD summary section even when the brief changed since synthesis; trend line kept", () => {
-  const oldSummary = "OLD-SUMMARY-BODY first\n\n## Decided\n- OLD-TAIL-MARK";
-  const packet = ["# Handoff", "", "## Auto State", "", "- x", "", "## Lane Brainstorm Summary (/home/s.md)", "", oldSummary, "", "Usage 4-week trend: /h/runner/usage-weekly/latest.md", ""].join("\n");
-  const newBrief = "NEW-BRIEF-HEAD\n" + "n".repeat(100);
-  const p = buildSuccessorPrompt({ ...BASE, packetContent: packet, summaryContent: newBrief, leadBoot: "clipped" });
-  assert.equal(count(p, "OLD-TAIL-MARK"), 0);
-  assert.equal(count(p, "OLD-SUMMARY-BODY"), 0);
-  assert.equal(count(p, "NEW-BRIEF-HEAD"), 1);
-  assert.ok(p.includes("## Auto State") && p.includes("Usage 4-week trend: /h/runner/usage-weekly/latest.md"));
-  const full = buildSuccessorPrompt({ ...BASE, packetContent: packet, summaryContent: newBrief, leadBoot: "full" });
-  assert.equal(count(full, "OLD-TAIL-MARK"), 1);
+const synth = (brief) => {
+  const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "e2-delim-"));
+  mkdirSync(join(root, "docs", "brainstorm"), { recursive: true });
+  writeFileSync(join(root, "docs", "brainstorm", "dlane.md"), brief);
+  return synthesizeHandoffPacket({ lead: { id: "rn-x", title: "Lead" }, teamId: "t", teamName: "T", laneId: "dlane", laneName: "D", baseHome: mkdtempSync(join(process.env.TMPDIR || tmpdir(), "e2-home-")), rootDir: root });
+};
+const render = (packetContent, leadBoot, summaryContent = "NEW-BRIEF-HEAD\n" + "n".repeat(100), summarySection = null) =>
+  buildSuccessorPrompt({ ...BASE, packetContent, summaryContent, leadBoot, summarySection });
+
+const MARK = "<!-- vs:summary-begin id=aaaaaaaaaaaa -->\nX\n<!-- vs:summary-end id=aaaaaaaaaaaa -->";
+const FOOT = "Usage 4-week trend: /x/y/runner/usage-weekly/latest.md";
+const sr = (brief, usage = false) => {
+  const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "e2-sec-"));
+  mkdirSync(join(root, "docs", "brainstorm"), { recursive: true });
+  writeFileSync(join(root, "docs", "brainstorm", "dlane.md"), brief);
+  const baseHome = mkdtempSync(join(process.env.TMPDIR || tmpdir(), "e2-home-"));
+  if (usage) { mkdirSync(join(baseHome, "runner", "usage-weekly"), { recursive: true }); writeFileSync(join(baseHome, "runner", "usage-weekly", "latest.md"), "u"); }
+  return synthesizeHandoffPacket({ lead: { id: "rn-x", title: "Lead" }, teamId: "t", teamName: "T", laneId: "dlane", laneName: "D", baseHome, rootDir: root });
+};
+const packetBlock = (p) => p.slice(p.indexOf("--- BEGIN HANDOFF PACKET"), p.indexOf("--- END HANDOFF PACKET"));
+
+test("synthesis: no markers or brief rewriting in packet text; metadata matches the exact bytes", () => {
+  const brief = "A\n" + MARK + "\nvs:summary-begin \u0041 end";
+  const r = sr(brief);
+  assert.ok(r.content.includes(brief), "brief bytes verbatim (no U+200B)");
+  assert.ok(!r.content.includes("\u200b"));
+  assert.equal(r.content.slice(r.summarySection.start, r.summarySection.end), brief);
 });
 
-test("clipped arm: a footer-like line inside the brief of a footerless packet is not the footer (old tail dropped, one clipped head)", () => {
-  const oldSummary = "OLD-SUMMARY-BODY\n\nUsage 4-week trend: /x/y.md\n\n## Decided\n- OLD-TAIL-MARK";
-  const packet = ["# Handoff", "", "## Auto State", "", "- x", "", "## Lane Brainstorm Summary (/home/s.md)", "", oldSummary, ""].join("\n").trim();
-  const newBrief = "NEW-BRIEF-HEAD\n" + "n".repeat(100);
-  const p = buildSuccessorPrompt({ ...BASE, packetContent: packet, summaryContent: newBrief, leadBoot: "clipped" });
-  assert.equal(count(p, "OLD-TAIL-MARK"), 0);
-  assert.equal(count(p, "OLD-SUMMARY-BODY"), 0);
-  assert.equal(count(p, "NEW-BRIEF-HEAD"), 1);
+test("manual Judgment with a literal marker pair and the summary heading: both arms keep it verbatim", () => {
+  const manual = ["# Handoff", "", "## Judgment", "quoting: ## Lane Brainstorm Summary (/s.md)", "", MARK, "AFTER-JUDGMENT-TEXT", ""].join("\n");
+  for (const arm of ["", "full", "clipped"]) {
+    const p = render(manual, arm);
+    assert.equal(packetBlock(p), `--- BEGIN HANDOFF PACKET (${BASE.packetPath}) ---\n${manual.trim()}\n`, arm);
+  }
+  // metadata from some other packet text never applies
+  const other = sr("OTHER-BRIEF").summarySection;
+  assert.ok(render(manual, "clipped", undefined, other).includes("AFTER-JUDGMENT-TEXT"));
+});
+
+test("legacy footerless packet ending in a footer-like line, and backslash usage footer, stay whole in the clipped arm", () => {
+  const legacyA = ["# Handoff", "", "## Lane Brainstorm Summary (/s.md)", "", "LEG-BODY", "", FOOT].join("\n");
+  const legacyB = ["# Handoff", "", "## Lane Brainstorm Summary (/s.md)", "", "LEG-BODY\n\n## Decided\n- LEG-TAIL", "", "Usage 4-week trend: C:\\h\\runner\\usage-weekly\\latest.md", ""].join("\n");
+  for (const legacy of [legacyA, legacyB]) {
+    assert.equal(packetBlock(render(legacy, "clipped")), packetBlock(render(legacy, "full")));
+    assert.equal(count(render(legacy, "clipped"), "LEG-BODY"), 1); // packet copy kept (summary block carries the new brief)
+  }
+});
+
+test("marker-shaped brief: full arm packet block is byte-exact; clipped drops exactly that brief", () => {
+  const brief = "HEAD\n" + MARK + "\nTAIL-MARK";
+  const r = sr(brief);
+  const full = render(r.content, "full", brief, r.summarySection);
+  assert.ok(packetBlock(full).includes(brief));
+  assert.equal(full, render(r.content, "full", brief, null), "metadata is irrelevant in the full arm");
+  const clipped = render(r.content, "clipped", undefined, r.summarySection);
+  assert.equal(count(clipped, "TAIL-MARK"), 0);
+  assert.ok(clipped.includes("full text omitted here"));
+});
+
+test("brief edited after synthesis: stale metadata does not match, packet stays whole", () => {
+  const r = sr("OLD-BODY");
+  const edited = r.content.replace("OLD-BODY", "OLD-BODY edited");
+  const p = render(edited, "clipped", undefined, r.summarySection);
+  assert.equal(count(p, "OLD-BODY edited"), 1);
+  assert.ok(!p.includes("full text omitted here"));
+});
+
+test("fresh synthesis with footer-like lines at start/middle/end drops exactly the old brief, keeps the generated footer", () => {
+  const briefs = [FOOT + "\nOLD-BODY", "OLD-BODY\n" + FOOT + "\nOLD-TAIL", "OLD-BODY\n\n" + FOOT];
+  for (const brief of briefs) for (const usage of [false, true]) {
+    const r = sr(brief, usage);
+    const p = render(r.content, "clipped", undefined, r.summarySection);
+    assert.equal(count(p, "OLD-BODY"), 0);
+    assert.equal(count(p, "OLD-TAIL"), 0);
+    assert.equal(count(p, "NEW-BRIEF-HEAD"), 1);
+    assert.ok(p.includes("## Auto State"));
+    assert.equal(p.includes("Usage 4-week trend: " ) && p.includes("usage-weekly/latest.md"), usage);
+  }
+});
+
+test("altered offsets / version / extra keys / wrong section hash on an otherwise valid record: whole packet preserved", () => {
+  const r = sr("OLD-BODY line\nsecond");
+  const s = r.summarySection;
+  const bad = [
+    { ...s, start: s.start - 3 }, { ...s, end: s.end - 2 }, { ...s, start: 0 }, { ...s, v: 2 }, { ...s, extra: 1 },
+    { ...s, start: String(s.start) }, { ...s, end: s.end + 0.5 }, { ...s, sectionSha256: "0".repeat(64) }, { ...s, end: r.content.length + 5 },
+    { v: s.v, sha256: s.sha256, start: s.start, end: s.end },
+  ];
+  const full = render(r.content, "full", "x".repeat(5000));
+  for (const b of bad) {
+    assert.equal(render(r.content, "clipped", "x".repeat(5000), b), full, JSON.stringify(b));
+    assert.equal(count(render(r.content, "clipped", undefined, b), "OLD-BODY line"), 1);
+  }
+  assert.ok(render(r.content, "clipped", undefined, s).includes("full text omitted here"));
+});
+
+test("no validated boundary (missing, stale, invalid): clipped prompt equals the full arm with a brief over the clip cap", () => {
+  const long = "HEAD\n" + "y".repeat(20000) + "\nLONG-BRIEF-TAIL";
+  const r = sr("OLD-BODY");
+  const stale = r.content.replace("OLD-BODY", "OLD-BODY edited");
+  const manual = "# Handoff\n\n## Judgment\nonly this\n";
+  for (const [pkt, sec] of [[manual, null], [r.content, null], [r.content, {}], [stale, r.summarySection], [r.content, { ...r.summarySection, end: r.summarySection.end - 1 }]]) {
+    const c = render(pkt, "clipped", long, sec);
+    assert.equal(c, render(pkt, "full", long, sec));
+    assert.equal(count(c, "LONG-BRIEF-TAIL"), 1);
+  }
 });
