@@ -631,7 +631,8 @@ test("GET seats: Claude available, capped / disabled / no-tools-off reasons, lim
   const r = await call(OWNER, "GET", "/__vibesquad/council/seats");
   assert.equal(r.status, 200, r.text);
   const seats = r.body.seats;
-  for (const s of seats) assert.deepEqual(Object.keys(s).filter((k) => !["reason", "pricing", "priceKind"].includes(k)).sort(), ["available", "family", "label", "model", "provider", "toolsAllowed"]);
+  for (const s of seats) assert.deepEqual(Object.keys(s).filter((k) => !["reason", "pricing", "priceKind"].includes(k)).sort(), ["available", "family", "images", "label", "model", "provider", "toolsAllowed"]);
+  assert.deepEqual([...new Set(seats.filter(s => s.images).map(s => s.provider))], ["claude"]);
   const claude = seats.filter((s) => s.provider === "claude");
   assert.ok(claude.length >= 3);
   assert.ok(claude.every((s) => s.available === true && !s.reason));
@@ -699,4 +700,143 @@ test("usage: the run is recorded against role guest with its real cost and token
   behave = (c) => c.emit("exit", 1);
   const bad = await post();
   assert.ok(!readdirSync(path.join(HOME, "runner", "agents-archive")).includes(`guest-${bad.body.ask.askId}.jsonl`));
+});
+
+// ---- idea-2700 I2: Claude image transport (stdin stream-json) + claude-stream-json parser ----
+const PNG = Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), Buffer.from("png-body-é")]);
+const JPEG = Buffer.concat([Buffer.from("ffd8ffe0", "hex"), Buffer.from("jpeg-body")]);
+const WEBP = Buffer.concat([Buffer.from("52494646", "hex"), Buffer.from([4, 0, 0, 0]), Buffer.from("WEBPVP8 body")]);
+const TEXT_ARGV = ["-p", "--model", "claude-opus-5-5", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json", "--effort", "high"];
+const IMAGE_ARGV = ["-p", "--model", "claude-opus-5-5", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
+  "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--effort", "high"];
+const streamOut = (result, extra = {}) => [
+  JSON.stringify({ type: "system", subtype: "init", tools: [], mcp_servers: [] }),
+  JSON.stringify({ type: "assistant", message: { content: [{ type: "text", text: "partial" }] } }),
+  jsonOut(result, extra),
+].join("\n") + "\n";
+
+test("I2 text-only seats spawn the identical old argv and stdin and parse claude-json", async () => {
+  for (const images of [undefined, null, []]) {
+    spawns = [];
+    const result = await council.runGuestSeat(OPUS, { capOpts, spawnImpl: fakeSpawn, prompt: "plain prompt", images });
+    assert.equal(result.ok, true);
+    assert.equal(result.parserKind, GUEST_PARSERS.result);
+    assert.equal(result.images, undefined);
+    assert.equal(spawns.length, 1);
+    assert.deepEqual(spawns[0].args, TEXT_ARGV, "text argv snapshot");
+    assert.equal(spawns[0].stdin, "plain prompt");
+  }
+  assert.deepEqual(PROVIDERS.claude.oneShotGuest.args, ["-p", "--model", "{model}", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json", "--effort", "high"]);
+  assert.equal(PROVIDERS.claude.oneShotGuest.parserKind, "claude-json");
+});
+
+test("I2 images spawn the stream-json argv with exactly one stdin JSON line and no image bytes in argv", async () => {
+  behave = c => { c.stdout.emit("data", streamOut("I see Q")); c.emit("exit", 0); };
+  const dir = tmp("vs-council-img-");
+  writeFileSync(path.join(dir, "b.jpg"), JPEG);
+  const images = [{ mime: "image/png", data: PNG }, { mime: "image/jpeg", path: path.join(dir, "b.jpg") }, { mime: "image/webp", data: new Uint8Array(WEBP) }];
+  const result = await council.runGuestSeat(OPUS, { capOpts, spawnImpl: fakeSpawn, prompt: "look", images });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.parserKind, "claude-stream-json");
+  assert.deepEqual(result.images, { sent: 3 });
+  assert.equal(spawns.length, 1);
+  const { file, args, stdin } = spawns[0];
+  assert.equal(file, PROVIDERS.claude.cli);
+  assert.deepEqual(args, IMAGE_ARGV);
+  for (const buf of [PNG, JPEG, WEBP]) {
+    const b64 = buf.toString("base64");
+    assert.ok(!args.some(a => a.includes(b64) || a.includes(buf.toString("latin1"))), "no image bytes in argv");
+  }
+  assert.ok(stdin.endsWith("\n"));
+  assert.equal(stdin.split("\n").length, 2, "exactly one line");
+  const line = JSON.parse(stdin);
+  assert.deepEqual(Object.keys(line).sort(), ["message", "type"]);
+  assert.equal(line.type, "user");
+  assert.equal(line.message.role, "user");
+  assert.deepEqual(line.message.content, [
+    { type: "text", text: "look" },
+    { type: "image", source: { type: "base64", media_type: "image/png", data: PNG.toString("base64") } },
+    { type: "image", source: { type: "base64", media_type: "image/jpeg", data: JPEG.toString("base64") } },
+    { type: "image", source: { type: "base64", media_type: "image/webp", data: WEBP.toString("base64") } },
+  ]);
+  const parsed = council.parseGuestOutput(result.text, result.parserKind);
+  assert.equal(parsed.text, "I see Q");
+  assert.equal(parsed.isError, false);
+  assert.equal(existsSync(spawns[0].options.cwd), false, "temp root removed");
+});
+
+test("I2 claude-stream-json picks the last result; is_error, empty result, no result and junk are errors", () => {
+  const parse = raw => council.parseGuestOutput(raw, GUEST_PARSERS.resultStream);
+  assert.equal(GUEST_PARSERS.resultStream, "claude-stream-json");
+  const two = [jsonOut("first"), "not json {", JSON.stringify({ type: "assistant", result: "nope" }), jsonOut("last", { total_cost_usd: 0.5 })].join("\n");
+  assert.deepEqual(parse(two), { text: "last", costUsd: 0.5, inputTokens: 160, outputTokens: 20, freshInputTokens: 100, cacheReadTokens: 50, cacheWriteTokens: 10, isError: false });
+  assert.deepEqual(parse(two), { ...council.parseGuestOutput(jsonOut("last", { total_cost_usd: 0.5 }), GUEST_PARSERS.result) }, "same mapping as claude-json");
+  for (const bad of [streamOut("secret partial", { is_error: true }), streamOut(""), streamOut("   "), streamOut(42),
+    JSON.stringify({ type: "system", subtype: "init", tools: [] }), "junk\nmore junk\n{", "", jsonOut("ok").replace('"type":"result"', '"type":"results"')]) {
+    const r = parse(bad);
+    assert.equal(r.isError, true, bad);
+    assert.equal(r.text, "", "never echo partial or error text");
+  }
+  // Gated on its exact parserKind: claude-json and the one-argument relay form are unchanged.
+  assert.equal(council.parseGuestOutput(streamOut("x"), GUEST_PARSERS.result).text, streamOut("x"));
+  assert.equal(council.parseGuestOutput(streamOut("x")).isError, false);
+  assert.notEqual(council.parseGuestOutput(streamOut("x")).text, "x");
+});
+
+test("I2 image proof: a spec without its own valid proof, or with other tools, means seat.images false and a refusal", async () => {
+  const { getGuestImageSpec } = await import("../server/provider-registry.mjs");
+  const claude = structuredClone({ ...PROVIDERS.claude, badge: undefined });
+  const opts = { ...capOpts, providers: { claude }, localRoutes: {} };
+  const image = () => council.guestSeats(opts).find(s => s.model === OPUS.model).images;
+  assert.equal(hasValidToolsOffProof(claude, "images"), true);
+  assert.equal(image(), true);
+  const proof = claude.oneShotToolsOff.images;
+  for (const bad of [undefined, null, true, [], {}, { ...proof, probedAt: "" }, { ...proof, transcriptRef: 7 }, { ...proof, toolsAllowed: ["search_web"] }, { ...proof, toolsAllowed: ["read_file"] }]) {
+    claude.oneShotToolsOff.images = bad;
+    assert.equal(image(), false, JSON.stringify(bad));
+    assert.equal(getGuestImageSpec(claude, OPUS.model), null);
+    assert.equal(council.guestSeats(opts).find(s => s.model === OPUS.model).available, true, "text seat unaffected");
+    spawns = [];
+    const r = await council.runGuestSeat(OPUS, { capOpts: opts, spawnImpl: fakeSpawn, prompt: "x", images: [{ mime: "image/png", data: PNG }] });
+    assert.deepEqual([r.ok, r.dispatched, r.imagesRefused, r.error], [false, false, true, "this seat cannot read images"]);
+    assert.equal(spawns.length, 0);
+  }
+  claude.oneShotToolsOff.images = proof;
+  const spec = claude.oneShotGuest.images;
+  for (const badSpec of [undefined, { ...spec, mode: "argv-file" }, { ...spec, mode: "nope" }, { ...spec, parserKind: "x" },
+    { ...spec, args: [...spec.args, "{prompt}"] }, { ...spec, args: "-p" }, { ...spec, args: [1] }]) {
+    claude.oneShotGuest.images = badSpec;
+    assert.equal(image(), false, JSON.stringify(badSpec));
+  }
+  claude.oneShotGuest.images = spec;
+  delete claude.oneShotToolsOff.transcriptRef;
+  assert.equal(hasValidToolsOffProof(claude, "images"), false, "needs the main proof too");
+  assert.equal(image(), false);
+  // Registry: only Claude declares a proven image transport, and its proof names the recorded transcript.
+  assert.deepEqual(Object.entries(PROVIDERS).filter(([, e]) => e.oneShotGuest?.images).map(([k]) => k), ["claude"]);
+  assert.ok(existsSync(path.join(import.meta.dirname, "..", PROVIDERS.claude.oneShotToolsOff.images.transcriptRef)));
+});
+
+test("I2 off-contract images are refused before spawn", async () => {
+  const big = Buffer.concat([PNG, Buffer.alloc(council.MAX_GUEST_IMAGE_BYTES)]);
+  for (const images of ["x", {}, [null], [{ mime: "image/gif", data: Buffer.from("GIF89a") }], [{ mime: "image/svg+xml", data: Buffer.from("<svg/>") }],
+    [{ mime: "image/png", data: JPEG }], [{ mime: "image/jpeg", data: Buffer.from("text renamed") }], [{ mime: "image/webp", data: PNG }],
+    [{ mime: "image/png", data: Buffer.alloc(0) }], [{ mime: "image/png", data: big }], [{ mime: "image/png", data: "base64text" }],
+    [{ mime: "image/png", path: "/nonexistent/vs-no-such.png" }], Array(5).fill({ mime: "image/png", data: PNG })]) {
+    spawns = [];
+    const r = await council.runGuestSeat(OPUS, { capOpts, spawnImpl: fakeSpawn, prompt: "x", images });
+    assert.equal(r.ok, false, JSON.stringify(images).slice(0, 80));
+    assert.equal(r.imagesRefused, true);
+    assert.equal(spawns.length, 0);
+  }
+  spawns = [];
+  const ok = await council.runGuestSeat(OPUS, { capOpts, spawnImpl: fakeSpawn, prompt: "x", images: Array(4).fill({ mime: "image/png", data: PNG }) });
+  assert.equal(ok.ok, true);
+  assert.deepEqual(ok.images, { sent: 4 });
+  const codex = council.guestSeats(capOpts).find(s => s.provider === "codex");
+  assert.equal(codex.images, false);
+  spawns = [];
+  const refused = await council.runGuestSeat(codex, { capOpts, spawnImpl: fakeSpawn, prompt: "x", images: [{ mime: "image/png", data: PNG }] });
+  assert.equal(refused.imagesRefused, true);
+  assert.equal(spawns.length, 0);
 });

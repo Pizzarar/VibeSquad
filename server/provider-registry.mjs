@@ -139,9 +139,14 @@ const sonnetScores = {
 };
 const roles = (...e) => e.map(([role, stakes, thinking = null]) => ({ role, stakes, thinking }));
 
-/** A tools-off claim alone is insufficient. Each guest transport needs a recorded canary. */
-export function hasValidToolsOffProof(entry) {
-  const proof = entry?.oneShotToolsOff;
+/** A tools-off claim alone is insufficient. Each guest transport needs a recorded canary.
+ * transport "images" checks the image transport's own canary (oneShotToolsOff.images) the same way, on top of the main one. */
+export function hasValidToolsOffProof(entry, transport) {
+  if (transport === "images") return hasValidToolsOffProof(entry) && isValidProof(entry.oneShotToolsOff.images);
+  return isValidProof(entry?.oneShotToolsOff);
+}
+
+function isValidProof(proof) {
   if (!proof || typeof proof !== "object" || Array.isArray(proof)) return false;
   if (!["probedAt", "transcriptRef"].every(key => typeof proof[key] === "string" && proof[key].trim())) return false;
   if (!("toolsAllowed" in proof)) return true; // Legacy canaries proved zero tools.
@@ -189,8 +194,25 @@ export function guestPlatformBlocked(entry, platform = process.platform) {
 export const GUEST_EFFORT = "high";
 
 export const GUEST_PARSERS = Object.freeze({
-  result: "claude-json", events: "codex-jsonl", chat: "ollama-chat", stream: "agy-stream-json", plain: "plain-text",
+  result: "claude-json", resultStream: "claude-stream-json", events: "codex-jsonl", chat: "ollama-chat", stream: "agy-stream-json", plain: "plain-text",
 });
+
+/** Image transport modes runGuestCli implements. "stdin-stream-json": the prompt and base64 images go on stdin as one JSON line. */
+export const GUEST_IMAGE_MODES = Object.freeze(["stdin-stream-json"]);
+
+/** idea-2700: the proven image transport of a guest seat ({ mode, args, parserKind }), or null. It needs the text transport's
+ * proof, its own recorded canary (oneShotToolsOff.images) proving the same tools, and a mode runGuestCli implements. */
+export function getGuestImageSpec(entry, model) {
+  const tools = getAllowedGuestTools(entry, model);
+  const spec = entry?.oneShotGuest?.images;
+  if (tools === null || !hasValidToolsOffProof(entry, "images")) return null;
+  if (!spec || typeof spec !== "object" || entry.oneShotGuest.kind !== "cli" || !GUEST_IMAGE_MODES.includes(spec.mode)) return null;
+  if (!Array.isArray(spec.args) || !spec.args.every(arg => typeof arg === "string") || spec.args.includes("{prompt}")) return null;
+  if (!Object.values(GUEST_PARSERS).includes(spec.parserKind)) return null;
+  const imageTools = entry.oneShotToolsOff.images.toolsAllowed ?? [];
+  if (imageTools.length !== tools.length || !imageTools.every((tool, i) => tool === tools[i])) return null;
+  return { mode: spec.mode, args: [...spec.args], parserKind: spec.parserKind };
+}
 
 /**
  * B6: local model routes: an OpenAI-compatible server the opencode runner reaches through its own provider config
@@ -365,10 +387,19 @@ const providerEntries = {
   claude: {
     badge: { match: /claude|anthropic/i, spec: { key: "claude", name: "Claude Code", color: "#ff6e59", dim: "#7a2620", symbol: "✶" } },
     turnCap: 12,
-    oneShotToolsOff: { probedAt: "2026-12-13", transcriptRef: "docs/PLAN_CONFERENCE_ASK2_1213.md#b0" },
+    oneShotToolsOff: {
+      probedAt: "2026-12-13", transcriptRef: "docs/PLAN_CONFERENCE_ASK2_1213.md#b0",
+      images: { probedAt: "2026-12-19", transcriptRef: "docs/conf-2700-probe/claude-images.txt" },
+    },
     oneShotGuest: {
       kind: "cli", parserKind: GUEST_PARSERS.result,
       args: ["-p", "--model", "{model}", "--tools", "", "--strict-mcp-config", "--no-session-persistence", "--output-format", "json", "--effort", GUEST_EFFORT],
+      // idea-2700: used only when a round carries images. --output-format json is refused with stream-json input.
+      images: {
+        mode: "stdin-stream-json", parserKind: GUEST_PARSERS.resultStream,
+        args: ["-p", "--model", "{model}", "--tools", "", "--strict-mcp-config", "--no-session-persistence",
+          "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--effort", GUEST_EFFORT],
+      },
       authCopyFiles: [[".claude", ".credentials.json"]], envKeys: ["ANTHROPIC_API_KEY"],
     },
     oneShotAuth: { envKey: "ANTHROPIC_API_KEY", loginFiles: [".claude/.credentials.json", ".claude.json"] },

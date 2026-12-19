@@ -24,7 +24,7 @@ import { updateJsonFile } from "./file-lock.mjs";
 import { effectiveAgentRole, findTeamInRegistry, isHubLane, isLiveAgent, loadTeamsRegistry, resolveAgentIdentity } from "./identity.mjs";
 import { writeFileAtomic } from "./brief-write.mjs";
 import { budgetPool, checkPoolBudget } from "./provider-budget.mjs";
-import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, guestPlatformBlocked, localRouteOf } from "./provider-registry.mjs";
+import { PROVIDERS, GUEST_PARSERS, getAllowedGuestTools, getGuestImageSpec, guestPlatformBlocked, localRouteOf } from "./provider-registry.mjs";
 import { runGuestAcp } from "./guest-acp.mjs";
 import { liveQuotaUsage } from "./limits-read.mjs";
 import { isModelHardDisabled, isProviderOverQuota, spawnFamily } from "./provider-failover.mjs";
@@ -47,6 +47,11 @@ export const GUEST_REPLY_RULES = [
 export const GUEST_PREAMBLE = `You are a guest reviewer. Answer the owner's question directly. No actions.\n${GUEST_REPLY_RULES}`;
 export const NO_TOOLS_REASON = "unavailable: no tools-off mode";
 export const GROK_WIN32_REASON = "unavailable: this guest seat is POSIX-only until Windows process-tree tracking exists";
+// idea-2700: images per run. Same caps as the attachment store (≤ 5 MB as base64, the Claude per-image limit).
+export const MAX_GUEST_IMAGES = 4;
+export const MAX_GUEST_IMAGE_BYTES = 3.75 * 1024 * 1024;
+export const NO_IMAGES_REASON = "this seat cannot read images";
+const IMAGE_MAGIC = { "image/png": [[0, "89504e470d0a1a0a"]], "image/jpeg": [[0, "ffd8ff"]], "image/webp": [[0, "52494646"], [8, "57454250"]] };
 
 // A local model's own transport and proof take precedence over its hosting provider.
 function guestEntry({ provider, model }, { providers = PROVIDERS, localRoutes } = {}) {
@@ -81,6 +86,7 @@ export function guestSeats(capOpts = {}) {
       // An acp seat reads live quota (the Review row / failover source) unless the caller injects readings.
       const acp = route.oneShotGuest?.kind === "acp";
       seat.toolsAllowed = tools ?? [];
+      seat.images = getGuestImageSpec(route, row.id) !== null;
       seat.pricing = priceFor(row.id);
       seat.priceKind = seat.pricing ? (seat.pricing.input || seat.pricing.output ? "priced" : "free") : "unknown";
       if (isModelHardDisabled(provider, row.id, opts)) seat.reason = "disabled";
@@ -159,6 +165,7 @@ export function parseGuestOutput(raw, parserKind) {
   const s = String(raw ?? "");
   const plain = { text: s, costUsd: null, inputTokens: 0, outputTokens: 0, isError: false };
   const n = v => Number.isFinite(Number(v)) && Number(v) > 0 ? Math.round(Number(v)) : 0;
+  if (parserKind === GUEST_PARSERS.resultStream) return parseResultStream(s, n);
   let j;
   try { j = JSON.parse(s); } catch { /* event stream or plain text */ }
   if ((!parserKind || parserKind === GUEST_PARSERS.result) && j && typeof j === "object" && "result" in j && j.event !== "result") {
@@ -220,6 +227,55 @@ export function parseGuestOutput(raw, parserKind) {
     }
   }
   return plain;
+}
+
+// claude-stream-json (idea-2700): JSONL; the last type:"result" event, mapped like claude-json. No result, an empty
+// result or is_error is an error; non-JSON lines are skipped, and other events are never echoed.
+function parseResultStream(s, n) {
+  let j;
+  for (const line of s.split("\n")) {
+    let event;
+    try { event = JSON.parse(line); } catch { continue; }
+    if (event && typeof event === "object" && event.type === "result") j = event;
+  }
+  const u = j?.usage ?? {};
+  const cost = Number(j?.total_cost_usd ?? j?.cost_usd ?? NaN);
+  const text = typeof j?.result === "string" ? j.result : "";
+  const isError = !j || j.is_error === true || !text.trim();
+  return {
+    text: isError ? "" : text,
+    costUsd: Number.isFinite(cost) && cost >= 0 ? cost : null,
+    inputTokens: n(u.input_tokens) + n(u.cache_creation_input_tokens) + n(u.cache_read_input_tokens),
+    outputTokens: n(u.output_tokens),
+    freshInputTokens: n(u.input_tokens),
+    cacheReadTokens: n(u.cache_read_input_tokens),
+    cacheWriteTokens: n(u.cache_creation_input_tokens),
+    isError,
+  };
+}
+
+/** Validate run images ({ mime, data } or { mime, path }) and load them as Buffers. Throws on anything off-contract. */
+export function loadGuestImages(images) {
+  if (!Array.isArray(images)) throw new Error("images must be an array");
+  if (images.length > MAX_GUEST_IMAGES) throw new Error(`at most ${MAX_GUEST_IMAGES} images per run`);
+  return images.map((img, i) => {
+    const mime = img?.mime;
+    const magic = IMAGE_MAGIC[mime];
+    if (!magic) throw new Error(`image ${i + 1}: unsupported type`);
+    const raw = typeof img.path === "string" && img.data === undefined ? readFileSync(img.path) : img.data;
+    if (!(raw instanceof Uint8Array)) throw new Error(`image ${i + 1}: no data`);
+    const data = Buffer.from(raw.buffer, raw.byteOffset, raw.byteLength);
+    if (!data.length || data.length > MAX_GUEST_IMAGE_BYTES) throw new Error(`image ${i + 1}: size out of range`);
+    if (!magic.every(([at, hex]) => data.subarray(at, at + hex.length / 2).toString("hex") === hex)) throw new Error(`image ${i + 1}: content is not ${mime}`);
+    return { mime, data };
+  });
+}
+
+/** The stdin-stream-json body: exactly one JSON line, a user message with the text block then one base64 block per image. */
+export function guestImageStdin(prompt, images) {
+  const content = [{ type: "text", text: prompt },
+    ...images.map(({ mime, data }) => ({ type: "image", source: { type: "base64", media_type: mime, data: data.toString("base64") } }))];
+  return JSON.stringify({ type: "user", message: { role: "user", content } }) + "\n";
 }
 
 function guestEnv(spec, home) {
@@ -291,14 +347,16 @@ export function guestPromptRefusal(seat, input, capOpts) {
   }
 }
 
-async function runGuestCli(entry, model, { prompt, spawnImpl, signal, onDispatch }) {
+async function runGuestCli(entry, model, { prompt, images, imageSpec, spawnImpl, signal, onDispatch }) {
   if (!spawnImpl && underTestRunner()) throw new Error("refusing to spawn a real guest under a test runner");
-  const spec = entry.oneShotGuest;
+  const base = entry.oneShotGuest;
+  // Only the proven image spec swaps argv; command, auth files and env stay the text transport's.
+  const spec = images ? { ...base, args: imageSpec.args } : base;
   const cmd = spec.cli ?? entry.cli;
   const input = String(prompt ?? "");
   const argvPrompt = spec.args.includes("{prompt}");
   const args = spec.args.map(arg => arg === "{model}" ? model : arg === "{prompt}" ? input : arg);
-  const stdin = argvPrompt ? "" : input;
+  const stdin = images ? guestImageStdin(input, images) : argvPrompt ? "" : input;
   const root = mkdtempSync(join(tmpdir(), "vs-guest-"));
   const cwd = join(root, "cwd");
   const home = join(root, "home");
@@ -377,14 +435,22 @@ async function runGuestHttp(entry, model, { prompt, fetchImpl, signal, onDispatc
 
 /** Revalidate a seat before every run. Only registry data can select a transport, argv or URL.
  * Success returns raw text and its parserKind for parseGuestOutput. */
-export async function runGuestSeat(guest, { prompt, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, capOpts, baseHome, teamId, laneId } = {}) {
+export async function runGuestSeat(guest, { prompt, images, spawnImpl, fetchImpl, timeoutMs = GUEST_TIMEOUT_MS, signal, capOpts, baseHome, teamId, laneId } = {}) {
   const started = Date.now();
   const seat = findSeat(guest, baseHome && !capOpts?.baseHome ? { ...capOpts, baseHome } : capOpts);
   if (!seat?.available) return { ok: false, dispatched: false, error: seat?.reason ?? "unknown guest seat", ms: 0 };
   prompt = String(prompt ?? "");
-  const refusal = guestPromptRefusal(seat, prompt, capOpts);
-  if (refusal) return { ok: false, dispatched: false, promptRefused: true, error: refusal, ms: 0 };
   const entry = guestEntry(seat, capOpts);
+  // idea-2700: images run only on the seat's proven image transport. Never drop them silently.
+  let imageSpec = null;
+  if (images != null && !(Array.isArray(images) && images.length === 0)) {
+    imageSpec = getGuestImageSpec(entry, seat.model);
+    if (!imageSpec) return { ok: false, dispatched: false, imagesRefused: true, error: NO_IMAGES_REASON, ms: 0 };
+    try { images = loadGuestImages(images); }
+    catch (e) { return { ok: false, dispatched: false, imagesRefused: true, error: e.message, ms: 0 }; }
+  } else images = null;
+  const refusal = imageSpec ? null : guestPromptRefusal(seat, prompt, capOpts);
+  if (refusal) return { ok: false, dispatched: false, promptRefused: true, error: refusal, ms: 0 };
   const timer = new AbortController();
   const stop = signal ? AbortSignal.any([timer.signal, signal]) : timer.signal;
   const timeout = setTimeout(() => timer.abort(), timeoutMs);
@@ -401,10 +467,12 @@ export async function runGuestSeat(guest, { prompt, spawnImpl, fetchImpl, timeou
     // Usage recording is separate from dollar-budget enforcement: an acp (sub pool) run is always metered, with no dollar charge.
     if (pool || kind === "acp") meter = startGuestMeter({ teamId, laneId, seat, baseHome });
     const run = kind === "acp" ? runGuestAcp : kind === "cli" ? runGuestCli : runGuestHttp;
+    // images/imageSpec are only ever set for a cli seat (getGuestImageSpec requires kind "cli"); acp and http never get them.
     const text = await run(entry, seat.model, { prompt, spawnImpl, fetchImpl, signal: stop, onDispatch,
+      ...(kind === "cli" && { images, imageSpec }),
       ...(kind === "acp" && { maxRawBytes: MAX_RAW_OUTPUT_BYTES, log: (ev, data) => console.warn("[vibesquad] guest acp", seat.model, ev, JSON.stringify(data)) }) });
     stop.throwIfAborted();
-    const parserKind = entry.oneShotGuest.parserKind;
+    const parserKind = imageSpec ? imageSpec.parserKind : entry.oneShotGuest.parserKind;
     if (meter) {
       const usage = parseGuestOutput(text, parserKind);
       // The local chat parser synthesizes a free turn. Never apply that
@@ -412,7 +480,7 @@ export async function runGuestSeat(guest, { prompt, spawnImpl, fetchImpl, timeou
       if (parserKind === GUEST_PARSERS.chat) usage.costUsd = null;
       meter(usage);
     }
-    return { ok: true, text, parserKind, ms: Date.now() - started, ...(meter && { usageRecorded: true }) };
+    return { ok: true, text, parserKind, ms: Date.now() - started, ...(images && { images: { sent: images.length } }), ...(meter && { usageRecorded: true }) };
   } catch (e) {
     // Distinguish a failed dispatch from a still-running guest. If the write
     // itself failed, the unmatched start still prevents further spending.
