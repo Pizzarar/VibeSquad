@@ -1,7 +1,7 @@
 // @Dra M3a: pure handlers over server/mock-artifacts.mjs (not wired into vibesquad-api.mjs yet; M3b mounts them).
 // Each handler returns { status, body } and never throws. Also: riff prompt builder and extractHtml for seat replies.
 import {
-  MAX_MOCK_BYTES, MockArtifactError, addMockVersion, createMock, getMock, listMockVersions,
+  MAX_MOCK_BYTES, MockArtifactError, addMockVersion, createMock, getMock, listMockVersions, writeMockPin,
 } from "./mock-artifacts.mjs";
 
 const STATUS = {
@@ -203,3 +203,6 @@ export function extractHtml(reply) {
   if (Buffer.byteLength(html, "utf8") > MAX_MOCK_BYTES) return { ok: false, error: "MOCK_TOO_LARGE", message: "HTML exceeds mock size cap" };
   return { ok: true, html };
 }
+
+export const pinMockHandler = (project, id, { version, spec } = {}, options) =>
+  guard(async () => ok(writeMockPin(project, id, version, spec, options), 201));

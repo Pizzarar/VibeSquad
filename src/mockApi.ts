@@ -1,0 +1,22 @@
+// @Dra M3b1: thin client for /__vibesquad/mock-artifacts (owner-only, same-origin).
+import type { MockVersion } from "./mockArtifactView";
+import type { WireframeSpec } from "./wireframeSpec";
+
+const BASE = "/__vibesquad/mock-artifacts";
+async function call<T>(url: string, body?: unknown, f: typeof fetch = fetch): Promise<T> {
+  const res = await f(url, body === undefined ? undefined : { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  let data: any = null;
+  try { data = await res.json(); } catch { /* non-JSON error page */ }
+  if (!res.ok || !data?.ok) throw new Error(data?.message || data?.error || `Request failed (${res.status})`);
+  return data as T;
+}
+export const createMock = (project: string, html: string, title?: string, f?: typeof fetch) =>
+  call<{ artifactId: string; version: number }>(BASE, { project, html, title }, f);
+export const addMockVersion = (project: string, id: string, html: string, f?: typeof fetch) =>
+  call<{ artifactId: string; version: number }>(`${BASE}/${encodeURIComponent(id)}/versions`, { project, html }, f);
+export const listMockVersions = async (project: string, id: string, f?: typeof fetch) =>
+  (await call<{ versions: MockVersion[] }>(`${BASE}/${encodeURIComponent(id)}/versions?project=${encodeURIComponent(project)}`, undefined, f)).versions;
+export const getMock = (project: string, id: string, version: number, f?: typeof fetch) =>
+  call<MockVersion>(`${BASE}/${encodeURIComponent(id)}?project=${encodeURIComponent(project)}&version=${version}`, undefined, f);
+export const pinMock = (project: string, id: string, version: number, spec: WireframeSpec, f?: typeof fetch) =>
+  call<{ file: string; version: number }>(`${BASE}/${encodeURIComponent(id)}/pin`, { project, version, spec }, f);

@@ -1,4 +1,5 @@
 import { ChatFileDialogHost } from "./ChatFileActions";
+import { isTrustedWindowMessage } from "./trustedMessage";
 import { type HandoffDraft, type OpenSuccessor } from "./handoffDraft";
 import { focusInboxCard, refreshInboxCards, useInboxCards } from "./IdeaInbox";
 import { ApplyToPromiseSheet } from "./ApplyToPromiseSheet";
@@ -1707,10 +1708,14 @@ export function App() {
       }
     };
     navigator.serviceWorker?.addEventListener("message", onSwMessage);
-    window.addEventListener("message", onSwMessage);
+    const onWindowMessage = (event: MessageEvent) => {
+      if (!isTrustedWindowMessage(event, location.origin)) return; // sandboxed mock frames post with origin "null"
+      onSwMessage(event);
+    };
+    window.addEventListener("message", onWindowMessage);
     return () => {
       navigator.serviceWorker?.removeEventListener("message", onSwMessage);
-      window.removeEventListener("message", onSwMessage);
+      window.removeEventListener("message", onWindowMessage);
     };
   }, []);
 

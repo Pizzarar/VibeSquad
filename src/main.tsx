@@ -7,6 +7,8 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { createRoot } from "react-dom/client";
 import { App } from "./App";
+import MockStation from "./MockStation";
+import { mockProjectFromSearch } from "./mockStationLogic";
 import { RootErrorBoundary } from "./RootErrorBoundary";
 import { start } from "./paseo";
 import { startComposerQueueFlusher } from "./composerQueueWire";
@@ -28,6 +30,8 @@ import "./mockStation.css";
 const q = new URLSearchParams(location.search);
 const cast = q.has("cast");
 const five = q.has("five-leads");
+// ?mock[=<project>] opens the mock station (M3b1 seam; replaced by the tab-kind registry mount later).
+const mock = q.has("mock");
 // The remote build (APK, or the browser client a relay host serves) starts no local client: it pairs first. LAN/Meshnet
 // opens the PC's own UI (RemotePairScreen, unchanged); a relay session runs <App /> here over the E2EE channel.
 const remote = isRemote();
@@ -304,6 +308,8 @@ createRoot(document.getElementById("root")!).render(
       </>
     ) : remote ? (
       <RemoteRoot />
+    ) : mock ? (
+      <MockStation project={mockProjectFromSearch(location.search)} />
     ) : five ? (
       <FiveLeads />
     ) : cast ? (
